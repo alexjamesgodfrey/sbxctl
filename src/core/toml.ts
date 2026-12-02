@@ -122,8 +122,9 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       c.agents!.codex && codex({ model: c.welcome!.codex_model, auth: models.codex_auth, secret: models.openai_secret }),
       c.agents!.claude && claude({ model: c.welcome!.claude_model }),
       c.editor!.nvim && nvim({ version: c.editor!.nvim_version, config: c.editor!.nvim_config }),
-      tailnet && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch }),
+      // T3 before Rex: clients are introduced in this order, and T3's pairing is the one to see first.
       t3({ version: sandbox.t3_version, autoPair: c.t3!.auto_pair, autoConfirm: c.t3!.auto_confirm, welcomeThreads: c.welcome!.threads }),
+      tailnet && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch }),
     ],
     cpu: sandbox.cpu,
     memoryMiB: sandbox.memory,

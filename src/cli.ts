@@ -15,7 +15,8 @@ import type { PluginCommand } from "./core/plugin.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { Store } from "./core/state.ts"
 
-const PROG = ["sbx", "sbxctl"].includes(basename(process.argv[1] ?? "")) ? basename(process.argv[1]!) : basename(process.execPath) === "sbx" ? "sbx" : "sbxctl"
+// The name it was run as: shells leave the invoked path in `_`; a compiled binary is its own name.
+const PROG = [process.env.SBXCTL_PROG, basename(process.env._ ?? ""), basename(process.argv[1] ?? ""), basename(process.execPath)].find((n) => n === "sbx" || n === "sbxctl") ?? "sbxctl"
 const WORKSPACE_COMMANDS = new Set(["up", "sleep", "rm", "pair", "logs", "run", "setup", "plan"])
 
 const HELP = `usage: ${PROG} [-p PROFILE] COMMAND ...

@@ -3,6 +3,7 @@
  * it at https://<prefix><workspace>.<tailnet>. The tailnet policy decides what the tag may reach,
  * which is what isolates profiles from each other and from your machines.
  */
+import { run, sleep } from "../../core/host.ts"
 import type { Finding, WorkspacePlugin } from "../../core/plugin.ts"
 import { checkCanMint, credentials, deleteDevice, mintAuthKey, type TailnetAccess } from "./api.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
@@ -75,6 +76,22 @@ export const tailscale = (options: TailscaleOptions): WorkspacePlugin => {
     afterBoot: async (ctx, sandbox) => {
       const node = (await sandbox.exec("cat /var/lib/sbx/ts-node-id 2>/dev/null", { timeoutSeconds: 30 })).stdout.trim()
       if (node) ctx.state.set({ registered: true, nodeId: node })
+    },
+    // A new device's HTTPS certificate is issued on its first request and can take minutes;
+    // every client fails until it arrives. Wait for it here, once, before clients are introduced.
+    ready: async (ctx, sandbox) => {
+      if (!ctx.workspace.firstBoot) return
+      const url = await ctx.registry.network!.url(ctx.workspace.name, sandbox)
+      const deadline = Date.now() + 6 * 60_000
+      let told = false
+      while (Date.now() < deadline) {
+        // Only a real HTTPS response counts: a new device can hang (not just fail) mid-issuance.
+        if ((await run("curl", ["-s", "-o", "/dev/null", "--max-time", "10", url])).code === 0) return
+        if (!told) ctx.say("waiting for the new device's HTTPS certificate (this can take a few minutes)")
+        told = true
+        await sleep(3000)
+      }
+      ctx.say(`warning: ${url} still has no valid certificate; clients may fail to connect at first`)
     },
     info: async (ctx, sandbox) => [await ctx.registry.network!.url(ctx.workspace.name, sandbox)],
     removed: async (ctx) => {

@@ -97,6 +97,8 @@ export interface FakeProvider {
   nameInUse: number
   /** When set, the credentials check fails with this message. */
   checkError: string | null
+  /** While an operation has a message here, it fails with it (and does nothing). */
+  readonly failing: { snapshot?: string; terminate?: string; deleteSnapshot?: string }
   readonly running: () => FakeSandbox[]
   readonly sandbox: (id: string | null | undefined) => FakeSandbox | undefined
   /** The sandbox stops by itself, as on a crash or at the provider's lifetime limit. */
@@ -121,6 +123,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     exec: options.exec ?? defaultExec,
     nameInUse: 0,
     checkError: null,
+    failing: {},
     running: () => fake.sandboxes.filter((s) => s.running),
     sandbox: (id) => fake.sandboxes.find((s) => s.id === id),
     kill: (id) => {
@@ -163,6 +166,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
       }),
     alive: Effect.sync(() => sandbox.running),
     snapshot: Effect.suspend(() => {
+      if (fake.failing.snapshot !== undefined) return Effect.fail(new SbxError({ message: `${name} snapshot: ${fake.failing.snapshot}` }))
       if (!sandbox.running) return Effect.fail(stopped(sandbox, "snapshot"))
       const id = `im-${++snapshotCount}`
       fake.snapshots.add(id)
@@ -170,9 +174,11 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
       fake.timeline.push(`snapshot ${sandbox.id} -> ${id}`)
       return Effect.succeed(id)
     }),
-    terminate: Effect.sync(() => {
+    terminate: Effect.suspend(() => {
+      if (fake.failing.terminate !== undefined) return Effect.fail(new SbxError({ message: `${name} terminate: ${fake.failing.terminate}` }))
       sandbox.running = false
       fake.timeline.push(`terminate ${sandbox.id}`)
+      return Effect.void
     }),
     tunnelUrl: (port) =>
       Effect.suspend(() =>
@@ -215,6 +221,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
       }),
     deleteSnapshot: (id) =>
       Effect.suspend(() => {
+        if (fake.failing.deleteSnapshot !== undefined) return Effect.fail(new SbxError({ message: `${name} delete snapshot: ${fake.failing.deleteSnapshot}` }))
         if (!fake.snapshots.delete(id)) return Effect.fail(new SbxError({ message: `${name} delete snapshot: no snapshot ${id}` }))
         fake.deletedSnapshots.push(id)
         fake.timeline.push(`delete ${id}`)

@@ -1,0 +1,543 @@
+/**
+ * Configuration: how `config.toml` is layered and what a profile resolves to, the same for
+ * config as code, and which profile a command runs in. A port of tests/test_profiles.py.
+ *
+ * What a profile's plugins make of their options is read back through an engine on the fake
+ * provider (what they register, what `plan` shows). Nothing here reaches Modal, Tailscale or
+ * the real ~/.config/sbx.
+ */
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test"
+import { spawnSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { Effect } from "effect"
+import { parse } from "smol-toml"
+import type { ProfileConfig } from "../src/core/config.ts"
+import type { Capability, WorkspacePlugin } from "../src/core/plugin.ts"
+import { SbxError } from "../src/core/provider.ts"
+import { ALL_CAPABILITIES, fakeProvider } from "./fake-provider.ts"
+
+// core/host.ts reads these when it is first imported: point them at a temp dir before that.
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-config-test-")))
+process.env.SBX_CONFIG_DIR = join(TMP, "config")
+process.env.SBX_STATE_DIR = join(TMP, "state")
+const { CONFIG_DIR } = await import("../src/core/host.ts")
+const { defineConfig, rootFromInput } = await import("../src/core/config.ts")
+const { DEFAULTS, layered, tomlRoot } = await import("../src/core/toml.ts")
+const { makeEngine } = await import("../src/core/engine.ts")
+const { Store } = await import("../src/core/state.ts")
+const { tailscale } = await import("../src/plugins/tailscale/index.ts")
+
+const REPO = resolve(import.meta.dir, "..")
+/** Stands in for a profile's directory on the broker host (setup scripts would live there). */
+const PROFILE_DIR = join(TMP, "profile-dir")
+/** A Tailscale OAuth client file: the plugin wants one to exist before it plans anything. */
+const OAUTH_FILE = join(TMP, "tailscale-oauth.json")
+const GIT = { name: "Test Person", email: "test@example.com" }
+
+let fetched: Mock<typeof fetch>
+let previousGitConfig: string | undefined
+
+beforeAll(() => {
+  mkdirSync(PROFILE_DIR)
+  writeFileSync(OAUTH_FILE, JSON.stringify({ client_id: "test-client", client_secret: "test-secret" }))
+  // "auto" takes the commit author from the host's global git config: give it one of our own.
+  previousGitConfig = process.env.GIT_CONFIG_GLOBAL
+  process.env.GIT_CONFIG_GLOBAL = join(TMP, "gitconfig")
+  writeFileSync(process.env.GIT_CONFIG_GLOBAL, "[user]\n\tname = Host Person\n\temail = host@example.com\n")
+})
+
+afterAll(() => {
+  if (previousGitConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL
+  else process.env.GIT_CONFIG_GLOBAL = previousGitConfig
+  rmSync(TMP, { recursive: true, force: true })
+})
+
+// Resolving and planning a profile must not need the network; if something tries, it fails here
+// instead of calling out with made-up credentials.
+beforeEach(() => {
+  fetched = spyOn(globalThis, "fetch").mockImplementation((() => {
+    throw new Error("a config test tried to use the network")
+  }) as unknown as typeof fetch)
+})
+afterEach(() => {
+  expect(fetched).not.toHaveBeenCalled()
+  fetched.mockRestore()
+})
+
+// ---------------------------------------------------------------- helpers
+
+let files = 0
+/** Load `text` as a config.toml of its own. */
+const root = (text: string) => {
+  const dir = join(TMP, `toml-${++files}`)
+  mkdirSync(dir)
+  const path = join(dir, "config.toml")
+  writeFileSync(path, text)
+  return tomlRoot(path)
+}
+
+const ids = (profile: ProfileConfig) => profile.plugins.map((p) => p.id)
+const plugin = (id: string, more: Partial<WorkspacePlugin> = {}): WorkspacePlugin => ({ id, kind: "feature", ...more })
+
+/**
+ * An engine for `profile` on the fake provider, with only the plugins named: what those make of
+ * their options, without the rest of the machine (T3, Rex, an editor's files) coming into it.
+ */
+const engineWith = (profile: ProfileConfig, only: ReadonlyArray<string>, capabilities: ReadonlyArray<Capability> = ALL_CAPABILITIES) =>
+  Effect.runPromise(
+    makeEngine({ ...profile, dir: PROFILE_DIR, plugins: profile.plugins.filter((p) => only.includes(p.id)) }, new Store(":memory:")).pipe(
+      Effect.provide(fakeProvider({ capabilities }).layer),
+    ),
+  )
+
+/** The SbxError a function throws. */
+const refusal = (f: () => unknown): string => {
+  try {
+    f()
+  } catch (error) {
+    expect(error).toBeInstanceOf(SbxError)
+    return (error as SbxError).message
+  }
+  throw new Error("expected it to be refused, but it was accepted")
+}
+
+// ---------------------------------------------------------------- config.toml
+
+const CFG = `
+default_profile = "work"
+[defaults.tailscale]
+tailnet = "example.ts.net"
+oauth_file = "${OAUTH_FILE}"
+[defaults.models]
+anthropic_base_url = "https://gateway:8318"
+[defaults.sandbox]
+cpu = 2.0
+[profiles.work.modal]
+profile = "acme"
+[profiles.work.tailscale]
+hostname_prefix = "sbx-"
+tag = "tag:corp-dev"
+[profiles.personal.modal]
+profile = "personal-modal"
+environment = "main"
+[profiles.personal.models]
+anthropic_base_url = "https://elsewhere:8318"
+[profiles.personal.sandbox]
+memory = 16384
+`
+const BASE = `[defaults.tailscale]\ntailnet = "example.ts.net"\noauth_file = "${OAUTH_FILE}"\n[profiles.a.modal]\nprofile = "m"\n`
+
+describe("config.toml", () => {
+  test("the file's profiles, in order, and its default profile", () => {
+    const r = root(CFG)
+    expect(r.names).toEqual(["work", "personal"])
+    expect(r.defaultProfile).toBe("work")
+    expect(r.path).toEndWith("/config.toml")
+    // Without default_profile it is the first one.
+    expect(root(CFG.replace('default_profile = "work"', "")).defaultProfile).toBe("work")
+    expect(root(BASE).defaultProfile).toBe("a")
+  })
+
+  test("built-in defaults <- [defaults] <- [profiles.x]", async () => {
+    const r = root(CFG)
+    const work = r.profile("work")
+    const personal = r.profile("personal")
+
+    expect(work.settings.cpu).toBe(2) // [defaults]
+    expect(personal.settings.cpu).toBe(2)
+    expect(personal.settings.memoryMiB).toBe(16384) // the profile
+    expect(work.settings.memoryMiB).toBe(8192) // built in
+    expect(work.settings).toMatchObject({ timeoutHours: 24, idleMinutes: 30, keepSnapshots: 2, repos: [], repoPanes: {}, welcome: { enabled: true, prompt: "hello world" } })
+    expect(work.settings.region).toBeUndefined()
+    expect(work.settings.runtime).toBeUndefined()
+
+    // A section's keys are layered one by one: the profile's modal profile, the built-in or its own environment.
+    expect(work.provider.description).toBe("Modal acme/dev")
+    expect(personal.provider.description).toBe("Modal personal-modal/main")
+
+    // The gateway's address: from [defaults] for one, overridden by the other.
+    expect((await engineWith(work, ["gateway"])).context.registry.models).toEqual({ anthropicBaseUrl: "https://gateway:8318" })
+    expect((await engineWith(personal, ["gateway"])).context.registry.models).toEqual({ anthropicBaseUrl: "https://elsewhere:8318" })
+
+    expect(work.name).toBe("work")
+    expect(personal.dir).toBe(join(CONFIG_DIR, "profiles", "personal"))
+  })
+
+  test("the tailnet tag and the hostname prefix come from the profile's name unless given", async () => {
+    const r = root(CFG)
+    const personal = await engineWith(r.profile("personal"), ["tailscale"])
+    expect(personal.context.registry.network?.kind).toBe("tailscale")
+    expect(personal.context.registry.network?.hostname("api")).toBe("personal-api")
+    const derived = await Effect.runPromise(personal.plan("api"))
+    expect(derived.guest.env).toMatchObject({ SBX_NETWORK: "tailscale", SBX_TS_HOSTNAME: "personal-api", SBX_TS_TAG: "tag:personal-sandbox" })
+
+    const work = await engineWith(r.profile("work"), ["tailscale"])
+    expect(work.context.registry.network?.hostname("t2")).toBe("sbx-t2")
+    const given = await Effect.runPromise(work.plan("t2"))
+    expect(given.guest.env).toMatchObject({ SBX_TS_HOSTNAME: "sbx-t2", SBX_TS_TAG: "tag:corp-dev" })
+    // Planning joins nothing to the tailnet.
+    expect(derived.guest.oneShot).toEqual([])
+    expect(given.guest.oneShot).toEqual([])
+  })
+
+  test("profiles do not leak into each other", () => {
+    const text = CFG + '[profiles.personal.workspace]\nrepos = ["me/dotfiles"]\n'
+    const file = parse(text) as Record<string, any>
+    const builtIn = structuredClone(DEFAULTS)
+
+    const personal = layered(file, "personal")
+    expect(personal.models!.anthropic_base_url).toBe("https://elsewhere:8318")
+    expect(personal.workspace!.repos).toEqual(["me/dotfiles"])
+    // Scribble all over one profile's sections...
+    personal.models!.anthropic_base_url = "mutated"
+    personal.models!.tailnet_forwards.push("mutated:1")
+    personal.workspace!.repos.push("mutated/repo")
+    personal.sandbox!.cpu = 99
+    personal.gateway!.port = 1
+
+    // ...and neither the other profile, nor the same one read again, nor the built-ins notice.
+    const work = layered(file, "work")
+    expect(work.models).toMatchObject({ anthropic_base_url: "https://gateway:8318", tailnet_forwards: [] })
+    expect(work.workspace!.repos).toEqual([])
+    expect(work.sandbox!.cpu).toBe(2)
+    expect(work.sandbox!.memory).toBe(8192) // personal's own memory setting stayed personal's
+    expect(layered(file, "personal").models!.anthropic_base_url).toBe("https://elsewhere:8318")
+    expect(layered(file, "personal").workspace!.repos).toEqual(["me/dotfiles"])
+    expect(DEFAULTS).toEqual(builtIn)
+
+    // The same through a loaded file: a resolved profile is nobody else's object.
+    const r = root(text)
+    const first = r.profile("personal")
+    ;(first.settings.repos as string[]).push("mutated/repo")
+    ;(first.settings as { cpu: number }).cpu = 99
+    expect(r.profile("personal").settings).toMatchObject({ repos: ["me/dotfiles"], cpu: 2 })
+    expect(r.profile("work").settings).toMatchObject({ repos: [], cpu: 2, memoryMiB: 8192 })
+    // Plugins keep what they derive for their profile, so each profile gets its own.
+    expect(r.profile("work").plugins[0]).not.toBe(r.profile("personal").plugins[0])
+    expect(DEFAULTS).toEqual(builtIn)
+  })
+
+  test("an unknown profile, and a profile without a Modal profile, say what is wrong", () => {
+    const r = root(CFG + '\n[profiles.empty.git]\nemail = "x"\n')
+    expect(refusal(() => r.profile("nope"))).toBe('unknown profile "nope" (configured: work, personal, empty; see `sbx profile ls`)')
+    expect(refusal(() => r.profile("empty"))).toBe('profile empty: needs [profiles.empty.modal] profile = "<a profile in ~/.modal.toml>"')
+    // The others are not affected by the broken one.
+    expect(r.profile("work").name).toBe("work")
+  })
+
+  test("a file without profiles has none, rather than failing to load", () => {
+    const r = root("[defaults.sandbox]\ncpu = 1.0\n")
+    expect(r.names).toEqual([])
+    expect(r.defaultProfile).toBe("")
+    expect(refusal(() => r.profile("work"))).toBe('unknown profile "work" (configured: none; see `sbx profile ls`)')
+  })
+
+  test("profile names are lowercase letters, digits and dashes", () => {
+    for (const name of ["Bad_Name", "9lives", "-dash", "a".repeat(21)]) {
+      expect(refusal(() => root(`[profiles.${name}.modal]\nprofile = "m"\n`))).toContain(`profile name "${name}" must be lowercase letters, digits, dashes (max 20)`)
+    }
+    expect(root(`[profiles.team-2.modal]\nprofile = "m"\n[defaults.tailscale]\ntailnet = "example.ts.net"\n`).profile("team-2").name).toBe("team-2")
+  })
+
+  test("a tailnet is required, unless the network is the provider's tunnel", () => {
+    const modal = '[profiles.solo.modal]\nprofile = "m"\n'
+    expect(refusal(() => root(modal).profile("solo"))).toBe('profile solo: needs a tailnet: [defaults.tailscale] tailnet = "<name>.ts.net"')
+
+    const tailnet = root(modal + '[profiles.solo.tailscale]\ntailnet = "example.ts.net"\n').profile("solo")
+    expect(tailnet.plugins[0]).toMatchObject({ id: "tailscale", kind: "network" })
+    expect(ids(tailnet)).not.toContain("tunnel")
+
+    const tunnel = root(modal + '[profiles.solo.network]\nmode = "tunnel"\ntunnel_allow_cidrs = ["203.0.113.7/32"]\n').profile("solo")
+    expect(tunnel.plugins[0]).toMatchObject({ id: "tunnel", kind: "network", requires: ["tunnels"] })
+    expect(ids(tunnel)).not.toContain("tailscale")
+    // Rex reaches workspaces over the tailnet only.
+    expect(ids(tunnel)).not.toContain("rex")
+    expect(ids(tailnet)).toContain("rex")
+  })
+
+  test("docker needs, and implies, the VM runtime", async () => {
+    const plain = root(BASE).profile("a")
+    expect(ids(plain)).not.toContain("docker")
+    expect(plain.settings.runtime).toBeUndefined()
+    expect((await Effect.runPromise((await engineWith(plain, ["docker"])).plan("x"))).sandbox.runtime).toBeUndefined()
+
+    // Nothing says "vm" in the file: the docker plugin asks for it.
+    const docker = root(BASE + "[profiles.a.sandbox]\ndocker = true\n").profile("a")
+    expect(docker.settings.runtime).toBeUndefined()
+    expect(docker.plugins.find((p) => p.id === "docker")).toMatchObject({ kind: "feature", requires: ["runtime.vm"] })
+    const plan = await Effect.runPromise((await engineWith(docker, ["docker"])).plan("x"))
+    expect(plan.sandbox.runtime).toBe("vm")
+    expect(plan.image.steps.map((s) => s.id)).toContain("docker")
+    expect(plan.guest.files).toContain("/run/sbx/boot.d/30-docker.sh")
+
+    // Saying "vm" as well is fine; any other runtime is a contradiction.
+    expect(root(BASE + '[profiles.a.sandbox]\ndocker = true\nruntime = "vm"\n').profile("a").settings.runtime).toBe("vm")
+    expect(refusal(() => root(BASE + '[profiles.a.sandbox]\ndocker = true\nruntime = "gvisor"\n').profile("a"))).toBe('profile a: [sandbox] docker = true needs runtime = "vm", not "gvisor"')
+    // Without docker a runtime is just a setting.
+    expect(root(BASE + '[profiles.a.sandbox]\nruntime = "gvisor"\n').profile("a").settings.runtime).toBe("gvisor")
+
+    // On a provider that has no VMs the profile is refused, and the message says who wanted one.
+    const refused = await engineWith(docker, ["docker"], ALL_CAPABILITIES.filter((c) => c !== "runtime.vm")).then(
+      () => null,
+      (error: unknown) => error,
+    )
+    expect(refused).toBeInstanceOf(SbxError)
+    expect((refused as SbxError).message).toBe('profile a: the docker plugin needs "runtime.vm", which the fake provider doesn\'t have')
+  })
+
+  test("repo panes need a label and a command", () => {
+    const panes = (text: string) => root(BASE + `[profiles.a.repo.app]\npanes = [${text}]\n`)
+    const settings = panes('{ label = "dev", command = " ./dev.sh " }, { label = "db_2-x", command = "docker compose up db" }').profile("a").settings
+    expect(settings.repoPanes).toEqual({ app: [{ label: "dev", command: "./dev.sh" }, { label: "db_2-x", command: "docker compose up db" }] })
+    expect(settings.repoPanes["other"]).toBeUndefined()
+    expect(root(BASE).profile("a").settings.repoPanes).toEqual({})
+
+    for (const bad of ['{ label = "has space", command = "x" }', '{ label = "dev", command = "" }', '{ label = "dev", command = "   " }', '{ command = "x" }', '{ label = "-dash-first", command = "x" }', '"just a string"']) {
+      expect(refusal(() => panes(bad).profile("a"))).toStartWith("profile a: panes of repo app need a label (letters, digits, - and _) and a command, got ")
+    }
+    // One bad pane among good ones is still refused, and the message shows which.
+    expect(refusal(() => panes('{ label = "dev", command = "x" }, { label = "has space", command = "y" }').profile("a"))).toEndWith('got {"label":"has space","command":"y"}')
+  })
+
+  test("the commit author: the host's, unless the file says otherwise, key by key", () => {
+    expect(root(BASE).profile("a").settings.git).toEqual({ name: "Host Person", email: "host@example.com" })
+    expect(root(BASE + '[profiles.a.git]\nname = "auto"\nemail = "auto"\n').profile("a").settings.git).toEqual({ name: "Host Person", email: "host@example.com" })
+    expect(root(BASE + '[profiles.a.git]\nemail = "me@work.example"\n').profile("a").settings.git).toEqual({ name: "Host Person", email: "me@work.example" })
+    expect(root('[defaults.git]\nname = "Team"\n' + BASE + '[profiles.a.git]\nemail = "me@work.example"\n').profile("a").settings.git).toEqual({ name: "Team", email: "me@work.example" })
+  })
+
+  test("the remaining sandbox and workspace settings map onto the profile", () => {
+    const profile = root(
+      BASE +
+        '[profiles.a.sandbox]\ncpu = 8.0\nmemory = 32768\ntimeout_hours = 12\nidle_minutes = 5\nkeep_snapshots = 4\nregion = "us-east"\n' +
+        '[profiles.a.workspace]\nrepo = "acme/api"\nrepos = ["acme/web", "https://git.example/tools.git"]\n' +
+        '[defaults.welcome]\nenabled = false\n[profiles.a.welcome]\nprompt = "say hi"\n',
+    ).profile("a")
+    expect(profile.settings).toMatchObject({
+      cpu: 8, memoryMiB: 32768, timeoutHours: 12, idleMinutes: 5, keepSnapshots: 4, region: "us-east",
+      repo: "acme/api", repos: ["acme/web", "https://git.example/tools.git"],
+      welcome: { enabled: false, prompt: "say hi" },
+    })
+  })
+
+  test("sections switch the built-in plugins on and off", () => {
+    const usual = ids(root(BASE).profile("a"))
+    for (const id of ["tailscale", "codex", "claude", "nvim", "rex", "t3"]) expect(usual).toContain(id)
+    for (const id of ["gateway", "github", "docker", "tunnel", "tailscale-ssh"]) expect(usual).not.toContain(id)
+    // Codex comes before Claude: the order of the first-boot layout.
+    expect(usual.indexOf("codex")).toBeLessThan(usual.indexOf("claude"))
+
+    const changed = root(
+      BASE +
+        "[profiles.a.agents]\nclaude = false\n[profiles.a.editor]\nnvim = false\n[profiles.a.rex]\nenabled = false\n[profiles.a.github]\nenabled = true\n" +
+        '[profiles.a.models]\nopenai_base_url = "https://gateway:8318/v1"\n' +
+        '[[profiles.a.egress.header]]\ndomain = "api.example.com"\nsecret = "sbx-example"\nheaders = { Authorization = "Bearer $TOKEN" }\n',
+    ).profile("a")
+    for (const id of ["tailscale", "codex", "t3", "gateway", "github", "egress-api.example.com"]) expect(ids(changed)).toContain(id)
+    for (const id of ["claude", "nvim", "rex"]) expect(ids(changed)).not.toContain(id)
+    expect(new Set(ids(changed)).size).toBe(ids(changed).length)
+  })
+})
+
+// ---------------------------------------------------------------- sbxctl.config.ts
+
+describe("config as code", () => {
+  const provider = fakeProvider({ name: "fake", description: "Fake default" }).definition
+  const other = fakeProvider({ name: "fake", description: "Fake of the profile" }).definition
+
+  test("defineConfig hands the configuration back as written", () => {
+    const input = { profiles: { work: { provider } } }
+    expect(defineConfig(input)).toBe(input)
+  })
+
+  test("the profiles, in order, and the default profile", () => {
+    const profiles = { work: { provider }, personal: { provider } }
+    expect(rootFromInput("/somewhere/sbxctl.config.ts", defineConfig({ profiles }))).toMatchObject({ path: "/somewhere/sbxctl.config.ts", names: ["work", "personal"], defaultProfile: "work" })
+    expect(rootFromInput("x", defineConfig({ defaultProfile: "personal", profiles })).defaultProfile).toBe("personal")
+    expect(rootFromInput("x", defineConfig({ profiles: {} }))).toMatchObject({ names: [], defaultProfile: "" })
+  })
+
+  test("the defaults' plugins come before a profile's own, and falsy entries are dropped", () => {
+    const [a, b, c, d] = ["a", "b", "c", "d"].map((id) => plugin(id))
+    const enabled = false as boolean
+    const r = rootFromInput(
+      "x",
+      defineConfig({
+        defaults: { provider, git: GIT, plugins: [a, false, null, b, undefined] },
+        profiles: { work: { plugins: [enabled && d, c, null, undefined] }, bare: {}, alone: { plugins: [d] } },
+      }),
+    )
+    expect(ids(r.profile("work"))).toEqual(["a", "b", "c"])
+    expect(ids(r.profile("bare"))).toEqual(["a", "b"])
+    expect(ids(r.profile("alone"))).toEqual(["a", "b", "d"])
+    // The plugins themselves, not copies.
+    expect(r.profile("work").plugins).toEqual([a!, b!, c!])
+    expect(r.profile("work").plugins[2]).toBe(c!)
+    // No defaults at all: just the profile's.
+    expect(ids(rootFromInput("x", { profiles: { p: { provider, git: GIT, plugins: [c, false, a] } } }).profile("p"))).toEqual(["c", "a"])
+    expect(ids(rootFromInput("x", { profiles: { p: { provider, git: GIT } } }).profile("p"))).toEqual([])
+  })
+
+  test("settings: built-in defaults <- defaults <- the profile", () => {
+    const r = rootFromInput(
+      "x",
+      defineConfig({
+        defaults: { provider, git: GIT, cpu: 2, idleMinutes: 10, region: "us-east", repo: "acme/api", repos: ["acme/web"], runtime: "gvisor" },
+        profiles: {
+          work: { memoryMiB: 16384, idleMinutes: 5, region: "eu-west", repos: [], runtime: "vm", provider: other },
+          bare: {},
+        },
+      }),
+    )
+    const work = r.profile("work")
+    const bare = r.profile("bare")
+    expect(bare.settings).toEqual({
+      cpu: 2, memoryMiB: 8192, timeoutHours: 24, idleMinutes: 10, keepSnapshots: 2, region: "us-east", runtime: "gvisor",
+      git: GIT, welcome: { enabled: true, prompt: "hello world" }, repo: "acme/api", repos: ["acme/web"], repoPanes: {},
+    })
+    expect(work.settings).toMatchObject({ cpu: 2, memoryMiB: 16384, idleMinutes: 5, region: "eu-west", runtime: "vm", repo: "acme/api", repos: [] })
+    expect(bare.provider).toBe(provider)
+    expect(work.provider).toBe(other)
+    expect(work).toMatchObject({ name: "work", dir: join(CONFIG_DIR, "profiles", "work") })
+    // Nothing set anywhere: the built-ins, and no region or runtime at all.
+    const plain = rootFromInput("x", { profiles: { p: { provider, git: GIT } } }).profile("p").settings
+    expect(plain).toEqual({ cpu: 4, memoryMiB: 8192, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 2, git: GIT, welcome: { enabled: true, prompt: "hello world" }, repos: [], repoPanes: {} })
+  })
+
+  test("repo panes: checked like the TOML ones, and a profile's repos are added to the defaults'", () => {
+    const r = rootFromInput(
+      "x",
+      defineConfig({
+        defaults: { provider, git: GIT, repoPanes: { api: [{ label: "dev", command: " make dev " }], web: [{ label: "vite", command: "bun dev" }] } },
+        profiles: { work: { repoPanes: { web: [{ label: "storybook", command: "bun storybook" }], docs: [] } }, bad: { repoPanes: { api: [{ label: "has space", command: "x" }] } } },
+      }),
+    )
+    expect(r.profile("work").settings.repoPanes).toEqual({
+      api: [{ label: "dev", command: "make dev" }],
+      web: [{ label: "storybook", command: "bun storybook" }],
+      docs: [],
+    })
+    expect(refusal(() => r.profile("bad"))).toStartWith("profile bad: panes of repo api need a label")
+  })
+
+  test("what cannot work is refused with the profile named", () => {
+    const r = rootFromInput("x", defineConfig({ profiles: { work: { provider }, orphan: {}, Bad_Name: { provider } } }))
+    expect(refusal(() => r.profile("nope"))).toBe('unknown profile "nope" (configured: work, orphan, Bad_Name; see `sbx profile ls`)')
+    expect(refusal(() => r.profile("orphan"))).toStartWith("profile orphan: needs a sandbox provider")
+    expect(refusal(() => r.profile("Bad_Name"))).toBe("profile Bad_Name: profile names are lowercase letters, digits and dashes (max 20)")
+    expect(refusal(() => rootFromInput("x", { profiles: {} }).profile("work"))).toContain("configured: none")
+  })
+
+  // BUG (src/core/config.ts:87-104): `git` and `welcome` are taken whole from the profile or
+  // from the defaults (`input[key] ?? defaults[key]`), so a profile that sets one key of either
+  // loses the defaults' other key: here the author's name becomes the host's ("Host Person") and
+  // the welcome is switched back on. config.toml layers the same two sections key by key (see
+  // "the commit author" above). Suggested fix: merge them, e.g.
+  // `const git = { ...defaults.git, ...input.git }`, and the same for `welcome`.
+  test.todo("a profile that sets one key of `git` or `welcome` keeps the defaults' other keys", () => {
+    const r = rootFromInput(
+      "x",
+      defineConfig({
+        defaults: { provider, git: { name: "Team", email: "team@example.com" }, welcome: { enabled: false, prompt: "from the defaults" } },
+        profiles: { work: { git: { email: "me@work.example" }, welcome: { prompt: "hi" } } },
+      }),
+    )
+    expect(r.profile("work").settings.git).toEqual({ name: "Team", email: "me@work.example" })
+    expect(r.profile("work").settings.welcome).toEqual({ enabled: false, prompt: "hi" })
+  })
+
+  // BUG (src/plugins/tailscale/index.ts:22-30 with src/core/config.ts:94): a plugin listed in
+  // `defaults.plugins` is one object shared by every profile, and the tailscale plugin keeps the
+  // tag and hostname prefix it derives from the profile's name in variables of that object, set
+  // by `register`. Making a second profile's engine in the same process (as `sbx reap` does for
+  // every profile with something awake) overwrites them: profile work then answers
+  // "personal-api" and "tag:personal-sandbox". config.toml is not affected (it builds new
+  // plugins for each profile). Suggested fix: keep nothing per profile in the plugin; derive
+  // both from `ctx.profile.name` in the hooks that need them.
+  test.todo("a plugin shared through the defaults does not carry one profile's names into another", async () => {
+    const shared = tailscale({ tailnet: "example.ts.net", oauthFile: OAUTH_FILE })
+    const r = rootFromInput("x", defineConfig({ defaults: { provider, git: GIT, plugins: [shared] }, profiles: { work: {}, personal: {} } }))
+    const work = await engineWith(r.profile("work"), ["tailscale"])
+    expect(work.context.registry.network?.hostname("api")).toBe("work-api")
+    const personal = await engineWith(r.profile("personal"), ["tailscale"])
+    expect(personal.context.registry.network?.hostname("api")).toBe("personal-api")
+    expect(work.context.registry.network?.hostname("api")).toBe("work-api")
+    expect((await Effect.runPromise(work.plan("api"))).guest.env).toMatchObject({ SBX_TS_HOSTNAME: "work-api", SBX_TS_TAG: "tag:work-sandbox" })
+  })
+})
+
+// ---------------------------------------------------------------- which profile a command runs in
+
+/**
+ * The CLI itself, in a process of its own: its configuration, state and home directory are temp
+ * directories, its provider is the fake one, and the only command run is `plan`, which creates
+ * nothing.
+ */
+describe("which profile a command runs in", () => {
+  const home = join(TMP, "cli-home")
+  const env = { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: join(TMP, "cli-config"), SBX_STATE_DIR: join(TMP, "cli-state") }
+  const bun = (...args: string[]) => {
+    const done = spawnSync(process.execPath, args, { env, cwd: home, encoding: "utf8", timeout: 30_000 })
+    return { code: done.status, stdout: done.stdout, stderr: done.stderr }
+  }
+  const sbx = (...args: string[]) => bun(join(REPO, "src/cli.ts"), ...args)
+  /** The profile `sbx plan ...` ran in. */
+  const planned = (...args: string[]) => {
+    const done = sbx("plan", ...args, "--json")
+    expect(done.stderr).toBe("")
+    expect(done.code).toBe(0)
+    return (JSON.parse(done.stdout) as { profile: string; provider: string }).profile
+  }
+
+  beforeAll(() => {
+    for (const dir of [home, env.SBX_CONFIG_DIR]) mkdirSync(dir)
+    writeFileSync(
+      join(env.SBX_CONFIG_DIR, "sbxctl.config.ts"),
+      `import { fakeProvider } from ${JSON.stringify(join(REPO, "test/fake-provider.ts"))}
+const git = { name: "Test Person", email: "test@example.com" }
+export default {
+  defaultProfile: "personal",
+  profiles: {
+    work: { provider: fakeProvider({ name: "fake-work" }).definition, git },
+    personal: { provider: fakeProvider({ name: "fake-personal" }).definition, git },
+  },
+}
+`,
+    )
+    // A workspace that exists already, in the profile that is not the default.
+    const seed = join(TMP, "seed-state.ts")
+    writeFileSync(seed, `import { Store } from ${JSON.stringify(join(REPO, "src/core/state.ts"))}\nnew Store().create("t2", "work", null, null, "/work/work")\n`)
+    expect(bun(seed)).toEqual({ code: 0, stdout: "", stderr: "" })
+  })
+
+  test("an existing workspace's own profile, whatever the default is", () => {
+    expect(planned("t2")).toBe("work")
+    expect(planned("t2", "-p", "work")).toBe("work")
+  })
+
+  test("--profile for anything new, before or after the command", () => {
+    expect(planned("new", "-p", "work")).toBe("work")
+    expect(planned("new", "--profile=work")).toBe("work")
+    const before = sbx("--profile", "work", "plan", "new", "--json")
+    expect(JSON.parse(before.stdout)).toMatchObject({ workspace: "new", profile: "work", provider: "Fake fake-work" })
+  })
+
+  test("else the configuration's default profile", () => {
+    expect(planned("new")).toBe("personal")
+  })
+
+  test("asking for a workspace in a profile it does not belong to is refused", () => {
+    const done = sbx("plan", "t2", "-p", "personal", "--json")
+    expect(done.code).toBe(1)
+    expect(done.stdout).toBe("")
+    expect(done.stderr).toContain("t2 belongs to profile work, not personal")
+  })
+
+  test("an unknown profile is refused by name", () => {
+    const done = sbx("plan", "new", "-p", "nope", "--json")
+    expect(done.code).toBe(1)
+    expect(done.stderr).toContain('unknown profile "nope" (configured: work, personal')
+  })
+})

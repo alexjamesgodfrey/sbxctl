@@ -1,0 +1,386 @@
+/**
+ * The guest bundle (src/core/guest.ts): what `assemble` puts together from the plugins'
+ * contributions, and the upload script, which is run here for real with bash against a temp
+ * directory standing in for the sandbox's /run/sbx.
+ */
+import { afterAll, describe, expect, test } from "bun:test"
+import { spawn, spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import type { GuestContribution } from "../src/core/plugin.ts"
+import { readUpload } from "./fake-provider.ts"
+
+// core/host.ts reads these when it is first imported: point them at a temp dir before that.
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-guest-test-")))
+process.env.SBX_CONFIG_DIR = join(TMP, "config")
+process.env.SBX_STATE_DIR = join(TMP, "state")
+const { assemble, uploadScript, waitThenBoot } = await import("../src/core/guest.ts")
+
+afterAll(() => rmSync(TMP, { recursive: true, force: true }))
+
+const one = (guest: GuestContribution, plugin = "one") => [{ plugin, guest }]
+const file = (bundle: { files: ReadonlyMap<string, { content: string; mode: string }> }, path: string) => {
+  const found = bundle.files.get(path)
+  if (!found) throw new Error(`${path} is not in the bundle (it has ${[...bundle.files.keys()].join(", ")})`)
+  return found
+}
+
+// ---------------------------------------------------------------- a stand-in for /run/sbx
+
+let roots = 0
+/** A fresh directory to play the sandbox's /run/sbx. */
+const newRoot = () => {
+  const root = join(TMP, `run-sbx-${++roots}`)
+  mkdirSync(root)
+  return root
+}
+
+/**
+ * The same script with /run/sbx moved to `root`. File contents travel as base64 between the
+ * heredoc markers and are left alone (base64 text may contain "/run/sbx" by chance).
+ */
+const relocate = (script: string, root: string) => {
+  if (!root.startsWith(`${TMP}/`)) throw new Error(`refusing to run a guest script outside the test's temp dir: ${root}`)
+  let payload = false
+  return script
+    .split("\n")
+    .map((line) => {
+      if (payload) {
+        if (line === "SBX_B64") payload = false
+        return line
+      }
+      if (line.endsWith("<<'SBX_B64'")) payload = true
+      return line.replaceAll("/run/sbx", root)
+    })
+    .join("\n")
+}
+
+/** Run an upload script as the engine does (`bash -s`, the script on stdin), against `root`. */
+const apply = (script: string, root: string) => {
+  const moved = relocate(script, root)
+  // Nothing may be left that points at the real /run/sbx of this machine.
+  expect(moved.split("\n").filter((line) => /^(rm|mkdir|touch|chmod|base64) /.test(line) && line.includes("/run/sbx"))).toEqual([])
+  const done = spawnSync("bash", ["-s"], { input: moved, encoding: "utf8" })
+  return { code: done.status, stderr: done.stderr, stdout: done.stdout }
+}
+
+const mode = (path: string) => (statSync(path).mode & 0o777).toString(8)
+const files = (entries: Record<string, string | [content: string, mode: string]>) =>
+  new Map(Object.entries(entries).map(([path, value]) => [path, typeof value === "string" ? { content: value, mode: "600" } : { content: value[0], mode: value[1] }]))
+
+/** Source an env file the way the runner does and report the values bash ends up with. */
+const sourced = (envFile: string, names: ReadonlyArray<string>) => {
+  const done = spawnSync("bash", ["-c", 'set -a; . "$1"; set +a; shift; for name in "$@"; do printf "%s\\0" "${!name-<unset>}"; done', "_", envFile, ...names], { encoding: "utf8" })
+  expect(done.stderr).toBe("")
+  expect(done.status).toBe(0)
+  const values = done.stdout.split("\0").slice(0, -1)
+  return Object.fromEntries(names.map((name, i) => [name, values[i]]))
+}
+
+// ---------------------------------------------------------------- assemble
+
+describe("assemble", () => {
+  test("every bundle has the runner, the stop script and the environment", () => {
+    const bundle = assemble({ SBX_NAME: "api" }, [])
+    expect([...bundle.files.keys()].sort()).toEqual(["/run/sbx/boot.sh", "/run/sbx/env", "/run/sbx/stop.sh"])
+    expect(file(bundle, "/run/sbx/boot.sh")).toEqual({ content: readFileSync(join(import.meta.dir, "../src/core/guest/runner.sh"), "utf8"), mode: "700" })
+    expect(file(bundle, "/run/sbx/stop.sh")).toEqual({ content: readFileSync(join(import.meta.dir, "../src/core/guest/stop.sh"), "utf8"), mode: "700" })
+    expect(file(bundle, "/run/sbx/env")).toEqual({ content: "SBX_NAME='api'\n", mode: "600" })
+    expect(bundle.env).toEqual({ SBX_NAME: "api" })
+    expect(bundle.secretNames).toEqual([])
+  })
+
+  test("steps land where the runner looks for them, by kind, order and name", () => {
+    const bundle = assemble(
+      {},
+      one({
+        steps: [
+          { kind: "boot", order: 20, name: "name", script: "echo boot" },
+          { kind: "boot", order: 5, name: "early", script: "echo early" },
+          { kind: "post", order: 10, name: "setup", script: "echo post" },
+          { kind: "stop", order: 40, name: "name", script: "echo stop" },
+          { kind: "stop", name: "unordered", script: "echo middle" },
+          { kind: "off", name: "name", script: "echo off" },
+          { kind: "off", order: 7, name: "numbered", script: "echo off too" },
+        ],
+      }),
+    )
+    const steps = Object.fromEntries([...bundle.files].filter(([path]) => path.includes(".d/")).map(([path, f]) => [path, f]))
+    expect(steps).toEqual({
+      "/run/sbx/boot.d/20-name.sh": { content: "echo boot", mode: "700" },
+      "/run/sbx/boot.d/05-early.sh": { content: "echo early", mode: "700" },
+      "/run/sbx/post.d/10-setup.sh": { content: "echo post", mode: "700" },
+      "/run/sbx/stop.d/40-name.sh": { content: "echo stop", mode: "700" },
+      "/run/sbx/stop.d/50-unordered.sh": { content: "echo middle", mode: "700" },
+      // An `off` step is found by its plugin's name alone; an order means nothing there.
+      "/run/sbx/off.d/name.sh": { content: "echo off", mode: "700" },
+      "/run/sbx/off.d/numbered.sh": { content: "echo off too", mode: "700" },
+    })
+  })
+
+  test("files keep their content and mode; the default mode is private", () => {
+    const bundle = assemble(
+      {},
+      one({
+        files: [
+          { path: "/run/sbx/agents.json", content: "[]" },
+          { path: "/run/sbx/tool.sh", content: "#!/bin/sh\n", mode: "755" },
+          { path: "/etc/elsewhere.conf", content: "x = 1\n", mode: "644" },
+        ],
+      }),
+    )
+    expect(file(bundle, "/run/sbx/agents.json")).toEqual({ content: "[]", mode: "600" })
+    expect(file(bundle, "/run/sbx/tool.sh")).toEqual({ content: "#!/bin/sh\n", mode: "755" })
+    expect(file(bundle, "/etc/elsewhere.conf")).toEqual({ content: "x = 1\n", mode: "644" })
+  })
+
+  test("the env file has the public and the one-shot values; `env` has the public ones only", () => {
+    const bundle = assemble({ SBX_NAME: "api", SBX_REPO: "" }, [
+      { plugin: "net", guest: { env: { SBX_NETWORK: "tailscale", SBX_TS_HOSTNAME: "work-api" }, secretEnv: { TS_AUTHKEY: "tskey-auth-one-shot" } } },
+      { plugin: "agent", guest: { env: { ANTHROPIC_BASE_URL: "https://gateway.example:8318" }, secretEnv: { PAIRING_CODE: "123456" } } },
+    ])
+    expect(bundle.env).toEqual({ SBX_NAME: "api", SBX_REPO: "", SBX_NETWORK: "tailscale", SBX_TS_HOSTNAME: "work-api", ANTHROPIC_BASE_URL: "https://gateway.example:8318" })
+    expect(bundle.secretNames).toEqual(["TS_AUTHKEY", "PAIRING_CODE"])
+    expect(JSON.stringify(bundle.env)).not.toContain("tskey-auth-one-shot")
+    expect(JSON.stringify(bundle.env)).not.toContain("123456")
+    expect(file(bundle, "/run/sbx/env")).toEqual({
+      content:
+        "SBX_NAME='api'\nSBX_REPO=''\nSBX_NETWORK='tailscale'\nSBX_TS_HOSTNAME='work-api'\nANTHROPIC_BASE_URL='https://gateway.example:8318'\n" +
+        "TS_AUTHKEY='tskey-auth-one-shot'\nPAIRING_CODE='123456'\n",
+      mode: "600",
+    })
+    // The one-shot values are in that file and nowhere else.
+    for (const [path, f] of bundle.files) if (path !== "/run/sbx/env") expect(f.content).not.toContain("tskey-auth-one-shot")
+  })
+
+  test("a later plugin's setting replaces an earlier one's", () => {
+    const bundle = assemble({ SBX_NAME: "api" }, [
+      { plugin: "first", guest: { env: { EDITOR: "vi", ONLY_FIRST: "1" } } },
+      { plugin: "second", guest: { env: { EDITOR: "nvim" } } },
+    ])
+    expect(bundle.env).toEqual({ SBX_NAME: "api", EDITOR: "nvim", ONLY_FIRST: "1" })
+  })
+
+  test("whatever a value contains, bash reads it back unchanged and runs none of it", () => {
+    const canary = join(TMP, "canary")
+    const values = {
+      PLAIN: "hello world",
+      EMPTY: "",
+      SINGLE: "it's got 'single' quotes",
+      DOUBLE: 'say "hi"',
+      DOLLAR: "$HOME ${PATH} $(touch " + canary + ") `touch " + canary + "`",
+      BACKSLASH: "a\\b\\n \\",
+      LINES: "first line\nsecond line\n\nfourth\n",
+      EDGES: "  padded  ",
+      GLOB: "* ? [a-z] ~ ! # ; & | < > ( )",
+      UNICODE: "héllo ✓ 日本語",
+      DASH: "-n --flag",
+      EQUALS: "a=b=c",
+    }
+    const secret = { ONE_SHOT: "s3cr'et $(touch " + canary + ")" }
+    const bundle = assemble({ SBX_WELCOME_PROMPT: "say 'hello world'" }, one({ env: values, secretEnv: secret }))
+    const envFile = join(TMP, "env-under-test")
+    writeFileSync(envFile, file(bundle, "/run/sbx/env").content)
+    const expected = { SBX_WELCOME_PROMPT: "say 'hello world'", ...values, ...secret }
+    expect(sourced(envFile, Object.keys(expected))).toEqual(expected)
+    expect(existsSync(canary)).toBe(false)
+  })
+
+  test("a one-shot value named SBX_* is refused: those names are kept in the snapshot", () => {
+    expect(() => assemble({}, one({ secretEnv: { SBX_TS_AUTHKEY: "tskey" } }, "net"))).toThrow("net: one-shot value SBX_TS_AUTHKEY must not be named SBX_*")
+    // Lowercase, or SBX somewhere else in the name, is not that prefix.
+    expect(assemble({}, one({ secretEnv: { sbx_key: "a", MY_SBX_KEY: "b", SBXKEY: "c" } })).secretNames).toEqual(["sbx_key", "MY_SBX_KEY", "SBXKEY"])
+    // As a public setting the name is fine.
+    expect(assemble({}, one({ env: { SBX_TS_HOSTNAME: "work-api" } })).env).toEqual({ SBX_TS_HOSTNAME: "work-api" })
+  })
+
+  describe("the same path from two places is refused", () => {
+    const clash = (first: GuestContribution, second: GuestContribution) => () => assemble({}, [{ plugin: "first", guest: first }, { plugin: "second", guest: second }])
+
+    test("two plugins, one file", () => {
+      expect(clash({ files: [{ path: "/run/sbx/shared.json", content: "1" }] }, { files: [{ path: "/run/sbx/shared.json", content: "2" }] })).toThrow(
+        "second: /run/sbx/shared.json is already provided by another plugin",
+      )
+    })
+
+    test("two plugins, one step", () => {
+      const step = { kind: "boot", order: 20, name: "network", script: "true" } as const
+      expect(clash({ steps: [step] }, { steps: [step] })).toThrow("second: /run/sbx/boot.d/20-network.sh is already provided by another plugin")
+      // An `off` step has no order to tell two apart.
+      expect(clash({ steps: [{ kind: "off", order: 1, name: "network", script: "true" }] }, { steps: [{ kind: "off", order: 2, name: "network", script: "true" }] })).toThrow(
+        "second: /run/sbx/off.d/network.sh is already provided by another plugin",
+      )
+    })
+
+    test("a file where another plugin's step goes", () => {
+      expect(clash({ files: [{ path: "/run/sbx/boot.d/20-network.sh", content: "true" }] }, { steps: [{ kind: "boot", order: 20, name: "network", script: "true" }] })).toThrow(
+        "second: /run/sbx/boot.d/20-network.sh is already provided by another plugin",
+      )
+    })
+
+    test("a plugin's file where the runner, the stop script or the environment goes", () => {
+      for (const path of ["/run/sbx/boot.sh", "/run/sbx/stop.sh", "/run/sbx/env"]) {
+        expect(() => assemble({}, one({ files: [{ path, content: "mine" }] }, "greedy"))).toThrow(`${path} is already provided`)
+      }
+    })
+
+    test("but the same order and name in different kinds, or the same name at different orders, is fine", () => {
+      const bundle = assemble({}, [
+        { plugin: "first", guest: { steps: [{ kind: "boot", order: 20, name: "network", script: "a" }, { kind: "stop", order: 20, name: "network", script: "b" }] } },
+        { plugin: "second", guest: { steps: [{ kind: "boot", order: 21, name: "network", script: "c" }, { kind: "post", order: 20, name: "network", script: "d" }] } },
+      ])
+      expect([...bundle.files.keys()].filter((p) => p.includes(".d/")).sort()).toEqual([
+        "/run/sbx/boot.d/20-network.sh", "/run/sbx/boot.d/21-network.sh", "/run/sbx/post.d/20-network.sh", "/run/sbx/stop.d/20-network.sh",
+      ])
+    })
+  })
+})
+
+// ---------------------------------------------------------------- uploadScript
+
+describe("uploadScript", () => {
+  test("writes every file with its content and mode", () => {
+    const root = newRoot()
+    const big = "0123456789abcdef".repeat(20_000) // 320 kB, one long base64 line
+    const contents: Record<string, [string, string]> = {
+      "/run/sbx/plain.txt": ["plain\n", "600"],
+      "/run/sbx/no-newline": ["no newline at the end", "644"],
+      "/run/sbx/empty": ["", "600"],
+      "/run/sbx/script.sh": ["#!/usr/bin/env bash\necho \"$1\" 'two' `three` $(four)\n", "700"],
+      "/run/sbx/tool": ["#!/bin/sh\nexit 0\n", "755"],
+      "/run/sbx/crlf.txt": ["one\r\ntwo\r\n", "600"],
+      "/run/sbx/unicode.txt": ["héllo ✓ 日本語\n", "600"],
+      // Would end the heredoc early if contents were sent as they are.
+      "/run/sbx/heredoc.txt": ["before\nSBX_B64\nafter\nEOF\n", "600"],
+      "/run/sbx/big.bin": [big, "600"],
+      "/run/sbx/deep/er/still/nested.json": ['{"a":1}', "640"],
+      "/run/sbx/odd dir/it's here.txt": ["quoted path\n", "600"],
+    }
+    const result = apply(uploadScript(files(contents)), root)
+    expect(result).toEqual({ code: 0, stderr: "", stdout: "" })
+    for (const [path, [content, wanted]] of Object.entries(contents)) {
+      const local = path.replace("/run/sbx", root)
+      expect(readFileSync(local, "utf8")).toBe(content)
+      expect(`${path} ${mode(local)}`).toBe(`${path} ${wanted}`)
+    }
+  })
+
+  test("directories it has to make are private", () => {
+    const root = newRoot()
+    expect(apply(uploadScript(files({ "/run/sbx/boot.d/20-step.sh": ["true\n", "700"] })), root).code).toBe(0)
+    expect(mode(join(root, "boot.d"))).toBe("700")
+  })
+
+  test("for a boot: clears what an earlier boot left, then raises the flag", () => {
+    const root = newRoot()
+    mkdirSync(join(root, "boot.d"))
+    writeFileSync(join(root, "boot.d/99-gone-plugin.sh"), "echo should not run again\n")
+    writeFileSync(join(root, "state"), "ready\n")
+    writeFileSync(join(root, "go-earlierboot"), "")
+    const script = uploadScript(files({ "/run/sbx/boot.sh": ["echo boot\n", "700"], "/run/sbx/boot.d/20-step.sh": ["true\n", "700"] }), { flag: "/run/sbx/go-0a1b2c" })
+    expect(apply(script, root)).toEqual({ code: 0, stderr: "", stdout: "" })
+    expect(readdirSync(root).sort()).toEqual(["boot.d", "boot.sh", "go-0a1b2c"])
+    expect(readdirSync(join(root, "boot.d"))).toEqual(["20-step.sh"])
+    // The sandbox starts on the flag, so it must be the very last thing written.
+    expect(script.trimEnd().split("\n").at(-1)).toBe("touch '/run/sbx/go-0a1b2c'")
+  })
+
+  test("for a boot: an upload that fails part-way does not raise the flag", () => {
+    const root = newRoot()
+    // The second file needs a directory where the first one is a file.
+    const script = uploadScript(files({ "/run/sbx/thing": "a file\n", "/run/sbx/thing/inside": "cannot be written\n", "/run/sbx/later": "never reached\n" }), { flag: "/run/sbx/go-0a1b2c" })
+    const result = apply(script, root)
+    expect(result.code).not.toBe(0)
+    expect(result.stderr).not.toBe("")
+    expect(readdirSync(root)).toEqual(["thing"])
+  })
+
+  test("without a boot (`sbx setup`): adds to what is there, and raises no flag", () => {
+    const root = newRoot()
+    writeFileSync(join(root, "state"), "ready\n")
+    writeFileSync(join(root, "run-setup.sh"), "old\n")
+    const script = uploadScript(files({ "/run/sbx/run-setup.sh": ["new\n", "700"], "/run/sbx/setup/profile.sh": ["echo setup\n", "700"] }))
+    expect(apply(script, root).code).toBe(0)
+    expect(readdirSync(root).sort()).toEqual(["run-setup.sh", "setup", "state"])
+    expect(readFileSync(join(root, "run-setup.sh"), "utf8")).toBe("new\n")
+    expect(readFileSync(join(root, "state"), "utf8")).toBe("ready\n")
+    expect(script).not.toContain("touch ")
+    expect(script).not.toContain("rm -rf")
+  })
+
+  test("a whole bundle arrives as the runner expects it", () => {
+    const root = newRoot()
+    const bundle = assemble({ SBX_NAME: "api", SBX_WELCOME_PROMPT: "say 'hi'\nthen stop" }, [
+      { plugin: "net", guest: { env: { SBX_NETWORK: "tailscale" }, secretEnv: { TS_AUTHKEY: "tskey-auth-one-shot" }, steps: [{ kind: "boot", order: 20, name: "net", script: "echo net\n" }, { kind: "stop", order: 50, name: "net", script: "echo bye\n" }] } },
+      { plugin: "repo", guest: { files: [{ path: "/run/sbx/agents.json", content: "[]" }], steps: [{ kind: "boot", order: 5, name: "repo", script: "echo repo\n" }, { kind: "boot", order: 60, name: "late", script: "echo late\n" }, { kind: "post", order: 10, name: "setup", script: "echo setup\n" }, { kind: "off", name: "repo", script: "echo off\n" }] } },
+    ])
+    expect(apply(uploadScript(bundle.files, { flag: "/run/sbx/go-0a1b2c" }), root)).toEqual({ code: 0, stderr: "", stdout: "" })
+
+    for (const [path, wanted] of bundle.files) {
+      const local = path.replace("/run/sbx", root)
+      expect(readFileSync(local, "utf8")).toBe(wanted.content)
+      expect(`${path} ${mode(local)}`).toBe(`${path} ${wanted.mode}`)
+    }
+    expect(mode(join(root, "env"))).toBe("600")
+    expect(sourced(join(root, "env"), ["SBX_NAME", "SBX_WELCOME_PROMPT", "SBX_NETWORK", "TS_AUTHKEY"])).toEqual({
+      SBX_NAME: "api", SBX_WELCOME_PROMPT: "say 'hi'\nthen stop", SBX_NETWORK: "tailscale", TS_AUTHKEY: "tskey-auth-one-shot",
+    })
+    // The runner takes the steps in the order of this glob.
+    const inOrder = spawnSync("bash", ["-c", 'for step in "$1"/boot.d/*.sh; do basename "$step"; done', "_", root], { encoding: "utf8" }).stdout.trim().split("\n")
+    expect(inOrder).toEqual(["05-repo.sh", "20-net.sh", "60-late.sh"])
+    expect(readdirSync(join(root, "post.d"))).toEqual(["10-setup.sh"])
+    expect(readdirSync(join(root, "stop.d"))).toEqual(["50-net.sh"])
+    expect(readdirSync(join(root, "off.d"))).toEqual(["repo.sh"])
+  })
+
+  test("the test double reads an upload back the same way bash writes it", () => {
+    // test/fake-provider.ts records uploads without running them; keep it honest against bash.
+    const root = newRoot()
+    const contents = files({ "/run/sbx/a.txt": ["a\n", "644"], "/run/sbx/empty": "", "/run/sbx/odd dir/it's.sh": ["echo 'x'\n", "700"] })
+    const script = uploadScript(contents, { flag: "/run/sbx/go-0a1b2c" })
+    expect(apply(script, root).code).toBe(0)
+    const read = readUpload(script)
+    expect(read.flag).toBe("/run/sbx/go-0a1b2c")
+    expect(read.clears).toBe(true)
+    expect([...read.files]).toEqual([...contents])
+    for (const [path, f] of read.files) expect(readFileSync(path.replace("/run/sbx", root), "utf8")).toBe(f.content)
+    expect(readUpload(uploadScript(contents))).toMatchObject({ flag: null, clears: false })
+  })
+})
+
+// ---------------------------------------------------------------- the sandbox's main command
+
+describe("waitThenBoot", () => {
+  const until = async (check: () => boolean, what: string, ms = 5000) => {
+    const deadline = Date.now() + ms
+    while (!check()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
+      await new Promise((r) => setTimeout(r, 20))
+    }
+  }
+
+  test("waits for this boot's flag, not an earlier boot's, then runs the uploaded runner", async () => {
+    const root = join(TMP, "run-sbx-main") // the command makes it itself
+    const started = join(TMP, "main-started")
+    const [shell, flag, line] = waitThenBoot("0a1b2c")
+    expect([shell, flag]).toEqual(["bash", "-c"])
+    const main = spawn("bash", ["-c", relocate(line!, root)], { stdio: "ignore" })
+    try {
+      await until(() => existsSync(root), "the command to make its directory")
+      // A flag left by an earlier boot, and the runner already in place: still nothing may start.
+      writeFileSync(join(root, "go-earlierboot"), "")
+      writeFileSync(join(root, "boot.sh"), `echo early > '${started}'\n`)
+      await new Promise((r) => setTimeout(r, 700))
+      expect(existsSync(started)).toBe(false)
+      expect(main.exitCode).toBeNull()
+
+      const upload = uploadScript(files({ "/run/sbx/boot.sh": [`echo "ran as $0" > '${started}'\n`, "700"] }), { flag: "/run/sbx/go-0a1b2c" })
+      expect(apply(upload, root).code).toBe(0)
+      await until(() => existsSync(started) && readFileSync(started, "utf8") !== "", "the runner to start")
+      expect(readFileSync(started, "utf8")).toBe(`ran as ${root}/boot.sh\n`)
+    } finally {
+      main.kill("SIGKILL")
+    }
+  })
+})
