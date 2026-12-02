@@ -11,7 +11,6 @@ import net, { type AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import zlib from "node:zlib"
-import type { ProfileContext } from "../src/core/plugin.ts"
 import type { GatewayServer } from "../src/plugins/gateway/server.ts"
 
 // core/host.ts reads these when it is first imported (the gateway plugin imports it): point them
@@ -20,7 +19,6 @@ const TMP = mkdtempSync(join(tmpdir(), "sbx-gateway-test-"))
 process.env.SBX_CONFIG_DIR = join(TMP, "config")
 process.env.SBX_STATE_DIR = join(TMP, "state")
 const { startGateway } = await import("../src/plugins/gateway/server.ts")
-const { gateway: gatewayPlugin } = await import("../src/plugins/gateway/index.ts")
 
 const REAL_KEY = "real-key-0123456789"
 const CLIENT_KEY = "sbx-placeholder-from-the-sandbox"
@@ -459,19 +457,8 @@ describe("upstream trouble", () => {
     }
   })
 
-  test("an upstream that does not accept the connection in time gives 502", async () => {
-    // A listener that never accepts would need a full backlog; an address that routes nowhere
-    // is the same thing as far as the gateway can tell. Skipped where that address answers.
-    const why: string[] = []
-    const through = await startGateway({ upstream: "http://10.255.255.1:81", keyFile: KEY_FILE, port: 0, connectTimeoutMs: 300, log: () => {}, problem: (l) => why.push(l) })
-    try {
-      const res = await fetch(`http://127.0.0.1:${through.port}/v1/models`)
-      expect(res.status).toBe(502)
-      expect(why[0]).toMatch(/can't be reached \((no connection within 0\.3s|E[A-Z]+)\)/)
-    } finally {
-      await through.close()
-    }
-  })
+  // Not covered here: an upstream that never accepts the connection (502 after `connectTimeoutMs`).
+  // A connection to localhost is accepted by the kernel at once, and these tests dial nothing else.
 
   test("an upstream that is not an http(s) URL is refused at start", async () => {
     await expect(startGateway({ upstream: "ftp://127.0.0.1:21", keyFile: KEY_FILE, port: 0 })).rejects.toThrow(/must be an http\(s\) URL/)
@@ -521,45 +508,6 @@ describe("the log", () => {
     } finally {
       stdout.mockRestore()
       await plain.close()
-    }
-  })
-})
-
-// ---------------------------------------------------------------- `sbx gateway`
-
-describe("the plugin's gateway command", () => {
-  const context = {} as ProfileContext // the command needs nothing from the profile
-  const command = (options: Parameters<typeof gatewayPlugin>[0]) => gatewayPlugin(options).commands!.find((c) => c.name === "gateway")!
-  const run = (options: Parameters<typeof gatewayPlugin>[0]) => Promise.resolve(command(options).run(context, { values: {}, positionals: [] }) as Promise<void | number>)
-
-  test("is called `gateway`", () => {
-    expect(gatewayPlugin({}).commands?.map((c) => [c.name, c.summary])).toEqual([["gateway", "run the model gateway (next to your model proxy)"]])
-  })
-
-  test("refuses to start without the key file", async () => {
-    await expect(run({ upstream: upstream.url, port: await closedPort(), keyFile: join(TMP, "no-such-key") })).rejects.toThrow(/model key file missing: .*no-such-key/)
-  })
-
-  test("serves with the plugin's upstream, port and key file until it is interrupted", async () => {
-    const port = await closedPort()
-    const stderr = spyOn(process.stderr, "write").mockImplementation(() => true)
-    const stdout = spyOn(process.stdout, "write").mockImplementation(() => true)
-    let over = false
-    try {
-      const running = run({ upstream: upstream.url, port, keyFile: KEY_FILE }).then(() => (over = true))
-      await until(async () => (await fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { "x-api-key": CLIENT_KEY } }).catch(() => null))?.status === 200, "the command's gateway to answer")
-      expect(upstream.last().headers["x-api-key"]).toBe(REAL_KEY)
-      expect(over).toBe(false)
-      expect(stderr.mock.calls.map((call) => String(call[0])).join("")).toContain(`model gateway on http://127.0.0.1:${port} -> ${upstream.url}`)
-      expect(stdout.mock.calls.map((call) => String(call[0])).join("")).toContain("GET /v1/models -> 200 (-)")
-      // What Ctrl-C or `kill` does, without signalling the test runner itself.
-      process.emit("SIGTERM", "SIGTERM")
-      await within(running, "the command to return after the signal")
-      expect(over).toBe(true)
-      expect(await fetch(`http://127.0.0.1:${port}/v1/models`).then(() => "answered", () => "refused")).toBe("refused")
-    } finally {
-      stderr.mockRestore()
-      stdout.mockRestore()
     }
   })
 })

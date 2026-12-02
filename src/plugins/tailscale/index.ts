@@ -4,7 +4,7 @@
  * which is what isolates profiles from each other and from your machines.
  */
 import { run, sleep } from "../../core/host.ts"
-import type { Finding, WorkspacePlugin } from "../../core/plugin.ts"
+import type { Finding, ProfileContext, WorkspacePlugin } from "../../core/plugin.ts"
 import { checkCanMint, credentials, deleteDevice, mintAuthKey, type TailnetAccess } from "./api.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import stop from "./guest/stop.sh" with { type: "text" }
@@ -20,15 +20,18 @@ export interface TailscaleOptions {
 }
 
 export const tailscale = (options: TailscaleOptions): WorkspacePlugin => {
-  let access: TailnetAccess = { tag: options.tag ?? "", oauthFile: options.oauthFile ?? "~/.config/sbx/tailscale-oauth.json" }
-  let prefix = options.hostnamePrefix
-  const hostname = (workspace: string) => `${prefix}${workspace}`
+  // Derived from the profile on every call, never kept: one plugin object may serve several
+  // profiles (a config as code can list it under `defaults.plugins`).
+  const accessOf = (ctx: ProfileContext): TailnetAccess => ({
+    tag: options.tag || `tag:${ctx.profile.name}-sandbox`,
+    oauthFile: options.oauthFile ?? "~/.config/sbx/tailscale-oauth.json",
+  })
+  const hostnameOf = (ctx: ProfileContext) => (workspace: string) => `${options.hostnamePrefix ?? `${ctx.profile.name}-`}${workspace}`
   return {
     id: "tailscale",
     kind: "network",
     register: (ctx) => {
-      access = { ...access, tag: options.tag || `tag:${ctx.profile.name}-sandbox` }
-      prefix = options.hostnamePrefix ?? `${ctx.profile.name}-`
+      const hostname = hostnameOf(ctx)
       ctx.registry.network = {
         kind: "tailscale",
         hostname,
@@ -38,7 +41,8 @@ export const tailscale = (options: TailscaleOptions): WorkspacePlugin => {
         },
       }
     },
-    doctor: async (): Promise<Finding[]> => {
+    doctor: async (ctx): Promise<Finding[]> => {
+      const access = accessOf(ctx)
       const label = `Tailscale OAuth client can add ${access.tag} devices`
       try {
         await checkCanMint(access)
@@ -49,6 +53,8 @@ export const tailscale = (options: TailscaleOptions): WorkspacePlugin => {
     },
     image: () => [{ id: "tailscale", order: 30, commands: ["RUN curl -fsSL https://tailscale.com/install.sh | sh && rm -rf /var/lib/apt/lists/*"] }],
     guest: async (ctx) => {
+      const access = accessOf(ctx)
+      const hostname = hostnameOf(ctx)
       // A device registers once; after that its identity lives in the snapshot. With no snapshot
       // (a first boot, or one that crashed before its first sleep) there is no identity to reuse.
       const state = ctx.state.get()
@@ -98,9 +104,9 @@ export const tailscale = (options: TailscaleOptions): WorkspacePlugin => {
       const node = ctx.state.get().nodeId
       if (typeof node !== "string") return
       try {
-        await deleteDevice(access, node)
+        await deleteDevice(accessOf(ctx), node)
       } catch (e) {
-        throw new Error(`remove ${hostname(ctx.workspace.name)} from the tailnet by hand (${(e as Error).message})`)
+        throw new Error(`remove ${hostnameOf(ctx)(ctx.workspace.name)} from the tailnet by hand (${(e as Error).message})`)
       }
     },
   }

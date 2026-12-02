@@ -4,7 +4,7 @@
  */
 import { Database } from "bun:sqlite"
 import { mkdirSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { STATE_DIR } from "./host.ts"
 
 export type Status = "new" | "awake" | "asleep" | "crashed"
@@ -57,7 +57,7 @@ export class Store {
   readonly db: Database
 
   constructor(path = join(STATE_DIR, "state.db")) {
-    if (path !== ":memory:") mkdirSync(STATE_DIR, { recursive: true })
+    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true })
     this.db = new Database(path)
     this.db.run(SCHEMA)
     const columns = new Set((this.db.query("pragma table_info(workspaces)").all() as Array<{ name: string }>).map((c) => c.name))

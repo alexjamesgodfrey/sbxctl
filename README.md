@@ -5,21 +5,24 @@ command is `sbxctl`, with `sbx` installed alongside as a short alias; the exampl
 not in the sandbox. Nothing goes into your project repos: a workspace is just a name plus a git URL.
 
 ```
-T3 Code / Rex.app (your devices) ── Tailscale HTTPS ──► <prefix><name>.<tailnet>.ts.net
-                                                        Modal sandbox (gVisor)
+T3 Code / Rex.app (your devices) ── Tailscale HTTPS ──► <prefix><name>.<tailnet>
+                                                        Modal sandbox (gVisor, or a VM)
                                                           t3 serve · rex · claude · codex · repo
                                                           sees only placeholder credentials
    GitHub   ◄── Modal egress policy adds the token ───────┤
    AWS      ◄── edge sidecar re-signs SigV4 ──────────────┤  (role assumed via Modal OIDC; no stored keys)
-   models   ◄── your model proxy, via `tailscale serve` ◄──┘  (over the tailnet; the policy is the gate)
+   models   ◄── model gateway adds the proxy's key ◄──────┘  (over the tailnet; the policy is the gate)
 
-broker host (e.g. your Mac):  sbx CLI, state, Modal credentials, `sbx reap` every minute
-model host (always on):       your model proxy (e.g. CLIProxyAPI), so agents keep model access
-                              while the broker host is closed
+broker host (e.g. your Mac):  sbx (a Bun CLI), config, state, Modal credentials, `sbx reap` every minute
+gateway host (always on):     `sbx gateway` in front of your model proxy (e.g. CLIProxyAPI), so agents
+                              keep model access while the broker host is closed
 ```
 
 The broker host is wherever you run `sbx`; it should be the Mac running T3 Code and Rex.app if you want
-automatic pairing. The model host can be the same machine.
+automatic pairing. The gateway host can be the same machine.
+
+sbxctl is written in TypeScript on [Bun](https://bun.sh). Everything specific (Modal, Tailscale, GitHub,
+AWS, the agents, T3, Rex) is a plugin, and you can add your own: see [docs/plugins.md](docs/plugins.md).
 
 ## Profiles
 
@@ -28,43 +31,224 @@ one, and everything that touches credentials or the network comes from it:
 
 | Per profile | Where it lives |
 | --- | --- |
-| Modal workspace + environment | `[profiles.P.modal] profile/environment` (a `~/.modal.toml` profile) |
-| AWS role | `sbx aws-setup -p P --aws-profile X`: Modal OIDC provider + `sbx-<modal profile>-<env>` role in that account |
-| GitHub token, edge CA | Modal Secrets in that profile's Modal workspace (`sbx secret github -p P`, `sbx init -p P`) |
+| Sandbox provider: a Modal workspace + environment | `[profiles.P.modal] profile/environment` (a `~/.modal.toml` profile) |
+| Plugins | the profile's sections in `config.toml`, or its `plugins` list in `sbxctl.config.ts` |
+| AWS role | `sbx aws-setup -p P --aws-profile X`: Modal OIDC provider + role `sbx-P` in that account |
+| GitHub token, OpenAI key, edge CA key | Modal Secrets in that profile's Modal environment (`sbx secret github -p P`, `sbx init -p P`) |
 | Tailnet tag, hostnames, Rex label | `tag:P-sandbox`, `P-<name>` (overridable in `[profiles.P.tailscale]`) |
-| Setup scripts | `~/.config/sbx/profiles/P/setup.sh`, and one per repo in `profiles/P/repos/<repo>/setup.sh` (optional) |
+| Setup scripts, edge CA certificate | `~/.config/sbx/profiles/P/`: `setup.sh`, one per repo in `repos/<repo>/setup.sh` (optional), `edge-ca.crt` |
 | Repo panes | `[profiles.P.repo.<repo>] panes` (optional) |
-| Model proxy, sizing, runtime and Docker, agents, nvim, git author, Rex | shared `[defaults.*]`, overridable per profile |
+| Model gateway, sizing, runtime and Docker, agents, nvim, git author, Rex | shared defaults, overridable per profile |
 
-Config lives in `~/.config/sbx/config.toml` (see [examples/config.toml](examples/config.toml)); every
-option and its default is in [sbxctl/config.py](sbxctl/config.py). Layering: built-in defaults ← `[defaults.*]`
-← `[profiles.P.*]`. `sbx profile show -p P` prints the merged result.
-
-Commands on an existing workspace use its own profile; new ones use `-p P`, else `default_profile`. One
-process serves one profile (Modal's SDK binds its profile at import), so `sbx reap` runs a subprocess per
-profile.
+Commands on an existing workspace use its own profile; new ones use `-p P`, else the default profile.
+Every command runs in one profile; `sbx reap` goes through each profile that has a workspace awake.
+Workspace names are unique across profiles.
 
 Isolation between profiles comes from the tailnet policy: each profile's tag is granted only the model
-proxy's port, so sandboxes of different profiles can't reach each other or your machines.
+gateway's port, so sandboxes of different profiles can't reach each other or your machines.
 
-## Lifecycle
+## Plugins
+
+A profile is a sandbox provider plus a list of plugins. The built-in ones:
+
+| Plugin | Kind | What it does | `config.toml` | `sbxctl.config.ts` | Needs from the provider |
+| --- | --- | --- | --- | --- | --- |
+| workspace | feature | base image, repos cloned into `/work`, setup scripts | always on; `[workspace]`, `[git]` | always on; `repo`, `repos`, `git` | |
+| tailscale | network | the sandbox joins your tailnet as a tagged device, at `https://<prefix><name>.<tailnet>` | `[network] mode = "tailscale"` (default), `[tailscale]` | `tailscale({ tailnet })` | |
+| tunnel | network | the provider's public HTTPS tunnel to T3 instead of a tailnet, for testing; no Rex, no model gateway | `[network] mode = "tunnel"` | `tunnel({ allowCidrs })` | `tunnels` |
+| tailscale-ssh | network | a second tailnet, only for Tailscale SSH to hosts there | `[extra_tailnet] name = "…"` | `tailscaleSsh({…})` | |
+| gateway | credential | tells the agents where the model gateway is and makes it reachable inside the sandbox | `[models] anthropic_base_url`, `openai_base_url`, `tailnet_forwards` | `gateway({…})` | |
+| github | credential | your GitHub token, added to requests at the egress | `[github] enabled = true` | `github()` | `egress.headerInjection`, `secrets` |
+| aws | credential | the edge sidecar that re-signs AWS requests | `[aws] enabled = true`, `[edge]` | `aws({ roleArn })` | `sidecars`, `secrets`; with a role also `sidecars.identity` |
+| egress-`<domain>` | credential | headers from a secret, set on requests to one domain | `[[egress.header]]` | `egressHeader({…})` | `egress.headerInjection` |
+| codex | agent | Codex, through the model gateway or with an API key added at the egress | `[agents] codex` (on), `[models] codex_auth` | `codex()` | with an API key: `egress.headerInjection`, `secrets` |
+| claude | agent | Claude Code, through the model gateway | `[agents] claude` (on) | `claude()` | |
+| docker | feature | Docker Engine with buildx and compose, on the VM runtime | `[sandbox] docker = true` | `docker()` | `runtime.vm` |
+| nvim | feature | Neovim with your config; the editor pane of the first-boot layout | `[editor] nvim` (on) | `nvim()` | |
+| t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts, the idle signal | always on; `[t3]`, `[sandbox] t3_version` | `t3()` | |
+| rex | client | the Rex server, the host in Rex.app, the first-boot layout, repo panes | `[rex] enabled` (on, with a tailnet) | `rex()` | |
+
+A plugin that needs something the profile's provider can't do is refused by name as soon as the profile
+is used; see [Providers](#providers). `sbx profile ls` shows each profile's plugins.
+
+## Configuration
+
+Config lives in `~/.config/sbx/`, in one of two forms. If `sbxctl.config.ts` exists it is used and
+`config.toml` is ignored.
+
+- **`config.toml`**: the built-in plugins, declared as data ([examples/config.toml](examples/config.toml)).
+  Every section and its default is in [src/core/toml.ts](src/core/toml.ts). Layering: built-in defaults ←
+  `[defaults.*]` ← `[profiles.P.*]`. The provider is Modal.
+- **`sbxctl.config.ts`**: config as code ([examples/sbxctl.config.ts](examples/sbxctl.config.ts)), which
+  you need for plugins of your own or another provider. It needs no `package.json`:
+  `import … from "sbxctl"` resolves to the sbxctl that is running. A profile has exactly the plugins you
+  list; nothing is on by default. `defaults` is shared: a profile's own settings win, and its plugins are
+  added after the shared ones. A plugin can be in a profile once.
+
+The same profile both ways:
+
+<table>
+<tr><th><code>config.toml</code></th><th><code>sbxctl.config.ts</code></th></tr>
+<tr><td valign="top">
+
+```toml
+default_profile = "work"
+
+[defaults.tailscale]
+tailnet = "example.ts.net"
+
+[defaults.models]
+anthropic_base_url = "https://gateway-host.example.ts.net:8318"
+openai_base_url = "https://gateway-host.example.ts.net:8318/v1"
+tailnet_forwards = ["gateway-host.example.ts.net:8318"]
+
+# on unless turned off: codex, claude,
+# nvim, t3, rex
+
+[profiles.work.modal]
+profile = "acme"
+environment = "dev"
+
+[profiles.work.github]
+enabled = true
+
+[profiles.work.aws]
+enabled = true
+role_arn = "arn:aws:iam::123456789012:role/sbx-work"
+
+[profiles.work.sandbox]
+docker = true
+idle_minutes = 45
+
+[profiles.work.workspace]
+repo = "acme/app"
+
+[profiles.work.repo.app]
+panes = [{ label = "dev", command = "./dev.sh" }]
+```
+
+</td><td valign="top">
+
+```ts
+import {
+  aws, claude, codex, defineConfig, docker, gateway,
+  github, modal, nvim, rex, t3, tailscale,
+} from "sbxctl"
+
+const gw = "gateway-host.example.ts.net:8318"
+
+export default defineConfig({
+  defaultProfile: "work",
+  defaults: {
+    plugins: [
+      tailscale({ tailnet: "example.ts.net" }),
+      gateway({
+        anthropicBaseUrl: `https://${gw}`,
+        openaiBaseUrl: `https://${gw}/v1`,
+        forwards: [gw],
+      }),
+      codex(), claude(), nvim(), t3(), rex(),
+    ],
+  },
+  profiles: {
+    work: {
+      provider: modal({ profile: "acme", environment: "dev" }),
+      plugins: [
+        github(),
+        aws({ roleArn: "arn:aws:iam::123456789012:role/sbx-work" }),
+        docker(),
+      ],
+      idleMinutes: 45,
+      repo: "acme/app",
+      repoPanes: { app: [{ label: "dev", command: "./dev.sh" }] },
+    },
+  },
+})
+```
+
+</td></tr>
+</table>
+
+In `sbxctl.config.ts` the order of the list matters in two places: agents appear in the first-boot layout
+in list order, and clients are introduced in list order (T3 before Rex, so its pairing prompt comes first).
+
+Settings that belong to the profile itself rather than to a plugin:
+
+| Setting | `config.toml` | `sbxctl.config.ts` | Default |
+| --- | --- | --- | --- |
+| CPU, memory | `[sandbox] cpu`, `memory` | `cpu`, `memoryMiB` | 4, 8192 MiB |
+| Idle time before the reaper sleeps a workspace | `[sandbox] idle_minutes` | `idleMinutes` | 30 |
+| The provider's sandbox lifetime limit | `[sandbox] timeout_hours` | `timeoutHours` | 24 |
+| Snapshots kept per workspace | `[sandbox] keep_snapshots` | `keepSnapshots` | 2 |
+| Region | `[sandbox] region` | `region` | the provider's choice |
+| Runtime (`"vm"` for a full virtual machine) | `[sandbox] runtime` | `runtime` | the provider's (gVisor on Modal) |
+| Commit author in workspaces | `[git] name`, `email` | `git` | the broker host's `git config --global` |
+| First-boot welcome | `[welcome] enabled`, `prompt` | `welcome` | on, `"hello world"` |
+| Main repo, and repos cloned next to it | `[workspace] repo`, `repos` | `repo`, `repos` | none |
+| Repo panes | `[repo.<repo>] panes` | `repoPanes` | none |
+
+`sbx profile ls` lists the profiles; `sbx profile show P` prints one with its defaults filled in.
+
+## Lifecycle and commands
 
 | command | what happens |
 | --- | --- |
 | `sbx up NAME [-p P] [--repo URL] [--branch B]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app |
-| `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for the old sandbox to finish stopping (up to ≈40 s on the VM runtime) |
-| `sbx sleep NAME` | archive thread transcripts to the broker, stop the repo panes, T3, Rex and Docker cleanly, snapshot the filesystem, stop (≈10–15 s) |
-| automatic | `sbx reap` sleeps workspaces idle for `idle_minutes` (30) or near Modal's 24 h limit |
-| `sbx rm NAME [more…]` | refuses while T3 still lists threads (`--force` to override); copies transcripts, deletes sandbox, snapshots, tailnet devices and Rex host |
-| `sbx ls / pair / logs / run NAME -- cmd / setup NAME` | inspect, re-pair, run commands, re-run the setup script |
+| `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for the old sandbox to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
+| `sbx sleep NAME` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s) |
+| `sbx reap` | sleep the workspaces that have been idle for `idle_minutes` (30), or are within 30 minutes of the provider's lifetime limit. All profiles, or one with `-p P` |
+| `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the workspace is asleep (`--force` to override); copies transcripts, deletes the sandbox, snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host |
+| `sbx ls` | every workspace of every profile: profile, status, since when, repo |
+| `sbx pair NAME [--no-open]` | pair it with T3 Code again |
+| `sbx logs NAME [-n LINES]` | the boot log (with the time each boot step took), T3's and tailscaled's |
+| `sbx run NAME -- COMMAND…` | run a command in a workspace; a single quoted argument is run as a shell command line |
+| `sbx setup NAME` | upload the setup scripts as they are now and run them |
+| `sbx plan NAME [-p P] [--repo URL] [--json]` | what the workspace's sandbox would be made of. Creates and mints nothing; works for names that don't exist yet |
+| `sbx tui` | a [terminal UI](#terminal-ui) over these commands |
+| `sbx profile ls`, `sbx profile show P`, `sbx doctor [-p P]` | the profiles; one resolved; is a profile ready |
+| `sbx gateway [--upstream URL] [--port N] [--key-file PATH]` | run the model gateway (on the [gateway host](#4-gateway-host); needs no profile) |
+
+Plugins add commands of their own, in the profiles that have them: `sbx secret github`, `sbx secret openai`,
+`sbx init`, `sbx aws-setup`, `sbx secret aws` (see [Setup](#3-per-profile)). `-p P` can go before or
+after the command.
+
+`sbx plan` prints the result of putting a profile's plugins together:
+
+```
+$ sbx plan api -p work
+api (profile work, Modal acme/dev)
+  4 CPU, 8192 MiB, runtime vm, up to 24 h
+  image: python:3.12-slim-bookworm + base, node, cli-tools, tailscale, t3, codex, claude, nvim, rex, aws-nss, docker
+  environment: ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL, AWS_ACCESS_KEY_ID, …
+  egress headers added for: github.com, api.github.com, uploads.github.com, raw.githubusercontent.com
+  sidecars: edge (512 MiB, own identity)
+  boot steps: 10-aws 20-tailscale 30-docker 50-nvim 60-workspace 65-claude 66-codex 70-rex 80-t3
+  after ready: 10-setup 20-rex-welcome 25-t3-welcome 30-rex-panes
+  before sleep: 10-t3 20-rex-panes 30-rex 40-docker 50-tailscale
+  one-shot values minted at boot: none (shown only when it would mint)
+```
+
+`--json` has everything: each image layer's commands, every environment value (placeholders only) and
+the files uploaded for a boot.
 
 Snapshots are kept with no TTL (Modal's default is 30 days); the two newest per workspace are kept.
 Transcripts of every sleep and rm are kept on the broker at `~/.local/state/sbx/archive/<name>/`.
+Workspace state is one SQLite file, `~/.local/state/sbx/state.db`.
 
 While the broker host is asleep the reaper doesn't run: idle workspaces stay awake (and billed) until it
 wakes. Modal stops any sandbox after 24 h; if that happens before a `sleep`, changes since the last
-snapshot are lost. T3 Code has no API to remove a saved connection, so after `sbx rm` remove it in
-T3 → Settings → Connections.
+snapshot are lost, and the next `sbx up` restores that snapshot. T3 Code has no API to remove a saved
+connection, so after `sbx rm` remove it in T3 → Settings → Connections.
+
+### Terminal UI
+
+`sbx tui` opens a terminal UI over the same commands:
+
+- the workspaces, grouped by profile, with their status, and the details of the selected one;
+- actions on it: wake, sleep, pair, setup, logs, plan, remove;
+- creating a workspace;
+- the profiles, with `doctor` for each;
+- a run screen that streams the output of the action in progress.
 
 ## First boot
 
@@ -72,18 +256,24 @@ A new workspace opens ready to use (`[welcome]`, on by default):
 - **Rex session named after the workspace:** the enabled agents stacked on the left (Codex above Claude),
   each sent `prompt`; nvim in the repo fills the right half, with any [repo panes](#repo-panes) under it.
 - **T3:** a "Hello from Claude" and/or "Hello from Codex" thread, each sent `prompt`
-  (`claude_model`, `codex_model`).
+  (`[welcome] claude_model`, `codex_model`; `threads = false` skips them).
 - **Repos:** `[workspace] repo` is the main repo when `sbx up NAME` has no `--repo`; `repos` are cloned
   next to it into `/work/<name>`, through the profile's GitHub token, and each becomes a T3 project.
+  A repo is `owner/name` on GitHub or a git URL. `--branch B` checks that branch out, creating it if the
+  repo doesn't have it.
 - `IS_SANDBOX=1` lets Claude run T3's full-access mode as root.
+
+In `sbxctl.config.ts`: `welcome: { enabled, prompt }`, `claude({ model })`, `codex({ model })` and
+`t3({ welcomeThreads })`.
 
 ## Agents
 
-`[agents] claude` / `codex` turn an agent on or off per profile. Off removes its CLI from the sandbox,
-disables its T3 provider and Rex pane, and skips its credentials; turning it back on restores it on the
-next boot. `[models] codex_auth = "api-key"` sends Codex straight to api.openai.com with a key stored as
-Modal Secret `sbx-openai` (`sbx secret openai -p P`), added at the egress; the default `"gateway"` uses the
-model proxy like Claude.
+`[agents] claude` / `codex` turn an agent on or off per profile (in `sbxctl.config.ts`, list `claude()`
+and `codex()` or leave them out). Off removes its CLI from the sandbox's `PATH`, disables its T3 provider,
+closes its Rex pane and skips its credentials; turning it back on restores it on the next boot.
+`[models] codex_auth = "api-key"` (`codex({ auth: "api-key" })`) sends Codex straight to api.openai.com
+with a key stored as Modal Secret `sbx-openai` (`sbx secret openai -p P`), added at the egress; the default
+`"gateway"` uses the model gateway like Claude.
 
 ## Setup scripts
 
@@ -104,7 +294,8 @@ it. Output goes to `/var/log/sbx-setup.log` and the last result to `/var/lib/sbx
 settings (`SBX_NAME`, `SBX_WORKDIR`, `SBX_REPO`, …) are available. Agents don't read shell profiles, so
 put tools on the default `PATH` (`/usr/local/bin`) rather than exporting one.
 
-- Apply an edit to a running workspace without restarting it: `sbx setup <name>`.
+- Apply an edit to a running workspace without restarting it: `sbx setup <name>`. It prints that run's
+  log, and its exit status is the scripts'.
 - `sbx doctor -p <profile>` lists the scripts a profile has.
 
 ## Repo panes
@@ -115,6 +306,8 @@ Long-running commands a repo needs while you work on it, such as a dev server, e
 [profiles.P.repo.app]             # "app" is the repo's directory name under /work
 panes = [{ label = "dev", command = "./dev.sh" }]
 ```
+
+In `sbxctl.config.ts`: `repoPanes: { app: [{ label: "dev", command: "./dev.sh" }] }`.
 
 A pane is a shell in `/work/<repo>`, in the workspace's Rex session under nvim, with the command typed in.
 So you can Ctrl-C it and run it again by hand. sbx starts the panes on every boot, after the setup scripts:
@@ -128,6 +321,8 @@ running something is left alone). Before a sleep, sbx sends each pane Ctrl-C and
 docker = true        # also selects runtime = "vm"
 ```
 
+In `sbxctl.config.ts`: `docker()`, or `runtime: "vm"` alone for the VM without Docker.
+
 Modal's default runtime (gVisor) can't run Docker. `runtime = "vm"` gives the workspace a full virtual
 machine with its own kernel, at the same price, and `docker = true` adds Docker Engine with the buildx and
 compose plugins. dockerd starts on every boot. Images, volumes and containers live in the snapshot; before
@@ -135,6 +330,8 @@ a sleep sbx stops the running containers and dockerd cleanly, and on wake it sta
 
 - **Existing workspaces** pick the setting up on their next wake: they move to the VM runtime and install
   Docker then.
+- **Memory:** on the VM runtime a sidecar's memory comes out of the workspace's own, so with AWS enabled
+  the edge's 512 MiB (`[edge] memory`) is taken from `[sandbox] memory`.
 - **Inside a container** the edge isn't set up. Ordinary internet access works. For the hosts whose
   credentials are added at the egress (GitHub, and OpenAI in api-key mode), give the container the
   sandbox's CA bundle, e.g. `-v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro`.
@@ -145,24 +342,30 @@ a sleep sbx stops the running containers and dockerd cleanly, and on wake it sta
 ## SSH to hosts on a second tailnet
 
 A profile can also join a second tailnet (for example a company tailnet) through a second userspace
-tailscaled, used only for SSH (`[profiles.P.extra_tailnet]`: `tailnet`, `tag`, `oauth_file`, and `ssh`
-entries `{alias, host, user}`). Each entry becomes `Host <alias>` in the sandbox's `~/.ssh/config`, so
-`ssh <alias>` logs in to that host through Tailscale SSH. The tailnet identity is the credential, so no
-key exists anywhere; that tailnet's policy decides which hosts and users the tag may reach. If its OAuth
-file is missing, sbx skips it with a warning and the sandbox joins on its next wake.
+tailscaled, used only for SSH (`[profiles.P.extra_tailnet]`: `name`, `tag`, `oauth_file`, and `ssh`
+entries `{alias, host, user}`; setting `name` turns it on. In `sbxctl.config.ts`: `tailscaleSsh({…})`).
+Each entry becomes `Host <alias>` in the sandbox's `~/.ssh/config`, so `ssh <alias>` logs in to that host
+through Tailscale SSH. The tailnet identity is the credential, so no key exists anywhere; that tailnet's
+policy decides which hosts and users the tag may reach. If the sandbox can't be given a key for that
+tailnet (its OAuth file is missing, say), sbx skips it with a message and the sandbox joins on its next wake.
 
 ## T3 pairing
 
 `sbx up` opens the `t3code://pair` link. T3 always asks "Add the backend at …?" and has no API or setting
 to skip it. With `[t3] auto_confirm` (on by default), sbx clicks Confirm through macOS accessibility, only
 in a prompt that names that workspace's exact origin. This needs Accessibility permission for the app
-running sbx; without it, you confirm by hand. After confirming, sbx waits for T3's session to appear in
-the sandbox and pairs once more if it doesn't.
+running sbx, and `swiftc` (the Xcode command line tools) the first time, to build the small helper that
+does it; without them, you confirm by hand. After confirming, sbx waits for T3's session to appear in
+the sandbox and pairs once more if it doesn't. `[t3] auto_pair = false`, or `--no-open`, only prints the links.
+
+The T3 server in a workspace is the version of the T3 desktop app on the broker host
+(`[sandbox] t3_version = "auto"`, read from `~/.t3/bin/t3 --version`), installed again on the next wake
+after the app updates. Or pin an npm version of `t3`.
 
 ## Rex
 
 Every workspace also runs a [Rex](https://www.superlogical.com/rex) server. Each boot starts it in the
-sandbox, and Tailscale Serve publishes it at `https://<prefix><name>.<tailnet>.ts.net:8443`. Tailscale
+sandbox, and Tailscale Serve publishes it at `https://<prefix><name>.<tailnet>:8443`. Tailscale
 identifies who is calling and Rex admits only identified tailnet users. Rex saves its sessions when the
 workspace sleeps and restores them on wake.
 
@@ -170,17 +373,18 @@ Rex.app shows only the hosts in its own list. That list lives in its preferences
 the app mirrors it into the Rex home; `rex hosts add` writes only the home and is never imported into the
 app. So `sbx up` writes the app's list directly, using the same record shape as "Add Remote Host…". The
 app only rereads that list at launch, so sbx quits Rex.app, writes the record and relaunches it in the
-background; terminals keep running in Rex's servers. `sbx rm` removes the record the same way.
+background; terminals keep running in Rex's servers. `sbx rm` removes the record the same way, with one
+relaunch however many workspaces it removes.
 `[rex] app_relaunch = false` writes the list without relaunching. This relies on Rex.app's private
 preferences, which a Rex update could change.
 
 ## How credentials stay out
 
-- **GitHub**: Modal's `_experimental_outbound_policy` replaces the `Authorization` header on HTTPS
-  requests to `*.github.com` and `raw.githubusercontent.com`. The token is a Modal Secret, resolved
-  outside the container. `git` and `gh` work with no credential helper.
-- **AWS**: a sidecar container (`sbxctl/edge/edge.py`) assumes the profile's role with its Modal OIDC token
-  (no stored keys). In the main container `libnss_sbx` (`sbxctl/assets/nss_sbx.c`) resolves
+- **GitHub**: Modal's outbound policy replaces the `Authorization` header on HTTPS requests to
+  `github.com`, `api.github.com`, `uploads.github.com` and `raw.githubusercontent.com`. The token is a
+  Modal Secret, resolved outside the container. `git` and `gh` work with no credential helper.
+- **AWS**: a sidecar container (`src/plugins/aws/edge/edge.py`) assumes the profile's role with its Modal
+  OIDC token (no stored keys). In the main container `libnss_sbx` (`src/plugins/aws/nss_sbx.c`) resolves
   `*.amazonaws.com` to the sidecar, which terminates TLS with a CA that only the sandbox trusts. The CA is
   name-constrained to `amazonaws.com`. The sidecar discards the placeholder signature and re-signs with
   the real credentials. The re-signer is tested against botocore (`tests/test_sigv4.py`).
@@ -192,34 +396,115 @@ preferences, which a Rex update could change.
   Not supported yet: presigned URLs made inside the sandbox, and S3's signed streaming uploads.
 - **OpenAI (optional)**: with `codex_auth = "api-key"`, the egress policy adds the key to requests to
   api.openai.com.
-- **Models**: your model proxy (any Anthropic/OpenAI-compatible endpoint, such as CLIProxyAPI) is
-  published on a tailnet port (8318) with `tailscale serve`. Agents send the token `sbx-placeholder`,
-  which the proxy accepts; the tailnet policy, which lets sandboxes reach only that port, is what
-  keeps everyone else out. The proxy's upstream logins stay on its host.
+- **Anything else that takes a token in a header**: `[[egress.header]]` (`egressHeader({…})`) does for one
+  domain what the GitHub plugin does, from a Modal Secret you create.
+- **Models**: `sbx gateway` runs next to your model proxy (any Anthropic/OpenAI-compatible endpoint, such
+  as CLIProxyAPI) and is published on a tailnet port (8318) with `tailscale serve`. Agents send the token
+  `sbx-placeholder`; the gateway replaces it with the proxy's real key, which it reads from a file on its
+  host, and forwards the request. The tailnet policy, which lets sandboxes reach only that port, is what
+  keeps everyone else out. The proxy's key and its upstream logins stay on that host.
+- **The tailnet itself**: the broker mints a single-use auth key that expires in 15 minutes for a
+  workspace's first boot; after that the device's identity lives in its snapshot. The OAuth client that
+  mints keys never leaves the broker host.
+
+## Turning a plugin on or off for existing workspaces
+
+A workspace's image is built once, for its first boot. After that it wakes from its own snapshot, so a
+plugin enabled later can't count on its image layers. Instead, the boot steps of the profile's plugins
+are uploaded fresh on every wake, and they install what the snapshot lacks:
+
+| Plugin turned on | On the workspace's next wake |
+| --- | --- |
+| aws | builds the name-service module and trusts the edge CA (also after `sbx init --rotate-ca`) |
+| claude, codex | installs the CLI, or puts it back on `PATH` |
+| docker | moves to the VM runtime and installs Docker Engine |
+| nvim | installs the configured version; your config is copied on every boot anyway |
+| rex | installs the Rex server |
+| t3 | installs the wanted version when the snapshot has another |
+| workspace | clones repos added to `repos` |
+
+Tailscale is the exception: it is only installed in the image, so a workspace created on the tunnel
+network can't be moved to a tailnet. Create a new one.
+
+Turning a plugin off works the other way. While a plugin is enabled, every boot saves its cleanup script
+in the snapshot. On the first boot without the plugin, that script runs once:
+
+| Plugin turned off | On the first boot without it |
+| --- | --- |
+| aws | AWS hostnames resolve normally again |
+| claude, codex | the CLI is moved out of `PATH`; T3 disables the agent's provider and Rex closes its pane |
+| tailscale-ssh | the SSH aliases are removed from `~/.ssh/config` |
+
+The other plugins have no cleanup: what they installed stays in the snapshot and simply isn't started.
+What a plugin registered outside the sandbox (a device on the second tailnet, a host in Rex.app) is removed
+by `sbx rm`, by that plugin, so remove it by hand if the plugin is gone from the profile by then.
+
+## Providers
+
+The **provider** owns compute: images, sandboxes, running commands in them, snapshots. A profile has one.
+Each provider declares what it can do, and each plugin declares what it can't work without:
+
+| Capability | What it is | Modal | local Docker | Needed by |
+| --- | --- | --- | --- | --- |
+| `snapshots` | filesystem snapshots | yes | yes | sleep and wake |
+| `egress.headerInjection` | request headers set from a secret, outside the sandbox | yes | no | github, egress headers, codex with an API key |
+| `secrets` | named secrets stored with the provider | yes | no | github, aws, codex with an API key |
+| `sidecars` | containers next to the sandbox, with their own secrets | yes | no | aws |
+| `sidecars.identity` | a sidecar gets an OIDC identity token of its own | yes | no | aws with a role |
+| `runtime.vm` | a full VM with its own kernel | yes | no | docker |
+| `tunnels` | public HTTPS to a port | yes | no | tunnel |
+
+- **Modal** (`[profiles.P.modal]`, or `modal({ profile, environment, app })`): the one to use. Credentials
+  come from a profile in `~/.modal.toml`. Sandboxes are created in the Modal app `sbx` of the environment
+  (default `dev`). The AWS role's trust policy names the app, so change it with care.
+- **Local Docker** (`dockerLocal()`, in `sbxctl.config.ts` only): a workspace is a container named
+  `ws-<name>` on this machine, and a snapshot is a committed image. It costs nothing and needs no account,
+  so it is for trying sbxctl out and for testing plugins. What works: the whole lifecycle (create, run,
+  setup scripts, sleep, wake, reap, remove), repos that clone without credentials, and plugins that need
+  no capability. What is refused: `github()`, `aws()`, `egressHeader()`, `codex({ auth: "api-key" })`,
+  `docker()` and `tunnel()`, with a message such as
+
+  ```
+  profile local: the github plugin needs "egress.headerInjection", which the docker provider doesn't have
+  ```
+
+  That is the point of capabilities: without a way to add a credential outside the sandbox, the choice
+  would be to put the token inside it, and sbx refuses instead of doing that quietly. With no network
+  plugin nothing reaches into the container from outside; use `sbx run`, or `docker exec -it ws-<name> bash`.
+  [TESTING.md](TESTING.md#without-a-cloud-account) walks through it.
+
+Writing another provider: [docs/plugins.md](docs/plugins.md#writing-a-provider).
 
 ## Setup
 
-On the broker host: install with `uv tool install --editable .`, which puts both `sbxctl` and `sbx` on
-your PATH (or run `uv run sbx`), and have a Modal
-profile in `~/.modal.toml` for each profile's Modal workspace.
+sbxctl needs [Bun](https://bun.sh). From a checkout, on the broker host:
+
+```sh
+bun install
+bun link        # puts sbxctl and sbx on your PATH, in ~/.bun/bin
+```
+
+Also have a Modal profile in `~/.modal.toml` for each profile's Modal workspace
+(`modal token new --profile NAME`).
 
 ### 1. Config
-Copy [examples/config.toml](examples/config.toml) to `~/.config/sbx/config.toml` and fill in your tailnet,
-model proxy URL and profiles.
+Copy [examples/config.toml](examples/config.toml) to `~/.config/sbx/config.toml`, or
+[examples/sbxctl.config.ts](examples/sbxctl.config.ts) to `~/.config/sbx/sbxctl.config.ts`, and fill in
+your tailnet, model gateway URL and profiles.
 
 ### 2. Tailnet policy
 In the Tailscale admin console (Access controls → JSON editor), make sure there's no allow-all rule that
-would also cover the sandbox tags, then add for each profile P (and the model host's name):
+would also cover the sandbox tags, then add for each profile P (and the gateway host's name):
 ```jsonc
 "tagOwners": { "tag:P-sandbox": ["autogroup:admin"] },
 "grants": [
   // You and devices shared with you: unchanged.
   { "src": ["autogroup:member", "autogroup:shared"], "dst": ["*"], "ip": ["*"] },
-  // Sandboxes: the model proxy, nothing else.
-  { "src": ["tag:P-sandbox"], "dst": ["<model-host>"], "ip": ["tcp:8318"] },
+  // Sandboxes: the model gateway, nothing else.
+  { "src": ["tag:P-sandbox"], "dst": ["<gateway-host>"], "ip": ["tcp:8318"] },
 ],
 "tests": [
-  { "src": "tag:P-sandbox", "accept": ["<model-host>:8318"], "deny": ["<model-host>:22", "<broker-host>:22"] },
+  { "src": "tag:P-sandbox", "accept": ["<gateway-host>:8318"], "deny": ["<gateway-host>:22", "<broker-host>:22"] },
 ],
 ```
 (`tests` can only name hosts aliases or IPs, so add `hosts` entries for the machines you test against.)
@@ -230,38 +515,105 @@ Then create an OAuth client (Settings → Trust credentials → OAuth) with **Ke
 client can cover several profiles' tags, or a profile can use its own via `[profiles.P.tailscale] oauth_file`.
 
 ### 3. Per profile
+These commands come from the profile's plugins, so enable a plugin in the config before running its
+commands (`[profiles.P.github] enabled = true`, `[profiles.P.aws] enabled = true`). `sbx doctor -p P` lists
+what is missing, with the command that fixes it.
 ```sh
-sbx init -p P                                   # edge CA; the key lives only in P's Modal workspace
-sbx secret github -p P < token                  # then [profiles.P.github] enabled = true
-sbx aws-setup -p P --aws-profile <aws-profile>  # OIDC provider + role; prints the [profiles.P.aws] block
+sbx secret github -p P < token                  # your GitHub token, on stdin
+sbx init -p P                                   # AWS: the edge CA; its key lives only in P's Modal environment
+sbx aws-setup -p P --aws-profile <aws-profile>  # AWS: OIDC provider + role; prints the role_arn to set
 sbx secret openai -p P < key                    # only for codex_auth = "api-key"
 sbx doctor -p P                                 # repeat until it says ready
 ```
 `sbx secret github -p P --from-profile Q` copies a token another profile already has.
 
-The AWS role trusts any container in that Modal workspace, environment and app `sbx` (the OIDC token's
-`sub` is `modal:workspace_id:<id>:environment_name:<env>:app_name:sbx:sandbox_id:…`), and the session name
-is the workspace, so CloudTrail shows which workspace did what. Attach only the permissions agents need.
-Fallback without OIDC: a dedicated IAM user's keys via `sbx secret aws -p P --aws-profile <that user>`, with `role_arn = ""`.
+`sbx aws-setup` needs the `aws` CLI and a local AWS profile that can change IAM in the target account.
+It registers Modal's OIDC issuer there (once per account), creates or updates the role `sbx-P`
+(`--role-name` for another name) and attaches the managed policies you name with `--policy-arn`
+(repeatable). **Without `--policy-arn` it attaches `AdministratorAccess`**; attach only the permissions
+agents need. Rerunning it brings the trust policy up to date and attaches, but never detaches.
 
-### 4. Model host
-On the always-on machine running your model proxy (listening on 127.0.0.1, here port 8317): add
-`sbx-placeholder` to the client keys it accepts, make sure its management API is off or needs its own
-secret (requests through `tailscale serve` arrive from 127.0.0.1), publish it with
-`tailscale serve --bg --https=8318 http://127.0.0.1:8317`, and point `[defaults.models]` at
-`https://<model-host>.<tailnet>.ts.net:8318`.
+The AWS role trusts only the `edge` sidecar of a workspace sandbox in that Modal workspace, environment
+and app (the OIDC token's `sub` must match
+`modal:workspace_id:<id>:environment_name:<env>:app_name:sbx:sandbox_name:ws-*:container_name:edge:…`), and
+the session name is `sbx-<workspace>`, so CloudTrail shows which workspace did what.
+Fallback without OIDC: a dedicated IAM user's keys via `sbx secret aws -p P --aws-profile <that user>`, with no `role_arn`.
+
+`sbx init` needs `openssl`. It writes the CA's certificate to `~/.config/sbx/profiles/P/edge-ca.crt`;
+`--rotate-ca` replaces a CA the profile already has.
+
+### 4. Gateway host
+On the always-on machine running your model proxy (listening on 127.0.0.1, here port 8317):
+
+1. Install sbxctl there too (`bun install`, `bun link`). `sbx gateway` needs no config and no profile.
+2. Put a key the proxy accepts in `~/.config/sbx/model-key`, mode 600. It is read on every request, so
+   changing it needs no restart.
+3. Keep `sbx gateway` running. It listens on 127.0.0.1:8318 and forwards to `http://127.0.0.1:8317`,
+   logging one line per request. `--port`, `--upstream` and `--key-file` change those; so does
+   `[defaults.gateway]` (`port`, `upstream`, `key_file`) if that host has a `config.toml`.
+4. Publish it: `tailscale serve --bg --https=8318 http://127.0.0.1:8318`.
+5. Point `[defaults.models]` at `https://<gateway-host>.<tailnet>:8318` (see the examples).
+
+The gateway forwards every path with the real key, so make sure the proxy's management API is off or
+needs its own secret.
 
 ### 5. Reaper
-Run `sbx reap` every minute on the broker host, e.g. a launchd agent (`~/Library/LaunchAgents/dev.sbx.reap.plist`
-with `ProgramArguments` = `[<path to sbx>, "reap"]`, `StartInterval` 60, output to
-`~/.local/state/sbx/reap.log`).
+Run `sbx reap` every minute on the broker host, e.g. a launchd agent
+(`~/Library/LaunchAgents/dev.sbx.reap.plist`). launchd's `PATH` has neither `sbx` nor `bun`, so give both
+as full paths (`which bun`, `which sbx`):
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>dev.sbx.reap</string>
+  <key>ProgramArguments</key>
+  <array><string>/path/to/bun</string><string>/path/to/sbx</string><string>reap</string></array>
+  <key>StartInterval</key><integer>60</integer>
+  <key>StandardOutPath</key><string>/Users/you/.local/state/sbx/reap.log</string>
+  <key>StandardErrorPath</key><string>/Users/you/.local/state/sbx/reap.log</string>
+</dict></plist>
+```
+Load it with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.sbx.reap.plist`.
 
 ## Testing
 
-See [TESTING.md](TESTING.md).
+See [TESTING.md](TESTING.md): first without a cloud account, on local Docker, then end to end.
+
+The unit tests need nothing but Bun; they run the lifecycle against an in-memory provider:
+
+```sh
+bun test
+```
+
+The edge sidecar's signer is Python, and is checked against botocore:
+
+```sh
+uv run --with pytest --with botocore --with aiohttp --with cryptography python -m pytest tests/test_sigv4.py
+```
 
 ## Development
 
-`uv run --with pytest --with botocore python -m pytest tests/` · `experiments/` holds throwaway probes of
-Modal behaviour. Test without Tailscale: `network.mode = "tunnel"` plus
-`tunnel_allow_cidrs = ["<your ip>/32"]`.
+Run from a checkout with `bun src/cli.ts …` in place of `sbx`; `bunx tsc --noEmit` type-checks.
+`SBX_CONFIG_DIR` and `SBX_STATE_DIR` point it at another config and state directory than
+`~/.config/sbx` and `~/.local/state/sbx`, to keep experiments away from your real workspaces.
+
+```
+src/cli.ts              the command line
+src/index.ts            the public API: what sbxctl.config.ts and plugin packages import from "sbxctl"
+src/core/plugin.ts      the plugin contract: hooks, the sandbox spec, guest steps, the registry
+src/core/provider.ts    the provider contract
+src/core/engine.ts      the lifecycle: up, sleep, rm, reap, plan, doctor
+src/core/config.ts      profiles and config as code;  toml.ts  config.toml as the same thing
+src/core/state.ts       workspace state (SQLite)
+src/core/guest/         runner.sh and stop.sh: what runs the plugins' steps inside a sandbox
+src/providers/          modal, docker
+src/plugins/<name>/     one directory per built-in plugin: index.ts and its guest/ scripts
+src/plugins/aws/edge/   the edge sidecar. It stays in Python on purpose: it runs in its own container
+test/                   bun tests, and fake-provider.ts, the in-memory provider they use
+tests/test_sigv4.py     the edge signer against botocore
+examples/               config in both forms, setup scripts, a plugin (plugin-dotfiles)
+docs/plugins.md         writing plugins and providers
+```
+
+`experiments/` holds throwaway probes of Modal behaviour. Test without Tailscale: `network.mode = "tunnel"`
+plus `tunnel_allow_cidrs = ["<your ip>/32"]`.

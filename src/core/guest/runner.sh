@@ -22,7 +22,7 @@ has_word() { case " $1 " in *" $2 "*) return 0;; *) return 1;; esac; }   # has_w
 set -a; . /run/sbx/env; set +a
 rm -f /run/sbx/env
 # Workspace settings (SBX_*, no credentials) for scripts run later via `sbx setup` / `sbx run`.
-env | grep '^SBX_' | sed "s/'/'\\''/g; s/=\(.*\)/='\1'/" > /var/lib/sbx/sbx.env
+for name in ${!SBX_@}; do printf '%s=%q\n' "$name" "${!name}"; done > /var/lib/sbx/sbx.env
 state booting
 
 # A plugin that was enabled on an earlier boot and isn't now: run the cleanup it left in the

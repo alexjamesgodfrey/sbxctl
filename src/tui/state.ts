@@ -1,0 +1,649 @@
+/**
+ * Everything the TUI shows, as one object, and `handleKey`: what a key changes in it. Nothing
+ * here touches the terminal, the clock or a process. A key that needs the outside world returns
+ * an effect (quit, read again, run a command, read a workspace) for app.ts to carry out.
+ */
+import type { Workspace } from "../core/state.ts"
+import { type Action, type Ask, newWorkspace, profileActions, workspaceActions } from "./actions.ts"
+import { matches } from "./fuzzy.ts"
+
+// ---------------------------------------------------------------- what is shown
+
+export type Theme = "dark" | "light"
+
+export interface ResolvedProfile {
+  name: string
+  /** For people: where its sandboxes run, e.g. "Modal acme/dev". */
+  provider: string
+  plugins: string[]
+  /** The repo `up` uses without --repo. */
+  defaultRepo: string | null
+}
+
+/** A profile either resolves, or the configuration says why it does not. */
+export type ProfileInfo = ResolvedProfile | { name: string; error: string }
+
+export interface Profiles {
+  defaultProfile: string
+  profiles: ProfileInfo[]
+}
+
+export interface Thread {
+  title: string
+  status: string
+  updatedAt: string | null
+  archived: boolean
+}
+
+export interface Container {
+  name: string
+  image: string
+  status: string
+}
+
+/** What runs in an awake workspace. A part is null when it was not there to read. */
+export interface LiveDetails {
+  /** The boot's state: "booting", "ready" or "failed: why". */
+  boot: string | null
+  /** The last run of the setup scripts. */
+  setup: { exitCode: number; at: string } | null
+  /** null: T3 did not answer. */
+  threads: Thread[] | null
+  /** null: the workspace has no Docker. */
+  containers: Container[] | null
+}
+
+/** Live details are read only when asked for: each read is a command run in the sandbox. */
+export type Live =
+  | { status: "reading"; since: number }
+  | { status: "read"; at: number; details: LiveDetails }
+  | { status: "failed"; at: number; error: string }
+
+export interface RunState {
+  action: Action
+  command: string[]
+  lines: string[]
+  /** Output lines scrolled back from the end; 0 follows it. */
+  back: number
+  status: "running" | "ok" | "failed"
+  startedAt: number
+  endedAt?: number
+  exitCode?: number
+  /** Set when the CLI refused and said how to insist: the action that does. */
+  forced?: Action
+}
+
+export type Screen =
+  | { name: "workspaces" }
+  | { name: "workspace"; workspace: string }
+  | { name: "profiles" }
+  | { name: "profile"; profile: string }
+  | { name: "run"; back: Screen }
+  | { name: "help"; back: Screen }
+
+/** A line of text being typed. */
+export interface Field {
+  buffer: string
+  caret: number
+}
+
+/** A prompt over the screen: an action's questions in turn, then its confirmation. */
+export interface Modal extends Field {
+  kind: "ask" | "confirm"
+  action: Action
+  answers: string[]
+  /** The option under the cursor, where there are options. */
+  pick: number
+  error?: string
+}
+
+export interface TuiState {
+  screen: Screen
+  /** null until the first read. */
+  workspaces: Workspace[] | null
+  profiles: Profiles | null
+  /** A read the person asked for is under way (the quiet re-reads don't count). */
+  loading: boolean
+  loadError: string | null
+  /** By name, not position: a re-read that adds or drops rows leaves the cursor where it was. */
+  selected: { workspace: string | null; profile: string | null }
+  /** In an open workspace's or profile's list of actions. */
+  cursor: number
+  filter: Field & { typing: boolean }
+  live: Record<string, Live>
+  run: RunState | null
+  modal: Modal | null
+  notice: string | null
+  quitArmed: boolean
+  theme: Theme
+  frame: number
+  now: number
+}
+
+export const initialState = (now: number): TuiState => ({
+  screen: { name: "workspaces" },
+  workspaces: null,
+  profiles: null,
+  loading: true,
+  loadError: null,
+  selected: { workspace: null, profile: null },
+  cursor: 0,
+  filter: { buffer: "", caret: 0, typing: false },
+  live: {},
+  run: null,
+  modal: null,
+  notice: null,
+  quitArmed: false,
+  theme: "dark",
+  frame: 0,
+  now,
+})
+
+// ---------------------------------------------------------------- reading it
+
+/** "owner/name" from a git URL. */
+export const shortRepo = (repo: string) =>
+  repo.replace(/\/+$/, "").replace(/\.git$/, "").split(/[/:]/).slice(-2).join("/")
+
+export interface Group {
+  profile: string
+  /** undefined: the workspaces' profile is no longer in the configuration. */
+  info: ProfileInfo | undefined
+  isDefault: boolean
+  workspaces: Workspace[]
+}
+
+/** The workspaces the filter lets through, by profile: the default first, then as configured. */
+export const groups = (state: TuiState): Group[] => {
+  const configured = state.profiles?.profiles ?? []
+  const defaultProfile = state.profiles?.defaultProfile
+  const shown = (state.workspaces ?? []).filter((ws) =>
+    matches(state.filter.buffer, [ws.name, ws.profile, ws.repo ? shortRepo(ws.repo) : ""]),
+  )
+  const order = [...new Set([...configured.map((p) => p.name), ...shown.map((ws) => ws.profile)])].sort(
+    (a, b) => Number(b === defaultProfile) - Number(a === defaultProfile),
+  )
+  return order
+    .map((profile) => ({
+      profile,
+      info: configured.find((p) => p.name === profile),
+      isDefault: profile === defaultProfile,
+      workspaces: shown.filter((ws) => ws.profile === profile),
+    }))
+    .filter((group) => group.workspaces.length > 0)
+}
+
+/** The workspace list in the order it is drawn. */
+export const listed = (state: TuiState): Workspace[] => groups(state).flatMap((group) => group.workspaces)
+
+/** The workspace that keys act on: the open one, or the one under the cursor in the list. */
+export const subject = (state: TuiState): Workspace | undefined => {
+  const screen = state.screen
+  if (screen.name === "workspace") return state.workspaces?.find((ws) => ws.name === screen.workspace)
+  if (screen.name === "workspaces") return listed(state).find((ws) => ws.name === state.selected.workspace)
+  return undefined
+}
+
+/** The same for profiles. */
+export const subjectProfile = (state: TuiState): ProfileInfo | undefined => {
+  const screen = state.screen
+  const name = screen.name === "profile" ? screen.profile : screen.name === "profiles" ? state.selected.profile : null
+  return state.profiles?.profiles.find((p) => p.name === name)
+}
+
+const creating = (state: TuiState): Action[] => {
+  const create = state.profiles && newWorkspace(state.profiles, (state.workspaces ?? []).map((ws) => ws.name))
+  return create ? [create] : []
+}
+
+/** The actions listed under an open workspace or profile, for the cursor. */
+export const itemActions = (state: TuiState): Action[] => {
+  const ws = state.screen.name === "workspace" ? subject(state) : undefined
+  const profile = state.screen.name === "profile" ? subjectProfile(state) : undefined
+  return ws ? workspaceActions(ws) : profile ? profileActions(profile) : []
+}
+
+/** Every action a single key starts on this screen. */
+export const keyActions = (state: TuiState): Action[] => {
+  switch (state.screen.name) {
+    case "workspaces":
+    case "workspace": {
+      const ws = subject(state)
+      return [...(ws ? workspaceActions(ws) : []), ...creating(state)]
+    }
+    case "profiles":
+    case "profile": {
+      const profile = subjectProfile(state)
+      return [...(profile ? profileActions(profile) : []), ...creating(state)]
+    }
+    case "run":
+      return state.run?.forced ? [state.run.forced] : []
+    case "help":
+      return []
+  }
+}
+
+export const currentAsk = (modal: Modal | null): Ask | undefined =>
+  modal?.kind === "ask" ? modal.action.asks![modal.answers.length] : undefined
+
+// ---------------------------------------------------------------- keeping it consistent
+
+const kept = (names: string[], wanted: string | null, at: number) =>
+  wanted !== null && names.includes(wanted) ? wanted : (names[Math.min(Math.max(0, at), names.length - 1)] ?? null)
+
+/** A screen about something that is gone gives way to the list it came from. */
+const standing = (state: TuiState, screen: Screen): Screen => {
+  switch (screen.name) {
+    case "workspace":
+      return state.workspaces?.some((ws) => ws.name === screen.workspace) ? screen : { name: "workspaces" }
+    case "profile":
+      return state.profiles?.profiles.some((p) => p.name === screen.profile) ? screen : { name: "profiles" }
+    case "run":
+    case "help":
+      return { ...screen, back: standing(state, screen.back) }
+    default:
+      return screen
+  }
+}
+
+/**
+ * After the lists or the filter changed: the cursor stays on what it was on, or moves to the row
+ * now at `at`, where that was; and nothing is shown about what no longer exists.
+ */
+const settle = (state: TuiState, at = 0) => {
+  state.selected.workspace = kept(listed(state).map((ws) => ws.name), state.selected.workspace, at)
+  const profiles = state.profiles?.profiles.map((p) => p.name) ?? []
+  state.selected.profile = kept(profiles, state.selected.profile ?? state.profiles?.defaultProfile ?? null, 0)
+  state.screen = standing(state, state.screen)
+  state.cursor = Math.min(state.cursor, Math.max(0, itemActions(state).length - 1))
+  // What ran in a workspace says nothing about it once it sleeps.
+  for (const name of Object.keys(state.live)) {
+    if (!state.workspaces?.some((ws) => ws.name === name && ws.status === "awake")) delete state.live[name]
+  }
+}
+
+/** Take a fresh read of the workspaces, and of the profiles when they were read too. */
+export const loaded = (state: TuiState, workspaces: Workspace[], profiles?: Profiles) => {
+  const at = listed(state).findIndex((ws) => ws.name === state.selected.workspace)
+  state.workspaces = workspaces
+  if (profiles) state.profiles = profiles
+  settle(state, at)
+}
+
+/** Put the cursor on a workspace, where the list shows it. */
+export const select = (state: TuiState, workspace: string) => {
+  if (listed(state).some((ws) => ws.name === workspace)) state.selected.workspace = workspace
+}
+
+export const appendOutput = (run: RunState, line: string) => {
+  run.lines.push(line)
+  // Scrolled back, the lines being read stay where they are.
+  if (run.back > 0) run.back++
+}
+
+/** The CLI names the flag that overrides a refusal; only then is the forced action offered. */
+export const refused = (action: Action, lines: string[]): Action | undefined =>
+  action.forced && lines.some((line) => line.includes("rm --force")) ? action.forced : undefined
+
+// ---------------------------------------------------------------- keys
+
+export type Effect =
+  | { kind: "none" }
+  | { kind: "quit" }
+  | { kind: "refresh" }
+  | { kind: "run"; action: Action; answers: string[] }
+  | { kind: "inspect"; workspace: string }
+
+export interface Key {
+  name: string
+  sequence: string
+  ctrl: boolean
+}
+
+const NONE: Effect = { kind: "none" }
+
+/** Line editing, as a shell does it. */
+const edit = (field: Field, key: Key) => {
+  const { buffer, caret } = field
+  switch (key.ctrl ? `ctrl+${key.name}` : key.name) {
+    case "left":
+    case "ctrl+b":
+      field.caret = Math.max(0, caret - 1)
+      break
+    case "right":
+    case "ctrl+f":
+      field.caret = Math.min(buffer.length, caret + 1)
+      break
+    case "home":
+    case "ctrl+a":
+      field.caret = 0
+      break
+    case "end":
+    case "ctrl+e":
+      field.caret = buffer.length
+      break
+    case "backspace":
+    case "ctrl+h":
+      if (caret > 0) {
+        field.buffer = buffer.slice(0, caret - 1) + buffer.slice(caret)
+        field.caret = caret - 1
+      }
+      break
+    case "delete":
+    case "ctrl+d":
+      field.buffer = buffer.slice(0, caret) + buffer.slice(caret + 1)
+      break
+    case "ctrl+u":
+      field.buffer = buffer.slice(caret)
+      field.caret = 0
+      break
+    case "ctrl+k":
+      field.buffer = buffer.slice(0, caret)
+      break
+    case "ctrl+w": {
+      const start = buffer.slice(0, caret).replace(/\S+\s*$/, "").length
+      field.buffer = buffer.slice(0, start) + buffer.slice(caret)
+      field.caret = start
+      break
+    }
+    default:
+      if (key.sequence.length === 1 && key.sequence >= " " && !key.ctrl) insert(field, key.sequence)
+  }
+}
+
+const insert = (field: Field, text: string) => {
+  const clean = text.replace(/[\r\n\t]+/g, " ").replace(/[\x00-\x1f\x7f]/g, "")
+  field.buffer = field.buffer.slice(0, field.caret) + clean + field.buffer.slice(field.caret)
+  field.caret += clean.length
+}
+
+/** Where typed text goes now, if anywhere. */
+const typedInto = (state: TuiState): Field | null => {
+  const modal = state.modal
+  if (modal) return currentAsk(modal)?.choices || (modal.kind === "confirm" && modal.action.confirm.kind !== "typed") ? null : modal
+  return state.filter.typing ? state.filter : null
+}
+
+export const pasteText = (state: TuiState, text: string) => {
+  const field = typedInto(state)
+  if (!field) return
+  insert(field, text)
+  if (state.modal) state.modal.error = undefined
+  else settle(state)
+}
+
+/** Open the current question: with the answer it had when coming back to it, else its own start. */
+const begin = (modal: Modal, previous?: string) => {
+  const ask = currentAsk(modal)!
+  modal.error = undefined
+  modal.buffer = ask.choices ? "" : (previous ?? ask.prefill?.(modal.answers) ?? "")
+  modal.caret = modal.buffer.length
+  const values = ask.choices?.options.map((option) => option.value) ?? []
+  modal.pick = Math.max(0, values.indexOf(previous ?? ask.choices?.selected ?? ""))
+}
+
+const run = (state: TuiState, action: Action, answers: string[]): Effect => {
+  state.modal = null
+  return { kind: "run", action, answers }
+}
+
+const confirming = (state: TuiState, action: Action, answers: string[]): Effect => {
+  if (action.confirm.kind === "none") return run(state, action, answers)
+  state.modal = { kind: "confirm", action, answers, buffer: "", caret: 0, pick: 0 }
+  return NONE
+}
+
+/** One action runs at a time, so a second one is turned down before it asks anything. */
+const start = (state: TuiState, action: Action): Effect => {
+  if (state.run?.status === "running") {
+    state.notice = "An action is still running: press o to watch it."
+    return NONE
+  }
+  if (!action.asks?.length) return confirming(state, action, [])
+  state.modal = { kind: "ask", action, answers: [], buffer: "", caret: 0, pick: 0 }
+  begin(state.modal)
+  return NONE
+}
+
+const answer = (state: TuiState, modal: Modal, value: string): Effect => {
+  modal.answers.push(value)
+  if (modal.answers.length === modal.action.asks!.length) return confirming(state, modal.action, modal.answers)
+  begin(modal)
+  return NONE
+}
+
+/** Escape in a prompt: back to the question before, and out of the prompt from its first. */
+const stepBack = (state: TuiState, modal: Modal) => {
+  const previous = modal.answers.pop()
+  if (previous === undefined) {
+    state.modal = null
+    return
+  }
+  modal.kind = "ask"
+  begin(modal, previous)
+}
+
+const modalKey = (state: TuiState, modal: Modal, key: Key): Effect => {
+  if (key.name === "escape") {
+    stepBack(state, modal)
+    return NONE
+  }
+  const ask = currentAsk(modal)
+  if (ask?.choices) {
+    const options = ask.choices.options
+    const step =
+      key.name === "up" || key.name === "k" || (key.ctrl && key.name === "p")
+        ? -1
+        : key.name === "down" || key.name === "j" || (key.ctrl && key.name === "n")
+          ? 1
+          : 0
+    modal.pick = (modal.pick + step + options.length) % options.length
+    return key.name === "return" ? answer(state, modal, options[modal.pick]!.value) : NONE
+  }
+  if (ask) {
+    if (key.name !== "return") {
+      edit(modal, key)
+      modal.error = undefined
+      return NONE
+    }
+    const value = modal.buffer.trim()
+    modal.error = ask.pattern.test(value) ? ask.refuse?.(value) : `That is not ${ask.hint}.`
+    return modal.error ? NONE : answer(state, modal, value)
+  }
+  const confirm = modal.action.confirm
+  if (confirm.kind === "typed") {
+    if (key.name !== "return") {
+      edit(modal, key)
+      modal.error = undefined
+      return NONE
+    }
+    if (modal.buffer.trim() === confirm.phrase) return run(state, modal.action, modal.answers)
+    modal.error = `Type ${confirm.phrase} exactly, or esc to go back.`
+    return NONE
+  }
+  if (key.name === "left" || key.name === "right" || key.name === "tab") {
+    modal.pick = 1 - modal.pick
+    return NONE
+  }
+  if (key.name === "y" || (key.name === "return" && modal.pick === 0)) return run(state, modal.action, modal.answers)
+  if (key.name === "n" || key.name === "return") state.modal = null
+  return NONE
+}
+
+/** How far a key moves the cursor; "first" and "last" are its ends. */
+type Move = number | "first" | "last"
+
+const PAGE = 10
+
+const moves = (name: string): Move | undefined => {
+  switch (name) {
+    case "up":
+    case "k":
+      return -1
+    case "down":
+    case "j":
+      return 1
+    case "pageup":
+      return -PAGE
+    case "pagedown":
+      return PAGE
+    case "home":
+    case "g":
+      return "first"
+    case "end":
+    case "G":
+      return "last"
+    default:
+      return undefined
+  }
+}
+
+const moved = (at: number, count: number, move: Move) =>
+  move === "first" ? 0 : move === "last" ? count - 1 : Math.max(0, Math.min(count - 1, at + move))
+
+const move = (state: TuiState, by: Move) => {
+  const step = <T extends { name: string }>(items: T[], selected: string | null) =>
+    items[moved(items.findIndex((item) => item.name === selected), items.length, by)]?.name ?? null
+  switch (state.screen.name) {
+    case "workspaces":
+      state.selected.workspace = step(listed(state), state.selected.workspace)
+      break
+    case "profiles":
+      state.selected.profile = step(state.profiles?.profiles ?? [], state.selected.profile)
+      break
+    case "workspace":
+    case "profile":
+      state.cursor = moved(state.cursor, Math.max(1, itemActions(state).length), by)
+      break
+    case "run": {
+      // Up is back in the output. How far back there is depends on the terminal's size, so the
+      // far end is left to whoever draws it (see view.ts, scrollLimit).
+      const run = state.run!
+      run.back = by === "first" ? run.lines.length : by === "last" ? 0 : Math.max(0, run.back - by)
+      break
+    }
+    case "help":
+      break
+  }
+}
+
+const filterKey = (state: TuiState, key: Key): Effect => {
+  if (key.name === "up" || key.name === "down") move(state, key.name === "up" ? -1 : 1)
+  else if (key.name === "return") state.filter.typing = false
+  else if (key.name === "escape") state.filter = { buffer: "", caret: 0, typing: false }
+  else edit(state.filter, key)
+  settle(state)
+  return NONE
+}
+
+const back = (state: TuiState) => {
+  const screen = state.screen
+  switch (screen.name) {
+    case "run":
+    case "help":
+      state.screen = screen.back
+      break
+    case "workspace":
+      state.screen = { name: "workspaces" }
+      select(state, screen.workspace)
+      break
+    case "profile":
+      state.screen = { name: "profiles" }
+      state.selected.profile = screen.profile
+      break
+    case "profiles":
+      state.screen = { name: "workspaces" }
+      break
+    case "workspaces":
+      state.filter = { buffer: "", caret: 0, typing: false }
+      settle(state)
+      break
+  }
+}
+
+const open = (state: TuiState, key: Key): Effect => {
+  const screen = state.screen
+  if (screen.name === "workspaces" || screen.name === "profiles") {
+    const ws = subject(state)
+    const profile = subjectProfile(state)
+    if (ws) state.screen = { name: "workspace", workspace: ws.name }
+    else if (profile) state.screen = { name: "profile", profile: profile.name }
+    state.cursor = 0
+    return NONE
+  }
+  const action = itemActions(state)[state.cursor]
+  return action && key.name === "return" ? start(state, action) : NONE
+}
+
+const inspect = (state: TuiState): Effect => {
+  const ws = subject(state)
+  if (!ws) return NONE
+  if (ws.status !== "awake") {
+    state.notice = `${ws.name} is not awake: nothing runs in it to read.`
+    return NONE
+  }
+  return state.live[ws.name]?.status === "reading" ? NONE : { kind: "inspect", workspace: ws.name }
+}
+
+export const handleKey = (state: TuiState, key: Key): Effect => {
+  const busy = state.run?.status === "running"
+  if (key.ctrl && key.name === "c") {
+    if (busy && !state.quitArmed) {
+      state.quitArmed = true
+      state.notice = "An action is running: ctrl+c again to quit anyway, and stop it."
+      return NONE
+    }
+    return { kind: "quit" }
+  }
+  state.quitArmed = false
+  state.notice = null
+  if (state.modal) return modalKey(state, state.modal, key)
+  if (state.filter.typing) return filterKey(state, key)
+  // Outside a prompt a letter is a command, so a chord with that letter must not be one too.
+  if (key.ctrl) return NONE
+
+  const name = key.sequence.length === 1 && /[!-~]/.test(key.sequence) ? key.sequence : key.name
+  const by = moves(name)
+  if (by !== undefined) {
+    move(state, by)
+    return NONE
+  }
+  switch (name) {
+    case "q":
+      if (busy) {
+        state.notice = "An action is running: wait for it, or ctrl+c twice to quit and stop it."
+        return NONE
+      }
+      return { kind: "quit" }
+    case "r":
+      return { kind: "refresh" }
+    case "?":
+      if (state.screen.name !== "help") state.screen = { name: "help", back: state.screen }
+      return NONE
+    case "o":
+      if (state.run && state.screen.name !== "run") state.screen = { name: "run", back: state.screen }
+      return NONE
+    case "/":
+      if (state.screen.name === "workspaces") state.filter = { ...state.filter, caret: state.filter.buffer.length, typing: true }
+      return NONE
+    case "tab":
+      if (state.screen.name === "workspaces") state.screen = { name: "profiles" }
+      else if (state.screen.name === "profiles") state.screen = { name: "workspaces" }
+      return NONE
+    case "i":
+      return inspect(state)
+    case "escape":
+    case "backspace":
+    case "left":
+      back(state)
+      return NONE
+    case "return":
+    case "right":
+      return open(state, key)
+    default: {
+      // `name` is the key's own letter even under alt; only the letter typed plainly counts.
+      const action = key.sequence === name ? keyActions(state).find((a) => a.key === name) : undefined
+      return action ? start(state, action) : NONE
+    }
+  }
+}

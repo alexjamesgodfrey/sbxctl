@@ -22,7 +22,9 @@ export const assemble = (coreEnv: Readonly<Record<string, string>>, contribution
   const files = new Map<string, { content: string; mode: string }>()
   const env: Record<string, string> = { ...coreEnv }
   const secrets: Record<string, string> = {}
+  const RESERVED = new Set(["/run/sbx/boot.sh", "/run/sbx/stop.sh", "/run/sbx/env"])
   const put = (plugin: string, path: string, content: string, mode: string) => {
+    if (plugin !== "core" && RESERVED.has(path)) throw new Error(`${plugin}: ${path} belongs to sbxctl itself`)
     if (files.has(path)) throw new Error(`${plugin}: ${path} is already provided by another plugin`)
     files.set(path, { content, mode })
   }
@@ -35,7 +37,13 @@ export const assemble = (coreEnv: Readonly<Record<string, string>>, contribution
       secrets[name] = value
     }
     for (const file of guest.files ?? []) put(plugin, file.path, file.content, file.mode ?? "600")
-    for (const step of guest.steps ?? []) put(plugin, stepPath(step), step.script, "700")
+    for (const step of guest.steps ?? []) {
+      // The runner orders steps by their two-digit prefix.
+      if (step.kind !== "off" && step.order !== undefined && !(Number.isInteger(step.order) && step.order >= 0 && step.order <= 99)) {
+        throw new Error(`${plugin}: step ${step.name} has order ${step.order}; orders are whole numbers from 0 to 99`)
+      }
+      put(plugin, stepPath(step), step.script, "700")
+    }
   }
   put("core", "/run/sbx/env", Object.entries({ ...env, ...secrets }).map(([k, v]) => `${k}=${sq(v)}\n`).join(""), "600")
   return { files, env, secretNames: Object.keys(secrets) }

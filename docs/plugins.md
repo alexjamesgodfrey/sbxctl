@@ -1,0 +1,774 @@
+# Writing plugins
+
+Everything sbxctl does for a workspace beyond its lifecycle comes from plugins: the network, the
+credentials, the agents, T3 and Rex are all built on the interface described here, and so is anything you
+add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This guide explains it.
+
+- [Two kinds of extension](#two-kinds-of-extension)
+- [A plugin is an object](#a-plugin-is-an-object)
+- [What hooks receive](#what-hooks-receive)
+- [The hooks](#the-hooks) and [when they run](#when-they-run)
+- [Contributing to the sandbox](#contributing-to-the-sandbox): image steps, the sandbox spec, guest files and steps
+- [Guest steps](#guest-steps)
+- [The registry](#the-registry)
+- [Capabilities and `requires`](#capabilities-and-requires)
+- [Plugin state](#plugin-state)
+- [Plugin commands](#plugin-commands)
+- [Walk-through: the dotfiles plugin](#walk-through-the-dotfiles-plugin)
+- [Using a plugin](#using-a-plugin)
+- [Testing a plugin](#testing-a-plugin)
+- [Writing a provider](#writing-a-provider)
+
+## Two kinds of extension
+
+| | Sandbox provider | Workspace plugin |
+| --- | --- | --- |
+| How many per profile | one | any number |
+| What it owns | compute: images, sandboxes, running commands in them, snapshots, secrets | one integration: what it adds to a workspace's sandbox, and what it does on the broker host around the workspace's lifecycle |
+| Built in | Modal, local Docker | workspace, tailscale, tailscale-ssh, tunnel, gateway, github, egress headers, aws, codex, claude, docker, nvim, t3, rex |
+| Written with | Effect (a service) | plain objects; no Effect needed |
+| Declares | the [capabilities](#capabilities-and-requires) it has | the capabilities it `requires` |
+
+Most extensions are workspace plugins, and most of this guide is about them. Plugins never import each
+other: what one offers another goes through the [registry](#the-registry).
+
+## A plugin is an object
+
+A plugin is a plain object with an `id`, a `kind` and optional hooks. By convention you export a function
+that takes options and returns it:
+
+```ts
+import type { WorkspacePlugin } from "sbxctl"
+
+export const motd = (options: { text: string }): WorkspacePlugin => ({
+  id: "motd",
+  kind: "feature",
+  guest: () => ({
+    files: [{ path: "/run/sbx/motd/text", content: `${options.text}\n` }],
+    steps: [{ kind: "boot", order: 61, name: "motd", script: "cp /run/sbx/motd/text /etc/motd\n" }],
+  }),
+})
+```
+
+| Field | |
+| --- | --- |
+| `id` | Unique within a profile (two plugins with one id are refused). Also the key of the plugin's [state](#plugin-state), and by convention the name of its guest steps. |
+| `kind` | `"network"`, `"credential"`, `"agent"`, `"client"` or `"feature"`. A label for people, shown by `sbx profile show`; it changes no behaviour. |
+| `requires` | The provider [capabilities](#capabilities-and-requires) the plugin can't work without. |
+
+`definePlugin(plugin)` returns its argument; use it when you want the object checked against the type
+without annotating a return type.
+
+## What hooks receive
+
+Every hook gets a context. Hooks about one workspace get a `WorkspaceContext`, the others a
+`ProfileContext`.
+
+| `ProfileContext` | |
+| --- | --- |
+| `profile` | `{ name, dir }`. `dir` is the profile's own directory on the broker host (`~/.config/sbx/profiles/<name>`): setup scripts, certificates, anything of yours that is per profile. |
+| `settings` | The profile's settings: `cpu`, `memoryMiB`, `timeoutHours`, `idleMinutes`, `keepSnapshots`, `region`, `runtime`, `git`, `welcome`, `repo`, `repos`, `repoPanes`. |
+| `provider` | `name`, `description`, `app`, `capabilities`, and the provider's secrets: `hasSecret(name)`, `putSecret(name, values)`, `readSecret(name)`. Also `identity(sidecar)`: the OIDC issuer, audience and subject patterns of a sidecar's identity token. |
+| `registry` | What plugins offer each other. See [The registry](#the-registry). |
+| `say(message)` | A progress line on stderr (`sbx: …`). Print results with `console.log`. |
+
+| `WorkspaceContext` adds | |
+| --- | --- |
+| `workspace` | `name`, `repo`, `branch`, `workdir` (the main repo, `/work/<repo>`), `repos` (directory names under `/work`: its own first, then the profile's) and `firstBoot` (true while the workspace has no snapshot yet). |
+| `state` | The plugin's own data for this workspace: `get()`, `set(patch)`. See [Plugin state](#plugin-state). |
+| `planning` | True when the hook is asked what it *would* do. Describe it, but mint and change nothing. |
+
+Hooks that run while the workspace is up also get a `SandboxHandle`:
+
+- `sandbox.exec(command, { timeoutSeconds, stdin })` runs a shell command (`bash -c`) as root and resolves
+  to `{ code, stdout, stderr }`. It does not throw on a non-zero exit. The default timeout is 120 seconds.
+- `sandbox.tunnelUrl(port)` is the public URL of a port the provider publishes (capability `tunnels`).
+- `sandbox.id` is the provider's id for it.
+
+## The hooks
+
+All hooks are optional. Except for `register` and `image`, which are synchronous, a hook may return a
+plain value, a Promise or an Effect (`Effect<A, unknown, never>`): sbxctl runs whichever it gets.
+
+| Hook | Receives | Returns | What it is for |
+| --- | --- | --- | --- |
+| `register` | `ProfileContext` | nothing | Announce what other plugins may use, in the registry. Runs for every plugin before any other hook. |
+| `doctor` | `ProfileContext` | `Finding[]` | `sbx doctor`: is everything this plugin needs in place? A finding is `{ level: "ok" \| "fix" \| "info", label, fix? }`; any `fix` makes the profile not ready, and its `fix` text says what to do. |
+| `commands` | | `PluginCommand[]` (a field, not a hook) | Subcommands added to the CLI. See [Plugin commands](#plugin-commands). |
+| `image` | `ProfileContext` | `ImageStep[]` | Layers for the workspace image. |
+| `sandbox` | `WorkspaceContext` | `Partial<SandboxSpec>` | Environment, egress rules, sidecars and runtime of the sandbox. |
+| `guest` | `WorkspaceContext` | `GuestContribution` | Just before a boot: files to put in the sandbox, steps to run there and their settings. May mint one-shot values. |
+| `afterBoot` | context, sandbox | nothing | After every boot attempt, successful or not: record what the boot registered. |
+| `ready` | context, sandbox, `{ pair, open }` | nothing | The workspace is up. `pair` says whether to introduce it to clients (a first boot, `--pair`, `sbx pair`); `open` is false with `--no-open`: print links instead of opening apps. |
+| `info` | context, sandbox | `string[]` | Lines for `sbx up` to print. The very first line (normally the network plugin's URL) becomes the headline. |
+| `activity` | context, sandbox | `Date`, `"busy"` or `null` | For the idle reaper: when the workspace was last used. |
+| `beforeSleep` | context, sandbox | nothing | Before the stop steps and the snapshot. Also before `sbx rm` of a workspace that is awake. |
+| `beforeRemove` | context, sandbox or `null` | a reason, or `null` | Return text to refuse `sbx rm` with (`--force` skips the question). `sandbox` is `null` when the workspace is asleep. |
+| `removed` | `WorkspaceContext` | nothing | The sandbox and its snapshots are gone: delete what the plugin registered elsewhere. |
+| `finish` | `ProfileContext` | nothing | Once per command, after its last lifecycle operation, even when it failed: flush anything batched. |
+
+When a hook throws, rejects or fails, the message becomes `<plugin id>: <first line of the message>`,
+and what happens next depends on the hook:
+
+| Hooks | A failure |
+| --- | --- |
+| `sandbox`, `guest`, `beforeRemove`, a command's `run` | stops the command with that message |
+| `afterBoot`, `ready`, `beforeSleep`, `removed`, `finish` | is printed as a warning; the command goes on |
+| `doctor` | becomes a `fix` finding, `<plugin id>: check failed` |
+| `info` | prints no lines for that plugin |
+| `activity` | counts as `null` |
+
+### When they run
+
+For every command that works on a profile (all but `ls`, `profile` and `gateway`), sbxctl first checks
+that plugin ids are unique and that the provider has what each plugin `requires`, then calls `register`
+on every plugin, in list order. Then:
+
+```
+sbx up NAME (new)        guest (planning)    a pre-flight on every plugin: fail here, before anything exists
+                         sandbox, guest      the sandbox spec and the files and steps for this boot
+                         image               the image is built and the sandbox created
+                           … inside the sandbox: cleanups of plugins that are gone, boot steps, "ready", post steps
+                         afterBoot           also when the boot failed
+                         ready               pair is true
+                         info
+sbx up NAME (asleep)     the same without the pre-flight and without image: the sandbox starts from the snapshot.
+                         ready gets pair: false unless --pair
+sbx up NAME (awake)      ready (only with --pair), info
+sbx pair NAME            ready, with pair: true
+sbx sleep NAME           beforeSleep  … stop steps, snapshot, stop
+sbx rm NAME              beforeRemove (not with --force), beforeSleep (if awake)  … sandbox and snapshots deleted …  removed
+sbx reap                 activity on each awake workspace of the profile; then as sbx sleep
+sbx plan NAME            sandbox, guest (planning), image
+sbx doctor               doctor
+<a plugin's command>     its run
+every one of these       finish, last
+```
+
+Hooks of one kind run in list order, the always-present `workspace` plugin first. Three things to know:
+
+- **`guest` runs more than once.** For a new workspace it is called with `planning: true` before the
+  workspace is recorded, and again for the real boot. `sbx plan` calls it too. So check `ctx.planning`
+  before minting a key, calling an API that changes something, or writing state. During the pre-flight
+  `ctx.state.get()` is `{}` and `set` does nothing.
+- **`image` only reaches new workspaces.** The image is built for a workspace's first boot; later it wakes
+  from its own snapshot. See [Image steps](#image-steps).
+- **`activity` decides whether a workspace sleeps.** If any plugin says `"busy"`, it stays awake. Otherwise
+  the latest `Date` any plugin returned (or the time it woke, if later) is when it was last used. `null`
+  means "no opinion", and if plugins have the hook but none returns a date, the workspace is kept awake.
+  So when you know nothing has happened, return `new Date(0)`, not `null`.
+
+## Contributing to the sandbox
+
+### Image steps
+
+```ts
+image: () => [{ id: "just", order: 55, commands: ["RUN curl -fsSL https://just.systems/install.sh | bash -s -- --to /usr/local/bin"] }],
+```
+
+An `ImageStep` is `{ id, order, commands }`, where `commands` are Dockerfile commands. All plugins' steps
+are applied on top of the base image (`python:3.12-slim-bookworm`) in ascending `order`, then by `id`, so
+the build cache doesn't depend on the order of the plugin list. The built-in steps:
+
+| order | id | what it adds |
+| --- | --- | --- |
+| 10 | base | git, curl, wget, jq, ripgrep, fd, build-essential, openssh-client, socat, sqlite3, tmux, and more |
+| 12 | node | Node.js 24 |
+| 14 | cli-tools | `gh`, the AWS CLI, `uv`, `bun` |
+| 30 | tailscale | Tailscale |
+| 40, 42, 44 | t3, codex, claude | the T3 server and the agents' CLIs (`npm i -g`) |
+| 50, 52 | nvim, rex | Neovim, the Rex server |
+| 60, 62 | aws-nss, docker | the AWS name-service module, Docker Engine |
+| 90 | aws-edge-ca | the profile's edge CA certificate |
+
+Providers build from a Dockerfile with no build context, so there is no `COPY`. For small text files,
+`fileStep(id, order, files, then)` makes a step that writes them, followed by the commands in `then`:
+
+```ts
+import { fileStep } from "sbxctl"
+
+image: () => [fileStep("mytool", 55, [{ path: "/opt/mytool/run.sh", content: script, mode: "755" }], ["RUN /opt/mytool/run.sh install"])],
+```
+
+**A workspace's image is built once.** A workspace that already exists when your plugin is enabled wakes
+from a snapshot that doesn't have your layer. If the plugin should work there too, pair the image step
+with a boot step that installs what is missing:
+
+```ts
+guest: () => ({
+  steps: [{
+    kind: "boot", order: 55, name: "just",
+    script: `command -v just >/dev/null || { state "installing just"; curl -fsSL https://just.systems/install.sh | bash -s -- --to /usr/local/bin || echo "[sbx] warning: just did not install"; }\n`,
+  }],
+}),
+```
+
+The image layer then only makes first boots faster. Every built-in plugin that installs something works
+this way, except Tailscale.
+
+### The sandbox spec
+
+`sandbox` returns part of what the sandbox is created with, on every wake. The parts are merged:
+
+| Field | Merged how | Needs capability |
+| --- | --- | --- |
+| `env` | one object; on a clash the later plugin wins | |
+| `egress` | appended. A rule is `{ domain, headers, secret? }`: set `headers` on HTTPS requests to `domain`. `$NAME` in a header value is a key of the provider secret `secret`. | `egress.headerInjection` (and `secrets`) |
+| `sidecars` | appended. A sidecar is `{ name, image, command, env?, secrets?, identityToken?, memoryMiB }`: a container next to the sandbox, reachable from it by `name`, with an image of its own (`{ base, steps }`) and secrets only it sees. | `sidecars`; `sidecars.identity` for `identityToken` |
+| `runtime` | `"vm"` wins over anything else | `runtime.vm` |
+| `ports`, `inboundCidrs` | appended: ports the provider publishes, and who may connect | `tunnels` |
+
+The spec never holds a credential. It is printed by `sbx plan --json`, values included, so `env` is for
+settings and placeholders (`GH_TOKEN: "sbx-placeholder"`); the real value is added outside the sandbox by
+an egress rule or a sidecar. sbxctl itself sets `GIT_TERMINAL_PROMPT=0`, `NODE_USE_SYSTEM_CA=1` and
+`NODE_EXTRA_CA_CERTS`.
+
+Nothing checks that a plugin returning egress rules declared the capability: without `requires`, the
+profile is accepted and the provider fails later, when it creates the sandbox. Declare it.
+
+### Guest files and steps
+
+`guest` returns what to put and run inside the sandbox for this boot:
+
+| Field | |
+| --- | --- |
+| `env` | Settings for your steps. Name them `SBX_<PLUGIN>_<SETTING>`: all plugins share one namespace, and names starting with `SBX_` are also kept for scripts run later. |
+| `secretEnv` | One-shot values for this boot only, such as an auth key. Must *not* be named `SBX_*`. |
+| `files` | `{ path, content, mode? }`, written before the boot. The mode defaults to `"600"`. |
+| `steps` | `{ kind, order?, name, script }`. See [Guest steps](#guest-steps). |
+
+Two plugins providing the same path is an error. Put your files under `/run/sbx/<plugin>/`. Everything in
+`/run/sbx` is replaced on every boot and removed before the snapshot; what must survive sleep belongs in
+`/var/lib/sbx` (or anywhere else on the filesystem).
+
+## Guest steps
+
+On every wake the broker uploads a small runner ([src/core/guest/runner.sh](../src/core/guest/runner.sh))
+together with the steps of the profile's current plugins, and the runner is the sandbox's main process.
+Because the steps are uploaded each time, changing a plugin changes existing workspaces on their next
+wake, with no image rebuild.
+
+```
+/run/sbx/env                    this boot's settings and one-shot values; read by the runner, then deleted
+/run/sbx/boot.d/NN-<name>.sh    kind "boot"
+/run/sbx/post.d/NN-<name>.sh    kind "post"
+/run/sbx/stop.d/NN-<name>.sh    kind "stop"
+/run/sbx/off.d/<name>.sh        kind "off"
+/run/sbx/agents.json            the registry's agents, for steps that need them
+```
+
+| Kind | Runs | How | A failure |
+| --- | --- | --- | --- |
+| `boot` | on every wake, in order. The workspace is "ready" after the last one. | *sourced* into the runner's shell | `fail "why"` ends the boot. Anything else is just output, and the boot goes on. |
+| `post` | once the workspace is ready, in order, one after another, in the background | `bash`, a process of its own | ignored: these can neither block nor fail the boot |
+| `stop` | on `sbx sleep`, in order, before the snapshot (not on `sbx rm`) | `bash`, started fresh by the broker | ignored. All stop steps together have 180 seconds. |
+| `off` | once, at the start of the first boot on which the plugin is no longer in the profile | `bash` | a warning |
+
+`NN` is the step's `order` as two digits (0–99, default 50); steps with the same number run in name
+order. `off` steps have no order. Use the plugin's id as the name of its steps, the `off` step above all:
+its name is what the runner matches from boot to boot, and what it logs (`<name> is no longer enabled`).
+
+### Ordering
+
+The numbers the built-in plugins use, so you can place yours:
+
+| `boot` | | what is true afterwards |
+| --- | --- | --- |
+| 10 | aws | AWS hostnames point at the edge sidecar |
+| 20 | tailscale | the tailnet is up, and the registry's `forwards` are reachable |
+| 25 | tailscale-ssh | the second tailnet and its SSH aliases |
+| 30 | docker | dockerd is running, and the containers from before the sleep |
+| 50 | nvim | Neovim and your config |
+| 60 | workspace | the repos are cloned under `/work` |
+| 65, 66 | claude, codex | the agents' CLIs are installed and configured |
+| 70 | rex | the Rex server |
+| 80 | t3 | the T3 server, which starts agents as it comes up |
+
+So: something that needs the network goes after 20; something that needs the repos, after 60; something
+an agent or T3 must find in place, before 65.
+
+| `post` | | what it does |
+| --- | --- | --- |
+| 10 | setup | the profile's and the repos' setup scripts |
+| 20 | rex-welcome | first boot: the Rex session with the agents and the editor |
+| 25 | t3-welcome | first boot: a T3 thread per agent |
+| 30 | rex-panes | the repo panes |
+
+| `stop` | | what it does |
+| --- | --- | --- |
+| 10 | t3 | stops the T3 server, so no thread is mid-write |
+| 20 | rex-panes | Ctrl-C to what the repo panes run |
+| 30 | rex | stops Rex, which saves its sessions |
+| 40 | docker | stops the containers and dockerd |
+| 50 | tailscale | logs every tailscaled out |
+
+A stop step that needs the network goes before 50.
+
+### Writing a boot step
+
+A boot step is sourced, so it shares one shell with the runner and with every later step. That gives it
+the helpers and the environment, and three rules:
+
+- **Never `exit`.** It would end the sandbox's main process. End a fatal error with `fail "why"`.
+- **Write `${VAR:-}` for anything that may be unset.** The runner runs with `set -u`, where an unset
+  variable ends the shell.
+- **Leave the shell as you found it**: `cd` in a subshell, and `unset` one-shot values once used.
+
+The helpers:
+
+| | |
+| --- | --- |
+| `state "text"` | Says what the boot is doing. `sbx up` prints each new state (`cloning`, `installing codex`, `starting-t3`). The runner sets `booting` and `ready` itself. |
+| `fail "why"` | Sets the state to `failed: why` and stops there. `sbx up` ends with that and the tail of the boot log; the sandbox is left running for inspection. |
+| `has_word "$LIST" WORD` | True when the space-separated list contains the word, e.g. `has_word "${SBX_AGENTS:-}" claude`. |
+
+Most steps should not be fatal: if the workspace is still useful without your plugin, print a warning
+(`echo "[sbx] warning: …"`) and go on. Output goes to `/var/log/sbx-boot.log`, which `sbx logs NAME`
+shows, with the time each step took (`[sbx] step dotfiles: 412 ms`).
+
+`post`, `stop` and `off` steps are separate `bash` processes: they have no helpers, and they may `exit`.
+
+### Environment
+
+The runner exports everything in `/run/sbx/env` and then deletes the file: your `env`, every other
+plugin's, and these from sbxctl itself:
+
+| | |
+| --- | --- |
+| `SBX_NAME` | the workspace's name |
+| `SBX_REPO`, `SBX_BRANCH` | the main repo's URL and the branch asked for (may be empty) |
+| `SBX_WORKDIR` | the main repo's directory, `/work/<repo>` |
+| `SBX_AGENTS` | ids of the enabled agents, space-separated |
+| `SBX_WELCOME`, `SBX_WELCOME_PROMPT` | the first-boot welcome: `1` or `0`, and its prompt |
+
+Plugins add their own. The ones most useful to others are `SBX_NETWORK` (`tailscale` or `tunnel`),
+`SBX_REPO_DIRS` (every repo directory, space-separated), and `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`
+(the editor pane of the first-boot layout, set by nvim).
+`sbx plan NAME --json | jq .guest.env` lists them all for a profile.
+
+Who sees what:
+
+- **Boot and off steps** see all of it. So do **post steps**, and every process a boot step starts.
+- **Stop steps**, `sbx setup` and `sbx run` are started later by the broker and see only the sandbox's own
+  environment. The `SBX_*` settings are saved in `/var/lib/sbx/sbx.env` for them:
+  `[ -f /var/lib/sbx/sbx.env ] && { set -a; . /var/lib/sbx/sbx.env; set +a; }`.
+- **One-shot values** (`secretEnv`) are in the shell like any other variable, which is why they can't be
+  named `SBX_*` (they would be saved in the snapshot) and why the step that uses one must `unset` it:
+  otherwise every process started after it, the terminals included, inherits it.
+
+  ```sh
+  tailscale up ${TS_AUTHKEY:+--auth-key="$TS_AUTHKEY"} … || fail "tailscale up"
+  unset TS_AUTHKEY
+  ```
+
+Mint a one-shot value in `guest`, only when it is needed and never when `ctx.planning`.
+
+### Turning off
+
+While a plugin is in the profile, each boot copies its `off` step into the snapshot
+(`/var/lib/sbx/off.d/<name>.sh`). On a boot where the plugin sent none, the runner runs the saved copy
+once, before the boot steps, and deletes it. Use it to undo what would otherwise linger and matter: a
+config entry, something on `PATH`, a redirect. A plugin without an `off` step just stops being started.
+
+## The registry
+
+Plugins never import each other. What one offers another goes in `ctx.registry`, written in `register`
+and read in any later hook:
+
+| Field | Written by | Read by |
+| --- | --- | --- |
+| `agents` | claude, codex | t3 (a T3 provider and a first-boot thread per agent), rex (a pane per agent in the first-boot layout). Also given to guest steps as `SBX_AGENTS` and `/run/sbx/agents.json`. |
+| `network` | tailscale, tunnel | t3 (the environment's label, the pairing link), rex, tailscale-ssh. `{ kind, hostname(workspace), url(workspace, sandbox) }`. |
+| `models` | gateway | claude (`anthropicBaseUrl`), codex (`openaiBaseUrl`) |
+| `forwards` | gateway | tailscale: each `host:port` on the tailnet is made reachable inside the sandbox, at the same name |
+| `editor` | nvim | nothing yet (the first-boot layout reads `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`) |
+| `panes` | nothing yet | nothing yet (repo panes come from `ctx.settings.repoPanes`) |
+
+All `register` hooks have run before any other hook, so reading the registry in `sandbox`, `guest` or
+`ready` doesn't depend on the order of the plugin list. Reading it inside `register` does.
+
+A new agent is a plugin that installs a CLI and announces it:
+
+```ts
+export const myagent = (): WorkspacePlugin => ({
+  id: "myagent",
+  kind: "agent",
+  register: (ctx) => {
+    ctx.registry.agents.push({ id: "myagent", name: "My Agent", command: "myagent" })
+  },
+  // image and guest: install the CLI, as in "Image steps" above
+})
+```
+
+`id` is also the label of its Rex pane. `command` starts it interactively; the first-boot layout appends
+the welcome prompt as one quoted argument. With a `t3Provider` (and optionally a `model`) T3 enables that
+provider and starts a first-boot thread with it.
+
+## Capabilities and `requires`
+
+Providers differ, and a plugin says which differences it can't live with:
+
+| Capability | What the provider can do | Modal | local Docker |
+| --- | --- | --- | --- |
+| `snapshots` | filesystem snapshots (sleep and wake) | yes | yes |
+| `egress.headerInjection` | set request headers from a secret, outside the sandbox | yes | no |
+| `secrets` | named secrets stored with the provider | yes | no |
+| `sidecars` | containers next to the sandbox, reachable by name, with their own secrets | yes | no |
+| `sidecars.identity` | a sidecar gets an OIDC identity token of its own | yes | no |
+| `runtime.vm` | a full VM with its own kernel | yes | no |
+| `tunnels` | provider-managed public HTTPS to a port | yes | no |
+
+```ts
+requires: ["egress.headerInjection", "secrets"],
+```
+
+A profile whose provider lacks one is refused as soon as it is used, with the plugin named:
+
+```
+profile local: the github plugin needs "egress.headerInjection", which the docker provider doesn't have
+```
+
+A missing capability is a refusal, never a quiet downgrade. If your plugin has a weaker way of working
+(a token inside the sandbox, say), make that an explicit option rather than a fallback, and compute
+`requires` from the options, as the built-in ones do: `aws` needs `sidecars.identity` only with a role,
+`codex` needs header injection only with an API key. For something optional, look at
+`ctx.provider.capabilities.has("…")` inside a hook instead.
+
+## Plugin state
+
+`ctx.state` is a JSON object of the plugin's own, per workspace, kept in sbxctl's state database on the
+broker host and deleted with the workspace:
+
+```ts
+afterBoot: async (ctx, sandbox) => {
+  const id = (await sandbox.exec("cat /var/lib/sbx/beacon-id 2>/dev/null")).stdout.trim()
+  if (id) ctx.state.set({ machineId: id })     // merged into what is there
+},
+removed: (ctx) => {
+  const id = ctx.state.get().machineId         // values are unknown: check their type
+  if (typeof id === "string") { /* unregister it */ }
+},
+```
+
+Use it for what the broker must remember about something the plugin registered outside the sandbox: the
+tailscale plugin keeps the device's node id there, so it can delete the device on `sbx rm`. What only
+matters inside the sandbox belongs in its filesystem (`/var/lib/sbx`), which the snapshot keeps.
+
+Don't keep per-profile data in the closure of your factory function. In `sbxctl.config.ts` one plugin
+object listed in `defaults.plugins` serves every profile, and `sbx reap` works through several profiles in
+one process. Compute what depends on the profile from `ctx` inside the hook.
+
+## Plugin commands
+
+```ts
+commands: [
+  {
+    name: "secret acme",
+    summary: "store the Acme API token (on stdin)",
+    options: { check: { type: "boolean", description: "only say whether a token is stored" } },
+    run: async (ctx, { values }) => {
+      if (values.check) return (await ctx.provider.hasSecret(secret)) ? 0 : 1
+      const token = (await Bun.stdin.text()).trim()
+      if (!token) throw new Error("no token on stdin")
+      await ctx.provider.putSecret(secret, { ACME_TOKEN: token })
+      ctx.say(`stored the token as ${ctx.provider.description} secret ${secret}`)
+    },
+  },
+],
+```
+
+- A command runs in a profile (`sbx secret acme -p work`) and gets its `ProfileContext`. It exists only in
+  profiles that have the plugin.
+- `name` may be several words. The built-in commands win over a plugin's of the same name, and between
+  plugins the longest match wins.
+- `options` are those of `node:util`'s `parseArgs` (`type: "string" | "boolean"`, `short`, `multiple`);
+  an option that isn't declared is an error. `run` gets `{ values, positionals }`.
+- Return a number to set the exit status; throw to fail with a message.
+- When someone mistypes a command, sbx lists the profile's plugin commands with their `summary`.
+
+This is where setup belongs: storing a secret with the provider, creating a role, generating a
+certificate. Pair each with a `doctor` finding whose `fix` names the command, so `sbx doctor` leads people
+to it:
+
+```ts
+doctor: async (ctx) =>
+  (await ctx.provider.hasSecret(secret))
+    ? [{ level: "ok", label: "Acme API token" }]
+    : [{ level: "fix", label: "Acme API token", fix: `sbx secret acme -p ${ctx.profile.name}   (token on stdin)` }],
+```
+
+## Walk-through: the dotfiles plugin
+
+[examples/plugin-dotfiles/index.ts](../examples/plugin-dotfiles/index.ts) puts your dotfiles in every
+workspace. It is 46 lines and written as a third party would write it: it imports only a type from
+`sbxctl`.
+
+```ts
+import type { WorkspacePlugin } from "sbxctl"
+
+export interface DotfilesOptions {
+  /** "owner/name" on GitHub, or a git URL. */
+  readonly repo: string
+  /** A script in the repo to run after cloning or updating. */
+  readonly install?: string
+}
+```
+
+**The options** are what a profile says about it: `dotfiles({ repo: "you/dotfiles", install: "install.sh" })`.
+
+```ts
+const boot = `# Your dotfiles: cloned on the first boot, updated on later ones, then their install script.
+if [ -d /root/.dotfiles/.git ]; then
+  git -C /root/.dotfiles pull --quiet --ff-only || echo "[sbx] warning: dotfiles did not update"
+else
+  git clone --quiet "$SBX_DOTFILES_REPO" /root/.dotfiles || echo "[sbx] warning: could not clone $SBX_DOTFILES_REPO"
+fi
+if [ -n "$SBX_DOTFILES_INSTALL" ] && [ -f "/root/.dotfiles/$SBX_DOTFILES_INSTALL" ]; then
+  (cd /root/.dotfiles && bash "./$SBX_DOTFILES_INSTALL") || echo "[sbx] warning: the dotfiles install script failed"
+fi
+`
+```
+
+**The boot step** is the whole feature. Reading it against the rules above:
+
+- It is safe to run on every boot: clone if the directory isn't there, otherwise pull. `/root/.dotfiles`
+  is in the snapshot, so only the first boot clones.
+- Nothing in it is fatal. Each thing that can go wrong prints a warning and the boot goes on: a workspace
+  without your dotfiles is still a workspace.
+- It never calls `exit`, and it runs the install script in a subshell, so the runner's working directory
+  is untouched.
+- It reads its settings from `SBX_DOTFILES_*`, which the plugin always sets, so plain `$VAR` is safe here.
+
+```ts
+export const dotfiles = (options: DotfilesOptions): WorkspacePlugin => ({
+  id: "dotfiles",
+  kind: "feature",
+  guest: () => ({
+    env: {
+      SBX_DOTFILES_REPO: options.repo.includes("://") ? options.repo : `https://github.com/${options.repo}`,
+      SBX_DOTFILES_INSTALL: options.install ?? "",
+    },
+    steps: [
+      // After the repos are cloned (60), before agents and services start.
+      { kind: "boot", order: 62, name: "dotfiles", script: boot },
+      { kind: "off", name: "dotfiles", script: "rm -rf /root/.dotfiles\n" },
+    ],
+  }),
+})
+```
+
+**The plugin** has one hook, `guest`, and it is pure: no minting, no API calls, so it needs no
+`ctx.planning` check.
+
+- `env` carries the options into the sandbox, under the plugin's own prefix. The step never has the
+  options spliced into its text, so there is no quoting to get wrong.
+- The boot step is at 62: after the network (20) and the repos (60), before the agents (65, 66), Rex (70)
+  and T3 (80), so a shell or agent that starts later finds the dotfiles in place.
+- The `off` step removes the clone on the first boot after you take the plugin out of the profile.
+- There is no `image` hook, so the plugin works the same on new and existing workspaces, and no
+  `requires`, so it runs on any provider, local Docker included.
+- The clone is over HTTPS. In a profile with the github plugin the provider adds your token to that
+  request outside the sandbox, so a private dotfiles repo works with no credential inside.
+
+Try it:
+
+```sh
+mkdir -p ~/.config/sbx/plugins && cp -R examples/plugin-dotfiles ~/.config/sbx/plugins/dotfiles
+# in ~/.config/sbx/sbxctl.config.ts:
+#   import { dotfiles } from "./plugins/dotfiles/index.ts"
+#   … plugins: [ …, dotfiles({ repo: "you/dotfiles" }) ]
+sbx plan demo                     # boot steps: … 60-workspace 62-dotfiles 65-claude …
+sbx plan demo --json | jq '.guest.env | with_entries(select(.key | startswith("SBX_DOTFILES")))'
+```
+
+After the next `sbx up` of a workspace in that profile, `sbx logs NAME` shows `[sbx] step dotfiles: … ms`.
+Take the plugin out again, and the following wake logs `[sbx] dotfiles is no longer enabled; cleaning up`.
+
+Where it could go next: a `doctor` hook that checks the repo exists; an `image` step for a tool the
+install script needs (with a boot step that installs it when missing); a `"post"` step instead of `"boot"`
+if the install script is slow and nothing needs it before the workspace is ready.
+
+## Using a plugin
+
+Plugins are used from `sbxctl.config.ts` (`config.toml` only knows the built-in ones):
+
+```ts
+import { defineConfig, dockerLocal } from "sbxctl"
+import { dotfiles } from "./plugins/dotfiles/index.ts"   // a file next to the config
+import { mytool } from "sbxctl-plugin-mytool"            // an npm package
+
+export default defineConfig({
+  profiles: {
+    local: { provider: dockerLocal(), plugins: [dotfiles({ repo: "you/dotfiles" }), mytool()] },
+  },
+})
+```
+
+- **A local file** is imported by its path relative to the config. It needs no `package.json`.
+- **An npm package** is installed next to the config: `cd ~/.config/sbx && bun add sbxctl-plugin-mytool`.
+- Either way, `import … from "sbxctl"` inside the plugin resolves to the sbxctl that is running, so a
+  plugin package must not list `sbxctl` in its `dependencies`. Bun runs TypeScript directly, so a package
+  can ship its `.ts` source.
+- Falsy entries in `plugins` are skipped, so `condition && mytool()` works.
+
+The public API is what [src/index.ts](../src/index.ts) exports: `defineConfig`, `definePlugin`,
+`fileStep`, every type of the plugin contract, the built-in plugins and providers, and what a provider
+needs (`SandboxProvider`, `SbxError`, `NameInUse`).
+
+Keep step scripts in their own `.sh` files if you like; Bun imports them as text, which is what the
+built-in plugins do:
+
+```ts
+import boot from "./boot.sh" with { type: "text" }
+```
+
+## Testing a plugin
+
+**Call the hooks.** A plugin is a plain object, so a test calls a hook with a context that has only what
+the hook reads:
+
+```ts
+// index.test.ts, run with `bun test`
+import { expect, test } from "bun:test"
+import type { GuestContribution, WorkspaceContext } from "sbxctl"
+import { dotfiles } from "./index.ts"
+
+/** Enough of a context for the hooks under test; add fields as your plugin reads them. */
+const context = (over: Partial<WorkspaceContext> = {}) =>
+  ({
+    profile: { name: "work", dir: "/tmp/profiles/work" },
+    registry: { agents: [], forwards: [], panes: [] },
+    workspace: { name: "api", repo: null, branch: null, workdir: "/work/work", repos: [], firstBoot: true },
+    state: { get: () => ({}), set: () => {} },
+    planning: false,
+    say: () => {},
+    ...over,
+  }) as WorkspaceContext
+
+test("a short repo name becomes a GitHub URL", async () => {
+  const guest = (await dotfiles({ repo: "you/dotfiles" }).guest!(context())) as GuestContribution
+  expect(guest.env).toEqual({ SBX_DOTFILES_REPO: "https://github.com/you/dotfiles", SBX_DOTFILES_INSTALL: "" })
+  expect(guest.steps!.map((s) => [s.kind, s.name, s.order])).toEqual([["boot", "dotfiles", 62], ["off", "dotfiles", undefined]])
+})
+```
+
+A hook that talks to the sandbox gets a fake one the same way:
+`{ id: "sb-1", exec: async (command) => ({ code: 0, stdout: "…", stderr: "" }), tunnelUrl: async () => "" }`.
+The imports from `sbxctl` here are types only, so the test runs without sbxctl installed. For the types
+themselves, link a checkout into your package (`bun link` in the sbxctl checkout, then `bun link sbxctl`
+in yours). sbxctl ships its TypeScript source, so your `tsconfig.json` needs two things for `tsc` to read
+it: `.ts` import paths allowed, and sbxctl's declarations for the scripts it imports as text.
+
+```json
+{
+  "compilerOptions": {
+    "module": "ESNext", "moduleResolution": "bundler", "allowImportingTsExtensions": true,
+    "noEmit": true, "strict": true, "skipLibCheck": true, "types": ["bun"]
+  },
+  "include": ["*.ts", "node_modules/sbxctl/src/assets.d.ts"]
+}
+```
+
+**Look at the plan.** `sbx plan NAME -p PROFILE` shows what a profile's plugins add up to, without
+creating or minting anything: your image steps in the image line, your steps in their place among the
+others, your environment names. `--json` has the image commands, the environment values and the list of
+uploaded files; it works for a name that doesn't exist yet.
+
+**Run it on local Docker.** A profile with `provider: dockerLocal()` boots a real workspace as a container
+on your machine, with no account and no cost, which is the quick way to see a boot step run:
+
+```sh
+export SBX_CONFIG_DIR=/tmp/sbx-try/config SBX_STATE_DIR=/tmp/sbx-try/state   # away from your real setup
+sbx up try && sbx logs try        # the boot log, with your step's output and time
+sbx sleep try && sbx up try       # your stop step, then a boot from the snapshot
+sbx rm try
+```
+
+Plugins that `require` capabilities Docker doesn't have can't be tried this way; they need Modal.
+[TESTING.md](../TESTING.md#without-a-cloud-account) has the full walk-through.
+
+sbxctl's own tests go one step further and run the whole lifecycle against an in-memory provider
+([test/fake-provider.ts](../test/fake-provider.ts)). That is for plugins developed inside the sbxctl
+repository; it is not part of the public API.
+
+## Writing a provider
+
+A provider is the one service in a profile that owns compute. Anything that can build an image from a
+Dockerfile, start a container from it, run commands in it and snapshot its filesystem can be one.
+[src/providers/docker/index.ts](../src/providers/docker/index.ts) is the short one to read (about a
+hundred lines); [src/providers/modal/index.ts](../src/providers/modal/index.ts) uses every capability.
+The contract is [src/core/provider.ts](../src/core/provider.ts).
+
+Unlike a plugin, a provider is written with Effect: a factory returns a `ProviderDefinition`, whose
+`layer` provides the `SandboxProvider` service.
+
+```ts
+import { Effect, Layer } from "effect"
+import { NameInUse, SandboxProvider, SbxError, type Capability, type ProviderDefinition, type ProviderSandbox } from "sbxctl"
+
+export const myCloud = (options: { region?: string } = {}): ProviderDefinition => {
+  const capabilities: ReadonlySet<Capability> = new Set(["snapshots"])
+  const no = (what: string) => Effect.fail(new SbxError({ message: `the mycloud provider has no ${what}` }))
+
+  const wrap = (id: string): ProviderSandbox => ({
+    id,
+    exec: (command, opts) => /* run `bash -c command` with opts.stdin; resolve to { code, stdout, stderr } */,
+    alive: /* is it still running? */,
+    snapshot: /* snapshot the filesystem; resolve to the snapshot's id */,
+    terminate: /* stop and delete it */,
+    tunnelUrl: () => no("public tunnels"),
+  })
+
+  const layer = Layer.succeed(SandboxProvider, {
+    name: "mycloud",
+    description: `My Cloud ${options.region ?? ""}`,   // for people: shown by profile ls, doctor, plan
+    app: "sbx",
+    capabilities,
+    check: /* do the credentials work? */,
+    create: (request, { announceBuild }) => /* see below */,
+    find: (id) => /* the running sandbox with that id, or null */,
+    deleteSnapshot: (id) => /* … */,
+    hasSecret: () => Effect.succeed(false),
+    putSecret: () => no("secrets"),
+    readSecret: () => no("secrets"),
+    identity: () => no("sidecar identity"),
+  })
+  return { kind: "provider", name: "mycloud", description: `My Cloud ${options.region ?? ""}`, layer }
+}
+```
+
+What the engine expects of each part, with how the Docker provider does it:
+
+| | Contract | Docker provider |
+| --- | --- | --- |
+| `create(request)` | Start a sandbox named `request.name` (`ws-<workspace>`) from `request.image`: either `{ spec }`, an image to build, or `{ snapshot }`, an id your `snapshot` returned. Run `request.command` as its main process, with `request.spec.env`, `cpu`, `memoryMiB`, `timeoutSeconds`. | `docker run -d --name … --cpus … --memory … -e … IMAGE COMMAND` |
+| building an image | `FROM spec.base`, then each step's commands, the steps sorted by `order` and then by `id`. Cache it: every workspace of a profile asks for the same one. Call `announceBuild` when a build will take a while. | A Dockerfile on stdin (`docker build -`), tagged with a hash of its text; built only when that tag is missing |
+| a name still in use | Fail with `NameInUse`. A wake right after a sleep can come before the old sandbox has gone; the engine retries every 3 seconds for 2 minutes. | A running container of that name is `NameInUse`; a stopped leftover is removed |
+| what it can't honour | Fail with an `SbxError`, don't ignore it. | Refuses a spec with egress rules or sidecars |
+| `exec` | `bash -c` as root, with `stdin` and a timeout. A non-zero exit is a result, not a failure. The engine uploads each boot's files through `exec("bash -s", { stdin })`, so stdin must work. | `docker exec -i` |
+| `alive`, `find(id)` | Whether it still runs. `find` resolves to `null` for one that doesn't: that is how the engine notices a sandbox that stopped by itself. | `docker inspect` |
+| `snapshot` | The whole filesystem, kept until `deleteSnapshot`. A workspace's installs, repos and device identities live there. | `docker commit`, plus a tag so `docker image prune` leaves it alone |
+| `terminate` | Stop it and free the name. | `docker rm -f` |
+| `capabilities` | Only what really works. Plugins that need more are then refused by name. | `snapshots` only |
+| secrets, `identity`, `tunnelUrl` | Needed for the capabilities `secrets`, `sidecars.identity`, `tunnels`. Without them, fail with an `SbxError` (`hasSecret` can just say no). | Not there |
+
+Things to know:
+
+- **The main process is sbxctl's.** `request.command` waits for the broker to upload the boot files and
+  then runs the runner. The provider only starts it and keeps the sandbox alive while it runs.
+- **Messages are for the person at the terminal.** An `SbxError`'s message is printed as it is, without a
+  stack: say what failed and what to do.
+- **`description` and `name` exist without connecting**, on the `ProviderDefinition`, so `sbx profile ls`
+  can show them without credentials. Connect inside the layer (see how the Modal provider opens and closes
+  its client there).
+- **The image must be able to run the runner**: `bash`, `base64` and the usual coreutils, which the base
+  image has.
+- **Use it** from `sbxctl.config.ts`: `provider: myCloud({ region: "…" })`. `config.toml` profiles are
+  always Modal.
+- **Effect** is imported by the provider itself, so a provider outside the sbxctl repository needs
+  `effect` installed next to the config, at the version in sbxctl's `package.json`. Both built-in
+  providers live in `src/providers/`.
+
+To test one, run the lifecycle by hand on a scratch config (`SBX_CONFIG_DIR`, `SBX_STATE_DIR`):
+`sbx doctor`, `sbx up`, `sbx run`, `sbx sleep`, `sbx up` again, `sbx rm`, and a wake immediately after a
+sleep, which is where `NameInUse` matters.

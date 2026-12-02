@@ -4,11 +4,10 @@
  * in the real key. This plugin tells the agent plugins about it and makes the gateway's tailnet
  * address reachable inside the sandbox.
  *
- * `sbx gateway` runs the gateway itself, next to your model proxy (see server.ts).
+ * `sbx gateway` runs the gateway itself, next to your model proxy (see server.ts). It needs no
+ * profile, so it is a command of the CLI and not of this plugin.
  */
-import { expandHome } from "../../core/host.ts"
 import type { Finding, WorkspacePlugin } from "../../core/plugin.ts"
-import { serve } from "./server.ts"
 
 export interface GatewayOptions {
   /** Anthropic-compatible endpoint, e.g. https://gateway-host.example.ts.net:8318 */
@@ -44,17 +43,4 @@ export const gateway = (options: GatewayOptions): WorkspacePlugin => ({
       return [{ level: "fix", label: `model gateway ${url}`, fix: `not reachable from this host (${(e as Error).message}); is \`sbx gateway\` running there?` }]
     }
   },
-  commands: [
-    {
-      name: "gateway",
-      summary: "run the model gateway (next to your model proxy)",
-      // Runs until interrupted. The defaults are those of [gateway] in config.toml.
-      run: () =>
-        serve({
-          upstream: options.upstream ?? "http://127.0.0.1:8317",
-          port: Number(options.port ?? 8318),
-          keyFile: expandHome(options.keyFile ?? "~/.config/sbx/model-key"),
-        }),
-    },
-  ],
 })

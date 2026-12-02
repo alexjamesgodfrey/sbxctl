@@ -15,6 +15,6 @@ fi
 [ -f uv.lock ] && uv sync --frozen
 [ -f bun.lock ] && bun install --frozen-lockfile
 
-# A service the repo's dev server expects, in Docker ([sandbox] docker = true). Containers that
-# were running before a sleep are started again on wake.
+# A service the repo's dev server expects, in Docker ([sandbox] docker = true in config.toml, or
+# docker() in sbxctl.config.ts). Containers that were running before a sleep are started again on wake.
 # docker inspect dev-db >/dev/null 2>&1 || docker run -d --name dev-db -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=dev postgres:17

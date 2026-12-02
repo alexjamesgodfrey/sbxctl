@@ -135,7 +135,8 @@ describe("config.toml", () => {
     expect(r.names).toEqual(["work", "personal"])
     expect(r.defaultProfile).toBe("work")
     expect(r.path).toEndWith("/config.toml")
-    // Without default_profile it is the first one.
+    // It need not be the first one; without default_profile it is.
+    expect(root(CFG.replace('default_profile = "work"', 'default_profile = "personal"')).defaultProfile).toBe("personal")
     expect(root(CFG.replace('default_profile = "work"', "")).defaultProfile).toBe("work")
     expect(root(BASE).defaultProfile).toBe("a")
   })
@@ -436,7 +437,7 @@ describe("config as code", () => {
   // the welcome is switched back on. config.toml layers the same two sections key by key (see
   // "the commit author" above). Suggested fix: merge them, e.g.
   // `const git = { ...defaults.git, ...input.git }`, and the same for `welcome`.
-  test.todo("a profile that sets one key of `git` or `welcome` keeps the defaults' other keys", () => {
+  test("a profile that sets one key of `git` or `welcome` keeps the defaults' other keys", () => {
     const r = rootFromInput(
       "x",
       defineConfig({
@@ -448,7 +449,7 @@ describe("config as code", () => {
     expect(r.profile("work").settings.welcome).toEqual({ enabled: false, prompt: "hi" })
   })
 
-  // BUG (src/plugins/tailscale/index.ts:22-30 with src/core/config.ts:94): a plugin listed in
+  // BUG (src/plugins/tailscale/index.ts:23-31 with src/core/config.ts:94): a plugin listed in
   // `defaults.plugins` is one object shared by every profile, and the tailscale plugin keeps the
   // tag and hostname prefix it derives from the profile's name in variables of that object, set
   // by `register`. Making a second profile's engine in the same process (as `sbx reap` does for
@@ -456,7 +457,7 @@ describe("config as code", () => {
   // "personal-api" and "tag:personal-sandbox". config.toml is not affected (it builds new
   // plugins for each profile). Suggested fix: keep nothing per profile in the plugin; derive
   // both from `ctx.profile.name` in the hooks that need them.
-  test.todo("a plugin shared through the defaults does not carry one profile's names into another", async () => {
+  test("a plugin shared through the defaults does not carry one profile's names into another", async () => {
     const shared = tailscale({ tailnet: "example.ts.net", oauthFile: OAUTH_FILE })
     const r = rootFromInput("x", defineConfig({ defaults: { provider, git: GIT, plugins: [shared] }, profiles: { work: {}, personal: {} } }))
     const work = await engineWith(r.profile("work"), ["tailscale"])

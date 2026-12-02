@@ -5,12 +5,13 @@
  * Every command runs in one profile. Commands on an existing workspace use that workspace's
  * profile; otherwise `-p/--profile`, else the configuration's default profile.
  */
-import { basename } from "node:path"
+import { existsSync, readFileSync } from "node:fs"
+import { basename, join } from "node:path"
 import { parseArgs } from "node:util"
 import { Cause, Effect, Exit } from "effect"
 import { loadRoot, type Root } from "./core/config.ts"
 import { makeEngine, type Engine } from "./core/engine.ts"
-import { say } from "./core/host.ts"
+import { CONFIG_DIR, expandHome, say } from "./core/host.ts"
 import type { PluginCommand } from "./core/plugin.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { Store } from "./core/state.ts"
@@ -38,6 +39,9 @@ workspaces
 profiles
   profile ls | profile show NAME                           list profiles, or show one resolved
   doctor                                                   check that a profile is ready
+
+elsewhere
+  gateway [--upstream URL] [--port N] [--key-file PATH]    run the model gateway, next to your model proxy
 `
 
 interface Parsed {
@@ -113,6 +117,20 @@ const main = async (argv: string[]): Promise<number> => {
     process.stdout.write(HELP)
     return 0
   }
+  // The gateway runs on the host that has the model proxy, which needs no profiles: its settings
+  // are flags, else [defaults.gateway] of a config.toml if there is one, else the built-in ones.
+  if (command === "gateway") {
+    const { DEFAULTS } = await import("./core/toml.ts")
+    const { parse } = await import("smol-toml")
+    const { serve } = await import("./plugins/gateway/server.ts")
+    const path = join(CONFIG_DIR, "config.toml")
+    const file = existsSync(path) ? (parse(readFileSync(path, "utf8")) as { defaults?: { gateway?: Record<string, unknown> } }) : {}
+    const settings = { ...DEFAULTS.gateway, ...file.defaults?.gateway } as { upstream: string; port: number; key_file: string }
+    const flags = parseArgs({ args: rest, options: { upstream: { type: "string" }, port: { type: "string" }, "key-file": { type: "string" } }, strict: true }).values
+    await serve({ upstream: flags.upstream ?? settings.upstream, port: Number(flags.port ?? settings.port), keyFile: expandHome(flags["key-file"] ?? settings.key_file) })
+    return 0
+  }
+
   const root = await loadRoot()
   const store = new Store()
   const values = <T extends Record<string, { type: "string" | "boolean"; short?: string; multiple?: boolean }>>(options: T) =>

@@ -1,0 +1,4 @@
+[test]
+# Tests never touch the real configuration or state: both are pointed at a temp directory before
+# any module reads them (src/core/host.ts reads them when it is first imported).
+preload = ["./test/preload.ts"]

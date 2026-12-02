@@ -78,6 +78,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   const provider = input.provider ?? defaults.provider ?? refuse("needs a sandbox provider, e.g. provider: modal({ profile: \"...\" })")
   const repoPanes = { ...defaults.repoPanes, ...input.repoPanes }
   for (const [repo, panes] of Object.entries(repoPanes)) {
+    if (!Array.isArray(panes)) refuse(`panes of repo ${repo} must be a list of { label, command }, got ${JSON.stringify(panes)}`)
     for (const pane of panes) {
       if (!PANE_LABEL_RE.test(String(pane?.label ?? "")) || !String(pane?.command ?? "").trim()) {
         refuse(`panes of repo ${repo} need a label (letters, digits, - and _) and a command, got ${JSON.stringify(pane)}`)
@@ -85,8 +86,8 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
     }
   }
   const pick = <K extends keyof ProfileInput>(key: K) => input[key] ?? defaults[key]
-  const gitName = pick("git")?.name
-  const gitEmail = pick("git")?.email
+  const git = { ...defaults.git, ...input.git }
+  const welcome = { ...defaults.welcome, ...input.welcome }
   return {
     name,
     dir: profileDir(name),
@@ -100,8 +101,8 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       keepSnapshots: pick("keepSnapshots") ?? 2,
       ...(pick("region") ? { region: pick("region")! } : {}),
       ...(pick("runtime") ? { runtime: pick("runtime")! } : {}),
-      git: { name: gitName && gitName !== "auto" ? gitName : gitGlobal("name"), email: gitEmail && gitEmail !== "auto" ? gitEmail : gitGlobal("email") },
-      welcome: { enabled: pick("welcome")?.enabled ?? true, prompt: pick("welcome")?.prompt ?? "hello world" },
+      git: { name: git.name && git.name !== "auto" ? git.name : gitGlobal("name"), email: git.email && git.email !== "auto" ? git.email : gitGlobal("email") },
+      welcome: { enabled: welcome.enabled ?? true, prompt: welcome.prompt ?? "hello world" },
       ...(pick("repo") ? { repo: pick("repo")! } : {}),
       repos: pick("repos") ?? [],
       repoPanes: Object.fromEntries(Object.entries(repoPanes).map(([repo, panes]) => [repo, panes.map((p) => ({ label: p.label, command: p.command.trim() }))])),

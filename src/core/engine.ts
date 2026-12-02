@@ -158,12 +158,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const parts = yield* each((p) => p.sandbox && lift(p.id, () => p.sandbox!(wctx(p, ws, flags))))
         for (const { value: part } of parts) {
           const runtime = part.runtime === "vm" || spec.runtime === "vm" ? "vm" : (part.runtime ?? spec.runtime)
+          const ports = [...(spec.ports ?? []), ...(part.ports ?? [])]
+          const inboundCidrs = [...(spec.inboundCidrs ?? []), ...(part.inboundCidrs ?? [])]
           spec = {
             env: { ...spec.env, ...part.env },
             egress: [...spec.egress, ...(part.egress ?? [])],
             sidecars: [...spec.sidecars, ...(part.sidecars ?? [])],
-            ports: [...(spec.ports ?? []), ...(part.ports ?? [])],
-            inboundCidrs: [...(spec.inboundCidrs ?? []), ...(part.inboundCidrs ?? [])],
+            ...(ports.length ? { ports } : {}),
+            ...(inboundCidrs.length ? { inboundCidrs } : {}),
             ...(runtime ? { runtime } : {}),
           }
         }
@@ -331,13 +333,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const t2 = Date.now()
         const snapshot = yield* sandbox.snapshot
         const t3 = Date.now()
-        yield* sandbox.terminate
+        // Recorded as soon as it exists: if stopping or pruning fails below, the next wake still
+        // restores this snapshot and not an older one.
         const history = [ws.snapshotId, ...ws.snapshotHistory].filter((s): s is string => !!s)
+        store.update(name, { snapshotId: snapshot, snapshotHistory: history })
+        yield* sandbox.terminate
+        store.update(name, { status: "asleep", sandboxId: null, sleptAt: Date.now() / 1000 })
         const keep = Math.max(0, settings.keepSnapshots - 1)
         for (const old of history.slice(keep)) {
           yield* provider.deleteSnapshot(old).pipe(Effect.catch((e) => Effect.sync(() => say(`could not delete old snapshot ${old}: ${e.message}`))))
         }
-        store.update(name, { status: "asleep", sandboxId: null, snapshotId: snapshot, snapshotHistory: history.slice(0, keep), sleptAt: Date.now() / 1000 })
+        store.update(name, { snapshotHistory: history.slice(0, keep) })
         const parts = { "before sleep": t1 - t0, stopping: t2 - t1, snapshot: t3 - t2 }
         const detail = Object.entries(parts).filter(([, ms]) => ms >= 3000).map(([k, ms]) => `${k} ${Math.round(ms / 1000)}s`).join(", ")
         say(`${name} asleep (snapshot ${snapshot}, ${Math.round((Date.now() - t0) / 1000)}s${detail ? `: ${detail}` : ""})`)

@@ -1,4 +1,6 @@
-# ~/.config/sbx/config.toml on the broker host. Every option and its default: sbxctl/config.py.
+# ~/.config/sbx/config.toml on the broker host: the built-in plugins, declared as data.
+# Every section and its default: src/core/toml.ts. The same setup as code: sbxctl.config.ts, next
+# to this file (if both exist in ~/.config/sbx, sbxctl.config.ts is the one that is used).
 # A profile is one work context: its own Modal workspace, AWS role, GitHub token and tailnet tag.
 default_profile = "work"
 
@@ -7,10 +9,11 @@ default_profile = "work"
 tailnet = "example.ts.net"                      # your tailnet's MagicDNS suffix
 
 [defaults.models]
-# Your model proxy, published on the tailnet with `tailscale serve`; it must accept the key sbx-placeholder.
-anthropic_base_url = "https://model-host.example.ts.net:8318"
-openai_base_url = "https://model-host.example.ts.net:8318/v1"
-tailnet_forwards = ["model-host.example.ts.net:8318"]
+# The model gateway: `sbx gateway` on the host that runs your model proxy, published on the
+# tailnet with `tailscale serve`. It swaps the placeholder token agents send for the proxy's key.
+anthropic_base_url = "https://gateway-host.example.ts.net:8318"
+openai_base_url = "https://gateway-host.example.ts.net:8318/v1"
+tailnet_forwards = ["gateway-host.example.ts.net:8318"]
 
 # ---- work
 [profiles.work.modal]
@@ -29,26 +32,33 @@ docker = true                                   # Docker in every workspace; als
 panes = [{ label = "dev", command = "./dev.sh" }]
 
 [profiles.work.github]
-enabled = true                                  # after `sbx secret github -p work`
+enabled = true                                  # then `sbx secret github -p work`
 
 [profiles.work.aws]
-enabled = true                                  # block printed by `sbx aws-setup -p work --aws-profile acme`
-role_arn = "arn:aws:iam::123456789012:role/sbx-acme-dev"
+enabled = true                                  # then `sbx init -p work` and `sbx aws-setup -p work --aws-profile acme`
+role_arn = "arn:aws:iam::123456789012:role/sbx-work"   # printed by `sbx aws-setup`
 region = "us-west-2"
 
-# Optional: Codex with an API key (added at the egress) instead of the model proxy, and no Claude.
+# Optional: Codex with an API key (added at the egress) instead of the model gateway, and no Claude.
 # [profiles.work.models]
-# codex_auth = "api-key"                        # after `sbx secret openai -p work`
+# codex_auth = "api-key"                        # then `sbx secret openai -p work`
 # [profiles.work.agents]
 # claude = false
 
 # Optional: also join a company tailnet, only for Tailscale SSH (`ssh build` inside the sandbox).
+# `name` is what turns it on.
 # [profiles.work.extra_tailnet]
 # name = "acme"
-# tailnet = "acme.ts.net"
 # tag = "tag:sbx-sandbox"
 # oauth_file = "~/.config/sbx/profiles/work/tailscale-oauth-acme.json"
 # ssh = [{ alias = "build", host = "build-server", user = "dev" }]
+
+# Optional: a token for any other service, added to its requests outside the sandbox. `$TOKEN` is
+# a key of the Modal Secret named in `secret`.
+# [[profiles.work.egress.header]]
+# domain = "api.example.com"
+# secret = "example-api"
+# headers = { Authorization = "Bearer $TOKEN" }
 
 # ---- personal
 [profiles.personal.modal]

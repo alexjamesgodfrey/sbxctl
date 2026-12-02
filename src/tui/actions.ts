@@ -1,0 +1,226 @@
+/**
+ * What the TUI can do, as data: each action says what it is, which `sbx` command line it runs and
+ * what to ask first. Running one is always the same thing (spawn that command, show its output),
+ * so nothing here runs anything, and a test can read off the exact arguments.
+ */
+import type { Workspace } from "../core/state.ts"
+import type { ProfileInfo, Profiles } from "./state.ts"
+
+/** `typed` is for what can't be undone: the phrase (the workspace's name) has to be typed out. */
+export type Confirm = { kind: "none" } | { kind: "yes" } | { kind: "typed"; phrase: string }
+
+export interface Choice {
+  value: string
+  label: string
+}
+
+export interface Ask {
+  label: string
+  /** What an answer is, as a noun phrase: shown under the prompt and in "That is not ...". */
+  hint: string
+  pattern: RegExp
+  /** A reason to turn down an answer the pattern allows. */
+  refuse?: (value: string) => string | undefined
+  /** Pick one instead of typing; `selected` is the value the cursor starts on. */
+  choices?: { options: Choice[]; selected: string }
+  /** What the prompt opens with, given the answers before it. */
+  prefill?: (answers: string[]) => string
+}
+
+export interface Action {
+  /** Also its short name in the footer's key hints. */
+  id: string
+  /** The single key that starts it. */
+  key: string
+  label: string
+  /** Over its prompts and its output: the label with what it acts on. */
+  title: string
+  effect: string
+  confirm: Confirm
+  asks?: Ask[]
+  /** The CLI's arguments, without the program. */
+  command: (answers: string[]) => string[]
+  /** The same without the CLI's safety check, offered when the CLI refuses this one. */
+  forced?: Action
+  /** The workspace it makes, for the cursor to land on once it is there. */
+  creates?: (answers: string[]) => string
+}
+
+/** The CLI's own rule for workspace names (core/engine.ts). */
+const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
+
+const on = (subject: string, action: Omit<Action, "title">): Action => ({
+  ...action,
+  title: `${action.label.replace(/…$/, "")} · ${subject}`,
+})
+
+const wake = (ws: Workspace): Action =>
+  on(ws.name, {
+    id: "wake",
+    key: "w",
+    ...(ws.status === "asleep"
+      ? {
+          label: "Wake",
+          effect: `Restores ${ws.name}'s latest snapshot into a new sandbox, with the same address, pairing and threads. It is billed while awake; the reaper sleeps it again once idle.`,
+        }
+      : ws.status === "new"
+        ? {
+            label: "Boot",
+            effect: `Builds ${ws.name}'s sandbox and boots it for the first time: clones the repo, starts T3 and pairs with T3 Code. It is billed while awake.`,
+          }
+        : {
+            label: "Create again",
+            effect: `${ws.name}'s sandbox stopped without a snapshot, so what was only in it is gone. Builds a fresh sandbox for it, as on a first boot.`,
+          }),
+    confirm: { kind: "yes" },
+    command: () => ["up", ws.name],
+  })
+
+const whileAwake = (ws: Workspace): Action[] => [
+  on(ws.name, {
+    id: "sleep",
+    key: "s",
+    label: "Sleep",
+    effect: `Copies ${ws.name}'s thread transcripts to this machine, stops what runs in it, snapshots its filesystem and stops the sandbox. Whatever an agent is doing in it stops too.`,
+    confirm: { kind: "yes" },
+    command: () => ["sleep", ws.name],
+  }),
+  on(ws.name, {
+    id: "pair",
+    key: "p",
+    label: "Pair with T3 Code again",
+    effect: `Mints a pairing link in ${ws.name} and opens it in T3 Code on this machine.`,
+    confirm: { kind: "yes" },
+    command: () => ["pair", ws.name],
+  }),
+  on(ws.name, {
+    id: "setup",
+    key: "t",
+    label: "Run the setup scripts again",
+    effect: `Uploads the profile's and the repo's setup scripts as they are now and runs them in ${ws.name}, as every boot does.`,
+    confirm: { kind: "yes" },
+    command: () => ["setup", ws.name],
+  }),
+  on(ws.name, {
+    id: "logs",
+    key: "l",
+    label: "Logs",
+    effect: `Reads the end of ${ws.name}'s boot, T3 and network logs. Changes nothing.`,
+    confirm: { kind: "none" },
+    command: () => ["logs", ws.name],
+  }),
+]
+
+const forceRemove = (name: string): Action =>
+  on(name, {
+    id: "force-remove",
+    key: "f",
+    label: "Remove without checking T3…",
+    effect: `Deletes ${name} without looking for unarchived threads. Any it still has stay in T3 Code's sidebar under an environment that is gone, where they can no longer be archived.`,
+    confirm: { kind: "typed", phrase: name },
+    command: () => ["rm", "--force", name],
+  })
+
+/** What can be done to a workspace as it is now: nothing that its status rules out. */
+export const workspaceActions = (ws: Workspace): Action[] => [
+  ...(ws.status === "awake" ? whileAwake(ws) : [wake(ws)]),
+  on(ws.name, {
+    id: "plan",
+    key: "a",
+    label: "Plan",
+    effect: `Shows what ${ws.name}'s sandbox would be made of: image, environment, egress rules and boot steps. Creates nothing.`,
+    confirm: { kind: "none" },
+    command: () => ["plan", ws.name],
+  }),
+  on(ws.name, {
+    id: "remove",
+    key: "x",
+    label: "Remove…",
+    effect: `Deletes ${ws.name}: its sandbox, its snapshots and what its plugins registered for it. Thread transcripts stay on this machine. sbx refuses while T3 may still list unarchived threads.`,
+    confirm: { kind: "typed", phrase: ws.name },
+    command: () => ["rm", ws.name],
+    forced: forceRemove(ws.name),
+  }),
+]
+
+/** Nothing for a profile that does not resolve: every command on it would fail the same way. */
+export const profileActions = (profile: ProfileInfo): Action[] =>
+  "error" in profile
+    ? []
+    : [
+        on(profile.name, {
+          id: "doctor",
+          key: "d",
+          label: "Doctor",
+          effect: `Checks that ${profile.name} is ready: the provider's credentials and what each plugin needs. Changes nothing.`,
+          confirm: { kind: "none" },
+          command: () => ["doctor", "-p", profile.name],
+        }),
+        on(profile.name, {
+          id: "reap",
+          key: "z",
+          label: "Sleep idle workspaces now",
+          effect: `Sleeps ${profile.name}'s workspaces that have been idle, or are close to the sandbox lifetime limit, as the reaper does every minute.`,
+          confirm: { kind: "yes" },
+          command: () => ["reap", "-p", profile.name],
+        }),
+      ]
+
+/** Creating a workspace, when some profile could hold it. `taken` are the names in use. */
+export const newWorkspace = (profiles: Profiles, taken: ReadonlyArray<string>): Action | undefined => {
+  const usable = profiles.profiles.flatMap((profile) => ("error" in profile ? [] : [profile]))
+  const first = usable.find((profile) => profile.name === profiles.defaultProfile) ?? usable[0]
+  if (!first) return undefined
+  return {
+    id: "new",
+    key: "n",
+    label: "New workspace…",
+    title: "New workspace",
+    effect: "Creates a workspace and boots it: builds its sandbox, clones the repo, starts T3 and pairs with T3 Code. It is billed while awake.",
+    confirm: { kind: "yes" },
+    asks: [
+      {
+        label: "Name",
+        hint: "a new name: lowercase letters, digits and dashes, 31 at most",
+        pattern: NAME_RE,
+        refuse: (name) => (taken.includes(name) ? `${name} already exists: choose another name.` : undefined),
+      },
+      {
+        label: "Profile",
+        hint: "the work context it belongs to: its provider, credentials and network",
+        pattern: /./,
+        choices: {
+          options: usable.map((profile) => ({
+            value: profile.name,
+            label: `${profile.name}  ${profile.provider}${profile.name === profiles.defaultProfile ? " · default" : ""}`,
+          })),
+          selected: first.name,
+        },
+      },
+      {
+        label: "Repo",
+        hint: "owner/name or a git URL; empty takes the profile's own repo, or none",
+        pattern: /^\S*$/,
+        prefill: ([, profile]) => usable.find((p) => p.name === profile)?.defaultRepo ?? "",
+      },
+      {
+        label: "Branch",
+        hint: "a branch to check out; empty takes the repo's default",
+        pattern: /^\S*$/,
+      },
+    ],
+    command: ([name, profile, repo, branch]) => [
+      "up",
+      name!,
+      "-p",
+      profile!,
+      ...(repo ? ["--repo", repo] : []),
+      ...(branch ? ["--branch", branch] : []),
+    ],
+    creates: ([name]) => name!,
+  }
+}
+
+/** A command as it would be typed, for showing before and while it runs. */
+export const commandLine = (command: string[]) =>
+  ["sbx", ...command].map((part) => (/^[\w@%+=:,./~-]+$/.test(part) ? part : `'${part}'`)).join(" ")

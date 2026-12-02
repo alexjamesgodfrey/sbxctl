@@ -205,8 +205,13 @@ export const serve = async (options: GatewayServerOptions): Promise<void> => {
   const gateway = await startGateway(options)
   process.stderr.write(`sbx: model gateway on http://127.0.0.1:${gateway.port} -> ${options.upstream}\n`)
   await new Promise<void>((stop) => {
-    process.once("SIGINT", stop)
-    process.once("SIGTERM", stop)
+    const stopped = () => {
+      process.off("SIGINT", stopped)
+      process.off("SIGTERM", stopped)
+      stop()
+    }
+    process.on("SIGINT", stopped)
+    process.on("SIGTERM", stopped)
   })
   await gateway.close()
 }
