@@ -54,6 +54,10 @@ def dev_image(cfg: dict) -> modal.Image:
         "gcc -shared -fPIC -O2 -Wall -o /usr/lib/x86_64-linux-gnu/libnss_sbx.so.2 /opt/sbx/nss_sbx.c",
         "sed -i -E 's/^hosts:.*/hosts:          files sbx dns/' /etc/nsswitch.conf",
     )
+    if cfg["sandbox"]["docker"]:
+        img = img.add_local_file(HERE / "assets" / "docker.sh", "/opt/sbx/docker.sh", copy=True).run_commands(
+            "bash /opt/sbx/docker.sh install"
+        )
     ca = ca_cert_path(cfg)
     if ca.exists():
         img = img.add_local_file(ca, "/usr/local/share/ca-certificates/sbx-edge.crt", copy=True).run_commands(

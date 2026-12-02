@@ -40,6 +40,7 @@ from pathlib import Path
 CONFIG_DIR = Path(os.environ.get("SBX_CONFIG_DIR", "~/.config/sbx")).expanduser()
 STATE_DIR = Path(os.environ.get("SBX_STATE_DIR", "~/.local/state/sbx")).expanduser()
 PROFILE_RE = re.compile(r"^[a-z][a-z0-9-]{0,19}$")
+PANE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$")
 
 DEFAULTS: dict = {
     "modal": {
@@ -57,6 +58,11 @@ DEFAULTS: dict = {
         "idle_minutes": 30,
         "keep_snapshots": 2,
         "region": "",
+        # "" is Modal's default (gVisor); "vm" is a full virtual machine with its own kernel.
+        "runtime": "",
+        # Docker in every workspace (installed if missing, dockerd started on every boot, running
+        # containers stopped for sleep and started again on wake). Needs, and implies, runtime "vm".
+        "docker": False,
     },
     # "tailscale": the sandbox joins your tailnet and T3 serves over Tailscale HTTPS.
     # "tunnel": Modal's public TLS tunnel, limited to network.tunnel_allow_cidrs (for testing).
@@ -123,6 +129,14 @@ DEFAULTS: dict = {
         "repo": "",       # main repo for `sbx up NAME` without --repo ("owner/name" or a git URL)
         "repos": [],
     },
+    # Per-repo settings, keyed by the repo's directory name under /work (the last part of its
+    # URL), for any workspace that has that repo:
+    #   [repo.app]
+    #   panes = [{ label = "dev", command = "./dev.sh" }]
+    # panes: Rex terminals in the workspace's session, each a shell in the repo with `command`
+    # typed in. They are started on every boot, after the setup scripts. A repo can also have a
+    # setup script next to the profile's: profiles/<profile>/repos/<name>/setup.sh.
+    "repo": {},
     # First boot of a new workspace: a Rex session named after the workspace (the enabled agents
     # stacked on the left, nvim in the repo on the right), plus a T3 thread per enabled agent, all
     # sent `prompt`.
@@ -153,6 +167,8 @@ DEFAULTS: dict = {
     },
     "edge": {
         "ca_secret": "sbx-edge-ca",
+        # MiB reserved for the edge sidecar on the "vm" runtime, where sidecars must be sized.
+        "memory": 512,
     },
     # Each workspace runs a Rex server on its tailnet name at `port`, and is added to Rex.app.
     "rex": {
@@ -212,6 +228,16 @@ def resolve(root: dict, name: str) -> dict:
         raise SystemExit(f"profile {name!r} needs [profiles.{name}.modal] profile = \"<a profile in ~/.modal.toml>\"")
     if cfg["network"]["mode"] == "tailscale" and not ts["tailnet"]:
         raise SystemExit(f"profile {name!r} needs a tailnet: [defaults.tailscale] tailnet = \"<name>.ts.net\"")
+    sb = cfg["sandbox"]
+    if sb["docker"]:
+        if sb["runtime"] not in ("", "vm"):
+            raise SystemExit(f"profile {name!r}: [sandbox] docker = true needs runtime = \"vm\", not {sb['runtime']!r}")
+        sb["runtime"] = "vm"
+    for repo, settings in cfg["repo"].items():
+        for pane in settings.get("panes", []):
+            if not PANE_LABEL_RE.match(str(pane.get("label", ""))) or not str(pane.get("command", "")).strip():
+                raise SystemExit(f"profile {name!r}: [repo.{repo}] panes need a label (letters, digits, - and _) "
+                                 f"and a command, got {pane!r}")
     return cfg
 
 
@@ -222,6 +248,18 @@ def profile_dir(cfg: dict) -> Path:
 def setup_script_path(cfg: dict) -> Path:
     """The profile's setup script, run in every workspace on every boot (edit freely)."""
     return profile_dir(cfg) / "setup.sh"
+
+
+def repo_setup_script_path(cfg: dict, repo: str) -> Path:
+    """A repo's setup script (`repo` is its directory name under /work): run in that repo, after
+    the profile's script, in every workspace of the profile that has the repo."""
+    return profile_dir(cfg) / "repos" / repo / "setup.sh"
+
+
+def repo_panes(cfg: dict, repo: str) -> list[dict]:
+    """The Rex panes configured for a repo: [{label, command}]."""
+    return [{"label": str(p["label"]), "command": str(p["command"]).strip()}
+            for p in cfg["repo"].get(repo, {}).get("panes", [])]
 
 
 def ca_cert_path(cfg: dict) -> Path:

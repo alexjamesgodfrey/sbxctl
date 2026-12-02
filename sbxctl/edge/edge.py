@@ -42,6 +42,12 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s edge %(message)s")
 
 INTERCEPT = [d.strip().lower().lstrip(".") for d in os.environ.get("SBX_INTERCEPT", "amazonaws.com").split(",") if d.strip()]
 HOP = {"connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade", "expect"}
+# The access key id the sandbox is given. Only requests signed with it are re-signed as the
+# sandbox's role. Anything signed with another key (credentials the sandbox obtained for itself,
+# e.g. from sts:AssumeRole, or a URL presigned by AWS such as an ECR layer download) is real
+# already and passes through untouched.
+PLACEHOLDER_AKID = os.environ.get("SBX_PLACEHOLDER_AKID", "AKIASBXPLACEHOLDER00")
+PRESIGNED_RE = re.compile(r"(?:^|&)X-Amz-Credential=([^%/&]+)", re.I)
 AUTH_RE = re.compile(r"Credential=([^/]+)/(\d{8})/([^/]+)/([^/]+)/aws4_request,\s*SignedHeaders=([^,]+),\s*Signature=([0-9a-f]+)")
 
 
@@ -242,14 +248,15 @@ class Gateway:
         raw = request.raw_path
         raw_path, _, raw_query = raw.partition("?")
         auth = request.headers.get("Authorization", "")
-        if "X-Amz-Credential=" in raw_query or "x-amz-credential=" in raw_query.lower():
+        presigned = PRESIGNED_RE.search(raw_query)
+        if presigned and presigned.group(1) == PLACEHOLDER_AKID:
             return web.Response(status=501, text="sbx edge: presigned URLs made inside the sandbox are not supported yet\n")
 
         out = {k: v for k, v in request.headers.items() if k.lower() not in HOP}
         body: object = request.content if request.body_exists else None
 
         m = AUTH_RE.search(auth)
-        if m:
+        if m and m.group(1) == PLACEHOLDER_AKID:
             _, _, region, service, signed_hdrs, _ = m.groups()
             payload_hash = request.headers.get("x-amz-content-sha256")
             if payload_hash and payload_hash.startswith("STREAMING-AWS4-HMAC-SHA256"):
@@ -278,7 +285,7 @@ class Gateway:
             signed = sorted(h for h in signed if h in lower)
             out["Authorization"] = sign(request.method, raw_path, raw_query, lower, signed, payload_hash, service, region, akid, secret)
         else:
-            service = "-"
+            service = "passthrough" if (m or presigned) else "-"
 
         assert self.session is not None
         try:

@@ -147,6 +147,15 @@ def cmd_doctor(cfg: dict) -> None:
                   f"{oauth}: OAuth client with Auth Keys + Devices Core write for {cfg['tailscale']['tag']} ({e})")
     script = config.setup_script_path(cfg)
     print(f"  --   setup script: {script if script.exists() else 'none (create ' + str(script) + ')'}")
+    repos_dir = config.profile_dir(cfg) / "repos"
+    repo_scripts = sorted(p.parent.name for p in repos_dir.glob("*/setup.sh")) if repos_dir.is_dir() else []
+    print(f"  --   repo setup scripts: {', '.join(repo_scripts) if repo_scripts else 'none'}  ({repos_dir}/<repo>/setup.sh)")
+    for repo, settings in cfg["repo"].items():
+        if settings.get("panes"):
+            print(f"  --   repo panes: {repo}: {', '.join(p['label'] for p in settings['panes'])}")
+    sb = cfg["sandbox"]
+    print(f"  --   sandbox: {sb['cpu']:g} CPU, {sb['memory']} MiB, runtime {sb['runtime'] or 'default'}"
+          f"{', Docker' if sb['docker'] else ''}")
     xt = cfg["extra_tailnet"]
     if xt["name"]:
         try:
@@ -320,7 +329,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("name")
     s.add_argument("cmd", nargs=argparse.REMAINDER)
 
-    s = sub.add_parser("setup", help="re-run the profile's setup script on a running workspace")
+    s = sub.add_parser("setup", help="re-run the setup scripts (the profile's, then each repo's) on a running workspace")
     s.add_argument("name")
 
     sub.add_parser("reap", help="sleep idle workspaces (all profiles unless --profile)")

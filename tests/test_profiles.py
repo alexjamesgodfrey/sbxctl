@@ -83,3 +83,24 @@ def test_pick_profile(tmp_path, monkeypatch):
     assert cli.pick_profile(r, ns(name="new")) == "work"                 # default_profile
     with pytest.raises(SystemExit, match="belongs to profile work"):
         cli.pick_profile(r, ns(name="t2", profile="personal"))
+
+
+def test_docker_implies_vm_runtime(tmp_path):
+    base = '[defaults.tailscale]\ntailnet = "example.ts.net"\n[profiles.a.modal]\nprofile = "m"\n'
+    plain = config.resolve(root(tmp_path, base), "a")
+    assert plain["sandbox"]["runtime"] == "" and plain["sandbox"]["docker"] is False
+    docker = config.resolve(root(tmp_path, base + "[profiles.a.sandbox]\ndocker = true\n"), "a")
+    assert docker["sandbox"]["runtime"] == "vm"
+    with pytest.raises(SystemExit, match='needs runtime = "vm"'):
+        config.resolve(root(tmp_path, base + '[profiles.a.sandbox]\ndocker = true\nruntime = "gvisor"\n'), "a")
+
+
+def test_repo_panes_and_setup_script(tmp_path):
+    base = '[defaults.tailscale]\ntailnet = "example.ts.net"\n[profiles.a.modal]\nprofile = "m"\n'
+    cfg = config.resolve(root(tmp_path, base + '[profiles.a.repo.app]\npanes = [{ label = "dev", command = " ./dev.sh " }]\n'), "a")
+    assert config.repo_panes(cfg, "app") == [{"label": "dev", "command": "./dev.sh"}]
+    assert config.repo_panes(cfg, "other") == []
+    assert config.repo_setup_script_path(cfg, "app").parts[-5:] == ("profiles", "a", "repos", "app", "setup.sh")
+    for bad in ('{ label = "has space", command = "x" }', '{ label = "dev", command = "" }', '{ command = "x" }'):
+        with pytest.raises(SystemExit, match="panes need a label"):
+            config.resolve(root(tmp_path, base + f"[profiles.a.repo.app]\npanes = [{bad}]\n"), "a")

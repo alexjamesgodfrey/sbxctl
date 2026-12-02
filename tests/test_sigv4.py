@@ -81,3 +81,15 @@ def test_parse_assume_role():
     akid, secret, token, exp = edge.parse_assume_role(xml)
     assert (akid, secret, token) == ("ASIAEXAMPLE", "secret/example", "session-token")
     assert exp.isoformat() == "2026-11-30T20:00:00+00:00"
+
+
+def test_only_the_placeholder_key_is_resigned():
+    """Requests signed with a real key (assumed-role credentials, AWS-presigned URLs) pass through."""
+    assert edge.PLACEHOLDER_AKID == "AKIASBXPLACEHOLDER00"
+    q = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIAREALKEY%2F20261202%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Signature=ab"
+    assert edge.PRESIGNED_RE.search(q).group(1) == "ASIAREALKEY"
+    assert edge.PRESIGNED_RE.search("list-type=2&prefix=X-Amz-Credential") is None
+    mine = q.replace("ASIAREALKEY", edge.PLACEHOLDER_AKID).lower().replace("akiasbxplaceholder00", edge.PLACEHOLDER_AKID)
+    assert edge.PRESIGNED_RE.search(mine).group(1) == edge.PLACEHOLDER_AKID
+    header = "AWS4-HMAC-SHA256 Credential=ASIAREALKEY/20261202/us-west-2/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=abc123"
+    assert edge.AUTH_RE.search(header).group(1) != edge.PLACEHOLDER_AKID

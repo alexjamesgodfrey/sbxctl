@@ -16,7 +16,7 @@ import modal
 import modal.experimental
 
 from . import images, rex, tailscale
-from .config import git_identity, hostname, t3_version
+from .config import git_identity, hostname, repo_panes, repo_setup_script_path, setup_script_path, t3_version
 from .state import Store, Workspace
 
 ASSETS = Path(__file__).parent / "assets"
@@ -160,6 +160,7 @@ class Broker:
             "SBX_OPENAI_BASE_URL": cfg["models"]["openai_base_url"],
             "SBX_CODEX_AUTH": cfg["models"]["codex_auth"],
             "SBX_AGENTS": " ".join(a for a, on in cfg["agents"].items() if on),
+            "SBX_DOCKER": "1" if cfg["sandbox"]["docker"] else "0",
             "SBX_EDGE": "1" if cfg["aws"]["enabled"] else "0",
             "SBX_INTERCEPT": ",".join(cfg["aws"]["intercept"]),
             "SBX_EDGE_HOSTS": " ".join(aws_static_hosts(cfg["aws"]["region"])) if cfg["aws"]["enabled"] else "",
@@ -272,6 +273,11 @@ class Broker:
         )
         if cfg["sandbox"]["region"]:
             kwargs["region"] = cfg["sandbox"]["region"]
+        if cfg["sandbox"]["runtime"]:
+            kwargs["runtime"] = cfg["sandbox"]["runtime"]
+            if cfg["sandbox"]["runtime"] == "vm" and cfg["aws"]["enabled"]:
+                # On VMs a sidecar's memory comes out of a reserve declared up front.
+                kwargs["experimental_options"] = {"vm_sidecar_memory_reserve_mib": int(cfg["edge"]["memory"])}
         if cfg["network"]["mode"] == "tunnel":
             kwargs["encrypted_ports"] = [T3_PORT]
             if cfg["network"]["tunnel_allow_cidrs"]:
@@ -291,7 +297,10 @@ class Broker:
             self._put(sb, "/run/sbx/boot.sh", (ASSETS / "boot.sh").read_text(), mode="700")
             self._put_editor(sb)
             self._put(sb, "/run/sbx/welcome.sh", (ASSETS / "welcome.sh").read_text(), mode="700")
-            self._put_setup(sb)
+            if cfg["sandbox"]["docker"]:
+                self._put(sb, "/run/sbx/docker.sh", (ASSETS / "docker.sh").read_text(), mode="700")
+            self._put_setup(sb, ws)
+            self._put_panes(sb, ws)
             self._exec(sb, f"touch /run/sbx/go-{boot_id}")
             self._wait_ready(sb)
         except BaseException:
@@ -321,7 +330,7 @@ class Broker:
         name after the previous sandbox stopped (e.g. waking right after a sleep): retry briefly."""
         from modal.exception import AlreadyExistsError  # noqa: PLC0415
 
-        deadline = time.time() + wait
+        deadline, told = time.time() + wait, False
         while True:
             try:
                 if show_build:
@@ -331,8 +340,10 @@ class Broker:
             except AlreadyExistsError:
                 if time.time() > deadline:
                     raise
-                say("the previous sandbox is still shutting down; retrying")
-                time.sleep(5)
+                if not told:
+                    say("the previous sandbox is still shutting down; waiting for it")
+                    told = True
+                time.sleep(3)
 
     def _register_rex(self, ws: Workspace, sb: modal.Sandbox) -> None:
         endpoint = self._rex_endpoint(ws, sb)
@@ -355,26 +366,52 @@ class Broker:
             time.sleep(3)
         say(f"warning: {url} still has no valid certificate; the first connection may fail")
 
-    def _put_setup(self, sb: modal.Sandbox) -> bool:
-        """Upload the profile's setup script (if it has one) and its runner."""
-        from .config import setup_script_path  # noqa: PLC0415
+    def _repos(self, ws: Workspace) -> list[str]:
+        """Directory names under /work of the workspace's repos: its own first, then the profile's."""
+        names = [Path(ws.workdir).name] if ws.repo else []
+        for r in self.cfg["workspace"]["repos"]:
+            n = repo_dirname(repo_url(r))
+            if n not in names:
+                names.append(n)
+        return names
 
-        script = setup_script_path(self.cfg)
-        if not script.exists():
-            self._exec(sb, "rm -f /run/sbx/setup.sh")
-            return False
+    def _setup_scripts(self, ws: Workspace) -> list[tuple[str, Path]]:
+        """(path in the sandbox, local script) for the profile's setup script and each repo's."""
+        found = []
+        if setup_script_path(self.cfg).exists():
+            found.append(("/run/sbx/setup/profile.sh", setup_script_path(self.cfg)))
+        for repo in self._repos(ws):
+            script = repo_setup_script_path(self.cfg, repo)
+            if script.exists():
+                found.append((f"/run/sbx/setup/repo/{repo}.sh", script))
+        return found
+
+    def _put_setup(self, sb: modal.Sandbox, ws: Workspace) -> int:
+        """Upload the setup scripts that apply to this workspace, and their runner."""
+        scripts = self._setup_scripts(ws)
+        self._exec(sb, "rm -rf /run/sbx/setup /run/sbx/run-setup.sh")
+        if not scripts:
+            return 0
         self._put(sb, "/run/sbx/run-setup.sh", (ASSETS / "run-setup.sh").read_text(), mode="700")
-        self._put(sb, "/run/sbx/setup.sh", script.read_text(), mode="700")
-        return True
+        for dest, script in scripts:
+            self._put(sb, dest, script.read_text(), mode="700")
+        return len(scripts)
+
+    def _put_panes(self, sb: modal.Sandbox, ws: Workspace) -> None:
+        """Upload the repo panes for this workspace ([repo.<name>] panes), and the script that runs them."""
+        panes = [{**p, "cwd": f"/work/{repo}"} for repo in self._repos(ws) for p in repo_panes(self.cfg, repo)]
+        if panes:
+            self._put(sb, "/run/sbx/panes.json", json.dumps(panes))
+            self._put(sb, "/run/sbx/panes.sh", (ASSETS / "panes.sh").read_text(), mode="700")
 
     def setup(self, name: str) -> int:
-        """Upload the profile's current setup script to a running workspace and run it now."""
-        from .config import setup_script_path  # noqa: PLC0415
-
-        sb = self._need_awake(self._need(name))
-        if not self._put_setup(sb):
-            raise SystemExit(f"profile {self.cfg['profile']} has no setup script ({setup_script_path(self.cfg)})")
-        rc, _, _ = self._exec(sb, "/run/sbx/run-setup.sh", timeout=900)
+        """Upload the current setup scripts to a running workspace and run them now."""
+        ws = self._need(name)
+        sb = self._need_awake(ws)
+        if not self._put_setup(sb, ws):
+            raise SystemExit(f"no setup script applies to {name}: create {setup_script_path(self.cfg)} (profile) or "
+                             f"{repo_setup_script_path(self.cfg, (self._repos(ws) or ['<repo>'])[0])} (repo)")
+        rc, _, _ = self._exec(sb, "/run/sbx/run-setup.sh", timeout=1800)
         _, log, _ = self._exec(sb, "awk '/^===== sbx setup/{buf=\"\"} {buf=buf $0 \"\\n\"} END{printf \"%s\", buf}' /var/log/sbx-setup.log")
         print(log.rstrip())
         say(f"setup on {name} {'succeeded' if rc == 0 else f'failed (exit {rc})'}; full log: /var/log/sbx-setup.log")
@@ -433,6 +470,8 @@ class Broker:
             secrets=secrets,
             env=env,
             include_oidc_identity_token=bool(aws["role_arn"]),
+            **({"experimental_memory_reserve_consume_mib": int(self.cfg["edge"]["memory"])}
+               if self.cfg["sandbox"]["runtime"] == "vm" else {}),
         )
 
     def _wait_ready(self, sb: modal.Sandbox, timeout: int = 600) -> None:
@@ -525,13 +564,14 @@ class Broker:
         t0 = time.time()
         say(f"sleeping {name}{f' ({reason})' if reason else ''}")
         self._archive_threads(ws, sb)
-        self._exec(sb, "[ -x /run/sbx/stop.sh ] && /run/sbx/stop.sh; rm -rf /run/sbx/*", timeout=60)
+        t1 = time.time()
+        self._exec(sb, "[ -x /run/sbx/stop.sh ] && /run/sbx/stop.sh; rm -rf /run/sbx/*", timeout=180)
+        t2 = time.time()
         img = sb.snapshot_filesystem(timeout=600, ttl=None)
+        t3 = time.time()
+        # No waiting for Modal to finish stopping it (about 30 s on the "vm" runtime): a wake that
+        # comes before the name is free again retries in _create_sandbox.
         sb.terminate()
-        try:  # let Modal finish stopping it, so the name is free for the next wake
-            sb.wait(raise_on_termination=False)
-        except Exception:  # noqa: BLE001
-            pass
         history = [h for h in [ws.snapshot_id, *ws.snapshot_history] if h]
         keep = max(0, int(self.cfg["sandbox"]["keep_snapshots"]) - 1)
         for old in history[keep:]:
@@ -541,7 +581,9 @@ class Broker:
                 say(f"could not delete old snapshot {old}: {e}")
         self.st.update(name, status="asleep", sandbox_id=None, snapshot_id=img.object_id,
                        snapshot_history=history[:keep], slept_at=time.time())
-        say(f"{name} asleep (snapshot {img.object_id}, {time.time() - t0:.0f}s)")
+        parts = {"transcripts": t1 - t0, "stopping": t2 - t1, "snapshot": t3 - t2}
+        detail = ", ".join(f"{k} {v:.0f}s" for k, v in parts.items() if v >= 3)
+        say(f"{name} asleep (snapshot {img.object_id}, {time.time() - t0:.0f}s{': ' + detail if detail else ''})")
 
     def _archive_threads(self, ws: Workspace, sb: modal.Sandbox) -> None:
         """Copy thread transcripts to the broker host, so they survive `sbx rm`."""

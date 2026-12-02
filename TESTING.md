@@ -51,9 +51,16 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
 2. Wait about 4 minutes. `sbx ls` shows `asleep`; `tail ~/.local/state/sbx/reap.log` shows why.
 3. Set `idle_minutes` back. `sbx up t1` to continue.
 
-## 6. Setup script (optional)
-Create `~/.config/sbx/profiles/P/setup.sh` (see `examples/setup.sh`), then `sbx setup t1`: it prints the
-log and exit code. It also runs on every boot; check `/var/lib/sbx/setup-status`.
+## 6. Setup scripts, repo panes, Docker (optional)
+- **Setup:** create `~/.config/sbx/profiles/P/setup.sh` (see `examples/setup.sh`) and/or
+  `profiles/P/repos/Hello-World/setup.sh` (see `examples/repo-setup.sh`), then `sbx setup t1`: it prints the
+  log and exit code. They also run on every boot; check `/var/lib/sbx/setup-status`.
+- **Panes:** add `[profiles.P.repo.Hello-World] panes = [{ label = "dev", command = "python3 -m http.server 8000" }]`,
+  then `sbx sleep t1 && sbx up t1`. The Rex session gets a `dev` pane running the command;
+  `sbx run t1 -- cat /var/log/sbx-panes.log` shows what was started. Sleep and wake again: it is running again.
+- **Docker:** add `[profiles.P.sandbox] docker = true`, then `sbx sleep t1 && sbx up t1` (the first wake
+  installs Docker). `sbx run t1 -- docker run -d --name web -p 127.0.0.1:8080:80 nginx:alpine`, sleep and
+  wake once more: `sbx run t1 -- docker ps` shows `web` up again.
 
 ## 7. Remove it
 1. `sbx rm t1` refuses while T3 still lists threads, and names them. Archive them in T3 (the workspace
@@ -66,7 +73,10 @@ log and exit code. It also runs on every boot; check `/var/lib/sbx/setup-status`
 | What | Where |
 | --- | --- |
 | Boot, T3 and Tailscale logs in a workspace | `sbx logs NAME` |
-| Setup script | `sbx run NAME -- cat /var/log/sbx-setup.log` |
+| Setup scripts | `sbx run NAME -- cat /var/log/sbx-setup.log` |
+| Repo panes | `sbx run NAME -- cat /var/log/sbx-panes.log` |
+| Docker | `sbx run NAME -- tail /var/log/dockerd.log` |
+| What sleep stopped, and how long each step took | `sbx run NAME -- tail /var/log/sbx-stop.log` |
 | Rex server log in a workspace | `sbx run NAME -- tail -50 /var/log/rex.log` |
 | Reaper | `~/.local/state/sbx/reap.log` (broker host) |
 | Model gateway | `~/.local/state/sbx/gateway.log` (gateway host) |

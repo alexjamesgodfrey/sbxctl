@@ -33,7 +33,7 @@ if [ "${SBX_EDGE:-0}" = 1 ]; then
   echo "[sbx] AWS traffic via edge $EDGE_IP"
 fi
 
-# ---- Tailscale (userspace networking: gVisor has no TUN device).
+# ---- Tailscale (userspace networking: gVisor has no TUN device, and it works the same on "vm").
 if [ "${SBX_NETWORK}" = tailscale ]; then
   mkdir -p /var/lib/tailscale /var/run/tailscale
   tailscaled --tun=userspace-networking --statedir=/var/lib/tailscale \
@@ -79,6 +79,13 @@ if [ "${SBX_NETWORK}" = tailscale ] && [ -n "${SBX_TS2_NAME:-}" ]; then
     echo "[sbx] warning: could not join the $SBX_TS2_NAME tailnet"
   fi
   unset TS2_AUTHKEY
+fi
+
+# ---- Docker ([sandbox] docker): dockerd, plus the containers that were running before sleep.
+# Non-fatal: the workspace works without it.
+if [ "${SBX_DOCKER:-0}" = 1 ] && [ -x /run/sbx/docker.sh ]; then
+  command -v dockerd >/dev/null 2>&1 || state "installing docker"
+  /run/sbx/docker.sh start
 fi
 
 # ---- Agents on/off for this profile (SBX_AGENTS). A disabled agent's CLI is parked out of PATH,
@@ -169,6 +176,19 @@ for url in ${SBX_EXTRA_REPOS:-}; do
   [ -d "$d/.git" ] || git clone --quiet "$url" "$d" 2>&1 || echo "[sbx] warning: could not clone $url"
 done
 
+# ---- Interactive claude/codex skip first-run onboarding and trust every repo under /work.
+# Before T3 starts: T3 runs claude as it comes up, and a claude that finds no config writes a
+# fresh one, which would discard these settings.
+dirs=$(ls -d /work/*/ 2>/dev/null | sed 's:/$::' | jq -R . | jq -s .)
+{ cat /root/.claude.json 2>/dev/null || echo '{}'; } | jq --argjson dirs "${dirs:-[]}" '.hasCompletedOnboarding = true
+  | .projects = ((.projects // {}) + ([$dirs[] | {(.): {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true}}] | add // {}))' \
+  > /root/.claude.json.tmp && mv /root/.claude.json.tmp /root/.claude.json
+if [ -f /root/.codex/config.toml ]; then
+  for d in /work/*/; do
+    d=${d%/}; grep -qF "[projects.\"$d\"]" /root/.codex/config.toml || printf '\n[projects."%s"]\ntrust_level = "trusted"\n' "$d" >> /root/.codex/config.toml
+  done
+fi
+
 # ---- Rex server: a Rex host at https://<tailnet name>:$SBX_REX_PORT. Tailscale Serve passes the
 # caller's identity to the tailnet-serve socket; only identified tailnet users get in, and the
 # tailnet policy decides who can reach this device at all.
@@ -203,18 +223,30 @@ fi
 # ---- T3 server, supervised until the broker asks us to stop.
 cat > /run/sbx/stop.sh <<'EOF'
 #!/usr/bin/env bash
+# Before the sleep snapshot: stop everything cleanly. Steps are timed in /var/log/sbx-stop.log.
+step() { echo "$(date -u +%FT%TZ) $1" >> /var/log/sbx-stop.log; }
 touch /run/sbx/stopping
+step "t3"
 pkill -TERM -f 't3 serve' 2>/dev/null
 for _ in $(seq 1 100); do pgrep -f 't3 serve' >/dev/null || break; sleep 0.2; done
 pkill -KILL -f 't3 serve' 2>/dev/null
 tailscale serve --https=443 off >/dev/null 2>&1 || true
+# Ctrl-C what the repo panes run (e.g. a dev server), while the network and Docker are still up.
+step "panes"
+[ -x /run/sbx/panes.sh ] && /run/sbx/panes.sh stop
 # Rex saves its sessions on SIGTERM, so they are restored on the next wake. (`rex server stop`
 # can't find a server that uses --state-dir.)
+step "rex"
 pkill -TERM -f 'rex server run' 2>/dev/null
 for _ in $(seq 1 50); do pgrep -f 'rex server run' >/dev/null || break; sleep 0.2; done
+# Containers and dockerd stop cleanly, so their data is consistent in the snapshot.
+step "docker"
+[ -x /run/sbx/docker.sh ] && /run/sbx/docker.sh stop
+step "tailscale"
 pkill -TERM tailscaled 2>/dev/null
 for _ in $(seq 1 50); do pgrep tailscaled >/dev/null || break; sleep 0.2; done
 sync
+step "stopped"
 echo stopped
 EOF
 chmod +x /run/sbx/stop.sh
@@ -249,29 +281,16 @@ for d in $EXTRA_DIRS; do
   [ -d "$d/.git" ] && [ ! -e "$m" ] && { t3 project add "$d" --title "$(basename "$d")" --base-dir /root/.t3 >/dev/null && touch "$m" \
     || echo "[sbx] warning: could not add project $d"; }
 done
-# Interactive claude/codex skip first-run onboarding and trust every repo under /work.
-if [ -f /root/.claude.json ] || true; then
-  [ -f /root/.claude.json ] || echo '{}' > /root/.claude.json
-  dirs=$(ls -d /work/*/ 2>/dev/null | sed 's:/$::' | jq -R . | jq -s .)
-  jq --argjson dirs "${dirs:-[]}" '.hasCompletedOnboarding = true
-    | .projects = ((.projects // {}) + ([$dirs[] | {(.): {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true}}] | add // {}))' \
-    /root/.claude.json > /root/.claude.json.tmp && mv /root/.claude.json.tmp /root/.claude.json
-fi
-if [ -f /root/.codex/config.toml ]; then
-  for d in /work/*/; do
-    d=${d%/}; grep -qF "[projects.\"$d\"]" /root/.codex/config.toml || printf '\n[projects."%s"]\ntrust_level = "trusted"\n' "$d" >> /root/.codex/config.toml
-  done
-fi
 state ready
-# The profile's own setup script (every boot), then the first-boot welcome. In the background:
-# the workspace is already usable, and neither may block or fail the boot.
+# The setup scripts (the profile's, then each repo's; every boot), the first-boot welcome, then
+# the repo panes (every boot). In the background: the workspace is already usable, and none of
+# these may block or fail the boot.
 (
-  if [ -x /run/sbx/setup.sh ]; then
-    /run/sbx/run-setup.sh
-  fi
+  [ -x /run/sbx/run-setup.sh ] && /run/sbx/run-setup.sh
   if [ "${SBX_WELCOME:-0}" = 1 ] && [ ! -e /var/lib/sbx/welcomed ] && [ -x /run/sbx/welcome.sh ]; then
     /run/sbx/welcome.sh
   fi
+  [ -x /run/sbx/panes.sh ] && /run/sbx/panes.sh
 ) &
 
 while true; do

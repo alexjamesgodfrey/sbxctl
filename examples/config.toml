@@ -20,6 +20,14 @@ environment = "dev"
 [profiles.work.workspace]
 repo = "acme/app"                               # default for `sbx up NAME -p work`
 
+[profiles.work.sandbox]
+docker = true                                   # Docker in every workspace; also selects runtime = "vm"
+
+# Per repo, keyed by its directory name under /work. Panes are started on every boot, after the
+# setup scripts (profiles/work/setup.sh, then profiles/work/repos/app/setup.sh).
+[profiles.work.repo.app]
+panes = [{ label = "dev", command = "./dev.sh" }]
+
 [profiles.work.github]
 enabled = true                                  # after `sbx secret github -p work`
 
