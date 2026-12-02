@@ -1,0 +1,34 @@
+# Rex server: a Rex host at https://<tailnet name>:$SBX_REX_PORT. Tailscale Serve passes the
+# caller's identity to the tailnet-serve socket; only identified tailnet users get in, and the
+# tailnet policy decides who can reach this device at all.
+if command -v rex >/dev/null; then
+  export REX_SERVER=unix:///run/rex/server.sock
+  mkdir -p /run/rex /var/lib/rex
+  rm -f /run/rex/server.sock /run/rex/serve.sock
+  (cd "$SBX_WORKDIR" 2>/dev/null || cd /root
+   while [ ! -e /run/sbx/stopping ]; do
+     rex server run --listen /run/rex/server.sock --state-dir /var/lib/rex --log-format text \
+       --extra-listen tailnet-serve:///run/rex/serve.sock --tailnet-allow-identified >>/var/log/rex.log 2>&1
+     [ -e /run/sbx/stopping ] || { echo "[sbx] rex exited; restarting"; sleep 2; }
+   done) &
+  for _ in $(seq 1 100); do [ -S /run/rex/serve.sock ] && break; sleep 0.1; done
+  for _ in $(seq 1 50); do [ -S /run/rex/server.sock ] && break; sleep 0.1; done
+  # Sessions made before they were named after the workspace were all called "dev".
+  rex session rename dev "$SBX_NAME" >/dev/null 2>&1 || true
+  # Agent panes from the first-boot layout whose agent is no longer enabled.
+  for label in $(cat /var/lib/sbx/rex-agent-panes 2>/dev/null || echo "claude codex"); do
+    has_word "${SBX_AGENTS:-}" "$label" && continue
+    for b in $(rex block ls -s "$SBX_NAME" 2>/dev/null | awk -v a="$label" 'NR>1 && $4==a {print $2}'); do
+      rex block close "$b" >/dev/null 2>&1 && echo "[sbx] closed the $label pane"
+    done
+  done
+  if [ -S /run/rex/serve.sock ]; then
+    tailscale serve --bg --https="$SBX_REX_PORT" unix:/run/rex/serve.sock >/dev/null \
+      && echo "[sbx] rex on https://$(cat /var/lib/sbx/ts-dns-name):$SBX_REX_PORT" \
+      || echo "[sbx] warning: tailscale serve for rex failed"
+  else
+    echo "[sbx] warning: rex server did not start (see /var/log/rex.log)"
+  fi
+else
+  echo "[sbx] warning: rex is not installed in this image"
+fi

@@ -8,7 +8,7 @@ import modal
 
 from .config import ca_cert_path, t3_version
 
-HERE = Path(__file__).parent
+PLUGINS = Path(__file__).parents[1] / "src" / "plugins"
 
 
 def dev_image(cfg: dict) -> modal.Image:
@@ -50,12 +50,12 @@ def dev_image(cfg: dict) -> modal.Image:
         )
     )
     # Name-service module that points intercepted domains at the edge sidecar (see nss_sbx.c).
-    img = img.add_local_file(HERE / "assets" / "nss_sbx.c", "/opt/sbx/nss_sbx.c", copy=True).run_commands(
+    img = img.add_local_file(PLUGINS / "aws" / "nss_sbx.c", "/opt/sbx/nss_sbx.c", copy=True).run_commands(
         "gcc -shared -fPIC -O2 -Wall -o /usr/lib/x86_64-linux-gnu/libnss_sbx.so.2 /opt/sbx/nss_sbx.c",
         "sed -i -E 's/^hosts:.*/hosts:          files sbx dns/' /etc/nsswitch.conf",
     )
     if cfg["sandbox"]["docker"]:
-        img = img.add_local_file(HERE / "assets" / "docker.sh", "/opt/sbx/docker.sh", copy=True).run_commands(
+        img = img.add_local_file(PLUGINS / "docker" / "guest" / "docker.sh", "/opt/sbx/docker.sh", copy=True).run_commands(
             "bash /opt/sbx/docker.sh install"
         )
     ca = ca_cert_path(cfg)
@@ -70,5 +70,5 @@ def edge_image() -> modal.Image:
     return (
         modal.Image.debian_slim(python_version="3.12")
         .pip_install("aiohttp>=3.10", "cryptography>=43")
-        .add_local_file(HERE / "edge" / "edge.py", "/opt/sbx/edge.py", copy=True)
+        .add_local_file(PLUGINS / "aws" / "edge" / "edge.py", "/opt/sbx/edge.py", copy=True)
     )

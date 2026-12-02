@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# The sandbox's main process, on every wake. The broker uploads it fresh each time, together with
+# the steps that the profile's plugins contribute, so changes apply to existing workspaces without
+# rebuilding their snapshots:
+#
+#   /run/sbx/boot.d/NN-<plugin>.sh   sourced in order; the workspace is "ready" after the last one
+#   /run/sbx/post.d/NN-<plugin>.sh   run in order, in the background, once it is ready
+#   /run/sbx/stop.d/NN-<plugin>.sh   run in order by /run/sbx/stop.sh before the sleep snapshot
+#   /run/sbx/off.d/<plugin>.sh       a plugin's cleanup, kept for the boot on which it is no
+#                                    longer enabled (see below)
+#
+# Boot steps are sourced, so they share this shell: end a fatal error with `fail "why"`, never
+# `exit`. Anything else a step prints is a warning and the boot goes on.
+set -uo pipefail
+mkdir -p /var/log /var/lib/sbx/off.d /run/sbx/boot.d /run/sbx/post.d /run/sbx/stop.d /run/sbx/off.d
+exec > >(tee -a /var/log/sbx-boot.log) 2>&1
+
+state() { echo "$1" > /run/sbx/state; echo "[sbx] $(date -u +%FT%TZ) $1"; }
+fail() { state "failed: $1"; sleep infinity; }
+has_word() { case " $1 " in *" $2 "*) return 0;; *) return 1;; esac; }   # has_word "$LIST" WORD
+
+set -a; . /run/sbx/env; set +a
+rm -f /run/sbx/env
+# Workspace settings (SBX_*, no credentials) for scripts run later via `sbx setup` / `sbx run`.
+env | grep '^SBX_' | sed "s/'/'\\''/g; s/=\(.*\)/='\1'/" > /var/lib/sbx/sbx.env
+state booting
+
+# A plugin that was enabled on an earlier boot and isn't now: run the cleanup it left in the
+# snapshot, once. Then remember this boot's cleanups for the future.
+for off in /var/lib/sbx/off.d/*.sh; do
+  [ -f "$off" ] || continue
+  plugin=$(basename "$off" .sh)
+  [ -f "/run/sbx/off.d/$plugin.sh" ] && continue
+  echo "[sbx] $plugin is no longer enabled; cleaning up"
+  bash "$off" || echo "[sbx] warning: cleanup for $plugin failed"
+  rm -f "$off"
+done
+cp /run/sbx/off.d/*.sh /var/lib/sbx/off.d/ 2>/dev/null || true
+
+for step in /run/sbx/boot.d/*.sh; do
+  [ -f "$step" ] || continue
+  SBX_STEP=$(basename "$step" .sh); SBX_STEP=${SBX_STEP#*-}
+  SBX_STEP_T0=$(date +%s%N)
+  . "$step"
+  echo "[sbx] step $SBX_STEP: $(( ($(date +%s%N) - SBX_STEP_T0) / 1000000 )) ms"
+done
+state ready
+
+# In the background: the workspace is already usable, and none of these may block or fail the boot.
+(
+  for step in /run/sbx/post.d/*.sh; do
+    [ -f "$step" ] && bash "$step"
+  done
+) &
+sleep infinity

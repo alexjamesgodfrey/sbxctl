@@ -1,0 +1,19 @@
+# Claude Code: on PATH, pointed at the model gateway with a placeholder token (the real one is
+# added outside the sandbox), and past its first-run prompts for every repo under /work.
+[ -L /opt/sbx/disabled/claude ] && mv /opt/sbx/disabled/claude /usr/bin/claude
+if ! command -v claude >/dev/null 2>&1; then
+  state "installing claude"
+  npm i -g @anthropic-ai/claude-code >/var/log/claude-install.log 2>&1 || echo "[sbx] warning: claude did not install (see /var/log/claude-install.log)"
+fi
+if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
+  mkdir -p /root/.claude
+  [ -f /root/.claude/settings.json ] || echo '{}' > /root/.claude/settings.json
+  jq --arg u "$ANTHROPIC_BASE_URL" '.env.ANTHROPIC_BASE_URL=$u | .env.ANTHROPIC_AUTH_TOKEN="sbx-placeholder"' \
+    /root/.claude/settings.json > /root/.claude/settings.json.tmp && mv /root/.claude/settings.json.tmp /root/.claude/settings.json
+fi
+# This must happen before anything starts claude (T3 does, as it comes up): a claude that finds
+# no config writes a fresh one, which would discard these settings.
+dirs=$(ls -d /work/*/ 2>/dev/null | sed 's:/$::' | jq -R . | jq -s .)
+{ cat /root/.claude.json 2>/dev/null || echo '{}'; } | jq --argjson dirs "${dirs:-[]}" '.hasCompletedOnboarding = true
+  | .projects = ((.projects // {}) + ([$dirs[] | {(.): {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true}}] | add // {}))' \
+  > /root/.claude.json.tmp && mv /root/.claude.json.tmp /root/.claude.json

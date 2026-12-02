@@ -1,0 +1,38 @@
+# Codex: on PATH, configured for its model provider with a placeholder credential (the real one is
+# added outside the sandbox), and trusting every repo under /work.
+[ -L /opt/sbx/disabled/codex ] && mv /opt/sbx/disabled/codex /usr/bin/codex
+if ! command -v codex >/dev/null 2>&1; then
+  state "installing codex"
+  npm i -g @openai/codex >/var/log/codex-install.log 2>&1 || echo "[sbx] warning: codex did not install (see /var/log/codex-install.log)"
+fi
+mkdir -p /root/.codex
+if [ "${SBX_CODEX_AUTH:-gateway}" = api-key ]; then
+  # Straight to OpenAI: Codex sends the placeholder OPENAI_API_KEY and the sandbox's egress layer
+  # replaces the Authorization header with the real key.
+  cat > /root/.codex/config.toml <<CODEX
+model_provider = "sbx-openai"
+[model_providers.sbx-openai]
+name = "OpenAI API (key added at the sbx egress)"
+base_url = "https://api.openai.com/v1"
+wire_api = "responses"
+env_key = "OPENAI_API_KEY"
+requires_openai_auth = false
+supports_websockets = false
+CODEX
+elif [ -n "${SBX_OPENAI_BASE_URL:-}" ]; then
+  cat > /root/.codex/config.toml <<CODEX
+model_provider = "sbx"
+[model_providers.sbx]
+name = "sbx gateway"
+base_url = "${SBX_OPENAI_BASE_URL}"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+experimental_bearer_token = "sbx-placeholder"
+CODEX
+fi
+if [ -f /root/.codex/config.toml ]; then
+  for d in /work/*/; do
+    d=${d%/}; grep -qF "[projects.\"$d\"]" /root/.codex/config.toml || printf '\n[projects."%s"]\ntrust_level = "trusted"\n' "$d" >> /root/.codex/config.toml
+  done
+fi

@@ -51,9 +51,9 @@ while read -r pane; do
       b=$(jq -r '.initial_windows[0].block_ids[0] // empty' <<<"$out")
       [ -n "$b" ] && rex block rename "$b" "$label" >/dev/null 2>&1
     else
-      # The first pane goes under nvim (the right-hand column), the rest beside the previous one.
+      # The first pane goes under the editor (the right-hand column), the rest beside the previous one.
       if [ -n "$prev" ]; then anchor=$prev; split=right
-      else anchor=$(block_of nvim); split=below; [ -n "$anchor" ] || anchor=$(last_block); fi
+      else anchor=$(block_of "${SBX_EDITOR_LABEL:-nvim}"); split=below; [ -n "$anchor" ] || anchor=$(last_block); fi
       rex split -s "$SESSION" -b "$anchor" --split "$split" --cwd "$dir" --label "$label" --focus=false >/dev/null
     fi
     b=$(block_of "$label")

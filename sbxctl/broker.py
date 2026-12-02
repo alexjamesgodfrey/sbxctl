@@ -19,7 +19,9 @@ from . import images, rex, tailscale
 from .config import git_identity, hostname, repo_panes, repo_setup_script_path, setup_script_path, t3_version
 from .state import Store, Workspace
 
-ASSETS = Path(__file__).parent / "assets"
+# The in-sandbox half of each integration lives with its (future) plugin under src/.
+SRC = Path(__file__).parents[1] / "src"
+PLUGINS = SRC / "plugins"
 T3_PORT = 3773
 
 
@@ -159,7 +161,12 @@ class Broker:
             "SBX_TAILNET_FORWARDS": " ".join(cfg["models"]["tailnet_forwards"]),
             "SBX_OPENAI_BASE_URL": cfg["models"]["openai_base_url"],
             "SBX_CODEX_AUTH": cfg["models"]["codex_auth"],
-            "SBX_AGENTS": " ".join(a for a, on in cfg["agents"].items() if on),
+            "SBX_AGENTS": " ".join(a["label"] for a in self._agents()),
+            "SBX_T3_PROVIDERS": " ".join(a["t3Provider"] for a in self._agents()),
+            "SBX_T3_LABEL": hostname(cfg, ws.name),
+            "SBX_REPO_DIRS": " ".join(f"/work/{r}" for r in self._repos(ws)),
+            "SBX_EDITOR_LABEL": "nvim",
+            "SBX_EDITOR_COMMAND": "nvim .",
             "SBX_DOCKER": "1" if cfg["sandbox"]["docker"] else "0",
             "SBX_EDGE": "1" if cfg["aws"]["enabled"] else "0",
             "SBX_INTERCEPT": ",".join(cfg["aws"]["intercept"]),
@@ -292,15 +299,10 @@ class Broker:
             if cfg["aws"]["enabled"]:
                 self._start_edge(sb, name)
             env = self._env(ws, authkey, authkey2)
+            files = self._guest_files(ws)
+            files["/run/sbx/env"] = ("".join(f"{k}={shlex.quote(v)}\n" for k, v in env.items()), "600")
             self._exec(sb, "rm -rf /run/sbx/* && mkdir -p /run/sbx")
-            self._put(sb, "/run/sbx/env", "".join(f"{k}={shlex.quote(v)}\n" for k, v in env.items()))
-            self._put(sb, "/run/sbx/boot.sh", (ASSETS / "boot.sh").read_text(), mode="700")
-            self._put_editor(sb)
-            self._put(sb, "/run/sbx/welcome.sh", (ASSETS / "welcome.sh").read_text(), mode="700")
-            if cfg["sandbox"]["docker"]:
-                self._put(sb, "/run/sbx/docker.sh", (ASSETS / "docker.sh").read_text(), mode="700")
-            self._put_setup(sb, ws)
-            self._put_panes(sb, ws)
+            self._put_many(sb, files)
             self._exec(sb, f"touch /run/sbx/go-{boot_id}")
             self._wait_ready(sb)
         except BaseException:
@@ -386,29 +388,103 @@ class Broker:
                 found.append((f"/run/sbx/setup/repo/{repo}.sh", script))
         return found
 
-    def _put_setup(self, sb: modal.Sandbox, ws: Workspace) -> int:
-        """Upload the setup scripts that apply to this workspace, and their runner."""
-        scripts = self._setup_scripts(ws)
-        self._exec(sb, "rm -rf /run/sbx/setup /run/sbx/run-setup.sh")
-        if not scripts:
-            return 0
-        self._put(sb, "/run/sbx/run-setup.sh", (ASSETS / "run-setup.sh").read_text(), mode="700")
-        for dest, script in scripts:
-            self._put(sb, dest, script.read_text(), mode="700")
-        return len(scripts)
+    def _agents(self) -> list[dict]:
+        """The enabled agents, in the order of the first-boot layout (top to bottom)."""
+        w = self.cfg["welcome"]
+        known = [
+            {"label": "codex", "name": "Codex", "command": f"codex -m {w['codex_model']}", "t3Provider": "codex", "model": w["codex_model"]},
+            {"label": "claude", "name": "Claude", "command": f"claude --model {w['claude_model']}", "t3Provider": "claudeAgent", "model": w["claude_model"]},
+        ]
+        return [a for a in known if self.cfg["agents"][a["label"]]]
 
-    def _put_panes(self, sb: modal.Sandbox, ws: Workspace) -> None:
-        """Upload the repo panes for this workspace ([repo.<name>] panes), and the script that runs them."""
-        panes = [{**p, "cwd": f"/work/{repo}"} for repo in self._repos(ws) for p in repo_panes(self.cfg, repo)]
-        if panes:
-            self._put(sb, "/run/sbx/panes.json", json.dumps(panes))
-            self._put(sb, "/run/sbx/panes.sh", (ASSETS / "panes.sh").read_text(), mode="700")
+    def _put_many(self, sb: modal.Sandbox, files: dict[str, tuple[str, str]]) -> None:
+        """Write several files in one round trip: {path: (content, mode)}."""
+        import base64  # noqa: PLC0415
+
+        script = ["set -e", "umask 077"]
+        for path, (content, mode) in files.items():
+            q = shlex.quote(path)
+            script += [f"mkdir -p {shlex.quote(str(Path(path).parent))}",
+                       f"base64 -d > {q} <<'SBX_B64'", base64.encodebytes(content.encode()).decode().rstrip("\n"), "SBX_B64",
+                       f"chmod {mode} {q}"]
+        rc, _, err = self._exec(sb, "bash -s", stdin="\n".join(script) + "\n")
+        if rc != 0:
+            raise RuntimeError(f"writing {len(files)} files failed: {err[-400:]}")
+
+    def _setup_files(self, ws: Workspace) -> dict[str, tuple[str, str]]:
+        """The setup scripts that apply to this workspace, and their runner."""
+        scripts = self._setup_scripts(ws)
+        if not scripts:
+            return {}
+        files = {"/run/sbx/run-setup.sh": ((PLUGINS / "workspace/guest/run-setup.sh").read_text(), "700")}
+        for dest, script in scripts:
+            files[dest] = (script.read_text(), "700")
+        return files
+
+    def _guest_files(self, ws: Workspace) -> dict[str, tuple[str, str]]:
+        """Everything uploaded to /run/sbx on a boot: the runner, and the boot, post, stop and off
+        steps of each enabled integration (see src/core/guest/runner.sh)."""
+        cfg = self.cfg
+        tailnet = cfg["network"]["mode"] == "tailscale"
+        xt = cfg["extra_tailnet"]
+        on = {
+            "aws": cfg["aws"]["enabled"],
+            "tailscale": tailnet,
+            "tailscale-ssh": tailnet and bool(xt["name"]) and not getattr(self, "_skip_ts2", False),
+            "docker": cfg["sandbox"]["docker"],
+            "nvim": cfg["editor"]["nvim"],
+            "workspace": True,
+            "claude": cfg["agents"]["claude"],
+            "codex": cfg["agents"]["codex"],
+            "rex": cfg["rex"]["enabled"] and tailnet,
+            "t3": True,
+        }
+        # (kind, order, plugin, file under src/plugins/<plugin>/guest/, name of the step)
+        steps = [
+            ("boot", 10, "aws", "boot.sh", "aws"), ("off", 0, "aws", "off.sh", "aws"),
+            ("boot", 20, "tailscale", "boot.sh", "tailscale"), ("stop", 50, "tailscale", "stop.sh", "tailscale"),
+            ("boot", 25, "tailscale-ssh", "boot.sh", "tailscale-ssh"), ("off", 0, "tailscale-ssh", "off.sh", "tailscale-ssh"),
+            ("boot", 30, "docker", "boot.sh", "docker"), ("stop", 40, "docker", "stop.sh", "docker"),
+            ("boot", 50, "nvim", "boot.sh", "nvim"),
+            ("boot", 60, "workspace", "boot.sh", "workspace"), ("post", 10, "workspace", "post-setup.sh", "setup"),
+            ("boot", 65, "claude", "boot.sh", "claude"), ("off", 0, "claude", "off.sh", "claude"),
+            ("boot", 66, "codex", "boot.sh", "codex"), ("off", 0, "codex", "off.sh", "codex"),
+            ("boot", 70, "rex", "boot.sh", "rex"), ("stop", 30, "rex", "stop.sh", "rex"),
+            ("stop", 20, "rex", "stop-panes.sh", "rex-panes"),
+            ("post", 20, "rex", "post-welcome.sh", "rex-welcome"), ("post", 30, "rex", "post-panes.sh", "rex-panes"),
+            ("boot", 80, "t3", "boot.sh", "t3"), ("stop", 10, "t3", "stop.sh", "t3"),
+            ("post", 25, "t3", "post-welcome.sh", "t3-welcome"),
+        ]
+        files = {
+            "/run/sbx/boot.sh": ((SRC / "core/guest/runner.sh").read_text(), "700"),
+            "/run/sbx/stop.sh": ((SRC / "core/guest/stop.sh").read_text(), "700"),
+            "/run/sbx/agents.json": (json.dumps(self._agents()), "600"),
+        }
+        for kind, order, plugin, name, step in steps:
+            if not on[plugin]:
+                continue
+            dest = f"/run/sbx/off.d/{step}.sh" if kind == "off" else f"/run/sbx/{kind}.d/{order:02d}-{step}.sh"
+            files[dest] = ((PLUGINS / plugin / "guest" / name).read_text(), "700")
+        if on["docker"]:
+            files["/run/sbx/docker.sh"] = ((PLUGINS / "docker/guest/docker.sh").read_text(), "700")
+        if on["nvim"]:
+            files.update(self._editor_files())
+        files.update(self._setup_files(ws))
+        panes = [{**p, "cwd": f"/work/{repo}"} for repo in self._repos(ws) for p in repo_panes(cfg, repo)]
+        if panes and on["rex"]:
+            files["/run/sbx/panes.json"] = (json.dumps(panes), "600")
+            files["/run/sbx/panes.sh"] = ((PLUGINS / "rex/guest/panes.sh").read_text(), "700")
+        return files
 
     def setup(self, name: str) -> int:
         """Upload the current setup scripts to a running workspace and run them now."""
         ws = self._need(name)
         sb = self._need_awake(ws)
-        if not self._put_setup(sb, ws):
+        files = self._setup_files(ws)
+        self._exec(sb, "rm -rf /run/sbx/setup /run/sbx/run-setup.sh")
+        if files:
+            self._put_many(sb, files)
+        else:
             raise SystemExit(f"no setup script applies to {name}: create {setup_script_path(self.cfg)} (profile) or "
                              f"{repo_setup_script_path(self.cfg, (self._repos(ws) or ['<repo>'])[0])} (repo)")
         rc, _, _ = self._exec(sb, "/run/sbx/run-setup.sh", timeout=1800)
@@ -417,23 +493,22 @@ class Broker:
         say(f"setup on {name} {'succeeded' if rc == 0 else f'failed (exit {rc})'}; full log: /var/log/sbx-setup.log")
         return rc
 
-    def _put_editor(self, sb: modal.Sandbox) -> None:
-        """Upload nvim.sh and a copy of this host's nvim config (without .git)."""
-        if not self.cfg["editor"]["nvim"]:
-            return
+    def _editor_files(self) -> dict[str, tuple[str, str]]:
+        """nvim.sh and a copy of this host's nvim config (without .git)."""
         import base64  # noqa: PLC0415
         import io  # noqa: PLC0415
         import tarfile  # noqa: PLC0415
 
-        self._put(sb, "/run/sbx/nvim.sh", (ASSETS / "nvim.sh").read_text(), mode="700")
+        files = {"/run/sbx/nvim.sh": ((PLUGINS / "nvim/guest/nvim.sh").read_text(), "700")}
         src = Path(self.cfg["editor"]["nvim_config"]).expanduser().resolve()
         if not src.is_dir():
             say(f"no nvim config at {src}; workspaces get plain nvim")
-            return
+            return files
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tar:
             tar.add(src, arcname=".", filter=lambda t: None if "/.git" in f"/{t.name}" else t)
-        self._put(sb, "/run/sbx/nvim-config.tgz.b64", base64.b64encode(buf.getvalue()).decode())
+        files["/run/sbx/nvim-config.tgz.b64"] = (base64.b64encode(buf.getvalue()).decode(), "600")
+        return files
 
     def _record_tailnet_device(self, name: str, sb: modal.Sandbox) -> None:
         if self.cfg["network"]["mode"] != "tailscale":

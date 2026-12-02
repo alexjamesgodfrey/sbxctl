@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .config import STATE_DIR
 
-SOURCE = Path(__file__).parent / "assets" / "t3confirm.swift"
+SOURCE = Path(__file__).parents[1] / "src" / "plugins" / "t3" / "t3confirm.swift"
 
 
 def _helper() -> Path | None:
