@@ -1,0 +1,55 @@
+# ~/.config/sbx/config.toml on the broker host. Every option and its default: sbx/config.py.
+# A profile is one work context: its own Modal workspace, AWS role, GitHub token and tailnet tag.
+default_profile = "work"
+
+# ---- shared by every profile (override inside [profiles.<name>.*])
+[defaults.tailscale]
+tailnet = "example.ts.net"                      # your tailnet's MagicDNS suffix
+
+[defaults.models]
+# Sandboxes reach your model proxy through `sbx gateway` on the gateway host; its key never enters them.
+anthropic_base_url = "https://gateway-host.example.ts.net:8318"
+openai_base_url = "https://gateway-host.example.ts.net:8318/v1"
+tailnet_forwards = ["gateway-host.example.ts.net:8318"]
+
+# ---- work
+[profiles.work.modal]
+profile = "acme"                                # a profile in ~/.modal.toml
+environment = "dev"
+
+[profiles.work.workspace]
+repo = "acme/app"                               # default for `sbx up NAME -p work`
+
+[profiles.work.github]
+enabled = true                                  # after `sbx secret github -p work`
+
+[profiles.work.aws]
+enabled = true                                  # block printed by `sbx aws-setup -p work --aws-profile acme`
+role_arn = "arn:aws:iam::123456789012:role/sbx-acme-dev"
+region = "us-west-2"
+
+# Optional: Codex with an API key (added at the egress) instead of the gateway, and no Claude.
+# [profiles.work.models]
+# codex_auth = "api-key"                        # after `sbx secret openai -p work`
+# [profiles.work.agents]
+# claude = false
+
+# Optional: also join a company tailnet, only for Tailscale SSH (`ssh build` inside the sandbox).
+# [profiles.work.extra_tailnet]
+# name = "acme"
+# tailnet = "acme.ts.net"
+# tag = "tag:sbx-sandbox"
+# oauth_file = "~/.config/sbx/profiles/work/tailscale-oauth-acme.json"
+# ssh = [{ alias = "build", host = "build-server", user = "dev" }]
+
+# ---- personal
+[profiles.personal.modal]
+profile = "me"
+environment = "dev"
+
+[profiles.personal.github]
+enabled = true
+
+[profiles.personal.sandbox]
+cpu = 2.0
+memory = 4096

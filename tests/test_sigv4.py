@@ -1,0 +1,83 @@
+"""The edge re-signer must produce exactly the signature botocore would with the real keys."""
+
+import datetime as dt
+import importlib.util
+import sys
+from pathlib import Path
+from unittest import mock
+from urllib.parse import urlsplit
+
+import pytest
+from botocore.auth import S3SigV4Auth, SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
+
+spec = importlib.util.spec_from_file_location("edge", Path(__file__).parents[1] / "sbx" / "edge" / "edge.py")
+edge = importlib.util.module_from_spec(spec)
+sys.modules["edge"] = edge
+spec.loader.exec_module(edge)
+
+AK, SK, TOKEN = "AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "FQoGZXIvYXdzEJr//////////session"
+FIXED = dt.datetime(2026, 11, 20, 12, 0, 0)
+
+CASES = [
+    ("sts", "us-east-1", "POST", "https://sts.amazonaws.com/", b"Action=GetCallerIdentity&Version=2011-06-15",
+     {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}),
+    ("s3", "us-west-2", "GET", "https://s3.us-west-2.amazonaws.com/my-bucket?list-type=2&prefix=a%20b%2Fc&max-keys=10", b"", {}),
+    ("s3", "us-west-2", "PUT", "https://bucket.s3.us-west-2.amazonaws.com/dir/file%20name%2B%E2%9C%93.txt", b"hello", {"Content-Type": "text/plain"}),
+    ("lambda", "us-west-2", "GET", "https://lambda.us-west-2.amazonaws.com/2015-03-31/functions/arn%3Aaws%3Alambda%3Aus-west-2%3A123%3Afunction%3Afoo/configuration", b"", {}),
+    ("dynamodb", "us-west-2", "POST", "https://dynamodb.us-west-2.amazonaws.com/", b'{"TableName":"t"}',
+     {"Content-Type": "application/x-amz-json-1.0", "X-Amz-Target": "DynamoDB_20120810.DescribeTable"}),
+    ("execute-api", "us-west-2", "GET", "https://abc.execute-api.us-west-2.amazonaws.com/prod/a//b/../c?x=1&x=0&y=", b"", {}),
+]
+
+
+def botocore_sign(service, region, method, url, body, headers, token):
+    creds = Credentials(AK, SK, token)
+    req = AWSRequest(method=method, url=url, data=body, headers=dict(headers))
+    auth = (S3SigV4Auth if service == "s3" else SigV4Auth)(creds, service, region)
+    with mock.patch("botocore.auth.datetime") as m:
+        m.datetime.utcnow.return_value = FIXED
+        m.datetime.now.return_value = FIXED
+        auth.add_auth(req)
+    return req
+
+
+@pytest.mark.parametrize("token", [None, TOKEN])
+@pytest.mark.parametrize("case", CASES, ids=[c[0] + "-" + c[2] for c in CASES])
+def test_matches_botocore(case, token):
+    service, region, method, url, body, headers = case
+    ref = botocore_sign(service, region, method, url, body, headers, token)
+
+    parts = urlsplit(url)
+    signed_line = ref.headers["Authorization"].split("SignedHeaders=")[1].split(",")[0]
+    signed = signed_line.split(";")
+    lower = {k.lower(): v for k, v in ref.headers.items()}
+    lower["host"] = parts.netloc
+    payload = lower.get("x-amz-content-sha256") or __import__("hashlib").sha256(body).hexdigest()
+    ours = edge.sign(method, parts.path, parts.query, lower, signed, payload, service, region, AK, SK)
+    assert ours == ref.headers["Authorization"]
+
+
+def test_intercept_matching():
+    assert edge.intercepted("sts.amazonaws.com.")
+    assert edge.intercepted("bucket.s3.us-west-2.amazonaws.com")
+    assert edge.intercepted("amazonaws.com")
+    assert not edge.intercepted("notamazonaws.com")
+    assert not edge.intercepted("github.com")
+
+
+def test_parse_assume_role():
+    xml = """<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <AssumeRoleWithWebIdentityResult>
+    <Credentials>
+      <AccessKeyId>ASIAEXAMPLE</AccessKeyId>
+      <SecretAccessKey>secret/example</SecretAccessKey>
+      <SessionToken>session-token</SessionToken>
+      <Expiration>2026-11-30T20:00:00Z</Expiration>
+    </Credentials>
+  </AssumeRoleWithWebIdentityResult>
+</AssumeRoleWithWebIdentityResponse>"""
+    akid, secret, token, exp = edge.parse_assume_role(xml)
+    assert (akid, secret, token) == ("ASIAEXAMPLE", "secret/example", "session-token")
+    assert exp.isoformat() == "2026-11-30T20:00:00+00:00"

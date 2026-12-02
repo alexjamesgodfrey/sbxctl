@@ -1,0 +1,20 @@
+[project]
+name = "sbx"
+version = "0.1.0"
+description = "Brokered, sleepable Modal dev sandboxes that show up as T3 Code environments, with credentials added at the network edge"
+requires-python = ">=3.12"
+dependencies = [
+  "modal==1.6.2",
+  "cryptography>=43",
+  "aiohttp>=3.10",
+]
+
+[project.scripts]
+sbx = "sbx.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["sbx"]
