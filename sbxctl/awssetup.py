@@ -43,6 +43,17 @@ def modal_workspace_id(cfg: dict) -> str:
     return m.group(1)
 
 
+def trust_subjects(workspace_id: str, environment: str, app: str) -> list[str]:
+    """The identity-token subjects that may assume the role.
+
+    Modal changed the subject format: SDKs up to Python 1.6.2 issue `...:sandbox_id:<id>:...`;
+    Python 1.7.0+ and the JS SDK 0.12.0+ issue `...:sandbox_name:<name>:container_name:<name>:...`.
+    Both are trusted, so an SDK upgrade doesn't cut AWS access. The newer format names the
+    container, so it is limited to the `edge` sidecar of a workspace sandbox (`ws-<name>`)."""
+    base = f"modal:workspace_id:{workspace_id}:environment_name:{environment}:app_name:{app}"
+    return [f"{base}:sandbox_id:*", f"{base}:sandbox_name:ws-*:container_name:edge:container_id:*"]
+
+
 def trust_policy(account: str, workspace_id: str, environment: str, app: str) -> dict:
     return {
         "Version": "2012-10-17",
@@ -53,7 +64,7 @@ def trust_policy(account: str, workspace_id: str, environment: str, app: str) ->
             "Action": "sts:AssumeRoleWithWebIdentity",
             "Condition": {
                 "StringEquals": {f"{ISSUER}:aud": ISSUER},
-                "StringLike": {f"{ISSUER}:sub": f"modal:workspace_id:{workspace_id}:environment_name:{environment}:app_name:{app}:sandbox_id:*"},
+                "StringLike": {f"{ISSUER}:sub": trust_subjects(workspace_id, environment, app)},
             },
         }],
     }
