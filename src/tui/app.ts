@@ -16,6 +16,7 @@ import {
   pasteText,
   type Profiles,
   refused,
+  type RunState,
   select,
   type Theme,
   type TuiState,
@@ -40,7 +41,7 @@ export interface TuiApp {
   refresh(): Promise<void>
   /** Read the workspaces again, quietly. */
   reread(): Promise<void>
-  press(key: Partial<Key> & { name: string }): Promise<void>
+  press(key: Pressed): Promise<void>
   paste(text: string): void
   /** Resolves once the action and the reads under way are done. */
   settled(): Promise<void>
@@ -48,7 +49,18 @@ export interface TuiApp {
   dispose(): void
 }
 
-export const FRAME_MS = 80
+/** A key as the terminal reports it; only its name is always there. */
+export interface Pressed {
+  name: string
+  sequence?: string
+  ctrl?: boolean
+  meta?: boolean
+  option?: boolean
+  super?: boolean
+  hyper?: boolean
+}
+
+const FRAME_MS = 80
 
 const said = (error: unknown) =>
   (error instanceof Error ? error.message : String(error)).split("\n").find((text) => text.trim()) ?? "unknown error"
@@ -116,12 +128,10 @@ export const createTui = (renderer: CliRenderer, deps: TuiDeps, options: { onQui
     draw()
     const [workspaces, profiles] = await Promise.allSettled([deps.loadWorkspaces(), deps.loadProfiles()])
     state.loading = false
-    state.loadError =
-      workspaces.status === "rejected"
-        ? `Could not read the workspaces: ${said(workspaces.reason)}`
-        : profiles.status === "rejected"
-          ? `Could not read the configuration: ${said(profiles.reason)}`
-          : null
+    state.unread = {
+      workspaces: workspaces.status === "rejected" ? `Could not read the workspaces: ${said(workspaces.reason)}` : null,
+      profiles: profiles.status === "rejected" ? `Could not read the configuration: ${said(profiles.reason)}` : null,
+    }
     if (workspaces.status === "fulfilled") loaded(state, workspaces.value, profiles.status === "fulfilled" ? profiles.value : undefined)
     draw()
   }
@@ -137,7 +147,7 @@ export const createTui = (renderer: CliRenderer, deps: TuiDeps, options: { onQui
   }
 
   const execute = ({ action, answers }: Extract<Effect, { kind: "run" }>) => {
-    const run: NonNullable<TuiState["run"]> = {
+    const run: RunState = {
       action,
       command: action.command(answers),
       lines: [],
@@ -185,11 +195,12 @@ export const createTui = (renderer: CliRenderer, deps: TuiDeps, options: { onQui
     track(reading.then(draw))
   }
 
-  const press = async (raw: Partial<Key> & { name: string }) => {
+  const press = async (raw: Pressed) => {
     const key: Key = {
       name: raw.name,
-      ctrl: raw.ctrl ?? false,
       sequence: raw.sequence ?? (raw.name.length === 1 ? raw.name : ""),
+      ctrl: raw.ctrl ?? false,
+      meta: Boolean(raw.meta || raw.option || raw.super || raw.hyper),
     }
     const effect = handleKey(state, key)
     if (effect.kind === "quit") {

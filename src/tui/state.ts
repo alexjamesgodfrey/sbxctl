@@ -105,7 +105,8 @@ export interface TuiState {
   profiles: Profiles | null
   /** A read the person asked for is under way (the quiet re-reads don't count). */
   loading: boolean
-  loadError: string | null
+  /** Why the last read of each failed, where it did. */
+  unread: { workspaces: string | null; profiles: string | null }
   /** By name, not position: a re-read that adds or drops rows leaves the cursor where it was. */
   selected: { workspace: string | null; profile: string | null }
   /** In an open workspace's or profile's list of actions. */
@@ -126,7 +127,7 @@ export const initialState = (now: number): TuiState => ({
   workspaces: null,
   profiles: null,
   loading: true,
-  loadError: null,
+  unread: { workspaces: null, profiles: null },
   selected: { workspace: null, profile: null },
   cursor: 0,
   filter: { buffer: "", caret: 0, typing: false },
@@ -267,9 +268,13 @@ const settle = (state: TuiState, at = 0) => {
 export const loaded = (state: TuiState, workspaces: Workspace[], profiles?: Profiles) => {
   const at = listed(state).findIndex((ws) => ws.name === state.selected.workspace)
   state.workspaces = workspaces
+  state.unread.workspaces = null
   if (profiles) state.profiles = profiles
   settle(state, at)
 }
+
+/** What could not be read, in words; the workspaces first, as there is nothing to show without them. */
+export const unreadText = (state: TuiState) => state.unread.workspaces ?? state.unread.profiles
 
 /** Put the cursor on a workspace, where the list shows it. */
 export const select = (state: TuiState, workspace: string) => {
@@ -297,8 +302,11 @@ export type Effect =
 
 export interface Key {
   name: string
+  /** What the key types, for those that type something. */
   sequence: string
   ctrl: boolean
+  /** Alt, meta, super or hyper is held. */
+  meta: boolean
 }
 
 const NONE: Effect = { kind: "none" }
@@ -348,7 +356,7 @@ const edit = (field: Field, key: Key) => {
       break
     }
     default:
-      if (key.sequence.length === 1 && key.sequence >= " " && !key.ctrl) insert(field, key.sequence)
+      if (key.sequence.length === 1 && key.sequence >= " " && !key.ctrl && !key.meta) insert(field, key.sequence)
   }
 }
 
@@ -466,8 +474,10 @@ const modalKey = (state: TuiState, modal: Modal, key: Key): Effect => {
     modal.pick = 1 - modal.pick
     return NONE
   }
-  if (key.name === "y" || (key.name === "return" && modal.pick === 0)) return run(state, modal.action, modal.answers)
-  if (key.name === "n" || key.name === "return") state.modal = null
+  // y and n are answers only typed plainly: a chord with either letter is something else.
+  const letter = key.ctrl || key.meta ? "" : key.name
+  if (letter === "y" || (key.name === "return" && modal.pick === 0)) return run(state, modal.action, modal.answers)
+  if (letter === "n" || key.name === "return") state.modal = null
   return NONE
 }
 
@@ -602,7 +612,7 @@ export const handleKey = (state: TuiState, key: Key): Effect => {
   if (state.modal) return modalKey(state, state.modal, key)
   if (state.filter.typing) return filterKey(state, key)
   // Outside a prompt a letter is a command, so a chord with that letter must not be one too.
-  if (key.ctrl) return NONE
+  if (key.ctrl || key.meta) return NONE
 
   const name = key.sequence.length === 1 && /[!-~]/.test(key.sequence) ? key.sequence : key.name
   const by = moves(name)
@@ -643,8 +653,7 @@ export const handleKey = (state: TuiState, key: Key): Effect => {
     case "right":
       return open(state, key)
     default: {
-      // `name` is the key's own letter even under alt; only the letter typed plainly counts.
-      const action = key.sequence === name ? keyActions(state).find((a) => a.key === name) : undefined
+      const action = keyActions(state).find((a) => a.key === name)
       return action ? start(state, action) : NONE
     }
   }

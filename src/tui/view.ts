@@ -20,6 +20,7 @@ import {
   subjectProfile,
   type Theme,
   type TuiState,
+  unreadText,
 } from "./state.ts"
 
 const PALETTES = {
@@ -97,12 +98,19 @@ const wrap = (text: string, width: number) => {
   return lines
 }
 
-/** Fold a line of output at the width, the rest indented under it. */
+/** Fold a line of output at the width, between words where it can, the rest indented under it. */
 const fold = (text: string, width: number) => {
   if (width < 4) return [text.slice(0, Math.max(0, width))]
-  const rows = [text.slice(0, width)]
-  for (let rest = text.slice(width); rest; rest = rest.slice(width - 2)) rows.push(`  ${rest.slice(0, width - 2)}`)
-  return rows
+  const rows: string[] = []
+  let rest = text
+  for (let room = width; rest.length > room; room = width - 2) {
+    const space = rest.lastIndexOf(" ", room)
+    // A space far to the left would leave the row mostly empty: a long word or a URL is cut instead.
+    const between = space > room / 2
+    rows.push(`${rows.length ? "  " : ""}${rest.slice(0, between ? space : room)}`)
+    rest = rest.slice(between ? space + 1 : room)
+  }
+  return [...rows, `${rows.length ? "  " : ""}${rest}`]
 }
 
 /** Titles from elsewhere may carry emoji, which take two columns and break the layout. */
@@ -115,7 +123,7 @@ const mix = (from: string, to: string, amount: number) => {
 }
 
 /** Which of `count` rows to show in `room`, around the cursor, leaving a row for each "more". */
-export const windowed = (count: number, cursor: number, room: number) => {
+const windowed = (count: number, cursor: number, room: number) => {
   if (count <= room) return { start: 0, end: count }
   if (room < 3) return { start: cursor, end: cursor + 1 }
   const shown = room - 2
@@ -137,11 +145,9 @@ const scrolled = (rows: Row[], cursor: number, room: number): Row[] => {
   ]
 }
 
-const MORE: Row = row(segment("…", COLORS.dim))
-
 /** Rows that are not a list: when there are too many, the last one shown says so. */
 const clipped = (rows: Row[], room: number): Row[] =>
-  rows.length <= room ? rows : room <= 0 ? [] : room === 1 ? rows.slice(0, 1) : [...rows.slice(0, room - 1), MORE]
+  rows.length <= room ? rows : room <= 0 ? [] : room === 1 ? rows.slice(0, 1) : [...rows.slice(0, room - 1), row(segment("…", COLORS.dim))]
 
 /** Sentences cut short end in an ellipsis. */
 const prose = (lines: string[], room: number, width: number, color: string): Row[] => {
@@ -161,7 +167,7 @@ const paged = (rows: Row[], top: number, room: number): Row[] => {
 
 // ---------------------------------------------------------------- times and statuses
 
-export const ago = (at: number, now: number) => {
+const ago = (at: number, now: number) => {
   const minutes = Math.max(0, Math.floor((now - at) / 60_000))
   if (minutes < 1) return "just now"
   if (minutes < 60) return `${minutes}m ago`
@@ -205,16 +211,18 @@ const statusNote = (ws: Workspace, now: number) => {
 
 // ---------------------------------------------------------------- workspaces
 
-const groupHeading = (group: Group): Row =>
-  row(
-    segment(group.profile, COLORS.dim, true),
-    segment(group.isDefault ? " · default" : "", COLORS.accent),
-    !group.info
-      ? segment("  not in the configuration", COLORS.warn)
-      : "error" in group.info
-        ? segment("  ✗ does not resolve", COLORS.bad)
-        : segment(`  ${group.info.provider}`, COLORS.dim),
-  )
+/** What the configuration says of a workspace's profile; nothing while the configuration is unread. */
+const profileNote = (state: TuiState, info: ProfileInfo | undefined, gap: string): Segment =>
+  !state.profiles
+    ? segment("")
+    : !info
+      ? segment(`${gap}not in the configuration`, COLORS.warn)
+      : "error" in info
+        ? segment(`${gap}✗ does not resolve`, COLORS.bad)
+        : segment(`${gap}${info.provider}`, COLORS.dim)
+
+const groupHeading = (state: TuiState, group: Group): Row =>
+  row(segment(group.profile, COLORS.dim, true), segment(group.isDefault ? " · default" : "", COLORS.accent), profileNote(state, group.info, "  "))
 
 /** The list, and which of its rows the cursor is on. */
 const workspaceList = (state: TuiState): { rows: Row[]; cursor: number } => {
@@ -225,7 +233,7 @@ const workspaceList = (state: TuiState): { rows: Row[]; cursor: number } => {
   let cursor = 0
   for (const group of all) {
     if (rows.length) rows.push(BLANK)
-    rows.push(groupHeading(group))
+    rows.push(groupHeading(state, group))
     for (const ws of group.workspaces) {
       const selected = ws.name === state.selected.workspace
       if (selected) cursor = rows.length
@@ -341,15 +349,7 @@ const workspaceDetails = (state: TuiState, ws: Workspace): Row[] => {
   const older = ws.snapshotHistory.length
   return [
     row(segment(`${mark} ${ws.status}`, COLORS[tone], true), segment(` · ${statusNote(ws, state.now)}`, COLORS.dim)),
-    field(
-      "Profile",
-      segment(ws.profile),
-      !profile
-        ? segment(" · not in the configuration", COLORS.warn)
-        : "error" in profile
-          ? segment(" · does not resolve", COLORS.bad)
-          : segment(` · ${profile.provider}`, COLORS.dim),
-    ),
+    field("Profile", segment(ws.profile), profileNote(state, profile, " · ")),
     field("Repo", ws.repo ? segment(shortRepo(ws.repo)) : segment("— none", COLORS.dim)),
     field("Branch", ws.branch ? segment(ws.branch) : segment("the repo's default", COLORS.dim)),
     field("Workdir", segment(ws.workdir)),
@@ -450,7 +450,7 @@ const actionRows = (actions: Action[], cursor: number | null): Row[] =>
     }
   })
 
-const ACTIONS: Row = row(segment("Actions", COLORS.dim, true))
+const heading = (text: string): Row => row(segment(text, COLORS.dim, true))
 
 /**
  * An open workspace or profile: what is recorded about it, what was read from it, then its
@@ -470,7 +470,7 @@ const itemScreen = (record: Row[], read: Row[], state: TuiState, inner: number, 
   return [
     ...shown,
     BLANK,
-    ACTIONS,
+    heading("Actions"),
     ...scrolled(actionRows(actions, state.cursor), state.cursor, Math.max(least, left - (explained ? effect.length + 1 : 0))),
     ...(explained ? [BLANK, ...effect] : []),
   ]
@@ -574,7 +574,7 @@ const HELP: [string, string][] = [
   ["w  s", "wake a workspace · sleep it"],
   ["p  t", "pair with T3 Code · run setup scripts"],
   ["l  a", "logs · plan: what its sandbox is made of"],
-  ["x", "remove; if sbx refuses, f insists"],
+  ["x  f", "remove · remove anyway, once sbx refused"],
   ["i", "read what runs in an awake workspace"],
   ["d  z", "profile: doctor · sleep idle workspaces"],
   ["o", "the last action's output"],
@@ -617,7 +617,7 @@ const modalBox = (state: TuiState, width: number, height: number) => {
   const ask = currentAsk(modal)
   const steps = (action.asks?.length ?? 0) + (action.confirm.kind === "none" ? 0 : 1)
   const stage = segment(steps > 1 ? `${modal.answers.length + 1} of ${steps}` : "", COLORS.dim)
-  const keys = (text: string): Row => ({ segments: [segment(text, COLORS.dim), segment("  "), stage], background: COLORS.modal })
+  const keys = (text: string) => row(segment(text, COLORS.dim), segment("  "), stage)
   const parts: Part[] = [{ kind: "effect" }, { kind: "gap" }]
   if (ask?.choices) {
     const options = ask.choices.options.map((option, i): Row => {
@@ -656,10 +656,7 @@ const modalBox = (state: TuiState, width: number, height: number) => {
         rows:
           action.confirm.kind === "typed"
             ? [row(segment(label, COLORS.warn, true), ...typed(modal, inner - label.length)), keys("enter runs it · esc back")]
-            : [
-                { segments: [choice(0, "Run it"), segment("    "), choice(1, "Cancel")], background: COLORS.modal },
-                keys("← → choose · enter takes it · y runs · esc back"),
-              ],
+            : [row(choice(0, "Run it"), segment("    "), choice(1, "Cancel")), keys("← → choose · enter takes it · y runs · esc back")],
       },
     )
   }
@@ -715,6 +712,7 @@ const modalBox = (state: TuiState, width: number, height: number) => {
       paddingRight: 1,
       zIndex: 10,
     },
+    // Each row painted to its end, so that nothing of the screen behind shows through.
     ...rows.map((each) => line({ ...each, background: COLORS.modal }, inner)),
   )
 }
@@ -757,6 +755,7 @@ const footer = (state: TuiState, width: number): string => {
     return fitted([keys], [back], width)
   }
   if (state.filter.typing) return fitted(["type to filter", "↑↓ move"], ["enter keep", "esc clear"], width)
+  if (!state.workspaces) return fitted(["r read again"], ["? help", "q quit"], width)
   // The actions' own keys come last: the screen lists them too, with their names in full.
   const acts = keyActions(state).map((action) => `${action.key} ${action.id}`)
   const output = state.run ? ["o output"] : []
@@ -808,8 +807,9 @@ const columns = (left: Row[], right: Row[], leftWidth: number, rightWidth: numbe
 /** The home screen: the list, and beside it (or under it, in a narrow terminal) the workspace under the cursor. */
 const workspacesScreen = (state: TuiState, inner: number, room: number) => {
   const filter = state.filter
+  const unread = unreadText(state)
   const head: Row[] = [
-    ...(state.loadError ? [row(segment(state.loadError, COLORS.bad, true))] : []),
+    ...(unread ? [row(segment(unread, COLORS.bad, true))] : []),
     ...(filter.typing
       ? [row(segment("/ ", COLORS.accent, true), ...typed(filter, inner - 2))]
       : filter.buffer
@@ -827,7 +827,7 @@ const workspacesScreen = (state: TuiState, inner: number, room: number) => {
     ...workspaceDetails(state, ws),
     ...liveRows(state, ws),
     BLANK,
-    ACTIONS,
+    heading("Actions"),
     ...actionRows(keyActions(state), null),
   ]
   const left = Math.min(64, Math.floor(inner * 0.55))
@@ -849,12 +849,13 @@ const workspacesScreen = (state: TuiState, inner: number, room: number) => {
 const profilesScreen = (state: TuiState, inner: number, room: number): Row[] => {
   const list = profileList(state)
   const profile = subjectProfile(state)
-  if (!profile) return [row(segment(state.loadError ?? "The configuration has no profiles.", state.loadError ? COLORS.bad : COLORS.dim, true))]
+  const unread = unreadText(state)
+  if (!profile) return [unread ? row(segment(unread, COLORS.bad, true)) : row(segment("The configuration has no profiles.", COLORS.dim))]
   const about = [
     row(segment(profile.name, COLORS.text, true)),
     ...profileDetails(state, profile, inner),
     BLANK,
-    ACTIONS,
+    heading("Actions"),
     ...actionRows(keyActions(state), null),
   ]
   const listRoom = Math.min(list.rows.length, Math.max(3, room - 8))
@@ -874,37 +875,36 @@ export const boundScroll = (state: TuiState, width: number, height: number) => {
   if (state.screen.name === "help") state.screen.top = Math.min(state.screen.top, Math.max(0, helpRows(width - 4).length - bodyRoom(height)))
 }
 
-export const view = (state: TuiState, width: number, height: number) => {
-  Object.assign(COLORS, PALETTES[state.theme])
+const body = (state: TuiState, width: number, height: number) => {
   const inner = width - 4
   const room = bodyRoom(height)
+  const rows = (all: Row[]) => all.slice(0, room).map((each) => line(each, inner))
   const screen = state.screen
+  if (screen.name === "help") return rows(paged(helpRows(inner), screen.top, room))
+  if (screen.name === "run" && state.run) return rows(runScreen(state, state.run, width, height))
+  const unread = unreadText(state)
+  if (!state.workspaces) {
+    return rows(unread ? [row(segment(unread, COLORS.bad, true)), row(segment("Press r to read again.", COLORS.dim))] : loadingScreen(state, inner, room))
+  }
+  const ws = subject(state)
+  const profile = subjectProfile(state)
+  if (screen.name === "workspace" && ws) return rows(itemScreen(workspaceDetails(state, ws), liveRows(state, ws), state, inner, room))
+  if (screen.name === "profile" && profile) return rows(itemScreen(profileDetails(state, profile, inner), [], state, inner, room))
+  if (screen.name === "profiles") return rows(profilesScreen(state, inner, room))
+  return workspacesScreen(state, inner, room)
+}
+
+export const view = (state: TuiState, width: number, height: number) => {
+  Object.assign(COLORS, PALETTES[state.theme])
   const run = state.run
   const badge =
-    run && screen.name !== "run"
+    run && state.screen.name !== "run"
       ? run.status === "running"
         ? `   ${spinner(state.frame)} running`
         : run.status === "ok"
           ? "   ✓ last action ok"
           : "   ✗ last action failed"
       : ""
-  const rows = (all: Row[]) => all.slice(0, room).map((each) => line(each, inner))
-  const ws = subject(state)
-  const profile = subjectProfile(state)
-  const body =
-    screen.name === "help"
-      ? rows(paged(helpRows(inner), screen.top, room))
-      : screen.name === "run" && run
-        ? rows(runScreen(state, run, width, height))
-        : state.workspaces === null
-          ? rows(state.loadError ? [row(segment(state.loadError, COLORS.bad, true)), row(segment("Press r to read again.", COLORS.dim))] : loadingScreen(state, inner, room))
-          : screen.name === "workspace" && ws
-            ? rows(itemScreen(workspaceDetails(state, ws), liveRows(state, ws), state, inner, room))
-            : screen.name === "profile" && profile
-              ? rows(itemScreen(profileDetails(state, profile, inner), [], state, inner, room))
-              : screen.name === "profiles"
-                ? rows(profilesScreen(state, inner, room))
-                : workspacesScreen(state, inner, room)
   return Box(
     { width, height, flexDirection: "column" },
     Box(
@@ -928,10 +928,10 @@ export const view = (state: TuiState, width: number, height: number) => {
           segment(badge, run?.status === "failed" ? COLORS.bad : COLORS.accent, true),
           segment(state.notice ? `   ${state.notice}` : "", COLORS.warn),
         ),
-        inner,
+        width - 4,
       ),
-      line(BLANK, inner),
-      ...body,
+      line(BLANK, width - 4),
+      ...body(state, width, height),
     ),
     ...(state.modal ? [modalBox(state, width, height)] : []),
   )

@@ -225,7 +225,7 @@ api (profile work, Modal acme/dev)
   boot steps: 10-aws 20-tailscale 30-docker 50-nvim 60-workspace 65-claude 66-codex 70-rex 80-t3
   after ready: 10-setup 20-rex-welcome 25-t3-welcome 30-rex-panes
   before sleep: 10-t3 20-rex-panes 30-rex 40-docker 50-tailscale
-  one-shot values minted at boot: none (shown only when it would mint)
+  one-shot values minted at boot: TS_AUTHKEY
 ```
 
 `--json` has everything: each image layer's commands, every environment value (settings and
@@ -242,13 +242,21 @@ connection, so after `sbx rm` remove it in T3 → Settings → Connections.
 
 ### Terminal UI
 
-`sbx tui` opens a terminal UI over the same commands:
+`sbx tui` opens a terminal UI over the same commands. Every action runs the `sbx` command you could
+type, shown before it runs, and its output streams into a run screen.
 
-- the workspaces, grouped by profile, with their status, and the details of the selected one;
-- actions on it: wake, sleep, pair, setup, logs, plan, remove;
-- creating a workspace;
-- the profiles, with `doctor` for each;
-- a run screen that streams the output of the action in progress.
+- **Workspaces** (home): grouped by profile, each with its status, and the details of the selected one
+  beside the list. `/` filters by name, profile or repo; `enter` opens one; `i` reads what runs in an
+  awake workspace (boot state, the last setup run, T3 threads, Docker containers).
+- **Actions:** `w` wake, `s` sleep, `p` pair with T3 Code, `t` run the setup scripts, `l` logs, `a` plan,
+  `x` remove (you type the name to confirm; `f` removes anyway once `sbx` refused), `n` new workspace.
+  A key acts only where it applies: a sleeping workspace has no sleep.
+- **Profiles** (`tab`): the provider, plugins and workspaces of each, and profiles that don't resolve with
+  their error. `d` runs doctor, `z` sleeps idle workspaces now.
+- `o` returns to the last action's output, `r` reads everything again, `?` lists the keys, `q` quits.
+
+One action runs at a time, and leaving the run screen keeps it running. The list reads the local state
+again every few seconds, so it also follows what the reaper and other terminals do.
 
 ## First boot
 
@@ -421,10 +429,8 @@ are uploaded fresh on every wake, and they install what the snapshot lacks:
 | nvim | installs the configured version; your config is copied on every boot anyway |
 | rex | installs the Rex server |
 | t3 | installs the wanted version when the snapshot has another |
+| tailscale | installs Tailscale |
 | workspace | clones repos added to `repos` |
-
-Tailscale is the exception: it is only installed in the image, so a workspace created on the tunnel
-network can't be moved to a tailnet. Create a new one.
 
 Turning a plugin off works the other way. While a plugin is enabled, every boot saves its cleanup script
 in the snapshot. On the first boot without the plugin, that script runs once:
@@ -608,9 +614,11 @@ src/core/state.ts       workspace state (SQLite)
 src/core/guest/         runner.sh and stop.sh: what runs the plugins' steps inside a sandbox
 src/providers/          modal, docker
 src/plugins/<name>/     one directory per built-in plugin: index.ts and its guest/ scripts
-src/plugins/aws/edge/   the edge sidecar. It stays in Python on purpose: it runs in its own container
+src/plugins/aws/edge/   the edge sidecar and its signer test (test_sigv4.py, against botocore). It stays
+                        in Python on purpose: it runs in its own container
+src/tui/                the terminal UI (OpenTUI): state.ts (keys), view.ts (the screen), app.ts, actions.ts;
+                        `bun src/tui/preview.ts` prints its screens from fixtures
 test/                   bun tests, and fake-provider.ts, the in-memory provider they use
-src/plugins/aws/edge/test_sigv4.py     the edge signer against botocore
 examples/               config in both forms, setup scripts, a plugin (plugin-dotfiles)
 docs/plugins.md         writing plugins and providers
 ```

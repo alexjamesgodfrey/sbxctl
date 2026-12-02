@@ -6,6 +6,7 @@
  * profile; otherwise `-p/--profile`, else the configuration's default profile.
  */
 import { existsSync, readFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { basename, join } from "node:path"
 import { parseArgs } from "node:util"
 import { Cause, Effect, Exit } from "effect"
@@ -35,6 +36,7 @@ workspaces
   setup NAME                                               re-run the setup scripts now
   plan NAME [--repo URL] [--json]                          what its sandbox would be made of
   reap                                                     sleep idle workspaces (all profiles unless -p)
+  tui                                                      workspaces, profiles and their actions, in the terminal
 
 profiles
   profile ls | profile show NAME                           list profiles, or show one resolved
@@ -123,12 +125,25 @@ const since = (seconds: number | null) => {
 }
 
 const main = async (argv: string[]): Promise<number> => {
+  // Started from a directory that was since deleted: nothing here depends on where it runs.
+  try {
+    process.cwd()
+  } catch {
+    process.chdir(homedir())
+  }
   const parsed = split(argv)
   const { command, rest } = parsed
   if (!command || command === "help" || command === "-h" || command === "--help") {
     process.stdout.write(HELP)
     return 0
   }
+  // Before the configuration is loaded, so a broken one shows inside the TUI. Imported only here:
+  // OpenTUI's native library stays out of every other command.
+  if (command === "tui") {
+    await (await import("./tui/main.ts")).runTui()
+    return 0
+  }
+
   // The gateway runs on the host that has the model proxy, which needs no profiles: its settings
   // are flags, else [defaults.gateway] of a config.toml if there is one, else the built-in ones.
   if (command === "gateway") {

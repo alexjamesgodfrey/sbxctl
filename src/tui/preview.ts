@@ -6,12 +6,16 @@
 import { parseArgs } from "node:util"
 import { createTestRenderer } from "@opentui/core/testing"
 import type { Workspace } from "../core/state.ts"
-import { createTui, type TuiApp } from "./app.ts"
+import { createTui, type TuiApp, type TuiDeps } from "./app.ts"
 import { liveDetails, NOW, profiles, scripted, workspaces } from "./fixtures.ts"
 import type { LiveDetails, Profiles, Theme } from "./state.ts"
 
-/** A key by name, text typed a letter at a time, or a wait for what was started to end. */
-type Step = string | { type: string } | { wait: "work" }
+/**
+ * A key by name ("down", "ctrl+c"); text typed a letter at a time; a wait for what was started to
+ * end; or the local state changing under the app (another terminal ran `sbx`), which then reads
+ * it again.
+ */
+type Step = string | { type: string } | { wait: "work" } | { change: (world: World) => void }
 
 export interface Scenario {
   name: string
@@ -28,8 +32,8 @@ export interface Scenario {
   frames?: number
 }
 
-/** The cursor starts on api; the list reads api, render, web (work), then blog, notes (personal). */
-const ON = { api: [], render: ["down"], web: ["down", "down"], blog: ["down", "down", "down"], notes: ["down", "down", "down", "down"] } satisfies Record<string, Step[]>
+/** Keys from the home screen to each workspace: the cursor starts on api, and the list reads api, render, web (work), then blog, notes (personal). */
+export const ON = { api: [], render: ["down"], web: ["down", "down"], blog: ["down", "down", "down"], notes: ["down", "down", "down", "down"] } satisfies Record<string, Step[]>
 
 export const SCENARIOS: Scenario[] = [
   { name: "loading", about: "Opening, before the first read is back", keys: [], loading: true, frames: 12 },
@@ -89,10 +93,12 @@ const apply = (world: World, [verb, ...rest]: string[]) => {
 
 const KEY_SEQUENCES: Record<string, string> = { return: "\r", escape: "\x1b", tab: "\t", space: " " }
 
-export const renderScenario = async (scenario: Scenario, width: number, height: number, world: World = fixtureWorld()) => {
+/** Press the scenario's keys and take the picture. `failing` stands in for parts of the fake setup, to break them. */
+export const renderScenario = async (scenario: Scenario, width: number, height: number, world: World = fixtureWorld(), failing: Partial<TuiDeps> = {}) => {
   const setup = await createTestRenderer({ width, height })
   const ran: string[][] = []
   const inspected: string[] = []
+  let quits = 0
   let app: TuiApp | undefined
   try {
     app = createTui(
@@ -115,24 +121,28 @@ export const renderScenario = async (scenario: Scenario, width: number, height: 
           return live
         },
         now: () => world.now,
+        ...failing,
       },
-      { animate: false },
+      { animate: false, onQuit: () => quits++ },
     )
     if (scenario.theme) app.state.theme = scenario.theme
     if (scenario.loading) void app.refresh()
     else await app.refresh()
     for (const step of scenario.keys) {
-      if (typeof step === "string") await app.press({ name: step, sequence: KEY_SEQUENCES[step] })
+      if (typeof step === "string" && step.startsWith("ctrl+")) await app.press({ name: step.slice(5), ctrl: true, sequence: "" })
+      else if (typeof step === "string") await app.press({ name: step, sequence: KEY_SEQUENCES[step] })
       else if ("type" in step) for (const letter of step.type) await app.press({ name: letter, sequence: letter })
-      else await app.settled()
+      else if ("change" in step) {
+        step.change(world)
+        await app.reread()
+      } else await app.settled()
     }
-    // Output is drawn a moment after it arrives; let that moment pass.
-    await new Promise((resolve) => setTimeout(resolve, 60))
+    await new Promise((resolve) => setTimeout(resolve, 0))
     app.tick(scenario.frames ?? 0)
     await setup.renderOnce()
     await setup.renderOnce()
     const logs = setup.renderer.console.getCachedLogs().trim()
-    return { text: setup.captureCharFrame(), app, logs, ran, inspected, world }
+    return { text: setup.captureCharFrame(), app, logs, ran, inspected, quits }
   } finally {
     app?.dispose()
     await setup.dispose()

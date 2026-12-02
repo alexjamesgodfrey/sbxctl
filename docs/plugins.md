@@ -93,6 +93,7 @@ plain value, a Promise or an Effect (`Effect<A, unknown, never>`): sbxctl runs w
 | Hook | Receives | Returns | What it is for |
 | --- | --- | --- | --- |
 | `register` | `ProfileContext` | nothing | Announce what other plugins may use, in the registry. Runs for every plugin before any other hook. |
+| `preflight` | `ProfileContext` | nothing | Before a new workspace is created: throw if the plugin can't do its part (missing credentials, say), so nothing is left half-made. |
 | `doctor` | `ProfileContext` | `Finding[]` | `sbx doctor`: is everything this plugin needs in place? A finding is `{ level: "ok" \| "fix" \| "info", label, fix? }`; any `fix` makes the profile not ready, and its `fix` text says what to do. |
 | `commands` | | `PluginCommand[]` (a field, not a hook) | Subcommands added to the CLI. See [Plugin commands](#plugin-commands). |
 | `image` | `ProfileContext` | `ImageStep[]` | Layers for the workspace image. |
@@ -345,7 +346,7 @@ plugin's, and these from sbxctl itself:
 
 Plugins add their own. The ones most useful to others are `SBX_NETWORK` (`tailscale` or `tunnel`),
 `SBX_REPO_DIRS` (every repo directory, space-separated), and `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`
-(the editor pane of the first-boot layout, set by nvim).
+(the editor pane of the first-boot layout, set by rex from the registry's `editor`).
 `sbx plan NAME --json | jq .guest.env` lists them all for a profile.
 
 Who sees what:
@@ -363,7 +364,7 @@ Who sees what:
   unset TS_AUTHKEY
   ```
 
-Mint a one-shot value in `guest`, only when it is needed and never when `ctx.planning`.
+Mint a one-shot value in `guest`, only when it is needed and never when `ctx.planning`. When planning, return a placeholder under the same name instead, so `sbx plan` can name what a boot would mint.
 
 ### Turning off
 
@@ -383,8 +384,7 @@ and read in any later hook:
 | `network` | tailscale, tunnel | t3 (the environment's label, the pairing link), rex, tailscale-ssh. `{ kind, hostname(workspace), url(workspace, sandbox) }`. |
 | `models` | gateway | claude (`anthropicBaseUrl`), codex (`openaiBaseUrl`) |
 | `forwards` | gateway | tailscale: each `host:port` on the tailnet is made reachable inside the sandbox, at the same name |
-| `editor` | nvim | nothing yet (the first-boot layout reads `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`) |
-| `panes` | nothing yet | nothing yet (repo panes come from `ctx.settings.repoPanes`) |
+| `editor` | nvim | rex: the editor pane of the first-boot layout (given to its steps as `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`) |
 
 All `register` hooks have run before any other hook, so reading the registry in `sandbox`, `guest` or
 `ready` doesn't depend on the order of the plugin list. Reading it inside `register` does.
@@ -658,8 +658,8 @@ A hook that talks to the sandbox gets a fake one the same way:
 `{ id: "sb-1", exec: async (command) => ({ code: 0, stdout: "…", stderr: "" }), tunnelUrl: async () => "" }`.
 The imports from `sbxctl` here are types only, so the test runs without sbxctl installed. For the types
 themselves, link a checkout into your package (`bun link` in the sbxctl checkout, then `bun link sbxctl`
-in yours). sbxctl ships its TypeScript source, so your `tsconfig.json` needs two things for `tsc` to read
-it: `.ts` import paths allowed, and sbxctl's declarations for the scripts it imports as text.
+in yours). sbxctl ships its TypeScript source, so your `tsconfig.json` must allow `.ts` import paths for `tsc` to
+read it.
 
 ```json
 {
@@ -667,7 +667,7 @@ it: `.ts` import paths allowed, and sbxctl's declarations for the scripts it imp
     "module": "ESNext", "moduleResolution": "bundler", "allowImportingTsExtensions": true,
     "noEmit": true, "strict": true, "skipLibCheck": true, "types": ["bun"]
   },
-  "include": ["*.ts", "node_modules/sbxctl/src/assets.d.ts"]
+  "include": ["*.ts"]
 }
 ```
 

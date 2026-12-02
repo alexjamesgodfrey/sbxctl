@@ -2,16 +2,12 @@
  * The TUI's dependencies, for real: the local state, the configuration, and this same CLI run as
  * a subprocess for everything that acts on a workspace.
  */
+import { selfCommand } from "../core/self.ts"
 import { loadRoot, type Root } from "../core/config.ts"
 import { Store, type Workspace } from "../core/state.ts"
 import { INSPECT_SCRIPT, parseInspect } from "./inspect.ts"
 import type { LiveDetails, Profiles } from "./state.ts"
 
-/** How this CLI is started (as core/self.ts finds it): from source bun runs argv[1]; compiled, the binary is all. */
-export const selfCommand = (script: string | undefined = process.argv[1]): string[] => [
-  process.execPath,
-  ...(script !== undefined && /\.(ts|js|mjs)$/.test(script) ? [script] : []),
-]
 
 let store: Store | undefined
 
@@ -32,6 +28,9 @@ export const profilesOf = (root: Root): Profiles => ({
 
 export const loadProfiles = async (): Promise<Profiles> => profilesOf(await loadRoot())
 
+/** Plain text, and the CLI calling itself `sbx`, as the commands shown here do. */
+const CLI_ENV = { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1", SBXCTL_PROG: "sbx" }
+
 let current: ReturnType<typeof Bun.spawn> | undefined
 
 /** On quitting while an action runs. */
@@ -44,7 +43,7 @@ export const stopRunning = () => current?.kill("SIGINT")
  */
 export const stream = async (command: string[], onLine: (line: string) => void): Promise<number> => {
   const child = Bun.spawn(["/bin/sh", "-c", 'exec "$@" 2>&1', "sh", ...command], {
-    env: { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1" },
+    env: CLI_ENV,
     stdin: "ignore",
     stdout: "pipe",
     stderr: "ignore",
@@ -68,10 +67,16 @@ export const stream = async (command: string[], onLine: (line: string) => void):
 
 export const run = (command: string[], onLine: (line: string) => void) => stream([...selfCommand(), ...command], onLine)
 
+/** How long a workspace gets to answer a read before it is given up on. */
+const INSPECT_MS = 90_000
+
 export const inspect = async (name: string): Promise<LiveDetails> => {
-  const child = Bun.spawn([...selfCommand(), "run", name, "--", INSPECT_SCRIPT], { stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 90_000 })
+  const child = Bun.spawn([...selfCommand(), "run", name, "--", INSPECT_SCRIPT], { env: CLI_ENV, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: INSPECT_MS })
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+  if (child.signalCode) throw new Error(`${name} did not answer in time`)
   // The CLI's last line says why, after its own name.
   if (code !== 0) throw new Error(stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || `reading ${name} exited ${code}`)
   return parseInspect(stdout)
 }
+
+export { selfCommand }
