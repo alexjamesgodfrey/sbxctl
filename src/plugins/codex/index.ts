@@ -1,0 +1,64 @@
+/**
+ * Codex as an agent, authenticated one of two ways, neither of which puts a key in the sandbox:
+ * - "gateway": through the profile's model gateway, which holds the key
+ * - "api-key": straight to api.openai.com; the key is a provider secret added at the egress
+ */
+import type { Finding, WorkspacePlugin } from "../../core/plugin.ts"
+import boot from "./guest/boot.sh" with { type: "text" }
+import off from "./guest/off.sh" with { type: "text" }
+
+export interface CodexOptions {
+  /** Model for the first-boot pane and thread. */
+  readonly model?: string
+  readonly auth?: "gateway" | "api-key"
+  /** For "api-key": the provider secret holding OPENAI_API_KEY (`sbx secret openai`). */
+  readonly secret?: string
+  /** For "gateway": an OpenAI-compatible endpoint. Default: the profile's model gateway. */
+  readonly baseUrl?: string
+}
+
+export const codex = (options: CodexOptions = {}): WorkspacePlugin => {
+  const model = options.model ?? "gpt-6.2-sol"
+  const auth = options.auth ?? "gateway"
+  const secret = options.secret ?? "sbx-openai"
+  return {
+    id: "codex",
+    kind: "agent",
+    ...(auth === "api-key" ? { requires: ["egress.headerInjection", "secrets"] as const } : {}),
+    register: (ctx) => {
+      ctx.registry.agents.push({ id: "codex", name: "Codex", command: `codex -m ${model}`, t3Provider: "codex", model })
+    },
+    doctor: async (ctx): Promise<Finding[]> => {
+      if (auth !== "api-key") return []
+      return (await ctx.provider.hasSecret(secret))
+        ? [{ level: "ok", label: "OpenAI API key (Codex)" }]
+        : [{ level: "fix", label: "OpenAI API key (Codex)", fix: `sbx secret openai -p ${ctx.profile.name}   (key on stdin)` }]
+    },
+    commands: [
+      {
+        name: "secret openai",
+        summary: "store the OpenAI API key for Codex (key on stdin); it is added at the egress, never inside a sandbox",
+        run: async (ctx) => {
+          const key = (await Bun.stdin.text()).trim()
+          if (!key) throw new Error("no key on stdin")
+          const check = await fetch("https://api.openai.com/v1/models", { headers: { Authorization: `Bearer ${key}` } })
+          if (!check.ok) throw new Error(`OpenAI rejected the key (HTTP ${check.status}); nothing stored`)
+          await ctx.provider.putSecret(secret, { OPENAI_API_KEY: key })
+          ctx.say(`stored the OpenAI API key as ${ctx.provider.description} secret ${secret}`)
+        },
+      },
+    ],
+    image: () => [{ id: "codex", order: 42, commands: ["RUN npm i -g @openai/codex"] }],
+    sandbox: () =>
+      auth === "api-key"
+        ? { env: { OPENAI_API_KEY: "sbx-placeholder" }, egress: [{ domain: "api.openai.com", headers: { Authorization: "Bearer $OPENAI_API_KEY" }, secret }] }
+        : {},
+    guest: (ctx) => ({
+      env: { SBX_CODEX_AUTH: auth, SBX_OPENAI_BASE_URL: auth === "gateway" ? (options.baseUrl ?? ctx.registry.models?.openaiBaseUrl ?? "") : "" },
+      steps: [
+        { kind: "boot", order: 66, name: "codex", script: boot },
+        { kind: "off", name: "codex", script: off },
+      ],
+    }),
+  }
+}

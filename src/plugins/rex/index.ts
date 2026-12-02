@@ -1,0 +1,124 @@
+/**
+ * Rex: a terminal server in every workspace, published on its tailnet name, and listed as a host
+ * in Rex.app on this Mac. A new workspace opens with a session laid out for it (the agents and
+ * the editor), and the panes configured for its repos are started on every boot.
+ */
+import { expandHome, run, sleep } from "../../core/host.ts"
+import type { GuestFile, PaneInfo, SandboxHandle, WorkspaceContext, WorkspacePlugin } from "../../core/plugin.ts"
+import { appHosts, rexCli, type AppHosts } from "./apphosts.ts"
+import boot from "./guest/boot.sh" with { type: "text" }
+import panesSh from "./guest/panes.sh" with { type: "text" }
+import postPanes from "./guest/post-panes.sh" with { type: "text" }
+import postWelcome from "./guest/post-welcome.sh" with { type: "text" }
+import stopPanes from "./guest/stop-panes.sh" with { type: "text" }
+import stop from "./guest/stop.sh" with { type: "text" }
+
+export interface RexOptions {
+  /** The rex CLI on this host. */
+  readonly cli?: string
+  /** The port Rex is published on, on the workspace's tailnet name. */
+  readonly port?: number
+  readonly icon?: string
+  /** Release channel of the Rex server installed in the image. */
+  readonly channel?: string
+  /** Rex.app only rereads its host list at launch: quit and relaunch it when the list changes. */
+  readonly appRelaunch?: boolean
+}
+
+/** Stand-ins for what the plugin does on this host (tests). */
+export interface RexHost {
+  /** Rex.app's host list. Default: the real app, with the options' cli, icon and appRelaunch. */
+  readonly hosts?: AppHosts
+  /** Wait until `url` answers over HTTPS. */
+  readonly warmTls?: (url: string, say: (message: string) => void) => Promise<void>
+}
+
+const DEFAULT_CLI = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+
+/**
+ * Tailscale Serve fetches a new node's certificate on the first HTTPS request, and handshakes fail
+ * until it arrives. Wait here so the first real client (Rex.app) doesn't hit that.
+ */
+const warmTls = async (url: string, say: (message: string) => void, timeoutSeconds = 90) => {
+  const deadline = Date.now() + timeoutSeconds * 1000
+  while (Date.now() < deadline) {
+    // Only a real HTTPS response counts: a new node can hang (not just fail) mid-issuance.
+    if ((await run("curl", ["-s", "-o", "/dev/null", "--max-time", "10", url])).code === 0) return
+    await sleep(3000)
+  }
+  say(`warning: ${url} still has no valid certificate; the first connection may fail`)
+}
+
+/** The panes configured for the workspace's repos, each a shell in its repo. */
+const panes = (ctx: WorkspaceContext): PaneInfo[] =>
+  ctx.workspace.repos.flatMap((repo) =>
+    Object.hasOwn(ctx.settings.repoPanes, repo) ? ctx.settings.repoPanes[repo]!.map((p) => ({ label: p.label, command: p.command, cwd: `/work/${repo}` })) : [],
+  )
+
+export const rex = (options: RexOptions = {}, host: RexHost = {}): WorkspacePlugin => {
+  const port = options.port ?? 8443
+  const channel = options.channel ?? "preview"
+  let made: AppHosts | undefined
+  // Made on first use: the CLI is looked for when it is needed, not when the profile is loaded.
+  const hosts = () =>
+    (made ??= host.hosts ?? appHosts({ cli: rexCli(expandHome(options.cli ?? DEFAULT_CLI)), icon: options.icon ?? "globe", relaunch: options.appRelaunch ?? true }))
+  const warm = host.warmTls ?? warmTls
+  /** Labels of the workspaces removed by this command, taken out of Rex.app together in `finish`. */
+  const removed: string[] = []
+
+  /** Rex needs the tailnet: its server is published with Tailscale Serve. */
+  const tailnet = (ctx: WorkspaceContext) => (ctx.registry.network?.kind === "tailscale" ? ctx.registry.network : undefined)
+  /** Same as the workspace's tailnet device name, e.g. work-api. */
+  const label = (ctx: WorkspaceContext) => tailnet(ctx)?.hostname(ctx.workspace.name)
+  const endpoint = async (ctx: WorkspaceContext, sandbox: SandboxHandle) => {
+    const network = tailnet(ctx)
+    return network ? `${await network.url(ctx.workspace.name, sandbox)}:${port}` : undefined
+  }
+
+  return {
+    id: "rex",
+    kind: "client",
+    // The binary only; boot.sh runs it and publishes it on the tailnet.
+    image: () => [{ id: "rex", order: 52, commands: [`RUN curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh -s -- --tarball --channel ${channel}`] }],
+    guest: (ctx) => {
+      const list = panes(ctx)
+      const files: GuestFile[] = list.length
+        ? [
+            { path: "/run/sbx/panes.json", content: JSON.stringify(list) },
+            { path: "/run/sbx/panes.sh", content: panesSh, mode: "700" },
+          ]
+        : []
+      return {
+        env: { SBX_REX: "1", SBX_REX_PORT: String(port) },
+        files,
+        steps: [
+          { kind: "boot", order: 70, name: "rex", script: boot },
+          { kind: "stop", order: 30, name: "rex", script: stop },
+          { kind: "stop", order: 20, name: "rex-panes", script: stopPanes },
+          { kind: "post", order: 20, name: "rex-welcome", script: postWelcome },
+          { kind: "post", order: 30, name: "rex-panes", script: postPanes },
+        ],
+      }
+    },
+    // On every boot, not only when pairing: a woken workspace may have a new address, and the
+    // app may have lost the host.
+    ready: async (ctx, sandbox) => {
+      const url = await endpoint(ctx, sandbox)
+      if (!url) return
+      await warm(url, ctx.say)
+      await hosts().ensure(label(ctx)!, url, ctx.say)
+    },
+    info: async (ctx, sandbox) => {
+      const url = await endpoint(ctx, sandbox)
+      return url ? [`Rex host ${label(ctx)}: ${url}`] : []
+    },
+    removed: (ctx) => {
+      const name = label(ctx)
+      if (name && !removed.includes(name)) removed.push(name)
+    },
+    // One quit and relaunch of Rex.app for all the workspaces a command removed.
+    finish: async (ctx) => {
+      if (removed.length) await hosts().remove(removed.splice(0), ctx.say)
+    },
+  }
+}

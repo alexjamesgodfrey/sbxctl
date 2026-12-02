@@ -1,0 +1,43 @@
+/**
+ * Claude Code as an agent. It talks to a model gateway that holds the real key; the sandbox only
+ * has a placeholder token. Without a gateway it is installed but has no credentials.
+ */
+import type { WorkspacePlugin } from "../../core/plugin.ts"
+import boot from "./guest/boot.sh" with { type: "text" }
+import off from "./guest/off.sh" with { type: "text" }
+
+export interface ClaudeOptions {
+  /** Model for the first-boot pane and thread. */
+  readonly model?: string
+  /** Anthropic-compatible endpoint. Default: the profile's model gateway. */
+  readonly baseUrl?: string
+}
+
+export const claude = (options: ClaudeOptions = {}): WorkspacePlugin => {
+  const model = options.model ?? "claude-opus-5-5"
+  return {
+    id: "claude",
+    kind: "agent",
+    register: (ctx) => {
+      ctx.registry.agents.push({ id: "claude", name: "Claude", command: `claude --model ${model}`, t3Provider: "claudeAgent", model })
+    },
+    image: () => [{ id: "claude", order: 44, commands: ["RUN npm i -g @anthropic-ai/claude-code"] }],
+    sandbox: (ctx) => {
+      const baseUrl = options.baseUrl ?? ctx.registry.models?.anthropicBaseUrl
+      return {
+        env: {
+          // Claude Code refuses its skip-permissions mode (T3's full-access mode) as root unless
+          // told it runs in a sandbox, which it does.
+          IS_SANDBOX: "1",
+          ...(baseUrl ? { ANTHROPIC_BASE_URL: baseUrl, ANTHROPIC_AUTH_TOKEN: "sbx-placeholder" } : {}),
+        },
+      }
+    },
+    guest: () => ({
+      steps: [
+        { kind: "boot", order: 65, name: "claude", script: boot },
+        { kind: "off", name: "claude", script: off },
+      ],
+    }),
+  }
+}

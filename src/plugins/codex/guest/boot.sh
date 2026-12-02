@@ -1,5 +1,5 @@
-# Codex: on PATH, configured for its model provider with a placeholder credential (the real one is
-# added outside the sandbox), and trusting every repo under /work.
+# Codex: on PATH, configured for its model provider (the model proxy on the tailnet, or OpenAI with
+# the key added outside the sandbox), and trusting every repo under /work.
 [ -L /opt/sbx/disabled/codex ] && mv /opt/sbx/disabled/codex /usr/bin/codex
 if ! command -v codex >/dev/null 2>&1; then
   state "installing codex"
@@ -23,7 +23,7 @@ elif [ -n "${SBX_OPENAI_BASE_URL:-}" ]; then
   cat > /root/.codex/config.toml <<CODEX
 model_provider = "sbx"
 [model_providers.sbx]
-name = "sbx gateway"
+name = "model proxy (tailnet)"
 base_url = "${SBX_OPENAI_BASE_URL}"
 wire_api = "responses"
 requires_openai_auth = false

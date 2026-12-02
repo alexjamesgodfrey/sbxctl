@@ -1,0 +1,78 @@
+/**
+ * The sandbox provider: the one service in a profile that owns compute. Modal is the built-in
+ * one; anything that can create a container, run commands in it and snapshot its filesystem can
+ * be another (see providers/docker for a local one).
+ */
+import { Context, Data, type Effect, type Layer } from "effect"
+import type { Capability, ExecResult, ImageSpec, SandboxSpec } from "./plugin.ts"
+
+/** A failure with a message meant for the person running the command. */
+export class SbxError extends Data.TaggedError("SbxError")<{ readonly message: string; readonly cause?: unknown }> {}
+
+/** The sandbox's name is still held by one that is shutting down. Worth retrying shortly. */
+export class NameInUse extends Data.TaggedError("NameInUse")<{ readonly name: string }> {}
+
+export interface CreateRequest {
+  /** Unique among the profile's running sandboxes. */
+  readonly name: string
+  /** A fresh image to build (cached by the provider), or a snapshot to restore. */
+  readonly image: { readonly spec: ImageSpec } | { readonly snapshot: string }
+  readonly command: ReadonlyArray<string>
+  readonly spec: SandboxSpec
+  readonly cpu: number
+  readonly memoryMiB: number
+  readonly timeoutSeconds: number
+  readonly region?: string
+}
+
+export interface ProviderSandbox {
+  readonly id: string
+  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Effect.Effect<ExecResult, SbxError>
+  readonly alive: Effect.Effect<boolean, SbxError>
+  /** Snapshot the filesystem, with no expiry. Returns the snapshot's id. */
+  readonly snapshot: Effect.Effect<string, SbxError>
+  readonly terminate: Effect.Effect<void, SbxError>
+  /** Public URL of a published port (capability `tunnels`). */
+  readonly tunnelUrl: (port: number) => Effect.Effect<string, SbxError>
+}
+
+export interface SandboxProviderShape {
+  readonly name: string
+  /** For people: where sandboxes run, e.g. "Modal acme/dev". */
+  readonly description: string
+  /** The provider-side grouping sandboxes are created in (a Modal app). */
+  readonly app: string
+  readonly capabilities: ReadonlySet<Capability>
+  /** Do the credentials work? */
+  readonly check: Effect.Effect<void, SbxError>
+  readonly create: (request: CreateRequest, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<ProviderSandbox, SbxError | NameInUse>
+  /** A running sandbox by id, or null when it no longer runs. */
+  readonly find: (id: string) => Effect.Effect<ProviderSandbox | null, SbxError>
+  readonly deleteSnapshot: (id: string) => Effect.Effect<void, SbxError>
+  /** Named secrets (capability `secrets`). */
+  readonly hasSecret: (name: string) => Effect.Effect<boolean, SbxError>
+  readonly putSecret: (name: string, values: Readonly<Record<string, string>>) => Effect.Effect<void, SbxError>
+  /** Read a named secret back, by running a throwaway sandbox that has it. */
+  readonly readSecret: (name: string) => Effect.Effect<Readonly<Record<string, string>>, SbxError>
+  /**
+   * The identity a sidecar presents to third parties (capability `sidecars.identity`): the OIDC
+   * issuer and the subject patterns that match this profile's sidecar named `sidecar`.
+   */
+  readonly identity: (sidecar: string) => Effect.Effect<{ readonly issuer: string; readonly audience: string; readonly subjects: ReadonlyArray<string>; readonly account: string }, SbxError>
+}
+
+export class SandboxProvider extends Context.Service<SandboxProvider, SandboxProviderShape>()("sbxctl/SandboxProvider") {}
+
+/** What a provider factory such as `modal({...})` returns: a named recipe for the service. */
+export interface ProviderDefinition {
+  readonly kind: "provider"
+  readonly name: string
+  /** For people, without connecting: e.g. "Modal acme/dev". */
+  readonly description: string
+  readonly layer: Layer.Layer<SandboxProvider, SbxError>
+}
+
+export const fail = (message: string, cause?: unknown) => new SbxError({ message, cause })
+
+/** The sandbox name for a workspace. Providers and identity policies rely on the `ws-` prefix. */
+export const sandboxName = (workspace: string) => `ws-${workspace}`

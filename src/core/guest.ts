@@ -1,0 +1,69 @@
+/**
+ * The guest bundle: everything uploaded to /run/sbx for one boot. It is the runner, the stop
+ * script, the boot environment, and the files and steps the plugins contribute.
+ */
+import type { GuestContribution } from "./plugin.ts"
+import { sq } from "./host.ts"
+import runner from "./guest/runner.sh" with { type: "text" }
+import stop from "./guest/stop.sh" with { type: "text" }
+
+export interface GuestBundle {
+  /** path -> content and mode */
+  readonly files: ReadonlyMap<string, { readonly content: string; readonly mode: string }>
+  /** The settings steps see (without the one-shot secrets). */
+  readonly env: Readonly<Record<string, string>>
+  readonly secretNames: ReadonlyArray<string>
+}
+
+const stepPath = (step: { kind: string; order?: number; name: string }) =>
+  step.kind === "off" ? `/run/sbx/off.d/${step.name}.sh` : `/run/sbx/${step.kind}.d/${String(step.order ?? 50).padStart(2, "0")}-${step.name}.sh`
+
+export const assemble = (coreEnv: Readonly<Record<string, string>>, contributions: ReadonlyArray<{ plugin: string; guest: GuestContribution }>): GuestBundle => {
+  const files = new Map<string, { content: string; mode: string }>()
+  const env: Record<string, string> = { ...coreEnv }
+  const secrets: Record<string, string> = {}
+  const put = (plugin: string, path: string, content: string, mode: string) => {
+    if (files.has(path)) throw new Error(`${plugin}: ${path} is already provided by another plugin`)
+    files.set(path, { content, mode })
+  }
+  put("core", "/run/sbx/boot.sh", runner, "700")
+  put("core", "/run/sbx/stop.sh", stop, "700")
+  for (const { plugin, guest } of contributions) {
+    Object.assign(env, guest.env)
+    for (const [name, value] of Object.entries(guest.secretEnv ?? {})) {
+      if (name.startsWith("SBX_")) throw new Error(`${plugin}: one-shot value ${name} must not be named SBX_* (those are kept in the snapshot)`)
+      secrets[name] = value
+    }
+    for (const file of guest.files ?? []) put(plugin, file.path, file.content, file.mode ?? "600")
+    for (const step of guest.steps ?? []) put(plugin, stepPath(step), step.script, "700")
+  }
+  put("core", "/run/sbx/env", Object.entries({ ...env, ...secrets }).map(([k, v]) => `${k}=${sq(v)}\n`).join(""), "600")
+  return { files, env, secretNames: Object.keys(secrets) }
+}
+
+/**
+ * A shell script that writes `files` in one round trip. With `boot`, /run/sbx is cleared first
+ * and the flag the sandbox's main process waits for is created last.
+ */
+export const uploadScript = (files: ReadonlyMap<string, { content: string; mode: string }>, boot?: { flag: string }) => {
+  const lines = ["set -e", "umask 077"]
+  if (boot) lines.push("rm -rf /run/sbx/* 2>/dev/null || true", "mkdir -p /run/sbx")
+  for (const [path, { content, mode }] of files) {
+    lines.push(
+      `mkdir -p ${sq(path.slice(0, path.lastIndexOf("/")) || "/")}`,
+      `base64 -d > ${sq(path)} <<'SBX_B64'`,
+      Buffer.from(content).toString("base64"),
+      "SBX_B64",
+      `chmod ${mode} ${sq(path)}`,
+    )
+  }
+  if (boot) lines.push(`touch ${sq(boot.flag)}`)
+  return lines.join("\n") + "\n"
+}
+
+/** The sandbox's main command: wait for the broker to upload the bundle, then run it.
+ * The per-boot flag keeps a leftover from an earlier boot from starting things early. */
+export const waitThenBoot = (bootId: string) => [
+  "bash", "-c",
+  `mkdir -p /run/sbx; while [ ! -e /run/sbx/go-${bootId} ]; do sleep 0.2; done; exec bash /run/sbx/boot.sh`,
+]

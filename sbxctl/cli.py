@@ -14,7 +14,6 @@ token and tailnet tag). Commands on an existing workspace use that workspace's p
   sbx init -p PROFILE                                  edge CA for the profile's Modal workspace
   sbx secret github -p PROFILE                         GitHub token (stdin) → Modal Secret
   sbx aws-setup -p PROFILE --aws-profile NAME          OIDC provider + role for the profile
-  sbx gateway                                          model gateway (where the cliproxy runs)
 """
 
 from __future__ import annotations
@@ -98,7 +97,7 @@ def cmd_profile(root: dict, args: argparse.Namespace) -> None:
         print("\n* default profile")
         return
     cfg = config.resolve(root, args.name)
-    shown = {k: v for k, v in cfg.items() if not k.startswith("_") and k != "gateway"}
+    shown = {k: v for k, v in cfg.items() if not k.startswith("_")}
     print(json.dumps(shown, indent=2))
 
 
@@ -168,12 +167,15 @@ def cmd_doctor(cfg: dict) -> None:
                   f"{xt['oauth_file']}: OAuth client in {xt['tailnet']} with Auth Keys + Devices Core write for {xt['tag']} ({e})")
     url = cfg["models"]["anthropic_base_url"]
     if url:
-        r = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "8", f"{url}/v1/models"],
+        # The same token the agents send, so this also checks the proxy accepts it.
+        r = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "8",
+                            "-H", "Authorization: Bearer sbx-placeholder", f"{url}/v1/models"],
                            capture_output=True, text=True, check=False)
-        check(f"model gateway {url}", r.stdout == "200", "is `sbx gateway` running next to the cliproxy?")
+        check(f"model proxy {url}", r.stdout == "200",
+              f"got HTTP {r.stdout or 'nothing'}: is it published with `tailscale serve`, and does it accept the key sbx-placeholder?")
     else:
-        print("  --   no model gateway (agents need their own login)")
-    print(f"\n{'ready' if ok else 'not ready'}. Remember the tailnet policy: {cfg['tailscale']['tag']} needs a tagOwner and a grant to the gateway port.")
+        print("  --   no model proxy (agents need their own login)")
+    print(f"\n{'ready' if ok else 'not ready'}. Remember the tailnet policy: {cfg['tailscale']['tag']} needs a tagOwner and a grant to the model proxy's port.")
 
 
 # ---------------------------------------------------------------- commands with Modal
@@ -356,16 +358,9 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--policy-arn", action="append", default=[], help="managed policy to attach (repeatable; default AdministratorAccess)")
     s.add_argument("--role-name", default="", help="default: sbx-<modal profile>-<modal environment>")
 
-    sub.add_parser("gateway", help="run the model gateway (next to the cliproxy)")
-
     args = p.parse_args(argv)
     root = config.load()
 
-    if args.command == "gateway":
-        from . import gateway  # noqa: PLC0415
-
-        g = config._merge(config.DEFAULTS, root["defaults"])["gateway"]
-        return gateway.serve(g["upstream"], Path(g["key_file"]).expanduser(), int(g["port"]))
     if args.command == "ls":
         return cmd_ls(root)
     if args.command == "profile":

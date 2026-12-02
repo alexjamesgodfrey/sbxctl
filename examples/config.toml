@@ -7,10 +7,10 @@ default_profile = "work"
 tailnet = "example.ts.net"                      # your tailnet's MagicDNS suffix
 
 [defaults.models]
-# Sandboxes reach your model proxy through `sbx gateway` on the gateway host; its key never enters them.
-anthropic_base_url = "https://gateway-host.example.ts.net:8318"
-openai_base_url = "https://gateway-host.example.ts.net:8318/v1"
-tailnet_forwards = ["gateway-host.example.ts.net:8318"]
+# Your model proxy, published on the tailnet with `tailscale serve`; it must accept the key sbx-placeholder.
+anthropic_base_url = "https://model-host.example.ts.net:8318"
+openai_base_url = "https://model-host.example.ts.net:8318/v1"
+tailnet_forwards = ["model-host.example.ts.net:8318"]
 
 # ---- work
 [profiles.work.modal]
@@ -36,7 +36,7 @@ enabled = true                                  # block printed by `sbx aws-setu
 role_arn = "arn:aws:iam::123456789012:role/sbx-acme-dev"
 region = "us-west-2"
 
-# Optional: Codex with an API key (added at the egress) instead of the gateway, and no Claude.
+# Optional: Codex with an API key (added at the egress) instead of the model proxy, and no Claude.
 # [profiles.work.models]
 # codex_auth = "api-key"                        # after `sbx secret openai -p work`
 # [profiles.work.agents]

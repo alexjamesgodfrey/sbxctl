@@ -1,5 +1,5 @@
-# Claude Code: on PATH, pointed at the model gateway with a placeholder token (the real one is
-# added outside the sandbox), and past its first-run prompts for every repo under /work.
+# Claude Code: on PATH, pointed at the model proxy on the tailnet with the token it accepts from
+# sandboxes, and past its first-run prompts for every repo under /work.
 [ -L /opt/sbx/disabled/claude ] && mv /opt/sbx/disabled/claude /usr/bin/claude
 if ! command -v claude >/dev/null 2>&1; then
   state "installing claude"

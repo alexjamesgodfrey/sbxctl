@@ -7,7 +7,7 @@ v="${SBX_NVIM_VERSION:?}"
 if [ "$(nvim --version 2>/dev/null | head -1)" != "NVIM v$v" ]; then
   echo "[sbx] installing neovim $v"
   rm -rf /opt/nvim && mkdir -p /opt/nvim
-  curl -fsSL "https://github.com/neovim/neovim/releases/download/v$v/nvim-linux-x86_64.tar.gz" \
+  curl -fsSL "https://github.com/neovim/neovim/releases/download/v$v/nvim-linux-$(uname -m | sed s/aarch64/arm64/).tar.gz" \
     | tar -xz -C /opt/nvim --strip-components=1 || { echo "[sbx] warning: neovim install failed"; exit 0; }
 fi
 for n in nvim vim vi; do ln -sf /opt/nvim/bin/nvim "/usr/local/bin/$n"; done

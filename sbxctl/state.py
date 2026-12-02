@@ -68,7 +68,8 @@ class Store:
         d["snapshot_history"] = json.loads(d["snapshot_history"] or "[]")
         d["ts_registered"] = bool(d["ts_registered"])
         d["ts2_registered"] = bool(d.get("ts2_registered"))
-        return Workspace(**d)
+        # The TypeScript version adds columns of its own (plugin_state); ignore what we don't know.
+        return Workspace(**{k: v for k, v in d.items() if k in Workspace.__dataclass_fields__})
 
     def get(self, name: str) -> Workspace | None:
         r = self.db.execute("select * from workspaces where name=?", (name,)).fetchone()

@@ -1,0 +1,90 @@
+/**
+ * Tailscale as the network: the sandbox joins your tailnet as a tagged device, and clients reach
+ * it at https://<prefix><workspace>.<tailnet>. The tailnet policy decides what the tag may reach,
+ * which is what isolates profiles from each other and from your machines.
+ */
+import type { Finding, WorkspacePlugin } from "../../core/plugin.ts"
+import { checkCanMint, credentials, deleteDevice, mintAuthKey, type TailnetAccess } from "./api.ts"
+import boot from "./guest/boot.sh" with { type: "text" }
+import stop from "./guest/stop.sh" with { type: "text" }
+
+export interface TailscaleOptions {
+  /** Your tailnet's MagicDNS suffix, e.g. "example.ts.net". */
+  readonly tailnet: string
+  /** The tag sandboxes join with. Default: tag:<profile>-sandbox. */
+  readonly tag?: string
+  /** Device names are <prefix><workspace>. Default: "<profile>-". */
+  readonly hostnamePrefix?: string
+  readonly oauthFile?: string
+}
+
+export const tailscale = (options: TailscaleOptions): WorkspacePlugin => {
+  let access: TailnetAccess = { tag: options.tag ?? "", oauthFile: options.oauthFile ?? "~/.config/sbx/tailscale-oauth.json" }
+  let prefix = options.hostnamePrefix
+  const hostname = (workspace: string) => `${prefix}${workspace}`
+  return {
+    id: "tailscale",
+    kind: "network",
+    register: (ctx) => {
+      access = { ...access, tag: options.tag || `tag:${ctx.profile.name}-sandbox` }
+      prefix = options.hostnamePrefix ?? `${ctx.profile.name}-`
+      ctx.registry.network = {
+        kind: "tailscale",
+        hostname,
+        url: async (workspace, sandbox) => {
+          const name = (await sandbox.exec("cat /var/lib/sbx/ts-dns-name 2>/dev/null")).stdout.trim()
+          return `https://${name || `${hostname(workspace)}.${options.tailnet}`}`
+        },
+      }
+    },
+    doctor: async (): Promise<Finding[]> => {
+      const label = `Tailscale OAuth client can add ${access.tag} devices`
+      try {
+        await checkCanMint(access)
+        return [{ level: "ok", label }]
+      } catch (e) {
+        return [{ level: "fix", label, fix: `${access.oauthFile}: OAuth client with Auth Keys + Devices Core write for ${access.tag} (${(e as Error).message})` }]
+      }
+    },
+    image: () => [{ id: "tailscale", order: 30, commands: ["RUN curl -fsSL https://tailscale.com/install.sh | sh && rm -rf /var/lib/apt/lists/*"] }],
+    guest: async (ctx) => {
+      // A device registers once; after that its identity lives in the snapshot. With no snapshot
+      // (a first boot, or one that crashed before its first sleep) there is no identity to reuse.
+      const state = ctx.state.get()
+      const registered = state.registered === true && !ctx.workspace.firstBoot
+      if (!registered) credentials(access) // fail before anything is created
+      if (!registered && !ctx.planning && typeof state.nodeId === "string") {
+        await deleteDevice(access, state.nodeId).catch(() => {}) // the device of the sandbox that was lost
+        ctx.state.set({ registered: false, nodeId: null })
+      }
+      const key = registered || ctx.planning ? undefined : await mintAuthKey(access, ctx.workspace.name)
+      return {
+        env: {
+          SBX_NETWORK: "tailscale",
+          SBX_TS_HOSTNAME: hostname(ctx.workspace.name),
+          SBX_TS_TAG: access.tag,
+          SBX_TAILNET_FORWARDS: ctx.registry.forwards.join(" "),
+        },
+        ...(key ? { secretEnv: { TS_AUTHKEY: key } } : {}),
+        steps: [
+          { kind: "boot", order: 20, name: "tailscale", script: boot },
+          { kind: "stop", order: 50, name: "tailscale", script: stop },
+        ],
+      }
+    },
+    afterBoot: async (ctx, sandbox) => {
+      const node = (await sandbox.exec("cat /var/lib/sbx/ts-node-id 2>/dev/null", { timeoutSeconds: 30 })).stdout.trim()
+      if (node) ctx.state.set({ registered: true, nodeId: node })
+    },
+    info: async (ctx, sandbox) => [await ctx.registry.network!.url(ctx.workspace.name, sandbox)],
+    removed: async (ctx) => {
+      const node = ctx.state.get().nodeId
+      if (typeof node !== "string") return
+      try {
+        await deleteDevice(access, node)
+      } catch (e) {
+        throw new Error(`remove ${hostname(ctx.workspace.name)} from the tailnet by hand (${(e as Error).message})`)
+      }
+    },
+  }
+}

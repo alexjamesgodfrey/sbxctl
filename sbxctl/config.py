@@ -3,7 +3,7 @@
 A profile is one work context (e.g. "work", "personal"). Everything that touches credentials or the
 network is per profile: the Modal workspace and environment (and so the Modal Secrets and the edge
 CA in it), the AWS role, the GitHub token, the tailnet tag and hostnames. Everything else (model
-gateway, sizing, editor, Rex, git author) has a shared default that a profile may override.
+proxy, sizing, editor, Rex, git author) has a shared default that a profile may override.
 
 ~/.config/sbx/config.toml:
 
@@ -13,7 +13,7 @@ gateway, sizing, editor, Rex, git author) has a shared default that a profile ma
     tailnet = "example.ts.net"
 
     [defaults.models]
-    anthropic_base_url = "https://gateway-host.example.ts.net:8318"
+    anthropic_base_url = "https://model-host.example.ts.net:8318"
 
     [profiles.work.modal]
     profile = "acme"                  # a profile in ~/.modal.toml
@@ -94,22 +94,18 @@ DEFAULTS: dict = {
         "oauth_file": "",
         "ssh": [],
     },
-    # Model access over the tailnet, through `sbx gateway` next to the cliproxy. Each forward
+    # Model access over the tailnet: the model proxy (e.g. CLIProxyAPI), published on its host with
+    # `tailscale serve`. Agents send the token "sbx-placeholder", so the proxy must accept it; the
+    # tailnet policy (only the sandbox tags reach that port) is the access control. Each forward
     # "host:port" is reachable inside the sandbox at the same name, so TLS verifies normally.
     "models": {
         "anthropic_base_url": "",
         "openai_base_url": "",
         "tailnet_forwards": [],
-        # How Codex authenticates: "gateway" (the cliproxy via openai_base_url) or "api-key" (straight
+        # How Codex authenticates: "gateway" (the model proxy via openai_base_url) or "api-key" (straight
         # to api.openai.com; the key is a Modal Secret added at the egress, never inside the sandbox).
         "codex_auth": "gateway",
         "openai_secret": "sbx-openai",
-    },
-    # Only used where `sbx gateway` runs (next to the cliproxy).
-    "gateway": {
-        "upstream": "http://127.0.0.1:8317",
-        "port": 8318,
-        "key_file": "~/.config/sbx/model-key",
     },
     # Neovim in every workspace, `vim`/`vi` pointing at it, config copied from this host each boot.
     "editor": {

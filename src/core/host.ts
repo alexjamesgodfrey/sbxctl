@@ -1,0 +1,54 @@
+/** Small tools for the broker host: paths, running local commands, shell quoting. */
+import { spawn } from "node:child_process"
+import { homedir } from "node:os"
+import { join, resolve } from "node:path"
+
+export const expandHome = (path: string) => (path === "~" ? homedir() : path.startsWith("~/") ? join(homedir(), path.slice(2)) : resolve(path))
+
+export const CONFIG_DIR = expandHome(process.env.SBX_CONFIG_DIR ?? "~/.config/sbx")
+export const STATE_DIR = expandHome(process.env.SBX_STATE_DIR ?? "~/.local/state/sbx")
+
+/** Quote one argument for a POSIX shell. */
+export const sq = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`
+
+export interface RunResult {
+  readonly code: number
+  readonly stdout: string
+  readonly stderr: string
+}
+
+/** Run a local command. Never throws on a non-zero exit; `code` is -1 if it couldn't start. */
+export const run = (command: string, args: ReadonlyArray<string> = [], options: { input?: string; timeoutMs?: number; env?: Record<string, string> } = {}) =>
+  new Promise<RunResult>((done) => {
+    let stdout = ""
+    let stderr = ""
+    const child = spawn(command, [...args], { env: { ...process.env, ...options.env }, stdio: ["pipe", "pipe", "pipe"] })
+    const timer = options.timeoutMs ? setTimeout(() => child.kill("SIGKILL"), options.timeoutMs) : undefined
+    child.stdout.on("data", (d) => (stdout += d))
+    child.stderr.on("data", (d) => (stderr += d))
+    child.on("error", (e) => {
+      clearTimeout(timer)
+      done({ code: -1, stdout, stderr: stderr + String(e) })
+    })
+    child.on("close", (code) => {
+      clearTimeout(timer)
+      done({ code: code ?? -1, stdout, stderr })
+    })
+    child.stdin.on("error", () => {})
+    child.stdin.end(options.input ?? "")
+  })
+
+/** Progress lines go to stderr, like `sbx: waking api`; results go to stdout. */
+export const say = (message: string) => process.stderr.write(`sbx: ${message}\n`)
+
+export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+
+/** "owner/name" becomes a GitHub URL; full URLs pass through. */
+export const repoUrl = (spec: string) => (spec.includes("://") || spec.startsWith("git@") ? spec : `https://github.com/${spec.replace(/^\/+|\/+$/g, "")}`)
+
+/** A repo's directory name under /work: the last part of its URL, without `.git`. */
+export const repoDirname = (repo: string | null | undefined) => {
+  if (!repo) return "work"
+  const base = repo.replace(/\/+$/, "").split("/").pop()!.split(":").pop()!
+  return base.endsWith(".git") ? base.slice(0, -4) : base
+}

@@ -33,8 +33,8 @@ terminal (or `sbx run t1 -- bash -lc '…'`):
 | `aws sts get-caller-identity` | `…assumed-role/sbx-<modal profile>-<env>/sbx-t1` (if AWS is enabled) |
 | `claude -p "say ok" </dev/null` | `ok` (if Claude is enabled) |
 | `codex exec --skip-git-repo-check "say ok" </dev/null` | `ok` (if Codex is enabled) |
-| `timeout 6 tailscale nc <gateway-host> 8318 </dev/null && echo reachable` | `reachable` (the model gateway) |
-| `timeout 6 tailscale nc <gateway-host> 22 </dev/null \|\| echo blocked` | `blocked` |
+| `timeout 6 tailscale nc <model-host> 8318 </dev/null && echo reachable` | `reachable` (the model proxy) |
+| `timeout 6 tailscale nc <model-host> 22 </dev/null \|\| echo blocked` | `blocked` |
 | `timeout 6 tailscale nc <broker-host> 22 </dev/null \|\| echo blocked` | `blocked` (none of your machines) |
 
 With two profiles, also check that a sandbox of one can't reach a sandbox of the other the same way.
@@ -79,6 +79,5 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
 | What sleep stopped, and how long each step took | `sbx run NAME -- tail /var/log/sbx-stop.log` |
 | Rex server log in a workspace | `sbx run NAME -- tail -50 /var/log/rex.log` |
 | Reaper | `~/.local/state/sbx/reap.log` (broker host) |
-| Model gateway | `~/.local/state/sbx/gateway.log` (gateway host) |
 | AWS edge | Modal dashboard → app `sbx` → the sandbox → container `edge` |
 | Workspaces | `sbx ls`; Modal dashboard → P's workspace / environment / `sbx` |

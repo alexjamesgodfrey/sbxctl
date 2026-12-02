@@ -9,7 +9,7 @@ unset TS_AUTHKEY
 tailscale status --json | jq -r '.Self.ID' > /var/lib/sbx/ts-node-id
 tailscale status --json | jq -r '.Self.DNSName' | sed 's/\.$//' > /var/lib/sbx/ts-dns-name
 
-# Tailnet services that plugins need (e.g. the model gateway) appear at their real names inside
+# Tailnet services that plugins need (e.g. the model proxy) appear at their real names inside
 # the sandbox, so TLS verifies normally.
 for fwd in ${SBX_TAILNET_FORWARDS:-}; do
   host=${fwd%:*}; port=${fwd##*:}

@@ -11,15 +11,15 @@ T3 Code / Rex.app (your devices) ── Tailscale HTTPS ──► <prefix><name>
                                                           sees only placeholder credentials
    GitHub   ◄── Modal egress policy adds the token ───────┤
    AWS      ◄── edge sidecar re-signs SigV4 ──────────────┤  (role assumed via Modal OIDC; no stored keys)
-   models   ◄── `sbx gateway` next to your model proxy ◄──┘  (over the tailnet; key added there)
+   models   ◄── your model proxy, via `tailscale serve` ◄──┘  (over the tailnet; the policy is the gate)
 
 broker host (e.g. your Mac):  sbx CLI, state, Modal credentials, `sbx reap` every minute
-gateway host (always on):     `sbx gateway` only, next to the model proxy, so agents keep model
-                              access while the broker host is closed
+model host (always on):       your model proxy (e.g. CLIProxyAPI), so agents keep model access
+                              while the broker host is closed
 ```
 
 The broker host is wherever you run `sbx`; it should be the Mac running T3 Code and Rex.app if you want
-automatic pairing. The gateway host can be the same machine.
+automatic pairing. The model host can be the same machine.
 
 ## Profiles
 
@@ -34,7 +34,7 @@ one, and everything that touches credentials or the network comes from it:
 | Tailnet tag, hostnames, Rex label | `tag:P-sandbox`, `P-<name>` (overridable in `[profiles.P.tailscale]`) |
 | Setup scripts | `~/.config/sbx/profiles/P/setup.sh`, and one per repo in `profiles/P/repos/<repo>/setup.sh` (optional) |
 | Repo panes | `[profiles.P.repo.<repo>] panes` (optional) |
-| Model gateway, sizing, runtime and Docker, agents, nvim, git author, Rex | shared `[defaults.*]`, overridable per profile |
+| Model proxy, sizing, runtime and Docker, agents, nvim, git author, Rex | shared `[defaults.*]`, overridable per profile |
 
 Config lives in `~/.config/sbx/config.toml` (see [examples/config.toml](examples/config.toml)); every
 option and its default is in [sbxctl/config.py](sbxctl/config.py). Layering: built-in defaults ← `[defaults.*]`
@@ -45,7 +45,7 @@ process serves one profile (Modal's SDK binds its profile at import), so `sbx re
 profile.
 
 Isolation between profiles comes from the tailnet policy: each profile's tag is granted only the model
-gateway, so sandboxes of different profiles can't reach each other or your machines.
+proxy's port, so sandboxes of different profiles can't reach each other or your machines.
 
 ## Lifecycle
 
@@ -83,7 +83,7 @@ A new workspace opens ready to use (`[welcome]`, on by default):
 disables its T3 provider and Rex pane, and skips its credentials; turning it back on restores it on the
 next boot. `[models] codex_auth = "api-key"` sends Codex straight to api.openai.com with a key stored as
 Modal Secret `sbx-openai` (`sbx secret openai -p P`), added at the egress; the default `"gateway"` uses the
-model gateway like Claude.
+model proxy like Claude.
 
 ## Setup scripts
 
@@ -192,9 +192,10 @@ preferences, which a Rex update could change.
   Not supported yet: presigned URLs made inside the sandbox, and S3's signed streaming uploads.
 - **OpenAI (optional)**: with `codex_auth = "api-key"`, the egress policy adds the key to requests to
   api.openai.com.
-- **Models**: `sbx gateway` runs next to your model proxy (any Anthropic/OpenAI-compatible endpoint, such
-  as CLIProxyAPI), adds its key and is published on a tailnet port (8318). The tailnet policy lets
-  sandboxes reach only that port.
+- **Models**: your model proxy (any Anthropic/OpenAI-compatible endpoint, such as CLIProxyAPI) is
+  published on a tailnet port (8318) with `tailscale serve`. Agents send the token `sbx-placeholder`,
+  which the proxy accepts; the tailnet policy, which lets sandboxes reach only that port, is what
+  keeps everyone else out. The proxy's upstream logins stay on its host.
 
 ## Setup
 
@@ -204,21 +205,21 @@ profile in `~/.modal.toml` for each profile's Modal workspace.
 
 ### 1. Config
 Copy [examples/config.toml](examples/config.toml) to `~/.config/sbx/config.toml` and fill in your tailnet,
-gateway URL and profiles.
+model proxy URL and profiles.
 
 ### 2. Tailnet policy
 In the Tailscale admin console (Access controls → JSON editor), make sure there's no allow-all rule that
-would also cover the sandbox tags, then add for each profile P (and the gateway host's name):
+would also cover the sandbox tags, then add for each profile P (and the model host's name):
 ```jsonc
 "tagOwners": { "tag:P-sandbox": ["autogroup:admin"] },
 "grants": [
   // You and devices shared with you: unchanged.
   { "src": ["autogroup:member", "autogroup:shared"], "dst": ["*"], "ip": ["*"] },
-  // Sandboxes: the model gateway, nothing else.
-  { "src": ["tag:P-sandbox"], "dst": ["<gateway-host>"], "ip": ["tcp:8318"] },
+  // Sandboxes: the model proxy, nothing else.
+  { "src": ["tag:P-sandbox"], "dst": ["<model-host>"], "ip": ["tcp:8318"] },
 ],
 "tests": [
-  { "src": "tag:P-sandbox", "accept": ["<gateway-host>:8318"], "deny": ["<gateway-host>:22", "<broker-host>:22"] },
+  { "src": "tag:P-sandbox", "accept": ["<model-host>:8318"], "deny": ["<model-host>:22", "<broker-host>:22"] },
 ],
 ```
 (`tests` can only name hosts aliases or IPs, so add `hosts` entries for the machines you test against.)
@@ -243,11 +244,12 @@ The AWS role trusts any container in that Modal workspace, environment and app `
 is the workspace, so CloudTrail shows which workspace did what. Attach only the permissions agents need.
 Fallback without OIDC: a dedicated IAM user's keys via `sbx secret aws -p P --aws-profile <that user>`, with `role_arn = ""`.
 
-### 4. Gateway host
-Next to the model proxy: put its key in `~/.config/sbx/model-key` (mode 600), run `sbx gateway` as a
-service (e.g. a systemd user unit, `Restart=always`), publish it with
-`tailscale serve --bg --https=8318 http://127.0.0.1:8318`, and point `[defaults.models]` at
-`https://<gateway-host>.<tailnet>.ts.net:8318`.
+### 4. Model host
+On the always-on machine running your model proxy (listening on 127.0.0.1, here port 8317): add
+`sbx-placeholder` to the client keys it accepts, make sure its management API is off or needs its own
+secret (requests through `tailscale serve` arrive from 127.0.0.1), publish it with
+`tailscale serve --bg --https=8318 http://127.0.0.1:8317`, and point `[defaults.models]` at
+`https://<model-host>.<tailnet>.ts.net:8318`.
 
 ### 5. Reaper
 Run `sbx reap` every minute on the broker host, e.g. a launchd agent (`~/Library/LaunchAgents/dev.sbx.reap.plist`
