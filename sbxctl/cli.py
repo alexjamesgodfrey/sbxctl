@@ -1,4 +1,4 @@
-"""sbx command line.
+"""sbxctl command line, also installed as the short alias `sbx`.
 
 Every command runs in one profile (a work context with its own Modal workspace, AWS role, GitHub
 token and tailnet tag). Commands on an existing workspace use that workspace's profile; otherwise
@@ -201,7 +201,7 @@ def cmd_secret(cfg: dict, args: argparse.Namespace) -> None:
         if args.from_profile:
             # The other profile's Modal workspace reads its token in a short-lived sandbox (secret values
             # can't be read through Modal's API) and pipes it here; it is never printed or stored.
-            r = subprocess.run([sys.executable, "-m", "sbx.cli", "-p", args.from_profile, "_export-github-token"],
+            r = subprocess.run([sys.executable, "-m", "sbxctl.cli", "-p", args.from_profile, "_export-github-token"],
                                capture_output=True, text=True, check=False)
             token = r.stdout.strip()
             if r.returncode != 0 or not token:
@@ -269,13 +269,19 @@ def _reap_all(root: dict) -> None:
     """One process per profile (Modal's SDK serves one profile per process)."""
     profiles = sorted({ws.profile for ws in Store().all() if ws.status == "awake"})
     for name in profiles:
-        r = subprocess.run([sys.executable, "-m", "sbx.cli", "--profile", name, "reap"], check=False)
+        r = subprocess.run([sys.executable, "-m", "sbxctl.cli", "--profile", name, "reap"], check=False)
         if r.returncode != 0:
             say(f"reap for profile {name} exited {r.returncode}")
 
 
+def _prog() -> str:
+    """`sbx` when run through the short alias, else `sbxctl`."""
+    name = Path(sys.argv[0]).name
+    return name if name in ("sbx", "sbxctl") else "sbxctl"
+
+
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(prog="sbx", description="Sleepable Modal dev sandboxes for T3 Code and Rex")
+    p = argparse.ArgumentParser(prog=_prog(), description="Sleepable Modal dev sandboxes for T3 Code and Rex")
     p.add_argument("-p", "--profile", help="work context (default: the workspace's own, else default_profile)")
     # Also accept -p after the subcommand (`sbx doctor -p work`).
     common = argparse.ArgumentParser(add_help=False)

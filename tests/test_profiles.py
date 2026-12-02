@@ -4,7 +4,7 @@ import argparse
 
 import pytest
 
-from sbx import cli, config
+from sbxctl import cli, config
 
 
 def root(tmp_path, text):

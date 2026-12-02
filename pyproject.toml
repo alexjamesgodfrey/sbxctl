@@ -1,5 +1,5 @@
 [project]
-name = "sbx"
+name = "sbxctl"
 version = "0.1.0"
 description = "Brokered, sleepable Modal dev sandboxes that show up as T3 Code environments, with credentials added at the network edge"
 requires-python = ">=3.12"
@@ -10,11 +10,12 @@ dependencies = [
 ]
 
 [project.scripts]
-sbx = "sbx.cli:main"
+sbxctl = "sbxctl.cli:main"
+sbx = "sbxctl.cli:main"     # short alias
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["sbx"]
+packages = ["sbxctl"]

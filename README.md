@@ -1,6 +1,7 @@
-# sbx
+# sbxctl
 
-Sleepable cloud dev sandboxes that show up in T3 Code and Rex. Credentials live at the network edge,
+Sleepable cloud dev sandboxes that show up in T3 Code and Rex ([sbxctl.dev](https://sbxctl.dev)). The
+command is `sbxctl`, with `sbx` installed alongside as a short alias; the examples use `sbx`. Credentials live at the network edge,
 not in the sandbox. Nothing goes into your project repos: a workspace is just a name plus a git URL.
 
 ```
@@ -35,7 +36,7 @@ one, and everything that touches credentials or the network comes from it:
 | Model gateway, sizing, agents, nvim, git author, Rex | shared `[defaults.*]`, overridable per profile |
 
 Config lives in `~/.config/sbx/config.toml` (see [examples/config.toml](examples/config.toml)); every
-option and its default is in [sbx/config.py](sbx/config.py). Layering: built-in defaults ← `[defaults.*]`
+option and its default is in [sbxctl/config.py](sbxctl/config.py). Layering: built-in defaults ← `[defaults.*]`
 ← `[profiles.P.*]`. `sbx profile show -p P` prints the merged result.
 
 Commands on an existing workspace use its own profile; new ones use `-p P`, else `default_profile`. One
@@ -132,8 +133,8 @@ preferences, which a Rex update could change.
 - **GitHub**: Modal's `_experimental_outbound_policy` replaces the `Authorization` header on HTTPS
   requests to `*.github.com` and `raw.githubusercontent.com`. The token is a Modal Secret, resolved
   outside the container. `git` and `gh` work with no credential helper.
-- **AWS**: a sidecar container (`sbx/edge/edge.py`) assumes the profile's role with its Modal OIDC token
-  (no stored keys). In the main container `libnss_sbx` (`sbx/assets/nss_sbx.c`) resolves
+- **AWS**: a sidecar container (`sbxctl/edge/edge.py`) assumes the profile's role with its Modal OIDC token
+  (no stored keys). In the main container `libnss_sbx` (`sbxctl/assets/nss_sbx.c`) resolves
   `*.amazonaws.com` to the sidecar, which terminates TLS with a CA that only the sandbox trusts. The CA is
   name-constrained to `amazonaws.com`. The sidecar discards the placeholder signature and re-signs with
   the real credentials. The re-signer is tested against botocore (`tests/test_sigv4.py`).
@@ -148,7 +149,8 @@ preferences, which a Rex update could change.
 
 ## Setup
 
-On the broker host: install with `uv tool install --editable .` (or run `uv run sbx`), and have a Modal
+On the broker host: install with `uv tool install --editable .`, which puts both `sbxctl` and `sbx` on
+your PATH (or run `uv run sbx`), and have a Modal
 profile in `~/.modal.toml` for each profile's Modal workspace.
 
 ### 1. Config

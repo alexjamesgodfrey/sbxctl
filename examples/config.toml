@@ -1,4 +1,4 @@
-# ~/.config/sbx/config.toml on the broker host. Every option and its default: sbx/config.py.
+# ~/.config/sbx/config.toml on the broker host. Every option and its default: sbxctl/config.py.
 # A profile is one work context: its own Modal workspace, AWS role, GitHub token and tailnet tag.
 default_profile = "work"
 
