@@ -1,6 +1,12 @@
 # Rex server: a Rex host at https://<tailnet name>:$SBX_REX_PORT. Tailscale Serve passes the
 # caller's identity to the tailnet-serve socket; only identified tailnet users get in, and the
 # tailnet policy decides who can reach this device at all.
+# A workspace whose snapshot predates the plugin gets the server now.
+if ! command -v rex >/dev/null; then
+  state "installing rex"
+  curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh -s -- --tarball --channel "${SBX_REX_CHANNEL:-preview}" >/var/log/rex-install.log 2>&1 \
+    || echo "[sbx] warning: rex did not install (see /var/log/rex-install.log)"
+fi
 if command -v rex >/dev/null; then
   export REX_SERVER=unix:///run/rex/server.sock
   mkdir -p /run/rex /var/lib/rex

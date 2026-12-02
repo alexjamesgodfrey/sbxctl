@@ -78,9 +78,8 @@ const withEngine = <A>(root: Root, store: Store, profileName: string, use: (engi
     const profile = yield* Effect.try({ try: () => root.profile(profileName), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) })
     return yield* Effect.gen(function* () {
       const engine = yield* makeEngine(profile, store)
-      const result = yield* use(engine)
-      yield* engine.finish
-      return result
+      // `finish` also runs when the command fails part-way, so what did happen is flushed.
+      return yield* use(engine).pipe(Effect.ensuring(Effect.ignore(engine.finish)))
     }).pipe(Effect.provide(profile.provider.layer))
   })
 

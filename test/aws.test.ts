@@ -1,0 +1,626 @@
+/**
+ * The AWS plugin. Nothing here reaches a provider or AWS: the profile context is a fake whose
+ * provider records calls, the `aws` CLI is a fake with a little IAM state, and profile
+ * directories are temporary. Only `openssl` is real, making and checking throwaway CAs.
+ */
+import { afterAll, describe, expect, spyOn, test } from "bun:test"
+import { createPrivateKey, createPublicKey, X509Certificate } from "node:crypto"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { parseArgs } from "node:util"
+import { run, type RunResult } from "../src/core/host.ts"
+import type { Awaitable, Capability, Finding, ProfileContext, WorkspaceContext, WorkspacePlugin } from "../src/core/plugin.ts"
+import { constrainedDomains, generateCa } from "../src/plugins/aws/ca.ts"
+import { aws, awsStaticHosts, awsWith, type AwsOptions } from "../src/plugins/aws/index.ts"
+import { trustPolicy, type Exec } from "../src/plugins/aws/setup.ts"
+
+const scratch = mkdtempSync(join(tmpdir(), "sbx-aws-test-"))
+// CA generation works in the system's temporary directory. Give it one of our own, so that what
+// it leaves behind shows, with a name full of what an openssl config file treats specially.
+const systemTmp = process.env.TMPDIR
+const temp = join(scratch, `tmp $HOME \${x} #hash "double" 'single' back\\slash [section] = ;`)
+mkdirSync(temp)
+process.env.TMPDIR = temp
+afterAll(() => {
+  if (systemTmp === undefined) delete process.env.TMPDIR
+  else process.env.TMPDIR = systemTmp
+  rmSync(scratch, { recursive: true, force: true })
+})
+let counter = 0
+const emptyDir = () => {
+  const dir = join(scratch, `dir-${++counter}`)
+  mkdirSync(dir)
+  return dir
+}
+
+const ROLE = "arn:aws:iam::123456789012:role/teams/sbx-acme-dev"
+const IDENTITY = {
+  issuer: "oidc.example.com",
+  audience: "sts.example",
+  account: "Fake workspace acme (ac-123)",
+  subjects: ["fake:workspace_id:ac-123:environment_name:dev:app_name:sbx:sandbox_name:ws-*:container_name:edge:container_id:*"],
+}
+
+/** A profile whose provider only records what it is asked to do. */
+const fakeProfile = (options: { dir?: string; secrets?: string[]; capabilities?: Capability[]; putSecret?: () => Promise<void> } = {}) => {
+  const said: string[] = []
+  const put: Array<{ name: string; values: Record<string, string> }> = []
+  const identityOf: string[] = []
+  const secrets = new Set(options.secrets ?? [])
+  const ctx: ProfileContext = {
+    profile: { name: "work", dir: options.dir ?? join(emptyDir(), "profiles", "work") },
+    settings: {
+      cpu: 4, memoryMiB: 8192, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 2,
+      git: { name: "", email: "" }, welcome: { enabled: false, prompt: "" }, repos: [], repoPanes: {},
+    },
+    provider: {
+      name: "fake",
+      description: "Fake acme/dev",
+      app: "sbx",
+      capabilities: new Set(options.capabilities ?? ["sidecars", "sidecars.identity", "secrets"]),
+      hasSecret: async (name) => secrets.has(name),
+      putSecret:
+        options.putSecret ??
+        (async (name, values) => {
+          put.push({ name, values: { ...values } })
+          secrets.add(name)
+        }),
+      readSecret: async () => {
+        throw new Error("readSecret is not used by the aws plugin")
+      },
+      identity: async (sidecar) => {
+        identityOf.push(sidecar)
+        return IDENTITY
+      },
+    },
+    registry: { agents: [], forwards: [], panes: [] },
+    say: (message) => void said.push(message),
+  }
+  return { ctx, said, put, identityOf }
+}
+
+const workspaceOf = (ctx: ProfileContext, flags: { firstBoot?: boolean; planning?: boolean } = {}): WorkspaceContext => ({
+  ...ctx,
+  workspace: { name: "api", repo: null, branch: null, workdir: "/work/work", repos: [], firstBoot: flags.firstBoot ?? false },
+  state: { get: () => ({}), set: () => {} },
+  planning: flags.planning ?? false,
+})
+
+const noCommands: Exec = async (command, args) => {
+  throw new Error(`unexpected local command: ${command} ${args.join(" ")}`)
+}
+const plugin = (options: AwsOptions = {}, exec: Exec = noCommands) => awsWith(options, exec)
+const plain = async <A>(value: Awaitable<A>) => (await value) as A
+
+/** Run a plugin command the way the CLI does: its declared options parse the arguments. */
+const invoke = async (p: WorkspacePlugin, name: string, argv: string[], ctx: ProfileContext) => {
+  const command = p.commands!.find((c) => c.name === name)!
+  const args = parseArgs({ args: argv, options: { ...command.options }, allowPositionals: true, strict: true })
+  return plain(command.run(ctx, { values: args.values, positionals: args.positionals }))
+}
+
+/** The `aws` CLI with just enough IAM behind it. Records every call. */
+const fakeAwsCli = (state: { oidcProviders?: string[]; roles?: Record<string, { Arn: string; trust?: unknown }>; credentials?: Record<string, string>; denyGetRole?: boolean } = {}) => {
+  const account = "123456789012"
+  const oidcProviders = state.oidcProviders ?? []
+  const roles = state.roles ?? {}
+  const attached: Array<{ role: string; policy: string }> = []
+  const calls: string[][] = []
+  const ok = (value?: unknown): RunResult => ({ code: 0, stdout: value === undefined ? "" : JSON.stringify(value), stderr: "" })
+  const exec: Exec = async (command, args) => {
+    if (command !== "aws") throw new Error(`unexpected local command: ${command}`)
+    calls.push([...args])
+    const option = (name: string) => args[args.indexOf(name) + 1]!
+    const operation = `${args[0]} ${args[1]}`
+    if (operation === "configure export-credentials") {
+      return state.credentials ? ok({ Version: 1, ...state.credentials }) : { code: 253, stdout: "", stderr: "\nThe config profile (nobody) could not be found\n" }
+    }
+    if (option("--profile") !== "admin" || option("--output") !== "json") return { code: 252, stdout: "", stderr: "expected --profile admin --output json" }
+    switch (operation) {
+      case "sts get-caller-identity":
+        return ok({ UserId: "AIDAEXAMPLE", Account: account, Arn: `arn:aws:iam::${account}:user/admin` })
+      case "iam list-open-id-connect-providers":
+        return ok({ OpenIDConnectProviderList: oidcProviders.map((Arn) => ({ Arn })) })
+      case "iam create-open-id-connect-provider":
+        oidcProviders.push(`arn:aws:iam::${account}:oidc-provider/${option("--url").replace("https://", "")}`)
+        return ok({ OpenIDConnectProviderArn: oidcProviders.at(-1) })
+      case "iam get-role": {
+        if (state.denyGetRole) return { code: 254, stdout: "", stderr: "\nAn error occurred (AccessDenied) when calling the GetRole operation: not allowed\n" }
+        const role = roles[option("--role-name")]
+        return role ? ok({ Role: { RoleName: option("--role-name"), Arn: role.Arn } }) : { code: 254, stdout: "", stderr: "\nAn error occurred (NoSuchEntity) when calling the GetRole operation: The role cannot be found.\n" }
+      }
+      case "iam create-role": {
+        const Arn = `arn:aws:iam::${account}:role/${option("--role-name")}`
+        roles[option("--role-name")] = { Arn, trust: JSON.parse(option("--assume-role-policy-document")) }
+        return ok({ Role: { RoleName: option("--role-name"), Arn } })
+      }
+      case "iam update-assume-role-policy":
+        roles[option("--role-name")]!.trust = JSON.parse(option("--policy-document"))
+        return ok()
+      case "iam attach-role-policy":
+        attached.push({ role: option("--role-name"), policy: option("--policy-arn") })
+        return ok()
+      default:
+        return { code: 252, stdout: "", stderr: `the fake aws CLI does not know: ${args.join(" ")}` }
+    }
+  }
+  return { exec, calls, roles, oidcProviders, attached, operations: () => calls.map((c) => `${c[0]} ${c[1]}`) }
+}
+
+const expectedTrust = (subjects: ReadonlyArray<string>) => ({
+  Version: "2012-10-17",
+  Statement: [
+    {
+      Sid: "SbxEdgeSidecarsOnly",
+      Effect: "Allow",
+      Principal: { Federated: "arn:aws:iam::123456789012:oidc-provider/oidc.example.com" },
+      Action: "sts:AssumeRoleWithWebIdentity",
+      Condition: {
+        StringEquals: { "oidc.example.com:aud": "sts.example" },
+        StringLike: { "oidc.example.com:sub": [...subjects] },
+      },
+    },
+  ],
+})
+
+// ---------------------------------------------------------------- the plugin's contributions
+
+describe("the plugin", () => {
+  test("is a credential plugin that needs sidecars and secrets, and sidecar identity only for a role", () => {
+    const withKeys = aws()
+    expect(withKeys.id).toBe("aws")
+    expect(withKeys.kind).toBe("credential")
+    expect(withKeys.requires).toEqual(["sidecars", "secrets"])
+    expect(aws({ roleArn: ROLE }).requires).toEqual(["sidecars", "secrets", "sidecars.identity"])
+    expect(aws({ roleArn: "" }).requires).toEqual(["sidecars", "secrets"])
+  })
+
+  test("static hosts: the global endpoints, then every regional service in the region", () => {
+    const hosts = awsStaticHosts("eu-central-1")
+    expect(hosts.slice(0, 6)).toEqual([
+      "sts.amazonaws.com", "s3.amazonaws.com", "iam.amazonaws.com", "route53.amazonaws.com", "cloudfront.amazonaws.com", "organizations.us-east-1.amazonaws.com",
+    ])
+    expect(hosts.slice(6, 9)).toEqual(["sts.eu-central-1.amazonaws.com", "s3.eu-central-1.amazonaws.com", "ec2.eu-central-1.amazonaws.com"])
+    for (const host of ["api.ecr.eu-central-1.amazonaws.com", "secretsmanager.eu-central-1.amazonaws.com", "bedrock-runtime.eu-central-1.amazonaws.com", "portal.sso.eu-central-1.amazonaws.com", "email.eu-central-1.amazonaws.com"]) {
+      expect(hosts).toContain(host)
+    }
+    expect(hosts).toHaveLength(46)
+    expect(new Set(hosts).size).toBe(46)
+    expect(hosts.slice(6).every((h) => h.endsWith(".eu-central-1.amazonaws.com"))).toBe(true)
+  })
+
+  test("sandbox with a role: placeholder keys, and an edge sidecar that has only the CA secret and its identity", async () => {
+    const { ctx } = fakeProfile()
+    const part = await plain(plugin({ roleArn: ROLE, region: "eu-west-1", memoryMiB: 768 }).sandbox!(workspaceOf(ctx)))
+    expect(part.env).toEqual({
+      AWS_ACCESS_KEY_ID: "AKIASBXPLACEHOLDER00",
+      AWS_SECRET_ACCESS_KEY: "sbx-placeholder-not-a-real-secret",
+      AWS_REGION: "eu-west-1",
+      AWS_DEFAULT_REGION: "eu-west-1",
+      AWS_CA_BUNDLE: "/etc/ssl/certs/ca-certificates.crt",
+      REQUESTS_CA_BUNDLE: "/etc/ssl/certs/ca-certificates.crt",
+      SSL_CERT_FILE: "/etc/ssl/certs/ca-certificates.crt",
+    })
+    expect(part.egress).toBeUndefined()
+    expect(part.sidecars).toHaveLength(1)
+    const edge = part.sidecars![0]!
+    expect(edge.name).toBe("edge")
+    expect(edge.command).toEqual(["python3", "/opt/sbx/edge.py"])
+    expect(edge.env).toEqual({ SBX_INTERCEPT: "amazonaws.com", SBX_NAME: "api", AWS_REGION: "eu-west-1", AWS_ROLE_ARN: ROLE })
+    expect(edge.secrets).toEqual(["sbx-edge-ca"])
+    expect(edge.identityToken).toBe(true)
+    expect(edge.memoryMiB).toBe(768)
+  })
+
+  test("sandbox without a role: the sidecar gets the static keys secret and no identity token", async () => {
+    const { ctx } = fakeProfile()
+    const part = await plain(plugin({ secret: "my-keys", caSecret: "my-ca", intercept: ["amazonaws.com", "example.org"] }).sandbox!(workspaceOf(ctx)))
+    expect(part.env!.AWS_REGION).toBe("us-west-2")
+    expect(Object.keys(part.env!).sort()).toEqual(["AWS_ACCESS_KEY_ID", "AWS_CA_BUNDLE", "AWS_DEFAULT_REGION", "AWS_REGION", "AWS_SECRET_ACCESS_KEY", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"])
+    const edge = part.sidecars![0]!
+    expect(edge.env).toEqual({ SBX_INTERCEPT: "amazonaws.com,example.org", SBX_NAME: "api", AWS_REGION: "us-west-2" })
+    expect(edge.secrets).toEqual(["my-ca", "my-keys"])
+    expect(edge.identityToken).toBe(false)
+    expect(edge.memoryMiB).toBe(512)
+  })
+
+  test("the edge image is python with aiohttp, cryptography and edge.py", async () => {
+    const { ctx } = fakeProfile()
+    const { image } = (await plain(plugin().sandbox!(workspaceOf(ctx)))).sidecars![0]!
+    expect(image.base).toBe("python:3.12-slim-bookworm")
+    const commands = [...image.steps].sort((a, b) => a.order - b.order).flatMap((s) => s.commands)
+    expect(commands).toHaveLength(2)
+    // The version specifiers are quoted: a bare `>` would be a shell redirection.
+    expect(commands[0]).toMatch(/^RUN python3 -m pip install .*'aiohttp>=3\.10' 'cryptography>=43'$/)
+    const written = /^RUN mkdir -p '\/opt\/sbx' && echo (\S+) \| base64 -d > '\/opt\/sbx\/edge\.py'$/.exec(commands[1]!)
+    expect(Buffer.from(written![1]!, "base64").toString()).toBe(readFileSync(join(import.meta.dir, "../src/plugins/aws/edge/edge.py"), "utf8"))
+  })
+
+  test("a first boot is refused without the CA certificate (its image would never trust the edge); a plan is not", async () => {
+    const { ctx } = fakeProfile()
+    const p = plugin({ roleArn: ROLE })
+    expect(() => p.sandbox!(workspaceOf(ctx, { firstBoot: true }))).toThrow("sbx init -p work")
+    expect((await plain(p.sandbox!(workspaceOf(ctx, { firstBoot: true, planning: true })))).sidecars).toHaveLength(1)
+    expect((await plain(p.sandbox!(workspaceOf(ctx, { firstBoot: false })))).sidecars).toHaveLength(1)
+    mkdirSync(ctx.profile.dir, { recursive: true })
+    writeFileSync(join(ctx.profile.dir, "edge-ca.crt"), "certificate\n")
+    expect((await plain(p.sandbox!(workspaceOf(ctx, { firstBoot: true })))).sidecars).toHaveLength(1)
+  })
+
+  test("guest: what to intercept, the static hosts, and the boot and off steps", async () => {
+    const { ctx } = fakeProfile()
+    const guest = await plain(plugin({ region: "ap-south-1", intercept: ["amazonaws.com", "example.org"] }).guest!(workspaceOf(ctx)))
+    expect(guest.env).toEqual({ SBX_INTERCEPT: "amazonaws.com,example.org", SBX_EDGE_HOSTS: awsStaticHosts("ap-south-1").join(" ") })
+    expect(guest.secretEnv).toBeUndefined()
+    expect(guest.steps).toEqual([
+      { kind: "boot", order: 10, name: "aws", script: readFileSync(join(import.meta.dir, "../src/plugins/aws/guest/boot.sh"), "utf8") },
+      { kind: "off", name: "aws", script: readFileSync(join(import.meta.dir, "../src/plugins/aws/guest/off.sh"), "utf8") },
+    ])
+  })
+
+  test("image: the name-service module, and the CA certificate once the profile has one", () => {
+    const { ctx } = fakeProfile()
+    const before = plugin().image!(ctx)
+    expect(before).toHaveLength(1)
+    expect(before[0]!.order).toBe(60)
+    const [write, ...build] = before[0]!.commands
+    const source = /^RUN mkdir -p '\/opt\/sbx' && echo (\S+) \| base64 -d > '\/opt\/sbx\/nss_sbx\.c'$/.exec(write!)
+    expect(Buffer.from(source![1]!, "base64").toString()).toBe(readFileSync(join(import.meta.dir, "../src/plugins/aws/nss_sbx.c"), "utf8"))
+    expect(build).toEqual([
+      "RUN gcc -shared -fPIC -O2 -Wall -o /usr/lib/$(uname -m)-linux-gnu/libnss_sbx.so.2 /opt/sbx/nss_sbx.c",
+      "RUN sed -i -E 's/^hosts:.*/hosts:          files sbx dns/' /etc/nsswitch.conf",
+    ])
+
+    mkdirSync(ctx.profile.dir, { recursive: true })
+    writeFileSync(join(ctx.profile.dir, "edge-ca.crt"), "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----\n")
+    const after = plugin().image!(ctx)
+    expect(after).toHaveLength(2)
+    expect(after[0]).toEqual(before[0]!)
+    expect(after[1]!.order).toBe(90)
+    expect(new Set(after.map((s) => s.id)).size).toBe(2)
+    const [install, trust] = after[1]!.commands
+    const certificate = /^RUN mkdir -p '\/usr\/local\/share\/ca-certificates' && echo (\S+) \| base64 -d > '\/usr\/local\/share\/ca-certificates\/sbx-edge\.crt'$/.exec(install!)
+    expect(Buffer.from(certificate![1]!, "base64").toString()).toBe("-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----\n")
+    expect(trust).toBe("RUN update-ca-certificates")
+  })
+})
+
+// ---------------------------------------------------------------- doctor
+
+describe("doctor", () => {
+  const withCertificate = (secrets: string[]) => {
+    const profile = fakeProfile({ secrets })
+    mkdirSync(profile.ctx.profile.dir, { recursive: true })
+    writeFileSync(join(profile.ctx.profile.dir, "edge-ca.crt"), "certificate\n")
+    return profile.ctx
+  }
+
+  test("the edge CA needs both the certificate file and the provider secret", async () => {
+    const fix: Finding = { level: "fix", label: "edge CA", fix: "sbx init -p work" }
+    const p = plugin({ roleArn: ROLE })
+    expect((await plain(p.doctor!(fakeProfile().ctx)))[0]).toEqual(fix)
+    expect((await plain(p.doctor!(fakeProfile({ secrets: ["sbx-edge-ca"] }).ctx)))[0]).toEqual(fix)
+    expect((await plain(p.doctor!(withCertificate([]))))[0]).toEqual(fix)
+    expect((await plain(p.doctor!(withCertificate(["other-ca"]))))[0]).toEqual(fix)
+    expect((await plain(p.doctor!(withCertificate(["sbx-edge-ca"]))))[0]).toEqual({ level: "ok", label: "edge CA" })
+    expect((await plain(plugin({ roleArn: ROLE, caSecret: "other-ca" }).doctor!(withCertificate(["other-ca"]))))[0]).toEqual({ level: "ok", label: "edge CA" })
+  })
+
+  test("a role is named by the last part of its ARN", async () => {
+    const findings = await plain(plugin({ roleArn: ROLE }).doctor!(withCertificate(["sbx-edge-ca"])))
+    expect(findings).toEqual([{ level: "ok", label: "edge CA" }, { level: "ok", label: "AWS role sbx-acme-dev" }])
+  })
+
+  test("without a role, the static keys secret must exist", async () => {
+    expect(await plain(plugin().doctor!(withCertificate(["sbx-edge-ca", "sbx-aws"])))).toEqual([{ level: "ok", label: "edge CA" }, { level: "ok", label: "AWS static keys secret" }])
+    const missing = (await plain(plugin().doctor!(withCertificate(["sbx-edge-ca"]))))[1]!
+    expect(missing.level).toBe("fix")
+    expect(missing.label).toBe("AWS static keys secret")
+    expect(missing.fix).toContain("sbx aws-setup -p work --aws-profile")
+    expect(missing.fix).toContain("sbx secret aws -p work --aws-profile")
+  })
+})
+
+// ---------------------------------------------------------------- init
+
+describe("init", () => {
+  test("stores the CA's key and certificate as the provider secret and writes only the certificate to the profile", async () => {
+    const { ctx, put, said } = fakeProfile()
+    expect(existsSync(ctx.profile.dir)).toBe(false)
+    await invoke(plugin({ intercept: ["amazonaws.com", "example.org"], caSecret: "my-ca" }), "init", [], ctx)
+
+    expect(put).toHaveLength(1)
+    expect(put[0]!.name).toBe("my-ca")
+    expect(Object.keys(put[0]!.values).sort()).toEqual(["SBX_CA_CERT", "SBX_CA_KEY"])
+    const { SBX_CA_KEY: key, SBX_CA_CERT: certificate } = put[0]!.values as { SBX_CA_KEY: string; SBX_CA_CERT: string }
+    expect(key).toStartWith("-----BEGIN PRIVATE KEY-----\n")
+    expect(new X509Certificate(certificate).checkPrivateKey(createPrivateKey(key))).toBe(true)
+
+    expect(readdirSync(ctx.profile.dir)).toEqual(["edge-ca.crt"])
+    expect(readFileSync(join(ctx.profile.dir, "edge-ca.crt"), "utf8")).toBe(certificate)
+    const text = (await run("openssl", ["x509", "-noout", "-text", "-in", join(ctx.profile.dir, "edge-ca.crt")])).stdout
+    expect(text).toMatch(/X509v3 Name Constraints: critical\s+Permitted:\s+DNS:amazonaws\.com\s+DNS:example\.org\s/)
+    expect(said.join("\n")).toContain(join(ctx.profile.dir, "edge-ca.crt"))
+    expect(said.join("\n")).not.toContain("PRIVATE KEY")
+  })
+
+  test("refuses to replace an existing CA without --rotate-ca, and replaces it with", async () => {
+    const { ctx, put, said } = fakeProfile()
+    const p = plugin()
+    const path = join(ctx.profile.dir, "edge-ca.crt")
+    await invoke(p, "init", [], ctx)
+    const first = readFileSync(path, "utf8")
+    expect(put).toHaveLength(1)
+
+    said.length = 0
+    await invoke(p, "init", [], ctx)
+    expect(put).toHaveLength(1)
+    expect(readFileSync(path, "utf8")).toBe(first)
+    expect(said).toHaveLength(1)
+    expect(said[0]).toContain("--rotate-ca")
+
+    await invoke(p, "init", ["--rotate-ca"], ctx)
+    expect(put).toHaveLength(2)
+    expect(put[1]!.name).toBe("sbx-edge-ca")
+    const second = readFileSync(path, "utf8")
+    expect(second).not.toBe(first)
+    expect(second).toBe(put[1]!.values.SBX_CA_CERT!)
+    expect(put[1]!.values.SBX_CA_KEY).not.toBe(put[0]!.values.SBX_CA_KEY)
+    expect(said.join("\n")).toContain("old CA")
+  })
+
+  test("writes no certificate when the provider did not take the secret", async () => {
+    const { ctx } = fakeProfile({ putSecret: async () => Promise.reject(new Error("provider is down")) })
+    await expect(invoke(plugin(), "init", [], ctx)).rejects.toThrow("provider is down")
+    expect(existsSync(join(ctx.profile.dir, "edge-ca.crt"))).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------- aws-setup
+
+describe("aws-setup", () => {
+  const quiet = async (work: () => Promise<unknown>) => {
+    const log = spyOn(console, "log").mockImplementation(() => {})
+    try {
+      await work()
+      return log.mock.calls.map((c) => c.join(" ")).join("\n")
+    } finally {
+      log.mockRestore()
+    }
+  }
+
+  test("the trust policy allows exactly the provider's subjects, for its issuer and audience", () => {
+    expect(trustPolicy("123456789012", IDENTITY)).toEqual(expectedTrust(IDENTITY.subjects))
+    const both = [`${IDENTITY.subjects[0]!.split(":sandbox_name:")[0]}:sandbox_id:*`, IDENTITY.subjects[0]!]
+    expect(trustPolicy("123456789012", { ...IDENTITY, subjects: both }).Statement[0]!.Condition.StringLike).toEqual({ "oidc.example.com:sub": both })
+    expect(trustPolicy("123456789012", { ...IDENTITY, issuer: "https://oidc.example.com/" })).toEqual(expectedTrust(IDENTITY.subjects))
+    expect(() => trustPolicy("123456789012", { ...IDENTITY, subjects: [] })).toThrow("refusing")
+  })
+
+  test("a new account: registers the issuer, creates the role with the trust policy, attaches AdministratorAccess", async () => {
+    const { ctx, said, identityOf, put } = fakeProfile()
+    const cli = fakeAwsCli()
+    const printed = await quiet(() => invoke(plugin({}, cli.exec), "aws-setup", ["--aws-profile", "admin"], ctx))
+
+    expect(identityOf).toEqual(["edge"])
+    expect(cli.operations()).toEqual([
+      "sts get-caller-identity", "iam list-open-id-connect-providers", "iam create-open-id-connect-provider", "iam get-role", "iam create-role", "iam attach-role-policy",
+    ])
+    expect(cli.calls.every((c) => c.slice(-4).join(" ") === "--profile admin --output json")).toBe(true)
+    expect(cli.calls[2]).toEqual([
+      "iam", "create-open-id-connect-provider", "--url", "https://oidc.example.com", "--client-id-list", "sts.example", "--tags", "Key=purpose,Value=sbx-fake-sandboxes",
+      "--profile", "admin", "--output", "json",
+    ])
+    expect(cli.oidcProviders).toEqual(["arn:aws:iam::123456789012:oidc-provider/oidc.example.com"])
+
+    // No role is configured, so it is named after the profile.
+    expect(Object.keys(cli.roles)).toEqual(["sbx-work"])
+    expect(cli.roles["sbx-work"]!.trust).toEqual(expectedTrust(IDENTITY.subjects))
+    const create = cli.calls[4]!
+    expect(create.slice(0, 6)).toEqual(["iam", "create-role", "--role-name", "sbx-work", "--max-session-duration", "3600"])
+    expect(create[create.indexOf("--description") + 1]).toBe("sbx profile work: Fake acme/dev, app sbx")
+    expect(create.slice(create.indexOf("--tags") + 1, create.indexOf("--tags") + 3)).toEqual(["Key=purpose,Value=sbx-fake-sandboxes", "Key=sbx-profile,Value=work"])
+    expect(cli.attached).toEqual([{ role: "sbx-work", policy: "arn:aws:iam::aws:policy/AdministratorAccess" }])
+
+    expect(said.join("\n")).toContain("AWS account 123456789012 as arn:aws:iam::123456789012:user/admin; Fake workspace acme (ac-123)")
+    expect(said.join("\n")).toContain("created role sbx-work")
+    expect(printed).toContain('role_arn = "arn:aws:iam::123456789012:role/sbx-work"')
+    expect(printed).toContain("[profiles.work.aws]")
+    expect(put).toEqual([])
+  })
+
+  test("an existing role: keeps its name from the configured ARN and only brings the trust policy and attachments in line", async () => {
+    const { ctx, said } = fakeProfile()
+    const stale = { Version: "2012-10-17", Statement: [] }
+    const cli = fakeAwsCli({
+      oidcProviders: ["arn:aws:iam::123456789012:oidc-provider/oidc.example.com"],
+      roles: { "sbx-acme-dev": { Arn: ROLE, trust: stale } },
+    })
+    const printed = await quiet(() =>
+      invoke(plugin({ roleArn: ROLE }, cli.exec), "aws-setup", ["--aws-profile", "admin", "--policy-arn", "arn:aws:iam::aws:policy/ReadOnlyAccess", "--policy-arn", "arn:aws:iam::123456789012:policy/deploy"], ctx),
+    )
+
+    expect(cli.operations()).toEqual([
+      "sts get-caller-identity", "iam list-open-id-connect-providers", "iam get-role", "iam update-assume-role-policy", "iam attach-role-policy", "iam attach-role-policy",
+    ])
+    expect(cli.roles["sbx-acme-dev"]!.trust).toEqual(expectedTrust(IDENTITY.subjects))
+    expect(cli.attached).toEqual([
+      { role: "sbx-acme-dev", policy: "arn:aws:iam::aws:policy/ReadOnlyAccess" },
+      { role: "sbx-acme-dev", policy: "arn:aws:iam::123456789012:policy/deploy" },
+    ])
+    expect(said.join("\n")).toContain("OIDC provider oidc.example.com already registered")
+    expect(said.join("\n")).toContain("role sbx-acme-dev exists; trust policy brought up to date")
+    expect(said.join("\n")).toContain("attached ReadOnlyAccess, deploy")
+    // Already configured: nothing to add to the configuration.
+    expect(said.join("\n")).toContain(`already uses ${ROLE}`)
+    expect(printed).toBe("")
+  })
+
+  test("--role-name wins over the configured role and the profile's default", async () => {
+    const { ctx } = fakeProfile()
+    const cli = fakeAwsCli()
+    await quiet(() => invoke(plugin({ roleArn: ROLE }, cli.exec), "aws-setup", ["--aws-profile", "admin", "--role-name", "custom"], ctx))
+    expect(Object.keys(cli.roles)).toEqual(["custom"])
+    expect(cli.attached).toEqual([{ role: "custom", policy: "arn:aws:iam::aws:policy/AdministratorAccess" }])
+  })
+
+  test("changes nothing when it cannot tell whether the role exists, or when its inputs are missing", async () => {
+    const denied = fakeAwsCli({ oidcProviders: ["arn:aws:iam::123456789012:oidc-provider/oidc.example.com"], denyGetRole: true })
+    await expect(invoke(plugin({}, denied.exec), "aws-setup", ["--aws-profile", "admin"], fakeProfile().ctx)).rejects.toThrow("aws iam get-role failed: An error occurred (AccessDenied)")
+    expect(denied.operations()).toEqual(["sts get-caller-identity", "iam list-open-id-connect-providers", "iam get-role"])
+
+    const untouched = fakeAwsCli()
+    await expect(invoke(plugin({}, untouched.exec), "aws-setup", [], fakeProfile().ctx)).rejects.toThrow("--aws-profile")
+    await expect(invoke(plugin({}, untouched.exec), "aws-setup", ["--aws-profile", "admin"], fakeProfile({ capabilities: ["sidecars", "secrets"] }).ctx)).rejects.toThrow("no identity")
+    expect(untouched.calls).toEqual([])
+
+    const missing: Exec = async () => ({ code: -1, stdout: "", stderr: "Error: spawn aws ENOENT" })
+    await expect(invoke(plugin({}, missing), "aws-setup", ["--aws-profile", "admin"], fakeProfile().ctx)).rejects.toThrow("aws CLI is not installed")
+  })
+})
+
+// ---------------------------------------------------------------- secret aws
+
+describe("secret aws", () => {
+  test("stores a local profile's static keys as the provider secret", async () => {
+    const { ctx, put, said } = fakeProfile()
+    const cli = fakeAwsCli({ credentials: { AccessKeyId: "AKIAEXAMPLEEXAMPLE00", SecretAccessKey: "not-a-real-secret-value" } })
+    await invoke(plugin({ secret: "my-keys" }, cli.exec), "secret aws", ["--aws-profile", "dev"], ctx)
+    expect(cli.calls).toEqual([["configure", "export-credentials", "--profile", "dev", "--format", "process"]])
+    expect(put).toEqual([{ name: "my-keys", values: { AWS_ACCESS_KEY_ID: "AKIAEXAMPLEEXAMPLE00", AWS_SECRET_ACCESS_KEY: "not-a-real-secret-value" } }])
+    expect(said.join("\n")).not.toContain("not-a-real-secret-value")
+    expect(said.join("\n")).not.toContain("warning")
+  })
+
+  test("warns that session credentials expire, and keeps their token", async () => {
+    const { ctx, put, said } = fakeProfile()
+    const cli = fakeAwsCli({ credentials: { AccessKeyId: "ASIAEXAMPLEEXAMPLE00", SecretAccessKey: "not-a-real-secret-value", SessionToken: "not-a-real-token", Expiration: "2030-01-01T00:00:00+00:00" } })
+    await invoke(plugin({}, cli.exec), "secret aws", ["--aws-profile", "dev"], ctx)
+    expect(put).toEqual([{ name: "sbx-aws", values: { AWS_ACCESS_KEY_ID: "ASIAEXAMPLEEXAMPLE00", AWS_SECRET_ACCESS_KEY: "not-a-real-secret-value", AWS_SESSION_TOKEN: "not-a-real-token" } }])
+    expect(said[0]).toContain("session credentials")
+  })
+
+  test("stores nothing without --aws-profile or when the aws CLI fails", async () => {
+    const { ctx, put } = fakeProfile()
+    const cli = fakeAwsCli()
+    await expect(invoke(plugin({}, cli.exec), "secret aws", [], ctx)).rejects.toThrow("--aws-profile")
+    expect(cli.calls).toEqual([])
+    await expect(invoke(plugin({}, cli.exec), "secret aws", ["--aws-profile", "nobody"], ctx)).rejects.toThrow("aws configure export-credentials failed: The config profile (nobody) could not be found")
+    expect(put).toEqual([])
+  })
+})
+
+// ---------------------------------------------------------------- the CA
+
+// The openssl on PATH, and macOS's own (LibreSSL) where that is another one.
+const opensslBuilds = [...new Set([Bun.which("openssl") ?? "openssl", ...(existsSync("/usr/bin/openssl") ? ["/usr/bin/openssl"] : [])])]
+
+describe.each(opensslBuilds)("the edge CA, made with %s", (openssl) => {
+  const now = new Date("2026-01-15T10:20:30Z")
+  let made: ReturnType<typeof generateCa> | undefined
+  const theCa = () => (made ??= generateCa(["amazonaws.com", "Example.org."], { openssl, now }))
+  const saved = async () => {
+    const ca = await theCa()
+    const dir = emptyDir()
+    writeFileSync(join(dir, "ca.crt"), ca.certificate)
+    writeFileSync(join(dir, "ca.key"), ca.key, { mode: 0o600 })
+    return { ca, dir }
+  }
+  const mustRun = async (args: string[]) => {
+    const out = await run(openssl, args)
+    if (out.code !== 0) throw new Error(`${openssl} ${args.join(" ")}: ${out.stderr}`)
+    return out
+  }
+
+  test("is a ten-year CA for leaf certificates, critically name-constrained to the intercepted domains", async () => {
+    const { ca, dir } = await saved()
+    expect(ca.certificate).toStartWith("-----BEGIN CERTIFICATE-----\n")
+    expect(ca.certificate).toEndWith("-----END CERTIFICATE-----\n")
+    const text = (await mustRun(["x509", "-noout", "-text", "-in", join(dir, "ca.crt")])).stdout
+    expect(text).toMatch(/X509v3 Name Constraints: critical\s+Permitted:\s+DNS:amazonaws\.com\s+DNS:example\.org\s/)
+    expect(text).toMatch(/X509v3 Basic Constraints: critical\s+CA:TRUE, pathlen:0\s/)
+    expect(text).toMatch(/X509v3 Key Usage: critical\s+Digital Signature, Certificate Sign, CRL Sign\s/)
+    expect(text).toMatch(/X509v3 Subject Key Identifier:/)
+    // Those four extensions and no other.
+    expect(text.match(/X509v3 (?!extensions)[^\n]+:/g)).toHaveLength(4)
+    expect(text).toMatch(/Signature Algorithm: ecdsa-with-SHA256/)
+    expect(text).toMatch(/Version: 3 /)
+
+    const certificate = new X509Certificate(ca.certificate)
+    expect(certificate.subject).toBe("CN=sbx edge CA")
+    expect(certificate.issuer).toBe("CN=sbx edge CA")
+    expect(certificate.ca).toBe(true)
+    // From the day before `now`, for 3651 days.
+    expect(new Date(certificate.validFrom).toISOString()).toBe("2026-01-14T10:20:30.000Z")
+    expect(new Date(certificate.validTo).toISOString()).toBe("2036-01-13T10:20:30.000Z")
+    expect(certificate.verify(certificate.publicKey)).toBe(true)
+  })
+
+  test("has an EC P-256 key in PKCS#8 that matches the certificate", async () => {
+    const { ca, dir } = await saved()
+    expect(ca.key).toStartWith("-----BEGIN PRIVATE KEY-----\n")
+    const key = createPrivateKey(ca.key)
+    expect(key.asymmetricKeyType).toBe("ec")
+    expect(key.asymmetricKeyDetails?.namedCurve).toBe("prime256v1")
+    const certificate = new X509Certificate(ca.certificate)
+    expect(certificate.checkPrivateKey(key)).toBe(true)
+    const spki = (k: ReturnType<typeof createPublicKey>) => Buffer.from(k.export({ type: "spki", format: "der" })).toString("base64")
+    expect(spki(certificate.publicKey)).toBe(spki(createPublicKey(key)))
+    // And as openssl sees them.
+    const fromCertificate = (await mustRun(["x509", "-noout", "-pubkey", "-in", join(dir, "ca.crt")])).stdout
+    const fromKey = (await mustRun(["pkey", "-pubout", "-in", join(dir, "ca.key")])).stdout
+    expect(fromCertificate).toContain("BEGIN PUBLIC KEY")
+    expect(fromKey.trim()).toBe(fromCertificate.trim())
+  })
+
+  test("signs for an intercepted host and is not accepted for any other", async () => {
+    const { dir } = await saved()
+    const leaf = async (host: string) => {
+      const base = join(dir, host)
+      writeFileSync(`${base}.cnf`, `[req]\ndistinguished_name = name\nprompt = no\n[name]\nCN = ${host}\n[leaf]\nsubjectAltName = DNS:${host}\nbasicConstraints = critical, CA:FALSE\n`)
+      await mustRun(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", `${base}.key`])
+      await mustRun(["req", "-new", "-sha256", "-config", `${base}.cnf`, "-key", `${base}.key`, "-out", `${base}.csr`])
+      await mustRun([
+        "x509", "-req", "-sha256", "-days", "2", "-in", `${base}.csr`, "-CA", join(dir, "ca.crt"), "-CAkey", join(dir, "ca.key"), "-set_serial", "1",
+        "-extfile", `${base}.cnf`, "-extensions", "leaf", "-out", `${base}.crt`,
+      ])
+      const out = await run(openssl, ["verify", "-CAfile", join(dir, "ca.crt"), `${base}.crt`])
+      return `${out.stdout}${out.stderr}`
+    }
+    expect(await leaf("s3.us-west-2.amazonaws.com")).toMatch(/: OK/)
+    const refused = await leaf("login.example.com")
+    expect(refused).not.toMatch(/: OK/)
+    expect(refused).toMatch(/permitted subtree violation/)
+  })
+
+  test("is new every time and leaves nothing behind", async () => {
+    const first = await theCa()
+    const second = await generateCa(["amazonaws.com"], { openssl })
+    expect(second.key).not.toBe(first.key)
+    const serials = [first, second].map((ca) => new X509Certificate(ca.certificate).serialNumber)
+    expect(serials[0]).not.toBe(serials[1])
+    for (const serial of serials) expect(serial).toMatch(/^[0-9A-F]{2,40}$/)
+    // Without a date given, it is valid from yesterday for ten years.
+    const certificate = new X509Certificate(second.certificate)
+    expect(Math.abs(Date.now() - 86_400_000 - new Date(certificate.validFrom).getTime())).toBeLessThan(120_000)
+    expect(new Date(certificate.validTo).getTime() - new Date(certificate.validFrom).getTime()).toBe(3651 * 86_400_000)
+    expect(readdirSync(temp)).toEqual([])
+  })
+})
+
+describe("the edge CA's domains", () => {
+  test("are normalized, and anything that would not constrain the CA is refused", async () => {
+    expect(constrainedDomains([".AmazonAWS.com", "amazonaws.com", " example.org. "])).toEqual(["amazonaws.com", "example.org"])
+    expect(() => constrainedDomains([])).toThrow("at least one domain")
+    for (const bad of ["", "com", "*.amazonaws.com", "amazonaws.com, permitted;DNS:example.com", "a b.com", "exa$mple.com", "-bad.example.com", "example.com\nkeyUsage = critical"]) {
+      expect(() => constrainedDomains(["amazonaws.com", bad])).toThrow("not a domain")
+    }
+    await expect(generateCa([])).rejects.toThrow("at least one domain")
+  })
+
+  test("a missing openssl is reported, and nothing is left behind", async () => {
+    await expect(generateCa(["amazonaws.com"], { openssl: join(scratch, "no-such-openssl") })).rejects.toThrow("needs openssl")
+    expect(readdirSync(temp)).toEqual([])
+  })
+})

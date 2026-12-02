@@ -103,6 +103,7 @@ export const t3 = (options: T3Options = {}): WorkspacePlugin => {
     const appLink = `t3code://pair?pairingUrl=${encodeURIComponent(pairingUrl)}`
 
     if (open && autoPair && process.platform === "darwin" && (await run("open", [appLink])).code === 0) {
+      ctx.state.set({ paired: true })
       if (autoConfirm) {
         const origin = /^https?:\/\/[^/#?]+/.exec(pairingUrl)![0]
         const result = await confirmPairing(origin)
@@ -124,6 +125,8 @@ export const t3 = (options: T3Options = {}): WorkspacePlugin => {
       console.log(`\nIf T3 Code didn't add it, paste this into Add environment (valid 15 minutes):\n  ${pairingUrl}`)
       return
     }
+    // Only links were shown: whether it ended up in T3 Code is not known to sbx.
+    if (ctx.state.get().paired !== true) ctx.state.set({ paired: false })
     console.log(`\nPair this workspace in T3 Code (valid 15 minutes): open\n  ${appLink}\nor paste into Add environment:\n  ${pairingUrl}`)
   }
 
@@ -203,7 +206,10 @@ export const t3 = (options: T3Options = {}): WorkspacePlugin => {
     },
     removed: (ctx) => {
       const label = ctx.registry.network?.hostname(ctx.workspace.name) ?? ctx.workspace.name
-      ctx.say(`transcripts kept in ${join(STATE_DIR, "archive", ctx.workspace.name)}. In T3: Settings → Connections → remove ${label} (T3 can't do this for you).`)
+      // T3 Code has no way to remove a saved connection for you. Say so unless sbx knows it only
+      // ever printed links for this workspace.
+      const hint = ctx.state.get().paired === false ? "" : ` In T3: Settings → Connections → remove ${label} (T3 can't do this for you).`
+      ctx.say(`transcripts kept in ${join(STATE_DIR, "archive", ctx.workspace.name)}.${hint}`)
     },
   }
 }

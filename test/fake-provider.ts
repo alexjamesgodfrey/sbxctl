@@ -1,0 +1,237 @@
+/**
+ * An in-memory sandbox provider for tests. Nothing leaves the process: "sandboxes" are records
+ * that run until terminated, commands are answered by a script, snapshots are ids.
+ *
+ *   const provider = fakeProvider()
+ *   const engine = await Effect.runPromise(makeEngine(profile, store).pipe(Effect.provide(provider.layer)))
+ *   provider.sandboxes[0]!.request   // what the engine asked for
+ *
+ * It is as strict as a real provider where the engine depends on it: a name can be held by one
+ * running sandbox only, a snapshot must exist to be restored, a stopped sandbox runs nothing.
+ */
+import { Effect, Layer } from "effect"
+import type { Capability, ExecResult } from "../src/core/plugin.ts"
+import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type ProviderDefinition, type ProviderSandbox, type SandboxProviderShape } from "../src/core/provider.ts"
+
+export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels"]
+
+export interface ExecCall {
+  /** The sandbox's id. */
+  readonly sandbox: string
+  readonly command: string
+  readonly stdin?: string
+  readonly timeoutSeconds?: number
+}
+
+/**
+ * Answers a command run in a sandbox. What it leaves out is exit code 0 and no output; returning
+ * nothing gives the default answer (see `defaultExec`); throwing makes the exec itself fail.
+ */
+export type ExecScript = (command: string, call: ExecCall) => Partial<ExecResult> | undefined | void
+
+/** Boots complete: the state file says "ready". Everything else succeeds silently. */
+export const defaultExec: ExecScript = (command) => (command.includes("cat /run/sbx/state") ? { stdout: "ready\n" } : {})
+
+export interface UploadedFile {
+  readonly content: string
+  readonly mode: string
+}
+
+/** What a script made by `uploadScript` (core/guest.ts) would write, read back from its text. */
+export const readUpload = (script: string): { readonly files: Map<string, UploadedFile>; readonly flag: string | null; readonly clears: boolean } => {
+  const unquote = (quoted: string) => quoted.slice(1, -1).replaceAll(`'\\''`, "'")
+  const files = new Map<string, UploadedFile>()
+  const block = /^base64 -d > ('.*') <<'SBX_B64'\n([A-Za-z0-9+/=]*)\nSBX_B64\nchmod ([0-7]+) ('.*')$/gm
+  for (const [, path, encoded, mode] of script.matchAll(block)) files.set(unquote(path!), { content: Buffer.from(encoded!, "base64").toString("utf8"), mode: mode! })
+  const flag = /^touch ('.*')\n$/m.exec(script.slice(script.lastIndexOf("\ntouch ") + 1))
+  return { files, flag: flag ? unquote(flag[1]!) : null, clears: /^rm -rf \/run\/sbx\/\*/m.test(script) }
+}
+
+export interface FakeSandbox {
+  readonly id: string
+  /** What it was created with. */
+  readonly request: CreateRequest
+  running: boolean
+  readonly execs: ExecCall[]
+  /** Files written by upload scripts piped to `bash -s`, as the last upload left them. */
+  readonly files: Map<string, UploadedFile>
+  /** Snapshots taken of it, oldest first. */
+  readonly snapshots: string[]
+}
+
+export interface FakeProviderOptions {
+  readonly name?: string
+  readonly description?: string
+  readonly app?: string
+  /** Default: every capability. */
+  readonly capabilities?: Iterable<Capability>
+  readonly exec?: ExecScript
+  readonly secrets?: Readonly<Record<string, Readonly<Record<string, string>>>>
+}
+
+export interface FakeProvider {
+  readonly layer: Layer.Layer<SandboxProvider>
+  /** For a profile's `provider`, as `modal({...})` would be. */
+  readonly definition: ProviderDefinition
+  /** Change it at any time; the engine reads it when it is made. */
+  readonly capabilities: Set<Capability>
+  /** Every create call, including the refused ones. */
+  readonly requests: CreateRequest[]
+  /** Every sandbox created, oldest first; running or not. */
+  readonly sandboxes: FakeSandbox[]
+  /** Every command run, in any sandbox, in order. */
+  readonly execs: ExecCall[]
+  /** Snapshots that exist now. */
+  readonly snapshots: Set<string>
+  readonly deletedSnapshots: string[]
+  readonly secrets: Map<string, Readonly<Record<string, string>>>
+  /**
+   * One line per thing the provider did, in order: "create ws-a", "exec sb-1: <command>",
+   * "snapshot sb-1 -> im-1", "terminate sb-1", "delete im-1". Tests may push their own lines
+   * (from plugin hooks) to see what happened around them.
+   */
+  readonly timeline: string[]
+  /** Replace to script what commands answer. */
+  exec: ExecScript
+  /** The next N creates fail with NameInUse, as when the previous sandbox is still shutting down. */
+  nameInUse: number
+  /** When set, the credentials check fails with this message. */
+  checkError: string | null
+  readonly running: () => FakeSandbox[]
+  readonly sandbox: (id: string | null | undefined) => FakeSandbox | undefined
+  /** The sandbox stops by itself, as on a crash or at the provider's lifetime limit. */
+  readonly kill: (id: string) => void
+}
+
+export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider => {
+  const name = options.name ?? "fake"
+  let sandboxCount = 0
+  let snapshotCount = 0
+  const fake: FakeProvider = {
+    layer: undefined as never, // set below: the service needs `fake`
+    definition: undefined as never,
+    capabilities: new Set(options.capabilities ?? ALL_CAPABILITIES),
+    requests: [],
+    sandboxes: [],
+    execs: [],
+    snapshots: new Set(),
+    deletedSnapshots: [],
+    secrets: new Map(Object.entries(options.secrets ?? {})),
+    timeline: [],
+    exec: options.exec ?? defaultExec,
+    nameInUse: 0,
+    checkError: null,
+    running: () => fake.sandboxes.filter((s) => s.running),
+    sandbox: (id) => fake.sandboxes.find((s) => s.id === id),
+    kill: (id) => {
+      const sandbox = fake.sandbox(id)
+      if (!sandbox) throw new Error(`no fake sandbox ${id}`)
+      sandbox.running = false
+    },
+  }
+
+  const stopped = (sandbox: FakeSandbox, what: string) => new SbxError({ message: `${name} ${what}: sandbox ${sandbox.id} is not running` })
+
+  const wrap = (sandbox: FakeSandbox): ProviderSandbox => ({
+    id: sandbox.id,
+    exec: (command, opts) =>
+      Effect.suspend(() => {
+        if (!sandbox.running) return Effect.fail(stopped(sandbox, "exec"))
+        const call: ExecCall = {
+          sandbox: sandbox.id,
+          command,
+          ...(opts?.stdin !== undefined ? { stdin: opts.stdin } : {}),
+          ...(opts?.timeoutSeconds !== undefined ? { timeoutSeconds: opts.timeoutSeconds } : {}),
+        }
+        sandbox.execs.push(call)
+        fake.execs.push(call)
+        fake.timeline.push(`exec ${sandbox.id}: ${command}`)
+        let answer: Partial<ExecResult>
+        try {
+          answer = fake.exec(command, call) ?? defaultExec(command, call) ?? {}
+        } catch (cause) {
+          return Effect.fail(new SbxError({ message: `${name} exec: ${cause instanceof Error ? cause.message : String(cause)}`, cause }))
+        }
+        const result: ExecResult = { code: answer.code ?? 0, stdout: answer.stdout ?? "", stderr: answer.stderr ?? "" }
+        if (command === "bash -s" && call.stdin !== undefined && result.code === 0) {
+          const upload = readUpload(call.stdin)
+          if (upload.clears) for (const path of [...sandbox.files.keys()]) if (path.startsWith("/run/sbx/")) sandbox.files.delete(path)
+          for (const [path, file] of upload.files) sandbox.files.set(path, file)
+          if (upload.flag) sandbox.files.set(upload.flag, { content: "", mode: "600" })
+        }
+        return Effect.succeed(result)
+      }),
+    alive: Effect.sync(() => sandbox.running),
+    snapshot: Effect.suspend(() => {
+      if (!sandbox.running) return Effect.fail(stopped(sandbox, "snapshot"))
+      const id = `im-${++snapshotCount}`
+      fake.snapshots.add(id)
+      sandbox.snapshots.push(id)
+      fake.timeline.push(`snapshot ${sandbox.id} -> ${id}`)
+      return Effect.succeed(id)
+    }),
+    terminate: Effect.sync(() => {
+      sandbox.running = false
+      fake.timeline.push(`terminate ${sandbox.id}`)
+    }),
+    tunnelUrl: (port) =>
+      Effect.suspend(() =>
+        fake.capabilities.has("tunnels") && sandbox.request.spec.ports?.includes(port)
+          ? Effect.succeed(`https://${sandbox.id}-${port}.${name}.test`)
+          : Effect.fail(new SbxError({ message: `${name} tunnels: port ${port} is not published` })),
+      ),
+  })
+
+  const service: SandboxProviderShape = {
+    name,
+    description: options.description ?? `Fake ${name}`,
+    app: options.app ?? "sbx-test",
+    capabilities: fake.capabilities,
+    check: Effect.suspend(() => (fake.checkError === null ? Effect.void : Effect.fail(new SbxError({ message: fake.checkError })))),
+    create: (request) =>
+      Effect.suspend((): Effect.Effect<ProviderSandbox, SbxError | NameInUse> => {
+        fake.requests.push(request)
+        if (fake.nameInUse > 0) {
+          fake.nameInUse--
+          fake.timeline.push(`create ${request.name}: name in use`)
+          return Effect.fail(new NameInUse({ name: request.name }))
+        }
+        if (fake.running().some((s) => s.request.name === request.name)) {
+          fake.timeline.push(`create ${request.name}: name in use`)
+          return Effect.fail(new NameInUse({ name: request.name }))
+        }
+        if ("snapshot" in request.image && !fake.snapshots.has(request.image.snapshot)) {
+          return Effect.fail(new SbxError({ message: `${name} create: no snapshot ${request.image.snapshot}` }))
+        }
+        const sandbox: FakeSandbox = { id: `sb-${++sandboxCount}`, request, running: true, execs: [], files: new Map(), snapshots: [] }
+        fake.sandboxes.push(sandbox)
+        fake.timeline.push(`create ${request.name}`)
+        return Effect.succeed(wrap(sandbox))
+      }),
+    find: (id) =>
+      Effect.sync(() => {
+        const sandbox = fake.sandbox(id)
+        return sandbox?.running ? wrap(sandbox) : null
+      }),
+    deleteSnapshot: (id) =>
+      Effect.suspend(() => {
+        if (!fake.snapshots.delete(id)) return Effect.fail(new SbxError({ message: `${name} delete snapshot: no snapshot ${id}` }))
+        fake.deletedSnapshots.push(id)
+        fake.timeline.push(`delete ${id}`)
+        return Effect.void
+      }),
+    hasSecret: (secret) => Effect.sync(() => fake.secrets.has(secret)),
+    putSecret: (secret, values) => Effect.sync(() => void fake.secrets.set(secret, { ...values })),
+    readSecret: (secret) =>
+      Effect.suspend(() => {
+        const values = fake.secrets.get(secret)
+        return values ? Effect.succeed(values) : Effect.fail(new SbxError({ message: `${name} secrets: no secret named ${secret}` }))
+      }),
+    identity: (sidecar) =>
+      Effect.succeed({ issuer: `https://oidc.${name}.test`, audience: `${name}-audience`, subjects: [`${name}:${service.app}:${sidecar}`], account: `${name}-account` }),
+  }
+
+  const layer = Layer.succeed(SandboxProvider, service)
+  Object.assign(fake, { layer, definition: { kind: "provider", name, description: service.description, layer } satisfies ProviderDefinition })
+  return fake
+}

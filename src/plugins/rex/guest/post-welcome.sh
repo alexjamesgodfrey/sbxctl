@@ -5,7 +5,7 @@
 #   ├ agent 2 ┤   editor     │   welcome prompt. Right: the editor in the repo, full height.
 #   └─────────┴──────────────┘   (Repo panes are added under the editor by post-panes.)
 #
-# The agents come from /run/sbx/agents.json ([{label, command}, ...]) and the editor from
+# The agents come from /run/sbx/agents.json ([{id, command}, ...]; the id labels the pane) and the editor from
 # SBX_EDITOR_COMMAND, so this script knows no agent or editor by name. Failures are logged,
 # never fatal.
 set -uo pipefail
@@ -19,8 +19,8 @@ export REX_SERVER=unix:///run/rex/server.sock
 SESSION="$SBX_NAME"; WD="$SBX_WORKDIR"; PROMPT="${SBX_WELCOME_PROMPT:-hello world}"
 EDITOR_CMD="${SBX_EDITOR_COMMAND:-}"; EDITOR_LABEL="${SBX_EDITOR_LABEL:-editor}"
 
-mapfile -t labels < <(jq -r '.[].label' /run/sbx/agents.json 2>/dev/null)
-agent_cmd() { echo "$(jq -r --arg l "$1" '.[] | select(.label == $l) | .command' /run/sbx/agents.json) $(printf %q "$PROMPT")"; }
+mapfile -t labels < <(jq -r '.[].id' /run/sbx/agents.json 2>/dev/null)
+agent_cmd() { echo "$(jq -r --arg l "$1" '.[] | select(.id == $l) | .command' /run/sbx/agents.json) $(printf %q "$PROMPT")"; }
 
 if rex session ls 2>/dev/null | awk 'NR>1{print $1}' | grep -qx "$SESSION"; then
   echo "[welcome] rex session $SESSION exists"

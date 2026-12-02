@@ -392,8 +392,8 @@ class Broker:
         """The enabled agents, in the order of the first-boot layout (top to bottom)."""
         w = self.cfg["welcome"]
         known = [
-            {"label": "codex", "name": "Codex", "command": f"codex -m {w['codex_model']}", "t3Provider": "codex", "model": w["codex_model"]},
-            {"label": "claude", "name": "Claude", "command": f"claude --model {w['claude_model']}", "t3Provider": "claudeAgent", "model": w["claude_model"]},
+            {"id": "codex", "label": "codex", "name": "Codex", "command": f"codex -m {w['codex_model']}", "t3Provider": "codex", "model": w["codex_model"]},
+            {"id": "claude", "label": "claude", "name": "Claude", "command": f"claude --model {w['claude_model']}", "t3Provider": "claudeAgent", "model": w["claude_model"]},
         ]
         return [a for a in known if self.cfg["agents"][a["label"]]]
 

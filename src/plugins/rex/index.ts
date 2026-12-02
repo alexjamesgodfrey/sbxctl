@@ -26,7 +26,7 @@ export interface RexOptions {
 }
 
 /** Stand-ins for what the plugin does on this host (tests). */
-export interface RexHost {
+export interface RexOverrides {
   /** Rex.app's host list. Default: the real app, with the options' cli, icon and appRelaunch. */
   readonly hosts?: AppHosts
   /** Wait until `url` answers over HTTPS. */
@@ -55,14 +55,14 @@ const panes = (ctx: WorkspaceContext): PaneInfo[] =>
     Object.hasOwn(ctx.settings.repoPanes, repo) ? ctx.settings.repoPanes[repo]!.map((p) => ({ label: p.label, command: p.command, cwd: `/work/${repo}` })) : [],
   )
 
-export const rex = (options: RexOptions = {}, host: RexHost = {}): WorkspacePlugin => {
+export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): WorkspacePlugin => {
   const port = options.port ?? 8443
   const channel = options.channel ?? "preview"
   let made: AppHosts | undefined
   // Made on first use: the CLI is looked for when it is needed, not when the profile is loaded.
   const hosts = () =>
-    (made ??= host.hosts ?? appHosts({ cli: rexCli(expandHome(options.cli ?? DEFAULT_CLI)), icon: options.icon ?? "globe", relaunch: options.appRelaunch ?? true }))
-  const warm = host.warmTls ?? warmTls
+    (made ??= overrides.hosts ?? appHosts({ cli: rexCli(expandHome(options.cli ?? DEFAULT_CLI)), icon: options.icon ?? "globe", relaunch: options.appRelaunch ?? true }))
+  const warm = overrides.warmTls ?? warmTls
   /** Labels of the workspaces removed by this command, taken out of Rex.app together in `finish`. */
   const removed: string[] = []
 
@@ -89,7 +89,7 @@ export const rex = (options: RexOptions = {}, host: RexHost = {}): WorkspacePlug
           ]
         : []
       return {
-        env: { SBX_REX: "1", SBX_REX_PORT: String(port) },
+        env: { SBX_REX: "1", SBX_REX_PORT: String(port), SBX_REX_CHANNEL: channel },
         files,
         steps: [
           { kind: "boot", order: 70, name: "rex", script: boot },
@@ -100,8 +100,8 @@ export const rex = (options: RexOptions = {}, host: RexHost = {}): WorkspacePlug
         ],
       }
     },
-    // On every boot, not only when pairing: a woken workspace may have a new address, and the
-    // app may have lost the host.
+    // On every boot, not only when pairing: the app may not list the workspace any more, or not
+    // be connected to it.
     ready: async (ctx, sandbox) => {
       const url = await endpoint(ctx, sandbox)
       if (!url) return
