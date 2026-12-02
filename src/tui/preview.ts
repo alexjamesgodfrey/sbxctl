@@ -1,0 +1,158 @@
+/**
+ * The TUI's screens as text, from fixtures: `bun src/tui/preview.ts [SCENARIO...] [--width N]
+ * [--height N]`. Each scenario is a list of keys pressed on a made-up setup; the tests drive the
+ * app the same way. No real workspace is read or touched.
+ */
+import { parseArgs } from "node:util"
+import { createTestRenderer } from "@opentui/core/testing"
+import type { Workspace } from "../core/state.ts"
+import { createTui, type TuiApp } from "./app.ts"
+import { liveDetails, NOW, profiles, scripted, workspaces } from "./fixtures.ts"
+import type { LiveDetails, Profiles, Theme } from "./state.ts"
+
+/** A key by name, text typed a letter at a time, or a wait for what was started to end. */
+type Step = string | { type: string } | { wait: "work" }
+
+export interface Scenario {
+  name: string
+  about: string
+  keys: Step[]
+  /** The first read never ends. */
+  loading?: boolean
+  /** An action prints what it has and never ends. */
+  hang?: boolean
+  /** What reading a workspace gives; an Error is a read that fails. */
+  live?: LiveDetails | Error
+  theme?: Theme
+  /** Frames of animation to let pass before the picture is taken. */
+  frames?: number
+}
+
+/** The cursor starts on api; the list reads api, render, web (work), then blog, notes (personal). */
+const ON = { api: [], render: ["down"], web: ["down", "down"], blog: ["down", "down", "down"], notes: ["down", "down", "down", "down"] } satisfies Record<string, Step[]>
+
+export const SCENARIOS: Scenario[] = [
+  { name: "loading", about: "Opening, before the first read is back", keys: [], loading: true, frames: 12 },
+  { name: "workspaces", about: "Home: every workspace by profile, and the one under the cursor", keys: [] },
+  { name: "asleep", about: "The cursor on a sleeping workspace: other details, other actions", keys: ON.web },
+  { name: "filter", about: "Typing a filter narrows the list", keys: ["/", { type: "blg" }] },
+  { name: "workspace", about: "A workspace opened: its details and its actions under the cursor", keys: ["return"] },
+  { name: "live", about: "Live details, read on request", keys: ["i", { wait: "work" }] },
+  { name: "confirm-wake", about: "Waking shows its command and waits for y", keys: [...ON.web, "w"] },
+  { name: "confirm-remove", about: "Removing wants the workspace's name typed", keys: [...ON.blog, "x", { type: "blo" }] },
+  { name: "new-name", about: "A new workspace: first its name", keys: ["n", { type: "billing" }] },
+  { name: "new-profile", about: "Then its profile, the default one chosen", keys: ["n", { type: "billing" }, "return"] },
+  { name: "new-repo", about: "Then the repo, starting from the profile's own", keys: ["n", { type: "billing" }, "return", "return"] },
+  {
+    name: "new-confirm",
+    about: "And the command it comes to",
+    keys: ["n", { type: "billing" }, "return", "return", "return", { type: "payments" }, "return"],
+  },
+  { name: "running", about: "An action under way, its output streaming in", keys: [...ON.web, "w", "y"], hang: true, frames: 5 },
+  { name: "run-ok", about: "The action finished; the list behind it has been read again", keys: [...ON.web, "w", "y", { wait: "work" }] },
+  { name: "run-refused", about: "sbx refused to remove it and said how to insist", keys: [...ON.blog, "x", { type: "blog" }, "return", { wait: "work" }] },
+  {
+    name: "confirm-force",
+    about: "Insisting asks again, in full",
+    keys: [...ON.blog, "x", { type: "blog" }, "return", { wait: "work" }, "f"],
+  },
+  { name: "logs", about: "Output longer than the screen, scrolled back", keys: ["l", { wait: "work" }, "pageup"] },
+  { name: "profiles", about: "The profiles, one of them not resolving", keys: ["tab"] },
+  { name: "profile-broken", about: "The profile that does not resolve, with why", keys: ["tab", "down", "down"] },
+  { name: "doctor", about: "A profile's doctor finding something to fix", keys: ["tab", "d", { wait: "work" }] },
+  { name: "help", about: "The keys", keys: ["?"] },
+  { name: "light", about: "Home in a light terminal", keys: [], theme: "light" },
+]
+
+export interface World {
+  workspaces: Workspace[]
+  profiles: Profiles
+  now: number
+}
+
+export const fixtureWorld = (): World => ({ workspaces: workspaces(), profiles: profiles(), now: NOW })
+
+/** What a command would have done to the local state, so that reading it again shows it. */
+const apply = (world: World, [verb, ...rest]: string[]) => {
+  const name = rest.find((arg) => !arg.startsWith("-"))
+  const at = world.workspaces.findIndex((ws) => ws.name === name)
+  const ws = world.workspaces[at]
+  const seconds = world.now / 1000
+  if (verb === "up" && ws) world.workspaces[at] = { ...ws, status: "awake", sandboxId: "sb-01FIXTURE0SANDBOX000000002", wokeAt: seconds }
+  if (verb === "up" && !ws && name) {
+    world.workspaces.push({ ...workspaces()[0]!, name, profile: rest[rest.indexOf("-p") + 1] ?? "work", wokeAt: seconds, createdAt: seconds })
+    world.workspaces.sort((a, b) => a.name.localeCompare(b.name))
+  }
+  if (verb === "sleep" && ws) world.workspaces[at] = { ...ws, status: "asleep", sandboxId: null, sleptAt: seconds }
+  if (verb === "rm" && ws && rest.includes("--force")) world.workspaces.splice(at, 1)
+}
+
+const KEY_SEQUENCES: Record<string, string> = { return: "\r", escape: "\x1b", tab: "\t", space: " " }
+
+export const renderScenario = async (scenario: Scenario, width: number, height: number, world: World = fixtureWorld()) => {
+  const setup = await createTestRenderer({ width, height })
+  const ran: string[][] = []
+  const inspected: string[] = []
+  let app: TuiApp | undefined
+  try {
+    app = createTui(
+      setup.renderer,
+      {
+        loadWorkspaces: () => (scenario.loading ? new Promise(() => {}) : Promise.resolve(structuredClone(world.workspaces))),
+        loadProfiles: () => Promise.resolve(structuredClone(world.profiles)),
+        run: async (command, onLine) => {
+          ran.push(command)
+          const { lines, code } = scripted(command)
+          for (const text of scenario.hang ? lines.slice(0, 2) : lines) onLine(text)
+          if (scenario.hang) return new Promise<number>(() => {})
+          if (code === 0) apply(world, command)
+          return code
+        },
+        inspect: async (name) => {
+          inspected.push(name)
+          const live = scenario.live ?? liveDetails()
+          if (live instanceof Error) throw live
+          return live
+        },
+        now: () => world.now,
+      },
+      { animate: false },
+    )
+    if (scenario.theme) app.state.theme = scenario.theme
+    if (scenario.loading) void app.refresh()
+    else await app.refresh()
+    for (const step of scenario.keys) {
+      if (typeof step === "string") await app.press({ name: step, sequence: KEY_SEQUENCES[step] })
+      else if ("type" in step) for (const letter of step.type) await app.press({ name: letter, sequence: letter })
+      else await app.settled()
+    }
+    // Output is drawn a moment after it arrives; let that moment pass.
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    app.tick(scenario.frames ?? 0)
+    await setup.renderOnce()
+    await setup.renderOnce()
+    const logs = setup.renderer.console.getCachedLogs().trim()
+    return { text: setup.captureCharFrame(), app, logs, ran, inspected, world }
+  } finally {
+    app?.dispose()
+    await setup.dispose()
+  }
+}
+
+if (import.meta.main) {
+  const { values, positionals } = parseArgs({
+    args: process.argv.slice(2),
+    allowPositionals: true,
+    options: { width: { type: "string", default: "120" }, height: { type: "string", default: "34" } },
+  })
+  const chosen = positionals.length ? SCENARIOS.filter((scenario) => positionals.includes(scenario.name)) : SCENARIOS
+  if (chosen.length === 0) {
+    console.error(`no such scenario; choose from: ${SCENARIOS.map((scenario) => scenario.name).join(", ")}`)
+    process.exit(2)
+  }
+  for (const scenario of chosen) {
+    const { text } = await renderScenario(scenario, Number(values.width), Number(values.height))
+    console.log(`── ${scenario.name}: ${scenario.about}\n${text}`)
+  }
+  process.exit(0)
+}

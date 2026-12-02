@@ -16,10 +16,6 @@ export interface GatewayOptions {
   readonly openaiBaseUrl?: string
   /** `host:port` on the tailnet to make reachable inside sandboxes, at the same name. */
   readonly forwards?: ReadonlyArray<string>
-  /** Only where `sbx gateway` runs: the model proxy it forwards to, its port, and the key file. */
-  readonly upstream?: string
-  readonly port?: number
-  readonly keyFile?: string
 }
 
 export const gateway = (options: GatewayOptions): WorkspacePlugin => ({

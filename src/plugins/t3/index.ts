@@ -168,7 +168,9 @@ export const t3 = (options: T3Options = {}): WorkspacePlugin => {
     activity: async (ctx, sandbox) => {
       const list = await threads(ctx, sandbox)
       if (!list) return null
-      if (list.some((t) => t.status === "running" || t.pendingBackgroundTasks)) return "busy"
+      // T3 lists pending background tasks as an array, empty when there are none.
+      const pending = (t: Thread) => (Array.isArray(t.pendingBackgroundTasks) ? t.pendingBackgroundTasks.length > 0 : Boolean(t.pendingBackgroundTasks))
+      if (list.some((t) => t.status === "running" || pending(t))) return "busy"
       const stamps = list.filter((t) => t.updatedAt).map((t) => new Date(t.updatedAt!).getTime())
       // No threads yet: nothing has happened since it woke, which the engine already counts from.
       return stamps.length ? new Date(Math.max(...stamps)) : new Date(0)

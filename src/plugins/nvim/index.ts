@@ -43,7 +43,7 @@ export const nvim = (options: NvimOptions = {}): WorkspacePlugin => {
         ctx.say(`no nvim config at ${configDir}; workspaces get plain nvim`)
       }
       return {
-        env: { SBX_NVIM: "1", SBX_NVIM_VERSION: version, SBX_EDITOR_LABEL: "nvim", SBX_EDITOR_COMMAND: "nvim ." },
+        env: { SBX_NVIM: "1", SBX_NVIM_VERSION: version },
         files,
         steps: [{ kind: "boot", order: 50, name: "nvim", script: boot }],
       }

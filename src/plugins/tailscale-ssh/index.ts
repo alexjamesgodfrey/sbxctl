@@ -36,6 +36,7 @@ export const tailscaleSsh = (options: TailscaleSshOptions): WorkspacePlugin => {
       const state = ctx.state.get()
       // With no snapshot there is no device identity to reuse (see the tailscale plugin).
       const registered = state.registered === true && !ctx.workspace.firstBoot
+      if (!registered && ctx.planning) key = "(minted at boot)"
       if (!registered && !ctx.planning) {
         if (typeof state.nodeId === "string") {
           await deleteDevice(access, state.nodeId).catch(() => {})

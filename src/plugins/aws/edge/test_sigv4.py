@@ -12,7 +12,7 @@ from botocore.auth import S3SigV4Auth, SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
 
-spec = importlib.util.spec_from_file_location("edge", Path(__file__).parents[1] / "src" / "plugins" / "aws" / "edge" / "edge.py")
+spec = importlib.util.spec_from_file_location("edge", Path(__file__).with_name("edge.py"))
 edge = importlib.util.module_from_spec(spec)
 sys.modules["edge"] = edge
 spec.loader.exec_module(edge)

@@ -197,7 +197,7 @@ Settings that belong to the profile itself rather than to a plugin:
 | `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for the old sandbox to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
 | `sbx sleep NAME` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s) |
 | `sbx reap` | sleep the workspaces that have been idle for `idle_minutes` (30), or are within 30 minutes of the provider's lifetime limit. All profiles, or one with `-p P` |
-| `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the workspace is asleep (`--force` to override); copies transcripts, deletes the sandbox, snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host |
+| `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the workspace is asleep (`--force` to override); copies transcripts, deletes the sandbox, snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
 | `sbx ls` | every workspace of every profile: profile, status, since when, repo |
 | `sbx pair NAME [--no-open]` | pair it with T3 Code again |
 | `sbx logs NAME [-n LINES]` | the boot log (with the time each boot step took), T3's and tailscaled's |
@@ -228,8 +228,8 @@ api (profile work, Modal acme/dev)
   one-shot values minted at boot: none (shown only when it would mint)
 ```
 
-`--json` has everything: each image layer's commands, every environment value (placeholders only) and
-the files uploaded for a boot.
+`--json` has everything: each image layer's commands, every environment value (settings and
+placeholders, never a credential) and the files uploaded for a boot.
 
 Snapshots are kept with no TTL (Modal's default is 30 days); the two newest per workspace are kept.
 Transcripts of every sleep and rm are kept on the broker at `~/.local/state/sbx/archive/<name>/`.
@@ -387,7 +387,7 @@ preferences, which a Rex update could change.
   OIDC token (no stored keys). In the main container `libnss_sbx` (`src/plugins/aws/nss_sbx.c`) resolves
   `*.amazonaws.com` to the sidecar, which terminates TLS with a CA that only the sandbox trusts. The CA is
   name-constrained to `amazonaws.com`. The sidecar discards the placeholder signature and re-signs with
-  the real credentials. The re-signer is tested against botocore (`tests/test_sigv4.py`).
+  the real credentials. The re-signer is tested against botocore (`src/plugins/aws/edge/test_sigv4.py`).
   Only requests signed with the placeholder key are re-signed. A request signed with a real key (for
   example credentials a program got from `sts:AssumeRole`, or a URL presigned by AWS such as an ECR layer
   download) passes through untouched.
@@ -588,7 +588,7 @@ bun test
 The edge sidecar's signer is Python, and is checked against botocore:
 
 ```sh
-uv run --with pytest --with botocore --with aiohttp --with cryptography python -m pytest tests/test_sigv4.py
+uv run --with pytest --with botocore --with aiohttp --with cryptography python -m pytest src/plugins/aws/edge/test_sigv4.py
 ```
 
 ## Development
@@ -610,7 +610,7 @@ src/providers/          modal, docker
 src/plugins/<name>/     one directory per built-in plugin: index.ts and its guest/ scripts
 src/plugins/aws/edge/   the edge sidecar. It stays in Python on purpose: it runs in its own container
 test/                   bun tests, and fake-provider.ts, the in-memory provider they use
-tests/test_sigv4.py     the edge signer against botocore
+src/plugins/aws/edge/test_sigv4.py     the edge signer against botocore
 examples/               config in both forms, setup scripts, a plugin (plugin-dotfiles)
 docs/plugins.md         writing plugins and providers
 ```

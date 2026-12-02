@@ -4,7 +4,14 @@
  * the editor), and the panes configured for its repos are started on every boot.
  */
 import { expandHome, run, sleep } from "../../core/host.ts"
-import type { GuestFile, PaneInfo, SandboxHandle, WorkspaceContext, WorkspacePlugin } from "../../core/plugin.ts"
+import type { GuestFile, SandboxHandle, WorkspaceContext, WorkspacePlugin } from "../../core/plugin.ts"
+
+/** A repo pane as the sandbox gets it: a terminal in the repo with its command typed in. */
+interface PaneInfo {
+  readonly label: string
+  readonly command: string
+  readonly cwd: string
+}
 import { appHosts, rexCli, type AppHosts } from "./apphosts.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import panesSh from "./guest/panes.sh" with { type: "text" }
@@ -89,7 +96,13 @@ export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): Wor
           ]
         : []
       return {
-        env: { SBX_REX: "1", SBX_REX_PORT: String(port), SBX_REX_CHANNEL: channel },
+        env: {
+          SBX_REX: "1",
+          SBX_REX_PORT: String(port),
+          SBX_REX_CHANNEL: channel,
+          // The editor pane of the first-boot layout, if a plugin offers an editor.
+          ...(ctx.registry.editor ? { SBX_EDITOR_LABEL: ctx.registry.editor.label, SBX_EDITOR_COMMAND: ctx.registry.editor.command } : {}),
+        },
         files,
         steps: [
           { kind: "boot", order: 70, name: "rex", script: boot },

@@ -78,7 +78,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const provider = yield* SandboxProvider
     const settings = profile.settings
     const plugins: ReadonlyArray<WorkspacePlugin> = [workspacePlugin(), ...profile.plugins]
-    const registry: Registry = { agents: [], forwards: [], panes: [] }
+    const registry: Registry = { agents: [], forwards: [] }
     const pctx: ProfileContext = {
       profile: { name: profile.name, dir: profile.dir },
       settings,
@@ -246,12 +246,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           const chosen = options.repo ?? settings.repo
           const repo = chosen ? repoUrl(chosen) : null
           // Fail before creating anything if a plugin can't do its part (e.g. join its tailnet).
-          const draft: Workspace = {
-            name, profile: profile.name, repo, branch: options.branch ?? null, workdir: `/work/${repoDirname(repo)}`, status: "new",
-            sandboxId: null, snapshotId: null, snapshotHistory: [], createdAt: Date.now() / 1000, wokeAt: null, sleptAt: null, plugins: {},
-          }
-          yield* each((p) => p.guest && lift(p.id, () => p.guest!({ ...wctx(p, draft, { firstBoot: true, planning: true }), state: { get: () => ({}), set: () => {} } })))
-          ws = store.create(name, profile.name, repo, options.branch ?? null, draft.workdir)
+          yield* each((p) => p.preflight && lift(p.id, () => p.preflight!(pctx)))
+          ws = store.create(name, profile.name, repo, options.branch ?? null, `/work/${repoDirname(repo)}`)
           say(`created workspace ${name} in profile ${profile.name}`)
         } else if (ws.profile !== profile.name) {
           return yield* fail(`${name} belongs to profile ${ws.profile}, not ${profile.name}`)

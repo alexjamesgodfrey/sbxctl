@@ -1,0 +1,227 @@
+/**
+ * The TUI itself: one state object, redrawn whole after anything changes it. Everything outside
+ * comes in as `deps` (the workspaces, the profiles, running a command, reading a workspace, the
+ * clock), so the same app runs against the real CLI (live.ts) and against fakes in tests.
+ */
+import type { CliRenderer } from "@opentui/core"
+import type { Workspace } from "../core/state.ts"
+import {
+  appendOutput,
+  type Effect,
+  handleKey,
+  initialState,
+  type Key,
+  type LiveDetails,
+  loaded,
+  pasteText,
+  type Profiles,
+  refused,
+  select,
+  type Theme,
+  type TuiState,
+} from "./state.ts"
+import { boundScroll, view } from "./view.ts"
+
+export interface TuiDeps {
+  /** Every workspace in the local state. Cheap: it is read again every few seconds. */
+  loadWorkspaces(): Promise<Workspace[]>
+  loadProfiles(): Promise<Profiles>
+  /** Run the CLI with these arguments, calling `onLine` for each line it prints; resolves to its exit code. */
+  run(command: string[], onLine: (line: string) => void): Promise<number>
+  /** What runs in an awake workspace. One command in its sandbox, so only ever on request. */
+  inspect(name: string): Promise<LiveDetails>
+  now(): number
+}
+
+export interface TuiApp {
+  state: TuiState
+  draw(): void
+  /** Read the configuration and the workspaces again, and show that it is being done. */
+  refresh(): Promise<void>
+  /** Read the workspaces again, quietly. */
+  reread(): Promise<void>
+  press(key: Partial<Key> & { name: string }): Promise<void>
+  paste(text: string): void
+  /** Resolves once the action and the reads under way are done. */
+  settled(): Promise<void>
+  tick(frames?: number): void
+  dispose(): void
+}
+
+export const FRAME_MS = 80
+
+const said = (error: unknown) =>
+  (error instanceof Error ? error.message : String(error)).split("\n").find((text) => text.trim()) ?? "unknown error"
+
+export const createTui = (renderer: CliRenderer, deps: TuiDeps, options: { onQuit?: () => void; animate?: boolean } = {}): TuiApp => {
+  const state = initialState(deps.now())
+  state.theme = renderer.themeMode ?? "dark"
+  const onTheme = (theme: Theme) => {
+    state.theme = theme
+    draw()
+  }
+  renderer.on("theme_mode", onTheme)
+  let work: Promise<unknown> = Promise.resolve()
+  const track = (task: Promise<unknown>) => {
+    work = Promise.all([work, task])
+  }
+  let pending: ReturnType<typeof setTimeout> | undefined
+  let animation: ReturnType<typeof setInterval> | undefined
+  let disposed = false
+  const moving = () =>
+    state.loading || state.run?.status === "running" || Object.values(state.live).some((live) => live.status === "reading")
+
+  const draw = () => {
+    if (disposed) return
+    state.now = deps.now()
+    boundScroll(state, renderer.width, renderer.height)
+    for (const child of renderer.root.getChildren()) {
+      renderer.root.remove(child)
+      child.destroyRecursively()
+    }
+    renderer.root.add(view(state, renderer.width, renderer.height))
+    renderer.requestRender()
+  }
+
+  const tick = (frames = 1) => {
+    state.frame += frames
+    draw()
+  }
+
+  /** Spinners turn only while something is under way; an idle screen is not redrawn. */
+  const animate = () => {
+    if (options.animate === false || animation || disposed) return
+    animation = setInterval(() => {
+      if (!moving()) {
+        clearInterval(animation)
+        animation = undefined
+        return
+      }
+      tick()
+    }, FRAME_MS)
+  }
+
+  /** Output can arrive faster than it is worth drawing. */
+  const drawSoon = () => {
+    if (pending || disposed) return
+    pending = setTimeout(() => {
+      pending = undefined
+      draw()
+    }, 50)
+  }
+
+  const refresh = async () => {
+    state.loading = true
+    animate()
+    draw()
+    const [workspaces, profiles] = await Promise.allSettled([deps.loadWorkspaces(), deps.loadProfiles()])
+    state.loading = false
+    state.loadError =
+      workspaces.status === "rejected"
+        ? `Could not read the workspaces: ${said(workspaces.reason)}`
+        : profiles.status === "rejected"
+          ? `Could not read the configuration: ${said(profiles.reason)}`
+          : null
+    if (workspaces.status === "fulfilled") loaded(state, workspaces.value, profiles.status === "fulfilled" ? profiles.value : undefined)
+    draw()
+  }
+
+  const reread = async () => {
+    try {
+      loaded(state, await deps.loadWorkspaces())
+    } catch {
+      // The state is busy for a moment, or gone: the list stays as it was until a read works.
+      return
+    }
+    draw()
+  }
+
+  const execute = ({ action, answers }: Extract<Effect, { kind: "run" }>) => {
+    const run: NonNullable<TuiState["run"]> = {
+      action,
+      command: action.command(answers),
+      lines: [],
+      back: 0,
+      status: "running",
+      startedAt: deps.now(),
+    }
+    state.run = run
+    state.screen = { name: "run", back: state.screen.name === "run" ? state.screen.back : state.screen }
+    animate()
+    track((async () => {
+      let code: number
+      try {
+        code = await deps.run(run.command, (text) => {
+          appendOutput(run, text)
+          drawSoon()
+        })
+      } catch (error) {
+        run.lines.push(`could not start: ${said(error)}`)
+        code = 127
+      }
+      run.exitCode = code
+      run.endedAt = deps.now()
+      run.status = code === 0 ? "ok" : "failed"
+      if (code !== 0) run.forced = refused(action, run.lines)
+      draw()
+      await refresh()
+      const created = action.creates?.(answers)
+      if (created) select(state, created)
+      draw()
+    })())
+  }
+
+  const read = (workspace: string) => {
+    state.live[workspace] = { status: "reading", since: deps.now() }
+    animate()
+    const reading = deps.inspect(workspace).then(
+      (details) => {
+        state.live[workspace] = { status: "read", at: deps.now(), details }
+      },
+      (error) => {
+        state.live[workspace] = { status: "failed", at: deps.now(), error: said(error) }
+      },
+    )
+    track(reading.then(draw))
+  }
+
+  const press = async (raw: Partial<Key> & { name: string }) => {
+    const key: Key = {
+      name: raw.name,
+      ctrl: raw.ctrl ?? false,
+      sequence: raw.sequence ?? (raw.name.length === 1 ? raw.name : ""),
+    }
+    const effect = handleKey(state, key)
+    if (effect.kind === "quit") {
+      options.onQuit?.()
+      return
+    }
+    if (effect.kind === "refresh") {
+      await refresh()
+      return
+    }
+    if (effect.kind === "run") execute(effect)
+    if (effect.kind === "inspect") read(effect.workspace)
+    draw()
+  }
+
+  return {
+    state,
+    draw,
+    refresh,
+    reread,
+    press,
+    paste: (text: string) => {
+      pasteText(state, text)
+      draw()
+    },
+    settled: () => work.then(() => {}),
+    tick,
+    dispose: () => {
+      disposed = true
+      renderer.off("theme_mode", onTheme)
+      clearTimeout(pending)
+      clearInterval(animation)
+    },
+  }
+}

@@ -88,9 +88,21 @@ const withEngine = <A>(root: Root, store: Store, profileName: string, use: (engi
     }).pipe(Effect.provide(profile.provider.layer))
   })
 
+/** The first positional argument, skipping options and the values of those that take one. */
+const VALUE_OPTIONS = new Set(["--repo", "--branch", "-n"])
+const firstPositional = (args: ReadonlyArray<string>): string | undefined => {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (arg === "--") return undefined
+    if (VALUE_OPTIONS.has(arg)) i++
+    else if (!arg.startsWith("-")) return arg
+  }
+  return undefined
+}
+
 /** An existing workspace's own profile wins; else --profile; else the default. */
 const pickProfile = (root: Root, store: Store, parsed: Parsed): string => {
-  const name = parsed.rest.find((a) => !a.startsWith("-"))
+  const name = firstPositional(parsed.rest)
   if (parsed.command && WORKSPACE_COMMANDS.has(parsed.command) && name) {
     const ws = store.get(name)
     if (ws) {
@@ -191,7 +203,7 @@ const main = async (argv: string[]): Promise<number> => {
 
   const profileName = pickProfile(root, store, parsed)
   const name = () => {
-    const first = rest.find((a) => !a.startsWith("-"))
+    const first = firstPositional(rest)
     if (!first) throw fail(`usage: ${PROG} ${command} NAME`)
     return first
   }
@@ -235,7 +247,7 @@ const main = async (argv: string[]): Promise<number> => {
       if (!words.length) throw fail(`usage: ${PROG} run NAME -- COMMAND...`)
       // One word is taken as a shell command line; several are quoted as given.
       const line = words.length === 1 ? words[0]! : words.map((w) => `'${w.replaceAll("'", `'\\''`)}'`).join(" ")
-      return engine((e) => e.run(rest[0]!, line))
+      return engine((e) => e.run(name(), line))
     }
     case "setup":
       return engine((e) => e.setup(name()))
@@ -256,7 +268,7 @@ const main = async (argv: string[]): Promise<number> => {
       console.log(`  boot steps: ${steps("boot")}`)
       console.log(`  after ready: ${steps("post") || "none"}`)
       console.log(`  before sleep: ${steps("stop") || "none"}`)
-      console.log(`  one-shot values minted at boot: ${plan.guest.oneShot.join(", ") || "none (shown only when it would mint)"}`)
+      console.log(`  one-shot values minted at boot: ${plan.guest.oneShot.join(", ") || "none"}`)
       return 0
     }
     case "doctor": {

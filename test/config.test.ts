@@ -178,9 +178,9 @@ describe("config.toml", () => {
     expect(work.context.registry.network?.hostname("t2")).toBe("sbx-t2")
     const given = await Effect.runPromise(work.plan("t2"))
     expect(given.guest.env).toMatchObject({ SBX_TS_HOSTNAME: "sbx-t2", SBX_TS_TAG: "tag:corp-dev" })
-    // Planning joins nothing to the tailnet.
-    expect(derived.guest.oneShot).toEqual([])
-    expect(given.guest.oneShot).toEqual([])
+    // Planning joins nothing to the tailnet: it only names what a boot would mint.
+    expect(derived.guest.oneShot).toEqual(["TS_AUTHKEY"])
+    expect(given.guest.oneShot).toEqual(["TS_AUTHKEY"])
   })
 
   test("profiles do not leak into each other", () => {

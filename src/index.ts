@@ -1,10 +1,11 @@
+/// <reference path="./assets.d.ts" />
 /**
  * sbxctl's public API: what a `sbxctl.config.ts` and a plugin package import.
  *
  *   import { defineConfig, modal, tailscale, github, claude, t3 } from "sbxctl"
  */
 export { defineConfig, type ConfigInput, type ProfileInput } from "./core/config.ts"
-export { fileStep } from "./core/image.ts"
+export { fileStep, orderedSteps } from "./core/image.ts"
 export { definePlugin } from "./core/plugin.ts"
 export type * from "./core/plugin.ts"
 export { SandboxProvider, SbxError, NameInUse, type CreateRequest, type ProviderDefinition, type ProviderSandbox, type SandboxProviderShape } from "./core/provider.ts"

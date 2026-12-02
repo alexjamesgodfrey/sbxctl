@@ -79,7 +79,8 @@ export type Screen =
   | { name: "profiles" }
   | { name: "profile"; profile: string }
   | { name: "run"; back: Screen }
-  | { name: "help"; back: Screen }
+  /** `top`: the first row shown, where the terminal is too short for all of it. */
+  | { name: "help"; back: Screen; top: number }
 
 /** A line of text being typed. */
 export interface Field {
@@ -515,14 +516,15 @@ const move = (state: TuiState, by: Move) => {
     case "profile":
       state.cursor = moved(state.cursor, Math.max(1, itemActions(state).length), by)
       break
+    // How far these scroll depends on the terminal's size, which is not known here: the far end
+    // is left to whoever draws them (view.ts, boundScroll).
     case "run": {
-      // Up is back in the output. How far back there is depends on the terminal's size, so the
-      // far end is left to whoever draws it (see view.ts, scrollLimit).
       const run = state.run!
       run.back = by === "first" ? run.lines.length : by === "last" ? 0 : Math.max(0, run.back - by)
       break
     }
     case "help":
+      state.screen.top = by === "first" ? 0 : by === "last" ? Number.MAX_SAFE_INTEGER : Math.max(0, state.screen.top + by)
       break
   }
 }
@@ -618,7 +620,7 @@ export const handleKey = (state: TuiState, key: Key): Effect => {
     case "r":
       return { kind: "refresh" }
     case "?":
-      if (state.screen.name !== "help") state.screen = { name: "help", back: state.screen }
+      if (state.screen.name !== "help") state.screen = { name: "help", back: state.screen, top: 0 }
       return NONE
     case "o":
       if (state.run && state.screen.name !== "run") state.screen = { name: "run", back: state.screen }

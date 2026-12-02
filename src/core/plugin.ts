@@ -122,12 +122,6 @@ export interface AgentInfo {
   readonly model?: string
 }
 
-export interface PaneInfo {
-  readonly label: string
-  readonly command: string
-  readonly cwd: string
-}
-
 /** How clients reach the sandbox. Offered by the profile's network plugin. */
 export interface NetworkInfo {
   /** "tailscale", "tunnel", ... Steps inside the sandbox see it as SBX_NETWORK. */
@@ -140,10 +134,10 @@ export interface NetworkInfo {
 
 export interface Registry {
   agents: AgentInfo[]
+  /** The editor, for the pane it gets in the first-boot terminal layout. */
   editor?: { label: string; command: string }
   /** `host:port` on the private network that must be reachable from inside the sandbox. */
   forwards: string[]
-  panes: PaneInfo[]
   network?: NetworkInfo
   /** Where agents reach their models when a gateway holds the keys (see plugins/gateway). */
   models?: { anthropicBaseUrl?: string; openaiBaseUrl?: string }
@@ -262,6 +256,9 @@ export interface WorkspacePlugin {
 
   /** Runs first, for every plugin, before any other hook: announce what other plugins may use. */
   readonly register?: (ctx: ProfileContext) => void
+  /** Before a new workspace is created: throw if this plugin can't do its part (for example its
+   * credentials are missing), so that nothing is left half-made. */
+  readonly preflight?: (ctx: ProfileContext) => Awaitable<void>
   /** `sbx doctor`: is everything this plugin needs in place? */
   readonly doctor?: (ctx: ProfileContext) => Awaitable<ReadonlyArray<Finding>>
   readonly commands?: ReadonlyArray<PluginCommand>

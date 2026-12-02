@@ -74,7 +74,7 @@ const fakeProfile = (options: { dir?: string; secrets?: string[]; capabilities?:
         return IDENTITY
       },
     },
-    registry: { agents: [], forwards: [], panes: [] },
+    registry: { agents: [], forwards: [] },
     say: (message) => void said.push(message),
   }
   return { ctx, said, put, identityOf }

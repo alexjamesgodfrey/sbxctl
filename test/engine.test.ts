@@ -451,14 +451,18 @@ describe("up", () => {
     const net: WorkspacePlugin = {
       id: "net",
       kind: "network",
-      guest: (ctx) => {
-        calls.push(ctx.planning ? "asked while planning" : "asked for real")
+      preflight: () => {
+        calls.push("preflight")
         throw new Error("the OAuth client file is missing")
+      },
+      guest: () => {
+        calls.push("guest")
+        return {}
       },
     }
     const { engine, provider, store } = await setup([net])
     expect(await refused(engine.up("api"))).toBe("net: the OAuth client file is missing")
-    expect(calls).toEqual(["asked while planning"])
+    expect(calls).toEqual(["preflight"])
     expect(store.all()).toEqual([])
     expect(provider.requests).toEqual([])
   })

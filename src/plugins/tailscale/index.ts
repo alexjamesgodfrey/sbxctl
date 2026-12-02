@@ -3,7 +3,8 @@
  * it at https://<prefix><workspace>.<tailnet>. The tailnet policy decides what the tag may reach,
  * which is what isolates profiles from each other and from your machines.
  */
-import { run, sleep } from "../../core/host.ts"
+import { join } from "node:path"
+import { CONFIG_DIR, run, sleep } from "../../core/host.ts"
 import type { Finding, ProfileContext, WorkspacePlugin } from "../../core/plugin.ts"
 import { checkCanMint, credentials, deleteDevice, mintAuthKey, type TailnetAccess } from "./api.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
@@ -24,7 +25,7 @@ export const tailscale = (options: TailscaleOptions): WorkspacePlugin => {
   // profiles (a config as code can list it under `defaults.plugins`).
   const accessOf = (ctx: ProfileContext): TailnetAccess => ({
     tag: options.tag || `tag:${ctx.profile.name}-sandbox`,
-    oauthFile: options.oauthFile ?? "~/.config/sbx/tailscale-oauth.json",
+    oauthFile: options.oauthFile || join(CONFIG_DIR, "tailscale-oauth.json"),
   })
   const hostnameOf = (ctx: ProfileContext) => (workspace: string) => `${options.hostnamePrefix ?? `${ctx.profile.name}-`}${workspace}`
   return {
@@ -41,6 +42,7 @@ export const tailscale = (options: TailscaleOptions): WorkspacePlugin => {
         },
       }
     },
+    preflight: (ctx) => void credentials(accessOf(ctx)),
     doctor: async (ctx): Promise<Finding[]> => {
       const access = accessOf(ctx)
       const label = `Tailscale OAuth client can add ${access.tag} devices`
@@ -59,12 +61,11 @@ export const tailscale = (options: TailscaleOptions): WorkspacePlugin => {
       // (a first boot, or one that crashed before its first sleep) there is no identity to reuse.
       const state = ctx.state.get()
       const registered = state.registered === true && !ctx.workspace.firstBoot
-      if (!registered) credentials(access) // fail before anything is created
       if (!registered && !ctx.planning && typeof state.nodeId === "string") {
         await deleteDevice(access, state.nodeId).catch(() => {}) // the device of the sandbox that was lost
         ctx.state.set({ registered: false, nodeId: null })
       }
-      const key = registered || ctx.planning ? undefined : await mintAuthKey(access, ctx.workspace.name)
+      const key = registered ? undefined : ctx.planning ? "(minted at boot)" : await mintAuthKey(access, ctx.workspace.name)
       return {
         env: {
           SBX_NETWORK: "tailscale",

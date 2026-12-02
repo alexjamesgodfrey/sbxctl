@@ -411,7 +411,7 @@ const context = (
     hasSecret: async () => false, putSecret: async () => {}, readSecret: async () => ({}),
     identity: async () => ({ issuer: "", audience: "", subjects: [], account: "" }),
   },
-  registry: { agents: [], forwards: [], panes: [], ...(o.network === null ? {} : { network: o.network ?? tailnet }) },
+  registry: { agents: [], forwards: [], ...(o.network === null ? {} : { network: o.network ?? tailnet }) },
   say: (message) => void o.said?.push(message),
   workspace: { name: workspace, repo: null, branch: null, workdir: `/work/${o.repos?.[0] ?? "work"}`, repos: o.repos ?? [], firstBoot: false },
   state: { get: () => ({}), set: () => {} },

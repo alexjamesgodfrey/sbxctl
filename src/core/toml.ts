@@ -32,10 +32,12 @@ export const DEFAULTS: Record<string, Section> = {
   // "tailscale": the sandbox joins your tailnet. "tunnel": the provider's public TLS tunnel,
   // limited to network.tunnel_allow_cidrs (for testing).
   network: { mode: "tailscale", tunnel_allow_cidrs: [] },
-  tailscale: { tailnet: "", tag: "", hostname_prefix: "", oauth_file: "~/.config/sbx/tailscale-oauth.json" },
+  // oauth_file: default <config dir>/tailscale-oauth.json
+  tailscale: { tailnet: "", tag: "", hostname_prefix: "", oauth_file: "" },
   agents: { claude: true, codex: true },
-  extra_tailnet: { name: "", tailnet: "", tag: "", oauth_file: "", ssh: [] },
+  extra_tailnet: { name: "", tag: "", oauth_file: "", ssh: [] },
   models: { anthropic_base_url: "", openai_base_url: "", tailnet_forwards: [], codex_auth: "gateway", openai_secret: "sbx-openai" },
+  // Read by `sbx gateway` only, on the host that runs it (from [defaults.gateway]).
   gateway: { upstream: "http://127.0.0.1:8317", port: 8318, key_file: "~/.config/sbx/model-key" },
   editor: { nvim: true, nvim_version: "0.12.4", nvim_config: "~/.config/nvim" },
   t3: { auto_pair: true, auto_confirm: true },
@@ -93,7 +95,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
             tailnet: c.tailscale!.tailnet,
             ...(c.tailscale!.tag ? { tag: c.tailscale!.tag } : {}),
             ...(c.tailscale!.hostname_prefix !== "" ? { hostnamePrefix: c.tailscale!.hostname_prefix } : {}),
-            oauthFile: c.tailscale!.oauth_file,
+            ...(c.tailscale!.oauth_file ? { oauthFile: c.tailscale!.oauth_file } : {}),
           })
         : tunnel({ allowCidrs: c.network!.tunnel_allow_cidrs }),
       tailnet && xt.name && tailscaleSsh({ name: xt.name, tag: xt.tag, oauthFile: xt.oauth_file, ssh: xt.ssh }),
@@ -102,9 +104,6 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
           ...(models.anthropic_base_url ? { anthropicBaseUrl: models.anthropic_base_url } : {}),
           ...(models.openai_base_url ? { openaiBaseUrl: models.openai_base_url } : {}),
           forwards: models.tailnet_forwards,
-          upstream: c.gateway!.upstream,
-          port: c.gateway!.port,
-          keyFile: c.gateway!.key_file,
         }),
       c.github!.enabled && github({ secret: c.github!.secret }),
       c.aws!.enabled &&

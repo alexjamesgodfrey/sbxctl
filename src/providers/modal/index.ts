@@ -196,14 +196,15 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         readSecret: (name) =>
           attempt(`reading secret ${name}`, async () => {
             const image = client.images.fromRegistry("debian:bookworm-slim")
-            const base = await client.sandboxes.create(await app(), image, { command: ["env"], cpu: 0.25, memoryMiB: 256, timeoutMs: 120_000 })
+            // NUL-separated, so values with newlines (a PEM key) come back whole.
+            const base = await client.sandboxes.create(await app(), image, { command: ["env", "-0"], cpu: 0.25, memoryMiB: 256, timeoutMs: 120_000 })
             const withSecret = await client.sandboxes.create(await app(), image, {
-              command: ["env"], cpu: 0.25, memoryMiB: 256, timeoutMs: 120_000, secrets: [await client.secrets.fromName(name)],
+              command: ["env", "-0"], cpu: 0.25, memoryMiB: 256, timeoutMs: 120_000, secrets: [await client.secrets.fromName(name)],
             })
             const read = async (sb: Sandbox) => {
               const out = await sb.stdout.readText()
               await sb.wait()
-              return new Map(out.split("\n").filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)] as const))
+              return new Map(out.split("\0").filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)] as const))
             }
             const [plain, secret] = await Promise.all([read(base), read(withSecret)])
             return Object.fromEntries([...secret].filter(([k, v]) => plain.get(k) !== v && !k.startsWith("MODAL_")))

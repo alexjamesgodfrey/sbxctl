@@ -113,7 +113,7 @@ const whileAwake = (ws: Workspace): Action[] => [
 
 const forceRemove = (name: string): Action =>
   on(name, {
-    id: "force-remove",
+    id: "force",
     key: "f",
     label: "Remove without checking T3…",
     effect: `Deletes ${name} without looking for unarchived threads. Any it still has stay in T3 Code's sidebar under an environment that is gone, where they can no longer be archived.`,

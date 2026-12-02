@@ -1,18 +1,128 @@
 # Testing sbx end to end
 
+Two parts. [Without a cloud account](#without-a-cloud-account) runs the lifecycle on local Docker and
+needs only Bun and Docker. The rest is the full checklist on Modal: a workspace that shows up in T3 and
+Rex, with credentials kept outside it.
+
+The unit tests are separate: `bun test`, and for the edge sidecar's signer
+`uv run --with pytest --with botocore --with aiohttp --with cryptography python -m pytest src/plugins/aws/edge/test_sigv4.py`.
+
+## Without a cloud account
+
+A workspace as a container on this machine: no Modal, no tailnet, no credentials. It exercises create,
+run, setup scripts, sleep, wake, the reaper and remove, and it is the quick way to try a plugin of your
+own. Allow about 10 minutes, most of it the first image build. Docker must be running.
+
+### A scratch config
+Config as code, in a directory of its own so nothing touches a real setup:
+```sh
+export SBX_CONFIG_DIR=/tmp/sbx-try/config SBX_STATE_DIR=/tmp/sbx-try/state
+mkdir -p "$SBX_CONFIG_DIR"
+cat > "$SBX_CONFIG_DIR/sbxctl.config.ts" <<'EOF'
+import { defineConfig, dockerLocal, nvim } from "sbxctl"
+
+export default defineConfig({
+  profiles: {
+    local: {
+      provider: dockerLocal(),
+      plugins: [nvim()],
+      cpu: 2,            // the default is 4; Docker refuses more CPUs than it has
+      memoryMiB: 4096,
+    },
+  },
+})
+EOF
+```
+```sh
+sbx profile ls                             # local · local Docker · nvim
+sbx doctor                                 # "local Docker: credentials work" … ready
+sbx plan t1 --repo octocat/Hello-World     # what the sandbox will be made of; creates nothing
+```
+The plan lists the image layers (`base, node, cli-tools, nvim`) and the boot steps (`50-nvim 60-workspace`).
+
+### Create, use, sleep, wake
+```sh
+sbx up t1 --repo octocat/Hello-World
+```
+Expect `created workspace t1 in profile local`, `building the image (the first build takes several
+minutes)`, then `booting`, `cloning`, `ready`, and a last line with the container's id and
+`/work/Hello-World`.
+
+| Command | Expect |
+| --- | --- |
+| `sbx ls` | `t1`, profile `local`, `awake` |
+| `sbx run t1 -- 'hostname; whoami; ls /work/Hello-World'` | `t1`, `root`, `README` |
+| `docker ps --filter label=sbxctl=1` | one container, `ws-t1` |
+| `sbx logs t1` | the boot log, with `[sbx] step nvim: … ms` and `[sbx] step workspace: … ms` |
+| `sbx run t1 -- 'echo kept > /work/Hello-World/NOTE.md'` then `sbx sleep t1` | `t1 asleep (snapshot sha256:…)`; `docker ps` no longer lists it, `docker images sbxctl-snapshot` has the snapshot |
+| `sbx up t1` | `waking t1`, ready in seconds, no clone |
+| `sbx run t1 -- cat /work/Hello-World/NOTE.md` | `kept` |
+
+### Setup scripts
+```sh
+mkdir -p "$SBX_CONFIG_DIR/profiles/local"
+printf '#!/usr/bin/env bash\necho "hello from setup in $SBX_NAME"\n' > "$SBX_CONFIG_DIR/profiles/local/setup.sh"
+sbx setup t1
+```
+It prints that run's log (`----- profile`, `hello from setup in t1`, `----- profile: exit 0`) and
+`setup on t1 succeeded`. From now on the script also runs on every boot.
+
+### Capabilities
+Add a plugin the Docker provider can't serve: import `github` in the config and put `github()` in
+`plugins`. Every command on the profile now stops with
+```
+profile local: the github plugin needs "egress.headerInjection", which the docker provider doesn't have
+```
+The same goes for `aws()`, `docker()`, `tunnel()`, `egressHeader()` and `codex({ auth: "api-key" })`.
+Take it out again.
+
+### A plugin of your own
+The example plugin clones a repo of dotfiles into every workspace. From the sbxctl checkout:
+```sh
+mkdir -p "$SBX_CONFIG_DIR/plugins" && cp -R examples/plugin-dotfiles "$SBX_CONFIG_DIR/plugins/dotfiles"
+```
+In the config, add `import { dotfiles } from "./plugins/dotfiles/index.ts"` and
+`dotfiles({ repo: "octocat/Spoon-Knife" })` to `plugins` (any public repo will do). Then:
+
+| Command | Expect |
+| --- | --- |
+| `sbx plan t1` | boot steps: `50-nvim 60-workspace 62-dotfiles` |
+| `sbx sleep t1 && sbx up t1` | the plugin reaches the existing workspace on its next wake |
+| `sbx run t1 -- ls /root/.dotfiles` | the repo's files |
+| remove `dotfiles(…)` from the config, `sbx sleep t1 && sbx up t1`, `sbx logs t1` | `[sbx] dotfiles is no longer enabled; cleaning up`, and `/root/.dotfiles` is gone |
+
+[docs/plugins.md](docs/plugins.md) explains what the plugin does and how to write one.
+
+### Reaper and clean-up
+No plugin here reports activity, so a workspace counts as idle from the moment it woke. Set
+`idleMinutes: 1` in the profile, wait a minute and run `sbx reap`: `sleeping t1 (idle 1m)`.
+```sh
+sbx rm t1                                       # the container and its snapshots
+docker rmi $(docker images -q sbxctl-image)     # the built image, to get the space back
+rm -rf /tmp/sbx-try; unset SBX_CONFIG_DIR SBX_STATE_DIR
+```
+
+What this leaves untested is everything that needs a capability or a network: credentials at the edge,
+T3 and Rex. That is the rest of this page.
+
+## On Modal
+
 Run everything on the broker host, after the [Setup](README.md#setup) steps, with `sbx doctor -p P`
 saying ready. Below, `P` is a profile, `<prefix>` its hostname prefix (`P-` by default) and `<tailnet>`
-your tailnet. Allow about 20 minutes.
+your tailnet's name (`example.ts.net`). Allow about 20 minutes.
 
 ## 1. Create a workspace
 ```sh
+sbx plan t1 -p P --repo https://github.com/octocat/Hello-World    # optional: what it will be made of
 sbx up t1 -p P --repo https://github.com/octocat/Hello-World
 ```
-The first run builds the image (3–5 min). Expect, in order: `booting`, `starting-t3`, `ready`, the T3
-pairing, `Rex.app is connected to <prefix>t1`, and the workspace URL.
+The first run builds the image (3–5 min). Expect, in order: `booting`, `cloning`, `starting-t3`, `ready`,
+perhaps a wait for the new device's HTTPS certificate, the T3 pairing,
+`Rex.app is connected to <prefix>t1`, and the workspace URL.
 
-Failure? `sbx logs t1` (boot, T3, tailscaled), and the Modal dashboard: P's Modal workspace, its
-environment, app `sbx`.
+Failure? `sbx up` prints the end of the boot log and leaves the sandbox running. `sbx logs t1` (the boot
+with the time each step took, T3, tailscaled), and the Modal dashboard: P's Modal workspace, its
+environment, app `sbx`. `sbx rm t1` to start over.
 
 ## 2. It shows up in T3 and Rex
 - **T3:** `<prefix>t1` appears as an environment with project Hello-World (sbx confirms T3's "Add the
@@ -20,22 +130,27 @@ environment, app `sbx`.
   survives sleep and wake. `sbx pair t1` repeats it; `--no-open` only prints the links.
 - **Rex:** `<prefix>t1` is in Rex.app with a session named `t1`. In a terminal there:
   `hostname; pwd; whoami` → root in `/work/Hello-World`.
+- **`sbx tui`** lists `t1` under profile P as awake, with the same actions as the commands below.
 
 ## 3. Credentials stay outside
 Start a thread on `<prefix>t1` and say hi: a reply proves the model path. Then run these in a Rex
-terminal (or `sbx run t1 -- bash -lc '…'`):
+terminal (or `sbx run t1 -- '…'`):
 
 | Command | Expect |
 | --- | --- |
 | `env \| grep -iE 'token\|secret\|key'` | only `sbx-placeholder…` / `AKIASBXPLACEHOLDER00` values |
 | `gh api user --jq .login` | your GitHub login (if GitHub is enabled) |
 | `git ls-remote https://github.com/<org>/<private-repo> \| head -1` | a commit hash |
-| `aws sts get-caller-identity` | `…assumed-role/sbx-<modal profile>-<env>/sbx-t1` (if AWS is enabled) |
+| `aws sts get-caller-identity` | `…assumed-role/<role>/sbx-t1`, where `<role>` is `sbx-P` unless you named it (if AWS is enabled) |
 | `claude -p "say ok" </dev/null` | `ok` (if Claude is enabled) |
 | `codex exec --skip-git-repo-check "say ok" </dev/null` | `ok` (if Codex is enabled) |
-| `timeout 6 tailscale nc <model-host> 8318 </dev/null && echo reachable` | `reachable` (the model proxy) |
-| `timeout 6 tailscale nc <model-host> 22 </dev/null \|\| echo blocked` | `blocked` |
+| `timeout 6 tailscale nc <gateway-host> 8318 </dev/null && echo reachable` | `reachable` (the model gateway) |
+| `timeout 6 tailscale nc <gateway-host> 22 </dev/null \|\| echo blocked` | `blocked` |
 | `timeout 6 tailscale nc <broker-host> 22 </dev/null \|\| echo blocked` | `blocked` (none of your machines) |
+
+On the broker host, `sbx plan t1 --json | jq .sandbox.env` prints every environment value the sandbox is
+created with: placeholders and settings, no credential. On the gateway host, `sbx gateway` has logged a
+line for each model request.
 
 With two profiles, also check that a sandbox of one can't reach a sandbox of the other the same way.
 
@@ -47,24 +162,31 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
    `cat /work/Hello-World/NOTE.md` prints `kept`. No new pairing and no new Rex host.
 
 ## 5. Idle reaper
-1. Set `[defaults.sandbox] idle_minutes = 2` in `~/.config/sbx/config.toml`. Make sure no thread is running.
-2. Wait about 4 minutes. `sbx ls` shows `asleep`; `tail ~/.local/state/sbx/reap.log` shows why.
+1. Set `[defaults.sandbox] idle_minutes = 2` in `~/.config/sbx/config.toml` (`idleMinutes: 2` in
+   `sbxctl.config.ts`). Make sure no thread is running.
+2. Wait about 4 minutes. `sbx ls` shows `asleep`; `tail ~/.local/state/sbx/reap.log` shows why
+   (`sleeping t1 (idle 2m)`).
 3. Set `idle_minutes` back. `sbx up t1` to continue.
 
-## 6. Setup scripts, repo panes, Docker (optional)
+## 6. Setup scripts, repo panes, Docker, agents (optional)
 - **Setup:** create `~/.config/sbx/profiles/P/setup.sh` (see `examples/setup.sh`) and/or
   `profiles/P/repos/Hello-World/setup.sh` (see `examples/repo-setup.sh`), then `sbx setup t1`: it prints the
-  log and exit code. They also run on every boot; check `/var/lib/sbx/setup-status`.
-- **Panes:** add `[profiles.P.repo.Hello-World] panes = [{ label = "dev", command = "python3 -m http.server 8000" }]`,
+  log, and its exit status is the scripts'. They also run on every boot; check `/var/lib/sbx/setup-status`.
+- **Panes:** add `[profiles.P.repo.Hello-World] panes = [{ label = "dev", command = "python3 -m http.server 8000" }]`
+  (`repoPanes: { "Hello-World": [{ label: "dev", command: "python3 -m http.server 8000" }] }`),
   then `sbx sleep t1 && sbx up t1`. The Rex session gets a `dev` pane running the command;
   `sbx run t1 -- cat /var/log/sbx-panes.log` shows what was started. Sleep and wake again: it is running again.
-- **Docker:** add `[profiles.P.sandbox] docker = true`, then `sbx sleep t1 && sbx up t1` (the first wake
-  installs Docker). `sbx run t1 -- docker run -d --name web -p 127.0.0.1:8080:80 nginx:alpine`, sleep and
+- **Docker:** add `[profiles.P.sandbox] docker = true` (`docker()`), then `sbx sleep t1 && sbx up t1` (the
+  first wake installs Docker). `sbx run t1 -- docker run -d --name web -p 127.0.0.1:8080:80 nginx:alpine`, sleep and
   wake once more: `sbx run t1 -- docker ps` shows `web` up again.
+- **An agent off and on:** set `[profiles.P.agents] codex = false` (or take `codex()` out of the list),
+  then `sbx sleep t1 && sbx up t1`. `sbx logs t1 -n 200` shows `codex is no longer enabled; cleaning up`,
+  `sbx run t1 -- 'command -v codex || echo gone'` prints `gone`, and its T3 provider and Rex pane are
+  off. Turn it back on, sleep and wake: `codex` is back.
 
 ## 7. Remove it
 1. `sbx rm t1` refuses while T3 still lists threads, and names them. Archive them in T3 (the workspace
-   must be awake) or pass `--force`.
+   must be awake: asleep, `sbx rm` can't check and refuses too) or pass `--force`.
 2. It deletes the sandbox, its snapshots, its tailnet devices and the Rex host, and keeps the transcripts
    in `~/.local/state/sbx/archive/t1/`.
 3. T3 → Settings → Connections → remove `<prefix>t1` (T3 can't do this for you).
@@ -72,12 +194,16 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
 ## Where to look
 | What | Where |
 | --- | --- |
-| Boot, T3 and Tailscale logs in a workspace | `sbx logs NAME` |
+| What a workspace's sandbox is made of | `sbx plan NAME` (`--json` for everything) |
+| Is a profile ready | `sbx doctor -p P` |
+| Boot (with each step's time), T3 and Tailscale logs in a workspace | `sbx logs NAME` |
 | Setup scripts | `sbx run NAME -- cat /var/log/sbx-setup.log` |
+| First-boot layout and threads | `sbx run NAME -- cat /var/log/sbx-welcome.log` |
 | Repo panes | `sbx run NAME -- cat /var/log/sbx-panes.log` |
 | Docker | `sbx run NAME -- tail /var/log/dockerd.log` |
-| What sleep stopped, and how long each step took | `sbx run NAME -- tail /var/log/sbx-stop.log` |
+| What sleep stopped, and when | `sbx run NAME -- tail /var/log/sbx-stop.log` |
 | Rex server log in a workspace | `sbx run NAME -- tail -50 /var/log/rex.log` |
 | Reaper | `~/.local/state/sbx/reap.log` (broker host) |
+| Model requests | the output of `sbx gateway` (gateway host) |
 | AWS edge | Modal dashboard → app `sbx` → the sandbox → container `edge` |
-| Workspaces | `sbx ls`; Modal dashboard → P's workspace / environment / `sbx` |
+| Workspaces | `sbx ls`, `sbx tui`; Modal dashboard → P's workspace / environment / `sbx` |

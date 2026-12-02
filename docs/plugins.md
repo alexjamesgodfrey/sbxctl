@@ -112,11 +112,12 @@ and what happens next depends on the hook:
 
 | Hooks | A failure |
 | --- | --- |
-| `sandbox`, `guest`, `beforeRemove`, a command's `run` | stops the command with that message |
+| `sandbox`, `guest`, `beforeRemove` | stops the command with that message |
 | `afterBoot`, `ready`, `beforeSleep`, `removed`, `finish` | is printed as a warning; the command goes on |
 | `doctor` | becomes a `fix` finding, `<plugin id>: check failed` |
 | `info` | prints no lines for that plugin |
 | `activity` | counts as `null` |
+| a command's `run` | ends the command with the message as thrown, and exit status 1 |
 
 ### When they run
 
@@ -237,9 +238,10 @@ profile is accepted and the provider fails later, when it creates the sandbox. D
 | `files` | `{ path, content, mode? }`, written before the boot. The mode defaults to `"600"`. |
 | `steps` | `{ kind, order?, name, script }`. See [Guest steps](#guest-steps). |
 
-Two plugins providing the same path is an error. Put your files under `/run/sbx/<plugin>/`. Everything in
-`/run/sbx` is replaced on every boot and removed before the snapshot; what must survive sleep belongs in
-`/var/lib/sbx` (or anywhere else on the filesystem).
+Two plugins providing the same path is an error, and so is providing one of sbxctl's own
+(`/run/sbx/boot.sh`, `/run/sbx/stop.sh`, `/run/sbx/env`). Put your files under `/run/sbx/<plugin>/`.
+Everything in `/run/sbx` is replaced on every boot and removed before the snapshot, so a step that needs
+something to survive sleep writes it to `/var/lib/sbx` (or anywhere else on the filesystem).
 
 ## Guest steps
 
@@ -264,8 +266,8 @@ wake, with no image rebuild.
 | `stop` | on `sbx sleep`, in order, before the snapshot (not on `sbx rm`) | `bash`, started fresh by the broker | ignored. All stop steps together have 180 seconds. |
 | `off` | once, at the start of the first boot on which the plugin is no longer in the profile | `bash` | a warning |
 
-`NN` is the step's `order` as two digits (0–99, default 50); steps with the same number run in name
-order. `off` steps have no order. Use the plugin's id as the name of its steps, the `off` step above all:
+`NN` is the step's `order` as two digits: a whole number from 0 to 99 (anything else is refused), 50
+when left out. Steps with the same number run in name order. `off` steps have no order. Use the plugin's id as the name of its steps, the `off` step above all:
 its name is what the runner matches from boot to boot, and what it logs (`<name> is no longer enabled`).
 
 ### Ordering
