@@ -1,0 +1,58 @@
+# <repo>/.github/workflows/preview.yml: a preview workspace per pull request, made by CI.
+#
+# The runner is a broker host like a developer's machine. It needs what one has:
+#   SBX_CONFIG_TOML   a ~/.config/sbx/config.toml with the profile the repo's profile extends
+#   MODAL_TOML        a ~/.modal.toml with the Modal profile that config names
+#   TAILSCALE_OAUTH   the OAuth client file that may add the profile's tagged devices
+# The profile must be shared (`shared = true`), so that the previews CI makes are the ones
+# people see in `sbx ls`, wake with `sbx up` and join with `sbx up NAME --pair`.
+#
+# Only pull requests from this repository get one: a fork must never run with these secrets.
+name: preview
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, closed]
+
+concurrency:
+  group: preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SBX_TRUST: "1"          # this checkout's .sbxctl/ is the pull request's own
+      SBX_USER: ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install sbxctl
+        run: |
+          git clone --depth 1 https://github.com/<owner>/sbxctl "$RUNNER_TEMP/sbxctl"
+          (cd "$RUNNER_TEMP/sbxctl" && bun install --frozen-lockfile && bun link)
+      - name: Broker configuration
+        run: |
+          mkdir -p ~/.config/sbx && umask 077
+          printf '%s' "$SBX_CONFIG_TOML" > ~/.config/sbx/config.toml
+          printf '%s' "$TAILSCALE_OAUTH" > ~/.config/sbx/tailscale-oauth.json
+          printf '%s' "$MODAL_TOML" > ~/.modal.toml
+        env:
+          SBX_CONFIG_TOML: ${{ secrets.SBX_CONFIG_TOML }}
+          TAILSCALE_OAUTH: ${{ secrets.TAILSCALE_OAUTH }}
+          MODAL_TOML: ${{ secrets.MODAL_TOML }}
+      - name: Make or update the preview
+        if: github.event.action != 'closed'
+        run: sbx preview "$BRANCH" --pr "$PR" --comment --no-open
+        env:
+          BRANCH: ${{ github.head_ref }}
+          PR: ${{ github.event.pull_request.number }}
+      - name: Remove the preview
+        if: github.event.action == 'closed'
+        run: sbx preview rm "pr-$PR" || true
+        env:
+          PR: ${{ github.event.pull_request.number }}

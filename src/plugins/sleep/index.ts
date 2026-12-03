@@ -59,10 +59,12 @@ export const sleep = (options: SleepOptions = {}): WorkspacePlugin => {
   }
   if (!(check >= 5)) throw new Error(`sleep: checkSeconds is at least 5, not ${check}`)
 
-  const idleSeconds = (ctx: ProfileContext) => Math.round((options.idleMinutes ?? ctx.settings.idleMinutes) * 60)
+  // A preview may have a shorter fuse than the workspaces people work in.
+  const idleSeconds = (ctx: ProfileContext, kind: "dev" | "preview" = "dev") =>
+    Math.round(((kind === "preview" ? ctx.settings.preview.idleMinutes : undefined) ?? options.idleMinutes ?? ctx.settings.idleMinutes) * 60)
   const bySelf = (ctx: ProfileContext) => (options.self ?? true) && ctx.provider.capabilities.has("snapshots.onExit")
   const minutes = (seconds: number) => `${Math.floor(seconds / 60)}m`
-  const rule = (ctx: ProfileContext) => `after ${minutes(idleSeconds(ctx))} without use${ignore.length ? ` (not counting ${ignore.join(", ")})` : ""}`
+  const rule = (ctx: ProfileContext, kind: "dev" | "preview" = "dev") => `after ${minutes(idleSeconds(ctx, kind))} without use${ignore.length ? ` (not counting ${ignore.join(", ")})` : ""}`
 
   return {
     id: "sleep",
@@ -76,6 +78,7 @@ export const sleep = (options: SleepOptions = {}): WorkspacePlugin => {
       },
     ],
     guest: (ctx) => {
+      const idle = idleSeconds(ctx, ctx.workspace.kind)
       const probes: GuestStep[] = keepAwake.map(({ name, command }) => ({
         kind: "activity",
         name,
@@ -86,7 +89,7 @@ export const sleep = (options: SleepOptions = {}): WorkspacePlugin => {
       }
       return {
         env: {
-          SBX_SLEEP_IDLE_SECONDS: String(idleSeconds(ctx)),
+          SBX_SLEEP_IDLE_SECONDS: String(idle),
           SBX_SLEEP_IGNORE: ignore.join(" "),
           SBX_SLEEP_LIFETIME_SECONDS: String(lifetimeSeconds(ctx.settings.timeoutHours)),
           SBX_SLEEP_CHECK_SECONDS: String(check),
@@ -99,7 +102,7 @@ export const sleep = (options: SleepOptions = {}): WorkspacePlugin => {
         steps: [{ kind: "post", order: 90, name: "sleep", script: post }, ...probes],
       }
     },
-    info: (ctx) => [bySelf(ctx) ? `sleeps by itself ${rule(ctx)}` : `sleeps ${rule(ctx)}, when \`sbx reap\` runs on this host`],
+    info: (ctx) => [bySelf(ctx) ? `sleeps by itself ${rule(ctx, ctx.workspace.kind)}` : `sleeps ${rule(ctx, ctx.workspace.kind)}, when \`sbx reap\` runs on this host`],
     // The broker's side of the rule. A sandbox that sleeps by itself is given time to do so
     // first, so that the two don't stop it at the same moment.
     activity: async (ctx, sandbox): Promise<Activity> => {

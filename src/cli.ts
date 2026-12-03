@@ -3,22 +3,26 @@
  * sbxctl's command line, also installed as the short alias `sbx`.
  *
  * Every command runs in one profile. Commands on an existing workspace use that workspace's
- * profile; otherwise `-p/--profile`, else the configuration's default profile.
+ * profile; otherwise `-p/--profile`, else the default profile: the repo's, inside a repo that has
+ * a sandbox config of its own (.sbxctl/), else your configuration's.
  */
 import { homedir } from "node:os"
 import { basename } from "node:path"
 import { parseArgs } from "node:util"
 import { Cause, Effect, Exit } from "effect"
-import { loadRoot, type Root } from "./core/config.ts"
+import { loadRepo, loadRoot, loadUser, type Root } from "./core/config.ts"
 import { makeEngine, type Engine } from "./core/engine.ts"
-import { duration, say } from "./core/host.ts"
+import { duration, repoUrl, say } from "./core/host.ts"
 import type { PluginCommand } from "./core/plugin.ts"
+import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
+import { findRepo, forget, pinnedBecause, trust, trustOf } from "./core/repo.ts"
+import { releaseHeld } from "./core/shared.ts"
 import { Store } from "./core/state.ts"
 
 // The name it was run as: shells leave the invoked path in `_`; a compiled binary is its own name.
 const PROG = [process.env.SBXCTL_PROG, basename(process.env._ ?? ""), basename(process.argv[1] ?? ""), basename(process.execPath)].find((n) => n === "sbx" || n === "sbxctl") ?? "sbxctl"
-const WORKSPACE_COMMANDS = new Set(["up", "sleep", "rm", "pair", "logs", "run", "setup", "plan", "activity"])
+const WORKSPACE_COMMANDS = new Set(["up", "sleep", "rm", "pair", "logs", "run", "setup", "plan", "activity", "url"])
 
 const HELP = `usage: ${PROG} [-p PROFILE] COMMAND ...
 
@@ -28,19 +32,23 @@ workspaces
   up NAME [--repo URL] [--branch B] [--pair] [--no-open]   create (in PROFILE) or wake
   sleep NAME                                               snapshot and stop
   rm NAME [MORE...] [--force] [--keep-snapshot]            delete workspaces and what they registered
-  ls                                                       all workspaces, every profile
+  ls                                                       all workspaces, every profile (shared ones: everyone's)
   pair NAME [--no-open]                                    introduce it to T3 Code again
   logs NAME [-n LINES]                                     boot, T3 and network logs
   run NAME -- COMMAND...                                   run a command in a workspace
   setup NAME                                               re-run the setup scripts now
   plan NAME [--repo URL] [--json]                          what its sandbox would be made of
   activity NAME [--json]                                   what is in use in it, and whether it would sleep
+  url NAME                                                 where it and its published ports are reached
+  preview [BRANCH] [--name N] [--pair] [--comment]         a workspace for one branch, at that branch's head
+  preview ls | preview rm NAME... | preview rm --closed    list previews; remove some, or those of closed PRs
   reap                                                     sleep idle workspaces (all profiles unless -p)
   tui                                                      workspaces, profiles and their actions, in the terminal
 
 profiles
   profile ls | profile show NAME                           list profiles, or show one resolved
   doctor                                                   check that a profile is ready
+  trust [--base PROFILE] [--revoke]                        use this repo's sandbox config (.sbxctl/) on this machine
 `
 
 interface Parsed {
@@ -141,17 +149,82 @@ const main = async (argv: string[]): Promise<number> => {
     return 0
   }
 
-  const root = await loadRoot()
-  const store = new Store()
   const values = <T extends Record<string, { type: "string" | "boolean"; short?: string; multiple?: boolean }>>(options: T) =>
     parseArgs({ args: rest, options, allowPositionals: true, strict: true })
 
+  // Before the configuration is loaded: this is what lets a repo's config be loaded at all.
+  if (command === "trust") {
+    const v = values({ base: { type: "string" }, revoke: { type: "boolean" } }).values
+    const source = findRepo()
+    if (!source) throw fail("no repo config here: trust is for a repo that has .sbxctl/config.toml or .sbxctl/config.ts")
+    if (v.revoke) {
+      say(forget(source.root) ? `${source.root} is no longer trusted; its profiles are gone from this machine's list` : `${source.root} was not trusted`)
+      return 0
+    }
+    const pinned = pinnedBecause(source)
+    // Read it as trusted, to say what is being agreed to; nothing is remembered if that fails.
+    process.env.SBX_TRUST = "1"
+    const repo = await loadRepo(source, await loadUser())
+    delete process.env.SBX_TRUST
+    const only = repo.names.length === 1 ? repo.names[0]! : undefined
+    const given = v.base?.includes("=") ? Object.fromEntries(v.base.split(",").map((pair) => pair.split("=") as [string, string])) : v.base && only ? { [only]: v.base } : undefined
+    if (v.base && !given) throw fail(`this config has several profiles (${repo.names.join(", ")}): say which builds on what, --base ${repo.names[0]}=PROFILE`)
+    trust(source, repo.names, given)
+    const after = await loadRepo(source, await loadUser())
+    console.log(`trusted ${source.file}`)
+    for (const profileName of after.names) {
+      try {
+        const p = after.profile(profileName)
+        const built = p.base === p.name ? "" : `, built on your profile ${p.base}`
+        console.log(`  ${profileName}: ${p.provider.description}${built}${p.shared ? ", shared" : ""}; plugins: ${p.plugins.map((x) => x.id).join(", ")}`)
+      } catch (e) {
+        console.log(`  ${profileName}: not usable yet: ${text(e)}`)
+      }
+    }
+    console.log(
+      pinned === null
+        ? "\nIt only sets what stays inside the sandbox, so this holds for the clone and its worktrees, whatever the config changes to within that."
+        : `\nBecause ${pinned}, this holds for the config as it is now: when a file under .sbxctl/ changes, sbx asks again.`,
+    )
+    return 0
+  }
+
+  const root = await loadRoot()
+  if (root.untrusted && command !== "ls" && !(command === "profile" && rest[0] === "ls")) {
+    const changed = trustOf(root.untrusted) === "changed"
+    throw fail(
+      `this repo has a sandbox config, ${root.untrusted.file}, that ${changed ? "changed since you trusted it" : "this machine has not been told to trust"}. ` +
+        `It decides what runs in your sandboxes, with your profile's credentials${root.untrusted.kind === "ts" ? ", and it is code that runs on this machine" : ""}. ` +
+        `Read it, then \`${PROG} trust\`. (SBX_REPO=off runs a command without it.)`,
+    )
+  }
+  const store = new Store()
+
+  /** For the shared profiles this machine knows: read what teammates did since. */
+  const syncShared = async () => {
+    const shared = root.names.filter((profileName) => {
+      try {
+        return root.profile(profileName).shared
+      } catch {
+        return false
+      }
+    })
+    await Promise.all(shared.map((profileName) => execute(withEngine(root, store, profileName, (engine) => engine.sync)).catch((e) => say(`warning: ${profileName}: ${text(e)}`))))
+    return shared
+  }
+
   switch (command) {
     case "ls": {
-      console.log(`${"NAME".padEnd(18)} ${"PROFILE".padEnd(12)} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} REPO`)
-      for (const ws of store.all()) {
+      const v = values({ local: { type: "boolean" } }).values
+      if (!v.local) await syncShared()
+      if (root.untrusted) say(`note: this repo's sandbox config (${root.untrusted.file}) is not trusted on this machine; \`${PROG} trust\` to use it`)
+      const all = store.all()
+      const wide = Math.max(18, ...all.map((ws) => ws.name.length))
+      console.log(`${"NAME".padEnd(wide)} ${"PROFILE".padEnd(12)} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} ${"BY".padEnd(10)} REPO`)
+      for (const ws of all) {
         const when = ws.status === "awake" ? ws.wokeAt : (ws.sleptAt ?? ws.createdAt)
-        console.log(`${ws.name.padEnd(18)} ${ws.profile.padEnd(12)} ${ws.status.padEnd(8)} ${since(when).padEnd(12)} ${ws.repo ?? "-"}`)
+        const what = `${ws.repo ?? "-"}${ws.kind === "preview" ? `  (preview of ${ws.branch})` : ""}`
+        console.log(`${ws.name.padEnd(wide)} ${ws.profile.padEnd(12)} ${ws.status.padEnd(8)} ${since(when).padEnd(12)} ${(ws.owner || "-").padEnd(10)} ${what}`)
       }
       return 0
     }
@@ -162,21 +235,34 @@ const main = async (argv: string[]): Promise<number> => {
         const counts = new Map<string, number>()
         for (const ws of store.all()) counts.set(ws.profile, (counts.get(ws.profile) ?? 0) + 1)
         console.log(`${"PROFILE".padEnd(14)} ${"PROVIDER".padEnd(28)} ${"WORKSPACES".padEnd(11)} PLUGINS`)
+        const fromRepos: string[] = []
         for (const profileName of root.names) {
           const mark = profileName === root.defaultProfile ? "*" : " "
           try {
             const p = root.profile(profileName)
             console.log(`${mark}${profileName.padEnd(13)} ${p.provider.description.padEnd(28)} ${String(counts.get(profileName) ?? 0).padEnd(11)} ${p.plugins.map((x) => x.id).join(", ")}`)
+            if (p.repo) fromRepos.push(`  ${profileName}: from ${p.source}${p.base === p.name ? "" : `, built on ${p.base}`}${p.shared ? ", shared" : ""}`)
           } catch (e) {
             console.log(`${mark}${profileName.padEnd(13)} ${text(e)}`)
           }
         }
-        console.log("\n* default profile")
+        console.log(`\n* default profile${root.repo ? " (in this repo)" : ""}`)
+        if (fromRepos.length) console.log(fromRepos.join("\n"))
+        if (root.untrusted) console.log(`\nthis repo's sandbox config (${root.untrusted.file}) is not trusted on this machine; \`${PROG} trust\` to use it`)
         return 0
       }
       if (action === "show" && (name ?? parsed.profile)) {
         const p = root.profile((name ?? parsed.profile)!)
-        console.log(JSON.stringify({ profile: p.name, dir: p.dir, provider: p.provider.description, plugins: p.plugins.map((x) => `${x.id} (${x.kind})`), settings: p.settings }, null, 2))
+        console.log(
+          JSON.stringify(
+            {
+              profile: p.name, source: p.source, ...(p.base === p.name ? {} : { builtOn: p.base }), shared: p.shared, dir: p.dir,
+              provider: p.provider.description, plugins: p.plugins.map((x) => `${x.id} (${x.kind})`), settings: p.settings,
+            },
+            null,
+            2,
+          ),
+        )
         return 0
       }
       throw fail(`usage: ${PROG} profile ls | ${PROG} profile show NAME`)
@@ -184,7 +270,15 @@ const main = async (argv: string[]): Promise<number> => {
 
     case "reap": {
       // All profiles that have something awake, unless one is named. One failing doesn't stop the rest.
+      // A shared profile is always looked at: a teammate may have woken something since.
       const awake = new Set(store.all().filter((ws) => ws.status === "awake").map((ws) => ws.profile))
+      for (const profileName of root.names) {
+        try {
+          if (root.profile(profileName).shared) awake.add(profileName)
+        } catch {
+          // A profile that doesn't resolve has nothing to sweep.
+        }
+      }
       const names = parsed.profile ? [parsed.profile] : [...awake]
       let failed = 0
       await Promise.all(
@@ -287,6 +381,73 @@ const main = async (argv: string[]): Promise<number> => {
       console.log("sleep" in report.verdict ? `would sleep now: ${report.verdict.sleep}` : `stays awake: ${report.verdict.keep}`)
       return 0
     }
+    case "url": {
+      for (const { name: label, url } of await engine((e) => e.urls(name()))) console.log(`${label.padEnd(12)} ${url}`)
+      return 0
+    }
+    case "preview": {
+      const profile = root.profile(profileName)
+      const previews = () => store.all().filter((ws) => ws.profile === profileName && ws.kind === "preview")
+      const slug = (url: string | null) => /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/.exec(url ?? "")?.[1]
+      const noted = (workspace: string) => (store.plugin(workspace, "core").get().preview ?? {}) as { branch?: string; pr?: number }
+
+      if (rest[0] === "ls") {
+        await engine((e) => e.sync)
+        console.log(`${"NAME".padEnd(28)} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} ${"BY".padEnd(10)} ${"PR".padEnd(6)} BRANCH`)
+        for (const ws of previews()) {
+          const when = ws.status === "awake" ? ws.wokeAt : (ws.sleptAt ?? ws.createdAt)
+          const pr = noted(ws.name).pr
+          console.log(`${ws.name.padEnd(28)} ${ws.status.padEnd(8)} ${since(when).padEnd(12)} ${(ws.owner || "-").padEnd(10)} ${(pr ? `#${pr}` : "-").padEnd(6)} ${ws.branch ?? "-"}`)
+        }
+        return 0
+      }
+
+      if (rest[0] === "rm") {
+        const v = parseArgs({ args: rest.slice(1), options: { closed: { type: "boolean" } }, allowPositionals: true, strict: true })
+        await engine((e) => e.sync)
+        let doomed = v.positionals
+        if (v.values.closed) {
+          // Previews of pull requests that were merged or closed. One that can't be asked about stays.
+          doomed = []
+          for (const ws of previews()) {
+            const pr = noted(ws.name).pr
+            const repo = slug(ws.repo)
+            const state = pr && repo ? await pullRequestState(repo, pr) : ""
+            if (state === "MERGED" || state === "CLOSED") doomed.push(ws.name)
+          }
+          if (!doomed.length) say("no preview belongs to a closed pull request")
+        } else if (!doomed.length) throw fail(`usage: ${PROG} preview rm NAME... | ${PROG} preview rm --closed`)
+        for (const workspace of doomed) {
+          if (store.get(workspace)?.kind !== "preview") throw fail(`${workspace} is not a preview; \`${PROG} rm ${workspace}\` removes a workspace`)
+        }
+        // A preview is made again from its branch at any time: no question about threads in it.
+        await engine((e) => Effect.forEach(doomed, (workspace) => e.rm(workspace, { force: true }), { discard: true }))
+        return 0
+      }
+
+      const v = values({ name: { type: "string" }, pr: { type: "string" }, pair: { type: "boolean" }, comment: { type: "boolean" }, "no-open": { type: "boolean" } })
+      if (!profile.settings.repo) throw fail(`profile ${profileName} has no repo to preview: give it one ([workspace] repo), or run this in a repo that has a sandbox config`)
+      const here = root.repo?.root ?? process.cwd()
+      const branch = v.positionals[0] ?? (await currentBranch(here))
+      if (!branch) throw fail(`which branch? \`${PROG} preview BRANCH\`, or run it in a checkout that is on one`)
+      const head = await remoteHead(repoUrl(profile.settings.repo), branch)
+      if (!head) throw fail(`${branch} is not on ${profile.settings.repo}: a preview is made from what was pushed, so push the branch first`)
+      if (!v.positionals[0] && (await localHead(here)) !== head) say(`note: your checkout of ${branch} differs from what is pushed (${head.slice(0, 7)}); the preview shows what is pushed`)
+      const pr = v.values.pr ? Number(v.values.pr) : (await pullRequestFor(here, branch))?.number
+      const workspace = v.values.name ?? previewName(branch, pr)
+      await engine((e) => e.preview(workspace, { branch, ...(pr ? { pr } : {}), pair: v.values.pair ?? false, open: !v.values["no-open"] }))
+      const urls = await engine((e) => e.urls(workspace))
+      if (v.values.comment) {
+        const repo = slug(repoUrl(profile.settings.repo))
+        if (!pr || !repo) say(`no comment written: ${branch} has no open pull request on GitHub`)
+        else {
+          const idle = profile.settings.preview.idleMinutes ?? profile.settings.idleMinutes
+          const problem = await upsertComment(repo, pr, commentBody({ name: workspace, branch, head, urls, idleMinutes: idle }))
+          say(problem ? `warning: could not comment on #${pr}: ${problem}` : `commented on #${pr}`)
+        }
+      }
+      return 0
+    }
     case "doctor": {
       const profile = root.profile(profileName)
       console.log(`profile ${profile.name}: ${profile.provider.description}`)
@@ -335,6 +496,13 @@ const main = async (argv: string[]): Promise<number> => {
     }),
   )
   return typeof code === "number" ? code : 0
+}
+
+// Interrupted while holding a shared workspace's lock: give it back, so nobody waits for it.
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => {
+    void releaseHeld().finally(() => process.exit(130))
+  })
 }
 
 main(process.argv.slice(2)).then(

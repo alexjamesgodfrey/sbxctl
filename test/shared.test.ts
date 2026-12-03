@@ -1,0 +1,436 @@
+/**
+ * Shared workspaces (src/core/shared.ts): two people, each with their own machine (their own
+ * state database), on one provider account, which keeps the registry both read and write.
+ * Here the "account" is one in-memory provider that both engines use.
+ */
+import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test"
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { Cause, Clock, Duration, Effect, Exit } from "effect"
+import type { Engine } from "../src/core/engine.ts"
+import type { CoreSettings, WorkspacePlugin } from "../src/core/plugin.ts"
+import { SbxError } from "../src/core/provider.ts"
+import type { Store } from "../src/core/state.ts"
+import { ALL_CAPABILITIES, fakeProvider, SHARED, type FakeProvider } from "./fake-provider.ts"
+
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-shared-test-")))
+process.env.SBX_CONFIG_DIR = join(TMP, "config")
+process.env.SBX_STATE_DIR = join(TMP, "state")
+const { makeEngine } = await import("../src/core/engine.ts")
+const state = await import("../src/core/state.ts")
+const EMPTY_DIR = join(TMP, "profile")
+mkdirSync(EMPTY_DIR)
+afterAll(() => rmSync(TMP, { recursive: true, force: true }))
+
+let said: string[] = []
+let stderr: Mock<typeof process.stderr.write>
+let log: Mock<typeof console.log>
+const USER = process.env.SBX_USER
+beforeEach(() => {
+  said = []
+  stderr = spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+    said.push(String(chunk).replace(/^sbx: /, "").replace(/\n$/, ""))
+    return true
+  }) as typeof process.stderr.write)
+  log = spyOn(console, "log").mockImplementation(() => {})
+})
+afterEach(() => {
+  stderr.mockRestore()
+  log.mockRestore()
+  if (USER === undefined) delete process.env.SBX_USER
+  else process.env.SBX_USER = USER
+})
+
+const real = await Effect.runPromise(Effect.clockWith((clock) => Effect.succeed(clock)))
+const quick: Clock.Clock = {
+  currentTimeMillisUnsafe: () => real.currentTimeMillisUnsafe(),
+  currentTimeMillis: real.currentTimeMillis,
+  currentTimeNanosUnsafe: () => real.currentTimeNanosUnsafe(),
+  currentTimeNanos: real.currentTimeNanos,
+  monotonicTimeNanosUnsafe: () => real.monotonicTimeNanosUnsafe(),
+  monotonicTimeNanos: real.monotonicTimeNanos,
+  sleep: (duration) => real.sleep(Duration.millis(Duration.toMillis(duration) / 1000)),
+}
+
+const SETTINGS: CoreSettings = {
+  cpu: 2, memoryMiB: 4096, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 2,
+  git: { name: "Test Person", email: "test@example.com" }, welcome: { enabled: true, prompt: "hello world" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {},
+}
+
+interface Person {
+  readonly name: string
+  readonly engine: Engine
+  readonly store: Store
+  /** Run one of their commands, as them. */
+  readonly does: <A>(effect: (engine: Engine) => Effect.Effect<A, SbxError>) => Promise<A>
+  readonly refused: (effect: (engine: Engine) => Effect.Effect<unknown, SbxError>) => Promise<string>
+}
+
+/** Someone with a machine of their own (a state database), using `provider`'s account. */
+const person = async (name: string, provider: FakeProvider, options: { profile?: string; shared?: boolean; plugins?: ReadonlyArray<WorkspacePlugin>; store?: Store } = {}): Promise<Person> => {
+  const store: Store = options.store ?? new state.Store(":memory:")
+  const profile = options.profile ?? "team"
+  const engine: Engine = await Effect.runPromise(
+    makeEngine({ name: profile, base: "mine", dir: EMPTY_DIR, provider: provider.definition, plugins: options.plugins ?? [], settings: SETTINGS, shared: options.shared ?? true, source: "" }, store).pipe(
+      Effect.provide(provider.layer),
+    ),
+  )
+  const as = <A>(effect: Effect.Effect<A, SbxError>) => {
+    process.env.SBX_USER = name
+    return effect.pipe(Effect.provideService(Clock.Clock, quick))
+  }
+  return {
+    name, engine, store,
+    does: (effect) => Effect.runPromise(as(effect(engine))),
+    refused: async (effect) => {
+      const exit = await Effect.runPromiseExit(as(effect(engine)))
+      if (Exit.isSuccess(exit)) throw new Error("expected the command to be refused, but it went through")
+      const error = Cause.squash(exit.cause)
+      if (!(error instanceof SbxError)) throw error
+      return error.message
+    },
+  }
+}
+const account = () => fakeProvider({ capabilities: SHARED })
+const entry = (provider: FakeProvider, name: string) => JSON.parse(provider.registry.get(`ws/${name}`) ?? "null") as { by: string; at: number; ws: { status: string; owner: string; rev: number; snapshotId: string | null; sandboxId: string | null } } | null
+const statuses = (store: Store) => Object.fromEntries(store.all().map((ws) => [ws.name, ws.status]))
+
+// ---------------------------------------------------------------- seeing each other's workspaces
+
+describe("a shared profile", () => {
+  test("what one person makes, the other sees, with whose it is", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    const bob = await person("bob", provider)
+    await alice.does((e) => e.up("api"))
+    expect(entry(provider, "api")).toMatchObject({ by: "alice", ws: { status: "awake", owner: "alice", rev: 1 } })
+    // Nobody is left holding it.
+    expect([...provider.registry.keys()]).toEqual(["ws/api"])
+
+    expect(bob.store.all()).toEqual([])
+    await bob.does((e) => e.sync)
+    expect(bob.store.get("api")).toMatchObject({ profile: "team", status: "awake", owner: "alice", sandboxId: "sb-1", rev: 1 })
+  })
+
+  test("waking a workspace someone else has awake finds it awake: no second sandbox", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    const bob = await person("bob", provider)
+    await alice.does((e) => e.up("api"))
+    // Bob never listed anything: the command itself looks the workspace up.
+    await bob.does((e) => e.up("api"))
+    expect(said).toContain("api is already awake")
+    expect(provider.sandboxes).toHaveLength(1)
+    expect(bob.store.get("api")).toMatchObject({ status: "awake", owner: "alice" })
+  })
+
+  test("one sleeps it, the other wakes it from that snapshot", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    const bob = await person("bob", provider)
+    await alice.does((e) => e.up("api"))
+    await bob.does((e) => e.sleep("api"))
+    expect(entry(provider, "api")).toMatchObject({ by: "bob", ws: { status: "asleep", snapshotId: "im-1", sandboxId: null, owner: "alice" } })
+
+    // Alice's machine still says awake until she looks; waking it looks.
+    expect(alice.store.get("api")!.status).toBe("awake")
+    await alice.does((e) => e.up("api"))
+    expect(provider.requests.at(-1)!.image).toEqual({ snapshot: "im-1" })
+    expect(said).not.toContain("api: its sandbox stopped without leaving a snapshot; the last one is what it wakes from")
+    expect(entry(provider, "api")).toMatchObject({ by: "alice", ws: { status: "awake", sandboxId: "sb-2" } })
+  })
+
+  test("removing it removes it for everyone, and says who did", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    const bob = await person("bob", provider)
+    await alice.does((e) => e.up("api"))
+    await bob.does((e) => e.sync)
+    await alice.does((e) => e.rm("api"))
+    expect(provider.registry.has("ws/api")).toBe(false)
+    expect(JSON.parse(provider.registry.get("gone/api")!)).toMatchObject({ by: "alice" })
+
+    await bob.does((e) => e.sync)
+    expect(bob.store.all()).toEqual([])
+    expect(said).toContain("api was removed by alice")
+    // The name is free again, for anyone.
+    await bob.does((e) => e.up("api"))
+    expect(entry(provider, "api")).toMatchObject({ ws: { owner: "bob", status: "awake" } })
+    expect(provider.registry.has("gone/api")).toBe(false)
+  })
+
+  test("the note of a removal is itself removed once it is old enough to have been read everywhere", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    await alice.does((e) => e.up("api"))
+    await alice.does((e) => e.rm("api"))
+    await alice.does((e) => e.sync)
+    expect(provider.registry.has("gone/api")).toBe(true)
+    provider.registry.set("gone/api", JSON.stringify({ by: "alice", at: Date.now() / 1000 - 31 * 86_400 }))
+    await alice.does((e) => e.sync)
+    expect([...provider.registry.keys()]).toEqual([])
+  })
+
+  test("a command on a workspace that was removed meanwhile says so", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    const bob = await person("bob", provider)
+    await alice.does((e) => e.up("api"))
+    await bob.does((e) => e.sync)
+    await alice.does((e) => e.rm("api"))
+    expect(await bob.refused((e) => e.sleep("api"))).toBe("no workspace named api")
+  })
+
+  test("the idle sweep on one machine takes over a sandbox another person woke", async () => {
+    const provider = fakeProvider({ capabilities: [...SHARED, "snapshots.onExit"] })
+    const alice = await person("alice", provider)
+    const bob = await person("bob", provider)
+    await alice.does((e) => e.up("api"))
+    provider.exit("sb-1") // it put itself to sleep
+    // Bob's machine has never heard of it, and its sweep still settles it.
+    await bob.does((e) => e.reap)
+    expect(said).toContain("api went to sleep by itself (snapshot im-1)")
+    expect(entry(provider, "api")).toMatchObject({ by: "bob", ws: { status: "asleep", snapshotId: "im-1" } })
+    await alice.does((e) => e.sync)
+    expect(alice.store.get("api")).toMatchObject({ status: "asleep", snapshotId: "im-1" })
+  })
+
+  test("what a plugin notes about the workspace is shared; what it notes about this machine is not", async () => {
+    const provider = account()
+    const notes: WorkspacePlugin = {
+      id: "client",
+      kind: "client",
+      ready: (ctx) => {
+        ctx.state.set({ device: "node-1" })
+        ctx.local.set({ paired: true })
+      },
+    }
+    const alice = await person("alice", provider, { plugins: [notes] })
+    const bob = await person("bob", provider, { plugins: [notes] })
+    await alice.does((e) => e.up("api"))
+    await bob.does((e) => e.sync)
+    expect(bob.store.plugin("api", "client").get()).toEqual({ device: "node-1" })
+    expect(bob.store.local("api", "client").get()).toEqual({})
+    expect(alice.store.local("api", "client").get()).toEqual({ paired: true })
+    expect(provider.registry.get("ws/api")).not.toContain("paired")
+    // Taking the registry's newer version keeps what is local.
+    await bob.does((e) => e.sleep("api"))
+    await alice.does((e) => e.sync)
+    expect(alice.store.local("api", "client").get()).toEqual({ paired: true })
+  })
+})
+
+// ---------------------------------------------------------------- one at a time
+
+describe("two people at the same workspace", () => {
+  const holding = (provider: FakeProvider, name: string, lock: { by: string; what: string; secondsAgo: number }) =>
+    provider.registry.set(`lock/${name}`, JSON.stringify({ id: "other", by: lock.by, host: "laptop", what: lock.what, at: Date.now() / 1000 - lock.secondsAgo }))
+
+  test("while one is changing it, the other is told who and what, and nothing happens", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    const bob = await person("bob", provider)
+    await alice.does((e) => e.up("api"))
+    await alice.does((e) => e.sleep("api"))
+    holding(provider, "api", { by: "alice", what: "waking", secondsAgo: 12 })
+    expect(await bob.refused((e) => e.up("api"))).toBe("api is busy: alice is waking it (for 12s now, on laptop). Try again shortly")
+    expect(await bob.refused((e) => e.rm("api", { force: true }))).toContain("api is busy: alice is waking it")
+    expect(provider.running()).toEqual([])
+    // Alice's lock is still hers.
+    expect(JSON.parse(provider.registry.get("lock/api")!)).toMatchObject({ by: "alice" })
+  })
+
+  test("a lock left behind by a command that died is taken over", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    const bob = await person("bob", provider)
+    await alice.does((e) => e.up("api"))
+    await alice.does((e) => e.sleep("api"))
+    holding(provider, "api", { by: "alice", what: "waking", secondsAgo: 3600 })
+    await bob.does((e) => e.up("api"))
+    expect(bob.store.get("api")!.status).toBe("awake")
+    expect(provider.registry.has("lock/api")).toBe(false)
+  })
+
+  test("the idle sweep leaves a workspace alone that someone is busy with, without a word", async () => {
+    const provider = account()
+    const idle: WorkspacePlugin = { id: "rule", kind: "feature", activity: () => "idle" }
+    const alice = await person("alice", provider, { plugins: [idle] })
+    const bob = await person("bob", provider, { plugins: [idle] })
+    await alice.does((e) => e.up("api"))
+    await alice.does((e) => e.up("web"))
+    holding(provider, "api", { by: "alice", what: "putting to sleep", secondsAgo: 5 })
+    said.length = 0
+    await bob.does((e) => e.reap)
+    expect(statuses(bob.store)).toEqual({ api: "awake", web: "asleep" })
+    expect(said.filter((line) => line.includes("api"))).toEqual([])
+  })
+
+  test("a command that fails still gives the workspace back and publishes what it did", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    await alice.does((e) => e.up("api"))
+    provider.failing.snapshot = "the provider is having a bad day"
+    expect(await alice.refused((e) => e.sleep("api"))).toBe("fake snapshot: the provider is having a bad day")
+    expect(provider.registry.has("lock/api")).toBe(false)
+    expect(entry(provider, "api")).toMatchObject({ ws: { status: "awake" } })
+  })
+})
+
+// ---------------------------------------------------------------- names
+
+describe("names", () => {
+  test("a name another profile's shared workspace has is taken", async () => {
+    const provider = account()
+    const alice = await person("alice", provider, { profile: "team" })
+    const carol = await person("carol", provider, { profile: "other-repo" })
+    await alice.does((e) => e.up("api"))
+    expect(await carol.refused((e) => e.up("api"))).toBe("the name api is taken: profile team has a workspace called that (alice's)")
+    expect(provider.sandboxes).toHaveLength(1)
+    // And each profile only sees its own.
+    await carol.does((e) => e.sync)
+    expect(carol.store.all()).toEqual([])
+  })
+
+  test("a command that is refused for a name leaves the registry as it was", async () => {
+    const provider = account()
+    const alice = await person("alice", provider, { profile: "team" })
+    const carol = await person("carol", provider, { profile: "other-repo" })
+    await alice.does((e) => e.up("api"))
+    const before = provider.registry.get("ws/api")
+    // Another profile's workspace: not hers to remove, sleep or wake.
+    for (const command of [(e: Engine) => e.rm("api", { force: true }), (e: Engine) => e.sleep("api"), (e: Engine) => e.up("api")]) {
+      expect(await carol.refused(command)).toContain("the name api is taken")
+    }
+    // A name nobody has.
+    expect(await carol.refused((e) => e.rm("ghost"))).toBe("no workspace named ghost")
+    expect([...provider.registry.keys()]).toEqual(["ws/api"])
+    expect(provider.registry.get("ws/api")).toBe(before)
+  })
+
+  test("a shared workspace with the name of one of your own is not shown, and that is said", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    await alice.does((e) => e.up("api"))
+    const store: Store = new state.Store(":memory:")
+    store.create("api", "personal", null, null, "/work/work")
+    const bob = await person("bob", provider, { store })
+    await bob.does((e) => e.sync)
+    expect(bob.store.get("api")!.profile).toBe("personal")
+    expect(said).toContain("warning: team has a shared workspace called api, and so does your profile personal; the shared one is not shown")
+  })
+})
+
+// ---------------------------------------------------------------- becoming shared, and the registry's limits
+
+describe("the registry", () => {
+  test("workspaces a profile had before it was shared are published the first time it is read", async () => {
+    const provider = account()
+    const store: Store = new state.Store(":memory:")
+    const before = await person("alice", provider, { shared: false, store })
+    await before.does((e) => e.up("old"))
+    await before.does((e) => e.sleep("old"))
+    expect([...provider.registry.keys()]).toEqual([])
+
+    const alice = await person("alice", provider, { store })
+    await alice.does((e) => e.sync)
+    expect(said).toContain("old is now shared with everyone who uses profile team")
+    expect(entry(provider, "old")).toMatchObject({ ws: { status: "asleep", snapshotId: "im-1", rev: 1 } })
+    const bob = await person("bob", provider)
+    await bob.does((e) => e.up("old"))
+    expect(provider.requests.at(-1)!.image).toEqual({ snapshot: "im-1" })
+  })
+
+  test("doctor says that a profile is shared, and what is shared with it", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    const findings = await alice.does((e) => e.doctor)
+    expect(findings.map((f) => f.label)).toContain("shared: its workspaces are kept in Fake fake's registry. Everyone who uses the profile sees them, and acts with the credentials stored there")
+    const alone = await person("alice", provider, { shared: false })
+    expect((await alone.does((e) => e.doctor)).some((f) => f.label.startsWith("shared"))).toBe(false)
+  })
+
+  test("a profile that isn't shared never touches it", async () => {
+    const provider = account()
+    const alice = await person("alice", provider, { shared: false })
+    await alice.does((e) => e.up("api"))
+    await alice.does((e) => e.sleep("api"))
+    await alice.does((e) => e.reap)
+    expect([...provider.registry.keys()]).toEqual([])
+  })
+
+  test("sharing needs a provider that keeps a registry", async () => {
+    const provider = fakeProvider({ capabilities: ALL_CAPABILITIES })
+    await expect(person("alice", provider)).rejects.toThrow("profile team is shared, which needs a provider that keeps a registry of workspaces; fake doesn't")
+  })
+
+  test("when it can't be reached, listing goes by what this machine last saw, and changing things waits", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    await alice.does((e) => e.up("api"))
+    provider.failing.registry = "no network"
+    await alice.does((e) => e.sync)
+    expect(said).toContain("warning: couldn't read team's shared workspaces (fake registry: no network); going by what this machine last saw")
+    expect(alice.store.get("api")!.status).toBe("awake")
+    expect(await alice.refused((e) => e.sleep("api"))).toBe("fake registry: no network")
+    expect(provider.running()).toHaveLength(1)
+  })
+
+  test("an entry the store dropped is put back from a machine that has it: only a removal forgets a workspace", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    await alice.does((e) => e.up("api"))
+    await alice.does((e) => e.sleep("api"))
+    await alice.does((e) => e.sync)
+    // Nobody read or wrote it for longer than the store keeps entries.
+    provider.registry.clear()
+    await alice.does((e) => e.sync)
+    expect(said).toContain("api was missing from the registry of Fake fake; put back from this machine's copy")
+    expect(alice.store.get("api")).toMatchObject({ status: "asleep", snapshotId: "im-1" })
+    expect(entry(provider, "api")).toMatchObject({ ws: { status: "asleep", snapshotId: "im-1" } })
+  })
+
+  test("a command that changes nothing writes nothing", async () => {
+    const provider = account()
+    const alice = await person("alice", provider, { plugins: [{ id: "rule", kind: "feature", activity: () => "busy" }] })
+    const bob = await person("bob", provider)
+    await alice.does((e) => e.up("api"))
+    const before = provider.registry.get("ws/api")
+    // The sweep finds it in use; a second `up` finds it awake; someone else looks at it.
+    await alice.does((e) => e.reap)
+    await alice.does((e) => e.up("api"))
+    await bob.does((e) => e.up("api"))
+    expect(provider.registry.get("ws/api")).toBe(before)
+    expect(entry(provider, "api")).toMatchObject({ by: "alice", ws: { rev: 1 } })
+  })
+
+  test("the newer copy wins when an older one was published again", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    const bob = await person("bob", provider)
+    await alice.does((e) => e.up("api"))
+    await bob.does((e) => e.sync) // bob has it awake, at revision 1
+    await alice.does((e) => e.sleep("api")) // revision 2, which bob never saw
+    // The store drops it; bob comes back first and puts back what he has.
+    provider.registry.clear()
+    await bob.does((e) => e.sync)
+    expect(entry(provider, "api")).toMatchObject({ ws: { status: "awake" } })
+    // Alice's copy is the later one, and it replaces his.
+    await alice.does((e) => e.sync)
+    expect(entry(provider, "api")).toMatchObject({ by: "alice", ws: { status: "asleep", snapshotId: "im-1" } })
+    await bob.does((e) => e.sync)
+    expect(bob.store.get("api")).toMatchObject({ status: "asleep", snapshotId: "im-1" })
+  })
+
+  test("entries nobody wrote for days are written again when read, so the store keeps them", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    await alice.does((e) => e.up("api"))
+    const old = entry(provider, "api")!
+    provider.registry.set("ws/api", JSON.stringify({ ...old, at: old.at - 3 * 86_400 }))
+    await alice.does((e) => e.sync)
+    expect(entry(provider, "api")!.at).toBeGreaterThan(old.at - 60)
+    expect(entry(provider, "api")!.ws.rev).toBe(old.ws.rev)
+  })
+})

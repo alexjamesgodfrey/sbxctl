@@ -1,6 +1,10 @@
 /**
  * Workspace state: one SQLite file on the broker host. The schema is the one the Python version
  * used, plus `plugin_state`, a JSON object per workspace where each plugin keeps its own data.
+ *
+ * For a shared profile this file is this machine's copy of the registry the provider keeps
+ * (core/shared.ts): `rev` counts the versions published there, and `local_state` holds what is
+ * only true of this machine and never leaves it.
  */
 import { Database } from "bun:sqlite"
 import { mkdirSync } from "node:fs"
@@ -8,6 +12,7 @@ import { dirname, join } from "node:path"
 import { STATE_DIR } from "./host.ts"
 
 export type Status = "new" | "awake" | "asleep" | "crashed"
+export type Kind = "dev" | "preview"
 
 export interface Workspace {
   readonly name: string
@@ -23,6 +28,12 @@ export interface Workspace {
   readonly wokeAt: number | null
   readonly sleptAt: number | null
   readonly plugins: Readonly<Record<string, Record<string, unknown>>>
+  /** "preview": made by `sbx preview` for one branch. */
+  readonly kind: Kind
+  /** Who created it; empty for workspaces from before there were owners. */
+  readonly owner: string
+  /** The version of it in a shared profile's registry; 0 while it was never published there. */
+  readonly rev: number
 }
 
 const SCHEMA = `
@@ -46,12 +57,20 @@ create table if not exists workspaces (
   plugin_state text not null default '{}'
 )`
 
+/** Columns added since; a database from an earlier version gets them on first use. */
+const ADDED: ReadonlyArray<readonly [string, string]> = [
+  ["kind", "text not null default 'dev'"],
+  ["owner", "text not null default ''"],
+  ["rev", "integer not null default 0"],
+  ["local_state", "text not null default '{}'"],
+]
+
 const COLUMNS: Record<string, string> = {
   status: "status", sandboxId: "sandbox_id", snapshotId: "snapshot_id", snapshotHistory: "snapshot_history",
-  wokeAt: "woke_at", sleptAt: "slept_at",
+  wokeAt: "woke_at", sleptAt: "slept_at", branch: "branch", rev: "rev",
 }
 
-export type Patch = Partial<Pick<Workspace, "status" | "sandboxId" | "snapshotId" | "snapshotHistory" | "wokeAt" | "sleptAt">>
+export type Patch = Partial<Pick<Workspace, "status" | "sandboxId" | "snapshotId" | "snapshotHistory" | "wokeAt" | "sleptAt" | "branch" | "rev">>
 
 export class Store {
   readonly db: Database
@@ -71,6 +90,7 @@ export class Store {
         this.db.run("update workspaces set plugin_state = ? where name = ?", [JSON.stringify(state), row.name])
       }
     }
+    for (const [column, type] of ADDED) if (!columns.has(column)) this.db.run(`alter table workspaces add column ${column} ${type}`)
   }
 
   private row(r: Record<string, any>): Workspace {
@@ -78,6 +98,7 @@ export class Store {
       name: r.name, profile: r.profile, repo: r.repo, branch: r.branch, workdir: r.workdir, status: r.status,
       sandboxId: r.sandbox_id, snapshotId: r.snapshot_id, snapshotHistory: JSON.parse(r.snapshot_history || "[]"),
       createdAt: r.created_at, wokeAt: r.woke_at, sleptAt: r.slept_at, plugins: JSON.parse(r.plugin_state || "{}"),
+      kind: r.kind === "preview" ? "preview" : "dev", owner: r.owner ?? "", rev: r.rev ?? 0,
     }
   }
 
@@ -90,9 +111,9 @@ export class Store {
     return (this.db.query("select * from workspaces order by name").all() as Array<Record<string, any>>).map((r) => this.row(r))
   }
 
-  create(name: string, profile: string, repo: string | null, branch: string | null, workdir: string): Workspace {
-    this.db.run("insert into workspaces(name, profile, repo, branch, workdir, status, created_at) values (?,?,?,?,?,?,?)", [
-      name, profile, repo, branch, workdir, "new", Date.now() / 1000,
+  create(name: string, profile: string, repo: string | null, branch: string | null, workdir: string, more: { owner?: string; kind?: Kind } = {}): Workspace {
+    this.db.run("insert into workspaces(name, profile, repo, branch, workdir, status, created_at, owner, kind) values (?,?,?,?,?,?,?,?,?)", [
+      name, profile, repo, branch, workdir, "new", Date.now() / 1000, more.owner ?? "", more.kind ?? "dev",
     ])
     return this.get(name)!
   }
@@ -107,19 +128,48 @@ export class Store {
     if (sets.length) this.db.run(`update workspaces set ${sets.join(", ")} where name = ?`, [...values, name])
   }
 
+  /** Take a workspace as the registry has it, whole. What is local to this machine stays. */
+  put(ws: Workspace): void {
+    this.db.run(
+      `insert into workspaces(name, profile, repo, branch, workdir, status, sandbox_id, snapshot_id, snapshot_history, created_at, woke_at, slept_at, plugin_state, kind, owner, rev)
+       values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+       on conflict(name) do update set profile = excluded.profile, repo = excluded.repo, branch = excluded.branch, workdir = excluded.workdir,
+         status = excluded.status, sandbox_id = excluded.sandbox_id, snapshot_id = excluded.snapshot_id, snapshot_history = excluded.snapshot_history,
+         created_at = excluded.created_at, woke_at = excluded.woke_at, slept_at = excluded.slept_at, plugin_state = excluded.plugin_state,
+         kind = excluded.kind, owner = excluded.owner, rev = excluded.rev`,
+      [
+        ws.name, ws.profile, ws.repo, ws.branch, ws.workdir, ws.status, ws.sandboxId, ws.snapshotId, JSON.stringify(ws.snapshotHistory),
+        ws.createdAt, ws.wokeAt, ws.sleptAt, JSON.stringify(ws.plugins), ws.kind, ws.owner, ws.rev,
+      ],
+    )
+  }
+
   delete(name: string): void {
     this.db.run("delete from workspaces where name = ?", [name])
   }
 
-  /** One plugin's data for one workspace. `set` merges into it. */
-  plugin(name: string, plugin: string) {
+  private blob(column: "plugin_state" | "local_state", name: string, plugin: string) {
+    const read = (): Record<string, Record<string, unknown>> => {
+      const r = this.db.query(`select ${column} as state from workspaces where name = ?`).get(name) as { state: string } | null
+      return r ? JSON.parse(r.state || "{}") : {}
+    }
     return {
-      get: (): Record<string, unknown> => this.get(name)?.plugins[plugin] ?? {},
+      get: (): Record<string, unknown> => read()[plugin] ?? {},
       set: (patch: Record<string, unknown>): void => {
-        const all = { ...(this.get(name)?.plugins ?? {}) }
+        const all = read()
         all[plugin] = { ...all[plugin], ...patch }
-        this.db.run("update workspaces set plugin_state = ? where name = ?", [JSON.stringify(all), name])
+        this.db.run(`update workspaces set ${column} = ? where name = ?`, [JSON.stringify(all), name])
       },
     }
+  }
+
+  /** One plugin's data for one workspace. `set` merges into it. */
+  plugin(name: string, plugin: string) {
+    return this.blob("plugin_state", name, plugin)
+  }
+
+  /** The same, for what is only true of this machine (never published to a registry). */
+  local(name: string, plugin: string) {
+    return this.blob("local_state", name, plugin)
   }
 }

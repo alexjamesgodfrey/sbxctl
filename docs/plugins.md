@@ -66,16 +66,17 @@ Every hook gets a context. Hooks about one workspace get a `WorkspaceContext`, t
 
 | `ProfileContext` | |
 | --- | --- |
-| `profile` | `{ name, dir }`. `dir` is the profile's own directory on the broker host (`~/.config/sbx/profiles/<name>`): setup scripts, certificates, anything of yours that is per profile. |
-| `settings` | The profile's settings: `cpu`, `memoryMiB`, `timeoutHours`, `idleMinutes`, `keepSnapshots`, `region`, `runtime`, `git`, `welcome`, `repo`, `repos`, `repoPanes`. |
+| `profile` | `{ name, base, dir }`. `base` is the profile whose accounts and credentials this one uses: itself, or the profile it extends (a repo's profile built on one of the user's own). Name tags, roles and secrets after `base`, never after `name`. `dir` is the base profile's directory on the broker host (`~/.config/sbx/profiles/<base>`): setup scripts, certificates, anything of the user's that is per profile. |
+| `settings` | The profile's settings: `cpu`, `memoryMiB`, `timeoutHours`, `idleMinutes`, `keepSnapshots`, `region`, `runtime`, `git`, `welcome`, `repo`, `repos`, `repoPanes`, `image`, `ports`, `preview`. |
 | `provider` | `name`, `description`, `app`, `capabilities`, and the provider's secrets: `hasSecret(name)`, `putSecret(name, values)`, `readSecret(name)`. Also `identity(sidecar)`: the OIDC issuer, audience and subject patterns of a sidecar's identity token. |
 | `registry` | What plugins offer each other. See [The registry](#the-registry). |
 | `say(message)` | A progress line on stderr (`sbx: …`). Print results with `console.log`. |
 
 | `WorkspaceContext` adds | |
 | --- | --- |
-| `workspace` | `name`, `repo`, `branch`, `workdir` (the main repo, `/work/<repo>`), `repos` (directory names under `/work`: its own first, then the profile's) and `firstBoot` (true while the workspace has no snapshot yet). |
-| `state` | The plugin's own data for this workspace: `get()`, `set(patch)`. See [Plugin state](#plugin-state). |
+| `workspace` | `name`, `repo`, `branch`, `workdir` (the main repo, `/work/<repo>`), `repos` (directory names under `/work`: its own first, then the profile's), `firstBoot` (true while the workspace has no snapshot yet), `kind` (`"dev"`, or `"preview"` for one made by `sbx preview`) and `owner` (who created it). |
+| `state` | The plugin's own data about this workspace: `get()`, `set(patch)`. In a shared profile everyone sees it. See [Plugin state](#plugin-state). |
+| `local` | The same, for what is only true of this machine (is my desktop app paired with it?). Never shared. |
 | `planning` | True when the hook is asked what it *would* do. Describe it, but mint and change nothing. |
 
 Hooks that run while the workspace is up also get a `SandboxHandle`:
@@ -419,7 +420,7 @@ and read in any later hook:
 | Field | Written by | Read by |
 | --- | --- | --- |
 | `agents` | claude, codex | t3 (a T3 provider and a first-boot thread per agent), rex (a pane per agent in the first-boot layout). Also given to guest steps as `SBX_AGENTS` and `/run/sbx/agents.json`. |
-| `network` | tailscale, tunnel | t3 (the environment's label, the pairing link), rex, tailscale-ssh. `{ kind, hostname(workspace), url(workspace, sandbox) }`. |
+| `network` | tailscale, tunnel | t3 (the environment's label, the pairing link), rex, tailscale-ssh. `{ kind, hostname(workspace), url(workspace, sandbox), portUrl(workspace, sandbox, port) }`. A network plugin also publishes the profile's `ports`: `publishedPorts(ctx.settings, ctx.workspace.kind)` is the list for a workspace. |
 | `models` | models | claude (`anthropicBaseUrl`), codex (`openaiBaseUrl`) |
 | `forwards` | models | tailscale: each `host:port` on the tailnet is made reachable inside the sandbox, at the same name |
 | `editor` | nvim | rex: the editor pane of the first-boot layout (given to its steps as `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`) |
@@ -452,6 +453,7 @@ Providers differ, and a plugin says which differences it can't live with:
 | --- | --- | --- | --- |
 | `snapshots` | filesystem snapshots (sleep and wake) | yes | yes |
 | `snapshots.onExit` | a sandbox that stops by itself leaves a snapshot, so a workspace can put itself to sleep | yes | yes |
+| `registry` | a small key-value store that everyone using the provider account sees, where a shared profile keeps its workspaces | yes | yes |
 | `egress.headerInjection` | set request headers from a secret, outside the sandbox | yes | no |
 | `secrets` | named secrets stored with the provider | yes | no |
 | `sidecars` | containers next to the sandbox, reachable by name, with their own secrets | yes | no |
@@ -494,6 +496,11 @@ removed: (ctx) => {
 Use it for what the broker must remember about something the plugin registered outside the sandbox: the
 tailscale plugin keeps the device's node id there, so it can delete the device on `sbx rm`. What only
 matters inside the sandbox belongs in its filesystem (`/var/lib/sbx`), which the snapshot keeps.
+
+In a shared profile a workspace is used from several machines, and `ctx.state` travels with it: whoever
+removes the workspace finds the node id there, whoever made it. What is a fact about one machine goes in
+`ctx.local` instead, which has the same `get()` and `set(patch)` and never leaves the machine. The T3
+plugin keeps there whether this machine's desktop app was paired with the workspace.
 
 Don't keep per-profile data in the closure of your factory function. In `sbxctl.config.ts` one plugin
 object listed in `defaults.plugins` serves every profile, and `sbx reap` works through several profiles in
@@ -771,6 +778,7 @@ export const myCloud = (options: { region?: string } = {}): ProviderDefinition =
     deleteSnapshot: (id) => /* … */,
     exitSnapshot: (id) => Effect.succeed({ none: "mycloud keeps nothing of a stopped sandbox" }),
     discardExitSnapshot: () => Effect.void,
+    kv: { list: () => no("a registry"), get: () => no("a registry"), put: () => no("a registry"), delete: () => no("a registry") },
     hasSecret: () => Effect.succeed(false),
     putSecret: () => no("secrets"),
     readSecret: () => no("secrets"),
@@ -794,7 +802,8 @@ What the engine expects of each part, with how the Docker provider does it:
 | `terminate` | Stop it and free the name. | `docker rm -f` |
 | `exitSnapshot(id)` | For the capability `snapshots.onExit`: the snapshot a sandbox left when its main process ended (it put itself to sleep, or hit your lifetime limit), kept like one from `snapshot`, or `{ none: why }`. Fail while it is still being written; the engine asks again. | A container whose main process ended is still there, stopped: `docker commit` it, then `docker rm` |
 | `discardExitSnapshot(id)` | Delete the exit snapshot of a sandbox the engine snapshotted itself and then terminated, if your platform made one anyway. | Nothing to do: `terminate` removed the container |
-| `capabilities` | Only what really works. Plugins that need more are then refused by name. | `snapshots`, `snapshots.onExit` |
+| `kv` | For the capability `registry`: `list(prefix)`, `get(key)`, `put(key, value, { ifAbsent })`, `delete(key)` on a store that every user of the same account reads and writes. `put` with `ifAbsent` must write only when the key is missing and say whether it wrote; sbxctl's locks are built on that. Values are small JSON texts. | An empty Docker volume per key, with the key and value as labels: a volume's labels are set when it is created and never change |
+| `capabilities` | Only what really works. Plugins that need more are then refused by name. | `snapshots`, `snapshots.onExit`, `registry` |
 | secrets, `identity`, `tunnelUrl` | Needed for the capabilities `secrets`, `sidecars.identity`, `tunnels`. Without them, fail with an `SbxError` (`hasSecret` can just say no). | Not there |
 
 Things to know:

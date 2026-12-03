@@ -1,25 +1,42 @@
 /**
  * Configuration. A profile is one work context: a sandbox provider, a list of plugins and a few
- * sizing settings. Profiles come from one of:
+ * sizing settings. Profiles come from two places:
  *
- *   ~/.config/sbx/sbxctl.config.ts   config as code: `export default defineConfig({...})`
- *   ~/.config/sbx/config.toml        the built-in plugins, declared as data (see toml.ts)
+ *   ~/.config/sbx/                yours: `sbxctl.config.ts` (config as code) or `config.toml`
+ *   <repo>/.sbxctl/               a repo's, shared by everyone who clones it: `config.ts` or
+ *                                 `config.toml` (see repo.ts)
+ *
+ * A repo's profile usually `extends` one of yours: the provider, the network and the credentials
+ * stay on your machine under a name the repo only refers to, and the repo adds what is the same
+ * for everyone (setup, panes, ports, the sleep rule).
  */
 import { existsSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { join } from "node:path"
 import { CONFIG_DIR } from "./host.ts"
-import type { CoreSettings, WorkspacePlugin } from "./plugin.ts"
+import type { CoreSettings, PublishedPort, WorkspacePlugin } from "./plugin.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
+import { findRepo, knownAs, knownRepos, originOf, reposDefining, touch, trustOf, type RepoSource } from "./repo.ts"
 
 export interface ProfileConfig {
   readonly name: string
-  /** The profile's own files on the broker host: setup scripts, certificates. */
+  /** The profile whose accounts and credentials it uses: itself, or the one it extends. */
+  readonly base: string
+  /** The base profile's files on the broker host: your setup scripts, certificates. */
   readonly dir: string
   readonly provider: ProviderDefinition
   readonly plugins: ReadonlyArray<WorkspacePlugin>
   readonly settings: CoreSettings
+  /** Its workspaces are kept in the provider's registry, for everyone who uses the profile. */
+  readonly shared: boolean
+  /** The config file that defines it. */
+  readonly source: string
+  /** The repo whose config defines it, if one does. */
+  readonly repo?: string
 }
+
+/** A TOML document as parsed. */
+type Section = Record<string, any>
 
 export interface Root {
   readonly path: string
@@ -27,13 +44,31 @@ export interface Root {
   readonly names: ReadonlyArray<string>
   /** One profile, resolved. Throws an SbxError saying what is missing. */
   readonly profile: (name: string) => ProfileConfig
+  /** A `config.toml` as parsed, for a repo's `config.toml` to build on. */
+  readonly toml?: Section
+  /** The repo config in effect in this directory. */
+  readonly repo?: RepoSource
+  /** A repo config found in this directory that this machine was not told to trust. */
+  readonly untrusted?: RepoSource
 }
 
 export const PROFILE_RE = /^[a-z][a-z0-9-]{0,19}$/
 const PANE_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$/
+const PORT_NAME_RE = /^[a-z][a-z0-9-]{0,23}$/
 
-/** A profile as written in `sbxctl.config.ts`. Everything but the provider has a default. */
+type Panes = Readonly<Record<string, ReadonlyArray<{ readonly label: string; readonly command: string }>>>
+
+/** A profile as written in config as code. Everything but the provider has a default. */
 export interface ProfileInput {
+  /**
+   * Build on another profile: it gives the provider and its plugins, and this one adds plugins
+   * (one with the same id replaces the base's) and settings. In a repo's config it names a
+   * profile each person has in their own `~/.config/sbx`.
+   */
+  readonly extends?: string
+  /** Keep the workspaces in the provider's registry, so that everyone using the profile sees
+   * and can wake the same ones. Needs a provider with the capability `registry`. */
+  readonly shared?: boolean
   readonly provider?: ProviderDefinition
   /** Falsy entries are skipped, so `condition && plugin()` works. */
   readonly plugins?: ReadonlyArray<WorkspacePlugin | false | null | undefined>
@@ -48,12 +83,20 @@ export interface ProfileInput {
   /** Commit author inside workspaces. Default: this host's `git config --global`. */
   readonly git?: { readonly name?: string; readonly email?: string }
   readonly welcome?: { readonly enabled?: boolean; readonly prompt?: string }
-  /** Main repo for `sbx up NAME` without --repo: "owner/name" or a git URL. */
+  /** Main repo for `sbx up NAME` without --repo: "owner/name" or a git URL. In a repo's config
+   * the default is that repo. */
   readonly repo?: string
   /** Repos cloned next to it into /work. */
   readonly repos?: ReadonlyArray<string>
   /** Per repo (its directory name under /work): terminals started on every boot. */
-  readonly repoPanes?: Readonly<Record<string, ReadonlyArray<{ readonly label: string; readonly command: string }>>>
+  readonly repoPanes?: Panes
+  /** Dockerfile commands for the workspace image, e.g. `"RUN apt-get install -y musl-tools"`:
+   * slow installs every new workspace would otherwise repeat in its setup script. */
+  readonly image?: ReadonlyArray<string>
+  /** Ports people open from outside a workspace, e.g. a dev server: `{ name: "web", port: 3000 }`. */
+  readonly ports?: ReadonlyArray<PublishedPort>
+  /** What differs in the workspaces `sbx preview` makes, one per branch. */
+  readonly preview?: { readonly idleMinutes?: number; readonly repoPanes?: Panes; readonly ports?: ReadonlyArray<PublishedPort> }
 }
 
 export interface ConfigInput {
@@ -69,79 +112,232 @@ const gitGlobal = (key: string) => spawnSync("git", ["config", "--global", `user
 
 export const profileDir = (name: string) => join(CONFIG_DIR, "profiles", name)
 
+/** Where a profile comes from, and what it is built on. */
+export interface Origin {
+  /** The config file that defines it. */
+  readonly source?: string
+  /** The repo whose config defines it. */
+  readonly repo?: string
+  /** The resolved profile it extends (config as code). */
+  readonly base?: ProfileConfig
+  /** The name of the profile it extends, when its settings are already merged in (config.toml). */
+  readonly baseName?: string
+}
+
+const checkedPanes = (refuse: (message: string) => never, panes: Panes, what = "") => {
+  for (const [repo, list] of Object.entries(panes)) {
+    if (!Array.isArray(list)) refuse(`${what}panes of repo ${repo} must be a list of { label, command }, got ${JSON.stringify(list)}`)
+    for (const pane of list) {
+      if (!PANE_LABEL_RE.test(String(pane?.label ?? "")) || !String(pane?.command ?? "").trim()) {
+        refuse(`${what}panes of repo ${repo} need a label (letters, digits, - and _) and a command, got ${JSON.stringify(pane)}`)
+      }
+    }
+  }
+  return Object.fromEntries(Object.entries(panes).map(([repo, list]) => [repo, list.map((p) => ({ label: p.label, command: p.command.trim() }))]))
+}
+
+const DOCKERFILE_RE = /^(RUN|ENV|WORKDIR|ARG|SHELL|USER) /
+const checkedImage = (refuse: (message: string) => never, commands: ReadonlyArray<string>) => {
+  if (!Array.isArray(commands)) refuse(`image must be a list of Dockerfile commands, got ${JSON.stringify(commands)}`)
+  for (const command of commands) {
+    // No COPY or ADD: the image is built by the provider, without any files of yours.
+    if (typeof command !== "string" || !DOCKERFILE_RE.test(command)) refuse(`an image command starts with RUN, ENV, WORKDIR, ARG, SHELL or USER, got ${JSON.stringify(command)}`)
+  }
+  return [...commands]
+}
+
 /** Fill in defaults and check what can be checked without talking to anything. */
-export const resolveProfile = (name: string, input: ProfileInput, defaults: ProfileInput = {}): ProfileConfig => {
+export const resolveProfile = (name: string, input: ProfileInput, defaults: ProfileInput = {}, origin: Origin = {}): ProfileConfig => {
   const refuse = (message: string): never => {
     throw new SbxError({ message: `profile ${name}: ${message}` })
   }
   if (!PROFILE_RE.test(name)) refuse("profile names are lowercase letters, digits and dashes (max 20)")
-  const provider = input.provider ?? defaults.provider ?? refuse("needs a sandbox provider, e.g. provider: modal({ profile: \"...\" })")
-  const repoPanes = { ...defaults.repoPanes, ...input.repoPanes }
-  for (const [repo, panes] of Object.entries(repoPanes)) {
-    if (!Array.isArray(panes)) refuse(`panes of repo ${repo} must be a list of { label, command }, got ${JSON.stringify(panes)}`)
-    for (const pane of panes) {
-      if (!PANE_LABEL_RE.test(String(pane?.label ?? "")) || !String(pane?.command ?? "").trim()) {
-        refuse(`panes of repo ${repo} need a label (letters, digits, - and _) and a command, got ${JSON.stringify(pane)}`)
+  const base = origin.base
+  const provider = input.provider ?? defaults.provider ?? base?.provider ?? refuse("needs a sandbox provider, e.g. provider: modal({ profile: \"...\" })")
+  const pick = <K extends keyof ProfileInput>(key: K) => input[key] ?? defaults[key]
+  const from = <K extends keyof CoreSettings>(key: K): CoreSettings[K] | undefined => base?.settings[key]
+
+  // A plugin of this profile replaces the base's plugin of the same id, in its place.
+  const plugins: WorkspacePlugin[] = [...(base?.plugins ?? [])]
+  for (const plugin of [...(defaults.plugins ?? []), ...(input.plugins ?? [])]) {
+    if (!plugin) continue
+    const at = base ? plugins.findIndex((p) => p.id === plugin.id) : -1
+    if (at >= 0) plugins[at] = plugin
+    else plugins.push(plugin)
+  }
+
+  const repoPanes = checkedPanes(refuse, { ...from("repoPanes"), ...defaults.repoPanes, ...input.repoPanes })
+  const preview = { ...from("preview"), ...defaults.preview, ...input.preview }
+  const checkedPorts = (ports: ReadonlyArray<PublishedPort>, what = ""): PublishedPort[] => {
+    if (!Array.isArray(ports)) refuse(`${what}ports must be a list of { name, port }, got ${JSON.stringify(ports)}`)
+    for (const p of ports) {
+      if (!PORT_NAME_RE.test(String(p?.name ?? "")) || !Number.isInteger(p?.port) || p.port < 1 || p.port > 65535) {
+        refuse(`a ${what}port needs a name (lowercase letters, digits and dashes) and a port number, got ${JSON.stringify(p)}`)
       }
     }
+    if (new Set(ports.map((p) => p.name)).size !== ports.length || new Set(ports.map((p) => p.port)).size !== ports.length) refuse(`two ${what}ports have the same name or number`)
+    return ports.map((p) => ({ name: p.name, port: p.port, ...(p.serve === false ? { serve: false } : {}), ...(Number.isInteger(p.local) ? { local: p.local! } : {}) }))
   }
-  const pick = <K extends keyof ProfileInput>(key: K) => input[key] ?? defaults[key]
+
   const git = { ...defaults.git, ...input.git }
   const welcome = { ...defaults.welcome, ...input.welcome }
+  const region = pick("region") ?? from("region")
+  const runtime = pick("runtime") ?? from("runtime")
+  const repo = pick("repo") ?? from("repo") ?? (origin.repo ? originOf(origin.repo) : undefined)
+  const baseName = base?.base ?? origin.baseName ?? name
   return {
     name,
-    dir: profileDir(name),
+    base: baseName,
+    dir: base?.dir ?? profileDir(baseName),
     provider,
-    plugins: [...(defaults.plugins ?? []), ...(input.plugins ?? [])].filter((p): p is WorkspacePlugin => !!p),
+    plugins,
+    shared: pick("shared") ?? base?.shared ?? false,
+    source: origin.source ?? "",
+    ...(origin.repo ? { repo: origin.repo } : {}),
     settings: {
-      cpu: pick("cpu") ?? 4,
-      memoryMiB: pick("memoryMiB") ?? 8192,
-      timeoutHours: pick("timeoutHours") ?? 24,
-      idleMinutes: pick("idleMinutes") ?? 30,
-      keepSnapshots: pick("keepSnapshots") ?? 2,
-      ...(pick("region") ? { region: pick("region")! } : {}),
-      ...(pick("runtime") ? { runtime: pick("runtime")! } : {}),
-      git: { name: git.name && git.name !== "auto" ? git.name : gitGlobal("name"), email: git.email && git.email !== "auto" ? git.email : gitGlobal("email") },
-      welcome: { enabled: welcome.enabled ?? true, prompt: welcome.prompt ?? "hello world" },
-      ...(pick("repo") ? { repo: pick("repo")! } : {}),
-      repos: pick("repos") ?? [],
-      repoPanes: Object.fromEntries(Object.entries(repoPanes).map(([repo, panes]) => [repo, panes.map((p) => ({ label: p.label, command: p.command.trim() }))])),
+      cpu: pick("cpu") ?? from("cpu") ?? 4,
+      memoryMiB: pick("memoryMiB") ?? from("memoryMiB") ?? 8192,
+      timeoutHours: pick("timeoutHours") ?? from("timeoutHours") ?? 24,
+      idleMinutes: pick("idleMinutes") ?? from("idleMinutes") ?? 30,
+      keepSnapshots: pick("keepSnapshots") ?? from("keepSnapshots") ?? 2,
+      ...(region ? { region } : {}),
+      ...(runtime ? { runtime } : {}),
+      git: {
+        name: git.name && git.name !== "auto" ? git.name : (from("git")?.name ?? gitGlobal("name")),
+        email: git.email && git.email !== "auto" ? git.email : (from("git")?.email ?? gitGlobal("email")),
+      },
+      welcome: { enabled: welcome.enabled ?? from("welcome")?.enabled ?? true, prompt: welcome.prompt ?? from("welcome")?.prompt ?? "hello world" },
+      ...(repo ? { repo } : {}),
+      repos: pick("repos") ?? from("repos") ?? [],
+      repoPanes,
+      image: checkedImage(refuse, pick("image") ?? from("image") ?? []),
+      ports: checkedPorts(pick("ports") ?? from("ports") ?? []),
+      preview: {
+        ...(preview.idleMinutes ? { idleMinutes: preview.idleMinutes } : {}),
+        ...(preview.repoPanes ? { repoPanes: checkedPanes(refuse, preview.repoPanes, "preview ") } : {}),
+        ...(preview.ports ? { ports: checkedPorts(preview.ports, "preview ") } : {}),
+      },
     },
   }
 }
 
-export const rootFromInput = (path: string, input: ConfigInput): Root => {
+const unknown = (name: string, names: ReadonlyArray<string>) =>
+  new SbxError({ message: `unknown profile "${name}" (configured: ${names.join(", ") || "none"}; see \`sbx profile ls\`)` })
+
+/**
+ * Profiles from config as code. For a repo's config, `user` is your own configuration, where
+ * the profiles it extends are looked up.
+ */
+export const rootFromInput = (path: string, input: ConfigInput, context: { user?: Root | null; repo?: RepoSource; bases?: Readonly<Record<string, string>> } = {}): Root => {
   const names = Object.keys(input.profiles)
-  return {
-    path,
-    defaultProfile: input.defaultProfile ?? names[0] ?? "",
-    names,
-    profile: (name) => {
-      const profile = input.profiles[name]
-      if (!profile) throw new SbxError({ message: `unknown profile "${name}" (configured: ${names.join(", ") || "none"}; see \`sbx profile ls\`)` })
-      return resolveProfile(name, profile, input.defaults)
-    },
+  const profile = (name: string, seen: ReadonlyArray<string> = []): ProfileConfig => {
+    const own = input.profiles[name]
+    if (!own) throw unknown(name, names)
+    const origin = { source: path, ...(context.repo ? { repo: context.repo.root } : {}) }
+    const baseName = context.bases?.[name] ?? own.extends ?? input.defaults?.extends
+    if (!baseName) return resolveProfile(name, own, input.defaults, origin)
+    if (seen.includes(baseName) || baseName === name) throw new SbxError({ message: `profile ${name}: extends itself, by way of ${[...seen, name].join(" → ")}` })
+    // Another profile of this file, or (for a repo's config) one of your own.
+    const base = input.profiles[baseName] ? profile(baseName, [...seen, name]) : (context.user ?? missingBase(name, baseName, path)).profile(baseName)
+    return resolveProfile(name, own, input.defaults, { ...origin, base })
   }
+  return { path, defaultProfile: input.defaultProfile ?? names[0] ?? "", names, profile: (name) => profile(name), ...(context.repo ? { repo: context.repo } : {}) }
 }
 
-/** Load the configuration: `sbxctl.config.ts` if there is one, else `config.toml`. */
-export const loadRoot = async (): Promise<Root> => {
-  const code = join(CONFIG_DIR, "sbxctl.config.ts")
-  if (existsSync(code)) {
-    // `import ... from "sbxctl"` in the config (and in plugin packages it imports) resolves to this
-    // running sbxctl, so a config needs no package.json and everything shares one copy.
+export const missingBase = (name: string, base: string, source: string): never => {
+  throw new SbxError({
+    message:
+      `profile ${name} (${source}) builds on a profile of your own called "${base}", and there is no configuration in ${CONFIG_DIR}. ` +
+      `Create ${join(CONFIG_DIR, "config.toml")} with a [profiles.${base}] that has your sandbox provider, network and credentials (see the README)`,
+  })
+}
+
+/** `import ... from "sbxctl"` in a config (and in plugin packages it imports) resolves to this
+ * running sbxctl, so a config needs no package.json and everything shares one copy. */
+let registered = false
+const importConfig = async (file: string): Promise<ConfigInput> => {
+  if (!registered) {
     Bun.plugin({
       name: "sbxctl-self",
       setup(build) {
         build.module("sbxctl", async () => ({ exports: await import("../index.ts"), loader: "object" }))
       },
     })
-    const module = (await import(code)) as { default?: ConfigInput }
-    if (!module.default?.profiles) throw new SbxError({ message: `${code}: export default defineConfig({ profiles: {...} })` })
-    return rootFromInput(code, module.default)
+    registered = true
   }
+  const module = (await import(file)) as { default?: ConfigInput }
+  if (!module.default?.profiles) throw new SbxError({ message: `${file}: export default defineConfig({ profiles: {...} })` })
+  return module.default
+}
+
+/** Your own configuration: `sbxctl.config.ts` if there is one, else `config.toml`; null without either. */
+export const loadUser = async (): Promise<Root | null> => {
+  const code = join(CONFIG_DIR, "sbxctl.config.ts")
+  if (existsSync(code)) return rootFromInput(code, await importConfig(code))
   const toml = join(CONFIG_DIR, "config.toml")
-  if (!existsSync(toml)) throw new SbxError({ message: `no configuration: create ${toml} or ${code} (see the README)` })
+  if (!existsSync(toml)) return null
   const { tomlRoot } = await import("./toml.ts")
   return tomlRoot(toml)
+}
+
+/** A repo's config, on top of yours. Call only for a config that is trusted (repo.ts). */
+export const loadRepo = async (source: RepoSource, user: Root | null): Promise<Root> => {
+  const bases = knownAs(source.root)?.bases ?? {}
+  if (source.kind === "ts") return rootFromInput(source.file, await importConfig(source.file), { user, repo: source, bases })
+  const { repoTomlRoot } = await import("./toml.ts")
+  return repoTomlRoot(source, user, bases)
+}
+
+/**
+ * Load the configuration: yours, the repo's config in this directory (if you trust it), and the
+ * configs of the other repos you trust, so that their profiles work from anywhere.
+ */
+export const loadRoot = async (cwd: string = process.cwd()): Promise<Root> => {
+  const user = await loadUser()
+  const found = findRepo(cwd)
+  const here = found && trustOf(found) === "trusted" ? await loadRepo(found, user) : null
+  const untrusted = found && !here ? found : undefined
+  if (here) touch(found!, here.names)
+  if (!user && !here) {
+    const also = untrusted ? `, or trust this repo's config (${untrusted.file}) with \`sbx trust\`` : ""
+    throw new SbxError({ message: `no configuration: create ${join(CONFIG_DIR, "config.toml")} or ${join(CONFIG_DIR, "sbxctl.config.ts")} (see the README)${also}` })
+  }
+
+  // Profiles of other repos you trust, read when one of them is asked for.
+  const elsewhere = new Map<string, Root | SbxError>()
+  for (const repo of process.env.SBX_REPO === "off" ? [] : knownRepos()) {
+    for (const name of repo.profiles) {
+      if (here?.names.includes(name) || user?.names.includes(name) || elsewhere.has(name)) continue
+      const source = reposDefining(name)[0]
+      if (!source) continue
+      if (trustOf(source) !== "trusted") {
+        elsewhere.set(name, new SbxError({ message: `profile ${name} comes from ${source.file}, which changed since you trusted it: read it, then run \`sbx trust\` in that repo` }))
+        continue
+      }
+      try {
+        elsewhere.set(name, await loadRepo(source, user))
+      } catch (cause) {
+        elsewhere.set(name, cause instanceof SbxError ? cause : new SbxError({ message: `${source.file}: ${cause instanceof Error ? cause.message : String(cause)}`, cause }))
+      }
+    }
+  }
+
+  const names = [...new Set([...(here?.names ?? []), ...(user?.names ?? []), ...elsewhere.keys()])]
+  return {
+    path: here?.path ?? user!.path,
+    // In a repo, its profile is the one you mean.
+    defaultProfile: here?.defaultProfile || user?.defaultProfile || "",
+    names,
+    profile: (name) => {
+      if (here?.names.includes(name)) return here.profile(name)
+      if (user?.names.includes(name)) return user.profile(name)
+      const other = elsewhere.get(name)
+      if (other instanceof SbxError) throw other
+      if (other) return other.profile(name)
+      throw unknown(name, names)
+    },
+    ...(user?.toml ? { toml: user.toml } : {}),
+    ...(here?.repo ? { repo: here.repo } : {}),
+    ...(untrusted ? { untrusted } : {}),
+  }
 }

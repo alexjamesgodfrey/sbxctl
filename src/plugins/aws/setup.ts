@@ -109,8 +109,8 @@ export const setupRole = async (ctx: ProfileContext, options: RoleSetup, exec: E
   } else if (existing.stderr.includes("NoSuchEntity")) {
     const made = await aws(
       "iam", "create-role", "--role-name", roleName, "--max-session-duration", "3600", "--assume-role-policy-document", policy,
-      "--description", `sbx profile ${ctx.profile.name}: ${ctx.provider.description}, app ${ctx.provider.app}`,
-      "--tags", purpose, `Key=sbx-profile,Value=${ctx.profile.name}`,
+      "--description", `sbx profile ${ctx.profile.base}: ${ctx.provider.description}, app ${ctx.provider.app}`,
+      "--tags", purpose, `Key=sbx-profile,Value=${ctx.profile.base}`,
     )
     roleArn = String(made.Role.Arn)
     ctx.say(`created role ${roleName}`)

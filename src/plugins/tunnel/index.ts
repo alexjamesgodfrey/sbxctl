@@ -3,7 +3,7 @@
  * workspace's T3 server is reachable from `allowCidrs` only. No private network means no Rex and
  * no model proxy over it.
  */
-import type { WorkspacePlugin } from "../../core/plugin.ts"
+import { publishedPorts, type WorkspacePlugin } from "../../core/plugin.ts"
 
 const T3_PORT = 3773
 
@@ -17,9 +17,18 @@ export const tunnel = (options: TunnelOptions = {}): WorkspacePlugin => ({
   kind: "network",
   requires: ["tunnels"],
   register: (ctx) => {
-    ctx.registry.network = { kind: "tunnel", hostname: (workspace) => `sbx-${workspace}`, url: (_workspace, sandbox) => sandbox.tunnelUrl(T3_PORT) }
+    ctx.registry.network = {
+      kind: "tunnel",
+      hostname: (workspace) => `sbx-${workspace}`,
+      url: (_workspace, sandbox) => sandbox.tunnelUrl(T3_PORT),
+      portUrl: (_workspace, sandbox, port) => sandbox.tunnelUrl(port.port),
+    }
   },
-  sandbox: () => ({ ports: [T3_PORT], ...(options.allowCidrs?.length ? { inboundCidrs: options.allowCidrs } : {}) }),
+  // The profile's published ports get a tunnel each. Their addresses change with every wake.
+  sandbox: (ctx) => ({ ports: [T3_PORT, ...publishedPorts(ctx.settings, ctx.workspace.kind).map((p) => p.port)], ...(options.allowCidrs?.length ? { inboundCidrs: options.allowCidrs } : {}) }),
   guest: () => ({ env: { SBX_NETWORK: "tunnel" } }),
-  info: async (ctx, sandbox) => [await sandbox.tunnelUrl(T3_PORT)],
+  info: async (ctx, sandbox) => [
+    await sandbox.tunnelUrl(T3_PORT),
+    ...(await Promise.all(publishedPorts(ctx.settings, ctx.workspace.kind).map(async (p) => `${p.name}: ${await sandbox.tunnelUrl(p.port)}`))),
+  ],
 })

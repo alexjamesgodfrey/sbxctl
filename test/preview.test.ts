@@ -1,0 +1,419 @@
+/**
+ * Previews (`sbx preview`): a workspace per branch, to look at the running app. The engine's
+ * part on the in-memory provider, the names, the published ports of the tailnet plugin, and the
+ * guest scripts that are run for real: the port publishing and the setup runner.
+ */
+import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test"
+import { spawnSync } from "node:child_process"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { Cause, Clock, Duration, Effect, Exit } from "effect"
+import type { Engine } from "../src/core/engine.ts"
+import type { CoreSettings, GuestContribution, PublishedPort, SandboxHandle, WorkspaceContext, WorkspacePlugin } from "../src/core/plugin.ts"
+import { commentBody, previewName, upsertComment } from "../src/core/preview.ts"
+import { SbxError } from "../src/core/provider.ts"
+import type { Store } from "../src/core/state.ts"
+import { fakeProvider, type FakeProvider } from "./fake-provider.ts"
+
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-preview-test-")))
+process.env.SBX_CONFIG_DIR = join(TMP, "config")
+process.env.SBX_STATE_DIR = join(TMP, "state")
+const { makeEngine } = await import("../src/core/engine.ts")
+const state = await import("../src/core/state.ts")
+const { tailscale } = await import("../src/plugins/tailscale/index.ts")
+const { tunnel } = await import("../src/plugins/tunnel/index.ts")
+const { workspace: workspacePlugin } = await import("../src/plugins/workspace/index.ts")
+const { rex } = await import("../src/plugins/rex/index.ts")
+const { sleep } = await import("../src/plugins/sleep/index.ts")
+const { t3 } = await import("../src/plugins/t3/index.ts")
+const EMPTY_DIR = join(TMP, "profile")
+mkdirSync(EMPTY_DIR)
+afterAll(() => rmSync(TMP, { recursive: true, force: true }))
+
+let said: string[] = []
+let stderr: Mock<typeof process.stderr.write>
+let log: Mock<typeof console.log>
+beforeEach(() => {
+  said = []
+  stderr = spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+    said.push(String(chunk).replace(/^sbx: /, "").replace(/\n$/, ""))
+    return true
+  }) as typeof process.stderr.write)
+  log = spyOn(console, "log").mockImplementation(() => {})
+})
+afterEach(() => {
+  stderr.mockRestore()
+  log.mockRestore()
+})
+
+const real = await Effect.runPromise(Effect.clockWith((clock) => Effect.succeed(clock)))
+const quick: Clock.Clock = {
+  currentTimeMillisUnsafe: () => real.currentTimeMillisUnsafe(),
+  currentTimeMillis: real.currentTimeMillis,
+  currentTimeNanosUnsafe: () => real.currentTimeNanosUnsafe(),
+  currentTimeNanos: real.currentTimeNanos,
+  monotonicTimeNanosUnsafe: () => real.monotonicTimeNanosUnsafe(),
+  monotonicTimeNanos: real.monotonicTimeNanos,
+  sleep: (duration) => real.sleep(Duration.millis(Duration.toMillis(duration) / 1000)),
+}
+const run = <A>(effect: Effect.Effect<A, SbxError>): Promise<A> => Effect.runPromise(effect.pipe(Effect.provideService(Clock.Clock, quick)))
+const refused = async (effect: Effect.Effect<unknown, SbxError>): Promise<string> => {
+  const exit = await Effect.runPromiseExit(effect.pipe(Effect.provideService(Clock.Clock, quick)))
+  if (Exit.isSuccess(exit)) throw new Error("expected the command to be refused, but it went through")
+  const error = Cause.squash(exit.cause)
+  if (!(error instanceof SbxError)) throw error
+  return error.message
+}
+
+const SETTINGS: CoreSettings = {
+  cpu: 2, memoryMiB: 4096, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 2, repo: "acme/app",
+  git: { name: "Test Person", email: "test@example.com" }, welcome: { enabled: true, prompt: "hello world" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {},
+}
+const setup = async (plugins: ReadonlyArray<WorkspacePlugin> = [], settings: Partial<CoreSettings> = {}) => {
+  const provider: FakeProvider = fakeProvider()
+  const store: Store = new state.Store(":memory:")
+  const engine: Engine = await Effect.runPromise(
+    makeEngine({ name: "app", base: "mine", dir: EMPTY_DIR, provider: provider.definition, plugins, settings: { ...SETTINGS, ...settings }, shared: false, source: "" }, store).pipe(Effect.provide(provider.layer)),
+  )
+  return { engine, provider, store }
+}
+const envOf = (provider: FakeProvider, sandbox: number) => provider.sandboxes[sandbox]!.files.get("/run/sbx/env")!.content
+
+// ---------------------------------------------------------------- names
+
+describe("what a preview is called", () => {
+  test("after its pull request when it has one", () => {
+    expect(previewName("feat/anything", 812)).toBe("pr-812")
+  })
+
+  test("else after its branch, as a workspace name allows", () => {
+    expect(previewName("fix/cli-lock")).toBe("br-fix-cli-lock")
+    expect(previewName("Feature/New_UI")).toBe("br-feature-new-ui")
+    expect(previewName("///")).toBe("br-branch")
+  })
+
+  test("a long branch name is cut, with some of its hash to keep two apart", () => {
+    const one = previewName("feat/agent-sessions-hybrid-search")
+    const two = previewName("feat/agent-sessions-hybrid-search-v2")
+    for (const name of [one, two]) expect(name).toMatch(/^br-[a-z0-9-]{1,23}-[0-9a-f]{4}$/)
+    expect(one.length).toBeLessThanOrEqual(31)
+    expect(one).not.toBe(two)
+    expect(previewName("feat/agent-sessions-hybrid-search")).toBe(one)
+  })
+})
+
+// ---------------------------------------------------------------- the comment on the pull request
+
+describe("the comment that says where a preview is", () => {
+  /** A `gh` that records what it is asked and answers the comment list with `existing`. */
+  const withGh = async <A>(existing: string, body: (asked: () => string[]) => Promise<A>): Promise<A> => {
+    const dir = mkdtempSync(join(TMP, "gh-"))
+    writeFileSync(join(dir, "gh"), `#!/bin/bash\nprintf '%s\\n' "$*" >> '${join(dir, "asked")}'\ncase "$*" in *--paginate*) printf '%s' '${existing}';; esac\n`)
+    chmodSync(join(dir, "gh"), 0o755)
+    const path = process.env.PATH
+    process.env.PATH = `${dir}:${path}`
+    try {
+      return await body(() => (existsSync(join(dir, "asked")) ? readFileSync(join(dir, "asked"), "utf8").trim().split("\n") : []))
+    } finally {
+      process.env.PATH = path
+    }
+  }
+  const text = commentBody({ name: "pr-7", branch: "feat/x", head: "0123456789abcdef", urls: [{ name: "workspace", url: "https://w.example" }, { name: "web", url: "https://w.example:3000" }], idleMinutes: 20 })
+
+  test("names the branch and commit, each address, and how to wake and join it", () => {
+    expect(text).toStartWith("<!-- sbxctl-preview -->\n**Preview** of `feat/x` at 0123456, in the workspace `pr-7`:")
+    expect(text).toContain("- web: https://w.example:3000")
+    expect(text).toContain("It sleeps after 20 minutes without use")
+    expect(text).toContain("`sbx up pr-7 --pair`")
+  })
+
+  test("is written once per pull request and edited after that", async () => {
+    await withGh("", async (asked) => {
+      expect(await upsertComment("acme/app", 7, text)).toBeNull()
+      expect(asked()[0]).toStartWith("api repos/acme/app/issues/7/comments --paginate")
+      expect(asked()[1]).toStartWith("api -X POST repos/acme/app/issues/7/comments -f body=<!-- sbxctl-preview -->")
+    })
+    await withGh("4242\n", async (asked) => {
+      expect(await upsertComment("acme/app", 7, text)).toBeNull()
+      expect(asked()[1]).toStartWith("api -X PATCH repos/acme/app/issues/comments/4242 -f body=<!-- sbxctl-preview -->")
+    })
+  })
+})
+
+// ---------------------------------------------------------------- the engine's part
+
+describe("sbx preview", () => {
+  const client = (seen: string[]): WorkspacePlugin => ({ id: "client", kind: "client", ready: (ctx, _sandbox, options) => void seen.push(`${ctx.workspace.name} pair=${options.pair}`) })
+
+  test("makes a workspace for the branch, as a preview: not added to your apps, no agents saying hello", async () => {
+    const introduced: string[] = []
+    const { engine, provider, store } = await setup([client(introduced)])
+    await run(engine.preview("pr-7", { branch: "feat/x", pr: 7 }))
+    expect(store.get("pr-7")).toMatchObject({ kind: "preview", status: "awake", branch: "feat/x", repo: "https://github.com/acme/app", workdir: "/work/app" })
+    expect(store.plugin("pr-7", "core").get()).toMatchObject({ preview: { branch: "feat/x", pr: 7 } })
+    for (const line of ["SBX_KIND='preview'", "SBX_BRANCH='feat/x'", "SBX_WELCOME='0'", "SBX_SYNC='0'"]) expect(envOf(provider, 0)).toContain(line)
+    expect(introduced).toEqual([])
+
+    // A workspace people work in is introduced on its first boot, and says hello.
+    await run(engine.up("mine"))
+    expect(introduced).toEqual(["mine pair=true"])
+    expect(envOf(provider, 1)).toContain("SBX_WELCOME='1'")
+    expect(envOf(provider, 1)).toContain("SBX_KIND='dev'")
+  })
+
+  test("with --pair it is added to your apps like any workspace", async () => {
+    const introduced: string[] = []
+    const { engine } = await setup([client(introduced)])
+    await run(engine.preview("pr-7", { branch: "feat/x", pair: true }))
+    expect(introduced).toEqual(["pr-7 pair=true"])
+  })
+
+  test("again on an awake preview: a sleep and a wake that brings it to the branch's head", async () => {
+    const { engine, provider, store } = await setup()
+    await run(engine.preview("br-x", { branch: "x" }))
+    await run(engine.preview("br-x", { branch: "x" }))
+    expect(said).toContain("sleeping br-x (updating to x)")
+    expect(provider.sandboxes).toHaveLength(2)
+    expect(provider.requests[1]!.image).toEqual({ snapshot: "im-1" })
+    // Only that boot is told to move the checkout.
+    expect(envOf(provider, 1)).toContain("SBX_SYNC='1'")
+    expect(store.plugin("br-x", "core").get().sync).toBe(false)
+    await run(engine.sleep("br-x"))
+    await run(engine.up("br-x"))
+    expect(envOf(provider, 2)).toContain("SBX_SYNC='0'")
+  })
+
+  test("again on a sleeping preview: one wake, on the new head, and on another branch if asked", async () => {
+    const { engine, provider, store } = await setup()
+    await run(engine.preview("pr-7", { branch: "feat/x" }))
+    await run(engine.sleep("pr-7"))
+    await run(engine.preview("pr-7", { branch: "feat/renamed" }))
+    expect(provider.sandboxes).toHaveLength(2)
+    expect(store.get("pr-7")!.branch).toBe("feat/renamed")
+    for (const line of ["SBX_SYNC='1'", "SBX_BRANCH='feat/renamed'"]) expect(envOf(provider, 1)).toContain(line)
+  })
+
+  test("never takes over a workspace people work in", async () => {
+    const { engine, provider } = await setup()
+    await run(engine.up("api"))
+    expect(await refused(engine.preview("api", { branch: "x" }))).toBe("api is a workspace people work in, not a preview: give the preview another name (--name)")
+    expect(provider.running()).toHaveLength(1)
+    expect(await refused(engine.preview("Not A Name", { branch: "x" }))).toBe("workspace names are lowercase letters, digits and dashes (max 31)")
+  })
+
+  test("its panes and its idle time are the preview's, where the profile has some", async () => {
+    const ctx = (kind: "dev" | "preview") =>
+      ({
+        profile: { name: "app", base: "mine", dir: EMPTY_DIR },
+        settings: { ...SETTINGS, repoPanes: { app: [{ label: "dev", command: "./dev.sh" }], docs: [{ label: "docs", command: "make serve" }] }, preview: { idleMinutes: 10, repoPanes: { app: [{ label: "dev", command: "./dev.sh --public" }] } } },
+        provider: { name: "fake", capabilities: new Set() },
+        registry: { agents: [], forwards: [] },
+        workspace: { name: "w", repos: ["app", "docs"], kind },
+      }) as unknown as WorkspaceContext
+    const panes = (kind: "dev" | "preview") => JSON.parse(((rex().guest!(ctx(kind)) as GuestContribution).files ?? []).find((f) => f.path === "/run/sbx/panes.json")!.content) as Array<{ label: string; command: string }>
+    expect(panes("dev").map((p) => p.command)).toEqual(["./dev.sh", "make serve"])
+    // The repo it has its own panes for; the other repo as always.
+    expect(panes("preview").map((p) => p.command)).toEqual(["./dev.sh --public", "make serve"])
+    const idle = (kind: "dev" | "preview") => (sleep().guest!(ctx(kind)) as GuestContribution).env!.SBX_SLEEP_IDLE_SECONDS
+    expect([idle("dev"), idle("preview")]).toEqual(["1800", "600"])
+  })
+})
+
+// ---------------------------------------------------------------- where a workspace is reached
+
+describe("published ports", () => {
+  const PORTS: PublishedPort[] = [{ name: "web", port: 3000 }, { name: "auth", port: 4446, serve: false, local: 3010 }]
+  const oauth = join(TMP, "oauth.json")
+  writeFileSync(oauth, JSON.stringify({ client_id: "c", client_secret: "s" }))
+  const net = () => tailscale({ tailnet: "example.ts.net", oauthFile: oauth })
+  const dns = (command: string) => (command.includes("ts-dns-name") ? { stdout: "mine-api.example.ts.net\n" } : undefined)
+
+  test("on a tailnet each is the workspace's address with its port, and `sbx url` lists them", async () => {
+    const { engine, provider } = await setup([net()], { ports: PORTS })
+    provider.exec = dns
+    // The plan mints nothing; a real boot would ask Tailscale for a key.
+    const plan = await run(engine.plan("api"))
+    expect(plan.guest.env).toMatchObject({ SBX_PORTS: "web:3000:1:3000 auth:4446:0:3010", SBX_TS_HOSTNAME: "mine-api", SBX_TS_TAG: "tag:mine-sandbox" })
+    expect(plan.guest.files).toContain("/run/sbx/boot.d/22-tailscale-ports.sh")
+    expect(plan.guest.files).toContain("/run/sbx/activity.d/ports.sh")
+  })
+
+  test("the tag and the names follow the profile whose accounts are used, not the repo's profile", async () => {
+    const { engine } = await setup([net()])
+    // The profile is "app", built on "mine".
+    expect((await run(engine.plan("api"))).guest.env).toMatchObject({ SBX_TS_HOSTNAME: "mine-api", SBX_TS_TAG: "tag:mine-sandbox" })
+  })
+
+  test("without ports there is nothing to watch, and the step publishes nothing", async () => {
+    const { engine } = await setup([net()])
+    const plan = await run(engine.plan("api"))
+    expect(plan.guest.env.SBX_PORTS).toBe("")
+    expect(plan.guest.files).not.toContain("/run/sbx/activity.d/ports.sh")
+  })
+
+  test("the tailnet plugin says where each is", async () => {
+    const ctx = { profile: { name: "app", base: "mine", dir: EMPTY_DIR }, settings: { ...SETTINGS, ports: PORTS }, registry: { agents: [], forwards: [] }, workspace: { name: "api" } } as unknown as WorkspaceContext
+    const plugin = net()
+    plugin.register!(ctx)
+    const sandbox = { id: "sb", exec: async (command: string) => ({ code: 0, stdout: dns(command)?.stdout ?? "", stderr: "" }), tunnelUrl: async () => "" } as SandboxHandle
+    expect(await plugin.info!(ctx, sandbox)).toEqual(["https://mine-api.example.ts.net", "web: https://mine-api.example.ts.net:3000", "auth: https://mine-api.example.ts.net:4446"])
+    expect(await ctx.registry.network!.portUrl!("api", sandbox, PORTS[1]!)).toBe("https://mine-api.example.ts.net:4446")
+  })
+
+  test("over the provider's tunnels each port gets a tunnel of its own", async () => {
+    const { engine, provider } = await setup([tunnel()], { ports: [{ name: "web", port: 3000 }] })
+    await run(engine.up("api"))
+    expect(provider.sandboxes[0]!.request.spec.ports).toEqual([3773, 3000])
+    expect(await run(engine.urls("api"))).toEqual([
+      { name: "workspace", url: "https://sb-1-3773.fake.test" },
+      { name: "web", url: "https://sb-1-3000.fake.test" },
+    ])
+  })
+
+  /** The boot step, run for real with a `tailscale` that records what it is asked. */
+  const publish = (ports: string, served = "") => {
+    const root = mkdtempSync(join(TMP, "ports-"))
+    for (const dir of ["var", "etc", "bin"]) mkdirSync(join(root, dir))
+    writeFileSync(join(root, "etc/hosts"), "127.0.0.1 localhost\n")
+    writeFileSync(join(root, "bin/socat"), `#!/bin/bash\necho "socat $*" >> '${join(root, "forwards")}'\n`)
+    chmodSync(join(root, "bin/socat"), 0o755)
+    writeFileSync(join(root, "var/ts-dns-name"), "mine-api.example.ts.net\n")
+    writeFileSync(join(root, "var/sbx.env"), "SBX_NAME=api\nSBX_URL=https://old\nSBX_URL_GONE=https://old:1\n")
+    if (served) writeFileSync(join(root, "var/served-ports"), served)
+    writeFileSync(join(root, "bin/tailscale"), `#!/bin/bash\necho "$*" >> '${join(root, "asked")}'\n`)
+    chmodSync(join(root, "bin/tailscale"), 0o755)
+    const script = readFileSync(join(import.meta.dir, "../src/plugins/tailscale/guest/ports.sh"), "utf8")
+      .replaceAll("/var/lib/sbx", join(root, "var"))
+      .replaceAll("/etc/profile.d", join(root, "etc"))
+      .replaceAll("/etc/hosts", join(root, "etc/hosts"))
+    const done = spawnSync("bash", ["-c", `${script}\nwait\n`], { env: { PATH: `${join(root, "bin")}:${process.env.PATH}`, SBX_PORTS: ports }, encoding: "utf8" })
+    return {
+      hosts: readFileSync(join(root, "etc/hosts"), "utf8").trim().split("\n"),
+      forwards: existsSync(join(root, "forwards")) ? readFileSync(join(root, "forwards"), "utf8").trim().split("\n").sort() : [],
+      asked: existsSync(join(root, "asked")) ? readFileSync(join(root, "asked"), "utf8").trim().split("\n") : [],
+      urls: readFileSync(join(root, "etc/sbx-urls.sh"), "utf8").trim().split("\n"),
+      kept: readFileSync(join(root, "var/sbx.env"), "utf8").trim().split("\n"),
+      served: readFileSync(join(root, "var/served-ports"), "utf8").trim(),
+      out: done.stdout,
+    }
+  }
+
+  test("the boot step publishes the ports that are sbxctl's to publish, and tells programs where they are", () => {
+    const r = publish("web:3000:1:3000 auth:4446:0:3010")
+    // The app publishes 4446 itself.
+    expect(r.asked).toEqual(["serve --bg --https=3000 http://127.0.0.1:3000"])
+    expect(r.urls).toEqual([
+      "export SBX_URL=https://mine-api.example.ts.net",
+      "export SBX_URL_WEB=https://mine-api.example.ts.net:3000",
+      "export SBX_URL_AUTH=https://mine-api.example.ts.net:4446",
+    ])
+    // Also where later commands without a login shell find them, in place of the old ones.
+    expect(r.kept).toEqual(["SBX_NAME=api", "SBX_URL=https://mine-api.example.ts.net", "SBX_URL_WEB=https://mine-api.example.ts.net:3000", "SBX_URL_AUTH=https://mine-api.example.ts.net:4446"])
+    expect(r.served).toBe("3000")
+    expect(r.out).toContain("[sbx] web on https://mine-api.example.ts.net:3000")
+  })
+
+  test("inside the workspace its own address works too, for programs that call themselves there", () => {
+    const r = publish("web:3000:1:3000 auth:4446:0:3010")
+    expect(r.hosts).toEqual(["127.0.0.1 localhost", "127.0.0.1 mine-api.example.ts.net"])
+    // Out to the tailnet and back in through Serve, for the ports whose number is free on
+    // loopback. Port 3000 is where the app itself listens.
+    expect(r.forwards).toEqual([
+      "socat TCP-LISTEN:443,bind=127.0.0.1,fork,reuseaddr EXEC:tailscale nc mine-api.example.ts.net 443",
+      "socat TCP-LISTEN:4446,bind=127.0.0.1,fork,reuseaddr EXEC:tailscale nc mine-api.example.ts.net 4446",
+    ])
+  })
+
+  test("a port that is no longer published is taken down on the next boot", () => {
+    const r = publish("web:3000:1:3000", "3000\n8080\n")
+    expect(r.asked).toEqual(["serve --https=8080 off", "serve --bg --https=3000 http://127.0.0.1:3000"])
+    expect(r.served).toBe("3000")
+  })
+})
+
+// ---------------------------------------------------------------- setup scripts, as the sandbox runs them
+
+describe("the setup runner", () => {
+  /** Run it against a temp /run/sbx, /var and /work, with these scripts in place. */
+  const runner = (files: Record<string, string>, repoDirs: string[]) => {
+    const root = mkdtempSync(join(TMP, "setup-"))
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(join(root, path, ".."), { recursive: true })
+      writeFileSync(join(root, path), content)
+    }
+    for (const dir of ["var/lib", "var/log", ...repoDirs.map((d) => `work/${d}`)]) mkdirSync(join(root, dir), { recursive: true })
+    const script = readFileSync(join(import.meta.dir, "../src/plugins/workspace/guest/run-setup.sh"), "utf8")
+      .replaceAll("/run/sbx", join(root, "run"))
+      .replaceAll("/var/lib/sbx", join(root, "var/lib"))
+      .replaceAll("/var/log", join(root, "var/log"))
+      .replaceAll("/root", root)
+    const done = spawnSync("bash", ["-c", script], { env: { PATH: process.env.PATH ?? "", SBX_REPO_DIRS: repoDirs.map((d) => join(root, "work", d)).join(" "), OUT: join(root, "ran") }, encoding: "utf8" })
+    return {
+      code: done.status,
+      ran: existsSync(join(root, "ran")) ? readFileSync(join(root, "ran"), "utf8").trim().split("\n").map((line) => line.replace(root, "")) : [],
+      log: readFileSync(join(root, "var/log/sbx-setup.log"), "utf8"),
+      status: readFileSync(join(root, "var/lib/setup-status"), "utf8").split(" ")[0],
+    }
+  }
+  const says = (what: string) => `echo "${what} in $PWD" >> "$OUT"\n`
+
+  test("yours for the profile, then for each repo its own script from its checkout and yours for it", () => {
+    const r = runner(
+      {
+        "run/setup/profile.sh": says("profile"),
+        "work/app/.sbxctl/setup.sh": says("the repo's own"),
+        "run/setup/repo/app.sh": says("mine for app"),
+        "run/setup/repo/tools.sh": says("mine for tools"),
+        "run/setup/repo/absent.sh": says("for a repo this workspace doesn't have"),
+      },
+      ["app", "tools"],
+    )
+    expect(r.ran).toEqual(["profile in ", "the repo's own in /work/app", "mine for app in /work/app", "mine for tools in /work/tools"])
+    expect([r.code, r.status]).toEqual([0, "0"])
+    expect(r.log).toContain("----- repo app (its own .sbxctl/setup.sh): exit 0")
+  })
+
+  test("a repo's own script is enough: nothing of yours is needed", () => {
+    const r = runner({ "work/app/.sbxctl/setup.sh": says("the repo's own") }, ["app"])
+    expect(r.ran).toEqual(["the repo's own in /work/app"])
+    expect(r.code).toBe(0)
+  })
+
+  test("a failing script doesn't stop the ones after it, and the failure is what is reported", () => {
+    const r = runner({ "work/app/.sbxctl/setup.sh": "exit 7\n", "run/setup/repo/app.sh": says("mine for app") }, ["app"])
+    expect(r.ran).toEqual(["mine for app in /work/app"])
+    expect([r.code, r.status]).toEqual([7, "7"])
+  })
+
+  test("nothing to run has an exit status of its own", () => {
+    const r = runner({}, ["app"])
+    expect([r.code, r.status]).toEqual([3, "3"])
+    expect(r.log).toContain("no setup script applies")
+  })
+
+  test("the profile's own image layer comes after everything the plugins add", () => {
+    const ctx = { settings: { ...SETTINGS, image: ["RUN apt-get install -y musl-tools", "ENV CARGO_HOME=/opt/cargo"] } } as never
+    const steps = workspacePlugin().image!(ctx)
+    const own = steps.find((s) => s.id === "profile")!
+    expect(own.commands).toEqual(["RUN apt-get install -y musl-tools", "ENV CARGO_HOME=/opt/cargo"])
+    expect(own.order).toBe(Math.max(...steps.map((s) => s.order)))
+    expect(workspacePlugin().image!({ settings: SETTINGS } as never).map((s) => s.id)).not.toContain("profile")
+  })
+})
+
+// ---------------------------------------------------------------- machines without the desktop app
+
+describe("the T3 server's version on a machine without the desktop app", () => {
+  test("`auto` has nothing to go by there: the sandbox keeps the version it has", () => {
+    const plugin = t3({}, { desktopVersion: () => "" })
+    expect(plugin.image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3"])
+    const guest = plugin.guest!({ registry: { agents: [], forwards: [] }, workspace: { name: "api" } } as never) as GuestContribution
+    expect(guest.env!.SBX_T3_VERSION).toBe("")
+    // The boot step only reinstalls for a version it was given.
+    expect(guest.steps!.find((s) => s.kind === "boot")!.script).toContain('if [ -n "${SBX_T3_VERSION:-}" ] &&')
+    // With the app there, or a version given, that is the one.
+    expect(t3({}, { desktopVersion: () => "0.1.20" }).image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3@0.1.20"])
+    expect(t3({ version: "0.1.14" }, { desktopVersion: () => "0.1.20" }).image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3@0.1.14"])
+  })
+})

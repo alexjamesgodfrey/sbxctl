@@ -2,9 +2,12 @@
  * The workspace itself: the base image every profile shares, the repos cloned into /work, and
  * the setup scripts. Always part of a profile; it uses the same plugin interface as the rest.
  *
- * Setup scripts live on the broker host and run inside the sandbox on every boot:
- *   <profile dir>/setup.sh                 in /root, for every workspace of the profile
- *   <profile dir>/repos/<repo>/setup.sh    in /work/<repo>, for workspaces that have that repo
+ * Setup scripts run inside the sandbox on every boot, in this order:
+ *   <profile dir>/setup.sh                 yours, on the broker host: in /root, every workspace
+ *   /work/<repo>/.sbxctl/setup.sh          the repo's own, as checked out in the workspace
+ *   <profile dir>/repos/<repo>/setup.sh    yours for that repo, on the broker host
+ * A repo's own script is shared by everyone who uses the repo and follows the branch that is
+ * checked out, which is what a preview of that branch needs.
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
@@ -16,16 +19,16 @@ import runSetup from "./guest/run-setup.sh" with { type: "text" }
 
 export const BASE_IMAGE = "python:3.12-slim-bookworm"
 
-/** The setup scripts that apply to a workspace, with their runner; empty when there are none. */
+/** Your setup scripts that apply to a workspace, with the runner (which also runs the repos' own). */
 export const setupFiles = (ctx: ProfileContext, workspace: WorkspaceInfo): GuestFile[] => {
-  const files: GuestFile[] = []
+  const files: GuestFile[] = [{ path: "/run/sbx/run-setup.sh", content: runSetup, mode: "700" }]
   const profile = join(ctx.profile.dir, "setup.sh")
   if (existsSync(profile)) files.push({ path: "/run/sbx/setup/profile.sh", content: readFileSync(profile, "utf8"), mode: "700" })
   for (const repo of workspace.repos) {
     const script = join(ctx.profile.dir, "repos", repo, "setup.sh")
     if (existsSync(script)) files.push({ path: `/run/sbx/setup/repo/${repo}.sh`, content: readFileSync(script, "utf8"), mode: "700" })
   }
-  return files.length ? [{ path: "/run/sbx/run-setup.sh", content: runSetup, mode: "700" }, ...files] : []
+  return files
 }
 
 export const workspace = (): WorkspacePlugin => ({
@@ -37,14 +40,17 @@ export const workspace = (): WorkspacePlugin => ({
     const repos = existsSync(reposDir) ? readdirSync(reposDir).filter((r) => existsSync(join(reposDir, r, "setup.sh"))).sort() : []
     const panes = Object.entries(ctx.settings.repoPanes).filter(([, list]) => list.length)
     return [
-      { level: "info", label: `setup script: ${existsSync(profile) ? profile : `none (create ${profile})`}` },
-      { level: "info", label: `repo setup scripts: ${repos.join(", ") || "none"}  (${reposDir}/<repo>/setup.sh)` },
+      { level: "info", label: `your setup script: ${existsSync(profile) ? profile : `none (create ${profile})`}` },
+      { level: "info", label: `your repo setup scripts: ${repos.join(", ") || "none"}  (${reposDir}/<repo>/setup.sh); a repo's own is its .sbxctl/setup.sh` },
+      ...(ctx.settings.ports.length ? [{ level: "info" as const, label: `ports: ${ctx.settings.ports.map((p) => `${p.name} ${p.port}`).join(", ")}` }] : []),
       ...panes.map(([repo, list]): Finding => ({ level: "info", label: `repo panes: ${repo}: ${list.map((p) => p.label).join(", ")}` })),
     ]
   },
   // Generic: nothing about any particular repo. Project dependencies are installed by setup
   // scripts or agents, and the workspace snapshot keeps them.
-  image: () => [
+  image: (ctx) => [
+    // The profile's own layer comes last, so changing it rebuilds nothing else.
+    ...(ctx.settings.image.length ? [{ id: "profile", order: 90, commands: [...ctx.settings.image] }] : []),
     {
       id: "base", order: 10,
       commands: [
@@ -81,7 +87,7 @@ export const workspace = (): WorkspacePlugin => ({
       files: setup,
       steps: [
         { kind: "boot", order: 60, name: "workspace", script: boot },
-        ...(setup.length ? [{ kind: "post" as const, order: 10, name: "setup", script: postSetup }] : []),
+        { kind: "post", order: 10, name: "setup", script: postSetup },
       ],
     }
   },

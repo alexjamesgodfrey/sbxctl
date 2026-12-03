@@ -399,12 +399,13 @@ const sandbox: SandboxHandle = { id: "sb-1", exec: async () => ({ code: 0, stdou
 
 const context = (
   workspace: string,
-  o: { repos?: string[]; repoPanes?: WorkspaceContext["settings"]["repoPanes"]; network?: NetworkInfo | null; said?: string[] } = {},
+  o: { repos?: string[]; repoPanes?: WorkspaceContext["settings"]["repoPanes"]; previewPanes?: WorkspaceContext["settings"]["repoPanes"]; kind?: "dev" | "preview"; network?: NetworkInfo | null; said?: string[] } = {},
 ): WorkspaceContext => ({
-  profile: { name: "work", dir: "/nowhere" },
+  profile: { name: "work", base: "work", dir: "/nowhere" },
   settings: {
     cpu: 2, memoryMiB: 4096, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 1,
-    git: { name: "", email: "" }, welcome: { enabled: true, prompt: "" }, repos: [], repoPanes: o.repoPanes ?? {},
+    git: { name: "", email: "" }, welcome: { enabled: true, prompt: "" }, repos: [], repoPanes: o.repoPanes ?? {}, image: [], ports: [],
+    preview: o.previewPanes ? { repoPanes: o.previewPanes } : {},
   },
   provider: {
     name: "fake", description: "fake", app: "fake", capabilities: new Set(),
@@ -413,8 +414,9 @@ const context = (
   },
   registry: { agents: [], forwards: [], ...(o.network === null ? {} : { network: o.network ?? tailnet }) },
   say: (message) => void o.said?.push(message),
-  workspace: { name: workspace, repo: null, branch: null, workdir: `/work/${o.repos?.[0] ?? "work"}`, repos: o.repos ?? [], firstBoot: false },
+  workspace: { name: workspace, repo: null, branch: null, workdir: `/work/${o.repos?.[0] ?? "work"}`, repos: o.repos ?? [], firstBoot: false, kind: o.kind ?? "dev", owner: "" },
   state: { get: () => ({}), set: () => {} },
+  local: { get: () => ({}), set: () => {} },
   planning: false,
 })
 
@@ -491,9 +493,16 @@ describe("the rex plugin", () => {
       },
     )
     // On every boot, whether or not the workspace is being paired.
-    await plugin.ready!(context("api", { said }), sandbox, { pair: false, open: false })
+    await plugin.ready!(context("api", { said }), sandbox, { pair: false, open: true })
     expect(calls).toEqual(["warm https://work-api.example.ts.net:9443", "ensure work-api https://work-api.example.ts.net:9443"])
     expect(said).toEqual(["Rex host work-api added to Rex.app (https://work-api.example.ts.net:9443)"])
+
+    // Asked to leave this machine's apps alone: where it is, and nothing touched.
+    calls.length = 0
+    said.length = 0
+    await plugin.ready!(context("api", { said }), sandbox, { pair: true, open: false })
+    expect(calls).toEqual([])
+    expect(said).toEqual(["Rex host work-api is at https://work-api.example.ts.net:9443; not added to Rex.app"])
   })
 
   test("info names the host and where it is", async () => {

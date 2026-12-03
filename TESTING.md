@@ -105,6 +105,33 @@ The workspace sleeps after two minutes without use, with nothing running on this
 | `sbx up t1`, then `sbx run t1 -- cat /var/log/sbx-sleep.log` | what it decided: `idle 2m (last use: woke)`, `going to sleep`, `stopped; exiting` |
 | `sbx run t1 -- /run/sbx/sleep.sh`, then `sbx reap` | sleeps at once, on request from inside |
 
+### A repo's config, shared between two people
+Two people are two config and state directories here, and the Docker daemon is the account they share.
+A repo brings the profile; each person brings the profile it builds on.
+```sh
+mkdir -p /tmp/sbx-try/{dana,eli}/config /tmp/sbx-try/repo/.sbxctl
+for who in dana eli; do cp "$SBX_CONFIG_DIR/sbxctl.config.ts" /tmp/sbx-try/$who/config/; done
+(cd /tmp/sbx-try/repo && git init -q && git remote add origin https://github.com/octocat/Hello-World.git)
+cat > /tmp/sbx-try/repo/.sbxctl/config.ts <<'EOF'
+import { defineConfig } from "sbxctl"
+
+export default defineConfig({ profiles: { hello: { extends: "local", shared: true } } })
+EOF
+as() { (cd /tmp/sbx-try/repo && SBX_USER=$1 SBX_CONFIG_DIR=/tmp/sbx-try/$1/config SBX_STATE_DIR=/tmp/sbx-try/$1/state sbx "${@:2}"); }
+```
+
+| Command | Expect |
+| --- | --- |
+| `as dana up box` | refused: `this repo has a sandbox config … that this machine has not been told to trust` |
+| `as dana trust` | `hello: local Docker, built on your profile local, shared`, and why it is trusted only as it is: a `config.ts` is code |
+| `as dana up box` | `created workspace box in profile hello`: the repo's profile is the default here, and its repo is the one cloned |
+| `as eli trust`, then `as eli ls` | `box`, profile `hello`, `awake`, by `dana`: Eli's machine had never heard of it |
+| `as eli up box` | `box is already awake`: no second container |
+| `as eli sleep box`, then `as dana ls` | `asleep` on Dana's side too |
+| `as dana up box` | wakes from the snapshot Eli's sleep took |
+| `docker volume ls --filter label=sbxctl.kv` | one volume: the registry's entry for `box` |
+| `as dana rm box`, then `as eli ls` | `box was removed by dana`, and the list is empty |
+
 ### Clean-up
 ```sh
 sbx rm t1                                       # the container and its snapshots
@@ -202,7 +229,27 @@ With `[sleep] self = false`, or on a provider without exit snapshots, step 3 nee
   `sbx run t1 -- 'command -v codex || echo gone'` prints `gone`, and its T3 provider and Rex pane are
   off. Turn it back on, sleep and wake: `codex` is back.
 
-## 7. Remove it
+## 7. In a repo: shared workspaces and previews (optional)
+In a checkout of a repo you can push to, with the `gh` CLI signed in:
+
+1. Add `.sbxctl/config.toml` ([examples/repo/config.toml](examples/repo/config.toml)) with `extends`
+   naming your profile, `shared = true` and a port your app serves, and `.sbxctl/setup.sh`. Commit and
+   push them on a branch.
+2. `sbx trust`, then `sbx profile ls`: the repo's profile is listed as built on yours, and is the default
+   in this directory. `sbx plan x` shows the boot step `22-tailscale-ports`.
+3. `sbx up t2 --branch <that branch>`: `sbx run t2 -- tail /var/log/sbx-setup.log` shows
+   `repo <name> (its own .sbxctl/setup.sh): exit 0`. `sbx ls` shows `t2` with your name under `BY`.
+4. A second person: on another machine with access to the same Modal environment and tailnet (or here
+   with `SBX_USER=other SBX_STATE_DIR=/tmp/other-state`), `sbx trust` and `sbx ls` in the checkout show
+   `t2`; `sbx sleep t2` there turns it `asleep` in your `sbx ls` too.
+5. `sbx preview` on the branch: a workspace `br-<branch>` (or `pr-<number>`), not added to T3 or Rex.
+   `sbx url <name>` prints the port's address, and it answers from your machine. `sbx activity <name>`
+   lists `port:<name>` while something is connected.
+6. Push a commit and run `sbx preview` again: `sleeping <name> (updating to <branch>)`, then a wake;
+   `sbx run <name> -- git -C /work/<repo> log -1 --oneline` is the new commit.
+7. `sbx preview ls`, then `sbx preview rm <name>` and `sbx rm t2`.
+
+## 8. Remove it
 1. `sbx rm t1` refuses while T3 still lists threads, and names them. Archive them in T3 (the workspace
    must be awake: asleep, `sbx rm` can't check and refuses too) or pass `--force`.
 2. It deletes the sandbox, its snapshots, its tailnet devices and the Rex host, and keeps the transcripts

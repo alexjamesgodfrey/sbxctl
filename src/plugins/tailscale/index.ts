@@ -2,20 +2,26 @@
  * Tailscale as the network: the sandbox joins your tailnet as a tagged device, and clients reach
  * it at https://<prefix><workspace>.<tailnet>. The tailnet policy decides what the tag may reach,
  * which is what isolates profiles from each other and from your machines.
+ *
+ * The profile's published ports are reached at that address too, each on its own port number,
+ * by anyone the tailnet policy lets in.
  */
 import { join } from "node:path"
 import { CONFIG_DIR, run, sleep } from "../../core/host.ts"
-import type { Finding, ProfileContext, WorkspacePlugin } from "../../core/plugin.ts"
+import { publishedPorts, type Finding, type ProfileContext, type SandboxHandle, type WorkspacePlugin } from "../../core/plugin.ts"
 import { checkCanMint, credentials, deleteDevice, mintAuthKey, type TailnetAccess } from "./api.ts"
+import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
+import ports from "./guest/ports.sh" with { type: "text" }
 import stop from "./guest/stop.sh" with { type: "text" }
 
 export interface TailscaleOptions {
   /** Your tailnet's MagicDNS suffix, e.g. "example.ts.net". */
   readonly tailnet: string
-  /** The tag sandboxes join with. Default: tag:<profile>-sandbox. */
+  /** The tag sandboxes join with. Default: tag:<profile>-sandbox, after the profile whose
+   * accounts are used (the one a repo's profile extends). */
   readonly tag?: string
-  /** Device names are <prefix><workspace>. Default: "<profile>-". */
+  /** Device names are <prefix><workspace>. Default: "<profile>-", likewise. */
   readonly hostnamePrefix?: string
   readonly oauthFile?: string
 }
@@ -24,23 +30,20 @@ export const tailscale = (options: TailscaleOptions): WorkspacePlugin => {
   // Derived from the profile on every call, never kept: one plugin object may serve several
   // profiles (a config as code can list it under `defaults.plugins`).
   const accessOf = (ctx: ProfileContext): TailnetAccess => ({
-    tag: options.tag || `tag:${ctx.profile.name}-sandbox`,
+    tag: options.tag || `tag:${ctx.profile.base}-sandbox`,
     oauthFile: options.oauthFile || join(CONFIG_DIR, "tailscale-oauth.json"),
   })
-  const hostnameOf = (ctx: ProfileContext) => (workspace: string) => `${options.hostnamePrefix ?? `${ctx.profile.name}-`}${workspace}`
+  const hostnameOf = (ctx: ProfileContext) => (workspace: string) => `${options.hostnamePrefix ?? `${ctx.profile.base}-`}${workspace}`
   return {
     id: "tailscale",
     kind: "network",
     register: (ctx) => {
       const hostname = hostnameOf(ctx)
-      ctx.registry.network = {
-        kind: "tailscale",
-        hostname,
-        url: async (workspace, sandbox) => {
-          const name = (await sandbox.exec("cat /var/lib/sbx/ts-dns-name 2>/dev/null")).stdout.trim()
-          return `https://${name || `${hostname(workspace)}.${options.tailnet}`}`
-        },
+      const url = async (workspace: string, sandbox: SandboxHandle) => {
+        const name = (await sandbox.exec("cat /var/lib/sbx/ts-dns-name 2>/dev/null")).stdout.trim()
+        return `https://${name || `${hostname(workspace)}.${options.tailnet}`}`
       }
+      ctx.registry.network = { kind: "tailscale", hostname, url, portUrl: async (workspace, sandbox, port) => `${await url(workspace, sandbox)}:${port.port}` }
     },
     preflight: (ctx) => void credentials(accessOf(ctx)),
     doctor: async (ctx): Promise<Finding[]> => {
@@ -72,11 +75,14 @@ export const tailscale = (options: TailscaleOptions): WorkspacePlugin => {
           SBX_TS_HOSTNAME: hostname(ctx.workspace.name),
           SBX_TS_TAG: access.tag,
           SBX_TAILNET_FORWARDS: ctx.registry.forwards.join(" "),
+          SBX_PORTS: publishedPorts(ctx.settings, ctx.workspace.kind).map((p) => `${p.name}:${p.port}:${p.serve === false ? 0 : 1}:${p.local ?? p.port}`).join(" "),
         },
         ...(key ? { secretEnv: { TS_AUTHKEY: key } } : {}),
         steps: [
           { kind: "boot", order: 20, name: "tailscale", script: boot },
+          { kind: "boot", order: 22, name: "tailscale-ports", script: ports },
           { kind: "stop", order: 50, name: "tailscale", script: stop },
+          ...(publishedPorts(ctx.settings, ctx.workspace.kind).length ? [{ kind: "activity" as const, name: "ports", script: activity }] : []),
         ],
       }
     },
@@ -100,7 +106,10 @@ export const tailscale = (options: TailscaleOptions): WorkspacePlugin => {
       }
       ctx.say(`warning: ${url} still has no valid certificate; clients may fail to connect at first`)
     },
-    info: async (ctx, sandbox) => [await ctx.registry.network!.url(ctx.workspace.name, sandbox)],
+    info: async (ctx, sandbox) => {
+      const url = await ctx.registry.network!.url(ctx.workspace.name, sandbox)
+      return [url, ...publishedPorts(ctx.settings, ctx.workspace.kind).map((p) => `${p.name}: ${url}:${p.port}`)]
+    },
     removed: async (ctx) => {
       const node = ctx.state.get().nodeId
       if (typeof node !== "string") return

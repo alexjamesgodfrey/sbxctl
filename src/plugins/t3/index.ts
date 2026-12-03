@@ -31,12 +31,15 @@ export interface T3Options {
 const BASE = "--base-dir /root/.t3"
 const PORT = 3773
 
-const resolveVersion = (version: string) => {
-  if (version !== "auto") return version
-  const cli = expandHome("~/.t3/bin/t3")
-  const r = spawnSync(cli, ["--version"], { encoding: "utf8", timeout: 60_000 })
-  if (r.status !== 0 || !r.stdout) throw new Error(`version "auto" needs the T3 desktop CLI at ${cli}; pin a version instead`)
-  return r.stdout.trim().split(/\s+/).pop()!.replace(/^v/, "")
+/** The version of the T3 desktop app on this machine; "" where there is none (a CI runner). */
+const desktopVersion = () => {
+  const r = spawnSync(expandHome("~/.t3/bin/t3"), ["--version"], { encoding: "utf8", timeout: 60_000 })
+  return r.status === 0 && r.stdout ? r.stdout.trim().split(/\s+/).pop()!.replace(/^v/, "") : ""
+}
+
+/** Stand-ins for what the plugin asks this machine (tests). */
+export interface T3Overrides {
+  readonly desktopVersion?: () => string
 }
 
 /**
@@ -77,11 +80,12 @@ const threads = async (ctx: WorkspaceContext, sandbox: SandboxHandle): Promise<T
   }
 }
 
-export const t3 = (options: T3Options = {}): WorkspacePlugin => {
+export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): WorkspacePlugin => {
   const autoPair = options.autoPair ?? true
   const autoConfirm = options.autoConfirm ?? true
   let version: string | undefined
-  const pinned = () => (version ??= resolveVersion(options.version ?? "auto"))
+  // "auto" with no desktop app to go by is "": the sandbox then keeps the version it has.
+  const pinned = () => (version ??= (options.version ?? "auto") === "auto" ? (overrides.desktopVersion ?? desktopVersion)() : options.version!)
 
   const desktopSessions = async (sandbox: SandboxHandle) =>
     Number((await sandbox.exec(`t3 auth session list ${BASE} 2>/dev/null | grep -c '| desktop |'`, { timeoutSeconds: 30 })).stdout.trim() || 0)
@@ -101,7 +105,7 @@ export const t3 = (options: T3Options = {}): WorkspacePlugin => {
     const appLink = `t3code://pair?pairingUrl=${encodeURIComponent(pairingUrl)}`
 
     if (open && autoPair && process.platform === "darwin" && (await run("open", [appLink])).code === 0) {
-      ctx.state.set({ paired: true })
+      ctx.local.set({ paired: true })
       if (autoConfirm) {
         const origin = /^https?:\/\/[^/#?]+/.exec(pairingUrl)![0]
         const result = await confirmPairing(origin)
@@ -124,7 +128,7 @@ export const t3 = (options: T3Options = {}): WorkspacePlugin => {
       return
     }
     // Only links were shown: whether it ended up in T3 Code is not known to sbx.
-    if (ctx.state.get().paired !== true) ctx.state.set({ paired: false })
+    if (ctx.local.get().paired !== true) ctx.local.set({ paired: false })
     console.log(`\nPair this workspace in T3 Code (valid 15 minutes): open\n  ${appLink}\nor paste into Add environment:\n  ${pairingUrl}`)
   }
 
@@ -142,7 +146,7 @@ export const t3 = (options: T3Options = {}): WorkspacePlugin => {
   return {
     id: "t3",
     kind: "client",
-    image: () => [{ id: "t3", order: 40, commands: [`RUN npm i -g t3@${pinned()}`] }],
+    image: () => [{ id: "t3", order: 40, commands: [`RUN npm i -g t3${pinned() ? `@${pinned()}` : ""}`] }],
     sandbox: () => ({ env: { T3CODE_SERVER_BROWSER_SANDBOX: "0" } }),
     guest: (ctx) => ({
       env: {
@@ -199,7 +203,7 @@ export const t3 = (options: T3Options = {}): WorkspacePlugin => {
       const label = ctx.registry.network?.hostname(ctx.workspace.name) ?? ctx.workspace.name
       // T3 Code has no way to remove a saved connection for you. Say so unless sbx knows it only
       // ever printed links for this workspace.
-      const hint = ctx.state.get().paired === false ? "" : ` In T3: Settings → Connections → remove ${label} (T3 can't do this for you).`
+      const hint = ctx.local.get().paired === false ? "" : ` In T3: Settings → Connections → remove ${label} (T3 can't do this for you).`
       ctx.say(`transcripts kept in ${join(STATE_DIR, "archive", ctx.workspace.name)}.${hint}`)
     },
   }

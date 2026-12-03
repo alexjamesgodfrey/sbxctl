@@ -3,13 +3,19 @@
  * code. Layering: built-in defaults <- [defaults.<section>] <- [profiles.<name>.<section>].
  * Each section maps onto a plugin's options or onto the profile's own settings; the result is
  * the same ProfileInput a `sbxctl.config.ts` would produce.
+ *
+ * A repo's `.sbxctl/config.toml` is layered on top of yours, section by section:
+ *   built in <- your [defaults] <- your [profiles.<base>] <- the repo's [defaults]
+ *            <- the repo's [profiles.<name>] <- your own [profiles.<name>], if you have one
+ * where <base> is the profile of yours that the repo's profile `extends`.
  */
 import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
 import { aws, claude, codex, docker, egressHeader, github, models as modelProxy, nvim, rex, sleep, t3, tailscale, tailscaleSsh, tunnel } from "../plugins/index.ts"
 import { modal } from "../providers/modal/index.ts"
-import { PROFILE_RE, resolveProfile, type ProfileInput, type Root } from "./config.ts"
+import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
+import type { RepoSource } from "./repo.ts"
 
 type Section = Record<string, any>
 
@@ -42,8 +48,14 @@ export const DEFAULTS: Record<string, Section> = {
   models: { anthropic_base_url: "", openai_base_url: "", tailnet_forwards: [], codex_auth: "proxy", openai_secret: "sbx-openai" },
   editor: { nvim: true, nvim_version: "0.12.4", nvim_config: "~/.config/nvim" },
   t3: { auto_pair: true, auto_confirm: true },
-  workspace: { repo: "", repos: [] },
+  // ports: what people open from outside a workspace, [{ name = "web", port = 3000 }]. With
+  // serve = false the app publishes the port itself and sbxctl only knows its address.
+  // image: Dockerfile commands added to the workspace image (slow installs, done once).
+  workspace: { repo: "", repos: [], ports: [], image: [] },
   repo: {},
+  // What differs in the workspaces `sbx preview` makes: idle_minutes (0: the profile's), ports
+  // in place of [workspace] ports, and [preview.repo.<name>] panes in place of the repo's own.
+  preview: { idle_minutes: 0, repo: {} },
   welcome: { enabled: true, prompt: "hello world", threads: true, claude_model: "claude-opus-5-5", codex_model: "gpt-6.2-sol" },
   github: { enabled: false, secret: "sbx-github" },
   git: { name: "auto", email: "auto" },
@@ -101,8 +113,14 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   const models = c.models!
   if (!["proxy", "api-key", "gateway"].includes(models.codex_auth)) refuse(`[models] codex_auth is "proxy" or "api-key", not "${models.codex_auth}"`)
   const hasProxy = models.anthropic_base_url || models.openai_base_url || models.tailnet_forwards.length
-  const repoPanes: Record<string, Array<{ label: string; command: string }>> = {}
-  for (const [repo, settings] of Object.entries(c.repo ?? {})) if (settings?.panes) repoPanes[repo] = settings.panes
+  const panesOf = (repos: Section | undefined) => {
+    const panes: Record<string, Array<{ label: string; command: string }>> = {}
+    for (const [repo, settings] of Object.entries(repos ?? {})) if (settings?.panes) panes[repo] = settings.panes
+    return panes
+  }
+  const repoPanes = panesOf(c.repo)
+  const previewPanes = panesOf(c.preview!.repo)
+  if (c.shared !== undefined && typeof c.shared !== "boolean") refuse(`shared is true or false, not ${JSON.stringify(c.shared)}`)
 
   return {
     provider: modal({ profile: c.modal!.profile, environment: c.modal!.environment, app: c.modal!.app }),
@@ -155,6 +173,14 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
     ...(c.workspace!.repo ? { repo: c.workspace!.repo } : {}),
     repos: c.workspace!.repos,
     repoPanes,
+    ports: c.workspace!.ports,
+    image: c.workspace!.image,
+    preview: {
+      ...(c.preview!.idle_minutes ? { idleMinutes: c.preview!.idle_minutes } : {}),
+      ...(Object.keys(previewPanes).length ? { repoPanes: previewPanes } : {}),
+      ...(c.preview!.ports ? { ports: c.preview!.ports } : {}),
+    },
+    ...(c.shared !== undefined ? { shared: c.shared as unknown as boolean } : {}),
   }
 }
 
@@ -168,9 +194,61 @@ export const tomlRoot = (path: string): Root => {
     path,
     defaultProfile: file.default_profile || names[0] || "",
     names,
+    toml: file,
     profile: (name) => {
       if (!names.includes(name)) throw new SbxError({ message: `unknown profile "${name}" (configured: ${names.join(", ") || "none"}; see \`sbx profile ls\`)` })
-      return resolveProfile(name, profileInput(name, layered(file, name)))
+      const sections = layered(file, name)
+      if (sections.extends) throw new SbxError({ message: `profile ${name}: only a repo's config (.sbxctl/config.toml) can extend a profile; in ${path} give ${name} its own sections` })
+      return resolveProfile(name, profileInput(name, sections), {}, { source: path })
+    },
+  }
+}
+
+/**
+ * A repo's `.sbxctl/config.toml`, on top of your own configuration (see the layering above).
+ * `user` is null on a machine without one, where a repo's profile has to stand by itself.
+ */
+export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Readonly<Record<string, string>> = {}): Root => {
+  const file = parse(readFileSync(source.file, "utf8")) as Section
+  const names = Object.keys(file.profiles ?? {})
+  for (const name of names) {
+    if (!PROFILE_RE.test(name)) throw new SbxError({ message: `${source.file}: profile name "${name}" must be lowercase letters, digits, dashes (max 20)` })
+  }
+  return {
+    path: source.file,
+    defaultProfile: file.default_profile || names[0] || "",
+    names,
+    repo: source,
+    profile: (name) => {
+      if (!names.includes(name)) throw new SbxError({ message: `unknown profile "${name}" (${source.file} has: ${names.join(", ") || "none"})` })
+      const refuse = (message: string): never => {
+        throw new SbxError({ message: `profile ${name} (${source.file}): ${message}` })
+      }
+      const own: Section = file.profiles[name]
+      // Your own additions to the repo's profile, e.g. another base or a longer idle time.
+      const mine: Section = user?.toml?.profiles?.[name] ?? {}
+      // Which profile of yours it builds on: your choice (`sbx trust --base`, or your own
+      // [profiles.<name>] extends) before the repo's suggestion.
+      const baseName: string | undefined = bases[name] ?? mine.extends ?? own.extends
+      const layers: Section[] = [DEFAULTS]
+      if (baseName !== undefined) {
+        if (typeof baseName !== "string" || !PROFILE_RE.test(baseName)) refuse(`extends names a profile, not ${JSON.stringify(baseName)}`)
+        if (!user) missingBase(name, baseName, source.file)
+        if (!user!.toml) {
+          refuse(`builds on your profile "${baseName}", and a config.toml can only build on a config.toml. Yours is ${user!.path}: ask for the repo's config as .sbxctl/config.ts, or keep your profile in a config.toml`)
+        }
+        const base: Section | undefined = user!.toml!.profiles?.[baseName]
+        if (!base) {
+          refuse(
+            `builds on a profile of your own called "${baseName}", which ${user!.path} doesn't have. ` +
+              `Add [profiles.${baseName}] there with your sandbox provider, network and credentials, or name the one to use: [profiles.${name}] extends = "<yours>"`,
+          )
+        }
+        layers.push(user!.toml!.defaults ?? {}, base!)
+      }
+      layers.push(file.defaults ?? {}, own, mine)
+      const sections = layers.reduce(merge) as Record<string, Section>
+      return resolveProfile(name, profileInput(name, sections), {}, { source: source.file, repo: source.root, ...(baseName ? { baseName } : {}) })
     },
   }
 }

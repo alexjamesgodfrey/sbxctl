@@ -428,7 +428,7 @@ describe("config as code", () => {
     const bare = r.profile("bare")
     expect(bare.settings).toEqual({
       cpu: 2, memoryMiB: 8192, timeoutHours: 24, idleMinutes: 10, keepSnapshots: 2, region: "us-east", runtime: "gvisor",
-      git: GIT, welcome: { enabled: true, prompt: "hello world" }, repo: "acme/api", repos: ["acme/web"], repoPanes: {},
+      git: GIT, welcome: { enabled: true, prompt: "hello world" }, repo: "acme/api", repos: ["acme/web"], repoPanes: {}, image: [], ports: [], preview: {},
     })
     expect(work.settings).toMatchObject({ cpu: 2, memoryMiB: 16384, idleMinutes: 5, region: "eu-west", runtime: "vm", repo: "acme/api", repos: [] })
     expect(bare.provider).toBe(provider)
@@ -436,7 +436,7 @@ describe("config as code", () => {
     expect(work).toMatchObject({ name: "work", dir: join(CONFIG_DIR, "profiles", "work") })
     // Nothing set anywhere: the built-ins, and no region or runtime at all.
     const plain = rootFromInput("x", { profiles: { p: { provider, git: GIT } } }).profile("p").settings
-    expect(plain).toEqual({ cpu: 4, memoryMiB: 8192, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 2, git: GIT, welcome: { enabled: true, prompt: "hello world" }, repos: [], repoPanes: {} })
+    expect(plain).toEqual({ cpu: 4, memoryMiB: 8192, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 2, git: GIT, welcome: { enabled: true, prompt: "hello world" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {} })
   })
 
   test("repo panes: checked like the TOML ones, and a profile's repos are added to the defaults'", () => {

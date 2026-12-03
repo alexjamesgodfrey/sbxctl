@@ -57,11 +57,15 @@ const warmTls = async (url: string, say: (message: string) => void, timeoutSecon
   say(`warning: ${url} still has no valid certificate; the first connection may fail`)
 }
 
-/** The panes configured for the workspace's repos, each a shell in its repo. */
-const panes = (ctx: WorkspaceContext): PaneInfo[] =>
-  ctx.workspace.repos.flatMap((repo) =>
-    Object.hasOwn(ctx.settings.repoPanes, repo) ? ctx.settings.repoPanes[repo]!.map((p) => ({ label: p.label, command: p.command, cwd: `/work/${repo}` })) : [],
-  )
+/** The panes configured for the workspace's repos, each a shell in its repo. A preview has its
+ * own where the profile says so (the app as a reviewer should see it), else the same. */
+const panes = (ctx: WorkspaceContext): PaneInfo[] => {
+  const preview = ctx.workspace.kind === "preview" ? ctx.settings.preview.repoPanes : undefined
+  return ctx.workspace.repos.flatMap((repo) => {
+    const list = preview && Object.hasOwn(preview, repo) ? preview[repo]! : Object.hasOwn(ctx.settings.repoPanes, repo) ? ctx.settings.repoPanes[repo]! : []
+    return list.map((p) => ({ label: p.label, command: p.command, cwd: `/work/${repo}` }))
+  })
+}
 
 export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): WorkspacePlugin => {
   const port = options.port ?? 8443
@@ -117,9 +121,11 @@ export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): Wor
     },
     // On every boot, not only when pairing: the app may not list the workspace any more, or not
     // be connected to it.
-    ready: async (ctx, sandbox) => {
+    ready: async (ctx, sandbox, { open }) => {
       const url = await endpoint(ctx, sandbox)
       if (!url) return
+      // Asked to leave this machine's apps alone (--no-open): say where it is instead.
+      if (!open) return ctx.say(`Rex host ${label(ctx)} is at ${url}; not added to Rex.app`)
       await warm(url, ctx.say)
       await hosts().ensure(label(ctx)!, url, ctx.say)
     },

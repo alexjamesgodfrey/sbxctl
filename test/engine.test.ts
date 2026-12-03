@@ -20,6 +20,7 @@ const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-engine-test-")))
 process.env.SBX_CONFIG_DIR = join(TMP, "config")
 process.env.SBX_STATE_DIR = join(TMP, "state")
 const { makeEngine } = await import("../src/core/engine.ts")
+const { me } = await import("../src/core/shared.ts")
 const state = await import("../src/core/state.ts")
 
 /** A profile directory without setup scripts. */
@@ -85,6 +86,9 @@ const SETTINGS: CoreSettings = {
   welcome: { enabled: true, prompt: "hello world" },
   repos: [],
   repoPanes: {},
+  image: [],
+  ports: [],
+  preview: {},
 }
 
 interface Setup {
@@ -93,11 +97,12 @@ interface Setup {
   readonly store?: Store
   readonly profile?: string
   readonly dir?: string
+  readonly shared?: boolean
 }
 
 const making = (plugins: ReadonlyArray<WorkspacePlugin>, options: Setup, provider: FakeProvider, store: Store) =>
   makeEngine(
-    { name: options.profile ?? "test", dir: options.dir ?? EMPTY_DIR, provider: provider.definition, plugins, settings: { ...SETTINGS, ...options.settings } },
+    { name: options.profile ?? "test", base: options.profile ?? "test", dir: options.dir ?? EMPTY_DIR, provider: provider.definition, plugins, settings: { ...SETTINGS, ...options.settings }, shared: options.shared ?? false, source: "" },
     store,
   ).pipe(Effect.provide(provider.layer))
 
@@ -173,7 +178,7 @@ describe("making an engine", () => {
     const provider = fakeProvider({ name: "fake", description: "Fake cloud", app: "sbx-app", secrets: { "sbx-there": { TOKEN: "t0" } } })
     const { engine } = await setup([], { provider, profile: "work", dir: join(TMP, "somewhere") })
     const ctx = engine.context
-    expect(ctx.profile).toEqual({ name: "work", dir: join(TMP, "somewhere") })
+    expect(ctx.profile).toEqual({ name: "work", base: "work", dir: join(TMP, "somewhere") })
     expect(ctx.settings).toEqual(SETTINGS)
     expect(ctx.provider).toMatchObject({ name: "fake", description: "Fake cloud", app: "sbx-app" })
     expect(ctx.provider.capabilities.has("snapshots")).toBe(true)
@@ -358,7 +363,7 @@ describe("up", () => {
     await run(engine.up("api"))
 
     expect(story(provider)).toEqual(["create ws-api", "upload to sb-1", "boot state of sb-1?", "afterBoot", "exec sb-1: echo hi", "ready", "info"])
-    const workspace: WorkspaceInfo = { name: "api", repo: null, branch: null, workdir: "/work/work", repos: [], firstBoot: true }
+    const workspace: WorkspaceInfo = { name: "api", repo: null, branch: null, workdir: "/work/work", repos: [], firstBoot: true, kind: "dev", owner: me() }
     expect(seen.afterBoot).toEqual({ workspace, planning: false, sandbox: "sb-1", answer: 0 })
     expect(seen.ready).toEqual({ firstBoot: true, sandbox: "sb-1", options: { pair: true, open: true } })
     // Where the workspace is comes from the network plugin; here there is none, so its sandbox is named.
@@ -397,7 +402,7 @@ describe("up", () => {
     await run(engine.up("one", { repo: "acme/api", branch: "feature/x" }))
     expect(store.get("one")).toMatchObject({ repo: "https://github.com/acme/api", branch: "feature/x", workdir: "/work/api" })
     // Its own repo first, then the profile's others, each once.
-    expect(seen.at(-1)).toEqual({ name: "one", repo: "https://github.com/acme/api", branch: "feature/x", workdir: "/work/api", repos: ["api", "web", "tools"], firstBoot: true })
+    expect(seen.at(-1)).toEqual({ name: "one", repo: "https://github.com/acme/api", branch: "feature/x", workdir: "/work/api", repos: ["api", "web", "tools"], firstBoot: true, kind: "dev", owner: me() })
     for (const line of ["SBX_REPO='https://github.com/acme/api'", "SBX_BRANCH='feature/x'", "SBX_WORKDIR='/work/api'"]) expect(envFile(provider, 0)).toContain(line)
 
     await run(engine.up("two"))
@@ -1509,10 +1514,11 @@ describe("setup scripts in the profile's directory", () => {
     expect(uploaded.has("/run/sbx/run-setup.sh")).toBe(true)
     expect(uploaded.has("/run/sbx/post.d/10-setup.sh")).toBe(true)
 
-    // Without any script there is no setup step at all.
+    // Without any script of yours the runner still goes up: a repo may bring its own
+    // (.sbxctl/setup.sh in its checkout), which only the sandbox can see.
     const bare = await setup()
     await run(bare.engine.up("api", { repo: "acme/api" }))
-    expect([...bare.provider.sandboxes[0]!.files.keys()].filter((path) => path.includes("setup"))).toEqual([])
+    expect([...bare.provider.sandboxes[0]!.files.keys()].filter((path) => path.includes("setup")).sort()).toEqual(["/run/sbx/post.d/10-setup.sh", "/run/sbx/run-setup.sh"])
   })
 
   test("`setup` uploads them again, runs them now, and reports how that went", async () => {
@@ -1538,14 +1544,19 @@ describe("setup scripts in the profile's directory", () => {
     expect(printed).toEqual(["===== sbx setup\n+ bun install"])
     expect(said).toContain("setup on api succeeded; full log: /var/log/sbx-setup.log")
 
-    exit = 3
-    expect(await run(engine.setup("api"))).toBe(3)
-    expect(said).toContain("setup on api failed (exit 3); full log: /var/log/sbx-setup.log")
+    exit = 2
+    expect(await run(engine.setup("api"))).toBe(2)
+    expect(said).toContain("setup on api failed (exit 2); full log: /var/log/sbx-setup.log")
   })
 
   test("`setup` without any script says where to put one", async () => {
-    const { engine } = await setup()
+    const provider = fakeProvider()
+    // The runner's own exit status for "nothing to run": neither yours nor the repo's.
+    provider.exec = (command) => (command === "/run/sbx/run-setup.sh" ? { code: 3 } : undefined)
+    const { engine } = await setup([], { provider })
     await run(engine.up("api", { repo: "acme/api" }))
-    expect(await refused(engine.setup("api"))).toBe(`no setup script applies to api: create ${EMPTY_DIR}/setup.sh (profile) or ${EMPTY_DIR}/repos/api/setup.sh (repo)`)
+    expect(await refused(engine.setup("api"))).toBe(
+      `no setup script applies to api: commit one to the repo as .sbxctl/setup.sh, or create your own ${EMPTY_DIR}/setup.sh (every workspace) or ${EMPTY_DIR}/repos/api/setup.sh (that repo)`,
+    )
   })
 })

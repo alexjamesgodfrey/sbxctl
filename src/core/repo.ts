@@ -1,0 +1,222 @@
+/**
+ * A repo's own sandbox config: `.sbxctl/config.toml` or `.sbxctl/config.ts` at its root, shared by
+ * everyone who clones it. It defines profiles like `~/.config/sbx` does, usually one that
+ * `extends` a profile of your own, which keeps the accounts and credentials on your machine.
+ *
+ * Such a config decides what runs in your sandboxes, with your profile's credentials, and a
+ * `config.ts` is code that runs on this machine. So it is only read from repos you have told sbx
+ * to trust (`sbx trust`). How long that lasts depends on what the config can do:
+ *
+ * - a `config.toml` whose profiles all extend one of yours and set only what stays inside the
+ *   sandbox (repos, setup, panes, ports, sizing, the sleep rule) is trusted once, for the clone
+ *   and its worktrees. Whatever it changes to within those bounds, it can't reach your accounts.
+ * - anything else (a `config.ts`, a profile with a provider or credentials of its own) is trusted
+ *   as it is: when a file under `.sbxctl/` changes, sbx asks again.
+ *
+ * Trusted repos are remembered, which is also how their profiles are found when a command runs
+ * somewhere else (the idle sweep, `sbx up NAME` from another directory).
+ */
+import { spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { dirname, join } from "node:path"
+import { parse } from "smol-toml"
+import { STATE_DIR } from "./host.ts"
+
+export const REPO_DIR = ".sbxctl"
+
+export interface RepoSource {
+  /** The repo's root: the directory that holds `.sbxctl/`. */
+  readonly root: string
+  /** The config file. */
+  readonly file: string
+  readonly kind: "toml" | "ts"
+}
+
+const sourceAt = (root: string): RepoSource | null => {
+  // As for ~/.config/sbx: config as code wins when both exist.
+  for (const kind of ["ts", "toml"] as const) {
+    const file = join(root, REPO_DIR, `config.${kind}`)
+    if (existsSync(file)) return { root, file, kind }
+  }
+  return null
+}
+
+/** The nearest repo config at or above `from`. `SBX_REPO=off` turns the lookup off; a path names the repo. */
+export const findRepo = (from: string = process.cwd()): RepoSource | null => {
+  const given = process.env.SBX_REPO
+  if (given === "off") return null
+  if (given) return sourceAt(realpathSync(given))
+  let dir: string
+  try {
+    dir = realpathSync(from)
+  } catch {
+    return null
+  }
+  const home = realpathSync(homedir())
+  while (true) {
+    // ~/.sbxctl would make every directory under home "a repo".
+    if (dir !== home) {
+      const found = sourceAt(dir)
+      if (found) return found
+    }
+    const parent = dirname(dir)
+    if (parent === dir) return null
+    dir = parent
+  }
+}
+
+const git = (root: string, ...args: string[]) => {
+  const r = spawnSync("git", ["-C", root, ...args], { encoding: "utf8" })
+  return r.status === 0 ? r.stdout.trim() : ""
+}
+
+/** "owner/name" of the repo's origin, for the profile's default repo. */
+export const originOf = (root: string): string | undefined => {
+  const url = git(root, "remote", "get-url", "origin")
+  const slug = /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/.exec(url)?.[1]
+  return slug ?? (url || undefined)
+}
+
+/** Worktrees of one clone share this directory, and with it the trust given to any of them. */
+const commonDir = (root: string): string => {
+  const dir = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+  try {
+    return dir ? realpathSync(dir) : ""
+  } catch {
+    return ""
+  }
+}
+
+/** What a repo's `config.toml` may set and still be trusted once: nothing outside the sandbox. */
+export const SANDBOX_ONLY = ["extends", "shared", "workspace", "repo", "preview", "sleep", "sandbox", "welcome", "agents"]
+
+/**
+ * Why a config is trusted only as it is, or null when trusting it once is enough (see above).
+ */
+export const pinnedBecause = (source: RepoSource): string | null => {
+  if (source.kind === "ts") return "it is code that runs on this machine"
+  let file: Record<string, any>
+  try {
+    file = parse(readFileSync(source.file, "utf8")) as Record<string, any>
+  } catch {
+    return "it can't be read"
+  }
+  for (const [name, profile] of Object.entries((file.profiles ?? {}) as Record<string, Record<string, unknown>>)) {
+    if (typeof profile?.extends !== "string") return `its profile ${name} stands by itself, with accounts of its own, where others extend one of yours`
+    const beyond = Object.keys(profile).filter((key) => !SANDBOX_ONLY.includes(key))
+    if (beyond.length) return `its profile ${name} sets ${beyond.map((key) => `[${key}]`).join(", ")}, which reaches beyond the sandbox`
+  }
+  const beyond = Object.keys(file.defaults ?? {}).filter((key) => key === "extends" || !SANDBOX_ONLY.includes(key))
+  if (beyond.length) return `its [defaults] set ${beyond.map((key) => `[${key}]`).join(", ")}, which reaches beyond the sandbox`
+  return null
+}
+
+/** Everything under `.sbxctl/`, as one hash. Links are not followed. */
+export const contentHash = (source: RepoSource): string => {
+  const hash = createHash("sha256")
+  const walk = (dir: string, prefix: string) => {
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name)
+      const stat = lstatSync(path)
+      if (stat.isDirectory()) walk(path, `${prefix}${name}/`)
+      else if (stat.isFile()) hash.update(`${prefix}${name}\0`).update(readFileSync(path)).update("\0")
+    }
+  }
+  walk(join(source.root, REPO_DIR), "")
+  return hash.digest("hex")
+}
+
+export interface KnownRepo {
+  readonly root: string
+  readonly commonDir: string
+  /** The profiles its config defined when it was last read. */
+  readonly profiles: ReadonlyArray<string>
+  readonly trustedAt: number
+  readonly usedAt: number
+  /** For a config trusted only as it is: the hash it had then. */
+  readonly hash?: string
+  /** Your own choice of the profile each of its profiles builds on (`sbx trust --base`). */
+  readonly bases?: Readonly<Record<string, string>>
+}
+
+const knownFile = () => join(STATE_DIR, "repos.json")
+
+export const knownRepos = (): KnownRepo[] => {
+  try {
+    const parsed = JSON.parse(readFileSync(knownFile(), "utf8")) as { repos?: KnownRepo[] }
+    return (parsed.repos ?? []).filter((r) => typeof r.root === "string")
+  } catch {
+    return []
+  }
+}
+
+const save = (repos: ReadonlyArray<KnownRepo>) => {
+  mkdirSync(STATE_DIR, { recursive: true })
+  writeFileSync(knownFile(), JSON.stringify({ repos }, null, 2) + "\n")
+}
+
+/** What this machine knows of a checkout: its own entry, or that of another worktree of the clone. */
+export const knownAs = (root: string): KnownRepo | undefined => {
+  const known = knownRepos()
+  const own = known.find((r) => r.root === root)
+  if (own) return own
+  const common = commonDir(root)
+  return common === "" ? undefined : known.find((r) => r.commonDir === common)
+}
+
+/** Whether a repo's config may be read: "new" was never trusted, "changed" was, as something else. */
+export const trustOf = (source: RepoSource): "trusted" | "new" | "changed" => {
+  if (process.env.SBX_TRUST === "1") return "trusted"
+  const known = knownAs(source.root)
+  if (!known) return "new"
+  if (pinnedBecause(source) === null) return "trusted"
+  return known.hash === contentHash(source) ? "trusted" : "changed"
+}
+
+/** Trust a repo's config as it is now. */
+export const trust = (source: RepoSource, profiles: ReadonlyArray<string>, bases?: Readonly<Record<string, string>>) => {
+  const now = Date.now() / 1000
+  const old = knownRepos().find((r) => r.root === source.root)
+  const kept = bases ?? old?.bases ?? knownAs(source.root)?.bases
+  const entry: KnownRepo = {
+    root: source.root, commonDir: commonDir(source.root), profiles: [...profiles], trustedAt: now, usedAt: now,
+    ...(pinnedBecause(source) === null ? {} : { hash: contentHash(source) }),
+    ...(kept && Object.keys(kept).length ? { bases: kept } : {}),
+  }
+  save([entry, ...knownRepos().filter((r) => r.root !== source.root)])
+}
+
+/** Note that a trusted repo's config was just used: keeps its profile names current and says
+ * which checkout was last worked in. */
+export const touch = (source: RepoSource, profiles: ReadonlyArray<string>) => {
+  if (process.env.SBX_TRUST === "1" && !knownAs(source.root)) return
+  const known = knownRepos()
+  const now = Date.now() / 1000
+  const old = known.find((r) => r.root === source.root)
+  if (old && now - old.usedAt < 3600 && old.profiles.join() === profiles.join()) return
+  const like = old ?? knownAs(source.root)
+  if (!like) return
+  save([{ ...like, root: source.root, commonDir: commonDir(source.root), profiles: [...profiles], usedAt: now }, ...known.filter((r) => r.root !== source.root)])
+}
+
+export const forget = (root: string): boolean => {
+  const known = knownRepos()
+  const common = commonDir(root)
+  const kept = known.filter((r) => r.root !== root && (common === "" || r.commonDir !== common))
+  if (kept.length === known.length) return false
+  save(kept)
+  return true
+}
+
+/** The repos this machine was told to trust that still exist and define `profile`, most
+ * recently used first. Their config may have changed since: see `trustOf`. */
+export const reposDefining = (profile: string): RepoSource[] =>
+  knownRepos()
+    .filter((r) => r.profiles.includes(profile))
+    .sort((a, b) => b.usedAt - a.usedAt)
+    .flatMap((r) => {
+      const source = existsSync(r.root) ? sourceAt(r.root) : null
+      return source ? [source] : []
+    })

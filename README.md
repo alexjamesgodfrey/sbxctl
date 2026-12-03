@@ -55,7 +55,7 @@ A profile is a sandbox provider plus a list of plugins. The built-in ones:
 | Plugin | Kind | What it does | `config.toml` | `sbxctl.config.ts` | Needs from the provider |
 | --- | --- | --- | --- | --- | --- |
 | workspace | feature | base image, repos cloned into `/work`, setup scripts | always on; `[workspace]`, `[git]` | always on; `repo`, `repos`, `git` | |
-| tailscale | network | the sandbox joins your tailnet as a tagged device, at `https://<prefix><name>.<tailnet>` | `[network] mode = "tailscale"` (default), `[tailscale]` | `tailscale({ tailnet })` | |
+| tailscale | network | the sandbox joins your tailnet as a tagged device, at `https://<prefix><name>.<tailnet>`; the profile's [published ports](#published-ports) are reached there too | `[network] mode = "tailscale"` (default), `[tailscale]` | `tailscale({ tailnet })` | |
 | tunnel | network | the provider's public HTTPS tunnel to T3 instead of a tailnet, for testing; no Rex, no model proxy | `[network] mode = "tunnel"` | `tunnel({ allowCidrs })` | `tunnels` |
 | tailscale-ssh | network | a second tailnet, only for Tailscale SSH to hosts there | `[extra_tailnet] name = "…"` | `tailscaleSsh({…})` | |
 | models | credential | tells the agents where your model proxy is and makes it reachable inside the sandbox | `[models] anthropic_base_url`, `openai_base_url`, `tailnet_forwards` | `models({…})` | |
@@ -191,8 +191,147 @@ Settings that belong to the profile itself rather than to a plugin:
 | First-boot welcome | `[welcome] enabled`, `prompt` | `welcome` | on, `"hello world"` |
 | Main repo, and repos cloned next to it | `[workspace] repo`, `repos` | `repo`, `repos` | none |
 | Repo panes | `[repo.<repo>] panes` | `repoPanes` | none |
+| Image layers of the profile's own (Dockerfile commands) | `[workspace] image` | `image` | none |
+| [Published ports](#published-ports) | `[workspace] ports` | `ports` | none |
+| What differs in a [preview](#previews) | `[preview] idle_minutes`, `ports`, `[preview.repo.<repo>] panes` | `preview` | nothing |
+| [Shared](#shared-workspaces) between everyone who uses the profile | `shared = true` | `shared` | no |
 
 `sbx profile ls` lists the profiles; `sbx profile show P` prints one with its defaults filled in.
+
+## In a repo: one sandbox definition for everyone
+
+A repo can carry its own sandbox config, so that everyone who clones it gets the same workspaces without
+copying anything: `.sbxctl/config.toml` (or `.sbxctl/config.ts`) at its root, and next to it
+`.sbxctl/setup.sh`, the script that prepares a workspace for the repo.
+
+```toml
+# .sbxctl/config.toml
+[profiles.app]
+extends = "work"          # a profile of your own: it holds the accounts
+shared = true             # the team's workspaces, not one machine's
+
+[profiles.app.sandbox]
+docker = true
+
+[profiles.app.workspace]
+image = ["RUN apt-get update -qq && apt-get install -y -qq musl-tools"]
+ports = [{ name = "web", port = 3000 }]
+
+[profiles.app.repo.app]
+panes = [{ label = "dev", command = "./dev.sh" }]
+
+[profiles.app.sleep]
+ignore = ["pane:dev"]
+```
+
+Inside the repo, `sbx up mybox` then makes a workspace of profile `app`, with the repo cloned into it
+(the profile's default repo is the repo it lives in). The split is the point:
+
+| Yours, in `~/.config/sbx` | The repo's, in `.sbxctl/` |
+| --- | --- |
+| The provider account (your Modal profile and environment) | Which profile of yours it builds on, by name |
+| The tailnet, its tag and the OAuth client | Sizing, runtime, Docker, extra image layers |
+| GitHub, AWS and model access | Repos, setup, panes, published ports |
+| Your own setup script and editor config | The sleep rule, previews, whether workspaces are shared |
+
+A profile that `extends` one of yours gets its provider, plugins and settings, and adds its own on top. Its
+tailnet names and tag, its secrets and its role are the base profile's, so nothing has to be set up twice.
+If your profile has another name than the repo expects, say so once: `sbx trust --base NAME`. To change
+something of the repo's profile for yourself only, give it sections in your own `config.toml`
+(`[profiles.app.sandbox] memory = 16384`); those win.
+
+**Setup script.** `.sbxctl/setup.sh` runs in the repo's directory in every workspace that has the repo,
+on every boot, from the checkout inside the workspace. So it follows the branch that is checked out
+there. Your own scripts ([Setup scripts](#setup-scripts)) still run, before and after it.
+
+**Trust.** A repo's config decides what runs in your sandboxes, which act with your profile's
+credentials, and a `config.ts` is code that runs on your machine. sbx therefore reads one only after
+`sbx trust`, run in the repo (`sbx trust --revoke` takes it back):
+
+- A `config.toml` whose profiles all extend one of yours and set only `[workspace]`, `[repo.*]`,
+  `[preview]`, `[sleep]`, `[sandbox]`, `[welcome]`, `[agents]` and `shared` is trusted once, for the clone
+  and its worktrees. It can change freely within that: none of it reaches your accounts.
+- Anything else is trusted as it is: a `config.ts`, or a `config.toml` that brings its own provider,
+  credentials, egress rules or network. When a file under `.sbxctl/` changes, sbx stops and asks again.
+
+In a repo whose config you haven't trusted, commands stop and say so; `SBX_REPO=off` runs one without it.
+Profiles of the repos you trust work from any directory, which is how the reaper and `sbx up NAME` find
+them. `SBX_TRUST=1` trusts whatever config is there, for machines that only ever see one repo, such as CI.
+
+In `.sbxctl/config.ts` the same profile is `defineConfig({ profiles: { app: { extends: "work", shared:
+true, plugins: [docker()], ports: [...] } } })`; a plugin with the id of one of the base's replaces it. A
+`config.toml` can only build on a profile that is itself in a `config.toml`.
+See [examples/repo](examples/repo).
+
+### Shared workspaces
+
+With `shared = true` the profile's workspaces are kept in the provider's own registry (on Modal, a Dict
+called `sbx-workspaces` in the environment), and each machine's state file is its copy. Everyone who uses
+the profile then sees the same workspaces:
+
+```
+$ sbx ls
+NAME      PROFILE  STATUS  SINCE        BY     REPO
+api       app      awake   12-03 09:14  dana   https://github.com/acme/app
+pr-812    app      asleep  12-02 18:40  ci     https://github.com/acme/app  (preview of feat/search)
+```
+
+`sbx up api` wakes a workspace whoever made it, or finds it awake; `sbx up api --pair` adds it to your
+T3 Code and Rex. Two people changing the same workspace at once are served one after the other, and the
+second is told who is at it (`api is busy: dana is waking it`). `sbx rm` removes it for everyone.
+
+What a teammate needs: access to the same provider account (the Modal workspace and environment), to the
+tailnet the workspaces join, and a profile of their own for the repo's to build on. What they share by
+using it: the credentials of that account's environment. Everyone's sandboxes act with the GitHub token
+and the AWS role stored there, so for a team those should be a team's, not one person's.
+
+Modal drops a registry entry that nobody has read or written for seven days. sbx rewrites entries as it
+reads them, and a machine that finds a workspace of its own copy missing from the registry puts it back:
+only `sbx rm` forgets a workspace. So that limit only matters for a workspace no machine has a copy of
+(one made by CI, say) while nobody runs `sbx` for a week; a scheduled `sbx reap` anywhere prevents it.
+
+### Published ports
+
+`ports` are what people open from outside a workspace: a dev server, a preview.
+
+```toml
+[profiles.app.workspace]
+ports = [{ name = "web", port = 3000 }, { name = "api", port = 8080, serve = false, local = 8000 }]
+```
+
+On a tailnet each is reached at `https://<workspace's name>.<tailnet>:<port>`, by whoever the tailnet
+policy lets in. sbx maps that address to the same port on the workspace's loopback; with `serve = false`
+the app publishes the port itself (`tailscale serve`) and sbx only knows where it is. `sbx url NAME`
+prints the addresses, programs inside find them as `SBX_URL_<NAME>` (and `SBX_URL` for the workspace),
+and a connection to the app behind a port counts as use (`local` names its loopback port when that isn't
+`port`). Over the provider's tunnels each port gets a tunnel, whose address changes with every wake.
+
+### Previews
+
+A preview is a workspace for one branch, to look at the running app: the same sandbox as any other,
+at that branch's head.
+
+```sh
+sbx preview                 # the branch you are on, as it is on the remote
+sbx preview feat/search     # another one
+sbx preview --comment       # and say where it is on the branch's pull request
+```
+
+It is called `pr-<number>` when the branch has an open pull request (looked up with `gh`), else
+`br-<branch>`. Running `sbx preview` again brings it to the branch's head: it is put to sleep and woken
+on the new code, which runs the setup script and the panes again; anything changed in it by hand is put
+aside with `git stash`. `sbx preview ls` lists them and `sbx preview rm NAME…` or `sbx preview rm
+--closed` (those whose pull request was merged or closed) removes them.
+
+A preview is not added to T3 Code or Rex and starts no first-boot agents; `sbx up NAME --pair` joins it
+when something needs fixing in place. `[preview]` holds what differs from the profile's other workspaces:
+a shorter `idle_minutes`, its own `ports`, and panes of its own per repo (`[preview.repo.<repo>] panes`),
+for an app that is started differently for reviewers.
+
+A preview sleeps like any workspace and keeps its state, so many can exist at little cost. A sleeping one
+does not answer: someone has to wake it (`sbx up NAME`, or `sbx preview` on the branch). For previews
+made by CI see [examples/repo/preview.yml](examples/repo/preview.yml): a workflow on a machine with the
+same profile makes one per pull request, comments its address and removes it when the pull request closes.
 
 ## Lifecycle and commands
 
@@ -203,8 +342,11 @@ Settings that belong to the profile itself rather than to a plugin:
 | `sbx sleep NAME` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s) |
 | `sbx reap` | the sweep: record the workspaces that [went to sleep by themselves](#sleeping), and sleep the ones that are idle or within 30 minutes of the provider's lifetime limit and didn't. All profiles, or one with `-p P` |
 | `sbx activity NAME [--json]` | what is in use in a running workspace (each agent, T3, each terminal) and whether it would sleep now |
+| `sbx url NAME` | where a running workspace and its [published ports](#published-ports) are reached |
+| `sbx preview [BRANCH] [--name N] [--pair] [--comment]` | a [preview](#previews) of a branch, made or brought to the branch's head. `sbx preview ls`, `sbx preview rm NAME…`, `sbx preview rm --closed` |
+| `sbx trust [--base PROFILE] [--revoke]` | use the [config of the repo](#in-a-repo-one-sandbox-definition-for-everyone) you are in on this machine |
 | `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the workspace is asleep (`--force` to override); copies transcripts, deletes the sandbox, snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
-| `sbx ls` | every workspace of every profile: profile, status, since when, repo |
+| `sbx ls [--local]` | every workspace of every profile: profile, status, since when, who made it, repo. Reads the registry of shared profiles first; `--local` shows what this machine last saw |
 | `sbx pair NAME [--no-open]` | pair it with T3 Code again |
 | `sbx logs NAME [-n LINES]` | the boot log (with the time each boot step took), T3's and tailscaled's |
 | `sbx run NAME -- COMMAND…` | run a command in a workspace; a single quoted argument is run as a shell command line |
@@ -351,25 +493,33 @@ with a key stored as Modal Secret `sbx-openai` (`sbx secret openai -p P`), added
 
 ## Setup scripts
 
-Scripts on the broker host that sbx runs as root inside a workspace on **every boot**, after the repos, the
-tailnets, Docker and T3 are up, and before the first-boot welcome and the repo panes:
+Scripts that sbx runs as root inside a workspace on **every boot**, after the repos, the tailnets, Docker
+and T3 are up, and before the first-boot welcome and the repo panes:
 
-1. the profile's, `~/.config/sbx/profiles/<profile>/setup.sh`, in `/root`
+1. yours for the profile, `~/.config/sbx/profiles/<profile>/setup.sh` on the broker host, in `/root`
    (see [examples/setup.sh](examples/setup.sh));
-2. then one per repo the workspace has, `~/.config/sbx/profiles/<profile>/repos/<repo>/setup.sh`, in
-   `/work/<repo>` (see [examples/repo-setup.sh](examples/repo-setup.sh)). `<repo>` is the repo's directory
-   name: the last part of its URL.
+2. then, for each repo the workspace has, in `/work/<repo>`:
+   - the repo's own, `.sbxctl/setup.sh` in its checkout, shared by everyone who uses the repo
+     (see [In a repo](#in-a-repo-one-sandbox-definition-for-everyone));
+   - yours for that repo, `~/.config/sbx/profiles/<profile>/repos/<repo>/setup.sh` on the broker host
+     (see [examples/repo-setup.sh](examples/repo-setup.sh)). `<repo>` is the repo's directory name: the
+     last part of its URL.
 
-Use the repo script for what that codebase needs to be ready to work in: toolchains, dependency installs,
-files it expects. Installs survive sleep and wake, so write each step to be skipped once done.
+`<profile>` is the profile whose accounts are used: for a repo's profile, the one of yours it extends.
+
+Use a repo script for what that codebase needs to be ready to work in: toolchains, dependency installs,
+files it expects. Installs survive sleep and wake, so write each step to be skipped once done. What is
+slow and rarely changes can go into the image instead (`[workspace] image`), where a new workspace finds
+it already there.
 
 The workspace is usable meanwhile, and a failing script stops neither the workspace nor the scripts after
 it. Output goes to `/var/log/sbx-setup.log` and the last result to `/var/lib/sbx/setup-status`. The `SBX_*`
 settings (`SBX_NAME`, `SBX_WORKDIR`, `SBX_REPO`, …) are available. Agents don't read shell profiles, so
 put tools on the default `PATH` (`/usr/local/bin`) rather than exporting one.
 
-- Apply an edit to a running workspace without restarting it: `sbx setup <name>`. It prints that run's
-  log, and its exit status is the scripts'.
+- Apply an edit to a running workspace without restarting it: `sbx setup <name>`. It uploads your
+  scripts as they are now and runs them all (the repo's own as it is in the workspace's checkout),
+  prints that run's log, and its exit status is the scripts'.
 - `sbx doctor -p <profile>` lists the scripts a profile has.
 
 ## Repo panes

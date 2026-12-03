@@ -12,6 +12,16 @@ if [ -n "${SBX_REPO:-}" ] && [ ! -d "$SBX_WORKDIR/.git" ]; then
     git clone "$SBX_REPO" "$SBX_WORKDIR" || fail "git clone"
   fi
 fi
+# A preview follows its branch: when asked (`sbx preview`), bring the checkout to the branch's
+# head. What was changed here by hand is put aside with git stash, not lost.
+if [ "${SBX_SYNC:-0}" = 1 ] && [ -n "${SBX_BRANCH:-}" ] && [ -d "$SBX_WORKDIR/.git" ]; then
+  state syncing
+  ( cd "$SBX_WORKDIR" && git fetch --quiet origin "$SBX_BRANCH" \
+      && { { git diff --quiet && git diff --cached --quiet; } || git stash push --quiet -u -m "sbx preview, put aside $(date -u +%FT%TZ)"; } \
+      && git checkout --quiet -B "$SBX_BRANCH" FETCH_HEAD \
+      && echo "[sbx] $SBX_BRANCH is at $(git log -1 --format='%h %s')" ) \
+    || echo "[sbx] warning: could not bring $SBX_WORKDIR to the head of $SBX_BRANCH"
+fi
 mkdir -p "$SBX_WORKDIR"
 # The profile's extra repos, side by side under /work. Not fatal.
 for url in ${SBX_EXTRA_REPOS:-}; do

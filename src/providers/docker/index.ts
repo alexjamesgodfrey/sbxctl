@@ -3,16 +3,17 @@
  * a committed image, and a container that stopped by itself can still be committed. It costs nothing and needs no cloud account, so it is the provider for
  * trying sbxctl out and for its tests, and it shows what a provider has to implement.
  *
- * It has few capabilities otherwise: no egress header injection, no sidecars, no secrets. Plugins that keep
+ * Everyone using the same Docker daemon shares its workspaces: the registry is kept there too, as
+ * labels on empty volumes. It has few capabilities otherwise: no egress header injection, no sidecars, no secrets. Plugins that keep
  * credentials outside the sandbox (GitHub, AWS) therefore refuse to run on it, which is the point
  * of declaring capabilities.
  */
-import { createHash } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { Effect, Layer } from "effect"
 import { run } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, ImageSpec } from "../../core/plugin.ts"
-import { NameInUse, SandboxProvider, SbxError, type ProviderDefinition, type ProviderSandbox } from "../../core/provider.ts"
+import { NameInUse, SandboxProvider, SbxError, type ProviderDefinition, type ProviderSandbox, type SandboxProviderShape } from "../../core/provider.ts"
 
 export interface DockerOptions {
   /** The docker CLI to use. */
@@ -21,7 +22,7 @@ export interface DockerOptions {
   readonly platform?: string
 }
 
-const CAPABILITIES: ReadonlySet<Capability> = new Set(["snapshots", "snapshots.onExit"])
+const CAPABILITIES: ReadonlySet<Capability> = new Set(["snapshots", "snapshots.onExit", "registry"])
 
 export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => {
   const cli = options.command ?? "docker"
@@ -72,6 +73,42 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
 
   const unsupported = (what: string) => Effect.fail(new SbxError({ message: `the docker provider has no ${what}` }))
 
+  // The registry: one empty volume per key, with the key and value as labels. A volume's labels
+  // are set when it is created and never change, so creating one that exists changes nothing,
+  // and the value it has afterwards says who was first.
+  const volume = (key: string) => `sbxctl-kv-${createHash("sha256").update(key).digest("hex").slice(0, 24)}`
+  const b64 = (text: string) => Buffer.from(text).toString("base64")
+  const unb64 = (text: string) => Buffer.from(text, "base64").toString("utf8")
+  const LABELS = '{{index .Labels "sbxctl.key"}} {{index .Labels "sbxctl.value"}} {{index .Labels "sbxctl.writer"}}'
+  const entry = (name: string) =>
+    Effect.promise(async () => {
+      const r = await run(cli, ["volume", "inspect", name, "--format", LABELS])
+      const [key, value, writer] = r.stdout.trim().split(" ")
+      return r.code === 0 && key ? { key: unb64(key), value: unb64(value ?? ""), writer: writer ?? "" } : null
+    })
+  const kv: SandboxProviderShape["kv"] = {
+    list: (prefix) =>
+      Effect.gen(function* () {
+        const names = (yield* docker("volume ls", ["volume", "ls", "--filter", "label=sbxctl.kv", "--format", "{{.Name}}"])).split("\n").filter(Boolean)
+        const found: Array<{ key: string; value: string }> = []
+        for (const name of names) {
+          const e = yield* entry(name)
+          if (e?.key.startsWith(prefix)) found.push({ key: e.key, value: e.value })
+        }
+        return found
+      }),
+    get: (key) => entry(volume(key)).pipe(Effect.map((e) => e?.value ?? null)),
+    put: (key, value, options) =>
+      Effect.gen(function* () {
+        const name = volume(key)
+        const writer = randomBytes(8).toString("hex")
+        if (!options?.ifAbsent) yield* Effect.promise(() => run(cli, ["volume", "rm", "-f", name]))
+        yield* docker("volume create", ["volume", "create", "--label", "sbxctl.kv=1", "--label", `sbxctl.key=${b64(key)}`, "--label", `sbxctl.value=${b64(value)}`, "--label", `sbxctl.writer=${writer}`, name])
+        return (yield* entry(name))?.writer === writer
+      }),
+    delete: (key) => Effect.promise(() => run(cli, ["volume", "rm", "-f", volume(key)])).pipe(Effect.asVoid),
+  }
+
   const layer = Layer.succeed(SandboxProvider, {
     name: "docker",
     description: "local Docker",
@@ -110,6 +147,7 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
       }),
     // `terminate` removes the container, so a sandbox that was snapshotted and stopped leaves nothing.
     discardExitSnapshot: () => Effect.void,
+    kv,
     hasSecret: () => Effect.succeed(false),
     putSecret: () => unsupported("secrets"),
     readSecret: () => unsupported("secrets"),

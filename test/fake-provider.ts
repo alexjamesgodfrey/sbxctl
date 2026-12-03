@@ -19,6 +19,8 @@ import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type Provider
  */
 export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels"]
 export const WITH_EXIT_SNAPSHOTS: ReadonlyArray<Capability> = [...ALL_CAPABILITIES, "snapshots.onExit"]
+/** A provider account several people use: it keeps the registry of their shared workspaces. */
+export const SHARED: ReadonlyArray<Capability> = [...ALL_CAPABILITIES, "registry"]
 
 export interface ExecCall {
   /** The sandbox's id. */
@@ -72,6 +74,8 @@ export interface FakeProviderOptions {
   readonly capabilities?: Iterable<Capability>
   readonly exec?: ExecScript
   readonly secrets?: Readonly<Record<string, Readonly<Record<string, string>>>>
+  /** Share one registry between several fake providers: several people on one provider account. */
+  readonly registry?: Map<string, string>
 }
 
 export interface FakeProvider {
@@ -92,6 +96,8 @@ export interface FakeProvider {
   /** With `snapshots.onExit`: the snapshot each stopped sandbox left, by sandbox id. */
   readonly exitSnapshots: Map<string, string>
   readonly secrets: Map<string, Readonly<Record<string, string>>>
+  /** The registry (capability `registry`): what everyone using this provider account sees. */
+  readonly registry: Map<string, string>
   /**
    * One line per thing the provider did, in order: "create ws-a", "exec sb-1: <command>",
    * "snapshot sb-1 -> im-1", "terminate sb-1", "delete im-1", "exit sb-1 -> im-2" (the snapshot
@@ -106,7 +112,7 @@ export interface FakeProvider {
   /** When set, the credentials check fails with this message. */
   checkError: string | null
   /** While an operation has a message here, it fails with it (and does nothing). */
-  readonly failing: { snapshot?: string; terminate?: string; deleteSnapshot?: string; exitSnapshot?: string }
+  readonly failing: { snapshot?: string; terminate?: string; deleteSnapshot?: string; exitSnapshot?: string; registry?: string }
   readonly running: () => FakeSandbox[]
   readonly sandbox: (id: string | null | undefined) => FakeSandbox | undefined
   /** The sandbox crashes: it stops and leaves nothing behind. */
@@ -130,6 +136,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     snapshots: new Set(),
     deletedSnapshots: [],
     exitSnapshots: new Map(),
+    registry: options.registry ?? new Map(),
     secrets: new Map(Object.entries(options.secrets ?? {})),
     timeline: [],
     exec: options.exec ?? defaultExec,
@@ -161,6 +168,8 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     fake.timeline.push(`exit ${sandbox.id} -> ${id}`)
   }
 
+  /** While `failing.registry` is set, the registry can't be reached. */
+  const down = () => Effect.suspend(() => (fake.failing.registry === undefined ? Effect.void : Effect.fail(new SbxError({ message: `${name} registry: ${fake.failing.registry}` }))))
   const stopped = (sandbox: FakeSandbox, what: string) => new SbxError({ message: `${name} ${what}: sandbox ${sandbox.id} is not running` })
 
   const wrap = (sandbox: FakeSandbox): ProviderSandbox => ({
@@ -272,6 +281,21 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
         }
         return Effect.void
       }),
+    kv: {
+      list: (prefix) => down().pipe(Effect.andThen(Effect.sync(() => [...fake.registry].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value }))))),
+      get: (key) => down().pipe(Effect.andThen(Effect.sync(() => fake.registry.get(key) ?? null))),
+      put: (key, value, opts) =>
+        down().pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              if (opts?.ifAbsent && fake.registry.has(key)) return false
+              fake.registry.set(key, value)
+              return true
+            }),
+          ),
+        ),
+      delete: (key) => down().pipe(Effect.andThen(Effect.sync(() => void fake.registry.delete(key)))),
+    },
     hasSecret: (secret) => Effect.sync(() => fake.secrets.has(secret)),
     putSecret: (secret, values) => Effect.sync(() => void fake.secrets.set(secret, { ...values })),
     readSecret: (secret) =>

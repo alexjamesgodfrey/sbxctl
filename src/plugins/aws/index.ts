@@ -80,7 +80,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): WorkspacePlugin => {
     requires,
 
     doctor: async (ctx): Promise<Finding[]> => {
-      const name = ctx.profile.name
+      const name = ctx.profile.base
       const findings: Finding[] = [
         existsSync(caCertificatePath(ctx)) && (await ctx.provider.hasSecret(caSecret))
           ? { level: "ok", label: "edge CA" }
@@ -101,7 +101,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): WorkspacePlugin => {
           const path = caCertificatePath(ctx)
           const rotating = existsSync(path)
           if (rotating && values["rotate-ca"] !== true) {
-            ctx.say(`edge CA for ${ctx.profile.name} exists (${path}); --rotate-ca to replace it`)
+            ctx.say(`edge CA for ${ctx.profile.base} exists (${path}); --rotate-ca to replace it`)
             return
           }
           const ca = await generateCa(intercept)
@@ -128,16 +128,16 @@ export const awsWith = (options: AwsOptions, exec: Exec): WorkspacePlugin => {
             throw new Error(`the ${ctx.provider.name} provider gives sidecars no identity a role could trust; use static keys instead (sbx secret aws)`)
           }
           const given = values["role-name"]
-          const roleName = typeof given === "string" && given ? given : (roleArn?.split("/").pop() ?? `sbx-${ctx.profile.name}`)
+          const roleName = typeof given === "string" && given ? given : (roleArn?.split("/").pop() ?? `sbx-${ctx.profile.base}`)
           const policyArns = Array.isArray(values["policy-arn"]) ? (values["policy-arn"] as string[]) : []
           const role = await setupRole(ctx, { awsProfile, roleName, policyArns }, exec)
           if (role.roleArn === roleArn) {
-            ctx.say(`profile ${ctx.profile.name} already uses ${role.roleArn}`)
+            ctx.say(`profile ${ctx.profile.base} already uses ${role.roleArn}`)
             return
           }
           console.log(
-            `\nSet the role in profile ${ctx.profile.name}'s configuration:\n\n` +
-              `  config.toml        [profiles.${ctx.profile.name}.aws]\n` +
+            `\nSet the role in profile ${ctx.profile.base}'s configuration:\n\n` +
+              `  config.toml        [profiles.${ctx.profile.base}.aws]\n` +
               `                     role_arn = "${role.roleArn}"\n` +
               `  sbxctl.config.ts   aws({ roleArn: "${role.roleArn}" })\n`,
           )
@@ -154,7 +154,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): WorkspacePlugin => {
           if (keys.AWS_SESSION_TOKEN) ctx.say("warning: these are session credentials and will expire; prefer `sbx aws-setup` (a role, no keys)")
           await ctx.provider.putSecret(secret, keys)
           ctx.say(`stored the keys of AWS profile ${awsProfile} as ${ctx.provider.description} secret ${secret} (${Object.keys(keys).join(", ")})`)
-          if (roleArn) ctx.say(`note: profile ${ctx.profile.name} uses the role ${roleArn.split("/").pop()}; these keys are only used without one`)
+          if (roleArn) ctx.say(`note: profile ${ctx.profile.base} uses the role ${roleArn.split("/").pop()}; these keys are only used without one`)
         },
       },
     ],
@@ -177,7 +177,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): WorkspacePlugin => {
     sandbox: (ctx) => {
       // A first boot builds the image; without the certificate it would trust no edge, for good.
       if (ctx.workspace.firstBoot && !ctx.planning && !existsSync(caCertificatePath(ctx))) {
-        throw new Error(`profile ${ctx.profile.name} has no edge CA yet: run \`sbx init -p ${ctx.profile.name}\` first`)
+        throw new Error(`profile ${ctx.profile.base} has no edge CA yet: run \`sbx init -p ${ctx.profile.base}\` first`)
       }
       return {
         // Placeholders: the edge re-signs what is signed with them. No real key is ever here.

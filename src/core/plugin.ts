@@ -26,6 +26,7 @@ export type Capability =
   | "snapshots.onExit" // a sandbox that stops by itself leaves a snapshot (it can put itself to sleep)
   | "runtime.vm" // a full VM with its own kernel (needed for Docker)
   | "secrets" // named secrets stored with the provider
+  | "registry" // a small key-value store that everyone using the provider account sees (shared workspaces)
   | "tunnels" // provider-managed public HTTPS to a port
 
 // ---------------------------------------------------------------- the sandbox spec
@@ -134,6 +135,21 @@ export interface NetworkInfo {
   readonly hostname: (workspace: string) => string
   /** The workspace's base URL, e.g. https://work-api.example.ts.net (no trailing slash). */
   readonly url: (workspace: string, sandbox: SandboxHandle) => Promise<string>
+  /** Where one of the profile's published ports is reached from outside. */
+  readonly portUrl?: (workspace: string, sandbox: SandboxHandle, port: PublishedPort) => Promise<string>
+}
+
+/** A port of the workspace that people open from outside it: a dev server, a preview. */
+export interface PublishedPort {
+  /** For people and for `SBX_URL_<NAME>` inside the sandbox: letters, digits and dashes. */
+  readonly name: string
+  readonly port: number
+  /** false: the app publishes this port itself (say with `tailscale serve`); sbxctl only knows its
+   * address. Default true: sbxctl publishes 127.0.0.1:<port> on the workspace's address. */
+  readonly serve?: boolean
+  /** The loopback port the app listens on, when that isn't `port`. Connections to it count as
+   * the workspace being in use. */
+  readonly local?: number
 }
 
 export interface Registry {
@@ -179,7 +195,23 @@ export interface CoreSettings {
   readonly repos: ReadonlyArray<string>
   /** Per repo (by its directory name under /work): terminals to start on every boot. */
   readonly repoPanes: Readonly<Record<string, ReadonlyArray<{ readonly label: string; readonly command: string }>>>
+  /** Dockerfile commands added to the workspace image, after everything the plugins add: the
+   * slow, rarely changing installs that would otherwise run in every new workspace's setup. */
+  readonly image: ReadonlyArray<string>
+  /** Ports people open from outside the workspace, at stable addresses. */
+  readonly ports: ReadonlyArray<PublishedPort>
+  /** What differs in a preview workspace (`sbx preview`): one per branch, to look at the running app. */
+  readonly preview: {
+    readonly idleMinutes?: number
+    readonly repoPanes?: Readonly<Record<string, ReadonlyArray<{ readonly label: string; readonly command: string }>>>
+    /** The ports a preview publishes, in place of the profile's. */
+    readonly ports?: ReadonlyArray<PublishedPort>
+  }
 }
+
+/** The ports a workspace publishes: a preview's own where the profile has some, else the profile's. */
+export const publishedPorts = (settings: CoreSettings, kind: "dev" | "preview"): ReadonlyArray<PublishedPort> =>
+  kind === "preview" && settings.preview.ports ? settings.preview.ports : settings.ports
 
 /** The profile's sandbox provider, as plugins see it. */
 export interface ProviderAccess {
@@ -198,7 +230,16 @@ export interface ProviderAccess {
 
 /** Available to every hook: the profile, its provider and what other plugins registered. */
 export interface ProfileContext {
-  readonly profile: { readonly name: string; readonly dir: string }
+  readonly profile: {
+    readonly name: string
+    /**
+     * The profile whose accounts and credentials this one uses: itself, or the profile it extends
+     * (a repo's profile built on one of your own). Name tags, roles and secrets after this one.
+     */
+    readonly base: string
+    /** The base profile's directory on the broker host: certificates, your own setup scripts. */
+    readonly dir: string
+  }
   readonly settings: CoreSettings
   readonly provider: ProviderAccess
   readonly registry: Registry
@@ -213,6 +254,10 @@ export interface WorkspaceInfo {
   /** Directory names under /work of the workspace's repos: its own first, then the profile's. */
   readonly repos: ReadonlyArray<string>
   readonly firstBoot: boolean
+  /** "preview": made by `sbx preview` for one branch, to look at the running app. */
+  readonly kind: "dev" | "preview"
+  /** Who created it (their user name on their machine); empty for workspaces from before sharing. */
+  readonly owner: string
 }
 
 /** A plugin's own persistent data for one workspace (a JSON object in the state database). */
@@ -223,7 +268,11 @@ export interface PluginState {
 
 export interface WorkspaceContext extends ProfileContext {
   readonly workspace: WorkspaceInfo
+  /** The plugin's data about the workspace itself. In a shared profile everyone sees it. */
   readonly state: PluginState
+  /** The plugin's data about this machine and the workspace (is my desktop app paired with it?).
+   * Never shared. */
+  readonly local: PluginState
   /** True for `sbx plan`: describe what would happen, but mint and change nothing. */
   readonly planning: boolean
 }

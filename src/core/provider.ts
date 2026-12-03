@@ -61,6 +61,17 @@ export interface SandboxProviderShape {
   /** Delete the exit snapshot of a sandbox whose filesystem was saved another way. Fails while
    * that snapshot is still being written. */
   readonly discardExitSnapshot: (id: string) => Effect.Effect<void, SbxError>
+  /**
+   * A small key-value store that everyone using this provider account sees (capability
+   * `registry`): where a shared profile keeps its workspaces. `put` with `ifAbsent` writes only
+   * when the key doesn't exist and says whether it wrote, which is what makes a lock.
+   */
+  readonly kv: {
+    readonly list: (prefix: string) => Effect.Effect<ReadonlyArray<{ readonly key: string; readonly value: string }>, SbxError>
+    readonly get: (key: string) => Effect.Effect<string | null, SbxError>
+    readonly put: (key: string, value: string, options?: { readonly ifAbsent?: boolean }) => Effect.Effect<boolean, SbxError>
+    readonly delete: (key: string) => Effect.Effect<void, SbxError>
+  }
   /** Named secrets (capability `secrets`). */
   readonly hasSecret: (name: string) => Effect.Effect<boolean, SbxError>
   readonly putSecret: (name: string, values: Readonly<Record<string, string>>) => Effect.Effect<void, SbxError>

@@ -1,8 +1,11 @@
 # T3 server: on the version the broker asks for, with a provider per enabled agent, supervised
 # until the broker asks us to stop, and with every repo added as a project.
-if [ "$(t3 --version 2>/dev/null | awk '{print $2}')" != "v${SBX_T3_VERSION}" ]; then
+if [ -n "${SBX_T3_VERSION:-}" ] && [ "$(t3 --version 2>/dev/null | awk '{print $2}')" != "v${SBX_T3_VERSION}" ]; then
   state "installing t3 ${SBX_T3_VERSION}"
   npm i -g "t3@${SBX_T3_VERSION}" >/var/log/t3-install.log 2>&1 || fail "t3 install"
+elif ! command -v t3 >/dev/null 2>&1; then
+  state "installing t3"
+  npm i -g t3 >/var/log/t3-install.log 2>&1 || fail "t3 install"
 fi
 
 # A provider per enabled agent. Providers this did enable on an earlier boot and whose agent is

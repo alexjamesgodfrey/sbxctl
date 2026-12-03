@@ -16,7 +16,9 @@ import type {
   Activity, Awaitable, Finding, GuestContribution, ImageSpec, ProfileContext, Registry, SandboxHandle, SandboxSpec, WorkspaceContext, WorkspaceInfo, WorkspacePlugin,
 } from "./plugin.ts"
 import { fail, sandboxName, SandboxProvider, SbxError, type ProviderSandbox } from "./provider.ts"
-import type { Store, Workspace } from "./state.ts"
+import { publishedPorts } from "./plugin.ts"
+import { makeSharing, me } from "./shared.ts"
+import type { Kind, Store, Workspace } from "./state.ts"
 import { BASE_IMAGE, setupFiles, workspace as workspacePlugin } from "../plugins/workspace/index.ts"
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
@@ -65,6 +67,8 @@ export interface Source {
 export interface UpOptions {
   readonly repo?: string
   readonly branch?: string
+  /** For a new workspace: "preview" makes it one branch's preview (see `sbx preview`). */
+  readonly kind?: Kind
   /** Introduce the workspace to clients again (it always happens on the first boot). */
   readonly pair?: boolean
   /** Open desktop apps; false prints links instead. */
@@ -88,7 +92,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const plugins: ReadonlyArray<WorkspacePlugin> = [workspacePlugin(), ...profile.plugins]
     const registry: Registry = { agents: [], forwards: [] }
     const pctx: ProfileContext = {
-      profile: { name: profile.name, dir: profile.dir },
+      profile: { name: profile.name, base: profile.base, dir: profile.dir },
       settings,
       provider: {
         name: provider.name,
@@ -104,6 +108,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       say,
     }
 
+    if (profile.shared && !provider.capabilities.has("registry")) {
+      return yield* fail(`profile ${profile.name} is shared, which needs a provider that keeps a registry of workspaces; ${provider.name} doesn't`)
+    }
+    /** For a shared profile: the registry everyone's workspaces are kept in (see shared.ts). */
+    const sharing = makeSharing(provider.kv, store, profile)
     const selfSleep = provider.capabilities.has("snapshots.onExit")
     /** The engine's own notes on a workspace, next to the plugins' in the state database. */
     const notes = (name: string) => store.plugin(name, "core")
@@ -126,12 +135,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const info = (ws: Workspace, firstBoot: boolean): WorkspaceInfo => {
       const repos = ws.repo ? [repoDirname(ws.workdir)] : []
       for (const r of settings.repos) if (!repos.includes(repoDirname(repoUrl(r)))) repos.push(repoDirname(repoUrl(r)))
-      return { name: ws.name, repo: ws.repo, branch: ws.branch, workdir: ws.workdir, repos, firstBoot }
+      return { name: ws.name, repo: ws.repo, branch: ws.branch, workdir: ws.workdir, repos, firstBoot, kind: ws.kind, owner: ws.owner }
     }
     const wctx = (plugin: WorkspacePlugin, ws: Workspace, flags: { firstBoot?: boolean; planning?: boolean } = {}): WorkspaceContext => ({
       ...pctx,
       workspace: info(ws, flags.firstBoot ?? false),
       state: store.plugin(ws.name, plugin.id),
+      local: store.local(ws.name, plugin.id),
       planning: flags.planning ?? false,
     })
     /** Run one hook on every plugin that has it, in order. A failure stops the command. */
@@ -150,6 +160,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     const need = (name: string) =>
       Effect.gen(function* () {
+        // In a shared profile someone else may have made, woken or removed it since we looked.
+        yield* sharing.refresh(name)
         const ws = store.get(name)
         if (!ws) return yield* fail(`no workspace named ${name}`)
         if (ws.profile !== profile.name) return yield* fail(`${name} belongs to profile ${ws.profile}, not ${profile.name}`)
@@ -187,7 +199,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           SBX_REPO: ws.repo ?? "",
           SBX_BRANCH: ws.branch ?? "",
           SBX_WORKDIR: ws.workdir,
-          SBX_WELCOME: settings.welcome.enabled ? "1" : "0",
+          // A preview is for looking at the running app: no first-boot agents saying hello.
+          SBX_WELCOME: settings.welcome.enabled && ws.kind !== "preview" ? "1" : "0",
+          SBX_KIND: ws.kind,
+          SBX_OWNER: ws.owner,
+          // Asked for by `sbx preview`: bring the checkout to its branch's head on this boot.
+          SBX_SYNC: notes(ws.name).get().sync === true ? "1" : "0",
           SBX_WELCOME_PROMPT: settings.welcome.prompt,
           SBX_AGENTS: registry.agents.map((a) => a.id).join(" "),
           // Whether exiting leaves a snapshot, i.e. whether /run/sbx/sleep.sh may end the sandbox.
@@ -246,6 +263,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         console.log(`\n${ws.name}: ${network?.value[0] ?? sandbox.id}  (${ws.repo ?? "empty"} → ${ws.workdir})`)
         for (const l of lines) for (const line of l === network ? l.value.slice(1) : l.value) console.log(`  ${line}`)
       })
+
+    /** For a shared profile: bring this machine's copy up to date. Without the registry, what
+     * this machine knows has to do. */
+    const sync = sharing.pull.pipe(
+      Effect.catch((e) => Effect.sync(() => say(`warning: couldn't read ${profile.name}'s shared workspaces (${e.message}); going by what this machine last saw`))),
+    )
 
     // ------------------------------------------------------------ snapshots
 
@@ -313,7 +336,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const sandbox = yield* running(ws)
         if (!sandbox) {
           // Recorded as awake, so it stopped by itself: note that while we are here.
-          yield* Effect.ignore(settle(ws, 20))
+          yield* Effect.ignore(sharing.exclusive(ws.name, "checking on", settle(ws, 20), { skipIfBusy: true }))
           return yield* fail(`${ws.name} is asleep; \`sbx up ${ws.name}\` first`)
         }
         return sandbox
@@ -321,16 +344,20 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     // ------------------------------------------------------------ commands
 
-    const up = (name: string, options: UpOptions = {}) =>
+    const up = (name: string, options: UpOptions = {}): Effect.Effect<void, SbxError> =>
+      NAME_RE.test(name)
+        ? sharing.exclusive(name, "waking", waking(name, options)).pipe(Effect.asVoid)
+        : Effect.fail(fail("workspace names are lowercase letters, digits and dashes (max 31)"))
+
+    const waking = (name: string, options: UpOptions) =>
       Effect.gen(function* () {
-        if (!NAME_RE.test(name)) return yield* fail("workspace names are lowercase letters, digits and dashes (max 31)")
         let ws = store.get(name)
         if (!ws) {
           const chosen = options.repo ?? settings.repo
           const repo = chosen ? repoUrl(chosen) : null
           // Fail before creating anything if a plugin can't do its part (e.g. join its tailnet).
           yield* each((p) => p.preflight && lift(p.id, () => p.preflight!(pctx)))
-          ws = store.create(name, profile.name, repo, options.branch ?? null, `/work/${repoDirname(repo)}`)
+          ws = store.create(name, profile.name, repo, options.branch ?? null, `/work/${repoDirname(repo)}`, { owner: me(), kind: options.kind ?? "dev" })
           say(`created workspace ${name} in profile ${profile.name}`)
         } else if (ws.profile !== profile.name) {
           return yield* fail(`${name} belongs to profile ${ws.profile}, not ${profile.name}`)
@@ -381,11 +408,58 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           ),
         )
         yield* recordBoot
+        if (notes(name).get().sync === true) notes(name).set({ sync: false })
         say(`${name} ready in ${Math.round((Date.now() - t0) / 1000)}s`)
         // By now the sandbox this one replaced has finished stopping, and its exit snapshot exists.
         yield* discardLeftovers(name)
-        yield* introduce(store.get(name)!, sandbox, { pair: options.pair || firstBoot, open: options.open ?? true }, firstBoot)
+        // A preview is for looking at the running app: it is only added to your apps when asked.
+        const preview = store.get(name)!.kind === "preview"
+        if (!preview || options.pair) yield* introduce(store.get(name)!, sandbox, { pair: options.pair || firstBoot, open: options.open ?? true }, firstBoot)
         yield* printInfo(store.get(name)!, sandbox)
+      })
+
+    /**
+     * A preview: a workspace for one branch, to look at the running app. Made on first use; after
+     * that, each call brings it to the branch's head and starts everything again on that code,
+     * which is a sleep and a wake. Whatever was changed in it by hand is put aside with git stash.
+     */
+    const preview = (name: string, options: { branch: string; pr?: number; pair?: boolean; open?: boolean }): Effect.Effect<void, SbxError> =>
+      NAME_RE.test(name)
+        ? sharing
+            .exclusive(
+              name,
+              "updating",
+              Effect.gen(function* () {
+                const existing = store.get(name)
+                if (existing && existing.profile !== profile.name) return yield* fail(`${name} belongs to profile ${existing.profile}, not ${profile.name}`)
+                if (existing && existing.kind !== "preview") return yield* fail(`${name} is a workspace people work in, not a preview: give the preview another name (--name)`)
+                if (existing) {
+                  if (yield* running(existing)) yield* sleeping(name, `updating to ${options.branch}`)
+                  store.update(name, { branch: options.branch })
+                  notes(name).set({ sync: true })
+                }
+                yield* waking(name, { branch: options.branch, kind: "preview", pair: options.pair ?? false, open: options.open ?? true })
+                notes(name).set({ preview: { branch: options.branch, ...(options.pr ? { pr: options.pr } : {}) } })
+              }),
+            )
+            .pipe(Effect.asVoid)
+        : Effect.fail(fail("workspace names are lowercase letters, digits and dashes (max 31)"))
+
+    /** Where a running workspace is reached: its own address, then each published port. */
+    const urls = (name: string) =>
+      Effect.gen(function* () {
+        const ws = yield* need(name)
+        const sandbox = yield* needAwake(ws)
+        const network = registry.network
+        if (!network) return [] as Array<{ name: string; url: string }>
+        return yield* Effect.tryPromise({
+          try: async () => {
+            const found = [{ name: "workspace", url: await network.url(name, handle(sandbox)) }]
+            for (const port of publishedPorts(settings, ws.kind)) if (network.portUrl) found.push({ name: port.name, url: await network.portUrl(name, handle(sandbox), port) })
+            return found
+          },
+          catch: asSbx("addresses"),
+        })
       })
 
     /** Tell the client plugins a workspace is up (pairing, host lists). */
@@ -399,7 +473,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         yield* introduce(ws, sandbox, { pair: true, open: options.open ?? true })
       })
 
-    const sleep = (name: string, reason = "") =>
+    const sleep = (name: string, reason = ""): Effect.Effect<void, SbxError> => sharing.exclusive(name, "putting to sleep", sleeping(name, reason)).pipe(Effect.asVoid)
+
+    const sleeping = (name: string, reason: string) =>
       Effect.gen(function* () {
         const ws = yield* need(name)
         const sandbox = yield* running(ws)
@@ -440,7 +516,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         say(`${name} asleep (snapshot ${snapshot}, ${Math.round((Date.now() - t0) / 1000)}s${detail ? `: ${detail}` : ""})`)
       })
 
-    const rm = (name: string, options: { keepSnapshot?: boolean; force?: boolean } = {}) =>
+    const rm = (name: string, options: { keepSnapshot?: boolean; force?: boolean } = {}): Effect.Effect<void, SbxError> =>
+      sharing.exclusive(name, "removing", removing(name, options)).pipe(Effect.asVoid)
+
+    const removing = (name: string, options: { keepSnapshot?: boolean; force?: boolean }) =>
       Effect.gen(function* () {
         let ws = yield* need(name)
         const sandbox = yield* running(ws)
@@ -476,13 +555,15 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const ws = yield* need(name)
         const sandbox = yield* needAwake(ws)
         const files = setupFiles(pctx, info(ws, false))
-        if (!files.length) {
-          return yield* fail(`no setup script applies to ${name}: create ${profile.dir}/setup.sh (profile) or ${profile.dir}/repos/${info(ws, false).repos[0] ?? "<repo>"}/setup.sh (repo)`)
-        }
         yield* sandbox.exec("rm -rf /run/sbx/setup /run/sbx/run-setup.sh")
         const put = yield* sandbox.exec("bash -s", { stdin: uploadScript(new Map(files.map((f) => [f.path, { content: f.content, mode: f.mode ?? "600" }]))) })
         if (put.code !== 0) return yield* fail(`uploading the setup scripts failed: ${put.stderr.slice(-400)}`)
         const result = yield* sandbox.exec("/run/sbx/run-setup.sh", { timeoutSeconds: 1800 })
+        // The runner's own exit status for "there was nothing to run".
+        if (result.code === 3) {
+          const repo = info(ws, false).repos[0] ?? "<repo>"
+          return yield* fail(`no setup script applies to ${name}: commit one to the repo as .sbxctl/setup.sh, or create your own ${profile.dir}/setup.sh (every workspace) or ${profile.dir}/repos/${repo}/setup.sh (that repo)`)
+        }
         const log = yield* sandbox.exec(`awk '/^===== sbx setup/{buf=""} {buf=buf $0 "\\n"} END{printf "%s", buf}' /var/log/sbx-setup.log`)
         console.log(log.stdout.trimEnd())
         say(`setup on ${name} ${result.code === 0 ? "succeeded" : `failed (exit ${result.code})`}; full log: /var/log/sbx-setup.log`)
@@ -538,9 +619,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      */
     const reap = Effect.gen(function* () {
       const limitMs = settings.timeoutHours * 3_600_000 - 30 * 60_000
-      for (const ws of store.all()) {
-        if (ws.status !== "awake" || ws.profile !== profile.name) continue
-        yield* Effect.gen(function* () {
+      // A teammate may have woken a workspace this machine never saw.
+      yield* sync
+      for (const listed of store.all()) {
+        if (listed.status !== "awake" || listed.profile !== profile.name) continue
+        const check = Effect.gen(function* () {
+          const ws = store.get(listed.name)
+          if (!ws || ws.status !== "awake") return
           const sandbox = yield* running(ws)
           if (!sandbox) {
             yield* settle(ws, 20).pipe(Effect.mapError((e) => fail(`its sandbox stopped; the snapshot it left isn't there yet (${e.message})`)))
@@ -550,7 +635,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           if (woke && Date.now() - woke > limitMs) return yield* sleep(ws.name, "lifetime limit")
           const verdict = judge(ws, yield* opinions(ws, sandbox))
           if ("sleep" in verdict) yield* sleep(ws.name, verdict.sleep)
-        }).pipe(Effect.catch((e) => Effect.sync(() => say(`${ws.name}: ${e.message}`))))
+        })
+        // Someone else busy with it (waking it, sweeping it) is reason enough to leave it alone.
+        yield* sharing.exclusive(listed.name, "checking on", check, { skipIfBusy: true }).pipe(Effect.catch((e) => Effect.sync(() => say(`${listed.name}: ${e.message}`))))
       }
     })
 
@@ -579,6 +666,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const ws: Workspace = store.get(name) ?? {
           name, profile: profile.name, repo, branch: null, workdir: `/work/${repoDirname(repo)}`, status: "new",
           sandboxId: null, snapshotId: null, snapshotHistory: [], createdAt: 0, wokeAt: null, sleptAt: null, plugins: {},
+          kind: "dev", owner: me(), rev: 0,
         }
         const flags = { firstBoot: ws.snapshotId === null, planning: true }
         const spec = yield* sandboxSpec(ws, flags)
@@ -609,6 +697,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (result._tag === "Success") findings.push(...result.success)
         else findings.push({ level: "fix", label: `${plugin.id}: check failed`, fix: result.failure.message })
       }
+      if (profile.shared) {
+        findings.push({ level: "info", label: `shared: its workspaces are kept in ${provider.description}'s registry. Everyone who uses the profile sees them, and acts with the credentials stored there` })
+      }
       if (!plugins.some((p) => p.activity)) {
         findings.push({ level: "info", label: "idle sleep: off (no plugin says when a workspace is idle; add the sleep plugin). Workspaces sleep by `sbx sleep` or at the lifetime limit" })
       }
@@ -619,7 +710,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     /** After the last lifecycle operation of a command. */
     const finish = eachSoft("finishing", (p) => p.finish && lift(p.id, () => p.finish!(pctx)))
 
-    return { profile, plugins, context: pctx, up, pair, sleep, rm, setup, logs, run, reap, activity, plan, doctor, finish }
+    return { profile, plugins, context: pctx, up, preview, urls, pair, sleep, rm, setup, logs, run, reap, activity, plan, doctor, finish, sync }
   })
 
 export type Engine = Effect.Success<ReturnType<typeof makeEngine>>
