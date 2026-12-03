@@ -5,7 +5,7 @@
  */
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { expandHome, run, sleep, sq, STATE_DIR } from "../../core/host.ts"
 import type { Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
@@ -196,8 +196,19 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     // and they linger in the sidebar as an offline environment.
     beforeRemove: async (ctx, instance) => {
       const { name } = ctx.sandbox
+      // Asleep: its threads can't be read without waking it, which removing shouldn't need. Say
+      // what is kept instead.
       if (!instance) {
-        return `${name} is asleep, so sbx can't check for unarchived threads. \`sbx up ${name}\`, archive its threads in T3, then \`sbx rm ${name}\` (or \`sbx rm --force ${name}\`).`
+        const dir = join(STATE_DIR, "archive", name)
+        const saved = existsSync(dir) ? statSync(dir).mtime : undefined
+        ctx.say(
+          `${name} is asleep, so its threads weren't checked. ` +
+            (saved
+              ? `Its transcripts as of ${saved.toISOString().slice(0, 16).replace("T", " ")} (when sbx last put it to sleep) are in ${dir}.`
+              : "sbx has no transcripts of it (it only copies them when it puts a sandbox to sleep).") +
+            ` To keep anything newer: \`sbx up ${name}\` first.`,
+        )
+        return null
       }
       const open = ((await threads(ctx, instance)) ?? []).filter((t) => !t.archivedAt)
       if (!open.length) return null

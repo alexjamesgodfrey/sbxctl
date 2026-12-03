@@ -138,7 +138,7 @@ export const scripted = (command: string[]): { lines: string[]; code: number } =
         : {
             code: 1,
             lines: [
-              `sbx: ${name} is asleep, so sbx can't check for unarchived threads. \`sbx up ${name}\`, archive its threads in T3, then \`sbx rm ${name}\` (or \`sbx rm --force ${name}\`).`,
+              `sbx: ${name} still has 1 unarchived thread(s) in T3 ("Fix login"). Archive them in T3 first, or \`sbx rm --force ${name}\`.`,
             ],
           }
     case "logs":

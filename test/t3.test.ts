@@ -77,8 +77,11 @@ describe.skipIf(!hasJq)("the activity probe", () => {
 describe("the removal guard", () => {
   const guard = (handle: Instance | null) => Promise.resolve(t3().beforeRemove!(ctx, handle))
 
-  test("an asleep sandbox can't be checked, so removing it needs --force", async () => {
-    expect(await guard(null)).toContain("sbx rm --force api")
+  test("an asleep sandbox can't be checked: removing it goes ahead and says what is kept", async () => {
+    const said: string[] = []
+    expect(await Promise.resolve(t3().beforeRemove!({ ...ctx, say: (m: string) => void said.push(m) }, null))).toBeNull()
+    expect(said[0]).toStartWith("api is asleep, so its threads weren't checked.")
+    expect(said[0]).toContain("`sbx up api` first")
   })
 
   test("unarchived threads are named", async () => {
