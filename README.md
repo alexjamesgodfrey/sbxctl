@@ -13,7 +13,8 @@ T3 Code / Rex.app (your devices) ── Tailscale HTTPS ──► <prefix><name>
    AWS      ◄── edge sidecar re-signs SigV4 ──────────────┤  (role assumed via Modal OIDC; no stored keys)
    models   ◄── your model proxy, on the tailnet ◄────────┘  (it holds the keys; the policy is the gate)
 
-broker host (e.g. your Mac):  sbx (a Bun CLI), config, state, Modal credentials, `sbx reap` every minute
+broker host (e.g. your Mac):  sbx (a Bun CLI), config, state, Modal credentials. It need not be on for
+                              a workspace to sleep: an idle sandbox puts itself to sleep
 model host (always on):       your model proxy (e.g. CLIProxyAPI), published on the tailnet, so agents
                               keep model access while the broker host is closed
 ```
@@ -65,8 +66,9 @@ A profile is a sandbox provider plus a list of plugins. The built-in ones:
 | claude | agent | Claude Code, through the model proxy | `[agents] claude` (on) | `claude()` | |
 | docker | feature | Docker Engine with buildx and compose, on the VM runtime | `[sandbox] docker = true` | `docker()` | `runtime.vm` |
 | nvim | feature | Neovim with your config; the editor pane of the first-boot layout | `[editor] nvim` (on) | `nvim()` | |
-| t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts, the idle signal | always on; `[t3]`, `[sandbox] t3_version` | `t3()` | |
+| t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts | always on; `[t3]`, `[sandbox] t3_version` | `t3()` | |
 | rex | client | the Rex server, the host in Rex.app, the first-boot layout, repo panes | `[rex] enabled` (on, with a tailnet) | `rex()` | |
+| sleep | feature | [when a workspace sleeps](#sleeping): the rule, and the watchdog that lets a sandbox put itself to sleep | `[sleep]` (on) | `sleep()` | to sleep by itself: `snapshots.onExit` |
 
 A plugin that needs something the profile's provider can't do is refused by name as soon as the profile
 is used; see [Providers](#providers). `sbx profile ls` shows each profile's plugins.
@@ -118,7 +120,10 @@ role_arn = "arn:aws:iam::123456789012:role/sbx-work"
 
 [profiles.work.sandbox]
 docker = true
+
+[profiles.work.sleep]
 idle_minutes = 45
+ignore = ["pane:dev"]
 
 [profiles.work.workspace]
 repo = "acme/app"
@@ -132,7 +137,7 @@ panes = [{ label = "dev", command = "./dev.sh" }]
 ```ts
 import {
   aws, claude, codex, defineConfig, docker, github,
-  modal, models, nvim, rex, t3, tailscale,
+  modal, models, nvim, rex, sleep, t3, tailscale,
 } from "sbxctl"
 
 const proxy = "model-host.example.ts.net:8318"
@@ -157,8 +162,8 @@ export default defineConfig({
         github(),
         aws({ roleArn: "arn:aws:iam::123456789012:role/sbx-work" }),
         docker(),
+        sleep({ idleMinutes: 45, ignore: ["pane:dev"] }),
       ],
-      idleMinutes: 45,
       repo: "acme/app",
       repoPanes: { app: [{ label: "dev", command: "./dev.sh" }] },
     },
@@ -177,7 +182,7 @@ Settings that belong to the profile itself rather than to a plugin:
 | Setting | `config.toml` | `sbxctl.config.ts` | Default |
 | --- | --- | --- | --- |
 | CPU, memory | `[sandbox] cpu`, `memory` | `cpu`, `memoryMiB` | 4, 8192 MiB |
-| Idle time before the reaper sleeps a workspace | `[sandbox] idle_minutes` | `idleMinutes` | 30 |
+| Minutes without use before a workspace [sleeps](#sleeping) | `[sleep] idle_minutes` (or `[sandbox] idle_minutes`) | `idleMinutes` | 30 |
 | The provider's sandbox lifetime limit | `[sandbox] timeout_hours` | `timeoutHours` | 24 |
 | Snapshots kept per workspace | `[sandbox] keep_snapshots` | `keepSnapshots` | 2 |
 | Region | `[sandbox] region` | `region` | the provider's choice |
@@ -196,7 +201,8 @@ Settings that belong to the profile itself rather than to a plugin:
 | `sbx up NAME [-p P] [--repo URL] [--branch B]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app |
 | `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for the old sandbox to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
 | `sbx sleep NAME` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s) |
-| `sbx reap` | sleep the workspaces that have been idle for `idle_minutes` (30), or are within 30 minutes of the provider's lifetime limit. All profiles, or one with `-p P` |
+| `sbx reap` | the sweep: record the workspaces that [went to sleep by themselves](#sleeping), and sleep the ones that are idle or within 30 minutes of the provider's lifetime limit and didn't. All profiles, or one with `-p P` |
+| `sbx activity NAME [--json]` | what is in use in a running workspace (each agent, T3, each terminal) and whether it would sleep now |
 | `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the workspace is asleep (`--force` to override); copies transcripts, deletes the sandbox, snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
 | `sbx ls` | every workspace of every profile: profile, status, since when, repo |
 | `sbx pair NAME [--no-open]` | pair it with T3 Code again |
@@ -238,6 +244,65 @@ While the broker host is asleep the reaper doesn't run: idle workspaces stay awa
 wakes. Modal stops any sandbox after 24 h; if that happens before a `sleep`, changes since the last
 snapshot are lost, and the next `sbx up` restores that snapshot. T3 Code has no API to remove a saved
 connection, so after `sbx rm` remove it in T3 → Settings → Connections.
+
+### Sleeping
+
+A workspace sleeps when nothing in it has been used for `idle_minutes` (30). The sandbox decides that
+itself: a watchdog inside it checks once a minute, stops everything cleanly and ends the sandbox, and the
+provider snapshots the filesystem as it exits. No other machine has to be on for that. The broker learns
+of it the next time it looks: `sbx up NAME` wakes the workspace from the snapshot it left, and `sbx reap`
+records it as asleep (`NAME went to sleep by itself`). Until then `sbx ls` still shows it as awake.
+
+What counts as use is reported by the plugins, each under a name; `sbx activity NAME` shows them:
+
+```
+$ sbx activity api
+api, awake 42m
+  t3          in use
+  pane:dev    3m ago
+  claude      12m ago
+  codex       2h 05m ago
+  tty:6       40m ago
+stays awake: in use (t3)
+```
+
+| Source | In use when |
+| --- | --- |
+| `claude`, `codex` | the agent writes to a session's transcript, whoever started it (T3, a terminal, a script) |
+| `t3` | a thread is running or has background tasks; otherwise, when a thread last changed |
+| `pane:<label>` | that Rex pane is typed into or prints something: an agent working in it, a dev server logging requests |
+| `tty:<N>` | the same for any other terminal (T3's, tmux) |
+| `load` | with `load` set: the 5-minute load average is at least that |
+| your own names | with `keep_awake`: your command exits 0 |
+
+The rule is the `sleep` plugin's, and so are its settings:
+
+| `[sleep]` | `sleep({…})` | |
+| --- | --- | --- |
+| `idle_minutes = 30` | `idleMinutes` | minutes without use before it sleeps. Waking a workspace counts as using it |
+| `ignore = ["pane:dev"]` | `ignore` | sources that don't count, e.g. a dev server that logs all day. A trailing `*` matches any ending: `"tty:*"`, `"pane:*"` |
+| `load = 1.5` | `load` | stay awake while the load average is at least this, for builds and jobs nothing else notices. 0 (the default) is off |
+| `keep_awake = [{ name = "training", command = "pgrep -f train.py" }]` | `keepAwake` | conditions of your own: awake while the command exits 0 |
+| `self = false` | `self` | don't let sandboxes sleep by themselves; `sbx reap` on the broker host does it |
+| `check_seconds = 60` | `checkSeconds` | how often the watchdog checks |
+| `enabled = false` | leave `sleep()` out | no idle sleep at all: only `sbx sleep` and the lifetime limit |
+
+Things to know:
+
+- A sandbox sleeps by itself only on a provider that snapshots a sandbox as it exits (Modal and local
+  Docker both do; `sbx doctor` says which way a profile sleeps). Otherwise `sbx reap` asks the sandbox the
+  same question and sleeps it from the broker host, so there the [reaper](#5-reaper) has to run.
+- The sandbox also puts itself to sleep 40 minutes before the provider's lifetime limit, busy or not. If
+  it is killed at the limit anyway, the snapshot the provider takes then is still picked up.
+- The gVisor runtime doesn't record when a terminal is used, so there `pane:` and `tty:` sources only
+  show when the terminal was opened. Agents and T3 are seen on both runtimes; on gVisor, typing in a
+  terminal alone doesn't keep a workspace awake.
+- An agent run that prints nothing and writes no transcript for longer than `idle_minutes` (a long tool
+  call started from a script) looks idle. `load` or a `keep_awake` command covers that.
+- Thread transcripts are copied to the broker host by `sbx sleep` and `sbx rm`, not when a sandbox sleeps
+  by itself.
+- Inside a workspace, `/run/sbx/sleep.sh` puts it to sleep right away, and `/var/log/sbx-sleep.log` has
+  what the watchdog decided and why.
 
 ### Terminal UI
 
@@ -561,7 +626,8 @@ the port to the sandbox tags only (step 2 above), and make sure the proxy's mana
 needs its own secret.
 
 ### 5. Reaper
-Run `sbx reap` every minute on the broker host, e.g. a launchd agent
+Optional where sandboxes [sleep by themselves](#sleeping): there it only keeps `sbx ls` up to date and
+catches a sandbox whose watchdog failed. Run `sbx reap` every minute on the broker host, e.g. a launchd agent
 (`~/Library/LaunchAgents/dev.sbx.reap.plist`). launchd's `PATH` has neither `sbx` nor `bun`, so give both
 as full paths (`which bun`, `which sbx`):
 ```xml

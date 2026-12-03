@@ -573,7 +573,7 @@ const HELP: [string, string][] = [
   ["n", "new workspace"],
   ["w  s", "wake a workspace · sleep it"],
   ["p  t", "pair with T3 Code · run setup scripts"],
-  ["l  a", "logs · plan: what its sandbox is made of"],
+  ["l  a  u", "logs · plan · activity: what is in use in it"],
   ["x  f", "remove · remove anyway, once sbx refused"],
   ["i", "read what runs in an awake workspace"],
   ["d  z", "profile: doctor · sleep idle workspaces"],

@@ -25,7 +25,7 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 | --- | --- | --- |
 | How many per profile | one | any number |
 | What it owns | compute: images, sandboxes, running commands in them, snapshots, secrets | one integration: what it adds to a workspace's sandbox, and what it does on the broker host around the workspace's lifecycle |
-| Built in | Modal, local Docker | workspace, tailscale, tailscale-ssh, tunnel, models, github, egress headers, aws, codex, claude, docker, nvim, t3, rex |
+| Built in | Modal, local Docker | workspace, tailscale, tailscale-ssh, tunnel, models, github, egress headers, aws, codex, claude, docker, nvim, t3, rex, sleep |
 | Written with | Effect (a service) | plain objects; no Effect needed |
 | Declares | the [capabilities](#capabilities-and-requires) it has | the capabilities it `requires` |
 
@@ -101,8 +101,8 @@ plain value, a Promise or an Effect (`Effect<A, unknown, never>`): sbxctl runs w
 | `guest` | `WorkspaceContext` | `GuestContribution` | Just before a boot: files to put in the sandbox, steps to run there and their settings. May mint one-shot values. |
 | `afterBoot` | context, sandbox | nothing | After every boot attempt, successful or not: record what the boot registered. |
 | `ready` | context, sandbox, `{ pair, open }` | nothing | The workspace is up. `pair` says whether to introduce it to clients (a first boot, `--pair`, `sbx pair`); `open` is false with `--no-open`: print links instead of opening apps. |
-| `info` | context, sandbox | `string[]` | Lines for `sbx up` to print. The very first line (normally the network plugin's URL) becomes the headline. |
-| `activity` | context, sandbox | `Date`, `"busy"` or `null` | For the idle reaper: when the workspace was last used. |
+| `info` | context, sandbox | `string[]` | Lines for `sbx up` to print. The network plugin's first line (the workspace's URL) becomes the headline. |
+| `activity` | context, sandbox | `Date`, `"busy"`, `"idle"` or `null` | For the idle sweep: a rule for when a workspace sleeps. Most plugins want an [activity probe](#activity-probes) instead. |
 | `beforeSleep` | context, sandbox | nothing | Before the stop steps and the snapshot. Also before `sbx rm` of a workspace that is awake. |
 | `beforeRemove` | context, sandbox or `null` | a reason, or `null` | Return text to refuse `sbx rm` with (`--force` skips the question). `sandbox` is `null` when the workspace is asleep. |
 | `removed` | `WorkspaceContext` | nothing | The sandbox and its snapshots are gone: delete what the plugin registered elsewhere. |
@@ -141,6 +141,7 @@ sbx pair NAME            ready, with pair: true
 sbx sleep NAME           beforeSleep  … stop steps, snapshot, stop
 sbx rm NAME              beforeRemove (not with --force), beforeSleep (if awake)  … sandbox and snapshots deleted …  removed
 sbx reap                 activity on each awake workspace of the profile; then as sbx sleep
+sbx activity NAME        activity
 sbx plan NAME            sandbox, guest (planning), image
 sbx doctor               doctor
 <a plugin's command>     its run
@@ -155,10 +156,14 @@ Hooks of one kind run in list order, the always-present `workspace` plugin first
   `ctx.state.get()` is `{}` and `set` does nothing.
 - **`image` only reaches new workspaces.** The image is built for a workspace's first boot; later it wakes
   from its own snapshot. See [Image steps](#image-steps).
-- **`activity` decides whether a workspace sleeps.** If any plugin says `"busy"`, it stays awake. Otherwise
-  the latest `Date` any plugin returned (or the time it woke, if later) is when it was last used. `null`
-  means "no opinion", and if plugins have the hook but none returns a date, the workspace is kept awake.
-  So when you know nothing has happened, return `new Date(0)`, not `null`.
+- **`activity` is a rule, not a signal.** To say "my part of the workspace is in use", write an
+  [activity probe](#activity-probes): it runs inside the sandbox, where the `sleep` plugin's watchdog
+  reads it without the broker. The `activity` hook is for a plugin that decides when a workspace sleeps,
+  as the `sleep` plugin does, and it only runs when `sbx reap` does. If any plugin says `"busy"`, the
+  workspace stays awake; else if one says `"idle"`, it is slept; else the latest `Date` any plugin
+  returned (or the time it woke, if later) is held against the profile's `idleMinutes`. `null` means
+  "can't tell". `"busy"` and `"idle"` can come as `{ verdict, note }`, with a reason for `sbx activity`
+  and the sweep to show. In a profile where no plugin has the hook, nothing is slept for being idle.
 
 ## Contributing to the sandbox
 
@@ -257,6 +262,7 @@ wake, with no image rebuild.
 /run/sbx/post.d/NN-<name>.sh    kind "post"
 /run/sbx/stop.d/NN-<name>.sh    kind "stop"
 /run/sbx/off.d/<name>.sh        kind "off"
+/run/sbx/activity.d/<name>.sh   kind "activity"
 /run/sbx/agents.json            the registry's agents, for steps that need them
 ```
 
@@ -266,10 +272,42 @@ wake, with no image rebuild.
 | `post` | once the workspace is ready, in order, one after another, in the background | `bash`, a process of its own | ignored: these can neither block nor fail the boot |
 | `stop` | on `sbx sleep`, in order, before the snapshot (not on `sbx rm`) | `bash`, started fresh by the broker | ignored. All stop steps together have 180 seconds. |
 | `off` | once, at the start of the first boot on which the plugin is no longer in the profile | `bash` | a warning |
+| `activity` | whenever something asks what is in use: the sleep watchdog every minute, `sbx activity`, `sbx reap` | `bash`, with 20 seconds | counts as nothing to say |
 
 `NN` is the step's `order` as two digits: a whole number from 0 to 99 (anything else is refused), 50
-when left out. Steps with the same number run in name order. `off` steps have no order. Use the plugin's id as the name of its steps, the `off` step above all:
+when left out. Steps with the same number run in name order. `off` and `activity` steps have no order. Use the plugin's id as the name of its steps, the `off` step above all:
 its name is what the runner matches from boot to boot, and what it logs (`<name> is no longer enabled`).
+
+### Activity probes
+
+A workspace sleeps when nothing in it is in use, and each plugin knows best what "in use" means for its
+part. An `activity` step is a probe for that. It prints one of:
+
+```
+busy            in use right now
+1764700000      the epoch second it was last used
+                (nothing: can't tell)
+```
+
+and is reported under its own name. A probe that knows several things prints a line for each instead,
+`<source> <busy|epoch>`, and if a source is a terminal it adds the device as a third word
+(`pane:dev 1764700000 /dev/pts/3`), so that terminal isn't also listed as an anonymous `tty:3`.
+
+```ts
+guest: () => ({
+  steps: [{
+    kind: "activity",
+    name: "jupyter",
+    // In use while a kernel is busy; otherwise since the notebook server last logged something.
+    script: `curl -sf localhost:8888/api/kernels | jq -e 'any(.[]; .execution_state == "busy")' >/dev/null && echo busy || stat -c %Y /var/log/jupyter.log`,
+  }],
+})
+```
+
+[src/core/guest/activity.sh](../src/core/guest/activity.sh) runs the probes and adds every terminal;
+`sbx activity NAME` shows the result. A probe only reports. The rule (how long without use, which
+sources to leave out) and acting on it belong to the [`sleep` plugin](../README.md#sleeping), which reads
+the same report inside the sandbox. Keep probes quick and free of side effects: they run every minute.
 
 ### Ordering
 
@@ -413,6 +451,7 @@ Providers differ, and a plugin says which differences it can't live with:
 | Capability | What the provider can do | Modal | local Docker |
 | --- | --- | --- | --- |
 | `snapshots` | filesystem snapshots (sleep and wake) | yes | yes |
+| `snapshots.onExit` | a sandbox that stops by itself leaves a snapshot, so a workspace can put itself to sleep | yes | yes |
 | `egress.headerInjection` | set request headers from a secret, outside the sandbox | yes | no |
 | `secrets` | named secrets stored with the provider | yes | no |
 | `sidecars` | containers next to the sandbox, reachable by name, with their own secrets | yes | no |
@@ -730,6 +769,8 @@ export const myCloud = (options: { region?: string } = {}): ProviderDefinition =
     create: (request, { announceBuild }) => /* see below */,
     find: (id) => /* the running sandbox with that id, or null */,
     deleteSnapshot: (id) => /* … */,
+    exitSnapshot: (id) => Effect.succeed({ none: "mycloud keeps nothing of a stopped sandbox" }),
+    discardExitSnapshot: () => Effect.void,
     hasSecret: () => Effect.succeed(false),
     putSecret: () => no("secrets"),
     readSecret: () => no("secrets"),
@@ -751,7 +792,9 @@ What the engine expects of each part, with how the Docker provider does it:
 | `alive`, `find(id)` | Whether it still runs. `find` resolves to `null` for one that doesn't: that is how the engine notices a sandbox that stopped by itself. | `docker inspect` |
 | `snapshot` | The whole filesystem, kept until `deleteSnapshot`. A workspace's installs, repos and device identities live there. | `docker commit`, plus a tag so `docker image prune` leaves it alone |
 | `terminate` | Stop it and free the name. | `docker rm -f` |
-| `capabilities` | Only what really works. Plugins that need more are then refused by name. | `snapshots` only |
+| `exitSnapshot(id)` | For the capability `snapshots.onExit`: the snapshot a sandbox left when its main process ended (it put itself to sleep, or hit your lifetime limit), kept like one from `snapshot`, or `{ none: why }`. Fail while it is still being written; the engine asks again. | A container whose main process ended is still there, stopped: `docker commit` it, then `docker rm` |
+| `discardExitSnapshot(id)` | Delete the exit snapshot of a sandbox the engine snapshotted itself and then terminated, if your platform made one anyway. | Nothing to do: `terminate` removed the container |
+| `capabilities` | Only what really works. Plugins that need more are then refused by name. | `snapshots`, `snapshots.onExit` |
 | secrets, `identity`, `tunnelUrl` | Needed for the capabilities `secrets`, `sidecars.identity`, `tunnels`. Without them, fail with an `SbxError` (`hasSecret` can just say no). | Not there |
 
 Things to know:

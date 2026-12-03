@@ -19,13 +19,13 @@ Config as code, in a directory of its own so nothing touches a real setup:
 export SBX_CONFIG_DIR=/tmp/sbx-try/config SBX_STATE_DIR=/tmp/sbx-try/state
 mkdir -p "$SBX_CONFIG_DIR"
 cat > "$SBX_CONFIG_DIR/sbxctl.config.ts" <<'EOF'
-import { defineConfig, dockerLocal, nvim } from "sbxctl"
+import { defineConfig, dockerLocal, nvim, sleep } from "sbxctl"
 
 export default defineConfig({
   profiles: {
     local: {
       provider: dockerLocal(),
-      plugins: [nvim()],
+      plugins: [nvim(), sleep({ idleMinutes: 2, checkSeconds: 15 })],   // a short fuse, to watch it sleep
       cpu: 2,            // the default is 4; Docker refuses more CPUs than it has
       memoryMiB: 4096,
     },
@@ -34,8 +34,8 @@ export default defineConfig({
 EOF
 ```
 ```sh
-sbx profile ls                             # local · local Docker · nvim
-sbx doctor                                 # "local Docker: credentials work" … ready
+sbx profile ls                             # local · local Docker · nvim, sleep
+sbx doctor                                 # "local Docker: credentials work", "sleep: after 2m without use; sandboxes put themselves to sleep" … ready
 sbx plan t1 --repo octocat/Hello-World     # what the sandbox will be made of; creates nothing
 ```
 The plan lists the image layers (`base, node, cli-tools, nvim`) and the boot steps (`50-nvim 60-workspace`).
@@ -93,9 +93,19 @@ In the config, add `import { dotfiles } from "./plugins/dotfiles/index.ts"` and
 
 [docs/plugins.md](docs/plugins.md) explains what the plugin does and how to write one.
 
-### Reaper and clean-up
-No plugin here reports activity, so a workspace counts as idle from the moment it woke. Set
-`idleMinutes: 1` in the profile, wait a minute and run `sbx reap`: `sleeping t1 (idle 1m)`.
+### Sleeping by itself
+The workspace sleeps after two minutes without use, with nothing running on this side.
+
+| Command | Expect |
+| --- | --- |
+| `sbx activity t1` | `stays awake: last used …s ago (woke); sleeps after 2m without use`. Nothing in it reports use here: no agents, no T3, no terminals |
+| wait about 2½ minutes, then `docker ps -a --filter label=sbxctl=1` | the container has `Exited (0)`: it stopped itself |
+| `sbx ls` | still `awake`: the broker hasn't looked yet |
+| `sbx reap` (or `sbx up t1`) | `t1 went to sleep by itself (snapshot sha256:…)`; the stopped container is gone |
+| `sbx up t1`, then `sbx run t1 -- cat /var/log/sbx-sleep.log` | what it decided: `idle 2m (last use: woke)`, `going to sleep`, `stopped; exiting` |
+| `sbx run t1 -- /run/sbx/sleep.sh`, then `sbx reap` | sleeps at once, on request from inside |
+
+### Clean-up
 ```sh
 sbx rm t1                                       # the container and its snapshots
 docker rmi $(docker images -q sbxctl-image)     # the built image, to get the space back
@@ -161,12 +171,20 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
 3. `sbx up t1` (15–30 s). T3 reconnects by itself with the thread intact; Rex restores its sessions;
    `cat /work/Hello-World/NOTE.md` prints `kept`. No new pairing and no new Rex host.
 
-## 5. Idle reaper
-1. Set `[defaults.sandbox] idle_minutes = 2` in `~/.config/sbx/config.toml` (`idleMinutes: 2` in
-   `sbxctl.config.ts`). Make sure no thread is running.
-2. Wait about 4 minutes. `sbx ls` shows `asleep`; `tail ~/.local/state/sbx/reap.log` shows why
-   (`sleeping t1 (idle 2m)`).
-3. Set `idle_minutes` back. `sbx up t1` to continue.
+## 5. Sleeping by itself
+1. Set `[defaults.sleep] idle_minutes = 3` in `~/.config/sbx/config.toml` (`sleep({ idleMinutes: 3 })` in
+   `sbxctl.config.ts`), then `sbx sleep t1 && sbx up t1` so the workspace gets the setting.
+2. `sbx activity t1` lists what counts as use (`t3`, `claude`, `codex`, `pane:…`, `tty:…`) and ends
+   with `stays awake: last used … ago (…); sleeps after 3m without use`. Send a message in T3: while the
+   thread runs it says `stays awake: in use (t3)`.
+3. Leave it alone. Three minutes after the last use the sandbox stops by itself; you can close the
+   laptop for this. `sbx reap` (the reaper, if you run it) then says `t1 went to sleep by itself
+   (snapshot …)`, and `sbx ls` shows `asleep`.
+4. `sbx up t1`, then `sbx run t1 -- tail -5 /var/log/sbx-sleep.log` shows why and when it went.
+5. Set `idle_minutes` back.
+
+With `[sleep] self = false`, or on a provider without exit snapshots, step 3 needs the reaper:
+`tail ~/.local/state/sbx/reap.log` shows `sleeping t1 (idle 3m)`.
 
 ## 6. Setup scripts, repo panes, Docker, agents (optional)
 - **Setup:** create `~/.config/sbx/profiles/P/setup.sh` (see `examples/setup.sh`) and/or

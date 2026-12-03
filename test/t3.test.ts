@@ -1,7 +1,13 @@
-/** The T3 plugin's answers to the engine: activity for the idle reaper, and the removal guard. */
-import { describe, expect, test } from "bun:test"
-import type { SandboxHandle, WorkspaceContext } from "../src/core/plugin.ts"
+/** The T3 plugin's probe for whether its threads are in use, and its removal guard. */
+import { afterAll, describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import type { GuestContribution, SandboxHandle, WorkspaceContext, WorkspacePlugin } from "../src/core/plugin.ts"
 import { t3 } from "../src/plugins/t3/index.ts"
+
+const guest = (plugin: WorkspacePlugin) => plugin.guest!({ registry: { agents: [], forwards: [] }, workspace: { name: "api" } } as never) as GuestContribution
 
 const ctx = { workspace: { name: "api", workdir: "/work/app", repos: ["app"], repo: null, branch: null, firstBoot: false }, registry: { agents: [], forwards: [] } } as unknown as WorkspaceContext
 
@@ -12,31 +18,59 @@ const sandbox = (threads: unknown[] | null): SandboxHandle => ({
   tunnelUrl: async () => "",
 })
 
-describe("activity, for the idle reaper", () => {
-  const activity = (threads: unknown[] | null) => Promise.resolve(t3().activity!(ctx, sandbox(threads)))
+// The probe runs inside the sandbox; here it runs under this machine's bash and jq, against a
+// `t3` that prints what the test gives each project.
+const TMP = mkdtempSync(join(tmpdir(), "sbx-t3-test-"))
+afterAll(() => rmSync(TMP, { recursive: true, force: true }))
+const hasJq = spawnSync("jq", ["--version"]).status === 0
 
-  test("a running thread means busy", async () => {
-    expect(await activity([{ status: "running", updatedAt: "2026-01-01T00:00:00Z" }])).toBe("busy")
+describe.skipIf(!hasJq)("the activity probe", () => {
+  const probe = (guest(t3()).steps ?? []).find((s) => s.kind === "activity")!
+  let run = 0
+  /** What the probe prints when `t3 thread list` answers with `projects[<dir>]` (absent: it fails). */
+  const probed = (projects: Record<string, unknown[]>, repoDirs = "") => {
+    const dir = join(TMP, `run-${++run}`)
+    mkdirSync(join(dir, "bin"), { recursive: true })
+    for (const [project, threads] of Object.entries(projects)) writeFileSync(join(dir, `${project.replaceAll("/", "_")}.json`), JSON.stringify(threads))
+    // t3 thread list --json --project DIR --base-dir /root/.t3
+    writeFileSync(join(dir, "bin/t3"), `#!/bin/bash\necho "$5" >> '${dir}/asked'\ncat "${dir}/$(echo "$5" | tr / _).json" 2>/dev/null || { echo "No T3 Code project matches"; exit 1; }\n`, { mode: 0o755 })
+    const done = spawnSync("bash", ["-c", probe.script], { env: { PATH: `${join(dir, "bin")}:${process.env.PATH}`, SBX_WORKDIR: "/work/app", SBX_REPO_DIRS: repoDirs }, encoding: "utf8" })
+    return { out: done.stdout.trim(), asked: existsSync(join(dir, "asked")) ? readFileSync(join(dir, "asked"), "utf8").trim().split("\n") : [] }
+  }
+
+  test("it is the plugin's only say on activity: the rule is the sleep plugin's", () => {
+    expect(probe.name).toBe("t3")
+    expect(t3().activity).toBeUndefined()
   })
 
-  test("so does a thread with pending background tasks", async () => {
-    expect(await activity([{ status: "completed", pendingBackgroundTasks: [{ id: "task" }], updatedAt: "2026-01-01T00:00:00Z" }])).toBe("busy")
+  test("a running thread means busy", () => {
+    expect(probed({ "/work/app": [{ status: "running", updatedAt: "2026-01-01T00:00:00.000Z" }] }).out).toBe("busy")
   })
 
-  test("an empty list of pending tasks is not busy: the last update counts", async () => {
-    const last = await activity([
-      { status: "completed", pendingBackgroundTasks: [], updatedAt: "2026-01-01T10:00:00Z" },
+  test("so does a thread with pending background tasks", () => {
+    expect(probed({ "/work/app": [{ status: "completed", pendingBackgroundTasks: [{ id: "task" }], updatedAt: "2026-01-01T00:00:00.000Z" }] }).out).toBe("busy")
+  })
+
+  test("an empty list of pending tasks is not busy: the last change counts, as an epoch second", () => {
+    const threads = [
+      { status: "completed", pendingBackgroundTasks: [], updatedAt: "2026-01-01T10:00:00.123Z" },
       { status: "completed", pendingBackgroundTasks: [], updatedAt: "2026-01-02T10:00:00Z" },
-    ])
-    expect(last).toEqual(new Date("2026-01-02T10:00:00Z"))
+    ]
+    expect(probed({ "/work/app": threads }).out).toBe(String(Date.parse("2026-01-02T10:00:00Z") / 1000))
   })
 
-  test("no threads at all: nothing has happened, so only the wake time counts", async () => {
-    expect(await activity([])).toEqual(new Date(0))
+  test("every repo's project is asked once, and one that isn't a project doesn't spoil the rest", () => {
+    const result = probed(
+      { "/work/app": [{ status: "completed", updatedAt: "2026-01-01T00:00:00Z" }], "/work/tools": [{ status: "running" }] },
+      "/work/app /work/tools /work/notes",
+    )
+    expect(result.asked).toEqual(["/work/app", "/work/tools", "/work/notes"])
+    expect(result.out).toBe("busy")
   })
 
-  test("when T3 can't be asked there is no opinion, and the engine keeps the workspace", async () => {
-    expect(await activity(null)).toBeNull()
+  test("no threads, or a server that can't be asked: nothing to say", () => {
+    expect(probed({ "/work/app": [] }).out).toBe("")
+    expect(probed({}).out).toBe("")
   })
 })
 

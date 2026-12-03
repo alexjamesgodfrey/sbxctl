@@ -52,3 +52,9 @@ export const repoDirname = (repo: string | null | undefined) => {
   const base = repo.replace(/\/+$/, "").split("/").pop()!.split(":").pop()!
   return base.endsWith(".git") ? base.slice(0, -4) : base
 }
+
+/** A length of time for people: "12s", "4m", "3h 05m". */
+export const duration = (ms: number) => {
+  const s = Math.max(0, Math.round(ms / 1000))
+  return s < 90 ? `${s}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`
+}

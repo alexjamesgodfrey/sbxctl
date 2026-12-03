@@ -25,6 +25,9 @@ export interface CreateRequest {
   readonly region?: string
 }
 
+/** What a sandbox left behind when it stopped by itself: a snapshot, or why there is none. */
+export type ExitSnapshot = { readonly snapshot: string } | { readonly none: string }
+
 export interface ProviderSandbox {
   readonly id: string
   readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Effect.Effect<ExecResult, SbxError>
@@ -49,6 +52,15 @@ export interface SandboxProviderShape {
   /** A running sandbox by id, or null when it no longer runs. */
   readonly find: (id: string) => Effect.Effect<ProviderSandbox | null, SbxError>
   readonly deleteSnapshot: (id: string) => Effect.Effect<void, SbxError>
+  /**
+   * The snapshot a sandbox left when it stopped (capability `snapshots.onExit`), kept without
+   * expiry like one from `snapshot`. Waits up to `waitSeconds` while it is still being written,
+   * and fails when it isn't there by then: asking again later can succeed.
+   */
+  readonly exitSnapshot: (id: string, options: { readonly waitSeconds: number }) => Effect.Effect<ExitSnapshot, SbxError>
+  /** Delete the exit snapshot of a sandbox whose filesystem was saved another way. Fails while
+   * that snapshot is still being written. */
+  readonly discardExitSnapshot: (id: string) => Effect.Effect<void, SbxError>
   /** Named secrets (capability `secrets`). */
   readonly hasSecret: (name: string) => Effect.Effect<boolean, SbxError>
   readonly putSecret: (name: string, values: Readonly<Record<string, string>>) => Effect.Effect<void, SbxError>

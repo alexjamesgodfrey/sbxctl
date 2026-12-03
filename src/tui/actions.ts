@@ -61,7 +61,7 @@ const wake = (ws: Workspace): Action =>
     ...(ws.status === "asleep"
       ? {
           label: "Wake",
-          effect: `Restores ${ws.name}'s latest snapshot into a new sandbox, with the same address, pairing and threads. It is billed while awake; the reaper sleeps it again once idle.`,
+          effect: `Restores ${ws.name}'s latest snapshot into a new sandbox, with the same address, pairing and threads. It is billed while awake, and sleeps again once it is idle.`,
         }
       : ws.status === "new"
         ? {
@@ -108,6 +108,14 @@ const whileAwake = (ws: Workspace): Action[] => [
     effect: `Reads the end of ${ws.name}'s boot, T3 and network logs. Changes nothing.`,
     confirm: { kind: "none" },
     command: () => ["logs", ws.name],
+  }),
+  on(ws.name, {
+    id: "activity",
+    key: "u",
+    label: "Activity",
+    effect: `Shows what is in use in ${ws.name} (agents, threads, terminals) and whether it would sleep now. Changes nothing.`,
+    confirm: { kind: "none" },
+    command: () => ["activity", ws.name],
   }),
 ]
 
@@ -160,7 +168,7 @@ export const profileActions = (profile: ProfileInfo): Action[] =>
           id: "reap",
           key: "z",
           label: "Sleep idle workspaces now",
-          effect: `Sleeps ${profile.name}'s workspaces that have been idle, or are close to the sandbox lifetime limit, as the reaper does every minute.`,
+          effect: `Sleeps ${profile.name}'s workspaces that have been idle, or are close to the sandbox lifetime limit, and records the ones that went to sleep by themselves, as the reaper does every minute.`,
           confirm: { kind: "yes" },
           command: () => ["reap", "-p", profile.name],
         }),

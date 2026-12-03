@@ -8,7 +8,7 @@ export { defineConfig, type ConfigInput, type ProfileInput } from "./core/config
 export { fileStep, orderedSteps } from "./core/image.ts"
 export { definePlugin } from "./core/plugin.ts"
 export type * from "./core/plugin.ts"
-export { SandboxProvider, SbxError, NameInUse, type CreateRequest, type ProviderDefinition, type ProviderSandbox, type SandboxProviderShape } from "./core/provider.ts"
+export { SandboxProvider, SbxError, NameInUse, type CreateRequest, type ExitSnapshot, type ProviderDefinition, type ProviderSandbox, type SandboxProviderShape } from "./core/provider.ts"
 export { modal, type ModalOptions } from "./providers/modal/index.ts"
 export { dockerLocal, type DockerOptions } from "./providers/docker/index.ts"
 export * from "./plugins/index.ts"

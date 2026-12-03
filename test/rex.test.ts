@@ -434,8 +434,8 @@ describe("the rex plugin", () => {
     expect(guest.env).toEqual({ SBX_REX: "1", SBX_REX_PORT: "8443", SBX_REX_CHANNEL: "preview" })
     expect(guest.files).toEqual([])
     expect(guest.secretEnv).toBeUndefined()
-    expect(guest.steps!.map((s) => `${s.kind}.d/${s.order}-${s.name}`).sort()).toEqual([
-      "boot.d/70-rex", "post.d/20-rex-welcome", "post.d/30-rex-panes", "stop.d/20-rex-panes", "stop.d/30-rex",
+    expect(guest.steps!.map((s) => `${s.kind}.d/${s.order === undefined ? "" : `${s.order}-`}${s.name}`).sort()).toEqual([
+      "activity.d/rex", "boot.d/70-rex", "post.d/20-rex-welcome", "post.d/30-rex-panes", "stop.d/20-rex-panes", "stop.d/30-rex",
     ])
     const script = (kind: string, name: string) => guest.steps!.find((s) => s.kind === kind && s.name === name)!.script
     expect(script("boot", "rex")).toContain("rex server run")
@@ -443,6 +443,8 @@ describe("the rex plugin", () => {
     expect(script("stop", "rex-panes")).toContain("/run/sbx/panes.sh stop")
     expect(script("post", "rex-welcome")).toContain("welcomed-rex")
     expect(script("post", "rex-panes")).toContain("[ -x /run/sbx/panes.sh ] && /run/sbx/panes.sh")
+    // Each pane is reported under its label, with its terminal, so the sleep rule can name it.
+    expect(script("activity", "rex")).toContain('echo "pane:${label:-${tty##*/}} $(( typed > printed ? typed : printed )) $tty"')
   })
 
   test("the panes of the workspace's repos are listed for the sandbox, each in its repo", async () => {
@@ -464,7 +466,7 @@ describe("the rex plugin", () => {
     ])
     expect(guest.files![1]!.content).toStartWith("#!/usr/bin/env bash")
     expect(guest.files![1]!.content).toContain("/run/sbx/panes.json")
-    expect(guest.steps).toHaveLength(5)
+    expect(guest.steps).toHaveLength(6)
   })
 
   test("a repo named like a built-in property has no panes", async () => {

@@ -4,7 +4,9 @@
  */
 import type { GuestContribution } from "./plugin.ts"
 import { sq } from "./host.ts"
+import activity from "./guest/activity.sh" with { type: "text" }
 import runner from "./guest/runner.sh" with { type: "text" }
+import sleep from "./guest/sleep.sh" with { type: "text" }
 import stop from "./guest/stop.sh" with { type: "text" }
 
 export interface GuestBundle {
@@ -15,14 +17,15 @@ export interface GuestBundle {
   readonly secretNames: ReadonlyArray<string>
 }
 
+const UNORDERED = new Set(["off", "activity"])
 const stepPath = (step: { kind: string; order?: number; name: string }) =>
-  step.kind === "off" ? `/run/sbx/off.d/${step.name}.sh` : `/run/sbx/${step.kind}.d/${String(step.order ?? 50).padStart(2, "0")}-${step.name}.sh`
+  UNORDERED.has(step.kind) ? `/run/sbx/${step.kind}.d/${step.name}.sh` : `/run/sbx/${step.kind}.d/${String(step.order ?? 50).padStart(2, "0")}-${step.name}.sh`
 
 export const assemble = (coreEnv: Readonly<Record<string, string>>, contributions: ReadonlyArray<{ plugin: string; guest: GuestContribution }>): GuestBundle => {
   const files = new Map<string, { content: string; mode: string }>()
   const env: Record<string, string> = { ...coreEnv }
   const secrets: Record<string, string> = {}
-  const RESERVED = new Set(["/run/sbx/boot.sh", "/run/sbx/stop.sh", "/run/sbx/env"])
+  const RESERVED = new Set(["/run/sbx/boot.sh", "/run/sbx/stop.sh", "/run/sbx/sleep.sh", "/run/sbx/activity.sh", "/run/sbx/env"])
   const put = (plugin: string, path: string, content: string, mode: string) => {
     if (plugin !== "core" && RESERVED.has(path)) throw new Error(`${plugin}: ${path} belongs to sbxctl itself`)
     if (files.has(path)) throw new Error(`${plugin}: ${path} is already provided by another plugin`)
@@ -30,6 +33,8 @@ export const assemble = (coreEnv: Readonly<Record<string, string>>, contribution
   }
   put("core", "/run/sbx/boot.sh", runner, "700")
   put("core", "/run/sbx/stop.sh", stop, "700")
+  put("core", "/run/sbx/sleep.sh", sleep, "700")
+  put("core", "/run/sbx/activity.sh", activity, "700")
   for (const { plugin, guest } of contributions) {
     Object.assign(env, guest.env)
     for (const [name, value] of Object.entries(guest.secretEnv ?? {})) {
@@ -39,7 +44,7 @@ export const assemble = (coreEnv: Readonly<Record<string, string>>, contribution
     for (const file of guest.files ?? []) put(plugin, file.path, file.content, file.mode ?? "600")
     for (const step of guest.steps ?? []) {
       // The runner orders steps by their two-digit prefix.
-      if (step.kind !== "off" && step.order !== undefined && !(Number.isInteger(step.order) && step.order >= 0 && step.order <= 99)) {
+      if (!UNORDERED.has(step.kind) && step.order !== undefined && !(Number.isInteger(step.order) && step.order >= 0 && step.order <= 99)) {
         throw new Error(`${plugin}: step ${step.name} has order ${step.order}; orders are whole numbers from 0 to 99`)
       }
       put(plugin, stepPath(step), step.script, "700")

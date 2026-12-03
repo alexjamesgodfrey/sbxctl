@@ -4,6 +4,7 @@
  * - "api-key": straight to api.openai.com; the key is a provider secret added at the egress
  */
 import type { Finding, WorkspacePlugin } from "../../core/plugin.ts"
+import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
 
@@ -59,6 +60,7 @@ export const codex = (options: CodexOptions = {}): WorkspacePlugin => {
       steps: [
         { kind: "boot", order: 66, name: "codex", script: boot },
         { kind: "off", name: "codex", script: off },
+        { kind: "activity", name: "codex", script: activity },
       ],
     }),
   }

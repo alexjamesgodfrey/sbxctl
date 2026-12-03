@@ -8,12 +8,16 @@
 #   /run/sbx/stop.d/NN-<plugin>.sh   run in order by /run/sbx/stop.sh before the sleep snapshot
 #   /run/sbx/off.d/<plugin>.sh       a plugin's cleanup, kept for the boot on which it is no
 #                                    longer enabled (see below)
+#   /run/sbx/activity.d/<name>.sh    probes for what is in use, run by /run/sbx/activity.sh
 #
 # Boot steps are sourced, so they share this shell: end a fatal error with `fail "why"`, never
 # `exit`. Anything else a step prints is a warning and the boot goes on.
 set -uo pipefail
-mkdir -p /var/log /var/lib/sbx/off.d /run/sbx/boot.d /run/sbx/post.d /run/sbx/stop.d /run/sbx/off.d
+mkdir -p /var/log /var/lib/sbx/off.d /run/sbx/boot.d /run/sbx/post.d /run/sbx/stop.d /run/sbx/off.d /run/sbx/activity.d
 exec > >(tee -a /var/log/sbx-boot.log) 2>&1
+# This is the sandbox's main process: the sandbox lives exactly as long as it does.
+echo $$ > /run/sbx/pid
+date +%s > /run/sbx/booted
 
 state() { echo "$1" > /run/sbx/state; echo "[sbx] $(date -u +%FT%TZ) $1"; }
 fail() { state "failed: $1"; sleep infinity; }
@@ -52,4 +56,9 @@ state ready
     [ -f "$step" ] && bash "$step"
   done
 ) &
-sleep infinity
+
+# Stay until the sandbox is stopped from outside, or until /run/sbx/sleep.sh ends this process
+# after a clean stop, which is how a workspace puts itself to sleep.
+trap 'echo "[sbx] $(date -u +%FT%TZ) exiting"; exit 0' TERM
+sleep infinity &
+wait $!

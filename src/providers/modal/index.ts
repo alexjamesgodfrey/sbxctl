@@ -6,11 +6,11 @@
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { Effect, Layer } from "effect"
-import { AlreadyExistsError, ModalClient, NotFoundError, OutboundPolicy, OutboundRoute, type Image, type Sandbox } from "modal"
+import { AlreadyExistsError, InvalidError, ModalClient, NotFoundError, OutboundPolicy, OutboundRoute, SnapshotCreationError, type Image, type Sandbox } from "modal"
 import { parse as parseToml } from "smol-toml"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, ExecResult, ImageSpec } from "../../core/plugin.ts"
-import { NameInUse, SandboxProvider, SbxError, type ProviderDefinition, type ProviderSandbox } from "../../core/provider.ts"
+import { NameInUse, SandboxProvider, SbxError, type ExitSnapshot, type ProviderDefinition, type ProviderSandbox } from "../../core/provider.ts"
 
 export interface ModalOptions {
   /** A profile in ~/.modal.toml. */
@@ -21,7 +21,7 @@ export interface ModalOptions {
 }
 
 const CAPABILITIES: ReadonlySet<Capability> = new Set([
-  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels",
+  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "snapshots.onExit", "runtime.vm", "secrets", "tunnels",
 ])
 const OVERWRITE_IF_EXISTS = 3 // ObjectCreationType.CREATE_OVERWRITE_IF_EXISTS
 const decoder = new TextDecoder("utf-8", { fatal: false }) // tools can emit invalid UTF-8
@@ -135,7 +135,9 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                 ...(routes.length ? { outboundPolicy: new OutboundPolicy({ allowTlsDecryption: true, routes: [...routes, OutboundRoute.any()] }) } : {}),
                 ...(spec.ports?.length ? { encryptedPorts: [...spec.ports] } : {}),
                 ...(spec.inboundCidrs?.length ? { inboundCidrAllowlist: [...spec.inboundCidrs] } : {}),
-                ...(reserve ? { experimentalOptions: { vm_sidecar_memory_reserve_mib: String(reserve) } } : {}),
+                // Snapshot the filesystem whenever the sandbox exits, which is what lets a
+                // workspace put itself to sleep (see `exitSnapshot`).
+                experimentalOptions: { enable_exit_snapshot: true, ...(reserve ? { vm_sidecar_memory_reserve_mib: String(reserve) } : {}) },
               })
               try {
                 for (const side of spec.sidecars) {
@@ -167,6 +169,38 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           }).pipe(Effect.catch(() => Effect.succeed(null))),
 
         deleteSnapshot: (id) => attempt("delete snapshot", () => client.images.delete(id)),
+
+        exitSnapshot: (id, { waitSeconds }) =>
+          attempt("exit snapshot", async (): Promise<ExitSnapshot> => {
+            let image: Image
+            try {
+              image = await (await client.sandboxes.fromId(id)).experimentalGetExitSnapshot({ timeoutMs: waitSeconds * 1000 })
+            } catch (cause) {
+              if (cause instanceof NotFoundError) return { none: "Modal no longer knows the sandbox" }
+              if (cause instanceof InvalidError) return { none: "it was created before sandboxes were snapshotted on exit" }
+              if (cause instanceof SnapshotCreationError) return { none: `Modal could not snapshot it: ${message(cause)}` }
+              throw cause // not written yet
+            }
+            // Modal does not say how long it keeps an exit snapshot, and snapshots have a 30 day
+            // lifetime unless asked otherwise. An image built on top of it is an ordinary image.
+            try {
+              return { snapshot: (await image.dockerfileCommands(["RUN true"]).build(await app())).imageId }
+            } catch {
+              return { snapshot: image.imageId }
+            }
+          }),
+
+        discardExitSnapshot: (id) =>
+          attempt("discard exit snapshot", async () => {
+            let image: Image
+            try {
+              image = await (await client.sandboxes.fromId(id)).experimentalGetExitSnapshot({ timeoutMs: 0 })
+            } catch (cause) {
+              if (cause instanceof NotFoundError || cause instanceof InvalidError || cause instanceof SnapshotCreationError) return // there is none
+              throw cause
+            }
+            await client.images.delete(image.imageId)
+          }),
 
         hasSecret: (name) =>
           Effect.tryPromise({

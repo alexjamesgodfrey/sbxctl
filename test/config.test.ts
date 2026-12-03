@@ -327,9 +327,37 @@ describe("config.toml", () => {
     })
   })
 
+  test("[sleep]: on unless turned off, with its own idle time and the sources to leave out", async () => {
+    const env = async (profile: ProfileConfig) => (await Effect.runPromise((await engineWith(profile, ["sleep"])).plan("x"))).guest.env
+    // Out of the box: the sleep plugin, with [sandbox] idle_minutes as its idle time.
+    const usual = root(BASE + "[profiles.a.sandbox]\nidle_minutes = 20\n").profile("a")
+    expect(ids(usual).at(-1)).toBe("sleep")
+    expect(usual.settings.idleMinutes).toBe(20)
+    expect(await env(usual)).toMatchObject({ SBX_SLEEP_IDLE_SECONDS: "1200", SBX_SLEEP_IGNORE: "", SBX_SLEEP_CHECK_SECONDS: "60" })
+
+    // Its own section, when it gives an idle time, wins over [sandbox]'s.
+    const tuned = root(
+      BASE +
+        "[profiles.a.sandbox]\nidle_minutes = 20\n" +
+        '[profiles.a.sleep]\nidle_minutes = 5\nignore = ["pane:dev", "tty:*"]\nload = 2.0\nself = false\ncheck_seconds = 30\nkeep_awake = [{ name = "training", command = "pgrep -f train.py" }]\n',
+    ).profile("a")
+    expect(tuned.settings.idleMinutes).toBe(5)
+    expect(await env(tuned)).toMatchObject({ SBX_SLEEP_IDLE_SECONDS: "300", SBX_SLEEP_IGNORE: "pane:dev tty:*", SBX_SLEEP_CHECK_SECONDS: "30", SBX_SLEEP_SELF: "0" })
+    const files = (await Effect.runPromise((await engineWith(tuned, ["sleep"])).plan("x"))).guest.files
+    expect(files).toContain("/run/sbx/activity.d/training.sh")
+    expect(files).toContain("/run/sbx/activity.d/load.sh")
+
+    expect(ids(root(BASE + "[profiles.a.sleep]\nenabled = false\n").profile("a"))).not.toContain("sleep")
+    // What the plugin refuses is reported as the profile's section.
+    expect(refusal(() => root(BASE + '[profiles.a.sleep]\nignore = ["pane dev"]\n').profile("a"))).toBe(
+      'profile a: [sleep] can\'t ignore "pane dev": a source is a name such as "pane:dev", "t3" or "tty:*"',
+    )
+    expect(refusal(() => root(BASE + '[profiles.a.sleep]\nignore = "pane:dev"\n').profile("a"))).toBe("profile a: [sleep] ignore and keep_awake are lists")
+  })
+
   test("sections switch the built-in plugins on and off", () => {
     const usual = ids(root(BASE).profile("a"))
-    for (const id of ["tailscale", "codex", "claude", "nvim", "rex", "t3"]) expect(usual).toContain(id)
+    for (const id of ["tailscale", "codex", "claude", "nvim", "rex", "t3", "sleep"]) expect(usual).toContain(id)
     for (const id of ["models", "github", "docker", "tunnel", "tailscale-ssh"]) expect(usual).not.toContain(id)
     // Codex comes before Claude: the order of the first-boot layout.
     expect(usual.indexOf("codex")).toBeLessThan(usual.indexOf("claude"))

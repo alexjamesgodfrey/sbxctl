@@ -4,6 +4,7 @@
  * credentials.
  */
 import type { WorkspacePlugin } from "../../core/plugin.ts"
+import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
 
@@ -38,6 +39,7 @@ export const claude = (options: ClaudeOptions = {}): WorkspacePlugin => {
       steps: [
         { kind: "boot", order: 65, name: "claude", script: boot },
         { kind: "off", name: "claude", script: off },
+        { kind: "activity", name: "claude", script: activity },
       ],
     }),
   }

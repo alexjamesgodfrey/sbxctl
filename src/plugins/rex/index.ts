@@ -13,6 +13,7 @@ interface PaneInfo {
   readonly cwd: string
 }
 import { appHosts, rexCli, type AppHosts } from "./apphosts.ts"
+import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import panesSh from "./guest/panes.sh" with { type: "text" }
 import postPanes from "./guest/post-panes.sh" with { type: "text" }
@@ -110,6 +111,7 @@ export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): Wor
           { kind: "stop", order: 20, name: "rex-panes", script: stopPanes },
           { kind: "post", order: 20, name: "rex-welcome", script: postWelcome },
           { kind: "post", order: 30, name: "rex-panes", script: postPanes },
+          { kind: "activity", name: "rex", script: activity },
         ],
       }
     },

@@ -11,14 +11,14 @@ import { parseArgs } from "node:util"
 import { Cause, Effect, Exit } from "effect"
 import { loadRoot, type Root } from "./core/config.ts"
 import { makeEngine, type Engine } from "./core/engine.ts"
-import { say } from "./core/host.ts"
+import { duration, say } from "./core/host.ts"
 import type { PluginCommand } from "./core/plugin.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { Store } from "./core/state.ts"
 
 // The name it was run as: shells leave the invoked path in `_`; a compiled binary is its own name.
 const PROG = [process.env.SBXCTL_PROG, basename(process.env._ ?? ""), basename(process.argv[1] ?? ""), basename(process.execPath)].find((n) => n === "sbx" || n === "sbxctl") ?? "sbxctl"
-const WORKSPACE_COMMANDS = new Set(["up", "sleep", "rm", "pair", "logs", "run", "setup", "plan"])
+const WORKSPACE_COMMANDS = new Set(["up", "sleep", "rm", "pair", "logs", "run", "setup", "plan", "activity"])
 
 const HELP = `usage: ${PROG} [-p PROFILE] COMMAND ...
 
@@ -34,6 +34,7 @@ workspaces
   run NAME -- COMMAND...                                   run a command in a workspace
   setup NAME                                               re-run the setup scripts now
   plan NAME [--repo URL] [--json]                          what its sandbox would be made of
+  activity NAME [--json]                                   what is in use in it, and whether it would sleep
   reap                                                     sleep idle workspaces (all profiles unless -p)
   tui                                                      workspaces, profiles and their actions, in the terminal
 
@@ -265,7 +266,25 @@ const main = async (argv: string[]): Promise<number> => {
       console.log(`  boot steps: ${steps("boot")}`)
       console.log(`  after ready: ${steps("post") || "none"}`)
       console.log(`  before sleep: ${steps("stop") || "none"}`)
+      console.log(`  watched for use: ${steps("activity") || "terminals only"}`)
       console.log(`  one-shot values minted at boot: ${plan.guest.oneShot.join(", ") || "none"}`)
+      return 0
+    }
+    case "activity": {
+      const v = values({ json: { type: "boolean" } }).values
+      const report = await engine((e) => e.activity(name()))
+      if (v.json) {
+        console.log(JSON.stringify(report, null, 2))
+        return 0
+      }
+      const awake = report.wokeAt ? `, awake ${duration(Date.now() - report.wokeAt.getTime())}` : ""
+      console.log(`${report.workspace}${awake}`)
+      if (!report.probed) console.log("  (this sandbox was started by an older sbxctl and has no activity report; it gets one on its next wake)")
+      const width = Math.max(8, ...report.sources.map((s) => s.name.length))
+      for (const source of report.sources) {
+        console.log(`  ${source.name.padEnd(width)}  ${source.use === "busy" ? "in use" : `${duration(Date.now() - source.use.getTime())} ago`}`)
+      }
+      console.log("sleep" in report.verdict ? `would sleep now: ${report.verdict.sleep}` : `stays awake: ${report.verdict.keep}`)
       return 0
     }
     case "doctor": {

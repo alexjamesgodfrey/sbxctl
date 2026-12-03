@@ -23,6 +23,7 @@ export type Capability =
   | "sidecars" // containers next to the sandbox, reachable by name, with their own secrets
   | "sidecars.identity" // a sidecar gets an OIDC identity token of its own
   | "snapshots" // filesystem snapshots (sleep and wake)
+  | "snapshots.onExit" // a sandbox that stops by itself leaves a snapshot (it can put itself to sleep)
   | "runtime.vm" // a full VM with its own kernel (needed for Docker)
   | "secrets" // named secrets stored with the provider
   | "tunnels" // provider-managed public HTTPS to a port
@@ -85,10 +86,13 @@ export interface SandboxSpec {
  * - `post`: run in order in the background once it is ready
  * - `stop`: run in order before the sleep snapshot
  * - `off`: kept in the snapshot and run once on the first boot where the plugin is gone
+ * - `activity`: a probe, run whenever something asks what is in use (see core/guest/activity.sh).
+ *   It prints `busy`, or the epoch second of the last use, or nothing when it can't tell. One
+ *   that knows several things prints a line for each: `<source> <busy|epoch> [<terminal device>]`.
  */
 export interface GuestStep {
-  readonly kind: "boot" | "post" | "stop" | "off"
-  /** Position among steps of the same kind (two digits). Unused for `off`. */
+  readonly kind: "boot" | "post" | "stop" | "off" | "activity"
+  /** Position among steps of the same kind (two digits). Unused for `off` and `activity`. */
   readonly order?: number
   readonly name: string
   readonly script: string
@@ -228,6 +232,16 @@ export interface WorkspaceContext extends ProfileContext {
 
 export type Awaitable<A> = A | Promise<A> | Effect.Effect<A, unknown, never>
 
+/**
+ * What a plugin says about a running workspace when the idle sweep (`sbx reap`) asks:
+ * - a `Date`: last used then; the sweep sleeps it once that is the profile's `idleMinutes` ago
+ * - `"busy"`: leave it awake (in use, or not unused for long enough by the plugin's own rule)
+ * - `"idle"`: unused for long enough by the plugin's own rule; sleep it
+ * - `null`: can't tell
+ * `"busy"` and `"idle"` can come with a note for people, which `sbx activity` and the sweep show.
+ */
+export type Activity = Date | "busy" | "idle" | null | { readonly verdict: "busy" | "idle"; readonly note: string }
+
 export interface Finding {
   readonly level: "ok" | "fix" | "info"
   readonly label: string
@@ -276,8 +290,9 @@ export interface WorkspacePlugin {
   readonly ready?: (ctx: WorkspaceContext, sandbox: SandboxHandle, options: { pair: boolean; open: boolean }) => Awaitable<void>
   /** Lines for `sbx up` to print about a running workspace. */
   readonly info?: (ctx: WorkspaceContext, sandbox: SandboxHandle) => Awaitable<ReadonlyArray<string>>
-  /** For the idle reaper: when the workspace was last used, `"busy"`, or null for no opinion. */
-  readonly activity?: (ctx: WorkspaceContext, sandbox: SandboxHandle) => Awaitable<Date | "busy" | null>
+  /** For the idle sweep: is the workspace in use? A profile where no plugin has this hook is
+   * never slept for being idle. */
+  readonly activity?: (ctx: WorkspaceContext, sandbox: SandboxHandle) => Awaitable<Activity>
   readonly beforeSleep?: (ctx: WorkspaceContext, sandbox: SandboxHandle) => Awaitable<void>
   /** Return a reason to refuse `sbx rm` (overridden by --force). `sandbox` is null when asleep. */
   readonly beforeRemove?: (ctx: WorkspaceContext, sandbox: SandboxHandle | null) => Awaitable<string | null>

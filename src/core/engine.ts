@@ -1,18 +1,19 @@
 /**
  * The lifecycle engine for one profile: up (create or wake), sleep (snapshot and stop), rm, reap
- * (the idle sweep), and `plan`, which shows what a sandbox would be made of.
+ * (the idle sweep, which also takes over the snapshot of a sandbox that put itself to sleep), and
+ * `plan`, which shows what a sandbox would be made of.
  *
  * It knows no integration by name. Everything specific comes from the provider service and from
  * the profile's plugins, through the hooks in plugin.ts.
  */
 import { randomBytes } from "node:crypto"
-import { Cause, Effect, Exit } from "effect"
+import { Cause, Effect, Exit, Schedule } from "effect"
 import type { ProfileConfig } from "./config.ts"
 import { assemble, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
-import { repoDirname, repoUrl, say } from "./host.ts"
+import { duration, repoDirname, repoUrl, say } from "./host.ts"
 import { orderedSteps } from "./image.ts"
 import type {
-  Awaitable, Finding, GuestContribution, ImageSpec, ProfileContext, Registry, SandboxHandle, SandboxSpec, WorkspaceContext, WorkspaceInfo, WorkspacePlugin,
+  Activity, Awaitable, Finding, GuestContribution, ImageSpec, ProfileContext, Registry, SandboxHandle, SandboxSpec, WorkspaceContext, WorkspaceInfo, WorkspacePlugin,
 } from "./plugin.ts"
 import { fail, sandboxName, SandboxProvider, SbxError, type ProviderSandbox } from "./provider.ts"
 import type { Store, Workspace } from "./state.ts"
@@ -53,6 +54,13 @@ const handle = (sandbox: ProviderSandbox): SandboxHandle => ({
   exec: (command, options) => promise(sandbox.exec(command, options)),
   tunnelUrl: (port) => promise(sandbox.tunnelUrl(port)),
 })
+
+/** One source from /run/sbx/activity.sh inside a workspace. */
+export interface Source {
+  readonly name: string
+  /** In use right now, or when it was last used. */
+  readonly use: "busy" | Date
+}
 
 export interface UpOptions {
   readonly repo?: string
@@ -96,8 +104,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       say,
     }
 
+    const selfSleep = provider.capabilities.has("snapshots.onExit")
+    /** The engine's own notes on a workspace, next to the plugins' in the state database. */
+    const notes = (name: string) => store.plugin(name, "core")
+
     const seen = new Set<string>()
     for (const plugin of plugins) {
+      if (plugin.id === "core") return yield* fail(`profile ${profile.name}: a plugin can't be called "core"; that name is sbxctl's own`)
       if (seen.has(plugin.id)) return yield* fail(`profile ${profile.name}: two plugins are called "${plugin.id}"`)
       seen.add(plugin.id)
       for (const capability of plugin.requires ?? []) {
@@ -143,12 +156,6 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         return ws
       })
     const running = (ws: Workspace) => (ws.sandboxId ? provider.find(ws.sandboxId) : Effect.succeed(null))
-    const needAwake = (ws: Workspace) =>
-      Effect.gen(function* () {
-        const sandbox = yield* running(ws)
-        if (!sandbox) return yield* fail(`${ws.name} is asleep; \`sbx up ${ws.name}\` first`)
-        return sandbox
-      })
 
     const imageSpec = (): ImageSpec => ({ base: BASE_IMAGE, steps: plugins.flatMap((p) => p.image?.(pctx) ?? []) })
 
@@ -183,6 +190,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           SBX_WELCOME: settings.welcome.enabled ? "1" : "0",
           SBX_WELCOME_PROMPT: settings.welcome.prompt,
           SBX_AGENTS: registry.agents.map((a) => a.id).join(" "),
+          // Whether exiting leaves a snapshot, i.e. whether /run/sbx/sleep.sh may end the sandbox.
+          SBX_EXIT_SNAPSHOT: selfSleep ? "1" : "0",
         }
         // What plugins registered for each other, for the steps that need it inside the sandbox.
         const shared: GuestContribution = { files: [{ path: "/run/sbx/agents.json", content: JSON.stringify(registry.agents) }] }
@@ -231,9 +240,82 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const printInfo = (ws: Workspace, sandbox: ProviderSandbox) =>
       Effect.gen(function* () {
         const lines = yield* each((p) => p.info && lift(p.id, () => p.info!(wctx(p, ws), handle(sandbox))).pipe(Effect.catch(() => Effect.succeed([] as ReadonlyArray<string>))))
-        const all = lines.flatMap((l) => l.value)
-        console.log(`\n${ws.name}: ${all[0] ?? sandbox.id}  (${ws.repo ?? "empty"} → ${ws.workdir})`)
-        for (const line of all.slice(1)) console.log(`  ${line}`)
+        // The headline is where the workspace is: the network plugin's first line.
+        const network = lines.find((l) => l.plugin.kind === "network" && l.value.length > 0)
+        console.log(`\n${ws.name}: ${network?.value[0] ?? sandbox.id}  (${ws.repo ?? "empty"} → ${ws.workdir})`)
+        for (const l of lines) for (const line of l === network ? l.value.slice(1) : l.value) console.log(`  ${line}`)
+      })
+
+    // ------------------------------------------------------------ snapshots
+
+    /** Make `snapshot` the one the workspace wakes from. Returns the older ones, newest first. */
+    const keep = (ws: Workspace, snapshot: string) => {
+      const older = [ws.snapshotId, ...ws.snapshotHistory].filter((s): s is string => !!s && s !== snapshot)
+      store.update(ws.name, { snapshotId: snapshot, snapshotHistory: older })
+      return older
+    }
+    /** Delete the snapshots beyond the profile's `keepSnapshots`. */
+    const prune = (name: string, older: ReadonlyArray<string>) =>
+      Effect.gen(function* () {
+        const kept = Math.max(0, settings.keepSnapshots - 1)
+        for (const old of older.slice(kept)) {
+          yield* provider.deleteSnapshot(old).pipe(Effect.catch((e) => Effect.sync(() => say(`could not delete old snapshot ${old}: ${e.message}`))))
+        }
+        store.update(name, { snapshotHistory: older.slice(0, kept) })
+      })
+
+    /**
+     * A workspace recorded as awake whose sandbox no longer runs: it put itself to sleep, reached
+     * the provider's lifetime limit, or crashed. Where the provider snapshots a sandbox as it
+     * exits, that snapshot becomes the one to wake from; otherwise the previous one is all there
+     * is. Fails, changing nothing, while the exit snapshot is still being written.
+     */
+    const settle = (ws: Workspace, waitSeconds: number): Effect.Effect<Workspace, SbxError> =>
+      Effect.gen(function* () {
+        if (ws.status !== "awake") return ws
+        const id = ws.sandboxId
+        const left = id && selfSleep ? yield* provider.exitSnapshot(id, { waitSeconds }) : { none: "" }
+        // Another command (the idle sweep, say) may have dealt with it while this one waited.
+        const now = store.get(ws.name)
+        if (!now || now.sandboxId !== id || now.status !== "awake") {
+          if ("snapshot" in left && left.snapshot !== now?.snapshotId) yield* Effect.ignore(provider.deleteSnapshot(left.snapshot))
+          return now ?? ws
+        }
+        if ("snapshot" in left) {
+          const older = keep(now, left.snapshot)
+          store.update(ws.name, { status: "asleep", sandboxId: null, sleptAt: Date.now() / 1000 })
+          yield* prune(ws.name, older)
+          say(`${ws.name} went to sleep by itself (snapshot ${left.snapshot})`)
+        } else {
+          const why = left.none ? ` (${left.none})` : ""
+          say(`${ws.name}: its sandbox stopped without leaving a snapshot${why}; ${now.snapshotId ? "the last one is what it wakes from" : "there is none to wake from"}`)
+          store.update(ws.name, { status: now.snapshotId ? "asleep" : "crashed", sandboxId: null })
+        }
+        return store.get(ws.name)!
+      })
+
+    /**
+     * Sandboxes that were snapshotted and then stopped by the broker also left an exit snapshot,
+     * which nothing uses. Delete those; one that is still being written is tried again next time.
+     */
+    const discardLeftovers = (name: string) =>
+      Effect.gen(function* () {
+        const ids = ((notes(name).get().leftovers as string[] | undefined) ?? []).slice(-5)
+        if (!ids.length) return
+        const pending: string[] = []
+        for (const id of ids) yield* provider.discardExitSnapshot(id).pipe(Effect.catch(() => Effect.sync(() => void pending.push(id))))
+        notes(name).set({ leftovers: pending })
+      })
+
+    const needAwake = (ws: Workspace) =>
+      Effect.gen(function* () {
+        const sandbox = yield* running(ws)
+        if (!sandbox) {
+          // Recorded as awake, so it stopped by itself: note that while we are here.
+          yield* Effect.ignore(settle(ws, 20))
+          return yield* fail(`${ws.name} is asleep; \`sbx up ${ws.name}\` first`)
+        }
+        return sandbox
       })
 
     // ------------------------------------------------------------ commands
@@ -261,7 +343,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           if (options.pair) yield* introduce(ws, already, { pair: true, open: options.open ?? true })
           return yield* printInfo(ws, already)
         }
-        if (ws.status === "awake") say(`${name}'s sandbox stopped without a snapshot; restoring the last one`)
+        if (ws.status === "awake") {
+          ws = yield* settle(ws, 600).pipe(Effect.mapError((e) => fail(`${name}'s sandbox stopped and the snapshot it left isn't there yet (${e.message}); try again shortly`)))
+        }
 
         const t0 = Date.now()
         const firstBoot = ws.snapshotId === null
@@ -297,6 +381,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         )
         yield* recordBoot
         say(`${name} ready in ${Math.round((Date.now() - t0) / 1000)}s`)
+        // By now the sandbox this one replaced has finished stopping, and its exit snapshot exists.
+        yield* discardLeftovers(name)
         yield* introduce(store.get(name)!, sandbox, { pair: options.pair || firstBoot, open: options.open ?? true }, firstBoot)
         yield* printInfo(store.get(name)!, sandbox)
       })
@@ -317,8 +403,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const ws = yield* need(name)
         const sandbox = yield* running(ws)
         if (!sandbox) {
-          say(`${name} is not running`)
-          if (ws.status === "awake") store.update(name, { status: ws.snapshotId ? "asleep" : "crashed", sandboxId: null })
+          if (ws.status === "awake") yield* settle(ws, 120)
+          else say(`${name} is not running`)
           return
         }
         const t0 = Date.now()
@@ -332,19 +418,22 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           Effect.catch((e) => Effect.sync(() => say(`warning: couldn't confirm a clean stop (${e.message}); snapshotting anyway`))),
         )
         const t2 = Date.now()
-        const snapshot = yield* sandbox.snapshot
+        const taken = yield* sandbox.snapshot.pipe(Effect.result)
+        if (taken._tag === "Failure") {
+          // It may have put itself to sleep in the meantime, which is just as good.
+          if (yield* sandbox.alive.pipe(Effect.catch(() => Effect.succeed(true)))) return yield* taken.failure
+          yield* settle(ws, 120)
+          return
+        }
+        const snapshot = taken.success
         const t3 = Date.now()
         // Recorded as soon as it exists: if stopping or pruning fails below, the next wake still
         // restores this snapshot and not an older one.
-        const history = [ws.snapshotId, ...ws.snapshotHistory].filter((s): s is string => !!s)
-        store.update(name, { snapshotId: snapshot, snapshotHistory: history })
+        const older = keep(ws, snapshot)
         yield* sandbox.terminate
         store.update(name, { status: "asleep", sandboxId: null, sleptAt: Date.now() / 1000 })
-        const keep = Math.max(0, settings.keepSnapshots - 1)
-        for (const old of history.slice(keep)) {
-          yield* provider.deleteSnapshot(old).pipe(Effect.catch((e) => Effect.sync(() => say(`could not delete old snapshot ${old}: ${e.message}`))))
-        }
-        store.update(name, { snapshotHistory: history.slice(0, keep) })
+        if (selfSleep) notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), sandbox.id] })
+        yield* prune(name, older)
         const parts = { "before sleep": t1 - t0, stopping: t2 - t1, snapshot: t3 - t2 }
         const detail = Object.entries(parts).filter(([, ms]) => ms >= 3000).map(([k, ms]) => `${k} ${Math.round(ms / 1000)}s`).join(", ")
         say(`${name} asleep (snapshot ${snapshot}, ${Math.round((Date.now() - t0) / 1000)}s${detail ? `: ${detail}` : ""})`)
@@ -352,8 +441,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     const rm = (name: string, options: { keepSnapshot?: boolean; force?: boolean } = {}) =>
       Effect.gen(function* () {
-        const ws = yield* need(name)
+        let ws = yield* need(name)
         const sandbox = yield* running(ws)
+        // A sandbox that stopped by itself may have left a snapshot: know about it, to delete it too.
+        if (!sandbox) ws = yield* settle(ws, 60).pipe(Effect.catch((e) => Effect.sync(() => (say(`warning: ${e.message}`), ws))))
         if (!options.force) {
           const reasons = yield* each((p) => p.beforeRemove && lift(p.id, () => p.beforeRemove!(wctx(p, ws), sandbox ? handle(sandbox) : null)))
           const reason = reasons.map((r) => r.value).find((r) => r)
@@ -362,12 +453,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (sandbox) {
           yield* eachSoft("before removal", (p) => p.beforeSleep && lift(p.id, () => p.beforeSleep!(wctx(p, ws), handle(sandbox))))
           yield* sandbox.terminate
+          // The provider snapshots it on the way out all the same: wait briefly for that, to delete it.
+          if (selfSleep) {
+            yield* Effect.ignore(provider.discardExitSnapshot(sandbox.id).pipe(Effect.retry({ times: 6, schedule: Schedule.spaced("3 seconds") })))
+          }
         }
         if (!options.keepSnapshot) {
           for (const snapshot of [ws.snapshotId, ...ws.snapshotHistory]) {
             if (snapshot) yield* provider.deleteSnapshot(snapshot).pipe(Effect.catch((e) => Effect.sync(() => say(`could not delete snapshot ${snapshot}: ${e.message}`))))
           }
         }
+        yield* discardLeftovers(name)
         yield* eachSoft("cleaning up", (p) => p.removed && lift(p.id, () => p.removed!(wctx(p, ws))))
         store.delete(name)
         say(`removed ${name}`)
@@ -396,7 +492,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       Effect.gen(function* () {
         const sandbox = yield* needAwake(yield* need(name))
         const out = yield* sandbox.exec(
-          `tail -n ${lines} /var/log/sbx-boot.log; echo '--- t3'; tail -n ${lines} /var/log/t3.log 2>/dev/null; echo '--- tailscaled'; tail -n 20 /var/log/tailscaled.log 2>/dev/null`,
+          `tail -n ${lines} /var/log/sbx-boot.log; echo '--- t3'; tail -n ${lines} /var/log/t3.log 2>/dev/null; echo '--- tailscaled'; tail -n 20 /var/log/tailscaled.log 2>/dev/null; echo '--- sleep'; tail -n 20 /var/log/sbx-sleep.log 2>/dev/null`,
         )
         console.log(out.stdout)
       })
@@ -410,33 +506,69 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         return out.code
       })
 
-    /** Sleep the profile's workspaces that have been idle, or are close to the lifetime limit. */
+    /** What the plugins make of a running workspace (see `Activity`). One that fails has no say. */
+    const opinions = (ws: Workspace, sandbox: ProviderSandbox) =>
+      each((p) => p.activity && lift(p.id, () => p.activity!(wctx(p, ws), handle(sandbox))).pipe(Effect.catch(() => Effect.succeed<Activity>(null))))
+
+    /** The idle rule: leave a running workspace awake, or sleep it, and why. */
+    const judge = (ws: Workspace, said: ReadonlyArray<{ plugin: WorkspacePlugin; value: Activity }>): { readonly keep: string } | { readonly sleep: string } => {
+      if (!said.length) return { keep: "no plugin in this profile says when a workspace is idle" }
+      const verdicts = said.flatMap(({ plugin, value }) =>
+        value === "busy" || value === "idle" ? [{ plugin: plugin.id, verdict: value, note: "" }] : value && !(value instanceof Date) ? [{ plugin: plugin.id, ...value }] : [],
+      )
+      const busy = verdicts.find((v) => v.verdict === "busy")
+      if (busy) return { keep: busy.note || `in use (${busy.plugin})` }
+      const idle = verdicts.find((v) => v.verdict === "idle")
+      if (idle) return { sleep: idle.note || "idle" }
+      // A plugin that can't tell (null) adds nothing; with no date at all, go by when it woke.
+      // Keeping such a workspace instead would keep it forever, e.g. one whose services
+      // stopped but whose sandbox still runs.
+      const dates = said.map((o) => o.value).filter((v): v is Date => v instanceof Date)
+      const unused = Date.now() - Math.max((ws.wokeAt ?? 0) * 1000, ...dates.map((d) => d.getTime()))
+      return unused > settings.idleMinutes * 60_000
+        ? { sleep: `idle ${Math.floor(unused / 60_000)}m` }
+        : { keep: `last used ${duration(unused)} ago; sleeps after ${settings.idleMinutes}m without use` }
+    }
+
+    /**
+     * The idle sweep, for the profile's workspaces recorded as awake: take over the snapshot of a
+     * sandbox that stopped by itself, and sleep the ones that are idle or close to the provider's
+     * lifetime limit.
+     */
     const reap = Effect.gen(function* () {
-      const idleMs = settings.idleMinutes * 60_000
       const limitMs = settings.timeoutHours * 3_600_000 - 30 * 60_000
       for (const ws of store.all()) {
         if (ws.status !== "awake" || ws.profile !== profile.name) continue
         yield* Effect.gen(function* () {
           const sandbox = yield* running(ws)
           if (!sandbox) {
-            say(`${ws.name}: sandbox gone without a snapshot; marking ${ws.snapshotId ? "asleep" : "crashed"}`)
-            store.update(ws.name, { status: ws.snapshotId ? "asleep" : "crashed", sandboxId: null })
+            yield* settle(ws, 20).pipe(Effect.mapError((e) => fail(`its sandbox stopped; the snapshot it left isn't there yet (${e.message})`)))
             return
           }
           const woke = (ws.wokeAt ?? 0) * 1000
           if (woke && Date.now() - woke > limitMs) return yield* sleep(ws.name, "lifetime limit")
-          const opinions = yield* each((p) => p.activity && lift(p.id, () => p.activity!(wctx(p, ws), handle(sandbox))).pipe(Effect.catch(() => Effect.succeed(null))))
-          const values = opinions.map((o) => o.value)
-          if (values.includes("busy")) return
-          // A plugin that can't tell (null) adds nothing; with no date at all, go by when it woke.
-          // Keeping such a workspace instead would keep it forever, e.g. one whose services
-          // stopped but whose sandbox still runs.
-          const dates = values.filter((v): v is Date => v instanceof Date)
-          const last = Math.max(woke, ...dates.map((d) => d.getTime()))
-          if (Date.now() - last > idleMs) yield* sleep(ws.name, `idle ${Math.floor((Date.now() - last) / 60_000)}m`)
+          const verdict = judge(ws, yield* opinions(ws, sandbox))
+          if ("sleep" in verdict) yield* sleep(ws.name, verdict.sleep)
         }).pipe(Effect.catch((e) => Effect.sync(() => say(`${ws.name}: ${e.message}`))))
       }
     })
+
+    /** What is in use in a running workspace, and what the idle rule makes of it. */
+    const activity = (name: string) =>
+      Effect.gen(function* () {
+        const ws = yield* need(name)
+        const sandbox = yield* needAwake(ws)
+        const out = yield* sandbox.exec("/run/sbx/activity.sh", { timeoutSeconds: 180 })
+        const sources: Source[] = []
+        for (const line of out.code === 0 ? out.stdout.split("\n") : []) {
+          const [source, value] = line.trim().split(/\s+/)
+          if (source && value === "busy") sources.push({ name: source, use: "busy" })
+          else if (source && /^\d+$/.test(value ?? "")) sources.push({ name: source, use: new Date(Number(value) * 1000) })
+        }
+        const rank = (s: Source) => (s.use === "busy" ? Infinity : s.use.getTime())
+        sources.sort((x, y) => rank(y) - rank(x))
+        return { workspace: name, wokeAt: ws.wokeAt ? new Date(ws.wokeAt * 1000) : null, probed: out.code === 0, sources, verdict: judge(ws, yield* opinions(ws, sandbox)) }
+      })
 
     /** What `up` would create, without creating or minting anything. */
     const plan = (name: string, options: { repo?: string } = {}): Effect.Effect<Plan, SbxError> =>
@@ -476,17 +608,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (result._tag === "Success") findings.push(...result.success)
         else findings.push({ level: "fix", label: `${plugin.id}: check failed`, fix: result.failure.message })
       }
-      findings.push({
-        level: "info",
-        label: `sandbox: ${settings.cpu} CPU, ${settings.memoryMiB} MiB, idle sleep after ${settings.idleMinutes} min; plugins: ${plugins.map((p) => p.id).join(", ")}`,
-      })
+      if (!plugins.some((p) => p.activity)) {
+        findings.push({ level: "info", label: "idle sleep: off (no plugin says when a workspace is idle; add the sleep plugin). Workspaces sleep by `sbx sleep` or at the lifetime limit" })
+      }
+      findings.push({ level: "info", label: `sandbox: ${settings.cpu} CPU, ${settings.memoryMiB} MiB; plugins: ${plugins.map((p) => p.id).join(", ")}` })
       return findings
     })
 
     /** After the last lifecycle operation of a command. */
     const finish = eachSoft("finishing", (p) => p.finish && lift(p.id, () => p.finish!(pctx)))
 
-    return { profile, plugins, context: pctx, up, pair, sleep, rm, setup, logs, run, reap, plan, doctor, finish }
+    return { profile, plugins, context: pctx, up, pair, sleep, rm, setup, logs, run, reap, activity, plan, doctor, finish }
   })
 
 export type Engine = Effect.Success<ReturnType<typeof makeEngine>>

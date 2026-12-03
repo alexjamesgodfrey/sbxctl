@@ -1,9 +1,9 @@
 /**
  * Local Docker as the sandbox provider: a workspace is a container on this machine, a snapshot is
- * a committed image. It costs nothing and needs no cloud account, so it is the provider for
+ * a committed image, and a container that stopped by itself can still be committed. It costs nothing and needs no cloud account, so it is the provider for
  * trying sbxctl out and for its tests, and it shows what a provider has to implement.
  *
- * It has few capabilities: no egress header injection, no sidecars, no secrets. Plugins that keep
+ * It has few capabilities otherwise: no egress header injection, no sidecars, no secrets. Plugins that keep
  * credentials outside the sandbox (GitHub, AWS) therefore refuse to run on it, which is the point
  * of declaring capabilities.
  */
@@ -21,7 +21,7 @@ export interface DockerOptions {
   readonly platform?: string
 }
 
-const CAPABILITIES: ReadonlySet<Capability> = new Set(["snapshots"])
+const CAPABILITIES: ReadonlySet<Capability> = new Set(["snapshots", "snapshots.onExit"])
 
 export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => {
   const cli = options.command ?? "docker"
@@ -50,6 +50,14 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
       return tag
     })
 
+  const commit = (id: string) =>
+    Effect.gen(function* () {
+      const image = yield* docker("commit", ["commit", id])
+      // A tag keeps `docker image prune` from collecting it.
+      yield* docker("tag", ["tag", image, `sbxctl-snapshot:${image.replace("sha256:", "").slice(0, 16)}`])
+      return image
+    })
+
   const wrap = (id: string): ProviderSandbox => ({
     id,
     exec: (command, opts) =>
@@ -57,12 +65,7 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
         run(cli, ["exec", "-i", id, "bash", "-c", command], { input: opts?.stdin ?? "", timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000 }),
       ),
     alive: Effect.promise(async () => (await run(cli, ["inspect", "-f", "{{.State.Running}}", id])).stdout.trim() === "true"),
-    snapshot: Effect.gen(function* () {
-      const image = yield* docker("commit", ["commit", id])
-      // A tag keeps `docker image prune` from collecting it.
-      yield* docker("tag", ["tag", image, `sbxctl-snapshot:${image.replace("sha256:", "").slice(0, 16)}`])
-      return image
-    }),
+    snapshot: commit(id),
     terminate: docker("rm", ["rm", "-f", id]).pipe(Effect.asVoid),
     tunnelUrl: () => Effect.fail(new SbxError({ message: "the docker provider has no public tunnels" })),
   })
@@ -95,6 +98,18 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
 
     find: (id) => Effect.promise(async () => ((await run(cli, ["inspect", "-f", "{{.State.Running}}", id])).stdout.trim() === "true" ? wrap(id) : null)),
     deleteSnapshot: (id) => docker("rmi", ["rmi", "-f", id]).pipe(Effect.asVoid),
+    // A container whose main process ended is still there, stopped, with its filesystem.
+    exitSnapshot: (id) =>
+      Effect.gen(function* () {
+        const state = yield* Effect.promise(() => run(cli, ["inspect", "-f", "{{.State.Status}}", id]))
+        if (state.code !== 0) return { none: "the container is gone" }
+        if (state.stdout.trim() !== "exited") return yield* new SbxError({ message: `docker: container ${id.slice(0, 12)} is ${state.stdout.trim()}, not stopped yet` })
+        const snapshot = yield* commit(id)
+        yield* docker("rm", ["rm", id])
+        return { snapshot }
+      }),
+    // `terminate` removes the container, so a sandbox that was snapshotted and stopped leaves nothing.
+    discardExitSnapshot: () => Effect.void,
     hasSecret: () => Effect.succeed(false),
     putSecret: () => unsupported("secrets"),
     readSecret: () => unsupported("secrets"),

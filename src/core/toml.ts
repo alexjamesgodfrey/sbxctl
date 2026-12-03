@@ -6,7 +6,7 @@
  */
 import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
-import { aws, claude, codex, docker, egressHeader, github, models as modelProxy, nvim, rex, t3, tailscale, tailscaleSsh, tunnel } from "../plugins/index.ts"
+import { aws, claude, codex, docker, egressHeader, github, models as modelProxy, nvim, rex, sleep, t3, tailscale, tailscaleSsh, tunnel } from "../plugins/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { PROFILE_RE, resolveProfile, type ProfileInput, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
@@ -21,6 +21,7 @@ export const DEFAULTS: Record<string, Section> = {
     cpu: 4.0,
     memory: 8192,
     timeout_hours: 24,
+    // Minutes without use before a workspace sleeps. [sleep] idle_minutes, when set, wins.
     idle_minutes: 30,
     keep_snapshots: 2,
     region: "",
@@ -57,6 +58,11 @@ export const DEFAULTS: Record<string, Section> = {
     app_relaunch: true,
   },
   egress: { header: [] },
+  // When a workspace sleeps. ignore: sources that don't count as use, by the names `sbx activity`
+  // shows ("pane:dev", "tty:*"). load: awake while the 5-minute load average is at least this
+  // (0: off). keep_awake: [{ name, command }], awake while the command exits 0. self: the sandbox
+  // puts itself to sleep where the provider allows it; false leaves it to `sbx reap`.
+  sleep: { enabled: true, idle_minutes: 0, ignore: [], load: 0, keep_awake: [], self: true, check_seconds: 60 },
 }
 
 const isTable = (v: unknown): v is Section => typeof v === "object" && v !== null && !Array.isArray(v)
@@ -76,11 +82,21 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   const refuse = (message: string): never => {
     throw new SbxError({ message: `profile ${name}: ${message}` })
   }
+  /** A plugin that refuses its options says so as an error of the profile's section. */
+  const checked = <A>(section: string, make: () => A): A => {
+    try {
+      return make()
+    } catch (cause) {
+      return refuse(`${section} ${(cause as Error).message.replace(/^[a-z-]+: /, "")}`)
+    }
+  }
   if (!c.modal!.profile) refuse(`needs [profiles.${name}.modal] profile = "<a profile in ~/.modal.toml>"`)
   const tailnet = c.network!.mode === "tailscale"
   if (tailnet && !c.tailscale!.tailnet) refuse('needs a tailnet: [defaults.tailscale] tailnet = "<name>.ts.net"')
   const sandbox = c.sandbox!
   if (sandbox.docker && !["", "vm"].includes(sandbox.runtime)) refuse(`[sandbox] docker = true needs runtime = "vm", not "${sandbox.runtime}"`)
+  const rest = c.sleep!
+  if (!Array.isArray(rest.ignore) || !Array.isArray(rest.keep_awake)) refuse("[sleep] ignore and keep_awake are lists")
   const xt = c.extra_tailnet!
   const models = c.models!
   if (!["proxy", "api-key", "gateway"].includes(models.codex_auth)) refuse(`[models] codex_auth is "proxy" or "api-key", not "${models.codex_auth}"`)
@@ -125,11 +141,12 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       // T3 before Rex: clients are introduced in this order, and T3's pairing is the one to see first.
       t3({ version: sandbox.t3_version, autoPair: c.t3!.auto_pair, autoConfirm: c.t3!.auto_confirm, welcomeThreads: c.welcome!.threads }),
       tailnet && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch }),
+      rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, self: rest.self, checkSeconds: rest.check_seconds })),
     ],
     cpu: sandbox.cpu,
     memoryMiB: sandbox.memory,
     timeoutHours: sandbox.timeout_hours,
-    idleMinutes: sandbox.idle_minutes,
+    idleMinutes: rest.idle_minutes || sandbox.idle_minutes,
     keepSnapshots: sandbox.keep_snapshots,
     ...(sandbox.region ? { region: sandbox.region } : {}),
     ...(sandbox.runtime ? { runtime: sandbox.runtime } : {}),

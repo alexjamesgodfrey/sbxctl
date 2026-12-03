@@ -155,6 +155,8 @@ export const scripted = (command: string[]): { lines: string[]; code: number } =
         code: 0,
         lines: ["===== sbx setup 2026-12-02T18:00:04Z", "----- profile", "----- profile: exit 0", "===== exit 0", `sbx: setup on ${name} succeeded; full log: /var/log/sbx-setup.log`],
       }
+    case "activity":
+      return { code: 0, lines: [`${name}, awake 42m`, "  t3        in use", "  pane:dev  3m ago", "  claude    12m ago", "stays awake: in use (t3)"] }
     case "doctor":
       return {
         code: 1,
@@ -163,7 +165,8 @@ export const scripted = (command: string[]): { lines: string[]; code: number } =
           "  ok   Modal acme/dev: credentials work",
           "  FIX  github: secret sbx-github is missing",
           `         → sbx secret github -p ${profile}`,
-          "  --   sandbox: 4 CPU, 8192 MiB, idle sleep after 30 min",
+          "  --   sleep: after 30m without use; sandboxes put themselves to sleep",
+          "  --   sandbox: 4 CPU, 8192 MiB; plugins: workspace, tailscale, github, sleep",
           "",
           "not ready: fix the items above",
         ],

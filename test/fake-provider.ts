@@ -13,7 +13,12 @@ import { Effect, Layer } from "effect"
 import type { Capability, ExecResult } from "../src/core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type ProviderDefinition, type ProviderSandbox, type SandboxProviderShape } from "../src/core/provider.ts"
 
+/**
+ * Everything a provider can do, except snapshot a sandbox as it exits: that changes how the
+ * engine sleeps and wakes, so the tests of it ask for WITH_EXIT_SNAPSHOTS by name.
+ */
 export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels"]
+export const WITH_EXIT_SNAPSHOTS: ReadonlyArray<Capability> = [...ALL_CAPABILITIES, "snapshots.onExit"]
 
 export interface ExecCall {
   /** The sandbox's id. */
@@ -63,7 +68,7 @@ export interface FakeProviderOptions {
   readonly name?: string
   readonly description?: string
   readonly app?: string
-  /** Default: every capability. */
+  /** Default: ALL_CAPABILITIES. */
   readonly capabilities?: Iterable<Capability>
   readonly exec?: ExecScript
   readonly secrets?: Readonly<Record<string, Readonly<Record<string, string>>>>
@@ -84,10 +89,13 @@ export interface FakeProvider {
   /** Snapshots that exist now. */
   readonly snapshots: Set<string>
   readonly deletedSnapshots: string[]
+  /** With `snapshots.onExit`: the snapshot each stopped sandbox left, by sandbox id. */
+  readonly exitSnapshots: Map<string, string>
   readonly secrets: Map<string, Readonly<Record<string, string>>>
   /**
    * One line per thing the provider did, in order: "create ws-a", "exec sb-1: <command>",
-   * "snapshot sb-1 -> im-1", "terminate sb-1", "delete im-1". Tests may push their own lines
+   * "snapshot sb-1 -> im-1", "terminate sb-1", "delete im-1", "exit sb-1 -> im-2" (the snapshot
+   * a stopped sandbox left), "discard exit sb-1". Tests may push their own lines
    * (from plugin hooks) to see what happened around them.
    */
   readonly timeline: string[]
@@ -98,11 +106,14 @@ export interface FakeProvider {
   /** When set, the credentials check fails with this message. */
   checkError: string | null
   /** While an operation has a message here, it fails with it (and does nothing). */
-  readonly failing: { snapshot?: string; terminate?: string; deleteSnapshot?: string }
+  readonly failing: { snapshot?: string; terminate?: string; deleteSnapshot?: string; exitSnapshot?: string }
   readonly running: () => FakeSandbox[]
   readonly sandbox: (id: string | null | undefined) => FakeSandbox | undefined
-  /** The sandbox stops by itself, as on a crash or at the provider's lifetime limit. */
+  /** The sandbox crashes: it stops and leaves nothing behind. */
   readonly kill: (id: string) => void
+  /** The sandbox's main process ends, as when it puts itself to sleep or reaches the provider's
+   * lifetime limit. With `snapshots.onExit` it leaves a snapshot. */
+  readonly exit: (id: string) => void
 }
 
 export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider => {
@@ -118,6 +129,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     execs: [],
     snapshots: new Set(),
     deletedSnapshots: [],
+    exitSnapshots: new Map(),
     secrets: new Map(Object.entries(options.secrets ?? {})),
     timeline: [],
     exec: options.exec ?? defaultExec,
@@ -131,6 +143,22 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
       if (!sandbox) throw new Error(`no fake sandbox ${id}`)
       sandbox.running = false
     },
+    exit: (id) => {
+      const sandbox = fake.sandbox(id)
+      if (!sandbox) throw new Error(`no fake sandbox ${id}`)
+      stop(sandbox)
+    },
+  }
+
+  /** A sandbox stops, by itself or terminated: where the provider does that, it leaves a snapshot. */
+  const stop = (sandbox: FakeSandbox) => {
+    if (!sandbox.running) return
+    sandbox.running = false
+    if (!fake.capabilities.has("snapshots.onExit")) return
+    const id = `im-${++snapshotCount}`
+    fake.snapshots.add(id)
+    fake.exitSnapshots.set(sandbox.id, id)
+    fake.timeline.push(`exit ${sandbox.id} -> ${id}`)
   }
 
   const stopped = (sandbox: FakeSandbox, what: string) => new SbxError({ message: `${name} ${what}: sandbox ${sandbox.id} is not running` })
@@ -176,8 +204,8 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     }),
     terminate: Effect.suspend(() => {
       if (fake.failing.terminate !== undefined) return Effect.fail(new SbxError({ message: `${name} terminate: ${fake.failing.terminate}` }))
-      sandbox.running = false
       fake.timeline.push(`terminate ${sandbox.id}`)
+      stop(sandbox)
       return Effect.void
     }),
     tunnelUrl: (port) =>
@@ -225,6 +253,23 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
         if (!fake.snapshots.delete(id)) return Effect.fail(new SbxError({ message: `${name} delete snapshot: no snapshot ${id}` }))
         fake.deletedSnapshots.push(id)
         fake.timeline.push(`delete ${id}`)
+        return Effect.void
+      }),
+    // While `failing.exitSnapshot` is set, the snapshot is "still being written".
+    exitSnapshot: (id) =>
+      Effect.suspend(() => {
+        if (fake.failing.exitSnapshot !== undefined) return Effect.fail(new SbxError({ message: `${name} exit snapshot: ${fake.failing.exitSnapshot}` }))
+        const snapshot = fake.exitSnapshots.get(id)
+        return Effect.succeed(snapshot && fake.snapshots.has(snapshot) ? { snapshot } : { none: "it left none" })
+      }),
+    discardExitSnapshot: (id) =>
+      Effect.suspend(() => {
+        if (fake.failing.exitSnapshot !== undefined) return Effect.fail(new SbxError({ message: `${name} exit snapshot: ${fake.failing.exitSnapshot}` }))
+        const snapshot = fake.exitSnapshots.get(id)
+        if (snapshot && fake.snapshots.delete(snapshot)) {
+          fake.deletedSnapshots.push(snapshot)
+          fake.timeline.push(`discard exit ${id}`)
+        }
         return Effect.void
       }),
     hasSecret: (secret) => Effect.sync(() => fake.secrets.has(secret)),

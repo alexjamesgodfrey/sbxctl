@@ -159,7 +159,7 @@ describe("the filter", () => {
 
 describe("actions on a workspace", () => {
   test("offer only what its status allows", () => {
-    expect(ids("api")).toEqual(["sleep", "pair", "setup", "logs", "plan", "remove"])
+    expect(ids("api")).toEqual(["sleep", "pair", "setup", "logs", "activity", "plan", "remove"])
     expect(ids("web")).toEqual(["wake", "plan", "remove"])
     expect(ids("notes")).toEqual(["wake", "plan", "remove"])
     expect(ids("render")).toEqual(["wake", "plan", "remove"])

@@ -1,7 +1,7 @@
 /**
  * T3 Code: the server inside the sandbox (pinned to the desktop app's version), pairing with the
- * desktop app, first-boot threads, thread transcripts kept on the broker host, and the activity
- * signal the idle reaper uses.
+ * desktop app, first-boot threads, thread transcripts kept on the broker host, and a probe for
+ * whether its threads are in use.
  */
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { expandHome, run, sleep, sq, STATE_DIR } from "../../core/host.ts"
 import type { SandboxHandle, WorkspaceContext, WorkspacePlugin } from "../../core/plugin.ts"
+import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import postWelcome from "./guest/post-welcome.sh" with { type: "text" }
 import stop from "./guest/stop.sh" with { type: "text" }
@@ -63,10 +64,7 @@ const confirmPairing = async (origin: string, timeoutSeconds = 45): Promise<stri
 interface Thread {
   threadId?: string
   title?: string
-  status?: string
-  updatedAt?: string
   archivedAt?: string | null
-  pendingBackgroundTasks?: unknown
 }
 
 const threads = async (ctx: WorkspaceContext, sandbox: SandboxHandle): Promise<Thread[] | null> => {
@@ -157,6 +155,7 @@ export const t3 = (options: T3Options = {}): WorkspacePlugin => {
         { kind: "boot", order: 80, name: "t3", script: boot },
         { kind: "stop", order: 10, name: "t3", script: stop },
         { kind: "post", order: 25, name: "t3-welcome", script: postWelcome },
+        { kind: "activity", name: "t3", script: activity },
       ],
     }),
     ready: async (ctx, sandbox, { pair: wanted, open }) => {
@@ -164,16 +163,6 @@ export const t3 = (options: T3Options = {}): WorkspacePlugin => {
       const network = ctx.registry.network
       if (network?.kind === "tailscale") await warmTls(ctx, await network.url(ctx.workspace.name, sandbox))
       await pair(ctx, sandbox, open)
-    },
-    activity: async (ctx, sandbox) => {
-      const list = await threads(ctx, sandbox)
-      if (!list) return null
-      // T3 lists pending background tasks as an array, empty when there are none.
-      const pending = (t: Thread) => (Array.isArray(t.pendingBackgroundTasks) ? t.pendingBackgroundTasks.length > 0 : Boolean(t.pendingBackgroundTasks))
-      if (list.some((t) => t.status === "running" || pending(t))) return "busy"
-      const stamps = list.filter((t) => t.updatedAt).map((t) => new Date(t.updatedAt!).getTime())
-      // No threads yet: nothing has happened since it woke, which the engine already counts from.
-      return stamps.length ? new Date(Math.max(...stamps)) : new Date(0)
     },
     // Transcripts are copied to the broker host, so they survive `sbx rm`.
     beforeSleep: async (ctx, sandbox) => {
