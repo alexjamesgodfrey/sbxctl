@@ -1,7 +1,7 @@
 # Rex server: a Rex host at https://<tailnet name>:$SBX_REX_PORT. Tailscale Serve passes the
 # caller's identity to the tailnet-serve socket; only identified tailnet users get in, and the
 # tailnet policy decides who can reach this device at all.
-# A workspace whose snapshot predates the plugin gets the server now.
+# A sandbox whose snapshot predates the plugin gets the server now.
 if ! command -v rex >/dev/null; then
   state "installing rex"
   curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh -s -- --tarball --channel "${SBX_REX_CHANNEL:-preview}" >/var/log/rex-install.log 2>&1 \
@@ -19,7 +19,7 @@ if command -v rex >/dev/null; then
    done) &
   for _ in $(seq 1 100); do [ -S /run/rex/serve.sock ] && break; sleep 0.1; done
   for _ in $(seq 1 50); do [ -S /run/rex/server.sock ] && break; sleep 0.1; done
-  # Sessions made before they were named after the workspace were all called "dev".
+  # Sessions made before they were named after the sandbox were all called "dev".
   rex session rename dev "$SBX_NAME" >/dev/null 2>&1 || true
   # Agent panes from the first-boot layout whose agent is no longer enabled.
   for label in $(cat /var/lib/sbx/rex-agent-panes 2>/dev/null || echo "claude codex"); do

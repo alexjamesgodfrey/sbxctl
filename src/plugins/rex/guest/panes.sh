@@ -3,7 +3,7 @@
 # /run/sbx/panes.json.
 #
 #   panes.sh         every boot, after the setup scripts and the first-boot welcome: each pane is
-#                    a shell in the workspace's Rex session with its command typed in, so you can
+#                    a shell in the sandbox's Rex session with its command typed in, so you can
 #                    stop it and run it again by hand. Rex restores panes as plain shells after a
 #                    wake, which is why this runs on every boot. A busy pane is left alone.
 #   panes.sh stop    before sleep: Ctrl-C whatever the panes are running and wait for it to exit.

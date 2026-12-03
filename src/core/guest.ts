@@ -56,7 +56,7 @@ export const assemble = (coreEnv: Readonly<Record<string, string>>, contribution
 
 /**
  * A shell script that writes `files` in one round trip. With `boot`, /run/sbx is cleared first
- * and the flag the sandbox's main process waits for is created last.
+ * and the flag the instance's main process waits for is created last.
  */
 export const uploadScript = (files: ReadonlyMap<string, { content: string; mode: string }>, boot?: { flag: string }) => {
   const lines = ["set -e", "umask 077"]
@@ -74,7 +74,7 @@ export const uploadScript = (files: ReadonlyMap<string, { content: string; mode:
   return lines.join("\n") + "\n"
 }
 
-/** The sandbox's main command: wait for the broker to upload the bundle, then run it.
+/** The instance's main command: wait for the broker to upload the bundle, then run it.
  * The per-boot flag keeps a leftover from an earlier boot from starting things early. */
 export const waitThenBoot = (bootId: string) => [
   "bash", "-c",

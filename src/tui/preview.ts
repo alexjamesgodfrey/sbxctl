@@ -1,13 +1,13 @@
 /**
  * The TUI's screens as text, from fixtures: `bun src/tui/preview.ts [SCENARIO...] [--width N]
  * [--height N]`. Each scenario is a list of keys pressed on a made-up setup; the tests drive the
- * app the same way. No real workspace is read or touched.
+ * app the same way. No real sandbox is read or touched.
  */
 import { parseArgs } from "node:util"
 import { createTestRenderer } from "@opentui/core/testing"
-import type { Workspace } from "../core/state.ts"
+import type { Sandbox } from "../core/state.ts"
 import { createTui, type TuiApp, type TuiDeps } from "./app.ts"
-import { liveDetails, NOW, profiles, scripted, workspaces } from "./fixtures.ts"
+import { liveDetails, NOW, profiles, sandboxes, scripted } from "./fixtures.ts"
 import type { LiveDetails, Profiles, Theme } from "./state.ts"
 
 /**
@@ -25,26 +25,26 @@ export interface Scenario {
   loading?: boolean
   /** An action prints what it has and never ends. */
   hang?: boolean
-  /** What reading a workspace gives; an Error is a read that fails. */
+  /** What reading a sandbox gives; an Error is a read that fails. */
   live?: LiveDetails | Error
   theme?: Theme
   /** Frames of animation to let pass before the picture is taken. */
   frames?: number
 }
 
-/** Keys from the home screen to each workspace: the cursor starts on api, and the list reads api, render, web (work), then blog, notes (personal). */
+/** Keys from the home screen to each sandbox: the cursor starts on api, and the list reads api, render, web (work), then blog, notes (personal). */
 export const ON = { api: [], render: ["down"], web: ["down", "down"], blog: ["down", "down", "down"], notes: ["down", "down", "down", "down"] } satisfies Record<string, Step[]>
 
 export const SCENARIOS: Scenario[] = [
   { name: "loading", about: "Opening, before the first read is back", keys: [], loading: true, frames: 12 },
-  { name: "workspaces", about: "Home: every workspace by profile, and the one under the cursor", keys: [] },
-  { name: "asleep", about: "The cursor on a sleeping workspace: other details, other actions", keys: ON.web },
+  { name: "sandboxes", about: "Home: every sandbox by profile, and the one under the cursor", keys: [] },
+  { name: "asleep", about: "The cursor on a sleeping sandbox: other details, other actions", keys: ON.web },
   { name: "filter", about: "Typing a filter narrows the list", keys: ["/", { type: "blg" }] },
-  { name: "workspace", about: "A workspace opened: its details and its actions under the cursor", keys: ["return"] },
+  { name: "sandbox", about: "A sandbox opened: its details and its actions under the cursor", keys: ["return"] },
   { name: "live", about: "Live details, read on request", keys: ["i", { wait: "work" }] },
   { name: "confirm-wake", about: "Waking shows its command and waits for y", keys: [...ON.web, "w"] },
-  { name: "confirm-remove", about: "Removing wants the workspace's name typed", keys: [...ON.blog, "x", { type: "blo" }] },
-  { name: "new-name", about: "A new workspace: first its name", keys: ["n", { type: "billing" }] },
+  { name: "confirm-remove", about: "Removing wants the sandbox's name typed", keys: [...ON.blog, "x", { type: "blo" }] },
+  { name: "new-name", about: "A new sandbox: first its name", keys: ["n", { type: "billing" }] },
   { name: "new-profile", about: "Then its profile, the default one chosen", keys: ["n", { type: "billing" }, "return"] },
   { name: "new-repo", about: "Then the repo, starting from the profile's own", keys: ["n", { type: "billing" }, "return", "return"] },
   {
@@ -69,26 +69,26 @@ export const SCENARIOS: Scenario[] = [
 ]
 
 export interface World {
-  workspaces: Workspace[]
+  sandboxes: Sandbox[]
   profiles: Profiles
   now: number
 }
 
-export const fixtureWorld = (): World => ({ workspaces: workspaces(), profiles: profiles(), now: NOW })
+export const fixtureWorld = (): World => ({ sandboxes: sandboxes(), profiles: profiles(), now: NOW })
 
 /** What a command would have done to the local state, so that reading it again shows it. */
 const apply = (world: World, [verb, ...rest]: string[]) => {
   const name = rest.find((arg) => !arg.startsWith("-"))
-  const at = world.workspaces.findIndex((ws) => ws.name === name)
-  const ws = world.workspaces[at]
+  const at = world.sandboxes.findIndex((sandbox) => sandbox.name === name)
+  const sandbox = world.sandboxes[at]
   const seconds = world.now / 1000
-  if (verb === "up" && ws) world.workspaces[at] = { ...ws, status: "awake", sandboxId: "sb-01FIXTURE0SANDBOX000000002", wokeAt: seconds }
-  if (verb === "up" && !ws && name) {
-    world.workspaces.push({ ...workspaces()[0]!, name, profile: rest[rest.indexOf("-p") + 1] ?? "work", wokeAt: seconds, createdAt: seconds })
-    world.workspaces.sort((a, b) => a.name.localeCompare(b.name))
+  if (verb === "up" && sandbox) world.sandboxes[at] = { ...sandbox, status: "awake", instanceId: "sb-01FIXTURE0SANDBOX000000002", wokeAt: seconds }
+  if (verb === "up" && !sandbox && name) {
+    world.sandboxes.push({ ...sandboxes()[0]!, name, profile: rest[rest.indexOf("-p") + 1] ?? "work", wokeAt: seconds, createdAt: seconds })
+    world.sandboxes.sort((a, b) => a.name.localeCompare(b.name))
   }
-  if (verb === "sleep" && ws) world.workspaces[at] = { ...ws, status: "asleep", sandboxId: null, sleptAt: seconds }
-  if (verb === "rm" && ws && rest.includes("--force")) world.workspaces.splice(at, 1)
+  if (verb === "sleep" && sandbox) world.sandboxes[at] = { ...sandbox, status: "asleep", instanceId: null, sleptAt: seconds }
+  if (verb === "rm" && sandbox && rest.includes("--force")) world.sandboxes.splice(at, 1)
 }
 
 const KEY_SEQUENCES: Record<string, string> = { return: "\r", escape: "\x1b", tab: "\t", space: " " }
@@ -104,7 +104,7 @@ export const renderScenario = async (scenario: Scenario, width: number, height: 
     app = createTui(
       setup.renderer,
       {
-        loadWorkspaces: () => (scenario.loading ? new Promise(() => {}) : Promise.resolve(structuredClone(world.workspaces))),
+        loadSandboxes: () => (scenario.loading ? new Promise(() => {}) : Promise.resolve(structuredClone(world.sandboxes))),
         loadProfiles: () => Promise.resolve(structuredClone(world.profiles)),
         run: async (command, onLine) => {
           ran.push(command)

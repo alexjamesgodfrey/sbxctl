@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# First boot only: the workspace's Rex session, so a new workspace opens ready to use.
+# First boot only: the sandbox's Rex session, so a new sandbox opens ready to use.
 #
 #   ┌ agent 1 ┬              ┐   Left: the enabled agents, stacked, each started with the
 #   ├ agent 2 ┤   editor     │   welcome prompt. Right: the editor in the repo, full height.

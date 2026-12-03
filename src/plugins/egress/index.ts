@@ -3,7 +3,7 @@
  * This is the mechanism the GitHub and OpenAI integrations use, for anything else that takes a
  * token in a header. `$NAME` in a header value is a key of the secret.
  */
-import type { WorkspacePlugin } from "../../core/plugin.ts"
+import type { SandboxPlugin } from "../../core/plugin.ts"
 
 export interface EgressHeaderOptions {
   readonly domain: string
@@ -11,7 +11,7 @@ export interface EgressHeaderOptions {
   readonly secret?: string
 }
 
-export const egressHeader = (options: EgressHeaderOptions): WorkspacePlugin => ({
+export const egressHeader = (options: EgressHeaderOptions): SandboxPlugin => ({
   id: `egress-${options.domain}`,
   kind: "credential",
   requires: ["egress.headerInjection"],

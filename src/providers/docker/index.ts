@@ -1,9 +1,9 @@
 /**
- * Local Docker as the sandbox provider: a workspace is a container on this machine, a snapshot is
+ * Local Docker as the sandbox provider: an instance is a container on this machine, a snapshot is
  * a committed image, and a container that stopped by itself can still be committed. It costs nothing and needs no cloud account, so it is the provider for
  * trying sbxctl out and for its tests, and it shows what a provider has to implement.
  *
- * Everyone using the same Docker daemon shares its workspaces: the registry is kept there too, as
+ * Everyone using the same Docker daemon shares its sandboxes: the registry is kept there too, as
  * labels on empty volumes. It has few capabilities otherwise: no egress header injection, no sidecars, no secrets. Plugins that keep
  * credentials outside the sandbox (GitHub, AWS) therefore refuse to run on it, which is the point
  * of declaring capabilities.
@@ -13,7 +13,7 @@ import { Effect, Layer } from "effect"
 import { run } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, ImageSpec } from "../../core/plugin.ts"
-import { NameInUse, SandboxProvider, SbxError, type ProviderDefinition, type ProviderSandbox, type SandboxProviderShape } from "../../core/provider.ts"
+import { NameInUse, SandboxProvider, SbxError, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../../core/provider.ts"
 
 export interface DockerOptions {
   /** The docker CLI to use. */
@@ -59,7 +59,7 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
       return image
     })
 
-  const wrap = (id: string): ProviderSandbox => ({
+  const wrap = (id: string): ProviderInstance => ({
     id,
     exec: (command, opts) =>
       Effect.promise(() =>
@@ -125,7 +125,7 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
         if (taken.code === 0 && taken.stdout.trim() === "true") return yield* new NameInUse({ name: request.name })
         if (taken.code === 0) yield* docker("rm", ["rm", "-f", request.name]) // a stopped leftover
         const id = yield* docker("run", [
-          "run", "-d", ...platform, "--name", request.name, "--hostname", request.name.replace(/^ws-/, ""), "--label", "sbxctl=1",
+          "run", "-d", ...platform, "--name", request.name, "--hostname", request.name.replace(/^sbx-/, ""), "--label", "sbxctl=1",
           "--cpus", String(request.cpu), "--memory", `${request.memoryMiB}m`,
           ...Object.entries(spec.env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
           image, ...request.command,
@@ -145,7 +145,7 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
         yield* docker("rm", ["rm", id])
         return { snapshot }
       }),
-    // `terminate` removes the container, so a sandbox that was snapshotted and stopped leaves nothing.
+    // `terminate` removes the container, so an instance that was snapshotted and stopped leaves nothing.
     discardExitSnapshot: () => Effect.void,
     kv,
     hasSecret: () => Effect.succeed(false),

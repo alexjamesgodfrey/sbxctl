@@ -1,5 +1,5 @@
 /**
- * What runs in an awake workspace, read with one command in its sandbox: the boot's state, the
+ * What runs in an awake sandbox, read with one command run inside it: the boot's state, the
  * last setup run, T3's threads and the Docker containers.
  *
  * The script prints one line of JSON. Each part is the raw output of one command, base64-encoded
@@ -50,7 +50,7 @@ const containers = (text: string): Container[] =>
 
 export const parseInspect = (stdout: string): LiveDetails => {
   const printed = stdout.split("\n").findLast((text) => text.startsWith("{"))
-  if (!printed) throw new Error("the workspace did not answer the read")
+  if (!printed) throw new Error("the sandbox did not answer the read")
   const raw = JSON.parse(printed) as { state: string; setup: string; threads: string; docker: boolean; containers: string }
   const decoded = (part: string) => Buffer.from(part, "base64").toString("utf8").trim()
   const setup = /^(\d+) (\S+)/.exec(decoded(raw.setup))

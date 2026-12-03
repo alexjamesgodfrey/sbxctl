@@ -1,5 +1,5 @@
 /**
- * An example plugin, as a third party would write one: your dotfiles in every workspace.
+ * An example plugin, as a third party would write one: your dotfiles in every sandbox.
  *
  *   // sbxctl.config.ts
  *   import { dotfiles } from "./plugins/dotfiles/index.ts"   // or from an npm package
@@ -9,7 +9,7 @@
  * a boot step, and an `off` step that cleans up on the first boot after you remove the plugin
  * from the profile. See src/core/plugin.ts for every hook.
  */
-import type { WorkspacePlugin } from "sbxctl"
+import type { SandboxPlugin } from "sbxctl"
 
 export interface DotfilesOptions {
   /** "owner/name" on GitHub, or a git URL. */
@@ -29,7 +29,7 @@ if [ -n "$SBX_DOTFILES_INSTALL" ] && [ -f "/root/.dotfiles/$SBX_DOTFILES_INSTALL
 fi
 `
 
-export const dotfiles = (options: DotfilesOptions): WorkspacePlugin => ({
+export const dotfiles = (options: DotfilesOptions): SandboxPlugin => ({
   id: "dotfiles",
   kind: "feature",
   guest: () => ({

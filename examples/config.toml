@@ -20,13 +20,11 @@ tailnet_forwards = ["model-host.example.ts.net:8318"]
 profile = "acme"                                # a profile in ~/.modal.toml
 environment = "dev"
 
-[profiles.work.workspace]
-repo = "acme/app"                               # default for `sbx up NAME -p work`
-
 [profiles.work.sandbox]
-docker = true                                   # Docker in every workspace; also selects runtime = "vm"
+repo = "acme/app"                               # default for `sbx up NAME -p work`
+docker = true                                   # Docker in every sandbox; also selects runtime = "vm"
 
-# Optional: when a workspace sleeps. By default after 30 minutes without use, by itself;
+# Optional: when a sandbox sleeps. By default after 30 minutes without use, by itself;
 # `sbx activity NAME` shows what counts as use.
 # [profiles.work.sleep]
 # idle_minutes = 45

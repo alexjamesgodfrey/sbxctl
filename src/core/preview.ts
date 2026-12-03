@@ -1,16 +1,16 @@
 /**
- * Previews: a workspace per branch, to look at the running app (`sbx preview`). This file is the
+ * Previews: a sandbox per branch, to look at the running app (`sbx preview`). This file is the
  * part outside the engine: which branch and pull request a preview is for, what it is called,
  * and the comment on the pull request that says where it is.
  */
 import { createHash } from "node:crypto"
 import { run } from "./host.ts"
 
-/** `pr-123` for a pull request; otherwise `br-<branch>`, shortened to fit a workspace name. */
+/** `pr-123` for a pull request; otherwise `br-<branch>`, shortened to fit a sandbox name. */
 export const previewName = (branch: string, pr?: number): string => {
   if (pr) return `pr-${pr}`
   const slug = branch.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "branch"
-  // Workspace names are at most 31 characters. A cut-off name gets a few characters of the
+  // Sandbox names are at most 31 characters. A cut-off name gets a few characters of the
   // branch's hash, so that two long branches with the same beginning stay apart.
   return slug.length <= 28 ? `br-${slug}` : `br-${slug.slice(0, 23).replace(/-+$/, "")}-${createHash("sha1").update(branch).digest("hex").slice(0, 4)}`
 }
@@ -58,7 +58,7 @@ const MARKER = "<!-- sbxctl-preview -->"
 export const commentBody = (preview: { name: string; branch: string; head: string; urls: ReadonlyArray<{ name: string; url: string }>; idleMinutes: number; wakeUrl?: string }) =>
   [
     MARKER,
-    `**Preview** of \`${preview.branch}\` at ${preview.head.slice(0, 7)}, in the workspace \`${preview.name}\`:`,
+    `**Preview** of \`${preview.branch}\` at ${preview.head.slice(0, 7)}, in the sandbox \`${preview.name}\`:`,
     "",
     // Through the doorman a link works whether the preview is awake or not.
     ...(preview.wakeUrl ? [`- **open it**: ${preview.wakeUrl}/${preview.name} (wakes it if it is asleep)`] : []),

@@ -1,4 +1,4 @@
-# The workspace's repos: cloned on the first boot (after that they live in the snapshot), with the
+# The sandbox's repos: cloned on the first boot (after that they live in the snapshot), with the
 # broker host's commit author.
 git config --global user.name >/dev/null || git config --global user.name "${SBX_GIT_NAME:-sbx}"
 git config --global user.email >/dev/null || git config --global user.email "${SBX_GIT_EMAIL:-sbx@localhost}"

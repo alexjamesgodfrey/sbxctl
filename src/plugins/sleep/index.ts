@@ -1,24 +1,24 @@
 /**
- * When a workspace sleeps. Plugins report what is in use (their activity probes: the agents'
+ * When a sandbox sleeps. Plugins report what is in use (their activity probes: the agents'
  * sessions, T3's threads, terminals); this plugin holds the rule that turns that into "sleep
  * now", and carries it out twice over:
  *
  * - inside the sandbox, a watchdog applies the rule every minute and puts the sandbox to sleep
- *   itself, so that no other machine has to be on. That needs a provider that snapshots a
- *   sandbox as it exits (capability `snapshots.onExit`).
+ *   itself, so that no other machine has to be on. That needs a provider that snapshots an
+ *   instance as it exits (capability `snapshots.onExit`).
  * - on the broker host, `sbx reap` asks the sandbox the same question. It acts when the sandbox
  *   can't sleep by itself, and as a fallback when the watchdog didn't.
  *
- * `sbx activity NAME` shows what a workspace counts as use at the moment.
+ * `sbx activity NAME` shows what a sandbox counts as use at the moment.
  */
 import { duration } from "../../core/host.ts"
-import type { Activity, Finding, GuestStep, ProfileContext, WorkspacePlugin } from "../../core/plugin.ts"
+import type { Activity, Finding, GuestStep, ProfileContext, SandboxPlugin } from "../../core/plugin.ts"
 import post from "./guest/post.sh" with { type: "text" }
 import verdict from "./guest/verdict.sh" with { type: "text" }
 import watchdog from "./guest/watchdog.sh" with { type: "text" }
 
 export interface SleepOptions {
-  /** Minutes without use before a workspace sleeps. Default: the profile's `idleMinutes`. */
+  /** Minutes without use before a sandbox sleeps. Default: the profile's `idleMinutes`. */
   readonly idleMinutes?: number
   /**
    * Sources that don't count as use, by the names `sbx activity NAME` shows: "pane:dev" for a dev
@@ -30,11 +30,11 @@ export interface SleepOptions {
    * nothing else notices. 0, the default, doesn't look at load. (gVisor reports no load.)
    */
   readonly load?: number
-  /** Conditions of your own: the workspace stays awake while `command` exits 0. */
+  /** Conditions of your own: the sandbox stays awake while `command` exits 0. */
   readonly keepAwake?: ReadonlyArray<{ readonly name: string; readonly command: string }>
   /**
    * Let the sandbox put itself to sleep. Default true; it only happens on a provider that
-   * snapshots a sandbox when it exits. Otherwise, or with false, `sbx reap` on the broker host
+   * snapshots an instance when it exits. Otherwise, or with false, `sbx reap` on the broker host
    * does the sleeping.
    */
   readonly self?: boolean
@@ -48,7 +48,7 @@ const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,30}$/
  * limit is 30 minutes before, so the sandbox goes first. */
 const lifetimeSeconds = (timeoutHours: number) => Math.round(timeoutHours * 3600 - Math.min(40 * 60, timeoutHours * 900))
 
-export const sleep = (options: SleepOptions = {}): WorkspacePlugin => {
+export const sleep = (options: SleepOptions = {}): SandboxPlugin => {
   const ignore = options.ignore ?? []
   const keepAwake = options.keepAwake ?? []
   const check = options.checkSeconds ?? 60
@@ -59,7 +59,7 @@ export const sleep = (options: SleepOptions = {}): WorkspacePlugin => {
   }
   if (!(check >= 5)) throw new Error(`sleep: checkSeconds is at least 5, not ${check}`)
 
-  // A preview may have a shorter fuse than the workspaces people work in.
+  // A preview may have a shorter fuse than the sandboxes people work in.
   const idleSeconds = (ctx: ProfileContext, kind: "dev" | "preview" = "dev") =>
     Math.round(((kind === "preview" ? ctx.settings.preview.idleMinutes : undefined) ?? options.idleMinutes ?? ctx.settings.idleMinutes) * 60)
   const bySelf = (ctx: ProfileContext) => (options.self ?? true) && ctx.provider.capabilities.has("snapshots.onExit")
@@ -74,11 +74,11 @@ export const sleep = (options: SleepOptions = {}): WorkspacePlugin => {
         level: "info",
         label: bySelf(ctx)
           ? `sleep: ${rule(ctx)}; sandboxes put themselves to sleep`
-          : `sleep: ${rule(ctx)}, by \`sbx reap\` on this host${options.self === false ? "" : ` (${ctx.provider.name} doesn't snapshot a sandbox when it exits)`}`,
+          : `sleep: ${rule(ctx)}, by \`sbx reap\` on this host${options.self === false ? "" : ` (${ctx.provider.name} doesn't snapshot an instance when it exits)`}`,
       },
     ],
     guest: (ctx) => {
-      const idle = idleSeconds(ctx, ctx.workspace.kind)
+      const idle = idleSeconds(ctx, ctx.sandbox.kind)
       const probes: GuestStep[] = keepAwake.map(({ name, command }) => ({
         kind: "activity",
         name,
@@ -102,12 +102,12 @@ export const sleep = (options: SleepOptions = {}): WorkspacePlugin => {
         steps: [{ kind: "post", order: 90, name: "sleep", script: post }, ...probes],
       }
     },
-    info: (ctx) => [bySelf(ctx) ? `sleeps by itself ${rule(ctx, ctx.workspace.kind)}` : `sleeps ${rule(ctx, ctx.workspace.kind)}, when \`sbx reap\` runs on this host`],
+    info: (ctx) => [bySelf(ctx) ? `sleeps by itself ${rule(ctx, ctx.sandbox.kind)}` : `sleeps ${rule(ctx, ctx.sandbox.kind)}, when \`sbx reap\` runs on this host`],
     // The broker's side of the rule. A sandbox that sleeps by itself is given time to do so
     // first, so that the two don't stop it at the same moment.
-    activity: async (ctx, sandbox): Promise<Activity> => {
+    activity: async (ctx, instance): Promise<Activity> => {
       // The rule's answer, then the settings this boot runs with and the watchdog's last sign of life.
-      const r = await sandbox.exec(
+      const r = await instance.exec(
         '/run/sbx/sleep/verdict.sh && . /var/lib/sbx/sbx.env && echo "$SBX_SLEEP_SELF $SBX_SLEEP_IDLE_SECONDS $SBX_SLEEP_CHECK_SECONDS $(( $(date +%s) - $(cat /run/sbx/sleep/heartbeat 2>/dev/null || echo 0) ))"',
         { timeoutSeconds: 180 },
       )

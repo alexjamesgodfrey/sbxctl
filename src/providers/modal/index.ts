@@ -10,13 +10,13 @@ import { AlreadyExistsError, InvalidError, ModalClient, NotFoundError, OutboundP
 import { parse as parseToml } from "smol-toml"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, ExecResult, ImageSpec } from "../../core/plugin.ts"
-import { NameInUse, SandboxProvider, SbxError, type ExitSnapshot, type ProviderDefinition, type ProviderSandbox } from "../../core/provider.ts"
+import { NameInUse, SandboxProvider, SbxError, type ExitSnapshot, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
 
 export interface ModalOptions {
   /** A profile in ~/.modal.toml. */
   readonly profile: string
   readonly environment?: string
-  /** The Modal app sandboxes are created in. Identity policies name it, so change it with care. */
+  /** The Modal app that instances (Modal Sandboxes) are created in. Identity policies name it, so change it with care. */
   readonly app?: string
 }
 
@@ -67,7 +67,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
       let dictPromise: Promise<string> | undefined
       const dict = () =>
         (dictPromise ??= client.cpClient
-          .dictGetOrCreate({ deploymentName: `${appName}-workspaces`, environmentName: environment, objectCreationType: CREATE_IF_MISSING, data: [] })
+          .dictGetOrCreate({ deploymentName: `${appName}-sandboxes`, environmentName: environment, objectCreationType: CREATE_IF_MISSING, data: [] })
           .then((r) => r.dictId))
 
       const build = async (spec: ImageSpec): Promise<Image> => {
@@ -76,7 +76,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         return image.build(await app())
       }
 
-      const wrap = (sb: Sandbox): ProviderSandbox => ({
+      const wrap = (sb: Sandbox): ProviderInstance => ({
         id: sb.sandboxId,
         exec: (command, opts) =>
           attempt("exec", async (): Promise<ExecResult> => {
@@ -143,8 +143,8 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                 ...(routes.length ? { outboundPolicy: new OutboundPolicy({ allowTlsDecryption: true, routes: [...routes, OutboundRoute.any()] }) } : {}),
                 ...(spec.ports?.length ? { encryptedPorts: [...spec.ports] } : {}),
                 ...(spec.inboundCidrs?.length ? { inboundCidrAllowlist: [...spec.inboundCidrs] } : {}),
-                // Snapshot the filesystem whenever the sandbox exits, which is what lets a
-                // workspace put itself to sleep (see `exitSnapshot`).
+                // Snapshot the filesystem whenever the instance exits, which is what lets a
+                // sandbox put itself to sleep (see `exitSnapshot`).
                 experimentalOptions: { enable_exit_snapshot: true, ...(reserve ? { vm_sidecar_memory_reserve_mib: String(reserve) } : {}) },
               })
               try {
@@ -184,8 +184,8 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
             try {
               image = await (await client.sandboxes.fromId(id)).experimentalGetExitSnapshot({ timeoutMs: waitSeconds * 1000 })
             } catch (cause) {
-              if (cause instanceof NotFoundError) return { none: "Modal no longer knows the sandbox" }
-              if (cause instanceof InvalidError) return { none: "it was created before sandboxes were snapshotted on exit" }
+              if (cause instanceof NotFoundError) return { none: "Modal no longer knows the instance" }
+              if (cause instanceof InvalidError) return { none: "it was created without a snapshot on exit" }
               if (cause instanceof SnapshotCreationError) return { none: `Modal could not snapshot it: ${message(cause)}` }
               throw cause // not written yet
             }
@@ -259,7 +259,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
             })
           }),
 
-        // Secrets can't be read through the API: start a small sandbox that has the secret and
+        // Secrets can't be read through the API: start a small Modal Sandbox that has the secret and
         // print the variables it adds.
         readSecret: (name) =>
           attempt(`reading secret ${name}`, async () => {
@@ -286,9 +286,9 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               issuer: "oidc.modal.com",
               audience: "oidc.modal.com",
               account: `Modal workspace ${info.workspaceName} (${info.workspaceId})`,
-              // The subject names the sandbox and the container, so only this sidecar of a
-              // workspace sandbox (`ws-<name>`) matches.
-              subjects: [`${base}:sandbox_name:ws-*:container_name:${sidecar}:container_id:*`],
+              // The subject names the Modal Sandbox and the container, so only this sidecar of a
+              // sandbox's instance (`sbx-<name>`) matches.
+              subjects: [`${base}:sandbox_name:sbx-*:container_name:${sidecar}:container_id:*`],
             }
           }),
       }

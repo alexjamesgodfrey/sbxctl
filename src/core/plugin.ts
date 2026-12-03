@@ -3,11 +3,15 @@
  *
  * sbxctl has two kinds of extension:
  *
- * - a **sandbox provider** (one per profile; see provider.ts) owns compute: images, sandboxes,
+ * - a **sandbox provider** (one per profile; see provider.ts) owns compute: images, instances,
  *   exec, snapshots. It declares the capabilities it has.
- * - **workspace plugins** (any number per profile) are plain objects with optional hooks. Each
- *   contributes to the sandbox a workspace gets (image steps, environment, egress rules,
- *   sidecars, files and steps that run inside it) and reacts to its lifecycle on the broker host.
+ * - **sandbox plugins** (any number per profile) are plain objects with optional hooks. Each
+ *   contributes to what a sandbox is made of (image steps, environment, egress rules, sidecars,
+ *   files and steps that run inside it) and reacts to its lifecycle on the broker host.
+ *
+ * A sandbox is what a person makes with `sbx up NAME`, and it lasts: a repo, snapshots, an owner.
+ * While it is awake it has a running **instance** at the provider (a Modal Sandbox, a Docker
+ * container), a new one on every wake. Hooks that run while it is up are handed that instance.
  *
  * Hooks may return a plain value, a Promise or an Effect; a plugin author needs no Effect.
  * Plugins never import each other. What one plugin offers another goes through the registry
@@ -23,10 +27,10 @@ export type Capability =
   | "sidecars" // containers next to the sandbox, reachable by name, with their own secrets
   | "sidecars.identity" // a sidecar gets an OIDC identity token of its own
   | "snapshots" // filesystem snapshots (sleep and wake)
-  | "snapshots.onExit" // a sandbox that stops by itself leaves a snapshot (it can put itself to sleep)
+  | "snapshots.onExit" // an instance that stops by itself leaves a snapshot (so a sandbox can put itself to sleep)
   | "runtime.vm" // a full VM with its own kernel (needed for Docker)
   | "secrets" // named secrets stored with the provider
-  | "registry" // a small key-value store that everyone using the provider account sees (shared workspaces)
+  | "registry" // a small key-value store that everyone using the provider account sees (shared sandboxes)
   | "tunnels" // provider-managed public HTTPS to a port
 
 // ---------------------------------------------------------------- the sandbox spec
@@ -68,7 +72,7 @@ export interface SidecarSpec {
   readonly memoryMiB: number
 }
 
-/** What a workspace's sandbox is created with, on every wake. Never holds a credential. */
+/** What a sandbox's instance is created with, on every wake. Never holds a credential. */
 export interface SandboxSpec {
   readonly env: Readonly<Record<string, string>>
   readonly egress: ReadonlyArray<EgressRule>
@@ -83,7 +87,7 @@ export interface SandboxSpec {
 
 /**
  * A step that runs inside the sandbox (see core/guest/runner.sh):
- * - `boot`: sourced in order on every wake; the workspace is ready after the last one
+ * - `boot`: sourced in order on every wake; the sandbox is ready after the last one
  * - `post`: run in order in the background once it is ready
  * - `stop`: run in order before the sleep snapshot
  * - `off`: kept in the snapshot and run once on the first boot where the plugin is gone
@@ -131,24 +135,24 @@ export interface AgentInfo {
 export interface NetworkInfo {
   /** "tailscale", "tunnel", ... Steps inside the sandbox see it as SBX_NETWORK. */
   readonly kind: string
-  /** The workspace's name on the network; also how clients label it (e.g. work-api). */
-  readonly hostname: (workspace: string) => string
-  /** The workspace's base URL, e.g. https://work-api.example.ts.net (no trailing slash). */
-  readonly url: (workspace: string, sandbox: SandboxHandle) => Promise<string>
+  /** The sandbox's name on the network; also how clients label it (e.g. work-api). */
+  readonly hostname: (sandbox: string) => string
+  /** The sandbox's base URL, e.g. https://work-api.example.ts.net (no trailing slash). */
+  readonly url: (sandbox: string, instance: Instance) => Promise<string>
   /** Where one of the profile's published ports is reached from outside. */
-  readonly portUrl?: (workspace: string, sandbox: SandboxHandle, port: PublishedPort) => Promise<string>
+  readonly portUrl?: (sandbox: string, instance: Instance, port: PublishedPort) => Promise<string>
 }
 
-/** A port of the workspace that people open from outside it: a dev server, a preview. */
+/** A port of the sandbox that people open from outside it: a dev server, a preview. */
 export interface PublishedPort {
   /** For people and for `SBX_URL_<NAME>` inside the sandbox: letters, digits and dashes. */
   readonly name: string
   readonly port: number
   /** false: the app publishes this port itself (say with `tailscale serve`); sbxctl only knows its
-   * address. Default true: sbxctl publishes 127.0.0.1:<port> on the workspace's address. */
+   * address. Default true: sbxctl publishes 127.0.0.1:<port> on the sandbox's address. */
   readonly serve?: boolean
   /** The loopback port the app listens on, when that isn't `port`. Connections to it count as
-   * the workspace being in use. */
+   * the sandbox being in use. */
   readonly local?: number
 }
 
@@ -171,8 +175,8 @@ export interface ExecResult {
   readonly stderr: string
 }
 
-/** A running sandbox, as plugins see it. */
-export interface SandboxHandle {
+/** A sandbox's running instance, as plugins see it: where a hook runs commands. */
+export interface Instance {
   readonly id: string
   /** Run a shell command (bash -c). Never throws on a non-zero exit. */
   readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Promise<ExecResult>
@@ -195,12 +199,12 @@ export interface CoreSettings {
   readonly repos: ReadonlyArray<string>
   /** Per repo (by its directory name under /work): terminals to start on every boot. */
   readonly repoPanes: Readonly<Record<string, ReadonlyArray<{ readonly label: string; readonly command: string }>>>
-  /** Dockerfile commands added to the workspace image, after everything the plugins add: the
-   * slow, rarely changing installs that would otherwise run in every new workspace's setup. */
+  /** Dockerfile commands added to the sandbox image, after everything the plugins add: the
+   * slow, rarely changing installs that would otherwise run in every new sandbox's setup. */
   readonly image: ReadonlyArray<string>
-  /** Ports people open from outside the workspace, at stable addresses. */
+  /** Ports people open from outside the sandbox, at stable addresses. */
   readonly ports: ReadonlyArray<PublishedPort>
-  /** What differs in a preview workspace (`sbx preview`): one per branch, to look at the running app. */
+  /** What differs in a preview (`sbx preview`): a sandbox for one branch, to look at the running app. */
   readonly preview: {
     readonly idleMinutes?: number
     readonly repoPanes?: Readonly<Record<string, ReadonlyArray<{ readonly label: string; readonly command: string }>>>
@@ -212,7 +216,7 @@ export interface CoreSettings {
   }
 }
 
-/** The ports a workspace publishes: a preview's own where the profile has some, else the profile's. */
+/** The ports a sandbox publishes: a preview's own where the profile has some, else the profile's. */
 export const publishedPorts = (settings: CoreSettings, kind: "dev" | "preview"): ReadonlyArray<PublishedPort> =>
   kind === "preview" && settings.preview.ports ? settings.preview.ports : settings.ports
 
@@ -225,7 +229,7 @@ export interface ProviderAccess {
   /** Named secrets stored with the provider (capability `secrets`). */
   readonly hasSecret: (name: string) => Promise<boolean>
   readonly putSecret: (name: string, values: Readonly<Record<string, string>>) => Promise<void>
-  /** Read a named secret back, by running a throwaway sandbox that has it. */
+  /** Read a named secret back, by running a throwaway instance that has it. */
   readonly readSecret: (name: string) => Promise<Readonly<Record<string, string>>>
   /** The identity a sidecar presents to third parties (capability `sidecars.identity`). */
   readonly identity: (sidecar: string) => Promise<{ readonly issuer: string; readonly audience: string; readonly subjects: ReadonlyArray<string>; readonly account: string }>
@@ -249,31 +253,31 @@ export interface ProfileContext {
   readonly say: (message: string) => void
 }
 
-export interface WorkspaceInfo {
+export interface SandboxInfo {
   readonly name: string
   readonly repo: string | null
   readonly branch: string | null
   readonly workdir: string
-  /** Directory names under /work of the workspace's repos: its own first, then the profile's. */
+  /** Directory names under /work of the sandbox's repos: its own first, then the profile's. */
   readonly repos: ReadonlyArray<string>
   readonly firstBoot: boolean
   /** "preview": made by `sbx preview` for one branch, to look at the running app. */
   readonly kind: "dev" | "preview"
-  /** Who created it (their user name on their machine); empty for workspaces from before sharing. */
+  /** Who created it (their user name on their machine). */
   readonly owner: string
 }
 
-/** A plugin's own persistent data for one workspace (a JSON object in the state database). */
+/** A plugin's own persistent data for one sandbox (a JSON object in the state database). */
 export interface PluginState {
   readonly get: () => Record<string, unknown>
   readonly set: (patch: Record<string, unknown>) => void
 }
 
-export interface WorkspaceContext extends ProfileContext {
-  readonly workspace: WorkspaceInfo
-  /** The plugin's data about the workspace itself. In a shared profile everyone sees it. */
+export interface SandboxContext extends ProfileContext {
+  readonly sandbox: SandboxInfo
+  /** The plugin's data about the sandbox itself. In a shared profile everyone sees it. */
   readonly state: PluginState
-  /** The plugin's data about this machine and the workspace (is my desktop app paired with it?).
+  /** The plugin's data about this machine and the sandbox (is my desktop app paired with it?).
    * Never shared. */
   readonly local: PluginState
   /** True for `sbx plan`: describe what would happen, but mint and change nothing. */
@@ -285,7 +289,7 @@ export interface WorkspaceContext extends ProfileContext {
 export type Awaitable<A> = A | Promise<A> | Effect.Effect<A, unknown, never>
 
 /**
- * What a plugin says about a running workspace when the idle sweep (`sbx reap`) asks:
+ * What a plugin says about a running sandbox when the idle sweep (`sbx reap`) asks:
  * - a `Date`: last used then; the sweep sleeps it once that is the profile's `idleMinutes` ago
  * - `"busy"`: leave it awake (in use, or not unused for long enough by the plugin's own rule)
  * - `"idle"`: unused for long enough by the plugin's own rule; sleep it
@@ -313,7 +317,7 @@ export interface PluginCommand {
 
 export type PluginKind = "network" | "credential" | "agent" | "client" | "feature"
 
-export interface WorkspacePlugin {
+export interface SandboxPlugin {
   /** Unique within a profile; also names the plugin's guest steps and state. */
   readonly id: string
   readonly kind: PluginKind
@@ -322,37 +326,37 @@ export interface WorkspacePlugin {
 
   /** Runs first, for every plugin, before any other hook: announce what other plugins may use. */
   readonly register?: (ctx: ProfileContext) => void
-  /** Before a new workspace is created: throw if this plugin can't do its part (for example its
+  /** Before a new sandbox is created: throw if this plugin can't do its part (for example its
    * credentials are missing), so that nothing is left half-made. */
   readonly preflight?: (ctx: ProfileContext) => Awaitable<void>
   /** `sbx doctor`: is everything this plugin needs in place? */
   readonly doctor?: (ctx: ProfileContext) => Awaitable<ReadonlyArray<Finding>>
   readonly commands?: ReadonlyArray<PluginCommand>
 
-  /** Layers for the workspace image (built once, then reused by every workspace of the profile). */
+  /** Layers for the sandbox image (built once, then reused by every sandbox of the profile). */
   readonly image?: (ctx: ProfileContext) => ReadonlyArray<ImageStep>
   /** Environment, egress rules, sidecars and runtime for the sandbox. */
-  readonly sandbox?: (ctx: WorkspaceContext) => Awaitable<Partial<SandboxSpec>>
+  readonly sandbox?: (ctx: SandboxContext) => Awaitable<Partial<SandboxSpec>>
   /** Just before a boot: what to put and run inside the sandbox. May mint one-shot values. */
-  readonly guest?: (ctx: WorkspaceContext) => Awaitable<GuestContribution>
+  readonly guest?: (ctx: SandboxContext) => Awaitable<GuestContribution>
 
   /** After every boot attempt, successful or not (e.g. to record what was registered). */
-  readonly afterBoot?: (ctx: WorkspaceContext, sandbox: SandboxHandle) => Awaitable<void>
-  /** The workspace is up. `firstBoot` and `pair` say whether to introduce it to clients. */
-  readonly ready?: (ctx: WorkspaceContext, sandbox: SandboxHandle, options: { pair: boolean; open: boolean }) => Awaitable<void>
-  /** Lines for `sbx up` to print about a running workspace. */
-  readonly info?: (ctx: WorkspaceContext, sandbox: SandboxHandle) => Awaitable<ReadonlyArray<string>>
-  /** For the idle sweep: is the workspace in use? A profile where no plugin has this hook is
+  readonly afterBoot?: (ctx: SandboxContext, instance: Instance) => Awaitable<void>
+  /** The sandbox is up. `firstBoot` and `pair` say whether to introduce it to clients. */
+  readonly ready?: (ctx: SandboxContext, instance: Instance, options: { pair: boolean; open: boolean }) => Awaitable<void>
+  /** Lines for `sbx up` to print about a running sandbox. */
+  readonly info?: (ctx: SandboxContext, instance: Instance) => Awaitable<ReadonlyArray<string>>
+  /** For the idle sweep: is the sandbox in use? A profile where no plugin has this hook is
    * never slept for being idle. */
-  readonly activity?: (ctx: WorkspaceContext, sandbox: SandboxHandle) => Awaitable<Activity>
-  readonly beforeSleep?: (ctx: WorkspaceContext, sandbox: SandboxHandle) => Awaitable<void>
-  /** Return a reason to refuse `sbx rm` (overridden by --force). `sandbox` is null when asleep. */
-  readonly beforeRemove?: (ctx: WorkspaceContext, sandbox: SandboxHandle | null) => Awaitable<string | null>
-  readonly removed?: (ctx: WorkspaceContext) => Awaitable<void>
+  readonly activity?: (ctx: SandboxContext, instance: Instance) => Awaitable<Activity>
+  readonly beforeSleep?: (ctx: SandboxContext, instance: Instance) => Awaitable<void>
+  /** Return a reason to refuse `sbx rm` (overridden by --force). `instance` is null when asleep. */
+  readonly beforeRemove?: (ctx: SandboxContext, instance: Instance | null) => Awaitable<string | null>
+  readonly removed?: (ctx: SandboxContext) => Awaitable<void>
   /** Once per command, after its last lifecycle operation: flush anything batched (e.g. one
-   * restart of a desktop app for several removed workspaces). */
+   * restart of a desktop app for several removed sandboxes). */
   readonly finish?: (ctx: ProfileContext) => Awaitable<void>
 }
 
 /** A plugin factory's usual signature: options in, plugin out. */
-export const definePlugin = (plugin: WorkspacePlugin): WorkspacePlugin => plugin
+export const definePlugin = (plugin: SandboxPlugin): SandboxPlugin => plugin

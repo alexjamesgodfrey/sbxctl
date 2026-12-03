@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The sleep plugin's watchdog. Every SBX_SLEEP_CHECK_SECONDS it asks verdict.sh whether the
-# workspace should sleep and, when the sandbox may sleep by itself (SBX_SLEEP_SELF=1), does it
+# sandbox should sleep and, when it may sleep by itself (SBX_SLEEP_SELF=1), does it
 # with /run/sbx/sleep.sh. Otherwise the broker's `sbx reap` asks the same question and acts.
 #
 # /var/log/sbx-sleep.log gets a line each time the answer changes, not one per check.

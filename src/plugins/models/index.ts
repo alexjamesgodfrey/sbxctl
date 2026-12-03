@@ -7,7 +7,7 @@
  * This plugin tells the agent plugins where the proxy is and makes its tailnet address reachable
  * inside the sandbox.
  */
-import type { Finding, WorkspacePlugin } from "../../core/plugin.ts"
+import type { Finding, SandboxPlugin } from "../../core/plugin.ts"
 
 /** What agents send as their token. It identifies nothing: access is the tailnet policy's job. */
 export const PLACEHOLDER_TOKEN = "sbx-placeholder"
@@ -21,7 +21,7 @@ export interface ModelsOptions {
   readonly forwards?: ReadonlyArray<string>
 }
 
-export const models = (options: ModelsOptions): WorkspacePlugin => ({
+export const models = (options: ModelsOptions): SandboxPlugin => ({
   id: "models",
   kind: "credential",
   register: (ctx) => {

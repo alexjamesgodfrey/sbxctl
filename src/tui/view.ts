@@ -4,7 +4,7 @@
  * before anything is handed to the renderer.
  */
 import { Box, StyledText, Text, type TextChunk, bold as boldText, fg } from "@opentui/core"
-import type { Status, Workspace } from "../core/state.ts"
+import type { Sandbox, Status } from "../core/state.ts"
 import { type Action, commandLine } from "./actions.ts"
 import {
   currentAsk,
@@ -194,24 +194,24 @@ const MARKS: Record<Status, { mark: string; tone: Tone }> = {
 }
 
 /** When it got into the state it is in; the store keeps seconds. */
-const since = (ws: Workspace) => ((ws.status === "awake" ? ws.wokeAt : ws.sleptAt) ?? ws.createdAt) * 1000
+const since = (sandbox: Sandbox) => ((sandbox.status === "awake" ? sandbox.wokeAt : sandbox.sleptAt) ?? sandbox.createdAt) * 1000
 
-const statusNote = (ws: Workspace, now: number) => {
-  switch (ws.status) {
+const statusNote = (sandbox: Sandbox, now: number) => {
+  switch (sandbox.status) {
     case "awake":
-      return `woke ${ago(since(ws), now)}`
+      return `woke ${ago(since(sandbox), now)}`
     case "asleep":
-      return `slept ${ago(since(ws), now)}`
+      return `slept ${ago(since(sandbox), now)}`
     case "new":
       return "never booted"
     case "crashed":
-      return "its sandbox stopped without a snapshot"
+      return "its instance stopped without a snapshot"
   }
 }
 
-// ---------------------------------------------------------------- workspaces
+// ---------------------------------------------------------------- sandboxes
 
-/** What the configuration says of a workspace's profile; nothing while the configuration is unread. */
+/** What the configuration says of a sandbox's profile; nothing while the configuration is unread. */
 const profileNote = (state: TuiState, info: ProfileInfo | undefined, gap: string): Segment =>
   !state.profiles
     ? segment("")
@@ -225,27 +225,27 @@ const groupHeading = (state: TuiState, group: Group): Row =>
   row(segment(group.profile, COLORS.dim, true), segment(group.isDefault ? " · default" : "", COLORS.accent), profileNote(state, group.info, "  "))
 
 /** The list, and which of its rows the cursor is on. */
-const workspaceList = (state: TuiState): { rows: Row[]; cursor: number } => {
+const sandboxList = (state: TuiState): { rows: Row[]; cursor: number } => {
   const all = groups(state)
-  const longest = Math.max(0, ...all.flatMap((group) => group.workspaces.map((ws) => ws.name.length)))
+  const longest = Math.max(0, ...all.flatMap((group) => group.sandboxes.map((sandbox) => sandbox.name.length)))
   const nameWidth = Math.min(20, Math.max(8, longest) + 2)
   const rows: Row[] = []
   let cursor = 0
   for (const group of all) {
     if (rows.length) rows.push(BLANK)
     rows.push(groupHeading(state, group))
-    for (const ws of group.workspaces) {
-      const selected = ws.name === state.selected.workspace
+    for (const sandbox of group.sandboxes) {
+      const selected = sandbox.name === state.selected.sandbox
       if (selected) cursor = rows.length
-      const { mark, tone } = MARKS[ws.status]
+      const { mark, tone } = MARKS[sandbox.status]
       rows.push({
         segments: [
           segment(selected ? "› " : "  ", COLORS.accent, true),
           segment(`${mark} `, COLORS[tone], true),
-          segment(pad(ws.name, nameWidth), COLORS.text, true),
-          segment(pad(ws.status, 9), COLORS[tone]),
-          segment(pad(ago(since(ws), state.now), 10), COLORS.dim),
-          ws.repo ? segment(shortRepo(ws.repo)) : segment("—", COLORS.dim),
+          segment(pad(sandbox.name, nameWidth), COLORS.text, true),
+          segment(pad(sandbox.status, 9), COLORS[tone]),
+          segment(pad(ago(since(sandbox), state.now), 10), COLORS.dim),
+          sandbox.repo ? segment(shortRepo(sandbox.repo)) : segment("—", COLORS.dim),
         ],
         ...(selected ? { background: COLORS.selected } : {}),
       })
@@ -271,10 +271,10 @@ const recorded = (data: Record<string, unknown>) =>
 
 const LISTED = 5
 
-/** What runs in a workspace, as far as it has been read. Nothing runs in one that is not awake. */
-const liveRows = (state: TuiState, ws: Workspace): Row[] => {
-  if (ws.status !== "awake") return []
-  const live: Live | undefined = state.live[ws.name]
+/** What runs in a sandbox, as far as it has been read. Nothing runs in one that is not awake. */
+const liveRows = (state: TuiState, sandbox: Sandbox): Row[] => {
+  if (sandbox.status !== "awake") return []
+  const live: Live | undefined = state.live[sandbox.name]
   const heading = (...note: Segment[]) => row(segment(pad("Live", 10), COLORS.dim, true), ...note)
   if (!live) return [heading(segment("press i to read what runs in it", COLORS.dim))]
   if (live.status === "reading") {
@@ -328,7 +328,7 @@ const liveRows = (state: TuiState, ws: Workspace): Row[] => {
     part(
       "Docker",
       containers === null
-        ? none("not in this workspace")
+        ? none("not in this sandbox")
         : segment(running.length ? `${running.length} running` : "nothing running", running.length ? COLORS.text : COLORS.dim),
     ),
     ...running.slice(0, LISTED).map((each) =>
@@ -342,26 +342,26 @@ const liveRows = (state: TuiState, ws: Workspace): Row[] => {
   ]
 }
 
-const workspaceDetails = (state: TuiState, ws: Workspace): Row[] => {
-  const { mark, tone } = MARKS[ws.status]
-  const profile = state.profiles?.profiles.find((p) => p.name === ws.profile)
-  const plugins = Object.entries(ws.plugins)
-  const older = ws.snapshotHistory.length
+const sandboxDetails = (state: TuiState, sandbox: Sandbox): Row[] => {
+  const { mark, tone } = MARKS[sandbox.status]
+  const profile = state.profiles?.profiles.find((p) => p.name === sandbox.profile)
+  const plugins = Object.entries(sandbox.plugins)
+  const older = sandbox.snapshotHistory.length
   return [
-    row(segment(`${mark} ${ws.status}`, COLORS[tone], true), segment(` · ${statusNote(ws, state.now)}`, COLORS.dim)),
-    field("Profile", segment(ws.profile), profileNote(state, profile, " · ")),
-    field("Repo", ws.repo ? segment(shortRepo(ws.repo)) : segment("— none", COLORS.dim)),
-    field("Branch", ws.branch ? segment(ws.branch) : segment("the repo's default", COLORS.dim)),
-    field("Workdir", segment(ws.workdir)),
-    field("Sandbox", ws.sandboxId ? segment(ws.sandboxId) : segment("— none running", COLORS.dim)),
+    row(segment(`${mark} ${sandbox.status}`, COLORS[tone], true), segment(` · ${statusNote(sandbox, state.now)}`, COLORS.dim)),
+    field("Profile", segment(sandbox.profile), profileNote(state, profile, " · ")),
+    field("Repo", sandbox.repo ? segment(shortRepo(sandbox.repo)) : segment("— none", COLORS.dim)),
+    field("Branch", sandbox.branch ? segment(sandbox.branch) : segment("the repo's default", COLORS.dim)),
+    field("Workdir", segment(sandbox.workdir)),
+    field("Instance", sandbox.instanceId ? segment(sandbox.instanceId) : segment("— none running", COLORS.dim)),
     field(
       "Snapshot",
-      ws.snapshotId ? segment(ws.snapshotId) : segment("— none yet", COLORS.dim),
+      sandbox.snapshotId ? segment(sandbox.snapshotId) : segment("— none yet", COLORS.dim),
       segment(older ? ` · ${older} older` : "", COLORS.dim),
     ),
-    field("Created", ...when(ws.createdAt, state.now)),
-    field("Woke", ...when(ws.wokeAt, state.now)),
-    field("Slept", ...when(ws.sleptAt, state.now)),
+    field("Created", ...when(sandbox.createdAt, state.now)),
+    field("Woke", ...when(sandbox.wokeAt, state.now)),
+    field("Slept", ...when(sandbox.sleptAt, state.now)),
     row(segment(pad("Plugins", 10), COLORS.dim, true), segment(plugins.length ? "" : "nothing recorded", COLORS.dim)),
     ...plugins.map(([id, data]) => row(segment(pad(`  ${id}`, 16)), segment(recorded(data), COLORS.dim))),
   ]
@@ -369,16 +369,16 @@ const workspaceDetails = (state: TuiState, ws: Workspace): Row[] => {
 
 // ---------------------------------------------------------------- profiles
 
-const counted = (workspaces: Workspace[]) => {
-  const awake = workspaces.filter((ws) => ws.status === "awake").length
-  return `${workspaces.length}${awake ? ` · ${awake} awake` : ""}`
+const counted = (sandboxes: Sandbox[]) => {
+  const awake = sandboxes.filter((sandbox) => sandbox.status === "awake").length
+  return `${sandboxes.length}${awake ? ` · ${awake} awake` : ""}`
 }
 
 /** The plugins take what is left of the row. */
 const PROFILE_COLUMNS = [
   ["PROFILE", 24],
   ["PROVIDER", 26],
-  ["WORKSPACES", 13],
+  ["SANDBOXS", 13],
 ] as const
 
 const profileList = (state: TuiState): { rows: Row[]; cursor: number } => {
@@ -401,7 +401,7 @@ const profileList = (state: TuiState): { rows: Row[]; cursor: number } => {
           : [
               ...name,
               segment(pad(profile.provider, PROFILE_COLUMNS[1][1])),
-              segment(pad(counted((state.workspaces ?? []).filter((ws) => ws.profile === profile.name)), PROFILE_COLUMNS[2][1])),
+              segment(pad(counted((state.sandboxes ?? []).filter((sandbox) => sandbox.profile === profile.name)), PROFILE_COLUMNS[2][1])),
               segment(profile.plugins.join(", "), COLORS.dim),
             ],
       ...(selected ? { background: COLORS.selected } : {}),
@@ -419,16 +419,16 @@ const profileDetails = (state: TuiState, profile: ProfileInfo, width: number): R
       row(segment("Fix the configuration, then press r to read it again.", COLORS.dim)),
     ]
   }
-  const mine = (state.workspaces ?? []).filter((ws) => ws.profile === profile.name)
+  const mine = (state.sandboxes ?? []).filter((sandbox) => sandbox.profile === profile.name)
   const plugins = wrap(profile.plugins.join(", ") || "none", Math.max(8, width - 12))
   return [
     row(label("Provider"), segment(profile.provider)),
-    row(label("Repo"), profile.defaultRepo ? segment(profile.defaultRepo) : segment("— none", COLORS.dim), segment("  for new workspaces", COLORS.dim)),
+    row(label("Repo"), profile.defaultRepo ? segment(profile.defaultRepo) : segment("— none", COLORS.dim), segment("  for new sandboxes", COLORS.dim)),
     ...plugins.map((text, i) => row(label(i === 0 ? "Plugins" : ""), segment(text))),
     row(
-      label("Workspaces"),
+      label("Sandboxes"),
       ...(mine.length
-        ? mine.flatMap((ws) => [segment(`${MARKS[ws.status].mark} `, COLORS[MARKS[ws.status].tone], true), segment(`${ws.name}  `)])
+        ? mine.flatMap((sandbox) => [segment(`${MARKS[sandbox.status].mark} `, COLORS[MARKS[sandbox.status].tone], true), segment(`${sandbox.name}  `)])
         : [segment("none", COLORS.dim)]),
     ),
   ]
@@ -453,7 +453,7 @@ const actionRows = (actions: Action[], cursor: number | null): Row[] =>
 const heading = (text: string): Row => row(segment(text, COLORS.dim, true))
 
 /**
- * An open workspace or profile: what is recorded about it, what was read from it, then its
+ * An open sandbox or profile: what is recorded about it, what was read from it, then its
  * actions under the cursor and what the chosen one would do. Short of room, the explanation goes
  * first, then the end of the record; what was asked for (the read, the actions) stays.
  */
@@ -500,7 +500,7 @@ const loadingScreen = (state: TuiState, inner: number, room: number): Row[] => {
     return row(segment(" ".repeat(Math.max(0, Math.floor((inner - length) / 2)))), ...segments)
   }
   const card = [
-    centred(segment(spinner(state.frame), COLORS.accent, true), segment("  Reading the workspaces", COLORS.text, true)),
+    centred(segment(spinner(state.frame), COLORS.accent, true), segment("  Reading the sandboxes", COLORS.text, true)),
     centred(segment("Sleepable cloud dev sandboxes", COLORS.dim)),
     BLANK,
     centred(...waitingBar(barWidth, state.frame)),
@@ -569,14 +569,14 @@ const HELP: [string, string][] = [
   ["enter", "open; inside, run the chosen action"],
   ["esc", "back; in a prompt, back one question"],
   ["/", "filter by name, profile or repo"],
-  ["tab", "the profiles, and back to the workspaces"],
-  ["n", "new workspace"],
-  ["w  s", "wake a workspace · sleep it"],
+  ["tab", "the profiles, and back to the sandboxes"],
+  ["n", "new sandbox"],
+  ["w  s", "wake a sandbox · sleep it"],
   ["p  t", "pair with T3 Code · run setup scripts"],
   ["l  a  u", "logs · plan · activity: what is in use in it"],
   ["x  f", "remove · remove anyway, once sbx refused"],
-  ["i", "read what runs in an awake workspace"],
-  ["d  z", "profile: doctor · sleep idle workspaces"],
+  ["i", "read what runs in an awake sandbox"],
+  ["d  z", "profile: doctor · sleep idle sandboxes"],
   ["o", "the last action's output"],
   ["r", "read everything again"],
   ["?  q", "help · quit (mid-action: ctrl+c twice)"],
@@ -586,7 +586,7 @@ const helpRows = (inner: number): Row[] => [
   ...HELP.map(([key, what]) => row(segment(pad(`  ${key}`, 14), COLORS.accent, true), segment(what))),
   BLANK,
   ...wrap(
-    "A key acts only where it applies: a sleeping workspace has no sleep. Every action runs the same sbx command you could type, shown before it runs. The list reads itself again every few seconds.",
+    "A key acts only where it applies: a sleeping sandbox has no sleep. Every action runs the same sbx command you could type, shown before it runs. The list reads itself again every few seconds.",
     inner,
   ).map((text) => row(segment(text, COLORS.dim))),
 ]
@@ -720,13 +720,13 @@ const modalBox = (state: TuiState, width: number, height: number) => {
 // ---------------------------------------------------------------- the frame around them
 
 const summary = (state: TuiState): Segment[] => {
-  const all = state.workspaces
+  const all = state.sandboxes
   if (!all) return []
-  const count = (status: Status) => all.filter((ws) => ws.status === status).length
+  const count = (status: Status) => all.filter((sandbox) => sandbox.status === status).length
   const dot = segment(" · ", COLORS.dim)
   return [
     segment(state.loading ? `${spinner(state.frame)} ` : "", COLORS.accent, true),
-    segment(`${all.length} workspace${all.length === 1 ? "" : "s"}`, COLORS.text, true),
+    segment(`${all.length} sandbox${all.length === 1 ? "" : "es"}`, COLORS.text, true),
     dot,
     count("awake") ? segment(`${count("awake")} awake`, COLORS.ok, true) : segment("none awake", COLORS.dim),
     ...(count("crashed") ? [dot, segment(`${count("crashed")} crashed`, COLORS.bad, true)] : []),
@@ -755,19 +755,19 @@ const footer = (state: TuiState, width: number): string => {
     return fitted([keys], [back], width)
   }
   if (state.filter.typing) return fitted(["type to filter", "↑↓ move"], ["enter keep", "esc clear"], width)
-  if (!state.workspaces) return fitted(["r read again"], ["? help", "q quit"], width)
+  if (!state.sandboxes) return fitted(["r read again"], ["? help", "q quit"], width)
   // The actions' own keys come last: the screen lists them too, with their names in full.
   const acts = keyActions(state).map((action) => `${action.key} ${action.id}`)
   const output = state.run ? ["o output"] : []
   const live = subject(state)?.status === "awake" ? ["i live"] : []
   const always = ["? help", "q quit"]
   switch (state.screen.name) {
-    case "workspaces":
+    case "sandboxes":
       return fitted(["↑↓ move", "enter open", "/ filter", "tab profiles", ...live, ...output, ...acts, "r refresh"], always, width)
-    case "workspace":
+    case "sandbox":
       return fitted(["↑↓ choose", "enter run", "esc back", ...live, ...output, ...acts, "r refresh"], always, width)
     case "profiles":
-      return fitted(["↑↓ move", "enter open", "tab workspaces", ...output, ...acts, "r refresh"], always, width)
+      return fitted(["↑↓ move", "enter open", "tab sandboxes", ...output, ...acts, "r refresh"], always, width)
     case "profile":
       return fitted(["↑↓ choose", "enter run", "esc back", ...output, ...acts, "r refresh"], always, width)
     case "run":
@@ -782,10 +782,10 @@ const footer = (state: TuiState, width: number): string => {
 const title = (state: TuiState, width: number): string => {
   const screen = state.screen
   switch (screen.name) {
-    case "workspaces":
+    case "sandboxes":
       return width >= 44 ? " sbx · sleepable cloud dev sandboxes " : " sbx "
-    case "workspace":
-      return ` ${screen.workspace} `
+    case "sandbox":
+      return ` ${screen.sandbox} `
     case "profiles":
       return " sbx · profiles "
     case "profile":
@@ -804,8 +804,8 @@ const columns = (left: Row[], right: Row[], leftWidth: number, rightWidth: numbe
     Box({ flexGrow: 1, flexDirection: "column" }, ...right.map((each) => line(each, rightWidth))),
   )
 
-/** The home screen: the list, and beside it (or under it, in a narrow terminal) the workspace under the cursor. */
-const workspacesScreen = (state: TuiState, inner: number, room: number) => {
+/** The home screen: the list, and beside it (or under it, in a narrow terminal) the sandbox under the cursor. */
+const sandboxesScreen = (state: TuiState, inner: number, room: number) => {
   const filter = state.filter
   const unread = unreadText(state)
   const head: Row[] = [
@@ -816,16 +816,16 @@ const workspacesScreen = (state: TuiState, inner: number, room: number) => {
         ? [row(segment("/ ", COLORS.accent, true), segment(filter.buffer), segment("   esc clears the filter", COLORS.dim))]
         : []),
   ]
-  const list = workspaceList(state)
-  const ws = subject(state)
-  if (!ws) {
-    const nothing = state.workspaces?.length ? "Nothing matches the filter." : "No workspaces yet. Press n to create one."
+  const list = sandboxList(state)
+  const sandbox = subject(state)
+  if (!sandbox) {
+    const nothing = state.sandboxes?.length ? "Nothing matches the filter." : "No sandboxes yet. Press n to create one."
     return [...head, row(segment(nothing, COLORS.dim))].map((each) => line(each, inner))
   }
   const about = [
-    row(segment(ws.name, COLORS.text, true)),
-    ...workspaceDetails(state, ws),
-    ...liveRows(state, ws),
+    row(segment(sandbox.name, COLORS.text, true)),
+    ...sandboxDetails(state, sandbox),
+    ...liveRows(state, sandbox),
     BLANK,
     heading("Actions"),
     ...actionRows(keyActions(state), null),
@@ -883,15 +883,15 @@ const body = (state: TuiState, width: number, height: number) => {
   if (screen.name === "help") return rows(paged(helpRows(inner), screen.top, room))
   if (screen.name === "run" && state.run) return rows(runScreen(state, state.run, width, height))
   const unread = unreadText(state)
-  if (!state.workspaces) {
+  if (!state.sandboxes) {
     return rows(unread ? [row(segment(unread, COLORS.bad, true)), row(segment("Press r to read again.", COLORS.dim))] : loadingScreen(state, inner, room))
   }
-  const ws = subject(state)
+  const sandbox = subject(state)
   const profile = subjectProfile(state)
-  if (screen.name === "workspace" && ws) return rows(itemScreen(workspaceDetails(state, ws), liveRows(state, ws), state, inner, room))
+  if (screen.name === "sandbox" && sandbox) return rows(itemScreen(sandboxDetails(state, sandbox), liveRows(state, sandbox), state, inner, room))
   if (screen.name === "profile" && profile) return rows(itemScreen(profileDetails(state, profile, inner), [], state, inner, room))
   if (screen.name === "profiles") return rows(profilesScreen(state, inner, room))
-  return workspacesScreen(state, inner, room)
+  return sandboxesScreen(state, inner, room)
 }
 
 export const view = (state: TuiState, width: number, height: number) => {

@@ -3,10 +3,10 @@
  * what to ask first. Running one is always the same thing (spawn that command, show its output),
  * so nothing here runs anything, and a test can read off the exact arguments.
  */
-import type { Workspace } from "../core/state.ts"
+import type { Sandbox } from "../core/state.ts"
 import type { ProfileInfo, Profiles } from "./state.ts"
 
-/** `typed` is for what can't be undone: the phrase (the workspace's name) has to be typed out. */
+/** `typed` is for what can't be undone: the phrase (the sandbox's name) has to be typed out. */
 export type Confirm = { kind: "none" } | { kind: "yes" } | { kind: "typed"; phrase: string }
 
 export interface Choice {
@@ -42,11 +42,11 @@ export interface Action {
   command: (answers: string[]) => string[]
   /** The same without the CLI's safety check, offered when the CLI refuses this one. */
   forced?: Action
-  /** The workspace it makes, for the cursor to land on once it is there. */
+  /** The sandbox it makes, for the cursor to land on once it is there. */
   creates?: (answers: string[]) => string
 }
 
-/** The CLI's own rule for workspace names (core/engine.ts). */
+/** The CLI's own rule for sandbox names (core/engine.ts). */
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
 
 const on = (subject: string, action: Omit<Action, "title">): Action => ({
@@ -54,68 +54,68 @@ const on = (subject: string, action: Omit<Action, "title">): Action => ({
   title: `${action.label.replace(/…$/, "")} · ${subject}`,
 })
 
-const wake = (ws: Workspace): Action =>
-  on(ws.name, {
+const wake = (sandbox: Sandbox): Action =>
+  on(sandbox.name, {
     id: "wake",
     key: "w",
-    ...(ws.status === "asleep"
+    ...(sandbox.status === "asleep"
       ? {
           label: "Wake",
-          effect: `Restores ${ws.name}'s latest snapshot into a new sandbox, with the same address, pairing and threads. It is billed while awake, and sleeps again once it is idle.`,
+          effect: `Wakes ${sandbox.name} from its latest snapshot, at the same address, with the same pairing and threads. It is billed while awake, and sleeps again once it is idle.`,
         }
-      : ws.status === "new"
+      : sandbox.status === "new"
         ? {
             label: "Boot",
-            effect: `Builds ${ws.name}'s sandbox and boots it for the first time: clones the repo, starts T3 and pairs with T3 Code. It is billed while awake.`,
+            effect: `Builds ${sandbox.name}'s image and boots it for the first time: clones the repo, starts T3 and pairs with T3 Code. It is billed while awake.`,
           }
         : {
             label: "Create again",
-            effect: `${ws.name}'s sandbox stopped without a snapshot, so what was only in it is gone. Builds a fresh sandbox for it, as on a first boot.`,
+            effect: `${sandbox.name}'s instance stopped without leaving a snapshot, so what was only in it is gone. Boots it from a fresh image, as on a first boot.`,
           }),
     confirm: { kind: "yes" },
-    command: () => ["up", ws.name],
+    command: () => ["up", sandbox.name],
   })
 
-const whileAwake = (ws: Workspace): Action[] => [
-  on(ws.name, {
+const whileAwake = (sandbox: Sandbox): Action[] => [
+  on(sandbox.name, {
     id: "sleep",
     key: "s",
     label: "Sleep",
-    effect: `Copies ${ws.name}'s thread transcripts to this machine, stops what runs in it, snapshots its filesystem and stops the sandbox. Whatever an agent is doing in it stops too.`,
+    effect: `Copies ${sandbox.name}'s thread transcripts to this machine, stops what runs in it, snapshots its filesystem and shuts it down. Whatever an agent is doing in it stops too.`,
     confirm: { kind: "yes" },
-    command: () => ["sleep", ws.name],
+    command: () => ["sleep", sandbox.name],
   }),
-  on(ws.name, {
+  on(sandbox.name, {
     id: "pair",
     key: "p",
     label: "Pair with T3 Code again",
-    effect: `Mints a pairing link in ${ws.name} and opens it in T3 Code on this machine.`,
+    effect: `Mints a pairing link in ${sandbox.name} and opens it in T3 Code on this machine.`,
     confirm: { kind: "yes" },
-    command: () => ["pair", ws.name],
+    command: () => ["pair", sandbox.name],
   }),
-  on(ws.name, {
+  on(sandbox.name, {
     id: "setup",
     key: "t",
     label: "Run the setup scripts again",
-    effect: `Uploads the profile's and the repo's setup scripts as they are now and runs them in ${ws.name}, as every boot does.`,
+    effect: `Uploads the profile's and the repo's setup scripts as they are now and runs them in ${sandbox.name}, as every boot does.`,
     confirm: { kind: "yes" },
-    command: () => ["setup", ws.name],
+    command: () => ["setup", sandbox.name],
   }),
-  on(ws.name, {
+  on(sandbox.name, {
     id: "logs",
     key: "l",
     label: "Logs",
-    effect: `Reads the end of ${ws.name}'s boot, T3 and network logs. Changes nothing.`,
+    effect: `Reads the end of ${sandbox.name}'s boot, T3 and network logs. Changes nothing.`,
     confirm: { kind: "none" },
-    command: () => ["logs", ws.name],
+    command: () => ["logs", sandbox.name],
   }),
-  on(ws.name, {
+  on(sandbox.name, {
     id: "activity",
     key: "u",
     label: "Activity",
-    effect: `Shows what is in use in ${ws.name} (agents, threads, terminals) and whether it would sleep now. Changes nothing.`,
+    effect: `Shows what is in use in ${sandbox.name} (agents, threads, terminals) and whether it would sleep now. Changes nothing.`,
     confirm: { kind: "none" },
-    command: () => ["activity", ws.name],
+    command: () => ["activity", sandbox.name],
   }),
 ]
 
@@ -129,25 +129,25 @@ const forceRemove = (name: string): Action =>
     command: () => ["rm", "--force", name],
   })
 
-/** What can be done to a workspace as it is now: nothing that its status rules out. */
-export const workspaceActions = (ws: Workspace): Action[] => [
-  ...(ws.status === "awake" ? whileAwake(ws) : [wake(ws)]),
-  on(ws.name, {
+/** What can be done to a sandbox as it is now: nothing that its status rules out. */
+export const sandboxActions = (sandbox: Sandbox): Action[] => [
+  ...(sandbox.status === "awake" ? whileAwake(sandbox) : [wake(sandbox)]),
+  on(sandbox.name, {
     id: "plan",
     key: "a",
     label: "Plan",
-    effect: `Shows what ${ws.name}'s sandbox would be made of: image, environment, egress rules and boot steps. Creates nothing.`,
+    effect: `Shows what ${sandbox.name} would be made of: image, environment, egress rules and boot steps. Creates nothing.`,
     confirm: { kind: "none" },
-    command: () => ["plan", ws.name],
+    command: () => ["plan", sandbox.name],
   }),
-  on(ws.name, {
+  on(sandbox.name, {
     id: "remove",
     key: "x",
     label: "Remove…",
-    effect: `Deletes ${ws.name}: its sandbox, its snapshots and what its plugins registered for it. Thread transcripts stay on this machine. sbx refuses while T3 may still list unarchived threads.`,
-    confirm: { kind: "typed", phrase: ws.name },
-    command: () => ["rm", ws.name],
-    forced: forceRemove(ws.name),
+    effect: `Deletes ${sandbox.name}: its running instance, its snapshots and what its plugins registered for it. Thread transcripts stay on this machine. sbx refuses while T3 may still list unarchived threads.`,
+    confirm: { kind: "typed", phrase: sandbox.name },
+    command: () => ["rm", sandbox.name],
+    forced: forceRemove(sandbox.name),
   }),
 ]
 
@@ -167,24 +167,24 @@ export const profileActions = (profile: ProfileInfo): Action[] =>
         on(profile.name, {
           id: "reap",
           key: "z",
-          label: "Sleep idle workspaces now",
-          effect: `Sleeps ${profile.name}'s workspaces that have been idle, or are close to the sandbox lifetime limit, and records the ones that went to sleep by themselves, as the reaper does every minute.`,
+          label: "Sleep idle sandboxes now",
+          effect: `Sleeps ${profile.name}'s sandboxes that have been idle, or are close to the provider's lifetime limit, and records the ones that went to sleep by themselves, as the reaper does every minute.`,
           confirm: { kind: "yes" },
           command: () => ["reap", "-p", profile.name],
         }),
       ]
 
-/** Creating a workspace, when some profile could hold it. `taken` are the names in use. */
-export const newWorkspace = (profiles: Profiles, taken: ReadonlyArray<string>): Action | undefined => {
+/** Creating a sandbox, when some profile could hold it. `taken` are the names in use. */
+export const newSandbox = (profiles: Profiles, taken: ReadonlyArray<string>): Action | undefined => {
   const usable = profiles.profiles.flatMap((profile) => ("error" in profile ? [] : [profile]))
   const first = usable.find((profile) => profile.name === profiles.defaultProfile) ?? usable[0]
   if (!first) return undefined
   return {
     id: "new",
     key: "n",
-    label: "New workspace…",
-    title: "New workspace",
-    effect: "Creates a workspace and boots it: builds its sandbox, clones the repo, starts T3 and pairs with T3 Code. It is billed while awake.",
+    label: "New sandbox…",
+    title: "New sandbox",
+    effect: "Creates a sandbox and boots it: builds its image, clones the repo, starts T3 and pairs with T3 Code. It is billed while awake.",
     confirm: { kind: "yes" },
     asks: [
       {

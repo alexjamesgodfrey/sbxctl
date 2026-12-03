@@ -1,9 +1,9 @@
 /**
  * A made-up setup for previews and tests: two profiles that resolve and one that does not, a
- * workspace in each state, and what the CLI would print for each command. Nothing here is read
- * from, or sent to, a real workspace.
+ * sandbox in each state, and what the CLI would print for each command. Nothing here is read
+ * from, or sent to, a real sandbox.
  */
-import type { Workspace } from "../core/state.ts"
+import type { Sandbox } from "../core/state.ts"
 import type { LiveDetails, Profiles } from "./state.ts"
 
 export const NOW = Date.parse("2026-12-02T18:00:00Z")
@@ -13,7 +13,7 @@ const HOUR = 3600
 const ago = (hours: number) => NOW / 1000 - hours * HOUR
 const iso = (hours: number) => new Date(NOW - hours * HOUR * 1000).toISOString()
 
-const workspace = (overrides: Partial<Workspace> & Pick<Workspace, "name" | "profile">): Workspace => ({
+const sandbox = (overrides: Partial<Sandbox> & Pick<Sandbox, "name" | "profile">): Sandbox => ({
   repo: `https://github.com/acme/${overrides.name}`,
   branch: null,
   workdir: `/work/${overrides.name}`,
@@ -21,7 +21,7 @@ status: "asleep",
   kind: "dev",
   owner: "",
   rev: 0,
-  sandboxId: null,
+  instanceId: null,
   snapshotId: "im-01FIXTURE0SNAPSHOT00000001",
   snapshotHistory: ["im-01FIXTURE0SNAPSHOT00000000"],
   createdAt: ago(9 * 24),
@@ -32,17 +32,17 @@ status: "asleep",
 })
 
 /** In the store's order: by name. */
-export const workspaces = (): Workspace[] => [
-  workspace({
+export const sandboxes = (): Sandbox[] => [
+  sandbox({
     name: "api",
     profile: "work",
     status: "awake",
-    sandboxId: "sb-01FIXTURE0SANDBOX000000001",
+    instanceId: "sb-01FIXTURE0SANDBOX000000001",
     wokeAt: ago(2),
     sleptAt: ago(20),
     plugins: { tailscale: { registered: true, nodeId: "napi11CNTRL" }, t3: { paired: true } },
   }),
-  workspace({
+  sandbox({
     name: "blog",
     profile: "personal",
     repo: "git@github.com:jdoe/blog.git",
@@ -51,7 +51,7 @@ export const workspaces = (): Workspace[] => [
     sleptAt: ago(4 * 24),
     plugins: { tailscale: { registered: true, nodeId: "nblog11CNTRL" }, "tailscale-ssh": { registered: true, nodeId: "nblog21CNTRL" } },
   }),
-  workspace({
+  sandbox({
     name: "notes",
     profile: "personal",
     repo: null,
@@ -64,7 +64,7 @@ export const workspaces = (): Workspace[] => [
     sleptAt: null,
     plugins: {},
   }),
-  workspace({
+  sandbox({
     name: "render",
     profile: "work",
     repo: "https://github.com/acme/render-farm",
@@ -76,7 +76,7 @@ export const workspaces = (): Workspace[] => [
     wokeAt: ago(2 * 24),
     sleptAt: null,
   }),
-  workspace({ name: "web", profile: "work", branch: "redesign", wokeAt: ago(7), sleptAt: ago(3) }),
+  sandbox({ name: "web", profile: "work", branch: "redesign", wokeAt: ago(7), sleptAt: ago(3) }),
 ]
 
 export const BROKEN = 'profile lab: needs a sandbox provider, e.g. provider: modal({ profile: "..." })'
@@ -107,7 +107,7 @@ export const liveDetails = (): LiveDetails => ({
   containers: [{ name: "api-postgres-1", image: "postgres:16", status: "Up 2 hours" }],
 })
 
-/** A workspace that has only just booted: nothing but the boot's state is there yet. */
+/** A sandbox that has only just booted: nothing but the boot's state is there yet. */
 export const bareDetails = (): LiveDetails => ({ boot: "booting", setup: null, threads: null, containers: null })
 
 const BOOT_LOG = Array.from({ length: 48 }, (_, i) => `[sbx] 2026-12-02T16:00:${String(i).padStart(2, "0")}Z step ${i + 1} of 48`)
@@ -169,7 +169,7 @@ export const scripted = (command: string[]): { lines: string[]; code: number } =
           "  FIX  github: secret sbx-github is missing",
           `         → sbx secret github -p ${profile}`,
           "  --   sleep: after 30m without use; sandboxes put themselves to sleep",
-          "  --   sandbox: 4 CPU, 8192 MiB; plugins: workspace, tailscale, github, sleep",
+          "  --   sandbox: 4 CPU, 8192 MiB; plugins: base, tailscale, github, sleep",
           "",
           "not ready: fix the items above",
         ],

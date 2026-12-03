@@ -1,10 +1,10 @@
 /**
- * Rex: a terminal server in every workspace, published on its tailnet name, and listed as a host
- * in Rex.app on this Mac. A new workspace opens with a session laid out for it (the agents and
+ * Rex: a terminal server in every sandbox, published on its tailnet name, and listed as a host
+ * in Rex.app on this Mac. A new sandbox opens with a session laid out for it (the agents and
  * the editor), and the panes configured for its repos are started on every boot.
  */
 import { expandHome, run, sleep } from "../../core/host.ts"
-import type { GuestFile, SandboxHandle, WorkspaceContext, WorkspacePlugin } from "../../core/plugin.ts"
+import type { GuestFile, Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
 
 /** A repo pane as the sandbox gets it: a terminal in the repo with its command typed in. */
 interface PaneInfo {
@@ -24,7 +24,7 @@ import stop from "./guest/stop.sh" with { type: "text" }
 export interface RexOptions {
   /** The rex CLI on this host. */
   readonly cli?: string
-  /** The port Rex is published on, on the workspace's tailnet name. */
+  /** The port Rex is published on, on the sandbox's tailnet name. */
   readonly port?: number
   readonly icon?: string
   /** Release channel of the Rex server installed in the image. */
@@ -57,17 +57,17 @@ const warmTls = async (url: string, say: (message: string) => void, timeoutSecon
   say(`warning: ${url} still has no valid certificate; the first connection may fail`)
 }
 
-/** The panes configured for the workspace's repos, each a shell in its repo. A preview has its
+/** The panes configured for the sandbox's repos, each a shell in its repo. A preview has its
  * own where the profile says so (the app as a reviewer should see it), else the same. */
-const panes = (ctx: WorkspaceContext): PaneInfo[] => {
-  const preview = ctx.workspace.kind === "preview" ? ctx.settings.preview.repoPanes : undefined
-  return ctx.workspace.repos.flatMap((repo) => {
+const panes = (ctx: SandboxContext): PaneInfo[] => {
+  const preview = ctx.sandbox.kind === "preview" ? ctx.settings.preview.repoPanes : undefined
+  return ctx.sandbox.repos.flatMap((repo) => {
     const list = preview && Object.hasOwn(preview, repo) ? preview[repo]! : Object.hasOwn(ctx.settings.repoPanes, repo) ? ctx.settings.repoPanes[repo]! : []
     return list.map((p) => ({ label: p.label, command: p.command, cwd: `/work/${repo}` }))
   })
 }
 
-export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): WorkspacePlugin => {
+export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): SandboxPlugin => {
   const port = options.port ?? 8443
   const channel = options.channel ?? "preview"
   let made: AppHosts | undefined
@@ -75,16 +75,16 @@ export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): Wor
   const hosts = () =>
     (made ??= overrides.hosts ?? appHosts({ cli: rexCli(expandHome(options.cli ?? DEFAULT_CLI)), icon: options.icon ?? "globe", relaunch: options.appRelaunch ?? true }))
   const warm = overrides.warmTls ?? warmTls
-  /** Labels of the workspaces removed by this command, taken out of Rex.app together in `finish`. */
+  /** Labels of the sandboxes removed by this command, taken out of Rex.app together in `finish`. */
   const removed: string[] = []
 
   /** Rex needs the tailnet: its server is published with Tailscale Serve. */
-  const tailnet = (ctx: WorkspaceContext) => (ctx.registry.network?.kind === "tailscale" ? ctx.registry.network : undefined)
-  /** Same as the workspace's tailnet device name, e.g. work-api. */
-  const label = (ctx: WorkspaceContext) => tailnet(ctx)?.hostname(ctx.workspace.name)
-  const endpoint = async (ctx: WorkspaceContext, sandbox: SandboxHandle) => {
+  const tailnet = (ctx: SandboxContext) => (ctx.registry.network?.kind === "tailscale" ? ctx.registry.network : undefined)
+  /** Same as the sandbox's tailnet device name, e.g. work-api. */
+  const label = (ctx: SandboxContext) => tailnet(ctx)?.hostname(ctx.sandbox.name)
+  const endpoint = async (ctx: SandboxContext, instance: Instance) => {
     const network = tailnet(ctx)
-    return network ? `${await network.url(ctx.workspace.name, sandbox)}:${port}` : undefined
+    return network ? `${await network.url(ctx.sandbox.name, instance)}:${port}` : undefined
   }
 
   return {
@@ -119,25 +119,25 @@ export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): Wor
         ],
       }
     },
-    // On every boot, not only when pairing: the app may not list the workspace any more, or not
+    // On every boot, not only when pairing: the app may not list the sandbox any more, or not
     // be connected to it.
-    ready: async (ctx, sandbox, { open }) => {
-      const url = await endpoint(ctx, sandbox)
+    ready: async (ctx, instance, { open }) => {
+      const url = await endpoint(ctx, instance)
       if (!url) return
       // Asked to leave this machine's apps alone (--no-open): say where it is instead.
       if (!open) return ctx.say(`Rex host ${label(ctx)} is at ${url}; not added to Rex.app`)
       await warm(url, ctx.say)
       await hosts().ensure(label(ctx)!, url, ctx.say)
     },
-    info: async (ctx, sandbox) => {
-      const url = await endpoint(ctx, sandbox)
+    info: async (ctx, instance) => {
+      const url = await endpoint(ctx, instance)
       return url ? [`Rex host ${label(ctx)}: ${url}`] : []
     },
     removed: (ctx) => {
       const name = label(ctx)
       if (name && !removed.includes(name)) removed.push(name)
     },
-    // One quit and relaunch of Rex.app for all the workspaces a command removed.
+    // One quit and relaunch of Rex.app for all the sandboxes a command removed.
     finish: async (ctx) => {
       if (removed.length) await hosts().remove(removed.splice(0), ctx.say)
     },

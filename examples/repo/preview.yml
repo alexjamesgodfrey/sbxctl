@@ -1,4 +1,4 @@
-# <repo>/.github/workflows/preview.yml: a preview workspace per pull request, made by CI.
+# <repo>/.github/workflows/preview.yml: a preview per pull request, made by CI.
 #
 # The runner is a broker host like a developer's machine. It needs what one has:
 #   SBX_CONFIG_TOML   a ~/.config/sbx/config.toml with the profile the repo's profile extends

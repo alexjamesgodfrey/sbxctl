@@ -1,7 +1,7 @@
 # Testing sbx end to end
 
 Two parts. [Without a cloud account](#without-a-cloud-account) runs the lifecycle on local Docker and
-needs only Bun and Docker. The rest is the full checklist on Modal: a workspace that shows up in T3 and
+needs only Bun and Docker. The rest is the full checklist on Modal: a sandbox that shows up in T3 and
 Rex, with credentials kept outside it.
 
 The unit tests are separate: `bun test`, and for the edge sidecar's signer
@@ -9,7 +9,7 @@ The unit tests are separate: `bun test`, and for the edge sidecar's signer
 
 ## Without a cloud account
 
-A workspace as a container on this machine: no Modal, no tailnet, no credentials. It exercises create,
+A sandbox as a container on this machine: no Modal, no tailnet, no credentials. It exercises create,
 run, setup scripts, sleep, wake, the reaper and remove, and it is the quick way to try a plugin of your
 own. Allow about 10 minutes, most of it the first image build. Docker must be running.
 
@@ -38,13 +38,13 @@ sbx profile ls                             # local · local Docker · nvim, slee
 sbx doctor                                 # "local Docker: credentials work", "sleep: after 2m without use; sandboxes put themselves to sleep" … ready
 sbx plan t1 --repo octocat/Hello-World     # what the sandbox will be made of; creates nothing
 ```
-The plan lists the image layers (`base, node, cli-tools, nvim`) and the boot steps (`50-nvim 60-workspace`).
+The plan lists the image layers (`base, node, cli-tools, nvim`) and the boot steps (`50-nvim 60-repos`).
 
 ### Create, use, sleep, wake
 ```sh
 sbx up t1 --repo octocat/Hello-World
 ```
-Expect `created workspace t1 in profile local`, `building the image (the first build takes several
+Expect `created sandbox t1 in profile local`, `building the image (the first build takes several
 minutes)`, then `booting`, `cloning`, `ready`, and a last line with the container's id and
 `/work/Hello-World`.
 
@@ -52,8 +52,8 @@ minutes)`, then `booting`, `cloning`, `ready`, and a last line with the containe
 | --- | --- |
 | `sbx ls` | `t1`, profile `local`, `awake` |
 | `sbx run t1 -- 'hostname; whoami; ls /work/Hello-World'` | `t1`, `root`, `README` |
-| `docker ps --filter label=sbxctl=1` | one container, `ws-t1` |
-| `sbx logs t1` | the boot log, with `[sbx] step nvim: … ms` and `[sbx] step workspace: … ms` |
+| `docker ps --filter label=sbxctl=1` | one container, `sbx-t1` |
+| `sbx logs t1` | the boot log, with `[sbx] step nvim: … ms` and `[sbx] step repos: … ms` |
 | `sbx run t1 -- 'echo kept > /work/Hello-World/NOTE.md'` then `sbx sleep t1` | `t1 asleep (snapshot sha256:…)`; `docker ps` no longer lists it, `docker images sbxctl-snapshot` has the snapshot |
 | `sbx up t1` | `waking t1`, ready in seconds, no clone |
 | `sbx run t1 -- cat /work/Hello-World/NOTE.md` | `kept` |
@@ -77,7 +77,7 @@ The same goes for `aws()`, `docker()`, `tunnel()`, `egressHeader()` and `codex({
 Take it out again.
 
 ### A plugin of your own
-The example plugin clones a repo of dotfiles into every workspace. From the sbxctl checkout:
+The example plugin clones a repo of dotfiles into every sandbox. From the sbxctl checkout:
 ```sh
 mkdir -p "$SBX_CONFIG_DIR/plugins" && cp -R examples/plugin-dotfiles "$SBX_CONFIG_DIR/plugins/dotfiles"
 ```
@@ -86,15 +86,15 @@ In the config, add `import { dotfiles } from "./plugins/dotfiles/index.ts"` and
 
 | Command | Expect |
 | --- | --- |
-| `sbx plan t1` | boot steps: `50-nvim 60-workspace 62-dotfiles` |
-| `sbx sleep t1 && sbx up t1` | the plugin reaches the existing workspace on its next wake |
+| `sbx plan t1` | boot steps: `50-nvim 60-repos 62-dotfiles` |
+| `sbx sleep t1 && sbx up t1` | the plugin reaches the existing sandbox on its next wake |
 | `sbx run t1 -- ls /root/.dotfiles` | the repo's files |
 | remove `dotfiles(…)` from the config, `sbx sleep t1 && sbx up t1`, `sbx logs t1` | `[sbx] dotfiles is no longer enabled; cleaning up`, and `/root/.dotfiles` is gone |
 
 [docs/plugins.md](docs/plugins.md) explains what the plugin does and how to write one.
 
 ### Sleeping by itself
-The workspace sleeps after two minutes without use, with nothing running on this side.
+The sandbox sleeps after two minutes without use, with nothing running on this side.
 
 | Command | Expect |
 | --- | --- |
@@ -124,7 +124,7 @@ as() { (cd /tmp/sbx-try/repo && SBX_USER=$1 SBX_CONFIG_DIR=/tmp/sbx-try/$1/confi
 | --- | --- |
 | `as dana up box` | refused: `this repo has a sandbox config … that this machine has not been told to trust` |
 | `as dana trust` | `hello: local Docker, built on your profile local, shared`, and why it is trusted only as it is: a `config.ts` is code |
-| `as dana up box` | `created workspace box in profile hello`: the repo's profile is the default here, and its repo is the one cloned |
+| `as dana up box` | `created sandbox box in profile hello`: the repo's profile is the default here, and its repo is the one cloned |
 | `as eli trust`, then `as eli ls` | `box`, profile `hello`, `awake`, by `dana`: Eli's machine had never heard of it |
 | `as eli up box` | `box is already awake`: no second container |
 | `as eli sleep box`, then `as dana ls` | `asleep` on Dana's side too |
@@ -148,16 +148,16 @@ Run everything on the broker host, after the [Setup](README.md#setup) steps, wit
 saying ready. Below, `P` is a profile, `<prefix>` its hostname prefix (`P-` by default) and `<tailnet>`
 your tailnet's name (`example.ts.net`). Allow about 20 minutes.
 
-## 1. Create a workspace
+## 1. Create a sandbox
 ```sh
 sbx plan t1 -p P --repo https://github.com/octocat/Hello-World    # optional: what it will be made of
 sbx up t1 -p P --repo https://github.com/octocat/Hello-World
 ```
 The first run builds the image (3–5 min). Expect, in order: `booting`, `cloning`, `starting-t3`, `ready`,
 perhaps a wait for the new device's HTTPS certificate, the T3 pairing,
-`Rex.app is connected to <prefix>t1`, and the workspace URL.
+`Rex.app is connected to <prefix>t1`, and the sandbox URL.
 
-Failure? `sbx up` prints the end of the boot log and leaves the sandbox running. `sbx logs t1` (the boot
+Failure? `sbx up` prints the end of the boot log and leaves the instance running. `sbx logs t1` (the boot
 with the time each step took, T3, tailscaled), and the Modal dashboard: P's Modal workspace, its
 environment, app `sbx`. `sbx rm t1` to start over.
 
@@ -185,7 +185,7 @@ terminal (or `sbx run t1 -- '…'`):
 | `timeout 6 tailscale nc <model-host> 22 </dev/null \|\| echo blocked` | `blocked` |
 | `timeout 6 tailscale nc <broker-host> 22 </dev/null \|\| echo blocked` | `blocked` (none of your machines) |
 
-On the broker host, `sbx plan t1 --json | jq .sandbox.env` prints every environment value the sandbox is
+On the broker host, `sbx plan t1 --json | jq .spec.env` prints every environment value the sandbox is
 created with: placeholders and settings, no credential. On the model host, the proxy's own log has a
 line for each model request.
 
@@ -200,11 +200,11 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
 
 ## 5. Sleeping by itself
 1. Set `[defaults.sleep] idle_minutes = 3` in `~/.config/sbx/config.toml` (`sleep({ idleMinutes: 3 })` in
-   `sbxctl.config.ts`), then `sbx sleep t1 && sbx up t1` so the workspace gets the setting.
+   `sbxctl.config.ts`), then `sbx sleep t1 && sbx up t1` so the sandbox gets the setting.
 2. `sbx activity t1` lists what counts as use (`t3`, `claude`, `codex`, `pane:…`, `tty:…`) and ends
    with `stays awake: last used … ago (…); sleeps after 3m without use`. Send a message in T3: while the
    thread runs it says `stays awake: in use (t3)`.
-3. Leave it alone. Three minutes after the last use the sandbox stops by itself; you can close the
+3. Leave it alone. Three minutes after the last use the sandbox goes to sleep by itself; you can close the
    laptop for this. `sbx reap` (the reaper, if you run it) then says `t1 went to sleep by itself
    (snapshot …)`, and `sbx ls` shows `asleep`.
 4. `sbx up t1`, then `sbx run t1 -- tail -5 /var/log/sbx-sleep.log` shows why and when it went.
@@ -229,7 +229,7 @@ With `[sleep] self = false`, or on a provider without exit snapshots, step 3 nee
   `sbx run t1 -- 'command -v codex || echo gone'` prints `gone`, and its T3 provider and Rex pane are
   off. Turn it back on, sleep and wake: `codex` is back.
 
-## 7. In a repo: shared workspaces and previews (optional)
+## 7. In a repo: shared sandboxes and previews (optional)
 In a checkout of a repo you can push to, with the `gh` CLI signed in:
 
 1. Add `.sbxctl/config.toml` ([examples/repo/config.toml](examples/repo/config.toml)) with `extends`
@@ -242,7 +242,7 @@ In a checkout of a repo you can push to, with the `gh` CLI signed in:
 4. A second person: on another machine with access to the same Modal environment and tailnet (or here
    with `SBX_USER=other SBX_STATE_DIR=/tmp/other-state`), `sbx trust` and `sbx ls` in the checkout show
    `t2`; `sbx sleep t2` there turns it `asleep` in your `sbx ls` too.
-5. `sbx preview` on the branch: a workspace `br-<branch>` (or `pr-<number>`), not added to T3 or Rex.
+5. `sbx preview` on the branch: a sandbox `br-<branch>` (or `pr-<number>`), not added to T3 or Rex.
    `sbx url <name>` prints the port's address, and it answers from your machine. `sbx activity <name>`
    lists `port:<name>` while something is connected.
 6. Push a commit and run `sbx preview` again: `sleeping <name> (updating to <branch>)`, then a wake;
@@ -250,25 +250,25 @@ In a checkout of a repo you can push to, with the `gh` CLI signed in:
 7. `sbx preview ls`, then `sbx preview rm <name>` and `sbx rm t2`.
 
 ## 8. Remove it
-1. `sbx rm t1` refuses while T3 still lists threads, and names them. Archive them in T3 (the workspace
+1. `sbx rm t1` refuses while T3 still lists threads, and names them. Archive them in T3 (the sandbox
    must be awake: asleep, `sbx rm` can't check and refuses too) or pass `--force`.
-2. It deletes the sandbox, its snapshots, its tailnet devices and the Rex host, and keeps the transcripts
-   in `~/.local/state/sbx/archive/t1/`.
+2. It deletes the running instance, the snapshots, the tailnet devices and the Rex host, and keeps the
+   transcripts in `~/.local/state/sbx/archive/t1/`.
 3. T3 → Settings → Connections → remove `<prefix>t1` (T3 can't do this for you).
 
 ## Where to look
 | What | Where |
 | --- | --- |
-| What a workspace's sandbox is made of | `sbx plan NAME` (`--json` for everything) |
+| What a sandbox is made of | `sbx plan NAME` (`--json` for everything) |
 | Is a profile ready | `sbx doctor -p P` |
-| Boot (with each step's time), T3 and Tailscale logs in a workspace | `sbx logs NAME` |
+| Boot (with each step's time), T3 and Tailscale logs in a sandbox | `sbx logs NAME` |
 | Setup scripts | `sbx run NAME -- cat /var/log/sbx-setup.log` |
 | First-boot layout and threads | `sbx run NAME -- cat /var/log/sbx-welcome.log` |
 | Repo panes | `sbx run NAME -- cat /var/log/sbx-panes.log` |
 | Docker | `sbx run NAME -- tail /var/log/dockerd.log` |
 | What sleep stopped, and when | `sbx run NAME -- tail /var/log/sbx-stop.log` |
-| Rex server log in a workspace | `sbx run NAME -- tail -50 /var/log/rex.log` |
+| Rex server log in a sandbox | `sbx run NAME -- tail -50 /var/log/rex.log` |
 | Reaper | `~/.local/state/sbx/reap.log` (broker host) |
 | Model requests | your model proxy's log (model host) |
-| AWS edge | Modal dashboard → app `sbx` → the sandbox → container `edge` |
-| Workspaces | `sbx ls`, `sbx tui`; Modal dashboard → P's workspace / environment / `sbx` |
+| AWS edge | Modal dashboard → app `sbx` → the Sandbox `sbx-NAME` → container `edge` |
+| Sandboxes | `sbx ls`, `sbx tui`; Modal dashboard → P's Modal workspace / environment / app `sbx` |

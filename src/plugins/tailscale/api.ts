@@ -50,8 +50,8 @@ const keyRequest = (tag: string, options: { ephemeral: boolean; preauthorized: b
   description: options.description.slice(0, 50),
 })
 
-export const mintAuthKey = async (access: TailnetAccess, workspace: string): Promise<string> =>
-  (await call(access, "POST", "/tailnet/-/keys", keyRequest(access.tag, { ephemeral: false, preauthorized: true, expirySeconds: 900, description: `sbx ${workspace}` }))).key
+export const mintAuthKey = async (access: TailnetAccess, sandbox: string): Promise<string> =>
+  (await call(access, "POST", "/tailnet/-/keys", keyRequest(access.tag, { ephemeral: false, preauthorized: true, expirySeconds: 900, description: `sbx ${sandbox}` }))).key
 
 export const deleteDevice = (access: TailnetAccess, nodeId: string): Promise<void> => call(access, "DELETE", `/device/${nodeId}`)
 

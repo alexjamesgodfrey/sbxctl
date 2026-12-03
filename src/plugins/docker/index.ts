@@ -1,16 +1,16 @@
 /**
- * Docker inside the workspace: Docker Engine with the buildx and compose plugins. dockerd starts
+ * Docker inside the sandbox: Docker Engine with the buildx and compose plugins. dockerd starts
  * on every boot; before a sleep the running containers and dockerd stop cleanly, and on wake
- * those containers start again. A workspace whose snapshot predates the plugin installs Docker on
+ * those containers start again. A sandbox whose snapshot predates the plugin installs Docker on
  * its next boot. Needs a real kernel, so it asks the provider for the VM runtime.
  */
 import { fileStep } from "../../core/image.ts"
-import type { WorkspacePlugin } from "../../core/plugin.ts"
+import type { SandboxPlugin } from "../../core/plugin.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import dockerSh from "./guest/docker.sh" with { type: "text" }
 import stop from "./guest/stop.sh" with { type: "text" }
 
-export const docker = (): WorkspacePlugin => ({
+export const docker = (): SandboxPlugin => ({
   id: "docker",
   kind: "feature",
   requires: ["runtime.vm"],

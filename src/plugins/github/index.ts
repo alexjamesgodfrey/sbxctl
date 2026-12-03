@@ -4,14 +4,14 @@
  * with no credential helper; `GH_TOKEN` inside is a placeholder.
  */
 import { self } from "../../core/self.ts"
-import type { Finding, WorkspacePlugin } from "../../core/plugin.ts"
+import type { Finding, SandboxPlugin } from "../../core/plugin.ts"
 
 export interface GithubOptions {
   /** The provider secret holding GITHUB_TOKEN and GITHUB_BASIC (`sbx secret github`). */
   readonly secret?: string
 }
 
-export const github = (options: GithubOptions = {}): WorkspacePlugin => {
+export const github = (options: GithubOptions = {}): SandboxPlugin => {
   const secret = options.secret ?? "sbx-github"
   return {
     id: "github",

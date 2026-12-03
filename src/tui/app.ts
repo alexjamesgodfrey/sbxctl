@@ -1,10 +1,10 @@
 /**
  * The TUI itself: one state object, redrawn whole after anything changes it. Everything outside
- * comes in as `deps` (the workspaces, the profiles, running a command, reading a workspace, the
+ * comes in as `deps` (the sandboxes, the profiles, running a command, reading a sandbox, the
  * clock), so the same app runs against the real CLI (live.ts) and against fakes in tests.
  */
 import type { CliRenderer } from "@opentui/core"
-import type { Workspace } from "../core/state.ts"
+import type { Sandbox } from "../core/state.ts"
 import {
   appendOutput,
   type Effect,
@@ -24,12 +24,12 @@ import {
 import { boundScroll, view } from "./view.ts"
 
 export interface TuiDeps {
-  /** Every workspace in the local state. Cheap: it is read again every few seconds. */
-  loadWorkspaces(): Promise<Workspace[]>
+  /** Every sandbox in the local state. Cheap: it is read again every few seconds. */
+  loadSandboxes(): Promise<Sandbox[]>
   loadProfiles(): Promise<Profiles>
   /** Run the CLI with these arguments, calling `onLine` for each line it prints; resolves to its exit code. */
   run(command: string[], onLine: (line: string) => void): Promise<number>
-  /** What runs in an awake workspace. One command in its sandbox, so only ever on request. */
+  /** What runs in an awake sandbox. One command run inside it, so only ever on request. */
   inspect(name: string): Promise<LiveDetails>
   now(): number
 }
@@ -37,9 +37,9 @@ export interface TuiDeps {
 export interface TuiApp {
   state: TuiState
   draw(): void
-  /** Read the configuration and the workspaces again, and show that it is being done. */
+  /** Read the configuration and the sandboxes again, and show that it is being done. */
   refresh(): Promise<void>
-  /** Read the workspaces again, quietly. */
+  /** Read the sandboxes again, quietly. */
   reread(): Promise<void>
   press(key: Pressed): Promise<void>
   paste(text: string): void
@@ -126,19 +126,19 @@ export const createTui = (renderer: CliRenderer, deps: TuiDeps, options: { onQui
     state.loading = true
     animate()
     draw()
-    const [workspaces, profiles] = await Promise.allSettled([deps.loadWorkspaces(), deps.loadProfiles()])
+    const [sandboxes, profiles] = await Promise.allSettled([deps.loadSandboxes(), deps.loadProfiles()])
     state.loading = false
     state.unread = {
-      workspaces: workspaces.status === "rejected" ? `Could not read the workspaces: ${said(workspaces.reason)}` : null,
+      sandboxes: sandboxes.status === "rejected" ? `Could not read the sandboxes: ${said(sandboxes.reason)}` : null,
       profiles: profiles.status === "rejected" ? `Could not read the configuration: ${said(profiles.reason)}` : null,
     }
-    if (workspaces.status === "fulfilled") loaded(state, workspaces.value, profiles.status === "fulfilled" ? profiles.value : undefined)
+    if (sandboxes.status === "fulfilled") loaded(state, sandboxes.value, profiles.status === "fulfilled" ? profiles.value : undefined)
     draw()
   }
 
   const reread = async () => {
     try {
-      loaded(state, await deps.loadWorkspaces())
+      loaded(state, await deps.loadSandboxes())
     } catch {
       // The state is busy for a moment, or gone: the list stays as it was until a read works.
       return
@@ -181,15 +181,15 @@ export const createTui = (renderer: CliRenderer, deps: TuiDeps, options: { onQui
     })())
   }
 
-  const read = (workspace: string) => {
-    state.live[workspace] = { status: "reading", since: deps.now() }
+  const read = (sandbox: string) => {
+    state.live[sandbox] = { status: "reading", since: deps.now() }
     animate()
-    const reading = deps.inspect(workspace).then(
+    const reading = deps.inspect(sandbox).then(
       (details) => {
-        state.live[workspace] = { status: "read", at: deps.now(), details }
+        state.live[sandbox] = { status: "read", at: deps.now(), details }
       },
       (error) => {
-        state.live[workspace] = { status: "failed", at: deps.now(), error: said(error) }
+        state.live[sandbox] = { status: "failed", at: deps.now(), error: said(error) }
       },
     )
     track(reading.then(draw))
@@ -212,7 +212,7 @@ export const createTui = (renderer: CliRenderer, deps: TuiDeps, options: { onQui
       return
     }
     if (effect.kind === "run") execute(effect)
-    if (effect.kind === "inspect") read(effect.workspace)
+    if (effect.kind === "inspect") read(effect.sandbox)
     draw()
   }
 

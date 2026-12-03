@@ -1,10 +1,10 @@
 /**
- * The workspace itself: the base image every profile shares, the repos cloned into /work, and
+ * The base of every sandbox: the image every profile shares, the repos cloned into /work, and
  * the setup scripts. Always part of a profile; it uses the same plugin interface as the rest.
  *
  * Setup scripts run inside the sandbox on every boot, in this order:
- *   <profile dir>/setup.sh                 yours, on the broker host: in /root, every workspace
- *   /work/<repo>/.sbxctl/setup.sh          the repo's own, as checked out in the workspace
+ *   <profile dir>/setup.sh                 yours, on the broker host: in /root, every sandbox
+ *   /work/<repo>/.sbxctl/setup.sh          the repo's own, as checked out in the sandbox
  *   <profile dir>/repos/<repo>/setup.sh    yours for that repo, on the broker host
  * A repo's own script is shared by everyone who uses the repo and follows the branch that is
  * checked out, which is what a preview of that branch needs.
@@ -12,27 +12,27 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { repoUrl } from "../../core/host.ts"
-import type { Finding, GuestFile, ProfileContext, WorkspaceInfo, WorkspacePlugin } from "../../core/plugin.ts"
+import type { Finding, GuestFile, ProfileContext, SandboxInfo, SandboxPlugin } from "../../core/plugin.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import postSetup from "./guest/post-setup.sh" with { type: "text" }
 import runSetup from "./guest/run-setup.sh" with { type: "text" }
 
 export const BASE_IMAGE = "python:3.12-slim-bookworm"
 
-/** Your setup scripts that apply to a workspace, with the runner (which also runs the repos' own). */
-export const setupFiles = (ctx: ProfileContext, workspace: WorkspaceInfo): GuestFile[] => {
+/** Your setup scripts that apply to a sandbox, with the runner (which also runs the repos' own). */
+export const setupFiles = (ctx: ProfileContext, sandbox: SandboxInfo): GuestFile[] => {
   const files: GuestFile[] = [{ path: "/run/sbx/run-setup.sh", content: runSetup, mode: "700" }]
   const profile = join(ctx.profile.dir, "setup.sh")
   if (existsSync(profile)) files.push({ path: "/run/sbx/setup/profile.sh", content: readFileSync(profile, "utf8"), mode: "700" })
-  for (const repo of workspace.repos) {
+  for (const repo of sandbox.repos) {
     const script = join(ctx.profile.dir, "repos", repo, "setup.sh")
     if (existsSync(script)) files.push({ path: `/run/sbx/setup/repo/${repo}.sh`, content: readFileSync(script, "utf8"), mode: "700" })
   }
   return files
 }
 
-export const workspace = (): WorkspacePlugin => ({
-  id: "workspace",
+export const base = (): SandboxPlugin => ({
+  id: "base",
   kind: "feature",
   doctor: (ctx): Finding[] => {
     const profile = join(ctx.profile.dir, "setup.sh")
@@ -47,7 +47,7 @@ export const workspace = (): WorkspacePlugin => ({
     ]
   },
   // Generic: nothing about any particular repo. Project dependencies are installed by setup
-  // scripts or agents, and the workspace snapshot keeps them.
+  // scripts or agents, and the sandbox's snapshot keeps them.
   image: (ctx) => [
     // The profile's own layer comes last, so changing it rebuilds nothing else.
     ...(ctx.settings.image.length ? [{ id: "profile", order: 90, commands: [...ctx.settings.image] }] : []),
@@ -76,17 +76,17 @@ export const workspace = (): WorkspacePlugin => ({
     },
   ],
   guest: (ctx) => {
-    const setup = setupFiles(ctx, ctx.workspace)
+    const setup = setupFiles(ctx, ctx.sandbox)
     return {
       env: {
         SBX_EXTRA_REPOS: ctx.settings.repos.map(repoUrl).join(" "),
-        SBX_REPO_DIRS: ctx.workspace.repos.map((r) => `/work/${r}`).join(" "),
+        SBX_REPO_DIRS: ctx.sandbox.repos.map((r) => `/work/${r}`).join(" "),
         SBX_GIT_NAME: ctx.settings.git.name,
         SBX_GIT_EMAIL: ctx.settings.git.email,
       },
       files: setup,
       steps: [
-        { kind: "boot", order: 60, name: "workspace", script: boot },
+        { kind: "boot", order: 60, name: "repos", script: boot },
         { kind: "post", order: 10, name: "setup", script: postSetup },
       ],
     }

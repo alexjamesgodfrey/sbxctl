@@ -1,13 +1,13 @@
 /**
  * The TUI (src/tui), driven the way a person drives it: keys pressed on a made-up setup
  * (src/tui/fixtures.ts), then what the screen says and which `sbx` commands it would have run.
- * Every dependency is a fake (src/tui/preview.ts): no terminal, no clock, no CLI, no workspace.
+ * Every dependency is a fake (src/tui/preview.ts): no terminal, no clock, no CLI, no sandbox.
  */
 import { describe, expect, test } from "bun:test"
 import { createTestRenderer } from "@opentui/core/testing"
-import { newWorkspace, profileActions, workspaceActions } from "../src/tui/actions.ts"
+import { newSandbox, profileActions, sandboxActions } from "../src/tui/actions.ts"
 import { createTui, type TuiDeps } from "../src/tui/app.ts"
-import { bareDetails, BROKEN, liveDetails, NOW, profiles, workspaces } from "../src/tui/fixtures.ts"
+import { bareDetails, BROKEN, liveDetails, NOW, profiles, sandboxes } from "../src/tui/fixtures.ts"
 import { matches } from "../src/tui/fuzzy.ts"
 import { fixtureWorld, ON, renderScenario, SCENARIOS, type Scenario, type World } from "../src/tui/preview.ts"
 import { shortRepo } from "../src/tui/state.ts"
@@ -22,12 +22,12 @@ const render = (from: string | Scenario, more: Keys = [], width = 120, height = 
   return renderScenario({ ...base, keys: [...base.keys, ...more] }, width, height)
 }
 const WAIT = { wait: "work" } as const
-const byName = (name: string) => workspaces().find((ws) => ws.name === name)!
-const ids = (name: string) => workspaceActions(byName(name)).map((action) => action.id)
+const byName = (name: string) => sandboxes().find((sandbox) => sandbox.name === name)!
+const ids = (name: string) => sandboxActions(byName(name)).map((action) => action.id)
 /** The fake setup with one part of it broken. */
 const failing = (deps: Partial<TuiDeps>, ...steps: Keys) => renderScenario(keys(...steps), 120, 34, fixtureWorld(), deps)
 
-describe("the workspace list", () => {
+describe("the sandbox list", () => {
   test("every scenario draws without logging anything", async () => {
     for (const s of SCENARIOS) {
       const { text, logs } = await render(s)
@@ -36,19 +36,19 @@ describe("the workspace list", () => {
     }
   })
 
-  test("groups the workspaces by profile, the default one first and marked", async () => {
-    const { text } = await render("workspaces")
+  test("groups the sandboxes by profile, the default one first and marked", async () => {
+    const { text } = await render("sandboxes")
     const rows = text.split("\n")
     const at = (part: string) => rows.findIndex((row) => row.includes(part))
     expect(at("work · default  Modal acme/dev")).toBeGreaterThan(0)
     expect(at("personal  Modal jdoe/main")).toBeGreaterThan(at("work · default"))
     expect(at("○ web")).toBeLessThan(at("personal  Modal"))
     expect(at("○ blog")).toBeGreaterThan(at("personal  Modal"))
-    expect(text).toContain("5 workspaces · 1 awake · 1 crashed")
+    expect(text).toContain("5 sandboxes · 1 awake · 1 crashed")
   })
 
   test("gives each row its status mark, status, how long ago, and short repo", async () => {
-    const { text } = await render("workspaces")
+    const { text } = await render("sandboxes")
     expect(text).toMatch(/› ● api +awake +2h ago +acme\/api/)
     expect(text).toMatch(/✗ render +crashed +3d ago +acme\/render-farm/)
     expect(text).toMatch(/○ web +asleep +3h ago +acme\/web/)
@@ -56,12 +56,12 @@ describe("the workspace list", () => {
     expect(text).toMatch(/◇ notes +new +6m ago +—/)
   })
 
-  test("shows the selected workspace's record beside it", async () => {
-    const { text } = await render("workspaces")
+  test("shows the selected sandbox's record beside it", async () => {
+    const { text } = await render("sandboxes")
     expect(text).toContain("● awake · woke 2h ago")
     expect(text).toMatch(/Profile +work · Modal acme\/dev/)
     expect(text).toMatch(/Workdir +\/work\/api/)
-    expect(text).toMatch(/Sandbox +sb-01FIXTURE0SANDBOX000000001/)
+    expect(text).toMatch(/Instance +sb-01FIXTURE0SANDBOX000000001/)
     expect(text).toMatch(/Snapshot +im-01FIXTURE0SNAPSHOT00000001 · 1 older/)
     expect(text).toMatch(/Created +9d ago/)
     expect(text).toMatch(/Slept +20h ago/)
@@ -71,30 +71,30 @@ describe("the workspace list", () => {
 
   test("moving the cursor changes the details", async () => {
     const { text, app } = await render(keys(...ON.web))
-    expect(app.state.selected.workspace).toBe("web")
+    expect(app.state.selected.sandbox).toBe("web")
     expect(text).toContain("○ asleep · slept 3h ago")
     expect(text).toMatch(/Branch +redesign/)
-    expect(text).toMatch(/Sandbox +— none running/)
+    expect(text).toMatch(/Instance +— none running/)
     expect(text).not.toContain("sb-01FIXTURE0SANDBOX000000001")
     const end = await render(keys("G"))
-    expect(end.app.state.selected.workspace).toBe("notes")
+    expect(end.app.state.selected.sandbox).toBe("notes")
     expect(end.text).toContain("◇ new · never booted")
     expect(end.text).toMatch(/Repo +— none/)
-    expect((await render(keys("G", "g", "k"))).app.state.selected.workspace).toBe("api")
+    expect((await render(keys("G", "g", "k"))).app.state.selected.sandbox).toBe("api")
   })
 
-  test("a workspace whose profile is gone, or does not resolve, says so", async () => {
+  test("a sandbox whose profile is gone, or does not resolve, says so", async () => {
     const world = fixtureWorld()
-    world.workspaces.push({ ...byName("web"), name: "old", profile: "retired" }, { ...byName("web"), name: "probe", profile: "lab" })
+    world.sandboxes.push({ ...byName("web"), name: "old", profile: "retired" }, { ...byName("web"), name: "probe", profile: "lab" })
     const { text } = await renderScenario(keys(), 120, 34, world)
     expect(text).toContain("retired  not in the configuration")
     expect(text).toContain("lab  ✗ does not resolve")
   })
 
-  test("with no workspaces it says how to make one", async () => {
-    const { text } = await renderScenario(keys(), 120, 34, { ...fixtureWorld(), workspaces: [] })
-    expect(text).toContain("No workspaces yet. Press n to create one.")
-    expect(text).toContain("0 workspaces · none awake")
+  test("with no sandboxes it says how to make one", async () => {
+    const { text } = await renderScenario(keys(), 120, 34, { ...fixtureWorld(), sandboxes: [] })
+    expect(text).toContain("No sandboxes yet. Press n to create one.")
+    expect(text).toContain("0 sandboxes · none awake")
   })
 })
 
@@ -114,7 +114,7 @@ describe("the filter", () => {
     expect(text).toContain("› ○ blog")
     expect(text).not.toContain("○ web")
     expect(text).not.toContain("work · default")
-    expect(app.state.selected.workspace).toBe("blog")
+    expect(app.state.selected.sandbox).toBe("blog")
   })
 
   test("matches a profile or a repo too", async () => {
@@ -123,15 +123,15 @@ describe("the filter", () => {
     expect(personal.text).toContain("◇ notes")
     expect(personal.text).not.toContain("● api")
     const repo = await render(keys("/", { type: "farm" }))
-    expect(repo.app.state.selected.workspace).toBe("render")
+    expect(repo.app.state.selected.sandbox).toBe("render")
   })
 
-  test("enter keeps it and the keys act on the workspace found", async () => {
+  test("enter keeps it and the keys act on the sandbox found", async () => {
     const { text, app } = await render("filter", ["return"])
     expect(app.state.filter.typing).toBe(false)
     expect(text).toContain("esc clears the filter")
     const opened = await render("filter", ["return", "return"])
-    expect(opened.app.state.screen).toEqual({ name: "workspace", workspace: "blog" })
+    expect(opened.app.state.screen).toEqual({ name: "sandbox", sandbox: "blog" })
   })
 
   test("esc clears it, typing or not, and the cursor stays where it was", async () => {
@@ -139,25 +139,25 @@ describe("the filter", () => {
       const { text, app } = await render("filter", more)
       expect(app.state.filter.buffer).toBe("")
       expect(text).toContain("○ web")
-      expect(app.state.selected.workspace).toBe("blog")
+      expect(app.state.selected.sandbox).toBe("blog")
     }
   })
 
   test("says so when nothing matches", async () => {
     const { text, app } = await render(keys("/", { type: "zzz" }))
     expect(text).toContain("Nothing matches the filter.")
-    expect(app.state.selected.workspace).toBeNull()
+    expect(app.state.selected.sandbox).toBeNull()
   })
 
   test("takes pasted text", async () => {
     const { app } = await render(keys("/", { type: "b" }))
     app.paste("log")
     expect(app.state.filter.buffer).toBe("blog")
-    expect(app.state.selected.workspace).toBe("blog")
+    expect(app.state.selected.sandbox).toBe("blog")
   })
 })
 
-describe("actions on a workspace", () => {
+describe("actions on a sandbox", () => {
   test("offer only what its status allows", () => {
     expect(ids("api")).toEqual(["sleep", "pair", "setup", "logs", "activity", "plan", "remove"])
     expect(ids("web")).toEqual(["wake", "plan", "remove"])
@@ -165,8 +165,8 @@ describe("actions on a workspace", () => {
     expect(ids("render")).toEqual(["wake", "plan", "remove"])
   })
 
-  test("are listed with their keys for the workspace under the cursor", async () => {
-    const awake = await render("workspaces")
+  test("are listed with their keys for the sandbox under the cursor", async () => {
+    const awake = await render("sandboxes")
     expect(awake.text).toMatch(/s +Sleep/)
     expect(awake.text).toMatch(/l +Logs/)
     expect(awake.text).not.toMatch(/w +Wake/)
@@ -206,7 +206,7 @@ describe("actions on a workspace", () => {
     expect(app.state.run).toBeNull()
   })
 
-  test("each builds exactly its command for the selected workspace", async () => {
+  test("each builds exactly its command for the selected sandbox", async () => {
     const cases: [Keys, string[]][] = [
       [[...ON.web, "w", "y"], ["up", "web"]],
       [[...ON.notes, "w", "y"], ["up", "notes"]],
@@ -242,39 +242,39 @@ describe("actions on a workspace", () => {
       const { app, ran } = await render("confirm-wake", [...more, WAIT])
       expect(app.state.modal, more.join(" ")).toBeNull()
       expect(ran, more.join(" ")).toEqual([])
-      expect(app.state.screen).toEqual({ name: "workspaces" })
+      expect(app.state.screen).toEqual({ name: "sandboxes" })
     }
     expect((await render("confirm-wake", ["return", WAIT])).ran).toEqual([["up", "web"]])
   })
 
-  test("an open workspace lists its actions under the cursor, with what the chosen one does", async () => {
-    const { text, app } = await render("workspace")
-    expect(app.state.screen).toEqual({ name: "workspace", workspace: "api" })
+  test("an open sandbox lists its actions under the cursor, with what the chosen one does", async () => {
+    const { text, app } = await render("sandbox")
+    expect(app.state.screen).toEqual({ name: "sandbox", sandbox: "api" })
     expect(text).toContain("╭─ api ")
     expect(text).toMatch(/› s +Sleep/)
     expect(text).toContain("Copies api's thread transcripts to this machine")
-    const logs = await render("workspace", ["down", "down", "down"])
+    const logs = await render("sandbox", ["down", "down", "down"])
     expect(logs.text).toMatch(/› l +Logs/)
     expect(logs.text).toContain("Changes nothing.")
-    expect((await render("workspace", ["down", "down", "down", "return", WAIT])).ran).toEqual([["logs", "api"]])
-    expect((await render("workspace", ["return", "y", WAIT])).ran).toEqual([["sleep", "api"]])
-    const last = await render("workspace", ["G"])
+    expect((await render("sandbox", ["down", "down", "down", "return", WAIT])).ran).toEqual([["logs", "api"]])
+    expect((await render("sandbox", ["return", "y", WAIT])).ran).toEqual([["sleep", "api"]])
+    const last = await render("sandbox", ["G"])
     expect(last.text).toMatch(/› x +Remove…/)
   })
 
   test("its keys work there too, and esc returns to the list with the cursor on it", async () => {
     expect((await render(keys(...ON.web, "return", "w", "y", WAIT))).ran).toEqual([["up", "web"]])
     const back = await render(keys(...ON.web, "return", "escape"))
-    expect(back.app.state.screen).toEqual({ name: "workspaces" })
-    expect(back.app.state.selected.workspace).toBe("web")
+    expect(back.app.state.screen).toEqual({ name: "sandboxes" })
+    expect(back.app.state.selected.sandbox).toBe("web")
   })
 })
 
-describe("removing a workspace", () => {
+describe("removing a sandbox", () => {
   test("asks for its name, typed in full", async () => {
     const { text, app, ran } = await render("confirm-remove")
     expect(text).toContain("Remove · blog")
-    expect(text).toContain("Deletes blog: its sandbox, its snapshots")
+    expect(text).toContain("Deletes blog: its running instance, its snapshots")
     expect(text).toContain("$ sbx rm blog")
     expect(text).toContain("Type blog to run: blo█")
     expect(app.state.run).toBeNull()
@@ -297,7 +297,7 @@ describe("removing a workspace", () => {
     expect(text).toContain("sbx: blog is asleep, so sbx can't check for unarchived threads.")
     expect(text).toContain("sbx refused. Press f to insist: “Remove without checking T3”. It asks first.")
     expect(text).toContain("f force")
-    expect(app.state.workspaces!.some((ws) => ws.name === "blog")).toBe(true)
+    expect(app.state.sandboxes!.some((sandbox) => sandbox.name === "blog")).toBe(true)
   })
 
   test("the forced removal asks again, and only the name runs it", async () => {
@@ -311,10 +311,10 @@ describe("removing a workspace", () => {
     expect(forced.ran).toEqual([["rm", "blog"], ["rm", "--force", "blog"]])
     expect(forced.text).toContain("✓ finished")
     expect(forced.text).toContain("sbx: removed blog")
-    expect(forced.app.state.workspaces!.some((ws) => ws.name === "blog")).toBe(false)
+    expect(forced.app.state.sandboxes!.some((sandbox) => sandbox.name === "blog")).toBe(false)
     const home = await render("confirm-force", [{ type: "blog" }, "return", WAIT, "escape"])
     expect(home.text).not.toContain("○ blog")
-    expect(home.app.state.selected.workspace).toBe("notes")
+    expect(home.app.state.selected.sandbox).toBe("notes")
   })
 
   test("f is offered only after a refusal", async () => {
@@ -325,7 +325,7 @@ describe("removing a workspace", () => {
   })
 })
 
-describe("a new workspace", () => {
+describe("a new sandbox", () => {
   test("asks for a name and refuses one the CLI would", async () => {
     const { text } = await render("new-name")
     expect(text).toContain("Name: billing█")
@@ -396,13 +396,13 @@ describe("a new workspace", () => {
 
   test("the cursor lands on it once it exists", async () => {
     const { app, text } = await render("new-confirm", ["y", WAIT, "escape"])
-    expect(app.state.selected.workspace).toBe("billing")
+    expect(app.state.selected.sandbox).toBe("billing")
     expect(text).toMatch(/› ● billing +awake/)
   })
 
   test("is not offered when no profile resolves", () => {
-    expect(newWorkspace({ defaultProfile: "lab", profiles: [{ name: "lab", error: BROKEN }] }, [])).toBeUndefined()
-    const action = newWorkspace(profiles(), ["api"])!
+    expect(newSandbox({ defaultProfile: "lab", profiles: [{ name: "lab", error: BROKEN }] }, [])).toBeUndefined()
+    const action = newSandbox(profiles(), ["api"])!
     expect(action.asks!.map((ask) => ask.label)).toEqual(["Name", "Profile", "Repo", "Branch"])
   })
 })
@@ -423,8 +423,8 @@ describe("the run screen", () => {
     expect(text).toMatch(/✓ finished +Wake · web +0s/)
     expect(text).toContain("sbx: web ready in 21s")
     expect(text).toContain("web: https://work-web.example.ts.net")
-    expect(text).toContain("5 workspaces · 2 awake")
-    expect(app.state.workspaces!.find((ws) => ws.name === "web")!.status).toBe("awake")
+    expect(text).toContain("5 sandboxes · 2 awake")
+    expect(app.state.sandboxes!.find((sandbox) => sandbox.name === "web")!.status).toBe("awake")
     const home = await render("run-ok", ["escape"])
     expect(home.text).toMatch(/› ● web +awake +just now/)
     expect(home.text).toContain("✓ last action ok")
@@ -446,7 +446,7 @@ describe("the run screen", () => {
 
   test("leaving it keeps the action running, and o returns to it", async () => {
     const left = await render("running", ["escape"])
-    expect(left.app.state.screen).toEqual({ name: "workspaces" })
+    expect(left.app.state.screen).toEqual({ name: "sandboxes" })
     expect(left.app.state.run?.status).toBe("running")
     expect(left.text).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] running/)
     const returned = await render("running", ["escape", "o"])
@@ -515,7 +515,7 @@ describe("live details", () => {
     expect(text).toMatch(/api-postgres-1 +postgres:16 +Up 2 hours/)
   })
 
-  test("show in the open workspace too, and stay in sight on a short terminal", async () => {
+  test("show in the open sandbox too, and stay in sight on a short terminal", async () => {
     const { text } = await render(keys("return", "i", WAIT), [], 84, 24)
     expect(text).toMatch(/Boot +ready/)
     expect(text).toMatch(/● running +Fix the flaky upload test/)
@@ -527,7 +527,7 @@ describe("live details", () => {
     expect(text).toMatch(/Boot +booting/)
     expect(text).toMatch(/Setup +— no setup script has run/)
     expect(text).toMatch(/Threads +— T3 did not answer/)
-    expect(text).toMatch(/Docker +— not in this workspace/)
+    expect(text).toMatch(/Docker +— not in this sandbox/)
     const idle = await render({ ...keys("i", WAIT), live: { boot: "failed: no repo", setup: { exitCode: 3, at: "2026-12-02T17:00:00Z" }, threads: [], containers: [] } })
     expect(idle.text).toMatch(/Boot +failed: no repo/)
     expect(idle.text).toMatch(/Setup +✗ failed \(exit 3\) +1h ago/)
@@ -542,14 +542,14 @@ describe("live details", () => {
     expect(text).not.toContain("more")
   })
 
-  test("a workspace that is not awake has none", async () => {
+  test("a sandbox that is not awake has none", async () => {
     const { text, inspected } = await render(keys(...ON.web, "i", WAIT))
     expect(inspected).toEqual([])
     expect(text).toContain("web is not awake: nothing runs in it to read.")
     expect(text).not.toContain("Live")
   })
 
-  test("are dropped when the workspace goes to sleep", async () => {
+  test("are dropped when the sandbox goes to sleep", async () => {
     const { app, text } = await render(keys("i", WAIT, "s", "y", WAIT, "escape"))
     expect(app.state.live).toEqual({})
     expect(text).toMatch(/› ○ api +asleep/)
@@ -557,16 +557,16 @@ describe("live details", () => {
 })
 
 describe("profiles", () => {
-  test("list each with its provider, workspaces and plugins", async () => {
+  test("list each with its provider, sandboxes and plugins", async () => {
     const { text, app } = await render("profiles")
     expect(app.state.selected.profile).toBe("work")
     expect(text).toMatch(/personal +Modal jdoe\/main +2 +tailscale, tailscale-ssh, github/)
     expect(text).toMatch(/› work · default +Modal acme\/dev +3 · 1 awake +tailscale, models, github/)
-    expect(text).toMatch(/Repo +acme\/api +for new workspaces/)
+    expect(text).toMatch(/Repo +acme\/api +for new sandboxes/)
     expect(text).toMatch(/Plugins +tailscale, models, github, aws, docker, codex, claude, nvim, t3, rex/)
-    expect(text).toMatch(/Workspaces +● api +✗ render +○ web/)
+    expect(text).toMatch(/Sandboxes +● api +✗ render +○ web/)
     expect(text).toMatch(/d +Doctor/)
-    expect(text).toMatch(/z +Sleep idle workspaces now/)
+    expect(text).toMatch(/z +Sleep idle sandboxes now/)
   })
 
   test("one that does not resolve shows its error and has no actions of its own", async () => {
@@ -589,7 +589,7 @@ describe("profiles", () => {
     expect((await render(keys("tab", "up", "d", WAIT))).ran).toEqual([["doctor", "-p", "personal"]])
   })
 
-  test("a profile opens like a workspace, with its actions under the cursor", async () => {
+  test("a profile opens like a sandbox, with its actions under the cursor", async () => {
     const { text, app } = await render(keys("tab", "return"))
     expect(app.state.screen).toEqual({ name: "profile", profile: "work" })
     expect(text).toContain("╭─ profile work ")
@@ -597,10 +597,10 @@ describe("profiles", () => {
     expect(text).toContain("Checks that work is ready")
     expect((await render(keys("tab", "return", "down", "return", "y", WAIT))).ran).toEqual([["reap", "-p", "work"]])
     const back = await render(keys("tab", "return", "escape", "escape"))
-    expect(back.app.state.screen).toEqual({ name: "workspaces" })
+    expect(back.app.state.screen).toEqual({ name: "sandboxes" })
   })
 
-  test("a configuration that cannot be read says so, and the workspaces still show", async () => {
+  test("a configuration that cannot be read says so, and the sandboxes still show", async () => {
     const unread = { loadProfiles: () => Promise.reject(new Error("no configuration: create ~/.config/sbx/config.toml\n(see the README)")) }
     const { text, app } = await failing(unread)
     expect(text).toContain("Could not read the configuration: no configuration: create ~/.config/sbx/config.toml")
@@ -614,9 +614,9 @@ describe("profiles", () => {
 
   test("a state that cannot be read says so, and r reads again", async () => {
     let reads = 0
-    const flaky = { loadWorkspaces: () => (reads++ === 0 ? Promise.reject(new Error("database is locked")) : Promise.resolve(workspaces())) }
+    const flaky = { loadSandboxes: () => (reads++ === 0 ? Promise.reject(new Error("database is locked")) : Promise.resolve(sandboxes())) }
     const first = await failing(flaky)
-    expect(first.text).toContain("Could not read the workspaces: database is locked")
+    expect(first.text).toContain("Could not read the sandboxes: database is locked")
     expect(first.text).toContain("Press r to read again.")
     reads = 0
     const again = await failing(flaky, "r")
@@ -629,35 +629,35 @@ describe("profiles", () => {
 })
 
 describe("reading the local state again", () => {
-  test("leaves the cursor on its workspace when rows come and go", async () => {
+  test("leaves the cursor on its sandbox when rows come and go", async () => {
     const { app, text } = await render(
       keys(...ON.web, {
         change: (world) => {
-          world.workspaces.unshift({ ...byName("web"), name: "aaa" })
-          world.workspaces = world.workspaces.filter((ws) => ws.name !== "render")
+          world.sandboxes.unshift({ ...byName("web"), name: "aaa" })
+          world.sandboxes = world.sandboxes.filter((sandbox) => sandbox.name !== "render")
         },
       }),
     )
-    expect(app.state.selected.workspace).toBe("web")
+    expect(app.state.selected.sandbox).toBe("web")
     expect(text).toMatch(/› ○ web/)
     expect(text).toMatch(/○ aaa/)
     expect(text).not.toContain("render")
   })
 
-  test("moves the cursor to the row in its place when its workspace is gone", async () => {
+  test("moves the cursor to the row in its place when its sandbox is gone", async () => {
     const gone = (name: string) => ({
       change: (world: World) => {
-        world.workspaces = world.workspaces.filter((ws) => ws.name !== name)
+        world.sandboxes = world.sandboxes.filter((sandbox) => sandbox.name !== name)
       },
     })
-    expect((await render(keys(...ON.render, gone("render")))).app.state.selected.workspace).toBe("web")
-    expect((await render(keys(...ON.notes, gone("notes")))).app.state.selected.workspace).toBe("blog")
+    expect((await render(keys(...ON.render, gone("render")))).app.state.selected.sandbox).toBe("web")
+    expect((await render(keys(...ON.notes, gone("notes")))).app.state.selected.sandbox).toBe("blog")
   })
 
   test("a read that fails leaves the list as it was", async () => {
     let reads = 0
     const { text } = await failing(
-      { loadWorkspaces: () => (reads++ === 0 ? Promise.resolve(workspaces()) : Promise.reject(new Error("database is locked"))) },
+      { loadSandboxes: () => (reads++ === 0 ? Promise.resolve(sandboxes()) : Promise.reject(new Error("database is locked"))) },
       { change: () => {} },
     )
     expect(text).toMatch(/› ● api +awake/)
@@ -668,26 +668,26 @@ describe("reading the local state again", () => {
     const { text } = await render(
       keys({
         change: (world) => {
-          world.workspaces[0] = { ...world.workspaces[0]!, status: "asleep", sandboxId: null, sleptAt: world.now / 1000 }
+          world.sandboxes[0] = { ...world.sandboxes[0]!, status: "asleep", instanceId: null, sleptAt: world.now / 1000 }
         },
       }),
     )
     expect(text).toMatch(/› ○ api +asleep +just now/)
     expect(text).toMatch(/w +Wake/)
-    expect(text).toContain("5 workspaces · none awake")
+    expect(text).toContain("5 sandboxes · none awake")
   })
 
-  test("an open workspace that was removed elsewhere gives way to the list", async () => {
-    const removed = { change: (world: World) => void world.workspaces.splice(1, 1) }
-    expect((await render(keys(...ON.blog, "return", removed))).app.state.screen).toEqual({ name: "workspaces" })
-    expect((await render(keys(...ON.blog, "return", "?", removed, "escape"))).app.state.screen).toEqual({ name: "workspaces" })
+  test("an open sandbox that was removed elsewhere gives way to the list", async () => {
+    const removed = { change: (world: World) => void world.sandboxes.splice(1, 1) }
+    expect((await render(keys(...ON.blog, "return", removed))).app.state.screen).toEqual({ name: "sandboxes" })
+    expect((await render(keys(...ON.blog, "return", "?", removed, "escape"))).app.state.screen).toEqual({ name: "sandboxes" })
   })
 })
 
 describe("the frame", () => {
   test("before the first read it says what it is doing", async () => {
     const { text } = await render("loading")
-    expect(text).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] {2}Reading the workspaces/)
+    expect(text).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] {2}Reading the sandboxes/)
     expect(text).toMatch(/─+━+─+/)
     expect(text).toContain("nothing is woken")
   })
@@ -699,14 +699,14 @@ describe("the frame", () => {
     }
     expect(wide.text).not.toContain("s sleep")
     expect(wide.text).not.toContain("i live")
-    const awake = await render("workspaces", [], 180, 34)
+    const awake = await render("sandboxes", [], 180, 34)
     for (const hint of ["i live", "s sleep", "p pair", "t setup", "l logs", "a plan", "x remove"]) expect(awake.text, hint).toContain(hint)
     expect((await render("run-ok", ["escape"], 180, 34)).text).toContain("o output")
   })
 
   test("help lists every key an action has", async () => {
     const { text } = await render("help", [], 120, 40)
-    const actions = [...workspaces().flatMap(workspaceActions), ...profiles().profiles.flatMap(profileActions), newWorkspace(profiles(), [])!]
+    const actions = [...sandboxes().flatMap(sandboxActions), ...profiles().profiles.flatMap(profileActions), newSandbox(profiles(), [])!]
     const forced = actions.flatMap((action) => (action.forced ? [action.forced] : []))
     // The column of keys, without the words beside it.
     const listed = text.split("\n").slice(3, 18).map((row) => row.slice(2, 16)).join("\n")
@@ -756,7 +756,7 @@ describe("the frame", () => {
     const setup = await createTestRenderer({ width: 80, height: 24 })
     const app = createTui(
       setup.renderer,
-      { loadWorkspaces: async () => workspaces(), loadProfiles: async () => profiles(), run: async () => 0, inspect: async () => liveDetails(), now: () => NOW },
+      { loadSandboxes: async () => sandboxes(), loadProfiles: async () => profiles(), run: async () => 0, inspect: async () => liveDetails(), now: () => NOW },
       { animate: false },
     )
     try {
@@ -780,7 +780,7 @@ describe("small terminals", () => {
   }
 
   test("a narrow one puts the details under the list", async () => {
-    const { text, logs } = await render("workspaces", [], 84, 24)
+    const { text, logs } = await render("sandboxes", [], 84, 24)
     expect(logs).toBe("")
     framed(text, 84, 24)
     const rows = text.split("\n")
@@ -790,7 +790,7 @@ describe("small terminals", () => {
     expect(text).toContain("? help · q quit")
   })
 
-  test("a short one keeps the cursor's row, and the open workspace keeps its actions", async () => {
+  test("a short one keeps the cursor's row, and the open sandbox keeps its actions", async () => {
     const home = await render(keys(...ON.notes), [], 60, 12)
     framed(home.text, 60, 12)
     expect(home.text).toMatch(/› ◇ notes +new/)

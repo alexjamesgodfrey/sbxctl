@@ -2,7 +2,7 @@
 
 Sleepable cloud dev sandboxes that show up in T3 Code and Rex ([sbxctl.dev](https://sbxctl.dev)). The
 command is `sbxctl`, with `sbx` installed alongside as a short alias; the examples use `sbx`. Credentials live at the network edge,
-not in the sandbox. Nothing goes into your project repos: a workspace is just a name plus a git URL.
+not in the sandbox. Nothing goes into your project repos: a sandbox is just a name plus a git URL.
 
 ```
 T3 Code / Rex.app (your devices) ── Tailscale HTTPS ──► <prefix><name>.<tailnet>
@@ -14,7 +14,7 @@ T3 Code / Rex.app (your devices) ── Tailscale HTTPS ──► <prefix><name>
    models   ◄── your model proxy, on the tailnet ◄────────┘  (it holds the keys; the policy is the gate)
 
 broker host (e.g. your Mac):  sbx (a Bun CLI), config, state, Modal credentials. It need not be on for
-                              a workspace to sleep: an idle sandbox puts itself to sleep
+                              a sandbox to sleep: an idle one puts itself to sleep
 model host (always on):       your model proxy (e.g. CLIProxyAPI), published on the tailnet, so agents
                               keep model access while the broker host is closed
 ```
@@ -27,7 +27,7 @@ AWS, the agents, T3, Rex) is a plugin, and you can add your own: see [docs/plugi
 
 ## Profiles
 
-A **profile** is one work context (for example `work` and `personal`). Every workspace belongs to exactly
+A **profile** is one work context (for example `work` and `personal`). Every sandbox belongs to exactly
 one, and everything that touches credentials or the network comes from it:
 
 | Per profile | Where it lives |
@@ -41,9 +41,9 @@ one, and everything that touches credentials or the network comes from it:
 | Repo panes | `[profiles.P.repo.<repo>] panes` (optional) |
 | Model proxy, sizing, runtime and Docker, agents, nvim, git author, Rex | shared defaults, overridable per profile |
 
-Commands on an existing workspace use its own profile; new ones use `-p P`, else the default profile.
-Every command runs in one profile; `sbx reap` goes through each profile that has a workspace awake.
-Workspace names are unique across profiles.
+Commands on an existing sandbox use its own profile; new ones use `-p P`, else the default profile.
+Every command runs in one profile; `sbx reap` goes through each profile that has a sandbox awake.
+Sandbox names are unique across profiles.
 
 Isolation between profiles comes from the tailnet policy: each profile's tag is granted only the model
 proxy's port, so sandboxes of different profiles can't reach each other or your machines.
@@ -54,7 +54,7 @@ A profile is a sandbox provider plus a list of plugins. The built-in ones:
 
 | Plugin | Kind | What it does | `config.toml` | `sbxctl.config.ts` | Needs from the provider |
 | --- | --- | --- | --- | --- | --- |
-| workspace | feature | base image, repos cloned into `/work`, setup scripts | always on; `[workspace]`, `[git]` | always on; `repo`, `repos`, `git` | |
+| base | feature | base image, repos cloned into `/work`, setup scripts | always on; `[sandbox] repo`, `repos`, `image`, `[git]` | always on; `repo`, `repos`, `image`, `git` | |
 | tailscale | network | the sandbox joins your tailnet as a tagged device, at `https://<prefix><name>.<tailnet>`; the profile's [published ports](#published-ports) are reached there too | `[network] mode = "tailscale"` (default), `[tailscale]` | `tailscale({ tailnet })` | |
 | tunnel | network | the provider's public HTTPS tunnel to T3 instead of a tailnet, for testing; no Rex, no model proxy | `[network] mode = "tunnel"` | `tunnel({ allowCidrs })` | `tunnels` |
 | tailscale-ssh | network | a second tailnet, only for Tailscale SSH to hosts there | `[extra_tailnet] name = "…"` | `tailscaleSsh({…})` | |
@@ -68,7 +68,7 @@ A profile is a sandbox provider plus a list of plugins. The built-in ones:
 | nvim | feature | Neovim with your config; the editor pane of the first-boot layout | `[editor] nvim` (on) | `nvim()` | |
 | t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts | always on; `[t3]`, `[sandbox] t3_version` | `t3()` | |
 | rex | client | the Rex server, the host in Rex.app, the first-boot layout, repo panes | `[rex] enabled` (on, with a tailnet) | `rex()` | |
-| sleep | feature | [when a workspace sleeps](#sleeping): the rule, and the watchdog that lets a sandbox put itself to sleep | `[sleep]` (on) | `sleep()` | to sleep by itself: `snapshots.onExit` |
+| sleep | feature | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | to sleep by itself: `snapshots.onExit` |
 
 A plugin that needs something the profile's provider can't do is refused by name as soon as the profile
 is used; see [Providers](#providers). `sbx profile ls` shows each profile's plugins.
@@ -120,13 +120,11 @@ role_arn = "arn:aws:iam::123456789012:role/sbx-work"
 
 [profiles.work.sandbox]
 docker = true
+repo = "acme/app"
 
 [profiles.work.sleep]
 idle_minutes = 45
 ignore = ["pane:dev"]
-
-[profiles.work.workspace]
-repo = "acme/app"
 
 [profiles.work.repo.app]
 panes = [{ label = "dev", command = "./dev.sh" }]
@@ -182,38 +180,36 @@ Settings that belong to the profile itself rather than to a plugin:
 | Setting | `config.toml` | `sbxctl.config.ts` | Default |
 | --- | --- | --- | --- |
 | CPU, memory | `[sandbox] cpu`, `memory` | `cpu`, `memoryMiB` | 4, 8192 MiB |
-| Minutes without use before a workspace [sleeps](#sleeping) | `[sleep] idle_minutes` (or `[sandbox] idle_minutes`) | `idleMinutes` | 30 |
-| The provider's sandbox lifetime limit | `[sandbox] timeout_hours` | `timeoutHours` | 24 |
-| Snapshots kept per workspace | `[sandbox] keep_snapshots` | `keepSnapshots` | 2 |
+| Minutes without use before a sandbox [sleeps](#sleeping) | `[sleep] idle_minutes` (or `[sandbox] idle_minutes`) | `idleMinutes` | 30 |
+| The provider's lifetime limit: how long a sandbox can stay awake at a stretch | `[sandbox] timeout_hours` | `timeoutHours` | 24 |
+| Snapshots kept per sandbox | `[sandbox] keep_snapshots` | `keepSnapshots` | 2 |
 | Region | `[sandbox] region` | `region` | the provider's choice |
 | Runtime (`"vm"` for a full virtual machine) | `[sandbox] runtime` | `runtime` | the provider's (gVisor on Modal) |
-| Commit author in workspaces | `[git] name`, `email` | `git` | the broker host's `git config --global` |
+| Commit author in sandboxes | `[git] name`, `email` | `git` | the broker host's `git config --global` |
 | First-boot welcome | `[welcome] enabled`, `prompt` | `welcome` | on, `"hello world"` |
-| Main repo, and repos cloned next to it | `[workspace] repo`, `repos` | `repo`, `repos` | none |
+| Main repo, and repos cloned next to it | `[sandbox] repo`, `repos` | `repo`, `repos` | none |
 | Repo panes | `[repo.<repo>] panes` | `repoPanes` | none |
-| Image layers of the profile's own (Dockerfile commands) | `[workspace] image` | `image` | none |
-| [Published ports](#published-ports) | `[workspace] ports` | `ports` | none |
+| Image layers of the profile's own (Dockerfile commands) | `[sandbox] image` | `image` | none |
+| [Published ports](#published-ports) | `[sandbox] ports` | `ports` | none |
 | What differs in a [preview](#previews) | `[preview] idle_minutes`, `ports`, `wake_url`, `[preview.repo.<repo>] panes` | `preview` | nothing |
-| [Shared](#shared-workspaces) between everyone who uses the profile | `shared = true` | `shared` | no |
+| [Shared](#shared-sandboxes) between everyone who uses the profile | `shared = true` | `shared` | no |
 
 `sbx profile ls` lists the profiles; `sbx profile show P` prints one with its defaults filled in.
 
 ## In a repo: one sandbox definition for everyone
 
-A repo can carry its own sandbox config, so that everyone who clones it gets the same workspaces without
+A repo can carry its own sandbox config, so that everyone who clones it gets the same sandboxes without
 copying anything: `.sbxctl/config.toml` (or `.sbxctl/config.ts`) at its root, and next to it
-`.sbxctl/setup.sh`, the script that prepares a workspace for the repo.
+`.sbxctl/setup.sh`, the script that prepares a sandbox for the repo.
 
 ```toml
 # .sbxctl/config.toml
 [profiles.app]
 extends = "work"          # a profile of your own: it holds the accounts
-shared = true             # the team's workspaces, not one machine's
+shared = true             # the team's sandboxes, not one machine's
 
 [profiles.app.sandbox]
 docker = true
-
-[profiles.app.workspace]
 image = ["RUN apt-get update -qq && apt-get install -y -qq musl-tools"]
 ports = [{ name = "web", port = 3000 }]
 
@@ -224,7 +220,7 @@ panes = [{ label = "dev", command = "./dev.sh" }]
 ignore = ["pane:dev"]
 ```
 
-Inside the repo, `sbx up mybox` then makes a workspace of profile `app`, with the repo cloned into it
+Inside the repo, `sbx up mybox` then makes a sandbox of profile `app`, with the repo cloned into it
 (the profile's default repo is the repo it lives in). The split is the point:
 
 | Yours, in `~/.config/sbx` | The repo's, in `.sbxctl/` |
@@ -232,7 +228,7 @@ Inside the repo, `sbx up mybox` then makes a workspace of profile `app`, with th
 | The provider account (your Modal profile and environment) | Which profile of yours it builds on, by name |
 | The tailnet, its tag and the OAuth client | Sizing, runtime, Docker, extra image layers |
 | GitHub, AWS and model access | Repos, setup, panes, published ports |
-| Your own setup script and editor config | The sleep rule, previews, whether workspaces are shared |
+| Your own setup script and editor config | The sleep rule, previews, whether sandboxes are shared |
 
 A profile that `extends` one of yours gets its provider, plugins and settings, and adds its own on top. Its
 tailnet names and tag, its secrets and its role are the base profile's, so nothing has to be set up twice.
@@ -241,18 +237,18 @@ something of the repo's profile for yourself only, give it sections in your own 
 (`[profiles.app.sandbox] memory = 16384`); those win, wherever the profile is used from. A repo can make
 one of its own profiles the default inside its checkout, never one of yours.
 
-**Setup script.** `.sbxctl/setup.sh` runs in the repo's directory in every workspace of the repo's
-profile, on every boot, from the checkout inside the workspace. So it follows the branch that is checked
+**Setup script.** `.sbxctl/setup.sh` runs in the repo's directory in every sandbox of the repo's
+profile, on every boot, from the checkout inside the sandbox. So it follows the branch that is checked
 out there: a preview of a branch runs that branch's script, as it runs that branch's code. Your own
 scripts ([Setup scripts](#setup-scripts)) still run, before and after it. A repo that is merely cloned
-into a workspace of another profile runs nothing by itself, whatever it has under `.sbxctl/`.
+into a sandbox of another profile runs nothing by itself, whatever it has under `.sbxctl/`.
 
 **Trust.** A repo's config decides what runs in your sandboxes, which act with your profile's
 credentials, and a `config.ts` is code that runs on your machine. sbx therefore reads one only after
 `sbx trust`, run in the repo (`sbx trust --revoke` takes it back):
 
-- A `config.toml` whose profiles all extend one of yours and set only `[workspace]`, `[repo.*]`,
-  `[preview]`, `[sleep]`, `[sandbox]`, `[welcome]`, `[agents]` and `shared` is trusted once, for the clone
+- A `config.toml` whose profiles all extend one of yours and set only `[sandbox]`, `[repo.*]`,
+  `[preview]`, `[sleep]`, `[welcome]`, `[agents]` and `shared` is trusted once, for the clone
   and its worktrees. It can change freely within that: none of it reaches your accounts. Which of your
   profiles it builds on is part of what you agreed to, since that is whose credentials its sandboxes
   act with: if it comes to name another one, or brings a new profile, sbx asks again.
@@ -272,11 +268,11 @@ true, plugins: [docker()], ports: [...] } } })`; a plugin with the id of one of 
 `config.toml` can only build on a profile that is itself in a `config.toml`.
 See [examples/repo](examples/repo).
 
-### Shared workspaces
+### Shared sandboxes
 
-With `shared = true` the profile's workspaces are kept in the provider's own registry (on Modal, a Dict
-called `sbx-workspaces` in the environment), and each machine's state file is its copy. Everyone who uses
-the profile then sees the same workspaces:
+With `shared = true` the profile's sandboxes are kept in the provider's own registry (on Modal, a Dict
+called `sbx-sandboxes` in the environment), and each machine's state file is its copy. Everyone who uses
+the profile then sees the same sandboxes:
 
 ```
 $ sbx ls
@@ -285,42 +281,42 @@ api       app      awake   12-03 09:14  dana   https://github.com/acme/app
 pr-812    app      asleep  12-02 18:40  ci     https://github.com/acme/app  (preview of feat/search)
 ```
 
-`sbx up api` wakes a workspace whoever made it, or finds it awake; `sbx up api --pair` adds it to your
-T3 Code and Rex. Two people changing the same workspace at once are served one after the other, and the
+`sbx up api` wakes a sandbox whoever made it, or finds it awake; `sbx up api --pair` adds it to your
+T3 Code and Rex. Two people changing the same sandbox at once are served one after the other, and the
 second is told who is at it (`api is busy: dana is waking it`). `sbx rm` removes it for everyone. A
 command that is held up for more than twenty minutes (a laptop that slept in the middle) loses its turn
 to whoever comes next, and stops when it comes back instead of carrying on over them.
 
 What a teammate needs: access to the same provider account (the Modal workspace and environment), to the
-tailnet the workspaces join, and a profile of their own for the repo's to build on. What they share by
+tailnet the sandboxes join, and a profile of their own for the repo's to build on. What they share by
 using it: the credentials of that account's environment. Everyone's sandboxes act with the GitHub token
 and the AWS role stored there, so for a team those should be a team's, not one person's.
 
 Modal drops a registry entry that nobody has read or written for seven days. sbx rewrites entries as it
-reads them, and a machine that finds a workspace of its own copy missing from the registry puts it back:
-only `sbx rm` forgets a workspace. So that limit only matters for a workspace no machine has a copy of
+reads them, and a machine that finds a sandbox of its own copy missing from the registry puts it back:
+only `sbx rm` forgets a sandbox. So that limit only matters for a sandbox no machine has a copy of
 (one made by CI, say) while nobody runs `sbx` for a week; a scheduled `sbx reap` anywhere prevents it.
 
 ### Published ports
 
-`ports` are what people open from outside a workspace: a dev server, a preview.
+`ports` are what people open from outside a sandbox: a dev server, a preview.
 
 ```toml
-[profiles.app.workspace]
+[profiles.app.sandbox]
 ports = [{ name = "web", port = 3000 }, { name = "api", port = 8080, serve = false, local = 8000 }]
 ```
 
-On a tailnet each is reached at `https://<workspace's name>.<tailnet>:<port>`, by whoever the tailnet
-policy lets in. sbx maps that address to the app's port on the workspace's loopback: the same number, or
+On a tailnet each is reached at `https://<sandbox's name>.<tailnet>:<port>`, by whoever the tailnet
+policy lets in. sbx maps that address to the app's port on the sandbox's loopback: the same number, or
 `local` when the app listens on another. With `serve = false` the app publishes the port itself
 (`tailscale serve`) and sbx only knows where it is. `sbx url NAME` prints the addresses, programs inside
-find them as `SBX_URL_<NAME>` (and `SBX_URL` for the workspace), and a connection to the app behind a
+find them as `SBX_URL_<NAME>` (and `SBX_URL` for the sandbox), and a connection to the app behind a
 port counts as use. Over the provider's tunnels each port gets a tunnel, whose address changes with
 every wake.
 
 ### Previews
 
-A preview is a workspace for one branch, to look at the running app: the same sandbox as any other,
+A preview is a sandbox for one branch, to look at the running app: the same as any other,
 at that branch's head.
 
 ```sh
@@ -336,18 +332,18 @@ aside with `git stash`. `sbx preview ls` lists them and `sbx preview rm NAME…`
 --closed` (those whose pull request was merged or closed) removes them.
 
 A preview is not added to T3 Code or Rex and starts no first-boot agents; `sbx up NAME --pair` joins it
-when something needs fixing in place. `[preview]` holds what differs from the profile's other workspaces:
+when something needs fixing in place. `[preview]` holds what differs from the profile's other sandboxes:
 a shorter `idle_minutes`, its own `ports`, and panes of its own per repo (`[preview.repo.<repo>] panes`),
 for an app that is started differently for reviewers.
 
-A preview sleeps like any workspace and keeps its state, so many can exist at little cost. A sleeping one
+A preview sleeps like any sandbox and keeps its state, so many can exist at little cost. A sleeping one
 does not answer by itself: `sbx up NAME` wakes it, as does `sbx preview` on the branch, or a link through
 the doorman:
 
 **The doorman.** `sbx doorman` is a small web server for a machine that is always on. `GET /NAME` wakes
-the workspace if it is asleep, shows a page that waits, and then sends the browser on to its first
+the sandbox if it is asleep, shows a page that waits, and then sends the browser on to its first
 published port (`/NAME/PORT` for another, `/` for a list). It can do nothing but wake. It listens on
-loopback, port 8320; publish it to the people who may wake workspaces, e.g. `tailscale serve --bg
+loopback, port 8320; publish it to the people who may wake sandboxes, e.g. `tailscale serve --bg
 --https=8320 http://127.0.0.1:8320`. With `[preview] wake_url = "https://<that host>:8320"` in the
 profile, `sbx preview` prints that link and puts it first in the pull request comment. The machine needs
 what any broker host has: the configuration, the provider's credentials, and for a repo's profile a
@@ -359,24 +355,29 @@ pull request closes.
 
 ## Lifecycle and commands
 
+A sandbox lasts from `sbx up` to `sbx rm`: its name, repo, address and snapshots stay. What runs at the
+provider while it is awake is its **instance** (a Modal Sandbox, a Docker container). A sandbox is awake
+while it has a running instance; sleeping snapshots the filesystem and stops the instance, and every wake
+starts a new one from the latest snapshot.
+
 | command | what happens |
 | --- | --- |
 | `sbx up NAME [-p P] [--repo URL] [--branch B]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app |
-| `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for the old sandbox to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
+| `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for its previous instance to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
 | `sbx sleep NAME` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s) |
-| `sbx reap` | the sweep: record the workspaces that [went to sleep by themselves](#sleeping), and sleep the ones that are idle or within 30 minutes of the provider's lifetime limit and didn't. All profiles, or one with `-p P` |
-| `sbx activity NAME [--json]` | what is in use in a running workspace (each agent, T3, each terminal) and whether it would sleep now |
-| `sbx url NAME` | where a running workspace and its [published ports](#published-ports) are reached |
+| `sbx reap` | the sweep: record the sandboxes that [went to sleep by themselves](#sleeping), and sleep the ones that are idle or within 30 minutes of the provider's lifetime limit and didn't. All profiles, or one with `-p P` |
+| `sbx activity NAME [--json]` | what is in use in a running sandbox (each agent, T3, each terminal) and whether it would sleep now |
+| `sbx url NAME` | where a running sandbox and its [published ports](#published-ports) are reached |
 | `sbx preview [BRANCH] [--name N] [--pair] [--comment]` | a [preview](#previews) of a branch, made or brought to the branch's head. `sbx preview ls`, `sbx preview rm NAME…`, `sbx preview rm --closed` |
 | `sbx trust [--base PROFILE] [--revoke]` | use the [config of the repo](#in-a-repo-one-sandbox-definition-for-everyone) you are in on this machine |
-| `sbx doorman [--port N]` | serve links that wake a workspace when opened and send the browser on to it (see [Previews](#previews)) |
-| `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the workspace is asleep (`--force` to override); copies transcripts, deletes the sandbox, snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
-| `sbx ls [--local]` | every workspace of every profile: profile, status, since when, who made it, repo. Reads the registry of shared profiles first; `--local` shows what this machine last saw |
+| `sbx doorman [--port N]` | serve links that wake a sandbox when opened and send the browser on to it (see [Previews](#previews)) |
+| `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the sandbox is asleep (`--force` to override); copies transcripts, deletes its running instance, its snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
+| `sbx ls [--local]` | every sandbox of every profile: profile, status, since when, who made it, repo. Reads the registry of shared profiles first; `--local` shows what this machine last saw |
 | `sbx pair NAME [--no-open]` | pair it with T3 Code again |
 | `sbx logs NAME [-n LINES]` | the boot log (with the time each boot step took), T3's and tailscaled's |
-| `sbx run NAME -- COMMAND…` | run a command in a workspace; a single quoted argument is run as a shell command line |
+| `sbx run NAME -- COMMAND…` | run a command in a sandbox; a single quoted argument is run as a shell command line |
 | `sbx setup NAME` | upload the setup scripts as they are now and run them |
-| `sbx plan NAME [-p P] [--repo URL] [--json]` | what the workspace's sandbox would be made of. Creates and mints nothing; works for names that don't exist yet |
+| `sbx plan NAME [-p P] [--repo URL] [--json]` | what the sandbox would be made of. Creates and mints nothing; works for names that don't exist yet |
 | `sbx tui` | a [terminal UI](#terminal-ui) over these commands |
 | `sbx profile ls`, `sbx profile show P`, `sbx doctor [-p P]` | the profiles; one resolved; is a profile ready |
 
@@ -394,7 +395,7 @@ api (profile work, Modal acme/dev)
   environment: ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL, AWS_ACCESS_KEY_ID, …
   egress headers added for: github.com, api.github.com, uploads.github.com, raw.githubusercontent.com
   sidecars: edge (512 MiB, own identity)
-  boot steps: 10-aws 20-tailscale 30-docker 50-nvim 60-workspace 65-claude 66-codex 70-rex 80-t3
+  boot steps: 10-aws 20-tailscale 30-docker 50-nvim 60-repos 65-claude 66-codex 70-rex 80-t3
   after ready: 10-setup 20-rex-welcome 25-t3-welcome 30-rex-panes
   before sleep: 10-t3 20-rex-panes 30-rex 40-docker 50-tailscale
   one-shot values minted at boot: TS_AUTHKEY
@@ -403,23 +404,23 @@ api (profile work, Modal acme/dev)
 `--json` has everything: each image layer's commands, every environment value (settings and
 placeholders, never a credential) and the files uploaded for a boot.
 
-Snapshots are kept with no TTL (Modal's default is 30 days); the two newest per workspace are kept.
+Snapshots are kept with no TTL (Modal's default is 30 days); the two newest per sandbox are kept.
 Transcripts of every sleep and rm are kept on the broker at `~/.local/state/sbx/archive/<name>/`.
-Workspace state is one SQLite file, `~/.local/state/sbx/state.db`.
+Sandbox state is one SQLite file, `~/.local/state/sbx/state.db`.
 
-The broker host can be asleep or off: an idle workspace [puts itself to sleep](#sleeping). Modal stops
-any sandbox after 24 h; it snapshots the sandbox as it does, so the next `sbx up` still starts from where
+The broker host can be asleep or off: an idle sandbox [puts itself to sleep](#sleeping). Modal stops
+any instance after 24 h and snapshots it as it does, so the next `sbx up` still starts from where
 it was. Only where a sandbox can't sleep by itself (`[sleep] self = false`, or a provider without exit
-snapshots) do idle workspaces stay awake, and billed, while the broker host is asleep, and changes since
+snapshots) do idle sandboxes stay awake, and billed, while the broker host is asleep, and changes since
 the last snapshot are lost at the 24 h limit. T3 Code has no API to remove a saved connection, so after
 `sbx rm` remove it in T3 → Settings → Connections.
 
 ### Sleeping
 
-A workspace sleeps when nothing in it has been used for `idle_minutes` (30). The sandbox decides that
-itself: a watchdog inside it checks once a minute, stops everything cleanly and ends the sandbox, and the
+A sandbox sleeps when nothing in it has been used for `idle_minutes` (30). It decides that
+itself: a watchdog inside it checks once a minute, stops everything cleanly and ends its instance, and the
 provider snapshots the filesystem as it exits. No other machine has to be on for that. The broker learns
-of it the next time it looks: `sbx up NAME` wakes the workspace from the snapshot it left, and `sbx reap`
+of it the next time it looks: `sbx up NAME` wakes the sandbox from the snapshot it left, and `sbx reap`
 records it as asleep (`NAME went to sleep by itself`). Until then `sbx ls` still shows it as awake.
 
 What counts as use is reported by the plugins, each under a name; `sbx activity NAME` shows them:
@@ -448,7 +449,7 @@ The rule is the `sleep` plugin's, and so are its settings:
 
 | `[sleep]` | `sleep({…})` | |
 | --- | --- | --- |
-| `idle_minutes = 30` | `idleMinutes` | minutes without use before it sleeps. Waking a workspace counts as using it |
+| `idle_minutes = 30` | `idleMinutes` | minutes without use before it sleeps. Waking a sandbox counts as using it |
 | `ignore = ["pane:dev"]` | `ignore` | sources that don't count, e.g. a dev server that logs all day. A trailing `*` matches any ending: `"tty:*"`, `"pane:*"` |
 | `load = 1.5` | `load` | stay awake while the load average is at least this, for builds and jobs nothing else notices. 0 (the default) is off |
 | `keep_awake = [{ name = "training", command = "pgrep -f train.py" }]` | `keepAwake` | conditions of your own: awake while the command exits 0 |
@@ -458,19 +459,19 @@ The rule is the `sleep` plugin's, and so are its settings:
 
 Things to know:
 
-- A sandbox sleeps by itself only on a provider that snapshots a sandbox as it exits (Modal and local
+- A sandbox sleeps by itself only on a provider that snapshots an instance as it exits (Modal and local
   Docker both do; `sbx doctor` says which way a profile sleeps). Otherwise `sbx reap` asks the sandbox the
   same question and sleeps it from the broker host, so there the [reaper](#5-reaper) has to run.
 - The sandbox also puts itself to sleep 40 minutes before the provider's lifetime limit, busy or not. If
   it is killed at the limit anyway, the snapshot the provider takes then is still picked up.
 - The gVisor runtime doesn't record when a terminal is used, so there `pane:` and `tty:` sources only
   show when the terminal was opened. Agents and T3 are seen on both runtimes; on gVisor, typing in a
-  terminal alone doesn't keep a workspace awake.
+  terminal alone doesn't keep a sandbox awake.
 - An agent run that prints nothing and writes no transcript for longer than `idle_minutes` (a long tool
   call started from a script) looks idle. `load` or a `keep_awake` command covers that.
 - Thread transcripts are copied to the broker host by `sbx sleep` and `sbx rm`, not when a sandbox sleeps
   by itself.
-- Inside a workspace, `/run/sbx/sleep.sh` puts it to sleep right away, and `/var/log/sbx-sleep.log` has
+- Inside a sandbox, `/run/sbx/sleep.sh` puts it to sleep right away, and `/var/log/sbx-sleep.log` has
   what the watchdog decided and why.
 
 ### Terminal UI
@@ -478,14 +479,14 @@ Things to know:
 `sbx tui` opens a terminal UI over the same commands. Every action runs the `sbx` command you could
 type, shown before it runs, and its output streams into a run screen.
 
-- **Workspaces** (home): grouped by profile, each with its status, and the details of the selected one
+- **Sandboxes** (home): grouped by profile, each with its status, and the details of the selected one
   beside the list. `/` filters by name, profile or repo; `enter` opens one; `i` reads what runs in an
-  awake workspace (boot state, the last setup run, T3 threads, Docker containers).
+  awake sandbox (boot state, the last setup run, T3 threads, Docker containers).
 - **Actions:** `w` wake, `s` sleep, `p` pair with T3 Code, `t` run the setup scripts, `l` logs, `a` plan,
-  `x` remove (you type the name to confirm; `f` removes anyway once `sbx` refused), `n` new workspace.
-  A key acts only where it applies: a sleeping workspace has no sleep.
-- **Profiles** (`tab`): the provider, plugins and workspaces of each, and profiles that don't resolve with
-  their error. `d` runs doctor, `z` sleeps idle workspaces now.
+  `x` remove (you type the name to confirm; `f` removes anyway once `sbx` refused), `n` new sandbox.
+  A key acts only where it applies: a sleeping sandbox has no sleep.
+- **Profiles** (`tab`): the provider, plugins and sandboxes of each, and profiles that don't resolve with
+  their error. `d` runs doctor, `z` sleeps idle sandboxes now.
 - `o` returns to the last action's output, `r` reads everything again, `?` lists the keys, `q` quits.
 
 One action runs at a time, and leaving the run screen keeps it running. The list reads the local state
@@ -493,12 +494,12 @@ again every few seconds, so it also follows what the reaper and other terminals 
 
 ## First boot
 
-A new workspace opens ready to use (`[welcome]`, on by default):
-- **Rex session named after the workspace:** the enabled agents stacked on the left (Codex above Claude),
+A new sandbox opens ready to use (`[welcome]`, on by default):
+- **Rex session named after the sandbox:** the enabled agents stacked on the left (Codex above Claude),
   each sent `prompt`; nvim in the repo fills the right half, with any [repo panes](#repo-panes) under it.
 - **T3:** a "Hello from Claude" and/or "Hello from Codex" thread, each sent `prompt`
   (`[welcome] claude_model`, `codex_model`; `threads = false` skips them).
-- **Repos:** `[workspace] repo` is the main repo when `sbx up NAME` has no `--repo`; `repos` are cloned
+- **Repos:** `[sandbox] repo` is the main repo when `sbx up NAME` has no `--repo`; `repos` are cloned
   next to it into `/work/<name>`, through the profile's GitHub token, and each becomes a T3 project.
   A repo is `owner/name` on GitHub or a git URL. `--branch B` checks that branch out, creating it if the
   repo doesn't have it.
@@ -518,14 +519,14 @@ with a key stored as Modal Secret `sbx-openai` (`sbx secret openai -p P`), added
 
 ## Setup scripts
 
-Scripts that sbx runs as root inside a workspace on **every boot**, after the repos, the tailnets, Docker
+Scripts that sbx runs as root inside a sandbox on **every boot**, after the repos, the tailnets, Docker
 and T3 are up, and before the first-boot welcome and the repo panes:
 
 1. yours for the profile, `~/.config/sbx/profiles/<profile>/setup.sh` on the broker host, in `/root`
    (see [examples/setup.sh](examples/setup.sh));
-2. then, for each repo the workspace has, in `/work/<repo>`:
+2. then, for each repo the sandbox has, in `/work/<repo>`:
    - the repo's own, `.sbxctl/setup.sh` in its checkout, shared by everyone who uses the repo. Only in
-     workspaces of that repo's own profile, the one whose config you trusted
+     sandboxes of that repo's own profile, the one whose config you trusted
      (see [In a repo](#in-a-repo-one-sandbox-definition-for-everyone));
    - yours for that repo, `~/.config/sbx/profiles/<profile>/repos/<repo>/setup.sh` on the broker host
      (see [examples/repo-setup.sh](examples/repo-setup.sh)). `<repo>` is the repo's directory name: the
@@ -535,16 +536,16 @@ and T3 are up, and before the first-boot welcome and the repo panes:
 
 Use a repo script for what that codebase needs to be ready to work in: toolchains, dependency installs,
 files it expects. Installs survive sleep and wake, so write each step to be skipped once done. What is
-slow and rarely changes can go into the image instead (`[workspace] image`), where a new workspace finds
+slow and rarely changes can go into the image instead (`[sandbox] image`), where a new sandbox finds
 it already there.
 
-The workspace is usable meanwhile, and a failing script stops neither the workspace nor the scripts after
+The sandbox is usable meanwhile, and a failing script stops neither the sandbox nor the scripts after
 it. Output goes to `/var/log/sbx-setup.log` and the last result to `/var/lib/sbx/setup-status`. The `SBX_*`
 settings (`SBX_NAME`, `SBX_WORKDIR`, `SBX_REPO`, …) are available. Agents don't read shell profiles, so
 put tools on the default `PATH` (`/usr/local/bin`) rather than exporting one.
 
-- Apply an edit to a running workspace without restarting it: `sbx setup <name>`. It uploads your
-  scripts as they are now and runs them all (the repo's own as it is in the workspace's checkout),
+- Apply an edit to a running sandbox without restarting it: `sbx setup <name>`. It uploads your
+  scripts as they are now and runs them all (the repo's own as it is in the sandbox's checkout),
   prints that run's log, and its exit status is the scripts'.
 - `sbx doctor -p <profile>` lists the scripts a profile has.
 
@@ -559,7 +560,7 @@ panes = [{ label = "dev", command = "./dev.sh" }]
 
 In `sbxctl.config.ts`: `repoPanes: { app: [{ label: "dev", command: "./dev.sh" }] }`.
 
-A pane is a shell in `/work/<repo>`, in the workspace's Rex session under nvim, with the command typed in.
+A pane is a shell in `/work/<repo>`, in the sandbox's Rex session under nvim, with the command typed in.
 So you can Ctrl-C it and run it again by hand. sbx starts the panes on every boot, after the setup scripts:
 Rex restores panes as plain shells after a wake, so the command is typed again (a pane that is already
 running something is left alone). Before a sleep, sbx sends each pane Ctrl-C and waits for it to exit.
@@ -573,14 +574,14 @@ docker = true        # also selects runtime = "vm"
 
 In `sbxctl.config.ts`: `docker()`, or `runtime: "vm"` alone for the VM without Docker.
 
-Modal's default runtime (gVisor) can't run Docker. `runtime = "vm"` gives the workspace a full virtual
+Modal's default runtime (gVisor) can't run Docker. `runtime = "vm"` gives the sandbox a full virtual
 machine with its own kernel, at the same price, and `docker = true` adds Docker Engine with the buildx and
 compose plugins. dockerd starts on every boot. Images, volumes and containers live in the snapshot; before
 a sleep sbx stops the running containers and dockerd cleanly, and on wake it starts those containers again.
 
-- **Existing workspaces** pick the setting up on their next wake: they move to the VM runtime and install
+- **Existing sandboxes** pick the setting up on their next wake: they move to the VM runtime and install
   Docker then.
-- **Memory:** on the VM runtime a sidecar's memory comes out of the workspace's own, so with AWS enabled
+- **Memory:** on the VM runtime a sidecar's memory comes out of the sandbox's own, so with AWS enabled
   the edge's 512 MiB (`[edge] memory`) is taken from `[sandbox] memory`.
 - **Inside a container** the edge isn't set up. Ordinary internet access works. For the hosts whose
   credentials are added at the egress (GitHub, and OpenAI in api-key mode), give the container the
@@ -603,28 +604,28 @@ tailnet (its OAuth file is missing, say), sbx skips it with a message and the sa
 
 `sbx up` opens the `t3code://pair` link. T3 always asks "Add the backend at …?" and has no API or setting
 to skip it. With `[t3] auto_confirm` (on by default), sbx clicks Confirm through macOS accessibility, only
-in a prompt that names that workspace's exact origin. This needs Accessibility permission for the app
+in a prompt that names that sandbox's exact origin. This needs Accessibility permission for the app
 running sbx, and `swiftc` (the Xcode command line tools) the first time, to build the small helper that
 does it; without them, you confirm by hand. After confirming, sbx waits for T3's session to appear in
 the sandbox and pairs once more if it doesn't. `[t3] auto_pair = false`, or `--no-open`, only prints the links.
 
-The T3 server in a workspace is the version of the T3 desktop app on the broker host
+The T3 server in a sandbox is the version of the T3 desktop app on the broker host
 (`[sandbox] t3_version = "auto"`, read from `~/.t3/bin/t3 --version`), installed again on the next wake
 after the app updates. Or pin an npm version of `t3`.
 
 ## Rex
 
-Every workspace also runs a [Rex](https://www.superlogical.com/rex) server. Each boot starts it in the
+Every sandbox also runs a [Rex](https://www.superlogical.com/rex) server. Each boot starts it in the
 sandbox, and Tailscale Serve publishes it at `https://<prefix><name>.<tailnet>:8443`. Tailscale
 identifies who is calling and Rex admits only identified tailnet users. Rex saves its sessions when the
-workspace sleeps and restores them on wake.
+sandbox sleeps and restores them on wake.
 
 Rex.app shows only the hosts in its own list. That list lives in its preferences (`RexSync.servers`), and
 the app mirrors it into the Rex home; `rex hosts add` writes only the home and is never imported into the
 app. So `sbx up` writes the app's list directly, using the same record shape as "Add Remote Host…". The
 app only rereads that list at launch, so sbx quits Rex.app, writes the record and relaunches it in the
 background; terminals keep running in Rex's servers. `sbx rm` removes the record the same way, with one
-relaunch however many workspaces it removes.
+relaunch however many sandboxes it removes.
 `[rex] app_relaunch = false` writes the list without relaunching. This relies on Rex.app's private
 preferences, which a Rex update could change.
 
@@ -654,16 +655,16 @@ preferences, which a Rex update could change.
   identifies nothing: the tailnet policy, which lets sandboxes reach only that port, is what keeps
   everyone else out. The provider keys and logins stay on the proxy's host.
 - **The tailnet itself**: the broker mints a single-use auth key that expires in 15 minutes for a
-  workspace's first boot; after that the device's identity lives in its snapshot. The OAuth client that
+  sandbox's first boot; after that the device's identity lives in its snapshot. The OAuth client that
   mints keys never leaves the broker host.
 
-## Turning a plugin on or off for existing workspaces
+## Turning a plugin on or off for existing sandboxes
 
-A workspace's image is built once, for its first boot. After that it wakes from its own snapshot, so a
+A sandbox's image is built once, for its first boot. After that it wakes from its own snapshot, so a
 plugin enabled later can't count on its image layers. Instead, the boot steps of the profile's plugins
 are uploaded fresh on every wake, and they install what the snapshot lacks:
 
-| Plugin turned on | On the workspace's next wake |
+| Plugin turned on | On the sandbox's next wake |
 | --- | --- |
 | aws | builds the name-service module and trusts the edge CA (also after `sbx init --rotate-ca`) |
 | claude, codex | installs the CLI, or puts it back on `PATH` |
@@ -672,7 +673,7 @@ are uploaded fresh on every wake, and they install what the snapshot lacks:
 | rex | installs the Rex server |
 | t3 | installs the wanted version when the snapshot has another |
 | tailscale | installs Tailscale |
-| workspace | clones repos added to `repos` |
+| base | clones repos added to `repos` |
 
 Turning a plugin off works the other way. While a plugin is enabled, every boot saves its cleanup script
 in the snapshot. On the first boot without the plugin, that script runs once:
@@ -689,7 +690,7 @@ by `sbx rm`, by that plugin, so remove it by hand if the plugin is gone from the
 
 ## Providers
 
-The **provider** owns compute: images, sandboxes, running commands in them, snapshots. A profile has one.
+The **provider** owns compute: images, instances, running commands in them, snapshots. A profile has one.
 Each provider declares what it can do, and each plugin declares what it can't work without:
 
 | Capability | What it is | Modal | local Docker | Needed by |
@@ -703,10 +704,10 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 | `tunnels` | public HTTPS to a port | yes | no | tunnel |
 
 - **Modal** (`[profiles.P.modal]`, or `modal({ profile, environment, app })`): the one to use. Credentials
-  come from a profile in `~/.modal.toml`. Sandboxes are created in the Modal app `sbx` of the environment
+  come from a profile in `~/.modal.toml`. Instances are created in the Modal app `sbx` of the environment
   (default `dev`). The AWS role's trust policy names the app, so change it with care.
-- **Local Docker** (`dockerLocal()`, in `sbxctl.config.ts` only): a workspace is a container named
-  `ws-<name>` on this machine, and a snapshot is a committed image. It costs nothing and needs no account,
+- **Local Docker** (`dockerLocal()`, in `sbxctl.config.ts` only): a sandbox runs as a container named
+  `sbx-<name>` on this machine, and a snapshot is a committed image. It costs nothing and needs no account,
   so it is for trying sbxctl out and for testing plugins. What works: the whole lifecycle (create, run,
   setup scripts, sleep, wake, reap, remove), repos that clone without credentials, and plugins that need
   no capability. What is refused: `github()`, `aws()`, `egressHeader()`, `codex({ auth: "api-key" })`,
@@ -718,7 +719,7 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 
   That is the point of capabilities: without a way to add a credential outside the sandbox, the choice
   would be to put the token inside it, and sbx refuses instead of doing that quietly. With no network
-  plugin nothing reaches into the container from outside; use `sbx run`, or `docker exec -it ws-<name> bash`.
+  plugin nothing reaches into the container from outside; use `sbx run`, or `docker exec -it sbx-<name> bash`.
   [TESTING.md](TESTING.md#without-a-cloud-account) walks through it.
 
 Writing another provider: [docs/plugins.md](docs/plugins.md#writing-a-provider).
@@ -781,10 +782,10 @@ It registers Modal's OIDC issuer there (once per account), creates or updates th
 (repeatable). **Without `--policy-arn` it attaches `AdministratorAccess`**; attach only the permissions
 agents need. Rerunning it brings the trust policy up to date and attaches, but never detaches.
 
-The AWS role trusts only the `edge` sidecar of a workspace sandbox in that Modal workspace, environment
+The AWS role trusts only the `edge` sidecar of a sandbox's instance in that Modal workspace, environment
 and app (the OIDC token's `sub` must match
-`modal:workspace_id:<id>:environment_name:<env>:app_name:sbx:sandbox_name:ws-*:container_name:edge:…`), and
-the session name is `sbx-<workspace>`, so CloudTrail shows which workspace did what.
+`modal:workspace_id:<id>:environment_name:<env>:app_name:sbx:sandbox_name:sbx-*:container_name:edge:…`), and
+the session name is `sbx-<sandbox>`, so CloudTrail shows which sandbox did what.
 Fallback without OIDC: a dedicated IAM user's keys via `sbx secret aws -p P --aws-profile <that user>`, with no `role_arn`.
 
 `sbx init` needs `openssl`. It writes the CA's certificate to `~/.config/sbx/profiles/P/edge-ca.crt`;
@@ -842,7 +843,7 @@ uv run --with pytest --with botocore --with aiohttp --with cryptography python -
 
 Run from a checkout with `bun src/cli.ts …` in place of `sbx`; `bunx tsc --noEmit` type-checks.
 `SBX_CONFIG_DIR` and `SBX_STATE_DIR` point it at another config and state directory than
-`~/.config/sbx` and `~/.local/state/sbx`, to keep experiments away from your real workspaces.
+`~/.config/sbx` and `~/.local/state/sbx`, to keep experiments away from your real sandboxes.
 
 ```
 src/cli.ts              the command line
@@ -851,7 +852,7 @@ src/core/plugin.ts      the plugin contract: hooks, the sandbox spec, guest step
 src/core/provider.ts    the provider contract
 src/core/engine.ts      the lifecycle: up, sleep, rm, reap, plan, doctor
 src/core/config.ts      profiles and config as code;  toml.ts  config.toml as the same thing
-src/core/state.ts       workspace state (SQLite)
+src/core/state.ts       sandbox state (SQLite)
 src/core/guest/         runner.sh and stop.sh: what runs the plugins' steps inside a sandbox
 src/providers/          modal, docker
 src/plugins/<name>/     one directory per built-in plugin: index.ts and its guest/ scripts

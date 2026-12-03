@@ -1,17 +1,17 @@
 /**
  * The TUI's dependencies, for real: the local state, the configuration, and this same CLI run as
- * a subprocess for everything that acts on a workspace.
+ * a subprocess for everything that acts on a sandbox.
  */
 import { selfCommand } from "../core/self.ts"
 import { loadRoot, type Root } from "../core/config.ts"
-import { Store, type Workspace } from "../core/state.ts"
+import { Store, type Sandbox } from "../core/state.ts"
 import { INSPECT_SCRIPT, parseInspect } from "./inspect.ts"
 import type { LiveDetails, Profiles } from "./state.ts"
 
 
 let store: Store | undefined
 
-export const loadWorkspaces = async (): Promise<Workspace[]> => (store ??= new Store()).all()
+export const loadSandboxes = async (): Promise<Sandbox[]> => (store ??= new Store()).all()
 
 /** Each profile resolved on its own, so one that is broken shows its error beside the others. */
 export const profilesOf = (root: Root): Profiles => ({
@@ -67,7 +67,7 @@ export const stream = async (command: string[], onLine: (line: string) => void):
 
 export const run = (command: string[], onLine: (line: string) => void) => stream([...selfCommand(), ...command], onLine)
 
-/** How long a workspace gets to answer a read before it is given up on. */
+/** How long a sandbox gets to answer a read before it is given up on. */
 const INSPECT_MS = 90_000
 
 export const inspect = async (name: string): Promise<LiveDetails> => {

@@ -2,7 +2,7 @@
 /**
  * sbxctl's command line, also installed as the short alias `sbx`.
  *
- * Every command runs in one profile. Commands on an existing workspace use that workspace's
+ * Every command runs in one profile. Commands on an existing sandbox use that sandbox's
  * profile; otherwise `-p/--profile`, else the default profile: the repo's, inside a repo that has
  * a sandbox config of its own (.sbxctl/), else your configuration's.
  */
@@ -22,28 +22,28 @@ import { Store } from "./core/state.ts"
 
 // The name it was run as: shells leave the invoked path in `_`; a compiled binary is its own name.
 const PROG = [process.env.SBXCTL_PROG, basename(process.env._ ?? ""), basename(process.argv[1] ?? ""), basename(process.execPath)].find((n) => n === "sbx" || n === "sbxctl") ?? "sbxctl"
-const WORKSPACE_COMMANDS = new Set(["up", "sleep", "rm", "pair", "logs", "run", "setup", "plan", "activity", "url"])
+const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "pair", "logs", "run", "setup", "plan", "activity", "url"])
 
 const HELP = `usage: ${PROG} [-p PROFILE] COMMAND ...
 
 Sleepable cloud dev sandboxes for T3 Code and Rex
 
-workspaces
+sandboxes
   up NAME [--repo URL] [--branch B] [--pair] [--no-open]   create (in PROFILE) or wake
   sleep NAME                                               snapshot and stop
-  rm NAME [MORE...] [--force] [--keep-snapshot]            delete workspaces and what they registered
-  ls                                                       all workspaces, every profile (shared ones: everyone's)
+  rm NAME [MORE...] [--force] [--keep-snapshot]            delete sandboxes and what they registered
+  ls                                                       all sandboxes, every profile (shared ones: everyone's)
   pair NAME [--no-open]                                    introduce it to T3 Code again
   logs NAME [-n LINES]                                     boot, T3 and network logs
-  run NAME -- COMMAND...                                   run a command in a workspace
+  run NAME -- COMMAND...                                   run a command in a sandbox
   setup NAME                                               re-run the setup scripts now
-  plan NAME [--repo URL] [--json]                          what its sandbox would be made of
+  plan NAME [--repo URL] [--json]                          what it would be made of
   activity NAME [--json]                                   what is in use in it, and whether it would sleep
   url NAME                                                 where it and its published ports are reached
-  preview [BRANCH] [--name N] [--pair] [--comment]         a workspace for one branch, at that branch's head
+  preview [BRANCH] [--name N] [--pair] [--comment]         a sandbox for one branch, at that branch's head
   preview ls | preview rm NAME... | preview rm --closed    list previews; remove some, or those of closed PRs
-  reap                                                     sleep idle workspaces (all profiles unless -p)
-  tui                                                      workspaces, profiles and their actions, in the terminal
+  reap                                                     sleep idle sandboxes (all profiles unless -p)
+  tui                                                      sandboxes, profiles and their actions, in the terminal
 
 profiles
   profile ls | profile show NAME                           list profiles, or show one resolved
@@ -51,7 +51,7 @@ profiles
   trust [--base PROFILE] [--revoke]                        use this repo's sandbox config (.sbxctl/) on this machine
 
 elsewhere
-  doorman [--port N]                                       serve links that wake a workspace when opened (on an always-on host)
+  doorman [--port N]                                       serve links that wake a sandbox when opened (on an always-on host)
 `
 
 interface Parsed {
@@ -110,14 +110,14 @@ const firstPositional = (args: ReadonlyArray<string>): string | undefined => {
   return undefined
 }
 
-/** An existing workspace's own profile wins; else --profile; else the default. */
+/** An existing sandbox's own profile wins; else --profile; else the default. */
 const pickProfile = (root: Root, store: Store, parsed: Parsed): string => {
   const name = firstPositional(parsed.rest)
-  if (parsed.command && WORKSPACE_COMMANDS.has(parsed.command) && name) {
-    const ws = store.get(name)
-    if (ws) {
-      if (parsed.profile && parsed.profile !== ws.profile) throw fail(`${name} belongs to profile ${ws.profile}, not ${parsed.profile}`)
-      return ws.profile
+  if (parsed.command && SANDBOX_COMMANDS.has(parsed.command) && name) {
+    const sandbox = store.get(name)
+    if (sandbox) {
+      if (parsed.profile && parsed.profile !== sandbox.profile) throw fail(`${name} belongs to profile ${sandbox.profile}, not ${parsed.profile}`)
+      return sandbox.profile
     }
   }
   const chosen = parsed.profile ?? root.defaultProfile
@@ -223,24 +223,24 @@ const main = async (argv: string[]): Promise<number> => {
     case "doorman": {
       const v = values({ port: { type: "string" } }).values
       const { doorman } = await import("./core/doorman.ts")
-      const profileOf = async (workspace: string) => {
+      const profileOf = async (name: string) => {
         // One this machine never saw may be a teammate's: read the registries, then look again.
-        if (!store.get(workspace)) await syncShared()
-        const ws = store.get(workspace)
-        if (!ws) throw fail(`no workspace named ${workspace}`)
-        return ws.profile
+        if (!store.get(name)) await syncShared()
+        const sandbox = store.get(name)
+        if (!sandbox) throw fail(`no sandbox named ${name}`)
+        return sandbox.profile
       }
       const handle = doorman({
-        urls: async (workspace) => execute(withEngine(root, store, await profileOf(workspace), (e) => e.urls(workspace))),
+        urls: async (name) => execute(withEngine(root, store, await profileOf(name), (e) => e.urls(name))),
         // Never touches this machine's apps: it runs unattended.
-        wake: async (workspace) => execute(withEngine(root, store, await profileOf(workspace), (e) => e.up(workspace, { open: false }))),
+        wake: async (name) => execute(withEngine(root, store, await profileOf(name), (e) => e.up(name, { open: false }))),
         list: async () => {
           await syncShared()
           return store.all()
         },
       })
       const server = Bun.serve({ hostname: "127.0.0.1", port: Number(v.port ?? 8320), idleTimeout: 120, fetch: (request) => handle(request).catch((e) => new Response(`${text(e)}\n`, { status: 500 })) })
-      say(`doorman on http://127.0.0.1:${server.port}: a workspace's link is /NAME. Publish it to the people who may wake them, e.g. tailscale serve --bg --https=${server.port} http://127.0.0.1:${server.port}`)
+      say(`doorman on http://127.0.0.1:${server.port}: a sandbox's link is /NAME. Publish it to the people who may wake them, e.g. tailscale serve --bg --https=${server.port} http://127.0.0.1:${server.port}`)
       await new Promise(() => {})
       return 0
     }
@@ -249,12 +249,12 @@ const main = async (argv: string[]): Promise<number> => {
       if (!v.local) await syncShared()
       if (root.untrusted) say(`note: this repo's sandbox config (${root.untrusted.file}) is not trusted on this machine; \`${PROG} trust\` to use it`)
       const all = store.all()
-      const wide = Math.max(18, ...all.map((ws) => ws.name.length))
+      const wide = Math.max(18, ...all.map((sandbox) => sandbox.name.length))
       console.log(`${"NAME".padEnd(wide)} ${"PROFILE".padEnd(12)} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} ${"BY".padEnd(10)} REPO`)
-      for (const ws of all) {
-        const when = ws.status === "awake" ? ws.wokeAt : (ws.sleptAt ?? ws.createdAt)
-        const what = `${ws.repo ?? "-"}${ws.kind === "preview" ? `  (preview of ${ws.branch})` : ""}`
-        console.log(`${ws.name.padEnd(wide)} ${ws.profile.padEnd(12)} ${ws.status.padEnd(8)} ${since(when).padEnd(12)} ${(ws.owner || "-").padEnd(10)} ${what}`)
+      for (const sandbox of all) {
+        const when = sandbox.status === "awake" ? sandbox.wokeAt : (sandbox.sleptAt ?? sandbox.createdAt)
+        const what = `${sandbox.repo ?? "-"}${sandbox.kind === "preview" ? `  (preview of ${sandbox.branch})` : ""}`
+        console.log(`${sandbox.name.padEnd(wide)} ${sandbox.profile.padEnd(12)} ${sandbox.status.padEnd(8)} ${since(when).padEnd(12)} ${(sandbox.owner || "-").padEnd(10)} ${what}`)
       }
       return 0
     }
@@ -263,8 +263,8 @@ const main = async (argv: string[]): Promise<number> => {
       const [action, name] = rest
       if (action === "ls") {
         const counts = new Map<string, number>()
-        for (const ws of store.all()) counts.set(ws.profile, (counts.get(ws.profile) ?? 0) + 1)
-        console.log(`${"PROFILE".padEnd(14)} ${"PROVIDER".padEnd(28)} ${"WORKSPACES".padEnd(11)} PLUGINS`)
+        for (const sandbox of store.all()) counts.set(sandbox.profile, (counts.get(sandbox.profile) ?? 0) + 1)
+        console.log(`${"PROFILE".padEnd(14)} ${"PROVIDER".padEnd(28)} ${"SANDBOXS".padEnd(11)} PLUGINS`)
         const fromRepos: string[] = []
         for (const profileName of root.names) {
           const mark = profileName === root.defaultProfile ? "*" : " "
@@ -301,7 +301,7 @@ const main = async (argv: string[]): Promise<number> => {
     case "reap": {
       // All profiles that have something awake, unless one is named. One failing doesn't stop the rest.
       // A shared profile is always looked at: a teammate may have woken something since.
-      const awake = new Set(store.all().filter((ws) => ws.status === "awake").map((ws) => ws.profile))
+      const awake = new Set(store.all().filter((sandbox) => sandbox.status === "awake").map((sandbox) => sandbox.profile))
       for (const profileName of root.names) {
         try {
           if (root.profile(profileName).shared) awake.add(profileName)
@@ -380,12 +380,12 @@ const main = async (argv: string[]): Promise<number> => {
         console.log(JSON.stringify(plan, null, 2))
         return 0
       }
-      console.log(`${plan.workspace} (profile ${plan.profile}, ${plan.provider})`)
-      console.log(`  ${plan.resources.cpu} CPU, ${plan.resources.memoryMiB} MiB, runtime ${plan.sandbox.runtime ?? "default"}, up to ${plan.resources.timeoutHours} h`)
+      console.log(`${plan.sandbox} (profile ${plan.profile}, ${plan.provider})`)
+      console.log(`  ${plan.resources.cpu} CPU, ${plan.resources.memoryMiB} MiB, runtime ${plan.spec.runtime ?? "default"}, up to ${plan.resources.timeoutHours} h`)
       console.log(`  image: ${plan.image.base} + ${plan.image.steps.map((s) => s.id).join(", ")}`)
-      console.log(`  environment: ${Object.keys(plan.sandbox.env).sort().join(", ")}`)
-      console.log(`  egress headers added for: ${plan.sandbox.egress.map((r) => r.domain).join(", ") || "none"}`)
-      console.log(`  sidecars: ${plan.sandbox.sidecars.map((s) => `${s.name} (${s.memoryMiB} MiB${s.identityToken ? ", own identity" : ""})`).join(", ") || "none"}`)
+      console.log(`  environment: ${Object.keys(plan.spec.env).sort().join(", ")}`)
+      console.log(`  egress headers added for: ${plan.spec.egress.map((r) => r.domain).join(", ") || "none"}`)
+      console.log(`  sidecars: ${plan.spec.sidecars.map((s) => `${s.name} (${s.memoryMiB} MiB${s.identityToken ? ", own identity" : ""})`).join(", ") || "none"}`)
       const steps = (kind: string) => plan.guest.files.filter((f) => f.startsWith(`/run/sbx/${kind}.d/`)).map((f) => f.slice(`/run/sbx/${kind}.d/`.length, -3)).join(" ")
       console.log(`  boot steps: ${steps("boot")}`)
       console.log(`  after ready: ${steps("post") || "none"}`)
@@ -402,8 +402,8 @@ const main = async (argv: string[]): Promise<number> => {
         return 0
       }
       const awake = report.wokeAt ? `, awake ${duration(Date.now() - report.wokeAt.getTime())}` : ""
-      console.log(`${report.workspace}${awake}`)
-      if (!report.probed) console.log("  (this sandbox was started by an older sbxctl and has no activity report; it gets one on its next wake)")
+      console.log(`${report.sandbox}${awake}`)
+      if (!report.probed) console.log("  (what is in use could not be read: /run/sbx/activity.sh failed in it)")
       const width = Math.max(8, ...report.sources.map((s) => s.name.length))
       for (const source of report.sources) {
         console.log(`  ${source.name.padEnd(width)}  ${source.use === "busy" ? "in use" : `${duration(Date.now() - source.use.getTime())} ago`}`)
@@ -417,17 +417,17 @@ const main = async (argv: string[]): Promise<number> => {
     }
     case "preview": {
       const profile = root.profile(profileName)
-      const previews = () => store.all().filter((ws) => ws.profile === profileName && ws.kind === "preview")
+      const previews = () => store.all().filter((sandbox) => sandbox.profile === profileName && sandbox.kind === "preview")
       const slug = (url: string | null) => /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/.exec(url ?? "")?.[1]
-      const noted = (workspace: string) => (store.plugin(workspace, "core").get().preview ?? {}) as { branch?: string; pr?: number }
+      const noted = (sandbox: string) => (store.plugin(sandbox, "core").get().preview ?? {}) as { branch?: string; pr?: number }
 
       if (rest[0] === "ls") {
         await engine((e) => e.sync)
         console.log(`${"NAME".padEnd(28)} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} ${"BY".padEnd(10)} ${"PR".padEnd(6)} BRANCH`)
-        for (const ws of previews()) {
-          const when = ws.status === "awake" ? ws.wokeAt : (ws.sleptAt ?? ws.createdAt)
-          const pr = noted(ws.name).pr
-          console.log(`${ws.name.padEnd(28)} ${ws.status.padEnd(8)} ${since(when).padEnd(12)} ${(ws.owner || "-").padEnd(10)} ${(pr ? `#${pr}` : "-").padEnd(6)} ${ws.branch ?? "-"}`)
+        for (const preview of previews()) {
+          const when = preview.status === "awake" ? preview.wokeAt : (preview.sleptAt ?? preview.createdAt)
+          const pr = noted(preview.name).pr
+          console.log(`${preview.name.padEnd(28)} ${preview.status.padEnd(8)} ${since(when).padEnd(12)} ${(preview.owner || "-").padEnd(10)} ${(pr ? `#${pr}` : "-").padEnd(6)} ${preview.branch ?? "-"}`)
         }
         return 0
       }
@@ -439,24 +439,24 @@ const main = async (argv: string[]): Promise<number> => {
         if (v.values.closed) {
           // Previews of pull requests that were merged or closed. One that can't be asked about stays.
           doomed = []
-          for (const ws of previews()) {
-            const pr = noted(ws.name).pr
-            const repo = slug(ws.repo)
+          for (const preview of previews()) {
+            const pr = noted(preview.name).pr
+            const repo = slug(preview.repo)
             const state = pr && repo ? await pullRequestState(repo, pr) : ""
-            if (state === "MERGED" || state === "CLOSED") doomed.push(ws.name)
+            if (state === "MERGED" || state === "CLOSED") doomed.push(preview.name)
           }
           if (!doomed.length) say("no preview belongs to a closed pull request")
         } else if (!doomed.length) throw fail(`usage: ${PROG} preview rm NAME... | ${PROG} preview rm --closed`)
-        for (const workspace of doomed) {
-          if (store.get(workspace)?.kind !== "preview") throw fail(`${workspace} is not a preview; \`${PROG} rm ${workspace}\` removes a workspace`)
+        for (const sandbox of doomed) {
+          if (store.get(sandbox)?.kind !== "preview") throw fail(`${sandbox} is not a preview; \`${PROG} rm ${sandbox}\` removes a sandbox`)
         }
         // A preview is made again from its branch at any time: no question about threads in it.
-        await engine((e) => Effect.forEach(doomed, (workspace) => e.rm(workspace, { force: true }), { discard: true }))
+        await engine((e) => Effect.forEach(doomed, (sandbox) => e.rm(sandbox, { force: true }), { discard: true }))
         return 0
       }
 
       const v = values({ name: { type: "string" }, pr: { type: "string" }, pair: { type: "boolean" }, comment: { type: "boolean" }, "no-open": { type: "boolean" } })
-      if (!profile.settings.repo) throw fail(`profile ${profileName} has no repo to preview: give it one ([workspace] repo), or run this in a repo that has a sandbox config`)
+      if (!profile.settings.repo) throw fail(`profile ${profileName} has no repo to preview: give it one ([sandbox] repo), or run this in a repo that has a sandbox config`)
       const here = root.repo?.root ?? process.cwd()
       const branch = v.positionals[0] ?? (await currentBranch(here))
       if (!branch) throw fail(`which branch? \`${PROG} preview BRANCH\`, or run it in a checkout that is on one`)
@@ -465,16 +465,16 @@ const main = async (argv: string[]): Promise<number> => {
       if (!v.positionals[0] && (await localHead(here)) !== head) say(`note: your checkout of ${branch} differs from what is pushed (${head.slice(0, 7)}); the preview shows what is pushed`)
       const repo = slug(repoUrl(profile.settings.repo))
       const pr = v.values.pr ? Number(v.values.pr) : repo ? (await pullRequestFor(repo, branch))?.number : undefined
-      const workspace = v.values.name ?? previewName(branch, pr)
-      await engine((e) => e.preview(workspace, { branch, head, ...(pr ? { pr } : {}), pair: v.values.pair ?? false, open: !v.values["no-open"] }))
-      const urls = await engine((e) => e.urls(workspace))
+      const sandbox = v.values.name ?? previewName(branch, pr)
+      await engine((e) => e.preview(sandbox, { branch, head, ...(pr ? { pr } : {}), pair: v.values.pair ?? false, open: !v.values["no-open"] }))
+      const urls = await engine((e) => e.urls(sandbox))
       const wakeUrl = profile.settings.preview.wakeUrl
-      if (wakeUrl) console.log(`  a link that wakes it: ${wakeUrl}/${workspace}`)
+      if (wakeUrl) console.log(`  a link that wakes it: ${wakeUrl}/${sandbox}`)
       if (v.values.comment) {
         if (!pr || !repo) say(`no comment written: ${branch} has no open pull request on GitHub`)
         else {
           const idle = profile.settings.preview.idleMinutes ?? profile.settings.idleMinutes
-          const problem = await upsertComment(repo, pr, commentBody({ name: workspace, branch, head, urls, idleMinutes: idle, ...(wakeUrl ? { wakeUrl } : {}) }))
+          const problem = await upsertComment(repo, pr, commentBody({ name: sandbox, branch, head, urls, idleMinutes: idle, ...(wakeUrl ? { wakeUrl } : {}) }))
           say(problem ? `warning: could not comment on #${pr}: ${problem}` : `commented on #${pr}`)
         }
       }
@@ -530,7 +530,7 @@ const main = async (argv: string[]): Promise<number> => {
   return typeof code === "number" ? code : 0
 }
 
-// Interrupted while holding a shared workspace's lock: give it back, so nobody waits for it.
+// Interrupted while holding a shared sandbox's lock: give it back, so nobody waits for it.
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     void releaseHeld().finally(() => process.exit(130))

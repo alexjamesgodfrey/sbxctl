@@ -1,20 +1,20 @@
 /**
- * Shared workspaces. A profile with `shared` keeps its workspaces in the provider's registry (a
+ * Shared sandboxes. A profile with `shared` keeps its sandboxes in the provider's registry (a
  * small key-value store everyone using the provider account sees), so teammates and CI see, wake
  * and remove the same ones. The state database on each machine is then that machine's copy:
  *
- *   ws/<name>     a workspace, as JSON, with a revision that goes up with every change
- *   gone/<name>   it was removed, and by whom (so that other machines drop their copy)
- *   lock/<name>   someone is changing it right now
+ *   sandbox/<name>   a sandbox, as JSON, with a revision that goes up with every change
+ *   gone/<name>      it was removed, and by whom (so that other machines drop their copy)
+ *   lock/<name>      someone is changing it right now
  *
- * Every command that changes a workspace takes its lock, reads the registry's version, does its
- * work on the local copy and publishes the result. Two people waking the same workspace at once
+ * Every command that changes a sandbox takes its lock, reads the registry's version, does its
+ * work on the local copy and publishes the result. Two people waking the same sandbox at once
  * are thereby served one after the other, and the second finds it awake.
  *
  * Nothing here is specific to a provider. One thing about Modal's store shapes it all the same:
  * an entry nobody reads or writes for 7 days is dropped. So entries are rewritten now and then,
- * and a machine that finds one of its workspaces missing without a `gone` note publishes it
- * again from its own copy. A workspace is only ever forgotten because someone removed it.
+ * and a machine that finds one of its sandboxes missing without a `gone` note publishes it
+ * again from its own copy. A sandbox is only ever forgotten because someone removed it.
  */
 import { randomBytes } from "node:crypto"
 import { hostname, userInfo } from "node:os"
@@ -22,7 +22,7 @@ import { Effect } from "effect"
 import type { ProfileConfig } from "./config.ts"
 import { duration, say } from "./host.ts"
 import { fail, type SandboxProviderShape, type SbxError } from "./provider.ts"
-import type { Store, Workspace } from "./state.ts"
+import type { Sandbox, Store } from "./state.ts"
 
 /** Who is at this machine, as teammates see it. */
 export const me = (): string => process.env.SBX_USER || userInfo().username
@@ -37,7 +37,7 @@ interface Entry {
   readonly v: 1
   readonly by: string
   readonly at: number
-  readonly ws: Workspace
+  readonly sandbox: Sandbox
 }
 interface Lock {
   readonly id: string
@@ -66,8 +66,8 @@ const parse = <A>(text: string | null | undefined): A | null => {
     return null
   }
 }
-/** A workspace's content without its revision, to tell whether two copies say the same. */
-const content = (ws: Workspace) => JSON.stringify({ ...ws, rev: 0 })
+/** A sandbox's content without its revision, to tell whether two copies say the same. */
+const content = (sandbox: Sandbox) => JSON.stringify({ ...sandbox, rev: 0 })
 
 /** Locks this process holds, to give back if it is interrupted (see `releaseHeld`). */
 const held = new Map<string, { readonly id: string; readonly release: () => Promise<unknown> }>()
@@ -75,18 +75,18 @@ export const releaseHeld = () => Promise.allSettled([...held.values()].map((lock
 
 export interface Sharing {
   readonly enabled: boolean
-  /** Bring this machine's copy of the profile's workspaces up to date with the registry. */
+  /** Bring this machine's copy of the profile's sandboxes up to date with the registry. */
   readonly pull: Effect.Effect<void, SbxError>
-  /** The same for one workspace. */
+  /** The same for one sandbox. */
   readonly refresh: (name: string) => Effect.Effect<void, SbxError>
   /**
-   * Change one workspace: with its lock held and the registry's version in the local copy, and
+   * Change one sandbox: with its lock held and the registry's version in the local copy, and
    * with the result published afterwards. With `skipIfBusy`, resolves to undefined without
    * running `body` when someone else holds the lock.
    */
   readonly exclusive: <A>(name: string, what: string, body: Effect.Effect<A, SbxError>, options?: { readonly skipIfBusy?: boolean }) => Effect.Effect<A | undefined, SbxError>
   /**
-   * Inside `exclusive`, before a step that can't be taken back (stopping the sandbox, deleting
+   * Inside `exclusive`, before a step that can't be taken back (stopping the instance, deleting
    * snapshots): fails if the lock is no longer this command's. A command that was held up for
    * long, on a laptop that slept say, loses its lock to whoever came next.
    */
@@ -98,24 +98,24 @@ const NOT_SHARED: Sharing = { enabled: false, pull: Effect.void, refresh: () => 
 export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profile: ProfileConfig): Sharing => {
   if (!profile.shared) return NOT_SHARED
   const now = () => Date.now() / 1000
-  const key = (name: string) => `ws/${name}`
+  const key = (name: string) => `sandbox/${name}`
   const lockKey = (name: string) => `lock/${name}`
   const heldId = (name: string) => `${profile.provider.description}/${name}`
 
-  /** Write a workspace of this profile to the registry as this machine has it now, as the next
+  /** Write a sandbox of this profile to the registry as this machine has it now, as the next
    * revision (or as `rev`, for one that goes back in as it was). */
   const publish = (name: string, rev?: number) =>
     Effect.gen(function* () {
-      const ws = store.get(name)
-      if (!ws || ws.profile !== profile.name) return
-      const next = rev ?? ws.rev + 1
-      const entry: Entry = { v: 1, by: me(), at: now(), ws: { ...ws, rev: next } }
+      const sandbox = store.get(name)
+      if (!sandbox || sandbox.profile !== profile.name) return
+      const next = rev ?? sandbox.rev + 1
+      const entry: Entry = { v: 1, by: me(), at: now(), sandbox: { ...sandbox, rev: next } }
       yield* kv.put(key(name), JSON.stringify(entry))
       yield* kv.delete(`gone/${name}`)
       store.update(name, { rev: next })
     })
 
-  /** A workspace of this profile was removed here: remove it for everyone. The note goes in
+  /** A sandbox of this profile was removed here: remove it for everyone. The note goes in
    * first, so that a machine looking in between finds it removed and not merely missing. */
   const retract = (name: string) =>
     Effect.gen(function* () {
@@ -123,31 +123,31 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
       yield* kv.delete(key(name))
     })
 
-  /** The same workspace, and not a later one that was given the name of one that was removed. */
-  const same = (a: Workspace, b: Workspace) => a.createdAt === b.createdAt
+  /** The same sandbox, and not a later one that was given the name of one that was removed. */
+  const same = (a: Sandbox, b: Sandbox) => a.createdAt === b.createdAt
 
-  /** Take the registry's version of a workspace into the local copy: when it is newer, or when
-   * it is another workspace than the one this machine knew by that name. */
+  /** Take the registry's version of a sandbox into the local copy: when it is newer, or when
+   * it is another sandbox than the one this machine knew by that name. */
   const take = (entry: Entry) => {
-    const local = store.get(entry.ws.name)
+    const local = store.get(entry.sandbox.name)
     if (local && local.profile !== profile.name) return
-    if (local && !same(local, entry.ws)) store.delete(local.name) // with what this machine noted about the old one
-    if (!local || !same(local, entry.ws) || entry.ws.rev > local.rev) store.put(entry.ws)
+    if (local && !same(local, entry.sandbox)) store.delete(local.name) // with what this machine noted about the old one
+    if (!local || !same(local, entry.sandbox) || entry.sandbox.rev > local.rev) store.put(entry.sandbox)
   }
   /** This machine has a change the registry lacks: one that failed to publish, or a newer copy
    * than what another machine published again after the store dropped the entry. */
-  const ahead = (local: Workspace, entry: Entry) =>
-    same(local, entry.ws) && (local.rev > entry.ws.rev || (local.rev === entry.ws.rev && content(local) !== content(entry.ws)))
+  const ahead = (local: Sandbox, entry: Entry) =>
+    same(local, entry.sandbox) && (local.rev > entry.sandbox.rev || (local.rev === entry.sandbox.rev && content(local) !== content(entry.sandbox)))
 
   const refresh = (name: string) =>
     Effect.gen(function* () {
       const entry = parse<Entry>(yield* kv.get(key(name)))
       const local = store.get(name)
       if (entry) {
-        if (entry.ws.profile !== profile.name) {
-          return yield* fail(`the name ${name} is taken: profile ${entry.ws.profile} has a workspace called that${entry.ws.owner ? ` (${entry.ws.owner}'s)` : ""}`)
+        if (entry.sandbox.profile !== profile.name) {
+          return yield* fail(`the name ${name} is taken: profile ${entry.sandbox.profile} has a sandbox called that${entry.sandbox.owner ? ` (${entry.sandbox.owner}'s)` : ""}`)
         }
-        if (local && local.profile !== profile.name) return yield* fail(`${name} is also the name of a workspace of your profile ${local.profile}; one of them needs another name`)
+        if (local && local.profile !== profile.name) return yield* fail(`${name} is also the name of a sandbox of your profile ${local.profile}; one of them needs another name`)
         take(entry)
       } else if (local && local.profile === profile.name && local.rev > 0 && (yield* kv.get(`gone/${name}`))) {
         store.delete(name)
@@ -159,9 +159,9 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
     const remote = new Map<string, Entry>()
     const gone = new Map<string, { by?: string; at?: number }>()
     for (const { key: k, value } of entries) {
-      if (k.startsWith("ws/")) {
+      if (k.startsWith("sandbox/")) {
         const entry = parse<Entry>(value)
-        if (entry?.ws?.profile === profile.name) remote.set(entry.ws.name, entry)
+        if (entry?.sandbox?.profile === profile.name) remote.set(entry.sandbox.name, entry)
       } else if (k.startsWith("gone/")) {
         const note = parse<{ by?: string; at?: number }>(value) ?? {}
         gone.set(k.slice(5), note)
@@ -172,7 +172,7 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
     for (const [name, entry] of remote) {
       const local = store.get(name)
       if (local && local.profile !== profile.name) {
-        say(`warning: ${profile.name} has a shared workspace called ${name}, and so does your profile ${local.profile}; the shared one is not shown`)
+        say(`warning: ${profile.name} has a shared sandbox called ${name}, and so does your profile ${local.profile}; the shared one is not shown`)
         continue
       }
       take(entry)
@@ -184,16 +184,16 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
       if (local.profile !== profile.name || remote.has(local.name)) continue
       if (local.rev === 0) {
         // Made before the profile was shared, or while the registry couldn't be reached.
-        if (yield* kv.put(key(local.name), JSON.stringify({ v: 1, by: me(), at: now(), ws: { ...local, rev: 1 } } satisfies Entry), { ifAbsent: true })) {
+        if (yield* kv.put(key(local.name), JSON.stringify({ v: 1, by: me(), at: now(), sandbox: { ...local, rev: 1 } } satisfies Entry), { ifAbsent: true })) {
           store.update(local.name, { rev: 1 })
           say(`${local.name} is now shared with everyone who uses profile ${profile.name}`)
-        } else say(`warning: ${local.name} can't be shared: another profile's workspace has that name in ${profile.provider.description}`)
+        } else say(`warning: ${local.name} can't be shared: another profile's sandbox has that name in ${profile.provider.description}`)
       } else if (gone.has(local.name)) {
         store.delete(local.name)
         say(`${local.name} was removed${gone.get(local.name)!.by ? ` by ${gone.get(local.name)!.by}` : ""}`)
       } else {
         // Missing, and nobody removed it: the store dropped the entry. Losing track of a
-        // workspace would lose its snapshot, so this machine's copy goes back in as it was.
+        // sandbox would lose its snapshot, so this machine's copy goes back in as it was.
         yield* publish(local.name, local.rev)
         say(`${local.name} was missing from the registry of ${profile.provider.description}; put back from this machine's copy`)
       }
@@ -233,7 +233,7 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
   const exclusive: Sharing["exclusive"] = (name, what, body, options = {}) =>
     Effect.gen(function* () {
       const id = heldId(name)
-      // Already ours: a command that does several things to one workspace (the sweep, then a sleep).
+      // Already ours: a command that does several things to one sandbox (the sweep, then a sleep).
       if (held.has(id)) return yield* body
       const lock = yield* acquire(name, what, options.skipIfBusy ?? false)
       if (!lock) return undefined
@@ -244,13 +244,13 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
       held.set(id, { id: lock.id, release: () => Effect.runPromise(release) })
 
       const mine = () => {
-        const ws = store.get(name)
-        return ws?.profile === profile.name ? ws : null
+        const sandbox = store.get(name)
+        return sandbox?.profile === profile.name ? sandbox : null
       }
-      // The registry gets what the command changed: the workspace as it is afterwards, or its
+      // The registry gets what the command changed: the sandbox as it is afterwards, or its
       // removal if it was this profile's and is gone. A command that changed nothing writes
       // nothing, and a name that never was this profile's is none of its business.
-      const settled = (before: Workspace | null) =>
+      const settled = (before: Sandbox | null) =>
         Effect.suspend(() => {
           const after = mine()
           if (after) {
