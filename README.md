@@ -240,10 +240,12 @@ Snapshots are kept with no TTL (Modal's default is 30 days); the two newest per 
 Transcripts of every sleep and rm are kept on the broker at `~/.local/state/sbx/archive/<name>/`.
 Workspace state is one SQLite file, `~/.local/state/sbx/state.db`.
 
-While the broker host is asleep the reaper doesn't run: idle workspaces stay awake (and billed) until it
-wakes. Modal stops any sandbox after 24 h; if that happens before a `sleep`, changes since the last
-snapshot are lost, and the next `sbx up` restores that snapshot. T3 Code has no API to remove a saved
-connection, so after `sbx rm` remove it in T3 → Settings → Connections.
+The broker host can be asleep or off: an idle workspace [puts itself to sleep](#sleeping). Modal stops
+any sandbox after 24 h; it snapshots the sandbox as it does, so the next `sbx up` still starts from where
+it was. Only where a sandbox can't sleep by itself (`[sleep] self = false`, or a provider without exit
+snapshots) do idle workspaces stay awake, and billed, while the broker host is asleep, and changes since
+the last snapshot are lost at the 24 h limit. T3 Code has no API to remove a saved connection, so after
+`sbx rm` remove it in T3 → Settings → Connections.
 
 ### Sleeping
 
