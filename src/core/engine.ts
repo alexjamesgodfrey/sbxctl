@@ -223,7 +223,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const deadline = Date.now() + timeoutSeconds * 1000
         let last = ""
         while (Date.now() < deadline) {
-          const state = (yield* sandbox.exec("cat /run/sbx/state 2>/dev/null", { timeoutSeconds: 30 })).stdout.trim()
+          // A sandbox that is busy booting can be slow to answer: an exec that fails is asked again.
+          const state = (yield* sandbox.exec("cat /run/sbx/state 2>/dev/null", { timeoutSeconds: 30 }).pipe(Effect.catch(() => Effect.succeed({ stdout: "" })))).stdout.trim()
           if (state && state !== last) say(`  ${state}`)
           last = state || last
           if (state === "ready") return
@@ -231,7 +232,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             const log = yield* sandbox.exec("tail -40 /var/log/sbx-boot.log; echo ---; tail -40 /var/log/t3.log 2>/dev/null")
             return yield* fail(`boot ${state}\n${log.stdout}`)
           }
-          if (!(yield* sandbox.alive)) return yield* fail("the sandbox exited during boot")
+          if (!(yield* sandbox.alive.pipe(Effect.catch(() => Effect.succeed(true))))) return yield* fail("the sandbox exited during boot")
           yield* Effect.sleep("1 second")
         }
         return yield* fail("timed out waiting for the sandbox to boot")
