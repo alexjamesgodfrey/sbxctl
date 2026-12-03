@@ -16,15 +16,21 @@ die() {
 
 for tool in bun git ssh; do command -v "$tool" >/dev/null 2>&1 || die "$tool is not installed"; done
 
+# gh, when signed in, lends git its GitHub credentials (sbxctl in a private repo).
+GH_CREDENTIALS=()
+if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+  GH_CREDENTIALS=(-c credential.helper= -c "credential.https://github.com.helper=!gh auth git-credential")
+fi
+
 # SBXCTL_DIR runs a local checkout of sbxctl instead, for working on sbxctl itself.
 src=${SBXCTL_DIR:-"${XDG_CACHE_HOME:-$HOME/.cache}/sbxctl/$SBXCTL_REF"}
 if [ -z "${SBXCTL_DIR:-}" ] && { [ ! -f "$src/.ready" ] || [ -n "${SBXCTL_UPDATE:-}" ]; }; then
   printf 'sbx: fetching sbxctl (%s)\n' "$SBXCTL_REF" >&2
   if [ -d "$src/.git" ]; then
-    git -C "$src" fetch --quiet origin "$SBXCTL_REF" && git -C "$src" checkout --quiet --detach FETCH_HEAD || die "could not update sbxctl in $src"
+    git ${GH_CREDENTIALS[@]+"${GH_CREDENTIALS[@]}"} -C "$src" fetch --quiet origin "$SBXCTL_REF" && git -C "$src" checkout --quiet --detach FETCH_HEAD || die "could not update sbxctl in $src"
   else
     rm -rf "$src" && mkdir -p "$(dirname "$src")"
-    git clone --quiet "$SBXCTL_GIT" "$src" && git -C "$src" checkout --quiet --detach "$SBXCTL_REF" || die "could not fetch sbxctl from $SBXCTL_GIT"
+    git clone --quiet ${GH_CREDENTIALS[@]+"${GH_CREDENTIALS[@]}"} "$SBXCTL_GIT" "$src" && git -C "$src" checkout --quiet --detach "$SBXCTL_REF" || die "could not fetch sbxctl from $SBXCTL_GIT"
   fi
   (cd "$src" && bun install --frozen-lockfile --silent) || die "could not install sbxctl's dependencies"
   touch "$src/.ready"
