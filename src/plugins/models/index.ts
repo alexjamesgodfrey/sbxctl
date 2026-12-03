@@ -11,6 +11,7 @@
  *   The key never enters the sandbox.
  */
 import type { EgressRule, Finding, SandboxPlugin } from "../../core/plugin.ts"
+import { account } from "../../core/shared.ts"
 
 /** What agents send as their token. It identifies nothing: access is decided outside the sandbox. */
 export const PLACEHOLDER_TOKEN = "sbx-placeholder"
@@ -56,14 +57,20 @@ export const models = (options: ModelsOptions): SandboxPlugin => {
           },
         ]
       : [],
-    sandbox: () =>
-      keySecret
-        ? {
-            egress: hosts.map(
-              (domain): EgressRule => ({ domain, secret: keySecret, headers: { Authorization: `Bearer $${MODELS_KEY}`, "x-api-key": `$${MODELS_KEY}` } }),
-            ),
-          }
-        : {},
+    // The key is added only to sandboxes this person made: in a shared profile, waking a
+    // teammate's sandbox must not hand it your proxy.
+    sandbox: (ctx) => {
+      if (!keySecret) return {}
+      if (ctx.sandbox.owner && account(ctx.sandbox.owner) !== account()) {
+        ctx.say(`your model proxy is not added to ${ctx.sandbox.name}: it is ${ctx.sandbox.owner}'s sandbox`)
+        return {}
+      }
+      return {
+        egress: hosts.map(
+          (domain): EgressRule => ({ domain, secret: keySecret, headers: { Authorization: `Bearer $${MODELS_KEY}`, "x-api-key": `$${MODELS_KEY}` } }),
+        ),
+      }
+    },
     // Asks the proxy for its models the way an agent would. With a key added at the egress this
     // machine doesn't have the key: an answer that asks for one still says the proxy is there.
     doctor: async (ctx): Promise<Finding[]> => {

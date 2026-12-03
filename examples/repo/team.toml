@@ -1,8 +1,7 @@
 # <repo>/.sbxctl/config.toml for a team: a profile that stands by itself, run through the repo's
 # launcher (examples/repo/sbx). Someone who clones the repo needs only an AWS sign-in.
 # Set up once, by someone who can: the Modal token in the AWS secret, the AWS role
-# (`./sbx aws-setup --aws-profile …`), the edge CA (`./sbx init`) and the model proxy's key
-# (`./sbx secret models < key-file`).
+# (`./sbx aws-setup --aws-profile …`) and the edge CA (`./sbx init`).
 default_profile = "app"
 
 [profiles.app]
@@ -33,12 +32,8 @@ enabled = true
 # Everyone acts on GitHub as themselves, with their own `gh auth token`.
 per_person = true
 
-[profiles.app.models]
-# A model proxy at a public address that accepts the key in this secret; the key is added to
-# requests to it as they leave the sandbox.
-anthropic_base_url = "https://models.example.com/proxy"
-openai_base_url = "https://models.example.com/proxy/v1"
-key_secret = "sbx-models-key"
+# No [models] here: a model proxy is personal. Each person who has one gives this profile a
+# [profiles.app.models] of their own in ~/.config/sbx/config.toml (see the README).
 
 [profiles.app.sandbox]
 docker = true

@@ -16,6 +16,7 @@ import { parse } from "smol-toml"
 import type { ProfileConfig } from "../src/core/config.ts"
 import type { Capability, SandboxPlugin } from "../src/core/plugin.ts"
 import { SbxError } from "../src/core/provider.ts"
+import { account } from "../src/core/shared.ts"
 import { ALL_CAPABILITIES, fakeProvider } from "./fake-provider.ts"
 
 // core/host.ts reads these when it is first imported: point them at a temp dir before that.
@@ -282,7 +283,14 @@ describe("config.toml", () => {
     ).profile("solo")
     const models = solo.plugins.find((p) => p.id === "models")!
     expect(models.requires).toEqual(["egress.headerInjection", "secrets"])
-    expect((models.sandbox as () => unknown)()).toEqual({
+    const said: string[] = []
+    const ctx = (owner: string) => ({ sandbox: { name: "api", owner }, say: (m: string) => void said.push(m) }) as never
+    const spec = (owner: string) => (models.sandbox as (c: never) => unknown)(ctx(owner))
+    // Not in a teammate's sandbox: only in your own, or one from before sandboxes had owners.
+    expect(spec("someone-else")).toEqual({})
+    expect(said).toEqual(["your model proxy is not added to api: it is someone-else's sandbox"])
+    expect(spec(account())).toEqual(spec(""))
+    expect(spec("")).toEqual({
       egress: [{ domain: "proxy.example.com", secret: "proxy-key", headers: { Authorization: "Bearer $SBX_MODELS_KEY", "x-api-key": "$SBX_MODELS_KEY" } }],
     })
   })

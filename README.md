@@ -257,10 +257,6 @@ ca_secret = "sbx-app-edge-ca"
 enabled = true
 per_person = true         # everyone acts on GitHub as themselves
 
-[profiles.app.models]
-anthropic_base_url = "https://models.example.com/v1-proxy"
-key_secret = "sbx-models-key"   # added at the egress; never inside a sandbox
-
 [profiles.app.sandbox]
 docker = true
 ports = [{ name = "web", port = 3000 }]
@@ -272,8 +268,23 @@ panes = [{ label = "dev", command = "./dev.sh" }]
 and a launcher in the repo, `./sbx`, that fetches the sbxctl version the repo pins and runs it with
 `SBX_TRUST_REPO` set to the repo: running the repo's own script already trusts its code, so there is no
 `sbx trust` step. See [examples/repo/sbx](examples/repo/sbx) and [examples/repo/team.toml](examples/repo/team.toml). Set up once, by someone who can: the
-token in the cloud secret, the AWS role (`sbx aws-setup`), the edge CA (`sbx init`) and the model
-proxy's key (`sbx secret models`).
+token in the cloud secret, the AWS role (`sbx aws-setup`) and the edge CA (`sbx init`).
+
+**Yours only, for a repo's profile.** What is personal stays out of the repo: give the repo's profile
+sections in your own `~/.config/sbx/config.toml`, which nobody else sees and which win over the repo's.
+A model proxy of your own, for example:
+
+```toml
+# ~/.config/sbx/config.toml
+[profiles.app.models]
+anthropic_base_url = "https://my-proxy.example.com/models"
+openai_base_url = "https://my-proxy.example.com/models/v1"
+key_secret = "sbx-models-key-dana"   # `sbx secret models -p app < key-file`, once
+```
+
+A proxy key is only ever added to sandboxes you made, so waking a teammate's sandbox doesn't hand it
+your proxy. Anyone who joins one of yours uses what runs in it, though: its agents act with your proxy,
+as they act on GitHub as you.
 
 **For people who have sbxctl set up: a profile that `extends` one of theirs.** The repo names a profile
 each person has in `~/.config/sbx`, which holds the accounts, and adds what is the same for everyone:
