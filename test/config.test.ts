@@ -161,8 +161,8 @@ describe("config.toml", () => {
     expect(personal.provider.description).toBe("Modal personal-modal/main")
 
     // The model proxy's address: from [defaults] for one, overridden by the other.
-    expect((await engineWith(work, ["models"])).context.registry.models).toEqual({ anthropicBaseUrl: "https://models:8318" })
-    expect((await engineWith(personal, ["models"])).context.registry.models).toEqual({ anthropicBaseUrl: "https://elsewhere:8318" })
+    expect((await engineWith(work, ["models"])).context.registry.models).toEqual({ owner: account(), anthropicBaseUrl: "https://models:8318" })
+    expect((await engineWith(personal, ["models"])).context.registry.models).toEqual({ owner: account(), anthropicBaseUrl: "https://elsewhere:8318" })
 
     expect(work.name).toBe("work")
     expect(personal.dir).toBe(join(CONFIG_DIR, "profiles", "personal"))

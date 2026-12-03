@@ -7,19 +7,20 @@
  * a sandbox config of its own (.sbxctl/), else your configuration's.
  */
 import { homedir } from "node:os"
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { basename } from "node:path"
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { basename, dirname, join } from "node:path"
+import { parse } from "smol-toml"
 import { parseArgs } from "node:util"
 import { Cause, Effect, Exit } from "effect"
 import { loadRepo, loadRoot, loadUser, profileDir, type Root } from "./core/config.ts"
 import { makeEngine, type Engine } from "./core/engine.ts"
-import { duration, repoUrl, say } from "./core/host.ts"
+import { CONFIG_DIR, duration, repoUrl, say } from "./core/host.ts"
 import type { PluginCommand } from "./core/plugin.ts"
 import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
 import { runPinned } from "./core/pin.ts"
-import { withoutProfile } from "./core/toml.ts"
+import { MACHINE_ONLY, withoutProfile, withSetting } from "./core/toml.ts"
 import { releaseHeld } from "./core/shared.ts"
 import { Store } from "./core/state.ts"
 
@@ -50,6 +51,8 @@ sandboxes
 
 profiles
   profile ls | profile show NAME | profile rm NAME          list profiles, show one resolved, or remove one of yours
+  profile settings NAME                                    every setting, where it comes from, and which are yours to change
+  profile set NAME SECTION.KEY VALUE | unset NAME KEY      change a setting of yours (written to your config.toml)
   doctor                                                   check that a profile is ready
   trust [--base PROFILE] [--revoke]                        use this repo's sandbox config (.sbxctl/) on this machine
 
@@ -294,11 +297,81 @@ const main = async (argv: string[]): Promise<number> => {
             {
               profile: p.name, source: p.source, ...(p.base === p.name ? {} : { builtOn: p.base }), shared: p.shared, dir: p.dir,
               provider: p.provider.description, plugins: p.plugins.map((x) => `${x.id} (${x.kind})`), settings: p.settings,
+              ...(p.ignored?.length ? { ignoredOfYours: p.ignored } : {}),
             },
             null,
             2,
           ),
         )
+        return 0
+      }
+      if (action === "settings" && name) {
+        if (!root.describe) throw fail(`${name}'s settings can't be listed: the configuration is code`)
+        const settings = root.describe(name)
+        if (rest.includes("--json")) {
+          console.log(JSON.stringify(settings, null, 2))
+          return 0
+        }
+        const shown = (value: unknown) => {
+          const text = typeof value === "string" ? JSON.stringify(value) : JSON.stringify(value) ?? String(value)
+          return text.length > 70 ? `${text.slice(0, 67)}…` : text
+        }
+        console.log(`${name}  (${settings.repo ? `the repo at ${settings.repo}` : settings.source}${settings.shared ? ", shared" : ""})`)
+        console.log(
+          settings.repo && settings.shared
+            ? "  * yours to change, for this machine: `sbx profile set NAME SECTION.KEY VALUE`; the rest is the repo's\n"
+            : "  * yours to change: `sbx profile set NAME SECTION.KEY VALUE`\n",
+        )
+        for (const section of settings.sections) {
+          console.log(section.name ? `[${section.name}]` : "(top level)")
+          const wide = Math.max(...section.entries.map((e) => e.key.length + shown(e.value).length + 3), 20)
+          for (const entry of section.entries) {
+            const text = `${entry.key} = ${shown(entry.value)}`
+            console.log(`  ${entry.changeable ? "*" : " "} ${text.padEnd(wide)}  ${entry.from}`)
+          }
+        }
+        if (settings.ignored.length) {
+          console.log(`\nyours, ignored here (a shared profile's sandboxes are everyone's; the repo decides): ${settings.ignored.join(", ")}`)
+        }
+        return 0
+      }
+      if ((action === "set" || action === "unset") && name) {
+        const key = rest[2]
+        const value = rest[3]
+        if (!key || !/^([a-z_]+\.)?[a-z_]+$/.test(key) || (action === "set" && value === undefined)) {
+          throw fail(`usage: ${PROG} profile set NAME SECTION.KEY VALUE | ${PROG} profile unset NAME SECTION.KEY`)
+        }
+        if (!root.names.includes(name)) throw fail(`no profile called ${name} (see \`${PROG} profile ls\`)`)
+        const settings = root.describe?.(name)
+        if (!settings) throw fail(`${name} is defined in code: change it there`)
+        const entry = settings.sections.find((s) => s.name === (key.includes(".") ? key.split(".")[0] : ""))?.entries.find((e) => e.key === key.split(".").pop())
+        if (!entry && !(settings.repo && settings.shared ? MACHINE_ONLY.includes(key) : true)) throw fail(`${name} has no setting ${key} (see \`${PROG} profile settings ${name}\`)`)
+        if (settings.repo && settings.shared && !MACHINE_ONLY.includes(key)) {
+          throw fail(`${key} shapes ${name}'s sandboxes, which are everyone's: only the repo's config changes it. Yours to change: ${MACHINE_ONLY.join(", ")}`)
+        }
+        // A TOML value as given (false, 16384, "x"), else the text as a string.
+        let literal: string | undefined
+        if (action === "set") {
+          try {
+            parse(`v = ${value}`)
+            literal = value!
+          } catch {
+            literal = JSON.stringify(value)
+          }
+        }
+        const user = await loadUser()
+        if (user && !user.path.endsWith(".toml")) throw fail(`your configuration is code (${user.path}): change it there`)
+        const path = user?.path ?? join(CONFIG_DIR, "config.toml")
+        const before = existsSync(path) ? readFileSync(path, "utf8") : ""
+        const after = withSetting(before, name, key, literal)
+        if (after === before) {
+          say(`${key} of ${name} was already ${action === "set" ? value : "unset"}`)
+          return 0
+        }
+        mkdirSync(dirname(path), { recursive: true })
+        if (before) writeFileSync(`${path}.bak-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}`, before, { mode: 0o600 })
+        writeFileSync(path, after, { mode: 0o600 })
+        say(action === "set" ? `${name}: ${key} = ${literal} (in ${path})` : `${name}: ${key} unset (in ${path})`)
         return 0
       }
       if (action === "rm" && name) {
@@ -330,7 +403,7 @@ const main = async (argv: string[]): Promise<number> => {
         say("not touched: anything it set up with its provider or cloud accounts (secrets, roles, tailnet tags), which other profiles may share")
         return 0
       }
-      throw fail(`usage: ${PROG} profile ls | ${PROG} profile show NAME | ${PROG} profile rm NAME`)
+      throw fail(`usage: ${PROG} profile ls | show NAME | settings NAME | set NAME SECTION.KEY VALUE | unset NAME SECTION.KEY | rm NAME`)
     }
 
     case "reap": {
@@ -522,6 +595,9 @@ const main = async (argv: string[]): Promise<number> => {
       for (const f of findings) {
         const tag = f.level === "ok" ? "ok " : f.level === "fix" ? "FIX" : "-- "
         console.log(`  ${tag}  ${f.label}${f.level === "fix" && f.fix ? `\n         → ${f.fix}` : ""}`)
+      }
+      if (profile.ignored?.length) {
+        console.log(`  --   yours, ignored here (a shared profile's sandboxes are everyone's): ${profile.ignored.join(", ")}`)
       }
       const broken = findings.some((f) => f.level === "fix")
       console.log(broken ? "\nnot ready: fix the items above" : "\nready")

@@ -20,6 +20,8 @@ export interface ResolvedProfile {
   defaultRepo: string | null
   /** The repo whose config defines it, when it isn't one of yours. */
   fromRepo?: string
+  /** The on/off settings that are yours to change here, as they are now ("section.key"). */
+  switches?: Array<{ key: string; value: boolean }>
 }
 
 /** A profile either resolves, or the configuration says why it does not. */

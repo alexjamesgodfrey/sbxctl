@@ -284,9 +284,33 @@ openai_base_url = "https://my-proxy.example.com/models/v1"
 key_secret = "sbx-models-key-dana"   # `sbx secret models -p app < key-file`, once
 ```
 
-A proxy key is only ever added to sandboxes you made, so waking a teammate's sandbox doesn't hand it
+A model proxy is only ever used in sandboxes you made, so waking a teammate's sandbox doesn't hand it
 your proxy. Anyone who joins one of yours uses what runs in it, though: its agents act with your proxy,
 as they act on GitHub as you.
+
+In a **shared** profile, yours are limited to what only touches your own machine: the sandboxes are
+everyone's, and whoever wakes one makes it from their configuration. Those settings are:
+
+| Setting | What it does |
+| --- | --- |
+| `modal.aws_profile` | the AWS sign-in that reads the provider's token |
+| `models.anthropic_base_url`, `openai_base_url`, `key_secret` | your model proxy |
+| `rex.app` (`false`: leave Rex.app alone; sandboxes still run their Rex server), `rex.cli`, `rex.icon`, `rex.app_relaunch` | Rex.app here |
+| `t3.auto_pair`, `t3.auto_confirm` | T3 Code here |
+| `git.name`, `git.email` | your commit author |
+
+Anything else of yours for a shared profile is ignored, and `sbx doctor` and `sbx profile show` say
+which. In a profile that isn't shared, all of yours win.
+
+To see and change them without opening the file:
+
+```sh
+sbx profile settings app                  # every setting, where it comes from (default, repo, yours), * for yours to change
+sbx profile set app rex.app false         # written to your config.toml, keeping the rest of it as it is
+sbx profile unset app rex.app
+```
+
+In `sbx tui`, a profile has the same as **c** (settings) and **e** (turn one of your on/off settings).
 
 **For people who have sbxctl set up: a profile that `extends` one of theirs.** The repo names a profile
 each person has in `~/.config/sbx`, which holds the accounts, and adds what is the same for everyone:

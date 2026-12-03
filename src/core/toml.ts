@@ -13,7 +13,7 @@ import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
 import { aws, claude, codex, docker, egressHeader, github, models as modelProxy, nvim, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { modal } from "../providers/modal/index.ts"
-import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type Root } from "./config.ts"
+import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
 import type { RepoSource } from "./repo.ts"
 
@@ -81,16 +81,83 @@ export const DEFAULTS: Record<string, Section> = {
     icon: "globe",
     channel: "preview",
     app_relaunch: true,
+    // false: leave Rex.app on this machine alone; sandboxes still run their Rex server.
+    app: true,
   },
   egress: { header: [] },
   // When a sandbox sleeps. ignore: sources that don't count as use, by the names `sbx activity`
   // shows ("pane:dev", "tty:*"). load: awake while the 5-minute load average is at least this
-  // (0: off). keep_awake: [{ name, command }], awake while the command exits 0. self: the sandbox
-  // puts itself to sleep where the provider allows it; false leaves it to `sbx reap`.
-  sleep: { enabled: true, idle_minutes: 0, ignore: [], load: 0, keep_awake: [], self: true, check_seconds: 60 },
+  // (0: off). keep_awake: [{ name, command }], awake while the command exits 0.
+  sleep: { enabled: true, idle_minutes: 0, ignore: [], load: 0, keep_awake: [], check_seconds: 60 },
 }
 
 const isTable = (v: unknown): v is Section => typeof v === "object" && v !== null && !Array.isArray(v)
+
+/**
+ * Settings that only change what happens on your own machine, never what a sandbox is: which
+ * desktop apps hear of it, which AWS sign-in reads the profile's provider token, your model proxy
+ * (only ever added to sandboxes you made) and your commit author. In a shared repo profile these
+ * are the only ones your own config can change; the rest is the repo's.
+ */
+export const MACHINE_ONLY: ReadonlyArray<string> = [
+  "modal.aws_profile",
+  "models.anthropic_base_url", "models.openai_base_url", "models.key_secret",
+  "rex.app", "rex.cli", "rex.icon", "rex.app_relaunch",
+  "t3.auto_pair", "t3.auto_confirm",
+  "git.name", "git.email",
+]
+
+/** One layer of a profile's settings, and who it is from (for `sbx profile settings`). */
+interface Layer {
+  readonly from: string
+  readonly data: Section
+}
+
+/** The keys of a profile's own sections, as "section.key" ("key" for one at its top level). */
+const keysOf = (data: Section): string[] =>
+  Object.entries(data).flatMap(([section, value]) => (isTable(value) ? Object.keys(value).map((key) => `${section}.${key}`) : [section]))
+
+/** Only what your own config may change in a shared repo profile; and what was left out. */
+const machineOnly = (mine: Section): { kept: Section; ignored: string[] } => {
+  const kept: Section = {}
+  const ignored: string[] = []
+  for (const [section, value] of Object.entries(mine)) {
+    if (section === "extends") {
+      kept.extends = value
+      continue
+    }
+    if (!isTable(value)) {
+      ignored.push(section)
+      continue
+    }
+    for (const [key, setting] of Object.entries(value)) {
+      if (MACHINE_ONLY.includes(`${section}.${key}`)) (kept[section] ??= {})[key] = setting
+      else ignored.push(`${section}.${key}`)
+    }
+  }
+  return { kept, ignored }
+}
+
+/** Each setting as the layers leave it, with the layer it comes from. */
+const describe = (layers: ReadonlyArray<Layer>, changeable: (key: string) => boolean, more: Omit<ProfileSettings, "sections">): ProfileSettings => {
+  const merged = layers.map((layer) => layer.data).reduce(merge, {}) as Section
+  const fromOf = (section: string, key?: string) => {
+    for (let i = layers.length - 1; i >= 0; i--) {
+      const data = layers[i]!.data
+      const has = key === undefined ? data[section] !== undefined && !isTable(data[section]) : isTable(data[section]) && data[section][key] !== undefined
+      if (has) return layers[i]!.from
+    }
+    return "default"
+  }
+  const sections: Array<ProfileSettings["sections"][number]> = []
+  const top = Object.entries(merged).filter(([, value]) => !isTable(value))
+  if (top.length) sections.push({ name: "", entries: top.map(([key, value]) => ({ key, value, from: fromOf(key), changeable: changeable(key) })) })
+  for (const [name, value] of Object.entries(merged)) {
+    if (!isTable(value)) continue
+    sections.push({ name, entries: Object.entries(value).map(([key, v]) => ({ key, value: v, from: fromOf(name, key), changeable: changeable(`${name}.${key}`) })) })
+  }
+  return { sections, ...more }
+}
 
 const merge = (base: Section, over: Section): Section => {
   const out: Section = structuredClone(base)
@@ -183,8 +250,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       c.editor!.nvim && nvim({ version: c.editor!.nvim_version, config: c.editor!.nvim_config }),
       // T3 before Rex: clients are introduced in this order, and T3's pairing is the one to see first.
       t3({ version: sandbox.t3_version, autoPair: c.t3!.auto_pair, autoConfirm: c.t3!.auto_confirm, welcomeThreads: c.welcome!.threads }),
-      (tailnet || sshOn) && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch }),
-      rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, self: rest.self, checkSeconds: rest.check_seconds })),
+      (tailnet || sshOn) && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch, app: c.rex!.app !== false }),
+      rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, checkSeconds: rest.check_seconds })),
     ],
     cpu: sandbox.cpu,
     memoryMiB: sandbox.memory,
@@ -248,6 +315,69 @@ export const withoutProfile = (text: string, name: string): string => {
   return result
 }
 
+/**
+ * A `config.toml` with one setting of a profile set to `literal` (a TOML value as written, e.g.
+ * `false` or `"spandrel"`), or taken out when it is undefined, as text: everything else stays as
+ * written. `key` is "section.key", or "key" for one at the profile's top level. Throws when the
+ * result isn't valid TOML.
+ */
+export const withSetting = (text: string, profile: string, key: string, literal: string | undefined): string => {
+  const dot = key.indexOf(".")
+  const [section, name] = dot < 0 ? ["", key] : [key.slice(0, dot), key.slice(dot + 1)]
+  const want = ["profiles", profile, ...(section ? [section] : [])]
+  const header = /^\s*(\[\[?)\s*([^\]]+?)\s*\]\]?\s*(#.*)?$/
+  const path = (table: string) => table.split(".").map((part) => part.trim().replace(/^["']|["']$/g, ""))
+  const lines = text.split("\n")
+  const headers = lines.flatMap((line, i) => {
+    const found = header.exec(line)
+    return found ? [{ i, array: found[1] === "[[", path: path(found[2]!) }] : []
+  })
+  const at = headers.findIndex((h) => !h.array && h.path.join("\u0000") === want.join("\u0000"))
+  const keyRe = new RegExp(`^\\s*["']?${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["']?\\s*=`)
+  const line = literal === undefined ? undefined : `${/^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name)} = ${literal}`
+  if (at >= 0) {
+    const start = headers[at]!.i
+    const end = headers[at + 1]?.i ?? lines.length
+    const existing = lines.findIndex((l, i) => i > start && i < end && keyRe.test(l))
+    /** Where a table's own lines end: before the comments that head the next table. */
+    const ownEnd = (from: number, to: number) => {
+      let i = to
+      while (i - 1 > from && /^\s*#/.test(lines[i - 1]!)) i--
+      return i
+    }
+    if (existing >= 0) {
+      // An inline comment on the line stays with it.
+      const comment = /(\s+#[^"'\n]*)$/.exec(lines[existing]!)?.[1] ?? ""
+      if (line === undefined) lines.splice(existing, 1)
+      else lines[existing] = `${line}${comment}`
+    } else if (line !== undefined) {
+      let last = start
+      for (let i = start + 1; i < ownEnd(start, end); i++) if (lines[i]!.trim() && !/^\s*#/.test(lines[i]!)) last = i
+      lines.splice(last + 1, 0, line)
+    }
+    // A table left with nothing of its own in it goes too.
+    if (line === undefined) {
+      const next = lines.findIndex((l, i) => i > start && header.test(l))
+      const stop = ownEnd(start, next < 0 ? lines.length : next)
+      if (lines.slice(start + 1, stop).every((l) => !l.trim() || /^\s*#/.test(l))) lines.splice(start, stop - start)
+    }
+  } else if (line !== undefined) {
+    // After the profile's last table (before the comments that head the next one), or at the end.
+    const ours = headers.filter((h) => h.path[0] === "profiles" && h.path[1] === profile)
+    const lastOurs = ours.at(-1)
+    const next = lastOurs ? headers[headers.indexOf(lastOurs) + 1]?.i : undefined
+    let insertAt = next ?? lines.length
+    while (next !== undefined && insertAt - 1 > lastOurs!.i && /^\s*#/.test(lines[insertAt - 1]!)) insertAt--
+    let before = insertAt
+    while (before > 0 && !lines[before - 1]!.trim()) before--
+    const table = `[${want.map((p) => (/^[A-Za-z0-9_-]+$/.test(p) ? p : JSON.stringify(p))).join(".")}]`
+    lines.splice(before, insertAt - before, "", table, line, ...(insertAt < lines.length ? [""] : []))
+  }
+  const result = `${lines.join("\n").replace(/\n{3,}/g, "\n\n").replace(/^\n+/, "").replace(/\n*$/, "")}\n`
+  parse(result)
+  return result
+}
+
 export const tomlRoot = (path: string): Root => {
   const file = parse(readFileSync(path, "utf8")) as Section
   const names = Object.keys(file.profiles ?? {})
@@ -265,6 +395,16 @@ export const tomlRoot = (path: string): Root => {
       if (sections.extends) throw new SbxError({ message: `profile ${name}: only a repo's config (.sbxctl/config.toml) can extend a profile; in ${path} give ${name} its own sections` })
       return resolveProfile(name, profileInput(name, sections), {}, { source: path })
     },
+    describe: (name) =>
+      describe(
+        [
+          { from: "default", data: DEFAULTS },
+          { from: "your defaults", data: file.defaults ?? {} },
+          { from: "yours", data: file.profiles?.[name] ?? {} },
+        ],
+        () => true,
+        { source: path, shared: file.profiles?.[name]?.shared === true, ignored: [] },
+      ),
   }
 }
 
@@ -290,8 +430,13 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
         throw new SbxError({ message: `profile ${name} (${source.file}): ${message}` })
       }
       const own: Section = file.profiles[name]
-      // Your own additions to the repo's profile, e.g. another base or a longer idle time.
-      const mine: Section = user?.toml?.profiles?.[name] ?? {}
+      // Your own additions to the repo's profile, e.g. another base or a longer idle time. In a
+      // shared profile only what touches your own machine: the sandboxes are everyone's, and
+      // whoever wakes one makes it from their config.
+      const shared = (own.shared ?? file.defaults?.shared) === true
+      const yoursAll: Section = user?.toml?.profiles?.[name] ?? {}
+      const { kept, ignored } = shared ? machineOnly(yoursAll) : { kept: yoursAll, ignored: [] as string[] }
+      const mine: Section = kept
       // Which profile of yours it builds on: your choice (`sbx trust --base`, or your own
       // [profiles.<name>] extends) before the repo's suggestion.
       const baseName: string | undefined = bases[name] ?? mine.extends ?? own.extends
@@ -313,7 +458,26 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
       }
       layers.push(file.defaults ?? {}, own, mine)
       const sections = layers.reduce(merge) as Record<string, Section>
-      return resolveProfile(name, profileInput(name, sections), {}, { source: source.file, repo: source.root, ...(baseName ? { baseName } : {}) })
+      return resolveProfile(name, profileInput(name, sections), {}, { source: source.file, repo: source.root, ignored, ...(baseName ? { baseName } : {}) })
+    },
+    describe: (name) => {
+      const own: Section = file.profiles?.[name] ?? {}
+      const shared = (own.shared ?? file.defaults?.shared) === true
+      const yoursAll: Section = user?.toml?.profiles?.[name] ?? {}
+      const { kept, ignored } = shared ? machineOnly(yoursAll) : { kept: yoursAll, ignored: [] as string[] }
+      const baseName: string | undefined = bases[name] ?? yoursAll.extends ?? own.extends
+      const base: Section | undefined = baseName ? user?.toml?.profiles?.[baseName] : undefined
+      return describe(
+        [
+          { from: "default", data: DEFAULTS },
+          ...(base ? [{ from: "your defaults", data: (user?.toml?.defaults ?? {}) as Section }, { from: `your ${baseName}`, data: base }] : []),
+          { from: "repo defaults", data: file.defaults ?? {} },
+          { from: "repo", data: own },
+          { from: "yours", data: kept },
+        ],
+        (key) => !shared || MACHINE_ONLY.includes(key),
+        { source: source.file, repo: source.root, shared, ignored },
+      )
     },
   }
 }

@@ -4,6 +4,7 @@
  * credentials.
  */
 import type { SandboxPlugin } from "../../core/plugin.ts"
+import { modelsFor } from "../../core/shared.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
@@ -26,7 +27,7 @@ export const claude = (options: ClaudeOptions = {}): SandboxPlugin => {
     },
     image: () => [{ id: "claude", order: 44, commands: ["RUN npm i -g @anthropic-ai/claude-code"] }],
     sandbox: (ctx) => {
-      const baseUrl = options.baseUrl ?? ctx.registry.models?.anthropicBaseUrl
+      const baseUrl = options.baseUrl ?? modelsFor(ctx)?.anthropicBaseUrl
       return {
         env: {
           // Claude Code refuses its skip-permissions mode (T3's full-access mode) as root unless

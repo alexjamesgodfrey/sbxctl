@@ -13,6 +13,17 @@ let store: Store | undefined
 
 export const loadSandboxes = async (): Promise<Sandbox[]> => (store ??= new Store()).all()
 
+/** The on/off settings of a profile that are yours to change. */
+const switchesOf = (root: Root, name: string) => {
+  try {
+    return root.describe!(name).sections.flatMap((section) =>
+      section.entries.flatMap((entry) => (entry.changeable && typeof entry.value === "boolean" ? [{ key: section.name ? `${section.name}.${entry.key}` : entry.key, value: entry.value }] : [])),
+    )
+  } catch {
+    return []
+  }
+}
+
 /** Each profile resolved on its own, so one that is broken shows its error beside the others. */
 export const profilesOf = (root: Root): Profiles => ({
   defaultProfile: root.defaultProfile,
@@ -22,6 +33,7 @@ export const profilesOf = (root: Root): Profiles => ({
       return {
         name, provider: profile.provider.description, plugins: profile.plugins.map((plugin) => plugin.id), defaultRepo: profile.settings.repo ?? null,
         ...(profile.repo ? { fromRepo: profile.repo } : {}),
+        ...(root.describe ? { switches: switchesOf(root, name) } : {}),
       }
     } catch (error) {
       return { name, error: error instanceof Error ? error.message : String(error) }

@@ -27,6 +27,15 @@ import type { Sandbox, Store } from "./state.ts"
 /** Who is at this machine, as teammates see it. */
 export const me = (): string => process.env.SBX_USER || userInfo().username
 
+/** The model proxy a sandbox's agents use: the registry's, unless those settings are someone
+ * else's than the person who made the sandbox. */
+export const modelsFor = (ctx: { registry: { models?: { anthropicBaseUrl?: string; openaiBaseUrl?: string; owner?: string } }; sandbox: { owner: string } }) => {
+  const models = ctx.registry.models
+  if (!models) return undefined
+  if (models.owner && ctx.sandbox.owner && account(ctx.sandbox.owner) !== models.owner) return undefined
+  return models
+}
+
 /** A person's account name inside sandboxes (a Linux user name): `me()` made fit for one. */
 export const account = (who: string = me()): string => {
   let name = who.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z_]+/, "").slice(0, 32)

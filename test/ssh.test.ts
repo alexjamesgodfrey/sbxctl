@@ -255,3 +255,29 @@ describe("Rex over ssh", () => {
     expect(await plugin.info!(ctx, instance())).toEqual(["Rex host sbx-api: http://127.0.0.1:37731"])
   })
 })
+
+describe("what only touches your machine", () => {
+  test("[rex] app = false: the sandbox keeps its Rex server, Rex.app here is left alone", async () => {
+    const calls: string[] = []
+    const network: NetworkInfo = { kind: "ssh", hostname: hostAlias, url: async () => "", ssh: { host: hostAlias, user: "alice" }, clientUrl: async () => "http://127.0.0.1:37731" }
+    const plugin = rex({ app: false }, { warmTls: async () => {}, hosts: { ensure: async () => void calls.push("ensure"), remove: async () => void calls.push("remove") } })
+    const said: string[] = []
+    const ctx = { ...context({ said }), registry: { ...registry(), network } }
+    await plugin.ready!(ctx, instance(), { pair: true, open: true })
+    await plugin.removed!(ctx)
+    await plugin.finish!(ctx)
+    expect(calls).toEqual([])
+    expect(said).toEqual(["Rex host sbx-api is at http://127.0.0.1:37731; not added to Rex.app"])
+    // The server is still part of the sandbox.
+    expect(((await plugin.guest!(ctx)) as GuestContribution).steps!.some((s) => s.name === "rex" && s.kind === "boot")).toBe(true)
+  })
+
+  test("your model proxy is not put into a teammate's sandbox", async () => {
+    const { claude } = await import("../src/plugins/claude/index.ts")
+    const reg = { ...registry(), models: { anthropicBaseUrl: "https://my-proxy.example", owner: account() } }
+    const mine = (await claude().sandbox!({ ...context({ owner: account() }), registry: reg })) as { env: Record<string, string> }
+    const theirs = (await claude().sandbox!({ ...context({ owner: "someone-else" }), registry: reg })) as { env: Record<string, string> }
+    expect(mine.env.ANTHROPIC_BASE_URL).toBe("https://my-proxy.example")
+    expect(theirs.env.ANTHROPIC_BASE_URL).toBeUndefined()
+  })
+})

@@ -174,7 +174,9 @@ export interface Registry {
   clientPorts: Array<{ readonly name: string; readonly port: number }>
   network?: NetworkInfo
   /** Where agents reach their models when a proxy holds the keys (see plugins/models). */
-  models?: { anthropicBaseUrl?: string; openaiBaseUrl?: string }
+  /** `owner`: whose settings these are (an account name); agents use them only in sandboxes that
+   * person made. A personal model proxy must not end up in a teammate's sandbox. */
+  models?: { anthropicBaseUrl?: string; openaiBaseUrl?: string; owner?: string }
   /**
    * What other plugins ask of the edge sidecar (plugins/aws), which holds credentials outside
    * the sandbox: more domains to route through it and mint certificates for, names to put in

@@ -33,6 +33,23 @@ export interface ProfileConfig {
   readonly source: string
   /** The repo whose config defines it, if one does. */
   readonly repo?: string
+  /** Your own settings for it that were left out ("section.key"): in a shared repo profile,
+   * everything but what only touches your machine. */
+  readonly ignored?: ReadonlyArray<string>
+}
+
+/** A profile's settings, each with where its value comes from (`sbx profile settings`). */
+export interface ProfileSettings {
+  readonly source: string
+  readonly repo?: string
+  readonly shared: boolean
+  /** Your own settings that are left out ("section.key"). */
+  readonly ignored: ReadonlyArray<string>
+  readonly sections: ReadonlyArray<{
+    /** "" for the profile's top level (shared, extends). */
+    readonly name: string
+    readonly entries: ReadonlyArray<{ readonly key: string; readonly value: unknown; readonly from: string; readonly changeable: boolean }>
+  }>
 }
 
 /** A TOML document as parsed. */
@@ -50,6 +67,8 @@ export interface Root {
   readonly repo?: RepoSource
   /** A repo config found in this directory that this machine was not told to trust. */
   readonly untrusted?: RepoSource
+  /** Each setting with where it comes from; only for profiles in a `config.toml`. */
+  readonly describe?: (name: string) => ProfileSettings
 }
 
 export const PROFILE_RE = /^[a-z][a-z0-9-]{0,19}$/
@@ -122,6 +141,8 @@ export interface Origin {
   readonly base?: ProfileConfig
   /** The name of the profile it extends, when its settings are already merged in (config.toml). */
   readonly baseName?: string
+  /** Your own settings that were left out. */
+  readonly ignored?: ReadonlyArray<string>
 }
 
 const checkedPanes = (refuse: (message: string) => never, panes: Panes, what = "") => {
@@ -199,6 +220,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
     shared: pick("shared") ?? base?.shared ?? false,
     source: origin.source ?? "",
     ...(origin.repo ? { repo: origin.repo } : {}),
+    ...(origin.ignored?.length ? { ignored: origin.ignored } : {}),
     settings: {
       cpu: pick("cpu") ?? from("cpu") ?? 4,
       memoryMiB: pick("memoryMiB") ?? from("memoryMiB") ?? 8192,
@@ -346,6 +368,14 @@ export const loadRoot = async (cwd: string = process.cwd()): Promise<Root> => {
       if (other) return other.profile(name)
       if (user?.names.includes(name)) return user.profile(name)
       throw unknown(name, names)
+    },
+    describe: (name) => {
+      const from = here?.names.includes(name) ? here : elsewhere.get(name)
+      if (from instanceof SbxError) throw from
+      const root = from ?? (user?.names.includes(name) ? user : undefined)
+      if (!root) throw unknown(name, names)
+      if (!root.describe) throw new SbxError({ message: `${name} is defined in code (${root.path}): its settings are what that code says` })
+      return root.describe(name)
     },
     ...(user?.toml ? { toml: user.toml } : {}),
     ...(here?.repo ? { repo: here.repo } : {}),

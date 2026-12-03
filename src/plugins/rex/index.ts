@@ -32,6 +32,8 @@ export interface RexOptions {
   readonly channel?: string
   /** Rex.app only rereads its host list at launch: quit and relaunch it when the list changes. */
   readonly appRelaunch?: boolean
+  /** false: leave Rex.app on this machine alone (the sandbox still runs its Rex server). */
+  readonly app?: boolean
 }
 
 /** Stand-ins for what the plugin does on this host (tests). */
@@ -142,8 +144,8 @@ export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): San
     ready: async (ctx, instance, { open }) => {
       const url = await endpoint(ctx, instance)
       if (!url) return
-      // Asked to leave this machine's apps alone (--no-open): say where it is instead.
-      if (!open) return ctx.say(`Rex host ${label(ctx)} is at ${url}; not added to Rex.app`)
+      // Asked to leave this machine's apps alone (--no-open, or [rex] app = false): say where it is instead.
+      if (!open || options.app === false) return ctx.say(`Rex host ${label(ctx)} is at ${url}; not added to Rex.app`)
       if (url.startsWith("https:")) await warm(url, ctx.say)
       await hosts().ensure(label(ctx)!, url, ctx.say)
     },
@@ -152,6 +154,7 @@ export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): San
       return url ? [`Rex host ${label(ctx)}: ${url}`] : []
     },
     removed: (ctx) => {
+      if (options.app === false) return
       const name = label(ctx)
       if (name && !removed.includes(name)) removed.push(name)
     },

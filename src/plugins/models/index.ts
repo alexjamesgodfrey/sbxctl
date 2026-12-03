@@ -38,6 +38,7 @@ export const models = (options: ModelsOptions): SandboxPlugin => {
     ...(keySecret ? { requires: ["egress.headerInjection", "secrets"] as const } : {}),
     register: (ctx) => {
       ctx.registry.models = {
+        owner: account(),
         ...(options.anthropicBaseUrl ? { anthropicBaseUrl: options.anthropicBaseUrl } : {}),
         ...(options.openaiBaseUrl ? { openaiBaseUrl: options.openaiBaseUrl } : {}),
       }

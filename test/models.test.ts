@@ -2,6 +2,7 @@
  * The model proxy plugin: what it tells the agent plugins, and `sbx doctor`'s check, which asks
  * a proxy for its models the way an agent would. The proxy here is a local HTTP server.
  */
+import { account, modelsFor } from "../src/core/shared.ts"
 import { afterAll, describe, expect, test } from "bun:test"
 import type { ProfileContext, Registry } from "../src/core/plugin.ts"
 import { codex } from "../src/plugins/codex/index.ts"
@@ -29,7 +30,7 @@ describe("what it tells the other plugins", () => {
   test("the endpoints for the agents and the tailnet address to make reachable", () => {
     const ctx = context()
     models({ anthropicBaseUrl: "https://model-host.example.ts.net:8318", openaiBaseUrl: "https://model-host.example.ts.net:8318/v1", forwards: ["model-host.example.ts.net:8318"] }).register!(ctx)
-    expect(ctx.registry.models).toEqual({ anthropicBaseUrl: "https://model-host.example.ts.net:8318", openaiBaseUrl: "https://model-host.example.ts.net:8318/v1" })
+    expect(ctx.registry.models).toEqual({ owner: account(), anthropicBaseUrl: "https://model-host.example.ts.net:8318", openaiBaseUrl: "https://model-host.example.ts.net:8318/v1" })
     expect(ctx.registry.forwards).toEqual(["model-host.example.ts.net:8318"])
   })
 
@@ -72,5 +73,15 @@ describe("doctor", () => {
 
   test("nothing to check without an endpoint", async () => {
     expect(await doctor({ forwards: ["model-host.example.ts.net:8318"] })).toEqual([])
+  })
+})
+
+describe("whose model proxy it is", () => {
+  test("agents use it only in sandboxes its owner made (or ones from before owners)", () => {
+    const registry = { models: { anthropicBaseUrl: "https://proxy.example", owner: account() } }
+    expect(modelsFor({ registry, sandbox: { owner: account() } })?.anthropicBaseUrl).toBe("https://proxy.example")
+    expect(modelsFor({ registry, sandbox: { owner: "" } })?.anthropicBaseUrl).toBe("https://proxy.example")
+    expect(modelsFor({ registry, sandbox: { owner: "someone-else" } })).toBeUndefined()
+    expect(modelsFor({ registry: {}, sandbox: { owner: account() } })).toBeUndefined()
   })
 })

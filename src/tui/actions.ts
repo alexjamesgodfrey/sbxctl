@@ -152,6 +152,31 @@ export const sandboxActions = (sandbox: Sandbox): Action[] => [
   }),
 ]
 
+/** Turning one of the on/off settings that are yours to change, in your own config.toml. */
+const changeSetting = (profile: ProfileInfo): Action[] => {
+  const switches = "error" in profile ? [] : (profile.switches ?? [])
+  if (!switches.length) return []
+  const now = (key: string) => switches.find((s) => s.key === key)?.value
+  return [
+    on(profile.name, {
+      id: "change",
+      key: "e",
+      label: "Change a setting of yours…",
+      effect: `Turns one of ${profile.name}'s on/off settings that are yours to change, in your own config.toml: only for you, on this machine.${"fromRepo" in profile && profile.fromRepo ? " What shapes its sandboxes is the repo's." : ""}`,
+      confirm: { kind: "yes" },
+      asks: [
+        {
+          label: "Setting",
+          hint: "the setting to turn",
+          pattern: /./,
+          choices: { options: switches.map((s) => ({ value: s.key, label: `${s.key}  ${s.value ? "on" : "off"} → ${s.value ? "off" : "on"}` })), selected: switches[0]!.key },
+        },
+      ],
+      command: ([key]) => ["profile", "set", profile.name, key!, String(!now(key!))],
+    }),
+  ]
+}
+
 /** Removing one of yours: not a repo's, which only that repo's config can change. */
 const removeProfile = (profile: ProfileInfo): Action[] =>
   "fromRepo" in profile && profile.fromRepo
@@ -180,6 +205,15 @@ export const profileActions = (profile: ProfileInfo): Action[] =>
           confirm: { kind: "none" },
           command: () => ["doctor", "-p", profile.name],
         }),
+        on(profile.name, {
+          id: "settings",
+          key: "c",
+          label: "Settings",
+          effect: `Lists every setting of ${profile.name}: its value, where it comes from (the default, the repo, yours), and which ones are yours to change. Changes nothing.`,
+          confirm: { kind: "none" },
+          command: () => ["profile", "settings", profile.name],
+        }),
+        ...changeSetting(profile),
         on(profile.name, {
           id: "reap",
           key: "z",

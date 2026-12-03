@@ -579,7 +579,7 @@ describe("profiles", () => {
     expect(ran).toEqual([])
     expect(profileActions({ name: "lab", error: BROKEN }).map((a) => a.command([]))).toEqual([["profile", "rm", "lab"]])
     // A repo's profile is the repo's to change.
-    expect(profileActions({ name: "app", provider: "Modal acme/dev", plugins: [], defaultRepo: null, fromRepo: "/src/app" }).map((a) => a.id)).toEqual(["doctor", "reap"])
+    expect(profileActions({ name: "app", provider: "Modal acme/dev", plugins: [], defaultRepo: null, fromRepo: "/src/app" }).map((a) => a.id)).toEqual(["doctor", "settings", "reap"])
   })
 
   test("doctor and reap run for the selected profile", async () => {
@@ -597,7 +597,8 @@ describe("profiles", () => {
     expect(text).toContain("╭─ profile work ")
     expect(text).toMatch(/› d +Doctor/)
     expect(text).toContain("Checks that work is ready")
-    expect((await render(keys("tab", "return", "down", "return", "y", WAIT))).ran).toEqual([["reap", "-p", "work"]])
+    expect((await render(keys("tab", "return", "down", "return", WAIT))).ran).toEqual([["profile", "settings", "work"]])
+    expect((await render(keys("tab", "return", "down", "down", "return", "y", WAIT))).ran).toEqual([["reap", "-p", "work"]])
     const back = await render(keys("tab", "return", "escape", "escape"))
     expect(back.app.state.screen).toEqual({ name: "sandboxes" })
   })
@@ -711,7 +712,7 @@ describe("the frame", () => {
     const actions = [...sandboxes().flatMap(sandboxActions), ...profiles().profiles.flatMap(profileActions), newSandbox(profiles(), [])!]
     const forced = actions.flatMap((action) => (action.forced ? [action.forced] : []))
     // The column of keys, without the words beside it.
-    const listed = text.split("\n").slice(3, 18).map((row) => row.slice(2, 16)).join("\n")
+    const listed = text.split("\n").slice(3, 20).map((row) => row.slice(2, 16)).join("\n")
     const shown = listed.split(/\s+/)
     for (const action of [...actions, ...forced]) expect(shown, action.id).toContain(action.key)
     for (const key of ["enter", "esc", "tab", "/", "?", "q", "i", "o", "r"]) expect(shown, key).toContain(key)
@@ -832,5 +833,27 @@ describe("small terminals", () => {
         expect(logs, `${s.name} at ${width}x${height}`).toBe("")
       }
     }
+  })
+})
+
+describe("a profile's settings", () => {
+  const work = { name: "work", provider: "Modal acme/dev", plugins: [], defaultRepo: null }
+
+  test("are listed by sbx, read only", () => {
+    const settings = profileActions(work).find((a) => a.id === "settings")!
+    expect(settings).toMatchObject({ key: "c", confirm: { kind: "none" } })
+    expect(settings.command([])).toEqual(["profile", "settings", "work"])
+  })
+
+  test("one of yours is turned with a choice and a yes, and written by sbx", () => {
+    const team = { ...work, name: "team", fromRepo: "/src/team", switches: [{ key: "rex.app", value: true }, { key: "t3.auto_pair", value: false }] }
+    const change = profileActions(team).find((a) => a.id === "change")!
+    expect(change).toMatchObject({ key: "e", confirm: { kind: "yes" } })
+    expect(change.asks![0]!.choices!.options.map((o) => o.label)).toEqual(["rex.app  on → off", "t3.auto_pair  off → on"])
+    expect(change.command(["rex.app"])).toEqual(["profile", "set", "team", "rex.app", "false"])
+    expect(change.command(["t3.auto_pair"])).toEqual(["profile", "set", "team", "t3.auto_pair", "true"])
+    expect(change.effect).toContain("What shapes its sandboxes is the repo's.")
+    // Nothing to turn, no action.
+    expect(profileActions({ ...team, switches: [] }).map((a) => a.id)).not.toContain("change")
   })
 })

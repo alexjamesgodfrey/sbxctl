@@ -299,14 +299,32 @@ describe("a repo's profile on top of yours", () => {
     expect(mine.settings.ports).toEqual([])
   })
 
-  test("your own [profiles.<name>] sections for a repo's profile win over the repo's", async () => {
-    userToml(USER_TOML + '[profiles.other.modal]\nprofile = "other-modal"\n[profiles.app]\nextends = "other"\n[profiles.app.sandbox]\nmemory = 16384\n')
-    const root = trusted({ "config.toml": REPO_TOML })
-    const app = (await loadRoot(root)).profile("app")
-    expect(app.base).toBe("other")
-    expect(app.provider.description).toBe("Modal other-modal/dev")
-    expect(app.settings.memoryMiB).toBe(16384)
-    expect(ids(app)).toContain("docker")
+  test("your own [profiles.<name>] sections for a repo's profile win over the repo's, in a shared one only for your machine", async () => {
+    userToml(USER_TOML + '[profiles.other.modal]\nprofile = "other-modal"\n[profiles.app]\nextends = "other"\n[profiles.app.sandbox]\nmemory = 16384\n[profiles.app.rex]\napp = false\n')
+    // Shared: the sandboxes are everyone's, so only what touches your machine is yours to set.
+    const shared = (await loadRoot(trusted({ "config.toml": REPO_TOML }))).profile("app")
+    expect(shared.base).toBe("other")
+    expect(shared.provider.description).toBe("Modal other-modal/dev")
+    expect(shared.settings.memoryMiB).toBe(8192)
+    expect(shared.ignored).toEqual(["sandbox.memory"])
+    expect(ids(shared)).toContain("docker")
+    // Not shared: yours win.
+    const own = (await loadRoot(trusted({ "config.toml": REPO_TOML.replace("shared = true\n", "") }))).profile("app")
+    expect(own.settings.memoryMiB).toBe(16384)
+    expect(own.ignored).toBeUndefined()
+  })
+
+  test("`describe` says where each setting comes from, and which ones are yours to change", async () => {
+    userToml(USER_TOML + "[profiles.app.sandbox]\nmemory = 16384\n[profiles.app.rex]\napp = false\n")
+    const settings = (await loadRoot(trusted({ "config.toml": REPO_TOML }))).describe!("app")
+    const entry = (section: string, key: string) => settings.sections.find((s) => s.name === section)?.entries.find((e) => e.key === key)
+    expect(settings.shared).toBe(true)
+    expect(settings.ignored).toEqual(["sandbox.memory"])
+    expect(entry("sandbox", "docker")).toMatchObject({ value: true, from: "repo", changeable: false })
+    expect(entry("sandbox", "memory")).toMatchObject({ value: 8192, from: "default", changeable: false })
+    expect(entry("rex", "app")).toMatchObject({ value: false, from: "yours", changeable: true })
+    expect(entry("t3", "auto_pair")).toMatchObject({ value: true, from: "default", changeable: true })
+    expect(entry("modal", "profile")).toMatchObject({ from: "your mine" })
   })
 
   test("a repo can make only one of its own profiles the default here, never one of yours", async () => {
@@ -394,13 +412,13 @@ export default defineConfig({ profiles: { app: { extends: "mine", shared: true, 
   })
 
   test("your own sections for a repo's profile go with it everywhere, and are never taken for the profile itself", async () => {
-    userToml(USER_TOML + "[profiles.app.sandbox]\nmemory = 16384\n")
+    userToml(USER_TOML + '[profiles.app.git]\nname = "Me Myself"\n')
     const root = checkout({ "config.toml": REPO_TOML })
     repo.trust(source(root), ["app"])
     for (const from of [root, TMP]) {
       const app = (await loadRoot(from)).profile("app")
       expect(app).toMatchObject({ base: "mine", shared: true, repo: root })
-      expect(app.settings).toMatchObject({ memoryMiB: 16384, ports: [{ name: "web", port: 3000 }] })
+      expect(app.settings).toMatchObject({ git: { name: "Me Myself" }, ports: [{ name: "web", port: 3000 }] })
       expect(ids(app)).toContain("docker")
     }
   })
