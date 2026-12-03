@@ -92,3 +92,17 @@ describe("the removal guard", () => {
     expect(await guard(instance([{ threadId: "t1", title: "Fix login", archivedAt: "2026-01-01T00:00:00Z" }]))).toBeNull()
   })
 })
+
+describe("[t3] app = false", () => {
+  test("T3 Code on this machine is left alone: no pairing, no links, even on a first boot", async () => {
+    const execs: string[] = []
+    const inst = { ...instance([]), exec: async (command: string) => (execs.push(command), { code: 0, stdout: "", stderr: "" }) } as Instance
+    let paired: unknown = "untouched"
+    const local = { get: () => ({}), set: (patch: Record<string, unknown>) => void (paired = patch.paired) }
+    await t3({ app: false }).ready!({ ...ctx, local } as unknown as SandboxContext, inst, { pair: true, open: true })
+    expect(execs).toEqual([])
+    expect(paired).toBe("untouched")
+    // The sandbox still runs its T3 server.
+    expect(((await t3({ app: false }).guest!(ctx)) as GuestContribution).steps!.some((s) => s.kind === "boot" && s.name === "t3")).toBe(true)
+  })
+})

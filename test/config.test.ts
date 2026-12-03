@@ -608,3 +608,20 @@ export default {
     expect(done.stderr).toContain('unknown profile "nope" (configured: work, personal')
   })
 })
+
+describe("turning T3 off", () => {
+  const ssh = '[profiles.solo.modal]\nprofile = "m"\n[profiles.solo.ssh]\nenabled = true\n'
+
+  test("[t3] enabled = false: no T3 server in the profile's sandboxes", () => {
+    expect(ids(root(ssh).profile("solo"))).toContain("t3")
+    const off = root(ssh + "[profiles.solo.t3]\nenabled = false\n").profile("solo")
+    expect(ids(off)).not.toContain("t3")
+    expect(ids(off)).toContain("rex")
+  })
+
+  test("[t3] app is one of the settings that only touch your machine", async () => {
+    const { MACHINE_ONLY } = await import("../src/core/toml.ts")
+    expect(MACHINE_ONLY).toContain("t3.app")
+    expect(MACHINE_ONLY).not.toContain("t3.enabled")
+  })
+})

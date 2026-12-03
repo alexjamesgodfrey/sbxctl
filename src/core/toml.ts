@@ -61,7 +61,9 @@ export const DEFAULTS: Record<string, Section> = {
   // added at the egress).
   models: { anthropic_base_url: "", openai_base_url: "", tailnet_forwards: [], key_secret: "", codex_auth: "proxy", openai_secret: "sbx-openai" },
   editor: { nvim: true, nvim_version: "0.12.4", nvim_config: "~/.config/nvim" },
-  t3: { auto_pair: true, auto_confirm: true },
+  // enabled = false: no T3 server in sandboxes. app = false: leave T3 Code on this machine alone
+  // (no pairing), for yourself, while sandboxes keep their T3 server.
+  t3: { enabled: true, app: true, auto_pair: true, auto_confirm: true },
   repo: {},
   // What differs in the sandboxes `sbx preview` makes: idle_minutes (0: the profile's), ports
   // in place of [sandbox] ports, and [preview.repo.<name>] panes in place of the repo's own.
@@ -103,7 +105,7 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
   "modal.aws_profile",
   "models.anthropic_base_url", "models.openai_base_url", "models.key_secret",
   "rex.app", "rex.cli", "rex.icon", "rex.app_relaunch",
-  "t3.auto_pair", "t3.auto_confirm",
+  "t3.app", "t3.auto_pair", "t3.auto_confirm",
   "git.name", "git.email",
 ]
 
@@ -249,7 +251,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       c.agents!.claude && claude({ model: c.welcome!.claude_model }),
       c.editor!.nvim && nvim({ version: c.editor!.nvim_version, config: c.editor!.nvim_config }),
       // T3 before Rex: clients are introduced in this order, and T3's pairing is the one to see first.
-      t3({ version: sandbox.t3_version, autoPair: c.t3!.auto_pair, autoConfirm: c.t3!.auto_confirm, welcomeThreads: c.welcome!.threads }),
+      c.t3!.enabled !== false &&
+        t3({ version: sandbox.t3_version, autoPair: c.t3!.auto_pair, autoConfirm: c.t3!.auto_confirm, welcomeThreads: c.welcome!.threads, app: c.t3!.app !== false }),
       (tailnet || sshOn) && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch, app: c.rex!.app !== false }),
       rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, checkSeconds: rest.check_seconds })),
     ],

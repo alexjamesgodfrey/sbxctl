@@ -69,7 +69,7 @@ A profile is a sandbox provider plus a list of plugins. The built-in ones:
 | claude | agent | Claude Code, through the model proxy | `[agents] claude` (on) | `claude()` | |
 | docker | feature | Docker Engine with buildx and compose, on the VM runtime | `[sandbox] docker = true` | `docker()` | `runtime.vm` |
 | nvim | feature | Neovim with your config; the editor pane of the first-boot layout | `[editor] nvim` (on) | `nvim()` | |
-| t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts | always on; `[t3]`, `[sandbox] t3_version` | `t3()` | |
+| t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts | `[t3] enabled` (on); `app = false` leaves your T3 Code alone; `[sandbox] t3_version` | `t3({ app })` | |
 | rex | client | the Rex server, the host in Rex.app, the first-boot layout, repo panes | `[rex] enabled` (on) | `rex()` | |
 | sleep | feature | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | to sleep by itself: `snapshots.onExit` |
 
@@ -296,7 +296,7 @@ everyone's, and whoever wakes one makes it from their configuration. Those setti
 | `modal.aws_profile` | the AWS sign-in that reads the provider's token |
 | `models.anthropic_base_url`, `openai_base_url`, `key_secret` | your model proxy |
 | `rex.app` (`false`: leave Rex.app alone; sandboxes still run their Rex server), `rex.cli`, `rex.icon`, `rex.app_relaunch` | Rex.app here |
-| `t3.auto_pair`, `t3.auto_confirm` | T3 Code here |
+| `t3.app` (`false`: leave T3 Code alone, no pairing; sandboxes still run their T3 server), `t3.auto_pair`, `t3.auto_confirm` | T3 Code here |
 | `git.name`, `git.email` | your commit author |
 
 Anything else of yours for a shared profile is ignored, and `sbx doctor` and `sbx profile show` say

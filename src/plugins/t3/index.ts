@@ -26,6 +26,9 @@ export interface T3Options {
   readonly autoConfirm?: boolean
   /** On a sandbox's first boot, start one thread per agent with the welcome prompt. */
   readonly welcomeThreads?: boolean
+  /** false: leave T3 Code on this machine alone, no pairing and no links (the sandbox still runs
+   * its T3 server, for whoever else uses it). */
+  readonly app?: boolean
 }
 
 const BASE = "--base-dir /root/.t3"
@@ -167,6 +170,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       ],
     }),
     ready: async (ctx, instance, { pair: wanted, open }) => {
+      if (options.app === false) return
       // Asked to, or this machine's T3 Code was never introduced to it (a teammate's sandbox).
       if (!wanted && !(open && ctx.local.get().paired === undefined)) return
       const network = ctx.registry.network
