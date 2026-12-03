@@ -29,11 +29,20 @@ import { selfCommand } from "../../core/self.ts"
 import { account } from "../../core/shared.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
+import ports from "./guest/ports.sh" with { type: "text" }
 import relay from "./guest/relay.py" with { type: "text" }
 
 export interface SshOptions {
   /** The port the relay listens on inside the sandbox, where connect tokens lead. */
   readonly relayPort?: number
+}
+
+/** Stand-ins for what the plugin does on this machine (tests). */
+export interface SshOverrides {
+  /** Start the background forwarder for a sandbox. */
+  readonly startForwarder?: (profile: string, sandbox: string) => void
+  /** Wait until `url` answers. */
+  readonly reachable?: (url: string, seconds: number) => Promise<boolean>
 }
 
 /** T3's server port inside the sandbox (plugins/t3). */
@@ -162,11 +171,12 @@ const writeConfig = (hosts: Record<string, HostEntry>) => {
   mkdirSync(sshDir(), { recursive: true, mode: 0o700 })
   writeFileSync(configPath(), `# Written by sbx; changed on every \`sbx up\`.\n\n${blocks.join("\n")}`, { mode: 0o600 })
   // Included from your own config, so that every ssh client on this machine knows the hosts.
-  const yours = join(homedir(), ".ssh", "config")
+  const home = process.env.HOME || homedir()
+  const yours = join(home, ".ssh", "config")
   const line = `Include ${configPath()}`
   const current = existsSync(yours) ? readFileSync(yours, "utf8") : ""
   if (!current.split("\n").some((l) => l.trim() === line)) {
-    mkdirSync(join(homedir(), ".ssh"), { recursive: true, mode: 0o700 })
+    mkdirSync(join(home, ".ssh"), { recursive: true, mode: 0o700 })
     // At the top: an Include after a Host block would belong to that block.
     writeFileSync(yours, `# sbx: sandboxes you can ssh to (sbx-<name>)\n${line}\n\n${current}`, { mode: 0o600 })
   }
@@ -260,9 +270,20 @@ const waitForHttp = async (url: string, seconds: number) => {
   return false
 }
 
-export const ssh = (options: SshOptions = {}): SandboxPlugin => {
+const startForwarder = (profile: string, sandbox: string) => {
+  mkdirSync(join(sshDir(), "forward"), { recursive: true, mode: 0o700 })
+  const log = openSync(logPath(sandbox), "a")
+  const [executable, ...prefix] = selfCommand()
+  const child = spawn(executable!, [...prefix, "-p", profile, "ssh-forward", sandbox], { detached: true, stdio: ["ignore", log, log], env: { ...process.env, ...carriedEnv() } })
+  child.unref()
+  closeSync(log)
+}
+
+export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): SandboxPlugin => {
   const relayPort = options.relayPort ?? 2222
   const user = account()
+  const start = overrides.startForwarder ?? startForwarder
+  const reachable = overrides.reachable ?? waitForHttp
 
   /** This person's account in the sandbox, this machine's host entry and forwarder. */
   const connect = async (ctx: SandboxContext, instance: Instance) => {
@@ -273,15 +294,8 @@ export const ssh = (options: SshOptions = {}): SandboxPlugin => {
     for (const line of made.stdout.split("\n")) if (line.startsWith("[sbx]")) ctx.say(line.slice(6))
     setHost(name, { user, proxy: proxyCommand(ctx.profile.name, name, true) })
     const allocation = await allocate(name, publishedPorts(ctx.settings, ctx.sandbox.kind), forwarderPid(name) > 0)
-    if (!forwarderPid(name)) {
-      mkdirSync(join(sshDir(), "forward"), { recursive: true, mode: 0o700 })
-      const log = openSync(logPath(name), "a")
-      const [executable, ...prefix] = selfCommand()
-      const child = spawn(executable!, [...prefix, "-p", ctx.profile.name, "ssh-forward", name], { detached: true, stdio: ["ignore", log, log], env: { ...process.env, ...carriedEnv() } })
-      child.unref()
-      closeSync(log)
-    }
-    if (!(await waitForHttp(`http://127.0.0.1:${allocation.t3}/`, 90))) {
+    if (!forwarderPid(name)) start(ctx.profile.name, name)
+    if (!(await reachable(`http://127.0.0.1:${allocation.t3}/`, 90))) {
       ctx.say(`warning: ${name}'s T3 server isn't reachable at http://127.0.0.1:${allocation.t3} yet (see ${logPath(name)})`)
     }
     return allocation
@@ -399,14 +413,25 @@ export const ssh = (options: SshOptions = {}): SandboxPlugin => {
         ],
       },
     ],
-    guest: () => ({
-      env: { SBX_NETWORK: "ssh", SBX_SSH_RELAY_PORT: String(relayPort) },
-      files: [
-        { path: "/run/sbx/ssh/relay.py", content: relay },
-        { path: "/run/sbx/ssh/person.sh", content: person, mode: "700" },
-      ],
-      steps: [{ kind: "boot", order: 21, name: "ssh", script: boot }],
-    }),
+    guest: (ctx) => {
+      const published = publishedPorts(ctx.settings, ctx.sandbox.kind)
+      return {
+        env: {
+          SBX_NETWORK: "ssh",
+          SBX_SSH_RELAY_PORT: String(relayPort),
+          // As name:port:serve:local; connections to the app's port count as use.
+          SBX_PORTS: published.map((p) => `${p.name}:${p.port}:0:${p.local ?? p.port}`).join(" "),
+        },
+        files: [
+          { path: "/run/sbx/ssh/relay.py", content: relay },
+          { path: "/run/sbx/ssh/person.sh", content: person, mode: "700" },
+        ],
+        steps: [
+          { kind: "boot", order: 21, name: "ssh", script: boot },
+          ...(published.length ? [{ kind: "activity" as const, name: "ports", script: ports }] : []),
+        ],
+      }
+    },
     // On this machine, every time the sandbox is brought up from here: before T3 pairs (its
     // pairing link points at the forward).
     ready: async (ctx, instance) => {

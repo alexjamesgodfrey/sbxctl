@@ -24,6 +24,12 @@ import { account } from "../../core/shared.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
 
+/** Stand-ins for what the plugin asks this machine and GitHub (tests). */
+export interface GithubOverrides {
+  readonly token?: () => string
+  readonly login?: (token: string) => Promise<string>
+}
+
 export interface GithubOptions {
   /** The provider secret holding GITHUB_TOKEN and GITHUB_BASIC (`sbx secret github`). */
   readonly secret?: string
@@ -53,8 +59,10 @@ const loginOf = async (token: string) => {
   return ((await user.json()) as { login: string }).login
 }
 
-export const github = (options: GithubOptions = {}): SandboxPlugin => {
+export const github = (options: GithubOptions = {}, overrides: GithubOverrides = {}): SandboxPlugin => {
   const secret = options.secret ?? "sbx-github"
+  const tokenHere = overrides.token ?? localToken
+  const login = overrides.login ?? loginOf
   if (!options.perPerson) {
     return {
       id: "github",
@@ -106,22 +114,22 @@ export const github = (options: GithubOptions = {}): SandboxPlugin => {
   /** This person's token, stored as their provider secret when that is new or changed. */
   const storeMine = (ctx: ProfileContext) =>
     (mine ??= (async () => {
-      const token = localToken()
+      const token = tokenHere()
       if (!token) {
         ctx.say("warning: no GitHub token on this machine (`gh auth login`), so you can't act on GitHub in sandboxes")
         return null
       }
-      const login = await loginOf(token)
+      const who = await login(token)
       const hash = createHash("sha256").update(`${me}:${token}`).digest("hex")
       const path = storedPath(ctx)
       const known = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as { hash?: string }).hash : undefined
       if (known !== hash || !(await ctx.provider.hasSecret(personSecret(me)))) {
-        await ctx.provider.putSecret(personSecret(me), { [`SBX_GH_TOKEN_${envName(me)}`]: token, [`SBX_GH_LOGIN_${envName(me)}`]: login })
+        await ctx.provider.putSecret(personSecret(me), { [`SBX_GH_TOKEN_${envName(me)}`]: token, [`SBX_GH_LOGIN_${envName(me)}`]: who })
         mkdirSync(join(STATE_DIR, "github"), { recursive: true, mode: 0o700 })
-        writeFileSync(path, JSON.stringify({ hash, login }), { mode: 0o600 })
-        ctx.say(`your GitHub token (${login}) is stored for sandboxes as ${ctx.provider.description} secret ${personSecret(me)}`)
+        writeFileSync(path, JSON.stringify({ hash, login: who }), { mode: 0o600 })
+        ctx.say(`your GitHub token (${who}) is stored for sandboxes as ${ctx.provider.description} secret ${personSecret(me)}`)
       }
-      return { token, login }
+      return { token, login: who }
     })())
 
   return {
@@ -142,10 +150,10 @@ export const github = (options: GithubOptions = {}): SandboxPlugin => {
       })
     },
     doctor: async (): Promise<Finding[]> => {
-      const token = localToken()
+      const token = tokenHere()
       if (!token) return [{ level: "fix", label: "your GitHub token", fix: "gh auth login (sandboxes act on GitHub as you, with gh's token)" }]
       try {
-        return [{ level: "ok", label: `your GitHub token (${await loginOf(token)})` }]
+        return [{ level: "ok", label: `your GitHub token (${await login(token)})` }]
       } catch (e) {
         return [{ level: "fix", label: "your GitHub token", fix: (e as Error).message }]
       }

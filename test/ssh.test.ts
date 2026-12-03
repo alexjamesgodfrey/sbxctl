@@ -1,0 +1,252 @@
+/**
+ * SSH as the network, GitHub as each person, and Rex over ssh. Nothing leaves the process: the
+ * instance is a stand-in that records what it is asked, and the forwarder is never started.
+ */
+import { beforeEach, describe, expect, test } from "bun:test"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createServer } from "node:net"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import type { GuestContribution, Instance, NetworkInfo, ProfileContext, Registry, SandboxContext } from "../src/core/plugin.ts"
+import { account } from "../src/core/shared.ts"
+import { github, personSecret } from "../src/plugins/github/index.ts"
+import { rex } from "../src/plugins/rex/index.ts"
+import { hostAlias, paths, ssh, sshDir } from "../src/plugins/ssh/index.ts"
+
+const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
+process.env.HOME = HOME
+
+const registry = (): Registry => ({ agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } })
+
+const context = (o: { name?: string; ports?: Array<{ name: string; port: number }>; owner?: string; secrets?: Map<string, Record<string, string>>; said?: string[]; reg?: Registry } = {}): SandboxContext => {
+  const secrets = o.secrets ?? new Map()
+  return {
+    profile: { name: "team", base: "team", dir: join(HOME, "profile") },
+    settings: {
+      cpu: 2, memoryMiB: 4096, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 1,
+      git: { name: "", email: "" }, welcome: { enabled: true, prompt: "" }, repos: [], repoPanes: {}, image: [], ports: o.ports ?? [], preview: {},
+    },
+    provider: {
+      name: "fake", description: "Fake team", app: "sbx", capabilities: new Set(),
+      hasSecret: async (n) => secrets.has(n), putSecret: async (n, v) => void secrets.set(n, { ...v }), readSecret: async (n) => secrets.get(n) ?? {},
+      identity: async () => ({ issuer: "", audience: "", subjects: [], account: "" }),
+    },
+    registry: o.reg ?? registry(),
+    say: (m) => void o.said?.push(m),
+    sandbox: { name: o.name ?? "api", repo: null, branch: null, workdir: "/work/app", repos: ["app"], firstBoot: false, kind: "dev", owner: o.owner ?? "" },
+    state: { get: () => ({}), set: () => {} },
+    local: { get: () => ({}), set: () => {} },
+    planning: false,
+  }
+}
+
+interface Call {
+  readonly command: string
+  readonly stdin?: string
+}
+const instance = (calls: Call[] = [], sidecar: Call[] = []): Instance => ({
+  id: "sb-1",
+  exec: async (command, options) => (calls.push({ command, ...(options?.stdin !== undefined ? { stdin: options.stdin } : {}) }), { code: 0, stdout: "[sbx] made an account for alice\n", stderr: "" }),
+  tunnelUrl: async () => "",
+  connectToken: async () => ({ url: "https://x", token: "t" }),
+  sidecarExec: async (name, command, options) => (sidecar.push({ command: `${name}: ${command}`, ...(options?.stdin !== undefined ? { stdin: options.stdin } : {}) }), { code: 0, stdout: "", stderr: "" }),
+})
+
+const busy = () =>
+  new Promise<{ port: number; close: () => void }>((resolve) => {
+    const server = createServer()
+    server.listen(0, "127.0.0.1", () => resolve({ port: (server.address() as { port: number }).port, close: () => server.close() }))
+  })
+
+/** A port nothing on this machine listens on now. */
+const freePort = async () => {
+  const b = await busy()
+  b.close()
+  return b.port
+}
+
+beforeEach(() => {
+  rmSync(sshDir(), { recursive: true, force: true })
+  rmSync(join(HOME, ".ssh"), { recursive: true, force: true })
+})
+
+describe("account names", () => {
+  test("a person's name in sandboxes is fit for a Linux account, and never root", () => {
+    expect(account("alice")).toBe("alice")
+    expect(account("Alice Smith")).toBe("alice-smith")
+    expect(account("9lives")).toBe("lives")
+    expect(account("root")).toBe("u-root")
+    expect(account("")).toBe("u-person")
+    expect(account("a".repeat(40))).toHaveLength(32)
+  })
+})
+
+describe("the ssh plugin", () => {
+  test("is a network that needs connect tokens, with sshd and the relay inside", async () => {
+    const plugin = ssh({ relayPort: 2300 })
+    expect(plugin).toMatchObject({ id: "ssh", kind: "network", requires: ["connectTokens"] })
+    const guest = (await plugin.guest!(context())) as GuestContribution
+    expect(guest.env).toEqual({ SBX_NETWORK: "ssh", SBX_SSH_RELAY_PORT: "2300", SBX_PORTS: "" })
+    expect(guest.files!.map((f) => f.path)).toEqual(["/run/sbx/ssh/relay.py", "/run/sbx/ssh/person.sh"])
+    expect(guest.steps).toEqual([expect.objectContaining({ kind: "boot", order: 21, name: "ssh" })])
+    // A published port is watched for use: a browser on it keeps the sandbox awake.
+    const withPorts = (await plugin.guest!(context({ ports: [{ name: "auth", port: 3010 }] }))) as GuestContribution
+    expect(withPorts.env!.SBX_PORTS).toBe("auth:3010:0:3010")
+    expect(withPorts.steps!.map((s) => `${s.kind}:${s.name}`)).toEqual(["boot:ssh", "activity:ports"])
+    expect(plugin.image!(context())[0]!.commands.join("\n")).toContain("openssh-server")
+    const reg = registry()
+    plugin.register!({ ...context(), registry: reg } as ProfileContext)
+    expect(reg.network).toMatchObject({ kind: "ssh", ssh: { user: account() } })
+    expect(reg.network!.hostname("api")).toBe("sbx-api")
+  })
+
+  test("connecting makes your account, an ssh host for it and its forwards, without asking twice", async () => {
+    const started: string[] = []
+    const plugin = ssh({}, { startForwarder: (profile, sandbox) => void started.push(`${profile}/${sandbox}`), reachable: async () => true })
+    const calls: Call[] = []
+    const auth = await freePort()
+    const ctx = context({ ports: [{ name: "auth", port: auth }] })
+    plugin.register!(ctx)
+    await plugin.ready!(ctx, instance(calls), { pair: false, open: true })
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.command).toBe(`/run/sbx/ssh/person.sh '${account()}'`)
+    const [key] = calls[0]!.stdin!.split("\n")
+    expect(key).toMatch(/^ssh-ed25519 /)
+    expect(existsSync(paths.keyPath())).toBe(true)
+    expect(started).toEqual(["team/api"])
+
+    const config = readFileSync(paths.configPath(), "utf8")
+    expect(config).toContain(`Host ${hostAlias("api")}\n`)
+    expect(config).toContain(`User ${account()}`)
+    expect(config).toMatch(/ProxyCommand env .* -p 'team' ssh-proxy 'api'\n/)
+    expect(readFileSync(join(HOME, ".ssh", "config"), "utf8")).toStartWith(`# sbx: sandboxes you can ssh to (sbx-<name>)\nInclude ${paths.configPath()}\n`)
+
+    const ports = JSON.parse(readFileSync(paths.portsPath(), "utf8")).api
+    expect(ports.ports.auth).toBe(auth)
+    expect(ports.t3).toBeGreaterThanOrEqual(37730)
+    expect(await ctx.registry.network!.url("api", instance())).toBe(`http://127.0.0.1:${ports.t3}`)
+    expect(await ctx.registry.network!.portUrl!("api", instance(), { name: "auth", port: auth })).toBe(`http://localhost:${auth}`)
+    expect(await plugin.info!(ctx, instance())).toEqual(["ssh sbx-api", `T3: http://127.0.0.1:${ports.t3}`, `auth: http://localhost:${auth}`])
+
+    // Your own ~/.ssh/config gets the Include once.
+    await plugin.ready!(ctx, instance(), { pair: false, open: true })
+    expect(readFileSync(join(HOME, ".ssh", "config"), "utf8").match(/Include /g)).toHaveLength(1)
+  })
+
+  test("a port taken on this machine is forwarded from another one, and said so", async () => {
+    const taken = await busy()
+    try {
+      const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+      const ctx = context({ ports: [{ name: "web", port: taken.port }] })
+      plugin.register!(ctx)
+      await plugin.ready!(ctx, instance(), { pair: false, open: true })
+      const local = JSON.parse(readFileSync(paths.portsPath(), "utf8")).api.ports.web
+      expect(local).not.toBe(taken.port)
+      expect(((await plugin.info!(ctx, instance())) as string[])[2]).toBe(`web: http://localhost:${local} (port ${taken.port} is taken here; an app that expects ${taken.port} won't work this way)`)
+    } finally {
+      taken.close()
+    }
+  })
+
+  test("two sandboxes never share a local port", async () => {
+    const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+    const auth = await freePort()
+    for (const name of ["one", "two"]) {
+      const ctx = context({ name, ports: [{ name: "auth", port: auth }] })
+      plugin.register!(ctx)
+      await plugin.ready!(ctx, instance(), { pair: false, open: true })
+    }
+    const all = JSON.parse(readFileSync(paths.portsPath(), "utf8"))
+    expect(all.one.ports.auth).toBe(auth)
+    expect(all.two.ports.auth).not.toBe(auth)
+    expect(all.one.t3).not.toBe(all.two.t3)
+  })
+
+  test("removing a sandbox removes its host, its ports and its token", async () => {
+    const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+    const ctx = context()
+    plugin.register!(ctx)
+    await plugin.ready!(ctx, instance(), { pair: false, open: true })
+    mkdirSync(join(sshDir(), "tokens"), { recursive: true })
+    writeFileSync(paths.tokenPath("api"), "{}")
+    await plugin.removed!(ctx)
+    expect(readFileSync(paths.configPath(), "utf8")).not.toContain("Host sbx-api")
+    expect(JSON.parse(readFileSync(paths.portsPath(), "utf8")).api).toBeUndefined()
+    expect(existsSync(paths.tokenPath("api"))).toBe(false)
+  })
+
+  test("its commands: ssh for people, the proxy and the forwarder for sbx itself", () => {
+    const commands = ssh().commands!
+    expect(commands.map((c) => [c.name, c.internal === true])).toEqual([["ssh", false], ["ssh-proxy", true], ["ssh-forward", true]])
+  })
+})
+
+describe("GitHub as each person", () => {
+  const plugin = (token = "ghp_alice") => github({ perPerson: true }, { token: () => token, login: async () => "alice-gh" })
+
+  test("asks the edge for GitHub's domains and hosts", () => {
+    const ctx = context()
+    plugin().register!(ctx)
+    expect(ctx.registry.edge.domains).toEqual(["github.com", "githubusercontent.com"])
+    expect(ctx.registry.edge.hosts).toContain("api.github.com")
+    expect(ctx.registry.edge.secrets).toHaveLength(1)
+  })
+
+  test("your token is stored once, and the edge starts with the maker's and yours", async () => {
+    const secrets = new Map<string, Record<string, string>>([[personSecret("bob"), { SBX_GH_TOKEN_BOB: "ghp_bob" }]])
+    const said: string[] = []
+    const ctx = context({ owner: "bob", secrets, said })
+    plugin().register!(ctx)
+    const asked = await ctx.registry.edge.secrets[0]!(ctx.sandbox, false)
+    expect(asked).toEqual([personSecret("bob"), personSecret(account())])
+    const mine = secrets.get(personSecret(account()))!
+    const key = account().toUpperCase().replace(/[^A-Z0-9]/g, "_")
+    expect(mine).toEqual({ [`SBX_GH_TOKEN_${key}`]: "ghp_alice", [`SBX_GH_LOGIN_${key}`]: "alice-gh" })
+    expect(said.join("\n")).toContain("alice-gh")
+    expect(said.join("\n")).not.toContain("ghp_alice")
+  })
+
+  test("what the sandbox runs acts as its maker; a person's account as that person", async () => {
+    const ctx = context({ owner: "Bob" })
+    const p = plugin()
+    expect(await p.sandbox!(ctx)).toEqual({ env: { GH_TOKEN: "sbx-gh-bob" } })
+    const guest = (await p.guest!(ctx)) as GuestContribution
+    expect(guest.env).toEqual({ SBX_GH_OWNER: "bob" })
+    expect(guest.files![0]!.path).toBe("/run/sbx/person.d/github.sh")
+    expect(guest.files![0]!.content).toContain("sbx-gh-%s")
+  })
+
+  test("connecting gives the running edge your token, on stdin only", async () => {
+    const sidecar: Call[] = []
+    const ctx = context()
+    const p = plugin()
+    p.register!(ctx)
+    await p.ready!(ctx, instance([], sidecar), { pair: false, open: true })
+    expect(sidecar).toHaveLength(1)
+    expect(sidecar[0]!.command).toBe(`edge: mkdir -p /run/edge/people && umask 077 && cat > /run/edge/people/'${account()}'.json`)
+    expect(JSON.parse(sidecar[0]!.stdin!)).toEqual({ token: "ghp_alice", login: "alice-gh" })
+  })
+
+  test("without a token on this machine, nothing is stored and the doctor says how", async () => {
+    const said: string[] = []
+    const ctx = context({ said })
+    const p = plugin("")
+    p.register!(ctx)
+    expect(await ctx.registry.edge.secrets[0]!(ctx.sandbox, false)).toEqual([])
+    expect(said[0]).toContain("gh auth login")
+    expect(await p.doctor!(ctx)).toEqual([{ level: "fix", label: "your GitHub token", fix: "gh auth login (sandboxes act on GitHub as you, with gh's token)" }])
+  })
+})
+
+describe("Rex over ssh", () => {
+  test("the host is the sandbox's shared server, reached as your account", async () => {
+    const calls: string[] = []
+    const network: NetworkInfo = { kind: "ssh", hostname: hostAlias, url: async () => "http://127.0.0.1:37730", ssh: { host: hostAlias, user: "alice" } }
+    const plugin = rex({}, { warmTls: async () => void calls.push("warm"), hosts: { ensure: async (label, url) => void calls.push(`${label} ${url}`), remove: async () => {} } })
+    const ctx = { ...context(), registry: { ...registry(), network } }
+    await plugin.ready!(ctx, instance(), { pair: false, open: true })
+    expect(calls).toEqual(["sbx-api ssh://alice@sbx-api/run/rex/server.sock"])
+    expect(await plugin.info!(ctx, instance())).toEqual(["Rex host sbx-api: ssh://alice@sbx-api/run/rex/server.sock"])
+  })
+})

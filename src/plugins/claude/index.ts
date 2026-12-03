@@ -6,6 +6,7 @@
 import type { SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
+import person from "./guest/person.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
 
 export interface ClaudeOptions {
@@ -36,6 +37,8 @@ export const claude = (options: ClaudeOptions = {}): SandboxPlugin => {
       }
     },
     guest: () => ({
+      // For people's own accounts (plugins/ssh).
+      files: [{ path: "/run/sbx/person.d/claude.sh", content: person }],
       steps: [
         { kind: "boot", order: 65, name: "claude", script: boot },
         { kind: "off", name: "claude", script: off },

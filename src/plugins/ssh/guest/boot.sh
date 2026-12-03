@@ -24,12 +24,18 @@ pkill -x sshd 2>/dev/null || true
 /usr/sbin/sshd -E /var/log/sshd.log || fail "sshd did not start (see /var/log/sshd.log)"
 
 # What the sandbox's own processes get from it, for people's sessions too: sshd starts those with
-# an environment of their own, so it is written where sshd reads it (person.sh copies it).
-tr '\0' '\n' < /proc/1/environ | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' \
-  | grep -vE '^(HOME|PWD|OLDPWD|SHLVL|HOSTNAME|TERM|USER|LOGNAME|MAIL|SHELL|_|PATH|SBX_[A-Z_]*TOKEN|TS_AUTHKEY)=' > /run/sbx/ssh/environment
-for name in ${!SBX_@}; do
-  case "${!name}" in *$'\n'*) ;; *) printf '%s=%s\n' "$name" "${!name}" ;; esac
-done >> /run/sbx/ssh/environment
+# an environment of their own, so it is written where sshd reads it (person.sh copies it). This
+# boot step has all of it: the sandbox's environment and its SBX_* settings.
+while IFS= read -r -d '' pair; do
+  name=${pair%%=*}
+  case "$name" in
+    HOME|PWD|OLDPWD|SHLVL|HOSTNAME|TERM|USER|LOGNAME|MAIL|SHELL|_|PATH|TS_AUTHKEY|SBX_STEP|SBX_STEP_T0|BASH_*) continue ;;
+  esac
+  [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+  has_word "${SBX_ONE_SHOT:-}" "$name" && continue
+  case "$pair" in *$'\n'*) continue ;; esac
+  printf '%s\n' "$pair"
+done < <(env -0) > /run/sbx/ssh/environment
 echo "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" >> /run/sbx/ssh/environment
 chmod 644 /run/sbx/ssh/environment
 

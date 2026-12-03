@@ -1,0 +1,7 @@
+# A person's Claude Code starts past its first-run prompts, trusting the repos under /work. Its
+# model settings come from the environment. Sourced by ssh's person.sh with $person and $home.
+dirs=$(ls -d /work/*/ 2>/dev/null | sed 's:/$::' | jq -R . | jq -s .)
+{ cat "$home/.claude.json" 2>/dev/null || echo '{}'; } | jq --argjson dirs "${dirs:-[]}" '.hasCompletedOnboarding = true
+  | .projects = ((.projects // {}) + ([$dirs[] | {(.): {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true}}] | add // {}))' \
+  > "$home/.claude.json.tmp" && install -o "$person" -g "$person" -m 600 "$home/.claude.json.tmp" "$home/.claude.json"
+rm -f "$home/.claude.json.tmp"

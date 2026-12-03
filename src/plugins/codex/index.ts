@@ -6,6 +6,7 @@
 import type { Finding, SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
+import person from "./guest/person.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
 
 export interface CodexOptions {
@@ -57,6 +58,8 @@ export const codex = (options: CodexOptions = {}): SandboxPlugin => {
         : {},
     guest: (ctx) => ({
       env: { SBX_CODEX_AUTH: auth, SBX_OPENAI_BASE_URL: auth === "proxy" ? (options.baseUrl ?? ctx.registry.models?.openaiBaseUrl ?? "") : "" },
+      // For people's own accounts (plugins/ssh).
+      files: [{ path: "/run/sbx/person.d/codex.sh", content: person }],
       steps: [
         { kind: "boot", order: 66, name: "codex", script: boot },
         { kind: "off", name: "codex", script: off },

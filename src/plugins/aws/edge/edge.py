@@ -378,7 +378,8 @@ async def main() -> None:
     await gw.start()
     app = web.Application(client_max_size=0)
     app.router.add_route("*", "/{tail:.*}", gw.handle)
-    runner = web.AppRunner(app, access_log=None, handle_signals=True)
+    # Bodies go on as they came: a compressed one (git sends gzip) is forwarded still compressed.
+    runner = web.AppRunner(app, access_log=None, handle_signals=True, auto_decompress=False)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", 443, ssl_context=certs.server_context()).start()
     await web.TCPSite(runner, "127.0.0.1", 8080).start()  # plain HTTP for local health checks only

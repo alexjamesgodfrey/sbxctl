@@ -203,9 +203,8 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     },
     removed: (ctx) => {
       const label = ctx.registry.network?.hostname(ctx.sandbox.name) ?? ctx.sandbox.name
-      // T3 Code has no way to remove a saved connection for you. Say so unless sbx knows it only
-      // ever printed links for this sandbox.
-      const hint = ctx.local.get().paired === false ? "" : ` In T3: Settings → Connections → remove ${label} (T3 can't do this for you).`
+      // T3 Code has no way to remove a saved connection for you. Say so when it was added here.
+      const hint = ctx.local.get().paired === true ? ` In T3: Settings → Connections → remove ${label} (T3 can't do this for you).` : ""
       ctx.say(`transcripts kept in ${join(STATE_DIR, "archive", ctx.sandbox.name)}.${hint}`)
     },
   }

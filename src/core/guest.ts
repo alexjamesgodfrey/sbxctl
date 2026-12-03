@@ -50,6 +50,9 @@ export const assemble = (coreEnv: Readonly<Record<string, string>>, contribution
       put(plugin, stepPath(step), step.script, "700")
     }
   }
+  // The names (only) of the one-shot values, so that steps which pass the environment on (to
+  // people's ssh sessions, say) can leave them out.
+  if (Object.keys(secrets).length) env.SBX_ONE_SHOT = Object.keys(secrets).join(" ")
   put("core", "/run/sbx/env", Object.entries({ ...env, ...secrets }).map(([k, v]) => `${k}=${sq(v)}\n`).join(""), "600")
   return { files, env, secretNames: Object.keys(secrets) }
 }

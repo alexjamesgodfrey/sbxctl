@@ -142,13 +142,16 @@ describe("assemble", () => {
       { plugin: "net", guest: { env: { SBX_NETWORK: "tailscale", SBX_TS_HOSTNAME: "work-api" }, secretEnv: { TS_AUTHKEY: "tskey-auth-one-shot" } } },
       { plugin: "agent", guest: { env: { ANTHROPIC_BASE_URL: "https://models.example:8318" }, secretEnv: { PAIRING_CODE: "123456" } } },
     ])
-    expect(bundle.env).toEqual({ SBX_NAME: "api", SBX_REPO: "", SBX_NETWORK: "tailscale", SBX_TS_HOSTNAME: "work-api", ANTHROPIC_BASE_URL: "https://models.example:8318" })
+    // The one-shot values' names are public, so that what passes the environment on can leave them out.
+    expect(bundle.env).toEqual({
+      SBX_NAME: "api", SBX_REPO: "", SBX_NETWORK: "tailscale", SBX_TS_HOSTNAME: "work-api", ANTHROPIC_BASE_URL: "https://models.example:8318", SBX_ONE_SHOT: "TS_AUTHKEY PAIRING_CODE",
+    })
     expect(bundle.secretNames).toEqual(["TS_AUTHKEY", "PAIRING_CODE"])
     expect(JSON.stringify(bundle.env)).not.toContain("tskey-auth-one-shot")
     expect(JSON.stringify(bundle.env)).not.toContain("123456")
     expect(file(bundle, "/run/sbx/env")).toEqual({
       content:
-        "SBX_NAME='api'\nSBX_REPO=''\nSBX_NETWORK='tailscale'\nSBX_TS_HOSTNAME='work-api'\nANTHROPIC_BASE_URL='https://models.example:8318'\n" +
+        "SBX_NAME='api'\nSBX_REPO=''\nSBX_NETWORK='tailscale'\nSBX_TS_HOSTNAME='work-api'\nANTHROPIC_BASE_URL='https://models.example:8318'\nSBX_ONE_SHOT='TS_AUTHKEY PAIRING_CODE'\n" +
         "TS_AUTHKEY='tskey-auth-one-shot'\nPAIRING_CODE='123456'\n",
       mode: "600",
     })
