@@ -264,7 +264,7 @@ const main = async (argv: string[]): Promise<number> => {
       if (action === "ls") {
         const counts = new Map<string, number>()
         for (const sandbox of store.all()) counts.set(sandbox.profile, (counts.get(sandbox.profile) ?? 0) + 1)
-        console.log(`${"PROFILE".padEnd(14)} ${"PROVIDER".padEnd(28)} ${"SANDBOXS".padEnd(11)} PLUGINS`)
+        console.log(`${"PROFILE".padEnd(14)} ${"PROVIDER".padEnd(28)} ${"SANDBOXES".padEnd(11)} PLUGINS`)
         const fromRepos: string[] = []
         for (const profileName of root.names) {
           const mark = profileName === root.defaultProfile ? "*" : " "

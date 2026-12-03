@@ -378,7 +378,7 @@ const counted = (sandboxes: Sandbox[]) => {
 const PROFILE_COLUMNS = [
   ["PROFILE", 24],
   ["PROVIDER", 26],
-  ["SANDBOXS", 13],
+  ["SANDBOXES", 13],
 ] as const
 
 const profileList = (state: TuiState): { rows: Row[]; cursor: number } => {
