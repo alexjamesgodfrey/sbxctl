@@ -1,5 +1,5 @@
 /**
- * Workspaces as hosts in Rex.app on the broker host (the Mac running Rex).
+ * Sandboxes as hosts in Rex.app on the broker host (the Mac running Rex).
  *
  * Rex.app's sidebar lists the hosts in its own host list, which it keeps in its preferences
  * (`RexSync.servers` in the com.superlogical.rex domain: JSON, stored as data) and mirrors into
@@ -13,7 +13,7 @@
  * afterwards. Its terminals live in Rex's servers, not the app, and keep running.
  *
  * This relies on Rex.app's private preferences and may need updating when Rex changes them. Every
- * failure only says so: Rex is a convenience, not part of a workspace's lifecycle.
+ * failure only says so: Rex is a convenience, not part of a sandbox's lifecycle.
  */
 import { randomUUID } from "node:crypto"
 import { existsSync } from "node:fs"
@@ -169,7 +169,7 @@ export const rexApp = (name: string = REX_APP): AppControl => {
   }
 }
 
-/** What sbx asks a workspace's Rex server, through the rex CLI on this host. */
+/** What sbx asks a sandbox's Rex server, through the rex CLI on this host. */
 export interface RexCli {
   /** Is Rex.app one of the clients connected to the server at `endpoint`? */
   readonly appConnected: (endpoint: string) => Promise<boolean>

@@ -2,6 +2,9 @@
  * The sandbox provider: the one service in a profile that owns compute. Modal is the built-in
  * one; anything that can create a container, run commands in it and snapshot its filesystem can
  * be another (see providers/docker for a local one).
+ *
+ * What a provider creates and stops is an instance: what runs while a sandbox is awake. The
+ * sandbox itself (its name, repo and snapshots) is the engine's to keep, in state.ts.
  */
 import { Context, Data, type Effect, type Layer } from "effect"
 import type { Capability, ExecResult, ImageSpec, SandboxSpec } from "./plugin.ts"
@@ -9,11 +12,11 @@ import type { Capability, ExecResult, ImageSpec, SandboxSpec } from "./plugin.ts
 /** A failure with a message meant for the person running the command. */
 export class SbxError extends Data.TaggedError("SbxError")<{ readonly message: string; readonly cause?: unknown }> {}
 
-/** The sandbox's name is still held by one that is shutting down. Worth retrying shortly. */
+/** The instance's name is still held by one that is shutting down. Worth retrying shortly. */
 export class NameInUse extends Data.TaggedError("NameInUse")<{ readonly name: string }> {}
 
 export interface CreateRequest {
-  /** Unique among the profile's running sandboxes. */
+  /** Unique among the profile's running instances. */
   readonly name: string
   /** A fresh image to build (cached by the provider), or a snapshot to restore. */
   readonly image: { readonly spec: ImageSpec } | { readonly snapshot: string }
@@ -25,10 +28,10 @@ export interface CreateRequest {
   readonly region?: string
 }
 
-/** What a sandbox left behind when it stopped by itself: a snapshot, or why there is none. */
+/** What an instance left behind when it stopped by itself: a snapshot, or why there is none. */
 export type ExitSnapshot = { readonly snapshot: string } | { readonly none: string }
 
-export interface ProviderSandbox {
+export interface ProviderInstance {
   readonly id: string
   readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Effect.Effect<ExecResult, SbxError>
   readonly alive: Effect.Effect<boolean, SbxError>
@@ -43,27 +46,27 @@ export interface SandboxProviderShape {
   readonly name: string
   /** For people: where sandboxes run, e.g. "Modal acme/dev". */
   readonly description: string
-  /** The provider-side grouping sandboxes are created in (a Modal app). */
+  /** The provider-side grouping instances are created in (a Modal app). */
   readonly app: string
   readonly capabilities: ReadonlySet<Capability>
   /** Do the credentials work? */
   readonly check: Effect.Effect<void, SbxError>
-  readonly create: (request: CreateRequest, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<ProviderSandbox, SbxError | NameInUse>
-  /** A running sandbox by id, or null when it no longer runs. */
-  readonly find: (id: string) => Effect.Effect<ProviderSandbox | null, SbxError>
+  readonly create: (request: CreateRequest, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<ProviderInstance, SbxError | NameInUse>
+  /** A running instance by id, or null when it no longer runs. */
+  readonly find: (id: string) => Effect.Effect<ProviderInstance | null, SbxError>
   readonly deleteSnapshot: (id: string) => Effect.Effect<void, SbxError>
   /**
-   * The snapshot a sandbox left when it stopped (capability `snapshots.onExit`), kept without
+   * The snapshot an instance left when it stopped (capability `snapshots.onExit`), kept without
    * expiry like one from `snapshot`. Waits up to `waitSeconds` while it is still being written,
    * and fails when it isn't there by then: asking again later can succeed.
    */
   readonly exitSnapshot: (id: string, options: { readonly waitSeconds: number }) => Effect.Effect<ExitSnapshot, SbxError>
-  /** Delete the exit snapshot of a sandbox whose filesystem was saved another way. Fails while
+  /** Delete the exit snapshot of an instance whose filesystem was saved another way. Fails while
    * that snapshot is still being written. */
   readonly discardExitSnapshot: (id: string) => Effect.Effect<void, SbxError>
   /**
    * A small key-value store that everyone using this provider account sees (capability
-   * `registry`): where a shared profile keeps its workspaces. `put` with `ifAbsent` writes only
+   * `registry`): where a shared profile keeps its sandboxes. `put` with `ifAbsent` writes only
    * when the key doesn't exist and says whether it wrote, which is what makes a lock.
    */
   readonly kv: {
@@ -75,7 +78,7 @@ export interface SandboxProviderShape {
   /** Named secrets (capability `secrets`). */
   readonly hasSecret: (name: string) => Effect.Effect<boolean, SbxError>
   readonly putSecret: (name: string, values: Readonly<Record<string, string>>) => Effect.Effect<void, SbxError>
-  /** Read a named secret back, by running a throwaway sandbox that has it. */
+  /** Read a named secret back, by running a throwaway instance that has it. */
   readonly readSecret: (name: string) => Effect.Effect<Readonly<Record<string, string>>, SbxError>
   /**
    * The identity a sidecar presents to third parties (capability `sidecars.identity`): the OIDC
@@ -97,5 +100,6 @@ export interface ProviderDefinition {
 
 export const fail = (message: string, cause?: unknown) => new SbxError({ message, cause })
 
-/** The sandbox name for a workspace. Providers and identity policies rely on the `ws-` prefix. */
-export const sandboxName = (workspace: string) => `ws-${workspace}`
+/** What a sandbox's instance is called at the provider. Providers and identity policies rely on
+ * the `sbx-` prefix. */
+export const instanceName = (sandbox: string) => `sbx-${sandbox}`

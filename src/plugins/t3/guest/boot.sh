@@ -25,7 +25,7 @@ jq --argjson on "$T3_ON" --argjson managed "$T3_MANAGED" '
 echo "[sbx] t3 providers: ${SBX_T3_PROVIDERS:-none}"
 
 export T3CODE_SERVER_BROWSER_SANDBOX=0
-# Name the environment after the workspace in T3 (otherwise every sandbox is "modal").
+# Name the environment after the sandbox in T3 (otherwise every one is "modal").
 export T3CODE_ENVIRONMENT_LABEL="${SBX_T3_LABEL:-$SBX_NAME}"
 T3_HOST=127.0.0.1; T3_EXTRA=()
 [ "${SBX_NETWORK:-}" = tunnel ] && T3_HOST=0.0.0.0

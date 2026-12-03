@@ -14,7 +14,7 @@ import { existsSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { join } from "node:path"
 import { CONFIG_DIR, isRepo } from "./host.ts"
-import type { CoreSettings, PublishedPort, WorkspacePlugin } from "./plugin.ts"
+import type { CoreSettings, PublishedPort, SandboxPlugin } from "./plugin.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
 import { findRepo, knownAs, knownRepos, originOf, reposDefining, touch, trustOf, type RepoSource } from "./repo.ts"
 
@@ -25,9 +25,9 @@ export interface ProfileConfig {
   /** The base profile's files on the broker host: your setup scripts, certificates. */
   readonly dir: string
   readonly provider: ProviderDefinition
-  readonly plugins: ReadonlyArray<WorkspacePlugin>
+  readonly plugins: ReadonlyArray<SandboxPlugin>
   readonly settings: CoreSettings
-  /** Its workspaces are kept in the provider's registry, for everyone who uses the profile. */
+  /** Its sandboxes are kept in the provider's registry, for everyone who uses the profile. */
   readonly shared: boolean
   /** The config file that defines it. */
   readonly source: string
@@ -66,21 +66,21 @@ export interface ProfileInput {
    * profile each person has in their own `~/.config/sbx`.
    */
   readonly extends?: string
-  /** Keep the workspaces in the provider's registry, so that everyone using the profile sees
+  /** Keep the sandboxes in the provider's registry, so that everyone using the profile sees
    * and can wake the same ones. Needs a provider with the capability `registry`. */
   readonly shared?: boolean
   readonly provider?: ProviderDefinition
   /** Falsy entries are skipped, so `condition && plugin()` works. */
-  readonly plugins?: ReadonlyArray<WorkspacePlugin | false | null | undefined>
+  readonly plugins?: ReadonlyArray<SandboxPlugin | false | null | undefined>
   readonly cpu?: number
   readonly memoryMiB?: number
-  /** The provider's maximum sandbox lifetime; the reaper sleeps a workspace shortly before it. */
+  /** How long the provider lets an instance run; the reaper sleeps a sandbox shortly before it. */
   readonly timeoutHours?: number
   readonly idleMinutes?: number
   readonly keepSnapshots?: number
   readonly region?: string
   readonly runtime?: "gvisor" | "vm"
-  /** Commit author inside workspaces. Default: this host's `git config --global`. */
+  /** Commit author inside sandboxes. Default: this host's `git config --global`. */
   readonly git?: { readonly name?: string; readonly email?: string }
   readonly welcome?: { readonly enabled?: boolean; readonly prompt?: string }
   /** Main repo for `sbx up NAME` without --repo: "owner/name" or a git URL. In a repo's config
@@ -90,12 +90,12 @@ export interface ProfileInput {
   readonly repos?: ReadonlyArray<string>
   /** Per repo (its directory name under /work): terminals started on every boot. */
   readonly repoPanes?: Panes
-  /** Dockerfile commands for the workspace image, e.g. `"RUN apt-get install -y musl-tools"`:
-   * slow installs every new workspace would otherwise repeat in its setup script. */
+  /** Dockerfile commands for the sandbox image, e.g. `"RUN apt-get install -y musl-tools"`:
+   * slow installs every new sandbox would otherwise repeat in its setup script. */
   readonly image?: ReadonlyArray<string>
-  /** Ports people open from outside a workspace, e.g. a dev server: `{ name: "web", port: 3000 }`. */
+  /** Ports people open from outside a sandbox, e.g. a dev server: `{ name: "web", port: 3000 }`. */
   readonly ports?: ReadonlyArray<PublishedPort>
-  /** What differs in the workspaces `sbx preview` makes, one per branch. */
+  /** What differs in the sandboxes `sbx preview` makes, one per branch. */
   readonly preview?: { readonly idleMinutes?: number; readonly repoPanes?: Panes; readonly ports?: ReadonlyArray<PublishedPort>; readonly wakeUrl?: string }
 }
 
@@ -158,7 +158,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   const from = <K extends keyof CoreSettings>(key: K): CoreSettings[K] | undefined => base?.settings[key]
 
   // A plugin of this profile replaces the base's plugin of the same id, in its place.
-  const plugins: WorkspacePlugin[] = [...(base?.plugins ?? [])]
+  const plugins: SandboxPlugin[] = [...(base?.plugins ?? [])]
   for (const plugin of [...(defaults.plugins ?? []), ...(input.plugins ?? [])]) {
     if (!plugin) continue
     const at = base ? plugins.findIndex((p) => p.id === plugin.id) : -1

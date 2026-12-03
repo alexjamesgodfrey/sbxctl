@@ -33,10 +33,10 @@ describe("what it tells the other plugins", () => {
     expect(ctx.registry.forwards).toEqual(["model-host.example.ts.net:8318"])
   })
 
-  test("Codex goes through the proxy unless it has an API key; \"gateway\" is the former name of \"proxy\"", async () => {
+  test("Codex goes through the proxy unless it has an API key", async () => {
     const ctx = { ...context(), registry: { agents: [], forwards: [], models: { openaiBaseUrl: "https://model-host.example.ts.net:8318/v1" } } } as never
-    const env = async (auth?: "proxy" | "api-key" | "gateway") => (await Promise.resolve(codex(auth ? { auth } : {}).guest!(ctx)) as { env: Record<string, string> }).env
-    for (const auth of [undefined, "proxy", "gateway"] as const) {
+    const env = async (auth?: "proxy" | "api-key") => (await Promise.resolve(codex(auth ? { auth } : {}).guest!(ctx)) as { env: Record<string, string> }).env
+    for (const auth of [undefined, "proxy"] as const) {
       expect(await env(auth)).toEqual({ SBX_CODEX_AUTH: "proxy", SBX_OPENAI_BASE_URL: "https://model-host.example.ts.net:8318/v1" })
     }
     expect(await env("api-key")).toEqual({ SBX_CODEX_AUTH: "api-key", SBX_OPENAI_BASE_URL: "" })

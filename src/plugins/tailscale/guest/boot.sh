@@ -1,5 +1,5 @@
 # Tailscale, with userspace networking: gVisor has no TUN device, and it works the same on a VM.
-# A workspace whose snapshot predates the plugin gets it now.
+# A sandbox whose snapshot predates the plugin gets it now.
 if ! command -v tailscaled >/dev/null 2>&1; then
   state "installing tailscale"
   curl -fsSL https://tailscale.com/install.sh | sh >/var/log/tailscale-install.log 2>&1 || fail "tailscale install (see /var/log/tailscale-install.log)"

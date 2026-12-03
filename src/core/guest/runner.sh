@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# The sandbox's main process, on every wake. The broker uploads it fresh each time, together with
-# the steps that the profile's plugins contribute, so changes apply to existing workspaces without
+# The instance's main process, on every wake. The broker uploads it fresh each time, together with
+# the steps that the profile's plugins contribute, so changes apply to existing sandboxes without
 # rebuilding their snapshots:
 #
-#   /run/sbx/boot.d/NN-<plugin>.sh   sourced in order; the workspace is "ready" after the last one
+#   /run/sbx/boot.d/NN-<plugin>.sh   sourced in order; the sandbox is "ready" after the last one
 #   /run/sbx/post.d/NN-<plugin>.sh   run in order, in the background, once it is ready
 #   /run/sbx/stop.d/NN-<plugin>.sh   run in order by /run/sbx/stop.sh before the sleep snapshot
 #   /run/sbx/off.d/<plugin>.sh       a plugin's cleanup, kept for the boot on which it is no
@@ -15,7 +15,7 @@
 set -uo pipefail
 mkdir -p /var/log /var/lib/sbx/off.d /run/sbx/boot.d /run/sbx/post.d /run/sbx/stop.d /run/sbx/off.d /run/sbx/activity.d
 exec > >(tee -a /var/log/sbx-boot.log) 2>&1
-# This is the sandbox's main process: the sandbox lives exactly as long as it does.
+# This is the instance's main process: the instance lives exactly as long as it does.
 echo $$ > /run/sbx/pid
 date +%s > /run/sbx/booted
 
@@ -25,7 +25,7 @@ has_word() { case " $1 " in *" $2 "*) return 0;; *) return 1;; esac; }   # has_w
 
 set -a; . /run/sbx/env; set +a
 rm -f /run/sbx/env
-# Workspace settings (SBX_*, no credentials) for scripts run later via `sbx setup` / `sbx run`.
+# Sandbox settings (SBX_*, no credentials) for scripts run later via `sbx setup` / `sbx run`.
 for name in ${!SBX_@}; do printf '%s=%q\n' "$name" "${!name}"; done > /var/lib/sbx/sbx.env
 state booting
 
@@ -50,15 +50,15 @@ for step in /run/sbx/boot.d/*.sh; do
 done
 state ready
 
-# In the background: the workspace is already usable, and none of these may block or fail the boot.
+# In the background: the sandbox is already usable, and none of these may block or fail the boot.
 (
   for step in /run/sbx/post.d/*.sh; do
     [ -f "$step" ] && bash "$step"
   done
 ) &
 
-# Stay until the sandbox is stopped from outside, or until /run/sbx/sleep.sh ends this process
-# after a clean stop, which is how a workspace puts itself to sleep.
+# Stay until the instance is stopped from outside, or until /run/sbx/sleep.sh ends this process
+# after a clean stop, which is how a sandbox puts itself to sleep.
 trap 'echo "[sbx] $(date -u +%FT%TZ) exiting"; exit 0' TERM
 sleep infinity &
 wait $!

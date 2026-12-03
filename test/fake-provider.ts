@@ -1,37 +1,37 @@
 /**
- * An in-memory sandbox provider for tests. Nothing leaves the process: "sandboxes" are records
+ * An in-memory sandbox provider for tests. Nothing leaves the process: instances are records
  * that run until terminated, commands are answered by a script, snapshots are ids.
  *
  *   const provider = fakeProvider()
  *   const engine = await Effect.runPromise(makeEngine(profile, store).pipe(Effect.provide(provider.layer)))
- *   provider.sandboxes[0]!.request   // what the engine asked for
+ *   provider.instances[0]!.request   // what the engine asked for
  *
  * It is as strict as a real provider where the engine depends on it: a name can be held by one
- * running sandbox only, a snapshot must exist to be restored, a stopped sandbox runs nothing.
+ * running instance only, a snapshot must exist to be restored, a stopped instance runs nothing.
  */
 import { Effect, Layer } from "effect"
 import type { Capability, ExecResult } from "../src/core/plugin.ts"
-import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type ProviderDefinition, type ProviderSandbox, type SandboxProviderShape } from "../src/core/provider.ts"
+import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../src/core/provider.ts"
 
 /**
- * Everything a provider can do, except snapshot a sandbox as it exits: that changes how the
+ * Everything a provider can do, except snapshot an instance as it exits: that changes how the
  * engine sleeps and wakes, so the tests of it ask for WITH_EXIT_SNAPSHOTS by name.
  */
 export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels"]
 export const WITH_EXIT_SNAPSHOTS: ReadonlyArray<Capability> = [...ALL_CAPABILITIES, "snapshots.onExit"]
-/** A provider account several people use: it keeps the registry of their shared workspaces. */
+/** A provider account several people use: it keeps the registry of their shared sandboxes. */
 export const SHARED: ReadonlyArray<Capability> = [...ALL_CAPABILITIES, "registry"]
 
 export interface ExecCall {
-  /** The sandbox's id. */
-  readonly sandbox: string
+  /** The instance's id. */
+  readonly instance: string
   readonly command: string
   readonly stdin?: string
   readonly timeoutSeconds?: number
 }
 
 /**
- * Answers a command run in a sandbox. What it leaves out is exit code 0 and no output; returning
+ * Answers a command run in an instance. What it leaves out is exit code 0 and no output; returning
  * nothing gives the default answer (see `defaultExec`); throwing makes the exec itself fail.
  */
 export type ExecScript = (command: string, call: ExecCall) => Partial<ExecResult> | undefined | void
@@ -54,7 +54,7 @@ export const readUpload = (script: string): { readonly files: Map<string, Upload
   return { files, flag: flag ? unquote(flag[1]!) : null, clears: /^rm -rf \/run\/sbx\/\*/m.test(script) }
 }
 
-export interface FakeSandbox {
+export interface FakeInstance {
   readonly id: string
   /** What it was created with. */
   readonly request: CreateRequest
@@ -86,52 +86,52 @@ export interface FakeProvider {
   readonly capabilities: Set<Capability>
   /** Every create call, including the refused ones. */
   readonly requests: CreateRequest[]
-  /** Every sandbox created, oldest first; running or not. */
-  readonly sandboxes: FakeSandbox[]
-  /** Every command run, in any sandbox, in order. */
+  /** Every instance created, oldest first; running or not. */
+  readonly instances: FakeInstance[]
+  /** Every command run, in any instance, in order. */
   readonly execs: ExecCall[]
   /** Snapshots that exist now. */
   readonly snapshots: Set<string>
   readonly deletedSnapshots: string[]
-  /** With `snapshots.onExit`: the snapshot each stopped sandbox left, by sandbox id. */
+  /** With `snapshots.onExit`: the snapshot each stopped instance left, by instance id. */
   readonly exitSnapshots: Map<string, string>
   readonly secrets: Map<string, Readonly<Record<string, string>>>
   /** The registry (capability `registry`): what everyone using this provider account sees. */
   readonly registry: Map<string, string>
   /**
-   * One line per thing the provider did, in order: "create ws-a", "exec sb-1: <command>",
+   * One line per thing the provider did, in order: "create sbx-a", "exec sb-1: <command>",
    * "snapshot sb-1 -> im-1", "terminate sb-1", "delete im-1", "exit sb-1 -> im-2" (the snapshot
-   * a stopped sandbox left), "discard exit sb-1". Tests may push their own lines
+   * a stopped instance left), "discard exit sb-1". Tests may push their own lines
    * (from plugin hooks) to see what happened around them.
    */
   readonly timeline: string[]
   /** Replace to script what commands answer. */
   exec: ExecScript
-  /** The next N creates fail with NameInUse, as when the previous sandbox is still shutting down. */
+  /** The next N creates fail with NameInUse, as when the previous instance is still shutting down. */
   nameInUse: number
   /** When set, the credentials check fails with this message. */
   checkError: string | null
   /** While an operation has a message here, it fails with it (and does nothing). */
   readonly failing: { snapshot?: string; terminate?: string; deleteSnapshot?: string; exitSnapshot?: string; registry?: string }
-  readonly running: () => FakeSandbox[]
-  readonly sandbox: (id: string | null | undefined) => FakeSandbox | undefined
-  /** The sandbox crashes: it stops and leaves nothing behind. */
+  readonly running: () => FakeInstance[]
+  readonly instance: (id: string | null | undefined) => FakeInstance | undefined
+  /** The instance crashes: it stops and leaves nothing behind. */
   readonly kill: (id: string) => void
-  /** The sandbox's main process ends, as when it puts itself to sleep or reaches the provider's
+  /** The instance's main process ends, as when it puts itself to sleep or reaches the provider's
    * lifetime limit. With `snapshots.onExit` it leaves a snapshot. */
   readonly exit: (id: string) => void
 }
 
 export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider => {
   const name = options.name ?? "fake"
-  let sandboxCount = 0
+  let instanceCount = 0
   let snapshotCount = 0
   const fake: FakeProvider = {
     layer: undefined as never, // set below: the service needs `fake`
     definition: undefined as never,
     capabilities: new Set(options.capabilities ?? ALL_CAPABILITIES),
     requests: [],
-    sandboxes: [],
+    instances: [],
     execs: [],
     snapshots: new Set(),
     deletedSnapshots: [],
@@ -143,49 +143,49 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     nameInUse: 0,
     checkError: null,
     failing: {},
-    running: () => fake.sandboxes.filter((s) => s.running),
-    sandbox: (id) => fake.sandboxes.find((s) => s.id === id),
+    running: () => fake.instances.filter((s) => s.running),
+    instance: (id) => fake.instances.find((s) => s.id === id),
     kill: (id) => {
-      const sandbox = fake.sandbox(id)
-      if (!sandbox) throw new Error(`no fake sandbox ${id}`)
-      sandbox.running = false
+      const instance = fake.instance(id)
+      if (!instance) throw new Error(`no fake instance ${id}`)
+      instance.running = false
     },
     exit: (id) => {
-      const sandbox = fake.sandbox(id)
-      if (!sandbox) throw new Error(`no fake sandbox ${id}`)
-      stop(sandbox)
+      const instance = fake.instance(id)
+      if (!instance) throw new Error(`no fake instance ${id}`)
+      stop(instance)
     },
   }
 
-  /** A sandbox stops, by itself or terminated: where the provider does that, it leaves a snapshot. */
-  const stop = (sandbox: FakeSandbox) => {
-    if (!sandbox.running) return
-    sandbox.running = false
+  /** An instance stops, by itself or terminated: where the provider does that, it leaves a snapshot. */
+  const stop = (instance: FakeInstance) => {
+    if (!instance.running) return
+    instance.running = false
     if (!fake.capabilities.has("snapshots.onExit")) return
     const id = `im-${++snapshotCount}`
     fake.snapshots.add(id)
-    fake.exitSnapshots.set(sandbox.id, id)
-    fake.timeline.push(`exit ${sandbox.id} -> ${id}`)
+    fake.exitSnapshots.set(instance.id, id)
+    fake.timeline.push(`exit ${instance.id} -> ${id}`)
   }
 
   /** While `failing.registry` is set, the registry can't be reached. */
   const down = () => Effect.suspend(() => (fake.failing.registry === undefined ? Effect.void : Effect.fail(new SbxError({ message: `${name} registry: ${fake.failing.registry}` }))))
-  const stopped = (sandbox: FakeSandbox, what: string) => new SbxError({ message: `${name} ${what}: sandbox ${sandbox.id} is not running` })
+  const stopped = (instance: FakeInstance, what: string) => new SbxError({ message: `${name} ${what}: instance ${instance.id} is not running` })
 
-  const wrap = (sandbox: FakeSandbox): ProviderSandbox => ({
-    id: sandbox.id,
+  const wrap = (instance: FakeInstance): ProviderInstance => ({
+    id: instance.id,
     exec: (command, opts) =>
       Effect.suspend(() => {
-        if (!sandbox.running) return Effect.fail(stopped(sandbox, "exec"))
+        if (!instance.running) return Effect.fail(stopped(instance, "exec"))
         const call: ExecCall = {
-          sandbox: sandbox.id,
+          instance: instance.id,
           command,
           ...(opts?.stdin !== undefined ? { stdin: opts.stdin } : {}),
           ...(opts?.timeoutSeconds !== undefined ? { timeoutSeconds: opts.timeoutSeconds } : {}),
         }
-        sandbox.execs.push(call)
+        instance.execs.push(call)
         fake.execs.push(call)
-        fake.timeline.push(`exec ${sandbox.id}: ${command}`)
+        fake.timeline.push(`exec ${instance.id}: ${command}`)
         let answer: Partial<ExecResult>
         try {
           answer = fake.exec(command, call) ?? defaultExec(command, call) ?? {}
@@ -195,32 +195,32 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
         const result: ExecResult = { code: answer.code ?? 0, stdout: answer.stdout ?? "", stderr: answer.stderr ?? "" }
         if (command === "bash -s" && call.stdin !== undefined && result.code === 0) {
           const upload = readUpload(call.stdin)
-          if (upload.clears) for (const path of [...sandbox.files.keys()]) if (path.startsWith("/run/sbx/")) sandbox.files.delete(path)
-          for (const [path, file] of upload.files) sandbox.files.set(path, file)
-          if (upload.flag) sandbox.files.set(upload.flag, { content: "", mode: "600" })
+          if (upload.clears) for (const path of [...instance.files.keys()]) if (path.startsWith("/run/sbx/")) instance.files.delete(path)
+          for (const [path, file] of upload.files) instance.files.set(path, file)
+          if (upload.flag) instance.files.set(upload.flag, { content: "", mode: "600" })
         }
         return Effect.succeed(result)
       }),
-    alive: Effect.sync(() => sandbox.running),
+    alive: Effect.sync(() => instance.running),
     snapshot: Effect.suspend(() => {
       if (fake.failing.snapshot !== undefined) return Effect.fail(new SbxError({ message: `${name} snapshot: ${fake.failing.snapshot}` }))
-      if (!sandbox.running) return Effect.fail(stopped(sandbox, "snapshot"))
+      if (!instance.running) return Effect.fail(stopped(instance, "snapshot"))
       const id = `im-${++snapshotCount}`
       fake.snapshots.add(id)
-      sandbox.snapshots.push(id)
-      fake.timeline.push(`snapshot ${sandbox.id} -> ${id}`)
+      instance.snapshots.push(id)
+      fake.timeline.push(`snapshot ${instance.id} -> ${id}`)
       return Effect.succeed(id)
     }),
     terminate: Effect.suspend(() => {
       if (fake.failing.terminate !== undefined) return Effect.fail(new SbxError({ message: `${name} terminate: ${fake.failing.terminate}` }))
-      fake.timeline.push(`terminate ${sandbox.id}`)
-      stop(sandbox)
+      fake.timeline.push(`terminate ${instance.id}`)
+      stop(instance)
       return Effect.void
     }),
     tunnelUrl: (port) =>
       Effect.suspend(() =>
-        fake.capabilities.has("tunnels") && sandbox.request.spec.ports?.includes(port)
-          ? Effect.succeed(`https://${sandbox.id}-${port}.${name}.test`)
+        fake.capabilities.has("tunnels") && instance.request.spec.ports?.includes(port)
+          ? Effect.succeed(`https://${instance.id}-${port}.${name}.test`)
           : Effect.fail(new SbxError({ message: `${name} tunnels: port ${port} is not published` })),
       ),
   })
@@ -232,7 +232,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     capabilities: fake.capabilities,
     check: Effect.suspend(() => (fake.checkError === null ? Effect.void : Effect.fail(new SbxError({ message: fake.checkError })))),
     create: (request) =>
-      Effect.suspend((): Effect.Effect<ProviderSandbox, SbxError | NameInUse> => {
+      Effect.suspend((): Effect.Effect<ProviderInstance, SbxError | NameInUse> => {
         fake.requests.push(request)
         if (fake.nameInUse > 0) {
           fake.nameInUse--
@@ -246,15 +246,15 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
         if ("snapshot" in request.image && !fake.snapshots.has(request.image.snapshot)) {
           return Effect.fail(new SbxError({ message: `${name} create: no snapshot ${request.image.snapshot}` }))
         }
-        const sandbox: FakeSandbox = { id: `sb-${++sandboxCount}`, request, running: true, execs: [], files: new Map(), snapshots: [] }
-        fake.sandboxes.push(sandbox)
+        const instance: FakeInstance = { id: `sb-${++instanceCount}`, request, running: true, execs: [], files: new Map(), snapshots: [] }
+        fake.instances.push(instance)
         fake.timeline.push(`create ${request.name}`)
-        return Effect.succeed(wrap(sandbox))
+        return Effect.succeed(wrap(instance))
       }),
     find: (id) =>
       Effect.sync(() => {
-        const sandbox = fake.sandbox(id)
-        return sandbox?.running ? wrap(sandbox) : null
+        const instance = fake.instance(id)
+        return instance?.running ? wrap(instance) : null
       }),
     deleteSnapshot: (id) =>
       Effect.suspend(() => {

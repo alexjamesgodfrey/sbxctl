@@ -1,15 +1,15 @@
-/** The doorman's request handler (src/core/doorman.ts), with a stand-in for the workspaces. */
+/** The doorman's request handler (src/core/doorman.ts), with a stand-in for the sandboxes. */
 import { describe, expect, test } from "bun:test"
 import { doorman, type Door } from "../src/core/doorman.ts"
 
-/** Workspaces that are awake answer with their addresses; waking takes until `finish` is called. */
+/** Sandboxes that are awake answer with their addresses; waking takes until `finish` is called. */
 const world = (awake: Record<string, Array<{ name: string; url: string }>>, asleep: string[] = []) => {
   const wakes: string[] = []
   const pending = new Map<string, { resolve: () => void; reject: (e: Error) => void }>()
   const door: Door = {
     urls: async (name) => {
       if (awake[name]) return awake[name]!
-      throw new Error(asleep.includes(name) ? `${name} is asleep; \`sbx up ${name}\` first` : `no workspace named ${name}`)
+      throw new Error(asleep.includes(name) ? `${name} is asleep; \`sbx up ${name}\` first` : `no sandbox named ${name}`)
     },
     wake: (name) => {
       wakes.push(name)
@@ -32,20 +32,20 @@ const world = (awake: Record<string, Array<{ name: string; url: string }>>, asle
     },
   }
 }
-const WEB = [{ name: "workspace", url: "https://w-api.example.ts.net" }, { name: "web", url: "https://w-api.example.ts.net:3000" }, { name: "docs", url: "https://w-api.example.ts.net:4000" }]
+const WEB = [{ name: "sandbox", url: "https://w-api.example.ts.net" }, { name: "web", url: "https://w-api.example.ts.net:3000" }, { name: "docs", url: "https://w-api.example.ts.net:4000" }]
 
-describe("a link to a workspace that is awake", () => {
+describe("a link to a sandbox that is awake", () => {
   test("goes on to its first published port, or to the one named", async () => {
     const { get, wakes } = world({ api: WEB })
     const response = await get("/api")
     expect(response.status).toBe(302)
     expect(response.headers.get("location")).toBe("https://w-api.example.ts.net:3000")
     expect((await get("/api/docs")).headers.get("location")).toBe("https://w-api.example.ts.net:4000")
-    expect((await get("/api/workspace")).headers.get("location")).toBe("https://w-api.example.ts.net")
+    expect((await get("/api/sandbox")).headers.get("location")).toBe("https://w-api.example.ts.net")
     expect(wakes).toEqual([])
   })
 
-  test("goes on to the workspace itself when it publishes nothing", async () => {
+  test("goes on to the sandbox itself when it publishes nothing", async () => {
     const { get } = world({ api: [WEB[0]!] })
     expect((await get("/api")).headers.get("location")).toBe("https://w-api.example.ts.net")
   })
@@ -58,7 +58,7 @@ describe("a link to a workspace that is awake", () => {
   })
 })
 
-describe("a link to a workspace that is asleep", () => {
+describe("a link to a sandbox that is asleep", () => {
   test("wakes it, once however many are waiting, and shows a page that comes back by itself", async () => {
     const { get, wakes, finish } = world({}, ["pr-7"])
     const first = await get("/pr-7")
@@ -96,7 +96,7 @@ describe("a link to a workspace that is asleep", () => {
 })
 
 describe("everything else", () => {
-  test("the front page lists the workspaces with their links", async () => {
+  test("the front page lists the sandboxes with their links", async () => {
     const { get } = world({ api: WEB }, ["pr-7"])
     const html = await (await get("/")).text()
     expect(html).toContain('<a href="/api">api</a> · awake · dana')

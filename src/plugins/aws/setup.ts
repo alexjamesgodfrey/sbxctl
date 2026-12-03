@@ -4,7 +4,7 @@
  * `sbx aws-setup` gives a profile AWS access with no stored keys. In the target account (reached
  * with a local AWS profile that can change IAM):
  *   1. register the provider's OIDC issuer, once per account;
- *   2. create or update the role, trusting only the edge sidecars of this profile's workspaces
+ *   2. create or update the role, trusting only the edge sidecars of this profile's sandboxes
  *      (the provider says which identity-token subjects those are);
  *   3. attach the managed policies (default AdministratorAccess).
  * Idempotent: rerunning brings the trust policy and attachments back in line.

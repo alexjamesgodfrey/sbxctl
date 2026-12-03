@@ -1,7 +1,7 @@
 /**
  * The lifecycle engine (src/core/engine.ts): up, sleep, wake, rm, reap, plan and doctor, on the
  * in-memory provider (test/fake-provider.ts), an in-memory store and small plugins written for
- * each test. No real plugin is involved except the built-in `workspace` one the engine always
+ * each test. No real plugin is involved except the built-in `base` one the engine always
  * adds, and nothing leaves the process.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test"
@@ -10,7 +10,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Cause, Clock, Duration, Effect, Exit } from "effect"
 import type { Engine } from "../src/core/engine.ts"
-import type { Activity, CoreSettings, EgressRule, Finding, SidecarSpec, WorkspaceInfo, WorkspacePlugin } from "../src/core/plugin.ts"
+import type { Activity, CoreSettings, EgressRule, Finding, SandboxInfo, SandboxPlugin, SidecarSpec } from "../src/core/plugin.ts"
 import { SbxError } from "../src/core/provider.ts"
 import type { Status, Store } from "../src/core/state.ts"
 import { fakeProvider, type FakeProvider } from "./fake-provider.ts"
@@ -100,14 +100,14 @@ interface Setup {
   readonly shared?: boolean
 }
 
-const making = (plugins: ReadonlyArray<WorkspacePlugin>, options: Setup, provider: FakeProvider, store: Store) =>
+const making = (plugins: ReadonlyArray<SandboxPlugin>, options: Setup, provider: FakeProvider, store: Store) =>
   makeEngine(
     { name: options.profile ?? "test", base: options.profile ?? "test", dir: options.dir ?? EMPTY_DIR, provider: provider.definition, plugins, settings: { ...SETTINGS, ...options.settings }, shared: options.shared ?? false, source: "" },
     store,
   ).pipe(Effect.provide(provider.layer))
 
 /** An engine for a profile with these plugins, and the provider and store behind it. */
-const setup = async (plugins: ReadonlyArray<WorkspacePlugin> = [], options: Setup = {}): Promise<{ engine: Engine; provider: FakeProvider; store: Store }> => {
+const setup = async (plugins: ReadonlyArray<SandboxPlugin> = [], options: Setup = {}): Promise<{ engine: Engine; provider: FakeProvider; store: Store }> => {
   const provider = options.provider ?? fakeProvider()
   const store = options.store ?? new state.Store(":memory:")
   return { engine: await Effect.runPromise(making(plugins, options, provider, store)), provider, store }
@@ -123,7 +123,7 @@ const story = (provider: FakeProvider, from = 0) =>
   )
 
 const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000)
-const envFile = (provider: FakeProvider, sandbox = 0) => provider.sandboxes[sandbox]!.files.get("/run/sbx/env")!.content.split("\n")
+const envFile = (provider: FakeProvider, sandbox = 0) => provider.instances[sandbox]!.files.get("/run/sbx/env")!.content.split("\n")
 
 // ---------------------------------------------------------------- making an engine
 
@@ -131,8 +131,8 @@ describe("making an engine", () => {
   test("a plugin that needs a capability the provider lacks is refused, by name", async () => {
     const provider = fakeProvider({ capabilities: ["snapshots", "secrets"] })
     const registered: string[] = []
-    const fine: WorkspacePlugin = { id: "fine", kind: "feature", requires: ["snapshots"], register: () => void registered.push("fine") }
-    const needy: WorkspacePlugin = { id: "needy", kind: "credential", requires: ["secrets", "egress.headerInjection"], register: () => void registered.push("needy") }
+    const fine: SandboxPlugin = { id: "fine", kind: "feature", requires: ["snapshots"], register: () => void registered.push("fine") }
+    const needy: SandboxPlugin = { id: "needy", kind: "credential", requires: ["secrets", "egress.headerInjection"], register: () => void registered.push("needy") }
 
     const message = await refused(making([fine, needy], {}, provider, new state.Store(":memory:")))
     expect(message).toBe('profile test: the needy plugin needs "egress.headerInjection", which the fake provider doesn\'t have')
@@ -141,24 +141,24 @@ describe("making an engine", () => {
 
     provider.capabilities.add("egress.headerInjection")
     const { engine } = await setup([fine, needy], { provider })
-    expect(engine.plugins.map((p) => p.id)).toEqual(["workspace", "fine", "needy"])
+    expect(engine.plugins.map((p) => p.id)).toEqual(["base", "fine", "needy"])
     expect(registered).toEqual(["fine", "needy"])
   })
 
   test("two plugins with one id are refused", async () => {
-    const twin = (): WorkspacePlugin => ({ id: "twin", kind: "feature" })
+    const twin = (): SandboxPlugin => ({ id: "twin", kind: "feature" })
     expect(await refused(making([twin(), { id: "other", kind: "feature" }, twin()], {}, fakeProvider(), new state.Store(":memory:")))).toBe('profile test: two plugins are called "twin"')
-    // The built-in workspace plugin counts.
-    expect(await refused(making([{ id: "workspace", kind: "feature" }], {}, fakeProvider(), new state.Store(":memory:")))).toBe('profile test: two plugins are called "workspace"')
+    // The built-in base plugin counts.
+    expect(await refused(making([{ id: "base", kind: "feature" }], {}, fakeProvider(), new state.Store(":memory:")))).toBe('profile test: two plugins are called "base"')
   })
 
   test("every plugin registers before any other hook runs, so they find each other whatever their order", async () => {
-    const reader: WorkspacePlugin = {
+    const reader: SandboxPlugin = {
       id: "reader",
       kind: "client",
       sandbox: (ctx) => ({ env: { AGENTS_SEEN: ctx.registry.agents.map((a) => a.id).join(","), EDITOR_SEEN: ctx.registry.editor?.label ?? "none" } }),
     }
-    const agent: WorkspacePlugin = {
+    const agent: SandboxPlugin = {
       id: "agent",
       kind: "agent",
       register: (ctx) => {
@@ -168,10 +168,10 @@ describe("making an engine", () => {
     }
     const { engine, provider } = await setup([reader, agent])
     await run(engine.up("api"))
-    expect(provider.sandboxes[0]!.request.spec.env).toMatchObject({ AGENTS_SEEN: "robo", EDITOR_SEEN: "ed" })
+    expect(provider.instances[0]!.request.spec.env).toMatchObject({ AGENTS_SEEN: "robo", EDITOR_SEEN: "ed" })
     // Core passes the agents on to the steps inside the sandbox.
     expect(envFile(provider)).toContain("SBX_AGENTS='robo'")
-    expect(JSON.parse(provider.sandboxes[0]!.files.get("/run/sbx/agents.json")!.content)).toEqual([{ id: "robo", name: "Robo", command: "robo --go" }])
+    expect(JSON.parse(provider.instances[0]!.files.get("/run/sbx/agents.json")!.content)).toEqual([{ id: "robo", name: "Robo", command: "robo --go" }])
   })
 
   test("plugins reach the provider through their context", async () => {
@@ -199,42 +199,42 @@ describe("making an engine", () => {
 // ---------------------------------------------------------------- up
 
 describe("up", () => {
-  test("creates the workspace and a sandbox for it, and marks it awake", async () => {
+  test("creates the sandbox and an instance for it, and marks it awake", async () => {
     const { engine, provider, store } = await setup([], { settings: { cpu: 6, memoryMiB: 12288, timeoutHours: 2.5, region: "us-east" } })
     const before = Date.now() / 1000
     await run(engine.up("api"))
 
-    expect(provider.sandboxes).toHaveLength(1)
-    const sandbox = provider.sandboxes[0]!
-    expect(sandbox.running).toBe(true)
-    expect(sandbox.request).toMatchObject({ name: "ws-api", cpu: 6, memoryMiB: 12288, timeoutSeconds: 9000, region: "us-east" })
+    expect(provider.instances).toHaveLength(1)
+    const instance = provider.instances[0]!
+    expect(instance.running).toBe(true)
+    expect(instance.request).toMatchObject({ name: "sbx-api", cpu: 6, memoryMiB: 12288, timeoutSeconds: 9000, region: "us-east" })
 
-    const ws = store.get("api")!
-    expect(ws).toMatchObject({ name: "api", profile: "test", repo: null, branch: null, workdir: "/work/work", status: "awake", sandboxId: sandbox.id, snapshotId: null, snapshotHistory: [], sleptAt: null })
-    expect(ws.wokeAt!).toBeGreaterThanOrEqual(before - 0.01)
-    expect(ws.wokeAt!).toBeLessThanOrEqual(Date.now() / 1000 + 0.01)
-    expect(said).toContain("created workspace api in profile test")
+    const sandbox = store.get("api")!
+    expect(sandbox).toMatchObject({ name: "api", profile: "test", repo: null, branch: null, workdir: "/work/work", status: "awake", instanceId: instance.id, snapshotId: null, snapshotHistory: [], sleptAt: null })
+    expect(sandbox.wokeAt!).toBeGreaterThanOrEqual(before - 0.01)
+    expect(sandbox.wokeAt!).toBeLessThanOrEqual(Date.now() / 1000 + 0.01)
+    expect(said).toContain("created sandbox api in profile test")
     expect(said).toContain("creating api")
     expect(said.some((line) => /^api ready in \d+s$/.test(line))).toBe(true)
     // Without a region in the settings the provider is not given one.
     const plain = await setup()
     await run(plain.engine.up("api"))
-    expect("region" in plain.provider.sandboxes[0]!.request).toBe(false)
+    expect("region" in plain.provider.instances[0]!.request).toBe(false)
   })
 
   test("the first boot builds the image from the plugins' layers", async () => {
-    const tool: WorkspacePlugin = { id: "tool", kind: "feature", image: () => [{ id: "tool", order: 70, commands: ["RUN install-tool"] }, { id: "tool-early", order: 1, commands: ["RUN first"] }] }
-    const other: WorkspacePlugin = { id: "other", kind: "feature", image: () => [{ id: "another", order: 70, commands: ["RUN install-another"] }] }
+    const tool: SandboxPlugin = { id: "tool", kind: "feature", image: () => [{ id: "tool", order: 70, commands: ["RUN install-tool"] }, { id: "tool-early", order: 1, commands: ["RUN first"] }] }
+    const other: SandboxPlugin = { id: "other", kind: "feature", image: () => [{ id: "another", order: 70, commands: ["RUN install-another"] }] }
     const { engine, provider } = await setup([tool, other])
     const plan = await run(engine.plan("api"))
     await run(engine.up("api"))
 
-    const image = provider.sandboxes[0]!.request.image
+    const image = provider.instances[0]!.request.image
     if (!("spec" in image)) throw new Error("the first boot must build an image, not restore a snapshot")
     expect(image.spec.base).toBe(plan.image.base)
     expect(image.spec.steps).toContainEqual({ id: "tool", order: 70, commands: ["RUN install-tool"] })
     expect(image.spec.steps).toContainEqual({ id: "another", order: 70, commands: ["RUN install-another"] })
-    // The order layers are applied in: by `order`, then by id, with the workspace's own between.
+    // The order layers are applied in: by `order`, then by id, with the base plugin's own between.
     const ids = plan.image.steps.map((s) => s.id)
     expect(ids[0]).toBe("tool-early")
     expect(ids.slice(-2)).toEqual(["another", "tool"])
@@ -246,18 +246,18 @@ describe("up", () => {
     const one: EgressRule = { domain: "one.example", headers: { Authorization: "Bearer $TOKEN" }, secret: "sbx-one" }
     const two: EgressRule = { domain: "two.example", headers: { "X-Key": "fixed" } }
     const edge: SidecarSpec = { name: "edge", image: { base: "alpine", steps: [] }, command: ["edge"], secrets: ["sbx-edge"], identityToken: true, memoryMiB: 256 }
-    const first: WorkspacePlugin = { id: "first", kind: "credential", sandbox: () => ({ env: { A: "from first", SHARED: "from first" }, egress: [one], sidecars: [edge], ports: [3773] }) }
-    const silent: WorkspacePlugin = { id: "silent", kind: "feature", sandbox: () => ({}) }
-    const second: WorkspacePlugin = {
+    const first: SandboxPlugin = { id: "first", kind: "credential", sandbox: () => ({ env: { A: "from first", SHARED: "from first" }, egress: [one], sidecars: [edge], ports: [3773] }) }
+    const silent: SandboxPlugin = { id: "silent", kind: "feature", sandbox: () => ({}) }
+    const second: SandboxPlugin = {
       id: "second",
       kind: "feature",
       sandbox: () => ({ env: { B: "from second", SHARED: "from second" }, egress: [two, one], ports: [8080], inboundCidrs: ["203.0.113.7/32"] }),
     }
-    const hookless: WorkspacePlugin = { id: "hookless", kind: "feature" }
+    const hookless: SandboxPlugin = { id: "hookless", kind: "feature" }
     const { engine, provider } = await setup([first, silent, hookless, second])
     await run(engine.up("api"))
 
-    const spec = provider.sandboxes[0]!.request.spec
+    const spec = provider.instances[0]!.request.spec
     // Environments are merged, a later plugin winning; core's own settings are underneath.
     expect(spec.env).toMatchObject({ A: "from first", B: "from second", SHARED: "from second", GIT_TERMINAL_PROMPT: "0" })
     // Lists are concatenated in plugin order, nothing dropped.
@@ -271,7 +271,7 @@ describe("up", () => {
   test("a plugin may replace one of core's environment settings", async () => {
     const { engine, provider } = await setup([{ id: "prompting", kind: "feature", sandbox: () => ({ env: { GIT_TERMINAL_PROMPT: "1" } }) }])
     await run(engine.up("api"))
-    expect(provider.sandboxes[0]!.request.spec.env.GIT_TERMINAL_PROMPT).toBe("1")
+    expect(provider.instances[0]!.request.spec.env.GIT_TERMINAL_PROMPT).toBe("1")
   })
 
   type Runtime = "gvisor" | "vm" | undefined
@@ -289,15 +289,15 @@ describe("up", () => {
     ["gvisor in the settings, vm from one plugin of several", "gvisor", [undefined, "vm", "gvisor"], "vm"],
   ])('runtime, where "vm" wins over anything else: %s', async (_case, setting, plugins, want) => {
     const { engine, provider } = await setup(
-      plugins.map((runtime, i): WorkspacePlugin => ({ id: `p${i}`, kind: "feature", sandbox: () => (runtime ? { runtime } : {}) })),
+      plugins.map((runtime, i): SandboxPlugin => ({ id: `p${i}`, kind: "feature", sandbox: () => (runtime ? { runtime } : {}) })),
       { settings: setting ? { runtime: setting } : {} },
     )
     await run(engine.up("api"))
-    expect(provider.sandboxes[0]!.request.spec.runtime).toBe(want)
+    expect(provider.instances[0]!.request.spec.runtime).toBe(want)
   })
 
-  test("uploads the guest bundle, then raises the flag the sandbox's main command waits for", async () => {
-    const net: WorkspacePlugin = {
+  test("uploads the guest bundle, then raises the flag the instance's main command waits for", async () => {
+    const net: SandboxPlugin = {
       id: "net",
       kind: "network",
       guest: () => ({
@@ -312,68 +312,68 @@ describe("up", () => {
     }
     const { engine, provider } = await setup([net])
     await run(engine.up("api"))
-    const sandbox = provider.sandboxes[0]!
+    const instance = provider.instances[0]!
 
     // One upload, before anything asks how the boot is going.
-    expect(story(provider)).toEqual(["create ws-api", "upload to sb-1", "boot state of sb-1?"])
+    expect(story(provider)).toEqual(["create sbx-api", "upload to sb-1", "boot state of sb-1?"])
     for (const path of ["/run/sbx/boot.sh", "/run/sbx/stop.sh", "/run/sbx/env", "/run/sbx/agents.json", "/run/sbx/net.json", "/run/sbx/boot.d/20-net.sh", "/run/sbx/stop.d/50-net.sh"]) {
-      expect([...sandbox.files.keys()]).toContain(path)
+      expect([...instance.files.keys()]).toContain(path)
     }
-    expect(sandbox.files.get("/run/sbx/boot.d/20-net.sh")).toEqual({ content: "echo joining\n", mode: "700" })
-    expect(sandbox.files.get("/run/sbx/net.json")).toEqual({ content: '{"mtu":1280}', mode: "644" })
+    expect(instance.files.get("/run/sbx/boot.d/20-net.sh")).toEqual({ content: "echo joining\n", mode: "700" })
+    expect(instance.files.get("/run/sbx/net.json")).toEqual({ content: '{"mtu":1280}', mode: "644" })
 
     // The environment file has core's settings, the plugin's, and its one-shot value.
-    expect(sandbox.files.get("/run/sbx/env")!.mode).toBe("600")
+    expect(instance.files.get("/run/sbx/env")!.mode).toBe("600")
     for (const line of ["SBX_NAME='api'", "SBX_REPO=''", "SBX_WORKDIR='/work/work'", "SBX_WELCOME='1'", "SBX_WELCOME_PROMPT='hello world'", "SBX_NETWORK='test-net'", "EDITOR='vi'", "JOIN_KEY='one-shot-secret'"]) {
       expect(envFile(provider)).toContain(line)
     }
-    // ...which is the only place that value goes: not the sandbox's own environment or anything else it is created with.
-    expect(JSON.stringify(sandbox.request)).not.toContain("one-shot-secret")
-    expect(sandbox.request.spec.env).not.toHaveProperty("JOIN_KEY")
-    expect(sandbox.request.spec.env).not.toHaveProperty("EDITOR")
+    // ...which is the only place that value goes: not the instance's own environment or anything else it is created with.
+    expect(JSON.stringify(instance.request)).not.toContain("one-shot-secret")
+    expect(instance.request.spec.env).not.toHaveProperty("JOIN_KEY")
+    expect(instance.request.spec.env).not.toHaveProperty("EDITOR")
 
     // The main command waits for exactly the flag this upload raised.
-    const flag = /\/run\/sbx\/go-[0-9a-f]+/.exec(sandbox.request.command.join(" "))?.[0]
+    const flag = /\/run\/sbx\/go-[0-9a-f]+/.exec(instance.request.command.join(" "))?.[0]
     expect(flag).toBeDefined()
-    expect(sandbox.request.command.join(" ")).toContain("exec bash /run/sbx/boot.sh")
-    expect(sandbox.files.has(flag!)).toBe(true)
-    expect(sandbox.execs[0]!.stdin!.trimEnd().split("\n").at(-1)).toBe(`touch '${flag}'`)
+    expect(instance.request.command.join(" ")).toContain("exec bash /run/sbx/boot.sh")
+    expect(instance.files.has(flag!)).toBe(true)
+    expect(instance.execs[0]!.stdin!.trimEnd().split("\n").at(-1)).toBe(`touch '${flag}'`)
   })
 
   test("tells the plugins: afterBoot, then ready (introducing it on the first boot), then info", async () => {
     const provider = fakeProvider()
     const seen: Record<string, unknown> = {}
-    const client: WorkspacePlugin = {
+    const client: SandboxPlugin = {
       id: "client",
       kind: "client",
-      afterBoot: async (ctx, sandbox) => {
+      afterBoot: async (ctx, instance) => {
         provider.timeline.push("afterBoot")
-        seen.afterBoot = { workspace: ctx.workspace, planning: ctx.planning, sandbox: sandbox.id, answer: (await sandbox.exec("echo hi")).code }
+        seen.afterBoot = { sandbox: ctx.sandbox, planning: ctx.planning, instance: instance.id, answer: (await instance.exec("echo hi")).code }
       },
-      ready: (ctx, sandbox, options) => {
+      ready: (ctx, instance, options) => {
         provider.timeline.push("ready")
-        seen.ready = { firstBoot: ctx.workspace.firstBoot, sandbox: sandbox.id, options }
+        seen.ready = { firstBoot: ctx.sandbox.firstBoot, instance: instance.id, options }
       },
-      info: (_ctx, sandbox) => {
+      info: (_ctx, instance) => {
         provider.timeline.push("info")
-        return [`https://${sandbox.id}.example`, "thread: none yet"]
+        return [`https://${instance.id}.example`, "thread: none yet"]
       },
     }
     const { engine } = await setup([client], { provider })
     await run(engine.up("api"))
 
-    expect(story(provider)).toEqual(["create ws-api", "upload to sb-1", "boot state of sb-1?", "afterBoot", "exec sb-1: echo hi", "ready", "info"])
-    const workspace: WorkspaceInfo = { name: "api", repo: null, branch: null, workdir: "/work/work", repos: [], firstBoot: true, kind: "dev", owner: me() }
-    expect(seen.afterBoot).toEqual({ workspace, planning: false, sandbox: "sb-1", answer: 0 })
-    expect(seen.ready).toEqual({ firstBoot: true, sandbox: "sb-1", options: { pair: true, open: true } })
-    // Where the workspace is comes from the network plugin; here there is none, so its sandbox is named.
+    expect(story(provider)).toEqual(["create sbx-api", "upload to sb-1", "boot state of sb-1?", "afterBoot", "exec sb-1: echo hi", "ready", "info"])
+    const sandbox: SandboxInfo = { name: "api", repo: null, branch: null, workdir: "/work/work", repos: [], firstBoot: true, kind: "dev", owner: me() }
+    expect(seen.afterBoot).toEqual({ sandbox, planning: false, instance: "sb-1", answer: 0 })
+    expect(seen.ready).toEqual({ firstBoot: true, instance: "sb-1", options: { pair: true, open: true } })
+    // Where the sandbox is comes from the network plugin; here there is none, so its instance is named.
     expect(printed).toEqual(["\napi: sb-1  (empty → /work/work)", "  https://sb-1.example", "  thread: none yet"])
   })
 
-  test("a second up on an awake workspace creates nothing", async () => {
+  test("a second up on an awake sandbox creates nothing", async () => {
     const provider = fakeProvider()
     const introductions: unknown[] = []
-    const client: WorkspacePlugin = { id: "client", kind: "client", ready: (_ctx, sandbox, options) => void introductions.push({ sandbox: sandbox.id, ...options }) }
+    const client: SandboxPlugin = { id: "client", kind: "client", ready: (_ctx, instance, options) => void introductions.push({ instance: instance.id, ...options }) }
     const { engine, store } = await setup([client], { provider })
     await run(engine.up("api"))
     const first = store.get("api")!
@@ -381,22 +381,22 @@ describe("up", () => {
 
     await run(engine.up("api"))
     expect(provider.requests).toHaveLength(1)
-    expect(provider.sandboxes).toHaveLength(1)
-    expect(provider.timeline).toHaveLength(events) // not a single call to the provider's sandbox
+    expect(provider.instances).toHaveLength(1)
+    expect(provider.timeline).toHaveLength(events) // not a single call to the provider
     expect(store.get("api")).toEqual(first)
     expect(said).toContain("api is already awake")
     // It is not introduced again...
-    expect(introductions).toEqual([{ sandbox: "sb-1", pair: true, open: true }])
+    expect(introductions).toEqual([{ instance: "sb-1", pair: true, open: true }])
     // ...unless asked.
     await run(engine.up("api", { pair: true, open: false }))
-    expect(introductions).toEqual([{ sandbox: "sb-1", pair: true, open: true }, { sandbox: "sb-1", pair: true, open: false }])
+    expect(introductions).toEqual([{ instance: "sb-1", pair: true, open: true }, { instance: "sb-1", pair: true, open: false }])
     expect(provider.requests).toHaveLength(1)
     expect(printed.filter((line) => line.startsWith("\napi: "))).toHaveLength(3)
   })
 
   test("the repo: given, or the profile's, or none", async () => {
-    const seen: WorkspaceInfo[] = []
-    const watcher: WorkspacePlugin = { id: "watcher", kind: "feature", sandbox: (ctx) => (seen.push(ctx.workspace), {}) }
+    const seen: SandboxInfo[] = []
+    const watcher: SandboxPlugin = { id: "watcher", kind: "feature", sandbox: (ctx) => (seen.push(ctx.sandbox), {}) }
     const { engine, provider, store } = await setup([watcher], { settings: { repo: "acme/main", repos: ["acme/web", "https://git.example/tools.git", "acme/api"] } })
 
     await run(engine.up("one", { repo: "acme/api", branch: "feature/x" }))
@@ -417,7 +417,7 @@ describe("up", () => {
     expect(none.store.get("empty")).toMatchObject({ repo: null, workdir: "/work/work" })
   })
 
-  test("an existing workspace keeps its repo; asking for another one is refused", async () => {
+  test("an existing sandbox keeps its repo; asking for another one is refused", async () => {
     const { engine, provider } = await setup()
     await run(engine.up("api", { repo: "acme/api" }))
     expect(await refused(engine.up("api", { repo: "acme/other" }))).toBe("api already exists for https://github.com/acme/api; pick another name or `sbx rm api`")
@@ -426,19 +426,19 @@ describe("up", () => {
     expect(provider.requests).toHaveLength(1)
   })
 
-  test("workspace names are lowercase letters, digits and dashes", async () => {
+  test("sandbox names are lowercase letters, digits and dashes", async () => {
     const { engine, provider, store } = await setup()
     for (const name of ["Api", "a_b", "-lead", "a.b", "a b", "", "a".repeat(32)]) {
-      expect(await refused(engine.up(name))).toBe("workspace names are lowercase letters, digits and dashes (max 31)")
+      expect(await refused(engine.up(name))).toBe("sandbox names are lowercase letters, digits and dashes (max 31)")
     }
     expect(store.all()).toEqual([])
     expect(provider.requests).toEqual([])
     await run(engine.up("a".repeat(31)))
     await run(engine.up("0-ok"))
-    expect(store.all().map((ws) => ws.name)).toEqual(["0-ok", "a".repeat(31)])
+    expect(store.all().map((sandbox) => sandbox.name)).toEqual(["0-ok", "a".repeat(31)])
   })
 
-  test("a workspace of another profile is not this profile's to wake", async () => {
+  test("a sandbox of another profile is not this profile's to wake", async () => {
     const store = new state.Store(":memory:")
     const work = await setup([], { store, profile: "work" })
     const personal = await setup([], { store, profile: "personal" })
@@ -454,7 +454,7 @@ describe("up", () => {
 
   test("a plugin that cannot do its part stops it before anything is created", async () => {
     const calls: string[] = []
-    const net: WorkspacePlugin = {
+    const net: SandboxPlugin = {
       id: "net",
       kind: "network",
       preflight: () => {
@@ -473,9 +473,9 @@ describe("up", () => {
     expect(provider.requests).toEqual([])
   })
 
-  test("a failure after the workspace was created leaves it to be tried again", async () => {
+  test("a failure after the sandbox was created leaves it to be tried again", async () => {
     let broken = true
-    const flaky: WorkspacePlugin = {
+    const flaky: SandboxPlugin = {
       id: "flaky",
       kind: "credential",
       sandbox: () => {
@@ -485,14 +485,14 @@ describe("up", () => {
     }
     const { engine, provider, store } = await setup([flaky])
     expect(await refused(engine.up("api"))).toBe("flaky: secret store unreachable")
-    expect(store.get("api")).toMatchObject({ status: "new", sandboxId: null })
+    expect(store.get("api")).toMatchObject({ status: "new", instanceId: null })
     expect(provider.requests).toEqual([])
 
     broken = false
     await run(engine.up("api"))
-    expect(store.get("api")).toMatchObject({ status: "awake", sandboxId: "sb-1" })
+    expect(store.get("api")).toMatchObject({ status: "awake", instanceId: "sb-1" })
     // Still its first boot.
-    expect("spec" in provider.sandboxes[0]!.request.image).toBe(true)
+    expect("spec" in provider.instances[0]!.request.image).toBe(true)
   })
 
   test("two plugins putting a file in the same place is said so", async () => {
@@ -512,33 +512,33 @@ describe("up", () => {
     expect(story(provider).filter((line) => line === "boot state of sb-1?")).toHaveLength(5)
   })
 
-  test("a boot that fails is reported with its log; the sandbox stays for a look, and afterBoot still runs", async () => {
+  test("a boot that fails is reported with its log; the instance stays for a look, and afterBoot still runs", async () => {
     const provider = fakeProvider()
     provider.exec = (command) => {
       if (command.includes("cat /run/sbx/state")) return { stdout: "failed: tailscale up\n" }
       if (command.startsWith("tail -40 /var/log/sbx-boot.log")) return { stdout: "[sbx] joining the tailnet\ntimeout\n" }
     }
     const hooks: string[] = []
-    const client: WorkspacePlugin = { id: "client", kind: "client", afterBoot: () => void hooks.push("afterBoot"), ready: () => void hooks.push("ready"), info: () => (hooks.push("info"), []) }
+    const client: SandboxPlugin = { id: "client", kind: "client", afterBoot: () => void hooks.push("afterBoot"), ready: () => void hooks.push("ready"), info: () => (hooks.push("info"), []) }
     const { engine, store } = await setup([client], { provider })
 
     expect(await refused(engine.up("api"))).toBe("boot failed: tailscale up\n[sbx] joining the tailnet\ntimeout\n")
     expect(hooks).toEqual(["afterBoot"])
-    expect(provider.sandboxes[0]!.running).toBe(true)
-    expect(store.get("api")).toMatchObject({ status: "awake", sandboxId: "sb-1" })
-    expect(said).toContain("boot failed; sandbox sb-1 left running for inspection (`sbx logs api`, `sbx rm api`)")
+    expect(provider.instances[0]!.running).toBe(true)
+    expect(store.get("api")).toMatchObject({ status: "awake", instanceId: "sb-1" })
+    expect(said).toContain("boot failed; instance sb-1 left running for inspection (`sbx logs api`, `sbx rm api`)")
     expect(said.some((line) => line.includes("ready in"))).toBe(false)
   })
 
-  test("a sandbox that exits during the boot is noticed", async () => {
+  test("an instance that exits during the boot is noticed", async () => {
     const provider = fakeProvider()
     provider.exec = (command, call) => {
       if (!command.includes("cat /run/sbx/state")) return
-      provider.kill(call.sandbox) // it dies right after answering "nothing yet"
+      provider.kill(call.instance) // it dies right after answering "nothing yet"
       return { stdout: "" }
     }
     const { engine } = await setup([], { provider })
-    expect(await refused(engine.up("api"))).toBe("the sandbox exited during boot")
+    expect(await refused(engine.up("api"))).toBe("the instance exited during boot")
   })
 
   test("an upload that fails stops the boot", async () => {
@@ -546,7 +546,7 @@ describe("up", () => {
     provider.exec = (command) => (command === "bash -s" ? { code: 1, stderr: "base64: write error: No space left on device\n" } : undefined)
     const { engine } = await setup([], { provider })
     expect(await refused(engine.up("api"))).toBe("uploading the boot files failed: base64: write error: No space left on device\n")
-    expect(story(provider)).toEqual(["create ws-api", "upload to sb-1"])
+    expect(story(provider)).toEqual(["create sbx-api", "upload to sb-1"])
   })
 
   test("a name the provider still holds is tried again until it is free", async () => {
@@ -556,12 +556,12 @@ describe("up", () => {
     await run(engine.up("api"))
 
     expect(provider.requests).toHaveLength(3)
-    expect(provider.requests.map((request) => request.name)).toEqual(["ws-api", "ws-api", "ws-api"])
-    expect(provider.sandboxes).toHaveLength(1)
-    expect(story(provider).slice(0, 3)).toEqual(["create ws-api: name in use", "create ws-api: name in use", "create ws-api"])
-    expect(store.get("api")).toMatchObject({ status: "awake", sandboxId: "sb-1" })
+    expect(provider.requests.map((request) => request.name)).toEqual(["sbx-api", "sbx-api", "sbx-api"])
+    expect(provider.instances).toHaveLength(1)
+    expect(story(provider).slice(0, 3)).toEqual(["create sbx-api: name in use", "create sbx-api: name in use", "create sbx-api"])
+    expect(store.get("api")).toMatchObject({ status: "awake", instanceId: "sb-1" })
     // Said once, not on every attempt.
-    expect(said.filter((line) => line === "the previous sandbox is still shutting down; waiting for it")).toHaveLength(1)
+    expect(said.filter((line) => line === "its previous instance is still shutting down; waiting for it")).toHaveLength(1)
   })
 
   test("...but not for ever: after two minutes it gives up", async () => {
@@ -572,13 +572,13 @@ describe("up", () => {
     const now = Date.now.bind(Date)
     const clock = spyOn(Date, "now").mockImplementation(() => now() + provider.requests.length * 61_000)
     try {
-      expect(await refused(engine.up("api"))).toBe("the previous sandbox of ws-api is still shutting down; try again shortly")
+      expect(await refused(engine.up("api"))).toBe("api: its previous instance is still shutting down; try again shortly")
     } finally {
       clock.mockRestore()
     }
     expect(provider.requests).toHaveLength(2)
-    expect(provider.sandboxes).toEqual([])
-    expect(store.get("api")).toMatchObject({ status: "new", sandboxId: null })
+    expect(provider.instances).toEqual([])
+    expect(store.get("api")).toMatchObject({ status: "new", instanceId: null })
   })
 })
 
@@ -588,7 +588,7 @@ describe("hooks", () => {
   test("a hook may return a plain value, a Promise or an Effect", async () => {
     const provider = fakeProvider()
     const called: string[] = []
-    const plain: WorkspacePlugin = {
+    const plain: SandboxPlugin = {
       id: "plain",
       kind: "feature",
       sandbox: () => ({ env: { FROM_PLAIN: "1" } }),
@@ -603,7 +603,7 @@ describe("hooks", () => {
       doctor: () => [{ level: "ok", label: "plain is fine" }],
       finish: () => void called.push("plain.finish"),
     }
-    const promised: WorkspacePlugin = {
+    const promised: SandboxPlugin = {
       id: "promised",
       kind: "feature",
       sandbox: async () => ({ env: { FROM_PROMISE: "1" } }),
@@ -618,7 +618,7 @@ describe("hooks", () => {
       doctor: async () => [{ level: "ok", label: "promised is fine" }],
       finish: async () => void called.push("promised.finish"),
     }
-    const effectful: WorkspacePlugin = {
+    const effectful: SandboxPlugin = {
       id: "effectful",
       kind: "feature",
       sandbox: () => Effect.succeed({ env: { FROM_EFFECT: "1" } }),
@@ -640,7 +640,7 @@ describe("hooks", () => {
     const { engine, store } = await setup([plain, promised, effectful], { provider })
 
     await run(engine.up("api"))
-    expect(provider.sandboxes[0]!.request.spec.env).toMatchObject({ FROM_PLAIN: "1", FROM_PROMISE: "1", FROM_EFFECT: "1" })
+    expect(provider.instances[0]!.request.spec.env).toMatchObject({ FROM_PLAIN: "1", FROM_PROMISE: "1", FROM_EFFECT: "1" })
     for (const line of ["GUEST_PLAIN='1'", "GUEST_PROMISE='1'", "GUEST_EFFECT='1'"]) expect(envFile(provider)).toContain(line)
     expect(printed).toEqual(["\napi: sb-1  (empty → /work/work)", "  plain line", "  promised line", "  effectful line"])
 
@@ -677,32 +677,32 @@ describe("hooks", () => {
 
   test("hooks that only react (afterBoot, ready, info) cannot fail the command: a warning, and on it goes", async () => {
     const reached: string[] = []
-    const broken: WorkspacePlugin = {
+    const broken: SandboxPlugin = {
       id: "broken",
       kind: "client",
       afterBoot: () => { throw new Error("could not record") },
       ready: () => Promise.reject(new Error("the app is not installed")),
       info: () => Effect.fail(new Error("no address")),
     }
-    const after: WorkspacePlugin = { id: "after", kind: "network", afterBoot: () => void reached.push("afterBoot"), ready: () => void reached.push("ready"), info: () => ["https://api.example", "still here"] }
+    const after: SandboxPlugin = { id: "after", kind: "network", afterBoot: () => void reached.push("afterBoot"), ready: () => void reached.push("ready"), info: () => ["https://api.example", "still here"] }
     const { engine, store } = await setup([broken, after])
     await run(engine.up("api"))
     expect(store.get("api")!.status).toBe("awake")
     expect(reached).toEqual(["afterBoot", "ready"])
     expect(said).toContain("warning: recording the boot: broken: could not record")
-    expect(said).toContain("warning: introducing the workspace: broken: the app is not installed")
+    expect(said).toContain("warning: introducing the sandbox: broken: the app is not installed")
     // A plugin without an address just has no line.
     expect(printed).toEqual(["\napi: https://api.example  (empty → /work/work)", "  still here"])
   })
 
-  test("a plugin's state is its own, per workspace, and lasts from one command to the next", async () => {
+  test("a plugin's state is its own, per sandbox, and lasts from one command to the next", async () => {
     const seen: Array<Record<string, unknown>> = []
-    const counter = (id: string): WorkspacePlugin => ({
+    const counter = (id: string): SandboxPlugin => ({
       id,
       kind: "feature",
       guest: (ctx) => {
-        seen.push({ id, workspace: ctx.workspace.name, planning: ctx.planning, ...ctx.state.get() })
-        // Written while only planning a new workspace: must go nowhere.
+        seen.push({ id, sandbox: ctx.sandbox.name, planning: ctx.planning, ...ctx.state.get() })
+        // Written while only planning a new sandbox: must go nowhere.
         if (ctx.planning) ctx.state.set({ planned: true })
         return {}
       },
@@ -717,11 +717,11 @@ describe("hooks", () => {
     expect(store.get("api")!.plugins).toEqual({ one: { boots: 2, oneWas: "here" }, two: { boots: 2, twoWas: "here" } })
     expect(store.get("web")!.plugins).toEqual({ one: { boots: 1, oneWas: "here" }, two: { boots: 1, twoWas: "here" } })
     // On api's second boot each plugin found what it had left, and nothing of the other's.
-    expect(seen.filter((s) => s.workspace === "api" && !s.planning)).toEqual([
-      { id: "one", workspace: "api", planning: false },
-      { id: "two", workspace: "api", planning: false },
-      { id: "one", workspace: "api", planning: false, boots: 1, oneWas: "here" },
-      { id: "two", workspace: "api", planning: false, boots: 1, twoWas: "here" },
+    expect(seen.filter((s) => s.sandbox === "api" && !s.planning)).toEqual([
+      { id: "one", sandbox: "api", planning: false },
+      { id: "two", sandbox: "api", planning: false },
+      { id: "one", sandbox: "api", planning: false, boots: 1, oneWas: "here" },
+      { id: "two", sandbox: "api", planning: false, boots: 1, twoWas: "here" },
     ])
   })
 })
@@ -731,15 +731,15 @@ describe("hooks", () => {
 describe("sleep", () => {
   test("runs the beforeSleep hooks, the stop steps, snapshots and terminates, in that order", async () => {
     const provider = fakeProvider()
-    const tidy: WorkspacePlugin = {
+    const tidy: SandboxPlugin = {
       id: "tidy",
       kind: "client",
-      beforeSleep: async (ctx, sandbox) => {
-        provider.timeline.push(`tidy.beforeSleep ${ctx.workspace.name} firstBoot=${ctx.workspace.firstBoot}`)
-        await sandbox.exec("save-open-files")
+      beforeSleep: async (ctx, instance) => {
+        provider.timeline.push(`tidy.beforeSleep ${ctx.sandbox.name} firstBoot=${ctx.sandbox.firstBoot}`)
+        await instance.exec("save-open-files")
       },
     }
-    const last: WorkspacePlugin = { id: "last", kind: "client", beforeSleep: () => void provider.timeline.push("last.beforeSleep") }
+    const last: SandboxPlugin = { id: "last", kind: "client", beforeSleep: () => void provider.timeline.push("last.beforeSleep") }
     const { engine, store } = await setup([tidy, last], { provider })
     await run(engine.up("api"))
     const from = provider.timeline.length
@@ -755,9 +755,9 @@ describe("sleep", () => {
       "terminate sb-1",
     ])
     expect(provider.running()).toEqual([])
-    const ws = store.get("api")!
-    expect(ws).toMatchObject({ status: "asleep", sandboxId: null, snapshotId: "im-1", snapshotHistory: [] })
-    expect(ws.sleptAt!).toBeGreaterThanOrEqual(before - 0.01)
+    const sandbox = store.get("api")!
+    expect(sandbox).toMatchObject({ status: "asleep", instanceId: null, snapshotId: "im-1", snapshotHistory: [] })
+    expect(sandbox.sleptAt!).toBeGreaterThanOrEqual(before - 0.01)
     expect(said).toContain("sleeping api")
     expect(said.some((line) => /^api asleep \(snapshot im-1, \d+s\)$/.test(line))).toBe(true)
     // The stop steps may take their time.
@@ -775,11 +775,11 @@ describe("sleep", () => {
     for (let round = 1; round <= 4; round++) {
       await run(engine.up("api"))
       await run(engine.sleep("api"))
-      const ws = store.get("api")!
-      expect(ws.snapshotId).toBe(`im-${round}`)
-      expect(ws.snapshotHistory).toEqual(history[round - 1]!)
+      const sandbox = store.get("api")!
+      expect(sandbox.snapshotId).toBe(`im-${round}`)
+      expect(sandbox.snapshotHistory).toEqual(history[round - 1]!)
       // What the store remembers is exactly what the provider still has.
-      expect([...provider.snapshots].sort()).toEqual([ws.snapshotId!, ...ws.snapshotHistory].sort())
+      expect([...provider.snapshots].sort()).toEqual([sandbox.snapshotId!, ...sandbox.snapshotHistory].sort())
     }
     expect(provider.deletedSnapshots).toEqual(deleted)
   })
@@ -809,20 +809,20 @@ describe("sleep", () => {
     expect(provider.running()).toEqual([])
   })
 
-  test("a workspace whose sandbox is gone is only marked: asleep with a snapshot, crashed without", async () => {
+  test("a sandbox whose instance is gone is only marked: asleep with a snapshot, crashed without", async () => {
     const { engine, provider, store } = await setup()
     await run(engine.up("fresh"))
-    provider.kill(store.get("fresh")!.sandboxId!)
+    provider.kill(store.get("fresh")!.instanceId!)
     await run(engine.sleep("fresh"))
-    expect(store.get("fresh")).toMatchObject({ status: "crashed", sandboxId: null, snapshotId: null })
-    expect(said).toContain("fresh: its sandbox stopped without leaving a snapshot; there is none to wake from")
+    expect(store.get("fresh")).toMatchObject({ status: "crashed", instanceId: null, snapshotId: null })
+    expect(said).toContain("fresh: its instance stopped without leaving a snapshot; there is none to wake from")
 
     await run(engine.up("seasoned"))
     await run(engine.sleep("seasoned"))
     await run(engine.up("seasoned"))
-    provider.kill(store.get("seasoned")!.sandboxId!)
+    provider.kill(store.get("seasoned")!.instanceId!)
     await run(engine.sleep("seasoned"))
-    expect(store.get("seasoned")).toMatchObject({ status: "asleep", sandboxId: null, snapshotId: "im-1" })
+    expect(store.get("seasoned")).toMatchObject({ status: "asleep", instanceId: null, snapshotId: "im-1" })
     expect(provider.snapshots.size).toBe(1) // nothing new could be taken
 
     // Asleep already: nothing to do, nothing changed.
@@ -831,28 +831,28 @@ describe("sleep", () => {
     expect(store.get("seasoned")).toEqual(asleep)
   })
 
-  test("a workspace nobody knows is refused", async () => {
+  test("a sandbox nobody knows is refused", async () => {
     const { engine } = await setup()
-    expect(await refused(engine.sleep("ghost"))).toBe("no workspace named ghost")
+    expect(await refused(engine.sleep("ghost"))).toBe("no sandbox named ghost")
   })
 
-  test("a snapshot that fails leaves the workspace awake and running", async () => {
+  test("a snapshot that fails leaves the sandbox awake and running", async () => {
     const { engine, provider, store } = await setup()
     await run(engine.up("api"))
     provider.failing.snapshot = "quota exceeded"
     expect(await refused(engine.sleep("api"))).toBe("fake snapshot: quota exceeded")
-    expect(store.get("api")).toMatchObject({ status: "awake", sandboxId: "sb-1", snapshotId: null })
+    expect(store.get("api")).toMatchObject({ status: "awake", instanceId: "sb-1", snapshotId: null })
     expect(provider.running()).toHaveLength(1)
   })
 
   // BUG (src/core/engine.ts:332-340): the new snapshot is written to the store only after
   // `terminate` and the pruning of old snapshots. If terminate fails (a network error, say), the
   // command fails with the store still pointing at the previous snapshot: the one just taken is
-  // forgotten (and never deleted), and since the sandbox may well be gone, the next `up`
+  // forgotten (and never deleted), and since the instance may well be gone, the next `up`
   // restores the older snapshot, or builds from the image if this was the first sleep, losing
   // the work. Suggested fix: `store.update(name, { snapshotId: snapshot, snapshotHistory: ... })`
-  // straight after `sandbox.snapshot`, then terminate, then mark it asleep.
-  test("a snapshot that was taken is remembered even if stopping the sandbox then fails", async () => {
+  // straight after `instance.snapshot`, then terminate, then mark it asleep.
+  test("a snapshot that was taken is remembered even if stopping the instance then fails", async () => {
     const { engine, provider, store } = await setup()
     await run(engine.up("api"))
     provider.failing.terminate = "connection reset"
@@ -866,16 +866,16 @@ describe("waking", () => {
   test("restores the newest snapshot instead of building the image", async () => {
     const provider = fakeProvider()
     const seen: Array<{ hook: string; firstBoot: boolean; pair?: boolean }> = []
-    const client: WorkspacePlugin = {
+    const client: SandboxPlugin = {
       id: "client",
       kind: "client",
       image: () => {
         throw new Error("the image is not needed for a wake")
       },
-      sandbox: (ctx) => (seen.push({ hook: "sandbox", firstBoot: ctx.workspace.firstBoot }), { env: { WAKES: "yes" } }),
-      guest: (ctx) => (ctx.planning || seen.push({ hook: "guest", firstBoot: ctx.workspace.firstBoot }), {}),
-      afterBoot: (ctx) => void seen.push({ hook: "afterBoot", firstBoot: ctx.workspace.firstBoot }),
-      ready: (ctx, _sandbox, options) => void seen.push({ hook: "ready", firstBoot: ctx.workspace.firstBoot, pair: options.pair }),
+      sandbox: (ctx) => (seen.push({ hook: "sandbox", firstBoot: ctx.sandbox.firstBoot }), { env: { WAKES: "yes" } }),
+      guest: (ctx) => (ctx.planning || seen.push({ hook: "guest", firstBoot: ctx.sandbox.firstBoot }), {}),
+      afterBoot: (ctx) => void seen.push({ hook: "afterBoot", firstBoot: ctx.sandbox.firstBoot }),
+      ready: (ctx, _instance, options) => void seen.push({ hook: "ready", firstBoot: ctx.sandbox.firstBoot, pair: options.pair }),
     }
     const { engine, store } = await setup([client], { provider, settings: { keepSnapshots: 3 } })
     // Asleep twice already, so there is a history to pick the newest from.
@@ -884,21 +884,21 @@ describe("waking", () => {
     store.update("api", { status: "asleep", snapshotId: "im-new", snapshotHistory: ["im-old"] })
 
     await run(engine.up("api"))
-    const sandbox = provider.sandboxes[0]!
-    expect(sandbox.request.image).toEqual({ snapshot: "im-new" })
-    expect(sandbox.request.name).toBe("ws-api")
-    expect(sandbox.request.spec.env).toMatchObject({ WAKES: "yes" })
+    const instance = provider.instances[0]!
+    expect(instance.request.image).toEqual({ snapshot: "im-new" })
+    expect(instance.request.name).toBe("sbx-api")
+    expect(instance.request.spec.env).toMatchObject({ WAKES: "yes" })
     expect(said).toContain("waking api")
     expect(said).not.toContain("creating api")
     // A fresh bundle goes up on every wake; plugins are told it is not the first boot, and it is not introduced again.
-    expect(sandbox.files.has("/run/sbx/boot.sh")).toBe(true)
+    expect(instance.files.has("/run/sbx/boot.sh")).toBe(true)
     expect(seen).toEqual([
       { hook: "sandbox", firstBoot: false },
       { hook: "guest", firstBoot: false },
       { hook: "afterBoot", firstBoot: false },
       { hook: "ready", firstBoot: false, pair: false },
     ])
-    expect(store.get("api")).toMatchObject({ status: "awake", sandboxId: sandbox.id, snapshotId: "im-new", snapshotHistory: ["im-old"] })
+    expect(store.get("api")).toMatchObject({ status: "awake", instanceId: instance.id, snapshotId: "im-new", snapshotHistory: ["im-old"] })
   })
 
   test("a sleep and a wake: each boot waits for a flag of its own", async () => {
@@ -907,15 +907,15 @@ describe("waking", () => {
     await run(engine.sleep("api"))
     await run(engine.up("api", { pair: true }))
 
-    expect(provider.sandboxes.map((s) => [s.id, s.running, "snapshot" in s.request.image ? s.request.image.snapshot : "image"])).toEqual([
+    expect(provider.instances.map((s) => [s.id, s.running, "snapshot" in s.request.image ? s.request.image.snapshot : "image"])).toEqual([
       ["sb-1", false, "image"],
       ["sb-2", true, "im-1"],
     ])
-    expect(store.get("api")).toMatchObject({ status: "awake", sandboxId: "sb-2", snapshotId: "im-1" })
-    const flags = provider.sandboxes.map((s) => /\/run\/sbx\/go-[0-9a-f]+/.exec(s.request.command.join(" "))![0])
+    expect(store.get("api")).toMatchObject({ status: "awake", instanceId: "sb-2", snapshotId: "im-1" })
+    const flags = provider.instances.map((s) => /\/run\/sbx\/go-[0-9a-f]+/.exec(s.request.command.join(" "))![0])
     expect(flags[0]).not.toBe(flags[1])
-    expect(provider.sandboxes[1]!.files.has(flags[1]!)).toBe(true)
-    expect(provider.sandboxes[1]!.files.has(flags[0]!)).toBe(false)
+    expect(provider.instances[1]!.files.has(flags[1]!)).toBe(true)
+    expect(provider.instances[1]!.files.has(flags[0]!)).toBe(false)
   })
 
   test("a wake right after a sleep waits for the provider to release the name", async () => {
@@ -925,10 +925,10 @@ describe("waking", () => {
     provider.nameInUse = 1
     await run(engine.up("api"))
     expect(provider.requests.map((r) => ("snapshot" in r.image ? r.image.snapshot : "image"))).toEqual(["image", "im-1", "im-1"])
-    expect(store.get("api")).toMatchObject({ status: "awake", sandboxId: "sb-2" })
+    expect(store.get("api")).toMatchObject({ status: "awake", instanceId: "sb-2" })
   })
 
-  test("a workspace whose sandbox stopped without a sleep is restored from its last snapshot", async () => {
+  test("a sandbox whose instance stopped without a sleep is restored from its last snapshot", async () => {
     const { engine, provider, store } = await setup()
     await run(engine.up("api"))
     await run(engine.sleep("api"))
@@ -937,20 +937,20 @@ describe("waking", () => {
     expect(store.get("api")!.status).toBe("awake")
 
     await run(engine.up("api"))
-    expect(said).toContain("api: its sandbox stopped without leaving a snapshot; the last one is what it wakes from")
-    expect(provider.sandboxes[2]!.request.image).toEqual({ snapshot: "im-1" })
-    expect(store.get("api")).toMatchObject({ status: "awake", sandboxId: "sb-3" })
+    expect(said).toContain("api: its instance stopped without leaving a snapshot; the last one is what it wakes from")
+    expect(provider.instances[2]!.request.image).toEqual({ snapshot: "im-1" })
+    expect(store.get("api")).toMatchObject({ status: "awake", instanceId: "sb-3" })
   })
 
   test("with no snapshot at all it starts over from the image, as a first boot", async () => {
     const pairs: boolean[] = []
-    const { engine, provider, store } = await setup([{ id: "client", kind: "client", ready: (_ctx, _sandbox, options) => void pairs.push(options.pair) }])
+    const { engine, provider, store } = await setup([{ id: "client", kind: "client", ready: (_ctx, _instance, options) => void pairs.push(options.pair) }])
     await run(engine.up("api"))
     provider.kill("sb-1")
     await run(engine.up("api"))
-    expect("spec" in provider.sandboxes[1]!.request.image).toBe(true)
+    expect("spec" in provider.instances[1]!.request.image).toBe(true)
     expect(pairs).toEqual([true, true])
-    expect(store.get("api")).toMatchObject({ status: "awake", sandboxId: "sb-2", snapshotId: null })
+    expect(store.get("api")).toMatchObject({ status: "awake", instanceId: "sb-2", snapshotId: null })
   })
 })
 
@@ -961,12 +961,12 @@ describe("rm", () => {
     const provider = fakeProvider()
     const asked: Array<string | null> = []
     const cleanups: string[] = []
-    const careful: WorkspacePlugin = {
+    const careful: SandboxPlugin = {
       id: "careful",
       kind: "client",
-      beforeRemove: async (ctx, sandbox) => {
-        asked.push(sandbox ? sandbox.id : null)
-        return sandbox && (await sandbox.exec("git status --porcelain")).stdout ? `${ctx.workspace.name} has uncommitted changes (--force to remove it anyway)` : null
+      beforeRemove: async (ctx, instance) => {
+        asked.push(instance ? instance.id : null)
+        return instance && (await instance.exec("git status --porcelain")).stdout ? `${ctx.sandbox.name} has uncommitted changes (--force to remove it anyway)` : null
       },
       beforeSleep: () => void cleanups.push("beforeSleep"),
       removed: () => void cleanups.push("removed"),
@@ -988,12 +988,12 @@ describe("rm", () => {
   test("--force goes ahead without asking, and tells the plugins it is gone", async () => {
     const provider = fakeProvider()
     const asked: string[] = []
-    const careful: WorkspacePlugin = {
+    const careful: SandboxPlugin = {
       id: "careful",
       kind: "client",
       beforeRemove: () => (asked.push("beforeRemove"), "never without force"),
       beforeSleep: () => void provider.timeline.push("careful.beforeSleep"),
-      removed: (ctx) => void provider.timeline.push(`careful.removed ${ctx.workspace.name} ${JSON.stringify(ctx.state.get())}`),
+      removed: (ctx) => void provider.timeline.push(`careful.removed ${ctx.sandbox.name} ${JSON.stringify(ctx.state.get())}`),
       afterBoot: (ctx) => void ctx.state.set({ device: "node-1" }),
     }
     const { engine, store } = await setup([careful], { provider, settings: { keepSnapshots: 3 } })
@@ -1019,12 +1019,12 @@ describe("rm", () => {
     expect(store.get("api")).toMatchObject({ status: "awake", snapshotId: null, plugins: { careful: { device: "node-1" } } })
   })
 
-  test("asleep, plugins are asked without a sandbox; no reason means go", async () => {
+  test("asleep, plugins are asked without an instance; no reason means go", async () => {
     const provider = fakeProvider()
     const asked: Array<string | null> = []
     const removed: string[] = []
-    const plugins: WorkspacePlugin[] = [
-      { id: "one", kind: "client", beforeRemove: (_ctx, sandbox) => (asked.push(sandbox ? sandbox.id : null), null), removed: () => void removed.push("one") },
+    const plugins: SandboxPlugin[] = [
+      { id: "one", kind: "client", beforeRemove: (_ctx, instance) => (asked.push(instance ? instance.id : null), null), removed: () => void removed.push("one") },
       { id: "two", kind: "client", beforeRemove: () => "", removed: () => void removed.push("two") },
     ]
     const { engine, store } = await setup(plugins, { provider })
@@ -1071,7 +1071,7 @@ describe("rm", () => {
     expect(provider.deletedSnapshots).toEqual([])
   })
 
-  test("cleanup that fails is a warning; the workspace is removed all the same", async () => {
+  test("cleanup that fails is a warning; the sandbox is removed all the same", async () => {
     const provider = fakeProvider()
     const reached: string[] = []
     const { engine, store } = await setup(
@@ -1091,28 +1091,28 @@ describe("rm", () => {
     expect(store.get("api")).toBeNull()
   })
 
-  test("a workspace nobody knows is refused", async () => {
+  test("a sandbox nobody knows is refused", async () => {
     const { engine } = await setup()
-    expect(await refused(engine.rm("ghost"))).toBe("no workspace named ghost")
-    expect(await refused(engine.rm("ghost", { force: true }))).toBe("no workspace named ghost")
+    expect(await refused(engine.rm("ghost"))).toBe("no sandbox named ghost")
+    expect(await refused(engine.rm("ghost", { force: true }))).toBe("no sandbox named ghost")
   })
 })
 
 // ---------------------------------------------------------------- reap
 
 describe("reap", () => {
-  /** Say when the workspace was last used, as a client plugin (T3, Rex) would. */
-  const opinion = (id: string, answer: (workspace: string) => Activity): WorkspacePlugin => ({ id, kind: "client", activity: (ctx) => answer(ctx.workspace.name) })
-  /** A plugin with the hook that can never tell, so that the sweep goes by when a workspace woke. */
+  /** Say when the sandbox was last used, as a client plugin (T3, Rex) would. */
+  const opinion = (id: string, answer: (sandbox: string) => Activity): SandboxPlugin => ({ id, kind: "client", activity: (ctx) => answer(ctx.sandbox.name) })
+  /** A plugin with the hook that can never tell, so that the sweep goes by when a sandbox woke. */
   const clueless = opinion("clueless", () => null)
   /** Wake `name` and pretend that happened `minutes` ago. */
   const awakeFor = async (world: { engine: Engine; store: Store }, name: string, minutes: number) => {
     await run(world.engine.up(name))
     world.store.update(name, { wokeAt: Date.now() / 1000 - minutes * 60 })
   }
-  const statuses = (store: Store) => Object.fromEntries(store.all().map((ws) => [ws.name, ws.status]))
+  const statuses = (store: Store) => Object.fromEntries(store.all().map((sandbox) => [sandbox.name, sandbox.status]))
 
-  test("sleeps an idle workspace and keeps a recently used or busy one", async () => {
+  test("sleeps an idle sandbox and keeps a recently used or busy one", async () => {
     const answers: Record<string, Date | "busy" | null> = { idle: ago(45.5), recent: ago(5), busy: "busy" }
     const world = await setup([opinion("client", (name) => answers[name]!)])
     for (const name of Object.keys(answers)) await awakeFor(world, name, 120)
@@ -1120,18 +1120,18 @@ describe("reap", () => {
     await run(world.engine.reap)
     expect(statuses(world.store)).toEqual({ idle: "asleep", recent: "awake", busy: "awake" })
     expect(said).toContain("sleeping idle (idle 45m)")
-    // Slept properly: a snapshot to wake from, and the sandbox gone.
-    expect(world.store.get("idle")).toMatchObject({ snapshotId: "im-1", sandboxId: null })
-    expect(world.provider.running().map((s) => s.request.name).sort()).toEqual(["ws-busy", "ws-recent"])
+    // Slept properly: a snapshot to wake from, and the instance gone.
+    expect(world.store.get("idle")).toMatchObject({ snapshotId: "im-1", instanceId: null })
+    expect(world.provider.running().map((s) => s.request.name).sort()).toEqual(["sbx-busy", "sbx-recent"])
     // Again, right away: nothing more to do.
     await run(world.engine.reap)
     expect(statuses(world.store)).toEqual({ idle: "asleep", recent: "awake", busy: "awake" })
     expect(world.provider.snapshots.size).toBe(1)
   })
 
-  // A workspace whose services stopped but whose sandbox still runs can't be asked anything. Kept
+  // A sandbox whose services stopped but whose instance still runs can't be asked anything. Kept
   // for that reason it would be kept, and billed, forever.
-  test("a workspace whose plugins cannot tell goes by when it woke", async () => {
+  test("a sandbox whose plugins cannot tell goes by when it woke", async () => {
     const world = await setup([opinion("client", () => null)])
     await awakeFor(world, "old", 45.5)
     await awakeFor(world, "new", 5)
@@ -1154,7 +1154,7 @@ describe("reap", () => {
 
   test("several plugins: the latest use counts, and one that is busy settles it", async () => {
     const two = (a: Date | "busy" | null, b: Date | "busy" | null) => [opinion("a", () => a), opinion("b", () => b)]
-    const cases: Array<[WorkspacePlugin[], Status]> = [
+    const cases: Array<[SandboxPlugin[], Status]> = [
       [two(ago(120), ago(5)), "awake"],
       [two(ago(5), ago(120)), "awake"],
       [two(ago(120), ago(45)), "asleep"],
@@ -1174,15 +1174,15 @@ describe("reap", () => {
     }
   })
 
-  test("just woken counts as used: a workspace is not put to sleep right after `up`", async () => {
+  test("just woken counts as used: a sandbox is not put to sleep right after `up`", async () => {
     const world = await setup([opinion("client", () => ago(600))])
     await awakeFor(world, "api", 5)
     await run(world.engine.reap)
     expect(world.store.get("api")!.status).toBe("awake")
   })
 
-  // Going by the wake time there would sleep a workspace under whoever is using it.
-  test("in a profile where no plugin says when a workspace is idle, none is slept for it", async () => {
+  // Going by the wake time there would sleep a sandbox under whoever is using it.
+  test("in a profile where no plugin says when a sandbox is idle, none is slept for it", async () => {
     const world = await setup([{ id: "bystander", kind: "feature" }], { settings: { timeoutHours: 24 } })
     await awakeFor(world, "old", 600)
     await run(world.engine.reap)
@@ -1225,16 +1225,16 @@ describe("reap", () => {
     expect(statuses(world.store)).toEqual({ new: "awake", old: "asleep" })
   })
 
-  test("close to the provider's lifetime limit a workspace is put to sleep even if busy", async () => {
+  test("close to the provider's lifetime limit a sandbox is put to sleep even if busy", async () => {
     const world = await setup([opinion("client", () => "busy")], { settings: { timeoutHours: 2 } })
-    await awakeFor(world, "old", 95) // the sandbox would be killed at 120 minutes
+    await awakeFor(world, "old", 95) // the instance would be killed at 120 minutes
     await awakeFor(world, "young", 85)
     await run(world.engine.reap)
     expect(statuses(world.store)).toEqual({ old: "asleep", young: "awake" })
     expect(said).toContain("sleeping old (lifetime limit)")
   })
 
-  test("only this profile's awake workspaces are looked at", async () => {
+  test("only this profile's awake sandboxes are looked at", async () => {
     const store = new state.Store(":memory:")
     const asked: string[] = []
     const watcher = opinion("client", (name) => (asked.push(name), ago(600)))
@@ -1244,31 +1244,31 @@ describe("reap", () => {
     await awakeFor(personal, "personal-old", 120)
     await awakeFor(work, "work-asleep", 120)
     await run(work.engine.sleep("work-asleep"))
-    const sandboxes = work.provider.requests.length
+    const created = work.provider.requests.length
 
     await run(work.engine.reap)
     expect(asked).toEqual(["work-old"])
     expect(statuses(store)).toEqual({ "personal-old": "awake", "work-asleep": "asleep", "work-old": "asleep" })
     expect(personal.provider.running()).toHaveLength(1)
-    expect(work.provider.requests).toHaveLength(sandboxes) // nothing was woken to be asked
+    expect(work.provider.requests).toHaveLength(created) // nothing was woken to be asked
   })
 
-  test("a workspace whose sandbox is gone is marked: asleep with a snapshot, crashed without", async () => {
+  test("a sandbox whose instance is gone is marked: asleep with a snapshot, crashed without", async () => {
     const world = await setup([opinion("client", () => "busy")])
     await awakeFor(world, "fresh", 10)
     await awakeFor(world, "seasoned", 10)
     await run(world.engine.sleep("seasoned"))
     await awakeFor(world, "seasoned", 10)
-    for (const name of ["fresh", "seasoned"]) world.provider.kill(world.store.get(name)!.sandboxId!)
+    for (const name of ["fresh", "seasoned"]) world.provider.kill(world.store.get(name)!.instanceId!)
 
     await run(world.engine.reap)
-    expect(world.store.get("fresh")).toMatchObject({ status: "crashed", sandboxId: null, snapshotId: null })
-    expect(world.store.get("seasoned")).toMatchObject({ status: "asleep", sandboxId: null, snapshotId: "im-1" })
-    expect(said).toContain("fresh: its sandbox stopped without leaving a snapshot; there is none to wake from")
-    expect(said).toContain("seasoned: its sandbox stopped without leaving a snapshot; the last one is what it wakes from")
+    expect(world.store.get("fresh")).toMatchObject({ status: "crashed", instanceId: null, snapshotId: null })
+    expect(world.store.get("seasoned")).toMatchObject({ status: "asleep", instanceId: null, snapshotId: "im-1" })
+    expect(said).toContain("fresh: its instance stopped without leaving a snapshot; there is none to wake from")
+    expect(said).toContain("seasoned: its instance stopped without leaving a snapshot; the last one is what it wakes from")
   })
 
-  test("a workspace that cannot be snapshotted stays awake, and the sweep says so", async () => {
+  test("a sandbox that cannot be snapshotted stays awake, and the sweep says so", async () => {
     const world = await setup([clueless])
     await awakeFor(world, "api", 120)
     world.provider.failing.snapshot = "the provider is having a bad day"
@@ -1282,19 +1282,19 @@ describe("reap", () => {
   })
 
   // The connection can drop while the stop script runs (this machine went to sleep, say), after
-  // the script already stopped things. Giving up there would leave a sandbox running with its
+  // the script already stopped things. Giving up there would leave an instance running with its
   // services down; the snapshot is taken regardless.
-  test("a stop that can't be confirmed still ends in a snapshot and a stopped sandbox", async () => {
+  test("a stop that can't be confirmed still ends in a snapshot and a stopped instance", async () => {
     const world = await setup([clueless])
     await awakeFor(world, "a-flaky", 120)
     await awakeFor(world, "b-fine", 120)
-    const flaky = world.store.get("a-flaky")!.sandboxId!
+    const flaky = world.store.get("a-flaky")!.instanceId!
     world.provider.exec = (command, call) => {
-      if (call.sandbox === flaky && command.includes("/run/sbx/stop.sh")) throw new Error("the sandbox did not answer")
+      if (call.instance === flaky && command.includes("/run/sbx/stop.sh")) throw new Error("the sandbox did not answer")
     }
     await run(world.engine.reap)
     expect(statuses(world.store)).toEqual({ "a-flaky": "asleep", "b-fine": "asleep" })
-    expect(world.store.get("a-flaky")).toMatchObject({ sandboxId: null })
+    expect(world.store.get("a-flaky")).toMatchObject({ instanceId: null })
     expect(world.store.get("a-flaky")!.snapshotId).toBeTruthy()
     expect(said).toContain("warning: couldn't confirm a clean stop (fake exec: the sandbox did not answer); snapshotting anyway")
     expect(world.provider.running()).toHaveLength(0)
@@ -1305,14 +1305,14 @@ describe("reap", () => {
 
 describe("plan", () => {
   /** A plugin that mints a key for every real boot, as the tailnet one does. */
-  const minting = (minted: string[], seen: boolean[] = []): WorkspacePlugin => ({
+  const minting = (minted: string[], seen: boolean[] = []): SandboxPlugin => ({
     id: "net",
     kind: "network",
     image: () => [{ id: "net", order: 30, commands: ["RUN install-net"] }],
     sandbox: (ctx) => (seen.push(ctx.planning), { env: { NET_TOKEN: "sbx-placeholder" }, egress: [{ domain: "api.example.com", headers: { Authorization: "Bearer $T" }, secret: "sbx-net" }], runtime: "vm" as const }),
     guest: (ctx) => {
       seen.push(ctx.planning)
-      const key = ctx.planning ? undefined : `key-${minted.push(ctx.workspace.name)}`
+      const key = ctx.planning ? undefined : `key-${minted.push(ctx.sandbox.name)}`
       return {
         env: { SBX_NETWORK: "test-net" },
         ...(key ? { secretEnv: { JOIN_KEY: key } } : {}),
@@ -1325,11 +1325,11 @@ describe("plan", () => {
     const { engine } = await setup([minting([])], { profile: "work", settings: { cpu: 6, memoryMiB: 12288, timeoutHours: 12, region: "us-east", repo: "acme/api" }, provider: fakeProvider({ description: "Fake cloud" }) })
     const plan = await run(engine.plan("api"))
     expect(plan).toMatchObject({
-      workspace: "api",
+      sandbox: "api",
       profile: "work",
       provider: "Fake cloud",
       resources: { cpu: 6, memoryMiB: 12288, timeoutHours: 12, region: "us-east" },
-      sandbox: { env: { NET_TOKEN: "sbx-placeholder" }, egress: [{ domain: "api.example.com", headers: { Authorization: "Bearer $T" }, secret: "sbx-net" }], sidecars: [], runtime: "vm" },
+      spec: { env: { NET_TOKEN: "sbx-placeholder" }, egress: [{ domain: "api.example.com", headers: { Authorization: "Bearer $T" }, secret: "sbx-net" }], sidecars: [], runtime: "vm" },
       guest: { env: { SBX_NAME: "api", SBX_REPO: "https://github.com/acme/api", SBX_WORKDIR: "/work/api", SBX_NETWORK: "test-net" } },
     })
     expect(plan.image.steps).toContainEqual({ id: "net", commands: ["RUN install-net"] })
@@ -1363,19 +1363,19 @@ describe("plan", () => {
     const plan = await run(engine.plan("api"))
     await run(engine.up("api"))
 
-    // The check before the workspace is created is a plan too: one key, not two.
+    // The check before the sandbox is created is a plan too: one key, not two.
     expect(minted).toEqual(["api"])
     expect(envFile(provider)).toContain("JOIN_KEY='key-1'")
-    const sandbox = provider.sandboxes[0]!
-    expect(sandbox.request.spec).toEqual(plan.sandbox)
-    const uploaded = [...sandbox.files.keys()].filter((path) => !path.startsWith("/run/sbx/go-")).sort()
+    const instance = provider.instances[0]!
+    expect(instance.request.spec).toEqual(plan.spec)
+    const uploaded = [...instance.files.keys()].filter((path) => !path.startsWith("/run/sbx/go-")).sort()
     expect(uploaded).toEqual([...plan.guest.files])
   })
 
-  test("for a workspace that exists, it plans the next boot of that one", async () => {
+  test("for a sandbox that exists, it plans the next boot of that one", async () => {
     const minted: string[] = []
     const firstBoots: boolean[] = []
-    const watcher: WorkspacePlugin = { id: "watcher", kind: "feature", sandbox: (ctx) => (ctx.planning && firstBoots.push(ctx.workspace.firstBoot), {}) }
+    const watcher: SandboxPlugin = { id: "watcher", kind: "feature", sandbox: (ctx) => (ctx.planning && firstBoots.push(ctx.sandbox.firstBoot), {}) }
     const { engine, provider, store } = await setup([minting(minted), watcher], { settings: { repo: "acme/main" } })
     await run(engine.up("api", { repo: "acme/api" }))
     await run(engine.sleep("api"))
@@ -1396,7 +1396,7 @@ describe("plan", () => {
 describe("doctor", () => {
   test("the provider's credentials, each plugin's findings, and the sandbox's size", async () => {
     const provider = fakeProvider({ description: "Fake cloud", secrets: { "sbx-token": { TOKEN: "t" } } })
-    const plugins: WorkspacePlugin[] = [
+    const plugins: SandboxPlugin[] = [
       {
         id: "token",
         kind: "credential",
@@ -1416,8 +1416,8 @@ describe("doctor", () => {
     expect(findings).toContainEqual({ level: "fix", label: "other", fix: "sbx secret other" })
     // A check that fails is itself something to fix, and the others still run.
     expect(findings).toContainEqual({ level: "fix", label: "broken: check failed", fix: "broken: cannot look" })
-    expect(findings.at(-1)).toEqual({ level: "info", label: "sandbox: 6 CPU, 12288 MiB; plugins: workspace, token, broken, silent" })
-    // No plugin here says when a workspace is idle, which is worth knowing.
+    expect(findings.at(-1)).toEqual({ level: "info", label: "sandbox: 6 CPU, 12288 MiB; plugins: base, token, broken, silent" })
+    // No plugin here says when a sandbox is idle, which is worth knowing.
     expect(findings.at(-2)).toMatchObject({ level: "info", label: expect.stringContaining("idle sleep: off") })
     const watched = await setup([...plugins, { id: "rule", kind: "feature", activity: () => null }], { provider })
     expect((await run(watched.engine.doctor)).some((f) => f.label.startsWith("idle sleep"))).toBe(false)
@@ -1429,24 +1429,24 @@ describe("doctor", () => {
 })
 
 describe("pair, run, logs and finish", () => {
-  test("pair introduces an awake workspace again; an asleep one has to be woken first", async () => {
+  test("pair introduces an awake sandbox again; an asleep one has to be woken first", async () => {
     const introductions: unknown[] = []
-    const { engine } = await setup([{ id: "client", kind: "client", ready: (ctx, sandbox, options) => void introductions.push({ sandbox: sandbox.id, firstBoot: ctx.workspace.firstBoot, ...options }) }])
+    const { engine } = await setup([{ id: "client", kind: "client", ready: (ctx, instance, options) => void introductions.push({ instance: instance.id, firstBoot: ctx.sandbox.firstBoot, ...options }) }])
     await run(engine.up("api"))
     introductions.length = 0
 
     await run(engine.pair("api"))
     await run(engine.pair("api", { open: false }))
     expect(introductions).toEqual([
-      { sandbox: "sb-1", firstBoot: false, pair: true, open: true },
-      { sandbox: "sb-1", firstBoot: false, pair: true, open: false },
+      { instance: "sb-1", firstBoot: false, pair: true, open: true },
+      { instance: "sb-1", firstBoot: false, pair: true, open: false },
     ])
 
     await run(engine.sleep("api"))
     expect(await refused(engine.pair("api"))).toBe("api is asleep; `sbx up api` first")
     expect(await refused(engine.run("api", "true"))).toBe("api is asleep; `sbx up api` first")
     expect(await refused(engine.logs("api", 10))).toBe("api is asleep; `sbx up api` first")
-    expect(await refused(engine.pair("ghost"))).toBe("no workspace named ghost")
+    expect(await refused(engine.pair("ghost"))).toBe("no sandbox named ghost")
   })
 
   test("run passes the command's output and exit code through", async () => {
@@ -1466,7 +1466,7 @@ describe("pair, run, logs and finish", () => {
     expect(out.join("")).toBe("2 passed, 1 failed\n")
     // stderr is where `said` listens.
     expect(said.join("")).toBe("FAILED test_x")
-    expect(provider.execs.at(-2)).toMatchObject({ sandbox: "sb-1", command: "make test" })
+    expect(provider.execs.at(-2)).toMatchObject({ instance: "sb-1", command: "make test" })
   })
 
   test("logs prints the last lines asked for", async () => {
@@ -1491,24 +1491,24 @@ describe("pair, run, logs and finish", () => {
   })
 })
 
-// ---------------------------------------------------------------- setup scripts (the built-in workspace plugin)
+// ---------------------------------------------------------------- setup scripts (the built-in base plugin)
 
 describe("setup scripts in the profile's directory", () => {
   const withScripts = () => {
     const dir = mkdtempSync(join(TMP, "profile-with-setup-"))
-    writeFileSync(join(dir, "setup.sh"), "echo for every workspace\n")
+    writeFileSync(join(dir, "setup.sh"), "echo for every sandbox\n")
     mkdirSync(join(dir, "repos/api"), { recursive: true })
     writeFileSync(join(dir, "repos/api/setup.sh"), "bun install\n")
     mkdirSync(join(dir, "repos/unrelated"), { recursive: true })
-    writeFileSync(join(dir, "repos/unrelated/setup.sh"), "echo not for this workspace\n")
+    writeFileSync(join(dir, "repos/unrelated/setup.sh"), "echo not for this sandbox\n")
     return dir
   }
 
-  test("go up with every boot: the profile's, and the one of each repo the workspace has", async () => {
+  test("go up with every boot: the profile's, and the one of each repo the sandbox has", async () => {
     const { engine, provider } = await setup([], { dir: withScripts() })
     await run(engine.up("api", { repo: "acme/api" }))
-    const uploaded = provider.sandboxes[0]!.files
-    expect(uploaded.get("/run/sbx/setup/profile.sh")).toEqual({ content: "echo for every workspace\n", mode: "700" })
+    const uploaded = provider.instances[0]!.files
+    expect(uploaded.get("/run/sbx/setup/profile.sh")).toEqual({ content: "echo for every sandbox\n", mode: "700" })
     expect(uploaded.get("/run/sbx/setup/repo/api.sh")).toEqual({ content: "bun install\n", mode: "700" })
     expect([...uploaded.keys()].filter((path) => path.includes("unrelated"))).toEqual([])
     expect(uploaded.has("/run/sbx/run-setup.sh")).toBe(true)
@@ -1518,7 +1518,7 @@ describe("setup scripts in the profile's directory", () => {
     // (.sbxctl/setup.sh in its checkout), which only the sandbox can see.
     const bare = await setup()
     await run(bare.engine.up("api", { repo: "acme/api" }))
-    expect([...bare.provider.sandboxes[0]!.files.keys()].filter((path) => path.includes("setup")).sort()).toEqual(["/run/sbx/post.d/10-setup.sh", "/run/sbx/run-setup.sh"])
+    expect([...bare.provider.instances[0]!.files.keys()].filter((path) => path.includes("setup")).sort()).toEqual(["/run/sbx/post.d/10-setup.sh", "/run/sbx/run-setup.sh"])
   })
 
   test("`setup` uploads them again, runs them now, and reports how that went", async () => {
@@ -1540,7 +1540,7 @@ describe("setup scripts in the profile's directory", () => {
     expect(upload).toContain("/run/sbx/setup/repo/api.sh")
     expect(upload).not.toContain("rm -rf")
     expect(upload).not.toContain("touch ")
-    expect(provider.sandboxes[0]!.files.has("/run/sbx/boot.sh")).toBe(true)
+    expect(provider.instances[0]!.files.has("/run/sbx/boot.sh")).toBe(true)
     expect(printed).toEqual(["===== sbx setup\n+ bun install"])
     expect(said).toContain("setup on api succeeded; full log: /var/log/sbx-setup.log")
 
@@ -1556,7 +1556,7 @@ describe("setup scripts in the profile's directory", () => {
     provider.exec = (command) => (command === "/run/sbx/run-setup.sh" ? { code: 0, stdout: "sbx-setup: nothing to run\n" } : undefined)
     const { engine } = await setup([], { provider })
     await run(engine.up("api", { repo: "acme/api" }))
-    expect(await refused(engine.setup("api"))).toBe(`no setup script applies to api: create your own ${EMPTY_DIR}/setup.sh (every workspace) or ${EMPTY_DIR}/repos/api/setup.sh (that repo)`)
+    expect(await refused(engine.setup("api"))).toBe(`no setup script applies to api: create your own ${EMPTY_DIR}/setup.sh (every sandbox) or ${EMPTY_DIR}/repos/api/setup.sh (that repo)`)
     // A profile of your own lets no repo run a script by itself.
     expect(envFile(provider)).toContain("SBX_OWN_SETUP=''")
   })

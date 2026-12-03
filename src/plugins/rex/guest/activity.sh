@@ -1,4 +1,4 @@
-# The panes of the workspace's Rex session, each under its label (`pane:dev`), so the sleep rule
+# The panes of the sandbox's Rex session, each under its label (`pane:dev`), so the sleep rule
 # can leave one out by name. A pane is in use when it is typed into or prints something, which
 # its terminal device records.
 [ -S /run/rex/server.sock ] || exit 0

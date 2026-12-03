@@ -1,5 +1,5 @@
 # <repo>/.sbxctl/config.toml: the sandbox definition a repo shares with everyone who clones it.
-# Each person runs `sbx trust` once in the repo; after that `sbx up NAME` there makes a workspace
+# Each person runs `sbx trust` once in the repo; after that `sbx up NAME` there makes a sandbox
 # of this profile. See "In a repo" in the README.
 default_profile = "app"
 
@@ -7,19 +7,17 @@ default_profile = "app"
 # A profile each person has in their own ~/.config/sbx/config.toml. It holds the accounts: the
 # sandbox provider, the tailnet, GitHub and AWS access. `sbx trust --base NAME` picks another.
 extends = "work"
-# The workspaces are the team's: everyone sees them in `sbx ls` and can wake or join them.
+# The sandboxes are the team's: everyone sees them in `sbx ls` and can wake or join them.
 shared = true
 
 [profiles.app.sandbox]
 cpu = 4.0
 memory = 8192
 docker = true
-
-[profiles.app.workspace]
 # Slow installs that rarely change, done once in the image. What follows the code (dependency
 # installs) belongs in .sbxctl/setup.sh.
 image = ["RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-client && rm -rf /var/lib/apt/lists/*"]
-# What people open from outside a workspace, at https://<workspace>.<tailnet>:<port>.
+# What people open from outside a sandbox, at https://<sandbox>.<tailnet>:<port>.
 ports = [{ name = "web", port = 3000 }]
 
 # Started in a terminal pane on every boot, after the setup scripts. Keyed by the repo's
@@ -29,9 +27,9 @@ panes = [{ label = "dev", command = "./dev.sh" }]
 
 [profiles.app.sleep]
 idle_minutes = 30
-ignore = ["pane:dev"]                 # the dev server's own logging shouldn't keep a workspace awake
+ignore = ["pane:dev"]                 # the dev server's own logging shouldn't keep a sandbox awake
 
-# `sbx preview`: one workspace per branch. What differs from the profile's other workspaces.
+# `sbx preview`: one sandbox per branch. What differs from the profile's other sandboxes.
 [profiles.app.preview]
 idle_minutes = 15
 # Where `sbx doorman` runs, if somewhere does: links to previews then wake them when opened.

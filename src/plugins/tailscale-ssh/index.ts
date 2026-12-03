@@ -4,7 +4,7 @@
  * is the credential, so no key exists anywhere; that tailnet's policy decides which hosts and
  * users the tag may reach. Each entry of `ssh` becomes `Host <alias>` in the sandbox.
  */
-import type { Finding, WorkspacePlugin } from "../../core/plugin.ts"
+import type { Finding, SandboxPlugin } from "../../core/plugin.ts"
 import { checkCanMint, deleteDevice, mintAuthKey, type TailnetAccess } from "../tailscale/api.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
@@ -17,7 +17,7 @@ export interface TailscaleSshOptions {
   readonly ssh: ReadonlyArray<{ readonly alias: string; readonly host: string; readonly user: string }>
 }
 
-export const tailscaleSsh = (options: TailscaleSshOptions): WorkspacePlugin => {
+export const tailscaleSsh = (options: TailscaleSshOptions): SandboxPlugin => {
   const access: TailnetAccess = { tag: options.tag, oauthFile: options.oauthFile }
   return {
     id: "tailscale-ssh",
@@ -35,18 +35,18 @@ export const tailscaleSsh = (options: TailscaleSshOptions): WorkspacePlugin => {
       let key: string | undefined
       const state = ctx.state.get()
       // With no snapshot there is no device identity to reuse (see the tailscale plugin).
-      const registered = state.registered === true && !ctx.workspace.firstBoot
+      const registered = state.registered === true && !ctx.sandbox.firstBoot
       if (!registered && ctx.planning) key = "(minted at boot)"
       if (!registered && !ctx.planning) {
         if (typeof state.nodeId === "string") {
           await deleteDevice(access, state.nodeId).catch(() => {})
           ctx.state.set({ registered: false, nodeId: null })
         }
-        // Optional: without it the workspace still works, minus SSH there.
+        // Optional: without it the sandbox still works, minus SSH there.
         try {
-          key = await mintAuthKey(access, ctx.workspace.name)
+          key = await mintAuthKey(access, ctx.sandbox.name)
         } catch (e) {
-          ctx.say(`skipping the ${options.name} tailnet for now (${(e as Error).message.slice(0, 160)}); its SSH targets won't work until it's set up and ${ctx.workspace.name} is woken again`)
+          ctx.say(`skipping the ${options.name} tailnet for now (${(e as Error).message.slice(0, 160)}); its SSH targets won't work until it's set up and ${ctx.sandbox.name} is woken again`)
           return {}
         }
       }
@@ -54,7 +54,7 @@ export const tailscaleSsh = (options: TailscaleSshOptions): WorkspacePlugin => {
         env: {
           SBX_TS2_NAME: options.name,
           SBX_TS2_TAG: options.tag,
-          SBX_TS2_HOSTNAME: ctx.registry.network?.hostname(ctx.workspace.name) ?? ctx.workspace.name,
+          SBX_TS2_HOSTNAME: ctx.registry.network?.hostname(ctx.sandbox.name) ?? ctx.sandbox.name,
           SBX_TS2_SSH: options.ssh.map((t) => `${t.alias}=${t.host}=${t.user}`).join(" "),
         },
         ...(key ? { secretEnv: { TS2_AUTHKEY: key } } : {}),
@@ -64,8 +64,8 @@ export const tailscaleSsh = (options: TailscaleSshOptions): WorkspacePlugin => {
         ],
       }
     },
-    afterBoot: async (ctx, sandbox) => {
-      const node = (await sandbox.exec("cat /var/lib/sbx/ts2-node-id 2>/dev/null", { timeoutSeconds: 30 })).stdout.trim()
+    afterBoot: async (ctx, instance) => {
+      const node = (await instance.exec("cat /var/lib/sbx/ts2-node-id 2>/dev/null", { timeoutSeconds: 30 })).stdout.trim()
       if (node) ctx.state.set({ registered: true, nodeId: node })
     },
     removed: async (ctx) => {
@@ -74,7 +74,7 @@ export const tailscaleSsh = (options: TailscaleSshOptions): WorkspacePlugin => {
       try {
         await deleteDevice(access, node)
       } catch (e) {
-        throw new Error(`remove ${ctx.workspace.name} from the ${options.name} tailnet by hand (${(e as Error).message})`)
+        throw new Error(`remove ${ctx.sandbox.name} from the ${options.name} tailnet by hand (${(e as Error).message})`)
       }
     },
   }

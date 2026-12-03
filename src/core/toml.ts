@@ -27,14 +27,22 @@ export const DEFAULTS: Record<string, Section> = {
     cpu: 4.0,
     memory: 8192,
     timeout_hours: 24,
-    // Minutes without use before a workspace sleeps. [sleep] idle_minutes, when set, wins.
+    // Minutes without use before a sandbox sleeps. [sleep] idle_minutes, when set, wins.
     idle_minutes: 30,
     keep_snapshots: 2,
     region: "",
     // "" is the provider's default (gVisor); "vm" is a full virtual machine with its own kernel.
     runtime: "",
-    // Docker in every workspace. Needs, and implies, runtime "vm".
+    // Docker in every sandbox. Needs, and implies, runtime "vm".
     docker: false,
+    // The main repo for `sbx up NAME` without --repo, and repos cloned next to it.
+    repo: "",
+    repos: [],
+    // What people open from outside a sandbox, [{ name = "web", port = 3000 }]. With
+    // serve = false the app publishes the port itself and sbxctl only knows its address.
+    ports: [],
+    // Dockerfile commands added to the sandbox image (slow installs, done once).
+    image: [],
   },
   // "tailscale": the sandbox joins your tailnet. "tunnel": the provider's public TLS tunnel,
   // limited to network.tunnel_allow_cidrs (for testing).
@@ -48,13 +56,9 @@ export const DEFAULTS: Record<string, Section> = {
   models: { anthropic_base_url: "", openai_base_url: "", tailnet_forwards: [], codex_auth: "proxy", openai_secret: "sbx-openai" },
   editor: { nvim: true, nvim_version: "0.12.4", nvim_config: "~/.config/nvim" },
   t3: { auto_pair: true, auto_confirm: true },
-  // ports: what people open from outside a workspace, [{ name = "web", port = 3000 }]. With
-  // serve = false the app publishes the port itself and sbxctl only knows its address.
-  // image: Dockerfile commands added to the workspace image (slow installs, done once).
-  workspace: { repo: "", repos: [], ports: [], image: [] },
   repo: {},
-  // What differs in the workspaces `sbx preview` makes: idle_minutes (0: the profile's), ports
-  // in place of [workspace] ports, and [preview.repo.<name>] panes in place of the repo's own.
+  // What differs in the sandboxes `sbx preview` makes: idle_minutes (0: the profile's), ports
+  // in place of [sandbox] ports, and [preview.repo.<name>] panes in place of the repo's own.
   // wake_url: where `sbx doorman` runs, for links that wake a sleeping preview.
   preview: { idle_minutes: 0, repo: {}, wake_url: "" },
   welcome: { enabled: true, prompt: "hello world", threads: true, claude_model: "claude-opus-5-5", codex_model: "gpt-6.2-sol" },
@@ -71,7 +75,7 @@ export const DEFAULTS: Record<string, Section> = {
     app_relaunch: true,
   },
   egress: { header: [] },
-  // When a workspace sleeps. ignore: sources that don't count as use, by the names `sbx activity`
+  // When a sandbox sleeps. ignore: sources that don't count as use, by the names `sbx activity`
   // shows ("pane:dev", "tty:*"). load: awake while the 5-minute load average is at least this
   // (0: off). keep_awake: [{ name, command }], awake while the command exits 0. self: the sandbox
   // puts itself to sleep where the provider allows it; false leaves it to `sbx reap`.
@@ -112,7 +116,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   if (!Array.isArray(rest.ignore) || !Array.isArray(rest.keep_awake)) refuse("[sleep] ignore and keep_awake are lists")
   const xt = c.extra_tailnet!
   const models = c.models!
-  if (!["proxy", "api-key", "gateway"].includes(models.codex_auth)) refuse(`[models] codex_auth is "proxy" or "api-key", not "${models.codex_auth}"`)
+  if (!["proxy", "api-key"].includes(models.codex_auth)) refuse(`[models] codex_auth is "proxy" or "api-key", not "${models.codex_auth}"`)
   const hasProxy = models.anthropic_base_url || models.openai_base_url || models.tailnet_forwards.length
   const panesOf = (repos: Section | undefined) => {
     const panes: Record<string, Array<{ label: string; command: string }>> = {}
@@ -171,11 +175,11 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
     ...(sandbox.runtime ? { runtime: sandbox.runtime } : {}),
     git: c.git as { name: string; email: string },
     welcome: { enabled: c.welcome!.enabled, prompt: c.welcome!.prompt },
-    ...(c.workspace!.repo ? { repo: c.workspace!.repo } : {}),
-    repos: c.workspace!.repos,
+    ...(sandbox.repo ? { repo: sandbox.repo } : {}),
+    repos: sandbox.repos,
     repoPanes,
-    ports: c.workspace!.ports,
-    image: c.workspace!.image,
+    ports: sandbox.ports,
+    image: sandbox.image,
     preview: {
       ...(c.preview!.idle_minutes ? { idleMinutes: c.preview!.idle_minutes } : {}),
       ...(Object.keys(previewPanes).length ? { repoPanes: previewPanes } : {}),

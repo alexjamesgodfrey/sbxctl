@@ -4,7 +4,7 @@
 # common endpoints only.
 sed -i '/# sbx-edge$/d' /etc/hosts 2>/dev/null || true
 rm -f /run/sbx/nss
-# Normally in the image already. A workspace whose snapshot predates the plugin, or whose CA was
+# Normally in the image already. A sandbox whose snapshot predates the plugin, or whose CA was
 # rotated, gets the name-service module and the edge CA here.
 AWS_NSS="/usr/lib/$(uname -m)-linux-gnu/libnss_sbx.so.2"
 if [ ! -e "$AWS_NSS" ] && [ -f /run/sbx/aws/nss_sbx.c ]; then

@@ -284,7 +284,7 @@ describe("uploadScript", () => {
     expect(apply(script, root)).toEqual({ code: 0, stderr: "", stdout: "" })
     expect(readdirSync(root).sort()).toEqual(["boot.d", "boot.sh", "go-0a1b2c"])
     expect(readdirSync(join(root, "boot.d"))).toEqual(["20-step.sh"])
-    // The sandbox starts on the flag, so it must be the very last thing written.
+    // The boot starts on the flag, so it must be the very last thing written.
     expect(script.trimEnd().split("\n").at(-1)).toBe("touch '/run/sbx/go-0a1b2c'")
   })
 
@@ -377,7 +377,7 @@ describe("the runner (core/guest/runner.sh)", () => {
   })
 })
 
-// ---------------------------------------------------------------- the sandbox's main command
+// ---------------------------------------------------------------- the instance's main command
 
 describe("waitThenBoot", () => {
   const until = async (check: () => boolean, what: string, ms = 5000) => {

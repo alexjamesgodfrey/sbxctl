@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ~/.config/sbx/profiles/<profile>/repos/<repo>/setup.sh: runs as root in /work/<repo> on every boot
-# of a workspace that has the repo, after the profile's setup.sh and before the repo's panes start.
+# of a sandbox that has the repo, after the profile's setup.sh and before the repo's panes start.
 # Installs survive sleep and wake, so skip each step once it is done. Output goes to
-# /var/log/sbx-setup.log; a failure never stops the workspace. Apply edits now with: sbx setup <name>
+# /var/log/sbx-setup.log; a failure never stops the sandbox. Apply edits now with: sbx setup <name>
 set -euo pipefail
 
 # A toolchain the repo needs, on the default PATH so agents find it too.

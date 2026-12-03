@@ -10,7 +10,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseArgs } from "node:util"
 import { run, type RunResult } from "../src/core/host.ts"
-import type { Awaitable, Capability, Finding, ProfileContext, WorkspaceContext, WorkspacePlugin } from "../src/core/plugin.ts"
+import type { Awaitable, Capability, Finding, ProfileContext, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
 import { constrainedDomains, generateCa } from "../src/plugins/aws/ca.ts"
 import { aws, awsStaticHosts, awsWith, type AwsOptions } from "../src/plugins/aws/index.ts"
 import { trustPolicy, type Exec } from "../src/plugins/aws/setup.ts"
@@ -38,8 +38,8 @@ const ROLE = "arn:aws:iam::123456789012:role/teams/sbx-acme-dev"
 const IDENTITY = {
   issuer: "oidc.example.com",
   audience: "sts.example",
-  account: "Fake workspace acme (ac-123)",
-  subjects: ["fake:workspace_id:ac-123:environment_name:dev:app_name:sbx:sandbox_name:ws-*:container_name:edge:container_id:*"],
+  account: "Fake account acme (ac-123)",
+  subjects: ["fake:account_id:ac-123:environment_name:dev:app_name:sbx:sandbox_name:sbx-*:container_name:edge:container_id:*"],
 }
 
 /** A profile whose provider only records what it is asked to do. */
@@ -80,9 +80,9 @@ const fakeProfile = (options: { dir?: string; secrets?: string[]; capabilities?:
   return { ctx, said, put, identityOf }
 }
 
-const workspaceOf = (ctx: ProfileContext, flags: { firstBoot?: boolean; planning?: boolean } = {}): WorkspaceContext => ({
+const sandboxOf = (ctx: ProfileContext, flags: { firstBoot?: boolean; planning?: boolean } = {}): SandboxContext => ({
   ...ctx,
-  workspace: { name: "api", repo: null, branch: null, workdir: "/work/work", repos: [], firstBoot: flags.firstBoot ?? false, kind: "dev", owner: "" },
+  sandbox: { name: "api", repo: null, branch: null, workdir: "/work/work", repos: [], firstBoot: flags.firstBoot ?? false, kind: "dev", owner: "" },
   state: { get: () => ({}), set: () => {} },
   local: { get: () => ({}), set: () => {} },
   planning: flags.planning ?? false,
@@ -95,7 +95,7 @@ const plugin = (options: AwsOptions = {}, exec: Exec = noCommands) => awsWith(op
 const plain = async <A>(value: Awaitable<A>) => (await value) as A
 
 /** Run a plugin command the way the CLI does: its declared options parse the arguments. */
-const invoke = async (p: WorkspacePlugin, name: string, argv: string[], ctx: ProfileContext) => {
+const invoke = async (p: SandboxPlugin, name: string, argv: string[], ctx: ProfileContext) => {
   const command = p.commands!.find((c) => c.name === name)!
   const args = parseArgs({ args: argv, options: { ...command.options }, allowPositionals: true, strict: true })
   return plain(command.run(ctx, { values: args.values, positionals: args.positionals }))
@@ -193,7 +193,7 @@ describe("the plugin", () => {
 
   test("sandbox with a role: placeholder keys, and an edge sidecar that has only the CA secret and its identity", async () => {
     const { ctx } = fakeProfile()
-    const part = await plain(plugin({ roleArn: ROLE, region: "eu-west-1", memoryMiB: 768 }).sandbox!(workspaceOf(ctx)))
+    const part = await plain(plugin({ roleArn: ROLE, region: "eu-west-1", memoryMiB: 768 }).sandbox!(sandboxOf(ctx)))
     expect(part.env).toEqual({
       AWS_ACCESS_KEY_ID: "AKIASBXPLACEHOLDER00",
       AWS_SECRET_ACCESS_KEY: "sbx-placeholder-not-a-real-secret",
@@ -216,7 +216,7 @@ describe("the plugin", () => {
 
   test("sandbox without a role: the sidecar gets the static keys secret and no identity token", async () => {
     const { ctx } = fakeProfile()
-    const part = await plain(plugin({ secret: "my-keys", caSecret: "my-ca", intercept: ["amazonaws.com", "example.org"] }).sandbox!(workspaceOf(ctx)))
+    const part = await plain(plugin({ secret: "my-keys", caSecret: "my-ca", intercept: ["amazonaws.com", "example.org"] }).sandbox!(sandboxOf(ctx)))
     expect(part.env!.AWS_REGION).toBe("us-west-2")
     expect(Object.keys(part.env!).sort()).toEqual(["AWS_ACCESS_KEY_ID", "AWS_CA_BUNDLE", "AWS_DEFAULT_REGION", "AWS_REGION", "AWS_SECRET_ACCESS_KEY", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"])
     const edge = part.sidecars![0]!
@@ -228,7 +228,7 @@ describe("the plugin", () => {
 
   test("the edge image is python with aiohttp, cryptography and edge.py", async () => {
     const { ctx } = fakeProfile()
-    const { image } = (await plain(plugin().sandbox!(workspaceOf(ctx)))).sidecars![0]!
+    const { image } = (await plain(plugin().sandbox!(sandboxOf(ctx)))).sidecars![0]!
     expect(image.base).toBe("python:3.12-slim-bookworm")
     const commands = [...image.steps].sort((a, b) => a.order - b.order).flatMap((s) => s.commands)
     expect(commands).toHaveLength(2)
@@ -241,17 +241,17 @@ describe("the plugin", () => {
   test("a first boot is refused without the CA certificate (its image would never trust the edge); a plan is not", async () => {
     const { ctx } = fakeProfile()
     const p = plugin({ roleArn: ROLE })
-    expect(() => p.sandbox!(workspaceOf(ctx, { firstBoot: true }))).toThrow("sbx init -p work")
-    expect((await plain(p.sandbox!(workspaceOf(ctx, { firstBoot: true, planning: true })))).sidecars).toHaveLength(1)
-    expect((await plain(p.sandbox!(workspaceOf(ctx, { firstBoot: false })))).sidecars).toHaveLength(1)
+    expect(() => p.sandbox!(sandboxOf(ctx, { firstBoot: true }))).toThrow("sbx init -p work")
+    expect((await plain(p.sandbox!(sandboxOf(ctx, { firstBoot: true, planning: true })))).sidecars).toHaveLength(1)
+    expect((await plain(p.sandbox!(sandboxOf(ctx, { firstBoot: false })))).sidecars).toHaveLength(1)
     mkdirSync(ctx.profile.dir, { recursive: true })
     writeFileSync(join(ctx.profile.dir, "edge-ca.crt"), "certificate\n")
-    expect((await plain(p.sandbox!(workspaceOf(ctx, { firstBoot: true })))).sidecars).toHaveLength(1)
+    expect((await plain(p.sandbox!(sandboxOf(ctx, { firstBoot: true })))).sidecars).toHaveLength(1)
   })
 
   test("guest: what to intercept, the static hosts, and the boot and off steps", async () => {
     const { ctx } = fakeProfile()
-    const guest = await plain(plugin({ region: "ap-south-1", intercept: ["amazonaws.com", "example.org"] }).guest!(workspaceOf(ctx)))
+    const guest = await plain(plugin({ region: "ap-south-1", intercept: ["amazonaws.com", "example.org"] }).guest!(sandboxOf(ctx)))
     expect(guest.env).toEqual({ SBX_INTERCEPT: "amazonaws.com,example.org", SBX_EDGE_HOSTS: awsStaticHosts("ap-south-1").join(" ") })
     expect(guest.secretEnv).toBeUndefined()
     expect(guest.steps).toEqual([
@@ -424,7 +424,7 @@ describe("aws-setup", () => {
     expect(create.slice(create.indexOf("--tags") + 1, create.indexOf("--tags") + 3)).toEqual(["Key=purpose,Value=sbx-fake-sandboxes", "Key=sbx-profile,Value=work"])
     expect(cli.attached).toEqual([{ role: "sbx-work", policy: "arn:aws:iam::aws:policy/AdministratorAccess" }])
 
-    expect(said.join("\n")).toContain("AWS account 123456789012 as arn:aws:iam::123456789012:user/admin; Fake workspace acme (ac-123)")
+    expect(said.join("\n")).toContain("AWS account 123456789012 as arn:aws:iam::123456789012:user/admin; Fake account acme (ac-123)")
     expect(said.join("\n")).toContain("created role sbx-work")
     expect(printed).toContain('role_arn = "arn:aws:iam::123456789012:role/sbx-work"')
     expect(printed).toContain("[profiles.work.aws]")

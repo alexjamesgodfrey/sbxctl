@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Docker inside a workspace ([sandbox] docker = true; needs the "vm" runtime).
+# Docker inside a sandbox ([sandbox] docker = true; needs the "vm" runtime).
 #   docker.sh install   Docker Engine with the buildx and compose plugins (image build, or at boot
-#                       for a workspace whose snapshot predates the setting)
+#                       for a sandbox whose snapshot predates the setting)
 #   docker.sh start     every boot: dockerd, then the containers that were running before sleep
 #   docker.sh stop      before the sleep snapshot: stop those containers and dockerd cleanly
 set -uo pipefail

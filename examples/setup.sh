@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# ~/.config/sbx/profiles/<profile>/setup.sh: runs as root, in /root, in every workspace of the
-# profile on every boot, once the workspace is ready (the repos, the tailnets, Docker and T3 are
+# ~/.config/sbx/profiles/<profile>/setup.sh: runs as root, in /root, in every sandbox of the
+# profile on every boot, once the sandbox is ready (the repos, the tailnets, Docker and T3 are
 # up). Keep steps idempotent. Output goes to /var/log/sbx-setup.log; a failure never stops the
-# workspace. Apply edits now with: sbx setup <name>
+# sandbox. Apply edits now with: sbx setup <name>
 #
 # Available: SBX_NAME, SBX_WORKDIR (the main repo), SBX_REPO, and the rest of SBX_* settings.
 set -euo pipefail

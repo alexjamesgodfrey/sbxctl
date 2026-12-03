@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Put this workspace to sleep from the inside: stop everything cleanly, then end the sandbox's
-# main process. The provider snapshots the filesystem as the sandbox exits, and the broker takes
+# Put this sandbox to sleep from the inside: stop everything cleanly, then end the instance's
+# main process. The provider snapshots the filesystem as the instance exits, and the broker takes
 # that snapshot over the next time it looks (`sbx up`, `sbx reap`). No other machine has to be on.
 #
 #   /run/sbx/sleep.sh [REASON]
 #
-# On a provider that doesn't snapshot a sandbox when it exits this refuses: exiting would lose
+# On a provider that doesn't snapshot an instance when it exits this refuses: exiting would lose
 # everything since the last snapshot.
 set -uo pipefail
 [ -f /var/lib/sbx/sbx.env ] && { set -a; . /var/lib/sbx/sbx.env; set +a; }
 if [ "${SBX_EXIT_SNAPSHOT:-0}" != 1 ]; then
-  echo "this sandbox is not snapshotted when it exits; sleep it from the broker host: sbx sleep ${SBX_NAME:-NAME}" >&2
+  echo "this sandbox's instance is not snapshotted when it exits; sleep it from the broker host: sbx sleep ${SBX_NAME:-NAME}" >&2
   exit 1
 fi
 # Stopping ends whatever this was started from (a terminal, the T3 server): carry on detached.

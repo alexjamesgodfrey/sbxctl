@@ -1,10 +1,10 @@
 /**
  * Everything the TUI shows, as one object, and `handleKey`: what a key changes in it. Nothing
  * here touches the terminal, the clock or a process. A key that needs the outside world returns
- * an effect (quit, read again, run a command, read a workspace) for app.ts to carry out.
+ * an effect (quit, read again, run a command, read a sandbox) for app.ts to carry out.
  */
-import type { Workspace } from "../core/state.ts"
-import { type Action, type Ask, newWorkspace, profileActions, workspaceActions } from "./actions.ts"
+import type { Sandbox } from "../core/state.ts"
+import { type Action, type Ask, newSandbox, profileActions, sandboxActions } from "./actions.ts"
 import { matches } from "./fuzzy.ts"
 
 // ---------------------------------------------------------------- what is shown
@@ -41,7 +41,7 @@ export interface Container {
   status: string
 }
 
-/** What runs in an awake workspace. A part is null when it was not there to read. */
+/** What runs in an awake sandbox. A part is null when it was not there to read. */
 export interface LiveDetails {
   /** The boot's state: "booting", "ready" or "failed: why". */
   boot: string | null
@@ -49,7 +49,7 @@ export interface LiveDetails {
   setup: { exitCode: number; at: string } | null
   /** null: T3 did not answer. */
   threads: Thread[] | null
-  /** null: the workspace has no Docker. */
+  /** null: the sandbox has no Docker. */
   containers: Container[] | null
 }
 
@@ -74,8 +74,8 @@ export interface RunState {
 }
 
 export type Screen =
-  | { name: "workspaces" }
-  | { name: "workspace"; workspace: string }
+  | { name: "sandboxes" }
+  | { name: "sandbox"; sandbox: string }
   | { name: "profiles" }
   | { name: "profile"; profile: string }
   | { name: "run"; back: Screen }
@@ -101,15 +101,15 @@ export interface Modal extends Field {
 export interface TuiState {
   screen: Screen
   /** null until the first read. */
-  workspaces: Workspace[] | null
+  sandboxes: Sandbox[] | null
   profiles: Profiles | null
   /** A read the person asked for is under way (the quiet re-reads don't count). */
   loading: boolean
   /** Why the last read of each failed, where it did. */
-  unread: { workspaces: string | null; profiles: string | null }
+  unread: { sandboxes: string | null; profiles: string | null }
   /** By name, not position: a re-read that adds or drops rows leaves the cursor where it was. */
-  selected: { workspace: string | null; profile: string | null }
-  /** In an open workspace's or profile's list of actions. */
+  selected: { sandbox: string | null; profile: string | null }
+  /** In an open sandbox's or profile's list of actions. */
   cursor: number
   filter: Field & { typing: boolean }
   live: Record<string, Live>
@@ -123,12 +123,12 @@ export interface TuiState {
 }
 
 export const initialState = (now: number): TuiState => ({
-  screen: { name: "workspaces" },
-  workspaces: null,
+  screen: { name: "sandboxes" },
+  sandboxes: null,
   profiles: null,
   loading: true,
-  unread: { workspaces: null, profiles: null },
-  selected: { workspace: null, profile: null },
+  unread: { sandboxes: null, profiles: null },
+  selected: { sandbox: null, profile: null },
   cursor: 0,
   filter: { buffer: "", caret: 0, typing: false },
   live: {},
@@ -149,20 +149,20 @@ export const shortRepo = (repo: string) =>
 
 export interface Group {
   profile: string
-  /** undefined: the workspaces' profile is no longer in the configuration. */
+  /** undefined: the sandboxes' profile is no longer in the configuration. */
   info: ProfileInfo | undefined
   isDefault: boolean
-  workspaces: Workspace[]
+  sandboxes: Sandbox[]
 }
 
-/** The workspaces the filter lets through, by profile: the default first, then as configured. */
+/** The sandboxes the filter lets through, by profile: the default first, then as configured. */
 export const groups = (state: TuiState): Group[] => {
   const configured = state.profiles?.profiles ?? []
   const defaultProfile = state.profiles?.defaultProfile
-  const shown = (state.workspaces ?? []).filter((ws) =>
-    matches(state.filter.buffer, [ws.name, ws.profile, ws.repo ? shortRepo(ws.repo) : ""]),
+  const shown = (state.sandboxes ?? []).filter((sandbox) =>
+    matches(state.filter.buffer, [sandbox.name, sandbox.profile, sandbox.repo ? shortRepo(sandbox.repo) : ""]),
   )
-  const order = [...new Set([...configured.map((p) => p.name), ...shown.map((ws) => ws.profile)])].sort(
+  const order = [...new Set([...configured.map((p) => p.name), ...shown.map((sandbox) => sandbox.profile)])].sort(
     (a, b) => Number(b === defaultProfile) - Number(a === defaultProfile),
   )
   return order
@@ -170,19 +170,19 @@ export const groups = (state: TuiState): Group[] => {
       profile,
       info: configured.find((p) => p.name === profile),
       isDefault: profile === defaultProfile,
-      workspaces: shown.filter((ws) => ws.profile === profile),
+      sandboxes: shown.filter((sandbox) => sandbox.profile === profile),
     }))
-    .filter((group) => group.workspaces.length > 0)
+    .filter((group) => group.sandboxes.length > 0)
 }
 
-/** The workspace list in the order it is drawn. */
-export const listed = (state: TuiState): Workspace[] => groups(state).flatMap((group) => group.workspaces)
+/** The sandbox list in the order it is drawn. */
+export const listed = (state: TuiState): Sandbox[] => groups(state).flatMap((group) => group.sandboxes)
 
-/** The workspace that keys act on: the open one, or the one under the cursor in the list. */
-export const subject = (state: TuiState): Workspace | undefined => {
+/** The sandbox that keys act on: the open one, or the one under the cursor in the list. */
+export const subject = (state: TuiState): Sandbox | undefined => {
   const screen = state.screen
-  if (screen.name === "workspace") return state.workspaces?.find((ws) => ws.name === screen.workspace)
-  if (screen.name === "workspaces") return listed(state).find((ws) => ws.name === state.selected.workspace)
+  if (screen.name === "sandbox") return state.sandboxes?.find((sandbox) => sandbox.name === screen.sandbox)
+  if (screen.name === "sandboxes") return listed(state).find((sandbox) => sandbox.name === state.selected.sandbox)
   return undefined
 }
 
@@ -194,24 +194,24 @@ export const subjectProfile = (state: TuiState): ProfileInfo | undefined => {
 }
 
 const creating = (state: TuiState): Action[] => {
-  const create = state.profiles && newWorkspace(state.profiles, (state.workspaces ?? []).map((ws) => ws.name))
+  const create = state.profiles && newSandbox(state.profiles, (state.sandboxes ?? []).map((sandbox) => sandbox.name))
   return create ? [create] : []
 }
 
-/** The actions listed under an open workspace or profile, for the cursor. */
+/** The actions listed under an open sandbox or profile, for the cursor. */
 export const itemActions = (state: TuiState): Action[] => {
-  const ws = state.screen.name === "workspace" ? subject(state) : undefined
+  const sandbox = state.screen.name === "sandbox" ? subject(state) : undefined
   const profile = state.screen.name === "profile" ? subjectProfile(state) : undefined
-  return ws ? workspaceActions(ws) : profile ? profileActions(profile) : []
+  return sandbox ? sandboxActions(sandbox) : profile ? profileActions(profile) : []
 }
 
 /** Every action a single key starts on this screen. */
 export const keyActions = (state: TuiState): Action[] => {
   switch (state.screen.name) {
-    case "workspaces":
-    case "workspace": {
-      const ws = subject(state)
-      return [...(ws ? workspaceActions(ws) : []), ...creating(state)]
+    case "sandboxes":
+    case "sandbox": {
+      const sandbox = subject(state)
+      return [...(sandbox ? sandboxActions(sandbox) : []), ...creating(state)]
     }
     case "profiles":
     case "profile": {
@@ -236,8 +236,8 @@ const kept = (names: string[], wanted: string | null, at: number) =>
 /** A screen about something that is gone gives way to the list it came from. */
 const standing = (state: TuiState, screen: Screen): Screen => {
   switch (screen.name) {
-    case "workspace":
-      return state.workspaces?.some((ws) => ws.name === screen.workspace) ? screen : { name: "workspaces" }
+    case "sandbox":
+      return state.sandboxes?.some((sandbox) => sandbox.name === screen.sandbox) ? screen : { name: "sandboxes" }
     case "profile":
       return state.profiles?.profiles.some((p) => p.name === screen.profile) ? screen : { name: "profiles" }
     case "run":
@@ -253,32 +253,32 @@ const standing = (state: TuiState, screen: Screen): Screen => {
  * now at `at`, where that was; and nothing is shown about what no longer exists.
  */
 const settle = (state: TuiState, at = 0) => {
-  state.selected.workspace = kept(listed(state).map((ws) => ws.name), state.selected.workspace, at)
+  state.selected.sandbox = kept(listed(state).map((sandbox) => sandbox.name), state.selected.sandbox, at)
   const profiles = state.profiles?.profiles.map((p) => p.name) ?? []
   state.selected.profile = kept(profiles, state.selected.profile ?? state.profiles?.defaultProfile ?? null, 0)
   state.screen = standing(state, state.screen)
   state.cursor = Math.min(state.cursor, Math.max(0, itemActions(state).length - 1))
-  // What ran in a workspace says nothing about it once it sleeps.
+  // What ran in a sandbox says nothing about it once it sleeps.
   for (const name of Object.keys(state.live)) {
-    if (!state.workspaces?.some((ws) => ws.name === name && ws.status === "awake")) delete state.live[name]
+    if (!state.sandboxes?.some((sandbox) => sandbox.name === name && sandbox.status === "awake")) delete state.live[name]
   }
 }
 
-/** Take a fresh read of the workspaces, and of the profiles when they were read too. */
-export const loaded = (state: TuiState, workspaces: Workspace[], profiles?: Profiles) => {
-  const at = listed(state).findIndex((ws) => ws.name === state.selected.workspace)
-  state.workspaces = workspaces
-  state.unread.workspaces = null
+/** Take a fresh read of the sandboxes, and of the profiles when they were read too. */
+export const loaded = (state: TuiState, sandboxes: Sandbox[], profiles?: Profiles) => {
+  const at = listed(state).findIndex((sandbox) => sandbox.name === state.selected.sandbox)
+  state.sandboxes = sandboxes
+  state.unread.sandboxes = null
   if (profiles) state.profiles = profiles
   settle(state, at)
 }
 
-/** What could not be read, in words; the workspaces first, as there is nothing to show without them. */
-export const unreadText = (state: TuiState) => state.unread.workspaces ?? state.unread.profiles
+/** What could not be read, in words; the sandboxes first, as there is nothing to show without them. */
+export const unreadText = (state: TuiState) => state.unread.sandboxes ?? state.unread.profiles
 
-/** Put the cursor on a workspace, where the list shows it. */
-export const select = (state: TuiState, workspace: string) => {
-  if (listed(state).some((ws) => ws.name === workspace)) state.selected.workspace = workspace
+/** Put the cursor on a sandbox, where the list shows it. */
+export const select = (state: TuiState, name: string) => {
+  if (listed(state).some((sandbox) => sandbox.name === name)) state.selected.sandbox = name
 }
 
 export const appendOutput = (run: RunState, line: string) => {
@@ -298,7 +298,7 @@ export type Effect =
   | { kind: "quit" }
   | { kind: "refresh" }
   | { kind: "run"; action: Action; answers: string[] }
-  | { kind: "inspect"; workspace: string }
+  | { kind: "inspect"; sandbox: string }
 
 export interface Key {
   name: string
@@ -516,13 +516,13 @@ const move = (state: TuiState, by: Move) => {
   const step = <T extends { name: string }>(items: T[], selected: string | null) =>
     items[moved(items.findIndex((item) => item.name === selected), items.length, by)]?.name ?? null
   switch (state.screen.name) {
-    case "workspaces":
-      state.selected.workspace = step(listed(state), state.selected.workspace)
+    case "sandboxes":
+      state.selected.sandbox = step(listed(state), state.selected.sandbox)
       break
     case "profiles":
       state.selected.profile = step(state.profiles?.profiles ?? [], state.selected.profile)
       break
-    case "workspace":
+    case "sandbox":
     case "profile":
       state.cursor = moved(state.cursor, Math.max(1, itemActions(state).length), by)
       break
@@ -555,18 +555,18 @@ const back = (state: TuiState) => {
     case "help":
       state.screen = screen.back
       break
-    case "workspace":
-      state.screen = { name: "workspaces" }
-      select(state, screen.workspace)
+    case "sandbox":
+      state.screen = { name: "sandboxes" }
+      select(state, screen.sandbox)
       break
     case "profile":
       state.screen = { name: "profiles" }
       state.selected.profile = screen.profile
       break
     case "profiles":
-      state.screen = { name: "workspaces" }
+      state.screen = { name: "sandboxes" }
       break
-    case "workspaces":
+    case "sandboxes":
       state.filter = { buffer: "", caret: 0, typing: false }
       settle(state)
       break
@@ -575,10 +575,10 @@ const back = (state: TuiState) => {
 
 const open = (state: TuiState, key: Key): Effect => {
   const screen = state.screen
-  if (screen.name === "workspaces" || screen.name === "profiles") {
-    const ws = subject(state)
+  if (screen.name === "sandboxes" || screen.name === "profiles") {
+    const sandbox = subject(state)
     const profile = subjectProfile(state)
-    if (ws) state.screen = { name: "workspace", workspace: ws.name }
+    if (sandbox) state.screen = { name: "sandbox", sandbox: sandbox.name }
     else if (profile) state.screen = { name: "profile", profile: profile.name }
     state.cursor = 0
     return NONE
@@ -588,13 +588,13 @@ const open = (state: TuiState, key: Key): Effect => {
 }
 
 const inspect = (state: TuiState): Effect => {
-  const ws = subject(state)
-  if (!ws) return NONE
-  if (ws.status !== "awake") {
-    state.notice = `${ws.name} is not awake: nothing runs in it to read.`
+  const sandbox = subject(state)
+  if (!sandbox) return NONE
+  if (sandbox.status !== "awake") {
+    state.notice = `${sandbox.name} is not awake: nothing runs in it to read.`
     return NONE
   }
-  return state.live[ws.name]?.status === "reading" ? NONE : { kind: "inspect", workspace: ws.name }
+  return state.live[sandbox.name]?.status === "reading" ? NONE : { kind: "inspect", sandbox: sandbox.name }
 }
 
 export const handleKey = (state: TuiState, key: Key): Effect => {
@@ -636,11 +636,11 @@ export const handleKey = (state: TuiState, key: Key): Effect => {
       if (state.run && state.screen.name !== "run") state.screen = { name: "run", back: state.screen }
       return NONE
     case "/":
-      if (state.screen.name === "workspaces") state.filter = { ...state.filter, caret: state.filter.buffer.length, typing: true }
+      if (state.screen.name === "sandboxes") state.filter = { ...state.filter, caret: state.filter.buffer.length, typing: true }
       return NONE
     case "tab":
-      if (state.screen.name === "workspaces") state.screen = { name: "profiles" }
-      else if (state.screen.name === "profiles") state.screen = { name: "workspaces" }
+      if (state.screen.name === "sandboxes") state.screen = { name: "profiles" }
+      else if (state.screen.name === "profiles") state.screen = { name: "sandboxes" }
       return NONE
     case "i":
       return inspect(state)

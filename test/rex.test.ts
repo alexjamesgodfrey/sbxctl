@@ -8,7 +8,7 @@ import { rmSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { run } from "../src/core/host.ts"
-import type { GuestContribution, NetworkInfo, SandboxHandle, WorkspaceContext } from "../src/core/plugin.ts"
+import type { GuestContribution, Instance, NetworkInfo, SandboxContext } from "../src/core/plugin.ts"
 import {
   appHosts, defaultsStore, dropHosts, plistText, REX_KEY, upsertHost,
   type AppControl, type AppHostsOptions, type HostList, type HostRecord, type ListStore, type RexCli,
@@ -391,16 +391,16 @@ describe.skipIf(!onMac)("Rex.app's host list", () => {
 
 const tailnet: NetworkInfo = {
   kind: "tailscale",
-  hostname: (workspace) => `work-${workspace}`,
-  url: async (workspace) => `https://work-${workspace}.example.ts.net`,
+  hostname: (sandbox) => `work-${sandbox}`,
+  url: async (sandbox) => `https://work-${sandbox}.example.ts.net`,
 }
 
-const sandbox: SandboxHandle = { id: "sb-1", exec: async () => ({ code: 0, stdout: "", stderr: "" }), tunnelUrl: async () => "" }
+const instance: Instance = { id: "sb-1", exec: async () => ({ code: 0, stdout: "", stderr: "" }), tunnelUrl: async () => "" }
 
 const context = (
-  workspace: string,
-  o: { repos?: string[]; repoPanes?: WorkspaceContext["settings"]["repoPanes"]; previewPanes?: WorkspaceContext["settings"]["repoPanes"]; kind?: "dev" | "preview"; network?: NetworkInfo | null; said?: string[] } = {},
-): WorkspaceContext => ({
+  sandbox: string,
+  o: { repos?: string[]; repoPanes?: SandboxContext["settings"]["repoPanes"]; previewPanes?: SandboxContext["settings"]["repoPanes"]; kind?: "dev" | "preview"; network?: NetworkInfo | null; said?: string[] } = {},
+): SandboxContext => ({
   profile: { name: "work", base: "work", dir: "/nowhere" },
   settings: {
     cpu: 2, memoryMiB: 4096, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 1,
@@ -414,7 +414,7 @@ const context = (
   },
   registry: { agents: [], forwards: [], ...(o.network === null ? {} : { network: o.network ?? tailnet }) },
   say: (message) => void o.said?.push(message),
-  workspace: { name: workspace, repo: null, branch: null, workdir: `/work/${o.repos?.[0] ?? "work"}`, repos: o.repos ?? [], firstBoot: false, kind: o.kind ?? "dev", owner: "" },
+  sandbox: { name: sandbox, repo: null, branch: null, workdir: `/work/${o.repos?.[0] ?? "work"}`, repos: o.repos ?? [], firstBoot: false, kind: o.kind ?? "dev", owner: "" },
   state: { get: () => ({}), set: () => {} },
   local: { get: () => ({}), set: () => {} },
   planning: false,
@@ -431,7 +431,7 @@ describe("the rex plugin", () => {
     expect(rex({ channel: "stable" }).image!(context("api"))[0]!.commands[0]).toEndWith("--tarball --channel stable")
   })
 
-  test("a workspace without configured panes gets the steps and no pane files", async () => {
+  test("a sandbox without configured panes gets the steps and no pane files", async () => {
     const guest = (await rex().guest!(context("api", { repos: ["api"], repoPanes: { deployment: [{ label: "dev", command: "make dev" }] } }))) as GuestContribution
     expect(guest.env).toEqual({ SBX_REX: "1", SBX_REX_PORT: "8443", SBX_REX_CHANNEL: "preview" })
     expect(guest.files).toEqual([])
@@ -449,7 +449,7 @@ describe("the rex plugin", () => {
     expect(script("activity", "rex")).toContain('echo "pane:${label:-${tty##*/}} $(( typed > printed ? typed : printed )) $tty"')
   })
 
-  test("the panes of the workspace's repos are listed for the sandbox, each in its repo", async () => {
+  test("the panes of the sandbox's repos are listed for it, each in its repo", async () => {
     const ctx = context("api", {
       repos: ["deployment", "docs", "tools"],
       repoPanes: {
@@ -476,7 +476,7 @@ describe("the rex plugin", () => {
     expect(guest.files).toEqual([])
   })
 
-  test("ready waits for the certificate, then has Rex.app list the workspace", async () => {
+  test("ready waits for the certificate, then has Rex.app list the sandbox", async () => {
     const calls: string[] = []
     const said: string[] = []
     const plugin = rex(
@@ -492,32 +492,32 @@ describe("the rex plugin", () => {
         },
       },
     )
-    // On every boot, whether or not the workspace is being paired.
-    await plugin.ready!(context("api", { said }), sandbox, { pair: false, open: true })
+    // On every boot, whether or not the sandbox is being paired.
+    await plugin.ready!(context("api", { said }), instance, { pair: false, open: true })
     expect(calls).toEqual(["warm https://work-api.example.ts.net:9443", "ensure work-api https://work-api.example.ts.net:9443"])
     expect(said).toEqual(["Rex host work-api added to Rex.app (https://work-api.example.ts.net:9443)"])
 
     // Asked to leave this machine's apps alone: where it is, and nothing touched.
     calls.length = 0
     said.length = 0
-    await plugin.ready!(context("api", { said }), sandbox, { pair: true, open: false })
+    await plugin.ready!(context("api", { said }), instance, { pair: true, open: false })
     expect(calls).toEqual([])
     expect(said).toEqual(["Rex host work-api is at https://work-api.example.ts.net:9443; not added to Rex.app"])
   })
 
   test("info names the host and where it is", async () => {
-    expect(await rex().info!(context("api"), sandbox)).toEqual(["Rex host work-api: https://work-api.example.ts.net:8443"])
+    expect(await rex().info!(context("api"), instance)).toEqual(["Rex host work-api: https://work-api.example.ts.net:8443"])
   })
 
-  test.skipIf(!onMac)("removed and finish take several workspaces out of Rex.app with one relaunch", async () => {
+  test.skipIf(!onMac)("removed and finish take several sandboxes out of Rex.app with one relaunch", async () => {
     const mine = ["a", "b", "c"].map((n) => record(`work-${n}`, `https://work-${n}.example.ts.net:8443`))
     const name = await domain({ formatVersion: 1, records: [mine[0]!, OTHERS()[0]!, mine[1]!, mine[2]!, OTHERS()[1]!] })
     const { hosts, events, read } = fake(name, { running: true })
     const said: string[] = []
     const plugin = rex({}, { hosts, warmTls: async () => {} })
 
-    for (const workspace of ["c", "a", "b"]) await plugin.removed!(context(workspace, { said }))
-    // Nothing happens to the app while workspaces are still being removed.
+    for (const sandbox of ["c", "a", "b"]) await plugin.removed!(context(sandbox, { said }))
+    // Nothing happens to the app while sandboxes are still being removed.
     expect(events).toEqual([])
     expect(said).toEqual([])
 
@@ -534,7 +534,7 @@ describe("the rex plugin", () => {
     expect(said).toHaveLength(1)
   })
 
-  test("finish does nothing when no workspace was removed", async () => {
+  test("finish does nothing when no sandbox was removed", async () => {
     const calls: string[] = []
     const said: string[] = []
     const plugin = rex({}, { hosts: { ensure: async () => void calls.push("ensure"), remove: async () => void calls.push("remove") } })
@@ -552,8 +552,8 @@ describe("the rex plugin", () => {
     for (const network of [null, { ...tailnet, kind: "tunnel" }]) {
       const plugin = rex({}, overrides)
       const ctx = context("api", { network })
-      await plugin.ready!(ctx, sandbox, { pair: true, open: true })
-      expect(await plugin.info!(ctx, sandbox)).toEqual([])
+      await plugin.ready!(ctx, instance, { pair: true, open: true })
+      expect(await plugin.info!(ctx, instance)).toEqual([])
       await plugin.removed!(ctx)
       await plugin.finish!(ctx)
     }

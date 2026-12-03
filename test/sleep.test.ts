@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { Activity, Capability, GuestContribution, ProfileContext, SandboxHandle, WorkspaceContext } from "../src/core/plugin.ts"
+import type { Activity, Capability, GuestContribution, Instance, ProfileContext, SandboxContext } from "../src/core/plugin.ts"
 import { sleep, type SleepOptions } from "../src/plugins/sleep/index.ts"
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-sleep-test-")))
@@ -21,7 +21,7 @@ const PLUGIN = join(import.meta.dir, "../src/plugins/sleep/guest")
 const has = (tool: string, ...args: string[]) => spawnSync(tool, args, { stdio: "ignore" }).status === 0
 
 const context = (capabilities: ReadonlyArray<Capability> = ["snapshots", "snapshots.onExit"], settings = { idleMinutes: 30, timeoutHours: 24 }) =>
-  ({ settings, provider: { name: "fake", capabilities: new Set(capabilities) }, workspace: { name: "api" }, registry: { agents: [], forwards: [] } }) as unknown as WorkspaceContext
+  ({ settings, provider: { name: "fake", capabilities: new Set(capabilities) }, sandbox: { name: "api" }, registry: { agents: [], forwards: [] } }) as unknown as SandboxContext
 const guest = (options: SleepOptions = {}, ctx = context()) => sleep(options).guest!(ctx) as GuestContribution
 
 // ---------------------------------------------------------------- options
@@ -79,13 +79,13 @@ describe("options", () => {
   })
 
   test("doctor and `sbx up` say who does the sleeping", () => {
-    const say = (options: SleepOptions, ctx: ProfileContext) => [(sleep(options).doctor!(ctx) as unknown as Array<{ label: string }>)[0]!.label, (sleep(options).info!(ctx as WorkspaceContext, {} as SandboxHandle) as string[])[0]]
+    const say = (options: SleepOptions, ctx: ProfileContext) => [(sleep(options).doctor!(ctx) as unknown as Array<{ label: string }>)[0]!.label, (sleep(options).info!(ctx as SandboxContext, {} as Instance) as string[])[0]]
     expect(say({ ignore: ["pane:dev"] }, context())).toEqual([
       "sleep: after 30m without use (not counting pane:dev); sandboxes put themselves to sleep",
       "sleeps by itself after 30m without use (not counting pane:dev)",
     ])
     expect(say({}, context(["snapshots"]))).toEqual([
-      "sleep: after 30m without use, by `sbx reap` on this host (fake doesn't snapshot a sandbox when it exits)",
+      "sleep: after 30m without use, by `sbx reap` on this host (fake doesn't snapshot an instance when it exits)",
       "sleeps after 30m without use, when `sbx reap` runs on this host",
     ])
     expect(say({ self: false }, context())[0]).toBe("sleep: after 30m without use, by `sbx reap` on this host")
@@ -202,7 +202,7 @@ describe.skipIf(!has("timeout", "1", "true"))("the activity report", () => {
     expect(report({ quiet: "true", broken: "echo oops >&2; exit 1", odd: "echo soon; echo 'x y z'; echo 12ab", fine: "echo 1700000000" })).toEqual(["fine 1700000000"])
   })
 
-  test("probes see the workspace's settings, whoever asks", () => {
+  test("probes see the sandbox's settings, whoever asks", () => {
     expect(report({ named: '[ "$SBX_NAME" = api ] && echo busy' })).toEqual(["named busy"])
   })
 
@@ -220,11 +220,11 @@ describe.skipIf(!has("timeout", "1", "true"))("the activity report", () => {
 // ---------------------------------------------------------------- the broker's side
 
 describe("what it tells `sbx reap`", () => {
-  /** A sandbox whose rule prints `verdict`, with these settings and a watchdog last seen `silent` seconds ago. */
+  /** An instance whose rule prints `verdict`, with these settings and a watchdog last seen `silent` seconds ago. */
   const asked = (verdict: string, settings = "1 1800 60 20", code = 0) => {
     const commands: string[] = []
-    const sandbox = { id: "sb-1", tunnelUrl: async () => "", exec: async (command: string) => (commands.push(command), { code, stdout: `${verdict}\n${settings}\n`, stderr: "" }) } as SandboxHandle
-    return Promise.resolve(sleep().activity!(context(), sandbox)).then((answer) => ({ answer: answer as Activity, commands }))
+    const instance = { id: "sb-1", tunnelUrl: async () => "", exec: async (command: string) => (commands.push(command), { code, stdout: `${verdict}\n${settings}\n`, stderr: "" }) } as Instance
+    return Promise.resolve(sleep().activity!(context(), instance)).then((answer) => ({ answer: answer as Activity, commands }))
   }
 
   test("it asks the rule inside the sandbox, so both sides decide by the same settings", async () => {
@@ -254,7 +254,7 @@ describe("what it tells `sbx reap`", () => {
     expect((await asked("lifetime 84000 -", "0 1800 60 20")).answer).toEqual({ verdict: "idle", note: "lifetime limit" })
   })
 
-  test("a sandbox that can't be asked (an older boot, a dead shell) gets no opinion", async () => {
+  test("a sandbox that can't be asked (a dead shell, a rule that fails) gets no opinion", async () => {
     expect((await asked("", "", 127)).answer).toBeNull()
     expect((await asked("what", "1 1800 60 20")).answer).toBeNull()
   })

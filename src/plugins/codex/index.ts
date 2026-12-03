@@ -3,7 +3,7 @@
  * - "proxy": through the profile's model proxy on the tailnet, which holds the key or login
  * - "api-key": straight to api.openai.com; the key is a provider secret added at the egress
  */
-import type { Finding, WorkspacePlugin } from "../../core/plugin.ts"
+import type { Finding, SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
@@ -11,17 +11,17 @@ import off from "./guest/off.sh" with { type: "text" }
 export interface CodexOptions {
   /** Model for the first-boot pane and thread. */
   readonly model?: string
-  /** "gateway" is the former name of "proxy". */
-  readonly auth?: "proxy" | "api-key" | "gateway"
+  /** "proxy" (the default): through the model proxy. "api-key": straight to OpenAI. */
+  readonly auth?: "proxy" | "api-key"
   /** For "api-key": the provider secret holding OPENAI_API_KEY (`sbx secret openai`). */
   readonly secret?: string
   /** For "proxy": an OpenAI-compatible endpoint. Default: the profile's model proxy. */
   readonly baseUrl?: string
 }
 
-export const codex = (options: CodexOptions = {}): WorkspacePlugin => {
+export const codex = (options: CodexOptions = {}): SandboxPlugin => {
   const model = options.model ?? "gpt-6.2-sol"
-  const auth = options.auth === "api-key" ? "api-key" : "proxy"
+  const auth = options.auth ?? "proxy"
   const secret = options.secret ?? "sbx-openai"
   return {
     id: "codex",

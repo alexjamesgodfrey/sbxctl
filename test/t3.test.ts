@@ -4,15 +4,15 @@ import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { GuestContribution, SandboxHandle, WorkspaceContext, WorkspacePlugin } from "../src/core/plugin.ts"
+import type { GuestContribution, Instance, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
 import { t3 } from "../src/plugins/t3/index.ts"
 
-const guest = (plugin: WorkspacePlugin) => plugin.guest!({ registry: { agents: [], forwards: [] }, workspace: { name: "api" } } as never) as GuestContribution
+const guest = (plugin: SandboxPlugin) => plugin.guest!({ registry: { agents: [], forwards: [] }, sandbox: { name: "api" } } as never) as GuestContribution
 
-const ctx = { workspace: { name: "api", workdir: "/work/app", repos: ["app"], repo: null, branch: null, firstBoot: false }, registry: { agents: [], forwards: [] } } as unknown as WorkspaceContext
+const ctx = { sandbox: { name: "api", workdir: "/work/app", repos: ["app"], repo: null, branch: null, firstBoot: false }, registry: { agents: [], forwards: [] } } as unknown as SandboxContext
 
-/** A sandbox whose `t3 thread list` prints `threads` (or fails when given null). */
-const sandbox = (threads: unknown[] | null): SandboxHandle => ({
+/** An instance whose `t3 thread list` prints `threads` (or fails when given null). */
+const instance = (threads: unknown[] | null): Instance => ({
   id: "sb-1",
   exec: async () => (threads === null ? { code: 1, stdout: "", stderr: "t3 is down" } : { code: 0, stdout: JSON.stringify(threads), stderr: "" }),
   tunnelUrl: async () => "",
@@ -75,17 +75,17 @@ describe.skipIf(!hasJq)("the activity probe", () => {
 })
 
 describe("the removal guard", () => {
-  const guard = (handle: SandboxHandle | null) => Promise.resolve(t3().beforeRemove!(ctx, handle))
+  const guard = (handle: Instance | null) => Promise.resolve(t3().beforeRemove!(ctx, handle))
 
-  test("an asleep workspace can't be checked, so removing it needs --force", async () => {
+  test("an asleep sandbox can't be checked, so removing it needs --force", async () => {
     expect(await guard(null)).toContain("sbx rm --force api")
   })
 
   test("unarchived threads are named", async () => {
-    expect(await guard(sandbox([{ threadId: "t1", title: "Fix login", archivedAt: null }]))).toContain('"Fix login"')
+    expect(await guard(instance([{ threadId: "t1", title: "Fix login", archivedAt: null }]))).toContain('"Fix login"')
   })
 
   test("with every thread archived, removal goes ahead", async () => {
-    expect(await guard(sandbox([{ threadId: "t1", title: "Fix login", archivedAt: "2026-01-01T00:00:00Z" }]))).toBeNull()
+    expect(await guard(instance([{ threadId: "t1", title: "Fix login", archivedAt: "2026-01-01T00:00:00Z" }]))).toBeNull()
   })
 })

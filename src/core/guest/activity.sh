@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# What is in use in this workspace, one source per line:
+# What is in use in this sandbox, one source per line:
 #
 #   <source> busy       in use right now
 #   <source> <epoch>    last used at that second

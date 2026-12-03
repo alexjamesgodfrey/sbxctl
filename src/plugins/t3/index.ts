@@ -8,7 +8,7 @@ import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { expandHome, run, sleep, sq, STATE_DIR } from "../../core/host.ts"
-import type { SandboxHandle, WorkspaceContext, WorkspacePlugin } from "../../core/plugin.ts"
+import type { Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import postWelcome from "./guest/post-welcome.sh" with { type: "text" }
@@ -21,10 +21,10 @@ export interface T3Options {
   readonly version?: string
   /** Open pairing links in the T3 Code app on this Mac. */
   readonly autoPair?: boolean
-  /** Answer the app's "Add the backend?" prompt for that exact workspace through macOS
+  /** Answer the app's "Add the backend?" prompt for that exact sandbox through macOS
    * accessibility (needs Accessibility permission for the app running sbx). */
   readonly autoConfirm?: boolean
-  /** On a workspace's first boot, start one thread per agent with the welcome prompt. */
+  /** On a sandbox's first boot, start one thread per agent with the welcome prompt. */
   readonly welcomeThreads?: boolean
 }
 
@@ -70,8 +70,8 @@ interface Thread {
   archivedAt?: string | null
 }
 
-const threads = async (ctx: WorkspaceContext, sandbox: SandboxHandle): Promise<Thread[] | null> => {
-  const r = await sandbox.exec(`t3 thread list --json --project ${sq(ctx.workspace.workdir)} ${BASE}`, { timeoutSeconds: 60 })
+const threads = async (ctx: SandboxContext, instance: Instance): Promise<Thread[] | null> => {
+  const r = await instance.exec(`t3 thread list --json --project ${sq(ctx.sandbox.workdir)} ${BASE}`, { timeoutSeconds: 60 })
   if (r.code !== 0) return null
   try {
     return JSON.parse(r.stdout) as Thread[]
@@ -80,28 +80,28 @@ const threads = async (ctx: WorkspaceContext, sandbox: SandboxHandle): Promise<T
   }
 }
 
-export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): WorkspacePlugin => {
+export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): SandboxPlugin => {
   const autoPair = options.autoPair ?? true
   const autoConfirm = options.autoConfirm ?? true
   let version: string | undefined
   // "auto" with no desktop app to go by is "": the sandbox then keeps the version it has.
   const pinned = () => (version ??= (options.version ?? "auto") === "auto" ? (overrides.desktopVersion ?? desktopVersion)() : options.version!)
 
-  const desktopSessions = async (sandbox: SandboxHandle) =>
-    Number((await sandbox.exec(`t3 auth session list ${BASE} 2>/dev/null | grep -c '| desktop |'`, { timeoutSeconds: 30 })).stdout.trim() || 0)
+  const desktopSessions = async (instance: Instance) =>
+    Number((await instance.exec(`t3 auth session list ${BASE} 2>/dev/null | grep -c '| desktop |'`, { timeoutSeconds: 30 })).stdout.trim() || 0)
 
   /** Mint a pairing link and, on a Mac running T3 Code, open it so T3 adds the environment. */
-  const pair = async (ctx: WorkspaceContext, sandbox: SandboxHandle, open: boolean, retry = true): Promise<void> => {
-    const { name } = ctx.workspace
+  const pair = async (ctx: SandboxContext, instance: Instance, open: boolean, retry = true): Promise<void> => {
+    const { name } = ctx.sandbox
     const network = ctx.registry.network
     const label = network?.hostname(name) ?? name
-    const before = await desktopSessions(sandbox)
-    const r = await sandbox.exec(`t3 pair ${network?.kind === "tailscale" ? "--tailscale" : ""} --ttl 15m --label ${sq(`sbx ${name}`)} ${BASE} 2>&1`)
+    const before = await desktopSessions(instance)
+    const r = await instance.exec(`t3 pair ${network?.kind === "tailscale" ? "--tailscale" : ""} --ttl 15m --label ${sq(`sbx ${name}`)} ${BASE} 2>&1`)
     const found = /^Pairing URL:\s*(\S+)/m.exec(r.stdout)
     if (r.code !== 0 || !found) return ctx.say(`pairing failed:\n${r.stdout}${r.stderr}`)
     let pairingUrl = found[1]!
     // Behind a tunnel the server only knows its loopback address; point the link at the tunnel.
-    if (network && network.kind !== "tailscale") pairingUrl = pairingUrl.replace(/^https?:\/\/[^/#?]+/, await network.url(name, sandbox))
+    if (network && network.kind !== "tailscale") pairingUrl = pairingUrl.replace(/^https?:\/\/[^/#?]+/, await network.url(name, instance))
     const appLink = `t3code://pair?pairingUrl=${encodeURIComponent(pairingUrl)}`
 
     if (open && autoPair && process.platform === "darwin" && (await run("open", [appLink])).code === 0) {
@@ -112,12 +112,12 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Worksp
         if (result === "clicked") {
           // Confirming only starts T3's pairing; make sure it actually connected.
           for (let i = 0; i < 10; i++) {
-            if ((await desktopSessions(sandbox)) > before) return ctx.say(`added ${label} to T3 Code (confirmed its prompt for ${origin})`)
+            if ((await desktopSessions(instance)) > before) return ctx.say(`added ${label} to T3 Code (confirmed its prompt for ${origin})`)
             await sleep(3000)
           }
           if (retry) {
             ctx.say("T3 Code didn't finish pairing; trying once more")
-            return pair(ctx, sandbox, open, false)
+            return pair(ctx, instance, open, false)
           }
           return ctx.say(`T3 Code confirmed the prompt but didn't pair; run \`sbx pair ${name}\``)
         }
@@ -129,11 +129,11 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Worksp
     }
     // Only links were shown: whether it ended up in T3 Code is not known to sbx.
     if (ctx.local.get().paired !== true) ctx.local.set({ paired: false })
-    console.log(`\nPair this workspace in T3 Code (valid 15 minutes): open\n  ${appLink}\nor paste into Add environment:\n  ${pairingUrl}`)
+    console.log(`\nPair this sandbox in T3 Code (valid 15 minutes): open\n  ${appLink}\nor paste into Add environment:\n  ${pairingUrl}`)
   }
 
   /** A new node's HTTPS certificate may still be on its way; wait so the first client doesn't fail. */
-  const warmTls = async (ctx: WorkspaceContext, url: string, timeoutSeconds = 90) => {
+  const warmTls = async (ctx: SandboxContext, url: string, timeoutSeconds = 90) => {
     const deadline = Date.now() + timeoutSeconds * 1000
     while (Date.now() < deadline) {
       // Only a real HTTPS response counts: a new node can hang (not just fail) mid-issuance.
@@ -152,7 +152,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Worksp
       env: {
         SBX_T3_VERSION: pinned(),
         SBX_T3_PROVIDERS: ctx.registry.agents.map((a) => a.t3Provider).filter(Boolean).join(" "),
-        SBX_T3_LABEL: ctx.registry.network?.hostname(ctx.workspace.name) ?? ctx.workspace.name,
+        SBX_T3_LABEL: ctx.registry.network?.hostname(ctx.sandbox.name) ?? ctx.sandbox.name,
         SBX_WELCOME_THREADS: (options.welcomeThreads ?? true) ? "1" : "0",
       },
       steps: [
@@ -162,15 +162,15 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Worksp
         { kind: "activity", name: "t3", script: activity },
       ],
     }),
-    ready: async (ctx, sandbox, { pair: wanted, open }) => {
+    ready: async (ctx, instance, { pair: wanted, open }) => {
       if (!wanted) return
       const network = ctx.registry.network
-      if (network?.kind === "tailscale") await warmTls(ctx, await network.url(ctx.workspace.name, sandbox))
-      await pair(ctx, sandbox, open)
+      if (network?.kind === "tailscale") await warmTls(ctx, await network.url(ctx.sandbox.name, instance))
+      await pair(ctx, instance, open)
     },
     // Transcripts are copied to the broker host, so they survive `sbx rm`.
-    beforeSleep: async (ctx, sandbox) => {
-      const r = await sandbox.exec(`t3 thread list --json --project ${sq(ctx.workspace.workdir)} ${BASE}`, { timeoutSeconds: 60 })
+    beforeSleep: async (ctx, instance) => {
+      const r = await instance.exec(`t3 thread list --json --project ${sq(ctx.sandbox.workdir)} ${BASE}`, { timeoutSeconds: 60 })
       if (r.code !== 0) return
       let list: Thread[]
       try {
@@ -178,33 +178,33 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Worksp
       } catch {
         return
       }
-      const dest = join(STATE_DIR, "archive", ctx.workspace.name)
+      const dest = join(STATE_DIR, "archive", ctx.sandbox.name)
       mkdirSync(dest, { recursive: true })
       writeFileSync(join(dest, "threads.json"), r.stdout)
       for (const thread of list) {
         if (!thread.threadId) continue
-        const shown = await sandbox.exec(`t3 thread show ${sq(thread.threadId)} ${BASE} 2>&1`, { timeoutSeconds: 60 })
+        const shown = await instance.exec(`t3 thread show ${sq(thread.threadId)} ${BASE} 2>&1`, { timeoutSeconds: 60 })
         if (shown.code === 0) writeFileSync(join(dest, `${thread.threadId}.txt`), shown.stdout)
       }
     },
     // Once the sandbox is gone, T3 can never archive its threads (its server is what archives),
     // and they linger in the sidebar as an offline environment.
-    beforeRemove: async (ctx, sandbox) => {
-      const { name } = ctx.workspace
-      if (!sandbox) {
+    beforeRemove: async (ctx, instance) => {
+      const { name } = ctx.sandbox
+      if (!instance) {
         return `${name} is asleep, so sbx can't check for unarchived threads. \`sbx up ${name}\`, archive its threads in T3, then \`sbx rm ${name}\` (or \`sbx rm --force ${name}\`).`
       }
-      const open = ((await threads(ctx, sandbox)) ?? []).filter((t) => !t.archivedAt)
+      const open = ((await threads(ctx, instance)) ?? []).filter((t) => !t.archivedAt)
       if (!open.length) return null
       const titles = open.slice(0, 5).map((t) => JSON.stringify(t.title ?? t.threadId)).join(", ")
       return `${name} still has ${open.length} unarchived thread(s) in T3 (${titles}). Archive them in T3 first, or \`sbx rm --force ${name}\`.`
     },
     removed: (ctx) => {
-      const label = ctx.registry.network?.hostname(ctx.workspace.name) ?? ctx.workspace.name
+      const label = ctx.registry.network?.hostname(ctx.sandbox.name) ?? ctx.sandbox.name
       // T3 Code has no way to remove a saved connection for you. Say so unless sbx knows it only
-      // ever printed links for this workspace.
+      // ever printed links for this sandbox.
       const hint = ctx.local.get().paired === false ? "" : ` In T3: Settings → Connections → remove ${label} (T3 can't do this for you).`
-      ctx.say(`transcripts kept in ${join(STATE_DIR, "archive", ctx.workspace.name)}.${hint}`)
+      ctx.say(`transcripts kept in ${join(STATE_DIR, "archive", ctx.sandbox.name)}.${hint}`)
     },
   }
 }

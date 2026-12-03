@@ -75,7 +75,6 @@ extends = "mine"
 shared = true
 [profiles.app.sandbox]
 docker = true
-[profiles.app.workspace]
 ports = [{ name = "web", port = 3000 }]
 image = ["RUN apt-get install -y musl-tools"]
 [profiles.app.repo.app]
@@ -320,10 +319,10 @@ describe("a repo's profile on top of yours", () => {
   test("what a repo may name as a repo is a repo: nothing git would take for an option", async () => {
     userToml()
     for (const [setting, bad] of [['repo = "--upload-pack=touch /tmp/x #://"', "--upload-pack=touch /tmp/x #://"], ['repos = ["acme/ok", "-o/x"]', "-o/x"]] as const) {
-      const root = trusted({ "config.toml": REPO_TOML.replace("[profiles.app.workspace]", `[profiles.app.workspace]\n${setting}`) })
+      const root = trusted({ "config.toml": REPO_TOML.replace("[profiles.app.sandbox]", `[profiles.app.sandbox]\n${setting}`) })
       expect(await refusal(async () => (await loadRoot(root)).profile("app"))).toBe(`profile app: a repo is "owner/name" or a git URL, not ${JSON.stringify(bad)}`)
     }
-    const fine = trusted({ "config.toml": REPO_TOML.replace("[profiles.app.workspace]", '[profiles.app.workspace]\nrepo = "git@github.com:acme/other.git"\nrepos = ["acme/tools", "https://example.com/x/y.git"]') })
+    const fine = trusted({ "config.toml": REPO_TOML.replace("[profiles.app.sandbox]", '[profiles.app.sandbox]\nrepo = "git@github.com:acme/other.git"\nrepos = ["acme/tools", "https://example.com/x/y.git"]') })
     expect((await loadRoot(fine)).profile("app").settings).toMatchObject({ repo: "git@github.com:acme/other.git", repos: ["acme/tools", "https://example.com/x/y.git"] })
   })
 
@@ -350,7 +349,7 @@ export default defineConfig({ profiles: { app: { extends: "mine", shared: true, 
     expect(app.provider.description).toBe(mine.provider.description)
     // The same plugins in the same places, with the repo's sleep where yours was, and Docker added.
     expect(ids(app)).toEqual([...ids(mine), "docker"])
-    const sleepOf = (profile: ProfileConfig) => (profile.plugins.find((p) => p.id === "sleep")!.guest!({ settings: profile.settings, provider: { capabilities: new Set() }, workspace: { kind: "dev" } } as never) as { env: Record<string, string> }).env
+    const sleepOf = (profile: ProfileConfig) => (profile.plugins.find((p) => p.id === "sleep")!.guest!({ settings: profile.settings, provider: { capabilities: new Set() }, sandbox: { kind: "dev" } } as never) as { env: Record<string, string> }).env
     expect(sleepOf(mine).SBX_SLEEP_IDLE_SECONDS).toBe("1800")
     expect(sleepOf(app).SBX_SLEEP_IDLE_SECONDS).toBe("300")
     expect(app.settings).toMatchObject({ cpu: 8, memoryMiB: mine.settings.memoryMiB, repo: "acme/app", ports: [{ name: "web", port: 3000 }] })
@@ -405,7 +404,7 @@ export default defineConfig({ profiles: { app: { extends: "mine", shared: true, 
     }
   })
 
-  test("a workspace of a repo's profile may run that repo's own setup script, and no other profile's may", async () => {
+  test("a sandbox of a repo's profile may run that repo's own setup script, and no other profile's may", async () => {
     userToml()
     const root = checkout({ "config.toml": REPO_TOML }, "git@github.com:acme/app.git")
     repo.trust(source(root), ["app"])
@@ -420,7 +419,7 @@ export default defineConfig({ profiles: { app: { extends: "mine", shared: true, 
       const engine = await Effect.runPromise(makeEngine(profile, new Store(":memory:")).pipe(Effect.provide(provider.layer)))
       return (await Effect.runPromise(engine.plan("x"))).guest.env.SBX_OWN_SETUP
     }
-    // The repo whose config was trusted, by its directory name in the workspace.
+    // The repo whose config was trusted, by its directory name in the sandbox.
     expect(await own("app")).toBe("app")
     expect(await own("mine")).toBe("")
   })

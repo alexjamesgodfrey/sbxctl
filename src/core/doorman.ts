@@ -1,11 +1,11 @@
 /**
- * The doorman (`sbx doorman`): a small web server that wakes a workspace when someone opens its
- * link, and sends the browser on to it once it is up. A sleeping workspace can't answer for
+ * The doorman (`sbx doorman`): a small web server that wakes a sandbox when someone opens its
+ * link, and sends the browser on to it once it is up. A sleeping sandbox can't answer for
  * itself, so a link that should work at any time has to point at something that is always on.
  *
- *   GET /             the workspaces this machine knows, each with its link
+ *   GET /             the sandboxes this machine knows, each with its link
  *   GET /NAME         wake NAME if it is asleep; then on to its first published port, or to
- *                     the workspace itself when it publishes none
+ *                     the sandbox itself when it publishes none
  *   GET /NAME/PORT    the same, on to the published port called PORT
  *
  * It only ever wakes: nothing else can be done through it. It listens on loopback, and whoever
@@ -13,11 +13,11 @@
  */
 
 export interface Door {
-  /** Where the workspace and its published ports are reached; fails while it is not running. */
+  /** Where the sandbox and its published ports are reached; fails while it is not running. */
   readonly urls: (name: string) => Promise<ReadonlyArray<{ readonly name: string; readonly url: string }>>
   /** Wake it. Resolves when it is up. */
   readonly wake: (name: string) => Promise<void>
-  /** The workspaces to list, read fresh. */
+  /** The sandboxes to list, read fresh. */
   readonly list: () => Promise<ReadonlyArray<{ readonly name: string; readonly status: string; readonly kind: string; readonly owner: string }>>
 }
 
@@ -39,7 +39,7 @@ export const doorman = (door: Door, now: () => number = Date.now) => {
   /** Looks under way: requests that arrive together share one, and so start one wake at most. */
   const looking = new Map<string, Promise<Urls | "waking" | { readonly missing: string }>>()
 
-  /** Where the workspace is, if it is up; else see to it that it is being woken. */
+  /** Where the sandbox is, if it is up; else see to it that it is being woken. */
   const look = (name: string) => {
     const under = looking.get(name)
     if (under) return under
@@ -47,7 +47,7 @@ export const doorman = (door: Door, now: () => number = Date.now) => {
       .urls(name)
       .catch((cause: unknown) => {
         const why = cause instanceof Error ? cause.message : String(cause)
-        if (/^no workspace named /.test(why)) return { missing: why }
+        if (/^no sandbox named /.test(why)) return { missing: why }
         const entry: { since: number; error?: string } = { since: now() }
         waking.set(name, entry)
         door.wake(name).then(
@@ -65,10 +65,10 @@ export const doorman = (door: Door, now: () => number = Date.now) => {
     const [name = "", port] = new URL(request.url).pathname.split("/").filter(Boolean)
     if (request.method !== "GET") return new Response("only GET\n", { status: 405 })
     if (!name) {
-      const rows = (await door.list()).map((ws) => `<li><a href="/${ws.name}">${ws.name}</a> · ${ws.status}${ws.kind === "preview" ? " · preview" : ""}${ws.owner ? ` · ${escape(ws.owner)}` : ""}</li>`)
-      return page("Workspaces", rows.length ? `<ul>${rows.join("")}</ul><p>A link wakes its workspace if it is asleep.</p>` : "<p>None yet.</p>")
+      const rows = (await door.list()).map((sandbox) => `<li><a href="/${sandbox.name}">${sandbox.name}</a> · ${sandbox.status}${sandbox.kind === "preview" ? " · preview" : ""}${sandbox.owner ? ` · ${escape(sandbox.owner)}` : ""}</li>`)
+      return page("Sandboxes", rows.length ? `<ul>${rows.join("")}</ul><p>A link wakes its sandbox if it is asleep.</p>` : "<p>None yet.</p>")
     }
-    if (!NAME_RE.test(name)) return new Response("no such workspace\n", { status: 404 })
+    if (!NAME_RE.test(name)) return new Response("no such sandbox\n", { status: 404 })
 
     const state = waking.get(name)
     if (state?.error) {
@@ -79,7 +79,7 @@ export const doorman = (door: Door, now: () => number = Date.now) => {
       const found = await look(name)
       if (typeof found === "object" && "missing" in found) return new Response(`${found.missing}\n`, { status: 404 })
       if (found !== "waking") {
-        const target = port ? found.find((u) => u.name === port) : (found.find((u) => u.name !== "workspace") ?? found[0])
+        const target = port ? found.find((u) => u.name === port) : (found.find((u) => u.name !== "sandbox") ?? found[0])
         if (!target) return new Response(`${name} publishes no port called ${port}\n`, { status: 404 })
         return new Response(null, { status: 302, headers: { location: target.url, "cache-control": "no-store" } })
       }

@@ -14,7 +14,7 @@ import { join, resolve } from "node:path"
 import { Effect } from "effect"
 import { parse } from "smol-toml"
 import type { ProfileConfig } from "../src/core/config.ts"
-import type { Capability, WorkspacePlugin } from "../src/core/plugin.ts"
+import type { Capability, SandboxPlugin } from "../src/core/plugin.ts"
 import { SbxError } from "../src/core/provider.ts"
 import { ALL_CAPABILITIES, fakeProvider } from "./fake-provider.ts"
 
@@ -79,7 +79,7 @@ const root = (text: string) => {
 }
 
 const ids = (profile: ProfileConfig) => profile.plugins.map((p) => p.id)
-const plugin = (id: string, more: Partial<WorkspacePlugin> = {}): WorkspacePlugin => ({ id, kind: "feature", ...more })
+const plugin = (id: string, more: Partial<SandboxPlugin> = {}): SandboxPlugin => ({ id, kind: "feature", ...more })
 
 /**
  * An engine for `profile` on the fake provider, with only the plugins named: what those make of
@@ -184,17 +184,17 @@ describe("config.toml", () => {
   })
 
   test("profiles do not leak into each other", () => {
-    const text = CFG + '[profiles.personal.workspace]\nrepos = ["me/dotfiles"]\n'
+    const text = CFG.replace("[profiles.personal.sandbox]", '[profiles.personal.sandbox]\nrepos = ["me/dotfiles"]')
     const file = parse(text) as Record<string, any>
     const builtIn = structuredClone(DEFAULTS)
 
     const personal = layered(file, "personal")
     expect(personal.models!.anthropic_base_url).toBe("https://elsewhere:8318")
-    expect(personal.workspace!.repos).toEqual(["me/dotfiles"])
+    expect(personal.sandbox!.repos).toEqual(["me/dotfiles"])
     // Scribble all over one profile's sections...
     personal.models!.anthropic_base_url = "mutated"
     personal.models!.tailnet_forwards.push("mutated:1")
-    personal.workspace!.repos.push("mutated/repo")
+    personal.sandbox!.repos.push("mutated/repo")
     personal.sandbox!.cpu = 99
     personal.rex!.port = 1
 
@@ -202,11 +202,11 @@ describe("config.toml", () => {
     const work = layered(file, "work")
     expect(work.models).toMatchObject({ anthropic_base_url: "https://models:8318", tailnet_forwards: [] })
     expect(work.rex!.port).toBe(8443)
-    expect(work.workspace!.repos).toEqual([])
+    expect(work.sandbox!.repos).toEqual([])
     expect(work.sandbox!.cpu).toBe(2)
     expect(work.sandbox!.memory).toBe(8192) // personal's own memory setting stayed personal's
     expect(layered(file, "personal").models!.anthropic_base_url).toBe("https://elsewhere:8318")
-    expect(layered(file, "personal").workspace!.repos).toEqual(["me/dotfiles"])
+    expect(layered(file, "personal").sandbox!.repos).toEqual(["me/dotfiles"])
     expect(DEFAULTS).toEqual(builtIn)
 
     // The same through a loaded file: a resolved profile is nobody else's object.
@@ -254,7 +254,7 @@ describe("config.toml", () => {
     const tunnel = root(modal + '[profiles.solo.network]\nmode = "tunnel"\ntunnel_allow_cidrs = ["203.0.113.7/32"]\n').profile("solo")
     expect(tunnel.plugins[0]).toMatchObject({ id: "tunnel", kind: "network", requires: ["tunnels"] })
     expect(ids(tunnel)).not.toContain("tailscale")
-    // Rex reaches workspaces over the tailnet only.
+    // Rex reaches sandboxes over the tailnet only.
     expect(ids(tunnel)).not.toContain("rex")
     expect(ids(tailnet)).toContain("rex")
   })
@@ -263,14 +263,14 @@ describe("config.toml", () => {
     const plain = root(BASE).profile("a")
     expect(ids(plain)).not.toContain("docker")
     expect(plain.settings.runtime).toBeUndefined()
-    expect((await Effect.runPromise((await engineWith(plain, ["docker"])).plan("x"))).sandbox.runtime).toBeUndefined()
+    expect((await Effect.runPromise((await engineWith(plain, ["docker"])).plan("x"))).spec.runtime).toBeUndefined()
 
     // Nothing says "vm" in the file: the docker plugin asks for it.
     const docker = root(BASE + "[profiles.a.sandbox]\ndocker = true\n").profile("a")
     expect(docker.settings.runtime).toBeUndefined()
     expect(docker.plugins.find((p) => p.id === "docker")).toMatchObject({ kind: "feature", requires: ["runtime.vm"] })
     const plan = await Effect.runPromise((await engineWith(docker, ["docker"])).plan("x"))
-    expect(plan.sandbox.runtime).toBe("vm")
+    expect(plan.spec.runtime).toBe("vm")
     expect(plan.image.steps.map((s) => s.id)).toContain("docker")
     expect(plan.guest.files).toContain("/run/sbx/boot.d/30-docker.sh")
 
@@ -278,8 +278,6 @@ describe("config.toml", () => {
     expect(root(BASE + '[profiles.a.sandbox]\ndocker = true\nruntime = "vm"\n').profile("a").settings.runtime).toBe("vm")
     expect(refusal(() => root(BASE + '[profiles.a.sandbox]\ndocker = true\nruntime = "gvisor"\n').profile("a"))).toBe('profile a: [sandbox] docker = true needs runtime = "vm", not "gvisor"')
     expect(refusal(() => root(BASE + '[profiles.a.models]\ncodex_auth = "key"\n').profile("a"))).toBe('profile a: [models] codex_auth is "proxy" or "api-key", not "key"')
-    // The former name of "proxy" still loads.
-    expect(ids(root(BASE + '[profiles.a.models]\ncodex_auth = "gateway"\n').profile("a"))).toContain("codex")
     // Without docker a runtime is just a setting.
     expect(root(BASE + '[profiles.a.sandbox]\nruntime = "gvisor"\n').profile("a").settings.runtime).toBe("gvisor")
 
@@ -313,11 +311,11 @@ describe("config.toml", () => {
     expect(root('[defaults.git]\nname = "Team"\n' + BASE + '[profiles.a.git]\nemail = "me@work.example"\n').profile("a").settings.git).toEqual({ name: "Team", email: "me@work.example" })
   })
 
-  test("the remaining sandbox and workspace settings map onto the profile", () => {
+  test("the remaining [sandbox] settings map onto the profile", () => {
     const profile = root(
       BASE +
         '[profiles.a.sandbox]\ncpu = 8.0\nmemory = 32768\ntimeout_hours = 12\nidle_minutes = 5\nkeep_snapshots = 4\nregion = "us-east"\n' +
-        '[profiles.a.workspace]\nrepo = "acme/api"\nrepos = ["acme/web", "https://git.example/tools.git"]\n' +
+        'repo = "acme/api"\nrepos = ["acme/web", "https://git.example/tools.git"]\n' +
         '[defaults.welcome]\nenabled = false\n[profiles.a.welcome]\nprompt = "say hi"\n',
     ).profile("a")
     expect(profile.settings).toMatchObject({
@@ -539,13 +537,13 @@ export default {
 }
 `,
     )
-    // A workspace that exists already, in the profile that is not the default.
+    // A sandbox that exists already, in the profile that is not the default.
     const seed = join(TMP, "seed-state.ts")
     writeFileSync(seed, `import { Store } from ${JSON.stringify(join(REPO, "src/core/state.ts"))}\nnew Store().create("t2", "work", null, null, "/work/work")\n`)
     expect(bun(seed)).toEqual({ code: 0, stdout: "", stderr: "" })
   })
 
-  test("an existing workspace's own profile, whatever the default is", () => {
+  test("an existing sandbox's own profile, whatever the default is", () => {
     expect(planned("t2")).toBe("work")
     expect(planned("t2", "-p", "work")).toBe("work")
   })
@@ -554,14 +552,14 @@ export default {
     expect(planned("new", "-p", "work")).toBe("work")
     expect(planned("new", "--profile=work")).toBe("work")
     const before = sbx("--profile", "work", "plan", "new", "--json")
-    expect(JSON.parse(before.stdout)).toMatchObject({ workspace: "new", profile: "work", provider: "Fake fake-work" })
+    expect(JSON.parse(before.stdout)).toMatchObject({ sandbox: "new", profile: "work", provider: "Fake fake-work" })
   })
 
   test("else the configuration's default profile", () => {
     expect(planned("new")).toBe("personal")
   })
 
-  test("asking for a workspace in a profile it does not belong to is refused", () => {
+  test("asking for a sandbox in a profile it does not belong to is refused", () => {
     const done = sbx("plan", "t2", "-p", "personal", "--json")
     expect(done.code).toBe(1)
     expect(done.stdout).toBe("")

@@ -92,7 +92,7 @@ const commonDir = (root: string): string => {
 }
 
 /** What a repo's `config.toml` may set and still be trusted once: nothing outside the sandbox. */
-export const SANDBOX_ONLY = ["extends", "shared", "workspace", "repo", "preview", "sleep", "sandbox", "welcome", "agents"]
+export const SANDBOX_ONLY = ["extends", "shared", "sandbox", "repo", "preview", "sleep", "welcome", "agents"]
 
 /**
  * Why a config is trusted only as it is, or null when trusting it once is enough (see above).

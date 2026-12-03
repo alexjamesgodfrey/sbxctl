@@ -3,7 +3,7 @@
  * login; the sandbox only has a placeholder token. Without one it is installed but has no
  * credentials.
  */
-import type { WorkspacePlugin } from "../../core/plugin.ts"
+import type { SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
@@ -15,7 +15,7 @@ export interface ClaudeOptions {
   readonly baseUrl?: string
 }
 
-export const claude = (options: ClaudeOptions = {}): WorkspacePlugin => {
+export const claude = (options: ClaudeOptions = {}): SandboxPlugin => {
   const model = options.model ?? "claude-opus-5-5"
   return {
     id: "claude",

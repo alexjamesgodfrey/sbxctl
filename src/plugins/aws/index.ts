@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { run } from "../../core/host.ts"
 import { fileStep } from "../../core/image.ts"
-import type { Capability, Finding, ImageSpec, ImageStep, ProfileContext, WorkspacePlugin } from "../../core/plugin.ts"
+import type { Capability, Finding, ImageSpec, ImageStep, ProfileContext, SandboxPlugin } from "../../core/plugin.ts"
 import { generateCa } from "./ca.ts"
 import edge from "./edge/edge.py" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
@@ -65,7 +65,7 @@ const EDGE_IMAGE: ImageSpec = {
 export const caCertificatePath = (ctx: ProfileContext) => join(ctx.profile.dir, "edge-ca.crt")
 
 /** `aws`, with the runner of local commands (the `aws` CLI) given: tests pass a fake. */
-export const awsWith = (options: AwsOptions, exec: Exec): WorkspacePlugin => {
+export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
   const roleArn = options.roleArn || undefined
   const secret = options.secret ?? "sbx-aws"
   const region = options.region ?? "us-west-2"
@@ -109,8 +109,8 @@ export const awsWith = (options: AwsOptions, exec: Exec): WorkspacePlugin => {
           mkdirSync(dirname(path), { recursive: true })
           writeFileSync(path, ca.certificate)
           ctx.say(`edge CA certificate at ${path}; the private key exists only in ${ctx.provider.description} secret ${caSecret}`)
-          // The edge uses the new CA from its next start, and a workspace trusts it from its next boot.
-          if (rotating) ctx.say("workspaces that are awake keep working with the old CA until they sleep; each picks the new one up on its next wake")
+          // The edge uses the new CA from its next start, and a sandbox trusts it from its next boot.
+          if (rotating) ctx.say("sandboxes that are awake keep working with the old CA until they sleep; each picks the new one up on its next wake")
         },
       },
       {
@@ -176,7 +176,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): WorkspacePlugin => {
 
     sandbox: (ctx) => {
       // A first boot builds the image; without the certificate it would trust no edge, for good.
-      if (ctx.workspace.firstBoot && !ctx.planning && !existsSync(caCertificatePath(ctx))) {
+      if (ctx.sandbox.firstBoot && !ctx.planning && !existsSync(caCertificatePath(ctx))) {
         throw new Error(`profile ${ctx.profile.base} has no edge CA yet: run \`sbx init -p ${ctx.profile.base}\` first`)
       }
       return {
@@ -197,7 +197,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): WorkspacePlugin => {
             command: ["python3", "/opt/sbx/edge.py"],
             env: {
               SBX_INTERCEPT: intercept.join(","),
-              SBX_NAME: ctx.workspace.name,
+              SBX_NAME: ctx.sandbox.name,
               AWS_REGION: region,
               // With a role, the sidecar trades its own identity token for short-lived credentials.
               ...(roleArn ? { AWS_ROLE_ARN: roleArn } : {}),
@@ -212,7 +212,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): WorkspacePlugin => {
 
     guest: (ctx) => ({
       env: { SBX_INTERCEPT: intercept.join(","), SBX_EDGE_HOSTS: awsStaticHosts(region).join(" ") },
-      // Also given at boot, not only baked into the image: a workspace whose snapshot predates the
+      // Also given at boot, not only baked into the image: a sandbox whose snapshot predates the
       // plugin, or a rotated CA, is brought up to date by the boot step.
       files: [
         { path: "/run/sbx/aws/nss_sbx.c", content: nss },
@@ -226,4 +226,4 @@ export const awsWith = (options: AwsOptions, exec: Exec): WorkspacePlugin => {
   }
 }
 
-export const aws = (options: AwsOptions = {}): WorkspacePlugin => awsWith(options, run)
+export const aws = (options: AwsOptions = {}): SandboxPlugin => awsWith(options, run)

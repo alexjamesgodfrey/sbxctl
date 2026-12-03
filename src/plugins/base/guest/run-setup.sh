@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the workspace's setup scripts, with a log and a status record:
+# Runs the sandbox's setup scripts, with a log and a status record:
 #
 #   /run/sbx/setup/profile.sh            yours, uploaded by the broker: in /root
 #   /work/<repo>/.sbxctl/setup.sh        the repo's own, as checked out here: in /work/<repo>.
@@ -13,7 +13,7 @@
 set -uo pipefail
 log=/var/log/sbx-setup.log
 { echo; echo "===== sbx setup $(date -u +%FT%TZ)"; } >>"$log"
-# Same environment at boot and from `sbx setup`: the workspace's SBX_* settings.
+# Same environment at boot and from `sbx setup`: the sandbox's SBX_* settings.
 [ -f /var/lib/sbx/sbx.env ] && { set -a; . /var/lib/sbx/sbx.env; set +a; }
 rc=0
 ran=0

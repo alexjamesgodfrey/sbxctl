@@ -1,12 +1,12 @@
 /**
- * Neovim in every workspace, with `vim` and `vi` pointing at it and your config copied from the
- * broker host on each boot (so edits to it reach existing workspaces). It is also the editor
+ * Neovim in every sandbox, with `vim` and `vi` pointing at it and your config copied from the
+ * broker host on each boot (so edits to it reach existing sandboxes). It is also the editor
  * pane of the first-boot terminal layout.
  */
 import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import { expandHome } from "../../core/host.ts"
-import type { GuestFile, WorkspacePlugin } from "../../core/plugin.ts"
+import type { GuestFile, SandboxPlugin } from "../../core/plugin.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import nvimSh from "./guest/nvim.sh" with { type: "text" }
 
@@ -16,7 +16,7 @@ export interface NvimOptions {
   readonly config?: string
 }
 
-export const nvim = (options: NvimOptions = {}): WorkspacePlugin => {
+export const nvim = (options: NvimOptions = {}): SandboxPlugin => {
   const version = options.version ?? "0.12.4"
   const configDir = expandHome(options.config ?? "~/.config/nvim")
   return {
@@ -40,7 +40,7 @@ export const nvim = (options: NvimOptions = {}): WorkspacePlugin => {
         const tar = spawnSync("tar", ["-czf", "-", "--exclude", ".git", "-C", configDir, "."], { maxBuffer: 64 * 1024 * 1024 })
         if (tar.status === 0) files.push({ path: "/run/sbx/nvim-config.tgz.b64", content: tar.stdout.toString("base64") })
       } else if (!ctx.planning) {
-        ctx.say(`no nvim config at ${configDir}; workspaces get plain nvim`)
+        ctx.say(`no nvim config at ${configDir}; sandboxes get plain nvim`)
       }
       return {
         env: { SBX_NVIM: "1", SBX_NVIM_VERSION: version },

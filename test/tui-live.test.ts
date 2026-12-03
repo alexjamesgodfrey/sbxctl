@@ -1,6 +1,6 @@
 /**
  * The TUI's real dependencies (src/tui/live.ts, src/tui/inspect.ts), as far as they can be
- * tried without a workspace: the script that reads one is run here with bash against a temp
+ * tried without a sandbox: the script that reads one is run here with bash against a temp
  * directory and stand-in `t3` and `docker` commands, and the CLI is only ever asked for its help.
  */
 import { afterAll, describe, expect, test } from "bun:test"
@@ -43,7 +43,7 @@ const inspect = (root: string) => {
   return result.stdout
 }
 
-describe("reading a workspace", () => {
+describe("reading a sandbox", () => {
   test("the script moves cleanly, so the test runs what the sandbox runs", () => {
     expect(INSPECT_SCRIPT).toContain("cat /run/sbx/state")
     expect(INSPECT_SCRIPT).toContain("cat /var/lib/sbx/setup-status")
@@ -109,8 +109,8 @@ echo '{"Names":"api-redis-1","Image":"redis:7","Status":"Up 5 minutes (healthy)"
   test("finds the answer among other output, and says so when there is none", () => {
     const answer = '{"state":"cmVhZHkK","setup":"","threads":"W10=","docker":false,"containers":""}'
     expect(parseInspect(`a line a boot step printed\n${answer}\n`)).toEqual({ boot: "ready", setup: null, threads: [], containers: null })
-    expect(() => parseInspect("sbx: api is asleep\n")).toThrow("the workspace did not answer the read")
-    expect(() => parseInspect("")).toThrow("the workspace did not answer the read")
+    expect(() => parseInspect("sbx: api is asleep\n")).toThrow("the sandbox did not answer the read")
+    expect(() => parseInspect("")).toThrow("the sandbox did not answer the read")
   })
 })
 
