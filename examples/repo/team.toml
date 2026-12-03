@@ -1,0 +1,49 @@
+# <repo>/.sbxctl/config.toml for a team: a profile that stands by itself, run through the repo's
+# launcher (examples/repo/sbx). Someone who clones the repo needs only an AWS sign-in.
+# Set up once, by someone who can: the Modal token in the AWS secret, the AWS role
+# (`./sbx aws-setup --aws-profile …`), the edge CA (`./sbx init`) and the model proxy's key
+# (`./sbx secret models < key-file`).
+default_profile = "app"
+
+[profiles.app]
+shared = true
+
+[profiles.app.modal]
+# {"token_id": ..., "token_secret": ...}, read with each person's AWS sign-in.
+aws_secret = "team/dev/modal"
+aws_region = "us-west-2"
+workspace = "acme"
+environment = "dev"
+
+[profiles.app.ssh]
+# Plain ssh through Modal's proxy: an account per person, T3, Rex and the ports forwarded to each
+# person's localhost. Nothing is public and nobody installs anything.
+enabled = true
+
+[profiles.app.aws]
+enabled = true
+role_arn = "arn:aws:iam::123456789012:role/sbx-app"
+
+[profiles.app.edge]
+# The team's own edge CA, so that it never clashes with someone's personal one.
+ca_secret = "sbx-app-edge-ca"
+
+[profiles.app.github]
+enabled = true
+# Everyone acts on GitHub as themselves, with their own `gh auth token`.
+per_person = true
+
+[profiles.app.models]
+# A model proxy at a public address that accepts the key in this secret; the key is added to
+# requests to it as they leave the sandbox.
+anthropic_base_url = "https://models.example.com/proxy"
+openai_base_url = "https://models.example.com/proxy/v1"
+key_secret = "sbx-models-key"
+
+[profiles.app.sandbox]
+docker = true
+# Forwarded to each person's localhost at the same port when it is free there.
+ports = [{ name = "web", port = 3000 }]
+
+[profiles.app.repo.app]
+panes = [{ label = "dev", command = "./dev.sh" }]

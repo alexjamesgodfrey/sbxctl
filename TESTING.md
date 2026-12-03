@@ -73,7 +73,7 @@ Add a plugin the Docker provider can't serve: import `github` in the config and 
 ```
 profile local: the github plugin needs "egress.headerInjection", which the docker provider doesn't have
 ```
-The same goes for `aws()`, `docker()`, `tunnel()`, `egressHeader()` and `codex({ auth: "api-key" })`.
+The same goes for `aws()`, `docker()`, `ssh()`, `egressHeader()` and `codex({ auth: "api-key" })`.
 Take it out again.
 
 ### A plugin of your own
@@ -249,7 +249,25 @@ In a checkout of a repo you can push to, with the `gh` CLI signed in:
    `sbx run <name> -- git -C /work/<repo> log -1 --oneline` is the new commit.
 7. `sbx preview ls`, then `sbx preview rm <name>` and `sbx rm t2`.
 
-## 8. Remove it
+## 8. A team profile over ssh (optional)
+With a repo config like [examples/repo/team.toml](examples/repo/team.toml) and its launcher `./sbx`:
+
+1. `./sbx doctor`: the provider's token from the cloud secret, the model proxy's key, your GitHub token,
+   the edge CA and the role are all `ok`.
+2. `./sbx up t2 --no-open`: `ready`, `made an account for <you>`, then `ssh sbx-t2`, `T3:` and each
+   published port on `localhost`. `ssh sbx-t2 'id; env | grep -E "^(GH_TOKEN|AWS_ACCESS_KEY_ID|ANTHROPIC_BASE_URL)="'`
+   shows your account (in group `sbx`), `sbx-gh-<you>`, the placeholder key and the proxy's address.
+3. As you, over ssh: `git ls-remote` of a private repo and `gh api user --jq .login` act as you;
+   `aws sts get-caller-identity` is the role; `claude -p "say ok"` answers through the proxy.
+4. `curl -s localhost:<port>` on this machine reaches the app in the sandbox; `curl -s
+   http://127.0.0.1:<T3 port>/` answers 200.
+5. A teammate with nothing set up: `env -i PATH="$PATH" HOME=$(mktemp -d) SBX_USER=bob AWS_PROFILE=<an AWS
+   sign-in> ./sbx up t2 --no-open` (link `~/.aws` into that home first). bob gets an account of his own and
+   forwards on ports of his own; `ssh -F <that home>/.local/state/sbx/ssh/config sbx-t2 id` says `bob`.
+6. `./sbx sleep t2`: each forwarder ends by itself (`<state>/ssh/forward/t2.log` says so).
+   `./sbx up t2` brings it back, with the same local ports.
+
+## 9. Remove it
 1. `sbx rm t1` refuses while T3 still lists threads, and names them. Archive them in T3 (the sandbox
    must be awake: asleep, `sbx rm` can't check and refuses too) or pass `--force`.
 2. It deletes the running instance, the snapshots, the tailnet devices and the Rex host, and keeps the

@@ -25,7 +25,7 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 | --- | --- | --- |
 | How many per profile | one | any number |
 | What it owns | compute: images, instances, running commands in them, snapshots, secrets | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
-| Built in | Modal, local Docker | base, tailscale, tailscale-ssh, tunnel, models, github, egress headers, aws, codex, claude, docker, nvim, t3, rex, sleep |
+| Built in | Modal, local Docker | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, docker, nvim, t3, rex, sleep |
 | Written with | Effect (a service) | plain objects; no Effect needed |
 | Declares | the [capabilities](#capabilities-and-requires) it has | the capabilities it `requires` |
 
@@ -90,6 +90,12 @@ Hooks that run while the sandbox is up also get its running instance, an `Instan
 - `instance.exec(command, { timeoutSeconds, stdin })` runs a shell command (`bash -c`) as root and resolves
   to `{ code, stdout, stderr }`. It does not throw on a non-zero exit. The default timeout is 120 seconds.
 - `instance.tunnelUrl(port)` is the public URL of a port the provider publishes (capability `tunnels`).
+- `instance.connectToken(port, metadata)` mints a token that lets one client through the provider's proxy to `port`, and the URL to use it at (capability `connectTokens`); `metadata` reaches the server inside as a header the client can't forge.
+- `instance.sidecarExec(sidecar, command, { stdin })` runs a command in one of the instance's sidecars.
+
+A plugin's `commands` get a `CommandContext`: the profile, and `open(name, { wake })`, which gives the sandbox and its running instance (waking it first if asked). A command marked `internal` is left out of the list `sbx` prints; sbx runs it itself (the ssh plugin's ProxyCommand is one).
+
+In a profile with the ssh network, each person has an account in the sandbox. A plugin that sets something up per person puts a script at `/run/sbx/person.d/<plugin>.sh`: it is sourced as root with `$person` and `$home`, when the account is made and on every boot, and can add environment lines for that person to `/run/sbx/ssh/people/$person.env`.
 - `instance.id` is the provider's id for it.
 
 ## The hooks
@@ -324,6 +330,7 @@ The numbers the built-in plugins use, so you can place yours:
 | --- | --- | --- |
 | 10 | aws | AWS hostnames point at the edge sidecar |
 | 20 | tailscale | the tailnet is up, and the registry's `forwards` are reachable |
+| 21 | ssh | sshd and the relay are up; people's accounts are brought up to date (their `/run/sbx/person.d/*.sh` steps) |
 | 25 | tailscale-ssh | the second tailnet and its SSH aliases |
 | 30 | docker | dockerd is running, and the containers from before the sleep |
 | 50 | nvim | Neovim and your config |
@@ -389,7 +396,7 @@ plugin's, and these from sbxctl itself:
 | `SBX_AGENTS` | ids of the enabled agents, space-separated |
 | `SBX_WELCOME`, `SBX_WELCOME_PROMPT` | the first-boot welcome: `1` or `0`, and its prompt |
 
-Plugins add their own. The ones most useful to others are `SBX_NETWORK` (`tailscale` or `tunnel`),
+Plugins add their own. The ones most useful to others are `SBX_NETWORK` (`tailscale` or `ssh`),
 `SBX_REPO_DIRS` (every repo directory, space-separated), and `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`
 (the editor pane of the first-boot layout, set by rex from the registry's `editor`).
 `sbx plan NAME --json | jq .guest.env` lists them all for a profile.
@@ -426,7 +433,9 @@ and read in any later hook:
 | Field | Written by | Read by |
 | --- | --- | --- |
 | `agents` | claude, codex | t3 (a T3 provider and a first-boot thread per agent), rex (a pane per agent in the first-boot layout). Also given to guest steps as `SBX_AGENTS` and `/run/sbx/agents.json`. |
-| `network` | tailscale, tunnel | t3 (the environment's label, the pairing link), rex, tailscale-ssh. `{ kind, hostname(sandbox), url(sandbox, instance), portUrl(sandbox, instance, port) }`. A network plugin also publishes the profile's `ports`: `publishedPorts(ctx.settings, ctx.sandbox.kind)` is the list for a sandbox. |
+| `network` | tailscale, ssh | t3 (the environment's label, the pairing link), rex, tailscale-ssh. `{ kind, hostname(sandbox), url(sandbox, instance), portUrl(sandbox, instance, port), ssh?, clientUrl? }`. A network plugin also publishes the profile's `ports`: `publishedPorts(ctx.settings, ctx.sandbox.kind)` is the list for a sandbox. |
+| `clientPorts` | t3, rex | ssh: each `{ name, port }` inside the sandbox is forwarded to a port of its own on each person's machine, found with `network.clientUrl(sandbox, name)` |
+| `edge` | github (per person) | aws: more `domains` for the edge sidecar to route and mint certificates for, `hosts` for `/etc/hosts`, and `secrets` (callbacks that name provider secrets the sidecar should have) |
 | `models` | models | claude (`anthropicBaseUrl`), codex (`openaiBaseUrl`) |
 | `forwards` | models | tailscale: each `host:port` on the tailnet is made reachable inside the sandbox, at the same name |
 | `editor` | nvim | rex: the editor pane of the first-boot layout (given to its steps as `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`) |
@@ -707,7 +716,7 @@ test("a short repo name becomes a GitHub URL", async () => {
 ```
 
 A hook that runs commands in the sandbox gets a fake instance the same way:
-`{ id: "sb-1", exec: async (command) => ({ code: 0, stdout: "…", stderr: "" }), tunnelUrl: async () => "" }`.
+`{ id: "sb-1", exec: async (command) => ({ code: 0, stdout: "…", stderr: "" }), tunnelUrl: async () => "", connectToken: …, sidecarExec: … }`.
 The imports from `sbxctl` here are types only, so the test runs without sbxctl installed. For the types
 themselves, link a checkout into your package (`bun link` in the sbxctl checkout, then `bun link sbxctl`
 in yours). sbxctl ships its TypeScript source, so your `tsconfig.json` must allow `.ts` import paths for `tsc` to
@@ -771,6 +780,8 @@ export const myCloud = (options: { region?: string } = {}): ProviderDefinition =
     snapshot: /* snapshot the filesystem; resolve to the snapshot's id */,
     terminate: /* stop and delete it */,
     tunnelUrl: () => no("public tunnels"),
+    connectToken: () => no("connect tokens"),
+    sidecarExec: () => no("sidecars"),
   })
 
   const layer = Layer.succeed(SandboxProvider, {
@@ -810,7 +821,7 @@ What the engine expects of each part, with how the Docker provider does it:
 | `discardExitSnapshot(id)` | Delete the exit snapshot of an instance the engine snapshotted itself and then terminated, if your platform made one anyway. | Nothing to do: `terminate` removed the container |
 | `kv` | For the capability `registry`: `list(prefix)`, `get(key)`, `put(key, value, { ifAbsent })`, `delete(key)` on a store that every user of the same account reads and writes. `put` with `ifAbsent` must write only when the key is missing and say whether it wrote; sbxctl's locks are built on that. Values are small JSON texts. | An empty Docker volume per key, with the key and value as labels: a volume's labels are set when it is created and never change |
 | `capabilities` | Only what really works. Plugins that need more are then refused by name. | `snapshots`, `snapshots.onExit`, `registry` |
-| secrets, `identity`, `tunnelUrl` | Needed for the capabilities `secrets`, `sidecars.identity`, `tunnels`. Without them, fail with an `SbxError` (`hasSecret` can just say no). | Not there |
+| secrets, `identity`, `tunnelUrl`, `connectToken`, `sidecarExec` | Needed for the capabilities `secrets`, `sidecars.identity`, `tunnels`, `connectTokens`, `sidecars`. Without them, fail with an `SbxError` (`hasSecret` can just say no). | Not there |
 
 Things to know:
 

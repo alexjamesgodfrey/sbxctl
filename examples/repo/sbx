@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# A repo's launcher for sbxctl: commit it at the repo's root as `sbx`, next to .sbxctl/. It runs the
+# sbxctl version pinned here, fetched once into a cache, and trusts this repo's config (running
+# this script already trusts the repo's code). Teammates need Bun, git, ssh and whatever the
+# profile reads its accounts with (an AWS sign-in, say); nothing of sbxctl's own.
+set -euo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+readonly SBXCTL_GIT=https://github.com/OWNER/sbxctl.git
+readonly SBXCTL_REF=main            # a tag or a commit, for everyone to run the same one
+
+die() {
+  printf 'sbx: %s\n' "$*" >&2
+  exit 1
+}
+
+for tool in bun git ssh; do command -v "$tool" >/dev/null 2>&1 || die "$tool is not installed"; done
+
+# SBXCTL_DIR runs a local checkout of sbxctl instead, for working on sbxctl itself.
+src=${SBXCTL_DIR:-"${XDG_CACHE_HOME:-$HOME/.cache}/sbxctl/$SBXCTL_REF"}
+if [ -z "${SBXCTL_DIR:-}" ] && { [ ! -f "$src/.ready" ] || [ -n "${SBXCTL_UPDATE:-}" ]; }; then
+  printf 'sbx: fetching sbxctl (%s)\n' "$SBXCTL_REF" >&2
+  if [ -d "$src/.git" ]; then
+    git -C "$src" fetch --quiet origin "$SBXCTL_REF" && git -C "$src" checkout --quiet --detach FETCH_HEAD || die "could not update sbxctl in $src"
+  else
+    rm -rf "$src" && mkdir -p "$(dirname "$src")"
+    git clone --quiet "$SBXCTL_GIT" "$src" && git -C "$src" checkout --quiet --detach "$SBXCTL_REF" || die "could not fetch sbxctl from $SBXCTL_GIT"
+  fi
+  (cd "$src" && bun install --frozen-lockfile --silent) || die "could not install sbxctl's dependencies"
+  touch "$src/.ready"
+fi
+
+export SBX_TRUST_REPO=$ROOT SBXCTL_PROG=sbx
+exec bun "$src/src/cli.ts" "$@"

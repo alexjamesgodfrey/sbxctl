@@ -2,16 +2,19 @@
 
 Sleepable cloud dev sandboxes that show up in T3 Code and Rex ([sbxctl.dev](https://sbxctl.dev)). The
 command is `sbxctl`, with `sbx` installed alongside as a short alias; the examples use `sbx`. Credentials live at the network edge,
-not in the sandbox. Nothing goes into your project repos: a sandbox is just a name plus a git URL.
+not in the sandbox. A sandbox is a name plus a git URL; a repo can also carry a [config of its
+own](#in-a-repo-one-sandbox-definition-for-everyone) that a whole team uses.
 
 ```
-T3 Code / Rex.app (your devices) ── Tailscale HTTPS ──► <prefix><name>.<tailnet>
+T3 Code / Rex.app / ssh / a browser (your devices)
+   ── Tailscale HTTPS ──► <prefix><name>.<tailnet>             (network: tailscale)
+   ── ssh through the provider's proxy, forwards to localhost  (network: ssh; nothing public)
                                                         Modal sandbox (gVisor, or a VM)
                                                           t3 serve · rex · claude · codex · repo
                                                           sees only placeholder credentials
-   GitHub   ◄── Modal egress policy adds the token ───────┤
-   AWS      ◄── edge sidecar re-signs SigV4 ──────────────┤  (role assumed via Modal OIDC; no stored keys)
-   models   ◄── your model proxy, on the tailnet ◄────────┘  (it holds the keys; the policy is the gate)
+   GitHub   ◄── Modal egress policy adds the token, or the edge adds each person's ──┤
+   AWS      ◄── edge sidecar re-signs SigV4 ─────────────────────────────────────────┤  (role assumed via Modal OIDC)
+   models   ◄── your model proxy: on the tailnet, or public with a key added at egress ┘
 
 broker host (e.g. your Mac):  sbx (a Bun CLI), config, state, Modal credentials. It need not be on for
                               a sandbox to sleep: an idle one puts itself to sleep
@@ -32,11 +35,11 @@ one, and everything that touches credentials or the network comes from it:
 
 | Per profile | Where it lives |
 | --- | --- |
-| Sandbox provider: a Modal workspace + environment | `[profiles.P.modal] profile/environment` (a `~/.modal.toml` profile) |
+| Sandbox provider: a Modal workspace + environment | `[profiles.P.modal] profile/environment` (a `~/.modal.toml` profile), or `aws_secret` (a token kept in AWS Secrets Manager) |
 | Plugins | the profile's sections in `config.toml`, or its `plugins` list in `sbxctl.config.ts` |
 | AWS role | `sbx aws-setup -p P --aws-profile X`: Modal OIDC provider + role `sbx-P` in that account |
 | GitHub token, OpenAI key, edge CA key | Modal Secrets in that profile's Modal environment (`sbx secret github -p P`, `sbx init -p P`) |
-| Tailnet tag, hostnames, Rex label | `tag:P-sandbox`, `P-<name>` (overridable in `[profiles.P.tailscale]`) |
+| Network | `[tailscale] enabled` (tag `tag:P-sandbox`, names `P-<name>`) or `[ssh] enabled` (host `sbx-<name>`) |
 | Setup scripts, edge CA certificate | `~/.config/sbx/profiles/P/`: `setup.sh`, one per repo in `repos/<repo>/setup.sh` (optional), `edge-ca.crt` |
 | Repo panes | `[profiles.P.repo.<repo>] panes` (optional) |
 | Model proxy, sizing, runtime and Docker, agents, nvim, git author, Rex | shared defaults, overridable per profile |
@@ -55,11 +58,11 @@ A profile is a sandbox provider plus a list of plugins. The built-in ones:
 | Plugin | Kind | What it does | `config.toml` | `sbxctl.config.ts` | Needs from the provider |
 | --- | --- | --- | --- | --- | --- |
 | base | feature | base image, repos cloned into `/work`, setup scripts | always on; `[sandbox] repo`, `repos`, `image`, `[git]` | always on; `repo`, `repos`, `image`, `git` | |
-| tailscale | network | the sandbox joins your tailnet as a tagged device, at `https://<prefix><name>.<tailnet>`; the profile's [published ports](#published-ports) are reached there too | `[network] mode = "tailscale"` (default), `[tailscale]` | `tailscale({ tailnet })` | |
-| tunnel | network | the provider's public HTTPS tunnel to T3 instead of a tailnet, for testing; no Rex, no model proxy | `[network] mode = "tunnel"` | `tunnel({ allowCidrs })` | `tunnels` |
+| tailscale | network | the sandbox joins your tailnet as a tagged device, at `https://<prefix><name>.<tailnet>`; the profile's [published ports](#published-ports) are reached there too | `[tailscale] enabled = true` | `tailscale({ tailnet })` | |
+| ssh | network | [plain ssh](#networks-tailscale-or-ssh) through the provider's proxy, an account per person, T3, Rex and published ports forwarded to each person's localhost; nothing public, nothing to install | `[ssh] enabled = true` | `ssh()` | `connectTokens` |
 | tailscale-ssh | network | a second tailnet, only for Tailscale SSH to hosts there | `[extra_tailnet] name = "…"` | `tailscaleSsh({…})` | |
-| models | credential | tells the agents where your model proxy is and makes it reachable inside the sandbox | `[models] anthropic_base_url`, `openai_base_url`, `tailnet_forwards` | `models({…})` | |
-| github | credential | your GitHub token, added to requests at the egress | `[github] enabled = true` | `github()` | `egress.headerInjection`, `secrets` |
+| models | credential | tells the agents where your model proxy is: on the tailnet (`tailnet_forwards`), or at a public address with its key added at the egress (`key_secret`, `sbx secret models`) | `[models] anthropic_base_url`, `openai_base_url`, `tailnet_forwards`, `key_secret` | `models({…})` | with a key: `egress.headerInjection`, `secrets` |
+| github | credential | your GitHub token, added to requests at the egress; or, `per_person`, everyone as themselves (their `gh auth token`, added by the edge) | `[github] enabled = true`, `per_person` | `github({ perPerson })` | `egress.headerInjection`, `secrets`; per person: `sidecars`, `secrets` and the aws plugin |
 | aws | credential | the edge sidecar that re-signs AWS requests | `[aws] enabled = true`, `[edge]` | `aws({ roleArn })` | `sidecars`, `secrets`; with a role also `sidecars.identity` |
 | egress-`<domain>` | credential | headers from a secret, set on requests to one domain | `[[egress.header]]` | `egressHeader({…})` | `egress.headerInjection` |
 | codex | agent | Codex, through the model proxy or with an API key added at the egress | `[agents] codex` (on), `[models] codex_auth` | `codex()` | with an API key: `egress.headerInjection`, `secrets` |
@@ -67,7 +70,7 @@ A profile is a sandbox provider plus a list of plugins. The built-in ones:
 | docker | feature | Docker Engine with buildx and compose, on the VM runtime | `[sandbox] docker = true` | `docker()` | `runtime.vm` |
 | nvim | feature | Neovim with your config; the editor pane of the first-boot layout | `[editor] nvim` (on) | `nvim()` | |
 | t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts | always on; `[t3]`, `[sandbox] t3_version` | `t3()` | |
-| rex | client | the Rex server, the host in Rex.app, the first-boot layout, repo panes | `[rex] enabled` (on, with a tailnet) | `rex()` | |
+| rex | client | the Rex server, the host in Rex.app, the first-boot layout, repo panes | `[rex] enabled` (on) | `rex()` | |
 | sleep | feature | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | to sleep by itself: `snapshots.onExit` |
 
 A plugin that needs something the profile's provider can't do is refused by name as soon as the profile
@@ -97,6 +100,7 @@ The same profile both ways:
 default_profile = "work"
 
 [defaults.tailscale]
+enabled = true
 tailnet = "example.ts.net"
 
 [defaults.models]
@@ -196,37 +200,105 @@ Settings that belong to the profile itself rather than to a plugin:
 
 `sbx profile ls` lists the profiles; `sbx profile show P` prints one with its defaults filled in.
 
+## Networks: Tailscale or SSH
+
+A profile has one network, switched on by its section: how people reach its sandboxes.
+
+- **Tailscale** (`[tailscale] enabled = true`): each sandbox joins your tailnet as a tagged device, and
+  clients reach it at `https://<prefix><name>.<tailnet>`. The tailnet policy decides who may. Good for
+  you alone, on machines that are already on your tailnet.
+- **SSH** (`[ssh] enabled = true`): nothing to install and nothing public, which is what a team needs.
+  Inside, sshd listens on loopback only, behind a relay that the provider's HTTPS proxy reaches with a
+  connect token: a short-lived token minted by whoever holds the provider's credentials. On each person's
+  machine sbx keeps:
+  - **A host per sandbox**, `sbx-<name>`, in its own ssh config, included from `~/.ssh/config`. Its
+    ProxyCommand mints the token and wakes the sandbox if it is asleep, so `ssh sbx-api`, editors (VS
+    Code, Cursor, Zed) and `sbx ssh api` just work.
+  - **An account in the sandbox** for each person, named after them (`SBX_USER`, else their login),
+    with their key, their git name and email, and sudo. Accounts say who did what; they don't keep
+    people apart. Everyone in the sandbox's `sbx` group can work in `/work`.
+  - **A forwarder** while the sandbox is awake (`sbx up` starts it): T3's server and Rex's are on
+    `http://127.0.0.1:<port>`, the same ports every time, and each [published
+    port](#published-ports) on `localhost` at its own number when that is free. An app that knows its
+    own origin (`http://localhost:3010`) then works as it does on your machine. The forwarder ends
+    when the sandbox sleeps; `sbx up NAME` brings it back.
+
+  What the sandbox itself runs (its agents, T3, Rex and their panes) is shared by everyone who joins it.
+
 ## In a repo: one sandbox definition for everyone
 
-A repo can carry its own sandbox config, so that everyone who clones it gets the same sandboxes without
-copying anything: `.sbxctl/config.toml` (or `.sbxctl/config.ts`) at its root, and next to it
-`.sbxctl/setup.sh`, the script that prepares a sandbox for the repo.
+A repo can carry its own sandbox config, so that everyone who clones it gets the same sandboxes:
+`.sbxctl/config.toml` (or `.sbxctl/config.ts`) at its root, and next to it `.sbxctl/setup.sh`, the
+script that prepares a sandbox for the repo. There are two ways to write one.
+
+**For a team: a profile that stands by itself.** Everything comes from what teammates already have,
+which is usually one cloud sign-in, so someone who clones the repo runs one command and has sandboxes:
+
+```toml
+# .sbxctl/config.toml
+[profiles.app]
+shared = true             # the team's sandboxes, not one machine's
+
+[profiles.app.modal]
+aws_secret = "team/dev/modal"   # the Modal token, read with each person's AWS sign-in
+environment = "dev"
+
+[profiles.app.ssh]
+enabled = true            # plain ssh; nothing to install, nothing public
+
+[profiles.app.aws]
+enabled = true
+role_arn = "arn:aws:iam::123456789012:role/sbx-app"
+
+[profiles.app.edge]
+ca_secret = "sbx-app-edge-ca"
+
+[profiles.app.github]
+enabled = true
+per_person = true         # everyone acts on GitHub as themselves
+
+[profiles.app.models]
+anthropic_base_url = "https://models.example.com/v1-proxy"
+key_secret = "sbx-models-key"   # added at the egress; never inside a sandbox
+
+[profiles.app.sandbox]
+docker = true
+ports = [{ name = "web", port = 3000 }]
+
+[profiles.app.repo.app]
+panes = [{ label = "dev", command = "./dev.sh" }]
+```
+
+and a launcher in the repo, `./sbx`, that fetches the sbxctl version the repo pins and runs it with
+`SBX_TRUST_REPO` set to the repo: running the repo's own script already trusts its code, so there is no
+`sbx trust` step. See [examples/repo/sbx](examples/repo/sbx) and [examples/repo/team.toml](examples/repo/team.toml). Set up once, by someone who can: the
+token in the cloud secret, the AWS role (`sbx aws-setup`), the edge CA (`sbx init`) and the model
+proxy's key (`sbx secret models`).
+
+**For people who have sbxctl set up: a profile that `extends` one of theirs.** The repo names a profile
+each person has in `~/.config/sbx`, which holds the accounts, and adds what is the same for everyone:
 
 ```toml
 # .sbxctl/config.toml
 [profiles.app]
 extends = "work"          # a profile of your own: it holds the accounts
-shared = true             # the team's sandboxes, not one machine's
+shared = true
 
 [profiles.app.sandbox]
 docker = true
-image = ["RUN apt-get update -qq && apt-get install -y -qq musl-tools"]
 ports = [{ name = "web", port = 3000 }]
 
 [profiles.app.repo.app]
 panes = [{ label = "dev", command = "./dev.sh" }]
-
-[profiles.app.sleep]
-ignore = ["pane:dev"]
 ```
 
-Inside the repo, `sbx up mybox` then makes a sandbox of profile `app`, with the repo cloned into it
-(the profile's default repo is the repo it lives in). The split is the point:
+Either way, inside the repo `sbx up mybox` makes a sandbox of profile `app`, with the repo cloned into
+it (the profile's default repo is the repo it lives in). With `extends`, the split is:
 
 | Yours, in `~/.config/sbx` | The repo's, in `.sbxctl/` |
 | --- | --- |
 | The provider account (your Modal profile and environment) | Which profile of yours it builds on, by name |
-| The tailnet, its tag and the OAuth client | Sizing, runtime, Docker, extra image layers |
+| The network: tailnet, tag and OAuth client | Sizing, runtime, Docker, extra image layers |
 | GitHub, AWS and model access | Repos, setup, panes, published ports |
 | Your own setup script and editor config | The sleep rule, previews, whether sandboxes are shared |
 
@@ -262,6 +334,7 @@ credentials, and a `config.ts` is code that runs on your machine. sbx therefore 
 In a repo whose config you haven't trusted, commands stop and say so; `SBX_REPO=off` runs one without it.
 Profiles of the repos you trust work from any directory, which is how the reaper and `sbx up NAME` find
 them. `SBX_TRUST=1` trusts whatever config is there, for machines that only ever see one repo, such as CI.
+`SBX_TRUST_REPO=<the repo's root>` trusts that one repo's config only: what a repo's own launcher sets.
 
 In `.sbxctl/config.ts` the same profile is `defineConfig({ profiles: { app: { extends: "work", shared:
 true, plugins: [docker()], ports: [...] } } })`; a plugin with the id of one of the base's replaces it. A
@@ -287,10 +360,12 @@ second is told who is at it (`api is busy: dana is waking it`). `sbx rm` removes
 command that is held up for more than twenty minutes (a laptop that slept in the middle) loses its turn
 to whoever comes next, and stops when it comes back instead of carrying on over them.
 
-What a teammate needs: access to the same provider account (the Modal workspace and environment), to the
-tailnet the sandboxes join, and a profile of their own for the repo's to build on. What they share by
-using it: the credentials of that account's environment. Everyone's sandboxes act with the GitHub token
-and the AWS role stored there, so for a team those should be a team's, not one person's.
+What a teammate needs: for a profile that stands by itself, what it reads its accounts with (an AWS
+sign-in, say) and the launcher; for one that extends, access to the same provider account, the network
+and a profile of their own. What they share by using it: the credentials of that account's environment.
+Sandboxes act with the AWS role stored there and, unless GitHub is `per_person`, with the GitHub token
+stored there, so for a team those should be a team's, not one person's. With `per_person`, each person's
+token is kept as a secret in that environment, which everyone who can use it could read.
 
 Modal drops a registry entry that nobody has read or written for seven days. sbx rewrites entries as it
 reads them, and a machine that finds a sandbox of its own copy missing from the registry puts it back:
@@ -311,8 +386,8 @@ policy lets in. sbx maps that address to the app's port on the sandbox's loopbac
 `local` when the app listens on another. With `serve = false` the app publishes the port itself
 (`tailscale serve`) and sbx only knows where it is. `sbx url NAME` prints the addresses, programs inside
 find them as `SBX_URL_<NAME>` (and `SBX_URL` for the sandbox), and a connection to the app behind a
-port counts as use. Over the provider's tunnels each port gets a tunnel, whose address changes with
-every wake.
+port counts as use. Over [ssh](#networks-tailscale-or-ssh) each port is forwarded to your own
+`localhost`, at the same number when that is free there; `local` and `serve` work the same way.
 
 ### Previews
 
@@ -615,10 +690,15 @@ after the app updates. Or pin an npm version of `t3`.
 
 ## Rex
 
-Every sandbox also runs a [Rex](https://www.superlogical.com/rex) server. Each boot starts it in the
-sandbox, and Tailscale Serve publishes it at `https://<prefix><name>.<tailnet>:8443`. Tailscale
-identifies who is calling and Rex admits only identified tailnet users. Rex saves its sessions when the
-sandbox sleeps and restores them on wake.
+Every sandbox also runs a [Rex](https://www.superlogical.com/rex) server, one for the sandbox, which
+everyone who joins it shares. Rex saves its sessions when the sandbox sleeps and restores them on wake.
+
+- On a tailnet, Tailscale Serve publishes it at `https://<prefix><name>.<tailnet>:8443`. Tailscale
+  identifies who is calling and Rex admits only identified tailnet users.
+- Over ssh, it also listens on the sandbox's loopback, and each person's forwarder brings that to
+  `http://127.0.0.1:<port>` on their machine, which is the host Rex.app gets. (Rex.app 1.0.0 quits at
+  launch with a host it reaches only through `ssh://`; the `rex` CLI reaches it that way too:
+  `rex -S ssh://<you>@sbx-<name>`, whose own server in the sandbox is the shared one.)
 
 Rex.app shows only the hosts in its own list. That list lives in its preferences (`RexSync.servers`), and
 the app mirrors it into the Rex home; `rex hosts add` writes only the home and is never imported into the
@@ -634,6 +714,10 @@ preferences, which a Rex update could change.
 - **GitHub**: Modal's outbound policy replaces the `Authorization` header on HTTPS requests to
   `github.com`, `api.github.com`, `uploads.github.com` and `raw.githubusercontent.com`. The token is a
   Modal Secret, resolved outside the container. `git` and `gh` work with no credential helper.
+  With `per_person`, the edge sidecar handles GitHub's hosts too (its CA then also covers `github.com`
+  and `githubusercontent.com`): each person's account sends a placeholder of its own (`sbx-gh-<account>`,
+  as `GH_TOKEN` and as git's password), and the edge swaps it for that person's token. What the sandbox
+  itself runs uses its maker's.
 - **AWS**: a sidecar container (`src/plugins/aws/edge/edge.py`) assumes the profile's role with its Modal
   OIDC token (no stored keys). In the main container `libnss_sbx` (`src/plugins/aws/nss_sbx.c`) resolves
   `*.amazonaws.com` to the sidecar, which terminates TLS with a CA that only the sandbox trusts. The CA is
@@ -653,7 +737,10 @@ preferences, which a Rex update could change.
   published on a tailnet port (8318) with `tailscale serve`, and agents talk to it directly over the
   tailnet. They send the token `sbx-placeholder`, which the proxy accepts as a client key and which
   identifies nothing: the tailnet policy, which lets sandboxes reach only that port, is what keeps
-  everyone else out. The provider keys and logins stay on the proxy's host.
+  everyone else out. The provider keys and logins stay on the proxy's host. A proxy at a public address
+  (Tailscale Funnel, say) takes a key of its own instead: `[models] key_secret` names the provider secret
+  holding it, and the egress adds it to requests to the proxy's host. Never let such a proxy accept
+  `sbx-placeholder`.
 - **The tailnet itself**: the broker mints a single-use auth key that expires in 15 minutes for a
   sandbox's first boot; after that the device's identity lives in its snapshot. The OAuth client that
   mints keys never leaves the broker host.
@@ -701,7 +788,8 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 | `sidecars` | containers next to the sandbox, with their own secrets | yes | no | aws |
 | `sidecars.identity` | a sidecar gets an OIDC identity token of its own | yes | no | aws with a role |
 | `runtime.vm` | a full VM with its own kernel | yes | no | docker |
-| `tunnels` | public HTTPS to a port | yes | no | tunnel |
+| `tunnels` | public HTTPS to a port | yes | no | |
+| `connectTokens` | short-lived tokens through the provider's proxy to one port | yes | no | ssh |
 
 - **Modal** (`[profiles.P.modal]`, or `modal({ profile, environment, app })`): the one to use. Credentials
   come from a profile in `~/.modal.toml`. Instances are created in the Modal app `sbx` of the environment
@@ -711,7 +799,7 @@ Each provider declares what it can do, and each plugin declares what it can't wo
   so it is for trying sbxctl out and for testing plugins. What works: the whole lifecycle (create, run,
   setup scripts, sleep, wake, reap, remove), repos that clone without credentials, and plugins that need
   no capability. What is refused: `github()`, `aws()`, `egressHeader()`, `codex({ auth: "api-key" })`,
-  `docker()` and `tunnel()`, with a message such as
+  `docker()` and `ssh()`, with a message such as
 
   ```
   profile local: the github plugin needs "egress.headerInjection", which the docker provider doesn't have

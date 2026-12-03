@@ -6,6 +6,7 @@ default_profile = "work"
 
 # ---- shared by every profile (override inside [profiles.<name>.*])
 [defaults.tailscale]
+enabled = true
 tailnet = "example.ts.net"                      # your tailnet's MagicDNS suffix
 
 [defaults.models]
