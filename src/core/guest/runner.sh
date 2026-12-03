@@ -3,7 +3,8 @@
 # the steps that the profile's plugins contribute, so changes apply to existing sandboxes without
 # rebuilding their snapshots:
 #
-#   /run/sbx/boot.d/NN-<plugin>.sh   sourced in order; the sandbox is "ready" after the last one
+#   /run/sbx/boot.d/NN-<plugin>.sh   sourced in order (or concurrently for `# sbx-parallel: <grp>`);
+#                                    the sandbox is "ready" after the last one
 #   /run/sbx/post.d/NN-<plugin>.sh   run in order, in the background, once it is ready
 #   /run/sbx/stop.d/NN-<plugin>.sh   run in order by /run/sbx/stop.sh before the sleep snapshot
 #   /run/sbx/off.d/<plugin>.sh       a plugin's cleanup, kept for the boot on which it is no
@@ -13,14 +14,16 @@
 # Boot steps are sourced, so they share this shell: end a fatal error with `fail "why"`, never
 # `exit`. Anything else a step prints is a warning and the boot goes on.
 set -uo pipefail
-mkdir -p /var/log /var/lib/sbx/off.d /run/sbx/boot.d /run/sbx/post.d /run/sbx/stop.d /run/sbx/off.d /run/sbx/activity.d
+mkdir -p /var/log /var/lib/sbx/off.d /run/sbx/boot.d /run/sbx/post.d /run/sbx/stop.d /run/sbx/off.d /run/sbx/activity.d /run/sbx/bg
+rm -f /run/sbx/failed /run/sbx/boot-serial-done /run/sbx/events /run/sbx/bg/*.pid
 exec > >(tee -a /var/log/sbx-boot.log) 2>&1
 # This is the instance's main process: the instance lives exactly as long as it does.
 echo $$ > /run/sbx/pid
 date +%s > /run/sbx/booted
 
 state() { echo "$1" > /run/sbx/state; echo "[sbx] $(date -u +%FT%TZ) $1"; }
-fail() { state "failed: $1"; sleep infinity; }
+fail() { state "failed: $1"; sleep infinity 2>/dev/null || while true; do sleep 5; done; }
+event() { echo "$1" >> /run/sbx/events; }
 has_word() { case " $1 " in *" $2 "*) return 0;; *) return 1;; esac; }   # has_word "$LIST" WORD
 
 set -a; . /run/sbx/env; set +a
@@ -41,12 +44,51 @@ for off in /var/lib/sbx/off.d/*.sh; do
 done
 cp /run/sbx/off.d/*.sh /var/lib/sbx/off.d/ 2>/dev/null || true
 
+SBX_PAR_GROUP=""
+SBX_PAR_PIDS=()
+wait_parallel() {
+  local p
+  for p in "${SBX_PAR_PIDS[@]:-}"; do
+    [ -n "$p" ] && wait "$p" 2>/dev/null || true
+  done
+  SBX_PAR_PIDS=()
+  SBX_PAR_GROUP=""
+  if [ -f /run/sbx/failed ]; then
+    fail "$(cat /run/sbx/failed)"
+  fi
+}
+
 for step in /run/sbx/boot.d/*.sh; do
   [ -f "$step" ] || continue
   SBX_STEP=$(basename "$step" .sh); SBX_STEP=${SBX_STEP#*-}
-  SBX_STEP_T0=$(date +%s%N)
-  . "$step"
-  echo "[sbx] step $SBX_STEP: $(( ($(date +%s%N) - SBX_STEP_T0) / 1000000 )) ms"
+  IFS= read -r SBX_HDR < "$step" || SBX_HDR=""
+  if [[ "$SBX_HDR" == "# sbx-parallel: "* ]]; then
+    SBX_GRP=${SBX_HDR#\# sbx-parallel: }
+    if [ -n "$SBX_PAR_GROUP" ] && [ "$SBX_PAR_GROUP" != "$SBX_GRP" ]; then
+      wait_parallel
+    fi
+    touch /run/sbx/boot-serial-done
+    SBX_PAR_GROUP="$SBX_GRP"
+    (
+      fail() { [ -f /run/sbx/failed ] || echo "$1" > /run/sbx/failed; exit 1; }
+      SBX_STEP_T0=$(date +%s%N)
+      . "$step"
+      echo "[sbx] step $SBX_STEP: $(( ($(date +%s%N) - SBX_STEP_T0) / 1000000 )) ms"
+    ) &
+    SBX_PAR_PIDS+=($!)
+  else
+    [ -n "$SBX_PAR_GROUP" ] && wait_parallel
+    SBX_STEP_T0=$(date +%s%N)
+    . "$step"
+    echo "[sbx] step $SBX_STEP: $(( ($(date +%s%N) - SBX_STEP_T0) / 1000000 )) ms"
+  fi
+done
+[ -n "$SBX_PAR_GROUP" ] && wait_parallel
+touch /run/sbx/boot-serial-done
+for pidf in /run/sbx/bg/*.pid; do
+  [ -f "$pidf" ] || continue
+  read -r bg_pid < "$pidf" && [ -n "$bg_pid" ] && wait "$bg_pid" 2>/dev/null || true
+  rm -f "$pidf"
 done
 state ready
 

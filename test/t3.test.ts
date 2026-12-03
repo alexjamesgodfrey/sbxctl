@@ -104,4 +104,49 @@ describe("[t3] app = false", () => {
     // The sandbox still runs its T3 server.
     expect(((await t3({ app: false }).guest!(ctx)) as GuestContribution).steps!.some((s) => s.kind === "boot" && s.name === "t3")).toBe(true)
   })
+
+  test("t3.image() bakes the runtime with t3 --version and open:false skips desktopSessions", async () => {
+    const plugin = t3({ version: "0.1.20" }, { desktopVersion: () => "0.1.20" })
+    expect(plugin.image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3@0.1.20 && t3 --version"])
+
+    const execs: string[] = []
+    const inst: Instance = {
+      id: "sb-1",
+      exec: async (command: string) => {
+        execs.push(command)
+        return { code: 0, stdout: "Pairing URL: http://127.0.0.1:3773/pair#token=ABC\n", stderr: "" }
+      },
+      tunnelUrl: async () => "",
+      connectToken: async () => ({ url: "", token: "" }),
+      sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    }
+    const local = { get: () => ({}), set: () => {} }
+    await plugin.ready!({ ...ctx, local, say: () => {} } as unknown as SandboxContext, inst, { pair: true, open: false })
+    expect(execs.some((c) => c.includes("auth session list"))).toBe(false)
+    expect(execs.some((c) => c.includes(" pair "))).toBe(true)
+  })
+
+  test("bootEvent('t3:ready') starts t3 pair early and ready() reuses it without a second exec", async () => {
+    const plugin = t3({ version: "0.1.20" }, { desktopVersion: () => "0.1.20" })
+    const execs: string[] = []
+    const said: string[] = []
+    let pairedVal: unknown
+    const inst: Instance = {
+      id: "sb-1",
+      exec: async (command: string) => {
+        execs.push(command)
+        return { code: 0, stdout: "Pairing URL: http://127.0.0.1:3773/pair#token=EARLY\n", stderr: "" }
+      },
+      tunnelUrl: async () => "",
+      connectToken: async () => ({ url: "", token: "" }),
+      sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    }
+    const local = { get: () => ({}), set: (patch: Record<string, unknown>) => void (pairedVal = patch.paired) }
+    const sctx = { ...ctx, local, say: (m: string) => void said.push(m) } as unknown as SandboxContext
+    await plugin.bootEvent!(sctx, inst, "t3:ready", { pair: true, open: false })
+    expect(execs).toHaveLength(1)
+    await plugin.ready!(sctx, inst, { pair: true, open: false })
+    expect(execs).toHaveLength(1)
+    expect(pairedVal).toBe(false)
+  })
 })

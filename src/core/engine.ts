@@ -9,7 +9,7 @@
 import { randomBytes } from "node:crypto"
 import { Cause, Effect, Exit, Schedule } from "effect"
 import type { ProfileConfig } from "./config.ts"
-import { assemble, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
+import { assemble, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
 import { isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
 import { orderedSteps } from "./image.ts"
 import type {
@@ -31,6 +31,30 @@ const CORE_ENV = {
   // Node and Bun ignore that bundle unless told.
   NODE_USE_SYSTEM_CA: "1",
   NODE_EXTRA_CA_CERTS: "/etc/ssl/certs/ca-certificates.crt",
+}
+
+const lineStreamer = (onLine: (line: string) => void) => {
+  let streamed = 0
+  let lineBuf = ""
+  const push = (chunk: string) => {
+    streamed += chunk.length
+    lineBuf += chunk
+    const idx = lineBuf.lastIndexOf("\n")
+    if (idx >= 0) {
+      for (const raw of lineBuf.slice(0, idx).split("\n")) {
+        const line = raw.trim()
+        if (line) onLine(line)
+      }
+      lineBuf = lineBuf.slice(idx + 1)
+    }
+  }
+  const flush = (fullStdout: string) => {
+    if (fullStdout.length > streamed) push(fullStdout.slice(streamed))
+    const tail = lineBuf.trim()
+    if (tail) onLine(tail)
+    lineBuf = ""
+  }
+  return { onStdout: push, flush }
 }
 
 const text = (cause: unknown) => (cause instanceof Error ? cause.message : typeof cause === "string" ? cause : JSON.stringify(cause)).split("\n")[0]!.slice(0, 400)
@@ -255,22 +279,40 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       return attempt()
     }
 
-    const waitReady = (instance: ProviderInstance, timeoutSeconds = 600) =>
+    const waitReady = (
+      instance: ProviderInstance,
+      timeoutSeconds = 600,
+      opts: { last?: string; onEvent?: (ev: string) => void } = {},
+    ) =>
       Effect.gen(function* () {
         const deadline = Date.now() + timeoutSeconds * 1000
-        let last = ""
+        let last = opts.last ?? ""
         while (Date.now() < deadline) {
-          // An instance that is busy booting can be slow to answer: an exec that fails is asked again.
-          const state = (yield* instance.exec("cat /run/sbx/state 2>/dev/null", { timeoutSeconds: 30 }).pipe(Effect.catch(() => Effect.succeed({ stdout: "" })))).stdout.trim()
-          if (state && state !== last) say(`  ${state}`)
-          last = state || last
-          if (state === "ready") return
-          if (state.startsWith("failed")) {
+          const stream = lineStreamer((line) => {
+            if (line.startsWith("E:")) {
+              opts.onEvent?.(line.slice(2))
+              return
+            }
+            const state = line.startsWith("S:") ? line.slice(2) : line
+            if (state && state !== last) {
+              say(`  ${state}`)
+              last = state
+            }
+          })
+          const res = yield* instance
+            .exec(
+              `last=${sq(last)}; ev_n=0; for _ in $(seq 1 300); do if [ -f /run/sbx/events ]; then ev_i=0; while IFS= read -r ev || [ -n "$ev" ]; do if [ "$ev_i" -ge "$ev_n" ] && [ -n "$ev" ]; then printf 'E:%s\\n' "$ev"; ev_n=$((ev_i + 1)); fi; ev_i=$((ev_i + 1)); done < /run/sbx/events; fi; s=$(cat /run/sbx/state 2>/dev/null || true); if [ -n "$s" ] && [ "$s" != "$last" ]; then printf 'S:%s\\n' "$s"; last="$s"; fi; if [ "$s" = ready ] || [ "\${s#failed}" != "$s" ]; then exit 0; fi; sleep 0.05; done`,
+              { timeoutSeconds: 30, onStdout: stream.onStdout },
+            )
+            .pipe(Effect.catch(() => Effect.succeed({ code: 1, stdout: "", stderr: "" })))
+          stream.flush(res.stdout)
+          if (last === "ready") return
+          if (last.startsWith("failed")) {
             const log = yield* instance.exec("tail -40 /var/log/sbx-boot.log; echo ---; tail -40 /var/log/t3.log 2>/dev/null")
-            return yield* fail(`boot ${state}\n${log.stdout}`)
+            return yield* fail(`boot ${last}\n${log.stdout}`)
           }
           if (!(yield* instance.alive.pipe(Effect.catch(() => Effect.succeed(true))))) return yield* fail("the instance exited during boot")
-          yield* Effect.sleep("1 second")
+          yield* Effect.sleep("100 millis")
         }
         return yield* fail("timed out waiting for the sandbox to boot")
       })
@@ -403,8 +445,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const t0 = Date.now()
         const firstBoot = sandbox.snapshotId === null
         const flags = { firstBoot, planning: false }
-        const spec = yield* sandboxSpec(sandbox, flags)
-        const bundle = yield* guestBundle(sandbox, flags)
+        const [spec, bundle] = yield* Effect.all([sandboxSpec(sandbox, flags), guestBundle(sandbox, flags)], { concurrency: 2 })
         const bootId = randomBytes(6).toString("hex")
         say(`${firstBoot ? "creating" : "waking"} ${name}`)
         const instance = yield* create(name, {
@@ -420,12 +461,65 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         store.update(name, { instanceId: instance.id, status: "awake", wokeAt: Date.now() / 1000 })
         const current = store.get(name)!
 
+        const introOpts = { pair: options.pair || firstBoot, open: options.open ?? true }
+        const networkOnly = current.kind === "preview" && !options.pair
+        const seenEvents = new Set<string>()
+        const pendingEvents: Promise<unknown>[] = []
+        const dispatchEvent = (ev: string) => {
+          if (seenEvents.has(ev)) return
+          seenEvents.add(ev)
+          const h = handle(instance)
+          for (const p of plugins) {
+            if ((!networkOnly || p.kind === "network") && p.bootEvent) {
+              pendingEvents.push(Promise.resolve().then(() => p.bootEvent!(wctx(p, current, flags), h, ev, introOpts)).catch(() => {}))
+            }
+          }
+        }
+        dispatchEvent("created")
+
         const recordBoot = eachSoft("recording the boot", (p) => p.afterBoot && lift(p.id, () => p.afterBoot!(wctx(p, current, flags), handle(instance))))
-        yield* Effect.gen(function* () {
-          const put = yield* instance.exec("bash -s", { stdin: uploadScript(bundle.files, { flag: `/run/sbx/go-${bootId}` }) })
-          if (put.code !== 0) return yield* fail(`uploading the boot files failed: ${put.stderr.slice(-400)}`)
-          yield* waitReady(instance)
-        }).pipe(
+        yield* Effect.all(
+          [
+            Effect.gen(function* () {
+              if (provider.name === "modal") {
+                let uploaded = false
+                let last = ""
+                const stream = lineStreamer((line) => {
+                  if (line === "__SBX_UPLOADED__") {
+                    uploaded = true
+                  } else if (line.startsWith("E:")) {
+                    dispatchEvent(line.slice(2))
+                  } else {
+                    const state = line.startsWith("S:") ? line.slice(2) : line
+                    if (state && state !== last) {
+                      say(`  ${state}`)
+                      last = state
+                    }
+                  }
+                })
+                const put = yield* instance.exec("bash -s", {
+                  stdin: uploadCompact(bundle.files, { flag: `/run/sbx/go-${bootId}`, watch: true }),
+                  timeoutSeconds: 45,
+                  onStdout: stream.onStdout,
+                })
+                stream.flush(put.stdout)
+                if (!uploaded && put.code !== 0) return yield* fail(`uploading the boot files failed: ${put.stderr.slice(-400)}`)
+                if (last === "ready") return
+                if (last.startsWith("failed")) {
+                  const log = yield* instance.exec("tail -40 /var/log/sbx-boot.log; echo ---; tail -40 /var/log/t3.log 2>/dev/null")
+                  return yield* fail(`boot ${last}\n${log.stdout}`)
+                }
+                yield* waitReady(instance, 600, { last, onEvent: dispatchEvent })
+              } else {
+                const put = yield* instance.exec("bash -s", { stdin: uploadScript(bundle.files, { flag: `/run/sbx/go-${bootId}` }) })
+                if (put.code !== 0) return yield* fail(`uploading the boot files failed: ${put.stderr.slice(-400)}`)
+                yield* waitReady(instance, 600, { onEvent: dispatchEvent })
+              }
+            }),
+            instance.awaitSidecars ?? Effect.void,
+          ],
+          { concurrency: "unbounded", discard: true },
+        ).pipe(
           Effect.tapError(() =>
             recordBoot.pipe(
               Effect.andThen(Effect.sync(() => say(`boot failed; instance ${instance.id} left running for inspection (\`sbx logs ${name}\`, \`sbx rm ${name}\`)`))),
@@ -439,8 +533,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         yield* discardLeftovers(name)
         // A preview is for looking at the running app: it is only added to your apps when asked.
         // The network still gives this machine its way in.
-        const preview = store.get(name)!.kind === "preview"
-        yield* introduce(store.get(name)!, instance, { pair: options.pair || firstBoot, open: options.open ?? true }, firstBoot, preview && !options.pair)
+        yield* Effect.all(
+          [
+            introduce(store.get(name)!, instance, introOpts, firstBoot, networkOnly),
+            sharing.flush(name),
+          ],
+          { concurrency: 2, discard: true },
+        )
         yield* printInfo(store.get(name)!, instance)
       })
 

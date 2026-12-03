@@ -49,14 +49,32 @@ if [ ! -e /var/lib/sbx/ssh-work-shared ]; then
   setfacl -R -m g:sbx:rwX -m d:g:sbx:rwX /work 2>/dev/null || echo "[sbx] warning: no ACLs on /work; files made later by root may need sudo to change"
   touch /var/lib/sbx/ssh-work-shared
 fi
-# People who had accounts before this boot: the steps other plugins add for them run again.
-for person in $(getent group sbx | cut -d: -f4 | tr ',' ' '); do
-  /run/sbx/ssh/person.sh "$person" --refresh </dev/null >>/var/log/sbx-people.log 2>&1 || true
-done
 
 (while [ ! -e /run/sbx/stopping ]; do
    python3 /run/sbx/ssh/relay.py >>/var/log/ssh-relay.log 2>&1
    [ -e /run/sbx/stopping ] || sleep 1
  done) &
-for _ in $(seq 1 100); do (exec 3<>/dev/tcp/127.0.0.1/${SBX_SSH_RELAY_PORT:-2222}) 2>/dev/null && break; sleep 0.1; done
+
+# Wait for the relay and run account setup in the background so heavy boot steps overlap;
+# runner.sh waits on /run/sbx/bg/*.pid before marking the sandbox ready.
+mkdir -p /run/sbx/bg
+(
+  for _ in $(seq 1 200); do (exec 3<>/dev/tcp/127.0.0.1/${SBX_SSH_RELAY_PORT:-2222}) 2>/dev/null && break; sleep 0.05; done
+  for _ in $(seq 1 100); do [ -e /run/sbx/boot-serial-done ] && break; sleep 0.05; done
+  init_user=""
+  if [ -f /run/sbx/ssh/init-person ]; then
+    IFS= read -r init_user < /run/sbx/ssh/init-person || init_user=""
+    if [ -n "$init_user" ]; then
+      tail -n +2 /run/sbx/ssh/init-person | /run/sbx/ssh/person.sh "$init_user" >>/var/log/sbx-people.log 2>&1 || true
+      echo "ssh:ready" >> /run/sbx/events
+    fi
+    rm -f /run/sbx/ssh/init-person
+  fi
+  for person in $(getent group sbx | cut -d: -f4 | tr ',' ' '); do
+    [ "$person" = "$init_user" ] && continue
+    /run/sbx/ssh/person.sh "$person" --refresh </dev/null >>/var/log/sbx-people.log 2>&1 || true
+  done
+  [ -z "$init_user" ] && echo "ssh:ready" >> /run/sbx/events
+) &
+echo $! > /run/sbx/bg/ssh.pid
 echo "[sbx] ssh on port ${SBX_SSH_RELAY_PORT:-2222}, through the provider's proxy"

@@ -41,7 +41,7 @@ export const claude = (options: ClaudeOptions = {}): SandboxPlugin => {
       // For people's own accounts (plugins/ssh).
       files: [{ path: "/run/sbx/person.d/claude.sh", content: person }],
       steps: [
-        { kind: "boot", order: 65, name: "claude", script: boot },
+        { kind: "boot", order: 25, name: "claude", script: boot },
         { kind: "off", name: "claude", script: off },
         { kind: "activity", name: "claude", script: activity },
       ],

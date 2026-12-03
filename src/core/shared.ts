@@ -107,9 +107,12 @@ export interface Sharing {
    * long, on a laptop that slept say, loses its lock to whoever came next.
    */
   readonly holding: (name: string) => Effect.Effect<void, SbxError>
+  /** Inside `exclusive`, publish the current local sandbox state early so `settled()` becomes a no-op
+   * unless something changes later. */
+  readonly flush: (name: string) => Effect.Effect<void, SbxError>
 }
 
-const NOT_SHARED: Sharing = { enabled: false, pull: Effect.void, refresh: () => Effect.void, exclusive: (_name, _what, body) => body, holding: () => Effect.void }
+const NOT_SHARED: Sharing = { enabled: false, pull: Effect.void, refresh: () => Effect.void, exclusive: (_name, _what, body) => body, holding: () => Effect.void, flush: () => Effect.void }
 
 export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profile: ProfileConfig): Sharing => {
   if (!profile.shared) return NOT_SHARED
@@ -117,6 +120,8 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
   const key = (name: string) => `sandbox/${name}`
   const lockKey = (name: string) => `lock/${name}`
   const heldId = (name: string) => `${profile.provider.description}/${name}`
+  const verifiedAt = new Map<string, number>()
+  const published = new Map<string, string>()
 
   /** Write a sandbox of this profile to the registry as this machine has it now, as the next
    * revision (or as `rev`, for one that goes back in as it was). */
@@ -126,9 +131,10 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
       if (!sandbox || sandbox.profile !== profile.name) return
       const next = rev ?? sandbox.rev + 1
       const entry: Entry = { v: 1, by: me(), at: now(), sandbox: { ...sandbox, rev: next } }
-      yield* kv.put(key(name), JSON.stringify(entry))
-      yield* kv.delete(`gone/${name}`)
+      yield* Effect.all([kv.put(key(name), JSON.stringify(entry)), kv.delete(`gone/${name}`)], { concurrency: 2, discard: true })
       store.update(name, { rev: next })
+      const id = heldId(name)
+      if (held.has(id)) published.set(id, content(store.get(name)!))
     })
 
   /** A sandbox of this profile was removed here: remove it for everyone. The note goes in
@@ -240,10 +246,31 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
 
   const holding = (name: string) =>
     Effect.gen(function* () {
-      const mine = held.get(heldId(name))
+      const id = heldId(name)
+      const mine = held.get(id)
       const there = parse<Lock>(yield* kv.get(lockKey(name)))
-      if (mine && there?.id === mine.id) return
+      if (mine && there?.id === mine.id) {
+        verifiedAt.set(id, Date.now())
+        return
+      }
       return yield* fail(`${name}: this command was held up for too long and lost its turn${there ? ` (${there.by} is ${there.what} it now)` : ""}. Nothing more was changed; look at \`sbx ls\` and run it again if it is still needed`)
+    })
+
+  const mineFor = (name: string) => {
+    const sandbox = store.get(name)
+    return sandbox?.profile === profile.name ? sandbox : null
+  }
+
+  const flush = (name: string) =>
+    Effect.suspend(() => {
+      const id = heldId(name)
+      if (!held.has(id)) return Effect.void
+      const after = mineFor(name)
+      if (!after || published.get(id) === content(after)) return Effect.void
+      return holding(name).pipe(
+        Effect.andThen(publish(name)),
+        Effect.mapError((e) => fail(`${name} is changed on this machine, but the registry could not be told (${e.message}). The next sbx command here tells it`)),
+      )
     })
 
   const exclusive: Sharing["exclusive"] = (name, what, body, options = {}) =>
@@ -255,22 +282,19 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
       if (!lock) return undefined
       // Given back only if it is still this command's: after a long hold-up it may be another's.
       const release = Effect.gen(function* () {
-        if (parse<Lock>(yield* kv.get(lockKey(name)))?.id === lock.id) yield* kv.delete(lockKey(name))
+        const recentlyVerified = Date.now() - (verifiedAt.get(id) ?? 0) < 30_000
+        if (recentlyVerified || parse<Lock>(yield* kv.get(lockKey(name)))?.id === lock.id) yield* kv.delete(lockKey(name))
       }).pipe(Effect.ignore)
       held.set(id, { id: lock.id, release: () => Effect.runPromise(release) })
 
-      const mine = () => {
-        const sandbox = store.get(name)
-        return sandbox?.profile === profile.name ? sandbox : null
-      }
       // The registry gets what the command changed: the sandbox as it is afterwards, or its
       // removal if it was this profile's and is gone. A command that changed nothing writes
       // nothing, and a name that never was this profile's is none of its business.
       const settled = (before: Sandbox | null) =>
         Effect.suspend(() => {
-          const after = mine()
+          const after = mineFor(name)
           if (after) {
-            if (before && content(before) === content(after)) return Effect.void
+            if (published.get(id) === content(after)) return Effect.void
             return holding(name).pipe(
               Effect.andThen(publish(name)),
               Effect.mapError((e) => fail(`${name} is changed on this machine, but the registry could not be told (${e.message}). The next sbx command here tells it`)),
@@ -285,7 +309,8 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
       return yield* refresh(name).pipe(
         Effect.andThen(
           Effect.suspend(() => {
-            const before = mine()
+            const before = mineFor(name)
+            published.set(id, before ? content(before) : "")
             return body.pipe(
               // A command that failed part-way still says how far it got, if it can.
               Effect.tapError(() => settled(before).pipe(Effect.catch((e) => Effect.sync(() => say(`warning: ${e.message}`))))),
@@ -294,9 +319,19 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
             )
           }),
         ),
-        Effect.ensuring(release.pipe(Effect.andThen(Effect.sync(() => void held.delete(id))))),
+        Effect.ensuring(
+          release.pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                held.delete(id)
+                verifiedAt.delete(id)
+                published.delete(id)
+              }),
+            ),
+          ),
+        ),
       )
     })
 
-  return { enabled: true, pull, refresh, exclusive, holding }
+  return { enabled: true, pull, refresh, exclusive, holding, flush }
 }

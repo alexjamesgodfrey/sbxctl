@@ -5,12 +5,13 @@
  */
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
 import { expandHome, run, sleep, sq, STATE_DIR } from "../../core/host.ts"
-import type { Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
+import type { ExecResult, Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
+import postProject from "./guest/post-project.sh" with { type: "text" }
 import postWelcome from "./guest/post-welcome.sh" with { type: "text" }
 import stop from "./guest/stop.sh" with { type: "text" }
 import confirmSource from "./t3confirm.swift" with { type: "text" }
@@ -36,9 +37,37 @@ const PORT = 3773
 
 /** The version of the T3 desktop app on this machine; "" where there is none (a CI runner). */
 const desktopVersion = () => {
-  const r = spawnSync(expandHome("~/.t3/bin/t3"), ["--version"], { encoding: "utf8", timeout: 60_000 })
-  return r.status === 0 && r.stdout ? r.stdout.trim().split(/\s+/).pop()!.replace(/^v/, "") : ""
+  const bin = expandHome("~/.t3/bin/t3")
+  if (!existsSync(bin)) return ""
+  const cachePath = join(STATE_DIR, "cache", "t3-desktop-version.json")
+  let st: { mtimeMs: number; size: number } | undefined
+  if (process.env.SBX_NO_CACHE !== "1") {
+    try {
+      const info = statSync(bin)
+      st = { mtimeMs: info.mtimeMs, size: info.size }
+      const cached = JSON.parse(readFileSync(cachePath, "utf8")) as { path?: string; mtimeMs?: number; size?: number; version?: string }
+      if (cached.path === bin && cached.mtimeMs === st.mtimeMs && cached.size === st.size && typeof cached.version === "string") {
+        return cached.version
+      }
+    } catch {
+      // fall through
+    }
+  }
+  const r = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 60_000 })
+  const found = r.status === 0 && r.stdout ? r.stdout.trim().split(/\s+/).pop()!.replace(/^v/, "") : ""
+  if (found && st && process.env.SBX_NO_CACHE !== "1") {
+    try {
+      mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 })
+      writeFileSync(cachePath, JSON.stringify({ path: bin, mtimeMs: st.mtimeMs, size: st.size, version: found }), { mode: 0o600 })
+    } catch {
+      // ignore cache write errors
+    }
+  }
+  return found
 }
+
+const t3Exec = (ver: string) =>
+  ver ? `T3_CMD=${sq(`/root/.t3/runtime/versions/${ver}/t3`)}; [ -x "$T3_CMD" ] || T3_CMD=t3; "$T3_CMD"` : "t3"
 
 /** Stand-ins for what the plugin asks this machine (tests). */
 export interface T3Overrides {
@@ -90,16 +119,24 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
   // "auto" with no desktop app to go by is "": the sandbox then keeps the version it has.
   const pinned = () => (version ??= (options.version ?? "auto") === "auto" ? (overrides.desktopVersion ?? desktopVersion)() : options.version!)
 
+  const earlyPair = new Map<string, Promise<ExecResult>>()
+
+  const pairCommand = (name: string, tailscale: boolean) =>
+    `${t3Exec(pinned())} pair ${tailscale ? "--tailscale" : ""} --ttl 15m --label ${sq(`sbx ${name}`)} ${BASE} 2>&1`
+
   const desktopSessions = async (instance: Instance) =>
-    Number((await instance.exec(`t3 auth session list ${BASE} 2>/dev/null | grep -c '| desktop |'`, { timeoutSeconds: 30 })).stdout.trim() || 0)
+    Number((await instance.exec(`${t3Exec(pinned())} auth session list ${BASE} 2>/dev/null | grep -c '| desktop |'`, { timeoutSeconds: 30 })).stdout.trim() || 0)
 
   /** Mint a pairing link and, on a Mac running T3 Code, open it so T3 adds the environment. */
   const pair = async (ctx: SandboxContext, instance: Instance, open: boolean, retry = true): Promise<void> => {
     const { name } = ctx.sandbox
     const network = ctx.registry.network
     const label = network?.hostname(name) ?? name
-    const before = await desktopSessions(instance)
-    const r = await instance.exec(`t3 pair ${network?.kind === "tailscale" ? "--tailscale" : ""} --ttl 15m --label ${sq(`sbx ${name}`)} ${BASE} 2>&1`)
+    const watchConfirm = open && autoPair && process.platform === "darwin" && autoConfirm
+    const before = watchConfirm && !ctx.sandbox.firstBoot ? await desktopSessions(instance) : 0
+    const pending = retry ? earlyPair.get(name) : undefined
+    if (pending) earlyPair.delete(name)
+    const r = pending ? await pending : await instance.exec(pairCommand(name, network?.kind === "tailscale"))
     const found = /^Pairing URL:\s*(\S+)/m.exec(r.stdout)
     if (r.code !== 0 || !found) return ctx.say(`pairing failed:\n${r.stdout}${r.stderr}`)
     let pairingUrl = found[1]!
@@ -115,9 +152,9 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
         const result = await confirmPairing(origin)
         if (result === "clicked") {
           // Confirming only starts T3's pairing; make sure it actually connected.
-          for (let i = 0; i < 10; i++) {
+          for (let i = 0; i < 60; i++) {
             if ((await desktopSessions(instance)) > before) return ctx.say(`added ${label} to T3 Code (confirmed its prompt for ${origin})`)
-            await sleep(3000)
+            await sleep(500)
           }
           if (retry) {
             ctx.say("T3 Code didn't finish pairing; trying once more")
@@ -153,7 +190,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     register: (ctx) => {
       ctx.registry.clientPorts.push({ name: "t3", port: PORT })
     },
-    image: () => [{ id: "t3", order: 40, commands: [`RUN npm i -g t3${pinned() ? `@${pinned()}` : ""}`] }],
+    image: () => [{ id: "t3", order: 40, commands: [`RUN npm i -g t3${pinned() ? `@${pinned()}` : ""} && t3 --version`] }],
     sandbox: () => ({ env: { T3CODE_SERVER_BROWSER_SANDBOX: "0" } }),
     guest: (ctx) => ({
       env: {
@@ -165,10 +202,22 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       steps: [
         { kind: "boot", order: 80, name: "t3", script: boot },
         { kind: "stop", order: 10, name: "t3", script: stop },
+        { kind: "post", order: 5, name: "t3-project", script: postProject },
         { kind: "post", order: 25, name: "t3-welcome", script: postWelcome },
         { kind: "activity", name: "t3", script: activity },
       ],
     }),
+    bootEvent: (ctx, instance, event, { pair: wanted, open }) => {
+      if (event !== "t3:ready" || options.app === false) return
+      if (!wanted && !(open && ctx.local.get().paired === undefined)) return
+      if (ctx.registry.network?.kind === "tailscale") return
+      if (!earlyPair.has(ctx.sandbox.name)) {
+        earlyPair.set(
+          ctx.sandbox.name,
+          instance.exec(pairCommand(ctx.sandbox.name, false)).catch((e) => ({ code: 1, stdout: "", stderr: String(e) })),
+        )
+      }
+    },
     ready: async (ctx, instance, { pair: wanted, open }) => {
       if (options.app === false) return
       // Asked to, or this machine's T3 Code was never introduced to it (a teammate's sandbox).

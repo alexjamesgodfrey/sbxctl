@@ -15,6 +15,7 @@ import { repoUrl } from "../../core/host.ts"
 import type { Finding, GuestFile, ProfileContext, SandboxInfo, SandboxPlugin } from "../../core/plugin.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import postSetup from "./guest/post-setup.sh" with { type: "text" }
+import postUnshallow from "./guest/post-unshallow.sh" with { type: "text" }
 import runSetup from "./guest/run-setup.sh" with { type: "text" }
 
 export const BASE_IMAGE = "python:3.12-slim-bookworm"
@@ -87,6 +88,7 @@ export const base = (): SandboxPlugin => ({
       files: setup,
       steps: [
         { kind: "boot", order: 60, name: "repos", script: boot },
+        { kind: "post", order: 5, name: "unshallow", script: postUnshallow },
         { kind: "post", order: 10, name: "setup", script: postSetup },
       ],
     }

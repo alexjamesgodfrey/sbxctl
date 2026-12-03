@@ -13,7 +13,7 @@ if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
 fi
 # This must happen before anything starts claude (T3 does, as it comes up): a claude that finds
 # no config writes a fresh one, which would discard these settings.
-dirs=$(ls -d /work/*/ 2>/dev/null | sed 's:/$::' | jq -R . | jq -s .)
+dirs=$({ ls -d /work/*/ 2>/dev/null || true; printf '%s\n' ${SBX_REPO_DIRS:-}; } | sed 's:/$::' | awk 'NF && !seen[$0]++' | jq -R . | jq -s .)
 { cat /root/.claude.json 2>/dev/null || echo '{}'; } | jq --argjson dirs "${dirs:-[]}" '.hasCompletedOnboarding = true
   | .projects = ((.projects // {}) + ([$dirs[] | {(.): {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true}}] | add // {}))' \
   > /root/.claude.json.tmp && mv /root/.claude.json.tmp /root/.claude.json

@@ -522,13 +522,13 @@ describe("the setup runner", () => {
 describe("the T3 server's version on a machine without the desktop app", () => {
   test("`auto` has nothing to go by there: the sandbox keeps the version it has", () => {
     const plugin = t3({}, { desktopVersion: () => "" })
-    expect(plugin.image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3"])
+    expect(plugin.image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3 && t3 --version"])
     const guest = plugin.guest!({ registry: { agents: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as never) as GuestContribution
     expect(guest.env!.SBX_T3_VERSION).toBe("")
-    // The boot step only reinstalls for a version it was given.
-    expect(guest.steps!.find((s) => s.kind === "boot")!.script).toContain('if [ -n "${SBX_T3_VERSION:-}" ] &&')
+    // The boot step only checks/reinstalls a pinned version when one was given.
+    expect(guest.steps!.find((s) => s.kind === "boot")!.script).toContain('if [ -n "${SBX_T3_VERSION:-}" ]; then')
     // With the app there, or a version given, that is the one.
-    expect(t3({}, { desktopVersion: () => "0.1.20" }).image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3@0.1.20"])
-    expect(t3({ version: "0.1.14" }, { desktopVersion: () => "0.1.20" }).image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3@0.1.14"])
+    expect(t3({}, { desktopVersion: () => "0.1.20" }).image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3@0.1.20 && t3 --version"])
+    expect(t3({ version: "0.1.14" }, { desktopVersion: () => "0.1.20" }).image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3@0.1.14 && t3 --version"])
   })
 })

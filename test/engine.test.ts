@@ -118,7 +118,7 @@ const story = (provider: FakeProvider, from = 0) =>
   provider.timeline.slice(from).map((line) =>
     line
       .replace(/^exec (\S+): bash -s$/, "upload to $1")
-      .replace(/^exec (\S+): cat \/run\/sbx\/state.*$/, "boot state of $1?")
+      .replace(/^exec (\S+): .*cat \/run\/sbx\/state.*$/, "boot state of $1?")
       .replace(/^exec (\S+): \[ -x \/run\/sbx\/stop\.sh \] && \/run\/sbx\/stop\.sh; rm -rf \/run\/sbx\/\*$/, "stop steps in $1"),
   )
 

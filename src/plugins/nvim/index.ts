@@ -37,7 +37,9 @@ export const nvim = (options: NvimOptions = {}): SandboxPlugin => {
     guest: (ctx) => {
       const files: GuestFile[] = [{ path: "/run/sbx/nvim.sh", content: nvimSh, mode: "700" }]
       if (existsSync(configDir)) {
-        const tar = spawnSync("tar", ["-czf", "-", "--exclude", ".git", "-C", configDir, "."], { maxBuffer: 64 * 1024 * 1024 })
+        const env = { ...process.env, COPYFILE_DISABLE: "1" }
+        let tar = spawnSync("tar", ["--no-xattrs", "-czf", "-", "--exclude", ".git", "-C", configDir, "."], { maxBuffer: 64 * 1024 * 1024, env })
+        if (tar.status !== 0) tar = spawnSync("tar", ["-czf", "-", "--exclude", ".git", "-C", configDir, "."], { maxBuffer: 64 * 1024 * 1024, env })
         if (tar.status === 0) files.push({ path: "/run/sbx/nvim-config.tgz.b64", content: tar.stdout.toString("base64") })
       } else if (!ctx.planning) {
         ctx.say(`no nvim config at ${configDir}; sandboxes get plain nvim`)
@@ -45,7 +47,7 @@ export const nvim = (options: NvimOptions = {}): SandboxPlugin => {
       return {
         env: { SBX_NVIM: "1", SBX_NVIM_VERSION: version },
         files,
-        steps: [{ kind: "boot", order: 50, name: "nvim", script: boot }],
+        steps: [{ kind: "post", order: 8, name: "nvim", script: boot }],
       }
     },
   }

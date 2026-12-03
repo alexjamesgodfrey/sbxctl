@@ -62,7 +62,7 @@ export const codex = (options: CodexOptions = {}): SandboxPlugin => {
       // For people's own accounts (plugins/ssh).
       files: [{ path: "/run/sbx/person.d/codex.sh", content: person }],
       steps: [
-        { kind: "boot", order: 66, name: "codex", script: boot },
+        { kind: "boot", order: 26, name: "codex", script: boot },
         { kind: "off", name: "codex", script: off },
         { kind: "activity", name: "codex", script: activity },
       ],

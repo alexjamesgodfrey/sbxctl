@@ -108,9 +108,12 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
   }
 
   const me = account()
+  const SECRET_CACHE_TTL_MS = 15 * 60_000
   /** This machine's token as it was last stored, by its hash: stored again only when it changed. */
   const storedPath = (ctx: ProfileContext) => join(STATE_DIR, "github", `${ctx.profile.base}.json`)
   let mine: Promise<{ token: string; login: string } | null> | undefined
+  let confirmedSecret = false
+  const attachedFor = new Set<string>()
   /** This person's token, stored as their provider secret when that is new or changed. */
   const storeMine = (ctx: ProfileContext) =>
     (mine ??= (async () => {
@@ -119,16 +122,39 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
         ctx.say("warning: no GitHub token on this machine (`gh auth login`), so you can't act on GitHub in sandboxes")
         return null
       }
-      const who = await login(token)
       const hash = createHash("sha256").update(`${me}:${token}`).digest("hex")
       const path = storedPath(ctx)
-      const known = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as { hash?: string }).hash : undefined
-      if (known !== hash || !(await ctx.provider.hasSecret(personSecret(me)))) {
-        await ctx.provider.putSecret(personSecret(me), { [`SBX_GH_TOKEN_${envName(me)}`]: token, [`SBX_GH_LOGIN_${envName(me)}`]: who })
-        mkdirSync(join(STATE_DIR, "github"), { recursive: true, mode: 0o700 })
-        writeFileSync(path, JSON.stringify({ hash, login: who }), { mode: 0o600 })
-        ctx.say(`your GitHub token (${who}) is stored for sandboxes as ${ctx.provider.description} secret ${personSecret(me)}`)
+      let known: { hash?: string; login?: string; verifiedAt?: number } | undefined
+      if (existsSync(path)) {
+        try {
+          known = JSON.parse(readFileSync(path, "utf8")) as { hash?: string; login?: string; verifiedAt?: number }
+        } catch {
+          known = undefined
+        }
       }
+      const writeCached = (who: string) => {
+        mkdirSync(join(STATE_DIR, "github"), { recursive: true, mode: 0o700 })
+        writeFileSync(path, JSON.stringify({ hash, login: who, verifiedAt: Date.now() + SECRET_CACHE_TTL_MS }), { mode: 0o600 })
+      }
+      const cacheFresh =
+        known?.hash === hash &&
+        Boolean(known.login) &&
+        ctx.provider.name !== "fake" &&
+        process.env.SBX_NO_CACHE !== "1" &&
+        typeof known?.verifiedAt === "number" &&
+        Date.now() < known.verifiedAt
+      const who = known?.hash === hash && known.login ? known.login : await login(token)
+      if (!cacheFresh) {
+        const exists = known?.hash === hash && Boolean(known.login) && (await ctx.provider.hasSecret(personSecret(me)))
+        if (exists) {
+          if (ctx.provider.name !== "fake" && process.env.SBX_NO_CACHE !== "1") writeCached(who)
+        } else {
+          await ctx.provider.putSecret(personSecret(me), { [`SBX_GH_TOKEN_${envName(me)}`]: token, [`SBX_GH_LOGIN_${envName(me)}`]: who })
+          writeCached(who)
+          ctx.say(`your GitHub token (${who}) is stored for sandboxes as ${ctx.provider.description} secret ${personSecret(me)}`)
+        }
+      }
+      confirmedSecret = true
       return { token, login: who }
     })())
 
@@ -142,10 +168,16 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
       // The tokens the edge starts with: the sandbox's maker's (what the sandbox itself runs acts
       // as them) and this person's. Others' are given to the running edge when they connect.
       ctx.registry.edge.secrets.push(async (sandbox, planning) => {
-        if (!planning) await storeMine(ctx)
+        const stored = !planning ? await storeMine(ctx) : null
         const people = [...new Set([account(sandbox.owner || me), me])]
         const found: string[] = []
-        for (const p of people) if (planning || (await ctx.provider.hasSecret(personSecret(p)))) found.push(personSecret(p))
+        for (const p of people) {
+          const sec = personSecret(p)
+          if (planning || (p === me && stored && confirmedSecret) || (await ctx.provider.hasSecret(sec))) {
+            found.push(sec)
+            if (!planning && p === me) attachedFor.add(sandbox.name)
+          }
+        }
         return found
       })
     },
@@ -166,6 +198,7 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
     }),
     // On this machine: the running edge gets this person's token, in case it started without it.
     ready: async (ctx, instance) => {
+      if (attachedFor.delete(ctx.sandbox.name)) return
       const found = await storeMine(ctx)
       if (!found) return
       const r = await instance.sidecarExec("edge", `mkdir -p /run/edge/people && umask 077 && cat > /run/edge/people/${sq(me)}.json`, {

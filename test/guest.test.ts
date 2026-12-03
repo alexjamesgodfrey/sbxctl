@@ -15,7 +15,7 @@ import { readUpload } from "./fake-provider.ts"
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-guest-test-")))
 process.env.SBX_CONFIG_DIR = join(TMP, "config")
 process.env.SBX_STATE_DIR = join(TMP, "state")
-const { assemble, uploadScript, waitThenBoot } = await import("../src/core/guest.ts")
+const { assemble, uploadCompact, uploadScript, waitThenBoot } = await import("../src/core/guest.ts")
 
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 
@@ -413,5 +413,159 @@ describe("waitThenBoot", () => {
     } finally {
       main.kill("SIGKILL")
     }
+  })
+})
+
+describe("uploadCompact", () => {
+  test("writes every file with its content and mode and raises the boot flag last", () => {
+    const root = newRoot()
+    const big = "0123456789abcdef".repeat(20_000)
+    const contents: Record<string, [string, string]> = {
+      [`${root}/plain.txt`]: ["plain\n", "600"],
+      [`${root}/empty`]: ["", "600"],
+      [`${root}/unicode.txt`]: ["héllo ✓ 日本語\n", "644"],
+      [`${root}/big.bin`]: [big, "600"],
+      [`${root}/odd dir/it's here.txt`]: ["quoted path\n", "755"],
+    }
+    const script = uploadCompact(files(contents), { flag: `${root}/go-0a1b2c` })
+    const moved = script
+      .replace("rm -rf /run/sbx/* 2>/dev/null || true", `rm -rf '${root}'/* 2>/dev/null || true`)
+      .replace("mkdir -p /run/sbx", `mkdir -p '${root}'`)
+    const result = spawnSync("bash", ["-s"], { input: moved, encoding: "utf8" })
+    expect({ code: result.status, stderr: result.stderr, stdout: result.stdout }).toEqual({ code: 0, stderr: "", stdout: "" })
+    for (const [path, [content, wanted]] of Object.entries(contents)) {
+      expect(readFileSync(path, "utf8")).toBe(content)
+      expect(`${path} ${mode(path)}`).toBe(`${path} ${wanted}`)
+    }
+    expect(existsSync(join(root, "go-0a1b2c"))).toBe(true)
+    expect(script.trimEnd().split("\n").at(-1)).toBe(`touch '${root}/go-0a1b2c'`)
+  })
+
+  test("watch: true emits __SBX_UPLOADED__, streams events and states, and exits on ready", async () => {
+    const root = newRoot()
+    const script = uploadCompact(files({ [`${root}/a.txt`]: ["ok\n", "600"] }), { flag: `${root}/go-0a1b2c`, watch: true })
+    const moved = script
+      .replace("rm -rf /run/sbx/* 2>/dev/null || true", `rm -rf '${root}'/* 2>/dev/null || true`)
+      .replace("mkdir -p /run/sbx", `mkdir -p '${root}'`)
+      .replaceAll("/run/sbx/events", `${root}/events`)
+      .replaceAll("/run/sbx/state", `${root}/state`)
+    const driver = `
+      set -e
+      while [ ! -e '${root}/go-0a1b2c' ]; do sleep 0.02; done
+      echo 'ssh:ready' >> '${root}/events'
+      echo 'booting' > '${root}/state'
+      sleep 0.08
+      echo 't3:ready' >> '${root}/events'
+      echo 'ready' > '${root}/state'
+    `
+    const drv = spawn("bash", ["-c", driver], { stdio: "ignore" })
+    try {
+      const proc = spawn("bash", ["-s"], { stdio: ["pipe", "pipe", "pipe"] })
+      proc.stdin.end(moved)
+      const [code, stdout, stderr] = await Promise.all([
+        new Promise<number | null>((resolve) => proc.once("exit", resolve)),
+        new Response(proc.stdout as unknown as ReadableStream).text(),
+        new Response(proc.stderr as unknown as ReadableStream).text(),
+      ])
+      expect({ code, stderr }).toEqual({ code: 0, stderr: "" })
+      const lines = stdout.trim().split("\n")
+      expect(lines[0]).toBe("__SBX_UPLOADED__")
+      expect(lines).toContain("E:ssh:ready")
+      expect(lines).toContain("E:t3:ready")
+      expect(lines).toContain("S:booting")
+      expect(lines).toContain("S:ready")
+    } finally {
+      drv.kill("SIGKILL")
+    }
+  })
+})
+
+describe("parallel boot steps and background pids in runner.sh", () => {
+  const until = async (check: () => boolean, what: string, ms = 5000) => {
+    const deadline = Date.now() + ms
+    while (!check()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
+      await new Promise((r) => setTimeout(r, 20))
+    }
+  }
+
+  const runSandboxRunner = async (steps: Record<string, string>) => {
+    const root = newRoot()
+    const runSbx = join(root, "run")
+    const varLog = join(root, "log")
+    const varLib = join(root, "lib")
+    mkdirSync(join(runSbx, "boot.d"), { recursive: true })
+    mkdirSync(varLog, { recursive: true })
+    mkdirSync(varLib, { recursive: true })
+    const rawRunner = readFileSync(join(import.meta.dir, "../src/core/guest/runner.sh"), "utf8")
+      .replaceAll("/run/sbx", runSbx)
+      .replaceAll("/var/log", varLog)
+      .replaceAll("/var/lib/sbx", varLib)
+    writeFileSync(join(runSbx, "env"), "SBX_NAME='test'\n")
+    writeFileSync(join(runSbx, "boot.sh"), rawRunner, { mode: 0o700 })
+    for (const [name, script] of Object.entries(steps)) {
+      writeFileSync(
+        join(runSbx, "boot.d", name),
+        script.replaceAll("/run/sbx", runSbx).replaceAll("/var/log", varLog).replaceAll("/var/lib/sbx", varLib),
+        { mode: 0o700 },
+      )
+    }
+    const t0 = performance.now()
+    const proc = spawn("bash", [join(runSbx, "boot.sh")], { stdio: "ignore" })
+    try {
+      await until(() => {
+        const s = existsSync(join(runSbx, "state")) ? readFileSync(join(runSbx, "state"), "utf8").trim() : ""
+        return s === "ready" || s.startsWith("failed:")
+      }, "runner state")
+      return {
+        elapsedMs: performance.now() - t0,
+        state: readFileSync(join(runSbx, "state"), "utf8").trim(),
+        runSbx,
+        varLog,
+      }
+    } finally {
+      proc.kill("SIGKILL")
+    }
+  }
+
+  test("runs # sbx-parallel: boot steps concurrently and waits for them before later serial steps", async () => {
+    const marker = join(TMP, "parallel-marker.txt")
+    rmSync(marker, { force: true })
+    const res = await runSandboxRunner({
+      "10-serial.sh": `echo serial >> '${marker}'\n`,
+      "20-par-a.sh": `# sbx-parallel: boot\nsleep 0.3\necho par-a >> '${marker}'\n`,
+      "30-par-b.sh": `# sbx-parallel: boot\nsleep 0.3\necho par-b >> '${marker}'\n`,
+      "90-after.sh": `echo after >> '${marker}'\n`,
+    })
+    expect(res.state).toBe("ready")
+    // Both 300ms steps ran concurrently (< 550ms total rather than >= 600ms).
+    expect(res.elapsedMs).toBeLessThan(550)
+    const lines = readFileSync(marker, "utf8").trim().split("\n")
+    expect(lines[0]).toBe("serial")
+    expect(lines.slice(1, 3).sort()).toEqual(["par-a", "par-b"])
+    expect(lines[3]).toBe("after")
+  })
+
+  test("waits on /run/sbx/bg/*.pid before marking state ready", async () => {
+    const bgMarker = join(TMP, "bg-only-marker.txt")
+    rmSync(bgMarker, { force: true })
+    const res = await runSandboxRunner({
+      "10-bg.sh": `(sleep 0.25 && echo ok > '${bgMarker}') &\nmkdir -p /run/sbx/bg\necho $! > /run/sbx/bg/test.pid\n`,
+    })
+    expect(res.state).toBe("ready")
+    expect(existsSync(bgMarker)).toBe(true)
+    expect(readFileSync(bgMarker, "utf8").trim()).toBe("ok")
+  })
+
+  test("propagates fail from a parallel boot step and skips later steps", async () => {
+    const afterMarker = join(TMP, "fail-after.txt")
+    rmSync(afterMarker, { force: true })
+    const res = await runSandboxRunner({
+      "20-par-ok.sh": "# sbx-parallel: boot\nsleep 0.1\n",
+      "30-par-bad.sh": '# sbx-parallel: boot\nfail "parallel boom"\n',
+      "90-after.sh": `echo ran > '${afterMarker}'\n`,
+    })
+    expect(res.state).toBe("failed: parallel boom")
+    expect(existsSync(afterMarker)).toBe(false)
   })
 })

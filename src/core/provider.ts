@@ -33,8 +33,9 @@ export type ExitSnapshot = { readonly snapshot: string } | { readonly none: stri
 
 export interface ProviderInstance {
   readonly id: string
-  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Effect.Effect<ExecResult, SbxError>
+  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void }) => Effect.Effect<ExecResult, SbxError>
   readonly alive: Effect.Effect<boolean, SbxError>
+  readonly awaitSidecars?: Effect.Effect<void, SbxError>
   /** Snapshot the filesystem, with no expiry. Returns the snapshot's id. */
   readonly snapshot: Effect.Effect<string, SbxError>
   readonly terminate: Effect.Effect<void, SbxError>

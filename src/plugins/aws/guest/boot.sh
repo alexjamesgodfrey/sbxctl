@@ -16,12 +16,12 @@ if [ -f /run/sbx/aws/edge-ca.crt ] && ! cmp -s /run/sbx/aws/edge-ca.crt /usr/loc
   echo "[sbx] trusted the edge CA"
 fi
 EDGE_IP=""
-for _ in $(seq 1 100); do EDGE_IP=$(getent hosts edge | awk '{print $1; exit}'); [ -n "$EDGE_IP" ] && break; sleep 0.2; done
+for _ in $(seq 1 400); do EDGE_IP=$(getent hosts edge | awk '{print $1; exit}'); [ -n "$EDGE_IP" ] && break; sleep 0.05; done
 [ -n "$EDGE_IP" ] || fail "edge sidecar not reachable"
 { echo "$EDGE_IP"; tr ',' '\n' <<<"$SBX_INTERCEPT"; } > /run/sbx/nss.tmp && mv /run/sbx/nss.tmp /run/sbx/nss
 chmod 644 /run/sbx/nss
-for h in ${SBX_EDGE_HOSTS:-}; do echo "$EDGE_IP $h # sbx-edge" >> /etc/hosts; done
+[ -n "${SBX_EDGE_HOSTS:-}" ] && printf "$EDGE_IP %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
 got=$(getent ahostsv4 sts.amazonaws.com | awk '{print $1; exit}')
 [ "$got" = "$EDGE_IP" ] || fail "AWS names do not resolve to the edge ($got != $EDGE_IP)"
-for _ in $(seq 1 100); do curl -s -o /dev/null --max-time 1 "http://$EDGE_IP:443/" 2>/dev/null; [ $? -ne 7 ] && break; sleep 0.2; done
+for _ in $(seq 1 400); do curl -s -o /dev/null --max-time 1 "http://$EDGE_IP:443/" 2>/dev/null; [ $? -ne 7 ] && break; sleep 0.05; done
 echo "[sbx] AWS traffic via edge $EDGE_IP"

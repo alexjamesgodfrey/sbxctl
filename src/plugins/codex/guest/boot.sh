@@ -32,7 +32,7 @@ experimental_bearer_token = "sbx-placeholder"
 CODEX
 fi
 if [ -f /root/.codex/config.toml ]; then
-  for d in /work/*/; do
-    d=${d%/}; grep -qF "[projects.\"$d\"]" /root/.codex/config.toml || printf '\n[projects."%s"]\ntrust_level = "trusted"\n' "$d" >> /root/.codex/config.toml
+  for d in $({ ls -d /work/*/ 2>/dev/null || true; printf '%s\n' ${SBX_REPO_DIRS:-}; } | sed 's:/$::' | awk 'NF && !seen[$0]++'); do
+    grep -qF "[projects.\"$d\"]" /root/.codex/config.toml || printf '\n[projects."%s"]\ntrust_level = "trusted"\n' "$d" >> /root/.codex/config.toml
   done
 fi

@@ -1,16 +1,19 @@
-# The sandbox's repos: cloned on the first boot (after that they live in the snapshot), with the
-# broker host's commit author.
+# sbx-parallel: boot
+# The sandbox's repos: shallow-cloned on the first boot for speed (unshallowed in the background
+# by post-unshallow), with the broker host's commit author.
 git config --global user.name >/dev/null || git config --global user.name "${SBX_GIT_NAME:-sbx}"
 git config --global user.email >/dev/null || git config --global user.email "${SBX_GIT_EMAIL:-sbx@localhost}"
+mkdir -p /var/lib/sbx
 if [ -n "${SBX_REPO:-}" ] && [ ! -d "$SBX_WORKDIR/.git" ]; then
   state cloning
   if [ -n "${SBX_BRANCH:-}" ]; then
-    git clone --branch "$SBX_BRANCH" -- "$SBX_REPO" "$SBX_WORKDIR" 2>&1 \
-      || { git clone -- "$SBX_REPO" "$SBX_WORKDIR" && git -C "$SBX_WORKDIR" checkout -b "$SBX_BRANCH"; } \
+    git clone --depth=1 --single-branch --no-tags --branch "$SBX_BRANCH" -- "$SBX_REPO" "$SBX_WORKDIR" 2>&1 \
+      || { rm -rf "$SBX_WORKDIR" && git clone --depth=1 --single-branch --no-tags -- "$SBX_REPO" "$SBX_WORKDIR" && git -C "$SBX_WORKDIR" checkout -b "$SBX_BRANCH"; } \
       || fail "git clone"
   else
-    git clone -- "$SBX_REPO" "$SBX_WORKDIR" || fail "git clone"
+    git clone --depth=1 --single-branch --no-tags -- "$SBX_REPO" "$SBX_WORKDIR" || fail "git clone"
   fi
+  echo "$SBX_WORKDIR" >> /var/lib/sbx/unshallow-pending
 fi
 # A preview follows its branch: when asked (`sbx preview`), bring the checkout to the branch's
 # head. What was changed here by hand is put aside with git stash, not lost.
@@ -27,5 +30,11 @@ mkdir -p "$SBX_WORKDIR"
 for url in ${SBX_EXTRA_REPOS:-}; do
   d="/work/$(basename "${url%.git}")"
   [ "$d" = "$SBX_WORKDIR" ] && continue
-  [ -d "$d/.git" ] || git clone --quiet -- "$url" "$d" 2>&1 || echo "[sbx] warning: could not clone $url"
+  if [ ! -d "$d/.git" ]; then
+    if git clone --quiet --depth=1 --single-branch --no-tags -- "$url" "$d" 2>&1; then
+      echo "$d" >> /var/lib/sbx/unshallow-pending
+    else
+      echo "[sbx] warning: could not clone $url"
+    fi
+  fi
 done

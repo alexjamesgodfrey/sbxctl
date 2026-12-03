@@ -287,8 +287,8 @@ export const appHosts = (options: AppHostsOptions = {}): AppHosts => {
       if (!mac) return say(`can't update Rex.app's hosts (${NOT_A_MAC}); ${byHand}`)
       let outcome: Awaited<ReturnType<typeof edit>>
       try {
-        if (cli && (await cli.appConnected(endpoint))) return // already in Rex.app and connected
-        const ids = cli ? await cli.serverIds(endpoint) : {}
+        const [connected, ids] = cli ? await Promise.all([cli.appConnected(endpoint), cli.serverIds(endpoint)]) : [false, {}]
+        if (connected) return // already in Rex.app and connected
         outcome = await edit((list) => upsertHost(list, { name, endpoint, ...(options.icon ? { icon: options.icon } : {}), ...ids }), say)
         if (outcome === "changed") say(`Rex host ${name} added to Rex.app (${endpoint})`)
       } catch (cause) {
@@ -299,7 +299,7 @@ export const appHosts = (options: AppHostsOptions = {}): AppHosts => {
       const deadline = Date.now() + waitSeconds * 1000
       while (Date.now() < deadline) {
         if (await cli.appConnected(endpoint)) return say(`Rex.app is connected to ${name}`)
-        await pause(3000)
+        await pause(500)
       }
       say(`Rex.app hasn't connected to ${name} within ${Math.round(waitSeconds)}s`)
     },

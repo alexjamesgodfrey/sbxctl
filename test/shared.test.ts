@@ -506,4 +506,46 @@ describe("the registry", () => {
     expect(entry(provider, "api")!.at).toBeGreaterThan(old.at - 60)
     expect(entry(provider, "api")!.sandbox.rev).toBe(old.sandbox.rev)
   })
+
+  test("flush publishes during exclusive, settled skips duplicate put, and release skips redundant lock get", async () => {
+    const { makeSharing } = await import("../src/core/shared.ts")
+    const provider = account()
+    const kvCalls: string[] = []
+    const store = new state.Store(":memory:")
+    const kv = {
+      list: (prefix: string) => (kvCalls.push(`list:${prefix}`), Effect.sync(() => [...provider.registry].filter(([k]) => k.startsWith(prefix)).map(([k, v]) => ({ key: k, value: v })))),
+      get: (key: string) => (kvCalls.push(`get:${key}`), Effect.sync(() => provider.registry.get(key) ?? null)),
+      put: (key: string, value: string, opts?: { ifAbsent?: boolean }) => (
+        kvCalls.push(`put:${key}`),
+        Effect.sync(() => {
+          if (opts?.ifAbsent && provider.registry.has(key)) return false
+          provider.registry.set(key, value)
+          return true
+        })
+      ),
+      delete: (key: string) => (kvCalls.push(`delete:${key}`), Effect.sync(() => void provider.registry.delete(key))),
+    }
+    const profile = { name: "team", base: "mine", dir: EMPTY_DIR, provider: provider.definition, plugins: [], settings: SETTINGS, shared: true, source: "" }
+    const sharing = makeSharing(kv, store, profile)
+    process.env.SBX_USER = "alice"
+
+    await Effect.runPromise(
+      sharing.exclusive(
+        "api",
+        "waking",
+        Effect.gen(function* () {
+          store.create("api", "team", null, null, "/work/app", { owner: "alice" })
+          store.update("api", { status: "awake", instanceId: "sb-1" })
+          yield* sharing.flush("api")
+          expect(entry(provider, "api")).toMatchObject({ sandbox: { rev: 1, status: "awake" } })
+        }),
+      ),
+    )
+
+    // Expect only ONE put:sandbox/api (no duplicate in settled) and NO second get:lock/api in release.
+    expect(kvCalls.filter((c) => c === "put:sandbox/api")).toHaveLength(1)
+    expect(kvCalls.filter((c) => c === "get:lock/api")).toHaveLength(1)
+    expect(kvCalls.filter((c) => c === "delete:lock/api")).toHaveLength(1)
+    expect(provider.registry.has("lock/api")).toBe(false)
+  })
 })

@@ -200,7 +200,7 @@ export interface ExecResult {
 export interface Instance {
   readonly id: string
   /** Run a shell command (bash -c). Never throws on a non-zero exit. */
-  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Promise<ExecResult>
+  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void }) => Promise<ExecResult>
   /** Public URL of a port the provider publishes (capability `tunnels`). */
   readonly tunnelUrl: (port: number) => Promise<string>
   /** A token that lets one client through the provider's proxy to `port` of this instance, and
@@ -371,6 +371,9 @@ export interface SandboxPlugin {
 
   /** After every boot attempt, successful or not (e.g. to record what was registered). */
   readonly afterBoot?: (ctx: SandboxContext, instance: Instance) => Awaitable<void>
+  /** Called asynchronously during boot when the instance is created ("created") or when the guest
+   * writes a milestone to /run/sbx/events (e.g. "ssh:ready", "t3:ready"). */
+  readonly bootEvent?: (ctx: SandboxContext, instance: Instance, event: string, options: { readonly pair: boolean; readonly open: boolean }) => Awaitable<void>
   /** The sandbox is up. `firstBoot` and `pair` say whether to introduce it to clients. */
   readonly ready?: (ctx: SandboxContext, instance: Instance, options: { pair: boolean; open: boolean }) => Awaitable<void>
   /** Lines for `sbx up` to print about a running sandbox. */

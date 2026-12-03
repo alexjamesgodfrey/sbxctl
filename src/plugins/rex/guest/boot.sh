@@ -1,3 +1,4 @@
+# sbx-parallel: boot
 # Rex server: one for the sandbox, shared by everyone who works in it.
 # - On a tailnet, a Rex host at https://<tailnet name>:$SBX_REX_PORT. Tailscale Serve passes the
 #   caller's identity to the tailnet-serve socket; only identified tailnet users get in, and the
@@ -32,8 +33,8 @@ if command -v rex >/dev/null; then
        "${REX_EXTRA[@]}" >>/var/log/rex.log 2>&1
      [ -e /run/sbx/stopping ] || { echo "[sbx] rex exited; restarting"; sleep 2; }
    done) &
-  [ "${SBX_NETWORK:-}" = tailscale ] && for _ in $(seq 1 100); do [ -S /run/rex/serve.sock ] && break; sleep 0.1; done
-  for _ in $(seq 1 50); do [ -S /run/rex/server.sock ] && break; sleep 0.1; done
+  [ "${SBX_NETWORK:-}" = tailscale ] && for _ in $(seq 1 200); do [ -S /run/rex/serve.sock ] && break; sleep 0.05; done
+  for _ in $(seq 1 100); do [ -S /run/rex/server.sock ] && break; sleep 0.05; done
   [ "${SBX_NETWORK:-}" = ssh ] && [ -S /run/rex/server.sock ] && chgrp sbx /run/rex/server.sock
   # Sessions made before they were named after the sandbox were all called "dev".
   rex session rename dev "$SBX_NAME" >/dev/null 2>&1 || true

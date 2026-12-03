@@ -1,12 +1,23 @@
+# sbx-parallel: boot
 # T3 server: on the version the broker asks for, with a provider per enabled agent, supervised
-# until the broker asks us to stop, and with every repo added as a project.
-if [ -n "${SBX_T3_VERSION:-}" ] && [ "$(t3 --version 2>/dev/null | awk '{print $2}')" != "v${SBX_T3_VERSION}" ]; then
-  state "installing t3 ${SBX_T3_VERSION}"
-  npm i -g "t3@${SBX_T3_VERSION}" >/var/log/t3-install.log 2>&1 || fail "t3 install"
+# until the broker asks us to stop, and with every repo added as a project in post-project.
+T3_BIN=""
+if [ -n "${SBX_T3_VERSION:-}" ]; then
+  T3_RT="/root/.t3/runtime/versions/${SBX_T3_VERSION}"
+  if [ -f "$T3_RT/.install-complete" ] && [ "$(cat "$T3_RT/.install-complete" 2>/dev/null)" = "$SBX_T3_VERSION" ] && [ -x "$T3_RT/t3" ]; then
+    T3_BIN="$T3_RT/t3"
+  elif [ "$(t3 --version 2>/dev/null | awk '{print $2}')" != "v${SBX_T3_VERSION}" ]; then
+    state "installing t3 ${SBX_T3_VERSION}"
+    npm i -g "t3@${SBX_T3_VERSION}" >/var/log/t3-install.log 2>&1 || fail "t3 install"
+    t3 --version >/dev/null 2>&1 || true
+    [ -x "$T3_RT/t3" ] && T3_BIN="$T3_RT/t3"
+  fi
 elif ! command -v t3 >/dev/null 2>&1; then
   state "installing t3"
   npm i -g t3 >/var/log/t3-install.log 2>&1 || fail "t3 install"
+  t3 --version >/dev/null 2>&1 || true
 fi
+: "${T3_BIN:=t3}"
 
 # A provider per enabled agent. Providers this did enable on an earlier boot and whose agent is
 # gone are disabled; providers you added yourself are left alone.
@@ -30,11 +41,12 @@ export T3CODE_ENVIRONMENT_LABEL="${SBX_T3_LABEL:-$SBX_NAME}"
 T3_HOST=127.0.0.1; T3_EXTRA=()
 [ "${SBX_NETWORK:-}" = tailscale ] && T3_EXTRA+=(--tailscale-serve)
 rm -f /run/sbx/t3-healthy /run/sbx/t3-failed
+mkdir -p /work
 state starting-t3
-(cd "$SBX_WORKDIR" 2>/dev/null || cd /root
+(cd /work 2>/dev/null || cd /root
  while [ ! -e /run/sbx/stopping ]; do
-   t3 serve --host "$T3_HOST" --port 3773 --base-dir /root/.t3 --no-browser \
-     "${T3_EXTRA[@]}" "$SBX_WORKDIR" >>/var/log/t3.log 2>&1
+   "$T3_BIN" serve --host "$T3_HOST" --port 3773 --base-dir /root/.t3 --no-browser \
+     "${T3_EXTRA[@]}" >>/var/log/t3.log 2>&1
    [ -e /run/sbx/stopping ] && break
    # Died before it ever came up: that is a failed boot, not something to retry forever.
    [ -e /run/sbx/t3-healthy ] || { touch /run/sbx/t3-failed; break; }
@@ -42,22 +54,12 @@ state starting-t3
    sleep 2
  done) &
 T3_CODE=""
-for _ in $(seq 1 300); do
+for _ in $(seq 1 3000); do
   T3_CODE=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3773/ || true)
   [ "$T3_CODE" = 200 ] && break
   [ -e /run/sbx/t3-failed ] && fail "t3 exited (see /var/log/t3.log)"
-  sleep 0.5
+  sleep 0.05
 done
 [ "$T3_CODE" = 200 ] || fail "t3 not healthy"
 touch /run/sbx/t3-healthy
-
-if [ ! -e /var/lib/sbx/project-added ]; then
-  t3 project add "$SBX_WORKDIR" --title "$SBX_NAME" --base-dir /root/.t3 && touch /var/lib/sbx/project-added \
-    || echo "[sbx] warning: could not add the project"
-fi
-for d in ${SBX_REPO_DIRS:-}; do
-  [ "$d" = "$SBX_WORKDIR" ] && continue
-  m="/var/lib/sbx/project-added-$(basename "$d")"
-  [ -d "$d/.git" ] && [ ! -e "$m" ] && { t3 project add "$d" --title "$(basename "$d")" --base-dir /root/.t3 >/dev/null && touch "$m" \
-    || echo "[sbx] warning: could not add project $d"; }
-done
+echo "t3:ready" >> /run/sbx/events

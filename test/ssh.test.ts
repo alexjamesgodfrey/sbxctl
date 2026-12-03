@@ -136,6 +136,48 @@ describe("the ssh plugin", () => {
     expect(readFileSync(join(HOME, ".ssh", "config"), "utf8").match(/Include /g)).toHaveLength(1)
   })
 
+  test("firstBoot embeds init-person and skips person.sh exec in ready", async () => {
+    const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+    const ctx = context()
+    const firstCtx = { ...ctx, sandbox: { ...ctx.sandbox, firstBoot: true } }
+    plugin.register!(firstCtx)
+    const guest = (await plugin.guest!(firstCtx)) as GuestContribution
+    const initFile = guest.files!.find((f) => f.path === "/run/sbx/ssh/init-person")
+    expect(initFile).toBeDefined()
+    expect(initFile!.content.split("\n")[0]).toBe(account())
+
+    const calls: Call[] = []
+    await plugin.ready!(firstCtx, instance(calls), { pair: false, open: true })
+    expect(calls).toHaveLength(0)
+  })
+
+  test("bootEvent('created') + bootEvent('ssh:ready') starts forwarder early without duplicating in ready()", async () => {
+    const started: Array<{ profile: string; sandbox: string; args?: string[]; proxy?: string }> = []
+    const plugin = ssh({}, { startForwarder: (profile, sandbox, args, proxy) => void started.push({ profile, sandbox, args, proxy }), reachable: async () => true })
+    const ctx = context()
+    const firstCtx = { ...ctx, sandbox: { ...ctx.sandbox, firstBoot: true } }
+    plugin.register!(firstCtx)
+    await plugin.guest!(firstCtx)
+
+    let tokens = 0
+    const calls: Call[] = []
+    const inst: Instance = {
+      ...instance(calls),
+      connectToken: async () => (tokens++, { url: "https://x", token: "header.e30=.sig" }),
+    }
+    await plugin.bootEvent!(firstCtx, inst, "created", { pair: true, open: false })
+    expect(tokens).toBe(1)
+    await plugin.bootEvent!(firstCtx, inst, "ssh:ready", { pair: true, open: false })
+    expect(started).toHaveLength(1)
+    expect(started[0]!.proxy).toContain("ssh-proxy 'api' --no-wake")
+    expect(existsSync(paths.tokenPath("api"))).toBe(true)
+
+    await plugin.ready!(firstCtx, inst, { pair: true, open: false })
+    expect(calls).toHaveLength(0)
+    expect(tokens).toBe(1)
+    expect(started).toHaveLength(1)
+  })
+
   test("a port taken on this machine is forwarded from another one, and said so", async () => {
     const taken = await busy()
     try {
@@ -238,6 +280,80 @@ describe("GitHub as each person", () => {
     expect(await ctx.registry.edge.secrets[0]!(ctx.sandbox, false)).toEqual([])
     expect(said[0]).toContain("gh auth login")
     expect(await p.doctor!(ctx)).toEqual([{ level: "fix", label: "your GitHub token", fix: "gh auth login (sandboxes act on GitHub as you, with gh's token)" }])
+  })
+
+  test("cached token hash skips login() and attached edge secret skips sidecarExec in ready()", async () => {
+    let loginCalls = 0
+    const secrets = new Map<string, Record<string, string>>()
+    const ctx1 = context({ secrets })
+    const p1 = github({ perPerson: true }, { token: () => "ghp_cached", login: async () => (loginCalls++, "alice-gh") })
+    p1.register!(ctx1)
+    await ctx1.registry.edge.secrets[0]!(ctx1.sandbox, false)
+    expect(loginCalls).toBe(1)
+
+    // Fresh plugin instance on the same machine sees matching hash and login on disk: no GitHub API call.
+    const sidecar: Call[] = []
+    const ctx2 = context({ secrets })
+    const p2 = github({ perPerson: true }, { token: () => "ghp_cached", login: async () => (loginCalls++, "alice-gh") })
+    p2.register!(ctx2)
+    await ctx2.registry.edge.secrets[0]!(ctx2.sandbox, false)
+    expect(loginCalls).toBe(1)
+
+    // edge.secrets attached the user's secret for this sandbox, so ready() skips sidecarExec.
+    await p2.ready!(ctx2, instance([], sidecar), { pair: false, open: true })
+    expect(sidecar).toHaveLength(0)
+  })
+
+  test("verifiedAt cache skips hasSecret on real providers and refreshes when expired or token changes", async () => {
+    let loginCalls = 0
+    let hasCalls = 0
+    let putCalls = 0
+    let token = "ghp_ttl_v1"
+    const secrets = new Map<string, Record<string, string>>()
+    const mkCtx = () => {
+      const c = context({ secrets })
+      return {
+        ...c,
+        provider: {
+          ...c.provider,
+          name: "modal",
+          hasSecret: async (n: string) => {
+            hasCalls++
+            return secrets.has(n)
+          },
+          putSecret: async (n: string, v: Record<string, string>) => {
+            putCalls++
+            secrets.set(n, { ...v })
+          },
+        },
+      }
+    }
+    const c1 = mkCtx()
+    github({ perPerson: true }, { token: () => token, login: async () => (loginCalls++, "alice-gh") }).register!(c1)
+    await c1.registry.edge.secrets[0]!(c1.sandbox, false)
+    expect({ loginCalls, hasCalls, putCalls }).toEqual({ loginCalls: 1, hasCalls: 0, putCalls: 1 })
+
+    // Fresh plugin instance within TTL skips login(), hasSecret(), and putSecret().
+    const c2 = mkCtx()
+    github({ perPerson: true }, { token: () => token, login: async () => (loginCalls++, "alice-gh") }).register!(c2)
+    await c2.registry.edge.secrets[0]!(c2.sandbox, false)
+    expect({ loginCalls, hasCalls, putCalls }).toEqual({ loginCalls: 1, hasCalls: 0, putCalls: 1 })
+
+    // Expire verifiedAt: refreshes hasSecret once without calling login() or putSecret().
+    const cacheFile = join(process.env.SBX_STATE_DIR ?? join(HOME, ".local/state/sbx"), "github", "team.json")
+    const cached = JSON.parse(readFileSync(cacheFile, "utf8")) as { hash: string; login: string; verifiedAt: number }
+    writeFileSync(cacheFile, JSON.stringify({ ...cached, verifiedAt: Date.now() - 1000 }))
+    const c3 = mkCtx()
+    github({ perPerson: true }, { token: () => token, login: async () => (loginCalls++, "alice-gh") }).register!(c3)
+    await c3.registry.edge.secrets[0]!(c3.sandbox, false)
+    expect({ loginCalls, hasCalls, putCalls }).toEqual({ loginCalls: 1, hasCalls: 1, putCalls: 1 })
+
+    // Token change updates secret and calls login().
+    token = "ghp_ttl_v2"
+    const c4 = mkCtx()
+    github({ perPerson: true }, { token: () => token, login: async () => (loginCalls++, "alice-gh") }).register!(c4)
+    await c4.registry.edge.secrets[0]!(c4.sandbox, false)
+    expect({ loginCalls, hasCalls, putCalls }).toEqual({ loginCalls: 2, hasCalls: 1, putCalls: 2 })
   })
 })
 

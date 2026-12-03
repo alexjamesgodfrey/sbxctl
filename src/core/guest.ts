@@ -2,6 +2,7 @@
  * The guest bundle: everything uploaded to /run/sbx for one boot. It is the runner, the stop
  * script, the boot environment, and the files and steps the plugins contribute.
  */
+import { gzipSync } from "node:zlib"
 import type { GuestContribution } from "./plugin.ts"
 import { sq } from "./host.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
@@ -77,9 +78,65 @@ export const uploadScript = (files: ReadonlyMap<string, { content: string; mode:
   return lines.join("\n") + "\n"
 }
 
+/**
+ * A compressed single-process uploader (`gzip` + `python3`) for providers with Python in the
+ * base image. Writes the same bundle as `uploadScript` in roughly half the bytes and time.
+ */
+export const uploadCompact = (files: ReadonlyMap<string, { content: string; mode: string }>, boot?: { flag: string; watch?: boolean }) => {
+  const payload = [...files.entries()]
+    .map(([path, { content, mode }]) => `${path}\0${mode}\0${Buffer.from(content).toString("base64")}`)
+    .join("\n")
+  const gzB64 = gzipSync(Buffer.from(payload, "utf8")).toString("base64")
+  const lines = ["set -e", "umask 077"]
+  if (boot) lines.push("rm -rf /run/sbx/* 2>/dev/null || true", "mkdir -p /run/sbx")
+  lines.push(
+    "python3 -c 'import sys,gzip,base64,os",
+    'data=gzip.decompress(base64.b64decode(sys.stdin.read())).split(b"\\n")',
+    "for line in data:",
+    " if not line: continue",
+    ' p,m,b=line.split(b"\\x00",2)',
+    " path=p.decode()",
+    ' d=os.path.dirname(path) or "/"',
+    " os.makedirs(d,0o700,exist_ok=True)",
+    ' with open(path,"wb") as f: f.write(base64.b64decode(b))',
+    " os.chmod(path,int(m.decode(),8))",
+    "' <<'SBX_GZ'",
+    gzB64,
+    "SBX_GZ",
+  )
+  if (boot) lines.push(`touch ${sq(boot.flag)}`)
+  if (boot?.watch) {
+    lines.push(
+      "printf '__SBX_UPLOADED__\\n'",
+      "set +e",
+      "last=''; ev_n=0",
+      "for _ in $(seq 1 600); do",
+      "  if [ -f /run/sbx/events ]; then",
+      "    ev_i=0",
+      '    while IFS= read -r ev || [ -n "$ev" ]; do',
+      '      if [ "$ev_i" -ge "$ev_n" ] && [ -n "$ev" ]; then',
+      '        printf \'E:%s\\n\' "$ev"',
+      "        ev_n=$((ev_i + 1))",
+      "      fi",
+      "      ev_i=$((ev_i + 1))",
+      "    done < /run/sbx/events",
+      "  fi",
+      '  s=""; if [ -f /run/sbx/state ]; then { IFS= read -r s < /run/sbx/state || true; } 2>/dev/null; fi',
+      '  if [ -n "$s" ] && [ "$s" != "$last" ]; then',
+      "    printf 'S:%s\\n' \"$s\"",
+      '    last="$s"',
+      "  fi",
+      '  if [ "$s" = ready ] || [ "${s#failed}" != "$s" ]; then exit 0; fi',
+      "  sleep 0.05",
+      "done",
+    )
+  }
+  return lines.join("\n") + "\n"
+}
+
 /** The instance's main command: wait for the broker to upload the bundle, then run it.
  * The per-boot flag keeps a leftover from an earlier boot from starting things early. */
 export const waitThenBoot = (bootId: string) => [
   "bash", "-c",
-  `mkdir -p /run/sbx; while [ ! -e /run/sbx/go-${bootId} ]; do sleep 0.2; done; exec bash /run/sbx/boot.sh`,
+  `mkdir -p /run/sbx; set -- /root/.t3/runtime/versions/*/t3; _w="\${!#}"; [ -r "$_w" ] && (python3 -c 'import os,sys,concurrent.futures as cf\np=sys.argv[1]; sz=os.path.getsize(p); fd=os.open(p,os.O_RDONLY); c=4<<20\nwith cf.ThreadPoolExecutor(16) as ex: list(ex.map(lambda o: os.pread(fd,min(c,sz-o),o), range(0,sz,c)))\nos.close(fd)' "$_w" </dev/null >/dev/null 2>&1 &); while [ ! -e /run/sbx/go-${bootId} ]; do sleep 0.05; done; exec bash /run/sbx/boot.sh`,
 ]
