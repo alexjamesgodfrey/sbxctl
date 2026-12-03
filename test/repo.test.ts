@@ -172,6 +172,30 @@ describe("trust", () => {
     expect(repo.trustOf(source(root))).toBe("changed")
   })
 
+  // The base is whose credentials the repo's code runs with.
+  test("a config trusted once asks again when it builds on another profile of yours, or brings a new profile", () => {
+    const root = checkout({ "config.toml": REPO_TOML })
+    repo.trust(source(root), ["app"])
+    expect(repo.trustOf(source(root))).toBe("trusted")
+
+    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML.replace('extends = "mine"', 'extends = "other-account"'))
+    expect(repo.pinnedBecause(source(root))).toBeNull()
+    expect(repo.trustOf(source(root))).toBe("changed")
+
+    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML + '[profiles.second]\nextends = "other-account"\n')
+    expect(repo.trustOf(source(root))).toBe("changed")
+    repo.trust(source(root), ["app", "second"])
+    expect(repo.trustOf(source(root))).toBe("trusted")
+  })
+
+  test("the profile you chose with --base stays the one, whatever the config comes to say", () => {
+    const root = checkout({ "config.toml": REPO_TOML })
+    repo.trust(source(root), ["app"], { app: "work" })
+    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML.replace('extends = "mine"', 'extends = "other-account"'))
+    expect(repo.trustOf(source(root))).toBe("trusted")
+    expect(repo.knownAs(root)).toMatchObject({ bases: { app: "work" }, approved: { app: "work" } })
+  })
+
   test("config as code is trusted as it is: any file under .sbxctl/ changing asks again", () => {
     const root = checkout({ "config.ts": "export default { profiles: {} }\n", "helper.ts": "export const a = 1\n" })
     expect(repo.pinnedBecause(source(root))).toBe("it is code that runs on this machine")

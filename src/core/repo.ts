@@ -10,6 +10,8 @@
  * - a `config.toml` whose profiles all extend one of yours and set only what stays inside the
  *   sandbox (repos, setup, panes, ports, sizing, the sleep rule) is trusted once, for the clone
  *   and its worktrees. Whatever it changes to within those bounds, it can't reach your accounts.
+ *   Which of your profiles each of its profiles builds on is part of what was agreed to: a
+ *   config that later names another, or brings a new profile, asks again.
  * - anything else (a `config.ts`, a profile with a provider or credentials of its own) is trusted
  *   as it is: when a file under `.sbxctl/` changes, sbx asks again.
  *
@@ -113,6 +115,17 @@ export const pinnedBecause = (source: RepoSource): string | null => {
   return null
 }
 
+/** The profile of yours that each profile of a `config.toml` says it builds on. */
+const declaredBases = (source: RepoSource): Record<string, string> => {
+  if (source.kind !== "toml") return {}
+  try {
+    const file = parse(readFileSync(source.file, "utf8")) as { profiles?: Record<string, { extends?: unknown }> }
+    return Object.fromEntries(Object.entries(file.profiles ?? {}).flatMap(([name, profile]) => (typeof profile?.extends === "string" ? [[name, profile.extends]] : [])))
+  } catch {
+    return {}
+  }
+}
+
 /** Everything under `.sbxctl/`, as one hash. Links are not followed. */
 export const contentHash = (source: RepoSource): string => {
   const hash = createHash("sha256")
@@ -139,6 +152,9 @@ export interface KnownRepo {
   readonly hash?: string
   /** Your own choice of the profile each of its profiles builds on (`sbx trust --base`). */
   readonly bases?: Readonly<Record<string, string>>
+  /** For a config.toml trusted once: the profile of yours each of its profiles was built on
+   * when you agreed. That is whose credentials its sandboxes act with. */
+  readonly approved?: Readonly<Record<string, string>>
 }
 
 const knownFile = () => join(STATE_DIR, "repos.json")
@@ -171,8 +187,13 @@ export const trustOf = (source: RepoSource): "trusted" | "new" | "changed" => {
   if (process.env.SBX_TRUST === "1") return "trusted"
   const known = knownAs(source.root)
   if (!known) return "new"
-  if (pinnedBecause(source) === null) return "trusted"
-  return known.hash === contentHash(source) ? "trusted" : "changed"
+  if (pinnedBecause(source) !== null) return known.hash === contentHash(source) ? "trusted" : "changed"
+  // Trusted once, for what it does inside the sandbox. Whose accounts that sandbox uses was
+  // part of the agreement.
+  for (const [name, base] of Object.entries(declaredBases(source))) {
+    if ((known.bases?.[name] ?? base) !== known.approved?.[name]) return "changed"
+  }
+  return "trusted"
 }
 
 /** Trust a repo's config as it is now. */
@@ -180,9 +201,10 @@ export const trust = (source: RepoSource, profiles: ReadonlyArray<string>, bases
   const now = Date.now() / 1000
   const old = knownRepos().find((r) => r.root === source.root)
   const kept = bases ?? old?.bases ?? knownAs(source.root)?.bases
+  const pinned = pinnedBecause(source) !== null
   const entry: KnownRepo = {
     root: source.root, commonDir: commonDir(source.root), profiles: [...profiles], trustedAt: now, usedAt: now,
-    ...(pinnedBecause(source) === null ? {} : { hash: contentHash(source) }),
+    ...(pinned ? { hash: contentHash(source) } : { approved: { ...declaredBases(source), ...kept } }),
     ...(kept && Object.keys(kept).length ? { bases: kept } : {}),
   }
   save([entry, ...knownRepos().filter((r) => r.root !== source.root)])

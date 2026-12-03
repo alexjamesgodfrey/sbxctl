@@ -250,7 +250,9 @@ credentials, and a `config.ts` is code that runs on your machine. sbx therefore 
 
 - A `config.toml` whose profiles all extend one of yours and set only `[workspace]`, `[repo.*]`,
   `[preview]`, `[sleep]`, `[sandbox]`, `[welcome]`, `[agents]` and `shared` is trusted once, for the clone
-  and its worktrees. It can change freely within that: none of it reaches your accounts.
+  and its worktrees. It can change freely within that: none of it reaches your accounts. Which of your
+  profiles it builds on is part of what you agreed to, since that is whose credentials its sandboxes
+  act with: if it comes to name another one, or brings a new profile, sbx asks again.
 - Anything else is trusted as it is: a `config.ts`, or a `config.toml` that brings its own provider,
   credentials, egress rules or network. When a file under `.sbxctl/` changes, sbx stops and asks again.
 

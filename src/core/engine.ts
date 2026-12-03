@@ -22,6 +22,8 @@ import type { Kind, Store, Workspace } from "./state.ts"
 import { BASE_IMAGE, setupFiles, workspace as workspacePlugin } from "../plugins/workspace/index.ts"
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
+/** What git itself allows at least: nothing that reads as an option, no blanks. */
+const BRANCH_RE = /^[^-\s][^\s]*$/
 const CORE_ENV = {
   GIT_TERMINAL_PROMPT: "0",
   // Egress header injection and the AWS edge present certificates from CAs in the system bundle.
@@ -345,9 +347,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     // ------------------------------------------------------------ commands
 
     const up = (name: string, options: UpOptions = {}): Effect.Effect<void, SbxError> =>
-      NAME_RE.test(name)
-        ? sharing.exclusive(name, "waking", waking(name, options)).pipe(Effect.asVoid)
-        : Effect.fail(fail("workspace names are lowercase letters, digits and dashes (max 31)"))
+      !NAME_RE.test(name)
+        ? Effect.fail(fail("workspace names are lowercase letters, digits and dashes (max 31)"))
+        : options.branch !== undefined && !BRANCH_RE.test(options.branch)
+          ? Effect.fail(fail(`${JSON.stringify(options.branch)} is not a branch name`))
+          : sharing.exclusive(name, "waking", waking(name, options)).pipe(Effect.asVoid)
 
     const waking = (name: string, options: UpOptions) =>
       Effect.gen(function* () {
@@ -424,7 +428,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      * which is a sleep and a wake. Whatever was changed in it by hand is put aside with git stash.
      */
     const preview = (name: string, options: { branch: string; pr?: number; pair?: boolean; open?: boolean }): Effect.Effect<void, SbxError> =>
-      NAME_RE.test(name)
+      !BRANCH_RE.test(options.branch)
+        ? Effect.fail(fail(`${JSON.stringify(options.branch)} is not a branch name`))
+        : NAME_RE.test(name)
         ? sharing
             .exclusive(
               name,

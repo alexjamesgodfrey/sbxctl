@@ -200,6 +200,9 @@ describe("sbx preview", () => {
     expect(await refused(engine.preview("api", { branch: "x" }))).toBe("api is a workspace people work in, not a preview: give the preview another name (--name)")
     expect(provider.running()).toHaveLength(1)
     expect(await refused(engine.preview("Not A Name", { branch: "x" }))).toBe("workspace names are lowercase letters, digits and dashes (max 31)")
+    // What would read as an option to git inside the sandbox is no branch.
+    expect(await refused(engine.preview("br-x", { branch: "--upload-pack=touch /tmp/x" }))).toBe('"--upload-pack=touch /tmp/x" is not a branch name')
+    expect(await refused(engine.up("other", { branch: "-x" }))).toBe('"-x" is not a branch name')
   })
 
   test("its panes and its idle time are the preview's, where the profile has some", async () => {
