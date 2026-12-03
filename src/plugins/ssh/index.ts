@@ -150,11 +150,15 @@ const carriedEnv = () => {
   return env
 }
 
+/** How ssh runs sbx later: through the repo's launcher when that is how it was run (it stays put
+ * while the sbxctl it fetched may move), else as this process was started. */
+const sbxCommand = () => (process.env.SBXCTL_LAUNCHER ? [process.env.SBXCTL_LAUNCHER] : selfCommand())
+
 const proxyCommand = (profile: string, sandbox: string, wake: boolean) =>
   [
     "env",
     ...Object.entries(carriedEnv()).map(([k, v]) => sq(`${k}=${v}`)),
-    ...selfCommand().map(sq),
+    ...sbxCommand().map(sq),
     "-p", sq(profile), "ssh-proxy", sq(sandbox), ...(wake ? [] : ["--no-wake"]),
   ].join(" ")
 

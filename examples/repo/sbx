@@ -36,5 +36,5 @@ if [ -z "${SBXCTL_DIR:-}" ] && { [ ! -f "$src/.ready" ] || [ -n "${SBXCTL_UPDATE
   touch "$src/.ready"
 fi
 
-export SBX_TRUST_REPO=$ROOT SBXCTL_PROG=sbx
+export SBX_TRUST_REPO=$ROOT SBXCTL_PROG=sbx SBXCTL_LAUNCHER="$ROOT/sbx"
 exec bun "$src/src/cli.ts" "$@"
