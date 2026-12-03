@@ -69,6 +69,8 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
     snapshot: commit(id),
     terminate: docker("rm", ["rm", "-f", id]).pipe(Effect.asVoid),
     tunnelUrl: () => Effect.fail(new SbxError({ message: "the docker provider has no public tunnels" })),
+    connectToken: () => Effect.fail(new SbxError({ message: "the docker provider has no connect tokens" })),
+    sidecarExec: () => Effect.fail(new SbxError({ message: "the docker provider has no sidecars" })),
   })
 
   const unsupported = (what: string) => Effect.fail(new SbxError({ message: `the docker provider has no ${what}` }))

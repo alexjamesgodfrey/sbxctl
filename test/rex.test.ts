@@ -395,7 +395,7 @@ const tailnet: NetworkInfo = {
   url: async (sandbox) => `https://work-${sandbox}.example.ts.net`,
 }
 
-const instance: Instance = { id: "sb-1", exec: async () => ({ code: 0, stdout: "", stderr: "" }), tunnelUrl: async () => "" }
+const instance: Instance = { id: "sb-1", exec: async () => ({ code: 0, stdout: "", stderr: "" }), tunnelUrl: async () => "", connectToken: async () => ({ url: "", token: "" }), sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }) }
 
 const context = (
   sandbox: string,
@@ -412,7 +412,7 @@ const context = (
     hasSecret: async () => false, putSecret: async () => {}, readSecret: async () => ({}),
     identity: async () => ({ issuer: "", audience: "", subjects: [], account: "" }),
   },
-  registry: { agents: [], forwards: [], ...(o.network === null ? {} : { network: o.network ?? tailnet }) },
+  registry: { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] }, ...(o.network === null ? {} : { network: o.network ?? tailnet }) },
   say: (message) => void o.said?.push(message),
   sandbox: { name: sandbox, repo: null, branch: null, workdir: `/work/${o.repos?.[0] ?? "work"}`, repos: o.repos ?? [], firstBoot: false, kind: o.kind ?? "dev", owner: "" },
   state: { get: () => ({}), set: () => {} },
@@ -549,7 +549,7 @@ describe("the rex plugin", () => {
       warmTls: async () => void calls.push("warm"),
       hosts: { ensure: async () => void calls.push("ensure"), remove: async () => void calls.push("remove") },
     }
-    for (const network of [null, { ...tailnet, kind: "tunnel" }]) {
+    for (const network of [null, { ...tailnet, kind: "other" }]) {
       const plugin = rex({}, overrides)
       const ctx = context("api", { network })
       await plugin.ready!(ctx, instance, { pair: true, open: true })

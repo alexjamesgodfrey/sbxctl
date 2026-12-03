@@ -100,7 +100,8 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     const found = /^Pairing URL:\s*(\S+)/m.exec(r.stdout)
     if (r.code !== 0 || !found) return ctx.say(`pairing failed:\n${r.stdout}${r.stderr}`)
     let pairingUrl = found[1]!
-    // Behind a tunnel the server only knows its loopback address; point the link at the tunnel.
+    // Reached another way (a forward over ssh), the server only knows its loopback address:
+    // point the link at where this machine reaches it.
     if (network && network.kind !== "tailscale") pairingUrl = pairingUrl.replace(/^https?:\/\/[^/#?]+/, await network.url(name, instance))
     const appLink = `t3code://pair?pairingUrl=${encodeURIComponent(pairingUrl)}`
 
@@ -163,7 +164,8 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       ],
     }),
     ready: async (ctx, instance, { pair: wanted, open }) => {
-      if (!wanted) return
+      // Asked to, or this machine's T3 Code was never introduced to it (a teammate's sandbox).
+      if (!wanted && !(open && ctx.local.get().paired === undefined)) return
       const network = ctx.registry.network
       if (network?.kind === "tailscale") await warmTls(ctx, await network.url(ctx.sandbox.name, instance))
       await pair(ctx, instance, open)

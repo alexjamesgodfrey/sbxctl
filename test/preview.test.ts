@@ -22,7 +22,6 @@ process.env.SBX_STATE_DIR = join(TMP, "state")
 const { makeEngine } = await import("../src/core/engine.ts")
 const state = await import("../src/core/state.ts")
 const { tailscale } = await import("../src/plugins/tailscale/index.ts")
-const { tunnel } = await import("../src/plugins/tunnel/index.ts")
 const { base } = await import("../src/plugins/base/index.ts")
 const { rex } = await import("../src/plugins/rex/index.ts")
 const { sleep } = await import("../src/plugins/sleep/index.ts")
@@ -228,7 +227,7 @@ describe("sbx preview", () => {
         profile: { name: "app", base: "mine", dir: EMPTY_DIR },
         settings: { ...SETTINGS, repoPanes: { app: [{ label: "dev", command: "./dev.sh" }], docs: [{ label: "docs", command: "make serve" }] }, preview: { idleMinutes: 10, repoPanes: { app: [{ label: "dev", command: "./dev.sh --public" }] } } },
         provider: { name: "fake", capabilities: new Set() },
-        registry: { agents: [], forwards: [] },
+        registry: { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } },
         sandbox: { name: "w", repos: ["app", "docs"], kind },
       }) as unknown as SandboxContext
     const panes = (kind: "dev" | "preview") => JSON.parse(((rex().guest!(ctx(kind)) as GuestContribution).files ?? []).find((f) => f.path === "/run/sbx/panes.json")!.content) as Array<{ label: string; command: string }>
@@ -273,22 +272,12 @@ describe("published ports", () => {
   })
 
   test("the tailnet plugin says where each is", async () => {
-    const ctx = { profile: { name: "app", base: "mine", dir: EMPTY_DIR }, settings: { ...SETTINGS, ports: PORTS }, registry: { agents: [], forwards: [] }, sandbox: { name: "api" } } as unknown as SandboxContext
+    const ctx = { profile: { name: "app", base: "mine", dir: EMPTY_DIR }, settings: { ...SETTINGS, ports: PORTS }, registry: { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as unknown as SandboxContext
     const plugin = net()
     plugin.register!(ctx)
-    const instance = { id: "sb", exec: async (command: string) => ({ code: 0, stdout: dns(command)?.stdout ?? "", stderr: "" }), tunnelUrl: async () => "" } as Instance
+    const instance = { id: "sb", exec: async (command: string) => ({ code: 0, stdout: dns(command)?.stdout ?? "", stderr: "" }), tunnelUrl: async () => "", connectToken: async () => ({ url: "", token: "" }), sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }) } as Instance
     expect(await plugin.info!(ctx, instance)).toEqual(["https://mine-api.example.ts.net", "web: https://mine-api.example.ts.net:3000", "auth: https://mine-api.example.ts.net:4446"])
     expect(await ctx.registry.network!.portUrl!("api", instance, PORTS[1]!)).toBe("https://mine-api.example.ts.net:4446")
-  })
-
-  test("over the provider's tunnels each port gets a tunnel of its own", async () => {
-    const { engine, provider } = await setup([tunnel()], { ports: [{ name: "web", port: 3000 }] })
-    await run(engine.up("api"))
-    expect(provider.instances[0]!.request.spec.ports).toEqual([3773, 3000])
-    expect(await run(engine.urls("api"))).toEqual([
-      { name: "sandbox", url: "https://sb-1-3773.fake.test" },
-      { name: "web", url: "https://sb-1-3000.fake.test" },
-    ])
   })
 
   /** The boot step, run for real with a `tailscale` that records what it is asked. */
@@ -361,9 +350,9 @@ describe("published ports", () => {
   })
 
   test("the device's own record of its name is believed only as this sandbox's name on this tailnet", async () => {
-    const ctx = { profile: { name: "app", base: "mine", dir: EMPTY_DIR }, settings: SETTINGS, registry: { agents: [], forwards: [] }, sandbox: { name: "api" } } as unknown as SandboxContext
+    const ctx = { profile: { name: "app", base: "mine", dir: EMPTY_DIR }, settings: SETTINGS, registry: { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as unknown as SandboxContext
     net().register!(ctx)
-    const at = (recorded: string) => ctx.registry.network!.url("api", { id: "sb", exec: async () => ({ code: 0, stdout: `${recorded}\n`, stderr: "" }), tunnelUrl: async () => "" } as Instance)
+    const at = (recorded: string) => ctx.registry.network!.url("api", { id: "sb", exec: async () => ({ code: 0, stdout: `${recorded}\n`, stderr: "" }), tunnelUrl: async () => "", connectToken: async () => ({ url: "", token: "" }), sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }) } as Instance)
     expect(await at("mine-api.example.ts.net")).toBe("https://mine-api.example.ts.net")
     // Tailscale's suffix for a name that was taken.
     expect(await at("mine-api-1.example.ts.net")).toBe("https://mine-api-1.example.ts.net")
@@ -534,7 +523,7 @@ describe("the T3 server's version on a machine without the desktop app", () => {
   test("`auto` has nothing to go by there: the sandbox keeps the version it has", () => {
     const plugin = t3({}, { desktopVersion: () => "" })
     expect(plugin.image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3"])
-    const guest = plugin.guest!({ registry: { agents: [], forwards: [] }, sandbox: { name: "api" } } as never) as GuestContribution
+    const guest = plugin.guest!({ registry: { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as never) as GuestContribution
     expect(guest.env!.SBX_T3_VERSION).toBe("")
     // The boot step only reinstalls for a version it was given.
     expect(guest.steps!.find((s) => s.kind === "boot")!.script).toContain('if [ -n "${SBX_T3_VERSION:-}" ] &&')

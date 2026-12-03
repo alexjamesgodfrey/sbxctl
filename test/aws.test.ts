@@ -74,7 +74,7 @@ const fakeProfile = (options: { dir?: string; secrets?: string[]; capabilities?:
         return IDENTITY
       },
     },
-    registry: { agents: [], forwards: [] },
+    registry: { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } },
     say: (message) => void said.push(message),
   }
   return { ctx, said, put, identityOf }
@@ -96,9 +96,10 @@ const plain = async <A>(value: Awaitable<A>) => (await value) as A
 
 /** Run a plugin command the way the CLI does: its declared options parse the arguments. */
 const invoke = async (p: SandboxPlugin, name: string, argv: string[], ctx: ProfileContext) => {
+  const full = { ...ctx, open: async () => null }
   const command = p.commands!.find((c) => c.name === name)!
   const args = parseArgs({ args: argv, options: { ...command.options }, allowPositionals: true, strict: true })
-  return plain(command.run(ctx, { values: args.values, positionals: args.positionals }))
+  return plain(command.run(full, { values: args.values, positionals: args.positionals }))
 }
 
 /** The `aws` CLI with just enough IAM behind it. Records every call. */
@@ -297,11 +298,11 @@ describe("doctor", () => {
     return profile.ctx
   }
 
-  test("the edge CA needs both the certificate file and the provider secret", async () => {
+  test("the edge CA is the provider secret; a machine without its certificate reads it from there", async () => {
     const fix: Finding = { level: "fix", label: "edge CA", fix: "sbx init -p work" }
     const p = plugin({ roleArn: ROLE })
     expect((await plain(p.doctor!(fakeProfile().ctx)))[0]).toEqual(fix)
-    expect((await plain(p.doctor!(fakeProfile({ secrets: ["sbx-edge-ca"] }).ctx)))[0]).toEqual(fix)
+    expect((await plain(p.doctor!(fakeProfile({ secrets: ["sbx-edge-ca"] }).ctx)))[0]).toEqual({ level: "ok", label: "edge CA" })
     expect((await plain(p.doctor!(withCertificate([]))))[0]).toEqual(fix)
     expect((await plain(p.doctor!(withCertificate(["other-ca"]))))[0]).toEqual(fix)
     expect((await plain(p.doctor!(withCertificate(["sbx-edge-ca"]))))[0]).toEqual({ level: "ok", label: "edge CA" })

@@ -64,6 +64,9 @@ const EDGE_IMAGE: ImageSpec = {
 /** The profile's edge CA certificate on the broker host. Its key exists only in the provider secret. */
 export const caCertificatePath = (ctx: ProfileContext) => join(ctx.profile.dir, "edge-ca.crt")
 
+/** The domains the edge handles: the profile's AWS ones and what other plugins ask for. */
+const edgeDomains = (ctx: ProfileContext, intercept: ReadonlyArray<string>) => [...new Set([...intercept, ...ctx.registry.edge.domains])]
+
 /** `aws`, with the runner of local commands (the `aws` CLI) given: tests pass a fake. */
 export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
   const roleArn = options.roleArn || undefined
@@ -74,15 +77,33 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
   const memoryMiB = options.memoryMiB ?? 512
   const requires: Capability[] = ["sidecars", "secrets", ...(roleArn ? (["sidecars.identity"] as const) : [])]
 
+  /** The CA certificate, from this machine, else read once from the provider secret and kept. */
+  const caCertificate = async (ctx: ProfileContext): Promise<string | undefined> => {
+    const path = caCertificatePath(ctx)
+    if (existsSync(path)) return path
+    if (!(await ctx.provider.hasSecret(caSecret))) return undefined
+    ctx.say(`reading the edge CA certificate of ${ctx.profile.base} from ${ctx.provider.description} (once on this machine)`)
+    const certificate = (await ctx.provider.readSecret(caSecret)).SBX_CA_CERT
+    if (!certificate?.includes("BEGIN CERTIFICATE")) throw new Error(`${caSecret} holds no CA certificate`)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, certificate)
+    return path
+  }
+
   return {
     id: "aws",
     kind: "credential",
     requires,
 
+    // A machine that never made the CA (a teammate's) reads its certificate from the provider
+    // secret once: the image and every boot need it.
+    preflight: async (ctx) => {
+      await caCertificate(ctx)
+    },
     doctor: async (ctx): Promise<Finding[]> => {
       const name = ctx.profile.base
       const findings: Finding[] = [
-        existsSync(caCertificatePath(ctx)) && (await ctx.provider.hasSecret(caSecret))
+        (await ctx.provider.hasSecret(caSecret))
           ? { level: "ok", label: "edge CA" }
           : { level: "fix", label: "edge CA", fix: `sbx init -p ${name}` },
       ]
@@ -104,7 +125,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
             ctx.say(`edge CA for ${ctx.profile.base} exists (${path}); --rotate-ca to replace it`)
             return
           }
-          const ca = await generateCa(intercept)
+          const ca = await generateCa(edgeDomains(ctx, intercept))
           await ctx.provider.putSecret(caSecret, { SBX_CA_KEY: ca.key, SBX_CA_CERT: ca.certificate })
           mkdirSync(dirname(path), { recursive: true })
           writeFileSync(path, ca.certificate)
@@ -174,11 +195,14 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
       return steps
     },
 
-    sandbox: (ctx) => {
+    sandbox: async (ctx) => {
       // A first boot builds the image; without the certificate it would trust no edge, for good.
-      if (ctx.sandbox.firstBoot && !ctx.planning && !existsSync(caCertificatePath(ctx))) {
+      if (ctx.sandbox.firstBoot && !ctx.planning && !(await caCertificate(ctx))) {
         throw new Error(`profile ${ctx.profile.base} has no edge CA yet: run \`sbx init -p ${ctx.profile.base}\` first`)
       }
+      const domains = edgeDomains(ctx, intercept)
+      const more: string[] = []
+      for (const ask of ctx.registry.edge.secrets) more.push(...(await ask(ctx.sandbox, ctx.planning)))
       return {
         // Placeholders: the edge re-signs what is signed with them. No real key is ever here.
         env: {
@@ -196,13 +220,14 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
             image: EDGE_IMAGE,
             command: ["python3", "/opt/sbx/edge.py"],
             env: {
-              SBX_INTERCEPT: intercept.join(","),
+              SBX_INTERCEPT: domains.join(","),
+              ...(ctx.registry.edge.domains.length ? { SBX_GITHUB_DOMAINS: ctx.registry.edge.domains.join(",") } : {}),
               SBX_NAME: ctx.sandbox.name,
               AWS_REGION: region,
               // With a role, the sidecar trades its own identity token for short-lived credentials.
               ...(roleArn ? { AWS_ROLE_ARN: roleArn } : {}),
             },
-            secrets: roleArn ? [caSecret] : [caSecret, secret],
+            secrets: [...new Set([caSecret, ...(roleArn ? [] : [secret]), ...more])],
             identityToken: roleArn !== undefined,
             memoryMiB,
           },
@@ -210,13 +235,13 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
       }
     },
 
-    guest: (ctx) => ({
-      env: { SBX_INTERCEPT: intercept.join(","), SBX_EDGE_HOSTS: awsStaticHosts(region).join(" ") },
+    guest: async (ctx) => ({
+      env: { SBX_INTERCEPT: edgeDomains(ctx, intercept).join(","), SBX_EDGE_HOSTS: [...awsStaticHosts(region), ...ctx.registry.edge.hosts].join(" ") },
       // Also given at boot, not only baked into the image: a sandbox whose snapshot predates the
       // plugin, or a rotated CA, is brought up to date by the boot step.
       files: [
         { path: "/run/sbx/aws/nss_sbx.c", content: nss },
-        ...(existsSync(caCertificatePath(ctx)) ? [{ path: "/run/sbx/aws/edge-ca.crt", content: readFileSync(caCertificatePath(ctx), "utf8") }] : []),
+        ...((ctx.planning ? existsSync(caCertificatePath(ctx)) : await caCertificate(ctx).catch(() => undefined)) ? [{ path: "/run/sbx/aws/edge-ca.crt", content: readFileSync(caCertificatePath(ctx), "utf8") }] : []),
       ],
       steps: [
         { kind: "boot", order: 10, name: "aws", script: boot },

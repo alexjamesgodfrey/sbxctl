@@ -1,59 +1,169 @@
 /**
- * GitHub as you, without a token in the sandbox: the provider replaces the Authorization header
- * on HTTPS requests to GitHub's hosts with a token it holds as a secret. `git` and `gh` work
- * with no credential helper; `GH_TOKEN` inside is a placeholder.
+ * GitHub, without a token in the sandbox. Two ways:
+ *
+ * - One token for the profile (the default): the provider replaces the Authorization header on
+ *   HTTPS requests to GitHub's hosts with a token it holds as a secret. `git` and `gh` work with
+ *   no credential helper; `GH_TOKEN` inside is a placeholder.
+ *
+ * - Each person as themselves (`perPerson`): everyone who works in a sandbox acts on GitHub with
+ *   their own token, the one `gh auth token` gives on their machine. Inside, each person's
+ *   account has a placeholder of its own (`sbx-gh-<account>`), and the edge sidecar (plugins/aws)
+ *   swaps it for that person's token on the way out. What the sandbox itself runs (its agents,
+ *   T3, Rex) acts as the person who made the sandbox. A person's token is kept as a provider
+ *   secret so that it is there at every wake, and given to the running edge when they connect.
+ *   Everyone who can use the provider account could read those secrets, as they could any other.
  */
+import { createHash } from "node:crypto"
+import { spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { STATE_DIR, sq } from "../../core/host.ts"
 import { self } from "../../core/self.ts"
-import type { Finding, SandboxPlugin } from "../../core/plugin.ts"
+import type { Finding, ProfileContext, SandboxPlugin } from "../../core/plugin.ts"
+import { account } from "../../core/shared.ts"
+import boot from "./guest/boot.sh" with { type: "text" }
+import person from "./guest/person.sh" with { type: "text" }
 
 export interface GithubOptions {
   /** The provider secret holding GITHUB_TOKEN and GITHUB_BASIC (`sbx secret github`). */
   readonly secret?: string
+  /** Each person acts as themselves (needs the aws plugin's edge sidecar). */
+  readonly perPerson?: boolean
+}
+
+/** GitHub's hosts, as the edge routes them: these domains and their subdomains. */
+const DOMAINS = ["github.com", "githubusercontent.com"]
+/** The ones programs that skip the name service (gh, a Go binary) need in /etc/hosts. */
+const HOSTS = ["github.com", "api.github.com", "uploads.github.com", "codeload.github.com", "raw.githubusercontent.com", "objects.githubusercontent.com"]
+
+/** The provider secret holding one person's token. */
+export const personSecret = (person: string) => `sbx-github-${person}`
+const envName = (person: string) => person.toUpperCase().replace(/[^A-Z0-9]/g, "_")
+
+/** This machine's GitHub token: gh's, else GH_TOKEN or GITHUB_TOKEN. Never printed. */
+const localToken = (): string => {
+  const gh = spawnSync("gh", ["auth", "token"], { encoding: "utf8", timeout: 20_000 })
+  if (gh.status === 0 && gh.stdout.trim()) return gh.stdout.trim()
+  return (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || "").trim()
+}
+
+const loginOf = async (token: string) => {
+  const user = await fetch("https://api.github.com/user", { headers: { Authorization: `Bearer ${token}`, "User-Agent": "sbxctl" }, signal: AbortSignal.timeout(15_000) })
+  if (!user.ok) throw new Error(`GitHub refused this machine's token (HTTP ${user.status}); \`gh auth login\` again`)
+  return ((await user.json()) as { login: string }).login
 }
 
 export const github = (options: GithubOptions = {}): SandboxPlugin => {
   const secret = options.secret ?? "sbx-github"
+  if (!options.perPerson) {
+    return {
+      id: "github",
+      kind: "credential",
+      requires: ["egress.headerInjection", "secrets"],
+      doctor: async (ctx): Promise<Finding[]> =>
+        (await ctx.provider.hasSecret(secret))
+          ? [{ level: "ok", label: "GitHub token" }]
+          : [{ level: "fix", label: "GitHub token", fix: `sbx secret github -p ${ctx.profile.base}   (token on stdin, or --from-profile OTHER)` }],
+      commands: [
+        {
+          name: "secret github",
+          summary: "store your GitHub token (on stdin, or --from-profile P to copy another profile's)",
+          options: { "from-profile": { type: "string", description: "copy the token another profile already has" } },
+          run: async (ctx, { values }) => {
+            let token: string
+            const from = values["from-profile"]
+            if (typeof from === "string") {
+              const out = await self(["-p", from, "_export-secret", secret])
+              if (out.code !== 0) throw new Error(`could not read the token from profile ${from}: ${out.stderr.trim().slice(-300)}`)
+              token = (JSON.parse(out.stdout) as Record<string, string>).GITHUB_TOKEN ?? ""
+            } else {
+              token = (await Bun.stdin.text()).trim()
+            }
+            if (!token) throw new Error("no token given")
+            const login = await loginOf(token)
+            // git over HTTPS wants Basic user:token; the API and raw content take the token directly.
+            await ctx.provider.putSecret(secret, { GITHUB_TOKEN: token, GITHUB_BASIC: Buffer.from(`${login}:${token}`).toString("base64"), GITHUB_LOGIN: login })
+            ctx.say(`stored the token of ${login} as ${ctx.provider.description} secret ${secret}`)
+          },
+        },
+      ],
+      sandbox: () => ({
+        env: { GH_TOKEN: "sbx-placeholder" },
+        egress: [
+          { domain: "github.com", secret, headers: { Authorization: "Basic $GITHUB_BASIC" } },
+          { domain: "api.github.com", secret, headers: { Authorization: "Bearer $GITHUB_TOKEN" } },
+          { domain: "uploads.github.com", secret, headers: { Authorization: "Bearer $GITHUB_TOKEN" } },
+          { domain: "raw.githubusercontent.com", secret, headers: { Authorization: "Bearer $GITHUB_TOKEN" } },
+        ],
+      }),
+    }
+  }
+
+  const me = account()
+  /** This machine's token as it was last stored, by its hash: stored again only when it changed. */
+  const storedPath = (ctx: ProfileContext) => join(STATE_DIR, "github", `${ctx.profile.base}.json`)
+  let mine: Promise<{ token: string; login: string } | null> | undefined
+  /** This person's token, stored as their provider secret when that is new or changed. */
+  const storeMine = (ctx: ProfileContext) =>
+    (mine ??= (async () => {
+      const token = localToken()
+      if (!token) {
+        ctx.say("warning: no GitHub token on this machine (`gh auth login`), so you can't act on GitHub in sandboxes")
+        return null
+      }
+      const login = await loginOf(token)
+      const hash = createHash("sha256").update(`${me}:${token}`).digest("hex")
+      const path = storedPath(ctx)
+      const known = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as { hash?: string }).hash : undefined
+      if (known !== hash || !(await ctx.provider.hasSecret(personSecret(me)))) {
+        await ctx.provider.putSecret(personSecret(me), { [`SBX_GH_TOKEN_${envName(me)}`]: token, [`SBX_GH_LOGIN_${envName(me)}`]: login })
+        mkdirSync(join(STATE_DIR, "github"), { recursive: true, mode: 0o700 })
+        writeFileSync(path, JSON.stringify({ hash, login }), { mode: 0o600 })
+        ctx.say(`your GitHub token (${login}) is stored for sandboxes as ${ctx.provider.description} secret ${personSecret(me)}`)
+      }
+      return { token, login }
+    })())
+
   return {
     id: "github",
     kind: "credential",
-    requires: ["egress.headerInjection", "secrets"],
-    doctor: async (ctx): Promise<Finding[]> =>
-      (await ctx.provider.hasSecret(secret))
-        ? [{ level: "ok", label: "GitHub token" }]
-        : [{ level: "fix", label: "GitHub token", fix: `sbx secret github -p ${ctx.profile.base}   (token on stdin, or --from-profile OTHER)` }],
-    commands: [
-      {
-        name: "secret github",
-        summary: "store your GitHub token (on stdin, or --from-profile P to copy another profile's)",
-        options: { "from-profile": { type: "string", description: "copy the token another profile already has" } },
-        run: async (ctx, { values }) => {
-          let token: string
-          const from = values["from-profile"]
-          if (typeof from === "string") {
-            const out = await self(["-p", from, "_export-secret", secret])
-            if (out.code !== 0) throw new Error(`could not read the token from profile ${from}: ${out.stderr.trim().slice(-300)}`)
-            token = (JSON.parse(out.stdout) as Record<string, string>).GITHUB_TOKEN ?? ""
-          } else {
-            token = (await Bun.stdin.text()).trim()
-          }
-          if (!token) throw new Error("no token given")
-          const user = await fetch("https://api.github.com/user", { headers: { Authorization: `Bearer ${token}`, "User-Agent": "sbxctl" } })
-          if (!user.ok) throw new Error(`GitHub rejected the token (HTTP ${user.status}); nothing stored`)
-          const login = ((await user.json()) as { login: string }).login
-          // git over HTTPS wants Basic user:token; the API and raw content take the token directly.
-          await ctx.provider.putSecret(secret, { GITHUB_TOKEN: token, GITHUB_BASIC: Buffer.from(`${login}:${token}`).toString("base64"), GITHUB_LOGIN: login })
-          ctx.say(`stored the token of ${login} (scopes: ${user.headers.get("x-oauth-scopes") || "fine-grained"}) as ${ctx.provider.description} secret ${secret}`)
-        },
-      },
-    ],
-    sandbox: () => ({
-      env: { GH_TOKEN: "sbx-placeholder" },
-      egress: [
-        { domain: "github.com", secret, headers: { Authorization: "Basic $GITHUB_BASIC" } },
-        { domain: "api.github.com", secret, headers: { Authorization: "Bearer $GITHUB_TOKEN" } },
-        { domain: "uploads.github.com", secret, headers: { Authorization: "Bearer $GITHUB_TOKEN" } },
-        { domain: "raw.githubusercontent.com", secret, headers: { Authorization: "Bearer $GITHUB_TOKEN" } },
-      ],
+    requires: ["sidecars", "secrets"],
+    register: (ctx) => {
+      ctx.registry.edge.domains.push(...DOMAINS)
+      ctx.registry.edge.hosts.push(...HOSTS)
+      // The tokens the edge starts with: the sandbox's maker's (what the sandbox itself runs acts
+      // as them) and this person's. Others' are given to the running edge when they connect.
+      ctx.registry.edge.secrets.push(async (sandbox, planning) => {
+        if (!planning) await storeMine(ctx)
+        const people = [...new Set([account(sandbox.owner || me), me])]
+        const found: string[] = []
+        for (const p of people) if (planning || (await ctx.provider.hasSecret(personSecret(p)))) found.push(personSecret(p))
+        return found
+      })
+    },
+    doctor: async (): Promise<Finding[]> => {
+      const token = localToken()
+      if (!token) return [{ level: "fix", label: "your GitHub token", fix: "gh auth login (sandboxes act on GitHub as you, with gh's token)" }]
+      try {
+        return [{ level: "ok", label: `your GitHub token (${await loginOf(token)})` }]
+      } catch (e) {
+        return [{ level: "fix", label: "your GitHub token", fix: (e as Error).message }]
+      }
+    },
+    sandbox: (ctx) => ({ env: { GH_TOKEN: `sbx-gh-${account(ctx.sandbox.owner || me)}` } }),
+    guest: (ctx) => ({
+      env: { SBX_GH_OWNER: account(ctx.sandbox.owner || me) },
+      files: [{ path: "/run/sbx/person.d/github.sh", content: person }],
+      steps: [{ kind: "boot", order: 12, name: "github", script: boot }],
     }),
+    // On this machine: the running edge gets this person's token, in case it started without it.
+    ready: async (ctx, instance) => {
+      const found = await storeMine(ctx)
+      if (!found) return
+      const r = await instance.sidecarExec("edge", `mkdir -p /run/edge/people && umask 077 && cat > /run/edge/people/${sq(me)}.json`, {
+        stdin: JSON.stringify({ token: found.token, login: found.login }),
+      })
+      if (r.code !== 0) ctx.say(`warning: couldn't give the edge your GitHub token: ${r.stderr.trim().slice(-200)}`)
+    },
   }
 }

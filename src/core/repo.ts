@@ -45,6 +45,14 @@ const sourceAt = (root: string): RepoSource | null => {
   return null
 }
 
+const realpathOr = (path: string) => {
+  try {
+    return realpathSync(path)
+  } catch {
+    return path
+  }
+}
+
 /** The nearest repo config at or above `from`. `SBX_REPO=off` turns the lookup off; a path names the repo. */
 export const findRepo = (from: string = process.cwd()): RepoSource | null => {
   const given = process.env.SBX_REPO
@@ -247,6 +255,8 @@ export const knownAs = (root: string): KnownRepo | undefined => {
 /** Whether a repo's config may be read: "new" was never trusted, "changed" was, as something else. */
 export const trustOf = (source: RepoSource): "trusted" | "new" | "changed" => {
   if (process.env.SBX_TRUST === "1") return "trusted"
+  // Run through the repo's own launcher (`./sbx`): running it already trusts the repo's code.
+  if (process.env.SBX_TRUST_REPO && realpathOr(process.env.SBX_TRUST_REPO) === source.root) return "trusted"
   const known = knownAs(source.root)
   if (!known) return "new"
   if (linkIn(source)) return "changed"

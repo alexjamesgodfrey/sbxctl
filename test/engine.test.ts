@@ -385,11 +385,11 @@ describe("up", () => {
     expect(provider.timeline).toHaveLength(events) // not a single call to the provider
     expect(store.get("api")).toEqual(first)
     expect(said).toContain("api is already awake")
-    // It is not introduced again...
-    expect(introductions).toEqual([{ instance: "sb-1", pair: true, open: true }])
+    // It is introduced to this machine again (someone else may have woken it), without pairing...
+    expect(introductions).toEqual([{ instance: "sb-1", pair: true, open: true }, { instance: "sb-1", pair: false, open: true }])
     // ...unless asked.
     await run(engine.up("api", { pair: true, open: false }))
-    expect(introductions).toEqual([{ instance: "sb-1", pair: true, open: true }, { instance: "sb-1", pair: true, open: false }])
+    expect(introductions.at(-1)).toEqual({ instance: "sb-1", pair: true, open: false })
     expect(provider.requests).toHaveLength(1)
     expect(printed.filter((line) => line.startsWith("\napi: "))).toHaveLength(3)
   })

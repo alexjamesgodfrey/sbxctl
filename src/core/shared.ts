@@ -27,6 +27,13 @@ import type { Sandbox, Store } from "./state.ts"
 /** Who is at this machine, as teammates see it. */
 export const me = (): string => process.env.SBX_USER || userInfo().username
 
+/** A person's account name inside sandboxes (a Linux user name): `me()` made fit for one. */
+export const account = (who: string = me()): string => {
+  let name = who.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z_]+/, "").slice(0, 32)
+  if (!name || name === "root") name = `u-${name || "person"}`
+  return name
+}
+
 const STALE_LOCK_SECONDS = 20 * 60
 /** Entries older than this are rewritten when read, well inside the store's 7 days. */
 const REFRESH_SECONDS = 2 * 86_400

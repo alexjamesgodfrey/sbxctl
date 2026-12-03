@@ -1,0 +1,449 @@
+/**
+ * SSH as the network: people reach a sandbox with plain `ssh`, and nothing of it is public.
+ *
+ * Inside, sshd listens on loopback only. A relay carries SSH over WebSocket connections, which
+ * reach it only through the provider's HTTPS proxy, and only with a connect token: a short-lived
+ * token minted by whoever holds the provider's credentials. Everyone gets an account of their own
+ * (their name, git identity, key), and may use sudo: accounts say who did what, they don't keep
+ * people apart.
+ *
+ * On each person's machine sbx keeps:
+ *   - a key (<state dir>/ssh/id_ed25519) and a `Host sbx-<sandbox>` entry, included from
+ *     ~/.ssh/config, whose ProxyCommand is `sbx ssh-proxy`: it mints the token, wakes the
+ *     sandbox when it is asleep, and carries the connection. Rex, editors and `ssh` use it as is.
+ *   - while the sandbox is awake, a forwarder in the background (`sbx ssh-forward`) that brings
+ *     its T3 server and its published ports to this machine's loopback, each on a port of its
+ *     own that stays the same, so T3 Code and a browser always find it at one address. A
+ *     published port is forwarded to the same number when that is free, so an app that knows
+ *     its own origin (http://localhost:3010) works unchanged.
+ */
+import { spawn, spawnSync } from "node:child_process"
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createServer } from "node:net"
+import { homedir, hostname } from "node:os"
+import { join } from "node:path"
+import { sleep, sq, STATE_DIR } from "../../core/host.ts"
+import { publishedPorts, type CommandContext, type Instance, type PluginCommand, type SandboxContext, type SandboxPlugin } from "../../core/plugin.ts"
+import { findRepo } from "../../core/repo.ts"
+import { selfCommand } from "../../core/self.ts"
+import { account } from "../../core/shared.ts"
+import boot from "./guest/boot.sh" with { type: "text" }
+import person from "./guest/person.sh" with { type: "text" }
+import relay from "./guest/relay.py" with { type: "text" }
+
+export interface SshOptions {
+  /** The port the relay listens on inside the sandbox, where connect tokens lead. */
+  readonly relayPort?: number
+}
+
+/** T3's server port inside the sandbox (plugins/t3). */
+const T3_PORT = 3773
+
+
+export const sshDir = () => join(STATE_DIR, "ssh")
+const keyPath = () => join(sshDir(), "id_ed25519")
+const configPath = () => join(sshDir(), "config")
+const hostsPath = () => join(sshDir(), "hosts.json")
+const portsPath = () => join(sshDir(), "ports.json")
+const tokenPath = (sandbox: string) => join(sshDir(), "tokens", `${sandbox}.json`)
+const pidPath = (sandbox: string) => join(sshDir(), "forward", `${sandbox}.pid`)
+const logPath = (sandbox: string) => join(sshDir(), "forward", `${sandbox}.log`)
+export const hostAlias = (sandbox: string) => `sbx-${sandbox}`
+
+const readJson = <A>(path: string, fallback: A): A => {
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as A
+  } catch {
+    return fallback
+  }
+}
+const writeJson = (path: string, value: unknown) => {
+  mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 })
+  writeFileSync(`${path}.tmp`, JSON.stringify(value, null, 2), { mode: 0o600 })
+  spawnSync("mv", [`${path}.tmp`, path])
+}
+
+/** This machine's key for sandboxes, made on first use. Returns the public half. */
+export const ensureKey = (): string => {
+  if (!existsSync(keyPath())) {
+    mkdirSync(sshDir(), { recursive: true, mode: 0o700 })
+    const made = spawnSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", `sbx ${account()}@${hostname()}`, "-f", keyPath()], { encoding: "utf8" })
+    if (made.status !== 0) throw new Error(`could not make an ssh key: ${made.stderr || made.error?.message}`)
+  }
+  return readFileSync(`${keyPath()}.pub`, "utf8").trim()
+}
+
+// ---------------------------------------------------------------- local ports
+
+interface Allocation {
+  readonly t3: number
+  readonly ports: Readonly<Record<string, number>>
+}
+
+const free = (port: number) =>
+  new Promise<boolean>((resolve) => {
+    const server = createServer()
+    server.once("error", () => resolve(false))
+    server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)))
+  })
+
+/** The local ports a sandbox's forwards use on this machine: the same ones every time. */
+const allocate = async (sandbox: string, wanted: ReadonlyArray<{ name: string; port: number }>, running: boolean): Promise<Allocation> => {
+  const all = readJson<Record<string, Allocation>>(portsPath(), {})
+  const mine = all[sandbox]
+  const others = new Set(Object.entries(all).filter(([n]) => n !== sandbox).flatMap(([, a]) => [a.t3, ...Object.values(a.ports)]))
+  // While its forwarder runs, the ports it holds are taken by itself: keep them.
+  const usable = async (port: number, held: boolean) => !others.has(port) && (held || (await free(port)))
+  const pick = async (preferred: number, from: number, held: boolean, taken: Set<number>) => {
+    if (!taken.has(preferred) && (await usable(preferred, held))) return preferred
+    for (let port = from; port < from + 2000; port++) if (!taken.has(port) && (await usable(port, false))) return port
+    throw new Error(`no free local port near ${from}`)
+  }
+  const taken = new Set<number>()
+  const t3 = await pick(mine?.t3 ?? 37730, 37730, running && mine?.t3 !== undefined, taken)
+  taken.add(t3)
+  const ports: Record<string, number> = {}
+  for (const p of wanted) {
+    const had = mine?.ports[p.name]
+    ports[p.name] = await pick(had ?? p.port, 40000, running && had !== undefined, taken)
+    taken.add(ports[p.name]!)
+  }
+  const made = { t3, ports }
+  if (JSON.stringify(made) !== JSON.stringify(mine)) writeJson(portsPath(), { ...all, [sandbox]: made })
+  return made
+}
+const allocated = (sandbox: string): Allocation | undefined => readJson<Record<string, Allocation>>(portsPath(), {})[sandbox]
+
+// ---------------------------------------------------------------- ssh config
+
+/** What ssh-proxy needs from this shell when ssh runs it from elsewhere (Rex.app, an editor). */
+const carriedEnv = () => {
+  const names = ["PATH", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_SDK_LOAD_CONFIG"]
+  const env: Record<string, string> = {}
+  for (const name of names) if (process.env[name]) env[name] = process.env[name]!
+  for (const [name, value] of Object.entries(process.env)) if (name.startsWith("SBX_") && value) env[name] = value
+  const repo = findRepo()
+  if (repo && !env.SBX_REPO) env.SBX_REPO = repo.root
+  return env
+}
+
+const proxyCommand = (profile: string, sandbox: string, wake: boolean) =>
+  [
+    "env",
+    ...Object.entries(carriedEnv()).map(([k, v]) => sq(`${k}=${v}`)),
+    ...selfCommand().map(sq),
+    "-p", sq(profile), "ssh-proxy", sq(sandbox), ...(wake ? [] : ["--no-wake"]),
+  ].join(" ")
+
+interface HostEntry {
+  readonly user: string
+  readonly proxy: string
+}
+
+/** Rewrite this machine's ssh config for sandboxes from the list of hosts. */
+const writeConfig = (hosts: Record<string, HostEntry>) => {
+  const blocks = Object.entries(hosts).map(([alias, h]) =>
+    [
+      `Host ${alias}`,
+      `  HostName ${alias}`,
+      `  User ${h.user}`,
+      `  IdentityFile ${keyPath()}`,
+      "  IdentitiesOnly yes",
+      `  ProxyCommand ${h.proxy}`,
+      // The server is known by the provider's TLS certificate on the way in; its own host key is
+      // made inside the sandbox and changes when a sandbox of that name is made again.
+      "  StrictHostKeyChecking no",
+      "  UserKnownHostsFile /dev/null",
+      "  LogLevel ERROR",
+      "  ServerAliveInterval 30",
+      "",
+    ].join("\n"),
+  )
+  mkdirSync(sshDir(), { recursive: true, mode: 0o700 })
+  writeFileSync(configPath(), `# Written by sbx; changed on every \`sbx up\`.\n\n${blocks.join("\n")}`, { mode: 0o600 })
+  // Included from your own config, so that every ssh client on this machine knows the hosts.
+  const yours = join(homedir(), ".ssh", "config")
+  const line = `Include ${configPath()}`
+  const current = existsSync(yours) ? readFileSync(yours, "utf8") : ""
+  if (!current.split("\n").some((l) => l.trim() === line)) {
+    mkdirSync(join(homedir(), ".ssh"), { recursive: true, mode: 0o700 })
+    // At the top: an Include after a Host block would belong to that block.
+    writeFileSync(yours, `# sbx: sandboxes you can ssh to (sbx-<name>)\n${line}\n\n${current}`, { mode: 0o600 })
+  }
+}
+
+const setHost = (sandbox: string, entry: HostEntry | null) => {
+  const hosts = readJson<Record<string, HostEntry>>(hostsPath(), {})
+  if (entry) hosts[hostAlias(sandbox)] = entry
+  else delete hosts[hostAlias(sandbox)]
+  writeJson(hostsPath(), hosts)
+  writeConfig(hosts)
+}
+
+// ---------------------------------------------------------------- the proxy
+
+interface CachedToken {
+  readonly instance: string
+  readonly url: string
+  readonly token: string
+}
+
+/** Seconds until a connect token expires (it is a JWT); 0 when it can't be read. */
+const secondsLeft = (token: string) => {
+  try {
+    const claims = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString()) as { exp?: number }
+    return (claims.exp ?? 0) - Date.now() / 1000
+  } catch {
+    return 0
+  }
+}
+
+/** Carry stdin and stdout over the WebSocket. "refused" when it never opened. */
+const carry = (url: string, token: string) =>
+  new Promise<"done" | "refused">((resolve) => {
+    const ws = new WebSocket(url.replace(/^http/, "ws"), { headers: { Authorization: `Bearer ${token}` } } as unknown as string[])
+    ws.binaryType = "arraybuffer"
+    let opened = false
+    const out = Bun.stdout.writer()
+    ws.onmessage = (event) => {
+      out.write(new Uint8Array(event.data as ArrayBuffer))
+      out.flush()
+    }
+    ws.onclose = () => resolve(opened ? "done" : "refused")
+    ws.onerror = () => {
+      if (!opened) resolve("refused")
+    }
+    ws.onopen = async () => {
+      opened = true
+      for await (const chunk of Bun.stdin.stream()) {
+        ws.send(chunk)
+        while (ws.bufferedAmount > 1 << 22) await sleep(5)
+      }
+      ws.close()
+    }
+  })
+
+// ---------------------------------------------------------------- connecting
+
+const gitGlobal = (key: string) => spawnSync("git", ["config", "--global", `user.${key}`], { encoding: "utf8" }).stdout?.trim() ?? ""
+
+/** The forwards a sandbox gets on this machine, as ssh -L arguments. */
+const forwardArgs = (ctx: SandboxContext, allocation: Allocation) => [
+  "-L", `127.0.0.1:${allocation.t3}:127.0.0.1:${T3_PORT}`,
+  ...publishedPorts(ctx.settings, ctx.sandbox.kind).flatMap((p) => ["-L", `127.0.0.1:${allocation.ports[p.name]}:127.0.0.1:${p.local ?? p.port}`]),
+]
+
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+const forwarderPid = (sandbox: string) => {
+  const pid = Number(readJson<{ pid?: number }>(pidPath(sandbox), {}).pid ?? 0)
+  return pid && alive(pid) ? pid : 0
+}
+
+const waitForHttp = async (url: string, seconds: number) => {
+  const deadline = Date.now() + seconds * 1000
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(5000) })
+      if (r.status < 500) return true
+    } catch {
+      // not yet
+    }
+    await sleep(1000)
+  }
+  return false
+}
+
+export const ssh = (options: SshOptions = {}): SandboxPlugin => {
+  const relayPort = options.relayPort ?? 2222
+  const user = account()
+
+  /** This person's account in the sandbox, this machine's host entry and forwarder. */
+  const connect = async (ctx: SandboxContext, instance: Instance) => {
+    const { name } = ctx.sandbox
+    const key = ensureKey()
+    const made = await instance.exec(`/run/sbx/ssh/person.sh ${sq(user)}`, { stdin: `${key}\n${gitGlobal("name")}\n${gitGlobal("email")}\n`, timeoutSeconds: 120 })
+    if (made.code !== 0) throw new Error(`could not set up your account (${user}) in ${name}: ${(made.stderr || made.stdout).trim().slice(-300)}`)
+    for (const line of made.stdout.split("\n")) if (line.startsWith("[sbx]")) ctx.say(line.slice(6))
+    setHost(name, { user, proxy: proxyCommand(ctx.profile.name, name, true) })
+    const allocation = await allocate(name, publishedPorts(ctx.settings, ctx.sandbox.kind), forwarderPid(name) > 0)
+    if (!forwarderPid(name)) {
+      mkdirSync(join(sshDir(), "forward"), { recursive: true, mode: 0o700 })
+      const log = openSync(logPath(name), "a")
+      const [executable, ...prefix] = selfCommand()
+      const child = spawn(executable!, [...prefix, "-p", ctx.profile.name, "ssh-forward", name], { detached: true, stdio: ["ignore", log, log], env: { ...process.env, ...carriedEnv() } })
+      child.unref()
+      closeSync(log)
+    }
+    if (!(await waitForHttp(`http://127.0.0.1:${allocation.t3}/`, 90))) {
+      ctx.say(`warning: ${name}'s T3 server isn't reachable at http://127.0.0.1:${allocation.t3} yet (see ${logPath(name)})`)
+    }
+    return allocation
+  }
+
+  const commands: PluginCommand[] = [
+    {
+      name: "ssh",
+      summary: "a shell in a sandbox, waking it if it is asleep; a command after --",
+      positionals: "NAME [-- COMMAND...]",
+      run: async (ctx: CommandContext, { positionals }) => {
+        const [name, ...command] = positionals
+        if (!name) throw new Error("usage: sbx ssh NAME [-- COMMAND...]")
+        const opened = await ctx.open(name, { wake: true })
+        if (!opened) throw new Error(`${name} did not wake`)
+        await connect(opened.ctx, opened.instance)
+        const r = spawnSync("ssh", ["-F", configPath(), ...(command.length ? [] : ["-t"]), hostAlias(name), ...command], { stdio: "inherit" })
+        return r.status ?? 1
+      },
+    },
+    {
+      name: "ssh-proxy",
+      summary: "carry one ssh connection to a sandbox (ssh's ProxyCommand)",
+      internal: true,
+      options: { "no-wake": { type: "boolean" } },
+      run: async (ctx: CommandContext, { values, positionals }) => {
+        const name = positionals[0]
+        if (!name) throw new Error("usage: sbx ssh-proxy NAME [--no-wake]")
+        const cached = readJson<CachedToken | null>(tokenPath(name), null)
+        if (cached && secondsLeft(cached.token) > 300 && (await carry(cached.url, cached.token)) === "done") return 0
+        const opened = await ctx.open(name, { wake: values["no-wake"] !== true })
+        if (!opened) {
+          process.stderr.write(`sbx: ${name} is asleep\n`)
+          return 255
+        }
+        const made = await opened.instance.connectToken(relayPort, JSON.stringify({ user, from: hostname() }))
+        writeJson(tokenPath(name), { instance: opened.instance.id, url: made.url, token: made.token } satisfies CachedToken)
+        // A new instance can take a moment before its proxy route answers.
+        for (let attempt = 0; attempt < 10; attempt++) {
+          if ((await carry(made.url, made.token)) === "done") return 0
+          await sleep(1000)
+        }
+        process.stderr.write(`sbx: could not reach ${name}'s ssh\n`)
+        return 255
+      },
+    },
+    {
+      name: "ssh-forward",
+      summary: "keep a sandbox's T3 server and published ports forwarded to this machine while it is awake",
+      internal: true,
+      run: async (ctx: CommandContext, { positionals }) => {
+        const name = positionals[0]
+        if (!name) throw new Error("usage: sbx ssh-forward NAME")
+        if (forwarderPid(name) && forwarderPid(name) !== process.pid) return 0
+        writeJson(pidPath(name), { pid: process.pid })
+        const stamp = () => new Date().toISOString()
+        try {
+          for (;;) {
+            const opened = await ctx.open(name, { wake: false }).catch((e: unknown) => (console.log(`${stamp()} ${(e as Error).message}`), "unknown" as const))
+            if (opened === null) {
+              console.log(`${stamp()} ${name} is asleep; forwarder done`)
+              return 0
+            }
+            if (opened === "unknown") {
+              await sleep(15_000)
+              continue
+            }
+            const allocation = allocated(name) ?? (await allocate(name, publishedPorts(opened.ctx.settings, opened.ctx.sandbox.kind), false))
+            console.log(`${stamp()} forwarding T3 to 127.0.0.1:${allocation.t3}${Object.entries(allocation.ports).map(([p, n]) => `, ${p} to 127.0.0.1:${n}`).join("")}`)
+            const t0 = Date.now()
+            const r = spawnSync(
+              "ssh",
+              [
+                "-F", configPath(), "-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                "-o", `ProxyCommand=${proxyCommand(ctx.profile.name, name, false)}`, ...forwardArgs(opened.ctx, allocation), hostAlias(name),
+              ],
+              { stdio: ["ignore", "inherit", "inherit"] },
+            )
+            console.log(`${stamp()} ssh ended (exit ${r.status})`)
+            // One that fails at once (a port taken, say) waits longer before the next try.
+            await sleep(Date.now() - t0 < 10_000 ? 10_000 : 2000)
+          }
+        } finally {
+          if (forwarderPid(name) === process.pid) rmSync(pidPath(name), { force: true })
+        }
+      },
+    },
+  ]
+
+  return {
+    id: "ssh",
+    kind: "network",
+    requires: ["connectTokens"],
+    register: (ctx) => {
+      const url = async (sandbox: string) => `http://127.0.0.1:${(allocated(sandbox) ?? (await allocate(sandbox, publishedPorts(ctx.settings, "dev"), false))).t3}`
+      ctx.registry.network = {
+        kind: "ssh",
+        hostname: hostAlias,
+        url,
+        portUrl: async (sandbox, _instance, port) => {
+          const local = allocated(sandbox)?.ports[port.name]
+          return local ? `http://localhost:${local}` : `(not forwarded here yet: sbx up ${sandbox})`
+        },
+        ssh: { host: hostAlias, user },
+      }
+    },
+    commands,
+    image: () => [
+      {
+        id: "ssh",
+        order: 31,
+        commands: [
+          "RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server sudo acl && rm -rf /var/lib/apt/lists/* && mkdir -p /run/sshd",
+          "RUN python3 -m pip install --no-cache-dir -q 'websockets>=13'",
+        ],
+      },
+    ],
+    guest: () => ({
+      env: { SBX_NETWORK: "ssh", SBX_SSH_RELAY_PORT: String(relayPort) },
+      files: [
+        { path: "/run/sbx/ssh/relay.py", content: relay },
+        { path: "/run/sbx/ssh/person.sh", content: person, mode: "700" },
+      ],
+      steps: [{ kind: "boot", order: 21, name: "ssh", script: boot }],
+    }),
+    // On this machine, every time the sandbox is brought up from here: before T3 pairs (its
+    // pairing link points at the forward).
+    ready: async (ctx, instance) => {
+      await connect(ctx, instance)
+    },
+    info: async (ctx) => {
+      const allocation = allocated(ctx.sandbox.name)
+      return [
+        `ssh ${hostAlias(ctx.sandbox.name)}`,
+        ...(allocation ? [`T3: http://127.0.0.1:${allocation.t3}`] : []),
+        ...publishedPorts(ctx.settings, ctx.sandbox.kind).flatMap((p) => {
+          const local = allocation?.ports[p.name]
+          if (!local) return []
+          const moved = local !== p.port ? ` (port ${p.port} is taken here; an app that expects ${p.port} won't work this way)` : ""
+          return [`${p.name}: http://localhost:${local}${moved}`]
+        }),
+      ]
+    },
+    removed: (ctx) => {
+      const { name } = ctx.sandbox
+      const pid = forwarderPid(name)
+      // Its ssh too: they are one process group.
+      if (pid) {
+        try {
+          process.kill(-pid, "SIGTERM")
+        } catch {
+          process.kill(pid, "SIGTERM")
+        }
+      }
+      setHost(name, null)
+      rmSync(tokenPath(name), { force: true })
+      const all = readJson<Record<string, Allocation>>(portsPath(), {})
+      delete all[name]
+      writeJson(portsPath(), all)
+    },
+  }
+}
+
+/** For tests: where things are kept. */
+export const paths = { keyPath, configPath, hostsPath, portsPath, tokenPath, pidPath }

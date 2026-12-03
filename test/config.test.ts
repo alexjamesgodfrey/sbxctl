@@ -108,6 +108,7 @@ const refusal = (f: () => unknown): string => {
 const CFG = `
 default_profile = "work"
 [defaults.tailscale]
+enabled = true
 tailnet = "example.ts.net"
 oauth_file = "${OAUTH_FILE}"
 [defaults.models]
@@ -127,7 +128,7 @@ anthropic_base_url = "https://elsewhere:8318"
 [profiles.personal.sandbox]
 memory = 16384
 `
-const BASE = `[defaults.tailscale]\ntailnet = "example.ts.net"\noauth_file = "${OAUTH_FILE}"\n[profiles.a.modal]\nprofile = "m"\n`
+const BASE = `[defaults.tailscale]\nenabled = true\ntailnet = "example.ts.net"\noauth_file = "${OAUTH_FILE}"\n[profiles.a.modal]\nprofile = "m"\n`
 
 describe("config.toml", () => {
   test("the file's profiles, in order, and its default profile", () => {
@@ -224,7 +225,7 @@ describe("config.toml", () => {
   test("an unknown profile, and a profile without a Modal profile, say what is wrong", () => {
     const r = root(CFG + '\n[profiles.empty.git]\nemail = "x"\n')
     expect(refusal(() => r.profile("nope"))).toBe('unknown profile "nope" (configured: work, personal, empty; see `sbx profile ls`)')
-    expect(refusal(() => r.profile("empty"))).toBe('profile empty: needs [profiles.empty.modal] profile = "<a profile in ~/.modal.toml>"')
+    expect(refusal(() => r.profile("empty"))).toBe('profile empty: needs Modal credentials: [profiles.empty.modal] profile = "<a profile in ~/.modal.toml>", or aws_secret = "<a secret in AWS Secrets Manager>"')
     // The others are not affected by the broken one.
     expect(r.profile("work").name).toBe("work")
   })
@@ -240,23 +241,50 @@ describe("config.toml", () => {
     for (const name of ["Bad_Name", "9lives", "-dash", "a".repeat(21)]) {
       expect(refusal(() => root(`[profiles.${name}.modal]\nprofile = "m"\n`))).toContain(`profile name "${name}" must be lowercase letters, digits, dashes (max 20)`)
     }
-    expect(root(`[profiles.team-2.modal]\nprofile = "m"\n[defaults.tailscale]\ntailnet = "example.ts.net"\n`).profile("team-2").name).toBe("team-2")
+    expect(root(`[profiles.team-2.modal]\nprofile = "m"\n[defaults.tailscale]\nenabled = true\ntailnet = "example.ts.net"\n`).profile("team-2").name).toBe("team-2")
   })
 
-  test("a tailnet is required, unless the network is the provider's tunnel", () => {
+  test("exactly one network, switched on by its section", () => {
     const modal = '[profiles.solo.modal]\nprofile = "m"\n'
-    expect(refusal(() => root(modal).profile("solo"))).toBe('profile solo: needs a tailnet: [defaults.tailscale] tailnet = "<name>.ts.net"')
+    expect(refusal(() => root(modal).profile("solo"))).toBe("profile solo: needs a network: [tailscale] enabled = true, or [ssh] enabled = true")
+    expect(refusal(() => root(modal + "[profiles.solo.tailscale]\nenabled = true\n").profile("solo"))).toBe('profile solo: needs a tailnet: [defaults.tailscale] tailnet = "<name>.ts.net"')
+    expect(refusal(() => root(modal + '[profiles.solo.tailscale]\nenabled = true\ntailnet = "example.ts.net"\n[profiles.solo.ssh]\nenabled = true\n').profile("solo"))).toBe(
+      "profile solo: has two networks: turn one of [tailscale] and [ssh] off",
+    )
 
-    const tailnet = root(modal + '[profiles.solo.tailscale]\ntailnet = "example.ts.net"\n').profile("solo")
+    const tailnet = root(modal + '[profiles.solo.tailscale]\nenabled = true\ntailnet = "example.ts.net"\n').profile("solo")
     expect(tailnet.plugins[0]).toMatchObject({ id: "tailscale", kind: "network" })
-    expect(ids(tailnet)).not.toContain("tunnel")
+    expect(ids(tailnet)).not.toContain("ssh")
 
-    const tunnel = root(modal + '[profiles.solo.network]\nmode = "tunnel"\ntunnel_allow_cidrs = ["203.0.113.7/32"]\n').profile("solo")
-    expect(tunnel.plugins[0]).toMatchObject({ id: "tunnel", kind: "network", requires: ["tunnels"] })
-    expect(ids(tunnel)).not.toContain("tailscale")
-    // Rex reaches sandboxes over the tailnet only.
-    expect(ids(tunnel)).not.toContain("rex")
+    const ssh = root(modal + "[profiles.solo.ssh]\nenabled = true\n").profile("solo")
+    expect(ssh.plugins[0]).toMatchObject({ id: "ssh", kind: "network", requires: ["connectTokens"] })
+    expect(ids(ssh)).not.toContain("tailscale")
+    // Rex connects over either.
+    expect(ids(ssh)).toContain("rex")
     expect(ids(tailnet)).toContain("rex")
+    // Without a tailnet there is nothing to forward a proxy's tailnet address over.
+    expect(refusal(() => root(modal + '[profiles.solo.ssh]\nenabled = true\n[profiles.solo.models]\nanthropic_base_url = "https://m.example.ts.net"\ntailnet_forwards = ["m.example.ts.net:443"]\n').profile("solo"))).toBe(
+      "profile solo: [models] tailnet_forwards need [tailscale]",
+    )
+  })
+
+  test("Modal credentials from a profile in ~/.modal.toml, or from a secret in AWS", () => {
+    const net = "[profiles.solo.ssh]\nenabled = true\n"
+    expect(refusal(() => root(net + '[profiles.solo.modal]\nenvironment = "dev"\n').profile("solo"))).toContain("needs Modal credentials")
+    const fromAws = root(net + '[profiles.solo.modal]\naws_secret = "team/dev/modal"\nworkspace = "acme"\n').profile("solo")
+    expect(fromAws.provider.description).toBe("Modal acme/dev")
+    expect(root(net + '[profiles.solo.modal]\naws_secret = "team/dev/modal"\n').profile("solo").provider.description).toBe("Modal team/dev/modal/dev")
+  })
+
+  test("a model proxy at a public address gets its key at the egress", () => {
+    const solo = root(
+      '[profiles.solo.modal]\nprofile = "m"\n[profiles.solo.ssh]\nenabled = true\n[profiles.solo.models]\nanthropic_base_url = "https://proxy.example.com/models"\nopenai_base_url = "https://proxy.example.com/models/v1"\nkey_secret = "proxy-key"\n',
+    ).profile("solo")
+    const models = solo.plugins.find((p) => p.id === "models")!
+    expect(models.requires).toEqual(["egress.headerInjection", "secrets"])
+    expect((models.sandbox as () => unknown)()).toEqual({
+      egress: [{ domain: "proxy.example.com", secret: "proxy-key", headers: { Authorization: "Bearer $SBX_MODELS_KEY", "x-api-key": "$SBX_MODELS_KEY" } }],
+    })
   })
 
   test("docker needs, and implies, the VM runtime", async () => {
@@ -356,7 +384,7 @@ describe("config.toml", () => {
   test("sections switch the built-in plugins on and off", () => {
     const usual = ids(root(BASE).profile("a"))
     for (const id of ["tailscale", "codex", "claude", "nvim", "rex", "t3", "sleep"]) expect(usual).toContain(id)
-    for (const id of ["models", "github", "docker", "tunnel", "tailscale-ssh"]) expect(usual).not.toContain(id)
+    for (const id of ["models", "github", "docker", "ssh", "tailscale-ssh"]) expect(usual).not.toContain(id)
     // Codex comes before Claude: the order of the first-boot layout.
     expect(usual.indexOf("codex")).toBeLessThan(usual.indexOf("claude"))
 

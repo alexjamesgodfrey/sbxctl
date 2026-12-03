@@ -21,7 +21,7 @@ const PLUGIN = join(import.meta.dir, "../src/plugins/sleep/guest")
 const has = (tool: string, ...args: string[]) => spawnSync(tool, args, { stdio: "ignore" }).status === 0
 
 const context = (capabilities: ReadonlyArray<Capability> = ["snapshots", "snapshots.onExit"], settings = { idleMinutes: 30, timeoutHours: 24 }) =>
-  ({ settings, provider: { name: "fake", capabilities: new Set(capabilities) }, sandbox: { name: "api" }, registry: { agents: [], forwards: [] } }) as unknown as SandboxContext
+  ({ settings, provider: { name: "fake", capabilities: new Set(capabilities) }, sandbox: { name: "api" }, registry: { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } } }) as unknown as SandboxContext
 const guest = (options: SleepOptions = {}, ctx = context()) => sleep(options).guest!(ctx) as GuestContribution
 
 // ---------------------------------------------------------------- options
@@ -223,7 +223,7 @@ describe("what it tells `sbx reap`", () => {
   /** An instance whose rule prints `verdict`, with these settings and a watchdog last seen `silent` seconds ago. */
   const asked = (verdict: string, settings = "1 1800 60 20", code = 0) => {
     const commands: string[] = []
-    const instance = { id: "sb-1", tunnelUrl: async () => "", exec: async (command: string) => (commands.push(command), { code, stdout: `${verdict}\n${settings}\n`, stderr: "" }) } as Instance
+    const instance = { id: "sb-1", tunnelUrl: async () => "", connectToken: async () => ({ url: "", token: "" }), sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }), exec: async (command: string) => (commands.push(command), { code, stdout: `${verdict}\n${settings}\n`, stderr: "" }) } as Instance
     return Promise.resolve(sleep().activity!(context(), instance)).then((answer) => ({ answer: answer as Activity, commands }))
   }
 

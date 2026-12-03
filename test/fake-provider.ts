@@ -17,7 +17,7 @@ import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type Provider
  * Everything a provider can do, except snapshot an instance as it exits: that changes how the
  * engine sleeps and wakes, so the tests of it ask for WITH_EXIT_SNAPSHOTS by name.
  */
-export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels"]
+export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens"]
 export const WITH_EXIT_SNAPSHOTS: ReadonlyArray<Capability> = [...ALL_CAPABILITIES, "snapshots.onExit"]
 /** A provider account several people use: it keeps the registry of their shared sandboxes. */
 export const SHARED: ReadonlyArray<Capability> = [...ALL_CAPABILITIES, "registry"]
@@ -90,6 +90,8 @@ export interface FakeProvider {
   readonly instances: FakeInstance[]
   /** Every command run, in any instance, in order. */
   readonly execs: ExecCall[]
+  /** Every command run in a sidecar, in order. */
+  readonly sidecarCalls: Array<{ readonly instance: string; readonly sidecar: string; readonly command: string; readonly stdin?: string }>
   /** Snapshots that exist now. */
   readonly snapshots: Set<string>
   readonly deletedSnapshots: string[]
@@ -133,6 +135,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     requests: [],
     instances: [],
     execs: [],
+    sidecarCalls: [],
     snapshots: new Set(),
     deletedSnapshots: [],
     exitSnapshots: new Map(),
@@ -223,6 +226,18 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
           ? Effect.succeed(`https://${instance.id}-${port}.${name}.test`)
           : Effect.fail(new SbxError({ message: `${name} tunnels: port ${port} is not published` })),
       ),
+    connectToken: (port, metadata) =>
+      Effect.suspend(() => {
+        if (!instance.running) return Effect.fail(stopped(instance, "connect token"))
+        fake.timeline.push(`connect token ${instance.id}:${port} ${metadata}`)
+        return Effect.succeed({ url: `https://${instance.id}-${port}.connect.${name}.test`, token: `token-${instance.id}-${port}` })
+      }),
+    sidecarExec: (sidecar, command, options) =>
+      Effect.suspend(() => {
+        if (!instance.running) return Effect.fail(stopped(instance, "sidecar exec"))
+        fake.sidecarCalls.push({ instance: instance.id, sidecar, command, ...(options?.stdin !== undefined ? { stdin: options.stdin } : {}) })
+        return Effect.succeed({ code: 0, stdout: "", stderr: "" })
+      }),
   })
 
   const service: SandboxProviderShape = {

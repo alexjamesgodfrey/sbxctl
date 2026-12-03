@@ -508,12 +508,13 @@ const main = async (argv: string[]): Promise<number> => {
 
   // A command contributed by one of the profile's plugins, e.g. `secret github`, `aws-setup`.
   const profile = root.profile(profileName)
-  const commands = profile.plugins.flatMap((p) => p.commands ?? [])
+  const commands = profile.plugins.flatMap((p) => (p.commands ?? []).map((c) => ({ ...c, plugin: p.id })))
   const all = [command, ...rest]
   const match = (c: PluginCommand) => c.name.split(" ").every((word, i) => all[i] === word)
   const found = commands.filter(match).sort((a, b) => b.name.length - a.name.length)[0]
   if (!found) {
-    const extra = commands.length ? `\nfrom profile ${profileName}'s plugins:\n${commands.map((c) => `  ${c.name.padEnd(24)} ${c.summary}`).join("\n")}\n` : ""
+    const listed = commands.filter((c) => !c.internal)
+    const extra = listed.length ? `\nfrom profile ${profileName}'s plugins:\n${listed.map((c) => `  ${c.name.padEnd(24)} ${c.summary}`).join("\n")}\n` : ""
     process.stderr.write(`${PROG}: unknown command "${command}"\n\n${HELP}${extra}`)
     return 2
   }
@@ -521,7 +522,7 @@ const main = async (argv: string[]): Promise<number> => {
   const code = await engine((e) =>
     Effect.tryPromise({
       try: async () => {
-        const out = found.run(e.context, { values: args.values, positionals: args.positionals })
+        const out = found.run(e.commandContext(e.plugins.find((p) => p.id === found.plugin)!), { values: args.values, positionals: args.positionals })
         return Effect.isEffect(out) ? await Effect.runPromise(out as Effect.Effect<void | number>) : await out
       },
       catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),

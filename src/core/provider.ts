@@ -40,6 +40,10 @@ export interface ProviderInstance {
   readonly terminate: Effect.Effect<void, SbxError>
   /** Public URL of a published port (capability `tunnels`). */
   readonly tunnelUrl: (port: number) => Effect.Effect<string, SbxError>
+  /** A token for one client through the provider's proxy to `port` (capability `connectTokens`). */
+  readonly connectToken: (port: number, metadata: string) => Effect.Effect<{ readonly url: string; readonly token: string }, SbxError>
+  /** Run a shell command in a sidecar of the instance (capability `sidecars`). */
+  readonly sidecarExec: (sidecar: string, command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Effect.Effect<ExecResult, SbxError>
 }
 
 export interface SandboxProviderShape {

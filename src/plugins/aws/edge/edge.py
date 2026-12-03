@@ -13,12 +13,19 @@ a Modal Secret. The main container never has either: its SDKs sign requests with
 
 Not supported yet (the request fails with 501 and a message): presigned URLs, and S3's
 signed streaming uploads (STREAMING-AWS4-HMAC-SHA256-PAYLOAD), which current SDKs only use over plain HTTP.
+
+It also gives each person their own GitHub token (SBX_GITHUB_DOMAINS, plugins/github): a request
+to GitHub whose credentials are a person's placeholder (sbx-gh-<account>) leaves with that
+person's token instead. Tokens come from the environment (SBX_GH_TOKEN_<ACCOUNT>, from provider
+secrets) or from /run/edge/people/<account>.json, written when someone connects.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime as dt
+import json
 import hashlib
 import hmac
 import logging
@@ -49,6 +56,49 @@ HOP = {"connection", "keep-alive", "proxy-connection", "transfer-encoding", "te"
 PLACEHOLDER_AKID = os.environ.get("SBX_PLACEHOLDER_AKID", "AKIASBXPLACEHOLDER00")
 PRESIGNED_RE = re.compile(r"(?:^|&)X-Amz-Credential=([^%/&]+)", re.I)
 AUTH_RE = re.compile(r"Credential=([^/]+)/(\d{8})/([^/]+)/([^/]+)/aws4_request,\s*SignedHeaders=([^,]+),\s*Signature=([0-9a-f]+)")
+
+
+GITHUB = [d.strip().lower().lstrip(".") for d in os.environ.get("SBX_GITHUB_DOMAINS", "").split(",") if d.strip()]
+PERSON_RE = re.compile(r"sbx-gh-([a-z_][a-z0-9_-]{0,31})")
+
+
+def on_github(host: str) -> bool:
+    host = host.rstrip(".").lower()
+    return any(host == d or host.endswith("." + d) for d in GITHUB)
+
+
+def person_token(person: str) -> tuple[str | None, str]:
+    try:
+        with open(f"/run/edge/people/{person}.json") as f:
+            found = json.load(f)
+        return found["token"], found.get("login") or "x-access-token"
+    except (OSError, ValueError, KeyError):
+        pass
+    key = re.sub(r"[^A-Z0-9]", "_", person.upper())
+    return os.environ.get(f"SBX_GH_TOKEN_{key}"), os.environ.get(f"SBX_GH_LOGIN_{key}") or "x-access-token"
+
+
+def github_auth(auth: str) -> tuple[str | None, str | None]:
+    """The Authorization to send for a person's placeholder: (header, person). (None, person)
+    when that person's token is not here; (None, None) when it holds no placeholder."""
+    scheme, _, value = auth.strip().partition(" ")
+    if scheme.lower() == "basic":
+        try:
+            user, _, password = base64.b64decode(value).decode().partition(":")
+        except ValueError:
+            return None, None
+        m = PERSON_RE.fullmatch(password) or PERSON_RE.fullmatch(user)
+        if not m:
+            return None, None
+        token, login = person_token(m.group(1))
+        return (("Basic " + base64.b64encode(f"{login}:{token}".encode()).decode()) if token else None), m.group(1)
+    if scheme.lower() in ("bearer", "token"):
+        m = PERSON_RE.fullmatch(value.strip())
+        if not m:
+            return None, None
+        token, _ = person_token(m.group(1))
+        return (f"{scheme} {token}" if token else None), m.group(1)
+    return None, None
 
 
 def intercepted(host: str) -> bool:
@@ -256,7 +306,19 @@ class Gateway:
         body: object = request.content if request.body_exists else None
 
         m = AUTH_RE.search(auth)
-        if m and m.group(1) == PLACEHOLDER_AKID:
+        if on_github(host):
+            m = None
+            if auth:
+                swapped, person = github_auth(auth)
+                if person and not swapped:
+                    return web.Response(status=401, text=f"sbx edge: no GitHub token for {person} here; they connect with `sbx up` from their machine, signed in to gh\n")
+                if swapped:
+                    for k in list(out):
+                        if k.lower() == "authorization":
+                            del out[k]
+                    out["Authorization"] = swapped
+            service = "github"
+        elif m and m.group(1) == PLACEHOLDER_AKID:
             _, _, region, service, signed_hdrs, _ = m.groups()
             payload_hash = request.headers.get("x-amz-content-sha256")
             if payload_hash and payload_hash.startswith("STREAMING-AWS4-HMAC-SHA256"):

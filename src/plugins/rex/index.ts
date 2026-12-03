@@ -42,6 +42,8 @@ export interface RexOverrides {
 }
 
 const DEFAULT_CLI = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+/** The sandbox's Rex server, as people who log in over ssh reach it. */
+const SHARED_SOCKET = "/run/rex/server.sock"
 
 /**
  * Tailscale Serve fetches a new node's certificate on the first HTTPS request, and handshakes fail
@@ -78,13 +80,19 @@ export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): San
   /** Labels of the sandboxes removed by this command, taken out of Rex.app together in `finish`. */
   const removed: string[] = []
 
-  /** Rex needs the tailnet: its server is published with Tailscale Serve. */
-  const tailnet = (ctx: SandboxContext) => (ctx.registry.network?.kind === "tailscale" ? ctx.registry.network : undefined)
-  /** Same as the sandbox's tailnet device name, e.g. work-api. */
-  const label = (ctx: SandboxContext) => tailnet(ctx)?.hostname(ctx.sandbox.name)
+  /** Rex reaches the sandbox's server through Tailscale Serve, or over ssh as the person here. */
+  const reach = (ctx: SandboxContext) => {
+    const network = ctx.registry.network
+    return network?.kind === "tailscale" || network?.ssh ? network : undefined
+  }
+  /** Same as the sandbox's name on its network, e.g. work-api or sbx-api. */
+  const label = (ctx: SandboxContext) => reach(ctx)?.hostname(ctx.sandbox.name)
   const endpoint = async (ctx: SandboxContext, instance: Instance) => {
-    const network = tailnet(ctx)
-    return network ? `${await network.url(ctx.sandbox.name, instance)}:${port}` : undefined
+    const network = reach(ctx)
+    if (!network) return undefined
+    // The sandbox's own server, which everyone with an account shares (its socket is the group's).
+    if (network.ssh) return `ssh://${network.ssh.user}@${network.ssh.host(ctx.sandbox.name)}${SHARED_SOCKET}`
+    return `${await network.url(ctx.sandbox.name, instance)}:${port}`
   }
 
   return {
@@ -126,7 +134,7 @@ export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): San
       if (!url) return
       // Asked to leave this machine's apps alone (--no-open): say where it is instead.
       if (!open) return ctx.say(`Rex host ${label(ctx)} is at ${url}; not added to Rex.app`)
-      await warm(url, ctx.say)
+      if (url.startsWith("https:")) await warm(url, ctx.say)
       await hosts().ensure(label(ctx)!, url, ctx.say)
     },
     info: async (ctx, instance) => {

@@ -32,6 +32,7 @@ export type Capability =
   | "secrets" // named secrets stored with the provider
   | "registry" // a small key-value store that everyone using the provider account sees (shared sandboxes)
   | "tunnels" // provider-managed public HTTPS to a port
+  | "connectTokens" // short-lived tokens that let one client through the provider's HTTPS proxy to one port
 
 // ---------------------------------------------------------------- the sandbox spec
 
@@ -78,7 +79,7 @@ export interface SandboxSpec {
   readonly egress: ReadonlyArray<EgressRule>
   readonly sidecars: ReadonlyArray<SidecarSpec>
   readonly runtime?: "gvisor" | "vm"
-  /** Ports the provider should publish (the tunnel network). */
+  /** Ports the provider should publish as public tunnels (capability `tunnels`). */
   readonly ports?: ReadonlyArray<number>
   readonly inboundCidrs?: ReadonlyArray<string>
 }
@@ -133,7 +134,7 @@ export interface AgentInfo {
 
 /** How clients reach the sandbox. Offered by the profile's network plugin. */
 export interface NetworkInfo {
-  /** "tailscale", "tunnel", ... Steps inside the sandbox see it as SBX_NETWORK. */
+  /** "tailscale", "ssh", ... Steps inside the sandbox see it as SBX_NETWORK. */
   readonly kind: string
   /** The sandbox's name on the network; also how clients label it (e.g. work-api). */
   readonly hostname: (sandbox: string) => string
@@ -141,6 +142,9 @@ export interface NetworkInfo {
   readonly url: (sandbox: string, instance: Instance) => Promise<string>
   /** Where one of the profile's published ports is reached from outside. */
   readonly portUrl?: (sandbox: string, instance: Instance, port: PublishedPort) => Promise<string>
+  /** For a network that people reach over SSH: the host name this machine's ssh knows the
+   * sandbox by, and the account a person here logs in as. Clients such as Rex connect that way. */
+  readonly ssh?: { readonly host: (sandbox: string) => string; readonly user: string }
 }
 
 /** A port of the sandbox that people open from outside it: a dev server, a preview. */
@@ -165,6 +169,16 @@ export interface Registry {
   network?: NetworkInfo
   /** Where agents reach their models when a proxy holds the keys (see plugins/models). */
   models?: { anthropicBaseUrl?: string; openaiBaseUrl?: string }
+  /**
+   * What other plugins ask of the edge sidecar (plugins/aws), which holds credentials outside
+   * the sandbox: more domains to route through it and mint certificates for, names to put in
+   * /etc/hosts for programs that skip the name service, and provider secrets it should have.
+   */
+  edge: {
+    domains: string[]
+    hosts: string[]
+    secrets: Array<(sandbox: SandboxInfo, planning: boolean) => Promise<ReadonlyArray<string>>>
+  }
 }
 
 // ---------------------------------------------------------------- contexts
@@ -182,6 +196,12 @@ export interface Instance {
   readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Promise<ExecResult>
   /** Public URL of a port the provider publishes (capability `tunnels`). */
   readonly tunnelUrl: (port: number) => Promise<string>
+  /** A token that lets one client through the provider's proxy to `port` of this instance, and
+   * the URL to use it at (capability `connectTokens`). `metadata` reaches the server inside as
+   * a header the client can't forge. */
+  readonly connectToken: (port: number, metadata: string) => Promise<{ readonly url: string; readonly token: string }>
+  /** Run a shell command in one of the instance's sidecars (capability `sidecars`). */
+  readonly sidecarExec: (sidecar: string, command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Promise<ExecResult>
 }
 
 export interface CoreSettings {
@@ -305,6 +325,16 @@ export interface Finding {
   readonly fix?: string
 }
 
+/** What a plugin's command gets: the profile, and a way to reach one of its sandboxes. */
+export interface CommandContext extends ProfileContext {
+  /**
+   * A sandbox of the profile and its running instance, with this plugin's context for it.
+   * `wake`: wake it when it is asleep (without introducing it to this machine's apps); otherwise
+   * a sandbox that is asleep is null. Output of a wake goes to stderr.
+   */
+  readonly open: (name: string, options?: { readonly wake?: boolean }) => Promise<{ readonly ctx: SandboxContext; readonly instance: Instance } | null>
+}
+
 /** A subcommand a plugin adds to the CLI, e.g. `sbx aws-setup`. Runs in a profile. */
 export interface PluginCommand {
   readonly name: string
@@ -312,7 +342,9 @@ export interface PluginCommand {
   /** Options as accepted by node:util parseArgs. */
   readonly options?: Readonly<Record<string, { type: "string" | "boolean"; multiple?: boolean; short?: string; description?: string }>>
   readonly positionals?: string
-  readonly run: (ctx: ProfileContext, args: { values: Record<string, unknown>; positionals: string[] }) => Awaitable<void | number>
+  /** Hidden from the command list: run by sbxctl itself (an ssh ProxyCommand, say). */
+  readonly internal?: boolean
+  readonly run: (ctx: CommandContext, args: { values: Record<string, unknown>; positionals: string[] }) => Awaitable<void | number>
 }
 
 export type PluginKind = "network" | "credential" | "agent" | "client" | "feature"

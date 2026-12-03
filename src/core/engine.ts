@@ -13,7 +13,7 @@ import { assemble, uploadScript, waitThenBoot, type GuestBundle } from "./guest.
 import { duration, isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
 import { orderedSteps } from "./image.ts"
 import type {
-  Activity, Awaitable, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
+  Activity, Awaitable, CommandContext, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
 } from "./plugin.ts"
 import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } from "./provider.ts"
 import { publishedPorts } from "./plugin.ts"
@@ -58,6 +58,8 @@ const handle = (instance: ProviderInstance): Instance => ({
   id: instance.id,
   exec: (command, options) => promise(instance.exec(command, options)),
   tunnelUrl: (port) => promise(instance.tunnelUrl(port)),
+  connectToken: (port, metadata) => promise(instance.connectToken(port, metadata)),
+  sidecarExec: (sidecar, command, options) => promise(instance.sidecarExec(sidecar, command, options)),
 })
 
 /** One source from /run/sbx/activity.sh inside a sandbox. */
@@ -93,7 +95,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const provider = yield* SandboxProvider
     const settings = profile.settings
     const plugins: ReadonlyArray<SandboxPlugin> = [base(), ...profile.plugins]
-    const registry: Registry = { agents: [], forwards: [] }
+    const registry: Registry = { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } }
     const pctx: ProfileContext = {
       profile: { name: profile.name, base: profile.base, dir: profile.dir },
       settings,
@@ -381,7 +383,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const already = yield* running(sandbox)
         if (already) {
           say(`${name} is already awake`)
-          if (options.pair) yield* introduce(sandbox, already, { pair: true, open: options.open ?? true })
+          // Someone else may have woken it: this machine still needs its way in.
+          yield* introduce(sandbox, already, { pair: options.pair ?? false, open: options.open ?? true }, false, sandbox.kind === "preview" && !options.pair)
           return yield* printInfo(sandbox, already)
         }
         if (sandbox.status === "awake") {
@@ -426,8 +429,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         // By now the instance this one replaced has finished stopping, and its exit snapshot exists.
         yield* discardLeftovers(name)
         // A preview is for looking at the running app: it is only added to your apps when asked.
+        // The network still gives this machine its way in.
         const preview = store.get(name)!.kind === "preview"
-        if (!preview || options.pair) yield* introduce(store.get(name)!, instance, { pair: options.pair || firstBoot, open: options.open ?? true }, firstBoot)
+        yield* introduce(store.get(name)!, instance, { pair: options.pair || firstBoot, open: options.open ?? true }, firstBoot, preview && !options.pair)
         yield* printInfo(store.get(name)!, instance)
       })
 
@@ -489,9 +493,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         })
       })
 
-    /** Tell the client plugins a sandbox is up (pairing, host lists). */
-    const introduce = (sandbox: Sandbox, instance: ProviderInstance, options: { pair: boolean; open: boolean }, firstBoot = false) =>
-      eachSoft("introducing the sandbox", (p) => p.ready && lift(p.id, () => p.ready!(wctx(p, sandbox, { firstBoot }), handle(instance), options)))
+    /** Tell the plugins a sandbox is up on this machine (its way in, pairing, host lists).
+     * `networkOnly`: only the network plugin, for a sandbox that isn't added to apps. */
+    const introduce = (sandbox: Sandbox, instance: ProviderInstance, options: { pair: boolean; open: boolean }, firstBoot = false, networkOnly = false) =>
+      eachSoft("introducing the sandbox", (p) => (!networkOnly || p.kind === "network") && p.ready ? lift(p.id, () => p.ready!(wctx(p, sandbox, { firstBoot }), handle(instance), options)) : undefined)
 
     const pair = (name: string, options: { open?: boolean } = {}) =>
       Effect.gen(function* () {
@@ -740,7 +745,30 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     /** After the last lifecycle operation of a command. */
     const finish = eachSoft("finishing", (p) => p.finish && lift(p.id, () => p.finish!(pctx)))
 
-    return { profile, plugins, context: pctx, up, preview, urls, pair, sleep, rm, setup, logs, run, reap, activity, plan, doctor, finish, sync }
+    /** What a plugin's command gets (see CommandContext). */
+    const commandContext = (plugin: SandboxPlugin): CommandContext => ({
+      ...pctx,
+      open: (name, options = {}) =>
+        promise(
+          Effect.gen(function* () {
+            let sandbox = yield* need(name)
+            let instance = yield* running(sandbox)
+            if (!instance) {
+              if (!options.wake) return null
+              // Whatever the wake prints is for people; this command's output may be a byte stream.
+              const log = console.log
+              console.log = (...args: unknown[]) => console.error(...args)
+              yield* up(name, { open: false }).pipe(Effect.ensuring(Effect.sync(() => (console.log = log))))
+              sandbox = store.get(name)!
+              instance = yield* running(sandbox)
+              if (!instance) return yield* fail(`${name} did not stay awake`)
+            }
+            return { ctx: wctx(plugin, sandbox), instance: handle(instance) }
+          }),
+        ),
+    })
+
+    return { profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, setup, logs, run, reap, activity, plan, doctor, finish, sync }
   })
 
 export type Engine = Effect.Success<ReturnType<typeof makeEngine>>

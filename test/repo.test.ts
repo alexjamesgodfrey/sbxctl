@@ -46,6 +46,7 @@ afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 const USER_TOML = `
 default_profile = "mine"
 [defaults.tailscale]
+enabled = true
 tailnet = "example.ts.net"
 oauth_file = "${OAUTH}"
 [profiles.mine.modal]

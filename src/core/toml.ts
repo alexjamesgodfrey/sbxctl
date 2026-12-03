@@ -11,7 +11,7 @@
  */
 import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
-import { aws, claude, codex, docker, egressHeader, github, models as modelProxy, nvim, rex, sleep, t3, tailscale, tailscaleSsh, tunnel } from "../plugins/index.ts"
+import { aws, claude, codex, docker, egressHeader, github, models as modelProxy, nvim, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
@@ -20,7 +20,10 @@ import type { RepoSource } from "./repo.ts"
 type Section = Record<string, any>
 
 export const DEFAULTS: Record<string, Section> = {
-  modal: { profile: "", environment: "dev", app: "sbx" },
+  // Credentials: profile, a profile in ~/.modal.toml; or aws_secret, a secret in AWS Secrets
+  // Manager holding {"token_id", "token_secret"}, read with your AWS sign-in (aws_profile and
+  // aws_region say where). workspace only names the Modal workspace for people.
+  modal: { profile: "", aws_secret: "", aws_region: "us-west-2", aws_profile: "", workspace: "", environment: "dev", app: "sbx" },
   sandbox: {
     // "auto": match the T3 desktop app on the broker host. Or pin an exact npm version of `t3`.
     t3_version: "auto",
@@ -44,16 +47,19 @@ export const DEFAULTS: Record<string, Section> = {
     // Dockerfile commands added to the sandbox image (slow installs, done once).
     image: [],
   },
-  // "tailscale": the sandbox joins your tailnet. "tunnel": the provider's public TLS tunnel,
-  // limited to network.tunnel_allow_cidrs (for testing).
-  network: { mode: "tailscale", tunnel_allow_cidrs: [] },
-  // oauth_file: default <config dir>/tailscale-oauth.json
-  tailscale: { tailnet: "", tag: "", hostname_prefix: "", oauth_file: "" },
+  // How people reach a sandbox: one of these. Tailscale: the sandbox joins your tailnet
+  // (oauth_file: default <config dir>/tailscale-oauth.json). ssh: plain ssh through the
+  // provider's proxy, with nothing to install and nothing public (needs connect tokens).
+  tailscale: { enabled: false, tailnet: "", tag: "", hostname_prefix: "", oauth_file: "" },
+  ssh: { enabled: false, relay_port: 2222 },
   agents: { claude: true, codex: true },
   extra_tailnet: { name: "", tag: "", oauth_file: "", ssh: [] },
-  // Your model proxy on the tailnet. codex_auth: "proxy" (through it, like Claude) or "api-key"
-  // (straight to OpenAI, with the key in openai_secret added at the egress).
-  models: { anthropic_base_url: "", openai_base_url: "", tailnet_forwards: [], codex_auth: "proxy", openai_secret: "sbx-openai" },
+  // Your model proxy. On the tailnet (tailnet_forwards), the tailnet policy is what lets sandboxes
+  // in; elsewhere (a public address), key_secret names the provider secret whose SBX_MODELS_KEY
+  // is added to requests to the proxy at the egress (`sbx secret models`). codex_auth: "proxy"
+  // (through it, like Claude) or "api-key" (straight to OpenAI, with the key in openai_secret
+  // added at the egress).
+  models: { anthropic_base_url: "", openai_base_url: "", tailnet_forwards: [], key_secret: "", codex_auth: "proxy", openai_secret: "sbx-openai" },
   editor: { nvim: true, nvim_version: "0.12.4", nvim_config: "~/.config/nvim" },
   t3: { auto_pair: true, auto_confirm: true },
   repo: {},
@@ -62,7 +68,9 @@ export const DEFAULTS: Record<string, Section> = {
   // wake_url: where `sbx doorman` runs, for links that wake a sleeping preview.
   preview: { idle_minutes: 0, repo: {}, wake_url: "" },
   welcome: { enabled: true, prompt: "hello world", threads: true, claude_model: "claude-opus-5-5", codex_model: "gpt-6.2-sol" },
-  github: { enabled: false, secret: "sbx-github" },
+  // per_person: each person acts on GitHub as themselves (their `gh auth token`), swapped in at
+  // the edge (needs [aws]); otherwise everyone acts with the token in secret.
+  github: { enabled: false, secret: "sbx-github", per_person: false },
   git: { name: "auto", email: "auto" },
   aws: { enabled: false, role_arn: "", secret: "sbx-aws", region: "us-west-2", intercept: ["amazonaws.com"] },
   edge: { ca_secret: "sbx-edge-ca", memory: 512 },
@@ -107,8 +115,12 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       return refuse(`${section} ${(cause as Error).message.replace(/^[a-z-]+: /, "")}`)
     }
   }
-  if (!c.modal!.profile) refuse(`needs [profiles.${name}.modal] profile = "<a profile in ~/.modal.toml>"`)
-  const tailnet = c.network!.mode === "tailscale"
+  const m = c.modal!
+  if (!m.profile && !m.aws_secret) refuse(`needs Modal credentials: [profiles.${name}.modal] profile = "<a profile in ~/.modal.toml>", or aws_secret = "<a secret in AWS Secrets Manager>"`)
+  const tailnet = c.tailscale!.enabled === true
+  const sshOn = c.ssh!.enabled === true
+  if (tailnet && sshOn) refuse("has two networks: turn one of [tailscale] and [ssh] off")
+  if (!tailnet && !sshOn) refuse("needs a network: [tailscale] enabled = true, or [ssh] enabled = true")
   if (tailnet && !c.tailscale!.tailnet) refuse('needs a tailnet: [defaults.tailscale] tailnet = "<name>.ts.net"')
   const sandbox = c.sandbox!
   if (sandbox.docker && !["", "vm"].includes(sandbox.runtime)) refuse(`[sandbox] docker = true needs runtime = "vm", not "${sandbox.runtime}"`)
@@ -118,6 +130,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   const models = c.models!
   if (!["proxy", "api-key"].includes(models.codex_auth)) refuse(`[models] codex_auth is "proxy" or "api-key", not "${models.codex_auth}"`)
   const hasProxy = models.anthropic_base_url || models.openai_base_url || models.tailnet_forwards.length
+  if (models.tailnet_forwards.length && !tailnet) refuse("[models] tailnet_forwards need [tailscale]")
+  if (c.github!.per_person && !c.aws!.enabled) refuse("[github] per_person = true needs [aws]: each person's token is added by the edge sidecar")
   const panesOf = (repos: Section | undefined) => {
     const panes: Record<string, Array<{ label: string; command: string }>> = {}
     for (const [repo, settings] of Object.entries(repos ?? {})) if (settings?.panes) panes[repo] = settings.panes
@@ -128,24 +142,30 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   if (c.shared !== undefined && typeof c.shared !== "boolean") refuse(`shared is true or false, not ${JSON.stringify(c.shared)}`)
 
   return {
-    provider: modal({ profile: c.modal!.profile, environment: c.modal!.environment, app: c.modal!.app }),
+    provider: modal({
+      ...(m.profile ? { profile: m.profile } : { awsSecret: { id: m.aws_secret, region: m.aws_region, ...(m.aws_profile ? { profile: m.aws_profile } : {}) } }),
+      ...(m.workspace ? { workspace: m.workspace } : {}),
+      environment: m.environment,
+      app: m.app,
+    }),
     plugins: [
-      tailnet
-        ? tailscale({
-            tailnet: c.tailscale!.tailnet,
-            ...(c.tailscale!.tag ? { tag: c.tailscale!.tag } : {}),
-            ...(c.tailscale!.hostname_prefix !== "" ? { hostnamePrefix: c.tailscale!.hostname_prefix } : {}),
-            ...(c.tailscale!.oauth_file ? { oauthFile: c.tailscale!.oauth_file } : {}),
-          })
-        : tunnel({ allowCidrs: c.network!.tunnel_allow_cidrs }),
+      tailnet &&
+        tailscale({
+          tailnet: c.tailscale!.tailnet,
+          ...(c.tailscale!.tag ? { tag: c.tailscale!.tag } : {}),
+          ...(c.tailscale!.hostname_prefix !== "" ? { hostnamePrefix: c.tailscale!.hostname_prefix } : {}),
+          ...(c.tailscale!.oauth_file ? { oauthFile: c.tailscale!.oauth_file } : {}),
+        }),
+      sshOn && ssh({ relayPort: c.ssh!.relay_port }),
       tailnet && xt.name && tailscaleSsh({ name: xt.name, tag: xt.tag, oauthFile: xt.oauth_file, ssh: xt.ssh }),
       hasProxy &&
         modelProxy({
           ...(models.anthropic_base_url ? { anthropicBaseUrl: models.anthropic_base_url } : {}),
           ...(models.openai_base_url ? { openaiBaseUrl: models.openai_base_url } : {}),
           forwards: models.tailnet_forwards,
+          ...(models.key_secret ? { keySecret: models.key_secret } : {}),
         }),
-      c.github!.enabled && github({ secret: c.github!.secret }),
+      c.github!.enabled && github({ secret: c.github!.secret, perPerson: c.github!.per_person === true }),
       c.aws!.enabled &&
         aws({
           ...(c.aws!.role_arn ? { roleArn: c.aws!.role_arn } : {}),
@@ -163,7 +183,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       c.editor!.nvim && nvim({ version: c.editor!.nvim_version, config: c.editor!.nvim_config }),
       // T3 before Rex: clients are introduced in this order, and T3's pairing is the one to see first.
       t3({ version: sandbox.t3_version, autoPair: c.t3!.auto_pair, autoConfirm: c.t3!.auto_confirm, welcomeThreads: c.welcome!.threads }),
-      tailnet && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch }),
+      (tailnet || sshOn) && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch }),
       rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, self: rest.self, checkSeconds: rest.check_seconds })),
     ],
     cpu: sandbox.cpu,

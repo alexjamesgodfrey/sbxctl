@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# A person's account: made the first time they connect, brought up to date each time after.
+#   person.sh USER            stdin: their public key, then their git name, then their email
+#   person.sh USER --refresh  only what other plugins add (on every boot)
+# Everyone with an account may use sudo: the account is for knowing who did what, not to keep
+# people apart. Plugins add steps of their own in /run/sbx/person.d/*.sh, which get $person.
+set -euo pipefail
+person=$1
+[[ "$person" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && [ "$person" != root ] || { echo "not an account name: $person" >&2; exit 2; }
+home=$(getent passwd "$person" | cut -d: -f6 || true)
+if [ "${2:-}" != --refresh ]; then
+  IFS= read -r key; IFS= read -r name || true; IFS= read -r email || true
+  [[ "$key" =~ ^ssh-(ed25519|rsa)\ [A-Za-z0-9+/=]+ ]] || { echo "not a public key" >&2; exit 2; }
+  getent group sbx >/dev/null || groupadd sbx
+  if [ -z "$home" ]; then
+    useradd -m -s /bin/bash -G sbx "$person"
+    home=$(getent passwd "$person" | cut -d: -f6)
+    echo "[sbx] made an account for $person"
+  fi
+  usermod -aG sbx "$person"
+  getent group docker >/dev/null && usermod -aG docker "$person"
+  echo "$person ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/sbx-$person" && chmod 440 "/etc/sudoers.d/sbx-$person"
+  install -d -m 700 -o "$person" -g "$person" "$home/.ssh"
+  touch "$home/.ssh/authorized_keys"
+  grep -qxF "$key" "$home/.ssh/authorized_keys" || echo "$key" >> "$home/.ssh/authorized_keys"
+  chown "$person:$person" "$home/.ssh/authorized_keys" && chmod 600 "$home/.ssh/authorized_keys"
+  if [ -n "$name" ]; then sudo -u "$person" git config --global user.name "$name"; fi
+  if [ -n "$email" ]; then sudo -u "$person" git config --global user.email "$email"; fi
+  sudo -u "$person" git config --global --replace-all safe.directory '*'
+  grep -q 'umask 002' "$home/.profile" 2>/dev/null || echo 'umask 002' >> "$home/.profile"
+  grep -q 'SBX_WORKDIR' "$home/.bashrc" 2>/dev/null || echo '[ "$PWD" = "$HOME" ] && [ -n "${SBX_WORKDIR:-}" ] && cd "$SBX_WORKDIR"' >> "$home/.bashrc"
+fi
+[ -n "$home" ] || exit 0
+mkdir -p /run/sbx/ssh/people
+for step in /run/sbx/person.d/*.sh; do
+  [ -e "$step" ] || continue
+  # shellcheck disable=SC1090
+  ( . "$step" ) || echo "[sbx] warning: $(basename "$step") failed for $person"
+done
+# The sandbox's environment, then what those steps set for this person (later lines win).
+{ cat /run/sbx/ssh/environment 2>/dev/null; cat "/run/sbx/ssh/people/$person.env" 2>/dev/null; } > "$home/.ssh/environment.new"
+chown "$person:$person" "$home/.ssh/environment.new" && chmod 600 "$home/.ssh/environment.new" && mv "$home/.ssh/environment.new" "$home/.ssh/environment"

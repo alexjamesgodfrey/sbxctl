@@ -28,7 +28,6 @@ export T3CODE_SERVER_BROWSER_SANDBOX=0
 # Name the environment after the sandbox in T3 (otherwise every one is "modal").
 export T3CODE_ENVIRONMENT_LABEL="${SBX_T3_LABEL:-$SBX_NAME}"
 T3_HOST=127.0.0.1; T3_EXTRA=()
-[ "${SBX_NETWORK:-}" = tunnel ] && T3_HOST=0.0.0.0
 [ "${SBX_NETWORK:-}" = tailscale ] && T3_EXTRA+=(--tailscale-serve)
 rm -f /run/sbx/t3-healthy /run/sbx/t3-failed
 state starting-t3

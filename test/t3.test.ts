@@ -7,15 +7,15 @@ import { join } from "node:path"
 import type { GuestContribution, Instance, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
 import { t3 } from "../src/plugins/t3/index.ts"
 
-const guest = (plugin: SandboxPlugin) => plugin.guest!({ registry: { agents: [], forwards: [] }, sandbox: { name: "api" } } as never) as GuestContribution
+const guest = (plugin: SandboxPlugin) => plugin.guest!({ registry: { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as never) as GuestContribution
 
-const ctx = { sandbox: { name: "api", workdir: "/work/app", repos: ["app"], repo: null, branch: null, firstBoot: false }, registry: { agents: [], forwards: [] } } as unknown as SandboxContext
+const ctx = { sandbox: { name: "api", workdir: "/work/app", repos: ["app"], repo: null, branch: null, firstBoot: false }, registry: { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } } } as unknown as SandboxContext
 
 /** An instance whose `t3 thread list` prints `threads` (or fails when given null). */
 const instance = (threads: unknown[] | null): Instance => ({
   id: "sb-1",
   exec: async () => (threads === null ? { code: 1, stdout: "", stderr: "t3 is down" } : { code: 0, stdout: JSON.stringify(threads), stderr: "" }),
-  tunnelUrl: async () => "",
+  tunnelUrl: async () => "", connectToken: async () => ({ url: "", token: "" }), sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }),
 })
 
 // The probe runs inside the sandbox; here it runs under this machine's bash and jq, against a
