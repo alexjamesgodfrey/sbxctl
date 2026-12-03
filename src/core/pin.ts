@@ -1,0 +1,74 @@
+/**
+ * A repo can pin the sbxctl it is run with: `sbxctl = "<commit>"` at the top of
+ * `.sbxctl/config.toml`. Any sbxctl started in that repo (your installed `sbx`, or the repo's
+ * own launcher) runs the pinned commit instead of itself when they differ, fetched once into
+ * `~/.cache/sbxctl/<commit>`. Only sbxctl's own repository is fetched from (SBXCTL_GIT
+ * overrides it), and the pinned sbxctl still asks for `sbx trust` like any other.
+ *
+ * SBXCTL_DIR (a checkout to run instead) and SBX_NO_PIN=1 turn this off, for working on
+ * sbxctl itself.
+ */
+import { spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import { parse } from "smol-toml"
+import { findRepo } from "./repo.ts"
+
+export const SBXCTL_GIT = "https://github.com/alexjamesgodfrey/sbxctl.git"
+const COMMIT_RE = /^[0-9a-f]{7,40}$/
+
+/** The commit a repo's config pins, if it pins one. */
+export const pinOf = (configToml: string): string | undefined => {
+  let parsed: Record<string, unknown>
+  try {
+    parsed = parse(configToml) as Record<string, unknown>
+  } catch {
+    return undefined
+  }
+  const pin = parsed.sbxctl
+  if (pin === undefined) return undefined
+  if (typeof pin !== "string" || !COMMIT_RE.test(pin)) throw new Error(`.sbxctl/config.toml: sbxctl = "${String(pin)}" must be a commit of sbxctl (7 to 40 hex digits)`)
+  return pin
+}
+
+/** The commit this sbxctl was started from, when it runs from a git checkout. */
+const ownCommit = (root: string) => {
+  const r = spawnSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" })
+  return r.status === 0 ? r.stdout.trim() : undefined
+}
+
+/** A checkout of `commit`, fetched once. */
+const fetched = (commit: string) => {
+  const dir = join(process.env.XDG_CACHE_HOME || join(process.env.HOME || homedir(), ".cache"), "sbxctl", commit)
+  if (existsSync(join(dir, ".ready"))) return dir
+  process.stderr.write(`sbx: fetching sbxctl ${commit.slice(0, 12)} (pinned by this repo)\n`)
+  rmSync(dir, { recursive: true, force: true })
+  mkdirSync(dirname(dir), { recursive: true })
+  const git = (...args: string[]) => spawnSync("git", args, { stdio: ["ignore", "ignore", "inherit"] }).status === 0
+  if (!git("clone", "--quiet", process.env.SBXCTL_GIT || SBXCTL_GIT, dir) || !git("-C", dir, "checkout", "--quiet", "--detach", commit)) {
+    throw new Error(`could not fetch sbxctl ${commit}`)
+  }
+  if (spawnSync("bun", ["install", "--frozen-lockfile", "--silent"], { cwd: dir, stdio: ["ignore", "ignore", "inherit"] }).status !== 0) {
+    throw new Error(`could not install the dependencies of sbxctl ${commit}`)
+  }
+  writeFileSync(join(dir, ".ready"), "")
+  return dir
+}
+
+/**
+ * When this repo pins another sbxctl: run that one with the same arguments and return its exit
+ * code. Undefined when this one is the one to run.
+ */
+export const runPinned = (argv: ReadonlyArray<string>): number | undefined => {
+  if (process.env.SBX_NO_PIN === "1" || process.env.SBXCTL_DIR || process.env.SBXCTL_PINNED) return undefined
+  const repo = findRepo()
+  if (!repo || repo.kind !== "toml") return undefined
+  const pin = pinOf(readFileSync(repo.file, "utf8"))
+  if (!pin) return undefined
+  const own = ownCommit(resolve(import.meta.dir, "..", ".."))
+  if (own?.startsWith(pin)) return undefined
+  const dir = fetched(pin)
+  const r = spawnSync(process.execPath, [join(dir, "src", "cli.ts"), ...argv], { stdio: "inherit", env: { ...process.env, SBXCTL_PINNED: pin } })
+  return r.status ?? 1
+}

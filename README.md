@@ -265,9 +265,11 @@ ports = [{ name = "web", port = 3000 }]
 panes = [{ label = "dev", command = "./dev.sh" }]
 ```
 
-and a launcher in the repo, `./sbx`, that fetches the sbxctl version the repo pins and runs it with
-`SBX_TRUST_REPO` set to the repo: running the repo's own script already trusts its code, so there is no
-`sbx trust` step. See [examples/repo/sbx](examples/repo/sbx) and [examples/repo/team.toml](examples/repo/team.toml). Set up once, by someone who can: the
+and a launcher in the repo, `./sbx`, for people with nothing installed. The config pins the sbxctl
+everyone runs the repo with, `sbxctl = "<commit>"` at its top: the launcher fetches that commit and runs
+it with `SBX_TRUST_REPO` set to the repo (running the repo's own script already trusts its code, so
+there is no `sbx trust` step), and an installed `sbx` started in the repo runs that commit instead of
+itself (`SBX_NO_PIN=1` turns that off). See [examples/repo/sbx](examples/repo/sbx) and [examples/repo/team.toml](examples/repo/team.toml). Set up once, by someone who can: the
 token in the cloud secret, the AWS role (`sbx aws-setup`) and the edge CA (`sbx init`).
 
 **Yours only, for a repo's profile.** What is personal stays out of the repo: give the repo's profile

@@ -1,40 +1,23 @@
 #!/usr/bin/env bash
-# A repo's launcher for sbxctl: commit it at the repo's root as `sbx`, next to .sbxctl/. It runs the
-# sbxctl version pinned here, fetched once into a cache, and trusts this repo's config (running
-# this script already trusts the repo's code). Teammates need Bun, git, ssh and whatever the
-# profile reads its accounts with (an AWS sign-in, say); nothing of sbxctl's own.
+# A repo's launcher for sbxctl, for people with nothing installed: commit it at the repo's root as
+# `sbx`, next to .sbxctl/. It runs the sbxctl commit that .sbxctl/config.toml pins
+# (sbxctl = "<commit>"), fetched once, and trusts this repo's config: running this script already
+# trusts the repo's code. An installed sbx honours the same pin.
 set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-readonly SBXCTL_GIT=https://github.com/OWNER/sbxctl.git
-readonly SBXCTL_REF=main            # a tag or a commit, for everyone to run the same one
-
-die() {
-  printf 'sbx: %s\n' "$*" >&2
-  exit 1
-}
-
-for tool in bun git ssh; do command -v "$tool" >/dev/null 2>&1 || die "$tool is not installed"; done
-
-# gh, when signed in, lends git its GitHub credentials (sbxctl in a private repo).
-GH_CREDENTIALS=()
-if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-  GH_CREDENTIALS=(-c credential.helper= -c "credential.https://github.com.helper=!gh auth git-credential")
+pin=$(sed -n 's/^sbxctl *= *"\([0-9a-f]*\)".*/\1/p' "$ROOT/.sbxctl/config.toml")
+[ -n "$pin" ] || { echo "sbx: .sbxctl/config.toml pins no sbxctl (sbxctl = \"<commit>\")" >&2; exit 1; }
+src=${SBXCTL_DIR:-"${XDG_CACHE_HOME:-$HOME/.cache}/sbxctl/$pin"}
+if [ ! -f "$src/.ready" ]; then
+  echo "sbx: fetching sbxctl $pin" >&2
+  rm -rf "$src"
+  git clone --quiet https://github.com/alexjamesgodfrey/sbxctl.git "$src" \
+    && git -C "$src" checkout --quiet --detach "$pin" \
+    && (cd "$src" && bun install --frozen-lockfile --silent) \
+    && touch "$src/.ready" \
+    || { echo "sbx: could not fetch sbxctl $pin (needs git and bun)" >&2; exit 1; }
 fi
 
-# SBXCTL_DIR runs a local checkout of sbxctl instead, for working on sbxctl itself.
-src=${SBXCTL_DIR:-"${XDG_CACHE_HOME:-$HOME/.cache}/sbxctl/$SBXCTL_REF"}
-if [ -z "${SBXCTL_DIR:-}" ] && { [ ! -f "$src/.ready" ] || [ -n "${SBXCTL_UPDATE:-}" ]; }; then
-  printf 'sbx: fetching sbxctl (%s)\n' "$SBXCTL_REF" >&2
-  if [ -d "$src/.git" ]; then
-    git ${GH_CREDENTIALS[@]+"${GH_CREDENTIALS[@]}"} -C "$src" fetch --quiet origin "$SBXCTL_REF" && git -C "$src" checkout --quiet --detach FETCH_HEAD || die "could not update sbxctl in $src"
-  else
-    rm -rf "$src" && mkdir -p "$(dirname "$src")"
-    git clone --quiet ${GH_CREDENTIALS[@]+"${GH_CREDENTIALS[@]}"} "$SBXCTL_GIT" "$src" && git -C "$src" checkout --quiet --detach "$SBXCTL_REF" || die "could not fetch sbxctl from $SBXCTL_GIT"
-  fi
-  (cd "$src" && bun install --frozen-lockfile --silent) || die "could not install sbxctl's dependencies"
-  touch "$src/.ready"
-fi
-
-export SBX_TRUST_REPO=$ROOT SBXCTL_PROG=sbx SBXCTL_LAUNCHER="$ROOT/sbx"
+export SBX_TRUST_REPO=$ROOT SBXCTL_PROG=sbx SBXCTL_LAUNCHER="$ROOT/sbx" SBXCTL_PINNED=$pin
 exec bun "$src/src/cli.ts" "$@"

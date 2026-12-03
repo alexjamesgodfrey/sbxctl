@@ -17,6 +17,7 @@ import type { PluginCommand } from "./core/plugin.ts"
 import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
+import { runPinned } from "./core/pin.ts"
 import { releaseHeld } from "./core/shared.ts"
 import { Store } from "./core/state.ts"
 
@@ -139,6 +140,9 @@ const main = async (argv: string[]): Promise<number> => {
   } catch {
     process.chdir(homedir())
   }
+  // A repo that pins another sbxctl is run with that one (core/pin.ts).
+  const pinned = runPinned(argv)
+  if (pinned !== undefined) return pinned
   const parsed = split(argv)
   const { command, rest } = parsed
   if (!command || command === "help" || command === "-h" || command === "--help") {
