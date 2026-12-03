@@ -325,7 +325,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         say(`sleeping ${name}${reason ? ` (${reason})` : ""}`)
         yield* eachSoft("before sleep", (p) => p.beforeSleep && lift(p.id, () => p.beforeSleep!(wctx(p, ws), handle(sandbox))))
         const t1 = Date.now()
-        yield* sandbox.exec("[ -x /run/sbx/stop.sh ] && /run/sbx/stop.sh; rm -rf /run/sbx/*", { timeoutSeconds: 180 })
+        // Stopping cleanly is best effort. If it can't be confirmed (the connection dropped, e.g.
+        // because this machine slept mid-way), the snapshot is still taken: a sandbox must never
+        // be left running with its services half-stopped.
+        yield* sandbox.exec("[ -x /run/sbx/stop.sh ] && /run/sbx/stop.sh; rm -rf /run/sbx/*", { timeoutSeconds: 180 }).pipe(
+          Effect.catch((e) => Effect.sync(() => say(`warning: couldn't confirm a clean stop (${e.message}); snapshotting anyway`))),
+        )
         const t2 = Date.now()
         const snapshot = yield* sandbox.snapshot
         const t3 = Date.now()
@@ -423,9 +428,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           const opinions = yield* each((p) => p.activity && lift(p.id, () => p.activity!(wctx(p, ws), handle(sandbox))).pipe(Effect.catch(() => Effect.succeed(null))))
           const values = opinions.map((o) => o.value)
           if (values.includes("busy")) return
+          // A plugin that can't tell (null) adds nothing; with no date at all, go by when it woke.
+          // Keeping such a workspace instead would keep it forever, e.g. one whose services
+          // stopped but whose sandbox still runs.
           const dates = values.filter((v): v is Date => v instanceof Date)
-          // No plugin has an opinion at all: go by when it woke. Plugins that couldn't tell: keep it.
-          if (opinions.length > 0 && dates.length === 0) return
           const last = Math.max(woke, ...dates.map((d) => d.getTime()))
           if (Date.now() - last > idleMs) yield* sleep(ws.name, `idle ${Math.floor((Date.now() - last) / 60_000)}m`)
         }).pipe(Effect.catch((e) => Effect.sync(() => say(`${ws.name}: ${e.message}`))))
