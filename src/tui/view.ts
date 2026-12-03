@@ -647,17 +647,10 @@ const modalBox = (state: TuiState, width: number, height: number) => {
     const command = wrap(`$ ${commandLine(action.command(modal.answers))}`, inner).map((text) => row(segment(text, COLORS.dim)))
     const choice = (index: number, label: string) =>
       modal.pick === index ? segment(`› ${label}`, COLORS.accent, true) : segment(`  ${label}`, COLORS.dim)
-    const label = action.confirm.kind === "typed" ? `Type ${action.confirm.phrase} to run: ` : ""
     parts.push(
       { kind: "rows", rows: command },
       { kind: "gap" },
-      {
-        kind: "rows",
-        rows:
-          action.confirm.kind === "typed"
-            ? [row(segment(label, COLORS.warn, true), ...typed(modal, inner - label.length)), keys("enter runs it · esc back")]
-            : [row(choice(0, "Run it"), segment("    "), choice(1, "Cancel")), keys("← → choose · enter takes it · y runs · esc back")],
-      },
+      { kind: "rows", rows: [row(choice(0, "Yes"), segment("    "), choice(1, "No")), keys("enter takes it · ← → choose · y yes · n no · esc back")] },
     )
   }
   if (modal.error) parts.push({ kind: "rows", rows: wrap(modal.error, inner).map((text) => row(segment(text, COLORS.bad))) })
@@ -703,7 +696,7 @@ const modalBox = (state: TuiState, width: number, height: number) => {
       width: inner + 4,
       border: true,
       borderStyle: "rounded",
-      borderColor: action.confirm.kind === "typed" ? COLORS.warn : COLORS.accent,
+      borderColor: action.confirm.kind === "yes" && action.confirm.destructive ? COLORS.warn : COLORS.accent,
       title: ` ${action.title} `,
       titleColor: COLORS.text,
       backgroundColor: COLORS.modal,
@@ -749,9 +742,7 @@ const footer = (state: TuiState, width: number): string => {
       ? "↑↓ choose · enter ok"
       : modal.kind === "ask"
         ? "type · enter ok"
-        : modal.action.confirm.kind === "typed"
-          ? "type the name · enter run"
-          : "y run · enter takes the choice"
+        : "enter takes the choice · y yes · n no"
     return fitted([keys], [back], width)
   }
   if (state.filter.typing) return fitted(["type to filter", "↑↓ move"], ["enter keep", "esc clear"], width)

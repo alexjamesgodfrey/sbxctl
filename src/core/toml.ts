@@ -210,6 +210,44 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   }
 }
 
+/**
+ * A `config.toml` without one profile, as text, so that everything else in it (comments, order)
+ * stays as it was: its `[profiles.NAME…]` tables with the comment lines right above each, and a
+ * `default_profile` that names it. Throws when what is left isn't valid TOML.
+ */
+export const withoutProfile = (text: string, name: string): string => {
+  const header = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$/
+  const isOurs = (table: string) => {
+    const [first, second] = table.split(".").map((part) => part.trim().replace(/^["']|["']$/g, ""))
+    return first === "profiles" && second === name
+  }
+  const out: string[] = []
+  let dropping = false
+  // Inside a table being dropped, comments and blank lines wait: they belong to the next table.
+  let pending: string[] = []
+  for (const line of text.split("\n")) {
+    const found = header.exec(line)
+    if (found) {
+      const ours = isOurs(found[1]!)
+      if (ours) while (out.length && /^\s*#/.test(out.at(-1)!)) out.pop()
+      else out.push(...pending)
+      pending = []
+      dropping = ours
+    }
+    if (dropping) {
+      if (/^\s*(#.*)?$/.test(line)) pending.push(line)
+      else pending = []
+      continue
+    }
+    const named = /^\s*default_profile\s*=\s*["']([^"']*)["']/.exec(line)
+    if (named?.[1] === name) continue
+    out.push(line)
+  }
+  const result = out.join("\n").replace(/\n{3,}/g, "\n\n").replace(/^\n+/, "")
+  parse(result)
+  return result
+}
+
 export const tomlRoot = (path: string): Root => {
   const file = parse(readFileSync(path, "utf8")) as Section
   const names = Object.keys(file.profiles ?? {})

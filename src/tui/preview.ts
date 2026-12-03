@@ -43,7 +43,7 @@ export const SCENARIOS: Scenario[] = [
   { name: "sandbox", about: "A sandbox opened: its details and its actions under the cursor", keys: ["return"] },
   { name: "live", about: "Live details, read on request", keys: ["i", { wait: "work" }] },
   { name: "confirm-wake", about: "Waking shows its command and waits for y", keys: [...ON.web, "w"] },
-  { name: "confirm-remove", about: "Removing wants the sandbox's name typed", keys: [...ON.blog, "x", { type: "blo" }] },
+  { name: "confirm-remove", about: "Removing asks Yes or No, in the warning colour", keys: [...ON.blog, "x"] },
   { name: "new-name", about: "A new sandbox: first its name", keys: ["n", { type: "billing" }] },
   { name: "new-profile", about: "Then its profile, the default one chosen", keys: ["n", { type: "billing" }, "return"] },
   { name: "new-repo", about: "Then the repo, starting from the profile's own", keys: ["n", { type: "billing" }, "return", "return"] },

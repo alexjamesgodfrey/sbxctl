@@ -231,7 +231,7 @@ describe("actions on a sandbox", () => {
     expect(text).toContain("Wake · web")
     expect(text).toContain("$ sbx up web")
     expect(text).toContain("It is billed while awake")
-    expect(text).toContain("› Run it")
+    expect(text).toContain("› Yes")
     expect(app.state.run).toBeNull()
     expect(ran).toEqual([])
     expect((await render(keys("l", WAIT))).app.state.modal).toBeNull()
@@ -271,20 +271,20 @@ describe("actions on a sandbox", () => {
 })
 
 describe("removing a sandbox", () => {
-  test("asks for its name, typed in full", async () => {
+  test("asks Yes or No, with Yes chosen: enter removes it", async () => {
     const { text, app, ran } = await render("confirm-remove")
     expect(text).toContain("Remove · blog")
     expect(text).toContain("Deletes blog: its running instance, its snapshots")
     expect(text).toContain("$ sbx rm blog")
-    expect(text).toContain("Type blog to run: blo█")
+    expect(text).toContain("› Yes")
     expect(app.state.run).toBeNull()
     expect(ran).toEqual([])
+    expect((await render("confirm-remove", ["return", WAIT])).ran).toEqual([["rm", "blog"]])
   })
 
-  test("a wrong name, or esc, removes nothing", async () => {
-    const wrong = await render("confirm-remove", ["return", WAIT])
-    expect(wrong.text).toContain("Type blog exactly, or esc to go back.")
-    expect(wrong.ran).toEqual([])
+  test("No, or esc, removes nothing", async () => {
+    const no = await render("confirm-remove", ["right", "return", WAIT])
+    expect(no.ran).toEqual([])
     const cancelled = await render("confirm-remove", ["escape", "y", WAIT])
     expect(cancelled.app.state.modal).toBeNull()
     expect(cancelled.ran).toEqual([])
@@ -569,15 +569,17 @@ describe("profiles", () => {
     expect(text).toMatch(/z +Sleep idle sandboxes now/)
   })
 
-  test("one that does not resolve shows its error and has no actions of its own", async () => {
-    const { text, app, ran } = await render("profile-broken", ["d", "z", "y", WAIT])
+  test("one that does not resolve shows its error, and can only be removed", async () => {
+    const { text, app, ran } = await render("profile-broken", ["d", "z", WAIT])
     expect(text).toMatch(/› lab +✗ profile lab: needs a sandbox provider, e\.g\. provider: modal/)
     expect(text).toContain("✗ does not resolve")
     expect(text).toContain("Fix the configuration, then press r to read it again.")
     expect(text).not.toMatch(/d +Doctor/)
     expect(app.state.modal).toBeNull()
     expect(ran).toEqual([])
-    expect(profileActions({ name: "lab", error: BROKEN })).toEqual([])
+    expect(profileActions({ name: "lab", error: BROKEN }).map((a) => a.command([]))).toEqual([["profile", "rm", "lab"]])
+    // A repo's profile is the repo's to change.
+    expect(profileActions({ name: "app", provider: "Modal acme/dev", plugins: [], defaultRepo: null, fromRepo: "/src/app" }).map((a) => a.id)).toEqual(["doctor", "reap"])
   })
 
   test("doctor and reap run for the selected profile", async () => {
@@ -804,13 +806,13 @@ describe("small terminals", () => {
   test("prompts still show what is asked and what would run", async () => {
     const remove = await render("confirm-remove", [], 60, 16)
     expect(remove.text).toContain("$ sbx rm blog")
-    expect(remove.text).toContain("Type blog to run: blo█")
+    expect(remove.text).toContain("› Yes")
     const create = await render("new-profile", [], 50, 12)
     expect(create.text).toContain("› (•) work")
     const confirm = await render("new-confirm", [], 50, 12)
     expect(confirm.text).toContain("$ sbx up billing -p work")
     expect(confirm.text).toContain("--branch payments")
-    expect(confirm.text).toContain("› Run it")
+    expect(confirm.text).toContain("› Yes")
   })
 
   test("the run screen keeps its status and the end of the output", async () => {

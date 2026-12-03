@@ -19,7 +19,10 @@ export const profilesOf = (root: Root): Profiles => ({
   profiles: root.names.map((name) => {
     try {
       const profile = root.profile(name)
-      return { name, provider: profile.provider.description, plugins: profile.plugins.map((plugin) => plugin.id), defaultRepo: profile.settings.repo ?? null }
+      return {
+        name, provider: profile.provider.description, plugins: profile.plugins.map((plugin) => plugin.id), defaultRepo: profile.settings.repo ?? null,
+        ...(profile.repo ? { fromRepo: profile.repo } : {}),
+      }
     } catch (error) {
       return { name, error: error instanceof Error ? error.message : String(error) }
     }

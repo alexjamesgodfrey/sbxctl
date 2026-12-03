@@ -7,10 +7,11 @@
  * a sandbox config of its own (.sbxctl/), else your configuration's.
  */
 import { homedir } from "node:os"
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { basename } from "node:path"
 import { parseArgs } from "node:util"
 import { Cause, Effect, Exit } from "effect"
-import { loadRepo, loadRoot, loadUser, type Root } from "./core/config.ts"
+import { loadRepo, loadRoot, loadUser, profileDir, type Root } from "./core/config.ts"
 import { makeEngine, type Engine } from "./core/engine.ts"
 import { duration, repoUrl, say } from "./core/host.ts"
 import type { PluginCommand } from "./core/plugin.ts"
@@ -18,6 +19,7 @@ import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pul
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
 import { runPinned } from "./core/pin.ts"
+import { withoutProfile } from "./core/toml.ts"
 import { releaseHeld } from "./core/shared.ts"
 import { Store } from "./core/state.ts"
 
@@ -47,7 +49,7 @@ sandboxes
   tui                                                      sandboxes, profiles and their actions, in the terminal
 
 profiles
-  profile ls | profile show NAME                           list profiles, or show one resolved
+  profile ls | profile show NAME | profile rm NAME          list profiles, show one resolved, or remove one of yours
   doctor                                                   check that a profile is ready
   trust [--base PROFILE] [--revoke]                        use this repo's sandbox config (.sbxctl/) on this machine
 
@@ -299,7 +301,36 @@ const main = async (argv: string[]): Promise<number> => {
         )
         return 0
       }
-      throw fail(`usage: ${PROG} profile ls | ${PROG} profile show NAME`)
+      if (action === "rm" && name) {
+        let fromRepo: string | undefined
+        try {
+          fromRepo = root.profile(name).repo
+        } catch {
+          // A profile of yours that doesn't resolve can still be removed.
+        }
+        if (fromRepo) throw fail(`${name} is the profile of the repo at ${fromRepo}, not one of yours: \`${PROG} trust --revoke\` there stops using it on this machine`)
+        const user = await loadUser()
+        if (!user?.names.includes(name)) throw fail(`no profile of yours is called ${name} (see \`${PROG} profile ls\`)`)
+        if (!user.path.endsWith(".toml")) throw fail(`${name} is in ${user.path}, which is code: remove it there`)
+        const left = store.all().filter((sandbox) => sandbox.profile === name)
+        if (left.length) {
+          throw fail(`${name} still has sandboxes: ${left.map((s) => s.name).join(", ")}. Remove them first (\`${PROG} rm ${left.map((s) => s.name).join(" ")}\`), or they'd be left with no profile to wake or remove them with`)
+        }
+        const before = readFileSync(user.path, "utf8")
+        const after = withoutProfile(before, name)
+        const backup = `${user.path}.bak-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}`
+        writeFileSync(backup, before, { mode: 0o600 })
+        writeFileSync(user.path, after, { mode: 0o600 })
+        say(`removed profile ${name} from ${user.path} (the old file is ${backup})`)
+        const dir = profileDir(name)
+        if (existsSync(dir)) {
+          rmSync(dir, { recursive: true, force: true })
+          say(`removed ${dir}`)
+        }
+        say("not touched: anything it set up with its provider or cloud accounts (secrets, roles, tailnet tags), which other profiles may share")
+        return 0
+      }
+      throw fail(`usage: ${PROG} profile ls | ${PROG} profile show NAME | ${PROG} profile rm NAME`)
     }
 
     case "reap": {

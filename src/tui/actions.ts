@@ -6,8 +6,9 @@
 import type { Sandbox } from "../core/state.ts"
 import type { ProfileInfo, Profiles } from "./state.ts"
 
-/** `typed` is for what can't be undone: the phrase (the sandbox's name) has to be typed out. */
-export type Confirm = { kind: "none" } | { kind: "yes" } | { kind: "typed"; phrase: string }
+/** `yes`: a Yes/No choice, Yes first, so enter runs it. `destructive` shows it in the warning
+ * colour: for what can't be undone. */
+export type Confirm = { kind: "none" } | { kind: "yes"; destructive?: boolean }
 
 export interface Choice {
   value: string
@@ -125,7 +126,7 @@ const forceRemove = (name: string): Action =>
     key: "f",
     label: "Remove without checking T3…",
     effect: `Deletes ${name} without looking for unarchived threads. Any it still has stay in T3 Code's sidebar under an environment that is gone, where they can no longer be archived.`,
-    confirm: { kind: "typed", phrase: name },
+    confirm: { kind: "yes", destructive: true },
     command: () => ["rm", "--force", name],
   })
 
@@ -145,16 +146,31 @@ export const sandboxActions = (sandbox: Sandbox): Action[] => [
     key: "x",
     label: "Remove…",
     effect: `Deletes ${sandbox.name}: its running instance, its snapshots and what its plugins registered for it. Thread transcripts stay on this machine. sbx refuses while T3 may still list unarchived threads.`,
-    confirm: { kind: "typed", phrase: sandbox.name },
+    confirm: { kind: "yes", destructive: true },
     command: () => ["rm", sandbox.name],
     forced: forceRemove(sandbox.name),
   }),
 ]
 
-/** Nothing for a profile that does not resolve: every command on it would fail the same way. */
+/** Removing one of yours: not a repo's, which only that repo's config can change. */
+const removeProfile = (profile: ProfileInfo): Action[] =>
+  "fromRepo" in profile && profile.fromRepo
+    ? []
+    : [
+        on(profile.name, {
+          id: "remove",
+          key: "x",
+          label: "Remove profile…",
+          effect: `Deletes ${profile.name}'s sections from your config.toml (keeping a copy of the file) and its folder of setup scripts and certificates. Refused while it has sandboxes. What it set up with its provider or cloud accounts stays.`,
+          confirm: { kind: "yes", destructive: true },
+          command: () => ["profile", "rm", profile.name],
+        }),
+      ]
+
+/** For a profile that does not resolve only its removal: every other command would fail the same way. */
 export const profileActions = (profile: ProfileInfo): Action[] =>
   "error" in profile
-    ? []
+    ? removeProfile(profile)
     : [
         on(profile.name, {
           id: "doctor",
@@ -172,6 +188,7 @@ export const profileActions = (profile: ProfileInfo): Action[] =>
           confirm: { kind: "yes" },
           command: () => ["reap", "-p", profile.name],
         }),
+        ...removeProfile(profile),
       ]
 
 /** Creating a sandbox, when some profile could hold it. `taken` are the names in use. */

@@ -18,6 +18,8 @@ export interface ResolvedProfile {
   plugins: string[]
   /** The repo `up` uses without --repo. */
   defaultRepo: string | null
+  /** The repo whose config defines it, when it isn't one of yours. */
+  fromRepo?: string
 }
 
 /** A profile either resolves, or the configuration says why it does not. */
@@ -369,7 +371,7 @@ const insert = (field: Field, text: string) => {
 /** Where typed text goes now, if anywhere. */
 const typedInto = (state: TuiState): Field | null => {
   const modal = state.modal
-  if (modal) return currentAsk(modal)?.choices || (modal.kind === "confirm" && modal.action.confirm.kind !== "typed") ? null : modal
+  if (modal) return currentAsk(modal)?.choices || modal.kind === "confirm" ? null : modal
   return state.filter.typing ? state.filter : null
 }
 
@@ -458,17 +460,6 @@ const modalKey = (state: TuiState, modal: Modal, key: Key): Effect => {
     const value = modal.buffer.trim()
     modal.error = ask.pattern.test(value) ? ask.refuse?.(value) : `That is not ${ask.hint}.`
     return modal.error ? NONE : answer(state, modal, value)
-  }
-  const confirm = modal.action.confirm
-  if (confirm.kind === "typed") {
-    if (key.name !== "return") {
-      edit(modal, key)
-      modal.error = undefined
-      return NONE
-    }
-    if (modal.buffer.trim() === confirm.phrase) return run(state, modal.action, modal.answers)
-    modal.error = `Type ${confirm.phrase} exactly, or esc to go back.`
-    return NONE
   }
   if (key.name === "left" || key.name === "right" || key.name === "tab") {
     modal.pick = 1 - modal.pick
