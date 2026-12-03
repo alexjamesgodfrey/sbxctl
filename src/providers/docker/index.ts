@@ -22,7 +22,7 @@ export interface DockerOptions {
   readonly platform?: string
 }
 
-const CAPABILITIES: ReadonlySet<Capability> = new Set(["snapshots", "snapshots.onExit", "registry"])
+const CAPABILITIES: ReadonlySet<Capability> = new Set(["snapshots", "registry"])
 
 export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => {
   const cli = options.command ?? "docker"

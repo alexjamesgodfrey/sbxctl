@@ -7,6 +7,9 @@
 #   sleep <seconds> <source>   unused for long enough: time to sleep
 #   lifetime <seconds> -       awake for <seconds>, close to the provider's limit: time to sleep
 #
+# With --sources (for `sbx activity`): first what /run/sbx/activity.sh reported, then the line
+# above as `verdict: <state> <seconds> <source> <idle seconds it sleeps after>`.
+#
 # Settings (from the plugin's options): SBX_SLEEP_IDLE_SECONDS, SBX_SLEEP_IGNORE (sources that
 # don't count; a trailing * matches any ending), SBX_SLEEP_LIFETIME_SECONDS (0: no limit).
 set -uo pipefail
@@ -16,8 +19,9 @@ now=$(date +%s)
 booted=$(cat /run/sbx/booted 2>/dev/null || echo "$now")
 
 # Something that was busy counts as used until the moment it stopped being busy.
+sources=$(/run/sbx/activity.sh)
 verdict=$(
-  { /run/sbx/activity.sh; cat /run/sbx/sleep/was-busy 2>/dev/null; } | awk \
+  { printf '%s\n' "$sources"; cat /run/sbx/sleep/was-busy 2>/dev/null; } | awk \
     -v now="$now" -v booted="$booted" -v idle="${SBX_SLEEP_IDLE_SECONDS:-1800}" \
     -v life="${SBX_SLEEP_LIFETIME_SECONDS:-0}" -v ignore="${SBX_SLEEP_IGNORE:-}" '
     function ignored(source,   i, p) {
@@ -39,4 +43,4 @@ verdict=$(
     }'
 )
 case $verdict in busy\ *) echo "${verdict##* } $now" > /run/sbx/sleep/was-busy ;; esac
-echo "$verdict"
+if [ "${1:-}" = --sources ]; then printf '%s\nverdict: %s %s\n' "$sources" "$verdict" "${SBX_SLEEP_IDLE_SECONDS:-1800}"; else echo "$verdict"; fi

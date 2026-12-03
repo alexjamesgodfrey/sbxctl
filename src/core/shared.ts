@@ -249,7 +249,7 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
   const exclusive: Sharing["exclusive"] = (name, what, body, options = {}) =>
     Effect.gen(function* () {
       const id = heldId(name)
-      // Already ours: a command that does several things to one sandbox (the sweep, then a sleep).
+      // Already ours: a command that does several things to one sandbox.
       if (held.has(id)) return yield* body
       const lock = yield* acquire(name, what, options.skipIfBusy ?? false)
       if (!lock) return undefined

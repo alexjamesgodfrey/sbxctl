@@ -1,7 +1,7 @@
 /**
- * Instances that stop by themselves, on a provider that snapshots an instance as it exits
- * (capability `snapshots.onExit`): a sandbox that put itself to sleep or ran into the lifetime
- * limit, and what the engine makes of it the next time it looks (`up`, `reap`, `sleep`, `rm`).
+ * Instances that stop by themselves, leaving the snapshot the provider takes as an instance exits:
+ * a sandbox that put itself to sleep or ran into the lifetime limit, and what the engine makes of
+ * it the next time it looks (`up`, `check`, `sleep`, `rm`).
  * Also `sbx activity`. On the in-memory provider (test/fake-provider.ts).
  */
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test"
@@ -10,10 +10,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Cause, Clock, Duration, Effect, Exit } from "effect"
 import type { Engine } from "../src/core/engine.ts"
-import type { Activity, CoreSettings, SandboxPlugin } from "../src/core/plugin.ts"
+import type { CoreSettings, SandboxPlugin } from "../src/core/plugin.ts"
 import { SbxError } from "../src/core/provider.ts"
 import type { Store } from "../src/core/state.ts"
-import { ALL_CAPABILITIES, fakeProvider, WITH_EXIT_SNAPSHOTS, type FakeProvider } from "./fake-provider.ts"
+import { fakeProvider, type FakeProvider } from "./fake-provider.ts"
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-self-sleep-test-")))
 process.env.SBX_CONFIG_DIR = join(TMP, "config")
@@ -66,38 +66,20 @@ const SETTINGS: CoreSettings = {
   git: { name: "Test Person", email: "test@example.com" }, welcome: { enabled: true, prompt: "hello world" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {},
 }
 
-/** An engine on a provider that snapshots instances as they exit (or, with `plain`, one that doesn't). */
-const setup = async (plugins: ReadonlyArray<SandboxPlugin> = [], options: { plain?: boolean; settings?: Partial<CoreSettings> } = {}) => {
-  const provider: FakeProvider = fakeProvider({ capabilities: options.plain ? ALL_CAPABILITIES : WITH_EXIT_SNAPSHOTS })
+const setup = async (plugins: ReadonlyArray<SandboxPlugin> = [], options: { settings?: Partial<CoreSettings> } = {}) => {
+  const provider: FakeProvider = fakeProvider()
   const store: Store = new state.Store(":memory:")
   const engine: Engine = await Effect.runPromise(
     makeEngine({ name: "test", base: "test", dir: EMPTY_DIR, provider: provider.definition, plugins, settings: { ...SETTINGS, ...options.settings }, shared: false, source: "" }, store).pipe(Effect.provide(provider.layer)),
   )
   return { engine, provider, store }
 }
-const envOf = (provider: FakeProvider, sandbox = 0) => provider.instances[sandbox]!.files.get("/run/sbx/env")!.content
-const rule = (answer: () => Activity): SandboxPlugin => ({ id: "rule", kind: "feature", activity: answer })
-
-// ---------------------------------------------------------------- what the sandbox is told
-
-describe("what the sandbox is told", () => {
-  test("whether exiting leaves a snapshot, which is what lets it sleep by itself", async () => {
-    const yes = await setup()
-    await run(yes.engine.up("api"))
-    expect(envOf(yes.provider)).toContain("SBX_EXIT_SNAPSHOT='1'\n")
-    expect(yes.provider.instances[0]!.files.has("/run/sbx/sleep.sh")).toBe(true)
-
-    const no = await setup([], { plain: true })
-    await run(no.engine.up("api"))
-    expect(envOf(no.provider)).toContain("SBX_EXIT_SNAPSHOT='0'\n")
-  })
-})
 
 // ---------------------------------------------------------------- taking over the snapshot it left
 
 describe("a sandbox that put itself to sleep", () => {
-  test("the idle sweep takes over the snapshot it left and records the sandbox as asleep", async () => {
-    const { engine, provider, store } = await setup([rule(() => "busy")])
+  test("looking takes over the snapshot it left and records the sandbox as asleep", async () => {
+    const { engine, provider, store } = await setup()
     await run(engine.up("api"))
     const instance = store.get("api")!.instanceId!
     provider.exit(instance)
@@ -105,7 +87,7 @@ describe("a sandbox that put itself to sleep", () => {
     expect(store.get("api")).toMatchObject({ status: "awake", instanceId: instance, snapshotId: null })
 
     const before = Date.now() / 1000
-    await run(engine.reap)
+    await run(engine.check)
     const sandbox = store.get("api")!
     expect(sandbox).toMatchObject({ status: "asleep", instanceId: null, snapshotId: "im-1", snapshotHistory: [] })
     expect(sandbox.sleptAt).toBeGreaterThanOrEqual(before)
@@ -113,9 +95,9 @@ describe("a sandbox that put itself to sleep", () => {
     // It was not stopped or snapshotted again from here.
     expect(provider.timeline.filter((line) => /^(snapshot|terminate|exec .*stop\.sh)/.test(line))).toEqual([])
 
-    // A second sweep finds nothing to do.
+    // Looking again finds nothing to do.
     said.length = 0
-    await run(engine.reap)
+    await run(engine.check)
     expect(said).toEqual([])
   })
 
@@ -126,7 +108,7 @@ describe("a sandbox that put itself to sleep", () => {
     await run(engine.up("api"))
     provider.exit(store.get("api")!.instanceId!) // im-3
 
-    // Straight to `up`, without a sweep in between.
+    // Straight to `up`, without looking in between.
     await run(engine.up("api"))
     expect(said).toContain("api went to sleep by itself (snapshot im-3)")
     expect(provider.requests.at(-1)!.image).toEqual({ snapshot: "im-3" })
@@ -148,7 +130,7 @@ describe("a sandbox that put itself to sleep", () => {
   })
 
   test("while the snapshot is still being written nothing changes, and waking waits for it", async () => {
-    const { engine, provider, store } = await setup([rule(() => "busy")])
+    const { engine, provider, store } = await setup()
     await run(engine.up("api"))
     await run(engine.sleep("api"))
     await run(engine.up("api"))
@@ -158,35 +140,24 @@ describe("a sandbox that put itself to sleep", () => {
 
     // Waking now would start from the older snapshot and lose the session: refuse instead.
     expect(await refused(engine.up("api"))).toBe("api's instance stopped and the snapshot it left isn't there yet (fake exit snapshot: not written yet); try again shortly")
-    await run(engine.reap)
-    expect(said).toContain("api: its instance stopped; the snapshot it left isn't there yet (fake exit snapshot: not written yet)")
+    await run(engine.check)
     expect(store.get("api")).toMatchObject({ status: "awake", instanceId: instance, snapshotId: "im-1" })
     expect(provider.running()).toEqual([])
 
     delete provider.failing.exitSnapshot
-    await run(engine.reap)
+    await run(engine.check)
     expect(store.get("api")).toMatchObject({ status: "asleep", instanceId: null, snapshotId: "im-3", snapshotHistory: ["im-1"] })
   })
 
   test("an instance that crashed left nothing: the previous snapshot is what there is, and the engine says so", async () => {
-    const { engine, provider, store } = await setup([rule(() => "busy")])
+    const { engine, provider, store } = await setup()
     await run(engine.up("api"))
     await run(engine.sleep("api"))
     await run(engine.up("api"))
     provider.kill(store.get("api")!.instanceId!)
-    await run(engine.reap)
+    await run(engine.check)
     expect(store.get("api")).toMatchObject({ status: "asleep", instanceId: null, snapshotId: "im-1" })
     expect(said).toContain("api: its instance stopped without leaving a snapshot (it left none); the last one is what it wakes from")
-  })
-
-  test("on a provider that doesn't snapshot on exit, a stopped instance is never asked for one", async () => {
-    const { engine, provider, store } = await setup([rule(() => "busy")], { plain: true })
-    await run(engine.up("api"))
-    provider.exit(store.get("api")!.instanceId!)
-    provider.failing.exitSnapshot = "must not be asked"
-    await run(engine.reap)
-    expect(store.get("api")).toMatchObject({ status: "crashed", instanceId: null, snapshotId: null })
-    expect(said).toContain("api: its instance stopped without leaving a snapshot; there is none to wake from")
   })
 
   test("it sleeps itself while the broker is putting it to sleep: either snapshot will do", async () => {
@@ -258,15 +229,6 @@ describe("the exit snapshot of an instance the broker stopped", () => {
     expect([...provider.snapshots]).toEqual([])
     expect(provider.running()).toEqual([])
   })
-
-  test("a provider without exit snapshots has none to forget", async () => {
-    const { engine, provider, store } = await setup([], { plain: true })
-    await run(engine.up("api"))
-    await run(engine.sleep("api"))
-    await run(engine.up("api"))
-    expect(store.get("api")!.plugins.core).toBeUndefined()
-    expect(provider.timeline.filter((line) => line.startsWith("discard"))).toEqual([])
-  })
 })
 
 // ---------------------------------------------------------------- the engine's own notes
@@ -284,42 +246,34 @@ describe("the engine's notes on a sandbox", () => {
 // ---------------------------------------------------------------- sbx activity
 
 describe("activity", () => {
-  const reporting = (report: string, code = 0) => (command: string) => (command === "/run/sbx/activity.sh" ? { code, stdout: report } : undefined)
+  const reporting = (report: string, code = 0) => (command: string) => (command.includes("/run/sbx/activity.sh") ? { code, stdout: report } : undefined)
   const epoch = (minutesAgo: number) => Math.floor(Date.now() / 1000 - minutesAgo * 60)
 
-  test("what is in use in a sandbox, most recent first, and what the idle rule makes of it", async () => {
-    const { engine, provider } = await setup([rule(() => ({ verdict: "busy", note: "in use (t3)" }))])
+  test("what is in use in a sandbox, most recent first, and what the sleep rule makes of it", async () => {
+    const { engine, provider } = await setup()
     await run(engine.up("api"))
-    provider.exec = reporting(`claude ${epoch(40)}\npane:dev ${epoch(3)}\nt3 busy\nnonsense\ntty:4 soon\n`)
+    provider.exec = reporting(`claude ${epoch(40)}\npane:dev ${epoch(3)}\nt3 busy\nnonsense\ntty:4 soon\nverdict: busy 0 t3 1800\n`)
     const report = await run(engine.activity("api"))
     expect(report.sandbox).toBe("api")
     expect(report.probed).toBe(true)
     expect(report.sources.map((s) => s.name)).toEqual(["t3", "pane:dev", "claude"])
     expect(report.sources[0]!.use).toBe("busy")
     expect(report.sources[1]!.use).toEqual(new Date(epoch(3) * 1000))
-    expect(report.verdict).toEqual({ keep: "in use (t3)" })
+    expect(report.verdict).toEqual({ state: "busy", seconds: 0, source: "t3", idleSeconds: 1800 })
   })
 
   test("the rule's reason to sleep is passed on", async () => {
-    const { engine } = await setup([rule(() => ({ verdict: "idle", note: "idle 31m" }))])
+    const { engine, provider } = await setup()
     await run(engine.up("api"))
-    expect((await run(engine.activity("api"))).verdict).toEqual({ sleep: "idle 31m" })
+    provider.exec = reporting(`claude ${epoch(31)}\nverdict: sleep 1860 claude 1800\n`)
+    expect((await run(engine.activity("api"))).verdict).toEqual({ state: "sleep", seconds: 1860, source: "claude", idleSeconds: 1800 })
   })
 
-  test("without a rule of its own a plugin's date is held against the profile's idle time", async () => {
-    const used = { minutesAgo: 10 }
-    const { engine, store } = await setup([rule(() => new Date(Date.now() - used.minutesAgo * 60_000))])
+  test("without the sleep plugin there is no rule", async () => {
+    const { engine, provider } = await setup()
     await run(engine.up("api"))
-    store.update("api", { wokeAt: Date.now() / 1000 - 3 * 3600 }) // waking it counts as using it
-    expect((await run(engine.activity("api"))).verdict).toEqual({ keep: "last used 10m ago; sleeps after 30m without use" })
-    used.minutesAgo = 45
-    expect((await run(engine.activity("api"))).verdict).toEqual({ sleep: "idle 45m" })
-  })
-
-  test("a profile without any idle rule says so", async () => {
-    const { engine } = await setup()
-    await run(engine.up("api"))
-    expect((await run(engine.activity("api"))).verdict).toEqual({ keep: "no plugin in this profile says when a sandbox is idle" })
+    provider.exec = reporting(`claude ${epoch(31)}\n`)
+    expect((await run(engine.activity("api"))).verdict).toBeNull()
   })
 
   test("a report that can't be read has no sources", async () => {

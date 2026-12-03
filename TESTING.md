@@ -10,7 +10,7 @@ The unit tests are separate: `bun test`, and for the edge sidecar's signer
 ## Without a cloud account
 
 A sandbox as a container on this machine: no Modal, no tailnet, no credentials. It exercises create,
-run, setup scripts, sleep, wake, the reaper and remove, and it is the quick way to try a plugin of your
+run, setup scripts, sleep, wake and remove, and it is the quick way to try a plugin of your
 own. Allow about 10 minutes, most of it the first image build. Docker must be running.
 
 ### A scratch config
@@ -100,10 +100,9 @@ The sandbox sleeps after two minutes without use, with nothing running on this s
 | --- | --- |
 | `sbx activity t1` | `stays awake: last used …s ago (woke); sleeps after 2m without use`. Nothing in it reports use here: no agents, no T3, no terminals |
 | wait about 2½ minutes, then `docker ps -a --filter label=sbxctl=1` | the container has `Exited (0)`: it stopped itself |
-| `sbx ls` | still `awake`: the broker hasn't looked yet |
-| `sbx reap` (or `sbx up t1`) | `t1 went to sleep by itself (snapshot sha256:…)`; the stopped container is gone |
+| `sbx ls` (or `sbx up t1`) | `t1 went to sleep by itself (snapshot sha256:…)`, then `asleep`; the stopped container is gone |
 | `sbx up t1`, then `sbx run t1 -- cat /var/log/sbx-sleep.log` | what it decided: `idle 2m (last use: woke)`, `going to sleep`, `stopped; exiting` |
-| `sbx run t1 -- /run/sbx/sleep.sh`, then `sbx reap` | sleeps at once, on request from inside |
+| `sbx run t1 -- /run/sbx/sleep.sh`, then `sbx ls` | sleeps at once, on request from inside |
 
 ### A repo's config, shared between two people
 Two people are two config and state directories here, and the Docker daemon is the account they share.
@@ -205,13 +204,9 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
    with `stays awake: last used … ago (…); sleeps after 3m without use`. Send a message in T3: while the
    thread runs it says `stays awake: in use (t3)`.
 3. Leave it alone. Three minutes after the last use the sandbox goes to sleep by itself; you can close the
-   laptop for this. `sbx reap` (the reaper, if you run it) then says `t1 went to sleep by itself
-   (snapshot …)`, and `sbx ls` shows `asleep`.
+   laptop for this. `sbx ls` then says `t1 went to sleep by itself (snapshot …)` and shows `asleep`.
 4. `sbx up t1`, then `sbx run t1 -- tail -5 /var/log/sbx-sleep.log` shows why and when it went.
 5. Set `idle_minutes` back.
-
-With `[sleep] self = false`, or on a provider without exit snapshots, step 3 needs the reaper:
-`tail ~/.local/state/sbx/reap.log` shows `sleeping t1 (idle 3m)`.
 
 ## 6. Setup scripts, repo panes, Docker, agents (optional)
 - **Setup:** create `~/.config/sbx/profiles/P/setup.sh` (see `examples/setup.sh`) and/or
@@ -286,7 +281,6 @@ With a repo config like [examples/repo/team.toml](examples/repo/team.toml) and i
 | Docker | `sbx run NAME -- tail /var/log/dockerd.log` |
 | What sleep stopped, and when | `sbx run NAME -- tail /var/log/sbx-stop.log` |
 | Rex server log in a sandbox | `sbx run NAME -- tail -50 /var/log/rex.log` |
-| Reaper | `~/.local/state/sbx/reap.log` (broker host) |
 | Model requests | your model proxy's log (model host) |
 | AWS edge | Modal dashboard → app `sbx` → the Sandbox `sbx-NAME` → container `edge` |
 | Sandboxes | `sbx ls`, `sbx tui`; Modal dashboard → P's Modal workspace / environment / app `sbx` |

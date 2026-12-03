@@ -38,9 +38,8 @@ describe.skipIf(!hasJq)("the activity probe", () => {
     return { out: done.stdout.trim(), asked: existsSync(join(dir, "asked")) ? readFileSync(join(dir, "asked"), "utf8").trim().split("\n") : [] }
   }
 
-  test("it is the plugin's only say on activity: the rule is the sleep plugin's", () => {
+  test("it reports under the plugin's name", () => {
     expect(probe.name).toBe("t3")
-    expect(t3().activity).toBeUndefined()
   })
 
   test("a running thread means busy", () => {

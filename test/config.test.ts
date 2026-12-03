@@ -373,10 +373,10 @@ describe("config.toml", () => {
     const tuned = root(
       BASE +
         "[profiles.a.sandbox]\nidle_minutes = 20\n" +
-        '[profiles.a.sleep]\nidle_minutes = 5\nignore = ["pane:dev", "tty:*"]\nload = 2.0\nself = false\ncheck_seconds = 30\nkeep_awake = [{ name = "training", command = "pgrep -f train.py" }]\n',
+        '[profiles.a.sleep]\nidle_minutes = 5\nignore = ["pane:dev", "tty:*"]\nload = 2.0\ncheck_seconds = 30\nkeep_awake = [{ name = "training", command = "pgrep -f train.py" }]\n',
     ).profile("a")
     expect(tuned.settings.idleMinutes).toBe(5)
-    expect(await env(tuned)).toMatchObject({ SBX_SLEEP_IDLE_SECONDS: "300", SBX_SLEEP_IGNORE: "pane:dev tty:*", SBX_SLEEP_CHECK_SECONDS: "30", SBX_SLEEP_SELF: "0" })
+    expect(await env(tuned)).toMatchObject({ SBX_SLEEP_IDLE_SECONDS: "300", SBX_SLEEP_IGNORE: "pane:dev tty:*", SBX_SLEEP_CHECK_SECONDS: "30" })
     const files = (await Effect.runPromise((await engineWith(tuned, ["sleep"])).plan("x"))).guest.files
     expect(files).toContain("/run/sbx/activity.d/training.sh")
     expect(files).toContain("/run/sbx/activity.d/load.sh")
@@ -518,7 +518,7 @@ describe("config as code", () => {
   // BUG (src/plugins/tailscale/index.ts:23-31 with src/core/config.ts:94): a plugin listed in
   // `defaults.plugins` is one object shared by every profile, and the tailscale plugin keeps the
   // tag and hostname prefix it derives from the profile's name in variables of that object, set
-  // by `register`. Making a second profile's engine in the same process (as `sbx reap` does for
+  // by `register`. Making a second profile's engine in the same process (as `sbx ls` does for
   // every profile with something awake) overwrites them: profile work then answers
   // "personal-api" and "tag:personal-sandbox". config.toml is not affected (it builds new
   // plugins for each profile). Suggested fix: keep nothing per profile in the plugin; derive

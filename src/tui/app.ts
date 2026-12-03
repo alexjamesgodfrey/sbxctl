@@ -27,6 +27,9 @@ export interface TuiDeps {
   /** Every sandbox in the local state. Cheap: it is read again every few seconds. */
   loadSandboxes(): Promise<Sandbox[]>
   loadProfiles(): Promise<Profiles>
+  /** Ask the providers which awake sandboxes went to sleep by themselves, and record that. Slow:
+   * only on a refresh, after which the sandboxes are read again. */
+  check?(): Promise<void>
   /** Run the CLI with these arguments, calling `onLine` for each line it prints; resolves to its exit code. */
   run(command: string[], onLine: (line: string) => void): Promise<number>
   /** What runs in an awake sandbox. One command run inside it, so only ever on request. */
@@ -134,6 +137,7 @@ export const createTui = (renderer: CliRenderer, deps: TuiDeps, options: { onQui
     }
     if (sandboxes.status === "fulfilled") loaded(state, sandboxes.value, profiles.status === "fulfilled" ? profiles.value : undefined)
     draw()
+    if (deps.check) track(deps.check().then(reread, () => {}))
   }
 
   const reread = async () => {

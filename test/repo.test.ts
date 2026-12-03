@@ -395,7 +395,7 @@ export default defineConfig({ profiles: { app: { extends: "mine", shared: true, 
     expect(await refusal(async () => (await loadRoot(root)).profile("app"))).toContain("a config.toml can only build on a config.toml")
   })
 
-  test("the profiles of repos you trust work from anywhere: the idle sweep runs outside them", async () => {
+  test("the profiles of repos you trust work from anywhere: `sbx ls` runs outside them", async () => {
     userToml()
     const root = checkout({ "config.toml": REPO_TOML })
     repo.trust(source(root), ["app"])

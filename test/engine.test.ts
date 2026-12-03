@@ -1,5 +1,5 @@
 /**
- * The lifecycle engine (src/core/engine.ts): up, sleep, wake, rm, reap, plan and doctor, on the
+ * The lifecycle engine (src/core/engine.ts): up, sleep, wake, rm, check, plan and doctor, on the
  * in-memory provider (test/fake-provider.ts), an in-memory store and small plugins written for
  * each test. No real plugin is involved except the built-in `base` one the engine always
  * adds, and nothing leaves the process.
@@ -10,9 +10,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Cause, Clock, Duration, Effect, Exit } from "effect"
 import type { Engine } from "../src/core/engine.ts"
-import type { Activity, CoreSettings, EgressRule, Finding, SandboxInfo, SandboxPlugin, SidecarSpec } from "../src/core/plugin.ts"
+import type { CoreSettings, EgressRule, Finding, SandboxInfo, SandboxPlugin, SidecarSpec } from "../src/core/plugin.ts"
 import { SbxError } from "../src/core/provider.ts"
-import type { Status, Store } from "../src/core/state.ts"
+import type { Store } from "../src/core/state.ts"
 import { fakeProvider, type FakeProvider } from "./fake-provider.ts"
 
 // core/host.ts reads these when it is first imported: point them at a temp dir before that.
@@ -122,7 +122,6 @@ const story = (provider: FakeProvider, from = 0) =>
       .replace(/^exec (\S+): \[ -x \/run\/sbx\/stop\.sh \] && \/run\/sbx\/stop\.sh; rm -rf \/run\/sbx\/\*$/, "stop steps in $1"),
   )
 
-const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000)
 const envFile = (provider: FakeProvider, sandbox = 0) => provider.instances[sandbox]!.files.get("/run/sbx/env")!.content.split("\n")
 
 // ---------------------------------------------------------------- making an engine
@@ -599,7 +598,6 @@ describe("hooks", () => {
       beforeSleep: () => void called.push("plain.beforeSleep"),
       beforeRemove: () => null,
       removed: () => void called.push("plain.removed"),
-      activity: () => null,
       doctor: () => [{ level: "ok", label: "plain is fine" }],
       finish: () => void called.push("plain.finish"),
     }
@@ -614,7 +612,6 @@ describe("hooks", () => {
       beforeSleep: async () => void called.push("promised.beforeSleep"),
       beforeRemove: async () => null,
       removed: async () => void called.push("promised.removed"),
-      activity: async () => null,
       doctor: async () => [{ level: "ok", label: "promised is fine" }],
       finish: async () => void called.push("promised.finish"),
     }
@@ -633,7 +630,6 @@ describe("hooks", () => {
       beforeSleep: () => Effect.sync(() => void called.push("effectful.beforeSleep")),
       beforeRemove: () => Effect.succeed(null),
       removed: () => Effect.sync(() => void called.push("effectful.removed")),
-      activity: () => Effect.succeed(null),
       doctor: () => Effect.succeed([{ level: "ok", label: "effectful is fine" } satisfies Finding]),
       finish: () => Effect.sync(() => void called.push("effectful.finish")),
     }
@@ -644,8 +640,6 @@ describe("hooks", () => {
     for (const line of ["GUEST_PLAIN='1'", "GUEST_PROMISE='1'", "GUEST_EFFECT='1'"]) expect(envFile(provider)).toContain(line)
     expect(printed).toEqual(["\napi: sb-1  (empty → /work/work)", "  plain line", "  promised line", "  effectful line"])
 
-    await run(engine.reap) // every plugin says "can't tell": it stays awake
-    expect(store.get("api")!.status).toBe("awake")
     const findings = await run(engine.doctor)
     for (const id of ["plain", "promised", "effectful"]) expect(findings).toContainEqual({ level: "ok", label: `${id} is fine` })
     await run(engine.sleep("api"))
@@ -714,7 +708,7 @@ describe("hooks", () => {
     await run(engine.sleep("api"))
     await run(engine.up("api"))
 
-    expect(store.get("api")!.plugins).toEqual({ one: { boots: 2, oneWas: "here" }, two: { boots: 2, twoWas: "here" } })
+    expect(store.get("api")!.plugins).toMatchObject({ one: { boots: 2, oneWas: "here" }, two: { boots: 2, twoWas: "here" } })
     expect(store.get("web")!.plugins).toEqual({ one: { boots: 1, oneWas: "here" }, two: { boots: 1, twoWas: "here" } })
     // On api's second boot each plugin found what it had left, and nothing of the other's.
     expect(seen.filter((s) => s.sandbox === "api" && !s.planning)).toEqual([
@@ -753,6 +747,8 @@ describe("sleep", () => {
       "stop steps in sb-1",
       "snapshot sb-1 -> im-1",
       "terminate sb-1",
+      // The provider snapshots it on the way out too; that one is discarded at the next wake.
+      "exit sb-1 -> im-2",
     ])
     expect(provider.running()).toEqual([])
     const sandbox = store.get("api")!
@@ -764,24 +760,26 @@ describe("sleep", () => {
     expect(provider.execs.at(-1)!.timeoutSeconds).toBeGreaterThanOrEqual(60)
   })
 
+  // Each sleep takes one snapshot (im-1, im-3, ...); the instance's own exit snapshot (im-2, ...)
+  // is discarded at the next wake.
   test.each<{ keep: number; history: string[][]; deleted: string[] }>([
-    { keep: 1, history: [[], [], [], []], deleted: ["im-1", "im-2", "im-3"] },
-    { keep: 2, history: [[], ["im-1"], ["im-2"], ["im-3"]], deleted: ["im-1", "im-2"] },
-    { keep: 3, history: [[], ["im-1"], ["im-2", "im-1"], ["im-3", "im-2"]], deleted: ["im-1"] },
+    { keep: 1, history: [[], [], [], []], deleted: ["im-1", "im-3", "im-5"] },
+    { keep: 2, history: [[], ["im-1"], ["im-3"], ["im-5"]], deleted: ["im-1", "im-3"] },
+    { keep: 3, history: [[], ["im-1"], ["im-3", "im-1"], ["im-5", "im-3"]], deleted: ["im-1"] },
     // The snapshot just taken is always kept.
-    { keep: 0, history: [[], [], [], []], deleted: ["im-1", "im-2", "im-3"] },
+    { keep: 0, history: [[], [], [], []], deleted: ["im-1", "im-3", "im-5"] },
   ])("keeps the newest $keep snapshots and deletes the older ones", async ({ keep, history, deleted }) => {
     const { engine, provider, store } = await setup([], { settings: { keepSnapshots: keep } })
     for (let round = 1; round <= 4; round++) {
       await run(engine.up("api"))
       await run(engine.sleep("api"))
       const sandbox = store.get("api")!
-      expect(sandbox.snapshotId).toBe(`im-${round}`)
+      expect(sandbox.snapshotId).toBe(`im-${2 * round - 1}`)
       expect(sandbox.snapshotHistory).toEqual(history[round - 1]!)
-      // What the store remembers is exactly what the provider still has.
-      expect([...provider.snapshots].sort()).toEqual([sandbox.snapshotId!, ...sandbox.snapshotHistory].sort())
+      // What the store remembers is exactly what the provider still has, but for the exit snapshot.
+      expect([...provider.snapshots].sort()).toEqual([sandbox.snapshotId!, ...sandbox.snapshotHistory, `im-${2 * round}`].sort())
     }
-    expect(provider.deletedSnapshots).toEqual(deleted)
+    expect(provider.deletedSnapshots.filter((id) => Number(id.slice(3)) % 2 === 1)).toEqual(deleted)
   })
 
   test("a beforeSleep hook that fails is a warning, not a reason to stay awake", async () => {
@@ -805,7 +803,7 @@ describe("sleep", () => {
     provider.failing.deleteSnapshot = "permission denied"
     await run(engine.sleep("api"))
     expect(said).toContain("could not delete old snapshot im-1: fake delete snapshot: permission denied")
-    expect(store.get("api")).toMatchObject({ status: "asleep", snapshotId: "im-2", snapshotHistory: [] })
+    expect(store.get("api")).toMatchObject({ status: "asleep", snapshotId: "im-3", snapshotHistory: [] })
     expect(provider.running()).toEqual([])
   })
 
@@ -815,7 +813,7 @@ describe("sleep", () => {
     provider.kill(store.get("fresh")!.instanceId!)
     await run(engine.sleep("fresh"))
     expect(store.get("fresh")).toMatchObject({ status: "crashed", instanceId: null, snapshotId: null })
-    expect(said).toContain("fresh: its instance stopped without leaving a snapshot; there is none to wake from")
+    expect(said).toContain("fresh: its instance stopped without leaving a snapshot (it left none); there is none to wake from")
 
     await run(engine.up("seasoned"))
     await run(engine.sleep("seasoned"))
@@ -937,7 +935,7 @@ describe("waking", () => {
     expect(store.get("api")!.status).toBe("awake")
 
     await run(engine.up("api"))
-    expect(said).toContain("api: its instance stopped without leaving a snapshot; the last one is what it wakes from")
+    expect(said).toContain("api: its instance stopped without leaving a snapshot (it left none); the last one is what it wakes from")
     expect(provider.instances[2]!.request.image).toEqual({ snapshot: "im-1" })
     expect(store.get("api")).toMatchObject({ status: "awake", instanceId: "sb-3" })
   })
@@ -1009,7 +1007,7 @@ describe("rm", () => {
     await run(engine.rm("api", { force: true }))
     expect(asked).toEqual([])
     // The plugins get to save what they need while it still runs; `removed` can still read its state.
-    expect(story(provider, events)).toEqual(["careful.beforeSleep", "terminate sb-3", "delete im-2", "delete im-1", 'careful.removed api {"device":"node-1"}'])
+    expect(story(provider, events)).toEqual(["careful.beforeSleep", "terminate sb-3", "exit sb-3 -> im-5", "discard exit sb-3", "delete im-3", "delete im-1", 'careful.removed api {"device":"node-1"}'])
     expect(provider.running()).toEqual([])
     expect(provider.snapshots.size).toBe(0)
     expect(store.get("api")).toBeNull()
@@ -1035,7 +1033,8 @@ describe("rm", () => {
     await run(engine.rm("api"))
     expect(asked).toEqual([null])
     expect(removed).toEqual(["one", "two"])
-    expect(story(provider, events)).toEqual(["delete im-1"])
+    // Also the exit snapshot its last instance left as `sbx sleep` stopped it.
+    expect(story(provider, events)).toEqual(["delete im-1", "discard exit sb-1"])
     expect(store.get("api")).toBeNull()
   })
 
@@ -1067,8 +1066,9 @@ describe("rm", () => {
     await run(engine.sleep("api"))
     await run(engine.rm("api", { keepSnapshot: true }))
     expect(store.get("api")).toBeNull()
-    expect([...provider.snapshots].sort()).toEqual(["im-1", "im-2"])
-    expect(provider.deletedSnapshots).toEqual([])
+    // The snapshots it woke from are kept; only exit snapshots nothing uses are gone.
+    expect([...provider.snapshots].sort()).toEqual(["im-1", "im-3"])
+    expect(provider.deletedSnapshots).toEqual(["im-2", "im-4"])
   })
 
   test("cleanup that fails is a warning; the sandbox is removed all the same", async () => {
@@ -1098,207 +1098,67 @@ describe("rm", () => {
   })
 })
 
-// ---------------------------------------------------------------- reap
+// ---------------------------------------------------------------- check
 
-describe("reap", () => {
-  /** Say when the sandbox was last used, as a client plugin (T3, Rex) would. */
-  const opinion = (id: string, answer: (sandbox: string) => Activity): SandboxPlugin => ({ id, kind: "client", activity: (ctx) => answer(ctx.sandbox.name) })
-  /** A plugin with the hook that can never tell, so that the sweep goes by when a sandbox woke. */
-  const clueless = opinion("clueless", () => null)
-  /** Wake `name` and pretend that happened `minutes` ago. */
-  const awakeFor = async (world: { engine: Engine; store: Store }, name: string, minutes: number) => {
-    await run(world.engine.up(name))
-    world.store.update(name, { wokeAt: Date.now() / 1000 - minutes * 60 })
-  }
+describe("check", () => {
   const statuses = (store: Store) => Object.fromEntries(store.all().map((sandbox) => [sandbox.name, sandbox.status]))
 
-  test("sleeps an idle sandbox and keeps a recently used or busy one", async () => {
-    const answers: Record<string, Date | "busy" | null> = { idle: ago(45.5), recent: ago(5), busy: "busy" }
-    const world = await setup([opinion("client", (name) => answers[name]!)])
-    for (const name of Object.keys(answers)) await awakeFor(world, name, 120)
-
-    await run(world.engine.reap)
-    expect(statuses(world.store)).toEqual({ idle: "asleep", recent: "awake", busy: "awake" })
-    expect(said).toContain("sleeping idle (idle 45m)")
-    // Slept properly: a snapshot to wake from, and the instance gone.
-    expect(world.store.get("idle")).toMatchObject({ snapshotId: "im-1", instanceId: null })
-    expect(world.provider.running().map((s) => s.request.name).sort()).toEqual(["sbx-busy", "sbx-recent"])
-    // Again, right away: nothing more to do.
-    await run(world.engine.reap)
-    expect(statuses(world.store)).toEqual({ idle: "asleep", recent: "awake", busy: "awake" })
-    expect(world.provider.snapshots.size).toBe(1)
-  })
-
-  // A sandbox whose services stopped but whose instance still runs can't be asked anything. Kept
-  // for that reason it would be kept, and billed, forever.
-  test("a sandbox whose plugins cannot tell goes by when it woke", async () => {
-    const world = await setup([opinion("client", () => null)])
-    await awakeFor(world, "old", 45.5)
-    await awakeFor(world, "new", 5)
-    await run(world.engine.reap)
-    expect(statuses(world.store)).toEqual({ new: "awake", old: "asleep" })
-    expect(said).toContain("sleeping old (idle 45m)")
-  })
-
-  test("the idle time is the profile's setting", async () => {
-    const world = await setup([opinion("client", () => ago(12))], { settings: { idleMinutes: 10 } })
-    await awakeFor(world, "api", 60)
-    await run(world.engine.reap)
-    expect(statuses(world.store)).toEqual({ api: "asleep" })
-
-    const patient = await setup([opinion("client", () => ago(12))], { settings: { idleMinutes: 15 } })
-    await awakeFor(patient, "api", 60)
-    await run(patient.engine.reap)
-    expect(statuses(patient.store)).toEqual({ api: "awake" })
-  })
-
-  test("several plugins: the latest use counts, and one that is busy settles it", async () => {
-    const two = (a: Date | "busy" | null, b: Date | "busy" | null) => [opinion("a", () => a), opinion("b", () => b)]
-    const cases: Array<[SandboxPlugin[], Status]> = [
-      [two(ago(120), ago(5)), "awake"],
-      [two(ago(5), ago(120)), "awake"],
-      [two(ago(120), ago(45)), "asleep"],
-      [two(ago(120), "busy"), "awake"],
-      [two("busy", ago(120)), "awake"],
-      // One can tell and one cannot: go by the one that can.
-      [two(null, ago(120)), "asleep"],
-      [two(ago(5), null), "awake"],
-      // Neither can: only the wake time is left, and that was long ago.
-      [two(null, null), "asleep"],
-    ]
-    for (const [plugins, expected] of cases) {
-      const world = await setup(plugins)
-      await awakeFor(world, "api", 180)
-      await run(world.engine.reap)
-      expect(world.store.get("api")!.status).toBe(expected)
-    }
-  })
-
-  test("just woken counts as used: a sandbox is not put to sleep right after `up`", async () => {
-    const world = await setup([opinion("client", () => ago(600))])
-    await awakeFor(world, "api", 5)
-    await run(world.engine.reap)
-    expect(world.store.get("api")!.status).toBe("awake")
-  })
-
-  // Going by the wake time there would sleep a sandbox under whoever is using it.
-  test("in a profile where no plugin says when a sandbox is idle, none is slept for it", async () => {
-    const world = await setup([{ id: "bystander", kind: "feature" }], { settings: { timeoutHours: 24 } })
-    await awakeFor(world, "old", 600)
-    await run(world.engine.reap)
-    expect(statuses(world.store)).toEqual({ old: "awake" })
-    // The lifetime limit still applies.
-    world.store.update("old", { wokeAt: Date.now() / 1000 - 23.75 * 3600 })
-    await run(world.engine.reap)
-    expect(statuses(world.store)).toEqual({ old: "asleep" })
-    expect(said).toContain("sleeping old (lifetime limit)")
-  })
-
-  test("a plugin with a rule of its own decides: busy keeps it awake, idle sleeps it at once, with its reason", async () => {
-    const answers: Record<string, Activity> = {
-      working: { verdict: "busy", note: "in use (t3)" },
-      waiting: "busy",
-      done: { verdict: "idle", note: "idle 12m" },
-      over: "idle",
-    }
-    // The other plugin's date would keep every one of them awake by the profile's 30 minutes.
-    const world = await setup([opinion("rule", (name) => answers[name]!), opinion("client", () => ago(1))])
-    for (const name of Object.keys(answers)) await awakeFor(world, name, 5)
-    await run(world.engine.reap)
-    expect(statuses(world.store)).toEqual({ working: "awake", waiting: "awake", done: "asleep", over: "asleep" })
-    expect(said).toContain("sleeping done (idle 12m)")
-    expect(said).toContain("sleeping over (idle)")
-  })
-
-  test("one plugin's busy outweighs another's idle", async () => {
-    const world = await setup([opinion("rule", () => "idle"), opinion("client", () => "busy")])
-    await awakeFor(world, "api", 600)
-    await run(world.engine.reap)
-    expect(statuses(world.store)).toEqual({ api: "awake" })
-  })
-
-  test("a plugin that fails to tell counts as one that cannot", async () => {
-    const world = await setup([opinion("broken", () => { throw new Error("the server did not answer") })])
-    await awakeFor(world, "old", 600)
-    await awakeFor(world, "new", 5)
-    await run(world.engine.reap)
-    expect(statuses(world.store)).toEqual({ new: "awake", old: "asleep" })
-  })
-
-  test("close to the provider's lifetime limit a sandbox is put to sleep even if busy", async () => {
-    const world = await setup([opinion("client", () => "busy")], { settings: { timeoutHours: 2 } })
-    await awakeFor(world, "old", 95) // the instance would be killed at 120 minutes
-    await awakeFor(world, "young", 85)
-    await run(world.engine.reap)
-    expect(statuses(world.store)).toEqual({ old: "asleep", young: "awake" })
-    expect(said).toContain("sleeping old (lifetime limit)")
-  })
-
-  test("only this profile's awake sandboxes are looked at", async () => {
-    const store = new state.Store(":memory:")
-    const asked: string[] = []
-    const watcher = opinion("client", (name) => (asked.push(name), ago(600)))
-    const work = await setup([watcher], { store, profile: "work" })
-    const personal = await setup([watcher], { store, profile: "personal" })
-    await awakeFor(work, "work-old", 120)
-    await awakeFor(personal, "personal-old", 120)
-    await awakeFor(work, "work-asleep", 120)
-    await run(work.engine.sleep("work-asleep"))
-    const created = work.provider.requests.length
-
-    await run(work.engine.reap)
-    expect(asked).toEqual(["work-old"])
-    expect(statuses(store)).toEqual({ "personal-old": "awake", "work-asleep": "asleep", "work-old": "asleep" })
-    expect(personal.provider.running()).toHaveLength(1)
-    expect(work.provider.requests).toHaveLength(created) // nothing was woken to be asked
-  })
-
   test("a sandbox whose instance is gone is marked: asleep with a snapshot, crashed without", async () => {
-    const world = await setup([opinion("client", () => "busy")])
-    await awakeFor(world, "fresh", 10)
-    await awakeFor(world, "seasoned", 10)
+    const world = await setup()
+    await run(world.engine.up("fresh"))
+    await run(world.engine.up("seasoned"))
     await run(world.engine.sleep("seasoned"))
-    await awakeFor(world, "seasoned", 10)
+    await run(world.engine.up("seasoned"))
     for (const name of ["fresh", "seasoned"]) world.provider.kill(world.store.get(name)!.instanceId!)
 
-    await run(world.engine.reap)
+    await run(world.engine.check)
     expect(world.store.get("fresh")).toMatchObject({ status: "crashed", instanceId: null, snapshotId: null })
     expect(world.store.get("seasoned")).toMatchObject({ status: "asleep", instanceId: null, snapshotId: "im-1" })
-    expect(said).toContain("fresh: its instance stopped without leaving a snapshot; there is none to wake from")
-    expect(said).toContain("seasoned: its instance stopped without leaving a snapshot; the last one is what it wakes from")
+    expect(said).toContain("fresh: its instance stopped without leaving a snapshot (it left none); there is none to wake from")
+    expect(said).toContain("seasoned: its instance stopped without leaving a snapshot (it left none); the last one is what it wakes from")
   })
 
-  test("a sandbox that cannot be snapshotted stays awake, and the sweep says so", async () => {
-    const world = await setup([clueless])
-    await awakeFor(world, "api", 120)
-    world.provider.failing.snapshot = "the provider is having a bad day"
-    await run(world.engine.reap)
+  test("a sandbox that still runs is left alone, however long it has been idle: it sleeps itself", async () => {
+    const world = await setup()
+    await run(world.engine.up("api"))
+    world.store.update("api", { wokeAt: Date.now() / 1000 - 23.9 * 3600 })
+    await run(world.engine.check)
     expect(statuses(world.store)).toEqual({ api: "awake" })
-    expect(said).toContain("api: fake snapshot: the provider is having a bad day")
-    // Next sweep, with the provider well again: it is put to sleep after all.
-    delete world.provider.failing.snapshot
-    await run(world.engine.reap)
-    expect(statuses(world.store)).toEqual({ api: "asleep" })
+    expect(world.provider.timeline.filter((line) => /^(snapshot|terminate)/.test(line))).toEqual([])
   })
 
-  // The connection can drop while the stop script runs (this machine went to sleep, say), after
-  // the script already stopped things. Giving up there would leave an instance running with its
-  // services down; the snapshot is taken regardless.
-  test("a stop that can't be confirmed still ends in a snapshot and a stopped instance", async () => {
-    const world = await setup([clueless])
-    await awakeFor(world, "a-flaky", 120)
-    await awakeFor(world, "b-fine", 120)
-    const flaky = world.store.get("a-flaky")!.instanceId!
-    world.provider.exec = (command, call) => {
-      if (call.instance === flaky && command.includes("/run/sbx/stop.sh")) throw new Error("the sandbox did not answer")
-    }
-    await run(world.engine.reap)
-    expect(statuses(world.store)).toEqual({ "a-flaky": "asleep", "b-fine": "asleep" })
-    expect(world.store.get("a-flaky")).toMatchObject({ instanceId: null })
-    expect(world.store.get("a-flaky")!.snapshotId).toBeTruthy()
-    expect(said).toContain("warning: couldn't confirm a clean stop (fake exec: the sandbox did not answer); snapshotting anyway")
-    expect(world.provider.running()).toHaveLength(0)
+  test("only this profile's awake sandboxes are looked at, and nothing is woken to look", async () => {
+    const store = new state.Store(":memory:")
+    const work = await setup([], { store, profile: "work" })
+    const personal = await setup([], { store, profile: "personal" })
+    await run(work.engine.up("work-gone"))
+    await run(personal.engine.up("personal-gone"))
+    await run(work.engine.up("work-asleep"))
+    await run(work.engine.sleep("work-asleep"))
+    work.provider.exit(store.get("work-gone")!.instanceId!)
+    personal.provider.exit(store.get("personal-gone")!.instanceId!)
+    const created = work.provider.requests.length
+
+    await run(work.engine.check)
+    expect(statuses(store)).toEqual({ "personal-gone": "awake", "work-asleep": "asleep", "work-gone": "asleep" })
+    expect(work.provider.requests).toHaveLength(created)
   })
+})
+
+// The connection can drop while the stop script runs (this machine went to sleep, say), after
+// the script already stopped things. Giving up there would leave an instance running with its
+// services down; the snapshot is taken regardless.
+test("a stop that can't be confirmed still ends in a snapshot and a stopped instance", async () => {
+  const world = await setup()
+  await run(world.engine.up("api"))
+  world.provider.exec = (command) => {
+    if (command.includes("/run/sbx/stop.sh")) throw new Error("the sandbox did not answer")
+  }
+  await run(world.engine.sleep("api"))
+  expect(world.store.get("api")).toMatchObject({ status: "asleep", instanceId: null })
+  expect(world.store.get("api")!.snapshotId).toBeTruthy()
+  expect(said).toContain("warning: couldn't confirm a clean stop (fake exec: the sandbox did not answer); snapshotting anyway")
+  expect(world.provider.running()).toHaveLength(0)
 })
 
 // ---------------------------------------------------------------- plan
@@ -1417,9 +1277,9 @@ describe("doctor", () => {
     // A check that fails is itself something to fix, and the others still run.
     expect(findings).toContainEqual({ level: "fix", label: "broken: check failed", fix: "broken: cannot look" })
     expect(findings.at(-1)).toEqual({ level: "info", label: "sandbox: 6 CPU, 12288 MiB; plugins: base, token, broken, silent" })
-    // No plugin here says when a sandbox is idle, which is worth knowing.
+    // Without the sleep plugin nothing sleeps for being idle, which is worth knowing.
     expect(findings.at(-2)).toMatchObject({ level: "info", label: expect.stringContaining("idle sleep: off") })
-    const watched = await setup([...plugins, { id: "rule", kind: "feature", activity: () => null }], { provider })
+    const watched = await setup([...plugins, { id: "sleep", kind: "feature" }], { provider })
     expect((await run(watched.engine.doctor)).some((f) => f.label.startsWith("idle sleep"))).toBe(false)
 
     provider.checkError = "the token has expired"

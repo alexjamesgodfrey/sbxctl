@@ -46,7 +46,6 @@ sandboxes
   url NAME                                                 where it and its published ports are reached
   preview [BRANCH] [--name N] [--pair] [--comment]         a sandbox for one branch, at that branch's head
   preview ls | preview rm NAME... | preview rm --closed    list previews; remove some, or those of closed PRs
-  reap                                                     sleep idle sandboxes (all profiles unless -p)
   tui                                                      sandboxes, profiles and their actions, in the terminal
 
 profiles
@@ -215,18 +214,23 @@ const main = async (argv: string[]): Promise<number> => {
   }
   const store = new Store()
 
-  /** For the shared profiles this machine knows: read what teammates did since. */
-  const syncShared = async () => {
-    const shared = root.names.filter((profileName) => {
+  const sharedProfiles = () =>
+    root.names.filter((profileName) => {
       try {
         return root.profile(profileName).shared
       } catch {
         return false
       }
     })
-    await Promise.all(shared.map((profileName) => execute(withEngine(root, store, profileName, (engine) => engine.sync)).catch((e) => say(`warning: ${profileName}: ${text(e)}`))))
-    return shared
-  }
+  const forEachProfile = (names: Iterable<string>, use: (engine: Engine) => Effect.Effect<unknown, SbxError>) =>
+    Promise.all([...names].map((profileName) => execute(withEngine(root, store, profileName, use)).catch((e) => say(`warning: ${profileName}: ${text(e)}`))))
+
+  /** For the shared profiles this machine knows: read what teammates did since. */
+  const syncShared = () => forEachProfile(sharedProfiles(), (engine) => engine.sync)
+
+  /** Also record the sandboxes that went to sleep by themselves, in every profile with one awake. */
+  const checkAll = () =>
+    forEachProfile(new Set([...sharedProfiles(), ...store.all().filter((sandbox) => sandbox.status === "awake").map((sandbox) => sandbox.profile)]), (engine) => engine.check)
 
   switch (command) {
     case "doorman": {
@@ -255,7 +259,7 @@ const main = async (argv: string[]): Promise<number> => {
     }
     case "ls": {
       const v = values({ local: { type: "boolean" } }).values
-      if (!v.local) await syncShared()
+      if (!v.local) await checkAll()
       if (root.untrusted) say(`note: this repo's sandbox config (${root.untrusted.file}) is not trusted on this machine; \`${PROG} trust\` to use it`)
       const all = store.all()
       const wide = Math.max(18, ...all.map((sandbox) => sandbox.name.length))
@@ -405,30 +409,6 @@ const main = async (argv: string[]): Promise<number> => {
       }
       throw fail(`usage: ${PROG} profile ls | show NAME | settings NAME | set NAME SECTION.KEY VALUE | unset NAME SECTION.KEY | rm NAME`)
     }
-
-    case "reap": {
-      // All profiles that have something awake, unless one is named. One failing doesn't stop the rest.
-      // A shared profile is always looked at: a teammate may have woken something since.
-      const awake = new Set(store.all().filter((sandbox) => sandbox.status === "awake").map((sandbox) => sandbox.profile))
-      for (const profileName of root.names) {
-        try {
-          if (root.profile(profileName).shared) awake.add(profileName)
-        } catch {
-          // A profile that doesn't resolve has nothing to sweep.
-        }
-      }
-      const names = parsed.profile ? [parsed.profile] : [...awake]
-      let failed = 0
-      await Promise.all(
-        names.map((profileName) =>
-          execute(withEngine(root, store, profileName, (engine) => engine.reap)).catch((e) => {
-            failed++
-            say(`reap for profile ${profileName} failed: ${text(e)}`)
-          }),
-        ),
-      )
-      return failed ? 1 : 0
-    }
   }
 
   const profileName = pickProfile(root, store, parsed)
@@ -516,7 +496,15 @@ const main = async (argv: string[]): Promise<number> => {
       for (const source of report.sources) {
         console.log(`  ${source.name.padEnd(width)}  ${source.use === "busy" ? "in use" : `${duration(Date.now() - source.use.getTime())} ago`}`)
       }
-      console.log("sleep" in report.verdict ? `would sleep now: ${report.verdict.sleep}` : `stays awake: ${report.verdict.keep}`)
+      const rule = report.verdict
+      const ago = rule ? duration(rule.seconds * 1000) : ""
+      console.log(
+        !rule ? "idle sleep is off (no sleep plugin)"
+        : rule.state === "busy" ? `stays awake: in use (${rule.source})`
+        : rule.state === "idle" ? `stays awake: last used ${ago} ago (${rule.source}); sleeps after ${Math.floor(rule.idleSeconds / 60)}m without use`
+        : rule.state === "sleep" ? `going to sleep: idle ${ago} (last use: ${rule.source})`
+        : `going to sleep: awake ${ago}, close to the provider's lifetime limit`,
+      )
       return 0
     }
     case "url": {

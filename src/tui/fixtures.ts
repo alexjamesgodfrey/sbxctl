@@ -174,8 +174,6 @@ export const scripted = (command: string[]): { lines: string[]; code: number } =
           "not ready: fix the items above",
         ],
       }
-    case "reap":
-      return { code: 0, lines: ["sbx: sleeping api (idle 42m)", "sbx: api asleep (snapshot im-01FIXTURE0SNAPSHOT00000002, 11s)"] }
     default:
       return { code: 0, lines: ["sbx: done"] }
   }

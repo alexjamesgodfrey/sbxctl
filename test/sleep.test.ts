@@ -1,6 +1,6 @@
 /**
  * The sleep plugin: its options, the rule that runs inside the sandbox (verdict.sh, on top of the
- * core's activity report), and the broker's side of it for `sbx reap`.
+ * core's activity report), and the watchdog that acts on it.
  *
  * The shell scripts are run for real, under this machine's bash, against a temp directory that
  * stands in for /run/sbx and /var/lib/sbx.
@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { Activity, Capability, GuestContribution, Instance, ProfileContext, SandboxContext } from "../src/core/plugin.ts"
+import type { GuestContribution, Instance, ProfileContext, SandboxContext } from "../src/core/plugin.ts"
 import { sleep, type SleepOptions } from "../src/plugins/sleep/index.ts"
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-sleep-test-")))
@@ -20,21 +20,20 @@ const CORE = join(import.meta.dir, "../src/core/guest")
 const PLUGIN = join(import.meta.dir, "../src/plugins/sleep/guest")
 const has = (tool: string, ...args: string[]) => spawnSync(tool, args, { stdio: "ignore" }).status === 0
 
-const context = (capabilities: ReadonlyArray<Capability> = ["snapshots", "snapshots.onExit"], settings = { idleMinutes: 30, timeoutHours: 24 }) =>
-  ({ settings, provider: { name: "fake", capabilities: new Set(capabilities) }, sandbox: { name: "api" }, registry: { agents: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } } }) as unknown as SandboxContext
+const context = (settings = { idleMinutes: 30, timeoutHours: 24 }) =>
+  ({ settings, provider: { name: "fake", capabilities: new Set(["snapshots"]) }, sandbox: { name: "api" }, registry: { agents: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } } }) as unknown as SandboxContext
 const guest = (options: SleepOptions = {}, ctx = context()) => sleep(options).guest!(ctx) as GuestContribution
 
 // ---------------------------------------------------------------- options
 
 describe("options", () => {
-  test("by default: the profile's idle time, nothing left out, and a sandbox that sleeps by itself", () => {
+  test("by default: the profile's idle time and nothing left out", () => {
     const g = guest()
     expect(g.env).toEqual({
       SBX_SLEEP_IDLE_SECONDS: "1800",
       SBX_SLEEP_IGNORE: "",
       SBX_SLEEP_LIFETIME_SECONDS: String(24 * 3600 - 40 * 60),
       SBX_SLEEP_CHECK_SECONDS: "60",
-      SBX_SLEEP_SELF: "1",
     })
     expect(g.files!.map((f) => [f.path, f.mode])).toEqual([["/run/sbx/sleep/verdict.sh", "700"], ["/run/sbx/sleep/watchdog.sh", "700"]])
     expect(g.steps!.map((s) => `${s.kind}:${s.name}`)).toEqual(["post:sleep"])
@@ -47,13 +46,8 @@ describe("options", () => {
     expect(g.env).toMatchObject({ SBX_SLEEP_IDLE_SECONDS: "450", SBX_SLEEP_IGNORE: "pane:dev tty:*", SBX_SLEEP_CHECK_SECONDS: "20" })
   })
 
-  test("a sandbox only sleeps by itself where exiting leaves a snapshot, and when allowed to", () => {
-    expect(guest({}, context(["snapshots"])).env!.SBX_SLEEP_SELF).toBe("0")
-    expect(guest({ self: false }).env!.SBX_SLEEP_SELF).toBe("0")
-  })
-
-  test("it goes before the broker would at the lifetime limit, also with a short lifetime", () => {
-    expect(guest({}, context(undefined, { idleMinutes: 30, timeoutHours: 1 })).env!.SBX_SLEEP_LIFETIME_SECONDS).toBe(String(3600 - 900))
+  test("it goes before the provider's lifetime limit, also with a short lifetime", () => {
+    expect(guest({}, context({ idleMinutes: 30, timeoutHours: 1 })).env!.SBX_SLEEP_LIFETIME_SECONDS).toBe(String(3600 - 900))
   })
 
   test("load and conditions of your own become probes", () => {
@@ -78,17 +72,12 @@ describe("options", () => {
     expect(() => sleep({ checkSeconds: 1 })).toThrow("checkSeconds is at least 5")
   })
 
-  test("doctor and `sbx up` say who does the sleeping", () => {
+  test("doctor and `sbx up` say when it sleeps", () => {
     const say = (options: SleepOptions, ctx: ProfileContext) => [(sleep(options).doctor!(ctx) as unknown as Array<{ label: string }>)[0]!.label, (sleep(options).info!(ctx as SandboxContext, {} as Instance) as string[])[0]]
     expect(say({ ignore: ["pane:dev"] }, context())).toEqual([
       "sleep: after 30m without use (not counting pane:dev); sandboxes put themselves to sleep",
       "sleeps by itself after 30m without use (not counting pane:dev)",
     ])
-    expect(say({}, context(["snapshots"]))).toEqual([
-      "sleep: after 30m without use, by `sbx reap` on this host (fake doesn't snapshot an instance when it exits)",
-      "sleeps after 30m without use, when `sbx reap` runs on this host",
-    ])
-    expect(say({ self: false }, context())[0]).toBe("sleep: after 30m without use, by `sbx reap` on this host")
   })
 })
 
@@ -107,18 +96,22 @@ const now = () => Math.floor(Date.now() / 1000)
 
 describe("the rule", () => {
   /** Run verdict.sh against a report (lines of activity.sh), `awake` seconds after the boot. */
-  const verdict = (report: string[], options: { idle?: number; ignore?: string; life?: number; awake?: number; root?: string } = {}) => {
+  const verdict = (report: string[], options: { idle?: number; ignore?: string; life?: number; awake?: number; root?: string; args?: string[] } = {}) => {
     const root = options.root ?? sandboxRoot()
     writeFileSync(join(root, "run/activity.sh"), `#!/bin/bash\ncat <<'REPORT'\n${report.join("\n")}\nREPORT\n`)
     chmodSync(join(root, "run/activity.sh"), 0o755)
     writeFileSync(join(root, "run/booted"), String(now() - (options.awake ?? 7200)))
     const env = { PATH: process.env.PATH ?? "", SBX_SLEEP_IDLE_SECONDS: String(options.idle ?? 1800), SBX_SLEEP_IGNORE: options.ignore ?? "", SBX_SLEEP_LIFETIME_SECONDS: String(options.life ?? 0) }
-    const done = spawnSync("bash", ["-c", moved(join(PLUGIN, "verdict.sh"), root)], { env, encoding: "utf8" })
+    const done = spawnSync("bash", ["-c", moved(join(PLUGIN, "verdict.sh"), root), "verdict.sh", ...(options.args ?? [])], { env, encoding: "utf8" })
     expect(done.stderr).toBe("")
     const [state, seconds, source] = done.stdout.trim().split(" ")
-    return { state, seconds: Number(seconds), source, root }
+    return { state, seconds: Number(seconds), source, root, stdout: done.stdout }
   }
   const near = (seconds: number, expected: number) => expect(Math.abs(seconds - expected)).toBeLessThanOrEqual(3)
+
+  test("for `sbx activity`, what was in use comes first, then the answer", () => {
+    expect(verdict([`claude ${now() - 9000}`, "t3 busy"], { args: ["--sources"] }).stdout).toBe(`claude ${now() - 9000}\nt3 busy\nverdict: busy 0 t3 1800\n`)
+  })
 
   test("something in use right now: busy, whatever else is old", () => {
     expect(verdict([`claude ${now() - 9000}`, "t3 busy", `pane:dev ${now() - 5000}`])).toMatchObject({ state: "busy", seconds: 0, source: "t3" })
@@ -217,89 +210,38 @@ describe.skipIf(!has("timeout", "1", "true"))("the activity report", () => {
   })
 })
 
-// ---------------------------------------------------------------- the broker's side
-
-describe("what it tells `sbx reap`", () => {
-  /** An instance whose rule prints `verdict`, with these settings and a watchdog last seen `silent` seconds ago. */
-  const asked = (verdict: string, settings = "1 1800 60 20", code = 0) => {
-    const commands: string[] = []
-    const instance = { id: "sb-1", tunnelUrl: async () => "", connectToken: async () => ({ url: "", token: "" }), sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }), exec: async (command: string) => (commands.push(command), { code, stdout: `${verdict}\n${settings}\n`, stderr: "" }) } as Instance
-    return Promise.resolve(sleep().activity!(context(), instance)).then((answer) => ({ answer: answer as Activity, commands }))
-  }
-
-  test("it asks the rule inside the sandbox, so both sides decide by the same settings", async () => {
-    const { commands } = await asked("busy 0 t3")
-    expect(commands).toHaveLength(1)
-    expect(commands[0]).toStartWith("/run/sbx/sleep/verdict.sh && ")
-  })
-
-  test("in use, or not unused for long enough: it stays awake, and says why", async () => {
-    expect((await asked("busy 0 t3")).answer).toEqual({ verdict: "busy", note: "in use (t3)" })
-    expect((await asked("idle 95 pane:dev")).answer).toEqual({ verdict: "busy", note: "last used 2m ago (pane:dev); sleeps after 30m without use" })
-  })
-
-  test("a sandbox that sleeps by itself is given the time to do so", async () => {
-    expect((await asked("sleep 1830 pane:dev")).answer).toEqual({ verdict: "busy", note: "unused for 31m (pane:dev); it is putting itself to sleep" })
-    // Well past its chance: the broker does it.
-    expect((await asked("sleep 2100 pane:dev")).answer).toEqual({ verdict: "idle", note: "idle 35m" })
-  })
-
-  test("one that can't, or whose watchdog is gone, is slept by the broker as soon as it is idle", async () => {
-    expect((await asked("sleep 1830 pane:dev", "0 1800 60 20")).answer).toEqual({ verdict: "idle", note: "idle 31m" })
-    expect((await asked("sleep 1830 pane:dev", "1 1800 60 400")).answer).toEqual({ verdict: "idle", note: "idle 31m" })
-  })
-
-  test("at the lifetime limit likewise", async () => {
-    expect((await asked("lifetime 84000 -")).answer).toEqual({ verdict: "busy", note: "at its lifetime limit; it is putting itself to sleep" })
-    expect((await asked("lifetime 84000 -", "0 1800 60 20")).answer).toEqual({ verdict: "idle", note: "lifetime limit" })
-  })
-
-  test("a sandbox that can't be asked (a dead shell, a rule that fails) gets no opinion", async () => {
-    expect((await asked("", "", 127)).answer).toBeNull()
-    expect((await asked("what", "1 1800 60 20")).answer).toBeNull()
-  })
-})
-
 // ---------------------------------------------------------------- the watchdog
 
 describe.skipIf(!has("timeout", "1", "true"))("the watchdog", () => {
   /** Run the watchdog against a rule that always prints `verdict`, until it acts or `ms` pass. */
-  const watch = (verdict: string, self: "0" | "1", ms = 2500) => {
+  const watch = (verdict: string, ms = 2500) => {
     const root = sandboxRoot()
     mkdirSync(join(root, "run/sleep"), { recursive: true })
     mkdirSync(join(root, "log"))
     writeFileSync(join(root, "run/sleep/verdict.sh"), `#!/bin/bash\necho "${verdict}"\n`, { mode: 0o755 })
     writeFileSync(join(root, "run/sleep.sh"), `#!/bin/bash\necho "$1" > '${join(root, "slept")}'\n`, { mode: 0o755 })
     const script = moved(join(PLUGIN, "watchdog.sh"), root).replaceAll("/var/log", join(root, "log")).replace('sleep "${SBX_SLEEP_CHECK_SECONDS:-60}"', "sleep 0.2")
-    const env = { PATH: process.env.PATH ?? "", SBX_SLEEP_IDLE_SECONDS: "1800", SBX_SLEEP_IGNORE: "pane:dev", SBX_SLEEP_CHECK_SECONDS: "60", SBX_SLEEP_SELF: self }
+    const env = { PATH: process.env.PATH ?? "", SBX_SLEEP_IDLE_SECONDS: "1800", SBX_SLEEP_IGNORE: "pane:dev", SBX_SLEEP_CHECK_SECONDS: "60" }
     spawnSync("timeout", [String(ms / 1000), "bash", "-c", script], { env, encoding: "utf8" })
     return {
       slept: existsSync(join(root, "slept")) ? readFileSync(join(root, "slept"), "utf8").trim() : null,
       log: readFileSync(join(root, "log/sbx-sleep.log"), "utf8").trim().split("\n").map((line) => line.replace(/^\S+ /, "")),
-      heartbeat: existsSync(join(root, "run/sleep/heartbeat")),
     }
   }
 
-  test("when it is time, a sandbox that may sleep by itself does, with the reason", () => {
-    const { slept, log } = watch("sleep 1920 pane:logs", "1")
+  test("when it is time, the sandbox puts itself to sleep, with the reason", () => {
+    const { slept, log } = watch("sleep 1920 pane:logs")
     expect(slept).toBe("idle 32m (last use: pane:logs)")
     expect(log).toEqual(["watching: sleeps after 30m without use, not counting pane:dev", "idle 32m (last use: pane:logs)"])
   })
 
-  test("one that may not only notes it, once, and leaves the sleeping to the broker", () => {
-    const { slept, log, heartbeat } = watch("sleep 1920 pane:logs", "0", 1500)
-    expect(slept).toBeNull()
-    expect(log).toEqual(["watching: sleeps after 30m without use, not counting pane:dev; the broker's `sbx reap` does the sleeping", "idle 32m (last use: pane:logs)"])
-    expect(heartbeat).toBe(true)
-  })
-
   test("while in use it notes what by, once, and stays", () => {
-    const { slept, log } = watch("busy 0 t3", "1", 1500)
+    const { slept, log } = watch("busy 0 t3", 1500)
     expect(slept).toBeNull()
     expect(log.slice(1)).toEqual(["in use: t3"])
   })
 
   test("the lifetime limit is a reason of its own", () => {
-    expect(watch("lifetime 84000 -", "1").slept).toBe("lifetime limit (awake 1400m)")
+    expect(watch("lifetime 84000 -").slept).toBe("lifetime limit (awake 1400m)")
   })
 })

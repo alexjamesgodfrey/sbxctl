@@ -93,7 +93,7 @@ export interface ProfileInput {
   readonly plugins?: ReadonlyArray<SandboxPlugin | false | null | undefined>
   readonly cpu?: number
   readonly memoryMiB?: number
-  /** How long the provider lets an instance run; the reaper sleeps a sandbox shortly before it. */
+  /** How long the provider lets an instance run; a sandbox puts itself to sleep shortly before it. */
   readonly timeoutHours?: number
   readonly idleMinutes?: number
   readonly keepSnapshots?: number

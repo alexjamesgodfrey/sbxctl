@@ -60,8 +60,8 @@ export interface SandboxProviderShape {
   readonly find: (id: string) => Effect.Effect<ProviderInstance | null, SbxError>
   readonly deleteSnapshot: (id: string) => Effect.Effect<void, SbxError>
   /**
-   * The snapshot an instance left when it stopped (capability `snapshots.onExit`), kept without
-   * expiry like one from `snapshot`. Waits up to `waitSeconds` while it is still being written,
+   * The snapshot an instance left when it stopped, kept without expiry like one from `snapshot`.
+   * Every provider takes one, which is what lets a sandbox put itself to sleep. Waits up to `waitSeconds` while it is still being written,
    * and fails when it isn't there by then: asking again later can succeed.
    */
   readonly exitSnapshot: (id: string, options: { readonly waitSeconds: number }) => Effect.Effect<ExitSnapshot, SbxError>

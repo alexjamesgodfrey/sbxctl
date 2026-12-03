@@ -46,6 +46,11 @@ export const loadProfiles = async (): Promise<Profiles> => profilesOf(await load
 /** Plain text, and the CLI calling itself `sbx`, as the commands shown here do. */
 const CLI_ENV = { ...process.env, FORCE_COLOR: "0", NO_COLOR: "1", SBXCTL_PROG: "sbx" }
 
+/** `sbx ls` records the sandboxes that went to sleep by themselves; what it prints is not needed. */
+export const check = async (): Promise<void> => {
+  await Bun.spawn([...selfCommand(), "ls"], { env: CLI_ENV, stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exited
+}
+
 let current: ReturnType<typeof Bun.spawn> | undefined
 
 /** On quitting while an action runs. */

@@ -566,7 +566,6 @@ describe("profiles", () => {
     expect(text).toMatch(/Plugins +tailscale, models, github, aws, docker, codex, claude, nvim, t3, rex/)
     expect(text).toMatch(/Sandboxes +● api +✗ render +○ web/)
     expect(text).toMatch(/d +Doctor/)
-    expect(text).toMatch(/z +Sleep idle sandboxes now/)
   })
 
   test("one that does not resolve shows its error, and can only be removed", async () => {
@@ -579,15 +578,11 @@ describe("profiles", () => {
     expect(ran).toEqual([])
     expect(profileActions({ name: "lab", error: BROKEN }).map((a) => a.command([]))).toEqual([["profile", "rm", "lab"]])
     // A repo's profile is the repo's to change.
-    expect(profileActions({ name: "app", provider: "Modal acme/dev", plugins: [], defaultRepo: null, fromRepo: "/src/app" }).map((a) => a.id)).toEqual(["doctor", "settings", "reap"])
+    expect(profileActions({ name: "app", provider: "Modal acme/dev", plugins: [], defaultRepo: null, fromRepo: "/src/app" }).map((a) => a.id)).toEqual(["doctor", "settings"])
   })
 
-  test("doctor and reap run for the selected profile", async () => {
+  test("doctor runs for the selected profile", async () => {
     expect((await render("doctor")).ran).toEqual([["doctor", "-p", "work"]])
-    const asked = await render(keys("tab", "z"))
-    expect(asked.text).toContain("$ sbx reap -p work")
-    expect(asked.ran).toEqual([])
-    expect((await render(keys("tab", "z", "y", WAIT))).ran).toEqual([["reap", "-p", "work"]])
     expect((await render(keys("tab", "up", "d", WAIT))).ran).toEqual([["doctor", "-p", "personal"]])
   })
 
@@ -597,8 +592,8 @@ describe("profiles", () => {
     expect(text).toContain("╭─ profile work ")
     expect(text).toMatch(/› d +Doctor/)
     expect(text).toContain("Checks that work is ready")
+    expect((await render(keys("tab", "return", "return", WAIT))).ran).toEqual([["doctor", "-p", "work"]])
     expect((await render(keys("tab", "return", "down", "return", WAIT))).ran).toEqual([["profile", "settings", "work"]])
-    expect((await render(keys("tab", "return", "down", "down", "return", "y", WAIT))).ran).toEqual([["reap", "-p", "work"]])
     const back = await render(keys("tab", "return", "escape", "escape"))
     expect(back.app.state.screen).toEqual({ name: "sandboxes" })
   })
@@ -632,6 +627,39 @@ describe("profiles", () => {
 })
 
 describe("reading the local state again", () => {
+  test("a refresh asks for the sandboxes that went to sleep by themselves, then shows them", async () => {
+    const setup = await createTestRenderer({ width: 120, height: 30 })
+    let world = sandboxes()
+    let checked = 0
+    const app = createTui(
+      setup.renderer,
+      {
+        loadSandboxes: async () => world,
+        loadProfiles: async () => profiles(),
+        check: async () => {
+          checked++
+          world = world.map((sandbox) => (sandbox.name === "api" ? { ...sandbox, status: "asleep" as const } : sandbox))
+        },
+        run: async () => 0,
+        inspect: async () => liveDetails(),
+        now: () => NOW,
+      },
+      { animate: false },
+    )
+    try {
+      await app.refresh()
+      await app.settled()
+      expect(checked).toBe(1)
+      expect(app.state.sandboxes!.find((sandbox) => sandbox.name === "api")!.status).toBe("asleep")
+      // The quiet re-read every few seconds doesn't ask.
+      await app.reread()
+      expect(checked).toBe(1)
+    } finally {
+      app.dispose()
+      await setup.dispose()
+    }
+  })
+
   test("leaves the cursor on its sandbox when rows come and go", async () => {
     const { app, text } = await render(
       keys(...ON.web, {

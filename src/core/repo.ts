@@ -16,7 +16,7 @@
  *   as it is: when a file under `.sbxctl/` changes, sbx asks again.
  *
  * Trusted repos are remembered, which is also how their profiles are found when a command runs
- * somewhere else (the idle sweep, `sbx up NAME` from another directory).
+ * somewhere else (`sbx ls`, `sbx up NAME` from another directory).
  */
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"

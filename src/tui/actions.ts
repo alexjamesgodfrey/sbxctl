@@ -214,14 +214,6 @@ export const profileActions = (profile: ProfileInfo): Action[] =>
           command: () => ["profile", "settings", profile.name],
         }),
         ...changeSetting(profile),
-        on(profile.name, {
-          id: "reap",
-          key: "z",
-          label: "Sleep idle sandboxes now",
-          effect: `Sleeps ${profile.name}'s sandboxes that have been idle, or are close to the provider's lifetime limit, and records the ones that went to sleep by themselves, as the reaper does every minute.`,
-          confirm: { kind: "yes" },
-          command: () => ["reap", "-p", profile.name],
-        }),
         ...removeProfile(profile),
       ]
 

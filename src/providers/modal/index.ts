@@ -29,7 +29,7 @@ export interface ModalOptions {
 }
 
 const CAPABILITIES: ReadonlySet<Capability> = new Set([
-  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "snapshots.onExit", "runtime.vm", "secrets", "tunnels", "registry", "connectTokens",
+  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "registry", "connectTokens",
 ])
 const OVERWRITE_IF_EXISTS = 3 // ObjectCreationType.CREATE_OVERWRITE_IF_EXISTS
 const CREATE_IF_MISSING = 1 // ObjectCreationType.CREATE_IF_MISSING

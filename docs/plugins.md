@@ -115,7 +115,6 @@ plain value, a Promise or an Effect (`Effect<A, unknown, never>`): sbxctl runs w
 | `afterBoot` | context, instance | nothing | After every boot attempt, successful or not: record what the boot registered. |
 | `ready` | context, instance, `{ pair, open }` | nothing | The sandbox is up. `pair` says whether to introduce it to clients (a first boot, `--pair`, `sbx pair`); `open` is false with `--no-open`: print links instead of opening apps. |
 | `info` | context, instance | `string[]` | Lines for `sbx up` to print. The network plugin's first line (the sandbox's URL) becomes the headline. |
-| `activity` | context, instance | `Date`, `"busy"`, `"idle"` or `null` | For the idle sweep: a rule for when a sandbox sleeps. Most plugins want an [activity probe](#activity-probes) instead. |
 | `beforeSleep` | context, instance | nothing | Before the stop steps and the snapshot. Also before `sbx rm` of a sandbox that is awake. |
 | `beforeRemove` | context, instance or `null` | a reason, or `null` | Return text to refuse `sbx rm` with (`--force` skips the question). `instance` is `null` when the sandbox is asleep. |
 | `removed` | `SandboxContext` | nothing | The sandbox is gone, with its instance and its snapshots: delete what the plugin registered elsewhere. |
@@ -153,15 +152,13 @@ sbx up NAME (awake)      ready (only with --pair), info
 sbx pair NAME            ready, with pair: true
 sbx sleep NAME           beforeSleep  … stop steps, snapshot, stop
 sbx rm NAME              beforeRemove (not with --force), beforeSleep (if awake)  … instance and snapshots deleted …  removed
-sbx reap                 activity on each awake sandbox of the profile; then as sbx sleep
-sbx activity NAME        activity
 sbx plan NAME            sandbox, guest (planning), image
 sbx doctor               doctor
 <a plugin's command>     its run
 every one of these       finish, last
 ```
 
-Hooks of one kind run in list order, the always-present `base` plugin first. Three things to know:
+Hooks of one kind run in list order, the always-present `base` plugin first. Two things to know:
 
 - **`guest` runs more than once.** For a new sandbox it is called with `planning: true` before the
   sandbox is recorded, and again for the real boot. `sbx plan` calls it too. So check `ctx.planning`
@@ -169,14 +166,9 @@ Hooks of one kind run in list order, the always-present `base` plugin first. Thr
   `ctx.state.get()` is `{}` and `set` does nothing.
 - **`image` only reaches new sandboxes.** The image is built for a sandbox's first boot; later it wakes
   from its own snapshot. See [Image steps](#image-steps).
-- **`activity` is a rule, not a signal.** To say "my part of the sandbox is in use", write an
-  [activity probe](#activity-probes): it runs inside the sandbox, where the `sleep` plugin's watchdog
-  reads it without the broker. The `activity` hook is for a plugin that decides when a sandbox sleeps,
-  as the `sleep` plugin does, and it only runs when `sbx reap` does. If any plugin says `"busy"`, the
-  sandbox stays awake; else if one says `"idle"`, it is slept; else the latest `Date` any plugin
-  returned (or the time it woke, if later) is held against the profile's `idleMinutes`. `null` means
-  "can't tell". `"busy"` and `"idle"` can come as `{ verdict, note }`, with a reason for `sbx activity`
-  and the sweep to show. In a profile where no plugin has the hook, nothing is slept for being idle.
+
+To say "my part of the sandbox is in use", write an [activity probe](#activity-probes): it runs inside
+the sandbox, where the `sleep` plugin's watchdog reads it without the broker.
 
 ## Contributing to the sandbox
 
@@ -285,7 +277,7 @@ wake, with no image rebuild.
 | `post` | once the sandbox is ready, in order, one after another, in the background | `bash`, a process of its own | ignored: these can neither block nor fail the boot |
 | `stop` | on `sbx sleep`, in order, before the snapshot (not on `sbx rm`) | `bash`, started fresh by the broker | ignored. All stop steps together have 180 seconds. |
 | `off` | once, at the start of the first boot on which the plugin is no longer in the profile | `bash` | a warning |
-| `activity` | whenever something asks what is in use: the sleep watchdog every minute, `sbx activity`, `sbx reap` | `bash`, with 20 seconds | counts as nothing to say |
+| `activity` | whenever something asks what is in use: the sleep watchdog every minute, `sbx activity` | `bash`, with 20 seconds | counts as nothing to say |
 
 `NN` is the step's `order` as two digits: a whole number from 0 to 99 (anything else is refused), 50
 when left out. Steps with the same number run in name order. `off` and `activity` steps have no order. Use the plugin's id as the name of its steps, the `off` step above all:
@@ -467,7 +459,6 @@ Providers differ, and a plugin says which differences it can't live with:
 | Capability | What the provider can do | Modal | local Docker |
 | --- | --- | --- | --- |
 | `snapshots` | filesystem snapshots (sleep and wake) | yes | yes |
-| `snapshots.onExit` | an instance that stops by itself leaves a snapshot, so a sandbox can put itself to sleep | yes | yes |
 | `registry` | a small key-value store that everyone using the provider account sees, where a shared profile keeps its sandboxes | yes | yes |
 | `egress.headerInjection` | set request headers from a secret, outside the sandbox | yes | no |
 | `secrets` | named secrets stored with the provider | yes | no |
@@ -518,7 +509,7 @@ removes the sandbox finds the node id there, whoever made it. What is a fact abo
 plugin keeps there whether this machine's desktop app was paired with the sandbox.
 
 Don't keep per-profile data in the closure of your factory function. In `sbxctl.config.ts` one plugin
-object listed in `defaults.plugins` serves every profile, and `sbx reap` works through several profiles in
+object listed in `defaults.plugins` serves every profile, and `sbx ls` works through several profiles in
 one process. Compute what depends on the profile from `ctx` inside the hook.
 
 ## Plugin commands
@@ -817,10 +808,10 @@ What the engine expects of each part, with how the Docker provider does it:
 | `alive`, `find(id)` | Whether it still runs. `find` resolves to `null` for one that doesn't: that is how the engine notices an instance that stopped by itself. | `docker inspect` |
 | `snapshot` | The whole filesystem, kept until `deleteSnapshot`. A sandbox's installs, repos and device identities live there. | `docker commit`, plus a tag so `docker image prune` leaves it alone |
 | `terminate` | Stop it and free the name. | `docker rm -f` |
-| `exitSnapshot(id)` | For the capability `snapshots.onExit`: the snapshot an instance left when its main process ended (it put itself to sleep, or hit your lifetime limit), kept like one from `snapshot`, or `{ none: why }`. Fail while it is still being written; the engine asks again. | A container whose main process ended is still there, stopped: `docker commit` it, then `docker rm` |
+| `exitSnapshot(id)` | Every provider has it: it is what lets a sandbox put itself to sleep. The snapshot an instance left when its main process ended (it put itself to sleep, or hit your lifetime limit), kept like one from `snapshot`, or `{ none: why }`. Fail while it is still being written; the engine asks again. | A container whose main process ended is still there, stopped: `docker commit` it, then `docker rm` |
 | `discardExitSnapshot(id)` | Delete the exit snapshot of an instance the engine snapshotted itself and then terminated, if your platform made one anyway. | Nothing to do: `terminate` removed the container |
 | `kv` | For the capability `registry`: `list(prefix)`, `get(key)`, `put(key, value, { ifAbsent })`, `delete(key)` on a store that every user of the same account reads and writes. `put` with `ifAbsent` must write only when the key is missing and say whether it wrote; sbxctl's locks are built on that. Values are small JSON texts. | An empty Docker volume per key, with the key and value as labels: a volume's labels are set when it is created and never change |
-| `capabilities` | Only what really works. Plugins that need more are then refused by name. | `snapshots`, `snapshots.onExit`, `registry` |
+| `capabilities` | Only what really works. Plugins that need more are then refused by name. | `snapshots`, `registry` |
 | secrets, `identity`, `tunnelUrl`, `connectToken`, `sidecarExec` | Needed for the capabilities `secrets`, `sidecars.identity`, `tunnels`, `connectTokens`, `sidecars`. Without them, fail with an `SbxError` (`hasSecret` can just say no). | Not there |
 
 Things to know:

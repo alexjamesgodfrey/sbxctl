@@ -27,7 +27,6 @@ export type Capability =
   | "sidecars" // containers next to the sandbox, reachable by name, with their own secrets
   | "sidecars.identity" // a sidecar gets an OIDC identity token of its own
   | "snapshots" // filesystem snapshots (sleep and wake)
-  | "snapshots.onExit" // an instance that stops by itself leaves a snapshot (so a sandbox can put itself to sleep)
   | "runtime.vm" // a full VM with its own kernel (needed for Docker)
   | "secrets" // named secrets stored with the provider
   | "registry" // a small key-value store that everyone using the provider account sees (shared sandboxes)
@@ -316,16 +315,6 @@ export interface SandboxContext extends ProfileContext {
 
 export type Awaitable<A> = A | Promise<A> | Effect.Effect<A, unknown, never>
 
-/**
- * What a plugin says about a running sandbox when the idle sweep (`sbx reap`) asks:
- * - a `Date`: last used then; the sweep sleeps it once that is the profile's `idleMinutes` ago
- * - `"busy"`: leave it awake (in use, or not unused for long enough by the plugin's own rule)
- * - `"idle"`: unused for long enough by the plugin's own rule; sleep it
- * - `null`: can't tell
- * `"busy"` and `"idle"` can come with a note for people, which `sbx activity` and the sweep show.
- */
-export type Activity = Date | "busy" | "idle" | null | { readonly verdict: "busy" | "idle"; readonly note: string }
-
 export interface Finding {
   readonly level: "ok" | "fix" | "info"
   readonly label: string
@@ -386,9 +375,6 @@ export interface SandboxPlugin {
   readonly ready?: (ctx: SandboxContext, instance: Instance, options: { pair: boolean; open: boolean }) => Awaitable<void>
   /** Lines for `sbx up` to print about a running sandbox. */
   readonly info?: (ctx: SandboxContext, instance: Instance) => Awaitable<ReadonlyArray<string>>
-  /** For the idle sweep: is the sandbox in use? A profile where no plugin has this hook is
-   * never slept for being idle. */
-  readonly activity?: (ctx: SandboxContext, instance: Instance) => Awaitable<Activity>
   readonly beforeSleep?: (ctx: SandboxContext, instance: Instance) => Awaitable<void>
   /** Return a reason to refuse `sbx rm` (overridden by --force). `instance` is null when asleep. */
   readonly beforeRemove?: (ctx: SandboxContext, instance: Instance | null) => Awaitable<string | null>

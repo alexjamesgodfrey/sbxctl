@@ -45,7 +45,7 @@ one, and everything that touches credentials or the network comes from it:
 | Model proxy, sizing, runtime and Docker, agents, nvim, git author, Rex | shared defaults, overridable per profile |
 
 Commands on an existing sandbox use its own profile; new ones use `-p P`, else the default profile.
-Every command runs in one profile; `sbx reap` goes through each profile that has a sandbox awake.
+Every command runs in one profile; `sbx ls` goes through each profile that has a sandbox awake.
 Sandbox names are unique across profiles.
 
 Isolation between profiles comes from the tailnet policy: each profile's tag is granted only the model
@@ -71,7 +71,7 @@ A profile is a sandbox provider plus a list of plugins. The built-in ones:
 | nvim | feature | Neovim with your config; the editor pane of the first-boot layout | `[editor] nvim` (on) | `nvim()` | |
 | t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts | `[t3] enabled` (on); `app = false` leaves your T3 Code alone; `[sandbox] t3_version` | `t3({ app })` | |
 | rex | client | the Rex server, the host in Rex.app, the first-boot layout, repo panes | `[rex] enabled` (on) | `rex()` | |
-| sleep | feature | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | to sleep by itself: `snapshots.onExit` |
+| sleep | feature | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | |
 
 A plugin that needs something the profile's provider can't do is refused by name as soon as the profile
 is used; see [Providers](#providers). `sbx profile ls` shows each profile's plugins.
@@ -369,7 +369,7 @@ credentials, and a `config.ts` is code that runs on your machine. sbx therefore 
   points at can change without the config looking any different.
 
 In a repo whose config you haven't trusted, commands stop and say so; `SBX_REPO=off` runs one without it.
-Profiles of the repos you trust work from any directory, which is how the reaper and `sbx up NAME` find
+Profiles of the repos you trust work from any directory, which is how `sbx ls` and `sbx up NAME` find
 them. `SBX_TRUST=1` trusts whatever config is there, for machines that only ever see one repo, such as CI.
 `SBX_TRUST_REPO=<the repo's root>` trusts that one repo's config only: what a repo's own launcher sets.
 
@@ -407,7 +407,8 @@ token is kept as a secret in that environment, which everyone who can use it cou
 Modal drops a registry entry that nobody has read or written for seven days. sbx rewrites entries as it
 reads them, and a machine that finds a sandbox of its own copy missing from the registry puts it back:
 only `sbx rm` forgets a sandbox. So that limit only matters for a sandbox no machine has a copy of
-(one made by CI, say) while nobody runs `sbx` for a week; a scheduled `sbx reap` anywhere prevents it.
+(one made by CI, say) while nobody runs `sbx` for a week. Then it is forgotten, and its snapshots stay
+with the provider until removed there; have CI remove the sandboxes it makes.
 
 ### Published ports
 
@@ -477,14 +478,13 @@ starts a new one from the latest snapshot.
 | `sbx up NAME [-p P] [--repo URL] [--branch B]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app |
 | `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for its previous instance to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
 | `sbx sleep NAME` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s) |
-| `sbx reap` | the sweep: record the sandboxes that [went to sleep by themselves](#sleeping), and sleep the ones that are idle or within 30 minutes of the provider's lifetime limit and didn't. All profiles, or one with `-p P` |
 | `sbx activity NAME [--json]` | what is in use in a running sandbox (each agent, T3, each terminal) and whether it would sleep now |
 | `sbx url NAME` | where a running sandbox and its [published ports](#published-ports) are reached |
 | `sbx preview [BRANCH] [--name N] [--pair] [--comment]` | a [preview](#previews) of a branch, made or brought to the branch's head. `sbx preview ls`, `sbx preview rm NAME…`, `sbx preview rm --closed` |
 | `sbx trust [--base PROFILE] [--revoke]` | use the [config of the repo](#in-a-repo-one-sandbox-definition-for-everyone) you are in on this machine |
 | `sbx doorman [--port N]` | serve links that wake a sandbox when opened and send the browser on to it (see [Previews](#previews)) |
 | `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the sandbox is asleep (`--force` to override); copies transcripts, deletes its running instance, its snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
-| `sbx ls [--local]` | every sandbox of every profile: profile, status, since when, who made it, repo. Reads the registry of shared profiles first; `--local` shows what this machine last saw |
+| `sbx ls [--local]` | every sandbox of every profile: profile, status, since when, who made it, repo. Reads the registry of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
 | `sbx pair NAME [--no-open]` | pair it with T3 Code again |
 | `sbx logs NAME [-n LINES]` | the boot log (with the time each boot step took), T3's and tailscaled's |
 | `sbx run NAME -- COMMAND…` | run a command in a sandbox; a single quoted argument is run as a shell command line |
@@ -522,9 +522,7 @@ Sandbox state is one SQLite file, `~/.local/state/sbx/state.db`.
 
 The broker host can be asleep or off: an idle sandbox [puts itself to sleep](#sleeping). Modal stops
 any instance after 24 h and snapshots it as it does, so the next `sbx up` still starts from where
-it was. Only where a sandbox can't sleep by itself (`[sleep] self = false`, or a provider without exit
-snapshots) do idle sandboxes stay awake, and billed, while the broker host is asleep, and changes since
-the last snapshot are lost at the 24 h limit. T3 Code has no API to remove a saved connection, so after
+it was. T3 Code has no API to remove a saved connection, so after
 `sbx rm` remove it in T3 → Settings → Connections.
 
 ### Sleeping
@@ -532,8 +530,8 @@ the last snapshot are lost at the 24 h limit. T3 Code has no API to remove a sav
 A sandbox sleeps when nothing in it has been used for `idle_minutes` (30). It decides that
 itself: a watchdog inside it checks once a minute, stops everything cleanly and ends its instance, and the
 provider snapshots the filesystem as it exits. No other machine has to be on for that. The broker learns
-of it the next time it looks: `sbx up NAME` wakes the sandbox from the snapshot it left, and `sbx reap`
-records it as asleep (`NAME went to sleep by itself`). Until then `sbx ls` still shows it as awake.
+of it the next time it looks: `sbx up NAME` wakes the sandbox from the snapshot it left, and `sbx ls`
+(or a refresh in `sbx tui`) records it as asleep (`NAME went to sleep by itself`).
 
 What counts as use is reported by the plugins, each under a name; `sbx activity NAME` shows them:
 
@@ -565,15 +563,15 @@ The rule is the `sleep` plugin's, and so are its settings:
 | `ignore = ["pane:dev"]` | `ignore` | sources that don't count, e.g. a dev server that logs all day. A trailing `*` matches any ending: `"tty:*"`, `"pane:*"` |
 | `load = 1.5` | `load` | stay awake while the load average is at least this, for builds and jobs nothing else notices. 0 (the default) is off |
 | `keep_awake = [{ name = "training", command = "pgrep -f train.py" }]` | `keepAwake` | conditions of your own: awake while the command exits 0 |
-| `self = false` | `self` | don't let sandboxes sleep by themselves; `sbx reap` on the broker host does it |
 | `check_seconds = 60` | `checkSeconds` | how often the watchdog checks |
 | `enabled = false` | leave `sleep()` out | no idle sleep at all: only `sbx sleep` and the lifetime limit |
 
 Things to know:
 
-- A sandbox sleeps by itself only on a provider that snapshots an instance as it exits (Modal and local
-  Docker both do; `sbx doctor` says which way a profile sleeps). Otherwise `sbx reap` asks the sandbox the
-  same question and sleeps it from the broker host, so there the [reaper](#5-reaper) has to run.
+- It needs a provider that snapshots an instance as it exits. Modal and local Docker both do, and a
+  provider has to.
+- Nothing outside the sandbox checks on it. If its watchdog stops, the sandbox stays awake, and billed,
+  until the provider's lifetime limit; `sbx activity NAME` and `/var/log/sbx-sleep.log` in it show why.
 - The sandbox also puts itself to sleep 40 minutes before the provider's lifetime limit, busy or not. If
   it is killed at the limit anyway, the snapshot the provider takes then is still picked up.
 - The gVisor runtime doesn't record when a terminal is used, so there `pane:` and `tty:` sources only
@@ -598,11 +596,12 @@ type, shown before it runs, and its output streams into a run screen.
   `x` remove (you type the name to confirm; `f` removes anyway once `sbx` refused), `n` new sandbox.
   A key acts only where it applies: a sleeping sandbox has no sleep.
 - **Profiles** (`tab`): the provider, plugins and sandboxes of each, and profiles that don't resolve with
-  their error. `d` runs doctor, `z` sleeps idle sandboxes now.
+  their error. `d` runs doctor.
 - `o` returns to the last action's output, `r` reads everything again, `?` lists the keys, `q` quits.
 
 One action runs at a time, and leaving the run screen keeps it running. The list reads the local state
-again every few seconds, so it also follows what the reaper and other terminals do.
+again every few seconds, so it also follows what other terminals do. `r`, and the end of every action,
+also asks the providers which sandboxes went to sleep by themselves, as `sbx ls` does.
 
 ## First boot
 
@@ -834,7 +833,7 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 - **Local Docker** (`dockerLocal()`, in `sbxctl.config.ts` only): a sandbox runs as a container named
   `sbx-<name>` on this machine, and a snapshot is a committed image. It costs nothing and needs no account,
   so it is for trying sbxctl out and for testing plugins. What works: the whole lifecycle (create, run,
-  setup scripts, sleep, wake, reap, remove), repos that clone without credentials, and plugins that need
+  setup scripts, sleep, wake, remove), repos that clone without credentials, and plugins that need
   no capability. What is refused: `github()`, `aws()`, `egressHeader()`, `codex({ auth: "api-key" })`,
   `docker()` and `ssh()`, with a message such as
 
@@ -929,25 +928,6 @@ Everyone the tailnet policy lets reach that port can use the proxy with the plac
 the port to the sandbox tags only (step 2 above), and make sure the proxy's management API is off or
 needs its own secret.
 
-### 5. Reaper
-Optional where sandboxes [sleep by themselves](#sleeping): there it only keeps `sbx ls` up to date and
-catches a sandbox whose watchdog failed. Run `sbx reap` every minute on the broker host, e.g. a launchd agent
-(`~/Library/LaunchAgents/dev.sbx.reap.plist`). launchd's `PATH` has neither `sbx` nor `bun`, so give both
-as full paths (`which bun`, `which sbx`):
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>dev.sbx.reap</string>
-  <key>ProgramArguments</key>
-  <array><string>/path/to/bun</string><string>/path/to/sbx</string><string>reap</string></array>
-  <key>StartInterval</key><integer>60</integer>
-  <key>StandardOutPath</key><string>/Users/you/.local/state/sbx/reap.log</string>
-  <key>StandardErrorPath</key><string>/Users/you/.local/state/sbx/reap.log</string>
-</dict></plist>
-```
-Load it with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.sbx.reap.plist`.
-
 ## Testing
 
 See [TESTING.md](TESTING.md): first without a cloud account, on local Docker, then end to end.
@@ -975,7 +955,7 @@ src/cli.ts              the command line
 src/index.ts            the public API: what sbxctl.config.ts and plugin packages import from "sbxctl"
 src/core/plugin.ts      the plugin contract: hooks, the sandbox spec, guest steps, the registry
 src/core/provider.ts    the provider contract
-src/core/engine.ts      the lifecycle: up, sleep, rm, reap, plan, doctor
+src/core/engine.ts      the lifecycle: up, sleep, rm, check, plan, doctor
 src/core/config.ts      profiles and config as code;  toml.ts  config.toml as the same thing
 src/core/state.ts       sandbox state (SQLite)
 src/core/guest/         runner.sh and stop.sh: what runs the plugins' steps inside a sandbox

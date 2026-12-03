@@ -13,12 +13,8 @@ import { Effect, Layer } from "effect"
 import type { Capability, ExecResult } from "../src/core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../src/core/provider.ts"
 
-/**
- * Everything a provider can do, except snapshot an instance as it exits: that changes how the
- * engine sleeps and wakes, so the tests of it ask for WITH_EXIT_SNAPSHOTS by name.
- */
+/** Everything a provider can do, but keep a registry. Every provider snapshots an instance as it exits. */
 export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens"]
-export const WITH_EXIT_SNAPSHOTS: ReadonlyArray<Capability> = [...ALL_CAPABILITIES, "snapshots.onExit"]
 /** A provider account several people use: it keeps the registry of their shared sandboxes. */
 export const SHARED: ReadonlyArray<Capability> = [...ALL_CAPABILITIES, "registry"]
 
@@ -95,7 +91,7 @@ export interface FakeProvider {
   /** Snapshots that exist now. */
   readonly snapshots: Set<string>
   readonly deletedSnapshots: string[]
-  /** With `snapshots.onExit`: the snapshot each stopped instance left, by instance id. */
+  /** The snapshot each stopped instance left, by instance id. */
   readonly exitSnapshots: Map<string, string>
   readonly secrets: Map<string, Readonly<Record<string, string>>>
   /** The registry (capability `registry`): what everyone using this provider account sees. */
@@ -120,7 +116,7 @@ export interface FakeProvider {
   /** The instance crashes: it stops and leaves nothing behind. */
   readonly kill: (id: string) => void
   /** The instance's main process ends, as when it puts itself to sleep or reaches the provider's
-   * lifetime limit. With `snapshots.onExit` it leaves a snapshot. */
+   * lifetime limit. It leaves a snapshot. */
   readonly exit: (id: string) => void
 }
 
@@ -160,11 +156,10 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     },
   }
 
-  /** An instance stops, by itself or terminated: where the provider does that, it leaves a snapshot. */
+  /** An instance stops, by itself or terminated: it leaves a snapshot. */
   const stop = (instance: FakeInstance) => {
     if (!instance.running) return
     instance.running = false
-    if (!fake.capabilities.has("snapshots.onExit")) return
     const id = `im-${++snapshotCount}`
     fake.snapshots.add(id)
     fake.exitSnapshots.set(instance.id, id)

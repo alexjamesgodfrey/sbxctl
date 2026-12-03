@@ -239,14 +239,14 @@ describe("a shared profile", () => {
     expect(await bob.refused((e) => e.sleep("api"))).toBe("no sandbox named api")
   })
 
-  test("the idle sweep on one machine takes over a sandbox another person woke", async () => {
-    const provider = fakeProvider({ capabilities: [...SHARED, "snapshots.onExit"] })
+  test("looking from one machine takes over a sandbox another person woke", async () => {
+    const provider = fakeProvider({ capabilities: SHARED })
     const alice = await person("alice", provider)
     const bob = await person("bob", provider)
     await alice.does((e) => e.up("api"))
     provider.exit("sb-1") // it put itself to sleep
-    // Bob's machine has never heard of it, and its sweep still settles it.
-    await bob.does((e) => e.reap)
+    // Bob's machine has never heard of it, and looking still settles it.
+    await bob.does((e) => e.check)
     expect(said).toContain("api went to sleep by itself (snapshot im-1)")
     expect(entry(provider, "api")).toMatchObject({ by: "bob", sandbox: { status: "asleep", snapshotId: "im-1" } })
     await alice.does((e) => e.sync)
@@ -326,16 +326,16 @@ describe("two people at the same sandbox", () => {
     expect(provider.registry.get("sandbox/api")).toBe(before)
   })
 
-  test("the idle sweep leaves a sandbox alone that someone is busy with, without a word", async () => {
+  test("looking leaves a sandbox alone that someone is busy with, without a word", async () => {
     const provider = account()
-    const idle: SandboxPlugin = { id: "rule", kind: "feature", activity: () => "idle" }
-    const alice = await person("alice", provider, { plugins: [idle] })
-    const bob = await person("bob", provider, { plugins: [idle] })
+    const alice = await person("alice", provider)
+    const bob = await person("bob", provider)
     await alice.does((e) => e.up("api"))
     await alice.does((e) => e.up("web"))
+    for (const id of ["sb-1", "sb-2"]) provider.exit(id) // both put themselves to sleep
     holding(provider, "api", { by: "alice", what: "putting to sleep", secondsAgo: 5 })
     said.length = 0
-    await bob.does((e) => e.reap)
+    await bob.does((e) => e.check)
     expect(statuses(bob.store)).toEqual({ api: "awake", web: "asleep" })
     expect(said.filter((line) => line.includes("api"))).toEqual([])
   })
@@ -429,7 +429,7 @@ describe("the registry", () => {
     const alice = await person("alice", provider, { shared: false })
     await alice.does((e) => e.up("api"))
     await alice.does((e) => e.sleep("api"))
-    await alice.does((e) => e.reap)
+    await alice.does((e) => e.check)
     expect([...provider.registry.keys()]).toEqual([])
   })
 
@@ -466,12 +466,12 @@ describe("the registry", () => {
 
   test("a command that changes nothing writes nothing", async () => {
     const provider = account()
-    const alice = await person("alice", provider, { plugins: [{ id: "rule", kind: "feature", activity: () => "busy" }] })
+    const alice = await person("alice", provider)
     const bob = await person("bob", provider)
     await alice.does((e) => e.up("api"))
     const before = provider.registry.get("sandbox/api")
-    // The sweep finds it in use; a second `up` finds it awake; someone else looks at it.
-    await alice.does((e) => e.reap)
+    // Looking finds it running; a second `up` finds it awake; someone else looks at it.
+    await alice.does((e) => e.check)
     await alice.does((e) => e.up("api"))
     await bob.does((e) => e.up("api"))
     expect(provider.registry.get("sandbox/api")).toBe(before)

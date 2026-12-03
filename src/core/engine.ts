@@ -1,7 +1,7 @@
 /**
- * The lifecycle engine for one profile: up (create or wake), sleep (snapshot and stop), rm, reap
- * (the idle sweep, which also takes over the snapshot of a sandbox that put itself to sleep), and
- * `plan`, which shows what a sandbox would be made of.
+ * The lifecycle engine for one profile: up (create or wake), sleep (snapshot and stop), rm, check
+ * (which takes over the snapshot of a sandbox that put itself to sleep), and `plan`, which shows
+ * what a sandbox would be made of.
  *
  * It knows no integration by name. Everything specific comes from the provider service and from
  * the profile's plugins, through the hooks in plugin.ts.
@@ -10,10 +10,10 @@ import { randomBytes } from "node:crypto"
 import { Cause, Effect, Exit, Schedule } from "effect"
 import type { ProfileConfig } from "./config.ts"
 import { assemble, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
-import { duration, isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
+import { isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
 import { orderedSteps } from "./image.ts"
 import type {
-  Activity, Awaitable, CommandContext, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
+  Awaitable, CommandContext, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
 } from "./plugin.ts"
 import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } from "./provider.ts"
 import { publishedPorts } from "./plugin.ts"
@@ -69,6 +69,18 @@ export interface Source {
   readonly use: "busy" | Date
 }
 
+/** The sleep plugin's rule applied to what is in use (see plugins/sleep/guest/verdict.sh). */
+export interface Verdict {
+  /** In use; unused, not for long enough yet; unused for long enough; close to the lifetime limit. */
+  readonly state: "busy" | "idle" | "sleep" | "lifetime"
+  /** For idle and sleep: how long unused. For lifetime: how long awake. */
+  readonly seconds: number
+  /** What is in use, or was used last. */
+  readonly source: string
+  /** How long unused before it sleeps. */
+  readonly idleSeconds: number
+}
+
 export interface UpOptions {
   readonly repo?: string
   readonly branch?: string
@@ -118,7 +130,6 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     }
     /** For a shared profile: the registry everyone's sandboxes are kept in (see shared.ts). */
     const sharing = makeSharing(provider.kv, store, profile)
-    const selfSleep = provider.capabilities.has("snapshots.onExit")
     const trustedRepo = profile.repo ? (originOf(profile.repo) ?? settings.repo) : undefined
     const ownSetup = trustedRepo ? repoDirname(repoUrl(trustedRepo)) : ""
     /** The engine's own notes on a sandbox, next to the plugins' in the state database. */
@@ -218,8 +229,6 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           SBX_SYNC: notes(sandbox.name).get().sync === true ? "1" : "0",
           SBX_WELCOME_PROMPT: settings.welcome.prompt,
           SBX_AGENTS: registry.agents.map((a) => a.id).join(" "),
-          // Whether exiting leaves a snapshot, i.e. whether /run/sbx/sleep.sh may end the instance.
-          SBX_EXIT_SNAPSHOT: selfSleep ? "1" : "0",
         }
         // What plugins registered for each other, for the steps that need it inside the sandbox.
         const shared: GuestContribution = { files: [{ path: "/run/sbx/agents.json", content: JSON.stringify(registry.agents) }] }
@@ -309,8 +318,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       Effect.gen(function* () {
         if (sandbox.status !== "awake") return sandbox
         const id = sandbox.instanceId
-        const left = id && selfSleep ? yield* provider.exitSnapshot(id, { waitSeconds }) : { none: "" }
-        // Another command (the idle sweep, say) may have dealt with it while this one waited.
+        const left = id ? yield* provider.exitSnapshot(id, { waitSeconds }) : { none: "" }
+        // Another command (`sbx ls` elsewhere, say) may have dealt with it while this one waited.
         const now = store.get(sandbox.name)
         if (!now || now.instanceId !== id || now.status !== "awake") {
           if ("snapshot" in left && left.snapshot !== now?.snapshotId) yield* Effect.ignore(provider.deleteSnapshot(left.snapshot))
@@ -542,7 +551,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const older = keep(sandbox, snapshot)
         yield* instance.terminate
         store.update(name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
-        if (selfSleep) notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), instance.id] })
+        notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), instance.id] })
         yield* prune(name, older)
         const parts = { "before sleep": t1 - t0, stopping: t2 - t1, snapshot: t3 - t2 }
         const detail = Object.entries(parts).filter(([, ms]) => ms >= 3000).map(([k, ms]) => `${k} ${Math.round(ms / 1000)}s`).join(", ")
@@ -568,9 +577,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           yield* sharing.holding(name)
           yield* instance.terminate
           // The provider snapshots it on the way out all the same: wait briefly for that, to delete it.
-          if (selfSleep) {
-            yield* Effect.ignore(provider.discardExitSnapshot(instance.id).pipe(Effect.retry({ times: 6, schedule: Schedule.spaced("3 seconds") })))
-          }
+          yield* Effect.ignore(provider.discardExitSnapshot(instance.id).pipe(Effect.retry({ times: 6, schedule: Schedule.spaced("3 seconds") })))
         }
         yield* sharing.holding(name)
         if (!options.keepSnapshot) {
@@ -623,74 +630,50 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         return out.code
       })
 
-    /** What the plugins make of a running sandbox (see `Activity`). One that fails has no say. */
-    const opinions = (sandbox: Sandbox, instance: ProviderInstance) =>
-      each((p) => p.activity && lift(p.id, () => p.activity!(wctx(p, sandbox), handle(instance))).pipe(Effect.catch(() => Effect.succeed<Activity>(null))))
-
-    /** The idle rule: leave a running sandbox awake, or sleep it, and why. */
-    const judge = (sandbox: Sandbox, said: ReadonlyArray<{ plugin: SandboxPlugin; value: Activity }>): { readonly keep: string } | { readonly sleep: string } => {
-      if (!said.length) return { keep: "no plugin in this profile says when a sandbox is idle" }
-      const verdicts = said.flatMap(({ plugin, value }) =>
-        value === "busy" || value === "idle" ? [{ plugin: plugin.id, verdict: value, note: "" }] : value && !(value instanceof Date) ? [{ plugin: plugin.id, ...value }] : [],
-      )
-      const busy = verdicts.find((v) => v.verdict === "busy")
-      if (busy) return { keep: busy.note || `in use (${busy.plugin})` }
-      const idle = verdicts.find((v) => v.verdict === "idle")
-      if (idle) return { sleep: idle.note || "idle" }
-      // A plugin that can't tell (null) adds nothing; with no date at all, go by when it woke.
-      // Keeping such a sandbox instead would keep it forever, e.g. one whose services
-      // stopped but whose instance still runs.
-      const dates = said.map((o) => o.value).filter((v): v is Date => v instanceof Date)
-      const unused = Date.now() - Math.max((sandbox.wokeAt ?? 0) * 1000, ...dates.map((d) => d.getTime()))
-      return unused > settings.idleMinutes * 60_000
-        ? { sleep: `idle ${Math.floor(unused / 60_000)}m` }
-        : { keep: `last used ${duration(unused)} ago; sleeps after ${settings.idleMinutes}m without use` }
-    }
-
     /**
-     * The idle sweep, for the profile's sandboxes recorded as awake: take over the snapshot of an
-     * instance that stopped by itself, and sleep the ones that are idle or close to the provider's
-     * lifetime limit.
+     * For the profile's sandboxes recorded as awake: record the ones whose instance has stopped
+     * (put itself to sleep, reached the lifetime limit, crashed) as asleep. One whose snapshot is
+     * still being written stays awake until the next look.
      */
-    const reap = Effect.gen(function* () {
-      const limitMs = settings.timeoutHours * 3_600_000 - 30 * 60_000
+    const check = Effect.gen(function* () {
       // A teammate may have woken a sandbox this machine never saw.
       yield* sync
-      for (const listed of store.all()) {
-        if (listed.status !== "awake" || listed.profile !== profile.name) continue
-        const check = Effect.gen(function* () {
-          const sandbox = store.get(listed.name)
-          if (!sandbox || sandbox.status !== "awake") return
-          const instance = yield* running(sandbox)
-          if (!instance) {
-            yield* settle(sandbox, 20).pipe(Effect.mapError((e) => fail(`its instance stopped; the snapshot it left isn't there yet (${e.message})`)))
-            return
-          }
-          const woke = (sandbox.wokeAt ?? 0) * 1000
-          if (woke && Date.now() - woke > limitMs) return yield* sleep(sandbox.name, "lifetime limit")
-          const verdict = judge(sandbox, yield* opinions(sandbox, instance))
-          if ("sleep" in verdict) yield* sleep(sandbox.name, verdict.sleep)
-        })
-        // Someone else busy with it (waking it, sweeping it) is reason enough to leave it alone.
-        yield* sharing.exclusive(listed.name, "checking on", check, { skipIfBusy: true }).pipe(Effect.catch((e) => Effect.sync(() => say(`${listed.name}: ${e.message}`))))
-      }
+      const awake = store.all().filter((s) => s.status === "awake" && s.profile === profile.name)
+      yield* Effect.forEach(
+        awake,
+        (listed) =>
+          sharing
+            .exclusive(
+              listed.name,
+              "checking on",
+              Effect.gen(function* () {
+                const sandbox = store.get(listed.name)
+                if (sandbox?.status === "awake" && !(yield* running(sandbox))) yield* Effect.ignore(settle(sandbox, 0))
+              }),
+              { skipIfBusy: true },
+            )
+            .pipe(Effect.catch((e) => Effect.sync(() => say(`${listed.name}: ${e.message}`)))),
+        { concurrency: 8, discard: true },
+      )
     })
 
-    /** What is in use in a running sandbox, and what the idle rule makes of it. */
+    /** What is in use in a running sandbox, and what the sleep plugin's rule makes of it. */
     const activity = (name: string) =>
       Effect.gen(function* () {
         const sandbox = yield* need(name)
         const instance = yield* needAwake(sandbox)
-        const out = yield* instance.exec("/run/sbx/activity.sh", { timeoutSeconds: 180 })
+        const out = yield* instance.exec("if [ -x /run/sbx/sleep/verdict.sh ]; then /run/sbx/sleep/verdict.sh --sources; else /run/sbx/activity.sh; fi", { timeoutSeconds: 180 })
         const sources: Source[] = []
+        let verdict: Verdict | null = null
         for (const line of out.code === 0 ? out.stdout.split("\n") : []) {
-          const [source, value] = line.trim().split(/\s+/)
-          if (source && value === "busy") sources.push({ name: source, use: "busy" })
+          const [source, value, seconds, from, idle] = line.trim().split(/\s+/)
+          if (source === "verdict:") verdict = { state: value as Verdict["state"], seconds: Number(seconds), source: from ?? "-", idleSeconds: Number.isFinite(Number(idle)) && idle !== undefined ? Number(idle) : Math.round(settings.idleMinutes * 60) }
+          else if (source && value === "busy") sources.push({ name: source, use: "busy" })
           else if (source && /^\d+$/.test(value ?? "")) sources.push({ name: source, use: new Date(Number(value) * 1000) })
         }
         const rank = (s: Source) => (s.use === "busy" ? Infinity : s.use.getTime())
         sources.sort((x, y) => rank(y) - rank(x))
-        return { sandbox: name, wokeAt: sandbox.wokeAt ? new Date(sandbox.wokeAt * 1000) : null, probed: out.code === 0, sources, verdict: judge(sandbox, yield* opinions(sandbox, instance)) }
+        return { sandbox: name, wokeAt: sandbox.wokeAt ? new Date(sandbox.wokeAt * 1000) : null, probed: out.code === 0, sources, verdict }
       })
 
     /** What `up` would create, without creating or minting anything. */
@@ -735,8 +718,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       if (profile.shared) {
         findings.push({ level: "info", label: `shared: its sandboxes are kept in ${provider.description}'s registry. Everyone who uses the profile sees them, and acts with the credentials stored there` })
       }
-      if (!plugins.some((p) => p.activity)) {
-        findings.push({ level: "info", label: "idle sleep: off (no plugin says when a sandbox is idle; add the sleep plugin). Sandboxes sleep by `sbx sleep` or at the lifetime limit" })
+      if (!plugins.some((p) => p.id === "sleep")) {
+        findings.push({ level: "info", label: "idle sleep: off (add the sleep plugin). Sandboxes sleep by `sbx sleep` or at the lifetime limit" })
       }
       findings.push({ level: "info", label: `sandbox: ${settings.cpu} CPU, ${settings.memoryMiB} MiB; plugins: ${plugins.map((p) => p.id).join(", ")}` })
       return findings
@@ -768,7 +751,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ),
     })
 
-    return { profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, setup, logs, run, reap, activity, plan, doctor, finish, sync }
+    return { profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, setup, logs, run, check, activity, plan, doctor, finish, sync }
   })
 
 export type Engine = Effect.Success<ReturnType<typeof makeEngine>>
