@@ -25,7 +25,7 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 | --- | --- | --- |
 | How many per profile | one | any number |
 | What it owns | compute: images, sandboxes, running commands in them, snapshots, secrets | one integration: what it adds to a workspace's sandbox, and what it does on the broker host around the workspace's lifecycle |
-| Built in | Modal, local Docker | workspace, tailscale, tailscale-ssh, tunnel, gateway, github, egress headers, aws, codex, claude, docker, nvim, t3, rex |
+| Built in | Modal, local Docker | workspace, tailscale, tailscale-ssh, tunnel, models, github, egress headers, aws, codex, claude, docker, nvim, t3, rex |
 | Written with | Effect (a service) | plain objects; no Effect needed |
 | Declares | the [capabilities](#capabilities-and-requires) it has | the capabilities it `requires` |
 
@@ -122,7 +122,7 @@ and what happens next depends on the hook:
 
 ### When they run
 
-For every command that works on a profile (all but `ls`, `profile` and `gateway`), sbxctl first checks
+For every command that works on a profile (all but `ls` and `profile`), sbxctl first checks
 that plugin ids are unique and that the provider has what each plugin `requires`, then calls `register`
 on every plugin, in list order. Then:
 
@@ -382,8 +382,8 @@ and read in any later hook:
 | --- | --- | --- |
 | `agents` | claude, codex | t3 (a T3 provider and a first-boot thread per agent), rex (a pane per agent in the first-boot layout). Also given to guest steps as `SBX_AGENTS` and `/run/sbx/agents.json`. |
 | `network` | tailscale, tunnel | t3 (the environment's label, the pairing link), rex, tailscale-ssh. `{ kind, hostname(workspace), url(workspace, sandbox) }`. |
-| `models` | gateway | claude (`anthropicBaseUrl`), codex (`openaiBaseUrl`) |
-| `forwards` | gateway | tailscale: each `host:port` on the tailnet is made reachable inside the sandbox, at the same name |
+| `models` | models | claude (`anthropicBaseUrl`), codex (`openaiBaseUrl`) |
+| `forwards` | models | tailscale: each `host:port` on the tailnet is made reachable inside the sandbox, at the same name |
 | `editor` | nvim | rex: the editor pane of the first-boot layout (given to its steps as `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`) |
 
 All `register` hooks have run before any other hook, so reading the registry in `sandbox`, `guest` or

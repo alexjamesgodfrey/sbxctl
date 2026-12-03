@@ -139,7 +139,7 @@ export interface Registry {
   /** `host:port` on the private network that must be reachable from inside the sandbox. */
   forwards: string[]
   network?: NetworkInfo
-  /** Where agents reach their models when a gateway holds the keys (see plugins/gateway). */
+  /** Where agents reach their models when a proxy holds the keys (see plugins/models). */
   models?: { anthropicBaseUrl?: string; openaiBaseUrl?: string }
 }
 

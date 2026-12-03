@@ -111,7 +111,7 @@ default_profile = "work"
 tailnet = "example.ts.net"
 oauth_file = "${OAUTH_FILE}"
 [defaults.models]
-anthropic_base_url = "https://gateway:8318"
+anthropic_base_url = "https://models:8318"
 [defaults.sandbox]
 cpu = 2.0
 [profiles.work.modal]
@@ -158,9 +158,9 @@ describe("config.toml", () => {
     expect(work.provider.description).toBe("Modal acme/dev")
     expect(personal.provider.description).toBe("Modal personal-modal/main")
 
-    // The gateway's address: from [defaults] for one, overridden by the other.
-    expect((await engineWith(work, ["gateway"])).context.registry.models).toEqual({ anthropicBaseUrl: "https://gateway:8318" })
-    expect((await engineWith(personal, ["gateway"])).context.registry.models).toEqual({ anthropicBaseUrl: "https://elsewhere:8318" })
+    // The model proxy's address: from [defaults] for one, overridden by the other.
+    expect((await engineWith(work, ["models"])).context.registry.models).toEqual({ anthropicBaseUrl: "https://models:8318" })
+    expect((await engineWith(personal, ["models"])).context.registry.models).toEqual({ anthropicBaseUrl: "https://elsewhere:8318" })
 
     expect(work.name).toBe("work")
     expect(personal.dir).toBe(join(CONFIG_DIR, "profiles", "personal"))
@@ -196,11 +196,12 @@ describe("config.toml", () => {
     personal.models!.tailnet_forwards.push("mutated:1")
     personal.workspace!.repos.push("mutated/repo")
     personal.sandbox!.cpu = 99
-    personal.gateway!.port = 1
+    personal.rex!.port = 1
 
     // ...and neither the other profile, nor the same one read again, nor the built-ins notice.
     const work = layered(file, "work")
-    expect(work.models).toMatchObject({ anthropic_base_url: "https://gateway:8318", tailnet_forwards: [] })
+    expect(work.models).toMatchObject({ anthropic_base_url: "https://models:8318", tailnet_forwards: [] })
+    expect(work.rex!.port).toBe(8443)
     expect(work.workspace!.repos).toEqual([])
     expect(work.sandbox!.cpu).toBe(2)
     expect(work.sandbox!.memory).toBe(8192) // personal's own memory setting stayed personal's
@@ -276,6 +277,9 @@ describe("config.toml", () => {
     // Saying "vm" as well is fine; any other runtime is a contradiction.
     expect(root(BASE + '[profiles.a.sandbox]\ndocker = true\nruntime = "vm"\n').profile("a").settings.runtime).toBe("vm")
     expect(refusal(() => root(BASE + '[profiles.a.sandbox]\ndocker = true\nruntime = "gvisor"\n').profile("a"))).toBe('profile a: [sandbox] docker = true needs runtime = "vm", not "gvisor"')
+    expect(refusal(() => root(BASE + '[profiles.a.models]\ncodex_auth = "key"\n').profile("a"))).toBe('profile a: [models] codex_auth is "proxy" or "api-key", not "key"')
+    // The former name of "proxy" still loads.
+    expect(ids(root(BASE + '[profiles.a.models]\ncodex_auth = "gateway"\n').profile("a"))).toContain("codex")
     // Without docker a runtime is just a setting.
     expect(root(BASE + '[profiles.a.sandbox]\nruntime = "gvisor"\n').profile("a").settings.runtime).toBe("gvisor")
 
@@ -326,17 +330,17 @@ describe("config.toml", () => {
   test("sections switch the built-in plugins on and off", () => {
     const usual = ids(root(BASE).profile("a"))
     for (const id of ["tailscale", "codex", "claude", "nvim", "rex", "t3"]) expect(usual).toContain(id)
-    for (const id of ["gateway", "github", "docker", "tunnel", "tailscale-ssh"]) expect(usual).not.toContain(id)
+    for (const id of ["models", "github", "docker", "tunnel", "tailscale-ssh"]) expect(usual).not.toContain(id)
     // Codex comes before Claude: the order of the first-boot layout.
     expect(usual.indexOf("codex")).toBeLessThan(usual.indexOf("claude"))
 
     const changed = root(
       BASE +
         "[profiles.a.agents]\nclaude = false\n[profiles.a.editor]\nnvim = false\n[profiles.a.rex]\nenabled = false\n[profiles.a.github]\nenabled = true\n" +
-        '[profiles.a.models]\nopenai_base_url = "https://gateway:8318/v1"\n' +
+        '[profiles.a.models]\nopenai_base_url = "https://models:8318/v1"\n' +
         '[[profiles.a.egress.header]]\ndomain = "api.example.com"\nsecret = "sbx-example"\nheaders = { Authorization = "Bearer $TOKEN" }\n',
     ).profile("a")
-    for (const id of ["tailscale", "codex", "t3", "gateway", "github", "egress-api.example.com"]) expect(ids(changed)).toContain(id)
+    for (const id of ["tailscale", "codex", "t3", "models", "github", "egress-api.example.com"]) expect(ids(changed)).toContain(id)
     for (const id of ["claude", "nvim", "rex"]) expect(ids(changed)).not.toContain(id)
     expect(new Set(ids(changed)).size).toBe(ids(changed).length)
   })

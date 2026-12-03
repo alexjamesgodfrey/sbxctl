@@ -6,7 +6,7 @@
  */
 import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
-import { aws, claude, codex, docker, egressHeader, gateway, github, nvim, rex, t3, tailscale, tailscaleSsh, tunnel } from "../plugins/index.ts"
+import { aws, claude, codex, docker, egressHeader, github, models as modelProxy, nvim, rex, t3, tailscale, tailscaleSsh, tunnel } from "../plugins/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { PROFILE_RE, resolveProfile, type ProfileInput, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
@@ -36,9 +36,9 @@ export const DEFAULTS: Record<string, Section> = {
   tailscale: { tailnet: "", tag: "", hostname_prefix: "", oauth_file: "" },
   agents: { claude: true, codex: true },
   extra_tailnet: { name: "", tag: "", oauth_file: "", ssh: [] },
-  models: { anthropic_base_url: "", openai_base_url: "", tailnet_forwards: [], codex_auth: "gateway", openai_secret: "sbx-openai" },
-  // Read by `sbx gateway` only, on the host that runs it (from [defaults.gateway]).
-  gateway: { upstream: "http://127.0.0.1:8317", port: 8318, key_file: "~/.config/sbx/model-key" },
+  // Your model proxy on the tailnet. codex_auth: "proxy" (through it, like Claude) or "api-key"
+  // (straight to OpenAI, with the key in openai_secret added at the egress).
+  models: { anthropic_base_url: "", openai_base_url: "", tailnet_forwards: [], codex_auth: "proxy", openai_secret: "sbx-openai" },
   editor: { nvim: true, nvim_version: "0.12.4", nvim_config: "~/.config/nvim" },
   t3: { auto_pair: true, auto_confirm: true },
   workspace: { repo: "", repos: [] },
@@ -83,7 +83,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   if (sandbox.docker && !["", "vm"].includes(sandbox.runtime)) refuse(`[sandbox] docker = true needs runtime = "vm", not "${sandbox.runtime}"`)
   const xt = c.extra_tailnet!
   const models = c.models!
-  const hasGateway = models.anthropic_base_url || models.openai_base_url || models.tailnet_forwards.length
+  if (!["proxy", "api-key", "gateway"].includes(models.codex_auth)) refuse(`[models] codex_auth is "proxy" or "api-key", not "${models.codex_auth}"`)
+  const hasProxy = models.anthropic_base_url || models.openai_base_url || models.tailnet_forwards.length
   const repoPanes: Record<string, Array<{ label: string; command: string }>> = {}
   for (const [repo, settings] of Object.entries(c.repo ?? {})) if (settings?.panes) repoPanes[repo] = settings.panes
 
@@ -99,8 +100,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
           })
         : tunnel({ allowCidrs: c.network!.tunnel_allow_cidrs }),
       tailnet && xt.name && tailscaleSsh({ name: xt.name, tag: xt.tag, oauthFile: xt.oauth_file, ssh: xt.ssh }),
-      hasGateway &&
-        gateway({
+      hasProxy &&
+        modelProxy({
           ...(models.anthropic_base_url ? { anthropicBaseUrl: models.anthropic_base_url } : {}),
           ...(models.openai_base_url ? { openaiBaseUrl: models.openai_base_url } : {}),
           forwards: models.tailnet_forwards,

@@ -86,7 +86,7 @@ export const profiles = (): Profiles => ({
     {
       name: "work",
       provider: "Modal acme/dev",
-      plugins: ["tailscale", "gateway", "github", "aws", "docker", "codex", "claude", "nvim", "t3", "rex"],
+      plugins: ["tailscale", "models", "github", "aws", "docker", "codex", "claude", "nvim", "t3", "rex"],
       defaultRepo: "acme/api",
     },
     { name: "lab", error: BROKEN },

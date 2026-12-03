@@ -4,13 +4,13 @@
 // It needs no package.json: `import ... from "sbxctl"` resolves to the sbxctl that is running.
 // Nothing is on by default here: a profile has exactly the plugins you list (plus the workspace
 // itself: the base image, the repos and the setup scripts).
-import { aws, claude, codex, defineConfig, docker, gateway, github, modal, nvim, rex, t3, tailscale } from "sbxctl"
+import { aws, claude, codex, defineConfig, docker, github, modal, models, nvim, rex, t3, tailscale } from "sbxctl"
 // A plugin of your own, from a file next to this one or from an npm package (docs/plugins.md):
 // import { dotfiles } from "./plugins/dotfiles/index.ts"
 
-// The model gateway: `sbx gateway` on the host that runs your model proxy, published on the
-// tailnet with `tailscale serve`. It swaps the placeholder token agents send for the proxy's key.
-const gatewayHost = "gateway-host.example.ts.net:8318"
+// Your model proxy, published on the tailnet with `tailscale serve`. It holds the provider keys and
+// accepts the placeholder token agents send; the tailnet policy decides who reaches it.
+const modelHost = "model-host.example.ts.net:8318"
 
 export default defineConfig({
   defaultProfile: "work",
@@ -20,10 +20,10 @@ export default defineConfig({
   defaults: {
     plugins: [
       tailscale({ tailnet: "example.ts.net" }), // your tailnet's MagicDNS suffix
-      gateway({
-        anthropicBaseUrl: `https://${gatewayHost}`,
-        openaiBaseUrl: `https://${gatewayHost}/v1`,
-        forwards: [gatewayHost],
+      models({
+        anthropicBaseUrl: `https://${modelHost}`,
+        openaiBaseUrl: `https://${modelHost}/v1`,
+        forwards: [modelHost],
       }),
       // Agents in the order of the first-boot layout, top to bottom.
       codex(),

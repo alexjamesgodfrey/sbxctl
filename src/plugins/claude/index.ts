@@ -1,6 +1,7 @@
 /**
- * Claude Code as an agent. It talks to a model gateway that holds the real key; the sandbox only
- * has a placeholder token. Without a gateway it is installed but has no credentials.
+ * Claude Code as an agent. It talks to a model proxy on the tailnet that holds the real key or
+ * login; the sandbox only has a placeholder token. Without one it is installed but has no
+ * credentials.
  */
 import type { WorkspacePlugin } from "../../core/plugin.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
@@ -9,7 +10,7 @@ import off from "./guest/off.sh" with { type: "text" }
 export interface ClaudeOptions {
   /** Model for the first-boot pane and thread. */
   readonly model?: string
-  /** Anthropic-compatible endpoint. Default: the profile's model gateway. */
+  /** Anthropic-compatible endpoint. Default: the profile's model proxy. */
   readonly baseUrl?: string
 }
 

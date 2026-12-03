@@ -144,12 +144,12 @@ terminal (or `sbx run t1 -- '…'`):
 | `aws sts get-caller-identity` | `…assumed-role/<role>/sbx-t1`, where `<role>` is `sbx-P` unless you named it (if AWS is enabled) |
 | `claude -p "say ok" </dev/null` | `ok` (if Claude is enabled) |
 | `codex exec --skip-git-repo-check "say ok" </dev/null` | `ok` (if Codex is enabled) |
-| `timeout 6 tailscale nc <gateway-host> 8318 </dev/null && echo reachable` | `reachable` (the model gateway) |
-| `timeout 6 tailscale nc <gateway-host> 22 </dev/null \|\| echo blocked` | `blocked` |
+| `timeout 6 tailscale nc <model-host> 8318 </dev/null && echo reachable` | `reachable` (the model proxy) |
+| `timeout 6 tailscale nc <model-host> 22 </dev/null \|\| echo blocked` | `blocked` |
 | `timeout 6 tailscale nc <broker-host> 22 </dev/null \|\| echo blocked` | `blocked` (none of your machines) |
 
 On the broker host, `sbx plan t1 --json | jq .sandbox.env` prints every environment value the sandbox is
-created with: placeholders and settings, no credential. On the gateway host, `sbx gateway` has logged a
+created with: placeholders and settings, no credential. On the model host, the proxy's own log has a
 line for each model request.
 
 With two profiles, also check that a sandbox of one can't reach a sandbox of the other the same way.
@@ -204,6 +204,6 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
 | What sleep stopped, and when | `sbx run NAME -- tail /var/log/sbx-stop.log` |
 | Rex server log in a workspace | `sbx run NAME -- tail -50 /var/log/rex.log` |
 | Reaper | `~/.local/state/sbx/reap.log` (broker host) |
-| Model requests | the output of `sbx gateway` (gateway host) |
+| Model requests | your model proxy's log (model host) |
 | AWS edge | Modal dashboard → app `sbx` → the sandbox → container `edge` |
 | Workspaces | `sbx ls`, `sbx tui`; Modal dashboard → P's workspace / environment / `sbx` |

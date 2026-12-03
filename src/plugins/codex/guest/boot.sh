@@ -6,7 +6,7 @@ if ! command -v codex >/dev/null 2>&1; then
   npm i -g @openai/codex >/var/log/codex-install.log 2>&1 || echo "[sbx] warning: codex did not install (see /var/log/codex-install.log)"
 fi
 mkdir -p /root/.codex
-if [ "${SBX_CODEX_AUTH:-gateway}" = api-key ]; then
+if [ "${SBX_CODEX_AUTH:-proxy}" = api-key ]; then
   # Straight to OpenAI: Codex sends the placeholder OPENAI_API_KEY and the sandbox's egress layer
   # replaces the Authorization header with the real key.
   cat > /root/.codex/config.toml <<CODEX

@@ -1,6 +1,6 @@
 /**
  * Codex as an agent, authenticated one of two ways, neither of which puts a key in the sandbox:
- * - "gateway": through the profile's model gateway, which holds the key
+ * - "proxy": through the profile's model proxy on the tailnet, which holds the key or login
  * - "api-key": straight to api.openai.com; the key is a provider secret added at the egress
  */
 import type { Finding, WorkspacePlugin } from "../../core/plugin.ts"
@@ -10,16 +10,17 @@ import off from "./guest/off.sh" with { type: "text" }
 export interface CodexOptions {
   /** Model for the first-boot pane and thread. */
   readonly model?: string
-  readonly auth?: "gateway" | "api-key"
+  /** "gateway" is the former name of "proxy". */
+  readonly auth?: "proxy" | "api-key" | "gateway"
   /** For "api-key": the provider secret holding OPENAI_API_KEY (`sbx secret openai`). */
   readonly secret?: string
-  /** For "gateway": an OpenAI-compatible endpoint. Default: the profile's model gateway. */
+  /** For "proxy": an OpenAI-compatible endpoint. Default: the profile's model proxy. */
   readonly baseUrl?: string
 }
 
 export const codex = (options: CodexOptions = {}): WorkspacePlugin => {
   const model = options.model ?? "gpt-6.2-sol"
-  const auth = options.auth ?? "gateway"
+  const auth = options.auth === "api-key" ? "api-key" : "proxy"
   const secret = options.secret ?? "sbx-openai"
   return {
     id: "codex",
@@ -54,7 +55,7 @@ export const codex = (options: CodexOptions = {}): WorkspacePlugin => {
         ? { env: { OPENAI_API_KEY: "sbx-placeholder" }, egress: [{ domain: "api.openai.com", headers: { Authorization: "Bearer $OPENAI_API_KEY" }, secret }] }
         : {},
     guest: (ctx) => ({
-      env: { SBX_CODEX_AUTH: auth, SBX_OPENAI_BASE_URL: auth === "gateway" ? (options.baseUrl ?? ctx.registry.models?.openaiBaseUrl ?? "") : "" },
+      env: { SBX_CODEX_AUTH: auth, SBX_OPENAI_BASE_URL: auth === "proxy" ? (options.baseUrl ?? ctx.registry.models?.openaiBaseUrl ?? "") : "" },
       steps: [
         { kind: "boot", order: 66, name: "codex", script: boot },
         { kind: "off", name: "codex", script: off },

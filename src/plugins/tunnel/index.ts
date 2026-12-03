@@ -1,7 +1,7 @@
 /**
  * The provider's public HTTPS tunnel as the network, for trying sbxctl without a tailnet. The
  * workspace's T3 server is reachable from `allowCidrs` only. No private network means no Rex and
- * no model gateway over it.
+ * no model proxy over it.
  */
 import type { WorkspacePlugin } from "../../core/plugin.ts"
 
