@@ -22,7 +22,9 @@ if command -v rex >/dev/null; then
     case "$rex_bin" in /usr/local/bin/*|/usr/bin/*) ;; *) install -m 755 "$rex_bin" /usr/local/bin/rex ;; esac
     getent group sbx >/dev/null || groupadd sbx
     chgrp sbx /run/rex && chmod 750 /run/rex
-    REX_EXTRA=(--socket-mode 0660)
+    # Also on loopback over plain HTTP, for Rex.app through the person's forward. Only what runs
+    # inside the sandbox reaches it, and everyone there may use sudo anyway.
+    REX_EXTRA=(--socket-mode 0660 --extra-listen "http://127.0.0.1:${SBX_REX_LOOPBACK_PORT:-7297}" --allow-anonymous)
   fi
   (cd "$SBX_WORKDIR" 2>/dev/null || cd /root
    while [ ! -e /run/sbx/stopping ]; do

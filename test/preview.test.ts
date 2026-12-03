@@ -227,7 +227,7 @@ describe("sbx preview", () => {
         profile: { name: "app", base: "mine", dir: EMPTY_DIR },
         settings: { ...SETTINGS, repoPanes: { app: [{ label: "dev", command: "./dev.sh" }], docs: [{ label: "docs", command: "make serve" }] }, preview: { idleMinutes: 10, repoPanes: { app: [{ label: "dev", command: "./dev.sh --public" }] } } },
         provider: { name: "fake", capabilities: new Set() },
-        registry: { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } },
+        registry: { agents: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } },
         sandbox: { name: "w", repos: ["app", "docs"], kind },
       }) as unknown as SandboxContext
     const panes = (kind: "dev" | "preview") => JSON.parse(((rex().guest!(ctx(kind)) as GuestContribution).files ?? []).find((f) => f.path === "/run/sbx/panes.json")!.content) as Array<{ label: string; command: string }>
@@ -272,7 +272,7 @@ describe("published ports", () => {
   })
 
   test("the tailnet plugin says where each is", async () => {
-    const ctx = { profile: { name: "app", base: "mine", dir: EMPTY_DIR }, settings: { ...SETTINGS, ports: PORTS }, registry: { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as unknown as SandboxContext
+    const ctx = { profile: { name: "app", base: "mine", dir: EMPTY_DIR }, settings: { ...SETTINGS, ports: PORTS }, registry: { agents: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as unknown as SandboxContext
     const plugin = net()
     plugin.register!(ctx)
     const instance = { id: "sb", exec: async (command: string) => ({ code: 0, stdout: dns(command)?.stdout ?? "", stderr: "" }), tunnelUrl: async () => "", connectToken: async () => ({ url: "", token: "" }), sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }) } as Instance
@@ -350,7 +350,7 @@ describe("published ports", () => {
   })
 
   test("the device's own record of its name is believed only as this sandbox's name on this tailnet", async () => {
-    const ctx = { profile: { name: "app", base: "mine", dir: EMPTY_DIR }, settings: SETTINGS, registry: { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as unknown as SandboxContext
+    const ctx = { profile: { name: "app", base: "mine", dir: EMPTY_DIR }, settings: SETTINGS, registry: { agents: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as unknown as SandboxContext
     net().register!(ctx)
     const at = (recorded: string) => ctx.registry.network!.url("api", { id: "sb", exec: async () => ({ code: 0, stdout: `${recorded}\n`, stderr: "" }), tunnelUrl: async () => "", connectToken: async () => ({ url: "", token: "" }), sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }) } as Instance)
     expect(await at("mine-api.example.ts.net")).toBe("https://mine-api.example.ts.net")
@@ -523,7 +523,7 @@ describe("the T3 server's version on a machine without the desktop app", () => {
   test("`auto` has nothing to go by there: the sandbox keeps the version it has", () => {
     const plugin = t3({}, { desktopVersion: () => "" })
     expect(plugin.image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3"])
-    const guest = plugin.guest!({ registry: { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as never) as GuestContribution
+    const guest = plugin.guest!({ registry: { agents: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as never) as GuestContribution
     expect(guest.env!.SBX_T3_VERSION).toBe("")
     // The boot step only reinstalls for a version it was given.
     expect(guest.steps!.find((s) => s.kind === "boot")!.script).toContain('if [ -n "${SBX_T3_VERSION:-}" ] &&')

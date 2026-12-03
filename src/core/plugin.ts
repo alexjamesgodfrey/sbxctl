@@ -143,8 +143,11 @@ export interface NetworkInfo {
   /** Where one of the profile's published ports is reached from outside. */
   readonly portUrl?: (sandbox: string, instance: Instance, port: PublishedPort) => Promise<string>
   /** For a network that people reach over SSH: the host name this machine's ssh knows the
-   * sandbox by, and the account a person here logs in as. Clients such as Rex connect that way. */
+   * sandbox by, and the account a person here logs in as. */
   readonly ssh?: { readonly host: (sandbox: string) => string; readonly user: string }
+  /** Where this machine reaches one of the registry's `clientPorts`, for a network that brings
+   * them here (ssh's forwards). */
+  readonly clientUrl?: (sandbox: string, name: string) => Promise<string | undefined>
 }
 
 /** A port of the sandbox that people open from outside it: a dev server, a preview. */
@@ -166,6 +169,9 @@ export interface Registry {
   editor?: { label: string; command: string }
   /** `host:port` on the private network that must be reachable from inside the sandbox. */
   forwards: string[]
+  /** Ports inside the sandbox that clients on people's machines use (T3's server, Rex's): a
+   * network that doesn't publish the sandbox itself brings these to each machine. */
+  clientPorts: Array<{ readonly name: string; readonly port: number }>
   network?: NetworkInfo
   /** Where agents reach their models when a proxy holds the keys (see plugins/models). */
   models?: { anthropicBaseUrl?: string; openaiBaseUrl?: string }

@@ -147,6 +147,9 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
   return {
     id: "t3",
     kind: "client",
+    register: (ctx) => {
+      ctx.registry.clientPorts.push({ name: "t3", port: PORT })
+    },
     image: () => [{ id: "t3", order: 40, commands: [`RUN npm i -g t3${pinned() ? `@${pinned()}` : ""}`] }],
     sandbox: () => ({ env: { T3CODE_SERVER_BROWSER_SANDBOX: "0" } }),
     guest: (ctx) => ({

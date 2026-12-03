@@ -16,7 +16,7 @@ import { hostAlias, paths, ssh, sshDir } from "../src/plugins/ssh/index.ts"
 const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
 process.env.HOME = HOME
 
-const registry = (): Registry => ({ agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } })
+const registry = (): Registry => ({ agents: [], forwards: [], clientPorts: [{ name: "t3", port: 3773 }, { name: "rex", port: 7297 }], edge: { domains: [], hosts: [], secrets: [] } })
 
 const context = (o: { name?: string; ports?: Array<{ name: string; port: number }>; owner?: string; secrets?: Map<string, Record<string, string>>; said?: string[]; reg?: Registry } = {}): SandboxContext => {
   const secrets = o.secrets ?? new Map()
@@ -124,10 +124,12 @@ describe("the ssh plugin", () => {
 
     const ports = JSON.parse(readFileSync(paths.portsPath(), "utf8")).api
     expect(ports.ports.auth).toBe(auth)
-    expect(ports.t3).toBeGreaterThanOrEqual(37730)
-    expect(await ctx.registry.network!.url("api", instance())).toBe(`http://127.0.0.1:${ports.t3}`)
+    expect(ports.clients.t3).toBeGreaterThanOrEqual(37730)
+    expect(ports.clients.rex).not.toBe(ports.clients.t3)
+    expect(await ctx.registry.network!.url("api", instance())).toBe(`http://127.0.0.1:${ports.clients.t3}`)
+    expect(await ctx.registry.network!.clientUrl!("api", "rex")).toBe(`http://127.0.0.1:${ports.clients.rex}`)
     expect(await ctx.registry.network!.portUrl!("api", instance(), { name: "auth", port: auth })).toBe(`http://localhost:${auth}`)
-    expect(await plugin.info!(ctx, instance())).toEqual(["ssh sbx-api", `T3: http://127.0.0.1:${ports.t3}`, `auth: http://localhost:${auth}`])
+    expect(await plugin.info!(ctx, instance())).toEqual(["ssh sbx-api", `T3: http://127.0.0.1:${ports.clients.t3}`, `auth: http://localhost:${auth}`])
 
     // Your own ~/.ssh/config gets the Include once.
     await plugin.ready!(ctx, instance(), { pair: false, open: true })
@@ -160,7 +162,7 @@ describe("the ssh plugin", () => {
     const all = JSON.parse(readFileSync(paths.portsPath(), "utf8"))
     expect(all.one.ports.auth).toBe(auth)
     expect(all.two.ports.auth).not.toBe(auth)
-    expect(all.one.t3).not.toBe(all.two.t3)
+    expect(all.one.clients.t3).not.toBe(all.two.clients.t3)
   })
 
   test("removing a sandbox removes its host, its ports and its token", async () => {
@@ -240,13 +242,16 @@ describe("GitHub as each person", () => {
 })
 
 describe("Rex over ssh", () => {
-  test("the host is the sandbox's shared server, reached as your account", async () => {
+  test("the host is the shared server's loopback listener, forwarded here", async () => {
     const calls: string[] = []
-    const network: NetworkInfo = { kind: "ssh", hostname: hostAlias, url: async () => "http://127.0.0.1:37730", ssh: { host: hostAlias, user: "alice" } }
+    const network: NetworkInfo = {
+      kind: "ssh", hostname: hostAlias, url: async () => "http://127.0.0.1:37730", ssh: { host: hostAlias, user: "alice" },
+      clientUrl: async (_sandbox, name) => (name === "rex" ? "http://127.0.0.1:37731" : undefined),
+    }
     const plugin = rex({}, { warmTls: async () => void calls.push("warm"), hosts: { ensure: async (label, url) => void calls.push(`${label} ${url}`), remove: async () => {} } })
     const ctx = { ...context(), registry: { ...registry(), network } }
     await plugin.ready!(ctx, instance(), { pair: false, open: true })
-    expect(calls).toEqual(["sbx-api ssh://alice@sbx-api/run/rex/server.sock"])
-    expect(await plugin.info!(ctx, instance())).toEqual(["Rex host sbx-api: ssh://alice@sbx-api/run/rex/server.sock"])
+    expect(calls).toEqual(["sbx-api http://127.0.0.1:37731"])
+    expect(await plugin.info!(ctx, instance())).toEqual(["Rex host sbx-api: http://127.0.0.1:37731"])
   })
 })

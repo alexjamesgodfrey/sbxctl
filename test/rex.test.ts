@@ -412,13 +412,16 @@ const context = (
     hasSecret: async () => false, putSecret: async () => {}, readSecret: async () => ({}),
     identity: async () => ({ issuer: "", audience: "", subjects: [], account: "" }),
   },
-  registry: { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] }, ...(o.network === null ? {} : { network: o.network ?? tailnet }) },
+  registry: { agents: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, ...(o.network === null ? {} : { network: o.network ?? tailnet }) },
   say: (message) => void o.said?.push(message),
   sandbox: { name: sandbox, repo: null, branch: null, workdir: `/work/${o.repos?.[0] ?? "work"}`, repos: o.repos ?? [], firstBoot: false, kind: o.kind ?? "dev", owner: "" },
   state: { get: () => ({}), set: () => {} },
   local: { get: () => ({}), set: () => {} },
   planning: false,
 })
+
+/** The plugin's files other than the step it adds for people's accounts (plugins/ssh). */
+const panesOnly = (guest: GuestContribution) => (guest.files ?? []).filter((f) => !f.path.startsWith("/run/sbx/person.d/"))
 
 describe("the rex plugin", () => {
   test("is a client plugin that installs the Rex server in the image", () => {
@@ -433,8 +436,8 @@ describe("the rex plugin", () => {
 
   test("a sandbox without configured panes gets the steps and no pane files", async () => {
     const guest = (await rex().guest!(context("api", { repos: ["api"], repoPanes: { deployment: [{ label: "dev", command: "make dev" }] } }))) as GuestContribution
-    expect(guest.env).toEqual({ SBX_REX: "1", SBX_REX_PORT: "8443", SBX_REX_CHANNEL: "preview" })
-    expect(guest.files).toEqual([])
+    expect(guest.env).toEqual({ SBX_REX: "1", SBX_REX_PORT: "8443", SBX_REX_CHANNEL: "preview", SBX_REX_LOOPBACK_PORT: "7297" })
+    expect(panesOnly(guest)).toEqual([])
     expect(guest.secretEnv).toBeUndefined()
     expect(guest.steps!.map((s) => `${s.kind}.d/${s.order === undefined ? "" : `${s.order}-`}${s.name}`).sort()).toEqual([
       "activity.d/rex", "boot.d/70-rex", "post.d/20-rex-welcome", "post.d/30-rex-panes", "stop.d/20-rex-panes", "stop.d/30-rex",
@@ -459,8 +462,8 @@ describe("the rex plugin", () => {
       },
     })
     const guest = (await rex({ port: 9443 }).guest!(ctx)) as GuestContribution
-    expect(guest.env).toEqual({ SBX_REX: "1", SBX_REX_PORT: "9443", SBX_REX_CHANNEL: "preview" })
-    expect(guest.files!.map((f) => [f.path, f.mode])).toEqual([["/run/sbx/panes.json", undefined], ["/run/sbx/panes.sh", "700"]])
+    expect(guest.env).toEqual({ SBX_REX: "1", SBX_REX_PORT: "9443", SBX_REX_CHANNEL: "preview", SBX_REX_LOOPBACK_PORT: "7297" })
+    expect(panesOnly(guest).map((f) => [f.path, f.mode])).toEqual([["/run/sbx/panes.json", undefined], ["/run/sbx/panes.sh", "700"]])
     expect(JSON.parse(guest.files![0]!.content)).toEqual([
       { label: "dev", command: "make dev", cwd: "/work/deployment" },
       { label: "logs", command: "tail -f log/dev.log", cwd: "/work/deployment" },
@@ -473,7 +476,7 @@ describe("the rex plugin", () => {
 
   test("a repo named like a built-in property has no panes", async () => {
     const guest = (await rex().guest!(context("api", { repos: ["constructor", "toString"] }))) as GuestContribution
-    expect(guest.files).toEqual([])
+    expect(panesOnly(guest)).toEqual([])
   })
 
   test("ready waits for the certificate, then has Rex.app list the sandbox", async () => {

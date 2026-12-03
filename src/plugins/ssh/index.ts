@@ -45,8 +45,8 @@ export interface SshOverrides {
   readonly reachable?: (url: string, seconds: number) => Promise<boolean>
 }
 
-/** T3's server port inside the sandbox (plugins/t3). */
-const T3_PORT = 3773
+/** Where this machine's forwards of clients' ports start (T3's server, Rex's). */
+const CLIENT_BASE = 37730
 
 
 export const sshDir = () => join(STATE_DIR, "ssh")
@@ -85,7 +85,9 @@ export const ensureKey = (): string => {
 // ---------------------------------------------------------------- local ports
 
 interface Allocation {
-  readonly t3: number
+  /** The registry's client ports (t3, rex), by name: the local port each is forwarded to. */
+  readonly clients: Readonly<Record<string, number>>
+  /** The profile's published ports, by name. */
   readonly ports: Readonly<Record<string, number>>
 }
 
@@ -96,28 +98,40 @@ const free = (port: number) =>
     server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)))
   })
 
+type Named = ReadonlyArray<{ readonly name: string; readonly port: number }>
+
 /** The local ports a sandbox's forwards use on this machine: the same ones every time. */
-const allocate = async (sandbox: string, wanted: ReadonlyArray<{ name: string; port: number }>, running: boolean): Promise<Allocation> => {
+const allocate = async (sandbox: string, clients: Named, wanted: Named, running: boolean): Promise<Allocation> => {
   const all = readJson<Record<string, Allocation>>(portsPath(), {})
   const mine = all[sandbox]
-  const others = new Set(Object.entries(all).filter(([n]) => n !== sandbox).flatMap(([, a]) => [a.t3, ...Object.values(a.ports)]))
+  const others = new Set(Object.entries(all).filter(([n]) => n !== sandbox).flatMap(([, a]) => [...Object.values(a.clients ?? {}), ...Object.values(a.ports ?? {})]))
   // While its forwarder runs, the ports it holds are taken by itself: keep them.
   const usable = async (port: number, held: boolean) => !others.has(port) && (held || (await free(port)))
-  const pick = async (preferred: number, from: number, held: boolean, taken: Set<number>) => {
-    if (!taken.has(preferred) && (await usable(preferred, held))) return preferred
-    for (let port = from; port < from + 2000; port++) if (!taken.has(port) && (await usable(port, false))) return port
-    throw new Error(`no free local port near ${from}`)
-  }
   const taken = new Set<number>()
-  const t3 = await pick(mine?.t3 ?? 37730, 37730, running && mine?.t3 !== undefined, taken)
-  taken.add(t3)
+  const pick = async (preferred: number, from: number, held: boolean) => {
+    let port = preferred
+    if (taken.has(port) || !(await usable(port, held))) {
+      port = 0
+      for (let p = from; p < from + 2000; p++) if (!taken.has(p) && (await usable(p, false))) {
+        port = p
+        break
+      }
+      if (!port) throw new Error(`no free local port near ${from}`)
+    }
+    taken.add(port)
+    return port
+  }
+  const madeClients: Record<string, number> = {}
+  for (const c of clients) {
+    const had = mine?.clients?.[c.name]
+    madeClients[c.name] = await pick(had ?? CLIENT_BASE, CLIENT_BASE, running && had !== undefined)
+  }
   const ports: Record<string, number> = {}
   for (const p of wanted) {
-    const had = mine?.ports[p.name]
-    ports[p.name] = await pick(had ?? p.port, 40000, running && had !== undefined, taken)
-    taken.add(ports[p.name]!)
+    const had = mine?.ports?.[p.name]
+    ports[p.name] = await pick(had ?? p.port, 40000, running && had !== undefined)
   }
-  const made = { t3, ports }
+  const made = { clients: madeClients, ports }
   if (JSON.stringify(made) !== JSON.stringify(mine)) writeJson(portsPath(), { ...all, [sandbox]: made })
   return made
 }
@@ -239,8 +253,8 @@ const gitGlobal = (key: string) => spawnSync("git", ["config", "--global", `user
 
 /** The forwards a sandbox gets on this machine, as ssh -L arguments. */
 const forwardArgs = (ctx: SandboxContext, allocation: Allocation) => [
-  "-L", `127.0.0.1:${allocation.t3}:127.0.0.1:${T3_PORT}`,
-  ...publishedPorts(ctx.settings, ctx.sandbox.kind).flatMap((p) => ["-L", `127.0.0.1:${allocation.ports[p.name]}:127.0.0.1:${p.local ?? p.port}`]),
+  ...ctx.registry.clientPorts.flatMap((c) => (allocation.clients[c.name] ? ["-L", `127.0.0.1:${allocation.clients[c.name]}:127.0.0.1:${c.port}`] : [])),
+  ...publishedPorts(ctx.settings, ctx.sandbox.kind).flatMap((p) => (allocation.ports[p.name] ? ["-L", `127.0.0.1:${allocation.ports[p.name]}:127.0.0.1:${p.local ?? p.port}`] : [])),
 ]
 
 const alive = (pid: number) => {
@@ -293,10 +307,11 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     if (made.code !== 0) throw new Error(`could not set up your account (${user}) in ${name}: ${(made.stderr || made.stdout).trim().slice(-300)}`)
     for (const line of made.stdout.split("\n")) if (line.startsWith("[sbx]")) ctx.say(line.slice(6))
     setHost(name, { user, proxy: proxyCommand(ctx.profile.name, name, true) })
-    const allocation = await allocate(name, publishedPorts(ctx.settings, ctx.sandbox.kind), forwarderPid(name) > 0)
+    const allocation = await allocate(name, ctx.registry.clientPorts, publishedPorts(ctx.settings, ctx.sandbox.kind), forwarderPid(name) > 0)
     if (!forwarderPid(name)) start(ctx.profile.name, name)
-    if (!(await reachable(`http://127.0.0.1:${allocation.t3}/`, 90))) {
-      ctx.say(`warning: ${name}'s T3 server isn't reachable at http://127.0.0.1:${allocation.t3} yet (see ${logPath(name)})`)
+    const first = Object.entries(allocation.clients)[0]
+    if (first && !(await reachable(`http://127.0.0.1:${first[1]}/`, 90))) {
+      ctx.say(`warning: ${name}'s ${first[0]} isn't reachable at http://127.0.0.1:${first[1]} yet (see ${logPath(name)})`)
     }
     return allocation
   }
@@ -363,8 +378,8 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
               await sleep(15_000)
               continue
             }
-            const allocation = allocated(name) ?? (await allocate(name, publishedPorts(opened.ctx.settings, opened.ctx.sandbox.kind), false))
-            console.log(`${stamp()} forwarding T3 to 127.0.0.1:${allocation.t3}${Object.entries(allocation.ports).map(([p, n]) => `, ${p} to 127.0.0.1:${n}`).join("")}`)
+            const allocation = allocated(name) ?? (await allocate(name, opened.ctx.registry.clientPorts, publishedPorts(opened.ctx.settings, opened.ctx.sandbox.kind), false))
+            console.log(`${stamp()} forwarding ${[...Object.entries(allocation.clients), ...Object.entries(allocation.ports)].map(([p, n]) => `${p} to 127.0.0.1:${n}`).join(", ")}`)
             const t0 = Date.now()
             const r = spawnSync(
               "ssh",
@@ -390,7 +405,12 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     kind: "network",
     requires: ["connectTokens"],
     register: (ctx) => {
-      const url = async (sandbox: string) => `http://127.0.0.1:${(allocated(sandbox) ?? (await allocate(sandbox, publishedPorts(ctx.settings, "dev"), false))).t3}`
+      const clientUrl = async (sandbox: string, name: string) => {
+        const local = (allocated(sandbox) ?? (await allocate(sandbox, ctx.registry.clientPorts, publishedPorts(ctx.settings, "dev"), false))).clients[name]
+        return local ? `http://127.0.0.1:${local}` : undefined
+      }
+      // The sandbox's address is its T3 server's, as on other networks.
+      const url = async (sandbox: string) => (await clientUrl(sandbox, "t3")) ?? `ssh://${hostAlias(sandbox)}`
       ctx.registry.network = {
         kind: "ssh",
         hostname: hostAlias,
@@ -400,6 +420,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
           return local ? `http://localhost:${local}` : `(not forwarded here yet: sbx up ${sandbox})`
         },
         ssh: { host: hostAlias, user },
+        clientUrl,
       }
     },
     commands,
@@ -441,7 +462,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       const allocation = allocated(ctx.sandbox.name)
       return [
         `ssh ${hostAlias(ctx.sandbox.name)}`,
-        ...(allocation ? [`T3: http://127.0.0.1:${allocation.t3}`] : []),
+        ...(allocation?.clients.t3 ? [`T3: http://127.0.0.1:${allocation.clients.t3}`] : []),
         ...publishedPorts(ctx.settings, ctx.sandbox.kind).flatMap((p) => {
           const local = allocation?.ports[p.name]
           if (!local) return []

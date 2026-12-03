@@ -95,7 +95,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const provider = yield* SandboxProvider
     const settings = profile.settings
     const plugins: ReadonlyArray<SandboxPlugin> = [base(), ...profile.plugins]
-    const registry: Registry = { agents: [], forwards: [], edge: { domains: [], hosts: [], secrets: [] } }
+    const registry: Registry = { agents: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }
     const pctx: ProfileContext = {
       profile: { name: profile.name, base: profile.base, dir: profile.dir },
       settings,

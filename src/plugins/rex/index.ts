@@ -16,6 +16,7 @@ import { appHosts, rexCli, type AppHosts } from "./apphosts.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import panesSh from "./guest/panes.sh" with { type: "text" }
+import personSh from "./guest/person.sh" with { type: "text" }
 import postPanes from "./guest/post-panes.sh" with { type: "text" }
 import postWelcome from "./guest/post-welcome.sh" with { type: "text" }
 import stopPanes from "./guest/stop-panes.sh" with { type: "text" }
@@ -42,8 +43,8 @@ export interface RexOverrides {
 }
 
 const DEFAULT_CLI = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
-/** The sandbox's Rex server, as people who log in over ssh reach it. */
-const SHARED_SOCKET = "/run/rex/server.sock"
+/** Where the sandbox's Rex server also listens on loopback when people reach it over ssh. */
+const LOOPBACK_PORT = 7297
 
 /**
  * Tailscale Serve fetches a new node's certificate on the first HTTPS request, and handshakes fail
@@ -90,29 +91,38 @@ export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): San
   const endpoint = async (ctx: SandboxContext, instance: Instance) => {
     const network = reach(ctx)
     if (!network) return undefined
-    // The sandbox's own server, which everyone with an account shares (its socket is the group's).
-    if (network.ssh) return `ssh://${network.ssh.user}@${network.ssh.host(ctx.sandbox.name)}${SHARED_SOCKET}`
+    // The shared server's loopback listener, forwarded to this machine. (Rex.app over ssh itself
+    // quits at launch with a host it reaches only that way, in the version this was made with.)
+    if (network.ssh) return network.clientUrl?.(ctx.sandbox.name, "rex")
     return `${await network.url(ctx.sandbox.name, instance)}:${port}`
   }
 
   return {
     id: "rex",
     kind: "client",
+    register: (ctx) => {
+      ctx.registry.clientPorts.push({ name: "rex", port: LOOPBACK_PORT })
+    },
     // The binary only; boot.sh runs it and publishes it on the tailnet.
     image: () => [{ id: "rex", order: 52, commands: [`RUN curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh -s -- --tarball --channel ${channel}`] }],
     guest: (ctx) => {
       const list = panes(ctx)
-      const files: GuestFile[] = list.length
-        ? [
-            { path: "/run/sbx/panes.json", content: JSON.stringify(list) },
-            { path: "/run/sbx/panes.sh", content: panesSh, mode: "700" },
-          ]
-        : []
+      const files: GuestFile[] = [
+        ...(list.length
+          ? [
+              { path: "/run/sbx/panes.json", content: JSON.stringify(list) },
+              { path: "/run/sbx/panes.sh", content: panesSh, mode: "700" },
+            ]
+          : []),
+        // For people's own accounts (plugins/ssh).
+        { path: "/run/sbx/person.d/rex.sh", content: personSh },
+      ]
       return {
         env: {
           SBX_REX: "1",
           SBX_REX_PORT: String(port),
           SBX_REX_CHANNEL: channel,
+          SBX_REX_LOOPBACK_PORT: String(LOOPBACK_PORT),
           // The editor pane of the first-boot layout, if a plugin offers an editor.
           ...(ctx.registry.editor ? { SBX_EDITOR_LABEL: ctx.registry.editor.label, SBX_EDITOR_COMMAND: ctx.registry.editor.command } : {}),
         },
