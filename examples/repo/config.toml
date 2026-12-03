@@ -34,3 +34,5 @@ ignore = ["pane:dev"]                 # the dev server's own logging shouldn't k
 # `sbx preview`: one workspace per branch. What differs from the profile's other workspaces.
 [profiles.app.preview]
 idle_minutes = 15
+# Where `sbx doorman` runs, if somewhere does: links to previews then wake them when opened.
+# wake_url = "https://always-on.example.ts.net:8320"

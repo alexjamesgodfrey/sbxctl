@@ -49,6 +49,9 @@ profiles
   profile ls | profile show NAME                           list profiles, or show one resolved
   doctor                                                   check that a profile is ready
   trust [--base PROFILE] [--revoke]                        use this repo's sandbox config (.sbxctl/) on this machine
+
+elsewhere
+  doorman [--port N]                                       serve links that wake a workspace when opened (on an always-on host)
 `
 
 interface Parsed {
@@ -214,6 +217,30 @@ const main = async (argv: string[]): Promise<number> => {
   }
 
   switch (command) {
+    case "doorman": {
+      const v = values({ port: { type: "string" } }).values
+      const { doorman } = await import("./core/doorman.ts")
+      const profileOf = async (workspace: string) => {
+        // One this machine never saw may be a teammate's: read the registries, then look again.
+        if (!store.get(workspace)) await syncShared()
+        const ws = store.get(workspace)
+        if (!ws) throw fail(`no workspace named ${workspace}`)
+        return ws.profile
+      }
+      const handle = doorman({
+        urls: async (workspace) => execute(withEngine(root, store, await profileOf(workspace), (e) => e.urls(workspace))),
+        // Never touches this machine's apps: it runs unattended.
+        wake: async (workspace) => execute(withEngine(root, store, await profileOf(workspace), (e) => e.up(workspace, { open: false }))),
+        list: async () => {
+          await syncShared()
+          return store.all()
+        },
+      })
+      const server = Bun.serve({ hostname: "127.0.0.1", port: Number(v.port ?? 8320), idleTimeout: 120, fetch: (request) => handle(request).catch((e) => new Response(`${text(e)}\n`, { status: 500 })) })
+      say(`doorman on http://127.0.0.1:${server.port}: a workspace's link is /NAME. Publish it to the people who may wake them, e.g. tailscale serve --bg --https=${server.port} http://127.0.0.1:${server.port}`)
+      await new Promise(() => {})
+      return 0
+    }
     case "ls": {
       const v = values({ local: { type: "boolean" } }).values
       if (!v.local) await syncShared()
@@ -437,12 +464,14 @@ const main = async (argv: string[]): Promise<number> => {
       const workspace = v.values.name ?? previewName(branch, pr)
       await engine((e) => e.preview(workspace, { branch, ...(pr ? { pr } : {}), pair: v.values.pair ?? false, open: !v.values["no-open"] }))
       const urls = await engine((e) => e.urls(workspace))
+      const wakeUrl = profile.settings.preview.wakeUrl
+      if (wakeUrl) console.log(`  a link that wakes it: ${wakeUrl}/${workspace}`)
       if (v.values.comment) {
         const repo = slug(repoUrl(profile.settings.repo))
         if (!pr || !repo) say(`no comment written: ${branch} has no open pull request on GitHub`)
         else {
           const idle = profile.settings.preview.idleMinutes ?? profile.settings.idleMinutes
-          const problem = await upsertComment(repo, pr, commentBody({ name: workspace, branch, head, urls, idleMinutes: idle }))
+          const problem = await upsertComment(repo, pr, commentBody({ name: workspace, branch, head, urls, idleMinutes: idle, ...(wakeUrl ? { wakeUrl } : {}) }))
           say(problem ? `warning: could not comment on #${pr}: ${problem}` : `commented on #${pr}`)
         }
       }

@@ -96,7 +96,7 @@ export interface ProfileInput {
   /** Ports people open from outside a workspace, e.g. a dev server: `{ name: "web", port: 3000 }`. */
   readonly ports?: ReadonlyArray<PublishedPort>
   /** What differs in the workspaces `sbx preview` makes, one per branch. */
-  readonly preview?: { readonly idleMinutes?: number; readonly repoPanes?: Panes; readonly ports?: ReadonlyArray<PublishedPort> }
+  readonly preview?: { readonly idleMinutes?: number; readonly repoPanes?: Panes; readonly ports?: ReadonlyArray<PublishedPort>; readonly wakeUrl?: string }
 }
 
 export interface ConfigInput {
@@ -216,6 +216,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
         ...(preview.idleMinutes ? { idleMinutes: preview.idleMinutes } : {}),
         ...(preview.repoPanes ? { repoPanes: checkedPanes(refuse, preview.repoPanes, "preview ") } : {}),
         ...(preview.ports ? { ports: checkedPorts(preview.ports, "preview ") } : {}),
+        ...(preview.wakeUrl ? { wakeUrl: String(preview.wakeUrl).replace(/\/+$/, "") } : {}),
       },
     },
   }

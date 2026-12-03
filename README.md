@@ -193,7 +193,7 @@ Settings that belong to the profile itself rather than to a plugin:
 | Repo panes | `[repo.<repo>] panes` | `repoPanes` | none |
 | Image layers of the profile's own (Dockerfile commands) | `[workspace] image` | `image` | none |
 | [Published ports](#published-ports) | `[workspace] ports` | `ports` | none |
-| What differs in a [preview](#previews) | `[preview] idle_minutes`, `ports`, `[preview.repo.<repo>] panes` | `preview` | nothing |
+| What differs in a [preview](#previews) | `[preview] idle_minutes`, `ports`, `wake_url`, `[preview.repo.<repo>] panes` | `preview` | nothing |
 | [Shared](#shared-workspaces) between everyone who uses the profile | `shared = true` | `shared` | no |
 
 `sbx profile ls` lists the profiles; `sbx profile show P` prints one with its defaults filled in.
@@ -329,9 +329,21 @@ a shorter `idle_minutes`, its own `ports`, and panes of its own per repo (`[prev
 for an app that is started differently for reviewers.
 
 A preview sleeps like any workspace and keeps its state, so many can exist at little cost. A sleeping one
-does not answer: someone has to wake it (`sbx up NAME`, or `sbx preview` on the branch). For previews
-made by CI see [examples/repo/preview.yml](examples/repo/preview.yml): a workflow on a machine with the
-same profile makes one per pull request, comments its address and removes it when the pull request closes.
+does not answer by itself: `sbx up NAME` wakes it, as does `sbx preview` on the branch, or a link through
+the doorman:
+
+**The doorman.** `sbx doorman` is a small web server for a machine that is always on. `GET /NAME` wakes
+the workspace if it is asleep, shows a page that waits, and then sends the browser on to its first
+published port (`/NAME/PORT` for another, `/` for a list). It can do nothing but wake. It listens on
+loopback, port 8320; publish it to the people who may wake workspaces, e.g. `tailscale serve --bg
+--https=8320 http://127.0.0.1:8320`. With `[preview] wake_url = "https://<that host>:8320"` in the
+profile, `sbx preview` prints that link and puts it first in the pull request comment. The machine needs
+what any broker host has: the configuration, the provider's credentials, and for a repo's profile a
+trusted checkout of the repo.
+
+For previews made by CI see [examples/repo/preview.yml](examples/repo/preview.yml): a workflow on a
+machine with the same profile makes one per pull request, comments its address and removes it when the
+pull request closes.
 
 ## Lifecycle and commands
 
@@ -345,6 +357,7 @@ same profile makes one per pull request, comments its address and removes it whe
 | `sbx url NAME` | where a running workspace and its [published ports](#published-ports) are reached |
 | `sbx preview [BRANCH] [--name N] [--pair] [--comment]` | a [preview](#previews) of a branch, made or brought to the branch's head. `sbx preview ls`, `sbx preview rm NAME…`, `sbx preview rm --closed` |
 | `sbx trust [--base PROFILE] [--revoke]` | use the [config of the repo](#in-a-repo-one-sandbox-definition-for-everyone) you are in on this machine |
+| `sbx doorman [--port N]` | serve links that wake a workspace when opened and send the browser on to it (see [Previews](#previews)) |
 | `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the workspace is asleep (`--force` to override); copies transcripts, deletes the sandbox, snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
 | `sbx ls [--local]` | every workspace of every profile: profile, status, since when, who made it, repo. Reads the registry of shared profiles first; `--local` shows what this machine last saw |
 | `sbx pair NAME [--no-open]` | pair it with T3 Code again |

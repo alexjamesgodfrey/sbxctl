@@ -55,7 +55,8 @@ export const DEFAULTS: Record<string, Section> = {
   repo: {},
   // What differs in the workspaces `sbx preview` makes: idle_minutes (0: the profile's), ports
   // in place of [workspace] ports, and [preview.repo.<name>] panes in place of the repo's own.
-  preview: { idle_minutes: 0, repo: {} },
+  // wake_url: where `sbx doorman` runs, for links that wake a sleeping preview.
+  preview: { idle_minutes: 0, repo: {}, wake_url: "" },
   welcome: { enabled: true, prompt: "hello world", threads: true, claude_model: "claude-opus-5-5", codex_model: "gpt-6.2-sol" },
   github: { enabled: false, secret: "sbx-github" },
   git: { name: "auto", email: "auto" },
@@ -179,6 +180,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       ...(c.preview!.idle_minutes ? { idleMinutes: c.preview!.idle_minutes } : {}),
       ...(Object.keys(previewPanes).length ? { repoPanes: previewPanes } : {}),
       ...(c.preview!.ports ? { ports: c.preview!.ports } : {}),
+      ...(c.preview!.wake_url ? { wakeUrl: c.preview!.wake_url } : {}),
     },
     ...(c.shared !== undefined ? { shared: c.shared as unknown as boolean } : {}),
   }

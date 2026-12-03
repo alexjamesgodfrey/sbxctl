@@ -206,6 +206,9 @@ export interface CoreSettings {
     readonly repoPanes?: Readonly<Record<string, ReadonlyArray<{ readonly label: string; readonly command: string }>>>
     /** The ports a preview publishes, in place of the profile's. */
     readonly ports?: ReadonlyArray<PublishedPort>
+    /** Where a doorman runs (`sbx doorman`), e.g. https://always-on.example.ts.net:8320. Links
+     * to previews then go through it, and wake a preview that is asleep. */
+    readonly wakeUrl?: string
   }
 }
 

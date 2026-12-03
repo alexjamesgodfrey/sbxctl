@@ -55,11 +55,13 @@ export const pullRequestState = async (repo: string, number: number): Promise<st
 
 const MARKER = "<!-- sbxctl-preview -->"
 
-export const commentBody = (preview: { name: string; branch: string; head: string; urls: ReadonlyArray<{ name: string; url: string }>; idleMinutes: number }) =>
+export const commentBody = (preview: { name: string; branch: string; head: string; urls: ReadonlyArray<{ name: string; url: string }>; idleMinutes: number; wakeUrl?: string }) =>
   [
     MARKER,
     `**Preview** of \`${preview.branch}\` at ${preview.head.slice(0, 7)}, in the workspace \`${preview.name}\`:`,
     "",
+    // Through the doorman a link works whether the preview is awake or not.
+    ...(preview.wakeUrl ? [`- **open it**: ${preview.wakeUrl}/${preview.name} (wakes it if it is asleep)`] : []),
     ...preview.urls.map((u) => `- ${u.name}: ${u.url}`),
     "",
     `It sleeps after ${preview.idleMinutes} minutes without use and keeps its state. \`sbx up ${preview.name}\` wakes it as it was, ` +
