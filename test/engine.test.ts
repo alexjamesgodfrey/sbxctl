@@ -1544,19 +1544,20 @@ describe("setup scripts in the profile's directory", () => {
     expect(printed).toEqual(["===== sbx setup\n+ bun install"])
     expect(said).toContain("setup on api succeeded; full log: /var/log/sbx-setup.log")
 
-    exit = 2
-    expect(await run(engine.setup("api"))).toBe(2)
-    expect(said).toContain("setup on api failed (exit 2); full log: /var/log/sbx-setup.log")
+    // Whatever a script exits with is a failure of that script, 3 included.
+    exit = 3
+    expect(await run(engine.setup("api"))).toBe(3)
+    expect(said).toContain("setup on api failed (exit 3); full log: /var/log/sbx-setup.log")
   })
 
   test("`setup` without any script says where to put one", async () => {
     const provider = fakeProvider()
-    // The runner's own exit status for "nothing to run": neither yours nor the repo's.
-    provider.exec = (command) => (command === "/run/sbx/run-setup.sh" ? { code: 3 } : undefined)
+    // The runner says so on its last line, and that is no failure.
+    provider.exec = (command) => (command === "/run/sbx/run-setup.sh" ? { code: 0, stdout: "sbx-setup: nothing to run\n" } : undefined)
     const { engine } = await setup([], { provider })
     await run(engine.up("api", { repo: "acme/api" }))
-    expect(await refused(engine.setup("api"))).toBe(
-      `no setup script applies to api: commit one to the repo as .sbxctl/setup.sh, or create your own ${EMPTY_DIR}/setup.sh (every workspace) or ${EMPTY_DIR}/repos/api/setup.sh (that repo)`,
-    )
+    expect(await refused(engine.setup("api"))).toBe(`no setup script applies to api: create your own ${EMPTY_DIR}/setup.sh (every workspace) or ${EMPTY_DIR}/repos/api/setup.sh (that repo)`)
+    // A profile of your own lets no repo run a script by itself.
+    expect(envFile(provider)).toContain("SBX_OWN_SETUP=''")
   })
 })

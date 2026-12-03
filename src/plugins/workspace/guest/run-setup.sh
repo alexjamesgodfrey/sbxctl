@@ -2,11 +2,14 @@
 # Runs the workspace's setup scripts, with a log and a status record:
 #
 #   /run/sbx/setup/profile.sh            yours, uploaded by the broker: in /root
-#   /work/<repo>/.sbxctl/setup.sh        the repo's own, as checked out here: in /work/<repo>
+#   /work/<repo>/.sbxctl/setup.sh        the repo's own, as checked out here: in /work/<repo>.
+#                                        Only for the repos named in SBX_OWN_SETUP: the one whose
+#                                        sandbox config the profile comes from, and was trusted
 #   /run/sbx/setup/repo/<repo>.sh        yours for that repo, uploaded by the broker: in /work/<repo>
 #
-# A failing script doesn't stop the ones after it; the exit status is the last failure's, or 3
-# when there was no script to run. Used at boot and by `sbx setup NAME`.
+# A failing script doesn't stop the ones after it; the exit status is the last failure's. When
+# there was no script to run it says so on its last line of output and records nothing. Used at
+# boot and by `sbx setup NAME`.
 set -uo pipefail
 log=/var/log/sbx-setup.log
 { echo; echo "===== sbx setup $(date -u +%FT%TZ)"; } >>"$log"
@@ -26,12 +29,16 @@ run() {  # LABEL DIR SCRIPT
 for dir in ${SBX_REPO_DIRS:-}; do
   [ -d "$dir" ] || continue
   name=$(basename "$dir")
-  [ -f "$dir/.sbxctl/setup.sh" ] && run "repo $name (its own .sbxctl/setup.sh)" "$dir" "$dir/.sbxctl/setup.sh"
+  case " ${SBX_OWN_SETUP:-} " in
+    *" $name "*) [ -f "$dir/.sbxctl/setup.sh" ] && run "repo $name (its own .sbxctl/setup.sh)" "$dir" "$dir/.sbxctl/setup.sh" ;;
+  esac
   [ -f "/run/sbx/setup/repo/$name.sh" ] && run "repo $name" "$dir" "/run/sbx/setup/repo/$name.sh"
 done
 if [ "$ran" = 0 ]; then
   echo "no setup script applies" >>"$log"
-  rc=3
+  rm -f /var/lib/sbx/setup-status
+  echo "sbx-setup: nothing to run"
+  exit 0
 fi
 echo "===== exit $rc" >>"$log"
 echo "$rc $(date -u +%FT%TZ)" > /var/lib/sbx/setup-status

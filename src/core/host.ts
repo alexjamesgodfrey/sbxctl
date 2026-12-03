@@ -43,6 +43,13 @@ export const say = (message: string) => process.stderr.write(`sbx: ${message}\n`
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
+/**
+ * A repo as a config or a command may name it: "owner/name", or a git URL. Nothing that git
+ * would read as an option: the value reaches `git` on this machine and inside sandboxes.
+ */
+export const isRepo = (spec: unknown): spec is string =>
+  typeof spec === "string" && (/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(spec) || /^(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/|git@)[^\s]+$/.test(spec))
+
 /** "owner/name" becomes a GitHub URL; full URLs pass through. */
 export const repoUrl = (spec: string) => (spec.includes("://") || spec.startsWith("git@") ? spec : `https://github.com/${spec.replace(/^\/+|\/+$/g, "")}`)
 

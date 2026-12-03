@@ -13,7 +13,7 @@
 import { existsSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { join } from "node:path"
-import { CONFIG_DIR } from "./host.ts"
+import { CONFIG_DIR, isRepo } from "./host.ts"
 import type { CoreSettings, PublishedPort, WorkspacePlugin } from "./plugin.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
 import { findRepo, knownAs, knownRepos, originOf, reposDefining, touch, trustOf, type RepoSource } from "./repo.ts"
@@ -184,6 +184,11 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   const region = pick("region") ?? from("region")
   const runtime = pick("runtime") ?? from("runtime")
   const repo = pick("repo") ?? from("repo") ?? (origin.repo ? originOf(origin.repo) : undefined)
+  const repos = pick("repos") ?? from("repos") ?? []
+  if (!Array.isArray(repos)) refuse(`repos must be a list, got ${JSON.stringify(repos)}`)
+  for (const spec of [...(repo === undefined ? [] : [repo]), ...repos]) {
+    if (!isRepo(spec)) refuse(`a repo is "owner/name" or a git URL, not ${JSON.stringify(spec)}`)
+  }
   const baseName = base?.base ?? origin.baseName ?? name
   return {
     name,
@@ -208,7 +213,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       },
       welcome: { enabled: welcome.enabled ?? from("welcome")?.enabled ?? true, prompt: welcome.prompt ?? from("welcome")?.prompt ?? "hello world" },
       ...(repo ? { repo } : {}),
-      repos: pick("repos") ?? from("repos") ?? [],
+      repos,
       repoPanes,
       image: checkedImage(refuse, pick("image") ?? from("image") ?? []),
       ports: checkedPorts(pick("ports") ?? from("ports") ?? []),
@@ -242,7 +247,10 @@ export const rootFromInput = (path: string, input: ConfigInput, context: { user?
     const base = input.profiles[baseName] ? profile(baseName, [...seen, name]) : (context.user ?? missingBase(name, baseName, path)).profile(baseName)
     return resolveProfile(name, own, input.defaults, { ...origin, base })
   }
-  return { path, defaultProfile: input.defaultProfile ?? names[0] ?? "", names, profile: (name) => profile(name), ...(context.repo ? { repo: context.repo } : {}) }
+  // A repo's default is only ever one of its own profiles: naming one of yours would move your
+  // commands to other accounts.
+  const defaultProfile = input.defaultProfile !== undefined && (!context.repo || names.includes(input.defaultProfile)) ? input.defaultProfile : (names[0] ?? "")
+  return { path, defaultProfile, names, profile: (name) => profile(name), ...(context.repo ? { repo: context.repo } : {}) }
 }
 
 export const missingBase = (name: string, base: string, source: string): never => {
@@ -308,7 +316,9 @@ export const loadRoot = async (cwd: string = process.cwd()): Promise<Root> => {
   const elsewhere = new Map<string, Root | SbxError>()
   for (const repo of process.env.SBX_REPO === "off" ? [] : knownRepos()) {
     for (const name of repo.profiles) {
-      if (here?.names.includes(name) || user?.names.includes(name) || elsewhere.has(name)) continue
+      // Also when your own config has sections under that name: those are your additions to the
+      // repo's profile (see toml.ts), not a profile to use instead of it.
+      if (here?.names.includes(name) || elsewhere.has(name)) continue
       const source = reposDefining(name)[0]
       if (!source) continue
       if (trustOf(source) !== "trusted") {
@@ -331,10 +341,10 @@ export const loadRoot = async (cwd: string = process.cwd()): Promise<Root> => {
     names,
     profile: (name) => {
       if (here?.names.includes(name)) return here.profile(name)
-      if (user?.names.includes(name)) return user.profile(name)
       const other = elsewhere.get(name)
       if (other instanceof SbxError) throw other
       if (other) return other.profile(name)
+      if (user?.names.includes(name)) return user.profile(name)
       throw unknown(name, names)
     },
     ...(user?.toml ? { toml: user.toml } : {}),

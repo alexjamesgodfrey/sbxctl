@@ -76,6 +76,13 @@ describe("a link to a workspace that is asleep", () => {
     expect(after.headers.get("location")).toBe("https://w-api.example.ts.net:3000")
   })
 
+  test("people arriving in the same instant start one wake between them", async () => {
+    const { get, wakes } = world({}, ["pr-7"])
+    const responses = await Promise.all([get("/pr-7"), get("/pr-7"), get("/pr-7/web")])
+    expect(responses.map((r) => r.status)).toEqual([202, 202, 202])
+    expect(wakes).toEqual(["pr-7"])
+  })
+
   test("a wake that failed is said once, and the next visit tries again", async () => {
     const { get, wakes, finish } = world({}, ["pr-7"])
     await get("/pr-7")

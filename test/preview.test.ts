@@ -194,6 +194,23 @@ describe("sbx preview", () => {
     for (const line of ["SBX_SYNC='1'", "SBX_BRANCH='feat/renamed'"]) expect(envOf(provider, 1)).toContain(line)
   })
 
+  test("it is only done when the checkout is at the head that was asked for", async () => {
+    const { engine, provider, store } = await setup()
+    let at = "1111111aaaa"
+    provider.exec = (command) => (command.includes("rev-parse HEAD") ? { stdout: `${at}\n` } : undefined)
+    await run(engine.preview("pr-7", { branch: "feat/x", head: "1111111aaaa" }))
+    // The branch moved on, and moving the checkout failed inside the sandbox.
+    expect(await refused(engine.preview("pr-7", { branch: "feat/x", head: "2222222bbbb" }))).toBe(
+      "pr-7 is up, but its checkout is at 1111111 and not at the head of feat/x (2222222): `sbx logs pr-7` says why (look for feat/x)",
+    )
+    // The next boot tries again, and then it is where it should be.
+    expect(store.plugin("pr-7", "core").get().sync).toBe(true)
+    at = "2222222bbbb"
+    await run(engine.preview("pr-7", { branch: "feat/x", head: "2222222bbbb" }))
+    expect(envOf(provider, provider.sandboxes.length - 1)).toContain("SBX_SYNC='1'")
+    expect(store.plugin("pr-7", "core").get().sync).toBe(false)
+  })
+
   test("never takes over a workspace people work in", async () => {
     const { engine, provider } = await setup()
     await run(engine.up("api"))
@@ -328,6 +345,34 @@ describe("published ports", () => {
     ])
   })
 
+  test("a port can be published under another number than the app listens on", () => {
+    const r = publish("web:3000:1:5173")
+    expect(r.asked).toEqual(["serve --bg --https=3000 http://127.0.0.1:5173"])
+    // Port 3000 is then free on loopback, and the workspace's own address works there too.
+    expect(r.forwards).toContain("socat TCP-LISTEN:3000,bind=127.0.0.1,fork,reuseaddr EXEC:tailscale nc mine-api.example.ts.net 3000")
+  })
+
+  test("a profile that publishes nothing gets no listener and no name on loopback", () => {
+    const r = publish("")
+    expect(r.asked).toEqual([])
+    expect(r.forwards).toEqual([])
+    expect(r.hosts).toEqual(["127.0.0.1 localhost"])
+    expect(r.urls).toEqual(["export SBX_URL=https://mine-api.example.ts.net"])
+  })
+
+  test("the device's own record of its name is believed only as this workspace's name on this tailnet", async () => {
+    const ctx = { profile: { name: "app", base: "mine", dir: EMPTY_DIR }, settings: SETTINGS, registry: { agents: [], forwards: [] }, workspace: { name: "api" } } as unknown as WorkspaceContext
+    net().register!(ctx)
+    const at = (recorded: string) => ctx.registry.network!.url("api", { id: "sb", exec: async () => ({ code: 0, stdout: `${recorded}\n`, stderr: "" }), tunnelUrl: async () => "" } as SandboxHandle)
+    expect(await at("mine-api.example.ts.net")).toBe("https://mine-api.example.ts.net")
+    // Tailscale's suffix for a name that was taken.
+    expect(await at("mine-api-1.example.ts.net")).toBe("https://mine-api-1.example.ts.net")
+    // Whatever else code in the sandbox wrote there: people follow links made from this.
+    for (const forged of ["evil.example.com", "evil.example.com/.example.ts.net", "mine-other.example.ts.net", "mine-api.evil.com#.example.ts.net", ""]) {
+      expect(await at(forged)).toBe("https://mine-api.example.ts.net")
+    }
+  })
+
   test("a port that is no longer published is taken down on the next boot", () => {
     const r = publish("web:3000:1:3000", "3000\n8080\n")
     expect(r.asked).toEqual(["serve --https=8080 off", "serve --bg --https=3000 http://127.0.0.1:3000"])
@@ -335,11 +380,75 @@ describe("published ports", () => {
   })
 })
 
+// ---------------------------------------------------------------- bringing a checkout to its branch's head
+
+describe("the boot step that moves a preview's checkout", () => {
+  const git = (cwd: string, ...args: string[]) => {
+    const r = spawnSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { encoding: "utf8" })
+    if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`)
+    return r.stdout.trim()
+  }
+  /** A remote with branch `feat`, and the boot step as the runner would source it. */
+  const world = () => {
+    const root = mkdtempSync(join(TMP, "sync-"))
+    const origin = join(root, "origin.git")
+    const author = join(root, "author")
+    spawnSync("git", ["init", "-q", "--bare", "-b", "main", origin])
+    spawnSync("git", ["clone", "-q", origin, author])
+    writeFileSync(join(author, "app.txt"), "one\n")
+    git(author, "add", "-A")
+    git(author, "commit", "-qm", "one")
+    git(author, "push", "-q", "origin", "HEAD:feat")
+    const step = readFileSync(join(import.meta.dir, "../src/plugins/workspace/guest/boot.sh"), "utf8")
+    const boot = (sync: "0" | "1") => {
+      const env = { PATH: process.env.PATH ?? "", HOME: root, GIT_CONFIG_GLOBAL: join(root, "gitconfig"), SBX_REPO: origin, SBX_BRANCH: "feat", SBX_WORKDIR: join(root, "work/app"), SBX_SYNC: sync }
+      return spawnSync("bash", ["-c", `state() { :; }; fail() { echo "FAILED $1"; exit 1; }\n${step}`], { env, encoding: "utf8" })
+    }
+    const push = (file: string, content: string) => {
+      writeFileSync(join(author, file), content)
+      git(author, "add", "-A")
+      git(author, "commit", "-qm", `change ${file}`)
+      git(author, "push", "-q", "origin", "HEAD:feat")
+      return git(author, "rev-parse", "HEAD")
+    }
+    return { work: join(root, "work/app"), boot, push }
+  }
+
+  test("an ordinary boot leaves the checkout alone; asked to, it goes to the branch's head", () => {
+    const { work, boot, push } = world()
+    boot("0")
+    const first = git(work, "rev-parse", "HEAD")
+    const head = push("app.txt", "two\n")
+    boot("0")
+    expect(git(work, "rev-parse", "HEAD")).toBe(first)
+    const out = boot("1").stdout
+    expect(git(work, "rev-parse", "HEAD")).toBe(head)
+    expect(git(work, "branch", "--show-current")).toBe("feat")
+    expect(out).toContain(`[sbx] feat is at ${head.slice(0, 7)}`)
+  })
+
+  test("what was changed by hand is put aside, also a new file the branch now has itself", () => {
+    const { work, boot, push } = world()
+    boot("0")
+    // Setup generated a lock file and someone edited a tracked file; the branch then adds the
+    // same lock file, which would stop a plain checkout.
+    writeFileSync(join(work, "app.txt"), "edited here\n")
+    writeFileSync(join(work, "gen.lock"), "generated here\n")
+    const head = push("gen.lock", "committed\n")
+    boot("1")
+    expect(git(work, "rev-parse", "HEAD")).toBe(head)
+    expect(readFileSync(join(work, "gen.lock"), "utf8")).toBe("committed\n")
+    expect(git(work, "status", "--porcelain")).toBe("")
+    expect(git(work, "stash", "list")).toContain("sbx preview, put aside")
+  })
+})
+
 // ---------------------------------------------------------------- setup scripts, as the sandbox runs them
 
 describe("the setup runner", () => {
-  /** Run it against a temp /run/sbx, /var and /work, with these scripts in place. */
-  const runner = (files: Record<string, string>, repoDirs: string[]) => {
+  /** Run it against a temp /run/sbx, /var and /work, with these scripts in place. `own` names the
+   * repos whose own script may run: the one whose sandbox config was trusted. */
+  const runner = (files: Record<string, string>, repoDirs: string[], own = "app") => {
     const root = mkdtempSync(join(TMP, "setup-"))
     for (const [path, content] of Object.entries(files)) {
       mkdirSync(join(root, path, ".."), { recursive: true })
@@ -351,12 +460,14 @@ describe("the setup runner", () => {
       .replaceAll("/var/lib/sbx", join(root, "var/lib"))
       .replaceAll("/var/log", join(root, "var/log"))
       .replaceAll("/root", root)
-    const done = spawnSync("bash", ["-c", script], { env: { PATH: process.env.PATH ?? "", SBX_REPO_DIRS: repoDirs.map((d) => join(root, "work", d)).join(" "), OUT: join(root, "ran") }, encoding: "utf8" })
+    const env = { PATH: process.env.PATH ?? "", SBX_REPO_DIRS: repoDirs.map((d) => join(root, "work", d)).join(" "), SBX_OWN_SETUP: own, OUT: join(root, "ran") }
+    const done = spawnSync("bash", ["-c", script], { env, encoding: "utf8" })
     return {
       code: done.status,
+      out: done.stdout,
       ran: existsSync(join(root, "ran")) ? readFileSync(join(root, "ran"), "utf8").trim().split("\n").map((line) => line.replace(root, "")) : [],
       log: readFileSync(join(root, "var/log/sbx-setup.log"), "utf8"),
-      status: readFileSync(join(root, "var/lib/setup-status"), "utf8").split(" ")[0],
+      status: existsSync(join(root, "var/lib/setup-status")) ? readFileSync(join(root, "var/lib/setup-status"), "utf8").split(" ")[0] : null,
     }
   }
   const says = (what: string) => `echo "${what} in $PWD" >> "$OUT"\n`
@@ -389,10 +500,22 @@ describe("the setup runner", () => {
     expect([r.code, r.status]).toEqual([7, "7"])
   })
 
-  test("nothing to run has an exit status of its own", () => {
+  test("a repo that is merely cloned into a workspace runs nothing by itself", () => {
+    const files = { "work/app/.sbxctl/setup.sh": says("app's own"), "work/vendored/.sbxctl/setup.sh": says("someone else's"), "run/setup/repo/vendored.sh": says("mine for vendored") }
+    // Only the repo whose config the profile comes from; yours for the other still runs.
+    expect(runner(files, ["app", "vendored"]).ran).toEqual(["app's own in /work/app", "mine for vendored in /work/vendored"])
+    // In a profile of your own, none.
+    expect(runner(files, ["app", "vendored"], "").ran).toEqual(["mine for vendored in /work/vendored"])
+  })
+
+  test("nothing to run is said, and is no failure: no status is recorded", () => {
     const r = runner({}, ["app"])
-    expect([r.code, r.status]).toEqual([3, "3"])
+    expect([r.code, r.status]).toEqual([0, null])
+    expect(r.out).toBe("sbx-setup: nothing to run\n")
     expect(r.log).toContain("no setup script applies")
+    // A script that itself exits 3 is a failure like any other.
+    const failed = runner({ "work/app/.sbxctl/setup.sh": "exit 3\n" }, ["app"])
+    expect([failed.code, failed.status, failed.out]).toEqual([3, "3", ""])
   })
 
   test("the profile's own image layer comes after everything the plugins add", () => {

@@ -218,7 +218,8 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
   }
   return {
     path: source.file,
-    defaultProfile: file.default_profile || names[0] || "",
+    // Only ever one of its own: naming one of yours would move your commands to other accounts.
+    defaultProfile: names.includes(file.default_profile) ? file.default_profile : (names[0] ?? ""),
     names,
     repo: source,
     profile: (name) => {

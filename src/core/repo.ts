@@ -126,18 +126,80 @@ const declaredBases = (source: RepoSource): Record<string, string> => {
   }
 }
 
-/** Everything under `.sbxctl/`, as one hash. Links are not followed. */
-export const contentHash = (source: RepoSource): string => {
-  const hash = createHash("sha256")
-  const walk = (dir: string, prefix: string) => {
-    for (const name of readdirSync(dir).sort()) {
-      const path = join(dir, name)
+/**
+ * A link under `.sbxctl/`, or `.sbxctl` being one: its target could change without the config
+ * looking any different, so such a config is never trusted. Returns the first one found.
+ */
+export const linkIn = (source: RepoSource): string | null => {
+  const dir = join(source.root, REPO_DIR)
+  if (lstatSync(dir).isSymbolicLink()) return dir
+  const walk = (at: string): string | null => {
+    for (const name of readdirSync(at).sort()) {
+      const path = join(at, name)
       const stat = lstatSync(path)
-      if (stat.isDirectory()) walk(path, `${prefix}${name}/`)
-      else if (stat.isFile()) hash.update(`${prefix}${name}\0`).update(readFileSync(path)).update("\0")
+      if (stat.isSymbolicLink()) return path
+      const inside = stat.isDirectory() ? walk(path) : null
+      if (inside) return inside
+    }
+    return null
+  }
+  return walk(dir)
+}
+
+const IMPORT_ENDINGS = ["", ".ts", ".tsx", ".mts", ".js", ".mjs", "/index.ts", "/index.js"]
+
+/** The files a `config.ts` pulls in by relative path, wherever they are, followed all the way. */
+const importedBy = (entry: string): string[] => {
+  const seen = new Set<string>()
+  const queue = [entry]
+  const transpiler = new Bun.Transpiler({ loader: "ts" })
+  while (queue.length) {
+    const file = queue.pop()!
+    if (seen.has(file)) continue
+    seen.add(file)
+    let imports: Array<{ path: string }>
+    try {
+      imports = transpiler.scanImports(readFileSync(file, "utf8"))
+    } catch {
+      continue // not something to scan (JSON, text): its content is hashed all the same
+    }
+    for (const { path } of imports) {
+      if (!path.startsWith(".")) continue
+      const base = join(dirname(file), path)
+      const found = IMPORT_ENDINGS.map((ending) => base + ending).find((candidate) => existsSync(candidate) && lstatSync(candidate).isFile())
+      // One that can't be found still counts, by name: it may appear later.
+      queue.push(found ?? `${base}?`)
     }
   }
-  walk(join(source.root, REPO_DIR), "")
+  seen.delete(entry)
+  return [...seen].sort()
+}
+
+/**
+ * What a config is trusted as: everything under `.sbxctl/`, and for a `config.ts` every file it
+ * imports by relative path from anywhere else, as one hash. (Packages it imports by name are
+ * not covered.)
+ */
+export const contentHash = (source: RepoSource): string => {
+  const hash = createHash("sha256")
+  const add = (label: string, path: string) => hash.update(`${label}\0`).update(existsSync(path) ? readFileSync(path) : "(missing)").update("\0")
+  const dir = join(source.root, REPO_DIR)
+  const inside: string[] = []
+  const walk = (at: string) => {
+    for (const name of readdirSync(at).sort()) {
+      const path = join(at, name)
+      const stat = lstatSync(path)
+      if (stat.isDirectory()) walk(path)
+      else if (stat.isFile()) inside.push(path)
+    }
+  }
+  walk(dir)
+  for (const path of inside) add(path.slice(dir.length + 1), path)
+  if (source.kind === "ts") {
+    for (const path of inside.filter((p) => /\.(ts|tsx|mts|js|mjs)$/.test(p)).flatMap(importedBy)) {
+      if (!path.startsWith(`${dir}/`)) add(`import:${path.slice(source.root.length + 1)}`, path.replace(/\?$/, ""))
+    }
+  }
   return hash.digest("hex")
 }
 
@@ -187,6 +249,7 @@ export const trustOf = (source: RepoSource): "trusted" | "new" | "changed" => {
   if (process.env.SBX_TRUST === "1") return "trusted"
   const known = knownAs(source.root)
   if (!known) return "new"
+  if (linkIn(source)) return "changed"
   if (pinnedBecause(source) !== null) return known.hash === contentHash(source) ? "trusted" : "changed"
   // Trusted once, for what it does inside the sandbox. Whose accounts that sandbox uses was
   // part of the agreement.
@@ -198,6 +261,8 @@ export const trustOf = (source: RepoSource): "trusted" | "new" | "changed" => {
 
 /** Trust a repo's config as it is now. */
 export const trust = (source: RepoSource, profiles: ReadonlyArray<string>, bases?: Readonly<Record<string, string>>) => {
+  const link = linkIn(source)
+  if (link) throw new Error(`${link} is a link. What it points at could change without the config looking any different, so a repo's config has to be files of its own`)
   const now = Date.now() / 1000
   const old = knownRepos().find((r) => r.root === source.root)
   const kept = bases ?? old?.bases ?? knownAs(source.root)?.bases

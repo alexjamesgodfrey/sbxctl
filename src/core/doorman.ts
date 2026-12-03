@@ -30,10 +30,36 @@ const page = (title: string, body: string, refreshSeconds?: number) =>
     { status: refreshSeconds ? 202 : 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } },
   )
 
+type Urls = ReadonlyArray<{ readonly name: string; readonly url: string }>
+
 /** The request handler, apart from the server, so that it can be tested. */
 export const doorman = (door: Door, now: () => number = Date.now) => {
   /** Wakes under way, and the ones that failed (shown once, then forgotten). */
   const waking = new Map<string, { readonly since: number; error?: string }>()
+  /** Looks under way: requests that arrive together share one, and so start one wake at most. */
+  const looking = new Map<string, Promise<Urls | "waking" | { readonly missing: string }>>()
+
+  /** Where the workspace is, if it is up; else see to it that it is being woken. */
+  const look = (name: string) => {
+    const under = looking.get(name)
+    if (under) return under
+    const found = door
+      .urls(name)
+      .catch((cause: unknown) => {
+        const why = cause instanceof Error ? cause.message : String(cause)
+        if (/^no workspace named /.test(why)) return { missing: why }
+        const entry: { since: number; error?: string } = { since: now() }
+        waking.set(name, entry)
+        door.wake(name).then(
+          () => void waking.delete(name),
+          (error: unknown) => void (entry.error = error instanceof Error ? error.message : String(error)),
+        )
+        return "waking" as const
+      })
+      .finally(() => void looking.delete(name))
+    looking.set(name, found)
+    return found
+  }
 
   return async (request: Request): Promise<Response> => {
     const [name = "", port] = new URL(request.url).pathname.split("/").filter(Boolean)
@@ -50,27 +76,15 @@ export const doorman = (door: Door, now: () => number = Date.now) => {
       return new Response(`${name} did not wake: ${state.error}\n`, { status: 502 })
     }
     if (!state) {
-      let urls: ReadonlyArray<{ name: string; url: string }> | undefined
-      try {
-        urls = await door.urls(name)
-      } catch (cause) {
-        const why = cause instanceof Error ? cause.message : String(cause)
-        if (/^no workspace named /.test(why)) return new Response(`${why}\n`, { status: 404 })
-        // Not running: wake it, once, however many people are waiting.
-        const entry: { since: number; error?: string } = { since: now() }
-        waking.set(name, entry)
-        door.wake(name).then(
-          () => void waking.delete(name),
-          (error: unknown) => void (entry.error = error instanceof Error ? error.message : String(error)),
-        )
-      }
-      if (urls) {
-        const target = port ? urls.find((u) => u.name === port) : (urls.find((u) => u.name !== "workspace") ?? urls[0])
+      const found = await look(name)
+      if (typeof found === "object" && "missing" in found) return new Response(`${found.missing}\n`, { status: 404 })
+      if (found !== "waking") {
+        const target = port ? found.find((u) => u.name === port) : (found.find((u) => u.name !== "workspace") ?? found[0])
         if (!target) return new Response(`${name} publishes no port called ${port}\n`, { status: 404 })
         return new Response(null, { status: 302, headers: { location: target.url, "cache-control": "no-store" } })
       }
     }
-    const seconds = Math.round((now() - waking.get(name)!.since) / 1000)
+    const seconds = Math.round((now() - (waking.get(name)?.since ?? now())) / 1000)
     return page(`Waking ${name}`, `<p>It was asleep. This page goes on to it by itself once it is up, usually within a minute${seconds >= 5 ? ` (${seconds}s so far)` : ""}.</p>`, 4)
   }
 }

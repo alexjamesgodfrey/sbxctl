@@ -16,7 +16,7 @@ import { duration, repoUrl, say } from "./core/host.ts"
 import type { PluginCommand } from "./core/plugin.ts"
 import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
-import { findRepo, forget, pinnedBecause, trust, trustOf } from "./core/repo.ts"
+import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
 import { releaseHeld } from "./core/shared.ts"
 import { Store } from "./core/state.ts"
 
@@ -164,6 +164,9 @@ const main = async (argv: string[]): Promise<number> => {
       say(forget(source.root) ? `${source.root} is no longer trusted; its profiles are gone from this machine's list` : `${source.root} was not trusted`)
       return 0
     }
+    // Before anything of it is read: a link's target is not part of the repo's config.
+    const link = linkIn(source)
+    if (link) throw fail(`${link} is a link. What it points at could change without the config looking any different, so a repo's config has to be files of its own`)
     const pinned = pinnedBecause(source)
     // Read it as trusted, to say what is being agreed to; nothing is remembered if that fails.
     process.env.SBX_TRUST = "1"
@@ -460,14 +463,14 @@ const main = async (argv: string[]): Promise<number> => {
       const head = await remoteHead(repoUrl(profile.settings.repo), branch)
       if (!head) throw fail(`${branch} is not on ${profile.settings.repo}: a preview is made from what was pushed, so push the branch first`)
       if (!v.positionals[0] && (await localHead(here)) !== head) say(`note: your checkout of ${branch} differs from what is pushed (${head.slice(0, 7)}); the preview shows what is pushed`)
-      const pr = v.values.pr ? Number(v.values.pr) : (await pullRequestFor(here, branch))?.number
+      const repo = slug(repoUrl(profile.settings.repo))
+      const pr = v.values.pr ? Number(v.values.pr) : repo ? (await pullRequestFor(repo, branch))?.number : undefined
       const workspace = v.values.name ?? previewName(branch, pr)
-      await engine((e) => e.preview(workspace, { branch, ...(pr ? { pr } : {}), pair: v.values.pair ?? false, open: !v.values["no-open"] }))
+      await engine((e) => e.preview(workspace, { branch, head, ...(pr ? { pr } : {}), pair: v.values.pair ?? false, open: !v.values["no-open"] }))
       const urls = await engine((e) => e.urls(workspace))
       const wakeUrl = profile.settings.preview.wakeUrl
       if (wakeUrl) console.log(`  a link that wakes it: ${wakeUrl}/${workspace}`)
       if (v.values.comment) {
-        const repo = slug(repoUrl(profile.settings.repo))
         if (!pr || !repo) say(`no comment written: ${branch} has no open pull request on GitHub`)
         else {
           const idle = profile.settings.preview.idleMinutes ?? profile.settings.idleMinutes

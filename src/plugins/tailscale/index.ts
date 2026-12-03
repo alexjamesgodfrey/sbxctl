@@ -40,8 +40,14 @@ export const tailscale = (options: TailscaleOptions): WorkspacePlugin => {
     register: (ctx) => {
       const hostname = hostnameOf(ctx)
       const url = async (workspace: string, sandbox: SandboxHandle) => {
+        // The device's own record of its name: Tailscale adds a suffix when the name was taken.
+        // It comes from inside the sandbox, and people follow links made from it, so it is only
+        // believed as this workspace's name on this tailnet.
+        const expected = `${hostname(workspace)}.${options.tailnet}`
         const name = (await sandbox.exec("cat /var/lib/sbx/ts-dns-name 2>/dev/null")).stdout.trim()
-        return `https://${name || `${hostname(workspace)}.${options.tailnet}`}`
+        const label = name.endsWith(`.${options.tailnet}`) ? name.slice(0, -options.tailnet.length - 1) : ""
+        const own = label === hostname(workspace) || (label.startsWith(`${hostname(workspace)}-`) && /^[a-z0-9-]+$/.test(label))
+        return `https://${own ? name : expected}`
       }
       ctx.registry.network = { kind: "tailscale", hostname, url, portUrl: async (workspace, sandbox, port) => `${await url(workspace, sandbox)}:${port.port}` }
     },

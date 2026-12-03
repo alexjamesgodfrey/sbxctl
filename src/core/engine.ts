@@ -10,13 +10,14 @@ import { randomBytes } from "node:crypto"
 import { Cause, Effect, Exit, Schedule } from "effect"
 import type { ProfileConfig } from "./config.ts"
 import { assemble, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
-import { duration, repoDirname, repoUrl, say } from "./host.ts"
+import { duration, isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
 import { orderedSteps } from "./image.ts"
 import type {
   Activity, Awaitable, Finding, GuestContribution, ImageSpec, ProfileContext, Registry, SandboxHandle, SandboxSpec, WorkspaceContext, WorkspaceInfo, WorkspacePlugin,
 } from "./plugin.ts"
 import { fail, sandboxName, SandboxProvider, SbxError, type ProviderSandbox } from "./provider.ts"
 import { publishedPorts } from "./plugin.ts"
+import { originOf } from "./repo.ts"
 import { makeSharing, me } from "./shared.ts"
 import type { Kind, Store, Workspace } from "./state.ts"
 import { BASE_IMAGE, setupFiles, workspace as workspacePlugin } from "../plugins/workspace/index.ts"
@@ -116,6 +117,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     /** For a shared profile: the registry everyone's workspaces are kept in (see shared.ts). */
     const sharing = makeSharing(provider.kv, store, profile)
     const selfSleep = provider.capabilities.has("snapshots.onExit")
+    const trustedRepo = profile.repo ? (originOf(profile.repo) ?? settings.repo) : undefined
+    const ownSetup = trustedRepo ? repoDirname(repoUrl(trustedRepo)) : ""
     /** The engine's own notes on a workspace, next to the plugins' in the state database. */
     const notes = (name: string) => store.plugin(name, "core")
 
@@ -205,6 +208,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           SBX_WELCOME: settings.welcome.enabled && ws.kind !== "preview" ? "1" : "0",
           SBX_KIND: ws.kind,
           SBX_OWNER: ws.owner,
+          // The repos whose own .sbxctl/setup.sh may run here: the one whose config this profile
+          // comes from, which is the one that was trusted. A repo that is merely cloned into a
+          // workspace runs nothing by itself.
+          SBX_OWN_SETUP: ownSetup,
           // Asked for by `sbx preview`: bring the checkout to its branch's head on this boot.
           SBX_SYNC: notes(ws.name).get().sync === true ? "1" : "0",
           SBX_WELCOME_PROMPT: settings.welcome.prompt,
@@ -351,7 +358,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ? Effect.fail(fail("workspace names are lowercase letters, digits and dashes (max 31)"))
         : options.branch !== undefined && !BRANCH_RE.test(options.branch)
           ? Effect.fail(fail(`${JSON.stringify(options.branch)} is not a branch name`))
-          : sharing.exclusive(name, "waking", waking(name, options)).pipe(Effect.asVoid)
+          : options.repo !== undefined && !isRepo(options.repo)
+            ? Effect.fail(fail(`a repo is "owner/name" or a git URL, not ${JSON.stringify(options.repo)}`))
+            : sharing.exclusive(name, "waking", waking(name, options)).pipe(Effect.asVoid)
 
     const waking = (name: string, options: UpOptions) =>
       Effect.gen(function* () {
@@ -427,7 +436,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      * that, each call brings it to the branch's head and starts everything again on that code,
      * which is a sleep and a wake. Whatever was changed in it by hand is put aside with git stash.
      */
-    const preview = (name: string, options: { branch: string; pr?: number; pair?: boolean; open?: boolean }): Effect.Effect<void, SbxError> =>
+    const preview = (name: string, options: { branch: string; head?: string; pr?: number; pair?: boolean; open?: boolean }): Effect.Effect<void, SbxError> =>
       !BRANCH_RE.test(options.branch)
         ? Effect.fail(fail(`${JSON.stringify(options.branch)} is not a branch name`))
         : NAME_RE.test(name)
@@ -446,6 +455,18 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 }
                 yield* waking(name, { branch: options.branch, kind: "preview", pair: options.pair ?? false, open: options.open ?? true })
                 notes(name).set({ preview: { branch: options.branch, ...(options.pr ? { pr: options.pr } : {}) } })
+                // It is up; is it showing what was asked for? Moving the checkout can fail
+                // without failing the boot.
+                if (options.head) {
+                  const ws = store.get(name)!
+                  const at = (yield* (yield* needAwake(ws)).exec(`git -C ${sq(ws.workdir)} rev-parse HEAD`)).stdout.trim()
+                  if (at !== options.head) {
+                    notes(name).set({ sync: true }) // the next boot tries again
+                    return yield* fail(
+                      `${name} is up, but its checkout is at ${at.slice(0, 7) || "no commit"} and not at the head of ${options.branch} (${options.head.slice(0, 7)}): \`sbx logs ${name}\` says why (look for ${options.branch})`,
+                    )
+                  }
+                }
               }),
             )
             .pipe(Effect.asVoid)
@@ -501,6 +522,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           Effect.catch((e) => Effect.sync(() => say(`warning: couldn't confirm a clean stop (${e.message}); snapshotting anyway`))),
         )
         const t2 = Date.now()
+        yield* sharing.holding(name)
         const taken = yield* sandbox.snapshot.pipe(Effect.result)
         if (taken._tag === "Failure") {
           // It may have put itself to sleep in the meantime, which is just as good.
@@ -538,12 +560,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         }
         if (sandbox) {
           yield* eachSoft("before removal", (p) => p.beforeSleep && lift(p.id, () => p.beforeSleep!(wctx(p, ws), handle(sandbox))))
+          yield* sharing.holding(name)
           yield* sandbox.terminate
           // The provider snapshots it on the way out all the same: wait briefly for that, to delete it.
           if (selfSleep) {
             yield* Effect.ignore(provider.discardExitSnapshot(sandbox.id).pipe(Effect.retry({ times: 6, schedule: Schedule.spaced("3 seconds") })))
           }
         }
+        yield* sharing.holding(name)
         if (!options.keepSnapshot) {
           for (const snapshot of [ws.snapshotId, ...ws.snapshotHistory]) {
             if (snapshot) yield* provider.deleteSnapshot(snapshot).pipe(Effect.catch((e) => Effect.sync(() => say(`could not delete snapshot ${snapshot}: ${e.message}`))))
@@ -565,10 +589,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const put = yield* sandbox.exec("bash -s", { stdin: uploadScript(new Map(files.map((f) => [f.path, { content: f.content, mode: f.mode ?? "600" }]))) })
         if (put.code !== 0) return yield* fail(`uploading the setup scripts failed: ${put.stderr.slice(-400)}`)
         const result = yield* sandbox.exec("/run/sbx/run-setup.sh", { timeoutSeconds: 1800 })
-        // The runner's own exit status for "there was nothing to run".
-        if (result.code === 3) {
+        if (result.stdout.trimEnd().endsWith("sbx-setup: nothing to run")) {
           const repo = info(ws, false).repos[0] ?? "<repo>"
-          return yield* fail(`no setup script applies to ${name}: commit one to the repo as .sbxctl/setup.sh, or create your own ${profile.dir}/setup.sh (every workspace) or ${profile.dir}/repos/${repo}/setup.sh (that repo)`)
+          const own = ownSetup ? `commit one to the repo as .sbxctl/setup.sh, or ` : ""
+          return yield* fail(`no setup script applies to ${name}: ${own}create your own ${profile.dir}/setup.sh (every workspace) or ${profile.dir}/repos/${repo}/setup.sh (that repo)`)
         }
         const log = yield* sandbox.exec(`awk '/^===== sbx setup/{buf=""} {buf=buf $0 "\\n"} END{printf "%s", buf}' /var/log/sbx-setup.log`)
         console.log(log.stdout.trimEnd())

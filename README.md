@@ -238,11 +238,14 @@ A profile that `extends` one of yours gets its provider, plugins and settings, a
 tailnet names and tag, its secrets and its role are the base profile's, so nothing has to be set up twice.
 If your profile has another name than the repo expects, say so once: `sbx trust --base NAME`. To change
 something of the repo's profile for yourself only, give it sections in your own `config.toml`
-(`[profiles.app.sandbox] memory = 16384`); those win.
+(`[profiles.app.sandbox] memory = 16384`); those win, wherever the profile is used from. A repo can make
+one of its own profiles the default inside its checkout, never one of yours.
 
-**Setup script.** `.sbxctl/setup.sh` runs in the repo's directory in every workspace that has the repo,
-on every boot, from the checkout inside the workspace. So it follows the branch that is checked out
-there. Your own scripts ([Setup scripts](#setup-scripts)) still run, before and after it.
+**Setup script.** `.sbxctl/setup.sh` runs in the repo's directory in every workspace of the repo's
+profile, on every boot, from the checkout inside the workspace. So it follows the branch that is checked
+out there: a preview of a branch runs that branch's script, as it runs that branch's code. Your own
+scripts ([Setup scripts](#setup-scripts)) still run, before and after it. A repo that is merely cloned
+into a workspace of another profile runs nothing by itself, whatever it has under `.sbxctl/`.
 
 **Trust.** A repo's config decides what runs in your sandboxes, which act with your profile's
 credentials, and a `config.ts` is code that runs on your machine. sbx therefore reads one only after
@@ -254,7 +257,11 @@ credentials, and a `config.ts` is code that runs on your machine. sbx therefore 
   profiles it builds on is part of what you agreed to, since that is whose credentials its sandboxes
   act with: if it comes to name another one, or brings a new profile, sbx asks again.
 - Anything else is trusted as it is: a `config.ts`, or a `config.toml` that brings its own provider,
-  credentials, egress rules or network. When a file under `.sbxctl/` changes, sbx stops and asks again.
+  credentials, egress rules or network. When a file under `.sbxctl/` changes, or a file that a
+  `config.ts` imports by relative path from elsewhere in the repo, sbx stops and asks again. (Packages
+  it imports by name are not looked at.)
+- A config with a link in it (`.sbxctl` itself, or anything under it) is never trusted: what a link
+  points at can change without the config looking any different.
 
 In a repo whose config you haven't trusted, commands stop and say so; `SBX_REPO=off` runs one without it.
 Profiles of the repos you trust work from any directory, which is how the reaper and `sbx up NAME` find
@@ -280,7 +287,9 @@ pr-812    app      asleep  12-02 18:40  ci     https://github.com/acme/app  (pre
 
 `sbx up api` wakes a workspace whoever made it, or finds it awake; `sbx up api --pair` adds it to your
 T3 Code and Rex. Two people changing the same workspace at once are served one after the other, and the
-second is told who is at it (`api is busy: dana is waking it`). `sbx rm` removes it for everyone.
+second is told who is at it (`api is busy: dana is waking it`). `sbx rm` removes it for everyone. A
+command that is held up for more than twenty minutes (a laptop that slept in the middle) loses its turn
+to whoever comes next, and stops when it comes back instead of carrying on over them.
 
 What a teammate needs: access to the same provider account (the Modal workspace and environment), to the
 tailnet the workspaces join, and a profile of their own for the repo's to build on. What they share by
@@ -302,11 +311,12 @@ ports = [{ name = "web", port = 3000 }, { name = "api", port = 8080, serve = fal
 ```
 
 On a tailnet each is reached at `https://<workspace's name>.<tailnet>:<port>`, by whoever the tailnet
-policy lets in. sbx maps that address to the same port on the workspace's loopback; with `serve = false`
-the app publishes the port itself (`tailscale serve`) and sbx only knows where it is. `sbx url NAME`
-prints the addresses, programs inside find them as `SBX_URL_<NAME>` (and `SBX_URL` for the workspace),
-and a connection to the app behind a port counts as use (`local` names its loopback port when that isn't
-`port`). Over the provider's tunnels each port gets a tunnel, whose address changes with every wake.
+policy lets in. sbx maps that address to the app's port on the workspace's loopback: the same number, or
+`local` when the app listens on another. With `serve = false` the app publishes the port itself
+(`tailscale serve`) and sbx only knows where it is. `sbx url NAME` prints the addresses, programs inside
+find them as `SBX_URL_<NAME>` (and `SBX_URL` for the workspace), and a connection to the app behind a
+port counts as use. Over the provider's tunnels each port gets a tunnel, whose address changes with
+every wake.
 
 ### Previews
 
@@ -514,7 +524,8 @@ and T3 are up, and before the first-boot welcome and the repo panes:
 1. yours for the profile, `~/.config/sbx/profiles/<profile>/setup.sh` on the broker host, in `/root`
    (see [examples/setup.sh](examples/setup.sh));
 2. then, for each repo the workspace has, in `/work/<repo>`:
-   - the repo's own, `.sbxctl/setup.sh` in its checkout, shared by everyone who uses the repo
+   - the repo's own, `.sbxctl/setup.sh` in its checkout, shared by everyone who uses the repo. Only in
+     workspaces of that repo's own profile, the one whose config you trusted
      (see [In a repo](#in-a-repo-one-sandbox-definition-for-everyone));
    - yours for that repo, `~/.config/sbx/profiles/<profile>/repos/<repo>/setup.sh` on the broker host
      (see [examples/repo-setup.sh](examples/repo-setup.sh)). `<repo>` is the repo's directory name: the

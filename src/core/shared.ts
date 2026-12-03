@@ -43,8 +43,19 @@ interface Lock {
   readonly id: string
   readonly by: string
   readonly host: string
+  readonly pid: number
   readonly what: string
   readonly at: number
+}
+
+const HOST = hostname().split(".")[0]!
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (cause) {
+    return (cause as { code?: string }).code === "EPERM"
+  }
 }
 
 const parse = <A>(text: string | null | undefined): A | null => {
@@ -59,8 +70,8 @@ const parse = <A>(text: string | null | undefined): A | null => {
 const content = (ws: Workspace) => JSON.stringify({ ...ws, rev: 0 })
 
 /** Locks this process holds, to give back if it is interrupted (see `releaseHeld`). */
-const held = new Map<string, () => Promise<unknown>>()
-export const releaseHeld = () => Promise.allSettled([...held.values()].map((release) => release()))
+const held = new Map<string, { readonly id: string; readonly release: () => Promise<unknown> }>()
+export const releaseHeld = () => Promise.allSettled([...held.values()].map((lock) => lock.release()))
 
 export interface Sharing {
   readonly enabled: boolean
@@ -74,43 +85,59 @@ export interface Sharing {
    * running `body` when someone else holds the lock.
    */
   readonly exclusive: <A>(name: string, what: string, body: Effect.Effect<A, SbxError>, options?: { readonly skipIfBusy?: boolean }) => Effect.Effect<A | undefined, SbxError>
+  /**
+   * Inside `exclusive`, before a step that can't be taken back (stopping the sandbox, deleting
+   * snapshots): fails if the lock is no longer this command's. A command that was held up for
+   * long, on a laptop that slept say, loses its lock to whoever came next.
+   */
+  readonly holding: (name: string) => Effect.Effect<void, SbxError>
 }
 
-const NOT_SHARED: Sharing = { enabled: false, pull: Effect.void, refresh: () => Effect.void, exclusive: (_name, _what, body) => body }
+const NOT_SHARED: Sharing = { enabled: false, pull: Effect.void, refresh: () => Effect.void, exclusive: (_name, _what, body) => body, holding: () => Effect.void }
 
 export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profile: ProfileConfig): Sharing => {
   if (!profile.shared) return NOT_SHARED
   const now = () => Date.now() / 1000
   const key = (name: string) => `ws/${name}`
+  const lockKey = (name: string) => `lock/${name}`
+  const heldId = (name: string) => `${profile.provider.description}/${name}`
 
-  /** Write a workspace of this profile to the registry as this machine has it now. */
-  const publish = (name: string) =>
+  /** Write a workspace of this profile to the registry as this machine has it now, as the next
+   * revision (or as `rev`, for one that goes back in as it was). */
+  const publish = (name: string, rev?: number) =>
     Effect.gen(function* () {
       const ws = store.get(name)
       if (!ws || ws.profile !== profile.name) return
-      const rev = ws.rev + 1
-      const entry: Entry = { v: 1, by: me(), at: now(), ws: { ...ws, rev } }
+      const next = rev ?? ws.rev + 1
+      const entry: Entry = { v: 1, by: me(), at: now(), ws: { ...ws, rev: next } }
       yield* kv.put(key(name), JSON.stringify(entry))
       yield* kv.delete(`gone/${name}`)
-      store.update(name, { rev })
+      store.update(name, { rev: next })
     })
 
-  /** A workspace of this profile was removed here: remove it for everyone, and leave a note. */
+  /** A workspace of this profile was removed here: remove it for everyone. The note goes in
+   * first, so that a machine looking in between finds it removed and not merely missing. */
   const retract = (name: string) =>
     Effect.gen(function* () {
-      yield* kv.delete(key(name))
       yield* kv.put(`gone/${name}`, JSON.stringify({ by: me(), at: now() }))
+      yield* kv.delete(key(name))
     })
 
-  /** Take the registry's version of a workspace into the local copy, if it is newer. */
+  /** The same workspace, and not a later one that was given the name of one that was removed. */
+  const same = (a: Workspace, b: Workspace) => a.createdAt === b.createdAt
+
+  /** Take the registry's version of a workspace into the local copy: when it is newer, or when
+   * it is another workspace than the one this machine knew by that name. */
   const take = (entry: Entry) => {
     const local = store.get(entry.ws.name)
     if (local && local.profile !== profile.name) return
-    if (!local || entry.ws.rev > local.rev) store.put(entry.ws)
+    if (local && !same(local, entry.ws)) store.delete(local.name) // with what this machine noted about the old one
+    if (!local || !same(local, entry.ws) || entry.ws.rev > local.rev) store.put(entry.ws)
   }
   /** This machine has a change the registry lacks: one that failed to publish, or a newer copy
    * than what another machine published again after the store dropped the entry. */
-  const ahead = (local: Workspace, entry: Entry) => local.rev > entry.ws.rev || (local.rev === entry.ws.rev && content(local) !== content(entry.ws))
+  const ahead = (local: Workspace, entry: Entry) =>
+    same(local, entry.ws) && (local.rev > entry.ws.rev || (local.rev === entry.ws.rev && content(local) !== content(entry.ws)))
 
   const refresh = (name: string) =>
     Effect.gen(function* () {
@@ -166,9 +193,8 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
         say(`${local.name} was removed${gone.get(local.name)!.by ? ` by ${gone.get(local.name)!.by}` : ""}`)
       } else {
         // Missing, and nobody removed it: the store dropped the entry. Losing track of a
-        // workspace would lose its snapshot, so this machine's copy goes back in.
-        store.update(local.name, { rev: local.rev - 1 })
-        yield* publish(local.name)
+        // workspace would lose its snapshot, so this machine's copy goes back in as it was.
+        yield* publish(local.name, local.rev)
         say(`${local.name} was missing from the registry of ${profile.provider.description}; put back from this machine's copy`)
       }
     }
@@ -176,13 +202,17 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
 
   const acquire = (name: string, what: string, skipIfBusy: boolean) =>
     Effect.gen(function* () {
-      const lock: Lock = { id: randomBytes(6).toString("hex"), by: me(), host: hostname().split(".")[0]!, what, at: now() }
-      for (let attempt = 0; attempt < 2; attempt++) {
-        if (yield* kv.put(`lock/${name}`, JSON.stringify(lock), { ifAbsent: true })) return lock
-        const other = parse<Lock>(yield* kv.get(`lock/${name}`))
-        // Gone again already, or left behind by a command that was killed: take it over.
-        if (!other || now() - other.at > STALE_LOCK_SECONDS) {
-          yield* kv.delete(`lock/${name}`)
+      const lock: Lock = { id: randomBytes(6).toString("hex"), by: me(), host: HOST, pid: process.pid, what, at: now() }
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (yield* kv.put(lockKey(name), JSON.stringify(lock), { ifAbsent: true })) return lock
+        const other = parse<Lock>(yield* kv.get(lockKey(name)))
+        if (!other) continue // given back in the meantime: ask again
+        // Left behind: by a command on this machine that has ended (it was killed, or could not
+        // reach the registry to give the lock back), or by one anywhere that was held up for
+        // long. Take its place; if that command comes back it finds the lock gone (see `holding`).
+        const ended = other.host === HOST && (other.pid === process.pid ? ![...held.values()].some((mine) => mine.id === other.id) : !alive(other.pid))
+        if (ended || now() - other.at > STALE_LOCK_SECONDS) {
+          yield* kv.delete(lockKey(name))
           continue
         }
         if (skipIfBusy) return null
@@ -192,33 +222,65 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
       return yield* fail(`${name} is busy; try again shortly`)
     })
 
+  const holding = (name: string) =>
+    Effect.gen(function* () {
+      const mine = held.get(heldId(name))
+      const there = parse<Lock>(yield* kv.get(lockKey(name)))
+      if (mine && there?.id === mine.id) return
+      return yield* fail(`${name}: this command was held up for too long and lost its turn${there ? ` (${there.by} is ${there.what} it now)` : ""}. Nothing more was changed; look at \`sbx ls\` and run it again if it is still needed`)
+    })
+
   const exclusive: Sharing["exclusive"] = (name, what, body, options = {}) =>
     Effect.gen(function* () {
-      const id = `${profile.provider.description}/${name}`
+      const id = heldId(name)
       // Already ours: a command that does several things to one workspace (the sweep, then a sleep).
       if (held.has(id)) return yield* body
       const lock = yield* acquire(name, what, options.skipIfBusy ?? false)
       if (!lock) return undefined
-      const release = kv.delete(`lock/${name}`).pipe(Effect.ignore)
-      held.set(id, () => Effect.runPromise(release))
-      // Whatever the command does, the registry gets what it changed: the workspace as it is
-      // afterwards, or its removal if it was this profile's and is gone. A command that changed
-      // nothing writes nothing, and a name that never was this profile's is none of its business.
+      // Given back only if it is still this command's: after a long hold-up it may be another's.
+      const release = Effect.gen(function* () {
+        if (parse<Lock>(yield* kv.get(lockKey(name)))?.id === lock.id) yield* kv.delete(lockKey(name))
+      }).pipe(Effect.ignore)
+      held.set(id, { id: lock.id, release: () => Effect.runPromise(release) })
+
       const mine = () => {
         const ws = store.get(name)
         return ws?.profile === profile.name ? ws : null
       }
+      // The registry gets what the command changed: the workspace as it is afterwards, or its
+      // removal if it was this profile's and is gone. A command that changed nothing writes
+      // nothing, and a name that never was this profile's is none of its business.
       const settled = (before: Workspace | null) =>
         Effect.suspend(() => {
           const after = mine()
-          if (after) return before && content(before) === content(after) ? Effect.void : publish(name)
-          return before ? retract(name) : Effect.void
-        }).pipe(Effect.catch((e) => Effect.sync(() => say(`warning: couldn't publish ${name}'s state (${e.message}); the next command does`))))
+          if (after) {
+            if (before && content(before) === content(after)) return Effect.void
+            return holding(name).pipe(
+              Effect.andThen(publish(name)),
+              Effect.mapError((e) => fail(`${name} is changed on this machine, but the registry could not be told (${e.message}). The next sbx command here tells it`)),
+            )
+          }
+          if (!before) return Effect.void
+          return holding(name).pipe(
+            Effect.andThen(retract(name)),
+            Effect.mapError((e) => fail(`${name} is removed, but the registry still lists it (${e.message}). Run \`sbx rm --force ${name}\` again`)),
+          )
+        })
       return yield* refresh(name).pipe(
-        Effect.andThen(Effect.suspend(() => body.pipe(Effect.ensuring(settled(mine()))))),
+        Effect.andThen(
+          Effect.suspend(() => {
+            const before = mine()
+            return body.pipe(
+              // A command that failed part-way still says how far it got, if it can.
+              Effect.tapError(() => settled(before).pipe(Effect.catch((e) => Effect.sync(() => say(`warning: ${e.message}`))))),
+              // One that went through is not done until everyone else can see it.
+              Effect.tap(() => settled(before)),
+            )
+          }),
+        ),
         Effect.ensuring(release.pipe(Effect.andThen(Effect.sync(() => void held.delete(id))))),
       )
     })
 
-  return { enabled: true, pull, refresh, exclusive }
+  return { enabled: true, pull, refresh, exclusive, holding }
 }

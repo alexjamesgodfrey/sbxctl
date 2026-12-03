@@ -172,6 +172,63 @@ describe("a shared profile", () => {
     expect([...provider.registry.keys()]).toEqual([])
   })
 
+  test("a name used again is another workspace: a machine that knew the old one takes the new one", async () => {
+    const provider = account()
+    const dana = await person("dana", provider, { plugins: [{ id: "client", kind: "client", ready: (ctx) => void ctx.local.set({ paired: true }) }] })
+    const eli = await person("eli", provider, { plugins: [{ id: "client", kind: "client", ready: (ctx) => void ctx.local.set({ paired: true }) }] })
+    await dana.does((e) => e.up("scratch"))
+    await eli.does((e) => e.up("scratch", { pair: true })) // Eli has it, with a note of his own
+    await eli.does((e) => e.sync)
+    expect(eli.store.local("scratch", "client").get()).toEqual({ paired: true })
+    // Dana removes it and makes another under the same name, before Eli looks again.
+    await dana.does((e) => e.rm("scratch"))
+    await dana.does((e) => e.up("scratch"))
+    const made = provider.registry.get("ws/scratch")
+    expect(entry(provider, "scratch")).toMatchObject({ ws: { sandboxId: "sb-2", rev: 1 } })
+
+    await eli.does((e) => e.sync)
+    // His copy of the old one neither wins nor lingers.
+    expect(provider.registry.get("ws/scratch")).toBe(made)
+    expect(eli.store.get("scratch")).toMatchObject({ sandboxId: "sb-2", rev: 1 })
+    expect(eli.store.local("scratch", "client").get()).toEqual({})
+    await dana.does((e) => e.sync)
+    expect(dana.store.get("scratch")).toMatchObject({ sandboxId: "sb-2", status: "awake" })
+  })
+
+  test("a removal the registry couldn't be told of is an error, and running it again finishes it", async () => {
+    const provider = account()
+    let cuts = 1
+    const cut: WorkspacePlugin = { id: "cut", kind: "feature", removed: () => void (cuts-- > 0 && (provider.failing.registry = "no network")) }
+    const alice = await person("alice", provider, { plugins: [cut] })
+    await alice.does((e) => e.up("api"))
+    expect(await alice.refused((e) => e.rm("api"))).toBe("api is removed, but the registry still lists it (fake registry: no network). Run `sbx rm --force api` again")
+    delete provider.failing.registry
+    // It is back in the list, as the registry has it.
+    await alice.does((e) => e.sync)
+    expect(alice.store.get("api")).not.toBeNull()
+    await alice.does((e) => e.rm("api", { force: true }))
+    expect([...provider.registry.keys()]).toEqual(["gone/api"])
+  })
+
+  test("the note of a removal is written before the entry goes, so nobody finds it merely missing", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    await alice.does((e) => e.up("api"))
+    const order: string[] = []
+    const { set, delete: remove } = provider.registry
+    provider.registry.set = function (key: string, value: string) {
+      order.push(`set ${key}`)
+      return set.call(this, key, value)
+    }
+    provider.registry.delete = function (key: string) {
+      order.push(`delete ${key}`)
+      return remove.call(this, key)
+    }
+    await alice.does((e) => e.rm("api"))
+    expect(order.indexOf("set gone/api")).toBeGreaterThanOrEqual(0)
+    expect(order.indexOf("set gone/api")).toBeLessThan(order.indexOf("delete ws/api"))
+  })
+
   test("a command on a workspace that was removed meanwhile says so", async () => {
     const provider = account()
     const alice = await person("alice", provider)
@@ -251,6 +308,22 @@ describe("two people at the same workspace", () => {
     await bob.does((e) => e.up("api"))
     expect(bob.store.get("api")!.status).toBe("awake")
     expect(provider.registry.has("lock/api")).toBe(false)
+  })
+
+  // Her laptop slept in the middle of `sbx sleep`; twenty minutes on, Bob's command took the
+  // abandoned lock and is working in the sandbox when her command comes back to life.
+  test("a command that was held up and lost its lock stops before it stops the sandbox", async () => {
+    const provider = account()
+    const takenOver: WorkspacePlugin = { id: "nap", kind: "feature", beforeSleep: () => void holding(provider, "api", { by: "bob", what: "waking", secondsAgo: 30 }) }
+    const alice = await person("alice", provider, { plugins: [takenOver] })
+    await alice.does((e) => e.up("api"))
+    const before = provider.registry.get("ws/api")
+    expect(await alice.refused((e) => e.sleep("api"))).toContain("api: this command was held up for too long and lost its turn (bob is waking it now)")
+    expect(provider.running()).toHaveLength(1)
+    expect(provider.snapshots.size).toBe(0)
+    // Bob's lock and the registry's entry are as he has them.
+    expect(JSON.parse(provider.registry.get("lock/api")!)).toMatchObject({ by: "bob" })
+    expect(provider.registry.get("ws/api")).toBe(before)
   })
 
   test("the idle sweep leaves a workspace alone that someone is busy with, without a word", async () => {

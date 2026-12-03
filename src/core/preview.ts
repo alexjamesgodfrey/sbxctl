@@ -24,7 +24,7 @@ export const currentBranch = (cwd: string) => git(cwd, "branch", "--show-current
 
 /** The commit the branch has in the repo at `url`, or "" when it isn't there. */
 export const remoteHead = async (url: string, branch: string) => {
-  const r = await run("git", ["ls-remote", "--heads", url, `refs/heads/${branch}`], { timeoutMs: 60_000 })
+  const r = await run("git", ["ls-remote", "--heads", "--", url, `refs/heads/${branch}`], { timeoutMs: 60_000 })
   return r.code === 0 ? (r.stdout.trim().split(/\s+/)[0] ?? "") : ""
 }
 
@@ -36,9 +36,9 @@ export interface PullRequest {
   readonly state: string
 }
 
-/** The open pull request for a branch, if `gh` is there and knows one. */
-export const pullRequestFor = async (cwd: string, branch: string): Promise<PullRequest | null> => {
-  const r = await run("gh", ["pr", "list", "--head", branch, "--state", "open", "--json", "number,url,state", "--limit", "1"], { cwd })
+/** The open pull request for a branch in `repo` ("owner/name"), if `gh` is there and knows one. */
+export const pullRequestFor = async (repo: string, branch: string): Promise<PullRequest | null> => {
+  const r = await run("gh", ["pr", "list", "--repo", repo, "--head", branch, "--state", "open", "--json", "number,url,state", "--limit", "1"])
   if (r.code !== 0) return null
   try {
     return (JSON.parse(r.stdout) as PullRequest[])[0] ?? null

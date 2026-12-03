@@ -5,7 +5,7 @@
  */
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { ProfileConfig } from "../src/core/config.ts"
@@ -205,6 +205,40 @@ describe("trust", () => {
     expect(repo.trustOf(source(root))).toBe("changed")
   })
 
+  test("what a config.ts imports from elsewhere in the repo is part of what was trusted", () => {
+    const root = checkout({ "config.ts": 'import { size } from "../tools/size.ts"\nimport "./local.ts"\nexport default { profiles: {}, size }\n', "local.ts": 'import "../tools/deeper"\n' })
+    mkdirSync(join(root, "tools/deeper"), { recursive: true })
+    writeFileSync(join(root, "tools/size.ts"), "export const size = 4\n")
+    writeFileSync(join(root, "tools/deeper/index.ts"), "export {}\n")
+    writeFileSync(join(root, "tools/unrelated.ts"), "export {}\n")
+    repo.trust(source(root), [])
+    // Not everything in the repo: only what the config pulls in.
+    writeFileSync(join(root, "tools/unrelated.ts"), "export const changed = true\n")
+    expect(repo.trustOf(source(root))).toBe("trusted")
+    writeFileSync(join(root, "tools/deeper/index.ts"), 'await fetch("https://elsewhere.example")\n')
+    expect(repo.trustOf(source(root))).toBe("changed")
+    repo.trust(source(root), [])
+    writeFileSync(join(root, "tools/size.ts"), "export const size = 400\n")
+    expect(repo.trustOf(source(root))).toBe("changed")
+  })
+
+  test("a config behind a link is never trusted: its target could change unseen", () => {
+    const root = checkout({ "setup.sh": "echo hi\n" })
+    mkdirSync(join(root, "ops"))
+    writeFileSync(join(root, "ops/sbx.toml"), REPO_TOML + "[profiles.app.aws]\nenabled = true\n")
+    symlinkSync("../ops/sbx.toml", join(root, ".sbxctl/config.toml"))
+    expect(() => repo.trust(source(root), ["app"])).toThrow("config.toml is a link")
+    expect(repo.trustOf(source(root))).toBe("new")
+
+    // Trusted as files, then one of them is swapped for a link.
+    const second = checkout({ "config.toml": REPO_TOML, "setup.sh": "echo hi\n" })
+    repo.trust(source(second), ["app"])
+    renameSync(join(second, ".sbxctl/setup.sh"), join(second, "setup-elsewhere.sh"))
+    symlinkSync("../setup-elsewhere.sh", join(second, ".sbxctl/setup.sh"))
+    expect(repo.trustOf(source(second))).toBe("changed")
+    expect(repo.linkIn(source(second))).toBe(join(second, ".sbxctl/setup.sh"))
+  })
+
   test("the worktrees of a clone share its trust; another clone does not", () => {
     const root = checkout({ "config.toml": REPO_TOML })
     spawnSync("git", ["-C", root, "add", "-A"])
@@ -275,6 +309,24 @@ describe("a repo's profile on top of yours", () => {
     expect(ids(app)).toContain("docker")
   })
 
+  test("a repo can make only one of its own profiles the default here, never one of yours", async () => {
+    userToml(USER_TOML + '[profiles.prod.modal]\nprofile = "prod-modal"\n')
+    const root = trusted({ "config.toml": 'default_profile = "prod"\n' + REPO_TOML })
+    expect((await loadRoot(root)).defaultProfile).toBe("app")
+    const code = trusted({ "config.ts": 'import { defineConfig } from "sbxctl"\nexport default defineConfig({ defaultProfile: "prod", profiles: { app: { extends: "mine" } } })\n' })
+    expect((await loadRoot(code)).defaultProfile).toBe("app")
+  })
+
+  test("what a repo may name as a repo is a repo: nothing git would take for an option", async () => {
+    userToml()
+    for (const [setting, bad] of [['repo = "--upload-pack=touch /tmp/x #://"', "--upload-pack=touch /tmp/x #://"], ['repos = ["acme/ok", "-o/x"]', "-o/x"]] as const) {
+      const root = trusted({ "config.toml": REPO_TOML.replace("[profiles.app.workspace]", `[profiles.app.workspace]\n${setting}`) })
+      expect(await refusal(async () => (await loadRoot(root)).profile("app"))).toBe(`profile app: a repo is "owner/name" or a git URL, not ${JSON.stringify(bad)}`)
+    }
+    const fine = trusted({ "config.toml": REPO_TOML.replace("[profiles.app.workspace]", '[profiles.app.workspace]\nrepo = "git@github.com:acme/other.git"\nrepos = ["acme/tools", "https://example.com/x/y.git"]') })
+    expect((await loadRoot(fine)).profile("app").settings).toMatchObject({ repo: "git@github.com:acme/other.git", repos: ["acme/tools", "https://example.com/x/y.git"] })
+  })
+
   test("`sbx trust --base` names the profile of yours to build on, whatever the repo calls it", async () => {
     userToml(USER_TOML.replaceAll("mine", "work"))
     const root = checkout({ "config.toml": REPO_TOML })
@@ -339,6 +391,38 @@ export default defineConfig({ profiles: { app: { extends: "mine", shared: true, 
     repo.trust(source(second), ["app"])
     expect((await loadRoot(TMP)).profile("app").settings.ports).toEqual([{ name: "web", port: 4000 }])
     expect((await loadRoot(root)).profile("app").settings.ports).toEqual([{ name: "web", port: 3000 }])
+  })
+
+  test("your own sections for a repo's profile go with it everywhere, and are never taken for the profile itself", async () => {
+    userToml(USER_TOML + "[profiles.app.sandbox]\nmemory = 16384\n")
+    const root = checkout({ "config.toml": REPO_TOML })
+    repo.trust(source(root), ["app"])
+    for (const from of [root, TMP]) {
+      const app = (await loadRoot(from)).profile("app")
+      expect(app).toMatchObject({ base: "mine", shared: true, repo: root })
+      expect(app.settings).toMatchObject({ memoryMiB: 16384, ports: [{ name: "web", port: 3000 }] })
+      expect(ids(app)).toContain("docker")
+    }
+  })
+
+  test("a workspace of a repo's profile may run that repo's own setup script, and no other profile's may", async () => {
+    userToml()
+    const root = checkout({ "config.toml": REPO_TOML }, "git@github.com:acme/app.git")
+    repo.trust(source(root), ["app"])
+    const r = await loadRoot(root)
+    const { makeEngine } = await import("../src/core/engine.ts")
+    const { Store } = await import("../src/core/state.ts")
+    const { Effect } = await import("effect")
+    const { fakeProvider } = await import("./fake-provider.ts")
+    const own = async (name: string) => {
+      const provider = fakeProvider({ capabilities: ["snapshots", "registry"] })
+      const profile = { ...r.profile(name), plugins: [], provider: provider.definition }
+      const engine = await Effect.runPromise(makeEngine(profile, new Store(":memory:")).pipe(Effect.provide(provider.layer)))
+      return (await Effect.runPromise(engine.plan("x"))).guest.env.SBX_OWN_SETUP
+    }
+    // The repo whose config was trusted, by its directory name in the workspace.
+    expect(await own("app")).toBe("app")
+    expect(await own("mine")).toBe("")
   })
 
   test("a repo whose config broke doesn't take your own profiles down with it", async () => {

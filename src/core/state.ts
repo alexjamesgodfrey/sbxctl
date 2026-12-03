@@ -112,8 +112,11 @@ export class Store {
   }
 
   create(name: string, profile: string, repo: string | null, branch: string | null, workdir: string, more: { owner?: string; kind?: Kind } = {}): Workspace {
+    // To the microsecond: the time a workspace was made is also what tells it from a later one
+    // of the same name (core/shared.ts).
+    const createdAt = (performance.timeOrigin + performance.now()) / 1000
     this.db.run("insert into workspaces(name, profile, repo, branch, workdir, status, created_at, owner, kind) values (?,?,?,?,?,?,?,?,?)", [
-      name, profile, repo, branch, workdir, "new", Date.now() / 1000, more.owner ?? "", more.kind ?? "dev",
+      name, profile, repo, branch, workdir, "new", createdAt, more.owner ?? "", more.kind ?? "dev",
     ])
     return this.get(name)!
   }

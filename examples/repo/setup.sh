@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # <repo>/.sbxctl/setup.sh: what this repo needs to be ready to work in.
 #
-# sbx runs it as root in the repo's checkout, in every workspace that has the repo, on every
+# sbx runs it as root in the repo's checkout, in every workspace of this repo's profile, on every
 # boot and before the repo's panes start. It is the script as checked out in the workspace, so a
 # preview of a branch runs that branch's version. Installs stay in the workspace's snapshot:
 # write each step so that it is quick once done.
