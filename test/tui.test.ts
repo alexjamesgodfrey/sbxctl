@@ -294,7 +294,7 @@ describe("removing a sandbox", () => {
   test("refused by sbx, its output offers the forced removal", async () => {
     const { text, app } = await render("run-refused")
     expect(text).toContain("✗ failed (exit 1)")
-    expect(text).toContain("sbx: blog is asleep, so sbx can't check for unarchived threads.")
+    expect(text).toContain('sbx: blog still has 1 unarchived thread(s) in T3 ("Fix login").')
     expect(text).toContain("sbx refused. Press f to insist: “Remove without checking T3”. It asks first.")
     expect(text).toContain("f force")
     expect(app.state.sandboxes!.some((sandbox) => sandbox.name === "blog")).toBe(true)
@@ -465,8 +465,8 @@ describe("the run screen", () => {
 
   test("a long line is folded between words, and one without spaces is cut", async () => {
     const { text } = await render("run-refused", [], 112, 20)
-    expect(text).toMatch(/archive its threads in T3, +│/)
-    expect(text).toContain("│   then `sbx rm blog` (or `sbx rm --force blog`).")
+    expect(text).toMatch(/Archive them in T3 first, or `sbx rm --force +│/)
+    expect(text).toContain("│   blog`.")
     const url = "https://example.test/" + "a".repeat(140)
     const cut = await failing({ run: async (_, onLine) => (onLine(`see ${url}`), onLine(""), onLine("done"), 0) }, "l", WAIT)
     const rows = cut.text.split("\n")
