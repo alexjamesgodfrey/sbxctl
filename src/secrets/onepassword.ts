@@ -16,7 +16,8 @@ export interface OnePasswordOptions {
   readonly account?: string
 }
 
-const lastLine = (text: string) => text.trim().split("\n").pop()?.replace(/^\[ERROR\] \S+ \S+ /, "").slice(0, 300).replace(/\.$/, "") ?? ""
+/** What op says is wrong: the first line of it, without its time stamp (what follows is advice of its own). */
+const firstLine = (text: string) => text.trim().split("\n")[0]?.replace(/^\[ERROR\] \S+ \S+ /, "").slice(0, 300).replace(/\.$/, "") ?? ""
 
 export const onePassword = (options: OnePasswordOptions = {}, overrides: SecretsOverrides = {}): SecretProvider => {
   const run = overrides.run ?? runLocal
@@ -30,9 +31,9 @@ export const onePassword = (options: OnePasswordOptions = {}, overrides: Secrets
       let out = await run("op", args, { timeoutMs: 120_000 })
       // An op from before values were hidden by default doesn't know the flag, and needs none.
       if (out.code > 0 && /unknown flag: --reveal/.test(out.stderr)) out = await run("op", args.filter((arg) => arg !== "--reveal"), { timeoutMs: 120_000 })
-      if (out.code === -1) throw new Error(`it is read with 1Password's CLI, op, which didn't start (${lastLine(out.stderr) || "is it installed?"}): https://developer.1password.com/docs/cli/get-started`)
+      if (out.code === -1) throw new Error(`it is read with 1Password's CLI, op, which didn't start (${firstLine(out.stderr) || "is it installed?"}): https://developer.1password.com/docs/cli/get-started`)
       if (out.code !== 0) {
-        throw new Error(`${lastLine(out.stderr) || `op exited ${out.code}`}. In the 1Password app, turn on Settings > Developer > "Integrate with 1Password CLI" and unlock it; without the app, set OP_SERVICE_ACCOUNT_TOKEN`)
+        throw new Error(`${firstLine(out.stderr) || `op exited ${out.code}`}. In the 1Password app, turn on Settings > Developer > "Integrate with 1Password CLI" and unlock it; without the app, set OP_SERVICE_ACCOUNT_TOKEN`)
       }
       let item: { fields?: unknown }
       try {

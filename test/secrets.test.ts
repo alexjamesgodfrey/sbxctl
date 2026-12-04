@@ -157,6 +157,10 @@ describe("1Password", () => {
       "it is read with 1Password's CLI, op, which didn't start (Error: spawn op ENOENT): https://developer.1password.com/docs/cli/get-started",
     )
     expect(await message({ stdout: "welcome to op" })).toBe("op did not answer with the item as JSON")
+    // As op 2.43 says it when the app's integration is off: its first line is what is wrong.
+    expect(await message({ code: 1, stderr: "No accounts configured for use with 1Password CLI.\n\n - Turn on the 1Password desktop app integration to sign in with the accounts you've added to the app: https://www.1password.dev/cli/app-integration/ for details.\n" })).toStartWith(
+      "No accounts configured for use with 1Password CLI. In the 1Password app, turn on Settings > Developer",
+    )
   })
 })
 
