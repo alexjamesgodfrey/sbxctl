@@ -13,7 +13,7 @@ import type { PluginCommand } from "./core/plugin.ts"
 import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
-import { MACHINE_ONLY, withoutProfile, withSetting } from "./core/toml.ts"
+import { earlierNames, MACHINE_ONLY, todaysName, withoutProfile, withSetting } from "./core/toml.ts"
 import { releaseHeld } from "./core/shared.ts"
 import { Store } from "./core/state.ts"
 
@@ -228,7 +228,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           JSON.stringify(
             {
               profile: p.name, source: p.source, ...(p.base === p.name ? {} : { builtOn: p.base }), shared: p.shared, dir: p.dir,
-              provider: p.provider.description, plugins: p.plugins.map((x) => `${x.id} (${x.kind})`), settings: p.settings,
+              provider: p.provider.description, ...(p.provider.credentials ? { credentials: p.provider.credentials } : {}), plugins: p.plugins.map((x) => `${x.id} (${x.kind})`), settings: p.settings,
               ...(p.ignored?.length ? { ignoredOfYours: p.ignored } : {}),
             },
             null,
@@ -268,11 +268,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         return 0
       }
       if ((action === "set" || action === "unset") && name) {
-        const key = rest[2]
+        const given = rest[2]
         const value = rest[3]
-        if (!key || !/^([a-z_]+\.)?[a-z_]+$/.test(key) || (action === "set" && value === undefined)) {
+        if (!given || !/^([a-z_]+\.)?[a-z_]+$/.test(given) || (action === "set" && value === undefined)) {
           throw fail(`usage: ${prog} profile set NAME SECTION.KEY VALUE | ${prog} profile unset NAME SECTION.KEY`)
         }
+        // A setting given by a name it had before is written under today's.
+        const key = todaysName(given)
+        if (key !== given) say(`${given} is ${key} now`)
         if (!root.names.includes(name)) throw fail(`no profile called ${name} (see \`${prog} profile ls\`)`)
         const settings = root.describe?.(name)
         if (!settings) throw fail(`${name} is defined in code: change it there`)
@@ -295,7 +298,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (user && !user.path.endsWith(".toml")) throw fail(`your configuration is code (${user.path}): change it there`)
         const path = user?.path ?? join(CONFIG_DIR, "config.toml")
         const before = existsSync(path) ? readFileSync(path, "utf8") : ""
-        const after = withSetting(before, name, key, literal)
+        // The names it had before go from the file, so that the one written is the one that counts.
+        const after = withSetting(earlierNames(key).reduce((text, old) => withSetting(text, name, old, undefined), before), name, key, literal)
         if (after === before) {
           say(`${key} of ${name} was already ${action === "set" ? value : "unset"}`)
           return 0

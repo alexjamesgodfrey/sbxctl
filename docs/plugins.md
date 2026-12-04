@@ -4,7 +4,7 @@ Everything sbxctl does for a sandbox beyond its lifecycle comes from plugins: th
 credentials, the agents, T3 and Rex are all built on the interface described here, and so is anything you
 add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This guide explains it.
 
-- [Two kinds of extension](#two-kinds-of-extension)
+- [Three kinds of extension](#three-kinds-of-extension)
 - [A plugin is an object](#a-plugin-is-an-object)
 - [What hooks receive](#what-hooks-receive)
 - [The hooks](#the-hooks) and [when they run](#when-they-run)
@@ -18,16 +18,17 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 - [Using a plugin](#using-a-plugin)
 - [Testing a plugin](#testing-a-plugin)
 - [Writing a provider](#writing-a-provider)
+- [Writing a secret provider](#writing-a-secret-provider)
 
-## Two kinds of extension
+## Three kinds of extension
 
-| | Sandbox provider | Sandbox plugin |
-| --- | --- | --- |
-| How many per profile | one | any number |
-| What it owns | compute: images, instances, running commands in them, snapshots, secrets | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
-| Built in | Modal, exe.dev, local Docker | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, docker, lazyvim, t3, rex, sleep |
-| Written with | Effect (a service) | plain objects; no Effect needed |
-| Declares | the [capabilities](#capabilities-and-requires) it has | the capabilities it `requires` |
+| | Sandbox provider | Secret provider | Sandbox plugin |
+| --- | --- | --- | --- |
+| How many per profile | one | one, or none | any number |
+| What it owns | compute: images, instances, running commands in them, snapshots, secrets | where the sandbox provider's own credentials are kept: a store a team already signs in to | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
+| Built in | Modal, exe.dev, local Docker | AWS Secrets Manager, 1Password | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, docker, lazyvim, t3, rex, sleep |
+| Written with | Effect (a service) | a plain object with one function | plain objects; no Effect needed |
+| Declares | the [capabilities](#capabilities-and-requires) it has | nothing | the capabilities it `requires`, and what it `needs` from the network |
 
 Most extensions are sandbox plugins, and most of this guide is about them. Plugins never import each
 other: what one offers another goes through the [registry](#the-registry).
@@ -939,3 +940,51 @@ Things to know:
 To test one, run the lifecycle by hand on a scratch config (`SBX_CONFIG_DIR`, `SBX_STATE_DIR`):
 `sbx doctor`, `sbx up`, `sbx run`, `sbx sleep`, `sbx up` again, `sbx rm`, and a wake immediately after a
 sleep, which is where `NameInUse` matters.
+
+## Writing a secret provider
+
+A sandbox provider needs credentials of its own (Modal's token, exe.dev's key), and a team keeps those
+somewhere everyone already signs in to. A secret provider is that place, as sbxctl sees it: given a
+secret's name, it answers with the secret's fields. The contract is
+[src/core/secrets.ts](../src/core/secrets.ts), and the two built-in ones are about forty lines each:
+[src/secrets/aws.ts](../src/secrets/aws.ts) and [src/secrets/onepassword.ts](../src/secrets/onepassword.ts).
+
+```ts
+import type { SecretProvider } from "sbxctl"
+
+/** HashiCorp Vault's KV store, read with its CLI. */
+export const vault = (options: { mount: string }): SecretProvider => ({
+  kind: "secrets",
+  name: "vault",
+  description: `Vault (${options.mount})`,
+  read: async (secret) => {
+    const out = Bun.spawnSync(["vault", "kv", "get", "-format=json", `-mount=${options.mount}`, secret])
+    if (out.exitCode !== 0) throw new Error(`${out.stderr.toString().trim().split("\n").pop()}. Sign in first: vault login`)
+    return JSON.parse(out.stdout.toString()).data.data
+  },
+})
+```
+
+A sandbox provider is handed one secret of it, in a profile written as code:
+
+```ts
+provider: modal({ secret: { from: vault({ mount: "team" }), name: "sbx/modal" } })
+```
+
+Things to know:
+
+- **A secret is a name and a few fields of text.** Which fields is the sandbox provider's to say: Modal
+  wants `token_id` and `token_secret`, exe.dev wants `ssh_key`. Answer with every field the secret has;
+  what is missing is reported for you, with the secret and the provider named.
+- **`read` may ask the person** to sign in or to approve, and may take a while. It runs when a command
+  first needs the sandbox provider, and at most once per command for a secret.
+- **Throw an `Error` whose message says what is wrong and what to do.** It is shown after what the secret
+  was wanted for: `could not read the Modal token from secret sbx/modal in Vault (team): … Sign in first: vault login`.
+- **`description` exists without connecting**, so `sbx profile show` can say where a profile's
+  credentials come from without reading anything.
+- **Nothing is kept on disk** by sbxctl. If the store is slow or asks every time, keeping what was read is
+  the secret provider's own decision to make and to explain.
+- **In `config.toml`** a profile chooses between the built-in ones with `[secrets] provider`. One of your
+  own is for `sbxctl.config.ts`.
+- To have a sandbox provider of your own take a secret, give it an option of the type `SecretRef` and
+  read it with `secretFields(ref, "the Acme token", ["token"])`, inside its layer, when first needed.

@@ -226,7 +226,7 @@ describe("config.toml", () => {
   test("an unknown profile, and a profile without a Modal profile, say what is wrong", () => {
     const r = root(CFG + '\n[profiles.empty.git]\nemail = "x"\n')
     expect(refusal(() => r.profile("nope"))).toBe('unknown profile "nope" (configured: work, personal, empty; see `sbx profile ls`)')
-    expect(refusal(() => r.profile("empty"))).toBe('profile empty: needs Modal credentials: [profiles.empty.modal] profile = "<a profile in ~/.modal.toml>", or aws_secret = "<a secret in AWS Secrets Manager>"')
+    expect(refusal(() => r.profile("empty"))).toBe('profile empty: needs Modal credentials: [profiles.empty.modal] profile = "<a profile in ~/.modal.toml>", or secret = "<a secret of its secret provider, [secrets]>"')
     // The others are not affected by the broken one.
     expect(r.profile("work").name).toBe("work")
   })
@@ -285,12 +285,45 @@ describe("config.toml", () => {
     expect(await whyNot(root(BASE + '[profiles.a.models]\nanthropic_base_url = "https://m.example.ts.net"\ntailnet_forwards = ["m.example.ts.net:443"]\n').profile("a"), ["tailscale", "models"])).toBe("accepted")
   })
 
-  test("Modal credentials from a profile in ~/.modal.toml, or from a secret in AWS", () => {
+  test("Modal credentials from a profile in ~/.modal.toml, or from a secret of the profile's secret provider", () => {
     const net = "[profiles.solo.ssh]\nenabled = true\n"
     expect(refusal(() => root(net + '[profiles.solo.modal]\nenvironment = "dev"\n').profile("solo"))).toContain("needs Modal credentials")
-    const fromAws = root(net + '[profiles.solo.modal]\naws_secret = "team/dev/modal"\nworkspace = "acme"\n').profile("solo")
-    expect(fromAws.provider.description).toBe("Modal acme/dev")
-    expect(root(net + '[profiles.solo.modal]\naws_secret = "team/dev/modal"\n').profile("solo").provider.description).toBe("Modal team/dev/modal/dev")
+    expect(root(net + '[profiles.solo.modal]\nprofile = "m"\n').profile("solo").provider.credentials).toBe("profile m in ~/.modal.toml")
+    // AWS Secrets Manager unless the profile says otherwise.
+    const fromAws = root(net + '[profiles.solo.modal]\nsecret = "team/dev/modal"\nworkspace = "acme"\n').profile("solo")
+    expect(fromAws.provider).toMatchObject({ description: "Modal acme/dev", credentials: "secret team/dev/modal in AWS Secrets Manager (us-west-2)" })
+    expect(root(net + '[profiles.solo.modal]\nsecret = "team/dev/modal"\n[profiles.solo.secrets]\nregion = "eu-west-1"\n').profile("solo").provider).toMatchObject({
+      description: "Modal team/dev/modal/dev",
+      credentials: "secret team/dev/modal in AWS Secrets Manager (eu-west-1)",
+    })
+    const from1Password = root(net + '[profiles.solo.modal]\nsecret = "sbx-modal"\n[profiles.solo.secrets]\nprovider = "1password"\nvault = "Engineering"\n').profile("solo")
+    expect(from1Password.provider.credentials).toBe("secret sbx-modal in 1Password (vault Engineering)")
+    // One secret provider for a team, set once for every profile.
+    expect(root('[defaults.secrets]\nprovider = "1password"\n' + net + '[profiles.solo.modal]\nsecret = "sbx-modal"\n').profile("solo").provider.credentials).toBe("secret sbx-modal in 1Password (any vault)")
+    expect(refusal(() => root(net + '[profiles.solo.modal]\nsecret = "x"\n[profiles.solo.secrets]\nprovider = "vault"\n').profile("solo"))).toBe('profile solo: [secrets] provider is "aws" or "1password", not "vault"')
+  })
+
+  test("an exe.dev key from a file, or from a secret of the profile's secret provider", () => {
+    const net = '[profiles.solo]\nprovider = "exe"\n[profiles.solo.ssh]\nenabled = true\n'
+    expect(root(net + '[profiles.solo.exe]\nssh_key = "~/.ssh/exe"\n').profile("solo").provider.credentials).toBe("key ~/.ssh/exe")
+    expect(root(net + '[profiles.solo.exe]\nsecret = "sbx-exe"\n[profiles.solo.secrets]\nprovider = "1password"\nvault = "Engineering"\n').profile("solo").provider).toMatchObject({
+      description: "exe.dev (sbx)",
+      credentials: "secret sbx-exe in 1Password (vault Engineering)",
+    })
+    expect(refusal(() => root(net).profile("solo"))).toContain('needs exe.dev credentials: [profiles.solo.exe] ssh_key = "<a private key registered with your exe.dev account>", or secret =')
+  })
+
+  test("the names a provider's AWS secret had before secret providers still work", () => {
+    const net = "[profiles.solo.ssh]\nenabled = true\n"
+    const before = root(net + '[profiles.solo.modal]\naws_secret = "team/dev/modal"\naws_region = "eu-west-1"\naws_profile = "team"\nworkspace = "acme"\n')
+    expect(before.profile("solo").provider).toMatchObject({ description: "Modal acme/dev", credentials: "secret team/dev/modal in AWS Secrets Manager (eu-west-1)" })
+    const settings = before.describe!("solo")
+    const section = (name: string) => Object.fromEntries((settings.sections.find((s) => s.name === name)?.entries ?? []).map((e) => [e.key, `${JSON.stringify(e.value)} (${e.from})`]))
+    expect(section("secrets")).toEqual({ provider: '"aws" (default)', region: '"eu-west-1" (yours)', profile: '"team" (yours)', vault: '"" (default)', account: '"" (default)' })
+    expect(section("modal")).toMatchObject({ secret: '"team/dev/modal" (yours)' })
+    expect(Object.keys(section("modal"))).not.toContain("aws_secret")
+    const exeBefore = root('[profiles.solo]\nprovider = "exe"\n' + net + '[profiles.solo.exe]\naws_secret = "team/exe"\naws_region = "eu-west-1"\n').profile("solo")
+    expect(exeBefore.provider.credentials).toBe("secret team/exe in AWS Secrets Manager (eu-west-1)")
   })
 
   test("a model proxy at a public address gets its key at the egress", () => {
@@ -458,6 +491,17 @@ describe("config.toml", () => {
     expect(Object.keys(section("models"))).toEqual(["anthropic_base_url", "openai_base_url", "tailnet_forwards", "key_secret"])
     // A file is read, never rewritten: the text of a layer is as it was.
     expect(DEFAULTS.agents).toBeUndefined()
+  })
+
+  test("a setting's name today is found from one it had before, and back", async () => {
+    const { earlierNames, todaysName } = await import("../src/core/toml.ts")
+    expect(todaysName("agents.claude")).toBe("claude.enabled")
+    expect(todaysName("modal.aws_profile")).toBe("secrets.profile")
+    expect(todaysName("exe.aws_secret")).toBe("exe.secret")
+    expect(todaysName("rex.app")).toBe("rex.app")
+    expect(earlierNames("secrets.profile")).toEqual(["modal.aws_profile", "exe.aws_profile"])
+    expect(earlierNames("codex.model")).toEqual(["welcome.codex_model"])
+    expect(earlierNames("rex.app")).toEqual([])
   })
 
   test("sections switch the built-in plugins on and off", () => {

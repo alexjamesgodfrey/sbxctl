@@ -35,7 +35,8 @@ one, and everything that touches credentials or the network comes from it:
 
 | Per profile | Where it lives |
 | --- | --- |
-| Sandbox provider: a Modal workspace + environment, or an exe.dev account | `[profiles.P.modal] profile/environment` (a `~/.modal.toml` profile), or `aws_secret` (a token kept in AWS Secrets Manager). Or `[profiles.P.exe] ssh_key` (see [Providers](#providers)) |
+| Sandbox provider: a Modal workspace + environment, or an exe.dev account | `[profiles.P.modal] profile/environment` (a `~/.modal.toml` profile), or `secret` (a token kept with the profile's [secret provider](#secret-providers)). Or `[profiles.P.exe] ssh_key` (see [Providers](#providers)) |
+| Secret provider: where the sandbox provider's own credentials are kept, for a team | `[profiles.P.secrets] provider` (`"aws"` or `"1password"`); none needed when they are on your machine |
 | Plugins | the profile's sections in `config.toml`, or its `plugins` list in `sbxctl.config.ts` |
 | AWS role | `sbx aws-setup -p P --aws-profile X`: Modal OIDC provider + role `sbx-P` in that account |
 | GitHub token, OpenAI key, edge CA key | Modal Secrets in that profile's Modal environment (`sbx secret github -p P`, `sbx init -p P`) |
@@ -256,8 +257,12 @@ which is usually one cloud sign-in, so someone who clones the repo runs one comm
 shared = true             # the team's sandboxes, not one machine's
 
 [profiles.app.modal]
-aws_secret = "team/dev/modal"   # the Modal token, read with each person's AWS sign-in
+secret = "team/dev/modal"   # the Modal token, read from the profile's secret provider
 environment = "dev"
+
+[profiles.app.secrets]      # the secret provider: AWS Secrets Manager, with each person's AWS sign-in
+provider = "aws"            # or "1password"; see "Secret providers" below
+region = "us-west-2"
 
 [profiles.app.ssh]
 enabled = true            # plain ssh; nothing to install, nothing public
@@ -309,7 +314,7 @@ everyone's, and whoever wakes one makes it from their configuration. Those setti
 
 | Setting | What it does |
 | --- | --- |
-| `modal.aws_profile` | the AWS sign-in that reads the provider's token |
+| `secrets.profile`, `secrets.account` | your sign-in at the secret provider: the AWS profile, or the 1Password account, that reads the sandbox provider's token |
 | `models.anthropic_base_url`, `openai_base_url`, `key_secret` | your model proxy |
 | `rex.app` (`false`: leave Rex.app alone; sandboxes still run their Rex server), `rex.cli`, `rex.icon`, `rex.app_relaunch` | Rex.app here |
 | `t3.app` (`false`: leave T3 Code alone, no pairing; sandboxes still run their T3 server), `t3.auto_pair`, `t3.auto_confirm` | T3 Code here |
@@ -989,11 +994,54 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 
 Writing another provider: [docs/plugins.md](docs/plugins.md#writing-a-provider).
 
+### Secret providers
+
+A sandbox provider needs credentials of its own before sbx can do anything: Modal's token, exe.dev's key.
+On one person's machine they can simply be there (`[modal] profile`, a profile in `~/.modal.toml`;
+`[exe] ssh_key`, a key file). A team keeps them in a store everyone already signs in to, so that a repo's
+config works for anyone who can sign in there and has nothing else set up. That store is the profile's
+**secret provider**, and `[modal] secret` or `[exe] secret` names a secret in it:
+
+```toml
+[profiles.app.secrets]
+provider = "1password"      # or "aws", the default
+vault = "Engineering"
+
+[profiles.app.modal]
+secret = "sbx-modal"        # an item with the fields token_id and token_secret
+```
+
+| `[secrets] provider` | A secret is | Read with | Settings |
+| --- | --- | --- | --- |
+| `"aws"` | a secret in AWS Secrets Manager whose value is a JSON object, `{"token_id": "…", "token_secret": "…"}` | the `aws` CLI and your AWS sign-in (`aws login`, SSO, `AWS_PROFILE`) | `region` (`us-west-2`); `profile`, yours: the AWS profile to read with |
+| `"1password"` | an item, by its title or id; its fields are the item's fields by their labels | 1Password's `op` CLI: the desktop app asks you to approve (turn on Settings > Developer > "Integrate with 1Password CLI"), or `OP_SERVICE_ACCOUNT_TOKEN` on a machine without the app | `vault` (any you can read); `account`, yours: the account to read with when you have several |
+
+What each sandbox provider wants in its secret: Modal `token_id` and `token_secret`; exe.dev `ssh_key`, the
+private key. A secret is read when a command first needs the provider, once per command (exe.dev's key is
+kept in a file of sbx's for a day, since ssh needs one). `sbx profile show P` says where a profile's
+credentials come from, and `sbx doctor -p P` whether they work.
+
+These are not the secrets sbx keeps *for sandboxes* (`sbx secret github`, `sbx secret openai`): those live
+with the sandbox provider and are added to requests outside a sandbox ([How credentials stay out](#how-credentials-stay-out)).
+
+Before secret providers the same was written as `aws_secret`, `aws_region` and `aws_profile` in `[modal]`
+or `[exe]`. Those names still work, and mean `secret` there and `region` and `profile` in `[secrets]`.
+
+In `sbxctl.config.ts` a secret is given with the provider it comes from, and a secret provider of your own
+is an object with one function (see [docs/plugins.md](docs/plugins.md#writing-a-secret-provider)):
+
+```ts
+import { defineConfig, modal, onePassword } from "sbxctl"
+
+const secrets = onePassword({ vault: "Engineering" })
+export default defineConfig({ profiles: { app: { provider: modal({ secret: { from: secrets, name: "sbx-modal" } }) } } })
+```
+
 ### exe.dev
 
 ```toml
 [profiles.work.exe]
-ssh_key = "~/.ssh/exe_dev_sbx"   # a key of your exe.dev account; or aws_secret = "<a secret holding {"ssh_key"}>"
+ssh_key = "~/.ssh/exe_dev_sbx"   # a key of your exe.dev account; or secret = "<a secret with the field ssh_key>"
 # app = "sbx"                    # what this profile's VMs are grouped under (their tag)
 # placement = "standalone"       # a sandbox's VM is billed while it is awake; or "pool"
 # pool = ""                      # the pool for placement "pool" and for sbx's own small VMs
@@ -1003,8 +1051,9 @@ ssh_key = "~/.ssh/exe_dev_sbx"   # a key of your exe.dev account; or aws_secret 
 
 The key: `ssh-keygen -t ed25519 -N "" -f ~/.ssh/exe_dev_sbx`, then add `~/.ssh/exe_dev_sbx.pub` to the
 account (exe.dev, Security; or `ssh exe.dev ssh-key add`). It is the profile's whole credential: removing
-it from the account cuts sbx off. For a team, keep the private key in AWS Secrets Manager as
-`{"ssh_key": "..."}` and name it with `aws_secret`, as with Modal's token. A team needs standalone VMs
+it from the account cuts sbx off. For a team, keep the private key with the profile's
+[secret provider](#secret-providers), in the field `ssh_key`, and name that secret with `secret`, as with
+Modal's token. A team needs standalone VMs
 allowed (`ssh exe.dev team settings standalone all-users`), or `placement = "pool"`.
 
 An exe.dev VM lasts, with its disk, so a sandbox's VM is its own snapshot. What you see:

@@ -14,25 +14,34 @@ import { parse } from "smol-toml"
 import { aws, browse, claude, codex, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
+import { awsSecrets } from "../secrets/aws.ts"
+import { onePassword } from "../secrets/onepassword.ts"
 import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
 import type { RepoSource } from "./repo.ts"
+import type { SecretProvider } from "./secrets.ts"
 
 type Section = Record<string, any>
 
 export const DEFAULTS: Record<string, Section> = {
-  // Credentials: profile, a profile in ~/.modal.toml; or aws_secret, a secret in AWS Secrets
-  // Manager holding {"token_id", "token_secret"}, read with your AWS sign-in (aws_profile and
-  // aws_region say where). workspace only names the Modal workspace for people.
-  modal: { profile: "", aws_secret: "", aws_region: "us-west-2", aws_profile: "", workspace: "", environment: "dev", app: "sbx" },
+  // The profile's secret provider: where the sandbox provider's own credentials are kept, when
+  // they aren't on each person's machine. provider: "aws" (Secrets Manager, read with the aws CLI
+  // and your AWS sign-in; region, and profile for a sign-in that isn't your default one) or
+  // "1password" (an item, read with the op CLI; vault, and account when you have several).
+  // [modal] secret and [exe] secret name a secret in it.
+  secrets: { provider: "aws", region: "us-west-2", profile: "", vault: "", account: "" },
+  // Credentials: profile, a profile in ~/.modal.toml; or secret, a secret of the profile's secret
+  // provider ([secrets]) with the fields token_id and token_secret. workspace only names the
+  // Modal workspace for people.
+  modal: { profile: "", secret: "", workspace: "", environment: "dev", app: "sbx" },
   // exe.dev as the sandbox provider. A profile with both [modal] and [exe] says which with
   // `provider = "modal"` or `provider = "exe"` next to its sections. Credentials: ssh_key, a
-  // private key file whose public half is registered with the exe.dev account; or aws_secret, a
-  // secret in AWS Secrets Manager holding {"ssh_key"}. placement: "standalone" (a sandbox's VM is
+  // private key file whose public half is registered with the exe.dev account; or secret, a
+  // secret of the profile's secret provider ([secrets]) with the field ssh_key. placement: "standalone" (a sandbox's VM is
   // billed while it is awake) or "pool" (in `pool`, or the account's own). llm: exe.dev's model
   // gateway, which an account has on every VM: false takes it off them all, true gives it to
   // each sandbox, "" leaves the account as it is.
-  exe: { ssh_key: "", aws_secret: "", aws_region: "us-west-2", aws_profile: "", app: "sbx", placement: "standalone", pool: "", disk: "", llm: "" },
+  exe: { ssh_key: "", secret: "", app: "sbx", placement: "standalone", pool: "", disk: "", llm: "" },
   sandbox: {
     // "auto": match the T3 desktop app on the broker host. Or pin an exact npm version of `t3`.
     t3_version: "auto",
@@ -129,7 +138,21 @@ const MOVED: ReadonlyArray<readonly [string, string, string, string]> = [
   ["models", "openai_secret", "codex", "secret"],
   ["agents", "claude", "claude", "enabled"],
   ["welcome", "claude_model", "claude", "model"],
+  // From when AWS Secrets Manager was the only place a provider's credentials could be kept.
+  ["modal", "aws_secret", "modal", "secret"],
+  ["modal", "aws_region", "secrets", "region"],
+  ["modal", "aws_profile", "secrets", "profile"],
+  ["exe", "aws_secret", "exe", "secret"],
+  ["exe", "aws_region", "secrets", "region"],
+  ["exe", "aws_profile", "secrets", "profile"],
 ]
+
+/** A setting's name today, as "section.key", and the names it had before (see MOVED). */
+export const todaysName = (key: string): string => {
+  const found = MOVED.find(([from, old]) => `${from}.${old}` === key)
+  return found ? `${found[2]}.${found[3]}` : key
+}
+export const earlierNames = (key: string): string[] => MOVED.filter(([, , to, name]) => `${to}.${name}` === key).map(([from, old]) => `${from}.${old}`)
 
 /** One layer of settings (a profile's sections, or [defaults]) under today's names. */
 export const renamed = (layer: Section): Section => {
@@ -160,8 +183,7 @@ const read = (path: string): Section => {
  * are the only ones your own config can change; the rest is the repo's.
  */
 export const MACHINE_ONLY: ReadonlyArray<string> = [
-  "modal.aws_profile",
-  "exe.aws_profile",
+  "secrets.profile", "secrets.account",
   "models.anthropic_base_url", "models.openai_base_url", "models.key_secret",
   "rex.app", "rex.cli", "rex.icon", "rex.app_relaunch",
   "t3.app", "t3.auto_pair", "t3.auto_confirm",
@@ -246,14 +268,21 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   }
   const m = c.modal!
   const x = c.exe!
-  const hasModal = Boolean(m.profile || m.aws_secret)
-  const hasExe = Boolean(x.ssh_key || x.aws_secret)
+  const hasModal = Boolean(m.profile || m.secret)
+  const hasExe = Boolean(x.ssh_key || x.secret)
   // With credentials for one of them, that is the provider; with both, the profile says which.
   const which: unknown = c.provider ?? (hasExe && !hasModal ? "exe" : "modal")
   if (which !== "modal" && which !== "exe") refuse(`provider is "modal" or "exe", not ${JSON.stringify(which)}`)
   if (c.provider === undefined && hasModal && hasExe) refuse(`has credentials for both Modal and exe.dev: say which runs its sandboxes, [profiles.${name}] provider = "modal" or provider = "exe"`)
-  if (which === "modal" && !hasModal) refuse(`needs Modal credentials: [profiles.${name}.modal] profile = "<a profile in ~/.modal.toml>", or aws_secret = "<a secret in AWS Secrets Manager>"`)
-  if (which === "exe" && !hasExe) refuse(`needs exe.dev credentials: [profiles.${name}.exe] ssh_key = "<a private key registered with your exe.dev account>", or aws_secret = "<a secret in AWS Secrets Manager>"`)
+  if (which === "modal" && !hasModal) refuse(`needs Modal credentials: [profiles.${name}.modal] profile = "<a profile in ~/.modal.toml>", or secret = "<a secret of its secret provider, [secrets]>"`)
+  if (which === "exe" && !hasExe) refuse(`needs exe.dev credentials: [profiles.${name}.exe] ssh_key = "<a private key registered with your exe.dev account>", or secret = "<a secret of its secret provider, [secrets]>"`)
+  const from = c.secrets!
+  if (from.provider !== "aws" && from.provider !== "1password") refuse(`[secrets] provider is "aws" or "1password", not ${JSON.stringify(from.provider)}`)
+  /** The profile's secret provider. Made only for a profile whose provider's credentials are a secret. */
+  const secretProvider = (): SecretProvider =>
+    from.provider === "1password"
+      ? onePassword({ ...(from.vault ? { vault: from.vault } : {}), ...(from.account ? { account: from.account } : {}) })
+      : awsSecrets({ region: from.region, ...(from.profile ? { profile: from.profile } : {}) })
   if (x.llm !== "" && typeof x.llm !== "boolean") refuse(`[exe] llm is true, false or "" (leave the account as it is), not ${JSON.stringify(x.llm)}`)
   const tailnet = c.tailscale!.enabled === true
   const sshOn = c.ssh!.enabled === true
@@ -285,7 +314,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       which === "exe"
         ? checked("[exe]", () =>
             exe({
-              ...(x.ssh_key ? { sshKey: x.ssh_key } : { awsSecret: { id: x.aws_secret, region: x.aws_region, ...(x.aws_profile ? { profile: x.aws_profile } : {}) } }),
+              ...(x.ssh_key ? { sshKey: x.ssh_key } : { secret: { from: secretProvider(), name: x.secret } }),
               app: x.app,
               placement: x.placement,
               ...(x.pool ? { pool: x.pool } : {}),
@@ -294,7 +323,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
             }),
           )
         : modal({
-            ...(m.profile ? { profile: m.profile } : { awsSecret: { id: m.aws_secret, region: m.aws_region, ...(m.aws_profile ? { profile: m.aws_profile } : {}) } }),
+            ...(m.profile ? { profile: m.profile } : { secret: { from: secretProvider(), name: m.secret } }),
             ...(m.workspace ? { workspace: m.workspace } : {}),
             environment: m.environment,
             app: m.app,

@@ -324,6 +324,26 @@ describe("a repo's profile on top of yours", () => {
     expect(own.ignored).toBeUndefined()
   })
 
+  test("a team profile that stands by itself: your sign-in at its secret provider is yours, under either name", async () => {
+    const team = '[profiles.team]\nshared = true\n[profiles.team.modal]\naws_secret = "team/dev/modal"\naws_region = "eu-west-1"\nworkspace = "acme"\n[profiles.team.ssh]\nenabled = true\n'
+    // As it was written before secret providers, on both sides.
+    userToml(USER_TOML + '[profiles.team.modal]\naws_profile = "me-at-work"\nworkspace = "mine"\n')
+    const root = await loadRoot(trusted({ "config.toml": team }))
+    expect(root.profile("team").provider).toMatchObject({ description: "Modal acme/dev", credentials: "secret team/dev/modal in AWS Secrets Manager (eu-west-1)" })
+    // The sign-in is kept; the rest of yours shapes everyone's sandboxes and is not.
+    expect(root.profile("team").ignored).toEqual(["modal.workspace"])
+    const settings = root.describe!("team")
+    const entry = (section: string, key: string) => settings.sections.find((s) => s.name === section)?.entries.find((e) => e.key === key)
+    expect(entry("secrets", "profile")).toMatchObject({ value: "me-at-work", from: "yours", changeable: true })
+    expect(entry("secrets", "region")).toMatchObject({ value: "eu-west-1", from: "repo", changeable: false })
+    expect(entry("modal", "secret")).toMatchObject({ value: "team/dev/modal", from: "repo", changeable: false })
+    // And under today's names, with 1Password as the team's secret provider.
+    userToml(USER_TOML + '[profiles.team.secrets]\naccount = "me.1password.com"\nvault = "Mine"\n')
+    const op = await loadRoot(trusted({ "config.toml": team.replace('aws_secret = "team/dev/modal"\naws_region = "eu-west-1"', 'secret = "sbx-modal"') + '[profiles.team.secrets]\nprovider = "1password"\nvault = "Engineering"\n' }))
+    expect(op.profile("team").provider.credentials).toBe("secret sbx-modal in 1Password (vault Engineering)")
+    expect(op.profile("team").ignored).toEqual(["secrets.vault"])
+  })
+
   test("`describe` says where each setting comes from, and which ones are yours to change", async () => {
     userToml(USER_TOML + "[profiles.app.sandbox]\nmemory = 16384\n[profiles.app.rex]\napp = false\n")
     const settings = (await loadRoot(trusted({ "config.toml": REPO_TOML }))).describe!("app")
