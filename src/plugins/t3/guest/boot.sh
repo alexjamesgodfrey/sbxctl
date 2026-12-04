@@ -42,24 +42,28 @@ T3_HOST=127.0.0.1; T3_EXTRA=()
 [ "${SBX_NETWORK:-}" = tailscale ] && T3_EXTRA+=(--tailscale-serve)
 rm -f /run/sbx/t3-healthy /run/sbx/t3-failed
 mkdir -p /work
+log_off=$(( $( [ -f /var/log/t3.log ] && wc -c < /var/log/t3.log || echo 0 ) + 1 ))
 state starting-t3
-(cd /work 2>/dev/null || cd /root
- while [ ! -e /run/sbx/stopping ]; do
-   "$T3_BIN" serve --host "$T3_HOST" --port 3773 --base-dir /root/.t3 --no-browser \
-     "${T3_EXTRA[@]}" >>/var/log/t3.log 2>&1
-   [ -e /run/sbx/stopping ] && break
-   # Died before it ever came up: that is a failed boot, not something to retry forever.
-   [ -e /run/sbx/t3-healthy ] || { touch /run/sbx/t3-failed; break; }
-   echo "[sbx] t3 exited; restarting"
-   sleep 2
- done) &
+setsid bash -c 'cd /work 2>/dev/null || cd /root; host="$1"; shift; while [ ! -e /run/sbx/stopping ]; do "$1" serve --host "$host" --port 3773 --base-dir /root/.t3 --no-browser "${@:2}" >>/var/log/t3.log 2>&1; [ -e /run/sbx/stopping ] && break; [ -e /run/sbx/t3-healthy ] || { touch /run/sbx/t3-failed; break; }; echo "[sbx] t3 exited; restarting"; sleep 2; done' _ "$T3_HOST" "$T3_BIN" "${T3_EXTRA[@]}" 3>&- </dev/null >/dev/null 2>&1 &
+for _ in $(seq 1 1500); do (exec 4<>/dev/tcp/127.0.0.1/3773) 2>/dev/null && break; [ -e /run/sbx/t3-failed ] && break; sleep 0.02; done
 T3_CODE=""
-for _ in $(seq 1 3000); do
+for _ in $(seq 1 300); do
+  [ -e /run/sbx/t3-failed ] && fail "t3 exited (see /var/log/t3.log)"
   T3_CODE=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3773/ || true)
   [ "$T3_CODE" = 200 ] && break
-  [ -e /run/sbx/t3-failed ] && fail "t3 exited (see /var/log/t3.log)"
-  sleep 0.05
+  sleep 0.02
 done
 [ "$T3_CODE" = 200 ] || fail "t3 not healthy"
 touch /run/sbx/t3-healthy
-echo "t3:ready" >> /run/sbx/events
+pair_url=""
+for _ in $(seq 1 50); do
+  pair_url=$(tail -c +"$log_off" /var/log/t3.log 2>/dev/null | sed -n 's/^Pairing URL:[[:space:]]*//p' | tail -n1)
+  [ -n "$pair_url" ] && break
+  sleep 0.01
+done
+if [ -n "$pair_url" ]; then
+  install -m 600 /dev/null /run/sbx/t3-pair-url
+  printf '%s\n' "$pair_url" > /run/sbx/t3-pair-url
+  type secret_event >/dev/null 2>&1 && secret_event "$pair_url"
+fi
+event "t3:ready"

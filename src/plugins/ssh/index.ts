@@ -26,7 +26,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { createServer } from "node:net"
 import { homedir, hostname } from "node:os"
 import { join } from "node:path"
-import { sleep, sq } from "../../core/host.ts"
+import { gitGlobal, sleep, sq } from "../../core/host.ts"
 import { lendSocket, publishedPorts, type CommandContext, type Instance, type PluginCommand, type SandboxContext, type SandboxPlugin } from "../../core/plugin.ts"
 import { findRepo } from "../../core/repo.ts"
 import { selfCommand } from "../../core/self.ts"
@@ -196,8 +196,6 @@ const setHost = (sandbox: string, entry: HostEntry | null) => {
   writeConfig(hosts)
 }
 
-const gitGlobal = (key: string) => spawnSync("git", ["config", "--global", `user.${key}`], { encoding: "utf8" }).stdout?.trim() ?? ""
-
 /** The forwards a sandbox gets on this machine, as ssh -L arguments. */
 const forwardArgs = (ctx: SandboxContext, allocation: Allocation) => [
   ...ctx.registry.clientPorts.flatMap((c) => (allocation.clients[c.name] ? ["-L", `127.0.0.1:${allocation.clients[c.name]}:127.0.0.1:${c.port}`] : [])),
@@ -213,7 +211,7 @@ const waitForHttp = async (url: string, seconds: number) => {
     } catch {
       // not yet
     }
-    await sleep(50)
+    await sleep(25)
   }
   return false
 }
@@ -604,7 +602,8 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         await createdPrep.get(name)
         return
       }
-      if (event === "ssh:ready" && bootedUsers.has(name) && !forwarderPid(name) && !earlyForward.has(name)) {
+      const ownerMatch = !ctx.sandbox.firstBoot && Boolean(ctx.sandbox.owner) && account(ctx.sandbox.owner) === user
+      if (event === "ssh:ready" && (bootedUsers.has(name) || ownerMatch) && !forwarderPid(name) && !earlyForward.has(name)) {
         const p = (async () => {
           const pendingToken = preTokens.get(name)
           preTokens.delete(name)

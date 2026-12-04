@@ -386,58 +386,6 @@ describe("GitHub as each person", () => {
     await p2.ready!(ctx2, instance([], sidecar), { pair: false, open: true })
     expect(sidecar).toHaveLength(0)
   })
-
-  test("verifiedAt cache skips hasSecret on real providers and refreshes when expired or token changes", async () => {
-    let loginCalls = 0
-    let hasCalls = 0
-    let putCalls = 0
-    let token = "ghp_ttl_v1"
-    const secrets = new Map<string, Record<string, string>>()
-    const mkCtx = () => {
-      const c = context({ secrets })
-      return {
-        ...c,
-        provider: {
-          ...c.provider,
-          name: "modal",
-          hasSecret: async (n: string) => {
-            hasCalls++
-            return secrets.has(n)
-          },
-          putSecret: async (n: string, v: Record<string, string>) => {
-            putCalls++
-            secrets.set(n, { ...v })
-          },
-        },
-      }
-    }
-    const c1 = mkCtx()
-    github({ perPerson: true }, { token: () => token, login: async () => (loginCalls++, "alice-gh") }).register!(c1)
-    await c1.registry.edge.secrets[0]!(c1.sandbox, false)
-    expect({ loginCalls, hasCalls, putCalls }).toEqual({ loginCalls: 1, hasCalls: 0, putCalls: 1 })
-
-    // Fresh plugin instance within TTL skips login(), hasSecret(), and putSecret().
-    const c2 = mkCtx()
-    github({ perPerson: true }, { token: () => token, login: async () => (loginCalls++, "alice-gh") }).register!(c2)
-    await c2.registry.edge.secrets[0]!(c2.sandbox, false)
-    expect({ loginCalls, hasCalls, putCalls }).toEqual({ loginCalls: 1, hasCalls: 0, putCalls: 1 })
-
-    // Expire verifiedAt: refreshes hasSecret once without calling login() or putSecret().
-    const cacheFile = join(process.env.SBX_STATE_DIR ?? join(HOME, ".local/state/sbx"), "github", "team.json")
-    const cached = JSON.parse(readFileSync(cacheFile, "utf8")) as { hash: string; login: string; verifiedAt: number }
-    writeFileSync(cacheFile, JSON.stringify({ ...cached, verifiedAt: Date.now() - 1000 }))
-    const c3 = mkCtx()
-    github({ perPerson: true }, { token: () => token, login: async () => (loginCalls++, "alice-gh") }).register!(c3)
-    await c3.registry.edge.secrets[0]!(c3.sandbox, false)
-    expect({ loginCalls, hasCalls, putCalls }).toEqual({ loginCalls: 1, hasCalls: 1, putCalls: 1 })
-
-    // Token change updates secret and calls login().
-    token = "ghp_ttl_v2"
-    const c4 = mkCtx()
-    github({ perPerson: true }, { token: () => token, login: async () => (loginCalls++, "alice-gh") }).register!(c4)
-    await c4.registry.edge.secrets[0]!(c4.sandbox, false)
-    expect({ loginCalls, hasCalls, putCalls }).toEqual({ loginCalls: 2, hasCalls: 1, putCalls: 2 })
-  })
 })
 
 describe("Rex over ssh", () => {

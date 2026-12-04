@@ -28,6 +28,8 @@ def main():
     # Autocommit: each statement is its own transaction, and INSERT OR IGNORE is what makes
     # "write only if absent" one step for everyone who asks at once.
     db = sqlite3.connect(os.path.join(DIRECTORY, "vault.db"), timeout=15, isolation_level=None)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA busy_timeout=15000")
     db.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, v TEXT NOT NULL)")
     os.chmod(os.path.join(DIRECTORY, "vault.db"), 0o600)

@@ -1,7 +1,19 @@
 /** Small tools for the broker host: paths, running local commands, shell quoting. */
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
+
+const gitGlobalMemo = new Map<string, string>()
+
+/** Memoized lookup of global git config (`user.name`, `user.email`), keyed by HOME + GIT_CONFIG_GLOBAL + key. */
+export const gitGlobal = (key: "name" | "email"): string => {
+  const cacheKey = `${process.env.HOME ?? ""}\0${process.env.GIT_CONFIG_GLOBAL ?? ""}\0${key}`
+  const hit = gitGlobalMemo.get(cacheKey)
+  if (hit !== undefined) return hit
+  const out = spawnSync("git", ["config", "--global", `user.${key}`], { encoding: "utf8" }).stdout?.trim() ?? ""
+  gitGlobalMemo.set(cacheKey, out)
+  return out
+}
 
 export const expandHome = (path: string) => (path === "~" ? homedir() : path.startsWith("~/") ? join(homedir(), path.slice(2)) : resolve(path))
 

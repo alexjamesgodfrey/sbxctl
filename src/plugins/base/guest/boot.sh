@@ -4,7 +4,9 @@
 git config --global user.name >/dev/null || git config --global user.name "${SBX_GIT_NAME:-sbx}"
 git config --global user.email >/dev/null || git config --global user.email "${SBX_GIT_EMAIL:-sbx@localhost}"
 mkdir -p /var/lib/sbx
+wait_edge() { while [ -f /run/sbx/aws-edge-wait ]; do sleep 0.05; done; }
 if [ -n "${SBX_REPO:-}" ] && [ ! -d "$SBX_WORKDIR/.git" ]; then
+  wait_edge
   state cloning
   if [ -n "${SBX_BRANCH:-}" ]; then
     git clone --depth=1 --single-branch --no-tags --branch "$SBX_BRANCH" -- "$SBX_REPO" "$SBX_WORKDIR" 2>&1 \
@@ -18,6 +20,7 @@ fi
 # A preview follows its branch: when asked (`sbx preview`), bring the checkout to the branch's
 # head. What was changed here by hand is put aside with git stash, not lost.
 if [ "${SBX_SYNC:-0}" = 1 ] && [ -n "${SBX_BRANCH:-}" ] && [ -d "$SBX_WORKDIR/.git" ]; then
+  wait_edge
   state syncing
   ( cd "$SBX_WORKDIR" && git fetch --quiet origin "$SBX_BRANCH" \
       && { [ -z "$(git status --porcelain)" ] || git stash push --quiet -u -m "sbx preview, put aside $(date -u +%FT%TZ)"; } \
@@ -31,6 +34,7 @@ for url in ${SBX_EXTRA_REPOS:-}; do
   d="/work/$(basename "${url%.git}")"
   [ "$d" = "$SBX_WORKDIR" ] && continue
   if [ ! -d "$d/.git" ]; then
+    wait_edge
     if git clone --quiet --depth=1 --single-branch --no-tags -- "$url" "$d" 2>&1; then
       echo "$d" >> /var/lib/sbx/unshallow-pending
     else

@@ -5,8 +5,8 @@
  */
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
 import { expandHome, run, sleep, sq, STATE_DIR } from "../../core/host.ts"
 import type { ExecResult, Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
@@ -39,31 +39,8 @@ const PORT = 3773
 const desktopVersion = () => {
   const bin = expandHome("~/.t3/bin/t3")
   if (!existsSync(bin)) return ""
-  const cachePath = join(STATE_DIR, "cache", "t3-desktop-version.json")
-  let st: { mtimeMs: number; size: number } | undefined
-  if (process.env.SBX_NO_CACHE !== "1") {
-    try {
-      const info = statSync(bin)
-      st = { mtimeMs: info.mtimeMs, size: info.size }
-      const cached = JSON.parse(readFileSync(cachePath, "utf8")) as { path?: string; mtimeMs?: number; size?: number; version?: string }
-      if (cached.path === bin && cached.mtimeMs === st.mtimeMs && cached.size === st.size && typeof cached.version === "string") {
-        return cached.version
-      }
-    } catch {
-      // fall through
-    }
-  }
   const r = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 60_000 })
-  const found = r.status === 0 && r.stdout ? r.stdout.trim().split(/\s+/).pop()!.replace(/^v/, "") : ""
-  if (found && st && process.env.SBX_NO_CACHE !== "1") {
-    try {
-      mkdirSync(dirname(cachePath), { recursive: true, mode: 0o700 })
-      writeFileSync(cachePath, JSON.stringify({ path: bin, mtimeMs: st.mtimeMs, size: st.size, version: found }), { mode: 0o600 })
-    } catch {
-      // ignore cache write errors
-    }
-  }
-  return found
+  return r.status === 0 && r.stdout ? r.stdout.trim().split(/\s+/).pop()!.replace(/^v/, "") : ""
 }
 
 const t3Exec = (ver: string) =>
@@ -120,6 +97,12 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
   const pinned = () => (version ??= (options.version ?? "auto") === "auto" ? (overrides.desktopVersion ?? desktopVersion)() : options.version!)
 
   const earlyPair = new Map<string, Promise<ExecResult>>()
+  const startupUrlsByReg = new WeakMap<object, Map<string, string>>()
+  const startupUrlsFor = (ctx: SandboxContext) => {
+    let m = startupUrlsByReg.get(ctx.registry)
+    if (!m) startupUrlsByReg.set(ctx.registry, (m = new Map()))
+    return m
+  }
 
   const pairCommand = (name: string, tailscale: boolean) =>
     `${t3Exec(pinned())} pair ${tailscale ? "--tailscale" : ""} --ttl 15m --label ${sq(`sbx ${name}`)} ${BASE} 2>&1`
@@ -134,15 +117,25 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     const label = network?.hostname(name) ?? name
     const watchConfirm = open && autoPair && process.platform === "darwin" && autoConfirm
     const before = watchConfirm && !ctx.sandbox.firstBoot ? await desktopSessions(instance) : 0
-    const pending = retry ? earlyPair.get(name) : undefined
-    if (pending) earlyPair.delete(name)
-    const r = pending ? await pending : await instance.exec(pairCommand(name, network?.kind === "tailscale"))
-    const found = /^Pairing URL:\s*(\S+)/m.exec(r.stdout)
-    if (r.code !== 0 || !found) return ctx.say(`pairing failed:\n${r.stdout}${r.stderr}`)
-    let pairingUrl = found[1]!
-    // Reached another way (a forward over ssh), the server only knows its loopback address:
-    // point the link at where this machine reaches it.
-    if (network && network.kind !== "tailscale") pairingUrl = pairingUrl.replace(/^https?:\/\/[^/#?]+/, await network.url(name, instance))
+    const startupUrls = startupUrlsFor(ctx)
+    const cachedUrl = retry ? startupUrls.get(name) : undefined
+    if (cachedUrl) startupUrls.delete(name)
+    let pairingUrl: string
+    if (cachedUrl) {
+      pairingUrl = cachedUrl
+    } else {
+      const pending = retry ? earlyPair.get(name) : undefined
+      if (pending) earlyPair.delete(name)
+      const r = pending ? await pending : await instance.exec(pairCommand(name, network?.kind === "tailscale"))
+      const found = /^Pairing URL:\s*(\S+)/m.exec(r.stdout)
+      if (r.code !== 0 || !found) return ctx.say(`pairing failed:\n${r.stdout}${r.stderr}`)
+      pairingUrl = found[1]!
+    }
+    // Reached another way (a forward over ssh), or via startup pairing URL on Tailscale,
+    // point the link at where this machine reaches the sandbox.
+    if (network && (network.kind !== "tailscale" || /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/.test(pairingUrl))) {
+      pairingUrl = pairingUrl.replace(/^https?:\/\/[^/#?]+/, await network.url(name, instance))
+    }
     const appLink = `t3code://pair?pairingUrl=${encodeURIComponent(pairingUrl)}`
 
     if (open && autoPair && process.platform === "darwin" && (await run("open", [appLink])).code === 0) {
@@ -208,7 +201,16 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       ],
     }),
     bootEvent: (ctx, instance, event, { pair: wanted, open }) => {
-      if (event !== "t3:ready" || options.app === false) return
+      if (options.app === false) return
+      if (event.startsWith("t3:pair-url:")) {
+        const url = event.slice("t3:pair-url:".length).trim()
+        if (url && (wanted || (open && ctx.local.get().paired === undefined))) {
+          startupUrlsFor(ctx).set(ctx.sandbox.name, url)
+        }
+        return
+      }
+      if (event !== "t3:ready") return
+      if (startupUrlsFor(ctx).has(ctx.sandbox.name)) return
       if (!wanted && !(open && ctx.local.get().paired === undefined)) return
       if (ctx.registry.network?.kind === "tailscale") return
       if (!earlyPair.has(ctx.sandbox.name)) {

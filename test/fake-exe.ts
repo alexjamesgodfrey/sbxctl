@@ -155,7 +155,7 @@ export const fakeExe = () => {
         }
         return out({ deleted: f.rest })
       case "tag":
-        need(f.rest[0]!).tags.add(f.rest[1]!)
+        for (const t of f.rest.slice(1)) need(f.rest[0]!).tags.add(t)
         return out({})
       case "comment":
         need(f.rest[0]!).comment = f.rest[1] ?? ""

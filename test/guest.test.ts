@@ -15,7 +15,7 @@ import { readUpload } from "./fake-provider.ts"
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-guest-test-")))
 process.env.SBX_CONFIG_DIR = join(TMP, "config")
 process.env.SBX_STATE_DIR = join(TMP, "state")
-const { assemble, uploadCompact, uploadScript, waitThenBoot } = await import("../src/core/guest.ts")
+const { assemble, bootFromStdin, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot } = await import("../src/core/guest.ts")
 
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 
@@ -567,5 +567,40 @@ describe("parallel boot steps and background pids in runner.sh", () => {
     })
     expect(res.state).toBe("failed: parallel boom")
     expect(existsSync(afterMarker)).toBe(false)
+  })
+})
+
+describe("bootFromStdin", () => {
+  test("unpacks bundle, streams S:/E:/P: on FD 3, and keeps secrets out of log", () => {
+    const root = mkdtempSync(join(TMP, "bootstdin-"))
+    const runDir = join(root, "run")
+    const logDir = join(root, "log")
+    mkdirSync(runDir, { recursive: true })
+    mkdirSync(logDir, { recursive: true })
+
+    const files = new Map([
+      [`${runDir}/boot.sh`, { content: "#!/bin/bash\nprintf 'S:booting\\n' >&\"$SBX_STREAM_FD\"\nprintf 'E:ssh:ready\\n' >&\"$SBX_STREAM_FD\"\nprintf 'P:http://127.0.0.1:3773/pair#token=SECRET\\n' >&\"$SBX_STREAM_FD\"\necho 'normal stdout log'\necho 'err log' >&2\nprintf 'S:ready\\n' >&\"$SBX_STREAM_FD\"\n", mode: "700" }],
+      [`${runDir}/env`, { content: "SBX_NAME='demo'\n", mode: "600" }],
+    ])
+    const payload = encodeCompactPayload(files)
+    const [py, flag, src] = bootFromStdin()
+    expect([py, flag]).toEqual(["python3", "-c"])
+    const relocated = src!
+      .replaceAll("/run/sbx", runDir)
+      .replaceAll("/var/log/sbx-boot.log", join(logDir, "sbx-boot.log"))
+      .replaceAll("/var/log", logDir)
+    const res = spawnSync("python3", ["-c", relocated], { input: payload, encoding: "utf8" })
+    expect(res.status).toBe(0)
+    expect(res.stdout.trim().split("\n")).toEqual([
+      "S:booting",
+      "E:ssh:ready",
+      "P:http://127.0.0.1:3773/pair#token=SECRET",
+      "S:ready",
+    ])
+    const bootLog = readFileSync(join(logDir, "sbx-boot.log"), "utf8")
+    expect(bootLog).toContain("normal stdout log")
+    expect(bootLog).toContain("err log")
+    expect(bootLog).not.toContain("SECRET")
+    expect(statSync(join(runDir, "env")).mode & 0o777).toBe(0o600)
   })
 })

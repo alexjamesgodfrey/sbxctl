@@ -27,12 +27,7 @@ if command -v rex >/dev/null; then
     # inside the sandbox reaches it, and everyone there may use sudo anyway.
     REX_EXTRA=(--socket-mode 0660 --extra-listen "http://127.0.0.1:${SBX_REX_LOOPBACK_PORT:-7297}" --allow-anonymous)
   fi
-  (cd "$SBX_WORKDIR" 2>/dev/null || cd /root
-   while [ ! -e /run/sbx/stopping ]; do
-     rex server run --listen /run/rex/server.sock --state-dir /var/lib/rex --log-format text \
-       "${REX_EXTRA[@]}" >>/var/log/rex.log 2>&1
-     [ -e /run/sbx/stopping ] || { echo "[sbx] rex exited; restarting"; sleep 2; }
-   done) &
+  setsid bash -c 'cd "$1" 2>/dev/null || cd /root; shift; while [ ! -e /run/sbx/stopping ]; do rex server run --listen /run/rex/server.sock --state-dir /var/lib/rex --log-format text "$@" >>/var/log/rex.log 2>&1; [ -e /run/sbx/stopping ] || { echo "[sbx] rex exited; restarting" >>/var/log/sbx-boot.log; sleep 2; }; done' _ "$SBX_WORKDIR" "${REX_EXTRA[@]}" 3>&- </dev/null >/dev/null 2>&1 &
   [ "${SBX_NETWORK:-}" = tailscale ] && for _ in $(seq 1 200); do [ -S /run/rex/serve.sock ] && break; sleep 0.05; done
   for _ in $(seq 1 100); do [ -S /run/rex/server.sock ] && break; sleep 0.05; done
   [ "${SBX_NETWORK:-}" = ssh ] && [ -S /run/rex/server.sock ] && chgrp sbx /run/rex/server.sock
@@ -48,6 +43,7 @@ if command -v rex >/dev/null; then
   if [ "${SBX_NETWORK:-}" != tailscale ]; then
     [ -S /run/rex/server.sock ] && echo "[sbx] rex on /run/rex/server.sock" || echo "[sbx] warning: rex server did not start (see /var/log/rex.log)"
   elif [ -S /run/rex/serve.sock ]; then
+    [ -f /run/sbx/boot.d/20-tailscale.sh ] && for _ in $(seq 1 4500); do [ -e /run/sbx/ts-ready ] && break; sleep 0.02; done
     tailscale serve --bg --https="$SBX_REX_PORT" unix:/run/rex/serve.sock >/dev/null \
       && echo "[sbx] rex on https://$(cat /var/lib/sbx/ts-dns-name):$SBX_REX_PORT" \
       || echo "[sbx] warning: tailscale serve for rex failed"

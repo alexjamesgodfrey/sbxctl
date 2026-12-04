@@ -4,10 +4,15 @@
  * Nothing leaves the process.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test"
+import { spawnSync } from "node:child_process"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { Cause, Clock, Duration, Effect, Exit } from "effect"
 import type { CoreSettings, EgressRule, SandboxPlugin, SandboxSpec, SidecarSpec } from "../src/core/plugin.ts"
 import { SandboxProvider, SbxError, type CreateRequest, type SandboxProviderShape } from "../src/core/provider.ts"
 import launchSh from "../src/providers/exe/guest/launch.sh" with { type: "text" }
+import { makeTransport } from "../src/providers/exe/client.ts"
 import { buildScript, DEV_LINKS, exe, exeWith, type ExeOptions } from "../src/providers/exe/index.ts"
 import { layered, profileInput } from "../src/core/toml.ts"
 import { fakeExe, words, type FakeExe, type FakeVm } from "./fake-exe.ts"
@@ -926,4 +931,174 @@ describe("the engine on exe.dev", () => {
 
 test("words: a lobby command is split the way a shell would", () => {
   expect(words("integrations add http-proxy --name=x --header='Authorization:Bearer a b' --comment='it'\\''s'")).toEqual(["integrations", "add", "http-proxy", "--name=x", "--header=Authorization:Bearer a b", "--comment=it's"])
+})
+
+describe("fast exe transport and isolation", () => {
+  test("pure-JS Ed25519 SSHSIG signing is verified by ssh-keygen -Y verify", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-exe-sig-"))
+    try {
+      const key = join(dir, "id_ed25519")
+      const gen = spawnSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", key], { encoding: "utf8" })
+      expect(gen.status).toBe(0)
+      const pub = readFileSync(`${key}.pub`, "utf8").trim()
+      const allowed = join(dir, "allowed_signers")
+      writeFileSync(allowed, `test@local ${pub}\n`)
+      const transport = makeTransport({ sshKey: key })
+      for (const [perms, vm] of [[{ exp: 123456, cmds: ["ls"] }, undefined], [{ exp: 123456, ctx: { user: "alex" } }, "my-vm"]] as const) {
+        const token = await transport.sign(perms, vm)
+        const parts = token.split(".")
+        expect(parts[0]).toBe("exe0")
+        const payload = Buffer.from(parts[1]!, "base64url").toString("utf8")
+        const sigDer = Buffer.from(parts[2]!, "base64url").toString("base64")
+        const sigFile = join(dir, vm ? "vm.sig" : "lobby.sig")
+        writeFileSync(sigFile, `-----BEGIN SSH SIGNATURE-----\n${sigDer}\n-----END SSH SIGNATURE-----\n`)
+        const verified = spawnSync(
+          "ssh-keygen",
+          ["-Y", "verify", "-f", allowed, "-I", "test@local", "-n", vm ? `v0@${vm}.exe.xyz` : "v0@exe.dev", "-s", sigFile],
+          { input: payload, encoding: "utf8" },
+        )
+        expect(verified.status).toBe(0)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("awaitSidecars and multi-app tidy() isolation", async () => {
+    const fake = fakeExe()
+    fake.vault.secrets.set("sbx-edge-ca", { SBX_CA_KEY: "k", SBX_CA_CERT: "c" })
+    const side: SidecarSpec = {
+      name: "edge",
+      image: { base: "python:3.12-slim-bookworm", steps: [{ id: "edge", order: 1, commands: ["RUN pip install aiohttp"] }] },
+      command: ["python3", "/opt/sbx/edge.py"],
+      env: {},
+      memoryMiB: 512,
+      ports: [443],
+    }
+    const { service } = await provider({}, fake)
+    let healthChecks = 0
+    fake.script = (_vm, cmd) => {
+      if (cmd.includes("/healthz")) healthChecks++
+      return undefined
+    }
+
+    const instance = await create(service, { name: "sbx-app1", spec: { ...SPEC, sidecars: [side] } })
+    await run(instance.awaitSidecars!)
+    await run(instance.awaitSidecars!)
+    expect(healthChecks).toBe(1)
+
+    const agentJson = JSON.parse(upload(fake, vmOf(instance.id)).get("/var/lib/sbx-exe/agent.json")!) as { tunnels: unknown[]; tunnelDelay?: number }
+    expect(agentJson.tunnels).toHaveLength(1)
+    expect(typeof agentJson.tunnelDelay).toBe("number")
+
+    fake.integrations.set("sbx-other-e-111122223333", {
+      name: "sbx-other-e-111122223333", type: "http-proxy", target: "https://example.com/", attachments: new Set(), headers: [], bearer: null, peer: false, comment: "sbxctl: other app",
+    })
+    fake.integrations.set("sbx-e-aaaabbbbcccc", {
+      name: "sbx-e-aaaabbbbcccc", type: "http-proxy", target: "https://example.com/", attachments: new Set(), headers: [], bearer: null, peer: false, comment: "sbxctl: same app",
+    })
+
+    await create(service, { name: "sbx-app2" })
+    expect(fake.integrations.has("sbx-other-e-111122223333")).toBe(true)
+    expect(fake.integrations.has("sbx-e-aaaabbbbcccc")).toBe(false)
+  })
+
+  test("guest.py Intercept closes immediately on clean idle disconnect and returns 421 on Host mismatch", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-exe-guest-"))
+    try {
+      const py = join(import.meta.dir, "../src/providers/exe/guest/guest.py")
+      const trustedCa = join(dir, "trusted-ca.crt")
+      const stubBin = join(dir, "update-ca-certificates")
+      writeFileSync(stubBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+      const script = `
+import asyncio, importlib.util, os, ssl, time
+os.environ["SBX_EXE_TRUSTED_CA"] = ${JSON.stringify(trustedCa)}
+spec = importlib.util.spec_from_file_location("exe_guest", ${JSON.stringify(py)})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+async def up_handler(reader, writer):
+    try:
+        while True:
+            head = await mod.read_head(reader)
+            if not head:
+                break
+            writer.write(b"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: keep-alive\\r\\n\\r\\nOK")
+            await writer.drain()
+    except Exception:
+        pass
+
+async def run_test():
+    tmp = ${JSON.stringify(dir)}
+    ca_k, ca_c = mod.ensure_ca(tmp)
+    hk, hc = mod.certificate_for(tmp, ca_k, ca_c, "upstream.test")
+    up_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    up_ctx.load_cert_chain(hc, hk)
+    up_srv = await asyncio.start_server(up_handler, "127.0.0.1", 0, ssl=up_ctx)
+    up_port = up_srv.sockets[0].getsockname()[1]
+
+    inc = mod.Intercept({"good.test": "upstream.test", "other.test": "other-upstream.test"}, tmp)
+    cctx = ssl.create_default_context(cafile=ca_c)
+
+    orig_open = asyncio.open_connection
+    async def fake_open(host, port, **kw):
+        if host == "upstream.test" and port == 443:
+            uctx = ssl.create_default_context(cafile=ca_c)
+            uctx.set_alpn_protocols(["http/1.1"])
+            return await orig_open("127.0.0.1", up_port, ssl=uctx, server_hostname="upstream.test", limit=kw.get("limit"))
+        return await orig_open(host, port, **kw)
+    asyncio.open_connection = fake_open
+
+    done_events = []
+    async def wrapped_handle(reader, writer):
+        ev = asyncio.Event()
+        done_events.append(ev)
+        try:
+            await inc.handle(reader, writer)
+        finally:
+            ev.set()
+
+    srv = await asyncio.start_server(wrapped_handle, "127.0.0.1", 0, ssl=inc.base)
+    port = srv.sockets[0].getsockname()[1]
+    r, w = await orig_open("127.0.0.1", port, ssl=cctx, server_hostname="good.test")
+    w.write(b"GET / HTTP/1.1\\r\\nHost: good.test\\r\\nContent-Length: 0\\r\\n\\r\\n")
+    await w.drain()
+    await r.readuntil(b"\\r\\n\\r\\n")
+    assert await r.readexactly(2) == b"OK"
+
+    w.write(b"GET / HTTP/1.1\\r\\nHost: other.test\\r\\nContent-Length: 0\\r\\n\\r\\n")
+    await w.drain()
+    head2 = await r.readuntil(b"\\r\\n\\r\\n")
+    assert b"421 Misdirected Request" in head2, head2
+    w.close()
+    await asyncio.wait_for(done_events[-1].wait(), timeout=2.0)
+
+    t0 = time.monotonic()
+    r2, w2 = await orig_open("127.0.0.1", port, ssl=cctx, server_hostname="good.test")
+    w2.write(b"GET / HTTP/1.1\\r\\nHost: good.test\\r\\nContent-Length: 0\\r\\n\\r\\n")
+    await w2.drain()
+    await r2.readuntil(b"\\r\\n\\r\\n")
+    assert await r2.readexactly(2) == b"OK"
+    w2.close()
+    await asyncio.wait_for(done_events[-1].wait(), timeout=2.0)
+    dt = time.monotonic() - t0
+    assert dt < 2.0, f"took {dt}s"
+    srv.close()
+    up_srv.close()
+    print("GUEST_OK")
+
+asyncio.run(run_test())
+`
+      const out = spawnSync("python3", ["-c", script], {
+        encoding: "utf8",
+        timeout: 10_000,
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH ?? ""}` },
+      })
+      expect(out.stderr).toBe("")
+      expect(out.status).toBe(0)
+      expect(out.stdout).toContain("GUEST_OK")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

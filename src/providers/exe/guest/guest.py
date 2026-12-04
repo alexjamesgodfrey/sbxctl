@@ -29,6 +29,7 @@ import base64
 import hashlib
 import json
 import os
+import socket
 import ssl
 import subprocess
 import sys
@@ -128,6 +129,15 @@ def close(writer):
         pass
 
 
+def set_nodelay(writer):
+    try:
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
 # ---------------------------------------------------------------- the sandbox's own CA
 
 
@@ -149,7 +159,7 @@ def ensure_ca(directory):
             "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0", "-addext", "keyUsage=critical,keyCertSign",
         )
         os.chmod(key, 0o600)
-    trusted = "/usr/local/share/ca-certificates/sbx-exe.crt"
+    trusted = os.environ.get("SBX_EXE_TRUSTED_CA", "/usr/local/share/ca-certificates/sbx-exe.crt")
     mine = open(cert, "rb").read()
     if not os.path.exists(trusted) or open(trusted, "rb").read() != mine:
         os.makedirs(os.path.dirname(trusted), exist_ok=True)
@@ -210,8 +220,11 @@ class Intercept:
             sslobj.context = context
 
     async def handle(self, reader, writer):
+        set_nodelay(writer)
         up_writer = None
+        up_host = None
         back = None
+        in_flight = False
         try:
             while True:
                 if back is None:
@@ -230,35 +243,45 @@ class Intercept:
                 first, headers = parse_head(head)
                 host = (header(headers, "Host") or "").split(":")[0].lower()
                 upstream = self.routes.get(host)
-                if upstream is None:
+                if upstream is None or (up_host is not None and upstream != up_host):
                     writer.write(b"HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     await writer.drain()
                     break
                 if up_writer is None:
                     up_reader, up_writer = await asyncio.open_connection(upstream, 443, ssl=self.upstream, server_hostname=upstream, limit=HEAD_LIMIT)
+                    set_nodelay(up_writer)
+                    up_host = upstream
                     back = asyncio.ensure_future(pump(up_reader, writer))
                 # The integration is found by its own name; it sets the real one again on the way out.
                 out = [first] + [f"{k}: {upstream if k.lower() == 'host' else v}" for k, v in headers]
+                in_flight = True
                 up_writer.write(("\r\n".join(out) + "\r\n\r\n").encode("latin-1"))
                 await up_writer.drain()
                 if header(headers, "Upgrade"):
                     # From here on it is the application's own protocol, both ways.
                     await asyncio.wait([asyncio.ensure_future(pump(reader, up_writer)), back], return_when=asyncio.FIRST_COMPLETED)
+                    in_flight = False
                     break
                 if "chunked" in (header(headers, "Transfer-Encoding") or "").lower():
                     await copy_chunked(reader, up_writer)
                 else:
-                    await copy_exactly(reader, up_writer, int(header(headers, "Content-Length") or 0))
+                    cl = int(header(headers, "Content-Length") or 0)
+                    if cl < 0:
+                        raise ValueError("negative Content-Length")
+                    await copy_exactly(reader, up_writer, cl)
+                in_flight = False
                 if back.done():
                     break
         except (ValueError, ConnectionError, ssl.SSLError, OSError) as e:
             log("intercept:", repr(e)[:200])
         finally:
             if back is not None and not back.done():
-                # The client is done asking; let what is left of the last answer through.
-                try:
-                    await asyncio.wait_for(back, 10)
-                except Exception:
+                if in_flight:
+                    try:
+                        await asyncio.wait_for(back, 10)
+                    except Exception:
+                        back.cancel()
+                else:
                     back.cancel()
             if up_writer is not None:
                 close(up_writer)
@@ -302,6 +325,8 @@ async def ws_to_stream(reader, writer, ws_writer, masked_replies):
                 length = int.from_bytes(await reader.readexactly(2), "big")
             elif length == 127:
                 length = int.from_bytes(await reader.readexactly(8), "big")
+            if length > 64 * 1024 * 1024:
+                break
             key = await reader.readexactly(4) if two[1] & 0x80 else None
             payload = await reader.readexactly(length) if length else b""
             if key is not None:
@@ -353,9 +378,11 @@ class Tunnel:
         self.context = client_context()
 
     async def handle(self, reader, writer):
+        set_nodelay(writer)
         up_writer = None
         try:
             up_reader, up_writer = await asyncio.open_connection(self.peer, 443, ssl=self.context, server_hostname=self.peer, limit=HEAD_LIMIT)
+            set_nodelay(up_writer)
             key = base64.b64encode(os.urandom(16)).decode()
             up_writer.write(
                 (
@@ -378,6 +405,28 @@ class Tunnel:
             close(writer)
 
 
+async def _probe_healthz(peer):
+    loop = asyncio.get_event_loop()
+    ctx = client_context()
+    url = f"https://{peer}/healthz"
+
+    def once():
+        with urllib.request.urlopen(url, timeout=10, context=ctx) as resp:
+            resp.read()
+            return resp.status
+
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        try:
+            code = await loop.run_in_executor(None, once)
+            if code < 500:
+                return True
+        except Exception:
+            pass
+        await asyncio.sleep(0.3)
+    return False
+
+
 async def agent(config):
     servers = []
     routes = (config.get("intercept") or {}).get("routes") or {}
@@ -385,13 +434,35 @@ async def agent(config):
         intercept = Intercept(routes, config.get("ca", "/var/lib/sbx-exe/ca"))
         servers.append(await asyncio.start_server(intercept.handle, config["intercept"]["listen"], 443, ssl=intercept.base, limit=HEAD_LIMIT))
         log("intercepting", ", ".join(sorted(routes)))
-    for tunnel in config.get("tunnels") or []:
-        for port in tunnel["ports"]:
-            servers.append(await asyncio.start_server(Tunnel(tunnel["peer"], port).handle, tunnel["listen"], port, limit=HEAD_LIMIT))
-        log(f"sidecar {tunnel['name']} at {tunnel['listen']} ports {tunnel['ports']}")
-    ready = config.get("ready")
-    if ready:
-        open(ready, "w").close()
+    tunnels = config.get("tunnels") or []
+    delay = float(config.get("tunnelDelay") or 0)
+
+    async def start_tunnels():
+        for tunnel in tunnels:
+            for port in tunnel["ports"]:
+                servers.append(await asyncio.start_server(Tunnel(tunnel["peer"], port).handle, tunnel["listen"], port, limit=HEAD_LIMIT))
+            log(f"sidecar {tunnel['name']} at {tunnel['listen']} ports {tunnel['ports']}")
+
+    if tunnels and delay > 0:
+        ready = config.get("ready")
+        if ready:
+            open(ready, "w").close()
+
+        async def bind_after_settle():
+            await asyncio.sleep(delay)
+            peers = sorted({t["peer"] for t in tunnels})
+            results = await asyncio.gather(*(_probe_healthz(p) for p in peers))
+            if all(results):
+                await start_tunnels()
+            else:
+                log("sidecar healthz timed out; not binding tunnels")
+
+        asyncio.ensure_future(bind_after_settle())
+    else:
+        await start_tunnels()
+        ready = config.get("ready")
+        if ready:
+            open(ready, "w").close()
     await asyncio.Event().wait()
 
 
@@ -408,6 +479,7 @@ class Relay:
         self.ports = set(config["ports"])
 
     async def handle(self, reader, writer):
+        set_nodelay(writer)
         local_writer = None
         try:
             head = await read_head(reader)
@@ -437,6 +509,7 @@ class Relay:
                 return
             try:
                 local_reader, local_writer = await asyncio.open_connection("127.0.0.1", port, limit=HEAD_LIMIT)
+                set_nodelay(local_writer)
             except OSError as e:
                 answer("502 Bad Gateway", f"sbx relay: the sidecar is not listening on port {port} ({e})")
                 await writer.drain()

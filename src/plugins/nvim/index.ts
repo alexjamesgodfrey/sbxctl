@@ -19,6 +19,15 @@ export interface NvimOptions {
 export const nvim = (options: NvimOptions = {}): SandboxPlugin => {
   const version = options.version ?? "0.12.4"
   const configDir = expandHome(options.config ?? "~/.config/nvim")
+  let cachedTarB64: string | null | undefined
+  const readTarB64 = (): string | null => {
+    if (cachedTarB64 !== undefined) return cachedTarB64
+    if (!existsSync(configDir)) return (cachedTarB64 = null)
+    const env = { ...process.env, COPYFILE_DISABLE: "1" }
+    let tar = spawnSync("tar", ["--no-xattrs", "-czf", "-", "--exclude", ".git", "-C", configDir, "."], { maxBuffer: 64 * 1024 * 1024, env })
+    if (tar.status !== 0) tar = spawnSync("tar", ["-czf", "-", "--exclude", ".git", "-C", configDir, "."], { maxBuffer: 64 * 1024 * 1024, env })
+    return (cachedTarB64 = tar.status === 0 ? tar.stdout.toString("base64") : null)
+  }
   return {
     id: "nvim",
     kind: "feature",
@@ -36,13 +45,10 @@ export const nvim = (options: NvimOptions = {}): SandboxPlugin => {
     ],
     guest: (ctx) => {
       const files: GuestFile[] = [{ path: "/run/sbx/nvim.sh", content: nvimSh, mode: "700" }]
-      if (existsSync(configDir)) {
-        const env = { ...process.env, COPYFILE_DISABLE: "1" }
-        let tar = spawnSync("tar", ["--no-xattrs", "-czf", "-", "--exclude", ".git", "-C", configDir, "."], { maxBuffer: 64 * 1024 * 1024, env })
-        if (tar.status !== 0) tar = spawnSync("tar", ["-czf", "-", "--exclude", ".git", "-C", configDir, "."], { maxBuffer: 64 * 1024 * 1024, env })
-        if (tar.status === 0) files.push({ path: "/run/sbx/nvim-config.tgz.b64", content: tar.stdout.toString("base64") })
-      } else if (!ctx.planning) {
-        ctx.say(`no nvim config at ${configDir}; sandboxes get plain nvim`)
+      if (!ctx.planning) {
+        const tarB64 = readTarB64()
+        if (tarB64 !== null) files.push({ path: "/run/sbx/nvim-config.tgz.b64", content: tarB64 })
+        else if (!existsSync(configDir)) ctx.say(`no nvim config at ${configDir}; sandboxes get plain nvim`)
       }
       return {
         env: { SBX_NVIM: "1", SBX_NVIM_VERSION: version },
