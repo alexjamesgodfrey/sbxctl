@@ -205,7 +205,8 @@ describe("which sandboxes a machine lends its browser to", () => {
       const open = "open the one you paired, Chrome for agents or Arc, or pair another: sbx browse pair"
       expect(await plugin.info!(context(), {} as Instance)).toEqual([`browse: this machine's relay is lent to api, but no browser is connected to it right now (${open})`])
       expect(await status()).toContain(`browsers: none connected (${open})`)
-      expect(await plugin.doctor!({} as ProfileContext)).toEqual([{ level: "fix", label: "browse (this machine's relay): no browser connected", fix: open }])
+      // A closed browser is said, and is nothing that makes the profile unusable.
+      expect(await plugin.doctor!({} as ProfileContext)).toEqual([{ level: "info", label: `browse (this machine's relay): no browser connected right now, so sandboxes get none (${open})` }])
       paired = PAIRED
       said.length = 0
       expect(await plugin.info!(context(), {} as Instance)).toEqual(["browse: your browser is lent to api (this machine's relay)"])

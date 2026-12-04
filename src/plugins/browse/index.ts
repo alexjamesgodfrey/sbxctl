@@ -319,7 +319,8 @@ export const browse = (options: BrowseOptions = {}, overrides: BrowseOverrides =
       if (!found) return [{ level: "fix", label: `browse context ${context}`, fix: `sbx browse setup (or: sbx browse context add ${context})` }]
       const connected = (await running(found)) ? await browsers(found) : undefined
       if (connected === undefined) return [{ level: "info", label: `browse (${where()}): the relay isn't running; it starts when a sandbox uses it` }]
-      if (!connected.length) return [{ level: "fix", label: `browse (${where()}): no browser connected`, fix: missing(found) }]
+      // Not something to fix before the profile can be used: a browser is lent only while it is open.
+      if (!connected.length) return [{ level: "info", label: `browse (${where()}): no browser connected right now, so sandboxes get none (${missing(found)})` }]
       return [{ level: "ok", label: `browse (${where()}): ${connected.map((b) => b.name).join(", ")}` }]
     },
   }
