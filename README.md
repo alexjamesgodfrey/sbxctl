@@ -332,7 +332,13 @@ To see and change them without opening the file:
 sbx profile settings app                  # every setting, where it comes from (default, repo, yours), * for yours to change
 sbx profile set app rex.app false         # written to your config.toml, keeping the rest of it as it is
 sbx profile unset app rex.app
+sbx config check                          # is everything in order: a setting sbx does not know, a profile that does not resolve
 ```
+
+`profile set` refuses a name that is not a setting (`Did you mean sandbox.memory?`), and keeps the file
+as it was beside it. A config edited by hand has no such guard: sbx ignores a setting it does not
+know, so a typo does nothing, quietly. `sbx config check` names those; `sbx profile unset` takes one
+out.
 
 In `sbx tui`, a profile has the same as **c** (settings) and **e** (turn one of your on/off settings).
 
@@ -503,12 +509,13 @@ starts a new one from the latest snapshot.
 | `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for its previous instance to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
 | `sbx sleep NAME` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s) |
 | `sbx activity NAME [--json]` | what is in use in a running sandbox (each agent, T3, each terminal) and whether it would sleep now |
-| `sbx url NAME` | where a running sandbox and its [published ports](#published-ports) are reached |
+| `sbx inspect NAME [--json]` | what runs in a running sandbox: the boot's state, the last setup run, T3's threads, Docker containers (the TUI's `i`) |
+| `sbx url NAME [--json]` | where a running sandbox and its [published ports](#published-ports) are reached |
 | `sbx preview [BRANCH] [--name N] [--pair] [--comment]` | a [preview](#previews) of a branch, made or brought to the branch's head. `sbx preview ls`, `sbx preview rm NAME…`, `sbx preview rm --closed` |
 | `sbx trust [--base PROFILE] [--revoke]` | use the [config of the repo](#in-a-repo-one-sandbox-definition-for-everyone) you are in on this machine |
 | `sbx doorman [--port N]` | serve links that wake a sandbox when opened and send the browser on to it (see [Previews](#previews)) |
 | `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the sandbox is asleep (`--force` to override); copies transcripts, deletes its running instance, its snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
-| `sbx ls [--local]` | every sandbox of every profile: profile, status, since when, who made it, repo. Reads the registry of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
+| `sbx ls [--local] [--json]` | every sandbox of every profile: profile, status, since when, who made it, repo. Reads the registry of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again: T3 Code's pairing, Rex.app's host list. A teammate runs this (or `sbx up NAME`) to get a shared sandbox into their own apps |
 | `sbx logs NAME [-n LINES]` | the boot log (with the time each boot step took), T3's and tailscaled's |
 | `sbx run NAME -- COMMAND…` | run a command in a sandbox; a single quoted argument is run as a shell command line |
@@ -516,6 +523,14 @@ starts a new one from the latest snapshot.
 | `sbx plan NAME [-p P] [--repo URL] [--json]` | what the sandbox would be made of. Creates and mints nothing; works for names that don't exist yet |
 | `sbx tui` | a [terminal UI](#terminal-ui) over these commands |
 | `sbx profile ls`, `sbx profile show P`, `sbx doctor [-p P]` | the profiles; one resolved; is a profile ready |
+| `sbx config path`, `sbx config check` | where the configuration and the state are; is the configuration in order (settings sbx does not know, profiles that do not resolve), without touching anything |
+| `sbx commands`, `sbx version` | every command, with the ones the profile's plugins add; which sbxctl this is |
+| `sbx skill show`, `sbx skill setup`, `sbx skill status`, `sbx skill remove` | the guide for [coding agents](#from-a-coding-agent), and its skill in each agent on this machine |
+
+Every command that reads something prints it as JSON with `--json`, and `up`, `sleep`, `rm`, `preview`
+and `profile set` print their result that way too. Progress is on stderr and the result on stdout; a
+failure exits 1 with its reason as the last line on stderr, and a command or an option that does not
+exist exits 2. `sbx COMMAND --help` says how one command is used.
 
 Plugins add commands of their own, in the profiles that have them: `sbx secret github`, `sbx secret openai`,
 `sbx init`, `sbx aws-setup`, `sbx secret aws` (see [Setup](#3-per-profile)), `sbx browse …` (see [The
@@ -628,6 +643,35 @@ type, shown before it runs, and its output streams into a run screen.
 One action runs at a time, and leaving the run screen keeps it running. The list reads the local state
 again every few seconds, so it also follows what other terminals do. `r`, and the end of every action,
 also asks the providers which sandboxes went to sleep by themselves, as `sbx ls` does.
+
+### From a coding agent
+
+Everything sbx does can be done, and read, by a coding agent: there is no prompt anywhere, every
+action of the TUI is a command, and what the TUI shows is what `--json` prints. What an agent needs
+to know to use it well ships with sbx itself:
+
+```sh
+sbx skill setup        # once per machine: the skill, into Claude Code, Codex, OpenCode and Pi
+sbx skill status       # which agents have it
+sbx skill show         # the guide an agent follows; `sbx skill show config` for the configuration
+```
+
+What `setup` installs is a stub of a few lines (`~/.claude/skills/sbxctl/SKILL.md`, and
+`~/.agents/skills/sbxctl/SKILL.md` for the agents that share that directory) that tells the agent to
+run `sbx skill show`. The guide therefore comes from the sbxctl that is installed (in a repo that pins
+one, from that one), and an update of sbxctl updates it with nothing to install again. `--project`
+puts the stub into the repo you are in instead, to commit for everyone who clones it; `--dry-run`
+says what would change; an agent's files go where its own variable says (`CLAUDE_CONFIG_DIR`,
+`CODEX_HOME`), so with more than one such directory run `setup` once in each; a skill named `sbxctl` that sbx did not install is left alone unless
+`--force`. `sbx skill remove` takes out only what sbx put there.
+
+Nothing installs the skill by itself: not `sbx up`, not `sbx init`, not a plugin, and the guide
+tells agents to run `sbx skill setup` only when you asked for it. `sbx doctor` notes when an agent
+on the machine is without it, and leaves it at that.
+
+The guide tells an agent, among other things, to pass `--no-open` (so that your T3 Code and Rex.app
+are left alone unless you asked), to put a sandbox back to sleep when it woke it, and to leave
+`sbx rm` and `sbx trust` to you.
 
 ## First boot
 
@@ -1326,12 +1370,16 @@ Run from a checkout with `bun src/cli.ts …` in place of `sbx`; `bunx tsc --noE
 `~/.config/sbx` and `~/.local/state/sbx`, to keep experiments away from your real sandboxes.
 
 ```
-src/cli.ts              the command line
+src/cli.ts              the command line;  cli-main.ts  the commands themselves
+src/commands.ts         every command, as data: the help, `sbx commands` and the tests come from it
+src/skill/              what coding agents are told (guide.md, config.md) and `sbx skill` (install.ts)
 src/index.ts            the public API: what sbxctl.config.ts and plugin packages import from "sbxctl"
 src/core/plugin.ts      the plugin contract: hooks, the sandbox spec, guest steps, the registry
 src/core/provider.ts    the provider contract
 src/core/engine.ts      the lifecycle: up, sleep, rm, check, plan, doctor
 src/core/config.ts      profiles and config as code;  toml.ts  config.toml as the same thing
+src/core/settings.ts    what each setting is for, in a line;  check.ts  `sbx config check`
+src/core/report.ts      sandboxes and profiles as `--json` prints them and the TUI lists them;  inspect.ts
 src/core/state.ts       sandbox state (SQLite)
 src/core/guest/         runner.sh and stop.sh: what runs the plugins' steps inside a sandbox
 src/providers/          modal, docker
@@ -1343,6 +1391,7 @@ src/tui/                the terminal UI (OpenTUI): state.ts (keys), view.ts (the
 test/                   bun tests, and fake-provider.ts, the in-memory provider they use
 examples/               config in both forms, setup scripts, a plugin (plugin-dotfiles)
 docs/plugins.md         writing plugins and providers
+AGENTS.md               for whoever changes sbxctl, person or agent: what has to stay true
 ```
 
 `experiments/` holds throwaway probes of Modal behaviour. Test without Tailscale: `network.mode = "tunnel"`

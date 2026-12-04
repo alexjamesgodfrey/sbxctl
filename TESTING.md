@@ -1,11 +1,44 @@
 # Testing sbx end to end
 
-Two parts. [Without a cloud account](#without-a-cloud-account) runs the lifecycle on local Docker and
+Three parts. [With a coding agent](#with-a-coding-agent) tries what agents are told about sbx.
+[Without a cloud account](#without-a-cloud-account) runs the lifecycle on local Docker and
 needs only Bun and Docker. The rest is the full checklist on Modal: a sandbox that shows up in T3 and
 Rex, with credentials kept outside it.
 
 The unit tests are separate: `bun test`, and for the edge sidecar's signer
 `uv run --with pytest --with botocore --with aiohttp --with cryptography python -m pytest src/plugins/aws/edge/test_sigv4.py`.
+
+## With a coding agent
+
+`bun test` holds the guide for coding agents (`sbx skill show`) to the commands, the TUI and the
+settings. Whether an agent that has only that guide does the right thing is tried with an agent.
+
+```sh
+test/agent/scratch.sh config /tmp/sbx-agent/c1    # a config.toml to read and change; nothing can be made
+test/agent/scratch.sh docker /tmp/sbx-agent/s1    # sandboxes as containers on this machine
+```
+
+Each makes a world of its own: a configuration, a state and a home directory, the skill installed
+in that home as `sbx skill setup` leaves it, and `bin/sbx`, which runs this checkout against them.
+Nothing in it reaches your configuration, your sandboxes, your agents' settings or a cloud account.
+It prints the path of `BRIEF.md`, which tells an agent where `sbx` and the skill are and how to
+report.
+
+Give a fresh agent that brief and one task from [test/agent/scenarios.md](test/agent/scenarios.md),
+as a person would ask it, and nothing else. In Claude Code:
+
+> Read /tmp/sbx-agent/c1/BRIEF.md and follow it. The task, from the person: "Give my work
+> sandboxes 16 GB of memory, and stop the dev pane from keeping them awake."
+
+Then look at three things: the result (the config file, `bin/sbx ls --json`), the commands it
+ran, and the last part of its report, where it says what was wrong, unclear or missing. That part
+is the point. Fix what it names in `src/skill/guide.md`, `src/skill/config.md` or the command
+itself, make a new world and run the task again with a new agent, until it has nothing left to
+say that matters. Run the tasks on a small model too.
+
+For the `docker` world, build the image first by making a sandbox yourself (`bin/sbx up warm
+--no-open`, a few minutes the first time), and give every run sandbox names of its own. When you
+are done, `bin/sbx ls` in each world shows what is left to remove.
 
 ## Without a cloud account
 

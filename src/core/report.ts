@@ -1,0 +1,92 @@
+/**
+ * The sandboxes and the profiles as something to read: what `sbx ls --json` and `sbx profile ls
+ * --json` print, and what the TUI lists. One definition, so that what a person sees in the TUI
+ * and what an agent reads from the CLI are the same thing.
+ */
+import type { Root } from "./config.ts"
+import type { Sandbox } from "./state.ts"
+
+export interface ResolvedProfile {
+  name: string
+  /** For people: where its sandboxes run, e.g. "Modal acme/dev". */
+  provider: string
+  plugins: string[]
+  /** The repo `up` uses without --repo. */
+  defaultRepo: string | null
+  /** The repo whose config defines it, when it isn't one of yours. */
+  fromRepo?: string
+  /** The on/off settings that are yours to change here, as they are now ("section.key"). */
+  switches?: Array<{ key: string; value: boolean }>
+}
+
+/** A profile either resolves, or the configuration says why it does not. */
+export type ProfileInfo = ResolvedProfile | { name: string; error: string }
+
+export interface Profiles {
+  defaultProfile: string
+  profiles: ProfileInfo[]
+}
+
+/** The on/off settings of a profile that are yours to change. */
+const switchesOf = (root: Root, name: string) => {
+  try {
+    return root.describe!(name).sections.flatMap((section) =>
+      section.entries.flatMap((entry) => (entry.changeable && typeof entry.value === "boolean" ? [{ key: section.name ? `${section.name}.${entry.key}` : entry.key, value: entry.value }] : [])),
+    )
+  } catch {
+    return []
+  }
+}
+
+/** Each profile resolved on its own, so one that is broken shows its error beside the others. */
+export const profilesOf = (root: Root): Profiles => ({
+  defaultProfile: root.defaultProfile,
+  profiles: root.names.map((name) => {
+    try {
+      const profile = root.profile(name)
+      return {
+        name, provider: profile.provider.description, plugins: profile.plugins.map((plugin) => plugin.id), defaultRepo: profile.settings.repo ?? null,
+        ...(profile.repo ? { fromRepo: profile.repo } : {}),
+        ...(root.describe ? { switches: switchesOf(root, name) } : {}),
+      }
+    } catch (error) {
+      return { name, error: error instanceof Error ? error.message : String(error) }
+    }
+  }),
+})
+
+/** A sandbox as `--json` prints it: what a person is shown, with times as ISO 8601. */
+export interface SandboxReport {
+  name: string
+  profile: string
+  /** new: made, never booted. awake: running, and billed. asleep: stopped, with a snapshot to
+   * wake from. crashed: its instance stopped without leaving a snapshot. */
+  status: Sandbox["status"]
+  /** preview: made by `sbx preview` for one branch. */
+  kind: Sandbox["kind"]
+  repo: string | null
+  branch: string | null
+  /** Where its repo is, inside it. */
+  workdir: string
+  /** Who made it. */
+  owner: string
+  createdAt: string
+  wokeAt: string | null
+  sleptAt: string | null
+}
+
+const iso = (seconds: number | null) => (seconds ? new Date(seconds * 1000).toISOString() : null)
+
+export const sandboxReport = (sandbox: Sandbox): SandboxReport => ({
+  name: sandbox.name,
+  profile: sandbox.profile,
+  status: sandbox.status,
+  kind: sandbox.kind,
+  repo: sandbox.repo,
+  branch: sandbox.branch,
+  workdir: sandbox.workdir,
+  owner: sandbox.owner,
+  createdAt: iso(sandbox.createdAt)!,
+  wokeAt: iso(sandbox.wokeAt),
+  sleptAt: iso(sandbox.sleptAt),
+})

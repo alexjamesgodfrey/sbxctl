@@ -3,6 +3,8 @@
  * here touches the terminal, the clock or a process. A key that needs the outside world returns
  * an effect (quit, read again, run a command, read a sandbox) for app.ts to carry out.
  */
+import type { LiveDetails } from "../core/inspect.ts"
+import type { ProfileInfo, Profiles } from "../core/report.ts"
 import type { Sandbox } from "../core/state.ts"
 import { type Action, type Ask, newSandbox, profileActions, sandboxActions } from "./actions.ts"
 import { matches } from "./fuzzy.ts"
@@ -11,51 +13,8 @@ import { matches } from "./fuzzy.ts"
 
 export type Theme = "dark" | "light"
 
-export interface ResolvedProfile {
-  name: string
-  /** For people: where its sandboxes run, e.g. "Modal acme/dev". */
-  provider: string
-  plugins: string[]
-  /** The repo `up` uses without --repo. */
-  defaultRepo: string | null
-  /** The repo whose config defines it, when it isn't one of yours. */
-  fromRepo?: string
-  /** The on/off settings that are yours to change here, as they are now ("section.key"). */
-  switches?: Array<{ key: string; value: boolean }>
-}
-
-/** A profile either resolves, or the configuration says why it does not. */
-export type ProfileInfo = ResolvedProfile | { name: string; error: string }
-
-export interface Profiles {
-  defaultProfile: string
-  profiles: ProfileInfo[]
-}
-
-export interface Thread {
-  title: string
-  status: string
-  updatedAt: string | null
-  archived: boolean
-}
-
-export interface Container {
-  name: string
-  image: string
-  status: string
-}
-
-/** What runs in an awake sandbox. A part is null when it was not there to read. */
-export interface LiveDetails {
-  /** The boot's state: "booting", "ready" or "failed: why". */
-  boot: string | null
-  /** The last run of the setup scripts. */
-  setup: { exitCode: number; at: string } | null
-  /** null: T3 did not answer. */
-  threads: Thread[] | null
-  /** null: the sandbox has no Docker. */
-  containers: Container[] | null
-}
+export type { Container, LiveDetails, Thread } from "../core/inspect.ts"
+export type { ProfileInfo, Profiles, ResolvedProfile } from "../core/report.ts"
 
 /** Live details are read only when asked for: each read is a command run in the sandbox. */
 export type Live =

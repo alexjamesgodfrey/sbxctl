@@ -639,7 +639,13 @@ commands: [
 - `options` are those of `node:util`'s `parseArgs` (`type: "string" | "boolean"`, `short`, `multiple`);
   an option that isn't declared is an error. `run` gets `{ values, positionals }`.
 - Return a number to set the exit status; throw to fail with a message.
-- When someone mistypes a command, sbx lists the profile's plugin commands with their `summary`.
+- `sbx commands` lists the profile's plugin commands with their `summary`, `positionals` and
+  options, for people and, as `--json`, for coding agents. So the `summary` is how an agent learns the
+  command exists: say in it what the command does and where its input comes from ("on stdin").
+- Agents run plugin commands too, without a terminal to answer in. Never prompt: read input from
+  stdin or an option, and fail with a message that says what was missing. Print a result to stdout
+  and progress with `ctx.say` (stderr); where the result is something to read, take a `json` option
+  and print one JSON document.
 
 This is where setup belongs: storing a secret with the provider, creating a role, generating a
 certificate. Pair each with a `doctor` finding whose `fix` names the command, so `sbx doctor` leads people

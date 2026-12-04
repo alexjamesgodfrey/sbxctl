@@ -1347,6 +1347,30 @@ describe("pair, run, logs and finish", () => {
     expect(await refused(engine.pair("ghost"))).toBe("no sandbox named ghost")
   })
 
+  test("inspect reads what runs in an awake sandbox with one command, and changes nothing", async () => {
+    const b64 = (text: string) => Buffer.from(text).toString("base64")
+    const provider = fakeProvider()
+    provider.exec = (command) =>
+      command.includes("cat /var/lib/sbx/setup-status")
+        ? { stdout: `{"state":"${b64("ready\n")}","setup":"${b64("0 2026-12-02T17:00:00Z\n")}","threads":"${b64('[{"threadId":"t1","title":"Fix login","status":"idle","updatedAt":null,"archivedAt":null}]')}","docker":false,"containers":""}\n` }
+        : undefined
+    const { engine } = await setup([], { provider })
+    await run(engine.up("api"))
+    const before = provider.timeline.length
+    expect(await run(engine.inspect("api"))).toEqual({
+      boot: "ready",
+      setup: { exitCode: 0, at: "2026-12-02T17:00:00Z" },
+      threads: [{ title: "Fix login", status: "idle", updatedAt: null, archived: false }],
+      containers: null,
+    })
+    expect(provider.timeline.slice(before).every((line) => line.startsWith("exec "))).toBe(true)
+
+    provider.exec = () => ({ stdout: "" })
+    expect(await refused(engine.inspect("api"))).toBe("api: the sandbox did not answer the read")
+    await run(engine.sleep("api"))
+    expect(await refused(engine.inspect("api"))).toBe("api is asleep; `sbx up api` first")
+  })
+
   test("run passes the command's output and exit code through", async () => {
     const provider = fakeProvider()
     provider.exec = (command) => (command === "make test" ? { code: 3, stdout: "2 passed, 1 failed\n", stderr: "FAILED test_x\n" } : undefined)

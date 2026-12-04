@@ -11,6 +11,7 @@ import { Cause, Effect, Exit, Schedule } from "effect"
 import type { ProfileConfig } from "./config.ts"
 import { assemble, bootFromStdin, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
 import { isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
+import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
 import { orderedSteps } from "./image.ts"
 import type {
   Awaitable, CommandContext, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
@@ -817,6 +818,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         return out.code
       })
 
+    /** What runs in an awake sandbox right now (core/inspect.ts). Changes nothing in it. */
+    const inspect = (name: string) =>
+      Effect.gen(function* () {
+        const instance = yield* needAwake(yield* need(name))
+        const out = yield* instance.exec(INSPECT_SCRIPT, { timeoutSeconds: INSPECT_SECONDS })
+        return yield* Effect.try({ try: () => parseInspect(out.stdout), catch: (cause) => fail(`${name}: ${cause instanceof Error ? cause.message : String(cause)}`, cause) })
+      })
+
     /**
      * For the profile's sandboxes recorded as awake: record the ones whose instance has stopped
      * (put itself to sleep, reached the lifetime limit, crashed) as asleep. One whose snapshot is
@@ -938,7 +947,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ),
     })
 
-    return { profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, setup, logs, run, check, activity, plan, doctor, finish, sync }
+    return { profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, setup, logs, run, inspect, check, activity, plan, doctor, finish, sync }
   })
 
 export type Engine = Effect.Success<ReturnType<typeof makeEngine>>

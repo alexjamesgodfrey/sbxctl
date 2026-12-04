@@ -1,12 +1,39 @@
 /**
  * What runs in an awake sandbox, read with one command run inside it: the boot's state, the
- * last setup run, T3's threads and the Docker containers.
+ * last setup run, T3's threads and the Docker containers. `sbx inspect NAME` prints it, and the
+ * TUI shows the same.
  *
  * The script prints one line of JSON. Each part is the raw output of one command, base64-encoded
  * so that the line needs nothing but coreutils to build and no quoting; a command that is missing
  * or fails leaves its part empty, which reads here as "not there".
  */
-import type { Container, LiveDetails, Thread } from "./state.ts"
+export interface Thread {
+  title: string
+  status: string
+  updatedAt: string | null
+  archived: boolean
+}
+
+export interface Container {
+  name: string
+  image: string
+  status: string
+}
+
+/** What runs in an awake sandbox. A part is null when it was not there to read. */
+export interface LiveDetails {
+  /** The boot's state: "booting", "ready" or "failed: why". */
+  boot: string | null
+  /** The last run of the setup scripts. */
+  setup: { exitCode: number; at: string } | null
+  /** null: T3 did not answer. */
+  threads: Thread[] | null
+  /** null: the sandbox has no Docker. */
+  containers: Container[] | null
+}
+
+/** How long a sandbox gets to answer before the read is given up on. */
+export const INSPECT_SECONDS = 90
 
 export const INSPECT_SCRIPT = `
 [ -f /var/lib/sbx/sbx.env ] && . /var/lib/sbx/sbx.env

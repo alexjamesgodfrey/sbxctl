@@ -33,7 +33,7 @@ export const pinOf = (configToml: string): string | undefined => {
 }
 
 /** The commit this sbxctl was started from, when it runs from a git checkout. */
-const ownCommit = (root: string) => {
+export const ownCommit = (root: string = resolve(import.meta.dir, "..", "..")) => {
   const r = spawnSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" })
   return r.status === 0 ? r.stdout.trim() : undefined
 }
