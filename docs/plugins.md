@@ -25,7 +25,7 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 | --- | --- | --- |
 | How many per profile | one | any number |
 | What it owns | compute: images, instances, running commands in them, snapshots, secrets | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
-| Built in | Modal, exe.dev, local Docker | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, docker, nvim, t3, rex, sleep |
+| Built in | Modal, exe.dev, AWS Nitro Sandboxes, local Docker | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, docker, nvim, t3, rex, sleep |
 | Written with | Effect (a service) | plain objects; no Effect needed |
 | Declares | the [capabilities](#capabilities-and-requires) it has | the capabilities it `requires` |
 
@@ -816,7 +816,8 @@ Dockerfile, start a container from it, run commands in it and snapshot its files
 [src/providers/docker/index.ts](../src/providers/docker/index.ts) is the short one to read (about a
 hundred lines); [src/providers/modal/index.ts](../src/providers/modal/index.ts) uses every capability;
 [src/providers/exe/index.ts](../src/providers/exe/index.ts) is one for a platform of lasting VMs, where
-an instance is its own snapshot and most capabilities are built from other things.
+an instance is its own snapshot and most capabilities are built from other things;
+[src/providers/nitro/index.ts](../src/providers/nitro/index.ts) targets AWS Nitro Sandboxes across EKS, ECS, and EC2.
 The contract is [src/core/provider.ts](../src/core/provider.ts).
 
 Unlike a plugin, a provider is written with Effect: a factory returns a `ProviderDefinition`, whose

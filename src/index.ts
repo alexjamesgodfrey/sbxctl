@@ -12,4 +12,14 @@ export { SandboxProvider, SbxError, NameInUse, type CreateRequest, type ExitSnap
 export { modal, type ModalOptions } from "./providers/modal/index.ts"
 export { dockerLocal, type DockerOptions } from "./providers/docker/index.ts"
 export { exe, type ExeOptions } from "./providers/exe/index.ts"
+export {
+  nitro,
+  type NitroBackend,
+  type NitroEc2Options,
+  type NitroEcsOptions,
+  type NitroEksOptions,
+  type NitroImageBuilder,
+  type NitroIsolation,
+  type NitroOptions,
+} from "./providers/nitro/index.ts"
 export * from "./plugins/index.ts"

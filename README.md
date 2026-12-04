@@ -924,17 +924,17 @@ by `sbx rm`, by that plugin, so remove it by hand if the plugin is gone from the
 The **provider** owns compute: images, instances, running commands in them, snapshots. A profile has one.
 Each provider declares what it can do, and each plugin declares what it can't work without:
 
-| Capability | What it is | Modal | exe.dev | local Docker | Needed by |
-| --- | --- | --- | --- | --- | --- |
-| `snapshots` | filesystem snapshots | yes | yes | yes | sleep and wake |
-| `egress.headerInjection` | request headers set from a secret, outside the sandbox | yes | yes | no | github, egress headers, codex with an API key |
-| `secrets` | named secrets stored with the provider | yes | yes | no | github, aws, codex with an API key |
-| `sidecars` | containers next to the sandbox, with their own secrets | yes | yes | no | aws |
-| `sidecars.identity` | a sidecar gets an OIDC identity token of its own | yes | yes | no | aws with a role |
-| `runtime.vm` | a full VM with its own kernel | yes | always | no | docker |
-| `registry` | a store everyone using the account sees | yes | yes | yes | shared profiles |
-| `tunnels` | public HTTPS to a port | yes | no | no | |
-| `connectTokens` | short-lived tokens through the provider's proxy to one port | yes | yes | no | ssh |
+| Capability | What it is | Modal | exe.dev | AWS Nitro | local Docker | Needed by |
+| --- | --- | --- | --- | --- | --- | --- |
+| `snapshots` | filesystem snapshots | yes | yes | yes | yes | sleep and wake |
+| `egress.headerInjection` | request headers set from a secret, outside the sandbox | yes | yes | yes | no | github, egress headers, codex with an API key |
+| `secrets` | named secrets stored with the provider | yes | yes | yes | no | github, aws, codex with an API key |
+| `sidecars` | containers next to the sandbox, with their own secrets | yes | yes | yes | no | aws |
+| `sidecars.identity` | a sidecar gets an OIDC identity token of its own | yes | yes | yes | no | aws with a role |
+| `runtime.vm` | a full VM with its own kernel | yes | always | always | no | docker |
+| `registry` | a store everyone using the account sees | yes | yes | yes | yes | shared profiles |
+| `tunnels` | public HTTPS to a port | yes | no | no | no | |
+| `connectTokens` | short-lived tokens through the provider's proxy to one port | yes | yes | yes | no | ssh |
 
 - **Modal** (`[profiles.P.modal]`, or `modal({ profile, environment, app })`). Credentials
   come from a profile in `~/.modal.toml`. Instances are created in the Modal app `sbx` of the environment
@@ -942,6 +942,12 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 - **exe.dev** (`[profiles.P.exe]`, or `exe({ sshKey, app, placement, pool, disk, llm })`): sandboxes are
   VMs of your [exe.dev](https://exe.dev) account. The same plugins work as on Modal; see
   [exe.dev](#exedev) below for how, and for changing a profile from one to the other.
+- **AWS Nitro Sandboxes** (`[profiles.P.nitro]`, or `nitro({ backend, ... })`): hardware-isolated
+  microVMs powered by the AWS Nitro System across **Amazon EKS** (`isolated-sandbox` /
+  `confidential-sandbox`), **Amazon ECS Managed Instances** (`ISOLATED_SANDBOX` /
+  `CONFIDENTIAL_SANDBOX`), and **Direct Amazon EC2** (`containerd-shim-nitro-sandbox-v2` or
+  Firecracker v1.18+ on `/dev/nitro_enclaves`). Uses AWS Secrets Manager (`secrets`), SSM Parameter
+  Store (`registry`), sibling/host egress proxies, and EBS/ext4 snapshots.
 - **Local Docker** (`dockerLocal()`, in `sbxctl.config.ts` only): a sandbox runs as a container named
   `sbx-<name>` on this machine, and a snapshot is a committed image. It costs nothing and needs no account,
   so it is for trying sbxctl out and for testing plugins. What works: the whole lifecycle (create, run,

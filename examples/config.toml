@@ -29,6 +29,23 @@ environment = "dev"
 # ssh_key = "~/.ssh/exe_dev_sbx"                # a key registered with your exe.dev account
 # llm = false                                   # exe.dev's model gateway: off every VM of the account
 
+# Or AWS Nitro Sandboxes (`backend = "eks"`, `"ecs"`, or `"ec2"`):
+# [profiles.work]
+# provider = "nitro"
+# [profiles.work.nitro]
+# backend = "eks"                               # "eks", "ecs", or "ec2"
+# region = "us-west-2"
+# isolation = "isolated"                        # or "confidential"
+# cluster = "dev-cluster"                       # EKS/ECS cluster name
+# namespace = "sbx"                             # EKS namespace (default: "sbx")
+# # For ECS Managed Instances:
+# # capacity_provider = "nitro-managed"
+# # subnets = ["subnet-0123456789abcdef0"]
+# # execution_role_arn = "arn:aws:iam::123456789012:role/ecsTaskExecutionRole"
+# # For direct EC2 (`containerd` or `firecracker` over SSH/SSM):
+# # host = "i-0123456789abcdef0"                # or IP/hostname for SSH
+# # ec2_runtime = "containerd"                  # or "firecracker"
+
 [profiles.work.sandbox]
 repo = "acme/app"                               # default for `sbx up NAME -p work`
 docker = true                                   # Docker in every sandbox; also selects runtime = "vm"
