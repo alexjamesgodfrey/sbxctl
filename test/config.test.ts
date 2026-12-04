@@ -329,7 +329,9 @@ describe("config.toml", () => {
     // Saying "vm" as well is fine; any other runtime is a contradiction.
     expect(root(BASE + '[profiles.a.sandbox]\ndocker = true\nruntime = "vm"\n').profile("a").settings.runtime).toBe("vm")
     expect(refusal(() => root(BASE + '[profiles.a.sandbox]\ndocker = true\nruntime = "gvisor"\n').profile("a"))).toBe('profile a: [sandbox] docker = true needs runtime = "vm", not "gvisor"')
-    expect(refusal(() => root(BASE + '[profiles.a.models]\ncodex_auth = "key"\n').profile("a"))).toBe('profile a: [models] codex_auth is "proxy" or "api-key", not "key"')
+    expect(refusal(() => root(BASE + '[profiles.a.codex]\nauth = "key"\n').profile("a"))).toBe('profile a: [codex] auth is "proxy" or "api-key", not "key"')
+    // Under the name it had before, too.
+    expect(refusal(() => root(BASE + '[profiles.a.models]\ncodex_auth = "key"\n').profile("a"))).toBe('profile a: [codex] auth is "proxy" or "api-key", not "key"')
     // Without docker a runtime is just a setting.
     expect(root(BASE + '[profiles.a.sandbox]\nruntime = "gvisor"\n').profile("a").settings.runtime).toBe("gvisor")
 
@@ -403,6 +405,59 @@ describe("config.toml", () => {
       'profile a: [sleep] can\'t ignore "pane dev": a source is a name such as "pane:dev", "t3" or "tty:*"',
     )
     expect(refusal(() => root(BASE + '[profiles.a.sleep]\nignore = "pane:dev"\n').profile("a"))).toBe("profile a: [sleep] ignore and keep_awake are lists")
+  })
+
+  test("each agent has a section of its own, and the names its settings had before still work", async () => {
+    /** The agents a profile gets: how each is started, and the secret Codex's key is read from. */
+    const agents = async (text: string) => {
+      const profile = root(text).profile("a")
+      const engine = await engineWith(profile, ["codex", "claude"])
+      const egress = (await Effect.runPromise(engine.plan("x"))).spec.egress.filter((rule) => rule.domain === "api.openai.com")
+      return { commands: engine.context.registry.agents.map((a) => a.command), secret: egress[0]?.secret }
+    }
+    expect(await agents(BASE)).toEqual({ commands: ["codex -m gpt-6.2-sol", "claude --model claude-opus-5-5"], secret: undefined })
+    expect(await agents(BASE + '[profiles.a.codex]\nmodel = "gpt-new"\nauth = "api-key"\nsecret = "team-openai"\n[profiles.a.claude]\nenabled = false\n')).toEqual({
+      commands: ["codex -m gpt-new"],
+      secret: "team-openai",
+    })
+    expect(await agents(BASE + '[profiles.a.claude]\nmodel = "claude-new"\n[profiles.a.codex]\nenabled = false\n')).toEqual({ commands: ["claude --model claude-new"], secret: undefined })
+    // The same four settings of Codex and two of Claude, where they were before.
+    const before = '[profiles.a.welcome]\ncodex_model = "gpt-old"\nclaude_model = "claude-old"\n[profiles.a.models]\ncodex_auth = "api-key"\nopenai_secret = "old-openai"\n'
+    expect(await agents(BASE + before)).toEqual({ commands: ["codex -m gpt-old", "claude --model claude-old"], secret: "old-openai" })
+    expect((await agents(BASE + "[profiles.a.agents]\nclaude = false\n")).commands).toEqual(["codex -m gpt-6.2-sol"])
+    expect((await agents(BASE + "[profiles.a.agents]\ncodex = false\n")).commands).toEqual(["claude --model claude-opus-5-5"])
+    // The other settings of those sections are untouched by the move.
+    const mixed = root(BASE + '[profiles.a.welcome]\ncodex_model = "gpt-old"\nprompt = "hi"\n[profiles.a.models]\ncodex_auth = "api-key"\nopenai_base_url = "https://models:8318/v1"\n').profile("a")
+    expect(mixed.settings.welcome.prompt).toBe("hi")
+    expect(ids(mixed)).toContain("models")
+  })
+
+  test("an old name and a new one for the same setting: the later layer wins, and in one layer the new name", async () => {
+    const codex = async (text: string) => {
+      const profile = root(text).profile("a")
+      if (!ids(profile).includes("codex")) return "off"
+      return (await engineWith(profile, ["codex"])).context.registry.agents[0]!.command
+    }
+    // A profile's setting wins over [defaults], whichever name each uses.
+    expect(await codex(BASE + '[defaults.codex]\nmodel = "from-defaults"\n[profiles.a.welcome]\ncodex_model = "from-profile"\n')).toBe("codex -m from-profile")
+    expect(await codex(BASE + '[defaults.welcome]\ncodex_model = "from-defaults"\n[profiles.a.codex]\nmodel = "from-profile"\n')).toBe("codex -m from-profile")
+    expect(await codex(BASE + "[defaults.agents]\ncodex = false\n[profiles.a.codex]\nenabled = true\n")).toBe("codex -m gpt-6.2-sol")
+    expect(await codex(BASE + "[defaults.codex]\nenabled = true\n[profiles.a.agents]\ncodex = false\n")).toBe("off")
+    // Both in one layer: the section of its own is the one that counts.
+    expect(await codex(BASE + '[profiles.a.welcome]\ncodex_model = "old-name"\n[profiles.a.codex]\nmodel = "new-name"\n')).toBe("codex -m new-name")
+    expect(await codex(BASE + "[profiles.a.agents]\ncodex = false\n[profiles.a.codex]\nenabled = true\n")).toBe("codex -m gpt-6.2-sol")
+  })
+
+  test("settings are shown under today's names, wherever they were written", () => {
+    const settings = root(BASE + '[defaults.welcome]\ncodex_model = "gpt-old"\n[profiles.a.agents]\nclaude = false\n[profiles.a.models]\ncodex_auth = "api-key"\n').describe!("a")
+    const section = (name: string) => Object.fromEntries((settings.sections.find((s) => s.name === name)?.entries ?? []).map((e) => [e.key, `${JSON.stringify(e.value)} (${e.from})`]))
+    expect(section("codex")).toEqual({ enabled: "true (default)", model: '"gpt-old" (your defaults)', auth: '"api-key" (yours)', secret: '"sbx-openai" (default)' })
+    expect(section("claude")).toEqual({ enabled: "false (yours)", model: '"claude-opus-5-5" (default)' })
+    expect(settings.sections.map((s) => s.name)).not.toContain("agents")
+    expect(Object.keys(section("welcome"))).toEqual(["enabled", "prompt", "threads"])
+    expect(Object.keys(section("models"))).toEqual(["anthropic_base_url", "openai_base_url", "tailnet_forwards", "key_secret"])
+    // A file is read, never rewritten: the text of a layer is as it was.
+    expect(DEFAULTS.agents).toBeUndefined()
   })
 
   test("sections switch the built-in plugins on and off", () => {

@@ -61,14 +61,17 @@ export const DEFAULTS: Record<string, Section> = {
   // provider's proxy, with nothing to install and nothing public (needs connect tokens).
   tailscale: { enabled: false, tailnet: "", tag: "", hostname_prefix: "", oauth_file: "" },
   ssh: { enabled: false, relay_port: 2222 },
-  agents: { claude: true, codex: true },
+  // The coding agents, each in a section of its own. model: for its first-boot pane and thread.
+  // [codex] auth: "proxy" (through your model proxy, like Claude; see [models]) or "api-key"
+  // (straight to OpenAI, with the key in the provider secret `secret`, added at the egress:
+  // `sbx secret openai`).
+  codex: { enabled: true, model: "gpt-6.2-sol", auth: "proxy", secret: "sbx-openai" },
+  claude: { enabled: true, model: "claude-opus-5-5" },
   extra_tailnet: { name: "", tag: "", oauth_file: "", ssh: [] },
   // Your model proxy. On the tailnet (tailnet_forwards), the tailnet policy is what lets sandboxes
   // in; elsewhere (a public address), key_secret names the provider secret whose SBX_MODELS_KEY
-  // is added to requests to the proxy at the egress (`sbx secret models`). codex_auth: "proxy"
-  // (through it, like Claude) or "api-key" (straight to OpenAI, with the key in openai_secret
-  // added at the egress).
-  models: { anthropic_base_url: "", openai_base_url: "", tailnet_forwards: [], key_secret: "", codex_auth: "proxy", openai_secret: "sbx-openai" },
+  // is added to requests to the proxy at the egress (`sbx secret models`).
+  models: { anthropic_base_url: "", openai_base_url: "", tailnet_forwards: [], key_secret: "" },
   editor: { lazyvim: true, nvim_version: "0.12.4", lazygit_version: "0.67.0", nvim_config: "~/.config/nvim" },
   // enabled = false: no T3 server in sandboxes. app = false: leave T3 Code on this machine alone
   // (no pairing), for yourself, while sandboxes keep their T3 server.
@@ -78,7 +81,7 @@ export const DEFAULTS: Record<string, Section> = {
   // in place of [sandbox] ports, and [preview.repo.<name>] panes in place of the repo's own.
   // wake_url: where `sbx doorman` runs, for links that wake a sleeping preview.
   preview: { idle_minutes: 0, repo: {}, wake_url: "" },
-  welcome: { enabled: true, prompt: "hello world", threads: true, claude_model: "claude-opus-5-5", codex_model: "gpt-6.2-sol" },
+  welcome: { enabled: true, prompt: "hello world", threads: true },
   // per_person: each person acts on GitHub as themselves (their `gh auth token`), swapped in at
   // the edge (needs [aws]); otherwise everyone acts with the token in secret.
   github: { enabled: false, secret: "sbx-github", per_person: false },
@@ -113,6 +116,42 @@ export const DEFAULTS: Record<string, Section> = {
 }
 
 const isTable = (v: unknown): v is Section => typeof v === "object" && v !== null && !Array.isArray(v)
+
+/**
+ * Settings that moved to a section of their own, as [old section, old key, section, key]. The old
+ * names still work: each gives its value to the new one, layer by layer, unless that same layer
+ * sets the new one too. A later layer wins over an earlier one whichever name either uses.
+ */
+const MOVED: ReadonlyArray<readonly [string, string, string, string]> = [
+  ["agents", "codex", "codex", "enabled"],
+  ["welcome", "codex_model", "codex", "model"],
+  ["models", "codex_auth", "codex", "auth"],
+  ["models", "openai_secret", "codex", "secret"],
+  ["agents", "claude", "claude", "enabled"],
+  ["welcome", "claude_model", "claude", "model"],
+]
+
+/** One layer of settings (a profile's sections, or [defaults]) under today's names. */
+export const renamed = (layer: Section): Section => {
+  const out: Section = structuredClone(layer)
+  for (const [from, old, to, key] of MOVED) {
+    if (!isTable(out[from]) || out[from][old] === undefined) continue
+    const value = out[from][old]
+    delete out[from][old]
+    if (!Object.keys(out[from]).length) delete out[from]
+    if (out[to] === undefined) out[to] = {}
+    if (isTable(out[to]) && out[to][key] === undefined) out[to][key] = value
+  }
+  return out
+}
+
+/** A config.toml as read, with every layer under today's names. */
+const read = (path: string): Section => {
+  const file = parse(readFileSync(path, "utf8")) as Section
+  if (isTable(file.defaults)) file.defaults = renamed(file.defaults)
+  if (isTable(file.profiles)) for (const [name, profile] of Object.entries(file.profiles)) if (isTable(profile)) file.profiles[name] = renamed(profile)
+  return file
+}
 
 /**
  * Settings that only change what happens on your own machine, never what a sandbox is: which
@@ -190,7 +229,7 @@ const merge = (base: Section, over: Section): Section => {
 
 /** One profile's sections, layered. */
 export const layered = (file: Section, name: string): Record<string, Section> =>
-  merge(merge(DEFAULTS, file.defaults ?? {}), file.profiles?.[name] ?? {}) as Record<string, Section>
+  merge(merge(DEFAULTS, renamed(file.defaults ?? {})), renamed(file.profiles?.[name] ?? {})) as Record<string, Section>
 
 /** The plugins and settings a profile's sections stand for. */
 export const profileInput = (name: string, c: Record<string, Section>): ProfileInput => {
@@ -227,7 +266,6 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   if (!Array.isArray(rest.ignore) || !Array.isArray(rest.keep_awake)) refuse("[sleep] ignore and keep_awake are lists")
   const xt = c.extra_tailnet!
   const models = c.models!
-  if (!["proxy", "api-key"].includes(models.codex_auth)) refuse(`[models] codex_auth is "proxy" or "api-key", not "${models.codex_auth}"`)
   const hasProxy = models.anthropic_base_url || models.openai_base_url || models.tailnet_forwards.length
   const browseOn = c.browse!.enabled === true
   const servers = c.mcp!.servers
@@ -296,8 +334,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
           browse({ ...(c.browse!.version ? { version: String(c.browse!.version) } : {}), lend: c.browse!.lend, ...(c.browse!.context ? { context: c.browse!.context } : {}) }),
         ),
       // Agents in the order of the first-boot layout, top to bottom.
-      c.agents!.codex && codex({ model: c.welcome!.codex_model, auth: models.codex_auth, secret: models.openai_secret }),
-      c.agents!.claude && claude({ model: c.welcome!.claude_model }),
+      c.codex!.enabled && checked("[codex]", () => codex({ model: c.codex!.model, auth: c.codex!.auth, secret: c.codex!.secret })),
+      c.claude!.enabled && claude({ model: c.claude!.model }),
       c.editor!.lazyvim && lazyvim({ nvimVersion: c.editor!.nvim_version, lazygitVersion: c.editor!.lazygit_version, config: c.editor!.nvim_config }),
       // T3 before Rex: clients are introduced in this order, and T3's pairing is the one to see first.
       c.t3!.enabled !== false &&
@@ -431,7 +469,7 @@ export const withSetting = (text: string, profile: string, key: string, literal:
 }
 
 export const tomlRoot = (path: string): Root => {
-  const file = parse(readFileSync(path, "utf8")) as Section
+  const file = read(path)
   const names = Object.keys(file.profiles ?? {})
   for (const name of names) {
     if (!PROFILE_RE.test(name)) throw new SbxError({ message: `${path}: profile name "${name}" must be lowercase letters, digits, dashes (max 20)` })
@@ -465,7 +503,7 @@ export const tomlRoot = (path: string): Root => {
  * `user` is null on a machine without one, where a repo's profile has to stand by itself.
  */
 export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Readonly<Record<string, string>> = {}): Root => {
-  const file = parse(readFileSync(source.file, "utf8")) as Section
+  const file = read(source.file)
   const names = Object.keys(file.profiles ?? {})
   for (const name of names) {
     if (!PROFILE_RE.test(name)) throw new SbxError({ message: `${source.file}: profile name "${name}" must be lowercase letters, digits, dashes (max 20)` })

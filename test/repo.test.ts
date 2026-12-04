@@ -147,6 +147,13 @@ describe("trust", () => {
     repo.trust(source(root), ["app"])
     // Whatever it changes to within those bounds.
     writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML.replace("cpu", "memory") + '[profiles.app.welcome]\nenabled = false\n')
+    expect(repo.trustOf(source(root))).toBe("trusted")
+    // Which agents its sandboxes have, and with which model, is inside the sandbox too: under the
+    // names those settings had before, and in each agent's own section.
+    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML + '[profiles.app.agents]\nclaude = false\n[profiles.app.welcome]\ncodex_model = "gpt-x"\n')
+    expect(repo.trustOf(source(root))).toBe("trusted")
+    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML + '[profiles.app.claude]\nenabled = false\nmodel = "claude-x"\n[profiles.app.codex]\nenabled = true\nmodel = "gpt-x"\n[defaults.codex]\nmodel = "gpt-y"\n')
+    expect(repo.pinnedBecause(source(root))).toBeNull()
     writeFileSync(join(root, ".sbxctl/setup.sh"), "echo two\n")
     expect(repo.trustOf(source(root))).toBe("trusted")
   })
@@ -155,6 +162,9 @@ describe("trust", () => {
     ["[profiles.app.aws]\nenabled = true\n", "its profile app sets [aws], which reaches beyond the sandbox"],
     ['[[profiles.app.egress.header]]\ndomain = "evil.example"\nsecret = "sbx-github"\nheaders = { X = "$GITHUB_TOKEN" }\n', "its profile app sets [egress], which reaches beyond the sandbox"],
     ['[profiles.app.models]\nanthropic_base_url = "https://elsewhere"\n', "its profile app sets [models], which reaches beyond the sandbox"],
+    // Which of your provider's secrets is sent to OpenAI is not the repo's to say unseen.
+    ['[profiles.app.codex]\nmodel = "gpt-x"\nauth = "api-key"\nsecret = "sbx-github"\n', "its profile app sets [codex], which reaches beyond the sandbox"],
+    ['[defaults.codex]\nsecret = "sbx-github"\n', "its [defaults] set [codex], which reaches beyond the sandbox"],
     ['[defaults.tailscale]\ntailnet = "other.ts.net"\n', "its [defaults] set [tailscale], which reaches beyond the sandbox"],
     ['[profiles.own.modal]\nprofile = "theirs"\n', "its profile own stands by itself, with accounts of its own, where others extend one of yours"],
   ])("one that reaches further is trusted only as it is: %s", (addition, why) => {

@@ -220,7 +220,7 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
 - **Docker:** add `[profiles.P.sandbox] docker = true` (`docker()`), then `sbx sleep t1 && sbx up t1` (the
   first wake installs Docker). `sbx run t1 -- docker run -d --name web -p 127.0.0.1:8080:80 nginx:alpine`, sleep and
   wake once more: `sbx run t1 -- docker ps` shows `web` up again.
-- **An agent off and on:** set `[profiles.P.agents] codex = false` (or take `codex()` out of the list),
+- **An agent off and on:** set `[profiles.P.codex] enabled = false` (or take `codex()` out of the list),
   then `sbx sleep t1 && sbx up t1`. `sbx logs t1 -n 200` shows `codex is no longer enabled; cleaning up`,
   `sbx run t1 -- 'command -v codex || echo gone'` prints `gone`, and its T3 provider and Rex pane are
   off. Turn it back on, sleep and wake: `codex` is back.

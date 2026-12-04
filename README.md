@@ -75,8 +75,8 @@ The built-in ones:
 | github | credential | your GitHub token, added to requests at the egress; or, `per_person`, everyone as themselves (their `gh auth token`, added by the edge) | `[github] enabled = true`, `per_person` | `github({ perPerson })` | `egress.headerInjection`, `secrets`; per person: `sidecars`, `secrets` and the aws plugin |
 | aws | credential | the edge sidecar that re-signs AWS requests | `[aws] enabled = true`, `[edge]` | `aws({ roleArn })` | `sidecars`, `secrets`; with a role also `sidecars.identity` |
 | egress-`<domain>` | credential | headers from a secret, set on requests to one domain | `[[egress.header]]` | `egressHeader({…})` | `egress.headerInjection` |
-| codex | harness | Codex, through the model proxy or with an API key added at the egress | `[agents] codex` (on), `[models] codex_auth` | `codex()` | with an API key: `egress.headerInjection`, `secrets` |
-| claude | harness | Claude Code, through the model proxy | `[agents] claude` (on) | `claude()` | |
+| codex | harness | Codex, through the model proxy or with an API key added at the egress | `[codex] enabled` (on), `model`, `auth`, `secret` | `codex({ model, auth, secret })` | with an API key: `egress.headerInjection`, `secrets` |
+| claude | harness | Claude Code, through the model proxy | `[claude] enabled` (on), `model` | `claude({ model })` | |
 | mcp | tool | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
 | browse | tool | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
 | docker | tool | Docker Engine with buildx and compose, on the VM runtime | `[sandbox] docker = true` | `docker()` | `runtime.vm` |
@@ -373,8 +373,8 @@ credentials, and a `config.ts` is code that runs on your machine. sbx therefore 
 `sbx trust`, run in the repo (`sbx trust --revoke` takes it back):
 
 - A `config.toml` whose profiles all extend one of yours and set only `[sandbox]`, `[repo.*]`,
-  `[preview]`, `[sleep]`, `[welcome]`, `[agents]` and `shared` is trusted once, for the clone
-  and its worktrees. It can change freely within that: none of it reaches your accounts. Which of your
+  `[preview]`, `[sleep]`, `[welcome]`, `[claude]`, `[codex] enabled` and `model`, and `shared` is
+  trusted once, for the clone and its worktrees. It can change freely within that: none of it reaches your accounts. Which of your
   profiles it builds on is part of what you agreed to, since that is whose credentials its sandboxes
   act with: if it comes to name another one, or brings a new profile, sbx asks again.
 - Anything else is trusted as it is: a `config.ts`, or a `config.toml` that brings its own provider,
@@ -627,7 +627,7 @@ A new sandbox opens ready to use (`[welcome]`, on by default):
 - **Rex session named after the sandbox:** the enabled agents stacked on the left (Codex above Claude),
   each sent `prompt`; nvim in the repo fills the right half, with any [repo panes](#repo-panes) under it.
 - **T3:** a "Hello from Claude" and/or "Hello from Codex" thread, each sent `prompt`
-  (`[welcome] claude_model`, `codex_model`; `threads = false` skips them).
+  with that agent's `model` (`[claude] model`, `[codex] model`; `[welcome] threads = false` skips them).
 - **Repos:** `[sandbox] repo` is the main repo when `sbx up NAME` has no `--repo`; `repos` are cloned
   next to it into `/work/<name>`, through the profile's GitHub token, and each becomes a T3 project.
   A repo is `owner/name` on GitHub or a git URL. `--branch B` checks that branch out, creating it if the
@@ -639,12 +639,31 @@ In `sbxctl.config.ts`: `welcome: { enabled, prompt }`, `claude({ model })`, `cod
 
 ## Agents
 
-`[agents] claude` / `codex` turn an agent on or off per profile (in `sbxctl.config.ts`, list `claude()`
-and `codex()` or leave them out). Off removes its CLI from the sandbox's `PATH`, disables its T3 provider,
-closes its Rex pane and skips its credentials; turning it back on restores it on the next boot.
-`[models] codex_auth = "api-key"` (`codex({ auth: "api-key" })`) sends Codex straight to api.openai.com
-with a key stored as Modal Secret `sbx-openai` (`sbx secret openai -p P`), added at the egress; the default
-`"proxy"` uses the model proxy like Claude.
+Each agent has a section of its own:
+
+```toml
+[profiles.work.codex]
+enabled = true            # the default
+model = "gpt-6.2-sol"     # for its first-boot pane and thread
+auth = "proxy"            # or "api-key"
+secret = "sbx-openai"     # for "api-key": the provider secret that holds the key
+
+[profiles.work.claude]
+enabled = true
+model = "claude-opus-5-5"
+```
+
+`enabled` turns an agent on or off per profile (in `sbxctl.config.ts`, list `claude()` and `codex()` or
+leave them out). Off removes its CLI from the sandbox's `PATH`, disables its T3 provider, closes its Rex
+pane and skips its credentials; turning it back on restores it on the next boot.
+`[codex] auth = "api-key"` (`codex({ auth: "api-key" })`) sends Codex straight to api.openai.com with a
+key stored as the provider secret `sbx-openai` (`sbx secret openai -p P`), added at the egress; the
+default `"proxy"` uses the model proxy like Claude.
+
+These settings were spread over three sections before, and those names still work: `[agents] codex` and
+`claude` (now `enabled`), `[welcome] codex_model` and `claude_model` (now `model`), `[models] codex_auth`
+and `openai_secret` (now `[codex] auth` and `secret`). Where a file gives both names for one setting, the
+agent's own section counts. `sbx profile settings` shows them under today's names.
 
 ## MCP servers
 
@@ -875,7 +894,7 @@ preferences, which a Rex update could change.
   Statically linked Go binaries skip NSS, so common endpoints for the region are also listed in
   `/etc/hosts`. Anything that bypasses both reaches AWS with placeholder keys and fails.
   Not supported yet: presigned URLs made inside the sandbox, and S3's signed streaming uploads.
-- **OpenAI (optional)**: with `codex_auth = "api-key"`, the egress policy adds the key to requests to
+- **OpenAI (optional)**: with `[codex] auth = "api-key"`, the egress policy adds the key to requests to
   api.openai.com.
 - **Anything else that takes a token in a header**: `[[egress.header]]` (`egressHeader({…})`) does for one
   domain what the GitHub plugin does, from a Modal Secret you create. An [MCP server](#mcp-servers) with
@@ -1114,7 +1133,7 @@ what is missing, with the command that fixes it.
 sbx secret github -p P < token                  # your GitHub token, on stdin
 sbx init -p P                                   # AWS: the edge CA; its key lives only in P's Modal environment
 sbx aws-setup -p P --aws-profile <aws-profile>  # AWS: OIDC provider + role; prints the role_arn to set
-sbx secret openai -p P < key                    # only for codex_auth = "api-key"
+sbx secret openai -p P < key                    # only for [codex] auth = "api-key"
 sbx doctor -p P                                 # repeat until it says ready
 ```
 `sbx secret github -p P --from-profile Q` copies a token another profile already has.
