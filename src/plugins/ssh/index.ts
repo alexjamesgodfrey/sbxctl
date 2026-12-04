@@ -22,7 +22,7 @@
  *     the forwarder, so that neither can take the other down.
  */
 import { spawn, spawnSync } from "node:child_process"
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { homedir, hostname } from "node:os"
 import { join } from "node:path"
@@ -256,8 +256,12 @@ const end = (pid: number) => {
   }
 }
 
-/** How many times in a row the lender's ssh may fail at once before it gives up. */
-const LEND_TRIES = 6
+/**
+ * How long the lender waits before it connects again, after `quick` connections in a row that
+ * ended at once (a socket that can't be made, a machine that is offline): longer each time, and
+ * never more than a minute.
+ */
+export const lendWait = (quick: number) => (quick ? Math.min(10_000 * quick, 60_000) : 2000)
 
 export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): SandboxPlugin => {
   const relayPort = options.relayPort ?? 2222
@@ -439,10 +443,18 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         const lent: Array<{ name: string; port: number; close: () => void | Promise<void> }> = []
         let child: ReturnType<typeof spawn> | undefined
         let stopping = false
+        let wake = () => {}
         const stop = () => {
           stopping = true
           child?.kill("SIGTERM")
+          wake()
         }
+        /** Wait, but no longer than until this is told to stop. */
+        const pause = (ms: number) =>
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, ms)
+            wake = () => (clearTimeout(timer), resolve())
+          })
         process.on("SIGTERM", stop)
         process.on("SIGINT", stop)
         try {
@@ -485,12 +497,11 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
             child = undefined
             if (stopping) break
             log(`ssh ended (exit ${code})`)
+            // Like the forwarder, this goes on for as long as the sandbox is awake: a machine that
+            // was offline for a while lends again by itself once it is back.
             quick = Date.now() - t0 < 10_000 ? quick + 1 : 0
-            if (quick >= LEND_TRIES) {
-              log(`giving up after ${quick} tries; \`sbx up ${name}\` starts this again`)
-              break
-            }
-            await sleep(quick ? 10_000 : 2000)
+            await pause(lendWait(quick))
+            if (stopping) break
             const still = await ctx.open(name, { wake: false }).catch(() => "unknown" as const)
             if (still === null) {
               log(`${name} is asleep; done`)
@@ -531,6 +542,17 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
           end(lenderPid(sandbox))
           rmSync(lendPidPath(sandbox), { force: true })
           lend(ctx.profile.name, sandbox)
+        },
+        lending: () => {
+          try {
+            return readdirSync(join(sshDir(), "lend"))
+              .filter((file) => file.endsWith(".pid"))
+              .map((file) => file.slice(0, -4))
+              .filter((sandbox) => lenderPid(sandbox) > 0)
+              .sort()
+          } catch {
+            return []
+          }
         },
       }
     },

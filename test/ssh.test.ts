@@ -11,7 +11,7 @@ import { lendSocket, type GuestContribution, type Instance, type Lend, type Netw
 import { account } from "../src/core/shared.ts"
 import { github, personSecret } from "../src/plugins/github/index.ts"
 import { rex } from "../src/plugins/rex/index.ts"
-import { hostAlias, paths, ssh, sshDir } from "../src/plugins/ssh/index.ts"
+import { hostAlias, lendWait, paths, ssh, sshDir } from "../src/plugins/ssh/index.ts"
 
 const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
 process.env.HOME = HOME
@@ -287,6 +287,25 @@ describe("what a person's machine lends a sandbox", () => {
     plugin.register!({ ...context(), registry: reg } as ProfileContext)
     reg.network!.relend!("api")
     expect(lenders).toEqual(["team/api"])
+  })
+
+  test("a lender whose connection keeps ending at once waits longer each time, and goes on", () => {
+    expect([0, 1, 2, 5, 6, 7, 500].map(lendWait)).toEqual([2000, 10_000, 20_000, 50_000, 60_000, 60_000, 60_000])
+  })
+
+  test("the network says which sandboxes this machine lends to right now", () => {
+    const reg = registry()
+    ssh({}, { startLender: () => {} }).register!({ ...context(), registry: reg } as ProfileContext)
+    rmSync(join(sshDir(), "lend"), { recursive: true, force: true })
+    expect(reg.network!.lending!()).toEqual([])
+    mkdirSync(join(sshDir(), "lend"), { recursive: true })
+    // This process stands in for two lenders that run; the third one's process is gone.
+    writeFileSync(paths.lendPidPath("web"), JSON.stringify({ pid: process.pid }))
+    writeFileSync(paths.lendPidPath("api"), JSON.stringify({ pid: process.pid }))
+    writeFileSync(paths.lendPidPath("gone"), JSON.stringify({ pid: 0 }))
+    writeFileSync(join(sshDir(), "lend", "api.log"), "")
+    expect(reg.network!.lending!()).toEqual(["api", "web"])
+    rmSync(join(sshDir(), "lend"), { recursive: true, force: true })
   })
 })
 

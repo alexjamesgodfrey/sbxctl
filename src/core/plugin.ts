@@ -153,6 +153,8 @@ export interface NetworkInfo {
   /** For a network that carries the registry's `lends`: carry this machine's to a sandbox anew,
    * after what it offers that sandbox changed. */
   readonly relend?: (sandbox: string) => void
+  /** The sandboxes this machine's lends are being carried to right now, of every profile. */
+  readonly lending?: () => ReadonlyArray<string>
 }
 
 /** A port of the sandbox that people open from outside it: a dev server, a preview. */

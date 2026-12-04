@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process"
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir, userInfo } from "node:os"
 import { join } from "node:path"
-import type { GuestContribution, Instance, ProfileContext, Registry, SandboxContext } from "../src/core/plugin.ts"
+import type { CommandContext, GuestContribution, Instance, ProfileContext, Registry, SandboxContext } from "../src/core/plugin.ts"
 import { account } from "../src/core/shared.ts"
 import { browse } from "../src/plugins/browse/index.ts"
 import { addContext, browseDir, contexts, lendChoice, lends, relayOf, removeContext, setLendChoice, type Relay } from "../src/plugins/browse/local.ts"
@@ -19,7 +19,10 @@ afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 // The machine's own relay keeps its files here, for these tests.
 const OWN = join(TMP, "own")
 process.env.OPENCODE_BROWSER_HOME = OWN
-delete process.env.OPENCODE_BROWSER_PORT
+// Where the machine's own relay is looked for unless a test runs one: a port nothing listens on,
+// so that a relay this machine really has is never asked.
+const NO_RELAY = "9"
+process.env.OPENCODE_BROWSER_PORT = NO_RELAY
 
 const registry = (): Registry => ({ agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } })
 const context = (o: { name?: string; owner?: string; reg?: Registry; ports?: Array<{ name: string; port: number }> } = {}): SandboxContext =>
@@ -50,7 +53,10 @@ interface Seen {
   readonly authorization: string | null
   readonly body: string
 }
-const fakeRelay = (token: () => string, port = 0) => {
+const PAIRED = [{ id: "c1", name: "Chrome for agents", default: true, connected: true }]
+/** What a relay with no browser advises, as browse words it: for the machine it runs on. */
+const NOT_PAIRED = 'browse is installed but not paired. Run `browse install` again, or "browse pair".'
+const fakeRelay = (token: () => string, port = 0, paired: () => unknown[] = () => PAIRED) => {
   const seen: Seen[] = []
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -62,8 +68,17 @@ const fakeRelay = (token: () => string, port = 0) => {
       if (url.pathname === "/version") return Response.json({ version: "0.1.5" })
       if (request.headers.get("authorization") !== `Bearer ${token()}`) return Response.json({ error: "Missing or invalid browse relay token" }, { status: 401 })
       if (url.pathname === "/instructions") return Response.json({ instructions: "browse drives the user's browser." })
-      if (url.pathname === "/extension/status") return Response.json({ connected: true, browsers: [{ id: "c1", name: "Chrome for agents", default: true, connected: true }] })
-      if (url.pathname === "/tools/call") return Response.json({ content: [{ type: "text", text: `called ${JSON.parse(body).name}` }] })
+      const connected = paired().length > 0
+      const status = { connected, browsers: paired(), nextStep: connected ? null : NOT_PAIRED }
+      if (url.pathname === "/extension/status") return Response.json(status)
+      if (url.pathname === "/tools/call") {
+        const { name } = JSON.parse(body) as { name: string }
+        if (name === "status") return Response.json({ content: [{ type: "text", text: JSON.stringify(status) }] })
+        if (name === "execute" && !connected) return Response.json({ content: [{ type: "text", text: `Error: ${NOT_PAIRED}\n    at <anonymous> (execute.js:1:241)` }], isError: true })
+        if (name === "navigate" && !connected) return Response.json({ content: [{ type: "text", text: NOT_PAIRED }], isError: true })
+        if (name === "click") return Response.json({ content: [{ type: "text", text: "no element e9" }], isError: true })
+        return Response.json({ content: [{ type: "text", text: `called ${name}` }] })
+      }
       return Response.json([{ name: "tabs" }])
     },
   })
@@ -151,6 +166,78 @@ describe("which sandboxes a machine lends its browser to", () => {
     expect(await info({}, mine)).toEqual(["browse: your browser isn't lent to api, as you said (sbx browse attach api)"])
     await browse().removed!(mine)
     expect(lendChoice("team", "api")).toBeUndefined()
+  })
+
+  test("a relay with no browser connected: `sbx up`, attach, status and doctor say what to do about it", async () => {
+    setUp()
+    let paired: unknown[] = []
+    const relay = fakeRelay(() => "relay-secret", 0, () => paired)
+    process.env.OPENCODE_BROWSER_PORT = String(relay.port)
+    const reg = registry()
+    const relent: string[] = []
+    reg.network = { kind: "ssh", hostname: (s) => s, url: async () => "", relend: (sandbox) => void relent.push(sandbox) }
+    const plugin = browse({}, { command: () => "/somewhere/browse" })
+    const said: string[] = []
+    const attach = () =>
+      plugin.commands!.find((c) => c.name === "browse attach")!.run(
+        { profile: { name: "team" }, registry: reg, say: (m: string) => void said.push(m), open: async () => ({}) } as unknown as CommandContext,
+        { values: {}, positionals: ["api"] },
+      )
+    const status = async () => {
+      const printed: string[] = []
+      const log = console.log
+      console.log = (line: string) => void printed.push(line)
+      try {
+        await plugin.commands!.find((c) => c.name === "browse status")!.run({ registry: reg } as unknown as CommandContext, { values: {}, positionals: [] })
+      } finally {
+        console.log = log
+      }
+      return printed.join("\n")
+    }
+    try {
+      // It never had one.
+      expect(await plugin.info!(context(), {} as Instance)).toEqual(["browse: this machine's relay is lent to api, but no browser is connected to it right now (pair one: sbx browse pair)"])
+      await attach()
+      expect(said).toEqual(["your browser is lent to api", "no browser is connected to this machine's relay right now (pair one: sbx browse pair)"])
+      expect(await status()).toContain("browsers: none connected (pair one: sbx browse pair)")
+      // It has two, and neither is open: browse keeps their names with the relay.
+      writeFileSync(join(OWN, "browsers.json"), JSON.stringify({ a: { id: "work", name: "Chrome for agents" }, b: { id: "home", name: "Arc" }, c: {} }))
+      const open = "open the one you paired, Chrome for agents or Arc, or pair another: sbx browse pair"
+      expect(await plugin.info!(context(), {} as Instance)).toEqual([`browse: this machine's relay is lent to api, but no browser is connected to it right now (${open})`])
+      expect(await status()).toContain(`browsers: none connected (${open})`)
+      expect(await plugin.doctor!({} as ProfileContext)).toEqual([{ level: "fix", label: "browse (this machine's relay): no browser connected", fix: open }])
+      paired = PAIRED
+      said.length = 0
+      expect(await plugin.info!(context(), {} as Instance)).toEqual(["browse: your browser is lent to api (this machine's relay)"])
+      await attach()
+      expect(said).toEqual(["your browser is lent to api"])
+      expect(relent).toEqual(["api", "api"])
+    } finally {
+      relay.stop()
+      process.env.OPENCODE_BROWSER_PORT = NO_RELAY
+    }
+  })
+
+  test("status says which sandboxes the browser is lent to right now", async () => {
+    setUp()
+    const reg = registry()
+    let now: string[] = ["api", "web"]
+    reg.network = { kind: "ssh", hostname: (s) => s, url: async () => "", lending: () => now }
+    const status = browse({}, { command: () => "/somewhere/browse" }).commands!.find((c) => c.name === "browse status")!
+    const printed: string[] = []
+    const log = console.log
+    console.log = (line: string) => void printed.push(line)
+    try {
+      await status.run({ registry: reg } as unknown as CommandContext, { values: {}, positionals: [] })
+      now = []
+      await status.run({ registry: reg } as unknown as CommandContext, { values: {}, positionals: [] })
+      await status.run({ registry: registry() } as unknown as CommandContext, { values: {}, positionals: [] })
+    } finally {
+      console.log = log
+    }
+    expect(printed[0]).toContain("lent to: the sandboxes you made\nlent right now to: api, web")
+    expect(printed[1]).toContain("lent right now to: no sandbox")
+    expect(printed[2]).not.toContain("lent right now")
   })
 
   test("a profile that names a context lends that one, once it exists", async () => {
@@ -245,6 +332,32 @@ describe("the proxy a sandbox reaches", () => {
     }
   })
 
+  test("a relay with no browser: the agent is told whose computer to fix it on, not to run browse's setup here", async () => {
+    setUp()
+    let paired: unknown[] = []
+    const relay = fakeRelay(() => "relay-secret", 0, () => paired)
+    const ours = (theirs: string) => `Ask dana to open their browser. (browse there says: ${theirs})`
+    const { proxy, ask } = start({ ...relayOf(""), port: relay.port }, { noBrowser: ours })
+    const text = async (answer: Response) => ((await answer.json()) as { content: Array<{ text: string }>; isError?: boolean }).content[0]!.text
+    try {
+      expect(await text(await ask("/tools/call", call("navigate", { url: "https://example.com" })))).toBe(ours(NOT_PAIRED))
+      expect(await text(await ask("/tools/call", call("execute", { code: "await page.goto('https://example.com')" })))).toBe(`Error: ${ours(NOT_PAIRED)}\n    at <anonymous> (execute.js:1:241)`)
+      // The status tool's result is JSON in a string: the advice in it is replaced all the same.
+      expect(JSON.parse(await text(await ask("/tools/call", call("status"))))).toEqual({ connected: false, browsers: [], nextStep: ours(NOT_PAIRED) })
+      expect(await (await ask("/extension/status")).json()).toEqual({ connected: false, browsers: [], nextStep: ours(NOT_PAIRED) })
+      // Another error, and a call that works without a browser, are the relay's own.
+      expect(await text(await ask("/tools/call", call("click", { ref: "e9" })))).toBe("no element e9")
+      expect(await text(await ask("/tools/call", call("tabs")))).toBe("called tabs")
+      paired = PAIRED
+      expect(await (await ask("/extension/status")).json()).toEqual({ connected: true, browsers: PAIRED, nextStep: null })
+      expect(await text(await ask("/tools/call", call("navigate", { url: "https://example.com" })))).toBe("called navigate")
+      expect(await text(await ask("/tools/call", call("click", { ref: "e9" })))).toBe("no element e9")
+    } finally {
+      proxy.close()
+      relay.stop()
+    }
+  })
+
   test("a relay that was set up again has a new token: it is read again", async () => {
     setUp("old-secret")
     let token = "old-secret"
@@ -303,11 +416,13 @@ describe("the proxy a sandbox reaches", () => {
       expect(told.instructions).toContain(`You are working inside the sandbox "api", and this browser is not in it: it is ${account()}'s browser`)
       expect(told.instructions).toContain("web (port 3000 here) at http://localhost:3000")
       expect(told.instructions).toContain("label a tab they open sbx-api unless you give a group of your own")
+      expect(told.instructions).toContain("To upload a file of this sandbox, give `upload` its bytes")
+      expect(told.instructions).toContain(`If a tool says that no browser is connected or paired, that is for ${account()} to fix on their own computer: open the browser they paired with browse, or pair one with \`sbx browse pair\``)
       expect(told.instructions).toContain('`browse.navigate({ url, group: "sbx-api" })`')
     } finally {
       await lent!.close()
       relay.stop()
-      delete process.env.OPENCODE_BROWSER_PORT
+      process.env.OPENCODE_BROWSER_PORT = NO_RELAY
     }
   })
 })

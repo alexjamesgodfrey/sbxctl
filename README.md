@@ -226,8 +226,8 @@ A profile has one network, switched on by its section: how people reach its sand
     when the sandbox sleeps; `sbx up NAME` brings it back.
   - **A lender**, when your machine lends the sandbox something ([your browser](#the-browser)): a
     second connection of its own, which puts a socket in the sandbox that leads back to your
-    loopback. It ends and comes back with the sandbox like the forwarder, and neither can take the
-    other down.
+    loopback. It ends and comes back with the sandbox like the forwarder, reconnects by itself
+    after your machine was offline, and neither can take the other down.
 
   What the sandbox itself runs (its agents, T3, Rex and their panes) is shared by everyone who joins it.
 
@@ -663,9 +663,12 @@ requests to that host as they leave the sandbox, whoever in it makes them (the s
 are, so they are for things that aren't secret. The command of a stdio server must be in the sandbox:
 install it in `[sandbox] image` or a [setup script](#setup-scripts).
 
-The servers are written on every boot. One that is no longer registered is taken out again; servers
-you add yourself, with `claude mcp add` or in Codex's `config.toml` outside the marked block, are
-left alone. In a shared repo profile the servers are the repo's.
+The servers are written on every boot, and one that is no longer registered is taken out again. A
+server you add yourself inside a sandbox lasts for Claude (`claude mcp add --scope user`), which
+keeps what sbx didn't write. It does not last for Codex when sbx sets Codex's model provider (a
+model proxy, or an OpenAI key): its `config.toml` is then written anew on every boot, so what
+`codex mcp add` put there is gone after the next sleep. Add a server that should stay as
+`[mcp.servers.NAME]`. In a shared repo profile the servers are the repo's.
 
 ## The browser
 
@@ -704,6 +707,9 @@ so you can tell whose it is and close a sandbox's tabs at once (`browse tabs clo
 A tab that a script opens (`page.goto()` in `execute`) has no label unless the script gives one:
 browse has no way to set it from outside, so the agent is asked to.
 
+Files stay on their own side. A screenshot comes back into the sandbox; a path given to a tool is a
+path on your machine, so to upload a file of the sandbox an agent sends its bytes, and is told so.
+
 Whose browser, and for which sandboxes, is each person's own setting (also in a shared repo profile):
 
 | | |
@@ -712,7 +718,7 @@ Whose browser, and for which sandboxes, is each person's own setting (also in a 
 | `sbx browse attach NAME`, `sbx browse detach NAME` | lend it to one sandbox (a teammate's, say), or stop; applies at once, and is remembered |
 | `[browse] context` | which relay of yours is lent: by default the machine's own, which your own agents use too |
 | `sbx browse context add NAME`, `context ls`, `context rm NAME` | a relay of its own, with its own directory, port, token and pairings |
-| `sbx browse status`, `sbx browse pair` | what this machine has; pair another browser or browser profile |
+| `sbx browse status`, `sbx browse pair` | what this machine has, and which sandboxes its browser is lent to right now; pair another browser or browser profile |
 | `[browse] version` | the release of browse that sandboxes get, `"0.3.0"` say. Without it they have the one that was current when their image was built, which may be older than your machine's; the two need not match |
 
 **What a sandbox can touch.** Everything the lent relay can: one of browse's tools runs a script on

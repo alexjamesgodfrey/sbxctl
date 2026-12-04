@@ -203,6 +203,16 @@ export const browsers = async (relay: Relay): Promise<ReadonlyArray<Browser> | u
   }
 }
 
+/**
+ * The browsers a relay was paired with, by name, connected or not: [] when there are none, or
+ * when its record of them can't be read (it is browse's own file).
+ */
+export const paired = (relay: Relay): ReadonlyArray<string> => {
+  const known = readJson<Record<string, { name?: unknown }>>(join(relay.home, "browsers.json"), {})
+  if (!known || typeof known !== "object") return []
+  return Object.values(known).flatMap((b) => (b && typeof b.name === "string" && b.name ? [b.name] : []))
+}
+
 /** Run browse in the foreground with a relay's environment (its output is the person's to read). */
 export const runBrowse = (relay: Relay, args: ReadonlyArray<string>): Promise<number> =>
   new Promise((resolve, reject) => {
