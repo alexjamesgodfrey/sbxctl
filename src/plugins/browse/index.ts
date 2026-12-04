@@ -261,6 +261,8 @@ export const browse = (options: BrowseOptions = {}, overrides: BrowseOverrides =
   return {
     id: "browse",
     kind: "tool",
+    // A person's browser reaches the sandbox over the connection their machine keeps to it.
+    needs: ["lends"],
     register: (ctx) => {
       ctx.registry.mcpServers.push({ name: "browse", command: "/usr/local/bin/browse", args: ["mcp"] })
       ctx.registry.lends.push({
@@ -282,11 +284,6 @@ export const browse = (options: BrowseOptions = {}, overrides: BrowseOverrides =
       })
     },
     commands,
-    preflight: (ctx) => {
-      if (ctx.registry.network && !ctx.registry.network.relend) {
-        throw new Error(`browse needs a network that carries what machines lend: [ssh] enabled = true, not ${ctx.registry.network.kind}`)
-      }
-    },
     // After the profile's own layer, so that adding browse rebuilds nothing else.
     image: () => [
       {

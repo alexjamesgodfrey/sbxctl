@@ -229,9 +229,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   const models = c.models!
   if (!["proxy", "api-key"].includes(models.codex_auth)) refuse(`[models] codex_auth is "proxy" or "api-key", not "${models.codex_auth}"`)
   const hasProxy = models.anthropic_base_url || models.openai_base_url || models.tailnet_forwards.length
-  if (models.tailnet_forwards.length && !tailnet) refuse("[models] tailnet_forwards need [tailscale]")
   const browseOn = c.browse!.enabled === true
-  if (browseOn && !sshOn) refuse("[browse] needs [ssh] enabled = true: a person's browser is lent to a sandbox over their ssh connection")
   const servers = c.mcp!.servers
   if (!isTable(servers)) refuse("[mcp] servers is a table of servers: [mcp.servers.NAME]")
   if (c.github!.per_person && !c.aws!.enabled) refuse("[github] per_person = true needs [aws]: each person's token is added by the edge sidecar")

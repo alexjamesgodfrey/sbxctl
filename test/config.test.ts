@@ -263,10 +263,26 @@ describe("config.toml", () => {
     // Rex connects over either.
     expect(ids(ssh)).toContain("rex")
     expect(ids(tailnet)).toContain("rex")
+  })
+
+  test("a plugin's part that needs another network is refused when the profile is used, with the plugin named", async () => {
+    const modal = '[profiles.solo.modal]\nprofile = "m"\n'
+    const whyNot = (profile: ProfileConfig, only: ReadonlyArray<string>) =>
+      engineWith(profile, only).then(
+        () => "accepted",
+        (error: unknown) => (error as SbxError).message,
+      )
     // Without a tailnet there is nothing to forward a proxy's tailnet address over.
-    expect(refusal(() => root(modal + '[profiles.solo.ssh]\nenabled = true\n[profiles.solo.models]\nanthropic_base_url = "https://m.example.ts.net"\ntailnet_forwards = ["m.example.ts.net:443"]\n').profile("solo"))).toBe(
-      "profile solo: [models] tailnet_forwards need [tailscale]",
+    const forwards = root(modal + '[profiles.solo.ssh]\nenabled = true\n[profiles.solo.models]\nanthropic_base_url = "https://m.example.ts.net"\ntailnet_forwards = ["m.example.ts.net:443"]\n').profile("solo")
+    expect(await whyNot(forwards, ["ssh", "models"])).toBe(
+      'profile solo: the models plugin needs a private network that the sandbox joins ("forwards"). The ssh network doesn\'t offer that; the tailscale network does',
     )
+    // A person's browser is lent over their ssh connection.
+    const lent = root(BASE + "[profiles.a.browse]\nenabled = true\n").profile("a")
+    expect(await whyNot(lent, ["tailscale", "browse"])).toBe(
+      'profile a: the browse plugin needs a network that carries what people\'s machines lend ("lends"). The tailscale network doesn\'t offer that; the ssh network does',
+    )
+    expect(await whyNot(root(BASE + '[profiles.a.models]\nanthropic_base_url = "https://m.example.ts.net"\ntailnet_forwards = ["m.example.ts.net:443"]\n').profile("a"), ["tailscale", "models"])).toBe("accepted")
   })
 
   test("Modal credentials from a profile in ~/.modal.toml, or from a secret in AWS", () => {
@@ -669,9 +685,6 @@ describe("MCP servers and browse", () => {
     const engine = await engineWith(on, ["ssh", "browse"])
     expect(engine.context.registry.mcpServers).toEqual([{ name: "browse", command: "/usr/local/bin/browse", args: ["mcp"] }])
     expect(engine.context.registry.lends.map((l) => l.name)).toEqual(["browse"])
-    expect(refusal(() => root(BASE + "[profiles.a.browse]\nenabled = true\n").profile("a"))).toBe(
-      "profile a: [browse] needs [ssh] enabled = true: a person's browser is lent to a sandbox over their ssh connection",
-    )
     expect(refusal(() => root(ssh + '[profiles.solo.browse]\nenabled = true\nlend = "everyone"\n').profile("solo"))).toBe('profile solo: [browse] lend is "own", "all" or "off", not "everyone"')
   })
 

@@ -151,6 +151,36 @@ describe("making an engine", () => {
     expect(registered).toEqual(["fine", "needy"])
   })
 
+  test("a plugin that needs something of the network is refused when the profile's network doesn't offer it, or there is none", async () => {
+    const making2 = (plugins: ReadonlyArray<SandboxPlugin>) => making(plugins, {}, fakeProvider(), new state.Store(":memory:"))
+    const network = (kind: string, more: Record<string, unknown>): SandboxPlugin => ({
+      id: kind,
+      kind: "network",
+      register: (ctx) => void (ctx.registry.network = { kind, hostname: (s) => s, url: async () => "https://x", ...more }),
+    })
+    const overSsh = network("ssh", { ssh: { host: (s: string) => `sbx-${s}`, user: "me" }, relend: () => {} })
+    const tailnet = network("tailscale", { forwards: true })
+    const person: SandboxPlugin = { id: "person", kind: "tool", needs: ["ssh"] }
+    const lender: SandboxPlugin = { id: "lender", kind: "tool", needs: ["lends"] }
+    const proxy: SandboxPlugin = { id: "proxy", kind: "credential", needs: ["forwards"] }
+
+    // Whatever the order: a network announces itself in `register`, which runs for every plugin first.
+    expect((await setup([person, lender, overSsh])).engine.plugins.map((p) => p.id)).toEqual(["base", "person", "lender", "ssh"])
+    expect((await setup([tailnet, proxy])).engine.plugins.map((p) => p.id)).toEqual(["base", "tailscale", "proxy"])
+    expect(await refused(making2([tailnet, person]))).toBe(
+      'profile test: the person plugin needs people reaching the sandbox over ssh, each in an account of their own ("ssh"). The tailscale network doesn\'t offer that; the ssh network does',
+    )
+    expect(await refused(making2([tailnet, lender]))).toBe(
+      'profile test: the lender plugin needs a network that carries what people\'s machines lend ("lends"). The tailscale network doesn\'t offer that; the ssh network does',
+    )
+    expect(await refused(making2([overSsh, proxy]))).toBe(
+      'profile test: the proxy plugin needs a private network that the sandbox joins ("forwards"). The ssh network doesn\'t offer that; the tailscale network does',
+    )
+    expect(await refused(making2([lender]))).toBe(
+      'profile test: the lender plugin needs a network that carries what people\'s machines lend ("lends"). This profile has no network; the ssh network does',
+    )
+  })
+
   test("two plugins with one id are refused", async () => {
     const twin = (): SandboxPlugin => ({ id: "twin", kind: "tool" })
     expect(await refused(making([twin(), { id: "other", kind: "tool" }, twin()], {}, fakeProvider(), new state.Store(":memory:")))).toBe('profile test: two plugins are called "twin"')

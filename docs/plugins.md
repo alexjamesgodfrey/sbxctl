@@ -61,6 +61,7 @@ export const motd = (options: { text: string }): SandboxPlugin => ({
 | `id` | Unique within a profile (two plugins with one id are refused). Also the key of the plugin's [state](#plugin-state), and by convention the name of its guest steps. |
 | `kind` | Which question about a sandbox the plugin answers: `"network"` (how people reach it), `"credential"` (what it may use without the secret going inside), `"harness"` (which coding agent runs in it), `"client"` (which app on a person's machine it is added to), `"tool"` (what is in it for people or agents to use) or `"core"` (sbxctl's own behaviour, written as plugins). Shown by `sbx profile show`; only `"network"` changes what sbxctl does (a sandbox kept off people's apps, like a preview, still gets its network). |
 | `requires` | The provider [capabilities](#capabilities-and-requires) the plugin can't work without. |
+| `needs` | What the plugin can't work without from the profile's network: [`"ssh"`, `"lends"` or `"forwards"`](#what-a-plugin-needs-from-the-network). |
 
 `definePlugin(plugin)` returns its argument; use it when you want the object checked against the type
 without annotating a return type.
@@ -516,8 +517,8 @@ Three things to keep in mind:
 - Sockets, like accounts, say whose a thing is; they don't keep people apart, since everyone in a
   sandbox may use sudo. Default `offered` to the sandboxes the person made, and let them say
   otherwise.
-- A network that can't carry lends has no `network.relend`. A plugin that depends on one refuses
-  such a profile in `preflight`. Call `relend(sandbox)` after what you offer a sandbox changed;
+- A network that can't carry lends has no `network.relend`. A plugin that depends on one says
+  `needs: ["lends"]`, and such a profile is refused. Call `relend(sandbox)` after what you offer a sandbox changed;
   `network.lending()` names the sandboxes that lends are carried to right now, which is worth
   showing the person whose machine it is.
 - The network keeps a lend connected for as long as the sandbox is awake, also across a machine
@@ -553,6 +554,31 @@ A missing capability is a refusal, never a quiet downgrade. If your plugin has a
 `requires` from the options, as the built-in ones do: `aws` needs `sidecars.identity` only with a role,
 `codex` needs header injection only with an API key. For something optional, look at
 `ctx.provider.capabilities.has("…")` inside a hook instead.
+
+### What a plugin needs from the network
+
+Networks differ too, and `needs` is the same promise about them: the profile is refused, with the
+plugin named, when its network doesn't offer what the plugin lists, or when it has no network.
+
+| `needs` | What the network does | ssh | tailscale | How a network offers it |
+| --- | --- | --- | --- | --- |
+| `"ssh"` | people reach the sandbox over ssh, each in an account of their own, by a name their machine's ssh knows | yes | no | `network.ssh` |
+| `"lends"` | carries what people's machines [lend](#lends) the sandbox | yes | no | `network.relend` |
+| `"forwards"` | the sandbox joins a private network, where the registry's `forwards` are reached | no | yes | `network.forwards: true` |
+
+```ts
+needs: ["lends"],
+```
+
+```
+profile work: the browse plugin needs a network that carries what people's machines lend ("lends"). The tailscale network doesn't offer that; the ssh network does
+```
+
+It is checked once every plugin has registered, so the order of a profile's plugins doesn't matter. A
+network plugin doesn't list what it offers: it offers a feature by putting what stands for it in the
+`NetworkInfo` it registers, so it can't promise one it doesn't have. Compute `needs` from the options
+where only part of a plugin depends on the network: `models` needs `"forwards"` only when it is given
+tailnet addresses to forward.
 
 ## Plugin state
 

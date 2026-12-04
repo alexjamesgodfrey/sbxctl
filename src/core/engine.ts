@@ -16,7 +16,7 @@ import type {
   Awaitable, CommandContext, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
 } from "./plugin.ts"
 import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } from "./provider.ts"
-import { LEND_NAME_RE, MCP_NAME_RE, publishedPorts } from "./plugin.ts"
+import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, publishedPorts } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import { makeSharing, me } from "./shared.ts"
 import type { Kind, Sandbox, Store } from "./state.ts"
@@ -173,6 +173,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       }
     }
     for (const plugin of plugins) plugin.register?.(pctx)
+    // What a plugin needs from the network is known once the network has announced itself.
+    for (const plugin of plugins) {
+      for (const feature of plugin.needs ?? []) {
+        if (registry.network && NETWORK_FEATURES[feature].offered(registry.network)) continue
+        const { what, by } = NETWORK_FEATURES[feature]
+        return yield* fail(
+          `profile ${profile.name}: the ${plugin.id} plugin needs ${what} ("${feature}"). ` +
+            `${registry.network ? `The ${registry.network.kind} network doesn't offer that` : "This profile has no network"}; the ${by} network does`,
+        )
+      }
+    }
     {
       const names = new Set<string>()
       for (const server of registry.mcpServers) {

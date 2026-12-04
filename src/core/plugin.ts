@@ -33,6 +33,22 @@ export type Capability =
   | "tunnels" // provider-managed public HTTPS to a port
   | "connectTokens" // short-lived tokens that let one client through the provider's HTTPS proxy to one port
 
+/**
+ * What a profile's network can do for people and their machines. A plugin lists the ones it cannot
+ * work without in `needs`; a network offers one by having what it stands for in its `NetworkInfo`.
+ */
+export type NetworkFeature =
+  | "ssh" // people reach the sandbox over ssh, each in an account of their own, by a name this machine's ssh knows
+  | "lends" // it carries what people's machines lend the sandbox (the registry's `lends`)
+  | "forwards" // the sandbox joins a private network, where the registry's `forwards` are reached
+
+/** Each network feature in words, and how a network's `NetworkInfo` shows that it offers it. */
+export const NETWORK_FEATURES: Readonly<Record<NetworkFeature, { readonly what: string; readonly by: string; readonly offered: (network: NetworkInfo) => boolean }>> = {
+  ssh: { what: "people reaching the sandbox over ssh, each in an account of their own", by: "ssh", offered: (network) => network.ssh !== undefined },
+  lends: { what: "a network that carries what people's machines lend", by: "ssh", offered: (network) => network.relend !== undefined },
+  forwards: { what: "a private network that the sandbox joins", by: "tailscale", offered: (network) => network.forwards === true },
+}
+
 // ---------------------------------------------------------------- the sandbox spec
 
 /** One image layer: Dockerfile commands. Layers are applied in ascending `order`, then by `id`. */
@@ -155,6 +171,8 @@ export interface NetworkInfo {
   readonly relend?: (sandbox: string) => void
   /** The sandboxes this machine's lends are being carried to right now, of every profile. */
   readonly lending?: () => ReadonlyArray<string>
+  /** true: the sandbox joins a private network, and the registry's `forwards` are reachable in it. */
+  readonly forwards?: boolean
 }
 
 /** A port of the sandbox that people open from outside it: a dev server, a preview. */
@@ -427,6 +445,8 @@ export interface SandboxPlugin {
   readonly kind: PluginKind
   /** The profile is refused, with this plugin named, when the provider lacks one of these. */
   readonly requires?: ReadonlyArray<Capability>
+  /** The same for the profile's network: refused when it doesn't offer one of these, or there is none. */
+  readonly needs?: ReadonlyArray<NetworkFeature>
 
   /** Runs first, for every plugin, before any other hook: announce what other plugins may use. */
   readonly register?: (ctx: ProfileContext) => void
