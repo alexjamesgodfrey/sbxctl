@@ -15,7 +15,7 @@ import { createHash, createPrivateKey, sign as cryptoSign, type KeyObject } from
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { expandHome, run, sq, STATE_DIR } from "../../core/host.ts"
-import { secretFields, type SecretRef } from "../../core/secrets.ts"
+import { forgetSecret, secretFields, type SecretRef } from "../../core/secrets.ts"
 import { awsSecrets } from "../../secrets/aws.ts"
 
 export interface VmResult {
@@ -100,10 +100,14 @@ const keyPath = async (credentials: ExeCredentials): Promise<string> => {
   const path = join(directory, `key-${createHash("sha256").update(JSON.stringify([secret.from.name, secret.from.description, secret.name])).digest("hex").slice(0, 16)}`)
   // Read once a day: a rotated key is picked up, and most commands don't wait for the secret provider.
   if (existsSync(path) && Date.now() - statSync(path).mtimeMs < 24 * 3600_000) return path
-  const key = (await secretFields(secret, "the exe.dev key", ["ssh_key"])).ssh_key
-  if (!key.includes("PRIVATE KEY")) throw new Error(`secret ${secret.name} in ${secret.from.description} should hold a private key as ssh_key`)
+  const key = (await secretFields(secret, "the exe.dev key", ["ssh_key"])).ssh_key.replaceAll("\r\n", "\n").trim()
+  // A key is several lines. A field that takes one line only (a text field of 1Password's) loses them.
+  if (!key.includes("PRIVATE KEY") || !key.includes("\n")) {
+    forgetSecret(secret)
+    throw new Error(`secret ${secret.name} in ${secret.from.description} should hold a private key as ssh_key, with its lines as they are (in 1Password: an item of the kind "SSH Key")`)
+  }
   mkdirSync(directory, { recursive: true, mode: 0o700 })
-  writeFileSync(path, key.endsWith("\n") ? key : `${key}\n`, { mode: 0o600 })
+  writeFileSync(path, `${key}\n`, { mode: 0o600 })
   chmodSync(path, 0o600)
   return path
 }
@@ -207,6 +211,15 @@ const signEd25519 = (loaded: LoadedEd25519, payload: string, namespace: string) 
 export const makeTransport = (credentials: ExeCredentials): ExeTransport => {
   let found: Promise<string> | undefined
   const key = () => (found ??= keyPath(credentials))
+  /** exe.dev refused the key that a secret gave: it was changed there. Read it anew next time,
+   * not from the file it is kept in for a day. */
+  const forgetKey = () => {
+    const secret = keySecret(credentials)
+    if (!secret) return
+    void found?.then((path) => rmSync(path, { force: true }), () => {})
+    found = undefined
+    forgetSecret(secret)
+  }
   let knownHostsReady = false
   let cachedKey: { path: string; loaded: LoadedEd25519 | null; mtimeMs: number; size: number } | undefined
   let lobbyTok: { token: string; expiresAtMs: number; keyPath: string } | undefined
@@ -296,6 +309,7 @@ export const makeTransport = (credentials: ExeCredentials): ExeTransport => {
           lobbyTok = undefined
           continue
         }
+        if (response.status === 401) forgetKey()
         if (!response.ok) throw new Error(reason(text, "", response.status))
         return text
       }

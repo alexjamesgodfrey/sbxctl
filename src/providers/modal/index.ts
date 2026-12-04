@@ -405,7 +405,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               const sb = await (await client()).sandboxes.fromId(id)
               return (await sb.poll()) === null ? wrap(sb) : null
             },
-            catch: (cause) => cause,
+            catch: (cause) => (resetOnAuthError(cause), cause),
           }).pipe(Effect.catch(() => Effect.succeed(null))),
 
         deleteSnapshot: (id) => attempt("delete snapshot", async () => (await client()).images.delete(id)),
@@ -480,7 +480,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               await (await client()).secrets.fromName(name)
               return true
             },
-            catch: (cause) => cause,
+            catch: (cause) => (resetOnAuthError(cause), cause),
           }).pipe(
             Effect.catch((cause) =>
               cause instanceof NotFoundError ? Effect.succeed(false) : Effect.fail(new SbxError({ message: `Modal secret ${name}: ${message(cause)}`, cause })),

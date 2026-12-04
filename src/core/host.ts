@@ -27,9 +27,12 @@ export interface RunResult {
   readonly code: number
   readonly stdout: string
   readonly stderr: string
+  /** true: it was stopped because it ran longer than `timeoutMs`. */
+  readonly timedOut?: boolean
 }
 
-/** Run a local command. Never throws on a non-zero exit; `code` is -1 if it couldn't start. */
+/** Run a local command. Never throws on a non-zero exit; `code` is -1 if it couldn't start, or
+ * was stopped for running too long (`timedOut`). */
 export const run = (
   command: string,
   args: ReadonlyArray<string> = [],
@@ -39,7 +42,13 @@ export const run = (
     let stdout = ""
     let stderr = ""
     const child = spawn(command, [...args], { env: { ...process.env, ...options.env }, stdio: ["pipe", "pipe", "pipe"], ...(options.cwd ? { cwd: options.cwd } : {}) })
-    const timer = options.timeoutMs ? setTimeout(() => child.kill("SIGKILL"), options.timeoutMs) : undefined
+    let timedOut = false
+    const timer = options.timeoutMs
+      ? setTimeout(() => {
+          timedOut = true
+          child.kill("SIGKILL")
+        }, options.timeoutMs)
+      : undefined
     child.stdout.on("data", (d) => {
       stdout += d
       options.onStdout?.(String(d))
@@ -51,7 +60,7 @@ export const run = (
     })
     child.on("close", (code) => {
       clearTimeout(timer)
-      done({ code: code ?? -1, stdout, stderr })
+      done({ code: code ?? -1, stdout, stderr, ...(timedOut ? { timedOut } : {}) })
     })
     child.stdin.on("error", () => {})
     child.stdin.end(options.input ?? "")

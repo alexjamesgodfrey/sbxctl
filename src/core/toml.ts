@@ -28,8 +28,10 @@ export const DEFAULTS: Record<string, Section> = {
   // they aren't on each person's machine. provider: "aws" (Secrets Manager, read with the aws CLI
   // and your AWS sign-in; region, and profile for a sign-in that isn't your default one) or
   // "1password" (an item, read with the op CLI; vault, and account when you have several).
-  // [modal] secret and [exe] secret name a secret in it.
-  secrets: { provider: "aws", region: "us-west-2", profile: "", vault: "", account: "" },
+  // keep_hours, for 1Password, which asks you to approve: how long what was read is kept on your
+  // machine before it is asked again (0: never kept). [modal] secret and [exe] secret name a
+  // secret in it.
+  secrets: { provider: "aws", region: "us-west-2", profile: "", vault: "", account: "", keep_hours: 12 },
   // Credentials: profile, a profile in ~/.modal.toml; or secret, a secret of the profile's secret
   // provider ([secrets]) with the fields token_id and token_secret. workspace only names the
   // Modal workspace for people.
@@ -190,7 +192,7 @@ const read = (path: string): Section => {
  * are the only ones your own config can change; the rest is the repo's.
  */
 export const MACHINE_ONLY: ReadonlyArray<string> = [
-  "secrets.profile", "secrets.account",
+  "secrets.profile", "secrets.account", "secrets.keep_hours",
   "models.anthropic_base_url", "models.openai_base_url", "models.key_secret",
   "rex.app", "rex.cli", "rex.icon", "rex.app_relaunch",
   "t3.app", "t3.auto_pair", "t3.auto_confirm",
@@ -286,10 +288,11 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   if (which === "exe" && !hasExe) refuse(`needs exe.dev credentials: [profiles.${name}.exe] ssh_key = "<a private key registered with your exe.dev account>", or secret = "<a secret of its secret provider, [secrets]>"`)
   const from = c.secrets!
   if (from.provider !== "aws" && from.provider !== "1password") refuse(`[secrets] provider is "aws" or "1password", not ${JSON.stringify(from.provider)}`)
+  if (typeof from.keep_hours !== "number" || !Number.isFinite(from.keep_hours) || from.keep_hours < 0) refuse(`[secrets] keep_hours is a number of hours, 0 or more, not ${JSON.stringify(from.keep_hours)}`)
   /** The profile's secret provider. Made only for a profile whose provider's credentials are a secret. */
   const secretProvider = (): SecretProvider =>
     from.provider === "1password"
-      ? onePassword({ ...(from.vault ? { vault: from.vault } : {}), ...(from.account ? { account: from.account } : {}) })
+      ? onePassword({ ...(from.vault ? { vault: from.vault } : {}), ...(from.account ? { account: from.account } : {}), keepHours: from.keep_hours })
       : awsSecrets({ region: from.region, ...(from.profile ? { profile: from.profile } : {}) })
   if (x.llm !== "" && typeof x.llm !== "boolean") refuse(`[exe] llm is true, false or "" (leave the account as it is), not ${JSON.stringify(x.llm)}`)
   const tailnet = c.tailscale!.enabled === true

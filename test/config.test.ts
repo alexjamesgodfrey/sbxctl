@@ -285,7 +285,7 @@ describe("config.toml", () => {
     expect(await whyNot(root(BASE + '[profiles.a.models]\nanthropic_base_url = "https://m.example.ts.net"\ntailnet_forwards = ["m.example.ts.net:443"]\n').profile("a"), ["tailscale", "models"])).toBe("accepted")
   })
 
-  test("Modal credentials from a profile in ~/.modal.toml, or from a secret of the profile's secret provider", () => {
+  test("Modal credentials from a profile in ~/.modal.toml, or from a secret of the profile's secret provider", async () => {
     const net = "[profiles.solo.ssh]\nenabled = true\n"
     expect(refusal(() => root(net + '[profiles.solo.modal]\nenvironment = "dev"\n').profile("solo"))).toContain("needs Modal credentials")
     expect(root(net + '[profiles.solo.modal]\nprofile = "m"\n').profile("solo").provider.credentials).toBe("profile m in ~/.modal.toml")
@@ -297,10 +297,22 @@ describe("config.toml", () => {
       credentials: "secret team/dev/modal in AWS Secrets Manager (eu-west-1)",
     })
     const from1Password = root(net + '[profiles.solo.modal]\nsecret = "sbx-modal"\n[profiles.solo.secrets]\nprovider = "1password"\nvault = "Engineering"\n').profile("solo")
-    expect(from1Password.provider.credentials).toBe("secret sbx-modal in 1Password (vault Engineering)")
+    expect(from1Password.provider.credentials).toBe("secret sbx-modal in 1Password (vault Engineering; kept on this machine for 12 h)")
     // One secret provider for a team, set once for every profile.
-    expect(root('[defaults.secrets]\nprovider = "1password"\n' + net + '[profiles.solo.modal]\nsecret = "sbx-modal"\n').profile("solo").provider.credentials).toBe("secret sbx-modal in 1Password (any vault)")
+    expect(root('[defaults.secrets]\nprovider = "1password"\n' + net + '[profiles.solo.modal]\nsecret = "sbx-modal"\n').profile("solo").provider.credentials).toBe("secret sbx-modal in 1Password (any vault; kept on this machine for 12 h)")
     expect(refusal(() => root(net + '[profiles.solo.modal]\nsecret = "x"\n[profiles.solo.secrets]\nprovider = "vault"\n').profile("solo"))).toBe('profile solo: [secrets] provider is "aws" or "1password", not "vault"')
+    // 1Password asks a person to approve, so what it gave is kept for a while: how long is each person's own to say.
+    const asked = root(net + '[profiles.solo.modal]\nsecret = "sbx-modal"\n[profiles.solo.secrets]\nprovider = "1password"\nkeep_hours = 0\n').profile("solo")
+    expect(asked.provider.credentials).toBe("secret sbx-modal in 1Password (any vault; asked every time)")
+    expect(root(net + '[profiles.solo.modal]\nsecret = "sbx-modal"\n[profiles.solo.secrets]\nprovider = "1password"\nkeep_hours = 1.5\n').profile("solo").provider.credentials).toContain("kept on this machine for 1.5 h")
+    for (const bad of ["-1", '"a day"']) {
+      expect(refusal(() => root(net + `[profiles.solo.modal]\nsecret = "x"\n[profiles.solo.secrets]\nkeep_hours = ${bad}\n`).profile("solo"))).toBe(`profile solo: [secrets] keep_hours is a number of hours, 0 or more, not ${bad}`)
+    }
+    const { MACHINE_ONLY } = await import("../src/core/toml.ts")
+    expect(MACHINE_ONLY).toContain("secrets.keep_hours")
+    // `sbx doctor` says where the credentials come from, next to whether they work.
+    const findings = await Effect.runPromise((await engineWith(asked, [])).doctor)
+    expect(findings.map((f) => f.label)).toContain("credentials: secret sbx-modal in 1Password (any vault; asked every time)")
   })
 
   test("an exe.dev key from a file, or from a secret of the profile's secret provider", () => {
@@ -308,7 +320,7 @@ describe("config.toml", () => {
     expect(root(net + '[profiles.solo.exe]\nssh_key = "~/.ssh/exe"\n').profile("solo").provider.credentials).toBe("key ~/.ssh/exe")
     expect(root(net + '[profiles.solo.exe]\nsecret = "sbx-exe"\n[profiles.solo.secrets]\nprovider = "1password"\nvault = "Engineering"\n').profile("solo").provider).toMatchObject({
       description: "exe.dev (sbx)",
-      credentials: "secret sbx-exe in 1Password (vault Engineering)",
+      credentials: "secret sbx-exe in 1Password (vault Engineering; kept on this machine for 12 h)",
     })
     expect(refusal(() => root(net).profile("solo"))).toContain('needs exe.dev credentials: [profiles.solo.exe] ssh_key = "<a private key registered with your exe.dev account>", or secret =')
   })
@@ -319,7 +331,7 @@ describe("config.toml", () => {
     expect(before.profile("solo").provider).toMatchObject({ description: "Modal acme/dev", credentials: "secret team/dev/modal in AWS Secrets Manager (eu-west-1)" })
     const settings = before.describe!("solo")
     const section = (name: string) => Object.fromEntries((settings.sections.find((s) => s.name === name)?.entries ?? []).map((e) => [e.key, `${JSON.stringify(e.value)} (${e.from})`]))
-    expect(section("secrets")).toEqual({ provider: '"aws" (default)', region: '"eu-west-1" (yours)', profile: '"team" (yours)', vault: '"" (default)', account: '"" (default)' })
+    expect(section("secrets")).toEqual({ provider: '"aws" (default)', region: '"eu-west-1" (yours)', profile: '"team" (yours)', vault: '"" (default)', account: '"" (default)', keep_hours: "12 (default)" })
     expect(section("modal")).toMatchObject({ secret: '"team/dev/modal" (yours)' })
     expect(Object.keys(section("modal"))).not.toContain("aws_secret")
     const exeBefore = root('[profiles.solo]\nprovider = "exe"\n' + net + '[profiles.solo.exe]\naws_secret = "team/exe"\naws_region = "eu-west-1"\n').profile("solo")

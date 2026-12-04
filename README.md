@@ -317,6 +317,7 @@ everyone's, and whoever wakes one makes it from their configuration. Those setti
 | Setting | What it does |
 | --- | --- |
 | `secrets.profile`, `secrets.account` | your sign-in at the secret provider: the AWS profile, or the 1Password account, that reads the sandbox provider's token |
+| `secrets.keep_hours` | for 1Password, which asks you to approve: how long what was read is kept on your machine (12; `0`: never) |
 | `models.anthropic_base_url`, `openai_base_url`, `key_secret` | your model proxy |
 | `rex.app` (`false`: leave Rex.app alone; sandboxes still run their Rex server), `rex.cli`, `rex.icon`, `rex.app_relaunch` | Rex.app here |
 | `t3.app` (`false`: leave T3 Code alone, no pairing; sandboxes still run their T3 server), `t3.auto_pair`, `t3.auto_confirm` | T3 Code here |
@@ -1146,12 +1147,31 @@ secret = "sbx-modal"        # an item with the fields token_id and token_secret
 | `[secrets] provider` | A secret is | Read with | Settings |
 | --- | --- | --- | --- |
 | `"aws"` | a secret in AWS Secrets Manager whose value is a JSON object, `{"token_id": "…", "token_secret": "…"}` | the `aws` CLI and your AWS sign-in (`aws login`, SSO, `AWS_PROFILE`) | `region` (`us-west-2`); `profile`, yours: the AWS profile to read with |
-| `"1password"` | an item, by its title or id; its fields are the item's fields by their labels | 1Password's `op` CLI: the desktop app asks you to approve (turn on Settings > Developer > "Integrate with 1Password CLI"), or `OP_SERVICE_ACCOUNT_TOKEN` on a machine without the app | `vault` (any you can read); `account`, yours: the account to read with when you have several |
+| `"1password"` | an item, by its title or id; its fields are the item's fields by their labels | 1Password's `op` CLI (version 2): the desktop app asks you to approve (turn on Settings > Developer > "Integrate with 1Password CLI"), or `OP_SERVICE_ACCOUNT_TOKEN` on a machine without the app | `vault` (any you can read); yours: `account`, the account to read with when you have several, and `keep_hours` (12) |
 
 What each sandbox provider wants in its secret: Modal `token_id` and `token_secret`; exe.dev `ssh_key`, the
 private key. A secret is read when a command first needs the provider, once per command (exe.dev's key is
 kept in a file of sbx's for a day, since ssh needs one). `sbx profile show P` says where a profile's
-credentials come from, and `sbx doctor -p P` whether they work.
+credentials come from, and `sbx doctor -p P` that and whether they work.
+
+**In 1Password:**
+
+- For Modal, any item with two fields labelled exactly `token_id` and `token_secret` (a Secure Note with
+  two fields added will do). The labels are what counts, not the kind of item: a Login's username and
+  password are not taken for them. Of two fields with one label, the one outside any section counts.
+- For exe.dev, an item of the kind **SSH Key**: its private key is the `ssh_key`. A key pasted into an
+  ordinary text field loses its lines, and is refused.
+- Name the item by its title, or by its id where two items share a title; a team says which `vault`. An
+  `op://` reference names one field, not an item, and is not taken.
+- **You are asked once a day.** With the desktop app, 1Password asks you to approve (Touch ID) for every
+  new terminal, for every program that isn't started from one, and again after ten minutes without use;
+  sbx reads the secret from all of those (a command in a new tab, the forwarder in the background, an
+  app's connection). So what was read is kept on your machine for `keep_hours`, twelve unless you say
+  otherwise, in a file only you can read (`~/.local/state/sbx/secrets/`), and every sbx until then uses
+  that. It is forgotten as soon as the provider refuses it (a token that was rotated) and asked for anew.
+  `sbx profile set P secrets.keep_hours 0` keeps nothing, and you approve every time. What AWS gives is
+  never kept: the `aws` CLI asks nobody.
+- With `OP_SERVICE_ACCOUNT_TOKEN`, set `vault` (a service account must be told one); `account` is left out.
 
 These are not the secrets sbx keeps *for sandboxes* (`sbx secret github`, `sbx secret openai`): those live
 with the sandbox provider and are added to requests outside a sandbox ([How credentials stay out](#how-credentials-stay-out)).

@@ -29,6 +29,9 @@ export interface SecretProvider {
    * as it is, after what the secret was wanted for.
    */
   readonly read: (secret: string) => Promise<Readonly<Record<string, string>>>
+  /** For one that keeps what it read between commands: forget this secret. Called when what it
+   * held was refused where it is used (a token that was rotated), so that it is read anew. */
+  readonly forget?: (secret: string) => void
 }
 
 /** One secret of a secret provider: what a sandbox provider is given in place of a credential. */
@@ -44,7 +47,10 @@ export const describeSecret = (ref: SecretRef) => `secret ${ref.name} in ${ref.f
 const known = new WeakMap<SecretProvider, Map<string, Promise<Readonly<Record<string, string>>>>>()
 
 /** Read it again next time: what it held was refused (a token that was rotated, say). */
-export const forgetSecret = (ref: SecretRef) => void known.get(ref.from)?.delete(ref.name)
+export const forgetSecret = (ref: SecretRef) => {
+  known.get(ref.from)?.delete(ref.name)
+  ref.from.forget?.(ref.name)
+}
 
 /**
  * The `fields` of a secret, which hold `what` ("the Modal token"). Refused, in words for the
@@ -67,6 +73,8 @@ export const secretFields = async <K extends string>(ref: SecretRef, what: strin
     throw new SbxError({ message: `could not read ${what} from ${describeSecret(ref)}: ${cause instanceof Error ? cause.message : String(cause)}`, cause })
   }
   const missing = fields.filter((field) => typeof values[field] !== "string" || values[field] === "")
+  // Not remembered that way: once the secret is put right, the next command reads it as it is.
+  if (missing.length) forgetSecret(ref)
   if (missing.length) throw new SbxError({ message: `${describeSecret(ref)} should hold ${what} as ${fields.join(" and ")}; it has no ${missing.join(" and no ")}` })
   return values as Readonly<Record<K, string>>
 }

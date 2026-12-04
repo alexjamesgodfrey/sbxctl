@@ -905,6 +905,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           ? { level: "ok", label: `${provider.description}: credentials work` }
           : { level: "fix", label: `${provider.description}: credentials`, fix: credentials.failure.message },
       )
+      if (profile.provider.credentials) findings.push({ level: "info", label: `credentials: ${profile.provider.credentials}` })
       for (const plugin of plugins) {
         if (!plugin.doctor) continue
         const result = yield* lift(plugin.id, () => plugin.doctor!(pctx)).pipe(Effect.result)

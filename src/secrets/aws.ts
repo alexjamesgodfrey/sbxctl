@@ -30,6 +30,7 @@ export const awsSecrets = (options: AwsSecretsOptions = {}, overrides: SecretsOv
     read: async (secret) => {
       const args = ["secretsmanager", "get-secret-value", "--secret-id", secret, "--query", "SecretString", "--output", "text", "--region", region]
       const out = await run("aws", options.profile ? [...args, "--profile", options.profile] : args, { timeoutMs: 60_000 })
+      if (out.timedOut) throw new Error("the aws CLI did not answer within a minute")
       if (out.code === -1) throw new Error(`it is read with the aws CLI, which didn't start (${lastLine(out.stderr) || "is it installed?"})`)
       if (out.code !== 0) throw new Error(`${lastLine(out.stderr) || `aws exited ${out.code}`}. Sign in to AWS first (aws login, SSO or AWS_PROFILE)`)
       let value: unknown

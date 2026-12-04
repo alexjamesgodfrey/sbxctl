@@ -132,7 +132,9 @@ const allocated = (sandbox: string): Allocation | undefined => readJson<Record<s
 
 /** What ssh-proxy needs from this shell when ssh runs it from elsewhere (Rex.app, an editor). */
 const carriedEnv = () => {
-  const names = ["PATH", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_SDK_LOAD_CONFIG"]
+  // Where a person's sign-in at the secret provider is named by their environment. Never a
+  // credential: this is written into the ssh config.
+  const names = ["PATH", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_SDK_LOAD_CONFIG", "OP_ACCOUNT"]
   const env: Record<string, string> = {}
   for (const name of names) if (process.env[name]) env[name] = process.env[name]!
   for (const [name, value] of Object.entries(process.env)) if (name.startsWith("SBX_") && value) env[name] = value

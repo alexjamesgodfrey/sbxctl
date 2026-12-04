@@ -346,9 +346,9 @@ describe("a repo's profile on top of yours", () => {
     expect(entry("secrets", "region")).toMatchObject({ value: "eu-west-1", from: "repo", changeable: false })
     expect(entry("modal", "secret")).toMatchObject({ value: "team/dev/modal", from: "repo", changeable: false })
     // And under today's names, with 1Password as the team's secret provider.
-    userToml(USER_TOML + '[profiles.team.secrets]\naccount = "me.1password.com"\nvault = "Mine"\n')
+    userToml(USER_TOML + '[profiles.team.secrets]\naccount = "me.1password.com"\nvault = "Mine"\nkeep_hours = 2\n')
     const op = await loadRoot(trusted({ "config.toml": team.replace('aws_secret = "team/dev/modal"\naws_region = "eu-west-1"', 'secret = "sbx-modal"') + '[profiles.team.secrets]\nprovider = "1password"\nvault = "Engineering"\n' }))
-    expect(op.profile("team").provider.credentials).toBe("secret sbx-modal in 1Password (vault Engineering)")
+    expect(op.profile("team").provider.credentials).toBe("secret sbx-modal in 1Password (vault Engineering; kept on this machine for 2 h)")
     expect(op.profile("team").ignored).toEqual(["secrets.vault"])
   })
 

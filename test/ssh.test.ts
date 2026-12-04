@@ -137,6 +137,27 @@ describe("the ssh plugin", () => {
     expect(readFileSync(join(HOME, ".ssh", "config"), "utf8").match(/Include /g)).toHaveLength(1)
   })
 
+  test("a connection made later reads the secret provider as this person: which sign-in, never a credential", async () => {
+    const before = { account: process.env.OP_ACCOUNT, token: process.env.OP_SERVICE_ACCOUNT_TOKEN, aws: process.env.AWS_PROFILE }
+    Object.assign(process.env, { OP_ACCOUNT: "acme.1password.com", OP_SERVICE_ACCOUNT_TOKEN: "ops_not_for_a_file", AWS_PROFILE: "team" })
+    try {
+      const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+      const ctx = context()
+      plugin.register!(ctx)
+      await plugin.ready!(ctx, instance(), { pair: false, open: false })
+      const config = readFileSync(paths.configPath(), "utf8")
+      // ssh runs sbx from this file, for an editor or an app, long after this command.
+      expect(config).toContain("'OP_ACCOUNT=acme.1password.com'")
+      expect(config).toContain("'AWS_PROFILE=team'")
+      expect(config).not.toContain("ops_not_for_a_file")
+    } finally {
+      for (const [name, value] of [["OP_ACCOUNT", before.account], ["OP_SERVICE_ACCOUNT_TOKEN", before.token], ["AWS_PROFILE", before.aws]] as const) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+    }
+  })
+
   test("firstBoot embeds init-person and skips person.sh exec in ready", async () => {
     const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
     const ctx = context()

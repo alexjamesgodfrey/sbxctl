@@ -16,6 +16,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "secrets.profile": "for \"aws\": the local AWS profile that reads it, when it is not your default sign-in (yours, per machine)",
   "secrets.vault": "for \"1password\": the vault the item is in",
   "secrets.account": "for \"1password\": which of your accounts, when you have several (yours, per machine)",
+  "secrets.keep_hours": "for \"1password\", which asks you to approve each time it is read: how many hours what was read is kept on your machine, in a file only you can read, before it is asked again. 0: never kept, and asked every time (yours, per machine)",
 
   "modal.profile": "Modal credentials: a profile in ~/.modal.toml. This or secret makes Modal the provider",
   "modal.secret": "Modal credentials for a team: a secret of the profile's secret provider ([secrets]) with the fields token_id and token_secret, read with each person's own sign-in there",

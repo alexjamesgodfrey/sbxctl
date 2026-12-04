@@ -989,8 +989,11 @@ Things to know:
   was wanted for: `could not read the Modal token from secret sbx/modal in Vault (team): … Sign in first: vault login`.
 - **`description` exists without connecting**, so `sbx profile show` can say where a profile's
   credentials come from without reading anything.
-- **Nothing is kept on disk** by sbxctl. If the store is slow or asks every time, keeping what was read is
-  the secret provider's own decision to make and to explain.
+- **Nothing is kept on disk** by sbxctl itself. If the store is slow or asks a person every time, keeping
+  what was read is the secret provider's own decision to make and to explain: `onePassword` keeps it for
+  `keepHours` in a file only the person can read, because 1Password asks for approval. A provider that
+  keeps something has a `forget(secret)` too, which sbxctl calls when what the secret held was refused
+  where it is used, so that a rotated token is read anew.
 - **In `config.toml`** a profile chooses between the built-in ones with `[secrets] provider`. One of your
   own is for `sbxctl.config.ts`.
 - To have a sandbox provider of your own take a secret, give it an option of the type `SecretRef` and

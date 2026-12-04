@@ -123,44 +123,181 @@ describe("1Password", () => {
     id: "abc", title: "sbx-modal",
     fields: [
       { id: "notesPlain", type: "STRING", purpose: "NOTES", label: "notesPlain" },
+      { id: "f0", section: { id: "old" }, type: "STRING", label: "token_id", value: "an earlier id" },
       { id: "f1", type: "STRING", label: "token_id", value: "ak-1" },
       { id: "f2", type: "CONCEALED", label: "token_secret", value: "as-1" },
       { id: "f3", section: { id: "old" }, type: "CONCEALED", label: "token_secret", value: "an earlier one" },
     ],
   }
+  /** Asked every time: these tests are about what is asked and what is made of the answer. */
+  const asking = { keepHours: 0 }
 
   test("a secret is an item, and its fields are the item's fields by their labels", async () => {
     const op = cli({ stdout: JSON.stringify(item) })
-    const from = onePassword({ vault: "Engineering", account: "acme.1password.com" }, op)
-    expect(from).toMatchObject({ kind: "secrets", name: "1password", description: "1Password (vault Engineering)" })
-    // The first field of a label counts; one without a value is no field.
+    const from = onePassword({ vault: "Engineering", account: "acme.1password.com", ...asking }, op)
+    expect(from).toMatchObject({ kind: "secrets", name: "1password", description: "1Password (vault Engineering; asked every time)" })
+    // Of two fields with one label, the one outside any section counts, wherever it comes; one
+    // without a value is no field.
     expect(await from.read("sbx-modal")).toEqual({ token_id: "ak-1", token_secret: "as-1" })
     expect(op.calls).toEqual(["op item get sbx-modal --format json --reveal --vault Engineering --account acme.1password.com"])
     const any = cli({ stdout: JSON.stringify(item) })
-    await onePassword({}, any).read("sbx-modal")
+    await onePassword(asking, any).read("sbx-modal")
     expect(any.calls).toEqual(["op item get sbx-modal --format json --reveal"])
-    expect(onePassword().description).toBe("1Password (any vault)")
+    expect(onePassword().description).toBe("1Password (any vault; kept on this machine for 12 h)")
+    expect(() => onePassword({ keepHours: -1 })).toThrow("1password: keepHours is a number of hours, 0 or more, not -1")
+  })
+
+  test("an item of the kind SSH Key gives its private key as ssh_key, in the form ssh reads", async () => {
+    const key = {
+      id: "k", title: "sbx-exe", category: "SSH_KEY",
+      fields: [
+        { id: "public_key", type: "STRING", label: "public key", value: "ssh-ed25519 AAAA" },
+        { id: "private_key", type: "SSHKEY", label: "private key", value: "-----BEGIN PRIVATE KEY-----\npkcs8\n-----END PRIVATE KEY-----\n", ssh_formats: { openssh: { reference: "op://v/i/private key?ssh-format=openssh", value: "-----BEGIN OPENSSH PRIVATE KEY-----\nopenssh\n-----END OPENSSH PRIVATE KEY-----\n" } } },
+      ],
+    }
+    const read = await onePassword(asking, cli({ stdout: JSON.stringify(key) })).read("sbx-exe")
+    expect(read.ssh_key).toBe("-----BEGIN OPENSSH PRIVATE KEY-----\nopenssh\n-----END OPENSSH PRIVATE KEY-----\n")
+    expect(read["private key"]).toBe(read.ssh_key!)
+    // A field called ssh_key is the one asked for, where an item has both.
+    const both = { ...key, fields: [...key.fields, { id: "x", type: "CONCEALED", label: "ssh_key", value: "its own" }] }
+    expect((await onePassword(asking, cli({ stdout: JSON.stringify(both) })).read("sbx-exe")).ssh_key).toBe("its own")
+    // Only that kind of item: another's "private key" is a field like any other.
+    const note = { ...key, category: "SECURE_NOTE" }
+    expect((await onePassword(asking, cli({ stdout: JSON.stringify(note) })).read("sbx-exe")).ssh_key).toBeUndefined()
   })
 
   test("an op from before concealed values were hidden is asked without --reveal", async () => {
     const op = cli({ code: 1, stderr: "[ERROR] 2026/01/01 10:00:00 unknown flag: --reveal" }, { stdout: JSON.stringify(item) })
-    expect(await onePassword({ vault: "Engineering" }, op).read("sbx-modal")).toEqual({ token_id: "ak-1", token_secret: "as-1" })
+    expect(await onePassword({ vault: "Engineering", ...asking }, op).read("sbx-modal")).toEqual({ token_id: "ak-1", token_secret: "as-1" })
     expect(op.calls).toEqual(["op item get sbx-modal --format json --reveal --vault Engineering", "op item get sbx-modal --format json --vault Engineering"])
   })
 
-  test("says what to do when it can't be read", async () => {
-    const message = (answer: Partial<RunResult>) => onePassword({}, cli(answer)).read("sbx-modal").then(() => "read", (e: Error) => e.message)
+  test("a service account's token says which account it is: op is not told as well", async () => {
+    const before = process.env.OP_SERVICE_ACCOUNT_TOKEN
+    process.env.OP_SERVICE_ACCOUNT_TOKEN = "ops_test"
+    try {
+      const op = cli({ stdout: JSON.stringify(item) })
+      await onePassword({ vault: "Engineering", account: "acme.1password.com", ...asking }, op).read("sbx-modal")
+      expect(op.calls).toEqual(["op item get sbx-modal --format json --reveal --vault Engineering"])
+    } finally {
+      if (before === undefined) delete process.env.OP_SERVICE_ACCOUNT_TOKEN
+      else process.env.OP_SERVICE_ACCOUNT_TOKEN = before
+    }
+  })
+
+  test("says what to do when it can't be read, by what is wrong", async () => {
+    const message = (answer: Partial<RunResult>, name = "sbx-modal") => onePassword(asking, cli(answer)).read(name).then(() => "read", (e: Error) => e.message)
+    // 1Password answered, and has no such item: nothing about signing in.
     expect(await message({ code: 1, stderr: '[ERROR] 2026/01/01 10:00:00 "sbx-modal" isn\'t an item. Specify the item with its UUID, name, or domain.\n' })).toBe(
-      '"sbx-modal" isn\'t an item. Specify the item with its UUID, name, or domain. In the 1Password app, turn on Settings > Developer > "Integrate with 1Password CLI" and unlock it; without the app, set OP_SERVICE_ACCOUNT_TOKEN',
+      '"sbx-modal" isn\'t an item. Specify the item with its UUID, name, or domain. Check the item\'s title, and the vault and account in [secrets]',
+    )
+    expect(await message({ code: 1, stderr: '[ERROR] 2026/01/01 10:00:00 More than one item matches "sbx-modal". Try again and specify the item by its ID:\n\t* for the item "sbx-modal" in vault Private: abc\n' })).toBe(
+      'More than one item matches "sbx-modal". Try again and specify the item by its ID:. Say which vault ([secrets] vault), or name the item by its id (in the app: Copy Item UUID)',
     )
     expect(await message({ code: -1, stderr: "Error: spawn op ENOENT" })).toBe(
       "it is read with 1Password's CLI, op, which didn't start (Error: spawn op ENOENT): https://developer.1password.com/docs/cli/get-started",
     )
+    // Stopped for taking too long is not "didn't start": someone was asked and didn't answer.
+    expect(await message({ code: -1, stderr: "", timedOut: true })).toBe("1Password did not answer within two minutes: is the app locked, or waiting for you to approve?")
     expect(await message({ stdout: "welcome to op" })).toBe("op did not answer with the item as JSON")
     // As op 2.43 says it when the app's integration is off: its first line is what is wrong.
     expect(await message({ code: 1, stderr: "No accounts configured for use with 1Password CLI.\n\n - Turn on the 1Password desktop app integration to sign in with the accounts you've added to the app: https://www.1password.dev/cli/app-integration/ for details.\n" })).toStartWith(
       "No accounts configured for use with 1Password CLI. In the 1Password app, turn on Settings > Developer",
     )
+    // A reference names one field of an item, not an item: refused before anyone is asked.
+    const op = cli({ stdout: JSON.stringify(item) })
+    expect(await onePassword(asking, op).read("op://Engineering/sbx-modal").then(() => "read", (e: Error) => e.message)).toBe(
+      "name the item by its title or id, and its vault with [secrets] vault, not by an op:// reference",
+    )
+    expect(op.calls).toEqual([])
+  })
+})
+
+describe("1Password asks a person to approve, so what was read is kept", () => {
+  const item = { fields: [{ label: "token_id", value: "ak-1" }, { label: "token_secret", value: "as-1" }] }
+  let folders = 0
+  /** A machine of its own: where things are kept, its clock, and its op. */
+  const machine = (...answers: Array<Partial<RunResult>>) => {
+    const keptIn = join(TMP, `kept-${++folders}`)
+    const clock = { now: Date.parse("2026-12-04T09:00:00Z") }
+    const op = cli(...(answers.length ? answers : [{ stdout: JSON.stringify(item) }]))
+    const provider = (options: Parameters<typeof onePassword>[0] = {}) => onePassword({ vault: "Engineering", ...options }, { ...op, keptIn, now: () => clock.now })
+    const files = () => (existsSync(keptIn) ? readdirSync(keptIn) : [])
+    return { keptIn, clock, op, provider, files }
+  }
+  const HOUR = 3600_000
+
+  test("the next command, a background one too, reads what the first one was given", async () => {
+    const m = machine()
+    expect(await m.provider().read("sbx-modal")).toEqual({ token_id: "ak-1", token_secret: "as-1" })
+    // Another process later that day: a provider made anew, and nobody is asked.
+    m.clock.now += 11 * HOUR
+    expect(await m.provider().read("sbx-modal")).toEqual({ token_id: "ak-1", token_secret: "as-1" })
+    expect(m.op.calls).toHaveLength(1)
+    // In a file of sbx's own that only the person can read.
+    expect(m.files()).toHaveLength(1)
+    expect(statSync(join(m.keptIn, m.files()[0]!)).mode & 0o777).toBe(0o600)
+    expect(statSync(m.keptIn).mode & 0o777).toBe(0o700)
+  })
+
+  test("after the hours it is kept for, 1Password is asked again", async () => {
+    const m = machine()
+    await m.provider().read("sbx-modal")
+    m.clock.now += 12 * HOUR + 1
+    await m.provider().read("sbx-modal")
+    expect(m.op.calls).toHaveLength(2)
+    // A shorter time of a person's own choosing.
+    await m.provider({ keepHours: 1 }).read("other")
+    m.clock.now += HOUR + 1
+    await m.provider({ keepHours: 1 }).read("other")
+    expect(m.op.calls).toHaveLength(4)
+  })
+
+  test("refused where it is used, it is forgotten and read anew", async () => {
+    const m = machine()
+    const from = m.provider()
+    const ref = { from, name: "sbx-modal" }
+    await secretFields(ref, "the Modal token", ["token_id", "token_secret"])
+    expect(m.files()).toHaveLength(1)
+    // What Modal does with a token it refuses.
+    forgetSecret(ref)
+    expect(m.files()).toHaveLength(0)
+    await secretFields(ref, "the Modal token", ["token_id", "token_secret"])
+    expect(m.op.calls).toHaveLength(2)
+  })
+
+  test("a secret found lacking a field is not kept that way: put right, it is read as it is", async () => {
+    const m = machine({ stdout: JSON.stringify({ fields: [{ label: "token_id", value: "ak-1" }] }) }, { stdout: JSON.stringify(item) })
+    const ref = { from: m.provider(), name: "sbx-modal" }
+    expect(await refused(secretFields(ref, "the Modal token", ["token_id", "token_secret"]))).toContain("it has no token_secret")
+    expect(m.files()).toHaveLength(0)
+    expect((await secretFields(ref, "the Modal token", ["token_id", "token_secret"])).token_secret).toBe("as-1")
+  })
+
+  test("keepHours 0: nothing is kept, what was kept before goes, and 1Password is asked every time", async () => {
+    const m = machine()
+    await m.provider().read("sbx-modal")
+    expect(m.files()).toHaveLength(1)
+    await m.provider({ keepHours: 0 }).read("sbx-modal")
+    expect(m.files()).toHaveLength(0)
+    await m.provider({ keepHours: 0 }).read("sbx-modal")
+    expect(m.op.calls).toHaveLength(3)
+  })
+
+  test("the same title in another vault or account is another secret", async () => {
+    const m = machine()
+    await m.provider().read("sbx-modal")
+    await m.provider({ vault: "Private" }).read("sbx-modal")
+    await m.provider({ account: "other.1password.com" }).read("sbx-modal")
+    expect(m.op.calls).toHaveLength(3)
+    expect(m.files()).toHaveLength(3)
+  })
+
+  test("a read that failed keeps nothing", async () => {
+    const m = machine({ code: 1, stderr: "[ERROR] 2026/01/01 10:00:00 authorization prompt dismissed, please try again" }, { stdout: JSON.stringify(item) })
+    expect(await m.provider().read("sbx-modal").then(() => "read", (e: Error) => e.message)).toStartWith("authorization prompt dismissed, please try again. In the 1Password app")
+    expect(m.files()).toHaveLength(0)
+    expect(await m.provider().read("sbx-modal")).toEqual({ token_id: "ak-1", token_secret: "as-1" })
   })
 })
 
@@ -202,7 +339,23 @@ describe("what the sandbox providers make of a secret", () => {
     expect(from.asked).toEqual(["team/exe"])
 
     const wrong = await makeTransport({ secret: { from, name: "not-a-key" } }).sign({ exp: 1 }).then(() => "signed", (e: Error) => e.message)
-    expect(wrong).toBe("secret not-a-key in a test's own secrets should hold a private key as ssh_key")
+    expect(wrong).toBe('secret not-a-key in a test\'s own secrets should hold a private key as ssh_key, with its lines as they are (in 1Password: an item of the kind "SSH Key")')
     expect(existsSync(path)).toBe(true)
+  })
+
+  test("a key keeps its lines: Windows line ends are put right, and one squeezed into a line is refused", async () => {
+    const dir = mkdtempSync(join(TMP, "key-"))
+    expect(spawnSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", join(dir, "id")]).status).toBe(0)
+    const key = readFileSync(join(dir, "id"), "utf8")
+    const from = counting({ windows: { ssh_key: key.replaceAll("\n", "\r\n") }, "one-line": { ssh_key: key.replaceAll("\n", " ") } })
+    const keys = () => (existsSync(join(STATE_DIR, "exe")) ? readdirSync(join(STATE_DIR, "exe")).filter((file) => file.startsWith("key-")) : [])
+    const before = keys()
+    expect(await makeTransport({ secret: { from, name: "windows" } }).sign({ exp: 123456, cmds: ["ls"] })).toStartWith("exe0.")
+    expect(readFileSync(join(STATE_DIR, "exe", keys().filter((file) => !before.includes(file))[0]!), "utf8")).toBe(key)
+    // What a one-line text field makes of a key: said so, and not remembered that way.
+    const squeezed = await makeTransport({ secret: { from, name: "one-line" } }).sign({ exp: 1 }).then(() => "signed", (e: Error) => e.message)
+    expect(squeezed).toContain('with its lines as they are (in 1Password: an item of the kind "SSH Key")')
+    await makeTransport({ secret: { from, name: "one-line" } }).sign({ exp: 1 }).catch(() => {})
+    expect(from.asked.filter((name) => name === "one-line")).toHaveLength(2)
   })
 })

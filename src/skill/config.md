@@ -81,7 +81,9 @@ things, and `config check` says which is missing:
    instead: `secret = "..."` in `[modal]` or `[exe]` names a secret of the profile's secret
    provider, `[profiles.NAME.secrets]` (`provider = "aws"`, the default, or `"1password"`), which
    each person reads with their own sign-in there. `sbx profile show NAME` says where a
-   profile's credentials come from. With both, `provider = "modal"` or `"exe"` at the
+   profile's credentials come from. 1Password asks the person to approve a read, so what it gave
+   is kept on their machine for `secrets.keep_hours` (12); do not set that to 0 for them, and a
+   command that waits on 1Password is waiting for the person, not stuck. With both, `provider = "modal"` or `"exe"` at the
    profile's top level says which.
 2. **A network.** Exactly one of `[tailscale] enabled = true` (with `tailnet`) and
    `[ssh] enabled = true`.
