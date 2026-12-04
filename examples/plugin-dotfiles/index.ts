@@ -31,7 +31,7 @@ fi
 
 export const dotfiles = (options: DotfilesOptions): SandboxPlugin => ({
   id: "dotfiles",
-  kind: "feature",
+  kind: "tool",
   guest: () => ({
     env: {
       SBX_DOTFILES_REPO: options.repo.includes("://") ? options.repo : `https://github.com/${options.repo}`,

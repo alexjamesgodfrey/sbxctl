@@ -42,7 +42,7 @@ one, and everything that touches credentials or the network comes from it:
 | Network | `[tailscale] enabled` (tag `tag:P-sandbox`, names `P-<name>`) or `[ssh] enabled` (host `sbx-<name>`) |
 | Setup scripts, edge CA certificate | `~/.config/sbx/profiles/P/`: `setup.sh`, one per repo in `repos/<repo>/setup.sh` (optional), `edge-ca.crt` |
 | Repo panes | `[profiles.P.repo.<repo>] panes` (optional) |
-| Model proxy, sizing, runtime and Docker, agents, nvim, git author, Rex | shared defaults, overridable per profile |
+| Model proxy, sizing, runtime and Docker, agents, LazyVim, git author, Rex | shared defaults, overridable per profile |
 
 Commands on an existing sandbox use its own profile; new ones use `-p P`, else the default profile.
 Every command runs in one profile; `sbx ls` goes through each profile that has a sandbox awake.
@@ -53,11 +53,21 @@ proxy's port, so sandboxes of different profiles can't reach each other or your 
 
 ## Plugins
 
-A profile is a sandbox provider plus a list of plugins. The built-in ones:
+A profile is a sandbox provider (what a sandbox runs on) plus a list of plugins. Each plugin's kind
+says which question about a sandbox it answers:
+
+- **network**: how people reach it
+- **credential**: what it may use without the secret going inside
+- **harness**: which coding agent runs in it
+- **client**: which app on your machine it is added to
+- **tool**: what is in it for people or agents to use
+- **core**: sbxctl's own behaviour, written as plugins
+
+The built-in ones:
 
 | Plugin | Kind | What it does | `config.toml` | `sbxctl.config.ts` | Needs from the provider |
 | --- | --- | --- | --- | --- | --- |
-| base | feature | base image, repos cloned into `/work`, setup scripts | always on; `[sandbox] repo`, `repos`, `image`, `[git]` | always on; `repo`, `repos`, `image`, `git` | |
+| base | core | base image, repos cloned into `/work`, setup scripts | always on; `[sandbox] repo`, `repos`, `image`, `[git]` | always on; `repo`, `repos`, `image`, `git` | |
 | tailscale | network | the sandbox joins your tailnet as a tagged device, at `https://<prefix><name>.<tailnet>`; the profile's [published ports](#published-ports) are reached there too | `[tailscale] enabled = true` | `tailscale({ tailnet })` | |
 | ssh | network | [plain ssh](#networks-tailscale-or-ssh) through the provider's proxy, an account per person, T3, Rex and published ports forwarded to each person's localhost; nothing public, nothing to install | `[ssh] enabled = true` | `ssh()` | `connectTokens` |
 | tailscale-ssh | network | a second tailnet, only for Tailscale SSH to hosts there | `[extra_tailnet] name = "…"` | `tailscaleSsh({…})` | |
@@ -65,15 +75,15 @@ A profile is a sandbox provider plus a list of plugins. The built-in ones:
 | github | credential | your GitHub token, added to requests at the egress; or, `per_person`, everyone as themselves (their `gh auth token`, added by the edge) | `[github] enabled = true`, `per_person` | `github({ perPerson })` | `egress.headerInjection`, `secrets`; per person: `sidecars`, `secrets` and the aws plugin |
 | aws | credential | the edge sidecar that re-signs AWS requests | `[aws] enabled = true`, `[edge]` | `aws({ roleArn })` | `sidecars`, `secrets`; with a role also `sidecars.identity` |
 | egress-`<domain>` | credential | headers from a secret, set on requests to one domain | `[[egress.header]]` | `egressHeader({…})` | `egress.headerInjection` |
-| codex | agent | Codex, through the model proxy or with an API key added at the egress | `[agents] codex` (on), `[models] codex_auth` | `codex()` | with an API key: `egress.headerInjection`, `secrets` |
-| claude | agent | Claude Code, through the model proxy | `[agents] claude` (on) | `claude()` | |
-| mcp | feature | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
-| browse | feature | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
-| docker | feature | Docker Engine with buildx and compose, on the VM runtime | `[sandbox] docker = true` | `docker()` | `runtime.vm` |
-| nvim | feature | Neovim with your config; the editor pane of the first-boot layout | `[editor] nvim` (on) | `nvim()` | |
+| codex | harness | Codex, through the model proxy or with an API key added at the egress | `[agents] codex` (on), `[models] codex_auth` | `codex()` | with an API key: `egress.headerInjection`, `secrets` |
+| claude | harness | Claude Code, through the model proxy | `[agents] claude` (on) | `claude()` | |
+| mcp | tool | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
+| browse | tool | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
+| docker | tool | Docker Engine with buildx and compose, on the VM runtime | `[sandbox] docker = true` | `docker()` | `runtime.vm` |
+| lazyvim | tool | LazyVim: Neovim with your config, and lazygit (`lg`); the editor pane of the first-boot layout | `[editor] lazyvim` (on) | `lazyvim()` | |
 | t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts | `[t3] enabled` (on); `app = false` leaves your T3 Code alone; `[sandbox] t3_version` | `t3({ app })` | |
 | rex | client | the Rex server, the host in Rex.app, the first-boot layout, repo panes | `[rex] enabled` (on) | `rex()` | |
-| sleep | feature | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | |
+| sleep | core | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | |
 
 A plugin that needs something the profile's provider can't do is refused by name as soon as the profile
 is used; see [Providers](#providers). `sbx profile ls` shows each profile's plugins.
@@ -111,7 +121,7 @@ openai_base_url = "https://model-host.example.ts.net:8318/v1"
 tailnet_forwards = ["model-host.example.ts.net:8318"]
 
 # on unless turned off: codex, claude,
-# nvim, t3, rex
+# lazyvim, t3, rex
 
 [profiles.work.modal]
 profile = "acme"
@@ -141,7 +151,7 @@ panes = [{ label = "dev", command = "./dev.sh" }]
 ```ts
 import {
   aws, claude, codex, defineConfig, docker, github,
-  modal, models, nvim, rex, sleep, t3, tailscale,
+  lazyvim, modal, models, rex, sleep, t3, tailscale,
 } from "sbxctl"
 
 const proxy = "model-host.example.ts.net:8318"
@@ -156,7 +166,7 @@ export default defineConfig({
         openaiBaseUrl: `https://${proxy}/v1`,
         forwards: [proxy],
       }),
-      codex(), claude(), nvim(), t3(), rex(),
+      codex(), claude(), lazyvim(), t3(), rex(),
     ],
   },
   profiles: {
@@ -491,7 +501,7 @@ starts a new one from the latest snapshot.
 | `sbx doorman [--port N]` | serve links that wake a sandbox when opened and send the browser on to it (see [Previews](#previews)) |
 | `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the sandbox is asleep (`--force` to override); copies transcripts, deletes its running instance, its snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
 | `sbx ls [--local]` | every sandbox of every profile: profile, status, since when, who made it, repo. Reads the registry of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
-| `sbx pair NAME [--no-open]` | pair it with T3 Code again |
+| `sbx pair NAME [--no-open]` | add it to this machine's apps again: T3 Code's pairing, Rex.app's host list. A teammate runs this (or `sbx up NAME`) to get a shared sandbox into their own apps |
 | `sbx logs NAME [-n LINES]` | the boot log (with the time each boot step took), T3's and tailscaled's |
 | `sbx run NAME -- COMMAND…` | run a command in a sandbox; a single quoted argument is run as a shell command line |
 | `sbx setup NAME` | upload the setup scripts as they are now and run them |
@@ -509,12 +519,12 @@ browser](#the-browser)). `-p P` can go before or after the command.
 $ sbx plan api -p work
 api (profile work, Modal acme/dev)
   4 CPU, 8192 MiB, runtime vm, up to 24 h
-  image: python:3.12-slim-bookworm + base, node, cli-tools, tailscale, t3, codex, claude, nvim, rex, aws-nss, docker
+  image: python:3.12-slim-bookworm + base, node, cli-tools, tailscale, t3, codex, claude, lazyvim, rex, aws-nss, docker
   environment: ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL, AWS_ACCESS_KEY_ID, …
   egress headers added for: github.com, api.github.com, uploads.github.com, raw.githubusercontent.com
   sidecars: edge (512 MiB, own identity)
-  boot steps: 10-aws 20-tailscale 30-docker 50-nvim 60-repos 65-claude 66-codex 70-rex 80-t3
-  after ready: 10-setup 20-rex-welcome 25-t3-welcome 30-rex-panes
+  boot steps: 10-aws 20-tailscale 30-docker 60-repos 65-claude 66-codex 70-rex 80-t3
+  after ready: 08-lazyvim 10-setup 20-rex-welcome 25-t3-welcome 30-rex-panes
   before sleep: 10-t3 20-rex-panes 30-rex 40-docker 50-tailscale
   one-shot values minted at boot: TS_AUTHKEY
 ```
@@ -600,7 +610,7 @@ type, shown before it runs, and its output streams into a run screen.
 - **Sandboxes** (home): grouped by profile, each with its status, and the details of the selected one
   beside the list. `/` filters by name, profile or repo; `enter` opens one; `i` reads what runs in an
   awake sandbox (boot state, the last setup run, T3 threads, Docker containers).
-- **Actions:** `w` wake, `s` sleep, `p` pair with T3 Code, `t` run the setup scripts, `l` logs, `a` plan,
+- **Actions:** `w` wake, `s` sleep, `p` connect this machine's apps again, `t` run the setup scripts, `l` logs, `a` plan,
   `x` remove (you type the name to confirm; `f` removes anyway once `sbx` refused), `n` new sandbox.
   A key acts only where it applies: a sleeping sandbox has no sleep.
 - **Profiles** (`tab`): the provider, plugins and sandboxes of each, and profiles that don't resolve with
@@ -897,7 +907,7 @@ are uploaded fresh on every wake, and they install what the snapshot lacks:
 | aws | builds the name-service module and trusts the edge CA (also after `sbx init --rotate-ca`) |
 | claude, codex | installs the CLI, or puts it back on `PATH` |
 | docker | moves to the VM runtime and installs Docker Engine |
-| nvim | installs the configured version; your config is copied on every boot anyway |
+| lazyvim | installs the configured versions of Neovim and lazygit; your config is copied on every boot anyway |
 | browse | installs browse and its command; the agents get its MCP server |
 | mcp | the agents get the servers (a stdio server's command is yours to install) |
 | rex | installs the Rex server |

@@ -89,7 +89,7 @@ describe("the plugin", () => {
   test("gives every agent browse's MCP server, and the network a browser to carry", () => {
     const reg = registry()
     const plugin = browse()
-    expect(plugin).toMatchObject({ id: "browse", kind: "feature" })
+    expect(plugin).toMatchObject({ id: "browse", kind: "tool" })
     plugin.register!({ registry: reg } as unknown as ProfileContext)
     expect(reg.mcpServers).toEqual([{ name: "browse", command: "/usr/local/bin/browse", args: ["mcp"] }])
     expect(reg.lends.map((l) => l.name)).toEqual(["browse"])

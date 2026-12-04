@@ -49,7 +49,7 @@ describe("the mcp plugin", () => {
   test("registers a profile's servers for the agents", () => {
     const reg = registry()
     const plugin = mcp({ tools: { command: "tools-mcp", args: ["--stdio"], env: { TOOLS_MODE: "ro" } }, docs: { url: "https://mcp.example.com/mcp" }, keyed: { url: "https://keyed.example.com/mcp", headers: { "X-Team": "blue" } } })
-    expect(plugin).toMatchObject({ id: "mcp", kind: "feature" })
+    expect(plugin).toMatchObject({ id: "mcp", kind: "tool" })
     expect(plugin.requires).toBeUndefined()
     plugin.register!(profile(reg))
     expect(reg.mcpServers).toEqual([

@@ -23,7 +23,7 @@ sandboxes
   sleep NAME                                               snapshot and stop
   rm NAME [MORE...] [--force] [--keep-snapshot]            delete sandboxes and what they registered
   ls                                                       all sandboxes, every profile (shared ones: everyone's)
-  pair NAME [--no-open]                                    introduce it to T3 Code again
+  pair NAME [--no-open]                                    add it to this machine's apps again (T3, Rex)
   logs NAME [-n LINES]                                     boot, T3 and network logs
   run NAME -- COMMAND...                                   run a command in a sandbox
   setup NAME                                               re-run the setup scripts now

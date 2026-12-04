@@ -28,7 +28,7 @@ export const codex = (options: CodexOptions = {}): SandboxPlugin => {
   const secret = options.secret ?? "sbx-openai"
   return {
     id: "codex",
-    kind: "agent",
+    kind: "harness",
     ...(auth === "api-key" ? { requires: ["egress.headerInjection", "secrets"] as const } : {}),
     register: (ctx) => {
       ctx.registry.agents.push({ id: "codex", name: "Codex", command: `codex -m ${model}`, t3Provider: "codex", model })

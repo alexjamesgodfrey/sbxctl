@@ -80,7 +80,7 @@ const root = (text: string) => {
 }
 
 const ids = (profile: ProfileConfig) => profile.plugins.map((p) => p.id)
-const plugin = (id: string, more: Partial<SandboxPlugin> = {}): SandboxPlugin => ({ id, kind: "feature", ...more })
+const plugin = (id: string, more: Partial<SandboxPlugin> = {}): SandboxPlugin => ({ id, kind: "tool", ...more })
 
 /**
  * An engine for `profile` on the fake provider, with only the plugins named: what those make of
@@ -304,7 +304,7 @@ describe("config.toml", () => {
     // Nothing says "vm" in the file: the docker plugin asks for it.
     const docker = root(BASE + "[profiles.a.sandbox]\ndocker = true\n").profile("a")
     expect(docker.settings.runtime).toBeUndefined()
-    expect(docker.plugins.find((p) => p.id === "docker")).toMatchObject({ kind: "feature", requires: ["runtime.vm"] })
+    expect(docker.plugins.find((p) => p.id === "docker")).toMatchObject({ kind: "tool", requires: ["runtime.vm"] })
     const plan = await Effect.runPromise((await engineWith(docker, ["docker"])).plan("x"))
     expect(plan.spec.runtime).toBe("vm")
     expect(plan.image.steps.map((s) => s.id)).toContain("docker")
@@ -391,19 +391,19 @@ describe("config.toml", () => {
 
   test("sections switch the built-in plugins on and off", () => {
     const usual = ids(root(BASE).profile("a"))
-    for (const id of ["tailscale", "codex", "claude", "nvim", "rex", "t3", "sleep"]) expect(usual).toContain(id)
+    for (const id of ["tailscale", "codex", "claude", "lazyvim", "rex", "t3", "sleep"]) expect(usual).toContain(id)
     for (const id of ["models", "github", "docker", "ssh", "tailscale-ssh"]) expect(usual).not.toContain(id)
     // Codex comes before Claude: the order of the first-boot layout.
     expect(usual.indexOf("codex")).toBeLessThan(usual.indexOf("claude"))
 
     const changed = root(
       BASE +
-        "[profiles.a.agents]\nclaude = false\n[profiles.a.editor]\nnvim = false\n[profiles.a.rex]\nenabled = false\n[profiles.a.github]\nenabled = true\n" +
+        "[profiles.a.agents]\nclaude = false\n[profiles.a.editor]\nlazyvim = false\n[profiles.a.rex]\nenabled = false\n[profiles.a.github]\nenabled = true\n" +
         '[profiles.a.models]\nopenai_base_url = "https://models:8318/v1"\n' +
         '[[profiles.a.egress.header]]\ndomain = "api.example.com"\nsecret = "sbx-example"\nheaders = { Authorization = "Bearer $TOKEN" }\n',
     ).profile("a")
     for (const id of ["tailscale", "codex", "t3", "models", "github", "egress-api.example.com"]) expect(ids(changed)).toContain(id)
-    for (const id of ["claude", "nvim", "rex"]) expect(ids(changed)).not.toContain(id)
+    for (const id of ["claude", "lazyvim", "rex"]) expect(ids(changed)).not.toContain(id)
     expect(new Set(ids(changed)).size).toBe(ids(changed).length)
   })
 })

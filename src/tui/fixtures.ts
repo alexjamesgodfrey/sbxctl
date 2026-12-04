@@ -85,11 +85,11 @@ export const BROKEN = 'profile lab: needs a sandbox provider, e.g. provider: mod
 export const profiles = (): Profiles => ({
   defaultProfile: "work",
   profiles: [
-    { name: "personal", provider: "Modal jdoe/main", plugins: ["tailscale", "tailscale-ssh", "github", "codex", "nvim", "t3", "rex"], defaultRepo: null },
+    { name: "personal", provider: "Modal jdoe/main", plugins: ["tailscale", "tailscale-ssh", "github", "codex", "lazyvim", "t3", "rex"], defaultRepo: null },
     {
       name: "work",
       provider: "Modal acme/dev",
-      plugins: ["tailscale", "models", "github", "aws", "docker", "codex", "claude", "nvim", "t3", "rex"],
+      plugins: ["tailscale", "models", "github", "aws", "docker", "codex", "claude", "lazyvim", "t3", "rex"],
       defaultRepo: "acme/api",
     },
     { name: "lab", error: BROKEN },

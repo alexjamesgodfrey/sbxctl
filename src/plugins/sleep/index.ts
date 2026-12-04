@@ -54,7 +54,7 @@ export const sleep = (options: SleepOptions = {}): SandboxPlugin => {
 
   return {
     id: "sleep",
-    kind: "feature",
+    kind: "core",
     doctor: (ctx): Finding[] => [{ level: "info", label: `sleep: ${rule(ctx)}; sandboxes put themselves to sleep` }],
     guest: (ctx) => {
       const idle = idleSeconds(ctx, ctx.sandbox.kind)

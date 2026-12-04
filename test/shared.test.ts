@@ -198,7 +198,7 @@ describe("a shared profile", () => {
   test("a removal the registry couldn't be told of is an error, and running it again finishes it", async () => {
     const provider = account()
     let cuts = 1
-    const cut: SandboxPlugin = { id: "cut", kind: "feature", removed: () => void (cuts-- > 0 && (provider.failing.registry = "no network")) }
+    const cut: SandboxPlugin = { id: "cut", kind: "tool", removed: () => void (cuts-- > 0 && (provider.failing.registry = "no network")) }
     const alice = await person("alice", provider, { plugins: [cut] })
     await alice.does((e) => e.up("api"))
     expect(await alice.refused((e) => e.rm("api"))).toBe("api is removed, but the registry still lists it (fake registry: no network). Run `sbx rm --force api` again")
@@ -314,7 +314,7 @@ describe("two people at the same sandbox", () => {
   // abandoned lock and is working in the sandbox when her command comes back to life.
   test("a command that was held up and lost its lock stops before it stops the instance", async () => {
     const provider = account()
-    const takenOver: SandboxPlugin = { id: "nap", kind: "feature", beforeSleep: () => void holding(provider, "api", { by: "bob", what: "waking", secondsAgo: 30 }) }
+    const takenOver: SandboxPlugin = { id: "nap", kind: "tool", beforeSleep: () => void holding(provider, "api", { by: "bob", what: "waking", secondsAgo: 30 }) }
     const alice = await person("alice", provider, { plugins: [takenOver] })
     await alice.does((e) => e.up("api"))
     const before = provider.registry.get("sandbox/api")

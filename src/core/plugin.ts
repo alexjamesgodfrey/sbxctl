@@ -404,7 +404,22 @@ export interface PluginCommand {
   readonly run: (ctx: CommandContext, args: { values: Record<string, unknown>; positionals: string[] }) => Awaitable<void | number>
 }
 
-export type PluginKind = "network" | "credential" | "agent" | "client" | "feature"
+/**
+ * What a plugin is, for people (`sbx profile show`); only `network` changes what sbxctl does.
+ * Each answers one question about a sandbox (what it runs on is the provider's, not a plugin's):
+ * - `network`: how people reach it (ssh, tailscale)
+ * - `credential`: what it may use without the secret going inside (models, github, aws)
+ * - `harness`: which coding agent runs in it (codex, claude); announced in `registry.agents`
+ * - `client`: which app on a person's machine it is added to (t3, rex)
+ * - `tool`: what is in it for people or agents to use (lazyvim, docker, browse, mcp)
+ * - `core`: sbxctl's own behaviour, written as plugins (base, sleep)
+ *
+ * Any kind may have a half on each person's machine (T3's pairing, Rex's host list, browse's
+ * lending): `ready` sets it up and `removed` takes it away, with what this machine has in
+ * `ctx.local`. `ready` runs on every `sbx up` and `sbx pair` on that machine, so a teammate gets
+ * theirs by running either; nothing of it lives in the sandbox.
+ */
+export type PluginKind = "network" | "credential" | "harness" | "client" | "tool" | "core"
 
 export interface SandboxPlugin {
   /** Unique within a profile; also names the plugin's guest steps and state. */

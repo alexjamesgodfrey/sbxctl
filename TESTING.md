@@ -19,13 +19,13 @@ Config as code, in a directory of its own so nothing touches a real setup:
 export SBX_CONFIG_DIR=/tmp/sbx-try/config SBX_STATE_DIR=/tmp/sbx-try/state
 mkdir -p "$SBX_CONFIG_DIR"
 cat > "$SBX_CONFIG_DIR/sbxctl.config.ts" <<'EOF'
-import { defineConfig, dockerLocal, nvim, sleep } from "sbxctl"
+import { defineConfig, dockerLocal, lazyvim, sleep } from "sbxctl"
 
 export default defineConfig({
   profiles: {
     local: {
       provider: dockerLocal(),
-      plugins: [nvim(), sleep({ idleMinutes: 2, checkSeconds: 15 })],   // a short fuse, to watch it sleep
+      plugins: [lazyvim(), sleep({ idleMinutes: 2, checkSeconds: 15 })],   // a short fuse, to watch it sleep
       cpu: 2,            // the default is 4; Docker refuses more CPUs than it has
       memoryMiB: 4096,
     },
@@ -34,11 +34,12 @@ export default defineConfig({
 EOF
 ```
 ```sh
-sbx profile ls                             # local · local Docker · nvim, sleep
+sbx profile ls                             # local · local Docker · lazyvim, sleep
 sbx doctor                                 # "local Docker: credentials work", "sleep: after 2m without use; sandboxes put themselves to sleep" … ready
 sbx plan t1 --repo octocat/Hello-World     # what the sandbox will be made of; creates nothing
 ```
-The plan lists the image layers (`base, node, cli-tools, nvim`) and the boot steps (`50-nvim 60-repos`).
+The plan lists the image layers (`base, node, cli-tools, lazyvim`), the boot steps (`60-repos`) and what runs
+after ready (`08-lazyvim` among them).
 
 ### Create, use, sleep, wake
 ```sh
@@ -53,7 +54,7 @@ minutes)`, then `booting`, `cloning`, `ready`, and a last line with the containe
 | `sbx ls` | `t1`, profile `local`, `awake` |
 | `sbx run t1 -- 'hostname; whoami; ls /work/Hello-World'` | `t1`, `root`, `README` |
 | `docker ps --filter label=sbxctl=1` | one container, `sbx-t1` |
-| `sbx logs t1` | the boot log, with `[sbx] step nvim: … ms` and `[sbx] step repos: … ms` |
+| `sbx logs t1` | the boot log, with `[sbx] step repos: … ms` |
 | `sbx run t1 -- 'echo kept > /work/Hello-World/NOTE.md'` then `sbx sleep t1` | `t1 asleep (snapshot sha256:…)`; `docker ps` no longer lists it, `docker images sbxctl-snapshot` has the snapshot |
 | `sbx up t1` | `waking t1`, ready in seconds, no clone |
 | `sbx run t1 -- cat /work/Hello-World/NOTE.md` | `kept` |
@@ -86,7 +87,7 @@ In the config, add `import { dotfiles } from "./plugins/dotfiles/index.ts"` and
 
 | Command | Expect |
 | --- | --- |
-| `sbx plan t1` | boot steps: `50-nvim 60-repos 62-dotfiles` |
+| `sbx plan t1` | boot steps: `60-repos 62-dotfiles` |
 | `sbx sleep t1 && sbx up t1` | the plugin reaches the existing sandbox on its next wake |
 | `sbx run t1 -- ls /root/.dotfiles` | the repo's files |
 | remove `dotfiles(…)` from the config, `sbx sleep t1 && sbx up t1`, `sbx logs t1` | `[sbx] dotfiles is no longer enabled; cleaning up`, and `/root/.dotfiles` is gone |

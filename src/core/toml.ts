@@ -11,7 +11,7 @@
  */
 import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
-import { aws, browse, claude, codex, docker, egressHeader, github, mcp, models as modelProxy, nvim, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { aws, browse, claude, codex, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
@@ -69,7 +69,7 @@ export const DEFAULTS: Record<string, Section> = {
   // (through it, like Claude) or "api-key" (straight to OpenAI, with the key in openai_secret
   // added at the egress).
   models: { anthropic_base_url: "", openai_base_url: "", tailnet_forwards: [], key_secret: "", codex_auth: "proxy", openai_secret: "sbx-openai" },
-  editor: { nvim: true, nvim_version: "0.12.4", nvim_config: "~/.config/nvim" },
+  editor: { lazyvim: true, nvim_version: "0.12.4", lazygit_version: "0.67.0", nvim_config: "~/.config/nvim" },
   // enabled = false: no T3 server in sandboxes. app = false: leave T3 Code on this machine alone
   // (no pairing), for yourself, while sandboxes keep their T3 server.
   t3: { enabled: true, app: true, auto_pair: true, auto_confirm: true },
@@ -300,7 +300,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       // Agents in the order of the first-boot layout, top to bottom.
       c.agents!.codex && codex({ model: c.welcome!.codex_model, auth: models.codex_auth, secret: models.openai_secret }),
       c.agents!.claude && claude({ model: c.welcome!.claude_model }),
-      c.editor!.nvim && nvim({ version: c.editor!.nvim_version, config: c.editor!.nvim_config }),
+      c.editor!.lazyvim && lazyvim({ nvimVersion: c.editor!.nvim_version, lazygitVersion: c.editor!.lazygit_version, config: c.editor!.nvim_config }),
       // T3 before Rex: clients are introduced in this order, and T3's pairing is the one to see first.
       c.t3!.enabled !== false &&
         t3({ version: sandbox.t3_version, autoPair: c.t3!.auto_pair, autoConfirm: c.t3!.auto_confirm, welcomeThreads: c.welcome!.threads, app: c.t3!.app !== false }),

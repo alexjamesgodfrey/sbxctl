@@ -25,7 +25,7 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 | --- | --- | --- |
 | How many per profile | one | any number |
 | What it owns | compute: images, instances, running commands in them, snapshots, secrets | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
-| Built in | Modal, exe.dev, local Docker | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, docker, nvim, t3, rex, sleep |
+| Built in | Modal, exe.dev, local Docker | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, docker, lazyvim, t3, rex, sleep |
 | Written with | Effect (a service) | plain objects; no Effect needed |
 | Declares | the [capabilities](#capabilities-and-requires) it has | the capabilities it `requires` |
 
@@ -48,7 +48,7 @@ import type { SandboxPlugin } from "sbxctl"
 
 export const motd = (options: { text: string }): SandboxPlugin => ({
   id: "motd",
-  kind: "feature",
+  kind: "tool",
   guest: () => ({
     files: [{ path: "/run/sbx/motd/text", content: `${options.text}\n` }],
     steps: [{ kind: "boot", order: 61, name: "motd", script: "cp /run/sbx/motd/text /etc/motd\n" }],
@@ -59,7 +59,7 @@ export const motd = (options: { text: string }): SandboxPlugin => ({
 | Field | |
 | --- | --- |
 | `id` | Unique within a profile (two plugins with one id are refused). Also the key of the plugin's [state](#plugin-state), and by convention the name of its guest steps. |
-| `kind` | `"network"`, `"credential"`, `"agent"`, `"client"` or `"feature"`. A label for people, shown by `sbx profile show`; it changes no behaviour. |
+| `kind` | Which question about a sandbox the plugin answers: `"network"` (how people reach it), `"credential"` (what it may use without the secret going inside), `"harness"` (which coding agent runs in it), `"client"` (which app on a person's machine it is added to), `"tool"` (what is in it for people or agents to use) or `"core"` (sbxctl's own behaviour, written as plugins). Shown by `sbx profile show`; only `"network"` changes what sbxctl does (a sandbox kept off people's apps, like a preview, still gets its network). |
 | `requires` | The provider [capabilities](#capabilities-and-requires) the plugin can't work without. |
 
 `definePlugin(plugin)` returns its argument; use it when you want the object checked against the type
@@ -167,6 +167,13 @@ Hooks of one kind run in list order, the always-present `base` plugin first. Two
 - **`image` only reaches new sandboxes.** The image is built for a sandbox's first boot; later it wakes
   from its own snapshot. See [Image steps](#image-steps).
 
+**A half on each person's machine.** A plugin of any kind may set something up on the machine of
+whoever connects: T3's pairing, Rex.app's host list, browse's lending of a browser. That half is
+`ready` (set it up), with what this machine has done in `ctx.local` (never shared), and `removed`
+(take it away). `ready` runs on every `sbx up` and `sbx pair`, on the machine that runs it, also
+for a sandbox someone else woke. So in a shared profile a teammate gets a sandbox into their own
+apps with `sbx up NAME` or `sbx pair NAME`; nothing of it lives in the sandbox.
+
 To say "my part of the sandbox is in use", write an [activity probe](#activity-probes): it runs inside
 the sandbox, where the `sleep` plugin's watchdog reads it without the broker.
 
@@ -189,7 +196,7 @@ the build cache doesn't depend on the order of the plugin list. The built-in ste
 | 14 | cli-tools | `gh`, the AWS CLI, `uv`, `bun` |
 | 30 | tailscale | Tailscale |
 | 40, 42, 44 | t3, codex, claude | the T3 server and the agents' CLIs (`npm i -g`) |
-| 50, 52 | nvim, rex | Neovim, the Rex server |
+| 50, 52 | lazyvim, rex | Neovim and lazygit, the Rex server |
 | 60, 62 | aws-nss, docker | the AWS name-service module, Docker Engine |
 | 90 | aws-edge-ca | the profile's edge CA certificate |
 
@@ -325,7 +332,6 @@ The numbers the built-in plugins use, so you can place yours:
 | 21 | ssh | sshd and the relay are up; people's accounts are brought up to date (their `/run/sbx/person.d/*.sh` steps) |
 | 25 | tailscale-ssh | the second tailnet and its SSH aliases |
 | 30 | docker | dockerd is running, and the containers from before the sleep |
-| 50 | nvim | Neovim and your config |
 | 60 | repos | the repos are cloned under `/work` (the `base` plugin's step) |
 | 65, 66 | claude, codex | the agents' CLIs are installed and configured |
 | 70 | rex | the Rex server |
@@ -336,6 +342,7 @@ an agent or T3 must find in place, before 65.
 
 | `post` | | what it does |
 | --- | --- | --- |
+| 8 | lazyvim | Neovim, lazygit and your Neovim config; its plugins install in the background |
 | 10 | setup | the profile's and the repos' setup scripts |
 | 20 | rex-welcome | first boot: the Rex session with the agents and the editor |
 | 25 | t3-welcome | first boot: a T3 thread per agent |
@@ -430,19 +437,19 @@ and read in any later hook:
 | `edge` | github (per person) | aws: more `domains` for the edge sidecar to route and mint certificates for, `hosts` for `/etc/hosts`, and `secrets` (callbacks that name provider secrets the sidecar should have) |
 | `models` | models | claude (`anthropicBaseUrl`), codex (`openaiBaseUrl`) |
 | `forwards` | models | tailscale: each `host:port` on the tailnet is made reachable inside the sandbox, at the same name |
-| `editor` | nvim | rex: the editor pane of the first-boot layout (given to its steps as `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`) |
+| `editor` | lazyvim | rex: the editor pane of the first-boot layout (given to its steps as `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`) |
 | `mcpServers` | mcp, browse | claude, codex: each writes them into its own configuration, for root and for every person. Also given to guest steps as `/run/sbx/mcp.json`. |
 | `lends` | browse | ssh: what a person's own machine lends a sandbox, carried to a socket of that person's in it |
 
 All `register` hooks have run before any other hook, so reading the registry in `sandbox`, `guest` or
 `ready` doesn't depend on the order of the plugin list. Reading it inside `register` does.
 
-A new agent is a plugin that installs a CLI and announces it:
+A new agent is a harness plugin: it installs a CLI and announces it:
 
 ```ts
 export const myagent = (): SandboxPlugin => ({
   id: "myagent",
-  kind: "agent",
+  kind: "harness",
   register: (ctx) => {
     ctx.registry.agents.push({ id: "myagent", name: "My Agent", command: "myagent" })
   },
@@ -472,7 +479,7 @@ credential: what differs per person is for the server's command to find out when
 and a token an HTTP server needs is added by an egress rule of the plugin's own (`sandbox: () => ({
 egress: [{ domain, headers, secret }] })`), as the `mcp` plugin does.
 
-An agent plugin is the other half. It reads `/run/sbx/mcp.json` in a script of its own, run by its
+A harness plugin is the other half. It reads `/run/sbx/mcp.json` in a script of its own, run by its
 boot step for root and by its `/run/sbx/person.d/<id>.sh` for each person, and takes out the servers
 it wrote on an earlier boot that are no longer registered while leaving the ones people added
 themselves: `src/plugins/claude/guest/mcp.sh` and `src/plugins/codex/guest/mcp.sh` are the two ways
@@ -660,7 +667,7 @@ fi
 ```ts
 export const dotfiles = (options: DotfilesOptions): SandboxPlugin => ({
   id: "dotfiles",
-  kind: "feature",
+  kind: "tool",
   guest: () => ({
     env: {
       SBX_DOTFILES_REPO: options.repo.includes("://") ? options.repo : `https://github.com/${options.repo}`,

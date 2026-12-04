@@ -563,7 +563,7 @@ describe("profiles", () => {
     expect(text).toMatch(/personal +Modal jdoe\/main +2 +tailscale, tailscale-ssh, github/)
     expect(text).toMatch(/› work · default +Modal acme\/dev +3 · 1 awake +tailscale, models, github/)
     expect(text).toMatch(/Repo +acme\/api +for new sandboxes/)
-    expect(text).toMatch(/Plugins +tailscale, models, github, aws, docker, codex, claude, nvim, t3, rex/)
+    expect(text).toMatch(/Plugins +tailscale, models, github, aws, docker, codex, claude, lazyvim, t3, rex/)
     expect(text).toMatch(/Sandboxes +● api +✗ render +○ web/)
     expect(text).toMatch(/d +Doctor/)
   })

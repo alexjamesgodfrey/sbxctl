@@ -260,7 +260,7 @@ export const browse = (options: BrowseOptions = {}, overrides: BrowseOverrides =
 
   return {
     id: "browse",
-    kind: "feature",
+    kind: "tool",
     register: (ctx) => {
       ctx.registry.mcpServers.push({ name: "browse", command: "/usr/local/bin/browse", args: ["mcp"] })
       ctx.registry.lends.push({

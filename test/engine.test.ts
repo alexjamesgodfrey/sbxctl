@@ -137,7 +137,7 @@ describe("making an engine", () => {
   test("a plugin that needs a capability the provider lacks is refused, by name", async () => {
     const provider = fakeProvider({ capabilities: ["snapshots", "secrets"] })
     const registered: string[] = []
-    const fine: SandboxPlugin = { id: "fine", kind: "feature", requires: ["snapshots"], register: () => void registered.push("fine") }
+    const fine: SandboxPlugin = { id: "fine", kind: "tool", requires: ["snapshots"], register: () => void registered.push("fine") }
     const needy: SandboxPlugin = { id: "needy", kind: "credential", requires: ["secrets", "egress.headerInjection"], register: () => void registered.push("needy") }
 
     const message = await refused(making([fine, needy], {}, provider, new state.Store(":memory:")))
@@ -152,10 +152,10 @@ describe("making an engine", () => {
   })
 
   test("two plugins with one id are refused", async () => {
-    const twin = (): SandboxPlugin => ({ id: "twin", kind: "feature" })
-    expect(await refused(making([twin(), { id: "other", kind: "feature" }, twin()], {}, fakeProvider(), new state.Store(":memory:")))).toBe('profile test: two plugins are called "twin"')
+    const twin = (): SandboxPlugin => ({ id: "twin", kind: "tool" })
+    expect(await refused(making([twin(), { id: "other", kind: "tool" }, twin()], {}, fakeProvider(), new state.Store(":memory:")))).toBe('profile test: two plugins are called "twin"')
     // The built-in base plugin counts.
-    expect(await refused(making([{ id: "base", kind: "feature" }], {}, fakeProvider(), new state.Store(":memory:")))).toBe('profile test: two plugins are called "base"')
+    expect(await refused(making([{ id: "base", kind: "tool" }], {}, fakeProvider(), new state.Store(":memory:")))).toBe('profile test: two plugins are called "base"')
   })
 
   test("every plugin registers before any other hook runs, so they find each other whatever their order", async () => {
@@ -166,7 +166,7 @@ describe("making an engine", () => {
     }
     const agent: SandboxPlugin = {
       id: "agent",
-      kind: "agent",
+      kind: "harness",
       register: (ctx) => {
         ctx.registry.agents.push({ id: "robo", name: "Robo", command: "robo --go" })
         ctx.registry.editor = { label: "ed", command: "ed ." }
@@ -229,8 +229,8 @@ describe("up", () => {
   })
 
   test("the first boot builds the image from the plugins' layers", async () => {
-    const tool: SandboxPlugin = { id: "tool", kind: "feature", image: () => [{ id: "tool", order: 70, commands: ["RUN install-tool"] }, { id: "tool-early", order: 1, commands: ["RUN first"] }] }
-    const other: SandboxPlugin = { id: "other", kind: "feature", image: () => [{ id: "another", order: 70, commands: ["RUN install-another"] }] }
+    const tool: SandboxPlugin = { id: "tool", kind: "tool", image: () => [{ id: "tool", order: 70, commands: ["RUN install-tool"] }, { id: "tool-early", order: 1, commands: ["RUN first"] }] }
+    const other: SandboxPlugin = { id: "other", kind: "tool", image: () => [{ id: "another", order: 70, commands: ["RUN install-another"] }] }
     const { engine, provider } = await setup([tool, other])
     const plan = await run(engine.plan("api"))
     await run(engine.up("api"))
@@ -253,13 +253,13 @@ describe("up", () => {
     const two: EgressRule = { domain: "two.example", headers: { "X-Key": "fixed" } }
     const edge: SidecarSpec = { name: "edge", image: { base: "alpine", steps: [] }, command: ["edge"], secrets: ["sbx-edge"], identityToken: true, memoryMiB: 256 }
     const first: SandboxPlugin = { id: "first", kind: "credential", sandbox: () => ({ env: { A: "from first", SHARED: "from first" }, egress: [one], sidecars: [edge], ports: [3773] }) }
-    const silent: SandboxPlugin = { id: "silent", kind: "feature", sandbox: () => ({}) }
+    const silent: SandboxPlugin = { id: "silent", kind: "tool", sandbox: () => ({}) }
     const second: SandboxPlugin = {
       id: "second",
-      kind: "feature",
+      kind: "tool",
       sandbox: () => ({ env: { B: "from second", SHARED: "from second" }, egress: [two, one], ports: [8080], inboundCidrs: ["203.0.113.7/32"] }),
     }
-    const hookless: SandboxPlugin = { id: "hookless", kind: "feature" }
+    const hookless: SandboxPlugin = { id: "hookless", kind: "tool" }
     const { engine, provider } = await setup([first, silent, hookless, second])
     await run(engine.up("api"))
 
@@ -275,7 +275,7 @@ describe("up", () => {
   })
 
   test("a plugin may replace one of core's environment settings", async () => {
-    const { engine, provider } = await setup([{ id: "prompting", kind: "feature", sandbox: () => ({ env: { GIT_TERMINAL_PROMPT: "1" } }) }])
+    const { engine, provider } = await setup([{ id: "prompting", kind: "tool", sandbox: () => ({ env: { GIT_TERMINAL_PROMPT: "1" } }) }])
     await run(engine.up("api"))
     expect(provider.instances[0]!.request.spec.env.GIT_TERMINAL_PROMPT).toBe("1")
   })
@@ -295,7 +295,7 @@ describe("up", () => {
     ["gvisor in the settings, vm from one plugin of several", "gvisor", [undefined, "vm", "gvisor"], "vm"],
   ])('runtime, where "vm" wins over anything else: %s', async (_case, setting, plugins, want) => {
     const { engine, provider } = await setup(
-      plugins.map((runtime, i): SandboxPlugin => ({ id: `p${i}`, kind: "feature", sandbox: () => (runtime ? { runtime } : {}) })),
+      plugins.map((runtime, i): SandboxPlugin => ({ id: `p${i}`, kind: "tool", sandbox: () => (runtime ? { runtime } : {}) })),
       { settings: setting ? { runtime: setting } : {} },
     )
     await run(engine.up("api"))
@@ -402,7 +402,7 @@ describe("up", () => {
 
   test("the repo: given, or the profile's, or none", async () => {
     const seen: SandboxInfo[] = []
-    const watcher: SandboxPlugin = { id: "watcher", kind: "feature", sandbox: (ctx) => (seen.push(ctx.sandbox), {}) }
+    const watcher: SandboxPlugin = { id: "watcher", kind: "tool", sandbox: (ctx) => (seen.push(ctx.sandbox), {}) }
     const { engine, provider, store } = await setup([watcher], { settings: { repo: "acme/main", repos: ["acme/web", "https://git.example/tools.git", "acme/api"] } })
 
     await run(engine.up("one", { repo: "acme/api", branch: "feature/x" }))
@@ -503,7 +503,7 @@ describe("up", () => {
 
   test("two plugins putting a file in the same place is said so", async () => {
     const file = { path: "/run/sbx/shared.json", content: "{}" }
-    const { engine, provider } = await setup([{ id: "a", kind: "feature", guest: () => ({ files: [file] }) }, { id: "b", kind: "feature", guest: () => ({ files: [file] }) }])
+    const { engine, provider } = await setup([{ id: "a", kind: "tool", guest: () => ({ files: [file] }) }, { id: "b", kind: "tool", guest: () => ({ files: [file] }) }])
     expect(await refused(engine.up("api"))).toBe("guest bundle: b: /run/sbx/shared.json is already provided by another plugin")
     expect(provider.requests).toEqual([])
   })
@@ -596,7 +596,7 @@ describe("hooks", () => {
     const called: string[] = []
     const plain: SandboxPlugin = {
       id: "plain",
-      kind: "feature",
+      kind: "tool",
       sandbox: () => ({ env: { FROM_PLAIN: "1" } }),
       guest: () => ({ env: { GUEST_PLAIN: "1" } }),
       afterBoot: () => void called.push("plain.afterBoot"),
@@ -610,7 +610,7 @@ describe("hooks", () => {
     }
     const promised: SandboxPlugin = {
       id: "promised",
-      kind: "feature",
+      kind: "tool",
       sandbox: async () => ({ env: { FROM_PROMISE: "1" } }),
       guest: () => new Promise((resolve) => setTimeout(() => resolve({ env: { GUEST_PROMISE: "1" } }), 5)),
       afterBoot: async () => void called.push("promised.afterBoot"),
@@ -624,7 +624,7 @@ describe("hooks", () => {
     }
     const effectful: SandboxPlugin = {
       id: "effectful",
-      kind: "feature",
+      kind: "tool",
       sandbox: () => Effect.succeed({ env: { FROM_EFFECT: "1" } }),
       guest: () =>
         Effect.gen(function* () {
@@ -700,7 +700,7 @@ describe("hooks", () => {
     const seen: Array<Record<string, unknown>> = []
     const counter = (id: string): SandboxPlugin => ({
       id,
-      kind: "feature",
+      kind: "tool",
       guest: (ctx) => {
         seen.push({ id, sandbox: ctx.sandbox.name, planning: ctx.planning, ...ctx.state.get() })
         // Written while only planning a new sandbox: must go nowhere.
@@ -1243,7 +1243,7 @@ describe("plan", () => {
   test("for a sandbox that exists, it plans the next boot of that one", async () => {
     const minted: string[] = []
     const firstBoots: boolean[] = []
-    const watcher: SandboxPlugin = { id: "watcher", kind: "feature", sandbox: (ctx) => (ctx.planning && firstBoots.push(ctx.sandbox.firstBoot), {}) }
+    const watcher: SandboxPlugin = { id: "watcher", kind: "tool", sandbox: (ctx) => (ctx.planning && firstBoots.push(ctx.sandbox.firstBoot), {}) }
     const { engine, provider, store } = await setup([minting(minted), watcher], { settings: { repo: "acme/main" } })
     await run(engine.up("api", { repo: "acme/api" }))
     await run(engine.sleep("api"))
@@ -1274,7 +1274,7 @@ describe("doctor", () => {
         ],
       },
       { id: "broken", kind: "client", doctor: () => { throw new Error("cannot look") } },
-      { id: "silent", kind: "feature" },
+      { id: "silent", kind: "tool" },
     ]
     const { engine } = await setup(plugins, { provider, settings: { cpu: 6, memoryMiB: 12288, idleMinutes: 20 } })
 
@@ -1287,7 +1287,7 @@ describe("doctor", () => {
     expect(findings.at(-1)).toEqual({ level: "info", label: "sandbox: 6 CPU, 12288 MiB; plugins: base, token, broken, silent" })
     // Without the sleep plugin nothing sleeps for being idle, which is worth knowing.
     expect(findings.at(-2)).toMatchObject({ level: "info", label: expect.stringContaining("idle sleep: off") })
-    const watched = await setup([...plugins, { id: "sleep", kind: "feature" }], { provider })
+    const watched = await setup([...plugins, { id: "sleep", kind: "tool" }], { provider })
     expect((await run(watched.engine.doctor)).some((f) => f.label.startsWith("idle sleep"))).toBe(false)
 
     provider.checkError = "the token has expired"
