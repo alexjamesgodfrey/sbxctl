@@ -11,7 +11,7 @@
  */
 import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
-import { aws, claude, codex, docker, egressHeader, github, models as modelProxy, nvim, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { aws, browse, claude, codex, docker, egressHeader, github, mcp, models as modelProxy, nvim, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
@@ -87,6 +87,16 @@ export const DEFAULTS: Record<string, Section> = {
     app: true,
   },
   egress: { header: [] },
+  // MCP servers for the agents, [mcp.servers.NAME]: command (with args, env) for one the agent
+  // starts, or url for an HTTP one, whose headers are written as they are, or, with secret (a
+  // provider secret whose keys `$NAME` in a header names), added outside the sandbox.
+  mcp: { servers: {} },
+  // The agents use a person's real browser (https://opencode.ai/browse), lent from that person's
+  // own machine while they are connected; needs [ssh]. Yours to choose, per machine: lend, to
+  // "own" (the sandboxes you made), "all" (every one you connect to) or "off"; and context, a
+  // relay of its own for a browser profile kept for agents (`sbx browse context add NAME`).
+  // Once per machine: `sbx browse setup`.
+  browse: { enabled: false, version: "", lend: "own", context: "" },
   // When a sandbox sleeps. ignore: sources that don't count as use, by the names `sbx activity`
   // shows ("pane:dev", "tty:*"). load: awake while the 5-minute load average is at least this
   // (0: off). keep_awake: [{ name, command }], awake while the command exits 0.
@@ -98,7 +108,7 @@ const isTable = (v: unknown): v is Section => typeof v === "object" && v !== nul
 /**
  * Settings that only change what happens on your own machine, never what a sandbox is: which
  * desktop apps hear of it, which AWS sign-in reads the profile's provider token, your model proxy
- * (only ever added to sandboxes you made) and your commit author. In a shared repo profile these
+ * (only ever added to sandboxes you made), which browser of yours you lend and your commit author. In a shared repo profile these
  * are the only ones your own config can change; the rest is the repo's.
  */
 export const MACHINE_ONLY: ReadonlyArray<string> = [
@@ -106,6 +116,7 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
   "models.anthropic_base_url", "models.openai_base_url", "models.key_secret",
   "rex.app", "rex.cli", "rex.icon", "rex.app_relaunch",
   "t3.app", "t3.auto_pair", "t3.auto_confirm",
+  "browse.lend", "browse.context",
   "git.name", "git.email",
 ]
 
@@ -200,6 +211,10 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   if (!["proxy", "api-key"].includes(models.codex_auth)) refuse(`[models] codex_auth is "proxy" or "api-key", not "${models.codex_auth}"`)
   const hasProxy = models.anthropic_base_url || models.openai_base_url || models.tailnet_forwards.length
   if (models.tailnet_forwards.length && !tailnet) refuse("[models] tailnet_forwards need [tailscale]")
+  const browseOn = c.browse!.enabled === true
+  if (browseOn && !sshOn) refuse("[browse] needs [ssh] enabled = true: a person's browser is lent to a sandbox over their ssh connection")
+  const servers = c.mcp!.servers
+  if (!isTable(servers)) refuse("[mcp] servers is a table of servers: [mcp.servers.NAME]")
   if (c.github!.per_person && !c.aws!.enabled) refuse("[github] per_person = true needs [aws]: each person's token is added by the edge sidecar")
   const panesOf = (repos: Section | undefined) => {
     const panes: Record<string, Array<{ label: string; command: string }>> = {}
@@ -246,6 +261,11 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
         }),
       ...(c.egress!.header as Array<{ domain: string; headers: Record<string, string>; secret?: string }>).map((rule) => egressHeader(rule)),
       sandbox.docker && docker(),
+      Object.keys(servers).length > 0 && checked("[mcp]", () => mcp(servers)),
+      browseOn &&
+        checked("[browse]", () =>
+          browse({ ...(c.browse!.version ? { version: String(c.browse!.version) } : {}), lend: c.browse!.lend, ...(c.browse!.context ? { context: c.browse!.context } : {}) }),
+        ),
       // Agents in the order of the first-boot layout, top to bottom.
       c.agents!.codex && codex({ model: c.welcome!.codex_model, auth: models.codex_auth, secret: models.openai_secret }),
       c.agents!.claude && claude({ model: c.welcome!.claude_model }),

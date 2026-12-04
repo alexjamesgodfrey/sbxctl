@@ -1,10 +1,12 @@
 /** The built-in plugins. */
 export { aws, type AwsOptions } from "./aws/index.ts"
+export { browse, type BrowseOptions } from "./browse/index.ts"
 export { claude, type ClaudeOptions } from "./claude/index.ts"
 export { codex, type CodexOptions } from "./codex/index.ts"
 export { docker } from "./docker/index.ts"
 export { egressHeader, type EgressHeaderOptions } from "./egress/index.ts"
 export { github, type GithubOptions } from "./github/index.ts"
+export { mcp, type McpServerOptions } from "./mcp/index.ts"
 export { models, type ModelsOptions } from "./models/index.ts"
 export { nvim, type NvimOptions } from "./nvim/index.ts"
 export { rex, type RexOptions } from "./rex/index.ts"

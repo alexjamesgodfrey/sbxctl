@@ -23,7 +23,7 @@ const proxy = Bun.serve({
 const origin = `http://127.0.0.1:${proxy.port}`
 afterAll(() => proxy.stop(true))
 
-const context = () => ({ registry: { agents: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } } as Registry }) as unknown as ProfileContext
+const context = () => ({ registry: { agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } } as Registry }) as unknown as ProfileContext
 const doctor = (options: Parameters<typeof models>[0]) => Promise.resolve(models(options).doctor!(context())) as Promise<ReadonlyArray<{ level: string; label: string; fix?: string }>>
 
 describe("what it tells the other plugins", () => {
@@ -35,7 +35,7 @@ describe("what it tells the other plugins", () => {
   })
 
   test("Codex goes through the proxy unless it has an API key", async () => {
-    const ctx = { ...context(), registry: { agents: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, models: { openaiBaseUrl: "https://model-host.example.ts.net:8318/v1" } } } as never
+    const ctx = { ...context(), registry: { agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, models: { openaiBaseUrl: "https://model-host.example.ts.net:8318/v1" } } } as never
     const env = async (auth?: "proxy" | "api-key") => (await Promise.resolve(codex(auth ? { auth } : {}).guest!(ctx)) as { env: Record<string, string> }).env
     for (const auth of [undefined, "proxy"] as const) {
       expect(await env(auth)).toEqual({ SBX_CODEX_AUTH: "proxy", SBX_OPENAI_BASE_URL: "https://model-host.example.ts.net:8318/v1" })

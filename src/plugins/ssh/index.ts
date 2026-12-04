@@ -16,6 +16,10 @@
  *     own that stays the same, so T3 Code and a browser always find it at one address. A
  *     published port is forwarded to the same number when that is free, so an app that knows
  *     its own origin (http://localhost:3010) works unchanged.
+ *   - when this machine lends the sandbox something (the registry's `lends`: a browser, say), a
+ *     second background process (`sbx ssh-lend`) with a connection of its own. It serves what is
+ *     lent on this machine's loopback and has sshd put a socket for it in the sandbox. Apart from
+ *     the forwarder, so that neither can take the other down.
  */
 import { spawn, spawnSync } from "node:child_process"
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -23,12 +27,12 @@ import { createServer } from "node:net"
 import { homedir, hostname } from "node:os"
 import { join } from "node:path"
 import { sleep, sq } from "../../core/host.ts"
-import { publishedPorts, type CommandContext, type Instance, type PluginCommand, type SandboxContext, type SandboxPlugin } from "../../core/plugin.ts"
+import { lendSocket, publishedPorts, type CommandContext, type Instance, type PluginCommand, type SandboxContext, type SandboxPlugin } from "../../core/plugin.ts"
 import { findRepo } from "../../core/repo.ts"
 import { selfCommand } from "../../core/self.ts"
 import { account } from "../../core/shared.ts"
 import {
-  carry, configPath, forwarderPid, hostAlias, hostsPath, keyPath, logPath, pidPath, portsPath,
+  carry, configPath, forwarderPid, hostAlias, hostsPath, keyPath, lendLogPath, lendPidPath, lenderPid, logPath, pidPath, portsPath,
   readJson, secondsLeft, sshDir, tokenPath, tryCachedProxy, writeJson, type CachedToken,
 } from "./fast.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
@@ -47,6 +51,8 @@ export interface SshOverrides {
   readonly startForwarder?: (profile: string, sandbox: string, forwardArgs?: string[], proxy?: string) => void
   /** Wait until `url` answers. */
   readonly reachable?: (url: string, seconds: number) => Promise<boolean>
+  /** Start the background process that carries this machine's lends to a sandbox. */
+  readonly startLender?: (profile: string, sandbox: string) => void
 }
 
 /** Where this machine's forwards of clients' ports start (T3's server, Rex's). */
@@ -227,10 +233,37 @@ const startForwarder = (profile: string, sandbox: string, args?: string[], proxy
   closeSync(log)
 }
 
+const startLender = (profile: string, sandbox: string) => {
+  mkdirSync(join(sshDir(), "lend"), { recursive: true, mode: 0o700 })
+  const log = openSync(lendLogPath(sandbox), "a")
+  const [executable, ...prefix] = selfCommand()
+  const child = spawn(executable!, [...prefix, "-p", profile, "ssh-lend", sandbox], { detached: true, stdio: ["ignore", log, log], env: { ...process.env, ...carriedEnv() } })
+  child.unref()
+  closeSync(log)
+}
+
+/** End a background process of ours, and the ssh it runs: they are one process group. */
+const end = (pid: number) => {
+  if (!pid) return
+  try {
+    process.kill(-pid, "SIGTERM")
+  } catch {
+    try {
+      process.kill(pid, "SIGTERM")
+    } catch {
+      // already gone
+    }
+  }
+}
+
+/** How many times in a row the lender's ssh may fail at once before it gives up. */
+const LEND_TRIES = 6
+
 export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): SandboxPlugin => {
   const relayPort = options.relayPort ?? 2222
   const user = account()
   const start = overrides.startForwarder ?? startForwarder
+  const lend = overrides.startLender ?? startLender
   const reachable = overrides.reachable ?? waitForHttp
   const bootedUsers = new Set<string>()
   const preTokens = new Map<string, Promise<{ readonly url: string; readonly token: string } | null>>()
@@ -272,6 +305,14 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       const made = pendingToken ? await pendingToken : await mintToken(instance)
       if (made) writeJson(tokenPath(name), { instance: instance.id, url: made.url, token: made.token } satisfies CachedToken)
       start(ctx.profile.name, name, args, proxyCommand(ctx.profile.name, name, false))
+    }
+    // What this machine lends the sandbox, in a background process of its own.
+    if (!lenderPid(name)) {
+      for (const offer of ctx.registry.lends) {
+        if (!(await Promise.resolve(offer.offered(ctx)).catch(() => false))) continue
+        lend(ctx.profile.name, name)
+        break
+      }
     }
     const first = Object.entries(allocation.clients)[0]
     if (first && !(await reachable(`http://127.0.0.1:${first[1]}/`, 90))) {
@@ -385,6 +426,84 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         }
       },
     },
+    {
+      name: "ssh-lend",
+      summary: "keep what this machine lends a sandbox reachable in it while it is awake",
+      internal: true,
+      run: async (ctx: CommandContext, { positionals }) => {
+        const name = positionals[0]
+        if (!name) throw new Error("usage: sbx ssh-lend NAME")
+        if (lenderPid(name) && lenderPid(name) !== process.pid) return 0
+        writeJson(lendPidPath(name), { pid: process.pid })
+        const log = (message: string) => console.log(`${new Date().toISOString()} ${message}`)
+        const lent: Array<{ name: string; port: number; close: () => void | Promise<void> }> = []
+        let child: ReturnType<typeof spawn> | undefined
+        let stopping = false
+        const stop = () => {
+          stopping = true
+          child?.kill("SIGTERM")
+        }
+        process.on("SIGTERM", stop)
+        process.on("SIGINT", stop)
+        try {
+          const opened = await ctx.open(name, { wake: false })
+          if (!opened) {
+            log(`${name} is asleep; nothing to lend to`)
+            return 0
+          }
+          for (const offer of opened.ctx.registry.lends) {
+            try {
+              if (!(await offer.offered(opened.ctx))) continue
+              const handle = await offer.open(opened.ctx, opened.instance, (message) => log(`${offer.name}: ${message}`))
+              if (handle) lent.push({ name: offer.name, ...handle })
+            } catch (cause) {
+              log(`${offer.name}: ${(cause as Error).message}`)
+            }
+          }
+          if (!lent.length) {
+            log(`nothing to lend ${name}`)
+            return 0
+          }
+          const forwards = lent.flatMap((l) => ["-R", `${lendSocket(l.name, user)}:127.0.0.1:${l.port}`])
+          let quick = 0
+          while (!stopping) {
+            log(`lending ${lent.map((l) => l.name).join(", ")} to ${name}`)
+            const t0 = Date.now()
+            // Not spawnSync: what is lent is served by this process while ssh runs.
+            const code = await new Promise<number | null>((resolve) => {
+              child = spawn(
+                "ssh",
+                [
+                  "-F", configPath(), "-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                  "-o", `ProxyCommand=${proxyCommand(ctx.profile.name, name, false)}`, ...forwards, hostAlias(name),
+                ],
+                { stdio: ["ignore", "inherit", "inherit"] },
+              )
+              child.once("exit", (c) => resolve(c))
+              child.once("error", () => resolve(1))
+            })
+            child = undefined
+            if (stopping) break
+            log(`ssh ended (exit ${code})`)
+            quick = Date.now() - t0 < 10_000 ? quick + 1 : 0
+            if (quick >= LEND_TRIES) {
+              log(`giving up after ${quick} tries; \`sbx up ${name}\` starts this again`)
+              break
+            }
+            await sleep(quick ? 10_000 : 2000)
+            const still = await ctx.open(name, { wake: false }).catch(() => "unknown" as const)
+            if (still === null) {
+              log(`${name} is asleep; done`)
+              break
+            }
+          }
+          return 0
+        } finally {
+          for (const l of lent) await Promise.resolve(l.close()).catch(() => {})
+          if (lenderPid(name) === process.pid) rmSync(lendPidPath(name), { force: true })
+        }
+      },
+    },
   ]
 
   return {
@@ -408,6 +527,11 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         },
         ssh: { host: hostAlias, user },
         clientUrl,
+        relend: (sandbox) => {
+          end(lenderPid(sandbox))
+          rmSync(lendPidPath(sandbox), { force: true })
+          lend(ctx.profile.name, sandbox)
+        },
       }
     },
     commands,
@@ -440,6 +564,8 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
           SBX_SSH_RELAY_PORT: String(relayPort),
           // As name:port:serve:local; connections to the app's port count as use.
           SBX_PORTS: published.map((p) => `${p.name}:${p.port}:0:${p.local ?? p.port}`).join(" "),
+          // What people's machines may lend this sandbox: each gets a directory for their sockets.
+          SBX_LENDS: ctx.registry.lends.map((l) => l.name).join(" "),
         },
         files,
         steps: [
@@ -500,15 +626,10 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     },
     removed: (ctx) => {
       const { name } = ctx.sandbox
-      const pid = forwarderPid(name)
-      // Its ssh too: they are one process group.
-      if (pid) {
-        try {
-          process.kill(-pid, "SIGTERM")
-        } catch {
-          process.kill(pid, "SIGTERM")
-        }
-      }
+      end(forwarderPid(name))
+      end(lenderPid(name))
+      rmSync(lendPidPath(name), { force: true })
+      rmSync(lendLogPath(name), { force: true })
       setHost(name, null)
       rmSync(tokenPath(name), { force: true })
       const all = readJson<Record<string, Allocation>>(portsPath(), {})
@@ -519,4 +640,4 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
 }
 
 /** For tests: where things are kept. */
-export const paths = { keyPath, configPath, hostsPath, portsPath, tokenPath, pidPath }
+export const paths = { keyPath, configPath, hostsPath, portsPath, tokenPath, pidPath, lendPidPath }

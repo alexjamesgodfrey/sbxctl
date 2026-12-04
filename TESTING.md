@@ -262,7 +262,28 @@ With a repo config like [examples/repo/team.toml](examples/repo/team.toml) and i
 6. `./sbx sleep t2`: each forwarder ends by itself (`<state>/ssh/forward/t2.log` says so).
    `./sbx up t2` brings it back, with the same local ports.
 
-## 9. Remove it
+## 9. MCP servers and the browser (optional)
+With `[browse] enabled = true` in the profile of section 8, and a browser paired with browse on this
+machine (`./sbx browse setup`, once; `./sbx browse status` names the browser):
+
+1. `./sbx up t2 --no-open` says `browse: your browser is lent to t2`, and
+   `<state>/ssh/lend/t2.log` says `lending browse to t2`.
+2. `ssh sbx-t2 'sudo claude mcp list; sudo codex mcp list; claude mcp list'`: `browse` is there for the
+   sandbox itself and for your account.
+3. `ssh sbx-t2 'browse navigate https://example.com; browse tabs'`: the page opens in your browser, in
+   a tab group called `sbx-t2`; `sudo browse status` (the sandbox's own agents) names the same browser.
+   Close it from here: `browse tabs close --group=sbx-t2`.
+4. `./sbx browse detach t2`, then `ssh sbx-t2 browse tabs`: `No browser is lent to t2 for <you>…`, and
+   the forwards still work. `./sbx browse attach t2` brings it back within a few seconds.
+5. As the teammate of section 8 (`SBX_USER=bob`, another home): `sbx up t2` says `your browser isn't
+   lent to t2, which is <you>'s`, and bob's `browse tabs` in the sandbox says whose machine to set up.
+6. `./sbx sleep t2`, then `ssh sbx-t2 browse tabs` without `sbx up`: ssh wakes the sandbox and the
+   browser is lent again (the first call may come a moment before the lender has reconnected).
+7. An MCP server of your own: `[profiles.<p>.mcp.servers.docs] url = "https://…"`, sleep and `sbx up`;
+   `claude mcp list` has it. Take it out again and it is gone after the next wake, while one added with
+   `claude mcp add` stays.
+
+## 10. Remove it
 1. `sbx rm t1` refuses while T3 still lists threads, and names them. Archive them in T3 (the sandbox
    must be awake: asleep, `sbx rm` can't check and refuses too) or pass `--force`.
 2. It deletes the running instance, the snapshots, the tailnet devices and the Rex host, and keeps the

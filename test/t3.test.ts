@@ -7,9 +7,9 @@ import { join } from "node:path"
 import type { GuestContribution, Instance, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
 import { t3 } from "../src/plugins/t3/index.ts"
 
-const guest = (plugin: SandboxPlugin) => plugin.guest!({ registry: { agents: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as never) as GuestContribution
+const guest = (plugin: SandboxPlugin) => plugin.guest!({ registry: { agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as never) as GuestContribution
 
-const ctx = { sandbox: { name: "api", workdir: "/work/app", repos: ["app"], repo: null, branch: null, firstBoot: false }, registry: { agents: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } } } as unknown as SandboxContext
+const ctx = { sandbox: { name: "api", workdir: "/work/app", repos: ["app"], repo: null, branch: null, firstBoot: false }, registry: { agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } } } as unknown as SandboxContext
 
 /** An instance whose `t3 thread list` prints `threads` (or fails when given null). */
 const instance = (threads: unknown[] | null): Instance => ({

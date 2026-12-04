@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { GuestContribution, Instance, NetworkInfo, ProfileContext, Registry, SandboxContext } from "../src/core/plugin.ts"
+import { lendSocket, type GuestContribution, type Instance, type Lend, type NetworkInfo, type ProfileContext, type Registry, type SandboxContext } from "../src/core/plugin.ts"
 import { account } from "../src/core/shared.ts"
 import { github, personSecret } from "../src/plugins/github/index.ts"
 import { rex } from "../src/plugins/rex/index.ts"
@@ -16,7 +16,7 @@ import { hostAlias, paths, ssh, sshDir } from "../src/plugins/ssh/index.ts"
 const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
 process.env.HOME = HOME
 
-const registry = (): Registry => ({ agents: [], forwards: [], clientPorts: [{ name: "t3", port: 3773 }, { name: "rex", port: 7297 }], edge: { domains: [], hosts: [], secrets: [] } })
+const registry = (): Registry => ({ agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [{ name: "t3", port: 3773 }, { name: "rex", port: 7297 }], edge: { domains: [], hosts: [], secrets: [] } })
 
 const context = (o: { name?: string; ports?: Array<{ name: string; port: number }>; owner?: string; secrets?: Map<string, Record<string, string>>; said?: string[]; reg?: Registry } = {}): SandboxContext => {
   const secrets = o.secrets ?? new Map()
@@ -86,7 +86,7 @@ describe("the ssh plugin", () => {
     const plugin = ssh({ relayPort: 2300 })
     expect(plugin).toMatchObject({ id: "ssh", kind: "network", requires: ["connectTokens"] })
     const guest = (await plugin.guest!(context())) as GuestContribution
-    expect(guest.env).toEqual({ SBX_NETWORK: "ssh", SBX_SSH_RELAY_PORT: "2300", SBX_PORTS: "" })
+    expect(guest.env).toEqual({ SBX_NETWORK: "ssh", SBX_SSH_RELAY_PORT: "2300", SBX_PORTS: "", SBX_LENDS: "" })
     expect(guest.files!.map((f) => f.path)).toEqual(["/run/sbx/ssh/relay.py", "/run/sbx/ssh/person.sh"])
     expect(guest.steps).toEqual([expect.objectContaining({ kind: "boot", order: 21, name: "ssh" })])
     // A published port is watched for use: a browser on it keeps the sandbox awake.
@@ -222,7 +222,71 @@ describe("the ssh plugin", () => {
 
   test("its commands: ssh for people, the proxy and the forwarder for sbx itself", () => {
     const commands = ssh().commands!
-    expect(commands.map((c) => [c.name, c.internal === true])).toEqual([["ssh", false], ["ssh-proxy", true], ["ssh-forward", true]])
+    expect(commands.map((c) => [c.name, c.internal === true])).toEqual([["ssh", false], ["ssh-proxy", true], ["ssh-forward", true], ["ssh-lend", true]])
+  })
+})
+
+describe("what a person's machine lends a sandbox", () => {
+  const lend = (name: string, offered: (ctx: SandboxContext) => boolean | Promise<boolean>): Lend => ({ name, offered, open: async () => null })
+
+  test("the sandbox gets a directory per lend for people's sockets, and sshd may replace a stale one", async () => {
+    const reg = registry()
+    reg.lends.push(lend("browse", () => true), lend("clipboard", () => true))
+    const guest = (await ssh().guest!(context({ reg }))) as GuestContribution
+    expect(guest.env!.SBX_LENDS).toBe("browse clipboard")
+    const boot = guest.steps!.find((s) => s.kind === "boot")!.script
+    expect(boot).toContain("StreamLocalBindUnlink yes")
+    expect(boot).toContain('for lend in ${SBX_LENDS:-}; do install -d -o root -g sbx -m 1770 "/run/sbx-lend/$lend"; done')
+    expect(lendSocket("browse", "alice")).toBe("/run/sbx-lend/browse/alice.sock")
+  })
+
+  test("connecting starts one process to carry them, only when this machine offers something", async () => {
+    const lenders: string[] = []
+    const asked: string[] = []
+    const overrides = { startForwarder: () => {}, reachable: async () => true, startLender: (profile: string, sandbox: string) => void lenders.push(`${profile}/${sandbox}`) }
+    const connect = async (name: string, lends: Lend[]) => {
+      const reg = registry()
+      reg.lends.push(...lends)
+      const plugin = ssh({}, overrides)
+      const ctx = context({ name, reg })
+      plugin.register!(ctx)
+      await plugin.ready!(ctx, instance(), { pair: false, open: true })
+      return reg
+    }
+    await connect("none", [])
+    await connect("refused", [lend("browse", (ctx) => (asked.push(ctx.sandbox.name), false))])
+    expect(lenders).toEqual([])
+    await connect("lent", [lend("browse", () => false), lend("clipboard", async () => true), lend("files", () => true)])
+    // One that fails to answer is one that offers nothing.
+    await connect("broken", [lend("browse", () => Promise.reject(new Error("no")))])
+    expect(lenders).toEqual(["team/lent"])
+    expect(asked).toEqual(["refused"])
+  })
+
+  test("while a lender runs for a sandbox, connecting again starts no second one", async () => {
+    const lenders: string[] = []
+    const reg = registry()
+    reg.lends.push(lend("browse", () => true))
+    const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true, startLender: (_profile, sandbox) => void lenders.push(sandbox) })
+    const ctx = context({ reg })
+    plugin.register!(ctx)
+    // This process stands in for the one that is running.
+    mkdirSync(join(sshDir(), "lend"), { recursive: true })
+    writeFileSync(paths.lendPidPath("api"), JSON.stringify({ pid: process.pid }))
+    await plugin.ready!(ctx, instance(), { pair: false, open: true })
+    expect(lenders).toEqual([])
+    rmSync(paths.lendPidPath("api"))
+    await plugin.ready!(ctx, instance(), { pair: false, open: true })
+    expect(lenders).toEqual(["api"])
+  })
+
+  test("after what a machine offers changed, the network carries its lends anew", () => {
+    const lenders: string[] = []
+    const reg = registry()
+    const plugin = ssh({}, { startLender: (profile, sandbox) => void lenders.push(`${profile}/${sandbox}`) })
+    plugin.register!({ ...context(), registry: reg } as ProfileContext)
+    reg.network!.relend!("api")
+    expect(lenders).toEqual(["team/api"])
   })
 })
 

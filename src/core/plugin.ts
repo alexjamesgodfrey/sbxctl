@@ -147,6 +147,9 @@ export interface NetworkInfo {
   /** Where this machine reaches one of the registry's `clientPorts`, for a network that brings
    * them here (ssh's forwards). */
   readonly clientUrl?: (sandbox: string, name: string) => Promise<string | undefined>
+  /** For a network that carries the registry's `lends`: carry this machine's to a sandbox anew,
+   * after what it offers that sandbox changed. */
+  readonly relend?: (sandbox: string) => void
 }
 
 /** A port of the sandbox that people open from outside it: a dev server, a preview. */
@@ -162,8 +165,55 @@ export interface PublishedPort {
   readonly local?: number
 }
 
+/**
+ * An MCP server the sandbox's agents get. Any plugin can register one; each agent plugin writes
+ * the registered ones into its own configuration, for the sandbox itself and for every person's
+ * account. The entry is the same for everyone: what differs per person (whose browser, say) is
+ * for the server's own command to find out when it runs.
+ *
+ * It never holds a credential. A secret that an HTTP server needs is added to its requests
+ * outside the sandbox, by an egress rule of the plugin that registers it.
+ */
+export type McpServer =
+  | { readonly name: string; readonly command: string; readonly args?: ReadonlyArray<string>; readonly env?: Readonly<Record<string, string>> }
+  | { readonly name: string; readonly url: string; readonly headers?: Readonly<Record<string, string>> }
+
+export const MCP_NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/
+
+/**
+ * Something on a person's own machine that sandboxes may use while that person is connected:
+ * their browser, say. A plugin registers it; the profile's network carries it. Inside the sandbox
+ * it is a socket per person, `lendSocket(name, account)`, that leads to a port on that person's
+ * loopback. It is there only while their machine is connected, and each person's leads to their
+ * own machine.
+ *
+ * Like accounts, the sockets say whose a thing is; they don't keep people apart (everyone in a
+ * sandbox may use sudo). What a machine lends is therefore its owner's choice, sandbox by sandbox
+ * (`offered`).
+ */
+export interface Lend {
+  /** Lowercase letters, digits and dashes; also the directory of its sockets in the sandbox. */
+  readonly name: string
+  /** On the person's machine, before anything is started: does it lend this to this sandbox? */
+  readonly offered: (ctx: SandboxContext) => boolean | Promise<boolean>
+  /**
+   * On the person's machine, in the background process that carries lends to one sandbox: start
+   * what serves it and say on which loopback port (null: nothing to lend after all). `close` is
+   * called when that process ends. `ctx.state` and `ctx.local` are the network plugin's here.
+   */
+  readonly open: (ctx: SandboxContext, instance: Instance, log: (message: string) => void) => Promise<{ readonly port: number; readonly close: () => void | Promise<void> } | null>
+}
+
+export const LEND_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/
+/** Where one person's socket for a lend is, inside a sandbox. */
+export const lendSocket = (lend: string, account: string) => `/run/sbx-lend/${lend}/${account}.sock`
+
 export interface Registry {
   agents: AgentInfo[]
+  /** MCP servers for the agents (see McpServer). Also given to guest steps as /run/sbx/mcp.json. */
+  mcpServers: McpServer[]
+  /** What people's own machines lend to their sandboxes (see Lend). */
+  lends: Lend[]
   /** The editor, for the pane it gets in the first-boot terminal layout. */
   editor?: { label: string; command: string }
   /** `host:port` on the private network that must be reachable from inside the sandbox. */

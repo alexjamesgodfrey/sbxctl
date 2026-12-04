@@ -65,6 +65,16 @@ region = "us-west-2"
 # secret = "example-api"
 # headers = { Authorization = "Bearer $TOKEN" }
 
+# Optional: MCP servers for every agent. A command the agent starts, or an HTTP server; with
+# `secret`, its headers are added outside the sandbox like the ones above.
+# [profiles.work.mcp.servers.tools]
+# command = "tools-mcp"
+# args = ["--stdio"]
+# [profiles.work.mcp.servers.linear]
+# url = "https://mcp.linear.example/mcp"
+# secret = "sbx-linear"
+# headers = { Authorization = "Bearer $LINEAR_TOKEN" }
+
 # ---- personal
 [profiles.personal.modal]
 profile = "me"

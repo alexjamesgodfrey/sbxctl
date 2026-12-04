@@ -44,3 +44,8 @@ ports = [{ name = "web", port = 3000 }]
 
 [profiles.app.repo.app]
 panes = [{ label = "dev", command = "./dev.sh" }]
+
+# The agents can use a person's real browser, lent from that person's own machine while they are
+# connected: by default only to the sandboxes they made, and only after `./sbx browse setup` there.
+[profiles.app.browse]
+enabled = true

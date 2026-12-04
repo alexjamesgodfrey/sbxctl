@@ -7,6 +7,7 @@ import type { SandboxPlugin } from "../../core/plugin.ts"
 import { modelsFor } from "../../core/shared.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
+import mcp from "./guest/mcp.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
 
@@ -39,7 +40,11 @@ export const claude = (options: ClaudeOptions = {}): SandboxPlugin => {
     },
     guest: () => ({
       // For people's own accounts (plugins/ssh).
-      files: [{ path: "/run/sbx/person.d/claude.sh", content: person }],
+      files: [
+        { path: "/run/sbx/person.d/claude.sh", content: person },
+        // The registry's MCP servers into one account's ~/.claude.json (the boot step and the per-person step run it).
+        { path: "/run/sbx/claude/mcp.sh", content: mcp, mode: "700" },
+      ],
       steps: [
         { kind: "boot", order: 25, name: "claude", script: boot },
         { kind: "off", name: "claude", script: off },

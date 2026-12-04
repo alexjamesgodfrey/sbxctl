@@ -16,7 +16,7 @@ import type {
   Awaitable, CommandContext, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
 } from "./plugin.ts"
 import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } from "./provider.ts"
-import { publishedPorts } from "./plugin.ts"
+import { LEND_NAME_RE, MCP_NAME_RE, publishedPorts } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import { makeSharing, me } from "./shared.ts"
 import type { Kind, Sandbox, Store } from "./state.ts"
@@ -131,7 +131,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const provider = yield* SandboxProvider
     const settings = profile.settings
     const plugins: ReadonlyArray<SandboxPlugin> = [base(), ...profile.plugins]
-    const registry: Registry = { agents: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }
+    const registry: Registry = { agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }
     const pctx: ProfileContext = {
       profile: { name: profile.name, base: profile.base, dir: profile.dir },
       settings,
@@ -171,6 +171,20 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       }
     }
     for (const plugin of plugins) plugin.register?.(pctx)
+    {
+      const names = new Set<string>()
+      for (const server of registry.mcpServers) {
+        if (!MCP_NAME_RE.test(server.name)) return yield* fail(`profile ${profile.name}: an MCP server's name is lowercase letters, digits, dashes and underscores, not ${JSON.stringify(server.name)}`)
+        if (names.has(server.name)) return yield* fail(`profile ${profile.name}: two MCP servers are called "${server.name}"`)
+        names.add(server.name)
+      }
+      const lent = new Set<string>()
+      for (const lend of registry.lends) {
+        if (!LEND_NAME_RE.test(lend.name)) return yield* fail(`profile ${profile.name}: a lend's name is lowercase letters, digits and dashes, not ${JSON.stringify(lend.name)}`)
+        if (lent.has(lend.name)) return yield* fail(`profile ${profile.name}: two lends are called "${lend.name}"`)
+        lent.add(lend.name)
+      }
+    }
 
     // ------------------------------------------------------------ helpers
 
@@ -255,7 +269,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           SBX_AGENTS: registry.agents.map((a) => a.id).join(" "),
         }
         // What plugins registered for each other, for the steps that need it inside the sandbox.
-        const shared: GuestContribution = { files: [{ path: "/run/sbx/agents.json", content: JSON.stringify(registry.agents) }] }
+        const shared: GuestContribution = {
+          files: [
+            { path: "/run/sbx/agents.json", content: JSON.stringify(registry.agents) },
+            { path: "/run/sbx/mcp.json", content: JSON.stringify(registry.mcpServers), mode: "644" },
+          ],
+        }
         return yield* Effect.try({
           try: () => assemble(core, [{ plugin: "core", guest: shared }, ...parts.map(({ plugin, value }) => ({ plugin: plugin.id, guest: value as GuestContribution }))]),
           catch: asSbx("guest bundle"),

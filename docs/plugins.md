@@ -431,6 +431,8 @@ and read in any later hook:
 | `models` | models | claude (`anthropicBaseUrl`), codex (`openaiBaseUrl`) |
 | `forwards` | models | tailscale: each `host:port` on the tailnet is made reachable inside the sandbox, at the same name |
 | `editor` | nvim | rex: the editor pane of the first-boot layout (given to its steps as `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`) |
+| `mcpServers` | mcp, browse | claude, codex: each writes them into its own configuration, for root and for every person. Also given to guest steps as `/run/sbx/mcp.json`. |
+| `lends` | browse | ssh: what a person's own machine lends a sandbox, carried to a socket of that person's in it |
 
 All `register` hooks have run before any other hook, so reading the registry in `sandbox`, `guest` or
 `ready` doesn't depend on the order of the plugin list. Reading it inside `register` does.
@@ -451,6 +453,64 @@ export const myagent = (): SandboxPlugin => ({
 `id` is also the label of its Rex pane. `command` starts it interactively; the first-boot layout appends
 the welcome prompt as one quoted argument. With a `t3Provider` (and optionally a `model`) T3 enables that
 provider and starts a first-boot thread with it.
+
+### MCP servers
+
+A plugin that brings a tool for the agents registers its MCP server; it doesn't need to know which
+agents the profile has, or where each keeps its configuration:
+
+```ts
+register: (ctx) => {
+  ctx.registry.mcpServers.push({ name: "mytool", command: "/usr/local/bin/mytool", args: ["mcp"] })
+  // or an HTTP server: { name: "mytool", url: "https://mcp.example.com/mcp" }
+},
+```
+
+Names are unique in a profile (lowercase letters, digits, dashes, underscores); two plugins that
+register the same one are refused. The entry is the same for every account and never holds a
+credential: what differs per person is for the server's command to find out when it runs (`id -un`),
+and a token an HTTP server needs is added by an egress rule of the plugin's own (`sandbox: () => ({
+egress: [{ domain, headers, secret }] })`), as the `mcp` plugin does.
+
+An agent plugin is the other half. It reads `/run/sbx/mcp.json` in a script of its own, run by its
+boot step for root and by its `/run/sbx/person.d/<id>.sh` for each person, and takes out the servers
+it wrote on an earlier boot that are no longer registered while leaving the ones people added
+themselves: `src/plugins/claude/guest/mcp.sh` and `src/plugins/codex/guest/mcp.sh` are the two ways
+to keep track (a list of names next to a JSON config; a marked block in a TOML one).
+
+### Lends
+
+A lend is something on a person's own machine that a sandbox may use while that person is connected:
+their browser. The plugin registers it; the network carries it.
+
+```ts
+ctx.registry.lends.push({
+  name: "mything",
+  // On the person's machine, before anything is started: is it lent to this sandbox?
+  offered: (sctx) => mine(sctx) && isSetUp(),
+  // In the background process that carries lends: serve it on loopback, say where.
+  open: async (sctx, instance, log) => {
+    const server = startMyProxy()
+    return { port: server.port, close: () => server.stop() }
+  },
+})
+```
+
+Inside the sandbox it is a socket per person, `lendSocket("mything", account)`
+(`/run/sbx-lend/mything/<account>.sock`), there only while that person's machine is connected. The
+plugin's own command in the sandbox connects to the socket of whoever runs it;
+`src/plugins/browse/guest/browse.py` is the example, including what to say when nobody is connected.
+
+Three things to keep in mind:
+
+- What is served on the person's loopback should be a proxy of the plugin's own, not the thing
+  itself: it is where a token the sandbox must not have is added, and where what a sandbox may ask
+  is narrowed down.
+- Sockets, like accounts, say whose a thing is; they don't keep people apart, since everyone in a
+  sandbox may use sudo. Default `offered` to the sandboxes the person made, and let them say
+  otherwise.
+- A network that can't carry lends has no `network.relend`. A plugin that depends on one refuses
+  such a profile in `preflight`.
 
 ## Capabilities and `requires`
 

@@ -17,3 +17,5 @@ dirs=$({ ls -d /work/*/ 2>/dev/null || true; printf '%s\n' ${SBX_REPO_DIRS:-}; }
 { cat /root/.claude.json 2>/dev/null || echo '{}'; } | jq --argjson dirs "${dirs:-[]}" '.hasCompletedOnboarding = true
   | .projects = ((.projects // {}) + ([$dirs[] | {(.): {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true}}] | add // {}))' \
   > /root/.claude.json.tmp && mv /root/.claude.json.tmp /root/.claude.json
+# The MCP servers the profile's plugins registered.
+/run/sbx/claude/mcp.sh /root || echo "[sbx] warning: could not write Claude's MCP servers"

@@ -16,6 +16,8 @@ export const portsPath = () => join(sshDir(), "ports.json")
 export const tokenPath = (sandbox: string) => join(sshDir(), "tokens", `${sandbox}.json`)
 export const pidPath = (sandbox: string) => join(sshDir(), "forward", `${sandbox}.pid`)
 export const logPath = (sandbox: string) => join(sshDir(), "forward", `${sandbox}.log`)
+export const lendPidPath = (sandbox: string) => join(sshDir(), "lend", `${sandbox}.pid`)
+export const lendLogPath = (sandbox: string) => join(sshDir(), "lend", `${sandbox}.log`)
 export const hostAlias = (sandbox: string) => `sbx-${sandbox}`
 
 export const readJson = <A>(path: string, fallback: A): A => {
@@ -44,6 +46,12 @@ export const alive = (pid: number) => {
 
 export const forwarderPid = (sandbox: string) => {
   const pid = Number(readJson<{ pid?: number }>(pidPath(sandbox), {}).pid ?? 0)
+  return pid && alive(pid) ? pid : 0
+}
+
+/** The background process that carries this machine's lends to a sandbox, when one runs. */
+export const lenderPid = (sandbox: string) => {
+  const pid = Number(readJson<{ pid?: number }>(lendPidPath(sandbox), {}).pid ?? 0)
   return pid && alive(pid) ? pid : 0
 }
 

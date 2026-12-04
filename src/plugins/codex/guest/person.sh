@@ -6,3 +6,6 @@ if [ -f /root/.codex/config.toml ]; then
     install -o "$person" -g "$person" -m 600 /root/.codex/config.toml "$home/.codex/config.toml"
   fi
 fi
+# The registered MCP servers, also in a config of their own making.
+install -d -o "$person" -g "$person" -m 700 "$home/.codex"
+/run/sbx/codex/mcp.sh "$home/.codex/config.toml" "$person"

@@ -7,6 +7,7 @@ import { modelsFor } from "../../core/shared.ts"
 import type { Finding, SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
+import mcp from "./guest/mcp.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
 
@@ -60,7 +61,11 @@ export const codex = (options: CodexOptions = {}): SandboxPlugin => {
     guest: (ctx) => ({
       env: { SBX_CODEX_AUTH: auth, SBX_OPENAI_BASE_URL: auth === "proxy" ? (options.baseUrl ?? modelsFor(ctx)?.openaiBaseUrl ?? "") : "" },
       // For people's own accounts (plugins/ssh).
-      files: [{ path: "/run/sbx/person.d/codex.sh", content: person }],
+      files: [
+        { path: "/run/sbx/person.d/codex.sh", content: person },
+        // The registry's MCP servers into one config.toml (the boot step and the per-person step run it).
+        { path: "/run/sbx/codex/mcp.sh", content: mcp, mode: "700" },
+      ],
       steps: [
         { kind: "boot", order: 26, name: "codex", script: boot },
         { kind: "off", name: "codex", script: off },

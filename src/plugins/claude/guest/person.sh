@@ -5,3 +5,4 @@ dirs=$({ ls -d /work/*/ 2>/dev/null || true; printf '%s\n' ${SBX_REPO_DIRS:-}; }
   | .projects = ((.projects // {}) + ([$dirs[] | {(.): {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true}}] | add // {}))' \
   > "$home/.claude.json.tmp" && install -o "$person" -g "$person" -m 600 "$home/.claude.json.tmp" "$home/.claude.json"
 rm -f "$home/.claude.json.tmp"
+/run/sbx/claude/mcp.sh "$home" "$person"

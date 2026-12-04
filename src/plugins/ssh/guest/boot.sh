@@ -18,7 +18,12 @@ AllowGroups sbx
 PermitUserEnvironment yes
 AcceptEnv LANG LC_* COLORTERM TERM_PROGRAM
 ClientAliveInterval 30
+StreamLocalBindUnlink yes
 CONF
+# What people's own machines lend this sandbox (a browser, say): a directory per lend, where each
+# person's connection puts a socket of their own that leads to their machine.
+install -d -m 755 /run/sbx-lend
+for lend in ${SBX_LENDS:-}; do install -d -o root -g sbx -m 1770 "/run/sbx-lend/$lend"; done
 ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1 || ssh-keygen -A >/dev/null
 pkill -x sshd 2>/dev/null || true
 /usr/sbin/sshd -E /var/log/sshd.log || fail "sshd did not start (see /var/log/sshd.log)"

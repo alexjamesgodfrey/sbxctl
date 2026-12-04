@@ -625,3 +625,61 @@ describe("turning T3 off", () => {
     expect(MACHINE_ONLY).not.toContain("t3.enabled")
   })
 })
+
+describe("MCP servers and browse", () => {
+  const ssh = '[profiles.solo.modal]\nprofile = "m"\n[profiles.solo.ssh]\nenabled = true\n'
+
+  test("[mcp.servers.NAME]: a profile's own servers, for every agent", async () => {
+    expect(ids(root(ssh).profile("solo"))).not.toContain("mcp")
+    const profile = root(
+      ssh +
+        '[profiles.solo.mcp.servers.docs]\nurl = "https://mcp.example.com/mcp"\n' +
+        '[profiles.solo.mcp.servers.tools]\ncommand = "tools-mcp"\nargs = ["--stdio"]\n' +
+        '[profiles.solo.mcp.servers.linear]\nurl = "https://mcp.linear.example/mcp"\nsecret = "sbx-linear"\nheaders = { Authorization = "Bearer $LINEAR_TOKEN" }\n',
+    ).profile("solo")
+    expect(ids(profile)).toContain("mcp")
+    const engine = await engineWith(profile, ["mcp"])
+    expect(engine.context.registry.mcpServers).toEqual([
+      { name: "docs", url: "https://mcp.example.com/mcp" },
+      { name: "tools", command: "tools-mcp", args: ["--stdio"] },
+      { name: "linear", url: "https://mcp.linear.example/mcp" },
+    ])
+    const plan = await Effect.runPromise(engine.plan("x"))
+    expect(plan.spec.egress).toEqual([{ domain: "mcp.linear.example", headers: { Authorization: "Bearer $LINEAR_TOKEN" }, secret: "sbx-linear" }])
+    // Steps inside the sandbox read the registered servers from one file.
+    expect(plan.guest.files).toContain("/run/sbx/mcp.json")
+    expect(refusal(() => root(ssh + '[profiles.solo.mcp.servers.docs]\nurl = "https://x.example"\ncommand = "x"\n').profile("solo"))).toBe(
+      "profile solo: [mcp] server docs needs one of command (a program the agent starts) and url (an HTTP server)",
+    )
+  })
+
+  test("two plugins can't register MCP servers of one name", async () => {
+    const profile = root(ssh).profile("solo")
+    const adds = (id: string) => plugin(id, { register: (ctx) => void ctx.registry.mcpServers.push({ name: "docs", command: id }) })
+    const twice = { ...profile, plugins: [adds("one"), adds("two")] }
+    expect(await engineWith(twice, ["one", "two"]).then(() => "made", (cause) => String((cause as Error).message))).toContain('profile solo: two MCP servers are called "docs"')
+    const odd = { ...profile, plugins: [plugin("one", { register: (ctx) => void ctx.registry.mcpServers.push({ name: "My Docs", command: "x" }) })] }
+    expect(await engineWith(odd, ["one"]).then(() => "made", (cause) => String((cause as Error).message))).toContain("an MCP server's name is lowercase letters")
+  })
+
+  test("[browse]: off unless turned on, over ssh only, with the agents' MCP server", async () => {
+    expect(ids(root(ssh).profile("solo"))).not.toContain("browse")
+    const on = root(ssh + "[profiles.solo.browse]\nenabled = true\n").profile("solo")
+    expect(ids(on)).toContain("browse")
+    const engine = await engineWith(on, ["ssh", "browse"])
+    expect(engine.context.registry.mcpServers).toEqual([{ name: "browse", command: "/usr/local/bin/browse", args: ["mcp"] }])
+    expect(engine.context.registry.lends.map((l) => l.name)).toEqual(["browse"])
+    expect(refusal(() => root(BASE + "[profiles.a.browse]\nenabled = true\n").profile("a"))).toBe(
+      "profile a: [browse] needs [ssh] enabled = true: a person's browser is lent to a sandbox over their ssh connection",
+    )
+    expect(refusal(() => root(ssh + '[profiles.solo.browse]\nenabled = true\nlend = "everyone"\n').profile("solo"))).toBe('profile solo: [browse] lend is "own", "all" or "off", not "everyone"')
+  })
+
+  test("whose browser is lent, and to which sandboxes, is each person's own setting", async () => {
+    const { MACHINE_ONLY } = await import("../src/core/toml.ts")
+    expect(MACHINE_ONLY).toContain("browse.lend")
+    expect(MACHINE_ONLY).toContain("browse.context")
+    expect(MACHINE_ONLY).not.toContain("browse.enabled")
+    expect(MACHINE_ONLY).not.toContain("mcp.servers")
+  })
+})

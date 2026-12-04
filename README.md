@@ -67,6 +67,8 @@ A profile is a sandbox provider plus a list of plugins. The built-in ones:
 | egress-`<domain>` | credential | headers from a secret, set on requests to one domain | `[[egress.header]]` | `egressHeader({…})` | `egress.headerInjection` |
 | codex | agent | Codex, through the model proxy or with an API key added at the egress | `[agents] codex` (on), `[models] codex_auth` | `codex()` | with an API key: `egress.headerInjection`, `secrets` |
 | claude | agent | Claude Code, through the model proxy | `[agents] claude` (on) | `claude()` | |
+| mcp | feature | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
+| browse | feature | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
 | docker | feature | Docker Engine with buildx and compose, on the VM runtime | `[sandbox] docker = true` | `docker()` | `runtime.vm` |
 | nvim | feature | Neovim with your config; the editor pane of the first-boot layout | `[editor] nvim` (on) | `nvim()` | |
 | t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts | `[t3] enabled` (on); `app = false` leaves your T3 Code alone; `[sandbox] t3_version` | `t3({ app })` | |
@@ -222,6 +224,10 @@ A profile has one network, switched on by its section: how people reach its sand
     port](#published-ports) on `localhost` at its own number when that is free. An app that knows its
     own origin (`http://localhost:3010`) then works as it does on your machine. The forwarder ends
     when the sandbox sleeps; `sbx up NAME` brings it back.
+  - **A lender**, when your machine lends the sandbox something ([your browser](#the-browser)): a
+    second connection of its own, which puts a socket in the sandbox that leads back to your
+    loopback. It ends and comes back with the sandbox like the forwarder, and neither can take the
+    other down.
 
   What the sandbox itself runs (its agents, T3, Rex and their panes) is shared by everyone who joins it.
 
@@ -494,8 +500,8 @@ starts a new one from the latest snapshot.
 | `sbx profile ls`, `sbx profile show P`, `sbx doctor [-p P]` | the profiles; one resolved; is a profile ready |
 
 Plugins add commands of their own, in the profiles that have them: `sbx secret github`, `sbx secret openai`,
-`sbx init`, `sbx aws-setup`, `sbx secret aws` (see [Setup](#3-per-profile)). `-p P` can go before or
-after the command.
+`sbx init`, `sbx aws-setup`, `sbx secret aws` (see [Setup](#3-per-profile)), `sbx browse …` (see [The
+browser](#the-browser)). `-p P` can go before or after the command.
 
 `sbx plan` prints the result of putting a profile's plugins together:
 
@@ -627,6 +633,92 @@ closes its Rex pane and skips its credentials; turning it back on restores it on
 `[models] codex_auth = "api-key"` (`codex({ auth: "api-key" })`) sends Codex straight to api.openai.com
 with a key stored as Modal Secret `sbx-openai` (`sbx secret openai -p P`), added at the egress; the default
 `"proxy"` uses the model proxy like Claude.
+
+## MCP servers
+
+MCP servers are registered once per profile and every agent gets them: Claude Code in
+`~/.claude.json`, Codex in `~/.codex/config.toml`, for the sandbox itself (root, which its agents and
+T3 run as) and for each person's account. A plugin registers its own (browse does); a profile names
+more:
+
+```toml
+# a program the agent starts and talks to on stdio
+[profiles.work.mcp.servers.tools]
+command = "tools-mcp"
+args = ["--stdio"]
+env = { TOOLS_MODE = "read-only" }      # settings, never credentials: readable in the sandbox
+
+# an HTTP server whose token stays outside the sandbox
+[profiles.work.mcp.servers.linear]
+url = "https://mcp.linear.example/mcp"
+secret = "sbx-linear"                    # a provider secret; $NAME below is one of its keys
+headers = { Authorization = "Bearer $LINEAR_TOKEN" }
+```
+
+With `secret`, the agents' configuration has the address only, and the headers are set on HTTPS
+requests to that host as they leave the sandbox, whoever in it makes them (the same mechanism as
+`[[egress.header]]`). Without `secret`, `headers` are written into the agents' configuration as they
+are, so they are for things that aren't secret. The command of a stdio server must be in the sandbox:
+install it in `[sandbox] image` or a [setup script](#setup-scripts).
+
+The servers are written on every boot. One that is no longer registered is taken out again; servers
+you add yourself, with `claude mcp add` or in Codex's `config.toml` outside the marked block, are
+left alone. In a shared repo profile the servers are the repo's.
+
+## The browser
+
+`[browse] enabled = true` gives every agent [browse](https://opencode.ai/browse): tools that drive a
+real Chrome-family browser, with its logins, while its owner watches. The browser is not in the
+sandbox, and nothing of it is public. It stays on a person's own machine and is lent to a sandbox
+while that person is connected to it:
+
+```
+your machine                                      the sandbox
+  browser + browse extension                        agent ── browse mcp
+        │                                                      │
+  browse relay (loopback, its own token)            /usr/local/bin/browse
+        │                                                      │
+  sbx's proxy (loopback) ◄──── your ssh connection ──── /run/sbx-lend/browse/<you>.sock
+```
+
+Once per machine: `sbx browse setup`. It installs browse there if it is missing and pairs a browser
+with it (a code to enter in the extension's settings). Nothing is installed on a machine by `sbx up`,
+and a machine that was never set up lends nothing.
+
+Then `sbx up NAME` lends your browser to the sandboxes you made, and says so. In the sandbox,
+`browse` and its MCP server (registered for every agent, see [MCP servers](#mcp-servers)) use:
+
+- in a person's account: that person's browser, from their own machine;
+- for the sandbox itself (root, which its agents and T3 run as): the browser of whoever made the
+  sandbox, or of the one other person who lends theirs when that person doesn't.
+
+When nobody's machine is connected, a tool call fails with what to do about it, and works again as
+soon as someone connects; a wake by `ssh` or an editor brings the browser back the same way it
+brings the forwards back. The agent is told that the browser is elsewhere: `localhost` there is
+that machine's, and of the sandbox it reaches only the [published ports](#published-ports).
+
+A tab opened with browse's `tabs` or `navigate` tool is put in a tab group called `sbx-<sandbox>`,
+so you can tell whose it is and close a sandbox's tabs at once (`browse tabs close --group=sbx-NAME`).
+A tab that a script opens (`page.goto()` in `execute`) has no label unless the script gives one:
+browse has no way to set it from outside, so the agent is asked to.
+
+Whose browser, and for which sandboxes, is each person's own setting (also in a shared repo profile):
+
+| | |
+| --- | --- |
+| `[browse] lend` | `"own"` (default): the sandboxes you made. `"all"`: every sandbox you connect to. `"off"`: none |
+| `sbx browse attach NAME`, `sbx browse detach NAME` | lend it to one sandbox (a teammate's, say), or stop; applies at once, and is remembered |
+| `[browse] context` | which relay of yours is lent: by default the machine's own, which your own agents use too |
+| `sbx browse context add NAME`, `context ls`, `context rm NAME` | a relay of its own, with its own directory, port, token and pairings |
+| `sbx browse status`, `sbx browse pair` | what this machine has; pair another browser or browser profile |
+| `[browse] version` | the release of browse that sandboxes get, `"0.3.0"` say. Without it they have the one that was current when their image was built, which may be older than your machine's; the two need not match |
+
+**What a sandbox can touch.** Everything the lent relay can: one of browse's tools runs a script on
+the relay that may use any tab of any browser paired with it, so sbx cannot hold a sandbox to its
+own tabs, and tab groups are labels, not walls. Everyone in a sandbox can use sudo, so a browser lent
+to a sandbox is lent to everyone in it. Lend accordingly: for anything but your own sandboxes, make
+a context and pair it with a browser profile kept for agents (`sbx browse context add agents`, then
+`sbx profile set P browse.context agents`). A context's file tools are held to a directory of its own.
 
 ## Setup scripts
 
@@ -768,7 +860,12 @@ preferences, which a Rex update could change.
 - **OpenAI (optional)**: with `codex_auth = "api-key"`, the egress policy adds the key to requests to
   api.openai.com.
 - **Anything else that takes a token in a header**: `[[egress.header]]` (`egressHeader({…})`) does for one
-  domain what the GitHub plugin does, from a Modal Secret you create.
+  domain what the GitHub plugin does, from a Modal Secret you create. An [MCP server](#mcp-servers) with
+  a `secret` gets its headers the same way.
+- **The browser**: the relay's token and the browser's sessions stay on the machine that lends it. The
+  sandbox has a socket and no token; sbx's proxy on that machine adds the token and passes on only
+  what browse's clients ask of a relay (its version, tools, instructions, tool calls and status), not
+  pairing and not the extension's own connection.
 - **Models**: your model proxy (any Anthropic/OpenAI-compatible endpoint, such as CLIProxyAPI) is
   published on a tailnet port (8318) with `tailscale serve`, and agents talk to it directly over the
   tailnet. They send the token `sbx-placeholder`, which the proxy accepts as a client key and which
@@ -793,6 +890,8 @@ are uploaded fresh on every wake, and they install what the snapshot lacks:
 | claude, codex | installs the CLI, or puts it back on `PATH` |
 | docker | moves to the VM runtime and installs Docker Engine |
 | nvim | installs the configured version; your config is copied on every boot anyway |
+| browse | installs browse and its command; the agents get its MCP server |
+| mcp | the agents get the servers (a stdio server's command is yours to install) |
 | rex | installs the Rex server |
 | t3 | installs the wanted version when the snapshot has another |
 | tailscale | installs Tailscale |
@@ -806,6 +905,7 @@ in the snapshot. On the first boot without the plugin, that script runs once:
 | aws | AWS hostnames resolve normally again |
 | claude, codex | the CLI is moved out of `PATH`; T3 disables the agent's provider and Rex closes its pane |
 | tailscale-ssh | the SSH aliases are removed from `~/.ssh/config` |
+| browse | its command is removed; the agents lose its MCP server, as with any server no longer registered |
 
 The other plugins have no cleanup: what they installed stays in the snapshot and simply isn't started.
 What a plugin registered outside the sandbox (a device on the second tailnet, a host in Rex.app) is removed
