@@ -209,6 +209,23 @@ export interface Lend {
   readonly open: (ctx: SandboxContext, instance: Instance, log: (message: string) => void) => Promise<{ readonly port: number; readonly close: () => void | Promise<void> } | null>
 }
 
+/**
+ * Names for the profile's published ports. A network that brings a sandbox's ports to each
+ * person's own loopback (ssh) can only say http://localhost:<some port> for one: the same for
+ * every sandbox, another number from machine to machine, and not known inside the sandbox. A
+ * plugin that gives each sandbox's port an address that is the same everywhere registers this.
+ * The network then says that address for the port, and tells the plugin when a sandbox's ports
+ * are on a machine. The plugin asks for the forward its names lead to like any client does, with
+ * a `clientPorts` entry of its own, so a name stays put when the port's own number changes hands.
+ */
+export interface PortNames {
+  /** A published port's address: the same on every person's machine and inside the sandbox. */
+  readonly url: (sandbox: string, port: PublishedPort) => string
+  /** On a person's machine, when the network has brought a sandbox's ports there: see that the
+   * names lead to them. `ctx.state` and `ctx.local` are the network plugin's here. */
+  readonly serve: (ctx: SandboxContext) => void | Promise<void>
+}
+
 export const LEND_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/
 /** Where one person's socket for a lend is, inside a sandbox. */
 export const lendSocket = (lend: string, account: string) => `/run/sbx-lend/${lend}/${account}.sock`
@@ -224,9 +241,13 @@ export interface Registry {
   /** `host:port` on the private network that must be reachable from inside the sandbox. */
   forwards: string[]
   /** Ports inside the sandbox that clients on people's machines use (T3's server, Rex's): a
-   * network that doesn't publish the sandbox itself brings these to each machine. */
-  clientPorts: Array<{ readonly name: string; readonly port: number }>
+   * network that doesn't publish the sandbox itself brings these to each machine. `late`: an
+   * app's port rather than a server sbx starts, so nothing may listen there yet; the network
+   * doesn't take its silence for a forward that isn't working. */
+  clientPorts: Array<{ readonly name: string; readonly port: number; readonly late?: boolean }>
   network?: NetworkInfo
+  /** An address of its own for each published port, where the network's is a loopback port. */
+  portNames?: PortNames
   /** Where agents reach their models when a proxy holds the keys (see plugins/models). */
   /** `owner`: whose settings these are (an account name); agents use them only in sandboxes that
    * person made. A personal model proxy must not end up in a teammate's sandbox. */

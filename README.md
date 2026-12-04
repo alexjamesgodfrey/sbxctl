@@ -69,6 +69,7 @@ A profile is a sandbox provider plus a list of plugins. The built-in ones:
 | claude | agent | Claude Code, through the model proxy | `[agents] claude` (on) | `claude()` | |
 | mcp | feature | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
 | browse | feature | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
+| portless | feature | [a name for each published port](#names-for-published-ports), `https://<port>.<sandbox>.localhost:1355`: one address per sandbox, the same on every person's machine and inside the sandbox | `[portless] enabled = true`; `proxy = false` leaves your own machine alone | `portless()` | the ssh network |
 | docker | feature | Docker Engine with buildx and compose, on the VM runtime | `[sandbox] docker = true` | `docker()` | `runtime.vm` |
 | nvim | feature | Neovim with your config; the editor pane of the first-boot layout | `[editor] nvim` (on) | `nvim()` | |
 | t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts | `[t3] enabled` (on); `app = false` leaves your T3 Code alone; `[sandbox] t3_version` | `t3({ app })` | |
@@ -228,7 +229,8 @@ A profile has one network, switched on by its section: how people reach its sand
     can have `localhost:3010` on your machine: the one you last ran `sbx up` (or `sbx preview`) on.
     The sandbox that had the number moves to another one (`sbx url NAME` says which). Both stay
     connected, T3 and Rex included: only that one forward moves. `sbx ssh` and editors never take
-    a number. With [names](#names-for-published-ports) nobody has to care which sandbox has it.
+    a number. With the [portless plugin](#names-for-published-ports) each sandbox's port also has
+    an address of its own, whichever has the number.
   - **A lender**, when your machine lends the sandbox something ([your browser](#the-browser)): a
     second connection of its own, which puts a socket in the sandbox that leads back to your
     loopback. It ends and comes back with the sandbox like the forwarder, reconnects by itself
@@ -308,6 +310,7 @@ everyone's, and whoever wakes one makes it from their configuration. Those setti
 | `models.anthropic_base_url`, `openai_base_url`, `key_secret` | your model proxy |
 | `rex.app` (`false`: leave Rex.app alone; sandboxes still run their Rex server), `rex.cli`, `rex.icon`, `rex.app_relaunch` | Rex.app here |
 | `t3.app` (`false`: leave T3 Code alone, no pairing; sandboxes still run their T3 server), `t3.auto_pair`, `t3.auto_confirm` | T3 Code here |
+| `portless.proxy` (`false`: run no portless here; sandboxes still have their [names](#names-for-published-ports)) | portless here |
 | `git.name`, `git.email` | your commit author |
 
 Anything else of yours for a shared profile is ignored, and `sbx doctor` and `sbx profile show` say
@@ -441,24 +444,25 @@ port counts as use. Over [ssh](#networks-tailscale-or-ssh) each port is forwarde
 #### Names for published ports
 
 Over ssh, a port's address on your machine is `http://localhost:<some port>`: the same for every
-sandbox, and only one of them can have the real number. `names` gives each sandbox's ports an address
-of their own:
+sandbox, and only one of them can have the real number. The portless plugin gives each sandbox's
+ports an address of their own:
 
 ```toml
-[profiles.app.ssh]
-enabled = true
-names = true          # https://<port>.<sandbox>.localhost:<names_port>, e.g. https://web.pr-12.localhost:1355
-names_port = 1355     # the port your team runs portless on; 443 (portless's own default) needs sudo to start
+[profiles.app.portless]
+enabled = true        # https://<port>.<sandbox>.localhost:1355, e.g. https://web.pr-12.localhost:1355
+# port = 443          # the port portless serves on, on every machine and inside the sandbox. 1355 needs
+                      # no sudo; with 443 the addresses have no port, and portless asks for a password
 ```
 
 The names come from [portless](https://github.com/vercel-labs/portless), a small proxy on your own
-machine. It comes with sbxctl, so there is nothing to install: `sbx up NAME` points each name at
-where the port's forward is, and starts portless on `names_port` when it isn't serving there
-(`sbx rm` takes the names away). The first time portless starts on a machine it makes a certificate
-authority of its own (in `~/.portless`) and has the machine trust it, which is what lets browsers
-accept the names; sbx says so when that happens. `*.localhost` always means your own machine, so
-nothing becomes public by this. Portless listens on every interface of your machine, though, as it
-does for anything else you run through it.
+machine. It comes with sbxctl, so there is nothing to install: `sbx up NAME` points each name at a
+forward of its own, which stays put whichever sandbox has the port's number, and starts portless
+when it isn't serving (`sbx rm` takes the names away). The first time portless starts on a machine
+it makes a certificate authority of its own (in `~/.portless`) and has the machine trust it, which
+is what lets browsers accept the names; sbx says so when that happens, and `sbx doctor` says
+whether the names are served and trusted. `*.localhost` always means your own machine, so nothing
+becomes public by this. Portless listens on every interface of your machine, though, as it does for
+anything else you run through it.
 
 The address is the same for everyone and from inside the sandbox: programs there find it as
 `SBX_URL_<NAME>`, and the sandbox runs portless too, on the same port and with a certificate
@@ -468,6 +472,12 @@ its own cookies, and several can be open at once.
 A sign-in provider that only sends people back to `http://localhost:<port>` (Google does not accept
 `.localhost` names) still works: the app takes the return on its real port, which is on
 `localhost` for the sandbox you last ran `sbx up` on, and passes it on to its name.
+
+Without the plugin none of this is there: nothing of portless runs on anyone's machine or in a
+sandbox, and a sandbox made while it was on takes its part away on its next wake. A person can also
+leave only their own machine out, in a shared profile too: `sbx profile set P portless.proxy false`.
+sbx then runs no portless there, so no proxy and no certificate authority. The sandboxes keep their
+names, and `sbx up` says which loopback port each one is forwarded to, for a proxy of your own.
 
 ### Previews
 
@@ -935,6 +945,7 @@ are uploaded fresh on every wake, and they install what the snapshot lacks:
 | docker | moves to the VM runtime and installs Docker Engine |
 | nvim | installs the configured version; your config is copied on every boot anyway |
 | browse | installs browse and its command; the agents get its MCP server |
+| portless | installs portless and runs it; programs find each published port's name in `SBX_URL_<NAME>` |
 | mcp | the agents get the servers (a stdio server's command is yours to install) |
 | rex | installs the Rex server |
 | t3 | installs the wanted version when the snapshot has another |
@@ -950,10 +961,12 @@ in the snapshot. On the first boot without the plugin, that script runs once:
 | claude, codex | the CLI is moved out of `PATH`; T3 disables the agent's provider and Rex closes its pane |
 | tailscale-ssh | the SSH aliases are removed from `~/.ssh/config` |
 | browse | its command is removed; the agents lose its MCP server, as with any server no longer registered |
+| portless | its names, its state and its certificate authority are taken out of the sandbox |
 
 The other plugins have no cleanup: what they installed stays in the snapshot and simply isn't started.
-What a plugin registered outside the sandbox (a device on the second tailnet, a host in Rex.app) is removed
-by `sbx rm`, by that plugin, so remove it by hand if the plugin is gone from the profile by then.
+What a plugin registered outside the sandbox (a device on the second tailnet, a host in Rex.app, a name
+in portless) is removed by `sbx rm`, by that plugin, so remove it by hand if the plugin is gone from the
+profile by then.
 
 ## Providers
 

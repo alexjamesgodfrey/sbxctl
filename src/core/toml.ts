@@ -11,7 +11,7 @@
  */
 import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
-import { aws, browse, claude, codex, docker, egressHeader, github, mcp, models as modelProxy, nvim, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { aws, browse, claude, codex, docker, egressHeader, github, mcp, models as modelProxy, nvim, portless as portlessNames, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
@@ -59,11 +59,8 @@ export const DEFAULTS: Record<string, Section> = {
   // How people reach a sandbox: one of these. Tailscale: the sandbox joins your tailnet
   // (oauth_file: default <config dir>/tailscale-oauth.json). ssh: plain ssh through the
   // provider's proxy, with nothing to install and nothing public (needs connect tokens).
-  // ssh names: each published port also at https://<port>.<sandbox>.localhost:<names_port>,
-  // through portless on each person's machine and inside the sandbox; names_port is the port
-  // your team runs portless on (443 is portless's own default).
   tailscale: { enabled: false, tailnet: "", tag: "", hostname_prefix: "", oauth_file: "" },
-  ssh: { enabled: false, relay_port: 2222, names: false, names_port: 443 },
+  ssh: { enabled: false, relay_port: 2222 },
   agents: { claude: true, codex: true },
   extra_tailnet: { name: "", tag: "", oauth_file: "", ssh: [] },
   // Your model proxy. On the tailnet (tailnet_forwards), the tailnet policy is what lets sandboxes
@@ -109,6 +106,12 @@ export const DEFAULTS: Record<string, Section> = {
   // relay of its own for a browser profile kept for agents (`sbx browse context add NAME`).
   // Once per machine: `sbx browse setup`.
   browse: { enabled: false, version: "", lend: "own", context: "" },
+  // A name for each published port, https://<port>.<sandbox>.localhost:<port>: the same address
+  // on every person's machine and inside the sandbox, through portless (https://portless.sh),
+  // which comes with sbxctl; needs [ssh]. port: the one portless serves on everywhere (1355 needs
+  // no sudo; with 443 the addresses have no port). Yours to choose, per machine: proxy = false
+  // leaves your machine alone (no portless is run there, no certificate authority trusted).
+  portless: { enabled: false, port: 1355, proxy: true },
   // When a sandbox sleeps. ignore: sources that don't count as use, by the names `sbx activity`
   // shows ("pane:dev", "tty:*"). load: awake while the 5-minute load average is at least this
   // (0: off). keep_awake: [{ name, command }], awake while the command exits 0.
@@ -120,7 +123,7 @@ const isTable = (v: unknown): v is Section => typeof v === "object" && v !== nul
 /**
  * Settings that only change what happens on your own machine, never what a sandbox is: which
  * desktop apps hear of it, which AWS sign-in reads the profile's provider token, your model proxy
- * (only ever added to sandboxes you made), which browser of yours you lend and your commit author. In a shared repo profile these
+ * (only ever added to sandboxes you made), which browser of yours you lend, whether portless runs on your machine and your commit author. In a shared repo profile these
  * are the only ones your own config can change; the rest is the repo's.
  */
 export const MACHINE_ONLY: ReadonlyArray<string> = [
@@ -130,6 +133,7 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
   "rex.app", "rex.cli", "rex.icon", "rex.app_relaunch",
   "t3.app", "t3.auto_pair", "t3.auto_confirm",
   "browse.lend", "browse.context",
+  "portless.proxy",
   "git.name", "git.email",
 ]
 
@@ -235,6 +239,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   if (models.tailnet_forwards.length && !tailnet) refuse("[models] tailnet_forwards need [tailscale]")
   const browseOn = c.browse!.enabled === true
   if (browseOn && !sshOn) refuse("[browse] needs [ssh] enabled = true: a person's browser is lent to a sandbox over their ssh connection")
+  const portlessOn = c.portless!.enabled === true
+  if (portlessOn && !sshOn) refuse("[portless] needs [ssh] enabled = true: it names the ports that ssh brings to each person's own machine")
   const servers = c.mcp!.servers
   if (!isTable(servers)) refuse("[mcp] servers is a table of servers: [mcp.servers.NAME]")
   if (c.github!.per_person && !c.aws!.enabled) refuse("[github] per_person = true needs [aws]: each person's token is added by the edge sidecar")
@@ -274,7 +280,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
           ...(c.tailscale!.hostname_prefix !== "" ? { hostnamePrefix: c.tailscale!.hostname_prefix } : {}),
           ...(c.tailscale!.oauth_file ? { oauthFile: c.tailscale!.oauth_file } : {}),
         }),
-      sshOn && checked("[ssh]", () => ssh({ relayPort: c.ssh!.relay_port, ...(c.ssh!.names === true ? { names: { port: c.ssh!.names_port } } : {}) })),
+      sshOn && checked("[ssh]", () => ssh({ relayPort: c.ssh!.relay_port })),
+      portlessOn && checked("[portless]", () => portlessNames({ port: c.portless!.port, proxy: c.portless!.proxy !== false })),
       tailnet && xt.name && tailscaleSsh({ name: xt.name, tag: xt.tag, oauthFile: xt.oauth_file, ssh: xt.ssh }),
       hasProxy &&
         modelProxy({

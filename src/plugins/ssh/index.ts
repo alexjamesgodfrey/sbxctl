@@ -17,10 +17,7 @@
  *     published port is forwarded to the same number when that is free, so an app that knows
  *     its own origin (http://localhost:3010) works unchanged. One sandbox at a time can have a
  *     number: `sbx up NAME` gives NAME its own, and the sandbox that had it moves to another.
- *   - with `names`, a name for each published port, https://<port>.<sandbox>.localhost, through
- *     portless (https://github.com/vercel-labs/portless) on this machine and inside the sandbox:
- *     one address per sandbox that is the same for everyone and from inside, whatever local port
- *     the forward landed on.
+ *     A plugin that names the ports (the registry's `portNames`) is told when they are here.
  *   - when this machine lends the sandbox something (the registry's `lends`: a browser, say), a
  *     second background process (`sbx ssh-lend`) with a connection of its own. It serves what is
  *     lent on this machine's loopback and has sshd put a socket for it in the sandbox. Apart from
@@ -28,9 +25,9 @@
  */
 import { spawn, spawnSync } from "node:child_process"
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { connect as dial, createServer } from "node:net"
+import { createServer } from "node:net"
 import { homedir, hostname } from "node:os"
-import { dirname, join } from "node:path"
+import { join } from "node:path"
 import { gitGlobal, sleep, sq } from "../../core/host.ts"
 import { lendSocket, publishedPorts, type BringUp, type CommandContext, type Instance, type PluginCommand, type PublishedPort, type SandboxContext, type SandboxPlugin } from "../../core/plugin.ts"
 import { findRepo } from "../../core/repo.ts"
@@ -41,7 +38,6 @@ import {
   cachedToken, readJson, secondsLeft, sshDir, tokenPath, tryCachedProxy, writeJson, type CachedToken,
 } from "./fast.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
-import namesStep from "./guest/names.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
 import ports from "./guest/ports.sh" with { type: "text" }
 import relay from "./guest/relay.py" with { type: "text" }
@@ -49,12 +45,6 @@ import relay from "./guest/relay.py" with { type: "text" }
 export interface SshOptions {
   /** The port the relay listens on inside the sandbox, where connect tokens lead. */
   readonly relayPort?: number
-  /**
-   * A name for each published port: https://<port>.<sandbox>.localhost, with `:<port>` after it
-   * unless that is 443. `port` is the one portless serves on, on everyone's machine and inside the
-   * sandbox, so a team picks one (portless's own default is 443, which needs sudo to start).
-   */
-  readonly names?: { readonly port: number }
 }
 
 /** Stand-ins for what the plugin does on this machine (tests). */
@@ -67,21 +57,7 @@ export interface SshOverrides {
   readonly startLender?: (profile: string, sandbox: string) => void
   /** On a sandbox's running forwarder: add one forward, or take it away. False when it could not. */
   readonly mux?: (sandbox: string, op: "forward" | "cancel", local: number, target: number) => Promise<boolean>
-  /** Run portless and return its exit status; null when this machine has none. */
-  readonly portless?: (args: ReadonlyArray<string>) => number | null
-  /** Where portless keeps its state on this machine. */
-  readonly portlessState?: string
-  /** Does something answer on this loopback port? */
-  readonly listening?: (port: number) => Promise<boolean>
 }
-
-/** The portless that goes into sandboxes: the one sbxctl depends on (package.json) and so runs on
- * people's machines, and that the names were tried with. */
-export const PORTLESS_VERSION = "0.12.0"
-
-/** A published port's name on everyone's machine and inside the sandbox. */
-export const nameHost = (port: string, sandbox: string) => `${port.toLowerCase()}.${sandbox}.localhost`
-export const nameUrl = (port: string, sandbox: string, namesPort: number) => `https://${nameHost(port, sandbox)}${namesPort === 443 ? "" : `:${namesPort}`}`
 
 /** Where this machine's forwards of clients' ports start (T3's server, Rex's). */
 const CLIENT_BASE = 37730
@@ -109,14 +85,6 @@ interface Allocation {
   readonly targets?: Readonly<Record<string, number>>
   /** The sandbox's profile: what starts its forwarder again from a command run for another one. */
   readonly profile?: string
-  /** With names: the port portless serves them on. */
-  readonly names?: number
-}
-
-/** What allocating records about the sandbox besides its ports. */
-interface Told {
-  readonly profile: string
-  readonly names?: number
 }
 
 const free = (port: number) =>
@@ -140,18 +108,23 @@ const spare = async (all: Record<string, Allocation>) => {
 }
 
 /** The local ports a sandbox's forwards use on this machine: the same ones every time. */
-const allocate = async (sandbox: string, clients: Named, wanted: ReadonlyArray<PublishedPort>, running: boolean, told: Told): Promise<Allocation> => {
+const allocate = async (sandbox: string, clients: Named, wanted: ReadonlyArray<PublishedPort>, running: boolean, profile: string): Promise<Allocation> => {
   const all = readJson<Record<string, Allocation>>(portsPath(), {})
   const mine = all[sandbox]
   const others = held(all, sandbox)
-  // While its forwarder runs, the ports it holds are taken by itself: keep them.
-  const usable = async (port: number, held: boolean) => !others.has(port) && (held || (await free(port)))
+  // What this sandbox's forwards have already: one asked for since (a plugin turned on) gets a
+  // port none of them has, wherever it comes in the list.
+  const recorded = new Set([...Object.values(mine?.clients ?? {}), ...Object.values(mine?.ports ?? {})])
   const taken = new Set<number>()
-  const pick = async (preferred: number, from: number, held: boolean) => {
-    let port = preferred
-    if (taken.has(port) || !(await usable(port, held))) {
+  /** The port it had, else the one it wants, else the first free one from `from`. While the
+   * sandbox's forwarder runs, a port it had is held by that forwarder itself: it keeps it. */
+  const pick = async (had: number | undefined, wants: number, from: number) => {
+    const usable = async (port: number) =>
+      !taken.has(port) && !others.has(port) && (port === had ? running || (await free(port)) : !recorded.has(port) && (await free(port)))
+    let port = had ?? wants
+    if (!(await usable(port))) {
       port = 0
-      for (let p = from; p < from + 2000; p++) if (!taken.has(p) && (await usable(p, false))) {
+      for (let p = from; p < from + 2000; p++) if (await usable(p)) {
         port = p
         break
       }
@@ -161,21 +134,14 @@ const allocate = async (sandbox: string, clients: Named, wanted: ReadonlyArray<P
     return port
   }
   const madeClients: Record<string, number> = {}
-  for (const c of clients) {
-    const had = mine?.clients?.[c.name]
-    madeClients[c.name] = await pick(had ?? CLIENT_BASE, CLIENT_BASE, running && had !== undefined)
-  }
+  for (const c of clients) madeClients[c.name] = await pick(mine?.clients?.[c.name], CLIENT_BASE, CLIENT_BASE)
   const ports: Record<string, number> = {}
-  for (const p of wanted) {
-    const had = mine?.ports?.[p.name]
-    ports[p.name] = await pick(had ?? p.port, 40000, running && had !== undefined)
-  }
+  for (const p of wanted) ports[p.name] = await pick(mine?.ports?.[p.name], p.port, 40000)
   const made: Allocation = {
     clients: madeClients,
     ports,
     targets: Object.fromEntries(wanted.map((p) => [p.name, p.local ?? p.port])),
-    profile: told.profile,
-    ...(told.names ? { names: told.names } : {}),
+    profile,
   }
   if (JSON.stringify(made) !== JSON.stringify(mine)) writeJson(portsPath(), { ...all, [sandbox]: made })
   return made
@@ -253,11 +219,14 @@ const setHost = (sandbox: string, entry: HostEntry | null) => {
   writeConfig(hosts)
 }
 
-/** The forwards a sandbox gets on this machine, as ssh -L arguments. */
-const forwardArgs = (ctx: SandboxContext, allocation: Allocation) => [
-  ...ctx.registry.clientPorts.flatMap((c) => (allocation.clients[c.name] ? ["-L", `127.0.0.1:${allocation.clients[c.name]}:127.0.0.1:${c.port}`] : [])),
-  ...publishedPorts(ctx.settings, ctx.sandbox.kind).flatMap((p) => (allocation.ports[p.name] ? ["-L", `127.0.0.1:${allocation.ports[p.name]}:127.0.0.1:${p.local ?? p.port}`] : [])),
+/** The forwards a sandbox gets on this machine: each a local port and the port inside it leads to. */
+const forwards = (ctx: SandboxContext, allocation: Allocation): Array<[number, number]> => [
+  ...ctx.registry.clientPorts.flatMap((c): Array<[number, number]> => (allocation.clients[c.name] ? [[allocation.clients[c.name]!, c.port]] : [])),
+  ...publishedPorts(ctx.settings, ctx.sandbox.kind).flatMap((p): Array<[number, number]> => (allocation.ports[p.name] ? [[allocation.ports[p.name]!, p.local ?? p.port]] : [])),
 ]
+
+/** The same, as ssh -L arguments. */
+const forwardArgs = (ctx: SandboxContext, allocation: Allocation) => forwards(ctx, allocation).flatMap(([local, target]) => ["-L", `127.0.0.1:${local}:127.0.0.1:${target}`])
 
 const waitForHttp = async (url: string, seconds: number) => {
   const deadline = Date.now() + seconds * 1000
@@ -273,17 +242,6 @@ const waitForHttp = async (url: string, seconds: number) => {
   return false
 }
 
-/** Does something answer on this loopback port? (Not `free`: a listener on every interface, as
- * portless is, leaves 127.0.0.1 free to bind on macOS.) */
-const answers = (port: number) =>
-  new Promise<boolean>((resolve) => {
-    const socket = dial({ host: "127.0.0.1", port })
-    const done = (yes: boolean) => (socket.destroy(), resolve(yes))
-    socket.setTimeout(500, () => done(false))
-    socket.once("connect", () => done(true))
-    socket.once("error", () => done(false))
-  })
-
 /** Tell a sandbox's running forwarder to add one forward or take it away, over its ssh's control
  * socket: the connection and its other forwards stay as they are. */
 const overControlSocket = async (sandbox: string, op: "forward" | "cancel", local: number, target: number) => {
@@ -298,28 +256,6 @@ const overControlSocket = async (sandbox: string, op: "forward" | "cancel", loca
   }
   return false
 }
-
-/** How portless is run on this machine: sbxctl's own, which comes with it as a dependency, so
- * nobody installs anything for names; run by the bun that runs sbx. Else one on PATH (an sbx
- * without its node_modules). Null when there is neither. */
-export const portlessCommand = (): ReadonlyArray<string> | null => {
-  try {
-    return [process.execPath, join(dirname(Bun.resolveSync("portless", import.meta.dir)), "cli.js")]
-  } catch {
-    return Bun.which("portless") ? ["portless"] : null
-  }
-}
-
-/** Run portless on this machine. Nothing of its output is kept: the proxy it starts would hold a
- * pipe open for as long as it runs. */
-const runPortless = (args: ReadonlyArray<string>) => {
-  const command = portlessCommand()
-  if (!command) return null
-  return spawnSync(command[0]!, [...command.slice(1), ...args], { stdio: "ignore", timeout: 60_000 }).status ?? 1
-}
-
-/** The same, as a line for a person to run. */
-const portlessLine = (...args: string[]) => [...(portlessCommand() ?? ["portless"]), ...args].join(" ")
 
 const startForwarder = (profile: string, sandbox: string, args?: string[], proxy?: string) => {
   mkdirSync(join(sshDir(), "forward"), { recursive: true, mode: 0o700 })
@@ -368,28 +304,21 @@ export const lendWait = (quick: number) => (quick ? Math.min(10_000 * quick, 60_
 
 export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): SandboxPlugin => {
   const relayPort = options.relayPort ?? 2222
-  const names = options.names
-  if (names && !(Number.isInteger(names.port) && names.port > 0 && names.port < 65536)) throw new Error(`ssh: names_port is a port number, not ${JSON.stringify(names.port)}`)
   const user = account()
   const start = overrides.startForwarder ?? startForwarder
   const lend = overrides.startLender ?? startLender
   const reachable = overrides.reachable ?? waitForHttp
   const mux = overrides.mux ?? overControlSocket
-  const portless = overrides.portless ?? runPortless
-  const portlessState = overrides.portlessState ?? (process.env.PORTLESS_STATE_DIR || join(process.env.HOME || homedir(), ".portless"))
-  const listening = overrides.listening ?? answers
   const bootedUsers = new Set<string>()
   const preTokens = new Map<string, Promise<{ readonly url: string; readonly token: string } | null>>()
   const createdPrep = new Map<string, Promise<Allocation>>()
   const earlyForward = new Map<string, Promise<void>>()
   const startedEarly = new Set<string>()
 
-  const told = (profile: string): Told => ({ profile, ...(names ? { names: names.port } : {}) })
-
   const prepareHost = (ctx: SandboxContext, name: string) => {
     ensureKey()
     setHost(name, { user, proxy: proxyCommand(ctx.profile.name, name, true) })
-    return allocate(name, ctx.registry.clientPorts, publishedPorts(ctx.settings, ctx.sandbox.kind), forwarderPid(name) > 0, told(ctx.profile.name))
+    return allocate(name, ctx.registry.clientPorts, publishedPorts(ctx.settings, ctx.sandbox.kind), forwarderPid(name) > 0, ctx.profile.name)
   }
 
   /** End a sandbox's forwarder so that the next one starts with the ports as they are recorded
@@ -451,7 +380,6 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
           if (theirs.profile) start(theirs.profile, other)
           else ctx.say(`${other}'s forwards were made by an older sbx and are stopped: \`sbx up ${other}\` brings them back`)
         }
-        if (theirs.names) portless(["alias", `${theirPort}.${other}`, String(next)])
         ctx.say(`${p.name}: localhost:${p.port} is ${name} now; ${other} moved to localhost:${next}`)
         changed = true
         continue
@@ -463,43 +391,11 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     return changed
   }
 
-  const toldAbout = new Set<string>()
-  const once = (ctx: SandboxContext, message: string) => {
-    if (toldAbout.has(message)) return
-    toldAbout.add(message)
-    ctx.say(message)
-  }
-
-  /** With names: point each published port's name at where its forward is on this machine, and
-   * see that portless serves them. */
-  const nameRoutes = async (ctx: SandboxContext, allocation: Allocation) => {
-    if (!names) return
-    const { name } = ctx.sandbox
-    const published = publishedPorts(ctx.settings, ctx.sandbox.kind).filter((p) => allocation.ports[p.name])
-    if (!published.length) return
-    for (const p of published) {
-      const status = portless(["alias", `${p.name}.${name}`, String(allocation.ports[p.name])])
-      if (status === null) return once(ctx, `${published.map((q) => nameUrl(q.name, name, names.port)).join(", ")} ${published.length > 1 ? "need" : "needs"} portless, which comes with sbxctl: \`bun install\` where sbxctl is, then \`sbx up ${name}\` again`)
-      if (status !== 0) ctx.say(`warning: portless did not take the name ${nameHost(p.name, name)}`)
-    }
-    const trusted = () => existsSync(join(portlessState, "ca.trusted"))
-    if (!(await listening(names.port))) {
-      const before = trusted()
-      // A port under 1024 has portless ask for a password: that is for the person to start.
-      let serving = names.port >= 1024 && portless(["proxy", "start", "-p", String(names.port)]) === 0
-      for (let i = 0; serving && i < 60 && !(serving = await listening(names.port)); i++) await sleep(50)
-      if (!serving) return once(ctx, `portless is not serving port ${names.port} on this machine: start it with \`${portlessLine("proxy", "start", "-p", String(names.port))}\``)
-      // Starting it made a certificate authority and had this machine trust it: a person is told.
-      if (!before && trusted()) once(ctx, `portless serves the names on port ${names.port} from now on; so that browsers accept them, its certificate authority (${join(portlessState, "ca.pem")}) is now one this machine trusts`)
-    }
-    if (!trusted()) once(ctx, `browsers here don't trust the names' certificates yet: \`${portlessLine("trust")}\` once`)
-  }
-
   const mintToken = (instance: Instance) =>
     instance.connectToken(relayPort, JSON.stringify({ user, from: hostname() })).catch(() => null)
 
   /** This person's account in the sandbox, this machine's host entry and forwarder. `asked`: the
-   * sandbox was brought up here, so its names are pointed at its forwards again whatever runs. */
+   * sandbox was brought up here, so a plugin that names its ports hears of it whatever runs. */
   const connect = async (ctx: SandboxContext, instance: Instance, asked = false) => {
     const { name } = ctx.sandbox
     const pendingEarly = earlyForward.get(name)
@@ -518,7 +414,28 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     const allocation = await (pendingPrep ?? prepareHost(ctx, name))
     const args = forwardArgs(ctx, allocation)
     const alreadyStarted = startedEarly.delete(name)
-    if (asked || (!alreadyStarted && !forwarderPid(name))) await nameRoutes(ctx, allocation)
+    // A forwarder from before a port was added (a plugin turned on since) lacks its forward: it
+    // is added on the running connection, or the forwarder is started again with all of them.
+    if (!alreadyStarted && forwarderPid(name)) {
+      const missing: Array<[number, number]> = []
+      let holds: number | undefined
+      for (const forward of forwards(ctx, allocation)) {
+        if (await free(forward[0])) missing.push(forward)
+        else holds ??= forward[0]
+      }
+      for (const [local, target] of missing) {
+        if (await mux(name, "forward", local, target)) continue
+        await stopForwarder(name, holds ?? local)
+        break
+      }
+    }
+    if (asked || (!alreadyStarted && !forwarderPid(name))) {
+      try {
+        await ctx.registry.portNames?.serve(ctx)
+      } catch (e) {
+        ctx.say(`warning: the names of ${name}'s published ports: ${e instanceof Error ? e.message : String(e)}`)
+      }
+    }
     const pendingToken = preTokens.get(name)
     preTokens.delete(name)
     if (!alreadyStarted && !forwarderPid(name)) {
@@ -534,9 +451,10 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         break
       }
     }
-    const first = Object.entries(allocation.clients)[0]
-    if (first && !(await reachable(`http://127.0.0.1:${first[1]}/`, 90))) {
-      ctx.say(`warning: ${name}'s ${first[0]} isn't reachable at http://127.0.0.1:${first[1]} yet (see ${logPath(name)})`)
+    // Not one whose app may come up later, or not at all.
+    const first = ctx.registry.clientPorts.find((c) => !c.late && allocation.clients[c.name])
+    if (first && !(await reachable(`http://127.0.0.1:${allocation.clients[first.name]}/`, 90))) {
+      ctx.say(`warning: ${name}'s ${first.name} isn't reachable at http://127.0.0.1:${allocation.clients[first.name]} yet (see ${logPath(name)})`)
     }
     return allocation
   }
@@ -623,7 +541,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
                 await sleep(15_000)
                 continue
               }
-              const allocation = allocated(name) ?? (await allocate(name, opened.ctx.registry.clientPorts, publishedPorts(opened.ctx.settings, opened.ctx.sandbox.kind), false, told(ctx.profile.name)))
+              const allocation = allocated(name) ?? (await allocate(name, opened.ctx.registry.clientPorts, publishedPorts(opened.ctx.settings, opened.ctx.sandbox.kind), false, ctx.profile.name))
               forwards = forwardArgs(opened.ctx, allocation)
               summary = [...Object.entries(allocation.clients), ...Object.entries(allocation.ports)].map(([p, n]) => `${p} to 127.0.0.1:${n}`).join(", ")
             }
@@ -739,7 +657,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     requires: ["connectTokens"],
     register: (ctx) => {
       const clientUrl = async (sandbox: string, name: string) => {
-        const local = (allocated(sandbox) ?? (await allocate(sandbox, ctx.registry.clientPorts, publishedPorts(ctx.settings, "dev"), false, told(ctx.profile.name)))).clients[name]
+        const local = (allocated(sandbox) ?? (await allocate(sandbox, ctx.registry.clientPorts, publishedPorts(ctx.settings, "dev"), false, ctx.profile.name))).clients[name]
         return local ? `http://127.0.0.1:${local}` : undefined
       }
       // The sandbox's address is its T3 server's, as on other networks.
@@ -751,7 +669,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         portUrl: async (sandbox, _instance, port) => {
           const local = allocated(sandbox)?.ports[port.name]
           if (!local) return `(not forwarded here yet: sbx up ${sandbox})`
-          return names ? nameUrl(port.name, sandbox, names.port) : `http://localhost:${local}`
+          return ctx.registry.portNames?.url(sandbox, port) ?? `http://localhost:${local}`
         },
         ssh: { host: hostAlias, user },
         clientUrl,
@@ -783,7 +701,6 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
           "RUN python3 -m pip install --no-cache-dir -q 'websockets>=13'",
         ],
       },
-      ...(names ? [{ id: "ssh-names", order: 32, commands: [`RUN npm install -g portless@${PORTLESS_VERSION}`] }] : []),
     ],
     guest: (ctx) => {
       const published = publishedPorts(ctx.settings, ctx.sandbox.kind)
@@ -806,20 +723,10 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
           SBX_PORTS: published.map((p) => `${p.name}:${p.port}:0:${p.local ?? p.port}`).join(" "),
           // What people's machines may lend this sandbox: each gets a directory for their sockets.
           SBX_LENDS: ctx.registry.lends.map((l) => l.name).join(" "),
-          // With names: where each published port is, for everyone and from inside (names.sh).
-          ...(names && published.length
-            ? {
-                SBX_NAMES_PORT: String(names.port),
-                SBX_NAMES_PORTLESS: PORTLESS_VERSION,
-                ...Object.fromEntries(published.map((p) => [`SBX_URL_${p.name.toUpperCase().replaceAll("-", "_")}`, nameUrl(p.name, ctx.sandbox.name, names.port)])),
-              }
-            : {}),
         },
         files,
         steps: [
           { kind: "boot", order: 21, name: "ssh", script: boot },
-          // Always there: with names off it takes away what a boot with them on left.
-          { kind: "boot", order: 22, name: "ssh-names", script: namesStep },
           ...(published.length ? [{ kind: "activity" as const, name: "ports", script: ports }] : []),
         ],
       }
@@ -873,7 +780,8 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         ...publishedPorts(ctx.settings, ctx.sandbox.kind).flatMap((p) => {
           const local = allocation?.ports[p.name]
           if (!local) return []
-          if (names) return [`${p.name}: ${nameUrl(p.name, ctx.sandbox.name, names.port)}`]
+          const named = ctx.registry.portNames?.url(ctx.sandbox.name, p)
+          if (named) return [`${p.name}: ${named}`]
           const moved = local !== p.port ? ` (port ${p.port} is taken here; an app that expects ${p.port} won't work this way)` : ""
           return [`${p.name}: http://localhost:${local}${moved}`]
         }),
@@ -888,7 +796,6 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       setHost(name, null)
       rmSync(tokenPath(name), { force: true })
       const all = readJson<Record<string, Allocation>>(portsPath(), {})
-      if (all[name]?.names) for (const port of Object.keys(all[name]!.ports)) portless(["alias", "--remove", `${port}.${name}`])
       delete all[name]
       writeJson(portsPath(), all)
     },

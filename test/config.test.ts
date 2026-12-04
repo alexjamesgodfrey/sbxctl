@@ -260,11 +260,6 @@ describe("config.toml", () => {
     const ssh = root(modal + "[profiles.solo.ssh]\nenabled = true\n").profile("solo")
     expect(ssh.plugins[0]).toMatchObject({ id: "ssh", kind: "network", requires: ["connectTokens"] })
     expect(ids(ssh)).not.toContain("tailscale")
-    // Names for the published ports are the ssh network's, on the port a team runs portless on.
-    const images = (profile: typeof ssh) => profile.plugins[0]!.image!({} as never).map((step) => step.commands.join("\n")).join("\n")
-    expect(images(ssh)).not.toContain("portless")
-    expect(images(root(modal + "[profiles.solo.ssh]\nenabled = true\nnames = true\nnames_port = 1355\n").profile("solo"))).toContain("npm install -g portless@")
-    expect(refusal(() => root(modal + '[profiles.solo.ssh]\nenabled = true\nnames = true\nnames_port = "x"\n').profile("solo"))).toBe('profile solo: [ssh] names_port is a port number, not "x"')
     // Rex connects over either.
     expect(ids(ssh)).toContain("rex")
     expect(ids(tailnet)).toContain("rex")
@@ -678,6 +673,26 @@ describe("MCP servers and browse", () => {
       "profile a: [browse] needs [ssh] enabled = true: a person's browser is lent to a sandbox over their ssh connection",
     )
     expect(refusal(() => root(ssh + '[profiles.solo.browse]\nenabled = true\nlend = "everyone"\n').profile("solo"))).toBe('profile solo: [browse] lend is "own", "all" or "off", not "everyone"')
+  })
+
+  test("[portless]: off unless turned on, over ssh only; whether it runs on your machine is yours", async () => {
+    expect(ids(root(ssh).profile("solo"))).not.toContain("portless")
+    const on = root(ssh + '[profiles.solo.sandbox]\nports = [{ name = "auth", port = 3010 }]\n[profiles.solo.portless]\nenabled = true\n').profile("solo")
+    expect(ids(on)).toContain("portless")
+    const engine = await engineWith(on, ["ssh", "portless"])
+    // It asks the network for a forward of its own, and is where a port's address comes from.
+    expect(engine.context.registry.clientPorts).toContainEqual({ name: "portless-3010", port: 3010, late: true })
+    expect(engine.context.registry.portNames!.url("pr-12", { name: "auth", port: 3010 })).toBe("https://auth.pr-12.localhost:1355")
+    const other = root(ssh + '[profiles.solo.sandbox]\nports = [{ name = "auth", port = 3010 }]\n[profiles.solo.portless]\nenabled = true\nport = 443\n').profile("solo")
+    expect((await engineWith(other, ["ssh", "portless"])).context.registry.portNames!.url("pr-12", { name: "auth", port: 3010 })).toBe("https://auth.pr-12.localhost")
+    expect(refusal(() => root(BASE + "[profiles.a.portless]\nenabled = true\n").profile("a"))).toBe(
+      "profile a: [portless] needs [ssh] enabled = true: it names the ports that ssh brings to each person's own machine",
+    )
+    expect(refusal(() => root(ssh + '[profiles.solo.portless]\nenabled = true\nport = "x"\n').profile("solo"))).toBe('profile solo: [portless] port is a port number, not "x"')
+    const { MACHINE_ONLY } = await import("../src/core/toml.ts")
+    expect(MACHINE_ONLY).toContain("portless.proxy")
+    expect(MACHINE_ONLY).not.toContain("portless.enabled")
+    expect(MACHINE_ONLY).not.toContain("portless.port")
   })
 
   test("whose browser is lent, and to which sandboxes, is each person's own setting", async () => {

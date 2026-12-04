@@ -25,7 +25,7 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 | --- | --- | --- |
 | How many per profile | one | any number |
 | What it owns | compute: images, instances, running commands in them, snapshots, secrets | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
-| Built in | Modal, exe.dev, local Docker | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, docker, nvim, t3, rex, sleep |
+| Built in | Modal, exe.dev, local Docker | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, mcp, browse, portless, docker, nvim, t3, rex, sleep |
 | Written with | Effect (a service) | plain objects; no Effect needed |
 | Declares | the [capabilities](#capabilities-and-requires) it has | the capabilities it `requires` |
 
@@ -191,7 +191,8 @@ the build cache doesn't depend on the order of the plugin list. The built-in ste
 | 40, 42, 44 | t3, codex, claude | the T3 server and the agents' CLIs (`npm i -g`) |
 | 50, 52 | nvim, rex | Neovim, the Rex server |
 | 60, 62 | aws-nss, docker | the AWS name-service module, Docker Engine |
-| 90 | aws-edge-ca | the profile's edge CA certificate |
+| 90 | aws-edge-ca, profile | the profile's edge CA certificate; the profile's own `image` commands |
+| 95, 96 | browse, portless | browse; portless. After the profile's own layer, so turning one on rebuilds nothing else |
 
 Providers build from a Dockerfile with no build context, so there is no `COPY`. For small text files,
 `fileStep(id, order, files, then)` makes a step that writes them, followed by the commands in `then`:
@@ -323,6 +324,7 @@ The numbers the built-in plugins use, so you can place yours:
 | 10 | aws | AWS hostnames point at the edge sidecar |
 | 20 | tailscale | the tailnet is up, and the registry's `forwards` are reachable |
 | 21 | ssh | sshd and the relay are up; people's accounts are brought up to date (their `/run/sbx/person.d/*.sh` steps) |
+| 22 | portless | started in the background: by "ready", each published port's name leads to it inside the sandbox |
 | 25 | tailscale-ssh | the second tailnet and its SSH aliases |
 | 30 | docker | dockerd is running, and the containers from before the sleep |
 | 50 | nvim | Neovim and your config |
@@ -426,7 +428,8 @@ and read in any later hook:
 | --- | --- | --- |
 | `agents` | claude, codex | t3 (a T3 provider and a first-boot thread per agent), rex (a pane per agent in the first-boot layout). Also given to guest steps as `SBX_AGENTS` and `/run/sbx/agents.json`. |
 | `network` | tailscale, ssh | t3 (the environment's label, the pairing link), rex, tailscale-ssh. `{ kind, hostname(sandbox), url(sandbox, instance), portUrl(sandbox, instance, port), ssh?, clientUrl? }`. A network plugin also publishes the profile's `ports`: `publishedPorts(ctx.settings, ctx.sandbox.kind)` is the list for a sandbox. |
-| `clientPorts` | t3, rex | ssh: each `{ name, port }` inside the sandbox is forwarded to a port of its own on each person's machine, found with `network.clientUrl(sandbox, name)` |
+| `clientPorts` | t3, rex, portless | ssh: each `{ name, port }` inside the sandbox is forwarded to a port of its own on each person's machine, found with `network.clientUrl(sandbox, name)`. It keeps that port for as long as the sandbox exists. With `late: true` it is an app's port, where nothing may listen yet: the network doesn't wait for it to answer |
+| `portNames` | portless | ssh: `url(sandbox, port)` is what it says for a published port's address in place of `http://localhost:<port>`, and `serve(ctx)` is called on a person's machine whenever a sandbox's forwards are brought there |
 | `edge` | github (per person) | aws: more `domains` for the edge sidecar to route and mint certificates for, `hosts` for `/etc/hosts`, and `secrets` (callbacks that name provider secrets the sidecar should have) |
 | `models` | models | claude (`anthropicBaseUrl`), codex (`openaiBaseUrl`) |
 | `forwards` | models | tailscale: each `host:port` on the tailnet is made reachable inside the sandbox, at the same name |
@@ -515,6 +518,30 @@ Three things to keep in mind:
   showing the person whose machine it is.
 - The network keeps a lend connected for as long as the sandbox is awake, also across a machine
   that was offline for a while, so `open` runs once and what it serves must outlive connections.
+
+### Names for published ports
+
+Over ssh a published port's address is a loopback port on each person's machine. A plugin that can
+give each sandbox's port an address that is the same everywhere registers `portNames`, and asks for
+the forward its names lead to as any client does:
+
+```ts
+register: (ctx) => {
+  for (const p of ctx.settings.ports) ctx.registry.clientPorts.push({ name: `myproxy-${p.port}`, port: p.port, late: true })
+  ctx.registry.portNames = {
+    // What `sbx up` and `sbx url` say, and what you tell the sandbox (`SBX_URL_<NAME>`, in `guest`).
+    url: (sandbox, port) => `https://${port.name}.${sandbox}.localhost`,
+    // On a person's machine, each time the network has brought a sandbox's forwards there.
+    serve: async (sctx) => { /* route each name to network.clientUrl(sctx.sandbox.name, "myproxy-<port>") */ },
+  }
+},
+```
+
+The network calls `serve`, where the plugin's own `ready` would not do: for a preview, `ready`
+reaches only the network plugin. A client port stays where it is for as long as the sandbox
+exists, while the port's own number goes to whichever sandbox was last asked for: route names to
+the client port. Refuse a network without `clientUrl` in `preflight`, and remove what you
+registered on the machine in `removed`. `src/plugins/portless` is the example.
 
 ## Capabilities and `requires`
 
