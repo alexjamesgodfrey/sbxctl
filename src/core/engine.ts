@@ -559,7 +559,15 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ).pipe(
           Effect.tapError(() =>
             recordBoot.pipe(
-              Effect.andThen(Effect.sync(() => say(`boot failed; instance ${instance.id} left running for inspection (\`sbx logs ${name}\`, \`sbx rm ${name}\`)`))),
+              Effect.andThen(
+                Effect.sync(() =>
+                  say(
+                    `boot failed; instance ${instance.id} left running for inspection (\`sbx logs ${name}\`, \`sbx rm ${name}\`)` +
+                      // Nothing ends it by itself there, as a lifetime limit would.
+                      (provider.lifetimeLimit === false ? `; on ${provider.name} it stays up, and is paid for, until \`sbx sleep ${name}\` or \`sbx rm ${name}\`` : ""),
+                  ),
+                ),
+              ),
             ),
           ),
         )

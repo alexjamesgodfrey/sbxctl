@@ -1010,7 +1010,28 @@ Credentials stay outside the sandbox the same way as on Modal, with exe.dev's ow
 
 So next to each sandbox's VM, `ssh exe.dev ls` shows a few of sbx's own: one `<app>-img-…` per image
 (paused), `<app>-vault-…`, and a `…-edge-…` per awake sandbox that uses AWS. They are small and go in the
-account's pool. A plan with a limit on VMs counts them: with AWS, an awake sandbox is two.
+account's pool. A plan with a limit on VMs counts them: with AWS, an awake sandbox is two. Each VM's
+note says what it is (`sbx sandbox api`, `sbx edge sidecar of …`).
+
+Several `sbx up` at once, in several terminals or by several people, share the work: an image is built
+once, and the others wait for that build (`waiting for the image: another sbx is building it`). A
+sandbox's image and its edge's are built at the same time.
+
+**An sbx that is stopped midway.** A VM at exe.dev runs, and is paid for, until something pauses it,
+and nothing ends it for its age. So what a stopped `sbx up` leaves (a closed terminal, a lost
+connection) would stay up for good. Every `sbx up` therefore also looks for that, and says what it
+did:
+
+- a sandbox's VM that has been up for ten minutes with no sandbox running in it is paused if one ever
+  ran there (`paused … : it was up with no sandbox running in it`; the sandbox is asleep, as sbx has
+  it), and removed if none did (`removed … : a VM for a sandbox that was never finished`);
+- an edge's VM with no sandbox awake next to it is removed, as are sbx's integrations that are attached
+  to nothing, the keys of VMs that are gone, and an image's VM whose build was stopped.
+
+It looks only at what is this profile's (its tag, or a copy of its images named as sbx names them),
+never at a VM that is asleep, and never at anything made in the last ten minutes. A sandbox whose boot
+fails is still left up for you to look at, and `sbx up` says that on exe.dev it stays up until
+`sbx sleep` or `sbx rm`.
 
 `llm`: a new exe.dev account has its model gateway (the `llm` integration) attached to every VM, so any
 program in a sandbox can use models at the account's cost. exe.dev can't leave out single VMs, so

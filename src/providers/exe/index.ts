@@ -70,6 +70,14 @@ const INTERCEPT_IP = "127.77.0.1"
 const sidecarIp = (index: number) => `127.77.1.${index + 1}`
 /** The port a sidecar VM's relay listens on, behind exe.dev's proxy. */
 const RELAY_PORT = 8000
+/** How long a VM may be up with nothing of sbx's running in it before it is taken for left behind
+ * by an sbx that was stopped while making or waking it. Setting one up takes a few minutes at most. */
+const ABANDONED_AFTER_SECONDS = 600
+/** A build's VM this young may not have started its script yet. */
+const BUILD_STARTS_WITHIN_MS = 90_000
+/** The names this provider gives a sandbox's VM, and a sidecar's next to it. */
+const SANDBOX_VM_RE = /^sbx-[a-z0-9-]+-[0-9a-f]{6}$/
+const SIDECAR_VM_RE = /^sbx-[a-z0-9-]+-[0-9a-f]{6}-[a-z0-9][a-z0-9-]{0,11}-[0-9a-f]{4}$/
 
 const rand = (bytes: number) => randomBytes(bytes).toString("hex")
 const sha = (text: string, length: number) => createHash("sha256").update(text).digest("hex").slice(0, length)
@@ -77,6 +85,8 @@ const sha = (text: string, length: number) => createHash("sha256").update(text).
 const q = (value: string) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : sq(value))
 const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)).split("\n")[0]!.slice(0, 400)
 const notFound = (cause: unknown) => /not found|no such|does not exist/i.test(message(cause))
+/** exe.dev's answer to a name that someone made a moment ago. */
+const taken = (cause: unknown) => /already in use|already exists/i.test(message(cause))
 const envFile = (env: Readonly<Record<string, string>>) => Object.entries(env).map(([k, v]) => `${k}=${sq(v)}\n`).join("")
 
 interface VmInfo {
@@ -86,12 +96,14 @@ interface VmInfo {
   readonly comment?: string
   readonly allocated_cpus?: number
   readonly memory_capacity_bytes?: number
+  readonly created_at?: string
 }
 
 interface IntegrationInfo {
   readonly name: string
   readonly type: string
   readonly attachments?: ReadonlyArray<string> | null
+  readonly comment?: string
   readonly issuer?: string
   readonly subject?: string
 }
@@ -120,6 +132,8 @@ export const buildScript = (spec: ImageSpec): string => {
     "set -u",
     "export DEBIAN_FRONTEND=noninteractive HOME=/root",
     "mkdir -p /var/lib/sbx-exe/build",
+    // For an sbx that waits for this build: whether it is still going.
+    "echo $$ > /var/lib/sbx-exe/build/pid",
     // What the image's ENV lines set, for every later step and for everything run in the VM.
     `printf '%s\\n' ${Object.entries(IMAGE_ENV).map(([k, v]) => sq(`export ${k}="${v}"`)).join(" ")} > /etc/sbx-image.env`,
     "WORKDIR=/",
@@ -282,40 +296,96 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
 
   const templateTag = `${prefix}-image`
   const building = new Map<string, Promise<string>>()
-  /** The paused VM that holds an image: found by what it was built from, or built now. */
+  /** Milliseconds since exe.dev made the VM, when it says. */
+  const age = (v: VmInfo) => (v.created_at ? Date.now() - Date.parse(v.created_at) : undefined)
+
+  /**
+   * Is the build in this VM, started by another sbx, still going? Its script wrote which process
+   * it is, and a build whose sbx was stopped ends with it. `doubts` counts the times in a row it
+   * could not be told: one answer that fails must not cost someone their build.
+   */
+  const buildGoing = async (v: VmInfo, doubts: Map<string, number>) => {
+    const made = age(v)
+    if (made !== undefined && made < BUILD_STARTS_WITHIN_MS) return true
+    let going: boolean | undefined
+    // Paused and not marked ready: its sbx is between the two, or was stopped there.
+    if (v.status === "running") {
+      try {
+        going = (await transport.vm(v.vm_name, 'kill -0 "$(cat /var/lib/sbx-exe/build/pid 2>/dev/null)" 2>/dev/null && echo going || echo over', { timeoutSeconds: 20 })).stdout.includes("going")
+      } catch {
+        going = undefined
+      }
+    }
+    if (going) {
+      doubts.delete(v.vm_name)
+      return true
+    }
+    const count = (doubts.get(v.vm_name) ?? 0) + 1
+    doubts.set(v.vm_name, count)
+    return count < 3
+  }
+
+  /**
+   * The paused VM that holds an image: found by what it was built from, or built now. An image is
+   * built once, whoever asks: an sbx that finds another one building it (another terminal, a
+   * teammate) waits for that build.
+   */
   const template = (spec: ImageSpec, announce: (message: string) => void): Promise<string> => {
     const script = buildScript(spec)
     const hash = sha(`${spec.base}\n${script}`, 16)
     const known = building.get(hash)
     if (known) return known
+    const mark = (state: string) => `sbx-image ${hash} ${state}`
     const made = (async () => {
-      const all = (await vms()).filter((v) => v.tags?.includes(templateTag))
-      const ready = all.filter((v) => v.comment?.startsWith(`sbx-image ${hash} ready`)).sort((a, b) => (b.comment ?? "").localeCompare(a.comment ?? ""))[0]
-      if (ready) return ready.vm_name
-      const name = `${prefix}-img-${rand(4)}`
-      announce("building the image in a VM at exe.dev (a few minutes, once per image)")
-      await lobby(`new --name=${q(name)} --image=${q(spec.base)} --cpu=2 --memory=4GB ${options.disk ? `--disk=${q(options.disk)}` : ""} --no-email --tag=${q(templateTag)} --comment=${q(`sbx-image ${hash} building`)} ${helperPlacement.join(" ")} --json`)
-      try {
-        await waitUp(name)
-        const out = await transport.vm(name, "bash -s", { stdin: script, timeoutSeconds: 3600 })
-        if (out.code !== 0 || !out.stdout.includes("sbx-build: done")) {
-          const tail = out.stdout.trim().split("\n").slice(-12).join("\n")
-          throw new SbxError({ message: `building the image failed:\n${tail || out.stderr.trim().slice(-600)}` })
+      const doubts = new Map<string, number>()
+      let told = false
+      for (;;) {
+        const all = (await vms()).filter((v) => v.tags?.includes(templateTag))
+        const ready = all.filter((v) => v.comment?.startsWith(mark("ready"))).sort((a, b) => (b.comment ?? "").localeCompare(a.comment ?? ""))[0]
+        if (ready) return ready.vm_name
+        let going = false
+        for (const other of all.filter((v) => v.comment?.startsWith(mark("building")))) {
+          if (await buildGoing(other, doubts)) going = true
+          // Its sbx was stopped: nothing will finish it.
+          else await remove(other.vm_name)
         }
-        await pause(name)
-        await lobby(`comment ${q(name)} ${q(`sbx-image ${hash} ready ${new Date().toISOString()}`)}`)
-      } catch (cause) {
-        await remove(name)
-        throw cause
+        if (going) {
+          if (!told) announce("waiting for the image: another sbx is building it at exe.dev")
+          told = true
+          await sleep(4000)
+          continue
+        }
+        const name = `${prefix}-img-${rand(4)}`
+        await lobby(`new --name=${q(name)} --image=${q(spec.base)} --cpu=2 --memory=4GB ${options.disk ? `--disk=${q(options.disk)}` : ""} --no-email --tag=${q(templateTag)} --comment=${q(mark("building"))} ${helperPlacement.join(" ")} --json`)
+        try {
+          // Two that began at the same moment have each made a VM: the first by name builds, and
+          // the other waits for it.
+          if ((await vms()).some((v) => v.vm_name < name && v.tags?.includes(templateTag) && v.comment?.startsWith(mark("building")))) {
+            await remove(name)
+            continue
+          }
+          announce("building the image in a VM at exe.dev (a few minutes, once per image)")
+          await waitUp(name)
+          const out = await transport.vm(name, "bash -s", { stdin: script, timeoutSeconds: 3600 })
+          if (out.code !== 0 || !out.stdout.includes("sbx-build: done")) {
+            const tail = out.stdout.trim().split("\n").slice(-12).join("\n")
+            throw new SbxError({ message: `building the image failed:\n${tail || out.stderr.trim().slice(-600)}` })
+          }
+          await pause(name)
+          await lobby(`comment ${q(name)} ${q(mark(`ready ${new Date().toISOString()}`))}`)
+        } catch (cause) {
+          await remove(name)
+          throw cause
+        }
+        // Images this profile no longer asks for: gone after two weeks. A sandbox made from one
+        // is a copy and doesn't need it.
+        const old = new Date(Date.now() - 14 * 86400_000).toISOString()
+        for (const v of all) {
+          const built = / ready (\S+)$/.exec(v.comment ?? "")?.[1]
+          if (built && built < old) await remove(v.vm_name)
+        }
+        return name
       }
-      // Images this profile no longer asks for: gone after two weeks. A sandbox made from one
-      // is a copy and doesn't need it.
-      const old = new Date(Date.now() - 14 * 86400_000).toISOString()
-      for (const v of all) {
-        const built = / ready (\S+)$/.exec(v.comment ?? "")?.[1]
-        if (built && built < old) await remove(v.vm_name)
-      }
-      return name
     })()
     building.set(hash, made)
     made.catch(() => building.delete(hash))
@@ -324,8 +394,14 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
 
   // ---------------------------------------------------------------- what is next to a sandbox's VM
 
-  /** The VMs of a sandbox's sidecars: tagged with the sandbox VM's name. */
-  const companions = async (vm: string) => (await vms()).filter((v) => v.vm_name !== vm && v.tags?.includes(vm))
+  /** The name of a sidecar's VM next to the sandbox VM `vm`. */
+  const sidecarOf = (vm: string) => new RegExp(`^${vm}-[a-z0-9][a-z0-9-]{0,11}-[0-9a-f]{4}$`)
+  /** The VMs of a sandbox's sidecars: tagged with the sandbox VM's name, or, where making one was
+   * cut short before its tags, named after it and with no tag at all. */
+  const companions = async (vm: string) => {
+    const named = sidecarOf(vm)
+    return (await vms()).filter((v) => v.vm_name !== vm && (v.tags?.includes(vm) || (!v.tags?.length && named.test(v.vm_name))))
+  }
   const removeCompanions = async (vm: string) => {
     for (const companion of await companions(vm)) {
       await remove(companion.vm_name)
@@ -360,22 +436,35 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
       byDomain.set(rule.domain.toLowerCase(), [...(byDomain.get(rule.domain.toLowerCase()) ?? []), ...headers])
     }
     const routes: Record<string, string> = {}
+    const names = new Set<string>()
     let attached = false
     for (const [domain, headers] of byDomain) {
       const name = `${prefix}-e-${sha(JSON.stringify([domain, headers]), 12)}`
+      names.add(name)
       const found = existing.find((i) => i.name === name)
-      if (!found) {
-        // In the request's body: these header values are the secrets.
-        await transport.lobbyPrivately(
+      // In the request's body: these header values are the secrets.
+      const add = () =>
+        transport.lobbyPrivately(
           `integrations add http-proxy --name=${q(name)} --target=https://${q(domain)}/ ${headers.map(([k, v]) => `--header=${sq(`${k}:${v}`)}`).join(" ")} --attach=vm:${q(vm)} --comment=${q(`sbxctl: headers for ${domain}`)}`,
           "integrations add",
         )
+      const attach = () => lobby(`integrations attach ${q(name)} vm:${q(vm)}`)
+      // The list was read a moment ago, and other sandboxes use the same rule: another sbx may
+      // have made the integration since, or removed it with the last sandbox that used it.
+      if (!found) {
+        await add().catch((cause) => (taken(cause) ? attach() : Promise.reject(cause)))
         attached = true
       } else if (!found.attachments?.includes(`vm:${vm}`)) {
-        await lobby(`integrations attach ${q(name)} vm:${q(vm)}`)
+        await attach().catch((cause) => (notFound(cause) ? add() : Promise.reject(cause)))
         attached = true
       }
       routes[domain] = `${name}.int.exe.xyz`
+    }
+    // Rules this VM had on an earlier wake and has no more: a secret that changed, a rule taken out.
+    for (const old of existing) {
+      if (!old.name.startsWith(`${prefix}-e-`) || names.has(old.name) || !old.attachments?.includes(`vm:${vm}`)) continue
+      await quietly(lobby(`integrations detach ${q(old.name)} vm:${q(vm)}`))
+      if (old.attachments.length === 1) await removeIntegration(old.name)
     }
     return { routes, attached }
   }
@@ -383,16 +472,25 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
   /** The identity integration of a profile's sidecar named `sidecar`: made on first use. */
   const identityIntegration = async (sidecar: string) => {
     const name = `${prefix}-${sidecar}-id`
-    const found = (await integration(name)) ?? (await json<IntegrationInfo>(`integrations add wif --name=${q(name)} --audience=sts.amazonaws.com --comment=${q(`sbxctl: identity of the ${sidecar} sidecars`)}`))
-    if (!found.issuer || !found.subject) throw new Error(`the identity integration ${name} has no issuer and subject`)
+    const found =
+      (await integration(name)) ??
+      (await json<IntegrationInfo>(`integrations add wif --name=${q(name)} --audience=sts.amazonaws.com --comment=${q(`sbxctl: identity of the ${sidecar} sidecars`)}`).catch((cause) => {
+        // Another sbx made it at the same moment.
+        if (!taken(cause)) throw cause
+        return integration(name)
+      }))
+    if (!found?.issuer || !found.subject) throw new Error(`the identity integration ${name} has no issuer and subject`)
     return { name, issuer: found.issuer, subject: found.subject }
   }
 
-  /** A sidecar: a VM of its own next to the sandbox's, for this wake. */
-  const startSidecar = async (vm: string, side: SidecarSpec, announce: (message: string) => void) => {
+  /** What a sidecar must say for it to be a VM of its own here. */
+  const checkSidecar = (side: SidecarSpec) => {
     if (!/^[a-z0-9][a-z0-9-]{0,11}$/.test(side.name)) throw new SbxError({ message: `exe.dev: a sidecar's name is lowercase letters, digits and dashes (max 12), not ${JSON.stringify(side.name)}` })
     if (!side.ports?.length) throw new SbxError({ message: `exe.dev: the ${side.name} sidecar names no ports; a sidecar here is a VM of its own, and the provider carries the sandbox's connections to the ports it names` })
-    const source = await template(side.image, announce)
+  }
+
+  /** A sidecar: a VM of its own next to the sandbox's, for this wake, copied from its image's VM. */
+  const startSidecar = async (vm: string, side: SidecarSpec, source: string) => {
     const name = `${vm}-${side.name}-${rand(2)}`
     const gigabytes = Math.max(2, Math.ceil(side.memoryMiB / 1024))
     await lobby(`cp ${q(source)} ${q(name)} --copy-tags=false --cpu=1 --memory=${gigabytes}GB ${helperPlacement.join(" ")} --json`)
@@ -401,7 +499,7 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
     for (const secret of side.secrets ?? []) Object.assign(env, await secretValues(secret))
     const starts = [`(setsid nohup python3 /opt/sbx-exe/guest.py relay ${D}/relay.json >>/var/log/sbx-exe-relay.log 2>&1 &)`]
     const work: Array<Promise<unknown>> = [
-      tag(name, `${prefix}-sidecar`, vm),
+      tag(name, `${prefix}-sidecar`, vm).then(() => lobby(`comment ${q(name)} ${q(`sbx ${side.name} sidecar of ${vm}`)}`)),
       lobby(`integrations add http-proxy --name=${q(name)} --target=https://${q(name)}.exe.xyz:${RELAY_PORT}/ --peer --attach=vm:${q(vm)} --comment=${q(`sbxctl: ${vm} to its ${side.name} sidecar`)}`),
     ]
     if (side.identityToken) {
@@ -460,7 +558,9 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
     try {
       const out = await transport.vm(
         vm,
-        `if [ "$(cat ${D}/instance 2>/dev/null)" != ${sq(boot)} ]; then echo replaced; elif kill -0 "$(cat ${D}/main.pid 2>/dev/null)" 2>/dev/null; then echo alive; else echo over; fi`,
+        // A pid on the disk says nothing once the VM was booted again (by exe.dev, say): the
+        // launcher wrote which boot of the VM it runs in.
+        `kernel=$(cut -d" " -f2 ${D}/launcher 2>/dev/null); if [ "$(cat ${D}/instance 2>/dev/null)" != ${sq(boot)} ]; then echo replaced; elif { [ -z "$kernel" ] || [ "$kernel" = "$(cat /proc/sys/kernel/random/boot_id)" ]; } && kill -0 "$(cat ${D}/main.pid 2>/dev/null)" 2>/dev/null; then echo alive; else echo over; fi`,
         { timeoutSeconds: 30 },
       )
       const state = out.stdout.trim()
@@ -529,45 +629,132 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
       }),
   })
 
+  /**
+   * What a look inside a sandbox's VM says: seconds since the VM booted, whether an instance has
+   * ever run in it (the launcher's mark, or what an instance leaves), and whether one runs now.
+   */
+  const PROBE = [
+    "up=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)",
+    `ran=0; if [ -e ${D}/launched ] || [ -e ${D}/instance ] || [ -d /var/lib/sbx ]; then ran=1; fi`,
+    `now=0; if [ -r ${D}/launcher ]; then read -r pid kernel < ${D}/launcher; [ "$kernel" = "$(cat /proc/sys/kernel/random/boot_id)" ] && kill -0 "$pid" 2>/dev/null && now=1; elif kill -0 "$(cat ${D}/main.pid 2>/dev/null)" 2>/dev/null; then now=1; fi`,
+    'echo "sbx-probe $up $ran $now"',
+  ].join("; ")
+
+  /**
+   * Take away what an sbx that was stopped midway left at exe.dev. A VM there runs, and is paid
+   * for, until something pauses it: one that a stopped `sbx up` had just made or woken would stay
+   * up for good, with nothing recorded anywhere that says so. So every creation looks, and:
+   *
+   * - a sandbox VM of this profile that has been up for a while with no instance running in it is
+   *   paused if one ever ran there (it is a sandbox, asleep from now), and removed if none did (a
+   *   creation that never finished);
+   * - a sidecar's VM with no sandbox awake next to it is removed;
+   * - integrations of sbx's that are attached to nothing, and pause keys of VMs that are gone, go.
+   *
+   * It never touches `current`, a VM that is asleep, or anything made in the last few minutes.
+   */
+  const tidy = async (current: string) => {
+    // Keys before VMs: a key seen here belongs to a VM that was made before the VMs are listed.
+    const keys = await json<{ ssh_keys?: Array<{ name?: string; api_key_source?: string; added_at?: string }> }>("ssh-key list").catch(() => ({ ssh_keys: [] }))
+    const [all, attached] = await Promise.all([vms(), integrations()])
+    const old = (v: VmInfo) => (age(v) ?? 0) > ABANDONED_AFTER_SECONDS * 1000
+    const awake = all.filter((v) => v.status === "running").map((v) => v.vm_name)
+    const images = new Set(all.filter((v) => v.tags?.includes(templateTag)).map((v) => v.comment ?? ""))
+    /** A copy of one of this profile's images that never got its tags: `cp` copies the comment. */
+    const untagged = (v: VmInfo) => !v.tags?.length && !!v.comment?.includes(" ready ") && images.has(v.comment)
+    const work: Array<Promise<unknown>> = []
+    for (const v of all) {
+      if (v.vm_name === current || sidecarOf(current).test(v.vm_name)) continue
+      if (v.tags?.includes(`${prefix}-sidecar`) || (untagged(v) && SIDECAR_VM_RE.test(v.vm_name))) {
+        const next = v.tags?.length ? v.tags.some((t) => awake.includes(t)) : awake.some((sandbox) => sidecarOf(sandbox).test(v.vm_name))
+        if (!next && old(v)) {
+          work.push(
+            remove(v.vm_name)
+              .then(() => removeIntegration(v.vm_name))
+              .then(() => say(`removed ${v.vm_name} at exe.dev: a sidecar's VM with no sandbox awake next to it`)),
+          )
+        }
+        continue
+      }
+      if (v.status !== "running" || !(v.tags?.includes(prefix) || (untagged(v) && SANDBOX_VM_RE.test(v.vm_name) && old(v)))) continue
+      work.push(
+        (async () => {
+          const [, up, ran, now] = /sbx-probe (\d+) ([01]) ([01])/.exec((await transport.vm(v.vm_name, PROBE, { timeoutSeconds: 20 })).stdout) ?? []
+          if (up === undefined || now === "1" || Number(up) < ABANDONED_AFTER_SECONDS) return
+          if (ran === "1") {
+            await pause(v.vm_name)
+            await removeCompanions(v.vm_name)
+            say(`paused ${v.vm_name} at exe.dev: it was up with no sandbox running in it (an sbx that woke it was stopped midway)`)
+          } else {
+            await removeAll(v.vm_name)
+            say(`removed ${v.vm_name} at exe.dev: a VM for a sandbox that was never finished (the sbx making it was stopped midway)`)
+          }
+        })(),
+      )
+    }
+    for (const found of attached) {
+      if (found.type === "http-proxy" && found.comment?.startsWith("sbxctl:") && !found.attachments?.length) work.push(removeIntegration(found.name))
+    }
+    const names = new Set(all.map((v) => v.vm_name))
+    for (const key of keys.ssh_keys ?? []) {
+      const owner = /^(sbx-[a-z0-9-]+-[0-9a-f]{6})-pause$/.exec(key.name ?? "")?.[1]
+      const settled = key.added_at ? Date.now() - Date.parse(key.added_at) > ABANDONED_AFTER_SECONDS * 1000 : false
+      if (owner && key.api_key_source && settled && !names.has(owner)) work.push(quietly(lobby(`ssh-key remove ${q(key.name!)}`)))
+    }
+    await Promise.allSettled(work)
+  }
+
   const create = async (request: CreateRequest, announce: (message: string) => void): Promise<ProviderInstance> => {
     const { spec } = request
     if (request.region) throw new SbxError({ message: "exe.dev places a VM in the region of its account or pool: take `region` out of the profile's sandbox settings (ssh exe.dev set-region changes the account's)" })
     if (spec.ports?.length || spec.inboundCidrs?.length) throw new SbxError({ message: "the exe.dev provider has no public tunnels" })
+    for (const side of spec.sidecars) checkSidecar(side)
     const cpu = Math.max(1, Math.ceil(request.cpu))
     const gigabytes = Math.max(2, Math.ceil(request.memoryMiB / 1024))
     const boot = rand(4)
+    const label = `sbx sandbox ${request.name.replace(/^sbx-/, "")}`
     let vm: string
     let fresh = false
+    let labelled = false
+    /** The image VM of each sidecar. */
+    let sides: string[]
     if ("snapshot" in request.image) {
       const parsed = parseId(request.image.snapshot)
       if (!parsed) throw new SbxError({ message: `${request.image.snapshot} is not an exe.dev VM: this sandbox was made with another provider, and wakes with that one` })
       vm = parsed.vm
-      const found = await vmInfo(vm)
+      const [found, ...images] = await Promise.all([vmInfo(vm), ...spec.sidecars.map((side) => template(side.image, announce))])
       if (!found) throw new SbxError({ message: `the sandbox's VM ${vm} is gone at exe.dev` })
+      sides = images
+      labelled = found.comment === label
       if (found.allocated_cpus !== cpu || found.memory_capacity_bytes !== gigabytes * 1024 ** 3) await lobby(`resize ${q(vm)} --cpu=${cpu} --memory=${gigabytes}GB`)
       // A cold boot, as every wake is: nothing of the last one keeps running, and the clock is right.
       await removeCompanions(vm)
       await lobby(`restart ${q(vm)}`)
-      await waitUp(vm)
     } else {
-      const source = await template(request.image.spec, announce)
+      // The images first, and at once: nothing is made for the sandbox until they are all there.
+      const [source, ...images] = await Promise.all([template(request.image.spec, announce), ...spec.sidecars.map((side) => template(side.image, announce))])
+      sides = images
       vm = `${request.name}-${rand(3)}`
-      fresh = true
-      await lobby(`cp ${q(source)} ${q(vm)} --copy-tags=false --cpu=${cpu} --memory=${gigabytes}GB ${options.disk ? `--disk=${q(options.disk)}` : ""} ${sandboxPlacement.join(" ")} --json`).catch((cause) => {
+      await lobby(`cp ${q(source!)} ${q(vm)} --copy-tags=false --cpu=${cpu} --memory=${gigabytes}GB ${options.disk ? `--disk=${q(options.disk)}` : ""} ${sandboxPlacement.join(" ")} --json`).catch((cause) => {
         if (/standalone/i.test(message(cause))) throw new SbxError({ message: `exe.dev would not make a standalone VM (${message(cause)}): allow them for the team (ssh exe.dev team settings standalone all-users), or run sandboxes in a pool (placement = "pool")` })
         throw cause
       })
-      await waitUp(vm)
+      fresh = true
     }
+    // Next to the rest, and never in its way: what a stopped sbx left behind (see `tidy`).
+    const tidying = tidy(vm).catch(() => undefined)
     try {
-      if (fresh) await tag(vm, prefix, vm)
+      // Its tags at once: a VM that says whose it is can be found again, whatever becomes of this sbx.
+      await Promise.all([fresh ? tag(vm, prefix, vm) : undefined, waitUp(vm)])
       const existing = await integrations()
       const attachedAt = Date.now()
       const [pauseUrl, routed, sidecars] = await Promise.all([
         pauseIntegration(vm),
         egress(vm, spec.egress, existing),
-        Promise.all(spec.sidecars.map((side) => startSidecar(vm, side, announce))),
+        Promise.all(spec.sidecars.map((side, i) => startSidecar(vm, side, sides[i]!))),
         llm(vm, existing),
+        // What `ssh exe.dev ls` says it is; a copy starts with its image's note.
+        labelled ? undefined : lobby(`comment ${q(vm)} ${q(label)}`),
       ])
       const tunnels = spec.sidecars.map((side, i) => ({ name: side.name, listen: sidecarIp(i), ports: side.ports!, peer: `${sidecars[i]}.int.exe.xyz` }))
       const agent = Object.keys(routed.routes).length > 0 || tunnels.length > 0
@@ -618,6 +805,7 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
         { timeoutSeconds: 60 },
       )
       if (started.code !== 0) throw new Error(`the main process did not start in ${vm}: ${started.stdout.trim().slice(-300)}`)
+      await tidying
       return wrap(vm, boot)
     } catch (cause) {
       // Nothing half-made is left running: a new sandbox's VM goes, a woken one sleeps again.

@@ -10,7 +10,7 @@ import { SandboxProvider, SbxError, type CreateRequest, type SandboxProviderShap
 import launchSh from "../src/providers/exe/guest/launch.sh" with { type: "text" }
 import { buildScript, DEV_LINKS, exe, exeWith, type ExeOptions } from "../src/providers/exe/index.ts"
 import { layered, profileInput } from "../src/core/toml.ts"
-import { fakeExe, words, type FakeExe } from "./fake-exe.ts"
+import { fakeExe, words, type FakeExe, type FakeVm } from "./fake-exe.ts"
 
 const { makeEngine } = await import("../src/core/engine.ts")
 const state = await import("../src/core/state.ts")
@@ -33,6 +33,11 @@ const provider = async (options: ExeOptions = {}, fake: FakeExe = fakeExe()) => 
   const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(definition.layer)))
   return { fake, definition, service }
 }
+/** The same, with what the provider does while it waits: a test's way to let time pass at exe.dev. */
+const providerWaiting = async (fake: FakeExe, whileWaiting: () => void) => {
+  const definition = exeWith({ sshKey: "/dev/null" }, fake.transport, async () => whileWaiting())
+  return Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(definition.layer)))
+}
 const run = <A>(effect: Effect.Effect<A, unknown>) => Effect.runPromise(effect as Effect.Effect<A, never>)
 const refused = async (effect: Effect.Effect<unknown, unknown>): Promise<string> => {
   const exit = await Effect.runPromiseExit(effect as Effect.Effect<unknown, SbxError>)
@@ -47,6 +52,19 @@ const request = (over: Partial<CreateRequest> = {}): CreateRequest => ({
 })
 const create = (service: SandboxProviderShape, over: Partial<CreateRequest> = {}) => run(service.create(request(over), { announceBuild: (m) => void said.push(m) }))
 const vmOf = (id: string) => id.split(":")[1]!
+const images = (fake: FakeExe) => [...fake.vms.values()].filter((v) => v.tags.has("sbx-image"))
+/** The note on the VM of IMAGE while it is built: what another sbx building it would have written. */
+const imageBeingBuilt = async () => {
+  const { fake, service } = await provider()
+  await create(service)
+  return images(fake)[0]!.comment.replace(/ ready .*/, " building")
+}
+const LONG_AGO = 20 * 60_000
+const aged = (vm: FakeVm) => {
+  vm.createdAt -= LONG_AGO
+  vm.bootedAt -= LONG_AGO
+  return vm
+}
 const upload = (fake: FakeExe, vm: string) => fake.vm(vm).files
 
 // ---------------------------------------------------------------- images
@@ -96,6 +114,82 @@ describe("an image", () => {
     // A different image is another template.
     await create(again.service, { name: "sbx-other", image: { spec: { ...IMAGE, steps: [{ id: "base", order: 10, commands: ["RUN true"] }] } } })
     expect(templates()).toHaveLength(2)
+  })
+
+  test("one that another sbx is building is waited for, not built twice", async () => {
+    const fake = fakeExe()
+    const theirs = fake.make("sbx-img-0000aaaa", { tags: ["sbx-image"], comment: await imageBeingBuilt() })
+    theirs.building = true
+    said = []
+    let waits = 0
+    const service = await providerWaiting(fake, () => {
+      // The other sbx finishes while this one waits.
+      if (++waits !== 2) return
+      theirs.building = false
+      theirs.status = "paused"
+      theirs.comment = theirs.comment.replace(" building", ` ready ${new Date().toISOString()}`)
+    })
+    const instance = await create(service)
+    expect(images(fake).map((v) => v.name)).toEqual(["sbx-img-0000aaaa"])
+    expect(fake.vm(vmOf(instance.id)).from).toBe("sbx-img-0000aaaa")
+    expect(said).toContain("waiting for the image: another sbx is building it at exe.dev")
+    expect(said).not.toContain("building the image in a VM at exe.dev (a few minutes, once per image)")
+  })
+
+  test("a build whose sbx was stopped is removed, and the image is built", async () => {
+    const { fake, service } = await provider()
+    // Not young, and its build's process is gone.
+    aged(fake.make("sbx-img-0000dead", { tags: ["sbx-image"], comment: await imageBeingBuilt() }))
+    await create(service)
+    expect(fake.names()).not.toContain("sbx-img-0000dead")
+    expect(images(fake).map((v) => v.comment)).toEqual([expect.stringMatching(/ ready 20/)])
+  })
+
+  test("a build that can't be asked once is not taken for stopped", async () => {
+    const fake = fakeExe()
+    const theirs = aged(fake.make("sbx-img-0000bbbb", { tags: ["sbx-image"], comment: await imageBeingBuilt() }))
+    theirs.building = true
+    fake.unreachable.add(theirs.name)
+    let waits = 0
+    const service = await providerWaiting(fake, () => {
+      if (++waits === 1) fake.unreachable.delete(theirs.name)
+      if (waits !== 3) return
+      theirs.status = "paused"
+      theirs.comment = theirs.comment.replace(" building", ` ready ${new Date().toISOString()}`)
+    })
+    await create(service)
+    expect(images(fake).map((v) => v.name)).toEqual(["sbx-img-0000bbbb"])
+  })
+
+  test("two that begin at the same moment: one builds, and the other waits for it", async () => {
+    const fake = fakeExe()
+    const note = await imageBeingBuilt()
+    let rival: FakeVm | undefined
+    // Another sbx makes its VM for the same image just as this one does.
+    fake.before = (command) => {
+      if (rival || !command.startsWith("new ") || !command.includes("-img-")) return
+      rival = fake.make("sbx-img-00000000", { tags: ["sbx-image"], comment: note })
+      rival.building = true
+    }
+    const service = await providerWaiting(fake, () => {
+      if (!rival || rival.status === "paused") return
+      rival.building = false
+      rival.status = "paused"
+      rival.comment = rival.comment.replace(" building", ` ready ${new Date().toISOString()}`)
+    })
+    const instance = await create(service)
+    expect(images(fake).map((v) => v.name)).toEqual(["sbx-img-00000000"])
+    expect(fake.vm(vmOf(instance.id)).from).toBe("sbx-img-00000000")
+  })
+
+  test("a sandbox's image and its sidecars' are built at the same time, before anything is made for the sandbox", async () => {
+    const fake = fakeExe()
+    fake.vault.secrets.set("sbx-edge-ca", { SBX_CA_KEY: "key", SBX_CA_CERT: "cert" })
+    const { service } = await provider({}, fake)
+    const side: SidecarSpec = { name: "edge", image: { base: "python:3.12-slim-bookworm", steps: [{ id: "edge", order: 1, commands: ["RUN pip install aiohttp"] }] }, command: ["python3", "/opt/sbx/edge.py"], env: {}, memoryMiB: 512, ports: [443] }
+    await create(service, { spec: { ...SPEC, sidecars: [side] } })
+    const made = fake.lobbyCalls.filter((c) => c.startsWith("new ") || c.startsWith("cp "))
+    expect(made.map((c) => c.split(" ")[0])).toEqual(["new", "new", "cp", "cp"])
   })
 
   test("a build that fails leaves no VM, and says what the step printed", async () => {
@@ -160,7 +254,7 @@ describe("a sandbox's VM", () => {
   test("can have itself paused, and nothing else: the key is kept by exe.dev, not in the VM", async () => {
     const { fake, service } = await provider()
     const vm = vmOf((await create(service)).id)
-    expect(fake.keys.get(`${vm}-pause`)).toEqual({ tag: vm, cmds: "pause" })
+    expect(fake.keys.get(`${vm}-pause`)).toMatchObject({ tag: vm, cmds: "pause" })
     const pause = fake.integrations.get(`${vm}-pause`)!
     expect({ target: pause.target, bearer: pause.bearer, attachments: [...pause.attachments] }).toEqual({ target: "https://exe.dev/", bearer: `exe1.KEY-OF-${vm}-pause`, attachments: [`vm:${vm}`] })
     // The key went to exe.dev on stdin: it is in no command line, and in nothing sent to the VM.
@@ -227,6 +321,128 @@ describe("a sandbox's VM", () => {
     expect(await refused(service.create(request({ spec: { ...SPEC, egress: [rule] } }), { announceBuild: () => {} }))).toContain("has no secret named missing")
     expect(fake.names().filter((n) => n.startsWith("sbx-api"))).toEqual([])
     expect([...fake.integrations.keys()]).toEqual([])
+  })
+})
+
+describe("what an sbx that was stopped midway left at exe.dev", () => {
+  /** As an sbx does up to where it was stopped: a copy of the image, with or without its tags, pause integration and key. */
+  const halfMade = async (fake: FakeExe, name: string, far: "copied" | "tagged" | "integrated") => {
+    await fake.transport.lobby(`cp ${images(fake)[0]!.name} ${name} --copy-tags=false --standalone`)
+    if (far !== "copied") for (const tag of ["sbx", name]) await fake.transport.lobby(`tag ${name} ${tag}`)
+    if (far === "integrated") {
+      await fake.transport.lobby(`ssh-key generate-api-key --label=${name}-pause --tag=${name} --cmds=pause`)
+      await fake.transport.lobby(`integrations add http-proxy --name=${name}-pause --target=https://exe.dev/ --bearer=- --attach=vm:${name} '--comment=sbxctl: lets this sandbox pause itself'`, { input: "key" })
+    }
+    return fake.vm(name)
+  }
+
+  test("a VM whose creation never finished is removed by the next creation, with what was made for it", async () => {
+    const { fake, service } = await provider()
+    const awake = fake.vm(vmOf((await create(service)).id))
+    aged(awake)
+    aged(await halfMade(fake, "sbx-web-0a0a0a", "integrated"))
+    fake.keys.get("sbx-web-0a0a0a-pause")!.addedAt -= LONG_AGO
+    said = []
+    await create(service, { name: "sbx-other" })
+    expect(fake.names()).not.toContain("sbx-web-0a0a0a")
+    expect(fake.integrations.has("sbx-web-0a0a0a-pause")).toBe(false)
+    expect(fake.keys.has("sbx-web-0a0a0a-pause")).toBe(false)
+    expect(said).toEqual(["removed sbx-web-0a0a0a at exe.dev: a VM for a sandbox that was never finished (the sbx making it was stopped midway)"])
+    // The sandbox that is in use, as old as it is, is as it was.
+    expect(awake.status).toBe("running")
+    expect(fake.integrations.has(`${awake.name}-pause`)).toBe(true)
+  })
+
+  test("one that was stopped before the VM had its tags is found by its name and its image's note", async () => {
+    const { fake, service } = await provider()
+    await create(service)
+    aged(await halfMade(fake, "sbx-web-0b0b0b", "copied"))
+    // A person's own VMs, also old and also without tags: one made by hand, one copied from the image.
+    aged(fake.make("my-own-vm"))
+    await fake.transport.lobby(`cp ${images(fake)[0]!.name} scratch --copy-tags=false`)
+    aged(fake.vm("scratch"))
+    await create(service, { name: "sbx-other" })
+    expect(fake.names()).not.toContain("sbx-web-0b0b0b")
+    expect(fake.names()).toEqual(expect.arrayContaining(["my-own-vm", "scratch"]))
+  })
+
+  test("a sandbox that was woken and left running is paused, and kept", async () => {
+    const { fake, service } = await provider()
+    const instance = await create(service)
+    const vm = fake.vm(vmOf(instance.id))
+    await run(instance.terminate)
+    // An sbx woke it and was stopped before it started anything in it.
+    await fake.transport.lobby(`restart ${vm.name}`)
+    aged(vm)
+    said = []
+    await create(service, { name: "sbx-other" })
+    expect(vm.status).toBe("paused")
+    expect(fake.integrations.has(`${vm.name}-pause`)).toBe(true)
+    expect(said).toEqual([`paused ${vm.name} at exe.dev: it was up with no sandbox running in it (an sbx that woke it was stopped midway)`])
+  })
+
+  test("what is young, asleep or of another profile is left alone", async () => {
+    const { fake, service } = await provider()
+    const asleep = await create(service)
+    await run(asleep.terminate)
+    aged(fake.vm(vmOf(asleep.id)))
+    // Being made right now by another sbx.
+    await halfMade(fake, "sbx-web-0c0c0c", "integrated")
+    // Another profile's, in the same account: its tag is its own.
+    const other = aged(await halfMade(fake, "sbx-web-0d0d0d", "copied"))
+    other.tags.add("sbx-elsewhere")
+    await create(service, { name: "sbx-other" })
+    expect(fake.names()).toEqual(expect.arrayContaining([vmOf(asleep.id), "sbx-web-0c0c0c", "sbx-web-0d0d0d"]))
+    expect(fake.vm(vmOf(asleep.id)).status).toBe("paused")
+    expect(fake.keys.has("sbx-web-0c0c0c-pause")).toBe(true)
+  })
+
+  test("a sidecar's VM with no sandbox awake next to it is removed, tagged or not", async () => {
+    const fake = fakeExe()
+    fake.vault.secrets.set("sbx-edge-ca", { SBX_CA_KEY: "key", SBX_CA_CERT: "cert" })
+    const { service } = await provider({}, fake)
+    const side: SidecarSpec = { name: "edge", image: IMAGE, command: ["python3", "/opt/sbx/edge.py"], env: {}, memoryMiB: 512, ports: [443] }
+    const made = await create(service, { spec: { ...SPEC, sidecars: [side] } })
+    const vm = vmOf(made.id)
+    const sidecar = fake.names().find((n) => n.startsWith(`${vm}-edge-`))!
+    // The sandbox put itself to sleep, and its sidecar's VM with it; nothing has looked since.
+    fake.exit(vm)
+    aged(fake.vm(sidecar))
+    // And one of a sandbox that is gone, whose making was stopped before its tags.
+    await fake.transport.lobby(`cp ${images(fake)[0]!.name} sbx-gone-0e0e0e-edge-1f1f --copy-tags=false`)
+    aged(fake.vm("sbx-gone-0e0e0e-edge-1f1f"))
+    await create(service, { name: "sbx-other", spec: { ...SPEC, sidecars: [side] } })
+    expect(fake.names()).not.toContain(sidecar)
+    expect(fake.names()).not.toContain("sbx-gone-0e0e0e-edge-1f1f")
+    expect(fake.integrations.has(sidecar)).toBe(false)
+    expect(fake.vm(vm).status).toBe("paused")
+    // The sidecar of the sandbox just made stays, as it is that sandbox's.
+    expect(fake.names().some((n) => /^sbx-other-[0-9a-f]{6}-edge-/.test(n))).toBe(true)
+  })
+
+  test("sbx's integrations that are attached to nothing go, and pause keys of VMs that are gone; nothing else", async () => {
+    const { fake, service } = await provider()
+    const put = (name: string, type: string, comment: string) => fake.integrations.set(name, { name, type, target: "https://example.com/", attachments: new Set(), headers: [], bearer: null, peer: false, comment })
+    put("sbx-e-0123456789ab", "http-proxy", "sbxctl: headers for example.com")
+    put("sbx-edge-id", "wif", "sbxctl: identity of the edge sidecars")
+    put("a-persons-own", "http-proxy", "mine")
+    fake.keys.set("sbx-gone-0f0f0f-pause", { tag: "sbx-gone-0f0f0f", cmds: "pause", addedAt: Date.now() - LONG_AGO })
+    fake.keys.set("sbx-new-0f0f0f-pause", { tag: "sbx-new-0f0f0f", cmds: "pause", addedAt: Date.now() })
+    await create(service)
+    expect([...fake.integrations.keys()].filter((n) => !n.endsWith("-pause")).sort()).toEqual(["a-persons-own", "sbx-edge-id"])
+    expect([...fake.keys.keys()].filter((n) => /-(gone|new)-/.test(n))).toEqual(["sbx-new-0f0f0f-pause"])
+  })
+
+  test("a new VM that never answers is removed, with what was made for it", async () => {
+    const { fake, service } = await provider()
+    await create(service)
+    fake.before = (command) => {
+      const made = /^tag (sbx-web-[0-9a-f]{6}) /.exec(command)?.[1]
+      if (made) fake.unreachable.add(made)
+    }
+    expect(await refused(service.create(request({ name: "sbx-web" }), { announceBuild: () => {} }))).toContain("Operation timed out")
+    expect(fake.names().filter((n) => n.startsWith("sbx-web-"))).toEqual([])
+    expect([...fake.integrations.keys()].filter((n) => n.startsWith("sbx-web-"))).toEqual([])
   })
 })
 
@@ -328,6 +544,44 @@ describe("egress header rules", () => {
     expect(egress()).toHaveLength(0)
   })
 
+  test("an integration another sbx made a moment ago is used, and one removed a moment ago is made again", async () => {
+    const fake = withSecret()
+    const { service } = await provider({}, fake)
+    // Another sbx, for another sandbox with the same rules, gets there first.
+    fake.before = (command) => {
+      const name = /^integrations add http-proxy --name=(sbx-e-[0-9a-f]+) /.exec(command)?.[1]
+      if (name && !fake.integrations.has(name)) fake.integrations.set(name, { name, type: "http-proxy", target: "theirs", attachments: new Set(["vm:theirs"]), headers: [], bearer: null, peer: false, comment: "" })
+    }
+    const first = vmOf((await create(service, { spec: { ...SPEC, egress: rules } })).id)
+    const made = () => [...fake.integrations.values()].filter((i) => i.name.startsWith("sbx-e-"))
+    expect(made().map((i) => [i.target, [...i.attachments]])).toEqual([["theirs", ["vm:theirs", `vm:${first}`]], ["theirs", ["vm:theirs", `vm:${first}`]]])
+
+    // And the other way: the last sandbox that used a rule is removed just as this one attaches to it.
+    fake.before = (command) => {
+      const name = /^integrations attach (sbx-e-[0-9a-f]+) /.exec(command)?.[1]
+      if (name && fake.integrations.get(name)?.target === "theirs") fake.integrations.delete(name)
+    }
+    const second = vmOf((await create(service, { name: "sbx-web", spec: { ...SPEC, egress: rules } })).id)
+    expect(made().map((i) => [i.target, [...i.attachments]]).sort()).toEqual([["https://api.github.com/", [`vm:${second}`]], ["https://github.com/", [`vm:${second}`]]])
+  })
+
+  test("a rule the sandbox had and has no more is taken off it on its next wake: a secret that changed", async () => {
+    const fake = withSecret()
+    const { service } = await provider({}, fake)
+    const instance = await create(service, { spec: { ...SPEC, egress: rules } })
+    const vm = vmOf(instance.id)
+    const before = [...fake.integrations.keys()].filter((n) => n.startsWith("sbx-e-")).sort()
+    await run(instance.terminate)
+    fake.vault.secrets.set("sbx-github", { GITHUB_TOKEN: "ghp_ROTATED", GITHUB_BASIC: "cm90YXRlZA==" })
+    await create(service, { image: { snapshot: `exe:${vm}` }, spec: { ...SPEC, egress: rules } })
+    const after = [...fake.integrations.values()].filter((i) => i.name.startsWith("sbx-e-"))
+    expect(after.map((i) => i.name).some((n) => before.includes(n))).toBe(false)
+    expect(after.map((i) => [i.headers.join(), [...i.attachments]]).sort()).toEqual([
+      ["Authorization:Basic cm90YXRlZA==", [`vm:${vm}`]],
+      ["Authorization:Bearer ghp_ROTATED,X-Extra:plain value", [`vm:${vm}`]],
+    ])
+  })
+
   test("a rule that names a key its secret doesn't have is refused", async () => {
     const fake = withSecret()
     const { service } = await provider({}, fake)
@@ -407,7 +661,23 @@ describe("a sidecar", () => {
   test("must name its ports, since the provider carries the connections", async () => {
     const { service } = await provider({}, withCa())
     const { ports: _ports, ...unnamed } = edge
-    expect(await refused(service.create(request({ spec: { ...SPEC, sidecars: [unnamed] } }), { announceBuild: () => {} }))).toContain("the edge sidecar names no ports")
+    const { fake, service: again } = await provider({}, withCa())
+    expect(await refused(again.create(request({ spec: { ...SPEC, sidecars: [unnamed] } }), { announceBuild: () => {} }))).toContain("the edge sidecar names no ports")
+    // Said before anything is made: no image is built for a sandbox that can't be.
+    expect(fake.names()).toEqual([])
+  })
+
+  test("the identity integration is made once, also when two sbx make it at the same moment", async () => {
+    const fake = withCa()
+    const { service } = await provider({}, fake)
+    fake.before = (command) => {
+      if (command.startsWith("integrations add wif") && !fake.integrations.has("sbx-edge-id")) {
+        fake.integrations.set("sbx-edge-id", { name: "sbx-edge-id", type: "wif", target: "", attachments: new Set(), headers: [], bearer: null, peer: false, comment: "", issuer: "https://exe.dev/issuer/test-issuer", subject: "sub-theirs" })
+      }
+    }
+    const vm = vmOf((await create(service, { spec: { ...SPEC, sidecars: [edge] } })).id)
+    const sidecar = fake.names().find((n) => n.startsWith(`${vm}-edge-`))!
+    expect([...fake.integrations.get("sbx-edge-id")!.attachments]).toEqual([`vm:${sidecar}`])
   })
 
   test("its identity, for a role's trust policy: the integration's issuer and subject", async () => {
@@ -471,7 +741,7 @@ describe("connect tokens", () => {
 })
 
 describe("the account's model gateway", () => {
-  const gateway = (fake: FakeExe) => fake.integrations.set("llm", { name: "llm", type: "llm", target: "", attachments: new Set(["auto:all"]), headers: [], bearer: null, peer: false })
+  const gateway = (fake: FakeExe) => fake.integrations.set("llm", { name: "llm", type: "llm", target: "", attachments: new Set(["auto:all"]), headers: [], bearer: null, peer: false, comment: "" })
 
   test("is left alone unless the profile says", async () => {
     const fake = fakeExe()
@@ -586,6 +856,17 @@ describe("the engine on exe.dev", () => {
     const { engine } = await engineOn(other, [listener])
     await go(engine.up("api"))
     expect(events).toEqual(["created", "ssh:ready"])
+  })
+
+  test("a boot that fails says that nothing will end the instance by itself here", async () => {
+    const fake = fakeExe()
+    fake.script = (_vm, command) => (command.includes("cat /run/sbx/state") ? { stdout: "S:failed: repos\n" } : undefined)
+    const { engine } = await engineOn(fake)
+    const exit = await Effect.runPromiseExit(engine.up("api") as Effect.Effect<unknown, SbxError>)
+    expect(Exit.isFailure(exit)).toBe(true)
+    const vm = fake.sandboxVm("api")!
+    expect(said.find((m) => m.startsWith("boot failed"))).toMatch(new RegExp(`^boot failed; instance exe:${vm.name}:[0-9a-f]+ left running for inspection \\(\`sbx logs api\`, \`sbx rm api\`\\); on exe it stays up, and is paid for, until \`sbx sleep api\` or \`sbx rm api\`$`))
+    expect(vm.status).toBe("running")
   })
 
   test("removing a sandbox that never slept removes its VM, which no snapshot id names yet", async () => {

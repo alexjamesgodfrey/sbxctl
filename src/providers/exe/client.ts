@@ -117,7 +117,7 @@ export const makeTransport = (credentials: ExeCredentials): ExeTransport => {
     }
     return [
       "-F", "/dev/null", "-i", await key(), "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes",
-      "-o", `UserKnownHostsFile=${known}`, "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=20",
+      "-o", `UserKnownHostsFile=${known}`, "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=20", "-o", "ConnectionAttempts=2",
       "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "LogLevel=ERROR",
     ]
   }
