@@ -4,7 +4,7 @@
  * or configuration parsers so `ssh-proxy` and `ssh-forward` start in ~50 ms.
  */
 import { spawn } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { sleep, STATE_DIR } from "../../core/host.ts"
 
@@ -19,6 +19,28 @@ export const logPath = (sandbox: string) => join(sshDir(), "forward", `${sandbox
 export const lendPidPath = (sandbox: string) => join(sshDir(), "lend", `${sandbox}.pid`)
 export const lendLogPath = (sandbox: string) => join(sshDir(), "lend", `${sandbox}.log`)
 export const hostAlias = (sandbox: string) => `sbx-${sandbox}`
+
+/**
+ * An app that keeps a connection to a sandbox tries again by itself, every few seconds, for as
+ * long as the sandbox sleeps (its connections are the ones that never wake it). Finding out that
+ * a sandbox is asleep means asking its provider, so the answer is remembered here for a few
+ * minutes: until then such a connection is told "asleep" at once. Waking the sandbox from this
+ * machine forgets it; one woken elsewhere is found awake when the few minutes are over.
+ */
+const ASLEEP_FOR_MS = 5 * 60_000
+const asleepPath = (sandbox: string) => join(sshDir(), "asleep", sandbox)
+export const knownAsleep = (sandbox: string) => {
+  try {
+    return Date.now() - statSync(asleepPath(sandbox)).mtimeMs < ASLEEP_FOR_MS
+  } catch {
+    return false
+  }
+}
+export const noteAsleep = (sandbox: string) => {
+  mkdirSync(join(sshDir(), "asleep"), { recursive: true, mode: 0o700 })
+  writeFileSync(asleepPath(sandbox), "")
+}
+export const noteAwake = (sandbox: string) => rmSync(asleepPath(sandbox), { force: true })
 
 export const readJson = <A>(path: string, fallback: A): A => {
   try {

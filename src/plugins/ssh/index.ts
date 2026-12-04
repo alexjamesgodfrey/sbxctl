@@ -36,7 +36,7 @@ import { selfCommand } from "../../core/self.ts"
 import { account } from "../../core/shared.ts"
 import {
   carry, configPath, forwarderPid, hostAlias, hostsPath, keyPath, lendLogPath, lendPidPath, lenderPid, logPath, pidPath, portsPath,
-  cachedToken, readJson, secondsLeft, sshDir, tokenPath, tryCachedProxy, writeJson, type CachedToken,
+  cachedToken, noteAsleep, noteAwake, readJson, secondsLeft, sshDir, tokenPath, tryCachedProxy, writeJson, type CachedToken,
 } from "./fast.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
@@ -145,12 +145,13 @@ const carriedEnv = () => {
  * while the sbxctl it fetched may move), else as this process was started. */
 const sbxCommand = () => (process.env.SBXCTL_LAUNCHER ? [process.env.SBXCTL_LAUNCHER] : selfCommand())
 
-const proxyCommand = (profile: string, sandbox: string, wake: boolean) =>
+/** `remember`: for a host that an app keeps trying by itself (see fast.ts on what is remembered). */
+const proxyCommand = (profile: string, sandbox: string, wake: boolean, remember = false) =>
   [
     "env",
     ...Object.entries(carriedEnv()).map(([k, v]) => sq(`${k}=${v}`)),
     ...sbxCommand().map(sq),
-    "-p", sq(profile), "ssh-proxy", sq(sandbox), ...(wake ? [] : ["--no-wake"]),
+    "-p", sq(profile), "ssh-proxy", sq(sandbox), ...(wake ? [] : ["--no-wake"]), ...(remember ? ["--remember-asleep"] : []),
   ].join(" ")
 
 interface HostEntry {
@@ -294,7 +295,8 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
   const earlyForward = new Map<string, Promise<void>>()
   const startedEarly = new Set<string>()
 
-  const hostEntry = (profile: string, name: string) => (wake: boolean): HostEntry => ({ user, proxy: proxyCommand(profile, name, wake) })
+  // The no-wake name is for apps, which try again by themselves.
+  const hostEntry = (profile: string, name: string) => (wake: boolean): HostEntry => ({ user, proxy: proxyCommand(profile, name, wake, !wake) })
 
   const prepareHost = (ctx: SandboxContext, name: string) => {
     ensureKey()
@@ -314,6 +316,8 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       await pendingEarly
     }
     const key = ensureKey()
+    // It is awake, whatever a connection that doesn't wake it found a moment ago.
+    noteAwake(name)
     if (!bootedUsers.delete(name)) {
       const made = await instance.exec(`/run/sbx/ssh/person.sh ${sq(user)}`, { stdin: `${key}\n${gitGlobal("name")}\n${gitGlobal("email")}\n`, timeoutSeconds: 120 })
       if (made.code !== 0) throw new Error(`could not set up your account (${user}) in ${name}: ${(made.stderr || made.stdout).trim().slice(-300)}`)
@@ -365,7 +369,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       name: "ssh-proxy",
       summary: "carry one ssh connection to a sandbox (ssh's ProxyCommand)",
       internal: true,
-      options: { "no-wake": { type: "boolean" } },
+      options: { "no-wake": { type: "boolean" }, "remember-asleep": { type: "boolean" } },
       run: async (ctx: CommandContext, { values, positionals }) => {
         const name = positionals[0]
         if (!name) throw new Error("usage: sbx ssh-proxy NAME [--no-wake]")
@@ -373,9 +377,11 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         if (cached && secondsLeft(cached.token) > 300 && (await carry(cached.url, cached.token, cached.header)) === "done") return 0
         const opened = await ctx.open(name, { wake: values["no-wake"] !== true })
         if (!opened) {
+          if (values["remember-asleep"] === true) noteAsleep(name)
           process.stderr.write(`sbx: ${name} is asleep\n`)
           return 255
         }
+        noteAwake(name)
         const made = await opened.instance.connectToken(relayPort, JSON.stringify({ user, from: hostname() }))
         writeJson(tokenPath(name), cachedToken(opened.instance.id, made))
         // A new instance can take a moment before its proxy route answers.
@@ -684,6 +690,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       rmSync(lendPidPath(name), { force: true })
       rmSync(lendLogPath(name), { force: true })
       setHost(name, null)
+      noteAwake(name)
       rmSync(tokenPath(name), { force: true })
       const all = readJson<Record<string, Allocation>>(portsPath(), {})
       delete all[name]

@@ -3,7 +3,7 @@
  * instance is a stand-in that records what it is asked, and the forwarder is never started.
  */
 import { beforeEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -11,6 +11,7 @@ import { lendSocket, type GuestContribution, type Instance, type Lend, type Netw
 import { account } from "../src/core/shared.ts"
 import { github, personSecret } from "../src/plugins/github/index.ts"
 import { rex } from "../src/plugins/rex/index.ts"
+import { knownAsleep, noteAsleep, noteAwake } from "../src/plugins/ssh/fast.ts"
 import { hostAlias, lendWait, paths, ssh, sshDir } from "../src/plugins/ssh/index.ts"
 
 const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
@@ -236,7 +237,7 @@ describe("the ssh plugin", () => {
     // The same user, key and options: only the name differs, and that its proxy never wakes.
     expect(usual).toMatch(/ProxyCommand env .* -p 'team' ssh-proxy 'api'\n/)
     expect(block("sbx-api.nowake")).toEqual([
-      usual!.replace("Host sbx-api\n", "Host sbx-api.nowake\n").replace("HostName sbx-api\n", "HostName sbx-api.nowake\n").replace("ssh-proxy 'api'\n", "ssh-proxy 'api' --no-wake\n"),
+      usual!.replace("Host sbx-api\n", "Host sbx-api.nowake\n").replace("HostName sbx-api\n", "HostName sbx-api.nowake\n").replace("ssh-proxy 'api'\n", "ssh-proxy 'api' --no-wake --remember-asleep\n"),
     ])
     // Asked again: the same one.
     expect(noWakeHost!("api")).toBe("sbx-api.nowake")
@@ -249,7 +250,7 @@ describe("the ssh plugin", () => {
     writeFileSync(paths.hostsPath(), JSON.stringify(hosts))
     await plugin.ready!(ctx, instance(), { pair: false, open: true })
     expect(block("sbx-api")).toEqual([usual!])
-    expect(block("sbx-api.nowake")[0]).toMatch(/User .*\n[^]*ssh-proxy 'api' --no-wake\n/)
+    expect(block("sbx-api.nowake")[0]).toMatch(/User .*\n[^]*ssh-proxy 'api' --no-wake --remember-asleep\n/)
     expect(block("sbx-api.nowake")[0]).not.toContain("someone-else")
 
     // Another sandbox's stays as it is, and goes only with that sandbox.
@@ -261,6 +262,28 @@ describe("the ssh plugin", () => {
     expect(block("sbx-web.nowake")).toHaveLength(1)
     // All of it under this test's home: the Include is in its ~/.ssh/config, once.
     expect(readFileSync(join(HOME, ".ssh", "config"), "utf8").match(/Include /g)).toHaveLength(1)
+  })
+
+  test("a sandbox found asleep is remembered for an app's next tries, until it is woken from here or a few minutes pass", async () => {
+    expect(knownAsleep("api")).toBe(false)
+    noteAsleep("api")
+    expect(knownAsleep("api")).toBe(true)
+    expect(knownAsleep("other")).toBe(false)
+    // A few minutes later it is asked about again: someone else may have woken it.
+    const marker = join(sshDir(), "asleep", "api")
+    utimesSync(marker, new Date(Date.now() - 6 * 60_000), new Date(Date.now() - 6 * 60_000))
+    expect(knownAsleep("api")).toBe(false)
+    // Connecting from this machine (`sbx up`) forgets it at once, and so does removing the sandbox.
+    noteAsleep("api")
+    const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+    const ctx = context()
+    plugin.register!(ctx)
+    await plugin.ready!(ctx, instance(), { pair: false, open: false })
+    expect(knownAsleep("api")).toBe(false)
+    noteAsleep("api")
+    await plugin.removed!(ctx)
+    expect(knownAsleep("api")).toBe(false)
+    noteAwake("never-seen")
   })
 
   test("its commands: ssh for people, the proxy and the forwarder for sbx itself", () => {

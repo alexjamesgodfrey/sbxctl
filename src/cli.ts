@@ -9,7 +9,7 @@
 import { homedir } from "node:os"
 import { basename } from "node:path"
 import { runPinned } from "./core/pin.ts"
-import { tryCachedProxy, tryFastForward } from "./plugins/ssh/fast.ts"
+import { knownAsleep, tryCachedProxy, tryFastForward } from "./plugins/ssh/fast.ts"
 
 // The name it was run as: shells leave the invoked path in `_`; a compiled binary is its own name.
 const PROG = [process.env.SBXCTL_PROG, basename(process.env._ ?? ""), basename(process.argv[1] ?? ""), basename(process.execPath)].find((n) => n === "sbx" || n === "sbxctl") ?? "sbxctl"
@@ -89,6 +89,12 @@ const main = async (argv: string[]): Promise<number> => {
   }
   if (command === "ssh-proxy") {
     const target = rest.find((a) => !a.startsWith("-"))
+    // An app's connection, which tries again every few seconds: a sandbox just seen asleep is
+    // not asked about again (see fast.ts).
+    if (target && rest.includes("--remember-asleep") && knownAsleep(target)) {
+      process.stderr.write(`sbx: ${target} is asleep\n`)
+      return 255
+    }
     if (target && (await tryCachedProxy(target))) return 0
   }
   if (command === "ssh-forward") {

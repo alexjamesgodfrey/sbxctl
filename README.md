@@ -907,8 +907,15 @@ The app connects to the hosts it knows again by itself, when it starts and whene
 By the sandbox's usual name, `sbx-<name>`, that would wake every sandbox it knows, and none would stay
 asleep. So the app gets a second name, `sbx-<name>.nowake`, which sbx adds to its ssh config for such a
 sandbox: the same host, but a connection to it never wakes the sandbox. A sandbox that sleeps drops out
-of the app, and `sbx up NAME` brings it back. What Codex does for the app counts as use
-(`codex` in `sbx activity`), so a sandbox stays awake while it works there.
+of the app, and `sbx up NAME` brings it back. While it sleeps the app tries again every twenty seconds;
+sbx remembers for a few minutes that it found the sandbox asleep, so those tries ask nobody and cost
+nothing (one woken by a teammate is therefore back in your app within five minutes, or at once with
+`sbx up NAME`). What Codex does for the app counts as use (`codex` in `sbx activity`), so a sandbox stays
+awake while it works there.
+
+Codex runs in the sandbox as it does for T3: through your model proxy (`[models]`) or with an API key
+added at the egress (`[codex] auth = "api-key"`). In a profile with neither, the app connects and then
+asks you to sign in to OpenAI for that sandbox.
 
 The app has no way to forget a connection for you. `sbx rm` takes the sandbox out of the file and says
 so: remove it in the app's Settings → Connections. Turning the setting off leaves the file and the app
