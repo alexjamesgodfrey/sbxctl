@@ -24,7 +24,7 @@ export const claude = (options: ClaudeOptions = {}): SandboxPlugin => {
     id: "claude",
     kind: "harness",
     register: (ctx) => {
-      ctx.registry.agents.push({ id: "claude", name: "Claude", command: `claude --model ${model}`, t3Provider: "claudeAgent", model })
+      ctx.registry.agents.push({ id: "claude", name: "Claude", command: `claude --model ${model}`, model })
     },
     image: () => [{ id: "claude", order: 44, commands: ["RUN npm i -g @anthropic-ai/claude-code"] }],
     sandbox: (ctx) => {

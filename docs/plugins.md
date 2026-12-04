@@ -459,8 +459,10 @@ export const myagent = (): SandboxPlugin => ({
 ```
 
 `id` is also the label of its Rex pane. `command` starts it interactively; the first-boot layout appends
-the welcome prompt as one quoted argument. With a `t3Provider` (and optionally a `model`) T3 enables that
-provider and starts a first-boot thread with it.
+the welcome prompt as one quoted argument. An agent names no client. T3 knows which of its providers runs
+`claude` and `codex` by those ids, enables it and starts a first-boot thread with the agent's `model`; for
+an agent of your own that one of T3's providers can run, say which: `t3({ providers: { myagent: "opencode" } })`.
+An agent T3 has no provider for is still an agent everywhere else (its Rex pane, `SBX_AGENTS`).
 
 ### MCP servers
 

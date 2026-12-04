@@ -139,14 +139,14 @@ export interface GuestContribution {
 
 // ---------------------------------------------------------------- what plugins offer each other
 
-/** A coding agent, as clients (T3, Rex) need to know it. */
+/** A coding agent, as clients (T3, Rex) need to know it. It names no client: what a client calls
+ * the agent on its own side (T3's provider, say) is that client's to know, by the agent's `id`. */
 export interface AgentInfo {
   /** Also the label of its Rex pane. */
   readonly id: string
   readonly name: string
   /** Shell command that starts it interactively; the welcome prompt is appended. */
   readonly command: string
-  readonly t3Provider?: string
   readonly model?: string
 }
 

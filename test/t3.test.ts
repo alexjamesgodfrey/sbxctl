@@ -73,6 +73,44 @@ describe.skipIf(!hasJq)("the activity probe", () => {
   })
 })
 
+describe("the agents T3 runs", () => {
+  const agents = [
+    { id: "codex", name: "Codex", command: "codex -m gpt-x", model: "gpt-x" },
+    { id: "claude", name: "Claude", command: "claude" },
+    // One T3 has no provider for, and one named like something every object has.
+    { id: "aider", name: "Aider", command: "aider" },
+    { id: "toString", name: "Odd", command: "odd" },
+  ]
+  const made = (plugin: SandboxPlugin, list: unknown[]) =>
+    plugin.guest!({ registry: { agents: list, mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as never) as GuestContribution
+  const listed = (contribution: GuestContribution) => JSON.parse(contribution.files!.find((f) => f.path === "/run/sbx/t3/agents.json")!.content)
+
+  test("T3 knows its own provider for each agent by the agent's id; an agent says nothing about T3", () => {
+    const contribution = made(t3(), agents)
+    expect(contribution.env!.SBX_T3_PROVIDERS).toBe("codex claudeAgent")
+    expect(listed(contribution)).toEqual([
+      { name: "Codex", provider: "codex", model: "gpt-x" },
+      { name: "Claude", provider: "claudeAgent" },
+    ])
+  })
+
+  test("an agent T3 has no provider for gets none, and no first-boot thread", () => {
+    const contribution = made(t3(), [agents[2]])
+    expect(contribution.env!.SBX_T3_PROVIDERS).toBe("")
+    expect(listed(contribution)).toEqual([])
+    // The first-boot step reads T3's own list, not the registry's.
+    const welcome = contribution.steps!.find((s) => s.name === "t3-welcome")!.script
+    expect(welcome).toContain("/run/sbx/t3/agents.json")
+    expect(welcome).not.toContain("t3Provider")
+  })
+
+  test("a profile can say which of T3's providers runs an agent of its own", () => {
+    const contribution = made(t3({ providers: { aider: "opencode", claude: "opencode" } }), agents)
+    expect(contribution.env!.SBX_T3_PROVIDERS).toBe("codex opencode")
+    expect(listed(contribution).map((a: { name: string; provider: string }) => `${a.name}:${a.provider}`)).toEqual(["Codex:codex", "Claude:opencode", "Aider:opencode"])
+  })
+})
+
 describe("the removal guard", () => {
   const guard = (handle: Instance | null) => Promise.resolve(t3().beforeRemove!(ctx, handle))
 
