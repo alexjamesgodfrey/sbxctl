@@ -84,6 +84,7 @@ The built-in ones:
 | lazyvim | tool | LazyVim: Neovim with your config, and lazygit (`lg`); the editor pane of the first-boot layout | `[editor] lazyvim` (on) | `lazyvim()` | |
 | t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts | `[t3] enabled` (on); `app = false` leaves your T3 Code alone; `[sandbox] t3_version` | `t3({ app })` | |
 | rex | client | the Rex server, the host in Rex.app, the first-boot layout, repo panes | `[rex] enabled` (on) | `rex()` | |
+| codex-app | client | each sandbox as a remote connection in [the Codex desktop app](#the-codex-app) on your machine, its repos as project folders; nothing of it is in the sandbox | `[codex_app] enabled = true` | `codexApp()` | the ssh network, and the codex plugin |
 | sleep | core | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | |
 
 A plugin that needs something the profile's provider can't do is refused by name as soon as the profile
@@ -318,6 +319,7 @@ everyone's, and whoever wakes one makes it from their configuration. Those setti
 | `models.anthropic_base_url`, `openai_base_url`, `key_secret` | your model proxy |
 | `rex.app` (`false`: leave Rex.app alone; sandboxes still run their Rex server), `rex.cli`, `rex.icon`, `rex.app_relaunch` | Rex.app here |
 | `t3.app` (`false`: leave T3 Code alone, no pairing; sandboxes still run their T3 server), `t3.auto_pair`, `t3.auto_confirm` | T3 Code here |
+| `codex_app.enabled` (`true`: sandboxes are added to [the Codex app](#the-codex-app)) | the Codex app here |
 | `git.name`, `git.email` | your commit author |
 
 Anything else of yours for a shared profile is ignored, and `sbx doctor` and `sbx profile show` say
@@ -878,6 +880,40 @@ background; terminals keep running in Rex's servers. `sbx rm` removes the record
 relaunch however many sandboxes it removes.
 `[rex] app_relaunch = false` writes the list without relaunching. This relies on Rex.app's private
 preferences, which a Rex update could change.
+
+## The Codex app
+
+`[codex_app] enabled = true` adds each sandbox to the Codex desktop app on your machine as a remote
+connection, with its repos as project folders. The app runs Codex inside the sandbox over ssh, in your
+own account there, so the profile needs the [ssh network](#networks-tailscale-or-ssh) and Codex
+(`[codex]`). Nothing of it is in the sandbox: it is yours to turn on, for your machine, also in a shared
+profile (`sbx profile set app codex_app.enabled true`).
+
+`sbx up NAME` writes the sandbox into the app's setup file, `~/.codex/codex-app/config.json`
+(under `$CODEX_HOME` when that is set):
+
+```json
+{ "version": 1,
+  "remoteConnections": [{ "sshAlias": "sbx-api.nowake", "projects": [{ "remotePath": "/work/app", "label": "app (api)" }] }] }
+```
+
+The file may be your own. sbx changes only the connections it put there, which it keeps a record of in
+its state directory, keeps everything else in it, and leaves a file it doesn't understand untouched,
+saying why. An app that is running is then told to read the file again, in the background, and connects;
+it asks once before it uses a new project folder. An app that isn't running is not started: it reads the
+file when it next starts. `--no-open` leaves both alone.
+
+The app connects to the hosts it knows again by itself, when it starts and whenever a connection drops.
+By the sandbox's usual name, `sbx-<name>`, that would wake every sandbox it knows, and none would stay
+asleep. So the app gets a second name, `sbx-<name>.nowake`, which sbx adds to its ssh config for such a
+sandbox: the same host, but a connection to it never wakes the sandbox. A sandbox that sleeps drops out
+of the app, and `sbx up NAME` brings it back. What Codex does for the app counts as use
+(`codex` in `sbx activity`), so a sandbox stays awake while it works there.
+
+The app has no way to forget a connection for you. `sbx rm` takes the sandbox out of the file and says
+so: remove it in the app's Settings → Connections. Turning the setting off leaves the file and the app
+as they are; what belonged to a sandbox removed meanwhile is taken out of the file the next time it is on.
+This relies on what version 26.1123 of the app reads, which an update could change.
 
 ## How credentials stay out
 

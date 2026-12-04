@@ -11,7 +11,7 @@
  */
 import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
-import { aws, browse, claude, codex, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { aws, browse, claude, codex, codexApp, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
@@ -107,6 +107,10 @@ export const DEFAULTS: Record<string, Section> = {
     // false: leave Rex.app on this machine alone; sandboxes still run their Rex server.
     app: true,
   },
+  // The Codex desktop app on your machine gets each sandbox as a remote connection, its repos as
+  // project folders; needs [ssh] and [codex]. Yours to choose, per machine: nothing of it is in a
+  // sandbox.
+  codex_app: { enabled: false },
   egress: { header: [] },
   // MCP servers for the agents, [mcp.servers.NAME]: command (with args, env) for one the agent
   // starts, or url for an HTTP one, whose headers are written as they are, or, with secret (a
@@ -187,6 +191,7 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
   "models.anthropic_base_url", "models.openai_base_url", "models.key_secret",
   "rex.app", "rex.cli", "rex.icon", "rex.app_relaunch",
   "t3.app", "t3.auto_pair", "t3.auto_confirm",
+  "codex_app.enabled",
   "browse.lend", "browse.context",
   "git.name", "git.email",
 ]
@@ -370,6 +375,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       c.t3!.enabled !== false &&
         t3({ version: sandbox.t3_version, autoPair: c.t3!.auto_pair, autoConfirm: c.t3!.auto_confirm, welcomeThreads: c.welcome!.threads, app: c.t3!.app !== false }),
       (tailnet || sshOn) && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch, app: c.rex!.app !== false }),
+      c.codex_app!.enabled === true && codexApp(),
       rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, checkSeconds: rest.check_seconds })),
     ],
     cpu: sandbox.cpu,

@@ -741,6 +741,26 @@ describe("turning T3 off", () => {
   })
 })
 
+describe("the Codex app", () => {
+  const ssh = '[profiles.solo.modal]\nprofile = "m"\n[profiles.solo.ssh]\nenabled = true\n'
+
+  test("[codex_app] enabled = true: off unless turned on, and nothing of it in the sandbox", async () => {
+    expect(DEFAULTS.codex_app).toEqual({ enabled: false })
+    expect(ids(root(ssh).profile("solo"))).not.toContain("codex-app")
+    const on = root(ssh + "[profiles.solo.codex_app]\nenabled = true\n").profile("solo")
+    expect(on.plugins.find((p) => p.id === "codex-app")).toMatchObject({ kind: "client", needs: ["ssh"] })
+    // Introduced after T3 and Rex, on a network that has ssh names for sandboxes.
+    expect(ids(on).filter((id) => ["t3", "rex", "codex-app"].includes(id))).toEqual(["t3", "rex", "codex-app"])
+    const plan = async (profile: ProfileConfig) => Effect.runPromise((await engineWith(profile, ["ssh", "codex", "codex-app"])).plan("x"))
+    expect(await plan(on)).toEqual(await plan(root(ssh).profile("solo")))
+  })
+
+  test("whether your Codex app hears of sandboxes is your own setting, also in a shared profile", async () => {
+    const { MACHINE_ONLY } = await import("../src/core/toml.ts")
+    expect(MACHINE_ONLY).toContain("codex_app.enabled")
+  })
+})
+
 describe("MCP servers and browse", () => {
   const ssh = '[profiles.solo.modal]\nprofile = "m"\n[profiles.solo.ssh]\nenabled = true\n'
 

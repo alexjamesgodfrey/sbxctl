@@ -11,6 +11,9 @@
  *   - a key (<state dir>/ssh/id_ed25519) and a `Host sbx-<sandbox>` entry, included from
  *     ~/.ssh/config, whose ProxyCommand is `sbx ssh-proxy`: it mints the token, wakes the
  *     sandbox when it is asleep, and carries the connection. Rex, editors and `ssh` use it as is.
+ *   - for a sandbox that a plugin asked it for (the network's `noWakeHost`), a second entry,
+ *     `Host sbx-<sandbox>.nowake`, the same but for a connection that never wakes the sandbox:
+ *     for an app that connects again by itself, which would otherwise keep it awake.
  *   - while the sandbox is awake, a forwarder in the background (`sbx ssh-forward`) that brings
  *     its T3 server and its published ports to this machine's loopback, each on a port of its
  *     own that stays the same, so T3 Code and a browser always find it at one address. A
@@ -188,10 +191,28 @@ const writeConfig = (hosts: Record<string, HostEntry>) => {
   }
 }
 
-const setHost = (sandbox: string, entry: HostEntry | null) => {
+/**
+ * A second name for a sandbox, whose connection never wakes it (the network's `noWakeHost`). A
+ * dot can't be in a sandbox's name, so it is never another sandbox's.
+ */
+export const noWakeAlias = (sandbox: string) => `${hostAlias(sandbox)}.nowake`
+
+/**
+ * A sandbox's host in this machine's ssh config, as `entry(wake)` makes it. Its name wakes it. Its
+ * no-wake name is written once something asks for one (`noWake`), and from then on whenever the
+ * name is. null: the sandbox is gone, and so are both.
+ */
+const setHost = (sandbox: string, entry: ((wake: boolean) => HostEntry) | null, noWake = false) => {
   const hosts = readJson<Record<string, HostEntry>>(hostsPath(), {})
-  if (entry) hosts[hostAlias(sandbox)] = entry
-  else delete hosts[hostAlias(sandbox)]
+  const [name, quiet] = [hostAlias(sandbox), noWakeAlias(sandbox)]
+  if (!entry) {
+    delete hosts[name]
+    delete hosts[quiet]
+  } else if (noWake) hosts[quiet] = entry(false)
+  else {
+    hosts[name] = entry(true)
+    if (hosts[quiet]) hosts[quiet] = entry(false)
+  }
   writeJson(hostsPath(), hosts)
   writeConfig(hosts)
 }
@@ -273,9 +294,11 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
   const earlyForward = new Map<string, Promise<void>>()
   const startedEarly = new Set<string>()
 
+  const hostEntry = (profile: string, name: string) => (wake: boolean): HostEntry => ({ user, proxy: proxyCommand(profile, name, wake) })
+
   const prepareHost = (ctx: SandboxContext, name: string) => {
     ensureKey()
-    setHost(name, { user, proxy: proxyCommand(ctx.profile.name, name, true) })
+    setHost(name, hostEntry(ctx.profile.name, name))
     return allocate(name, ctx.registry.clientPorts, publishedPorts(ctx.settings, ctx.sandbox.kind), forwarderPid(name) > 0)
   }
 
@@ -534,7 +557,16 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
           const local = allocated(sandbox)?.ports[port.name]
           return local ? `http://localhost:${local}` : `(not forwarded here yet: sbx up ${sandbox})`
         },
-        ssh: { host: hostAlias, user },
+        ssh: {
+          host: hostAlias,
+          user,
+          // Made when asked for, so that nobody gets a second host per sandbox they didn't want.
+          noWakeHost: (sandbox) => {
+            ensureKey()
+            setHost(sandbox, hostEntry(ctx.profile.name, sandbox), true)
+            return noWakeAlias(sandbox)
+          },
+        },
         clientUrl,
         relend: (sandbox) => {
           end(lenderPid(sandbox))

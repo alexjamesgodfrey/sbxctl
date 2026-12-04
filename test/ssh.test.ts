@@ -220,6 +220,49 @@ describe("the ssh plugin", () => {
     expect(existsSync(paths.tokenPath("api"))).toBe(false)
   })
 
+  test("a name that never wakes the sandbox: made when asked for, kept up to date, removed with it", async () => {
+    const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+    const ctx = context()
+    plugin.register!(ctx)
+    await plugin.ready!(ctx, instance(), { pair: false, open: true })
+    const block = (alias: string) => readFileSync(paths.configPath(), "utf8").split(/^(?=Host )/m).filter((b) => b.startsWith(`Host ${alias}\n`)).map((b) => `${b.trimEnd()}\n`)
+    // Nobody asked for one: a sandbox is one host in your ssh config.
+    expect(readFileSync(paths.configPath(), "utf8")).not.toContain("nowake")
+    expect(readFileSync(paths.hostsPath(), "utf8")).not.toContain("nowake")
+
+    const { noWakeHost } = ctx.registry.network!.ssh!
+    expect(noWakeHost!("api")).toBe("sbx-api.nowake")
+    const [usual] = block("sbx-api")
+    // The same user, key and options: only the name differs, and that its proxy never wakes.
+    expect(usual).toMatch(/ProxyCommand env .* -p 'team' ssh-proxy 'api'\n/)
+    expect(block("sbx-api.nowake")).toEqual([
+      usual!.replace("Host sbx-api\n", "Host sbx-api.nowake\n").replace("HostName sbx-api\n", "HostName sbx-api.nowake\n").replace("ssh-proxy 'api'\n", "ssh-proxy 'api' --no-wake\n"),
+    ])
+    // Asked again: the same one.
+    expect(noWakeHost!("api")).toBe("sbx-api.nowake")
+    expect(block("sbx-api.nowake")).toHaveLength(1)
+    expect(block("sbx-api")).toEqual([usual!])
+
+    // `sbx up` writes the sandbox's host anew, and with it the no-wake one that is there.
+    const hosts = JSON.parse(readFileSync(paths.hostsPath(), "utf8"))
+    for (const alias of ["sbx-api", "sbx-api.nowake"]) hosts[alias] = { user: "someone-else", proxy: "old" }
+    writeFileSync(paths.hostsPath(), JSON.stringify(hosts))
+    await plugin.ready!(ctx, instance(), { pair: false, open: true })
+    expect(block("sbx-api")).toEqual([usual!])
+    expect(block("sbx-api.nowake")[0]).toMatch(/User .*\n[^]*ssh-proxy 'api' --no-wake\n/)
+    expect(block("sbx-api.nowake")[0]).not.toContain("someone-else")
+
+    // Another sandbox's stays as it is, and goes only with that sandbox.
+    expect(noWakeHost!("web")).toBe("sbx-web.nowake")
+    await plugin.removed!(ctx)
+    expect(Object.keys(JSON.parse(readFileSync(paths.hostsPath(), "utf8")))).toEqual(["sbx-web.nowake"])
+    expect(block("sbx-api")).toEqual([])
+    expect(block("sbx-api.nowake")).toEqual([])
+    expect(block("sbx-web.nowake")).toHaveLength(1)
+    // All of it under this test's home: the Include is in its ~/.ssh/config, once.
+    expect(readFileSync(join(HOME, ".ssh", "config"), "utf8").match(/Include /g)).toHaveLength(1)
+  })
+
   test("its commands: ssh for people, the proxy and the forwarder for sbx itself", () => {
     const commands = ssh().commands!
     expect(commands.map((c) => [c.name, c.internal === true])).toEqual([["ssh", false], ["ssh-proxy", true], ["ssh-forward", true], ["ssh-lend", true]])

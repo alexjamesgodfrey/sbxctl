@@ -162,7 +162,14 @@ export interface NetworkInfo {
   readonly portUrl?: (sandbox: string, instance: Instance, port: PublishedPort) => Promise<string>
   /** For a network that people reach over SSH: the host name this machine's ssh knows the
    * sandbox by, and the account a person here logs in as. */
-  readonly ssh?: { readonly host: (sandbox: string) => string; readonly user: string }
+  readonly ssh?: {
+    readonly host: (sandbox: string) => string
+    readonly user: string
+    /** A second name for the sandbox, whose connection never wakes it: a sleeping sandbox answers
+     * "asleep" and the connection fails. For apps that reconnect by themselves. This machine's
+     * ssh knows the name from the first time it is asked for. */
+    readonly noWakeHost?: (sandbox: string) => string
+  }
   /** Where this machine reaches one of the registry's `clientPorts`, for a network that brings
    * them here (ssh's forwards). */
   readonly clientUrl?: (sandbox: string, name: string) => Promise<string | undefined>
@@ -428,7 +435,7 @@ export interface PluginCommand {
  * - `network`: how people reach it (ssh, tailscale)
  * - `credential`: what it may use without the secret going inside (models, github, aws)
  * - `harness`: which coding agent runs in it (codex, claude); announced in `registry.agents`
- * - `client`: which app on a person's machine it is added to (t3, rex)
+ * - `client`: which app on a person's machine it is added to (t3, rex, codex-app)
  * - `tool`: what is in it for people or agents to use (lazyvim, docker, browse, mcp)
  * - `core`: sbxctl's own behaviour, written as plugins (base, sleep)
  *
