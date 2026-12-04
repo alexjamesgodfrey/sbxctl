@@ -16,6 +16,12 @@
 set -u
 D=/var/lib/sbx-exe
 exec >>/var/log/sbx-exe.log 2>&1
+# What a container runtime puts in /dev and exe.dev's init doesn't; bash's <(...) needs /dev/fd.
+# The provider makes these when the VM comes up; here again for a VM that booted without it.
+[ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd
+[ -e /dev/stdin ] || ln -s /proc/self/fd/0 /dev/stdin
+[ -e /dev/stdout ] || ln -s /proc/self/fd/1 /dev/stdout
+[ -e /dev/stderr ] || ln -s /proc/self/fd/2 /dev/stderr
 ROLE=sandbox BOOT= VM= PAUSE_URL= COMPANIONS=
 . "$D/boot"
 set -a

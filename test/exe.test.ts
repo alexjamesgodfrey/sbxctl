@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from 
 import { Cause, Clock, Duration, Effect, Exit } from "effect"
 import type { CoreSettings, EgressRule, SandboxPlugin, SandboxSpec, SidecarSpec } from "../src/core/plugin.ts"
 import { SandboxProvider, SbxError, type CreateRequest, type SandboxProviderShape } from "../src/core/provider.ts"
-import { buildScript, exe, exeWith, type ExeOptions } from "../src/providers/exe/index.ts"
+import launchSh from "../src/providers/exe/guest/launch.sh" with { type: "text" }
+import { buildScript, DEV_LINKS, exe, exeWith, type ExeOptions } from "../src/providers/exe/index.ts"
 import { layered, profileInput } from "../src/core/toml.ts"
 import { fakeExe, words, type FakeExe } from "./fake-exe.ts"
 
@@ -137,6 +138,23 @@ describe("a sandbox's VM", () => {
     expect(launch).toContain(`/opt/sbx-exe/launch.sh 'bash' '-c' 'echo it'\\''s the runner'`)
     expect(vm.main).toEqual({ boot: instance.id.split(":")[2]!, alive: true })
     expect(await run(instance.alive)).toBe(true)
+  })
+
+  test("gets the /dev links a container has, before anything else runs in it, at every boot", async () => {
+    const { fake, service } = await provider()
+    const instance = await create(service)
+    const vm = vmOf(instance.id)
+    const first = (name: string) => fake.vmCalls.find((call) => call.vm === name)!.command
+    expect(DEV_LINKS).toContain("[ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd")
+    expect(first(vm)).toBe(DEV_LINKS)
+    // The image's VM too: its steps are shell scripts like any other.
+    expect(first(fake.names().find((n) => n.includes("-img-"))!)).toBe(DEV_LINKS)
+
+    await run(instance.terminate)
+    const before = fake.vmCalls.length
+    await create(service, { image: { snapshot: `exe:${vm}` } })
+    expect(fake.vmCalls.slice(before).find((call) => call.vm === vm)!.command).toBe(DEV_LINKS)
+    expect(launchSh).toContain("[ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd")
   })
 
   test("can have itself paused, and nothing else: the key is kept by exe.dev, not in the VM", async () => {

@@ -104,6 +104,16 @@ const parseId = (id: string): { vm: string; boot?: string } | null => {
   return kind === "exe" && vm ? { vm, ...(boot ? { boot } : {}) } : null
 }
 
+/**
+ * What a container runtime puts in /dev and exe.dev's init, booting a container image, doesn't.
+ * Without /dev/fd, bash's `<(...)` reads nothing and only says so on stderr: the sleep watchdog
+ * never hears a verdict, ssh sessions get none of the sandbox's environment, the boot log stays
+ * empty. /dev is made anew at every boot, so this runs whenever a VM comes up.
+ */
+export const DEV_LINKS = [["fd", "/proc/self/fd"], ["stdin", "/proc/self/fd/0"], ["stdout", "/proc/self/fd/1"], ["stderr", "/proc/self/fd/2"]]
+  .map(([name, target]) => `[ -e /dev/${name} ] || ln -s ${target} /dev/${name}`)
+  .join("; ")
+
 /** The image's steps as a script that runs them in a VM made from its base image. */
 export const buildScript = (spec: ImageSpec): string => {
   const lines = [
@@ -459,11 +469,12 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
       return null
     }
   }
-  /** A VM that was just made or restarted takes a moment before it runs commands. */
+  /** A VM that was just made or restarted takes a moment before it runs commands. The first one
+   * it runs gives it the /dev links everything after expects (DEV_LINKS). */
   const waitUp = async (vm: string) => {
     for (let i = 0; ; i++) {
       try {
-        if ((await transport.vm(vm, "true", { timeoutSeconds: 20 })).code === 0) return
+        if ((await transport.vm(vm, DEV_LINKS, { timeoutSeconds: 20 })).code === 0) return
       } catch (cause) {
         if (i >= 30) throw cause
       }
