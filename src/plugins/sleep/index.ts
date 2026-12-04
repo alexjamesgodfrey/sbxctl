@@ -70,7 +70,8 @@ export const sleep = (options: SleepOptions = {}): SandboxPlugin => {
         env: {
           SBX_SLEEP_IDLE_SECONDS: String(idle),
           SBX_SLEEP_IGNORE: ignore.join(" "),
-          SBX_SLEEP_LIFETIME_SECONDS: String(lifetimeSeconds(ctx.settings.timeoutHours)),
+          // 0: no limit to sleep ahead of, on a provider that lets an instance run until it is stopped.
+          SBX_SLEEP_LIFETIME_SECONDS: String(ctx.provider.lifetimeLimit === false ? 0 : lifetimeSeconds(ctx.settings.timeoutHours)),
           SBX_SLEEP_CHECK_SECONDS: String(check),
         },
         files: [

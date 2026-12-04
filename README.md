@@ -35,7 +35,7 @@ one, and everything that touches credentials or the network comes from it:
 
 | Per profile | Where it lives |
 | --- | --- |
-| Sandbox provider: a Modal workspace + environment | `[profiles.P.modal] profile/environment` (a `~/.modal.toml` profile), or `aws_secret` (a token kept in AWS Secrets Manager) |
+| Sandbox provider: a Modal workspace + environment, or an exe.dev account | `[profiles.P.modal] profile/environment` (a `~/.modal.toml` profile), or `aws_secret` (a token kept in AWS Secrets Manager). Or `[profiles.P.exe] ssh_key` (see [Providers](#providers)) |
 | Plugins | the profile's sections in `config.toml`, or its `plugins` list in `sbxctl.config.ts` |
 | AWS role | `sbx aws-setup -p P --aws-profile X`: Modal OIDC provider + role `sbx-P` in that account |
 | GitHub token, OpenAI key, edge CA key | Modal Secrets in that profile's Modal environment (`sbx secret github -p P`, `sbx init -p P`) |
@@ -85,7 +85,7 @@ Config lives in `~/.config/sbx/`, in one of two forms. If `sbxctl.config.ts` exi
 
 - **`config.toml`**: the built-in plugins, declared as data ([examples/config.toml](examples/config.toml)).
   Every section and its default is in [src/core/toml.ts](src/core/toml.ts). Layering: built-in defaults ←
-  `[defaults.*]` ← `[profiles.P.*]`. The provider is Modal.
+  `[defaults.*]` ← `[profiles.P.*]`. The provider is Modal or exe.dev (see [Providers](#providers)).
 - **`sbxctl.config.ts`**: config as code ([examples/sbxctl.config.ts](examples/sbxctl.config.ts)), which
   you need for plugins of your own or another provider. It needs no `package.json`:
   `import … from "sbxctl"` resolves to the sbxctl that is running. A profile has exactly the plugins you
@@ -187,8 +187,8 @@ Settings that belong to the profile itself rather than to a plugin:
 | --- | --- | --- | --- |
 | CPU, memory | `[sandbox] cpu`, `memory` | `cpu`, `memoryMiB` | 4, 8192 MiB |
 | Minutes without use before a sandbox [sleeps](#sleeping) | `[sleep] idle_minutes` (or `[sandbox] idle_minutes`) | `idleMinutes` | 30 |
-| The provider's lifetime limit: how long a sandbox can stay awake at a stretch | `[sandbox] timeout_hours` | `timeoutHours` | 24 |
-| Snapshots kept per sandbox | `[sandbox] keep_snapshots` | `keepSnapshots` | 2 |
+| The provider's lifetime limit: how long a sandbox can stay awake at a stretch (Modal; exe.dev has none) | `[sandbox] timeout_hours` | `timeoutHours` | 24 |
+| Snapshots kept per sandbox (on exe.dev a sandbox's VM is its one snapshot) | `[sandbox] keep_snapshots` | `keepSnapshots` | 2 |
 | Region | `[sandbox] region` | `region` | the provider's choice |
 | Runtime (`"vm"` for a full virtual machine) | `[sandbox] runtime` | `runtime` | the provider's (gVisor on Modal) |
 | Commit author in sandboxes | `[git] name`, `email` | `git` | the broker host's `git config --global` |
@@ -570,16 +570,18 @@ The rule is the `sleep` plugin's, and so are its settings:
 | `load = 1.5` | `load` | stay awake while the load average is at least this, for builds and jobs nothing else notices. 0 (the default) is off |
 | `keep_awake = [{ name = "training", command = "pgrep -f train.py" }]` | `keepAwake` | conditions of your own: awake while the command exits 0 |
 | `check_seconds = 60` | `checkSeconds` | how often the watchdog checks |
-| `enabled = false` | leave `sleep()` out | no idle sleep at all: only `sbx sleep` and the lifetime limit |
+| `enabled = false` | leave `sleep()` out | no idle sleep at all: only `sbx sleep` and, on Modal, the lifetime limit |
 
 Things to know:
 
 - It needs a provider that snapshots an instance as it exits. Modal and local Docker both do, and a
-  provider has to.
+  provider has to. On exe.dev the VM is paused, which is its snapshot.
 - Nothing outside the sandbox checks on it. If its watchdog stops, the sandbox stays awake, and billed,
-  until the provider's lifetime limit; `sbx activity NAME` and `/var/log/sbx-sleep.log` in it show why.
+  until the provider's lifetime limit (on exe.dev, which has none, until `sbx sleep`);
+  `sbx activity NAME` and `/var/log/sbx-sleep.log` in it show why.
 - The sandbox also puts itself to sleep 40 minutes before the provider's lifetime limit, busy or not. If
-  it is killed at the limit anyway, the snapshot the provider takes then is still picked up.
+  it is killed at the limit anyway, the snapshot the provider takes then is still picked up. A provider
+  without a limit (exe.dev) has no such sleep.
 - The gVisor runtime doesn't record when a terminal is used, so there `pane:` and `tty:` sources only
   show when the terminal was opened. Agents and T3 are seen on both runtimes; on gVisor, typing in a
   terminal alone doesn't keep a sandbox awake.
@@ -916,20 +918,24 @@ by `sbx rm`, by that plugin, so remove it by hand if the plugin is gone from the
 The **provider** owns compute: images, instances, running commands in them, snapshots. A profile has one.
 Each provider declares what it can do, and each plugin declares what it can't work without:
 
-| Capability | What it is | Modal | local Docker | Needed by |
-| --- | --- | --- | --- | --- |
-| `snapshots` | filesystem snapshots | yes | yes | sleep and wake |
-| `egress.headerInjection` | request headers set from a secret, outside the sandbox | yes | no | github, egress headers, codex with an API key |
-| `secrets` | named secrets stored with the provider | yes | no | github, aws, codex with an API key |
-| `sidecars` | containers next to the sandbox, with their own secrets | yes | no | aws |
-| `sidecars.identity` | a sidecar gets an OIDC identity token of its own | yes | no | aws with a role |
-| `runtime.vm` | a full VM with its own kernel | yes | no | docker |
-| `tunnels` | public HTTPS to a port | yes | no | |
-| `connectTokens` | short-lived tokens through the provider's proxy to one port | yes | no | ssh |
+| Capability | What it is | Modal | exe.dev | local Docker | Needed by |
+| --- | --- | --- | --- | --- | --- |
+| `snapshots` | filesystem snapshots | yes | yes | yes | sleep and wake |
+| `egress.headerInjection` | request headers set from a secret, outside the sandbox | yes | yes | no | github, egress headers, codex with an API key |
+| `secrets` | named secrets stored with the provider | yes | yes | no | github, aws, codex with an API key |
+| `sidecars` | containers next to the sandbox, with their own secrets | yes | yes | no | aws |
+| `sidecars.identity` | a sidecar gets an OIDC identity token of its own | yes | yes | no | aws with a role |
+| `runtime.vm` | a full VM with its own kernel | yes | always | no | docker |
+| `registry` | a store everyone using the account sees | yes | yes | yes | shared profiles |
+| `tunnels` | public HTTPS to a port | yes | no | no | |
+| `connectTokens` | short-lived tokens through the provider's proxy to one port | yes | yes | no | ssh |
 
-- **Modal** (`[profiles.P.modal]`, or `modal({ profile, environment, app })`): the one to use. Credentials
+- **Modal** (`[profiles.P.modal]`, or `modal({ profile, environment, app })`). Credentials
   come from a profile in `~/.modal.toml`. Instances are created in the Modal app `sbx` of the environment
   (default `dev`). The AWS role's trust policy names the app, so change it with care.
+- **exe.dev** (`[profiles.P.exe]`, or `exe({ sshKey, app, placement, pool, disk, llm })`): sandboxes are
+  VMs of your [exe.dev](https://exe.dev) account. The same plugins work as on Modal; see
+  [exe.dev](#exedev) below for how, and for changing a profile from one to the other.
 - **Local Docker** (`dockerLocal()`, in `sbxctl.config.ts` only): a sandbox runs as a container named
   `sbx-<name>` on this machine, and a snapshot is a committed image. It costs nothing and needs no account,
   so it is for trying sbxctl out and for testing plugins. What works: the whole lifecycle (create, run,
@@ -947,6 +953,82 @@ Each provider declares what it can do, and each plugin declares what it can't wo
   [TESTING.md](TESTING.md#without-a-cloud-account) walks through it.
 
 Writing another provider: [docs/plugins.md](docs/plugins.md#writing-a-provider).
+
+### exe.dev
+
+```toml
+[profiles.work.exe]
+ssh_key = "~/.ssh/exe_dev_sbx"   # a key of your exe.dev account; or aws_secret = "<a secret holding {"ssh_key"}>"
+# app = "sbx"                    # what this profile's VMs are grouped under (their tag)
+# placement = "standalone"       # a sandbox's VM is billed while it is awake; or "pool"
+# pool = ""                      # the pool for placement "pool" and for sbx's own small VMs
+# disk = "50GB"
+# llm = false                    # see below
+```
+
+The key: `ssh-keygen -t ed25519 -N "" -f ~/.ssh/exe_dev_sbx`, then add `~/.ssh/exe_dev_sbx.pub` to the
+account (exe.dev, Security; or `ssh exe.dev ssh-key add`). It is the profile's whole credential: removing
+it from the account cuts sbx off. For a team, keep the private key in AWS Secrets Manager as
+`{"ssh_key": "..."}` and name it with `aws_secret`, as with Modal's token. A team needs standalone VMs
+allowed (`ssh exe.dev team settings standalone all-users`), or `placement = "pool"`.
+
+An exe.dev VM lasts, with its disk, so a sandbox's VM is its own snapshot. What you see:
+
+| | On exe.dev |
+| --- | --- |
+| `sbx up` of a new sandbox | a copy of the image's VM, in seconds. The image is built once, by running its steps in a VM (about a minute), not by a Docker build: it knows `RUN`, `ENV` and `WORKDIR` |
+| `sbx sleep`, and a sandbox sleeping by itself | the VM is paused: a standalone VM costs nothing for CPU and memory while it is, and its disk stays |
+| `sbx up` of one that sleeps | the same VM restarts: a cold boot, as on Modal, in a few seconds |
+| `sbx rm` | the VM is removed, with what sbx made for it |
+| Lifetime | none: `timeout_hours` limits nothing, and a busy sandbox is never put to sleep for its age |
+| Snapshots | one, the VM itself: `keep_snapshots` has nothing to keep |
+| Region | the account's or the pool's (`ssh exe.dev set-region`); `[sandbox] region` is refused |
+| Runtime | always a VM, so Docker works |
+
+Credentials stay outside the sandbox the same way as on Modal, with exe.dev's own means:
+
+- **Header rules** (GitHub's token, an OpenAI key, `[[egress.header]]`): each becomes an exe.dev
+  integration that adds the header outside the VM. Programs in the sandbox still call the real host
+  name: a forwarder in the sandbox ends TLS with a certificate authority that exists only in that VM,
+  and passes the request to the integration. A rule's domain is reached on port 443 there: a service on
+  another port can't have a header rule on exe.dev.
+- **AWS**: the edge runs in a VM of its own next to the sandbox's, made on each wake and removed on each
+  sleep. Only that VM can get exe.dev's identity token, which is what the role trusts
+  (`sbx aws-setup`, as on Modal). The sandbox reaches the edge through exe.dev's VM-to-VM link, which
+  tells the edge which VM is calling.
+- **Secrets and shared sandboxes**: exe.dev has no store for either, so sbx keeps them on a small VM
+  (`<app>-vault-…`) that no sandbox can reach and that has no way out to the internet. Whoever holds the
+  profile's key can read it, as whoever holds a Modal token can read a Modal Secret.
+- **A sandbox putting itself to sleep** needs exe.dev to pause its VM. It asks through an integration
+  that holds a key for pausing that one VM and nothing else, so there is no key in the sandbox either.
+
+So next to each sandbox's VM, `ssh exe.dev ls` shows a few of sbx's own: one `<app>-img-…` per image
+(paused), `<app>-vault-…`, and a `…-edge-…` per awake sandbox that uses AWS. They are small and go in the
+account's pool. A plan with a limit on VMs counts them: with AWS, an awake sandbox is two.
+
+`llm`: a new exe.dev account has its model gateway (the `llm` integration) attached to every VM, so any
+program in a sandbox can use models at the account's cost. exe.dev can't leave out single VMs, so
+`llm = false` detaches it from all of them, once, and says so; `llm = true` attaches it to each sandbox;
+left out, sbx leaves the account as it is.
+
+**Changing a profile's provider.** Give the profile both sections and say which one runs its sandboxes:
+
+```toml
+[profiles.work]
+provider = "exe"          # or "modal": this line is the change
+
+[profiles.work.modal]
+profile = "acme"
+[profiles.work.exe]
+ssh_key = "~/.ssh/exe_dev_sbx"
+```
+
+What a provider keeps is that provider's, so do once with each what you did with the first:
+`sbx secret github` (and the other `sbx secret …`), `sbx init`, and `sbx aws-setup`, which adds the new
+provider's identity to the role and keeps the other's, so the same `role_arn` works with both.
+`sbx doctor` says what is missing. A sandbox stays with the provider it was made with: after the
+change, its commands are refused with a line that says so, and work again when the profile is changed
+back. Not on exe.dev: public tunnels.
 
 ## Setup
 

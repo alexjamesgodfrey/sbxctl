@@ -230,6 +230,8 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
             secrets: [...new Set([caSecret, ...(roleArn ? [] : [secret]), ...more])],
             identityToken: roleArn !== undefined,
             memoryMiB,
+            // Where the edge listens for the sandbox: TLS, for the intercepted domains.
+            ports: [443],
           },
         ],
       }

@@ -33,7 +33,7 @@ import { selfCommand } from "../../core/self.ts"
 import { account } from "../../core/shared.ts"
 import {
   carry, configPath, forwarderPid, hostAlias, hostsPath, keyPath, lendLogPath, lendPidPath, lenderPid, logPath, pidPath, portsPath,
-  readJson, secondsLeft, sshDir, tokenPath, tryCachedProxy, writeJson, type CachedToken,
+  cachedToken, readJson, secondsLeft, sshDir, tokenPath, tryCachedProxy, writeJson, type CachedToken,
 } from "./fast.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
@@ -303,7 +303,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     preTokens.delete(name)
     if (!alreadyStarted && !forwarderPid(name)) {
       const made = pendingToken ? await pendingToken : await mintToken(instance)
-      if (made) writeJson(tokenPath(name), { instance: instance.id, url: made.url, token: made.token } satisfies CachedToken)
+      if (made) writeJson(tokenPath(name), cachedToken(instance.id, made))
       start(ctx.profile.name, name, args, proxyCommand(ctx.profile.name, name, false))
     }
     // What this machine lends the sandbox, in a background process of its own.
@@ -345,17 +345,17 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         const name = positionals[0]
         if (!name) throw new Error("usage: sbx ssh-proxy NAME [--no-wake]")
         const cached = readJson<CachedToken | null>(tokenPath(name), null)
-        if (cached && secondsLeft(cached.token) > 300 && (await carry(cached.url, cached.token)) === "done") return 0
+        if (cached && secondsLeft(cached.token) > 300 && (await carry(cached.url, cached.token, cached.header)) === "done") return 0
         const opened = await ctx.open(name, { wake: values["no-wake"] !== true })
         if (!opened) {
           process.stderr.write(`sbx: ${name} is asleep\n`)
           return 255
         }
         const made = await opened.instance.connectToken(relayPort, JSON.stringify({ user, from: hostname() }))
-        writeJson(tokenPath(name), { instance: opened.instance.id, url: made.url, token: made.token } satisfies CachedToken)
+        writeJson(tokenPath(name), cachedToken(opened.instance.id, made))
         // A new instance can take a moment before its proxy route answers.
         for (let attempt = 0; attempt < 10; attempt++) {
-          if ((await carry(made.url, made.token)) === "done") return 0
+          if ((await carry(made.url, made.token, made.header)) === "done") return 0
           await sleep(1000)
         }
         process.stderr.write(`sbx: could not reach ${name}'s ssh\n`)
@@ -591,7 +591,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
             pendingToken ? pendingToken : mintToken(instance),
           ])
           createdPrep.delete(name)
-          if (tok) writeJson(tokenPath(name), { instance: instance.id, url: tok.url, token: tok.token } satisfies CachedToken)
+          if (tok) writeJson(tokenPath(name), cachedToken(instance.id, tok))
           if (!startedEarly.has(name) && !forwarderPid(name)) {
             startedEarly.add(name)
             try {

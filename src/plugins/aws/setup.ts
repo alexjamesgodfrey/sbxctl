@@ -7,7 +7,9 @@
  *   2. create or update the role, trusting only the edge sidecars of this profile's sandboxes
  *      (the provider says which identity-token subjects those are);
  *   3. attach the managed policies (default AdministratorAccess).
- * Idempotent: rerunning brings the trust policy and attachments back in line.
+ * Idempotent: rerunning brings the trust policy and attachments back in line. A role keeps what
+ * an earlier run wrote for another provider's issuer, so a profile can change its sandbox provider
+ * and change back: run it once with each.
  *
  * `sbx secret aws` is the fallback: static keys of a local AWS profile, kept as a provider secret.
  */
@@ -56,7 +58,7 @@ export const trustPolicy = (account: string, identity: SidecarIdentity) => {
     Version: "2012-10-17",
     Statement: [
       {
-        Sid: "SbxEdgeSidecarsOnly",
+        Sid: SID,
         Effect: "Allow",
         Principal: { Federated: `arn:aws:iam::${account}:oidc-provider/${issuer}` },
         Action: "sts:AssumeRoleWithWebIdentity",
@@ -67,6 +69,24 @@ export const trustPolicy = (account: string, identity: SidecarIdentity) => {
       },
     ],
   }
+}
+
+const SID = "SbxEdgeSidecarsOnly"
+
+/**
+ * The statements an earlier `sbx aws-setup` wrote into a role's trust policy for other issuers
+ * than `mine` (another sandbox provider the profile has used), renamed so that each has a Sid of
+ * its own next to the new one.
+ */
+export const otherIssuers = (trust: unknown, mine: string): ReadonlyArray<Record<string, unknown>> => {
+  const found = (trust as { Statement?: unknown } | null | undefined)?.Statement
+  const statements = Array.isArray(found) ? found : found && typeof found === "object" ? [found] : []
+  return statements
+    .filter((s): s is Record<string, any> => {
+      const federated = s?.Principal?.Federated
+      return typeof s?.Sid === "string" && s.Sid.startsWith(SID) && typeof federated === "string" && federated !== mine && federated.includes(":oidc-provider/")
+    })
+    .map((s, i) => ({ ...s, Sid: `${SID}${i + 2}` }))
 }
 
 export interface RoleSetup {
@@ -89,11 +109,13 @@ export const setupRole = async (ctx: ProfileContext, options: RoleSetup, exec: E
   const account = String(caller.Account)
   const identity = await ctx.provider.identity("edge")
   const issuer = issuerName(identity.issuer)
-  const policy = JSON.stringify(trustPolicy(account, identity))
+  const mine = trustPolicy(account, identity)
+  const oidcArn = `arn:aws:iam::${account}:oidc-provider/${issuer}`
   ctx.say(`AWS account ${account} as ${caller.Arn}; ${identity.account}`)
 
   const registered = (await aws("iam", "list-open-id-connect-providers")).OpenIDConnectProviderList as ReadonlyArray<{ Arn: string }> | undefined
-  if (registered?.some((p) => p.Arn === `arn:aws:iam::${account}:oidc-provider/${issuer}`)) {
+  const known = registered?.some((p) => p.Arn === oidcArn) ?? false
+  if (known) {
     ctx.say(`OIDC provider ${issuer} already registered`)
   } else {
     await aws("iam", "create-open-id-connect-provider", "--url", `https://${issuer}`, "--client-id-list", identity.audience, "--tags", purpose)
@@ -101,21 +123,26 @@ export const setupRole = async (ctx: ProfileContext, options: RoleSetup, exec: E
   }
 
   const existing = await call("iam", "get-role", "--role-name", roleName)
+  if (existing.code !== 0 && !existing.stderr.includes("NoSuchEntity")) throw failure(["iam", "get-role"], existing)
+  // An issuer that was registered for something else may not take this audience yet. Adding one
+  // it already has changes nothing.
+  if (known) await aws("iam", "add-client-id-to-open-id-connect-provider", "--open-id-connect-provider-arn", oidcArn, "--client-id", identity.audience)
   let roleArn: string
   if (existing.code === 0) {
-    roleArn = String(parse(["iam", "get-role"], existing).Role.Arn)
-    await aws("iam", "update-assume-role-policy", "--role-name", roleName, "--policy-document", policy)
-    ctx.say(`role ${roleName} exists; trust policy brought up to date`)
-  } else if (existing.stderr.includes("NoSuchEntity")) {
+    const role = parse(["iam", "get-role"], existing).Role as { Arn: string; AssumeRolePolicyDocument?: unknown }
+    roleArn = String(role.Arn)
+    // The CLI prints the document decoded; anything else is left out rather than guessed at.
+    const kept = otherIssuers(typeof role.AssumeRolePolicyDocument === "object" ? role.AssumeRolePolicyDocument : null, oidcArn)
+    await aws("iam", "update-assume-role-policy", "--role-name", roleName, "--policy-document", JSON.stringify({ ...mine, Statement: [...mine.Statement, ...kept] }))
+    ctx.say(`role ${roleName} exists; trust policy brought up to date${kept.length ? ` (it still trusts ${kept.map((s) => String((s.Principal as { Federated: string }).Federated).split(":oidc-provider/")[1]).join(", ")} too)` : ""}`)
+  } else {
     const made = await aws(
-      "iam", "create-role", "--role-name", roleName, "--max-session-duration", "3600", "--assume-role-policy-document", policy,
+      "iam", "create-role", "--role-name", roleName, "--max-session-duration", "3600", "--assume-role-policy-document", JSON.stringify(mine),
       "--description", `sbx profile ${ctx.profile.base}: ${ctx.provider.description}, app ${ctx.provider.app}`,
       "--tags", purpose, `Key=sbx-profile,Value=${ctx.profile.base}`,
     )
     roleArn = String(made.Role.Arn)
     ctx.say(`created role ${roleName}`)
-  } else {
-    throw failure(["iam", "get-role"], existing)
   }
 
   for (const arn of policyArns) await aws("iam", "attach-role-policy", "--role-name", roleName, "--policy-arn", arn)

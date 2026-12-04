@@ -70,6 +70,9 @@ export interface SidecarSpec {
   readonly secrets?: ReadonlyArray<string>
   readonly identityToken?: boolean
   readonly memoryMiB: number
+  /** The TCP ports the sandbox reaches it on, by its name. A provider that carries a sidecar's
+   * traffic itself (one whose sidecars are not on the sandbox's own network) needs them named. */
+  readonly ports?: ReadonlyArray<number>
 }
 
 /** What a sandbox's instance is created with, on every wake. Never holds a credential. */
@@ -254,9 +257,11 @@ export interface Instance {
   /** Public URL of a port the provider publishes (capability `tunnels`). */
   readonly tunnelUrl: (port: number) => Promise<string>
   /** A token that lets one client through the provider's proxy to `port` of this instance, and
-   * the URL to use it at (capability `connectTokens`). `metadata` reaches the server inside as
-   * a header the client can't forge. */
-  readonly connectToken: (port: number, metadata: string) => Promise<{ readonly url: string; readonly token: string }>
+   * the URL to use it at (capability `connectTokens`). The client sends it as `Bearer <token>` in
+   * `header` (default `Authorization`). `metadata` reaches the server inside in a header the
+   * client can't forge, which the instance's environment names (SBX_CONNECT_METADATA_HEADER;
+   * `X-Verified-User-Data` when it doesn't). */
+  readonly connectToken: (port: number, metadata: string) => Promise<{ readonly url: string; readonly token: string; readonly header?: string }>
   /** Run a shell command in one of the instance's sidecars (capability `sidecars`). */
   readonly sidecarExec: (sidecar: string, command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Promise<ExecResult>
 }
@@ -303,6 +308,9 @@ export interface ProviderAccess {
   readonly description: string
   readonly app: string
   readonly capabilities: ReadonlySet<Capability>
+  /** false: the provider lets an instance run until it is stopped, so `timeoutHours` limits
+   * nothing. Left out or true: it stops an instance after `timeoutHours`. */
+  readonly lifetimeLimit?: boolean
   /** Named secrets stored with the provider (capability `secrets`). */
   readonly hasSecret: (name: string) => Promise<boolean>
   readonly putSecret: (name: string, values: Readonly<Record<string, string>>) => Promise<void>

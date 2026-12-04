@@ -290,10 +290,30 @@ machine (`./sbx browse setup`, once; `./sbx browse status` names the browser):
    transcripts in `~/.local/state/sbx/archive/t1/`.
 3. T3 → Settings → Connections → remove `<prefix>t1` (T3 can't do this for you).
 
+## On exe.dev
+
+The steps above, with the profile's provider set to exe.dev (`provider = "exe"`, README
+[exe.dev](README.md#exedev)), after `sbx secret …`, `sbx init` and `sbx aws-setup` were run once with
+it. `ssh exe.dev ls` (with the profile's key: `ssh -i <key> exe.dev ls`) shows what is there. What is
+different to look for:
+
+| Step | On exe.dev |
+| --- | --- |
+| 1. Create | the first `sbx up` of an image says `building the image in a VM at exe.dev` and takes about a minute; after that a new sandbox takes seconds. `ssh exe.dev ls`: `sbx-t1-<id>` running, `<app>-img-<id>` paused, and with AWS a `sbx-t1-<id>-edge-<id>` |
+| 3. Credentials | the same commands and the same answers. In addition `curl -s -o /dev/null -w '%{http_code}\n' https://<app>-edge-id.int.exe.xyz/token` prints `403`: the sandbox can't get the identity its edge has. `ssh exe.dev integrations list` shows the secrets as `***` |
+| 4. Sleep and wake | `sbx sleep t1`: its VM is `paused`, the edge's VM is gone. `sbx up t1`: the same VM, running, a new edge. A file written before is still there; a process started by hand is not (a wake is a cold boot) |
+| 5. Sleeping by itself | `sbx run t1 -- '/run/sbx/sleep.sh test'`: within seconds `ssh exe.dev ls` shows the VM (and its edge) `paused`, and `sbx ls` says `t1 went to sleep by itself` |
+| 9. Remove | `ssh exe.dev ls` and `ssh exe.dev integrations list` show nothing of `t1`'s. The image's VM and the vault stay: they are the profile's |
+
+Changing provider: with a sandbox made on one provider, set the profile to the other. `sbx up` of that
+sandbox is refused with `… was made with the modal provider, and profile P now uses exe …`; a new
+sandbox is made on the new one; set it back and the first works again.
+
 ## Where to look
 | What | Where |
 | --- | --- |
 | What a sandbox is made of | `sbx plan NAME` (`--json` for everything) |
+| On exe.dev: the provider's own log in a VM, its forwarder's, and (in an edge's VM) the relay's | `sbx run NAME -- 'tail /var/log/sbx-exe.log /var/log/sbx-exe-agent.log'`; `/var/log/sbx-exe-relay.log` |
 | Is a profile ready | `sbx doctor -p P` |
 | Boot (with each step's time), T3 and Tailscale logs in a sandbox | `sbx logs NAME` |
 | Setup scripts | `sbx run NAME -- cat /var/log/sbx-setup.log` |

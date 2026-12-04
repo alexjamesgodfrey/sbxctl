@@ -18,13 +18,20 @@ export interface RunResult {
 }
 
 /** Run a local command. Never throws on a non-zero exit; `code` is -1 if it couldn't start. */
-export const run = (command: string, args: ReadonlyArray<string> = [], options: { input?: string; timeoutMs?: number; env?: Record<string, string>; cwd?: string } = {}) =>
+export const run = (
+  command: string,
+  args: ReadonlyArray<string> = [],
+  options: { input?: string; timeoutMs?: number; env?: Record<string, string>; cwd?: string; onStdout?: (text: string) => void } = {},
+) =>
   new Promise<RunResult>((done) => {
     let stdout = ""
     let stderr = ""
     const child = spawn(command, [...args], { env: { ...process.env, ...options.env }, stdio: ["pipe", "pipe", "pipe"], ...(options.cwd ? { cwd: options.cwd } : {}) })
     const timer = options.timeoutMs ? setTimeout(() => child.kill("SIGKILL"), options.timeoutMs) : undefined
-    child.stdout.on("data", (d) => (stdout += d))
+    child.stdout.on("data", (d) => {
+      stdout += d
+      options.onStdout?.(String(d))
+    })
     child.stderr.on("data", (d) => (stderr += d))
     child.on("error", (e) => {
       clearTimeout(timer)

@@ -12,6 +12,7 @@
 import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
 import { aws, browse, claude, codex, docker, egressHeader, github, mcp, models as modelProxy, nvim, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
@@ -24,6 +25,14 @@ export const DEFAULTS: Record<string, Section> = {
   // Manager holding {"token_id", "token_secret"}, read with your AWS sign-in (aws_profile and
   // aws_region say where). workspace only names the Modal workspace for people.
   modal: { profile: "", aws_secret: "", aws_region: "us-west-2", aws_profile: "", workspace: "", environment: "dev", app: "sbx" },
+  // exe.dev as the sandbox provider. A profile with both [modal] and [exe] says which with
+  // `provider = "modal"` or `provider = "exe"` next to its sections. Credentials: ssh_key, a
+  // private key file whose public half is registered with the exe.dev account; or aws_secret, a
+  // secret in AWS Secrets Manager holding {"ssh_key"}. placement: "standalone" (a sandbox's VM is
+  // billed while it is awake) or "pool" (in `pool`, or the account's own). llm: exe.dev's model
+  // gateway, which an account has on every VM: false takes it off them all, true gives it to
+  // each sandbox, "" leaves the account as it is.
+  exe: { ssh_key: "", aws_secret: "", aws_region: "us-west-2", aws_profile: "", app: "sbx", placement: "standalone", pool: "", disk: "", llm: "" },
   sandbox: {
     // "auto": match the T3 desktop app on the broker host. Or pin an exact npm version of `t3`.
     t3_version: "auto",
@@ -113,6 +122,7 @@ const isTable = (v: unknown): v is Section => typeof v === "object" && v !== nul
  */
 export const MACHINE_ONLY: ReadonlyArray<string> = [
   "modal.aws_profile",
+  "exe.aws_profile",
   "models.anthropic_base_url", "models.openai_base_url", "models.key_secret",
   "rex.app", "rex.cli", "rex.icon", "rex.app_relaunch",
   "t3.app", "t3.auto_pair", "t3.auto_confirm",
@@ -196,7 +206,16 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
     }
   }
   const m = c.modal!
-  if (!m.profile && !m.aws_secret) refuse(`needs Modal credentials: [profiles.${name}.modal] profile = "<a profile in ~/.modal.toml>", or aws_secret = "<a secret in AWS Secrets Manager>"`)
+  const x = c.exe!
+  const hasModal = Boolean(m.profile || m.aws_secret)
+  const hasExe = Boolean(x.ssh_key || x.aws_secret)
+  // With credentials for one of them, that is the provider; with both, the profile says which.
+  const which: unknown = c.provider ?? (hasExe && !hasModal ? "exe" : "modal")
+  if (which !== "modal" && which !== "exe") refuse(`provider is "modal" or "exe", not ${JSON.stringify(which)}`)
+  if (c.provider === undefined && hasModal && hasExe) refuse(`has credentials for both Modal and exe.dev: say which runs its sandboxes, [profiles.${name}] provider = "modal" or provider = "exe"`)
+  if (which === "modal" && !hasModal) refuse(`needs Modal credentials: [profiles.${name}.modal] profile = "<a profile in ~/.modal.toml>", or aws_secret = "<a secret in AWS Secrets Manager>"`)
+  if (which === "exe" && !hasExe) refuse(`needs exe.dev credentials: [profiles.${name}.exe] ssh_key = "<a private key registered with your exe.dev account>", or aws_secret = "<a secret in AWS Secrets Manager>"`)
+  if (x.llm !== "" && typeof x.llm !== "boolean") refuse(`[exe] llm is true, false or "" (leave the account as it is), not ${JSON.stringify(x.llm)}`)
   const tailnet = c.tailscale!.enabled === true
   const sshOn = c.ssh!.enabled === true
   if (tailnet && sshOn) refuse("has two networks: turn one of [tailscale] and [ssh] off")
@@ -226,12 +245,24 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   if (c.shared !== undefined && typeof c.shared !== "boolean") refuse(`shared is true or false, not ${JSON.stringify(c.shared)}`)
 
   return {
-    provider: modal({
-      ...(m.profile ? { profile: m.profile } : { awsSecret: { id: m.aws_secret, region: m.aws_region, ...(m.aws_profile ? { profile: m.aws_profile } : {}) } }),
-      ...(m.workspace ? { workspace: m.workspace } : {}),
-      environment: m.environment,
-      app: m.app,
-    }),
+    provider:
+      which === "exe"
+        ? checked("[exe]", () =>
+            exe({
+              ...(x.ssh_key ? { sshKey: x.ssh_key } : { awsSecret: { id: x.aws_secret, region: x.aws_region, ...(x.aws_profile ? { profile: x.aws_profile } : {}) } }),
+              app: x.app,
+              placement: x.placement,
+              ...(x.pool ? { pool: x.pool } : {}),
+              ...(x.disk ? { disk: x.disk } : {}),
+              ...(typeof x.llm === "boolean" ? { llm: x.llm } : {}),
+            }),
+          )
+        : modal({
+            ...(m.profile ? { profile: m.profile } : { awsSecret: { id: m.aws_secret, region: m.aws_region, ...(m.aws_profile ? { profile: m.aws_profile } : {}) } }),
+            ...(m.workspace ? { workspace: m.workspace } : {}),
+            environment: m.environment,
+            app: m.app,
+          }),
     plugins: [
       tailnet &&
         tailscale({

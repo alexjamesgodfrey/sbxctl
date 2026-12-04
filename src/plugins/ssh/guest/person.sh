@@ -38,5 +38,6 @@ for step in /run/sbx/person.d/*.sh; do
   ( . "$step" ) || echo "[sbx] warning: $(basename "$step") failed for $person"
 done
 # The sandbox's environment, then what those steps set for this person (later lines win).
-{ cat /run/sbx/ssh/environment 2>/dev/null; cat "/run/sbx/ssh/people/$person.env" 2>/dev/null; } > "$home/.ssh/environment.new"
+# (No plugin may have set anything for them: that file is then missing, which is fine.)
+{ cat /run/sbx/ssh/environment 2>/dev/null || true; cat "/run/sbx/ssh/people/$person.env" 2>/dev/null || true; } > "$home/.ssh/environment.new"
 chown "$person:$person" "$home/.ssh/environment.new" && chmod 600 "$home/.ssh/environment.new" && mv "$home/.ssh/environment.new" "$home/.ssh/environment"

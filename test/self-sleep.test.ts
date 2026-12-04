@@ -196,7 +196,7 @@ describe("the exit snapshot of an instance the broker stopped", () => {
     await run(engine.up("api"))
     expect([...provider.snapshots]).toEqual(["im-1"])
     expect(provider.timeline).toContain("discard exit sb-1")
-    expect(store.get("api")!.plugins.core).toEqual({ leftovers: [] })
+    expect(store.get("api")!.plugins.core).toEqual({ provider: "fake", leftovers: [] })
   })
 
   test("one that is still being written is tried again at the wake after", async () => {
@@ -205,11 +205,11 @@ describe("the exit snapshot of an instance the broker stopped", () => {
     await run(engine.sleep("api"))
     provider.failing.exitSnapshot = "not written yet"
     await run(engine.up("api"))
-    expect(store.get("api")!.plugins.core).toEqual({ leftovers: ["sb-1"] })
+    expect(store.get("api")!.plugins.core).toEqual({ provider: "fake", leftovers: ["sb-1"] })
     delete provider.failing.exitSnapshot
     await run(engine.sleep("api"))
     await run(engine.up("api"))
-    expect(store.get("api")!.plugins.core).toEqual({ leftovers: [] })
+    expect(store.get("api")!.plugins.core).toEqual({ provider: "fake", leftovers: [] })
     // Left: the snapshot the sandbox wakes from and the one before it.
     expect([...provider.snapshots].sort()).toEqual([store.get("api")!.snapshotId!, ...store.get("api")!.snapshotHistory].sort())
   })

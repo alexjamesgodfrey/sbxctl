@@ -12,12 +12,14 @@ import os
 import websockets
 
 PORT = int(os.environ.get("SBX_SSH_RELAY_PORT", "2222"))
+# Where the provider's proxy puts what it verified about the client: the provider names it.
+VERIFIED = os.environ.get("SBX_CONNECT_METADATA_HEADER") or "X-Verified-User-Data"
 log = logging.getLogger("relay")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s relay %(message)s")
 
 
 async def handle(ws):
-    who = ws.request.headers.get("X-Verified-User-Data", "")
+    who = ws.request.headers.get(VERIFIED, "")
     reader, writer = await asyncio.open_connection("127.0.0.1", 22, limit=1 << 20)
     log.info("open %s", who)
 

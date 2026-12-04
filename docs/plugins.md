@@ -25,7 +25,7 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 | --- | --- | --- |
 | How many per profile | one | any number |
 | What it owns | compute: images, instances, running commands in them, snapshots, secrets | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
-| Built in | Modal, local Docker | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, docker, nvim, t3, rex, sleep |
+| Built in | Modal, exe.dev, local Docker | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, docker, nvim, t3, rex, sleep |
 | Written with | Effect (a service) | plain objects; no Effect needed |
 | Declares | the [capabilities](#capabilities-and-requires) it has | the capabilities it `requires` |
 
@@ -90,7 +90,7 @@ Hooks that run while the sandbox is up also get its running instance, an `Instan
 - `instance.exec(command, { timeoutSeconds, stdin })` runs a shell command (`bash -c`) as root and resolves
   to `{ code, stdout, stderr }`. It does not throw on a non-zero exit. The default timeout is 120 seconds.
 - `instance.tunnelUrl(port)` is the public URL of a port the provider publishes (capability `tunnels`).
-- `instance.connectToken(port, metadata)` mints a token that lets one client through the provider's proxy to `port`, and the URL to use it at (capability `connectTokens`); `metadata` reaches the server inside as a header the client can't forge.
+- `instance.connectToken(port, metadata)` mints a token that lets one client through the provider's proxy to `port`, and the URL to use it at (capability `connectTokens`); `metadata` reaches the server inside as a header the client can't forge (named by `SBX_CONNECT_METADATA_HEADER` in the instance's environment; `X-Verified-User-Data` when that isn't set). The client sends the token as `Bearer <token>` in the result's `header`, or in `Authorization` when it has none.
 - `instance.sidecarExec(sidecar, command, { stdin })` runs a command in one of the instance's sidecars.
 
 A plugin's `commands` get a `CommandContext`: the profile, and `open(name, { wake })`, which gives the sandbox and its running instance (waking it first if asked). A command marked `internal` is left out of the list `sbx` prints; sbx runs it itself (the ssh plugin's ProxyCommand is one).
@@ -226,7 +226,7 @@ this way, except Tailscale.
 | --- | --- | --- |
 | `env` | one object; on a clash the later plugin wins | |
 | `egress` | appended. A rule is `{ domain, headers, secret? }`: set `headers` on HTTPS requests to `domain`. `$NAME` in a header value is a key of the provider secret `secret`. | `egress.headerInjection` (and `secrets`) |
-| `sidecars` | appended. A sidecar is `{ name, image, command, env?, secrets?, identityToken?, memoryMiB }`: a container next to the sandbox, reachable from it by `name`, with an image of its own (`{ base, steps }`) and secrets only it sees. | `sidecars`; `sidecars.identity` for `identityToken` |
+| `sidecars` | appended. A sidecar is `{ name, image, command, env?, secrets?, identityToken?, memoryMiB, ports? }`: a container next to the sandbox, reachable from it by `name`, with an image of its own (`{ base, steps }`) and secrets only it sees. Name the TCP `ports` the sandbox reaches it on: on exe.dev a sidecar is a VM of its own, and the provider carries the connections to those ports (it refuses a sidecar that names none). | `sidecars`; `sidecars.identity` for `identityToken` |
 | `runtime` | `"vm"` wins over anything else | `runtime.vm` |
 | `ports`, `inboundCidrs` | appended: ports the provider publishes, and who may connect | `tunnels` |
 
@@ -810,7 +810,9 @@ repository; it is not part of the public API.
 A provider is the one service in a profile that owns compute. Anything that can build an image from a
 Dockerfile, start a container from it, run commands in it and snapshot its filesystem can be one.
 [src/providers/docker/index.ts](../src/providers/docker/index.ts) is the short one to read (about a
-hundred lines); [src/providers/modal/index.ts](../src/providers/modal/index.ts) uses every capability.
+hundred lines); [src/providers/modal/index.ts](../src/providers/modal/index.ts) uses every capability;
+[src/providers/exe/index.ts](../src/providers/exe/index.ts) is one for a platform of lasting VMs, where
+an instance is its own snapshot and most capabilities are built from other things.
 The contract is [src/core/provider.ts](../src/core/provider.ts).
 
 Unlike a plugin, a provider is written with Effect: a factory returns a `ProviderDefinition`, whose
@@ -868,11 +870,15 @@ What the engine expects of each part, with how the Docker provider does it:
 | `alive`, `find(id)` | Whether it still runs. `find` resolves to `null` for one that doesn't: that is how the engine notices an instance that stopped by itself. | `docker inspect` |
 | `snapshot` | The whole filesystem, kept until `deleteSnapshot`. A sandbox's installs, repos and device identities live there. | `docker commit`, plus a tag so `docker image prune` leaves it alone |
 | `terminate` | Stop it and free the name. | `docker rm -f` |
+| `destroy` (optional) | Stop it and keep nothing of it. Only where the snapshot of an instance is the instance itself (exe.dev: a paused VM): there `terminate` leaves that VM, which is right for a sleep and wrong for `sbx rm`. The engine uses it for a removal, and `terminate` where there is none. | Not there |
+| `lifetimeLimit` (optional) | `false` when an instance runs until it is stopped and `timeoutSeconds` limits nothing (exe.dev). Sandboxes then don't put themselves to sleep ahead of a limit. | Not set: there is one |
 | `exitSnapshot(id)` | Every provider has it: it is what lets a sandbox put itself to sleep. The snapshot an instance left when its main process ended (it put itself to sleep, or hit your lifetime limit), kept like one from `snapshot`, or `{ none: why }`. Fail while it is still being written; the engine asks again. | A container whose main process ended is still there, stopped: `docker commit` it, then `docker rm` |
 | `discardExitSnapshot(id)` | Delete the exit snapshot of an instance the engine snapshotted itself and then terminated, if your platform made one anyway. | Nothing to do: `terminate` removed the container |
 | `kv` | For the capability `registry`: `list(prefix)`, `get(key)`, `put(key, value, { ifAbsent })`, `delete(key)` on a store that every user of the same account reads and writes. `put` with `ifAbsent` must write only when the key is missing and say whether it wrote; sbxctl's locks are built on that. Values are small JSON texts. | An empty Docker volume per key, with the key and value as labels: a volume's labels are set when it is created and never change |
 | `capabilities` | Only what really works. Plugins that need more are then refused by name. | `snapshots`, `registry` |
 | secrets, `identity`, `tunnelUrl`, `connectToken`, `sidecarExec` | Needed for the capabilities `secrets`, `sidecars.identity`, `tunnels`, `connectTokens`, `sidecars`. Without them, fail with an `SbxError` (`hasSecret` can just say no). | Not there |
+| `connectToken` | `{ url, token, header? }`: the client sends `Bearer <token>` in `header` (default `Authorization`). What it verified about the client (`metadata`) reaches the server inside in a header of the proxy's; name it in the instance's environment as `SBX_CONNECT_METADATA_HEADER` unless it is `X-Verified-User-Data`. | Not there |
+| a sidecar | Reachable from the sandbox by its `name`, with `secrets` in its environment only. With `identityToken`, its OIDC token is in the file `SBX_IDENTITY_TOKEN_FILE` names, kept fresh (or in Modal's own variables). A provider whose sidecars are not on the sandbox's network carries the connections to the `ports` the sidecar names, and refuses one that names none. | Not there |
 
 Things to know:
 

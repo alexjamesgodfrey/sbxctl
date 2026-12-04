@@ -1,0 +1,630 @@
+/**
+ * The exe.dev provider (src/providers/exe), against an in-memory exe.dev (test/fake-exe.ts): what
+ * it asks of exe.dev for each thing the engine asks of a provider, and the engine running on it.
+ * Nothing leaves the process.
+ */
+import { afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test"
+import { Cause, Clock, Duration, Effect, Exit } from "effect"
+import type { CoreSettings, EgressRule, SandboxPlugin, SandboxSpec, SidecarSpec } from "../src/core/plugin.ts"
+import { SandboxProvider, SbxError, type CreateRequest, type SandboxProviderShape } from "../src/core/provider.ts"
+import { buildScript, exe, exeWith, type ExeOptions } from "../src/providers/exe/index.ts"
+import { layered, profileInput } from "../src/core/toml.ts"
+import { fakeExe, words, type FakeExe } from "./fake-exe.ts"
+
+const { makeEngine } = await import("../src/core/engine.ts")
+const state = await import("../src/core/state.ts")
+
+let stderr: Mock<typeof process.stderr.write>
+let said: string[] = []
+beforeEach(() => {
+  said = []
+  stderr = spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+    said.push(String(chunk).replace(/^sbx: /, "").replace(/\n$/, ""))
+    return true
+  }) as typeof process.stderr.write)
+})
+afterEach(() => stderr.mockRestore())
+
+const noWait = async () => {}
+/** The provider's service on a fake exe.dev. */
+const provider = async (options: ExeOptions = {}, fake: FakeExe = fakeExe()) => {
+  const definition = exeWith({ sshKey: "/dev/null", ...options }, fake.transport, noWait)
+  const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(definition.layer)))
+  return { fake, definition, service }
+}
+const run = <A>(effect: Effect.Effect<A, unknown>) => Effect.runPromise(effect as Effect.Effect<A, never>)
+const refused = async (effect: Effect.Effect<unknown, unknown>): Promise<string> => {
+  const exit = await Effect.runPromiseExit(effect as Effect.Effect<unknown, SbxError>)
+  if (Exit.isSuccess(exit)) throw new Error("expected it to be refused, but it went through")
+  return (Cause.squash(exit.cause) as Error).message
+}
+
+const IMAGE = { base: "python:3.12-slim-bookworm", steps: [{ id: "base", order: 10, commands: ["RUN apt-get install -y git"] }] }
+const SPEC: SandboxSpec = { env: { GIT_TERMINAL_PROMPT: "0" }, egress: [], sidecars: [] }
+const request = (over: Partial<CreateRequest> = {}): CreateRequest => ({
+  name: "sbx-api", image: { spec: IMAGE }, command: ["bash", "-c", "echo it's the runner"], spec: SPEC, cpu: 2, memoryMiB: 4096, timeoutSeconds: 86400, ...over,
+})
+const create = (service: SandboxProviderShape, over: Partial<CreateRequest> = {}) => run(service.create(request(over), { announceBuild: (m) => void said.push(m) }))
+const vmOf = (id: string) => id.split(":")[1]!
+const upload = (fake: FakeExe, vm: string) => fake.vm(vm).files
+
+// ---------------------------------------------------------------- images
+
+describe("an image", () => {
+  test("its steps become a script that runs them in order, with what ENV and WORKDIR set", () => {
+    const script = buildScript({
+      base: "debian",
+      steps: [
+        { id: "late", order: 20, commands: ["RUN echo late"] },
+        { id: "early", order: 10, commands: ["ENV NODE_ENV=production GREETING=\"hello world\"", "WORKDIR /srv/app", "RUN echo early && pwd"] },
+      ],
+    })
+    const decoded = [...script.matchAll(/echo (\S+) \| base64 -d > (\S+)/g)].map((m) => [m[2]!.split("/").pop(), Buffer.from(m[1]!, "base64").toString()])
+    expect(decoded).toEqual([["001-early.sh", "echo early && pwd"], ["002-late.sh", "echo late"]])
+    expect(script).toContain(`printf '%s\\n' 'export NODE_ENV="production"' >> /etc/sbx-image.env`)
+    expect(script).toContain(`printf '%s\\n' 'export GREETING="hello world"' >> /etc/sbx-image.env`)
+    expect(script).toContain(`WORKDIR='/srv/app'; mkdir -p "$WORKDIR"`)
+    // What an image usually sets, for programs under /usr/local.
+    expect(script).toContain('export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"')
+    expect(script.trimEnd().endsWith("echo sbx-build: done")).toBe(true)
+  })
+
+  test("an instruction it can't run in a VM is refused by name", () => {
+    expect(() => buildScript({ base: "debian", steps: [{ id: "x", order: 1, commands: ["COPY . /app"] }] })).toThrow('knows RUN, ENV and WORKDIR, not "COPY . /app"')
+  })
+
+  test("is built once, in a VM that is then paused and found again by what it was built from", async () => {
+    const { fake, service } = await provider()
+    const first = await create(service)
+    const templates = () => [...fake.vms.values()].filter((v) => v.tags.has("sbx-image"))
+    expect(templates()).toHaveLength(1)
+    const template = templates()[0]!
+    expect(template.from).toBe("python:3.12-slim-bookworm")
+    expect(template.status).toBe("paused")
+    expect(template.comment).toMatch(/^sbx-image [0-9a-f]{16} ready 20/)
+    expect(said).toContain("building the image in a VM at exe.dev (a few minutes, once per image)")
+    // The sandbox is a copy of it.
+    expect(fake.vm(vmOf(first.id)).from).toBe(template.name)
+
+    said = []
+    // Another process, another sandbox: no second build.
+    const again = await provider({}, fake)
+    await create(again.service, { name: "sbx-web" })
+    expect(templates()).toHaveLength(1)
+    expect(said).toEqual([])
+    // A different image is another template.
+    await create(again.service, { name: "sbx-other", image: { spec: { ...IMAGE, steps: [{ id: "base", order: 10, commands: ["RUN true"] }] } } })
+    expect(templates()).toHaveLength(2)
+  })
+
+  test("a build that fails leaves no VM, and says what the step printed", async () => {
+    const fake = fakeExe()
+    const inVm = fake.transport.vm
+    const failing = exeWith(
+      { sshKey: "/dev/null" },
+      {
+        ...fake.transport,
+        vm: (name, command, options) =>
+          options?.stdin?.includes("sbx-build:") ? Promise.resolve({ code: 1, stdout: "sbx-build: step 001-base FAILED\nE: no such package\n", stderr: "" }) : inVm(name, command, options),
+      },
+      noWait,
+    )
+    const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(failing.layer)))
+    expect(await refused(service.create(request(), { announceBuild: () => {} }))).toContain("building the image failed:\nsbx-build: step 001-base FAILED\nE: no such package")
+    expect(fake.names()).toEqual([])
+  })
+})
+
+// ---------------------------------------------------------------- the lifecycle
+
+describe("a sandbox's VM", () => {
+  test("is a copy of the image with capacity of its own, tagged, and runs the main process through the launcher", async () => {
+    const { fake, service } = await provider()
+    const instance = await create(service)
+    expect(instance.id).toMatch(/^exe:sbx-api-[0-9a-f]{6}:[0-9a-f]{8}$/)
+    const vm = fake.vm(vmOf(instance.id))
+    expect({ status: vm.status, standalone: vm.standalone, cpus: vm.cpus, memoryGb: vm.memoryGb }).toEqual({ status: "running", standalone: true, cpus: 2, memoryGb: 4 })
+    // Its own name is a tag: what its pause key is limited to.
+    expect([...vm.tags].sort()).toEqual(["sbx", vm.name].sort())
+    // The copy doesn't take the template's tags, or it would count as an image.
+    expect(fake.lobbyCalls.find((c) => c.startsWith("cp "))).toContain("--copy-tags=false")
+
+    const files = upload(fake, vm.name)
+    expect(files.get("/var/lib/sbx-exe/env")).toBe("GIT_TERMINAL_PROMPT='0'\nSBX_CONNECT_METADATA_HEADER='X-Exedev-Token-Ctx'\n")
+    expect(files.get("/var/lib/sbx-exe/boot")).toContain(`PAUSE_URL='https://${vm.name}-pause.int.exe.xyz/exec'`)
+    expect(files.has("/opt/sbx-exe/launch.sh") && files.has("/opt/sbx-exe/guest.py")).toBe(true)
+    const launch = fake.vmCalls.find((c) => c.command.includes("launch.sh"))!.command
+    expect(launch).toContain(`/opt/sbx-exe/launch.sh 'bash' '-c' 'echo it'\\''s the runner'`)
+    expect(vm.main).toEqual({ boot: instance.id.split(":")[2]!, alive: true })
+    expect(await run(instance.alive)).toBe(true)
+  })
+
+  test("can have itself paused, and nothing else: the key is kept by exe.dev, not in the VM", async () => {
+    const { fake, service } = await provider()
+    const vm = vmOf((await create(service)).id)
+    expect(fake.keys.get(`${vm}-pause`)).toEqual({ tag: vm, cmds: "pause" })
+    const pause = fake.integrations.get(`${vm}-pause`)!
+    expect({ target: pause.target, bearer: pause.bearer, attachments: [...pause.attachments] }).toEqual({ target: "https://exe.dev/", bearer: `exe1.KEY-OF-${vm}-pause`, attachments: [`vm:${vm}`] })
+    // The key went to exe.dev on stdin: it is in no command line, and in nothing sent to the VM.
+    expect(fake.lobbyCalls.some((c) => c.includes("KEY-OF"))).toBe(false)
+    expect(fake.vmCalls.some((c) => c.command.includes("KEY-OF") || c.stdin?.includes("KEY-OF"))).toBe(false)
+  })
+
+  test("pool placement, a disk size and fractional sizes", async () => {
+    const { fake, service } = await provider({ placement: "pool", pool: "dev", disk: "50GB" })
+    const vm = fake.vm(vmOf((await create(service, { cpu: 0.5, memoryMiB: 512 })).id))
+    expect({ standalone: vm.standalone, pool: vm.pool, cpus: vm.cpus, memoryGb: vm.memoryGb }).toEqual({ standalone: false, pool: "dev", cpus: 1, memoryGb: 2 })
+    expect(fake.lobbyCalls.find((c) => c.startsWith("cp "))).toContain("--disk=50GB")
+  })
+
+  test("sleeping pauses it and its id is the snapshot; waking restarts that VM with the new environment", async () => {
+    const { fake, service } = await provider()
+    const first = await create(service)
+    const vm = vmOf(first.id)
+    expect(await run(first.snapshot)).toBe(`exe:${vm}`)
+    await run(first.terminate)
+    expect(fake.vm(vm).status).toBe("paused")
+    expect(await run(service.find(first.id))).toBeNull()
+
+    const second = await create(service, { image: { snapshot: `exe:${vm}` }, spec: { ...SPEC, env: { CHANGED: "yes" } }, cpu: 4, memoryMiB: 8192 })
+    expect(vmOf(second.id)).toBe(vm)
+    expect(second.id).not.toBe(first.id)
+    expect(fake.names().filter((n) => n.startsWith("sbx-api"))).toEqual([vm])
+    // A cold boot, at the size now asked for.
+    expect(fake.vm(vm)).toMatchObject({ status: "running", restarts: 1, cpus: 4, memoryGb: 8 })
+    expect(upload(fake, vm).get("/var/lib/sbx-exe/env")).toContain("CHANGED='yes'")
+    // The first wake's instance is over for good, the second's is the one running.
+    expect(await run(service.find(first.id))).toBeNull()
+    expect((await run(service.find(second.id)))?.id).toBe(second.id)
+  })
+
+  test("a snapshot of another provider's is refused in words, and a VM that is gone too", async () => {
+    const { service } = await provider()
+    expect(await refused(service.create(request({ image: { snapshot: "im-01ABC" } }), { announceBuild: () => {} }))).toContain("im-01ABC is not an exe.dev VM: this sandbox was made with another provider")
+    expect(await refused(service.create(request({ image: { snapshot: "exe:sbx-api-000000" } }), { announceBuild: () => {} }))).toContain("the sandbox's VM sbx-api-000000 is gone at exe.dev")
+  })
+
+  test("removing it takes the VM, its pause integration and key; twice is fine", async () => {
+    const { fake, service } = await provider()
+    const instance = await create(service)
+    const vm = vmOf(instance.id)
+    await run(instance.destroy!)
+    expect(fake.vms.has(vm)).toBe(false)
+    expect(fake.integrations.has(`${vm}-pause`)).toBe(false)
+    expect(fake.keys.has(`${vm}-pause`)).toBe(false)
+    await run(service.deleteSnapshot(`exe:${vm}`))
+  })
+
+  test("what it can't honour is refused: a region, public ports", async () => {
+    const { service } = await provider()
+    expect(await refused(service.create(request({ region: "us-east" }), { announceBuild: () => {} }))).toContain("take `region` out")
+    expect(await refused(service.create(request({ spec: { ...SPEC, ports: [3000] } }), { announceBuild: () => {} }))).toContain("no public tunnels")
+  })
+
+  test("a new sandbox whose setup fails leaves nothing behind", async () => {
+    const fake = fakeExe()
+    const { service } = await provider({}, fake)
+    const rule: EgressRule = { domain: "api.example.com", headers: { Authorization: "Bearer $TOKEN" }, secret: "missing" }
+    fake.vault.secrets.set("other", {})
+    expect(await refused(service.create(request({ spec: { ...SPEC, egress: [rule] } }), { announceBuild: () => {} }))).toContain("has no secret named missing")
+    expect(fake.names().filter((n) => n.startsWith("sbx-api"))).toEqual([])
+    expect([...fake.integrations.keys()]).toEqual([])
+  })
+})
+
+describe("an instance that stopped by itself", () => {
+  test("paused itself: its VM is the snapshot", async () => {
+    const { fake, service } = await provider()
+    const instance = await create(service)
+    fake.exit(vmOf(instance.id))
+    expect(await run(service.find(instance.id))).toBeNull()
+    expect(await run(service.exitSnapshot(instance.id, { waitSeconds: 0 }))).toEqual({ snapshot: `exe:${vmOf(instance.id)}` })
+  })
+
+  test("its main process ended but the VM still runs: the provider pauses it", async () => {
+    const { fake, service } = await provider()
+    const instance = await create(service)
+    fake.exit(vmOf(instance.id), false)
+    expect(await run(service.exitSnapshot(instance.id, { waitSeconds: 0 }))).toEqual({ snapshot: `exe:${vmOf(instance.id)}` })
+    expect(fake.vm(vmOf(instance.id)).status).toBe("paused")
+  })
+
+  test("still running: asking fails, and changes nothing", async () => {
+    const { fake, service } = await provider()
+    const instance = await create(service)
+    expect(await refused(service.exitSnapshot(instance.id, { waitSeconds: 0 }))).toContain("is still running")
+    expect(fake.vm(vmOf(instance.id)).status).toBe("running")
+  })
+
+  test("woken again since: the old instance's question never pauses the new one", async () => {
+    const { fake, service } = await provider()
+    const first = await create(service)
+    const vm = vmOf(first.id)
+    await run(first.terminate)
+    await create(service, { image: { snapshot: `exe:${vm}` } })
+    expect(await refused(service.exitSnapshot(first.id, { waitSeconds: 0 }))).toContain("has been woken again since")
+    expect(fake.vm(vm).status).toBe("running")
+  })
+
+  test("its VM is gone: there is no snapshot", async () => {
+    const { fake, service } = await provider()
+    const instance = await create(service)
+    fake.vms.delete(vmOf(instance.id))
+    expect(await run(service.exitSnapshot(instance.id, { waitSeconds: 0 }))).toEqual({ none: "its VM is gone" })
+  })
+})
+
+// ---------------------------------------------------------------- outside the sandbox
+
+describe("egress header rules", () => {
+  const rules: EgressRule[] = [
+    { domain: "github.com", secret: "sbx-github", headers: { Authorization: "Basic $GITHUB_BASIC" } },
+    { domain: "api.github.com", secret: "sbx-github", headers: { Authorization: "Bearer $GITHUB_TOKEN", "X-Extra": "plain value" } },
+  ]
+  const withSecret = () => {
+    const fake = fakeExe()
+    fake.vault.secrets.set("sbx-github", { GITHUB_TOKEN: "ghp_SECRET", GITHUB_BASIC: "dXNlcjpnaHBfU0VDUkVU" })
+    return fake
+  }
+
+  test("each domain gets an integration that adds the headers, and the sandbox is sent to it by the agent", async () => {
+    const fake = withSecret()
+    const { service } = await provider({}, fake)
+    const vm = vmOf((await create(service, { spec: { ...SPEC, egress: rules } })).id)
+    const made = [...fake.integrations.values()].filter((i) => i.name.startsWith("sbx-e-"))
+    expect(made.map((i) => [i.target, i.headers, [...i.attachments]]).sort()).toEqual([
+      ["https://api.github.com/", ["Authorization:Bearer ghp_SECRET", "X-Extra:plain value"], [`vm:${vm}`]],
+      ["https://github.com/", ["Authorization:Basic dXNlcjpnaHBfU0VDUkVU"], [`vm:${vm}`]],
+    ])
+    const agent = JSON.parse(upload(fake, vm).get("/var/lib/sbx-exe/agent.json")!) as { intercept: { listen: string; routes: Record<string, string> } }
+    expect(agent.intercept.listen).toBe("127.77.0.1")
+    expect(Object.keys(agent.intercept.routes).sort()).toEqual(["api.github.com", "github.com"])
+    for (const [domain, host] of Object.entries(agent.intercept.routes)) expect(fake.integrations.get(host.replace(".int.exe.xyz", ""))!.target).toBe(`https://${domain}/`)
+    const script = upload(fake, vm).get("(last upload's script)")!
+    expect(script).toContain("echo '127.77.0.1 github.com api.github.com # sbx-exe' >> /etc/hosts")
+    expect(script).toContain("guest.py agent /var/lib/sbx-exe/agent.json")
+  })
+
+  test("the secret travels in a request's body to exe.dev, never in a command line and never into the VM", async () => {
+    const fake = withSecret()
+    const { service } = await provider({}, fake)
+    await create(service, { spec: { ...SPEC, egress: rules } })
+    expect(fake.privateCalls.map((c) => c.verb)).toEqual(["integrations add", "integrations add"])
+    expect(fake.lobbyCalls.some((c) => c.includes("SECRET") || c.includes("dXNlcjpnaHBf"))).toBe(false)
+    // In the VM: only the request for the secret itself is sent to the vault's VM, none to a sandbox.
+    expect(fake.vmCalls.filter((c) => !c.vm.includes("vault")).some((c) => c.command.includes("SECRET") || c.stdin?.includes("SECRET"))).toBe(false)
+  })
+
+  test("the same rules for another sandbox use the same integrations; removing a sandbox removes the ones nothing uses", async () => {
+    const fake = withSecret()
+    const { service } = await provider({}, fake)
+    const a = await create(service, { spec: { ...SPEC, egress: rules } })
+    const b = await create(service, { name: "sbx-web", spec: { ...SPEC, egress: rules } })
+    const egress = () => [...fake.integrations.values()].filter((i) => i.name.startsWith("sbx-e-"))
+    expect(egress()).toHaveLength(2)
+    expect(egress().every((i) => i.attachments.size === 2)).toBe(true)
+    expect(fake.privateCalls).toHaveLength(2)
+    await run(a.destroy!)
+    expect(egress()).toHaveLength(2)
+    await run(b.destroy!)
+    expect(egress()).toHaveLength(0)
+  })
+
+  test("a rule that names a key its secret doesn't have is refused", async () => {
+    const fake = withSecret()
+    const { service } = await provider({}, fake)
+    const bad: EgressRule = { domain: "x.example.com", secret: "sbx-github", headers: { Authorization: "Bearer $NOPE" } }
+    expect(await refused(service.create(request({ spec: { ...SPEC, egress: [bad] } }), { announceBuild: () => {} }))).toContain("uses $NOPE, which the secret sbx-github doesn't have")
+  })
+})
+
+describe("a sidecar", () => {
+  const edge: SidecarSpec = {
+    name: "edge", image: { base: "python:3.12-slim-bookworm", steps: [{ id: "edge", order: 1, commands: ["RUN pip install aiohttp"] }] },
+    command: ["python3", "/opt/sbx/edge.py"], env: { AWS_ROLE_ARN: "arn:aws:iam::1:role/r" }, secrets: ["sbx-edge-ca"], identityToken: true, memoryMiB: 512, ports: [443],
+  }
+  const withCa = () => {
+    const fake = fakeExe()
+    fake.vault.secrets.set("sbx-edge-ca", { SBX_CA_KEY: "-----BEGIN KEY-----\nabc\n-----END KEY-----", SBX_CA_CERT: "cert" })
+    return fake
+  }
+
+  test("is a VM of its own for this wake: its secrets and identity are there and nowhere in the sandbox's", async () => {
+    const fake = withCa()
+    const { service } = await provider({}, fake)
+    const instance = await create(service, { spec: { ...SPEC, sidecars: [edge] } })
+    const vm = vmOf(instance.id)
+    const side = [...fake.vms.values()].find((v) => v.name.startsWith(`${vm}-edge-`))!
+    expect([...side.tags].sort()).toEqual(["sbx-sidecar", vm].sort())
+    expect({ standalone: side.standalone, cpus: side.cpus, memoryGb: side.memoryGb }).toEqual({ standalone: false, cpus: 1, memoryGb: 2 })
+    const env = side.files.get("/var/lib/sbx-exe/env")!
+    expect(env).toContain("AWS_ROLE_ARN='arn:aws:iam::1:role/r'")
+    expect(env).toContain("SBX_CA_KEY='-----BEGIN KEY-----\nabc\n-----END KEY-----'")
+    expect(env).toContain("SBX_IDENTITY_TOKEN_FILE='/var/lib/sbx-exe/identity-token'")
+    expect(JSON.parse(side.files.get("/var/lib/sbx-exe/relay.json")!)).toEqual({ allow: vm, ports: [443], listen: 8000 })
+    expect(side.files.get("(last upload's script)")).toContain("/opt/sbx-exe/launch.sh 'python3' '/opt/sbx/edge.py'")
+
+    // The identity token is for the sidecar's VM only.
+    expect([...fake.integrations.get("sbx-edge-id")!.attachments]).toEqual([`vm:${side.name}`])
+    // The sandbox reaches it by name, through a link only it may use.
+    const peer = fake.integrations.get(side.name)!
+    expect({ target: peer.target, peer: peer.peer, attachments: [...peer.attachments] }).toEqual({ target: `https://${side.name}.exe.xyz:8000/`, peer: true, attachments: [`vm:${vm}`] })
+    const agent = JSON.parse(upload(fake, vm).get("/var/lib/sbx-exe/agent.json")!) as { tunnels: unknown[] }
+    expect(agent.tunnels).toEqual([{ name: "edge", listen: "127.77.1.1", ports: [443], peer: `${side.name}.int.exe.xyz` }])
+    expect(upload(fake, vm).get("(last upload's script)")).toContain("echo '127.77.1.1 edge # sbx-exe' >> /etc/hosts")
+    expect(upload(fake, vm).get("/var/lib/sbx-exe/boot")).toContain(`COMPANIONS='${side.name}'`)
+    expect([...upload(fake, vm).values()].some((content) => content.includes("BEGIN KEY"))).toBe(false)
+
+    // A command in the sidecar runs in its VM.
+    await run(instance.sidecarExec("edge", "cat > /run/edge/people/me.json", { stdin: "{}" }))
+    expect(fake.vmCalls.at(-1)).toMatchObject({ vm: side.name, stdin: "{}" })
+  })
+
+  test("goes when the sandbox sleeps, and a new one comes with each wake", async () => {
+    const fake = withCa()
+    const { service } = await provider({}, fake)
+    const first = await create(service, { spec: { ...SPEC, sidecars: [edge] } })
+    const vm = vmOf(first.id)
+    const sides = () => fake.names().filter((n) => n.startsWith(`${vm}-edge-`))
+    const before = sides()
+    await run(first.terminate)
+    expect(sides()).toEqual([])
+    expect(fake.integrations.has(before[0]!)).toBe(false)
+    await create(service, { image: { snapshot: `exe:${vm}` }, spec: { ...SPEC, sidecars: [edge] } })
+    expect(sides()).toHaveLength(1)
+    expect(sides()).not.toEqual(before)
+  })
+
+  test("one a sandbox left paused when it put itself to sleep is removed when that is noticed", async () => {
+    const fake = withCa()
+    const { service } = await provider({}, fake)
+    const instance = await create(service, { spec: { ...SPEC, sidecars: [edge] } })
+    const vm = vmOf(instance.id)
+    fake.exit(vm)
+    expect(fake.names().filter((n) => n.startsWith(`${vm}-edge-`))).toHaveLength(1)
+    await run(service.exitSnapshot(instance.id, { waitSeconds: 0 }))
+    expect(fake.names().filter((n) => n.startsWith(`${vm}-edge-`))).toEqual([])
+  })
+
+  test("must name its ports, since the provider carries the connections", async () => {
+    const { service } = await provider({}, withCa())
+    const { ports: _ports, ...unnamed } = edge
+    expect(await refused(service.create(request({ spec: { ...SPEC, sidecars: [unnamed] } }), { announceBuild: () => {} }))).toContain("the edge sidecar names no ports")
+  })
+
+  test("its identity, for a role's trust policy: the integration's issuer and subject", async () => {
+    const { fake, service } = await provider()
+    expect(await run(service.identity("edge"))).toEqual({
+      issuer: "https://exe.dev/issuer/test-issuer", audience: "sts.amazonaws.com", subjects: ["sub-sbx-edge-id"],
+      account: "exe.dev account person@example.com, identity integration sbx-edge-id",
+    })
+    // Asking again makes no second one.
+    await run(service.identity("edge"))
+    expect([...fake.integrations.keys()]).toEqual(["sbx-edge-id"])
+  })
+})
+
+describe("the vault", () => {
+  test("is made on first use, shut off from the internet, and keeps secrets and the registry", async () => {
+    const { fake, service } = await provider({ app: "team" })
+    expect(await run(service.hasSecret("sbx-github"))).toBe(false)
+    const vault = [...fake.vms.values()].find((v) => v.tags.has("sbx-team-vault"))!
+    expect(fake.lobbyCalls.find((c) => c.startsWith("new ") && c.includes("vault"))).toContain("--egress=integrations")
+    await run(service.putSecret("sbx-github", { TOKEN: "t", PEM: "a\nb" }))
+    expect(await run(service.hasSecret("sbx-github"))).toBe(true)
+    expect(await run(service.readSecret("sbx-github"))).toEqual({ TOKEN: "t", PEM: "a\nb" })
+    expect(await refused(service.readSecret("nope"))).toContain("has no secret named nope")
+
+    expect(await run(service.kv.put("lock/api", "me", { ifAbsent: true }))).toBe(true)
+    expect(await run(service.kv.put("lock/api", "you", { ifAbsent: true }))).toBe(false)
+    expect(await run(service.kv.get("lock/api"))).toBe("me")
+    await run(service.kv.put("sandbox/api", "{}"))
+    expect(await run(service.kv.list("sandbox/"))).toEqual([{ key: "sandbox/api", value: "{}" }])
+    await run(service.kv.delete("lock/api"))
+    expect(await run(service.kv.get("lock/api"))).toBeNull()
+    // One vault, found again by another process, and woken if it was paused.
+    vault.status = "paused"
+    const other = await provider({ app: "team" }, fake)
+    expect(await run(other.service.hasSecret("sbx-github"))).toBe(true)
+    expect([...fake.vms.values()].filter((v) => v.tags.has("sbx-team-vault"))).toHaveLength(1)
+    expect(vault.status as string).toBe("running")
+  })
+})
+
+describe("connect tokens", () => {
+  test("a token signed for the VM, with what the relay may trust inside it, at the VM's own address", async () => {
+    const { fake, service } = await provider()
+    const instance = await create(service)
+    const vm = vmOf(instance.id)
+    const made = await run(instance.connectToken(2222, JSON.stringify({ user: "dana", from: "laptop" })))
+    expect(made.url).toBe(`https://${vm}.exe.xyz`)
+    expect(made.header).toBe("X-Exedev-Authorization")
+    expect(fake.vm(vm).sharePort).toBe(2222)
+    const signed = fake.signed.at(-1)!
+    expect(signed.vm).toBe(vm)
+    expect(signed.permissions.ctx).toEqual({ user: "dana", from: "laptop" })
+    // Readable the way the ssh plugin reads a token's expiry.
+    const claims = JSON.parse(Buffer.from(made.token.split(".")[1]!, "base64url").toString()) as { exp: number }
+    expect(claims.exp - Date.now() / 1000).toBeGreaterThan(3000)
+    // A port exe.dev's proxy carries by number needs no change to the VM.
+    expect((await run(instance.connectToken(8443, "plain text"))).url).toBe(`https://${vm}.exe.xyz:8443`)
+    expect(fake.signed.at(-1)!.permissions.ctx).toBe("plain text")
+  })
+})
+
+describe("the account's model gateway", () => {
+  const gateway = (fake: FakeExe) => fake.integrations.set("llm", { name: "llm", type: "llm", target: "", attachments: new Set(["auto:all"]), headers: [], bearer: null, peer: false })
+
+  test("is left alone unless the profile says", async () => {
+    const fake = fakeExe()
+    gateway(fake)
+    const { service } = await provider({}, fake)
+    await create(service)
+    expect([...fake.integrations.get("llm")!.attachments]).toEqual(["auto:all"])
+  })
+
+  test("llm = false takes it off every VM, and says so", async () => {
+    const fake = fakeExe()
+    gateway(fake)
+    const { service } = await provider({ llm: false }, fake)
+    await create(service)
+    expect([...fake.integrations.get("llm")!.attachments]).toEqual([])
+    expect(said.join("\n")).toContain('detached exe.dev\'s model gateway (llm) from "every VM" of the account')
+  })
+
+  test("llm = true gives it to each sandbox when it isn't everywhere", async () => {
+    const fake = fakeExe()
+    gateway(fake)
+    fake.integrations.get("llm")!.attachments.clear()
+    const { service } = await provider({ llm: true }, fake)
+    const vm = vmOf((await create(service)).id)
+    expect([...fake.integrations.get("llm")!.attachments]).toEqual([`vm:${vm}`])
+  })
+})
+
+// ---------------------------------------------------------------- configuration
+
+describe("configuration", () => {
+  test("exe() needs a key; an app name must be usable in names", () => {
+    expect(() => exe()).toThrow("needs a key of your exe.dev account")
+    expect(() => exe({ sshKey: "/dev/null", app: "Not OK" })).toThrow("app is lowercase letters")
+  })
+
+  const sections = (profile: Record<string, unknown>) => layered({ defaults: { ssh: { enabled: true } }, profiles: { p: profile } }, "p")
+
+  test("config.toml: with exe.dev credentials only, exe.dev is the provider", () => {
+    const input = profileInput("p", sections({ exe: { ssh_key: "/dev/null", app: "team", llm: false } }))
+    expect(input.provider).toMatchObject({ name: "exe", description: "exe.dev (team)" })
+  })
+
+  test("config.toml: with both, the profile says which, and one line swaps them", () => {
+    const both = { modal: { profile: "acme" }, exe: { ssh_key: "/dev/null" } }
+    expect(() => profileInput("p", sections(both))).toThrow('has credentials for both Modal and exe.dev: say which runs its sandboxes, [profiles.p] provider = "modal" or provider = "exe"')
+    expect(profileInput("p", sections({ ...both, provider: "exe" })).provider!.name).toBe("exe")
+    expect(profileInput("p", sections({ ...both, provider: "modal" })).provider!.name).toBe("modal")
+    expect(() => profileInput("p", sections({ ...both, provider: "gcp" }))).toThrow('provider is "modal" or "exe", not "gcp"')
+    expect(() => profileInput("p", sections({ modal: { profile: "acme" }, provider: "exe" }))).toThrow("needs exe.dev credentials")
+    expect(() => profileInput("p", sections({ exe: { ssh_key: "/dev/null", llm: "no" } }))).toThrow('[exe] llm is true, false or ""')
+  })
+})
+
+// ---------------------------------------------------------------- the engine on it
+
+const SETTINGS: CoreSettings = {
+  cpu: 2, memoryMiB: 4096, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 2, git: { name: "Test Person", email: "test@example.com" },
+  welcome: { enabled: false, prompt: "" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {},
+}
+const real = await Effect.runPromise(Effect.clockWith((clock) => Effect.succeed(clock)))
+const quick: Clock.Clock = { ...real, currentTimeMillisUnsafe: () => real.currentTimeMillisUnsafe(), currentTimeNanosUnsafe: () => real.currentTimeNanosUnsafe(), monotonicTimeNanosUnsafe: () => real.monotonicTimeNanosUnsafe(), sleep: (duration) => real.sleep(Duration.millis(Duration.toMillis(duration) / 1000)) }
+const go = <A>(effect: Effect.Effect<A, SbxError>) => Effect.runPromise(effect.pipe(Effect.provideService(Clock.Clock, quick)))
+
+describe("the engine on exe.dev", () => {
+  const engineOn = async (fake: FakeExe, plugins: ReadonlyArray<SandboxPlugin> = [], store = new state.Store(":memory:")) => {
+    const definition = exeWith({ sshKey: "/dev/null" }, fake.transport, noWait)
+    const engine = await Effect.runPromise(
+      makeEngine({ name: "test", base: "test", dir: "/nonexistent", provider: definition, plugins, settings: SETTINGS, shared: false, source: "" }, store).pipe(Effect.provide(definition.layer)),
+    )
+    return { engine, store }
+  }
+
+  test("up, sleep, wake and rm: one VM throughout, and nothing left at the end", async () => {
+    const fake = fakeExe()
+    const { engine, store } = await engineOn(fake)
+    await go(engine.up("api"))
+    const vm = fake.sandboxVm("api")!
+    expect(store.get("api")).toMatchObject({ status: "awake", snapshotId: null })
+    expect(vm.files.has("/run/sbx/boot.sh")).toBe(true)
+
+    await go(engine.sleep("api"))
+    expect(store.get("api")).toMatchObject({ status: "asleep", snapshotId: `exe:${vm.name}`, snapshotHistory: [] })
+    expect(vm.status).toBe("paused")
+
+    await go(engine.up("api"))
+    expect(store.get("api")!.status).toBe("awake")
+    expect(fake.sandboxVm("api")).toBe(vm)
+    expect(vm.restarts).toBe(1)
+
+    await go(engine.rm("api"))
+    expect(store.get("api")).toBeFalsy()
+    expect(fake.names().filter((n) => n.startsWith("sbx-api"))).toEqual([])
+    expect([...fake.integrations.keys()]).toEqual([])
+    expect([...fake.keys.keys()]).toEqual([])
+  })
+
+  test("what a command prints is given as it comes, so a boot's milestones reach plugins while it boots", async () => {
+    const fake = fakeExe()
+    const { service } = await provider({}, fake)
+    const instance = await create(service)
+    fake.script = (_vm, command) => (command === "echo one; echo two" ? { stdout: "one\ntwo\n" } : undefined)
+    const heard: string[] = []
+    const result = await run(instance.exec("echo one; echo two", { onStdout: (text) => void heard.push(text) }))
+    expect(heard.join("")).toBe("one\ntwo\n")
+    expect(result.stdout).toBe("one\ntwo\n")
+
+    const events: string[] = []
+    const listener: SandboxPlugin = { id: "listener", kind: "feature", bootEvent: (_ctx, _instance, event) => void events.push(event) }
+    const other = fakeExe()
+    other.script = (_vm, command) => (command.includes("cat /run/sbx/state") ? { stdout: "E:ssh:ready\nS:ready\n" } : undefined)
+    const { engine } = await engineOn(other, [listener])
+    await go(engine.up("api"))
+    expect(events).toEqual(["created", "ssh:ready"])
+  })
+
+  test("removing a sandbox that never slept removes its VM, which no snapshot id names yet", async () => {
+    const fake = fakeExe()
+    const { engine } = await engineOn(fake)
+    await go(engine.up("api"))
+    expect(fake.sandboxVm("api")).toBeDefined()
+    await go(engine.rm("api"))
+    expect(fake.sandboxVm("api")).toBeUndefined()
+  })
+
+  test("a sandbox that put itself to sleep is recorded with its VM as the snapshot, and wakes", async () => {
+    const fake = fakeExe()
+    const { engine, store } = await engineOn(fake)
+    await go(engine.up("api"))
+    const vm = fake.sandboxVm("api")!
+    fake.exit(vm.name)
+    await go(engine.check)
+    expect(store.get("api")).toMatchObject({ status: "asleep", snapshotId: `exe:${vm.name}` })
+    expect(said).toContain(`api went to sleep by itself (snapshot exe:${vm.name})`)
+    await go(engine.up("api"))
+    expect(store.get("api")!.status).toBe("awake")
+    expect(vm.status).toBe("running")
+  })
+
+  test("no lifetime limit: a sandbox there doesn't sleep itself ahead of one", async () => {
+    const fake = fakeExe()
+    const { sleep } = await import("../src/plugins/sleep/index.ts")
+    const { engine } = await engineOn(fake, [sleep()])
+    await go(engine.up("api"))
+    expect(fake.sandboxVm("api")!.files.get("/run/sbx/env")).toContain("SBX_SLEEP_LIFETIME_SECONDS='0'")
+    expect((await go(engine.plan("api"))).resources.lifetimeLimit).toBe(false)
+  })
+
+  test("a sandbox made with another provider is refused here, and one made here is refused there", async () => {
+    const fake = fakeExe()
+    const store = new state.Store(":memory:")
+    const here = await engineOn(fake, [], store)
+    await go(here.engine.up("api"))
+    await go(here.engine.sleep("api"))
+    const { fakeProvider } = await import("./fake-provider.ts")
+    const other = fakeProvider({ name: "modal" })
+    const there = await Effect.runPromise(
+      makeEngine({ name: "test", base: "test", dir: "/nonexistent", provider: other.definition, plugins: [], settings: SETTINGS, shared: false, source: "" }, store).pipe(Effect.provide(other.layer)),
+    )
+    const message = "api was made with the exe provider, and profile test now uses modal: use and remove it with the profile's provider set back to exe"
+    for (const command of [there.up("api"), there.sleep("api"), there.rm("api"), there.run("api", "true")]) {
+      const exit = await Effect.runPromiseExit(command.pipe(Effect.provideService(Clock.Clock, quick)))
+      expect(Exit.isFailure(exit) && (Cause.squash(exit.cause) as Error).message).toBe(message)
+    }
+    // Looking at what is awake doesn't ask the wrong provider about it.
+    await go(there.check)
+    expect(other.timeline).toEqual([])
+    expect(fake.sandboxVm("api")).toBeDefined()
+  })
+})
+
+test("words: a lobby command is split the way a shell would", () => {
+  expect(words("integrations add http-proxy --name=x --header='Authorization:Bearer a b' --comment='it'\\''s'")).toEqual(["integrations", "add", "http-proxy", "--name=x", "--header=Authorization:Bearer a b", "--comment=it's"])
+})

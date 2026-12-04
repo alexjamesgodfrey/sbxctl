@@ -124,13 +124,15 @@ const fakeAwsCli = (state: { oidcProviders?: string[]; roles?: Record<string, { 
         return ok({ UserId: "AIDAEXAMPLE", Account: account, Arn: `arn:aws:iam::${account}:user/admin` })
       case "iam list-open-id-connect-providers":
         return ok({ OpenIDConnectProviderList: oidcProviders.map((Arn) => ({ Arn })) })
+      case "iam add-client-id-to-open-id-connect-provider":
+        return oidcProviders.includes(option("--open-id-connect-provider-arn")) ? ok() : { code: 254, stdout: "", stderr: "\nAn error occurred (NoSuchEntity)\n" }
       case "iam create-open-id-connect-provider":
         oidcProviders.push(`arn:aws:iam::${account}:oidc-provider/${option("--url").replace("https://", "")}`)
         return ok({ OpenIDConnectProviderArn: oidcProviders.at(-1) })
       case "iam get-role": {
         if (state.denyGetRole) return { code: 254, stdout: "", stderr: "\nAn error occurred (AccessDenied) when calling the GetRole operation: not allowed\n" }
         const role = roles[option("--role-name")]
-        return role ? ok({ Role: { RoleName: option("--role-name"), Arn: role.Arn } }) : { code: 254, stdout: "", stderr: "\nAn error occurred (NoSuchEntity) when calling the GetRole operation: The role cannot be found.\n" }
+        return role ? ok({ Role: { RoleName: option("--role-name"), Arn: role.Arn, ...(role.trust ? { AssumeRolePolicyDocument: role.trust } : {}) } }) : { code: 254, stdout: "", stderr: "\nAn error occurred (NoSuchEntity) when calling the GetRole operation: The role cannot be found.\n" }
       }
       case "iam create-role": {
         const Arn = `arn:aws:iam::${account}:role/${option("--role-name")}`
@@ -444,7 +446,7 @@ describe("aws-setup", () => {
     )
 
     expect(cli.operations()).toEqual([
-      "sts get-caller-identity", "iam list-open-id-connect-providers", "iam get-role", "iam update-assume-role-policy", "iam attach-role-policy", "iam attach-role-policy",
+      "sts get-caller-identity", "iam list-open-id-connect-providers", "iam get-role", "iam add-client-id-to-open-id-connect-provider", "iam update-assume-role-policy", "iam attach-role-policy", "iam attach-role-policy",
     ])
     expect(cli.roles["sbx-acme-dev"]!.trust).toEqual(expectedTrust(IDENTITY.subjects))
     expect(cli.attached).toEqual([
@@ -457,6 +459,27 @@ describe("aws-setup", () => {
     // Already configured: nothing to add to the configuration.
     expect(said.join("\n")).toContain(`already uses ${ROLE}`)
     expect(printed).toBe("")
+  })
+
+  test("a role that an earlier run set up for another provider keeps trusting that one too: a profile can change provider and back", async () => {
+    const { ctx, said } = fakeProfile()
+    const modal = {
+      Sid: "SbxEdgeSidecarsOnly", Effect: "Allow", Principal: { Federated: "arn:aws:iam::123456789012:oidc-provider/oidc.modal.com" }, Action: "sts:AssumeRoleWithWebIdentity",
+      Condition: { StringEquals: { "oidc.modal.com:aud": "oidc.modal.com" }, StringLike: { "oidc.modal.com:sub": ["modal:workspace_id:w:*"] } },
+    }
+    // Not sbx's own: a statement someone added by hand is not carried over, as before.
+    const byHand = { Sid: "Mine", Effect: "Allow", Principal: { AWS: "arn:aws:iam::123456789012:root" }, Action: "sts:AssumeRole" }
+    const cli = fakeAwsCli({
+      oidcProviders: ["arn:aws:iam::123456789012:oidc-provider/oidc.example.com"],
+      roles: { "sbx-acme-dev": { Arn: ROLE, trust: { Version: "2012-10-17", Statement: [modal, byHand] } } },
+    })
+    await quiet(() => invoke(plugin({ roleArn: ROLE }, cli.exec), "aws-setup", ["--aws-profile", "admin"], ctx))
+    expect(cli.roles["sbx-acme-dev"]!.trust).toEqual({ ...expectedTrust(IDENTITY.subjects), Statement: [...expectedTrust(IDENTITY.subjects).Statement, { ...modal, Sid: "SbxEdgeSidecarsOnly2" }] })
+    expect(said.join("\n")).toContain("role sbx-acme-dev exists; trust policy brought up to date (it still trusts oidc.modal.com too)")
+
+    // Run again with the same provider: its own statement is replaced, not doubled.
+    await quiet(() => invoke(plugin({ roleArn: ROLE }, cli.exec), "aws-setup", ["--aws-profile", "admin"], ctx))
+    expect((cli.roles["sbx-acme-dev"]!.trust as { Statement: unknown[] }).Statement).toHaveLength(2)
   })
 
   test("--role-name wins over the configured role and the profile's default", async () => {

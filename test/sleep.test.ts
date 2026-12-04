@@ -110,7 +110,9 @@ describe("the rule", () => {
   const near = (seconds: number, expected: number) => expect(Math.abs(seconds - expected)).toBeLessThanOrEqual(3)
 
   test("for `sbx activity`, what was in use comes first, then the answer", () => {
-    expect(verdict([`claude ${now() - 9000}`, "t3 busy"], { args: ["--sources"] }).stdout).toBe(`claude ${now() - 9000}\nt3 busy\nverdict: busy 0 t3 1800\n`)
+    // One reading of the clock: the script takes a moment, and a second may tick over meanwhile.
+    const used = now() - 9000
+    expect(verdict([`claude ${used}`, "t3 busy"], { args: ["--sources"] }).stdout).toBe(`claude ${used}\nt3 busy\nverdict: busy 0 t3 1800\n`)
   })
 
   test("something in use right now: busy, whatever else is old", () => {

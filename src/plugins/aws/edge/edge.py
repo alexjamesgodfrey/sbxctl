@@ -1,8 +1,9 @@
 """sbx edge sidecar: AWS credentials at the network boundary.
 
-Runs in a Modal sidecar container that holds the AWS credentials: preferably an IAM role it
-assumes with its own Modal OIDC identity (so no AWS key is stored anywhere), or static keys from
-a Modal Secret. The main container never has either: its SDKs sign requests with placeholder keys, and this process
+Runs in a sidecar of the sandbox (a Modal sidecar container, or the provider's equivalent) that
+holds the AWS credentials: preferably an IAM role it assumes with the identity token the
+provider gives the sidecar (so no AWS key is stored anywhere), or static keys from a provider
+secret. The main container never has either: its SDKs sign requests with placeholder keys, and this process
 
   1. receives connections for intercepted domains (default *.amazonaws.com): the main
      container resolves those names to this sidecar (libnss_sbx + /etc/hosts);
@@ -241,7 +242,7 @@ def parse_assume_role(xml_text: str) -> tuple[str, str, str, dt.datetime]:
 
 class Credentials:
     """Either static keys from the environment, or (preferred) an IAM role assumed with this
-    sidecar's Modal OIDC identity token, refreshed before it expires. No long-lived AWS key exists."""
+    sidecar's OIDC identity token, refreshed before it expires. No long-lived AWS key exists."""
 
     def __init__(self) -> None:
         self.role = os.environ.get("AWS_ROLE_ARN") or None
@@ -265,7 +266,9 @@ class Credentials:
         return self.akid, self.secret, self.token  # type: ignore[return-value]
 
     async def _assume(self, session: ClientSession) -> None:
-        path = os.environ.get("MODAL_IDENTITY_TOKEN_FILE")
+        # The provider says where this sidecar's identity token is: a file it keeps fresh
+        # (SBX_IDENTITY_TOKEN_FILE), or Modal's own variables.
+        path = os.environ.get("SBX_IDENTITY_TOKEN_FILE") or os.environ.get("MODAL_IDENTITY_TOKEN_FILE")
         token = open(path).read().strip() if path and os.path.exists(path) else os.environ["MODAL_IDENTITY_TOKEN"]
         form = {
             "Action": "AssumeRoleWithWebIdentity", "Version": "2011-06-15", "RoleArn": self.role,

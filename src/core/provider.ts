@@ -39,10 +39,17 @@ export interface ProviderInstance {
   /** Snapshot the filesystem, with no expiry. Returns the snapshot's id. */
   readonly snapshot: Effect.Effect<string, SbxError>
   readonly terminate: Effect.Effect<void, SbxError>
+  /**
+   * Stop it and keep nothing of it: for a sandbox that is being removed. Only a provider whose
+   * snapshot of an instance is the instance itself (a paused VM) has this, because there
+   * `terminate` alone would leave that VM behind. Without it the engine uses `terminate`.
+   */
+  readonly destroy?: Effect.Effect<void, SbxError>
   /** Public URL of a published port (capability `tunnels`). */
   readonly tunnelUrl: (port: number) => Effect.Effect<string, SbxError>
-  /** A token for one client through the provider's proxy to `port` (capability `connectTokens`). */
-  readonly connectToken: (port: number, metadata: string) => Effect.Effect<{ readonly url: string; readonly token: string }, SbxError>
+  /** A token for one client through the provider's proxy to `port` (capability `connectTokens`).
+   * The client sends it as `Bearer <token>` in `header` (default `Authorization`). */
+  readonly connectToken: (port: number, metadata: string) => Effect.Effect<{ readonly url: string; readonly token: string; readonly header?: string }, SbxError>
   /** Run a shell command in a sidecar of the instance (capability `sidecars`). */
   readonly sidecarExec: (sidecar: string, command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Effect.Effect<ExecResult, SbxError>
 }
@@ -54,6 +61,12 @@ export interface SandboxProviderShape {
   /** The provider-side grouping instances are created in (a Modal app). */
   readonly app: string
   readonly capabilities: ReadonlySet<Capability>
+  /**
+   * false: an instance runs until it is stopped, and a request's `timeoutSeconds` is not a limit
+   * (a VM that is paused and resumed). Left out or true: the provider stops an instance after
+   * `timeoutSeconds`, so a sandbox puts itself to sleep shortly before.
+   */
+  readonly lifetimeLimit?: boolean
   /** Do the credentials work? */
   readonly check: Effect.Effect<void, SbxError>
   readonly create: (request: CreateRequest, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<ProviderInstance, SbxError | NameInUse>

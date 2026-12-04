@@ -59,9 +59,20 @@ export interface CachedToken {
   readonly instance: string
   readonly url: string
   readonly token: string
+  /** The header the provider's proxy reads the token from; `Authorization` when left out. */
+  readonly header?: string
 }
 
-/** Seconds until a connect token expires (it is a JWT); 0 when it can't be read. */
+/** A connect token as it is kept for the next connection. */
+export const cachedToken = (instance: string, made: { readonly url: string; readonly token: string; readonly header?: string }): CachedToken => ({
+  instance,
+  url: made.url,
+  token: made.token,
+  ...(made.header ? { header: made.header } : {}),
+})
+
+/** Seconds until a connect token expires (its second part is JSON with `exp`, as in a JWT); 0
+ * when it can't be read. */
 export const secondsLeft = (token: string) => {
   try {
     const claims = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString()) as { exp?: number }
@@ -72,9 +83,9 @@ export const secondsLeft = (token: string) => {
 }
 
 /** Carry stdin and stdout over the WebSocket. "refused" when it never opened. */
-export const carry = (url: string, token: string) =>
+export const carry = (url: string, token: string, header = "Authorization") =>
   new Promise<"done" | "refused">((resolve) => {
-    const ws = new WebSocket(url.replace(/^http/, "ws"), { headers: { Authorization: `Bearer ${token}` } } as unknown as string[])
+    const ws = new WebSocket(url.replace(/^http/, "ws"), { headers: { [header]: `Bearer ${token}` } } as unknown as string[])
     ws.binaryType = "arraybuffer"
     let opened = false
     const out = Bun.stdout.writer()
@@ -100,7 +111,7 @@ export const carry = (url: string, token: string) =>
 export const tryCachedProxy = async (name: string): Promise<boolean> => {
   const cached = readJson<CachedToken | null>(tokenPath(name), null)
   if (!cached || secondsLeft(cached.token) <= 300) return false
-  return (await carry(cached.url, cached.token)) === "done"
+  return (await carry(cached.url, cached.token, cached.header)) === "done"
 }
 
 /** Fast path for `ssh-forward`: run the initial SSH tunnel immediately when `SBX_FORWARD_READY=1` is passed,

@@ -121,7 +121,8 @@ export interface Plan {
   readonly profile: string
   readonly provider: string
   readonly image: { readonly base: string; readonly steps: ReadonlyArray<{ id: string; commands: ReadonlyArray<string> }> }
-  readonly resources: { cpu: number; memoryMiB: number; timeoutHours: number; region?: string }
+  /** `lifetimeLimit` false: the provider has no limit, and `timeoutHours` applies to nothing. */
+  readonly resources: { cpu: number; memoryMiB: number; timeoutHours: number; lifetimeLimit: boolean; region?: string }
   readonly spec: SandboxSpec
   readonly guest: { readonly env: Readonly<Record<string, string>>; readonly oneShot: ReadonlyArray<string>; readonly files: ReadonlyArray<string> }
 }
@@ -140,6 +141,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         description: provider.description,
         app: provider.app,
         capabilities: provider.capabilities,
+        lifetimeLimit: provider.lifetimeLimit !== false,
         hasSecret: (name) => promise(provider.hasSecret(name)),
         putSecret: (name, values) => promise(provider.putSecret(name, values)),
         readSecret: (name) => promise(provider.readSecret(name)),
@@ -214,6 +216,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const eachSoft = (label: string, run: (plugin: SandboxPlugin) => Effect.Effect<unknown, SbxError> | undefined) =>
       each((plugin) => run(plugin)?.pipe(Effect.catch((e) => Effect.sync(() => say(`warning: ${label}: ${e.message}`)))))
 
+    /**
+     * A sandbox stays with the provider it was made with: its snapshots and its instance are
+     * that provider's. The name of another provider, when the profile has changed to one since.
+     */
+    const madeElsewhere = (sandbox: Sandbox) => {
+      const made = notes(sandbox.name).get().provider
+      return typeof made === "string" && made !== provider.name ? made : null
+    }
+    const elsewhere = (sandbox: Sandbox, made: string) =>
+      fail(`${sandbox.name} was made with the ${made} provider, and profile ${profile.name} now uses ${provider.name}: use and remove it with the profile's provider set back to ${made}`)
+
     const need = (name: string) =>
       Effect.gen(function* () {
         // In a shared profile someone else may have made, woken or removed it since we looked.
@@ -221,6 +234,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const sandbox = store.get(name)
         if (!sandbox) return yield* fail(`no sandbox named ${name}`)
         if (sandbox.profile !== profile.name) return yield* fail(`${name} belongs to profile ${sandbox.profile}, not ${profile.name}`)
+        const made = madeElsewhere(sandbox)
+        if (made) return yield* elsewhere(sandbox, made)
         return sandbox
       })
     const running = (sandbox: Sandbox) => (sandbox.instanceId ? provider.find(sandbox.instanceId) : Effect.succeed(null))
@@ -443,9 +458,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           // Fail before creating anything if a plugin can't do its part (e.g. join its tailnet).
           yield* each((p) => p.preflight && lift(p.id, () => p.preflight!(pctx)))
           sandbox = store.create(name, profile.name, repo, options.branch ?? null, `/work/${repoDirname(repo)}`, { owner: me(), kind: options.kind ?? "dev" })
+          notes(name).set({ provider: provider.name })
           say(`created sandbox ${name} in profile ${profile.name}`)
         } else if (sandbox.profile !== profile.name) {
           return yield* fail(`${name} belongs to profile ${sandbox.profile}, not ${profile.name}`)
+        } else if (madeElsewhere(sandbox)) {
+          return yield* elsewhere(sandbox, madeElsewhere(sandbox)!)
         } else if (options.repo && repoUrl(options.repo) !== sandbox.repo) {
           return yield* fail(`${name} already exists for ${sandbox.repo}; pick another name or \`sbx rm ${name}\``)
         }
@@ -693,7 +711,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (instance) {
           yield* eachSoft("before removal", (p) => p.beforeSleep && lift(p.id, () => p.beforeSleep!(wctx(p, sandbox), handle(instance))))
           yield* sharing.holding(name)
-          yield* instance.terminate
+          // Where the instance is its own snapshot, stopping it would leave it behind.
+          yield* options.keepSnapshot || !instance.destroy ? instance.terminate : instance.destroy
           // The provider snapshots it on the way out all the same: wait briefly for that, to delete it.
           yield* Effect.ignore(provider.discardExitSnapshot(instance.id).pipe(Effect.retry({ times: 6, schedule: Schedule.spaced("3 seconds") })))
         }
@@ -756,7 +775,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const check = Effect.gen(function* () {
       // A teammate may have woken a sandbox this machine never saw.
       yield* sync
-      const awake = store.all().filter((s) => s.status === "awake" && s.profile === profile.name)
+      const awake = store.all().filter((s) => s.status === "awake" && s.profile === profile.name && !madeElsewhere(s))
       yield* Effect.forEach(
         awake,
         (listed) =>
@@ -813,7 +832,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           profile: profile.name,
           provider: provider.description,
           image: { base: image.base, steps: orderedSteps(image).map((s) => ({ id: s.id, commands: s.commands })) },
-          resources: { cpu: settings.cpu, memoryMiB: settings.memoryMiB, timeoutHours: settings.timeoutHours, ...(settings.region ? { region: settings.region } : {}) },
+          resources: { cpu: settings.cpu, memoryMiB: settings.memoryMiB, timeoutHours: settings.timeoutHours, lifetimeLimit: provider.lifetimeLimit !== false, ...(settings.region ? { region: settings.region } : {}) },
           spec,
           guest: { env: bundle.env, oneShot: bundle.secretNames, files: [...bundle.files.keys()].sort() },
         }
@@ -837,7 +856,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         findings.push({ level: "info", label: `shared: its sandboxes are kept in ${provider.description}'s registry. Everyone who uses the profile sees them, and acts with the credentials stored there` })
       }
       if (!plugins.some((p) => p.id === "sleep")) {
-        findings.push({ level: "info", label: "idle sleep: off (add the sleep plugin). Sandboxes sleep by `sbx sleep` or at the lifetime limit" })
+        findings.push({ level: "info", label: `idle sleep: off (add the sleep plugin). Sandboxes sleep by \`sbx sleep\`${provider.lifetimeLimit !== false ? " or at the lifetime limit" : ""}` })
       }
       findings.push({ level: "info", label: `sandbox: ${settings.cpu} CPU, ${settings.memoryMiB} MiB; plugins: ${plugins.map((p) => p.id).join(", ")}` })
       return findings

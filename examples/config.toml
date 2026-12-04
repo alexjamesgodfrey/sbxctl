@@ -21,6 +21,14 @@ tailnet_forwards = ["model-host.example.ts.net:8318"]
 profile = "acme"                                # a profile in ~/.modal.toml
 environment = "dev"
 
+# Or exe.dev as the sandbox provider (README, "exe.dev"). With both sections, the profile says
+# which one runs its sandboxes: `provider = "exe"` in [profiles.work] is all it takes to change.
+# [profiles.work]
+# provider = "exe"
+# [profiles.work.exe]
+# ssh_key = "~/.ssh/exe_dev_sbx"                # a key registered with your exe.dev account
+# llm = false                                   # exe.dev's model gateway: off every VM of the account
+
 [profiles.work.sandbox]
 repo = "acme/app"                               # default for `sbx up NAME -p work`
 docker = true                                   # Docker in every sandbox; also selects runtime = "vm"
