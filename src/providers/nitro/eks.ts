@@ -88,6 +88,129 @@ export const createEksBackend = (
     await applyManifest({ apiVersion: "v1", kind: "Namespace", metadata: { name: eks.namespace, labels: { "sbxctl.dev/app": config.app } } }, false)
   }
 
+  let csiDriverPromise: Promise<string> | undefined
+  const detectEbsCsiDriver = () =>
+    (csiDriverPromise ??= kubectl(["get", "csidriver", "ebs.csi.eks.amazonaws.com", "-o", "name"], { namespace: false })
+      .then((r) => (r.code === 0 ? "ebs.csi.eks.amazonaws.com" : "ebs.csi.aws.com"))
+      .catch(() => "ebs.csi.aws.com"))
+
+  let storageClassPromise: Promise<string> | undefined
+  const ensureStorageClass = () =>
+    (storageClassPromise ??= (async () => {
+      const csiDriver = await detectEbsCsiDriver()
+      const sc = await kubectl(["get", "storageclass", eks.storageClass, "-o", "name"], { namespace: false })
+      if (sc.code !== 0) {
+        await applyManifest(
+          {
+            apiVersion: "storage.k8s.io/v1",
+            kind: "StorageClass",
+            metadata: { name: eks.storageClass, labels: { "sbxctl.dev/app": config.app } },
+            provisioner: csiDriver,
+            volumeBindingMode: "WaitForFirstConsumer",
+            reclaimPolicy: "Delete",
+            allowVolumeExpansion: true,
+            parameters: { type: "gp3", encrypted: "true" },
+          },
+          false,
+        )
+      }
+      return csiDriver
+    })().catch((cause) => {
+      storageClassPromise = undefined
+      throw cause
+    }))
+
+  const pickAvailabilityZone = async (): Promise<string> => {
+    const nodesRes = await kubectl(["get", "nodes", "-o", "json"], { namespace: false })
+    if (nodesRes.code === 0) {
+      try {
+        const nodes = JSON.parse(nodesRes.stdout) as { items?: Array<{ metadata?: { labels?: Record<string, string> } }> }
+        for (const n of nodes.items ?? []) {
+          const zone = n.metadata?.labels?.["topology.kubernetes.io/zone"]
+          if (zone) return zone
+        }
+      } catch {
+        // Fall through to cluster subnet lookup when nodes aren't up yet.
+      }
+    }
+    const cluster = await aws.awsJson<{ cluster?: { resourcesVpcConfig?: { subnetIds?: string[] } } }>([
+      "eks", "describe-cluster", "--name", eks.cluster,
+    ])
+    const subnetId = cluster.cluster?.resourcesVpcConfig?.subnetIds?.[0]
+    if (subnetId) {
+      const sub = await aws.awsJson<{ Subnets?: Array<{ AvailabilityZone?: string }> }>([
+        "ec2", "describe-subnets", "--subnet-ids", subnetId,
+      ])
+      const az = sub.Subnets?.[0]?.AvailabilityZone
+      if (az) return az
+    }
+    return `${config.region}a`
+  }
+
+  const restoreEbsSnapshotVolume = async (
+    snapId: string,
+    sandboxName: string,
+    pvName: string,
+    pvcName: string,
+    csiDriver: string,
+  ): Promise<string> => {
+    const az = await pickAvailabilityZone()
+    const created = await aws.awsJson<{ VolumeId: string }>([
+      "ec2", "create-volume",
+      "--availability-zone", az,
+      "--snapshot-id", snapId,
+      "--volume-type", "gp3",
+      "--size", String(config.diskGiB),
+      "--tag-specifications",
+      `ResourceType=volume,Tags=[{Key=sbxctl:app,Value=${config.app}},{Key=sbxctl:sandbox,Value=${sandboxName}},{Key=eks:eks-cluster-name,Value=${eks.cluster}},{Key=ebs.csi.eks.amazonaws.com/cluster,Value=true},{Key=kubernetes.io/cluster/${eks.cluster},Value=owned}]`,
+    ])
+    const volId = created.VolumeId
+    const deadline = Date.now() + 120_000
+    while (Date.now() < deadline) {
+      const desc = await aws.awsJson<{ Volumes?: Array<{ State?: string }> }>([
+        "ec2", "describe-volumes", "--volume-ids", volId,
+      ])
+      const st = desc.Volumes?.[0]?.State
+      if (st === "available") break
+      if (st === "error" || st === "deleting" || st === "deleted") {
+        throw new SbxError({ message: `restored EBS volume ${volId} entered state ${st}` })
+      }
+      await transport.sleep(1000)
+    }
+    await applyManifest(
+      {
+        apiVersion: "v1",
+        kind: "PersistentVolume",
+        metadata: {
+          name: pvName,
+          labels: { "sbxctl.dev/app": config.app, "sbxctl.dev/sandbox": sandboxName },
+        },
+        spec: {
+          capacity: { storage: `${config.diskGiB}Gi` },
+          accessModes: ["ReadWriteOnce"],
+          persistentVolumeReclaimPolicy: "Delete",
+          storageClassName: eks.storageClass,
+          volumeMode: "Filesystem",
+          csi: { driver: csiDriver, volumeHandle: volId, fsType: "ext4" },
+          nodeAffinity: {
+            required: {
+              nodeSelectorTerms: [
+                {
+                  matchExpressions: [
+                    { key: "topology.kubernetes.io/zone", operator: "In", values: [az] },
+                  ],
+                },
+              ],
+            },
+          },
+          claimRef: { namespace: eks.namespace, name: pvcName },
+        },
+      },
+      false,
+    )
+    return pvName
+  }
+
   const execInPod = async (
     podName: string,
     container: string,
@@ -400,7 +523,8 @@ export const createEksBackend = (
       const hasEgress = spec.egress.length > 0
 
       try {
-        // 1. Provision EBS PVC (fresh or restored from snapshot)
+        // 1. Ensure StorageClass exists and provision EBS PVC (fresh or restored from snapshot)
+        const csiDriver = await ensureStorageClass()
         const pvcName = `${podName}-disk`
         const pvcSpec: Record<string, unknown> = {
           accessModes: ["ReadWriteOnce"],
@@ -410,7 +534,9 @@ export const createEksBackend = (
         if (snapSource?.kind === "vs") {
           pvcSpec.dataSource = { apiGroup: "snapshot.storage.k8s.io", kind: "VolumeSnapshot", name: snapSource.handle }
         } else if (snapSource?.kind === "ebs") {
-          pvcSpec.dataSource = { apiGroup: "", kind: "PersistentVolumeClaim", name: snapSource.handle }
+          const pvName = k8sName(`${pvcName}-pv-${boot}`)
+          await restoreEbsSnapshotVolume(snapSource.handle, request.name, pvName, pvcName, csiDriver)
+          pvcSpec.volumeName = pvName
         }
         await applyManifest({
           apiVersion: "v1",

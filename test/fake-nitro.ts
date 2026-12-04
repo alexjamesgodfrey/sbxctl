@@ -54,6 +54,8 @@ export interface FakeNitro {
   readonly eksClusters: Map<string, { status: string; oidcIssuer: string }>
   readonly runtimeClasses: Set<string>
   readonly namespaces: Set<string>
+  readonly csiDrivers: Set<string>
+  readonly storageClasses: Map<string, Record<string, any>>
   readonly pods: Map<string, FakePod>
   readonly pvcs: Map<string, Record<string, any>>
   readonly pvs: Map<string, Record<string, any>>
@@ -66,6 +68,8 @@ export interface FakeNitro {
   readonly ecsTasks: Map<string, FakeEcsTask>
   readonly ebsVolumes: Map<string, { volumeId: string; snapshotId?: string; sizeGiB: number; deleted: boolean }>
   readonly ebsSnapshots: Map<string, { snapshotId: string; volumeId: string; state: string }>
+  readonly s3Buckets: Set<string>
+  readonly s3Objects: Map<string, string>
   readonly ec2Host: {
     hasNitroDriver: boolean
     hasContainerd: boolean
@@ -117,6 +121,8 @@ export const fakeNitro = (opts: { account?: string } = {}): FakeNitro => {
   ])
   const runtimeClasses = new Set<string>(["isolated-sandbox", "confidential-sandbox"])
   const namespaces = new Set<string>(["default", "sbx"])
+  const csiDrivers = new Set<string>(["ebs.csi.eks.amazonaws.com"])
+  const storageClasses = new Map<string, Record<string, any>>()
   const pods = new Map<string, FakePod>()
   const pvcs = new Map<string, Record<string, any>>()
   const pvs = new Map<string, Record<string, any>>()
@@ -131,6 +137,8 @@ export const fakeNitro = (opts: { account?: string } = {}): FakeNitro => {
   const ecsTasks = new Map<string, FakeEcsTask>()
   const ebsVolumes = new Map<string, { volumeId: string; snapshotId?: string; sizeGiB: number; deleted: boolean }>()
   const ebsSnapshots = new Map<string, { snapshotId: string; volumeId: string; state: string }>()
+  const s3Buckets = new Set<string>()
+  const s3Objects = new Map<string, string>()
   const ec2Host: FakeNitro["ec2Host"] = {
     hasNitroDriver: true,
     hasContainerd: true,
@@ -157,6 +165,8 @@ export const fakeNitro = (opts: { account?: string } = {}): FakeNitro => {
     eksClusters,
     runtimeClasses,
     namespaces,
+    csiDrivers,
+    storageClasses,
     pods,
     pvcs,
     pvs,
@@ -169,6 +179,8 @@ export const fakeNitro = (opts: { account?: string } = {}): FakeNitro => {
     ecsTasks,
     ebsVolumes,
     ebsSnapshots,
+    s3Buckets,
+    s3Objects,
     ec2Host,
     calls,
     dockerBuilds,
@@ -221,6 +233,39 @@ export const fakeNitro = (opts: { account?: string } = {}): FakeNitro => {
 
     if (svc === "sts" && op === "get-caller-identity") {
       return ok(JSON.stringify({ Account: account, Arn: arn, UserId: "AIDAFAKE" }))
+    }
+
+    if (svc === "configure" && op === "export-credentials") {
+      return ok(JSON.stringify({ Version: 1, AccessKeyId: "AKIAFAKE", SecretAccessKey: "fakeSecretKey1234567890", SessionToken: "fakeToken" }))
+    }
+
+    if (svc === "s3api") {
+      const bucket = flagVal(args, "--bucket") ?? ""
+      const key = flagVal(args, "--key") ?? ""
+      if (op === "head-bucket") {
+        return s3Buckets.has(bucket) ? ok("{}") : err("An error occurred (404) when calling the HeadBucket operation: Not Found", 254)
+      }
+      if (op === "create-bucket") {
+        s3Buckets.add(bucket)
+        return ok(JSON.stringify({ Location: `/${bucket}` }))
+      }
+      if (op === "put-public-access-block") {
+        return ok("{}")
+      }
+      if (op === "head-object") {
+        return s3Objects.has(`${bucket}/${key}`) ? ok("{}") : err("An error occurred (404) when calling the HeadObject operation: Not Found", 254)
+      }
+      if (op === "copy-object") {
+        const src = decodeURIComponent(flagVal(args, "--copy-source") ?? "")
+        const val = s3Objects.get(src)
+        if (val === undefined) return err("NoSuchKey", 254)
+        s3Objects.set(`${bucket}/${key}`, val)
+        return ok("{}")
+      }
+      if (op === "delete-object") {
+        s3Objects.delete(`${bucket}/${key}`)
+        return ok("{}")
+      }
     }
 
     if (svc === "secretsmanager") {
@@ -344,7 +389,14 @@ export const fakeNitro = (opts: { account?: string } = {}): FakeNitro => {
       const name = flagVal(args, "--name") ?? ""
       const cluster = eksClusters.get(name)
       if (!cluster) return err("ResourceNotFoundException")
-      return ok(JSON.stringify({ cluster: { name, status: cluster.status, identity: { oidc: { issuer: cluster.oidcIssuer } } } }))
+      return ok(JSON.stringify({
+        cluster: {
+          name,
+          status: cluster.status,
+          identity: { oidc: { issuer: cluster.oidcIssuer } },
+          resourcesVpcConfig: { subnetIds: ["subnet-eks-a"] },
+        },
+      }))
     }
 
     if (svc === "ecs") {
@@ -430,7 +482,19 @@ export const fakeNitro = (opts: { account?: string } = {}): FakeNitro => {
         const plainMatch = /bash -c '([^']*)'/.exec(unwrapped)
         const innerCmd = b64InMatch?.[2] ?? plainMatch?.[1] ?? unwrapped
         const stdin = b64InMatch ? Buffer.from(b64InMatch[1]!, "base64").toString("utf8") : undefined
-        if (state.onExec) res = state.onExec(innerCmd, stdin) ?? ok("")
+        if (innerCmd.includes("/tmp/.sbx-snap-up.tar.gz") && stdin) {
+          try {
+            const url = new URL(stdin.trim())
+            const bucket = url.hostname.split(".s3.")[0]!
+            const key = decodeURIComponent(url.pathname.replace(/^\/+/, ""))
+            s3Objects.set(`${bucket}/${key}`, "fake-tarball")
+            res = ok("")
+          } catch {
+            res = err("invalid snapshot upload URL", 1)
+          }
+        } else if (state.onExec) {
+          res = state.onExec(innerCmd, stdin) ?? ok("")
+        }
         const out = `The Session Manager plugin was started.\nStarting session with SessionId: sess-${++seq}\n${res.stdout}\n${marker}${res.code}\nExiting session with sessionId: sess-${seq}.\n`
         return ok(out, res.stderr)
       }
@@ -460,6 +524,23 @@ export const fakeNitro = (opts: { account?: string } = {}): FakeNitro => {
         if (!vol || vol.deleted) return err("InvalidVolume.NotFound")
         vol.deleted = true
         return ok("{}")
+      }
+      if (op === "create-volume") {
+        const snapshotId = flagVal(args, "--snapshot-id")
+        const sizeGiB = Number(flagVal(args, "--size") ?? "30")
+        const volumeId = `vol-restored-${++seq}`
+        ebsVolumes.set(volumeId, { volumeId, ...(snapshotId ? { snapshotId } : {}), sizeGiB, deleted: false })
+        return ok(JSON.stringify({ VolumeId: volumeId, State: "creating" }))
+      }
+      if (op === "describe-volumes") {
+        const volId = flagVal(args, "--volume-ids") ?? ""
+        const vol = ebsVolumes.get(volId)
+        if (!vol) return err("InvalidVolume.NotFound")
+        return ok(JSON.stringify({ Volumes: [{ VolumeId: vol.volumeId, State: vol.deleted ? "deleted" : "available" }] }))
+      }
+      if (op === "describe-subnets") {
+        const subId = flagVal(args, "--subnet-ids") ?? "subnet-eks-a"
+        return ok(JSON.stringify({ Subnets: [{ SubnetId: subId, AvailabilityZone: `${region}a` }] }))
       }
     }
 
@@ -497,6 +578,16 @@ export const fakeNitro = (opts: { account?: string } = {}): FakeNitro => {
       const name = clean[2]!
       if (kind === "runtimeclass") {
         return runtimeClasses.has(name) ? ok(`runtimeclass.node.k8s.io/${name}`) : err(`Error from server (NotFound): runtimeclasses.node.k8s.io "${name}" not found`)
+      }
+      if (kind === "csidriver" || kind === "csidrivers") {
+        return csiDrivers.has(name) ? ok(`csidriver.storage.k8s.io/${name}`) : err(`Error from server (NotFound): csidrivers.storage.k8s.io "${name}" not found`)
+      }
+      if (kind === "storageclass" || kind === "storageclasses") {
+        const sc = storageClasses.get(name)
+        return sc ? ok(`storageclass.storage.k8s.io/${name}`) : err(`Error from server (NotFound): storageclasses.storage.k8s.io "${name}" not found`)
+      }
+      if (kind === "nodes" || kind === "node") {
+        return ok(JSON.stringify({ apiVersion: "v1", kind: "List", items: [] }))
       }
       if (kind === "namespace") {
         return namespaces.has(name) ? ok(`namespace/${name}`) : err(`Error from server (NotFound): namespaces "${name}" not found`)
@@ -544,11 +635,23 @@ export const fakeNitro = (opts: { account?: string } = {}): FakeNitro => {
         namespaces.add(name)
         return ok(`namespace/${name} created`)
       }
+      if (kind === "storageclass") {
+        storageClasses.set(name, m)
+        return ok(`storageclass.storage.k8s.io/${name} created`)
+      }
+      if (kind === "persistentvolume") {
+        pvs.set(name, m)
+        return ok(`persistentvolume/${name} created`)
+      }
       if (kind === "persistentvolumeclaim") {
-        const pvName = `pv-${++seq}`
-        const volId = `vol-k8s-${seq}`
-        pvs.set(pvName, { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: pvName }, spec: { csi: { volumeHandle: volId } } })
-        pvcs.set(`${mNs}/${name}`, { ...m, spec: { ...m.spec, volumeName: pvName } })
+        if (m.spec?.volumeName && pvs.has(m.spec.volumeName)) {
+          pvcs.set(`${mNs}/${name}`, m)
+        } else {
+          const pvName = `pv-${++seq}`
+          const volId = `vol-k8s-${seq}`
+          pvs.set(pvName, { apiVersion: "v1", kind: "PersistentVolume", metadata: { name: pvName }, spec: { csi: { volumeHandle: volId } } })
+          pvcs.set(`${mNs}/${name}`, { ...m, spec: { ...m.spec, volumeName: pvName } })
+        }
         return ok(`persistentvolumeclaim/${name} created`)
       }
       if (kind === "secret") {

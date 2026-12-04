@@ -34,22 +34,26 @@ export interface NitroEcsOptions {
   readonly cluster: string
   /** ECS Managed Instances capacity provider (with `nitroEnclavesEnabled: true`). */
   readonly capacityProvider: string
-  /** VPC subnets for `awsvpc` task networking. */
+  /** Private/NAT-routed VPC subnets for `awsvpc` task networking (required for SSM/ECR/S3 egress). */
   readonly subnets: ReadonlyArray<string>
   /** VPC security groups for tasks. */
   readonly securityGroups?: ReadonlyArray<string>
-  /** Whether ENIs receive a public IP. Default: "DISABLED". */
+  /** Deprecated: ignored for `MANAGED_INSTANCES` (ECS rejects `assignPublicIp` on that launch type). */
   readonly assignPublicIp?: "ENABLED" | "DISABLED"
-  /** IAM execution role ARN (also used as managed EBS volume roleArn). */
+  /** IAM execution role ARN (ECR pull, Secrets Manager, logs). */
   readonly executionRoleArn: string
+  /** Optional IAM task role ARN for the sandbox task (e.g. SSM permissions for ECS Exec). */
+  readonly taskRoleArn?: string
+  /** Optional S3 bucket for ECS sandbox snapshots. Default: `${appPrefix}-snapshots-${account}-${region}`. */
+  readonly snapshotBucket?: string
+  /** Optional Amazon EFS file system ID mounted at `/sbx-disk` (`transitEncryption: "ENABLED"`). */
+  readonly efsFileSystemId?: string
   /** Optional IAM task role ARN for sidecar tasks. */
   readonly sidecarTaskRoleArn?: string
   /** OIDC issuer URL if configured for ECS task/sidecar identity federation. */
   readonly oidcIssuer?: string
   /** Base64-encoded attestation policy envelope (required when isolation = "confidential"). */
   readonly attestationPolicy?: string
-  /** EBS volume type for managed EBS volumes. Default: "gp3". */
-  readonly volumeType?: string
 }
 
 export interface NitroEc2Options {
@@ -128,10 +132,12 @@ export interface ResolvedNitroConfig {
     readonly securityGroups: ReadonlyArray<string>
     readonly assignPublicIp: "ENABLED" | "DISABLED"
     readonly executionRoleArn: string
+    readonly taskRoleArn?: string
+    readonly snapshotBucket?: string
+    readonly efsFileSystemId?: string
     readonly sidecarTaskRoleArn?: string
     readonly oidcIssuer?: string
     readonly attestationPolicy?: string
-    readonly volumeType: string
   }
   readonly ec2?: {
     readonly host: string
@@ -249,7 +255,7 @@ export const resolveNitroOptions = (options: NitroOptions): ResolvedNitroConfig 
     if (!ecs?.cluster) throw new SbxError({ message: "nitro (ecs): needs ecs.cluster" })
     if (!ecs.capacityProvider) throw new SbxError({ message: "nitro (ecs): needs ecs.capacityProvider (an ECS Managed Instances capacity provider with nitroEnclavesEnabled)" })
     if (!ecs.subnets?.length) throw new SbxError({ message: "nitro (ecs): needs ecs.subnets (at least one VPC subnet for awsvpc networking)" })
-    if (!ecs.executionRoleArn) throw new SbxError({ message: "nitro (ecs): needs ecs.executionRoleArn (IAM role for ECS task execution and managed EBS volumes)" })
+    if (!ecs.executionRoleArn) throw new SbxError({ message: "nitro (ecs): needs ecs.executionRoleArn (IAM role for ECS task execution)" })
     if (isolation === "confidential" && !ecs.attestationPolicy) {
       throw new SbxError({ message: "nitro (ecs): confidential isolation requires ecs.attestationPolicy (generated with ecs-nitro-sandbox-genpolicy)" })
     }
@@ -277,10 +283,12 @@ export const resolveNitroOptions = (options: NitroOptions): ResolvedNitroConfig 
         securityGroups: [...(ecs.securityGroups ?? [])],
         assignPublicIp,
         executionRoleArn: ecs.executionRoleArn,
+        ...(ecs.taskRoleArn ? { taskRoleArn: ecs.taskRoleArn } : {}),
+        ...(ecs.snapshotBucket ? { snapshotBucket: ecs.snapshotBucket } : {}),
+        ...(ecs.efsFileSystemId ? { efsFileSystemId: ecs.efsFileSystemId } : {}),
         ...(ecs.sidecarTaskRoleArn ? { sidecarTaskRoleArn: ecs.sidecarTaskRoleArn } : {}),
         ...(ecs.oidcIssuer ? { oidcIssuer: ecs.oidcIssuer } : {}),
         ...(ecs.attestationPolicy ? { attestationPolicy: ecs.attestationPolicy } : {}),
-        volumeType: ecs.volumeType || "gp3",
       },
     }
   }

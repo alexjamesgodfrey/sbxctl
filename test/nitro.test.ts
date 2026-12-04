@@ -313,6 +313,20 @@ describe("EKS Nitro Sandboxes backend", () => {
     const snapId = await run(inst.snapshot)
     expect(parseNitroSnapshotId(snapId)?.kind).toBe("ebs")
     expect(fake.ebsSnapshots.size).toBe(1)
+
+    // Waking restores the EC2 snapshot via create-volume + static CSI PV
+    await run(inst.terminate)
+    const woken = await create(service, { image: { snapshot: snapId } })
+    const wokenPod = parseNitroInstanceId(woken.id)!.target
+    const wokenPvc = fake.pvcs.get(`sbx/${wokenPod}-disk`)!
+    expect(wokenPvc.spec.dataSource).toBeUndefined()
+    expect(typeof wokenPvc.spec.volumeName).toBe("string")
+    const pv = fake.pvs.get(wokenPvc.spec.volumeName)!
+    expect(pv.spec.csi.driver).toBe("ebs.csi.eks.amazonaws.com")
+    expect(pv.spec.csi.volumeHandle).toMatch(/^vol-restored-/)
+    expect(pv.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values).toEqual(["us-west-2a"])
+
+    await run(woken.terminate)
     await run(service.deleteSnapshot(snapId))
     expect(fake.ebsSnapshots.size).toBe(0)
   })
@@ -345,8 +359,11 @@ describe("ECS Managed Instances Nitro Sandboxes backend", () => {
     expect(parseEcsExecOutput(raw, "__SBX_EC_1234__:")).toEqual({ code: 7, stdout: "hello world" })
   })
 
-  test("creates MANAGED_INSTANCES tasks with ISOLATED_SANDBOX, EBS volume, exec, snapshot, and self-sleep", async () => {
-    const { fake, service } = await makeService(ecsOpts)
+  test("creates MANAGED_INSTANCES tasks with ISOLATED_SANDBOX, S3 presigned snapshots, exec, and self-sleep", async () => {
+    const { fake, service } = await makeService({
+      ...ecsOpts,
+      ecs: { ...ecsOpts.ecs!, taskRoleArn: "arn:aws:iam::123456789012:role/ecsTask" },
+    })
     await run(service.check)
     await run(service.putSecret("sbx-api", { API_KEY: "secret-val" }))
 
@@ -362,12 +379,15 @@ describe("ECS Managed Instances Nitro Sandboxes backend", () => {
     const task = fake.ecsTasks.get(parsed.target)!
     expect(task.definition.requiresCompatibilities).toEqual(["MANAGED_INSTANCES"])
     expect(task.definition.networkMode).toBe("awsvpc")
+    expect(task.definition.taskRoleArn).toBe("arn:aws:iam::123456789012:role/ecsTask")
     expect(task.definition.trustedExecutionConfiguration).toEqual({ isolationMode: "ISOLATED_SANDBOX" })
-    expect(task.volumeConfig?.managedEBSVolume.terminationPolicy.deleteOnTermination).toBe(false)
+    // ECS sandbox isolation modes forbid configuredAtLaunch EBS volumes
+    expect(task.definition.volumes).toBeUndefined()
 
     // Egress secrets are not in the sandbox task definition
     const sandboxEnv = JSON.stringify(task.definition.containerDefinitions[0])
     expect(sandboxEnv).not.toContain("secret-val")
+    expect(sandboxEnv).toContain("SBX_EXIT_SNAPSHOT_PUT_URL")
 
     fake.onExec = (_cmd, stdin) => ({ code: 0, stdout: `echo:${stdin ?? "none"}`, stderr: "" })
     const res = await run(inst.exec("cat", { stdin: "hi-ecs" }))
@@ -378,27 +398,42 @@ describe("ECS Managed Instances Nitro Sandboxes backend", () => {
     expect(secondsLeft(ct.token)).toBeGreaterThan(3500)
 
     const snapId = await run(inst.snapshot)
+    const snapParsed = parseNitroSnapshotId(snapId)!
+    expect(snapParsed.kind).toBe("s3")
+    expect(fake.s3Objects.has(snapParsed.handle)).toBe(true)
+
     await run(inst.terminate)
     expect(fake.ecsTasks.get(parsed.target)!.lastStatus).toBe("STOPPED")
 
     const woken = await create(service, { image: { snapshot: snapId } })
     const wokenParsed = parseNitroInstanceId(woken.id)!
     const wokenTask = fake.ecsTasks.get(wokenParsed.target)!
-    expect(wokenTask.volumeConfig?.managedEBSVolume.snapshotId).toBe(parseNitroSnapshotId(snapId)!.handle)
+    const wokenEnv = wokenTask.definition.containerDefinitions[0].environment as Array<{ name: string; value: string }>
+    const getUrl = wokenEnv.find((e) => e.name === "SBX_SNAPSHOT_GET_URL")?.value ?? ""
+    expect(getUrl).toContain("X-Amz-Signature=")
+    expect(getUrl).toContain(snapParsed.handle.split("/").slice(1).join("/"))
 
-    // Self-sleep exitSnapshot
+    // Simulate self-sleep exit upload to exit/<boot>.tar.gz
+    const snapBucket = wokenTask.tags["sbxctl:snap-bucket"]!
+    fake.s3Objects.set(`${snapBucket}/exit/${wokenParsed.boot}.tar.gz`, "exit-tarball")
     wokenTask.lastStatus = "STOPPED"
     const exit = await run(service.exitSnapshot(woken.id, { waitSeconds: 5 }))
     expect("snapshot" in exit).toBe(true)
-    if ("snapshot" in exit) await run(service.deleteSnapshot(exit.snapshot))
+    expect(fake.s3Objects.has(`${snapBucket}/exit/${wokenParsed.boot}.tar.gz`)).toBe(false)
+    if ("snapshot" in exit) {
+      expect(fake.s3Objects.has(parseNitroSnapshotId(exit.snapshot)!.handle)).toBe(true)
+      await run(service.deleteSnapshot(exit.snapshot))
+      expect(fake.s3Objects.has(parseNitroSnapshotId(exit.snapshot)!.handle)).toBe(false)
+    }
     await run(service.deleteSnapshot(snapId))
+    expect(fake.s3Objects.has(snapParsed.handle)).toBe(false)
   })
 
-  test("confidential ECS passes attestationPolicy to trustedExecutionConfiguration", async () => {
+  test("confidential ECS passes attestationPolicy and mounts EFS when configured", async () => {
     const { fake, service } = await makeService({
       ...ecsOpts,
       isolation: "confidential",
-      ecs: { ...ecsOpts.ecs!, attestationPolicy: "BASE64_POLICY_ENVELOPE" },
+      ecs: { ...ecsOpts.ecs!, attestationPolicy: "BASE64_POLICY_ENVELOPE", efsFileSystemId: "fs-0123456789abcdef0" },
     })
     const inst = await create(service)
     const task = fake.ecsTasks.get(parseNitroInstanceId(inst.id)!.target)!
@@ -406,6 +441,12 @@ describe("ECS Managed Instances Nitro Sandboxes backend", () => {
       isolationMode: "CONFIDENTIAL_SANDBOX",
       attestationPolicy: "BASE64_POLICY_ENVELOPE",
     })
+    expect(task.definition.volumes).toEqual([
+      { name: "sbx-disk", efsVolumeConfiguration: { fileSystemId: "fs-0123456789abcdef0", transitEncryption: "ENABLED" } },
+    ])
+    expect(task.definition.containerDefinitions[0].mountPoints).toEqual([
+      { sourceVolume: "sbx-disk", containerPath: "/sbx-disk", readOnly: false },
+    ])
   })
 })
 

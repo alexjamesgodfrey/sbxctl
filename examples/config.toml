@@ -40,8 +40,11 @@ environment = "dev"
 # namespace = "sbx"                             # EKS namespace (default: "sbx")
 # # For ECS Managed Instances:
 # # capacity_provider = "nitro-managed"
-# # subnets = ["subnet-0123456789abcdef0"]
+# # subnets = ["subnet-0123456789abcdef0"]                 # private subnets with NAT/VPC endpoints for SSM/ECR/S3
 # # execution_role_arn = "arn:aws:iam::123456789012:role/ecsTaskExecutionRole"
+# # task_role_arn = "arn:aws:iam::123456789012:role/sbxTaskRole"
+# # snapshot_bucket = "sbx-snapshots-123456789012-us-west-2" # optional; defaults to <app>-snapshots-<account>-<region>
+# # efs_file_system_id = "fs-0123456789abcdef0"                 # optional EFS mount at /sbx-disk
 # # For direct EC2 (`containerd` or `firecracker` over SSH/SSM):
 # # host = "i-0123456789abcdef0"                # or IP/hostname for SSH
 # # ec2_runtime = "containerd"                  # or "firecracker"

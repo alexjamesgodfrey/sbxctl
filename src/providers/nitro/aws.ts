@@ -6,7 +6,7 @@
  * - Connect token HS256 JWT signing (`connectTokens` capability)
  * - Ephemeral EC P-256 CA generation for host/sidecar egress proxies
  */
-import { createHmac, generateKeyPairSync, randomBytes } from "node:crypto"
+import { createHash, createHmac, generateKeyPairSync, randomBytes } from "node:crypto"
 import { spawnSync } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -40,6 +40,11 @@ export interface AwsServices {
   readonly resolveEgressRoutes: (rules: ReadonlyArray<EgressRule>) => Promise<Record<string, ReadonlyArray<readonly [string, string]>>>
   readonly ensureConnectSigningKey: () => Promise<string>
   readonly signConnectToken: (target: string, port: number, metadata: string, ttlSeconds?: number) => Promise<string>
+  readonly ensureSnapshotBucket: (bucketName: string) => Promise<string>
+  readonly presignS3Url: (method: "GET" | "PUT", bucket: string, key: string, expiresSeconds?: number) => Promise<string>
+  readonly s3HeadObject: (bucket: string, key: string) => Promise<boolean>
+  readonly s3CopyObject: (bucket: string, sourceKey: string, destKey: string) => Promise<void>
+  readonly s3DeleteObject: (bucket: string, key: string) => Promise<void>
 }
 
 export interface CaPair {
@@ -366,6 +371,100 @@ export const createAwsServices = (config: ResolvedNitroConfig, transport: NitroT
     return `${header}.${payload}.${sig}`
   }
 
+  // ---------------------------------------------------------------- S3 snapshots & SigV4 presigning
+
+  const ensuredBuckets = new Set<string>()
+  const awsEncode = (value: string, encodeSlash = true) =>
+    encodeURIComponent(value).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`).replace(/%2F/gi, encodeSlash ? "%2F" : "/")
+  const sha256Hex = (data: string) => createHash("sha256").update(data, "utf8").digest("hex")
+  const hmac = (key: Buffer | string, data: string) => createHmac("sha256", key).update(data, "utf8").digest()
+
+  const ensureSnapshotBucket = async (bucketName: string): Promise<string> => {
+    if (ensuredBuckets.has(bucketName)) return bucketName
+    const head = await awsRaw(["s3api", "head-bucket", "--bucket", bucketName], { json: true })
+    if (head.code !== 0) {
+      if (!/404|Not Found|NoSuchBucket/i.test(head.stderr)) {
+        throw formatAwsError(["s3api", "head-bucket"], head.stderr, head.code)
+      }
+      const createArgs = [
+        "s3api", "create-bucket", "--bucket", bucketName,
+        ...(config.region !== "us-east-1" ? ["--create-bucket-configuration", `LocationConstraint=${config.region}`] : []),
+      ]
+      const created = await awsRaw(createArgs, { json: true })
+      if (created.code !== 0 && !/BucketAlreadyOwnedByYou/i.test(created.stderr)) {
+        throw formatAwsError(["s3api", "create-bucket"], created.stderr, created.code)
+      }
+      await awsJson([
+        "s3api", "put-public-access-block", "--bucket", bucketName,
+        "--public-access-block-configuration", "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true",
+      ])
+    }
+    ensuredBuckets.add(bucketName)
+    return bucketName
+  }
+
+  const presignS3Url = async (method: "GET" | "PUT", bucket: string, key: string, expiresSeconds = 900): Promise<string> => {
+    const res = await transport.exec(
+      "aws",
+      ["configure", "export-credentials", "--format", "process", ...(config.awsProfile ? ["--profile", config.awsProfile] : [])],
+      { timeoutMs: 30_000 },
+    )
+    if (res.code !== 0) {
+      throw formatAwsError(["configure", "export-credentials"], res.stderr, res.code)
+    }
+    const creds = JSON.parse(res.stdout) as { AccessKeyId?: string; SecretAccessKey?: string; SessionToken?: string }
+    if (!creds.AccessKeyId || !creds.SecretAccessKey) {
+      throw new SbxError({ message: "aws configure export-credentials did not return AccessKeyId/SecretAccessKey" })
+    }
+    const now = new Date()
+    const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "")
+    const dateStamp = amzDate.slice(0, 8)
+    const credentialScope = `${dateStamp}/${config.region}/s3/aws4_request`
+    const host = `${bucket}.s3.${config.region}.amazonaws.com`
+    const canonicalUri = `/${key.replace(/^\/+/, "").split("/").map((s) => awsEncode(s, true)).join("/")}`
+    const ttl = Math.max(60, Math.min(43_200, Math.floor(expiresSeconds)))
+    const params: Array<[string, string]> = [
+      ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
+      ["X-Amz-Credential", `${creds.AccessKeyId}/${credentialScope}`],
+      ["X-Amz-Date", amzDate],
+      ["X-Amz-Expires", String(ttl)],
+      ...(creds.SessionToken ? [["X-Amz-Security-Token", creds.SessionToken] as [string, string]] : []),
+      ["X-Amz-SignedHeaders", "host"],
+    ]
+    const canonicalQuery = params
+      .map(([k, v]) => [awsEncode(k, true), awsEncode(v, true)] as const)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([k, v]) => `${k}=${v}`)
+      .join("&")
+    const canonicalRequest = `${method}\n${canonicalUri}\n${canonicalQuery}\nhost:${host}\n\nhost\nUNSIGNED-PAYLOAD`
+    const stringToSign = `AWS4-HMAC-SHA256\n${amzDate}\n${credentialScope}\n${sha256Hex(canonicalRequest)}`
+    const kDate = hmac(`AWS4${creds.SecretAccessKey}`, dateStamp)
+    const kRegion = hmac(kDate, config.region)
+    const kService = hmac(kRegion, "s3")
+    const kSigning = hmac(kService, "aws4_request")
+    const signature = hmac(kSigning, stringToSign).toString("hex")
+    return `https://${host}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`
+  }
+
+  const s3HeadObject = async (bucket: string, key: string): Promise<boolean> => {
+    const res = await awsRaw(["s3api", "head-object", "--bucket", bucket, "--key", key], { json: true })
+    if (res.code === 0) return true
+    if (/404|Not Found|NoSuchKey/i.test(res.stderr)) return false
+    throw formatAwsError(["s3api", "head-object"], res.stderr, res.code)
+  }
+
+  const s3CopyObject = async (bucket: string, sourceKey: string, destKey: string): Promise<void> => {
+    const copySource = `${bucket}/${sourceKey.replace(/^\/+/, "").split("/").map((s) => awsEncode(s, true)).join("/")}`
+    await awsJson(["s3api", "copy-object", "--bucket", bucket, "--copy-source", copySource, "--key", destKey])
+  }
+
+  const s3DeleteObject = async (bucket: string, key: string): Promise<void> => {
+    const res = await awsRaw(["s3api", "delete-object", "--bucket", bucket, "--key", key], { json: true })
+    if (res.code !== 0 && !/404|NoSuchKey|Not Found/i.test(res.stderr)) {
+      throw formatAwsError(["s3api", "delete-object"], res.stderr, res.code)
+    }
+  }
+
   return {
     awsJson,
     awsText,
@@ -380,6 +479,11 @@ export const createAwsServices = (config: ResolvedNitroConfig, transport: NitroT
     resolveEgressRoutes,
     ensureConnectSigningKey,
     signConnectToken,
+    ensureSnapshotBucket,
+    presignS3Url,
+    s3HeadObject,
+    s3CopyObject,
+    s3DeleteObject,
   }
 }
 

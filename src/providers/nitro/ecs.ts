@@ -3,9 +3,10 @@
  *
  * Launches each sandbox as an ECS task with `requiresCompatibilities: ["MANAGED_INSTANCES"]`,
  * `networkMode: "awsvpc"`, and `trustedExecutionConfiguration.isolationMode` set to
- * `ISOLATED_SANDBOX` or `CONFIDENTIAL_SANDBOX`. Persistent storage (`/sbx-disk`) uses a
- * `configuredAtLaunch` managed EBS volume with `deleteOnTermination: false` so self-sleep and
- * broker-initiated sleep both preserve the volume long enough to create an EBS snapshot.
+ * `ISOLATED_SANDBOX` or `CONFIDENTIAL_SANDBOX`. Because ECS Managed Instances sandbox isolation
+ * modes do not support `configuredAtLaunch` EBS volumes, persistent state under `/sbx-disk/persist`
+ * is snapshotted and restored via short-lived S3 presigned URLs (no AWS credentials enter the
+ * sandbox), with optional Amazon EFS (`ecs.efsFileSystemId`) for shared `/sbx-disk` mounting.
  */
 import { randomBytes } from "node:crypto"
 import { Effect } from "effect"
@@ -34,7 +35,11 @@ interface EcsTask {
   readonly taskDefinitionArn?: string
   readonly lastStatus?: string
   readonly stoppedReason?: string
-  readonly containers?: ReadonlyArray<{ readonly name?: string; readonly image?: string }>
+  readonly containers?: ReadonlyArray<{
+    readonly name?: string
+    readonly image?: string
+    readonly managedAgents?: ReadonlyArray<{ readonly name?: string; readonly lastStatus?: string }>
+  }>
   readonly attachments?: ReadonlyArray<{
     readonly type?: string
     readonly details?: ReadonlyArray<{ readonly name?: string; readonly value?: string }>
@@ -54,17 +59,22 @@ const taskPrivateIp = (task: EcsTask): string | undefined => {
   return undefined
 }
 
-const taskEbsVolumeId = (task: EcsTask): string | undefined => {
-  for (const att of task.attachments ?? []) {
-    if (att.type === "ebs" || att.type === "AmazonECSManagedEBSVolume") {
-      const found = att.details?.find((d) => d.name === "volumeId")?.value
-      if (found) return found
-    }
-  }
-  return undefined
+const execAgentReady = (task: EcsTask, containerName: string): boolean => {
+  const c = task.containers?.find((item) => item.name === containerName)
+  const agent = c?.managedAgents?.find((a) => a.name === "ExecuteCommandAgent")
+  // Fake or non-agent descriptions may omit managedAgents; treat missing as ready.
+  return !agent || agent.lastStatus === "RUNNING"
 }
 
 const tagValue = (task: EcsTask, key: string) => task.tags?.find((t) => t.key === key)?.value
+
+const splitS3Handle = (handle: string): { readonly bucket: string; readonly key: string } => {
+  const slash = handle.indexOf("/")
+  if (slash <= 0 || slash === handle.length - 1) {
+    throw new SbxError({ message: `invalid ECS S3 snapshot handle: ${handle}` })
+  }
+  return { bucket: handle.slice(0, slash), key: handle.slice(slash + 1) }
+}
 
 /** Strip AWS Session Manager plugin banner lines and extract the exit code marker. */
 export const parseEcsExecOutput = (stdout: string, marker: string): { readonly code: number; readonly stdout: string } => {
@@ -73,7 +83,7 @@ export const parseEcsExecOutput = (stdout: string, marker: string): { readonly c
   let exitCode: number | null = null
   for (const line of lines) {
     if (
-      line.startsWith("The Session Manager plugin was started") ||
+      line.startsWith("The Session Manager plugin ") ||
       line.startsWith("Starting session with SessionId:") ||
       line.startsWith("Exiting session with sessionId:")
     ) {
@@ -102,6 +112,11 @@ export const createEcsBackend = (
   const ecs = config.ecs!
   const isolationMode = config.isolation === "confidential" ? "CONFIDENTIAL_SANDBOX" : "ISOLATED_SANDBOX"
 
+  const resolveSnapshotBucket = async (): Promise<string> => {
+    const name = ecs.snapshotBucket ?? `${config.appPrefix}-snapshots-${(await aws.accountId()).account}-${config.region}`
+    return aws.ensureSnapshotBucket(name)
+  }
+
   const describeTask = async (taskArnOrId: string): Promise<EcsTask | null> => {
     const out = await aws.awsJson<{ tasks?: EcsTask[] }>([
       "ecs", "describe-tasks", "--cluster", ecs.cluster, "--tasks", taskArnOrId, "--include", "TAGS",
@@ -121,12 +136,22 @@ export const createEcsBackend = (
     return desc.tasks ?? []
   }
 
-  const waitTaskRunning = async (taskArn: string, label: string, timeoutMs = 300_000): Promise<EcsTask> => {
+  const waitTaskRunning = async (
+    taskArn: string,
+    label: string,
+    execContainer?: string,
+    timeoutMs = 300_000,
+  ): Promise<EcsTask> => {
     const deadline = Date.now() + timeoutMs
+    let runningSince = 0
     while (Date.now() < deadline) {
       const task = await describeTask(taskArn)
       if (!task) throw new SbxError({ message: `${label} (${taskShortId(taskArn)}) disappeared` })
-      if (task.lastStatus === "RUNNING" && taskPrivateIp(task)) return task
+      if (task.lastStatus === "RUNNING" && taskPrivateIp(task)) {
+        if (!execContainer || execAgentReady(task, execContainer)) return task
+        if (!runningSince) runningSince = Date.now()
+        if (Date.now() - runningSince >= 20_000) return task
+      }
       if (task.lastStatus === "STOPPED") {
         throw new SbxError({ message: `${label} (${taskShortId(taskArn)}) stopped: ${task.stoppedReason ?? "unknown reason"}` })
       }
@@ -177,51 +202,22 @@ export const createEcsBackend = (
       "--region", config.region,
       ...(config.awsProfile ? ["--profile", config.awsProfile] : []),
     ]
-    const res = await transport.exec("aws", args, {
-      timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000,
-      ...(opts?.onStdout ? { onStdout: opts.onStdout } : {}),
-    })
-    if (res.code !== 0) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const res = await transport.exec("aws", args, {
+        timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000,
+        ...(opts?.onStdout ? { onStdout: opts.onStdout } : {}),
+      })
+      if (res.code === 0) {
+        const parsed = parseEcsExecOutput(res.stdout, marker)
+        return { code: parsed.code, stdout: parsed.stdout, stderr: res.stderr }
+      }
+      if (/TargetNotConnectedException/i.test(res.stderr) && attempt < 4) {
+        await transport.sleep(2000)
+        continue
+      }
       return { code: res.code, stdout: res.stdout, stderr: res.stderr }
     }
-    const parsed = parseEcsExecOutput(res.stdout, marker)
-    return { code: parsed.code, stdout: parsed.stdout, stderr: res.stderr }
-  }
-
-  const snapshotVolume = async (volId: string, label: string, imageUri: string): Promise<string> => {
-    const snap = await aws.awsJson<{ SnapshotId: string }>([
-      "ec2", "create-snapshot", "--volume-id", volId, "--description", `sbxctl ${label}`,
-      "--tag-specifications", `ResourceType=snapshot,Tags=[{Key=sbxctl:app,Value=${config.app}},{Key=sbxctl:sandbox,Value=${label}}]`,
-    ])
-    const deadline = Date.now() + 300_000
-    while (Date.now() < deadline) {
-      const desc = await aws.awsJson<{ Snapshots?: Array<{ State?: string; StateMessage?: string }> }>([
-        "ec2", "describe-snapshots", "--snapshot-ids", snap.SnapshotId,
-      ])
-      const st = desc.Snapshots?.[0]
-      if (st?.State === "completed") return formatNitroSnapshotId("ecs", "ebs", snap.SnapshotId, imageUri)
-      if (st?.State === "error") throw new SbxError({ message: `EBS snapshot ${snap.SnapshotId} failed: ${st.StateMessage ?? "unknown"}` })
-      await transport.sleep(1500)
-    }
-    throw new SbxError({ message: `timed out waiting for EBS snapshot ${snap.SnapshotId}` })
-  }
-
-  const deleteVolumeQuietly = async (volId: string | undefined) => {
-    if (!volId) return
-    for (let i = 0; i < 10; i++) {
-      try {
-        await aws.awsJson(["ec2", "delete-volume", "--volume-id", volId])
-        return
-      } catch (cause) {
-        const msg = shortMessage(cause)
-        if (/InvalidVolume\.NotFound/i.test(msg)) return
-        if (/VolumeInUse/i.test(msg)) {
-          await transport.sleep(1500)
-          continue
-        }
-        return
-      }
-    }
+    return { code: 1, stdout: "", stderr: "ecs execute-command failed after retries" }
   }
 
   const stopTasks = async (arns: ReadonlyArray<string>) => {
@@ -230,10 +226,33 @@ export const createEcsBackend = (
     )
   }
 
+  const uploadSnapshotScript = `
+set -eu
+read -r put_url
+sync || true
+mkdir -p /sbx-disk/persist
+tar -czf /tmp/.sbx-snap-up.tar.gz -C /sbx-disk persist
+if command -v curl >/dev/null 2>&1; then
+  curl -fsSL --retry 2 -X PUT -T /tmp/.sbx-snap-up.tar.gz "$put_url"
+else
+  python3 -c '
+import sys, urllib.request
+with open(sys.argv[2], "rb") as f:
+    data = f.read()
+req = urllib.request.Request(sys.argv[1], data=data, method="PUT", headers={"Content-Length": str(len(data))})
+with urllib.request.urlopen(req, timeout=300) as r:
+    if r.status >= 300:
+        sys.exit(1)
+' "$put_url" /tmp/.sbx-snap-up.tar.gz
+fi
+rm -f /tmp/.sbx-snap-up.tar.gz
+`.trim()
+
   const wrap = (
     task: EcsTask,
     boot: string,
     imageUri: string,
+    snapBucket: string,
     sidecarTasks: Readonly<Record<string, string>>,
     companionArns: ReadonlyArray<string>,
     ephemeralSecrets: ReadonlyArray<string>,
@@ -253,21 +272,25 @@ export const createEcsBackend = (
     }),
     snapshot: Effect.tryPromise({
       try: async () => {
-        await execInTask(task.taskArn, "sandbox", "sync", { timeoutSeconds: 60 }).catch(() => undefined)
-        const cur = await describeTask(task.taskArn)
-        const volId = cur ? taskEbsVolumeId(cur) : undefined
-        if (!volId) throw new SbxError({ message: `ECS task ${taskShortId(task.taskArn)} has no attached EBS volume` })
-        return snapshotVolume(volId, tagValue(task, "sbxctl:name") ?? taskShortId(task.taskArn), imageUri)
+        const snapKey = `snapshots/${taskShortId(task.taskArn)}-${rand(4)}.tar.gz`
+        const putUrl = await aws.presignS3Url("PUT", snapBucket, snapKey, 600)
+        const res = await execInTask(task.taskArn, "sandbox", uploadSnapshotScript, { timeoutSeconds: 180, stdin: `${putUrl}\n` })
+        if (res.code !== 0) {
+          throw new SbxError({ message: `failed to archive & upload snapshot (${res.code}): ${(res.stderr || res.stdout).trim().slice(0, 300)}` })
+        }
+        const exists = await aws.s3HeadObject(snapBucket, snapKey)
+        if (!exists) {
+          throw new SbxError({ message: `snapshot object s3://${snapBucket}/${snapKey} was not found after upload` })
+        }
+        return formatNitroSnapshotId("ecs", "s3", `${snapBucket}/${snapKey}`, imageUri)
       },
       catch: (cause) => (cause instanceof SbxError ? cause : new SbxError({ message: `ecs snapshot: ${shortMessage(cause)}`, cause })),
     }),
     terminate: Effect.tryPromise({
       try: async () => {
-        const cur = await describeTask(task.taskArn)
-        const volId = cur ? taskEbsVolumeId(cur) : undefined
         await stopTasks([task.taskArn, ...companionArns])
         await Promise.allSettled(ephemeralSecrets.map((id) => aws.deleteSecretNow(id)))
-        await deleteVolumeQuietly(volId)
+        await aws.s3DeleteObject(snapBucket, `exit/${boot}.tar.gz`).catch(() => undefined)
       },
       catch: (cause) => (cause instanceof SbxError ? cause : new SbxError({ message: `ecs terminate: ${shortMessage(cause)}`, cause })),
     }),
@@ -303,7 +326,6 @@ export const createEcsBackend = (
     awsvpcConfiguration: {
       subnets: [...ecs.subnets],
       ...(ecs.securityGroups.length ? { securityGroups: [...ecs.securityGroups] } : {}),
-      assignPublicIp: ecs.assignPublicIp,
     },
   })
 
@@ -362,7 +384,7 @@ export const createEcsBackend = (
           count: 1,
           capacityProviderStrategy: [{ capacityProvider: ecs.capacityProvider, weight: 1 }],
           networkConfiguration: awsvpcNet(),
-          enableExecuteCommand: true,
+          enableExecuteCommand: Boolean(ecs.sidecarTaskRoleArn),
           tags: [
             { key: "sbxctl:app", value: config.app },
             { key: "sbxctl:parent", value: sandboxName },
@@ -375,7 +397,7 @@ export const createEcsBackend = (
     )
     const created = runOut.tasks?.[0]
     if (!created) throw new SbxError({ message: `ecs run-task for sidecar ${side.name} failed: ${runOut.failures?.[0]?.reason ?? "unknown"}` })
-    const running = await waitTaskRunning(created.taskArn, `sidecar ${side.name}`)
+    const running = await waitTaskRunning(created.taskArn, `sidecar ${side.name}`, ecs.sidecarTaskRoleArn ? side.name : undefined)
     const ip = taskPrivateIp(running)
     if (!ip) throw new SbxError({ message: `sidecar ${side.name} task has no private IP` })
     return { name: side.name, taskArn: running.taskArn, ip }
@@ -391,7 +413,10 @@ export const createEcsBackend = (
       if (!cluster || cluster.status !== "ACTIVE") {
         throw new SbxError({ message: `ECS cluster ${ecs.cluster} is ${cluster?.status ?? "missing"}, not ACTIVE` })
       }
-      if (cluster.capacityProviders?.length && !cluster.capacityProviders.includes(ecs.capacityProvider)) {
+      if (
+        cluster.capacityProviders?.length &&
+        !cluster.capacityProviders.some((cp) => cp === ecs.capacityProvider || cp.endsWith(`/${ecs.capacityProvider}`))
+      ) {
         throw new SbxError({
           message: `ECS cluster ${ecs.cluster} does not list Managed Instances capacity provider "${ecs.capacityProvider}"`,
         })
@@ -410,20 +435,21 @@ export const createEcsBackend = (
       }
 
       let imageUri: string
-      let ebsSnapId: string | undefined
+      let restoreHandle: string | undefined
       if ("snapshot" in request.image) {
         const parsed = parseNitroSnapshotId(request.image.snapshot)
-        if (!parsed || parsed.backend !== "ecs") {
+        if (!parsed || parsed.backend !== "ecs" || parsed.kind !== "s3") {
           throw new SbxError({
             message: `${request.image.snapshot} is not an AWS Nitro (ecs) snapshot: wake this sandbox with its original provider`,
           })
         }
         imageUri = parsed.image
-        ebsSnapId = parsed.handle
+        restoreHandle = parsed.handle
       } else {
         imageUri = await images.ensure(request.image.spec, announceBuild)
       }
 
+      const snapBucket = await resolveSnapshotBucket()
       const sidecarImages = await Promise.all(spec.sidecars.map((s) => images.ensure(s.image, announceBuild)))
       const boot = rand(4)
       const companionArns: string[] = []
@@ -513,6 +539,13 @@ export const createEcsBackend = (
           }
         }
 
+        let snapGetUrl = ""
+        if (restoreHandle) {
+          const src = splitS3Handle(restoreHandle)
+          snapGetUrl = await aws.presignS3Url("GET", src.bucket, src.key, 900)
+        }
+        const exitPutUrl = await aws.presignS3Url("PUT", snapBucket, `exit/${boot}.tar.gz`, 14_400)
+
         const cpuUnits = String(Math.max(256, Math.round(request.cpu * 1024)))
         const launchB64 = Buffer.from(launchSh, "utf8").toString("base64")
         const caB64 = egressCaCert ? Buffer.from(egressCaCert, "utf8").toString("base64") : ""
@@ -524,6 +557,12 @@ export const createEcsBackend = (
           `exec bash /run/sbx-nitro/launch.sh ${request.command.map(sq).join(" ")}`,
         ].join(" && ")
 
+        const environment = [
+          ...Object.entries(spec.env).map(([name, value]) => ({ name, value })),
+          ...(snapGetUrl ? [{ name: "SBX_SNAPSHOT_GET_URL", value: snapGetUrl }] : []),
+          { name: "SBX_EXIT_SNAPSHOT_PUT_URL", value: exitPutUrl },
+        ]
+
         const taskDef = await aws.awsJson<{ taskDefinition: { taskDefinitionArn: string } }>(
           ["ecs", "register-task-definition"],
           {
@@ -534,20 +573,30 @@ export const createEcsBackend = (
               cpu: cpuUnits,
               memory: String(request.memoryMiB),
               executionRoleArn: ecs.executionRoleArn,
+              ...(ecs.taskRoleArn ? { taskRoleArn: ecs.taskRoleArn } : {}),
               trustedExecutionConfiguration: {
                 isolationMode,
                 ...(ecs.attestationPolicy ? { attestationPolicy: ecs.attestationPolicy } : {}),
               },
-              volumes: [{ name: "sbx-disk", configuredAtLaunch: true }],
+              ...(ecs.efsFileSystemId
+                ? {
+                    volumes: [
+                      {
+                        name: "sbx-disk",
+                        efsVolumeConfiguration: { fileSystemId: ecs.efsFileSystemId, transitEncryption: "ENABLED" },
+                      },
+                    ],
+                  }
+                : {}),
               containerDefinitions: [
                 {
                   name: "sandbox",
                   image: imageUri,
                   essential: true,
                   command: ["bash", "-c", bootstrapCmd],
-                  environment: Object.entries(spec.env).map(([name, value]) => ({ name, value })),
+                  environment,
                   ...(extraHosts.length ? { extraHosts } : {}),
-                  mountPoints: [{ sourceVolume: "sbx-disk", containerPath: "/sbx-disk", readOnly: false }],
+                  ...(ecs.efsFileSystemId ? { mountPoints: [{ sourceVolume: "sbx-disk", containerPath: "/sbx-disk", readOnly: false }] } : {}),
                 },
               ],
             }),
@@ -564,34 +613,21 @@ export const createEcsBackend = (
               capacityProviderStrategy: [{ capacityProvider: ecs.capacityProvider, weight: 1 }],
               networkConfiguration: awsvpcNet(),
               enableExecuteCommand: true,
-              volumeConfigurations: [
-                {
-                  name: "sbx-disk",
-                  managedEBSVolume: {
-                    roleArn: ecs.executionRoleArn,
-                    volumeType: ecs.volumeType,
-                    sizeInGiB: config.diskGiB,
-                    filesystemType: "ext4",
-                    ...(ebsSnapId ? { snapshotId: ebsSnapId } : {}),
-                    // Keep EBS volume on exit so self-sleep can snapshot it before deletion.
-                    terminationPolicy: { deleteOnTermination: false },
-                  },
-                },
-              ],
               tags: [
                 { key: "sbxctl:app", value: config.app },
                 { key: "sbxctl:name", value: request.name },
                 { key: "sbxctl:boot", value: boot },
                 { key: "sbxctl:role", value: "sandbox" },
                 { key: "sbxctl:image", value: imageUri },
+                { key: "sbxctl:snap-bucket", value: snapBucket },
               ],
             }),
           },
         )
         const task = runOut.tasks?.[0]
         if (!task) throw new SbxError({ message: `ecs run-task failed: ${runOut.failures?.[0]?.reason ?? "unknown reason"}` })
-        const running = await waitTaskRunning(task.taskArn, `sandbox ${request.name}`)
-        return wrap(running, boot, imageUri, sidecarTaskMap, companionArns, ephemeralSecrets)
+        const running = await waitTaskRunning(task.taskArn, `sandbox ${request.name}`, "sandbox")
+        return wrap(running, boot, imageUri, snapBucket, sidecarTaskMap, companionArns, ephemeralSecrets)
       } catch (cause) {
         await stopTasks(companionArns)
         await Promise.allSettled(ephemeralSecrets.map((id) => aws.deleteSecretNow(id)))
@@ -607,6 +643,7 @@ export const createEcsBackend = (
       const name = tagValue(task, "sbxctl:name") ?? ""
       const boot = tagValue(task, "sbxctl:boot") ?? parsed.boot
       const imageUri = tagValue(task, "sbxctl:image") ?? task.containers?.find((c) => c.name === "sandbox")?.image ?? ""
+      const snapBucket = tagValue(task, "sbxctl:snap-bucket") ?? (await resolveSnapshotBucket())
       const allRunning = await listTasksByStatus("RUNNING")
       const companions = allRunning.filter((t) => tagValue(t, "sbxctl:parent") === name && tagValue(t, "sbxctl:boot") === boot)
       const sidecarMap: Record<string, string> = {}
@@ -616,17 +653,16 @@ export const createEcsBackend = (
           if (sName) sidecarMap[sName] = c.taskArn
         }
       }
-      return wrap(task, boot, imageUri, sidecarMap, companions.map((c) => c.taskArn), [])
+      return wrap(task, boot, imageUri, snapBucket, sidecarMap, companions.map((c) => c.taskArn), [])
     },
 
     deleteSnapshot: async (id: string) => {
       const parsed = parseNitroSnapshotId(id)
-      if (!parsed || parsed.backend !== "ecs") {
+      if (!parsed || parsed.backend !== "ecs" || parsed.kind !== "s3") {
         throw new SbxError({ message: `${id} is not an AWS Nitro (ecs) snapshot` })
       }
-      await aws.awsJson(["ec2", "delete-snapshot", "--snapshot-id", parsed.handle]).catch((cause) => {
-        if (!/InvalidSnapshot\.NotFound/i.test(shortMessage(cause))) throw cause
-      })
+      const { bucket, key } = splitS3Handle(parsed.handle)
+      await aws.s3DeleteObject(bucket, key)
     },
 
     exitSnapshot: async (id: string, waitSeconds: number): Promise<ExitSnapshot> => {
@@ -637,24 +673,36 @@ export const createEcsBackend = (
         const task = await describeTask(parsed.target)
         if (!task) return { none: "the ECS task is gone" }
         if (task.lastStatus === "STOPPED") {
-          const volId = taskEbsVolumeId(task)
           const name = tagValue(task, "sbxctl:name") ?? taskShortId(task.taskArn)
           const boot = tagValue(task, "sbxctl:boot") ?? parsed.boot
           const imageUri = tagValue(task, "sbxctl:image") ?? task.containers?.find((c) => c.name === "sandbox")?.image ?? ""
+          const snapBucket = tagValue(task, "sbxctl:snap-bucket") ?? (await resolveSnapshotBucket())
           const running = await listTasksByStatus("RUNNING")
           const companions = running.filter((t) => tagValue(t, "sbxctl:parent") === name && tagValue(t, "sbxctl:boot") === boot)
           await stopTasks(companions.map((c) => c.taskArn))
-          if (!volId) return { none: "the stopped ECS task left no EBS volume" }
-          const snapshot = await snapshotVolume(volId, name, imageUri)
-          await deleteVolumeQuietly(volId)
-          return { snapshot }
+
+          const exitKey = `exit/${boot}.tar.gz`
+          const hasExit = await aws.s3HeadObject(snapBucket, exitKey)
+          if (!hasExit) return { none: "the stopped ECS task left no exit snapshot in S3" }
+
+          const snapKey = `snapshots/${taskShortId(task.taskArn)}-${boot}.tar.gz`
+          await aws.s3CopyObject(snapBucket, exitKey, snapKey)
+          await aws.s3DeleteObject(snapBucket, exitKey)
+          return { snapshot: formatNitroSnapshotId("ecs", "s3", `${snapBucket}/${snapKey}`, imageUri) }
         }
         if (Date.now() >= deadline) throw new SbxError({ message: `ECS task ${taskShortId(parsed.target)} is still ${task.lastStatus ?? "RUNNING"}` })
         await transport.sleep(Math.min(3000, Math.max(200, deadline - Date.now())))
       }
     },
 
-    discardExitSnapshot: async () => {},
+    discardExitSnapshot: async (id: string) => {
+      const parsed = parseNitroInstanceId(id)
+      if (!parsed || parsed.backend !== "ecs") return
+      const task = await describeTask(parsed.target).catch(() => null)
+      const boot = (task ? tagValue(task, "sbxctl:boot") : undefined) ?? parsed.boot
+      const snapBucket = (task ? tagValue(task, "sbxctl:snap-bucket") : undefined) ?? (await resolveSnapshotBucket())
+      await aws.s3DeleteObject(snapBucket, `exit/${boot}.tar.gz`).catch(() => undefined)
+    },
 
     identity: async (sidecar: string) => {
       if (!ecs.oidcIssuer) {

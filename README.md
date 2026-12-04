@@ -947,7 +947,7 @@ Each provider declares what it can do, and each plugin declares what it can't wo
   `confidential-sandbox`), **Amazon ECS Managed Instances** (`ISOLATED_SANDBOX` /
   `CONFIDENTIAL_SANDBOX`), and **Direct Amazon EC2** (`containerd-shim-nitro-sandbox-v2` or
   Firecracker v1.18+ on `/dev/nitro_enclaves`). Uses AWS Secrets Manager (`secrets`), SSM Parameter
-  Store (`registry`), sibling/host egress proxies, and EBS/ext4 snapshots.
+  Store (`registry`), sibling/host egress proxies, and EBS/ext4/S3 snapshots.
 - **Local Docker** (`dockerLocal()`, in `sbxctl.config.ts` only): a sandbox runs as a container named
   `sbx-<name>` on this machine, and a snapshot is a committed image. It costs nothing and needs no account,
   so it is for trying sbxctl out and for testing plugins. What works: the whole lifecycle (create, run,

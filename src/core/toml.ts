@@ -43,7 +43,7 @@ export const DEFAULTS: Record<string, Section> = {
     sidecar_service_account: "", kubeconfig: "", kube_context: "",
     // ECS
     capacity_provider: "", subnets: [], security_groups: [], assign_public_ip: "DISABLED",
-    execution_role_arn: "", sidecar_task_role_arn: "", oidc_issuer: "", attestation_policy: "", volume_type: "gp3",
+    execution_role_arn: "", task_role_arn: "", snapshot_bucket: "", efs_file_system_id: "", sidecar_task_role_arn: "", oidc_issuer: "", attestation_policy: "",
     // EC2
     host: "", transport: "", ssh_user: "ec2-user", ssh_key: "", ec2_runtime: "containerd",
     containerd_runtime: "io.containerd.nitro-sandbox.v2", kernel_path: "/opt/sbx/kernel/vmlinux",
@@ -307,10 +307,12 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
                         securityGroups: n.security_groups,
                         assignPublicIp: n.assign_public_ip,
                         executionRoleArn: n.execution_role_arn,
+                        ...(n.task_role_arn ? { taskRoleArn: n.task_role_arn } : {}),
+                        ...(n.snapshot_bucket ? { snapshotBucket: n.snapshot_bucket } : {}),
+                        ...(n.efs_file_system_id ? { efsFileSystemId: n.efs_file_system_id } : {}),
                         ...(n.sidecar_task_role_arn ? { sidecarTaskRoleArn: n.sidecar_task_role_arn } : {}),
                         ...(n.oidc_issuer ? { oidcIssuer: n.oidc_issuer } : {}),
                         ...(n.attestation_policy ? { attestationPolicy: n.attestation_policy } : {}),
-                        volumeType: n.volume_type,
                       },
                     }
                   : n.backend === "ec2"
