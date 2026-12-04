@@ -16,20 +16,30 @@
 set -uo pipefail
 mkdir -p /var/log /var/lib/sbx/off.d /run/sbx/boot.d /run/sbx/post.d /run/sbx/stop.d /run/sbx/off.d /run/sbx/activity.d /run/sbx/bg
 rm -f /run/sbx/failed /run/sbx/boot-serial-done /run/sbx/events /run/sbx/bg/*.pid
-exec > >(tee -a /var/log/sbx-boot.log) 2>&1
+[ -n "${SBX_STREAM_FD:-}" ] || exec > >(tee -a /var/log/sbx-boot.log) 2>&1
 # This is the instance's main process: the instance lives exactly as long as it does.
 echo $$ > /run/sbx/pid
 date +%s > /run/sbx/booted
 
-state() { echo "$1" > /run/sbx/state; echo "[sbx] $(date -u +%FT%TZ) $1"; }
-fail() { state "failed: $1"; sleep infinity 2>/dev/null || while true; do sleep 5; done; }
-event() { echo "$1" >> /run/sbx/events; }
+if [ -n "${SBX_STREAM_FD:-}" ]; then
+  state() { echo "$1" > /run/sbx/state; echo "[sbx] $(date -u +%FT%TZ) $1"; printf 'S:%s\n' "$1" >&"$SBX_STREAM_FD" 2>/dev/null || true; }
+  event() { echo "$1" >> /run/sbx/events; printf 'E:%s\n' "$1" >&"$SBX_STREAM_FD" 2>/dev/null || true; }
+  secret_event() { printf 'P:%s\n' "$1" >&"$SBX_STREAM_FD" 2>/dev/null || true; }
+else
+  state() { echo "$1" > /run/sbx/state; echo "[sbx] $(date -u +%FT%TZ) $1"; }
+  event() { echo "$1" >> /run/sbx/events; }
+  secret_event() { :; }
+fi
+fail() { state "failed: $1"; [ -n "${SBX_STREAM_FD:-}" ] && eval "exec ${SBX_STREAM_FD}>&-" 2>/dev/null || true; sleep infinity 2>/dev/null || while true; do sleep 5; done; }
 has_word() { case " $1 " in *" $2 "*) return 0;; *) return 1;; esac; }   # has_word "$LIST" WORD
 
 set -a; . /run/sbx/env; set +a
 rm -f /run/sbx/env
 # Sandbox settings (SBX_*, no credentials) for scripts run later via `sbx setup` / `sbx run`.
 for name in ${!SBX_@}; do printf '%s=%q\n' "$name" "${!name}"; done > /var/lib/sbx/sbx.env
+chmod 644 /var/lib/sbx/sbx.env
+echo '[ -f /var/lib/sbx/sbx.env ] && { set -a; . /var/lib/sbx/sbx.env; set +a; }' > /etc/profile.d/sbx-env.sh
+chmod 644 /etc/profile.d/sbx-env.sh
 state booting
 
 # A plugin that was enabled on an earlier boot and isn't now: run the cleanup it left in the
@@ -90,14 +100,20 @@ for pidf in /run/sbx/bg/*.pid; do
   read -r bg_pid < "$pidf" && [ -n "$bg_pid" ] && wait "$bg_pid" 2>/dev/null || true
   rm -f "$pidf"
 done
+if [ -n "${SBX_EDGE_HOSTS:-}" ] && ! grep -q '# sbx-edge$' /etc/hosts 2>/dev/null; then
+  _edge_ip=$(head -n1 /run/sbx/nss 2>/dev/null || true)
+  [ -n "$_edge_ip" ] || _edge_ip=$(getent hosts edge 2>/dev/null | awk '{print $1; exit}')
+  [ -n "$_edge_ip" ] && printf "$_edge_ip %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
+fi
 state ready
+[ -n "${SBX_STREAM_FD:-}" ] && eval "exec ${SBX_STREAM_FD}>&-" 2>/dev/null || true
 
 # In the background: the sandbox is already usable, and none of these may block or fail the boot.
 (
   for step in /run/sbx/post.d/*.sh; do
     [ -f "$step" ] && bash "$step"
   done
-) &
+) </dev/null >/dev/null 2>&1 &
 
 # Stay until the instance is stopped from outside, or until /run/sbx/sleep.sh ends this process
 # after a clean stop, which is how a sandbox puts itself to sleep.

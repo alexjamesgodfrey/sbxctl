@@ -71,6 +71,9 @@ export class Store {
   constructor(path = join(STATE_DIR, "state.db")) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true })
     this.db = new Database(path)
+    // Several sbx at once (two `sbx up` in two terminals) write here: one waits for the other
+    // instead of failing with "database is locked".
+    this.db.run("PRAGMA busy_timeout = 10000")
     this.db.run(SCHEMA)
   }
 

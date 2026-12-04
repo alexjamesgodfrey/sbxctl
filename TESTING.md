@@ -317,6 +317,16 @@ different to look for:
 | 5. Sleeping by itself | `sbx run t1 -- '/run/sbx/sleep.sh test'`: within seconds `ssh exe.dev ls` shows the VM (and its edge) `paused`, and `sbx ls` says `t1 went to sleep by itself` |
 | 9. Remove | `ssh exe.dev ls` and `ssh exe.dev integrations list` show nothing of `t1`'s. The image's VM and the vault stay: they are the profile's |
 
+Several at once, and one that is stopped (exe.dev only):
+
+| Do | Expect |
+| --- | --- |
+| With an image that is not built yet (change `[sandbox] image`), `sbx up a` and `sbx up b` in two terminals at the same moment | one says `building the image in a VM at exe.dev`, the other `waiting for the image: another sbx is building it at exe.dev`; both come up; `ssh exe.dev ls` shows one new `<app>-img-…` |
+| The same, and stop the one that builds (`kill -9`) | the other notices within about a minute, builds the image itself and comes up; no `<app>-img-…` is left whose note says `building` |
+| `sbx up c`, and `kill -9` it right after `creating c` | `ssh exe.dev ls` shows `sbx-c-<id>` running. Ten minutes later, any `sbx up` in the profile says `removed sbx-c-<id> at exe.dev: a VM for a sandbox that was never finished`, and its `…-pause` integration and key are gone too |
+| `sbx sleep t1`, then `sbx up t1` and `kill -9` it right after `waking t1` | `sbx ls` says `t1` is asleep while its VM runs. Ten minutes later, any `sbx up` in the profile says `paused sbx-t1-<id> at exe.dev: it was up with no sandbox running in it`; `sbx up t1` then wakes it with its files |
+| `ssh exe.dev restart sbx-t1-<id>` while `t1` is awake (as when exe.dev boots a VM again) | `sbx ls` says `t1 went to sleep by itself`: nothing of the instance survived the boot, and sbx doesn't take a leftover pid for it |
+
 Changing provider: with a sandbox made on one provider, set the profile to the other. `sbx up` of that
 sandbox is refused with `… was made with the modal provider, and profile P now uses exe …`; a new
 sandbox is made on the new one; set it back and the first works again.

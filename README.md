@@ -231,8 +231,8 @@ A profile has one network, switched on by its section: how people reach its sand
     a number. With [names](#names-for-published-ports) nobody has to care which sandbox has it.
   - **A lender**, when your machine lends the sandbox something ([your browser](#the-browser)): a
     second connection of its own, which puts a socket in the sandbox that leads back to your
-    loopback. It ends and comes back with the sandbox like the forwarder, and neither can take the
-    other down.
+    loopback. It ends and comes back with the sandbox like the forwarder, reconnects by itself
+    after your machine was offline, and neither can take the other down.
 
   What the sandbox itself runs (its agents, T3, Rex and their panes) is shared by everyone who joins it.
 
@@ -699,9 +699,12 @@ requests to that host as they leave the sandbox, whoever in it makes them (the s
 are, so they are for things that aren't secret. The command of a stdio server must be in the sandbox:
 install it in `[sandbox] image` or a [setup script](#setup-scripts).
 
-The servers are written on every boot. One that is no longer registered is taken out again; servers
-you add yourself, with `claude mcp add` or in Codex's `config.toml` outside the marked block, are
-left alone. In a shared repo profile the servers are the repo's.
+The servers are written on every boot, and one that is no longer registered is taken out again. A
+server you add yourself inside a sandbox lasts for Claude (`claude mcp add --scope user`), which
+keeps what sbx didn't write. It does not last for Codex when sbx sets Codex's model provider (a
+model proxy, or an OpenAI key): its `config.toml` is then written anew on every boot, so what
+`codex mcp add` put there is gone after the next sleep. Add a server that should stay as
+`[mcp.servers.NAME]`. In a shared repo profile the servers are the repo's.
 
 ## The browser
 
@@ -740,6 +743,9 @@ so you can tell whose it is and close a sandbox's tabs at once (`browse tabs clo
 A tab that a script opens (`page.goto()` in `execute`) has no label unless the script gives one:
 browse has no way to set it from outside, so the agent is asked to.
 
+Files stay on their own side. A screenshot comes back into the sandbox; a path given to a tool is a
+path on your machine, so to upload a file of the sandbox an agent sends its bytes, and is told so.
+
 Whose browser, and for which sandboxes, is each person's own setting (also in a shared repo profile):
 
 | | |
@@ -748,7 +754,7 @@ Whose browser, and for which sandboxes, is each person's own setting (also in a 
 | `sbx browse attach NAME`, `sbx browse detach NAME` | lend it to one sandbox (a teammate's, say), or stop; applies at once, and is remembered |
 | `[browse] context` | which relay of yours is lent: by default the machine's own, which your own agents use too |
 | `sbx browse context add NAME`, `context ls`, `context rm NAME` | a relay of its own, with its own directory, port, token and pairings |
-| `sbx browse status`, `sbx browse pair` | what this machine has; pair another browser or browser profile |
+| `sbx browse status`, `sbx browse pair` | what this machine has, and which sandboxes its browser is lent to right now; pair another browser or browser profile |
 | `[browse] version` | the release of browse that sandboxes get, `"0.3.0"` say. Without it they have the one that was current when their image was built, which may be older than your machine's; the two need not match |
 
 **What a sandbox can touch.** Everything the lent relay can: one of browse's tools runs a script on
@@ -1040,7 +1046,28 @@ Credentials stay outside the sandbox the same way as on Modal, with exe.dev's ow
 
 So next to each sandbox's VM, `ssh exe.dev ls` shows a few of sbx's own: one `<app>-img-…` per image
 (paused), `<app>-vault-…`, and a `…-edge-…` per awake sandbox that uses AWS. They are small and go in the
-account's pool. A plan with a limit on VMs counts them: with AWS, an awake sandbox is two.
+account's pool. A plan with a limit on VMs counts them: with AWS, an awake sandbox is two. Each VM's
+note says what it is (`sbx sandbox api`, `sbx edge sidecar of …`).
+
+Several `sbx up` at once, in several terminals or by several people, share the work: an image is built
+once, and the others wait for that build (`waiting for the image: another sbx is building it`). A
+sandbox's image and its edge's are built at the same time.
+
+**An sbx that is stopped midway.** A VM at exe.dev runs, and is paid for, until something pauses it,
+and nothing ends it for its age. So what a stopped `sbx up` leaves (a closed terminal, a lost
+connection) would stay up for good. Every `sbx up` therefore also looks for that, and says what it
+did:
+
+- a sandbox's VM that has been up for ten minutes with no sandbox running in it is paused if one ever
+  ran there (`paused … : it was up with no sandbox running in it`; the sandbox is asleep, as sbx has
+  it), and removed if none did (`removed … : a VM for a sandbox that was never finished`);
+- an edge's VM with no sandbox awake next to it is removed, as are sbx's integrations that are attached
+  to nothing, the keys of VMs that are gone, and an image's VM whose build was stopped.
+
+It looks only at what is this profile's (its tag, or a copy of its images named as sbx names them),
+never at a VM that is asleep, and never at anything made in the last ten minutes. A sandbox whose boot
+fails is still left up for you to look at, and `sbx up` says that on exe.dev it stays up until
+`sbx sleep` or `sbx rm`.
 
 `llm`: a new exe.dev account has its model gateway (the `llm` integration) attached to every VM, so any
 program in a sandbox can use models at the account's cost. exe.dev can't leave out single VMs, so

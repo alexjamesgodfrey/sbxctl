@@ -6,14 +6,11 @@
  * sign in to AWS and has nothing else set up.
  */
 import { spawnSync } from "node:child_process"
-import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
 import { Effect, Layer } from "effect"
 import { AlreadyExistsError, App, InvalidError, ModalClient, NotFoundError, OutboundPolicy, OutboundRoute, SnapshotCreationError, type Image, type Sandbox } from "modal"
 import { parse as parseToml } from "smol-toml"
-import { STATE_DIR } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, ExecResult, ImageSpec } from "../../core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type ExitSnapshot, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
@@ -36,41 +33,20 @@ const CAPABILITIES: ReadonlySet<Capability> = new Set([
 ])
 const OVERWRITE_IF_EXISTS = 3 // ObjectCreationType.CREATE_OVERWRITE_IF_EXISTS
 const CREATE_IF_MISSING = 1 // ObjectCreationType.CREATE_IF_MISSING
-const AWS_CACHE_TTL_MS = 15 * 60_000
 const bytes = (text: string) => new TextEncoder().encode(text)
 const decoder = new TextDecoder("utf-8", { fatal: false }) // tools can emit invalid UTF-8
 
-/** Credentials read from AWS, once per process (and cached briefly on disk with 0600 permissions). */
+/** Credentials read from AWS, once per process. */
 const fromAws = new Map<string, { tokenId: string; tokenSecret: string }>()
 
-const awsCachePath = (key: string) => {
-  const digest = createHash("sha256").update(key).digest("hex").slice(0, 16)
-  return join(STATE_DIR, "cache", `modal-aws-${digest}.json`)
-}
-
 const clearAwsCache = (secret: NonNullable<ModalOptions["awsSecret"]>) => {
-  const key = JSON.stringify(secret)
-  fromAws.delete(key)
-  rmSync(awsCachePath(key), { force: true })
+  fromAws.delete(JSON.stringify(secret))
 }
 
 const awsCredentials = (secret: NonNullable<ModalOptions["awsSecret"]>) => {
   const key = JSON.stringify(secret)
   const known = fromAws.get(key)
   if (known) return known
-  const cacheFile = awsCachePath(key)
-  if (process.env.SBX_NO_CACHE !== "1" && existsSync(cacheFile)) {
-    try {
-      const cached = JSON.parse(readFileSync(cacheFile, "utf8")) as { expiresAt?: number; tokenId?: string; tokenSecret?: string }
-      if (typeof cached.expiresAt === "number" && Date.now() < cached.expiresAt && cached.tokenId && cached.tokenSecret) {
-        const found = { tokenId: cached.tokenId, tokenSecret: cached.tokenSecret }
-        fromAws.set(key, found)
-        return found
-      }
-    } catch {
-      // ignore corrupt cache and refresh from AWS
-    }
-  }
   const args = ["secretsmanager", "get-secret-value", "--secret-id", secret.id, "--query", "SecretString", "--output", "text", "--region", secret.region ?? "us-west-2"]
   if (secret.profile) args.push("--profile", secret.profile)
   const out = spawnSync("aws", args, { encoding: "utf8", timeout: 60_000 })
@@ -88,16 +64,6 @@ const awsCredentials = (secret: NonNullable<ModalOptions["awsSecret"]>) => {
   if (typeof value.token_id !== "string" || typeof value.token_secret !== "string") throw new SbxError({ message: `AWS secret ${secret.id} has no token_id and token_secret` })
   const found = { tokenId: value.token_id, tokenSecret: value.token_secret }
   fromAws.set(key, found)
-  if (process.env.SBX_NO_CACHE !== "1") {
-    try {
-      mkdirSync(dirname(cacheFile), { recursive: true, mode: 0o700 })
-      const tmp = `${cacheFile}.tmp-${process.pid}`
-      writeFileSync(tmp, JSON.stringify({ expiresAt: Date.now() + AWS_CACHE_TTL_MS, ...found }), { mode: 0o600 })
-      renameSync(tmp, cacheFile)
-    } catch {
-      // non-fatal
-    }
-  }
   return found
 }
 
@@ -117,21 +83,46 @@ const credentials = (profile: string) => {
 
 const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)).split("\n")[0]!.slice(0, 400)
 
-const readStreamWithCallback = async (stream: ReadableStream<Uint8Array>, onStdout: (text: string) => void): Promise<Uint8Array> => {
+const readStreamWithCallback = async (
+  stream: ReadableStream<Uint8Array>,
+  onStdout: (text: string) => void,
+  stopOnLine?: string,
+): Promise<{ readonly bytes: Uint8Array; readonly stopped: boolean }> => {
   const chunks: Uint8Array[] = []
   const streamDecoder = new TextDecoder("utf-8", { fatal: false })
   const reader = stream.getReader()
+  let stopped = false
+  let lineBuf = ""
+  const hasStopLine = (chunk: string) => {
+    if (!stopOnLine) return false
+    lineBuf += chunk
+    const nl = lineBuf.lastIndexOf("\n")
+    if (nl < 0) return false
+    const matched = lineBuf.slice(0, nl).split("\n").some((line) => line.trim() === stopOnLine)
+    lineBuf = lineBuf.slice(nl + 1)
+    return matched
+  }
   try {
     for (;;) {
       const { value, done } = await reader.read()
       if (value) {
         chunks.push(value)
         const text = streamDecoder.decode(value, { stream: true })
-        if (text) onStdout(text)
+        if (text) {
+          onStdout(text)
+          if (hasStopLine(text)) {
+            stopped = true
+            await reader.cancel().catch(() => {})
+            break
+          }
+        }
       }
       if (done) {
         const tail = streamDecoder.decode()
-        if (tail) onStdout(tail)
+        if (tail) {
+          onStdout(tail)
+          if (hasStopLine(`${tail}\n`)) stopped = true
+        }
         break
       }
     }
@@ -145,7 +136,7 @@ const readStreamWithCallback = async (stream: ReadableStream<Uint8Array>, onStdo
     out.set(chunk, offset)
     offset += chunk.byteLength
   }
-  return out
+  return { bytes: out, stopped }
 }
 
 export const modal = (options: ModalOptions): ProviderDefinition => {
@@ -183,139 +174,18 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           },
         })
 
-      const idsCachePath = () => join(STATE_DIR, "cache", "modal-ids.json")
-      const idsCacheKey = `${description}|${appName}`
-      type CachedIds = { appId?: string; dictId?: string }
-      const readIdsCache = (): Record<string, CachedIds> => {
-        try {
-          return JSON.parse(readFileSync(idsCachePath(), "utf8")) as Record<string, CachedIds>
-        } catch {
-          return {}
-        }
-      }
-      const updateIdsCache = (patch: Partial<Record<"appId" | "dictId", string | null>>) => {
-        if (process.env.SBX_NO_CACHE === "1") return
-        try {
-          const path = idsCachePath()
-          mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-          const all = readIdsCache()
-          const cur: CachedIds = { ...(all[idsCacheKey] ?? {}) }
-          if (patch.appId === null) delete cur.appId
-          else if (patch.appId !== undefined) cur.appId = patch.appId
-          if (patch.dictId === null) delete cur.dictId
-          else if (patch.dictId !== undefined) cur.dictId = patch.dictId
-          const tmp = `${path}.tmp-${process.pid}`
-          writeFileSync(tmp, JSON.stringify({ ...all, [idsCacheKey]: cur }, null, 2), { mode: 0o600 })
-          renameSync(tmp, path)
-        } catch {
-          // non-fatal
-        }
-      }
-
-      let appFromCache = false
-      const app = (): Promise<App> => {
-        if (appPromise) return appPromise
-        const cached = process.env.SBX_NO_CACHE === "1" ? undefined : readIdsCache()[idsCacheKey]?.appId
-        if (cached) {
-          appFromCache = true
-          return (appPromise = Promise.resolve(new App(cached, appName, environment, client())))
-        }
-        appFromCache = false
-        return (appPromise = client()
-          .apps.fromName(appName, { createIfMissing: true })
-          .then((found) => {
-            updateIdsCache({ appId: found.appId })
-            return found
-          }))
-      }
-      const withApp = async <A>(fn: (resolved: App) => Promise<A>): Promise<A> => {
-        const wasCached = appFromCache || (!appPromise && process.env.SBX_NO_CACHE !== "1" && !!readIdsCache()[idsCacheKey]?.appId)
-        try {
-          return await fn(await app())
-        } catch (cause) {
-          if (wasCached && (cause instanceof NotFoundError || cause instanceof InvalidError || /not.?found|app/i.test(message(cause)))) {
-            appPromise = undefined
-            appFromCache = false
-            updateIdsCache({ appId: null })
-            return await fn(await app())
-          }
-          throw cause
-        }
-      }
-
-      let dictFromCache = false
-      const dict = (): Promise<string> => {
-        if (dictPromise) return dictPromise
-        const cached = process.env.SBX_NO_CACHE === "1" ? undefined : readIdsCache()[idsCacheKey]?.dictId
-        if (cached) {
-          dictFromCache = true
-          return (dictPromise = Promise.resolve(cached))
-        }
-        dictFromCache = false
-        return (dictPromise = client()
+      const app = () => (appPromise ??= client().apps.fromName(appName, { createIfMissing: true }))
+      const dict = () =>
+        (dictPromise ??= client()
           .cpClient.dictGetOrCreate({ deploymentName: `${appName}-sandboxes`, environmentName: environment, objectCreationType: CREATE_IF_MISSING, data: [] })
-          .then((r) => {
-            updateIdsCache({ dictId: r.dictId })
-            return r.dictId
-          }))
-      }
-      const withDict = async <A>(fn: (dictId: string) => Promise<A>): Promise<A> => {
-        const wasCached = dictFromCache || (!dictPromise && process.env.SBX_NO_CACHE !== "1" && !!readIdsCache()[idsCacheKey]?.dictId)
-        try {
-          return await fn(await dict())
-        } catch (cause) {
-          if (wasCached && (cause instanceof NotFoundError || cause instanceof InvalidError || /not.?found|invalid|dict/i.test(message(cause)))) {
-            dictPromise = undefined
-            dictFromCache = false
-            updateIdsCache({ dictId: null })
-            return await fn(await dict())
-          }
-          throw cause
-        }
-      }
+          .then((r) => r.dictId))
+      const withApp = async <A>(fn: (resolved: App) => Promise<A>): Promise<A> => fn(await app())
+      const withDict = async <A>(fn: (dictId: string) => Promise<A>): Promise<A> => fn(await dict())
 
       const build = async (spec: ImageSpec): Promise<Image> => {
         let image = client().images.fromRegistry(spec.base)
         for (const step of orderedSteps(spec)) image = image.dockerfileCommands([...step.commands])
         return withApp((resolved) => image.build(resolved))
-      }
-
-      const imageCachePath = () => join(STATE_DIR, "cache", "modal-images.json")
-      const readImageCache = (): Record<string, string> => {
-        try {
-          return JSON.parse(readFileSync(imageCachePath(), "utf8")) as Record<string, string>
-        } catch {
-          return {}
-        }
-      }
-      const writeImageCache = (key: string, imageId: string) => {
-        try {
-          const path = imageCachePath()
-          mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-          const next = { ...readImageCache(), [key]: imageId }
-          const tmp = `${path}.tmp-${process.pid}`
-          writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 })
-          renameSync(tmp, path)
-        } catch {
-          // non-fatal
-        }
-      }
-      const resolveImage = async (spec: ImageSpec): Promise<Image> => {
-        if (process.env.SBX_NO_CACHE === "1") return build(spec)
-        const key = createHash("sha256")
-          .update(JSON.stringify({ desc: description, app: appName, base: spec.base, steps: orderedSteps(spec) }))
-          .digest("hex")
-        const cached = readImageCache()[key]
-        if (cached) {
-          try {
-            return await client().images.fromId(cached)
-          } catch {
-            // evicted or missing: rebuild below
-          }
-        }
-        const built = await build(spec)
-        writeImageCache(key, built.imageId)
-        return built
       }
 
       type SidecarOutcome = { readonly ok: true } | { readonly ok: false; readonly cause: unknown }
@@ -325,16 +195,97 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         exec: (command, opts) =>
           attempt("exec", async (): Promise<ExecResult> => {
             const p = await sb.exec(["bash", "-c", command], { mode: "binary", timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000 })
+            if (opts?.onStdout) {
+              const writePromise =
+                opts.stdin !== undefined
+                  ? (async () => {
+                      await p.stdin.writeBytes(new TextEncoder().encode(opts.stdin!))
+                      await p.stdin.close()
+                    })().catch(() => {})
+                  : Promise.resolve()
+              const errPromise = p.stderr.readBytes().catch(() => new Uint8Array())
+              const { bytes: outBytes, stopped } = await readStreamWithCallback(p.stdout, opts.onStdout, opts.stopOnLine)
+              if (stopped) {
+                await writePromise
+                return { code: 0, stdout: decoder.decode(outBytes), stderr: "" }
+              }
+              const [err, code] = await Promise.all([errPromise, p.wait(), writePromise]).then(([e, c]) => [e, c] as const)
+              return { code, stdout: decoder.decode(outBytes), stderr: decoder.decode(err) }
+            }
             if (opts?.stdin !== undefined) {
               await p.stdin.writeBytes(new TextEncoder().encode(opts.stdin))
               await p.stdin.close()
             }
-            const stdoutPromise = opts?.onStdout ? readStreamWithCallback(p.stdout, opts.onStdout) : p.stdout.readBytes()
-            const [out, err] = await Promise.all([stdoutPromise, p.stderr.readBytes()])
+            const [out, err] = await Promise.all([p.stdout.readBytes(), p.stderr.readBytes()])
             const code = await p.wait()
             return { code, stdout: decoder.decode(out), stderr: decoder.decode(err) }
           }),
         alive: attempt("poll", async () => (await sb.poll()) === null),
+        streamBoot: (payload, onLine, opts) =>
+          attempt("boot stream", async () => {
+            const timeoutMs = (opts?.timeoutSeconds ?? 600) * 1000
+            let buf = ""
+            let settled: { ok: boolean; eof?: boolean; error?: string } | undefined
+            const streamDecoder = new TextDecoder("utf-8", { fatal: false })
+            const emitChunk = (textChunk: string) => {
+              if (settled) return
+              buf += textChunk
+              const nl = buf.lastIndexOf("\n")
+              if (nl < 0) return
+              for (const raw of buf.slice(0, nl).split("\n")) {
+                const line = raw.replace(/\r$/, "")
+                if (!line) continue
+                onLine(line)
+                if (line === "S:ready") {
+                  settled = { ok: true }
+                  break
+                }
+                if (line.startsWith("S:failed")) {
+                  settled = { ok: false, error: line.slice(2) }
+                  break
+                }
+              }
+              buf = buf.slice(nl + 1)
+            }
+            const reader = sb.stdout.getReader()
+            let writeError: unknown
+            const writePromise = (async () => {
+              const CHUNK = 262_144
+              for (let off = 0; off < payload.length; off += CHUNK) {
+                await sb.stdin.writeText(payload.slice(off, off + CHUNK))
+              }
+              await sb.stdin.close()
+            })().catch((err) => {
+              writeError = err
+              void reader.cancel().catch(() => {})
+            })
+            const timer = setTimeout(() => void reader.cancel().catch(() => {}), timeoutMs)
+            try {
+              for (;;) {
+                const { value, done } = await reader.read()
+                if (value !== undefined) {
+                  const textChunk = typeof value === "string" ? value : streamDecoder.decode(value as Uint8Array, { stream: true })
+                  if (textChunk) emitChunk(textChunk)
+                  if (settled) {
+                    await reader.cancel().catch(() => {})
+                    break
+                  }
+                }
+                if (done) {
+                  const tail = streamDecoder.decode()
+                  if (tail) emitChunk(tail)
+                  if (!settled && buf.trim()) emitChunk("\n")
+                  break
+                }
+              }
+            } finally {
+              clearTimeout(timer)
+              reader.releaseLock()
+            }
+            await writePromise
+            if (writeError) throw writeError
+            return settled ?? { ok: false, eof: true, error: "boot stream ended before ready" }
+          }),
         ...(sidecarsPromise
           ? {
               awaitSidecars: attempt("sidecars", async () => {
@@ -379,6 +330,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         description,
         app: appName,
         capabilities: CAPABILITIES,
+        supportsStdinBoot: true,
         check: attempt("credentials", async () => void (await client().cpClient.tokenInfoGet({}))),
 
         create: (request, { announceBuild }) =>
@@ -397,7 +349,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               try {
                 ;[appResolved, image, routes, sidecarPreps] = await Promise.all([
                   app(),
-                  "snapshot" in request.image ? client().images.fromId(request.image.snapshot) : resolveImage(request.image.spec),
+                  "snapshot" in request.image ? client().images.fromId(request.image.snapshot) : build(request.image.spec),
                   Promise.all(
                     spec.egress.map(async (rule) =>
                       OutboundRoute.https({
@@ -409,7 +361,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                   Promise.all(
                     spec.sidecars.map(async (side) => ({
                       side,
-                      image: await resolveImage(side.image),
+                      image: await build(side.image),
                       secrets: await Promise.all((side.secrets ?? []).map((s) => client().secrets.fromName(s))),
                     })),
                   ),

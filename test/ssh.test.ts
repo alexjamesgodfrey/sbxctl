@@ -12,7 +12,7 @@ import { lendSocket, type GuestContribution, type Instance, type Lend, type Netw
 import { account } from "../src/core/shared.ts"
 import { github, personSecret } from "../src/plugins/github/index.ts"
 import { rex } from "../src/plugins/rex/index.ts"
-import { hostAlias, nameUrl, paths, portlessCommand, PORTLESS_VERSION, ssh, sshDir } from "../src/plugins/ssh/index.ts"
+import { hostAlias, lendWait, nameUrl, paths, portlessCommand, PORTLESS_VERSION, ssh, sshDir } from "../src/plugins/ssh/index.ts"
 
 const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
 process.env.HOME = HOME
@@ -553,6 +553,25 @@ describe("what a person's machine lends a sandbox", () => {
     reg.network!.relend!("api")
     expect(lenders).toEqual(["team/api"])
   })
+
+  test("a lender whose connection keeps ending at once waits longer each time, and goes on", () => {
+    expect([0, 1, 2, 5, 6, 7, 500].map(lendWait)).toEqual([2000, 10_000, 20_000, 50_000, 60_000, 60_000, 60_000])
+  })
+
+  test("the network says which sandboxes this machine lends to right now", () => {
+    const reg = registry()
+    ssh({}, { startLender: () => {} }).register!({ ...context(), registry: reg } as ProfileContext)
+    rmSync(join(sshDir(), "lend"), { recursive: true, force: true })
+    expect(reg.network!.lending!()).toEqual([])
+    mkdirSync(join(sshDir(), "lend"), { recursive: true })
+    // This process stands in for two lenders that run; the third one's process is gone.
+    writeFileSync(paths.lendPidPath("web"), JSON.stringify({ pid: process.pid }))
+    writeFileSync(paths.lendPidPath("api"), JSON.stringify({ pid: process.pid }))
+    writeFileSync(paths.lendPidPath("gone"), JSON.stringify({ pid: 0 }))
+    writeFileSync(join(sshDir(), "lend", "api.log"), "")
+    expect(reg.network!.lending!()).toEqual(["api", "web"])
+    rmSync(join(sshDir(), "lend"), { recursive: true, force: true })
+  })
 })
 
 describe("GitHub as each person", () => {
@@ -631,58 +650,6 @@ describe("GitHub as each person", () => {
     // edge.secrets attached the user's secret for this sandbox, so ready() skips sidecarExec.
     await p2.ready!(ctx2, instance([], sidecar), { pair: false, open: true })
     expect(sidecar).toHaveLength(0)
-  })
-
-  test("verifiedAt cache skips hasSecret on real providers and refreshes when expired or token changes", async () => {
-    let loginCalls = 0
-    let hasCalls = 0
-    let putCalls = 0
-    let token = "ghp_ttl_v1"
-    const secrets = new Map<string, Record<string, string>>()
-    const mkCtx = () => {
-      const c = context({ secrets })
-      return {
-        ...c,
-        provider: {
-          ...c.provider,
-          name: "modal",
-          hasSecret: async (n: string) => {
-            hasCalls++
-            return secrets.has(n)
-          },
-          putSecret: async (n: string, v: Record<string, string>) => {
-            putCalls++
-            secrets.set(n, { ...v })
-          },
-        },
-      }
-    }
-    const c1 = mkCtx()
-    github({ perPerson: true }, { token: () => token, login: async () => (loginCalls++, "alice-gh") }).register!(c1)
-    await c1.registry.edge.secrets[0]!(c1.sandbox, false)
-    expect({ loginCalls, hasCalls, putCalls }).toEqual({ loginCalls: 1, hasCalls: 0, putCalls: 1 })
-
-    // Fresh plugin instance within TTL skips login(), hasSecret(), and putSecret().
-    const c2 = mkCtx()
-    github({ perPerson: true }, { token: () => token, login: async () => (loginCalls++, "alice-gh") }).register!(c2)
-    await c2.registry.edge.secrets[0]!(c2.sandbox, false)
-    expect({ loginCalls, hasCalls, putCalls }).toEqual({ loginCalls: 1, hasCalls: 0, putCalls: 1 })
-
-    // Expire verifiedAt: refreshes hasSecret once without calling login() or putSecret().
-    const cacheFile = join(process.env.SBX_STATE_DIR ?? join(HOME, ".local/state/sbx"), "github", "team.json")
-    const cached = JSON.parse(readFileSync(cacheFile, "utf8")) as { hash: string; login: string; verifiedAt: number }
-    writeFileSync(cacheFile, JSON.stringify({ ...cached, verifiedAt: Date.now() - 1000 }))
-    const c3 = mkCtx()
-    github({ perPerson: true }, { token: () => token, login: async () => (loginCalls++, "alice-gh") }).register!(c3)
-    await c3.registry.edge.secrets[0]!(c3.sandbox, false)
-    expect({ loginCalls, hasCalls, putCalls }).toEqual({ loginCalls: 1, hasCalls: 1, putCalls: 1 })
-
-    // Token change updates secret and calls login().
-    token = "ghp_ttl_v2"
-    const c4 = mkCtx()
-    github({ perPerson: true }, { token: () => token, login: async () => (loginCalls++, "alice-gh") }).register!(c4)
-    await c4.registry.edge.secrets[0]!(c4.sandbox, false)
-    expect({ loginCalls, hasCalls, putCalls }).toEqual({ loginCalls: 2, hasCalls: 1, putCalls: 2 })
   })
 })
 

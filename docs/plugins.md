@@ -510,7 +510,11 @@ Three things to keep in mind:
   sandbox may use sudo. Default `offered` to the sandboxes the person made, and let them say
   otherwise.
 - A network that can't carry lends has no `network.relend`. A plugin that depends on one refuses
-  such a profile in `preflight`.
+  such a profile in `preflight`. Call `relend(sandbox)` after what you offer a sandbox changed;
+  `network.lending()` names the sandboxes that lends are carried to right now, which is worth
+  showing the person whose machine it is.
+- The network keeps a lend connected for as long as the sandbox is awake, also across a machine
+  that was offline for a while, so `open` runs once and what it serves must outlive connections.
 
 ## Capabilities and `requires`
 

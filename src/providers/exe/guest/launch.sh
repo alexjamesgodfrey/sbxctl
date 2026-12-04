@@ -30,6 +30,11 @@ set -a
 set +a
 cd /
 echo "$(date -u +%FT%TZ) $ROLE $VM boot $BOOT: $1"
+# For the provider, looking in from outside: which process the launcher is and in which boot of the
+# VM (a pid on the disk says nothing once the VM was booted again), and that an instance has run
+# here at all, which is what tells a sandbox from a VM whose creation never finished.
+echo "$$ $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" > "$D/launcher"
+: > "$D/launched"
 
 if [ "$ROLE" = sidecar ]; then
   # A sidecar that stops is started again: the sandbox next to it can't.

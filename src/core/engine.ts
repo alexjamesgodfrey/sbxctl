@@ -9,7 +9,7 @@
 import { randomBytes } from "node:crypto"
 import { Cause, Effect, Exit, Schedule } from "effect"
 import type { ProfileConfig } from "./config.ts"
-import { assemble, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
+import { assemble, bootFromStdin, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
 import { isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
 import { orderedSteps } from "./image.ts"
 import type {
@@ -337,7 +337,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           })
           const res = yield* instance
             .exec(
-              `last=${sq(last)}; ev_n=0; for _ in $(seq 1 300); do if [ -f /run/sbx/events ]; then ev_i=0; while IFS= read -r ev || [ -n "$ev" ]; do if [ "$ev_i" -ge "$ev_n" ] && [ -n "$ev" ]; then printf 'E:%s\\n' "$ev"; ev_n=$((ev_i + 1)); fi; ev_i=$((ev_i + 1)); done < /run/sbx/events; fi; s=$(cat /run/sbx/state 2>/dev/null || true); if [ -n "$s" ] && [ "$s" != "$last" ]; then printf 'S:%s\\n' "$s"; last="$s"; fi; if [ "$s" = ready ] || [ "\${s#failed}" != "$s" ]; then exit 0; fi; sleep 0.05; done`,
+              `last=${sq(last)}; ev_n=0; for _ in $(seq 1 300); do if [ -f /run/sbx/events ]; then ev_i=0; while IFS= read -r ev || [ -n "$ev" ]; do if [ "$ev_i" -ge "$ev_n" ] && [ -n "$ev" ]; then printf 'E:%s\\n' "$ev"; ev_n=$((ev_i + 1)); fi; ev_i=$((ev_i + 1)); done < /run/sbx/events; fi; if [ -s /run/sbx/t3-pair-url ]; then printf 'E:t3:pair-url:%s\\n' "$(cat /run/sbx/t3-pair-url)"; rm -f /run/sbx/t3-pair-url; fi; s=$(cat /run/sbx/state 2>/dev/null || true); if [ -n "$s" ] && [ "$s" != "$last" ]; then printf 'S:%s\\n' "$s"; last="$s"; fi; if [ "$s" = ready ] || [ "\${s#failed}" != "$s" ]; then exit 0; fi; sleep 0.05; done`,
               { timeoutSeconds: 30, onStdout: stream.onStdout },
             )
             .pipe(Effect.catch(() => Effect.succeed({ code: 1, stdout: "", stderr: "" })))
@@ -486,11 +486,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const flags = { firstBoot, planning: false }
         const [spec, bundle] = yield* Effect.all([sandboxSpec(sandbox, flags), guestBundle(sandbox, flags)], { concurrency: 2 })
         const bootId = randomBytes(6).toString("hex")
+        const useStdinBoot = Boolean(provider.supportsStdinBoot)
         say(`${firstBoot ? "creating" : "waking"} ${name}`)
         const instance = yield* create(name, {
           name: instanceName(name),
           image: firstBoot ? { spec: imageSpec() } : { snapshot: sandbox.snapshotId! },
-          command: waitThenBoot(bootId),
+          command: useStdinBoot ? bootFromStdin() : waitThenBoot(bootId),
           spec,
           cpu: settings.cpu,
           memoryMiB: settings.memoryMiB,
@@ -520,7 +521,37 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         yield* Effect.all(
           [
             Effect.gen(function* () {
-              if (provider.name === "modal") {
+              if (useStdinBoot && instance.streamBoot) {
+                let last = ""
+                const streamed = yield* instance.streamBoot(
+                  encodeCompactPayload(bundle.files),
+                  (line) => {
+                    if (line.startsWith("E:")) {
+                      dispatchEvent(line.slice(2))
+                    } else if (line.startsWith("P:")) {
+                      dispatchEvent(`t3:pair-url:${line.slice(2)}`)
+                    } else if (line.startsWith("S:")) {
+                      const state = line.slice(2)
+                      if (state && state !== last) {
+                        say(`  ${state}`)
+                        last = state
+                      }
+                    }
+                  },
+                  { timeoutSeconds: 600 },
+                )
+                if (last === "ready") return
+                if (last.startsWith("failed")) {
+                  const log = yield* instance.exec("tail -40 /var/log/sbx-boot.log; echo ---; tail -40 /var/log/t3.log 2>/dev/null")
+                  return yield* fail(`boot ${last}\n${log.stdout}`)
+                }
+                if (!streamed.eof && !streamed.ok) {
+                  return yield* fail(streamed.error ?? "boot failed")
+                }
+                if (streamed.eof) {
+                  yield* waitReady(instance, 600, { last, onEvent: dispatchEvent })
+                }
+              } else if (provider.name === "modal") {
                 let uploaded = false
                 let last = ""
                 const stream = lineStreamer((line) => {
@@ -538,7 +569,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 })
                 const put = yield* instance.exec("bash -s", {
                   stdin: uploadCompact(bundle.files, { flag: `/run/sbx/go-${bootId}`, watch: true }),
-                  timeoutSeconds: 45,
+                  timeoutSeconds: 600,
                   onStdout: stream.onStdout,
                 })
                 stream.flush(put.stdout)
@@ -561,7 +592,15 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ).pipe(
           Effect.tapError(() =>
             recordBoot.pipe(
-              Effect.andThen(Effect.sync(() => say(`boot failed; instance ${instance.id} left running for inspection (\`sbx logs ${name}\`, \`sbx rm ${name}\`)`))),
+              Effect.andThen(
+                Effect.sync(() =>
+                  say(
+                    `boot failed; instance ${instance.id} left running for inspection (\`sbx logs ${name}\`, \`sbx rm ${name}\`)` +
+                      // Nothing ends it by itself there, as a lifetime limit would.
+                      (provider.lifetimeLimit === false ? `; on ${provider.name} it stays up, and is paid for, until \`sbx sleep ${name}\` or \`sbx rm ${name}\`` : ""),
+                  ),
+                ),
+              ),
             ),
           ),
         )

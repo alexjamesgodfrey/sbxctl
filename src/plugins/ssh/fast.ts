@@ -105,17 +105,37 @@ export const carry = (url: string, token: string, header = "Authorization") =>
     const ws = new WebSocket(url.replace(/^http/, "ws"), { headers: { [header]: `Bearer ${token}` } } as unknown as string[])
     ws.binaryType = "arraybuffer"
     let opened = false
+    let settled = false
     const out = Bun.stdout.writer()
+    let openTimer: ReturnType<typeof setTimeout> | undefined
+    const finish = (result: "done" | "refused") => {
+      if (settled) return
+      settled = true
+      if (openTimer) clearTimeout(openTimer)
+      resolve(result)
+    }
+    openTimer = setTimeout(() => {
+      if (!opened) {
+        try {
+          ws.close()
+        } catch {
+          // ignore
+        }
+        finish("refused")
+      }
+    }, 8000)
     ws.onmessage = (event) => {
       out.write(new Uint8Array(event.data as ArrayBuffer))
       out.flush()
     }
-    ws.onclose = () => resolve(opened ? "done" : "refused")
+    ws.onclose = () => finish(opened ? "done" : "refused")
     ws.onerror = () => {
-      if (!opened) resolve("refused")
+      if (!opened) finish("refused")
     }
     ws.onopen = async () => {
       opened = true
+      clearTimeout(openTimer)
+      openTimer = undefined
       for await (const chunk of Bun.stdin.stream()) {
         ws.send(chunk)
         while (ws.bufferedAmount > 1 << 22) await sleep(5)

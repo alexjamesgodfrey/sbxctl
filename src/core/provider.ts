@@ -33,9 +33,14 @@ export type ExitSnapshot = { readonly snapshot: string } | { readonly none: stri
 
 export interface ProviderInstance {
   readonly id: string
-  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void }) => Effect.Effect<ExecResult, SbxError>
+  readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void; stopOnLine?: string }) => Effect.Effect<ExecResult, SbxError>
   readonly alive: Effect.Effect<boolean, SbxError>
   readonly awaitSidecars?: Effect.Effect<void, SbxError>
+  readonly streamBoot?: (
+    payload: string,
+    onLine: (line: string) => void,
+    options?: { timeoutSeconds?: number },
+  ) => Effect.Effect<{ readonly ok: boolean; readonly eof?: boolean; readonly error?: string }, SbxError>
   /** Snapshot the filesystem, with no expiry. Returns the snapshot's id. */
   readonly snapshot: Effect.Effect<string, SbxError>
   readonly terminate: Effect.Effect<void, SbxError>
@@ -69,6 +74,8 @@ export interface SandboxProviderShape {
   readonly lifetimeLimit?: boolean
   /** Do the credentials work? */
   readonly check: Effect.Effect<void, SbxError>
+  /** True if `create` supports `bootFromStdin` and instances implement `streamBoot`. */
+  readonly supportsStdinBoot?: boolean
   readonly create: (request: CreateRequest, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<ProviderInstance, SbxError | NameInUse>
   /** A running instance by id, or null when it no longer runs. */
   readonly find: (id: string) => Effect.Effect<ProviderInstance | null, SbxError>

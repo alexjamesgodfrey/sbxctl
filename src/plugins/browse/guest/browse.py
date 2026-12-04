@@ -188,7 +188,7 @@ def main():
     if args and args[0] in LOCAL_ONLY:
         sys.stderr.write(
             f"browse: `{args[0]}` is for a machine with a browser. In a sandbox, browse uses the browser of your own machine: "
-            "run `sbx browse setup` there.\n"
+            "run `sbx browse setup` there (`sbx browse pair` to pair a browser with it).\n"
         )
         return 2
     if not os.access(REAL, os.X_OK):

@@ -78,15 +78,20 @@ export const uploadScript = (files: ReadonlyMap<string, { content: string; mode:
   return lines.join("\n") + "\n"
 }
 
+/** Encode `files` into a gzip+base64 payload for `bootFromStdin` and `uploadCompact`. */
+export const encodeCompactPayload = (files: ReadonlyMap<string, { readonly content: string; readonly mode: string }>) => {
+  const payload = [...files.entries()]
+    .map(([path, { content, mode }]) => `${path}\0${mode}\0${Buffer.from(content).toString("base64")}`)
+    .join("\n")
+  return gzipSync(Buffer.from(payload, "utf8")).toString("base64")
+}
+
 /**
  * A compressed single-process uploader (`gzip` + `python3`) for providers with Python in the
  * base image. Writes the same bundle as `uploadScript` in roughly half the bytes and time.
  */
 export const uploadCompact = (files: ReadonlyMap<string, { content: string; mode: string }>, boot?: { flag: string; watch?: boolean }) => {
-  const payload = [...files.entries()]
-    .map(([path, { content, mode }]) => `${path}\0${mode}\0${Buffer.from(content).toString("base64")}`)
-    .join("\n")
-  const gzB64 = gzipSync(Buffer.from(payload, "utf8")).toString("base64")
+  const gzB64 = encodeCompactPayload(files)
   const lines = ["set -e", "umask 077"]
   if (boot) lines.push("rm -rf /run/sbx/* 2>/dev/null || true", "mkdir -p /run/sbx")
   lines.push(
@@ -140,3 +145,35 @@ export const waitThenBoot = (bootId: string) => [
   "bash", "-c",
   `mkdir -p /run/sbx; set -- /root/.t3/runtime/versions/*/t3; _w="\${!#}"; [ -r "$_w" ] && (python3 -c 'import os,sys,concurrent.futures as cf\np=sys.argv[1]; sz=os.path.getsize(p); fd=os.open(p,os.O_RDONLY); c=4<<20\nwith cf.ThreadPoolExecutor(16) as ex: list(ex.map(lambda o: os.pread(fd,min(c,sz-o),o), range(0,sz,c)))\nos.close(fd)' "$_w" </dev/null >/dev/null 2>&1 &); while [ ! -e /run/sbx/go-${bootId} ]; do sleep 0.05; done; exec bash /run/sbx/boot.sh`,
 ]
+
+/** PID 1 command for stdin-capable providers: pre-warms T3 binary in parallel with reading the
+ * gzip+base64 guest bundle from stdin, dup2s original stdout to SBX_STREAM_FD, redirects logs
+ * to /var/log/sbx-boot.log, and execs /run/sbx/boot.sh directly with zero extra exec RPCs. */
+export const bootFromStdin = () => {
+  const warmPy =
+    "import os,sys,concurrent.futures as cf\np=sys.argv[1];sz=os.path.getsize(p);fd=os.open(p,os.O_RDONLY);c=4<<20\nwith cf.ThreadPoolExecutor(16) as ex:list(ex.map(lambda o:os.pread(fd,min(c,sz-o),o),range(0,sz,c)))\nos.close(fd)"
+  const py = [
+    "import os,sys,gzip,base64,glob,shutil,subprocess",
+    "os.umask(0o077)",
+    "bins=sorted(glob.glob('/root/.t3/runtime/versions/*/t3'))",
+    `bins and subprocess.Popen(['python3','-c',${JSON.stringify(warmPy)},bins[-1]],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,start_new_session=True)`,
+    "os.makedirs('/run/sbx',0o700,exist_ok=True)",
+    "for e in os.listdir('/run/sbx'):\n ep=os.path.join('/run/sbx',e)\n shutil.rmtree(ep,True) if os.path.isdir(ep) else os.unlink(ep)",
+    "raw=sys.stdin.read()",
+    "for line in gzip.decompress(base64.b64decode(raw)).split(b'\\n'):",
+    " if not line: continue",
+    " p,m,b=line.split(b'\\x00',2)",
+    " path=p.decode()",
+    " os.makedirs(os.path.dirname(path) or '/',0o700,exist_ok=True)",
+    " with open(path,'wb') as f: f.write(base64.b64decode(b))",
+    " os.chmod(path,int(m.decode(),8))",
+    "os.makedirs('/var/log',0o755,exist_ok=True)",
+    "sys.stdout.flush();sys.stderr.flush()",
+    "sfd=os.dup(1);os.set_inheritable(sfd,True)",
+    "lfd=os.open('/var/log/sbx-boot.log',os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o644)",
+    "os.dup2(lfd,1);os.dup2(lfd,2);os.close(lfd)",
+    "os.environ['SBX_STREAM_FD']=str(sfd)",
+    "os.execv('/bin/bash',['bash','/run/sbx/boot.sh'])",
+  ].join("\n")
+  return ["python3", "-c", py]
+}

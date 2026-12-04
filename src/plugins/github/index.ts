@@ -108,7 +108,6 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
   }
 
   const me = account()
-  const SECRET_CACHE_TTL_MS = 15 * 60_000
   /** This machine's token as it was last stored, by its hash: stored again only when it changed. */
   const storedPath = (ctx: ProfileContext) => join(STATE_DIR, "github", `${ctx.profile.base}.json`)
   let mine: Promise<{ token: string; login: string } | null> | undefined
@@ -124,35 +123,20 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
       }
       const hash = createHash("sha256").update(`${me}:${token}`).digest("hex")
       const path = storedPath(ctx)
-      let known: { hash?: string; login?: string; verifiedAt?: number } | undefined
+      let known: { hash?: string; login?: string } | undefined
       if (existsSync(path)) {
         try {
-          known = JSON.parse(readFileSync(path, "utf8")) as { hash?: string; login?: string; verifiedAt?: number }
+          known = JSON.parse(readFileSync(path, "utf8")) as { hash?: string; login?: string }
         } catch {
           known = undefined
         }
       }
-      const writeCached = (who: string) => {
-        mkdirSync(join(STATE_DIR, "github"), { recursive: true, mode: 0o700 })
-        writeFileSync(path, JSON.stringify({ hash, login: who, verifiedAt: Date.now() + SECRET_CACHE_TTL_MS }), { mode: 0o600 })
-      }
-      const cacheFresh =
-        known?.hash === hash &&
-        Boolean(known.login) &&
-        ctx.provider.name !== "fake" &&
-        process.env.SBX_NO_CACHE !== "1" &&
-        typeof known?.verifiedAt === "number" &&
-        Date.now() < known.verifiedAt
       const who = known?.hash === hash && known.login ? known.login : await login(token)
-      if (!cacheFresh) {
-        const exists = known?.hash === hash && Boolean(known.login) && (await ctx.provider.hasSecret(personSecret(me)))
-        if (exists) {
-          if (ctx.provider.name !== "fake" && process.env.SBX_NO_CACHE !== "1") writeCached(who)
-        } else {
-          await ctx.provider.putSecret(personSecret(me), { [`SBX_GH_TOKEN_${envName(me)}`]: token, [`SBX_GH_LOGIN_${envName(me)}`]: who })
-          writeCached(who)
-          ctx.say(`your GitHub token (${who}) is stored for sandboxes as ${ctx.provider.description} secret ${personSecret(me)}`)
-        }
+      if (known?.hash !== hash || !(await ctx.provider.hasSecret(personSecret(me)))) {
+        await ctx.provider.putSecret(personSecret(me), { [`SBX_GH_TOKEN_${envName(me)}`]: token, [`SBX_GH_LOGIN_${envName(me)}`]: who })
+        mkdirSync(join(STATE_DIR, "github"), { recursive: true, mode: 0o700 })
+        writeFileSync(path, JSON.stringify({ hash, login: who }), { mode: 0o600 })
+        ctx.say(`your GitHub token (${who}) is stored for sandboxes as ${ctx.provider.description} secret ${personSecret(me)}`)
       }
       confirmedSecret = true
       return { token, login: who }

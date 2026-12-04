@@ -26,7 +26,7 @@ import boot from "./guest/boot.sh" with { type: "text" }
 import wrapper from "./guest/browse.py" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
 import {
-  addContext, browseCommand, browsers, contexts, ensureRelay, lendChoice, lends, relayOf, relayToken, removeContext, runBrowse, running, setLendChoice,
+  addContext, browseCommand, browsers, contexts, ensureRelay, lendChoice, lends, paired, relayOf, relayToken, removeContext, runBrowse, running, setLendChoice,
   CONTEXT_RE, type LendRule, type Relay,
 } from "./local.ts"
 import { startProxy } from "./proxy.ts"
@@ -78,6 +78,19 @@ export const browse = (options: BrowseOptions = {}, overrides: BrowseOverrides =
   }
   const wanted = (ctx: SandboxContext) => lends(rule, ctx.profile.name, ctx.sandbox.name, mine(ctx))
   const where = () => (context ? `context ${context}` : "this machine's relay")
+  /**
+   * What to do about a relay that runs with no browser connected (lent, an agent would find
+   * nothing to drive): its browser isn't open, or it never had one. undefined when it has one,
+   * or can't be asked.
+   */
+  const missing = (found: Relay) => {
+    const known = paired(found)
+    return known.length ? `open the one you paired, ${known.join(" or ")}, or pair another: sbx browse pair` : "pair one: sbx browse pair"
+  }
+  const noBrowser = async (): Promise<string | undefined> => {
+    const found = relay()
+    return found && (await running(found)) && (await browsers(found))?.length === 0 ? missing(found) : undefined
+  }
 
   const note = async (ctx: SandboxContext, instance: Instance) => {
     const ports = publishedPorts(ctx.settings, ctx.sandbox.kind)
@@ -89,7 +102,8 @@ export const browse = (options: BrowseOptions = {}, overrides: BrowseOverrides =
     return [
       `You are working inside the sandbox "${ctx.sandbox.name}", and this browser is not in it: it is ${account()}'s browser, on their own computer.`,
       `- A URL with localhost or 127.0.0.1 is that computer's, not this sandbox's. Of this sandbox, that browser reaches only its published ports: ${urls.length ? urls.join("; ") : "none are published"}.`,
-      "- Files given to `upload` are read on that computer, inside browse's own directories there, not from this sandbox.",
+      "- A file path given to a tool (`upload`, the `path` of `screenshot`) is a path on that computer, inside browse's own directories there, not in this sandbox. To upload a file of this sandbox, give `upload` its bytes: `{ name, data }` with the data as base64. A screenshot taken without `path` comes back to you here.",
+      `- If a tool says that no browser is connected or paired, that is for ${account()} to fix on their own computer: open the browser they paired with browse, or pair one with \`sbx browse pair\`. \`browse install\` and \`browse pair\` do nothing in this sandbox: tell them, and wait.`,
       `- Label your tabs so that ${account()} can tell whose they are. The \`tabs\` tool (action \`new\`) and \`navigate\` label a tab they open sbx-${ctx.sandbox.name} unless you give a group of your own: open one that way and pass its id as \`tab\` to \`execute\`. A tab that \`page.goto()\` opens has no label; inside \`execute\`, \`browse.navigate({ url, group: "sbx-${ctx.sandbox.name}" })\` gives it one.`,
     ].join("\n")
   }
@@ -139,7 +153,7 @@ export const browse = (options: BrowseOptions = {}, overrides: BrowseOverrides =
     {
       name: "browse status",
       summary: "this machine's browse: its relay, the browsers paired with it, and which sandboxes it is lent to",
-      run: async () => {
+      run: async (ctx) => {
         const found = relay()
         const installed = command()
         const lines = [`browse: ${installed ?? "not installed on this machine (sbx browse setup)"}`]
@@ -148,9 +162,11 @@ export const browse = (options: BrowseOptions = {}, overrides: BrowseOverrides =
           const up = await running(found)
           lines.push(`relay: ${up ? "running" : "not running (it starts when a sandbox uses it)"} at 127.0.0.1:${found.port}`)
           const connected = up ? await browsers(found) : undefined
-          lines.push(`browsers: ${connected === undefined ? (up ? "could not ask the relay" : "-") : connected.length ? connected.map((b) => `${b.name}${b.default ? " (default)" : ""}`).join(", ") : "none connected (sbx browse pair)"}`)
+          lines.push(`browsers: ${connected === undefined ? (up ? "could not ask the relay" : "-") : connected.length ? connected.map((b) => `${b.name}${b.default ? " (default)" : ""}`).join(", ") : `none connected (${missing(found)})`}`)
         }
         lines.push(`lent to: ${rule === "off" ? 'no sandbox ([browse] lend = "off")' : rule === "all" ? "every sandbox you connect to" : "the sandboxes you made"}`)
+        const now = ctx.registry.network?.lending?.()
+        if (now) lines.push(`lent right now to: ${now.length ? now.join(", ") : "no sandbox"}`)
         const named = Object.keys(contexts())
         if (named.length) lines.push(`contexts: ${named.join(", ")}`)
         console.log(lines.join("\n"))
@@ -182,6 +198,8 @@ export const browse = (options: BrowseOptions = {}, overrides: BrowseOverrides =
         if (!ctx.registry.network?.relend) return ctx.say(`your browser is lent to ${name} from the next \`sbx up ${name}\``)
         ctx.registry.network.relend(name)
         ctx.say(`your browser is lent to ${name}`)
+        const todo = setUp() ? await noBrowser() : undefined
+        if (todo) ctx.say(`no browser is connected to ${where()} right now (${todo})`)
       },
     },
     {
@@ -254,7 +272,12 @@ export const browse = (options: BrowseOptions = {}, overrides: BrowseOverrides =
           if (!(await ensure(found))) log(`the relay isn't running at 127.0.0.1:${found.port} and didn't start; it is tried again when the sandbox asks`)
           const connected = await browsers(found)
           log(`${where()} at 127.0.0.1:${found.port}; browsers: ${connected?.length ? connected.map((b) => b.name).join(", ") : "none connected"}`)
-          return startProxy({ relay: found, sandbox: sctx.sandbox.name, note: await note(sctx, instance), log, ensure })
+          const noBrowser = (theirs: string) => {
+            const known = paired(found)
+            const todo = known.length ? `open the browser they paired with it (${known.join(" or ")}), or to pair one there with \`sbx browse pair\`` : "pair a browser with it there (`sbx browse pair`)"
+            return `No browser is connected to browse on ${account()}'s computer, which lends this sandbox its browser. Nothing in this sandbox can change that: ask ${account()} to ${todo}, and wait. (browse there says: ${theirs})`
+          }
+          return startProxy({ relay: found, sandbox: sctx.sandbox.name, note: await note(sctx, instance), noBrowser, log, ensure })
         },
       })
     },
@@ -280,11 +303,13 @@ export const browse = (options: BrowseOptions = {}, overrides: BrowseOverrides =
         { kind: "off", name: "browse", script: off },
       ],
     }),
-    info: (ctx) => {
+    info: async (ctx) => {
       if (rule === "off") return []
       const { name } = ctx.sandbox
       if (!wanted(ctx)) return [`browse: your browser isn't lent to ${name}, ${lendChoice(ctx.profile.name, name) === false ? "as you said" : `which is ${ctx.sandbox.owner}'s`} (sbx browse attach ${name})`]
       if (!setUp()) return [`browse: agents in ${name} can use your browser once this machine has it set up (sbx browse setup)`]
+      const todo = await noBrowser()
+      if (todo) return [`browse: ${where()} is lent to ${name}, but no browser is connected to it right now (${todo})`]
       return [`browse: your browser is lent to ${name} (${where()})`]
     },
     removed: (ctx) => setLendChoice(ctx.profile.name, ctx.sandbox.name, undefined),
@@ -294,7 +319,8 @@ export const browse = (options: BrowseOptions = {}, overrides: BrowseOverrides =
       if (!found) return [{ level: "fix", label: `browse context ${context}`, fix: `sbx browse setup (or: sbx browse context add ${context})` }]
       const connected = (await running(found)) ? await browsers(found) : undefined
       if (connected === undefined) return [{ level: "info", label: `browse (${where()}): the relay isn't running; it starts when a sandbox uses it` }]
-      if (!connected.length) return [{ level: "fix", label: `browse (${where()}): no browser connected`, fix: "sbx browse pair" }]
+      // Not something to fix before the profile can be used: a browser is lent only while it is open.
+      if (!connected.length) return [{ level: "info", label: `browse (${where()}): no browser connected right now, so sandboxes get none (${missing(found)})` }]
       return [{ level: "ok", label: `browse (${where()}): ${connected.map((b) => b.name).join(", ")}` }]
     },
   }

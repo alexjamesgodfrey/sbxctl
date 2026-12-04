@@ -126,6 +126,13 @@ const envFile = (provider: FakeProvider, sandbox = 0) => provider.instances[sand
 
 // ---------------------------------------------------------------- making an engine
 
+describe("the store", () => {
+  test("waits for another sbx that is writing, instead of failing with a locked database", () => {
+    // Two `sbx up` in two terminals write to the same file at the same moment.
+    expect(new state.Store(":memory:").db.query("PRAGMA busy_timeout").get()).toEqual({ timeout: 10000 })
+  })
+})
+
 describe("making an engine", () => {
   test("a plugin that needs a capability the provider lacks is refused, by name", async () => {
     const provider = fakeProvider({ capabilities: ["snapshots", "secrets"] })

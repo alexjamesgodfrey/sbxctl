@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Codex's MCP servers in one config.toml: the servers sbx's plugins registered (/run/sbx/mcp.json),
 # as a block of its own at the end of the file. The block is replaced each time; what is outside
-# it is left alone.
+# it is left alone by this script (Codex's boot step writes the file anew when sbx sets its model
+# provider, so nothing added by hand outlasts that).
 #   mcp.sh CONFIG [ACCOUNT]     ACCOUNT: who the file belongs to, when not root
 set -euo pipefail
 config=$1
@@ -18,7 +19,7 @@ awk '/^# >>> sbx mcp servers/ { skip = 1 }
 if [ "$(jq length "$want")" -gt 0 ]; then
   {
     [ -s "$config.sbx-tmp" ] && echo
-    echo "# >>> sbx mcp servers (rewritten on every boot; add your own outside this block)"
+    echo "# >>> sbx mcp servers (rewritten on every boot; add your own as [mcp.servers.NAME] in sbx's config)"
     jq -r '.[] |
       if .url then
         "[mcp_servers.\(.name)]\nurl = \(.url | @json)"
