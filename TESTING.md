@@ -261,6 +261,18 @@ With a repo config like [examples/repo/team.toml](examples/repo/team.toml) and i
    forwards on ports of his own; `ssh -F <that home>/.local/state/sbx/ssh/config sbx-t2 id` says `bob`.
 6. `./sbx sleep t2`: each forwarder ends by itself (`<state>/ssh/forward/t2.log` says so).
    `./sbx up t2` brings it back, with the same local ports.
+7. One sandbox per port number: `./sbx up t3 --no-open` says `<port>: localhost:<n> is t3 now; t2 moved
+   to localhost:40000`, and `curl -s localhost:<n>` now reaches the app in t3. `<state>/ssh/forward/t2.pid`
+   holds the same pid as before: t2's connection stayed, one forward moved. `./sbx up t2` moves it back,
+   with both pids unchanged. `./sbx ssh t3 -- true` moves nothing.
+8. Names, with `[ssh] names = true` and `names_port = 1355` in the profile (nothing to install:
+   portless comes with sbxctl): `./sbx up t2` prints `<port>: https://<port>.t2.localhost:1355`, and
+   `curl -s https://<port>.t2.localhost:1355` and `https://<port>.t3.localhost:1355` each reach their own
+   sandbox whichever has the port's own number. Inside, `ssh sbx-t2 'echo $SBX_URL_<PORT>; curl -s
+   "$SBX_URL_<PORT>"'` prints the same address and reaches the app. `./sbx rm` takes the names away
+   (`~/.portless/routes.json`). On a machine that never ran portless, do this with your real home:
+   starting portless adds its certificate authority to the keychain, and a scratch home leaves a
+   trusted one behind for every run.
 
 ## 9. MCP servers and the browser (optional)
 With `[browse] enabled = true` in the profile of section 8, and a browser paired with browse on this

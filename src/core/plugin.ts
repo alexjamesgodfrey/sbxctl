@@ -404,6 +404,16 @@ export interface PluginCommand {
 
 export type PluginKind = "network" | "credential" | "agent" | "client" | "feature"
 
+/** How a sandbox is being brought up on this machine. */
+export interface BringUp {
+  readonly pair: boolean
+  readonly open: boolean
+  /** A person asked for this sandbox here (`sbx up`, `sbx preview`), rather than a connection
+   * waking it on its way in (`sbx ssh`, an editor). What only one sandbox at a time can have on a
+   * machine, a published port's own number say, goes to the one that was asked for. */
+  readonly claim?: boolean
+}
+
 export interface SandboxPlugin {
   /** Unique within a profile; also names the plugin's guest steps and state. */
   readonly id: string
@@ -431,9 +441,9 @@ export interface SandboxPlugin {
   readonly afterBoot?: (ctx: SandboxContext, instance: Instance) => Awaitable<void>
   /** Called asynchronously during boot when the instance is created ("created") or when the guest
    * writes a milestone to /run/sbx/events (e.g. "ssh:ready", "t3:ready"). */
-  readonly bootEvent?: (ctx: SandboxContext, instance: Instance, event: string, options: { readonly pair: boolean; readonly open: boolean }) => Awaitable<void>
+  readonly bootEvent?: (ctx: SandboxContext, instance: Instance, event: string, options: BringUp) => Awaitable<void>
   /** The sandbox is up. `firstBoot` and `pair` say whether to introduce it to clients. */
-  readonly ready?: (ctx: SandboxContext, instance: Instance, options: { pair: boolean; open: boolean }) => Awaitable<void>
+  readonly ready?: (ctx: SandboxContext, instance: Instance, options: BringUp) => Awaitable<void>
   /** Lines for `sbx up` to print about a running sandbox. */
   readonly info?: (ctx: SandboxContext, instance: Instance) => Awaitable<ReadonlyArray<string>>
   readonly beforeSleep?: (ctx: SandboxContext, instance: Instance) => Awaitable<void>

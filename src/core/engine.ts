@@ -13,7 +13,7 @@ import { assemble, uploadCompact, uploadScript, waitThenBoot, type GuestBundle }
 import { isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
 import { orderedSteps } from "./image.ts"
 import type {
-  Awaitable, CommandContext, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
+  Awaitable, BringUp, CommandContext, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
 } from "./plugin.ts"
 import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } from "./provider.ts"
 import { LEND_NAME_RE, MCP_NAME_RE, publishedPorts } from "./plugin.ts"
@@ -114,6 +114,8 @@ export interface UpOptions {
   readonly pair?: boolean
   /** Open desktop apps; false prints links instead. */
   readonly open?: boolean
+  /** false: a connection woke it on its way in, nobody asked for it here (see BringUp.claim). */
+  readonly claim?: boolean
 }
 
 export interface Plan {
@@ -472,7 +474,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (already) {
           say(`${name} is already awake`)
           // Someone else may have woken it: this machine still needs its way in.
-          yield* introduce(sandbox, already, { pair: options.pair ?? false, open: options.open ?? true }, false, sandbox.kind === "preview" && !options.pair)
+          yield* introduce(sandbox, already, { pair: options.pair ?? false, open: options.open ?? true, claim: options.claim ?? true }, false, sandbox.kind === "preview" && !options.pair)
           return yield* printInfo(sandbox, already)
         }
         if (sandbox.status === "awake") {
@@ -498,7 +500,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         store.update(name, { instanceId: instance.id, status: "awake", wokeAt: Date.now() / 1000 })
         const current = store.get(name)!
 
-        const introOpts = { pair: options.pair || firstBoot, open: options.open ?? true }
+        const introOpts = { pair: options.pair || firstBoot, open: options.open ?? true, claim: options.claim ?? true }
         const networkOnly = current.kind === "preview" && !options.pair
         const seenEvents = new Set<string>()
         const pendingEvents: Promise<unknown>[] = []
@@ -640,7 +642,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     /** Tell the plugins a sandbox is up on this machine (its way in, pairing, host lists).
      * `networkOnly`: only the network plugin, for a sandbox that isn't added to apps. */
-    const introduce = (sandbox: Sandbox, instance: ProviderInstance, options: { pair: boolean; open: boolean }, firstBoot = false, networkOnly = false) =>
+    const introduce = (sandbox: Sandbox, instance: ProviderInstance, options: BringUp, firstBoot = false, networkOnly = false) =>
       eachSoft("introducing the sandbox", (p) => (!networkOnly || p.kind === "network") && p.ready ? lift(p.id, () => p.ready!(wctx(p, sandbox, { firstBoot }), handle(instance), options)) : undefined)
 
     const pair = (name: string, options: { open?: boolean } = {}) =>
@@ -878,7 +880,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               // Whatever the wake prints is for people; this command's output may be a byte stream.
               const log = console.log
               console.log = (...args: unknown[]) => console.error(...args)
-              yield* up(name, { open: false }).pipe(Effect.ensuring(Effect.sync(() => (console.log = log))))
+              yield* up(name, { open: false, claim: false }).pipe(Effect.ensuring(Effect.sync(() => (console.log = log))))
               sandbox = store.get(name)!
               instance = yield* running(sandbox)
               if (!instance) return yield* fail(`${name} did not stay awake`)

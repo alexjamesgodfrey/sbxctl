@@ -224,6 +224,11 @@ A profile has one network, switched on by its section: how people reach its sand
     port](#published-ports) on `localhost` at its own number when that is free. An app that knows its
     own origin (`http://localhost:3010`) then works as it does on your machine. The forwarder ends
     when the sandbox sleeps; `sbx up NAME` brings it back.
+  - **One sandbox per port number.** Two sandboxes of a profile publish the same port, and only one
+    can have `localhost:3010` on your machine: the one you last ran `sbx up` (or `sbx preview`) on.
+    The sandbox that had the number moves to another one (`sbx url NAME` says which). Both stay
+    connected, T3 and Rex included: only that one forward moves. `sbx ssh` and editors never take
+    a number. With [names](#names-for-published-ports) nobody has to care which sandbox has it.
   - **A lender**, when your machine lends the sandbox something ([your browser](#the-browser)): a
     second connection of its own, which puts a socket in the sandbox that leads back to your
     loopback. It ends and comes back with the sandbox like the forwarder, and neither can take the
@@ -432,6 +437,37 @@ policy lets in. sbx maps that address to the app's port on the sandbox's loopbac
 find them as `SBX_URL_<NAME>` (and `SBX_URL` for the sandbox), and a connection to the app behind a
 port counts as use. Over [ssh](#networks-tailscale-or-ssh) each port is forwarded to your own
 `localhost`, at the same number when that is free there; `local` and `serve` work the same way.
+
+#### Names for published ports
+
+Over ssh, a port's address on your machine is `http://localhost:<some port>`: the same for every
+sandbox, and only one of them can have the real number. `names` gives each sandbox's ports an address
+of their own:
+
+```toml
+[profiles.app.ssh]
+enabled = true
+names = true          # https://<port>.<sandbox>.localhost:<names_port>, e.g. https://web.pr-12.localhost:1355
+names_port = 1355     # the port your team runs portless on; 443 (portless's own default) needs sudo to start
+```
+
+The names come from [portless](https://github.com/vercel-labs/portless), a small proxy on your own
+machine. It comes with sbxctl, so there is nothing to install: `sbx up NAME` points each name at
+where the port's forward is, and starts portless on `names_port` when it isn't serving there
+(`sbx rm` takes the names away). The first time portless starts on a machine it makes a certificate
+authority of its own (in `~/.portless`) and has the machine trust it, which is what lets browsers
+accept the names; sbx says so when that happens. `*.localhost` always means your own machine, so
+nothing becomes public by this. Portless listens on every interface of your machine, though, as it
+does for anything else you run through it.
+
+The address is the same for everyone and from inside the sandbox: programs there find it as
+`SBX_URL_<NAME>`, and the sandbox runs portless too, on the same port and with a certificate
+authority it trusts, so an app that is told its own address can call itself at it. Each sandbox has
+its own cookies, and several can be open at once.
+
+A sign-in provider that only sends people back to `http://localhost:<port>` (Google does not accept
+`.localhost` names) still works: the app takes the return on its real port, which is on
+`localhost` for the sandbox you last ran `sbx up` on, and passes it on to its name.
 
 ### Previews
 

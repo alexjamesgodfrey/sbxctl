@@ -364,7 +364,7 @@ describe("up", () => {
     expect(story(provider)).toEqual(["create sbx-api", "upload to sb-1", "boot state of sb-1?", "afterBoot", "exec sb-1: echo hi", "ready", "info"])
     const sandbox: SandboxInfo = { name: "api", repo: null, branch: null, workdir: "/work/work", repos: [], firstBoot: true, kind: "dev", owner: me() }
     expect(seen.afterBoot).toEqual({ sandbox, planning: false, instance: "sb-1", answer: 0 })
-    expect(seen.ready).toEqual({ firstBoot: true, instance: "sb-1", options: { pair: true, open: true } })
+    expect(seen.ready).toEqual({ firstBoot: true, instance: "sb-1", options: { pair: true, open: true, claim: true } })
     // Where the sandbox is comes from the network plugin; here there is none, so its instance is named.
     expect(printed).toEqual(["\napi: sb-1  (empty → /work/work)", "  https://sb-1.example", "  thread: none yet"])
   })
@@ -385,12 +385,26 @@ describe("up", () => {
     expect(store.get("api")).toEqual(first)
     expect(said).toContain("api is already awake")
     // It is introduced to this machine again (someone else may have woken it), without pairing...
-    expect(introductions).toEqual([{ instance: "sb-1", pair: true, open: true }, { instance: "sb-1", pair: false, open: true }])
+    expect(introductions).toEqual([{ instance: "sb-1", pair: true, open: true, claim: true }, { instance: "sb-1", pair: false, open: true, claim: true }])
     // ...unless asked.
     await run(engine.up("api", { pair: true, open: false }))
-    expect(introductions.at(-1)).toEqual({ instance: "sb-1", pair: true, open: false })
+    expect(introductions.at(-1)).toEqual({ instance: "sb-1", pair: true, open: false, claim: true })
     expect(provider.requests).toHaveLength(1)
     expect(printed.filter((line) => line.startsWith("\napi: "))).toHaveLength(3)
+  })
+
+  test("a connection that wakes a sandbox on its way in is not a person asking for it here", async () => {
+    const provider = fakeProvider()
+    const introductions: Array<{ claim?: boolean }> = []
+    const client: SandboxPlugin = { id: "client", kind: "client", ready: (_ctx, _instance, options) => void introductions.push({ ...options }) }
+    const { engine } = await setup([client], { provider })
+    await run(engine.up("api"))
+    await run(engine.sleep("api"))
+    expect(introductions.at(-1)!.claim).toBe(true)
+    // What `sbx ssh` and an editor's ssh do: wake it, and take nothing that is another sandbox's.
+    expect(await engine.commandContext(client).open("api", { wake: true })).not.toBeNull()
+    expect(introductions).toHaveLength(2)
+    expect(introductions.at(-1)!.claim).toBe(false)
   })
 
   test("the repo: given, or the profile's, or none", async () => {

@@ -3,6 +3,7 @@
  * instance is a stand-in that records what it is asked, and the forwarder is never started.
  */
 import { beforeEach, describe, expect, test } from "bun:test"
+import { spawn } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
@@ -11,7 +12,7 @@ import { lendSocket, type GuestContribution, type Instance, type Lend, type Netw
 import { account } from "../src/core/shared.ts"
 import { github, personSecret } from "../src/plugins/github/index.ts"
 import { rex } from "../src/plugins/rex/index.ts"
-import { hostAlias, paths, ssh, sshDir } from "../src/plugins/ssh/index.ts"
+import { hostAlias, nameUrl, paths, portlessCommand, PORTLESS_VERSION, ssh, sshDir } from "../src/plugins/ssh/index.ts"
 
 const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
 process.env.HOME = HOME
@@ -88,11 +89,11 @@ describe("the ssh plugin", () => {
     const guest = (await plugin.guest!(context())) as GuestContribution
     expect(guest.env).toEqual({ SBX_NETWORK: "ssh", SBX_SSH_RELAY_PORT: "2300", SBX_PORTS: "", SBX_LENDS: "" })
     expect(guest.files!.map((f) => f.path)).toEqual(["/run/sbx/ssh/relay.py", "/run/sbx/ssh/person.sh"])
-    expect(guest.steps).toEqual([expect.objectContaining({ kind: "boot", order: 21, name: "ssh" })])
+    expect(guest.steps).toEqual([expect.objectContaining({ kind: "boot", order: 21, name: "ssh" }), expect.objectContaining({ kind: "boot", order: 22, name: "ssh-names" })])
     // A published port is watched for use: a browser on it keeps the sandbox awake.
     const withPorts = (await plugin.guest!(context({ ports: [{ name: "auth", port: 3010 }] }))) as GuestContribution
     expect(withPorts.env!.SBX_PORTS).toBe("auth:3010:0:3010")
-    expect(withPorts.steps!.map((s) => `${s.kind}:${s.name}`)).toEqual(["boot:ssh", "activity:ports"])
+    expect(withPorts.steps!.map((s) => `${s.kind}:${s.name}`)).toEqual(["boot:ssh", "boot:ssh-names", "activity:ports"])
     expect(plugin.image!(context())[0]!.commands.join("\n")).toContain("openssh-server")
     const reg = registry()
     plugin.register!({ ...context(), registry: reg } as ProfileContext)
@@ -223,6 +224,270 @@ describe("the ssh plugin", () => {
   test("its commands: ssh for people, the proxy and the forwarder for sbx itself", () => {
     const commands = ssh().commands!
     expect(commands.map((c) => [c.name, c.internal === true])).toEqual([["ssh", false], ["ssh-proxy", true], ["ssh-forward", true], ["ssh-lend", true]])
+  })
+})
+
+describe("a published port's own number goes to the sandbox that was asked for", () => {
+  const asked = { pair: false, open: true, claim: true }
+  const woken = { pair: false, open: true, claim: false }
+  const record = () => JSON.parse(readFileSync(paths.portsPath(), "utf8")) as Record<string, { ports: Record<string, number>; clients: Record<string, number>; targets: Record<string, number>; profile: string }>
+  /** As if a sandbox's forwarder ran: a process of its own, which the test may end. */
+  const running = (name: string) => {
+    const child = spawn("sleep", ["30"], { detached: true, stdio: "ignore" })
+    child.unref()
+    mkdirSync(join(sshDir(), "forward"), { recursive: true })
+    writeFileSync(paths.pidPath(name), JSON.stringify({ pid: child.pid }))
+    return child.pid!
+  }
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const stop = (...pids: number[]) => {
+    for (const pid of pids) {
+      try {
+        process.kill(pid, "SIGKILL")
+      } catch {
+        // already ended
+      }
+    }
+  }
+
+  test("`sbx up` moves the forward on both running connections, and nothing else of them", async () => {
+    const moves: string[] = []
+    const started: string[] = []
+    const said: string[] = []
+    const plugin = ssh({}, { startForwarder: (profile, sandbox) => void started.push(`${profile}/${sandbox}`), reachable: async () => true, mux: async (sandbox, op, local, target) => (moves.push(`${sandbox} ${op} ${local}->${target}`), true) })
+    const auth = await freePort()
+    const one = context({ name: "one", ports: [{ name: "auth", port: auth }] })
+    const two = context({ name: "two", ports: [{ name: "auth", port: auth }], said })
+    plugin.register!(one)
+    await plugin.ready!(one, instance(), asked)
+    // A connection that wakes a sandbox on its way in takes nobody's number.
+    await plugin.ready!(two, instance(), woken)
+    const before = record()
+    expect(before.one!.ports.auth).toBe(auth)
+    const spare = before.two!.ports.auth!
+    expect(spare).toBeGreaterThanOrEqual(40000)
+    expect(before.one!.targets).toEqual({ auth })
+    expect(before.one!.profile).toBe("team")
+    expect(moves).toEqual([])
+
+    const pids = [running("one"), running("two")]
+    try {
+      started.length = 0
+      await plugin.ready!(two, instance(), asked)
+      // Off the numbers first, then onto the new ones: each on its own connection.
+      expect(moves).toEqual([`one cancel ${auth}->${auth}`, `two cancel ${spare}->${auth}`, `two forward ${auth}->${auth}`, `one forward ${spare}->${auth}`])
+      const after = record()
+      expect(after.two!.ports.auth).toBe(auth)
+      expect(after.one!.ports.auth).toBe(spare)
+      expect(after.one!.clients).toEqual(before.one!.clients)
+      expect(after.two!.clients).toEqual(before.two!.clients)
+      expect(said).toContain(`auth: localhost:${auth} is two now; one moved to localhost:${spare}`)
+      // Both forwarders are the ones that ran before.
+      expect(started).toEqual([])
+      expect(pids.every(alive)).toBe(true)
+      // Asked for again: there is nothing to move.
+      moves.length = 0
+      await plugin.ready!(two, instance(), asked)
+      expect(moves).toEqual([])
+    } finally {
+      stop(...pids)
+    }
+  })
+
+  test("the sandbox that had the number is asleep: only the record changes, and a new sandbox starts on it", async () => {
+    const moves: string[] = []
+    const starts: string[][] = []
+    const plugin = ssh({}, { startForwarder: (_p, _s, args) => void starts.push(args ?? []), reachable: async () => true, mux: async (sandbox, op) => (moves.push(`${sandbox} ${op}`), true) })
+    const auth = await freePort()
+    const old = context({ name: "old", ports: [{ name: "auth", port: auth }] })
+    plugin.register!(old)
+    await plugin.ready!(old, instance(), asked)
+    starts.length = 0
+    // A new sandbox: its ports are allocated when it is created, before it is ready.
+    const fresh = context({ name: "fresh", ports: [{ name: "auth", port: auth }] })
+    await plugin.bootEvent!(fresh, instance(), "created", asked)
+    await plugin.ready!(fresh, instance(), asked)
+    expect(moves).toEqual([])
+    expect(record().fresh!.ports.auth).toBe(auth)
+    expect(record().old!.ports.auth).toBeGreaterThanOrEqual(40000)
+    expect(starts).toHaveLength(1)
+    expect(starts[0]).toContain(`127.0.0.1:${auth}:127.0.0.1:${auth}`)
+  })
+
+  test("a forwarder that can't be told is started again with the ports as they are now", async () => {
+    const started: string[] = []
+    const plugin = ssh({}, { startForwarder: (profile, sandbox) => void started.push(`${profile}/${sandbox}`), reachable: async () => true, mux: async () => false })
+    const auth = await freePort()
+    const one = context({ name: "one", ports: [{ name: "auth", port: auth }] })
+    const two = context({ name: "two", ports: [{ name: "auth", port: auth }] })
+    plugin.register!(one)
+    await plugin.ready!(one, instance(), asked)
+    await plugin.ready!(two, instance(), woken)
+    const pids = [running("one"), running("two")]
+    try {
+      started.length = 0
+      await plugin.ready!(two, instance(), asked)
+      expect(record().two!.ports.auth).toBe(auth)
+      expect(started.sort()).toEqual(["team/one", "team/two"])
+      for (let i = 0; i < 40 && pids.some(alive); i++) await new Promise((r) => setTimeout(r, 50))
+      expect(pids.some(alive)).toBe(false)
+    } finally {
+      stop(...pids)
+    }
+  })
+
+  test("a number another program has stays that program's", async () => {
+    const taken = await busy()
+    try {
+      const moves: string[] = []
+      const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true, mux: async (sandbox, op) => (moves.push(`${sandbox} ${op}`), true) })
+      const ctx = context({ ports: [{ name: "web", port: taken.port }] })
+      plugin.register!(ctx)
+      await plugin.ready!(ctx, instance(), asked)
+      await plugin.ready!(ctx, instance(), asked)
+      expect(record().api!.ports.web).not.toBe(taken.port)
+      expect(moves).toEqual([])
+    } finally {
+      taken.close()
+    }
+  })
+})
+
+describe("names for the published ports, through portless", () => {
+  const asked = { pair: false, open: true, claim: true }
+  const named = (o: { installed?: boolean; serving?: boolean; trusts?: boolean } = {}) => {
+    const ran: string[] = []
+    let serving = o.serving ?? false
+    const state = mkdtempSync(join(tmpdir(), "sbxctl-portless-"))
+    const plugin = ssh(
+      { names: { port: 1355 } },
+      {
+        startForwarder: () => {},
+        reachable: async () => true,
+        mux: async () => true,
+        portless: (args) => {
+          if (o.installed === false) return null
+          ran.push(args.join(" "))
+          if (args[0] === "proxy") {
+            serving = true
+            // As portless does when it starts: a certificate authority, trusted where it can be.
+            if (o.trusts !== false) writeFileSync(join(state, "ca.trusted"), "")
+          }
+          return 0
+        },
+        portlessState: state,
+        listening: async () => serving,
+      },
+    )
+    return { plugin, ran, state }
+  }
+
+  test("the address is the same for everyone and from inside: the sandbox is told it, and runs portless too", async () => {
+    expect(nameUrl("auth", "pr-12", 1355)).toBe("https://auth.pr-12.localhost:1355")
+    expect(nameUrl("Web-App", "pr-12", 443)).toBe("https://web-app.pr-12.localhost")
+    const { plugin } = named()
+    const guest = (await plugin.guest!(context({ name: "pr-12", ports: [{ name: "auth", port: 3010 }, { name: "web-app", port: 3000 }] }))) as GuestContribution
+    expect(guest.env).toMatchObject({
+      SBX_NAMES_PORT: "1355",
+      SBX_NAMES_PORTLESS: PORTLESS_VERSION,
+      SBX_URL_AUTH: "https://auth.pr-12.localhost:1355",
+      SBX_URL_WEB_APP: "https://web-app.pr-12.localhost:1355",
+    })
+    expect(guest.steps!.map((s) => `${s.kind}:${s.name}`)).toEqual(["boot:ssh", "boot:ssh-names", "activity:ports"])
+    expect(plugin.image!(context()).map((s) => s.commands.join("\n")).join("\n")).toContain(`npm install -g portless@${PORTLESS_VERSION}`)
+    // Without names nothing is told and nothing is installed; the step stays, to clean up.
+    const plain = ssh({})
+    expect(Object.keys(((await plain.guest!(context({ ports: [{ name: "auth", port: 3010 }] }))) as GuestContribution).env!).filter((k) => k.startsWith("SBX_URL") || k.startsWith("SBX_NAMES"))).toEqual([])
+    expect(plain.image!(context()).map((s) => s.commands.join("\n")).join("\n")).not.toContain("portless")
+    expect(() => ssh({ names: { port: 0 } })).toThrow("names_port is a port number")
+  })
+
+  test("bringing a sandbox up points its names at its forwards and starts portless when it isn't serving", async () => {
+    const { plugin, ran } = named()
+    const auth = await freePort()
+    const ctx = context({ ports: [{ name: "auth", port: auth }] })
+    plugin.register!(ctx)
+    await plugin.ready!(ctx, instance(), asked)
+    expect(ran).toEqual([`alias auth.api ${auth}`, "proxy start -p 1355"])
+    expect(await ctx.registry.network!.portUrl!("api", instance(), { name: "auth", port: auth })).toBe("https://auth.api.localhost:1355")
+    expect(((await plugin.info!(ctx, instance())) as string[])[2]).toBe("auth: https://auth.api.localhost:1355")
+    // Serving already: only the name is pointed again.
+    ran.length = 0
+    await plugin.ready!(ctx, instance(), asked)
+    expect(ran).toEqual([`alias auth.api ${auth}`])
+    ran.length = 0
+    await plugin.removed!(ctx)
+    expect(ran).toEqual(["alias --remove auth.api"])
+  })
+
+  test("a sandbox moved off a number has its name follow it", async () => {
+    const { plugin, ran } = named({ serving: true })
+    const auth = await freePort()
+    const one = context({ name: "one", ports: [{ name: "auth", port: auth }] })
+    const two = context({ name: "two", ports: [{ name: "auth", port: auth }] })
+    plugin.register!(one)
+    await plugin.ready!(one, instance(), asked)
+    ran.length = 0
+    await plugin.ready!(two, instance(), asked)
+    const all = JSON.parse(readFileSync(paths.portsPath(), "utf8"))
+    expect(all.two.ports.auth).toBe(auth)
+    expect(ran).toEqual([`alias auth.one ${all.one.ports.auth}`, `alias auth.two ${auth}`])
+  })
+
+  test("portless comes with sbxctl, at the version that goes into sandboxes: nobody installs it", async () => {
+    const manifest = JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { dependencies: Record<string, string> }
+    expect(manifest.dependencies.portless).toBe(PORTLESS_VERSION)
+    const [runtime, cli] = portlessCommand()!
+    expect(runtime).toBe(process.execPath)
+    expect(cli).toBe(join(import.meta.dir, "..", "node_modules", "portless", "dist", "cli.js"))
+    expect(Bun.spawnSync([runtime!, cli!, "--version"]).stdout.toString().trim()).toBe(PORTLESS_VERSION)
+  })
+
+  test("a machine whose portless sbx starts is told that it now trusts portless's certificate authority, once", async () => {
+    const said: string[] = []
+    const { plugin, state } = named()
+    const ctx = context({ ports: [{ name: "auth", port: await freePort() }], said })
+    plugin.register!(ctx)
+    await plugin.ready!(ctx, instance(), asked)
+    await plugin.ready!(ctx, instance(), asked)
+    expect(said.filter((m) => m.includes("portless"))).toEqual([
+      `portless serves the names on port 1355 from now on; so that browsers accept them, its certificate authority (${join(state, "ca.pem")}) is now one this machine trusts`,
+    ])
+    // One that was serving and trusted already hears nothing.
+    const quiet: string[] = []
+    const before = named({ serving: true })
+    writeFileSync(join(before.state, "ca.trusted"), "")
+    const again = context({ name: "two", ports: [{ name: "auth", port: await freePort() }], said: quiet })
+    before.plugin.register!(again)
+    await before.plugin.ready!(again, instance(), asked)
+    expect(quiet.filter((m) => m.includes("portless"))).toEqual([])
+  })
+
+  test("where portless could not have the machine trust it, sbx says the command that does", async () => {
+    const said: string[] = []
+    const { plugin } = named({ trusts: false })
+    const ctx = context({ ports: [{ name: "auth", port: await freePort() }], said })
+    plugin.register!(ctx)
+    await plugin.ready!(ctx, instance(), asked)
+    await plugin.ready!(ctx, instance(), asked)
+    expect(said.filter((m) => m.includes("certificates"))).toEqual([`browsers here don't trust the names' certificates yet: \`${portlessCommand()!.join(" ")} trust\` once`])
+  })
+
+  test("an sbx without its dependencies says how to get portless, once", async () => {
+    const said: string[] = []
+    const { plugin } = named({ installed: false })
+    const ctx = context({ ports: [{ name: "auth", port: await freePort() }], said })
+    plugin.register!(ctx)
+    await plugin.ready!(ctx, instance(), asked)
+    await plugin.ready!(ctx, instance(), asked)
+    expect(said.filter((m) => m.includes("portless"))).toEqual(["https://auth.api.localhost:1355 needs portless, which comes with sbxctl: `bun install` where sbxctl is, then `sbx up api` again"])
   })
 })
 

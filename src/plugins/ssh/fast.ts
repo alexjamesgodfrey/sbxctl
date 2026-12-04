@@ -20,6 +20,23 @@ export const lendPidPath = (sandbox: string) => join(sshDir(), "lend", `${sandbo
 export const lendLogPath = (sandbox: string) => join(sshDir(), "lend", `${sandbox}.log`)
 export const hostAlias = (sandbox: string) => `sbx-${sandbox}`
 
+/** The socket through which a running forwarder's ssh is told to move one forward (`ssh -O`). ""
+ * when the state directory is too deep for a socket's path: forwards then move by starting the
+ * forwarder again. */
+export const controlPath = (sandbox: string) => {
+  const path = join(sshDir(), "forward", `${sandbox}.ctl`)
+  return path.length < 100 ? path : ""
+}
+
+/** The arguments that make a forwarder's ssh listen on its control socket. */
+export const masterArgs = (sandbox: string) => {
+  const path = controlPath(sandbox)
+  if (!path) return []
+  // Only one forwarder runs for a sandbox, so a socket that is still there is a dead one's.
+  rmSync(path, { force: true })
+  return ["-M", "-S", path]
+}
+
 export const readJson = <A>(path: string, fallback: A): A => {
   try {
     return JSON.parse(readFileSync(path, "utf8")) as A
@@ -146,7 +163,7 @@ export const tryFastForward = async (name: string): Promise<number | null> => {
     "ssh",
     [
       "-F", configPath(), "-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-      "-o", `ProxyCommand=${proxy}`, ...(forwards as string[]), hostAlias(name),
+      ...masterArgs(name), "-o", `ProxyCommand=${proxy}`, ...(forwards as string[]), hostAlias(name),
     ],
     { stdio: ["ignore", "inherit", "inherit"] },
   )

@@ -260,6 +260,11 @@ describe("config.toml", () => {
     const ssh = root(modal + "[profiles.solo.ssh]\nenabled = true\n").profile("solo")
     expect(ssh.plugins[0]).toMatchObject({ id: "ssh", kind: "network", requires: ["connectTokens"] })
     expect(ids(ssh)).not.toContain("tailscale")
+    // Names for the published ports are the ssh network's, on the port a team runs portless on.
+    const images = (profile: typeof ssh) => profile.plugins[0]!.image!({} as never).map((step) => step.commands.join("\n")).join("\n")
+    expect(images(ssh)).not.toContain("portless")
+    expect(images(root(modal + "[profiles.solo.ssh]\nenabled = true\nnames = true\nnames_port = 1355\n").profile("solo"))).toContain("npm install -g portless@")
+    expect(refusal(() => root(modal + '[profiles.solo.ssh]\nenabled = true\nnames = true\nnames_port = "x"\n').profile("solo"))).toBe('profile solo: [ssh] names_port is a port number, not "x"')
     // Rex connects over either.
     expect(ids(ssh)).toContain("rex")
     expect(ids(tailnet)).toContain("rex")

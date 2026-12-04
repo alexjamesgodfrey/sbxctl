@@ -59,8 +59,11 @@ export const DEFAULTS: Record<string, Section> = {
   // How people reach a sandbox: one of these. Tailscale: the sandbox joins your tailnet
   // (oauth_file: default <config dir>/tailscale-oauth.json). ssh: plain ssh through the
   // provider's proxy, with nothing to install and nothing public (needs connect tokens).
+  // ssh names: each published port also at https://<port>.<sandbox>.localhost:<names_port>,
+  // through portless on each person's machine and inside the sandbox; names_port is the port
+  // your team runs portless on (443 is portless's own default).
   tailscale: { enabled: false, tailnet: "", tag: "", hostname_prefix: "", oauth_file: "" },
-  ssh: { enabled: false, relay_port: 2222 },
+  ssh: { enabled: false, relay_port: 2222, names: false, names_port: 443 },
   agents: { claude: true, codex: true },
   extra_tailnet: { name: "", tag: "", oauth_file: "", ssh: [] },
   // Your model proxy. On the tailnet (tailnet_forwards), the tailnet policy is what lets sandboxes
@@ -271,7 +274,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
           ...(c.tailscale!.hostname_prefix !== "" ? { hostnamePrefix: c.tailscale!.hostname_prefix } : {}),
           ...(c.tailscale!.oauth_file ? { oauthFile: c.tailscale!.oauth_file } : {}),
         }),
-      sshOn && ssh({ relayPort: c.ssh!.relay_port }),
+      sshOn && checked("[ssh]", () => ssh({ relayPort: c.ssh!.relay_port, ...(c.ssh!.names === true ? { names: { port: c.ssh!.names_port } } : {}) })),
       tailnet && xt.name && tailscaleSsh({ name: xt.name, tag: xt.tag, oauthFile: xt.oauth_file, ssh: xt.ssh }),
       hasProxy &&
         modelProxy({
