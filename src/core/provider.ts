@@ -7,7 +7,7 @@
  * sandbox itself (its name, repo and snapshots) is the engine's to keep, in state.ts.
  */
 import { Context, Data, type Effect, type Layer } from "effect"
-import type { Capability, ExecResult, ImageSpec, SandboxSpec } from "./plugin.ts"
+import type { Capability, ExecResult, Finding, ImageSpec, SandboxSpec } from "./plugin.ts"
 
 /** A failure with a message meant for the person running the command. */
 export class SbxError extends Data.TaggedError("SbxError")<{ readonly message: string; readonly cause?: unknown }> {}
@@ -74,6 +74,12 @@ export interface SandboxProviderShape {
   readonly lifetimeLimit?: boolean
   /** Do the credentials work? */
   readonly check: Effect.Effect<void, SbxError>
+  /**
+   * What `sbx doctor` says about the provider beyond its credentials, asked once those work. For a
+   * provider that runs on something a person sets up first and it never makes itself (a cluster,
+   * say): one finding for each piece, with what to do about a missing one.
+   */
+  readonly doctor?: Effect.Effect<ReadonlyArray<Finding>, SbxError>
   /** True if `create` supports `bootFromStdin` and instances implement `streamBoot`. */
   readonly supportsStdinBoot?: boolean
   readonly create: (request: CreateRequest, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<ProviderInstance, SbxError | NameInUse>

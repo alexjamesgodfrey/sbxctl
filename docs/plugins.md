@@ -817,7 +817,8 @@ Dockerfile, start a container from it, run commands in it and snapshot its files
 hundred lines); [src/providers/modal/index.ts](../src/providers/modal/index.ts) uses every capability;
 [src/providers/exe/index.ts](../src/providers/exe/index.ts) is one for a platform of lasting VMs, where
 an instance is its own snapshot and most capabilities are built from other things;
-[src/providers/nitro/index.ts](../src/providers/nitro/index.ts) targets AWS Nitro Sandboxes across EKS, ECS, and EC2.
+[src/providers/nitro/index.ts](../src/providers/nitro/index.ts) is one that runs on something a person
+sets up first (a cluster): it makes only what belongs to one sandbox, and says in `sbx doctor` what of the setup is missing.
 The contract is [src/core/provider.ts](../src/core/provider.ts).
 
 Unlike a plugin, a provider is written with Effect: a factory returns a `ProviderDefinition`, whose
@@ -876,6 +877,7 @@ What the engine expects of each part, with how the Docker provider does it:
 | `snapshot` | The whole filesystem, kept until `deleteSnapshot`. A sandbox's installs, repos and device identities live there. | `docker commit`, plus a tag so `docker image prune` leaves it alone |
 | `terminate` | Stop it and free the name. | `docker rm -f` |
 | `destroy` (optional) | Stop it and keep nothing of it. Only where the snapshot of an instance is the instance itself (exe.dev: a paused VM): there `terminate` leaves that VM, which is right for a sleep and wrong for `sbx rm`. The engine uses it for a removal, and `terminate` where there is none. | Not there |
+| `doctor` (optional) | What `sbx doctor` says about the provider beyond its credentials: one finding per piece of a setup it uses and never makes itself (AWS Nitro: the cluster, its namespace and classes), with what to do about a missing one. Asked once `check` has passed. | Not set: `check` is all |
 | `lifetimeLimit` (optional) | `false` when an instance runs until it is stopped and `timeoutSeconds` limits nothing (exe.dev). Sandboxes then don't put themselves to sleep ahead of a limit. | Not set: there is one |
 | `exitSnapshot(id)` | Every provider has it: it is what lets a sandbox put itself to sleep. The snapshot an instance left when its main process ended (it put itself to sleep, or hit your lifetime limit), kept like one from `snapshot`, or `{ none: why }`. Fail while it is still being written; the engine asks again. | A container whose main process ended is still there, stopped: `docker commit` it, then `docker rm` |
 | `discardExitSnapshot(id)` | Delete the exit snapshot of an instance the engine snapshotted itself and then terminated, if your platform made one anyway. | Nothing to do: `terminate` removed the container |

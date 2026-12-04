@@ -1,27 +1,25 @@
-"""AWS Nitro Sandboxes host/sibling helper (Python standard library only).
+"""The egress proxy of one sandbox: it adds request headers that the sandbox must not hold.
 
-Subcommands:
-  proxy.py egress <config.json>    TLS-terminating header-injection proxy (runs OUTSIDE sandbox)
-  proxy.py connect <config.json>   JWT-verified WebSocket relay to sandbox SSH relay (runs OUTSIDE sandbox)
-  proxy.py identity <config.json>  Refreshes OIDC identity token file for sidecars
+It runs in a pod of its own next to the sandbox, never in it. The sandbox resolves each domain
+with a header rule to this pod, and trusts the certificate authority this proxy signs with (the
+key stays here). The proxy ends TLS, sets the rule's headers, and passes the request on to the
+real host. Python standard library and the `openssl` command only.
+
+    egress.py <config.json>     {"routes": {domain: [[header, value], ...]}, "ca_cert", "ca_key"}
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
-import hmac
 import json
 import os
-import socket
 import ssl
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
+
 
 CHUNK = 1 << 16
 HEAD_LIMIT = 1 << 17
@@ -266,131 +264,7 @@ async def run_egress(cfg_path: str) -> None:
         await server.serve_forever()
 
 
-# ---------------------------------------------------------------- WebSocket connect gateway
-
-
-def b64u_decode(data: str) -> bytes:
-    pad = "=" * (-len(data) % 4)
-    return base64.urlsafe_b64decode(data + pad)
-
-
-def verify_jwt(token: str, secret_hex: str) -> dict | None:
-    parts = token.strip().split(".")
-    if len(parts) != 3:
-        return None
-    header_b64, payload_b64, sig_b64 = parts
-    expected = hmac.new(bytes.fromhex(secret_hex), f"{header_b64}.{payload_b64}".encode(), hashlib.sha256).digest()
-    try:
-        actual = b64u_decode(sig_b64)
-        if not hmac.compare_digest(expected, actual):
-            return None
-        claims = json.loads(b64u_decode(payload_b64).decode("utf-8"))
-    except Exception:
-        return None
-    if not isinstance(claims, dict):
-        return None
-    if float(claims.get("exp", 0)) < time.time():
-        return None
-    return claims
-
-
-async def run_connect(cfg_path: str) -> None:
-    with open(cfg_path) as f:
-        cfg = json.load(f)
-    secret_hex = cfg["secret_hex"]
-    listen = cfg.get("listen", "0.0.0.0")
-    port = int(cfg.get("port", 8443))
-    header_name = cfg.get("header", "Authorization").lower()
-    metadata_header = cfg.get("metadata_header", "X-Verified-User-Data")
-    tls_ctx: ssl.SSLContext | None = None
-    if cfg.get("tls_cert") and cfg.get("tls_key"):
-        tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls_ctx.load_cert_chain(cfg["tls_cert"], cfg["tls_key"])
-
-    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        up_writer: asyncio.StreamWriter | None = None
-        try:
-            head = await read_head(reader)
-            if not head:
-                return
-            first, headers = parse_head(head)
-            if first.startswith("GET /healthz "):
-                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                await writer.drain()
-                return
-            auth = get_header(headers, header_name) or ""
-            scheme, _, raw_token = auth.partition(" ")
-            token = raw_token if scheme.lower() == "bearer" else auth
-            claims = verify_jwt(token, secret_hex)
-            if not claims or not claims.get("target") or not claims.get("port"):
-                writer.write(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized")
-                await writer.drain()
-                return
-            target = str(claims["target"])
-            target_port = int(claims["port"])
-            metadata = str(claims.get("metadata", ""))
-
-            up_reader, up_writer = await asyncio.open_connection(target, target_port, limit=HEAD_LIMIT)
-            fwd_headers = [(k, v) for k, v in headers if k.lower() not in (header_name, metadata_header.lower())]
-            fwd_headers.append((metadata_header, metadata))
-            fwd_head = "\r\n".join([first, *(f"{k}: {v}" for k, v in fwd_headers), "", ""]).encode("latin-1")
-            up_writer.write(fwd_head)
-            await up_writer.drain()
-            await asyncio.gather(pump(reader, up_writer), pump(up_reader, writer), return_exceptions=True)
-        except Exception as e:
-            log("connect error:", e)
-        finally:
-            close_writer(up_writer)
-            close_writer(writer)
-
-    server = await asyncio.start_server(handle, listen, port, ssl=tls_ctx, limit=HEAD_LIMIT)
-    if cfg.get("ready_file"):
-        with open(cfg["ready_file"], "w") as f:
-            f.write("ready\n")
-    log("connect gateway ready", listen, port)
-    async with server:
-        await server.serve_forever()
-
-
-# ---------------------------------------------------------------- identity token writer
-
-
-def run_identity(cfg_path: str) -> None:
-    with open(cfg_path) as f:
-        cfg = json.load(f)
-    out_file = cfg["out_file"]
-    interval = int(cfg.get("interval_seconds", 300))
-    os.makedirs(os.path.dirname(out_file) or ".", exist_ok=True)
-    while True:
-        token: str | None = None
-        if cfg.get("token_url"):
-            req = urllib.request.Request(cfg["token_url"], headers=cfg.get("headers", {}))
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                token = resp.read().decode().strip()
-        elif cfg.get("static_token"):
-            token = str(cfg["static_token"]).strip()
-        if token:
-            tmp = f"{out_file}.tmp"
-            with open(tmp, "w") as f:
-                f.write(token)
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, out_file)
-        time.sleep(interval)
-
-
-def main() -> None:
-    if len(sys.argv) < 3:
-        raise SystemExit("usage: proxy.py <egress|connect|identity> <config.json>")
-    mode, cfg_path = sys.argv[1], sys.argv[2]
-    if mode == "egress":
-        asyncio.run(run_egress(cfg_path))
-    elif mode == "connect":
-        asyncio.run(run_connect(cfg_path))
-    elif mode == "identity":
-        run_identity(cfg_path)
-    else:
-        raise SystemExit(f"unknown mode: {mode}")
-
-
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: egress.py <config.json>")
+    asyncio.run(run_egress(sys.argv[1]))

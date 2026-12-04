@@ -34,20 +34,12 @@ export const DEFAULTS: Record<string, Section> = {
   // gateway, which an account has on every VM: false takes it off them all, true gives it to
   // each sandbox, "" leaves the account as it is.
   exe: { ssh_key: "", aws_secret: "", aws_region: "us-west-2", aws_profile: "", app: "sbx", placement: "standalone", pool: "", disk: "", llm: "" },
-  // AWS Nitro Sandboxes as the sandbox provider: backend = "eks", "ecs", or "ec2".
+  // AWS Nitro Sandboxes as the sandbox provider. `region` says where; the rest are the names the
+  // recommended setup (infra/nitro) uses, to be changed only for a cluster set up another way:
+  // "" is that name.
   nitro: {
-    backend: "", region: "", aws_profile: "", app: "sbx", isolation: "isolated",
-    image_builder: "local", platform: "linux/amd64", ecr_repo: "", disk_gib: 30, connect_gateway_url: "",
-    // EKS
-    cluster: "", namespace: "sbx", runtime_class: "", storage_class: "gp3", snapshot_class: "csi-aws-vsc",
-    sidecar_service_account: "", kubeconfig: "", kube_context: "",
-    // ECS
-    capacity_provider: "", subnets: [], security_groups: [], assign_public_ip: "DISABLED",
-    execution_role_arn: "", task_role_arn: "", snapshot_bucket: "", efs_file_system_id: "", sidecar_task_role_arn: "", oidc_issuer: "", attestation_policy: "",
-    // EC2
-    host: "", transport: "", ssh_user: "ec2-user", ssh_key: "", ec2_runtime: "containerd",
-    containerd_runtime: "io.containerd.nitro-sandbox.v2", kernel_path: "/opt/sbx/kernel/vmlinux",
-    data_dir: "/var/lib/sbx-nitro", gateway_port: 8443,
+    region: "", aws_profile: "", app: "sbx", cluster: "sbx", namespace: "", runtime_class: "isolated-sandbox", storage_class: "",
+    sidecar_service_account: "", ecr_repo: "", disk_gib: 30, platform: "linux/amd64", kubeconfig: "", kube_context: "",
   },
   sandbox: {
     // "auto": match the T3 desktop app on the broker host. Or pin an exact npm version of `t3`.
@@ -139,7 +131,7 @@ const isTable = (v: unknown): v is Section => typeof v === "object" && v !== nul
 export const MACHINE_ONLY: ReadonlyArray<string> = [
   "modal.aws_profile",
   "exe.aws_profile",
-  "nitro.aws_profile", "nitro.kubeconfig", "nitro.kube_context", "nitro.ssh_key",
+  "nitro.aws_profile", "nitro.kubeconfig", "nitro.kube_context",
   "models.anthropic_base_url", "models.openai_base_url", "models.key_secret",
   "rex.app", "rex.cli", "rex.icon", "rex.app_relaunch",
   "t3.app", "t3.auto_pair", "t3.auto_confirm",
@@ -227,7 +219,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   const n = c.nitro!
   const hasModal = Boolean(m.profile || m.aws_secret)
   const hasExe = Boolean(x.ssh_key || x.aws_secret)
-  const hasNitro = Boolean(n.backend || n.cluster || n.host)
+  const hasNitro = Boolean(n.region || n.aws_profile)
   const configured = [hasModal && "modal", hasExe && "exe", hasNitro && "nitro"].filter(Boolean) as string[]
   // With credentials for one of them, that is the provider; with multiple, the profile says which.
   const which: unknown = c.provider ?? (configured.length === 1 ? configured[0]! : "modal")
@@ -240,7 +232,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   }
   if (which === "modal" && !hasModal) refuse(`needs Modal credentials: [profiles.${name}.modal] profile = "<a profile in ~/.modal.toml>", or aws_secret = "<a secret in AWS Secrets Manager>"`)
   if (which === "exe" && !hasExe) refuse(`needs exe.dev credentials: [profiles.${name}.exe] ssh_key = "<a private key registered with your exe.dev account>", or aws_secret = "<a secret in AWS Secrets Manager>"`)
-  if (which === "nitro" && !hasNitro) refuse(`needs AWS Nitro Sandboxes settings: [profiles.${name}.nitro] backend = "eks" | "ecs" | "ec2"`)
+  if (which === "nitro" && !n.region && !process.env.AWS_REGION && !process.env.AWS_DEFAULT_REGION) refuse(`needs the AWS region of its cluster: [profiles.${name}.nitro] region = "us-west-2"`)
   if (x.llm !== "" && typeof x.llm !== "boolean") refuse(`[exe] llm is true, false or "" (leave the account as it is), not ${JSON.stringify(x.llm)}`)
   const tailnet = c.tailscale!.enabled === true
   const sshOn = c.ssh!.enabled === true
@@ -275,62 +267,19 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       which === "nitro"
         ? checked("[nitro]", () =>
             nitro({
-              backend: n.backend,
               ...(n.region ? { region: n.region } : {}),
               ...(n.aws_profile ? { awsProfile: n.aws_profile } : {}),
               app: n.app,
-              isolation: n.isolation,
-              imageBuilder: n.image_builder,
-              platform: n.platform,
+              cluster: n.cluster,
+              ...(n.namespace ? { namespace: n.namespace } : {}),
+              runtimeClass: n.runtime_class,
+              ...(n.storage_class ? { storageClass: n.storage_class } : {}),
+              ...(n.sidecar_service_account ? { sidecarServiceAccount: n.sidecar_service_account } : {}),
               ...(n.ecr_repo ? { ecrRepo: n.ecr_repo } : {}),
               diskGiB: n.disk_gib,
-              ...(n.connect_gateway_url ? { connectGatewayUrl: n.connect_gateway_url } : {}),
-              ...(n.backend === "eks"
-                ? {
-                    eks: {
-                      cluster: n.cluster,
-                      namespace: n.namespace,
-                      ...(n.runtime_class ? { runtimeClass: n.runtime_class } : {}),
-                      storageClass: n.storage_class,
-                      snapshotClass: n.snapshot_class,
-                      ...(n.sidecar_service_account ? { sidecarServiceAccount: n.sidecar_service_account } : {}),
-                      ...(n.kubeconfig ? { kubeconfig: n.kubeconfig } : {}),
-                      ...(n.kube_context ? { context: n.kube_context } : {}),
-                    },
-                  }
-                : n.backend === "ecs"
-                  ? {
-                      ecs: {
-                        cluster: n.cluster,
-                        capacityProvider: n.capacity_provider,
-                        subnets: n.subnets,
-                        securityGroups: n.security_groups,
-                        assignPublicIp: n.assign_public_ip,
-                        executionRoleArn: n.execution_role_arn,
-                        ...(n.task_role_arn ? { taskRoleArn: n.task_role_arn } : {}),
-                        ...(n.snapshot_bucket ? { snapshotBucket: n.snapshot_bucket } : {}),
-                        ...(n.efs_file_system_id ? { efsFileSystemId: n.efs_file_system_id } : {}),
-                        ...(n.sidecar_task_role_arn ? { sidecarTaskRoleArn: n.sidecar_task_role_arn } : {}),
-                        ...(n.oidc_issuer ? { oidcIssuer: n.oidc_issuer } : {}),
-                        ...(n.attestation_policy ? { attestationPolicy: n.attestation_policy } : {}),
-                      },
-                    }
-                  : n.backend === "ec2"
-                    ? {
-                        ec2: {
-                          host: n.host,
-                          ...(n.transport ? { transport: n.transport } : {}),
-                          sshUser: n.ssh_user,
-                          ...(n.ssh_key ? { sshKey: n.ssh_key } : {}),
-                          runtime: n.ec2_runtime,
-                          containerdRuntime: n.containerd_runtime,
-                          kernelPath: n.kernel_path,
-                          dataDir: n.data_dir,
-                          gatewayPort: n.gateway_port,
-                          ...(n.oidc_issuer ? { oidcIssuer: n.oidc_issuer } : {}),
-                        },
-                      }
-                    : {}),
+              platform: n.platform,
+              ...(n.kubeconfig ? { kubeconfig: n.kubeconfig } : {}),
+              ...(n.kube_context ? { kubeContext: n.kube_context } : {}),
             }),
           )
         : which === "exe"

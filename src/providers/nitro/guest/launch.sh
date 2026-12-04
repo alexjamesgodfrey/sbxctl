@@ -1,143 +1,79 @@
 #!/usr/bin/env bash
-# Entrypoint wrapper for AWS Nitro Sandboxes (EKS, ECS, EC2).
-# Runs inside the sandbox microVM before sbxctl's main runner command:
-#   1. Ensures /dev/{fd,stdin,stdout,stderr} symlinks exist (needed by bash process substitution).
-#   2. Restores an optional S3 presigned snapshot tarball (`SBX_SNAPSHOT_GET_URL`) into /sbx-disk
-#      and unsets presigned URL environment variables before running user commands.
-#   3. Persists mutable state directories (/work, /root, /home, /var/lib/sbx, /var/lib/docker,
-#      /var/log, /etc/tailscale, /etc/ssh) onto /sbx-disk/persist so EBS/ext4/S3 snapshots keep them.
-#   4. Trusts the public egress CA certificate (never the key) if provided at /run/sbx-nitro/egress-ca.crt.
-#   5. Installs /run/sbx-nitro/hosts entries (# sbx-nitro) into /etc/hosts for sidecars and egress.
-#   6. Runs the sbxctl main command (`"$@"`), forwards TERM/INT, flushes disk (`sync`), and
-#      uploads an optional self-sleep exit snapshot (`SBX_EXIT_SNAPSHOT_PUT_URL`) on exit.
+# What a sandbox's pod runs, around sbxctl's own command. A pod's root filesystem is lost when the
+# pod stops; its disk (/sbx-disk, an EBS volume) is not. So the places where work and installed
+# tools live are kept on the disk and mounted where programs expect them:
+#
+#   launch.sh COMMAND...   mount them, trust the egress proxy's certificate, name the sidecars,
+#                          then run COMMAND and exit with its code
+#   launch.sh --save       write to the disk what is not kept there as it changes (the accounts)
+#
+# A sandbox that sleeps and wakes therefore keeps these directories and the accounts made in it,
+# and gets everything else from its image again.
 set -u
 
-_SBX_SNAP_GET="${SBX_SNAPSHOT_GET_URL:-}"
-_SBX_EXIT_PUT="${SBX_EXIT_SNAPSHOT_PUT_URL:-}"
-unset SBX_SNAPSHOT_GET_URL SBX_EXIT_SNAPSHOT_PUT_URL
+DISK=/sbx-disk/persist
+KEPT="/work /root /home /opt /usr/local /var/lib/sbx /var/lib/docker /var/lib/tailscale /var/log /etc/ssh /etc/sudoers.d /etc/tailscale"
+ACCOUNTS="passwd group shadow gshadow"
 
-_sbx_http_get() {
-  local url="$1" dest="$2"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 2 -o "$dest" "$url"
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c '
-import sys, urllib.request
-with urllib.request.urlopen(sys.argv[1], timeout=300) as r, open(sys.argv[2], "wb") as f:
-    while True:
-        chunk = r.read(1048576)
-        if not chunk:
-            break
-        f.write(chunk)
-' "$url" "$dest"
-  else
-    return 1
-  fi
+save() {
+  mkdir -p "$DISK/.accounts" || return 1
+  for f in $ACCOUNTS; do [ -f "/etc/$f" ] && cp -p "/etc/$f" "$DISK/.accounts/$f"; done
+  sync
 }
 
-_sbx_http_put() {
-  local url="$1" src="$2"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 2 -X PUT -T "$src" "$url"
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c '
-import sys, urllib.request
-with open(sys.argv[2], "rb") as f:
-    data = f.read()
-req = urllib.request.Request(sys.argv[1], data=data, method="PUT", headers={"Content-Length": str(len(data))})
-with urllib.request.urlopen(req, timeout=300) as r:
-    if r.status >= 300:
-        sys.exit(1)
-' "$url" "$src"
-  else
-    return 1
-  fi
-}
-
-for pair in "fd:/proc/self/fd" "stdin:/proc/self/fd/0" "stdout:/proc/self/fd/1" "stderr:/proc/self/fd/2"; do
-  name="${pair%%:*}"
-  target="${pair#*:}"
-  [ -e "/dev/$name" ] || ln -s "$target" "/dev/$name" 2>/dev/null || true
-done
-
-if [ -d /sbx-disk ] || mkdir -p /sbx-disk 2>/dev/null; then
-  if [ -n "$_SBX_SNAP_GET" ]; then
-    if _sbx_http_get "$_SBX_SNAP_GET" /tmp/.sbx-snap-in.tar.gz 2>/dev/null; then
-      tar -xzf /tmp/.sbx-snap-in.tar.gz -C /sbx-disk 2>/dev/null || true
-    fi
-    rm -f /tmp/.sbx-snap-in.tar.gz
-  fi
-
-  PERSIST_ROOT="/sbx-disk/persist"
-  mkdir -p "$PERSIST_ROOT" 2>/dev/null || true
-
-  persist_dir() {
-    local target="$1"
-    local rel="${target#/}"
-    local store="$PERSIST_ROOT/$rel"
-    local marker="$store/.sbx-persist-init"
-
-    if [ ! -e "$marker" ]; then
-      mkdir -p "$store"
-      if [ -d "$target" ] && [ ! -L "$target" ]; then
-        cp -a "$target/." "$store/" 2>/dev/null || true
-      fi
-      touch "$marker" 2>/dev/null || true
-    fi
-
-    mkdir -p "$(dirname "$target")" "$target" 2>/dev/null || true
-    if mountpoint -q "$target" 2>/dev/null; then
-      return 0
-    fi
-    if mount --bind "$store" "$target" 2>/dev/null; then
-      return 0
-    fi
-    # Fallback when CAP_SYS_ADMIN / mount is disallowed inside an unprivileged sandbox.
-    if [ ! -L "$target" ]; then
-      rm -rf "$target" 2>/dev/null || true
-      ln -s "$store" "$target" 2>/dev/null || true
-    fi
-  }
-
-  for dir in /work /root /home /var/lib/sbx /var/lib/docker /var/log /etc/tailscale /etc/ssh; do
-    persist_dir "$dir"
-  done
+if [ "${1:-}" = "--save" ]; then
+  save
+  exit
 fi
 
+# A container here has no /dev/fd and friends, which bash needs for <(...).
+for pair in fd:/proc/self/fd stdin:/proc/self/fd/0 stdout:/proc/self/fd/1 stderr:/proc/self/fd/2; do
+  [ -e "/dev/${pair%%:*}" ] || ln -s "${pair#*:}" "/dev/${pair%%:*}" 2>/dev/null || true
+done
+
+keep() {
+  local target="$1" store="$DISK${1}" seen="$DISK/.kept${1//\//_}"
+  # First boot: the disk starts with what the image has there.
+  if [ ! -e "$seen" ]; then
+    mkdir -p "$store" "$DISK/.kept"
+    [ -d "$target" ] && [ ! -L "$target" ] && cp -a "$target/." "$store/" 2>/dev/null
+    touch "$seen"
+  fi
+  mkdir -p "$target" 2>/dev/null || true
+  mountpoint -q "$target" 2>/dev/null && return 0
+  mount --bind "$store" "$target" 2>/dev/null && return 0
+  # Where mounting is not allowed, a link does for most programs.
+  [ -L "$target" ] || { rm -rf "$target" && ln -s "$store" "$target"; } 2>/dev/null || true
+}
+
+if mkdir -p "$DISK" 2>/dev/null; then
+  for dir in $KEPT; do keep "$dir"; done
+  for f in $ACCOUNTS; do [ -f "$DISK/.accounts/$f" ] && cat "$DISK/.accounts/$f" > "/etc/$f"; done
+fi
+
+# The certificate only: the proxy's key never comes here.
 if [ -s /run/sbx-nitro/egress-ca.crt ]; then
   mkdir -p /usr/local/share/ca-certificates
   cp /run/sbx-nitro/egress-ca.crt /usr/local/share/ca-certificates/sbx-nitro-egress.crt
   update-ca-certificates >/dev/null 2>&1 || true
 fi
 
-if [ -f /run/sbx-nitro/hosts ]; then
-  if [ -f /etc/hosts ]; then
-    grep -v '# sbx-nitro$' /etc/hosts > /etc/hosts.sbx-tmp 2>/dev/null || true
-    cat /etc/hosts.sbx-tmp > /etc/hosts 2>/dev/null || true
-    rm -f /etc/hosts.sbx-tmp
-  fi
-  cat /run/sbx-nitro/hosts >> /etc/hosts 2>/dev/null || true
+if [ -s /run/sbx-nitro/hosts ]; then
+  { grep -v '# sbx-nitro$' /etc/hosts; cat /run/sbx-nitro/hosts; } > /etc/hosts.sbx-tmp 2>/dev/null
+  cat /etc/hosts.sbx-tmp > /etc/hosts 2>/dev/null || true
+  rm -f /etc/hosts.sbx-tmp
 fi
 
 child=""
-forward_signal() {
-  if [ -n "$child" ]; then
-    kill -TERM "$child" 2>/dev/null || true
-  fi
-}
-trap forward_signal TERM INT
-
+trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null || true' TERM INT
 "$@" &
 child=$!
 wait "$child"
 code=$?
-sync || true
-
-if [ -n "$_SBX_EXIT_PUT" ] && [ ! -f /run/sbx-nitro/skip-exit-snapshot ] && [ -d /sbx-disk/persist ]; then
-  if tar -czf /tmp/.sbx-snap-out.tar.gz -C /sbx-disk persist 2>/dev/null; then
-    _sbx_http_put "$_SBX_EXIT_PUT" /tmp/.sbx-snap-out.tar.gz 2>/dev/null || true
-  fi
-  rm -f /tmp/.sbx-snap-out.tar.gz
-fi
-
+# A signal ends `wait` before the command has ended: what it writes on its way out is kept too.
+while kill -0 "$child" 2>/dev/null; do
+  wait "$child"
+  code=$?
+done
+save
 exit "$code"
