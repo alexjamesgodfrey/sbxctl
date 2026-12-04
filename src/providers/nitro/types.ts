@@ -1,0 +1,171 @@
+/**
+ * The `nitro` provider's options, the names it expects its setup to have used, and the ids it
+ * gives instances and disks.
+ */
+import { spawn } from "node:child_process"
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs"
+import { join } from "node:path"
+import { run, sleep, STATE_DIR, type RunResult } from "../../core/host.ts"
+import { SbxError } from "../../core/provider.ts"
+
+/**
+ * Where the sandboxes run. Only `region` has no default: everything else is the name the
+ * recommended setup (infra/nitro) gives it, so a profile on that setup says nothing more. A
+ * cluster set up another way names what differs.
+ */
+export interface NitroOptions {
+  /** The AWS region of the cluster. Without it, AWS_REGION or AWS_DEFAULT_REGION. */
+  readonly region?: string
+  /** A profile of the local AWS CLI: the one credential. Without it, the CLI's default chain. */
+  readonly awsProfile?: string
+  /** Groups a profile's sandboxes, secrets and registry. It is the namespace's name. Default "sbx". */
+  readonly app?: string
+  /** The EKS cluster (Auto Mode, Kubernetes 1.36 or later). Default "sbx". */
+  readonly cluster?: string
+  /** Default: `app`. */
+  readonly namespace?: string
+  /** Default "isolated-sandbox". */
+  readonly runtimeClass?: string
+  /** The StorageClass of a sandbox's disk. Default: `app`, with "sbx-" before it if it has none. */
+  readonly storageClass?: string
+  /** The ServiceAccount a sidecar takes its identity from. Default "<prefix>-sidecar". */
+  readonly sidecarServiceAccount?: string
+  /** The ECR repository images are pushed to. Default "<prefix>-images". */
+  readonly ecrRepo?: string
+  /** The size of a new sandbox's disk. Default 30. */
+  readonly diskGiB?: number
+  /** What images are built for, and so which nodes run them. Default "linux/amd64". */
+  readonly platform?: string
+  /** A kubeconfig to use as it is. Without it, the provider keeps one of its own for the cluster,
+   * signed in with the AWS credential. */
+  readonly kubeconfig?: string
+  readonly kubeContext?: string
+}
+
+export interface NitroConfig {
+  readonly region: string
+  readonly awsProfile?: string
+  readonly app: string
+  /** What AWS-side names start with: `app`, with "sbx-" before it if it has none. */
+  readonly prefix: string
+  readonly cluster: string
+  readonly namespace: string
+  readonly runtimeClass: string
+  readonly storageClass: string
+  readonly sidecarServiceAccount: string
+  readonly ecrRepo: string
+  readonly diskGiB: number
+  readonly platform: string
+  readonly kubeconfig?: string
+  readonly kubeContext?: string
+  readonly description: string
+}
+
+const NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/
+
+export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => {
+  const refuse = (message: string): never => {
+    throw new SbxError({ message: `nitro: ${message}` })
+  }
+  const region = options.region || process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION
+  if (!region) return refuse("needs region (the AWS region its cluster is in)")
+  const app = options.app || "sbx"
+  if (!/^[a-z0-9][a-z0-9-]{0,20}$/.test(app)) refuse(`app must be lowercase letters, digits and dashes (max 21), not ${JSON.stringify(app)}`)
+  const prefix = app.startsWith("sbx") ? app : `sbx-${app}`
+  const named = (key: string, value: string | undefined, fallback: string) => {
+    const name = value || fallback
+    if (!NAME_RE.test(name)) refuse(`${key} must be a Kubernetes name (lowercase letters, digits and dashes), not ${JSON.stringify(name)}`)
+    return name
+  }
+  const diskGiB = options.diskGiB ?? 30
+  if (!Number.isInteger(diskGiB) || diskGiB < 1) refuse(`diskGiB must be a positive integer, not ${JSON.stringify(options.diskGiB)}`)
+  const platform = options.platform || "linux/amd64"
+  if (!/^linux\/(amd64|arm64)$/.test(platform)) refuse(`platform is "linux/amd64" or "linux/arm64", not ${JSON.stringify(platform)}`)
+  const cluster = options.cluster || "sbx"
+  const namespace = named("namespace", options.namespace, app)
+  return {
+    region,
+    ...(options.awsProfile ? { awsProfile: options.awsProfile } : {}),
+    app,
+    prefix,
+    cluster,
+    namespace,
+    runtimeClass: named("runtimeClass", options.runtimeClass, "isolated-sandbox"),
+    storageClass: named("storageClass", options.storageClass, prefix),
+    sidecarServiceAccount: named("sidecarServiceAccount", options.sidecarServiceAccount, `${prefix}-sidecar`),
+    ecrRepo: options.ecrRepo || `${prefix}-images`,
+    diskGiB,
+    platform,
+    ...(options.kubeconfig ? { kubeconfig: options.kubeconfig } : {}),
+    ...(options.kubeContext ? { kubeContext: options.kubeContext } : {}),
+    description: `AWS Nitro ${cluster}/${namespace} (${region})`,
+  }
+}
+
+// ---------------------------------------------------------------- local commands
+
+/** Everything the provider does goes through local commands (`aws`, `kubectl`, `docker`): tests replace this. */
+export interface NitroTransport {
+  readonly exec: (
+    command: string,
+    args: ReadonlyArray<string>,
+    options?: { readonly input?: string; readonly timeoutMs?: number; readonly onStdout?: (text: string) => void },
+  ) => Promise<RunResult>
+  readonly sleep: (ms: number) => Promise<void>
+  /**
+   * Start a `kubectl port-forward` that picks its own local port, and give that port. It keeps
+   * running for as long as this process does, and never keeps it from ending.
+   */
+  readonly forward: (command: string, args: ReadonlyArray<string>) => Promise<number>
+}
+
+let forwards = 0
+const forward = async (command: string, args: ReadonlyArray<string>): Promise<number> => {
+  const dir = join(STATE_DIR, "nitro")
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  // Its output goes to a file, not a pipe: a pipe would hold this process open, and closing one
+  // would end kubectl at its next line.
+  const log = join(dir, `forward-${process.pid}-${++forwards}.log`)
+  const fd = openSync(log, "w", 0o600)
+  const child = spawn(command, [...args], { stdio: ["ignore", fd, fd] })
+  closeSync(fd)
+  child.unref()
+  const stop = () => void child.kill()
+  process.once("exit", stop)
+  const state = { ended: "" }
+  child.once("error", (e) => (state.ended ||= String(e)))
+  child.once("exit", (code) => (state.ended ||= `exit ${code}`))
+  try {
+    for (const deadline = Date.now() + 20_000; Date.now() < deadline; await sleep(50)) {
+      const said = readFileSync(log, "utf8")
+      const port = /Forwarding from 127\.0\.0\.1:(\d+)/.exec(said)?.[1]
+      if (port) return Number(port)
+      if (state.ended) throw new SbxError({ message: `${command} port-forward: ${said.trim().split("\n").pop() || state.ended}` })
+    }
+    stop()
+    throw new SbxError({ message: `${command} port-forward did not start in 20 seconds` })
+  } finally {
+    rmSync(log, { force: true })
+  }
+}
+
+export const defaultNitroTransport: NitroTransport = { exec: (command, args, options) => run(command, args, options), sleep, forward }
+
+// ---------------------------------------------------------------- ids
+
+/** An instance is a pod, for one boot of it: a sandbox woken again has the same pod name. */
+export const instanceId = (pod: string, boot: string) => `nitro:pod:${pod}:${boot}`
+export const parseInstanceId = (id: string): { readonly pod: string; readonly boot: string } | null => {
+  const [provider, kind, pod, boot, ...rest] = id.split(":")
+  return provider === "nitro" && kind === "pod" && pod && boot && !rest.length ? { pod, boot } : null
+}
+
+/** A sandbox's one snapshot is its disk: the volume claim that outlives its pods. */
+export const diskOf = (pod: string) => `${pod}-disk`
+export const snapshotId = (disk: string) => `nitro:disk:${disk}`
+export const parseSnapshotId = (id: string): { readonly disk: string } | null => {
+  const [provider, kind, disk, ...rest] = id.split(":")
+  return provider === "nitro" && kind === "disk" && disk && !rest.length ? { disk } : null
+}
+
+export const shortMessage = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)).split("\n")[0]!.slice(0, 400)

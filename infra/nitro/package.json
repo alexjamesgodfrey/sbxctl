@@ -1,0 +1,22 @@
+{
+  "name": "sbxctl-nitro-setup",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "alchemy deploy --stage sbx",
+    "destroy": "alchemy destroy --stage sbx",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@alchemy.run/aws": "2.0.0-beta.88",
+    "@alchemy.run/kubernetes": "2.0.0-beta.88",
+    "@effect/platform-bun": "~4.2.0",
+    "@effect/platform-node": "~4.2.0",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "~4.2.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.9.0"
+  }
+}

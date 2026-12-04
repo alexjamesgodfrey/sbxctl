@@ -29,6 +29,11 @@ environment = "dev"
 # ssh_key = "~/.ssh/exe_dev_sbx"                # a key registered with your exe.dev account
 # llm = false                                   # exe.dev's model gateway: off every VM of the account
 
+# Or AWS Nitro Sandboxes, on a cluster that was set up for it once (infra/nitro; README, "AWS Nitro Sandboxes"):
+# [profiles.work.nitro]
+# region = "us-west-2"                          # where the setup is; the rest are its default names
+# aws_profile = "acme"                          # a profile of your aws CLI
+
 [profiles.work.sandbox]
 repo = "acme/app"                               # default for `sbx up NAME -p work`
 docker = true                                   # Docker in every sandbox; also selects runtime = "vm"

@@ -885,6 +885,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           ? { level: "ok", label: `${provider.description}: credentials work` }
           : { level: "fix", label: `${provider.description}: credentials`, fix: credentials.failure.message },
       )
+      if (credentials._tag === "Success" && provider.doctor) {
+        const setup = yield* provider.doctor.pipe(Effect.result)
+        if (setup._tag === "Success") findings.push(...setup.success)
+        else findings.push({ level: "fix", label: `${provider.description}: check failed`, fix: setup.failure.message })
+      }
       for (const plugin of plugins) {
         if (!plugin.doctor) continue
         const result = yield* lift(plugin.id, () => plugin.doctor!(pctx)).pipe(Effect.result)
