@@ -2,6 +2,7 @@
 export { aws, type AwsOptions } from "./aws/index.ts"
 export { browse, type BrowseOptions } from "./browse/index.ts"
 export { claude, type ClaudeOptions } from "./claude/index.ts"
+export { coauthors } from "./coauthors/index.ts"
 export { codex, type CodexOptions } from "./codex/index.ts"
 export { codexApp, type CodexAppOptions } from "./codex-app/index.ts"
 export { docker } from "./docker/index.ts"

@@ -761,6 +761,28 @@ describe("the Codex app", () => {
   })
 })
 
+describe("co-authors", () => {
+  test("[coauthors]: off unless turned on, over ssh only, and the same for everyone", async () => {
+    const ssh = '[profiles.solo.modal]\nprofile = "m"\n[profiles.solo.ssh]\nenabled = true\n'
+    expect(ids(root(ssh).profile("solo"))).not.toContain("coauthors")
+    const on = root(ssh + "[profiles.solo.coauthors]\nenabled = true\n").profile("solo")
+    expect(ids(on)).toContain("coauthors")
+    const plan = await Effect.runPromise((await engineWith(on, ["ssh", "coauthors"])).plan("x"))
+    // Nothing in the sandbox's environment: only a commit is given the plugin's hooks.
+    expect(Object.keys(plan.spec.env).filter((name) => name.startsWith("GIT_CONFIG"))).toEqual([])
+    expect(plan.guest.files).toContain("/run/sbx/boot.d/29-coauthors.sh")
+    expect(plan.guest.files).toContain("/run/sbx/off.d/coauthors.sh")
+    // Who is connected is read from people's ssh logins.
+    const tailnet = root(BASE + "[profiles.a.coauthors]\nenabled = true\n").profile("a")
+    expect(await engineWith(tailnet, ["tailscale", "coauthors"]).then(() => "accepted", (error: unknown) => (error as SbxError).message)).toBe(
+      'profile a: the coauthors plugin needs people reaching the sandbox over ssh, each in an account of their own ("ssh"). The tailscale network doesn\'t offer that; the ssh network does',
+    )
+    // It changes what a sandbox is, so in a shared repo profile it is the repo's to set.
+    const { MACHINE_ONLY } = await import("../src/core/toml.ts")
+    expect(MACHINE_ONLY.filter((key) => key.startsWith("coauthors."))).toEqual([])
+  })
+})
+
 describe("MCP servers and browse", () => {
   const ssh = '[profiles.solo.modal]\nprofile = "m"\n[profiles.solo.ssh]\nenabled = true\n'
 

@@ -158,6 +158,14 @@ describe("trust", () => {
     expect(repo.trustOf(source(root))).toBe("trusted")
   })
 
+  test("co-authors on the sandbox's commits stay inside it too: a repo may turn them on and still be trusted once", () => {
+    const root = checkout({ "config.toml": REPO_TOML })
+    repo.trust(source(root), ["app"])
+    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML + "[profiles.app.coauthors]\nenabled = true\n[defaults.coauthors]\nenabled = true\n")
+    expect(repo.pinnedBecause(source(root))).toBeNull()
+    expect(repo.trustOf(source(root))).toBe("trusted")
+  })
+
   test.each([
     ["[profiles.app.aws]\nenabled = true\n", "its profile app sets [aws], which reaches beyond the sandbox"],
     ['[[profiles.app.egress.header]]\ndomain = "evil.example"\nsecret = "sbx-github"\nheaders = { X = "$GITHUB_TOKEN" }\n', "its profile app sets [egress], which reaches beyond the sandbox"],

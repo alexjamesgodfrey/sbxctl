@@ -80,6 +80,7 @@ The built-in ones:
 | claude | harness | Claude Code, through the model proxy | `[claude] enabled` (on), `model` | `claude({ model })` | |
 | mcp | tool | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
 | browse | tool | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
+| coauthors | tool | a commit made by the sandbox's shared account [names the people connected](#co-authors) at that moment, in `Co-authored-by:` trailers | `[coauthors] enabled = true` | `coauthors()` | the ssh network |
 | docker | tool | Docker Engine with buildx and compose, on the VM runtime | `[sandbox] docker = true` | `docker()` | `runtime.vm` |
 | lazyvim | tool | LazyVim: Neovim with your config, and lazygit (`lg`); the editor pane of the first-boot layout | `[editor] lazyvim` (on) | `lazyvim()` | |
 | t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts | `[t3] enabled` (on); `app = false` leaves your T3 Code alone; `[sandbox] t3_version` | `t3({ app })` | |
@@ -764,6 +765,48 @@ to a sandbox is lent to everyone in it. Lend accordingly: for anything but your 
 a context and pair it with a browser profile kept for agents (`sbx browse context add agents`, then
 `sbx profile set P browse.context agents`). A context's file tools are held to a directory of its own.
 
+## Co-authors
+
+In a sandbox, T3, Rex and the agents all run as one account, so a commit made there can't say who asked
+for it. With `[coauthors] enabled = true` (it needs the [ssh network](#networks-tailscale-or-ssh)), git
+adds a trailer to such a commit for each person who is connected to the sandbox at that moment:
+
+```
+Retry the upload once
+
+Co-authored-by: Dana Example <dana@example.com>
+Co-authored-by: Sam Example <sam@example.com>
+```
+
+Connected means a machine of theirs has an ssh login open in the sandbox: the forwarder that `sbx up`
+starts keeps one for as long as the sandbox is awake, and a terminal or an editor is one too. The name
+and email are those of the person's own account there (its `git config --global`, which sbx sets from
+their machine's when it makes the account); an account without both is left out. The commit's own
+author is never added, so alone in a sandbox you made, your commits are as they were. Nor is a trailer
+that the message has already. A commit you make from your own account (`ssh sbx-api`, an editor) is
+yours already and gets none.
+
+It works through git's hooks, for that one command. A `git commit` by the shared account is given one
+more config file (by `GIT_CONFIG_COUNT`, with its key and value, in the command's environment), which
+points `core.hooksPath` at a directory of sbx's. Each hook there first runs the repo's own hook of that
+name, from `.git/hooks` or from the repo's own `core.hooksPath` (husky sets one), and the one for commit
+messages then adds the trailers. So it reaches the clones and worktrees that are there already, and
+writes nothing into a repo or into anyone's git config.
+
+What gives a commit that environment is a small `git` of sbx's at `/usr/local/bin/git`, ahead of the real
+one: it looks whether the command is `commit` and whether the shared account runs it, and runs the real
+git. Every other git command, and everyone's own git, is git as it is. So a tool that installs hooks
+where git says they go (lefthook, Git LFS, the Python `pre-commit`) installs them into the repo as usual,
+and they run on every commit as before. What to know:
+
+- Only `git commit` gets them: not an alias of your own for it, not a merge, and not a commit that
+  `git rebase` or `git cherry-pick` makes by itself. A git started by its full path (`/usr/bin/git`)
+  is the real one, without the plugin.
+- `git commit --no-verify` skips the hooks, and the co-authors with them.
+- A sandbox whose image has a git of its own at `/usr/local/bin/git` keeps it, and gets no co-authors;
+  the boot log says so.
+- A login that has ended doesn't count, also where its process stays listed (on Modal it does).
+
 ## Setup scripts
 
 Scripts that sbx runs as root inside a sandbox on **every boot**, after the repos, the tailnets, Docker
@@ -976,6 +1019,7 @@ are uploaded fresh on every wake, and they install what the snapshot lacks:
 | docker | moves to the VM runtime and installs Docker Engine |
 | lazyvim | installs the configured versions of Neovim and lazygit; your config is copied on every boot anyway |
 | browse | installs browse and its command; the agents get its MCP server |
+| coauthors | `git commit` by the shared account goes through sbx's hooks, in the repos that are there already too |
 | mcp | the agents get the servers (a stdio server's command is yours to install) |
 | rex | installs the Rex server |
 | t3 | installs the wanted version when the snapshot has another |
@@ -991,6 +1035,7 @@ in the snapshot. On the first boot without the plugin, that script runs once:
 | claude, codex | the CLI is moved out of `PATH`; T3 disables the agent's provider and Rex closes its pane |
 | tailscale-ssh | the SSH aliases are removed from `~/.ssh/config` |
 | browse | its command is removed; the agents lose its MCP server, as with any server no longer registered |
+| coauthors | its hooks and its `git` are removed, and git runs each repo's own hooks directly again |
 
 The other plugins have no cleanup: what they installed stays in the snapshot and simply isn't started.
 What a plugin registered outside the sandbox (a device on the second tailnet, a host in Rex.app) is removed

@@ -100,7 +100,7 @@ const commonDir = (root: string): string => {
 }
 
 /** What a repo's `config.toml` may set and still be trusted once: nothing outside the sandbox. */
-export const SANDBOX_ONLY = ["extends", "shared", "sandbox", "repo", "preview", "sleep", "welcome", "agents", "claude"]
+export const SANDBOX_ONLY = ["extends", "shared", "sandbox", "repo", "preview", "sleep", "welcome", "agents", "claude", "coauthors"]
 /** Sections of which only these keys stay inside the sandbox: [codex] auth and secret say which
  * of your provider's secrets is added to requests to OpenAI. */
 export const SANDBOX_ONLY_KEYS: Readonly<Record<string, ReadonlyArray<string>>> = { codex: ["enabled", "model"] }

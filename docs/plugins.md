@@ -333,6 +333,7 @@ The numbers the built-in plugins use, so you can place yours:
 | 20 | tailscale | the tailnet is up, and the registry's `forwards` are reachable |
 | 21 | ssh | sshd and the relay are up; people's accounts are brought up to date (their `/run/sbx/person.d/*.sh` steps) |
 | 25 | tailscale-ssh | the second tailnet and its SSH aliases |
+| 29 | coauthors | its hooks, and the `git` that gives them to a commit by the shared account |
 | 30 | docker | dockerd is running, and the containers from before the sleep |
 | 60 | repos | the repos are cloned under `/work` (the `base` plugin's step) |
 | 65, 66 | claude, codex | the agents' CLIs are installed and configured |
