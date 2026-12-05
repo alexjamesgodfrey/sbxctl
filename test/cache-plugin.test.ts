@@ -77,16 +77,20 @@ describe("cache plugin and hybrid volume speedup", () => {
     expect(findings.some((f) => f.level === "ok" && f.label.includes("cache volume team-cache"))).toBe(true)
   })
 
-  test("bootFromStdin and waitThenBoot prioritize local baked /opt/t3 then /root/.t3 then SBX_CACHE_DIR t3.zst", () => {
+  test("bootFromStdin and waitThenBoot prioritize local baked /opt/t3 then /root/.t3 then SBX_CACHE_DIR archives", () => {
     const [, , waitScript] = waitThenBoot("abc")
     const [, , stdinPy] = bootFromStdin()
     expect(waitScript!).toContain("/opt/t3/runtime/versions/*/t3")
+    expect(waitScript!).toContain("/mnt/sbx-cache/.t3-runtime/*/versions/*/runtime.tar.zst")
     expect(waitScript!).toContain("/mnt/sbx-cache/.t3-runtime/*/versions/*/t3.zst")
     expect(stdinPy!.indexOf("/opt/t3/runtime/versions/*/t3")).toBeLessThan(
+      stdinPy!.indexOf("/mnt/sbx-cache/.t3-runtime/*/versions/*/runtime.tar.zst"),
+    )
+    expect(stdinPy!.indexOf("/mnt/sbx-cache/.t3-runtime/*/versions/*/runtime.tar.zst")).toBeLessThan(
       stdinPy!.indexOf("/mnt/sbx-cache/.t3-runtime/*/versions/*/t3.zst"),
     )
     expect(stdinPy!.indexOf("/mnt/sbx-cache/.t3-runtime/*/versions/*/t3.zst")).toBeLessThan(
-      stdinPy!.indexOf("/mnt/t3-sessions/.t3-runtime/*/versions/*/t3.zst"),
+      stdinPy!.indexOf("/mnt/t3-sessions/.t3-runtime/*/versions/*/runtime.tar.zst"),
     )
   })
 })

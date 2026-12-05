@@ -11,7 +11,7 @@
  */
 import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
-import { antigravity, aws, browse, cache, claude, codex, docker, egressHeader, github, mcp, models as modelProxy, nvim, rex, sessions, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { antigravity, aws, browse, cache, claude, codex, docker, egressHeader, github, mcp, models as modelProxy, nvim, rex, sessions, sleep, ssh, t3, t3Runtime, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
@@ -77,6 +77,8 @@ export const DEFAULTS: Record<string, Section> = {
   // enabled = false: no T3 server in sandboxes. app = false: leave T3 Code on this machine alone
   // (no pairing), for yourself, while sandboxes keep their T3 server.
   t3: { enabled: true, app: true, auto_pair: true, auto_confirm: true },
+  // Baked stripped T3 runtime + pre-migrated SQLite template + parallel ssh user server pre-start.
+  t3_runtime: { enabled: false, version: "auto", strip_client: true, prestart: true, release_base_url: "" },
   repo: {},
   // What differs in the sandboxes `sbx preview` makes: idle_minutes (0: the profile's), ports
   // in place of [sandbox] ports, and [preview.repo.<name>] panes in place of the repo's own.
@@ -240,6 +242,9 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   if (models.tailnet_forwards.length && !tailnet) refuse("[models] tailnet_forwards need [tailscale]")
   const browseOn = c.browse!.enabled === true
   if (browseOn && !sshOn) refuse("[browse] needs [ssh] enabled = true: a person's browser is lent to a sandbox over their ssh connection")
+  const t3RuntimeOn = c.t3_runtime!.enabled === true
+  if (t3RuntimeOn && !sshOn) refuse("[t3_runtime] needs [ssh] enabled = true")
+  if (t3RuntimeOn && c.t3!.enabled !== false) refuse("[t3_runtime] conflicts with [t3] enabled = true; set [t3] enabled = false")
   const servers = c.mcp!.servers
   if (!isTable(servers)) refuse("[mcp] servers is a table of servers: [mcp.servers.NAME]")
   if (c.github!.per_person && !c.aws!.enabled) refuse("[github] per_person = true needs [aws]: each person's token is added by the edge sidecar")
@@ -313,6 +318,15 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       // T3 before Rex: clients are introduced in this order, and T3's pairing is the one to see first.
       c.t3!.enabled !== false &&
         t3({ version: sandbox.t3_version, autoPair: c.t3!.auto_pair, autoConfirm: c.t3!.auto_confirm, welcomeThreads: c.welcome!.threads, app: c.t3!.app !== false }),
+      t3RuntimeOn &&
+        checked("[t3_runtime]", () =>
+          t3Runtime({
+            version: c.t3_runtime!.version,
+            stripClient: c.t3_runtime!.strip_client !== false,
+            prestart: c.t3_runtime!.prestart !== false,
+            ...(c.t3_runtime!.release_base_url ? { releaseBaseUrl: c.t3_runtime!.release_base_url } : {}),
+          }),
+        ),
       (tailnet || sshOn) && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch, app: c.rex!.app !== false }),
       c.sessions!.enabled && sessions({ volume: c.sessions!.volume, mountPath: c.sessions!.mount_path }),
       c.cache!.enabled &&
