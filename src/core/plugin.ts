@@ -148,6 +148,9 @@ export interface AgentInfo {
   /** Shell command that starts it interactively; the welcome prompt is appended. */
   readonly command: string
   readonly model?: string
+  /** true: a person signs in to it themselves, inside the sandbox, so a new sandbox's cannot
+   * answer yet. A client leaves it out of what it starts by itself (T3's first-boot thread). */
+  readonly signIn?: boolean
 }
 
 /** How clients reach the sandbox. Offered by the profile's network plugin. */
@@ -434,7 +437,7 @@ export interface PluginCommand {
  * Each answers one question about a sandbox (what it runs on is the provider's, not a plugin's):
  * - `network`: how people reach it (ssh, tailscale)
  * - `credential`: what it may use without the secret going inside (models, github, aws)
- * - `harness`: which coding agent runs in it (codex, claude, opencode); announced in `registry.agents`
+ * - `harness`: which coding agent runs in it (codex, claude, antigravity, opencode); announced in `registry.agents`
  * - `client`: which app on a person's machine it is added to (t3, rex, codex-app)
  * - `tool`: what is in it for people or agents to use (lazyvim, docker, browse, mcp)
  * - `core`: sbxctl's own behaviour, written as plugins (base, sleep)

@@ -19,7 +19,10 @@ read or change its configuration.
   configuration, the list of sandboxes and the provider's credentials. `sbx` is not installed
   inside sandboxes.
 - **Credentials are never inside a sandbox.** Tokens are added to requests outside it. Do not copy
-  a token into a sandbox, a config file or a command line.
+  a token into a sandbox, a config file or a command line. The one login that is ever inside is
+  the person's own sign-in to Google Antigravity (`agy`), which they make there themselves and
+  only in a sandbox that is theirs alone: never start it, finish it or copy it for them
+  (`sbx skill show config`, "What stays with the person").
 
 The command may be installed as `sbx` or `sbxctl`; they are the same. A repo can carry a launcher,
 `./sbx`: use it when you are in that repo.
@@ -292,7 +295,8 @@ sbx profile unset work sandbox.memory            # back to what it was
 sbx config check --json                          # after any change: is everything still in order
 ```
 
-In `profile settings --json` each entry's `setting` is the name `profile set` takes
+`profile settings --json` prints `{ profile, shared, source, sections: [{ name, entries: [...] }] }`:
+the settings are the `entries` of each section. Each entry's `setting` is the name `profile set` takes
 (`sandbox.memory`), and `about` says what it is for and in which unit. `profile set` writes to
 the person's `config.toml`, keeps the rest of the file as it was, and leaves a dated copy of the
 old file beside it. A profile that is defined in code (`sbxctl.config.ts`) has neither:

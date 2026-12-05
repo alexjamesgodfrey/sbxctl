@@ -257,6 +257,15 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
   then `sbx sleep t1 && sbx up t1`. `sbx logs t1 -n 200` shows `codex is no longer enabled; cleaning up`,
   `sbx run t1 -- 'command -v codex || echo gone'` prints `gone`, and its T3 provider and Rex pane are
   off. Turn it back on, sleep and wake: `codex` is back.
+- **Antigravity** (on unless `[antigravity] enabled = false`): the first `sbx up` of a new sandbox ends with
+  `Antigravity is installed but not signed in…`, and T3 has no "Hello from Antigravity" thread.
+  `sbx run t1 -- 'agy --version'` prints a version, and
+  `sbx run t1 -- 'jq .providerInstances.antigravity /root/.t3/userdata/settings.json'` says `"enabled": true`.
+  Then, in a sandbox that is yours alone, sign in: in T3 Code, in `t1`'s provider settings, Antigravity shows a
+  Google link; open it, and paste back the code Google's page gives. A thread with Antigravity answers, and
+  `sbx activity t1` lists `antigravity`. `sbx sleep t1 && sbx up t1`: still signed in. In a terminal there
+  (`sbx ssh t1`, or its Rex pane) `agy` asks for a sign-in of its own, the same way. None of this needs a
+  model proxy. Without signing in, a thread with Antigravity fails at once and nothing else is affected.
 
 ## 7. In a repo: shared sandboxes and previews (optional)
 In a checkout of a repo you can push to, with the `gh` CLI signed in:

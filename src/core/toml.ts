@@ -11,7 +11,7 @@
  */
 import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
-import { aws, browse, claude, coauthors, codex, codexApp, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, opencode, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { antigravity, aws, browse, claude, coauthors, codex, codexApp, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, opencode, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
@@ -78,6 +78,10 @@ export const DEFAULTS: Record<string, Section> = {
   // `sbx secret openai`).
   codex: { enabled: true, model: "gpt-6.2-sol", auth: "proxy", secret: "sbx-openai" },
   claude: { enabled: true, model: "claude-opus-5-5" },
+  // Google Antigravity: Google's own client, which T3 runs and a terminal has as `agy`. sbx gives
+  // it no credentials: a person signs in to it themselves, inside the sandbox, and that login
+  // stays there. So sign in only in a sandbox that is yours alone.
+  antigravity: { enabled: true },
   // OpenCode, with the model providers you declare, [opencode.providers.NAME]: OpenCode's own
   // provider block, with secret naming the provider secret whose key is added at the egress
   // (`sbx secret opencode NAME`). model: "provider/model". Providers and model are yours: in a
@@ -383,6 +387,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       // Agents in the order of the first-boot layout, top to bottom.
       c.codex!.enabled && checked("[codex]", () => codex({ model: c.codex!.model, auth: c.codex!.auth, secret: c.codex!.secret })),
       c.claude!.enabled && claude({ model: c.claude!.model }),
+      c.antigravity!.enabled && antigravity(),
       c.opencode!.enabled === true &&
         checked("[opencode]", () => opencode({ version: String(c.opencode!.version), model: String(c.opencode!.model ?? ""), providers: c.opencode!.providers })),
       c.editor!.lazyvim && lazyvim({ nvimVersion: c.editor!.nvim_version, lazygitVersion: c.editor!.lazygit_version, config: c.editor!.nvim_config }),

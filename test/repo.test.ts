@@ -158,6 +158,14 @@ describe("trust", () => {
     expect(repo.trustOf(source(root))).toBe("trusted")
   })
 
+  test("Antigravity is only inside the sandbox, with no credential of anyone's: a repo may turn it off or on and still be trusted once", () => {
+    const root = checkout({ "config.toml": REPO_TOML })
+    repo.trust(source(root), ["app"])
+    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML + "[profiles.app.antigravity]\nenabled = false\n[defaults.antigravity]\nenabled = true\n")
+    expect(repo.pinnedBecause(source(root))).toBeNull()
+    expect(repo.trustOf(source(root))).toBe("trusted")
+  })
+
   test("co-authors on the sandbox's commits stay inside it too: a repo may turn them on and still be trusted once", () => {
     const root = checkout({ "config.toml": REPO_TOML })
     repo.trust(source(root), ["app"])

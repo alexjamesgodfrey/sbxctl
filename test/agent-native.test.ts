@@ -246,7 +246,7 @@ describe("the CLI, as an agent runs it", () => {
     const listed = sbx("profile", "ls", "--json")
     expect(listed.json()).toEqual({
       defaultProfile: "work",
-      profiles: [{ name: "work", provider: "Modal m/dev", plugins: ["ssh", "codex", "claude", "lazyvim", "t3", "rex", "sleep"], defaultRepo: "acme/app", sandboxes: 0 }],
+      profiles: [{ name: "work", provider: "Modal m/dev", plugins: ["ssh", "codex", "claude", "antigravity", "lazyvim", "t3", "rex", "sleep"], defaultRepo: "acme/app", sandboxes: 0 }],
     })
     expect(sbx("preview", "ls", "--json", "--local").code).not.toBe(0) // an option that does not exist is refused, not ignored
   })

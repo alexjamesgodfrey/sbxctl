@@ -63,6 +63,8 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "claude.enabled": "Claude Code in sandboxes",
   "claude.model": "the model Claude starts with, in its first-boot pane and thread",
 
+  "antigravity.enabled": "Google Antigravity in sandboxes: T3 runs it, a terminal has it as `agy`. A person signs in to it themselves, inside the sandbox, and only in a sandbox that is theirs alone",
+
   "opencode.enabled": "OpenCode in sandboxes",
   "opencode.version": "the OpenCode release sandboxes get (github.com/anomalyco/opencode)",
   "opencode.model": "OpenCode's default model, \"provider/model\", also for its first-boot pane and thread (yours: only in sandboxes you made)",

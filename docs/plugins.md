@@ -26,7 +26,7 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 | --- | --- | --- | --- |
 | How many per profile | one | one, or none | any number |
 | What it owns | compute: images, instances, running commands in them, snapshots, secrets | where the sandbox provider's own credentials are kept: a store a team already signs in to | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
-| Built in | Modal, exe.dev, local Docker | AWS Secrets Manager, 1Password | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, opencode, docker, lazyvim, t3, rex, sleep |
+| Built in | Modal, exe.dev, local Docker | AWS Secrets Manager, 1Password | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, antigravity, opencode, docker, lazyvim, t3, rex, sleep |
 | Written with | Effect (a service) | a plain object with one function | plain objects; no Effect needed |
 | Declares | the [capabilities](#capabilities-and-requires) it has | nothing | the capabilities it `requires`, and what it `needs` from the network |
 
@@ -199,6 +199,7 @@ the build cache doesn't depend on the order of the plugin list. The built-in ste
 | 30 | tailscale | Tailscale |
 | 40, 42, 44 | t3, codex, claude | the T3 server and the agents' CLIs (`npm i -g`) |
 | 46 | opencode | OpenCode, from its GitHub release |
+| 48 | antigravity | Google's Antigravity CLI, `agy`, by Google's install script |
 | 50, 52 | lazyvim, rex | Neovim and lazygit, the Rex server |
 | 60, 62 | aws-nss, docker | the AWS name-service module, Docker Engine |
 | 90 | aws-edge-ca | the profile's edge CA certificate |
@@ -338,6 +339,7 @@ The numbers the built-in plugins use, so you can place yours:
 | 30 | docker | dockerd is running, and the containers from before the sleep |
 | 60 | repos | the repos are cloned under `/work` (the `base` plugin's step) |
 | 65, 66 | claude, codex | the agents' CLIs are installed and configured |
+| 68 | antigravity | `agy` is installed, with the registered MCP servers; nobody is signed in by it |
 | 70 | rex | the Rex server |
 | 80 | t3 | the T3 server, which starts agents as it comes up |
 
@@ -435,14 +437,14 @@ and read in any later hook:
 
 | Field | Written by | Read by |
 | --- | --- | --- |
-| `agents` | claude, codex, opencode | t3 (a T3 provider and a first-boot thread per agent), rex (a pane per agent in the first-boot layout). Also given to guest steps as `SBX_AGENTS` and `/run/sbx/agents.json`. |
+| `agents` | claude, codex, antigravity, opencode | t3 (a T3 provider and a first-boot thread per agent), rex (a pane per agent in the first-boot layout). Also given to guest steps as `SBX_AGENTS` and `/run/sbx/agents.json`. |
 | `network` | tailscale, ssh | t3 (the environment's label, the pairing link), rex, tailscale-ssh, codex-app. `{ kind, hostname(sandbox), url(sandbox, instance), portUrl(sandbox, instance, port), ssh?, clientUrl? }`. `ssh` is `{ host(sandbox), user, noWakeHost?(sandbox) }`: the name a person's ssh knows the sandbox by, and a second one whose connection never wakes it (a sleeping sandbox answers "asleep" and the connection fails), for an app that connects again by itself. The ssh network makes that one the first time it is asked for, so ask only when you use it. A network plugin also publishes the profile's `ports`: `publishedPorts(ctx.settings, ctx.sandbox.kind)` is the list for a sandbox. |
 | `clientPorts` | t3, rex | ssh: each `{ name, port }` inside the sandbox is forwarded to a port of its own on each person's machine, found with `network.clientUrl(sandbox, name)` |
 | `edge` | github (per person) | aws: more `domains` for the edge sidecar to route and mint certificates for, `hosts` for `/etc/hosts`, and `secrets` (callbacks that name provider secrets the sidecar should have) |
 | `models` | models | claude (`anthropicBaseUrl`), codex (`openaiBaseUrl`) |
 | `forwards` | models | tailscale: each `host:port` on the tailnet is made reachable inside the sandbox, at the same name |
 | `editor` | lazyvim | rex: the editor pane of the first-boot layout (given to its steps as `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`) |
-| `mcpServers` | mcp, browse | claude, codex, opencode: each writes them into its own configuration, for root and for every person. Also given to guest steps as `/run/sbx/mcp.json`. |
+| `mcpServers` | mcp, browse | claude, codex, antigravity, opencode: each writes them into its own configuration, for root and for every person. Also given to guest steps as `/run/sbx/mcp.json`. |
 | `lends` | browse | ssh: what a person's own machine lends a sandbox, carried to a socket of that person's in it |
 
 All `register` hooks have run before any other hook, so reading the registry in `sandbox`, `guest` or
@@ -463,9 +465,13 @@ export const myagent = (): SandboxPlugin => ({
 
 `id` is also the label of its Rex pane. `command` starts it interactively; the first-boot layout appends
 the welcome prompt as one quoted argument. An agent names no client. T3 knows which of its providers runs
-`claude`, `codex` and `opencode` by those ids, enables it and starts a first-boot thread with the agent's `model`; for
+`claude`, `codex`, `antigravity` and `opencode` by those ids, enables it and starts a first-boot thread with the agent's `model`; for
 an agent of your own that one of T3's providers can run, say which: `t3({ providers: { myagent: "opencode" } })`.
 An agent T3 has no provider for is still an agent everywhere else (its Rex pane, `SBX_AGENTS`).
+
+An agent that sbx gives no credentials, because a person signs in to it themselves inside the sandbox,
+says `signIn: true` (antigravity does). T3 still enables its provider, and starts no first-boot thread with
+it: nobody has signed in yet, so the thread could only fail.
 
 ### MCP servers
 
@@ -488,7 +494,7 @@ egress: [{ domain, headers, secret }] })`), as the `mcp` plugin does.
 A harness plugin is the other half. It reads `/run/sbx/mcp.json` in a script of its own, run by its
 boot step for root and by its `/run/sbx/person.d/<id>.sh` for each person, and takes out the servers
 it wrote on an earlier boot that are no longer registered while leaving the ones people added
-themselves: `src/plugins/claude/guest/mcp.sh` and `src/plugins/codex/guest/mcp.sh` are the two ways
+themselves: `src/plugins/claude/guest/mcp.sh` (antigravity's is like it) and `src/plugins/codex/guest/mcp.sh` are the two ways
 to keep track (a list of names next to a JSON config; a marked block in a TOML one).
 
 ### Lends

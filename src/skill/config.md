@@ -91,7 +91,7 @@ things, and `config check` says which is missing:
    `[ssh] enabled = true`.
 
 Everything else has a default. These are on unless turned off: Claude Code (`[claude]`),
-Codex (`[codex]`), Neovim with lazygit (`[editor] lazyvim`), T3 (`[t3]`), Rex (`[rex]`), idle
+Codex (`[codex]`), Google Antigravity (`[antigravity]`), Neovim with lazygit (`[editor] lazyvim`), T3 (`[t3]`), Rex (`[rex]`), idle
 sleep (`[sleep]`). These are off unless turned on: `[github]`, `[aws]`, `[browse]`, the Codex
 desktop app (`[codex_app]`), co-author trailers (`[coauthors]`), Docker (`[sandbox] docker`),
 OpenCode (`[opencode]`).
@@ -232,7 +232,7 @@ The sleep rule is given to a sandbox when it wakes, so set this first, then wake
 then start the job.
 
 What counts as use, for the sleep rule (`sleep.ignore` names these; `sbx activity NAME --json`
-lists the ones a sandbox has): `claude`, `codex` and `opencode` (the agent is working), `t3` (a thread is
+lists the ones a sandbox has): `claude`, `codex`, `antigravity` and `opencode` (the agent is working), `t3` (a thread is
 running), `pane:<label>` (a repo pane, by the label it has in `[repo.<repo>] panes`), `tty:<N>`
 (any other terminal), `port:<name>` (someone is connected to a published port), `load`, and the
 names of your own `keep_awake` conditions. A trailing `*`
@@ -257,6 +257,14 @@ slow and rarely changes goes in `sandbox.image` instead, as Dockerfile commands.
   the provider's own tool, under that name, with the keys the headers use: on Modal,
   `modal secret create NAME KEY=value --env ENVIRONMENT`. When you were handed a token, do not
   write it anywhere: name the secret in the config and give the person that command to run.
+- **The sign-in to Antigravity.** sbx installs Google's Antigravity (`agy`) and gives it no
+  credentials: the person signs in to it themselves, inside the sandbox, with their own Google
+  account. Asked to sign them in, tell them where they do it: in T3 Code, in that sandbox's
+  provider settings, under Antigravity; or in a terminal there, with `agy`. Either shows a Google
+  link to open on their own machine and takes the code Google's page gives back. Do not
+  start that sign-in, do not open its link, and do not copy a login into a sandbox from anywhere.
+  The login then stays in that sandbox, so it is only for a sandbox the person alone uses: for a
+  profile whose sandboxes are shared, say so, and offer `[antigravity] enabled = false`.
 - **Cloud accounts.** `sbx init` and `sbx aws-setup` create a certificate authority and an AWS
   role. The tailnet's policy and OAuth client are set up in Tailscale's console.
 - **Trust.** `sbx trust`, for a repo's config.

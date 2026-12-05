@@ -78,6 +78,7 @@ The built-in ones:
 | egress-`<domain>` | credential | headers from a secret, set on requests to one domain | `[[egress.header]]` | `egressHeader({…})` | `egress.headerInjection` |
 | codex | harness | Codex, through the model proxy or with an API key added at the egress | `[codex] enabled` (on), `model`, `auth`, `secret` | `codex({ model, auth, secret })` | with an API key: `egress.headerInjection`, `secrets` |
 | claude | harness | Claude Code, through the model proxy | `[claude] enabled` (on), `model` | `claude({ model })` | |
+| antigravity | harness | [Google Antigravity](#antigravity): Google's own client, which T3 runs and a terminal has as `agy`. A person signs in to it themselves, inside the sandbox | `[antigravity] enabled` (on) | `antigravity()` | |
 | opencode | harness | [OpenCode](#opencode), with model providers of yours whose keys are added at the egress | `[opencode] enabled = true`, `model`, `providers` | `opencode({ model, providers })` | with a provider secret: `egress.headerInjection`, `secrets` |
 | mcp | tool | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
 | browse | tool | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
@@ -125,7 +126,7 @@ openai_base_url = "https://model-host.example.ts.net:8318/v1"
 tailnet_forwards = ["model-host.example.ts.net:8318"]
 
 # on unless turned off: codex, claude,
-# lazyvim, t3, rex
+# antigravity, lazyvim, t3, rex
 
 [profiles.work.modal]
 profile = "acme"
@@ -389,7 +390,7 @@ credentials, and a `config.ts` is code that runs on your machine. sbx therefore 
 `sbx trust`, run in the repo (`sbx trust --revoke` takes it back):
 
 - A `config.toml` whose profiles all extend one of yours and set only `[sandbox]`, `[repo.*]`,
-  `[preview]`, `[sleep]`, `[welcome]`, `[claude]`, `[codex] enabled` and `model`, and `shared` is
+  `[preview]`, `[sleep]`, `[welcome]`, `[claude]`, `[antigravity]`, `[codex] enabled` and `model`, and `shared` is
   trusted once, for the clone and its worktrees. It can change freely within that: none of it reaches your accounts. Which of your
   profiles it builds on is part of what you agreed to, since that is whose credentials its sandboxes
   act with: if it comes to name another one, or brings a new profile, sbx asks again.
@@ -590,6 +591,7 @@ stays awake: in use (t3)
 | Source | In use when |
 | --- | --- |
 | `claude`, `codex`, `opencode` | the agent writes to a session's transcript (OpenCode: its database), whoever started it (T3, a terminal, a script) |
+| `antigravity` | it writes to a conversation, in T3 or at a terminal |
 | `t3` | a thread is running or has background tasks; otherwise, when a thread last changed |
 | `pane:<label>` | that Rex pane is typed into or prints something: an agent working in it, a dev server logging requests |
 | `tty:<N>` | the same for any other terminal (T3's, tmux) |
@@ -678,10 +680,11 @@ are left alone unless you asked), to put a sandbox back to sleep when it woke it
 ## First boot
 
 A new sandbox opens ready to use (`[welcome]`, on by default):
-- **Rex session named after the sandbox:** the enabled agents stacked on the left (Codex above Claude),
+- **Rex session named after the sandbox:** the enabled agents stacked on the left (Codex, Claude, Antigravity),
   each sent `prompt`; nvim in the repo fills the right half, with any [repo panes](#repo-panes) under it.
 - **T3:** a "Hello from Claude" and/or "Hello from Codex" thread, each sent `prompt`
   with that agent's `model` (`[claude] model`, `[codex] model`; `[welcome] threads = false` skips them).
+  Antigravity gets no thread: nobody has signed in to it yet, and in its Rex pane `agy` asks for that first.
 - **Repos:** `[sandbox] repo` is the main repo when `sbx up NAME` has no `--repo`; `repos` are cloned
   next to it into `/work/<name>`, through the profile's GitHub token, and each becomes a T3 project.
   A repo is `owner/name` on GitHub or a git URL. `--branch B` checks that branch out, creating it if the
@@ -705,14 +708,49 @@ secret = "sbx-openai"     # for "api-key": the provider secret that holds the ke
 [profiles.work.claude]
 enabled = true
 model = "claude-opus-5-5"
+
+[profiles.work.antigravity]
+enabled = true            # the default
 ```
 
 `enabled` turns an agent on or off per profile (in `sbxctl.config.ts`, list `claude()` and `codex()` or
-leave them out). Off removes its CLI from the sandbox's `PATH`, disables its T3 provider, closes its Rex
+leave them out; `antigravity()` is the third). Off removes its CLI from the sandbox's `PATH`, disables its T3 provider, closes its Rex
 pane and skips its credentials; turning it back on restores it on the next boot.
 `[codex] auth = "api-key"` (`codex({ auth: "api-key" })`) sends Codex straight to api.openai.com with a
 key stored as the provider secret `sbx-openai` (`sbx secret openai -p P`), added at the egress; the
 default `"proxy"` uses the model proxy like Claude.
+
+### Antigravity
+
+Antigravity is Google's own client, unmodified, installed by Google's install script
+(`antigravity.google/cli/install.sh`). T3 finds it on `PATH` and runs it as its Antigravity provider, the
+way it does on your own machine; in a terminal, and in its Rex pane, it is `agy`. Nothing of it goes
+through your model proxy, and sbx holds no credential for it.
+
+**You sign in yourself, inside each sandbox, with your own Google account.** Neither way needs a browser
+in the sandbox: each shows a Google link to open on your machine, and takes the code Google's page gives
+you back.
+
+| Where | How |
+| --- | --- |
+| T3 Code | in the sandbox's environment, the Antigravity provider's settings: sign in there. The first `sbx up` of a new sandbox reminds you |
+| a terminal in the sandbox (its Rex pane, `sbx ssh`) | `agy`, which asks the first time. T3 keeps a profile of its own for Antigravity, so this is a second sign-in, for that account |
+
+**That login is then inside the sandbox**, and in its snapshots: it is the one credential that is, because
+Google's client holds its own login and its terms forbid handing that to anything else, a model proxy
+included. So:
+
+- **Sign in only in a sandbox that is yours alone.** Whoever can use the sandbox can use Antigravity as you,
+  and Google's terms forbid sharing one person's plan among several people. sbx does not check this: in a
+  [shared profile](#shared-sandboxes) it is on like everywhere else, and it is yours not to sign in there. A repo or
+  a profile that wants none of it sets `[antigravity] enabled = false`.
+- `sbx rm` deletes the sandbox and its snapshots, and the login with them. To sign out and keep the
+  sandbox: `/logout` in `agy`, and sign out in T3's provider settings.
+- Turning it off parks `agy` out of `PATH` and disables T3's provider; a sign-in that was made stays in the
+  sandbox until you sign out or remove it.
+
+The registered [MCP servers](#mcp-servers) are in `~/.gemini/config/mcp_config.json`, which both `agy` and
+T3's profile read.
 
 ### OpenCode
 
@@ -755,7 +793,7 @@ agent's own section counts. `sbx profile settings` shows them under today's name
 ## MCP servers
 
 MCP servers are registered once per profile and every agent gets them: Claude Code in
-`~/.claude.json`, Codex in `~/.codex/config.toml`, OpenCode in `~/.config/opencode/opencode.json`, for the sandbox itself (root, which its agents and
+`~/.claude.json`, Codex in `~/.codex/config.toml`, Antigravity in `~/.gemini/config/mcp_config.json`, OpenCode in `~/.config/opencode/opencode.json`, for the sandbox itself (root, which its agents and
 T3 run as) and for each person's account. A plugin registers its own (browse does); a profile names
 more:
 
@@ -780,8 +818,8 @@ are, so they are for things that aren't secret. The command of a stdio server mu
 install it in `[sandbox] image` or a [setup script](#setup-scripts).
 
 The servers are written on every boot, and one that is no longer registered is taken out again. A
-server you add yourself inside a sandbox lasts for Claude (`claude mcp add --scope user`), which
-keeps what sbx didn't write. It does not last for Codex when sbx sets Codex's model provider (a
+server you add yourself inside a sandbox lasts for Claude (`claude mcp add --scope user`) and for
+Antigravity (`agy mcp add`), which keep what sbx didn't write. It does not last for Codex when sbx sets Codex's model provider (a
 model proxy, or an OpenAI key): its `config.toml` is then written anew on every boot, so what
 `codex mcp add` put there is gone after the next sleep. Add a server that should stay as
 `[mcp.servers.NAME]`. In a shared repo profile the servers are the repo's.
@@ -1066,6 +1104,8 @@ This relies on what version 26.1123 of the app reads, which an update could chan
   Not supported yet: presigned URLs made inside the sandbox, and S3's signed streaming uploads.
 - **OpenAI (optional)**: with `[codex] auth = "api-key"`, the egress policy adds the key to requests to
   api.openai.com.
+- **Antigravity**: the exception. sbx gives it nothing, and a person who signs in to it does so inside the
+  sandbox, where that login then is ([Antigravity](#antigravity)).
 - **Anything else that takes a token in a header**: `[[egress.header]]` (`egressHeader({…})`) does for one
   domain what the GitHub plugin does, from a Modal Secret you create. An [MCP server](#mcp-servers) with
   a `secret` gets its headers the same way.
@@ -1094,7 +1134,7 @@ are uploaded fresh on every wake, and they install what the snapshot lacks:
 | Plugin turned on | On the sandbox's next wake |
 | --- | --- |
 | aws | builds the name-service module and trusts the edge CA (also after `sbx init --rotate-ca`) |
-| claude, codex, opencode | installs the CLI, or puts it back on `PATH` |
+| claude, codex, antigravity, opencode | installs the CLI, or puts it back on `PATH` |
 | docker | moves to the VM runtime and installs Docker Engine |
 | lazyvim | installs the configured versions of Neovim and lazygit; your config is copied on every boot anyway |
 | browse | installs browse and its command; the agents get its MCP server |
@@ -1111,7 +1151,7 @@ in the snapshot. On the first boot without the plugin, that script runs once:
 | Plugin turned off | On the first boot without it |
 | --- | --- |
 | aws | AWS hostnames resolve normally again |
-| claude, codex, opencode | the CLI is moved out of `PATH`; T3 disables the agent's provider and Rex closes its pane |
+| claude, codex, antigravity, opencode | the CLI is moved out of `PATH`; T3 disables the agent's provider and Rex closes its pane |
 | tailscale-ssh | the SSH aliases are removed from `~/.ssh/config` |
 | browse | its command is removed; the agents lose its MCP server, as with any server no longer registered |
 | coauthors | its hooks and its `git` are removed, and git runs each repo's own hooks directly again |

@@ -518,10 +518,12 @@ describe("config.toml", () => {
 
   test("sections switch the built-in plugins on and off", () => {
     const usual = ids(root(BASE).profile("a"))
-    for (const id of ["tailscale", "codex", "claude", "lazyvim", "rex", "t3", "sleep"]) expect(usual).toContain(id)
+    for (const id of ["tailscale", "codex", "claude", "antigravity", "lazyvim", "rex", "t3", "sleep"]) expect(usual).toContain(id)
     for (const id of ["models", "github", "docker", "ssh", "tailscale-ssh"]) expect(usual).not.toContain(id)
-    // Codex comes before Claude: the order of the first-boot layout.
+    // Codex comes before Claude, and Antigravity last: the order of the first-boot layout.
     expect(usual.indexOf("codex")).toBeLessThan(usual.indexOf("claude"))
+    expect(usual.indexOf("claude")).toBeLessThan(usual.indexOf("antigravity"))
+    expect(ids(root(BASE + "[profiles.a.antigravity]\nenabled = false\n").profile("a"))).not.toContain("antigravity")
 
     const changed = root(
       BASE +
