@@ -181,6 +181,42 @@ describe("the ssh plugin", () => {
     expect(started).toHaveLength(1)
   })
 
+  test("skips empty forwarder daemon while caching connect token, and skips redundant person.sh on wake when already provisioned", async () => {
+    const started: string[] = []
+    const plugin = ssh({}, { startForwarder: (profile, sandbox) => void started.push(`${profile}/${sandbox}`), reachable: async () => true })
+    let localData: Record<string, unknown> = {}
+    const emptyReg = (): Registry => ({ agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } })
+    const makeCtx = (firstBoot: boolean): SandboxContext => ({
+      ...context({ reg: emptyReg() }),
+      sandbox: { name: "empty-ports", repo: null, branch: null, workdir: "/work/app", repos: [], firstBoot, kind: "dev", owner: account() },
+      local: { get: () => localData, set: (patch) => { localData = { ...localData, ...patch } } },
+    })
+
+    const calls: Call[] = []
+    const inst: Instance = {
+      ...instance(calls),
+      connectToken: async () => ({ url: "https://x", token: "header.e30=.sig" }),
+    }
+    const wakeCtx1 = makeCtx(false)
+    plugin.register!(wakeCtx1)
+    await plugin.ready!(wakeCtx1, inst, { pair: false, open: false })
+    expect(started).toHaveLength(0)
+    expect(existsSync(paths.tokenPath("empty-ports"))).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(localData.personUser).toBe(account())
+
+    // Second wake with same key + user skips redundant synchronous person.sh exec.
+    const calls2: Call[] = []
+    await plugin.ready!(makeCtx(false), { ...inst, exec: instance(calls2).exec }, { pair: false, open: false })
+    expect(calls2).toHaveLength(0)
+
+    // Changing persisted key hash forces person.sh to re-run.
+    localData = { ...localData, personKeyHash: "stale-hash" }
+    const calls3: Call[] = []
+    await plugin.ready!(makeCtx(false), { ...inst, exec: instance(calls3).exec }, { pair: false, open: false })
+    expect(calls3).toHaveLength(1)
+  })
+
   test("a port taken on this machine is forwarded from another one, and said so", async () => {
     const taken = await busy()
     try {

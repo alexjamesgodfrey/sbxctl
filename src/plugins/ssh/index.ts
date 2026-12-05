@@ -22,6 +22,7 @@
  *     the forwarder, so that neither can take the other down.
  */
 import { spawn, spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { homedir, hostname } from "node:os"
@@ -273,6 +274,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
   const createdPrep = new Map<string, Promise<Allocation>>()
   const earlyForward = new Map<string, Promise<void>>()
   const startedEarly = new Set<string>()
+  const keyHashFor = (key: string) => createHash("sha256").update(key).digest("hex").slice(0, 12)
 
   const prepareHost = (ctx: SandboxContext, name: string) => {
     ensureKey()
@@ -292,10 +294,16 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       await pendingEarly
     }
     const key = ensureKey()
-    if (!bootedUsers.delete(name)) {
+    const keyHash = keyHashFor(key)
+    const savedPerson = ctx.local.get()
+    const alreadyProvisioned = savedPerson.personUser === user && savedPerson.personKeyHash === keyHash
+    if (!bootedUsers.delete(name) && !alreadyProvisioned) {
       const made = await instance.exec(`/run/sbx/ssh/person.sh ${sq(user)}`, { stdin: `${key}\n${gitGlobal("name")}\n${gitGlobal("email")}\n`, timeoutSeconds: 120 })
       if (made.code !== 0) throw new Error(`could not set up your account (${user}) in ${name}: ${(made.stderr || made.stdout).trim().slice(-300)}`)
       for (const line of made.stdout.split("\n")) if (line.startsWith("[sbx]")) ctx.say(line.slice(6))
+      if (!ctx.planning) ctx.local.set({ personUser: user, personKeyHash: keyHash })
+    } else if (!ctx.planning && !alreadyProvisioned) {
+      ctx.local.set({ personUser: user, personKeyHash: keyHash })
     }
     const pendingPrep = createdPrep.get(name)
     createdPrep.delete(name)
@@ -304,10 +312,12 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     const alreadyStarted = startedEarly.delete(name)
     const pendingToken = preTokens.get(name)
     preTokens.delete(name)
-    if (!alreadyStarted && !forwarderPid(name)) {
+    if (!alreadyStarted && (!forwarderPid(name) || args.length === 0)) {
       const made = pendingToken ? await pendingToken : await mintToken(instance)
       if (made) writeJson(tokenPath(name), cachedToken(instance.id, made))
-      start(ctx.profile.name, name, args, proxyCommand(ctx.profile.name, name, false))
+      if (args.length > 0 && !forwarderPid(name)) {
+        start(ctx.profile.name, name, args, proxyCommand(ctx.profile.name, name, false))
+      }
     }
     // What this machine lends the sandbox, in a background process of its own.
     if (!lenderPid(name)) {
@@ -578,6 +588,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         const gitEmail = ctx.settings.git.email || gitGlobal("email")
         files.push({ path: "/run/sbx/ssh/init-person", content: `${user}\n${key}\n${gitName}\n${gitEmail}\n`, mode: "600" })
         bootedUsers.add(ctx.sandbox.name)
+        ctx.local.set({ personUser: user, personKeyHash: keyHashFor(key) })
       }
       return {
         env: {
@@ -615,13 +626,16 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
           ])
           createdPrep.delete(name)
           if (tok) writeJson(tokenPath(name), cachedToken(instance.id, tok))
+          const args = forwardArgs(ctx, allocation)
           if (!startedEarly.has(name) && !forwarderPid(name)) {
             startedEarly.add(name)
-            try {
-              start(ctx.profile.name, name, forwardArgs(ctx, allocation), proxyCommand(ctx.profile.name, name, false))
-            } catch (e) {
-              startedEarly.delete(name)
-              throw e
+            if (args.length > 0) {
+              try {
+                start(ctx.profile.name, name, args, proxyCommand(ctx.profile.name, name, false))
+              } catch (e) {
+                startedEarly.delete(name)
+                throw e
+              }
             }
           }
         })()

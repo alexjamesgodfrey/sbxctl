@@ -9,11 +9,11 @@ if [ -n "${SBX_REPO:-}" ] && [ ! -d "$SBX_WORKDIR/.git" ]; then
   wait_edge
   state cloning
   if [ -n "${SBX_BRANCH:-}" ]; then
-    git clone --depth=1 --single-branch --no-tags --branch "$SBX_BRANCH" -- "$SBX_REPO" "$SBX_WORKDIR" 2>&1 \
-      || { rm -rf "$SBX_WORKDIR" && git clone --depth=1 --single-branch --no-tags -- "$SBX_REPO" "$SBX_WORKDIR" && git -C "$SBX_WORKDIR" checkout -b "$SBX_BRANCH"; } \
+    ( umask 002; git clone --depth=1 --single-branch --no-tags --branch "$SBX_BRANCH" -- "$SBX_REPO" "$SBX_WORKDIR" 2>&1 ) \
+      || { rm -rf "$SBX_WORKDIR" && ( umask 002; git clone --depth=1 --single-branch --no-tags -- "$SBX_REPO" "$SBX_WORKDIR" ) && ( umask 002; git -C "$SBX_WORKDIR" checkout -b "$SBX_BRANCH" ); } \
       || fail "git clone"
   else
-    git clone --depth=1 --single-branch --no-tags -- "$SBX_REPO" "$SBX_WORKDIR" || fail "git clone"
+    ( umask 002; git clone --depth=1 --single-branch --no-tags -- "$SBX_REPO" "$SBX_WORKDIR" ) || fail "git clone"
   fi
   echo "$SBX_WORKDIR" >> /var/lib/sbx/unshallow-pending
 fi
@@ -35,7 +35,7 @@ for url in ${SBX_EXTRA_REPOS:-}; do
   [ "$d" = "$SBX_WORKDIR" ] && continue
   if [ ! -d "$d/.git" ]; then
     wait_edge
-    if git clone --quiet --depth=1 --single-branch --no-tags -- "$url" "$d" 2>&1; then
+    if ( umask 002; git clone --quiet --depth=1 --single-branch --no-tags -- "$url" "$d" 2>&1 ); then
       echo "$d" >> /var/lib/sbx/unshallow-pending
     else
       echo "[sbx] warning: could not clone $url"

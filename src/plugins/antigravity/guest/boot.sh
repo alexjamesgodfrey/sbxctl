@@ -1,3 +1,4 @@
+# sbx-parallel: boot
 # Antigravity CLI: on PATH as `agy`, and enabled in T3 Code's server settings.
 [ -L /opt/sbx/disabled/agy ] && mv /opt/sbx/disabled/agy /usr/local/bin/agy
 if ! command -v agy >/dev/null 2>&1; then

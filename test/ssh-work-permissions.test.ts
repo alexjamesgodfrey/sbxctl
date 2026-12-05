@@ -100,5 +100,7 @@ describe("SSH /work permissions and boot umask", () => {
     expect(shareWorkStep!.order).toBeGreaterThan(reposStep!.order)
     expect(sshBootStep!.script).toContain("setfacl -R -m g:sbx:rwX -m m::rwX -m d:g:sbx:rwX /work")
     expect(shareWorkStep!.script).toContain("setfacl -R -m g:sbx:rwX -m m::rwX -m d:g:sbx:rwX /work")
+    expect(reposStep!.script).toContain("umask 002")
+    expect(shareWorkStep!.script).toContain("stat -c '%G %A'")
   })
 })
