@@ -324,6 +324,24 @@ machine (`./sbx browse setup`, once; `./sbx browse status` names the browser):
    transcripts in `~/.local/state/sbx/archive/t1/`.
 3. T3 → Settings → Connections → remove `<prefix>t1` (T3 can't do this for you).
 
+## Secret providers (optional)
+
+Where a team's Modal token or exe.dev key comes from ([README](README.md#secret-providers)). In a
+scratch config (`SBX_CONFIG_DIR`, `SBX_STATE_DIR`), a profile whose `[modal] secret` names a secret of
+`[secrets] provider = "aws"` or `"1password"`. To count what 1Password is asked, put a script called
+`op` ahead of the real one on `PATH` that appends a line to a file and then runs it.
+
+| Do | Expect |
+| --- | --- |
+| `sbx profile show P`, `sbx doctor -p P` | `credentials: secret … in AWS Secrets Manager (us-west-2)`, or `… in 1Password (vault V; kept on this machine for 12 h)`, and `credentials work` |
+| the same profile written with `aws_secret`, `aws_region`, `aws_profile` in `[modal]` | the same; `sbx profile settings P` shows them as `[modal] secret` and `[secrets] region`, `profile` |
+| 1Password: `sbx doctor` three times and once with no terminal (`nohup … </dev/null &`) | you approve once; `op` ran once; a file `1password-….json` of mode 600 under `<state>/secrets/` |
+| `sbx profile set P secrets.keep_hours 0`, then `sbx doctor` twice | that file is gone, and `op` ran twice |
+| 1Password, with `op` made to answer `error initializing client: authorization timeout` (a prompt nobody approved), `sbx doctor` twice without a terminal | the first says you were asked and didn't approve; the second says nothing in the background asks again, and `op` did not run. In a terminal it asks again, and after you approve everything works |
+| a secret that isn't there, the wrong `vault`, an item without the fields, `secret = "op://…"` | each says what is wrong; the last without asking 1Password |
+| exe.dev: `[exe] secret` naming a 1Password item of the kind SSH Key | the key in `<state>/exe/key-…` is one `ssh-keygen -y -f` reads; with a key exe.dev doesn't know, `sbx doctor` fails at exe.dev (`invalid token`), not at reading it |
+| `sbx up`, `run`, `sleep`, `up`, `rm` with the token from 1Password | a whole lifecycle, and `op` ran once |
+
 ## On exe.dev
 
 The steps above, with the profile's provider set to exe.dev (`provider = "exe"`, README
