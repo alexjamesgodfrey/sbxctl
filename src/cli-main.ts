@@ -758,7 +758,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     process.stderr.write(`${prog}: unknown command "${command}".${spaced}${meant(command, known)} \`${prog} commands\` lists every command, with those of profile ${profileName}'s plugins\n`)
     return 2
   }
-  const args = parseArgs({ args: all.slice(found.name.split(" ").length), options: { ...found.options }, allowPositionals: true, strict: true })
+  const own = all.slice(found.name.split(" ").length)
+  // `sbx secret opencode --help`: how a plugin's command is used, as for sbx's own.
+  if (own.includes("--help") || own.includes("-h")) {
+    const options = Object.entries(found.options ?? {}).map(([name, o]) => ` [--${name}${o.type === "string" ? ` ${name.toUpperCase()}` : ""}]`).join("")
+    process.stdout.write(`usage: ${prog} ${found.name}${found.positionals ? ` ${found.positionals}` : ""}${options} [-p PROFILE]\n  ${found.summary}\n`)
+    return 0
+  }
+  const args = parseArgs({ args: own, options: { ...found.options }, allowPositionals: true, strict: true })
   const code = await engine((e) =>
     Effect.tryPromise({
       try: async () => {

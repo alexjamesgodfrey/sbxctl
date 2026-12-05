@@ -431,6 +431,11 @@ describe("the CLI, as an agent runs it", () => {
     expect(sbx("up", "-h").stdout).toStartWith("usage: sbx up NAME [--repo URL]")
     expect(sbx("profile", "--help").stdout).toContain("  profile set NAME SECTION.KEY VALUE [--json]")
     for (const c of COMMANDS) expect(sbx(...c.name.split(" "), "--help").code, c.name).toBe(0)
+    // A plugin's command too, without running it.
+    const plugin = (JSON.parse(sbx("commands", "--json").stdout).pluginCommands as Array<{ name: string; summary: string }>)[0]!
+    const help = sbx(...plugin.name.split(" "), "--help")
+    expect([help.code, help.stdout]).toEqual([0, expect.stringContaining(`usage: sbx ${plugin.name}`)])
+    expect(help.stdout).toContain(plugin.summary)
     // What follows the `--` of `run`, or its sandbox, is the sandbox's own.
     expect(sbx("run", "x", "--", "ls", "--help").stderr).toContain("no sandbox named x")
     // An option it does not have: the command's usage, not advice about dashes.

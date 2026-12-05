@@ -78,6 +78,7 @@ The built-in ones:
 | egress-`<domain>` | credential | headers from a secret, set on requests to one domain | `[[egress.header]]` | `egressHeader({…})` | `egress.headerInjection` |
 | codex | harness | Codex, through the model proxy or with an API key added at the egress | `[codex] enabled` (on), `model`, `auth`, `secret` | `codex({ model, auth, secret })` | with an API key: `egress.headerInjection`, `secrets` |
 | claude | harness | Claude Code, through the model proxy | `[claude] enabled` (on), `model` | `claude({ model })` | |
+| opencode | harness | [OpenCode](#opencode), with model providers of yours whose keys are added at the egress | `[opencode] enabled = true`, `model`, `providers` | `opencode({ model, providers })` | with a provider secret: `egress.headerInjection`, `secrets` |
 | mcp | tool | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
 | browse | tool | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
 | coauthors | tool | a commit made by the sandbox's shared account [names the people connected](#co-authors) at that moment, in `Co-authored-by:` trailers | `[coauthors] enabled = true` | `coauthors()` | the ssh network |
@@ -588,7 +589,7 @@ stays awake: in use (t3)
 
 | Source | In use when |
 | --- | --- |
-| `claude`, `codex` | the agent writes to a session's transcript, whoever started it (T3, a terminal, a script) |
+| `claude`, `codex`, `opencode` | the agent writes to a session's transcript (OpenCode: its database), whoever started it (T3, a terminal, a script) |
 | `t3` | a thread is running or has background tasks; otherwise, when a thread last changed |
 | `pane:<label>` | that Rex pane is typed into or prints something: an agent working in it, a dev server logging requests |
 | `tty:<N>` | the same for any other terminal (T3's, tmux) |
@@ -713,6 +714,39 @@ pane and skips its credentials; turning it back on restores it on the next boot.
 key stored as the provider secret `sbx-openai` (`sbx secret openai -p P`), added at the egress; the
 default `"proxy"` uses the model proxy like Claude.
 
+### OpenCode
+
+OpenCode is off unless turned on. It reaches the model providers you declare, each one OpenCode's own
+provider block (as in its `opencode.json`), with `secret` in place of `apiKey`: OpenCode sends a
+placeholder, and the provider adds the key from that secret to requests to the provider's
+`options.baseURL` host as they leave the sandbox. Once you declare providers they are the only ones OpenCode uses:
+it would otherwise also offer any it finds credentials for in the sandbox (Bedrock, with `[aws]`).
+
+```toml
+[profiles.work.opencode]
+enabled = true
+model = "morph/morph-kimik3"        # "provider/model": its default, and its first-boot pane and thread
+version = "2.4.4"                   # the release installed (github.com/anomalyco/opencode)
+
+[profiles.work.opencode.providers.morph]
+npm = "@ai-sdk/openai-compatible"
+name = "Morph"
+options = { baseURL = "https://api.morphllm.com/v1" }
+secret = "sbx-morph"                # sbx secret opencode morph -p work < key-file
+[profiles.work.opencode.providers.morph.models.morph-kimik3]
+name = "Kimi K3 (Morph)"
+tool_call = true
+reasoning = true
+interleaved = { field = "reasoning_content" }
+limit = { context = 1000000, output = 32768 }
+```
+
+`providers` and `model` are yours, like a model proxy: in a shared repo profile the repo turns
+OpenCode on and your own config declares them, and they are given only to sandboxes you made. A
+teammate who wakes one of yours gets OpenCode without your providers. sbx writes them, with the
+registered MCP servers, into `~/.config/opencode/opencode.json` for root and each person; what you add
+to that file yourself is kept. T3 gets an OpenCode provider and a first-boot thread with `model`.
+
 These settings were spread over three sections before, and those names still work: `[agents] codex` and
 `claude` (now `enabled`), `[welcome] codex_model` and `claude_model` (now `model`), `[models] codex_auth`
 and `openai_secret` (now `[codex] auth` and `secret`). Where a file gives both names for one setting, the
@@ -721,7 +755,7 @@ agent's own section counts. `sbx profile settings` shows them under today's name
 ## MCP servers
 
 MCP servers are registered once per profile and every agent gets them: Claude Code in
-`~/.claude.json`, Codex in `~/.codex/config.toml`, for the sandbox itself (root, which its agents and
+`~/.claude.json`, Codex in `~/.codex/config.toml`, OpenCode in `~/.config/opencode/opencode.json`, for the sandbox itself (root, which its agents and
 T3 run as) and for each person's account. A plugin registers its own (browse does); a profile names
 more:
 
@@ -1060,7 +1094,7 @@ are uploaded fresh on every wake, and they install what the snapshot lacks:
 | Plugin turned on | On the sandbox's next wake |
 | --- | --- |
 | aws | builds the name-service module and trusts the edge CA (also after `sbx init --rotate-ca`) |
-| claude, codex | installs the CLI, or puts it back on `PATH` |
+| claude, codex, opencode | installs the CLI, or puts it back on `PATH` |
 | docker | moves to the VM runtime and installs Docker Engine |
 | lazyvim | installs the configured versions of Neovim and lazygit; your config is copied on every boot anyway |
 | browse | installs browse and its command; the agents get its MCP server |
@@ -1077,7 +1111,7 @@ in the snapshot. On the first boot without the plugin, that script runs once:
 | Plugin turned off | On the first boot without it |
 | --- | --- |
 | aws | AWS hostnames resolve normally again |
-| claude, codex | the CLI is moved out of `PATH`; T3 disables the agent's provider and Rex closes its pane |
+| claude, codex, opencode | the CLI is moved out of `PATH`; T3 disables the agent's provider and Rex closes its pane |
 | tailscale-ssh | the SSH aliases are removed from `~/.ssh/config` |
 | browse | its command is removed; the agents lose its MCP server, as with any server no longer registered |
 | coauthors | its hooks and its `git` are removed, and git runs each repo's own hooks directly again |

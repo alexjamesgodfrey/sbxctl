@@ -134,12 +134,12 @@ and dashes, 31 at most, unique across profiles.
 | `sbx doorman [--port N]` | a server that wakes sandboxes when their link is opened. Runs until stopped: not for a task | |
 | `sbx tui` | a screen for a person. Never run it | |
 
-A profile's plugins add commands, listed under `pluginCommands` in `sbx commands --json`:
+A profile's plugins add commands, listed under `pluginCommands` in `sbx commands --json`. One exists only while its plugin is on in that profile (`sbx secret opencode` once `opencode.enabled` is true):
 
 | command | plugin | what it does |
 | --- | --- | --- |
 | `sbx ssh NAME -- COMMAND...` | ssh | a command in the sandbox over ssh, as the person's own account; wakes it if it is asleep. Without a command it is a shell for a person |
-| `sbx secret github`, `sbx secret openai`, `sbx secret models`, `sbx secret aws` | github, codex, models, aws | store a credential with the provider. The secret is read from stdin: the person runs these |
+| `sbx secret github`, `sbx secret openai`, `sbx secret models`, `sbx secret aws`, `sbx secret opencode PROVIDER` | github, codex, models, aws, opencode | store a credential with the provider. The secret is read from stdin: the person runs these, as `sbx secret opencode morph -p work < key-file` or `pbpaste \| sbx secret opencode morph -p work`, never with the key typed on the command line. `--help` says what one takes |
 | `sbx init [--rotate-ca]`, `sbx aws-setup --aws-profile P` | aws | once per profile: the edge's certificate authority, and the AWS role. They change cloud accounts: the person runs these |
 | `sbx browse status`, `sbx browse attach NAME`, `sbx browse detach NAME`, `sbx browse context ls` | browse | which sandboxes the person's browser is lent to; lend it to one, or stop |
 | `sbx browse setup`, `sbx browse pair`, `sbx browse context add NAME`, `sbx browse context rm NAME` | browse | pair a browser with this machine. They need the person at the browser |

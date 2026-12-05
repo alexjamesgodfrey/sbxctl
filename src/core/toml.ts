@@ -11,7 +11,7 @@
  */
 import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
-import { aws, browse, claude, coauthors, codex, codexApp, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { aws, browse, claude, coauthors, codex, codexApp, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, opencode, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
@@ -78,6 +78,11 @@ export const DEFAULTS: Record<string, Section> = {
   // `sbx secret openai`).
   codex: { enabled: true, model: "gpt-6.2-sol", auth: "proxy", secret: "sbx-openai" },
   claude: { enabled: true, model: "claude-opus-5-5" },
+  // OpenCode, with the model providers you declare, [opencode.providers.NAME]: OpenCode's own
+  // provider block, with secret naming the provider secret whose key is added at the egress
+  // (`sbx secret opencode NAME`). model: "provider/model". Providers and model are yours: in a
+  // shared profile they come from your own config and only reach sandboxes you made.
+  opencode: { enabled: false, version: "2.4.4", model: "", providers: {} },
   extra_tailnet: { name: "", tag: "", oauth_file: "", ssh: [] },
   // Your model proxy. On the tailnet (tailnet_forwards), the tailnet policy is what lets sandboxes
   // in; elsewhere (a public address), key_secret names the provider secret whose SBX_MODELS_KEY
@@ -194,6 +199,7 @@ const read = (path: string): Section => {
 export const MACHINE_ONLY: ReadonlyArray<string> = [
   "secrets.profile", "secrets.account", "secrets.keep_hours",
   "models.anthropic_base_url", "models.openai_base_url", "models.key_secret",
+  "opencode.model", "opencode.providers",
   "rex.app", "rex.cli", "rex.icon", "rex.app_relaunch",
   "t3.app", "t3.auto_pair", "t3.auto_confirm",
   "codex_app.enabled",
@@ -377,6 +383,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       // Agents in the order of the first-boot layout, top to bottom.
       c.codex!.enabled && checked("[codex]", () => codex({ model: c.codex!.model, auth: c.codex!.auth, secret: c.codex!.secret })),
       c.claude!.enabled && claude({ model: c.claude!.model }),
+      c.opencode!.enabled === true &&
+        checked("[opencode]", () => opencode({ version: String(c.opencode!.version), model: String(c.opencode!.model ?? ""), providers: c.opencode!.providers })),
       c.editor!.lazyvim && lazyvim({ nvimVersion: c.editor!.nvim_version, lazygitVersion: c.editor!.lazygit_version, config: c.editor!.nvim_config }),
       // T3 before Rex: clients are introduced in this order, and T3's pairing is the one to see first.
       c.t3!.enabled !== false &&

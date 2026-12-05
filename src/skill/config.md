@@ -93,7 +93,8 @@ things, and `config check` says which is missing:
 Everything else has a default. These are on unless turned off: Claude Code (`[claude]`),
 Codex (`[codex]`), Neovim with lazygit (`[editor] lazyvim`), T3 (`[t3]`), Rex (`[rex]`), idle
 sleep (`[sleep]`). These are off unless turned on: `[github]`, `[aws]`, `[browse]`, the Codex
-desktop app (`[codex_app]`), co-author trailers (`[coauthors]`), Docker (`[sandbox] docker`).
+desktop app (`[codex_app]`), co-author trailers (`[coauthors]`), Docker (`[sandbox] docker`),
+OpenCode (`[opencode]`).
 
 Some settings had another name before: `agents.codex` is `codex.enabled` now, `agents.claude` is
 `claude.enabled`, `welcome.codex_model` and `welcome.claude_model` are `codex.model` and
@@ -192,6 +193,24 @@ secret = "sbx-linear"                  # a provider secret; $LINEAR_TOKEN is one
 headers = { Authorization = "Bearer $LINEAR_TOKEN" }
 ```
 
+OpenCode with a model provider of the person's, here Morph, its key added outside the sandbox.
+The provider table is OpenCode's own provider block (as in its `opencode.json`) with `secret` in
+place of `apiKey`. Declared providers are the only ones OpenCode uses. `providers` and `model` are the person's: in a shared repo profile they go in
+the person's own config, and only reach sandboxes that person made; `enabled` is the repo's.
+
+```toml
+[profiles.work.opencode]
+enabled = true
+model = "morph/morph-kimik3"
+
+[profiles.work.opencode.providers.morph]
+npm = "@ai-sdk/openai-compatible"
+name = "Morph"
+options = { baseURL = "https://api.morphllm.com/v1" }
+secret = "sbx-morph"                   # then the person runs: sbx secret opencode morph < key-file
+models = { morph-kimik3 = { name = "Kimi K3 (Morph)", tool_call = true, reasoning = true } }
+```
+
 A token for any other service, added to its requests outside the sandbox:
 
 ```toml
@@ -213,7 +232,7 @@ The sleep rule is given to a sandbox when it wakes, so set this first, then wake
 then start the job.
 
 What counts as use, for the sleep rule (`sleep.ignore` names these; `sbx activity NAME --json`
-lists the ones a sandbox has): `claude` and `codex` (the agent is working), `t3` (a thread is
+lists the ones a sandbox has): `claude`, `codex` and `opencode` (the agent is working), `t3` (a thread is
 running), `pane:<label>` (a repo pane, by the label it has in `[repo.<repo>] panes`), `tty:<N>`
 (any other terminal), `port:<name>` (someone is connected to a published port), `load`, and the
 names of your own `keep_awake` conditions. A trailing `*`
@@ -231,8 +250,8 @@ slow and rarely changes goes in `sandbox.image` instead, as Dockerfile commands.
 
 ## What stays with the person
 
-- **Credentials.** `sbx secret github`, `sbx secret openai`, `sbx secret models` and
-  `sbx secret aws` read a secret from stdin and store it with the provider. Tell the person the
+- **Credentials.** `sbx secret github`, `sbx secret openai`, `sbx secret models`,
+  `sbx secret opencode PROVIDER` and `sbx secret aws` read a secret from stdin and store it with the provider. Tell the person the
   command; do not ask for the token and do not put one in a file. A secret that a setting only
   names (`secret = "..."` of an MCP server or an egress header) is one the person creates with
   the provider's own tool, under that name, with the keys the headers use: on Modal,

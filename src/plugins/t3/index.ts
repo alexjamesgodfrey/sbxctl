@@ -35,7 +35,7 @@ export interface T3Options {
 }
 
 /** What T3 calls the provider that runs each agent, by the agent's id in the registry. */
-const T3_PROVIDERS: Readonly<Record<string, string>> = { claude: "claudeAgent", codex: "codex" }
+const T3_PROVIDERS: Readonly<Record<string, string>> = { claude: "claudeAgent", codex: "codex", opencode: "opencode" }
 
 const BASE = "--base-dir /root/.t3"
 const PORT = 3773
