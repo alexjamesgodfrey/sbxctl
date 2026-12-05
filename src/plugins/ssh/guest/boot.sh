@@ -51,7 +51,7 @@ if [ ! -e /var/lib/sbx/ssh-work-shared ]; then
   state "sharing /work"
   chgrp -R sbx /work 2>/dev/null; chmod -R g+rwX /work 2>/dev/null
   find /work -type d -exec chmod g+s {} + 2>/dev/null
-  setfacl -R -m g:sbx:rwX -m d:g:sbx:rwX /work 2>/dev/null || echo "[sbx] warning: no ACLs on /work; files made later by root may need sudo to change"
+  setfacl -R -m g:sbx:rwX -m m::rwX -m d:g:sbx:rwX /work 2>/dev/null || echo "[sbx] warning: no ACLs on /work; files made later by root may need sudo to change"
   touch /var/lib/sbx/ssh-work-shared
 fi
 

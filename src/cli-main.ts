@@ -186,10 +186,35 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       return 0
     }
     case "ls": {
-      const v = values({ local: { type: "boolean" } }).values
+      const v = values({ local: { type: "boolean" }, json: { type: "boolean" } }).values
       if (!v.local) await checkAll()
-      if (root.untrusted) say(`note: this repo's sandbox config (${root.untrusted.file}) is not trusted on this machine; \`${prog} trust\` to use it`)
       const all = store.all()
+      if (v.json) {
+        console.log(
+          JSON.stringify(
+            all.map((sandbox) => {
+              const when = sandbox.status === "awake" ? sandbox.wokeAt : (sandbox.sleptAt ?? sandbox.createdAt)
+              return {
+                name: sandbox.name,
+                profile: sandbox.profile,
+                status: sandbox.status,
+                since: since(when),
+                createdAt: sandbox.createdAt,
+                wokeAt: sandbox.wokeAt,
+                sleptAt: sandbox.sleptAt,
+                owner: sandbox.owner || null,
+                repo: sandbox.repo,
+                branch: sandbox.branch,
+                kind: sandbox.kind,
+              }
+            }),
+            null,
+            2,
+          ),
+        )
+        return 0
+      }
+      if (root.untrusted) say(`note: this repo's sandbox config (${root.untrusted.file}) is not trusted on this machine; \`${prog} trust\` to use it`)
       const wide = Math.max(18, ...all.map((sandbox) => sandbox.name.length))
       console.log(`${"NAME".padEnd(wide)} ${"PROFILE".padEnd(12)} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} ${"BY".padEnd(10)} REPO`)
       for (const sandbox of all) {
@@ -203,8 +228,55 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     case "profile": {
       const [action, name] = rest
       if (action === "ls") {
+        const json = rest.includes("--json")
         const counts = new Map<string, number>()
         for (const sandbox of store.all()) counts.set(sandbox.profile, (counts.get(sandbox.profile) ?? 0) + 1)
+        if (json) {
+          const profiles = root.names.map((profileName) => {
+            const isDefault = profileName === root.defaultProfile
+            const sandboxCount = counts.get(profileName) ?? 0
+            try {
+              const p = root.profile(profileName)
+              return {
+                name: profileName,
+                provider: p.provider.description,
+                sandboxCount,
+                plugins: p.plugins.map((x) => x.id),
+                isDefault,
+                source: p.source,
+                base: p.base,
+                shared: p.shared,
+              }
+            } catch (e) {
+              return {
+                name: profileName,
+                provider: null,
+                sandboxCount,
+                plugins: [],
+                isDefault,
+                source: null,
+                base: null,
+                shared: false,
+                error: text(e),
+              }
+            }
+          })
+          console.log(
+            JSON.stringify(
+              {
+                defaultProfile: root.defaultProfile || null,
+                repoConfig: root.repo?.file ?? null,
+                untrusted: root.untrusted
+                  ? { file: root.untrusted.file, changed: trustOf(root.untrusted) === "changed" }
+                  : null,
+                profiles,
+              },
+              null,
+              2,
+            ),
+          )
+          return 0
+        }
         console.log(`${"PROFILE".padEnd(14)} ${"PROVIDER".padEnd(28)} ${"SANDBOXES".padEnd(11)} PLUGINS`)
         const fromRepos: string[] = []
         for (const profileName of root.names) {

@@ -11,7 +11,7 @@
  */
 import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
-import { aws, browse, claude, codex, docker, egressHeader, github, mcp, models as modelProxy, nvim, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { antigravity, aws, browse, claude, codex, docker, egressHeader, github, mcp, models as modelProxy, nvim, rex, sessions, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
@@ -61,7 +61,7 @@ export const DEFAULTS: Record<string, Section> = {
   // provider's proxy, with nothing to install and nothing public (needs connect tokens).
   tailscale: { enabled: false, tailnet: "", tag: "", hostname_prefix: "", oauth_file: "" },
   ssh: { enabled: false, relay_port: 2222 },
-  agents: { claude: true, codex: true },
+  agents: { claude: true, codex: true, antigravity: false },
   extra_tailnet: { name: "", tag: "", oauth_file: "", ssh: [] },
   // Your model proxy. On the tailnet (tailnet_forwards), the tailnet policy is what lets sandboxes
   // in; elsewhere (a public address), key_secret names the provider secret whose SBX_MODELS_KEY
@@ -106,6 +106,8 @@ export const DEFAULTS: Record<string, Section> = {
   // relay of its own for a browser profile kept for agents (`sbx browse context add NAME`).
   // Once per machine: `sbx browse setup`.
   browse: { enabled: false, version: "", lend: "own", context: "" },
+  // Shared T3 Code sessions volume (Modal Volume v2): mirrors threads across sandboxes and this machine.
+  sessions: { enabled: false, volume: "sbx-t3-sessions", mount_path: "/mnt/t3-sessions" },
   // When a sandbox sleeps. ignore: sources that don't count as use, by the names `sbx activity`
   // shows ("pane:dev", "tty:*"). load: awake while the 5-minute load average is at least this
   // (0: off). keep_awake: [{ name, command }], awake while the command exits 0.
@@ -300,11 +302,13 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       // Agents in the order of the first-boot layout, top to bottom.
       c.agents!.codex && codex({ model: c.welcome!.codex_model, auth: models.codex_auth, secret: models.openai_secret }),
       c.agents!.claude && claude({ model: c.welcome!.claude_model }),
+      c.agents!.antigravity && antigravity(),
       c.editor!.nvim && nvim({ version: c.editor!.nvim_version, config: c.editor!.nvim_config }),
       // T3 before Rex: clients are introduced in this order, and T3's pairing is the one to see first.
       c.t3!.enabled !== false &&
         t3({ version: sandbox.t3_version, autoPair: c.t3!.auto_pair, autoConfirm: c.t3!.auto_confirm, welcomeThreads: c.welcome!.threads, app: c.t3!.app !== false }),
       (tailnet || sshOn) && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch, app: c.rex!.app !== false }),
+      c.sessions!.enabled && sessions({ volume: c.sessions!.volume, mountPath: c.sessions!.mount_path }),
       rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, checkSeconds: rest.check_seconds })),
     ],
     cpu: sandbox.cpu,

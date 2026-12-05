@@ -14,7 +14,7 @@ import type { Capability, ExecResult } from "../src/core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../src/core/provider.ts"
 
 /** Everything a provider can do, but keep a registry. Every provider snapshots an instance as it exits. */
-export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens"]
+export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "volumes", "tunnels", "connectTokens"]
 /** A provider account several people use: it keeps the registry of their shared sandboxes. */
 export const SHARED: ReadonlyArray<Capability> = [...ALL_CAPABILITIES, "registry"]
 

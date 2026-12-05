@@ -39,6 +39,7 @@ import boot from "./guest/boot.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
 import ports from "./guest/ports.sh" with { type: "text" }
 import relay from "./guest/relay.py" with { type: "text" }
+import shareWork from "./guest/share-work.sh" with { type: "text" }
 
 export interface SshOptions {
   /** The port the relay listens on inside the sandbox, where connect tokens lead. */
@@ -590,6 +591,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         files,
         steps: [
           { kind: "boot", order: 21, name: "ssh", script: boot },
+          { kind: "boot", order: 65, name: "ssh-work-share", script: shareWork },
           ...(published.length ? [{ kind: "activity" as const, name: "ports", script: ports }] : []),
         ],
       }

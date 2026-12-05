@@ -1,4 +1,5 @@
 /** The built-in plugins. */
+export { antigravity, type AntigravityOptions } from "./antigravity/index.ts"
 export { aws, type AwsOptions } from "./aws/index.ts"
 export { browse, type BrowseOptions } from "./browse/index.ts"
 export { claude, type ClaudeOptions } from "./claude/index.ts"
@@ -10,6 +11,7 @@ export { mcp, type McpServerOptions } from "./mcp/index.ts"
 export { models, type ModelsOptions } from "./models/index.ts"
 export { nvim, type NvimOptions } from "./nvim/index.ts"
 export { rex, type RexOptions } from "./rex/index.ts"
+export { sessions, type SessionsOptions } from "./sessions/index.ts"
 export { sleep, type SleepOptions } from "./sleep/index.ts"
 export { ssh, type SshOptions } from "./ssh/index.ts"
 export { t3, type T3Options } from "./t3/index.ts"

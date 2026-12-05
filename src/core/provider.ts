@@ -57,6 +57,8 @@ export interface ProviderInstance {
   readonly connectToken: (port: number, metadata: string) => Effect.Effect<{ readonly url: string; readonly token: string; readonly header?: string }, SbxError>
   /** Run a shell command in a sidecar of the instance (capability `sidecars`). */
   readonly sidecarExec: (sidecar: string, command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Effect.Effect<ExecResult, SbxError>
+  /** Reload mounted volumes on this instance (capability `volumes`). */
+  readonly reloadVolumes?: Effect.Effect<void, SbxError>
 }
 
 export interface SandboxProviderShape {
@@ -110,6 +112,17 @@ export interface SandboxProviderShape {
    * issuer and the subject patterns that match this profile's sidecar named `sidecar`.
    */
   readonly identity: (sidecar: string) => Effect.Effect<{ readonly issuer: string; readonly audience: string; readonly subjects: ReadonlyArray<string>; readonly account: string }, SbxError>
+  /** Ensure a named persistent volume exists (capability `volumes`). */
+  readonly ensureVolume?: (name: string, options?: { readonly version?: 1 | 2 }) => Effect.Effect<void, SbxError>
+  /** Synchronize a local session-mirror directory with a persistent volume (capability `volumes`). */
+  readonly syncVolumeDir?: (options: {
+    readonly volume: string
+    readonly version?: 1 | 2
+    readonly localDir: string
+    readonly ownEnvId?: string
+    readonly pushOnly?: boolean
+    readonly pullOnly?: boolean
+  }) => Effect.Effect<{ readonly uploaded: ReadonlyArray<string>; readonly downloaded: ReadonlyArray<string> }, SbxError>
 }
 
 export class SandboxProvider extends Context.Service<SandboxProvider, SandboxProviderShape>()("sbxctl/SandboxProvider") {}

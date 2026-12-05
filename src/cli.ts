@@ -22,7 +22,7 @@ sandboxes
   up NAME [--repo URL] [--branch B] [--pair] [--no-open]   create (in PROFILE) or wake
   sleep NAME                                               snapshot and stop
   rm NAME [MORE...] [--force] [--keep-snapshot]            delete sandboxes and what they registered
-  ls                                                       all sandboxes, every profile (shared ones: everyone's)
+  ls [--local] [--json]                                     all sandboxes, every profile (shared ones: everyone's)
   pair NAME [--no-open]                                    introduce it to T3 Code again
   logs NAME [-n LINES]                                     boot, T3 and network logs
   run NAME -- COMMAND...                                   run a command in a sandbox
@@ -35,7 +35,7 @@ sandboxes
   tui                                                      sandboxes, profiles and their actions, in the terminal
 
 profiles
-  profile ls | profile show NAME | profile rm NAME          list profiles, show one resolved, or remove one of yours
+  profile ls [--json] | profile show NAME | profile rm NAME  list profiles, show one resolved, or remove one of yours
   profile settings NAME                                    every setting, where it comes from, and which are yours to change
   profile set NAME SECTION.KEY VALUE | unset NAME KEY      change a setting of yours (written to your config.toml)
   doctor                                                   check that a profile is ready

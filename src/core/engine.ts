@@ -13,7 +13,7 @@ import { assemble, bootFromStdin, encodeCompactPayload, uploadCompact, uploadScr
 import { isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
 import { orderedSteps } from "./image.ts"
 import type {
-  Awaitable, CommandContext, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
+  Awaitable, CommandContext, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec, VolumeMountSpec,
 } from "./plugin.ts"
 import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } from "./provider.ts"
 import { LEND_NAME_RE, MCP_NAME_RE, publishedPorts } from "./plugin.ts"
@@ -84,6 +84,7 @@ const handle = (instance: ProviderInstance): Instance => ({
   tunnelUrl: (port) => promise(instance.tunnelUrl(port)),
   connectToken: (port, metadata) => promise(instance.connectToken(port, metadata)),
   sidecarExec: (sidecar, command, options) => promise(instance.sidecarExec(sidecar, command, options)),
+  ...(instance.reloadVolumes ? { reloadVolumes: () => promise(instance.reloadVolumes!) } : {}),
 })
 
 /** One source from /run/sbx/activity.sh inside a sandbox. */
@@ -146,6 +147,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         putSecret: (name, values) => promise(provider.putSecret(name, values)),
         readSecret: (name) => promise(provider.readSecret(name)),
         identity: (sidecar) => promise(provider.identity(sidecar)),
+        ...(provider.ensureVolume ? { ensureVolume: (name, options) => promise(provider.ensureVolume!(name, options)) } : {}),
+        ...(provider.syncVolumeDir ? { syncVolumeDir: (options) => promise(provider.syncVolumeDir!(options)) } : {}),
       },
       registry,
       say,
@@ -246,14 +249,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       Effect.gen(function* () {
         let spec: SandboxSpec = { env: CORE_ENV, egress: [], sidecars: [], ...(settings.runtime ? { runtime: settings.runtime } : {}) }
         const parts = yield* each((p) => p.sandbox && lift(p.id, () => p.sandbox!(wctx(p, sandbox, flags))))
+        const volumeMap = new Map<string, VolumeMountSpec>()
         for (const { value: part } of parts) {
           const runtime = part.runtime === "vm" || spec.runtime === "vm" ? "vm" : (part.runtime ?? spec.runtime)
           const ports = [...(spec.ports ?? []), ...(part.ports ?? [])]
           const inboundCidrs = [...(spec.inboundCidrs ?? []), ...(part.inboundCidrs ?? [])]
+          for (const volume of part.volumes ?? []) volumeMap.set(volume.mountPath, volume)
           spec = {
             env: { ...spec.env, ...part.env },
             egress: [...spec.egress, ...(part.egress ?? [])],
             sidecars: [...spec.sidecars, ...(part.sidecars ?? [])],
+            ...(volumeMap.size ? { volumes: [...volumeMap.values()] } : {}),
             ...(ports.length ? { ports } : {}),
             ...(inboundCidrs.length ? { inboundCidrs } : {}),
             ...(runtime ? { runtime } : {}),
@@ -923,6 +929,27 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               if (!instance) return yield* fail(`${name} did not stay awake`)
             }
             return { ctx: wctx(plugin, sandbox), instance: handle(instance) }
+          }),
+        ),
+      reloadAwakeVolumes: () =>
+        promise(
+          Effect.gen(function* () {
+            yield* sync
+            const awake = store.all().filter((s) => s.status === "awake" && s.profile === profile.name && !madeElsewhere(s))
+            const reloaded: string[] = []
+            yield* Effect.forEach(
+              awake,
+              (sandbox) =>
+                Effect.gen(function* () {
+                  const instance = yield* running(sandbox).pipe(Effect.catch(() => Effect.succeed(null)))
+                  if (!instance?.reloadVolumes) return
+                  const result = yield* instance.reloadVolumes.pipe(Effect.result)
+                  if (result._tag === "Success") reloaded.push(sandbox.name)
+                  else say(`warning: could not reload volumes for ${sandbox.name}: ${result.failure.message}`)
+                }),
+              { concurrency: 4, discard: true },
+            )
+            return reloaded
           }),
         ),
     })
