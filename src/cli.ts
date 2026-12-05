@@ -19,7 +19,7 @@ const HELP = `usage: ${PROG} [-p PROFILE] COMMAND ...
 Sleepable cloud dev sandboxes for T3 Code and Rex
 
 sandboxes
-  up NAME [--repo URL] [--branch B] [--pair] [--no-open]   create (in PROFILE) or wake
+  up NAME [--repo URL] [--branch B] [--base-image REF] [--prebuilt-image ID] [--image-cmd CMD]... [--pair] [--no-open]   create (in PROFILE) or wake
   sleep NAME                                               snapshot and stop
   rm NAME [MORE...] [--force] [--keep-snapshot]            delete sandboxes and what they registered
   ls [--local] [--json]                                     all sandboxes, every profile (shared ones: everyone's)
@@ -27,7 +27,9 @@ sandboxes
   logs NAME [-n LINES]                                     boot, T3 and network logs
   run NAME -- COMMAND...                                   run a command in a sandbox
   setup NAME                                               re-run the setup scripts now
-  plan NAME [--repo URL] [--json]                          what it would be made of
+  plan NAME [--repo URL] [--base-image REF] [--prebuilt-image ID] [--image-cmd CMD]... [--json]   what it would be made of
+  image build [--base-image REF] [--image-cmd CMD]... [--json]   build base image snapshot
+  image bake [--base-image REF] [--image-cmd CMD]... [--repo URL] [--branch B] [--setup-cmd CMD] [--json]   bake repo+deps image snapshot
   activity NAME [--json]                                   what is in use in it, and whether it would sleep
   url NAME                                                 where it and its published ports are reached
   preview [BRANCH] [--name N] [--pair] [--comment]         a sandbox for one branch, at that branch's head

@@ -143,7 +143,7 @@ export const uploadCompact = (files: ReadonlyMap<string, { content: string; mode
  * The per-boot flag keeps a leftover from an earlier boot from starting things early. */
 export const waitThenBoot = (bootId: string) => [
   "bash", "-c",
-  `mkdir -p /run/sbx; _w=""; for _p in /opt/t3/runtime/versions/*/t3 /root/.t3/runtime/versions/*/t3 /mnt/t3-sessions/.t3-runtime/*/versions/*/t3; do [ -r "$_p" ] && _w="$_p"; done; [ -n "$_w" ] && (python3 -c 'import os,sys,concurrent.futures as cf\np=sys.argv[1]; sz=os.path.getsize(p); fd=os.open(p,os.O_RDONLY); c=4<<20\nwith cf.ThreadPoolExecutor(16) as ex: list(ex.map(lambda o: os.pread(fd,min(c,sz-o),o), range(0,sz,c)))\nos.close(fd)' "$_w" </dev/null >/dev/null 2>&1 &); while [ ! -e /run/sbx/go-${bootId} ]; do sleep 0.05; done; exec bash /run/sbx/boot.sh`,
+  `mkdir -p /run/sbx; _w=""; for _p in /opt/t3/runtime/versions/*/t3; do [ -r "$_p" ] && _w="$_p"; done; if [ -z "$_w" ]; then for _p in /root/.t3/runtime/versions/*/t3; do [ -r "$_p" ] && _w="$_p"; done; fi; if [ -z "$_w" ]; then for _p in /mnt/sbx-cache/.t3-runtime/*/versions/*/t3.zst /mnt/sbx-cache/.t3-runtime/*/versions/*/t3; do [ -r "$_p" ] && _w="$_p"; done; fi; if [ -z "$_w" ]; then for _p in /mnt/t3-sessions/.t3-runtime/*/versions/*/t3.zst /mnt/t3-sessions/.t3-runtime/*/versions/*/t3; do [ -r "$_p" ] && _w="$_p"; done; fi; [ -n "$_w" ] && (python3 -c 'import os,sys,concurrent.futures as cf\np=sys.argv[1]; sz=os.path.getsize(p); fd=os.open(p,os.O_RDONLY); c=4<<20\nwith cf.ThreadPoolExecutor(16) as ex: list(ex.map(lambda o: os.pread(fd,min(c,sz-o),o), range(0,sz,c)))\nos.close(fd)' "$_w" </dev/null >/dev/null 2>&1 &); while [ ! -e /run/sbx/go-${bootId} ]; do sleep 0.05; done; exec bash /run/sbx/boot.sh`,
 ]
 
 /** PID 1 command for stdin-capable providers: pre-warms T3 binary in parallel with reading the
@@ -155,7 +155,7 @@ export const bootFromStdin = () => {
   const py = [
     "import os,sys,gzip,base64,glob,shutil,subprocess",
     "os.umask(0o077)",
-    "bins=sorted(p for pat in ('/opt/t3/runtime/versions/*/t3','/root/.t3/runtime/versions/*/t3','/mnt/t3-sessions/.t3-runtime/*/versions/*/t3') for p in glob.glob(pat))",
+    "bins=next((sorted(m) for pat in ('/opt/t3/runtime/versions/*/t3','/root/.t3/runtime/versions/*/t3','/mnt/sbx-cache/.t3-runtime/*/versions/*/t3.zst','/mnt/sbx-cache/.t3-runtime/*/versions/*/t3','/mnt/t3-sessions/.t3-runtime/*/versions/*/t3.zst','/mnt/t3-sessions/.t3-runtime/*/versions/*/t3') if (m:=glob.glob(pat))),[])",
     `bins and subprocess.Popen(['python3','-c',${JSON.stringify(warmPy)},bins[-1]],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,start_new_session=True)`,
     "os.makedirs('/run/sbx',0o700,exist_ok=True)",
     "for e in os.listdir('/run/sbx'):\n ep=os.path.join('/run/sbx',e)\n shutil.rmtree(ep,True) if os.path.isdir(ep) else os.unlink(ep)",

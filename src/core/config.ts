@@ -109,6 +109,10 @@ export interface ProfileInput {
   readonly repos?: ReadonlyArray<string>
   /** Per repo (its directory name under /work): terminals started on every boot. */
   readonly repoPanes?: Panes
+  /** Custom Docker/OCI base image ref or prebuilt snapshot ID (defaults to `BASE_IMAGE`). */
+  readonly baseImage?: string
+  /** True when `baseImage` is a prebuilt/baked snapshot ID whose plugin layers can be skipped. */
+  readonly baseImagePrebuilt?: boolean
   /** Dockerfile commands for the sandbox image, e.g. `"RUN apt-get install -y musl-tools"`:
    * slow installs every new sandbox would otherwise repeat in its setup script. */
   readonly image?: ReadonlyArray<string>
@@ -158,13 +162,22 @@ const checkedPanes = (refuse: (message: string) => never, panes: Panes, what = "
 }
 
 const DOCKERFILE_RE = /^(RUN|ENV|WORKDIR|ARG|SHELL|USER) /
-const checkedImage = (refuse: (message: string) => never, commands: ReadonlyArray<string>) => {
+export const checkedImage = (refuse: (message: string) => never, commands: ReadonlyArray<string>) => {
   if (!Array.isArray(commands)) refuse(`image must be a list of Dockerfile commands, got ${JSON.stringify(commands)}`)
   for (const command of commands) {
     // No COPY or ADD: the image is built by the provider, without any files of yours.
     if (typeof command !== "string" || !DOCKERFILE_RE.test(command)) refuse(`an image command starts with RUN, ENV, WORKDIR, ARG, SHELL or USER, got ${JSON.stringify(command)}`)
   }
   return [...commands]
+}
+
+export const checkedBaseImage = (refuse: (message: string) => never, raw: unknown): string | undefined => {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== "string") refuse(`base_image must be a string, got ${JSON.stringify(raw)}`)
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (/[\s\u0000-\u001f]/.test(trimmed)) refuse(`base_image must not contain whitespace or control characters, got ${JSON.stringify(raw)}`)
+  return trimmed
 }
 
 /** Fill in defaults and check what can be checked without talking to anything. */
@@ -204,6 +217,8 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   const welcome = { ...defaults.welcome, ...input.welcome }
   const region = pick("region") ?? from("region")
   const runtime = pick("runtime") ?? from("runtime")
+  const baseImage = checkedBaseImage(refuse, pick("baseImage") ?? from("baseImage"))
+  const baseImagePrebuilt = Boolean(pick("baseImagePrebuilt") ?? from("baseImagePrebuilt") ?? false) && Boolean(baseImage)
   const repo = pick("repo") ?? from("repo") ?? (origin.repo ? originOf(origin.repo) : undefined)
   const repos = pick("repos") ?? from("repos") ?? []
   if (!Array.isArray(repos)) refuse(`repos must be a list, got ${JSON.stringify(repos)}`)
@@ -237,6 +252,8 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       ...(repo ? { repo } : {}),
       repos,
       repoPanes,
+      ...(baseImage ? { baseImage } : {}),
+      ...(baseImagePrebuilt ? { baseImagePrebuilt: true } : {}),
       image: checkedImage(refuse, pick("image") ?? from("image") ?? []),
       ports: checkedPorts(pick("ports") ?? from("ports") ?? []),
       preview: {

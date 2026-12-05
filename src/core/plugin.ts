@@ -53,6 +53,8 @@ export interface ImageFile {
 export interface ImageSpec {
   readonly base: string
   readonly steps: ReadonlyArray<ImageStep>
+  /** True when `base` is an already-built snapshot/image ID whose layers need not be re-applied. */
+  readonly prebuilt?: boolean
 }
 
 /** Set `headers` on HTTPS requests to `domain`. `$NAME` in a value is a key of `secret`. */
@@ -296,6 +298,10 @@ export interface CoreSettings {
   readonly repos: ReadonlyArray<string>
   /** Per repo (by its directory name under /work): terminals to start on every boot. */
   readonly repoPanes: Readonly<Record<string, ReadonlyArray<{ readonly label: string; readonly command: string }>>>
+  /** Custom Docker/OCI base image ref or prebuilt snapshot ID (defaults to `BASE_IMAGE`). */
+  readonly baseImage?: string
+  /** True when `baseImage` is a prebuilt/baked snapshot ID whose plugin layers can be skipped. */
+  readonly baseImagePrebuilt?: boolean
   /** Dockerfile commands added to the sandbox image, after everything the plugins add: the
    * slow, rarely changing installs that would otherwise run in every new sandbox's setup. */
   readonly image: ReadonlyArray<string>

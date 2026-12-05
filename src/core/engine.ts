@@ -8,7 +8,7 @@
  */
 import { randomBytes } from "node:crypto"
 import { Cause, Effect, Exit, Schedule } from "effect"
-import type { ProfileConfig } from "./config.ts"
+import { checkedBaseImage, checkedImage, type ProfileConfig } from "./config.ts"
 import { assemble, bootFromStdin, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
 import { isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
 import { orderedSteps } from "./image.ts"
@@ -109,6 +109,9 @@ export interface Verdict {
 export interface UpOptions {
   readonly repo?: string
   readonly branch?: string
+  readonly baseImage?: string
+  readonly prebuiltImage?: string
+  readonly imageCommands?: ReadonlyArray<string>
   /** For a new sandbox: "preview" makes it one branch's preview (see `sbx preview`). */
   readonly kind?: Kind
   /** Introduce the sandbox to clients again (it always happens on the first boot). */
@@ -121,7 +124,7 @@ export interface Plan {
   readonly sandbox: string
   readonly profile: string
   readonly provider: string
-  readonly image: { readonly base: string; readonly steps: ReadonlyArray<{ id: string; commands: ReadonlyArray<string> }> }
+  readonly image: { readonly base: string; readonly prebuilt?: boolean; readonly steps: ReadonlyArray<{ id: string; commands: ReadonlyArray<string> }> }
   /** `lifetimeLimit` false: the provider has no limit, and `timeoutHours` applies to nothing. */
   readonly resources: { cpu: number; memoryMiB: number; timeoutHours: number; lifetimeLimit: boolean; region?: string }
   readonly spec: SandboxSpec
@@ -243,7 +246,41 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       })
     const running = (sandbox: Sandbox) => (sandbox.instanceId ? provider.find(sandbox.instanceId) : Effect.succeed(null))
 
-    const imageSpec = (): ImageSpec => ({ base: BASE_IMAGE, steps: plugins.flatMap((p) => p.image?.(pctx) ?? []) })
+    const resolveImageSpec = (overrides?: {
+      readonly baseImage?: string
+      readonly prebuiltImage?: string
+      readonly imageCommands?: ReadonlyArray<string>
+    }): Effect.Effect<ImageSpec, SbxError> =>
+      Effect.try({
+        try: () => {
+          const refuse = (msg: string): never => {
+            throw fail(msg)
+          }
+          const prebuiltOverride = checkedBaseImage(refuse, overrides?.prebuiltImage)
+          if (prebuiltOverride) {
+            return { base: prebuiltOverride, steps: [], prebuilt: true }
+          }
+          const baseOverride = checkedBaseImage(refuse, overrides?.baseImage)
+          const extraCommands = overrides?.imageCommands?.length
+            ? checkedImage(refuse, overrides.imageCommands)
+            : []
+          if (!baseOverride && extraCommands.length === 0 && settings.baseImagePrebuilt && settings.baseImage) {
+            return { base: settings.baseImage, steps: [], prebuilt: true }
+          }
+          const effectiveBase = baseOverride ?? settings.baseImage ?? BASE_IMAGE
+          const effectiveSettings = {
+            ...settings,
+            baseImage: effectiveBase,
+            image: [...settings.image, ...extraCommands],
+          }
+          const effectivePctx: ProfileContext = { ...pctx, settings: effectiveSettings }
+          return {
+            base: effectiveBase,
+            steps: plugins.flatMap((p) => p.image?.(effectivePctx) ?? []),
+          }
+        },
+        catch: asSbx("image"),
+      })
 
     const sandboxSpec = (sandbox: Sandbox, flags: { firstBoot: boolean; planning: boolean }) =>
       Effect.gen(function* () {
@@ -488,13 +525,20 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const t0 = Date.now()
         const firstBoot = sandbox.snapshotId === null
         const flags = { firstBoot, planning: false }
+        const imgSpec = firstBoot
+          ? yield* resolveImageSpec({
+              ...(options.baseImage ? { baseImage: options.baseImage } : {}),
+              ...(options.prebuiltImage ? { prebuiltImage: options.prebuiltImage } : {}),
+              ...(options.imageCommands?.length ? { imageCommands: options.imageCommands } : {}),
+            })
+          : null
         const [spec, bundle] = yield* Effect.all([sandboxSpec(sandbox, flags), guestBundle(sandbox, flags)], { concurrency: 2 })
         const bootId = randomBytes(6).toString("hex")
         const useStdinBoot = Boolean(provider.supportsStdinBoot)
         say(`${firstBoot ? "creating" : "waking"} ${name}`)
         const instance = yield* create(name, {
           name: instanceName(name),
-          image: firstBoot ? { spec: imageSpec() } : { snapshot: sandbox.snapshotId! },
+          image: firstBoot ? { spec: imgSpec! } : { snapshot: sandbox.snapshotId! },
           command: useStdinBoot ? bootFromStdin() : waitThenBoot(bootId),
           spec,
           cpu: settings.cpu,
@@ -859,7 +903,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       })
 
     /** What `up` would create, without creating or minting anything. */
-    const plan = (name: string, options: { repo?: string } = {}): Effect.Effect<Plan, SbxError> =>
+    const plan = (
+      name: string,
+      options: { repo?: string; baseImage?: string; prebuiltImage?: string; imageCommands?: ReadonlyArray<string> } = {},
+    ): Effect.Effect<Plan, SbxError> =>
       Effect.gen(function* () {
         const chosen = options.repo ?? settings.repo
         const repo = chosen ? repoUrl(chosen) : null
@@ -871,16 +918,186 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const flags = { firstBoot: sandbox.snapshotId === null, planning: true }
         const spec = yield* sandboxSpec(sandbox, flags)
         const bundle: GuestBundle = yield* guestBundle(sandbox, flags)
-        const image = imageSpec()
+        const image = yield* resolveImageSpec({
+          ...(options.baseImage ? { baseImage: options.baseImage } : {}),
+          ...(options.prebuiltImage ? { prebuiltImage: options.prebuiltImage } : {}),
+          ...(options.imageCommands?.length ? { imageCommands: options.imageCommands } : {}),
+        })
         return {
           sandbox: name,
           profile: profile.name,
           provider: provider.description,
-          image: { base: image.base, steps: orderedSteps(image).map((s) => ({ id: s.id, commands: s.commands })) },
+          image: {
+            base: image.base,
+            ...(image.prebuilt ? { prebuilt: true } : {}),
+            steps: orderedSteps(image).map((s) => ({ id: s.id, commands: s.commands })),
+          },
           resources: { cpu: settings.cpu, memoryMiB: settings.memoryMiB, timeoutHours: settings.timeoutHours, lifetimeLimit: provider.lifetimeLimit !== false, ...(settings.region ? { region: settings.region } : {}) },
           spec,
           guest: { env: bundle.env, oneShot: bundle.secretNames, files: [...bundle.files.keys()].sort() },
         }
+      })
+
+    const buildImage = (
+      options: { readonly baseImage?: string; readonly imageCommands?: ReadonlyArray<string> } = {},
+    ) =>
+      Effect.gen(function* () {
+        if (!provider.buildImage) {
+          return yield* fail(`${provider.description} does not support standalone image builds`)
+        }
+        const spec = yield* resolveImageSpec({
+          ...(options.baseImage ? { baseImage: options.baseImage } : {}),
+          ...(options.imageCommands?.length ? { imageCommands: options.imageCommands } : {}),
+        })
+        say(`building image from ${spec.base}`)
+        const imageId = yield* provider.buildImage(spec, { announceBuild: say })
+        say(`image ready: ${imageId}`)
+        return {
+          imageId,
+          base: spec.base,
+          steps: orderedSteps(spec).map((s) => s.id),
+          prebuilt: true as const,
+        }
+      })
+
+    const bakeImage = (
+      options: {
+        readonly baseImage?: string
+        readonly imageCommands?: ReadonlyArray<string>
+        readonly repo?: string
+        readonly branch?: string
+        readonly setupCommand?: string
+      } = {},
+    ) =>
+      Effect.gen(function* () {
+        if (!provider.capabilities.has("snapshots")) {
+          return yield* fail(`${provider.description} does not support image snapshots`)
+        }
+        if (options.branch !== undefined && !BRANCH_RE.test(options.branch)) {
+          return yield* fail(`${JSON.stringify(options.branch)} is not a branch name`)
+        }
+        if (options.repo !== undefined && !isRepo(options.repo)) {
+          return yield* fail(`a repo is "owner/name" or a git URL, not ${JSON.stringify(options.repo)}`)
+        }
+        const specImg = yield* resolveImageSpec({
+          ...(options.baseImage ? { baseImage: options.baseImage } : {}),
+          ...(options.imageCommands?.length ? { imageCommands: options.imageCommands } : {}),
+        })
+        const chosenRepo = options.repo ?? settings.repo
+        const repo = chosenRepo ? repoUrl(chosenRepo) : null
+        const branch = options.branch ?? null
+        const workdir = `/work/${repoDirname(repo)}`
+        const bakeName = `bake-${randomBytes(4).toString("hex")}`
+        const tempSandbox: Sandbox = {
+          name: bakeName,
+          profile: profile.name,
+          repo,
+          branch,
+          workdir,
+          status: "new",
+          instanceId: null,
+          snapshotId: null,
+          snapshotHistory: [],
+          createdAt: 0,
+          wokeAt: null,
+          sleptAt: null,
+          plugins: {},
+          kind: "dev",
+          owner: me(),
+          rev: 0,
+        }
+        const flags = { firstBoot: true, planning: false }
+        const [spec, bundle] = yield* Effect.all(
+          [sandboxSpec(tempSandbox, flags), guestBundle(tempSandbox, flags)],
+          { concurrency: 2 },
+        )
+        say(`baking image ${specImg.base}${repo ? ` with ${repo}` : ""} (temporary sandbox ${bakeName})`)
+        const instance = yield* create(bakeName, {
+          name: instanceName(bakeName),
+          image: { spec: specImg },
+          command: ["bash", "-c", "trap 'exit 0' TERM; sleep infinity & wait $!"],
+          spec,
+          cpu: settings.cpu,
+          memoryMiB: settings.memoryMiB,
+          timeoutSeconds: 1800,
+          ...(settings.region ? { region: settings.region } : {}),
+        })
+        return yield* Effect.gen(function* () {
+          yield* instance.awaitSidecars ?? Effect.void
+          const ghOwner = bundle.env.SBX_GH_OWNER
+          const ghHelperLine = ghOwner
+            ? `git config --global --unset-all credential.helper 2>/dev/null || true; git config --global --replace-all 'credential.https://github.com.helper' "!f() { test \\"\\$1\\" = get && printf 'username=x-access-token\\npassword=sbx-gh-%s\\n' '${ghOwner.replaceAll("'", "'\\''")}'; }; f"`
+            : ""
+          const gitConfigLine = [
+            `git config --global --replace-all safe.directory '*'`,
+            settings.git.name ? `git config --global user.name ${sq(settings.git.name)}` : "",
+            settings.git.email ? `git config --global user.email ${sq(settings.git.email)}` : "",
+          ]
+            .filter(Boolean)
+            .join("; ")
+          const cloneBlock = repo
+            ? branch
+              ? `( umask 002; git clone --depth=1 --single-branch --no-tags --branch ${sq(branch)} -- ${sq(repo)} ${sq(workdir)} 2>&1 ) || { rm -rf ${sq(workdir)} && ( umask 002; git clone --depth=1 --single-branch --no-tags -- ${sq(repo)} ${sq(workdir)} ) && ( umask 002; git -C ${sq(workdir)} checkout -b ${sq(branch)} ); }`
+              : `( umask 002; git clone --depth=1 --single-branch --no-tags -- ${sq(repo)} ${sq(workdir)} 2>&1 )`
+            : `mkdir -p ${sq(workdir)}`
+          const setupBlock = options.setupCommand?.trim()
+            ? `( umask 002; cd ${sq(workdir)} && bash -c ${sq(options.setupCommand.trim())} )`
+            : ownSetup
+              ? `[ -f ${sq(`${workdir}/.sbxctl/setup.sh`)} ] && ( umask 002; cd ${sq(workdir)} && bash ${sq(`${workdir}/.sbxctl/setup.sh`)} ) || true`
+              : "true"
+          const bakeScript = [
+            "set -euo pipefail",
+            "umask 022",
+            "getent group sbx >/dev/null || groupadd sbx",
+            "mkdir -p /work /var/lib/sbx /opt/t3/runtime/versions",
+            "chgrp sbx /work && chmod 2775 /work",
+            "setfacl -R -m g:sbx:rwX -m m::rwX -m d:g:sbx:rwX /work 2>/dev/null || true",
+            gitConfigLine,
+            ghHelperLine,
+            cloneBlock,
+            setupBlock,
+            `for _root in "\${SBX_CACHE_DIR:-/mnt/sbx-cache}/.t3-runtime" "\${T3CODE_SHARED_SESSIONS_DIR:-/mnt/t3-sessions}/.t3-runtime"; do
+  [ -d "$_root" ] || continue
+  _best=""
+  for _cand in "$_root"/*/versions/*/t3.zst "$_root"/*/versions/*/t3; do
+    [ -f "$_cand" ] && _best="$_cand"
+  done
+  if [ -n "$_best" ]; then
+    _ver=$(basename "$(dirname "$_best")")
+    _dest="/opt/t3/runtime/versions/$_ver"
+    if [ ! -x "$_dest/t3" ]; then
+      mkdir -p "$_dest"
+      case "$_best" in
+        *.zst) command -v zstd >/dev/null 2>&1 && zstd -dq -T0 "$_best" -o "$_dest/t3" && chmod 755 "$_dest/t3" && printf '%s' "$_ver" > "$_dest/.install-complete" ;;
+        *) cp -f "$_best" "$_dest/t3" && chmod 755 "$_dest/t3" && printf '%s' "$_ver" > "$_dest/.install-complete" ;;
+      esac
+    fi
+    break
+  fi
+done`,
+            "rm -rf /run/sbx/* /var/log/sbx-*.log /var/log/sshd.log /var/log/ssh-relay.log /root/.t3/userdata /home/*/.t3/userdata /tmp/* 2>/dev/null || true",
+            "touch /var/lib/sbx/baked-base",
+          ]
+            .filter(Boolean)
+            .join("\n")
+          say("cloning repo and running setup inside builder sandbox…")
+          const res = yield* instance.exec(bakeScript, { timeoutSeconds: 1800 })
+          if (res.code !== 0) {
+            const detail = `${res.stdout}\n${res.stderr}`.trim().slice(-600)
+            return yield* fail(`bake failed (exit ${res.code})${detail ? `\n${detail}` : ""}`)
+          }
+          say("taking immutable base image snapshot…")
+          const imageId = yield* instance.snapshot
+          say(`baked image ready: ${imageId}`)
+          return { imageId, base: specImg.base, repo, branch, prebuilt: true as const }
+        }).pipe(
+          Effect.ensuring(
+            (instance.destroy ?? instance.terminate).pipe(
+              Effect.andThen(Effect.ignore(provider.discardExitSnapshot(instance.id))),
+              Effect.ignore,
+            ),
+          ),
+        )
       })
 
     const doctor: Effect.Effect<ReadonlyArray<Finding>, SbxError> = Effect.gen(function* () {
@@ -954,7 +1171,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ),
     })
 
-    return { profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, setup, logs, run, check, activity, plan, doctor, finish, sync }
+    return { profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, setup, logs, run, check, activity, plan, buildImage, bakeImage, doctor, finish, sync }
   })
 
 export type Engine = Effect.Success<ReturnType<typeof makeEngine>>

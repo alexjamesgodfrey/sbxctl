@@ -79,6 +79,8 @@ export interface SandboxProviderShape {
   /** True if `create` supports `bootFromStdin` and instances implement `streamBoot`. */
   readonly supportsStdinBoot?: boolean
   readonly create: (request: CreateRequest, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<ProviderInstance, SbxError | NameInUse>
+  /** Materialize an ImageSpec into an immutable provider image/snapshot ID without running a sandbox. */
+  readonly buildImage?: (spec: ImageSpec, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<string, SbxError>
   /** A running instance by id, or null when it no longer runs. */
   readonly find: (id: string) => Effect.Effect<ProviderInstance | null, SbxError>
   readonly deleteSnapshot: (id: string) => Effect.Effect<void, SbxError>

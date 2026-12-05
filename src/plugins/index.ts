@@ -2,6 +2,7 @@
 export { antigravity, type AntigravityOptions } from "./antigravity/index.ts"
 export { aws, type AwsOptions } from "./aws/index.ts"
 export { browse, type BrowseOptions } from "./browse/index.ts"
+export { cache, type CacheOptions } from "./cache/index.ts"
 export { claude, type ClaudeOptions } from "./claude/index.ts"
 export { codex, type CodexOptions } from "./codex/index.ts"
 export { docker } from "./docker/index.ts"

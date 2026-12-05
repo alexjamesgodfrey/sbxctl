@@ -205,6 +205,12 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
       const withDict = async <A>(fn: (dictId: string) => Promise<A>): Promise<A> => fn(await dict())
 
       const build = async (spec: ImageSpec): Promise<Image> => {
+        if (spec.base.startsWith("im-")) {
+          let image = await client().images.fromId(spec.base)
+          if (spec.prebuilt || spec.steps.length === 0) return image
+          for (const step of orderedSteps(spec)) image = image.dockerfileCommands([...step.commands])
+          return withApp((resolved) => image.build(resolved))
+        }
         let image = client().images.fromRegistry(spec.base)
         for (const step of orderedSteps(spec)) image = image.dockerfileCommands([...step.commands])
         return withApp((resolved) => image.build(resolved))
@@ -355,6 +361,16 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         capabilities: CAPABILITIES,
         supportsStdinBoot: true,
         check: attempt("credentials", async () => void (await client().cpClient.tokenInfoGet({}))),
+
+        buildImage: (spec, { announceBuild }) =>
+          attempt("build image", async () => {
+            const slow = setTimeout(() => announceBuild("building the image (the first build takes several minutes)"), 5000)
+            try {
+              return (await build(spec)).imageId
+            } finally {
+              clearTimeout(slow)
+            }
+          }),
 
         create: (request, { announceBuild }) =>
           Effect.tryPromise({

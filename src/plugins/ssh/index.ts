@@ -566,16 +566,25 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       }
     },
     commands,
-    image: () => [
-      {
-        id: "ssh",
-        order: 31,
-        commands: [
-          "RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server sudo acl && rm -rf /var/lib/apt/lists/* && mkdir -p /run/sshd",
-          "RUN python3 -m pip install --no-cache-dir -q 'websockets>=13'",
-        ],
-      },
-    ],
+    image: (ctx) => {
+      const customBase = Boolean(
+        ctx.settings.baseImage &&
+          ctx.settings.baseImage !== "python:3.12-slim-bookworm" &&
+          !ctx.settings.baseImage.startsWith("im-"),
+      )
+      return [
+        {
+          id: "ssh",
+          order: 31,
+          commands: [
+            "RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server sudo acl && rm -rf /var/lib/apt/lists/* && mkdir -p /run/sshd",
+            customBase
+              ? "RUN python3 -c 'import websockets' 2>/dev/null || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-websockets && rm -rf /var/lib/apt/lists/*) || python3 -m pip install --no-cache-dir --break-system-packages -q 'websockets>=13'"
+              : "RUN python3 -m pip install --no-cache-dir -q 'websockets>=13'",
+          ],
+        },
+      ]
+    },
     guest: (ctx) => {
       const published = publishedPorts(ctx.settings, ctx.sandbox.kind)
       const files: Array<{ path: string; content: string; mode?: string }> = [

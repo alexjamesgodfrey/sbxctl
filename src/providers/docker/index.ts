@@ -41,6 +41,7 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
   /** Build the image unless a previous build of the same steps is still there. */
   const build = (spec: ImageSpec, announce: (message: string) => void) =>
     Effect.gen(function* () {
+      if (spec.prebuilt || spec.steps.length === 0) return spec.base
       const dockerfile = [`FROM ${spec.base}`, ...orderedSteps(spec).flatMap((s) => s.commands)].join("\n") + "\n"
       const tag = `sbxctl-image:${createHash("sha256").update(dockerfile + (options.platform ?? "")).digest("hex").slice(0, 16)}`
       const present = yield* Effect.promise(() => run(cli, ["image", "inspect", tag]))
@@ -117,6 +118,7 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
     app: "sbx",
     capabilities: CAPABILITIES,
     check: docker("info", ["info", "--format", "{{.ServerVersion}}"]).pipe(Effect.asVoid),
+    buildImage: (spec, { announceBuild }) => build(spec, announceBuild),
 
     create: (request, { announceBuild }) =>
       Effect.gen(function* () {
