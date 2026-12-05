@@ -89,8 +89,8 @@ const whileAwake = (sandbox: Sandbox): Action[] => [
   on(sandbox.name, {
     id: "pair",
     key: "p",
-    label: "Pair with T3 Code again",
-    effect: `Mints a pairing link in ${sandbox.name} and opens it in T3 Code on this machine.`,
+    label: "Connect this machine's apps again",
+    effect: `Adds ${sandbox.name} to this machine's apps again (T3 Code's pairing, Rex's host list), as on its first \`sbx up\` here.`,
     confirm: { kind: "yes" },
     command: () => ["pair", sandbox.name],
   }),

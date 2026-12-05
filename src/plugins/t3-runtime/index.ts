@@ -119,8 +119,9 @@ export const t3Runtime = (
 
   return {
     id: "t3-runtime",
-    kind: "feature",
+    kind: "tool",
     requires: [],
+    needs: ["ssh"],
     image: () => {
       const ver = pinned()
       return ver ? [buildT3RuntimeImageStep({ version: ver, stripClient, releaseBaseUrl })] : []

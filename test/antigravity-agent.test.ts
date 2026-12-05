@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { SandboxContext } from "../src/core/plugin.ts"
+import type { GuestContribution, SandboxContext } from "../src/core/plugin.ts"
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-antigravity-test-")))
 process.env.SBX_CONFIG_DIR = join(TMP, "config")
@@ -78,19 +78,22 @@ const emptyContext = (): SandboxContext => ({
 })
 
 describe("antigravity agent plugin", () => {
-  test("is off by default in config.toml and enabled when [agents] antigravity = true", () => {
+  test("is off by default in config.toml and enabled via [antigravity] enabled = true or legacy [agents] antigravity = true", () => {
     const offProfile = loadToml("off.toml", BASE_TOML).profile("a")
     expect(offProfile.plugins.filter(Boolean).map((p) => p!.id)).not.toContain("antigravity")
 
-    const onProfile = loadToml("on.toml", `${BASE_TOML}\n[profiles.a.agents]\nantigravity = true\n`).profile("a")
+    const onProfile = loadToml("on.toml", `${BASE_TOML}\n[profiles.a.antigravity]\nenabled = true\n`).profile("a")
     expect(onProfile.plugins.filter(Boolean).map((p) => p!.id)).toContain("antigravity")
+
+    const legacyProfile = loadToml("legacy-on.toml", `${BASE_TOML}\n[profiles.a.agents]\nantigravity = true\n`).profile("a")
+    expect(legacyProfile.plugins.filter(Boolean).map((p) => p!.id)).toContain("antigravity")
   })
 
   test("registers agent, single-line image install at order 45, and guest steps/files", async () => {
     const ctx = emptyContext()
     const plugin = antigravity({ model: "gemini-3-pro" })
     expect(plugin.id).toBe("antigravity")
-    expect(plugin.kind).toBe("agent")
+    expect(plugin.kind).toBe("harness")
 
     plugin.register!(ctx)
     expect(ctx.registry.agents).toEqual([
@@ -98,7 +101,6 @@ describe("antigravity agent plugin", () => {
         id: "antigravity",
         name: "Antigravity",
         command: "agy",
-        t3Provider: "antigravity",
         model: "gemini-3-pro",
       },
     ])
@@ -111,7 +113,7 @@ describe("antigravity agent plugin", () => {
     expect(imageLayers[0]!.commands[0]!).toStartWith("RUN ")
     expect(imageLayers[0]!.commands[0]!).not.toContain("\n")
 
-    const guest = await plugin.guest!(ctx)
+    const guest = (await plugin.guest!(ctx)) as GuestContribution
     expect(guest.files).toEqual([
       expect.objectContaining({ path: "/run/sbx/antigravity/install.sh", mode: "755" }),
       expect.objectContaining({ path: "/run/sbx/antigravity/enable-t3.sh", mode: "755" }),

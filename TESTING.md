@@ -1,11 +1,44 @@
 # Testing sbx end to end
 
-Two parts. [Without a cloud account](#without-a-cloud-account) runs the lifecycle on local Docker and
+Three parts. [With a coding agent](#with-a-coding-agent) tries what agents are told about sbx.
+[Without a cloud account](#without-a-cloud-account) runs the lifecycle on local Docker and
 needs only Bun and Docker. The rest is the full checklist on Modal: a sandbox that shows up in T3 and
 Rex, with credentials kept outside it.
 
 The unit tests are separate: `bun test`, and for the edge sidecar's signer
 `uv run --with pytest --with botocore --with aiohttp --with cryptography python -m pytest src/plugins/aws/edge/test_sigv4.py`.
+
+## With a coding agent
+
+`bun test` holds the guide for coding agents (`sbx skill show`) to the commands, the TUI and the
+settings. Whether an agent that has only that guide does the right thing is tried with an agent.
+
+```sh
+test/agent/scratch.sh config /tmp/sbx-agent/c1    # a config.toml to read and change; nothing can be made
+test/agent/scratch.sh docker /tmp/sbx-agent/s1    # sandboxes as containers on this machine
+```
+
+Each makes a world of its own: a configuration, a state and a home directory, the skill installed
+in that home as `sbx skill setup` leaves it, and `bin/sbx`, which runs this checkout against them.
+Nothing in it reaches your configuration, your sandboxes, your agents' settings or a cloud account.
+It prints the path of `BRIEF.md`, which tells an agent where `sbx` and the skill are and how to
+report.
+
+Give a fresh agent that brief and one task from [test/agent/scenarios.md](test/agent/scenarios.md),
+as a person would ask it, and nothing else. In Claude Code:
+
+> Read /tmp/sbx-agent/c1/BRIEF.md and follow it. The task, from the person: "Give my work
+> sandboxes 16 GB of memory, and stop the dev pane from keeping them awake."
+
+Then look at three things: the result (the config file, `bin/sbx ls --json`), the commands it
+ran, and the last part of its report, where it says what was wrong, unclear or missing. That part
+is the point. Fix what it names in `src/skill/guide.md`, `src/skill/config.md` or the command
+itself, make a new world and run the task again with a new agent, until it has nothing left to
+say that matters. Run the tasks on a small model too.
+
+For the `docker` world, build the image first by making a sandbox yourself (`bin/sbx up warm
+--no-open`, a few minutes the first time), and give every run sandbox names of its own. When you
+are done, `bin/sbx ls` in each world shows what is left to remove.
 
 ## Without a cloud account
 
@@ -19,13 +52,13 @@ Config as code, in a directory of its own so nothing touches a real setup:
 export SBX_CONFIG_DIR=/tmp/sbx-try/config SBX_STATE_DIR=/tmp/sbx-try/state
 mkdir -p "$SBX_CONFIG_DIR"
 cat > "$SBX_CONFIG_DIR/sbxctl.config.ts" <<'EOF'
-import { defineConfig, dockerLocal, nvim, sleep } from "sbxctl"
+import { defineConfig, dockerLocal, lazyvim, sleep } from "sbxctl"
 
 export default defineConfig({
   profiles: {
     local: {
       provider: dockerLocal(),
-      plugins: [nvim(), sleep({ idleMinutes: 2, checkSeconds: 15 })],   // a short fuse, to watch it sleep
+      plugins: [lazyvim(), sleep({ idleMinutes: 2, checkSeconds: 15 })],   // a short fuse, to watch it sleep
       cpu: 2,            // the default is 4; Docker refuses more CPUs than it has
       memoryMiB: 4096,
     },
@@ -34,11 +67,12 @@ export default defineConfig({
 EOF
 ```
 ```sh
-sbx profile ls                             # local · local Docker · nvim, sleep
+sbx profile ls                             # local · local Docker · lazyvim, sleep
 sbx doctor                                 # "local Docker: credentials work", "sleep: after 2m without use; sandboxes put themselves to sleep" … ready
 sbx plan t1 --repo octocat/Hello-World     # what the sandbox will be made of; creates nothing
 ```
-The plan lists the image layers (`base, node, cli-tools, nvim`) and the boot steps (`50-nvim 60-repos`).
+The plan lists the image layers (`base, node, cli-tools, lazyvim`), the boot steps (`60-repos`) and what runs
+after ready (`08-lazyvim` among them).
 
 ### Create, use, sleep, wake
 ```sh
@@ -53,7 +87,7 @@ minutes)`, then `booting`, `cloning`, `ready`, and a last line with the containe
 | `sbx ls` | `t1`, profile `local`, `awake` |
 | `sbx run t1 -- 'hostname; whoami; ls /work/Hello-World'` | `t1`, `root`, `README` |
 | `docker ps --filter label=sbxctl=1` | one container, `sbx-t1` |
-| `sbx logs t1` | the boot log, with `[sbx] step nvim: … ms` and `[sbx] step repos: … ms` |
+| `sbx logs t1` | the boot log, with `[sbx] step repos: … ms` |
 | `sbx run t1 -- 'echo kept > /work/Hello-World/NOTE.md'` then `sbx sleep t1` | `t1 asleep (snapshot sha256:…)`; `docker ps` no longer lists it, `docker images sbxctl-snapshot` has the snapshot |
 | `sbx up t1` | `waking t1`, ready in seconds, no clone |
 | `sbx run t1 -- cat /work/Hello-World/NOTE.md` | `kept` |
@@ -86,7 +120,7 @@ In the config, add `import { dotfiles } from "./plugins/dotfiles/index.ts"` and
 
 | Command | Expect |
 | --- | --- |
-| `sbx plan t1` | boot steps: `50-nvim 60-repos 62-dotfiles` |
+| `sbx plan t1` | boot steps: `60-repos 62-dotfiles` |
 | `sbx sleep t1 && sbx up t1` | the plugin reaches the existing sandbox on its next wake |
 | `sbx run t1 -- ls /root/.dotfiles` | the repo's files |
 | remove `dotfiles(…)` from the config, `sbx sleep t1 && sbx up t1`, `sbx logs t1` | `[sbx] dotfiles is no longer enabled; cleaning up`, and `/root/.dotfiles` is gone |
@@ -219,7 +253,7 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
 - **Docker:** add `[profiles.P.sandbox] docker = true` (`docker()`), then `sbx sleep t1 && sbx up t1` (the
   first wake installs Docker). `sbx run t1 -- docker run -d --name web -p 127.0.0.1:8080:80 nginx:alpine`, sleep and
   wake once more: `sbx run t1 -- docker ps` shows `web` up again.
-- **An agent off and on:** set `[profiles.P.agents] codex = false` (or take `codex()` out of the list),
+- **An agent off and on:** set `[profiles.P.codex] enabled = false` (or take `codex()` out of the list),
   then `sbx sleep t1 && sbx up t1`. `sbx logs t1 -n 200` shows `codex is no longer enabled; cleaning up`,
   `sbx run t1 -- 'command -v codex || echo gone'` prints `gone`, and its T3 provider and Rex pane are
   off. Turn it back on, sleep and wake: `codex` is back.
@@ -289,6 +323,24 @@ machine (`./sbx browse setup`, once; `./sbx browse status` names the browser):
 2. It deletes the running instance, the snapshots, the tailnet devices and the Rex host, and keeps the
    transcripts in `~/.local/state/sbx/archive/t1/`.
 3. T3 → Settings → Connections → remove `<prefix>t1` (T3 can't do this for you).
+
+## Secret providers (optional)
+
+Where a team's Modal token or exe.dev key comes from ([README](README.md#secret-providers)). In a
+scratch config (`SBX_CONFIG_DIR`, `SBX_STATE_DIR`), a profile whose `[modal] secret` names a secret of
+`[secrets] provider = "aws"` or `"1password"`. To count what 1Password is asked, put a script called
+`op` ahead of the real one on `PATH` that appends a line to a file and then runs it.
+
+| Do | Expect |
+| --- | --- |
+| `sbx profile show P`, `sbx doctor -p P` | `credentials: secret … in AWS Secrets Manager (us-west-2)`, or `… in 1Password (vault V; kept on this machine for 12 h)`, and `credentials work` |
+| the same profile written with `aws_secret`, `aws_region`, `aws_profile` in `[modal]` | the same; `sbx profile settings P` shows them as `[modal] secret` and `[secrets] region`, `profile` |
+| 1Password: `sbx doctor` three times and once with no terminal (`nohup … </dev/null &`) | you approve once; `op` ran once; a file `1password-….json` of mode 600 under `<state>/secrets/` |
+| `sbx profile set P secrets.keep_hours 0`, then `sbx doctor` twice | that file is gone, and `op` ran twice |
+| 1Password, with `op` made to answer `error initializing client: authorization timeout` (a prompt nobody approved), `sbx doctor` twice without a terminal | the first says you were asked and didn't approve; the second says nothing in the background asks again, and `op` did not run. In a terminal it asks again, and after you approve everything works |
+| a secret that isn't there, the wrong `vault`, an item without the fields, `secret = "op://…"` | each says what is wrong; the last without asking 1Password |
+| exe.dev: `[exe] secret` naming a 1Password item of the kind SSH Key | the key in `<state>/exe/key-…` is one `ssh-keygen -y -f` reads; with a key exe.dev doesn't know, `sbx doctor` fails at exe.dev (`invalid token`), not at reading it |
+| `sbx up`, `run`, `sleep`, `up`, `rm` with the token from 1Password | a whole lifecycle, and `op` ran once |
 
 ## On exe.dev
 

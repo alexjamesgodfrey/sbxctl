@@ -15,6 +15,8 @@ import { createHash, createPrivateKey, sign as cryptoSign, type KeyObject } from
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { expandHome, run, sq, STATE_DIR } from "../../core/host.ts"
+import { forgetSecret, secretFields, type SecretRef } from "../../core/secrets.ts"
+import { awsSecrets } from "../../secrets/aws.ts"
 
 export interface VmResult {
   readonly code: number
@@ -71,35 +73,41 @@ const NOT_RUNNING = /^VM "[^"]+" is (paused|not running)|^VM not found/m
 export interface ExeCredentials {
   /** A private key registered with the exe.dev account, without a passphrase. */
   readonly sshKey?: string
-  /** Or a secret in AWS Secrets Manager holding `{"ssh_key": "<the private key>"}`. */
+  /** Or a secret of a secret provider, with the private key in its field `ssh_key`:
+   * `{ from: onePassword({ vault }), name: "sbx-exe" }`. */
+  readonly secret?: SecretRef
+  /** The same in AWS Secrets Manager, as it was written before secret providers. */
   readonly awsSecret?: { readonly id: string; readonly region?: string; readonly profile?: string }
 }
 
-/** The key's path on this machine: the file named, or the AWS secret's key kept in a file of ours. */
+/** The secret a profile's key comes from, however it was written; undefined for a key file. */
+export const keySecret = (credentials: ExeCredentials): SecretRef | undefined =>
+  credentials.secret ??
+  (credentials.awsSecret
+    ? { from: awsSecrets({ ...(credentials.awsSecret.region ? { region: credentials.awsSecret.region } : {}), ...(credentials.awsSecret.profile ? { profile: credentials.awsSecret.profile } : {}) }), name: credentials.awsSecret.id }
+    : undefined)
+
+/** The key's path on this machine: the file named, or the secret's key kept in a file of ours. */
 const keyPath = async (credentials: ExeCredentials): Promise<string> => {
   if (credentials.sshKey) {
     const path = expandHome(credentials.sshKey)
     if (!existsSync(path)) throw new Error(`no ssh key at ${path}: make one (ssh-keygen -t ed25519 -N "" -f ${credentials.sshKey}) and add its .pub to your exe.dev account (Security, or ssh exe.dev ssh-key add)`)
     return path
   }
-  const secret = credentials.awsSecret
-  if (!secret) throw new Error('needs a key of your exe.dev account: ssh_key = "<a private key file>", or aws_secret = "<a secret in AWS Secrets Manager>"')
+  const secret = keySecret(credentials)
+  if (!secret) throw new Error('needs a key of your exe.dev account: ssh_key = "<a private key file>", or secret = "<a secret of the profile\'s secret provider>"')
   const directory = join(STATE_DIR, "exe")
-  const path = join(directory, `key-${createHash("sha256").update(JSON.stringify(secret)).digest("hex").slice(0, 16)}`)
-  // Read once a day: a rotated key is picked up, and most commands don't wait for AWS.
+  const path = join(directory, `key-${createHash("sha256").update(JSON.stringify([secret.from.name, secret.from.description, secret.name])).digest("hex").slice(0, 16)}`)
+  // Read once a day: a rotated key is picked up, and most commands don't wait for the secret provider.
   if (existsSync(path) && Date.now() - statSync(path).mtimeMs < 24 * 3600_000) return path
-  const args = ["secretsmanager", "get-secret-value", "--secret-id", secret.id, "--query", "SecretString", "--output", "text", "--region", secret.region ?? "us-west-2"]
-  const out = await run("aws", secret.profile ? [...args, "--profile", secret.profile] : args, { timeoutMs: 60_000 })
-  if (out.code !== 0) throw new Error(`could not read the exe.dev key from AWS secret ${secret.id}: ${lastLine(out.stderr) || `exit ${out.code}`}`)
-  let key: unknown
-  try {
-    key = (JSON.parse(out.stdout) as { ssh_key?: unknown }).ssh_key
-  } catch {
-    key = undefined
+  const key = (await secretFields(secret, "the exe.dev key", ["ssh_key"])).ssh_key.replaceAll("\r\n", "\n").trim()
+  // A key is several lines. A field that takes one line only (a text field of 1Password's) loses them.
+  if (!key.includes("PRIVATE KEY") || !key.includes("\n")) {
+    forgetSecret(secret)
+    throw new Error(`secret ${secret.name} in ${secret.from.description} should hold a private key as ssh_key, with its lines as they are (in 1Password: an item of the kind "SSH Key")`)
   }
-  if (typeof key !== "string" || !key.includes("PRIVATE KEY")) throw new Error(`AWS secret ${secret.id} should hold {"ssh_key": "<a private key>"}`)
   mkdirSync(directory, { recursive: true, mode: 0o700 })
-  writeFileSync(path, key.endsWith("\n") ? key : `${key}\n`, { mode: 0o600 })
+  writeFileSync(path, `${key}\n`, { mode: 0o600 })
   chmodSync(path, 0o600)
   return path
 }
@@ -203,6 +211,15 @@ const signEd25519 = (loaded: LoadedEd25519, payload: string, namespace: string) 
 export const makeTransport = (credentials: ExeCredentials): ExeTransport => {
   let found: Promise<string> | undefined
   const key = () => (found ??= keyPath(credentials))
+  /** exe.dev refused the key that a secret gave: it was changed there. Read it anew next time,
+   * not from the file it is kept in for a day. */
+  const forgetKey = () => {
+    const secret = keySecret(credentials)
+    if (!secret) return
+    void found?.then((path) => rmSync(path, { force: true }), () => {})
+    found = undefined
+    forgetSecret(secret)
+  }
   let knownHostsReady = false
   let cachedKey: { path: string; loaded: LoadedEd25519 | null; mtimeMs: number; size: number } | undefined
   let lobbyTok: { token: string; expiresAtMs: number; keyPath: string } | undefined
@@ -292,6 +309,7 @@ export const makeTransport = (credentials: ExeCredentials): ExeTransport => {
           lobbyTok = undefined
           continue
         }
+        if (response.status === 401) forgetKey()
         if (!response.ok) throw new Error(reason(text, "", response.status))
         return text
       }

@@ -16,7 +16,7 @@ export interface CodexOptions {
   readonly model?: string
   /** "proxy" (the default): through the model proxy. "api-key": straight to OpenAI. */
   readonly auth?: "proxy" | "api-key"
-  /** For "api-key": the provider secret holding OPENAI_API_KEY (`sbx secret openai`). */
+  /** For "api-key": the provider secret holding OPENAI_API_KEY (`sbx secret openai`). Default "sbx-openai". */
   readonly secret?: string
   /** For "proxy": an OpenAI-compatible endpoint. Default: the profile's model proxy. */
   readonly baseUrl?: string
@@ -25,13 +25,14 @@ export interface CodexOptions {
 export const codex = (options: CodexOptions = {}): SandboxPlugin => {
   const model = options.model ?? "gpt-6.2-sol"
   const auth = options.auth ?? "proxy"
+  if (auth !== "proxy" && auth !== "api-key") throw new Error(`codex: auth is "proxy" or "api-key", not ${JSON.stringify(auth)}`)
   const secret = options.secret ?? "sbx-openai"
   return {
     id: "codex",
-    kind: "agent",
+    kind: "harness",
     ...(auth === "api-key" ? { requires: ["egress.headerInjection", "secrets"] as const } : {}),
     register: (ctx) => {
-      ctx.registry.agents.push({ id: "codex", name: "Codex", command: `codex -m ${model}`, t3Provider: "codex", model })
+      ctx.registry.agents.push({ id: "codex", name: "Codex", command: `codex -m ${model}`, model })
     },
     doctor: async (ctx): Promise<Finding[]> => {
       if (auth !== "api-key") return []

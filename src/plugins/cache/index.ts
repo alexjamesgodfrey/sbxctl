@@ -27,7 +27,7 @@ export const cache = (options: CacheOptions = {}): SandboxPlugin => {
 
   return {
     id: "cache",
-    kind: "feature",
+    kind: "tool",
     requires: ["volumes"],
     // Late order (after built-in plugins, before profile layers at 90) so enabling cache reuses all prior image layers.
     image: () => [

@@ -1,5 +1,5 @@
 /**
- * The TUI's real dependencies (src/tui/live.ts, src/tui/inspect.ts), as far as they can be
+ * The TUI's real dependencies (src/tui/live.ts, src/core/inspect.ts), as far as they can be
  * tried without a sandbox: the script that reads one is run here with bash against a temp
  * directory and stand-in `t3` and `docker` commands, and the CLI is only ever asked for its help.
  */
@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process"
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { INSPECT_SCRIPT, parseInspect } from "../src/tui/inspect.ts"
+import { INSPECT_SCRIPT, parseInspect } from "../src/core/inspect.ts"
 
 // core/host.ts reads these when it is first imported: point them at a temp dir before that.
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-tui-test-")))

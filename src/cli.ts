@@ -8,44 +8,14 @@
  */
 import { homedir } from "node:os"
 import { basename } from "node:path"
+import { helpText, usageText } from "./commands.ts"
 import { runPinned } from "./core/pin.ts"
-import { tryCachedProxy, tryFastForward } from "./plugins/ssh/fast.ts"
+import { knownAsleep, tryCachedProxy, tryFastForward } from "./plugins/ssh/fast.ts"
 
 // The name it was run as: shells leave the invoked path in `_`; a compiled binary is its own name.
 const PROG = [process.env.SBXCTL_PROG, basename(process.env._ ?? ""), basename(process.argv[1] ?? ""), basename(process.execPath)].find((n) => n === "sbx" || n === "sbxctl") ?? "sbxctl"
 
-const HELP = `usage: ${PROG} [-p PROFILE] COMMAND ...
-
-Sleepable cloud dev sandboxes for T3 Code and Rex
-
-sandboxes
-  up NAME [--repo URL] [--branch B] [--base-image REF] [--prebuilt-image ID] [--image-cmd CMD]... [--pair] [--no-open]   create (in PROFILE) or wake
-  sleep NAME                                               snapshot and stop
-  rm NAME [MORE...] [--force] [--keep-snapshot]            delete sandboxes and what they registered
-  ls [--local] [--json]                                     all sandboxes, every profile (shared ones: everyone's)
-  pair NAME [--no-open]                                    introduce it to T3 Code again
-  logs NAME [-n LINES]                                     boot, T3 and network logs
-  run NAME -- COMMAND...                                   run a command in a sandbox
-  setup NAME                                               re-run the setup scripts now
-  plan NAME [--repo URL] [--base-image REF] [--prebuilt-image ID] [--image-cmd CMD]... [--json]   what it would be made of
-  image build [--base-image REF] [--image-cmd CMD]... [--json]   build base image snapshot
-  image bake [--base-image REF] [--image-cmd CMD]... [--repo URL] [--branch B] [--setup-cmd CMD] [--json]   bake repo+deps image snapshot
-  activity NAME [--json]                                   what is in use in it, and whether it would sleep
-  url NAME                                                 where it and its published ports are reached
-  preview [BRANCH] [--name N] [--pair] [--comment]         a sandbox for one branch, at that branch's head
-  preview ls | preview rm NAME... | preview rm --closed    list previews; remove some, or those of closed PRs
-  tui                                                      sandboxes, profiles and their actions, in the terminal
-
-profiles
-  profile ls [--json] | profile show NAME | profile rm NAME  list profiles, show one resolved, or remove one of yours
-  profile settings NAME                                    every setting, where it comes from, and which are yours to change
-  profile set NAME SECTION.KEY VALUE | unset NAME KEY      change a setting of yours (written to your config.toml)
-  doctor                                                   check that a profile is ready
-  trust [--base PROFILE] [--revoke]                        use this repo's sandbox config (.sbxctl/) on this machine
-
-elsewhere
-  doorman [--port N]                                       serve links that wake a sandbox when opened (on an always-on host)
-`
+const HELP = helpText(PROG)
 
 interface Parsed {
   profile?: string
@@ -89,8 +59,27 @@ const main = async (argv: string[]): Promise<number> => {
     process.stdout.write(HELP)
     return 0
   }
+  // `sbx COMMAND --help`: how that command is used. Up to a `--`; and for `run`, whose words are
+  // the sandbox's own command, only right after it.
+  const own = rest.slice(0, command === "run" ? 1 : rest.includes("--") ? rest.indexOf("--") : rest.length)
+  if (own.includes("--help") || own.includes("-h")) {
+    const usage = usageText(PROG, [command, ...rest.filter((a) => !a.startsWith("-"))])
+    if (usage) {
+      process.stdout.write(usage)
+      return 0
+    }
+  }
+  // Neither needs a configuration: the guide for agents has to print on a machine that has none yet.
+  if (command === "skill") return (await import("./skill/index.ts")).runSkill(rest, PROG)
+  if (command === "version" || command === "--version") return (await import("./skill/index.ts")).runVersion(rest)
   if (command === "ssh-proxy") {
     const target = rest.find((a) => !a.startsWith("-"))
+    // An app's connection, which tries again every few seconds: a sandbox just seen asleep is
+    // not asked about again (see fast.ts).
+    if (target && rest.includes("--remember-asleep") && knownAsleep(target)) {
+      process.stderr.write(`sbx: ${target} is asleep\n`)
+      return 255
+    }
     if (target && (await tryCachedProxy(target))) return 0
   }
   if (command === "ssh-forward") {
@@ -113,6 +102,13 @@ const main = async (argv: string[]): Promise<number> => {
 main(process.argv.slice(2)).then(
   (code) => process.exit(code),
   (error) => {
+    // An option or an argument that this command does not have (node:util parseArgs): exit 2,
+    // with how the command is used in place of parseArgs's own advice.
+    if (String((error as { code?: unknown })?.code).startsWith("ERR_PARSE_ARGS")) {
+      const words = split(process.argv.slice(2))
+      process.stderr.write(`${PROG}: ${text(error).split(". To specify")[0]}\n${usageText(PROG, [words.command ?? "", ...words.rest.filter((a) => !a.startsWith("-"))])}`)
+      process.exit(2)
+    }
     process.stderr.write(`${PROG}: ${text(error)}\n`)
     process.exit(1)
   },

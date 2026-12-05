@@ -36,6 +36,8 @@ export const models = (options: ModelsOptions): SandboxPlugin => {
     id: "models",
     kind: "credential",
     ...(keySecret ? { requires: ["egress.headerInjection", "secrets"] as const } : {}),
+    // A proxy at a tailnet address is only reached from a sandbox that is on that tailnet.
+    ...(options.forwards?.length ? { needs: ["forwards"] as const } : {}),
     register: (ctx) => {
       ctx.registry.models = {
         owner: account(),

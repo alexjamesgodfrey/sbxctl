@@ -135,6 +135,9 @@ export interface ProviderDefinition {
   readonly name: string
   /** For people, without connecting: e.g. "Modal acme/dev". */
   readonly description: string
+  /** For people: where its own credentials come from, e.g. "profile acme in ~/.modal.toml" or
+   * "secret team/dev/modal in AWS Secrets Manager (us-west-2)". */
+  readonly credentials?: string
   readonly layer: Layer.Layer<SandboxProvider, SbxError>
 }
 

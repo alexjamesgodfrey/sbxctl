@@ -72,9 +72,9 @@ describe("CLI --json output", () => {
   test("sbx ls --local --json outputs structured sandbox records and preserves table mode", () => {
     const jsonRes = runSbx(["ls", "--local", "--json"])
     expect(jsonRes.status).toBe(0)
-    const parsed = JSON.parse(jsonRes.stdout) as Array<Record<string, unknown>>
-    expect(parsed).toHaveLength(2)
-    expect(parsed[0]).toMatchObject({
+    const parsed = JSON.parse(jsonRes.stdout) as { sandboxes: Array<Record<string, unknown>> }
+    expect(parsed.sandboxes).toHaveLength(2)
+    expect(parsed.sandboxes[0]).toMatchObject({
       name: "api-dev",
       profile: "work",
       status: "awake",
@@ -83,11 +83,10 @@ describe("CLI --json output", () => {
       branch: "main",
       kind: "dev",
     })
-    expect(typeof parsed[0]!.since).toBe("string")
-    expect(typeof parsed[0]!.createdAt).toBe("number")
-    expect(parsed[0]!.wokeAt).toBe(1700000100)
+    expect(typeof parsed.sandboxes[0]!.createdAt).toBe("string")
+    expect(parsed.sandboxes[0]!.wokeAt).toBe(new Date(1700000100 * 1000).toISOString())
 
-    expect(parsed[1]).toMatchObject({
+    expect(parsed.sandboxes[1]).toMatchObject({
       name: "feat-ui",
       profile: "personal",
       status: "asleep",
@@ -107,33 +106,28 @@ describe("CLI --json output", () => {
     expect(jsonRes.status).toBe(0)
     const parsed = JSON.parse(jsonRes.stdout) as {
       defaultProfile: string | null
-      repoConfig: string | null
-      untrusted: { file: string; changed: boolean } | null
+      untrusted?: string
       profiles: Array<{
         name: string
-        provider: string | null
-        sandboxCount: number
-        plugins: string[]
-        isDefault: boolean
-        shared: boolean
+        provider?: string
+        sandboxes: number
+        plugins?: string[]
+        defaultRepo?: string | null
+        error?: string
       }>
     }
     expect(parsed.defaultProfile).toBe("work")
-    expect(parsed.repoConfig).toBeNull()
-    expect(parsed.untrusted).toBeNull()
+    expect(parsed.untrusted).toBeUndefined()
     expect(parsed.profiles).toHaveLength(2)
     const work = parsed.profiles.find((p) => p.name === "work")
     expect(work).toBeDefined()
-    expect(work?.isDefault).toBe(true)
-    expect(work?.sandboxCount).toBe(1)
+    expect(work?.sandboxes).toBe(1)
     expect(work?.plugins).toContain("ssh")
 
     const untrustedRes = runSbx(["profile", "ls", "--json"], untrustedRepoDir)
     expect(untrustedRes.status).toBe(0)
     const untrustedParsed = JSON.parse(untrustedRes.stdout) as typeof parsed
-    expect(untrustedParsed.untrusted).not.toBeNull()
-    expect(untrustedParsed.untrusted?.file).toContain(".sbxctl/config.toml")
-    expect(untrustedParsed.untrusted?.changed).toBe(false)
+    expect(untrustedParsed.untrusted).toContain(".sbxctl/config.toml")
 
     const tableRes = runSbx(["profile", "ls"])
     expect(tableRes.status).toBe(0)

@@ -855,7 +855,7 @@ describe("the engine on exe.dev", () => {
     expect(result.stdout).toBe("one\ntwo\n")
 
     const events: string[] = []
-    const listener: SandboxPlugin = { id: "listener", kind: "feature", bootEvent: (_ctx, _instance, event) => void events.push(event) }
+    const listener: SandboxPlugin = { id: "listener", kind: "tool", bootEvent: (_ctx, _instance, event) => void events.push(event) }
     const other = fakeExe()
     other.script = (_vm, command) => (command.includes("cat /run/sbx/state") ? { stdout: "E:ssh:ready\nS:ready\n" } : undefined)
     const { engine } = await engineOn(other, [listener])

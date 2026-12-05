@@ -11,12 +11,13 @@ import { Cause, Effect, Exit, Schedule } from "effect"
 import { checkedBaseImage, checkedImage, type ProfileConfig } from "./config.ts"
 import { assemble, bootFromStdin, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
 import { isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
+import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
 import { orderedSteps } from "./image.ts"
 import type {
   Awaitable, CommandContext, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec, VolumeMountSpec,
 } from "./plugin.ts"
 import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } from "./provider.ts"
-import { LEND_NAME_RE, MCP_NAME_RE, publishedPorts } from "./plugin.ts"
+import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, publishedPorts } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import { makeSharing, me } from "./shared.ts"
 import type { Kind, Sandbox, Store } from "./state.ts"
@@ -179,6 +180,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       }
     }
     for (const plugin of plugins) plugin.register?.(pctx)
+    // What a plugin needs from the network is known once the network has announced itself.
+    for (const plugin of plugins) {
+      for (const feature of plugin.needs ?? []) {
+        if (registry.network && NETWORK_FEATURES[feature].offered(registry.network)) continue
+        const { what, by } = NETWORK_FEATURES[feature]
+        return yield* fail(
+          `profile ${profile.name}: the ${plugin.id} plugin needs ${what} ("${feature}"). ` +
+            `${registry.network ? `The ${registry.network.kind} network doesn't offer that` : "This profile has no network"}; the ${by} network does`,
+        )
+      }
+    }
     {
       const names = new Set<string>()
       for (const server of registry.mcpServers) {
@@ -856,6 +868,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         return out.code
       })
 
+    /** What runs in an awake sandbox right now (core/inspect.ts). Changes nothing in it. */
+    const inspect = (name: string) =>
+      Effect.gen(function* () {
+        const instance = yield* needAwake(yield* need(name))
+        const out = yield* instance.exec(INSPECT_SCRIPT, { timeoutSeconds: INSPECT_SECONDS })
+        return yield* Effect.try({ try: () => parseInspect(out.stdout), catch: (cause) => fail(`${name}: ${cause instanceof Error ? cause.message : String(cause)}`, cause) })
+      })
+
     /**
      * For the profile's sandboxes recorded as awake: record the ones whose instance has stopped
      * (put itself to sleep, reached the lifetime limit, crashed) as asleep. One whose snapshot is
@@ -1108,6 +1128,7 @@ done`,
           ? { level: "ok", label: `${provider.description}: credentials work` }
           : { level: "fix", label: `${provider.description}: credentials`, fix: credentials.failure.message },
       )
+      if (profile.provider.credentials) findings.push({ level: "info", label: `credentials: ${profile.provider.credentials}` })
       for (const plugin of plugins) {
         if (!plugin.doctor) continue
         const result = yield* lift(plugin.id, () => plugin.doctor!(pctx)).pipe(Effect.result)
@@ -1171,7 +1192,7 @@ done`,
         ),
     })
 
-    return { profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, setup, logs, run, check, activity, plan, buildImage, bakeImage, doctor, finish, sync }
+    return { profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, setup, logs, run, inspect, check, activity, plan, buildImage, bakeImage, doctor, finish, sync }
   })
 
 export type Engine = Effect.Success<ReturnType<typeof makeEngine>>

@@ -1,0 +1,232 @@
+/**
+ * `sbx config path` and `sbx config check`: where the configuration is, and whether it says what
+ * its author meant. Nothing here talks to a provider or changes a file, so it is what to run
+ * after every edit of a config, by hand or by an agent, before anything is made from it.
+ *
+ * A `config.toml` is layered onto defaults, so a setting sbx does not know (a typo, a key of
+ * another version) would otherwise pass in silence and simply do nothing. `check` names those,
+ * and the profiles that do not resolve.
+ */
+import { existsSync, readFileSync } from "node:fs"
+import { join } from "node:path"
+import { parse } from "smol-toml"
+import { loadRoot } from "./config.ts"
+import { CONFIG_DIR, STATE_DIR } from "./host.ts"
+import { findRepo, trustOf, type RepoSource } from "./repo.ts"
+import { FILE_KEYS, PROFILE_KEYS } from "./settings.ts"
+import { DEFAULTS, renamed } from "./toml.ts"
+
+export interface ConfigFile {
+  readonly path: string
+  readonly kind: "toml" | "ts"
+  readonly whose: "yours" | "repo"
+  /** A repo's config: whether this machine was told to use it (`sbx trust`). */
+  readonly trust?: "trusted" | "new" | "changed"
+}
+
+export interface ConfigPaths {
+  /** Where your configuration is looked for. */
+  readonly configDir: string
+  /** The file that would be made by `sbx profile set`, and the one to write a first config to. */
+  readonly configToml: string
+  /** The configuration files in effect here. */
+  readonly files: ReadonlyArray<ConfigFile>
+  /** Sandbox state (state.db) and the transcripts kept from sandboxes (archive/). */
+  readonly stateDir: string
+  /** A profile's own files: setup.sh, repos/<repo>/setup.sh, certificates. */
+  readonly profilesDir: string
+}
+
+const repoFile = (repo: RepoSource): ConfigFile => ({ path: repo.file, kind: repo.kind, whose: "repo", trust: trustOf(repo) })
+
+export const configPaths = (cwd: string = process.cwd()): ConfigPaths => {
+  const code = join(CONFIG_DIR, "sbxctl.config.ts")
+  const toml = join(CONFIG_DIR, "config.toml")
+  // As loadUser has it: config as code wins when both are there.
+  const yours: ConfigFile[] = existsSync(code) ? [{ path: code, kind: "ts", whose: "yours" }] : existsSync(toml) ? [{ path: toml, kind: "toml", whose: "yours" }] : []
+  const repo = findRepo(cwd)
+  return { configDir: CONFIG_DIR, configToml: toml, files: [...yours, ...(repo ? [repoFile(repo)] : [])], stateDir: STATE_DIR, profilesDir: join(CONFIG_DIR, "profiles") }
+}
+
+export interface ConfigProblem {
+  /** error: nothing can be made from it as it is. warning: it is read, but not as written. */
+  readonly level: "error" | "warning"
+  readonly file?: string
+  readonly profile?: string
+  /** "section.key", or what stands at the file's or the profile's top level. */
+  readonly setting?: string
+  readonly message: string
+}
+
+export interface ConfigReport {
+  /** Nothing in `problems`. A repo's config that is not trusted is not a problem with the
+   * configuration: it is not read, and `files` says so (`trust`). */
+  readonly ok: boolean
+  readonly files: ReadonlyArray<ConfigFile>
+  readonly defaultProfile: string | null
+  readonly profiles: ReadonlyArray<{ readonly name: string; readonly ok: boolean; readonly error?: string }>
+  readonly problems: ReadonlyArray<ConfigProblem>
+}
+
+type Table = Record<string, unknown>
+const isTable = (value: unknown): value is Table => typeof value === "object" && value !== null && !Array.isArray(value)
+
+/** The known name closest to a mistyped one, when one is close. */
+const nearest = (given: string, known: ReadonlyArray<string>): string | undefined => {
+  const distance = (a: string, b: string) => {
+    const row = Array.from({ length: b.length + 1 }, (_, i) => i)
+    for (let i = 1; i <= a.length; i++) {
+      let diagonal = row[0]!
+      row[0] = i
+      for (let j = 1; j <= b.length; j++) {
+        const above = row[j]!
+        row[j] = Math.min(above + 1, row[j - 1]! + 1, diagonal + (a[i - 1] === b[j - 1] ? 0 : 1))
+        diagonal = above
+      }
+    }
+    return row[b.length]!
+  }
+  // The start of a longer name ("mem" for "memory"), when it is the start of only one.
+  const starts = given.length >= 3 ? known.filter((name) => name.startsWith(given)) : []
+  if (starts.length === 1) return starts[0]
+  const [best] = known.map((name) => ({ name, d: distance(given, name) })).sort((a, b) => a.d - b.d)
+  return best && best.d <= Math.max(1, Math.floor(given.length / 3)) ? best.name : undefined
+}
+
+/** " Did you mean X?" when a known name is close to the one given, else nothing. */
+export const meant = (given: string, known: ReadonlyArray<string>) => {
+  const close = nearest(given, known)
+  return close ? ` Did you mean ${close}?` : ""
+}
+
+/**
+ * The same for a setting given as "section.key", against the settings there are (also as
+ * "section.key"). The section and the key are each looked at by themselves: two settings are not
+ * alike for sharing a section's name.
+ */
+export const meantSetting = (given: string, settings: ReadonlyArray<string>): string => {
+  const split = (name: string): [string, string] => (name.includes(".") ? [name.slice(0, name.indexOf(".")), name.slice(name.indexOf(".") + 1)] : ["", name])
+  const [section, key] = split(given)
+  const sections = [...new Set(settings.map((name) => split(name)[0]))]
+  const keysOf = (of: string) => settings.filter((name) => split(name)[0] === of).map((name) => split(name)[1])
+  const say = (to: string, k: string) => ` Did you mean ${to ? `${to}.${k}` : k}?`
+  if (sections.includes(section)) {
+    const close = nearest(key, keysOf(section))
+    if (close) return say(section, close)
+    // The right key, in the wrong place: `repo` at the top level is `sandbox.repo`.
+    const elsewhere = sections.filter((other) => keysOf(other).includes(key))
+    return elsewhere.length === 1 ? say(elsewhere[0]!, key) : ""
+  }
+  const to = nearest(section, sections.filter(Boolean))
+  if (to === undefined) return ""
+  const close = keysOf(to).includes(key) ? key : nearest(key, keysOf(to))
+  return close ? say(to, close) : ` Did you mean a setting of [${to}]?`
+}
+
+/** What a repo's panes table may hold: `[repo.<name>] panes`. */
+const REPO_KEYS = ["panes"]
+
+/** The settings of one profile's (or the defaults') table that sbx does not know. */
+const unknownIn = (table: Table, at: string, add: (setting: string, message: string) => void) => {
+  const sections = Object.keys(DEFAULTS)
+  for (const [section, value] of Object.entries(table)) {
+    if (!isTable(value)) {
+      if (!(section in PROFILE_KEYS)) {
+        // A key of some section, written one level too high: say where it goes.
+        const homes = sections.filter((name) => section in DEFAULTS[name]!)
+        const hint = homes.length === 1 ? ` Did you mean [${at}.${homes[0]}] ${section}?` : meant(section, Object.keys(PROFILE_KEYS))
+        add(section, `${at} has ${section}, which is not a setting. At a profile's top level there is ${Object.keys(PROFILE_KEYS).join(", ")}; everything else is in a section, [${at}.SECTION].${hint}`)
+      }
+      continue
+    }
+    if (!sections.includes(section)) {
+      add(section, `[${at}.${section}] is not a section sbx knows, so it is ignored.${meant(section, sections)}`)
+      continue
+    }
+    // Tables keyed by a repo's directory name.
+    const repos = (holder: unknown, where: string) => {
+      for (const [repo, settings] of Object.entries(isTable(holder) ? holder : {})) {
+        for (const key of Object.keys(isTable(settings) ? settings : {})) {
+          if (!REPO_KEYS.includes(key)) add(`${where}.${repo}.${key}`, `[${at}.${where}.${repo}] has ${key}, which is not a setting: a repo has ${REPO_KEYS.join(", ")}.${meant(key, REPO_KEYS)}`)
+        }
+      }
+    }
+    if (section === "repo") {
+      repos(value, "repo")
+      continue
+    }
+    // Each server's own keys are checked when the profile is resolved (plugins/mcp).
+    const known = [...Object.keys(DEFAULTS[section]!), ...(section === "preview" ? ["ports"] : [])]
+    for (const [key, setting] of Object.entries(value)) {
+      if (section === "preview" && key === "repo") repos(setting, "preview.repo")
+      else if (!known.includes(key)) add(`${section}.${key}`, `[${at}.${section}] has ${key}, which is not a setting sbx knows, so it is ignored.${meant(key, known)}`)
+    }
+  }
+}
+
+/** The settings of a `config.toml` that sbx does not know, as warnings; a file that is not TOML, as an error. */
+export const unknownSettings = (file: ConfigFile, text: string): ConfigProblem[] => {
+  const problems: ConfigProblem[] = []
+  let parsed: Table
+  try {
+    parsed = parse(text) as Table
+  } catch (cause) {
+    return [{ level: "error", file: file.path, message: `${file.path} is not valid TOML: ${cause instanceof Error ? cause.message.split("\n")[0] : String(cause)}` }]
+  }
+  const top = Object.keys(FILE_KEYS).filter((key) => key !== "sbxctl" || file.whose === "repo")
+  for (const key of Object.keys(parsed)) {
+    if (!top.includes(key)) {
+      problems.push({ level: "warning", file: file.path, setting: key, message: `${key} at the top of the file is not something sbx reads: there is ${top.join(", ")}. A profile's settings go under [profiles.NAME.SECTION].${meant(key, top)}` })
+    }
+  }
+  const tables: Array<{ at: string; table: unknown; profile?: string }> = [
+    { at: "defaults", table: parsed.defaults },
+    ...Object.entries(isTable(parsed.profiles) ? parsed.profiles : {}).map(([name, table]) => ({ at: `profiles.${name}`, table, profile: name })),
+  ]
+  for (const { at, table, profile } of tables) {
+    if (table === undefined) continue
+    if (!isTable(table)) {
+      problems.push({ level: "error", file: file.path, ...(profile ? { profile } : {}), message: `${at} must be a table: [${at}.SECTION]` })
+      continue
+    }
+    // Under today's names: a setting written by a name it had before still works (core/toml.ts).
+    unknownIn(renamed(table), at, (setting, message) => problems.push({ level: "warning", file: file.path, ...(profile ? { profile } : {}), setting, message }))
+  }
+  return problems
+}
+
+const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
+
+/** Read the configuration in effect in `cwd` and say what is wrong with it. */
+export const checkConfig = async (cwd: string = process.cwd()): Promise<ConfigReport> => {
+  const { files, configToml } = configPaths(cwd)
+  const problems: ConfigProblem[] = []
+  for (const file of files) {
+    if (file.kind === "toml") problems.push(...unknownSettings(file, readFileSync(file.path, "utf8")))
+  }
+  const profiles: Array<{ name: string; ok: boolean; error?: string }> = []
+  let defaultProfile: string | null = null
+  // A file that does not parse was already said; loading it would only say so again, less well.
+  if (!problems.some((p) => p.level === "error")) {
+    try {
+      const root = await loadRoot(cwd)
+      defaultProfile = root.defaultProfile || null
+      for (const name of root.names) {
+        try {
+          root.profile(name)
+          profiles.push({ name, ok: true })
+        } catch (cause) {
+          profiles.push({ name, ok: false, error: text(cause) })
+          problems.push({ level: "error", profile: name, message: text(cause) })
+        }
+      }
+      if (!root.names.length) problems.push({ level: "error", message: `the configuration has no profile: add [profiles.NAME.modal] or [profiles.NAME.exe], and a network, to ${configToml}` })
+      else if (defaultProfile && !root.names.includes(defaultProfile)) {
+        problems.push({ level: "error", setting: "default_profile", message: `default_profile names ${defaultProfile}, and there is no such profile (there is ${root.names.join(", ")})` })
+      }
+    } catch (cause) {
+      problems.push({ level: "error", message: text(cause) })
+    }
+  }
+  return { ok: problems.length === 0, files, defaultProfile, profiles, problems }
+}

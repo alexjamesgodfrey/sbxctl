@@ -78,7 +78,7 @@ export const mcp = (servers: Readonly<Record<string, McpServerOptions>>): Sandbo
   }
   return {
     id: "mcp",
-    kind: "feature",
+    kind: "tool",
     ...(rules.length ? { requires: ["egress.headerInjection", "secrets"] as const } : {}),
     register: (ctx) => {
       ctx.registry.mcpServers.push(...registered)

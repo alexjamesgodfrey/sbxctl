@@ -3,43 +3,16 @@
  * a subprocess for everything that acts on a sandbox.
  */
 import { selfCommand } from "../core/self.ts"
-import { loadRoot, type Root } from "../core/config.ts"
+import { loadRoot } from "../core/config.ts"
 import { Store, type Sandbox } from "../core/state.ts"
-import { INSPECT_SCRIPT, parseInspect } from "./inspect.ts"
-import type { LiveDetails, Profiles } from "./state.ts"
-
+import type { LiveDetails } from "../core/inspect.ts"
+import { profilesOf, type Profiles } from "../core/report.ts"
 
 let store: Store | undefined
 
 export const loadSandboxes = async (): Promise<Sandbox[]> => (store ??= new Store()).all()
 
-/** The on/off settings of a profile that are yours to change. */
-const switchesOf = (root: Root, name: string) => {
-  try {
-    return root.describe!(name).sections.flatMap((section) =>
-      section.entries.flatMap((entry) => (entry.changeable && typeof entry.value === "boolean" ? [{ key: section.name ? `${section.name}.${entry.key}` : entry.key, value: entry.value }] : [])),
-    )
-  } catch {
-    return []
-  }
-}
-
-/** Each profile resolved on its own, so one that is broken shows its error beside the others. */
-export const profilesOf = (root: Root): Profiles => ({
-  defaultProfile: root.defaultProfile,
-  profiles: root.names.map((name) => {
-    try {
-      const profile = root.profile(name)
-      return {
-        name, provider: profile.provider.description, plugins: profile.plugins.map((plugin) => plugin.id), defaultRepo: profile.settings.repo ?? null,
-        ...(profile.repo ? { fromRepo: profile.repo } : {}),
-        ...(root.describe ? { switches: switchesOf(root, name) } : {}),
-      }
-    } catch (error) {
-      return { name, error: error instanceof Error ? error.message : String(error) }
-    }
-  }),
-})
+export { profilesOf }
 
 export const loadProfiles = async (): Promise<Profiles> => profilesOf(await loadRoot())
 
@@ -87,16 +60,18 @@ export const stream = async (command: string[], onLine: (line: string) => void):
 
 export const run = (command: string[], onLine: (line: string) => void) => stream([...selfCommand(), ...command], onLine)
 
-/** How long a sandbox gets to answer a read before it is given up on. */
-const INSPECT_MS = 90_000
+/** Longer than the CLI gives the sandbox to answer (core/inspect.ts), so its own reason is what shows. */
+const INSPECT_MS = 100_000
 
+/** `sbx inspect NAME --json`: the same read a person or an agent gets from the CLI. */
 export const inspect = async (name: string): Promise<LiveDetails> => {
-  const child = Bun.spawn([...selfCommand(), "run", name, "--", INSPECT_SCRIPT], { env: CLI_ENV, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: INSPECT_MS })
+  const child = Bun.spawn([...selfCommand(), "inspect", name, "--json"], { env: CLI_ENV, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: INSPECT_MS })
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
   if (child.signalCode) throw new Error(`${name} did not answer in time`)
   // The CLI's last line says why, after its own name.
   if (code !== 0) throw new Error(stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || `reading ${name} exited ${code}`)
-  return parseInspect(stdout)
+  const { boot, setup, threads, containers } = JSON.parse(stdout) as LiveDetails
+  return { boot, setup, threads, containers }
 }
 
 export { selfCommand }

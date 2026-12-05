@@ -1,6 +1,6 @@
 # <repo>/.sbxctl/config.toml for a team: a profile that stands by itself, run through the repo's
 # launcher (examples/repo/sbx). Someone who clones the repo needs only an AWS sign-in.
-# Set up once, by someone who can: the Modal token in the AWS secret, the AWS role
+# Set up once, by someone who can: the Modal token in the secret provider, the AWS role
 # (`./sbx aws-setup --aws-profile …`) and the edge CA (`./sbx init`).
 default_profile = "app"
 # The sbxctl commit everyone runs this repo with: the launcher and any installed sbx use it.
@@ -9,10 +9,14 @@ sbxctl = "3a4b9e1b0a8017fa1ed272a6e24894312b352a8a"
 [profiles.app]
 shared = true
 
+# Where the Modal token is kept: AWS Secrets Manager, read with each person's AWS sign-in.
+# Or 1Password: provider = "1password", vault = "Engineering".
+[profiles.app.secrets]
+provider = "aws"
+region = "us-west-2"
+
 [profiles.app.modal]
-# {"token_id": ..., "token_secret": ...}, read with each person's AWS sign-in.
-aws_secret = "team/dev/modal"
-aws_region = "us-west-2"
+secret = "team/dev/modal"       # {"token_id": ..., "token_secret": ...}
 workspace = "acme"
 environment = "dev"
 

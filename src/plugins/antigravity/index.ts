@@ -29,13 +29,12 @@ const IMAGE_INSTALL_COMMAND =
 
 export const antigravity = (options: AntigravityOptions = {}): SandboxPlugin => ({
   id: "antigravity",
-  kind: "agent",
+  kind: "harness",
   register: (ctx) => {
     ctx.registry.agents.push({
       id: "antigravity",
       name: "Antigravity",
       command: "agy",
-      t3Provider: "antigravity",
       ...(options.model ? { model: options.model } : {}),
     })
   },

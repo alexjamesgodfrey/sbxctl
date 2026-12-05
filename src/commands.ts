@@ -1,0 +1,108 @@
+/**
+ * Every command sbxctl has itself, as data. The help text is made from this list, `sbx commands
+ * --json` prints it, and the tests hold the guide for coding agents (src/skill) and the TUI's
+ * actions to it. A command that is not here does not exist for people or for agents, so adding
+ * one starts here (see AGENTS.md).
+ *
+ * Plugins add commands of their own, per profile (`commands` in core/plugin.ts); `sbx commands`
+ * lists those too.
+ */
+
+export type Group = "sandboxes" | "profiles" | "agents" | "elsewhere"
+
+export interface CommandInfo {
+  /** As typed after `sbx`: "up", "profile set", "preview rm". */
+  readonly name: string
+  /** Its arguments, as the help shows them. */
+  readonly args: string
+  readonly summary: string
+  readonly group: Group
+  /**
+   * What running it does. `read`: changes nothing, anywhere. `change`: changes a sandbox, the
+   * configuration or this machine. `interactive`: a screen for a person. `serve`: runs until it
+   * is stopped.
+   */
+  readonly effect: "read" | "change" | "interactive" | "serve"
+  /** `flag`: prints its result as JSON with --json. `always`: prints JSON whatever it is given. */
+  readonly json: "flag" | "always" | "no"
+}
+
+const GROUPS: ReadonlyArray<{ readonly id: Group; readonly title: string }> = [
+  { id: "sandboxes", title: "sandboxes" },
+  { id: "profiles", title: "profiles and configuration" },
+  { id: "agents", title: "for coding agents and scripts" },
+  { id: "elsewhere", title: "elsewhere" },
+]
+
+const command = (group: Group, effect: CommandInfo["effect"], json: CommandInfo["json"], usage: string, summary: string): CommandInfo => {
+  // The name is the words before the first argument: one in capitals, in brackets, or an option.
+  const words = usage.split(" ")
+  const at = words.findIndex((word) => /^[[A-Z-]/.test(word))
+  return { name: words.slice(0, at < 0 ? words.length : at).join(" "), args: at < 0 ? "" : words.slice(at).join(" "), summary, group, effect, json }
+}
+
+export const COMMANDS: ReadonlyArray<CommandInfo> = [
+  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--base-image REF] [--prebuilt-image ID] [--image-cmd CMD]... [--pair] [--no-open] [--json]", "create (in PROFILE) or wake"),
+  command("sandboxes", "change", "flag", "sleep NAME [--json]", "snapshot and stop"),
+  command("sandboxes", "change", "flag", "rm NAME [MORE...] [--force] [--keep-snapshot] [--json]", "delete sandboxes and what they registered"),
+  command("sandboxes", "read", "flag", "ls [--local] [--json]", "all sandboxes, every profile (shared ones: everyone's)"),
+  command("sandboxes", "read", "flag", "inspect NAME [--json]", "what runs in it: boot state, last setup run, T3 threads, containers"),
+  command("sandboxes", "read", "flag", "activity NAME [--json]", "what is in use in it, and whether it would sleep"),
+  command("sandboxes", "read", "flag", "url NAME [--json]", "where it and its published ports are reached"),
+  command("sandboxes", "read", "no", "logs NAME [-n LINES]", "boot, T3 and network logs"),
+  command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--base-image REF] [--prebuilt-image ID] [--image-cmd CMD]... [--json]", "what it would be made of"),
+  command("sandboxes", "change", "flag", "image build [--base-image REF] [--image-cmd CMD]... [--json]", "build a sandbox base image snapshot"),
+  command("sandboxes", "change", "flag", "image bake [--base-image REF] [--image-cmd CMD]... [--repo URL] [--branch B] [--setup-cmd CMD] [--json]", "bake a repo image snapshot"),
+  command("sandboxes", "change", "no", "run NAME -- COMMAND...", "run a command in a sandbox"),
+  command("sandboxes", "change", "no", "setup NAME", "re-run the setup scripts now"),
+  command("sandboxes", "change", "no", "pair NAME [--no-open]", "add it to this machine's apps again (T3, Rex)"),
+  command("sandboxes", "change", "flag", "preview [BRANCH] [--name N] [--pr N] [--pair] [--comment] [--no-open] [--json]", "a sandbox for one branch, at that branch's head"),
+  command("sandboxes", "read", "flag", "preview ls [--json]", "the previews"),
+  command("sandboxes", "change", "no", "preview rm NAME... | --closed", "remove previews: the named ones, or those of closed PRs"),
+  command("sandboxes", "interactive", "no", "tui", "sandboxes, profiles and their actions, in the terminal"),
+
+  command("profiles", "read", "flag", "profile ls [--json]", "the profiles, and which is the default"),
+  command("profiles", "read", "always", "profile show NAME", "one profile resolved, as JSON"),
+  command("profiles", "read", "flag", "profile settings NAME [--json]", "every setting, where it comes from, and which are yours to change"),
+  command("profiles", "change", "flag", "profile set NAME SECTION.KEY VALUE [--json]", "change a setting of yours (written to your config.toml)"),
+  command("profiles", "change", "flag", "profile unset NAME SECTION.KEY [--json]", "take a setting of yours out again"),
+  command("profiles", "change", "flag", "profile rm NAME [--json]", "remove one of your profiles"),
+  command("profiles", "read", "flag", "doctor [--json]", "check that a profile is ready"),
+  command("profiles", "read", "flag", "config path [--json]", "where the configuration and the state are"),
+  command("profiles", "read", "flag", "config check [--json]", "check the configuration without touching anything: settings sbx does not know, profiles that do not resolve"),
+  command("profiles", "change", "no", "trust [--base PROFILE] [--revoke]", "use this repo's sandbox config (.sbxctl/) on this machine"),
+
+  command("agents", "read", "no", "skill show [TOPIC]", "the guide for coding agents: how to drive sbx (topics: config)"),
+  command("agents", "read", "flag", "skill status [--project] [--json]", "whether the skill is installed in each agent"),
+  command("agents", "change", "flag", "skill setup [--agent A] [--project] [--dry-run] [--force] [--json]", "install the skill into the agents on this machine"),
+  command("agents", "change", "flag", "skill remove [--agent A] [--project] [--dry-run] [--json]", "take the skill out again"),
+  command("agents", "read", "flag", "commands [--json]", "every command, with those of the profile's plugins"),
+  command("agents", "read", "flag", "version [--json]", "which sbxctl this is"),
+
+  command("elsewhere", "serve", "no", "doorman [--port N]", "serve links that wake a sandbox when opened (on an always-on host)"),
+]
+
+const COLUMN = 64
+
+/** One command a line, as the help and `sbx commands` show it. */
+export const commandLine = (c: { readonly name: string; readonly args?: string; readonly summary: string }) => {
+  const usage = `${c.name}${c.args ? ` ${c.args}` : ""}`
+  return usage.length < COLUMN ? `  ${usage.padEnd(COLUMN)} ${c.summary}` : `  ${usage}\n  ${"".padEnd(COLUMN)} ${c.summary}`
+}
+
+export const helpText = (prog: string) =>
+  `usage: ${prog} [-p PROFILE] COMMAND ...\n\nSleepable cloud dev sandboxes for T3 Code and Rex\n` +
+  GROUPS.map(({ id, title }) => `\n${title}\n${COMMANDS.filter((c) => c.group === id).map(commandLine).join("\n")}\n`).join("") +
+  `\nA profile's plugins add commands of their own (secret github, ssh, browse ...): \`${prog} commands\` lists them.\n`
+
+/** The rows for a command as it was typed: the one it names, else every one that starts with its first word. */
+export const rowsFor = (words: ReadonlyArray<string>): ReadonlyArray<CommandInfo> => {
+  const exact = COMMANDS.filter((c) => c.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.name.length - a.name.length)
+  return exact.length ? [exact[0]!] : COMMANDS.filter((c) => c.name.split(" ")[0] === words[0])
+}
+
+/** How a command is used, as its own help and as what follows an option it does not have. */
+export const usageText = (prog: string, words: ReadonlyArray<string>): string => {
+  const rows = rowsFor(words)
+  return rows.length === 0 ? "" : rows.length === 1 ? `usage: ${prog} ${rows[0]!.name}${rows[0]!.args ? ` ${rows[0]!.args}` : ""}\n  ${rows[0]!.summary}\n` : `usage: ${prog} ...\n${rows.map(commandLine).join("\n")}\n`
+}

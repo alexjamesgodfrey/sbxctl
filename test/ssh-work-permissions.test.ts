@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { Registry, SandboxContext } from "../src/core/plugin.ts"
+import type { GuestContribution, Registry, SandboxContext } from "../src/core/plugin.ts"
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-work-perm-test-")))
 process.env.SBX_CONFIG_DIR = join(TMP, "config")
@@ -68,7 +68,7 @@ const makeSandboxContext = (): SandboxContext => ({
 
 describe("SSH /work permissions and boot umask", () => {
   test("bootFromStdin restores os.umask(0o022) after writing private /run/sbx files and before execv", () => {
-    const [, , script] = bootFromStdin()
+    const [, , script = ""] = bootFromStdin()
     const chmodIdx = script.indexOf("os.chmod(path,int(m.decode(),8))")
     const umaskIdx = script.indexOf("os.umask(0o022)")
     const execIdx = script.indexOf("os.execv(")
@@ -85,8 +85,8 @@ describe("SSH /work permissions and boot umask", () => {
 
   test("ssh plugin schedules ssh-work-share after base repos clone step with explicit ACL mask m::rwX", async () => {
     const ctx = makeSandboxContext()
-    const baseGuest = await base().guest?.(ctx)
-    const sshGuest = await ssh().guest?.(ctx)
+    const baseGuest = (await base().guest?.(ctx)) as GuestContribution | undefined
+    const sshGuest = (await ssh().guest?.(ctx)) as GuestContribution | undefined
 
     const reposStep = baseGuest?.steps?.find((step) => step.kind === "boot" && step.name === "repos")
     const sshBootStep = sshGuest?.steps?.find((step) => step.kind === "boot" && step.name === "ssh")
@@ -97,7 +97,7 @@ describe("SSH /work permissions and boot umask", () => {
     expect(reposStep).toBeDefined()
     expect(sshBootStep).toBeDefined()
     expect(shareWorkStep).toBeDefined()
-    expect(shareWorkStep!.order).toBeGreaterThan(reposStep!.order)
+    expect(shareWorkStep!.order!).toBeGreaterThan(reposStep!.order!)
     expect(sshBootStep!.script).toContain("setfacl -R -m g:sbx:rwX -m m::rwX -m d:g:sbx:rwX /work")
     expect(shareWorkStep!.script).toContain("setfacl -R -m g:sbx:rwX -m m::rwX -m d:g:sbx:rwX /work")
     expect(reposStep!.script).toContain("umask 002")

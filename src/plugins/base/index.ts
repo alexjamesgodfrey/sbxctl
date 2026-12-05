@@ -34,7 +34,7 @@ export const setupFiles = (ctx: ProfileContext, sandbox: SandboxInfo): GuestFile
 
 export const base = (): SandboxPlugin => ({
   id: "base",
-  kind: "feature",
+  kind: "core",
   doctor: (ctx): Finding[] => {
     const profile = join(ctx.profile.dir, "setup.sh")
     const reposDir = join(ctx.profile.dir, "repos")

@@ -22,7 +22,7 @@ export const sessions = (options: SessionsOptions = {}): SandboxPlugin => {
 
   return {
     id: "sessions",
-    kind: "feature",
+    kind: "tool",
     requires: ["volumes"],
     sandbox: () => ({
       volumes: [{ name: volume, mountPath, version: 2 }],

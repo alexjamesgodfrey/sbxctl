@@ -12,7 +12,7 @@ import stop from "./guest/stop.sh" with { type: "text" }
 
 export const docker = (): SandboxPlugin => ({
   id: "docker",
-  kind: "feature",
+  kind: "tool",
   requires: ["runtime.vm"],
   image: () => [fileStep("docker", 62, [{ path: "/opt/sbx/docker.sh", content: dockerSh, mode: "755" }], ["RUN bash /opt/sbx/docker.sh install"])],
   sandbox: () => ({ runtime: "vm" }),

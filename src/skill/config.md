@@ -1,0 +1,254 @@
+# sbx: the configuration
+
+How sbxctl's configuration is laid out, every setting, and how to change it safely. Read
+`sbx skill show` first for the commands.
+
+## Where it is
+
+```sh
+sbx config path --json
+```
+
+prints `configDir` (the person's configuration, `~/.config/sbx` unless `SBX_CONFIG_DIR` says
+otherwise), `files` (the configuration files in effect here, each `whose`: `yours` or `repo`),
+`configToml` (the file to write when there is none yet), `profilesDir` and `stateDir`.
+
+There are two forms, and a machine uses one:
+
+- **`config.toml`**: settings as data. This is the form to write, and the one `sbx profile set`
+  changes.
+- **`sbxctl.config.ts`**: configuration as code, for plugins of the person's own, another
+  provider, or local Docker. When it exists it is used and `config.toml` is ignored. `sbx profile
+  set` refuses it: edit the code. It is a program the person wrote, so change it only as asked.
+
+A repo can carry a config of its own, `<repo>/.sbxctl/config.toml` (or `config.ts`), with
+`.sbxctl/setup.sh` next to it. It is read only after the person ran `sbx trust` in that repo.
+**Never run `sbx trust` yourself**, and say so when you changed a file under `.sbxctl/`: sbx may
+ask the person to trust it again.
+
+## The loop for any change
+
+```sh
+sbx config check --json     # before: what is there, and is it in order
+# ... change it: `sbx profile set`, or edit the file
+sbx config check --json     # after: exit 0 and "ok": true, or `problems` to fix
+sbx doctor -p NAME --json   # then, for what only the provider can say: credentials, secrets
+```
+
+`config check` touches nothing and needs no network. It exits 1, with `"ok": false`, whenever
+`problems` has anything in it, warnings included. It reports there:
+
+- `level: "error"`: a file that is not valid TOML, a profile that does not resolve (`profile`
+  says which, `message` says what is missing), a `default_profile` that names no profile.
+- `level: "warning"`: a section or key sbx does not know (`setting` says which, and `message`
+  often has `Did you mean ...?`). An unknown key is not an error for sbx itself, which ignores
+  it, so a typo does nothing in silence. Treat every warning as something to fix: set the key
+  that was meant, and take the mistyped one out with `sbx profile unset NAME SECTION.KEY`.
+
+A repo's config that is not trusted on this machine is not a problem: `files` lists it with
+`trust` (`new`, or `changed` since it was trusted), and its profiles are simply not read.
+
+`doctor` does talk to the provider, and exits 1 while anything is to fix. A finding with
+`level: "fix"` has a `fix` field: often a command for the person, such as
+`sbx secret github -p work`. What it finds is about the profile's accounts, not about your
+edit: when the same finding was there before your change, say so and leave it to the person.
+
+## The layout of config.toml
+
+```toml
+default_profile = "work"              # the profile commands use without -p
+
+[defaults.ssh]                        # [defaults.SECTION]: shared by every profile
+enabled = true
+
+[profiles.work.modal]                 # [profiles.NAME.SECTION]: one profile's own; these win
+profile = "acme"
+
+[profiles.work.sandbox]
+repo = "acme/app"
+memory = 16384
+```
+
+A setting's value is, in order: the built-in default, then `[defaults.SECTION]`, then
+`[profiles.NAME.SECTION]`. `sbx profile settings NAME --json` shows each setting with the value
+in effect and `from`: `default`, `your defaults`, `yours`, or for a repo's profile `repo`.
+
+A profile's name is lowercase letters, digits and dashes, 20 at most. A profile needs two
+things, and `config check` says which is missing:
+
+1. **A provider.** `[profiles.NAME.modal] profile = "..."` (a profile in `~/.modal.toml`), or
+   `[profiles.NAME.exe] ssh_key = "..."`. A team keeps the provider's credentials in one place
+   instead: `secret = "..."` in `[modal]` or `[exe]` names a secret of the profile's secret
+   provider, `[profiles.NAME.secrets]` (`provider = "aws"`, the default, or `"1password"`), which
+   each person reads with their own sign-in there. `sbx profile show NAME` says where a
+   profile's credentials come from. 1Password asks the person to approve a read, so what it gave
+   is kept on their machine for `secrets.keep_hours` (12); do not set that to 0 for them, and a
+   command that waits on 1Password is waiting for the person, not stuck. When a command says that
+   1Password "asked for approval earlier and nobody gave it", do not retry: ask the person to run
+   `sbx doctor -p NAME` in a terminal and approve there. With both, `provider = "modal"` or `"exe"` at the
+   profile's top level says which.
+2. **A network.** Exactly one of `[tailscale] enabled = true` (with `tailnet`) and
+   `[ssh] enabled = true`.
+
+Everything else has a default. These are on unless turned off: Claude Code (`[claude]`),
+Codex (`[codex]`), Neovim with lazygit (`[editor] lazyvim`), T3 (`[t3]`), Rex (`[rex]`), idle
+sleep (`[sleep]`). These are off unless turned on: `[github]`, `[aws]`, `[browse]`, the Codex
+desktop app (`[codex_app]`), co-author trailers (`[coauthors]`), `[antigravity]`, `[t3_runtime]`,
+`[sessions]`, `[cache]`, Docker (`[sandbox] docker`).
+
+Some settings had another name before: `agents.codex` is `codex.enabled` now, `agents.claude` is
+`claude.enabled`, `welcome.codex_model` and `welcome.claude_model` are `codex.model` and
+`claude.model`, `models.codex_auth` and `models.openai_secret` are `codex.auth` and
+`codex.secret`, and `aws_secret`, `aws_region` and `aws_profile` of `[modal]` and `[exe]` are
+`secret` there and `region` and `profile` of `[secrets]`. A file that uses the old names still
+works and `config check` passes it. Write today's names; `sbx profile set` given an old one
+writes today's, takes the old one out of the file, and says so.
+
+## Changing one setting
+
+```sh
+sbx profile set NAME SECTION.KEY VALUE
+sbx profile unset NAME SECTION.KEY
+```
+
+- `SECTION.KEY` is a key from the tables below, such as `sandbox.memory`. At the profile's top
+  level there is no section: `sbx profile set NAME shared true`.
+- With `--json` it prints `{ profile, setting, value, changed, file, copy }`: `changed` is false
+  when the setting already had that value, and `copy` is where the old file was kept.
+- `VALUE` is read as TOML when it is TOML: `true`, `16384`, `'["pane:dev"]'`,
+  `'[{ name = "web", port = 3000 }]'`. Anything else is taken as text, so `sbx profile set work
+  sandbox.repo acme/app` needs no quotes of its own. Quote a list or a table for the shell. A
+  value that starts with a dash goes after `--`: `sbx profile set work sleep.load -- -1`.
+- It writes `[profiles.NAME.SECTION]` in the person's `config.toml`, leaves the rest of the file
+  as written (comments, order), and keeps the old file beside it as `config.toml.bak-<time>`.
+- `set` refuses a key that is not a setting, so a typo fails here instead of passing. `unset`
+  takes any key, which is how a mistyped one already in the file is removed.
+- A repo's own table is set whole, under the repo's name:
+  `sbx profile set NAME repo.app '{ panes = [{ label = "dev", command = "./dev.sh" }] }'`.
+- Anything deeper (`[profiles.NAME.mcp.servers.X]`, `[profiles.NAME.preview.repo.X]`) and
+  anything outside one profile (`default_profile`, `[defaults.*]`, a new profile) is not for
+  `profile set`: edit the file, then `sbx config check --json`. Keep a copy of the file beside
+  it first, as `profile set` does, and keep its comments and order.
+
+`sbx profile set` also works for a repo's profile: what it writes is the person's own layer for
+that profile, in their own `config.toml`, never the repo's file. In a **shared** repo profile
+only what touches the person's own machine can be set that way: {{machine_only}}. The rest is
+the repo's: change `.sbxctl/config.toml` in the repo, as a change to the repo like any other.
+
+## When a change takes effect
+
+- On the next command: everything read on the broker host (which profile is the default, `rex.app`,
+  `t3.app`, `browse.lend`).
+- On a sandbox's next wake (`sbx sleep NAME`, then `sbx up NAME --no-open`): sizing, ports,
+  panes, the sleep rule, agents, MCP servers, a plugin turned on or off. A plugin turned on
+  installs what it needs on that wake.
+- For sandboxes made afterwards only: `sandbox.image`.
+- A profile with no sandboxes yet has nothing to wake: the next `sbx up` makes one as configured.
+- `sbx setup NAME` runs the setup scripts again in an awake sandbox, without a restart.
+
+## Things to write by hand
+
+A first profile. Ask the person for the provider account and the network; do not guess them.
+
+```toml
+default_profile = "work"
+
+[profiles.work.modal]
+profile = "acme"                       # a profile in ~/.modal.toml
+
+[profiles.work.ssh]
+enabled = true                         # or [profiles.work.tailscale] enabled = true, tailnet = "name.ts.net"
+
+[profiles.work.sandbox]
+repo = "acme/app"
+```
+
+Terminals a repo needs while it is worked on, started on every boot, each a shell in the repo's
+directory with the command typed in. `app` is the repo's directory name under `/work`: the last
+part of its name, so `acme/app` is `app`. (Also
+`sbx profile set work repo.app '{ panes = [...] }'`.)
+
+```toml
+[profiles.work.repo.app]
+panes = [{ label = "dev", command = "./dev.sh" }]
+```
+
+Ports people open from outside a sandbox (also `sbx profile set work sandbox.ports '[...]'`):
+
+```toml
+[profiles.work.sandbox]
+ports = [{ name = "web", port = 3000 }, { name = "api", port = 8080 }]
+```
+
+MCP servers for the agents in sandboxes:
+
+```toml
+[profiles.work.mcp.servers.tools]      # a program the agent starts; it must be installed in the sandbox
+command = "tools-mcp"
+args = ["--stdio"]
+
+[profiles.work.mcp.servers.linear]     # an HTTP server whose token stays outside the sandbox
+url = "https://mcp.linear.example/mcp"
+secret = "sbx-linear"                  # a provider secret; $LINEAR_TOKEN is one of its keys
+headers = { Authorization = "Bearer $LINEAR_TOKEN" }
+```
+
+A token for any other service, added to its requests outside the sandbox:
+
+```toml
+[[profiles.work.egress.header]]
+domain = "api.example.com"
+secret = "example-api"
+headers = { Authorization = "Bearer $TOKEN" }
+```
+
+To keep a sandbox awake through a long job that nothing else notices:
+
+```toml
+[profiles.work.sleep]
+keep_awake = [{ name = "training", command = "pgrep -f train.sh" }]   # awake while the command exits 0
+# or: load = 1.5                                                       # awake while the load average is at least this
+```
+
+The sleep rule is given to a sandbox when it wakes, so set this first, then wake the sandbox,
+then start the job.
+
+What counts as use, for the sleep rule (`sleep.ignore` names these; `sbx activity NAME --json`
+lists the ones a sandbox has): `claude` and `codex` (the agent is working), `t3` (a thread is
+running), `pane:<label>` (a repo pane, by the label it has in `[repo.<repo>] panes`), `tty:<N>`
+(any other terminal), `port:<name>` (someone is connected to a published port), `load`, and the
+names of your own `keep_awake` conditions. A trailing `*`
+matches any ending: `"pane:*"`.
+
+What a sandbox needs installed goes in a setup script, which sbx runs as root in the sandbox on
+every boot. Write each step so that it is skipped once done:
+
+- the person's own, for every sandbox of a profile: `<profilesDir>/NAME/setup.sh`
+- the person's own, for one repo: `<profilesDir>/NAME/repos/<repo>/setup.sh`
+- a repo's, for everyone who uses it: `<repo>/.sbxctl/setup.sh`
+
+`sbx setup SANDBOX` runs them now and prints the log; its exit status is the scripts'. What is
+slow and rarely changes goes in `sandbox.image` instead, as Dockerfile commands.
+
+## What stays with the person
+
+- **Credentials.** `sbx secret github`, `sbx secret openai`, `sbx secret models` and
+  `sbx secret aws` read a secret from stdin and store it with the provider. Tell the person the
+  command; do not ask for the token and do not put one in a file. A secret that a setting only
+  names (`secret = "..."` of an MCP server or an egress header) is one the person creates with
+  the provider's own tool, under that name, with the keys the headers use: on Modal,
+  `modal secret create NAME KEY=value --env ENVIRONMENT`. When you were handed a token, do not
+  write it anywhere: name the secret in the config and give the person that command to run.
+- **Cloud accounts.** `sbx init` and `sbx aws-setup` create a certificate authority and an AWS
+  role. The tailnet's policy and OAuth client are set up in Tailscale's console.
+- **Trust.** `sbx trust`, for a repo's config.
+- **Their apps.** `t3.app`, `rex.app`, `browse.lend` decide what sbx does to the person's own
+  machine: change them when asked.
+
+## Every setting
+
+At a profile's top level: `shared` (true: its sandboxes are kept with the provider, so everyone
+who uses the profile sees and wakes the same ones), `extends` (in a repo's config only: the
+profile of the person's own that it builds on) and `provider` (`"modal"` or `"exe"`).
+
+{{settings}}

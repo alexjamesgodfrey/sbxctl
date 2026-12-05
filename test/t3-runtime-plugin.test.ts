@@ -14,6 +14,7 @@ const { makeEngine } = await import("../src/core/engine.ts")
 const { resolveProfile } = await import("../src/core/config.ts")
 const { Store } = await import("../src/core/state.ts")
 const { tomlRoot } = await import("../src/core/toml.ts")
+const { ssh } = await import("../src/plugins/ssh/index.ts")
 const { t3Runtime, buildT3RuntimeImageStep } = await import("../src/plugins/t3-runtime/index.ts")
 const { fakeProvider } = await import("./fake-provider.ts")
 
@@ -67,7 +68,7 @@ describe("t3-runtime plugin", () => {
     const provider = fakeProvider()
     const profile = resolveProfile("a", {
       provider: provider.definition,
-      plugins: [plugin],
+      plugins: [ssh(), plugin],
     })
     const store = new Store(":memory:")
     const engine = await Effect.runPromise(makeEngine(profile, store).pipe(Effect.provide(provider.layer)))

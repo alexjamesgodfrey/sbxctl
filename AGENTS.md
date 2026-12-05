@@ -1,0 +1,57 @@
+# Working on sbxctl
+
+For whoever changes this repo, person or coding agent.
+
+```sh
+bun install
+bun test               # everything; needs nothing but Bun
+bunx tsc --noEmit      # types
+bun src/cli.ts ...     # this checkout, in place of `sbx`
+```
+
+`SBX_CONFIG_DIR` and `SBX_STATE_DIR` point it at another configuration and state than the real
+ones. If `sbx` on this machine was installed with `bun link`, it **is** this checkout: work in a
+git worktree, or a half-made change is what every `sbx` on the machine runs.
+
+README.md says what sbxctl does, docs/plugins.md how to extend it, TESTING.md how to try it for
+real. Write in the plain words those use.
+
+## sbxctl is driven by agents as much as by people
+
+A person uses `sbx` and `sbx tui`; a coding agent uses `sbx` with `--json`, taught by the guide
+that ships in it (`sbx skill show`, from `src/skill/`). Both must be able to do everything. What
+keeps that true is below, and `test/agent-native.test.ts` fails when one of these is skipped.
+
+1. **A command starts as a row in `src/commands.ts`.** The help, `sbx commands --json` and the
+   tests come from that table. Then handle it in `src/cli-main.ts`.
+2. **A command that reads something prints it as JSON with `--json`:** one document on stdout,
+   nothing else there. One that changes something should print what it did the same way. What a
+   person reads while it works goes to stderr (`say`). A failure is `sbx: <why, and what to run
+   instead>` on stderr and exit 1; an option that does not exist is refused (exit 2), never
+   passed over. Parse arguments strictly (`values({...})`, `parseArgs` with `strict: true`).
+3. **Nothing prompts.** A command that needs an answer takes it as an option or on stdin, or
+   fails and says which. Only `sbx tui` is interactive.
+4. **The TUI adds nothing of its own.** An action there is an `sbx` command
+   (`src/tui/actions.ts`), and what it shows is read through a command with `--json` or through
+   the same function that command prints (`src/core/report.ts`, `src/core/inspect.ts`).
+5. **A setting gets a line in `src/core/settings.ts`** saying what it is for. That line is what
+   `sbx profile settings --json`, `sbx config check` and the guide's reference are made from.
+6. **The guide says it.** `src/skill/guide.md` is what an agent reads first: a new command goes
+   in its table, a new TUI key in the TUI table, a plugin's command in the plugin table.
+   `src/skill/config.md` is the reference for the configuration; its table of settings is
+   generated. Say there what an agent must not do by itself as well as what it can.
+7. **What is installed into agents is only a stub** (`src/skill/install.ts`) that points at
+   `sbx skill show`. Keep the guide out of it, so that updating sbxctl updates what agents know.
+   When the stub's own text has to change, raise `STUB_VERSION`.
+8. **Only `sbx skill setup` installs it, and only a person asks for that.** No other command, no
+   plugin and no install script writes into a coding agent's configuration; `sbx doctor` reads
+   whether the skill is there and says so, no more. The guide tells agents the same.
+
+## When what agents are told changes, try it with agents
+
+The tests check that the guide names everything. They cannot check that an agent that has only
+the guide does the right thing. After a change to `src/skill/`, to a command's output or to an
+error message, run the tasks in `test/agent/scenarios.md` with fresh agents in a scratch world
+(`test/agent/scratch.sh`; TESTING.md, "With a coding agent"), on a small model as well as a large
+one. What an agent got wrong, guessed or could not find is a defect in the guide or in the
+command, not in the agent: fix it there, and run the task again.

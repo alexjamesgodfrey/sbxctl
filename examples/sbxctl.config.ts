@@ -4,7 +4,7 @@
 // It needs no package.json: `import ... from "sbxctl"` resolves to the sbxctl that is running.
 // Nothing is on by default here: a profile has exactly the plugins you list (plus the base every
 // sandbox has: the image, the repos and the setup scripts).
-import { aws, claude, codex, defineConfig, docker, github, modal, models, nvim, rex, sleep, t3, tailscale } from "sbxctl"
+import { aws, claude, codex, defineConfig, docker, github, lazyvim, modal, models, rex, sleep, t3, tailscale } from "sbxctl"
 // A plugin of your own, from a file next to this one or from an npm package (docs/plugins.md):
 // import { dotfiles } from "./plugins/dotfiles/index.ts"
 
@@ -28,7 +28,7 @@ export default defineConfig({
       // Agents in the order of the first-boot layout, top to bottom.
       codex(),
       claude(),
-      nvim(),
+      lazyvim(),
       // T3 before Rex: clients are introduced in this order.
       t3(),
       rex(),
@@ -78,6 +78,6 @@ export default defineConfig({
 // To vary a shared plugin per profile (say, Codex with an API key in one of them), take it out of
 // `defaults` and build the lists with ordinary code:
 //
-//   const shared = (agents: SandboxPlugin[]) => [tailscale({ tailnet: "example.ts.net" }), ...agents, nvim(), t3(), rex(), sleep()]
+//   const shared = (agents: SandboxPlugin[]) => [tailscale({ tailnet: "example.ts.net" }), ...agents, lazyvim(), t3(), rex(), sleep()]
 //   work:     { plugins: [...shared([codex({ auth: "api-key" })]), github()] }   // then `sbx secret openai -p work`
 //   personal: { plugins: [...shared([codex(), claude()]), github()] }

@@ -7,7 +7,7 @@
  */
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { GuestContribution, Instance, ProfileContext, SandboxContext } from "../src/core/plugin.ts"
@@ -209,6 +209,32 @@ describe.skipIf(!has("timeout", "1", "true"))("the activity report", () => {
     const script = moved(join(CORE, "activity.sh"), root).replaceAll("/dev/pts", join(root, "pts"))
     const lines = spawnSync("bash", ["-c", script], { encoding: "utf8" }).stdout.trim().split("\n")
     expect(lines.map((l) => l.split(" ")[0]).sort()).toEqual(["pane:dev", "tty:0"])
+  })
+})
+
+// ---------------------------------------------------------------- an agent's probe
+
+// GNU find's -printf, which a sandbox has; a Mac's own find doesn't.
+describe.skipIf(!has("find", "/", "-maxdepth", "0", "-printf", ""))("Codex's probe", () => {
+  const probe = (sessions: Record<string, number>) => {
+    const root = sandboxRoot()
+    for (const [path, at] of Object.entries(sessions)) {
+      mkdirSync(join(root, path, ".."), { recursive: true })
+      writeFileSync(join(root, path), "")
+      utimesSync(join(root, path), at, at)
+    }
+    const script = readFileSync(join(import.meta.dir, "../src/plugins/codex/guest/activity.sh"), "utf8").replaceAll("/root/", `${root}/root/`).replaceAll("/home/", `${root}/home/`)
+    return spawnSync("bash", ["-c", script], { encoding: "utf8" }).stdout
+  }
+
+  test("the newest session counts, the sandbox's own or a person's (an app that runs Codex as them)", () => {
+    const [own, person] = ["root/.codex/sessions/2026/12/04/rollout-a.jsonl", "home/alice/.codex/sessions/2026/12/04/rollout-b.jsonl"]
+    expect(probe({ [own]: 1_700_000_500 })).toBe("1700000500\n")
+    expect(probe({ [person]: 1_700_000_900 })).toBe("1700000900\n")
+    expect(probe({ [own]: 1_700_000_500, [person]: 1_700_000_900, "home/bob/.codex/sessions/rollout-c.jsonl": 1_700_000_700 })).toBe("1700000900\n")
+    expect(probe({ [own]: 1_700_000_900, [person]: 1_700_000_500 })).toBe("1700000900\n")
+    // Only sessions: a person's other files say nothing about Codex.
+    expect(probe({ "home/alice/.codex/config.toml": 1_700_000_900, "home/alice/notes.jsonl": 1_700_000_900 })).toBe("")
   })
 })
 

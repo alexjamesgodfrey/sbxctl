@@ -1,0 +1,224 @@
+/**
+ * What each setting of a `config.toml` profile is for, in a line: the words next to the defaults
+ * in core/toml.ts (`DEFAULTS`). `sbx profile settings NAME --json` gives them as `about`, the
+ * guide for coding agents lists them (`sbx skill show config`), and `sbx config check` uses the
+ * same list to tell a setting sbx knows from a typo.
+ *
+ * A setting added to DEFAULTS without a line here fails the tests (test/agent-native.test.ts),
+ * so the list cannot fall behind.
+ */
+import { DEFAULTS, todaysName } from "./toml.ts"
+
+/** By "section.key". */
+export const ABOUT: Readonly<Record<string, string>> = {
+  "secrets.provider": "where the sandbox provider's own credentials are kept when they are not on each person's machine: \"aws\" (Secrets Manager, read with the aws CLI) or \"1password\" (an item, read with the op CLI). [modal] secret and [exe] secret name a secret in it",
+  "secrets.region": "for \"aws\": the region the secret is in",
+  "secrets.profile": "for \"aws\": the local AWS profile that reads it, when it is not your default sign-in (yours, per machine)",
+  "secrets.vault": "for \"1password\": the vault the item is in",
+  "secrets.account": "for \"1password\": which of your accounts, when you have several (yours, per machine)",
+  "secrets.keep_hours": "for \"1password\", which asks you to approve each time it is read: how many hours what was read is kept on your machine, in a file only you can read, before it is asked again. 0: never kept, and asked every time (yours, per machine)",
+
+  "modal.profile": "Modal credentials: a profile in ~/.modal.toml. This or secret makes Modal the provider",
+  "modal.secret": "Modal credentials for a team: a secret of the profile's secret provider ([secrets]) with the fields token_id and token_secret, read with each person's own sign-in there",
+  "modal.workspace": "the Modal workspace's name, for people; nothing is looked up with it",
+  "modal.environment": "the Modal environment the sandboxes, secrets and registry live in",
+  "modal.app": "the Modal app instances are created in. The AWS role's trust policy names it: change with care",
+
+  "exe.ssh_key": "exe.dev credentials: a private key file whose public half is registered with the account. This or secret makes exe.dev the provider",
+  "exe.secret": "exe.dev credentials for a team: a secret of the profile's secret provider ([secrets]) with the field ssh_key",
+  "exe.app": "what the profile's VMs are grouped under (their tag)",
+  "exe.placement": "\"standalone\" (a sandbox's VM is billed while it is awake) or \"pool\"",
+  "exe.pool": "the pool for placement \"pool\" and for sbx's own small VMs",
+  "exe.disk": "disk size of a sandbox's VM, e.g. \"50GB\"; \"\" is the account's default",
+  "exe.llm": "exe.dev's model gateway: false takes it off every VM of the account, true gives it to each sandbox, \"\" leaves the account as it is",
+
+  "sandbox.t3_version": "the T3 server in sandboxes: \"auto\" matches the T3 desktop app on this machine, or an exact npm version of t3",
+  "sandbox.cpu": "CPUs of a sandbox",
+  "sandbox.memory": "memory of a sandbox, in MiB",
+  "sandbox.timeout_hours": "the provider's lifetime limit: how long a sandbox stays awake at a stretch (Modal; exe.dev has none)",
+  "sandbox.idle_minutes": "minutes without use before a sandbox sleeps; [sleep] idle_minutes wins when it is set",
+  "sandbox.keep_snapshots": "snapshots kept per sandbox",
+  "sandbox.region": "where sandboxes run; \"\" is the provider's choice (refused on exe.dev)",
+  "sandbox.runtime": "\"\" is the provider's default (gVisor on Modal); \"vm\" is a full virtual machine with its own kernel",
+  "sandbox.docker": "Docker Engine in every sandbox. Needs, and selects, runtime \"vm\"",
+  "sandbox.repo": "the main repo for `sbx up NAME` without --repo: \"owner/name\" on GitHub or a git URL",
+  "sandbox.repos": "repos cloned next to it into /work, each its own T3 project",
+  "sandbox.ports": "what people open from outside a sandbox: [{ name = \"web\", port = 3000 }]. serve = false: the app publishes the port itself; local = N: the app listens on another loopback port",
+  "sandbox.base_image": "custom base image ref or prebuilt snapshot ID (\"\" uses python:3.12-slim-bookworm)",
+  "sandbox.prebuilt_image": "true when base_image is an already-built snapshot ID that skips sbxctl image layers",
+  "sandbox.image": "Dockerfile commands (RUN, ENV, WORKDIR, ARG, SHELL, USER) added to the sandbox image: slow installs, done once. Only new sandboxes get them",
+
+  "tailscale.enabled": "the network is Tailscale: each sandbox joins your tailnet. A profile has exactly one of [tailscale] and [ssh]",
+  "tailscale.tailnet": "your tailnet's MagicDNS suffix, \"<name>.ts.net\"",
+  "tailscale.tag": "the tag sandboxes join with; \"\" is tag:<profile>-sandbox",
+  "tailscale.hostname_prefix": "what goes before a sandbox's name on the tailnet; unset is \"<profile>-\"",
+  "tailscale.oauth_file": "the Tailscale OAuth client that mints keys; \"\" is <config dir>/tailscale-oauth.json",
+
+  "ssh.enabled": "the network is plain ssh through the provider's proxy: nothing to install, nothing public (what a team needs)",
+  "ssh.relay_port": "the port of the ssh relay inside a sandbox",
+
+  "codex.enabled": "Codex in sandboxes",
+  "codex.model": "the model Codex starts with, in its first-boot pane and thread",
+  "codex.auth": "\"proxy\" (Codex through the model proxy, see [models]) or \"api-key\" (straight to OpenAI, the key added at the egress)",
+  "codex.secret": "the provider secret holding the OpenAI key for auth \"api-key\" (`sbx secret openai`)",
+
+  "claude.enabled": "Claude Code in sandboxes",
+  "claude.model": "the model Claude starts with, in its first-boot pane and thread",
+
+  "antigravity.enabled": "Antigravity CLI (`agy`) in sandboxes",
+
+  "extra_tailnet.name": "a second tailnet, only for Tailscale SSH to hosts there; setting the name turns it on",
+  "extra_tailnet.tag": "the tag sandboxes join that tailnet with",
+  "extra_tailnet.oauth_file": "that tailnet's OAuth client",
+  "extra_tailnet.ssh": "hosts to reach: [{ alias, host, user }], each a Host in the sandbox's ~/.ssh/config",
+
+  "models.anthropic_base_url": "your model proxy, as Claude reaches it",
+  "models.openai_base_url": "your model proxy, as Codex reaches it",
+  "models.tailnet_forwards": "\"host:port\" of a proxy on the tailnet, to make reachable inside sandboxes (needs [tailscale])",
+  "models.key_secret": "for a proxy at a public address: the provider secret whose key is added to requests at the egress (`sbx secret models`)",
+
+  "editor.lazyvim": "Neovim in sandboxes with lazygit next to it (`lg`), and the editor pane of the first-boot layout; LazyVim's starter when this machine has no nvim config",
+  "editor.nvim_version": "the Neovim release installed",
+  "editor.lazygit_version": "the lazygit release installed",
+  "editor.nvim_config": "your Neovim config on this machine, copied in on every boot",
+
+  "t3.enabled": "a T3 server in sandboxes",
+  "t3.app": "false: leave T3 Code on this machine alone (no pairing); sandboxes keep their T3 server (yours, per machine)",
+  "t3.auto_pair": "open the pairing link in T3 Code when a sandbox is made; false only prints it (yours, per machine)",
+  "t3.auto_confirm": "click Confirm in T3 Code's pairing prompt through macOS accessibility (yours, per machine)",
+
+  "t3_runtime.enabled": "bake a stripped T3 server runtime and pre-migrated SQLite template into the base image, pre-started over ssh (conflicts with [t3])",
+  "t3_runtime.version": "the T3 server version baked by t3_runtime: \"auto\" matches the local T3 desktop app, or an exact semver",
+  "t3_runtime.strip_client": "replace bundled client assets with a minimal stub in the baked T3 runtime so image layers stay small",
+  "t3_runtime.prestart": "pre-start the baked T3 server during ssh account setup in parallel with repo cloning",
+  "t3_runtime.release_base_url": "override base URL for downloading T3 server release archives",
+
+  "repo.<repo>.panes": "per repo (its directory name under /work): terminals started on every boot, [{ label = \"dev\", command = \"./dev.sh\" }]",
+
+  "preview.idle_minutes": "minutes without use before a preview sleeps; 0 is the profile's",
+  "preview.ports": "the ports a preview publishes, in place of [sandbox] ports",
+  "preview.wake_url": "where `sbx doorman` runs, for links that wake a sleeping preview",
+  "preview.repo.<repo>.panes": "panes of a preview, in place of the repo's own",
+
+  "welcome.enabled": "the first-boot welcome: a Rex session laid out for the sandbox, and a prompt sent to each agent",
+  "welcome.prompt": "what each agent is sent on first boot",
+  "welcome.threads": "a first T3 thread per agent",
+
+  "github.enabled": "GitHub access: a token added to requests outside the sandbox (`sbx secret github`)",
+  "github.secret": "the provider secret holding the token",
+  "github.per_person": "everyone acts on GitHub as themselves (their `gh auth token`), swapped in at the edge; needs [aws]",
+
+  "git.name": "commit author in sandboxes; \"auto\" is this machine's git config --global (yours, per machine)",
+  "git.email": "commit author's email; \"auto\" is this machine's git config --global (yours, per machine)",
+
+  "aws.enabled": "AWS access: an edge sidecar re-signs requests with a role's credentials, so no key is in the sandbox",
+  "aws.role_arn": "the role sandboxes act with; `sbx aws-setup` creates it and prints this",
+  "aws.secret": "the provider secret for static keys, when there is no role (`sbx secret aws`)",
+  "aws.region": "the default AWS region in sandboxes",
+  "aws.intercept": "the domains routed through the edge",
+
+  "edge.ca_secret": "the provider secret holding the edge's certificate authority (`sbx init`)",
+  "edge.memory": "memory of the edge sidecar, in MiB",
+
+  "rex.enabled": "a Rex server in sandboxes",
+  "rex.cli": "the rex CLI on this machine (yours, per machine)",
+  "rex.port": "the port Rex is published on, on a sandbox's tailnet name",
+  "rex.icon": "the icon sandboxes get in Rex.app (yours, per machine)",
+  "rex.channel": "the release channel of the Rex server installed in sandboxes",
+  "rex.app_relaunch": "quit and relaunch Rex.app when its host list changes, which is how it learns of a sandbox (yours, per machine)",
+  "rex.app": "false: leave Rex.app on this machine alone; sandboxes keep their Rex server (yours, per machine)",
+
+  "codex_app.enabled": "the Codex desktop app on this machine gets each sandbox as a remote connection, its repos as project folders; needs [ssh] and [codex] (yours, per machine)",
+
+  "coauthors.enabled": "a commit made by the sandbox's shared account (T3, Rex, an agent) names the people connected at that moment, each in a Co-authored-by trailer; needs [ssh]",
+
+  "egress.header": "tokens for other services, added outside the sandbox: [[profiles.P.egress.header]] with domain, secret and headers = { Authorization = \"Bearer $TOKEN\" }",
+
+  "mcp.servers": "MCP servers for every agent, one table each, [profiles.P.mcp.servers.NAME]: command (with args, env), or url (with headers, and secret to add them outside the sandbox)",
+
+  "browse.enabled": "the agents use a person's real browser, lent from that person's machine over ssh; needs [ssh]",
+  "browse.version": "the release of browse that sandboxes get; \"\" is the one current when their image was built",
+  "browse.lend": "which sandboxes this machine's browser is lent to: \"own\" (the ones you made), \"all\" or \"off\" (yours, per machine)",
+  "browse.context": "which relay of yours is lent, see `sbx browse context add`; \"\" is the machine's own (yours, per machine)",
+
+  "sessions.enabled": "mount a persistent shared volume for mirroring T3 Code sessions across sandboxes",
+  "sessions.volume": "provider volume name used to store shared T3 Code sessions",
+  "sessions.mount_path": "mount path inside sandboxes for the shared sessions volume",
+
+  "cache.enabled": "mount a persistent shared volume for zstd-compressed runtime bundles, package caches, and git mirrors",
+  "cache.volume": "provider volume name used for the shared startup cache volume",
+  "cache.mount_path": "mount path inside sandboxes for the shared cache volume",
+  "cache.git_mirrors": "warm bare git object mirrors in the cache volume after boot for faster branch clones",
+  "cache.pkg_caches": "point uv, pip, npm, pnpm, bun, and Go caches at the shared cache volume",
+
+  "sleep.enabled": "sandboxes put themselves to sleep when idle; false: only `sbx sleep` and the provider's lifetime limit",
+  "sleep.idle_minutes": "minutes without use before a sandbox sleeps; 0 takes [sandbox] idle_minutes (30)",
+  "sleep.ignore": "sources that don't count as use, by the names `sbx activity` shows: [\"pane:dev\", \"tty:*\"]",
+  "sleep.load": "stay awake while the 5-minute load average is at least this; 0 is off",
+  "sleep.keep_awake": "conditions of your own: [{ name, command }], awake while the command exits 0",
+  "sleep.check_seconds": "how often the watchdog in a sandbox checks",
+}
+
+/** At a profile's top level, next to its sections. */
+export const PROFILE_KEYS: Readonly<Record<string, string>> = {
+  shared: "true: the profile's sandboxes are kept in the provider's registry, so everyone who uses the profile sees and wakes the same ones",
+  extends: "in a repo's config only: the profile of your own that it builds on, which holds the accounts",
+  provider: "\"modal\" or \"exe\": which runs the sandboxes, for a profile that has credentials for both",
+}
+
+/** At the top of the file. */
+export const FILE_KEYS: Readonly<Record<string, string>> = {
+  default_profile: "the profile commands use without -p",
+  defaults: "[defaults.SECTION]: settings shared by every profile; a profile's own win",
+  profiles: "[profiles.NAME.SECTION]: one profile's settings",
+  sbxctl: "in a repo's config only: the commit of sbxctl everyone runs the repo with",
+}
+
+/**
+ * Settings that exist without a default in DEFAULTS: tables keyed by a name of your choosing, and
+ * one that is only read when it is there.
+ */
+export const BEYOND_DEFAULTS: ReadonlyArray<string> = ["repo.<repo>.panes", "preview.repo.<repo>.panes", "preview.ports"]
+
+/** The settings `sbx profile set` can name: "section.key", or a key of the profile's top level. */
+export const SETTABLE: ReadonlyArray<string> = [...Object.keys(ABOUT).filter((key) => !key.includes("<")), ...Object.keys(PROFILE_KEYS)]
+
+/**
+ * Whether a key found in a profile's sections is a setting, as `sbx profile settings` lists them.
+ * One written by a name it had before still is (core/toml.ts, MOVED).
+ */
+export const isSetting = (section: string, key: string): boolean =>
+  section === ""
+    ? key in PROFILE_KEYS
+    : // Tables keyed by a name of your choosing: their own keys are looked at where they are read.
+      (section === "repo" && key !== "") || (section === "preview" && key === "repo") || todaysName(`${section}.${key}`) in ABOUT
+
+/** Every "section.key" that DEFAULTS has: what ABOUT has to cover. */
+export const defaultKeys = (): string[] =>
+  Object.entries(DEFAULTS).flatMap(([section, keys]) =>
+    Object.keys(keys)
+      // Tables keyed by a repo's name: described as `<repo>.panes` instead.
+      .filter((key) => !((section === "repo" || section === "preview") && key === "repo"))
+      .map((key) => `${section}.${key}`),
+  )
+
+/** A setting's default as TOML would write it. */
+const literal = (value: unknown): string =>
+  Array.isArray(value) ? `[${value.map(literal).join(", ")}]` : typeof value === "object" && value !== null ? "{}" : JSON.stringify(value)
+
+/** The settings as a table for the guide: each with its default and what it is for. */
+export const settingsReference = (): string => {
+  const sections = [...new Set(Object.keys(ABOUT).map((key) => key.slice(0, key.indexOf("."))))]
+  return sections
+    .map((section) => {
+      const rows = Object.entries(ABOUT)
+        .filter(([key]) => key.startsWith(`${section}.`))
+        .map(([key, about]) => {
+          const name = key.slice(section.length + 1)
+          const value = DEFAULTS[section]?.[name]
+          return `| \`${name}\` | ${value === undefined ? "" : `\`${literal(value)}\``} | ${about.replaceAll("|", "\\|")} |`
+        })
+      return `### [${section}]\n\n| key | default | what it is |\n| --- | --- | --- |\n${rows.join("\n")}`
+    })
+    .join("\n\n")
+}
