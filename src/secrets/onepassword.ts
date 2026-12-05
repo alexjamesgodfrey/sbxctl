@@ -11,6 +11,13 @@
  * app's connection. So what was read is kept, in a file of sbx's own that only the person can
  * read, for `keepHours` (twelve by default: asked once a working day). It is forgotten when it is
  * refused where it is used, and never kept with `keepHours: 0`.
+ *
+ * And a prompt that nobody answered is not followed by another from the background. An app that
+ * keeps a connection to a sandbox tries again every few minutes, all night: once what was kept
+ * has run out, each try would put a prompt on the screen of someone who isn't there. So after a
+ * prompt that wasn't approved, a command without a terminal (an app's connection, a background
+ * process, an agent's command) is refused at once, and says how to approve: any sbx command in a
+ * terminal, where a person is, asks again. After twelve hours the background may ask once more.
  */
 import { createHash } from "node:crypto"
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
@@ -34,18 +41,28 @@ export interface OnePasswordOverrides extends SecretsOverrides {
   /** Where what was read is kept. Default: `secrets` in sbx's state directory. */
   readonly keptIn?: string
   readonly now?: () => number
+  /** Is a person at this command (it has a terminal)? Default: asks the process. */
+  readonly attended?: () => boolean
 }
 
+/** How long the background stays quiet after a prompt nobody approved. */
+const QUIET_MS = 12 * 3600_000
+
 /** What op says is wrong: the first line of it, without its time stamp (what follows is advice of its own). */
-const firstLine = (text: string) => text.trim().split("\n")[0]?.replace(/^\[ERROR\] \S+ \S+ /, "").slice(0, 300).replace(/\.$/, "") ?? ""
+const firstLine = (text: string) => text.trim().split("\n")[0]?.replace(/^\[ERROR\] \S+ \S+ /, "").slice(0, 300).replace(/[\s.:]+$/, "") ?? ""
+
+/** The person was asked to approve and didn't: nobody there, or they said no. */
+const notApproved = (said: string) => /authorization (timeout|denied|prompt dismissed)|prompt dismissed|user cancell?ed/i.test(said)
 
 /** What to do about it, by what op said. */
 const advice = (said: string) =>
-  /more than one item/i.test(said)
-    ? 'Say which vault ([secrets] vault), or name the item by its id (in the app: Copy Item UUID)'
-    : /isn't an item|isn't a vault/i.test(said)
-      ? "Check the item's title, and the vault and account in [secrets]"
-      : 'In the 1Password app, turn on Settings > Developer > "Integrate with 1Password CLI" and unlock it; without the app, set OP_SERVICE_ACCOUNT_TOKEN'
+  notApproved(said)
+    ? "1Password asked you to approve and got no yes: run it again, and approve when it asks"
+    : /more than one item/i.test(said)
+      ? "Say which vault ([secrets] vault), or name the item by its id (in the app: Copy Item UUID)"
+      : /isn't an item|isn't a vault/i.test(said)
+        ? "Check the item's title, and the vault and account in [secrets]"
+        : 'In the 1Password app, turn on Settings > Developer > "Integrate with 1Password CLI" and unlock it; without the app, set OP_SERVICE_ACCOUNT_TOKEN'
 
 interface Field {
   readonly label?: unknown
@@ -71,6 +88,7 @@ const fieldsOf = (item: { readonly category?: unknown; readonly fields?: unknown
 export const onePassword = (options: OnePasswordOptions = {}, overrides: OnePasswordOverrides = {}): SecretProvider => {
   const run = overrides.run ?? runLocal
   const now = overrides.now ?? Date.now
+  const attended = overrides.attended ?? (() => Boolean(process.stderr.isTTY || process.stdin.isTTY))
   const keepHours = options.keepHours ?? 12
   if (!Number.isFinite(keepHours) || keepHours < 0) throw new Error(`1password: keepHours is a number of hours, 0 or more, not ${JSON.stringify(options.keepHours)}`)
   // A service account's token says which account it is; op refuses to be told as well.
@@ -79,6 +97,15 @@ export const onePassword = (options: OnePasswordOptions = {}, overrides: OnePass
   const keptAt = (secret: string) =>
     join(overrides.keptIn ?? join(STATE_DIR, "secrets"), `1password-${createHash("sha256").update(JSON.stringify([options.account ?? process.env.OP_ACCOUNT ?? "", options.vault ?? "", secret])).digest("hex").slice(0, 16)}.json`)
   const forget = (secret: string) => rmSync(keptAt(secret), { force: true })
+  /** Left when a prompt for this secret wasn't approved, for the background to stay quiet by. */
+  const unanswered = (secret: string) => `${keptAt(secret)}.unanswered`
+  const quiet = (secret: string) => {
+    try {
+      return now() - Number(readFileSync(unanswered(secret), "utf8")) < QUIET_MS
+    } catch {
+      return false
+    }
+  }
   const kept = (secret: string): Record<string, string> | undefined => {
     try {
       const found = JSON.parse(readFileSync(keptAt(secret), "utf8")) as { until?: unknown; fields?: unknown }
@@ -110,15 +137,26 @@ export const onePassword = (options: OnePasswordOptions = {}, overrides: OnePass
         const found = kept(secret)
         if (found) return found
       }
+      if (!attended() && quiet(secret)) {
+        throw new Error("1Password asked for approval earlier and nobody gave it, so nothing in the background asks again for now. Run an sbx command in a terminal (`sbx doctor`) and approve there")
+      }
       const args = ["item", "get", secret, "--format", "json", "--reveal", ...(options.vault ? ["--vault", options.vault] : []), ...(account() ? ["--account", account()!] : [])]
       // Approving in the app can take a person a moment.
       let out = await run("op", args, { timeoutMs: 120_000 })
       // An op from before values were hidden by default doesn't know the flag, and needs none.
       if (out.code > 0 && /unknown flag: --reveal/.test(out.stderr)) out = await run("op", args.filter((arg) => arg !== "--reveal"), { timeoutMs: 120_000 })
-      if (out.timedOut) throw new Error("1Password did not answer within two minutes: is the app locked, or waiting for you to approve?")
+      const leftUnanswered = () => {
+        mkdirSync(join(unanswered(secret), ".."), { recursive: true, mode: 0o700 })
+        writeFileSync(unanswered(secret), String(now()), { mode: 0o600 })
+      }
+      if (out.timedOut) {
+        leftUnanswered()
+        throw new Error("1Password did not answer within two minutes: is the app locked, or waiting for you to approve?")
+      }
       if (out.code === -1) throw new Error(`it is read with 1Password's CLI, op, which didn't start (${firstLine(out.stderr) || "is it installed?"}): https://developer.1password.com/docs/cli/get-started`)
       if (out.code !== 0) {
         const said = firstLine(out.stderr) || `op exited ${out.code}`
+        if (notApproved(said)) leftUnanswered()
         throw new Error(`${said}. ${advice(said)}`)
       }
       let item: { category?: unknown; fields?: unknown }
@@ -128,6 +166,7 @@ export const onePassword = (options: OnePasswordOptions = {}, overrides: OnePass
         throw new Error("op did not answer with the item as JSON")
       }
       const fields = fieldsOf(item)
+      rmSync(unanswered(secret), { force: true })
       if (keepHours > 0) keep(secret, fields)
       return fields
     },

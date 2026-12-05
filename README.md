@@ -1171,6 +1171,12 @@ credentials come from, and `sbx doctor -p P` that and whether they work.
   that. It is forgotten as soon as the provider refuses it (a token that was rotated) and asked for anew.
   `sbx profile set P secrets.keep_hours 0` keeps nothing, and you approve every time. What AWS gives is
   never kept: the `aws` CLI asks nobody.
+- **A prompt you didn't answer is not followed by more.** An app that keeps a connection to a sandbox
+  tries again every few minutes, also while you are away; once what was kept has run out, each try
+  would put a prompt on your screen. So after a prompt that wasn't approved, anything without a terminal
+  (an app's connection, a background process, a coding agent's command) is refused at once and says so,
+  for twelve hours. Any sbx command you run in a terminal asks again, and approving there puts all of it
+  right: `sbx doctor -p P`.
 - With `OP_SERVICE_ACCOUNT_TOKEN`, set `vault` (a service account must be told one); `account` is left out.
 
 These are not the secrets sbx keeps *for sandboxes* (`sbx secret github`, `sbx secret openai`): those live

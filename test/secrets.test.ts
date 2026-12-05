@@ -186,13 +186,16 @@ describe("1Password", () => {
   })
 
   test("says what to do when it can't be read, by what is wrong", async () => {
-    const message = (answer: Partial<RunResult>, name = "sbx-modal") => onePassword(asking, cli(answer)).read(name).then(() => "read", (e: Error) => e.message)
+    // Each on a machine of its own, with a person at the terminal: what one left unanswered is not the next one's.
+    let machines = 0
+    const message = (answer: Partial<RunResult>, name = "sbx-modal") =>
+      onePassword(asking, { ...cli(answer), keptIn: join(TMP, `says-${++machines}`), attended: () => true }).read(name).then(() => "read", (e: Error) => e.message)
     // 1Password answered, and has no such item: nothing about signing in.
     expect(await message({ code: 1, stderr: '[ERROR] 2026/01/01 10:00:00 "sbx-modal" isn\'t an item. Specify the item with its UUID, name, or domain.\n' })).toBe(
       '"sbx-modal" isn\'t an item. Specify the item with its UUID, name, or domain. Check the item\'s title, and the vault and account in [secrets]',
     )
     expect(await message({ code: 1, stderr: '[ERROR] 2026/01/01 10:00:00 More than one item matches "sbx-modal". Try again and specify the item by its ID:\n\t* for the item "sbx-modal" in vault Private: abc\n' })).toBe(
-      'More than one item matches "sbx-modal". Try again and specify the item by its ID:. Say which vault ([secrets] vault), or name the item by its id (in the app: Copy Item UUID)',
+      'More than one item matches "sbx-modal". Try again and specify the item by its ID. Say which vault ([secrets] vault), or name the item by its id (in the app: Copy Item UUID)',
     )
     expect(await message({ code: -1, stderr: "Error: spawn op ENOENT" })).toBe(
       "it is read with 1Password's CLI, op, which didn't start (Error: spawn op ENOENT): https://developer.1password.com/docs/cli/get-started",
@@ -221,9 +224,11 @@ describe("1Password asks a person to approve, so what was read is kept", () => {
     const keptIn = join(TMP, `kept-${++folders}`)
     const clock = { now: Date.parse("2026-12-04T09:00:00Z") }
     const op = cli(...(answers.length ? answers : [{ stdout: JSON.stringify(item) }]))
-    const provider = (options: Parameters<typeof onePassword>[0] = {}) => onePassword({ vault: "Engineering", ...options }, { ...op, keptIn, now: () => clock.now })
+    /** Whether the command has a terminal, and so a person at it. */
+    const at = { terminal: false }
+    const provider = (options: Parameters<typeof onePassword>[0] = {}) => onePassword({ vault: "Engineering", ...options }, { ...op, keptIn, now: () => clock.now, attended: () => at.terminal })
     const files = () => (existsSync(keptIn) ? readdirSync(keptIn) : [])
-    return { keptIn, clock, op, provider, files }
+    return { keptIn, clock, op, provider, files, at }
   }
   const HOUR = 3600_000
 
@@ -294,10 +299,50 @@ describe("1Password asks a person to approve, so what was read is kept", () => {
   })
 
   test("a read that failed keeps nothing", async () => {
-    const m = machine({ code: 1, stderr: "[ERROR] 2026/01/01 10:00:00 authorization prompt dismissed, please try again" }, { stdout: JSON.stringify(item) })
-    expect(await m.provider().read("sbx-modal").then(() => "read", (e: Error) => e.message)).toStartWith("authorization prompt dismissed, please try again. In the 1Password app")
+    const m = machine({ code: 1, stderr: '[ERROR] 2026/01/01 10:00:00 "sbx-modal" isn\'t an item. Specify the item with its UUID, name, or domain.' }, { stdout: JSON.stringify(item) })
+    expect(await m.provider().read("sbx-modal").then(() => "read", (e: Error) => e.message)).toContain("isn't an item")
     expect(m.files()).toHaveLength(0)
+    // Nor is the background kept from asking: 1Password answered, the item was what was wrong.
     expect(await m.provider().read("sbx-modal")).toEqual({ token_id: "ak-1", token_secret: "as-1" })
+    expect(m.op.calls).toHaveLength(2)
+  })
+
+  test("a prompt nobody approved is not followed by another from the background", async () => {
+    // As op 2.43 says it when the Touch ID prompt runs out with nobody there.
+    const unanswered = { code: 1, stderr: "[ERROR] 2026/12/04 15:44:10 error initializing client: authorization timeout" }
+    const m = machine(unanswered, { stdout: JSON.stringify(item) })
+    const read = () => m.provider().read("sbx-modal").then(() => "read", (e: Error) => e.message)
+    // An app's connection in the night: it asks, and nobody is there.
+    expect(await read()).toBe("error initializing client: authorization timeout. 1Password asked you to approve and got no yes: run it again, and approve when it asks")
+    // Its next tries, every few minutes, put nothing on the screen.
+    m.clock.now += 5 * 60_000
+    expect(await read()).toBe(
+      "1Password asked for approval earlier and nobody gave it, so nothing in the background asks again for now. Run an sbx command in a terminal (`sbx doctor`) and approve there",
+    )
+    m.clock.now += 5 * 60_000
+    await read()
+    expect(m.op.calls).toHaveLength(1)
+    // A person at a terminal is asked, whatever happened before; once they approve, everything works again.
+    m.at.terminal = true
+    expect(await read()).toBe("read")
+    m.at.terminal = false
+    expect(await read()).toBe("read")
+    expect(m.op.calls).toHaveLength(2)
+    expect(m.files()).toHaveLength(1)
+  })
+
+  test("the background asks once more after twelve hours, and a read that was only slow counts as unanswered too", async () => {
+    const m = machine({ code: -1, stderr: "", timedOut: true }, { code: 1, stderr: "[ERROR] 2026/12/04 15:44:10 authorization prompt dismissed, please try again" }, { stdout: JSON.stringify(item) })
+    const read = () => m.provider({ keepHours: 0 }).read("sbx-modal").then(() => "read", (e: Error) => e.message)
+    expect(await read()).toStartWith("1Password did not answer within two minutes")
+    expect(await read()).toStartWith("1Password asked for approval earlier")
+    m.clock.now += 12 * HOUR + 1
+    // Asked again, and someone says no: quiet again.
+    expect(await read()).toStartWith("authorization prompt dismissed, please try again. 1Password asked you to approve and got no yes")
+    expect(await read()).toStartWith("1Password asked for approval earlier")
+    expect(m.op.calls).toHaveLength(2)
+    m.clock.now += 12 * HOUR + 1
+    expect(await read()).toBe("read")
   })
 })
 
