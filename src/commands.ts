@@ -42,7 +42,7 @@ const command = (group: Group, effect: CommandInfo["effect"], json: CommandInfo[
 }
 
 export const COMMANDS: ReadonlyArray<CommandInfo> = [
-  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--pair] [--no-open] [--json]", "create (in PROFILE) or wake"),
+  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--base-image REF] [--prebuilt-image ID] [--image-cmd CMD]... [--pair] [--no-open] [--json]", "create (in PROFILE) or wake"),
   command("sandboxes", "change", "flag", "sleep NAME [--json]", "snapshot and stop"),
   command("sandboxes", "change", "flag", "rm NAME [MORE...] [--force] [--keep-snapshot] [--json]", "delete sandboxes and what they registered"),
   command("sandboxes", "read", "flag", "ls [--local] [--json]", "all sandboxes, every profile (shared ones: everyone's)"),
@@ -50,7 +50,9 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "read", "flag", "activity NAME [--json]", "what is in use in it, and whether it would sleep"),
   command("sandboxes", "read", "flag", "url NAME [--json]", "where it and its published ports are reached"),
   command("sandboxes", "read", "no", "logs NAME [-n LINES]", "boot, T3 and network logs"),
-  command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--json]", "what it would be made of"),
+  command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--base-image REF] [--prebuilt-image ID] [--image-cmd CMD]... [--json]", "what it would be made of"),
+  command("sandboxes", "change", "flag", "image build [--base-image REF] [--image-cmd CMD]... [--json]", "build a sandbox base image snapshot"),
+  command("sandboxes", "change", "flag", "image bake [--base-image REF] [--image-cmd CMD]... [--repo URL] [--branch B] [--setup-cmd CMD] [--json]", "bake a repo image snapshot"),
   command("sandboxes", "change", "no", "run NAME -- COMMAND...", "run a command in a sandbox"),
   command("sandboxes", "change", "no", "setup NAME", "re-run the setup scripts now"),
   command("sandboxes", "change", "no", "pair NAME [--no-open]", "add it to this machine's apps again (T3, Rex)"),

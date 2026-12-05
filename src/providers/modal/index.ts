@@ -5,11 +5,15 @@
  * or from a secret of the profile's secret provider (core/secrets.ts), so that a team's repo
  * config works for anyone who can sign in there and has nothing else set up.
  */
-import { readFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { randomBytes } from "node:crypto"
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs"
 import { homedir } from "node:os"
+import { join } from "node:path"
 import { Effect, Layer } from "effect"
-import { AlreadyExistsError, App, InvalidError, ModalClient, NotFoundError, OutboundPolicy, OutboundRoute, SnapshotCreationError, type Image, type Sandbox } from "modal"
+import { AlreadyExistsError, App, InvalidError, ModalClient, NotFoundError, OutboundPolicy, OutboundRoute, SnapshotCreationError, type Image, type Sandbox, type Volume } from "modal"
 import { parse as parseToml } from "smol-toml"
+import { run } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, ExecResult, ImageSpec } from "../../core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type ExitSnapshot, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
@@ -32,7 +36,7 @@ export interface ModalOptions {
 }
 
 const CAPABILITIES: ReadonlySet<Capability> = new Set([
-  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "registry", "connectTokens",
+  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "volumes", "tunnels", "registry", "connectTokens",
 ])
 const OVERWRITE_IF_EXISTS = 3 // ObjectCreationType.CREATE_OVERWRITE_IF_EXISTS
 const CREATE_IF_MISSING = 1 // ObjectCreationType.CREATE_IF_MISSING
@@ -54,6 +58,25 @@ const credentials = (profile: string) => {
 }
 
 const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)).split("\n")[0]!.slice(0, 400)
+
+const isSafeVolumeSegment = (segment: string) =>
+  segment.length > 0 && segment !== "." && segment !== ".." && !segment.includes("/") && !segment.includes("\\") && !segment.includes("\0")
+
+const findModalCli = (): string => {
+  const candidates = [
+    process.env.MODAL_BIN?.trim(),
+    join(homedir(), ".local", "bin", "modal"),
+    "/opt/homebrew/bin/modal",
+    "/usr/local/bin/modal",
+  ].filter((c): c is string => Boolean(c))
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
+  }
+  const which = spawnSync("which", ["modal"], { encoding: "utf8" })
+  const found = which.status === 0 ? which.stdout.trim().split("\n")[0]?.trim() : ""
+  if (found && existsSync(found)) return found
+  throw new SbxError({ message: "modal CLI was not found on PATH (install modal or set MODAL_BIN)" })
+}
 
 const readStreamWithCallback = async (
   stream: ReadableStream<Uint8Array>,
@@ -168,7 +191,14 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
       const withDict = async <A>(fn: (dictId: string) => Promise<A>): Promise<A> => fn(await dict())
 
       const build = async (spec: ImageSpec): Promise<Image> => {
-        let image = (await client()).images.fromRegistry(spec.base)
+        const modal = await client()
+        if (spec.base.startsWith("im-")) {
+          let image = await modal.images.fromId(spec.base)
+          if (spec.prebuilt || spec.steps.length === 0) return image
+          for (const step of orderedSteps(spec)) image = image.dockerfileCommands([...step.commands])
+          return withApp((resolved) => image.build(resolved))
+        }
+        let image = modal.images.fromRegistry(spec.base)
         for (const step of orderedSteps(spec)) image = image.dockerfileCommands([...step.commands])
         return withApp((resolved) => image.build(resolved))
       }
@@ -308,6 +338,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
             const code = await p.wait()
             return { code, stdout: decoder.decode(out), stderr: decoder.decode(err) }
           }),
+        reloadVolumes: attempt("reload volumes", () => sb.reloadVolumes()),
       })
 
       return {
@@ -318,6 +349,16 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         supportsStdinBoot: true,
         check: attempt("credentials", async () => void (await (await client()).cpClient.tokenInfoGet({}))),
 
+        buildImage: (spec, { announceBuild }) =>
+          attempt("build image", async () => {
+            const slow = setTimeout(() => announceBuild("building the image (the first build takes several minutes)"), 5000)
+            try {
+              return (await build(spec)).imageId
+            } finally {
+              clearTimeout(slow)
+            }
+          }),
+
         create: (request, { announceBuild }) =>
           Effect.tryPromise({
             try: async () => {
@@ -326,13 +367,14 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               let appResolved: Awaited<ReturnType<ModalClient["apps"]["fromName"]>>
               let image: Image
               let routes: OutboundRoute[]
+              let volumeEntries: Array<readonly [string, Volume]>
               let sidecarPreps: Array<{
                 readonly side: (typeof spec.sidecars)[number]
                 readonly image: Image
                 readonly secrets: Awaited<ReturnType<ModalClient["secrets"]["fromName"]>>[]
               }>
               try {
-                ;[appResolved, image, routes, sidecarPreps] = await Promise.all([
+                ;[appResolved, image, routes, volumeEntries, sidecarPreps] = await Promise.all([
                   app(),
                   "snapshot" in request.image ? client().then(((id) => (c: ModalClient) => c.images.fromId(id))(request.image.snapshot)) : build(request.image.spec),
                   Promise.all(
@@ -342,6 +384,18 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                         headerReplacements: [{ headers: { ...rule.headers }, ...(rule.secret ? { secret: await (await client()).secrets.fromName(rule.secret) } : {}) }],
                       }),
                     ),
+                  ),
+                  Promise.all(
+                    (spec.volumes ?? []).map(async (mount) => {
+                      let volume = await (await client()).volumes.fromName(mount.name, { createIfMissing: true, version: mount.version ?? 2 })
+                      if (mount.readOnly !== undefined || mount.subPath !== undefined) {
+                        volume = volume.withMountOptions({
+                          ...(mount.readOnly !== undefined ? { readOnly: mount.readOnly } : {}),
+                          ...(mount.subPath !== undefined ? { subPath: mount.subPath } : {}),
+                        })
+                      }
+                      return [mount.mountPath, volume] as const
+                    }),
                   ),
                   Promise.all(
                     spec.sidecars.map(async (side) => ({
@@ -354,6 +408,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               } finally {
                 clearTimeout(slow)
               }
+              const volumesMap = Object.fromEntries(volumeEntries)
               // On a VM a sidecar's memory comes out of a reserve declared up front, itself part of
               // the sandbox's memory.
               const reserve = spec.runtime === "vm" ? spec.sidecars.reduce((n, s) => n + s.memoryMiB, 0) : 0
@@ -367,6 +422,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                   timeoutMs: request.timeoutSeconds * 1000,
                   ...(request.region ? { regions: [request.region] } : {}),
                   ...(spec.runtime ? { runtime: spec.runtime } : {}),
+                  ...(Object.keys(volumesMap).length ? { volumes: volumesMap } : {}),
                   ...(routes.length ? { outboundPolicy: new OutboundPolicy({ allowTlsDecryption: true, routes: [...routes, OutboundRoute.any()] }) } : {}),
                   ...(spec.ports?.length ? { encryptedPorts: [...spec.ports] } : {}),
                   ...(spec.inboundCidrs?.length ? { inboundCidrAllowlist: [...spec.inboundCidrs] } : {}),
@@ -528,6 +584,91 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               // sandbox's instance (`sbx-<name>`) matches.
               subjects: [`${base}:sandbox_name:sbx-*:container_name:${sidecar}:container_id:*`],
             }
+          }),
+
+        ensureVolume: (name, volumeOpts) =>
+          attempt(`volume ${name}`, async () => {
+            await (await client()).volumes.fromName(name, { createIfMissing: true, version: volumeOpts?.version ?? 2 })
+          }),
+
+        syncVolumeDir: (syncOpts) =>
+          attempt(`volume sync (${syncOpts.volume})`, async () => {
+            await (await client()).volumes.fromName(syncOpts.volume, { createIfMissing: true, version: syncOpts.version ?? 2 })
+            const modalCli = findModalCli()
+            const creds = await token()
+            const cliEnv = {
+              MODAL_TOKEN_ID: creds.tokenId,
+              MODAL_TOKEN_SECRET: creds.tokenSecret,
+              MODAL_ENVIRONMENT: environment,
+            }
+            const runVolume = async (args: ReadonlyArray<string>, timeoutMs = 120_000) => {
+              const result = await run(modalCli, ["volume", ...args], { env: cliEnv, timeoutMs })
+              return result
+            }
+            mkdirSync(syncOpts.localDir, { recursive: true })
+            const uploaded: string[] = []
+            const downloaded: string[] = []
+
+            if (!syncOpts.pullOnly && syncOpts.ownEnvId) {
+              if (!isSafeVolumeSegment(syncOpts.ownEnvId)) {
+                throw new Error(`unsafe own environment id ${JSON.stringify(syncOpts.ownEnvId)}`)
+              }
+              const localOwnDir = join(syncOpts.localDir, syncOpts.ownEnvId)
+              if (existsSync(localOwnDir) && readdirSync(localOwnDir).length > 0) {
+                const put = await runVolume(["put", "--force", "-e", environment, syncOpts.volume, localOwnDir, `/${syncOpts.ownEnvId}`])
+                if (put.code !== 0) {
+                  throw new Error(`modal volume put failed: ${(put.stderr || put.stdout).trim()}`)
+                }
+                uploaded.push(syncOpts.ownEnvId)
+              }
+            }
+
+            if (!syncOpts.pushOnly) {
+              const ls = await runVolume(["ls", "--json", "-e", environment, syncOpts.volume, "/"], 30_000)
+              if (ls.code !== 0) {
+                throw new Error(`modal volume ls failed: ${(ls.stderr || ls.stdout).trim()}`)
+              }
+              let entries: Array<{ filename?: string; type?: string }> = []
+              const rawJson = ls.stdout.trim()
+              if (rawJson) {
+                const parsed = JSON.parse(rawJson)
+                if (Array.isArray(parsed)) entries = parsed
+              }
+              for (const entry of entries) {
+                if (entry.type !== "dir" || typeof entry.filename !== "string") continue
+                const envId = entry.filename.replace(/^\/+|\/+$/g, "")
+                if (!isSafeVolumeSegment(envId) || envId === syncOpts.ownEnvId || envId.startsWith(".")) continue
+                const tmpContainer = join(syncOpts.localDir, `.sync-tmp-${randomBytes(6).toString("hex")}`)
+                mkdirSync(tmpContainer, { recursive: true })
+                try {
+                  const get = await runVolume(["get", "--force", "-e", environment, syncOpts.volume, `/${envId}`, tmpContainer])
+                  if (get.code !== 0) {
+                    throw new Error(`modal volume get /${envId} failed: ${(get.stderr || get.stdout).trim()}`)
+                  }
+                  const fetchedDir = join(tmpContainer, envId)
+                  if (!existsSync(fetchedDir)) continue
+                  const destDir = join(syncOpts.localDir, envId)
+                  const backupDir = join(syncOpts.localDir, `.sync-bak-${randomBytes(6).toString("hex")}`)
+                  if (existsSync(destDir)) {
+                    renameSync(destDir, backupDir)
+                    try {
+                      renameSync(fetchedDir, destDir)
+                      rmSync(backupDir, { recursive: true, force: true })
+                    } catch (swapError) {
+                      if (!existsSync(destDir) && existsSync(backupDir)) renameSync(backupDir, destDir)
+                      throw swapError
+                    }
+                  } else {
+                    renameSync(fetchedDir, destDir)
+                  }
+                  downloaded.push(envId)
+                } finally {
+                  rmSync(tmpContainer, { recursive: true, force: true })
+                }
+              }
+            }
+
+            return { uploaded, downloaded }
           }),
       }
     }),

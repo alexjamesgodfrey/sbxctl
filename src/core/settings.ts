@@ -44,6 +44,8 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sandbox.repo": "the main repo for `sbx up NAME` without --repo: \"owner/name\" on GitHub or a git URL",
   "sandbox.repos": "repos cloned next to it into /work, each its own T3 project",
   "sandbox.ports": "what people open from outside a sandbox: [{ name = \"web\", port = 3000 }]. serve = false: the app publishes the port itself; local = N: the app listens on another loopback port",
+  "sandbox.base_image": "custom base image ref or prebuilt snapshot ID (\"\" uses python:3.12-slim-bookworm)",
+  "sandbox.prebuilt_image": "true when base_image is an already-built snapshot ID that skips sbxctl image layers",
   "sandbox.image": "Dockerfile commands (RUN, ENV, WORKDIR, ARG, SHELL, USER) added to the sandbox image: slow installs, done once. Only new sandboxes get them",
 
   "tailscale.enabled": "the network is Tailscale: each sandbox joins your tailnet. A profile has exactly one of [tailscale] and [ssh]",
@@ -62,6 +64,8 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "claude.enabled": "Claude Code in sandboxes",
   "claude.model": "the model Claude starts with, in its first-boot pane and thread",
+
+  "antigravity.enabled": "Antigravity CLI (`agy`) in sandboxes",
 
   "extra_tailnet.name": "a second tailnet, only for Tailscale SSH to hosts there; setting the name turns it on",
   "extra_tailnet.tag": "the tag sandboxes join that tailnet with",
@@ -82,6 +86,12 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "t3.app": "false: leave T3 Code on this machine alone (no pairing); sandboxes keep their T3 server (yours, per machine)",
   "t3.auto_pair": "open the pairing link in T3 Code when a sandbox is made; false only prints it (yours, per machine)",
   "t3.auto_confirm": "click Confirm in T3 Code's pairing prompt through macOS accessibility (yours, per machine)",
+
+  "t3_runtime.enabled": "bake a stripped T3 server runtime and pre-migrated SQLite template into the base image, pre-started over ssh (conflicts with [t3])",
+  "t3_runtime.version": "the T3 server version baked by t3_runtime: \"auto\" matches the local T3 desktop app, or an exact semver",
+  "t3_runtime.strip_client": "replace bundled client assets with a minimal stub in the baked T3 runtime so image layers stay small",
+  "t3_runtime.prestart": "pre-start the baked T3 server during ssh account setup in parallel with repo cloning",
+  "t3_runtime.release_base_url": "override base URL for downloading T3 server release archives",
 
   "repo.<repo>.panes": "per repo (its directory name under /work): terminals started on every boot, [{ label = \"dev\", command = \"./dev.sh\" }]",
 
@@ -130,6 +140,16 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "browse.version": "the release of browse that sandboxes get; \"\" is the one current when their image was built",
   "browse.lend": "which sandboxes this machine's browser is lent to: \"own\" (the ones you made), \"all\" or \"off\" (yours, per machine)",
   "browse.context": "which relay of yours is lent, see `sbx browse context add`; \"\" is the machine's own (yours, per machine)",
+
+  "sessions.enabled": "mount a persistent shared volume for mirroring T3 Code sessions across sandboxes",
+  "sessions.volume": "provider volume name used to store shared T3 Code sessions",
+  "sessions.mount_path": "mount path inside sandboxes for the shared sessions volume",
+
+  "cache.enabled": "mount a persistent shared volume for zstd-compressed runtime bundles, package caches, and git mirrors",
+  "cache.volume": "provider volume name used for the shared startup cache volume",
+  "cache.mount_path": "mount path inside sandboxes for the shared cache volume",
+  "cache.git_mirrors": "warm bare git object mirrors in the cache volume after boot for faster branch clones",
+  "cache.pkg_caches": "point uv, pip, npm, pnpm, bun, and Go caches at the shared cache volume",
 
   "sleep.enabled": "sandboxes put themselves to sleep when idle; false: only `sbx sleep` and the provider's lifetime limit",
   "sleep.idle_minutes": "minutes without use before a sandbox sleeps; 0 takes [sandbox] idle_minutes (30)",

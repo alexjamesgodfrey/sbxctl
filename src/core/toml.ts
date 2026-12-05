@@ -11,7 +11,7 @@
  */
 import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
-import { aws, browse, claude, coauthors, codex, codexApp, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { antigravity, aws, browse, cache, claude, coauthors, codex, codexApp, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, rex, sessions, sleep, ssh, t3, t3Runtime, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
@@ -64,6 +64,10 @@ export const DEFAULTS: Record<string, Section> = {
     // What people open from outside a sandbox, [{ name = "web", port = 3000 }]. With
     // serve = false the app publishes the port itself and sbxctl only knows its address.
     ports: [],
+    // Custom base image ref or prebuilt snapshot ID (empty: python:3.12-slim-bookworm).
+    base_image: "",
+    // True when base_image is a prebuilt/baked snapshot ID that already contains sbxctl layers.
+    prebuilt_image: false,
     // Dockerfile commands added to the sandbox image (slow installs, done once).
     image: [],
   },
@@ -78,6 +82,7 @@ export const DEFAULTS: Record<string, Section> = {
   // `sbx secret openai`).
   codex: { enabled: true, model: "gpt-6.2-sol", auth: "proxy", secret: "sbx-openai" },
   claude: { enabled: true, model: "claude-opus-5-5" },
+  antigravity: { enabled: false },
   extra_tailnet: { name: "", tag: "", oauth_file: "", ssh: [] },
   // Your model proxy. On the tailnet (tailnet_forwards), the tailnet policy is what lets sandboxes
   // in; elsewhere (a public address), key_secret names the provider secret whose SBX_MODELS_KEY
@@ -87,6 +92,8 @@ export const DEFAULTS: Record<string, Section> = {
   // enabled = false: no T3 server in sandboxes. app = false: leave T3 Code on this machine alone
   // (no pairing), for yourself, while sandboxes keep their T3 server.
   t3: { enabled: true, app: true, auto_pair: true, auto_confirm: true },
+  // Baked stripped T3 runtime + pre-migrated SQLite template + parallel ssh user server pre-start.
+  t3_runtime: { enabled: false, version: "auto", strip_client: true, prestart: true, release_base_url: "" },
   repo: {},
   // What differs in the sandboxes `sbx preview` makes: idle_minutes (0: the profile's), ports
   // in place of [sandbox] ports, and [preview.repo.<name>] panes in place of the repo's own.
@@ -124,6 +131,10 @@ export const DEFAULTS: Record<string, Section> = {
   // relay of its own for a browser profile kept for agents (`sbx browse context add NAME`).
   // Once per machine: `sbx browse setup`.
   browse: { enabled: false, version: "", lend: "own", context: "" },
+  // Shared T3 Code sessions volume (Modal Volume v2): mirrors threads across sandboxes and this machine.
+  sessions: { enabled: false, volume: "sbx-t3-sessions", mount_path: "/mnt/t3-sessions" },
+  // Shared cache volume (Modal Volume v2): compressed runtime cache, pkg caches, and bare git mirrors.
+  cache: { enabled: false, volume: "sbx-cache", mount_path: "/mnt/sbx-cache", git_mirrors: true, pkg_caches: true },
   // A commit made by the sandbox's shared account (T3, Rex, an agent) names the people connected
   // at that moment, each in a `Co-authored-by:` trailer; needs [ssh].
   coauthors: { enabled: false },
@@ -146,6 +157,7 @@ const MOVED: ReadonlyArray<readonly [string, string, string, string]> = [
   ["models", "codex_auth", "codex", "auth"],
   ["models", "openai_secret", "codex", "secret"],
   ["agents", "claude", "claude", "enabled"],
+  ["agents", "antigravity", "antigravity", "enabled"],
   ["welcome", "claude_model", "claude", "model"],
   // From when AWS Secrets Manager was the only place a provider's credentials could be kept.
   ["modal", "aws_secret", "modal", "secret"],
@@ -308,6 +320,9 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   const models = c.models!
   const hasProxy = models.anthropic_base_url || models.openai_base_url || models.tailnet_forwards.length
   const browseOn = c.browse!.enabled === true
+  const t3RuntimeOn = c.t3_runtime!.enabled === true
+  if (t3RuntimeOn && !sshOn) refuse("[t3_runtime] needs [ssh] enabled = true")
+  if (t3RuntimeOn && c.t3!.enabled !== false) refuse("[t3_runtime] conflicts with [t3] enabled = true; set [t3] enabled = false")
   const servers = c.mcp!.servers
   if (!isTable(servers)) refuse("[mcp] servers is a table of servers: [mcp.servers.NAME]")
   if (c.github!.per_person && !c.aws!.enabled) refuse("[github] per_person = true needs [aws]: each person's token is added by the edge sidecar")
@@ -377,11 +392,29 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       // Agents in the order of the first-boot layout, top to bottom.
       c.codex!.enabled && checked("[codex]", () => codex({ model: c.codex!.model, auth: c.codex!.auth, secret: c.codex!.secret })),
       c.claude!.enabled && claude({ model: c.claude!.model }),
+      c.antigravity!.enabled === true && antigravity(),
       c.editor!.lazyvim && lazyvim({ nvimVersion: c.editor!.nvim_version, lazygitVersion: c.editor!.lazygit_version, config: c.editor!.nvim_config }),
       // T3 before Rex: clients are introduced in this order, and T3's pairing is the one to see first.
       c.t3!.enabled !== false &&
         t3({ version: sandbox.t3_version, autoPair: c.t3!.auto_pair, autoConfirm: c.t3!.auto_confirm, welcomeThreads: c.welcome!.threads, app: c.t3!.app !== false }),
+      t3RuntimeOn &&
+        checked("[t3_runtime]", () =>
+          t3Runtime({
+            version: c.t3_runtime!.version,
+            stripClient: c.t3_runtime!.strip_client !== false,
+            prestart: c.t3_runtime!.prestart !== false,
+            ...(c.t3_runtime!.release_base_url ? { releaseBaseUrl: c.t3_runtime!.release_base_url } : {}),
+          }),
+        ),
       (tailnet || sshOn) && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch, app: c.rex!.app !== false }),
+      c.sessions!.enabled && sessions({ volume: c.sessions!.volume, mountPath: c.sessions!.mount_path }),
+      c.cache!.enabled &&
+        cache({
+          volume: c.cache!.volume,
+          mountPath: c.cache!.mount_path,
+          gitMirrors: c.cache!.git_mirrors === true,
+          pkgCaches: c.cache!.pkg_caches === true,
+        }),
       c.codex_app!.enabled === true && codexApp(),
       rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, checkSeconds: rest.check_seconds })),
     ],
@@ -398,6 +431,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
     repos: sandbox.repos,
     repoPanes,
     ports: sandbox.ports,
+    ...(sandbox.base_image ? { baseImage: sandbox.base_image } : {}),
+    ...(sandbox.prebuilt_image === true ? { baseImagePrebuilt: true } : {}),
     image: sandbox.image,
     preview: {
       ...(c.preview!.idle_minutes ? { idleMinutes: c.preview!.idle_minutes } : {}),

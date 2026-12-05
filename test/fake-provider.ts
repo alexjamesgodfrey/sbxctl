@@ -10,11 +10,11 @@
  * running instance only, a snapshot must exist to be restored, a stopped instance runs nothing.
  */
 import { Effect, Layer } from "effect"
-import type { Capability, ExecResult } from "../src/core/plugin.ts"
+import type { Capability, ExecResult, ImageSpec } from "../src/core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../src/core/provider.ts"
 
 /** Everything a provider can do, but keep a registry. Every provider snapshots an instance as it exits. */
-export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens"]
+export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "volumes", "tunnels", "connectTokens"]
 /** A provider account several people use: it keeps the registry of their shared sandboxes. */
 export const SHARED: ReadonlyArray<Capability> = [...ALL_CAPABILITIES, "registry"]
 
@@ -82,6 +82,8 @@ export interface FakeProvider {
   readonly capabilities: Set<Capability>
   /** Every create call, including the refused ones. */
   readonly requests: CreateRequest[]
+  /** Every buildImage call, in order. */
+  readonly builtImages: ImageSpec[]
   /** Every instance created, oldest first; running or not. */
   readonly instances: FakeInstance[]
   /** Every command run, in any instance, in order. */
@@ -94,6 +96,7 @@ export interface FakeProvider {
   /** The snapshot each stopped instance left, by instance id. */
   readonly exitSnapshots: Map<string, string>
   readonly secrets: Map<string, Readonly<Record<string, string>>>
+  readonly volumes: Set<string>
   /** The registry (capability `registry`): what everyone using this provider account sees. */
   readonly registry: Map<string, string>
   /**
@@ -129,6 +132,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     definition: undefined as never,
     capabilities: new Set(options.capabilities ?? ALL_CAPABILITIES),
     requests: [],
+    builtImages: [],
     instances: [],
     execs: [],
     sidecarCalls: [],
@@ -137,6 +141,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     exitSnapshots: new Map(),
     registry: options.registry ?? new Map(),
     secrets: new Map(Object.entries(options.secrets ?? {})),
+    volumes: new Set(),
     timeline: [],
     exec: options.exec ?? defaultExec,
     nameInUse: 0,
@@ -241,6 +246,17 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     app: options.app ?? "sbx-test",
     capabilities: fake.capabilities,
     check: Effect.suspend(() => (fake.checkError === null ? Effect.void : Effect.fail(new SbxError({ message: fake.checkError })))),
+    buildImage: (spec) =>
+      Effect.sync(() => {
+        fake.builtImages.push(spec)
+        if (spec.prebuilt && spec.base.startsWith("im-") && fake.snapshots.has(spec.base)) {
+          return spec.base
+        }
+        const id = `im-${++snapshotCount}`
+        fake.snapshots.add(id)
+        fake.timeline.push(`buildImage ${spec.base} -> ${id}`)
+        return id
+      }),
     create: (request) =>
       Effect.suspend((): Effect.Effect<ProviderInstance, SbxError | NameInUse> => {
         fake.requests.push(request)
@@ -315,6 +331,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
       }),
     identity: (sidecar) =>
       Effect.succeed({ issuer: `https://oidc.${name}.test`, audience: `${name}-audience`, subjects: [`${name}:${service.app}:${sidecar}`], account: `${name}-account` }),
+    ensureVolume: (vol) => Effect.sync(() => void fake.volumes.add(vol)),
   }
 
   const layer = Layer.succeed(SandboxProvider, service)

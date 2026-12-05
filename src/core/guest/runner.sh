@@ -14,6 +14,7 @@
 # Boot steps are sourced, so they share this shell: end a fatal error with `fail "why"`, never
 # `exit`. Anything else a step prints is a warning and the boot goes on.
 set -uo pipefail
+umask 022
 mkdir -p /var/log /var/lib/sbx/off.d /run/sbx/boot.d /run/sbx/post.d /run/sbx/stop.d /run/sbx/off.d /run/sbx/activity.d /run/sbx/bg
 rm -f /run/sbx/failed /run/sbx/boot-serial-done /run/sbx/events /run/sbx/bg/*.pid
 [ -n "${SBX_STREAM_FD:-}" ] || exec > >(tee -a /var/log/sbx-boot.log) 2>&1

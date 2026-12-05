@@ -93,7 +93,8 @@ things, and `config check` says which is missing:
 Everything else has a default. These are on unless turned off: Claude Code (`[claude]`),
 Codex (`[codex]`), Neovim with lazygit (`[editor] lazyvim`), T3 (`[t3]`), Rex (`[rex]`), idle
 sleep (`[sleep]`). These are off unless turned on: `[github]`, `[aws]`, `[browse]`, the Codex
-desktop app (`[codex_app]`), co-author trailers (`[coauthors]`), Docker (`[sandbox] docker`).
+desktop app (`[codex_app]`), co-author trailers (`[coauthors]`), `[antigravity]`, `[t3_runtime]`,
+`[sessions]`, `[cache]`, Docker (`[sandbox] docker`).
 
 Some settings had another name before: `agents.codex` is `codex.enabled` now, `agents.claude` is
 `claude.enabled`, `welcome.codex_model` and `welcome.claude_model` are `codex.model` and

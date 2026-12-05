@@ -72,7 +72,7 @@ const withEngine = <A>(root: Root, store: Store, profileName: string, use: (engi
   })
 
 /** The first positional argument, skipping options and the values of those that take one. */
-const VALUE_OPTIONS = new Set(["--repo", "--branch", "-n"])
+const VALUE_OPTIONS = new Set(["--repo", "--branch", "--base-image", "--prebuilt-image", "--image-cmd", "--setup-cmd", "-n"])
 const firstPositional = (args: ReadonlyArray<string>): string | undefined => {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
@@ -497,12 +497,24 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
 
   switch (command) {
     case "up": {
-      const v = values({ repo: { type: "string" }, branch: { type: "string" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({
+        repo: { type: "string" },
+        branch: { type: "string" },
+        "base-image": { type: "string" },
+        "prebuilt-image": { type: "string" },
+        "image-cmd": { type: "string", multiple: true },
+        pair: { type: "boolean" },
+        "no-open": { type: "boolean" },
+        json: { type: "boolean" },
+      }).values
       await quietly(v.json, () =>
         engine((e) =>
           e.up(name(), {
             ...(v.repo ? { repo: v.repo } : {}),
             ...(v.branch ? { branch: v.branch } : {}),
+            ...(v["base-image"] ? { baseImage: v["base-image"] } : {}),
+            ...(v["prebuilt-image"] ? { prebuiltImage: v["prebuilt-image"] } : {}),
+            ...(v["image-cmd"]?.length ? { imageCommands: v["image-cmd"] } : {}),
             pair: v.pair ?? false,
             open: !v["no-open"],
           }),
@@ -550,15 +562,28 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       values({}) // it takes no option: one that is given is refused, not passed over
       return engine((e) => e.setup(name()))
     case "plan": {
-      const v = values({ repo: { type: "string" }, json: { type: "boolean" } }).values
-      const plan = await engine((e) => e.plan(name(), v.repo ? { repo: v.repo } : {}))
+      const v = values({
+        repo: { type: "string" },
+        "base-image": { type: "string" },
+        "prebuilt-image": { type: "string" },
+        "image-cmd": { type: "string", multiple: true },
+        json: { type: "boolean" },
+      }).values
+      const plan = await engine((e) =>
+        e.plan(name(), {
+          ...(v.repo ? { repo: v.repo } : {}),
+          ...(v["base-image"] ? { baseImage: v["base-image"] } : {}),
+          ...(v["prebuilt-image"] ? { prebuiltImage: v["prebuilt-image"] } : {}),
+          ...(v["image-cmd"]?.length ? { imageCommands: v["image-cmd"] } : {}),
+        }),
+      )
       if (v.json) {
         console.log(JSON.stringify(plan, null, 2))
         return 0
       }
       console.log(`${plan.sandbox} (profile ${plan.profile}, ${plan.provider})`)
       console.log(`  ${plan.resources.cpu} CPU, ${plan.resources.memoryMiB} MiB, runtime ${plan.spec.runtime ?? "default"}${plan.resources.lifetimeLimit ? `, up to ${plan.resources.timeoutHours} h` : ""}`)
-      console.log(`  image: ${plan.image.base} + ${plan.image.steps.map((s) => s.id).join(", ")}`)
+      console.log(`  image: ${plan.image.base}${plan.image.prebuilt ? " (prebuilt)" : ` + ${plan.image.steps.map((s) => s.id).join(", ")}`}`)
       console.log(`  environment: ${Object.keys(plan.spec.env).sort().join(", ")}`)
       console.log(`  egress headers added for: ${plan.spec.egress.map((r) => r.domain).join(", ") || "none"}`)
       console.log(`  sidecars: ${plan.spec.sidecars.map((s) => `${s.name} (${s.memoryMiB} MiB${s.identityToken ? ", own identity" : ""})`).join(", ") || "none"}`)
@@ -569,6 +594,62 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       console.log(`  watched for use: ${steps("activity") || "terminals only"}`)
       console.log(`  one-shot values minted at boot: ${plan.guest.oneShot.join(", ") || "none"}`)
       return 0
+    }
+    case "image": {
+      const action = rest[0]
+      if (action === "build") {
+        const v = parseArgs({
+          args: rest.slice(1),
+          options: {
+            "base-image": { type: "string" },
+            "image-cmd": { type: "string", multiple: true },
+            json: { type: "boolean" },
+          },
+          allowPositionals: false,
+          strict: true,
+        }).values
+        const built = await quietly(v.json, () =>
+          engine((e) =>
+            e.buildImage({
+              ...(v["base-image"] ? { baseImage: v["base-image"] } : {}),
+              ...(v["image-cmd"]?.length ? { imageCommands: v["image-cmd"] } : {}),
+            }),
+          ),
+        )
+        if (v.json) printJson(built)
+        else console.log(built.imageId)
+        return 0
+      }
+      if (action === "bake") {
+        const v = parseArgs({
+          args: rest.slice(1),
+          options: {
+            "base-image": { type: "string" },
+            "image-cmd": { type: "string", multiple: true },
+            repo: { type: "string" },
+            branch: { type: "string" },
+            "setup-cmd": { type: "string" },
+            json: { type: "boolean" },
+          },
+          allowPositionals: false,
+          strict: true,
+        }).values
+        const baked = await quietly(v.json, () =>
+          engine((e) =>
+            e.bakeImage({
+              ...(v["base-image"] ? { baseImage: v["base-image"] } : {}),
+              ...(v["image-cmd"]?.length ? { imageCommands: v["image-cmd"] } : {}),
+              ...(v.repo ? { repo: v.repo } : {}),
+              ...(v.branch ? { branch: v.branch } : {}),
+              ...(v["setup-cmd"] ? { setupCommand: v["setup-cmd"] } : {}),
+            }),
+          ),
+        )
+        if (v.json) printJson(baked)
+        else console.log(baked.imageId)
+        return 0
+      }
+      throw fail(`usage: ${prog} image build [--base-image REF] [--image-cmd CMD]... [--json] | ${prog} image bake [--base-image REF] [--image-cmd CMD]... [--repo URL] [--branch B] [--setup-cmd CMD] [--json]`)
     }
     case "activity": {
       const v = values({ json: { type: "boolean" } }).values

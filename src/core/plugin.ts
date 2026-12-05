@@ -29,6 +29,7 @@ export type Capability =
   | "snapshots" // filesystem snapshots (sleep and wake)
   | "runtime.vm" // a full VM with its own kernel (needed for Docker)
   | "secrets" // named secrets stored with the provider
+  | "volumes" // persistent shared volumes mounted into sandboxes
   | "registry" // a small key-value store that everyone using the provider account sees (shared sandboxes)
   | "tunnels" // provider-managed public HTTPS to a port
   | "connectTokens" // short-lived tokens that let one client through the provider's HTTPS proxy to one port
@@ -68,6 +69,8 @@ export interface ImageFile {
 export interface ImageSpec {
   readonly base: string
   readonly steps: ReadonlyArray<ImageStep>
+  /** True when `base` is an already-built snapshot/image ID whose layers need not be re-applied. */
+  readonly prebuilt?: boolean
 }
 
 /** Set `headers` on HTTPS requests to `domain`. `$NAME` in a value is a key of `secret`. */
@@ -91,11 +94,21 @@ export interface SidecarSpec {
   readonly ports?: ReadonlyArray<number>
 }
 
+/** A persistent volume mounted into a sandbox (capability `volumes`). */
+export interface VolumeMountSpec {
+  readonly name: string
+  readonly mountPath: string
+  readonly version?: 1 | 2
+  readonly readOnly?: boolean
+  readonly subPath?: string
+}
+
 /** What a sandbox's instance is created with, on every wake. Never holds a credential. */
 export interface SandboxSpec {
   readonly env: Readonly<Record<string, string>>
   readonly egress: ReadonlyArray<EgressRule>
   readonly sidecars: ReadonlyArray<SidecarSpec>
+  readonly volumes?: ReadonlyArray<VolumeMountSpec>
   readonly runtime?: "gvisor" | "vm"
   /** Ports the provider should publish as public tunnels (capability `tunnels`). */
   readonly ports?: ReadonlyArray<number>
@@ -291,6 +304,8 @@ export interface Instance {
   readonly connectToken: (port: number, metadata: string) => Promise<{ readonly url: string; readonly token: string; readonly header?: string }>
   /** Run a shell command in one of the instance's sidecars (capability `sidecars`). */
   readonly sidecarExec: (sidecar: string, command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Promise<ExecResult>
+  /** Refresh mounted volumes so commits written elsewhere become visible (capability `volumes`). */
+  readonly reloadVolumes?: () => Promise<void>
 }
 
 export interface CoreSettings {
@@ -308,6 +323,10 @@ export interface CoreSettings {
   readonly repos: ReadonlyArray<string>
   /** Per repo (by its directory name under /work): terminals to start on every boot. */
   readonly repoPanes: Readonly<Record<string, ReadonlyArray<{ readonly label: string; readonly command: string }>>>
+  /** Custom Docker/OCI base image ref or prebuilt snapshot ID (defaults to `BASE_IMAGE`). */
+  readonly baseImage?: string
+  /** True when `baseImage` is a prebuilt/baked snapshot ID whose plugin layers can be skipped. */
+  readonly baseImagePrebuilt?: boolean
   /** Dockerfile commands added to the sandbox image, after everything the plugins add: the
    * slow, rarely changing installs that would otherwise run in every new sandbox's setup. */
   readonly image: ReadonlyArray<string>
@@ -345,6 +364,17 @@ export interface ProviderAccess {
   readonly readSecret: (name: string) => Promise<Readonly<Record<string, string>>>
   /** The identity a sidecar presents to third parties (capability `sidecars.identity`). */
   readonly identity: (sidecar: string) => Promise<{ readonly issuer: string; readonly audience: string; readonly subjects: ReadonlyArray<string>; readonly account: string }>
+  /** Ensure a persistent volume exists (capability `volumes`). */
+  readonly ensureVolume?: (name: string, options?: { readonly version?: 1 | 2 }) => Promise<void>
+  /** Push own environment mirror and/or pull other environments from a persistent volume (capability `volumes`). */
+  readonly syncVolumeDir?: (options: {
+    readonly volume: string
+    readonly version?: 1 | 2
+    readonly localDir: string
+    readonly ownEnvId?: string
+    readonly pushOnly?: boolean
+    readonly pullOnly?: boolean
+  }) => Promise<{ readonly uploaded: ReadonlyArray<string>; readonly downloaded: ReadonlyArray<string> }>
 }
 
 /** Available to every hook: the profile, its provider and what other plugins registered. */
@@ -415,6 +445,8 @@ export interface CommandContext extends ProfileContext {
    * a sandbox that is asleep is null. Output of a wake goes to stderr.
    */
   readonly open: (name: string, options?: { readonly wake?: boolean }) => Promise<{ readonly ctx: SandboxContext; readonly instance: Instance } | null>
+  /** Reload mounted volumes on awake sandboxes in this profile. */
+  readonly reloadAwakeVolumes?: () => Promise<ReadonlyArray<string>>
 }
 
 /** A subcommand a plugin adds to the CLI, e.g. `sbx aws-setup`. Runs in a profile. */

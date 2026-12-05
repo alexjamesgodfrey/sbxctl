@@ -1,3 +1,4 @@
+# sbx-parallel: boot
 # Codex: on PATH, configured for its model provider (the model proxy on the tailnet, or OpenAI with
 # the key added outside the sandbox), and trusting every repo under /work.
 [ -L /opt/sbx/disabled/codex ] && mv /opt/sbx/disabled/codex /usr/bin/codex

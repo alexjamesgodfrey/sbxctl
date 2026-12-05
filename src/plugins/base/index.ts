@@ -49,33 +49,45 @@ export const base = (): SandboxPlugin => ({
   },
   // Generic: nothing about any particular repo. Project dependencies are installed by setup
   // scripts or agents, and the sandbox's snapshot keeps them.
-  image: (ctx) => [
-    // The profile's own layer comes last, so changing it rebuilds nothing else.
-    ...(ctx.settings.image.length ? [{ id: "profile", order: 90, commands: [...ctx.settings.image] }] : []),
-    {
-      id: "base", order: 10,
-      commands: [
-        "RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends " +
-          "git curl wget ca-certificates gnupg procps psmisc jq iproute2 dnsutils less vim-tiny openssh-client ripgrep fd-find " +
-          "unzip zip build-essential pkg-config socat sqlite3 tmux lsof && rm -rf /var/lib/apt/lists/*",
-        "RUN ln -sf /usr/bin/fdfind /usr/local/bin/fd && git config --system init.defaultBranch main && git config --system advice.detachedHead false",
-      ],
-    },
-    {
-      id: "node", order: 12,
-      commands: ["RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && apt-get install -y -qq nodejs && rm -rf /var/lib/apt/lists/*"],
-    },
-    {
-      id: "cli-tools", order: 14,
-      commands: [
-        "RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /usr/share/keyrings/githubcli-archive-keyring.gpg" +
-          ' && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list' +
-          " && apt-get update -qq && apt-get install -y -qq gh && rm -rf /var/lib/apt/lists/*",
-        "RUN curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip -o /tmp/aws.zip && cd /tmp && unzip -q aws.zip && ./aws/install && rm -rf /tmp/aws /tmp/aws.zip",
-        "RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh && curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash",
-      ],
-    },
-  ],
+  image: (ctx) => {
+    const customBase = Boolean(
+      ctx.settings.baseImage &&
+        ctx.settings.baseImage !== BASE_IMAGE &&
+        !ctx.settings.baseImage.startsWith("im-"),
+    )
+    const basePackages =
+      "git curl wget ca-certificates gnupg procps psmisc jq iproute2 dnsutils less vim-tiny openssh-client ripgrep fd-find " +
+      "unzip zip build-essential pkg-config socat sqlite3 tmux lsof" +
+      (customBase ? " python3" : "")
+    const nodeInstall = customBase
+      ? "RUN command -v node >/dev/null 2>&1 && [ \"$(node -p 'parseInt(process.versions.node,10)')\" -ge 22 ] 2>/dev/null || (curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && apt-get install -y -qq nodejs && rm -rf /var/lib/apt/lists/*)"
+      : "RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && apt-get install -y -qq nodejs && rm -rf /var/lib/apt/lists/*"
+    return [
+      // The profile's own layer comes last, so changing it rebuilds nothing else.
+      ...(ctx.settings.image.length ? [{ id: "profile", order: 90, commands: [...ctx.settings.image] }] : []),
+      {
+        id: "base", order: 10,
+        commands: [
+          `RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ${basePackages} && rm -rf /var/lib/apt/lists/*`,
+          "RUN ln -sf /usr/bin/fdfind /usr/local/bin/fd && git config --system init.defaultBranch main && git config --system advice.detachedHead false",
+        ],
+      },
+      {
+        id: "node", order: 12,
+        commands: [nodeInstall],
+      },
+      {
+        id: "cli-tools", order: 14,
+        commands: [
+          "RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /usr/share/keyrings/githubcli-archive-keyring.gpg" +
+            ' && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list' +
+            " && apt-get update -qq && apt-get install -y -qq gh && rm -rf /var/lib/apt/lists/*",
+          "RUN curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip -o /tmp/aws.zip && cd /tmp && unzip -q aws.zip && ./aws/install && rm -rf /tmp/aws /tmp/aws.zip",
+          "RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh && curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash",
+        ],
+      },
+    ]
+  },
   guest: (ctx) => {
     const setup = setupFiles(ctx, ctx.sandbox)
     return {

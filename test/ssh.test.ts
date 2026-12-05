@@ -89,11 +89,14 @@ describe("the ssh plugin", () => {
     const guest = (await plugin.guest!(context())) as GuestContribution
     expect(guest.env).toEqual({ SBX_NETWORK: "ssh", SBX_SSH_RELAY_PORT: "2300", SBX_PORTS: "", SBX_LENDS: "" })
     expect(guest.files!.map((f) => f.path)).toEqual(["/run/sbx/ssh/relay.py", "/run/sbx/ssh/person.sh"])
-    expect(guest.steps).toEqual([expect.objectContaining({ kind: "boot", order: 21, name: "ssh" })])
+    expect(guest.steps).toEqual([
+      expect.objectContaining({ kind: "boot", order: 21, name: "ssh" }),
+      expect.objectContaining({ kind: "boot", order: 65, name: "ssh-work-share" }),
+    ])
     // A published port is watched for use: a browser on it keeps the sandbox awake.
     const withPorts = (await plugin.guest!(context({ ports: [{ name: "auth", port: 3010 }] }))) as GuestContribution
     expect(withPorts.env!.SBX_PORTS).toBe("auth:3010:0:3010")
-    expect(withPorts.steps!.map((s) => `${s.kind}:${s.name}`)).toEqual(["boot:ssh", "activity:ports"])
+    expect(withPorts.steps!.map((s) => `${s.kind}:${s.name}`)).toEqual(["boot:ssh", "boot:ssh-work-share", "activity:ports"])
     expect(plugin.image!(context())[0]!.commands.join("\n")).toContain("openssh-server")
     const reg = registry()
     plugin.register!({ ...context(), registry: reg } as ProfileContext)
@@ -198,6 +201,42 @@ describe("the ssh plugin", () => {
     expect(calls).toHaveLength(0)
     expect(tokens).toBe(1)
     expect(started).toHaveLength(1)
+  })
+
+  test("skips empty forwarder daemon while caching connect token, and skips redundant person.sh on wake when already provisioned", async () => {
+    const started: string[] = []
+    const plugin = ssh({}, { startForwarder: (profile, sandbox) => void started.push(`${profile}/${sandbox}`), reachable: async () => true })
+    let localData: Record<string, unknown> = {}
+    const emptyReg = (): Registry => ({ agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } })
+    const makeCtx = (firstBoot: boolean): SandboxContext => ({
+      ...context({ reg: emptyReg() }),
+      sandbox: { name: "empty-ports", repo: null, branch: null, workdir: "/work/app", repos: [], firstBoot, kind: "dev", owner: account() },
+      local: { get: () => localData, set: (patch) => { localData = { ...localData, ...patch } } },
+    })
+
+    const calls: Call[] = []
+    const inst: Instance = {
+      ...instance(calls),
+      connectToken: async () => ({ url: "https://x", token: "header.e30=.sig" }),
+    }
+    const wakeCtx1 = makeCtx(false)
+    plugin.register!(wakeCtx1)
+    await plugin.ready!(wakeCtx1, inst, { pair: false, open: false })
+    expect(started).toHaveLength(0)
+    expect(existsSync(paths.tokenPath("empty-ports"))).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(localData.personUser).toBe(account())
+
+    // Second wake with same key + user skips redundant synchronous person.sh exec.
+    const calls2: Call[] = []
+    await plugin.ready!(makeCtx(false), { ...inst, exec: instance(calls2).exec }, { pair: false, open: false })
+    expect(calls2).toHaveLength(0)
+
+    // Changing persisted key hash forces person.sh to re-run.
+    localData = { ...localData, personKeyHash: "stale-hash" }
+    const calls3: Call[] = []
+    await plugin.ready!(makeCtx(false), { ...inst, exec: instance(calls3).exec }, { pair: false, open: false })
+    expect(calls3).toHaveLength(1)
   })
 
   test("a port taken on this machine is forwarded from another one, and said so", async () => {

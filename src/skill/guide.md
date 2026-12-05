@@ -111,6 +111,8 @@ and dashes, 31 at most, unique across profiles.
 | `sbx url NAME` | where it and its published ports are reached | `--json` |
 | `sbx logs NAME [-n LINES]` | the end of its boot, T3 and network logs | text |
 | `sbx plan NAME [--repo R]` | what it would be made of: image, environment, boot steps. Creates nothing; NAME need not exist | `--json` |
+| `sbx image build` | build and print a reusable base image snapshot | `--json` |
+| `sbx image bake [--repo R] [--branch B]` | clone a repo, run setup, and snapshot a pre-baked base image | `--json` |
 | `sbx run NAME -- COMMAND...` | run a command in it | the command's output |
 | `sbx setup NAME` | upload the setup scripts as they are now and run them | |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again (T3 Code, Rex.app, the Codex app): for the person, when they ask | |
@@ -143,6 +145,7 @@ A profile's plugins add commands, listed under `pluginCommands` in `sbx commands
 | `sbx init [--rotate-ca]`, `sbx aws-setup --aws-profile P` | aws | once per profile: the edge's certificate authority, and the AWS role. They change cloud accounts: the person runs these |
 | `sbx browse status`, `sbx browse attach NAME`, `sbx browse detach NAME`, `sbx browse context ls` | browse | which sandboxes the person's browser is lent to; lend it to one, or stop |
 | `sbx browse setup`, `sbx browse pair`, `sbx browse context add NAME`, `sbx browse context rm NAME` | browse | pair a browser with this machine. They need the person at the browser |
+| `sbx sessions sync`, `sbx sessions reload` | sessions | sync shared T3 Code sessions with this machine and reload mounted volumes |
 
 ## What a person does in `sbx tui`, as commands
 

@@ -1,3 +1,4 @@
+# sbx-parallel: boot
 # Claude Code: on PATH, pointed at the model proxy on the tailnet with the token it accepts from
 # sandboxes, and past its first-run prompts for every repo under /work.
 [ -L /opt/sbx/disabled/claude ] && mv /opt/sbx/disabled/claude /usr/bin/claude
