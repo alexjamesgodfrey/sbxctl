@@ -12,5 +12,8 @@ export { SandboxProvider, SbxError, NameInUse, type CreateRequest, type ExitSnap
 export { modal, type ModalOptions } from "./providers/modal/index.ts"
 export { dockerLocal, type DockerOptions } from "./providers/docker/index.ts"
 export { exe, type ExeOptions } from "./providers/exe/index.ts"
+export { describeSecret, forgetSecret, secretFields, type SecretProvider, type SecretRef } from "./core/secrets.ts"
+export { awsSecrets, type AwsSecretsOptions } from "./secrets/aws.ts"
+export { onePassword, type OnePasswordOptions } from "./secrets/onepassword.ts"
 export { nitro, type NitroOptions } from "./providers/nitro/index.ts"
 export * from "./plugins/index.ts"

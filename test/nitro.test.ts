@@ -94,7 +94,7 @@ describe("options and config.toml", () => {
     expect(profileInput("p", sections({ nitro: { ...REGION, cluster: "dev", namespace: "agents" } })).provider!.description).toBe("AWS Nitro dev/agents (us-west-2)")
 
     const both = { modal: { profile: "acme" }, nitro: REGION }
-    expect(() => profileInput("p", sections(both))).toThrow("has config for multiple providers (modal, nitro)")
+    expect(() => profileInput("p", sections(both))).toThrow("has settings for several providers (modal, nitro)")
     expect(profileInput("p", sections({ ...both, provider: "nitro" })).provider!.name).toBe("nitro")
     expect(() => profileInput("p", sections({ provider: "nitro" }))).toThrow("needs the AWS region of its cluster")
   })
@@ -420,7 +420,7 @@ describe("the engine on the nitro provider", () => {
     fake.onExec = (cmd) => (cmd.includes("/run/sbx/state") ? { code: 0, stdout: "S:ready\n", stderr: "" } : { code: 0, stdout: "", stderr: "" })
     const def = nitroWith(REGION, { transport: fake.transport })
     const store = new state.Store(":memory:")
-    const plugins: SandboxPlugin[] = [{ id: "probe", kind: "feature", doctor: () => [{ level: "ok", label: "probe" }] }]
+    const plugins: SandboxPlugin[] = [{ id: "probe", kind: "tool", doctor: () => [{ level: "ok", label: "probe" }] }]
     const engine = await go(
       makeEngine({ name: "work", base: "work", dir: "/tmp/sbx-nitro-work", source: "test", shared: false, settings: SETTINGS, provider: def, plugins }, store).pipe(Effect.provide(def.layer)),
     )

@@ -58,10 +58,10 @@ role_arn = "arn:aws:iam::123456789012:role/sbx-work"   # printed by `sbx aws-set
 region = "us-west-2"
 
 # Optional: Codex with an API key (added at the egress) instead of the model proxy, and no Claude.
-# [profiles.work.models]
-# codex_auth = "api-key"                        # then `sbx secret openai -p work`
-# [profiles.work.agents]
-# claude = false
+# [profiles.work.codex]
+# auth = "api-key"                              # then `sbx secret openai -p work`
+# [profiles.work.claude]
+# enabled = false
 
 # Optional: also join a company tailnet, only for Tailscale SSH (`ssh build` inside the sandbox).
 # `name` is what turns it on.

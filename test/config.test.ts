@@ -80,7 +80,7 @@ const root = (text: string) => {
 }
 
 const ids = (profile: ProfileConfig) => profile.plugins.map((p) => p.id)
-const plugin = (id: string, more: Partial<SandboxPlugin> = {}): SandboxPlugin => ({ id, kind: "feature", ...more })
+const plugin = (id: string, more: Partial<SandboxPlugin> = {}): SandboxPlugin => ({ id, kind: "tool", ...more })
 
 /**
  * An engine for `profile` on the fake provider, with only the plugins named: what those make of
@@ -226,7 +226,7 @@ describe("config.toml", () => {
   test("an unknown profile, and a profile without a Modal profile, say what is wrong", () => {
     const r = root(CFG + '\n[profiles.empty.git]\nemail = "x"\n')
     expect(refusal(() => r.profile("nope"))).toBe('unknown profile "nope" (configured: work, personal, empty; see `sbx profile ls`)')
-    expect(refusal(() => r.profile("empty"))).toBe('profile empty: needs Modal credentials: [profiles.empty.modal] profile = "<a profile in ~/.modal.toml>", or aws_secret = "<a secret in AWS Secrets Manager>"')
+    expect(refusal(() => r.profile("empty"))).toBe('profile empty: needs Modal credentials: [profiles.empty.modal] profile = "<a profile in ~/.modal.toml>", or secret = "<a secret of its secret provider, [secrets]>"')
     // The others are not affected by the broken one.
     expect(r.profile("work").name).toBe("work")
   })
@@ -263,18 +263,79 @@ describe("config.toml", () => {
     // Rex connects over either.
     expect(ids(ssh)).toContain("rex")
     expect(ids(tailnet)).toContain("rex")
-    // Without a tailnet there is nothing to forward a proxy's tailnet address over.
-    expect(refusal(() => root(modal + '[profiles.solo.ssh]\nenabled = true\n[profiles.solo.models]\nanthropic_base_url = "https://m.example.ts.net"\ntailnet_forwards = ["m.example.ts.net:443"]\n').profile("solo"))).toBe(
-      "profile solo: [models] tailnet_forwards need [tailscale]",
-    )
   })
 
-  test("Modal credentials from a profile in ~/.modal.toml, or from a secret in AWS", () => {
+  test("a plugin's part that needs another network is refused when the profile is used, with the plugin named", async () => {
+    const modal = '[profiles.solo.modal]\nprofile = "m"\n'
+    const whyNot = (profile: ProfileConfig, only: ReadonlyArray<string>) =>
+      engineWith(profile, only).then(
+        () => "accepted",
+        (error: unknown) => (error as SbxError).message,
+      )
+    // Without a tailnet there is nothing to forward a proxy's tailnet address over.
+    const forwards = root(modal + '[profiles.solo.ssh]\nenabled = true\n[profiles.solo.models]\nanthropic_base_url = "https://m.example.ts.net"\ntailnet_forwards = ["m.example.ts.net:443"]\n').profile("solo")
+    expect(await whyNot(forwards, ["ssh", "models"])).toBe(
+      'profile solo: the models plugin needs a private network that the sandbox joins ("forwards"). The ssh network doesn\'t offer that; the tailscale network does',
+    )
+    // A person's browser is lent over their ssh connection.
+    const lent = root(BASE + "[profiles.a.browse]\nenabled = true\n").profile("a")
+    expect(await whyNot(lent, ["tailscale", "browse"])).toBe(
+      'profile a: the browse plugin needs a network that carries what people\'s machines lend ("lends"). The tailscale network doesn\'t offer that; the ssh network does',
+    )
+    expect(await whyNot(root(BASE + '[profiles.a.models]\nanthropic_base_url = "https://m.example.ts.net"\ntailnet_forwards = ["m.example.ts.net:443"]\n').profile("a"), ["tailscale", "models"])).toBe("accepted")
+  })
+
+  test("Modal credentials from a profile in ~/.modal.toml, or from a secret of the profile's secret provider", async () => {
     const net = "[profiles.solo.ssh]\nenabled = true\n"
     expect(refusal(() => root(net + '[profiles.solo.modal]\nenvironment = "dev"\n').profile("solo"))).toContain("needs Modal credentials")
-    const fromAws = root(net + '[profiles.solo.modal]\naws_secret = "team/dev/modal"\nworkspace = "acme"\n').profile("solo")
-    expect(fromAws.provider.description).toBe("Modal acme/dev")
-    expect(root(net + '[profiles.solo.modal]\naws_secret = "team/dev/modal"\n').profile("solo").provider.description).toBe("Modal team/dev/modal/dev")
+    expect(root(net + '[profiles.solo.modal]\nprofile = "m"\n').profile("solo").provider.credentials).toBe("profile m in ~/.modal.toml")
+    // AWS Secrets Manager unless the profile says otherwise.
+    const fromAws = root(net + '[profiles.solo.modal]\nsecret = "team/dev/modal"\nworkspace = "acme"\n').profile("solo")
+    expect(fromAws.provider).toMatchObject({ description: "Modal acme/dev", credentials: "secret team/dev/modal in AWS Secrets Manager (us-west-2)" })
+    expect(root(net + '[profiles.solo.modal]\nsecret = "team/dev/modal"\n[profiles.solo.secrets]\nregion = "eu-west-1"\n').profile("solo").provider).toMatchObject({
+      description: "Modal team/dev/modal/dev",
+      credentials: "secret team/dev/modal in AWS Secrets Manager (eu-west-1)",
+    })
+    const from1Password = root(net + '[profiles.solo.modal]\nsecret = "sbx-modal"\n[profiles.solo.secrets]\nprovider = "1password"\nvault = "Engineering"\n').profile("solo")
+    expect(from1Password.provider.credentials).toBe("secret sbx-modal in 1Password (vault Engineering; kept on this machine for 12 h)")
+    // One secret provider for a team, set once for every profile.
+    expect(root('[defaults.secrets]\nprovider = "1password"\n' + net + '[profiles.solo.modal]\nsecret = "sbx-modal"\n').profile("solo").provider.credentials).toBe("secret sbx-modal in 1Password (any vault; kept on this machine for 12 h)")
+    expect(refusal(() => root(net + '[profiles.solo.modal]\nsecret = "x"\n[profiles.solo.secrets]\nprovider = "vault"\n').profile("solo"))).toBe('profile solo: [secrets] provider is "aws" or "1password", not "vault"')
+    // 1Password asks a person to approve, so what it gave is kept for a while: how long is each person's own to say.
+    const asked = root(net + '[profiles.solo.modal]\nsecret = "sbx-modal"\n[profiles.solo.secrets]\nprovider = "1password"\nkeep_hours = 0\n').profile("solo")
+    expect(asked.provider.credentials).toBe("secret sbx-modal in 1Password (any vault; asked every time)")
+    expect(root(net + '[profiles.solo.modal]\nsecret = "sbx-modal"\n[profiles.solo.secrets]\nprovider = "1password"\nkeep_hours = 1.5\n').profile("solo").provider.credentials).toContain("kept on this machine for 1.5 h")
+    for (const bad of ["-1", '"a day"']) {
+      expect(refusal(() => root(net + `[profiles.solo.modal]\nsecret = "x"\n[profiles.solo.secrets]\nkeep_hours = ${bad}\n`).profile("solo"))).toBe(`profile solo: [secrets] keep_hours is a number of hours, 0 or more, not ${bad}`)
+    }
+    const { MACHINE_ONLY } = await import("../src/core/toml.ts")
+    expect(MACHINE_ONLY).toContain("secrets.keep_hours")
+    // `sbx doctor` says where the credentials come from, next to whether they work.
+    const findings = await Effect.runPromise((await engineWith(asked, [])).doctor)
+    expect(findings.map((f) => f.label)).toContain("credentials: secret sbx-modal in 1Password (any vault; asked every time)")
+  })
+
+  test("an exe.dev key from a file, or from a secret of the profile's secret provider", () => {
+    const net = '[profiles.solo]\nprovider = "exe"\n[profiles.solo.ssh]\nenabled = true\n'
+    expect(root(net + '[profiles.solo.exe]\nssh_key = "~/.ssh/exe"\n').profile("solo").provider.credentials).toBe("key ~/.ssh/exe")
+    expect(root(net + '[profiles.solo.exe]\nsecret = "sbx-exe"\n[profiles.solo.secrets]\nprovider = "1password"\nvault = "Engineering"\n').profile("solo").provider).toMatchObject({
+      description: "exe.dev (sbx)",
+      credentials: "secret sbx-exe in 1Password (vault Engineering; kept on this machine for 12 h)",
+    })
+    expect(refusal(() => root(net).profile("solo"))).toContain('needs exe.dev credentials: [profiles.solo.exe] ssh_key = "<a private key registered with your exe.dev account>", or secret =')
+  })
+
+  test("the names a provider's AWS secret had before secret providers still work", () => {
+    const net = "[profiles.solo.ssh]\nenabled = true\n"
+    const before = root(net + '[profiles.solo.modal]\naws_secret = "team/dev/modal"\naws_region = "eu-west-1"\naws_profile = "team"\nworkspace = "acme"\n')
+    expect(before.profile("solo").provider).toMatchObject({ description: "Modal acme/dev", credentials: "secret team/dev/modal in AWS Secrets Manager (eu-west-1)" })
+    const settings = before.describe!("solo")
+    const section = (name: string) => Object.fromEntries((settings.sections.find((s) => s.name === name)?.entries ?? []).map((e) => [e.key, `${JSON.stringify(e.value)} (${e.from})`]))
+    expect(section("secrets")).toEqual({ provider: '"aws" (default)', region: '"eu-west-1" (yours)', profile: '"team" (yours)', vault: '"" (default)', account: '"" (default)', keep_hours: "12 (default)" })
+    expect(section("modal")).toMatchObject({ secret: '"team/dev/modal" (yours)' })
+    expect(Object.keys(section("modal"))).not.toContain("aws_secret")
+    const exeBefore = root('[profiles.solo]\nprovider = "exe"\n' + net + '[profiles.solo.exe]\naws_secret = "team/exe"\naws_region = "eu-west-1"\n').profile("solo")
+    expect(exeBefore.provider.credentials).toBe("secret team/exe in AWS Secrets Manager (eu-west-1)")
   })
 
   test("a model proxy at a public address gets its key at the egress", () => {
@@ -304,7 +365,7 @@ describe("config.toml", () => {
     // Nothing says "vm" in the file: the docker plugin asks for it.
     const docker = root(BASE + "[profiles.a.sandbox]\ndocker = true\n").profile("a")
     expect(docker.settings.runtime).toBeUndefined()
-    expect(docker.plugins.find((p) => p.id === "docker")).toMatchObject({ kind: "feature", requires: ["runtime.vm"] })
+    expect(docker.plugins.find((p) => p.id === "docker")).toMatchObject({ kind: "tool", requires: ["runtime.vm"] })
     const plan = await Effect.runPromise((await engineWith(docker, ["docker"])).plan("x"))
     expect(plan.spec.runtime).toBe("vm")
     expect(plan.image.steps.map((s) => s.id)).toContain("docker")
@@ -313,7 +374,9 @@ describe("config.toml", () => {
     // Saying "vm" as well is fine; any other runtime is a contradiction.
     expect(root(BASE + '[profiles.a.sandbox]\ndocker = true\nruntime = "vm"\n').profile("a").settings.runtime).toBe("vm")
     expect(refusal(() => root(BASE + '[profiles.a.sandbox]\ndocker = true\nruntime = "gvisor"\n').profile("a"))).toBe('profile a: [sandbox] docker = true needs runtime = "vm", not "gvisor"')
-    expect(refusal(() => root(BASE + '[profiles.a.models]\ncodex_auth = "key"\n').profile("a"))).toBe('profile a: [models] codex_auth is "proxy" or "api-key", not "key"')
+    expect(refusal(() => root(BASE + '[profiles.a.codex]\nauth = "key"\n').profile("a"))).toBe('profile a: [codex] auth is "proxy" or "api-key", not "key"')
+    // Under the name it had before, too.
+    expect(refusal(() => root(BASE + '[profiles.a.models]\ncodex_auth = "key"\n').profile("a"))).toBe('profile a: [codex] auth is "proxy" or "api-key", not "key"')
     // Without docker a runtime is just a setting.
     expect(root(BASE + '[profiles.a.sandbox]\nruntime = "gvisor"\n').profile("a").settings.runtime).toBe("gvisor")
 
@@ -389,21 +452,85 @@ describe("config.toml", () => {
     expect(refusal(() => root(BASE + '[profiles.a.sleep]\nignore = "pane:dev"\n').profile("a"))).toBe("profile a: [sleep] ignore and keep_awake are lists")
   })
 
+  test("each agent has a section of its own, and the names its settings had before still work", async () => {
+    /** The agents a profile gets: how each is started, and the secret Codex's key is read from. */
+    const agents = async (text: string) => {
+      const profile = root(text).profile("a")
+      const engine = await engineWith(profile, ["codex", "claude"])
+      const egress = (await Effect.runPromise(engine.plan("x"))).spec.egress.filter((rule) => rule.domain === "api.openai.com")
+      return { commands: engine.context.registry.agents.map((a) => a.command), secret: egress[0]?.secret }
+    }
+    expect(await agents(BASE)).toEqual({ commands: ["codex -m gpt-6.2-sol", "claude --model claude-opus-5-5"], secret: undefined })
+    expect(await agents(BASE + '[profiles.a.codex]\nmodel = "gpt-new"\nauth = "api-key"\nsecret = "team-openai"\n[profiles.a.claude]\nenabled = false\n')).toEqual({
+      commands: ["codex -m gpt-new"],
+      secret: "team-openai",
+    })
+    expect(await agents(BASE + '[profiles.a.claude]\nmodel = "claude-new"\n[profiles.a.codex]\nenabled = false\n')).toEqual({ commands: ["claude --model claude-new"], secret: undefined })
+    // The same four settings of Codex and two of Claude, where they were before.
+    const before = '[profiles.a.welcome]\ncodex_model = "gpt-old"\nclaude_model = "claude-old"\n[profiles.a.models]\ncodex_auth = "api-key"\nopenai_secret = "old-openai"\n'
+    expect(await agents(BASE + before)).toEqual({ commands: ["codex -m gpt-old", "claude --model claude-old"], secret: "old-openai" })
+    expect((await agents(BASE + "[profiles.a.agents]\nclaude = false\n")).commands).toEqual(["codex -m gpt-6.2-sol"])
+    expect((await agents(BASE + "[profiles.a.agents]\ncodex = false\n")).commands).toEqual(["claude --model claude-opus-5-5"])
+    // The other settings of those sections are untouched by the move.
+    const mixed = root(BASE + '[profiles.a.welcome]\ncodex_model = "gpt-old"\nprompt = "hi"\n[profiles.a.models]\ncodex_auth = "api-key"\nopenai_base_url = "https://models:8318/v1"\n').profile("a")
+    expect(mixed.settings.welcome.prompt).toBe("hi")
+    expect(ids(mixed)).toContain("models")
+  })
+
+  test("an old name and a new one for the same setting: the later layer wins, and in one layer the new name", async () => {
+    const codex = async (text: string) => {
+      const profile = root(text).profile("a")
+      if (!ids(profile).includes("codex")) return "off"
+      return (await engineWith(profile, ["codex"])).context.registry.agents[0]!.command
+    }
+    // A profile's setting wins over [defaults], whichever name each uses.
+    expect(await codex(BASE + '[defaults.codex]\nmodel = "from-defaults"\n[profiles.a.welcome]\ncodex_model = "from-profile"\n')).toBe("codex -m from-profile")
+    expect(await codex(BASE + '[defaults.welcome]\ncodex_model = "from-defaults"\n[profiles.a.codex]\nmodel = "from-profile"\n')).toBe("codex -m from-profile")
+    expect(await codex(BASE + "[defaults.agents]\ncodex = false\n[profiles.a.codex]\nenabled = true\n")).toBe("codex -m gpt-6.2-sol")
+    expect(await codex(BASE + "[defaults.codex]\nenabled = true\n[profiles.a.agents]\ncodex = false\n")).toBe("off")
+    // Both in one layer: the section of its own is the one that counts.
+    expect(await codex(BASE + '[profiles.a.welcome]\ncodex_model = "old-name"\n[profiles.a.codex]\nmodel = "new-name"\n')).toBe("codex -m new-name")
+    expect(await codex(BASE + "[profiles.a.agents]\ncodex = false\n[profiles.a.codex]\nenabled = true\n")).toBe("codex -m gpt-6.2-sol")
+  })
+
+  test("settings are shown under today's names, wherever they were written", () => {
+    const settings = root(BASE + '[defaults.welcome]\ncodex_model = "gpt-old"\n[profiles.a.agents]\nclaude = false\n[profiles.a.models]\ncodex_auth = "api-key"\n').describe!("a")
+    const section = (name: string) => Object.fromEntries((settings.sections.find((s) => s.name === name)?.entries ?? []).map((e) => [e.key, `${JSON.stringify(e.value)} (${e.from})`]))
+    expect(section("codex")).toEqual({ enabled: "true (default)", model: '"gpt-old" (your defaults)', auth: '"api-key" (yours)', secret: '"sbx-openai" (default)' })
+    expect(section("claude")).toEqual({ enabled: "false (yours)", model: '"claude-opus-5-5" (default)' })
+    expect(settings.sections.map((s) => s.name)).not.toContain("agents")
+    expect(Object.keys(section("welcome"))).toEqual(["enabled", "prompt", "threads"])
+    expect(Object.keys(section("models"))).toEqual(["anthropic_base_url", "openai_base_url", "tailnet_forwards", "key_secret"])
+    // A file is read, never rewritten: the text of a layer is as it was.
+    expect(DEFAULTS.agents).toBeUndefined()
+  })
+
+  test("a setting's name today is found from one it had before, and back", async () => {
+    const { earlierNames, todaysName } = await import("../src/core/toml.ts")
+    expect(todaysName("agents.claude")).toBe("claude.enabled")
+    expect(todaysName("modal.aws_profile")).toBe("secrets.profile")
+    expect(todaysName("exe.aws_secret")).toBe("exe.secret")
+    expect(todaysName("rex.app")).toBe("rex.app")
+    expect(earlierNames("secrets.profile")).toEqual(["modal.aws_profile", "exe.aws_profile"])
+    expect(earlierNames("codex.model")).toEqual(["welcome.codex_model"])
+    expect(earlierNames("rex.app")).toEqual([])
+  })
+
   test("sections switch the built-in plugins on and off", () => {
     const usual = ids(root(BASE).profile("a"))
-    for (const id of ["tailscale", "codex", "claude", "nvim", "rex", "t3", "sleep"]) expect(usual).toContain(id)
+    for (const id of ["tailscale", "codex", "claude", "lazyvim", "rex", "t3", "sleep"]) expect(usual).toContain(id)
     for (const id of ["models", "github", "docker", "ssh", "tailscale-ssh"]) expect(usual).not.toContain(id)
     // Codex comes before Claude: the order of the first-boot layout.
     expect(usual.indexOf("codex")).toBeLessThan(usual.indexOf("claude"))
 
     const changed = root(
       BASE +
-        "[profiles.a.agents]\nclaude = false\n[profiles.a.editor]\nnvim = false\n[profiles.a.rex]\nenabled = false\n[profiles.a.github]\nenabled = true\n" +
+        "[profiles.a.agents]\nclaude = false\n[profiles.a.editor]\nlazyvim = false\n[profiles.a.rex]\nenabled = false\n[profiles.a.github]\nenabled = true\n" +
         '[profiles.a.models]\nopenai_base_url = "https://models:8318/v1"\n' +
         '[[profiles.a.egress.header]]\ndomain = "api.example.com"\nsecret = "sbx-example"\nheaders = { Authorization = "Bearer $TOKEN" }\n',
     ).profile("a")
     for (const id of ["tailscale", "codex", "t3", "models", "github", "egress-api.example.com"]) expect(ids(changed)).toContain(id)
-    for (const id of ["claude", "nvim", "rex"]) expect(ids(changed)).not.toContain(id)
+    for (const id of ["claude", "lazyvim", "rex"]) expect(ids(changed)).not.toContain(id)
     expect(new Set(ids(changed)).size).toBe(ids(changed).length)
   })
 })
@@ -626,6 +753,48 @@ describe("turning T3 off", () => {
   })
 })
 
+describe("the Codex app", () => {
+  const ssh = '[profiles.solo.modal]\nprofile = "m"\n[profiles.solo.ssh]\nenabled = true\n'
+
+  test("[codex_app] enabled = true: off unless turned on, and nothing of it in the sandbox", async () => {
+    expect(DEFAULTS.codex_app).toEqual({ enabled: false })
+    expect(ids(root(ssh).profile("solo"))).not.toContain("codex-app")
+    const on = root(ssh + "[profiles.solo.codex_app]\nenabled = true\n").profile("solo")
+    expect(on.plugins.find((p) => p.id === "codex-app")).toMatchObject({ kind: "client", needs: ["ssh"] })
+    // Introduced after T3 and Rex, on a network that has ssh names for sandboxes.
+    expect(ids(on).filter((id) => ["t3", "rex", "codex-app"].includes(id))).toEqual(["t3", "rex", "codex-app"])
+    const plan = async (profile: ProfileConfig) => Effect.runPromise((await engineWith(profile, ["ssh", "codex", "codex-app"])).plan("x"))
+    expect(await plan(on)).toEqual(await plan(root(ssh).profile("solo")))
+  })
+
+  test("whether your Codex app hears of sandboxes is your own setting, also in a shared profile", async () => {
+    const { MACHINE_ONLY } = await import("../src/core/toml.ts")
+    expect(MACHINE_ONLY).toContain("codex_app.enabled")
+  })
+})
+
+describe("co-authors", () => {
+  test("[coauthors]: off unless turned on, over ssh only, and the same for everyone", async () => {
+    const ssh = '[profiles.solo.modal]\nprofile = "m"\n[profiles.solo.ssh]\nenabled = true\n'
+    expect(ids(root(ssh).profile("solo"))).not.toContain("coauthors")
+    const on = root(ssh + "[profiles.solo.coauthors]\nenabled = true\n").profile("solo")
+    expect(ids(on)).toContain("coauthors")
+    const plan = await Effect.runPromise((await engineWith(on, ["ssh", "coauthors"])).plan("x"))
+    // Nothing in the sandbox's environment: only a commit is given the plugin's hooks.
+    expect(Object.keys(plan.spec.env).filter((name) => name.startsWith("GIT_CONFIG"))).toEqual([])
+    expect(plan.guest.files).toContain("/run/sbx/boot.d/29-coauthors.sh")
+    expect(plan.guest.files).toContain("/run/sbx/off.d/coauthors.sh")
+    // Who is connected is read from people's ssh logins.
+    const tailnet = root(BASE + "[profiles.a.coauthors]\nenabled = true\n").profile("a")
+    expect(await engineWith(tailnet, ["tailscale", "coauthors"]).then(() => "accepted", (error: unknown) => (error as SbxError).message)).toBe(
+      'profile a: the coauthors plugin needs people reaching the sandbox over ssh, each in an account of their own ("ssh"). The tailscale network doesn\'t offer that; the ssh network does',
+    )
+    // It changes what a sandbox is, so in a shared repo profile it is the repo's to set.
+    const { MACHINE_ONLY } = await import("../src/core/toml.ts")
+    expect(MACHINE_ONLY.filter((key) => key.startsWith("coauthors."))).toEqual([])
+  })
+})
+
 describe("MCP servers and browse", () => {
   const ssh = '[profiles.solo.modal]\nprofile = "m"\n[profiles.solo.ssh]\nenabled = true\n'
 
@@ -669,9 +838,6 @@ describe("MCP servers and browse", () => {
     const engine = await engineWith(on, ["ssh", "browse"])
     expect(engine.context.registry.mcpServers).toEqual([{ name: "browse", command: "/usr/local/bin/browse", args: ["mcp"] }])
     expect(engine.context.registry.lends.map((l) => l.name)).toEqual(["browse"])
-    expect(refusal(() => root(BASE + "[profiles.a.browse]\nenabled = true\n").profile("a"))).toBe(
-      "profile a: [browse] needs [ssh] enabled = true: a person's browser is lent to a sandbox over their ssh connection",
-    )
     expect(refusal(() => root(ssh + '[profiles.solo.browse]\nenabled = true\nlend = "everyone"\n').profile("solo"))).toBe('profile solo: [browse] lend is "own", "all" or "off", not "everyone"')
   })
 

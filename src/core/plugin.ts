@@ -33,6 +33,22 @@ export type Capability =
   | "tunnels" // provider-managed public HTTPS to a port
   | "connectTokens" // short-lived tokens that let one client through the provider's HTTPS proxy to one port
 
+/**
+ * What a profile's network can do for people and their machines. A plugin lists the ones it cannot
+ * work without in `needs`; a network offers one by having what it stands for in its `NetworkInfo`.
+ */
+export type NetworkFeature =
+  | "ssh" // people reach the sandbox over ssh, each in an account of their own, by a name this machine's ssh knows
+  | "lends" // it carries what people's machines lend the sandbox (the registry's `lends`)
+  | "forwards" // the sandbox joins a private network, where the registry's `forwards` are reached
+
+/** Each network feature in words, and how a network's `NetworkInfo` shows that it offers it. */
+export const NETWORK_FEATURES: Readonly<Record<NetworkFeature, { readonly what: string; readonly by: string; readonly offered: (network: NetworkInfo) => boolean }>> = {
+  ssh: { what: "people reaching the sandbox over ssh, each in an account of their own", by: "ssh", offered: (network) => network.ssh !== undefined },
+  lends: { what: "a network that carries what people's machines lend", by: "ssh", offered: (network) => network.relend !== undefined },
+  forwards: { what: "a private network that the sandbox joins", by: "tailscale", offered: (network) => network.forwards === true },
+}
+
 // ---------------------------------------------------------------- the sandbox spec
 
 /** One image layer: Dockerfile commands. Layers are applied in ascending `order`, then by `id`. */
@@ -123,14 +139,14 @@ export interface GuestContribution {
 
 // ---------------------------------------------------------------- what plugins offer each other
 
-/** A coding agent, as clients (T3, Rex) need to know it. */
+/** A coding agent, as clients (T3, Rex) need to know it. It names no client: what a client calls
+ * the agent on its own side (T3's provider, say) is that client's to know, by the agent's `id`. */
 export interface AgentInfo {
   /** Also the label of its Rex pane. */
   readonly id: string
   readonly name: string
   /** Shell command that starts it interactively; the welcome prompt is appended. */
   readonly command: string
-  readonly t3Provider?: string
   readonly model?: string
 }
 
@@ -146,7 +162,14 @@ export interface NetworkInfo {
   readonly portUrl?: (sandbox: string, instance: Instance, port: PublishedPort) => Promise<string>
   /** For a network that people reach over SSH: the host name this machine's ssh knows the
    * sandbox by, and the account a person here logs in as. */
-  readonly ssh?: { readonly host: (sandbox: string) => string; readonly user: string }
+  readonly ssh?: {
+    readonly host: (sandbox: string) => string
+    readonly user: string
+    /** A second name for the sandbox, whose connection never wakes it: a sleeping sandbox answers
+     * "asleep" and the connection fails. For apps that reconnect by themselves. This machine's
+     * ssh knows the name from the first time it is asked for. */
+    readonly noWakeHost?: (sandbox: string) => string
+  }
   /** Where this machine reaches one of the registry's `clientPorts`, for a network that brings
    * them here (ssh's forwards). */
   readonly clientUrl?: (sandbox: string, name: string) => Promise<string | undefined>
@@ -155,6 +178,8 @@ export interface NetworkInfo {
   readonly relend?: (sandbox: string) => void
   /** The sandboxes this machine's lends are being carried to right now, of every profile. */
   readonly lending?: () => ReadonlyArray<string>
+  /** true: the sandbox joins a private network, and the registry's `forwards` are reachable in it. */
+  readonly forwards?: boolean
 }
 
 /** A port of the sandbox that people open from outside it: a dev server, a preview. */
@@ -404,7 +429,22 @@ export interface PluginCommand {
   readonly run: (ctx: CommandContext, args: { values: Record<string, unknown>; positionals: string[] }) => Awaitable<void | number>
 }
 
-export type PluginKind = "network" | "credential" | "agent" | "client" | "feature"
+/**
+ * What a plugin is, for people (`sbx profile show`); only `network` changes what sbxctl does.
+ * Each answers one question about a sandbox (what it runs on is the provider's, not a plugin's):
+ * - `network`: how people reach it (ssh, tailscale)
+ * - `credential`: what it may use without the secret going inside (models, github, aws)
+ * - `harness`: which coding agent runs in it (codex, claude); announced in `registry.agents`
+ * - `client`: which app on a person's machine it is added to (t3, rex, codex-app)
+ * - `tool`: what is in it for people or agents to use (lazyvim, docker, browse, mcp)
+ * - `core`: sbxctl's own behaviour, written as plugins (base, sleep)
+ *
+ * Any kind may have a half on each person's machine (T3's pairing, Rex's host list, browse's
+ * lending): `ready` sets it up and `removed` takes it away, with what this machine has in
+ * `ctx.local`. `ready` runs on every `sbx up` and `sbx pair` on that machine, so a teammate gets
+ * theirs by running either; nothing of it lives in the sandbox.
+ */
+export type PluginKind = "network" | "credential" | "harness" | "client" | "tool" | "core"
 
 export interface SandboxPlugin {
   /** Unique within a profile; also names the plugin's guest steps and state. */
@@ -412,6 +452,8 @@ export interface SandboxPlugin {
   readonly kind: PluginKind
   /** The profile is refused, with this plugin named, when the provider lacks one of these. */
   readonly requires?: ReadonlyArray<Capability>
+  /** The same for the profile's network: refused when it doesn't offer one of these, or there is none. */
+  readonly needs?: ReadonlyArray<NetworkFeature>
 
   /** Runs first, for every plugin, before any other hook: announce what other plugins may use. */
   readonly register?: (ctx: ProfileContext) => void

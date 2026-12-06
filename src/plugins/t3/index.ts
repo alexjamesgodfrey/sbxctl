@@ -30,7 +30,12 @@ export interface T3Options {
   /** false: leave T3 Code on this machine alone, no pairing and no links (the sandbox still runs
    * its T3 server, for whoever else uses it). */
   readonly app?: boolean
+  /** T3's provider for an agent it doesn't know by itself, by the agent's id: `{ myagent: "opencode" }`. */
+  readonly providers?: Readonly<Record<string, string>>
 }
+
+/** What T3 calls the provider that runs each agent, by the agent's id in the registry. */
+const T3_PROVIDERS: Readonly<Record<string, string>> = { claude: "claudeAgent", codex: "codex" }
 
 const BASE = "--base-dir /root/.t3"
 const PORT = 3773
@@ -94,6 +99,11 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
   const autoConfirm = options.autoConfirm ?? true
   let version: string | undefined
   // "auto" with no desktop app to go by is "": the sandbox then keeps the version it has.
+  const providers = { ...T3_PROVIDERS, ...options.providers }
+  /** The agents T3 has a provider for, as its steps need them. One it doesn't know gets no
+   * provider and no first-boot thread here; it is still an agent everywhere else. */
+  const known = (ctx: SandboxContext) =>
+    ctx.registry.agents.flatMap((a) => (Object.hasOwn(providers, a.id) ? [{ name: a.name, provider: providers[a.id]!, ...(a.model ? { model: a.model } : {}) }] : []))
   const pinned = () => (version ??= (options.version ?? "auto") === "auto" ? (overrides.desktopVersion ?? desktopVersion)() : options.version!)
 
   const earlyPair = new Map<string, Promise<ExecResult>>()
@@ -188,10 +198,12 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     guest: (ctx) => ({
       env: {
         SBX_T3_VERSION: pinned(),
-        SBX_T3_PROVIDERS: ctx.registry.agents.map((a) => a.t3Provider).filter(Boolean).join(" "),
+        SBX_T3_PROVIDERS: [...new Set(known(ctx).map((a) => a.provider))].join(" "),
         SBX_T3_LABEL: ctx.registry.network?.hostname(ctx.sandbox.name) ?? ctx.sandbox.name,
         SBX_WELCOME_THREADS: (options.welcomeThreads ?? true) ? "1" : "0",
       },
+      // For the first-boot threads: [{ name, provider, model? }].
+      files: [{ path: "/run/sbx/t3/agents.json", content: JSON.stringify(known(ctx)) }],
       steps: [
         { kind: "boot", order: 80, name: "t3", script: boot },
         { kind: "stop", order: 10, name: "t3", script: stop },

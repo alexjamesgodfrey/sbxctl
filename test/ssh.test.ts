@@ -3,7 +3,7 @@
  * instance is a stand-in that records what it is asked, and the forwarder is never started.
  */
 import { beforeEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -11,6 +11,7 @@ import { lendSocket, type GuestContribution, type Instance, type Lend, type Netw
 import { account } from "../src/core/shared.ts"
 import { github, personSecret } from "../src/plugins/github/index.ts"
 import { rex } from "../src/plugins/rex/index.ts"
+import { knownAsleep, noteAsleep, noteAwake } from "../src/plugins/ssh/fast.ts"
 import { hostAlias, lendWait, paths, ssh, sshDir } from "../src/plugins/ssh/index.ts"
 
 const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
@@ -136,6 +137,27 @@ describe("the ssh plugin", () => {
     expect(readFileSync(join(HOME, ".ssh", "config"), "utf8").match(/Include /g)).toHaveLength(1)
   })
 
+  test("a connection made later reads the secret provider as this person: which sign-in, never a credential", async () => {
+    const before = { account: process.env.OP_ACCOUNT, token: process.env.OP_SERVICE_ACCOUNT_TOKEN, aws: process.env.AWS_PROFILE }
+    Object.assign(process.env, { OP_ACCOUNT: "acme.1password.com", OP_SERVICE_ACCOUNT_TOKEN: "ops_not_for_a_file", AWS_PROFILE: "team" })
+    try {
+      const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+      const ctx = context()
+      plugin.register!(ctx)
+      await plugin.ready!(ctx, instance(), { pair: false, open: false })
+      const config = readFileSync(paths.configPath(), "utf8")
+      // ssh runs sbx from this file, for an editor or an app, long after this command.
+      expect(config).toContain("'OP_ACCOUNT=acme.1password.com'")
+      expect(config).toContain("'AWS_PROFILE=team'")
+      expect(config).not.toContain("ops_not_for_a_file")
+    } finally {
+      for (const [name, value] of [["OP_ACCOUNT", before.account], ["OP_SERVICE_ACCOUNT_TOKEN", before.token], ["AWS_PROFILE", before.aws]] as const) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+    }
+  })
+
   test("firstBoot embeds init-person and skips person.sh exec in ready", async () => {
     const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
     const ctx = context()
@@ -218,6 +240,71 @@ describe("the ssh plugin", () => {
     expect(readFileSync(paths.configPath(), "utf8")).not.toContain("Host sbx-api")
     expect(JSON.parse(readFileSync(paths.portsPath(), "utf8")).api).toBeUndefined()
     expect(existsSync(paths.tokenPath("api"))).toBe(false)
+  })
+
+  test("a name that never wakes the sandbox: made when asked for, kept up to date, removed with it", async () => {
+    const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+    const ctx = context()
+    plugin.register!(ctx)
+    await plugin.ready!(ctx, instance(), { pair: false, open: true })
+    const block = (alias: string) => readFileSync(paths.configPath(), "utf8").split(/^(?=Host )/m).filter((b) => b.startsWith(`Host ${alias}\n`)).map((b) => `${b.trimEnd()}\n`)
+    // Nobody asked for one: a sandbox is one host in your ssh config.
+    expect(readFileSync(paths.configPath(), "utf8")).not.toContain("nowake")
+    expect(readFileSync(paths.hostsPath(), "utf8")).not.toContain("nowake")
+
+    const { noWakeHost } = ctx.registry.network!.ssh!
+    expect(noWakeHost!("api")).toBe("sbx-api.nowake")
+    const [usual] = block("sbx-api")
+    // The same user, key and options: only the name differs, and that its proxy never wakes.
+    expect(usual).toMatch(/ProxyCommand env .* -p 'team' ssh-proxy 'api'\n/)
+    expect(block("sbx-api.nowake")).toEqual([
+      usual!.replace("Host sbx-api\n", "Host sbx-api.nowake\n").replace("HostName sbx-api\n", "HostName sbx-api.nowake\n").replace("ssh-proxy 'api'\n", "ssh-proxy 'api' --no-wake --remember-asleep\n"),
+    ])
+    // Asked again: the same one.
+    expect(noWakeHost!("api")).toBe("sbx-api.nowake")
+    expect(block("sbx-api.nowake")).toHaveLength(1)
+    expect(block("sbx-api")).toEqual([usual!])
+
+    // `sbx up` writes the sandbox's host anew, and with it the no-wake one that is there.
+    const hosts = JSON.parse(readFileSync(paths.hostsPath(), "utf8"))
+    for (const alias of ["sbx-api", "sbx-api.nowake"]) hosts[alias] = { user: "someone-else", proxy: "old" }
+    writeFileSync(paths.hostsPath(), JSON.stringify(hosts))
+    await plugin.ready!(ctx, instance(), { pair: false, open: true })
+    expect(block("sbx-api")).toEqual([usual!])
+    expect(block("sbx-api.nowake")[0]).toMatch(/User .*\n[^]*ssh-proxy 'api' --no-wake --remember-asleep\n/)
+    expect(block("sbx-api.nowake")[0]).not.toContain("someone-else")
+
+    // Another sandbox's stays as it is, and goes only with that sandbox.
+    expect(noWakeHost!("web")).toBe("sbx-web.nowake")
+    await plugin.removed!(ctx)
+    expect(Object.keys(JSON.parse(readFileSync(paths.hostsPath(), "utf8")))).toEqual(["sbx-web.nowake"])
+    expect(block("sbx-api")).toEqual([])
+    expect(block("sbx-api.nowake")).toEqual([])
+    expect(block("sbx-web.nowake")).toHaveLength(1)
+    // All of it under this test's home: the Include is in its ~/.ssh/config, once.
+    expect(readFileSync(join(HOME, ".ssh", "config"), "utf8").match(/Include /g)).toHaveLength(1)
+  })
+
+  test("a sandbox found asleep is remembered for an app's next tries, until it is woken from here or a few minutes pass", async () => {
+    expect(knownAsleep("api")).toBe(false)
+    noteAsleep("api")
+    expect(knownAsleep("api")).toBe(true)
+    expect(knownAsleep("other")).toBe(false)
+    // A few minutes later it is asked about again: someone else may have woken it.
+    const marker = join(sshDir(), "asleep", "api")
+    utimesSync(marker, new Date(Date.now() - 6 * 60_000), new Date(Date.now() - 6 * 60_000))
+    expect(knownAsleep("api")).toBe(false)
+    // Connecting from this machine (`sbx up`) forgets it at once, and so does removing the sandbox.
+    noteAsleep("api")
+    const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+    const ctx = context()
+    plugin.register!(ctx)
+    await plugin.ready!(ctx, instance(), { pair: false, open: false })
+    expect(knownAsleep("api")).toBe(false)
+    noteAsleep("api")
+    await plugin.removed!(ctx)
+    expect(knownAsleep("api")).toBe(false)
+    noteAwake("never-seen")
   })
 
   test("its commands: ssh for people, the proxy and the forwarder for sbx itself", () => {

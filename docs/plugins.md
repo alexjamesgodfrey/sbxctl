@@ -4,7 +4,7 @@ Everything sbxctl does for a sandbox beyond its lifecycle comes from plugins: th
 credentials, the agents, T3 and Rex are all built on the interface described here, and so is anything you
 add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This guide explains it.
 
-- [Two kinds of extension](#two-kinds-of-extension)
+- [Three kinds of extension](#three-kinds-of-extension)
 - [A plugin is an object](#a-plugin-is-an-object)
 - [What hooks receive](#what-hooks-receive)
 - [The hooks](#the-hooks) and [when they run](#when-they-run)
@@ -18,16 +18,17 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 - [Using a plugin](#using-a-plugin)
 - [Testing a plugin](#testing-a-plugin)
 - [Writing a provider](#writing-a-provider)
+- [Writing a secret provider](#writing-a-secret-provider)
 
-## Two kinds of extension
+## Three kinds of extension
 
-| | Sandbox provider | Sandbox plugin |
-| --- | --- | --- |
-| How many per profile | one | any number |
-| What it owns | compute: images, instances, running commands in them, snapshots, secrets | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
-| Built in | Modal, exe.dev, AWS Nitro Sandboxes, local Docker | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, docker, nvim, t3, rex, sleep |
-| Written with | Effect (a service) | plain objects; no Effect needed |
-| Declares | the [capabilities](#capabilities-and-requires) it has | the capabilities it `requires` |
+| | Sandbox provider | Secret provider | Sandbox plugin |
+| --- | --- | --- | --- |
+| How many per profile | one | one, or none | any number |
+| What it owns | compute: images, instances, running commands in them, snapshots, secrets | where the sandbox provider's own credentials are kept: a store a team already signs in to | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
+| Built in | Modal, exe.dev, AWS Nitro Sandboxes, local Docker | AWS Secrets Manager, 1Password | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, docker, lazyvim, t3, rex, sleep |
+| Written with | Effect (a service) | a plain object with one function | plain objects; no Effect needed |
+| Declares | the [capabilities](#capabilities-and-requires) it has | nothing | the capabilities it `requires`, and what it `needs` from the network |
 
 Most extensions are sandbox plugins, and most of this guide is about them. Plugins never import each
 other: what one offers another goes through the [registry](#the-registry).
@@ -48,7 +49,7 @@ import type { SandboxPlugin } from "sbxctl"
 
 export const motd = (options: { text: string }): SandboxPlugin => ({
   id: "motd",
-  kind: "feature",
+  kind: "tool",
   guest: () => ({
     files: [{ path: "/run/sbx/motd/text", content: `${options.text}\n` }],
     steps: [{ kind: "boot", order: 61, name: "motd", script: "cp /run/sbx/motd/text /etc/motd\n" }],
@@ -59,8 +60,9 @@ export const motd = (options: { text: string }): SandboxPlugin => ({
 | Field | |
 | --- | --- |
 | `id` | Unique within a profile (two plugins with one id are refused). Also the key of the plugin's [state](#plugin-state), and by convention the name of its guest steps. |
-| `kind` | `"network"`, `"credential"`, `"agent"`, `"client"` or `"feature"`. A label for people, shown by `sbx profile show`; it changes no behaviour. |
+| `kind` | Which question about a sandbox the plugin answers: `"network"` (how people reach it), `"credential"` (what it may use without the secret going inside), `"harness"` (which coding agent runs in it), `"client"` (which app on a person's machine it is added to), `"tool"` (what is in it for people or agents to use) or `"core"` (sbxctl's own behaviour, written as plugins). Shown by `sbx profile show`; only `"network"` changes what sbxctl does (a sandbox kept off people's apps, like a preview, still gets its network). |
 | `requires` | The provider [capabilities](#capabilities-and-requires) the plugin can't work without. |
+| `needs` | What the plugin can't work without from the profile's network: [`"ssh"`, `"lends"` or `"forwards"`](#what-a-plugin-needs-from-the-network). |
 
 `definePlugin(plugin)` returns its argument; use it when you want the object checked against the type
 without annotating a return type.
@@ -167,6 +169,13 @@ Hooks of one kind run in list order, the always-present `base` plugin first. Two
 - **`image` only reaches new sandboxes.** The image is built for a sandbox's first boot; later it wakes
   from its own snapshot. See [Image steps](#image-steps).
 
+**A half on each person's machine.** A plugin of any kind may set something up on the machine of
+whoever connects: T3's pairing, Rex.app's host list, browse's lending of a browser. That half is
+`ready` (set it up), with what this machine has done in `ctx.local` (never shared), and `removed`
+(take it away). `ready` runs on every `sbx up` and `sbx pair`, on the machine that runs it, also
+for a sandbox someone else woke. So in a shared profile a teammate gets a sandbox into their own
+apps with `sbx up NAME` or `sbx pair NAME`; nothing of it lives in the sandbox.
+
 To say "my part of the sandbox is in use", write an [activity probe](#activity-probes): it runs inside
 the sandbox, where the `sleep` plugin's watchdog reads it without the broker.
 
@@ -189,7 +198,7 @@ the build cache doesn't depend on the order of the plugin list. The built-in ste
 | 14 | cli-tools | `gh`, the AWS CLI, `uv`, `bun` |
 | 30 | tailscale | Tailscale |
 | 40, 42, 44 | t3, codex, claude | the T3 server and the agents' CLIs (`npm i -g`) |
-| 50, 52 | nvim, rex | Neovim, the Rex server |
+| 50, 52 | lazyvim, rex | Neovim and lazygit, the Rex server |
 | 60, 62 | aws-nss, docker | the AWS name-service module, Docker Engine |
 | 90 | aws-edge-ca | the profile's edge CA certificate |
 
@@ -324,8 +333,8 @@ The numbers the built-in plugins use, so you can place yours:
 | 20 | tailscale | the tailnet is up, and the registry's `forwards` are reachable |
 | 21 | ssh | sshd and the relay are up; people's accounts are brought up to date (their `/run/sbx/person.d/*.sh` steps) |
 | 25 | tailscale-ssh | the second tailnet and its SSH aliases |
+| 29 | coauthors | its hooks, and the `git` that gives them to a commit by the shared account |
 | 30 | docker | dockerd is running, and the containers from before the sleep |
-| 50 | nvim | Neovim and your config |
 | 60 | repos | the repos are cloned under `/work` (the `base` plugin's step) |
 | 65, 66 | claude, codex | the agents' CLIs are installed and configured |
 | 70 | rex | the Rex server |
@@ -336,6 +345,7 @@ an agent or T3 must find in place, before 65.
 
 | `post` | | what it does |
 | --- | --- | --- |
+| 8 | lazyvim | Neovim, lazygit and your Neovim config; its plugins install in the background |
 | 10 | setup | the profile's and the repos' setup scripts |
 | 20 | rex-welcome | first boot: the Rex session with the agents and the editor |
 | 25 | t3-welcome | first boot: a T3 thread per agent |
@@ -425,24 +435,24 @@ and read in any later hook:
 | Field | Written by | Read by |
 | --- | --- | --- |
 | `agents` | claude, codex | t3 (a T3 provider and a first-boot thread per agent), rex (a pane per agent in the first-boot layout). Also given to guest steps as `SBX_AGENTS` and `/run/sbx/agents.json`. |
-| `network` | tailscale, ssh | t3 (the environment's label, the pairing link), rex, tailscale-ssh. `{ kind, hostname(sandbox), url(sandbox, instance), portUrl(sandbox, instance, port), ssh?, clientUrl? }`. A network plugin also publishes the profile's `ports`: `publishedPorts(ctx.settings, ctx.sandbox.kind)` is the list for a sandbox. |
+| `network` | tailscale, ssh | t3 (the environment's label, the pairing link), rex, tailscale-ssh, codex-app. `{ kind, hostname(sandbox), url(sandbox, instance), portUrl(sandbox, instance, port), ssh?, clientUrl? }`. `ssh` is `{ host(sandbox), user, noWakeHost?(sandbox) }`: the name a person's ssh knows the sandbox by, and a second one whose connection never wakes it (a sleeping sandbox answers "asleep" and the connection fails), for an app that connects again by itself. The ssh network makes that one the first time it is asked for, so ask only when you use it. A network plugin also publishes the profile's `ports`: `publishedPorts(ctx.settings, ctx.sandbox.kind)` is the list for a sandbox. |
 | `clientPorts` | t3, rex | ssh: each `{ name, port }` inside the sandbox is forwarded to a port of its own on each person's machine, found with `network.clientUrl(sandbox, name)` |
 | `edge` | github (per person) | aws: more `domains` for the edge sidecar to route and mint certificates for, `hosts` for `/etc/hosts`, and `secrets` (callbacks that name provider secrets the sidecar should have) |
 | `models` | models | claude (`anthropicBaseUrl`), codex (`openaiBaseUrl`) |
 | `forwards` | models | tailscale: each `host:port` on the tailnet is made reachable inside the sandbox, at the same name |
-| `editor` | nvim | rex: the editor pane of the first-boot layout (given to its steps as `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`) |
+| `editor` | lazyvim | rex: the editor pane of the first-boot layout (given to its steps as `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`) |
 | `mcpServers` | mcp, browse | claude, codex: each writes them into its own configuration, for root and for every person. Also given to guest steps as `/run/sbx/mcp.json`. |
 | `lends` | browse | ssh: what a person's own machine lends a sandbox, carried to a socket of that person's in it |
 
 All `register` hooks have run before any other hook, so reading the registry in `sandbox`, `guest` or
 `ready` doesn't depend on the order of the plugin list. Reading it inside `register` does.
 
-A new agent is a plugin that installs a CLI and announces it:
+A new agent is a harness plugin: it installs a CLI and announces it:
 
 ```ts
 export const myagent = (): SandboxPlugin => ({
   id: "myagent",
-  kind: "agent",
+  kind: "harness",
   register: (ctx) => {
     ctx.registry.agents.push({ id: "myagent", name: "My Agent", command: "myagent" })
   },
@@ -451,8 +461,10 @@ export const myagent = (): SandboxPlugin => ({
 ```
 
 `id` is also the label of its Rex pane. `command` starts it interactively; the first-boot layout appends
-the welcome prompt as one quoted argument. With a `t3Provider` (and optionally a `model`) T3 enables that
-provider and starts a first-boot thread with it.
+the welcome prompt as one quoted argument. An agent names no client. T3 knows which of its providers runs
+`claude` and `codex` by those ids, enables it and starts a first-boot thread with the agent's `model`; for
+an agent of your own that one of T3's providers can run, say which: `t3({ providers: { myagent: "opencode" } })`.
+An agent T3 has no provider for is still an agent everywhere else (its Rex pane, `SBX_AGENTS`).
 
 ### MCP servers
 
@@ -472,7 +484,7 @@ credential: what differs per person is for the server's command to find out when
 and a token an HTTP server needs is added by an egress rule of the plugin's own (`sandbox: () => ({
 egress: [{ domain, headers, secret }] })`), as the `mcp` plugin does.
 
-An agent plugin is the other half. It reads `/run/sbx/mcp.json` in a script of its own, run by its
+A harness plugin is the other half. It reads `/run/sbx/mcp.json` in a script of its own, run by its
 boot step for root and by its `/run/sbx/person.d/<id>.sh` for each person, and takes out the servers
 it wrote on an earlier boot that are no longer registered while leaving the ones people added
 themselves: `src/plugins/claude/guest/mcp.sh` and `src/plugins/codex/guest/mcp.sh` are the two ways
@@ -509,8 +521,8 @@ Three things to keep in mind:
 - Sockets, like accounts, say whose a thing is; they don't keep people apart, since everyone in a
   sandbox may use sudo. Default `offered` to the sandboxes the person made, and let them say
   otherwise.
-- A network that can't carry lends has no `network.relend`. A plugin that depends on one refuses
-  such a profile in `preflight`. Call `relend(sandbox)` after what you offer a sandbox changed;
+- A network that can't carry lends has no `network.relend`. A plugin that depends on one says
+  `needs: ["lends"]`, and such a profile is refused. Call `relend(sandbox)` after what you offer a sandbox changed;
   `network.lending()` names the sandboxes that lends are carried to right now, which is worth
   showing the person whose machine it is.
 - The network keeps a lend connected for as long as the sandbox is awake, also across a machine
@@ -546,6 +558,31 @@ A missing capability is a refusal, never a quiet downgrade. If your plugin has a
 `requires` from the options, as the built-in ones do: `aws` needs `sidecars.identity` only with a role,
 `codex` needs header injection only with an API key. For something optional, look at
 `ctx.provider.capabilities.has("…")` inside a hook instead.
+
+### What a plugin needs from the network
+
+Networks differ too, and `needs` is the same promise about them: the profile is refused, with the
+plugin named, when its network doesn't offer what the plugin lists, or when it has no network.
+
+| `needs` | What the network does | ssh | tailscale | How a network offers it |
+| --- | --- | --- | --- | --- |
+| `"ssh"` | people reach the sandbox over ssh, each in an account of their own, by a name their machine's ssh knows | yes | no | `network.ssh` |
+| `"lends"` | carries what people's machines [lend](#lends) the sandbox | yes | no | `network.relend` |
+| `"forwards"` | the sandbox joins a private network, where the registry's `forwards` are reached | no | yes | `network.forwards: true` |
+
+```ts
+needs: ["lends"],
+```
+
+```
+profile work: the browse plugin needs a network that carries what people's machines lend ("lends"). The tailscale network doesn't offer that; the ssh network does
+```
+
+It is checked once every plugin has registered, so the order of a profile's plugins doesn't matter. A
+network plugin doesn't list what it offers: it offers a feature by putting what stands for it in the
+`NetworkInfo` it registers, so it can't promise one it doesn't have. Compute `needs` from the options
+where only part of a plugin depends on the network: `models` needs `"forwards"` only when it is given
+tailnet addresses to forward.
 
 ## Plugin state
 
@@ -602,7 +639,13 @@ commands: [
 - `options` are those of `node:util`'s `parseArgs` (`type: "string" | "boolean"`, `short`, `multiple`);
   an option that isn't declared is an error. `run` gets `{ values, positionals }`.
 - Return a number to set the exit status; throw to fail with a message.
-- When someone mistypes a command, sbx lists the profile's plugin commands with their `summary`.
+- `sbx commands` lists the profile's plugin commands with their `summary`, `positionals` and
+  options, for people and, as `--json`, for coding agents. So the `summary` is how an agent learns the
+  command exists: say in it what the command does and where its input comes from ("on stdin").
+- Agents run plugin commands too, without a terminal to answer in. Never prompt: read input from
+  stdin or an option, and fail with a message that says what was missing. Print a result to stdout
+  and progress with `ctx.say` (stderr); where the result is something to read, take a `json` option
+  and print one JSON document.
 
 This is where setup belongs: storing a secret with the provider, creating a role, generating a
 certificate. Pair each with a `doctor` finding whose `fix` names the command, so `sbx doctor` leads people
@@ -660,7 +703,7 @@ fi
 ```ts
 export const dotfiles = (options: DotfilesOptions): SandboxPlugin => ({
   id: "dotfiles",
-  kind: "feature",
+  kind: "tool",
   guest: () => ({
     env: {
       SBX_DOTFILES_REPO: options.repo.includes("://") ? options.repo : `https://github.com/${options.repo}`,
@@ -907,3 +950,54 @@ Things to know:
 To test one, run the lifecycle by hand on a scratch config (`SBX_CONFIG_DIR`, `SBX_STATE_DIR`):
 `sbx doctor`, `sbx up`, `sbx run`, `sbx sleep`, `sbx up` again, `sbx rm`, and a wake immediately after a
 sleep, which is where `NameInUse` matters.
+
+## Writing a secret provider
+
+A sandbox provider needs credentials of its own (Modal's token, exe.dev's key), and a team keeps those
+somewhere everyone already signs in to. A secret provider is that place, as sbxctl sees it: given a
+secret's name, it answers with the secret's fields. The contract is
+[src/core/secrets.ts](../src/core/secrets.ts), and the two built-in ones are about forty lines each:
+[src/secrets/aws.ts](../src/secrets/aws.ts) and [src/secrets/onepassword.ts](../src/secrets/onepassword.ts).
+
+```ts
+import type { SecretProvider } from "sbxctl"
+
+/** HashiCorp Vault's KV store, read with its CLI. */
+export const vault = (options: { mount: string }): SecretProvider => ({
+  kind: "secrets",
+  name: "vault",
+  description: `Vault (${options.mount})`,
+  read: async (secret) => {
+    const out = Bun.spawnSync(["vault", "kv", "get", "-format=json", `-mount=${options.mount}`, secret])
+    if (out.exitCode !== 0) throw new Error(`${out.stderr.toString().trim().split("\n").pop()}. Sign in first: vault login`)
+    return JSON.parse(out.stdout.toString()).data.data
+  },
+})
+```
+
+A sandbox provider is handed one secret of it, in a profile written as code:
+
+```ts
+provider: modal({ secret: { from: vault({ mount: "team" }), name: "sbx/modal" } })
+```
+
+Things to know:
+
+- **A secret is a name and a few fields of text.** Which fields is the sandbox provider's to say: Modal
+  wants `token_id` and `token_secret`, exe.dev wants `ssh_key`. Answer with every field the secret has;
+  what is missing is reported for you, with the secret and the provider named.
+- **`read` may ask the person** to sign in or to approve, and may take a while. It runs when a command
+  first needs the sandbox provider, and at most once per command for a secret.
+- **Throw an `Error` whose message says what is wrong and what to do.** It is shown after what the secret
+  was wanted for: `could not read the Modal token from secret sbx/modal in Vault (team): … Sign in first: vault login`.
+- **`description` exists without connecting**, so `sbx profile show` can say where a profile's
+  credentials come from without reading anything.
+- **Nothing is kept on disk** by sbxctl itself. If the store is slow or asks a person every time, keeping
+  what was read is the secret provider's own decision to make and to explain: `onePassword` keeps it for
+  `keepHours` in a file only the person can read, because 1Password asks for approval. A provider that
+  keeps something has a `forget(secret)` too, which sbxctl calls when what the secret held was refused
+  where it is used, so that a rotated token is read anew.
+- **In `config.toml`** a profile chooses between the built-in ones with `[secrets] provider`. One of your
+  own is for `sbxctl.config.ts`.
+- To have a sandbox provider of your own take a secret, give it an option of the type `SecretRef` and
+  read it with `secretFields(ref, "the Acme token", ["token"])`, inside its layer, when first needed.

@@ -147,7 +147,22 @@ describe("trust", () => {
     repo.trust(source(root), ["app"])
     // Whatever it changes to within those bounds.
     writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML.replace("cpu", "memory") + '[profiles.app.welcome]\nenabled = false\n')
+    expect(repo.trustOf(source(root))).toBe("trusted")
+    // Which agents its sandboxes have, and with which model, is inside the sandbox too: under the
+    // names those settings had before, and in each agent's own section.
+    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML + '[profiles.app.agents]\nclaude = false\n[profiles.app.welcome]\ncodex_model = "gpt-x"\n')
+    expect(repo.trustOf(source(root))).toBe("trusted")
+    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML + '[profiles.app.claude]\nenabled = false\nmodel = "claude-x"\n[profiles.app.codex]\nenabled = true\nmodel = "gpt-x"\n[defaults.codex]\nmodel = "gpt-y"\n')
+    expect(repo.pinnedBecause(source(root))).toBeNull()
     writeFileSync(join(root, ".sbxctl/setup.sh"), "echo two\n")
+    expect(repo.trustOf(source(root))).toBe("trusted")
+  })
+
+  test("co-authors on the sandbox's commits stay inside it too: a repo may turn them on and still be trusted once", () => {
+    const root = checkout({ "config.toml": REPO_TOML })
+    repo.trust(source(root), ["app"])
+    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML + "[profiles.app.coauthors]\nenabled = true\n[defaults.coauthors]\nenabled = true\n")
+    expect(repo.pinnedBecause(source(root))).toBeNull()
     expect(repo.trustOf(source(root))).toBe("trusted")
   })
 
@@ -155,6 +170,9 @@ describe("trust", () => {
     ["[profiles.app.aws]\nenabled = true\n", "its profile app sets [aws], which reaches beyond the sandbox"],
     ['[[profiles.app.egress.header]]\ndomain = "evil.example"\nsecret = "sbx-github"\nheaders = { X = "$GITHUB_TOKEN" }\n', "its profile app sets [egress], which reaches beyond the sandbox"],
     ['[profiles.app.models]\nanthropic_base_url = "https://elsewhere"\n', "its profile app sets [models], which reaches beyond the sandbox"],
+    // Which of your provider's secrets is sent to OpenAI is not the repo's to say unseen.
+    ['[profiles.app.codex]\nmodel = "gpt-x"\nauth = "api-key"\nsecret = "sbx-github"\n', "its profile app sets [codex], which reaches beyond the sandbox"],
+    ['[defaults.codex]\nsecret = "sbx-github"\n', "its [defaults] set [codex], which reaches beyond the sandbox"],
     ['[defaults.tailscale]\ntailnet = "other.ts.net"\n', "its [defaults] set [tailscale], which reaches beyond the sandbox"],
     ['[profiles.own.modal]\nprofile = "theirs"\n', "its profile own stands by itself, with accounts of its own, where others extend one of yours"],
   ])("one that reaches further is trusted only as it is: %s", (addition, why) => {
@@ -312,6 +330,26 @@ describe("a repo's profile on top of yours", () => {
     const own = (await loadRoot(trusted({ "config.toml": REPO_TOML.replace("shared = true\n", "") }))).profile("app")
     expect(own.settings.memoryMiB).toBe(16384)
     expect(own.ignored).toBeUndefined()
+  })
+
+  test("a team profile that stands by itself: your sign-in at its secret provider is yours, under either name", async () => {
+    const team = '[profiles.team]\nshared = true\n[profiles.team.modal]\naws_secret = "team/dev/modal"\naws_region = "eu-west-1"\nworkspace = "acme"\n[profiles.team.ssh]\nenabled = true\n'
+    // As it was written before secret providers, on both sides.
+    userToml(USER_TOML + '[profiles.team.modal]\naws_profile = "me-at-work"\nworkspace = "mine"\n')
+    const root = await loadRoot(trusted({ "config.toml": team }))
+    expect(root.profile("team").provider).toMatchObject({ description: "Modal acme/dev", credentials: "secret team/dev/modal in AWS Secrets Manager (eu-west-1)" })
+    // The sign-in is kept; the rest of yours shapes everyone's sandboxes and is not.
+    expect(root.profile("team").ignored).toEqual(["modal.workspace"])
+    const settings = root.describe!("team")
+    const entry = (section: string, key: string) => settings.sections.find((s) => s.name === section)?.entries.find((e) => e.key === key)
+    expect(entry("secrets", "profile")).toMatchObject({ value: "me-at-work", from: "yours", changeable: true })
+    expect(entry("secrets", "region")).toMatchObject({ value: "eu-west-1", from: "repo", changeable: false })
+    expect(entry("modal", "secret")).toMatchObject({ value: "team/dev/modal", from: "repo", changeable: false })
+    // And under today's names, with 1Password as the team's secret provider.
+    userToml(USER_TOML + '[profiles.team.secrets]\naccount = "me.1password.com"\nvault = "Mine"\nkeep_hours = 2\n')
+    const op = await loadRoot(trusted({ "config.toml": team.replace('aws_secret = "team/dev/modal"\naws_region = "eu-west-1"', 'secret = "sbx-modal"') + '[profiles.team.secrets]\nprovider = "1password"\nvault = "Engineering"\n' }))
+    expect(op.profile("team").provider.credentials).toBe("secret sbx-modal in 1Password (vault Engineering; kept on this machine for 2 h)")
+    expect(op.profile("team").ignored).toEqual(["secrets.vault"])
   })
 
   test("`describe` says where each setting comes from, and which ones are yours to change", async () => {

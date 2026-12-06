@@ -11,6 +11,9 @@
  *   - a key (<state dir>/ssh/id_ed25519) and a `Host sbx-<sandbox>` entry, included from
  *     ~/.ssh/config, whose ProxyCommand is `sbx ssh-proxy`: it mints the token, wakes the
  *     sandbox when it is asleep, and carries the connection. Rex, editors and `ssh` use it as is.
+ *   - for a sandbox that a plugin asked it for (the network's `noWakeHost`), a second entry,
+ *     `Host sbx-<sandbox>.nowake`, the same but for a connection that never wakes the sandbox:
+ *     for an app that connects again by itself, which would otherwise keep it awake.
  *   - while the sandbox is awake, a forwarder in the background (`sbx ssh-forward`) that brings
  *     its T3 server and its published ports to this machine's loopback, each on a port of its
  *     own that stays the same, so T3 Code and a browser always find it at one address. A
@@ -33,7 +36,7 @@ import { selfCommand } from "../../core/self.ts"
 import { account } from "../../core/shared.ts"
 import {
   carry, configPath, forwarderPid, hostAlias, hostsPath, keyPath, lendLogPath, lendPidPath, lenderPid, logPath, pidPath, portsPath,
-  cachedToken, readJson, secondsLeft, sshDir, tokenPath, tryCachedProxy, writeJson, type CachedToken,
+  cachedToken, noteAsleep, noteAwake, readJson, secondsLeft, sshDir, tokenPath, tryCachedProxy, writeJson, type CachedToken,
 } from "./fast.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
@@ -129,7 +132,9 @@ const allocated = (sandbox: string): Allocation | undefined => readJson<Record<s
 
 /** What ssh-proxy needs from this shell when ssh runs it from elsewhere (Rex.app, an editor). */
 const carriedEnv = () => {
-  const names = ["PATH", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_SDK_LOAD_CONFIG"]
+  // Where a person's sign-in at the secret provider is named by their environment. Never a
+  // credential: this is written into the ssh config.
+  const names = ["PATH", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_SDK_LOAD_CONFIG", "OP_ACCOUNT"]
   const env: Record<string, string> = {}
   for (const name of names) if (process.env[name]) env[name] = process.env[name]!
   for (const [name, value] of Object.entries(process.env)) if (name.startsWith("SBX_") && value) env[name] = value
@@ -142,12 +147,13 @@ const carriedEnv = () => {
  * while the sbxctl it fetched may move), else as this process was started. */
 const sbxCommand = () => (process.env.SBXCTL_LAUNCHER ? [process.env.SBXCTL_LAUNCHER] : selfCommand())
 
-const proxyCommand = (profile: string, sandbox: string, wake: boolean) =>
+/** `remember`: for a host that an app keeps trying by itself (see fast.ts on what is remembered). */
+const proxyCommand = (profile: string, sandbox: string, wake: boolean, remember = false) =>
   [
     "env",
     ...Object.entries(carriedEnv()).map(([k, v]) => sq(`${k}=${v}`)),
     ...sbxCommand().map(sq),
-    "-p", sq(profile), "ssh-proxy", sq(sandbox), ...(wake ? [] : ["--no-wake"]),
+    "-p", sq(profile), "ssh-proxy", sq(sandbox), ...(wake ? [] : ["--no-wake"]), ...(remember ? ["--remember-asleep"] : []),
   ].join(" ")
 
 interface HostEntry {
@@ -188,10 +194,28 @@ const writeConfig = (hosts: Record<string, HostEntry>) => {
   }
 }
 
-const setHost = (sandbox: string, entry: HostEntry | null) => {
+/**
+ * A second name for a sandbox, whose connection never wakes it (the network's `noWakeHost`). A
+ * dot can't be in a sandbox's name, so it is never another sandbox's.
+ */
+export const noWakeAlias = (sandbox: string) => `${hostAlias(sandbox)}.nowake`
+
+/**
+ * A sandbox's host in this machine's ssh config, as `entry(wake)` makes it. Its name wakes it. Its
+ * no-wake name is written once something asks for one (`noWake`), and from then on whenever the
+ * name is. null: the sandbox is gone, and so are both.
+ */
+const setHost = (sandbox: string, entry: ((wake: boolean) => HostEntry) | null, noWake = false) => {
   const hosts = readJson<Record<string, HostEntry>>(hostsPath(), {})
-  if (entry) hosts[hostAlias(sandbox)] = entry
-  else delete hosts[hostAlias(sandbox)]
+  const [name, quiet] = [hostAlias(sandbox), noWakeAlias(sandbox)]
+  if (!entry) {
+    delete hosts[name]
+    delete hosts[quiet]
+  } else if (noWake) hosts[quiet] = entry(false)
+  else {
+    hosts[name] = entry(true)
+    if (hosts[quiet]) hosts[quiet] = entry(false)
+  }
   writeJson(hostsPath(), hosts)
   writeConfig(hosts)
 }
@@ -273,9 +297,12 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
   const earlyForward = new Map<string, Promise<void>>()
   const startedEarly = new Set<string>()
 
+  // The no-wake name is for apps, which try again by themselves.
+  const hostEntry = (profile: string, name: string) => (wake: boolean): HostEntry => ({ user, proxy: proxyCommand(profile, name, wake, !wake) })
+
   const prepareHost = (ctx: SandboxContext, name: string) => {
     ensureKey()
-    setHost(name, { user, proxy: proxyCommand(ctx.profile.name, name, true) })
+    setHost(name, hostEntry(ctx.profile.name, name))
     return allocate(name, ctx.registry.clientPorts, publishedPorts(ctx.settings, ctx.sandbox.kind), forwarderPid(name) > 0)
   }
 
@@ -291,6 +318,8 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       await pendingEarly
     }
     const key = ensureKey()
+    // It is awake, whatever a connection that doesn't wake it found a moment ago.
+    noteAwake(name)
     if (!bootedUsers.delete(name)) {
       const made = await instance.exec(`/run/sbx/ssh/person.sh ${sq(user)}`, { stdin: `${key}\n${gitGlobal("name")}\n${gitGlobal("email")}\n`, timeoutSeconds: 120 })
       if (made.code !== 0) throw new Error(`could not set up your account (${user}) in ${name}: ${(made.stderr || made.stdout).trim().slice(-300)}`)
@@ -342,7 +371,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       name: "ssh-proxy",
       summary: "carry one ssh connection to a sandbox (ssh's ProxyCommand)",
       internal: true,
-      options: { "no-wake": { type: "boolean" } },
+      options: { "no-wake": { type: "boolean" }, "remember-asleep": { type: "boolean" } },
       run: async (ctx: CommandContext, { values, positionals }) => {
         const name = positionals[0]
         if (!name) throw new Error("usage: sbx ssh-proxy NAME [--no-wake]")
@@ -350,9 +379,11 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         if (cached && secondsLeft(cached.token) > 300 && (await carry(cached.url, cached.token, cached.header)) === "done") return 0
         const opened = await ctx.open(name, { wake: values["no-wake"] !== true })
         if (!opened) {
+          if (values["remember-asleep"] === true) noteAsleep(name)
           process.stderr.write(`sbx: ${name} is asleep\n`)
           return 255
         }
+        noteAwake(name)
         const made = await opened.instance.connectToken(relayPort, JSON.stringify({ user, from: hostname() }))
         writeJson(tokenPath(name), cachedToken(opened.instance.id, made))
         // A new instance can take a moment before its proxy route answers.
@@ -534,7 +565,16 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
           const local = allocated(sandbox)?.ports[port.name]
           return local ? `http://localhost:${local}` : `(not forwarded here yet: sbx up ${sandbox})`
         },
-        ssh: { host: hostAlias, user },
+        ssh: {
+          host: hostAlias,
+          user,
+          // Made when asked for, so that nobody gets a second host per sandbox they didn't want.
+          noWakeHost: (sandbox) => {
+            ensureKey()
+            setHost(sandbox, hostEntry(ctx.profile.name, sandbox), true)
+            return noWakeAlias(sandbox)
+          },
+        },
         clientUrl,
         relend: (sandbox) => {
           end(lenderPid(sandbox))
@@ -652,6 +692,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       rmSync(lendPidPath(name), { force: true })
       rmSync(lendLogPath(name), { force: true })
       setHost(name, null)
+      noteAwake(name)
       rmSync(tokenPath(name), { force: true })
       const all = readJson<Record<string, Allocation>>(portsPath(), {})
       delete all[name]

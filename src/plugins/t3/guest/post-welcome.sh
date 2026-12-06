@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# First boot only: one T3 thread per enabled agent, each sent the welcome prompt. The agents come
-# from /run/sbx/agents.json ([{name, t3Provider, model}, ...]). Failures are logged, never fatal.
+# First boot only: one T3 thread per enabled agent that T3 has a provider for, each sent the
+# welcome prompt. They come from /run/sbx/t3/agents.json ([{name, provider, model}, ...]).
+# Failures are logged, never fatal.
 set -uo pipefail
 exec >>/var/log/sbx-welcome.log 2>&1
 [ -f /var/lib/sbx/sbx.env ] && { set -a; . /var/lib/sbx/sbx.env; set +a; }
@@ -9,10 +10,10 @@ exec >>/var/log/sbx-welcome.log 2>&1
 echo "[welcome] $(date -u +%FT%TZ) t3 threads"
 PROMPT="${SBX_WELCOME_PROMPT:-hello world}"
 while read -r agent; do
-  name=$(jq -r .name <<<"$agent"); provider=$(jq -r '.t3Provider // empty' <<<"$agent"); model=$(jq -r '.model // empty' <<<"$agent")
+  name=$(jq -r .name <<<"$agent"); provider=$(jq -r '.provider // empty' <<<"$agent"); model=$(jq -r '.model // empty' <<<"$agent")
   [ -n "$provider" ] || continue
   t3 thread start "$SBX_WORKDIR" "$PROMPT" --provider "$provider" ${model:+--model "$model"} \
     --title "Hello from $name" --base-dir /root/.t3 && echo "[welcome] $name thread started"
-done < <(jq -c '.[]' /run/sbx/agents.json 2>/dev/null)
+done < <(jq -c '.[]' /run/sbx/t3/agents.json 2>/dev/null)
 touch /var/lib/sbx/welcomed-t3
 echo "[welcome] done"

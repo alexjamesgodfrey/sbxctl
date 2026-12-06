@@ -236,7 +236,7 @@ describe("the exit snapshot of an instance the broker stopped", () => {
 describe("the engine's notes on a sandbox", () => {
   test("are kept under a name no plugin can take", async () => {
     const provider = fakeProvider()
-    const making = makeEngine({ name: "test", base: "test", dir: EMPTY_DIR, provider: provider.definition, plugins: [{ id: "core", kind: "feature" }], settings: SETTINGS, shared: false, source: "" }, new state.Store(":memory:")).pipe(
+    const making = makeEngine({ name: "test", base: "test", dir: EMPTY_DIR, provider: provider.definition, plugins: [{ id: "core", kind: "tool" }], settings: SETTINGS, shared: false, source: "" }, new state.Store(":memory:")).pipe(
       Effect.provide(provider.layer),
     )
     expect(await refused(making)).toBe('profile test: a plugin can\'t be called "core"; that name is sbxctl\'s own')

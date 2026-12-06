@@ -89,7 +89,7 @@ describe("the plugin", () => {
   test("gives every agent browse's MCP server, and the network a browser to carry", () => {
     const reg = registry()
     const plugin = browse()
-    expect(plugin).toMatchObject({ id: "browse", kind: "feature" })
+    expect(plugin).toMatchObject({ id: "browse", kind: "tool" })
     plugin.register!({ registry: reg } as unknown as ProfileContext)
     expect(reg.mcpServers).toEqual([{ name: "browse", command: "/usr/local/bin/browse", args: ["mcp"] }])
     expect(reg.lends.map((l) => l.name)).toEqual(["browse"])
@@ -112,9 +112,8 @@ describe("the plugin", () => {
     expect(() => browse({ lend: "everyone" as never })).toThrow('browse: lend is "own", "all" or "off", not "everyone"')
     expect(() => browse({ context: "My Agents" })).toThrow("browse: context is a name of lowercase letters, digits and dashes")
     expect(() => browse({ version: "1; rm -rf /" })).toThrow("browse: version is a version number")
-    const tailnet = { registry: { ...registry(), network: { kind: "tailscale" } } } as unknown as ProfileContext
-    expect(() => browse().preflight!(tailnet)).toThrow("browse needs a network that carries what machines lend: [ssh] enabled = true, not tailscale")
-    expect(() => browse().preflight!({ registry: { ...registry(), network: { kind: "ssh", relend: () => {} } } } as unknown as ProfileContext)).not.toThrow()
+    // The engine refuses a profile whose network doesn't carry lends (test/engine.test.ts).
+    expect(browse().needs).toEqual(["lends"])
   })
 })
 

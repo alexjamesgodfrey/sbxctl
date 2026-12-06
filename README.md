@@ -35,14 +35,15 @@ one, and everything that touches credentials or the network comes from it:
 
 | Per profile | Where it lives |
 | --- | --- |
-| Sandbox provider: a Modal workspace + environment, or an exe.dev account | `[profiles.P.modal] profile/environment` (a `~/.modal.toml` profile), or `aws_secret` (a token kept in AWS Secrets Manager). Or `[profiles.P.exe] ssh_key` (see [Providers](#providers)) |
+| Sandbox provider: a Modal workspace + environment, or an exe.dev account | `[profiles.P.modal] profile/environment` (a `~/.modal.toml` profile), or `secret` (a token kept with the profile's [secret provider](#secret-providers)). Or `[profiles.P.exe] ssh_key` (see [Providers](#providers)) |
+| Secret provider: where the sandbox provider's own credentials are kept, for a team | `[profiles.P.secrets] provider` (`"aws"` or `"1password"`); none needed when they are on your machine |
 | Plugins | the profile's sections in `config.toml`, or its `plugins` list in `sbxctl.config.ts` |
 | AWS role | `sbx aws-setup -p P --aws-profile X`: Modal OIDC provider + role `sbx-P` in that account |
 | GitHub token, OpenAI key, edge CA key | Modal Secrets in that profile's Modal environment (`sbx secret github -p P`, `sbx init -p P`) |
 | Network | `[tailscale] enabled` (tag `tag:P-sandbox`, names `P-<name>`) or `[ssh] enabled` (host `sbx-<name>`) |
 | Setup scripts, edge CA certificate | `~/.config/sbx/profiles/P/`: `setup.sh`, one per repo in `repos/<repo>/setup.sh` (optional), `edge-ca.crt` |
 | Repo panes | `[profiles.P.repo.<repo>] panes` (optional) |
-| Model proxy, sizing, runtime and Docker, agents, nvim, git author, Rex | shared defaults, overridable per profile |
+| Model proxy, sizing, runtime and Docker, agents, LazyVim, git author, Rex | shared defaults, overridable per profile |
 
 Commands on an existing sandbox use its own profile; new ones use `-p P`, else the default profile.
 Every command runs in one profile; `sbx ls` goes through each profile that has a sandbox awake.
@@ -53,11 +54,21 @@ proxy's port, so sandboxes of different profiles can't reach each other or your 
 
 ## Plugins
 
-A profile is a sandbox provider plus a list of plugins. The built-in ones:
+A profile is a sandbox provider (what a sandbox runs on) plus a list of plugins. Each plugin's kind
+says which question about a sandbox it answers:
+
+- **network**: how people reach it
+- **credential**: what it may use without the secret going inside
+- **harness**: which coding agent runs in it
+- **client**: which app on your machine it is added to
+- **tool**: what is in it for people or agents to use
+- **core**: sbxctl's own behaviour, written as plugins
+
+The built-in ones:
 
 | Plugin | Kind | What it does | `config.toml` | `sbxctl.config.ts` | Needs from the provider |
 | --- | --- | --- | --- | --- | --- |
-| base | feature | base image, repos cloned into `/work`, setup scripts | always on; `[sandbox] repo`, `repos`, `image`, `[git]` | always on; `repo`, `repos`, `image`, `git` | |
+| base | core | base image, repos cloned into `/work`, setup scripts | always on; `[sandbox] repo`, `repos`, `image`, `[git]` | always on; `repo`, `repos`, `image`, `git` | |
 | tailscale | network | the sandbox joins your tailnet as a tagged device, at `https://<prefix><name>.<tailnet>`; the profile's [published ports](#published-ports) are reached there too | `[tailscale] enabled = true` | `tailscale({ tailnet })` | |
 | ssh | network | [plain ssh](#networks-tailscale-or-ssh) through the provider's proxy, an account per person, T3, Rex and published ports forwarded to each person's localhost; nothing public, nothing to install | `[ssh] enabled = true` | `ssh()` | `connectTokens` |
 | tailscale-ssh | network | a second tailnet, only for Tailscale SSH to hosts there | `[extra_tailnet] name = "…"` | `tailscaleSsh({…})` | |
@@ -65,15 +76,17 @@ A profile is a sandbox provider plus a list of plugins. The built-in ones:
 | github | credential | your GitHub token, added to requests at the egress; or, `per_person`, everyone as themselves (their `gh auth token`, added by the edge) | `[github] enabled = true`, `per_person` | `github({ perPerson })` | `egress.headerInjection`, `secrets`; per person: `sidecars`, `secrets` and the aws plugin |
 | aws | credential | the edge sidecar that re-signs AWS requests | `[aws] enabled = true`, `[edge]` | `aws({ roleArn })` | `sidecars`, `secrets`; with a role also `sidecars.identity` |
 | egress-`<domain>` | credential | headers from a secret, set on requests to one domain | `[[egress.header]]` | `egressHeader({…})` | `egress.headerInjection` |
-| codex | agent | Codex, through the model proxy or with an API key added at the egress | `[agents] codex` (on), `[models] codex_auth` | `codex()` | with an API key: `egress.headerInjection`, `secrets` |
-| claude | agent | Claude Code, through the model proxy | `[agents] claude` (on) | `claude()` | |
-| mcp | feature | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
-| browse | feature | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
-| docker | feature | Docker Engine with buildx and compose, on the VM runtime | `[sandbox] docker = true` | `docker()` | `runtime.vm` |
-| nvim | feature | Neovim with your config; the editor pane of the first-boot layout | `[editor] nvim` (on) | `nvim()` | |
+| codex | harness | Codex, through the model proxy or with an API key added at the egress | `[codex] enabled` (on), `model`, `auth`, `secret` | `codex({ model, auth, secret })` | with an API key: `egress.headerInjection`, `secrets` |
+| claude | harness | Claude Code, through the model proxy | `[claude] enabled` (on), `model` | `claude({ model })` | |
+| mcp | tool | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
+| browse | tool | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
+| coauthors | tool | a commit made by the sandbox's shared account [names the people connected](#co-authors) at that moment, in `Co-authored-by:` trailers | `[coauthors] enabled = true` | `coauthors()` | the ssh network |
+| docker | tool | Docker Engine with buildx and compose, on the VM runtime | `[sandbox] docker = true` | `docker()` | `runtime.vm` |
+| lazyvim | tool | LazyVim: Neovim with your config, and lazygit (`lg`); the editor pane of the first-boot layout | `[editor] lazyvim` (on) | `lazyvim()` | |
 | t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts | `[t3] enabled` (on); `app = false` leaves your T3 Code alone; `[sandbox] t3_version` | `t3({ app })` | |
 | rex | client | the Rex server, the host in Rex.app, the first-boot layout, repo panes | `[rex] enabled` (on) | `rex()` | |
-| sleep | feature | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | |
+| codex-app | client | each sandbox as a remote connection in [the Codex desktop app](#the-codex-app) on your machine, its repos as project folders; nothing of it is in the sandbox | `[codex_app] enabled = true` | `codexApp()` | the ssh network, and the codex plugin |
+| sleep | core | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | |
 
 A plugin that needs something the profile's provider can't do is refused by name as soon as the profile
 is used; see [Providers](#providers). `sbx profile ls` shows each profile's plugins.
@@ -111,7 +124,7 @@ openai_base_url = "https://model-host.example.ts.net:8318/v1"
 tailnet_forwards = ["model-host.example.ts.net:8318"]
 
 # on unless turned off: codex, claude,
-# nvim, t3, rex
+# lazyvim, t3, rex
 
 [profiles.work.modal]
 profile = "acme"
@@ -141,7 +154,7 @@ panes = [{ label = "dev", command = "./dev.sh" }]
 ```ts
 import {
   aws, claude, codex, defineConfig, docker, github,
-  modal, models, nvim, rex, sleep, t3, tailscale,
+  lazyvim, modal, models, rex, sleep, t3, tailscale,
 } from "sbxctl"
 
 const proxy = "model-host.example.ts.net:8318"
@@ -156,7 +169,7 @@ export default defineConfig({
         openaiBaseUrl: `https://${proxy}/v1`,
         forwards: [proxy],
       }),
-      codex(), claude(), nvim(), t3(), rex(),
+      codex(), claude(), lazyvim(), t3(), rex(),
     ],
   },
   profiles: {
@@ -246,8 +259,12 @@ which is usually one cloud sign-in, so someone who clones the repo runs one comm
 shared = true             # the team's sandboxes, not one machine's
 
 [profiles.app.modal]
-aws_secret = "team/dev/modal"   # the Modal token, read with each person's AWS sign-in
+secret = "team/dev/modal"   # the Modal token, read from the profile's secret provider
 environment = "dev"
+
+[profiles.app.secrets]      # the secret provider: AWS Secrets Manager, with each person's AWS sign-in
+provider = "aws"            # or "1password"; see "Secret providers" below
+region = "us-west-2"
 
 [profiles.app.ssh]
 enabled = true            # plain ssh; nothing to install, nothing public
@@ -299,10 +316,12 @@ everyone's, and whoever wakes one makes it from their configuration. Those setti
 
 | Setting | What it does |
 | --- | --- |
-| `modal.aws_profile` | the AWS sign-in that reads the provider's token |
+| `secrets.profile`, `secrets.account` | your sign-in at the secret provider: the AWS profile, or the 1Password account, that reads the sandbox provider's token |
+| `secrets.keep_hours` | for 1Password, which asks you to approve: how long what was read is kept on your machine (12; `0`: never) |
 | `models.anthropic_base_url`, `openai_base_url`, `key_secret` | your model proxy |
 | `rex.app` (`false`: leave Rex.app alone; sandboxes still run their Rex server), `rex.cli`, `rex.icon`, `rex.app_relaunch` | Rex.app here |
 | `t3.app` (`false`: leave T3 Code alone, no pairing; sandboxes still run their T3 server), `t3.auto_pair`, `t3.auto_confirm` | T3 Code here |
+| `codex_app.enabled` (`true`: sandboxes are added to [the Codex app](#the-codex-app)) | the Codex app here |
 | `git.name`, `git.email` | your commit author |
 
 Anything else of yours for a shared profile is ignored, and `sbx doctor` and `sbx profile show` say
@@ -314,7 +333,13 @@ To see and change them without opening the file:
 sbx profile settings app                  # every setting, where it comes from (default, repo, yours), * for yours to change
 sbx profile set app rex.app false         # written to your config.toml, keeping the rest of it as it is
 sbx profile unset app rex.app
+sbx config check                          # is everything in order: a setting sbx does not know, a profile that does not resolve
 ```
+
+`profile set` refuses a name that is not a setting (`Did you mean sandbox.memory?`), and keeps the file
+as it was beside it. A config edited by hand has no such guard: sbx ignores a setting it does not
+know, so a typo does nothing, quietly. `sbx config check` names those; `sbx profile unset` takes one
+out.
 
 In `sbx tui`, a profile has the same as **c** (settings) and **e** (turn one of your on/off settings).
 
@@ -363,8 +388,8 @@ credentials, and a `config.ts` is code that runs on your machine. sbx therefore 
 `sbx trust`, run in the repo (`sbx trust --revoke` takes it back):
 
 - A `config.toml` whose profiles all extend one of yours and set only `[sandbox]`, `[repo.*]`,
-  `[preview]`, `[sleep]`, `[welcome]`, `[agents]` and `shared` is trusted once, for the clone
-  and its worktrees. It can change freely within that: none of it reaches your accounts. Which of your
+  `[preview]`, `[sleep]`, `[welcome]`, `[claude]`, `[codex] enabled` and `model`, and `shared` is
+  trusted once, for the clone and its worktrees. It can change freely within that: none of it reaches your accounts. Which of your
   profiles it builds on is part of what you agreed to, since that is whose credentials its sandboxes
   act with: if it comes to name another one, or brings a new profile, sbx asks again.
 - Anything else is trusted as it is: a `config.ts`, or a `config.toml` that brings its own provider,
@@ -485,19 +510,28 @@ starts a new one from the latest snapshot.
 | `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for its previous instance to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
 | `sbx sleep NAME` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s) |
 | `sbx activity NAME [--json]` | what is in use in a running sandbox (each agent, T3, each terminal) and whether it would sleep now |
-| `sbx url NAME` | where a running sandbox and its [published ports](#published-ports) are reached |
+| `sbx inspect NAME [--json]` | what runs in a running sandbox: the boot's state, the last setup run, T3's threads, Docker containers (the TUI's `i`) |
+| `sbx url NAME [--json]` | where a running sandbox and its [published ports](#published-ports) are reached |
 | `sbx preview [BRANCH] [--name N] [--pair] [--comment]` | a [preview](#previews) of a branch, made or brought to the branch's head. `sbx preview ls`, `sbx preview rm NAME…`, `sbx preview rm --closed` |
 | `sbx trust [--base PROFILE] [--revoke]` | use the [config of the repo](#in-a-repo-one-sandbox-definition-for-everyone) you are in on this machine |
 | `sbx doorman [--port N]` | serve links that wake a sandbox when opened and send the browser on to it (see [Previews](#previews)) |
 | `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the sandbox is asleep (`--force` to override); copies transcripts, deletes its running instance, its snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
-| `sbx ls [--local]` | every sandbox of every profile: profile, status, since when, who made it, repo. Reads the registry of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
-| `sbx pair NAME [--no-open]` | pair it with T3 Code again |
+| `sbx ls [--local] [--json]` | every sandbox of every profile: profile, status, since when, who made it, repo. Reads the registry of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
+| `sbx pair NAME [--no-open]` | add it to this machine's apps again: T3 Code's pairing, Rex.app's host list. A teammate runs this (or `sbx up NAME`) to get a shared sandbox into their own apps |
 | `sbx logs NAME [-n LINES]` | the boot log (with the time each boot step took), T3's and tailscaled's |
 | `sbx run NAME -- COMMAND…` | run a command in a sandbox; a single quoted argument is run as a shell command line |
 | `sbx setup NAME` | upload the setup scripts as they are now and run them |
 | `sbx plan NAME [-p P] [--repo URL] [--json]` | what the sandbox would be made of. Creates and mints nothing; works for names that don't exist yet |
 | `sbx tui` | a [terminal UI](#terminal-ui) over these commands |
 | `sbx profile ls`, `sbx profile show P`, `sbx doctor [-p P]` | the profiles; one resolved; is a profile ready |
+| `sbx config path`, `sbx config check` | where the configuration and the state are; is the configuration in order (settings sbx does not know, profiles that do not resolve), without touching anything |
+| `sbx commands`, `sbx version` | every command, with the ones the profile's plugins add; which sbxctl this is |
+| `sbx skill show`, `sbx skill setup`, `sbx skill status`, `sbx skill remove` | the guide for [coding agents](#from-a-coding-agent), and its skill in each agent on this machine |
+
+Every command that reads something prints it as JSON with `--json`, and `up`, `sleep`, `rm`, `preview`
+and `profile set` print their result that way too. Progress is on stderr and the result on stdout; a
+failure exits 1 with its reason as the last line on stderr, and a command or an option that does not
+exist exits 2. `sbx COMMAND --help` says how one command is used.
 
 Plugins add commands of their own, in the profiles that have them: `sbx secret github`, `sbx secret openai`,
 `sbx init`, `sbx aws-setup`, `sbx secret aws` (see [Setup](#3-per-profile)), `sbx browse …` (see [The
@@ -509,12 +543,12 @@ browser](#the-browser)). `-p P` can go before or after the command.
 $ sbx plan api -p work
 api (profile work, Modal acme/dev)
   4 CPU, 8192 MiB, runtime vm, up to 24 h
-  image: python:3.12-slim-bookworm + base, node, cli-tools, tailscale, t3, codex, claude, nvim, rex, aws-nss, docker
+  image: python:3.12-slim-bookworm + base, node, cli-tools, tailscale, t3, codex, claude, lazyvim, rex, aws-nss, docker
   environment: ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL, AWS_ACCESS_KEY_ID, …
   egress headers added for: github.com, api.github.com, uploads.github.com, raw.githubusercontent.com
   sidecars: edge (512 MiB, own identity)
-  boot steps: 10-aws 20-tailscale 30-docker 50-nvim 60-repos 65-claude 66-codex 70-rex 80-t3
-  after ready: 10-setup 20-rex-welcome 25-t3-welcome 30-rex-panes
+  boot steps: 10-aws 20-tailscale 30-docker 60-repos 65-claude 66-codex 70-rex 80-t3
+  after ready: 08-lazyvim 10-setup 20-rex-welcome 25-t3-welcome 30-rex-panes
   before sleep: 10-t3 20-rex-panes 30-rex 40-docker 50-tailscale
   one-shot values minted at boot: TS_AUTHKEY
 ```
@@ -600,7 +634,7 @@ type, shown before it runs, and its output streams into a run screen.
 - **Sandboxes** (home): grouped by profile, each with its status, and the details of the selected one
   beside the list. `/` filters by name, profile or repo; `enter` opens one; `i` reads what runs in an
   awake sandbox (boot state, the last setup run, T3 threads, Docker containers).
-- **Actions:** `w` wake, `s` sleep, `p` pair with T3 Code, `t` run the setup scripts, `l` logs, `a` plan,
+- **Actions:** `w` wake, `s` sleep, `p` connect this machine's apps again, `t` run the setup scripts, `l` logs, `a` plan,
   `x` remove (you type the name to confirm; `f` removes anyway once `sbx` refused), `n` new sandbox.
   A key acts only where it applies: a sleeping sandbox has no sleep.
 - **Profiles** (`tab`): the provider, plugins and sandboxes of each, and profiles that don't resolve with
@@ -611,13 +645,42 @@ One action runs at a time, and leaving the run screen keeps it running. The list
 again every few seconds, so it also follows what other terminals do. `r`, and the end of every action,
 also asks the providers which sandboxes went to sleep by themselves, as `sbx ls` does.
 
+### From a coding agent
+
+Everything sbx does can be done, and read, by a coding agent: there is no prompt anywhere, every
+action of the TUI is a command, and what the TUI shows is what `--json` prints. What an agent needs
+to know to use it well ships with sbx itself:
+
+```sh
+sbx skill setup        # once per machine: the skill, into Claude Code, Codex, OpenCode and Pi
+sbx skill status       # which agents have it
+sbx skill show         # the guide an agent follows; `sbx skill show config` for the configuration
+```
+
+What `setup` installs is a stub of a few lines (`~/.claude/skills/sbxctl/SKILL.md`, and
+`~/.agents/skills/sbxctl/SKILL.md` for the agents that share that directory) that tells the agent to
+run `sbx skill show`. The guide therefore comes from the sbxctl that is installed (in a repo that pins
+one, from that one), and an update of sbxctl updates it with nothing to install again. `--project`
+puts the stub into the repo you are in instead, to commit for everyone who clones it; `--dry-run`
+says what would change; an agent's files go where its own variable says (`CLAUDE_CONFIG_DIR`,
+`CODEX_HOME`), so with more than one such directory run `setup` once in each; a skill named `sbxctl` that sbx did not install is left alone unless
+`--force`. `sbx skill remove` takes out only what sbx put there.
+
+Nothing installs the skill by itself: not `sbx up`, not `sbx init`, not a plugin, and the guide
+tells agents to run `sbx skill setup` only when you asked for it. `sbx doctor` notes when an agent
+on the machine is without it, and leaves it at that.
+
+The guide tells an agent, among other things, to pass `--no-open` (so that your T3 Code and Rex.app
+are left alone unless you asked), to put a sandbox back to sleep when it woke it, and to leave
+`sbx rm` and `sbx trust` to you.
+
 ## First boot
 
 A new sandbox opens ready to use (`[welcome]`, on by default):
 - **Rex session named after the sandbox:** the enabled agents stacked on the left (Codex above Claude),
   each sent `prompt`; nvim in the repo fills the right half, with any [repo panes](#repo-panes) under it.
 - **T3:** a "Hello from Claude" and/or "Hello from Codex" thread, each sent `prompt`
-  (`[welcome] claude_model`, `codex_model`; `threads = false` skips them).
+  with that agent's `model` (`[claude] model`, `[codex] model`; `[welcome] threads = false` skips them).
 - **Repos:** `[sandbox] repo` is the main repo when `sbx up NAME` has no `--repo`; `repos` are cloned
   next to it into `/work/<name>`, through the profile's GitHub token, and each becomes a T3 project.
   A repo is `owner/name` on GitHub or a git URL. `--branch B` checks that branch out, creating it if the
@@ -629,12 +692,31 @@ In `sbxctl.config.ts`: `welcome: { enabled, prompt }`, `claude({ model })`, `cod
 
 ## Agents
 
-`[agents] claude` / `codex` turn an agent on or off per profile (in `sbxctl.config.ts`, list `claude()`
-and `codex()` or leave them out). Off removes its CLI from the sandbox's `PATH`, disables its T3 provider,
-closes its Rex pane and skips its credentials; turning it back on restores it on the next boot.
-`[models] codex_auth = "api-key"` (`codex({ auth: "api-key" })`) sends Codex straight to api.openai.com
-with a key stored as Modal Secret `sbx-openai` (`sbx secret openai -p P`), added at the egress; the default
-`"proxy"` uses the model proxy like Claude.
+Each agent has a section of its own:
+
+```toml
+[profiles.work.codex]
+enabled = true            # the default
+model = "gpt-6.2-sol"     # for its first-boot pane and thread
+auth = "proxy"            # or "api-key"
+secret = "sbx-openai"     # for "api-key": the provider secret that holds the key
+
+[profiles.work.claude]
+enabled = true
+model = "claude-opus-5-5"
+```
+
+`enabled` turns an agent on or off per profile (in `sbxctl.config.ts`, list `claude()` and `codex()` or
+leave them out). Off removes its CLI from the sandbox's `PATH`, disables its T3 provider, closes its Rex
+pane and skips its credentials; turning it back on restores it on the next boot.
+`[codex] auth = "api-key"` (`codex({ auth: "api-key" })`) sends Codex straight to api.openai.com with a
+key stored as the provider secret `sbx-openai` (`sbx secret openai -p P`), added at the egress; the
+default `"proxy"` uses the model proxy like Claude.
+
+These settings were spread over three sections before, and those names still work: `[agents] codex` and
+`claude` (now `enabled`), `[welcome] codex_model` and `claude_model` (now `model`), `[models] codex_auth`
+and `openai_secret` (now `[codex] auth` and `secret`). Where a file gives both names for one setting, the
+agent's own section counts. `sbx profile settings` shows them under today's names.
 
 ## MCP servers
 
@@ -727,6 +809,48 @@ own tabs, and tab groups are labels, not walls. Everyone in a sandbox can use su
 to a sandbox is lent to everyone in it. Lend accordingly: for anything but your own sandboxes, make
 a context and pair it with a browser profile kept for agents (`sbx browse context add agents`, then
 `sbx profile set P browse.context agents`). A context's file tools are held to a directory of its own.
+
+## Co-authors
+
+In a sandbox, T3, Rex and the agents all run as one account, so a commit made there can't say who asked
+for it. With `[coauthors] enabled = true` (it needs the [ssh network](#networks-tailscale-or-ssh)), git
+adds a trailer to such a commit for each person who is connected to the sandbox at that moment:
+
+```
+Retry the upload once
+
+Co-authored-by: Dana Example <dana@example.com>
+Co-authored-by: Sam Example <sam@example.com>
+```
+
+Connected means a machine of theirs has an ssh login open in the sandbox: the forwarder that `sbx up`
+starts keeps one for as long as the sandbox is awake, and a terminal or an editor is one too. The name
+and email are those of the person's own account there (its `git config --global`, which sbx sets from
+their machine's when it makes the account); an account without both is left out. The commit's own
+author is never added, so alone in a sandbox you made, your commits are as they were. Nor is a trailer
+that the message has already. A commit you make from your own account (`ssh sbx-api`, an editor) is
+yours already and gets none.
+
+It works through git's hooks, for that one command. A `git commit` by the shared account is given one
+more config file (by `GIT_CONFIG_COUNT`, with its key and value, in the command's environment), which
+points `core.hooksPath` at a directory of sbx's. Each hook there first runs the repo's own hook of that
+name, from `.git/hooks` or from the repo's own `core.hooksPath` (husky sets one), and the one for commit
+messages then adds the trailers. So it reaches the clones and worktrees that are there already, and
+writes nothing into a repo or into anyone's git config.
+
+What gives a commit that environment is a small `git` of sbx's at `/usr/local/bin/git`, ahead of the real
+one: it looks whether the command is `commit` and whether the shared account runs it, and runs the real
+git. Every other git command, and everyone's own git, is git as it is. So a tool that installs hooks
+where git says they go (lefthook, Git LFS, the Python `pre-commit`) installs them into the repo as usual,
+and they run on every commit as before. What to know:
+
+- Only `git commit` gets them: not an alias of your own for it, not a merge, and not a commit that
+  `git rebase` or `git cherry-pick` makes by itself. A git started by its full path (`/usr/bin/git`)
+  is the real one, without the plugin.
+- `git commit --no-verify` skips the hooks, and the co-authors with them.
+- A sandbox whose image has a git of its own at `/usr/local/bin/git` keeps it, and gets no co-authors;
+  the boot log says so.
+- A login that has ended doesn't count, also where its process stays listed (on Modal it does).
 
 ## Setup scripts
 
@@ -845,6 +969,47 @@ relaunch however many sandboxes it removes.
 `[rex] app_relaunch = false` writes the list without relaunching. This relies on Rex.app's private
 preferences, which a Rex update could change.
 
+## The Codex app
+
+`[codex_app] enabled = true` adds each sandbox to the Codex desktop app on your machine as a remote
+connection, with its repos as project folders. The app runs Codex inside the sandbox over ssh, in your
+own account there, so the profile needs the [ssh network](#networks-tailscale-or-ssh) and Codex
+(`[codex]`). Nothing of it is in the sandbox: it is yours to turn on, for your machine, also in a shared
+profile (`sbx profile set app codex_app.enabled true`).
+
+`sbx up NAME` writes the sandbox into the app's setup file, `~/.codex/codex-app/config.json`
+(under `$CODEX_HOME` when that is set):
+
+```json
+{ "version": 1,
+  "remoteConnections": [{ "sshAlias": "sbx-api.nowake", "projects": [{ "remotePath": "/work/app", "label": "app (api)" }] }] }
+```
+
+The file may be your own. sbx changes only the connections it put there, which it keeps a record of in
+its state directory, keeps everything else in it, and leaves a file it doesn't understand untouched,
+saying why. An app that is running is then told to read the file again, in the background, and connects;
+it asks once before it uses a new project folder. An app that isn't running is not started: it reads the
+file when it next starts. `--no-open` leaves both alone.
+
+The app connects to the hosts it knows again by itself, when it starts and whenever a connection drops.
+By the sandbox's usual name, `sbx-<name>`, that would wake every sandbox it knows, and none would stay
+asleep. So the app gets a second name, `sbx-<name>.nowake`, which sbx adds to its ssh config for such a
+sandbox: the same host, but a connection to it never wakes the sandbox. A sandbox that sleeps drops out
+of the app, and `sbx up NAME` brings it back. While it sleeps the app tries again every twenty seconds;
+sbx remembers for a few minutes that it found the sandbox asleep, so those tries ask nobody and cost
+nothing (one woken by a teammate is therefore back in your app within five minutes, or at once with
+`sbx up NAME`). What Codex does for the app counts as use (`codex` in `sbx activity`), so a sandbox stays
+awake while it works there.
+
+Codex runs in the sandbox as it does for T3: through your model proxy (`[models]`) or with an API key
+added at the egress (`[codex] auth = "api-key"`). In a profile with neither, the app connects and then
+asks you to sign in to OpenAI for that sandbox.
+
+The app has no way to forget a connection for you. `sbx rm` takes the sandbox out of the file and says
+so: remove it in the app's Settings → Connections. Turning the setting off leaves the file and the app
+as they are; what belonged to a sandbox removed meanwhile is taken out of the file the next time it is on.
+This relies on what version 26.1123 of the app reads, which an update could change.
+
 ## How credentials stay out
 
 - **GitHub**: Modal's outbound policy replaces the `Authorization` header on HTTPS requests to
@@ -865,7 +1030,7 @@ preferences, which a Rex update could change.
   Statically linked Go binaries skip NSS, so common endpoints for the region are also listed in
   `/etc/hosts`. Anything that bypasses both reaches AWS with placeholder keys and fails.
   Not supported yet: presigned URLs made inside the sandbox, and S3's signed streaming uploads.
-- **OpenAI (optional)**: with `codex_auth = "api-key"`, the egress policy adds the key to requests to
+- **OpenAI (optional)**: with `[codex] auth = "api-key"`, the egress policy adds the key to requests to
   api.openai.com.
 - **Anything else that takes a token in a header**: `[[egress.header]]` (`egressHeader({…})`) does for one
   domain what the GitHub plugin does, from a Modal Secret you create. An [MCP server](#mcp-servers) with
@@ -897,8 +1062,9 @@ are uploaded fresh on every wake, and they install what the snapshot lacks:
 | aws | builds the name-service module and trusts the edge CA (also after `sbx init --rotate-ca`) |
 | claude, codex | installs the CLI, or puts it back on `PATH` |
 | docker | moves to the VM runtime and installs Docker Engine |
-| nvim | installs the configured version; your config is copied on every boot anyway |
+| lazyvim | installs the configured versions of Neovim and lazygit; your config is copied on every boot anyway |
 | browse | installs browse and its command; the agents get its MCP server |
+| coauthors | `git commit` by the shared account goes through sbx's hooks, in the repos that are there already too |
 | mcp | the agents get the servers (a stdio server's command is yours to install) |
 | rex | installs the Rex server |
 | t3 | installs the wanted version when the snapshot has another |
@@ -914,6 +1080,7 @@ in the snapshot. On the first boot without the plugin, that script runs once:
 | claude, codex | the CLI is moved out of `PATH`; T3 disables the agent's provider and Rex closes its pane |
 | tailscale-ssh | the SSH aliases are removed from `~/.ssh/config` |
 | browse | its command is removed; the agents lose its MCP server, as with any server no longer registered |
+| coauthors | its hooks and its `git` are removed, and git runs each repo's own hooks directly again |
 
 The other plugins have no cleanup: what they installed stays in the snapshot and simply isn't started.
 What a plugin registered outside the sandbox (a device on the second tailnet, a host in Rex.app) is removed
@@ -964,11 +1131,79 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 
 Writing another provider: [docs/plugins.md](docs/plugins.md#writing-a-provider).
 
+### Secret providers
+
+A sandbox provider needs credentials of its own before sbx can do anything: Modal's token, exe.dev's key.
+On one person's machine they can simply be there (`[modal] profile`, a profile in `~/.modal.toml`;
+`[exe] ssh_key`, a key file). A team keeps them in a store everyone already signs in to, so that a repo's
+config works for anyone who can sign in there and has nothing else set up. That store is the profile's
+**secret provider**, and `[modal] secret` or `[exe] secret` names a secret in it:
+
+```toml
+[profiles.app.secrets]
+provider = "1password"      # or "aws", the default
+vault = "Engineering"
+
+[profiles.app.modal]
+secret = "sbx-modal"        # an item with the fields token_id and token_secret
+```
+
+| `[secrets] provider` | A secret is | Read with | Settings |
+| --- | --- | --- | --- |
+| `"aws"` | a secret in AWS Secrets Manager whose value is a JSON object, `{"token_id": "…", "token_secret": "…"}` | the `aws` CLI and your AWS sign-in (`aws login`, SSO, `AWS_PROFILE`) | `region` (`us-west-2`); `profile`, yours: the AWS profile to read with |
+| `"1password"` | an item, by its title or id; its fields are the item's fields by their labels | 1Password's `op` CLI (version 2): the desktop app asks you to approve (turn on Settings > Developer > "Integrate with 1Password CLI"), or `OP_SERVICE_ACCOUNT_TOKEN` on a machine without the app | `vault` (any you can read); yours: `account`, the account to read with when you have several, and `keep_hours` (12) |
+
+What each sandbox provider wants in its secret: Modal `token_id` and `token_secret`; exe.dev `ssh_key`, the
+private key. A secret is read when a command first needs the provider, once per command (exe.dev's key is
+kept in a file of sbx's for a day, since ssh needs one). `sbx profile show P` says where a profile's
+credentials come from, and `sbx doctor -p P` that and whether they work.
+
+**In 1Password:**
+
+- For Modal, any item with two fields labelled exactly `token_id` and `token_secret` (a Secure Note with
+  two fields added will do). The labels are what counts, not the kind of item: a Login's username and
+  password are not taken for them. Of two fields with one label, the one outside any section counts.
+- For exe.dev, an item of the kind **SSH Key**: its private key is the `ssh_key`. A key pasted into an
+  ordinary text field loses its lines, and is refused.
+- Name the item by its title, or by its id where two items share a title; a team says which `vault`. An
+  `op://` reference names one field, not an item, and is not taken.
+- **You are asked once a day.** With the desktop app, 1Password asks you to approve (Touch ID) for every
+  new terminal, for every program that isn't started from one, and again after ten minutes without use;
+  sbx reads the secret from all of those (a command in a new tab, the forwarder in the background, an
+  app's connection). So what was read is kept on your machine for `keep_hours`, twelve unless you say
+  otherwise, in a file only you can read (`~/.local/state/sbx/secrets/`), and every sbx until then uses
+  that. It is forgotten as soon as the provider refuses it (a token that was rotated) and asked for anew.
+  `sbx profile set P secrets.keep_hours 0` keeps nothing, and you approve every time. What AWS gives is
+  never kept: the `aws` CLI asks nobody.
+- **A prompt you didn't answer is not followed by more.** An app that keeps a connection to a sandbox
+  tries again every few minutes, also while you are away; once what was kept has run out, each try
+  would put a prompt on your screen. So after a prompt that wasn't approved, anything without a terminal
+  (an app's connection, a background process, a coding agent's command) is refused at once and says so,
+  for twelve hours. Any sbx command you run in a terminal asks again, and approving there puts all of it
+  right: `sbx doctor -p P`.
+- With `OP_SERVICE_ACCOUNT_TOKEN`, set `vault` (a service account must be told one); `account` is left out.
+
+These are not the secrets sbx keeps *for sandboxes* (`sbx secret github`, `sbx secret openai`): those live
+with the sandbox provider and are added to requests outside a sandbox ([How credentials stay out](#how-credentials-stay-out)).
+
+Before secret providers the same was written as `aws_secret`, `aws_region` and `aws_profile` in `[modal]`
+or `[exe]`. Those names still work, and mean `secret` there and `region` and `profile` in `[secrets]`.
+
+In `sbxctl.config.ts` a secret is given with the provider it comes from, and a secret provider of your own
+is an object with one function (see [docs/plugins.md](docs/plugins.md#writing-a-secret-provider)):
+
+```ts
+import { defineConfig, modal, onePassword } from "sbxctl"
+
+const secrets = onePassword({ vault: "Engineering" })
+export default defineConfig({ profiles: { app: { provider: modal({ secret: { from: secrets, name: "sbx-modal" } }) } } })
+```
+
 ### exe.dev
 
 ```toml
 [profiles.work.exe]
-ssh_key = "~/.ssh/exe_dev_sbx"   # a key of your exe.dev account; or aws_secret = "<a secret holding {"ssh_key"}>"
+ssh_key = "~/.ssh/exe_dev_sbx"   # a key of your exe.dev account; or secret = "<a secret with the field ssh_key>"
 # app = "sbx"                    # what this profile's VMs are grouped under (their tag)
 # placement = "standalone"       # a sandbox's VM is billed while it is awake; or "pool"
 # pool = ""                      # the pool for placement "pool" and for sbx's own small VMs
@@ -978,8 +1213,9 @@ ssh_key = "~/.ssh/exe_dev_sbx"   # a key of your exe.dev account; or aws_secret 
 
 The key: `ssh-keygen -t ed25519 -N "" -f ~/.ssh/exe_dev_sbx`, then add `~/.ssh/exe_dev_sbx.pub` to the
 account (exe.dev, Security; or `ssh exe.dev ssh-key add`). It is the profile's whole credential: removing
-it from the account cuts sbx off. For a team, keep the private key in AWS Secrets Manager as
-`{"ssh_key": "..."}` and name it with `aws_secret`, as with Modal's token. A team needs standalone VMs
+it from the account cuts sbx off. For a team, keep the private key with the profile's
+[secret provider](#secret-providers), in the field `ssh_key`, and name that secret with `secret`, as with
+Modal's token. A team needs standalone VMs
 allowed (`ssh exe.dev team settings standalone all-users`), or `placement = "pool"`.
 
 An exe.dev VM lasts, with its disk, so a sandbox's VM is its own snapshot. What you see:
@@ -1060,6 +1296,29 @@ provider's identity to the role and keeps the other's, so the same `role_arn` wo
 `sbx doctor` says what is missing. A sandbox stays with the provider it was made with: after the
 change, its commands are refused with a line that says so, and work again when the profile is changed
 back. Not on exe.dev: public tunnels.
+
+**Two providers side by side.** A profile runs on one provider, so to choose where each new sandbox
+runs, give each provider a profile and keep what they share once, under `[defaults]`:
+
+```toml
+default_profile = "work"
+
+[profiles.work.modal]               # sbx up api
+profile = "acme"
+
+[profiles.work-aws.nitro]           # sbx up api -p work-aws
+region = "us-west-2"
+
+[defaults.github]                   # the same in both
+enabled = true
+[defaults.sandbox]
+docker = true
+```
+
+`sbx up NAME -p PROFILE` says which when a sandbox is made, and `sbx tui` asks (its list shows each
+profile's provider). Afterwards a command on that sandbox finds its profile by itself. Each profile
+has its own secrets, role and registry, so `sbx doctor -p PROFILE` and the setup commands are run for
+each.
 
 ### AWS Nitro Sandboxes
 
@@ -1188,7 +1447,7 @@ what is missing, with the command that fixes it.
 sbx secret github -p P < token                  # your GitHub token, on stdin
 sbx init -p P                                   # AWS: the edge CA; its key lives only in P's Modal environment
 sbx aws-setup -p P --aws-profile <aws-profile>  # AWS: OIDC provider + role; prints the role_arn to set
-sbx secret openai -p P < key                    # only for codex_auth = "api-key"
+sbx secret openai -p P < key                    # only for [codex] auth = "api-key"
 sbx doctor -p P                                 # repeat until it says ready
 ```
 `sbx secret github -p P --from-profile Q` copies a token another profile already has.
@@ -1244,12 +1503,16 @@ Run from a checkout with `bun src/cli.ts …` in place of `sbx`; `bunx tsc --noE
 `~/.config/sbx` and `~/.local/state/sbx`, to keep experiments away from your real sandboxes.
 
 ```
-src/cli.ts              the command line
+src/cli.ts              the command line;  cli-main.ts  the commands themselves
+src/commands.ts         every command, as data: the help, `sbx commands` and the tests come from it
+src/skill/              what coding agents are told (guide.md, config.md) and `sbx skill` (install.ts)
 src/index.ts            the public API: what sbxctl.config.ts and plugin packages import from "sbxctl"
 src/core/plugin.ts      the plugin contract: hooks, the sandbox spec, guest steps, the registry
 src/core/provider.ts    the provider contract
 src/core/engine.ts      the lifecycle: up, sleep, rm, check, plan, doctor
 src/core/config.ts      profiles and config as code;  toml.ts  config.toml as the same thing
+src/core/settings.ts    what each setting is for, in a line;  check.ts  `sbx config check`
+src/core/report.ts      sandboxes and profiles as `--json` prints them and the TUI lists them;  inspect.ts
 src/core/state.ts       sandbox state (SQLite)
 src/core/guest/         runner.sh and stop.sh: what runs the plugins' steps inside a sandbox
 src/providers/          modal, docker
@@ -1261,6 +1524,7 @@ src/tui/                the terminal UI (OpenTUI): state.ts (keys), view.ts (the
 test/                   bun tests, and fake-provider.ts, the in-memory provider they use
 examples/               config in both forms, setup scripts, a plugin (plugin-dotfiles)
 docs/plugins.md         writing plugins and providers
+AGENTS.md               for whoever changes sbxctl, person or agent: what has to stay true
 ```
 
 `experiments/` holds throwaway probes of Modal behaviour. Test without Tailscale: `network.mode = "tunnel"`

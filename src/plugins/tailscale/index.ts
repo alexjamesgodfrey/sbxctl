@@ -49,7 +49,7 @@ export const tailscale = (options: TailscaleOptions): SandboxPlugin => {
         const own = label === hostname(sandbox) || (label.startsWith(`${hostname(sandbox)}-`) && /^[a-z0-9-]+$/.test(label))
         return `https://${own ? name : expected}`
       }
-      ctx.registry.network = { kind: "tailscale", hostname, url, portUrl: async (sandbox, instance, port) => `${await url(sandbox, instance)}:${port.port}` }
+      ctx.registry.network = { kind: "tailscale", hostname, url, forwards: true, portUrl: async (sandbox, instance, port) => `${await url(sandbox, instance)}:${port.port}` }
     },
     preflight: (ctx) => void credentials(accessOf(ctx)),
     doctor: async (ctx): Promise<Finding[]> => {

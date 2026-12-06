@@ -100,7 +100,15 @@ const commonDir = (root: string): string => {
 }
 
 /** What a repo's `config.toml` may set and still be trusted once: nothing outside the sandbox. */
-export const SANDBOX_ONLY = ["extends", "shared", "sandbox", "repo", "preview", "sleep", "welcome", "agents"]
+export const SANDBOX_ONLY = ["extends", "shared", "sandbox", "repo", "preview", "sleep", "welcome", "agents", "claude", "coauthors"]
+/** Sections of which only these keys stay inside the sandbox: [codex] auth and secret say which
+ * of your provider's secrets is added to requests to OpenAI. */
+export const SANDBOX_ONLY_KEYS: Readonly<Record<string, ReadonlyArray<string>>> = { codex: ["enabled", "model"] }
+const beyondSandbox = (section: string, value: unknown): boolean => {
+  if (SANDBOX_ONLY.includes(section)) return false
+  const keys = SANDBOX_ONLY_KEYS[section]
+  return !(keys && typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).every((key) => keys.includes(key)))
+}
 
 /**
  * Why a config is trusted only as it is, or null when trusting it once is enough (see above).
@@ -115,10 +123,10 @@ export const pinnedBecause = (source: RepoSource): string | null => {
   }
   for (const [name, profile] of Object.entries((file.profiles ?? {}) as Record<string, Record<string, unknown>>)) {
     if (typeof profile?.extends !== "string") return `its profile ${name} stands by itself, with accounts of its own, where others extend one of yours`
-    const beyond = Object.keys(profile).filter((key) => !SANDBOX_ONLY.includes(key))
+    const beyond = Object.keys(profile).filter((key) => beyondSandbox(key, profile[key]))
     if (beyond.length) return `its profile ${name} sets ${beyond.map((key) => `[${key}]`).join(", ")}, which reaches beyond the sandbox`
   }
-  const beyond = Object.keys(file.defaults ?? {}).filter((key) => key === "extends" || !SANDBOX_ONLY.includes(key))
+  const beyond = Object.keys(file.defaults ?? {}).filter((key) => key === "extends" || beyondSandbox(key, file.defaults[key]))
   if (beyond.length) return `its [defaults] set ${beyond.map((key) => `[${key}]`).join(", ")}, which reaches beyond the sandbox`
   return null
 }

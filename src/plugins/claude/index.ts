@@ -22,9 +22,9 @@ export const claude = (options: ClaudeOptions = {}): SandboxPlugin => {
   const model = options.model ?? "claude-opus-5-5"
   return {
     id: "claude",
-    kind: "agent",
+    kind: "harness",
     register: (ctx) => {
-      ctx.registry.agents.push({ id: "claude", name: "Claude", command: `claude --model ${model}`, t3Provider: "claudeAgent", model })
+      ctx.registry.agents.push({ id: "claude", name: "Claude", command: `claude --model ${model}`, model })
     },
     image: () => [{ id: "claude", order: 44, commands: ["RUN npm i -g @anthropic-ai/claude-code"] }],
     sandbox: (ctx) => {

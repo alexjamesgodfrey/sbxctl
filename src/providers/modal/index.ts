@@ -2,10 +2,9 @@
  * Modal as the sandbox provider. Every call to Modal's SDK is in this file.
  *
  * Credentials come from a profile in ~/.modal.toml, so one process can serve several profiles,
- * or from a secret in AWS Secrets Manager, so that a team's repo config works for anyone who can
- * sign in to AWS and has nothing else set up.
+ * or from a secret of the profile's secret provider (core/secrets.ts), so that a team's repo
+ * config works for anyone who can sign in there and has nothing else set up.
  */
-import { spawnSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { Effect, Layer } from "effect"
@@ -14,14 +13,18 @@ import { parse as parseToml } from "smol-toml"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, ExecResult, ImageSpec } from "../../core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type ExitSnapshot, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
+import { describeSecret, forgetSecret, secretFields, type SecretRef } from "../../core/secrets.ts"
+import { awsSecrets } from "../../secrets/aws.ts"
 
 export interface ModalOptions {
   /** A profile in ~/.modal.toml. */
   readonly profile?: string
-  /** Or: a secret in AWS Secrets Manager holding `{"token_id": ..., "token_secret": ...}`, read
-   * with whatever AWS sign-in the `aws` CLI finds (AWS_PROFILE, SSO, `aws login`, ...). */
+  /** Or: a secret of a secret provider, with the fields `token_id` and `token_secret`:
+   * `{ from: awsSecrets({ region }), name: "team/dev/modal" }`. */
+  readonly secret?: SecretRef
+  /** The same in AWS Secrets Manager, as it was written before secret providers. */
   readonly awsSecret?: { readonly id: string; readonly region?: string; readonly profile?: string }
-  /** For people: the Modal workspace, when the credentials don't say (an AWS secret). */
+  /** For people: the Modal workspace, when the credentials don't say (a secret). */
   readonly workspace?: string
   readonly environment?: string
   /** The Modal app that instances (Modal Sandboxes) are created in. Identity policies name it, so change it with care. */
@@ -35,37 +38,6 @@ const OVERWRITE_IF_EXISTS = 3 // ObjectCreationType.CREATE_OVERWRITE_IF_EXISTS
 const CREATE_IF_MISSING = 1 // ObjectCreationType.CREATE_IF_MISSING
 const bytes = (text: string) => new TextEncoder().encode(text)
 const decoder = new TextDecoder("utf-8", { fatal: false }) // tools can emit invalid UTF-8
-
-/** Credentials read from AWS, once per process. */
-const fromAws = new Map<string, { tokenId: string; tokenSecret: string }>()
-
-const clearAwsCache = (secret: NonNullable<ModalOptions["awsSecret"]>) => {
-  fromAws.delete(JSON.stringify(secret))
-}
-
-const awsCredentials = (secret: NonNullable<ModalOptions["awsSecret"]>) => {
-  const key = JSON.stringify(secret)
-  const known = fromAws.get(key)
-  if (known) return known
-  const args = ["secretsmanager", "get-secret-value", "--secret-id", secret.id, "--query", "SecretString", "--output", "text", "--region", secret.region ?? "us-west-2"]
-  if (secret.profile) args.push("--profile", secret.profile)
-  const out = spawnSync("aws", args, { encoding: "utf8", timeout: 60_000 })
-  if (out.error) throw new SbxError({ message: `reading the Modal token from AWS secret ${secret.id} needs the aws CLI (${out.error.message})` })
-  if (out.status !== 0) {
-    const why = out.stderr.trim().split("\n").pop()?.slice(0, 300) ?? `exit ${out.status}`
-    throw new SbxError({ message: `could not read the Modal token from AWS secret ${secret.id} (${why}). Sign in to AWS first (aws login, SSO or AWS_PROFILE)` })
-  }
-  let value: Record<string, unknown>
-  try {
-    value = JSON.parse(out.stdout) as Record<string, unknown>
-  } catch {
-    throw new SbxError({ message: `AWS secret ${secret.id} is not JSON` })
-  }
-  if (typeof value.token_id !== "string" || typeof value.token_secret !== "string") throw new SbxError({ message: `AWS secret ${secret.id} has no token_id and token_secret` })
-  const found = { tokenId: value.token_id, tokenSecret: value.token_secret }
-  fromAws.set(key, found)
-  return found
-}
 
 const credentials = (profile: string) => {
   let config: Record<string, any>
@@ -142,24 +114,37 @@ const readStreamWithCallback = async (
 export const modal = (options: ModalOptions): ProviderDefinition => {
   const environment = options.environment ?? "dev"
   const appName = options.app ?? "sbx"
-  if (!options.profile && !options.awsSecret) throw new SbxError({ message: "modal: needs a profile in ~/.modal.toml, or an AWS secret that holds the token" })
-  const description = `Modal ${options.profile ?? options.workspace ?? options.awsSecret!.id}/${environment}`
-  const token = () => (options.profile ? credentials(options.profile) : awsCredentials(options.awsSecret!))
+  const secret: SecretRef | undefined =
+    options.secret ?? (options.awsSecret ? { from: awsSecrets({ ...(options.awsSecret.region ? { region: options.awsSecret.region } : {}), ...(options.awsSecret.profile ? { profile: options.awsSecret.profile } : {}) }), name: options.awsSecret.id } : undefined)
+  if (!options.profile && !secret) throw new SbxError({ message: "modal: needs a profile in ~/.modal.toml, or a secret that holds the token" })
+  const description = `Modal ${options.profile ?? options.workspace ?? secret!.name}/${environment}`
+  const token = async () => {
+    if (options.profile) return credentials(options.profile)
+    const found = await secretFields(secret!, "the Modal token", ["token_id", "token_secret"])
+    return { tokenId: found.token_id, tokenSecret: found.token_secret }
+  }
 
   const layer = Layer.effect(
     SandboxProvider,
     Effect.gen(function* () {
-      // Made on first use: reading the token can mean asking AWS, which a command that never
-      // talks to Modal (an ssh connection with a token it already has) shouldn't wait for.
-      let made: ModalClient | undefined
-      const client = () => (made ??= new ModalClient({ ...token(), environment }))
-      yield* Effect.addFinalizer(() => Effect.sync(() => made?.close()))
+      // Made on first use: reading the token can mean asking the secret provider, which a command
+      // that never talks to Modal (an ssh connection with a token it already has) shouldn't wait for.
+      let made: Promise<ModalClient> | undefined
+      const close = (client: Promise<ModalClient> | undefined) => void client?.then((c) => c.close(), () => {})
+      const client = () => {
+        if (made) return made
+        const making: Promise<ModalClient> = token().then((found) => new ModalClient({ ...found, environment }))
+        // A token that couldn't be read isn't kept: signing in and trying again must work.
+        making.catch(() => made === making && (made = undefined))
+        return (made = making)
+      }
+      yield* Effect.addFinalizer(() => Effect.sync(() => close(made)))
       let appPromise: ReturnType<ModalClient["apps"]["fromName"]> | undefined
       let dictPromise: Promise<string> | undefined
       const resetOnAuthError = (cause: unknown) => {
-        if (options.awsSecret && /UNAUTHENTICATED|invalid.*token|auth/i.test(message(cause))) {
-          clearAwsCache(options.awsSecret)
-          made?.close()
+        if (secret && !options.profile && /UNAUTHENTICATED|invalid.*token|auth/i.test(message(cause))) {
+          forgetSecret(secret)
+          close(made)
           made = undefined
           appPromise = undefined
           dictPromise = undefined
@@ -174,16 +159,16 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           },
         })
 
-      const app = () => (appPromise ??= client().apps.fromName(appName, { createIfMissing: true }))
+      const app = () => (appPromise ??= client().then((c) => c.apps.fromName(appName, { createIfMissing: true })))
       const dict = () =>
         (dictPromise ??= client()
-          .cpClient.dictGetOrCreate({ deploymentName: `${appName}-sandboxes`, environmentName: environment, objectCreationType: CREATE_IF_MISSING, data: [] })
+          .then((c) => c.cpClient.dictGetOrCreate({ deploymentName: `${appName}-sandboxes`, environmentName: environment, objectCreationType: CREATE_IF_MISSING, data: [] }))
           .then((r) => r.dictId))
       const withApp = async <A>(fn: (resolved: App) => Promise<A>): Promise<A> => fn(await app())
       const withDict = async <A>(fn: (dictId: string) => Promise<A>): Promise<A> => fn(await dict())
 
       const build = async (spec: ImageSpec): Promise<Image> => {
-        let image = client().images.fromRegistry(spec.base)
+        let image = (await client()).images.fromRegistry(spec.base)
         for (const step of orderedSteps(spec)) image = image.dockerfileCommands([...step.commands])
         return withApp((resolved) => image.build(resolved))
       }
@@ -331,7 +316,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         app: appName,
         capabilities: CAPABILITIES,
         supportsStdinBoot: true,
-        check: attempt("credentials", async () => void (await client().cpClient.tokenInfoGet({}))),
+        check: attempt("credentials", async () => void (await (await client()).cpClient.tokenInfoGet({}))),
 
         create: (request, { announceBuild }) =>
           Effect.tryPromise({
@@ -349,12 +334,12 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               try {
                 ;[appResolved, image, routes, sidecarPreps] = await Promise.all([
                   app(),
-                  "snapshot" in request.image ? client().images.fromId(request.image.snapshot) : build(request.image.spec),
+                  "snapshot" in request.image ? client().then(((id) => (c: ModalClient) => c.images.fromId(id))(request.image.snapshot)) : build(request.image.spec),
                   Promise.all(
                     spec.egress.map(async (rule) =>
                       OutboundRoute.https({
                         domains: [rule.domain],
-                        headerReplacements: [{ headers: { ...rule.headers }, ...(rule.secret ? { secret: await client().secrets.fromName(rule.secret) } : {}) }],
+                        headerReplacements: [{ headers: { ...rule.headers }, ...(rule.secret ? { secret: await (await client()).secrets.fromName(rule.secret) } : {}) }],
                       }),
                     ),
                   ),
@@ -362,7 +347,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                     spec.sidecars.map(async (side) => ({
                       side,
                       image: await build(side.image),
-                      secrets: await Promise.all((side.secrets ?? []).map((s) => client().secrets.fromName(s))),
+                      secrets: await Promise.all((side.secrets ?? []).map(async (s) => (await client()).secrets.fromName(s))),
                     })),
                   ),
                 ])
@@ -372,8 +357,8 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               // On a VM a sidecar's memory comes out of a reserve declared up front, itself part of
               // the sandbox's memory.
               const reserve = spec.runtime === "vm" ? spec.sidecars.reduce((n, s) => n + s.memoryMiB, 0) : 0
-              const sb = await withApp((resolved) =>
-                client().sandboxes.create(resolved, image, {
+              const sb = await withApp(async (resolved) =>
+                (await client()).sandboxes.create(resolved, image, {
                   command: [...request.command],
                   name: request.name,
                   env: { ...spec.env },
@@ -417,19 +402,19 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         find: (id) =>
           Effect.tryPromise({
             try: async () => {
-              const sb = await client().sandboxes.fromId(id)
+              const sb = await (await client()).sandboxes.fromId(id)
               return (await sb.poll()) === null ? wrap(sb) : null
             },
-            catch: (cause) => cause,
+            catch: (cause) => (resetOnAuthError(cause), cause),
           }).pipe(Effect.catch(() => Effect.succeed(null))),
 
-        deleteSnapshot: (id) => attempt("delete snapshot", () => client().images.delete(id)),
+        deleteSnapshot: (id) => attempt("delete snapshot", async () => (await client()).images.delete(id)),
 
         exitSnapshot: (id, { waitSeconds }) =>
           attempt("exit snapshot", async (): Promise<ExitSnapshot> => {
             let image: Image
             try {
-              image = await (await client().sandboxes.fromId(id)).experimentalGetExitSnapshot({ timeoutMs: waitSeconds * 1000 })
+              image = await (await (await client()).sandboxes.fromId(id)).experimentalGetExitSnapshot({ timeoutMs: waitSeconds * 1000 })
             } catch (cause) {
               if (cause instanceof NotFoundError) return { none: "Modal no longer knows the instance" }
               if (cause instanceof InvalidError) return { none: "it was created without a snapshot on exit" }
@@ -449,12 +434,12 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           attempt("discard exit snapshot", async () => {
             let image: Image
             try {
-              image = await (await client().sandboxes.fromId(id)).experimentalGetExitSnapshot({ timeoutMs: 0 })
+              image = await (await (await client()).sandboxes.fromId(id)).experimentalGetExitSnapshot({ timeoutMs: 0 })
             } catch (cause) {
               if (cause instanceof NotFoundError || cause instanceof InvalidError || cause instanceof SnapshotCreationError) return // there is none
               throw cause
             }
-            await client().images.delete(image.imageId)
+            await (await client()).images.delete(image.imageId)
           }),
 
         // A Modal Dict in the environment. The SDK has no class for one, only the calls. Modal
@@ -464,7 +449,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
             attempt("registry", () =>
               withDict(async (dictId) => {
                 const found: Array<{ key: string; value: string }> = []
-                for await (const entry of client().cpClient.dictContents({ dictId, keys: true, values: true })) {
+                for await (const entry of (await client()).cpClient.dictContents({ dictId, keys: true, values: true })) {
                   const key = decoder.decode(entry.key)
                   if (key.startsWith(prefix)) found.push({ key, value: decoder.decode(entry.value) })
                 }
@@ -474,7 +459,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           get: (key) =>
             attempt("registry", () =>
               withDict(async (dictId) => {
-                const got = await client().cpClient.dictGet({ dictId, key: bytes(key) })
+                const got = await (await client()).cpClient.dictGet({ dictId, key: bytes(key) })
                 return got.found && got.value ? decoder.decode(got.value) : null
               }),
             ),
@@ -482,20 +467,20 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
             attempt("registry", () =>
               withDict(async (dictId) => {
                 const ifNotExists = options?.ifAbsent ?? false
-                const done = await client().cpClient.dictUpdate({ dictId, updates: [{ key: bytes(key), value: bytes(value) }], ifNotExists })
+                const done = await (await client()).cpClient.dictUpdate({ dictId, updates: [{ key: bytes(key), value: bytes(value) }], ifNotExists })
                 return ifNotExists ? done.created : true
               }),
             ),
-          delete: (key) => attempt("registry", () => withDict(async (dictId) => void (await client().cpClient.dictPop({ dictId, key: bytes(key) })))),
+          delete: (key) => attempt("registry", () => withDict(async (dictId) => void (await (await client()).cpClient.dictPop({ dictId, key: bytes(key) })))),
         },
 
         hasSecret: (name) =>
           Effect.tryPromise({
             try: async () => {
-              await client().secrets.fromName(name)
+              await (await client()).secrets.fromName(name)
               return true
             },
-            catch: (cause) => cause,
+            catch: (cause) => (resetOnAuthError(cause), cause),
           }).pipe(
             Effect.catch((cause) =>
               cause instanceof NotFoundError ? Effect.succeed(false) : Effect.fail(new SbxError({ message: `Modal secret ${name}: ${message(cause)}`, cause })),
@@ -506,7 +491,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         // `secrets.fromObject` uses, with a name and overwrite.
         putSecret: (name, values) =>
           attempt(`secret ${name}`, async () => {
-            await client().cpClient.secretGetOrCreate({
+            await (await client()).cpClient.secretGetOrCreate({
               deploymentName: name, environmentName: environment, objectCreationType: OVERWRITE_IF_EXISTS,
               envDict: { ...values }, appId: "", requiredKeys: [],
             })
@@ -516,11 +501,11 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         // print the variables it adds.
         readSecret: (name) =>
           attempt(`reading secret ${name}`, async () => {
-            const image = client().images.fromRegistry("debian:bookworm-slim")
+            const image = (await client()).images.fromRegistry("debian:bookworm-slim")
             // NUL-separated, so values with newlines (a PEM key) come back whole.
-            const base = await client().sandboxes.create(await app(), image, { command: ["env", "-0"], cpu: 0.25, memoryMiB: 256, timeoutMs: 120_000 })
-            const withSecret = await client().sandboxes.create(await app(), image, {
-              command: ["env", "-0"], cpu: 0.25, memoryMiB: 256, timeoutMs: 120_000, secrets: [await client().secrets.fromName(name)],
+            const base = await (await client()).sandboxes.create(await app(), image, { command: ["env", "-0"], cpu: 0.25, memoryMiB: 256, timeoutMs: 120_000 })
+            const withSecret = await (await client()).sandboxes.create(await app(), image, {
+              command: ["env", "-0"], cpu: 0.25, memoryMiB: 256, timeoutMs: 120_000, secrets: [await (await client()).secrets.fromName(name)],
             })
             const read = async (sb: Sandbox) => {
               const out = await sb.stdout.readText()
@@ -533,7 +518,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
 
         identity: (sidecar) =>
           attempt("token info", async () => {
-            const info = await client().cpClient.tokenInfoGet({})
+            const info = await (await client()).cpClient.tokenInfoGet({})
             const base = `modal:workspace_id:${info.workspaceId}:environment_name:${environment}:app_name:${appName}`
             return {
               issuer: "oidc.modal.com",
@@ -547,5 +532,5 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
       }
     }),
   )
-  return { kind: "provider", name: "modal", description, layer }
+  return { kind: "provider", name: "modal", description, credentials: options.profile ? `profile ${options.profile} in ~/.modal.toml` : describeSecret(secret!), layer }
 }

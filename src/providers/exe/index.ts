@@ -30,7 +30,8 @@ import { say, sleep as hostSleep, sq } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, EgressRule, ExecResult, ImageSpec, SidecarSpec } from "../../core/plugin.ts"
 import { SandboxProvider, SbxError, type CreateRequest, type ExitSnapshot, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../../core/provider.ts"
-import { makeTransport, type ExeCredentials, type ExeTransport } from "./client.ts"
+import { describeSecret } from "../../core/secrets.ts"
+import { keySecret, makeTransport, type ExeCredentials, type ExeTransport } from "./client.ts"
 import guestPy from "./guest/guest.py" with { type: "text" }
 import launchSh from "./guest/launch.sh" with { type: "text" }
 import vaultPy from "./guest/vault.py" with { type: "text" }
@@ -1077,11 +1078,13 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
         return { issuer: id.issuer, audience: "sts.amazonaws.com", subjects: [id.subject], account: `exe.dev account ${who.email ?? "(unknown)"}, identity integration ${id.name}` }
       }),
   }
-  return { kind: "provider", name: "exe", description, layer: Layer.succeed(SandboxProvider, service) }
+  const secret = keySecret(options)
+  const credentials = options.sshKey ? `key ${options.sshKey}` : secret ? describeSecret(secret) : undefined
+  return { kind: "provider", name: "exe", description, ...(credentials ? { credentials } : {}), layer: Layer.succeed(SandboxProvider, service) }
 }
 
 /** exe.dev as a profile's sandbox provider: `provider: exe({ sshKey: "~/.ssh/exe_dev" })`. */
 export const exe = (options: ExeOptions = {}): ProviderDefinition => {
-  if (!options.sshKey && !options.awsSecret) throw new SbxError({ message: 'exe: needs a key of your exe.dev account: sshKey (a private key file), or awsSecret (a secret in AWS Secrets Manager holding {"ssh_key": ...})' })
+  if (!options.sshKey && !keySecret(options)) throw new SbxError({ message: "exe: needs a key of your exe.dev account: sshKey (a private key file), or secret (a secret of a secret provider, with the key as ssh_key)" })
   return exeWith(options, makeTransport(options))
 }

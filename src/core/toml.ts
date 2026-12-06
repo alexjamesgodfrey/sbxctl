@@ -11,29 +11,40 @@
  */
 import { readFileSync } from "node:fs"
 import { parse } from "smol-toml"
-import { aws, browse, claude, codex, docker, egressHeader, github, mcp, models as modelProxy, nvim, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { aws, browse, claude, coauthors, codex, codexApp, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
+import { awsSecrets } from "../secrets/aws.ts"
+import { onePassword } from "../secrets/onepassword.ts"
 import { nitro } from "../providers/nitro/index.ts"
 import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
 import type { RepoSource } from "./repo.ts"
+import type { SecretProvider } from "./secrets.ts"
 
 type Section = Record<string, any>
 
 export const DEFAULTS: Record<string, Section> = {
-  // Credentials: profile, a profile in ~/.modal.toml; or aws_secret, a secret in AWS Secrets
-  // Manager holding {"token_id", "token_secret"}, read with your AWS sign-in (aws_profile and
-  // aws_region say where). workspace only names the Modal workspace for people.
-  modal: { profile: "", aws_secret: "", aws_region: "us-west-2", aws_profile: "", workspace: "", environment: "dev", app: "sbx" },
+  // The profile's secret provider: where the sandbox provider's own credentials are kept, when
+  // they aren't on each person's machine. provider: "aws" (Secrets Manager, read with the aws CLI
+  // and your AWS sign-in; region, and profile for a sign-in that isn't your default one) or
+  // "1password" (an item, read with the op CLI; vault, and account when you have several).
+  // keep_hours, for 1Password, which asks you to approve: how long what was read is kept on your
+  // machine before it is asked again (0: never kept). [modal] secret and [exe] secret name a
+  // secret in it.
+  secrets: { provider: "aws", region: "us-west-2", profile: "", vault: "", account: "", keep_hours: 12 },
+  // Credentials: profile, a profile in ~/.modal.toml; or secret, a secret of the profile's secret
+  // provider ([secrets]) with the fields token_id and token_secret. workspace only names the
+  // Modal workspace for people.
+  modal: { profile: "", secret: "", workspace: "", environment: "dev", app: "sbx" },
   // exe.dev as the sandbox provider. A profile with both [modal] and [exe] says which with
   // `provider = "modal"` or `provider = "exe"` next to its sections. Credentials: ssh_key, a
-  // private key file whose public half is registered with the exe.dev account; or aws_secret, a
-  // secret in AWS Secrets Manager holding {"ssh_key"}. placement: "standalone" (a sandbox's VM is
+  // private key file whose public half is registered with the exe.dev account; or secret, a
+  // secret of the profile's secret provider ([secrets]) with the field ssh_key. placement: "standalone" (a sandbox's VM is
   // billed while it is awake) or "pool" (in `pool`, or the account's own). llm: exe.dev's model
   // gateway, which an account has on every VM: false takes it off them all, true gives it to
   // each sandbox, "" leaves the account as it is.
-  exe: { ssh_key: "", aws_secret: "", aws_region: "us-west-2", aws_profile: "", app: "sbx", placement: "standalone", pool: "", disk: "", llm: "" },
+  exe: { ssh_key: "", secret: "", app: "sbx", placement: "standalone", pool: "", disk: "", llm: "" },
   // AWS Nitro Sandboxes as the sandbox provider. `region` says where; the rest are the names the
   // recommended setup (infra/nitro) uses, to be changed only for a cluster set up another way:
   // "" is that name.
@@ -69,15 +80,18 @@ export const DEFAULTS: Record<string, Section> = {
   // provider's proxy, with nothing to install and nothing public (needs connect tokens).
   tailscale: { enabled: false, tailnet: "", tag: "", hostname_prefix: "", oauth_file: "" },
   ssh: { enabled: false, relay_port: 2222 },
-  agents: { claude: true, codex: true },
+  // The coding agents, each in a section of its own. model: for its first-boot pane and thread.
+  // [codex] auth: "proxy" (through your model proxy, like Claude; see [models]) or "api-key"
+  // (straight to OpenAI, with the key in the provider secret `secret`, added at the egress:
+  // `sbx secret openai`).
+  codex: { enabled: true, model: "gpt-6.2-sol", auth: "proxy", secret: "sbx-openai" },
+  claude: { enabled: true, model: "claude-opus-5-5" },
   extra_tailnet: { name: "", tag: "", oauth_file: "", ssh: [] },
   // Your model proxy. On the tailnet (tailnet_forwards), the tailnet policy is what lets sandboxes
   // in; elsewhere (a public address), key_secret names the provider secret whose SBX_MODELS_KEY
-  // is added to requests to the proxy at the egress (`sbx secret models`). codex_auth: "proxy"
-  // (through it, like Claude) or "api-key" (straight to OpenAI, with the key in openai_secret
-  // added at the egress).
-  models: { anthropic_base_url: "", openai_base_url: "", tailnet_forwards: [], key_secret: "", codex_auth: "proxy", openai_secret: "sbx-openai" },
-  editor: { nvim: true, nvim_version: "0.12.4", nvim_config: "~/.config/nvim" },
+  // is added to requests to the proxy at the egress (`sbx secret models`).
+  models: { anthropic_base_url: "", openai_base_url: "", tailnet_forwards: [], key_secret: "" },
+  editor: { lazyvim: true, nvim_version: "0.12.4", lazygit_version: "0.67.0", nvim_config: "~/.config/nvim" },
   // enabled = false: no T3 server in sandboxes. app = false: leave T3 Code on this machine alone
   // (no pairing), for yourself, while sandboxes keep their T3 server.
   t3: { enabled: true, app: true, auto_pair: true, auto_confirm: true },
@@ -86,7 +100,7 @@ export const DEFAULTS: Record<string, Section> = {
   // in place of [sandbox] ports, and [preview.repo.<name>] panes in place of the repo's own.
   // wake_url: where `sbx doorman` runs, for links that wake a sleeping preview.
   preview: { idle_minutes: 0, repo: {}, wake_url: "" },
-  welcome: { enabled: true, prompt: "hello world", threads: true, claude_model: "claude-opus-5-5", codex_model: "gpt-6.2-sol" },
+  welcome: { enabled: true, prompt: "hello world", threads: true },
   // per_person: each person acts on GitHub as themselves (their `gh auth token`), swapped in at
   // the edge (needs [aws]); otherwise everyone acts with the token in secret.
   github: { enabled: false, secret: "sbx-github", per_person: false },
@@ -103,6 +117,10 @@ export const DEFAULTS: Record<string, Section> = {
     // false: leave Rex.app on this machine alone; sandboxes still run their Rex server.
     app: true,
   },
+  // The Codex desktop app on your machine gets each sandbox as a remote connection, its repos as
+  // project folders; needs [ssh] and [codex]. Yours to choose, per machine: nothing of it is in a
+  // sandbox.
+  codex_app: { enabled: false },
   egress: { header: [] },
   // MCP servers for the agents, [mcp.servers.NAME]: command (with args, env) for one the agent
   // starts, or url for an HTTP one, whose headers are written as they are, or, with secret (a
@@ -114,6 +132,9 @@ export const DEFAULTS: Record<string, Section> = {
   // relay of its own for a browser profile kept for agents (`sbx browse context add NAME`).
   // Once per machine: `sbx browse setup`.
   browse: { enabled: false, version: "", lend: "own", context: "" },
+  // A commit made by the sandbox's shared account (T3, Rex, an agent) names the people connected
+  // at that moment, each in a `Co-authored-by:` trailer; needs [ssh].
+  coauthors: { enabled: false },
   // When a sandbox sleeps. ignore: sources that don't count as use, by the names `sbx activity`
   // shows ("pane:dev", "tty:*"). load: awake while the 5-minute load average is at least this
   // (0: off). keep_awake: [{ name, command }], awake while the command exits 0.
@@ -123,18 +144,68 @@ export const DEFAULTS: Record<string, Section> = {
 const isTable = (v: unknown): v is Section => typeof v === "object" && v !== null && !Array.isArray(v)
 
 /**
+ * Settings that moved to a section of their own, as [old section, old key, section, key]. The old
+ * names still work: each gives its value to the new one, layer by layer, unless that same layer
+ * sets the new one too. A later layer wins over an earlier one whichever name either uses.
+ */
+const MOVED: ReadonlyArray<readonly [string, string, string, string]> = [
+  ["agents", "codex", "codex", "enabled"],
+  ["welcome", "codex_model", "codex", "model"],
+  ["models", "codex_auth", "codex", "auth"],
+  ["models", "openai_secret", "codex", "secret"],
+  ["agents", "claude", "claude", "enabled"],
+  ["welcome", "claude_model", "claude", "model"],
+  // From when AWS Secrets Manager was the only place a provider's credentials could be kept.
+  ["modal", "aws_secret", "modal", "secret"],
+  ["modal", "aws_region", "secrets", "region"],
+  ["modal", "aws_profile", "secrets", "profile"],
+  ["exe", "aws_secret", "exe", "secret"],
+  ["exe", "aws_region", "secrets", "region"],
+  ["exe", "aws_profile", "secrets", "profile"],
+]
+
+/** A setting's name today, as "section.key", and the names it had before (see MOVED). */
+export const todaysName = (key: string): string => {
+  const found = MOVED.find(([from, old]) => `${from}.${old}` === key)
+  return found ? `${found[2]}.${found[3]}` : key
+}
+export const earlierNames = (key: string): string[] => MOVED.filter(([, , to, name]) => `${to}.${name}` === key).map(([from, old]) => `${from}.${old}`)
+
+/** One layer of settings (a profile's sections, or [defaults]) under today's names. */
+export const renamed = (layer: Section): Section => {
+  const out: Section = structuredClone(layer)
+  for (const [from, old, to, key] of MOVED) {
+    if (!isTable(out[from]) || out[from][old] === undefined) continue
+    const value = out[from][old]
+    delete out[from][old]
+    if (!Object.keys(out[from]).length) delete out[from]
+    if (out[to] === undefined) out[to] = {}
+    if (isTable(out[to]) && out[to][key] === undefined) out[to][key] = value
+  }
+  return out
+}
+
+/** A config.toml as read, with every layer under today's names. */
+const read = (path: string): Section => {
+  const file = parse(readFileSync(path, "utf8")) as Section
+  if (isTable(file.defaults)) file.defaults = renamed(file.defaults)
+  if (isTable(file.profiles)) for (const [name, profile] of Object.entries(file.profiles)) if (isTable(profile)) file.profiles[name] = renamed(profile)
+  return file
+}
+
+/**
  * Settings that only change what happens on your own machine, never what a sandbox is: which
  * desktop apps hear of it, which AWS sign-in reads the profile's provider token, your model proxy
  * (only ever added to sandboxes you made), which browser of yours you lend and your commit author. In a shared repo profile these
  * are the only ones your own config can change; the rest is the repo's.
  */
 export const MACHINE_ONLY: ReadonlyArray<string> = [
-  "modal.aws_profile",
-  "exe.aws_profile",
+  "secrets.profile", "secrets.account", "secrets.keep_hours",
   "nitro.aws_profile", "nitro.kubeconfig", "nitro.kube_context",
   "models.anthropic_base_url", "models.openai_base_url", "models.key_secret",
   "rex.app", "rex.cli", "rex.icon", "rex.app_relaunch",
   "t3.app", "t3.auto_pair", "t3.auto_confirm",
+  "codex_app.enabled",
   "browse.lend", "browse.context",
   "git.name", "git.email",
 ]
@@ -199,7 +270,7 @@ const merge = (base: Section, over: Section): Section => {
 
 /** One profile's sections, layered. */
 export const layered = (file: Section, name: string): Record<string, Section> =>
-  merge(merge(DEFAULTS, file.defaults ?? {}), file.profiles?.[name] ?? {}) as Record<string, Section>
+  merge(merge(DEFAULTS, renamed(file.defaults ?? {})), renamed(file.profiles?.[name] ?? {})) as Record<string, Section>
 
 /** The plugins and settings a profile's sections stand for. */
 export const profileInput = (name: string, c: Record<string, Section>): ProfileInput => {
@@ -217,22 +288,28 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   const m = c.modal!
   const x = c.exe!
   const n = c.nitro!
-  const hasModal = Boolean(m.profile || m.aws_secret)
-  const hasExe = Boolean(x.ssh_key || x.aws_secret)
+  const hasModal = Boolean(m.profile || m.secret)
+  const hasExe = Boolean(x.ssh_key || x.secret)
   const hasNitro = Boolean(n.region || n.aws_profile)
   const configured = [hasModal && "modal", hasExe && "exe", hasNitro && "nitro"].filter(Boolean) as string[]
-  // With credentials for one of them, that is the provider; with multiple, the profile says which.
+  // With credentials for one of them, that is the provider; with several, the profile says which.
   const which: unknown = c.provider ?? (configured.length === 1 ? configured[0]! : "modal")
   if (which !== "modal" && which !== "exe" && which !== "nitro") refuse(`provider is "modal", "exe" or "nitro", not ${JSON.stringify(which)}`)
-  if (c.provider === undefined && hasModal && hasExe && !hasNitro) {
-    refuse(`has credentials for both Modal and exe.dev: say which runs its sandboxes, [profiles.${name}] provider = "modal" or provider = "exe"`)
+  if (c.provider === undefined && hasNitro && configured.length > 1) {
+    refuse(`has settings for several providers (${configured.join(", ")}): say which runs its sandboxes, [profiles.${name}] provider = "modal", "exe" or "nitro"`)
   }
-  if (c.provider === undefined && configured.length > 1) {
-    refuse(`has config for multiple providers (${configured.join(", ")}): say which runs its sandboxes, [profiles.${name}] provider = "modal" | "exe" | "nitro"`)
-  }
-  if (which === "modal" && !hasModal) refuse(`needs Modal credentials: [profiles.${name}.modal] profile = "<a profile in ~/.modal.toml>", or aws_secret = "<a secret in AWS Secrets Manager>"`)
-  if (which === "exe" && !hasExe) refuse(`needs exe.dev credentials: [profiles.${name}.exe] ssh_key = "<a private key registered with your exe.dev account>", or aws_secret = "<a secret in AWS Secrets Manager>"`)
+  if (c.provider === undefined && hasModal && hasExe) refuse(`has credentials for both Modal and exe.dev: say which runs its sandboxes, [profiles.${name}] provider = "modal" or provider = "exe"`)
+  if (which === "modal" && !hasModal) refuse(`needs Modal credentials: [profiles.${name}.modal] profile = "<a profile in ~/.modal.toml>", or secret = "<a secret of its secret provider, [secrets]>"`)
+  if (which === "exe" && !hasExe) refuse(`needs exe.dev credentials: [profiles.${name}.exe] ssh_key = "<a private key registered with your exe.dev account>", or secret = "<a secret of its secret provider, [secrets]>"`)
   if (which === "nitro" && !n.region && !process.env.AWS_REGION && !process.env.AWS_DEFAULT_REGION) refuse(`needs the AWS region of its cluster: [profiles.${name}.nitro] region = "us-west-2"`)
+  const from = c.secrets!
+  if (from.provider !== "aws" && from.provider !== "1password") refuse(`[secrets] provider is "aws" or "1password", not ${JSON.stringify(from.provider)}`)
+  if (typeof from.keep_hours !== "number" || !Number.isFinite(from.keep_hours) || from.keep_hours < 0) refuse(`[secrets] keep_hours is a number of hours, 0 or more, not ${JSON.stringify(from.keep_hours)}`)
+  /** The profile's secret provider. Made only for a profile whose provider's credentials are a secret. */
+  const secretProvider = (): SecretProvider =>
+    from.provider === "1password"
+      ? onePassword({ ...(from.vault ? { vault: from.vault } : {}), ...(from.account ? { account: from.account } : {}), keepHours: from.keep_hours })
+      : awsSecrets({ region: from.region, ...(from.profile ? { profile: from.profile } : {}) })
   if (x.llm !== "" && typeof x.llm !== "boolean") refuse(`[exe] llm is true, false or "" (leave the account as it is), not ${JSON.stringify(x.llm)}`)
   const tailnet = c.tailscale!.enabled === true
   const sshOn = c.ssh!.enabled === true
@@ -245,11 +322,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   if (!Array.isArray(rest.ignore) || !Array.isArray(rest.keep_awake)) refuse("[sleep] ignore and keep_awake are lists")
   const xt = c.extra_tailnet!
   const models = c.models!
-  if (!["proxy", "api-key"].includes(models.codex_auth)) refuse(`[models] codex_auth is "proxy" or "api-key", not "${models.codex_auth}"`)
   const hasProxy = models.anthropic_base_url || models.openai_base_url || models.tailnet_forwards.length
-  if (models.tailnet_forwards.length && !tailnet) refuse("[models] tailnet_forwards need [tailscale]")
   const browseOn = c.browse!.enabled === true
-  if (browseOn && !sshOn) refuse("[browse] needs [ssh] enabled = true: a person's browser is lent to a sandbox over their ssh connection")
   const servers = c.mcp!.servers
   if (!isTable(servers)) refuse("[mcp] servers is a table of servers: [mcp.servers.NAME]")
   if (c.github!.per_person && !c.aws!.enabled) refuse("[github] per_person = true needs [aws]: each person's token is added by the edge sidecar")
@@ -285,7 +359,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
         : which === "exe"
           ? checked("[exe]", () =>
               exe({
-                ...(x.ssh_key ? { sshKey: x.ssh_key } : { awsSecret: { id: x.aws_secret, region: x.aws_region, ...(x.aws_profile ? { profile: x.aws_profile } : {}) } }),
+                ...(x.ssh_key ? { sshKey: x.ssh_key } : { secret: { from: secretProvider(), name: x.secret } }),
                 app: x.app,
                 placement: x.placement,
                 ...(x.pool ? { pool: x.pool } : {}),
@@ -294,7 +368,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
               }),
             )
           : modal({
-              ...(m.profile ? { profile: m.profile } : { awsSecret: { id: m.aws_secret, region: m.aws_region, ...(m.aws_profile ? { profile: m.aws_profile } : {}) } }),
+              ...(m.profile ? { profile: m.profile } : { secret: { from: secretProvider(), name: m.secret } }),
               ...(m.workspace ? { workspace: m.workspace } : {}),
               environment: m.environment,
               app: m.app,
@@ -333,14 +407,16 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
         checked("[browse]", () =>
           browse({ ...(c.browse!.version ? { version: String(c.browse!.version) } : {}), lend: c.browse!.lend, ...(c.browse!.context ? { context: c.browse!.context } : {}) }),
         ),
+      c.coauthors!.enabled === true && coauthors(),
       // Agents in the order of the first-boot layout, top to bottom.
-      c.agents!.codex && codex({ model: c.welcome!.codex_model, auth: models.codex_auth, secret: models.openai_secret }),
-      c.agents!.claude && claude({ model: c.welcome!.claude_model }),
-      c.editor!.nvim && nvim({ version: c.editor!.nvim_version, config: c.editor!.nvim_config }),
+      c.codex!.enabled && checked("[codex]", () => codex({ model: c.codex!.model, auth: c.codex!.auth, secret: c.codex!.secret })),
+      c.claude!.enabled && claude({ model: c.claude!.model }),
+      c.editor!.lazyvim && lazyvim({ nvimVersion: c.editor!.nvim_version, lazygitVersion: c.editor!.lazygit_version, config: c.editor!.nvim_config }),
       // T3 before Rex: clients are introduced in this order, and T3's pairing is the one to see first.
       c.t3!.enabled !== false &&
         t3({ version: sandbox.t3_version, autoPair: c.t3!.auto_pair, autoConfirm: c.t3!.auto_confirm, welcomeThreads: c.welcome!.threads, app: c.t3!.app !== false }),
       (tailnet || sshOn) && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch, app: c.rex!.app !== false }),
+      c.codex_app!.enabled === true && codexApp(),
       rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, checkSeconds: rest.check_seconds })),
     ],
     cpu: sandbox.cpu,
@@ -469,7 +545,7 @@ export const withSetting = (text: string, profile: string, key: string, literal:
 }
 
 export const tomlRoot = (path: string): Root => {
-  const file = parse(readFileSync(path, "utf8")) as Section
+  const file = read(path)
   const names = Object.keys(file.profiles ?? {})
   for (const name of names) {
     if (!PROFILE_RE.test(name)) throw new SbxError({ message: `${path}: profile name "${name}" must be lowercase letters, digits, dashes (max 20)` })
@@ -503,7 +579,7 @@ export const tomlRoot = (path: string): Root => {
  * `user` is null on a machine without one, where a repo's profile has to stand by itself.
  */
 export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Readonly<Record<string, string>> = {}): Root => {
-  const file = parse(readFileSync(source.file, "utf8")) as Section
+  const file = read(source.file)
   const names = Object.keys(file.profiles ?? {})
   for (const name of names) {
     if (!PROFILE_RE.test(name)) throw new SbxError({ message: `${source.file}: profile name "${name}" must be lowercase letters, digits, dashes (max 20)` })

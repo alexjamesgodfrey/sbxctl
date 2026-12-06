@@ -6,14 +6,18 @@ import { dirname, join } from "node:path"
 import { parse } from "smol-toml"
 import { parseArgs } from "node:util"
 import { Cause, Effect, Exit } from "effect"
+import { COMMANDS, commandLine } from "./commands.ts"
+import { checkConfig, configPaths, meant, meantSetting } from "./core/check.ts"
 import { loadRepo, loadRoot, loadUser, profileDir, type Root } from "./core/config.ts"
 import { makeEngine, type Engine } from "./core/engine.ts"
 import { CONFIG_DIR, duration, repoUrl, say } from "./core/host.ts"
-import type { PluginCommand } from "./core/plugin.ts"
+import type { Finding, PluginCommand } from "./core/plugin.ts"
 import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
-import { MACHINE_ONLY, withoutProfile, withSetting } from "./core/toml.ts"
+import { profilesOf, sandboxReport, type ProfileInfo } from "./core/report.ts"
+import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
+import { earlierNames, MACHINE_ONLY, todaysName, withoutProfile, withSetting } from "./core/toml.ts"
 import { releaseHeld } from "./core/shared.ts"
 import { Store } from "./core/state.ts"
 
@@ -23,7 +27,29 @@ export interface CliParsed {
   rest: string[]
 }
 
-const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "pair", "logs", "run", "setup", "plan", "activity", "url"])
+const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect"])
+
+/**
+ * Keep a config file as it was, beside it, before it is changed. Never over a copy that is
+ * already there: two changes in the same instant each keep their own.
+ */
+const keepCopy = (path: string, before: string): string => {
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 19)
+  let copy = `${path}.bak-${stamp}`
+  for (let n = 2; existsSync(copy); n++) copy = `${path}.bak-${stamp}-${n}`
+  writeFileSync(copy, before, { mode: 0o600 })
+  return copy
+}
+
+/**
+ * Where a sandbox is reached, for a program: `url` is an address, or null with `note` where a
+ * network has words in its place (a port that is not forwarded to this machine yet).
+ */
+const addresses = (urls: ReadonlyArray<{ name: string; url: string }>) =>
+  urls.map(({ name, url }) => (/^[a-z][a-z0-9+.-]*:\/\//i.test(url) ? { name, url } : { name, url: null, note: url.replace(/^\(|\)$/g, "") }))
+
+/** A result for a program to read: one JSON document on stdout. */
+const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2))
 
 const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
 
@@ -131,6 +157,70 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     return 0
   }
 
+  // Also before it is loaded: these are what say why it does not load.
+  if (command === "config") {
+    const [action, ...more] = rest
+    const v = parseArgs({ args: more, options: { json: { type: "boolean" } }, strict: true }).values
+    if (action === "path") {
+      const paths = configPaths()
+      if (v.json) printJson(paths)
+      else {
+        console.log(`configuration  ${paths.configDir}`)
+        for (const file of paths.files) console.log(`  ${file.whose === "repo" ? "this repo's" : "yours"}  ${file.path}${file.trust && file.trust !== "trusted" ? `  (${file.trust === "changed" ? "changed since it was trusted" : "not trusted on this machine"})` : ""}`)
+        if (!paths.files.some((file) => file.whose === "yours")) console.log(`  yours  none yet: ${paths.configToml} is where to write one`)
+        console.log(`profiles' own files  ${paths.profilesDir}/NAME/`)
+        console.log(`state  ${paths.stateDir}`)
+      }
+      return 0
+    }
+    if (action === "check") {
+      const report = await checkConfig()
+      if (v.json) printJson(report)
+      else {
+        for (const file of report.files) {
+          const untrusted = file.trust && file.trust !== "trusted" ? `; ${file.trust === "changed" ? "changed since it was trusted" : "not trusted on this machine"}, so its profiles are not read (\`${prog} trust\`, after reading it)` : ""
+          console.log(`${file.path}  (${file.whose === "repo" ? "this repo's" : "yours"}${untrusted})`)
+        }
+        for (const profile of report.profiles) console.log(`  ${profile.ok ? "ok " : "ERR"}  ${profile.name}${profile.name === report.defaultProfile ? "  (default)" : ""}`)
+        for (const problem of report.problems) console.log(`  ${problem.level === "error" ? "ERR" : "-- "}  ${problem.message}`)
+        console.log(report.ok ? "\nok" : "\nnot ok: see the lines above")
+      }
+      return report.ok ? 0 : 1
+    }
+    throw fail(`usage: ${prog} config path [--json] | ${prog} config check [--json]`)
+  }
+
+  // Every command there is. With a configuration, also those of the profile's plugins.
+  if (command === "commands") {
+    const v = values({ json: { type: "boolean" } }).values
+    let from: { profile: string; commands: Array<{ name: string; args: string; summary: string; plugin: string; options: string[] }> } | undefined
+    let note: string | undefined
+    try {
+      const loaded = await loadRoot()
+      const profileName = parsed.profile ?? loaded.defaultProfile
+      const plugins = loaded.profile(profileName).plugins
+      from = {
+        profile: profileName,
+        commands: plugins.flatMap((p) =>
+          (p.commands ?? []).filter((c) => !c.internal).map((c) => ({ name: c.name, args: c.positionals ?? "", summary: c.summary, plugin: p.id, options: Object.keys(c.options ?? {}).map((o) => `--${o}`) })),
+        ),
+      }
+    } catch (e) {
+      note = `the commands of a profile's plugins are not listed: ${text(e)}`
+    }
+    if (v.json) {
+      printJson({ commands: COMMANDS, ...(from ? { profile: from.profile, pluginCommands: from.commands } : { profile: null, pluginCommands: [] }), ...(note ? { note } : {}) })
+      return 0
+    }
+    process.stdout.write(help)
+    if (from?.commands.length) {
+      console.log(`\nfrom profile ${from.profile}'s plugins`)
+      for (const c of from.commands) console.log(commandLine({ name: c.name, args: [c.args, ...c.options.map((o) => `[${o}]`)].filter(Boolean).join(" "), summary: c.summary }))
+    }
+    if (note) say(note)
+    return 0
+  }
+
   const root = await loadRoot()
   if (root.untrusted && command !== "ls" && !(command === "profile" && rest[0] === "ls")) {
     const changed = trustOf(root.untrusted) === "changed"
@@ -186,8 +276,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       return 0
     }
     case "ls": {
-      const v = values({ local: { type: "boolean" } }).values
+      const v = values({ local: { type: "boolean" }, json: { type: "boolean" } }).values
       if (!v.local) await checkAll()
+      if (v.json) {
+        printJson({ sandboxes: store.all().map(sandboxReport) })
+        return 0
+      }
       if (root.untrusted) say(`note: this repo's sandbox config (${root.untrusted.file}) is not trusted on this machine; \`${prog} trust\` to use it`)
       const all = store.all()
       const wide = Math.max(18, ...all.map((sandbox) => sandbox.name.length))
@@ -201,10 +295,24 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     }
 
     case "profile": {
-      const [action, name] = rest
+      const [action] = rest
+      // --json goes anywhere after the action. A value that starts with a dash goes after `--`.
+      const given = parseArgs({ args: rest.slice(1), options: { json: { type: "boolean" } }, allowPositionals: true, strict: true })
+      const [name, asWritten, value] = given.positionals
+      const json = given.values.json ?? false
       if (action === "ls") {
         const counts = new Map<string, number>()
         for (const sandbox of store.all()) counts.set(sandbox.profile, (counts.get(sandbox.profile) ?? 0) + 1)
+        if (json) {
+          const listed = profilesOf(root)
+          printJson({
+            defaultProfile: listed.defaultProfile || null,
+            // Without the on/off settings the TUI lists: `profile settings NAME --json` has every setting.
+            profiles: listed.profiles.map(({ switches: _, ...p }: ProfileInfo & { switches?: unknown }) => ({ ...p, sandboxes: counts.get(p.name) ?? 0 })),
+            ...(root.untrusted ? { untrusted: root.untrusted.file } : {}),
+          })
+          return 0
+        }
         console.log(`${"PROFILE".padEnd(14)} ${"PROVIDER".padEnd(28)} ${"SANDBOXES".padEnd(11)} PLUGINS`)
         const fromRepos: string[] = []
         for (const profileName of root.names) {
@@ -228,7 +336,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           JSON.stringify(
             {
               profile: p.name, source: p.source, ...(p.base === p.name ? {} : { builtOn: p.base }), shared: p.shared, dir: p.dir,
-              provider: p.provider.description, plugins: p.plugins.map((x) => `${x.id} (${x.kind})`), settings: p.settings,
+              provider: p.provider.description, ...(p.provider.credentials ? { credentials: p.provider.credentials } : {}), plugins: p.plugins.map((x) => `${x.id} (${x.kind})`), settings: p.settings,
               ...(p.ignored?.length ? { ignoredOfYours: p.ignored } : {}),
             },
             null,
@@ -240,8 +348,15 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       if (action === "settings" && name) {
         if (!root.describe) throw fail(`${name}'s settings can't be listed: the configuration is code`)
         const settings = root.describe(name)
-        if (rest.includes("--json")) {
-          console.log(JSON.stringify(settings, null, 2))
+        if (json) {
+          // `unknown`: written in a config, and not a setting: it is ignored (`sbx config check`).
+          const about = (section: string, key: string) => {
+            const line = section ? ABOUT[`${section}.${key}`] : PROFILE_KEYS[key]
+            return line ? { about: line } : isSetting(section, key) ? {} : { unknown: true }
+          }
+          // `setting`: the name `profile set` takes, so that one can be found by it.
+          const entry = (section: string, e: (typeof settings.sections)[number]["entries"][number]) => ({ setting: section ? `${section}.${e.key}` : e.key, ...e, ...about(section, e.key) })
+          printJson({ profile: name, ...settings, sections: settings.sections.map((s) => ({ ...s, entries: s.entries.map((e) => entry(s.name, e)) })) })
           return 0
         }
         const shown = (value: unknown) => {
@@ -259,7 +374,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           const wide = Math.max(...section.entries.map((e) => e.key.length + shown(e.value).length + 3), 20)
           for (const entry of section.entries) {
             const text = `${entry.key} = ${shown(entry.value)}`
-            console.log(`  ${entry.changeable ? "*" : " "} ${text.padEnd(wide)}  ${entry.from}`)
+            console.log(`  ${entry.changeable ? "*" : " "} ${text.padEnd(wide)}  ${entry.from}${isSetting(section.name, entry.key) ? "" : "  (not a setting sbx knows: ignored)"}`)
           }
         }
         if (settings.ignored.length) {
@@ -268,17 +383,26 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         return 0
       }
       if ((action === "set" || action === "unset") && name) {
-        const key = rest[2]
-        const value = rest[3]
-        if (!key || !/^([a-z_]+\.)?[a-z_]+$/.test(key) || (action === "set" && value === undefined)) {
+        // Any name that could stand in the file, for `unset`; `set` is held to the settings below.
+        if (!asWritten || !/^[\w-]+(\.[\w.-]+)?$/.test(asWritten) || (action === "set" && value === undefined)) {
           throw fail(`usage: ${prog} profile set NAME SECTION.KEY VALUE | ${prog} profile unset NAME SECTION.KEY`)
         }
+        // A setting given by a name it had before is written under today's.
+        const key = todaysName(asWritten)
+        if (key !== asWritten) say(`${asWritten} is ${key} now`)
         if (!root.names.includes(name)) throw fail(`no profile called ${name} (see \`${prog} profile ls\`)`)
         const settings = root.describe?.(name)
         if (!settings) throw fail(`${name} is defined in code: change it there`)
-        const entry = settings.sections.find((s) => s.name === (key.includes(".") ? key.split(".")[0] : ""))?.entries.find((e) => e.key === key.split(".").pop())
-        if (!entry && !(settings.repo && settings.shared ? MACHINE_ONLY.includes(key) : true)) throw fail(`${name} has no setting ${key} (see \`${prog} profile settings ${name}\`)`)
-        if (settings.repo && settings.shared && !MACHINE_ONLY.includes(key)) {
+        // A name sbx does not know would be written and then ignored: a typo that does nothing.
+        // Taking one out is how such a typo is mended, so `unset` takes any name.
+        // A repo's own table is named after the repo: `repo.app '{ panes = [...] }'`.
+        const repoTable = /^repo\.[\w.-]+$/.test(key)
+        if (action === "set" && !SETTABLE.includes(key) && !repoTable) {
+          const nested = /^(preview\.repo|mcp\.servers)\./.test(key) ? ` ${key.split(".").slice(0, 2).join(".")} is a table of tables: write [profiles.${name}.${key.split(".").slice(0, 3).join(".")}] in the file itself.` : ""
+          throw fail(`there is no setting ${key}.${nested || meantSetting(key, SETTABLE)} \`${prog} profile settings ${name}\` lists them`)
+        }
+        // Only for `set`: `unset` only ever takes something out of your own file.
+        if (action === "set" && settings.repo && settings.shared && !MACHINE_ONLY.includes(key)) {
           throw fail(`${key} shapes ${name}'s sandboxes, which are everyone's: only the repo's config changes it. Yours to change: ${MACHINE_ONLY.join(", ")}`)
         }
         // A TOML value as given (false, 16384, "x"), else the text as a string.
@@ -295,15 +419,26 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (user && !user.path.endsWith(".toml")) throw fail(`your configuration is code (${user.path}): change it there`)
         const path = user?.path ?? join(CONFIG_DIR, "config.toml")
         const before = existsSync(path) ? readFileSync(path, "utf8") : ""
-        const after = withSetting(before, name, key, literal)
+        let after: string
+        try {
+          // The names it had before go from the file, so that the one written is the one that counts.
+          after = withSetting(earlierNames(key).reduce((text, old) => withSetting(text, name, old, undefined), before), name, key, literal)
+        } catch (cause) {
+          // Say, a table of the same name written out further down the file.
+          throw fail(`${key} can't be ${action === "set" ? "set" : "unset"} this way: ${path} would no longer be valid TOML (${text(cause).split("\n")[0]}). Change it in the file itself`)
+        }
+        // What it is now, as a value: for --json.
+        const now = literal === undefined ? null : (parse(`v = ${literal}`) as { v: unknown }).v
         if (after === before) {
           say(`${key} of ${name} was already ${action === "set" ? value : "unset"}`)
+          if (json) printJson({ profile: name, setting: key, value: now, changed: false, file: path })
           return 0
         }
         mkdirSync(dirname(path), { recursive: true })
-        if (before) writeFileSync(`${path}.bak-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}`, before, { mode: 0o600 })
+        const copy = before ? keepCopy(path, before) : undefined
         writeFileSync(path, after, { mode: 0o600 })
         say(action === "set" ? `${name}: ${key} = ${literal} (in ${path})` : `${name}: ${key} unset (in ${path})`)
+        if (json) printJson({ profile: name, setting: key, value: now, changed: true, file: path, ...(copy ? { copy } : {}) })
         return 0
       }
       if (action === "rm" && name) {
@@ -323,8 +458,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         }
         const before = readFileSync(user.path, "utf8")
         const after = withoutProfile(before, name)
-        const backup = `${user.path}.bak-${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}`
-        writeFileSync(backup, before, { mode: 0o600 })
+        const backup = keepCopy(user.path, before)
         writeFileSync(user.path, after, { mode: 0o600 })
         say(`removed profile ${name} from ${user.path} (the old file is ${backup})`)
         const dir = profileDir(name)
@@ -333,6 +467,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           say(`removed ${dir}`)
         }
         say("not touched: anything it set up with its provider or cloud accounts (secrets, roles, tailnet tags), which other profiles may share")
+        if (json) printJson({ removed: name, file: user.path, copy: backup })
         return 0
       }
       throw fail(`usage: ${prog} profile ls | show NAME | settings NAME | set NAME SECTION.KEY VALUE | unset NAME SECTION.KEY | rm NAME`)
@@ -346,27 +481,49 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     return first
   }
   const engine = <A>(use: (engine: Engine) => Effect.Effect<A, SbxError>) => execute(withEngine(root, store, profileName, use))
+  /** With --json, what a command prints for people while it works goes to stderr, so that stdout is its result alone. */
+  const quietly = async <A>(json: boolean | undefined, work: () => Promise<A>): Promise<A> => {
+    if (!json) return work()
+    const log = console.log
+    console.log = (...args: unknown[]) => console.error(...args)
+    try {
+      return await work()
+    } finally {
+      console.log = log
+    }
+  }
+  /** A sandbox after `up`: what it is now, and where it is reached. */
+  const result = async (sandbox: string) => ({ sandbox: sandboxReport(store.get(sandbox)!), urls: addresses(await engine((e) => e.urls(sandbox))) })
 
   switch (command) {
     case "up": {
-      const v = values({ repo: { type: "string" }, branch: { type: "string" }, pair: { type: "boolean" }, "no-open": { type: "boolean" } }).values
-      await engine((e) =>
-        e.up(name(), {
-          ...(v.repo ? { repo: v.repo } : {}),
-          ...(v.branch ? { branch: v.branch } : {}),
-          pair: v.pair ?? false,
-          open: !v["no-open"],
-        }),
+      const v = values({ repo: { type: "string" }, branch: { type: "string" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      await quietly(v.json, () =>
+        engine((e) =>
+          e.up(name(), {
+            ...(v.repo ? { repo: v.repo } : {}),
+            ...(v.branch ? { branch: v.branch } : {}),
+            pair: v.pair ?? false,
+            open: !v["no-open"],
+          }),
+        ),
       )
+      if (v.json) printJson(await result(name()))
       return 0
     }
-    case "sleep":
-      await engine((e) => e.sleep(name()))
+    case "sleep": {
+      const v = values({ json: { type: "boolean" } }).values
+      await quietly(v.json, () => engine((e) => e.sleep(name())))
+      if (v.json) printJson({ sandbox: sandboxReport(store.get(name())!) })
       return 0
+    }
     case "rm": {
-      const v = values({ force: { type: "boolean" }, "keep-snapshot": { type: "boolean" } })
+      const v = values({ force: { type: "boolean" }, "keep-snapshot": { type: "boolean" }, json: { type: "boolean" } })
       if (!v.positionals.length) throw fail(`usage: ${prog} rm NAME [MORE...]`)
-      await engine((e) => Effect.forEach(v.positionals, (n) => e.rm(n, { force: v.values.force ?? false, keepSnapshot: v.values["keep-snapshot"] ?? false }), { discard: true }))
+      await quietly(v.values.json, () =>
+        engine((e) => Effect.forEach(v.positionals, (n) => e.rm(n, { force: v.values.force ?? false, keepSnapshot: v.values["keep-snapshot"] ?? false }), { discard: true })),
+      )
+      if (v.values.json) printJson({ removed: v.positionals })
       return 0
     }
     case "pair": {
@@ -381,6 +538,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     }
     case "run": {
       const dashes = rest.indexOf("--")
+      // Before the `--` there is the sandbox and nothing else: an option there is not sbx's.
+      if (dashes >= 0 && parseArgs({ args: rest.slice(0, dashes), options: {}, allowPositionals: true, strict: true }).positionals.length !== 1) throw fail(`usage: ${prog} run NAME -- COMMAND...`)
       const words = dashes >= 0 ? rest.slice(dashes + 1) : rest.slice(1)
       if (!words.length) throw fail(`usage: ${prog} run NAME -- COMMAND...`)
       // One word is taken as a shell command line; several are quoted as given.
@@ -388,6 +547,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       return engine((e) => e.run(name(), line))
     }
     case "setup":
+      values({}) // it takes no option: one that is given is refused, not passed over
       return engine((e) => e.setup(name()))
     case "plan": {
       const v = values({ repo: { type: "string" }, json: { type: "boolean" } }).values
@@ -436,7 +596,31 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       return 0
     }
     case "url": {
-      for (const { name: label, url } of await engine((e) => e.urls(name()))) console.log(`${label.padEnd(12)} ${url}`)
+      const v = values({ json: { type: "boolean" } }).values
+      const urls = await engine((e) => e.urls(name()))
+      if (v.json) printJson({ sandbox: name(), urls: addresses(urls) })
+      else for (const { name: label, url } of urls) console.log(`${label.padEnd(12)} ${url}`)
+      return 0
+    }
+    case "inspect": {
+      const v = values({ json: { type: "boolean" } }).values
+      const details = await engine((e) => e.inspect(name()))
+      if (v.json) {
+        printJson({ sandbox: name(), ...details })
+        return 0
+      }
+      console.log(`${name()}: boot ${details.boot ?? "state unknown"}`)
+      console.log(`  setup scripts: ${details.setup ? `${details.setup.exitCode === 0 ? "succeeded" : `failed (exit ${details.setup.exitCode})`} at ${details.setup.at}` : "not run yet"}`)
+      if (details.threads === null) console.log("  T3 threads: T3 did not answer, or is not in this sandbox")
+      else {
+        console.log(`  T3 threads: ${details.threads.length || "none"}`)
+        for (const thread of details.threads) console.log(`    ${thread.status.padEnd(10)} ${thread.title}${thread.archived ? "  (archived)" : ""}`)
+      }
+      if (details.containers === null) console.log("  Docker: not in this sandbox")
+      else {
+        console.log(`  Docker containers: ${details.containers.length || "none"}`)
+        for (const container of details.containers) console.log(`    ${container.name.padEnd(20)} ${container.image}  ${container.status}`)
+      }
       return 0
     }
     case "preview": {
@@ -446,7 +630,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const noted = (sandbox: string) => (store.plugin(sandbox, "core").get().preview ?? {}) as { branch?: string; pr?: number }
 
       if (rest[0] === "ls") {
+        const listing = parseArgs({ args: rest.slice(1), options: { json: { type: "boolean" } }, strict: true }).values
         await engine((e) => e.sync)
+        if (listing.json) {
+          printJson({ profile: profileName, previews: previews().map((preview) => ({ ...sandboxReport(preview), pr: noted(preview.name).pr ?? null })) })
+          return 0
+        }
         console.log(`${"NAME".padEnd(28)} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} ${"BY".padEnd(10)} ${"PR".padEnd(6)} BRANCH`)
         for (const preview of previews()) {
           const when = preview.status === "awake" ? preview.wokeAt : (preview.sleptAt ?? preview.createdAt)
@@ -479,7 +668,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         return 0
       }
 
-      const v = values({ name: { type: "string" }, pr: { type: "string" }, pair: { type: "boolean" }, comment: { type: "boolean" }, "no-open": { type: "boolean" } })
+      const v = values({ name: { type: "string" }, pr: { type: "string" }, pair: { type: "boolean" }, comment: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } })
       if (!profile.settings.repo) throw fail(`profile ${profileName} has no repo to preview: give it one ([sandbox] repo), or run this in a repo that has a sandbox config`)
       const here = root.repo?.root ?? process.cwd()
       const branch = v.positionals[0] ?? (await currentBranch(here))
@@ -490,10 +679,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const repo = slug(repoUrl(profile.settings.repo))
       const pr = v.values.pr ? Number(v.values.pr) : repo ? (await pullRequestFor(repo, branch))?.number : undefined
       const sandbox = v.values.name ?? previewName(branch, pr)
-      await engine((e) => e.preview(sandbox, { branch, head, ...(pr ? { pr } : {}), pair: v.values.pair ?? false, open: !v.values["no-open"] }))
+      await quietly(v.values.json, () => engine((e) => e.preview(sandbox, { branch, head, ...(pr ? { pr } : {}), pair: v.values.pair ?? false, open: !v.values["no-open"] })))
       const urls = await engine((e) => e.urls(sandbox))
       const wakeUrl = profile.settings.preview.wakeUrl
-      if (wakeUrl) console.log(`  a link that wakes it: ${wakeUrl}/${sandbox}`)
+      if (v.values.json) printJson({ sandbox: sandboxReport(store.get(sandbox)!), urls: addresses(urls), branch, head, pr: pr ?? null, ...(wakeUrl ? { wakeUrl: `${wakeUrl}/${sandbox}` } : {}) })
+      else if (wakeUrl) console.log(`  a link that wakes it: ${wakeUrl}/${sandbox}`)
       if (v.values.comment) {
         if (!pr || !repo) say(`no comment written: ${branch} has no open pull request on GitHub`)
         else {
@@ -505,9 +695,31 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       return 0
     }
     case "doctor": {
+      const v = values({ json: { type: "boolean" } }).values
       const profile = root.profile(profileName)
+      // A note, never something to fix: whether this machine's coding agents know how to drive sbx.
+      const skill = async (): Promise<Finding[]> => {
+        const { status } = await import("./skill/install.ts")
+        const found = (() => {
+          try {
+            return status("user").agents.filter((agent) => agent.detected)
+          } catch {
+            return []
+          }
+        })()
+        const behind = found.filter((agent) => agent.state !== "current")
+        if (!found.length) return []
+        const names = (list: typeof found) => list.map((agent) => agent.name).join(", ")
+        return [{ level: "info", label: behind.length ? `coding agents on this machine: the sbxctl skill is not installed, or is out of date, for ${names(behind)} (\`${prog} skill setup\`)` : `coding agents on this machine: the sbxctl skill is installed for ${names(found)}` }]
+      }
+      if (v.json) {
+        const findings = [...(await engine((e) => e.doctor)), ...(await skill())]
+        const ready = !findings.some((f) => f.level === "fix")
+        printJson({ profile: profile.name, provider: profile.provider.description, ready, findings, ...(profile.ignored?.length ? { ignoredOfYours: profile.ignored } : {}) })
+        return ready ? 0 : 1
+      }
       console.log(`profile ${profile.name}: ${profile.provider.description}`)
-      const findings = await engine((e) => e.doctor)
+      const findings = [...(await engine((e) => e.doctor)), ...(await skill())]
       for (const f of findings) {
         const tag = f.level === "ok" ? "ok " : f.level === "fix" ? "FIX" : "-- "
         console.log(`  ${tag}  ${f.label}${f.level === "fix" && f.fix ? `\n         → ${f.fix}` : ""}`)
@@ -540,9 +752,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   const match = (c: PluginCommand) => c.name.split(" ").every((word, i) => all[i] === word)
   const found = commands.filter(match).sort((a, b) => b.name.length - a.name.length)[0]
   if (!found) {
-    const listed = commands.filter((c) => !c.internal)
-    const extra = listed.length ? `\nfrom profile ${profileName}'s plugins:\n${listed.map((c) => `  ${c.name.padEnd(24)} ${c.summary}`).join("\n")}\n` : ""
-    process.stderr.write(`${prog}: unknown command "${command}"\n\n${help}${extra}`)
+    // One line, as every failure is: the list itself is `sbx commands`.
+    const known = [...new Set([...COMMANDS.map((c) => c.name.split(" ")[0]!), ...commands.filter((c) => !c.internal).map((c) => c.name.split(" ")[0]!)])]
+    const spaced = /\s/.test(command) ? " It was given as one word: a command and its options are separate arguments." : ""
+    process.stderr.write(`${prog}: unknown command "${command}".${spaced}${meant(command, known)} \`${prog} commands\` lists every command, with those of profile ${profileName}'s plugins\n`)
     return 2
   }
   const args = parseArgs({ args: all.slice(found.name.split(" ").length), options: { ...found.options }, allowPositionals: true, strict: true })
