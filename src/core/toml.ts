@@ -651,6 +651,9 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
   }
 }
 
+/** What a token looks like: GitHub, OpenAI, Anthropic, Stripe-style, AWS keys, Slack, Linear, Modal. */
+const CREDENTIAL_RE = /^(gh[pousr]_|github_pat_|sk-|sk_live_|rk_live_|AKIA[0-9A-Z]{12}|ASIA[0-9A-Z]{12}|xox[abposr]-|lin_api_|ak-[A-Za-z0-9]{10}|as-[A-Za-z0-9]{10})/
+
 /** What `withImported` made of a configuration someone gave the person. */
 export interface Imported {
   /** The person's `config.toml` with the given profiles in it. */
@@ -698,6 +701,15 @@ export const withImported = (current: string, given: string, replace = false, re
   }
   if (!isTable(file.profiles) || Object.keys(file.profiles).length === 0) throw new Error("it has no profile: a configuration has [profiles.NAME.SECTION] tables")
   if (file.defaults !== undefined && !isTable(file.defaults)) throw new Error("its defaults is not a table of sections")
+  // A credential is never kept in the configuration: a file with one is not imported at all.
+  const leak = (value: unknown, at: string): string | undefined => {
+    if (typeof value === "string") return CREDENTIAL_RE.test(value.trim()) ? at : undefined
+    if (Array.isArray(value)) return value.map((v, i) => leak(v, `${at}[${i}]`)).find(Boolean)
+    if (isTable(value)) return Object.entries(value).map(([k, v]) => leak(v, at ? `${at}.${k}` : k)).find(Boolean)
+    return undefined
+  }
+  const found = leak(file, "")
+  if (found) throw new Error(`${found} looks like a credential, which is never kept in the configuration: import a copy without it, and store the credential as \`sbx skill show config\`, "What stays with the person", says`)
   const names = Object.keys(file.profiles)
   for (const name of names) {
     if (!PROFILE_RE.test(name)) throw new Error(`"${name}" is not a profile name: lowercase letters, digits and dashes, 20 at most`)

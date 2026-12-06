@@ -248,7 +248,8 @@ slow and rarely changes goes in `sandbox.image` instead, as Dockerfile commands.
   names (`secret = "..."` of an MCP server or an egress header) is one the person creates with
   the provider's own tool, under that name, with the keys the headers use: on Modal,
   `modal secret create NAME KEY=value --env ENVIRONMENT`. When you were handed a token, do not
-  write it anywhere: name the secret in the config and give the person that command to run.
+  write it anywhere, and do not give it to an sbx command: name the secret in the config and give
+  the person that command to run.
 - **Cloud accounts.** `sbx init` and `sbx aws-setup` create a certificate authority and an AWS
   role. The tailnet's policy and OAuth client are set up in Tailscale's console.
 - **Trust.** `sbx trust`, for a repo's config.

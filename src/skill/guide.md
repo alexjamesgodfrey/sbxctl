@@ -188,8 +188,8 @@ sbx doctor -p deployment --json                # what is still needed, and by wh
 
 - **Pasted text** rather than a file: `sbx config import - --json < file`, after writing it to a
   file of its own, or `pbpaste | sbx config import - --json`.
-- **A repo's own config** pins sbxctl (`sbxctl = "<commit>"`), and `notes` says so: in it the
-  repo is implied. Import it with `--repo OWNER/NAME` when the person or the file names the repo
+- **A repo's own config** pins sbxctl (`sbxctl = "<commit>"`; the import lists the pin in
+  `dropped`, and without `--repo` its `notes` say this): in it the repo is implied. Import it with `--repo OWNER/NAME` when the person or the file names the repo
   (a repo's config usually says in its comments): its sandboxes then get that repo, and the repo's
   own `.sbxctl/setup.sh` runs in them (`sandbox.repo_setup`). Without `--repo` the sandboxes get
   no repo, and nothing from it runs. When the person has that repo checked out and only wants its
@@ -197,10 +197,13 @@ sbx doctor -p deployment --json                # what is still needed, and by wh
 - **A profile the person has already** is refused. Use `--replace` only when they say the new one
   replaces theirs; the old file is kept beside it (`copy`).
 - **What is left out** is in `dropped`: a repo's pin, and a default profile when the person has
-  one already. `defaultProfile` is the one in effect.
-- **A token in the file** (a key, a password): stop, do not import it, and tell the person.
-  Credentials are not kept in the configuration (`sbx skill show config`, "What stays with the
-  person").
+  one already. `defaultProfile` is the one in effect; to make an imported one the default, when
+  the person wants that, change the `default_profile` line at the top of their `config.toml`.
+- **A token in it** (a key, a password, `ghp_...`): it never goes into the configuration, and
+  `config import` refuses a file with one. Import the rest from a copy without the token's line,
+  and tell the person how that credential is given instead, by them: GitHub's with
+  `sbx secret github -p NAME`, others as `sbx skill show config`, "What stays with the person",
+  says. A token that was sent in a message should be replaced with a new one: say so.
 - **Files that came with it** go in the profile's own directory, `profilesDir` of
   `sbx config path --json` then `NAME/`: `setup.sh` (runs in every sandbox of the profile),
   `repos/<repo>/setup.sh` (runs in that repo's checkout) and `edge-ca.crt`.

@@ -89,6 +89,13 @@ describe("importing a configuration", () => {
     expect(() => withImported("", "[profiles.Bad_Name.modal]\nprofile = 'x'\n")).toThrow("is not a profile name")
     expect(() => withImported("broken = [", TEAM)).toThrow("your own config.toml is not valid TOML")
   })
+
+  test("a file with a credential in it is not imported at all", () => {
+    expect(() => withImported("", '[profiles.data.github]\nenabled = true\ntoken = "ghp_EXAMPLE"\n')).toThrow("profiles.data.github.token looks like a credential")
+    expect(() => withImported("", '[profiles.data.mcp.servers.x]\nheaders = { Authorization = "sk-ant-abc" }\n')).toThrow("looks like a credential")
+    // A secret's name is not a secret.
+    expect(withImported("", '[profiles.data.models]\nkey_secret = "sbx-models-key"\n').profiles).toEqual(["data"])
+  })
 })
 
 describe("sbx config import", () => {
