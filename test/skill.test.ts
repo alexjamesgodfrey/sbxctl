@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { remove, resultText, setup, status, statusText, STUB, type Where } from "../src/skill/install.ts"
+import { remove, resultText, setup, status, statusText, STUB, STUB_VERSION, type Where } from "../src/skill/install.ts"
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-skill-test-")))
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
@@ -29,7 +29,7 @@ describe("the stub", () => {
     const [, front, body] = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(STUB)!
     expect(front).toContain("name: sbxctl\n")
     expect(front).toMatch(/\ndescription: .*sbx.*sandbox/)
-    expect(front).toContain('sbxctl-stub: "1"')
+    expect(front).toContain(`sbxctl-stub: "${STUB_VERSION}"`)
     expect(body).toContain("Run `sbx skill show` and follow the guide it prints.")
     // It holds none of the guide itself, so a newer sbxctl needs no reinstall.
     expect(STUB.split("\n").length).toBeLessThan(25)
@@ -113,7 +113,7 @@ describe("setup", () => {
   test("brings one that another sbxctl installed, or that was edited, up to date", () => {
     const at = machine("claude")
     setup({ scope: "user" }, at)
-    writeFileSync(join(CLAUDE(at), "SKILL.md"), STUB.replace('sbxctl-stub: "1"', 'sbxctl-stub: "0"'))
+    writeFileSync(join(CLAUDE(at), "SKILL.md"), STUB.replace(`sbxctl-stub: "${STUB_VERSION}"`, 'sbxctl-stub: "0"'))
     expect(status("user", at).agents[0]!.state).toBe("outdated")
     expect(setup({ scope: "user" }, at).steps[0]!.change).toBe("updated")
     expect(read(CLAUDE(at))).toBe(STUB)

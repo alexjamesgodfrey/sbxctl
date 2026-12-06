@@ -10,7 +10,7 @@
  * where <base> is the profile of yours that the repo's profile `extends`.
  */
 import { readFileSync } from "node:fs"
-import { parse } from "smol-toml"
+import { parse, stringify } from "smol-toml"
 import { aws, browse, claude, coauthors, codex, codexApp, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
@@ -68,6 +68,8 @@ export const DEFAULTS: Record<string, Section> = {
     docker: false,
     // The main repo for `sbx up NAME` without --repo, and repos cloned next to it.
     repo: "",
+    // true: the main repo's own .sbxctl/setup.sh runs on every boot, as for its trusted config.
+    repo_setup: false,
     repos: [],
     // What people open from outside a sandbox, [{ name = "web", port = 3000 }]. With
     // serve = false the app publishes the port itself and sbxctl only knows its address.
@@ -429,6 +431,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
     git: c.git as { name: string; email: string },
     welcome: { enabled: c.welcome!.enabled, prompt: c.welcome!.prompt },
     ...(sandbox.repo ? { repo: sandbox.repo } : {}),
+    ...(sandbox.repo_setup === true ? { repoSetup: true } : {}),
     repos: sandbox.repos,
     repoPanes,
     ports: sandbox.ports,
@@ -646,4 +649,83 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
       )
     },
   }
+}
+
+/** What `withImported` made of a configuration someone gave the person. */
+export interface Imported {
+  /** The person's `config.toml` with the given profiles in it. */
+  readonly text: string
+  /** The profiles added, in the order given. */
+  readonly profiles: ReadonlyArray<string>
+  /** Those that were there already and were put in place of the old ones (only with `replace`). */
+  readonly replaced: ReadonlyArray<string>
+  /** The default profile the file has now, or null when it has none. */
+  readonly defaultProfile: string | null
+  /** True when the default profile was set by this import. */
+  readonly defaultSet: boolean
+  /** What in the given file was left out, and why. */
+  readonly dropped: ReadonlyArray<string>
+  /** What the person should know about it. */
+  readonly notes: ReadonlyArray<string>
+}
+
+/**
+ * The person's `config.toml` (`current`, as text; "" when there is none) with the profiles of
+ * another configuration added: one a teammate sent, or a repo's `.sbxctl/config.toml`. The
+ * person's file stays as written, and the given profiles go at its end, each with the given
+ * file's `[defaults]` folded into it, so they mean what they meant there without changing the
+ * person's other profiles. The given `default_profile` becomes the default only when the person
+ * has none. A profile the person already has is refused unless `replace`. With `repo`, the
+ * given file is that repo's own config: its profiles get the repo as their main repo, and the
+ * repo's own `.sbxctl/setup.sh` runs in their sandboxes (sandbox.repo_setup), as it would where
+ * the repo is checked out and trusted. Throws, saying why, when the given file is not a
+ * configuration or the result would not be valid TOML.
+ */
+export const withImported = (current: string, given: string, replace = false, repo?: string): Imported => {
+  let file: Section
+  try {
+    file = parse(given) as Section
+  } catch (cause) {
+    throw new Error(`it is not valid TOML: ${String((cause as Error).message ?? cause).split("\n")[0]}`)
+  }
+  const dropped: string[] = []
+  const notes: string[] = []
+  if (repo !== undefined && !/^[\w.-]+\/[\w.-]+$/.test(repo) && !/^(https?:\/\/|git@|ssh:\/\/)/.test(repo)) throw new Error(`--repo is "owner/name" on GitHub or a git URL, not ${JSON.stringify(repo)}`)
+  if (repo === undefined && "sbxctl" in file) notes.push("it pins sbxctl, so it is likely a repo's own .sbxctl/config.toml, in which the repo is implied: with --repo OWNER/NAME its sandboxes get that repo and run its .sbxctl/setup.sh")
+  for (const key of Object.keys(file)) {
+    if (key === "sbxctl") dropped.push(`sbxctl = "${String(file.sbxctl)}": a repo's pin of sbxctl, which only means something in that repo`)
+    else if (!["profiles", "defaults", "default_profile"].includes(key)) throw new Error(`it has ${key} at its top level, which a configuration does not: it should have [profiles.NAME.SECTION] tables, and may have [defaults.SECTION] and default_profile`)
+  }
+  if (!isTable(file.profiles) || Object.keys(file.profiles).length === 0) throw new Error("it has no profile: a configuration has [profiles.NAME.SECTION] tables")
+  if (file.defaults !== undefined && !isTable(file.defaults)) throw new Error("its defaults is not a table of sections")
+  const names = Object.keys(file.profiles)
+  for (const name of names) {
+    if (!PROFILE_RE.test(name)) throw new Error(`"${name}" is not a profile name: lowercase letters, digits and dashes, 20 at most`)
+    if (!isTable(file.profiles[name])) throw new Error(`profiles.${name} is not a table`)
+  }
+  let mine: Section
+  try {
+    mine = current.trim() ? (parse(current) as Section) : {}
+  } catch (cause) {
+    throw new Error(`your own config.toml is not valid TOML, so nothing was added to it: ${String((cause as Error).message ?? cause).split("\n")[0]}`)
+  }
+  const there = names.filter((name) => isTable(mine.profiles) && name in mine.profiles)
+  if (there.length && !replace) throw new Error(`you have a profile called ${there.join(" and ")} already. To put the given one in its place, run it again with --replace (your file is copied first); to keep both, rename the given one in its file`)
+  let text = there.reduce(withoutProfile, current)
+  const before = text.trim() ? (parse(text) as Section) : {}
+  const date = new Date().toISOString().slice(0, 10)
+  const added = names.map((name) => {
+    const folded: Section = isTable(file.defaults) ? merge(file.defaults, file.profiles[name]) : file.profiles[name]
+    const profile = repo === undefined ? folded : merge(folded, { sandbox: { repo, repo_setup: true } })
+    return `# ---- ${name}: imported ${date}\n${stringify({ profiles: { [name]: profile } }).trim()}\n`
+  })
+  text = `${text.replace(/\s*$/, "")}${text.trim() ? "\n\n" : ""}${added.join("\n")}`
+  const had = typeof before.default_profile === "string" ? before.default_profile : null
+  const wanted = typeof file.default_profile === "string" && names.includes(file.default_profile) ? file.default_profile : names.length === 1 && !isTable(before.profiles) ? names[0]! : null
+  if (typeof file.default_profile === "string" && !names.includes(file.default_profile)) dropped.push(`default_profile = "${file.default_profile}": no profile of that name is in it`)
+  const defaultSet = had === null && wanted !== null
+  if (defaultSet) text = `default_profile = "${wanted}"\n\n${text}`
+  else if (had !== null && wanted !== null && wanted !== had) dropped.push(`default_profile = "${wanted}": yours stays ${had} (\`sbx profile ls\`; edit default_profile in the file to change it)`)
+  parse(text)
+  return { text: text.endsWith("\n") ? text : `${text}\n`, profiles: names, replaced: there, defaultProfile: defaultSet ? wanted : had, defaultSet, dropped, notes }
 }

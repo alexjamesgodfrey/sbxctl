@@ -105,6 +105,9 @@ export interface ProfileInput {
   /** Main repo for `sbx up NAME` without --repo: "owner/name" or a git URL. In a repo's config
    * the default is that repo. */
   readonly repo?: string
+  /** True: that repo's own `.sbxctl/setup.sh` runs in the sandboxes, as it does in a profile of
+   * the repo's own config that you trusted. For a repo's config used without a checkout. */
+  readonly repoSetup?: boolean
   /** Repos cloned next to it into /work. */
   readonly repos?: ReadonlyArray<string>
   /** Per repo (its directory name under /work): terminals started on every boot. */
@@ -235,6 +238,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       },
       welcome: { enabled: welcome.enabled ?? from("welcome")?.enabled ?? true, prompt: welcome.prompt ?? from("welcome")?.prompt ?? "hello world" },
       ...(repo ? { repo } : {}),
+      ...(repo && (pick("repoSetup") ?? from("repoSetup")) === true ? { repoSetup: true } : {}),
       repos,
       repoPanes,
       image: checkedImage(refuse, pick("image") ?? from("image") ?? []),

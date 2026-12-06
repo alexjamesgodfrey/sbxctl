@@ -1,0 +1,36 @@
+# A tag v* makes a GitHub release with sbx for each platform (scripts/build.ts) and SHA256SUMS,
+# which is what `curl -fsSL https://sbxctl.dev/install | bash` downloads. On macOS, so that the
+# Mac files are signed as they are built.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: The tag is the version in package.json
+        run: |
+          want="v$(jq -r .version package.json)"
+          case "$GITHUB_REF_NAME" in "$want" | "$want"-*) ;; *) echo "tag $GITHUB_REF_NAME, but package.json says $want" >&2; exit 1 ;; esac
+      - run: bun install --frozen-lockfile --os='*' --cpu='*'
+      - run: bun test
+      - run: bun scripts/build.ts
+      - name: The Mac file runs
+        run: ./dist/sbx-darwin-arm64 version --json
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=""
+          case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes $prerelease

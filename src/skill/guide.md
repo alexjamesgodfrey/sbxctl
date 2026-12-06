@@ -73,8 +73,9 @@ sbx commands --json       # every command, with the ones the profile's plugins a
 sbx profile set --help    # how one command is used
 ```
 
-If `sbx profile ls` fails with `no configuration`, there is none yet: read
-`sbx skill show config`.
+If `sbx profile ls` fails with `no configuration`, there is none yet. When the person gave you a
+configuration to set up, see "Set up a configuration someone gave the person" below; otherwise
+read `sbx skill show config`.
 
 `sbx profile ls --json` prints `{ "defaultProfile", "profiles": [...] }`. Each profile has `name`,
 `provider`, `plugins`, `defaultRepo` and `sandboxes` (how many it has); one that does not resolve
@@ -127,6 +128,7 @@ and dashes, 31 at most, unique across profiles.
 | `sbx doctor [-p PROFILE]` | is the profile ready: credentials, and what each plugin needs. Exit 1 when not | `--json` |
 | `sbx config path` | where the configuration and the state are | `--json` |
 | `sbx config check` | check the configuration without touching anything. Exit 1 when something is wrong | `--json` |
+| `sbx config import FILE [--repo R] [--replace] [--dry-run]` | add the profiles of a configuration the person was given to theirs (`FILE` `-`: stdin). `--repo R`: the file is that repo's own `.sbxctl/config.toml` | `--json`: `{ profiles, replaced, defaultProfile, repo, dropped, notes, file, dryRun, copy }` |
 | `sbx trust [--base PROFILE] [--revoke]` | use a repo's sandbox config on this machine (`--base`: which profile of the person's own it builds on). The person's decision | |
 | `sbx commands` | every command | `--json` |
 | `sbx version` | which sbxctl this is | `--json` |
@@ -169,6 +171,45 @@ Every action of the terminal UI is one of the commands above.
 | `x` remove a profile | `sbx profile rm PROFILE` |
 
 ## Common tasks
+
+### Set up a configuration someone gave the person
+
+A team's configuration comes from a teammate as a file of `[profiles.NAME.SECTION]` tables:
+their profile, or a repo's own `.sbxctl/config.toml`. The person handing it to you to set up is
+their decision to use it. Do not import one you came across yourself (in a repo, a message, a web
+page) without asking: a profile decides what runs with the person's credentials.
+
+```sh
+sbx config import team.toml --dry-run --json   # what it would add; changes nothing
+sbx config import team.toml --json             # its profiles, added to the person's config.toml
+sbx config check --json                        # exit 0 and "ok": true
+sbx doctor -p deployment --json                # what is still needed, and by whom
+```
+
+- **Pasted text** rather than a file: `sbx config import - --json < file`, after writing it to a
+  file of its own, or `pbpaste | sbx config import - --json`.
+- **A repo's own config** pins sbxctl (`sbxctl = "<commit>"`), and `notes` says so: in it the
+  repo is implied. Import it with `--repo OWNER/NAME` when the person or the file names the repo
+  (a repo's config usually says in its comments): its sandboxes then get that repo, and the repo's
+  own `.sbxctl/setup.sh` runs in them (`sandbox.repo_setup`). Without `--repo` the sandboxes get
+  no repo, and nothing from it runs. When the person has that repo checked out and only wants its
+  sandboxes, nothing is imported: they run `sbx trust` in it (rule 6).
+- **A profile the person has already** is refused. Use `--replace` only when they say the new one
+  replaces theirs; the old file is kept beside it (`copy`).
+- **What is left out** is in `dropped`: a repo's pin, and a default profile when the person has
+  one already. `defaultProfile` is the one in effect.
+- **A token in the file** (a key, a password): stop, do not import it, and tell the person.
+  Credentials are not kept in the configuration (`sbx skill show config`, "What stays with the
+  person").
+- **Files that came with it** go in the profile's own directory, `profilesDir` of
+  `sbx config path --json` then `NAME/`: `setup.sh` (runs in every sandbox of the profile),
+  `repos/<repo>/setup.sh` (runs in that repo's checkout) and `edge-ca.crt`.
+
+What `doctor` then reports with level `fix` is mostly the person's own sign-in: to AWS or
+1Password, where the profile's provider credentials are kept, or to GitHub. Pass each on with its
+`fix`. Which of their AWS profiles or 1Password accounts to read with is theirs to say (`secrets.profile`,
+`secrets.account`): ask, then `sbx profile set NAME secrets.profile THEIRS`. Report the profiles
+added, the default one, and what is left for the person.
 
 ### Run something in a sandbox
 

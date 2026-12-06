@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { parse } from "smol-toml"
+import { BUILD_COMMIT, COMPILED } from "./build.ts"
 import { findRepo } from "./repo.ts"
 
 export const SBXCTL_GIT = "https://github.com/alexjamesgodfrey/sbxctl.git"
@@ -32,10 +33,23 @@ export const pinOf = (configToml: string): string | undefined => {
   return pin
 }
 
-/** The commit this sbxctl was started from, when it runs from a git checkout. */
+/** The commit this sbxctl was built from (a release), or started from (a git checkout). */
 export const ownCommit = (root: string = resolve(import.meta.dir, "..", "..")) => {
+  if (BUILD_COMMIT) return BUILD_COMMIT
+  if (COMPILED) return undefined
   const r = spawnSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" })
   return r.status === 0 ? r.stdout.trim() : undefined
+}
+
+/**
+ * The Bun that runs a fetched checkout: this one, from a checkout; from a release, which is not
+ * Bun itself, the `bun` on PATH.
+ */
+const bunToRun = (pin: string): string => {
+  if (!COMPILED) return process.execPath
+  const found = Bun.which("bun")
+  if (!found) throw new Error(`this repo pins sbxctl ${pin.slice(0, 12)}, which runs on Bun, and there is no \`bun\` on PATH: install it (https://bun.sh), or run with SBX_NO_PIN=1 to use this sbxctl instead`)
+  return found
 }
 
 /** A checkout of `commit`, fetched once. */
@@ -49,7 +63,7 @@ const fetched = (commit: string) => {
   if (!git("clone", "--quiet", process.env.SBXCTL_GIT || SBXCTL_GIT, dir) || !git("-C", dir, "checkout", "--quiet", "--detach", commit)) {
     throw new Error(`could not fetch sbxctl ${commit}`)
   }
-  if (spawnSync("bun", ["install", "--frozen-lockfile", "--silent"], { cwd: dir, stdio: ["ignore", "ignore", "inherit"] }).status !== 0) {
+  if (spawnSync(Bun.which("bun") ?? "bun", ["install", "--frozen-lockfile", "--silent"], { cwd: dir, stdio: ["ignore", "ignore", "inherit"] }).status !== 0) {
     throw new Error(`could not install the dependencies of sbxctl ${commit}`)
   }
   writeFileSync(join(dir, ".ready"), "")
@@ -68,7 +82,8 @@ export const runPinned = (argv: ReadonlyArray<string>): number | undefined => {
   if (!pin) return undefined
   const own = ownCommit(resolve(import.meta.dir, "..", ".."))
   if (own?.startsWith(pin)) return undefined
+  const bun = bunToRun(pin)
   const dir = fetched(pin)
-  const r = spawnSync(process.execPath, [join(dir, "src", "cli.ts"), ...argv], { stdio: "inherit", env: { ...process.env, SBXCTL_PINNED: pin } })
+  const r = spawnSync(bun, [join(dir, "src", "cli.ts"), ...argv], { stdio: "inherit", env: { ...process.env, SBXCTL_PINNED: pin } })
   return r.status ?? 1
 }

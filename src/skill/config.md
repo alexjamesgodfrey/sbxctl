@@ -21,6 +21,9 @@ There are two forms, and a machine uses one:
   provider, or local Docker. When it exists it is used and `config.toml` is ignored. `sbx profile
   set` refuses it: edit the code. It is a program the person wrote, so change it only as asked.
 
+A configuration a teammate sent is added to the person's with `sbx config import FILE` (`sbx skill
+show`, "Set up a configuration someone gave the person"): not by hand.
+
 A repo can carry a config of its own, `<repo>/.sbxctl/config.toml` (or `config.ts`), with
 `.sbxctl/setup.sh` next to it. It is read only after the person ran `sbx trust` in that repo.
 **Never run `sbx trust` yourself**, and say so when you changed a file under `.sbxctl/`: sbx may
