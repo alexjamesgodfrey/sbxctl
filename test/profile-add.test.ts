@@ -1,0 +1,133 @@
+/** `sbx profile add`: a new profile of the person's own (core/new-profile.ts), and the TUI's way to it. */
+import { describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { parse } from "smol-toml"
+import { newProfile } from "../src/tui/actions.ts"
+
+/** A machine with a Modal sign-in and an exe.dev key, and no configuration yet. */
+const machine = () => {
+  const home = mkdtempSync(join(tmpdir(), "sbx-add-"))
+  writeFileSync(join(home, ".modal.toml"), '[other]\ntoken_id = "a"\ntoken_secret = "b"\n\n[me]\ntoken_id = "a"\ntoken_secret = "b"\nactive = true\n')
+  mkdirSync(join(home, ".ssh"))
+  for (const f of ["exe_dev_sbx", "exe_dev_sbx.pub", "id_ed25519", "id_ed25519.pub"]) writeFileSync(join(home, ".ssh", f), "")
+  const config = join(home, "config")
+  const sbx = (args: string[]) => {
+    const r = spawnSync(process.execPath, [resolve(import.meta.dir, "..", "src", "cli.ts"), ...args], {
+      cwd: home, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      env: { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: config, SBX_STATE_DIR: join(home, "state"), SBX_NO_PIN: "1", SBXCTL_PROG: "sbx", AWS_CONFIG_FILE: join(home, "none"), AWS_SHARED_CREDENTIALS_FILE: join(home, "none") },
+    })
+    return { code: r.status, stdout: r.stdout, stderr: r.stderr }
+  }
+  const file = () => parse(readFileSync(join(config, "config.toml"), "utf8")) as any
+  return { home, sbx, file }
+}
+
+describe("sbx profile add", () => {
+  test("without --provider it is Modal, with what this machine has; the first profile is the default", () => {
+    const { sbx, file } = machine()
+    const r = sbx(["profile", "add", "work", "--json"])
+    expect(r.code).toBe(0)
+    expect(JSON.parse(r.stdout)).toMatchObject({ profile: "work", provider: "modal", settings: { profile: "me", environment: "main" }, repo: null, defaultProfile: "work", dryRun: false })
+    expect(file()).toMatchObject({ default_profile: "work", profiles: { work: { modal: { profile: "me", environment: "main" }, ssh: { enabled: true } } } })
+    const check = sbx(["config", "check", "--json"])
+    expect(JSON.parse(check.stdout).ok).toBe(true)
+  })
+
+  test("on exe.dev and AWS Nitro, with a repo, and --default", () => {
+    const { sbx, file } = machine()
+    expect(sbx(["profile", "add", "work"]).code).toBe(0)
+    expect(sbx(["profile", "add", "lab", "--provider", "exe", "--repo", "acme/lab"]).code).toBe(0)
+    const nitro = sbx(["profile", "add", "aws", "--provider", "nitro", "--region", "eu-west-1", "--aws-profile", "acme", "--default", "--json"])
+    expect(JSON.parse(nitro.stdout)).toMatchObject({ provider: "nitro", settings: { region: "eu-west-1", aws_profile: "acme" }, defaultProfile: "aws" })
+    expect(file()).toMatchObject({
+      default_profile: "aws",
+      profiles: { lab: { exe: { ssh_key: "~/.ssh/exe_dev_sbx" }, sandbox: { repo: "acme/lab" } }, aws: { nitro: { region: "eu-west-1", aws_profile: "acme" } } },
+    })
+    expect(JSON.parse(sbx(["profile", "ls", "--json"]).stdout).profiles.map((p: { name: string }) => p.name)).toEqual(["work", "lab", "aws"])
+  })
+
+  test("writes a key or sign-in that is not there yet, and says what makes it", () => {
+    const { sbx } = machine()
+    const key = JSON.parse(sbx(["profile", "add", "lab", "--provider", "exe", "--ssh-key", "~/.ssh/nope", "--json"]).stdout)
+    expect(key.notes).toEqual([expect.stringContaining("ssh-keygen -t ed25519")])
+    const modal = JSON.parse(sbx(["profile", "add", "own", "--modal-profile", "jdoe", "--json"]).stdout)
+    expect(modal.notes).toEqual([expect.stringContaining("modal token new --profile jdoe")])
+    expect(JSON.parse(sbx(["profile", "add", "work", "--json"]).stdout).notes).toEqual([])
+  })
+
+  test("--dry-run writes nothing", () => {
+    const { sbx, home } = machine()
+    const r = sbx(["profile", "add", "work", "--dry-run", "--json"])
+    expect(JSON.parse(r.stdout).dryRun).toBe(true)
+    expect(() => readFileSync(join(home, "config", "config.toml"))).toThrow()
+  })
+
+  test("refuses what is wrong, saying why", () => {
+    const { sbx } = machine()
+    expect(sbx(["profile", "add", "work"]).code).toBe(0)
+    const cases: Array<[string[], number, string]> = [
+      [["profile", "add", "work"], 1, "you have a profile called work already"],
+      [["profile", "add", "Bad_Name"], 1, "is not a profile name"],
+      [["profile", "add", "x", "--provider", "gcp"], 1, "--provider is modal, exe, nitro"],
+      [["profile", "add", "x", "--provider", "nitro", "--ssh-key", "k"], 1, "--ssh-key is not for AWS Nitro"],
+      [["profile", "add", "x", "--repo", "not a repo"], 1, "--repo is"],
+      [["profile", "add", "x", "--bogus"], 2, "Unknown option"],
+      [["profile", "add"], 1, "usage: sbx profile add NAME"],
+    ]
+    for (const [args, code, said] of cases) {
+      const r = sbx(args)
+      expect(r.code, args.join(" ")).toBe(code)
+      expect(r.stderr, args.join(" ")).toContain(said)
+      expect(r.stdout, args.join(" ")).toBe("")
+    }
+  })
+
+  test("Modal with no sign-in on the machine asks for --modal-profile", () => {
+    const { sbx, home } = machine()
+    writeFileSync(join(home, ".modal.toml"), "")
+    const r = sbx(["profile", "add", "work"])
+    expect(r.code).toBe(1)
+    expect(r.stderr).toContain("Modal needs --modal-profile")
+  })
+})
+
+describe("the TUI's new profile", () => {
+  const found = (field: { flag: string }) => ({ "modal-profile": ["me", "other"], "ssh-key": ["~/.ssh/exe_dev_sbx"], "aws-profile": ["acme"] })[field.flag] ?? []
+  /** The questions put, and the command, for these answers (as given for each one). */
+  const walk = (answers: (asked: string) => string) => {
+    const action = newProfile(["work"], found)
+    const given: string[] = []
+    const asked: string[] = []
+    for (const ask of action.asks!) {
+      const skip = ask.given?.(given)
+      if (skip !== undefined) given.push(skip)
+      else {
+        asked.push(ask.label)
+        given.push(answers(ask.label))
+      }
+    }
+    return { asked, command: action.command(given), name: action.createsProfile?.(given) }
+  }
+
+  test("asks the provider first, then only what that provider needs", () => {
+    const action = newProfile([], found)
+    expect(action.asks![0]!.label).toBe("Provider")
+    const modal = walk((label) => ({ Provider: "modal", Name: "dev", "Modal profile": "me", "Modal environment": "main", Repo: "acme/dev" })[label]!)
+    expect(modal.asked).toEqual(["Provider", "Name", "Modal profile", "Modal environment", "Repo"])
+    expect(modal.command).toEqual(["profile", "add", "dev", "--provider", "modal", "--modal-profile", "me", "--environment", "main", "--repo", "acme/dev"])
+    expect(modal.name).toBe("dev")
+    const nitro = walk((label) => ({ Provider: "nitro", Name: "aws", "AWS region": "us-west-2", "AWS profile": "", Repo: "" })[label]!)
+    expect(nitro.asked).toEqual(["Provider", "Name", "AWS region", "AWS profile", "Repo"])
+    expect(nitro.command).toEqual(["profile", "add", "aws", "--provider", "nitro", "--region", "us-west-2"])
+  })
+
+  test("the first provider is the one chosen, and a taken name is turned down", () => {
+    const [provider, name] = newProfile(["work"], found).asks!
+    expect(typeof provider!.choices === "object" && provider!.choices.selected).toBe("modal")
+    expect(name!.refuse?.("work")).toContain("already")
+    expect(name!.refuse?.("dev")).toBeUndefined()
+  })
+})

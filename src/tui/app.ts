@@ -181,6 +181,8 @@ export const createTui = (renderer: CliRenderer, deps: TuiDeps, options: { onQui
       await refresh()
       const created = action.creates?.(answers)
       if (created) select(state, created)
+      const profile = code === 0 ? action.createsProfile?.(answers) : undefined
+      if (profile && state.profiles?.profiles.some((p) => p.name === profile)) state.selected.profile = profile
       draw()
     })())
   }

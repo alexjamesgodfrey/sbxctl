@@ -3,6 +3,7 @@
  * what to ask first. Running one is always the same thing (spawn that command, show its output),
  * so nothing here runs anything, and a test can read off the exact arguments.
  */
+import { type Field, NEW_PROVIDERS } from "../core/new-profile.ts"
 import type { Sandbox } from "../core/state.ts"
 import type { ProfileInfo, Profiles } from "./state.ts"
 
@@ -24,7 +25,7 @@ export interface Ask {
   refuse?: (value: string) => string | undefined
   /** Pick one instead of typing; `selected` is the value the cursor starts on. A function: what
    * there is to pick from depends on the answers before it. */
-  choices?: Choices | ((answers: string[]) => Choices)
+  choices?: Choices | ((answers: string[]) => Choices | undefined)
   /** What the prompt opens with, given the answers before it. */
   prefill?: (answers: string[]) => string
   /** Its answer when the answers before it leave nothing to ask: the question is then not put. */
@@ -56,6 +57,8 @@ export interface Action {
   forced?: Action
   /** The sandbox it makes, for the cursor to land on once it is there. */
   creates?: (answers: string[]) => string
+  /** The same for a profile it makes. */
+  createsProfile?: (answers: string[]) => string
 }
 
 /** The CLI's own rule for sandbox names (core/engine.ts). */
@@ -301,3 +304,60 @@ export const newSandbox = (profiles: Profiles, taken: ReadonlyArray<string>): Ac
 /** A command as it would be typed, for showing before and while it runs. */
 export const commandLine = (command: string[]) =>
   ["sbx", ...command].map((part) => (/^[\w@%+=:,./~-]+$/.test(part) ? part : `'${part}'`)).join(" ")
+
+/**
+ * A new profile of the person's own: which provider (the first unless another is picked), its
+ * name, what that provider needs, and its repo; then `sbx profile add`. `found` is what this
+ * machine has to pick from for a field (Modal profiles, ssh keys, AWS profiles), read only when
+ * that question is put; with nothing found, the answer is typed.
+ */
+export const newProfile = (taken: ReadonlyArray<string>, found: (field: Field) => string[] = (field) => field.found()): Action => {
+  const fields = NEW_PROVIDERS.flatMap((provider) => provider.fields.map((field) => ({ provider: provider.id, field })))
+  return {
+    id: "new profile",
+    key: "N",
+    label: "New profile…",
+    title: "New profile",
+    effect: "Adds a profile of your own to your config.toml (keeping a copy of the file): where its sandboxes run and the credentials they are made with. Creates nothing with the provider; doctor then says what it still needs.",
+    confirm: { kind: "yes" },
+    asks: [
+      {
+        label: "Provider",
+        hint: "where its sandboxes run",
+        pattern: /./,
+        choices: { options: NEW_PROVIDERS.map((p, i) => ({ value: p.id, label: `${p.label}  ${p.about}${i === 0 ? " · default" : ""}` })), selected: NEW_PROVIDERS[0]!.id },
+      },
+      {
+        label: "Name",
+        hint: "a new profile name: lowercase letters, digits and dashes, 20 at most",
+        pattern: /^[a-z0-9][a-z0-9-]{0,19}$/,
+        refuse: (name) => (taken.includes(name) ? `There is a profile called ${name} already: choose another name.` : undefined),
+      },
+      // Every provider's fields; those of the providers not chosen are not put.
+      ...fields.map(({ provider, field }): Ask => ({
+        label: field.label,
+        hint: field.hint,
+        pattern: field.fallback === "" ? /^\S*$/ : /^\S+$/,
+        choices: () => {
+          const options = found(field)
+          if (!options.length) return undefined
+          const empty = field.fallback === "" ? [{ value: "", label: "none: the default" }] : []
+          return { options: [...options.map((value) => ({ value, label: value })), ...empty], selected: options[0]! }
+        },
+        prefill: () => field.fallback ?? "",
+        given: ([chosen]) => (chosen === provider ? undefined : ""),
+      })),
+      {
+        label: "Repo",
+        hint: "owner/name or a git URL for its sandboxes; empty for none",
+        pattern: /^\S*$/,
+      },
+    ],
+    command: ([provider, name, ...rest]) => {
+      const repo = rest.at(-1)!
+      const flags = fields.flatMap(({ provider: of, field }, i) => (of === provider && rest[i] ? [`--${field.flag}`, rest[i]!] : []))
+      return ["profile", "add", name!, "--provider", provider!, ...flags, ...(repo ? ["--repo", repo] : [])]
+    },
+    createsProfile: ([, name]) => name!,
+  }
+}

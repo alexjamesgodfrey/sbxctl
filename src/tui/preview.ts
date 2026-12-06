@@ -64,6 +64,8 @@ export const SCENARIOS: Scenario[] = [
   { name: "profiles", about: "The profiles, one of them not resolving", keys: ["tab"] },
   { name: "profile-broken", about: "The profile that does not resolve, with why", keys: ["tab", "down", "down"] },
   { name: "doctor", about: "A profile's doctor finding something to fix", keys: ["tab", "d", { wait: "work" }] },
+  { name: "profile-new", about: "A new profile: first where its sandboxes run, the first provider chosen", keys: ["tab", "N"] },
+  { name: "profile-new-confirm", about: "And the command it comes to", keys: ["tab", "N", "return", { type: "dev" }, "return", "return", "return", { type: "acme/dev" }, "return"] },
   { name: "help", about: "The keys", keys: ["?"] },
   { name: "light", about: "Home in a light terminal", keys: [], theme: "light" },
 ]

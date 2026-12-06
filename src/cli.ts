@@ -80,7 +80,8 @@ const main = async (argv: string[]): Promise<number> => {
       return 0
     }
   }
-  if (parsed.provider !== undefined && NO_PROVIDER.has(command)) {
+  // `profile add --provider P`: which provider the new profile's sandboxes run on.
+  if (parsed.provider !== undefined && NO_PROVIDER.has(command) && !(command === "profile" && rest[0] === "add")) {
     process.stderr.write(`${PROG}: ${command} takes no --provider: that is for a command that runs on one of a profile's sandbox providers (up, plan, preview, doctor, and a plugin's own such as init)\n`)
     return 2
   }

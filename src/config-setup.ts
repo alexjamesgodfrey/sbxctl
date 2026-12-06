@@ -1,16 +1,17 @@
 /**
  * `sbx config setup`: setting up sbx's configuration by answering questions, for a person at a
  * terminal (the install script starts it). It adds nothing of its own: each answer becomes an sbx
- * command (`config import`, `profile set`, `profile default`, `doctor`), run as a subprocess, so
+ * command (`config import`, `profile add`, `profile set`, `profile default`, `doctor`), run as a subprocess, so
  * an agent does the same by running those (see src/skill/guide.md). Without a terminal it fails
  * and says so.
  */
 import { spawnSync } from "node:child_process"
-import { existsSync, readdirSync, readFileSync, readSync } from "node:fs"
+import { existsSync, readFileSync, readSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
-import { parse, stringify } from "smol-toml"
+import { parse } from "smol-toml"
 import { CONFIG_DIR } from "./core/host.ts"
+import { awsProfiles, modalProfiles, NEW_PROVIDERS } from "./core/new-profile.ts"
 import { selfCommand } from "./core/self.ts"
 import { layered, renamed } from "./core/toml.ts"
 
@@ -45,30 +46,6 @@ const pathOf = (typed: string) => {
   return resolve(p)
 }
 
-/** The profiles of the `aws` CLI on this machine. */
-const awsProfiles = (): string[] => {
-  const names = new Set<string>()
-  const read = (file: string, re: RegExp) => {
-    if (!existsSync(file)) return
-    for (const m of readFileSync(file, "utf8").matchAll(re)) names.add(m[1]!.trim())
-  }
-  read(process.env.AWS_CONFIG_FILE || join(home(), ".aws", "config"), /^\s*\[(?:profile\s+)?([^\]]+)\]/gm)
-  read(process.env.AWS_SHARED_CREDENTIALS_FILE || join(home(), ".aws", "credentials"), /^\s*\[([^\]]+)\]/gm)
-  names.delete("sso-session")
-  return [...names].filter((n) => !n.startsWith("sso-session ")).sort((a, b) => (a === "default" ? -1 : b === "default" ? 1 : a.localeCompare(b)))
-}
-
-/** The profiles in ~/.modal.toml. */
-const modalProfiles = (): string[] => {
-  const file = join(home(), ".modal.toml")
-  if (!existsSync(file)) return []
-  try {
-    return Object.keys(parse(readFileSync(file, "utf8")))
-  } catch {
-    return []
-  }
-}
-
 /**
  * One line typed at the terminal, read with plain blocking reads: Bun's readline cannot watch
  * /dev/tty on macOS (kqueue refuses it), and that is stdin when the install script starts this.
@@ -94,16 +71,6 @@ const readLine = (): string | null => {
   }
 }
 
-/** The private ssh keys in ~/.ssh (those with a .pub beside them), as ~/.ssh/NAME. */
-const sshKeys = (): string[] => {
-  const dir = join(home(), ".ssh")
-  if (!existsSync(dir)) return []
-  return readdirSync(dir)
-    .filter((f) => !f.endsWith(".pub") && existsSync(join(dir, `${f}.pub`)))
-    .sort()
-    .map((f) => `~/.ssh/${f}`)
-}
-
 /** The person's config.toml as data, or empty. */
 const mine = (): Section => {
   const file = join(CONFIG_DIR, "config.toml")
@@ -126,7 +93,7 @@ export const runConfigSetup = async (prog: string, args: string[]): Promise<numb
   if (!process.stdin.isTTY || !process.stderr.isTTY) {
     process.stderr.write(
       `${prog}: config setup asks questions, so it is for a person at a terminal. Without one, the same is done with ` +
-        `\`${prog} config import FILE\`, \`${prog} profile set NAME SECTION.KEY VALUE\`, \`${prog} profile default NAME\` and \`${prog} doctor\`\n`,
+        `\`${prog} config import FILE\`, \`${prog} profile add NAME\`, \`${prog} profile set NAME SECTION.KEY VALUE\`, \`${prog} profile default NAME\` and \`${prog} doctor\`\n`,
     )
     return 1
   }
@@ -169,7 +136,7 @@ export const runConfigSetup = async (prog: string, args: string[]): Promise<numb
       out()
       const what = await choose(
         "What would you like to add?",
-        ["A configuration a teammate gave you (a file)", "A new profile of your own (Modal, exe.dev or AWS Nitro on EKS)", "Nothing more"],
+        ["A configuration a teammate gave you (a file)", `A new profile of your own (${NEW_PROVIDERS.map((p) => p.label).join(", ")})`, "Nothing more"],
         added.length ? 2 : 0,
       )
       if (what.startsWith("Nothing")) break
@@ -246,43 +213,29 @@ export const runConfigSetup = async (prog: string, args: string[]): Promise<numb
     return result.profiles
   }
 
-  /** A profile of the person's own on Modal, exe.dev or AWS Nitro, reached over ssh. */
+  /** A profile of the person's own: `profile add`, with the answers to what its provider needs. */
   async function ownProfile(): Promise<string[]> {
     out()
-    const provider = await choose("Where should its sandboxes run?", ["Modal", "exe.dev", "AWS Nitro Sandboxes (on an EKS cluster)"], 0)
+    const labels = NEW_PROVIDERS.map((p) => `${p.label}: ${p.about}`)
+    const provider = NEW_PROVIDERS[labels.indexOf(await choose("Where should its sandboxes run?", labels, 0))]!
+    const taken = isTable(mine().profiles) ? Object.keys(mine().profiles) : []
     let name = ""
     for (;;) {
       name = await ask("Its name (lowercase letters, digits and dashes):")
-      if (/^[a-z0-9][a-z0-9-]{0,19}$/.test(name)) break
+      if (taken.includes(name)) out(`You have ${name} already.`)
+      else if (/^[a-z0-9][a-z0-9-]{0,19}$/.test(name)) break
     }
-    let section: Section
-    let kind: string
-    if (provider === "Modal") {
-      kind = "modal"
-      const modal = modalProfiles()
-      if (!modal.length) out(dim("No ~/.modal.toml yet: `modal token new --profile NAME` makes one."))
-      const profile = modal.length ? await choose("Which Modal profile (in ~/.modal.toml) is its account?", modal, 0, true) : await ask("Its Modal profile:", name)
-      section = { profile, environment: await ask("Modal environment:", "main") }
-    } else if (provider === "exe.dev") {
-      kind = "exe"
-      const keys = sshKeys()
-      out(dim("sbx reaches exe.dev with an ssh key of your exe.dev account. A new one: `ssh-keygen -t ed25519 -N \"\" -f ~/.ssh/exe_dev_sbx`, then add ~/.ssh/exe_dev_sbx.pub to the account (exe.dev, Security)."))
-      const fallback = Math.max(0, keys.indexOf("~/.ssh/exe_dev_sbx"))
-      const key = keys.length ? await choose("Which key? (or type its path)", keys, fallback, true) : await ask("The private key file:", "~/.ssh/exe_dev_sbx")
-      section = { ssh_key: key }
-    } else {
-      kind = "nitro"
-      out(dim("AWS Nitro Sandboxes run on an EKS cluster that is set up once for them (infra/nitro in sbxctl's repo); doctor says whether it is there."))
-      const region = await ask("Its AWS region:", "us-west-2")
-      const profiles = awsProfiles()
-      const fallback = process.env.AWS_PROFILE || (profiles.includes("default") ? "default" : profiles[0] ?? "")
-      const awsProfile = profiles.length ? await choose("Which AWS profile reaches that account? (or type another)", profiles, Math.max(0, profiles.indexOf(fallback)), true) : await ask("The AWS profile (Enter for your default sign-in):", "")
-      section = { region, ...(awsProfile && awsProfile !== "default" ? { aws_profile: awsProfile } : {}) }
+    const args = ["profile", "add", name, "--provider", provider.id]
+    for (const field of provider.fields) {
+      const found = field.found()
+      out(dim(field.hint))
+      const value = found.length ? await choose(`${field.label}? (or type another)`, found, 0, true) : await ask(`${field.label}:`, field.fallback ?? "")
+      if (value) args.push(`--${field.flag}`, value)
     }
     const repo = await ask("Its repo, for `sbx up NAME` without --repo (owner/name, Enter for none):")
-    const toml = stringify({ profiles: { [name]: { [kind]: section, ssh: { enabled: true }, ...(repo ? { sandbox: { repo } } : {}) } } })
-    out(dim(`$ ${prog} config import - ${dim(`(a profile on ${provider}, over ssh)`)}`))
-    const r = sbx(["config", "import", "-", "--json"], { input: toml })
+    if (repo) args.push("--repo", repo)
+    out(dim(`$ ${prog} ${args.join(" ")}`))
+    const r = sbx([...args, "--json"])
     if (r.code !== 0) {
       out(`Not added: ${why(r.stderr)}`)
       return []

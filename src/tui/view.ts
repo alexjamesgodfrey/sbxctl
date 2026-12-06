@@ -582,7 +582,7 @@ const HELP: [string, string][] = [
   ["esc", "back; in a prompt, back one question"],
   ["/", "filter by name, profile or repo"],
   ["tab", "the profiles, and back to the sandboxes"],
-  ["n", "new sandbox"],
+  ["n  N", "new sandbox · new profile (on the profiles)"],
   ["w  s", "wake a sandbox · sleep it"],
   ["p  t", "pair with T3 Code · run setup scripts"],
   ["l  a  u", "logs · plan · activity: what is in use in it"],
@@ -824,7 +824,11 @@ const sandboxesScreen = (state: TuiState, inner: number, room: number) => {
   const list = sandboxList(state)
   const sandbox = subject(state)
   if (!sandbox) {
-    const nothing = state.sandboxes?.length ? "Nothing matches the filter." : "No sandboxes yet. Press n to create one."
+    const nothing = state.sandboxes?.length
+      ? "Nothing matches the filter."
+      : state.profiles && !state.profiles.profiles.some((p) => !("error" in p))
+        ? "No profiles yet. Press N to add one: where sandboxes run."
+        : "No sandboxes yet. Press n to create one."
     return [...head, row(segment(nothing, COLORS.dim))].map((each) => line(each, inner))
   }
   const about = [
@@ -855,7 +859,7 @@ const profilesScreen = (state: TuiState, inner: number, room: number): Row[] => 
   const list = profileList(state)
   const profile = subjectProfile(state)
   const unread = unreadText(state)
-  if (!profile) return [unread ? row(segment(unread, COLORS.bad, true)) : row(segment("The configuration has no profiles.", COLORS.dim))]
+  if (!profile) return [unread ? row(segment(unread, COLORS.bad, true)) : row(segment("The configuration has no profiles. Press N to add one.", COLORS.dim))]
   const about = [
     row(segment(profile.name, COLORS.text, true)),
     ...profileDetails(state, profile, inner),
