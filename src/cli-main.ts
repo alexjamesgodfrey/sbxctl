@@ -175,6 +175,57 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     return 0
   }
 
+  // A new profile of the person's own. Before the configuration is loaded: there may be none yet.
+  if (command === "profile" && rest[0] === "add") {
+    const { NEW_PROFILE_FLAGS, newProfile } = await import("./core/new-profile.ts")
+    const given = parseArgs({
+      args: rest.slice(1),
+      options: { json: { type: "boolean" }, default: { type: "boolean" }, "dry-run": { type: "boolean" }, repo: { type: "string" }, ...Object.fromEntries(NEW_PROFILE_FLAGS.map((flag) => [flag, { type: "string" as const }])) },
+      allowPositionals: true,
+      strict: true,
+    })
+    const [name, extra] = given.positionals
+    const v = given.values as Record<string, string | boolean | undefined>
+    const usage = `usage: ${prog} profile add NAME [--provider modal|exe|nitro] [--modal-profile P] [--environment E] [--ssh-key FILE] [--region R] [--aws-profile P] [--repo R] [--default] [--dry-run] [--json]`
+    if (!name || extra !== undefined) throw fail(usage)
+    if (!/^[a-z0-9][a-z0-9-]{0,19}$/.test(name)) throw fail(`"${name}" is not a profile name: lowercase letters, digits and dashes, 20 at most`)
+    const repo = v.repo as string | undefined
+    if (repo !== undefined && !/^[\w.-]+\/[\w.-]+$/.test(repo) && !/^(https?:\/\/|git@|ssh:\/\/)/.test(repo)) throw fail(`--repo is "owner/name" on GitHub or a git URL, not ${JSON.stringify(repo)}`)
+    if (existsSync(join(CONFIG_DIR, "sbxctl.config.ts"))) throw fail(`your configuration is code (${join(CONFIG_DIR, "sbxctl.config.ts")}): add the profile to it there`)
+    let made: ReturnType<typeof newProfile>
+    try {
+      made = newProfile(name, parsed.provider, Object.fromEntries(NEW_PROFILE_FLAGS.map((flag) => [flag, v[flag] as string | undefined])), repo)
+    } catch (cause) {
+      throw fail(text(cause))
+    }
+    const path = join(CONFIG_DIR, "config.toml")
+    const before = existsSync(path) ? readFileSync(path, "utf8") : ""
+    let imported: ReturnType<typeof withImported>
+    try {
+      imported = withImported(before, made.toml)
+    } catch (cause) {
+      const said = text(cause)
+      throw fail(said.startsWith("you have a profile called") ? `you have a profile called ${name} already: choose another name, or \`${prog} profile rm ${name}\` first` : `${name} not added: ${said}`)
+    }
+    let after = imported.text.replace(`# ---- ${name}: imported`, `# ---- ${name}: added`)
+    if (v.default) after = withDefault(after, name)
+    const defaultProfile = v.default ? name : imported.defaultProfile
+    const dryRun = (v["dry-run"] as boolean | undefined) ?? false
+    let copy: string | undefined
+    if (!dryRun) {
+      mkdirSync(dirname(path), { recursive: true })
+      copy = before ? keepCopy(path, before) : undefined
+      writeFileSync(path, after, { mode: 0o600 })
+    }
+    const settings = Object.entries(made.section).map(([key, value]) => `${key} ${JSON.stringify(value)}`).join(", ")
+    say(`${dryRun ? "would add" : "added"} ${name}, on ${made.provider.label} (${settings || "its defaults"})${repo ? `, repo ${repo}` : ""}, to ${path}${copy ? `; the old file is ${copy}` : ""}`)
+    if (defaultProfile === name) say(`${name} ${dryRun ? "would be" : "is"} the default profile`)
+    for (const note of made.notes) say(`note: ${note}`)
+    if (!dryRun) say(`next: \`${prog} doctor -p ${name}\` says what it still needs`)
+    if (v.json) printJson({ profile: name, provider: made.provider.id, settings: made.section, network: "ssh", repo: repo ?? null, defaultProfile, notes: made.notes, file: path, dryRun, ...(copy ? { copy } : {}) })
+    return 0
+  }
+
   // Also before it is loaded: these are what say why it does not load.
   if (command === "config") {
     const [action, ...more] = rest
@@ -621,7 +672,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (json) printJson({ removed: name, file: user.path, copy: backup })
         return 0
       }
-      throw fail(`usage: ${prog} profile ls | show NAME | settings NAME | set NAME SECTION.KEY VALUE | unset NAME SECTION.KEY | default NAME | rm NAME`)
+      throw fail(`usage: ${prog} profile ls | add NAME | show NAME | settings NAME | set NAME SECTION.KEY VALUE | unset NAME SECTION.KEY | default NAME | rm NAME`)
     }
   }
 

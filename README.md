@@ -41,9 +41,11 @@ checked against their `SHA256SUMS` (the script is [site/install.sh](site/install
 sbxctl itself, run it from a checkout instead ([Setup](#setup)).
 
 With no configuration yet, the install then asks for one (`sbx config setup`, which you can run
-any time): the file a teammate sent you, which of your AWS profiles (or 1Password accounts) reads
-the team's credentials, and your default profile. Each answer is a command an agent can run too:
-`sbx config import FILE` adds a teammate's profiles to yours, `sbx profile set NAME
+any time): the file a teammate sent you, or a profile of your own on Modal, exe.dev or AWS Nitro;
+which of your AWS profiles (or 1Password accounts) reads the team's credentials; and your default
+profile. Each answer is a command an agent can run too: `sbx config import FILE` adds a teammate's
+profiles to yours, `sbx profile add NAME --provider exe --ssh-key FILE` makes one of your own
+(Modal when no provider is named; `N` in `sbx tui` does the same), `sbx profile set NAME
 secrets.profile P` names your AWS profile, `sbx profile default NAME`. A repo's own
 `.sbxctl/config.toml` works with no checkout of the repo: when it names its repo
 (`[profiles.NAME.sandbox] repo`) its sandboxes get that repo and run its `.sbxctl/setup.sh`

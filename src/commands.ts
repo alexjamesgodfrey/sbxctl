@@ -60,6 +60,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "interactive", "no", "tui", "sandboxes, profiles and their actions, in the terminal"),
 
   command("profiles", "read", "flag", "profile ls [--json]", "the profiles, and which is the default"),
+  command("profiles", "change", "flag", "profile add NAME [--provider modal|exe|nitro] [--modal-profile P] [--environment E] [--ssh-key FILE] [--region R] [--aws-profile P] [--repo R] [--default] [--dry-run] [--json]", "make a profile of your own on a provider (modal when none is given); what it needs is taken from this machine when not given"),
   command("profiles", "read", "always", "profile show NAME", "one profile resolved, as JSON"),
   command("profiles", "read", "flag", "profile settings NAME [--json]", "every setting, where it comes from, and which are yours to change"),
   command("profiles", "change", "flag", "profile default NAME [--json]", "make NAME the profile commands use without -p (written to your config.toml)"),

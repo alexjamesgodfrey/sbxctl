@@ -140,6 +140,7 @@ command fails and says which there are.
 | `sbx preview ls` | the previews | `--json` |
 | `sbx preview rm NAME...`, `sbx preview rm --closed` | remove previews: the named ones, or those of closed pull requests | |
 | `sbx profile ls` | the profiles | `--json` |
+| `sbx profile add NAME [--provider modal\|exe\|nitro] [--repo R] [--default] [--dry-run]` | make a profile of the person's own on a provider (Modal when none is named), with what it needs: `--modal-profile P --environment E` (`modal.profile`, `modal.environment`), `--ssh-key FILE` (`exe.ssh_key`), or `--region R --aws-profile P` (`nitro.region`, `nitro.aws_profile`). One not given is taken from the machine (the active profile in `~/.modal.toml`, a key in `~/.ssh`), else its default (environment `main`, region `us-west-2`, the AWS CLI's default sign-in), or the command says which to give. Its network is ssh; everything else is the defaults, changed after with `sbx profile set` (`codex.enabled false`). A key file or Modal sign-in that is not on this machine yet does not stop it: the profile is written as asked, and `notes` says what the person still has to make (theirs to make, not yours). Refuses a name that is taken | `--json`: `{ profile, provider, settings, network, repo, defaultProfile, notes, file, dryRun, copy }` |
 | `sbx profile show NAME` | one profile resolved, with every default filled in | always JSON |
 | `sbx profile settings NAME` | every setting: its value, where it comes from, whether it is yours to change, what it is for | `--json` |
 | `sbx profile set NAME SECTION.KEY VALUE` | change one setting | `--json`: `{ profile, setting, value, changed, file, copy }` |
@@ -148,7 +149,7 @@ command fails and says which there are.
 | `sbx profile rm NAME` | remove a profile from the person's config. Ask first | `--json`: `{ removed, file, copy }` |
 | `sbx doctor [-p PROFILE] [--provider P]` | is the profile ready: credentials, and what each plugin needs. Exit 1 when not. A profile with several providers is checked on each: `ready` and `findings` are about its own, and `otherProviders` has `{ name, provider, ready, findings }` for each other one, with only the findings that differ. With `--provider P`: that one alone | `--json` |
 | `sbx config path` | where the configuration and the state are | `--json` |
-| `sbx config setup` | questions for a person at a terminal: a teammate's file, their sign-ins, the default profile. Never run it: each answer is one of `config import`, `profile set`, `profile default` | |
+| `sbx config setup` | questions for a person at a terminal: a teammate's file, their sign-ins, the default profile. Never run it: each answer is one of `config import`, `profile add`, `profile set`, `profile default` | |
 | `sbx config check` | check the configuration without touching anything. Exit 1 when something is wrong | `--json` |
 | `sbx config import FILE [--repo R] [--replace] [--dry-run]` | add the profiles of a configuration the person was given to theirs (`FILE` `-`: stdin). `--repo R`: the file is that repo's own `.sbxctl/config.toml`, and does not name the repo | `--json`: `{ profiles, replaced, defaultProfile, repo, dropped, notes, file, dryRun, copy }` |
 | `sbx state setup [-p PROFILE]` | make the store a shared profile keeps its sandboxes in (a DynamoDB table, a D1 database), once. The person's decision: it makes something in their account | `--json`: `{ profile, state, made }` |
@@ -195,6 +196,7 @@ Every action of the terminal UI is one of the commands above.
 | `a` plan | `sbx plan NAME --json` |
 | `x` remove, `f` remove anyway | `sbx rm NAME`, `sbx rm --force NAME` |
 | the list of profiles | `sbx profile ls --json` |
+| `N` new profile (on the profiles, or when there is none: provider first, Modal unless another is picked) | `sbx profile add NAME --provider P [--modal-profile P --environment E \| --ssh-key FILE \| --region R --aws-profile P] [--repo R]` |
 | `d` doctor | `sbx doctor -p PROFILE --json` |
 | `c` settings | `sbx profile settings PROFILE --json` |
 | `e` turn a setting on or off | `sbx profile set PROFILE SECTION.KEY true` (or `false`) |
@@ -246,6 +248,25 @@ reads with is theirs to say: for AWS (`secrets.provider` `"aws"`, the default) i
 profile in their `~/.aws/config`, `secrets.profile`, which also reaches a DynamoDB `[state]`;
 for 1Password, `secrets.account`. Ask, then `sbx profile set NAME secrets.profile THEIRS`. Report the profiles
 added, the default one, and what is left for the person.
+
+### Make a profile of the person's own
+
+When the person has no configuration from a teammate and wants their own account to run
+sandboxes in. Which provider, and which of their sign-ins, are theirs to say: ask when they have
+not.
+
+```sh
+sbx profile add work --dry-run --json                 # Modal, with the active profile in ~/.modal.toml
+sbx profile add work --provider exe --ssh-key ~/.ssh/exe_dev_sbx --repo acme/api --json
+sbx profile add aws --provider nitro --region us-west-2 --aws-profile acme --json
+sbx doctor -p work --json                             # what is still needed
+```
+
+The first profile becomes the default; `--default` makes a later one the default. `settings` in
+the output is what was written to the provider's section, defaults included. A missing sign-in
+(in `notes`, and in `doctor`) is the person's to make (`modal token new --profile NAME`; an ssh key added to their exe.dev
+account; `aws configure sso`), and `doctor` says which. A Nitro profile also needs its cluster,
+set up once (`infra/nitro`): that is not yours to make.
 
 ### Run something in a sandbox
 

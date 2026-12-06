@@ -22,7 +22,7 @@ import { ABOUT, BEYOND_DEFAULTS, defaultKeys, SETTABLE } from "../src/core/setti
 import { layered, MACHINE_ONLY, profileInput } from "../src/core/toml.ts"
 import { guide, TOPICS } from "../src/skill/index.ts"
 import { STUB } from "../src/skill/install.ts"
-import { newSandbox, profileActions, sandboxActions, type Action } from "../src/tui/actions.ts"
+import { newProfile, newSandbox, profileActions, sandboxActions, type Action } from "../src/tui/actions.ts"
 import { profiles, sandboxes } from "../src/tui/fixtures.ts"
 
 const SRC = join(import.meta.dir, "..", "src")
@@ -69,6 +69,7 @@ describe("the TUI", () => {
     ...sandboxes().flatMap((sandbox) => sandboxActions(sandbox).flatMap((action) => [action, ...(action.forced ? [action.forced] : [])])),
     ...profiles().profiles.flatMap(profileActions),
     newSandbox(profiles(), [])!,
+    newProfile([], () => []),
   ]
 
   test("does nothing an agent cannot: every action is a command", () => {

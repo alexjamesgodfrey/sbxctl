@@ -6,7 +6,7 @@
 import type { LiveDetails } from "../core/inspect.ts"
 import type { ProfileInfo, Profiles } from "../core/report.ts"
 import type { Sandbox } from "../core/state.ts"
-import { type Action, type Ask, choicesOf, newSandbox, profileActions, sandboxActions } from "./actions.ts"
+import { type Action, type Ask, choicesOf, newProfile, newSandbox, profileActions, sandboxActions } from "./actions.ts"
 import { matches } from "./fuzzy.ts"
 
 // ---------------------------------------------------------------- what is shown
@@ -161,6 +161,8 @@ const creating = (state: TuiState): Action[] => {
   return create ? [create] : []
 }
 
+const adding = (state: TuiState): Action => newProfile(state.profiles?.profiles.map((p) => p.name) ?? [])
+
 /** The actions listed under an open sandbox or profile, for the cursor. */
 export const itemActions = (state: TuiState): Action[] => {
   const sandbox = state.screen.name === "sandbox" ? subject(state) : undefined
@@ -174,12 +176,15 @@ export const keyActions = (state: TuiState): Action[] => {
     case "sandboxes":
     case "sandbox": {
       const sandbox = subject(state)
-      return [...(sandbox ? sandboxActions(sandbox) : []), ...creating(state)]
+      const made = creating(state)
+      // With no profile yet to make a sandbox in: the way to one.
+      const first = !made.length && state.profiles && state.screen.name === "sandboxes" ? [adding(state)] : []
+      return [...(sandbox ? sandboxActions(sandbox) : []), ...made, ...first]
     }
     case "profiles":
     case "profile": {
       const profile = subjectProfile(state)
-      return [...(profile ? profileActions(profile) : []), ...creating(state)]
+      return [...(profile ? profileActions(profile) : []), ...creating(state), ...(state.profiles ? [adding(state)] : [])]
     }
     case "run":
       return state.run?.forced ? [state.run.forced] : []

@@ -4,6 +4,9 @@
  * Every dependency is a fake (src/tui/preview.ts): no terminal, no clock, no CLI, no sandbox.
  */
 import { describe, expect, test } from "bun:test"
+import { mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { createTestRenderer } from "@opentui/core/testing"
 import { choicesOf, newSandbox, profileActions, sandboxActions } from "../src/tui/actions.ts"
 import { createTui, type TuiDeps } from "../src/tui/app.ts"
@@ -938,4 +941,36 @@ describe("a profile's settings", () => {
     // Nothing to turn, no action.
     expect(profileActions({ ...team, switches: [] }).map((a) => a.id)).not.toContain("change")
   })
+})
+
+describe("a new profile", () => {
+  /** What the machine has to pick from is read from HOME: one Modal sign-in, nothing else. */
+  const withHome = async <T>(run: () => Promise<T>): Promise<T> => {
+    const saved = { HOME: process.env.HOME, AWS_CONFIG_FILE: process.env.AWS_CONFIG_FILE, AWS_SHARED_CREDENTIALS_FILE: process.env.AWS_SHARED_CREDENTIALS_FILE }
+    const home = mkdtempSync(join(tmpdir(), "sbx-tui-home-"))
+    writeFileSync(join(home, ".modal.toml"), '[me]\ntoken_id = "a"\ntoken_secret = "b"\n')
+    Object.assign(process.env, { HOME: home, AWS_CONFIG_FILE: join(home, "none"), AWS_SHARED_CREDENTIALS_FILE: join(home, "none") })
+    try {
+      return await run()
+    } finally {
+      for (const [k, v] of Object.entries(saved)) v === undefined ? delete process.env[k] : (process.env[k] = v)
+    }
+  }
+
+  test("N on the profiles asks where, then the rest, and runs sbx profile add", () =>
+    withHome(async () => {
+      const first = await render(keys("tab", "N"))
+      expect(first.text).toContain("› (•) Modal")
+      expect(first.text).toContain("1 of 4")
+      const { ran } = await render("profile-new-confirm", ["y", WAIT])
+      expect(ran).toEqual([["profile", "add", "dev", "--provider", "modal", "--modal-profile", "me", "--environment", "main", "--repo", "acme/dev"]])
+    }))
+
+  test("with no profile yet, the sandbox list says N and offers it", () =>
+    withHome(async () => {
+      const empty = (): World => ({ ...fixtureWorld(), profiles: { defaultProfile: "", profiles: [] }, sandboxes: [] })
+      const { text, app } = await renderScenario(keys("N"), 120, 34, empty())
+      expect(text).toContain("No profiles yet. Press N to add one")
+      expect(app.state.modal?.action.id).toBe("new profile")
+    }))
 })
