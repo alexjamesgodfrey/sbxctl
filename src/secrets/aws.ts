@@ -32,7 +32,7 @@ export const awsSecrets = (options: AwsSecretsOptions = {}, overrides: SecretsOv
       const out = await run("aws", options.profile ? [...args, "--profile", options.profile] : args, { timeoutMs: 60_000 })
       if (out.timedOut) throw new Error("the aws CLI did not answer within a minute")
       if (out.code === -1) throw new Error(`it is read with the aws CLI, which didn't start (${lastLine(out.stderr) || "is it installed?"})`)
-      if (out.code !== 0) throw new Error(`${lastLine(out.stderr) || `aws exited ${out.code}`}. ${signIn(options.profile)}`)
+      if (out.code !== 0) throw new Error(`${lastLine(out.stderr) || `aws exited ${out.code}`}. ${signIn(options.profile, out.stderr)}`)
       let value: unknown
       try {
         value = JSON.parse(out.stdout)
@@ -47,9 +47,12 @@ export const awsSecrets = (options: AwsSecretsOptions = {}, overrides: SecretsOv
 
 /**
  * What to do when the aws CLI could not read: sign in with the AWS profile that was used, or
- * name another in the profile's secrets.profile.
+ * name the one the person signs in with, once for every profile (`aws_profile` of their config).
+ * `said` is what the aws CLI answered: a profile it does not have is to be made, not signed in to.
  */
-export const signIn = (profile: string | undefined) =>
-  profile
-    ? `Sign in with the AWS profile ${profile} (\`aws sso login --profile ${profile}\`), or name the one you use: \`sbx profile set PROFILE secrets.profile <yours>\``
-    : "Sign in to AWS with your default profile (`aws sso login`), or name the one you use: `sbx profile set PROFILE secrets.profile <yours>` (an AWS profile in ~/.aws/config)"
+export const signIn = (profile: string | undefined, said = "") =>
+  profile && /config profile \(.*\) could not be found/i.test(said)
+    ? `The aws CLI on this machine has no profile called ${profile}: make it (\`aws configure sso --profile ${profile}\`), or name the one you sign in with: \`sbx config aws-profile <yours>\``
+    : profile
+    ? `Sign in with the AWS profile ${profile} (\`aws sso login --profile ${profile}\`), or name the one you use: \`sbx config aws-profile <yours>\``
+    : "Sign in to AWS with your default profile (`aws sso login`), or name the one you use: `sbx config aws-profile <yours>` (an AWS profile in ~/.aws/config)"

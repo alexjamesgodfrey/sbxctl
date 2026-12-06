@@ -63,7 +63,7 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
     const out = await run("aws", options.profile ? [...args, "--profile", options.profile] : args, { timeoutMs: 60_000 })
     if (out.timedOut) throw new Error("the aws CLI did not answer within a minute")
     if (out.code === -1) throw new Error(`it is reached with your AWS sign-in, through the aws CLI, which didn't start (${lastLine(out.stderr) || "is it installed?"})`)
-    if (out.code !== 0) throw new Error(`${lastLine(out.stderr) || `aws exited ${out.code}`}. ${signInHelp(options.profile)}`)
+    if (out.code !== 0) throw new Error(`${lastLine(out.stderr) || `aws exited ${out.code}`}. ${signInHelp(options.profile, out.stderr)}`)
     const found = JSON.parse(out.stdout) as Credentials
     if (!found.AccessKeyId || !found.SecretAccessKey) throw new Error(`the aws CLI gave no credentials. ${signInHelp(options.profile)}`)
     return found

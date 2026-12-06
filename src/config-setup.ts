@@ -93,10 +93,12 @@ export const runConfigSetup = async (prog: string, args: string[]): Promise<numb
   if (!process.stdin.isTTY || !process.stderr.isTTY) {
     process.stderr.write(
       `${prog}: config setup asks questions, so it is for a person at a terminal. Without one, the same is done with ` +
-        `\`${prog} config import FILE\`, \`${prog} profile add NAME\`, \`${prog} profile set NAME SECTION.KEY VALUE\`, \`${prog} profile default NAME\` and \`${prog} doctor\`\n`,
+        `\`${prog} config import FILE\`, \`${prog} profile add NAME\`, \`${prog} config aws-profile NAME\`, \`${prog} profile set NAME SECTION.KEY VALUE\`, \`${prog} profile default NAME\` and \`${prog} doctor\`\n`,
     )
     return 1
   }
+  // The AWS sign-in is the person's for every profile: asked once, however many profiles are added.
+  let askedAws = false
   const ask = async (question: string, fallback = "") => {
     process.stderr.write(`${question}${fallback ? dim(` [${fallback}]`) : ""} `)
     const line = readLine()
@@ -227,6 +229,11 @@ export const runConfigSetup = async (prog: string, args: string[]): Promise<numb
     }
     const args = ["profile", "add", name, "--provider", provider.id]
     for (const field of provider.fields) {
+      const said = field.yours?.()
+      if (said) {
+        out(dim(`${field.label}: ${said}, the one you named for every profile.`))
+        continue
+      }
       const found = field.found()
       out(dim(field.hint))
       const value = found.length ? await choose(`${field.label}? (or type another)`, found, 0, true) : await ask(`${field.label}:`, field.fallback ?? "")
@@ -266,16 +273,33 @@ export const runConfigSetup = async (prog: string, args: string[]): Promise<numb
         ...(secret ? [`${name}'s ${providerName} token (the secret ${secret} in AWS Secrets Manager, ${secrets.region})`] : []),
         ...(stateAws ? [`its list of sandboxes (the DynamoDB table ${sections.state?.table})`] : []),
       ]
+      // The profile's own, if it names one; else the one the person says once for every profile.
+      const yours: string = typeof file.aws_profile === "string" ? file.aws_profile : ""
+      if (secrets.profile) {
+        out(`sbx reads ${reads.join(" and ")} with your own AWS sign-in, which ${name} names itself: the AWS profile ${secrets.profile}.`)
+        return
+      }
+      if (askedAws) {
+        out(`sbx reads ${reads.join(" and ")} with your own AWS sign-in${yours ? `, the AWS profile ${yours}` : ""}.`)
+        return
+      }
+      askedAws = true
       out(`sbx reads ${reads.join(" and ")} with your own AWS sign-in.`)
       const profiles = awsProfiles()
-      const current = secrets.profile || process.env.AWS_PROFILE || (profiles.includes("default") ? "default" : profiles[0] ?? "")
+      const current = yours || process.env.AWS_PROFILE || (profiles.includes("default") ? "default" : profiles[0] ?? "")
       let chosen: string
-      if (profiles.length) chosen = await choose("Which AWS profile do you sign in with? (or type another)", profiles, Math.max(0, profiles.indexOf(current)), true)
+      if (profiles.length) chosen = await choose("Which AWS profile do you sign in with, for every profile? (or type another)", profiles, Math.max(0, profiles.indexOf(current)), true)
       else {
         out(dim("There is no ~/.aws/config yet: `aws configure sso` makes a profile."))
         chosen = await ask("The AWS profile to use (Enter for your default sign-in):", "")
       }
-      if (chosen && chosen !== "default" && chosen !== secrets.profile) set(name, "secrets.profile", chosen)
+      const wanted = chosen === "default" ? "" : chosen
+      if (wanted !== yours) {
+        const args = wanted ? ["config", "aws-profile", wanted] : ["config", "aws-profile", "--unset"]
+        out(dim(`$ ${prog} ${args.join(" ")}`))
+        const r = sbx(args)
+        if (r.code !== 0) out(`Not set: ${why(r.stderr)}`)
+      }
       out(dim(`Sign in to it when it asks, with \`aws sso login --profile ${chosen || "default"}\`.`))
       return
     }

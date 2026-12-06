@@ -262,6 +262,38 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
   "knowledge.path", "knowledge.aws_profile", "knowledge.person",
 ]
 
+/**
+ * What a person says once, for every profile, at the top of their own `config.toml`:
+ * `aws_profile`, the profile of the aws CLI on this machine that sbx signs in to AWS with. It is
+ * theirs and their machine's, so a repo's config cannot say it. A profile whose AWS account is
+ * another one names its own sign-in in its sections (YOUR_AWS_SIGN_IN).
+ */
+export interface Yours {
+  readonly awsProfile?: string
+}
+
+/** The settings of a profile that name an AWS sign-in on this machine: `aws_profile` is each one's default. */
+export const YOUR_AWS_SIGN_IN: ReadonlyArray<string> = ["secrets.profile", "nitro.aws_profile", "knowledge.aws_profile"]
+
+/** `aws_profile` of a person's own config, as parsed. */
+const yoursOf = (file: Section | undefined, path: string): Yours => {
+  const named: unknown = file?.aws_profile
+  if (named === undefined || named === "") return {}
+  if (typeof named !== "string") throw new SbxError({ message: `${path}: aws_profile is the name of a profile of the aws CLI on this machine, like "work", not ${JSON.stringify(named)}` })
+  return { awsProfile: named }
+}
+
+/** `aws_profile` as the layer of settings it stands for, under the profiles' own (for `sbx profile settings`). */
+const yoursLayer = (yours: Yours): Layer[] => {
+  if (!yours.awsProfile) return []
+  const data: Section = {}
+  for (const key of YOUR_AWS_SIGN_IN) {
+    const [section, name] = key.split(".") as [string, string]
+    ;(data[section] ??= {})[name] = yours.awsProfile
+  }
+  return [{ from: "your aws_profile", data }]
+}
+
 /** One layer of a profile's settings, and who it is from (for `sbx profile settings`). */
 interface Layer {
   readonly from: string
@@ -333,10 +365,12 @@ export const layered = (file: Section, name: string): Record<string, Section> =>
   merge(merge(DEFAULTS, renamed(file.defaults ?? {})), renamed(file.profiles?.[name] ?? {})) as Record<string, Section>
 
 /** The plugins and settings a profile's sections stand for. */
-export const profileInput = (name: string, c: Record<string, Section>): ProfileInput => {
+export const profileInput = (name: string, c: Record<string, Section>, yours: Yours = {}): ProfileInput => {
   const refuse = (message: string): never => {
     throw new SbxError({ message: `profile ${name}: ${message}` })
   }
+  /** The AWS sign-in on this machine for one part of the profile: the one it names, else the person's for every profile. */
+  const awsProfile = (own: unknown): string => (typeof own === "string" && own ? own : (yours.awsProfile ?? ""))
   /** A plugin that refuses its options says so as an error of the profile's section. */
   const checked = <A>(section: string, make: () => A): A => {
     try {
@@ -370,7 +404,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   const secretProvider = (): SecretProvider =>
     from.provider === "1password"
       ? onePassword({ ...(from.vault ? { vault: from.vault } : {}), ...(from.account ? { account: from.account } : {}), keepHours: from.keep_hours })
-      : awsSecrets({ region: from.region, ...(from.profile ? { profile: from.profile } : {}) })
+      : awsSecrets({ region: from.region, ...(awsProfile(from.profile) ? { profile: awsProfile(from.profile) } : {}) })
   if (x.llm !== "" && typeof x.llm !== "boolean") refuse(`[exe] llm is true, false or "" (leave the account as it is), not ${JSON.stringify(x.llm)}`)
   const tailnet = c.tailscale!.enabled === true
   const sshOn = c.ssh!.enabled === true
@@ -405,9 +439,10 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   if (st.provider === "cloudflare" && !st.secret) refuse(`[state] provider = "cloudflare" needs its API token: secret = "<a secret of the profile's secret provider, [secrets], with the field api_token>"`)
   /** The aws sign-in is the secret provider's, unless the state provider says another. */
   const fromAws = from.provider === "aws"
+  const stateProfile = awsProfile(st.profile || (fromAws ? from.profile : ""))
   const state =
     st.provider === "aws"
-      ? awsState({ table: st.table, region: st.region || (fromAws ? from.region : "") || "us-west-2", ...((st.profile || (fromAws && from.profile)) ? { profile: st.profile || from.profile } : {}) })
+      ? awsState({ table: st.table, region: st.region || (fromAws ? from.region : "") || "us-west-2", ...(stateProfile ? { profile: stateProfile } : {}) })
       : st.provider === "cloudflare"
         ? checked("[state]", () => cloudflareState({ accountId: st.account_id, database: st.database, token: { from: secretProvider(), name: st.secret } }))
         : undefined
@@ -457,7 +492,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       checked("[nitro]", () =>
         nitro({
           ...(n.region ? { region: n.region } : {}),
-          ...(n.aws_profile ? { awsProfile: n.aws_profile } : {}),
+          ...(awsProfile(n.aws_profile) ? { awsProfile: awsProfile(n.aws_profile) } : {}),
           app: n.app,
           cluster: n.cluster,
           ...(n.namespace ? { namespace: n.namespace } : {}),
@@ -518,7 +553,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
           if (k.backend !== "local" && k.backend !== "s3") throw new Error(`backend is "local" (a directory on this machine) or "s3" (a bucket), not ${JSON.stringify(k.backend)}`)
           const store =
             k.backend === "s3"
-              ? s3Store({ bucket: String(k.bucket ?? ""), region: String(k.region || "us-west-2"), ...(k.aws_profile ? { profile: String(k.aws_profile) } : {}) })
+              ? s3Store({ bucket: String(k.bucket ?? ""), region: String(k.region || "us-west-2"), ...(awsProfile(k.aws_profile) ? { profile: awsProfile(k.aws_profile) } : {}) })
               : localStore(k.path ? { path: String(k.path) } : {})
           return sessions({ store, person: () => person(k.person ? String(k.person) : undefined), inSandbox: c.sessions!.in_sandbox !== false })
         }),
@@ -673,6 +708,7 @@ export const tomlRoot = (path: string): Root => {
   for (const name of names) {
     if (!PROFILE_RE.test(name)) throw new SbxError({ message: `${path}: profile name "${name}" must be lowercase letters, digits, dashes (max 20)` })
   }
+  const yours = yoursOf(file, path)
   return {
     path,
     defaultProfile: file.default_profile || names[0] || "",
@@ -682,12 +718,13 @@ export const tomlRoot = (path: string): Root => {
       if (!names.includes(name)) throw new SbxError({ message: `unknown profile "${name}" (configured: ${names.join(", ") || "none"}; see \`sbx profile ls\`)` })
       const sections = layered(file, name)
       if (sections.extends) throw new SbxError({ message: `profile ${name}: only a repo's config (.sbxctl/config.toml) can extend a profile; in ${path} give ${name} its own sections` })
-      return resolveProfile(name, profileInput(name, sections), {}, { source: path })
+      return resolveProfile(name, profileInput(name, sections, yours), {}, { source: path })
     },
     describe: (name) =>
       describe(
         [
           { from: "default", data: DEFAULTS },
+          ...yoursLayer(yours),
           { from: "your defaults", data: file.defaults ?? {} },
           { from: "yours", data: file.profiles?.[name] ?? {} },
         ],
@@ -707,6 +744,8 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
   for (const name of names) {
     if (!PROFILE_RE.test(name)) throw new SbxError({ message: `${source.file}: profile name "${name}" must be lowercase letters, digits, dashes (max 20)` })
   }
+  // The person's, from their own config: what a repo's config has at its top is not read for it.
+  const yours = yoursOf(user?.toml, user?.path ?? "")
   return {
     path: source.file,
     // Only ever one of its own: naming one of yours would move your commands to other accounts.
@@ -747,7 +786,7 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
       }
       layers.push(file.defaults ?? {}, own, mine)
       const sections = layers.reduce(merge) as Record<string, Section>
-      return resolveProfile(name, profileInput(name, sections), {}, { source: source.file, repo: source.root, ignored, ...(baseName ? { baseName } : {}) })
+      return resolveProfile(name, profileInput(name, sections, yours), {}, { source: source.file, repo: source.root, ignored, ...(baseName ? { baseName } : {}) })
     },
     describe: (name) => {
       const own: Section = file.profiles?.[name] ?? {}
@@ -759,6 +798,7 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
       return describe(
         [
           { from: "default", data: DEFAULTS },
+          ...yoursLayer(yours),
           ...(base ? [{ from: "your defaults", data: (user?.toml?.defaults ?? {}) as Section }, { from: `your ${baseName}`, data: base }] : []),
           { from: "repo defaults", data: file.defaults ?? {} },
           { from: "repo", data: own },
@@ -843,6 +883,7 @@ export const withImported = (current: string, given: string, replace = false, re
   const pinned = "sbxctl" in file
   for (const key of Object.keys(file)) {
     if (key === "sbxctl") dropped.push(`sbxctl = "${String(file.sbxctl)}": a repo's pin of sbxctl, which only means something in that repo`)
+    else if (key === "aws_profile") dropped.push(`aws_profile = ${JSON.stringify(file.aws_profile)}: the AWS sign-in of whoever wrote the file, on their machine. Yours: \`sbx config aws-profile NAME\``)
     else if (!["profiles", "defaults", "default_profile"].includes(key)) throw new Error(`it has ${key} at its top level, which a configuration does not: it should have [profiles.NAME.SECTION] tables, and may have [defaults.SECTION] and default_profile`)
   }
   if (!isTable(file.profiles) || Object.keys(file.profiles).length === 0) throw new Error("it has no profile: a configuration has [profiles.NAME.SECTION] tables")
@@ -920,20 +961,42 @@ export const withImported = (current: string, given: string, replace = false, re
  * A `config.toml` with `name` as its default profile, as text: the `default_profile` line is
  * changed in place, or added before the first table. Throws when the result isn't valid TOML.
  */
-export const withDefault = (text: string, name: string): string => {
-  const line = `default_profile = ${JSON.stringify(name)}`
+export const withDefault = (text: string, name: string): string => withTop(text, "default_profile", name)
+
+/**
+ * A `config.toml` with `aws_profile`, the person's AWS sign-in for every profile, set to `name`,
+ * or taken out when it is undefined, as text. Throws when the result isn't valid TOML.
+ */
+export const withAwsProfile = (text: string, name: string | undefined): string => withTop(text, "aws_profile", name)
+
+/** One `key = "value"` line at the top of a `config.toml`, before its first table: set, or taken out. */
+const withTop = (text: string, key: string, value: string | undefined): string => {
   const lines = text.split("\n")
   const firstTable = lines.findIndex((l) => /^\s*\[/.test(l))
   const top = firstTable < 0 ? lines.length : firstTable
-  const at = lines.findIndex((l, i) => i < top && /^\s*default_profile\s*=/.test(l))
+  const isKey = (l: string, named = "[A-Za-z0-9_-]+") => new RegExp(`^\\s*${named}\\s*=`).test(l)
+  const at = lines.findIndex((l, i) => i < top && isKey(l, key))
+  if (value === undefined) {
+    if (at < 0) return text
+    lines.splice(at, 1)
+    const out = lines.join("\n").replace(/\n{3,}/g, "\n\n").replace(/^\n+/, "")
+    parse(out)
+    return out
+  }
+  const line = `${key} = ${JSON.stringify(value)}`
   if (at >= 0) {
     const comment = /(\s+#[^"'\n]*)$/.exec(lines[at]!)?.[1] ?? ""
     lines[at] = `${line}${comment}`
   } else {
-    // After the comments that open the file, if it starts with some.
-    let i = 0
-    while (i < top && /^\s*#/.test(lines[i]!)) i++
-    lines.splice(i, 0, ...(i > 0 ? ["", line] : [line]), ...(lines.length > i && lines[i]!.trim() ? [""] : []))
+    // Next to the other lines of its kind, if there are any; else after the comments that open the file.
+    let last = -1
+    for (let i = 0; i < top; i++) if (isKey(lines[i]!)) last = i
+    if (last >= 0) lines.splice(last + 1, 0, line)
+    else {
+      let i = 0
+      while (i < top && /^\s*#/.test(lines[i]!)) i++
+      lines.splice(i, 0, ...(i > 0 ? ["", line] : [line]), ...(lines.length > i && lines[i]!.trim() ? [""] : []))
+    }
   }
   const out = lines.join("\n")
   parse(out)

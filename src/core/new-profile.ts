@@ -7,6 +7,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { parse, stringify } from "smol-toml"
+import { CONFIG_DIR } from "./host.ts"
 
 const home = () => process.env.HOME || homedir()
 
@@ -26,6 +27,8 @@ export interface Field {
   readonly fallback?: string
   /** What the person still has to do for this answer to work, if anything (it is not refused: they may do it after). */
   readonly missing?: (value: string) => string | undefined
+  /** What the person has said once for every profile, if they have: a new profile then says nothing of its own for this, unless it is given. */
+  readonly yours?: () => string | undefined
 }
 
 export interface NewProvider {
@@ -63,6 +66,16 @@ export const awsProfiles = (): string[] => {
     return i < 0 ? first.length : i
   }
   return [...names].filter((n) => n !== "sso-session" && !n.startsWith("sso-session ")).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+}
+
+/** The AWS profile the person named once for every profile (`aws_profile` at the top of their config.toml, `sbx config aws-profile`), if any. */
+export const yourAwsProfile = (): string | undefined => {
+  try {
+    const named = (parse(readFileSync(join(CONFIG_DIR, "config.toml"), "utf8")) as Record<string, unknown>).aws_profile
+    return typeof named === "string" && named ? named : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** The private ssh keys in ~/.ssh (those with a .pub beside them), as ~/.ssh/NAME; exe_dev_sbx first. */
@@ -117,7 +130,9 @@ export const NEW_PROVIDERS: ReadonlyArray<NewProvider> = [
     about: "AWS Nitro Sandboxes on an EKS cluster set up for them (infra/nitro)",
     fields: [
       { flag: "region", key: "region", label: "AWS region", hint: "the region of the cluster", found: () => [], fallback: "us-west-2" },
-      { flag: "aws-profile", key: "aws_profile", label: "AWS profile", hint: "a profile of the aws CLI that reaches the account; empty for its default sign-in", found: awsProfiles, fallback: "" },
+      { flag: "aws-profile", key: "aws_profile", label: "AWS profile", hint: "a profile of the aws CLI that reaches the account, for this profile only; empty for the one you named for every profile (`sbx config aws-profile`), else the CLI's default sign-in", found: awsProfiles, fallback: "", yours: yourAwsProfile,
+        missing: (value) => (awsProfiles().includes(value) ? undefined : `the aws CLI on this machine has no profile called ${value} yet: \`aws configure sso --profile ${value}\` makes one`),
+      },
     ],
   },
 ]
@@ -147,7 +162,8 @@ export const newProfile = (name: string, providerId: string | undefined, given: 
   const section: Record<string, string> = {}
   const notes: string[] = []
   for (const field of provider.fields) {
-    const value = given[field.flag] ?? field.found()[0] ?? field.fallback
+    // Said once for every profile already: this one says nothing of its own, unless told to.
+    const value = given[field.flag] ?? (field.yours?.() ? "" : undefined) ?? field.found()[0] ?? field.fallback
     if (value === undefined) throw new Error(`${provider.label} needs --${field.flag}: ${field.hint}`)
     if (value !== "") section[field.key] = value
     const note = value === "" ? undefined : field.missing?.(value)

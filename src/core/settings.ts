@@ -13,7 +13,7 @@ import { DEFAULTS, todaysName } from "./toml.ts"
 export const ABOUT: Readonly<Record<string, string>> = {
   "secrets.provider": "where the sandbox provider's own credentials are kept when they are not on each person's machine: \"aws\" (Secrets Manager, read with the aws CLI) or \"1password\" (an item, read with the op CLI). [modal] secret and [exe] secret name a secret in it",
   "secrets.region": "for \"aws\": the region the secret is in",
-  "secrets.profile": "for \"aws\": the local AWS profile that reads it, when it is not your default sign-in (yours, per machine)",
+  "secrets.profile": "for \"aws\": the local AWS profile that reads it, for this profile only; \"\" is your aws_profile, the one you name once for every profile (`sbx config aws-profile NAME`), else the aws CLI's default sign-in (yours, per machine)",
   "secrets.vault": "for \"1password\": the vault the item is in",
   "secrets.account": "for \"1password\": which of your accounts, when you have several (yours, per machine)",
   "secrets.keep_hours": "for \"1password\", which asks you to approve each time it is read: how many hours what was read is kept on your machine, in a file only you can read, before it is asked again. 0: never kept, and asked every time (yours, per machine)",
@@ -21,7 +21,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "state.provider": "where the profile's sandboxes are kept for everyone who uses it: \"aws\" (a DynamoDB table) or \"cloudflare\" (a D1 database). A profile with one is shared; \"\" keeps its sandboxes on each machine. Made once with `sbx state setup`",
   "state.table": "for \"aws\": the DynamoDB table",
   "state.region": "for \"aws\": the table's region; \"\" is [secrets] region when the secret provider is AWS, else us-west-2",
-  "state.profile": "for \"aws\": the local AWS profile that reaches it, when it is not your default sign-in; \"\" is [secrets] profile when the secret provider is AWS (yours, per machine)",
+  "state.profile": "for \"aws\": the local AWS profile that reaches it, for this profile only; \"\" is [secrets] profile when the secret provider is AWS, else your aws_profile (`sbx config aws-profile NAME`), else the aws CLI's default sign-in (yours, per machine)",
   "state.account_id": "for \"cloudflare\": the Cloudflare account's id",
   "state.database": "for \"cloudflare\": the D1 database, by name",
   "state.secret": "for \"cloudflare\": the API token, a secret of the profile's secret provider ([secrets]) with the field api_token; it needs \"D1: Edit\"",
@@ -47,7 +47,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "exe.llm": "exe.dev's model gateway: false takes it off every VM of the account, true gives it to each sandbox, \"\" leaves the account as it is",
 
   "nitro.region": "the AWS region of the cluster sandboxes run on. This (or aws_profile) makes AWS Nitro Sandboxes a provider of the profile (see modal.profile). Everything else in [nitro] is a name the setup (infra/nitro) uses, to change only for a cluster set up another way",
-  "nitro.aws_profile": "AWS credentials: a profile of the aws CLI on this machine; \"\" is the CLI's default credentials",
+  "nitro.aws_profile": "AWS credentials, for this profile only: a profile of the aws CLI on this machine; \"\" is your aws_profile, the one you name once for every profile (`sbx config aws-profile NAME`), else the CLI's default credentials",
   "nitro.app": "groups the profile's sandboxes and secrets; names the namespace",
   "nitro.cluster": "the EKS cluster: Auto Mode, Kubernetes 1.36 or later",
   "nitro.namespace": "the Kubernetes namespace everything of the profile is made in; \"\" is app",
@@ -160,7 +160,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "knowledge.path": "for \"local\": the directory; \"\" is knowledge in sbx's state directory (yours, per machine)",
   "knowledge.bucket": "for \"s3\": the bucket (made once by infra/knowledge)",
   "knowledge.region": "for \"s3\": the bucket's region",
-  "knowledge.aws_profile": "for \"s3\": the AWS sign-in to reach it with, when it isn't your default one (yours, per machine)",
+  "knowledge.aws_profile": "for \"s3\": the AWS sign-in to reach it with, for this profile only; \"\" is your aws_profile (`sbx config aws-profile NAME`), else the aws CLI's default sign-in (yours, per machine)",
   "knowledge.person": "who you are in the knowledge store; \"\" is the GitHub name `gh` is signed in with, else this machine's account (yours, per machine)",
 
   "sessions.enabled": "the agents' sessions (T3's threads, Claude Code's, Codex's, OpenCode's, Antigravity's) are kept in the knowledge store when a sandbox sleeps and wakes, to list, search, read and restore: `sbx sessions ls`",
@@ -205,6 +205,7 @@ export const PROFILE_KEYS: Readonly<Record<string, string>> = {
 /** At the top of the file. */
 export const FILE_KEYS: Readonly<Record<string, string>> = {
   default_profile: "the profile commands use without -p",
+  aws_profile: "in your own config only: the profile of the aws CLI on this machine that sbx signs in to AWS with, for every profile, wherever a profile names none of its own (`sbx config aws-profile NAME`). Without it, the aws CLI's default sign-in",
   defaults: "[defaults.SECTION]: settings shared by every profile; a profile's own win",
   profiles: "[profiles.NAME.SECTION]: one profile's settings",
   sbxctl: "in a repo's config only: the commit of sbxctl everyone runs the repo with",

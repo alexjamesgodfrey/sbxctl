@@ -71,6 +71,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("profiles", "read", "flag", "doctor [--provider P] [--json]", "check that a profile is ready: on each of its providers, or on P alone"),
   command("profiles", "read", "flag", "config path [--json]", "where the configuration and the state are"),
   command("profiles", "read", "flag", "config check [--json]", "check the configuration without touching anything: settings sbx does not know, profiles that do not resolve"),
+  command("profiles", "change", "flag", "config aws-profile [NAME] [--unset] [--json]", "your AWS sign-in for every profile: the profile of the aws CLI on this machine that sbx uses wherever a profile names none of its own (written to your config.toml). Without NAME: which it is"),
   command("profiles", "interactive", "no", "config setup", "set up your configuration by answering questions: a teammate's file, your sign-ins, the default profile (for a person at a terminal)"),
   command("profiles", "change", "flag", "config import FILE [--repo R] [--replace] [--dry-run] [--json]", "add the profiles of a configuration someone gave you to yours (FILE - reads stdin; --repo R: it is that repo's own config)"),
   command("profiles", "change", "flag", "state setup [--json]", "make the store a shared profile keeps its sandboxes in ([state]): once, by someone allowed to"),
