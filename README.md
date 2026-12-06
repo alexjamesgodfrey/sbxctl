@@ -1165,17 +1165,17 @@ by `sbx rm`, by that plugin, so remove it by hand if the plugin is gone from the
 The **provider** owns compute: images, instances, running commands in them, snapshots. A profile has one.
 Each provider declares what it can do, and each plugin declares what it can't work without:
 
-| Capability | What it is | Modal | exe.dev | local Docker | Needed by |
-| --- | --- | --- | --- | --- | --- |
-| `snapshots` | filesystem snapshots | yes | yes | yes | sleep and wake |
-| `egress.headerInjection` | request headers set from a secret, outside the sandbox | yes | yes | no | github, egress headers, codex with an API key |
-| `secrets` | named secrets stored with the provider | yes | yes | no | github, aws, codex with an API key |
-| `sidecars` | containers next to the sandbox, with their own secrets | yes | yes | no | aws |
-| `sidecars.identity` | a sidecar gets an OIDC identity token of its own | yes | yes | no | aws with a role |
-| `runtime.vm` | a full VM with its own kernel | yes | always | no | docker |
-| `registry` | a store everyone using the account sees | yes | yes | yes | shared profiles |
-| `tunnels` | public HTTPS to a port | yes | no | no | |
-| `connectTokens` | short-lived tokens through the provider's proxy to one port | yes | yes | no | ssh |
+| Capability | What it is | Modal | exe.dev | AWS Nitro | local Docker | Needed by |
+| --- | --- | --- | --- | --- | --- | --- |
+| `snapshots` | filesystem snapshots | yes | yes | yes | yes | sleep and wake |
+| `egress.headerInjection` | request headers set from a secret, outside the sandbox | yes | yes | yes | no | github, egress headers, codex with an API key |
+| `secrets` | named secrets stored with the provider | yes | yes | yes | no | github, aws, codex with an API key |
+| `sidecars` | containers next to the sandbox, with their own secrets | yes | yes | yes | no | aws |
+| `sidecars.identity` | a sidecar gets an OIDC identity token of its own | yes | yes | yes | no | aws with a role |
+| `runtime.vm` | a full VM with its own kernel | yes | always | always | no | docker |
+| `registry` | a store everyone using the account sees | yes | yes | yes | yes | shared profiles |
+| `tunnels` | public HTTPS to a port | yes | no | no | no | |
+| `connectTokens` | short-lived tokens through the provider's proxy to one port | yes | yes | yes | no | ssh |
 
 - **Modal** (`[profiles.P.modal]`, or `modal({ profile, environment, app })`). Credentials
   come from a profile in `~/.modal.toml`. Instances are created in the Modal app `sbx` of the environment
@@ -1183,6 +1183,10 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 - **exe.dev** (`[profiles.P.exe]`, or `exe({ sshKey, app, placement, pool, disk, llm })`): sandboxes are
   VMs of your [exe.dev](https://exe.dev) account. The same plugins work as on Modal; see
   [exe.dev](#exedev) below for how, and for changing a profile from one to the other.
+- **AWS Nitro Sandboxes** (`[profiles.P.nitro]`, or `nitro({ region, ... })`): a sandbox is a pod in a
+  microVM of its own on an EKS cluster in your AWS account. The same plugins work as on Modal. AWS is
+  not a finished service the way Modal and exe.dev are, so there is a setup to make first, once; see
+  [AWS Nitro Sandboxes](#aws-nitro-sandboxes) below.
 - **Local Docker** (`dockerLocal()`, in `sbxctl.config.ts` only): a sandbox runs as a container named
   `sbx-<name>` on this machine, and a snapshot is a committed image. It costs nothing and needs no account,
   so it is for trying sbxctl out and for testing plugins. What works: the whole lifecycle (create, run,
@@ -1366,6 +1370,109 @@ provider's identity to the role and keeps the other's, so the same `role_arn` wo
 `sbx doctor` says what is missing. A sandbox stays with the provider it was made with: after the
 change, its commands are refused with a line that says so, and work again when the profile is changed
 back. Not on exe.dev: public tunnels.
+
+**Two providers side by side.** A profile runs on one provider, so to choose where each new sandbox
+runs, give each provider a profile and keep what they share once, under `[defaults]`:
+
+```toml
+default_profile = "work"
+
+[profiles.work.modal]               # sbx up api
+profile = "acme"
+
+[profiles.work-aws.nitro]           # sbx up api -p work-aws
+region = "us-west-2"
+
+[defaults.github]                   # the same in both
+enabled = true
+[defaults.sandbox]
+docker = true
+```
+
+`sbx up NAME -p PROFILE` says which when a sandbox is made, and `sbx tui` asks (its list shows each
+profile's provider). Afterwards a command on that sandbox finds its profile by itself. Each profile
+has its own secrets, role and registry, so `sbx doctor -p PROFILE` and the setup commands are run for
+each.
+
+### AWS Nitro Sandboxes
+
+```toml
+[profiles.work.nitro]
+region = "us-west-2"             # where the setup is
+# aws_profile = "acme"           # a profile of your aws CLI; without it, its default credentials
+```
+
+A sandbox is a pod in a microVM of its own
+([Nitro Sandboxes](https://docs.aws.amazon.com/eks/latest/userguide/sandboxing.html): `runtimeClassName: isolated-sandbox`)
+on an EKS Auto Mode cluster. With Modal and exe.dev you sign in and run `sbx up`. On AWS something has
+to be there first, and sbx keeps the two apart:
+
+**The setup** is what stays when no sandbox runs: the cluster and, in it, a namespace, a StorageClass
+for the sandboxes' disks, a service account for AWS edges and the node pools sandboxes run on (Graviton
+nodes, one of them always on); in the account, an ECR repository for images. It is made once per
+account and region. The recommended one is [infra/nitro](infra/nitro), an
+[Alchemy](https://alchemy.run) stack:
+
+```sh
+cd infra/nitro && bun install
+SBX_USERS=arn:aws:iam::123456789012:role/dev bun alchemy deploy --stage sbx   # the people who use sbx, besides you
+```
+
+sbx never makes or changes any of it, and does not depend on Alchemy. The names the stack uses are the
+provider's defaults, which is why `region` is the whole profile. A cluster set up another way works
+the same once the profile names what differs:
+
+```toml
+[profiles.work.nitro]
+region = "us-west-2"
+# app = "sbx"                    # groups this profile's sandboxes, secrets and registry; names the namespace
+# cluster = "sbx"                # EKS Auto Mode, Kubernetes 1.36 or later
+# namespace = "sbx"              # default: app
+# runtime_class = "isolated-sandbox"
+# storage_class = "sbx"          # an EBS StorageClass
+# sidecar_service_account = "sbx-sidecar"
+# ecr_repo = "sbx-images"
+# disk_gib = 30                  # a new sandbox's disk
+# platform = "linux/arm64"       # or "linux/amd64": what images are built for, and the nodes they run on
+# kubeconfig = "~/.kube/config"  # to reach the cluster your own way; without it sbx signs in with the AWS credential
+# kube_context = ""
+```
+
+`sbx doctor -p work` looks at each piece and says which is missing, and which key names another one.
+
+**The provider** makes what belongs to one sandbox, and takes it away again. What you see:
+
+| | On AWS Nitro |
+| --- | --- |
+| `sbx up` of a new sandbox | a pod on a new encrypted EBS volume, in about half a minute on the node the setup keeps on. Its image is built with Docker on this machine and pushed to ECR, once per image. When that node is full, the next sandbox waits a minute or two for another |
+| `sbx sleep`, and a sandbox sleeping by itself | the pod is removed and the volume stays, in under ten seconds: a sleeping sandbox costs its volume |
+| `sbx up` of one that sleeps | a new pod on the same volume, in about twenty seconds |
+| `sbx rm` | the volume is removed, with everything else of the sandbox |
+| Lifetime | `timeout_hours`, as on Modal: the pod is ended then, and the sandbox is asleep |
+| Snapshots | one, the volume itself (as a VM is on exe.dev): `keep_snapshots` has nothing to keep |
+| What a sleep keeps | the whole filesystem, as on Modal and exe.dev: the sandbox runs on its image with everything written since kept on the volume. Only `/run` starts empty, as after a boot |
+| Runtime | always a VM, so Docker works |
+
+Credentials stay outside the sandbox the same way as on Modal:
+
+- **Header rules**: a proxy in a pod of its own, next to the sandbox's. It holds the rules' secrets and
+  the key of a certificate authority made for that one boot; the sandbox gets the certificate.
+- **AWS**: the edge runs in a pod of its own and signs in with the cluster's identity token for the
+  setup's service account, which is what the role trusts (`sbx aws-setup`, as on Modal). The account is
+  one for the whole profile, so the role trusts every sandbox of the profile alike.
+- A network policy lets only the sandbox's own pod reach those pods, where the cluster enforces
+  network policies (the recommended setup turns that on, and `sbx doctor` says if it can't tell).
+- **Secrets and shared sandboxes** are kept in the account: secrets in Secrets Manager
+  (`sbx/secret/…`), the registry in Parameter Store (`/sbx/<app>/kv/…`).
+- **SSH**: a sandbox has no address on the internet, and the setup has no load balancer. `sbx ssh` and
+  the forwarder go through `kubectl port-forward`, signed in to the cluster as you.
+
+The machine that runs sbx needs `aws`, `kubectl`, `docker` (to build images) and `openssl`. Images are
+built for `linux/arm64`, which an Apple Silicon machine does without emulation; `platform =
+"linux/amd64"` builds for Intel and AMD nodes instead, which Auto Mode starts when a sandbox needs one.
+
+Not on AWS Nitro: public tunnels, and confidential mode (`confidential-sandbox` denies the `exec` sbx
+boots a sandbox with). ECS and plain EC2 can run Nitro Sandboxes too; this provider is for EKS only.
 
 ## Setup
 

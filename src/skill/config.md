@@ -76,8 +76,10 @@ in effect and `from`: `default`, `your defaults`, `yours`, or for a repo's profi
 A profile's name is lowercase letters, digits and dashes, 20 at most. A profile needs two
 things, and `config check` says which is missing:
 
-1. **A provider.** `[profiles.NAME.modal] profile = "..."` (a profile in `~/.modal.toml`), or
-   `[profiles.NAME.exe] ssh_key = "..."`. A team keeps the provider's credentials in one place
+1. **A provider.** `[profiles.NAME.modal] profile = "..."` (a profile in `~/.modal.toml`),
+   `[profiles.NAME.exe] ssh_key = "..."`, or `[profiles.NAME.nitro] region = "..."` (AWS Nitro
+   Sandboxes, on a cluster that was set up for it: its other keys are that setup's names, to leave
+   alone unless the person says theirs differ). A team keeps the provider's credentials in one place
    instead: `secret = "..."` in `[modal]` or `[exe]` names a secret of the profile's secret
    provider, `[profiles.NAME.secrets]` (`provider = "aws"`, the default, or `"1password"`), which
    each person reads with their own sign-in there. `sbx profile show NAME` says where a
@@ -85,8 +87,12 @@ things, and `config check` says which is missing:
    is kept on their machine for `secrets.keep_hours` (12); do not set that to 0 for them, and a
    command that waits on 1Password is waiting for the person, not stuck. When a command says that
    1Password "asked for approval earlier and nobody gave it", do not retry: ask the person to run
-   `sbx doctor -p NAME` in a terminal and approve there. With both, `provider = "modal"` or `"exe"` at the
-   profile's top level says which.
+   `sbx doctor -p NAME` in a terminal and approve there. With more than one of these sections,
+   `provider = "modal"`, `"exe"` or `"nitro"` at the profile's top level says which. A profile
+   runs on one provider. For sandboxes on two (some on Modal, some on AWS), make a profile for
+   each and write what they share once, under `[defaults.SECTION]`; `sbx up NAME -p PROFILE` then
+   says where a new one runs. Each profile has its own secrets and role, so the person runs
+   `sbx doctor -p PROFILE` and what it asks for, for each.
 2. **A network.** Exactly one of `[tailscale] enabled = true` (with `tailnet`) and
    `[ssh] enabled = true`.
 
@@ -155,6 +161,8 @@ default_profile = "work"
 
 [profiles.work.modal]
 profile = "acme"                       # a profile in ~/.modal.toml
+# or exe.dev:  [profiles.work.exe]    ssh_key = "~/.ssh/exe_dev_sbx"
+# or AWS:      [profiles.work.nitro]  region = "us-west-2", aws_profile = "acme"
 
 [profiles.work.ssh]
 enabled = true                         # or [profiles.work.tailscale] enabled = true, tailnet = "name.ts.net"

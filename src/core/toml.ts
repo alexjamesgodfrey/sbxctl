@@ -16,6 +16,7 @@ import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
 import { onePassword } from "../secrets/onepassword.ts"
+import { nitro } from "../providers/nitro/index.ts"
 import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
 import type { RepoSource } from "./repo.ts"
@@ -44,6 +45,13 @@ export const DEFAULTS: Record<string, Section> = {
   // gateway, which an account has on every VM: false takes it off them all, true gives it to
   // each sandbox, "" leaves the account as it is.
   exe: { ssh_key: "", secret: "", app: "sbx", placement: "standalone", pool: "", disk: "", llm: "" },
+  // AWS Nitro Sandboxes as the sandbox provider. `region` says where; the rest are the names the
+  // recommended setup (infra/nitro) uses, to be changed only for a cluster set up another way:
+  // "" is that name.
+  nitro: {
+    region: "", aws_profile: "", app: "sbx", cluster: "sbx", namespace: "", runtime_class: "isolated-sandbox", storage_class: "",
+    sidecar_service_account: "", ecr_repo: "", disk_gib: 30, platform: "linux/arm64", kubeconfig: "", kube_context: "",
+  },
   sandbox: {
     // "auto": match the T3 desktop app on the broker host. Or pin an exact npm version of `t3`.
     t3_version: "auto",
@@ -202,6 +210,7 @@ const read = (path: string): Section => {
  */
 export const MACHINE_ONLY: ReadonlyArray<string> = [
   "secrets.profile", "secrets.account", "secrets.keep_hours",
+  "nitro.aws_profile", "nitro.kubeconfig", "nitro.kube_context",
   "models.anthropic_base_url", "models.openai_base_url", "models.key_secret",
   "opencode.model", "opencode.providers",
   "rex.app", "rex.cli", "rex.icon", "rex.app_relaunch",
@@ -288,14 +297,21 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   }
   const m = c.modal!
   const x = c.exe!
+  const n = c.nitro!
   const hasModal = Boolean(m.profile || m.secret)
   const hasExe = Boolean(x.ssh_key || x.secret)
-  // With credentials for one of them, that is the provider; with both, the profile says which.
-  const which: unknown = c.provider ?? (hasExe && !hasModal ? "exe" : "modal")
-  if (which !== "modal" && which !== "exe") refuse(`provider is "modal" or "exe", not ${JSON.stringify(which)}`)
+  const hasNitro = Boolean(n.region || n.aws_profile)
+  const configured = [hasModal && "modal", hasExe && "exe", hasNitro && "nitro"].filter(Boolean) as string[]
+  // With credentials for one of them, that is the provider; with several, the profile says which.
+  const which: unknown = c.provider ?? (configured.length === 1 ? configured[0]! : "modal")
+  if (which !== "modal" && which !== "exe" && which !== "nitro") refuse(`provider is "modal", "exe" or "nitro", not ${JSON.stringify(which)}`)
+  if (c.provider === undefined && hasNitro && configured.length > 1) {
+    refuse(`has settings for several providers (${configured.join(", ")}): say which runs its sandboxes, [profiles.${name}] provider = "modal", "exe" or "nitro"`)
+  }
   if (c.provider === undefined && hasModal && hasExe) refuse(`has credentials for both Modal and exe.dev: say which runs its sandboxes, [profiles.${name}] provider = "modal" or provider = "exe"`)
   if (which === "modal" && !hasModal) refuse(`needs Modal credentials: [profiles.${name}.modal] profile = "<a profile in ~/.modal.toml>", or secret = "<a secret of its secret provider, [secrets]>"`)
   if (which === "exe" && !hasExe) refuse(`needs exe.dev credentials: [profiles.${name}.exe] ssh_key = "<a private key registered with your exe.dev account>", or secret = "<a secret of its secret provider, [secrets]>"`)
+  if (which === "nitro" && !n.region && !process.env.AWS_REGION && !process.env.AWS_DEFAULT_REGION) refuse(`needs the AWS region of its cluster: [profiles.${name}.nitro] region = "us-west-2"`)
   const from = c.secrets!
   if (from.provider !== "aws" && from.provider !== "1password") refuse(`[secrets] provider is "aws" or "1password", not ${JSON.stringify(from.provider)}`)
   if (typeof from.keep_hours !== "number" || !Number.isFinite(from.keep_hours) || from.keep_hours < 0) refuse(`[secrets] keep_hours is a number of hours, 0 or more, not ${JSON.stringify(from.keep_hours)}`)
@@ -332,23 +348,41 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
 
   return {
     provider:
-      which === "exe"
-        ? checked("[exe]", () =>
-            exe({
-              ...(x.ssh_key ? { sshKey: x.ssh_key } : { secret: { from: secretProvider(), name: x.secret } }),
-              app: x.app,
-              placement: x.placement,
-              ...(x.pool ? { pool: x.pool } : {}),
-              ...(x.disk ? { disk: x.disk } : {}),
-              ...(typeof x.llm === "boolean" ? { llm: x.llm } : {}),
+      which === "nitro"
+        ? checked("[nitro]", () =>
+            nitro({
+              ...(n.region ? { region: n.region } : {}),
+              ...(n.aws_profile ? { awsProfile: n.aws_profile } : {}),
+              app: n.app,
+              cluster: n.cluster,
+              ...(n.namespace ? { namespace: n.namespace } : {}),
+              runtimeClass: n.runtime_class,
+              ...(n.storage_class ? { storageClass: n.storage_class } : {}),
+              ...(n.sidecar_service_account ? { sidecarServiceAccount: n.sidecar_service_account } : {}),
+              ...(n.ecr_repo ? { ecrRepo: n.ecr_repo } : {}),
+              diskGiB: n.disk_gib,
+              platform: n.platform,
+              ...(n.kubeconfig ? { kubeconfig: n.kubeconfig } : {}),
+              ...(n.kube_context ? { kubeContext: n.kube_context } : {}),
             }),
           )
-        : modal({
-            ...(m.profile ? { profile: m.profile } : { secret: { from: secretProvider(), name: m.secret } }),
-            ...(m.workspace ? { workspace: m.workspace } : {}),
-            environment: m.environment,
-            app: m.app,
-          }),
+        : which === "exe"
+          ? checked("[exe]", () =>
+              exe({
+                ...(x.ssh_key ? { sshKey: x.ssh_key } : { secret: { from: secretProvider(), name: x.secret } }),
+                app: x.app,
+                placement: x.placement,
+                ...(x.pool ? { pool: x.pool } : {}),
+                ...(x.disk ? { disk: x.disk } : {}),
+                ...(typeof x.llm === "boolean" ? { llm: x.llm } : {}),
+              }),
+            )
+          : modal({
+              ...(m.profile ? { profile: m.profile } : { secret: { from: secretProvider(), name: m.secret } }),
+              ...(m.workspace ? { workspace: m.workspace } : {}),
+              environment: m.environment,
+              app: m.app,
+            }),
     plugins: [
       tailnet &&
         tailscale({

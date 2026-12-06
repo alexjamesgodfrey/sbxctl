@@ -7,7 +7,7 @@
  * sandbox itself (its name, repo and snapshots) is the engine's to keep, in state.ts.
  */
 import { Context, Data, type Effect, type Layer } from "effect"
-import type { Capability, ExecResult, ImageSpec, SandboxSpec } from "./plugin.ts"
+import type { Capability, ExecResult, Finding, ImageSpec, SandboxSpec } from "./plugin.ts"
 
 /** A failure with a message meant for the person running the command. */
 export class SbxError extends Data.TaggedError("SbxError")<{ readonly message: string; readonly cause?: unknown }> {}
@@ -53,7 +53,9 @@ export interface ProviderInstance {
   /** Public URL of a published port (capability `tunnels`). */
   readonly tunnelUrl: (port: number) => Effect.Effect<string, SbxError>
   /** A token for one client through the provider's proxy to `port` (capability `connectTokens`).
-   * The client sends it as `Bearer <token>` in `header` (default `Authorization`). */
+   * The client sends it as `Bearer <token>` in `header` (default `Authorization`). A token that is a
+   * JWT with `exp` may be kept for later connections until then; any other token is good only for
+   * the process that asked (a provider whose way in lives and ends with that process). */
   readonly connectToken: (port: number, metadata: string) => Effect.Effect<{ readonly url: string; readonly token: string; readonly header?: string }, SbxError>
   /** Run a shell command in a sidecar of the instance (capability `sidecars`). */
   readonly sidecarExec: (sidecar: string, command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Effect.Effect<ExecResult, SbxError>
@@ -74,6 +76,12 @@ export interface SandboxProviderShape {
   readonly lifetimeLimit?: boolean
   /** Do the credentials work? */
   readonly check: Effect.Effect<void, SbxError>
+  /**
+   * What `sbx doctor` says about the provider beyond its credentials, asked once those work. For a
+   * provider that runs on something a person sets up first and it never makes itself (a cluster,
+   * say): one finding for each piece, with what to do about a missing one.
+   */
+  readonly doctor?: Effect.Effect<ReadonlyArray<Finding>, SbxError>
   /** True if `create` supports `bootFromStdin` and instances implement `streamBoot`. */
   readonly supportsStdinBoot?: boolean
   readonly create: (request: CreateRequest, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<ProviderInstance, SbxError | NameInUse>
