@@ -40,9 +40,11 @@ export const base = (): SandboxPlugin => ({
     const reposDir = join(ctx.profile.dir, "repos")
     const repos = existsSync(reposDir) ? readdirSync(reposDir).filter((r) => existsSync(join(reposDir, r, "setup.sh"))).sort() : []
     const panes = Object.entries(ctx.settings.repoPanes).filter(([, list]) => list.length)
+    const own = ctx.profile.ownSetup
     return [
-      { level: "info", label: `your setup script: ${existsSync(profile) ? profile : `none (create ${profile})`}` },
-      { level: "info", label: `your repo setup scripts: ${repos.join(", ") || "none"}  (${reposDir}/<repo>/setup.sh); a repo's own is its .sbxctl/setup.sh` },
+      ...(own ? [{ level: "info" as const, label: `setup: ${own}'s own .sbxctl/setup.sh, as checked out in each sandbox, runs on every boot` }] : []),
+      { level: "info", label: `your own setup script (optional): ${existsSync(profile) ? profile : `none; ${profile} would run in every sandbox of the profile`}` },
+      { level: "info", label: `your own repo setup scripts (optional): ${repos.join(", ") || `none; ${reposDir}/<repo>/setup.sh would run in that repo's checkout`}` },
       ...(ctx.settings.ports.length ? [{ level: "info" as const, label: `ports: ${ctx.settings.ports.map((p) => `${p.name} ${p.port}`).join(", ")}` }] : []),
       ...panes.map(([repo, list]): Finding => ({ level: "info", label: `repo panes: ${repo}: ${list.map((p) => p.label).join(", ")}` })),
     ]

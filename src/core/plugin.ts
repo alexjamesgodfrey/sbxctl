@@ -362,6 +362,8 @@ export interface ProfileContext {
     readonly base: string
     /** The base profile's directory on the broker host: your own setup scripts. */
     readonly dir: string
+    /** The repo (its directory under /work) whose own .sbxctl/setup.sh runs in the sandboxes. */
+    readonly ownSetup?: string
     /**
      * Where this machine keeps what it read back from the provider (a certificate, say). A
      * profile can have several providers, each with secrets of its own, so what is kept of one
