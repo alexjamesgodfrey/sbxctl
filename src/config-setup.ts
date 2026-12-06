@@ -6,10 +6,9 @@
  * and says so.
  */
 import { spawnSync } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, readSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
-import { createInterface } from "node:readline/promises"
 import { parse, stringify } from "smol-toml"
 import { CONFIG_DIR } from "./core/host.ts"
 import { selfCommand } from "./core/self.ts"
@@ -70,6 +69,31 @@ const modalProfiles = (): string[] => {
   }
 }
 
+/**
+ * One line typed at the terminal, read with plain blocking reads: Bun's readline cannot watch
+ * /dev/tty on macOS (kqueue refuses it), and that is stdin when the install script starts this.
+ * Null at the end of input.
+ */
+const readLine = (): string | null => {
+  const bytes: number[] = []
+  const one = Buffer.alloc(1)
+  for (;;) {
+    let n: number
+    try {
+      n = readSync(0, one, 0, 1, null)
+    } catch (cause) {
+      if ((cause as { code?: string }).code === "EAGAIN") {
+        Bun.sleepSync(20)
+        continue
+      }
+      throw cause
+    }
+    if (n === 0) return bytes.length ? Buffer.from(bytes).toString("utf8") : null
+    if (one[0] === 10) return Buffer.from(bytes).toString("utf8").replace(/\r$/, "")
+    bytes.push(one[0]!)
+  }
+}
+
 /** The person's config.toml as data, or empty. */
 const mine = (): Section => {
   const file = join(CONFIG_DIR, "config.toml")
@@ -80,6 +104,9 @@ const mine = (): Section => {
     return {}
   }
 }
+
+/** The input ended (Ctrl-D) before the questions did. */
+class Ended extends Error {}
 
 export const runConfigSetup = async (prog: string, args: string[]): Promise<number> => {
   if (args.length) {
@@ -93,10 +120,11 @@ export const runConfigSetup = async (prog: string, args: string[]): Promise<numb
     )
     return 1
   }
-  const rl = createInterface({ input: process.stdin, output: process.stderr })
   const ask = async (question: string, fallback = "") => {
-    const answer = (await rl.question(`${question}${fallback ? dim(` [${fallback}]`) : ""} `)).trim()
-    return answer || fallback
+    process.stderr.write(`${question}${fallback ? dim(` [${fallback}]`) : ""} `)
+    const line = readLine()
+    if (line === null) throw new Ended()
+    return line.trim() || fallback
   }
   const yes = async (question: string, fallback: boolean) => {
     for (;;) {
@@ -157,8 +185,11 @@ export const runConfigSetup = async (prog: string, args: string[]): Promise<numb
     out(`  ${prog} tui                all of it on one screen`)
     out(`  ${prog} config setup       this again, to add more`)
     return 0
-  } finally {
-    rl.close()
+  } catch (cause) {
+    if (!(cause instanceof Ended)) throw cause
+    out()
+    out("Stopped. What was answered is done; `" + prog + " config setup` again carries on.")
+    return 1
   }
 
   /** `config import` of a file the person names. The profiles it added. */
