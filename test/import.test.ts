@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } fro
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { parse } from "smol-toml"
-import { withImported } from "../src/core/toml.ts"
+import { withDefault, withImported } from "../src/core/toml.ts"
 
 const TEAM = `# The team's sandboxes. Run ./sbx in the repo.
 default_profile = "team"
@@ -71,6 +71,15 @@ describe("importing a configuration", () => {
     expect((parse(made.text) as any).profiles.team.sandbox).toEqual({ ports: [{ name: "web", port: 3000 }], repo: "acme/app", repo_setup: true })
     expect(made.notes).toEqual([])
     expect(() => withImported("", TEAM, false, "not a repo")).toThrow('--repo is "owner/name"')
+  })
+
+  test("a repo's own config that names its repo is taken as that repo's, without --repo", () => {
+    const made = withImported("", TEAM.replace("[profiles.team.sandbox]\n", '[profiles.team.sandbox]\nrepo = "acme/app"\n'))
+    expect((parse(made.text) as any).profiles.team.sandbox).toMatchObject({ repo: "acme/app", repo_setup: true })
+    expect(made.notes.join("\n")).toContain("team is the profile of the repo acme/app")
+    // A file that is not a repo's (no pin) only gets the repo as its default one.
+    const plain = withImported("", '[profiles.p.modal]\nsecret = "x"\n\n[profiles.p.sandbox]\nrepo = "acme/app"\n')
+    expect((parse(plain.text) as any).profiles.p.sandbox).toEqual({ repo: "acme/app" })
   })
 
   test("a profile the person has already is refused, or replaced when asked", () => {
@@ -170,5 +179,49 @@ describe("sbx config import", () => {
     const missing = sbx(["config", "import", join(home, "nope.toml")])
     expect(missing.code).toBe(1)
     expect(missing.stderr).toContain("there is no file")
+  })
+})
+
+describe("the default profile", () => {
+  test("is changed in place, or added before the first table, after the opening comments", () => {
+    expect(withDefault(MINE, "team")).toBe(MINE.replace('default_profile = "own"', 'default_profile = "team"'))
+    const none = "# mine\n\n[profiles.own.modal]\nprofile = \"me\"\n"
+    const out = withDefault(none, "own")
+    expect(out.startsWith('# mine\n\ndefault_profile = "own"\n')).toBe(true)
+    expect((parse(out) as any).default_profile).toBe("own")
+    expect(withDefault("", "own")).toBe('default_profile = "own"\n')
+  })
+})
+
+describe("sbx profile default and sbx config setup", () => {
+  const home = mkdtempSync(join(tmpdir(), "sbx-default-"))
+  const config = join(home, "config")
+  const sbx = (args: string[]) => {
+    const r = spawnSync(process.execPath, [resolve(import.meta.dir, "..", "src", "cli.ts"), ...args], {
+      cwd: home, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      env: { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: config, SBX_STATE_DIR: join(home, "state"), SBX_NO_PIN: "1", SBXCTL_PROG: "sbx" },
+    })
+    return { code: r.status, stdout: r.stdout, stderr: r.stderr }
+  }
+
+  test("profile default sets it, keeps a copy, and refuses a profile that is not there", () => {
+    const file = join(home, "two.toml")
+    writeFileSync(file, '[profiles.a.modal]\nsecret = "x"\n[profiles.a.ssh]\nenabled = true\n\n[profiles.b.modal]\nsecret = "y"\n[profiles.b.ssh]\nenabled = true\n')
+    expect(sbx(["config", "import", file]).code).toBe(0)
+    const r = sbx(["profile", "default", "b", "--json"])
+    expect(r.code).toBe(0)
+    expect(JSON.parse(r.stdout)).toMatchObject({ defaultProfile: "b", changed: true })
+    expect(JSON.parse(sbx(["profile", "ls", "--json"]).stdout).defaultProfile).toBe("b")
+    expect(JSON.parse(sbx(["profile", "default", "b", "--json"]).stdout).changed).toBe(false)
+    const missing = sbx(["profile", "default", "nope"])
+    expect(missing.code).toBe(1)
+    expect(missing.stderr).toContain("no profile called nope")
+  })
+
+  test("config setup asks only a person at a terminal, and names the commands that do the same", () => {
+    const r = sbx(["config", "setup"])
+    expect(r.code).toBe(1)
+    expect(r.stderr).toContain("config import FILE")
+    expect(r.stderr).toContain("profile default NAME")
   })
 })

@@ -32,7 +32,7 @@ export const awsSecrets = (options: AwsSecretsOptions = {}, overrides: SecretsOv
       const out = await run("aws", options.profile ? [...args, "--profile", options.profile] : args, { timeoutMs: 60_000 })
       if (out.timedOut) throw new Error("the aws CLI did not answer within a minute")
       if (out.code === -1) throw new Error(`it is read with the aws CLI, which didn't start (${lastLine(out.stderr) || "is it installed?"})`)
-      if (out.code !== 0) throw new Error(`${lastLine(out.stderr) || `aws exited ${out.code}`}. Sign in to AWS first (aws login, SSO or AWS_PROFILE)`)
+      if (out.code !== 0) throw new Error(`${lastLine(out.stderr) || `aws exited ${out.code}`}. ${signIn(options.profile)}`)
       let value: unknown
       try {
         value = JSON.parse(out.stdout)
@@ -44,3 +44,12 @@ export const awsSecrets = (options: AwsSecretsOptions = {}, overrides: SecretsOv
     },
   }
 }
+
+/**
+ * What to do when the aws CLI could not read: sign in with the AWS profile that was used, or
+ * name another in the profile's secrets.profile.
+ */
+export const signIn = (profile: string | undefined) =>
+  profile
+    ? `Sign in with the AWS profile ${profile} (\`aws sso login --profile ${profile}\`), or name the one you use: \`sbx profile set PROFILE secrets.profile <yours>\``
+    : "Sign in to AWS with your default profile (`aws sso login`), or name the one you use: `sbx profile set PROFILE secrets.profile <yours>` (an AWS profile in ~/.aws/config)"

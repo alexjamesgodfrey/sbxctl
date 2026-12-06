@@ -10,6 +10,7 @@
 
 macOS and Linux. It puts `sbx` and `sbxctl` in ~/.sbx/bin and adds that directory to PATH in the
 shell's startup file, so a shell started before it needs `export PATH="$HOME/.sbx/bin:$PATH"`.
+Without a terminal it asks nothing.
 Run it when the person asked for sbx to be installed or set up. It writes nothing into any coding
 agent's configuration.
 
@@ -25,8 +26,9 @@ Everything else is in that guide, which matches the installed version. Follow it
     sbx config import FILE --json        # a teammate's profiles, added to the person's
     sbx doctor --json                    # what is still needed, and by whom
 
-A repo's own `.sbxctl/config.toml` (it pins sbxctl with `sbxctl = "<commit>"`) is imported with
-`--repo OWNER/NAME`. The guide's task "Set up a configuration someone gave the person" has the rest.
+Do not run `sbx config setup`: it asks a person questions, and the commands above do the same.
+A repo's own `.sbxctl/config.toml` (it pins sbxctl with `sbxctl = "<commit>"`) that does not
+name its repo is imported with `--repo OWNER/NAME`. The guide's task "Set up a configuration someone gave the person" has the rest.
 
 ## Links
 

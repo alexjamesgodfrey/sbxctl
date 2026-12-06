@@ -17,7 +17,7 @@ import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
 import { profilesOf, sandboxReport, type ProfileInfo } from "./core/report.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
-import { earlierNames, MACHINE_ONLY, todaysName, withImported, withoutProfile, withSetting } from "./core/toml.ts"
+import { earlierNames, MACHINE_ONLY, todaysName, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
 import { releaseHeld } from "./core/shared.ts"
 import { Store } from "./core/state.ts"
 
@@ -160,6 +160,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   // Also before it is loaded: these are what say why it does not load.
   if (command === "config") {
     const [action, ...more] = rest
+    // Questions for a person at a terminal, each answer an sbx command (config-setup.ts).
+    if (action === "setup") return (await import("./config-setup.ts")).runConfigSetup(prog, more)
     // A configuration someone gave the person: its profiles added to theirs.
     if (action === "import") {
       const given = parseArgs({ args: more, options: { json: { type: "boolean" }, replace: { type: "boolean" }, "dry-run": { type: "boolean" }, repo: { type: "string" } }, allowPositionals: true, strict: true })
@@ -221,7 +223,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       }
       return report.ok ? 0 : 1
     }
-    throw fail(`usage: ${prog} config path [--json] | ${prog} config check [--json] | ${prog} config import FILE [--repo R] [--replace] [--dry-run] [--json]`)
+    throw fail(`usage: ${prog} config path [--json] | ${prog} config check [--json] | ${prog} config import FILE [--repo R] [--replace] [--dry-run] [--json] | ${prog} config setup`)
   }
 
   // Every command there is. With a configuration, also those of the profile's plugins.
@@ -475,6 +477,24 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (json) printJson({ profile: name, setting: key, value: now, changed: true, file: path, ...(copy ? { copy } : {}) })
         return 0
       }
+      if (action === "default" && name) {
+        if (!root.names.includes(name)) throw fail(`no profile called ${name} (see \`${prog} profile ls\`)`)
+        const user = await loadUser()
+        if (user && !user.path.endsWith(".toml")) throw fail(`your configuration is code (${user.path}): set its default there`)
+        const path = user?.path ?? join(CONFIG_DIR, "config.toml")
+        const before = existsSync(path) ? readFileSync(path, "utf8") : ""
+        const after = withDefault(before, name)
+        const changed = after !== before
+        let copy: string | undefined
+        if (changed) {
+          mkdirSync(dirname(path), { recursive: true })
+          copy = before ? keepCopy(path, before) : undefined
+          writeFileSync(path, after, { mode: 0o600 })
+        }
+        say(changed ? `${name} is the default profile (in ${path})` : `${name} was the default profile already`)
+        if (json) printJson({ defaultProfile: name, changed, file: path, ...(copy ? { copy } : {}) })
+        return 0
+      }
       if (action === "rm" && name) {
         let fromRepo: string | undefined
         try {
@@ -504,7 +524,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (json) printJson({ removed: name, file: user.path, copy: backup })
         return 0
       }
-      throw fail(`usage: ${prog} profile ls | show NAME | settings NAME | set NAME SECTION.KEY VALUE | unset NAME SECTION.KEY | rm NAME`)
+      throw fail(`usage: ${prog} profile ls | show NAME | settings NAME | set NAME SECTION.KEY VALUE | unset NAME SECTION.KEY | default NAME | rm NAME`)
     }
   }
 

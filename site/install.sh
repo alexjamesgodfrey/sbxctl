@@ -5,12 +5,14 @@
 #
 # It downloads the release for this machine from GitHub (github.com/alexjamesgodfrey/sbxctl),
 # checks it against the release's SHA256SUMS, puts it at ~/.sbx/bin/sbx (with `sbxctl` beside it)
-# and adds that directory to PATH in your shell's startup file. Nothing else: no configuration,
-# nothing in any coding agent. Running it again updates sbx.
+# and adds that directory to PATH in your shell's startup file. Then, at a terminal and with no
+# configuration yet, it starts `sbx config setup`, which asks for a teammate's configuration and
+# your sign-ins. It writes nothing into any coding agent. Running it again updates sbx.
 #
 #   SBX_VERSION=v0.3.0         a given release instead of the latest
 #   SBX_INSTALL=~/somewhere    install into somewhere/bin instead of ~/.sbx/bin
 #   SBX_NO_MODIFY_PATH=1       leave the shell's startup files alone
+#   SBX_NO_SETUP=1             do not start `sbx config setup`
 set -euo pipefail
 
 repo=alexjamesgodfrey/sbxctl
@@ -94,8 +96,17 @@ if on_path && [ -n "$other" ] && [ "$other" != "$bin_dir/sbx" ]; then
   say "Note: $other comes before $bin_dir on PATH, so \`sbx\` runs that one"
 fi
 
+# The configuration: asked for when there is none, of a person at a terminal. `curl | bash` reads
+# the script from stdin, so the questions are read from the terminal itself.
+config_dir=${SBX_CONFIG_DIR:-$HOME/.config/sbx}
+if [ ! -e "$config_dir/config.toml" ] && [ ! -e "$config_dir/sbxctl.config.ts" ] && [ "${SBX_NO_SETUP:-}" != 1 ] \
+  && [ -t 2 ] && { : </dev/tty; } 2>/dev/null; then
+  SBX_NO_PIN=1 "$bin_dir/sbx" config setup </dev/tty || say "Run \`sbx config setup\` again whenever you like."
+  exit 0
+fi
+
 say ""
 say "Next:"
-say "  sbx config path      where your configuration goes (~/.config/sbx/config.toml)"
+say "  sbx config setup     add a teammate's configuration, your sign-ins, a profile"
 say "  sbx doctor           whether a profile is ready"
 say "  sbx skill show       the guide for coding agents (\`sbx skill setup\` installs it, when you want that)"

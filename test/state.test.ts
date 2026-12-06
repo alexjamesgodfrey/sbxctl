@@ -136,7 +136,7 @@ describe("aws: a DynamoDB table", () => {
     const ok = async () => ({ code: 0, stdout: JSON.stringify(signedIn), stderr: "" })
     await expect(awsState({ region: "eu-west-1" }, { fetch: dynamo.fetch, run: ok }).get("x")).rejects.toThrow("there is no table sbx-state in eu-west-1. Make it once, as someone allowed to: sbx state setup")
     const out = awsState({ region: "eu-west-1" }, { fetch: dynamo.fetch, run: async () => ({ code: 255, stdout: "", stderr: "Error loading SSO Token: Token for work does not exist" }) })
-    await expect(out.get("x")).rejects.toThrow("Error loading SSO Token: Token for work does not exist. Sign in to AWS first (aws login, SSO or AWS_PROFILE)")
+    await expect(out.get("x")).rejects.toThrow("Error loading SSO Token: Token for work does not exist. Sign in to AWS with your default profile")
     const none = awsState({ region: "eu-west-1" }, { fetch: dynamo.fetch, run: async () => ({ code: -1, stdout: "", stderr: "spawn aws ENOENT" }) })
     await expect(none.get("x")).rejects.toThrow("it is reached with your AWS sign-in, through the aws CLI, which didn't start (spawn aws ENOENT)")
   })

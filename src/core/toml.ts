@@ -749,7 +749,8 @@ export interface Imported {
  * has none. A profile the person already has is refused unless `replace`. With `repo`, the
  * given file is that repo's own config: its profiles get the repo as their main repo, and the
  * repo's own `.sbxctl/setup.sh` runs in their sandboxes (sandbox.repo_setup), as it would where
- * the repo is checked out and trusted. Throws, saying why, when the given file is not a
+ * the repo is checked out and trusted. A repo's own config (one that pins sbxctl) that names its
+ * repo in sandbox.repo is taken as that repo's without `repo`. Throws, saying why, when the given file is not a
  * configuration or the result would not be valid TOML.
  */
 export const withImported = (current: string, given: string, replace = false, repo?: string): Imported => {
@@ -762,7 +763,9 @@ export const withImported = (current: string, given: string, replace = false, re
   const dropped: string[] = []
   const notes: string[] = []
   if (repo !== undefined && !/^[\w.-]+\/[\w.-]+$/.test(repo) && !/^(https?:\/\/|git@|ssh:\/\/)/.test(repo)) throw new Error(`--repo is "owner/name" on GitHub or a git URL, not ${JSON.stringify(repo)}`)
-  if (repo === undefined && "sbxctl" in file) notes.push("it pins sbxctl, so it is likely a repo's own .sbxctl/config.toml, in which the repo is implied: with --repo OWNER/NAME its sandboxes get that repo and run its .sbxctl/setup.sh")
+  // A repo's own config pins sbxctl. Its profiles are that repo's: the repo it names
+  // (sandbox.repo), or the one given with --repo.
+  const pinned = "sbxctl" in file
   for (const key of Object.keys(file)) {
     if (key === "sbxctl") dropped.push(`sbxctl = "${String(file.sbxctl)}": a repo's pin of sbxctl, which only means something in that repo`)
     else if (!["profiles", "defaults", "default_profile"].includes(key)) throw new Error(`it has ${key} at its top level, which a configuration does not: it should have [profiles.NAME.SECTION] tables, and may have [defaults.SECTION] and default_profile`)
@@ -815,7 +818,14 @@ export const withImported = (current: string, given: string, replace = false, re
       const inherited = isTable(before.defaults) ? isolate(before.defaults, profile, { ...DEFAULTS, shared: false }, "") : []
       if (inherited.length) notes.push(`${name} also takes ${inherited.join(", ")} from your [defaults], which have no built-in value to set it back to`)
     }
-    if (repo !== undefined) profile = merge(profile, { sandbox: { repo, repo_setup: true } })
+    const named = isTable(profile.sandbox) && typeof profile.sandbox.repo === "string" && profile.sandbox.repo ? profile.sandbox.repo : undefined
+    const itsRepo = repo ?? (pinned ? named : undefined)
+    if (itsRepo !== undefined) {
+      profile = merge(profile, { sandbox: { repo: itsRepo, repo_setup: true } })
+      if (repo === undefined) notes.push(`${name} is the profile of the repo ${itsRepo}, which its config names: its sandboxes get that repo, and run its .sbxctl/setup.sh`)
+    } else if (pinned) {
+      notes.push(`it pins sbxctl, so it is a repo's own .sbxctl/config.toml, and it does not say which repo: with --repo OWNER/NAME the sandboxes of ${name} get that repo and run its .sbxctl/setup.sh`)
+    }
     return `# ---- ${name}: imported ${date}\n${stringify({ profiles: { [name]: profile } }).trim()}\n`
   })
   text = `${text.replace(/\s*$/, "")}${text.trim() ? "\n\n" : ""}${added.join("\n")}`
@@ -829,4 +839,28 @@ export const withImported = (current: string, given: string, replace = false, re
   if (had !== null && wanted !== null && wanted !== had) dropped.push(`default_profile = "${wanted}": yours stays ${had} (\`sbx profile ls\`; edit default_profile in the file to change it)`)
   parse(text)
   return { text: text.endsWith("\n") ? text : `${text}\n`, profiles: names, replaced: there, defaultProfile: final, defaultSet, dropped, notes }
+}
+
+/**
+ * A `config.toml` with `name` as its default profile, as text: the `default_profile` line is
+ * changed in place, or added before the first table. Throws when the result isn't valid TOML.
+ */
+export const withDefault = (text: string, name: string): string => {
+  const line = `default_profile = ${JSON.stringify(name)}`
+  const lines = text.split("\n")
+  const firstTable = lines.findIndex((l) => /^\s*\[/.test(l))
+  const top = firstTable < 0 ? lines.length : firstTable
+  const at = lines.findIndex((l, i) => i < top && /^\s*default_profile\s*=/.test(l))
+  if (at >= 0) {
+    const comment = /(\s+#[^"'\n]*)$/.exec(lines[at]!)?.[1] ?? ""
+    lines[at] = `${line}${comment}`
+  } else {
+    // After the comments that open the file, if it starts with some.
+    let i = 0
+    while (i < top && /^\s*#/.test(lines[i]!)) i++
+    lines.splice(i, 0, ...(i > 0 ? ["", line] : [line]), ...(lines.length > i && lines[i]!.trim() ? [""] : []))
+  }
+  const out = lines.join("\n")
+  parse(out)
+  return out.endsWith("\n") ? out : `${out}\n`
 }
