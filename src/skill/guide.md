@@ -10,11 +10,12 @@ read or change its configuration.
   It is **awake** (running, and billed) or **asleep** (stopped, its disk kept as a snapshot, which
   costs next to nothing). Waking takes seconds and brings back everything on disk. Processes do
   not survive a sleep.
-- **A profile** is one work context: the account sandboxes run in (Modal or exe.dev; or local
+- **A profile** is one work context: the account sandboxes run in (Modal, exe.dev or AWS Nitro Sandboxes; or local
   Docker, where a sandbox is a container on this machine and nothing is billed), how they are
   reached (Tailscale or ssh), credentials and settings. Every sandbox belongs
   to one profile. A command on an existing sandbox uses that sandbox's profile; a new sandbox goes
-  into `-p PROFILE`, else the default profile.
+  into `-p PROFILE`, else the default profile. A profile runs on one provider, so choosing where a new
+  sandbox runs is choosing its profile: `sbx profile ls` shows each profile's provider.
 - **The broker host** is the machine `sbx` runs on, usually the person's own computer. It holds the
   configuration, the list of sandboxes and the provider's credentials. `sbx` is not installed
   inside sandboxes.

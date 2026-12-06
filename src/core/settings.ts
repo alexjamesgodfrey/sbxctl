@@ -32,6 +32,20 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "exe.disk": "disk size of a sandbox's VM, e.g. \"50GB\"; \"\" is the account's default",
   "exe.llm": "exe.dev's model gateway: false takes it off every VM of the account, true gives it to each sandbox, \"\" leaves the account as it is",
 
+  "nitro.region": "the AWS region of the cluster sandboxes run on. This (or aws_profile) makes AWS Nitro Sandboxes the provider. Everything else in [nitro] is a name the setup (infra/nitro) uses, to change only for a cluster set up another way",
+  "nitro.aws_profile": "AWS credentials: a profile of the aws CLI on this machine; \"\" is the CLI's default credentials",
+  "nitro.app": "groups the profile's sandboxes, secrets and registry; names the namespace",
+  "nitro.cluster": "the EKS cluster: Auto Mode, Kubernetes 1.36 or later",
+  "nitro.namespace": "the Kubernetes namespace everything of the profile is made in; \"\" is app",
+  "nitro.runtime_class": "the RuntimeClass that puts a pod in a Nitro Sandbox",
+  "nitro.storage_class": "the StorageClass of a sandbox's disk; \"\" is the setup's (app, with sbx- before it if it has none)",
+  "nitro.sidecar_service_account": "the service account a sidecar signs in to AWS as; \"\" is the setup's (<prefix>-sidecar). The AWS role's trust policy names it: change with care",
+  "nitro.ecr_repo": "the ECR repository sandbox images are pushed to; \"\" is the setup's (<prefix>-images)",
+  "nitro.disk_gib": "the size of a new sandbox's disk, in GiB",
+  "nitro.platform": "what images are built for and the nodes they run on: \"linux/arm64\" (the setup's nodes) or \"linux/amd64\"",
+  "nitro.kubeconfig": "a kubeconfig file to reach the cluster with, as it is; \"\" lets sbx sign in with the AWS credential",
+  "nitro.kube_context": "the context of that kubeconfig to use; \"\" is its current one",
+
   "sandbox.t3_version": "the T3 server in sandboxes: \"auto\" matches the T3 desktop app on this machine, or an exact npm version of t3",
   "sandbox.cpu": "CPUs of a sandbox",
   "sandbox.memory": "memory of a sandbox, in MiB",
@@ -143,7 +157,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
 export const PROFILE_KEYS: Readonly<Record<string, string>> = {
   shared: "true: the profile's sandboxes are kept in the provider's registry, so everyone who uses the profile sees and wakes the same ones",
   extends: "in a repo's config only: the profile of your own that it builds on, which holds the accounts",
-  provider: "\"modal\" or \"exe\": which runs the sandboxes, for a profile that has credentials for both",
+  provider: "\"modal\", \"exe\" or \"nitro\": which runs the sandboxes, for a profile that has settings for more than one",
 }
 
 /** At the top of the file. */

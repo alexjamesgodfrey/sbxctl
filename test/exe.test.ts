@@ -795,7 +795,7 @@ describe("configuration", () => {
     expect(() => profileInput("p", sections(both))).toThrow('has credentials for both Modal and exe.dev: say which runs its sandboxes, [profiles.p] provider = "modal" or provider = "exe"')
     expect(profileInput("p", sections({ ...both, provider: "exe" })).provider!.name).toBe("exe")
     expect(profileInput("p", sections({ ...both, provider: "modal" })).provider!.name).toBe("modal")
-    expect(() => profileInput("p", sections({ ...both, provider: "gcp" }))).toThrow('provider is "modal" or "exe", not "gcp"')
+    expect(() => profileInput("p", sections({ ...both, provider: "gcp" }))).toThrow('provider is "modal", "exe" or "nitro", not "gcp"')
     expect(() => profileInput("p", sections({ modal: { profile: "acme" }, provider: "exe" }))).toThrow("needs exe.dev credentials")
     expect(() => profileInput("p", sections({ exe: { ssh_key: "/dev/null", llm: "no" } }))).toThrow('[exe] llm is true, false or ""')
   })
