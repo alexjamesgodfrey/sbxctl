@@ -110,7 +110,8 @@ export const cloudflareState = (options: CloudflareStateOptions, overrides: Clou
     name: "cloudflare",
     description,
     list: async (prefix) => {
-      const out = await query(`SELECT k, v FROM ${TABLE} WHERE substr(k, 1, ?) = ? ORDER BY k`, [prefix.length, prefix])
+      // SQLite measures the prefix itself: it counts characters, JavaScript's length counts UTF-16 units.
+      const out = await query(`SELECT k, v FROM ${TABLE} WHERE substr(k, 1, length(?)) = ? ORDER BY k`, [prefix, prefix])
       return (out.results ?? []).flatMap((row) => (text(row.k) !== null && text(row.v) !== null ? [{ key: text(row.k)!, value: text(row.v)! }] : []))
     },
     get: async (key) => text((await query(`SELECT v FROM ${TABLE} WHERE k = ?`, [key])).results?.[0]?.v),

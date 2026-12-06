@@ -224,6 +224,16 @@ describe("cloudflare: a D1 database", () => {
     expect(cf.requests.filter((r) => r.startsWith("GET")).length).toBe(4) // two setups, each looking and looking again after
   })
 
+  test("lists by a prefix outside the basic range of Unicode (an emoji)", async () => {
+    const cf = fakeCloudflare()
+    const state = cloudflareState({ accountId: "acct-1", token: { from: holding({ api_token: "cf-token" }).from, name: "t" } }, { fetch: cf.fetch })
+    await state.setup()
+    await state.put("😀/1", "a")
+    await state.put("é/1", "b")
+    expect((await state.list("😀/")).map((e) => e.key)).toEqual(["😀/1"])
+    expect((await state.list("é/")).map((e) => e.key)).toEqual(["é/1"])
+  })
+
   test("a database whose name only starts the same is not taken for it", async () => {
     const cf = fakeCloudflare()
     const state = cloudflareState({ accountId: "acct-1", database: "sbx", token: { from: holding({ api_token: "cf-token" }).from, name: "t" } }, { fetch: cf.fetch })
