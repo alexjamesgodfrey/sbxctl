@@ -19,6 +19,10 @@ bun alchemy plan --stage sbx       # what it would make
 bun alchemy deploy --stage sbx     # under a minute
 ```
 
+Its state is kept in sbx's own Alchemy table, `alchemy-state-sbx`, with the cluster stack's. If you
+deployed this before that table existed, move the stage first, as
+[the cluster stack's README](../nitro/README.md#deploy) says, with `--stack sbx-knowledge`.
+
 | Input | Default | |
 | --- | --- | --- |
 | `SBX_KNOWLEDGE_BUCKET` | `sbx-knowledge-<account id>` | `[knowledge] bucket` |

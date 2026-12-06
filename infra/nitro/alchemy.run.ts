@@ -40,7 +40,7 @@ const KUBERNETES_VERSION = "1.37"
 
 export default Alchemy.Stack(
   "sbx-nitro",
-  { providers: Layer.mergeAll(AWS.providers(), Kubernetes.providers()), state: AWS.state() },
+  { providers: Layer.mergeAll(AWS.providers(), Kubernetes.providers()), state: AWS.state({ name: "sbx" }) },
   Effect.gen(function* () {
     const app = yield* APP
     const clusterName = yield* CLUSTER

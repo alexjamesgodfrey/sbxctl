@@ -29,7 +29,7 @@ const PERSON_TAG = "sbx-person"
 
 export default Alchemy.Stack(
   "sbx-knowledge",
-  { providers: AWS.providers(), state: AWS.state() },
+  { providers: AWS.providers(), state: AWS.state({ name: "sbx" }) },
   Effect.gen(function* () {
     const { accountId, region } = yield* AWS.AWSEnvironment.current
     const bucketName = (yield* BUCKET) || `sbx-knowledge-${accountId}`
