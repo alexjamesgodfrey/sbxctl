@@ -821,6 +821,19 @@ describe("the Codex app", () => {
 })
 
 describe("co-authors", () => {
+  test("[sessions]: off unless turned on, kept in the profile's knowledge store, a directory unless said otherwise", () => {
+    expect(ids(root(BASE).profile("a"))).not.toContain("sessions")
+    expect(ids(root(BASE + "[profiles.a.sessions]\nenabled = true\n").profile("a"))).toContain("sessions")
+    expect(ids(root(BASE + '[profiles.a.sessions]\nenabled = true\n[profiles.a.knowledge]\npath = "/tmp/sbx-knowledge-test"\n').profile("a"))).toContain("sessions")
+    expect(ids(root(BASE + '[profiles.a.sessions]\nenabled = true\n[profiles.a.knowledge]\nbackend = "s3"\nbucket = "team-knowledge"\n').profile("a"))).toContain("sessions")
+    expect(refusal(() => root(BASE + '[profiles.a.sessions]\nenabled = true\n[profiles.a.knowledge]\nbackend = "s3"\n').profile("a"))).toBe(
+      'profile a: [knowledge] bucket is the name of an S3 bucket, not ""',
+    )
+    expect(refusal(() => root(BASE + '[profiles.a.sessions]\nenabled = true\n[profiles.a.knowledge]\nbackend = "efs"\n').profile("a"))).toBe(
+      'profile a: [knowledge] backend is "local" (a directory on this machine) or "s3" (a bucket), not "efs"',
+    )
+  })
+
   test("[coauthors]: off unless turned on, over ssh only, and the same for everyone", async () => {
     const ssh = '[profiles.solo.modal]\nprofile = "m"\n[profiles.solo.ssh]\nenabled = true\n'
     expect(ids(root(ssh).profile("solo"))).not.toContain("coauthors")

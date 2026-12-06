@@ -17,7 +17,7 @@ import { hostAlias, lendWait, paths, ssh, sshDir } from "../src/plugins/ssh/inde
 const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
 process.env.HOME = HOME
 
-const registry = (): Registry => ({ agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [{ name: "t3", port: 3773 }, { name: "rex", port: 7297 }], edge: { domains: [], hosts: [], secrets: [] } })
+const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [{ name: "t3", port: 3773 }, { name: "rex", port: 7297 }], edge: { domains: [], hosts: [], secrets: [] } })
 
 const context = (o: { name?: string; ports?: Array<{ name: string; port: number }>; owner?: string; secrets?: Map<string, Record<string, string>>; said?: string[]; reg?: Registry } = {}): SandboxContext => {
   const secrets = o.secrets ?? new Map()

@@ -14,6 +14,8 @@ import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import config from "./guest/config.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
+import sessions from "./guest/sessions.py" with { type: "text" }
+import sessionsRestore from "./guest/sessions-restore.py" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
 
 /** What OpenCode sends as its key. It is replaced at the egress. */
@@ -84,6 +86,7 @@ export const opencode = (options: OpenCodeOptions = {}): SandboxPlugin => {
     ...(keyed.length ? { requires: ["egress.headerInjection", "secrets"] as const } : {}),
     register: (ctx) => {
       // The TUI takes the welcome prompt with --prompt; its model is the config's default.
+      ctx.registry.sessionSources.push({ harness: "opencode", command: "python3 /run/sbx/sessions.d/opencode.py", restore: "python3 /run/sbx/sessions.d/opencode-restore.py" })
       ctx.registry.agents.push({ id: "opencode", name: "OpenCode", command: "opencode --prompt", ...(model ? { model } : {}) })
     },
     doctor: async (ctx): Promise<Finding[]> =>
@@ -142,6 +145,8 @@ export const opencode = (options: OpenCodeOptions = {}): SandboxPlugin => {
         { path: "/run/sbx/opencode/config.sh", content: config, mode: "700" },
         // For people's own accounts (plugins/ssh).
         { path: "/run/sbx/person.d/opencode.sh", content: person },
+        { path: "/run/sbx/sessions.d/opencode.py", content: sessions },
+        { path: "/run/sbx/sessions.d/opencode-restore.py", content: sessionsRestore },
       ],
       steps: [
         { kind: "boot", order: 27, name: "opencode", script: boot },

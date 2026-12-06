@@ -18,7 +18,7 @@ import { coauthors } from "../src/plugins/coauthors/index.ts"
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-coauthors-test-")))
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 
-const ctx = { sandbox: { name: "api" }, registry: { agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } } } as unknown as SandboxContext
+const ctx = { sandbox: { name: "api" }, registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } } } as unknown as SandboxContext
 const plugin = coauthors()
 const guest = plugin.guest!(ctx) as GuestContribution
 /**

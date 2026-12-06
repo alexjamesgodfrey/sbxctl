@@ -119,7 +119,7 @@ with what to write instead.
 Everything else has a default. These are on unless turned off: Claude Code (`[claude]`),
 Codex (`[codex]`), Google Antigravity (`[antigravity]`), Neovim with lazygit (`[editor] lazyvim`), T3 (`[t3]`), Rex (`[rex]`), idle
 sleep (`[sleep]`). These are off unless turned on: `[github]`, `[aws]`, `[browse]`, the Codex
-desktop app (`[codex_app]`), co-author trailers (`[coauthors]`), Docker (`[sandbox] docker`),
+desktop app (`[codex_app]`), co-author trailers (`[coauthors]`), Docker (`[sandbox] docker`), stored sessions (`[sessions]`),
 OpenCode (`[opencode]`).
 
 Some settings had another name before: `agents.codex` is `codex.enabled` now, `agents.claude` is

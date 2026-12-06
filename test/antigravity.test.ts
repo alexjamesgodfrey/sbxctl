@@ -16,7 +16,7 @@ const TMP = mkdtempSync(join(tmpdir(), "sbx-antigravity-test-"))
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 const hasJq = spawnSync("jq", ["--version"]).status === 0
 
-const registry = (agents: AgentInfo[] = []): Registry => ({ agents, mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } })
+const registry = (agents: AgentInfo[] = []): Registry => ({ agents, sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } })
 const guest = (plugin: SandboxPlugin, reg: Registry = registry()) => plugin.guest!({ registry: reg, sandbox: { name: "api" } } as never) as GuestContribution
 const step = (kind: string) => guest(antigravity()).steps!.find((s) => s.kind === kind)!.script
 /** The agent as the plugin announces it. */

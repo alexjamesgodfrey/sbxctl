@@ -258,6 +258,16 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
   then `sbx sleep t1 && sbx up t1`. `sbx logs t1 -n 200` shows `codex is no longer enabled; cleaning up`,
   `sbx run t1 -- 'command -v codex || echo gone'` prints `gone`, and its T3 provider and Rex pane are
   off. Turn it back on, sleep and wake: `codex` is back.
+- **Sessions:** set `[profiles.P.sessions] enabled = true`, then `sbx sleep t1 && sbx up t1`. The sleep says
+  `sessions: stored N from t1 (…)`; `sbx sessions ls` lists T3's threads and the agents' own sessions,
+  `sbx sessions search hello` finds the first-boot ones, `sbx sessions show ID` prints one. They are files
+  under `~/.local/state/sbx/knowledge/v1/repos/<owner>/<name>/people/<you>/sessions/`, and still there
+  after `sbx rm t1`. In the sandbox, `ls /var/lib/sbx/knowledge/sessions` has them too, and
+  `sbx run t1 -- 'cd /work/Hello-World && claude mcp list'` shows `sessions … Connected`. Make a second
+  sandbox of the same repo: it has the first one's sessions from its first boot, and
+  `sbx sessions restore ID t2` on a Claude session answers `claude --resume ID`.
+  With a bucket (`infra/knowledge`, then `[knowledge] backend = "s3"`, `bucket`): the same, and
+  `aws s3 ls s3://BUCKET/v1/ --recursive` lists them.
 - **Antigravity** (on unless `[antigravity] enabled = false`): the first `sbx up` of a new sandbox ends with
   `Antigravity is installed but not signed in…`, and T3 has no "Hello from Antigravity" thread.
   `sbx run t1 -- 'agy --version'` prints a version, and

@@ -9,6 +9,7 @@ import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import mcp from "./guest/mcp.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
+import sessions from "./guest/sessions.py" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
 
 export interface CodexOptions {
@@ -32,6 +33,7 @@ export const codex = (options: CodexOptions = {}): SandboxPlugin => {
     kind: "harness",
     ...(auth === "api-key" ? { requires: ["egress.headerInjection", "secrets"] as const } : {}),
     register: (ctx) => {
+      ctx.registry.sessionSources.push({ harness: "codex", command: "python3 /run/sbx/sessions.d/codex.py" })
       ctx.registry.agents.push({ id: "codex", name: "Codex", command: `codex -m ${model}`, model })
     },
     doctor: async (ctx): Promise<Finding[]> => {
@@ -64,6 +66,7 @@ export const codex = (options: CodexOptions = {}): SandboxPlugin => {
       // For people's own accounts (plugins/ssh).
       files: [
         { path: "/run/sbx/person.d/codex.sh", content: person },
+        { path: "/run/sbx/sessions.d/codex.py", content: sessions },
         // The registry's MCP servers into one config.toml (the boot step and the per-person step run it).
         { path: "/run/sbx/codex/mcp.sh", content: mcp, mode: "700" },
       ],
