@@ -288,7 +288,11 @@ export const lendWait = (quick: number) => (quick ? Math.min(10_000 * quick, 60_
 export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): SandboxPlugin => {
   const relayPort = options.relayPort ?? 2222
   const user = account()
-  const start = overrides.startForwarder ?? startForwarder
+  // With nothing to forward (no T3, no Rex, no published port) there is no forwarder: it would be
+  // a process and an ssh connection per sandbox that carry nothing.
+  const start = (profile: string, sandbox: string, args: string[], proxy: string) => {
+    if (args.length) (overrides.startForwarder ?? startForwarder)(profile, sandbox, args, proxy)
+  }
   const lend = overrides.startLender ?? startLender
   const reachable = overrides.reachable ?? waitForHttp
   const bootedUsers = new Set<string>()
