@@ -99,7 +99,15 @@ const commonDir = (root: string): string => {
   }
 }
 
-/** What a repo's `config.toml` may set and still be trusted once: nothing outside the sandbox. */
+/**
+ * What a repo's `config.toml` may set and still be trusted once: nothing outside the sandbox.
+ *
+ * [cache] is not among them, not even `enabled`. Its volume is kept outside every sandbox and is
+ * where one sandbox leaves things for the next: with it on, what runs in a sandbox of this repo
+ * can put a package or a git object where your later sandboxes take theirs from, and `volume` and
+ * `mount_path` say which of your volumes that is and where it lands. A repo may ask for that, but
+ * a change to it is yours to see first.
+ */
 export const SANDBOX_ONLY = ["extends", "shared", "sandbox", "repo", "preview", "sleep", "welcome", "agents", "claude", "antigravity", "coauthors"]
 /** Sections of which only these keys stay inside the sandbox: [codex] auth and secret say which
  * of your provider's secrets is added to requests to OpenAI, [opencode] providers which keys go

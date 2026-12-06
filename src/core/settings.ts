@@ -152,6 +152,12 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "coauthors.enabled": "a commit made by the sandbox's shared account (T3, Rex, an agent) names the people connected at that moment, each in a Co-authored-by trailer; needs [ssh]",
 
+  "cache.enabled": "a cache that outlives sandboxes: a volume of the provider's, mounted into every sandbox, so a new one installs and clones from what an earlier one fetched. Each person's sandboxes use a part of it of their own (users/<account>). Modal and local Docker have volumes; exe.dev and Nitro refuse it",
+  "cache.volume": "the volume's name at the provider; made the first time a sandbox asks for it, and left there by `sbx rm`",
+  "cache.mount_path": "where the volume is mounted in a sandbox",
+  "cache.git_mirrors": "keep a bare mirror of each of the sandbox's repos in it, refreshed after a boot; a new sandbox's clone borrows from it and still asks the real remote what is current",
+  "cache.pkg_caches": "point uv, pip, npm, pnpm, bun and Go's module cache at it",
+
   "egress.header": "tokens for other services, added outside the sandbox: [[profiles.P.egress.header]] with domain, secret and headers = { Authorization = \"Bearer $TOKEN\" }",
 
   "mcp.servers": "MCP servers for every agent, one table each, [profiles.P.mcp.servers.NAME]: command (with args, env), or url (with headers, and secret to add them outside the sandbox)",

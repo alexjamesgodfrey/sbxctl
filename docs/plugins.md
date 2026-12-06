@@ -27,7 +27,7 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 | --- | --- | --- | --- | --- |
 | How many per profile | one | one, or none | one, or none | any number |
 | What it owns | compute: images, instances, running commands in them, snapshots, secrets | where the sandbox provider's own credentials are kept: a store a team already signs in to | where a shared profile keeps its sandboxes, for everyone who uses it: a profile with one is shared | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
-| Built in | Modal, exe.dev, AWS Nitro Sandboxes, local Docker | AWS Secrets Manager, 1Password | AWS DynamoDB, Cloudflare D1, a SQLite file (one machine) | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, antigravity, opencode, docker, lazyvim, t3, rex, sleep |
+| Built in | Modal, exe.dev, AWS Nitro Sandboxes, local Docker | AWS Secrets Manager, 1Password | AWS DynamoDB, Cloudflare D1, a SQLite file (one machine) | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, antigravity, opencode, cache, docker, lazyvim, t3, rex, sleep |
 | Written with | Effect (a service) | a plain object with one function | a plain object with five functions | plain objects; no Effect needed |
 | Declares | the [capabilities](#capabilities-and-requires) it has | nothing | nothing | the capabilities it `requires`, and what it `needs` from the network |
 
@@ -240,6 +240,7 @@ this way, except Tailscale.
 | `egress` | appended. A rule is `{ domain, headers, secret? }`: set `headers` on HTTPS requests to `domain`. `$NAME` in a header value is a key of the provider secret `secret`. | `egress.headerInjection` (and `secrets`) |
 | `sidecars` | appended. A sidecar is `{ name, image, command, env?, secrets?, identityToken?, memoryMiB, ports? }`: a container next to the sandbox, reachable from it by `name`, with an image of its own (`{ base, steps }`) and secrets only it sees. Name the TCP `ports` the sandbox reaches it on: on exe.dev a sidecar is a VM of its own, and the provider carries the connections to those ports (it refuses a sidecar that names none). | `sidecars`; `sidecars.identity` for `identityToken` |
 | `runtime` | `"vm"` wins over anything else | `runtime.vm` |
+| `volumes` | appended. A mount is `{ name, mountPath, readOnly?, subPath? }`: a persistent volume of the provider's, by name, at an absolute path in the sandbox, optionally only one directory of it (`subPath: "users/ada"`). Two volumes at one path are refused, with both plugins named. | `volumes` |
 | `ports`, `inboundCidrs` | appended: ports the provider publishes, and who may connect | `tunnels` |
 
 The spec never holds a credential. It is printed by `sbx plan --json`, values included, so `env` is for
@@ -249,6 +250,14 @@ an egress rule or a sidecar. sbxctl itself sets `GIT_TERMINAL_PROMPT=0`, `NODE_U
 
 Nothing checks that a plugin returning egress rules declared the capability: without `requires`, the
 profile is accepted and the provider fails later, when it creates the instance. Declare it.
+
+A volume is kept at the provider under its name, outside every sandbox: it is in no snapshot, `sbx rm`
+leaves it, and the next sandbox that asks for the same name finds what the last one wrote. The provider
+makes it the first time it is asked for, and which kind of volume that is belongs to the provider (a
+Modal Volume, a named Docker volume). What is in it is as trustworthy as everything that could write it,
+which in a shared profile is every sandbox that mounts the same part: give each person a `subPath` of
+their own (`account(ctx.sandbox.owner)`, as the cache plugin does), and never run anything from it.
+`sbx plan` lists the mounts.
 
 ### Guest files and steps
 
@@ -335,6 +344,7 @@ The numbers the built-in plugins use, so you can place yours:
 | 10 | aws | AWS hostnames point at the edge sidecar |
 | 20 | tailscale | the tailnet is up, and the registry's `forwards` are reachable |
 | 21 | ssh | sshd and the relay are up; people's accounts are brought up to date (their `/run/sbx/person.d/*.sh` steps) |
+| 22 | cache | the cache volume has its directories |
 | 25 | tailscale-ssh | the second tailnet and its SSH aliases |
 | 29 | coauthors | its hooks, and the `git` that gives them to a commit by the shared account |
 | 30 | docker | dockerd is running, and the containers from before the sleep |
@@ -349,6 +359,7 @@ an agent or T3 must find in place, before 65.
 
 | `post` | | what it does |
 | --- | --- | --- |
+| 7 | cache-mirror | the repos' mirrors on the cache volume are made or fetched, in the background |
 | 8 | lazyvim | Neovim, lazygit and your Neovim config; its plugins install in the background |
 | 10 | setup | the profile's and the repos' setup scripts |
 | 20 | rex-welcome | first boot: the Rex session with the agents and the editor |
@@ -361,6 +372,7 @@ an agent or T3 must find in place, before 65.
 | 20 | rex-panes | Ctrl-C to what the repo panes run |
 | 30 | rex | stops Rex, which saves its sessions |
 | 40 | docker | stops the containers and dockerd |
+| 45 | cache | hands what was written to the cache volume over to it (`sync`) |
 | 50 | tailscale | logs every tailscaled out |
 
 A stop step that needs the network goes before 50.
@@ -400,6 +412,7 @@ plugin's, and these from sbxctl itself:
 | `SBX_REPO`, `SBX_BRANCH` | the main repo's URL and the branch asked for (may be empty) |
 | `SBX_WORKDIR` | the main repo's directory, `/work/<repo>` |
 | `SBX_AGENTS` | ids of the enabled agents, space-separated |
+| `SBX_GIT_MIRROR_DIR` | where bare mirrors of repos are, when a plugin keeps some (the registry's `gitMirror`); unset otherwise |
 | `SBX_WELCOME`, `SBX_WELCOME_PROMPT` | the first-boot welcome: `1` or `0`, and its prompt |
 
 Plugins add their own. The ones most useful to others are `SBX_NETWORK` (`tailscale` or `ssh`),
@@ -447,6 +460,7 @@ and read in any later hook:
 | `editor` | lazyvim | rex: the editor pane of the first-boot layout (given to its steps as `SBX_EDITOR_LABEL` and `SBX_EDITOR_COMMAND`) |
 | `mcpServers` | mcp, browse | claude, codex, antigravity, opencode: each writes them into its own configuration, for root and for every person. Also given to guest steps as `/run/sbx/mcp.json`. |
 | `lends` | browse | ssh: what a person's own machine lends a sandbox, carried to a socket of that person's in it |
+| `gitMirror` | cache | base: `{ dir }`, a directory in the sandbox with bare mirrors of repos, `<dir>/<name>.git` (the name is the repo's URL without the scheme, a user and `.git`, with `_` for anything but letters, digits, dots and dashes: `github.com_acme_app.git`). The clone of a repo borrows objects from its mirror when there is one and still asks the real remote what is current, so a mirror may be missing or behind. Also given to guest steps as `SBX_GIT_MIRROR_DIR`. |
 
 All `register` hooks have run before any other hook, so reading the registry in `sandbox`, `guest` or
 `ready` doesn't depend on the order of the plugin list. Reading it inside `register` does.
@@ -549,6 +563,7 @@ Providers differ, and a plugin says which differences it can't live with:
 | `sidecars.identity` | a sidecar gets an OIDC identity token of its own | yes | no |
 | `runtime.vm` | a full VM with its own kernel | yes | no |
 | `tunnels` | provider-managed public HTTPS to a port | yes | no |
+| `volumes` | persistent named volumes mounted into sandboxes | yes | yes |
 
 ```ts
 requires: ["egress.headerInjection", "secrets"],
@@ -921,6 +936,7 @@ export const myCloud = (options: { region?: string } = {}): ProviderDefinition =
     deleteSnapshot: (id) => /* … */,
     exitSnapshot: (id) => Effect.succeed({ none: "mycloud keeps nothing of a stopped instance" }),
     discardExitSnapshot: () => Effect.void,
+    // With the capability "volumes": mount request.spec.volumes in `create`, making one that is missing.
     hasSecret: () => Effect.succeed(false),
     putSecret: () => no("secrets"),
     readSecret: () => no("secrets"),

@@ -11,7 +11,7 @@
  */
 import { readFileSync } from "node:fs"
 import { parse, stringify } from "smol-toml"
-import { antigravity, aws, browse, claude, coauthors, codex, codexApp, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, opencode, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { antigravity, aws, browse, cache, claude, coauthors, codex, codexApp, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, opencode, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
@@ -155,6 +155,10 @@ export const DEFAULTS: Record<string, Section> = {
   // A commit made by the sandbox's shared account (T3, Rex, an agent) names the people connected
   // at that moment, each in a `Co-authored-by:` trailer; needs [ssh].
   coauthors: { enabled: false },
+  // A cache that outlives sandboxes: a volume of the provider's (Modal, local Docker), mounted at
+  // mount_path, that keeps what package managers downloaded (pkg_caches) and bare mirrors of the
+  // repos to clone with (git_mirrors). Each person's sandboxes use a part of it of their own.
+  cache: { enabled: false, volume: "sbx-cache", mount_path: "/mnt/sbx-cache", git_mirrors: true, pkg_caches: true },
   // When a sandbox sleeps. ignore: sources that don't count as use, by the names `sbx activity`
   // shows ("pane:dev", "tty:*"). load: awake while the 5-minute load average is at least this
   // (0: off). keep_awake: [{ name, command }], awake while the command exits 0.
@@ -457,6 +461,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
           browse({ ...(c.browse!.version ? { version: String(c.browse!.version) } : {}), lend: c.browse!.lend, ...(c.browse!.context ? { context: c.browse!.context } : {}) }),
         ),
       c.coauthors!.enabled === true && coauthors(),
+      c.cache!.enabled === true &&
+        checked("[cache]", () => cache({ volume: String(c.cache!.volume), mountPath: String(c.cache!.mount_path), gitMirrors: c.cache!.git_mirrors !== false, pkgCaches: c.cache!.pkg_caches !== false })),
       // Agents in the order of the first-boot layout, top to bottom.
       c.codex!.enabled && checked("[codex]", () => codex({ model: c.codex!.model, auth: c.codex!.auth, secret: c.codex!.secret })),
       c.claude!.enabled && claude({ model: c.claude!.model }),

@@ -108,7 +108,26 @@ Add a plugin the Docker provider can't serve: import `github` in the config and 
 profile local: the github plugin needs "egress.headerInjection", which the docker provider doesn't have
 ```
 The same goes for `aws()`, `docker()`, `ssh()`, `egressHeader()` and `codex({ auth: "api-key" })`.
+(`cache()` is one the Docker provider can serve: it has `volumes`.)
 Take it out again.
+
+### The cache
+A volume that outlives sandboxes ([the cache](README.md#the-cache)). Import `cache` in the config and
+put `cache({ volume: "sbx-try-cache" })` in `plugins`.
+
+| Do | Expect |
+| --- | --- |
+| `sbx plan c1` | `volumes: sbx-try-cache (its users/<you>) at /mnt/sbx-cache`, boot step `22-cache`, after ready `07-cache-mirror` |
+| `sbx up c1 --repo pallets/flask --no-open`, then `sbx run c1 -- cat /var/log/sbx-cache-mirror.log` | after a few seconds: `github.com_pallets_flask: made` |
+| `sbx run c1 -- 'uv venv -q /tmp/v && uv pip install -q --python /tmp/v/bin/python flask && du -sh /mnt/sbx-cache/pkg/uv'` | it installs; the cache has a few MB |
+| `sbx rm c1`, then `sbx up c2 --repo pallets/flask --no-open` | a new sandbox |
+| `sbx run c2 -- 'grep mirror /var/log/sbx-boot.log; cat /work/flask/.git/objects/info/alternates'` | `cloning https://github.com/pallets/flask with the mirror /mnt/sbx-cache/git/github.com_pallets_flask.git`, and no alternates file: the clone stands alone |
+| `sbx run c2 -- 'cd /work/flask && git rev-parse HEAD && git ls-remote origin HEAD'` | the same commit twice |
+| `sbx run c2 -- 'uv venv -q /tmp/v && uv pip install -q --offline --python /tmp/v/bin/python flask && echo from the cache'` | `from the cache`: nothing was downloaded |
+| `SBX_USER=dana sbx plan d1 --json \| jq .spec.volumes` | `subPath` is `users/dana`: another person's sandboxes mount another part |
+| `sbx rm c2 && docker volume rm sbx-try-cache` | the volume is yours to remove; `sbx rm` leaves it |
+
+Take the plugin out again.
 
 ### A plugin of your own
 The example plugin clones a repo of dotfiles into every sandbox. From the sbxctl checkout:
