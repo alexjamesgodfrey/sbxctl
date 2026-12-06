@@ -1673,9 +1673,11 @@ docs/plugins.md         writing plugins and providers
 AGENTS.md               for whoever changes sbxctl, person or agent: what has to stay true
 ```
 
-**A release** is a version bump: a push to main whose `version` in package.json has no release yet
-makes release `v<version>` ([.github/workflows/release.yml](.github/workflows/release.yml)). It builds
-sbx for each platform (`bun scripts/build.ts`, which needs `bun install --os='*' --cpu='*'` first), and
+**A release** is made by every push to main ([.github/workflows/release.yml](.github/workflows/release.yml)):
+when package.json's `version` is released already, the workflow raises its patch number, commits that
+to main as `release v<version>` and releases it; set the version yourself for a minor or major release.
+Pushes that change only the site or the docs make none. It builds sbx for each platform
+(`bun scripts/build.ts`, which needs `bun install --os='*' --cpu='*'` first), and
 the newest release is what the install script downloads. A tag `v<version>-<anything>`
 (`v0.4.0-rc.1`) makes a prerelease, which only `SBX_VERSION` installs. [site/](site) is sbxctl.dev,
 the page and the install script it serves at `/install`: Vercel deploys it from main.

@@ -1,8 +1,14 @@
 # Releases: what `curl -fsSL https://sbxctl.dev/install | bash` downloads (the latest one).
 #
-# - A push to main whose package.json version has no release yet makes release v<version>, with
-#   sbx for each platform (scripts/build.ts) and SHA256SUMS. So a release is a version bump on main.
+# - Every push to main makes a release, with sbx for each platform (scripts/build.ts) and
+#   SHA256SUMS. When package.json's version is released already, the patch number goes up by one
+#   and that is committed to main first ("release vX.Y.Z"); to make a minor or major release, set
+#   the version in package.json yourself and push. Pushes that change only the site or the docs
+#   make none.
 # - A tag v<version>-<anything> (v0.4.0-rc.1) makes a prerelease, which only SBX_VERSION installs.
+#
+# The bump is pushed with the workflow's own token, which starts no workflow, so it makes no
+# second release. Runs wait for each other, and each releases main as it is when it runs.
 #
 # On macOS, so that the Mac files are signed as they are built.
 name: release
@@ -11,6 +17,14 @@ on:
   push:
     branches: [main]
     tags: ["v*-*"]
+    paths-ignore:
+      - "site/**"
+      - "docs/**"
+      - "experiments/**"
+      - "README.md"
+      - "TESTING.md"
+      - "AGENTS.md"
+      - "CLAUDE.md"
 
 permissions:
   contents: write
@@ -25,6 +39,9 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # main as it is now, not as it was at this push: an earlier run may have bumped it.
+          ref: ${{ github.ref_type == 'tag' && github.sha || 'main' }}
       - name: Which release
         id: which
         run: |
@@ -33,12 +50,27 @@ jobs:
             case "$GITHUB_REF_NAME" in "$version"-*) ;; *) echo "tag $GITHUB_REF_NAME, but package.json says $version" >&2; exit 1 ;; esac
             echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
             echo "flags=--prerelease" >> "$GITHUB_OUTPUT"
-          elif gh release view "$version" >/dev/null 2>&1; then
-            echo "$version is released already: bump version in package.json for a new one"
-          else
-            echo "tag=$version" >> "$GITHUB_OUTPUT"
-            echo "flags=--latest --target $GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          # Nothing since that release (a run started again): no new one.
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$version" --jq .sha 2>/dev/null)" = "$(git rev-parse HEAD)" ]; then
+            echo "main is $version already"
+            exit 0
+          fi
+          bump=
+          while gh release view "$version" >/dev/null 2>&1; do
+            version=$(echo "$version" | awk -F. -v OFS=. '{ $3 = $3 + 1; print }')
+            bump=1
+          done
+          if [ -n "$bump" ]; then
+            jq --arg v "${version#v}" '.version = $v' package.json > package.json.new && mv package.json.new package.json
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -qam "release $version"
+          fi
+          echo "bump=$bump" >> "$GITHUB_OUTPUT"
+          echo "tag=$version" >> "$GITHUB_OUTPUT"
+          echo "flags=--latest --target $(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: oven-sh/setup-bun@v2
         if: steps.which.outputs.tag
         with:
@@ -52,6 +84,11 @@ jobs:
       - name: The Mac file runs
         if: steps.which.outputs.tag
         run: ./dist/sbx-darwin-arm64 version --json
+      # Only once the build is good. When main moved meanwhile, this push is refused and the run
+      # stops; the run for that newer push releases it.
+      - name: Push the version
+        if: steps.which.outputs.bump
+        run: git push origin HEAD:main
       - name: Release
         if: steps.which.outputs.tag
         run: gh release create "${{ steps.which.outputs.tag }}" dist/* --title "${{ steps.which.outputs.tag }}" --generate-notes ${{ steps.which.outputs.flags }}
