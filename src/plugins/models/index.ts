@@ -11,7 +11,7 @@
  *   The key never enters the sandbox.
  */
 import type { EgressRule, Finding, SandboxPlugin } from "../../core/plugin.ts"
-import { account } from "../../core/shared.ts"
+import { account, makersOwn } from "../../core/shared.ts"
 
 /** What agents send as their token. It identifies nothing: access is decided outside the sandbox. */
 export const PLACEHOLDER_TOKEN = "sbx-placeholder"
@@ -60,17 +60,17 @@ export const models = (options: ModelsOptions): SandboxPlugin => {
           },
         ]
       : [],
-    // The key is added only to sandboxes this person made: in a shared profile, waking a
-    // teammate's sandbox must not hand it your proxy.
+    // The key that is added is the one of whoever made the sandbox: yours in your own, and in a
+    // teammate's theirs, kept with it. Waking a teammate's sandbox never hands it your proxy.
     sandbox: (ctx) => {
-      if (!keySecret) return {}
-      if (ctx.sandbox.owner && account(ctx.sandbox.owner) !== account()) {
-        ctx.say(`your model proxy is not added to ${ctx.sandbox.name}: it is ${ctx.sandbox.owner}'s sandbox`)
-        return {}
+      if (keySecret && ctx.sandbox.owner && account(ctx.sandbox.owner) !== account()) {
+        ctx.say(`your model proxy is not added to ${ctx.sandbox.name}: it is ${ctx.sandbox.owner}'s sandbox, and keeps theirs`)
       }
+      const kept = makersOwn(ctx, "egress", keySecret && hosts.length ? { hosts, keySecret } : undefined)
+      if (!kept) return {}
       return {
-        egress: hosts.map(
-          (domain): EgressRule => ({ domain, secret: keySecret, headers: { Authorization: `Bearer $${MODELS_KEY}`, "x-api-key": `$${MODELS_KEY}` } }),
+        egress: kept.hosts.map(
+          (domain): EgressRule => ({ domain, secret: kept.keySecret, headers: { Authorization: `Bearer $${MODELS_KEY}`, "x-api-key": `$${MODELS_KEY}` } }),
         ),
       }
     },

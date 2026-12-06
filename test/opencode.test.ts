@@ -22,7 +22,12 @@ const MORPH = {
 }
 
 const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } })
-const sandboxCtx = (owner: string) => ({ registry: registry(), sandbox: { name: "s", owner }, say: () => {} }) as unknown as SandboxContext
+/** A plugin's own data about one sandbox, as the state database keeps it. */
+const data = () => {
+  let kept: Record<string, unknown> = {}
+  return { get: () => kept, set: (patch: Record<string, unknown>) => void (kept = { ...kept, ...patch }) }
+}
+const sandboxCtx = (owner: string, state = data()) => ({ registry: registry(), sandbox: { name: "s", owner }, state, planning: false, say: () => {} }) as unknown as SandboxContext
 const guestConfig = async (plugin: ReturnType<typeof opencode>, owner: string) => {
   const guest = (await Promise.resolve(plugin.guest!(sandboxCtx(owner)))) as { files: Array<{ path: string; content: string }> }
   return JSON.parse(guest.files.find((f) => f.path === "/run/sbx/opencode/config.json")!.content)
@@ -52,6 +57,22 @@ describe("opencode", () => {
     const plugin = opencode({ model: "morph/morph-kimik3", providers: { morph: MORPH } })
     expect(await guestConfig(plugin, "someone-else")).toEqual({})
     expect(await Promise.resolve(plugin.sandbox!(sandboxCtx("someone-else")))).toEqual({})
+  })
+
+  test("it keeps its maker's: woken by someone with none of their own, it is made the same", async () => {
+    const state = data()
+    const maker = account()
+    const yours = opencode({ model: "morph/morph-kimik3", providers: { morph: MORPH } })
+    const config = JSON.parse(((await Promise.resolve(yours.guest!(sandboxCtx(maker, state)))) as { files: Array<{ path: string; content: string }> }).files[0]!.content)
+    const spec = await Promise.resolve(yours.sandbox!(sandboxCtx(maker, state)))
+    process.env.SBX_USER = "cron"
+    try {
+      const bare = opencode({})
+      expect(JSON.parse(((await Promise.resolve(bare.guest!(sandboxCtx(maker, state)))) as { files: Array<{ path: string; content: string }> }).files[0]!.content)).toEqual(config)
+      expect(await Promise.resolve(bare.sandbox!(sandboxCtx(maker, state)))).toEqual(spec)
+    } finally {
+      delete process.env.SBX_USER
+    }
   })
 
   test("a provider without a secret is written as it is, and needs nothing of the provider", async () => {

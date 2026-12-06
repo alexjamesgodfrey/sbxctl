@@ -548,3 +548,136 @@ describe("the registry", () => {
     expect(provider.registry.has("lock/api")).toBe(false)
   })
 })
+
+// ---------------------------------------------------------------- scheduled wakes (src/core/wake.ts)
+
+describe("a scheduled wake", () => {
+  const T0 = Date.parse("2026-12-07T07:00:00Z") / 1000
+  const clock = (iso: string) => spyOn(Date, "now").mockReturnValue(Date.parse(iso))
+  /** Alice makes a sandbox, gives it a schedule at 07:00 UTC on a Monday, and puts it to sleep. */
+  const scheduled = async (change: { cron?: string; tz?: string; at?: number }) => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    await alice.does((e) => e.up("api"))
+    const now = clock("2026-12-07T07:00:00Z")
+    await alice.does((e) => e.schedule("api", change))
+    now.mockRestore()
+    await alice.does((e) => e.sleep("api"))
+    // Whatever runs `sbx wake --due`: a machine of its own, that never saw the sandbox.
+    const cron = await person("cron", provider)
+    return { provider, alice, cron }
+  }
+  const at = (iso: string) => Date.parse(iso) / 1000
+
+  test("is kept with the sandbox, where everyone who uses the profile reads it", async () => {
+    const { provider, alice } = await scheduled({ cron: "0 8 * * 1-5", tz: "UTC" })
+    const bob = await person("bob", provider)
+    await bob.does((e) => e.sync)
+    expect(bob.store.get("api")!.plugins.core!.wake).toEqual({ cron: "0 8 * * 1-5", tz: "UTC", by: "alice", since: T0 })
+    // Taken away again, for everyone.
+    expect(await bob.does((e) => e.schedule("api", null))).toBeNull()
+    await alice.does((e) => e.sync)
+    expect(alice.store.get("api")!.plugins.core!.wake).toBeNull()
+    expect(await alice.refused((e) => e.schedule("nope", { cron: "0 8 * * *" }))).toBe("no sandbox named nope")
+  })
+
+  test("wakes it when its time has come, once, from the snapshot it left, as its maker's sandbox", async () => {
+    const { provider, alice, cron } = await scheduled({ cron: "0 8 * * 1-5", tz: "UTC" })
+    expect(await cron.does((e) => e.wakeDue(at("2026-12-07T07:59:30Z")))).toEqual([])
+    expect(provider.running()).toHaveLength(0)
+
+    expect(await cron.does((e) => e.wakeDue(at("2026-12-07T08:00:10Z")))).toEqual([{ sandbox: "api", outcome: "woken" }])
+    expect(provider.requests.at(-1)!.image).toEqual({ snapshot: "im-1" })
+    expect(entry(provider, "api")).toMatchObject({ by: "cron", sandbox: { status: "awake", owner: "alice" } })
+    expect(said).toContain("api: woken, as scheduled")
+
+    // The next minute, and the next person to look: nothing more to do.
+    expect(await cron.does((e) => e.wakeDue(at("2026-12-07T08:01:10Z")))).toEqual([])
+    expect(provider.instances).toHaveLength(2)
+    await alice.does((e) => e.sync)
+    expect(alice.store.get("api")).toMatchObject({ status: "awake" })
+    // And the day after, again.
+    await alice.does((e) => e.sleep("api"))
+    expect(await cron.does((e) => e.wakeDue(at("2026-12-08T08:00:40Z")))).toEqual([{ sandbox: "api", outcome: "woken" }])
+  })
+
+  test("a single time is forgotten once it has happened", async () => {
+    const { alice, cron } = await scheduled({ at: at("2026-12-07T07:30:00Z") })
+    expect(await cron.does((e) => e.wakeDue(at("2026-12-07T07:30:20Z")))).toEqual([{ sandbox: "api", outcome: "woken" }])
+    await alice.does((e) => e.sync)
+    expect(alice.store.get("api")!.plugins.core!.wake).toBeNull()
+  })
+
+  test("one that is awake already is left as it is", async () => {
+    const { provider, alice, cron } = await scheduled({ cron: "0 8 * * 1-5", tz: "UTC" })
+    await alice.does((e) => e.up("api"))
+    expect(await cron.does((e) => e.wakeDue(at("2026-12-07T08:00:10Z")))).toEqual([{ sandbox: "api", outcome: "awake" }])
+    expect(provider.instances).toHaveLength(2)
+    expect(await cron.does((e) => e.wakeDue(at("2026-12-07T08:01:10Z")))).toEqual([])
+  })
+
+  test("a wake that fails is tried once and said, not tried again every minute", async () => {
+    const { provider, alice, cron } = await scheduled({ cron: "0 8 * * 1-5", tz: "UTC" })
+    provider.exec = () => ({ stdout: "failed: no disk\n" })
+    const [outcome] = await cron.does((e) => e.wakeDue(at("2026-12-07T08:00:10Z")))
+    expect(outcome).toMatchObject({ sandbox: "api", outcome: "failed" })
+    expect(outcome!.error).toContain("boot failed: no disk")
+    expect(await cron.does((e) => e.wakeDue(at("2026-12-07T08:01:10Z")))).toEqual([])
+    await alice.does((e) => e.sync)
+    expect((alice.store.get("api")!.plugins.core!.wake as { error: string }).error).toContain("boot failed: no disk")
+  })
+
+  test("someone else is changing it right then: looked at again the next minute", async () => {
+    const { provider, cron } = await scheduled({ cron: "0 8 * * 1-5", tz: "UTC" })
+    provider.registry.set("lock/api", JSON.stringify({ id: "x", by: "bob", host: "elsewhere", pid: 1, what: "removing", at: Date.now() / 1000 }))
+    expect(await cron.does((e) => e.wakeDue(at("2026-12-07T08:00:10Z")))).toEqual([{ sandbox: "api", outcome: "busy" }])
+    provider.registry.delete("lock/api")
+    expect(await cron.does((e) => e.wakeDue(at("2026-12-07T08:01:10Z")))).toEqual([{ sandbox: "api", outcome: "woken" }])
+  })
+
+  test("each run is noted where everyone can read it, with the last things any run did", async () => {
+    const { provider, alice, cron } = await scheduled({ cron: "0 8 * * 1-5", tz: "UTC" })
+    await cron.does((e) => e.wakeDue(at("2026-12-07T07:59:00Z")))
+    expect(await alice.does((e) => e.lastRun)).toMatchObject({ at: at("2026-12-07T07:59:00Z"), by: "cron", outcomes: [], recent: [] })
+    await cron.does((e) => e.wakeDue(at("2026-12-07T08:00:10Z")))
+    await cron.does((e) => e.wakeDue(at("2026-12-07T08:01:10Z")))
+    expect(await alice.does((e) => e.lastRun)).toMatchObject({ at: at("2026-12-07T08:01:10Z"), outcomes: [], recent: [{ sandbox: "api", outcome: "woken", at: at("2026-12-07T08:00:10Z") }] })
+    expect([...provider.registry.keys()].sort()).toEqual(["cron/team/fake", "sandbox/api"])
+    // Nobody's list of sandboxes is disturbed by the note.
+    await alice.does((e) => e.sync)
+    expect(statuses(alice.store)).toEqual({ api: "awake" })
+  })
+
+  test("a run that cannot read the sandboxes fails: it does not find nothing due", async () => {
+    const { provider, cron } = await scheduled({ cron: "0 8 * * 1-5", tz: "UTC" })
+    provider.failing.registry = "the table is away"
+    expect(await cron.refused((e) => e.wakeDue(at("2026-12-07T08:00:10Z")))).toContain("the table is away")
+  })
+})
+
+describe("a scheduled wake, and whoever runs it", () => {
+  test("adds nothing of its own to the sandbox: no hook that introduces a machine or its person runs", async () => {
+    const provider = account()
+    const seen: string[] = []
+    const watching: SandboxPlugin = {
+      id: "watching",
+      kind: "client",
+      guest: () => (seen.push(`guest as ${process.env.SBX_USER}`), {}),
+      bootEvent: (_ctx, _instance, event) => void seen.push(`event ${event}`),
+      ready: () => void seen.push(`ready as ${process.env.SBX_USER}`),
+      afterBoot: () => void seen.push("after boot"),
+    }
+    const alice = await person("alice", provider, { plugins: [watching] })
+    await alice.does((e) => e.up("api"))
+    expect([...seen].sort()).toEqual(["after boot", "event created", "guest as alice", "ready as alice"])
+    const now = spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-07T07:00:00Z"))
+    await alice.does((e) => e.schedule("api", { cron: "0 8 * * *", tz: "UTC" }))
+    now.mockRestore()
+    await alice.does((e) => e.sleep("api"))
+    seen.length = 0
+    const cron = await person("cron", provider, { plugins: [watching] })
+    expect(await cron.does((e) => e.wakeDue(Date.parse("2026-12-07T08:00:10Z") / 1000))).toEqual([{ sandbox: "api", outcome: "woken" }])
+    // What makes the sandbox what it is still runs; what would introduce this machine does not.
+    expect(seen).toEqual(["guest as cron", "after boot"])
+  })
+})

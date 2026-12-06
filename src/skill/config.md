@@ -116,6 +116,17 @@ the store once, with `sbx state setup -p NAME`. Without `[state]`, a profile's s
 known only to the machine that made them. `shared = true`, which this was before, is refused
 with what to write instead.
 
+A shared profile can have a **cron provider**, which is what acts on its sandboxes' schedules
+(`sbx wake NAME --cron ...`) with nobody's machine on: `[profiles.NAME.cron] provider = "modal"`
+is a Modal function, in the workspace and environment of the profile's `[modal]`, that runs `sbx
+wake --due` every minute. It signs in as itself: `role_arn` is an AWS role it takes with its
+Modal identity, for a profile whose secrets or state are in AWS; `secret` is a Modal secret
+whose keys it gets in its environment. Someone allowed to sets it up with `sbx cron setup -p
+NAME`, once and again after the profile's config changed, and `sbx cron status` says whether it
+runs. It needs the profile's Modal token in the secret provider (`[modal] secret`, not a
+`profile` of one machine's `~/.modal.toml`). Add `[cron]` when the person asks for scheduled
+wakes in a shared profile; never run `sbx cron setup` or `sbx cron rm` unasked.
+
 Everything else has a default. These are on unless turned off: Claude Code (`[claude]`),
 Codex (`[codex]`), Google Antigravity (`[antigravity]`), Neovim with lazygit (`[editor] lazyvim`), T3 (`[t3]`), Rex (`[rex]`), idle
 sleep (`[sleep]`). These are off unless turned on: `[github]`, `[aws]`, `[browse]`, the Codex

@@ -5,6 +5,7 @@
  */
 import { providersOf, type Root } from "./config.ts"
 import type { Sandbox } from "./state.ts"
+import { nextWake, scheduleOf } from "./wake.ts"
 
 export interface ResolvedProfile {
   name: string
@@ -82,9 +83,35 @@ export interface SandboxReport {
   createdAt: string
   wokeAt: string | null
   sleptAt: string | null
+  /** When it wakes by itself (`sbx wake`): a cron line in a time zone, a single time, or both;
+   * `next` is the next of them. null: it only wakes when someone wakes it. */
+  wake: WakeReport | null
 }
 
-const iso = (seconds: number | null) => (seconds ? new Date(seconds * 1000).toISOString() : null)
+export interface WakeReport {
+  cron: string | null
+  tz: string | null
+  at: string | null
+  next: string | null
+  /** The last time a scheduled wake was acted on, and what went wrong then, if anything. */
+  last: string | null
+  error: string | null
+  by: string
+}
+
+const iso = (seconds: number | null | undefined) => (seconds ? new Date(seconds * 1000).toISOString() : null)
+
+export const wakeReport = (sandbox: Sandbox, now: number = Date.now() / 1000): WakeReport | null => {
+  const schedule = scheduleOf(sandbox.plugins.core?.wake)
+  if (!schedule) return null
+  let next: number | null = null
+  try {
+    next = nextWake(schedule, now)
+  } catch {
+    // A line this sbx cannot read (written by a later one): shown as it is, with no next time.
+  }
+  return { cron: schedule.cron ?? null, tz: schedule.cron ? (schedule.tz ?? "UTC") : null, at: iso(schedule.at), next: iso(next), last: iso(schedule.last), error: schedule.error ?? null, by: schedule.by }
+}
 
 export const sandboxReport = (sandbox: Sandbox): SandboxReport => ({
   name: sandbox.name,
@@ -99,4 +126,5 @@ export const sandboxReport = (sandbox: Sandbox): SandboxReport => ({
   createdAt: iso(sandbox.createdAt)!,
   wokeAt: iso(sandbox.wokeAt),
   sleptAt: iso(sandbox.sleptAt),
+  wake: wakeReport(sandbox),
 })

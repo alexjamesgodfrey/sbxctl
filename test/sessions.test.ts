@@ -290,7 +290,7 @@ describe("the harnesses say where their sessions are", () => {
   const sources = (plugin: SandboxPlugin) => {
     const reg = registry()
     plugin.register!({ registry: reg } as unknown as ProfileContext)
-    const files = (plugin.guest!({ registry: reg, sandbox: { name: "api", owner: "" } } as never) as GuestContribution).files ?? []
+    const files = (plugin.guest!({ registry: reg, sandbox: { name: "api", owner: "" }, state: { get: () => ({}), set: () => {} }, planning: false } as never) as GuestContribution).files ?? []
     return { sources: reg.sessionSources, script: (path: string) => files.find((f) => f.path === path)!.content }
   }
   const python = (script: string, input: object, env: Record<string, string>) => {

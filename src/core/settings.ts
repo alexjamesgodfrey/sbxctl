@@ -26,6 +26,12 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "state.database": "for \"cloudflare\": the D1 database, by name",
   "state.secret": "for \"cloudflare\": the API token, a secret of the profile's secret provider ([secrets]) with the field api_token; it needs \"D1: Edit\"",
 
+  "cron.provider": "what wakes the profile's sandboxes on their schedules (`sbx wake`) with nobody's machine on: \"modal\" (a Modal function that runs `sbx wake --due` every minute, in the workspace of [modal]). \"\": nothing does, unless a machine's own cron runs that command. Made once with `sbx cron setup`; needs [state]",
+  "cron.app": "for \"modal\": the Modal app it is deployed as; \"\" is sbx-cron-<profile>",
+  "cron.role_arn": "an AWS role the cron signs in as, with its own identity at its provider (Modal's OIDC token), for a profile whose secrets or state are in AWS. It needs to read the provider's secret and to read and write the state table, nothing more; `sbx cron setup` says who the role has to trust",
+  "cron.region": "the AWS region it signs in to; \"\" is [secrets] region when the secret provider is AWS",
+  "cron.secret": "a secret at the cron's own provider (a Modal secret) whose keys it gets in its environment, for whatever else it needs to sign in with",
+
   "modal.profile": "Modal credentials: a profile in ~/.modal.toml. This or secret makes Modal a provider of the profile: the one its sandboxes run on, or with a section for another as well, one of those a sandbox can be made on (see provider)",
   "modal.secret": "Modal credentials for a team: a secret of the profile's secret provider ([secrets]) with the fields token_id and token_secret, read with each person's own sign-in there",
   "modal.workspace": "the Modal workspace's name, for people; nothing is looked up with it",

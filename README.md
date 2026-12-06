@@ -241,6 +241,7 @@ Settings that belong to the profile itself rather than to a plugin:
 | [Published ports](#published-ports) | `[sandbox] ports` | `ports` | none |
 | What differs in a [preview](#previews) | `[preview] idle_minutes`, `ports`, `wake_url`, `[preview.repo.<repo>] panes` | `preview` | nothing |
 | [Shared](#shared-sandboxes) between everyone who uses the profile | `[state] provider` | `state` | no |
+| What acts on [scheduled wakes](#scheduled-wakes) with nobody's machine on | `[cron] provider`, `role_arn`, `secret` | `cron` | nothing |
 
 `sbx profile ls` lists the profiles; `sbx profile show P` prints one with its defaults filled in.
 
@@ -338,8 +339,12 @@ key_secret = "sbx-models-key-dana"   # `sbx secret models -p app < key-file`, on
 ```
 
 A model proxy is only ever used in sandboxes you made, so waking a teammate's sandbox doesn't hand it
-your proxy. Anyone who joins one of yours uses what runs in it, though: its agents act with your proxy,
-as they act on GitHub as you.
+your proxy. It is kept with each sandbox you make (its addresses and the name of the key's secret; the
+key itself stays with the provider), so whoever wakes one of yours later, a teammate or a
+[scheduled wake](#scheduled-wakes), makes it with your proxy and not with theirs or with none. The same
+goes for your OpenCode model and providers. What is kept is what you had when you last woke it yourself.
+Anyone who joins one of yours uses what runs in it, though: its agents act with your proxy, as they act
+on GitHub as you.
 
 In a **shared** profile, yours are limited to what only touches your own machine: the sandboxes are
 everyone's, and whoever wakes one makes it from their configuration. Those settings are:
@@ -589,6 +594,8 @@ starts a new one from the latest snapshot.
 | `sbx up NAME [-p P] [--repo URL] [--branch B] [--provider X]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app. `--provider`: which of the profile's [providers](#providers) it is made on, for a profile with several |
 | `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for its previous instance to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
 | `sbx sleep NAME` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s) |
+| `sbx wake NAME [--cron "…"] [--at TIME] [--tz ZONE] [--off] [--json]` | when it [wakes by itself](#scheduled-wakes): on a cron line, once at a time, or (`--off`) never. Without those: its schedule; without NAME: every schedule. `sbx wake --due` wakes what is due now, and is what a cron runs every minute |
+| `sbx cron setup\|status\|rm [--json]` | the profile's [cron provider](#scheduled-wakes): what runs `sbx wake --due` every minute with nobody's machine on |
 | `sbx activity NAME [--json]` | what is in use in a running sandbox (each agent, T3, each terminal) and whether it would sleep now |
 | `sbx inspect NAME [--json]` | what runs in a running sandbox: the boot's state, the last setup run, T3's threads, Docker containers (the TUI's `i`) |
 | `sbx url NAME [--json]` | where a running sandbox and its [published ports](#published-ports) are reached |
@@ -707,6 +714,74 @@ Things to know:
   by itself.
 - Inside a sandbox, `/run/sbx/sleep.sh` puts it to sleep right away, and `/var/log/sbx-sleep.log` has
   what the watchdog decided and why.
+
+### Scheduled wakes
+
+A sandbox can come up by itself at set times, with nobody's machine on: before the workday, for a
+nightly job that runs in it, once at six tonight.
+
+```sh
+sbx wake api --cron "0 8 * * 1-5" --tz America/Los_Angeles   # weekdays at 08:00 there
+sbx wake api --at +3h                                        # once, three hours from now
+sbx wake api                                                 # its schedule, and when it is next
+sbx wake                                                     # every sandbox that has one
+sbx wake api --off                                           # only when someone wakes it, again
+```
+
+`--cron` is a cron line of five fields (minute, hour, day of month, month, day of week), read in
+`--tz` (UTC without it). `--at` is a single time: `2026-12-08T08:00` in `--tz` or your machine's
+zone, one with a zone of its own (`2026-12-08T16:00Z`), or `+90m`, `+2h`, `+3d` from now. What you
+give is the whole schedule, and replaces the one before.
+
+A wake only wakes. The sandbox boots as it does on `sbx up`, with its repo panes and whatever its
+boot starts, and goes back to sleep by [the usual rule](#sleeping); a job for it to run then belongs
+in a pane, or in the sandbox's own cron. It is woken as its maker's sandbox, whoever made the
+schedule: their GitHub sign-in, their model proxy (see [Shared sandboxes](#shared-sandboxes)). One
+that is awake at its time is left alone. A wake that fails is tried once and said (`sbx wake NAME`),
+not tried again every minute; one that was missed by more than an hour is skipped.
+
+**What acts on the schedules.** A sandbox that is asleep runs nothing, so it cannot wake itself. The
+schedule is kept with the sandbox, and something that is always on runs this every minute:
+
+```sh
+sbx wake --due -p work     # wake the profile's sandboxes whose schedule says now
+```
+
+That can be a line in any machine's own cron. For a [shared](#shared-sandboxes) profile it can be the
+profile's **cron provider**, which needs no machine of yours:
+
+```toml
+[profiles.work.cron]
+provider = "modal"                                         # a Modal function, in [modal]'s workspace
+role_arn = "arn:aws:iam::123456789012:role/sbx-cron-work"  # for secrets or state in AWS
+```
+
+```sh
+sbx cron setup -p work     # once, and again after the profile's config changed
+sbx cron status -p work    # is it set up, and when did `sbx wake --due` last run
+sbx cron rm -p work        # take it away; the schedules stay, and nothing acts on them
+```
+
+`sbx cron setup` deploys a Modal app, `sbx-cron-work`, with one function on a one-minute schedule. It
+runs sbx with the profile's configuration as a person called `cron`: for a repo's profile the repo's
+`.sbxctl/`, for one of your own your `config.toml` without your other profiles. Setting it up needs
+Modal's `modal` command on the machine that does it (`pip install modal`); nothing else does. It costs
+a few seconds of a small container a minute.
+
+It signs in as itself, never as you:
+
+- The Modal token it reads the way a teammate's machine does, from the profile's secret provider
+  (`[modal] secret`). A profile whose token is a `profile` in one machine's `~/.modal.toml` is refused.
+- For secrets or state in AWS, `role_arn` is a role it takes with its Modal identity. The role needs to
+  read the secret that holds the Modal token and to read and write the state table, and nothing else;
+  `sbx cron setup` prints who the role has to trust (Modal's OIDC provider, and the function's
+  subject).
+- `secret` names a Modal secret whose keys it gets in its environment, for whatever else it needs (a
+  Cloudflare token for a D1 state provider, a 1Password service account).
+
+`sbx doctor` says whether it ran in the last five minutes, and `sbx wake NAME` warns when nothing is
+acting on the schedule it just set. Without a state provider a profile's sandboxes are known to one
+machine only, and only that machine's own cron can act on their schedules.
 
 ### Terminal UI
 
@@ -1839,6 +1914,8 @@ src/core/report.ts      sandboxes and profiles as `--json` prints them and the T
 src/core/state.ts       sandbox state (SQLite);  shared.ts  sharing it through a state provider
 src/core/secrets.ts     the secret provider contract;  src/secrets/  aws, 1password
 src/core/state-provider.ts  the state provider contract;  src/state/  aws (DynamoDB), cloudflare (D1)
+src/core/wake.ts        scheduled wakes: a cron line, a single time, and when one is due
+src/core/cron-provider.ts   the cron provider contract;  src/cron/  modal (a function on a schedule)
 src/core/guest/         runner.sh and stop.sh: what runs the plugins' steps inside a sandbox
 src/providers/          modal, exe, nitro, docker
 src/plugins/<name>/     one directory per built-in plugin: index.ts and its guest/ scripts

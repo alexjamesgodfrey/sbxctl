@@ -4,7 +4,7 @@ Everything sbxctl does for a sandbox beyond its lifecycle comes from plugins: th
 credentials, the agents, T3 and Rex are all built on the interface described here, and so is anything you
 add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This guide explains it.
 
-- [Four kinds of extension](#four-kinds-of-extension)
+- [Five kinds of extension](#five-kinds-of-extension)
 - [A plugin is an object](#a-plugin-is-an-object)
 - [What hooks receive](#what-hooks-receive)
 - [The hooks](#the-hooks) and [when they run](#when-they-run)
@@ -20,16 +20,17 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 - [Writing a provider](#writing-a-provider)
 - [Writing a secret provider](#writing-a-secret-provider)
 - [Writing a state provider](#writing-a-state-provider)
+- [Writing a cron provider](#writing-a-cron-provider)
 
-## Four kinds of extension
+## Five kinds of extension
 
-| | Sandbox provider | Secret provider | State provider | Sandbox plugin |
-| --- | --- | --- | --- | --- |
-| How many per profile | one | one, or none | one, or none | any number |
-| What it owns | compute: images, instances, running commands in them, snapshots, secrets | where the sandbox provider's own credentials are kept: a store a team already signs in to | where a shared profile keeps its sandboxes, for everyone who uses it: a profile with one is shared | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
-| Built in | Modal, exe.dev, AWS Nitro Sandboxes, local Docker | AWS Secrets Manager, 1Password | AWS DynamoDB, Cloudflare D1, a SQLite file (one machine) | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, antigravity, opencode, cache, docker, lazyvim, t3, rex, sleep |
-| Written with | Effect (a service) | a plain object with one function | a plain object with five functions | plain objects; no Effect needed |
-| Declares | the [capabilities](#capabilities-and-requires) it has | nothing | nothing | the capabilities it `requires`, and what it `needs` from the network |
+| | Sandbox provider | Secret provider | State provider | Cron provider | Sandbox plugin |
+| --- | --- | --- | --- | --- | --- |
+| How many per profile | one | one, or none | one, or none | one, or none | any number |
+| What it owns | compute: images, instances, running commands in them, snapshots, secrets | where the sandbox provider's own credentials are kept: a store a team already signs in to | where a shared profile keeps its sandboxes, for everyone who uses it: a profile with one is shared | what runs `sbx wake --due` every minute with nobody's machine on, so that sandboxes wake on their schedules | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
+| Built in | Modal, exe.dev, AWS Nitro Sandboxes, local Docker | AWS Secrets Manager, 1Password | AWS DynamoDB, Cloudflare D1, a SQLite file (one machine) | a Modal function on a schedule | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, antigravity, opencode, cache, docker, lazyvim, t3, rex, sleep |
+| Written with | Effect (a service) | a plain object with one function | a plain object with five functions | a plain object with three functions | plain objects; no Effect needed |
+| Declares | the [capabilities](#capabilities-and-requires) it has | nothing | nothing | nothing | the capabilities it `requires`, and what it `needs` from the network |
 
 Most extensions are sandbox plugins, and most of this guide is about them. Plugins never import each
 other: what one offers another goes through the [registry](#the-registry).
@@ -1140,3 +1141,61 @@ Things to know:
   machine has a copy of.
 - **In `config.toml`** a profile chooses between the built-in ones with `[state] provider`. One of your own,
   and the SQLite file, are for `sbxctl.config.ts`.
+
+## Writing a cron provider
+
+A sandbox that is asleep cannot wake itself, so a [scheduled wake](../README.md#scheduled-wakes) needs
+something that is always on to run `sbx wake --due` every minute. Any machine's own cron can; a cron
+provider is that, set up by sbx, somewhere no person has to keep running. The contract is
+[src/core/cron-provider.ts](../src/core/cron-provider.ts); the built-in one is
+[src/cron/modal.ts](../src/cron/modal.ts), a Modal function on a schedule.
+
+It decides nothing about sandboxes. Which are due, waking them, marking a schedule as acted on and
+noting the run where `sbx cron status` reads it are all in that one command (`wakeDue` in
+[src/core/engine.ts](../src/core/engine.ts)). A provider has three things to do:
+
+```ts
+import type { CronJob, CronProvider } from "sbxctl"
+
+/** A scheduled job on the team's own always-on host, set up over ssh. */
+export const hostCron = (options: { host: string }): CronProvider => ({
+  kind: "cron",
+  name: "host",
+  description: `cron on ${options.host}`,
+  setup: async (job: CronJob, say) => {
+    // job.files: the profile's configuration, by path under a root you choose.
+    // job.env: what sbx needs to find it there, with $ROOT for that root.
+    // job.args: what follows `sbx` on the line to run every minute.
+    // job.sbxctl: which sbxctl to run: this checkout's sources, or a release by its version.
+    say(`copying the configuration to ${options.host}`)
+    // ... put the files there, install that sbxctl, write the cron line ...
+    return { said: `cron on ${options.host} runs \`sbx ${job.args.join(" ")}\` every minute` }
+  },
+  status: async () => ({ deployed: true, said: `cron on ${options.host} is installed` }),
+  remove: async () => ({ removed: true, said: `removed the cron line on ${options.host}` }),
+})
+```
+
+```ts
+profiles: { work: { provider: modal({ ... }), state: awsState({ table: "sbx-state" }), cron: hostCron({ host: "always-on" }) } }
+```
+
+Rules it has to keep:
+
+- **It is handed no credential, and takes none from the machine that sets it up.** `job.files` is
+  configuration: names of secrets, never their values. What it signs in with where it runs is its own to
+  say (the Modal one takes an AWS role with its own identity, `roleArn`, and a secret of its own,
+  `secret`).
+- **It runs the command as it is given, once a minute, and lets its exit status show.** A run that
+  fails has to be visible where the provider's own logs are; sbx notes each run that got as far as the
+  state provider, and `sbx doctor` says when none did in the last five minutes.
+- **`setup` brings one that is there up to date.** People run it again after the profile's config
+  changed, and it has to leave exactly one job behind.
+- **Overlapping runs are fine.** A wake can take longer than a minute; sbx's own lock on the sandbox
+  keeps two runs from waking it twice.
+
+It wakes as a person called `cron` (`SBX_USER` in `job.env`), who is nobody's maker: a sandbox it wakes
+keeps its maker's GitHub sign-in, model proxy and OpenCode providers (`makersOwn` in
+[src/core/shared.ts](../src/core/shared.ts)). A plugin whose options are a person's own, and only for
+the sandboxes that person makes, uses the same: `makersOwn(ctx, "key", mine)` in its `sandbox` or
+`guest` hook gives `mine` in the maker's hands and what the maker's last wake kept in anyone else's.

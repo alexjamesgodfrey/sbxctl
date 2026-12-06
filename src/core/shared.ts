@@ -30,20 +30,43 @@ import type { Sandbox, Store } from "./state.ts"
 /** Who is at this machine, as teammates see it. */
 export const me = (): string => process.env.SBX_USER || userInfo().username
 
-/** The model proxy a sandbox's agents use: the registry's, unless those settings are someone
- * else's than the person who made the sandbox. */
-export const modelsFor = (ctx: { registry: { models?: { anthropicBaseUrl?: string; openaiBaseUrl?: string; owner?: string } }; sandbox: { owner: string } }) => {
-  const models = ctx.registry.models
-  if (!models) return undefined
-  if (models.owner && ctx.sandbox.owner && account(ctx.sandbox.owner) !== models.owner) return undefined
-  return models
-}
-
 /** A person's account name inside sandboxes (a Linux user name): `me()` made fit for one. */
 export const account = (who: string = me()): string => {
   let name = who.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z_]+/, "").slice(0, 32)
   if (!name || name === "root") name = `u-${name || "person"}`
   return name
+}
+
+/**
+ * What a person set for the sandboxes they make, and for those only (their model proxy, their
+ * OpenCode providers), kept with each sandbox under `key` of the plugin's own data. Whoever
+ * wakes it later, a teammate or a scheduled wake, then makes it as its maker would: with the
+ * maker's, never with their own.
+ *
+ * As the maker: `mine` is what it gets, and what is kept. As anyone else: what the maker's last
+ * wake kept. Names only, as everything in a sandbox's data: a key stays a secret at the provider.
+ */
+export const makersOwn = <A>(
+  ctx: { readonly sandbox: { readonly owner: string }; readonly state: { readonly get: () => Record<string, unknown>; readonly set: (patch: Record<string, unknown>) => void }; readonly planning: boolean },
+  key: string,
+  mine: A | undefined,
+): A | undefined => {
+  const kept = ctx.state.get()[key] as A | null | undefined
+  if (ctx.sandbox.owner && account(ctx.sandbox.owner) !== account()) return kept ?? undefined
+  if (!ctx.planning && JSON.stringify(kept ?? null) !== JSON.stringify(mine ?? null)) ctx.state.set({ [key]: mine ?? null })
+  return mine
+}
+
+/** The model proxy a sandbox's agents use: its maker's (see `makersOwn`), kept by each agent's plugin. */
+export const modelsFor = (ctx: Parameters<typeof makersOwn>[0] & { readonly registry: { readonly models?: { readonly anthropicBaseUrl?: string; readonly openaiBaseUrl?: string } } }) => {
+  const models = ctx.registry.models
+  return makersOwn(
+    ctx,
+    "models",
+    models?.anthropicBaseUrl || models?.openaiBaseUrl
+      ? { ...(models.anthropicBaseUrl ? { anthropicBaseUrl: models.anthropicBaseUrl } : {}), ...(models.openaiBaseUrl ? { openaiBaseUrl: models.openaiBaseUrl } : {}) }
+      : undefined,
+  )
 }
 
 const STALE_LOCK_SECONDS = 20 * 60

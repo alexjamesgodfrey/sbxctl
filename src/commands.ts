@@ -57,6 +57,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "change", "flag", "preview [BRANCH] [--name N] [--pr N] [--provider P] [--pair] [--comment] [--no-open] [--json]", "a sandbox for one branch, at that branch's head"),
   command("sandboxes", "read", "flag", "preview ls [--json]", "the previews"),
   command("sandboxes", "change", "no", "preview rm NAME... | --closed", "remove previews: the named ones, or those of closed PRs"),
+  command("sandboxes", "change", "flag", "wake [NAME] [--cron \"M H DOM MON DOW\"] [--at TIME] [--tz ZONE] [--off] [--due] [--json]", "when NAME wakes by itself: on a cron line, once at a time, or (--off) never. With no option: its schedule, or without NAME every schedule. --due wakes what is due now (what a cron runs every minute)"),
   command("sandboxes", "interactive", "no", "tui", "sandboxes, profiles and their actions, in the terminal"),
 
   command("profiles", "read", "flag", "profile ls [--json]", "the profiles, and which is the default"),
@@ -73,6 +74,9 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("profiles", "interactive", "no", "config setup", "set up your configuration by answering questions: a teammate's file, your sign-ins, the default profile (for a person at a terminal)"),
   command("profiles", "change", "flag", "config import FILE [--repo R] [--replace] [--dry-run] [--json]", "add the profiles of a configuration someone gave you to yours (FILE - reads stdin; --repo R: it is that repo's own config)"),
   command("profiles", "change", "flag", "state setup [--json]", "make the store a shared profile keeps its sandboxes in ([state]): once, by someone allowed to"),
+  command("profiles", "change", "flag", "cron setup [--json]", "make what wakes a shared profile's sandboxes on their schedules ([cron]), or bring it up to date: once, and after the profile's config changes"),
+  command("profiles", "read", "flag", "cron status [--json]", "whether it is set up, and when `wake --due` last ran for the profile"),
+  command("profiles", "change", "flag", "cron rm [--json]", "take it away; schedules stay, and nothing acts on them"),
   command("profiles", "change", "no", "trust [--base PROFILE] [--revoke]", "use this repo's sandbox config (.sbxctl/) on this machine"),
 
   command("agents", "read", "no", "skill show [TOPIC]", "the guide for coding agents: how to drive sbx (topics: config)"),

@@ -8,10 +8,11 @@
  */
 import { randomBytes } from "node:crypto"
 import { Cause, Effect, Exit, Schedule } from "effect"
+import { hostname } from "node:os"
 import { join } from "node:path"
 import { providersOf, type ProfileConfig } from "./config.ts"
 import { assemble, bootFromStdin, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
-import { isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
+import { duration, isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
 import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
 import { orderedSteps } from "./image.ts"
 import type {
@@ -23,6 +24,7 @@ import { originOf } from "./repo.ts"
 import { makeSharing, me } from "./shared.ts"
 import { stateStore } from "./state-provider.ts"
 import type { Kind, Sandbox, Store } from "./state.ts"
+import { dueNow, scheduleOf, type WakeSchedule } from "./wake.ts"
 import { base, BASE_IMAGE, setupFiles } from "../plugins/base/index.ts"
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
@@ -120,6 +122,30 @@ export interface UpOptions {
   /** For a new sandbox made by `CommandContext.scratch`: the plugin it is made for, and the image
    * it starts from. */
   readonly scratch?: { readonly plugin: string; readonly image: ImageSpec }
+  /** A wake nobody is at (a schedule's): nothing of this machine or of whoever runs it is added
+   * to the sandbox or kept here. No account in it, no way in from here, no apps. */
+  readonly unattended?: boolean
+}
+
+/** What `sbx wake --due` did about one sandbox whose schedule asked for a wake. */
+export interface WakeOutcome {
+  readonly sandbox: string
+  /** woken: it was asleep and is up. awake: it was up already. skipped: the wake was missed by too
+   * long to make up for. busy: someone else is changing it; the next run looks again. */
+  readonly outcome: "woken" | "awake" | "skipped" | "busy" | "failed"
+  readonly error?: string
+}
+
+/** The last time something ran `sbx wake --due` for a profile, as it is kept in the state provider. */
+export interface WakeRun {
+  /** Epoch seconds. */
+  readonly at: number
+  readonly by: string
+  readonly host: string
+  /** What that run did. Most runs find nothing due. */
+  readonly outcomes: ReadonlyArray<WakeOutcome>
+  /** The last few things any run did, newest first, each with when (epoch seconds). */
+  readonly recent?: ReadonlyArray<WakeOutcome & { readonly at: number }>
 }
 
 export interface Plan {
@@ -597,7 +623,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const seenEvents = new Set<string>()
         const pendingEvents: Promise<unknown>[] = []
         const dispatchEvent = (ev: string) => {
-          if (seenEvents.has(ev)) return
+          if (options.unattended || seenEvents.has(ev)) return
           seenEvents.add(ev)
           const h = handle(instance)
           for (const p of plugins) {
@@ -703,6 +729,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (unseen) return yield* sharing.flush(name)
         // A preview is for looking at the running app: it is only added to your apps when asked.
         // The network still gives this machine its way in.
+        if (options.unattended) return yield* sharing.flush(name)
         yield* Effect.all(
           [
             introduce(store.get(name)!, instance, introOpts, firstBoot, networkOnly),
@@ -1012,6 +1039,27 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             : { level: "fix", label: `shared: ${state.description}`, fix: reached.failure.message },
         )
       } else findings.push({ level: "info", label: "not shared: its sandboxes are known only to the machine that made them (a state provider shares them: [state] provider)" })
+      if (profile.cron) {
+        // It runs somewhere else, as itself: a token in a file on one machine is out of its reach.
+        if (/~\/\.modal\.toml/.test(profile.provider.credentials ?? "")) {
+          findings.push({
+            level: "fix",
+            label: `scheduled wakes: ${profile.cron.description} cannot sign in to Modal`,
+            fix: `the Modal token is ${profile.provider.credentials}, a file on this machine: keep it in the profile's secret provider instead ([modal] secret), where the cron can read it`,
+          })
+        }
+        const run = yield* lastRun.pipe(Effect.catch(() => Effect.succeed(null)))
+        const ago = run ? Date.now() / 1000 - run.at : Infinity
+        findings.push(
+          ago < 300
+            ? { level: "ok", label: `scheduled wakes: ${profile.cron.description} ran \`sbx wake --due\` ${Math.round(ago)}s ago` }
+            : {
+                level: "fix",
+                label: `scheduled wakes: ${profile.cron.description}`,
+                fix: `${run ? `\`sbx wake --due\` last ran ${duration(ago * 1000)} ago` : "nothing has run `sbx wake --due` for this profile yet"}, so no schedule is acted on: \`sbx cron setup ${pctx.profile.flags}\` (and \`sbx cron status ${pctx.profile.flags}\` says more)`,
+              },
+        )
+      }
       if (!plugins.some((p) => p.id === "sleep")) {
         findings.push({ level: "info", label: `idle sleep: off (add the sleep plugin). Sandboxes sleep by \`sbx sleep\`${provider.lifetimeLimit !== false ? " or at the lifetime limit" : ""}` })
       }
@@ -1021,6 +1069,98 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     /** After the last lifecycle operation of a command. */
     const finish = eachSoft("finishing", (p) => p.finish && lift(p.id, () => p.finish!(pctx)))
+
+    // ------------------------------------------------------------ scheduled wakes (wake.ts)
+
+    /** Set when a sandbox wakes by itself, or with null take that away. What is given is the whole schedule. */
+    const schedule = (name: string, change: Pick<WakeSchedule, "cron" | "tz" | "at"> | null): Effect.Effect<WakeSchedule | null, SbxError> =>
+      sharing
+        .exclusive(
+          name,
+          "scheduling",
+          Effect.gen(function* () {
+            yield* need(name)
+            notes(name).set({ wake: change === null ? null : { ...change, by: me(), since: Date.now() / 1000 } })
+            return scheduleOf(notes(name).get().wake)
+          }),
+        )
+        .pipe(Effect.map((kept) => kept ?? null))
+
+    /** Where the last run of `wakeDue` for the profile is noted, for everyone to read. */
+    const runKey = `cron/${profile.name}/${provider.name}`
+    const lastRun: Effect.Effect<WakeRun | null, SbxError> = profile.state
+      ? stateStore(profile.state)
+          .get(runKey)
+          .pipe(
+            Effect.map((text) => {
+              try {
+                return text ? (JSON.parse(text) as WakeRun) : null
+              } catch {
+                return null
+              }
+            }),
+          )
+      : Effect.succeed(null)
+
+    /**
+     * Wake the profile's sandboxes on this provider whose schedule asks for it now. Runs with
+     * nobody watching, every minute: a schedule is marked as acted on before its sandbox is woken,
+     * so a wake that fails is tried once and said, not tried again each minute.
+     */
+    const wakeDue = (now: number = Date.now() / 1000): Effect.Effect<ReadonlyArray<WakeOutcome>, SbxError> =>
+      Effect.gen(function* () {
+        // Not going by what this machine last saw: where it runs there may be nothing to go by,
+        // and a run that could not read the schedules has to say so, not find nothing due.
+        yield* sharing.pull
+        const scheduled = store.all().filter((s) => s.profile === profile.name && !madeElsewhere(s) && scheduleOf(s.plugins.core?.wake))
+        const outcomes: WakeOutcome[] = []
+        for (const listed of scheduled) {
+          // Before taking its lock: most minutes nothing is due.
+          const seen = dueNow(scheduleOf(listed.plugins.core?.wake)!, now)
+          if (!seen.due && !seen.skipped) continue
+          const name = listed.name
+          const outcome = yield* sharing
+            .exclusive(
+              name,
+              "waking",
+              Effect.gen(function* () {
+                const sandbox = store.get(name)
+                const kept = sandbox ? scheduleOf(notes(name).get().wake) : null
+                if (!sandbox || !kept) return null
+                const { due, skipped, after } = dueNow(kept, now)
+                if (!due && !skipped) return null
+                notes(name).set({ wake: after })
+                if (skipped) return { sandbox: name, outcome: "skipped" } satisfies WakeOutcome
+                // Said to everyone before the wake, which takes a while and may fail.
+                yield* sharing.flush(name)
+                if (yield* running(sandbox)) return { sandbox: name, outcome: "awake" } satisfies WakeOutcome
+                const woke = yield* waking(name, { open: false, pair: false, unattended: true }).pipe(Effect.result)
+                if (woke._tag === "Success") return { sandbox: name, outcome: "woken" } satisfies WakeOutcome
+                const error = woke.failure.message.split("\n")[0]!.slice(0, 400)
+                if (after) notes(name).set({ wake: { ...after, error } })
+                return { sandbox: name, outcome: "failed", error } satisfies WakeOutcome
+              }),
+              { skipIfBusy: true },
+            )
+            .pipe(
+              Effect.map((done): WakeOutcome | null => (done === undefined ? { sandbox: name, outcome: "busy" } : done)),
+              Effect.catch((e) => Effect.succeed<WakeOutcome | null>({ sandbox: name, outcome: "failed", error: e.message.split("\n")[0]!.slice(0, 400) })),
+            )
+          if (outcome) {
+            outcomes.push(outcome)
+            say(`${name}: ${outcome.outcome === "woken" ? "woken, as scheduled" : outcome.outcome === "awake" ? "due, and awake already" : outcome.outcome === "skipped" ? "a scheduled wake was missed by more than an hour; skipped" : outcome.outcome === "busy" ? "due, but someone is changing it; looking again next time" : `its scheduled wake failed: ${outcome.error}`}`)
+          }
+        }
+        if (profile.state) {
+          const before = outcomes.length ? [] : ((yield* lastRun.pipe(Effect.catch(() => Effect.succeed(null))))?.recent ?? [])
+          const recent = outcomes.length
+            ? [...outcomes.map((o) => ({ ...o, at: now })), ...((yield* lastRun.pipe(Effect.catch(() => Effect.succeed(null))))?.recent ?? [])].slice(0, 10)
+            : before
+          const run: WakeRun = { at: now, by: me(), host: hostname().split(".")[0]!, outcomes, recent }
+          yield* stateStore(profile.state).put(runKey, JSON.stringify(run)).pipe(Effect.catch((e) => Effect.sync(() => say(`warning: could not note this run in ${profile.state!.description}: ${e.message}`))))
+        }
+        return outcomes
+      })
 
     /** What a plugin's command gets (see CommandContext). */
     const commandContext = (plugin: SandboxPlugin): CommandContext => ({
@@ -1076,7 +1216,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ),
     })
 
-    return { profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, setup, logs, run, inspect, check, activity, plan, doctor, finish, sync }
+    return { profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, setup, logs, run, inspect, check, activity, plan, doctor, finish, sync, schedule, wakeDue, lastRun }
   })
 
 export type Engine = Effect.Success<ReturnType<typeof makeEngine>>

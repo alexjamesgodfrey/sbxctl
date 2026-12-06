@@ -157,6 +157,24 @@ The sandbox sleeps after two minutes without use, with nothing running on this s
 | `sbx up t1`, then `sbx run t1 -- cat /var/log/sbx-sleep.log` | what it decided: `idle 2m (last use: woke)`, `going to sleep`, `stopped; exiting` |
 | `sbx run t1 -- /run/sbx/sleep.sh`, then `sbx ls` | sleeps at once, on request from inside |
 
+### Scheduled wakes
+A sandbox wakes at a set time. Nothing here is always on, so you run by hand what a cron runs every
+minute ([README](README.md#scheduled-wakes)).
+
+| Command | Expect |
+| --- | --- |
+| `sbx wake t1` | `t1 has no scheduled wake`, and that `sbx up t1` wakes it now. Nothing is woken |
+| `sbx wake t1 --at +2m`, then `sbx sleep t1` | `t1 wakes once at …`, and a note that nothing runs `sbx wake --due` for the profile right now |
+| `sbx wake --due` | `nothing is due in profile local` |
+| the same two minutes later | `waking t1`, then `t1  woken`; `sbx ls` has it awake |
+| `sbx wake t1`; `sbx wake --due` | no schedule left: a single time happens once. Nothing is due |
+| `sbx wake t1 --cron "0 8 * * 1-5" --tz America/Los_Angeles`, `sbx wake`, `sbx wake t1 --off` | the line, its zone and the next time; then gone |
+| `sbx wake t1 --cron "0 8 * *"`, `--tz Mars/Olympus`, `--at yesterday` | each is refused and says what to write |
+
+For the same between two machines, give the profile a state provider as in the next section and run
+`sbx wake --due` from the second one with `SBX_USER=cron`: the sandbox is woken from the snapshot the
+first one left, stays its maker's, and gets no account for `cron`.
+
 ### A repo's config, shared between two people
 Two people are two config and state directories here, on one Docker daemon, and a SQLite file is the
 state provider they share (on a team it is a DynamoDB table or a D1 database: [State providers](README.md#state-providers)).
@@ -382,6 +400,22 @@ scratch config (`SBX_CONFIG_DIR`, `SBX_STATE_DIR`), a profile whose `[modal] sec
 | a secret that isn't there, the wrong `vault`, an item without the fields, `secret = "op://…"` | each says what is wrong; the last without asking 1Password |
 | exe.dev: `[exe] secret` naming a 1Password item of the kind SSH Key | the key in `<state>/exe/key-…` is one `ssh-keygen -y -f` reads; with a key exe.dev doesn't know, `sbx doctor` fails at exe.dev (`invalid token`), not at reading it |
 | `sbx up`, `run`, `sleep`, `up`, `rm` with the token from 1Password | a whole lifecycle, and `op` ran once |
+
+## Scheduled wakes on Modal (optional)
+
+The cron provider ([README](README.md#scheduled-wakes)): a Modal function that runs `sbx wake --due`
+every minute. It needs a shared profile whose Modal token is in its secret provider, the `modal`
+command on your machine, and, for secrets or state in AWS, a role for it (`[cron] role_arn`).
+
+| Do | Expect |
+| --- | --- |
+| `[profiles.P.cron] provider = "modal"` (and `role_arn`), then `sbx cron setup -p P` | builds an image once (a few minutes), deploys the app `sbx-cron-P`, and prints who the role has to trust: Modal's OIDC provider, audience `oidc.modal.com`, the function's subject |
+| before the role exists or trusts it: the app's logs in Modal | each run fails at `AssumeRoleWithWebIdentity`, after a line `signing in to AWS as modal:workspace_id:…:function_name:tick:…` with the subject as it really is |
+| the role, with that trust and with `secretsmanager:GetSecretValue` on the token's secret and `GetItem`, `PutItem`, `DeleteItem`, `Scan`, `DescribeTable` on the state table | within two minutes `sbx cron status -p P` says `sbx wake --due last ran …s ago, by cron on modal`, and `sbx doctor -p P` has `ok scheduled wakes` |
+| `sbx up w1 --no-open`, `sbx wake w1 --at +3m`, `sbx sleep w1`, then close the laptop or just wait | `acting: true` in what `wake` prints. After its time `sbx ls` has `w1` awake, and `sbx cron status` lists `w1  woken` |
+| in it: `sbx run w1 -- 'echo $ANTHROPIC_BASE_URL; gh api user --jq .login; ls /home'` | its maker's model proxy and GitHub name, as before the sleep; no account called `cron` |
+| `sbx wake w1 --cron "M * * * *"` for a minute soon, `sbx sleep w1` | woken at that minute; the schedule is still there afterwards, with `last` |
+| `sbx cron rm -p P`, then `sbx cron status -p P` | the app is stopped; a few minutes later `acting` is false and `sbx wake w1` warns that nothing acts on its schedule |
 
 ## On exe.dev
 

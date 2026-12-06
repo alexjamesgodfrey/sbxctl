@@ -62,7 +62,7 @@ export const mountVolumes = async (
 const OVERWRITE_IF_EXISTS = 3 // ObjectCreationType.CREATE_OVERWRITE_IF_EXISTS
 const decoder = new TextDecoder("utf-8", { fatal: false }) // tools can emit invalid UTF-8
 
-const credentials = (profile: string) => {
+export const credentials = (profile: string) => {
   let config: Record<string, any>
   try {
     config = parseToml(readFileSync(`${homedir()}/.modal.toml`, "utf8")) as Record<string, any>

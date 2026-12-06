@@ -23,5 +23,7 @@ export { stateStore, type StateProvider, type StateStore } from "./core/state-pr
 export { awsState, type AwsStateOptions } from "./state/aws.ts"
 export { cloudflareState, type CloudflareStateOptions } from "./state/cloudflare.ts"
 export { fileState, type FileStateOptions } from "./state/file.ts"
+export { cronJob, type CronJob, type CronProvider, type CronStatus } from "./core/cron-provider.ts"
+export { modalCron, type ModalCronOptions } from "./cron/modal.ts"
 export { nitro, type NitroOptions } from "./providers/nitro/index.ts"
 export * from "./plugins/index.ts"

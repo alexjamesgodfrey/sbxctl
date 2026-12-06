@@ -68,9 +68,14 @@ The command may be installed as `sbx` or `sbxctl`; they are the same. A repo can
    asks for its sandboxes to be shared (see "Share a profile's sandboxes" below), and do not
    change or remove one otherwise. `sbx state setup` makes a table or database in the team's
    account: run it only when the person asks for that.
-8. **`sbx run` runs as root inside the sandbox** and returns the command's own exit status. It
+8. **A schedule wakes a sandbox with nobody watching, and each wake is billed.** Give a sandbox
+   one (`sbx wake NAME --cron ...`) only when the person asks, and say what you set. `sbx cron
+   setup` and `sbx cron rm` deploy into the team's cloud account, or take away what wakes
+   everyone's sandboxes: run them only when the person asks for that. Reading is free: `sbx wake`,
+   `sbx wake NAME`, `sbx cron status`.
+9. **`sbx run` runs as root inside the sandbox** and returns the command's own exit status. It
    gives up after 10 minutes, so start anything longer in the background there (see below).
-9. **Run `sbx skill setup` and `sbx skill remove` only when the person asked for it.** They write
+10. **Run `sbx skill setup` and `sbx skill remove` only when the person asked for it.** They write
    into the configuration of the coding agents on the person's machine (with `--project`, into
    the repo). Nothing in sbx runs them by itself. `sbx doctor` notes when an agent is without the
    skill: pass that on, and leave it there. `sbx skill status` and `--dry-run` change nothing.
@@ -100,8 +105,9 @@ instead, and one that a repo's config defines has `fromRepo`.
 (`dev` or `preview`), `repo`, `branch` (the one asked for with `--branch`; null means the repo's
 default), `workdir` (where its repo is, inside it), `owner`, `provider` (the name of the one it
 was made on and stays on; null for an old sandbox, which is on its profile's own), `createdAt`,
-`wokeAt` and `sleptAt` (ISO 8601, or null). `sbx up --json` and `sbx sleep --json` print the same
-record as `sandbox`.
+`wokeAt` and `sleptAt` (ISO 8601, or null), and `wake`: null, or when it wakes by itself (`sbx
+wake`), as `{ cron, tz, at, next, last, error, by }`. `sbx up --json` and `sbx sleep --json` print
+the same record as `sandbox`.
 `status` is one of:
 
 | status | meaning | what you can do |
@@ -136,6 +142,10 @@ command fails and says which there are.
 | `sbx run NAME -- COMMAND...` | run a command in it | the command's output |
 | `sbx setup NAME` | upload the setup scripts as they are now and run them | |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again (T3 Code, Rex.app, the Codex app): for the person, when they ask | |
+| `sbx wake NAME [--cron "M H DOM MON DOW"] [--at TIME] [--tz ZONE]` | give it a schedule: it wakes by itself on the cron line (five fields, read in `ZONE`, an IANA name such as `America/Los_Angeles`; UTC without `--tz`), once at `TIME` (`2026-12-08T08:00` in `ZONE` or this machine's zone, `2026-12-08T16:00Z`, or `+90m`, `+2h`, `+3d` from now), or both. What is given is the whole schedule: it replaces the one before. A wake only wakes it; it sleeps again when idle. Only when the person asks: every wake is billed | `--json`: `{ sandbox, wake, acting }`; `acting` false means nothing is running `sbx wake --due` for its profile, so the schedule is kept but not acted on |
+| `sbx wake NAME --off` | take its schedule away | `--json`: `{ sandbox, wake: null }` |
+| `sbx wake NAME`, `sbx wake` | one sandbox's schedule; every sandbox with one. Never wakes anything: `sbx up NAME` wakes a sandbox now | `--json`: `{ sandbox, wake, acting }`; `{ wakes, profiles }`, each profile with `acting` and `lastRun` |
+| `sbx wake --due [-p PROFILE]` | wake the profile's sandboxes whose schedule says now. It is what a cron runs every minute, on a machine that is always on; not for a task | `--json`: `{ profile, outcomes }`, each `{ sandbox, outcome }` with `woken`, `awake`, `skipped`, `busy` or `failed` (and `error`). Exit 1 when one failed |
 | `sbx preview [BRANCH] [--name N] [--pr N] [--provider P] [--pair] [--comment] [--no-open]` | a sandbox for one branch, at the head that is pushed | `--json`: `{ sandbox, urls, branch, head, pr }` |
 | `sbx preview ls` | the previews | `--json` |
 | `sbx preview rm NAME...`, `sbx preview rm --closed` | remove previews: the named ones, or those of closed pull requests | |
@@ -153,6 +163,9 @@ command fails and says which there are.
 | `sbx config check` | check the configuration without touching anything. Exit 1 when something is wrong | `--json` |
 | `sbx config import FILE [--repo R] [--replace] [--dry-run]` | add the profiles of a configuration the person was given to theirs (`FILE` `-`: stdin). `--repo R`: the file is that repo's own `.sbxctl/config.toml`, and does not name the repo | `--json`: `{ profiles, replaced, defaultProfile, repo, dropped, notes, file, dryRun, copy }` |
 | `sbx state setup [-p PROFILE]` | make the store a shared profile keeps its sandboxes in (a DynamoDB table, a D1 database), once. The person's decision: it makes something in their account | `--json`: `{ profile, state, made }` |
+| `sbx cron status [-p PROFILE]` | whether anything acts on the profile's schedules: its cron provider (`[cron]`), and when `sbx wake --due` last ran for it | `--json`: `{ profile, cron, deployed, acting, lastRun, recent, scheduled }`; `problem` when it could not be asked whether it is deployed |
+| `sbx cron setup [-p PROFILE]` | make what runs `sbx wake --due` for a shared profile every minute (a Modal function), or bring it up to date after the profile's config changed. The person's decision: it deploys into their team's account | `--json`: `{ profile, cron, runs, identity }` |
+| `sbx cron rm [-p PROFILE]` | take that away; schedules stay and nothing acts on them. The person's decision | `--json`: `{ profile, cron, removed }` |
 | `sbx trust [--base PROFILE] [--revoke]` | use a repo's sandbox config on this machine (`--base`: which profile of the person's own it builds on). The person's decision | |
 | `sbx commands` | every command | `--json` |
 | `sbx version` | which sbxctl this is | `--json` |
@@ -500,9 +513,77 @@ someone allowed to runs `sbx state setup -p work` once to make the table; every 
 same profile (a repo's `.sbxctl/config.toml` is how a team shares one) and a sign-in that can use
 the table; `sbx doctor -p work` says whether this machine reaches it.
 
+### Wake a sandbox on a schedule
+
+"Have api up every weekday morning" or "wake it at six tonight" is a schedule on the sandbox:
+
+```sh
+sbx wake api --cron "0 8 * * 1-5" --tz America/Los_Angeles --json   # weekdays at 08:00 there
+sbx wake api --at +3h --json                                        # once, three hours from now
+sbx wake api --json                                                 # what it is now, and `next`
+sbx wake api --off --json                                           # never by itself again
+```
+
+Ask which time zone when the person gave a time without one and it matters; without `--tz` a
+cron line is in UTC. Each of the first two replaces the schedule that was there: for a cron line
+and a single time together, give both in one command.
+
+A sandbox that is asleep cannot wake itself, so something that is always on has to act on the
+schedules: it runs `sbx wake --due` every minute. Look at `acting` in what `sbx wake` printed.
+When it is false the schedule is kept and nothing will happen: tell the person, and say what
+is missing, from `sbx cron status --json`:
+
+- `cron` is null: the profile has no cron provider. For a shared profile see "Scheduled wakes for
+  a shared profile" below. A profile that is not shared (`state` missing in `sbx profile ls
+  --json`) keeps its sandboxes on one machine, so only that machine's own cron can act: a line
+  there that runs `sbx wake --due -p PROFILE` every minute. Say so, and leave the person's crontab
+  to the person unless they ask you to write it.
+- `cron` is there and `deployed` is false: nobody ran `sbx cron setup -p PROFILE` yet.
+- `deployed` is null with a `problem`: this machine could not ask (its sign-in, most often).
+- `deployed` is true and `acting` false: it runs and fails. `sbx doctor -p PROFILE` says the same;
+  the person looks at its logs where it runs.
+
+A wake does nothing but wake: the sandbox boots as on `sbx up`, with its panes and what its
+boot starts, as its maker's sandbox (their GitHub sign-in, their model proxy), and goes back to
+sleep when it is idle. To have something run then, put it where a boot starts it (a pane in
+`repo.<repo>.panes`), or in the sandbox's own cron. One that is awake at its time is left as it
+is. A wake that fails is tried once: `wake.error` says why, until the next one.
+
+### Scheduled wakes for a shared profile
+
+"Our sandboxes should wake on a schedule without anyone's laptop on" is a cron provider for the
+profile: a Modal function that runs `sbx wake --due` every minute. When the person asks for it,
+add it; it changes nothing until someone sets it up.
+
+```sh
+sbx profile ls --json                        # is it shared? `state` is there
+sbx profile show work                        # "credentials": where its Modal token comes from
+sbx profile set work cron.provider modal
+sbx config check --json
+```
+
+Then say what is left, which is the person's:
+
+- **The Modal token has to be where the function can read it**: in the profile's secret provider.
+  `credentials` in `sbx profile show` says `secret ... in ...` for that; `profile ... in
+  ~/.modal.toml` is one machine's file, and `sbx cron setup` refuses it. Moving the token is the
+  person's (`modal.secret`, `sbx skill show config`).
+- **With secrets or state in AWS (`state.provider` is `aws`, or `secrets.provider` is), the
+  function needs a role**: `sbx profile set work cron.role_arn ARN`, once the person gives the
+  ARN. The role reads the secret with the Modal token and reads and writes the state table,
+  nothing else, and trusts the function's identity, which `sbx cron setup` prints. Someone with
+  the AWS account makes it. For anything else it must sign in with, `cron.secret` names a Modal
+  secret whose keys it gets in its environment.
+- **`sbx cron setup -p work`** deploys it into the team's Modal account: run it only when the
+  person says to. Afterwards `sbx cron status -p work --json` has `deployed` and, within a minute
+  or two, `acting`. It is run again after the profile's config changed.
+
+A repo's shared profile takes `[cron]` from the repo's own `.sbxctl/config.toml`, not from the
+person's: `sbx profile set` refuses it there, and the change is a commit to the repo.
+
 ### Install this guide for other agents
 
-Only when the person asked for it (rule 9).
+Only when the person asked for it (rule 10).
 
 ```sh
 sbx skill status --json     # per agent: detected, path, state

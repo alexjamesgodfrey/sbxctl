@@ -35,7 +35,7 @@ describe("what it tells the other plugins", () => {
   })
 
   test("Codex goes through the proxy unless it has an API key", async () => {
-    const ctx = { ...context(), registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, models: { openaiBaseUrl: "https://model-host.example.ts.net:8318/v1" } } } as never
+    const ctx = { ...context(), registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, models: { openaiBaseUrl: "https://model-host.example.ts.net:8318/v1" } }, sandbox: { owner: "" }, state: { get: () => ({}), set: () => {} }, planning: false } as never
     const env = async (auth?: "proxy" | "api-key") => (await Promise.resolve(codex(auth ? { auth } : {}).guest!(ctx)) as { env: Record<string, string> }).env
     for (const auth of [undefined, "proxy"] as const) {
       expect(await env(auth)).toEqual({ SBX_CODEX_AUTH: "proxy", SBX_OPENAI_BASE_URL: "https://model-host.example.ts.net:8318/v1" })
@@ -77,11 +77,67 @@ describe("doctor", () => {
 })
 
 describe("whose model proxy it is", () => {
-  test("agents use it only in sandboxes its owner made (or ones from before owners)", () => {
-    const registry = { models: { anthropicBaseUrl: "https://proxy.example", owner: account() } }
-    expect(modelsFor({ registry, sandbox: { owner: account() } })?.anthropicBaseUrl).toBe("https://proxy.example")
-    expect(modelsFor({ registry, sandbox: { owner: "" } })?.anthropicBaseUrl).toBe("https://proxy.example")
-    expect(modelsFor({ registry, sandbox: { owner: "someone-else" } })).toBeUndefined()
-    expect(modelsFor({ registry: {}, sandbox: { owner: account() } })).toBeUndefined()
+  /** A plugin's own data about one sandbox, as the state database keeps it. */
+  const data = () => {
+    let kept: Record<string, unknown> = {}
+    return { get: () => kept, set: (patch: Record<string, unknown>) => void (kept = { ...kept, ...patch }) }
+  }
+  const registry = { models: { anthropicBaseUrl: "https://proxy.example", owner: account() } }
+
+  test("agents use yours in the sandboxes you made (and in ones from before sandboxes had owners)", () => {
+    expect(modelsFor({ registry, sandbox: { owner: account() }, state: data(), planning: false })?.anthropicBaseUrl).toBe("https://proxy.example")
+    expect(modelsFor({ registry, sandbox: { owner: "" }, state: data(), planning: false })?.anthropicBaseUrl).toBe("https://proxy.example")
+    expect(modelsFor({ registry: {}, sandbox: { owner: account() }, state: data(), planning: false })).toBeUndefined()
+  })
+
+  test("never in a teammate's sandbox, which keeps its maker's: whoever wakes it, it is made the same", () => {
+    const state = data()
+    // Nothing kept yet: a sandbox its maker has not woken since sbx kept such things.
+    expect(modelsFor({ registry, sandbox: { owner: "someone-else" }, state, planning: false })).toBeUndefined()
+    expect(state.get()).toEqual({})
+    // The maker wakes it: theirs is kept with it.
+    process.env.SBX_USER = "someone-else"
+    try {
+      modelsFor({ registry: { models: { anthropicBaseUrl: "https://theirs.example" } }, sandbox: { owner: "someone-else" }, state, planning: false })
+    } finally {
+      delete process.env.SBX_USER
+    }
+    expect(state.get()).toEqual({ models: { anthropicBaseUrl: "https://theirs.example" } })
+    // Anyone else, with a proxy of their own or with none (a scheduled wake): the maker's.
+    expect(modelsFor({ registry, sandbox: { owner: "someone-else" }, state, planning: false })).toEqual({ anthropicBaseUrl: "https://theirs.example" })
+    expect(modelsFor({ registry: {}, sandbox: { owner: "someone-else" }, state, planning: false })).toEqual({ anthropicBaseUrl: "https://theirs.example" })
+    expect(state.get()).toEqual({ models: { anthropicBaseUrl: "https://theirs.example" } })
+  })
+
+  test("a maker who no longer has one takes it out of their sandbox; `sbx plan` keeps nothing", () => {
+    const state = data()
+    modelsFor({ registry, sandbox: { owner: account() }, state, planning: true })
+    expect(state.get()).toEqual({})
+    modelsFor({ registry, sandbox: { owner: account() }, state, planning: false })
+    expect(state.get()).toEqual({ models: { anthropicBaseUrl: "https://proxy.example" } })
+    modelsFor({ registry: {}, sandbox: { owner: account() }, state, planning: false })
+    expect(state.get()).toEqual({ models: null })
+  })
+
+  test("the key that is added is the maker's too, by the name of its secret", () => {
+    const plugin = models({ anthropicBaseUrl: "https://proxy.example/models", keySecret: "my-key" })
+    const state = data()
+    const said: string[] = []
+    const ctx = (owner: string) => ({ sandbox: { name: "api", owner }, state, planning: false, say: (m: string) => void said.push(m) }) as never
+    const rule = { domain: "proxy.example", secret: "my-key", headers: { Authorization: "Bearer $SBX_MODELS_KEY", "x-api-key": "$SBX_MODELS_KEY" } }
+    const maker = account()
+    expect(plugin.sandbox!(ctx(maker))).toEqual({ egress: [rule] })
+    expect(state.get()).toEqual({ egress: { hosts: ["proxy.example"], keySecret: "my-key" } })
+    // A scheduled wake has no proxy of its own, and is nobody's maker: it adds what was kept.
+    process.env.SBX_USER = "cron"
+    try {
+      expect(models({}).sandbox!(ctx(maker))).toEqual({ egress: [rule] })
+      expect(said).toEqual([])
+      // A teammate with a proxy of their own is told that theirs is not what it gets.
+      expect(models({ anthropicBaseUrl: "https://other.example", keySecret: "their-key" }).sandbox!(ctx(maker))).toEqual({ egress: [rule] })
+      expect(said).toEqual([`your model proxy is not added to api: it is ${maker}'s sandbox, and keeps theirs`])
+    } finally {
+      delete process.env.SBX_USER
+    }
   })
 })

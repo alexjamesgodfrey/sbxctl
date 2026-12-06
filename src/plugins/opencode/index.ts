@@ -9,7 +9,7 @@
  * sandbox never hands it your key.
  */
 import type { EgressRule, Finding, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
-import { account } from "../../core/shared.ts"
+import { makersOwn } from "../../core/shared.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import config from "./guest/config.sh" with { type: "text" }
@@ -64,11 +64,10 @@ export const opencode = (options: OpenCodeOptions = {}): SandboxPlugin => {
     keyed.push({ id, secret: provider.secret, baseUrl: String(baseUrl).replace(/\/+$/, ""), host })
   }
 
-  /** Your providers and model, only in a sandbox you made. */
-  const mine = (ctx: SandboxContext) => !ctx.sandbox.owner || account(ctx.sandbox.owner) === account()
-  /** What sbx writes into OpenCode's config: OpenCode's own keys only. */
-  const settings = (ctx: SandboxContext) => {
-    if (!mine(ctx)) return {}
+  /** What sbx writes into OpenCode's config: OpenCode's own keys only. Your providers and
+   * model go into the sandboxes you made, and are kept with them for whoever wakes one later. */
+  const settings = (ctx: SandboxContext) => makersOwn(ctx, "settings", own()) ?? {}
+  const own = () => {
     const provider = Object.fromEntries(
       Object.entries(providers).map(([id, { secret, ...block }]) => [
         id,
@@ -130,11 +129,12 @@ export const opencode = (options: OpenCodeOptions = {}): SandboxPlugin => {
         ],
       },
     ],
-    // The key is added only to sandboxes this person made (see `mine`).
+    // The keys that are added are those of whoever made the sandbox (see `settings`).
     sandbox: (ctx) => {
-      if (!keyed.length || !mine(ctx)) return {}
+      const kept = makersOwn(ctx, "egress", keyed.length ? keyed.map(({ host, secret }) => ({ host, secret })) : undefined)
+      if (!kept?.length) return {}
       return {
-        egress: keyed.map(({ host, secret }): EgressRule => ({ domain: host, secret, headers: { Authorization: `Bearer $${OPENCODE_KEY}` } })),
+        egress: kept.map(({ host, secret }): EgressRule => ({ domain: host, secret, headers: { Authorization: `Bearer $${OPENCODE_KEY}` } })),
       }
     },
     guest: (ctx) => ({

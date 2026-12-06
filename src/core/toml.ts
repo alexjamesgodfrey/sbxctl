@@ -13,12 +13,14 @@ import { readFileSync } from "node:fs"
 import { parse, stringify } from "smol-toml"
 import { antigravity, aws, browse, cache, claude, coauthors, codex, codexApp, docker, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
-import { modal } from "../providers/modal/index.ts"
+import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
 import { localStore } from "../knowledge/local.ts"
 import { person } from "../knowledge/person.ts"
 import { s3Store } from "../knowledge/s3.ts"
 import { onePassword } from "../secrets/onepassword.ts"
+import { modalCron } from "../cron/modal.ts"
+import { secretFields } from "./secrets.ts"
 import { awsState } from "../state/aws.ts"
 import { cloudflareState } from "../state/cloudflare.ts"
 import { nitro } from "../providers/nitro/index.ts"
@@ -45,6 +47,13 @@ export const DEFAULTS: Record<string, Section> = {
   // database: account_id, database, and secret, a secret of the profile's secret provider with
   // the field api_token). Made once with `sbx state setup`.
   state: { provider: "", table: "sbx-state", region: "", profile: "", account_id: "", database: "sbx-state", secret: "" },
+  // The profile's cron provider: what runs `sbx wake --due` every minute with nobody's machine on,
+  // so that sandboxes wake when their schedules say (`sbx wake NAME --cron "0 8 * * 1-5"`).
+  // provider: "modal" (a Modal function on a schedule, in the workspace and environment of
+  // [modal]). It signs in to AWS as role_arn, with its Modal identity, where the profile's
+  // secrets or state are there; secret names a Modal secret whose keys it gets in its
+  // environment. Made once with `sbx cron setup`; needs a state provider.
+  cron: { provider: "", app: "", role_arn: "", region: "", secret: "" },
   // Credentials: profile, a profile in ~/.modal.toml; or secret, a secret of the profile's secret
   // provider ([secrets]) with the fields token_id and token_secret. workspace only names the
   // Modal workspace for people.
@@ -403,6 +412,28 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
         ? checked("[state]", () => cloudflareState({ accountId: st.account_id, database: st.database, token: { from: secretProvider(), name: st.secret } }))
         : undefined
 
+  const cr = c.cron!
+  if (!["", "modal"].includes(cr.provider)) refuse(`[cron] provider is "modal", not ${JSON.stringify(cr.provider)}`)
+  if (cr.provider && !st.provider) refuse(`[cron] needs the profile's sandboxes kept where it can read them: a state provider, [profiles.${name}.state] provider = "aws" or "cloudflare"`)
+  if (cr.provider === "modal" && !hasModal) refuse(`[cron] provider = "modal" runs in the Modal workspace of [modal], which this profile has no credentials for: [profiles.${name}.modal] secret = "..."`)
+  const cron =
+    cr.provider === "modal"
+      ? modalCron({
+          profile: name,
+          ...(cr.app ? { app: cr.app } : {}),
+          environment: m.environment,
+          ...(m.workspace ? { workspace: m.workspace } : {}),
+          token: async () => {
+            if (m.profile) return modalProfileToken(m.profile)
+            const found = await secretFields({ from: secretProvider(), name: m.secret }, "the Modal token", ["token_id", "token_secret"])
+            return { tokenId: found.token_id!, tokenSecret: found.token_secret! }
+          },
+          ...(cr.role_arn ? { roleArn: cr.role_arn } : {}),
+          ...(cr.region || (cr.role_arn && fromAws) ? { region: cr.region || from.region } : {}),
+          ...(cr.secret ? { secret: cr.secret } : {}),
+        })
+      : undefined
+
   const build = {
     modal: () =>
       modal({
@@ -454,7 +485,9 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
         }),
       sshOn && ssh({ relayPort: c.ssh!.relay_port }),
       tailnet && xt.name && tailscaleSsh({ name: xt.name, tag: xt.tag, oauthFile: xt.oauth_file, ssh: xt.ssh }),
-      hasProxy &&
+      // In a shared profile also without a proxy of one's own: a sandbox is woken with its
+      // maker's, which is kept with it (plugins/models).
+      (hasProxy || state) &&
         modelProxy({
           ...(models.anthropic_base_url ? { anthropicBaseUrl: models.anthropic_base_url } : {}),
           ...(models.openai_base_url ? { openaiBaseUrl: models.openai_base_url } : {}),
@@ -529,6 +562,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       ...(c.preview!.wake_url ? { wakeUrl: c.preview!.wake_url } : {}),
     },
     ...(state ? { state } : {}),
+    ...(cron ? { cron } : {}),
   }
 }
 

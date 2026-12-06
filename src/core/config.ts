@@ -16,6 +16,7 @@ import { join } from "node:path"
 import { CONFIG_DIR, isRepo } from "./host.ts"
 import type { CoreSettings, PublishedPort, SandboxPlugin } from "./plugin.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
+import type { CronProvider } from "./cron-provider.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { findRepo, knownAs, knownRepos, originOf, reposDefining, touch, trustOf, type RepoSource } from "./repo.ts"
 
@@ -36,6 +37,8 @@ export interface ProfileConfig {
   readonly state?: StateProvider
   /** It has a state provider: everyone who uses the profile sees and wakes the same sandboxes. */
   readonly shared: boolean
+  /** What wakes its sandboxes on their schedules with nobody's machine on: its cron provider. */
+  readonly cron?: CronProvider
   /** The config file that defines it. */
   readonly source: string
   /** The repo whose config defines it, if one does. */
@@ -98,6 +101,9 @@ export interface ProfileInput {
   readonly state?: StateProvider
   /** No longer used: a profile is shared when it has a `state`. `true` without one is refused. */
   readonly shared?: boolean
+  /** Run `sbx wake --due` for the profile every minute, somewhere that is always on:
+   * `modalCron({ ... })`. Set up once with `sbx cron setup`; needs a `state`. */
+  readonly cron?: CronProvider
   readonly provider?: ProviderDefinition
   /**
    * More providers a sandbox of this profile can be made on, next to `provider`, which stays the
@@ -260,6 +266,8 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
         'In config.toml, [profiles.<name>.state] provider = "aws" (a DynamoDB table) or "cloudflare" (a D1 database); in config as code, state: awsState({ ... })',
     )
   }
+  const cron: CronProvider | undefined = pick("cron") ?? base?.cron
+  if (cron !== undefined && cron?.kind !== "cron") refuse("cron is a cron provider, such as modalCron({ ... })")
   return {
     name,
     base: baseName,
@@ -269,6 +277,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
     plugins,
     ...(state ? { state } : {}),
     shared: state !== undefined,
+    ...(cron ? { cron } : {}),
     source: origin.source ?? "",
     ...(origin.repo ? { repo: origin.repo } : {}),
     ...(origin.ignored?.length ? { ignored: origin.ignored } : {}),
