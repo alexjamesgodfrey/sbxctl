@@ -246,7 +246,7 @@ describe("the CLI, as an agent runs it", () => {
     const listed = sbx("profile", "ls", "--json")
     expect(listed.json()).toEqual({
       defaultProfile: "work",
-      profiles: [{ name: "work", provider: "Modal m/dev", plugins: ["ssh", "codex", "claude", "lazyvim", "t3", "rex", "sleep"], defaultRepo: "acme/app", sandboxes: 0 }],
+      profiles: [{ name: "work", provider: "Modal m/dev", plugins: ["ssh", "codex", "claude", "antigravity", "lazyvim", "t3", "rex", "sleep"], defaultRepo: "acme/app", sandboxes: 0 }],
     })
     expect(sbx("preview", "ls", "--json", "--local").code).not.toBe(0) // an option that does not exist is refused, not ignored
   })
@@ -393,7 +393,7 @@ describe("the CLI, as an agent runs it", () => {
     expect(readFileSync(join(config, "config.toml"), "utf8")).toBe(GOOD)
 
     expect(sbx("profile", "set", "work", "sandbox.ports", '[{ name = "web", port = 3000 }]').code).toBe(0)
-    expect(sbx("profile", "set", "work", "shared", "true").code).toBe(0)
+    expect(sbx("profile", "set", "work", "state.provider", "aws").code).toBe(0)
     expect(readFileSync(join(config, "config.toml"), "utf8")).toContain('ports = [{ name = "web", port = 3000 }]')
     expect(sbx("config", "check", "--json").json().ok).toBe(true)
     write(GOOD)
@@ -431,6 +431,11 @@ describe("the CLI, as an agent runs it", () => {
     expect(sbx("up", "-h").stdout).toStartWith("usage: sbx up NAME [--repo URL]")
     expect(sbx("profile", "--help").stdout).toContain("  profile set NAME SECTION.KEY VALUE [--json]")
     for (const c of COMMANDS) expect(sbx(...c.name.split(" "), "--help").code, c.name).toBe(0)
+    // A plugin's command too, without running it.
+    const plugin = (JSON.parse(sbx("commands", "--json").stdout).pluginCommands as Array<{ name: string; summary: string }>)[0]!
+    const help = sbx(...plugin.name.split(" "), "--help")
+    expect([help.code, help.stdout]).toEqual([0, expect.stringContaining(`usage: sbx ${plugin.name}`)])
+    expect(help.stdout).toContain(plugin.summary)
     // What follows the `--` of `run`, or its sandbox, is the sandbox's own.
     expect(sbx("run", "x", "--", "ls", "--help").stderr).toContain("no sandbox named x")
     // An option it does not have: the command's usage, not advice about dashes.

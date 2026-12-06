@@ -18,8 +18,8 @@
  * - sidecars: a VM of its own for each, made on every wake and removed on every sleep, reached
  *   from the sandbox by its name through exe.dev's VM-to-VM integration. Its identity is an
  *   exe.dev identity token that only that VM can get;
- * - secrets and the registry of shared sandboxes: a small VM that nothing can reach but the
- *   holder of the profile's key (guest/vault.py).
+ * - secrets: a small VM that nothing can reach but the holder of the profile's key
+ *   (guest/vault.py).
  *
  * Not there: public tunnels (exe.dev publishes one port of a VM, not several).
  */
@@ -64,7 +64,6 @@ const CAPABILITIES: ReadonlySet<Capability> = new Set([
   "snapshots",
   "runtime.vm",
   "secrets",
-  "registry",
   "egress.headerInjection",
   "sidecars",
   "sidecars.identity",
@@ -1063,12 +1062,6 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
     exitSnapshot: (id, { waitSeconds }) => attempt("exit snapshot", () => exitSnapshot(id, waitSeconds)),
     // The VM an instance leaves is the sandbox's one snapshot: there is never one to throw away.
     discardExitSnapshot: () => Effect.void,
-    kv: {
-      list: (keyPrefix) => attempt("registry", () => vaultCall<ReadonlyArray<{ key: string; value: string }>>({ op: "kv.list", prefix: keyPrefix })),
-      get: (key) => attempt("registry", () => vaultCall<string | null>({ op: "kv.get", key })),
-      put: (key, value, opts) => attempt("registry", () => vaultCall<boolean>({ op: "kv.put", key, value, ifAbsent: opts?.ifAbsent ?? false })),
-      delete: (key) => attempt("registry", () => vaultCall<null>({ op: "kv.delete", key }).then(() => undefined)),
-    },
     hasSecret: (name) => attempt(`secret ${name}`, () => vaultCall<boolean>({ op: "secret.has", name })),
     putSecret: (name, values) => attempt(`secret ${name}`, () => vaultCall<null>({ op: "secret.put", name, values }).then(() => undefined)),
     readSecret: (name) => attempt(`reading secret ${name}`, () => secretValues(name)),

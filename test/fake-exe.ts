@@ -84,7 +84,7 @@ export const fakeExe = () => {
   /** Called before each lobby command: a test's way to have something else happen at exe.dev at
    * that very moment (another sbx making the same thing). */
   let before: (command: string) => void = () => {}
-  const vault = { kv: new Map<string, string>(), secrets: new Map<string, Record<string, string>>() }
+  const vault = { secrets: new Map<string, Record<string, string>>() }
   /** Lobby commands sent over ssh, where their text is an argument of a local process. */
   const lobbyCalls: string[] = []
   /** Lobby commands sent in a request's body. */
@@ -251,17 +251,6 @@ export const fakeExe = () => {
     const request = JSON.parse(stdin) as Record<string, any>
     const answer = (() => {
       switch (request.op) {
-        case "kv.list":
-          return [...vault.kv].filter(([k]) => k.startsWith(request.prefix ?? "")).map(([key, value]) => ({ key, value }))
-        case "kv.get":
-          return vault.kv.get(request.key) ?? null
-        case "kv.put":
-          if (request.ifAbsent && vault.kv.has(request.key)) return false
-          vault.kv.set(request.key, request.value)
-          return true
-        case "kv.delete":
-          vault.kv.delete(request.key)
-          return null
         case "secret.has":
           return vault.secrets.has(request.name)
         case "secret.put":

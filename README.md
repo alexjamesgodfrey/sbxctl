@@ -54,6 +54,7 @@ one, and everything that touches credentials or the network comes from it:
 | --- | --- |
 | Sandbox provider: a Modal workspace + environment, or an exe.dev account | `[profiles.P.modal] profile/environment` (a `~/.modal.toml` profile), or `secret` (a token kept with the profile's [secret provider](#secret-providers)). Or `[profiles.P.exe] ssh_key` (see [Providers](#providers)) |
 | Secret provider: where the sandbox provider's own credentials are kept, for a team | `[profiles.P.secrets] provider` (`"aws"` or `"1password"`); none needed when they are on your machine |
+| State provider: where a [shared](#shared-sandboxes) profile keeps its sandboxes, for everyone | `[profiles.P.state] provider` (`"aws"` or `"cloudflare"`); none for a profile whose sandboxes are each machine's own |
 | Plugins | the profile's sections in `config.toml`, or its `plugins` list in `sbxctl.config.ts` |
 | AWS role | `sbx aws-setup -p P --aws-profile X`: Modal OIDC provider + role `sbx-P` in that account |
 | GitHub token, OpenAI key, edge CA key | Modal Secrets in that profile's Modal environment (`sbx secret github -p P`, `sbx init -p P`) |
@@ -95,6 +96,8 @@ The built-in ones:
 | egress-`<domain>` | credential | headers from a secret, set on requests to one domain | `[[egress.header]]` | `egressHeader({…})` | `egress.headerInjection` |
 | codex | harness | Codex, through the model proxy or with an API key added at the egress | `[codex] enabled` (on), `model`, `auth`, `secret` | `codex({ model, auth, secret })` | with an API key: `egress.headerInjection`, `secrets` |
 | claude | harness | Claude Code, through the model proxy | `[claude] enabled` (on), `model` | `claude({ model })` | |
+| antigravity | harness | [Google Antigravity](#antigravity): Google's own client, which T3 runs and a terminal has as `agy`. A person signs in to it themselves, inside the sandbox | `[antigravity] enabled` (on) | `antigravity()` | |
+| opencode | harness | [OpenCode](#opencode), with model providers of yours whose keys are added at the egress | `[opencode] enabled = true`, `model`, `providers` | `opencode({ model, providers })` | with a provider secret: `egress.headerInjection`, `secrets` |
 | mcp | tool | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
 | browse | tool | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
 | coauthors | tool | a commit made by the sandbox's shared account [names the people connected](#co-authors) at that moment, in `Co-authored-by:` trailers | `[coauthors] enabled = true` | `coauthors()` | the ssh network |
@@ -141,7 +144,7 @@ openai_base_url = "https://model-host.example.ts.net:8318/v1"
 tailnet_forwards = ["model-host.example.ts.net:8318"]
 
 # on unless turned off: codex, claude,
-# lazyvim, t3, rex
+# antigravity, lazyvim, t3, rex
 
 [profiles.work.modal]
 profile = "acme"
@@ -228,7 +231,7 @@ Settings that belong to the profile itself rather than to a plugin:
 | Image layers of the profile's own (Dockerfile commands) | `[sandbox] image` | `image` | none |
 | [Published ports](#published-ports) | `[sandbox] ports` | `ports` | none |
 | What differs in a [preview](#previews) | `[preview] idle_minutes`, `ports`, `wake_url`, `[preview.repo.<repo>] panes` | `preview` | nothing |
-| [Shared](#shared-sandboxes) between everyone who uses the profile | `shared = true` | `shared` | no |
+| [Shared](#shared-sandboxes) between everyone who uses the profile | `[state] provider` | `state` | no |
 
 `sbx profile ls` lists the profiles; `sbx profile show P` prints one with its defaults filled in.
 
@@ -272,8 +275,8 @@ which is usually one cloud sign-in, so someone who clones the repo runs one comm
 
 ```toml
 # .sbxctl/config.toml
-[profiles.app]
-shared = true             # the team's sandboxes, not one machine's
+[profiles.app.state]        # the team's sandboxes, not one machine's: kept in a DynamoDB table
+provider = "aws"            # (or "cloudflare"); see "Shared sandboxes" below
 
 [profiles.app.modal]
 secret = "team/dev/modal"   # the Modal token, read from the profile's secret provider
@@ -310,7 +313,7 @@ everyone runs the repo with, `sbxctl = "<commit>"` at its top: the launcher fetc
 it with `SBX_TRUST_REPO` set to the repo (running the repo's own script already trusts its code, so
 there is no `sbx trust` step), and an installed `sbx` started in the repo runs that commit instead of
 itself (`SBX_NO_PIN=1` turns that off). See [examples/repo/sbx](examples/repo/sbx) and [examples/repo/team.toml](examples/repo/team.toml). Set up once, by someone who can: the
-token in the cloud secret, the AWS role (`sbx aws-setup`) and the edge CA (`sbx init`).
+token in the cloud secret, the AWS role (`sbx aws-setup`), the edge CA (`sbx init`) and the state table (`sbx state setup`).
 
 **Yours only, for a repo's profile.** What is personal stays out of the repo: give the repo's profile
 sections in your own `~/.config/sbx/config.toml`, which nobody else sees and which win over the repo's.
@@ -367,7 +370,9 @@ each person has in `~/.config/sbx`, which holds the accounts, and adds what is t
 # .sbxctl/config.toml
 [profiles.app]
 extends = "work"          # a profile of your own: it holds the accounts
-shared = true
+
+[profiles.app.state]
+provider = "aws"          # shared: everyone's sandboxes are kept in a DynamoDB table
 
 [profiles.app.sandbox]
 docker = true
@@ -385,7 +390,7 @@ it (the profile's default repo is the repo it lives in). With `extends`, the spl
 | The provider account (your Modal profile and environment) | Which profile of yours it builds on, by name |
 | The network: tailnet, tag and OAuth client | Sizing, runtime, Docker, extra image layers |
 | GitHub, AWS and model access | Repos, setup, panes, published ports |
-| Your own setup script and editor config | The sleep rule, previews, whether sandboxes are shared |
+| Your own setup script and editor config | The sleep rule, previews, whether sandboxes are shared and where they are kept |
 
 A profile that `extends` one of yours gets its provider, plugins and settings, and adds its own on top. Its
 tailnet names and tag, its secrets and its role are the base profile's, so nothing has to be set up twice.
@@ -405,12 +410,13 @@ credentials, and a `config.ts` is code that runs on your machine. sbx therefore 
 `sbx trust`, run in the repo (`sbx trust --revoke` takes it back):
 
 - A `config.toml` whose profiles all extend one of yours and set only `[sandbox]`, `[repo.*]`,
-  `[preview]`, `[sleep]`, `[welcome]`, `[claude]`, `[codex] enabled` and `model`, and `shared` is
+  `[preview]`, `[sleep]`, `[welcome]`, `[claude]`, `[antigravity]`, `[codex] enabled` and `model` is
   trusted once, for the clone and its worktrees. It can change freely within that: none of it reaches your accounts. Which of your
   profiles it builds on is part of what you agreed to, since that is whose credentials its sandboxes
   act with: if it comes to name another one, or brings a new profile, sbx asks again.
 - Anything else is trusted as it is: a `config.ts`, or a `config.toml` that brings its own provider,
-  credentials, egress rules or network. When a file under `.sbxctl/` changes, or a file that a
+  credentials, egress rules, network or `[state]` (where everyone's sandboxes are kept is read and
+  written with your sign-in, so a table somewhere else would hand them out). When a file under `.sbxctl/` changes, or a file that a
   `config.ts` imports by relative path from elsewhere in the repo, sbx stops and asks again. (Packages
   it imports by name are not looked at.)
 - A config with a link in it (`.sbxctl` itself, or anything under it) is never trusted: what a link
@@ -421,16 +427,15 @@ Profiles of the repos you trust work from any directory, which is how `sbx ls` a
 them. `SBX_TRUST=1` trusts whatever config is there, for machines that only ever see one repo, such as CI.
 `SBX_TRUST_REPO=<the repo's root>` trusts that one repo's config only: what a repo's own launcher sets.
 
-In `.sbxctl/config.ts` the same profile is `defineConfig({ profiles: { app: { extends: "work", shared:
-true, plugins: [docker()], ports: [...] } } })`; a plugin with the id of one of the base's replaces it. A
+In `.sbxctl/config.ts` the same profile is `defineConfig({ profiles: { app: { extends: "work", state:
+awsState(), plugins: [docker()], ports: [...] } } })`; a plugin with the id of one of the base's replaces it. A
 `config.toml` can only build on a profile that is itself in a `config.toml`.
 See [examples/repo](examples/repo).
 
 ### Shared sandboxes
 
-With `shared = true` the profile's sandboxes are kept in the provider's own registry (on Modal, a Dict
-called `sbx-sandboxes` in the environment), and each machine's state file is its copy. Everyone who uses
-the profile then sees the same sandboxes:
+A profile with a **state provider** keeps its sandboxes there, and each machine's state file is its copy.
+Everyone who uses the profile then sees the same sandboxes:
 
 ```
 $ sbx ls
@@ -447,16 +452,62 @@ to whoever comes next, and stops when it comes back instead of carrying on over 
 
 What a teammate needs: for a profile that stands by itself, what it reads its accounts with (an AWS
 sign-in, say) and the launcher; for one that extends, access to the same provider account, the network
-and a profile of their own. What they share by using it: the credentials of that account's environment.
+and a profile of their own; and a way into the state provider (below). What they share by using it: the credentials of that account's environment.
 Sandboxes act with the AWS role stored there and, unless GitHub is `per_person`, with the GitHub token
 stored there, so for a team those should be a team's, not one person's. With `per_person`, each person's
 token is kept as a secret in that environment, which everyone who can use it could read.
 
-Modal drops a registry entry that nobody has read or written for seven days. sbx rewrites entries as it
-reads them, and a machine that finds a sandbox of its own copy missing from the registry puts it back:
-only `sbx rm` forgets a sandbox. So that limit only matters for a sandbox no machine has a copy of
-(one made by CI, say) while nobody runs `sbx` for a week. Then it is forgotten, and its snapshots stay
-with the provider until removed there; have CI remove the sandboxes it makes.
+#### State providers
+
+Where the sandboxes are kept is a store of its own, apart from the sandbox provider, so that any
+provider can be shared and the list doesn't depend on the compute. A profile has one or none:
+
+```toml
+[profiles.app.state]
+provider = "aws"            # a DynamoDB table, with each person's AWS sign-in
+# table = "sbx-state"
+# region = ""               # "": [secrets] region when the secret provider is AWS, else us-west-2
+# profile = ""              # yours: the AWS profile to use, when it isn't your default sign-in
+```
+
+```toml
+[profiles.app.state]
+provider = "cloudflare"     # a D1 database, through Cloudflare's API
+account_id = "0123abcd…"
+# database = "sbx-state"
+secret = "team/cloudflare"  # a secret of the profile's secret provider, with the field api_token
+```
+
+| `[state] provider` | Kept in | Reached with | Made by `sbx state setup` |
+| --- | --- | --- | --- |
+| `"aws"` | a DynamoDB table (on demand: a team's sandboxes cost nothing to speak of) | your AWS sign-in, the same one the AWS secret provider reads with | the table, with the key `k` |
+| `"cloudflare"` | a D1 database, table `sbx_state` | an API token with "D1: Edit" on the account, kept with the profile's secret provider: nobody needs anything of Cloudflare's on their machine | the database and its table |
+
+Someone allowed to makes the store once: `sbx state setup -p app`. After that `sbx doctor -p app` says
+whether this machine reaches it. A store has to answer every read with every write made before it, and
+write a key only when it is absent, at once for everyone: the lock that serves two people one after the
+other is made of that. That is why Cloudflare's is D1 and not Workers KV, which has no such write and can
+show what was there up to a minute before. Another store is an object with five functions, in a profile
+written as code ([docs/plugins.md](docs/plugins.md#writing-a-state-provider)):
+
+```ts
+import { awsSecrets, cloudflareState, defineConfig, modal } from "sbxctl"
+
+const secrets = awsSecrets({ region: "us-west-2" })
+export default defineConfig({ profiles: { app: {
+  provider: modal({ secret: { from: secrets, name: "team/dev/modal" } }),
+  state: cloudflareState({ accountId: "0123abcd…", token: { from: secrets, name: "team/cloudflare" } }),
+} } })
+```
+
+**Moving a profile to a state provider**, or to another one: every machine that has a copy of a sandbox
+puts it into the new store the next time it runs `sbx`, so nothing anyone has seen is lost. A sandbox no
+machine has a copy of (one made by CI, say) is not carried over; remove those first, or let CI make them
+again. `shared = true`, which was how a profile was shared before (in the sandbox provider's own store),
+is refused with what to write instead.
+
+sbx rewrites an entry nobody has touched for two days, and a machine that finds a sandbox of its own copy
+missing from the store puts it back: only `sbx rm` forgets a sandbox.
 
 ### Published ports
 
@@ -530,10 +581,11 @@ starts a new one from the latest snapshot.
 | `sbx inspect NAME [--json]` | what runs in a running sandbox: the boot's state, the last setup run, T3's threads, Docker containers (the TUI's `i`) |
 | `sbx url NAME [--json]` | where a running sandbox and its [published ports](#published-ports) are reached |
 | `sbx preview [BRANCH] [--name N] [--pair] [--comment]` | a [preview](#previews) of a branch, made or brought to the branch's head. `sbx preview ls`, `sbx preview rm NAME…`, `sbx preview rm --closed` |
+| `sbx state setup [--json]` | make the store a [shared](#state-providers) profile keeps its sandboxes in, once: by someone allowed to |
 | `sbx trust [--base PROFILE] [--revoke]` | use the [config of the repo](#in-a-repo-one-sandbox-definition-for-everyone) you are in on this machine |
 | `sbx doorman [--port N]` | serve links that wake a sandbox when opened and send the browser on to it (see [Previews](#previews)) |
 | `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the sandbox is asleep (`--force` to override); copies transcripts, deletes its running instance, its snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
-| `sbx ls [--local] [--json]` | every sandbox of every profile: profile, status, since when, who made it, repo. Reads the registry of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
+| `sbx ls [--local] [--json]` | every sandbox of every profile: profile, status, since when, who made it, repo. Reads the state provider of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again: T3 Code's pairing, Rex.app's host list. A teammate runs this (or `sbx up NAME`) to get a shared sandbox into their own apps |
 | `sbx logs NAME [-n LINES]` | the boot log (with the time each boot step took), T3's and tailscaled's |
 | `sbx run NAME -- COMMAND…` | run a command in a sandbox; a single quoted argument is run as a shell command line |
@@ -605,7 +657,8 @@ stays awake: in use (t3)
 
 | Source | In use when |
 | --- | --- |
-| `claude`, `codex` | the agent writes to a session's transcript, whoever started it (T3, a terminal, a script) |
+| `claude`, `codex`, `opencode` | the agent writes to a session's transcript (OpenCode: its database), whoever started it (T3, a terminal, a script) |
+| `antigravity` | it writes to a conversation, in T3 or at a terminal |
 | `t3` | a thread is running or has background tasks; otherwise, when a thread last changed |
 | `pane:<label>` | that Rex pane is typed into or prints something: an agent working in it, a dev server logging requests |
 | `tty:<N>` | the same for any other terminal (T3's, tmux) |
@@ -694,10 +747,11 @@ are left alone unless you asked), to put a sandbox back to sleep when it woke it
 ## First boot
 
 A new sandbox opens ready to use (`[welcome]`, on by default):
-- **Rex session named after the sandbox:** the enabled agents stacked on the left (Codex above Claude),
+- **Rex session named after the sandbox:** the enabled agents stacked on the left (Codex, Claude, Antigravity),
   each sent `prompt`; nvim in the repo fills the right half, with any [repo panes](#repo-panes) under it.
 - **T3:** a "Hello from Claude" and/or "Hello from Codex" thread, each sent `prompt`
   with that agent's `model` (`[claude] model`, `[codex] model`; `[welcome] threads = false` skips them).
+  Antigravity gets no thread: nobody has signed in to it yet, and in its Rex pane `agy` asks for that first.
 - **Repos:** `[sandbox] repo` is the main repo when `sbx up NAME` has no `--repo`; `repos` are cloned
   next to it into `/work/<name>`, through the profile's GitHub token, and each becomes a T3 project.
   A repo is `owner/name` on GitHub or a git URL. `--branch B` checks that branch out, creating it if the
@@ -721,14 +775,82 @@ secret = "sbx-openai"     # for "api-key": the provider secret that holds the ke
 [profiles.work.claude]
 enabled = true
 model = "claude-opus-5-5"
+
+[profiles.work.antigravity]
+enabled = true            # the default
 ```
 
 `enabled` turns an agent on or off per profile (in `sbxctl.config.ts`, list `claude()` and `codex()` or
-leave them out). Off removes its CLI from the sandbox's `PATH`, disables its T3 provider, closes its Rex
+leave them out; `antigravity()` is the third). Off removes its CLI from the sandbox's `PATH`, disables its T3 provider, closes its Rex
 pane and skips its credentials; turning it back on restores it on the next boot.
 `[codex] auth = "api-key"` (`codex({ auth: "api-key" })`) sends Codex straight to api.openai.com with a
 key stored as the provider secret `sbx-openai` (`sbx secret openai -p P`), added at the egress; the
 default `"proxy"` uses the model proxy like Claude.
+
+### Antigravity
+
+Antigravity is Google's own client, unmodified, installed by Google's install script
+(`antigravity.google/cli/install.sh`). T3 finds it on `PATH` and runs it as its Antigravity provider, the
+way it does on your own machine; in a terminal, and in its Rex pane, it is `agy`. Nothing of it goes
+through your model proxy, and sbx holds no credential for it.
+
+**You sign in yourself, inside each sandbox, with your own Google account.** Neither way needs a browser
+in the sandbox: each shows a Google link to open on your machine, and takes the code Google's page gives
+you back.
+
+| Where | How |
+| --- | --- |
+| T3 Code | in the sandbox's environment, the Antigravity provider's settings: sign in there. The first `sbx up` of a new sandbox reminds you |
+| a terminal in the sandbox (its Rex pane, `sbx ssh`) | `agy`, which asks the first time. T3 keeps a profile of its own for Antigravity, so this is a second sign-in, for that account |
+
+**That login is then inside the sandbox**, and in its snapshots: it is the one credential that is, because
+Google's client holds its own login and its terms forbid handing that to anything else, a model proxy
+included. So:
+
+- **Sign in only in a sandbox that is yours alone.** Whoever can use the sandbox can use Antigravity as you,
+  and Google's terms forbid sharing one person's plan among several people. sbx does not check this: in a
+  [shared profile](#shared-sandboxes) it is on like everywhere else, and it is yours not to sign in there. A repo or
+  a profile that wants none of it sets `[antigravity] enabled = false`.
+- `sbx rm` deletes the sandbox and its snapshots, and the login with them. To sign out and keep the
+  sandbox: `/logout` in `agy`, and sign out in T3's provider settings.
+- Turning it off parks `agy` out of `PATH` and disables T3's provider; a sign-in that was made stays in the
+  sandbox until you sign out or remove it.
+
+The registered [MCP servers](#mcp-servers) are in `~/.gemini/config/mcp_config.json`, which both `agy` and
+T3's profile read.
+
+### OpenCode
+
+OpenCode is off unless turned on. It reaches the model providers you declare, each one OpenCode's own
+provider block (as in its `opencode.json`), with `secret` in place of `apiKey`: OpenCode sends a
+placeholder, and the provider adds the key from that secret to requests to the provider's
+`options.baseURL` host as they leave the sandbox. Once you declare providers they are the only ones OpenCode uses:
+it would otherwise also offer any it finds credentials for in the sandbox (Bedrock, with `[aws]`).
+
+```toml
+[profiles.work.opencode]
+enabled = true
+model = "morph/morph-kimik3"        # "provider/model": its default, and its first-boot pane and thread
+version = "2.4.4"                   # the release installed (github.com/anomalyco/opencode)
+
+[profiles.work.opencode.providers.morph]
+npm = "@ai-sdk/openai-compatible"
+name = "Morph"
+options = { baseURL = "https://api.morphllm.com/v1" }
+secret = "sbx-morph"                # sbx secret opencode morph -p work < key-file
+[profiles.work.opencode.providers.morph.models.morph-kimik3]
+name = "Kimi K3 (Morph)"
+tool_call = true
+reasoning = true
+interleaved = { field = "reasoning_content" }
+limit = { context = 1000000, output = 32768 }
+```
+
+`providers` and `model` are yours, like a model proxy: in a shared repo profile the repo turns
+OpenCode on and your own config declares them, and they are given only to sandboxes you made. A
+teammate who wakes one of yours gets OpenCode without your providers. sbx writes them, with the
+registered MCP servers, into `~/.config/opencode/opencode.json` for root and each person; what you add
+to that file yourself is kept. T3 gets an OpenCode provider and a first-boot thread with `model`.
 
 These settings were spread over three sections before, and those names still work: `[agents] codex` and
 `claude` (now `enabled`), `[welcome] codex_model` and `claude_model` (now `model`), `[models] codex_auth`
@@ -738,7 +860,7 @@ agent's own section counts. `sbx profile settings` shows them under today's name
 ## MCP servers
 
 MCP servers are registered once per profile and every agent gets them: Claude Code in
-`~/.claude.json`, Codex in `~/.codex/config.toml`, for the sandbox itself (root, which its agents and
+`~/.claude.json`, Codex in `~/.codex/config.toml`, Antigravity in `~/.gemini/config/mcp_config.json`, OpenCode in `~/.config/opencode/opencode.json`, for the sandbox itself (root, which its agents and
 T3 run as) and for each person's account. A plugin registers its own (browse does); a profile names
 more:
 
@@ -763,8 +885,8 @@ are, so they are for things that aren't secret. The command of a stdio server mu
 install it in `[sandbox] image` or a [setup script](#setup-scripts).
 
 The servers are written on every boot, and one that is no longer registered is taken out again. A
-server you add yourself inside a sandbox lasts for Claude (`claude mcp add --scope user`), which
-keeps what sbx didn't write. It does not last for Codex when sbx sets Codex's model provider (a
+server you add yourself inside a sandbox lasts for Claude (`claude mcp add --scope user`) and for
+Antigravity (`agy mcp add`), which keep what sbx didn't write. It does not last for Codex when sbx sets Codex's model provider (a
 model proxy, or an OpenAI key): its `config.toml` is then written anew on every boot, so what
 `codex mcp add` put there is gone after the next sleep. Add a server that should stay as
 `[mcp.servers.NAME]`. In a shared repo profile the servers are the repo's.
@@ -1049,6 +1171,8 @@ This relies on what version 26.1123 of the app reads, which an update could chan
   Not supported yet: presigned URLs made inside the sandbox, and S3's signed streaming uploads.
 - **OpenAI (optional)**: with `[codex] auth = "api-key"`, the egress policy adds the key to requests to
   api.openai.com.
+- **Antigravity**: the exception. sbx gives it nothing, and a person who signs in to it does so inside the
+  sandbox, where that login then is ([Antigravity](#antigravity)).
 - **Anything else that takes a token in a header**: `[[egress.header]]` (`egressHeader({…})`) does for one
   domain what the GitHub plugin does, from a Modal Secret you create. An [MCP server](#mcp-servers) with
   a `secret` gets its headers the same way.
@@ -1077,7 +1201,7 @@ are uploaded fresh on every wake, and they install what the snapshot lacks:
 | Plugin turned on | On the sandbox's next wake |
 | --- | --- |
 | aws | builds the name-service module and trusts the edge CA (also after `sbx init --rotate-ca`) |
-| claude, codex | installs the CLI, or puts it back on `PATH` |
+| claude, codex, antigravity, opencode | installs the CLI, or puts it back on `PATH` |
 | docker | moves to the VM runtime and installs Docker Engine |
 | lazyvim | installs the configured versions of Neovim and lazygit; your config is copied on every boot anyway |
 | browse | installs browse and its command; the agents get its MCP server |
@@ -1094,7 +1218,7 @@ in the snapshot. On the first boot without the plugin, that script runs once:
 | Plugin turned off | On the first boot without it |
 | --- | --- |
 | aws | AWS hostnames resolve normally again |
-| claude, codex | the CLI is moved out of `PATH`; T3 disables the agent's provider and Rex closes its pane |
+| claude, codex, antigravity, opencode | the CLI is moved out of `PATH`; T3 disables the agent's provider and Rex closes its pane |
 | tailscale-ssh | the SSH aliases are removed from `~/.ssh/config` |
 | browse | its command is removed; the agents lose its MCP server, as with any server no longer registered |
 | coauthors | its hooks and its `git` are removed, and git runs each repo's own hooks directly again |
@@ -1116,7 +1240,6 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 | `sidecars` | containers next to the sandbox, with their own secrets | yes | yes | yes | no | aws |
 | `sidecars.identity` | a sidecar gets an OIDC identity token of its own | yes | yes | yes | no | aws with a role |
 | `runtime.vm` | a full VM with its own kernel | yes | always | always | no | docker |
-| `registry` | a store everyone using the account sees | yes | yes | yes | yes | shared profiles |
 | `tunnels` | public HTTPS to a port | yes | no | no | no | |
 | `connectTokens` | short-lived tokens through the provider's proxy to one port | yes | yes | yes | no | ssh |
 
@@ -1259,7 +1382,7 @@ Credentials stay outside the sandbox the same way as on Modal, with exe.dev's ow
   sleep. Only that VM can get exe.dev's identity token, which is what the role trusts
   (`sbx aws-setup`, as on Modal). The sandbox reaches the edge through exe.dev's VM-to-VM link, which
   tells the edge which VM is calling.
-- **Secrets and shared sandboxes**: exe.dev has no store for either, so sbx keeps them on a small VM
+- **Secrets**: exe.dev has no store for them, so sbx keeps them on a small VM
   (`<app>-vault-…`) that no sandbox can reach and that has no way out to the internet. Whoever holds the
   profile's key can read it, as whoever holds a Modal token can read a Modal Secret.
 - **A sandbox putting itself to sleep** needs exe.dev to pause its VM. It asks through an integration
@@ -1334,7 +1457,7 @@ docker = true
 
 `sbx up NAME -p PROFILE` says which when a sandbox is made, and `sbx tui` asks (its list shows each
 profile's provider). Afterwards a command on that sandbox finds its profile by itself. Each profile
-has its own secrets, role and registry, so `sbx doctor -p PROFILE` and the setup commands are run for
+has its own secrets and role, so `sbx doctor -p PROFILE` and the setup commands are run for
 each.
 
 ### AWS Nitro Sandboxes
@@ -1368,7 +1491,7 @@ the same once the profile names what differs:
 ```toml
 [profiles.work.nitro]
 region = "us-west-2"
-# app = "sbx"                    # groups this profile's sandboxes, secrets and registry; names the namespace
+# app = "sbx"                    # groups this profile's sandboxes and secrets; names the namespace
 # cluster = "sbx"                # EKS Auto Mode, Kubernetes 1.36 or later
 # namespace = "sbx"              # default: app
 # runtime_class = "isolated-sandbox"
@@ -1405,8 +1528,7 @@ Credentials stay outside the sandbox the same way as on Modal:
   one for the whole profile, so the role trusts every sandbox of the profile alike.
 - A network policy lets only the sandbox's own pod reach those pods, where the cluster enforces
   network policies (the recommended setup turns that on, and `sbx doctor` says if it can't tell).
-- **Secrets and shared sandboxes** are kept in the account: secrets in Secrets Manager
-  (`sbx/secret/…`), the registry in Parameter Store (`/sbx/<app>/kv/…`).
+- **Secrets** are kept in the account, in Secrets Manager (`sbx/secret/…`).
 - **SSH**: a sandbox has no address on the internet, and the setup has no load balancer. `sbx ssh` and
   the forwarder go through `kubectl port-forward`, signed in to the cluster as you.
 
@@ -1533,9 +1655,11 @@ src/core/engine.ts      the lifecycle: up, sleep, rm, check, plan, doctor
 src/core/config.ts      profiles and config as code;  toml.ts  config.toml as the same thing
 src/core/settings.ts    what each setting is for, in a line;  check.ts  `sbx config check`
 src/core/report.ts      sandboxes and profiles as `--json` prints them and the TUI lists them;  inspect.ts
-src/core/state.ts       sandbox state (SQLite)
+src/core/state.ts       sandbox state (SQLite);  shared.ts  sharing it through a state provider
+src/core/secrets.ts     the secret provider contract;  src/secrets/  aws, 1password
+src/core/state-provider.ts  the state provider contract;  src/state/  aws (DynamoDB), cloudflare (D1)
 src/core/guest/         runner.sh and stop.sh: what runs the plugins' steps inside a sandbox
-src/providers/          modal, docker
+src/providers/          modal, exe, nitro, docker
 src/plugins/<name>/     one directory per built-in plugin: index.ts and its guest/ scripts
 src/plugins/aws/edge/   the edge sidecar and its signer test (test_sigv4.py, against botocore). It stays
                         in Python on purpose: it runs in its own container

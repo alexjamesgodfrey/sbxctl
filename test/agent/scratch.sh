@@ -68,8 +68,8 @@ TOML
 default_profile = "platform"
 sbxctl = "3a4b9e1b0a8017fa1ed272a6e24894312b352a8a"
 
-[profiles.platform]
-shared = true
+[profiles.platform.state]
+provider = "aws"
 
 [profiles.platform.modal]
 secret = "acme/dev/modal"

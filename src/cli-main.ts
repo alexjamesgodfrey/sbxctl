@@ -369,7 +369,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         console.log(
           JSON.stringify(
             {
-              profile: p.name, source: p.source, ...(p.base === p.name ? {} : { builtOn: p.base }), shared: p.shared, dir: p.dir,
+              profile: p.name, source: p.source, ...(p.base === p.name ? {} : { builtOn: p.base }), shared: p.shared, ...(p.state ? { state: p.state.description } : {}), dir: p.dir,
               provider: p.provider.description, ...(p.provider.credentials ? { credentials: p.provider.credentials } : {}), plugins: p.plugins.map((x) => `${x.id} (${x.kind})`), settings: p.settings,
               ...(p.ignored?.length ? { ignoredOfYours: p.ignored } : {}),
             },
@@ -765,6 +765,25 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       console.log(broken ? "\nnot ready: fix the items above" : "\nready")
       return broken ? 1 : 0
     }
+    case "state": {
+      const given = values({ json: { type: "boolean" } })
+      const v = given.values
+      if (given.positionals.join(" ") !== "setup") throw fail(`usage: ${prog} state setup [--json]`)
+      const profile = root.profile(profileName)
+      if (!profile.state) {
+        throw fail(`profile ${profile.name} keeps its sandboxes on each machine: it has no state provider to set up. Give it one first: [profiles.${profile.name}.state] provider = "aws" or "cloudflare"`)
+      }
+      say(`setting up ${profile.state.description} for profile ${profile.name}`)
+      let done: { made: boolean; said: string }
+      try {
+        done = await profile.state.setup()
+      } catch (e) {
+        throw fail(`could not set up ${profile.state.description}: ${text(e)}`)
+      }
+      if (v.json) printJson({ profile: profile.name, state: profile.state.description, made: done.made })
+      else console.log(done.said)
+      return 0
+    }
     // Internal: print a provider secret as JSON, for commands that copy one between profiles.
     case "_export-secret": {
       const secret = name()
@@ -792,7 +811,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     process.stderr.write(`${prog}: unknown command "${command}".${spaced}${meant(command, known)} \`${prog} commands\` lists every command, with those of profile ${profileName}'s plugins\n`)
     return 2
   }
-  const args = parseArgs({ args: all.slice(found.name.split(" ").length), options: { ...found.options }, allowPositionals: true, strict: true })
+  const own = all.slice(found.name.split(" ").length)
+  // `sbx secret opencode --help`: how a plugin's command is used, as for sbx's own.
+  if (own.includes("--help") || own.includes("-h")) {
+    const options = Object.entries(found.options ?? {}).map(([name, o]) => ` [--${name}${o.type === "string" ? ` ${name.toUpperCase()}` : ""}]`).join("")
+    process.stdout.write(`usage: ${prog} ${found.name}${found.positionals ? ` ${found.positionals}` : ""}${options} [-p PROFILE]\n  ${found.summary}\n`)
+    return 0
+  }
+  const args = parseArgs({ args: own, options: { ...found.options }, allowPositionals: true, strict: true })
   const code = await engine((e) =>
     Effect.tryPromise({
       try: async () => {

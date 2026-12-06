@@ -18,7 +18,7 @@ export interface NitroOptions {
   readonly region?: string
   /** A profile of the local AWS CLI: the one credential. Without it, the CLI's default chain. */
   readonly awsProfile?: string
-  /** Groups a profile's sandboxes, secrets and registry. It is the namespace's name. Default "sbx". */
+  /** Groups a profile's sandboxes and secrets. It is the namespace's name. Default "sbx". */
   readonly app?: string
   /** The EKS cluster (Auto Mode, Kubernetes 1.36 or later). Default "sbx". */
   readonly cluster?: string

@@ -6,7 +6,7 @@
  * the cluster and, in it, a namespace, a StorageClass, a service account and the node pools
  * sandboxes run on; in the account, an image repository. It is made once, by infra/nitro (an Alchemy stack) or any other way, and the
  * provider only uses it: `sbx doctor` says what is missing. The provider makes what belongs to one
- * sandbox (cluster.ts) and keeps a profile's secrets and registry in the account (aws.ts).
+ * sandbox (cluster.ts) and keeps a profile's secrets in the account (aws.ts).
  *
  * So a profile on the recommended setup brings one credential, as with Modal: an AWS profile.
  *
@@ -28,7 +28,7 @@ import { defaultNitroTransport, diskOf, instanceId, resolveNitroOptions, shortMe
 export { dockerfileOf, imageHash, type ImageBuilder } from "./images.ts"
 export { parseInstanceId, parseSnapshotId, resolveNitroOptions, type NitroConfig, type NitroOptions, type NitroTransport } from "./types.ts"
 
-const CAPABILITIES: ReadonlySet<Capability> = new Set(["snapshots", "runtime.vm", "secrets", "registry", "egress.headerInjection", "sidecars", "sidecars.identity", "connectTokens"])
+const CAPABILITIES: ReadonlySet<Capability> = new Set(["snapshots", "runtime.vm", "secrets", "egress.headerInjection", "sidecars", "sidecars.identity", "connectTokens"])
 
 /** `nitro` with its local commands and image builder replaced, for tests. */
 export const nitroWith = (options: NitroOptions, deps: { readonly transport?: NitroTransport; readonly imageBuilder?: ImageBuilder } = {}): ProviderDefinition => {
@@ -83,12 +83,6 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     exitSnapshot: (id, { waitSeconds }) => attempt("exit", () => cluster.exitSnapshot(id, waitSeconds)),
     // The disk an instance leaves is the sandbox's one snapshot: there is never one to throw away.
     discardExitSnapshot: () => Effect.void,
-    kv: {
-      list: (prefix) => attempt("registry", () => aws.kv.list(prefix)),
-      get: (key) => attempt("registry", () => aws.kv.get(key)),
-      put: (key, value, options) => attempt("registry", () => aws.kv.put(key, value, options)),
-      delete: (key) => attempt("registry", () => aws.kv.delete(key)),
-    },
     hasSecret: (name) => attempt(`secret ${name}`, () => aws.hasSecret(name)),
     putSecret: (name, values) => attempt(`secret ${name}`, () => aws.putSecret(name, values)),
     readSecret: (name) => attempt(`reading secret ${name}`, () => aws.readSecret(name)),

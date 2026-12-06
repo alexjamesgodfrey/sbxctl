@@ -14,8 +14,8 @@ sbxctl = "3a4b9e1b0a8017fa1ed272a6e24894312b352a8a"
 [defaults.ssh]
 enabled = true
 
-[profiles.team]
-shared = true
+[profiles.team.state]
+provider = "aws"
 
 [profiles.team.modal]
 workspace = "acme"
@@ -43,7 +43,7 @@ describe("importing a configuration", () => {
     expect(made.text.startsWith(MINE.trimEnd())).toBe(true)
     expect(made.profiles).toEqual(["team"])
     const out = parse(made.text) as any
-    expect(out.profiles.team).toEqual({ shared: true, ssh: { enabled: true }, modal: { workspace: "acme", environment: "dev", secret: "acme/modal" }, sandbox: { ports: [{ name: "web", port: 3000 }] } })
+    expect(out.profiles.team).toEqual({ state: { provider: "aws" }, ssh: { enabled: true }, modal: { workspace: "acme", environment: "dev", secret: "acme/modal" }, sandbox: { ports: [{ name: "web", port: 3000 }] } })
     // The person's other profiles are not given the team's defaults.
     expect(out.defaults).toBeUndefined()
     expect(out.profiles.own).toEqual({ modal: { profile: "me" }, tailscale: { enabled: true, tailnet: "me.ts.net" } })

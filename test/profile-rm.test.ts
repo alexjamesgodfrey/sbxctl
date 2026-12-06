@@ -88,7 +88,7 @@ describe("the commands, as a person runs them", () => {
   writeFileSync(join(config, "config.toml"), '[profiles.mine.modal]\nprofile = "m"\n[profiles.mine.ssh]\nenabled = true\n')
   writeFileSync(
     join(repo, ".sbxctl", "config.toml"),
-    '[profiles.team]\nshared = true\n[profiles.team.modal]\nprofile = "t"\n[profiles.team.ssh]\nenabled = true\n[profiles.team.sandbox]\ndocker = true\n',
+    '[profiles.team.state]\nprovider = "aws"\n[profiles.team.modal]\nprofile = "t"\n[profiles.team.ssh]\nenabled = true\n[profiles.team.sandbox]\ndocker = true\n',
   )
   const sbx = (...args: string[]) => {
     const r = spawnSync(process.execPath, [join(import.meta.dir, "..", "src", "cli.ts"), ...args], {

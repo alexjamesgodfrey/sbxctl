@@ -1,27 +1,30 @@
 /**
- * Shared sandboxes. A profile with `shared` keeps its sandboxes in the provider's registry (a
- * small key-value store everyone using the provider account sees), so teammates and CI see, wake
- * and remove the same ones. The state database on each machine is then that machine's copy:
+ * Shared sandboxes. A profile with a state provider (state-provider.ts) keeps its sandboxes
+ * there, in a small key-value store everyone who uses the profile can reach, so teammates and CI
+ * see, wake and remove the same ones. The state database on each machine is then that machine's
+ * copy:
  *
  *   sandbox/<name>   a sandbox, as JSON, with a revision that goes up with every change
  *   gone/<name>      it was removed, and by whom (so that other machines drop their copy)
  *   lock/<name>      someone is changing it right now
  *
- * Every command that changes a sandbox takes its lock, reads the registry's version, does its
+ * Every command that changes a sandbox takes its lock, reads the store's version, does its
  * work on the local copy and publishes the result. Two people waking the same sandbox at once
  * are thereby served one after the other, and the second finds it awake.
  *
- * Nothing here is specific to a provider. One thing about Modal's store shapes it all the same:
- * an entry nobody reads or writes for 7 days is dropped. So entries are rewritten now and then,
- * and a machine that finds one of its sandboxes missing without a `gone` note publishes it
- * again from its own copy. A sandbox is only ever forgotten because someone removed it.
+ * Nothing here is specific to a store. A store may drop an entry (one that keeps them for a
+ * while only, or one that is new: moving a profile to another store starts it empty). So
+ * entries are rewritten now and then, and a machine that finds one of its sandboxes missing
+ * without a `gone` note publishes it again from its own copy. A sandbox is only ever forgotten
+ * because someone removed it.
  */
 import { randomBytes } from "node:crypto"
 import { hostname, userInfo } from "node:os"
 import { Effect } from "effect"
 import type { ProfileConfig } from "./config.ts"
 import { duration, say } from "./host.ts"
-import { fail, type SandboxProviderShape, type SbxError } from "./provider.ts"
+import { fail, type SbxError } from "./provider.ts"
+import { stateStore, type StateProvider } from "./state-provider.ts"
 import type { Sandbox, Store } from "./state.ts"
 
 /** Who is at this machine, as teammates see it. */
@@ -44,7 +47,7 @@ export const account = (who: string = me()): string => {
 }
 
 const STALE_LOCK_SECONDS = 20 * 60
-/** Entries older than this are rewritten when read, well inside the store's 7 days. */
+/** Entries older than this are rewritten when read, for a store that drops what nobody touched. */
 const REFRESH_SECONDS = 2 * 86_400
 /** A note of a removal has done its work once every machine has read it. */
 const GONE_SECONDS = 30 * 86_400
@@ -91,12 +94,12 @@ export const releaseHeld = () => Promise.allSettled([...held.values()].map((lock
 
 export interface Sharing {
   readonly enabled: boolean
-  /** Bring this machine's copy of the profile's sandboxes up to date with the registry. */
+  /** Bring this machine's copy of the profile's sandboxes up to date with the store. */
   readonly pull: Effect.Effect<void, SbxError>
   /** The same for one sandbox. */
   readonly refresh: (name: string) => Effect.Effect<void, SbxError>
   /**
-   * Change one sandbox: with its lock held and the registry's version in the local copy, and
+   * Change one sandbox: with its lock held and the store's version in the local copy, and
    * with the result published afterwards. With `skipIfBusy`, resolves to undefined without
    * running `body` when someone else holds the lock.
    */
@@ -114,16 +117,17 @@ export interface Sharing {
 
 const NOT_SHARED: Sharing = { enabled: false, pull: Effect.void, refresh: () => Effect.void, exclusive: (_name, _what, body) => body, holding: () => Effect.void, flush: () => Effect.void }
 
-export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profile: ProfileConfig): Sharing => {
-  if (!profile.shared) return NOT_SHARED
+export const makeSharing = (state: StateProvider | undefined, store: Store, profile: ProfileConfig): Sharing => {
+  if (!state) return NOT_SHARED
+  const kv = stateStore(state)
   const now = () => Date.now() / 1000
   const key = (name: string) => `sandbox/${name}`
   const lockKey = (name: string) => `lock/${name}`
-  const heldId = (name: string) => `${profile.provider.description}/${name}`
+  const heldId = (name: string) => `${state.description}/${name}`
   const verifiedAt = new Map<string, number>()
   const published = new Map<string, string>()
 
-  /** Write a sandbox of this profile to the registry as this machine has it now, as the next
+  /** Write a sandbox of this profile to the store as this machine has it now, as the next
    * revision (or as `rev`, for one that goes back in as it was). */
   const publish = (name: string, rev?: number) =>
     Effect.gen(function* () {
@@ -148,7 +152,7 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
   /** The same sandbox, and not a later one that was given the name of one that was removed. */
   const same = (a: Sandbox, b: Sandbox) => a.createdAt === b.createdAt
 
-  /** Take the registry's version of a sandbox into the local copy: when it is newer, or when
+  /** Take the store's version of a sandbox into the local copy: when it is newer, or when
    * it is another sandbox than the one this machine knew by that name. */
   const take = (entry: Entry) => {
     const local = store.get(entry.sandbox.name)
@@ -156,7 +160,7 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
     if (local && !same(local, entry.sandbox)) store.delete(local.name) // with what this machine noted about the old one
     if (!local || !same(local, entry.sandbox) || entry.sandbox.rev > local.rev) store.put(entry.sandbox)
   }
-  /** This machine has a change the registry lacks: one that failed to publish, or a newer copy
+  /** This machine has a change the store lacks: one that failed to publish, or a newer copy
    * than what another machine published again after the store dropped the entry. */
   const ahead = (local: Sandbox, entry: Entry) =>
     same(local, entry.sandbox) && (local.rev > entry.sandbox.rev || (local.rev === entry.sandbox.rev && content(local) !== content(entry.sandbox)))
@@ -198,18 +202,18 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
         continue
       }
       take(entry)
-      // Write again what the registry lacks, and what nobody has touched for a while.
+      // Write again what the store lacks, and what nobody has touched for a while.
       if (ahead(store.get(name)!, entry)) yield* publish(name)
       else if (now() - entry.at > REFRESH_SECONDS) yield* kv.put(key(name), JSON.stringify({ ...entry, at: now() } satisfies Entry))
     }
     for (const local of store.all()) {
       if (local.profile !== profile.name || remote.has(local.name)) continue
       if (local.rev === 0) {
-        // Made before the profile was shared, or while the registry couldn't be reached.
+        // Made before the profile was shared, or while the store couldn't be reached.
         if (yield* kv.put(key(local.name), JSON.stringify({ v: 1, by: me(), at: now(), sandbox: { ...local, rev: 1 } } satisfies Entry), { ifAbsent: true })) {
           store.update(local.name, { rev: 1 })
           say(`${local.name} is now shared with everyone who uses profile ${profile.name}`)
-        } else say(`warning: ${local.name} can't be shared: another profile's sandbox has that name in ${profile.provider.description}`)
+        } else say(`warning: ${local.name} can't be shared: another profile's sandbox has that name in ${state.description}`)
       } else if (gone.has(local.name)) {
         store.delete(local.name)
         say(`${local.name} was removed${gone.get(local.name)!.by ? ` by ${gone.get(local.name)!.by}` : ""}`)
@@ -217,7 +221,7 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
         // Missing, and nobody removed it: the store dropped the entry. Losing track of a
         // sandbox would lose its snapshot, so this machine's copy goes back in as it was.
         yield* publish(local.name, local.rev)
-        say(`${local.name} was missing from the registry of ${profile.provider.description}; put back from this machine's copy`)
+        say(`${local.name} was missing from ${state.description}; put back from this machine's copy`)
       }
     }
   })
@@ -230,7 +234,7 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
         const other = parse<Lock>(yield* kv.get(lockKey(name)))
         if (!other) continue // given back in the meantime: ask again
         // Left behind: by a command on this machine that has ended (it was killed, or could not
-        // reach the registry to give the lock back), or by one anywhere that was held up for
+        // reach the store to give the lock back), or by one anywhere that was held up for
         // long. Take its place; if that command comes back it finds the lock gone (see `holding`).
         const ended = other.host === HOST && (other.pid === process.pid ? ![...held.values()].some((mine) => mine.id === other.id) : !alive(other.pid))
         if (ended || now() - other.at > STALE_LOCK_SECONDS) {
@@ -269,7 +273,7 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
       if (!after || published.get(id) === content(after)) return Effect.void
       return holding(name).pipe(
         Effect.andThen(publish(name)),
-        Effect.mapError((e) => fail(`${name} is changed on this machine, but the registry could not be told (${e.message}). The next sbx command here tells it`)),
+        Effect.mapError((e) => fail(`${name} is changed on this machine, but the shared list could not be told (${e.message}). The next sbx command here tells it`)),
       )
     })
 
@@ -287,7 +291,7 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
       }).pipe(Effect.ignore)
       held.set(id, { id: lock.id, release: () => Effect.runPromise(release) })
 
-      // The registry gets what the command changed: the sandbox as it is afterwards, or its
+      // The store gets what the command changed: the sandbox as it is afterwards, or its
       // removal if it was this profile's and is gone. A command that changed nothing writes
       // nothing, and a name that never was this profile's is none of its business.
       const settled = (before: Sandbox | null) =>
@@ -297,13 +301,13 @@ export const makeSharing = (kv: SandboxProviderShape["kv"], store: Store, profil
             if (published.get(id) === content(after)) return Effect.void
             return holding(name).pipe(
               Effect.andThen(publish(name)),
-              Effect.mapError((e) => fail(`${name} is changed on this machine, but the registry could not be told (${e.message}). The next sbx command here tells it`)),
+              Effect.mapError((e) => fail(`${name} is changed on this machine, but the shared list could not be told (${e.message}). The next sbx command here tells it`)),
             )
           }
           if (!before) return Effect.void
           return holding(name).pipe(
             Effect.andThen(retract(name)),
-            Effect.mapError((e) => fail(`${name} is removed, but the registry still lists it (${e.message}). Run \`sbx rm --force ${name}\` again`)),
+            Effect.mapError((e) => fail(`${name} is removed, but the shared list still has it (${e.message}). Run \`sbx rm --force ${name}\` again`)),
           )
         })
       return yield* refresh(name).pipe(

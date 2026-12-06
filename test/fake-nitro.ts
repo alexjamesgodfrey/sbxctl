@@ -13,7 +13,6 @@ type KubeObject = Record<string, any>
 export interface FakeNitro {
   readonly account: string
   readonly secrets: Map<string, { value: string; arn: string; deleted: boolean }>
-  readonly ssmParams: Map<string, { value: string; tier: string }>
   readonly ecrRepos: Set<string>
   readonly ecrImages: Set<string>
   readonly clusters: Map<string, { status: string; version: string; oidcIssuer: string }>
@@ -30,7 +29,6 @@ export interface FakeNitro {
   newPodPhase: "Running" | "Pending"
   /** Make `kubectl delete pod` fail with this. */
   deleteFails?: string
-  ssmPageSize: number
   onExec?: (command: string, stdin?: string) => RunResult | undefined
   readonly transport: NitroTransport
   /** An object of the cluster, or undefined: `pod("sbx-api")`, `the("pvc", "sbx-api-disk")`. */
@@ -51,7 +49,6 @@ const CLUSTER_WIDE = new Set(["namespace", "runtimeclass", "storageclass", "node
 export const fakeNitro = (): FakeNitro => {
   const account = "123456789012"
   const secrets: FakeNitro["secrets"] = new Map()
-  const ssmParams: FakeNitro["ssmParams"] = new Map()
   const objects: FakeNitro["objects"] = new Map()
   let seq = 0
 
@@ -76,7 +73,6 @@ export const fakeNitro = (): FakeNitro => {
   const state: FakeNitro = {
     account,
     secrets,
-    ssmParams,
     ecrRepos: new Set(["sbx-images"]),
     ecrImages: new Set(),
     clusters: new Map([["sbx", { status: "ACTIVE", version: "1.37", oidcIssuer: "https://oidc.eks.us-west-2.amazonaws.com/id/FAKECLUSTER123" }]]),
@@ -87,7 +83,6 @@ export const fakeNitro = (): FakeNitro => {
     execs: [],
     dockerRunning: true,
     newPodPhase: "Running",
-    ssmPageSize: 50,
     the: (kind, name, namespace = "sbx") => objects.get(key(KINDS[kind] ?? kind, name, namespace)),
     names: (kind, namespace = "sbx") => [...objects.keys()].filter((k) => k.startsWith(`${KINDS[kind] ?? kind}/${CLUSTER_WIDE.has(kind) ? "" : namespace}/`)).map((k) => k.split("/")[2]!).sort(),
     transport: {
@@ -176,23 +171,6 @@ export const fakeNitro = (): FakeNitro => {
       }
     }
 
-    if (svc === "ssm") {
-      const name = flag(args, "--name") ?? ""
-      if (op === "get-parameter") return ssmParams.has(name) ? ok(JSON.stringify({ Parameter: { Name: name, Value: ssmParams.get(name)!.value } })) : err("An error occurred (ParameterNotFound)")
-      if (op === "put-parameter") {
-        if (!args.includes("--overwrite") && ssmParams.has(name)) return err("An error occurred (ParameterAlreadyExists)")
-        ssmParams.set(name, { value: flag(args, "--value") ?? "", tier: flag(args, "--tier") ?? "Standard" })
-        return ok("{}")
-      }
-      if (op === "delete-parameter") return ssmParams.delete(name) ? ok("{}") : err("ParameterNotFound")
-      if (op === "get-parameters-by-path") {
-        const path = flag(args, "--path") ?? ""
-        const from = Number(flag(args, "--next-token") ?? "0")
-        const all = [...ssmParams.entries()].filter(([k]) => k.startsWith(path)).sort(([a], [b]) => a.localeCompare(b))
-        const more = from + state.ssmPageSize < all.length
-        return ok(JSON.stringify({ Parameters: all.slice(from, from + state.ssmPageSize).map(([Name, v]) => ({ Name, Value: v.value })), ...(more ? { NextToken: String(from + state.ssmPageSize) } : {}) }))
-      }
-    }
     return err(`unsupported aws call: ${args.join(" ")}`)
   }
 

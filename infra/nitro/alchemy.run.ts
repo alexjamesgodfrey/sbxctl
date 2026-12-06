@@ -223,8 +223,9 @@ export default Alchemy.Stack(
             Action: ["secretsmanager:DescribeSecret", "secretsmanager:GetSecretValue", "secretsmanager:PutSecretValue", "secretsmanager:CreateSecret", "secretsmanager:RestoreSecret", "secretsmanager:TagResource"],
             Resource: [arn("secretsmanager", `secret:${prefix}/secret/*`)],
           },
-          // The registry of a shared profile, kept as parameters under `/sbx/<app>/kv/`.
-          { Effect: "Allow", Action: ["ssm:GetParameter", "ssm:GetParametersByPath", "ssm:PutParameter", "ssm:DeleteParameter"], Resource: [arn("ssm", `parameter/sbx/${app}/kv/*`), arn("ssm", `parameter/sbx/${app}/kv`)] },
+          // A shared profile's sandboxes, with the AWS state provider ([state] provider = "aws"): the
+          // DynamoDB table of that name, made once with `sbx state setup`.
+          { Effect: "Allow", Action: ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem", "dynamodb:Scan", "dynamodb:DescribeTable"], Resource: [arn("dynamodb", "table/sbx-state")] },
         ],
       },
     })

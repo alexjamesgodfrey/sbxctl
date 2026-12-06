@@ -4,7 +4,7 @@
 #   SBX_CONFIG_TOML   a ~/.config/sbx/config.toml with the profile the repo's profile extends
 #   MODAL_TOML        a ~/.modal.toml with the Modal profile that config names
 #   TAILSCALE_OAUTH   the OAuth client file that may add the profile's tagged devices
-# The profile must be shared (`shared = true`), so that the previews CI makes are the ones
+# The profile must be shared (`[state] provider`), so that the previews CI makes are the ones
 # people see in `sbx ls`, wake with `sbx up` and join with `sbx up NAME --pair`.
 #
 # Only pull requests from this repository get one: a fork must never run with these secrets.
