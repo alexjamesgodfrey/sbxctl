@@ -132,6 +132,7 @@ describe("the guide", () => {
                 codex_app: { enabled: network === "ssh" },
                 browse: { enabled: network === "ssh" },
                 sandbox: { docker: true },
+                image: { enabled: true },
               },
             },
           },
@@ -508,5 +509,9 @@ describe("the CLI, as an agent runs it", () => {
     const option = sbx("ls", "--jsno")
     expect(option.code).toBe(2)
     expect(option.stdout).toBe("")
+    // A command of a plugin the profile has not turned on says which setting turns it on.
+    const off = sbx("image", "bake")
+    expect(off.code).toBe(2)
+    expect(off.stderr).toBe("sbx: `sbx image` comes with the image plugin, which is off in profile work: `sbx profile set work image.enabled true` turns it on, which is the person's decision\n")
   })
 })

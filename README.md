@@ -107,6 +107,7 @@ The built-in ones:
 | mcp | tool | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
 | browse | tool | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
 | sessions | tool | the agents' [sessions](#sessions) are kept in the profile's knowledge store, to list, search and read after the sandbox is gone | `[sessions] enabled = true`, `in_sandbox`, `[knowledge] backend`, `bucket` | `sessions({ store })` | |
+| image | tool | [images built once](#images-built-ahead-of-time): a base image of your own, and an image with the repo cloned and its setup run, for new sandboxes to start from | `[image] enabled = true`, `base`, `prebuilt` | `image({ base, prebuilt })` | for `sbx image build` and `bake`: `images` |
 | coauthors | tool | a commit made by the sandbox's shared account [names the people connected](#co-authors) at that moment, in `Co-authored-by:` trailers | `[coauthors] enabled = true` | `coauthors()` | the ssh network |
 | docker | tool | Docker Engine with buildx and compose, on the VM runtime | `[sandbox] docker = true` | `docker()` | `runtime.vm` |
 | lazyvim | tool | LazyVim: Neovim with your config, and lazygit (`lg`); the editor pane of the first-boot layout | `[editor] lazyvim` (on) | `lazyvim()` | |
@@ -1103,6 +1104,40 @@ put tools on the default `PATH` (`/usr/local/bin`) rather than exporting one.
   prints that run's log, and its exit status is the scripts'.
 - `sbx doctor -p <profile>` lists the scripts a profile has.
 
+## Images built ahead of time
+
+Off unless a profile turns it on:
+
+```toml
+[profiles.work.image]
+enabled = true
+base = "ubuntu:24.04"     # optional: what the image is built on, in place of python:3.12-slim-bookworm
+prebuilt = ""             # the id `sbx image build` or `sbx image bake` printed
+```
+
+```sh
+sbx image build -p work                 # build the profile's image now; prints its id
+sbx image bake -p work                  # an image with the repo cloned and its setup run; prints its id
+sbx profile set work image.prebuilt 'modal/9c1f0a.4be2d1/im-01JX...'
+```
+
+`base` is a registry reference, Debian or Ubuntu underneath. The plugins' layers still go on top.
+
+`sbx image bake` makes a sandbox of its own, waits for its setup scripts, snapshots it and removes it.
+New sandboxes of a profile whose `prebuilt` is that id start from the snapshot: the repo is there and is
+brought to the head of its branch, and the setup scripts, which run on every boot, find their work done.
+It saves the clone and what the setup did, so it pays off with a large repo or a slow setup, and saves
+seconds otherwise. It works on Modal and local Docker; exe.dev and AWS Nitro build an image per sandbox
+and refuse both commands.
+
+The sandbox a bake uses runs only the clone, the setup scripts and the credential plugins (GitHub, AWS,
+the model proxy). No account is made in it and no agent, T3 or Rex starts there, so nothing of a person is
+in the image. It has no Docker either: a setup script that needs Docker fails the bake.
+
+The id says which layers the image has. A profile that has gained a layer since (a plugin turned on)
+still works: the layer is added on top, and `sbx plan NAME` and `sbx up` name it. An image built on another
+`base` is refused. sbx never deletes an image; remove old ones at the provider.
+
 ## Repo panes
 
 Long-running commands a repo needs while you work on it, such as a dev server, each in its own Rex pane:
@@ -1322,6 +1357,7 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 | `runtime.vm` | a full VM with its own kernel | yes | always | always | no | docker |
 | `tunnels` | public HTTPS to a port | yes | no | no | no | |
 | `connectTokens` | short-lived tokens through the provider's proxy to one port | yes | yes | yes | no | ssh |
+| `images` | images built ahead of a sandbox, that any number of sandboxes start from | yes | no | no | yes | `sbx image build` and `bake` |
 
 - **Modal** (`[profiles.P.modal]`, or `modal({ profile, environment, app })`). Credentials
   come from a profile in `~/.modal.toml`. Instances are created in the Modal app `sbx` of the environment

@@ -11,7 +11,7 @@
  */
 import { readFileSync } from "node:fs"
 import { parse, stringify } from "smol-toml"
-import { antigravity, aws, browse, claude, coauthors, codex, codexApp, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { antigravity, aws, browse, claude, coauthors, codex, codexApp, docker, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
@@ -167,6 +167,11 @@ export const DEFAULTS: Record<string, Section> = {
   // kept in the knowledge store when a sandbox sleeps and wakes: `sbx sessions ls`, `search`,
   // `show`, `restore`. in_sandbox: a sandbox you made is handed what is stored about its repo.
   sessions: { enabled: false, in_sandbox: true },
+  // Images made ahead of time, off unless enabled: `sbx image build`, `sbx image bake`.
+  // base: the registry image the sandbox image is built on ("" is sbxctl's own,
+  // python:3.12-slim-bookworm). prebuilt: the id one of those two commands printed, which new
+  // sandboxes then start from ("" builds the image when it is first needed).
+  image: { enabled: false, base: "", prebuilt: "" },
   // When a sandbox sleeps. ignore: sources that don't count as use, by the names `sbx activity`
   // shows ("pane:dev", "tty:*"). load: awake while the 5-minute load average is at least this
   // (0: off). keep_awake: [{ name, command }], awake while the command exits 0.
@@ -480,6 +485,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
               : localStore(k.path ? { path: String(k.path) } : {})
           return sessions({ store, person: () => person(k.person ? String(k.person) : undefined), inSandbox: c.sessions!.in_sandbox !== false })
         }),
+      c.image!.enabled === true &&
+        checked("[image]", () => image({ ...(c.image!.base ? { base: String(c.image!.base) } : {}), ...(c.image!.prebuilt ? { prebuilt: String(c.image!.prebuilt) } : {}) })),
       // Agents in the order of the first-boot layout, top to bottom.
       c.codex!.enabled && checked("[codex]", () => codex({ model: c.codex!.model, auth: c.codex!.auth, secret: c.codex!.secret })),
       c.claude!.enabled && claude({ model: c.claude!.model }),

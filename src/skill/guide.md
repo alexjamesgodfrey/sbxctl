@@ -173,6 +173,7 @@ A profile's plugins add commands, listed under `pluginCommands` in `sbx commands
 | `sbx sessions ls [--repo OWNER/NAME] [--person P] [--sandbox NAME] [--harness H]`, `sbx sessions search QUERY...` (same options), `sbx sessions show ID` | sessions | what the agents in sandboxes said, kept after a sandbox sleeps or is removed, from every repo, person and sandbox the profile's store holds: list, find the ones that have every word of QUERY, read one. Nothing is woken. `--json`: `sessions` of `{ id, title, harness, sandbox, person, repo, updatedAt }`, with `branch` and `commit` (where the sandbox's repo stood when the session was stored) when known (`search` adds `snippet`; `show` is one of them with `transcript`). A transcript is what was asked and answered, without tool calls or diffs: what a session changed in the code is in git, on that branch, if it was pushed |
 | `sbx sessions restore ID NAME` | sessions | put a stored session into the awake sandbox NAME. `--json`: `how` is `resumable` (Claude Code, OpenCode: `next` is the command that goes on with it there) or `transcript` (any other harness: `next` says where its transcript now is, a file under `/var/lib/sbx/knowledge/restored/`, for a new session to read) |
 | `sbx sessions sync NAME` | sessions | store what is new in an awake sandbox now, and hand it the stored sessions of its repo (both also happen at every wake, the first at every sleep). `--json`. Inside a sandbox its own person made, those sessions are files under `/var/lib/sbx/knowledge/sessions/` and the agents there have an MCP server `sessions` (`search_sessions`, `read_session`): a new sandbox of a repo has them without a `restore` |
+| `sbx image build`, `sbx image bake [--repo R] [--branch B]` | image | `build`: build the profile's sandbox image now (its base and every plugin's layers), so that the first sandbox does not wait for it; it makes no sandbox. `bake`: an image with the repo cloned and the setup scripts already run, for new sandboxes to start from; it makes a sandbox of its own, waits for its setup, snapshots it and removes it again: minutes, and billed meanwhile. Each prints the image's id. `--json`: `{ image, provider, base, layers, seconds }`, and for a bake `repo` and `branch`. On Modal and local Docker only |
 | `sbx browse status`, `sbx browse attach NAME`, `sbx browse detach NAME`, `sbx browse context ls` | browse | which sandboxes the person's browser is lent to; lend it to one, or stop |
 | `sbx browse setup`, `sbx browse pair`, `sbx browse context add NAME`, `sbx browse context rm NAME` | browse | pair a browser with this machine. They need the person at the browser |
 
@@ -315,6 +316,59 @@ take seconds. `--branch` checks the branch out, creating it when the repo does n
 `sbx inspect NAME --json` shows `setup`: `exitCode` and `at` once they have run, null before
 that and when the profile has no setup script (`/var/log/sbx-setup.log` in the sandbox says).
 
+What a new sandbox spends its time on, in order: the image (built once per profile, then reused,
+so only the very first is slow), the clone of the repo, and the setup scripts. `sbx logs NAME` on
+a sandbox that was slow shows each step's time (`[sbx] step …: N ms`), and `sbx inspect NAME
+--json` when its setup finished. When every new sandbox is slow, not only the first, it is the
+clone or the setup scripts, never the image.
+
+**Starting from a prebuilt image.** This is the `image` plugin, off unless a profile turns it on
+(`image.enabled`): without it there is no `sbx image` command, and turning it on is the person's
+decision. With it, a profile whose clone or setup is slow can have an image made ahead of time.
+`sbx image bake -p work` clones the profile's repo into a sandbox of its own, runs the setup
+scripts and prints an id such as `modal/9c1f0a.4be2d1/im-01JX...`. Give the id whole, quoted, to
+the profile, and every new sandbox starts from that image:
+
+```sh
+sbx profile set work image.enabled true        # once; the person's decision
+sbx image bake -p work --json                  # { image, ... }; takes as long as a new sandbox and its setup
+sbx profile set work image.prebuilt 'modal/9c1f0a.4be2d1/im-01JX...'
+sbx up web -p work --no-open                   # no clone: the repo is brought to its branch's head
+```
+
+That is for the profile's own repo. For another, both name it: `sbx image bake -p work --repo
+acme/web`, then `sbx up web -p work --repo acme/web --no-open`.
+
+`sbx up` then says `from the prebuilt image …`, and `updating <repo>` where it would have said
+`cloning`. A bake takes as long as one new sandbox and its setup do today.
+
+A profile defined in code (`sbxctl.config.ts`) has no `profile set`: there the plugin is
+`image()` among the profile's plugins and the id goes in as `image({ prebuilt: "…" })`, which is
+the person's file to change.
+
+Bake when the person asks, or when they ask for faster new sandboxes and agree: it costs a
+sandbox's time, and it leaves an image in their account that sbx does not remove. What a bake
+saves is the clone and the work the setup scripts did. The setup scripts still run in the new
+sandbox, as they do on every boot, and find their work done; so it pays off with a large repo or
+a slow setup, and saves seconds otherwise. The image is made for the repo it was baked with: the
+profile's own, or the `--repo` given to the bake, which `sbx up` then needs too. A sandbox made
+for another repo from it still works: its repo is cloned as usual, and the baked one sits unused
+beside it in `/work`. A sandbox that exists wakes from its own snapshot and is not
+affected.
+
+Nothing of a person is in the image. The sandbox a bake uses runs only the clone, the setup
+scripts and what gives those their credentials: no account is made in it, and no agent, T3 or
+Rex ever starts there. It has no Docker either, so a setup script that needs Docker fails the
+bake, which then makes no image and says so.
+
+An image goes stale without breaking. `image.prebuilt` and `image.steps` in `sbx plan NAME --json`,
+and `sbx up` itself, name the profile's image layers that the image does not have (a plugin turned
+on since, or one whose install changed): those are added on top when a sandbox is made, which
+works and is slower the first time. To be rid of the wait, bake again and set the new id. After
+`image.base` changed, the old image is refused and says so: bake again, or set `image.prebuilt`
+to `''`. On a provider that has no prebuilt images (exe.dev, AWS Nitro) both `image` commands
+stop and say that; nothing is lost, sandboxes there build their image when first made.
+
 **Where it runs.** When the person says where ("on AWS", "on Modal", "on nitro"), look at the
 profile's `providers` in `sbx profile ls --json` and pass the `name` that matches:
 `sbx up web -p work --provider nitro --no-open`. When they do not say, pass nothing: the profile's
@@ -327,7 +381,7 @@ is fixed, `sbx up NAME --no-open` boots it. `sbx doctor -p work --provider nitro
 the first one on a provider says whether it would get that far.
 
 In `sbx plan --json`, `provider` says where it would be made; `resources` has `cpu`, `memoryMiB`
-and `region`; `image.steps` is what the image is built from; `spec.env` is the environment (settings and placeholders, never a
+and `region`; `image.base` and `image.steps` are what the image is built from (with `image.prebuilt`: the provider's id of the image it starts from, and `image.steps` only the layers added on top of it); `spec.env` is the environment (settings and placeholders, never a
 credential); `spec.egress` lists the hosts that get a header added outside the sandbox.
 
 **In a repo that has a sandbox config of its own** (`.sbxctl/config.toml`), run `sbx` from inside
@@ -409,7 +463,7 @@ sbx config check --json                          # after any change: is everythi
 the settings are the `entries` of each section. Each entry's `setting` is the name `profile set` takes
 (`sandbox.memory`), and `about` says what it is for and in which unit. `profile set` writes to
 the person's `config.toml`, keeps the rest of the file as it was, and leaves a dated copy of the
-old file beside it. A profile that is defined in code (`sbxctl.config.ts`) has neither:
+old file beside it. A profile that is defined in code (`sbxctl.config.ts`) has neither, and `profile settings` and `profile set` are refused for it:
 `sbx profile show NAME` prints its settings, and changing them means changing that code. For anything it cannot express (a new profile, a
 repo's panes, an MCP server, the default profile) edit the file: `sbx skill show config` has
 every setting, the layout and worked examples.

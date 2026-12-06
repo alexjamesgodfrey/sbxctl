@@ -117,13 +117,19 @@ export interface UpOptions {
   readonly pair?: boolean
   /** Open desktop apps; false prints links instead. */
   readonly open?: boolean
+  /** For a new sandbox made by `CommandContext.scratch`: the plugin it is made for, and the image
+   * it starts from. */
+  readonly scratch?: { readonly plugin: string; readonly image: ImageSpec }
 }
 
 export interface Plan {
   readonly sandbox: string
   readonly profile: string
   readonly provider: string
-  readonly image: { readonly base: string; readonly steps: ReadonlyArray<{ id: string; commands: ReadonlyArray<string> }> }
+  /** What a new sandbox's image is built from: `base` and the `steps` put on top of it. With
+   * `prebuilt`, an image the provider already has is what it starts from, and `steps` are only
+   * the layers that image lacks. */
+  readonly image: { readonly base: string; readonly steps: ReadonlyArray<{ id: string; commands: ReadonlyArray<string> }>; readonly prebuilt?: string }
   /** `lifetimeLimit` false: the provider has no limit, and `timeoutHours` applies to nothing. */
   readonly resources: { cpu: number; memoryMiB: number; timeoutHours: number; lifetimeLimit: boolean; region?: string }
   readonly spec: SandboxSpec
@@ -145,6 +151,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         dir: profile.dir,
         providerDir: own ? profile.dir : join(profile.dir, "providers", provider.name),
         flags: own ? `-p ${profile.base}` : `-p ${profile.base} --provider ${provider.name}`,
+        ...(profile.source ? { source: profile.source } : {}),
       },
       settings,
       provider: {
@@ -214,8 +221,20 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const info = (sandbox: Sandbox, firstBoot: boolean): SandboxInfo => {
       const repos = sandbox.repo ? [repoDirname(sandbox.workdir)] : []
       for (const r of settings.repos) if (!repos.includes(repoDirname(repoUrl(r)))) repos.push(repoDirname(repoUrl(r)))
-      return { name: sandbox.name, repo: sandbox.repo, branch: sandbox.branch, workdir: sandbox.workdir, repos, firstBoot, kind: sandbox.kind, owner: sandbox.owner }
+      return { name: sandbox.name, repo: sandbox.repo, branch: sandbox.branch, workdir: sandbox.workdir, repos, firstBoot, kind: sandbox.kind, owner: sandbox.owner, ...(scratchOf(sandbox) ? { scratch: true } : {}) }
     }
+    /** The plugin a sandbox was made for by `CommandContext.scratch`; null for one people use. */
+    const scratchOf = (sandbox: Sandbox): string | null => {
+      const by = notes(sandbox.name).get().scratch
+      return typeof by === "string" ? by : null
+    }
+    /**
+     * Whether a plugin takes part in a sandbox: its steps run inside, and its hooks are called.
+     * In a scratch sandbox only what clones the repos and runs the setup scripts does (`base`,
+     * the credential plugins), with the plugin it was made for. In any other, every plugin.
+     */
+    const takesPart = (by: string | null) => (plugin: SandboxPlugin) => by === null || plugin.id === "base" || plugin.kind === "credential" || plugin.id === by
+    const partOf = (sandbox: Sandbox) => takesPart(scratchOf(sandbox))
     const wctx = (plugin: SandboxPlugin, sandbox: Sandbox, flags: { firstBoot?: boolean; planning?: boolean } = {}): SandboxContext => ({
       ...pctx,
       sandbox: info(sandbox, flags.firstBoot ?? false),
@@ -266,7 +285,21 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       })
     const running = (sandbox: Sandbox) => (sandbox.instanceId ? provider.find(sandbox.instanceId) : Effect.succeed(null))
 
+    /** The profile's image as it is built from sbxctl's base: every plugin's layers. */
     const imageSpec = (): ImageSpec => ({ base: BASE_IMAGE, steps: plugins.flatMap((p) => p.image?.(pctx) ?? []) })
+    const canPrebuild = provider.capabilities.has("images") && provider.buildImage !== undefined
+    const noImages = () =>
+      fail(`the ${provider.name} provider has no images built ahead of a sandbox: it builds a sandbox's image when the sandbox is first made, and what it keeps of one is that sandbox's own`)
+    /** What a new sandbox starts from: the profile's image, or what a plugin makes of it (`startFrom`). */
+    const startSpec: Effect.Effect<ImageSpec, SbxError> = Effect.gen(function* () {
+      let spec = imageSpec()
+      for (const p of plugins) {
+        if (!p.startFrom) continue
+        spec = yield* lift(p.id, () => p.startFrom!(pctx, spec))
+        if (spec.prebuilt !== undefined && !canPrebuild) return yield* fail(`the ${p.id} plugin starts new sandboxes from an image built ahead of time, and ${noImages().message}`)
+      }
+      return spec
+    })
 
     const sandboxSpec = (sandbox: Sandbox, flags: { firstBoot: boolean; planning: boolean }) =>
       Effect.gen(function* () {
@@ -290,7 +323,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     const guestBundle = (sandbox: Sandbox, flags: { firstBoot: boolean; planning: boolean }) =>
       Effect.gen(function* () {
-        const parts = yield* each((p) => p.guest && lift(p.id, () => p.guest!(wctx(p, sandbox, flags))))
+        const part = partOf(sandbox)
+        const parts = yield* each((p) => (part(p) && p.guest ? lift(p.id, () => p.guest!(wctx(p, sandbox, flags))) : undefined))
         const core = {
           SBX_NAME: sandbox.name,
           SBX_REPO: sandbox.repo ?? "",
@@ -482,9 +516,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           const chosen = options.repo ?? settings.repo
           const repo = chosen ? repoUrl(chosen) : null
           // Fail before creating anything if a plugin can't do its part (e.g. join its tailnet).
-          yield* each((p) => p.preflight && lift(p.id, () => p.preflight!(pctx)))
+          const part = takesPart(options.scratch?.plugin ?? null)
+          yield* each((p) => (part(p) && p.preflight ? lift(p.id, () => p.preflight!(pctx)) : undefined))
+          // And if what it would start from can't be used (an image built ahead on another base).
+          if (!options.scratch) yield* startSpec
           sandbox = store.create(name, profile.name, repo, options.branch ?? null, `/work/${repoDirname(repo)}`, { owner: me(), kind: options.kind ?? "dev" })
-          notes(name).set({ provider: provider.name })
+          notes(name).set({ provider: provider.name, ...(options.scratch ? { scratch: options.scratch.plugin } : {}) })
           say(`created sandbox ${name} in profile ${profile.name}`)
         } else if (sandbox.profile !== profile.name) {
           return yield* fail(`${name} belongs to profile ${sandbox.profile}, not ${profile.name}`)
@@ -492,11 +529,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           return yield* elsewhere(sandbox, madeElsewhere(sandbox)!)
         } else if (options.repo && repoUrl(options.repo) !== sandbox.repo) {
           return yield* fail(`${name} already exists for ${sandbox.repo}; pick another name or \`sbx rm ${name}\``)
+        } else if (scratchOf(sandbox) && !options.scratch) {
+          return yield* fail(`${name} is a throwaway sandbox the ${scratchOf(sandbox)} plugin made, left over from a command that did not finish: remove it with \`sbx rm ${name} --force ${pctx.profile.flags}\``)
         }
+        // A scratch sandbox is nobody's: it is in no one's apps, and no way in is printed.
+        const unseen = scratchOf(sandbox) !== null
+        const part = partOf(sandbox)
 
         const already = yield* running(sandbox)
         if (already) {
           say(`${name} is already awake`)
+          if (unseen) return
           // Someone else may have woken it: this machine still needs its way in.
           yield* introduce(sandbox, already, { pair: options.pair ?? false, open: options.open ?? true }, false, sandbox.kind === "preview" && !options.pair)
           return yield* printInfo(sandbox, already)
@@ -508,13 +551,18 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const t0 = Date.now()
         const firstBoot = sandbox.snapshotId === null
         const flags = { firstBoot, planning: false }
+        const from = !firstBoot ? undefined : (options.scratch?.image ?? (yield* startSpec))
         const [spec, bundle] = yield* Effect.all([sandboxSpec(sandbox, flags), guestBundle(sandbox, flags)], { concurrency: 2 })
         const bootId = randomBytes(6).toString("hex")
         const useStdinBoot = Boolean(provider.supportsStdinBoot)
         say(`${firstBoot ? "creating" : "waking"} ${name}`)
+        if (from?.prebuilt !== undefined && !unseen) {
+          const added = orderedSteps(from).map((step) => step.id)
+          say(`  from the prebuilt image ${from.prebuilt}${added.length ? `, with ${added.length === 1 ? "the layer" : "the layers"} ${added.join(", ")} it lacks added on top` : ""}`)
+        }
         const instance = yield* create(name, {
           name: instanceName(name),
-          image: firstBoot ? { spec: imageSpec() } : { snapshot: sandbox.snapshotId! },
+          image: from ? { spec: from } : { snapshot: sandbox.snapshotId! },
           command: useStdinBoot ? bootFromStdin() : waitThenBoot(bootId),
           spec,
           cpu: settings.cpu,
@@ -534,14 +582,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           seenEvents.add(ev)
           const h = handle(instance)
           for (const p of plugins) {
-            if ((!networkOnly || p.kind === "network") && p.bootEvent) {
+            if (part(p) && (!networkOnly || p.kind === "network") && p.bootEvent) {
               pendingEvents.push(Promise.resolve().then(() => p.bootEvent!(wctx(p, current, flags), h, ev, introOpts)).catch(() => {}))
             }
           }
         }
         dispatchEvent("created")
 
-        const recordBoot = eachSoft("recording the boot", (p) => p.afterBoot && lift(p.id, () => p.afterBoot!(wctx(p, current, flags), handle(instance))))
+        const recordBoot = eachSoft("recording the boot", (p) => (part(p) && p.afterBoot ? lift(p.id, () => p.afterBoot!(wctx(p, current, flags), handle(instance))) : undefined))
         yield* Effect.all(
           [
             Effect.gen(function* () {
@@ -633,6 +681,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         say(`${name} ready in ${Math.round((Date.now() - t0) / 1000)}s`)
         // By now the instance this one replaced has finished stopping, and its exit snapshot exists.
         yield* discardLeftovers(name)
+        if (unseen) return yield* sharing.flush(name)
         // A preview is for looking at the running app: it is only added to your apps when asked.
         // The network still gives this machine its way in.
         yield* Effect.all(
@@ -728,7 +777,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         }
         const t0 = Date.now()
         say(`sleeping ${name}${reason ? ` (${reason})` : ""}`)
-        yield* eachSoft("before sleep", (p) => p.beforeSleep && lift(p.id, () => p.beforeSleep!(wctx(p, sandbox), handle(instance))))
+        const part = partOf(sandbox)
+        yield* eachSoft("before sleep", (p) => (part(p) && p.beforeSleep ? lift(p.id, () => p.beforeSleep!(wctx(p, sandbox), handle(instance))) : undefined))
         const t1 = Date.now()
         // Stopping cleanly is best effort. If it can't be confirmed (the connection dropped, e.g.
         // because this machine slept mid-way), the snapshot is still taken: an instance must never
@@ -768,13 +818,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const instance = yield* running(sandbox)
         // An instance that stopped by itself may have left a snapshot: know about it, to delete it too.
         if (!instance) sandbox = yield* settle(sandbox, 60).pipe(Effect.catch((e) => Effect.sync(() => (say(`warning: ${e.message}`), sandbox))))
+        const part = partOf(sandbox)
         if (!options.force) {
-          const reasons = yield* each((p) => p.beforeRemove && lift(p.id, () => p.beforeRemove!(wctx(p, sandbox), instance ? handle(instance) : null)))
+          const reasons = yield* each((p) => (part(p) && p.beforeRemove ? lift(p.id, () => p.beforeRemove!(wctx(p, sandbox), instance ? handle(instance) : null)) : undefined))
           const reason = reasons.map((r) => r.value).find((r) => r)
           if (reason) return yield* fail(reason)
         }
         if (instance) {
-          yield* eachSoft("before removal", (p) => p.beforeSleep && lift(p.id, () => p.beforeSleep!(wctx(p, sandbox), handle(instance))))
+          yield* eachSoft("before removal", (p) => (part(p) && p.beforeSleep ? lift(p.id, () => p.beforeSleep!(wctx(p, sandbox), handle(instance))) : undefined))
           yield* sharing.holding(name)
           // Where the instance is its own snapshot, stopping it would leave it behind.
           yield* options.keepSnapshot || !instance.destroy ? instance.terminate : instance.destroy
@@ -788,7 +839,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           }
         }
         yield* discardLeftovers(name)
-        yield* eachSoft("cleaning up", (p) => p.removed && lift(p.id, () => p.removed!(wctx(p, sandbox))))
+        yield* eachSoft("cleaning up", (p) => (part(p) && p.removed ? lift(p.id, () => p.removed!(wctx(p, sandbox))) : undefined))
         store.delete(name)
         say(`removed ${name}`)
       })
@@ -899,12 +950,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const flags = { firstBoot: sandbox.snapshotId === null, planning: true }
         const spec = yield* sandboxSpec(sandbox, flags)
         const bundle: GuestBundle = yield* guestBundle(sandbox, flags)
-        const image = imageSpec()
+        // One that has a snapshot wakes from it, whatever a new one would start from: a plugin's
+        // refusal of that is not about this sandbox.
+        const image = yield* flags.firstBoot ? startSpec : startSpec.pipe(Effect.catch(() => Effect.succeed(imageSpec())))
         return {
           sandbox: name,
           profile: profile.name,
           provider: provider.description,
-          image: { base: image.base, steps: orderedSteps(image).map((s) => ({ id: s.id, commands: s.commands })) },
+          image: { base: image.base, steps: orderedSteps(image).map((s) => ({ id: s.id, commands: s.commands })), ...(image.prebuilt !== undefined ? { prebuilt: image.prebuilt } : {}) },
           resources: { cpu: settings.cpu, memoryMiB: settings.memoryMiB, timeoutHours: settings.timeoutHours, lifetimeLimit: provider.lifetimeLimit !== false, ...(settings.region ? { region: settings.region } : {}) },
           spec,
           guest: { env: bundle.env, oneShot: bundle.secretNames, files: [...bundle.files.keys()].sort() },
@@ -969,6 +1022,37 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               if (!instance) return yield* fail(`${name} did not stay awake`)
             }
             return { ctx: wctx(plugin, sandbox), instance: handle(instance) }
+          }),
+        ),
+      imageSpec,
+      buildImage: (spec) => promise(canPrebuild ? provider.buildImage!(spec, { announceBuild: say }) : Effect.fail(noImages())),
+      scratch: (options, use) =>
+        promise(
+          Effect.gen(function* () {
+            if (!canPrebuild) return yield* noImages()
+            const name = `${plugin.id}-${randomBytes(4).toString("hex")}`
+            return yield* Effect.gen(function* () {
+              yield* up(name, {
+                ...(options.repo ? { repo: options.repo } : {}),
+                ...(options.branch ? { branch: options.branch } : {}),
+                scratch: { plugin: plugin.id, image: options.image },
+                pair: false,
+                open: false,
+              })
+              const sandbox = yield* need(name)
+              const instance = yield* needAwake(sandbox)
+              yield* Effect.tryPromise({ try: () => use(wctx(plugin, sandbox), handle(instance)), catch: asSbx(plugin.id) })
+              const snapshot = yield* instance.snapshot
+              return { snapshot, repo: sandbox.repo, branch: sandbox.branch }
+            }).pipe(
+              // Whatever happened, the sandbox goes, with what it registered. The snapshot was
+              // never recorded as the sandbox's own, so removing the sandbox keeps it.
+              Effect.ensuring(
+                Effect.suspend(() => (store.get(name) ? rm(name, { force: true }) : Effect.void)).pipe(
+                  Effect.catch((e) => Effect.sync(() => say(`warning: the sandbox ${name} is still there (${e.message}): \`sbx rm ${name} --force ${pctx.profile.flags}\``))),
+                ),
+              ),
+            )
           }),
         ),
     })

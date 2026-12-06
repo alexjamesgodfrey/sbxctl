@@ -74,6 +74,9 @@ const withEngine = <A>(root: Root, store: Store, profileName: string, use: (engi
     }).pipe(Effect.provide(profile.provider.layer))
   })
 
+/** The commands of plugins that are off unless a profile turns them on, with the setting that does. */
+const OPT_IN_COMMANDS: Readonly<Record<string, string>> = { image: "image.enabled", sessions: "sessions.enabled", browse: "browse.enabled" }
+
 /** The first positional argument, skipping options and the values of those that take one. */
 const VALUE_OPTIONS = new Set(["--repo", "--branch", "-n"])
 const firstPositional = (args: ReadonlyArray<string>): string | undefined => {
@@ -795,7 +798,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       }
       console.log(`${plan.sandbox} (profile ${plan.profile}, ${plan.provider})`)
       console.log(`  ${plan.resources.cpu} CPU, ${plan.resources.memoryMiB} MiB, runtime ${plan.spec.runtime ?? "default"}${plan.resources.lifetimeLimit ? `, up to ${plan.resources.timeoutHours} h` : ""}`)
-      console.log(`  image: ${plan.image.base} + ${plan.image.steps.map((s) => s.id).join(", ")}`)
+      const layers = plan.image.steps.map((s) => s.id).join(", ")
+      console.log(
+        plan.image.prebuilt !== undefined
+          ? `  image: prebuilt, ${plan.image.prebuilt}\n    ${layers ? `it lacks ${plan.image.steps.length === 1 ? "the layer" : "the layers"} ${layers} of this profile, added on top (\`${prog} image bake\` makes an image that has them)` : "it has every layer of this profile"}`
+          : `  image: ${plan.image.base} + ${layers}`,
+      )
       console.log(`  environment: ${Object.keys(plan.spec.env).sort().join(", ")}`)
       console.log(`  egress headers added for: ${plan.spec.egress.map((r) => r.domain).join(", ") || "none"}`)
       console.log(`  sidecars: ${plan.spec.sidecars.map((s) => `${s.name} (${s.memoryMiB} MiB${s.identityToken ? ", own identity" : ""})`).join(", ") || "none"}`)
@@ -1032,6 +1040,18 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     // One line, as every failure is: the list itself is `sbx commands`.
     const known = [...new Set([...COMMANDS.map((c) => c.name.split(" ")[0]!), ...commands.filter((c) => !c.internal).map((c) => c.name.split(" ")[0]!)])]
     const spaced = /\s/.test(command) ? " It was given as one word: a command and its options are separate arguments." : ""
+    // A command of a plugin that is off unless a profile turns it on: say that, not "unknown".
+    // The first word of some of the profile's plugin commands, with nothing that matches after it.
+    const family = commands.filter((c) => !c.internal && c.name.split(" ")[0] === command).map((c) => `\`${prog} ${c.name}\``)
+    if (family.length) {
+      process.stderr.write(`${prog}: \`${prog} ${command}\` is ${family.join(", ")}: say which. \`${prog} commands\` lists what each does\n`)
+      return 2
+    }
+    const off = OPT_IN_COMMANDS[command]
+    if (off && !profile.plugins.some((p) => p.id === command)) {
+      process.stderr.write(`${prog}: \`${prog} ${command}\` comes with the ${command} plugin, which is off in profile ${profileName}: \`${prog} profile set ${profileName} ${off} true\` turns it on, which is the person's decision\n`)
+      return 2
+    }
     process.stderr.write(`${prog}: unknown command "${command}".${spaced}${meant(command, known)} \`${prog} commands\` lists every command, with those of profile ${profileName}'s plugins\n`)
     return 2
   }

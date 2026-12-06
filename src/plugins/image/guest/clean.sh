@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Run by `sbx image bake` in its throwaway sandbox, after the setup scripts and the stop steps
+# and just before the snapshot that becomes the image.
+#
+# That sandbox ran only the repos step, the setup scripts and the credential plugins' steps: no
+# account was made in it, no host key, no network identity, and no agent or app ever started.
+# What is left to take out is the little that the repos step and the boot itself keep about one
+# sandbox. It prints "baked" last when all of it worked.
+set -uo pipefail
+# The history that is still being fetched in the background: an image taken in the middle of it
+# would hold half a fetch.
+for _ in $(seq 1 900); do
+  [ -s /var/lib/sbx/unshallow-pending ] && pgrep -f 'git .*fetch' >/dev/null || break
+  sleep 1
+done
+# The commit author was whoever baked the image: each sandbox sets its own on its first boot.
+git config --global --unset-all user.name 2>/dev/null
+git config --global --unset-all user.email 2>/dev/null
+# This sandbox's name and owner, and how its setup went: the next boot writes its own.
+rm -f /var/lib/sbx/sbx.env /var/lib/sbx/setup-status
+# Logs, histories and temporary files of the bake itself.
+find /var/log -type f -delete 2>/dev/null
+rm -f /root/.bash_history /root/.lesshst /root/.viminfo /root/.python_history /root/.node_repl_history
+find /tmp /var/tmp -mindepth 1 -delete 2>/dev/null
+# For the first boot from the image: the repos are here, to be brought to their heads (boot.sh).
+mkdir -p /var/lib/sbx && touch /var/lib/sbx/baked || exit 1
+sync
+echo baked
