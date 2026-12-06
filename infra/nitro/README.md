@@ -20,7 +20,17 @@ SBX_USERS=arn:aws:iam::123456789012:role/dev,arn:aws:iam::123456789012:user/sam 
 ```
 
 Keep the stage the same for everyone who deploys it: Alchemy keeps a stack's state per stage, in a
-DynamoDB table in the account.
+DynamoDB table in the account. The table is sbx's own (`alchemy-state-sbx`, with its own KMS key),
+not the one every other Alchemy project in the account shares, so nothing else you deploy with
+Alchemy can touch it. The first deploy makes it.
+
+If you deployed this before it had a table of its own, its state is still in the shared one
+(`alchemy-state`), and a deploy from here would start from nothing. Move the stage first: Alchemy
+moves state between stores through S3, so roll it back out of the shared table with the old
+`alchemy.run.ts` (`bun alchemy state migrate --stack sbx-nitro --stage sbx --rollback`), then move it
+in with this one, once, with `migrateFrom: { bucketName: "alchemy-state-<account>-<region>-an" }`
+added to `AWS.state({ name: "sbx" })` (`bun alchemy state migrate --stack sbx-nitro --stage sbx`).
+`bun alchemy plan --stage sbx` must show what it showed before.
 
 | Input | Default | |
 | --- | --- | --- |
