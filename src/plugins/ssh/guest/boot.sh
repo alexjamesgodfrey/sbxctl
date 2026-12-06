@@ -15,6 +15,9 @@ fi
 python3 -c 'import websockets' 2>/dev/null || pip install -q websockets >>/var/log/ssh-install.log 2>&1 || fail "installing the ssh relay"
 getent group sbx >/dev/null || groupadd sbx
 mkdir -p /run/sshd /etc/ssh/sshd_config.d
+# Not the group's to write, whatever the umask above made it: sshd refuses to start otherwise.
+# Where /run is made anew on every boot (Modal), this is where the directory comes from.
+chmod 755 /run/sshd
 cat > /etc/ssh/sshd_config.d/sbx.conf <<'CONF'
 ListenAddress 127.0.0.1
 PasswordAuthentication no
