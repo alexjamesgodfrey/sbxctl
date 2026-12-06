@@ -369,6 +369,11 @@ works and is slower the first time. To be rid of the wait, bake again and set th
 to `''`. On a provider that has no prebuilt images (exe.dev, AWS Nitro) both `image` commands
 stop and say that; nothing is lost, sandboxes there build their image when first made.
 
+A new sandbox downloads its packages and clones its repos anew. A profile can keep both in a
+cache that outlives sandboxes, `[cache]`, off unless turned on (`cache.enabled`): `sbx skill show
+config` says what it keeps and what it costs. On Modal the first installs in a new sandbox are
+slower with it than without, so say that before turning it on for speed.
+
 **Where it runs.** When the person says where ("on AWS", "on Modal", "on nitro"), look at the
 profile's `providers` in `sbx profile ls --json` and pass the `name` that matches:
 `sbx up web -p work --provider nitro --no-open`. When they do not say, pass nothing: the profile's

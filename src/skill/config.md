@@ -120,7 +120,15 @@ Everything else has a default. These are on unless turned off: Claude Code (`[cl
 Codex (`[codex]`), Google Antigravity (`[antigravity]`), Neovim with lazygit (`[editor] lazyvim`), T3 (`[t3]`), Rex (`[rex]`), idle
 sleep (`[sleep]`). These are off unless turned on: `[github]`, `[aws]`, `[browse]`, the Codex
 desktop app (`[codex_app]`), co-author trailers (`[coauthors]`), Docker (`[sandbox] docker`), stored sessions (`[sessions]`),
-OpenCode (`[opencode]`), images built ahead of time (`[image]`).
+OpenCode (`[opencode]`), images built ahead of time (`[image]`), the cache (`[cache]`).
+
+The cache (`[cache] enabled = true`) mounts a volume of the provider's into every sandbox of the
+profile, which keeps what package managers downloaded and bare mirrors of the repos from one sandbox
+to the next. Each person's sandboxes use a part of it of their own. Modal and local Docker have
+volumes; on exe.dev and Nitro a profile with it is refused. `sbx plan NAME --json` shows the mount
+under `.spec.volumes`. On Modal the first installs in a new sandbox are slower with it than without
+(the volume is a network filesystem): say so when someone turns it on for speed, and offer
+`pkg_caches = false`, which keeps only the mirrors.
 
 Some settings had another name before: `agents.codex` is `codex.enabled` now, `agents.claude` is
 `claude.enabled`, `welcome.codex_model` and `welcome.claude_model` are `codex.model` and
@@ -311,6 +319,11 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   start that sign-in, do not open its link, and do not copy a login into a sandbox from anywhere.
   The login then stays in that sandbox, so it is only for a sandbox the person alone uses: for a
   profile whose sandboxes are shared, say so, and offer `[antigravity] enabled = false`.
+- **The cache volume.** `sbx rm` leaves it, and sbx has no command that empties or deletes it. Do
+  not delete it yourself (`modal volume delete`, `docker volume rm`): tell the person the command.
+  It is also where one of their sandboxes leaves things for the next, so do not turn `[cache]` on
+  for them unasked, and never in a repo's `.sbxctl/config.toml` without saying that the repo's
+  config is then trusted only as it is.
 - **Cloud accounts.** `sbx init` and `sbx aws-setup` create a certificate authority and an AWS
   role. The tailnet's policy and OAuth client are set up in Tailscale's console.
 - **Trust.** `sbx trust`, for a repo's config.

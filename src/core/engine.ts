@@ -18,7 +18,7 @@ import type {
   Awaitable, CommandContext, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
 } from "./plugin.ts"
 import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } from "./provider.ts"
-import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, publishedPorts } from "./plugin.ts"
+import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, publishedPorts, VOLUME_NAME_RE, type VolumeMountSpec } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import { makeSharing, me } from "./shared.ts"
 import { stateStore } from "./state-provider.ts"
@@ -305,6 +305,24 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       Effect.gen(function* () {
         let spec: SandboxSpec = { env: CORE_ENV, egress: [], sidecars: [], ...(settings.runtime ? { runtime: settings.runtime } : {}) }
         const parts = yield* each((p) => p.sandbox && lift(p.id, () => p.sandbox!(wctx(p, sandbox, flags))))
+        // A volume is mounted where the plugin that asks for it says, and one place holds one volume.
+        const mounts = new Map<string, { readonly plugin: string; readonly volume: VolumeMountSpec }>()
+        for (const { plugin, value: part } of parts) {
+          for (const volume of part.volumes ?? []) {
+            const refuse = (why: string) => fail(`profile ${profile.name}: the ${plugin.id} plugin ${why}`)
+            if (!provider.capabilities.has("volumes")) return yield* refuse(`mounts a volume, which the ${provider.name} provider doesn't have ("volumes")`)
+            if (!VOLUME_NAME_RE.test(volume.name)) return yield* refuse(`names a volume ${JSON.stringify(volume.name)}: a volume's name is letters, digits, dots, dashes and underscores (max 64)`)
+            const at = volume.mountPath.replace(/\/+$/, "")
+            if (!/^\/[^\s:,]+$/.test(at) || at.split("/").includes("..")) return yield* refuse(`mounts volume ${volume.name} at ${JSON.stringify(volume.mountPath)}: a mount path is an absolute path in the sandbox, without blanks, colons or commas`)
+            const sub = volume.subPath
+            if (sub !== undefined && (!/^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(sub) || sub.split("/").some((part) => part === "." || part === ".."))) {
+              return yield* refuse(`mounts ${JSON.stringify(sub)} of volume ${volume.name}: a sub-path is a directory in the volume, like "users/ada"`)
+            }
+            const taken = mounts.get(at)
+            if (taken) return yield* fail(`profile ${profile.name}: ${taken.plugin === plugin.id ? `the ${plugin.id} plugin mounts two volumes` : `the ${taken.plugin} plugin and the ${plugin.id} plugin both mount a volume`} at ${at} (${taken.volume.name} and ${volume.name}); give one of them another path`)
+            mounts.set(at, { plugin: plugin.id, volume: { ...volume, mountPath: at } })
+          }
+        }
         for (const { value: part } of parts) {
           const runtime = part.runtime === "vm" || spec.runtime === "vm" ? "vm" : (part.runtime ?? spec.runtime)
           const ports = [...(spec.ports ?? []), ...(part.ports ?? [])]
@@ -318,6 +336,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(runtime ? { runtime } : {}),
           }
         }
+        if (mounts.size) spec = { ...spec, volumes: [...mounts.values()].map((m) => m.volume) }
         return spec
       })
 

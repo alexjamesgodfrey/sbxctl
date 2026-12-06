@@ -30,6 +30,7 @@ export type Capability =
   | "snapshots" // filesystem snapshots (sleep and wake)
   | "runtime.vm" // a full VM with its own kernel (needed for Docker)
   | "secrets" // named secrets stored with the provider
+  | "volumes" // persistent named volumes mounted into sandboxes
   | "tunnels" // provider-managed public HTTPS to a port
   | "connectTokens" // short-lived tokens that let one client through the provider's HTTPS proxy to one port
   | "images" // images built ahead of a sandbox (`buildImage`), each of which any number of sandboxes start from
@@ -99,11 +100,31 @@ export interface SidecarSpec {
   readonly ports?: ReadonlyArray<number>
 }
 
+/**
+ * A persistent volume mounted into a sandbox (capability `volumes`). It is kept at the provider
+ * under its name, outside every sandbox and its snapshots: made the first time it is asked for,
+ * and there again in the next sandbox that asks for the same name. Which kind of volume that is
+ * belongs to the provider.
+ */
+export interface VolumeMountSpec {
+  /** The volume's name at the provider: letters, digits, dots, dashes and underscores. */
+  readonly name: string
+  /** Where it appears in the sandbox: an absolute path, and only one volume at each. */
+  readonly mountPath: string
+  readonly readOnly?: boolean
+  /** Mount only this directory of the volume (made when it is missing), e.g. "users/ada". */
+  readonly subPath?: string
+}
+
+export const VOLUME_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+
 /** What a sandbox's instance is created with, on every wake. Never holds a credential. */
 export interface SandboxSpec {
   readonly env: Readonly<Record<string, string>>
   readonly egress: ReadonlyArray<EgressRule>
   readonly sidecars: ReadonlyArray<SidecarSpec>
+  /** Volumes to mount (capability `volumes`). */
+  readonly volumes?: ReadonlyArray<VolumeMountSpec>
   readonly runtime?: "gvisor" | "vm"
   /** Ports the provider should publish as public tunnels (capability `tunnels`). */
   readonly ports?: ReadonlyArray<number>
@@ -526,7 +547,7 @@ export interface SandboxPlugin {
    * `sbx plan`, so it reads and changes nothing.
    */
   readonly startFrom?: (ctx: ProfileContext, spec: ImageSpec) => Awaitable<ImageSpec>
-  /** Environment, egress rules, sidecars and runtime for the sandbox. */
+  /** Environment, egress rules, sidecars, volumes and runtime for the sandbox. */
   readonly sandbox?: (ctx: SandboxContext) => Awaitable<Partial<SandboxSpec>>
   /** Just before a boot: what to put and run inside the sandbox. May mint one-shot values. */
   readonly guest?: (ctx: SandboxContext) => Awaitable<GuestContribution>

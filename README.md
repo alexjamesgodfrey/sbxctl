@@ -109,6 +109,7 @@ The built-in ones:
 | sessions | tool | the agents' [sessions](#sessions) are kept in the profile's knowledge store, to list, search and read after the sandbox is gone | `[sessions] enabled = true`, `in_sandbox`, `[knowledge] backend`, `bucket` | `sessions({ store })` | |
 | image | tool | [images built once](#images-built-ahead-of-time): a base image of your own, and an image with the repo cloned and its setup run, for new sandboxes to start from | `[image] enabled = true`, `base`, `prebuilt` | `image({ base, prebuilt })` | for `sbx image build` and `bake`: `images` |
 | coauthors | tool | a commit made by the sandbox's shared account [names the people connected](#co-authors) at that moment, in `Co-authored-by:` trailers | `[coauthors] enabled = true` | `coauthors()` | the ssh network |
+| cache | tool | [a cache that outlives sandboxes](#the-cache): a volume that keeps what package managers downloaded and bare mirrors of the repos, each person's sandboxes in a part of their own | `[cache] enabled = true`, `volume`, `mount_path`, `git_mirrors`, `pkg_caches` | `cache({…})` | `volumes` |
 | docker | tool | Docker Engine with buildx and compose, on the VM runtime | `[sandbox] docker = true` | `docker()` | `runtime.vm` |
 | lazyvim | tool | LazyVim: Neovim with your config, and lazygit (`lg`); the editor pane of the first-boot layout | `[editor] lazyvim` (on) | `lazyvim()` | |
 | t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts | `[t3] enabled` (on); `app = false` leaves your T3 Code alone; `[sandbox] t3_version` | `t3({ app })` | |
@@ -420,7 +421,9 @@ credentials, and a `config.ts` is code that runs on your machine. sbx therefore 
 
 - A `config.toml` whose profiles all extend one of yours and set only `[sandbox]`, `[repo.*]`,
   `[preview]`, `[sleep]`, `[welcome]`, `[claude]`, `[antigravity]`, `[codex] enabled` and `model` is
-  trusted once, for the clone and its worktrees. It can change freely within that: none of it reaches your accounts. Which of your
+  trusted once, for the clone and its worktrees. It can change freely within that: none of it reaches your accounts.
+  (`[cache]` is not on that list: its volume is where one sandbox leaves things for the next, so a
+  repo's config that sets it is trusted only as it is.) Which of your
   profiles it builds on is part of what you agreed to, since that is whose credentials its sandboxes
   act with: if it comes to name another one, or brings a new profile, sbx asks again.
 - Anything else is trusted as it is: a `config.ts`, or a `config.toml` that brings its own provider,
@@ -1154,6 +1157,69 @@ So you can Ctrl-C it and run it again by hand. sbx starts the panes on every boo
 Rex restores panes as plain shells after a wake, so the command is typed again (a pane that is already
 running something is left alone). Before a sleep, sbx sends each pane Ctrl-C and waits for it to exit.
 
+## The cache
+
+```toml
+[profiles.P.cache]
+enabled = true
+# volume = "sbx-cache"            # its name at the provider
+# mount_path = "/mnt/sbx-cache"   # where it is in a sandbox
+# git_mirrors = true
+# pkg_caches = true
+```
+
+Off unless turned on (`cache()` in a config written as code). A sandbox starts from an image and has
+nothing an earlier sandbox downloaded. With the cache on, every sandbox of the profile mounts a volume
+of the provider's that outlives them all: it is in no snapshot, `sbx rm` leaves it, and the next sandbox
+finds it as the last one left it. The provider makes the volume the first time it is asked for. Modal
+(a Modal Volume) and local Docker (a named Docker volume) have volumes; on exe.dev and Nitro a profile
+with `[cache]` is refused, with that said. Two things are kept in it:
+
+- **What package managers downloaded** (`pkg_caches`). uv, pip, npm, pnpm, bun and Go's module cache
+  are pointed at `pkg/` in it, each through its own setting (`UV_CACHE_DIR`, `PIP_CACHE_DIR`,
+  `npm_config_cache`, `pnpm_config_store_dir`, `BUN_INSTALL_CACHE_DIR`, `GOMODCACHE`), in the sandbox's
+  own environment, so agents, terminals and setup scripts all use it. Go's build cache is left where it
+  is: it holds compiled output.
+- **Mirrors of the repos** (`git_mirrors`). After a boot, each of the sandbox's repos is mirrored into
+  `git/` in the background: a bare clone of its branches, fetched again on later boots
+  (`/var/log/sbx-cache-mirror.log`). A new sandbox's clone borrows the objects the mirror has
+  (`git clone --reference-if-able … --dissociate`) and is still a clone of the real remote: which commit
+  a branch is at comes from there, and so does every object the mirror lacks. A mirror that is behind,
+  missing or broken therefore costs time and nothing else, and the clone doesn't depend on it afterwards.
+
+**Each person has a part of their own.** A sandbox mounts only `users/<account>` of the volume, the
+account being that of whoever made the sandbox (their user name on their machine, or `SBX_USER`). In a
+profile a team shares, your sandboxes therefore never install or clone from what a teammate's sandbox
+wrote, and can't change theirs. `sbx doctor` says which part is yours. What this does not do:
+
+- It does not keep the volume from anyone with the provider's credentials. They can read and write all
+  of it (`modal volume ls`, `docker run -v`), and who a person is comes from their own machine, so
+  someone who sets `SBX_USER` to your name mounts your part.
+- It does not keep your own sandboxes apart. What runs in one of them (a repo's install script, an
+  agent) can leave a package or a git object where your next sandbox, for another repo, takes its from.
+  That is why a repo's config can't turn the cache on unseen, and a reason to leave it off in a profile
+  for code you don't trust.
+- It does not keep people in one sandbox apart, as nothing does there. A person's own account in a
+  sandbox (the ssh network) gets package caches of its own, `people/<account>/pkg`, because the
+  sandbox's are written by root.
+
+Nothing is ever run from the volume: it holds downloads and git objects, never programs that a boot
+unpacks.
+
+**Whether it is faster depends on the provider.** Measured on Modal (2 CPUs, django/django, and installs
+of five packages each with uv, npm and bun): without the cache the clone took about 3 s, uv 1.1 to 1.5 s,
+npm 11 to 12 s and bun 1.3 to 1.7 s. With it, in a new sandbox, the clone took 3 to 5 s and
+the first installs took longer, uv 14 to 15 s, npm 31 to 36 s and bun 37 to 54 s, because a Modal Volume
+is a network filesystem whose files are slow the first time a sandbox reads them, slower than Modal's
+downloads. Once read they are as fast as without, or faster (npm 9.5 s). So on Modal turn it on for what
+is slow to fetch or to build, not for ordinary installs, or set `pkg_caches = false` and keep the
+mirrors. On local Docker the volume is a local disk: there a second sandbox cloned in 0.4 s instead of
+0.7 s and installed from the cache without the network (uv 0.2 s instead of 1.4 s, npm 0.6 s instead of
+3.8 s).
+
+To empty it, remove the volume while no sandbox uses it: `modal volume delete sbx-cache -e ENVIRONMENT`,
+or `docker volume rm sbx-cache`. sbx never deletes it.
+
 ## Docker and the VM runtime
 
 ```toml
@@ -1321,6 +1387,7 @@ are uploaded fresh on every wake, and they install what the snapshot lacks:
 | lazyvim | installs the configured versions of Neovim and lazygit; your config is copied on every boot anyway |
 | browse | installs browse and its command; the agents get its MCP server |
 | coauthors | `git commit` by the shared account goes through sbx's hooks, in the repos that are there already too |
+| cache | mounts the volume and points the package managers at it; the repos that are there already are mirrored |
 | mcp | the agents get the servers (a stdio server's command is yours to install) |
 | rex | installs the Rex server |
 | t3 | installs the wanted version when the snapshot has another |
@@ -1358,6 +1425,7 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 | `tunnels` | public HTTPS to a port | yes | no | no | no | |
 | `connectTokens` | short-lived tokens through the provider's proxy to one port | yes | yes | yes | no | ssh |
 | `images` | images built ahead of a sandbox, that any number of sandboxes start from | yes | no | no | yes | `sbx image build` and `bake` |
+| `volumes` | persistent named volumes mounted into sandboxes | yes | no | no | yes | cache |
 
 - **Modal** (`[profiles.P.modal]`, or `modal({ profile, environment, app })`). Credentials
   come from a profile in `~/.modal.toml`. Instances are created in the Modal app `sbx` of the environment
@@ -1372,8 +1440,8 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 - **Local Docker** (`dockerLocal()`, in `sbxctl.config.ts` only): a sandbox runs as a container named
   `sbx-<name>` on this machine, and a snapshot is a committed image. It costs nothing and needs no account,
   so it is for trying sbxctl out and for testing plugins. What works: the whole lifecycle (create, run,
-  setup scripts, sleep, wake, remove), repos that clone without credentials, and plugins that need
-  no capability. What is refused: `github()`, `aws()`, `egressHeader()`, `codex({ auth: "api-key" })`,
+  setup scripts, sleep, wake, remove), repos that clone without credentials, plugins that need
+  no capability, and `cache()` (a volume is a named Docker volume). What is refused: `github()`, `aws()`, `egressHeader()`, `codex({ auth: "api-key" })`,
   `docker()` and `ssh()`, with a message such as
 
   ```
@@ -1571,7 +1639,7 @@ alone).
 
 Changing the `provider` line changes where new sandboxes go and moves none. A sandbox whose provider's
 section was taken out of the profile is refused with a line that says so, and works again when the
-section is back. Not on exe.dev: public tunnels.
+section is back. Not on exe.dev: public tunnels, and volumes (so no `[cache]`).
 
 ### AWS Nitro Sandboxes
 
@@ -1649,7 +1717,7 @@ The machine that runs sbx needs `aws`, `kubectl`, `docker` (to build images) and
 built for `linux/arm64`, which an Apple Silicon machine does without emulation; `platform =
 "linux/amd64"` builds for Intel and AMD nodes instead, which Auto Mode starts when a sandbox needs one.
 
-Not on AWS Nitro: public tunnels, and confidential mode (`confidential-sandbox` denies the `exec` sbx
+Not on AWS Nitro: public tunnels, volumes (so no `[cache]`), and confidential mode (`confidential-sandbox` denies the `exec` sbx
 boots a sandbox with). ECS and plain EC2 can run Nitro Sandboxes too; this provider is for EKS only.
 
 ## Setup
