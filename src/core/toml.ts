@@ -651,6 +651,29 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
   }
 }
 
+/**
+ * Keeps a profile's meaning from changing under someone's `[defaults]`: every setting `defaults`
+ * has that `profile` does not set is set in `profile` to its built-in value. Returns those that
+ * have no built-in value ("section.key"), which the profile will take from `defaults` after all.
+ */
+const isolate = (defaults: Section, profile: Section, builtin: Section, at: string): string[] =>
+  Object.entries(defaults).flatMap(([key, value]) => {
+    const here = at ? `${at}.${key}` : key
+    if (isTable(value) && (builtin[key] === undefined || isTable(builtin[key]))) {
+      if (profile[key] !== undefined && !isTable(profile[key])) return []
+      profile[key] ??= {}
+      const left = isolate(value, profile[key], builtin[key] ?? {}, here)
+      if (Object.keys(profile[key]).length === 0) delete profile[key]
+      return left
+    }
+    if (key in profile) return []
+    if (key in builtin) {
+      profile[key] = structuredClone(builtin[key])
+      return []
+    }
+    return [here]
+  })
+
 /** What a token looks like: GitHub, OpenAI, Anthropic, Stripe-style, AWS keys, Slack, Linear, Modal. */
 const CREDENTIAL_RE = /^(gh[pousr]_|github_pat_|sk-|sk_live_|rk_live_|AKIA[0-9A-Z]{12}|ASIA[0-9A-Z]{12}|xox[abposr]-|lin_api_|ak-[A-Za-z0-9]{10}|as-[A-Za-z0-9]{10})/
 
@@ -727,17 +750,38 @@ export const withImported = (current: string, given: string, replace = false, re
   const before = text.trim() ? (parse(text) as Section) : {}
   const date = new Date().toISOString().slice(0, 10)
   const added = names.map((name) => {
-    const folded: Section = isTable(file.defaults) ? merge(file.defaults, file.profiles[name]) : file.profiles[name]
-    const profile = repo === undefined ? folded : merge(folded, { sandbox: { repo, repo_setup: true } })
+    const own: Section = file.profiles[name]
+    const folded: Section = isTable(file.defaults) ? merge(file.defaults, own) : structuredClone(own)
+    let profile: Section
+    const base = folded.extends
+    if (base !== undefined) {
+      // A repo's profile built on one of the person's own: what it means is that base, then the
+      // repo's settings, which a profile of the person's own has to spell out (extends is a repo's).
+      if (typeof base !== "string" || !isTable(mine.profiles?.[base])) {
+        throw new Error(`profile ${name} builds on a profile of yours called ${JSON.stringify(base)} (extends), which you don't have: add that one first, or take extends out of the file and give ${name} its own provider and network`)
+      }
+      const { extends: _, ...rest } = folded
+      profile = merge(mine.profiles[base], rest)
+      notes.push(`${name} is built on your profile ${base}: its settings are copied into ${name}, so a later change to ${base} does not reach it`)
+    } else {
+      profile = folded
+      // The person's own [defaults] apply to every profile of theirs: to this one only where it
+      // says nothing and the built-in default is the same. Elsewhere it says the built-in value.
+      const inherited = isTable(before.defaults) ? isolate(before.defaults, profile, { ...DEFAULTS, shared: false }, "") : []
+      if (inherited.length) notes.push(`${name} also takes ${inherited.join(", ")} from your [defaults], which have no built-in value to set it back to`)
+    }
+    if (repo !== undefined) profile = merge(profile, { sandbox: { repo, repo_setup: true } })
     return `# ---- ${name}: imported ${date}\n${stringify({ profiles: { [name]: profile } }).trim()}\n`
   })
   text = `${text.replace(/\s*$/, "")}${text.trim() ? "\n\n" : ""}${added.join("\n")}`
-  const had = typeof before.default_profile === "string" ? before.default_profile : null
+  // The person's default, as it was before any profile was replaced: a replaced one is back.
+  const had = typeof mine.default_profile === "string" ? mine.default_profile : null
   const wanted = typeof file.default_profile === "string" && names.includes(file.default_profile) ? file.default_profile : names.length === 1 && !isTable(before.profiles) ? names[0]! : null
   if (typeof file.default_profile === "string" && !names.includes(file.default_profile)) dropped.push(`default_profile = "${file.default_profile}": no profile of that name is in it`)
   const defaultSet = had === null && wanted !== null
-  if (defaultSet) text = `default_profile = "${wanted}"\n\n${text}`
-  else if (had !== null && wanted !== null && wanted !== had) dropped.push(`default_profile = "${wanted}": yours stays ${had} (\`sbx profile ls\`; edit default_profile in the file to change it)`)
+  const final = had ?? wanted
+  if (final !== null && typeof before.default_profile !== "string") text = `default_profile = "${final}"\n\n${text}`
+  if (had !== null && wanted !== null && wanted !== had) dropped.push(`default_profile = "${wanted}": yours stays ${had} (\`sbx profile ls\`; edit default_profile in the file to change it)`)
   parse(text)
-  return { text: text.endsWith("\n") ? text : `${text}\n`, profiles: names, replaced: there, defaultProfile: defaultSet ? wanted : had, defaultSet, dropped, notes }
+  return { text: text.endsWith("\n") ? text : `${text}\n`, profiles: names, replaced: there, defaultProfile: final, defaultSet, dropped, notes }
 }

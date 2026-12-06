@@ -82,6 +82,38 @@ describe("importing a configuration", () => {
     expect(again.text.match(/\[profiles\.team\.modal\]/g)).toHaveLength(1)
   })
 
+  test("the person's own defaults do not change what an imported profile means", () => {
+    const mineWithDefaults = `default_profile = "own"\n\n[defaults.tailscale]\nenabled = true\ntailnet = "me.ts.net"\n\n[defaults.sandbox]\nmemory = 32768\n\n${MINE.replace(/^# mine\ndefault_profile = "own"\n/, "")}`
+    const made = withImported(mineWithDefaults, TEAM)
+    const team = (parse(made.text) as any).profiles.team
+    // Its network stays ssh alone, and its memory the built-in one.
+    expect(team.tailscale).toEqual({ enabled: false, tailnet: "" })
+    expect(team.sandbox.memory).toBe(8192)
+    expect(made.notes.filter((n) => n.includes("from your [defaults]"))).toEqual([])
+    // A setting with no built-in value is said, not hidden.
+    const extra = withImported(`default_profile = "own"\n\n[defaults.repo.app]\npanes = []\n\n${MINE.replace(/^# mine\ndefault_profile = "own"\n/, "")}`, TEAM)
+    expect(extra.notes.join("\n")).toContain("team also takes repo.app.panes from your [defaults]")
+  })
+
+  test("a repo's profile built on one of the person's own is imported with that one's settings in it", () => {
+    const REPO = '[profiles.app]\nextends = "own"\n\n[profiles.app.sandbox]\ndocker = true\n'
+    const made = withImported(MINE, REPO)
+    const app = (parse(made.text) as any).profiles.app
+    expect(app.extends).toBeUndefined()
+    expect(app).toEqual({ modal: { profile: "me" }, tailscale: { enabled: true, tailnet: "me.ts.net" }, sandbox: { docker: true } })
+    expect(made.notes.join("\n")).toContain("app is built on your profile own")
+    expect(() => withImported("", REPO)).toThrow('builds on a profile of yours called "own"')
+  })
+
+  test("replacing the person's default profile leaves it the default", () => {
+    const TWO = 'default_profile = "b"\n\n[profiles.a.modal]\nsecret = "x"\n\n[profiles.b.modal]\nsecret = "y"\n'
+    const start = withImported("", TWO).text.replace('default_profile = "b"', 'default_profile = "a"')
+    const again = withImported(start, TWO, true)
+    expect(again.defaultProfile).toBe("a")
+    expect((parse(again.text) as any).default_profile).toBe("a")
+    expect(again.text.match(/default_profile/g)).toHaveLength(1)
+  })
+
   test("what is not a configuration is refused, saying why", () => {
     expect(() => withImported("", "not = [toml")).toThrow("not valid TOML")
     expect(() => withImported("", "token = 'abc'\n[profiles.a.modal]\nprofile = 'x'\n")).toThrow("it has token at its top level")
