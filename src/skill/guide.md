@@ -325,6 +325,13 @@ first `sbx up` failed is still there, as `new`, on the provider it was asked for
 is fixed, `sbx up NAME --no-open` boots it. `sbx doctor -p work --provider nitro --json` before
 the first one on a provider says whether it would get that far.
 
+What a new sandbox spends its time on, in order: the image (built once per profile, then reused,
+so only the very first is slow: `sbx image build` does that ahead), the clone of the repo, and
+the setup scripts (the profile's, and the repo's when `sandbox.repo_setup` is on). A bake saves
+the last two and nothing else: with a small repo and no setup script it saves seconds. `sbx logs
+NAME` on a sandbox that was slow shows each step's time (`[sbx] step …: N ms`), which says
+whether a bake is the answer.
+
 **Starting from a prebuilt image.** A profile whose setup is slow can have an image made ahead
 of time: `sbx image bake -p work` clones the profile's repo into a sandbox of its own, runs the
 setup scripts, and prints an id such as `modal/9c1f0a.4be2d1/im-01JX...`. Give the id whole,
