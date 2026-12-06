@@ -12,7 +12,7 @@ import { dirname, join } from "node:path"
 import { STATE_DIR } from "./host.ts"
 
 export type Status = "new" | "awake" | "asleep" | "crashed"
-export type Kind = "dev" | "preview"
+export type Kind = "dev" | "preview" | "image"
 
 export interface Sandbox {
   readonly name: string
@@ -29,7 +29,7 @@ export interface Sandbox {
   readonly wokeAt: number | null
   readonly sleptAt: number | null
   readonly plugins: Readonly<Record<string, Record<string, unknown>>>
-  /** "preview": made by `sbx preview` for one branch. */
+  /** "preview": made by `sbx preview` for one branch. "image": made by `sbx image bake`, for as long as the bake takes. */
   readonly kind: Kind
   /** Who created it. */
   readonly owner: string

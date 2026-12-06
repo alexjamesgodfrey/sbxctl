@@ -13,12 +13,11 @@ import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { repoUrl } from "../../core/host.ts"
 import type { Finding, GuestFile, ProfileContext, SandboxInfo, SandboxPlugin } from "../../core/plugin.ts"
+import bake from "./guest/bake.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import postSetup from "./guest/post-setup.sh" with { type: "text" }
 import postUnshallow from "./guest/post-unshallow.sh" with { type: "text" }
 import runSetup from "./guest/run-setup.sh" with { type: "text" }
-
-export const BASE_IMAGE = "python:3.12-slim-bookworm"
 
 /** Your setup scripts that apply to a sandbox, with the runner (which also runs the repos' own). */
 export const setupFiles = (ctx: ProfileContext, sandbox: SandboxInfo): GuestFile[] => {
@@ -31,6 +30,9 @@ export const setupFiles = (ctx: ProfileContext, sandbox: SandboxInfo): GuestFile
   }
   return files
 }
+
+/** The oldest Node a base image may bring and keep: what the agents' CLIs and the T3 server run on. */
+const MIN_NODE = 22
 
 export const base = (): SandboxPlugin => ({
   id: "base",
@@ -51,6 +53,9 @@ export const base = (): SandboxPlugin => ({
   },
   // Generic: nothing about any particular repo. Project dependencies are installed by setup
   // scripts or agents, and the sandbox's snapshot keeps them.
+  // With a base image of the profile's own (`ctx.settings.baseImage`), two things sbxctl's base
+  // has can't be counted on: Python, which the boot itself and several plugins run, and which
+  // Node there is. The layers then bring Python, and leave a Node that is new enough alone.
   image: (ctx) => [
     // The profile's own layer comes last, so changing it rebuilds nothing else.
     ...(ctx.settings.image.length ? [{ id: "profile", order: 90, commands: [...ctx.settings.image] }] : []),
@@ -59,13 +64,16 @@ export const base = (): SandboxPlugin => ({
       commands: [
         "RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends " +
           "git curl wget ca-certificates gnupg procps psmisc jq iproute2 dnsutils less vim-tiny openssh-client ripgrep fd-find " +
-          "unzip zip build-essential pkg-config socat sqlite3 tmux lsof && rm -rf /var/lib/apt/lists/*",
+          `unzip zip build-essential pkg-config socat sqlite3 tmux lsof${ctx.settings.baseImage ? " python3 python3-pip python3-venv" : ""} && rm -rf /var/lib/apt/lists/*`,
         "RUN ln -sf /usr/bin/fdfind /usr/local/bin/fd && git config --system init.defaultBranch main && git config --system advice.detachedHead false",
       ],
     },
     {
       id: "node", order: 12,
-      commands: ["RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && apt-get install -y -qq nodejs && rm -rf /var/lib/apt/lists/*"],
+      commands: [
+        (ctx.settings.baseImage ? `RUN command -v node >/dev/null 2>&1 && [ "$(node -p 'parseInt(process.versions.node)')" -ge ${MIN_NODE} ] || ` : "RUN ") +
+          "(curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && apt-get install -y -qq nodejs && rm -rf /var/lib/apt/lists/*)",
+      ],
     },
     {
       id: "cli-tools", order: 14,
@@ -92,6 +100,7 @@ export const base = (): SandboxPlugin => ({
         { kind: "boot", order: 60, name: "repos", script: boot },
         { kind: "post", order: 5, name: "unshallow", script: postUnshallow },
         { kind: "post", order: 10, name: "setup", script: postSetup },
+        { kind: "bake", order: 10, name: "repos", script: bake },
       ],
     }
   },

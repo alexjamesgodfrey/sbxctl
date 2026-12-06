@@ -440,7 +440,7 @@ describe("the rex plugin", () => {
     expect(panesOnly(guest)).toEqual([])
     expect(guest.secretEnv).toBeUndefined()
     expect(guest.steps!.map((s) => `${s.kind}.d/${s.order === undefined ? "" : `${s.order}-`}${s.name}`).sort()).toEqual([
-      "activity.d/rex", "boot.d/70-rex", "post.d/20-rex-welcome", "post.d/30-rex-panes", "stop.d/20-rex-panes", "stop.d/30-rex",
+      "activity.d/rex", "bake.d/50-rex", "boot.d/70-rex", "post.d/20-rex-welcome", "post.d/30-rex-panes", "stop.d/20-rex-panes", "stop.d/30-rex",
     ])
     const script = (kind: string, name: string) => guest.steps!.find((s) => s.kind === kind && s.name === name)!.script
     expect(script("boot", "rex")).toContain("rex server run")
@@ -471,7 +471,7 @@ describe("the rex plugin", () => {
     ])
     expect(guest.files![1]!.content).toStartWith("#!/usr/bin/env bash")
     expect(guest.files![1]!.content).toContain("/run/sbx/panes.json")
-    expect(guest.steps).toHaveLength(6)
+    expect(guest.steps).toHaveLength(7)
   })
 
   test("a repo named like a built-in property has no panes", async () => {

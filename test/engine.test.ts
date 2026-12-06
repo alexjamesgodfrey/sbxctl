@@ -267,7 +267,7 @@ describe("up", () => {
 
     const image = provider.instances[0]!.request.image
     if (!("spec" in image)) throw new Error("the first boot must build an image, not restore a snapshot")
-    expect(image.spec.base).toBe(plan.image.base)
+    expect(image.spec.base).toEqual({ registry: plan.image.base })
     expect(image.spec.steps).toContainEqual({ id: "tool", order: 70, commands: ["RUN install-tool"] })
     expect(image.spec.steps).toContainEqual({ id: "another", order: 70, commands: ["RUN install-another"] })
     // The order layers are applied in: by `order`, then by id, with the base plugin's own between.
@@ -281,7 +281,7 @@ describe("up", () => {
   test("folds what the plugins contribute into one sandbox spec", async () => {
     const one: EgressRule = { domain: "one.example", headers: { Authorization: "Bearer $TOKEN" }, secret: "sbx-one" }
     const two: EgressRule = { domain: "two.example", headers: { "X-Key": "fixed" } }
-    const edge: SidecarSpec = { name: "edge", image: { base: "alpine", steps: [] }, command: ["edge"], secrets: ["sbx-edge"], identityToken: true, memoryMiB: 256 }
+    const edge: SidecarSpec = { name: "edge", image: { base: { registry: "alpine" }, steps: [] }, command: ["edge"], secrets: ["sbx-edge"], identityToken: true, memoryMiB: 256 }
     const first: SandboxPlugin = { id: "first", kind: "credential", sandbox: () => ({ env: { A: "from first", SHARED: "from first" }, egress: [one], sidecars: [edge], ports: [3773] }) }
     const silent: SandboxPlugin = { id: "silent", kind: "tool", sandbox: () => ({}) }
     const second: SandboxPlugin = {

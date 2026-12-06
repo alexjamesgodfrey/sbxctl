@@ -6,6 +6,7 @@
  */
 import type { Finding, SandboxPlugin } from "../../core/plugin.ts"
 import { checkCanMint, deleteDevice, mintAuthKey, type TailnetAccess } from "../tailscale/api.ts"
+import bake from "./guest/bake.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
 
@@ -61,6 +62,7 @@ export const tailscaleSsh = (options: TailscaleSshOptions): SandboxPlugin => {
         steps: [
           { kind: "boot", order: 25, name: "tailscale-ssh", script: boot },
           { kind: "off", name: "tailscale-ssh", script: off },
+        { kind: "bake", order: 31, name: "tailscale-ssh", script: bake },
         ],
       }
     },

@@ -365,8 +365,14 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
    * teammate) waits for that build.
    */
   const template = (spec: ImageSpec, announce: (message: string) => void, initialVms?: () => Promise<VmInfo[]>): Promise<string> => {
+    // A VM is made from a registry image. An image named by an id is another provider's, or a
+    // sandbox's own VM, which is that one sandbox: there are no prebuilt images here.
+    if (!("registry" in spec.base)) {
+      return Promise.reject(new SbxError({ message: `the exe provider can't start a sandbox from the image ${spec.base.id}: it builds a sandbox's image from a registry reference, and has no prebuilt images` }))
+    }
+    const from = spec.base.registry
     const script = buildScript(spec)
-    const hash = sha(`${spec.base}\n${script}`, 16)
+    const hash = sha(`${from}\n${script}`, 16)
     const cached = readyTemplates.get(hash)
     if (cached) return Promise.resolve(cached)
     const known = building.get(hash)
@@ -396,7 +402,7 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
           continue
         }
         const name = `${prefix}-img-${rand(4)}`
-        await lobby(`new --name=${q(name)} --image=${q(spec.base)} --cpu=2 --memory=4GB ${options.disk ? `--disk=${q(options.disk)}` : ""} --no-email --tag=${q(templateTag)} --comment=${q(mark("building"))} ${helperPlacement.join(" ")} --json`)
+        await lobby(`new --name=${q(name)} --image=${q(from)} --cpu=2 --memory=4GB ${options.disk ? `--disk=${q(options.disk)}` : ""} --no-email --tag=${q(templateTag)} --comment=${q(mark("building"))} ${helperPlacement.join(" ")} --json`)
         try {
           // Two that began at the same moment have each made a VM: the first by name builds, and
           // the other waits for it.

@@ -6,6 +6,7 @@
 import type { SandboxPlugin } from "../../core/plugin.ts"
 import { modelsFor } from "../../core/shared.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
+import bake from "./guest/bake.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import mcp from "./guest/mcp.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
@@ -48,6 +49,7 @@ export const claude = (options: ClaudeOptions = {}): SandboxPlugin => {
       steps: [
         { kind: "boot", order: 25, name: "claude", script: boot },
         { kind: "off", name: "claude", script: off },
+        { kind: "bake", order: 60, name: "claude", script: bake },
         { kind: "activity", name: "claude", script: activity },
       ],
     }),

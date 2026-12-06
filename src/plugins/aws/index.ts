@@ -12,7 +12,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { run } from "../../core/host.ts"
-import { fileStep } from "../../core/image.ts"
+import { BASE_IMAGE, fileStep } from "../../core/image.ts"
 import type { Capability, Finding, ImageSpec, ImageStep, ProfileContext, SandboxPlugin } from "../../core/plugin.ts"
 import { generateCa } from "./ca.ts"
 import edge from "./edge/edge.py" with { type: "text" }
@@ -54,7 +54,7 @@ export const awsStaticHosts = (region: string): string[] => [...AWS_GLOBAL, ...A
 const CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 
 const EDGE_IMAGE: ImageSpec = {
-  base: "python:3.12-slim-bookworm",
+  base: BASE_IMAGE,
   steps: [
     { id: "edge-packages", order: 10, commands: ["RUN python3 -m pip install --no-cache-dir 'aiohttp>=3.10' 'cryptography>=43'"] },
     fileStep("edge", 20, [{ path: "/opt/sbx/edge.py", content: edge }]),

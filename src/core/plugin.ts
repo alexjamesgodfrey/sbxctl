@@ -64,8 +64,15 @@ export interface ImageFile {
   readonly mode?: string
 }
 
+/**
+ * Where an image starts. `registry`: a reference any provider can pull, such as
+ * "python:3.12-slim-bookworm". `id`: an image one provider made and only that provider can read
+ * (one it built, or a snapshot it took); nothing else looks inside the text.
+ */
+export type ImageRef = { readonly registry: string } | { readonly id: string }
+
 export interface ImageSpec {
-  readonly base: string
+  readonly base: ImageRef
   readonly steps: ReadonlyArray<ImageStep>
 }
 
@@ -109,12 +116,15 @@ export interface SandboxSpec {
  * - `post`: run in order in the background once it is ready
  * - `stop`: run in order before the sleep snapshot
  * - `off`: kept in the snapshot and run once on the first boot where the plugin is gone
+ * - `bake`: run in order by `sbx image bake`, after the stop steps and before the snapshot that
+ *   becomes an image other sandboxes start from: take out what belongs to this one sandbox or to
+ *   one person (an account, a device identity, pairing, history, logs)
  * - `activity`: a probe, run whenever something asks what is in use (see core/guest/activity.sh).
  *   It prints `busy`, or the epoch second of the last use, or nothing when it can't tell. One
  *   that knows several things prints a line for each: `<source> <busy|epoch> [<terminal device>]`.
  */
 export interface GuestStep {
-  readonly kind: "boot" | "post" | "stop" | "off" | "activity"
+  readonly kind: "boot" | "post" | "stop" | "off" | "bake" | "activity"
   /** Position among steps of the same kind (two digits). Unused for `off` and `activity`. */
   readonly order?: number
   readonly name: string
@@ -312,6 +322,13 @@ export interface CoreSettings {
   readonly repos: ReadonlyArray<string>
   /** Per repo (by its directory name under /work): terminals to start on every boot. */
   readonly repoPanes: Readonly<Record<string, ReadonlyArray<{ readonly label: string; readonly command: string }>>>
+  /** A registry reference the sandbox image is built on, when it isn't sbxctl's own base. It is
+   * Debian or Ubuntu underneath (the layers install with apt), and may lack Python or bring a
+   * Node of its own: a plugin's image layer copes with both when this is set. */
+  readonly baseImage?: string
+  /** An image built ahead of time that new sandboxes start from, as `sbx image build` or
+   * `sbx image bake` printed it. Read with `readPrebuilt` (core/image.ts), never by a plugin. */
+  readonly prebuiltImage?: string
   /** Dockerfile commands added to the sandbox image, after everything the plugins add: the
    * slow, rarely changing installs that would otherwise run in every new sandbox's setup. */
   readonly image: ReadonlyArray<string>
@@ -330,7 +347,7 @@ export interface CoreSettings {
 }
 
 /** The ports a sandbox publishes: a preview's own where the profile has some, else the profile's. */
-export const publishedPorts = (settings: CoreSettings, kind: "dev" | "preview"): ReadonlyArray<PublishedPort> =>
+export const publishedPorts = (settings: CoreSettings, kind: SandboxInfo["kind"]): ReadonlyArray<PublishedPort> =>
   kind === "preview" && settings.preview.ports ? settings.preview.ports : settings.ports
 
 /** The profile's sandbox provider, as plugins see it. */
@@ -391,8 +408,10 @@ export interface SandboxInfo {
   /** Directory names under /work of the sandbox's repos: its own first, then the profile's. */
   readonly repos: ReadonlyArray<string>
   readonly firstBoot: boolean
-  /** "preview": made by `sbx preview` for one branch, to look at the running app. */
-  readonly kind: "dev" | "preview"
+  /** "preview": made by `sbx preview` for one branch, to look at the running app. "image": made
+   * by `sbx image bake` only to become an image, and removed once it has: nobody works in it, and
+   * it is never introduced to anyone's apps (no `ready`, no `bootEvent`, no `info`). */
+  readonly kind: "dev" | "preview" | "image"
   /** Who created it (their user name on their machine). */
   readonly owner: string
 }

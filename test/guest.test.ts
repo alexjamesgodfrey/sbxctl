@@ -81,11 +81,11 @@ const sourced = (envFile: string, names: ReadonlyArray<string>) => {
 // ---------------------------------------------------------------- assemble
 
 describe("assemble", () => {
-  test("every bundle has the runner, the stop, sleep and activity scripts, and the environment", () => {
+  test("every bundle has the runner, the stop, sleep, bake and activity scripts, and the environment", () => {
     const bundle = assemble({ SBX_NAME: "api" }, [])
-    expect([...bundle.files.keys()].sort()).toEqual(["/run/sbx/activity.sh", "/run/sbx/boot.sh", "/run/sbx/env", "/run/sbx/sleep.sh", "/run/sbx/stop.sh"])
+    expect([...bundle.files.keys()].sort()).toEqual(["/run/sbx/activity.sh", "/run/sbx/bake.sh", "/run/sbx/boot.sh", "/run/sbx/env", "/run/sbx/sleep.sh", "/run/sbx/stop.sh"])
     expect(file(bundle, "/run/sbx/boot.sh")).toEqual({ content: readFileSync(join(import.meta.dir, "../src/core/guest/runner.sh"), "utf8"), mode: "700" })
-    for (const name of ["stop", "sleep", "activity"]) {
+    for (const name of ["stop", "sleep", "bake", "activity"]) {
       expect(file(bundle, `/run/sbx/${name}.sh`)).toEqual({ content: readFileSync(join(import.meta.dir, `../src/core/guest/${name}.sh`), "utf8"), mode: "700" })
     }
     expect(file(bundle, "/run/sbx/env")).toEqual({ content: "SBX_NAME='api'\n", mode: "600" })

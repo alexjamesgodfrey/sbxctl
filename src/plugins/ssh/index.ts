@@ -38,6 +38,7 @@ import {
   carry, configPath, forwarderPid, hostAlias, hostsPath, keyPath, lendLogPath, lendPidPath, lenderPid, logPath, pidPath, portsPath,
   cachedToken, noteAsleep, noteAwake, readJson, secondsLeft, sshDir, tokenPath, tryCachedProxy, writeJson, type CachedToken,
 } from "./fast.ts"
+import bake from "./guest/bake.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
 import ports from "./guest/ports.sh" with { type: "text" }
@@ -595,13 +596,17 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       }
     },
     commands,
-    image: () => [
+    image: (ctx) => [
       {
         id: "ssh",
         order: 31,
         commands: [
           "RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server sudo acl && rm -rf /var/lib/apt/lists/* && mkdir -p /run/sshd",
-          "RUN python3 -m pip install --no-cache-dir -q 'websockets>=13'",
+          // A base image of the profile's own has the distribution's Python, which refuses pip
+          // installs into itself: take the relay's one package from the distribution, then.
+          ctx.settings.baseImage
+            ? "RUN python3 -c 'import websockets' 2>/dev/null || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-websockets && rm -rf /var/lib/apt/lists/*) || python3 -m pip install --no-cache-dir --break-system-packages -q 'websockets>=13'"
+            : "RUN python3 -m pip install --no-cache-dir -q 'websockets>=13'",
         ],
       },
     ],
@@ -611,7 +616,8 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         { path: "/run/sbx/ssh/relay.py", content: relay },
         { path: "/run/sbx/ssh/person.sh", content: person, mode: "700" },
       ]
-      if (!ctx.planning && ctx.sandbox.firstBoot) {
+      // A sandbox that only becomes an image (`sbx image bake`) is nobody's: no account in it.
+      if (!ctx.planning && ctx.sandbox.firstBoot && ctx.sandbox.kind !== "image") {
         const key = ensureKey()
         const gitName = ctx.settings.git.name || gitGlobal("name")
         const gitEmail = ctx.settings.git.email || gitGlobal("email")
@@ -630,6 +636,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         files,
         steps: [
           { kind: "boot", order: 21, name: "ssh", script: boot },
+          { kind: "bake", order: 20, name: "ssh", script: bake },
           ...(published.length ? [{ kind: "activity" as const, name: "ports", script: ports }] : []),
         ],
       }

@@ -18,7 +18,9 @@ export class NameInUse extends Data.TaggedError("NameInUse")<{ readonly name: st
 export interface CreateRequest {
   /** Unique among the profile's running instances. */
   readonly name: string
-  /** A fresh image to build (cached by the provider), or a snapshot to restore. */
+  /** A fresh image to build (cached by the provider), or a snapshot to restore. The spec's base
+   * is a registry reference, or (only for a provider with `buildImage`) an id of its own: an
+   * image it built or a snapshot it took, with the spec's steps applied on top. */
   readonly image: { readonly spec: ImageSpec } | { readonly snapshot: string }
   readonly command: ReadonlyArray<string>
   readonly spec: SandboxSpec
@@ -85,6 +87,14 @@ export interface SandboxProviderShape {
   /** True if `create` supports `bootFromStdin` and instances implement `streamBoot`. */
   readonly supportsStdinBoot?: boolean
   readonly create: (request: CreateRequest, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<ProviderInstance, SbxError | NameInUse>
+  /**
+   * Build an image now, without starting anything from it, and say what the provider calls it.
+   * A provider that has this makes two promises: a spec's base may be `{ id }`, an id this or an
+   * instance's `snapshot` returned, with the steps applied on top (none: that image as it is);
+   * and any number of sandboxes can be started from one such image, which stays as it was. Where
+   * a snapshot is the sandbox's own disk or VM, leave it out: `sbx image` is then refused.
+   */
+  readonly buildImage?: (spec: ImageSpec, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<string, SbxError>
   /** A running instance by id, or null when it no longer runs. */
   readonly find: (id: string) => Effect.Effect<ProviderInstance | null, SbxError>
   readonly deleteSnapshot: (id: string) => Effect.Effect<void, SbxError>

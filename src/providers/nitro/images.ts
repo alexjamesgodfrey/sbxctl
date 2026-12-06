@@ -4,7 +4,7 @@
  */
 import { createHash } from "node:crypto"
 import { orderedSteps } from "../../core/image.ts"
-import type { ImageSpec } from "../../core/plugin.ts"
+import type { ImageRef, ImageSpec } from "../../core/plugin.ts"
 import { SbxError } from "../../core/provider.ts"
 import type { AwsServices } from "./aws.ts"
 import type { NitroConfig, NitroTransport } from "./types.ts"
@@ -14,7 +14,16 @@ export interface ImageBuilder {
   readonly ensure: (spec: ImageSpec, platform: string, announce: (message: string) => void) => Promise<string>
 }
 
-export const dockerfileOf = (spec: ImageSpec): string => [`FROM ${spec.base}`, ...orderedSteps(spec).flatMap((s) => s.commands)].join("\n") + "\n"
+/**
+ * An image here is built from a registry reference. One named by an id is another provider's, or
+ * a disk, and a disk is one sandbox's own: this provider builds no image ahead of a sandbox.
+ */
+const fromRegistry = (base: ImageRef): string => {
+  if ("registry" in base) return base.registry
+  throw new SbxError({ message: `the nitro provider can't start a sandbox from the image ${base.id}: it builds a sandbox's image from a registry reference, and has no prebuilt images` })
+}
+
+export const dockerfileOf = (spec: ImageSpec): string => [`FROM ${fromRegistry(spec.base)}`, ...orderedSteps(spec).flatMap((s) => s.commands)].join("\n") + "\n"
 
 /** What an image is tagged with: the same steps for the same platform are the same image. */
 export const imageHash = (spec: ImageSpec, platform: string): string => createHash("sha256").update(`${platform}\n${dockerfileOf(spec)}`).digest("hex").slice(0, 16)

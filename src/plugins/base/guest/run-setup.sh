@@ -10,6 +10,10 @@
 # A failing script doesn't stop the ones after it; the exit status is the last failure's. When
 # there was no script to run it says so on its last line of output and records nothing. Used at
 # boot and by `sbx setup NAME`.
+#
+# A sandbox made from a baked image (`sbx image bake`) has the effects of the scripts that ran
+# when it was baked. Its first run skips exactly those: a script with the same content as one that
+# succeeded then (/var/lib/sbx/baked-setup). One that is new or has changed since runs.
 set -uo pipefail
 log=/var/log/sbx-setup.log
 { echo; echo "===== sbx setup $(date -u +%FT%TZ)"; } >>"$log"
@@ -17,13 +21,23 @@ log=/var/log/sbx-setup.log
 [ -f /var/lib/sbx/sbx.env ] && { set -a; . /var/lib/sbx/sbx.env; set +a; }
 rc=0
 ran=0
+baked=/var/lib/sbx/baked-setup
+done_now=/var/lib/sbx/setup-ran
+: > "$done_now.new"
 run() {  # LABEL DIR SCRIPT
+  local sum r
+  sum=$(sha256sum "$3" | cut -d' ' -f1)
+  ran=$((ran + 1))
+  if grep -qxF "$sum" "$baked" 2>/dev/null; then
+    echo "----- $1: ran when this sandbox's image was baked, and is unchanged: not run again" >>"$log"
+    echo "$sum" >> "$done_now.new"
+    return
+  fi
   echo "----- $1" >>"$log"
   ( cd "$2" && bash "$3" ) >>"$log" 2>&1
-  local r=$?
+  r=$?
   echo "----- $1: exit $r" >>"$log"
-  ran=$((ran + 1))
-  [ $r -eq 0 ] || rc=$r
+  if [ $r -eq 0 ]; then echo "$sum" >> "$done_now.new"; else rc=$r; fi
 }
 [ -f /run/sbx/setup/profile.sh ] && run "profile" /root /run/sbx/setup/profile.sh
 for dir in ${SBX_REPO_DIRS:-}; do
@@ -34,9 +48,11 @@ for dir in ${SBX_REPO_DIRS:-}; do
   esac
   [ -f "/run/sbx/setup/repo/$name.sh" ] && run "repo $name" "$dir" "/run/sbx/setup/repo/$name.sh"
 done
+rm -f "$baked"
+mv "$done_now.new" "$done_now"
 if [ "$ran" = 0 ]; then
   echo "no setup script applies" >>"$log"
-  rm -f /var/lib/sbx/setup-status
+  rm -f /var/lib/sbx/setup-status "$done_now"
   echo "sbx-setup: nothing to run"
   exit 0
 fi

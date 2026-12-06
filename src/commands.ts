@@ -42,7 +42,7 @@ const command = (group: Group, effect: CommandInfo["effect"], json: CommandInfo[
 }
 
 export const COMMANDS: ReadonlyArray<CommandInfo> = [
-  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--provider P] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P) or wake"),
+  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--image ID] [--provider P] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P; from the prebuilt image ID) or wake"),
   command("sandboxes", "change", "flag", "sleep NAME [--json]", "snapshot and stop"),
   command("sandboxes", "change", "flag", "rm NAME [MORE...] [--force] [--keep-snapshot] [--json]", "delete sandboxes and what they registered"),
   command("sandboxes", "read", "flag", "ls [--local] [--json]", "all sandboxes, every profile (shared ones: everyone's)"),
@@ -50,7 +50,9 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "read", "flag", "activity NAME [--json]", "what is in use in it, and whether it would sleep"),
   command("sandboxes", "read", "flag", "url NAME [--json]", "where it and its published ports are reached"),
   command("sandboxes", "read", "no", "logs NAME [-n LINES]", "boot, T3 and network logs"),
-  command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--provider P] [--json]", "what it would be made of"),
+  command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--image ID] [--provider P] [--json]", "what it would be made of, and which layers a prebuilt image lacks"),
+  command("sandboxes", "change", "flag", "image build [--provider P] [--json]", "build the profile's sandbox image now, and print its id"),
+  command("sandboxes", "change", "flag", "image bake [--repo URL] [--branch B] [--provider P] [--json]", "an image with the repo cloned and its setup run, for new sandboxes to start from: prints its id"),
   command("sandboxes", "change", "no", "run NAME -- COMMAND...", "run a command in a sandbox"),
   command("sandboxes", "change", "no", "setup NAME", "re-run the setup scripts now"),
   command("sandboxes", "change", "no", "pair NAME [--no-open]", "add it to this machine's apps again (T3, Rex)"),

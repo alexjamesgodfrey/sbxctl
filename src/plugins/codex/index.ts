@@ -6,6 +6,7 @@
 import { modelsFor } from "../../core/shared.ts"
 import type { Finding, SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
+import bake from "./guest/bake.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import mcp from "./guest/mcp.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
@@ -70,6 +71,7 @@ export const codex = (options: CodexOptions = {}): SandboxPlugin => {
       steps: [
         { kind: "boot", order: 26, name: "codex", script: boot },
         { kind: "off", name: "codex", script: off },
+        { kind: "bake", order: 61, name: "codex", script: bake },
         { kind: "activity", name: "codex", script: activity },
       ],
     }),

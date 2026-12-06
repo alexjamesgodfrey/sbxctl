@@ -75,7 +75,7 @@ const withEngine = <A>(root: Root, store: Store, profileName: string, use: (engi
   })
 
 /** The first positional argument, skipping options and the values of those that take one. */
-const VALUE_OPTIONS = new Set(["--repo", "--branch", "-n"])
+const VALUE_OPTIONS = new Set(["--repo", "--branch", "--image", "-n"])
 const firstPositional = (args: ReadonlyArray<string>): string | undefined => {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
@@ -736,12 +736,13 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
 
   switch (command) {
     case "up": {
-      const v = values({ repo: { type: "string" }, branch: { type: "string" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string" }, branch: { type: "string" }, image: { type: "string" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
       await quietly(v.json, () =>
         engine((e) =>
           e.up(name(), {
             ...(v.repo ? { repo: v.repo } : {}),
             ...(v.branch ? { branch: v.branch } : {}),
+            ...(v.image ? { image: v.image } : {}),
             pair: v.pair ?? false,
             open: !v["no-open"],
           }),
@@ -787,15 +788,20 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       values({}) // it takes no option: one that is given is refused, not passed over
       return engine((e) => e.setup(name()))
     case "plan": {
-      const v = values({ repo: { type: "string" }, json: { type: "boolean" } }).values
-      const plan = await engine((e) => e.plan(name(), v.repo ? { repo: v.repo } : {}))
+      const v = values({ repo: { type: "string" }, image: { type: "string" }, json: { type: "boolean" } }).values
+      const plan = await engine((e) => e.plan(name(), { ...(v.repo ? { repo: v.repo } : {}), ...(v.image ? { image: v.image } : {}) }))
       if (v.json) {
         console.log(JSON.stringify(plan, null, 2))
         return 0
       }
       console.log(`${plan.sandbox} (profile ${plan.profile}, ${plan.provider})`)
       console.log(`  ${plan.resources.cpu} CPU, ${plan.resources.memoryMiB} MiB, runtime ${plan.spec.runtime ?? "default"}${plan.resources.lifetimeLimit ? `, up to ${plan.resources.timeoutHours} h` : ""}`)
-      console.log(`  image: ${plan.image.base} + ${plan.image.steps.map((s) => s.id).join(", ")}`)
+      const layers = plan.image.steps.map((s) => s.id).join(", ")
+      console.log(
+        plan.image.prebuilt
+          ? `  image: prebuilt, ${plan.image.prebuilt.id}\n    ${layers ? `it lacks ${layers} of this profile's layers, which are added on top (\`${prog} image bake\` makes one that has them)` : "it has every layer of this profile"}`
+          : `  image: ${plan.image.base} + ${layers}`,
+      )
       console.log(`  environment: ${Object.keys(plan.spec.env).sort().join(", ")}`)
       console.log(`  egress headers added for: ${plan.spec.egress.map((r) => r.domain).join(", ") || "none"}`)
       console.log(`  sidecars: ${plan.spec.sidecars.map((s) => `${s.name} (${s.memoryMiB} MiB${s.identityToken ? ", own identity" : ""})`).join(", ") || "none"}`)
@@ -805,6 +811,25 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       console.log(`  before sleep: ${steps("stop") || "none"}`)
       console.log(`  watched for use: ${steps("activity") || "terminals only"}`)
       console.log(`  one-shot values minted at boot: ${plan.guest.oneShot.join(", ") || "none"}`)
+      return 0
+    }
+    case "image": {
+      const [action, ...more] = rest
+      const given = parseArgs({ args: more, options: { repo: { type: "string" }, branch: { type: "string" }, json: { type: "boolean" } }, allowPositionals: true, strict: true })
+      const v = given.values
+      const usage = `usage: ${prog} image build [--json] | ${prog} image bake [--repo URL] [--branch B] [--json]`
+      if ((action !== "build" && action !== "bake") || given.positionals.length) throw fail(usage)
+      if (action === "build" && (v.repo !== undefined || v.branch !== undefined)) throw fail(`${prog} image build builds the profile's image, with no repo in it: --repo and --branch are for \`${prog} image bake\``)
+      const made = await quietly(v.json, () =>
+        engine((e) => (action === "build" ? e.imageBuild : e.imageBake({ ...(v.repo ? { repo: v.repo } : {}), ...(v.branch ? { branch: v.branch } : {}) })), asked),
+      )
+      say(`${action === "build" ? "built" : "baked"} in ${duration(made.seconds * 1000)}: ${made.base} + ${made.layers.join(", ")}${made.repo ? `, with ${made.repo}${made.branch ? ` (${made.branch})` : ""} and its setup` : ""}`)
+      say(`new sandboxes of ${profileName} start from it with: ${prog} profile set ${profileName} sandbox.prebuilt_image '${made.image}'`)
+      // The repo in it is the sandbox's only when the sandbox is made for that repo.
+      const forRepo = v.repo ? ` --repo ${v.repo}` : ""
+      say(`one sandbox: ${prog} up NAME${forRepo} --image '${made.image}'${asked ? ` --provider ${asked}` : ""}`)
+      if (v.json) printJson(made)
+      else console.log(made.image)
       return 0
     }
     case "activity": {

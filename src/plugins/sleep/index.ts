@@ -47,10 +47,10 @@ export const sleep = (options: SleepOptions = {}): SandboxPlugin => {
   if (!(check >= 5)) throw new Error(`sleep: checkSeconds is at least 5, not ${check}`)
 
   // A preview may have a shorter fuse than the sandboxes people work in.
-  const idleSeconds = (ctx: ProfileContext, kind: "dev" | "preview" = "dev") =>
+  const idleSeconds = (ctx: ProfileContext, kind: "dev" | "preview" | "image" = "dev") =>
     Math.round(((kind === "preview" ? ctx.settings.preview.idleMinutes : undefined) ?? options.idleMinutes ?? ctx.settings.idleMinutes) * 60)
   const minutes = (seconds: number) => `${Math.floor(seconds / 60)}m`
-  const rule = (ctx: ProfileContext, kind: "dev" | "preview" = "dev") => `after ${minutes(idleSeconds(ctx, kind))} without use${ignore.length ? ` (not counting ${ignore.join(", ")})` : ""}`
+  const rule = (ctx: ProfileContext, kind: "dev" | "preview" | "image" = "dev") => `after ${minutes(idleSeconds(ctx, kind))} without use${ignore.length ? ` (not counting ${ignore.join(", ")})` : ""}`
 
   return {
     id: "sleep",
@@ -78,7 +78,9 @@ export const sleep = (options: SleepOptions = {}): SandboxPlugin => {
           { path: "/run/sbx/sleep/verdict.sh", content: verdict, mode: "700" },
           { path: "/run/sbx/sleep/watchdog.sh", content: watchdog, mode: "700" },
         ],
-        steps: [{ kind: "post", order: 90, name: "sleep", script: post }, ...probes],
+        // A sandbox that only becomes an image (`sbx image bake`) must not put itself to sleep
+        // while its setup runs: it gets no watchdog. The bake ends it.
+        steps: [...(ctx.sandbox.kind === "image" ? [] : [{ kind: "post" as const, order: 90, name: "sleep", script: post }]), ...probes],
       }
     },
     info: (ctx) => [`sleeps by itself ${rule(ctx, ctx.sandbox.kind)}`],

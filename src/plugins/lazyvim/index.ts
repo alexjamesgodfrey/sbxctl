@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process"
 import { existsSync } from "node:fs"
 import { expandHome } from "../../core/host.ts"
 import type { GuestFile, SandboxPlugin } from "../../core/plugin.ts"
+import bake from "./guest/bake.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import lazyvimSh from "./guest/lazyvim.sh" with { type: "text" }
 
@@ -67,7 +68,7 @@ export const lazyvim = (options: LazyvimOptions = {}): SandboxPlugin => {
       return {
         env: { SBX_LAZYVIM: "1", SBX_NVIM_VERSION: nvimVersion, SBX_LAZYGIT_VERSION: lazygitVersion },
         files,
-        steps: [{ kind: "post", order: 8, name: "lazyvim", script: boot }],
+        steps: [{ kind: "post", order: 8, name: "lazyvim", script: boot }, { kind: "bake", order: 70, name: "lazyvim", script: bake }],
       }
     },
   }

@@ -13,6 +13,7 @@
  */
 import type { SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
+import bake from "./guest/bake.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import mcp from "./guest/mcp.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
@@ -41,6 +42,7 @@ export const antigravity = (): SandboxPlugin => ({
     steps: [
       { kind: "boot", order: 28, name: "antigravity", script: boot },
       { kind: "off", name: "antigravity", script: off },
+        { kind: "bake", order: 63, name: "antigravity", script: bake },
       { kind: "activity", name: "antigravity", script: activity },
     ],
   }),

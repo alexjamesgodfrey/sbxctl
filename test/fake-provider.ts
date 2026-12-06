@@ -10,7 +10,7 @@
  * running instance only, a snapshot must exist to be restored, a stopped instance runs nothing.
  */
 import { Effect, Layer } from "effect"
-import type { Capability, ExecResult } from "../src/core/plugin.ts"
+import type { Capability, ExecResult, ImageSpec } from "../src/core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../src/core/provider.ts"
 import type { StateProvider } from "../src/core/state-provider.ts"
 
@@ -31,8 +31,18 @@ export interface ExecCall {
  */
 export type ExecScript = (command: string, call: ExecCall) => Partial<ExecResult> | undefined | void
 
-/** Boots complete: the state file says "ready". Everything else succeeds silently. */
-export const defaultExec: ExecScript = (command) => (command.includes("cat /run/sbx/state") ? { stdout: "ready\n" } : {})
+/**
+ * Boots complete: the state file says "ready". For `sbx image bake`, the setup scripts have
+ * finished and succeeded, and the sandbox cleans up for an image. Everything else succeeds silently.
+ */
+export const defaultExec: ExecScript = (command) =>
+  command.includes("cat /run/sbx/state")
+    ? { stdout: "ready\n" }
+    : command.includes("/run/sbx/post-done")
+      ? { stdout: "done\n0 2026-01-01T00:00:00Z\n" }
+      : command.includes("/run/sbx/bake.sh")
+        ? { stdout: "baked\n" }
+        : {}
 
 export interface UploadedFile {
   readonly content: string
@@ -69,6 +79,8 @@ export interface FakeProviderOptions {
   readonly capabilities?: Iterable<Capability>
   readonly exec?: ExecScript
   readonly secrets?: Readonly<Record<string, Readonly<Record<string, string>>>>
+  /** false: a provider that builds no image ahead of a sandbox (no `buildImage`). Default: it does. */
+  readonly images?: boolean
   /** Share one store of shared sandboxes between several fakes: several people on one team. */
   readonly registry?: Map<string, string>
 }
@@ -87,7 +99,9 @@ export interface FakeProvider {
   readonly execs: ExecCall[]
   /** Every command run in a sidecar, in order. */
   readonly sidecarCalls: Array<{ readonly instance: string; readonly sidecar: string; readonly command: string; readonly stdin?: string }>
-  /** Snapshots that exist now. */
+  /** Every image built ahead of a sandbox (`buildImage`), oldest first, with what it was built from. */
+  readonly built: Array<{ readonly id: string; readonly spec: ImageSpec }>
+  /** Snapshots that exist now, and images built ahead of a sandbox. */
   readonly snapshots: Set<string>
   readonly deletedSnapshots: string[]
   /** The snapshot each stopped instance left, by instance id. */
@@ -133,6 +147,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     instances: [],
     execs: [],
     sidecarCalls: [],
+    built: [],
     snapshots: new Set(),
     deletedSnapshots: [],
     exitSnapshots: new Map(),
@@ -187,6 +202,15 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     delete: async (key) => void (await down(), fake.registry.delete(key)),
     setup: async () => ({ made: false, said: "there already" }),
   }
+  /** An image built on one of this provider's own must name one that exists; a provider without images takes none. */
+  const unknownBase = (spec: ImageSpec): SbxError | null =>
+    !("id" in spec.base)
+      ? null
+      : options.images === false
+        ? new SbxError({ message: `${name} has no images of its own to build on (${spec.base.id})` })
+        : fake.snapshots.has(spec.base.id)
+          ? null
+          : new SbxError({ message: `${name} create: no image ${spec.base.id}` })
   const stopped = (instance: FakeInstance, what: string) => new SbxError({ message: `${name} ${what}: instance ${instance.id} is not running` })
 
   const wrap = (instance: FakeInstance): ProviderInstance => ({
@@ -275,11 +299,30 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
         if ("snapshot" in request.image && !fake.snapshots.has(request.image.snapshot)) {
           return Effect.fail(new SbxError({ message: `${name} create: no snapshot ${request.image.snapshot}` }))
         }
+        if ("spec" in request.image) {
+          const missing = unknownBase(request.image.spec)
+          if (missing) return Effect.fail(missing)
+        }
         const instance: FakeInstance = { id: `sb-${++instanceCount}`, request, running: true, execs: [], files: new Map(), snapshots: [] }
         fake.instances.push(instance)
         fake.timeline.push(`create ${request.name}`)
         return Effect.succeed(wrap(instance))
       }),
+    ...(options.images === false
+      ? {}
+      : {
+          buildImage: (spec: ImageSpec) =>
+            Effect.suspend(() => {
+              const missing = unknownBase(spec)
+              if (missing) return Effect.fail(missing)
+              // As a real provider: an image of its own with nothing to add is that image.
+              const id = "id" in spec.base && spec.steps.length === 0 ? spec.base.id : `im-${++snapshotCount}`
+              fake.snapshots.add(id)
+              fake.built.push({ id, spec })
+              fake.timeline.push(`build ${id}`)
+              return Effect.succeed(id)
+            }),
+        }),
     find: (id) =>
       Effect.sync(() => {
         const instance = fake.instance(id)

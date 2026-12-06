@@ -6,7 +6,9 @@ if ! command -v sshd >/dev/null 2>&1; then
   { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server sudo acl; } >/var/log/ssh-install.log 2>&1 \
     || fail "installing openssh-server (see /var/log/ssh-install.log)"
 fi
-python3 -c 'import websockets' 2>/dev/null || pip install -q websockets >>/var/log/ssh-install.log 2>&1 || fail "installing the ssh relay"
+python3 -c 'import websockets' 2>/dev/null || pip install -q websockets >>/var/log/ssh-install.log 2>&1 \
+  || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-websockets; } >>/var/log/ssh-install.log 2>&1 \
+  || fail "installing the ssh relay (see /var/log/ssh-install.log)"
 getent group sbx >/dev/null || groupadd sbx
 mkdir -p /run/sshd /etc/ssh/sshd_config.d
 cat > /etc/ssh/sshd_config.d/sbx.conf <<'CONF'

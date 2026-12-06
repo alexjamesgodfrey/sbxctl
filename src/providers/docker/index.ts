@@ -11,7 +11,7 @@ import { createHash } from "node:crypto"
 import { Effect, Layer } from "effect"
 import { run } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
-import type { Capability, ImageSpec } from "../../core/plugin.ts"
+import type { Capability, ImageRef, ImageSpec } from "../../core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
 
 export interface DockerOptions {
@@ -37,10 +37,20 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
       catch: (cause) => new SbxError({ message: `docker ${what}: ${(cause as Error).message}`, cause }),
     })
 
+  const snapshotTag = (image: string) => `sbxctl-snapshot:${image.replace("sha256:", "").slice(0, 16)}`
+  /**
+   * What `FROM` and `docker run` take for a base. An image of this provider's own is one `build`
+   * tagged or one `commit` made: a build can't start from a bare image id, so a commit is named
+   * by the tag it was given.
+   */
+  const named = (base: ImageRef) => ("registry" in base ? base.registry : base.id.startsWith("sha256:") ? snapshotTag(base.id) : base.id)
+
   /** Build the image unless a previous build of the same steps is still there. */
   const build = (spec: ImageSpec, announce: (message: string) => void) =>
     Effect.gen(function* () {
-      const dockerfile = [`FROM ${spec.base}`, ...orderedSteps(spec).flatMap((s) => s.commands)].join("\n") + "\n"
+      // An image of its own with nothing to add is that image.
+      if ("id" in spec.base && spec.steps.length === 0) return spec.base.id
+      const dockerfile = [`FROM ${named(spec.base)}`, ...orderedSteps(spec).flatMap((s) => s.commands)].join("\n") + "\n"
       const tag = `sbxctl-image:${createHash("sha256").update(dockerfile + (options.platform ?? "")).digest("hex").slice(0, 16)}`
       const present = yield* Effect.promise(() => run(cli, ["image", "inspect", tag]))
       if (present.code !== 0) {
@@ -54,7 +64,7 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
     Effect.gen(function* () {
       const image = yield* docker("commit", ["commit", id])
       // A tag keeps `docker image prune` from collecting it.
-      yield* docker("tag", ["tag", image, `sbxctl-snapshot:${image.replace("sha256:", "").slice(0, 16)}`])
+      yield* docker("tag", ["tag", image, snapshotTag(image)])
       return image
     })
 
@@ -80,6 +90,9 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
     app: "sbx",
     capabilities: CAPABILITIES,
     check: docker("info", ["info", "--format", "{{.ServerVersion}}"]).pipe(Effect.asVoid),
+
+    // An image is a tag on this machine, and a snapshot a commit: either starts any number of containers.
+    buildImage: (spec, { announceBuild }) => build(spec, announceBuild),
 
     create: (request, { announceBuild }) =>
       Effect.gen(function* () {

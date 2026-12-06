@@ -11,6 +11,7 @@ import { CONFIG_DIR, run, sleep } from "../../core/host.ts"
 import { publishedPorts, type Finding, type Instance, type ProfileContext, type SandboxPlugin } from "../../core/plugin.ts"
 import { checkCanMint, credentials, deleteDevice, mintAuthKey, type TailnetAccess } from "./api.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
+import bake from "./guest/bake.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import ports from "./guest/ports.sh" with { type: "text" }
 import stop from "./guest/stop.sh" with { type: "text" }
@@ -88,6 +89,7 @@ export const tailscale = (options: TailscaleOptions): SandboxPlugin => {
           { kind: "boot", order: 20, name: "tailscale", script: boot },
           { kind: "boot", order: 22, name: "tailscale-ports", script: ports },
           { kind: "stop", order: 50, name: "tailscale", script: stop },
+        { kind: "bake", order: 30, name: "tailscale", script: bake },
           ...(publishedPorts(ctx.settings, ctx.sandbox.kind).length ? [{ kind: "activity" as const, name: "ports", script: activity }] : []),
         ],
       }

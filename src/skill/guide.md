@@ -124,7 +124,7 @@ command fails and says which there are.
 
 | command | what it does | JSON |
 | --- | --- | --- |
-| `sbx up NAME [--repo R] [--branch B] [--provider P] [--pair] [--no-open]` | create it, or wake it. `R` is `owner/name` on GitHub or a git URL; without it the profile's own repo, or none. `P`, for a new one only: which of the profile's providers it is made on, when the person said; without it the profile's own. Safe to run on one that is already awake | `--json`: `{ sandbox, urls }` once it is ready |
+| `sbx up NAME [--repo R] [--branch B] [--image ID] [--provider P] [--pair] [--no-open]` | create it, or wake it. `R` is `owner/name` on GitHub or a git URL; without it the profile's own repo, or none. `P`, for a new one only: which of the profile's providers it is made on, when the person said; without it the profile's own. `ID`, for a new one only: a prebuilt image to start it from, as `sbx image bake` printed it. Safe to run on one that is already awake | `--json`: `{ sandbox, urls }` once it is ready |
 | `sbx sleep NAME` | snapshot it and stop it | `--json`: `{ sandbox }` |
 | `sbx rm NAME [MORE...] [--force] [--keep-snapshot]` | delete it for good. Refuses while T3 lists unarchived threads in it | `--json`: `{ removed }` |
 | `sbx ls [--local]` | every sandbox of every profile | `--json` |
@@ -132,7 +132,9 @@ command fails and says which there are.
 | `sbx activity NAME` | what is in use in it, and whether it would sleep now | `--json` |
 | `sbx url NAME` | where it and its published ports are reached | `--json` |
 | `sbx logs NAME [-n LINES]` | the end of its boot, T3 and network logs | text |
-| `sbx plan NAME [--repo R] [--provider P]` | what it would be made of: image, environment, boot steps. Creates nothing; NAME need not exist | `--json` |
+| `sbx plan NAME [--repo R] [--image ID] [--provider P]` | what it would be made of: image, environment, boot steps. Creates nothing; NAME need not exist | `--json` |
+| `sbx image build [-p PROFILE] [--provider P]` | build the profile's sandbox image now (its base and every plugin's layers), so that the first sandbox does not wait for it. Prints the image's id. Makes no sandbox | `--json`: `{ image, provider, base, layers, seconds }` |
+| `sbx image bake [-p PROFILE] [--repo R] [--branch B] [--provider P]` | an image with the repo cloned and the setup scripts already run, for new sandboxes to start from. It makes a sandbox, waits for its setup, snapshots it and removes it again: minutes, and billed meanwhile. Prints the image's id | `--json`: the same, with `repo` and `branch` |
 | `sbx run NAME -- COMMAND...` | run a command in it | the command's output |
 | `sbx setup NAME` | upload the setup scripts as they are now and run them | |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again (T3 Code, Rex.app, the Codex app): for the person, when they ask | |
@@ -323,8 +325,36 @@ first `sbx up` failed is still there, as `new`, on the provider it was asked for
 is fixed, `sbx up NAME --no-open` boots it. `sbx doctor -p work --provider nitro --json` before
 the first one on a provider says whether it would get that far.
 
+**Starting from a prebuilt image.** A profile whose setup is slow can have an image made ahead
+of time: `sbx image bake -p work` clones the profile's repo into a sandbox of its own, runs the
+setup scripts, and prints an id such as `modal/9c1f0a.4be2d1/im-01JX...`. Give the id whole,
+quoted, to the profile, and every new sandbox starts from it, with the repo and what its setup
+made already there:
+
+```sh
+sbx image bake -p work --json                  # { image, ... }; takes as long as a new sandbox and its setup
+sbx profile set work sandbox.prebuilt_image 'modal/9c1f0a.4be2d1/im-01JX...'
+sbx up web -p work --no-open                   # no clone, no setup: the repo is brought to its branch's head
+```
+
+`sbx up NAME --image ID` does the same for one sandbox. Bake when the person asks, or when they
+ask for faster new sandboxes and agree: it costs a sandbox's time, and it leaves an image in
+their account that sbx does not remove. The image is made for the repo it was baked with, so make
+sandboxes for that repo from it. A sandbox that exists wakes from its own snapshot and is not
+affected. Nothing of a person or of the baking sandbox is in the image: no account, no pairing,
+no sign-in, no logs.
+
+An image goes stale without breaking. `image.prebuilt.lacks` in `sbx plan --json`, a line of
+`sbx doctor`, and `sbx up` itself name the profile's image layers that the image does not have (a
+plugin turned on since, or one whose install changed): those are added on top when a sandbox is
+made, which works and is slower the first time. To be rid of the wait, bake again and set the new
+id. A setup script that changed since the bake runs on the new sandbox's first boot; an unchanged
+one does not run again there. After `sandbox.base_image` changed, the old image is refused and
+says so: bake again. On a provider that has no prebuilt images (exe.dev, AWS Nitro) both `image`
+commands stop and say that; nothing is lost, sandboxes there build their image when first made.
+
 In `sbx plan --json`, `provider` says where it would be made; `resources` has `cpu`, `memoryMiB`
-and `region`; `image.steps` is what the image is built from; `spec.env` is the environment (settings and placeholders, never a
+and `region`; `image.base` and `image.steps` are what the image is built from (with a prebuilt image: its id, the layers added on top, and `image.prebuilt` with `id` and `lacks`); `spec.env` is the environment (settings and placeholders, never a
 credential); `spec.egress` lists the hosts that get a header added outside the sandbox.
 
 **In a repo that has a sandbox config of its own** (`.sbxctl/config.toml`), run `sbx` from inside

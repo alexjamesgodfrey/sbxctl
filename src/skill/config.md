@@ -168,7 +168,7 @@ the repo's: change `.sbxctl/config.toml` in the repo, as a change to the repo li
 - On a sandbox's next wake (`sbx sleep NAME`, then `sbx up NAME --no-open`): sizing, ports,
   panes, the sleep rule, agents, MCP servers, a plugin turned on or off. A plugin turned on
   installs what it needs on that wake.
-- For sandboxes made afterwards only: `sandbox.image`.
+- For sandboxes made afterwards only: `sandbox.image`, `sandbox.base_image`, `sandbox.prebuilt_image`.
 - A profile with no sandboxes yet has nothing to wake: the next `sbx up` makes one as configured.
 - `sbx setup NAME` runs the setup scripts again in an awake sandbox, without a restart.
 
@@ -275,6 +275,26 @@ every boot. Write each step so that it is skipped once done:
 
 `sbx setup SANDBOX` runs them now and prints the log; its exit status is the scripts'. What is
 slow and rarely changes goes in `sandbox.image` instead, as Dockerfile commands.
+
+The image itself, in three settings of `[sandbox]`:
+
+- `base_image`: what the image is built on, in place of sbx's own `python:3.12-slim-bookworm`. A
+  registry reference (`"ubuntu:24.04"`, `"ghcr.io/acme/base:1"`), Debian or Ubuntu underneath,
+  since the plugins' layers install with apt. It need not have Python, and may bring its own Node
+  (22 or newer is kept).
+- `image`: Dockerfile commands on top of everything the plugins add.
+- `prebuilt_image`: an image made ahead of time, by `sbx image build` or `sbx image bake`, that
+  new sandboxes start from. Its value is the id that command printed, whole: never write one by
+  hand, and never shorten it to the provider's own part (`im-...`), which is refused. The id says
+  which layers the image has, so a profile that has gained one since still works: it is added on
+  top, and `sbx plan` and `sbx doctor` say which. It belongs to the provider that made it; on
+  another of the profile's providers sandboxes are built from the base.
+
+A repo's own config may set `base_image` and `image` and stay trusted once. One that sets
+`prebuilt_image` is trusted only as it is, and asked about again whenever the id changes: what is
+in an image cannot be read in the config, and it stands in for what the person's own profile
+would have built. Setting it for a repo's profile in the person's own config
+(`sbx profile set NAME sandbox.prebuilt_image ID`) needs no trust.
 
 ## What stays with the person
 

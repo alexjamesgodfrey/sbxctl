@@ -46,7 +46,7 @@ const refused = async (effect: Effect.Effect<unknown, unknown>): Promise<string>
 }
 
 const REGION = { region: "us-west-2" }
-const IMAGE = { base: "python:3.12-slim-bookworm", steps: [{ id: "base", order: 10, commands: ["RUN apt-get install -y git"] }] }
+const IMAGE = { base: { registry: "python:3.12-slim-bookworm" }, steps: [{ id: "base", order: 10, commands: ["RUN apt-get install -y git"] }] }
 const SPEC: SandboxSpec = { env: { GIT_TERMINAL_PROMPT: "0" }, egress: [], sidecars: [] }
 const request = (over: Partial<CreateRequest> = {}): CreateRequest => ({
   name: "sbx-api",

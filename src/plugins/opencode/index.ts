@@ -11,6 +11,7 @@
 import type { EgressRule, Finding, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
 import { account } from "../../core/shared.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
+import bake from "./guest/bake.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import config from "./guest/config.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
@@ -146,6 +147,7 @@ export const opencode = (options: OpenCodeOptions = {}): SandboxPlugin => {
       steps: [
         { kind: "boot", order: 27, name: "opencode", script: boot },
         { kind: "off", name: "opencode", script: off },
+        { kind: "bake", order: 62, name: "opencode", script: bake },
         { kind: "activity", name: "opencode", script: activity },
       ],
     }),

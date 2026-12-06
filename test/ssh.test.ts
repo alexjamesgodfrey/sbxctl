@@ -89,11 +89,11 @@ describe("the ssh plugin", () => {
     const guest = (await plugin.guest!(context())) as GuestContribution
     expect(guest.env).toEqual({ SBX_NETWORK: "ssh", SBX_SSH_RELAY_PORT: "2300", SBX_PORTS: "", SBX_LENDS: "" })
     expect(guest.files!.map((f) => f.path)).toEqual(["/run/sbx/ssh/relay.py", "/run/sbx/ssh/person.sh"])
-    expect(guest.steps).toEqual([expect.objectContaining({ kind: "boot", order: 21, name: "ssh" })])
+    expect(guest.steps).toEqual([expect.objectContaining({ kind: "boot", order: 21, name: "ssh" }), expect.objectContaining({ kind: "bake", order: 20, name: "ssh" })])
     // A published port is watched for use: a browser on it keeps the sandbox awake.
     const withPorts = (await plugin.guest!(context({ ports: [{ name: "auth", port: 3010 }] }))) as GuestContribution
     expect(withPorts.env!.SBX_PORTS).toBe("auth:3010:0:3010")
-    expect(withPorts.steps!.map((s) => `${s.kind}:${s.name}`)).toEqual(["boot:ssh", "activity:ports"])
+    expect(withPorts.steps!.map((s) => `${s.kind}:${s.name}`)).toEqual(["boot:ssh", "bake:ssh", "activity:ports"])
     expect(plugin.image!(context())[0]!.commands.join("\n")).toContain("openssh-server")
     const reg = registry()
     plugin.register!({ ...context(), registry: reg } as ProfileContext)

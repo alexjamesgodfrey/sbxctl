@@ -91,6 +91,8 @@ ignore = ["pane:dev"]
 /** The same without a state provider: a config that stays inside the sandbox (see "trust"). */
 const STATE_TOML = '[profiles.app.state]\nprovider = "aws"\n'
 const INSIDE_TOML = REPO_TOML.replace(STATE_TOML, "")
+/** INSIDE_TOML with one more line in its profile's [sandbox]. */
+const IN_SANDBOX = (line: string) => INSIDE_TOML.replace("[profiles.app.sandbox]\n", `[profiles.app.sandbox]\n${line}\n`)
 const ids = (profile: ProfileConfig) => profile.plugins.map((p) => p.id)
 const refusal = async (f: () => unknown): Promise<string> => {
   try {
@@ -176,6 +178,33 @@ describe("trust", () => {
     writeFileSync(join(root, ".sbxctl/config.toml"), INSIDE_TOML + "[profiles.app.coauthors]\nenabled = true\n[defaults.coauthors]\nenabled = true\n")
     expect(repo.pinnedBecause(source(root))).toBeNull()
     expect(repo.trustOf(source(root))).toBe("trusted")
+  })
+
+  test("a base image is the repo's to choose, like its image commands: it runs in the repo's own sandbox", () => {
+    const root = checkout({ "config.toml": INSIDE_TOML })
+    repo.trust(source(root), ["app"])
+    writeFileSync(join(root, ".sbxctl/config.toml"), IN_SANDBOX('base_image = "ghcr.io/acme/base:1"') + '[defaults.sandbox]\nbase_image = "ubuntu:24.04"\n')
+    expect(repo.pinnedBecause(source(root))).toBeNull()
+    expect(repo.trustOf(source(root))).toBe("trusted")
+  })
+
+  test("a prebuilt image is not: a whole filesystem nobody can read in the config is trusted only as it is", () => {
+    const root = checkout({ "config.toml": INSIDE_TOML })
+    repo.trust(source(root), ["app"])
+    const why = "an image built ahead of time: what is in it can't be read here, and it stands in for what your own profile would build"
+    writeFileSync(join(root, ".sbxctl/config.toml"), IN_SANDBOX('prebuilt_image = "modal/b817d0/im-01JXYZ"'))
+    expect(repo.pinnedBecause(source(root))).toBe(`its profile app sets [sandbox] prebuilt_image, ${why}`)
+    expect(repo.trustOf(source(root))).toBe("changed")
+    // Trusted again as it is now, it holds until the id changes: another image was never agreed to.
+    repo.trust(source(root), ["app"])
+    expect(repo.trustOf(source(root))).toBe("trusted")
+    writeFileSync(join(root, ".sbxctl/config.toml"), IN_SANDBOX('prebuilt_image = "modal/b817d0/im-OTHER"'))
+    expect(repo.trustOf(source(root))).toBe("changed")
+    // The same from its [defaults]; an empty one names no image.
+    writeFileSync(join(root, ".sbxctl/config.toml"), INSIDE_TOML + '[defaults.sandbox]\nprebuilt_image = "modal/b817d0/im-01JXYZ"\n')
+    expect(repo.pinnedBecause(source(root))).toBe(`its [defaults] set [sandbox] prebuilt_image, ${why}`)
+    writeFileSync(join(root, ".sbxctl/config.toml"), IN_SANDBOX('prebuilt_image = ""'))
+    expect(repo.pinnedBecause(source(root))).toBeNull()
   })
 
   test.each([

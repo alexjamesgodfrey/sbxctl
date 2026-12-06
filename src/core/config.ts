@@ -14,6 +14,7 @@ import { existsSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { join } from "node:path"
 import { CONFIG_DIR, isRepo } from "./host.ts"
+import { BASE_IMAGE, readPrebuilt, refText } from "./image.ts"
 import type { CoreSettings, PublishedPort, SandboxPlugin } from "./plugin.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
 import type { StateProvider } from "./state-provider.ts"
@@ -127,6 +128,12 @@ export interface ProfileInput {
   readonly repos?: ReadonlyArray<string>
   /** Per repo (its directory name under /work): terminals started on every boot. */
   readonly repoPanes?: Panes
+  /** The image the sandbox image is built on, a registry reference such as "ubuntu:24.04", in
+   * place of sbxctl's own. Debian or Ubuntu underneath: the layers install with apt. */
+  readonly baseImage?: string
+  /** An image built ahead of time that new sandboxes start from: the id `sbx image build` or
+   * `sbx image bake` printed. */
+  readonly prebuiltImage?: string
   /** Dockerfile commands for the sandbox image, e.g. `"RUN apt-get install -y musl-tools"`:
    * slow installs every new sandbox would otherwise repeat in its setup script. */
   readonly image?: ReadonlyArray<string>
@@ -185,7 +192,24 @@ const checkedImage = (refuse: (message: string) => never, commands: ReadonlyArra
   return [...commands]
 }
 
-/** Fill in defaults and check what can be checked without talking to anything. */
+/** A registry reference, or nothing for sbxctl's own base (naming that one is the same as not naming any). */
+const checkedBaseImage = (refuse: (message: string) => never, given: unknown): string | undefined => {
+  if (given === undefined || given === "") return undefined
+  // What a Dockerfile's FROM takes, and nothing that could carry on past it.
+  if (typeof given !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._/:@-]*$/.test(given)) refuse(`base_image is a registry reference such as "ubuntu:24.04", got ${JSON.stringify(given)}`)
+  return given === refText(BASE_IMAGE) ? undefined : (given as string)
+}
+
+const checkedPrebuilt = (refuse: (message: string) => never, given: unknown): string | undefined => {
+  if (given === undefined || given === "") return undefined
+  if (typeof given !== "string") refuse(`prebuilt_image is the id \`sbx image build\` or \`sbx image bake\` printed, got ${JSON.stringify(given)}`)
+  try {
+    return readPrebuilt(given as string).text
+  } catch (cause) {
+    return refuse(`prebuilt_image: ${(cause as Error).message}`)
+  }
+}
+
 /** Every provider a sandbox of the profile can be made on, its own (the default) first. */
 export const providersOf = (profile: Pick<ProfileConfig, "provider" | "providers"> | undefined): ReadonlyArray<ProviderDefinition> =>
   profile ? (profile.providers?.length ? profile.providers : [profile.provider]) : []
@@ -203,6 +227,7 @@ export const onProvider = (profile: ProfileConfig, name: string | undefined): Pr
   return { ...profile, provider: chosen, providers: all }
 }
 
+/** Fill in defaults and check what can be checked without talking to anything. */
 export const resolveProfile = (name: string, input: ProfileInput, defaults: ProfileInput = {}, origin: Origin = {}): ProfileConfig => {
   const refuse = (message: string): never => {
     throw new SbxError({ message: `profile ${name}: ${message}` })
@@ -245,6 +270,8 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   const welcome = { ...defaults.welcome, ...input.welcome }
   const region = pick("region") ?? from("region")
   const runtime = pick("runtime") ?? from("runtime")
+  const baseImage = checkedBaseImage(refuse, pick("baseImage") ?? from("baseImage"))
+  const prebuiltImage = checkedPrebuilt(refuse, pick("prebuiltImage") ?? from("prebuiltImage"))
   const repo = pick("repo") ?? from("repo") ?? (origin.repo ? originOf(origin.repo) : undefined)
   const repos = pick("repos") ?? from("repos") ?? []
   if (!Array.isArray(repos)) refuse(`repos must be a list, got ${JSON.stringify(repos)}`)
@@ -289,6 +316,8 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       ...(repo && (pick("repoSetup") ?? from("repoSetup")) === true ? { repoSetup: true } : {}),
       repos,
       repoPanes,
+      ...(baseImage ? { baseImage } : {}),
+      ...(prebuiltImage ? { prebuiltImage } : {}),
       image: checkedImage(refuse, pick("image") ?? from("image") ?? []),
       ports: checkedPorts(pick("ports") ?? from("ports") ?? []),
       preview: {

@@ -9,13 +9,15 @@
 #   /run/sbx/stop.d/NN-<plugin>.sh   run in order by /run/sbx/stop.sh before the sleep snapshot
 #   /run/sbx/off.d/<plugin>.sh       a plugin's cleanup, kept for the boot on which it is no
 #                                    longer enabled (see below)
+#   /run/sbx/bake.d/NN-<plugin>.sh   run in order by /run/sbx/bake.sh, only for `sbx image bake`:
+#                                    what must not be in an image other sandboxes start from
 #   /run/sbx/activity.d/<name>.sh    probes for what is in use, run by /run/sbx/activity.sh
 #
 # Boot steps are sourced, so they share this shell: end a fatal error with `fail "why"`, never
 # `exit`. Anything else a step prints is a warning and the boot goes on.
 set -uo pipefail
-mkdir -p /var/log /var/lib/sbx/off.d /run/sbx/boot.d /run/sbx/post.d /run/sbx/stop.d /run/sbx/off.d /run/sbx/activity.d /run/sbx/bg
-rm -f /run/sbx/failed /run/sbx/boot-serial-done /run/sbx/events /run/sbx/bg/*.pid
+mkdir -p /var/log /var/lib/sbx/off.d /run/sbx/boot.d /run/sbx/post.d /run/sbx/stop.d /run/sbx/off.d /run/sbx/bake.d /run/sbx/activity.d /run/sbx/bg
+rm -f /run/sbx/failed /run/sbx/boot-serial-done /run/sbx/post-done /run/sbx/events /run/sbx/bg/*.pid
 [ -n "${SBX_STREAM_FD:-}" ] || exec > >(tee -a /var/log/sbx-boot.log) 2>&1
 # This is the instance's main process: the instance lives exactly as long as it does.
 echo $$ > /run/sbx/pid
@@ -113,6 +115,8 @@ state ready
   for step in /run/sbx/post.d/*.sh; do
     [ -f "$step" ] && bash "$step"
   done
+  # For whatever waits for all of them (`sbx image bake` does, for the setup scripts).
+  touch /run/sbx/post-done
 ) </dev/null >/dev/null 2>&1 &
 
 # Stay until the instance is stopped from outside, or until /run/sbx/sleep.sh ends this process

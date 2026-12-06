@@ -76,14 +76,14 @@ Every hook gets a context. Hooks about one sandbox get a `SandboxContext`, the o
 | `ProfileContext` | |
 | --- | --- |
 | `profile` | `{ name, base, dir, providerDir, flags }`. `base` is the profile whose accounts and credentials this one uses: itself, or the profile it extends (a repo's profile built on one of the user's own). Name tags, roles and secrets after `base`, never after `name`. `dir` is the base profile's directory on the broker host (`~/.config/sbx/profiles/<base>`): setup scripts, anything of the user's that is per profile. `providerDir` is where to keep what was read back from the provider (a certificate whose key is a provider secret): `dir` for the profile's own provider, a folder of its own for [another one](#a-profile-with-several-providers). `flags` is how a command names this profile and provider, for a line that tells a person what to run: `` `sbx secret acme ${ctx.profile.flags}` ``. |
-| `settings` | The profile's settings: `cpu`, `memoryMiB`, `timeoutHours`, `idleMinutes`, `keepSnapshots`, `region`, `runtime`, `git`, `welcome`, `repo`, `repos`, `repoPanes`, `image`, `ports`, `preview`. |
+| `settings` | The profile's settings: `cpu`, `memoryMiB`, `timeoutHours`, `idleMinutes`, `keepSnapshots`, `region`, `runtime`, `git`, `welcome`, `repo`, `repos`, `repoPanes`, `baseImage`, `prebuiltImage`, `image`, `ports`, `preview`. |
 | `provider` | `name`, `description`, `app`, `capabilities`, and the provider's secrets: `hasSecret(name)`, `putSecret(name, values)`, `readSecret(name)`. Also `identity(sidecar)`: the OIDC issuer, audience and subject patterns of a sidecar's identity token. |
 | `registry` | What plugins offer each other. See [The registry](#the-registry). |
 | `say(message)` | A progress line on stderr (`sbx: …`). Print results with `console.log`. |
 
 | `SandboxContext` adds | |
 | --- | --- |
-| `sandbox` | `name`, `repo`, `branch`, `workdir` (the main repo, `/work/<repo>`), `repos` (directory names under `/work`: its own first, then the profile's), `firstBoot` (true while the sandbox has no snapshot yet), `kind` (`"dev"`, or `"preview"` for one made by `sbx preview`) and `owner` (who created it). |
+| `sandbox` | `name`, `repo`, `branch`, `workdir` (the main repo, `/work/<repo>`), `repos` (directory names under `/work`: its own first, then the profile's), `firstBoot` (true while the sandbox has no snapshot yet), `kind` (`"dev"`, `"preview"` for one made by `sbx preview`, or `"image"` for one that `sbx image bake` makes only to [become an image](#bake-steps)) and `owner` (who created it). |
 | `state` | The plugin's own data about this sandbox: `get()`, `set(patch)`. In a shared profile everyone sees it. See [Plugin state](#plugin-state). |
 | `local` | The same, for what is only true of this machine (is my desktop app paired with it?). Never shared. |
 | `planning` | True when the hook is asked what it *would* do. Describe it, but mint and change nothing. |
@@ -156,6 +156,9 @@ sbx pair NAME            ready, with pair: true
 sbx sleep NAME           beforeSleep  … stop steps, snapshot, stop
 sbx rm NAME              beforeRemove (not with --force), beforeSleep (if awake)  … instance and snapshots deleted …  removed
 sbx plan NAME            sandbox, guest (planning), image
+sbx image build          image
+sbx image bake           as sbx up NAME (new) for a sandbox of kind "image", without ready and info;
+                         beforeSleep  … stop steps, bake steps, snapshot …  then as sbx rm
 sbx doctor               doctor
 <a plugin's command>     its run
 every one of these       finish, last
@@ -214,6 +217,25 @@ import { fileStep } from "sbxctl"
 image: () => [fileStep("mytool", 55, [{ path: "/opt/mytool/run.sh", content: script, mode: "755" }], ["RUN /opt/mytool/run.sh install"])],
 ```
 
+**The base may be the profile's own.** With `[sandbox] base_image`, `ctx.settings.baseImage` is the
+registry reference the image is built on: Debian or Ubuntu underneath, but perhaps without Python, with
+the distribution's Python (which refuses `pip install` into itself), or with a Node of its own. A layer
+that leans on what sbxctl's own base has checks for it when `baseImage` is set, as `base` and `ssh` do:
+
+```ts
+image: (ctx) => [{ id: "mytool", order: 55, commands: [
+  ctx.settings.baseImage
+    ? "RUN python3 -c 'import yaml' 2>/dev/null || (apt-get update -qq && apt-get install -y -qq python3-yaml && rm -rf /var/lib/apt/lists/*)"
+    : "RUN python3 -m pip install --no-cache-dir -q pyyaml",
+] }],
+```
+
+That is all a plugin knows about where an image comes from. An image built ahead of time
+(`[sandbox] prebuilt_image`, `sbx image bake`) is the engine's and the provider's business: its id says
+which layers it contains, by a hash of each layer's commands, and the engine has the provider add the
+ones it lacks. So a plugin never asks whether its layer is there, and never looks inside an image id.
+Change a layer's commands and images baked before the change get the new layer on top.
+
 **A sandbox's image is built once.** A sandbox that already exists when your plugin is enabled wakes
 from a snapshot that doesn't have your layer. If the plugin should work there too, pair the image step
 with a boot step that installs what is missing:
@@ -262,7 +284,7 @@ profile is accepted and the provider fails later, when it creates the instance. 
 | `steps` | `{ kind, order?, name, script }`. See [Guest steps](#guest-steps). |
 
 Two plugins providing the same path is an error, and so is providing one of sbxctl's own
-(`/run/sbx/boot.sh`, `/run/sbx/stop.sh`, `/run/sbx/env`). Put your files under `/run/sbx/<plugin>/`.
+(`/run/sbx/boot.sh`, `/run/sbx/stop.sh`, `/run/sbx/sleep.sh`, `/run/sbx/bake.sh`, `/run/sbx/activity.sh`, `/run/sbx/env`). Put your files under `/run/sbx/<plugin>/`.
 Everything in `/run/sbx` is replaced on every boot and removed before the snapshot, so a step that needs
 something to survive sleep writes it to `/var/lib/sbx` (or anywhere else on the filesystem).
 
@@ -279,6 +301,7 @@ wake, with no image rebuild.
 /run/sbx/post.d/NN-<name>.sh    kind "post"
 /run/sbx/stop.d/NN-<name>.sh    kind "stop"
 /run/sbx/off.d/<name>.sh        kind "off"
+/run/sbx/bake.d/NN-<name>.sh    kind "bake"
 /run/sbx/activity.d/<name>.sh   kind "activity"
 /run/sbx/agents.json            the registry's agents, for steps that need them
 ```
@@ -289,11 +312,53 @@ wake, with no image rebuild.
 | `post` | once the sandbox is ready, in order, one after another, in the background | `bash`, a process of its own | ignored: these can neither block nor fail the boot |
 | `stop` | on `sbx sleep`, in order, before the snapshot (not on `sbx rm`) | `bash`, started fresh by the broker | ignored. All stop steps together have 180 seconds. |
 | `off` | once, at the start of the first boot on which the plugin is no longer in the profile | `bash` | a warning |
+| `bake` | only for `sbx image bake`, in order, after the stop steps and before the snapshot that becomes an image | `bash`, started fresh by the broker | ends the bake: no image is made |
 | `activity` | whenever something asks what is in use: the sleep watchdog every minute, `sbx activity` | `bash`, with 20 seconds | counts as nothing to say |
 
 `NN` is the step's `order` as two digits: a whole number from 0 to 99 (anything else is refused), 50
 when left out. Steps with the same number run in name order. `off` and `activity` steps have no order. Use the plugin's id as the name of its steps, the `off` step above all:
 its name is what the runner matches from boot to boot, and what it logs (`<name> is no longer enabled`).
+
+### Bake steps
+
+`sbx image bake` turns a sandbox into an image that other sandboxes, other people's too, start from.
+It is made by `sbx up` like any sandbox (its `kind` is `"image"`), so by the time it is snapshotted
+your boot step has run in it. Whatever that left behind that is **one sandbox's or one person's** must
+not be in the image, and only your plugin knows what that is: an identity it generated or registered,
+an account, a sign-in, pairing, history. A `bake` step takes it out.
+
+```ts
+guest: () => ({
+  steps: [
+    { kind: "boot", order: 55, name: "beacon", script: boot },   // registers a device, keeps its id
+    // Not in an image: the next sandbox registers as a device of its own.
+    { kind: "bake", order: 55, name: "beacon", script: "rm -rf /var/lib/beacon /var/lib/sbx/beacon-id\n" },
+  ],
+}),
+```
+
+Rules of thumb:
+
+- **Take out what identifies, keep what was installed.** The T3 plugin removes everything in
+  `~/.t3` but the server it downloaded; the ssh plugin removes people's accounts and the host keys
+  and keeps `openssh-server`. Your boot step then has to make what is missing, which it already
+  does on a first boot.
+- **Prefer a keep-list** where a tool keeps its own state in one directory (`find DIR -mindepth 1
+  -maxdepth 1 ! -name config.toml -exec rm -rf {} +`): what a later version of the tool starts
+  keeping there is then gone too, not baked in.
+- **Exit non-zero when you could not.** Unlike a stop step, a failing bake step ends the bake, and
+  no image is made: an image with someone's account in it is worse than none.
+- **Wait for your own background work**, if a post step of yours leaves an install running (the
+  lazyvim plugin waits for Neovim's plugins): the snapshot is taken right after the bake steps.
+- Everything is stopped by then (the stop steps ran) and the network may be down. `/run/sbx` is
+  removed after the last bake step, and so are the sandbox's `SBX_*` settings, every file under
+  `/var/log`, root's shell history and `/tmp`: no need to do those yourself.
+- If your plugin sets something up per person or greets a new sandbox, leave that out when
+  `ctx.sandbox.kind === "image"`: nobody is there. `ready`, `bootEvent` and `info` are not called
+  for such a sandbox at all, and its `SBX_WELCOME` is `0`.
+
+The built-in ones are at 10 (`repos`), 20 (`ssh`), 30 and 31 (the tailnets), 40 (`t3`), 50 (`rex`),
+60 to 63 (the agents) and 70 (`lazyvim`); the order rarely matters, since each owns its own files.
 
 ### Activity probes
 
@@ -934,14 +999,15 @@ What the engine expects of each part, with how the Docker provider does it:
 
 | | Contract | Docker provider |
 | --- | --- | --- |
-| `create(request)` | Start an instance named `request.name` (`sbx-<sandbox>`) from `request.image`: either `{ spec }`, an image to build, or `{ snapshot }`, an id your `snapshot` returned. Run `request.command` as its main process, with `request.spec.env`, `cpu`, `memoryMiB`, `timeoutSeconds`. | `docker run -d --name … --cpus … --memory … -e … IMAGE COMMAND` |
-| building an image | `FROM spec.base`, then each step's commands, the steps sorted by `order` and then by `id`. Cache it: every sandbox of a profile asks for the same one. Call `announceBuild` when a build will take a while. | A Dockerfile on stdin (`docker build -`), tagged with a hash of its text; built only when that tag is missing |
+| `create(request)` | Start an instance named `request.name` (`sbx-<sandbox>`) from `request.image`: either `{ spec }`, an image to build, or `{ snapshot }`, an id your `snapshot` returned (the sandbox's own, to wake it from). Run `request.command` as its main process, with `request.spec.env`, `cpu`, `memoryMiB`, `timeoutSeconds`. | `docker run -d --name … --cpus … --memory … -e … IMAGE COMMAND` |
+| building an image | From `spec.base`, then each step's commands, the steps sorted by `order` and then by `id`. The base is a tagged value: `{ registry: "python:3.12-slim-bookworm" }`, a reference to pull, or `{ id }`, an image of your own (only a provider with `buildImage` is ever handed one). Refuse a kind you can't start from; never guess from what the text looks like. Cache it: every sandbox of a profile asks for the same one. Call `announceBuild` when a build will take a while. | A Dockerfile on stdin (`docker build -`), tagged with a hash of its text; built only when that tag is missing |
 | a name still in use | Fail with `NameInUse`. A wake right after a sleep can come before the previous instance has gone; the engine retries every 3 seconds for 2 minutes. | A running container of that name is `NameInUse`; a stopped leftover is removed |
 | what it can't honour | Fail with an `SbxError`, don't ignore it. | Refuses a spec with egress rules or sidecars |
 | `exec` | `bash -c` as root, with `stdin` and a timeout. A non-zero exit is a result, not a failure. The engine uploads each boot's files through `exec("bash -s", { stdin })`, so stdin must work. | `docker exec -i` |
 | `alive`, `find(id)` | Whether it still runs. `find` resolves to `null` for one that doesn't: that is how the engine notices an instance that stopped by itself. | `docker inspect` |
 | `snapshot` | The whole filesystem, kept until `deleteSnapshot`. A sandbox's installs, repos and device identities live there. | `docker commit`, plus a tag so `docker image prune` leaves it alone |
 | `terminate` | Stop it and free the name. | `docker rm -f` |
+| `buildImage(spec)` (optional) | Build an image now, without starting anything, and resolve to what you call it. Having it is two promises, which `sbx image build`, `sbx image bake` and `[sandbox] prebuilt_image` rest on. One: a spec's base may be `{ id }`, an id this or an instance's `snapshot` returned, with the steps built on top of it (and with no steps, that image as it is). Two: one such image starts any number of sandboxes and stays as it was. Leave it out where a snapshot is the sandbox's own VM or disk (exe.dev, AWS Nitro): those commands are then refused by name, and nothing else changes. An id is yours alone to read: sbx keeps it inside an id of its own, next to what the image contains, and hands it back unchanged. | `docker build` and its tag; a commit is named by the tag it was given, since a build can't start from a bare image id |
 | `destroy` (optional) | Stop it and keep nothing of it. Only where the snapshot of an instance is the instance itself (exe.dev: a paused VM): there `terminate` leaves that VM, which is right for a sleep and wrong for `sbx rm`. The engine uses it for a removal, and `terminate` where there is none. | Not there |
 | `doctor` (optional) | What `sbx doctor` says about the provider beyond its credentials: one finding per piece of a setup it uses and never makes itself (AWS Nitro: the cluster, its namespace and classes), with what to do about a missing one. Asked once `check` has passed. | Not set: `check` is all |
 | `lifetimeLimit` (optional) | `false` when an instance runs until it is stopped and `timeoutSeconds` limits nothing (exe.dev). Sandboxes then don't put themselves to sleep ahead of a limit. | Not set: there is one |

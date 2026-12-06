@@ -235,6 +235,7 @@ Settings that belong to the profile itself rather than to a plugin:
 | Main repo, and repos cloned next to it | `[sandbox] repo`, `repos` | `repo`, `repos` | none |
 | Repo panes | `[repo.<repo>] panes` | `repoPanes` | none |
 | Image layers of the profile's own (Dockerfile commands) | `[sandbox] image` | `image` | none |
+| The [image](#images) the sandbox image is built on, and one built ahead of time | `[sandbox] base_image`, `prebuilt_image` | `baseImage`, `prebuiltImage` | `python:3.12-slim-bookworm`, none |
 | [Published ports](#published-ports) | `[sandbox] ports` | `ports` | none |
 | What differs in a [preview](#previews) | `[preview] idle_minutes`, `ports`, `wake_url`, `[preview.repo.<repo>] panes` | `preview` | nothing |
 | [Shared](#shared-sandboxes) between everyone who uses the profile | `[state] provider` | `state` | no |
@@ -417,7 +418,12 @@ credentials, and a `config.ts` is code that runs on your machine. sbx therefore 
 
 - A `config.toml` whose profiles all extend one of yours and set only `[sandbox]`, `[repo.*]`,
   `[preview]`, `[sleep]`, `[welcome]`, `[claude]`, `[antigravity]`, `[codex] enabled` and `model` is
-  trusted once, for the clone and its worktrees. It can change freely within that: none of it reaches your accounts. Which of your
+  trusted once, for the clone and its worktrees. It can change freely within that: none of it reaches your accounts. That includes
+  `[sandbox] base_image`: like `[sandbox] image` and the repo's setup script, it is code the repo
+  chooses to run in its own sandboxes. It does not include `[sandbox] prebuilt_image`: an
+  [image built ahead of time](#images) is a whole filesystem that can't be read in the config, and it
+  stands in for the layers your own profile would have built, so a config that names one is trusted
+  as it is, and sbx asks again when the id changes. Which of your
   profiles it builds on is part of what you agreed to, since that is whose credentials its sandboxes
   act with: if it comes to name another one, or brings a new profile, sbx asks again.
 - Anything else is trusted as it is: a `config.ts`, or a `config.toml` that brings its own provider,
@@ -596,7 +602,9 @@ starts a new one from the latest snapshot.
 | `sbx logs NAME [-n LINES]` | the boot log (with the time each boot step took), T3's and tailscaled's |
 | `sbx run NAME -- COMMAND…` | run a command in a sandbox; a single quoted argument is run as a shell command line |
 | `sbx setup NAME` | upload the setup scripts as they are now and run them |
-| `sbx plan NAME [-p P] [--repo URL] [--provider X] [--json]` | what the sandbox would be made of. Creates and mints nothing; works for names that don't exist yet |
+| `sbx plan NAME [-p P] [--repo URL] [--image ID] [--provider X] [--json]` | what the sandbox would be made of. Creates and mints nothing; works for names that don't exist yet |
+| `sbx image build [-p P] [--json]` | build the profile's sandbox [image](#images) now, and print its id |
+| `sbx image bake [-p P] [--repo URL] [--branch B] [--json]` | an [image](#images) with the repo cloned and its setup run, for new sandboxes to start from: prints its id. `sbx up NAME --image ID` starts one sandbox from it |
 | `sbx tui` | a [terminal UI](#terminal-ui) over these commands |
 | `sbx profile ls`, `sbx profile show P`, `sbx doctor [-p P] [--provider X]` | the profiles; one resolved; is a profile ready (on each of its providers, or on one) |
 | `sbx config path`, `sbx config check` | where the configuration and the state are; is the configuration in order (settings sbx does not know, profiles that do not resolve), without touching anything |
@@ -1018,7 +1026,8 @@ and T3 are up, and before the first-boot welcome and the repo panes:
 Use a repo script for what that codebase needs to be ready to work in: toolchains, dependency installs,
 files it expects. Installs survive sleep and wake, so write each step to be skipped once done. What is
 slow and rarely changes can go into the image instead (`[sandbox] image`), where a new sandbox finds
-it already there.
+it already there. And when the setup as a whole is slow, [`sbx image bake`](#images) runs it once into
+an image that new sandboxes start from.
 
 The sandbox is usable meanwhile, and a failing script stops neither the sandbox nor the scripts after
 it. Output goes to `/var/log/sbx-setup.log` and the last result to `/var/lib/sbx/setup-status`. The `SBX_*`
@@ -1029,6 +1038,91 @@ put tools on the default `PATH` (`/usr/local/bin`) rather than exporting one.
   scripts as they are now and runs them all (the repo's own as it is in the sandbox's checkout),
   prints that run's log, and its exit status is the scripts'.
 - `sbx doctor -p <profile>` lists the scripts a profile has.
+
+## Images
+
+A new sandbox starts from the profile's **image**: a base, the layers its plugins add (git, Node, the
+agents' CLIs, the T3 server), and last the profile's own `[sandbox] image` commands. The provider
+builds it the first time it is needed and keeps it, so only the first sandbox of a profile waits.
+Three things change that:
+
+```toml
+[profiles.work.sandbox]
+base_image = "ubuntu:24.04"             # what the image is built on, in place of python:3.12-slim-bookworm
+image = ["RUN apt-get update -qq && apt-get install -y -qq musl-tools"]
+prebuilt_image = "modal/9c1f0a.4be2d1.77aa03/im-01JXYZ"   # an image built ahead of time: what `sbx image bake` printed
+```
+
+**A base image of your own** is a registry reference the provider can pull. The plugins' layers still
+go on top, and they install with apt, so it is Debian or Ubuntu underneath. It need not have Python
+(the layers bring it) and may bring a Node of its own (22 or newer is kept; anything older gets
+Node 24).
+
+**`sbx image build`** builds the profile's image now and prints its id, without making a sandbox: a way
+to have the provider's cache warm before the first `sbx up`, in CI say.
+
+**`sbx image bake [--repo R] [--branch B]`** makes an image with the repo cloned and its
+[setup scripts](#setup-scripts) already run, so that a new sandbox does neither:
+
+```
+$ sbx image bake -p work
+sbx: baking an image of profile work in a sandbox of its own, image-027fa8d8, which is removed afterwards
+sbx:   ready
+sbx:   waiting for the setup scripts
+sbx:   the setup scripts succeeded
+sbx:   stopping it, and taking out what is one sandbox's own
+sbx: baked in 4m: python:3.12-slim-bookworm + base, node, cli-tools, ssh, t3, codex, claude, with https://github.com/acme/api and its setup
+modal/9c1f0a.4be2d1.77aa03.0b1c2d.5e6f70.8192a3.b4c5d6/im-01M94JD7CMCKHGV40KPASG230Y
+$ sbx profile set work sandbox.prebuilt_image 'modal/9c1f0a.…/im-01M94JD7CMCKHGV40KPASG230Y'
+```
+
+It does not boot a sandbox some second way. It makes one with `sbx up`, like any other (the same
+image, boot steps and setup scripts), waits for the setup to finish, stops it as `sbx sleep` does,
+snapshots it and removes it; the snapshot is the image. Two things differ, because the sandbox is
+nobody's: it is added to no one's apps, and before the snapshot each plugin takes out what belongs to
+one sandbox or one person. So an image holds the repo, the installs and what the setup made, and none
+of this:
+
+| | taken out by |
+| --- | --- |
+| the sandbox's name and owner, every log, root's shell history, `/tmp` | sbxctl itself |
+| the commit author, and the record of that sandbox's setup run | base |
+| people's accounts with their keys and sudo, and the ssh host keys | ssh |
+| the device's identity on the tailnet | tailscale, tailscale-ssh |
+| T3's environment id, pairing, projects and threads (the server itself stays) | t3 |
+| Rex's sessions and panes | rex |
+| each agent's sign-in, conversations and install id (what configures it stays) | claude, codex, opencode, antigravity |
+
+If a setup script fails, or one of these can't be taken out, no image is made. What a setup script
+itself wrote stays, as it should: a script that writes a token into a file bakes that token in.
+
+**A sandbox from a baked image** is a new sandbox in every other way: its own address, accounts, T3
+pairing and first-boot welcome. On its first boot the repo is brought to the head of its branch (or
+the branch asked for) instead of cloned, and a setup script that ran when the image was baked is not
+run again unless it has changed since. An image is made for one repo: use it for sandboxes of that
+repo, which is the profile's `[sandbox] repo` unless you baked with `--repo`.
+
+**An image knows what it contains.** Its id names the base it was built on and each layer in it, so on
+any machine, and for a teammate in a [shared](#shared-sandboxes) profile, sbx can tell which of the
+profile's layers an image lacks: a plugin turned on since, or a layer whose commands changed.
+`sbx plan`, `sbx doctor` and `sbx up` say which, and the missing layers are built on top of the image:
+
+```
+$ sbx plan api -p work
+  image: prebuilt, modal/9c1f0a.…/im-01M94JD7CMCKHGV40KPASG230Y
+    it lacks rex of this profile's layers, which are added on top (`sbx image bake` makes one that has them)
+```
+
+That is correct and a little slower, so bake again when it shows. An image built on another
+`base_image` than the profile's is refused, with what to run. The id is taken whole, as printed: the
+provider's own part of it (`im-…`) alone is not one.
+
+Images are the provider's, and stay until you delete them there (`modal image`, `docker rmi`): sbx
+removes a sandbox's snapshots, never an image you built. An image is used on the provider that made
+it; in a profile with several providers, sandboxes on the others are built from the base. Modal and
+local Docker have prebuilt images. On exe.dev and AWS Nitro what is kept of a sandbox is that
+sandbox's own VM or disk, so `sbx image build` and `sbx image bake` are refused there and a sandbox's
+image is built when it is first made.
 
 ## Repo panes
 

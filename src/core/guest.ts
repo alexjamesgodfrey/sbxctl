@@ -6,6 +6,7 @@ import { gzipSync } from "node:zlib"
 import type { GuestContribution } from "./plugin.ts"
 import { sq } from "./host.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
+import bake from "./guest/bake.sh" with { type: "text" }
 import runner from "./guest/runner.sh" with { type: "text" }
 import sleep from "./guest/sleep.sh" with { type: "text" }
 import stop from "./guest/stop.sh" with { type: "text" }
@@ -26,7 +27,7 @@ export const assemble = (coreEnv: Readonly<Record<string, string>>, contribution
   const files = new Map<string, { content: string; mode: string }>()
   const env: Record<string, string> = { ...coreEnv }
   const secrets: Record<string, string> = {}
-  const RESERVED = new Set(["/run/sbx/boot.sh", "/run/sbx/stop.sh", "/run/sbx/sleep.sh", "/run/sbx/activity.sh", "/run/sbx/env"])
+  const RESERVED = new Set(["/run/sbx/boot.sh", "/run/sbx/stop.sh", "/run/sbx/sleep.sh", "/run/sbx/bake.sh", "/run/sbx/activity.sh", "/run/sbx/env"])
   const put = (plugin: string, path: string, content: string, mode: string) => {
     if (plugin !== "core" && RESERVED.has(path)) throw new Error(`${plugin}: ${path} belongs to sbxctl itself`)
     if (files.has(path)) throw new Error(`${plugin}: ${path} is already provided by another plugin`)
@@ -35,6 +36,7 @@ export const assemble = (coreEnv: Readonly<Record<string, string>>, contribution
   put("core", "/run/sbx/boot.sh", runner, "700")
   put("core", "/run/sbx/stop.sh", stop, "700")
   put("core", "/run/sbx/sleep.sh", sleep, "700")
+  put("core", "/run/sbx/bake.sh", bake, "700")
   put("core", "/run/sbx/activity.sh", activity, "700")
   for (const { plugin, guest } of contributions) {
     Object.assign(env, guest.env)

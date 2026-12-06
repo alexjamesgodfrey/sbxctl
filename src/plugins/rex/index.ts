@@ -14,6 +14,7 @@ interface PaneInfo {
 }
 import { appHosts, rexCli, type AppHosts } from "./apphosts.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
+import bake from "./guest/bake.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import panesSh from "./guest/panes.sh" with { type: "text" }
 import personSh from "./guest/person.sh" with { type: "text" }
@@ -132,6 +133,7 @@ export const rex = (options: RexOptions = {}, overrides: RexOverrides = {}): San
         steps: [
           { kind: "boot", order: 70, name: "rex", script: boot },
           { kind: "stop", order: 30, name: "rex", script: stop },
+        { kind: "bake", order: 50, name: "rex", script: bake },
           { kind: "stop", order: 20, name: "rex-panes", script: stopPanes },
           { kind: "post", order: 20, name: "rex-welcome", script: postWelcome },
           { kind: "post", order: 30, name: "rex-panes", script: postPanes },

@@ -105,6 +105,21 @@ export const SANDBOX_ONLY = ["extends", "shared", "sandbox", "repo", "preview", 
  * of your provider's secrets is added to requests to OpenAI, [opencode] providers which keys go
  * to which hosts. */
 export const SANDBOX_ONLY_KEYS: Readonly<Record<string, ReadonlyArray<string>>> = { codex: ["enabled", "model"], opencode: ["enabled", "version"] }
+/**
+ * What `[sandbox]` may not set and still be trusted once. A base image is like `[sandbox] image`:
+ * code the repo chooses to run in its own sandboxes, which its setup script could run anyway. A
+ * prebuilt image is not: it is a whole filesystem that nobody can read in the config, it stands
+ * in for the layers your own profile's plugins would have built, and a change of one id swaps
+ * all of it. So a config that names one is trusted as it is, and asked about again when it changes.
+ */
+const PINNED_SANDBOX_KEYS: ReadonlyArray<string> = ["prebuilt_image"]
+const pinnedInSandbox = (table: Record<string, unknown> | undefined): string | undefined => {
+  const sandbox = table?.sandbox
+  if (typeof sandbox !== "object" || sandbox === null) return undefined
+  return PINNED_SANDBOX_KEYS.find((key) => (sandbox as Record<string, unknown>)[key] !== undefined && (sandbox as Record<string, unknown>)[key] !== "")
+}
+const whyPinned = (key: string) => `[sandbox] ${key}, an image built ahead of time: what is in it can't be read here, and it stands in for what your own profile would build`
+
 const beyondSandbox = (section: string, value: unknown): boolean => {
   if (SANDBOX_ONLY.includes(section)) return false
   const keys = SANDBOX_ONLY_KEYS[section]
@@ -126,9 +141,13 @@ export const pinnedBecause = (source: RepoSource): string | null => {
     if (typeof profile?.extends !== "string") return `its profile ${name} stands by itself, with accounts of its own, where others extend one of yours`
     const beyond = Object.keys(profile).filter((key) => beyondSandbox(key, profile[key]))
     if (beyond.length) return `its profile ${name} sets ${beyond.map((key) => `[${key}]`).join(", ")}, which reaches beyond the sandbox`
+    const pinned = pinnedInSandbox(profile)
+    if (pinned) return `its profile ${name} sets ${whyPinned(pinned)}`
   }
   const beyond = Object.keys(file.defaults ?? {}).filter((key) => key === "extends" || beyondSandbox(key, file.defaults[key]))
   if (beyond.length) return `its [defaults] set ${beyond.map((key) => `[${key}]`).join(", ")}, which reaches beyond the sandbox`
+  const pinned = pinnedInSandbox(file.defaults)
+  if (pinned) return `its [defaults] set ${whyPinned(pinned)}`
   return null
 }
 

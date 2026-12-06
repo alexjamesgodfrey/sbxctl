@@ -10,6 +10,7 @@ import { join } from "node:path"
 import { expandHome, run, sleep, sq, STATE_DIR } from "../../core/host.ts"
 import type { ExecResult, Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
+import bake from "./guest/bake.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import postProject from "./guest/post-project.sh" with { type: "text" }
 import postWelcome from "./guest/post-welcome.sh" with { type: "text" }
@@ -210,6 +211,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       steps: [
         { kind: "boot", order: 80, name: "t3", script: boot },
         { kind: "stop", order: 10, name: "t3", script: stop },
+        { kind: "bake", order: 40, name: "t3", script: bake },
         { kind: "post", order: 5, name: "t3-project", script: postProject },
         { kind: "post", order: 25, name: "t3-welcome", script: postWelcome },
         { kind: "activity", name: "t3", script: activity },

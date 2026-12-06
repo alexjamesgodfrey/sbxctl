@@ -101,6 +101,32 @@ sbx setup t1
 It prints that run's log (`----- profile`, `hello from setup in t1`, `----- profile: exit 0`) and
 `setup on t1 succeeded`. From now on the script also runs on every boot.
 
+### An image built ahead of time
+With the setup script from above in place, bake the repo and its setup into an image:
+```sh
+sbx image bake --repo octocat/Hello-World       # the last line, on stdout, is the image's id
+IMAGE=$(sbx image bake --repo octocat/Hello-World 2>/dev/null)
+```
+Expect `baking an image of profile local in a sandbox of its own, image-…`, `cloning`, `ready`,
+`the setup scripts succeeded`, `stopping it, and taking out what is one sandbox's own`,
+`removed image-…`, and an id like `docker/b817d0.46ed7d.56c926.31bfbd/sha256:884f…`. `sbx ls` does
+not list the sandbox it used.
+
+| Command | Expect |
+| --- | --- |
+| `sbx plan t2 --image "$IMAGE"` | `image: prebuilt, docker/…` and `it has every layer of this profile` |
+| `sbx up t2 --repo octocat/Hello-World --image "$IMAGE"` | `starting from the image …`, then `updating Hello-World` where a new sandbox says `cloning`, and `ready` |
+| `sbx run t2 -- 'ls /work/Hello-World; cat /var/log/sbx-setup.log'` | `README`, and `----- profile: ran when this sandbox's image was baked, and is unchanged: not run again` |
+| `sbx run t2 -- 'grep NAME /var/lib/sbx/sbx.env; cat /var/log/sbx-boot.log'` | `SBX_NAME=t2`, and a boot log that starts at this boot: nothing of the sandbox that was baked |
+| change the setup script's text, `sbx up t3 --repo octocat/Hello-World --image "$IMAGE"`, `sbx run t3 -- cat /var/log/sbx-setup.log` | `----- profile`, its output, `----- profile: exit 0`: a script that changed runs |
+| the config's `lazyvim()` was in the profile when it was baked; add another plugin with an image layer, say `{ id: "extra", kind: "tool", image: () => [{ id: "extra", order: 55, commands: ["RUN echo on-top > /opt/extra"] }] }`, then `sbx plan t4 --image "$IMAGE"` | `it lacks extra of this profile's layers, which are added on top` |
+| `sbx up t4 --repo octocat/Hello-World --image "$IMAGE"`, `sbx run t4 -- 'cat /opt/extra; ls /work/Hello-World'` | the same line, `building the image`, then `on-top` and `README` |
+| put `prebuiltImage: "<the id>"` in the profile (in a `config.toml` it is `[sandbox] prebuilt_image`), `sbx doctor` | `new sandboxes start from the image …`, and that it lacks the layer `extra` |
+| `baseImage: "ubuntu:24.04"` in the profile, `sbx plan t5` | refused: `was built on another base image than this profile's (ubuntu:24.04) … sbx image bake` |
+| take `prebuiltImage` out, `sbx image build` | builds the image on Ubuntu (a few minutes) and prints an id; `sbx up t5 && sbx run t5 -- 'python3 --version; node --version'` shows both |
+
+`sbx rm t2 t3 t4 t5`, and take `baseImage` out again. The images stay until `docker rmi`.
+
 ### Capabilities
 Add a plugin the Docker provider can't serve: import `github` in the config and put `github()` in
 `plugins`. Every command on the profile now stops with
@@ -170,6 +196,7 @@ as() { (cd /tmp/sbx-try/repo && SBX_USER=$1 SBX_CONFIG_DIR=/tmp/sbx-try/$1/confi
 ```sh
 sbx rm t1                                       # the container and its snapshots
 docker rmi $(docker images -q sbxctl-image)     # the built image, to get the space back
+docker rmi $(docker images -q sbxctl-snapshot)  # and the ones `sbx image bake` made
 rm -rf /tmp/sbx-try; unset SBX_CONFIG_DIR SBX_STATE_DIR
 ```
 
@@ -267,6 +294,18 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
   `sbx activity t1` lists `antigravity`. `sbx sleep t1 && sbx up t1`: still signed in. In a terminal there
   (`sbx ssh t1`, or its Rex pane) `agy` asks for a sign-in of its own, the same way. None of this needs a
   model proxy. Without signing in, a thread with Antigravity fails at once and nothing else is affected.
+
+- **A baked image:** with a setup script in place, `sbx image bake -p P` (it makes a sandbox `image-…`,
+  waits for its setup, and removes it; the id is the last line). Then
+  `sbx profile set P sandbox.prebuilt_image '<the id>'` and `sbx up t2`: it says `starting from the image …:
+  it has every layer of this profile` and `updating Hello-World` in place of `cloning`, and
+  `sbx run t2 -- cat /var/log/sbx-setup.log` says the script `ran when this sandbox's image was baked`.
+  It is a sandbox of its own: T3 Code asks to pair it like any new one, `sbx run t2 -- ls /home` has only
+  your account, and `sbx run t2 -- cat /root/.t3/userdata/environment-id` differs from `t1`'s. Turn a
+  plugin on (`[profiles.P.rex] enabled = true` if it was off) and `sbx plan t3` says
+  `it lacks rex of this profile's layers, which are added on top`; `sbx up t3` builds that layer onto the
+  image, and `sbx run t3 -- 'command -v rex'` finds it without an install at boot. `sbx profile unset P
+  sandbox.prebuilt_image` when done; the image stays in Modal until deleted there.
 
 ## 7. In a repo: shared sandboxes and previews (optional)
 In a checkout of a repo you can push to, with the `gh` CLI signed in:

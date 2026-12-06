@@ -67,6 +67,8 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sandbox.repo_setup": "true: the main repo's own .sbxctl/setup.sh runs on every boot, as it does where that repo's config is trusted. For a repo's config imported without a checkout (`sbx config import FILE --repo R`); it runs as root with the profile's credentials, so only for a repo the person trusts",
   "sandbox.repos": "repos cloned next to it into /work, each its own T3 project",
   "sandbox.ports": "what people open from outside a sandbox: [{ name = \"web\", port = 3000 }]. serve = false: the app publishes the port itself; local = N: the app listens on another loopback port",
+  "sandbox.base_image": "the image the sandbox image is built on, in place of python:3.12-slim-bookworm: a registry reference such as \"ubuntu:24.04\" (Debian or Ubuntu underneath). The plugins' layers still go on top. Only new sandboxes get it",
+  "sandbox.prebuilt_image": "an image built ahead of time that new sandboxes start from: the id `sbx image build` or `sbx image bake` printed, as it is. Layers the profile has gained since are added on top; after a change to base_image, bake again. A repo's config that sets it is trusted only as it is",
   "sandbox.image": "Dockerfile commands (RUN, ENV, WORKDIR, ARG, SHELL, USER) added to the sandbox image: slow installs, done once. Only new sandboxes get them",
 
   "tailscale.enabled": "the network is Tailscale: each sandbox joins your tailnet. A profile has exactly one of [tailscale] and [ssh]",

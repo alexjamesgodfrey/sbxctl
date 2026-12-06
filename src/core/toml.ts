@@ -83,6 +83,12 @@ export const DEFAULTS: Record<string, Section> = {
     // What people open from outside a sandbox, [{ name = "web", port = 3000 }]. With
     // serve = false the app publishes the port itself and sbxctl only knows its address.
     ports: [],
+    // The image the sandbox image is built on, a registry reference such as "ubuntu:24.04"
+    // (Debian or Ubuntu underneath); "" is sbxctl's own, python:3.12-slim-bookworm.
+    base_image: "",
+    // An image built ahead of time that new sandboxes start from: the id `sbx image build` or
+    // `sbx image bake` printed. "" builds the image when it is first needed.
+    prebuilt_image: "",
     // Dockerfile commands added to the sandbox image (slow installs, done once).
     image: [],
   },
@@ -485,6 +491,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
     repos: sandbox.repos,
     repoPanes,
     ports: sandbox.ports,
+    ...(sandbox.base_image ? { baseImage: sandbox.base_image } : {}),
+    ...(sandbox.prebuilt_image ? { prebuiltImage: sandbox.prebuilt_image } : {}),
     image: sandbox.image,
     preview: {
       ...(c.preview!.idle_minutes ? { idleMinutes: c.preview!.idle_minutes } : {}),

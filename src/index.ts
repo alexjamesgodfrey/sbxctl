@@ -5,7 +5,7 @@
  *   import { defineConfig, modal, tailscale, github, claude, t3 } from "sbxctl"
  */
 export { defineConfig, type ConfigInput, type ProfileInput } from "./core/config.ts"
-export { fileStep, orderedSteps } from "./core/image.ts"
+export { BASE_IMAGE, fileStep, orderedSteps } from "./core/image.ts"
 export { definePlugin } from "./core/plugin.ts"
 export type * from "./core/plugin.ts"
 export { SandboxProvider, SbxError, NameInUse, type CreateRequest, type ExitSnapshot, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "./core/provider.ts"

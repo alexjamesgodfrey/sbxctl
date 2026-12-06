@@ -50,7 +50,7 @@ const refused = async (effect: Effect.Effect<unknown, unknown>): Promise<string>
   return (Cause.squash(exit.cause) as Error).message
 }
 
-const IMAGE = { base: "python:3.12-slim-bookworm", steps: [{ id: "base", order: 10, commands: ["RUN apt-get install -y git"] }] }
+const IMAGE = { base: { registry: "python:3.12-slim-bookworm" }, steps: [{ id: "base", order: 10, commands: ["RUN apt-get install -y git"] }] }
 const SPEC: SandboxSpec = { env: { GIT_TERMINAL_PROMPT: "0" }, egress: [], sidecars: [] }
 const request = (over: Partial<CreateRequest> = {}): CreateRequest => ({
   name: "sbx-api", image: { spec: IMAGE }, command: ["bash", "-c", "echo it's the runner"], spec: SPEC, cpu: 2, memoryMiB: 4096, timeoutSeconds: 86400, ...over,
@@ -77,7 +77,7 @@ const upload = (fake: FakeExe, vm: string) => fake.vm(vm).files
 describe("an image", () => {
   test("its steps become a script that runs them in order, with what ENV and WORKDIR set", () => {
     const script = buildScript({
-      base: "debian",
+      base: { registry: "debian" },
       steps: [
         { id: "late", order: 20, commands: ["RUN echo late"] },
         { id: "early", order: 10, commands: ["ENV NODE_ENV=production GREETING=\"hello world\"", "WORKDIR /srv/app", "RUN echo early && pwd"] },
@@ -94,7 +94,7 @@ describe("an image", () => {
   })
 
   test("an instruction it can't run in a VM is refused by name", () => {
-    expect(() => buildScript({ base: "debian", steps: [{ id: "x", order: 1, commands: ["COPY . /app"] }] })).toThrow('knows RUN, ENV and WORKDIR, not "COPY . /app"')
+    expect(() => buildScript({ base: { registry: "debian" }, steps: [{ id: "x", order: 1, commands: ["COPY . /app"] }] })).toThrow('knows RUN, ENV and WORKDIR, not "COPY . /app"')
   })
 
   test("is built once, in a VM that is then paused and found again by what it was built from", async () => {
@@ -191,7 +191,7 @@ describe("an image", () => {
     const fake = fakeExe()
     fake.vault.secrets.set("sbx-edge-ca", { SBX_CA_KEY: "key", SBX_CA_CERT: "cert" })
     const { service } = await provider({}, fake)
-    const side: SidecarSpec = { name: "edge", image: { base: "python:3.12-slim-bookworm", steps: [{ id: "edge", order: 1, commands: ["RUN pip install aiohttp"] }] }, command: ["python3", "/opt/sbx/edge.py"], env: {}, memoryMiB: 512, ports: [443] }
+    const side: SidecarSpec = { name: "edge", image: { base: { registry: "python:3.12-slim-bookworm" }, steps: [{ id: "edge", order: 1, commands: ["RUN pip install aiohttp"] }] }, command: ["python3", "/opt/sbx/edge.py"], env: {}, memoryMiB: 512, ports: [443] }
     await create(service, { spec: { ...SPEC, sidecars: [side] } })
     const made = fake.lobbyCalls.filter((c) => c.startsWith("new ") || c.startsWith("cp "))
     expect(made.map((c) => c.split(" ")[0])).toEqual(["new", "new", "cp", "cp"])
@@ -597,7 +597,7 @@ describe("egress header rules", () => {
 
 describe("a sidecar", () => {
   const edge: SidecarSpec = {
-    name: "edge", image: { base: "python:3.12-slim-bookworm", steps: [{ id: "edge", order: 1, commands: ["RUN pip install aiohttp"] }] },
+    name: "edge", image: { base: { registry: "python:3.12-slim-bookworm" }, steps: [{ id: "edge", order: 1, commands: ["RUN pip install aiohttp"] }] },
     command: ["python3", "/opt/sbx/edge.py"], env: { AWS_ROLE_ARN: "arn:aws:iam::1:role/r" }, secrets: ["sbx-edge-ca"], identityToken: true, memoryMiB: 512, ports: [443],
   }
   const withCa = () => {
@@ -973,7 +973,7 @@ describe("fast exe transport and isolation", () => {
     fake.vault.secrets.set("sbx-edge-ca", { SBX_CA_KEY: "k", SBX_CA_CERT: "c" })
     const side: SidecarSpec = {
       name: "edge",
-      image: { base: "python:3.12-slim-bookworm", steps: [{ id: "edge", order: 1, commands: ["RUN pip install aiohttp"] }] },
+      image: { base: { registry: "python:3.12-slim-bookworm" }, steps: [{ id: "edge", order: 1, commands: ["RUN pip install aiohttp"] }] },
       command: ["python3", "/opt/sbx/edge.py"],
       env: {},
       memoryMiB: 512,
