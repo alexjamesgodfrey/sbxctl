@@ -146,6 +146,7 @@ and dashes, 31 at most, unique across profiles.
 | `sbx version` | which sbxctl this is | `--json` |
 | `sbx skill show [config]` | this guide; `config` is the reference for the configuration | text |
 | `sbx skill status`, `sbx skill setup`, `sbx skill remove` | whether this guide's skill is installed in each coding agent; install it; remove it | `--json` |
+| `sbx uninstall [--dry-run]` | take sbx off this machine (the file the install script put there, and its PATH lines); the configuration and the sandboxes stay. Only when the person asks | `--json`: `{ removed, kept, dryRun }` |
 | `sbx doorman [--port N]` | a server that wakes sandboxes when their link is opened. Runs until stopped: not for a task | |
 | `sbx tui` | a screen for a person. Never run it | |
 

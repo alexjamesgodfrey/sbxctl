@@ -81,6 +81,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("agents", "read", "flag", "commands [--json]", "every command, with those of the profile's plugins"),
   command("agents", "read", "flag", "version [--json]", "which sbxctl this is"),
 
+  command("elsewhere", "change", "flag", "uninstall [--dry-run] [--json]", "take sbx off this machine, as the install script put it there; your configuration and sandboxes stay"),
   command("elsewhere", "serve", "no", "doorman [--port N]", "serve links that wake a sandbox when opened (on an always-on host)"),
 ]
 

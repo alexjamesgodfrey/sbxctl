@@ -257,7 +257,36 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     return 0
   }
 
-  const root = await loadRoot()
+  // What the install script put here, taken away again. It needs no configuration.
+  if (command === "uninstall") {
+    const v = values({ json: { type: "boolean" }, "dry-run": { type: "boolean" } }).values
+    const { uninstall } = await import("./uninstall.ts")
+    let done: Awaited<ReturnType<typeof uninstall>>
+    try {
+      done = uninstall({ dryRun: v["dry-run"] ?? false })
+    } catch (cause) {
+      throw fail(text(cause))
+    }
+    for (const path of done.removed) say(`${done.dryRun ? "would remove" : "removed"} ${path}`)
+    for (const path of done.kept) say(`kept ${path}`)
+    if (!done.dryRun) say(`to install it again: curl -fsSL https://sbxctl.dev/install | bash. To remove the configuration too: rm -rf ${CONFIG_DIR}`)
+    if (v.json) printJson(done)
+    return 0
+  }
+
+  let root: Root
+  try {
+    root = await loadRoot()
+  } catch (cause) {
+    // A command that is not sbx's own may be a plugin's, which only a configuration has. One that
+    // is neither is said to be unknown, not that the configuration is missing.
+    const own = [...new Set(COMMANDS.map((c) => c.name.split(" ")[0]!))]
+    if (!own.includes(command)) {
+      process.stderr.write(`${prog}: unknown command "${command}".${meant(command, own)} \`${prog} commands\` lists every command (a profile's plugins add more, and the configuration they come from did not load: ${text(cause).split("\n")[0]})\n`)
+      return 2
+    }
+    throw cause
+  }
   if (root.untrusted && command !== "ls" && !(command === "profile" && rest[0] === "ls")) {
     const changed = trustOf(root.untrusted) === "changed"
     throw fail(
