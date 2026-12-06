@@ -63,7 +63,7 @@ const machine = (o: { running?: boolean; platform?: string; opens?: boolean; unk
       name: "fake", description: "Fake team", app: "sbx", capabilities: new Set(),
       hasSecret: async () => false, putSecret: async () => {}, readSecret: async () => ({}), identity: async () => ({ issuer: "", audience: "", subjects: [], account: "" }),
     },
-    registry: { agents: o.agents ?? [CODEX, CLAUDE], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, network },
+    registry: { agents: o.agents ?? [CODEX, CLAUDE], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, network },
     say: (message) => void said.push(message),
     sandbox: { name, repo: null, branch: null, workdir: "/work/scratch", repos, firstBoot: false, kind: "dev", owner: "" },
     state: { get: () => ({}), set: () => {} },

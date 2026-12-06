@@ -13,6 +13,7 @@ import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import postProject from "./guest/post-project.sh" with { type: "text" }
 import postWelcome from "./guest/post-welcome.sh" with { type: "text" }
+import sessions from "./guest/sessions.py" with { type: "text" }
 import stop from "./guest/stop.sh" with { type: "text" }
 import confirmSource from "./t3confirm.swift" with { type: "text" }
 
@@ -195,6 +196,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     kind: "client",
     register: (ctx) => {
       ctx.registry.clientPorts.push({ name: "t3", port: PORT })
+      ctx.registry.sessionSources.push({ harness: "t3", command: "python3 /run/sbx/sessions.d/t3.py" })
     },
     image: () => [{ id: "t3", order: 40, commands: [`RUN npm i -g t3${pinned() ? `@${pinned()}` : ""} && t3 --version`] }],
     sandbox: () => ({ env: { T3CODE_SERVER_BROWSER_SANDBOX: "0" } }),
@@ -206,7 +208,10 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
         SBX_WELCOME_THREADS: (options.welcomeThreads ?? true) ? "1" : "0",
       },
       // For the first-boot threads: [{ name, provider, model? }].
-      files: [{ path: "/run/sbx/t3/agents.json", content: JSON.stringify(welcomed(ctx)) }],
+      files: [
+        { path: "/run/sbx/t3/agents.json", content: JSON.stringify(welcomed(ctx)) },
+        { path: "/run/sbx/sessions.d/t3.py", content: sessions },
+      ],
       steps: [
         { kind: "boot", order: 80, name: "t3", script: boot },
         { kind: "stop", order: 10, name: "t3", script: stop },

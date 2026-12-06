@@ -480,7 +480,7 @@ describe("the CLI, as an agent runs it", () => {
     // A command that is about no provider refuses the option.
     const ls = run("ls", "--provider", "two")
     expect([ls.code, ls.stderr]).toEqual([2, expect.stringContaining("sbx: ls takes no --provider")])
-   }, 30_000)
+  })
 
   test("--help on a command says how that command is used", () => {
     expect(sbx("profile", "settings", "--help").stdout).toBe("usage: sbx profile settings NAME [--json]\n  every setting, where it comes from, and which are yours to change\n")
@@ -496,7 +496,7 @@ describe("the CLI, as an agent runs it", () => {
     expect(sbx("run", "x", "--", "ls", "--help").stderr).toContain("no sandbox named x")
     // An option it does not have: the command's usage, not advice about dashes.
     expect(sbx("ls", "--jsno").stderr).toBe("sbx: Unknown option '--jsno'\nusage: sbx ls [--local] [--json]\n  all sandboxes, every profile (shared ones: everyone's)\n")
-   }, 30_000)
+  })
 
   test("a command that does not exist exits 2 and says what there is", () => {
     const unknown = sbx("lss")

@@ -18,6 +18,7 @@
  * (`register`), e.g. agents announce themselves there and clients such as T3 and Rex read them.
  */
 import type { Effect } from "effect"
+import type { SessionSource } from "./knowledge.ts"
 
 // ---------------------------------------------------------------- capabilities
 
@@ -242,6 +243,8 @@ export const lendSocket = (lend: string, account: string) => `/run/sbx-lend/${le
 
 export interface Registry {
   agents: AgentInfo[]
+  /** Where each harness keeps its sessions, for whoever stores them (plugins/sessions). */
+  sessionSources: SessionSource[]
   /** MCP servers for the agents (see McpServer). Also given to guest steps as /run/sbx/mcp.json. */
   mcpServers: McpServer[]
   /** What people's own machines lend to their sandboxes (see Lend). */
@@ -362,8 +365,6 @@ export interface ProfileContext {
     readonly base: string
     /** The base profile's directory on the broker host: your own setup scripts. */
     readonly dir: string
-    /** The repo (its directory under /work) whose own .sbxctl/setup.sh runs in the sandboxes. */
-    readonly ownSetup?: string
     /**
      * Where this machine keeps what it read back from the provider (a certificate, say). A
      * profile can have several providers, each with secrets of its own, so what is kept of one

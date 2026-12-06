@@ -135,13 +135,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const provider = yield* SandboxProvider
     const settings = profile.settings
     const plugins: ReadonlyArray<SandboxPlugin> = [base(), ...profile.plugins]
-    const registry: Registry = { agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }
+    const registry: Registry = { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }
     // The profile's own provider, or another one a sandbox of it can be made on (config.ts, onProvider).
     const own = providersOf(profile)[0]!.name === provider.name
-    // The repo whose config the person trusted: the one that defines the profile, or the main repo
-    // of one imported from that repo's config (sandbox.repo_setup).
-    const trustedRepo = profile.repo ? (originOf(profile.repo) ?? settings.repo) : settings.repoSetup ? settings.repo : undefined
-    const ownSetup = trustedRepo ? repoDirname(repoUrl(trustedRepo)) : ""
     const pctx: ProfileContext = {
       profile: {
         name: profile.name,
@@ -149,7 +145,6 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         dir: profile.dir,
         providerDir: own ? profile.dir : join(profile.dir, "providers", provider.name),
         flags: own ? `-p ${profile.base}` : `-p ${profile.base} --provider ${provider.name}`,
-        ...(ownSetup ? { ownSetup } : {}),
       },
       settings,
       provider: {
@@ -169,6 +164,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     /** For a shared profile: its state provider, where everyone's sandboxes are kept (see shared.ts). */
     const sharing = makeSharing(profile.state, store, profile)
+    // The repo whose config the person trusted: the one that defines the profile, or the main repo
+    // of one imported from that repo's config (sandbox.repo_setup).
+    const trustedRepo = profile.repo ? (originOf(profile.repo) ?? settings.repo) : settings.repoSetup ? settings.repo : undefined
+    const ownSetup = trustedRepo ? repoDirname(repoUrl(trustedRepo)) : ""
     /** The engine's own notes on a sandbox, next to the plugins' in the state database. */
     const notes = (name: string) => store.plugin(name, "core")
 

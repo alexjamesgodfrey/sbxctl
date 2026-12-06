@@ -1,0 +1,427 @@
+/**
+ * Sessions in the knowledge store: the layout, the stores (a directory, an S3 bucket), what the
+ * sessions plugin stores from the harnesses' own exporters, how it is listed, searched, read and
+ * restored, and what a sandbox is handed. The exporters and the MCP server run inside a sandbox;
+ * here they run under this machine's python3 on files in a temp directory.
+ */
+import { afterAll, describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { allEntries, indexKey, part, readIndex, repoKey } from "../src/core/knowledge.ts"
+import type { CommandContext, GuestContribution, Instance, ProfileContext, Registry, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
+import { localStore } from "../src/knowledge/local.ts"
+import { s3Store } from "../src/knowledge/s3.ts"
+import { antigravity } from "../src/plugins/antigravity/index.ts"
+import { claude } from "../src/plugins/claude/index.ts"
+import { codex } from "../src/plugins/codex/index.ts"
+import { opencode } from "../src/plugins/opencode/index.ts"
+import { sessions } from "../src/plugins/sessions/index.ts"
+import { t3 } from "../src/plugins/t3/index.ts"
+
+const TMP = mkdtempSync(join(tmpdir(), "sbx-sessions-test-"))
+afterAll(() => rmSync(TMP, { recursive: true, force: true }))
+let n = 0
+const dir = () => join(TMP, `d${++n}`)
+const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } })
+const REPO = "https://github.com/acme/app"
+const HEAD = "0123456789abcdef0123456789abcdef01234567"
+const hasPython = spawnSync("python3", ["--version"]).status === 0
+
+describe("the layout", () => {
+  test("a repo is on top, by its GitHub name; another host goes before the owner; no repo has a place too", () => {
+    expect(repoKey("https://github.com/acme/app")).toBe("acme/app")
+    expect(repoKey("https://github.com/acme/app.git")).toBe("acme/app")
+    expect(repoKey("git@github.com:acme/app.git")).toBe("acme/app")
+    expect(repoKey("https://gitlab.com/acme/team/app")).toBe("gitlab.com_acme_team/app")
+    expect(repoKey(null)).toBe("_none/_none")
+    expect(repoKey("nonsense")).toBe("_none/_none")
+    expect(indexKey("acme/app", "ana-gh", "sessions", "api")).toBe("v1/repos/acme/app/people/ana-gh/sessions/_index/api.jsonl")
+    // Names from outside (a sandbox, a session id) are made safe before they are part of a key.
+    expect(part("../../etc")).toBe("__.._etc")
+    expect(indexKey("acme/app", "ana", "sessions", "a/b")).toBe("v1/repos/acme/app/people/ana/sessions/_index/a_b.jsonl")
+  })
+})
+
+describe("a knowledge store that is a directory", () => {
+  test("keeps text by key, lists by prefix, and has nothing where nothing was put", async () => {
+    const root = dir()
+    const store = localStore({ path: root })
+    expect(await store.get("v1/repos/acme/app/people/ana/sessions/_index/api.jsonl")).toBeNull()
+    expect(await store.list("v1/repos/")).toEqual([])
+    await store.put("v1/repos/acme/app/people/ana/sessions/_index/api.jsonl", "one\n")
+    await store.put("v1/repos/acme/app/people/ana/sessions/items/api/claude/s1/transcript.md", "hello")
+    await store.put("v1/repos/acme/web/people/bo/notes/_index/laptop.jsonl", "two\n")
+    expect(readFileSync(join(root, "v1/repos/acme/app/people/ana/sessions/_index/api.jsonl"), "utf8")).toBe("one\n")
+    expect((await store.list("v1/repos/acme/app/people/")).length).toBe(2)
+    expect((await store.list("v1/repos/")).length).toBe(3)
+    expect(store.description).toContain(root)
+  })
+
+  test("a key cannot leave the directory", async () => {
+    const store = localStore({ path: dir() })
+    for (const key of ["../x", "/etc/passwd", "v1//x", "v1/../../x", ""]) expect(store.put(key, "x")).rejects.toThrow("not a key")
+  })
+})
+
+describe("a knowledge store that is an S3 bucket", () => {
+  /** An `aws` that keeps objects in memory: `s3 sync` down writes them as files, `s3 cp -` up takes stdin. */
+  const bucket = (objects: Record<string, string> = {}, fail?: string) => {
+    const calls: string[][] = []
+    const run = async (_command: string, args: ReadonlyArray<string>, options?: { input?: string }) => {
+      calls.push([...args])
+      if (fail) return { code: 255, stdout: "", stderr: fail, timedOut: false }
+      if (args[1] === "sync") {
+        for (const [key, body] of Object.entries(objects)) {
+          const file = join(dirname(args[3]!), key)
+          mkdirSync(dirname(file), { recursive: true })
+          writeFileSync(file, body)
+        }
+      } else if (args[1] === "cp") objects[args[3]!.replace("s3://team-knowledge/", "")] = options?.input ?? ""
+      return { code: 0, stdout: "", stderr: "", timedOut: false }
+    }
+    return { run: run as never, calls, objects }
+  }
+
+  test("reads through a copy brought up to date once, and writes to the bucket and the copy", async () => {
+    const aws = bucket({ "v1/repos/acme/app/people/bo/sessions/_index/web.jsonl": "theirs\n" })
+    const store = s3Store({ bucket: "team-knowledge", region: "eu-west-1", profile: "work" }, { run: aws.run, dir: dir() })
+    expect(store.description).toBe("S3 bucket team-knowledge (eu-west-1)")
+    expect(await store.get("v1/repos/acme/app/people/bo/sessions/_index/web.jsonl")).toBe("theirs\n")
+    expect(await store.list("v1/repos/")).toEqual(["v1/repos/acme/app/people/bo/sessions/_index/web.jsonl"])
+    await store.put("v1/repos/acme/app/people/ana/sessions/_index/api.jsonl", "mine\n")
+    expect(aws.objects["v1/repos/acme/app/people/ana/sessions/_index/api.jsonl"]).toBe("mine\n")
+    expect(await store.get("v1/repos/acme/app/people/ana/sessions/_index/api.jsonl")).toBe("mine\n")
+    expect(aws.calls.filter((c) => c[1] === "sync").length).toBe(1)
+    expect(aws.calls[0]!.slice(0, 3)).toEqual(["s3", "sync", "s3://team-knowledge/v1/"])
+    for (const call of aws.calls) expect(call.slice(-4)).toEqual(["--region", "eu-west-1", "--profile", "work"])
+  })
+
+  test("says what to do when AWS is signed out, and refuses a name that is no bucket", async () => {
+    const store = s3Store({ bucket: "team-knowledge" }, { run: bucket({}, "Your session has expired. Please reauthenticate").run, dir: dir() })
+    expect(store.list("v1/")).rejects.toThrow(/could not read S3 bucket team-knowledge \(us-west-2\): Your session has expired.*Sign in to AWS/)
+    expect(() => s3Store({ bucket: "" })).toThrow("bucket is the name of an S3 bucket")
+    expect(() => s3Store({ bucket: "s3://x/y" })).toThrow("bucket is the name of an S3 bucket")
+  })
+})
+
+/** A sandbox whose harnesses print `out[harness]`; it records what each command was given. */
+const sandbox = (out: Record<string, object[] | null>, restore: Record<string, string> = {}) => {
+  const asked: Record<string, unknown> = {}
+  const said: string[] = []
+  const reg = registry()
+  for (const harness of Object.keys(out)) reg.sessionSources.push({ harness, command: `export ${harness}`, ...(restore[harness] ? { restore: `restore ${harness}` } : {}) })
+  const instance = {
+    exec: async (command: string, options?: { stdin?: string }) => {
+      if (command.startsWith("git -C ")) return { code: 0, stdout: `${HEAD}\n`, stderr: "" }
+      if (command.startsWith("export ")) {
+        const harness = command.replace("export ", "")
+        asked[harness] = JSON.parse(options?.stdin ?? "{}")
+        const lines = out[harness]
+        return lines === null ? { code: 1, stdout: "", stderr: "python3: not found" } : { code: 0, stdout: lines!.map((l) => JSON.stringify(l)).join("\n") + "\nnot json\n", stderr: "" }
+      }
+      asked[command.split(" ")[0] === "restore" ? command : command.includes("receive.py") ? "handed" : "written"] = command.includes("cat >") ? { command, text: options?.stdin } : JSON.parse(options?.stdin ?? "{}")
+      return { code: 0, stdout: command.startsWith("restore ") ? `${restore[command.replace("restore ", "")]}\n` : "1\n", stderr: "" }
+    },
+  } as unknown as Instance
+  const ctx = (over: Record<string, unknown> = {}) =>
+    ({ profile: { name: "work" }, registry: reg, say: (m: string) => said.push(m), sandbox: { name: "api", owner: "", repo: REPO, branch: "main", workdir: "/work/app", firstBoot: false, ...over } }) as unknown as SandboxContext
+  return { instance, ctx, asked, said }
+}
+
+/** Run one of the plugin's commands, with what it printed. */
+const command = async (plugin: SandboxPlugin, name: string, positionals: string[] = [], values: Record<string, unknown> = {}, open: CommandContext["open"] = async () => null) => {
+  const printed: string[] = []
+  const log = console.log
+  console.log = (...args: unknown[]) => void printed.push(args.join(" "))
+  try {
+    await plugin.commands!.find((c) => c.name === name)!.run({ say: (m: string) => printed.push(m), open } as unknown as CommandContext, { values, positionals })
+  } finally {
+    console.log = log
+  }
+  return printed.join("\n")
+}
+const made = (store = localStore({ path: dir() }), inSandbox = true) => ({ store, plugin: sessions({ store, person: async () => "ana-gh", inSandbox }) })
+
+describe("the sessions plugin", () => {
+  test("stores what each harness has, under the repo and the person, and asks only for what is new", async () => {
+    const { store, plugin } = made()
+    const box = sandbox({
+      claude: [{ id: "s1", title: "Fix the  login\nbug", updatedAt: "2026-12-01T10:00:00Z", createdAt: "2026-12-01T09:00:00Z", cwd: "/work/app", transcript: "## User\n\nthe login is broken\n", native: "{}\n" }],
+      t3: [{ id: "mcp:1/2", title: "", updatedAt: "2026-12-02T10:00:00Z", transcript: "[user]\nhello world\n" }, { id: "empty", transcript: "" }],
+    })
+    await plugin.beforeSleep!(box.ctx(), box.instance)
+    expect(box.asked).toEqual({ claude: {}, t3: {} })
+    expect(box.said).toEqual(["sessions: stored 2 from api (claude 1, t3 1)"])
+    const at = "v1/repos/acme/app/people/ana-gh/sessions/items/api"
+    const entries = await readIndex(store, "acme/app", "ana-gh", "sessions", "api")
+    expect(entries).toEqual([
+      {
+        v: 1, folder: "sessions", id: "s1", repo: "acme/app", person: "ana-gh", source: "api", title: "Fix the login bug", createdAt: "2026-12-01T09:00:00Z", updatedAt: "2026-12-01T10:00:00Z",
+        bodyKey: `${at}/claude/s1/transcript.md`,
+        extra: { harness: "claude", profile: "work", branch: "main", commit: HEAD, cwd: "/work/app", nativeKey: `${at}/claude/s1/native` },
+      },
+      {
+        v: 1, folder: "sessions", id: "mcp:1/2", repo: "acme/app", person: "ana-gh", source: "api", title: "mcp:1/2", updatedAt: "2026-12-02T10:00:00Z",
+        bodyKey: `${at}/t3/mcp:1_2/transcript.md`,
+        extra: { harness: "t3", profile: "work", branch: "main", commit: HEAD },
+      },
+    ])
+    expect(await store.get(entries[0]!.bodyKey)).toBe("## User\n\nthe login is broken\n")
+    expect(await store.get(`${at}/claude/s1/native`)).toBe("{}\n")
+
+    // The next time each harness is told what is stored, and a changed session replaces its entry.
+    const later = sandbox({ claude: [{ id: "s1", title: "Fix the login bug", updatedAt: "2026-12-03T10:00:00Z", transcript: "## User\n\nthe login is broken\n\n## Claude\n\nfixed\n" }], t3: [] })
+    await plugin.ready!(later.ctx(), later.instance, { pair: false, open: false })
+    expect(later.asked.claude).toEqual({ s1: "2026-12-01T10:00:00Z" })
+    expect(later.asked.t3).toEqual({ "mcp:1/2": "2026-12-02T10:00:00Z" })
+    const after = await readIndex(store, "acme/app", "ana-gh", "sessions", "api")
+    expect(after.map((e) => `${e.id} ${e.updatedAt}`)).toEqual(["s1 2026-12-03T10:00:00Z", "mcp:1/2 2026-12-02T10:00:00Z"])
+    expect(await store.get(after[0]!.bodyKey)).toContain("fixed")
+  })
+
+  test("someone else's sandbox is stored under them; a sandbox with no repo has its place; a failing harness is said", async () => {
+    const { store, plugin } = made()
+    const theirs = sandbox({ codex: null, claude: [{ id: "s1", updatedAt: "2026-12-01T10:00:00Z", transcript: "t" }] })
+    await plugin.beforeSleep!(theirs.ctx({ owner: "Bo", repo: null }), theirs.instance)
+    expect(theirs.said).toEqual(["sessions: could not read codex's (python3: not found)", "sessions: stored 1 from api (claude 1)"])
+    expect([...(await store.list("v1/"))].sort()).toEqual(["v1/repos/_none/_none/people/bo/sessions/_index/api.jsonl", "v1/repos/_none/_none/people/bo/sessions/items/api/claude/s1/transcript.md"])
+    // Nothing new: nothing is written and nothing is said.
+    const quiet = sandbox({ claude: [] })
+    await plugin.beforeSleep!(quiet.ctx(), quiet.instance)
+    expect(quiet.said).toEqual([])
+  })
+
+  test("a sandbox you made is handed what is stored about its repo, anyone's, and no other repo's", async () => {
+    const { store, plugin } = made()
+    const api = sandbox({ claude: [{ id: "aaa-1", title: "Login bug", updatedAt: "2026-12-01T10:00:00Z", transcript: "the login page throws\n" }] })
+    await plugin.beforeSleep!(api.ctx(), api.instance)
+    const web = sandbox({ codex: [{ id: "bbb-2", title: "Dark mode", updatedAt: "2026-12-02T10:00:00Z", transcript: "add a dark mode toggle\n" }] })
+    await plugin.beforeSleep!(web.ctx({ name: "web", owner: "bo" }), web.instance)
+    const other = sandbox({ codex: [{ id: "ccc-3", title: "Elsewhere", updatedAt: "2026-12-03T10:00:00Z", transcript: "another repo\n" }] })
+    await plugin.beforeSleep!(other.ctx({ name: "docs", repo: "https://github.com/acme/docs" }), other.instance)
+
+    // A new sandbox has no sessions to read out yet, and is handed the repo's.
+    const fresh = sandbox({ claude: [{ id: "never", updatedAt: "x", transcript: "t" }] })
+    await plugin.ready!(fresh.ctx({ name: "new", firstBoot: true }), fresh.instance, { pair: false, open: false })
+    expect(fresh.asked.claude).toBeUndefined()
+    const handed = fresh.asked.handed as { files: Record<string, string> }
+    expect(Object.keys(handed.files).sort()).toEqual(["ana-gh/api/claude/aaa-1.md", "bo/web/codex/bbb-2.md", "index.jsonl"])
+    expect(handed.files["index.jsonl"]!.trim().split("\n").map((l) => JSON.parse(l))).toEqual([
+      { id: "bbb-2", title: "Dark mode", harness: "codex", sandbox: "web", person: "bo", updatedAt: "2026-12-02T10:00:00Z", file: "bo/web/codex/bbb-2.md" },
+      { id: "aaa-1", title: "Login bug", harness: "claude", sandbox: "api", person: "ana-gh", updatedAt: "2026-12-01T10:00:00Z", file: "ana-gh/api/claude/aaa-1.md" },
+    ])
+    // Not into someone else's sandbox, not without a repo, and not when turned off.
+    const theirs = sandbox({})
+    await plugin.ready!(theirs.ctx({ owner: "bo" }), theirs.instance, { pair: false, open: false })
+    await plugin.ready!(theirs.ctx({ repo: null }), theirs.instance, { pair: false, open: false })
+    expect(theirs.asked.handed).toBeUndefined()
+    const off = sandbox({})
+    await made(store, false).plugin.ready!(off.ctx(), off.instance, { pair: false, open: false })
+    expect(off.asked.handed).toBeUndefined()
+
+    // The agents get an MCP server over those files, unless nothing is put in sandboxes.
+    const reg = registry()
+    plugin.register!({ registry: reg } as unknown as ProfileContext)
+    expect(reg.mcpServers).toEqual([{ name: "sessions", command: "python3", args: ["/run/sbx/sessions/mcp.py"] }])
+    const none = registry()
+    made(store, false).plugin.register!({ registry: none } as unknown as ProfileContext)
+    expect(none.mcpServers).toEqual([])
+  })
+
+  test("lists, searches and shows what is stored, from every repo, person and sandbox", async () => {
+    const { store, plugin } = made()
+    const api = sandbox({ claude: [{ id: "aaa-1", title: "Login bug", updatedAt: "2026-12-01T10:00:00Z", transcript: "## User\n\nthe login page throws a TypeError on submit\n" }] })
+    await plugin.beforeSleep!(api.ctx(), api.instance)
+    const web = sandbox({ codex: [{ id: "bbb-2", title: "Dark mode", updatedAt: "2026-12-02T10:00:00Z", transcript: "## User\n\nadd a dark mode toggle\n" }] })
+    await plugin.beforeSleep!(web.ctx({ name: "web", owner: "bo", repo: "https://github.com/acme/site" }), web.instance)
+    expect((await allEntries(store, "sessions")).map((e) => `${e.repo}/${e.person}/${e.source}/${e.id}`)).toEqual(["acme/site/bo/web/bbb-2", "acme/app/ana-gh/api/aaa-1"])
+    expect((await allEntries(store, "sessions", "acme/app")).map((e) => e.id)).toEqual(["aaa-1"])
+
+    const listed = JSON.parse(await command(plugin, "sessions ls", [], { json: true }))
+    expect(listed.sessions).toEqual([
+      { id: "bbb-2", title: "Dark mode", harness: "codex", sandbox: "web", person: "bo", repo: "acme/site", updatedAt: "2026-12-02T10:00:00Z", branch: "main", commit: HEAD },
+      { id: "aaa-1", title: "Login bug", harness: "claude", sandbox: "api", person: "ana-gh", repo: "acme/app", updatedAt: "2026-12-01T10:00:00Z", branch: "main", commit: HEAD },
+    ])
+    const ids = async (values: Record<string, unknown>) => JSON.parse(await command(plugin, "sessions ls", [], { json: true, ...values })).sessions.map((s: { id: string }) => s.id)
+    expect(await ids({ harness: "claude" })).toEqual(["aaa-1"])
+    expect(await ids({ repo: "acme/site" })).toEqual(["bbb-2"])
+    expect(await ids({ person: "bo" })).toEqual(["bbb-2"])
+    expect(await command(plugin, "sessions ls", [], { sandbox: "nowhere" })).toBe("no sessions")
+
+    const found = JSON.parse(await command(plugin, "sessions search", ["typeerror", "LOGIN"], { json: true }))
+    expect(found.sessions.map((s: { id: string }) => s.id)).toEqual(["aaa-1"])
+    expect(found.sessions[0].snippet).toContain("throws a TypeError on submit")
+    expect(JSON.parse(await command(plugin, "sessions search", ["toggle"], { json: true, repo: "acme/app" })).sessions).toEqual([])
+
+    expect(await command(plugin, "sessions show", ["bbb"])).toBe("## User\n\nadd a dark mode toggle\n")
+    expect(JSON.parse(await command(plugin, "sessions show", ["aaa-1"], { json: true })).transcript).toContain("TypeError")
+    expect(command(plugin, "sessions show", ["zzz"])).rejects.toThrow("no stored session zzz")
+    expect(command(plugin, "sessions search")).rejects.toThrow("say what to look for")
+  })
+
+  test("sync is for a sandbox that is awake, and says so for one that is asleep", async () => {
+    const { store, plugin } = made()
+    expect(command(plugin, "sessions sync", ["api"])).rejects.toThrow("api is asleep")
+    const box = sandbox({ t3: [{ id: "t1", updatedAt: "2026-12-01T10:00:00Z", transcript: "hi" }] })
+    const out = JSON.parse(await command(plugin, "sessions sync", ["api"], { json: true }, async () => ({ ctx: box.ctx(), instance: box.instance })))
+    expect(out).toEqual({ sandbox: "api", store: store.description, stored: { t3: 1 }, handedOver: 1 })
+  })
+
+  test("restore: a harness that can take a session back is given its own record; any other gets the transcript as a file", async () => {
+    const { plugin } = made()
+    const box = sandbox(
+      { claude: [{ id: "s1", title: "Login", updatedAt: "2026-12-01T10:00:00Z", transcript: "## User\n\nlogin\n", native: "{\"a\":1}\n" }], t3: [{ id: "t1", title: "Thread", updatedAt: "2026-12-02T10:00:00Z", transcript: "[user]\nhi\n" }] },
+      { claude: "in /work/app: claude --resume s1" },
+    )
+    await plugin.beforeSleep!(box.ctx(), box.instance)
+    const open = async () => ({ ctx: box.ctx({ name: "new", workdir: "/work/app" }), instance: box.instance })
+    expect(JSON.parse(await command(plugin, "sessions restore", ["s1", "new"], { json: true }, open))).toMatchObject({ id: "s1", into: "new", how: "resumable", next: "in /work/app: claude --resume s1" })
+    expect(box.asked["restore claude"]).toEqual({ id: "s1", cwd: "/work/app", native: "{\"a\":1}\n" })
+    expect(JSON.parse(await command(plugin, "sessions restore", ["t1", "new"], { json: true }, open))).toMatchObject({ how: "transcript", next: "its transcript is at /var/lib/sbx/knowledge/restored/t3-t1.md in new: start a new session and have the agent read it" })
+    expect(box.asked.written).toEqual({ command: "mkdir -p /var/lib/sbx/knowledge/restored && cat > '/var/lib/sbx/knowledge/restored/t3-t1.md' && chmod 644 '/var/lib/sbx/knowledge/restored/t3-t1.md'", text: "[user]\nhi\n" })
+    expect(command(plugin, "sessions restore", ["s1", "new"])).rejects.toThrow("new is asleep")
+    expect(command(plugin, "sessions restore", ["s1"], {}, open)).rejects.toThrow("say into which sandbox")
+  })
+})
+
+describe("the harnesses say where their sessions are", () => {
+  const sources = (plugin: SandboxPlugin) => {
+    const reg = registry()
+    plugin.register!({ registry: reg } as unknown as ProfileContext)
+    const files = (plugin.guest!({ registry: reg, sandbox: { name: "api", owner: "" } } as never) as GuestContribution).files ?? []
+    return { sources: reg.sessionSources, script: (path: string) => files.find((f) => f.path === path)!.content }
+  }
+  const python = (script: string, input: object, env: Record<string, string>) => {
+    const done = spawnSync("python3", ["-c", script], { input: JSON.stringify(input), env: { PATH: process.env.PATH ?? "", ...env }, encoding: "utf8" })
+    if (done.status !== 0) throw new Error(done.stderr)
+    return done.stdout
+  }
+  const lines = (out: string) => out.split("\n").filter(Boolean).map((l) => JSON.parse(l))
+  const stamp = (file: string) => utimesSync(file, new Date("2026-12-01T10:00:00Z"), new Date("2026-12-01T10:00:00Z"))
+
+  test("each registers commands that the files it adds can run; the sessions plugin names none of them", () => {
+    const all = [[claude(), "claude", true], [codex(), "codex", false], [opencode(), "opencode", true], [antigravity(), "antigravity", false], [t3({}, { desktopVersion: () => "" }), "t3", false]] as const
+    for (const [plugin, harness, restores] of all) {
+      const got = sources(plugin)
+      expect(got.sources).toEqual([{ harness, command: `python3 /run/sbx/sessions.d/${harness}.py`, ...(restores ? { restore: `python3 /run/sbx/sessions.d/${harness}-restore.py` } : {}) }])
+      expect(got.script(`/run/sbx/sessions.d/${harness}.py`)).toContain("json.load(sys.stdin)")
+      if (restores) expect(got.script(`/run/sbx/sessions.d/${harness}-restore.py`)).toContain('got["native"]')
+    }
+    expect(readFileSync(join(import.meta.dir, "../src/plugins/sessions/index.ts"), "utf8")).not.toMatch(/\.claude|\.codex|opencode|antigravity|thread list/)
+  })
+
+  test.skipIf(!hasPython)("Claude Code: what was said, without tool calls; nothing that is already stored; and a session put back where it resumes", () => {
+    const home = dir()
+    mkdirSync(join(home, ".claude/projects/-work-app"), { recursive: true })
+    const file = join(home, ".claude/projects/-work-app/s1.jsonl")
+    const raw =
+      [
+        { type: "custom-title", customTitle: "Login bug", sessionId: "s1" },
+        { type: "user", message: { role: "user", content: "the login is broken" }, timestamp: "2026-12-01T09:00:00Z", cwd: "/work/app" },
+        { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Looking." }, { type: "tool_use", name: "Bash", input: { command: "secret-thing" } }] } },
+        { type: "user", message: { role: "user", content: [{ type: "tool_result", content: "tool output" }] } },
+        { type: "assistant", isSidechain: true, message: { role: "assistant", content: "a subagent's aside" } },
+        { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Fixed." }] } },
+      ].map((l) => JSON.stringify(l)).join("\n") + "\nnot json\n"
+    writeFileSync(file, raw)
+    stamp(file)
+    const script = sources(claude()).script("/run/sbx/sessions.d/claude.py")
+    expect(lines(python(script, {}, { SBX_SESSION_HOMES: home }))).toEqual([
+      { id: "s1", title: "Login bug", updatedAt: "2026-12-01T10:00:00Z", createdAt: "2026-12-01T09:00:00Z", cwd: "/work/app", transcript: "## User\n\nthe login is broken\n\n## Claude\n\nLooking.\n\n## Claude\n\nFixed.\n", native: raw },
+    ])
+    expect(lines(python(script, { s1: "2026-12-01T10:00:00Z" }, { SBX_SESSION_HOMES: home }))).toEqual([])
+
+    const elsewhere = dir()
+    const said = python(sources(claude()).script("/run/sbx/sessions.d/claude-restore.py"), { id: "s1", cwd: "/work/my.app", native: raw }, { SBX_SESSION_HOME: elsewhere })
+    expect(said.trim()).toBe("in /work/my.app: claude --resume s1")
+    expect(readFileSync(join(elsewhere, ".claude/projects/-work-my-app/s1.jsonl"), "utf8")).toBe(raw)
+  })
+
+  test.skipIf(!hasPython)("Codex: the same, by the session's own id, without what Codex puts in the person's mouth", () => {
+    const home = dir()
+    mkdirSync(join(home, ".codex/sessions/2026/12/01"), { recursive: true })
+    const file = join(home, ".codex/sessions/2026/12/01/rollout-2026-12-01T09-00-00-abc.jsonl")
+    const message = (role: string, text: string) => ({ type: "response_item", payload: { type: "message", role, content: [{ type: role === "assistant" ? "output_text" : "input_text", text }] } })
+    writeFileSync(
+      file,
+      [
+        { type: "session_meta", timestamp: "2026-12-01T09:00:00Z", payload: { id: "abc", cwd: "/work/app", timestamp: "2026-12-01T09:00:00Z" } },
+        message("developer", "be careful"),
+        message("user", "<environment_context>cwd</environment_context>"),
+        message("user", "add a dark mode toggle"),
+        { type: "response_item", payload: { type: "function_call", name: "shell" } },
+        message("assistant", "Done."),
+      ].map((l) => JSON.stringify(l)).join("\n") + "\n",
+    )
+    stamp(file)
+    const script = sources(codex()).script("/run/sbx/sessions.d/codex.py")
+    expect(lines(python(script, {}, { SBX_SESSION_HOMES: home }))).toEqual([
+      { id: "abc", title: "add a dark mode toggle", updatedAt: "2026-12-01T10:00:00Z", createdAt: "2026-12-01T09:00:00Z", cwd: "/work/app", transcript: "## User\n\nadd a dark mode toggle\n\n## Codex\n\nDone.\n" },
+    ])
+    expect(lines(python(script, { abc: "2026-12-01T10:00:00Z" }, { SBX_SESSION_HOMES: home }))).toEqual([])
+    expect(existsSync(file)).toBe(true)
+  })
+
+  test.skipIf(!hasPython)("Antigravity: from its own log of a conversation, the person's and the model's words", () => {
+    const root = dir()
+    const file = join(root, "brain/conv-1/.system_generated/logs/transcript.jsonl")
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(
+      file,
+      [
+        { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", created_at: "2026-12-01T09:00:00Z", content: "<USER_REQUEST>\nwhy is the build slow\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnot theirs\n</ADDITIONAL_METADATA>" },
+        { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", thinking: "private", tool_calls: [{ name: "run", args: {} }] },
+        { step_index: 2, source: "SYSTEM", type: "GENERIC", content: "tool output" },
+        { step_index: 3, source: "MODEL", type: "GENERIC", content: "The cache is cold." },
+      ].map((l) => JSON.stringify(l)).join("\n") + "\n",
+    )
+    stamp(file)
+    const script = sources(antigravity()).script("/run/sbx/sessions.d/antigravity.py")
+    expect(lines(python(script, {}, { SBX_SESSION_ROOTS: root }))).toEqual([
+      { id: "conv-1", title: "why is the build slow", updatedAt: "2026-12-01T10:00:00Z", createdAt: "2026-12-01T09:00:00Z", transcript: "## User\n\nwhy is the build slow\n\n## Antigravity\n\nThe cache is cold.\n" },
+    ])
+    expect(lines(python(script, { "conv-1": "2026-12-01T10:00:00Z" }, { SBX_SESSION_ROOTS: root }))).toEqual([])
+  })
+})
+
+describe.skipIf(!hasPython)("inside a sandbox", () => {
+  const files = (sessions({ store: localStore({ path: dir() }) }).guest!({} as never) as GuestContribution).files!
+  const script = (name: string) => files.find((f) => f.path === `/run/sbx/sessions/${name}`)!.content
+  const at = dir()
+  const env = { PATH: process.env.PATH ?? "", SBX_SESSIONS_DIR: join(at, "sessions") }
+
+  test("what is handed over replaces what was there, and nothing lands outside", () => {
+    const give = (given: Record<string, string>) => spawnSync("python3", ["-c", script("receive.py")], { input: JSON.stringify({ files: given }), env, encoding: "utf8" })
+    expect(give({ "old/x.md": "old", "index.jsonl": "" }).status).toBe(0)
+    const index = [
+      { id: "aaa-1", title: "Login bug", harness: "claude", sandbox: "api", person: "ana", updatedAt: "2026-12-01T10:00:00Z", file: "ana/api/claude/aaa-1.md" },
+      { id: "bbb-2", title: "Dark mode", harness: "codex", sandbox: "web", person: "bo", updatedAt: "2026-12-02T10:00:00Z", file: "bo/web/codex/bbb-2.md" },
+    ]
+    const done = give({ "ana/api/claude/aaa-1.md": "the login page throws a TypeError on submit", "bo/web/codex/bbb-2.md": "add a dark mode toggle", "../../escape.md": "no", "index.jsonl": index.map((e) => JSON.stringify(e)).join("\n") + "\n" })
+    expect(done.status).toBe(0)
+    expect(existsSync(join(at, "sessions/old/x.md"))).toBe(false)
+    expect(readFileSync(join(at, "sessions/bo/web/codex/bbb-2.md"), "utf8")).toBe("add a dark mode toggle")
+    expect(existsSync(join(at, "escape.md"))).toBe(false)
+  })
+
+  test("the MCP server answers an agent: its tools, a search, a session, and an error for what it does not know", () => {
+    const ask = [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } },
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { jsonrpc: "2.0", id: 2, method: "tools/list" },
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "search_sessions", arguments: { query: "typeerror login" } } },
+      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "read_session", arguments: { id: "bbb" } } },
+      { jsonrpc: "2.0", id: 5, method: "resources/list" },
+    ]
+    const done = spawnSync("python3", ["-c", script("mcp.py")], { input: ask.map((a) => JSON.stringify(a)).join("\n") + "\n", env, encoding: "utf8" })
+    const replies = done.stdout.trim().split("\n").map((l) => JSON.parse(l))
+    expect(replies.map((r) => r.id)).toEqual([1, 2, 3, 4, 5])
+    expect(replies[0].result).toMatchObject({ protocolVersion: "2025-06-18", serverInfo: { name: "sbx-sessions" } })
+    expect(replies[1].result.tools.map((t: { name: string }) => t.name)).toEqual(["search_sessions", "read_session"])
+    expect(JSON.parse(replies[2].result.content[0].text)).toEqual([{ id: "aaa-1", title: "Login bug", harness: "claude", sandbox: "api", person: "ana", updatedAt: "2026-12-01T10:00:00Z", snippet: "the login page throws a TypeError on submit" }])
+    expect(JSON.parse(replies[3].result.content[0].text)).toMatchObject({ id: "bbb-2", transcript: "add a dark mode toggle", truncated: false })
+    expect(replies[4].error.code).toBe(-32601)
+  })
+})

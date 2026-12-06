@@ -438,6 +438,7 @@ and read in any later hook:
 
 | Field | Written by | Read by |
 | --- | --- | --- |
+| `sessionSources` | claude, codex, opencode, antigravity, t3 | sessions: each is `{ harness, command, restore? }`, a command that runs in the sandbox and prints the harness's sessions (see `SessionSource` in [src/core/knowledge.ts](../src/core/knowledge.ts)) |
 | `agents` | claude, codex, antigravity, opencode | t3 (a T3 provider and a first-boot thread per agent), rex (a pane per agent in the first-boot layout). Also given to guest steps as `SBX_AGENTS` and `/run/sbx/agents.json`. |
 | `network` | tailscale, ssh | t3 (the environment's label, the pairing link), rex, tailscale-ssh, codex-app. `{ kind, hostname(sandbox), url(sandbox, instance), portUrl(sandbox, instance, port), ssh?, clientUrl? }`. `ssh` is `{ host(sandbox), user, noWakeHost?(sandbox) }`: the name a person's ssh knows the sandbox by, and a second one whose connection never wakes it (a sleeping sandbox answers "asleep" and the connection fails), for an app that connects again by itself. The ssh network makes that one the first time it is asked for, so ask only when you use it. A network plugin also publishes the profile's `ports`: `publishedPorts(ctx.settings, ctx.sandbox.kind)` is the list for a sandbox. |
 | `clientPorts` | t3, rex | ssh: each `{ name, port }` inside the sandbox is forwarded to a port of its own on each person's machine, found with `network.clientUrl(sandbox, name)` |
@@ -473,6 +474,32 @@ An agent T3 has no provider for is still an agent everywhere else (its Rex pane,
 An agent that sbx gives no credentials, because a person signs in to it themselves inside the sandbox,
 says `signIn: true` (antigravity does). T3 still enables its provider, and starts no first-boot thread with
 it: nobody has signed in yet, so the thread could only fail.
+
+### Sessions
+
+A harness says where its sessions are, and knows nothing of where they are kept:
+
+```ts
+register: (ctx) => {
+  ctx.registry.sessionSources.push({ harness: "myagent", command: "python3 /run/sbx/sessions.d/myagent.py" })
+},
+guest: () => ({ files: [{ path: "/run/sbx/sessions.d/myagent.py", content: script }] }),
+```
+
+The command runs in the sandbox as root. It reads `{ "<id>": "<updatedAt>" }` on stdin, the sessions
+already stored, and prints one JSON object per line for each that is new or changed: `id`, `title`,
+`updatedAt`, `transcript` (text a person would read), and `createdAt` and `cwd` when it knows them.
+`src/plugins/codex/guest/sessions.py` is one.
+
+A harness that can take a session back also prints `native`, its own record of the session as text, and
+names a second command, `restore`, which reads `{ "id", "cwd", "native" }` on stdin, puts the session
+where the harness finds it and prints how to go on (`src/plugins/claude/guest/sessions-restore.py`).
+
+The `sessions` plugin runs every source and writes the profile's knowledge store, which is not a plugin:
+like a secret provider it is one object a profile has (`KnowledgeStore`: `list`, `get`, `put`; built in,
+`localStore` and `s3Store`), handed to the plugins that keep things in it. Its layout
+(`v1/repos/<owner>/<name>/people/<person>/<folder>/…`, in [src/core/knowledge.ts](../src/core/knowledge.ts))
+is what another plugin with a folder of its own writes next to `sessions/`.
 
 ### MCP servers
 

@@ -11,10 +11,13 @@
  */
 import { readFileSync } from "node:fs"
 import { parse, stringify } from "smol-toml"
-import { antigravity, aws, browse, claude, coauthors, codex, codexApp, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, opencode, rex, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { antigravity, aws, browse, claude, coauthors, codex, codexApp, docker, egressHeader, github, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
+import { localStore } from "../knowledge/local.ts"
+import { person } from "../knowledge/person.ts"
+import { s3Store } from "../knowledge/s3.ts"
 import { onePassword } from "../secrets/onepassword.ts"
 import { awsState } from "../state/aws.ts"
 import { cloudflareState } from "../state/cloudflare.ts"
@@ -155,6 +158,15 @@ export const DEFAULTS: Record<string, Section> = {
   // A commit made by the sandbox's shared account (T3, Rex, an agent) names the people connected
   // at that moment, each in a `Co-authored-by:` trailer; needs [ssh].
   coauthors: { enabled: false },
+  // The knowledge store: where a profile keeps what should outlast its sandboxes, by repo and
+  // by person. backend "local": a directory on this machine (path; "" is <state dir>/knowledge).
+  // backend "s3": a bucket a team shares (bucket, region, aws_profile; made once by
+  // infra/knowledge). person: who you are in it; "" is the GitHub name `gh` is signed in with.
+  knowledge: { backend: "local", path: "", bucket: "", region: "us-west-2", aws_profile: "", person: "" },
+  // The agents' sessions (T3's threads, Claude Code's, Codex's, OpenCode's, Antigravity's) are
+  // kept in the knowledge store when a sandbox sleeps and wakes: `sbx sessions ls`, `search`,
+  // `show`, `restore`. in_sandbox: a sandbox you made is handed what is stored about its repo.
+  sessions: { enabled: false, in_sandbox: true },
   // When a sandbox sleeps. ignore: sources that don't count as use, by the names `sbx activity`
   // shows ("pane:dev", "tty:*"). load: awake while the 5-minute load average is at least this
   // (0: off). keep_awake: [{ name, command }], awake while the command exits 0.
@@ -229,6 +241,7 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
   "codex_app.enabled",
   "browse.lend", "browse.context",
   "git.name", "git.email",
+  "knowledge.path", "knowledge.aws_profile", "knowledge.person",
 ]
 
 /** One layer of a profile's settings, and who it is from (for `sbx profile settings`). */
@@ -457,6 +470,16 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
           browse({ ...(c.browse!.version ? { version: String(c.browse!.version) } : {}), lend: c.browse!.lend, ...(c.browse!.context ? { context: c.browse!.context } : {}) }),
         ),
       c.coauthors!.enabled === true && coauthors(),
+      c.sessions!.enabled === true &&
+        checked("[knowledge]", () => {
+          const k = c.knowledge!
+          if (k.backend !== "local" && k.backend !== "s3") throw new Error(`backend is "local" (a directory on this machine) or "s3" (a bucket), not ${JSON.stringify(k.backend)}`)
+          const store =
+            k.backend === "s3"
+              ? s3Store({ bucket: String(k.bucket ?? ""), region: String(k.region || "us-west-2"), ...(k.aws_profile ? { profile: String(k.aws_profile) } : {}) })
+              : localStore(k.path ? { path: String(k.path) } : {})
+          return sessions({ store, person: () => person(k.person ? String(k.person) : undefined), inSandbox: c.sessions!.in_sandbox !== false })
+        }),
       // Agents in the order of the first-boot layout, top to bottom.
       c.codex!.enabled && checked("[codex]", () => codex({ model: c.codex!.model, auth: c.codex!.auth, secret: c.codex!.secret })),
       c.claude!.enabled && claude({ model: c.claude!.model }),

@@ -21,7 +21,7 @@ const MORPH = {
   models: { "morph-kimik3": { name: "Kimi K3 (Morph)", tool_call: true } },
 }
 
-const registry = (): Registry => ({ agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } })
+const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } })
 const sandboxCtx = (owner: string) => ({ registry: registry(), sandbox: { name: "s", owner }, say: () => {} }) as unknown as SandboxContext
 const guestConfig = async (plugin: ReturnType<typeof opencode>, owner: string) => {
   const guest = (await Promise.resolve(plugin.guest!(sandboxCtx(owner)))) as { files: Array<{ path: string; content: string }> }

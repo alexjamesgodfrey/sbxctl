@@ -412,7 +412,7 @@ const context = (
     hasSecret: async () => false, putSecret: async () => {}, readSecret: async () => ({}),
     identity: async () => ({ issuer: "", audience: "", subjects: [], account: "" }),
   },
-  registry: { agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, ...(o.network === null ? {} : { network: o.network ?? tailnet }) },
+  registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, ...(o.network === null ? {} : { network: o.network ?? tailnet }) },
   say: (message) => void o.said?.push(message),
   sandbox: { name: sandbox, repo: null, branch: null, workdir: `/work/${o.repos?.[0] ?? "work"}`, repos: o.repos ?? [], firstBoot: false, kind: o.kind ?? "dev", owner: "" },
   state: { get: () => ({}), set: () => {} },

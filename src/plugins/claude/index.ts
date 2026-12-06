@@ -9,6 +9,8 @@ import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import mcp from "./guest/mcp.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
+import sessions from "./guest/sessions.py" with { type: "text" }
+import sessionsRestore from "./guest/sessions-restore.py" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
 
 export interface ClaudeOptions {
@@ -24,6 +26,7 @@ export const claude = (options: ClaudeOptions = {}): SandboxPlugin => {
     id: "claude",
     kind: "harness",
     register: (ctx) => {
+      ctx.registry.sessionSources.push({ harness: "claude", command: "python3 /run/sbx/sessions.d/claude.py", restore: "python3 /run/sbx/sessions.d/claude-restore.py" })
       ctx.registry.agents.push({ id: "claude", name: "Claude", command: `claude --model ${model}`, model })
     },
     image: () => [{ id: "claude", order: 44, commands: ["RUN npm i -g @anthropic-ai/claude-code"] }],
@@ -42,6 +45,8 @@ export const claude = (options: ClaudeOptions = {}): SandboxPlugin => {
       // For people's own accounts (plugins/ssh).
       files: [
         { path: "/run/sbx/person.d/claude.sh", content: person },
+        { path: "/run/sbx/sessions.d/claude.py", content: sessions },
+        { path: "/run/sbx/sessions.d/claude-restore.py", content: sessionsRestore },
         // The registry's MCP servers into one account's ~/.claude.json (the boot step and the per-person step run it).
         { path: "/run/sbx/claude/mcp.sh", content: mcp, mode: "700" },
       ],

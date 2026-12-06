@@ -18,7 +18,7 @@ const TMP = mkdtempSync(join(tmpdir(), "sbx-mcp-test-"))
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 const hasJq = spawnSync("jq", ["--version"]).status === 0
 
-const registry = (): Registry => ({ agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } })
+const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } })
 const profile = (reg: Registry = registry(), secrets: ReadonlyArray<string> = []) =>
   ({ registry: reg, provider: { description: "Fake team", hasSecret: async (name: string) => secrets.includes(name) } }) as unknown as ProfileContext
 const guest = (plugin: SandboxPlugin) => plugin.guest!({ registry: registry(), sandbox: { name: "api" } } as never) as GuestContribution

@@ -21,7 +21,7 @@ const PLUGIN = join(import.meta.dir, "../src/plugins/sleep/guest")
 const has = (tool: string, ...args: string[]) => spawnSync(tool, args, { stdio: "ignore" }).status === 0
 
 const context = (settings = { idleMinutes: 30, timeoutHours: 24 }) =>
-  ({ settings, provider: { name: "fake", capabilities: new Set(["snapshots"]) }, sandbox: { name: "api" }, registry: { agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } } }) as unknown as SandboxContext
+  ({ settings, provider: { name: "fake", capabilities: new Set(["snapshots"]) }, sandbox: { name: "api" }, registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } } }) as unknown as SandboxContext
 const guest = (options: SleepOptions = {}, ctx = context()) => sleep(options).guest!(ctx) as GuestContribution
 
 // ---------------------------------------------------------------- options

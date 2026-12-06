@@ -106,6 +106,7 @@ The built-in ones:
 | opencode | harness | [OpenCode](#opencode), with model providers of yours whose keys are added at the egress | `[opencode] enabled = true`, `model`, `providers` | `opencode({ model, providers })` | with a provider secret: `egress.headerInjection`, `secrets` |
 | mcp | tool | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
 | browse | tool | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
+| sessions | tool | the agents' [sessions](#sessions) are kept in the profile's knowledge store, to list, search and read after the sandbox is gone | `[sessions] enabled = true`, `in_sandbox`, `[knowledge] backend`, `bucket` | `sessions({ store })` | |
 | coauthors | tool | a commit made by the sandbox's shared account [names the people connected](#co-authors) at that moment, in `Co-authored-by:` trailers | `[coauthors] enabled = true` | `coauthors()` | the ssh network |
 | docker | tool | Docker Engine with buildx and compose, on the VM runtime | `[sandbox] docker = true` | `docker()` | `runtime.vm` |
 | lazyvim | tool | LazyVim: Neovim with your config, and lazygit (`lg`); the editor pane of the first-boot layout | `[editor] lazyvim` (on) | `lazyvim()` | |
@@ -863,6 +864,77 @@ These settings were spread over three sections before, and those names still wor
 `claude` (now `enabled`), `[welcome] codex_model` and `claude_model` (now `model`), `[models] codex_auth`
 and `openai_secret` (now `[codex] auth` and `secret`). Where a file gives both names for one setting, the
 agent's own section counts. `sbx profile settings` shows them under today's names.
+
+## Sessions
+
+With `[sessions] enabled = true`, what the agents in a sandbox said is copied out of it whenever it is put
+to sleep and whenever it wakes (which catches one that slept by itself), and kept where it outlasts the
+sandbox, by repo and by person:
+
+```toml
+[profiles.work.sessions]
+enabled = true
+
+[profiles.work.knowledge]      # where; a directory on this machine unless you say otherwise
+backend = "s3"                 # a bucket a team shares (infra/knowledge makes it)
+bucket = "sbx-knowledge-123456789012"
+region = "us-west-2"
+```
+
+```sh
+sbx sessions ls                      # every stored session, newest first
+sbx sessions ls --repo acme/app --person sam --harness claude --sandbox api
+sbx sessions search login TypeError  # the ones whose title or transcript has every word
+sbx sessions show ID                 # one transcript (the start of an id is enough)
+sbx sessions restore ID NAME         # put one into the awake sandbox NAME, to go on with
+sbx sessions sync NAME               # store what is new in an awake sandbox now
+```
+
+Each takes `--json`. T3's threads and the sessions of Claude Code, Codex, OpenCode and Antigravity are
+stored, each as the text a person would read: what was asked and answered, without tool calls. A thread T3
+ran with an agent is there twice, once as T3 shows it and once as the agent kept it.
+
+| Harness | `restore` |
+| --- | --- |
+| OpenCode | its own `session import`: `opencode -s ID` goes on with it |
+| Claude Code | the session file is put back where Claude Code looks: `claude --resume ID`. The file's format is Claude Code's own and may change between its versions |
+| Codex, Antigravity, T3 | they have no way to take a session back: the transcript is put in the sandbox as a file (`/var/lib/sbx/knowledge/restored/`), for a new session to read |
+
+For the two that can be restored, the harness's own record is stored next to the transcript. Unlike the
+transcript it holds everything the agent saw, tool output included: in a shared bucket, whoever may read
+the bucket may read that too.
+
+**A sandbox is handed what is known about its repo.** When a sandbox you made wakes, the newest stored
+sessions of its repo (yours and, in a shared store, your teammates') are put in it as files under
+`/var/lib/sbx/knowledge/sessions/`, and every agent gets an MCP server, `sessions`, with two tools over
+them: `search_sessions` and `read_session`. The sandbox gets files and nothing else: no credential, no
+way to the store. `[sessions] in_sandbox = false` turns it off. A sandbox someone else made is handed
+nothing by you: what you may read is not for everyone who can enter their sandbox.
+
+**The knowledge store** is the place, and sessions are its first folder. A profile has one, the way it has
+one secret provider, and its layout is the same whatever holds it:
+
+```
+v1/repos/<owner>/<name>/people/<person>/sessions/_index/<sandbox>.jsonl      one line per session
+v1/repos/<owner>/<name>/people/<person>/sessions/items/<sandbox>/<harness>/<id>/transcript.md
+```
+
+The repo is on top, by its GitHub name (`_none/_none` for a sandbox without one). `<person>` is whoever
+made the sandbox: for you, your GitHub name as `gh` knows it (`[knowledge] person` says another). A writer
+only writes under its own person and sandbox, so several machines can write at once, and a shared backend
+keeps people from changing each other's with one rule. Another folder (notes, memories) is another plugin
+writing next to `sessions/`, with the same kind of index.
+
+| `[knowledge] backend` | |
+| --- | --- |
+| `"local"` (the default) | a directory on this machine: `path`, or `knowledge/` in sbx's state directory |
+| `"s3"` | a bucket: `bucket`, `region`, and `aws_profile` when it isn't your default sign-in. [infra/knowledge](infra/knowledge) makes the bucket and the policy with which everyone reads all of it and writes only under their own name. sbx keeps a copy on your machine and brings it up to date once per command, so listing and searching are fast |
+
+In `sbxctl.config.ts` anything that can `list`, `get` and `put` text by key can be a store
+(`KnowledgeStore`): `sessions({ store: s3Store({ bucket }) })`.
+
+Search reads every transcript it is asked about: fine for hundreds of sessions, and due an index beyond
+that.
 
 ## MCP servers
 

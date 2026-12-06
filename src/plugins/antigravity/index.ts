@@ -17,6 +17,7 @@ import boot from "./guest/boot.sh" with { type: "text" }
 import mcp from "./guest/mcp.sh" with { type: "text" }
 import off from "./guest/off.sh" with { type: "text" }
 import person from "./guest/person.sh" with { type: "text" }
+import sessions from "./guest/sessions.py" with { type: "text" }
 
 /** Google's installer, with a home of its own: it would otherwise add lines to root's shell
  * profile, and leave an installation id behind that every sandbox of the image would share. */
@@ -28,6 +29,7 @@ export const antigravity = (): SandboxPlugin => ({
   kind: "harness",
   register: (ctx) => {
     // `agy` at a terminal asks for the sign-in first; the welcome prompt is its first message.
+    ctx.registry.sessionSources.push({ harness: "antigravity", command: "python3 /run/sbx/sessions.d/antigravity.py" })
     ctx.registry.agents.push({ id: "antigravity", name: "Antigravity", command: "agy --prompt-interactive", signIn: true })
   },
   image: () => [{ id: "antigravity", order: 48, commands: [`RUN ${INSTALL}`] }],
@@ -35,6 +37,7 @@ export const antigravity = (): SandboxPlugin => ({
     files: [
       // For people's own accounts (plugins/ssh).
       { path: "/run/sbx/person.d/antigravity.sh", content: person },
+      { path: "/run/sbx/sessions.d/antigravity.py", content: sessions },
       // The registry's MCP servers into one account's ~/.gemini (the boot step and the per-person step run it).
       { path: "/run/sbx/antigravity/mcp.sh", content: mcp, mode: "700" },
     ],
