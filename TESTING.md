@@ -296,6 +296,8 @@ With a repo config like [examples/repo/team.toml](examples/repo/team.toml) and i
 2. `./sbx up t2 --no-open`: `ready`, `made an account for <you>`, then `ssh sbx-t2`, `T3:` and each
    published port on `localhost`. `ssh sbx-t2 'id; env | grep -E "^(GH_TOKEN|AWS_ACCESS_KEY_ID|ANTHROPIC_BASE_URL)="'`
    shows your account (in group `sbx`), `sbx-gh-<you>`, the placeholder key and the proxy's address.
+   `ssh sbx-t2 'cd $SBX_WORKDIR && touch mine && git status'` works in the clone, which root made, and
+   still does after a sleep and a wake (`sbx logs t2` then has `/work shared with people's accounts`).
 3. As you, over ssh: `git ls-remote` of a private repo and `gh api user --jq .login` act as you;
    `aws sts get-caller-identity` is the role; `claude -p "say ok"` answers through the proxy.
 4. `curl -s localhost:<port>` on this machine reaches the app in the sandbox; `curl -s

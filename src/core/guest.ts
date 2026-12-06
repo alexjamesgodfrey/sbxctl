@@ -167,6 +167,9 @@ export const bootFromStdin = () => {
     " os.makedirs(os.path.dirname(path) or '/',0o700,exist_ok=True)",
     " with open(path,'wb') as f: f.write(base64.b64decode(b))",
     " os.chmod(path,int(m.decode(),8))",
+    // The tight umask is for the bundle only. What boots from here (the clone, T3, the agents)
+    // gets the usual one back, as with a provider whose main command is a plain shell.
+    "os.umask(0o022)",
     "os.makedirs('/var/log',0o755,exist_ok=True)",
     "sys.stdout.flush();sys.stderr.flush()",
     "sfd=os.dup(1);os.set_inheritable(sfd,True)",

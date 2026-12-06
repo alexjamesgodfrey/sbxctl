@@ -257,7 +257,8 @@ A profile has one network, switched on by its section: how people reach its sand
     Code, Cursor, Zed) and `sbx ssh api` just work.
   - **An account in the sandbox** for each person, named after them (`SBX_USER`, else their login),
     with their key, their git name and email, and sudo. Accounts say who did what; they don't keep
-    people apart. Everyone in the sandbox's `sbx` group can work in `/work`.
+    people apart. Everyone in the sandbox's `sbx` group can work in `/work`, whoever made a file
+    there: another person, or the sandbox itself (the clone, T3 and the agents run as root).
   - **A forwarder** while the sandbox is awake (`sbx up` starts it): T3's server and Rex's are on
     `http://127.0.0.1:<port>`, the same ports every time, and each [published
     port](#published-ports) on `localhost` at its own number when that is free. An app that knows its

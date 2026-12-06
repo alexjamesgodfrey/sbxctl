@@ -200,6 +200,57 @@ describe("the ssh plugin", () => {
     expect(started).toHaveLength(1)
   })
 
+  test("with nothing to forward, no forwarder is started; the account and the connect token are still made", async () => {
+    const started: string[] = []
+    const plugin = ssh({}, { startForwarder: (profile, sandbox) => void started.push(`${profile}/${sandbox}`), reachable: async () => true })
+    const nothing = (): Registry => ({ ...registry(), clientPorts: [] })
+    const calls: Call[] = []
+    const inst: Instance = { ...instance(calls), connectToken: async () => ({ url: "https://x", token: "header.e30=.sig" }) }
+
+    // A wake: `ready` alone.
+    const ctx = context({ name: "bare", reg: nothing() })
+    plugin.register!(ctx)
+    await plugin.ready!(ctx, inst, { pair: false, open: false })
+    expect(started).toEqual([])
+    expect(calls.map((c) => c.command)).toEqual([`/run/sbx/ssh/person.sh '${account()}'`])
+    expect(existsSync(paths.tokenPath("bare"))).toBe(true)
+    expect(readFileSync(paths.configPath(), "utf8")).toContain(`Host ${hostAlias("bare")}\n`)
+
+    // A first boot: the early start, at `ssh:ready`, starts none either.
+    const first = context({ name: "bare2", reg: nothing() })
+    const firstCtx = { ...first, sandbox: { ...first.sandbox, firstBoot: true } }
+    plugin.register!(firstCtx)
+    await plugin.guest!(firstCtx)
+    await plugin.bootEvent!(firstCtx, inst, "created", { pair: true, open: false })
+    await plugin.bootEvent!(firstCtx, inst, "ssh:ready", { pair: true, open: false })
+    await plugin.ready!(firstCtx, inst, { pair: true, open: false })
+    expect(started).toEqual([])
+
+    // One published port is something to forward.
+    const withPort = context({ name: "bare3", reg: nothing(), ports: [{ name: "web", port: await freePort() }] })
+    plugin.register!(withPort)
+    await plugin.ready!(withPort, inst, { pair: false, open: false })
+    expect(started).toEqual(["team/bare3"])
+  })
+
+  test("the boot step leaves a umask that keeps /work open to people's accounts, before sshd and everything after it start", async () => {
+    const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+    const ctx = context()
+    plugin.register!(ctx)
+    const guest: GuestContribution = await plugin.guest!(ctx) as GuestContribution
+    const step = guest.steps!.find((s) => s.kind === "boot" && s.name === "ssh")!
+    // Sourced by the runner, not run beside the others: only then do later steps get its umask.
+    expect(step.script.startsWith("# sbx-parallel")).toBe(false)
+    expect(step.order).toBeLessThan(25)
+    const umask = step.script.indexOf("\numask 002\n")
+    expect(umask).toBeGreaterThan(-1)
+    expect(step.script.indexOf("/usr/sbin/sshd")).toBeGreaterThan(umask)
+    // People's sessions get theirs from PAM, and /work is shared again whenever a boot finds it is not.
+    expect(step.script).toContain("pam_umask.so umask=002")
+    expect(step.script).toContain("if [ ! -g /work ]; then")
+    expect(step.script).not.toContain("ssh-work-shared")
+  })
+
   test("a port taken on this machine is forwarded from another one, and said so", async () => {
     const taken = await busy()
     try {
