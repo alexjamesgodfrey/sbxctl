@@ -1,0 +1,34 @@
+# sbxctl
+
+> sbxctl (the `sbx` command) creates, wakes, sleeps and removes cloud dev sandboxes, from the
+> person's own machine. Credentials stay outside the sandboxes. This page is for a coding agent
+> that was pointed here before sbx is installed.
+
+## Install
+
+    curl -fsSL https://sbxctl.dev/install | bash
+
+macOS and Linux. It puts `sbx` and `sbxctl` in ~/.sbx/bin and adds that directory to PATH in the
+shell's startup file, so a shell started before it needs `export PATH="$HOME/.sbx/bin:$PATH"`.
+Run it when the person asked for sbx to be installed or set up. It writes nothing into any coding
+agent's configuration.
+
+## Then read the guide
+
+    sbx skill show            # how to drive sbx: rules, commands, JSON output, common tasks
+    sbx skill show config     # the configuration: layout, every setting
+
+Everything else is in that guide, which matches the installed version. Follow it, not this page.
+
+## A configuration the person was given
+
+    sbx config import FILE --json        # a teammate's profiles, added to the person's
+    sbx doctor --json                    # what is still needed, and by whom
+
+A repo's own `.sbxctl/config.toml` (it pins sbxctl with `sbxctl = "<commit>"`) is imported with
+`--repo OWNER/NAME`. The guide's task "Set up a configuration someone gave the person" has the rest.
+
+## Links
+
+- Source and documentation: https://github.com/alexjamesgodfrey/sbxctl
+- Releases: https://github.com/alexjamesgodfrey/sbxctl/releases

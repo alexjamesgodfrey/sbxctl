@@ -64,6 +64,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sandbox.runtime": "\"\" is the provider's default (gVisor on Modal); \"vm\" is a full virtual machine with its own kernel",
   "sandbox.docker": "Docker Engine in every sandbox. Needs, and selects, runtime \"vm\"",
   "sandbox.repo": "the main repo for `sbx up NAME` without --repo: \"owner/name\" on GitHub or a git URL",
+  "sandbox.repo_setup": "true: the main repo's own .sbxctl/setup.sh runs on every boot, as it does where that repo's config is trusted. For a repo's config imported without a checkout (`sbx config import FILE --repo R`); it runs as root with the profile's credentials, so only for a repo the person trusts",
   "sandbox.repos": "repos cloned next to it into /work, each its own T3 project",
   "sandbox.ports": "what people open from outside a sandbox: [{ name = \"web\", port = 3000 }]. serve = false: the app publishes the port itself; local = N: the app listens on another loopback port",
   "sandbox.image": "Dockerfile commands (RUN, ENV, WORKDIR, ARG, SHELL, USER) added to the sandbox image: slow installs, done once. Only new sandboxes get them",

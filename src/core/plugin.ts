@@ -307,6 +307,8 @@ export interface CoreSettings {
   readonly welcome: { readonly enabled: boolean; readonly prompt: string }
   /** Main repo for `sbx up NAME` without --repo, and repos cloned next to it. */
   readonly repo?: string
+  /** True: the main repo's own .sbxctl/setup.sh runs in its sandboxes, as for its trusted config. */
+  readonly repoSetup?: boolean
   readonly repos: ReadonlyArray<string>
   /** Per repo (by its directory name under /work): terminals to start on every boot. */
   readonly repoPanes: Readonly<Record<string, ReadonlyArray<{ readonly label: string; readonly command: string }>>>

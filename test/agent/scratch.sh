@@ -60,6 +60,32 @@ TOML
   git init -q "$dir/repo"
   printf '[profiles.app]\nextends = "work"\n\n[profiles.app.sandbox]\ndocker = true\n' > "$dir/repo/.sbxctl/config.toml"
   printf '#!/usr/bin/env bash\necho "setting up"\n' > "$dir/repo/.sbxctl/setup.sh"
+  # A configuration a teammate sent: another repo's own .sbxctl/config.toml (C13).
+  mkdir -p "$dir/home/Downloads"
+  cat > "$dir/home/Downloads/platform.toml" <<'TOML'
+# Development sandboxes for acme/platform: run ./sbx in the repo (sbxctl).
+# Modal's token is in AWS Secrets Manager (acme/dev/modal): sign in to AWS as you do for ./dev.sh.
+default_profile = "platform"
+sbxctl = "3a4b9e1b0a8017fa1ed272a6e24894312b352a8a"
+
+[profiles.platform.state]
+provider = "aws"
+
+[profiles.platform.modal]
+secret = "acme/dev/modal"
+workspace = "acme"
+environment = "dev"
+
+[profiles.platform.ssh]
+enabled = true
+
+[profiles.platform.sandbox]
+docker = true
+ports = [{ name = "api", port = 8080 }]
+
+[profiles.platform.repo.platform]
+panes = [{ label = "dev", command = "./dev.sh" }]
+TOML
 fi
 
 cat > "$dir/bin/sbx" <<SH

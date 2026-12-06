@@ -17,7 +17,7 @@ import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
 import { profilesOf, sandboxReport, type ProfileInfo } from "./core/report.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
-import { earlierNames, MACHINE_ONLY, todaysName, withoutProfile, withSetting } from "./core/toml.ts"
+import { earlierNames, MACHINE_ONLY, todaysName, withImported, withoutProfile, withSetting } from "./core/toml.ts"
 import { releaseHeld } from "./core/shared.ts"
 import { Store } from "./core/state.ts"
 
@@ -160,6 +160,40 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   // Also before it is loaded: these are what say why it does not load.
   if (command === "config") {
     const [action, ...more] = rest
+    // A configuration someone gave the person: its profiles added to theirs.
+    if (action === "import") {
+      const given = parseArgs({ args: more, options: { json: { type: "boolean" }, replace: { type: "boolean" }, "dry-run": { type: "boolean" }, repo: { type: "string" } }, allowPositionals: true, strict: true })
+      const [from, extra] = given.positionals
+      const v = given.values
+      if (!from || extra !== undefined) throw fail(`usage: ${prog} config import FILE [--repo R] [--replace] [--dry-run] [--json] (FILE - reads it from stdin)`)
+      if (existsSync(join(CONFIG_DIR, "sbxctl.config.ts"))) throw fail(`your configuration is code (${join(CONFIG_DIR, "sbxctl.config.ts")}), which import does not change: add the profiles to it there`)
+      if (from !== "-" && !existsSync(from)) throw fail(`there is no file ${from}`)
+      const text = from === "-" ? await Bun.stdin.text() : readFileSync(from, "utf8")
+      const path = join(CONFIG_DIR, "config.toml")
+      const before = existsSync(path) ? readFileSync(path, "utf8") : ""
+      let made: ReturnType<typeof withImported>
+      try {
+        made = withImported(before, text, v.replace ?? false, v.repo)
+      } catch (cause) {
+        throw fail(`nothing imported from ${from === "-" ? "stdin" : from}: ${cause instanceof Error ? cause.message : String(cause)}`)
+      }
+      const dryRun = v["dry-run"] ?? false
+      let copy: string | undefined
+      if (!dryRun) {
+        mkdirSync(dirname(path), { recursive: true })
+        copy = before ? keepCopy(path, before) : undefined
+        writeFileSync(path, made.text, { mode: 0o600 })
+      }
+      const did = dryRun ? "would add" : "added"
+      say(`${did} ${made.profiles.join(", ")} to ${path}${made.replaced.length ? ` (in place of your ${made.replaced.join(", ")})` : ""}${copy ? `; the old file is ${copy}` : ""}`)
+      if (made.defaultSet) say(`${made.defaultProfile} is the default profile`)
+      if (v.repo) say(`its main repo is ${v.repo}, whose own .sbxctl/setup.sh runs in its sandboxes (sandbox.repo_setup)`)
+      for (const left of made.dropped) say(`left out: ${left}`)
+      for (const note of made.notes) say(`note: ${note}`)
+      if (!dryRun) say(`next: \`${prog} config check\`, then \`${prog} doctor -p ${made.profiles[0]}\` for what is still needed`)
+      if (v.json) printJson({ profiles: made.profiles, replaced: made.replaced, defaultProfile: made.defaultProfile, repo: v.repo ?? null, dropped: made.dropped, notes: made.notes, file: path, dryRun, ...(copy ? { copy } : {}) })
+      return 0
+    }
     const v = parseArgs({ args: more, options: { json: { type: "boolean" } }, strict: true }).values
     if (action === "path") {
       const paths = configPaths()
@@ -187,7 +221,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       }
       return report.ok ? 0 : 1
     }
-    throw fail(`usage: ${prog} config path [--json] | ${prog} config check [--json]`)
+    throw fail(`usage: ${prog} config path [--json] | ${prog} config check [--json] | ${prog} config import FILE [--repo R] [--replace] [--dry-run] [--json]`)
   }
 
   // Every command there is. With a configuration, also those of the profile's plugins.

@@ -28,6 +28,23 @@ automatic pairing. The model host can be the same machine.
 sbxctl is written in TypeScript on [Bun](https://bun.sh). Everything specific (Modal, Tailscale, GitHub,
 AWS, the agents, T3, Rex) is a plugin, and you can add your own: see [docs/plugins.md](docs/plugins.md).
 
+## Install
+
+```sh
+curl -fsSL https://sbxctl.dev/install | bash
+```
+
+On macOS or Linux, this puts `sbx` and `sbxctl` in `~/.sbx/bin` and adds that to your PATH. It is one
+file with Bun inside, so nothing else is needed. Run it again to update; `SBX_VERSION=v0.3.0` installs
+a given release. The files come from this repo's [releases](https://github.com/alexjamesgodfrey/sbxctl/releases),
+checked against their `SHA256SUMS` (the script is [site/install.sh](site/install.sh)). To work on
+sbxctl itself, run it from a checkout instead ([Setup](#setup)).
+
+A configuration a teammate sent goes into yours with `sbx config import FILE`. That covers a
+repo's own `.sbxctl/config.toml` too, with no checkout of the repo: `--repo OWNER/NAME` gives its
+sandboxes that repo and runs its `.sbxctl/setup.sh` (`sandbox.repo_setup`). Then `sbx doctor` says
+what is left, usually a sign-in of your own.
+
 ## Profiles
 
 A **profile** is one work context (for example `work` and `personal`). Every sandbox belongs to exactly
@@ -1524,7 +1541,7 @@ boots a sandbox with). ECS and plain EC2 can run Nitro Sandboxes too; this provi
 
 ## Setup
 
-sbxctl needs [Bun](https://bun.sh). From a checkout, on the broker host:
+Install it ([Install](#install)), or run it from a checkout, which needs [Bun](https://bun.sh):
 
 ```sh
 bun install
@@ -1627,6 +1644,9 @@ Run from a checkout with `bun src/cli.ts …` in place of `sbx`; `bunx tsc --noE
 ```
 src/cli.ts              the command line;  cli-main.ts  the commands themselves
 src/commands.ts         every command, as data: the help, `sbx commands` and the tests come from it
+src/core/build.ts       what a release was built from (its commit), and whether this is one
+scripts/build.ts        sbx as one file per platform, for a release
+site/                   sbxctl.dev: index.html, install.sh (served at /install), llms.txt
 src/skill/              what coding agents are told (guide.md, config.md) and `sbx skill` (install.ts)
 src/index.ts            the public API: what sbxctl.config.ts and plugin packages import from "sbxctl"
 src/core/plugin.ts      the plugin contract: hooks, the sandbox spec, guest steps, the registry
@@ -1650,6 +1670,13 @@ examples/               config in both forms, setup scripts, a plugin (plugin-do
 docs/plugins.md         writing plugins and providers
 AGENTS.md               for whoever changes sbxctl, person or agent: what has to stay true
 ```
+
+**A release** is a version bump: a push to main whose `version` in package.json has no release yet
+makes release `v<version>` ([.github/workflows/release.yml](.github/workflows/release.yml)). It builds
+sbx for each platform (`bun scripts/build.ts`, which needs `bun install --os='*' --cpu='*'` first), and
+the newest release is what the install script downloads. A tag `v<version>-<anything>`
+(`v0.4.0-rc.1`) makes a prerelease, which only `SBX_VERSION` installs. [site/](site) is sbxctl.dev,
+the page and the install script it serves at `/install`: Vercel deploys it from main.
 
 `experiments/` holds throwaway probes of Modal behaviour. Test without Tailscale: `network.mode = "tunnel"`
 plus `tunnel_allow_cidrs = ["<your ip>/32"]`.
