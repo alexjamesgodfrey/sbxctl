@@ -13,6 +13,7 @@ import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type SandboxP
 import { layered, profileInput, repoTomlRoot } from "../src/core/toml.ts"
 import { secondsLeft } from "../src/plugins/ssh/fast.ts"
 import { dockerfileOf, imageHash, nitro, nitroWith, resolveNitroOptions, type NitroOptions } from "../src/providers/nitro/index.ts"
+import type { NitroTransport } from "../src/providers/nitro/types.ts"
 import { fakeNitro, type FakeNitro } from "./fake-nitro.ts"
 
 const { makeEngine } = await import("../src/core/engine.ts")
@@ -240,6 +241,47 @@ describe("a sandbox on the cluster", () => {
     expect(await refused(made.tunnelUrl(8080))).toContain("no public tunnels")
   })
 
+  test("a sign-in the cluster no longer accepts is made again, and the call with it", async () => {
+    // A kept token is refused as soon as the AWS session that signed it has ended, which can be
+    // minutes into the ten it is kept for (an image build outlasts it).
+    const fake = fakeNitro()
+    let ended = false
+    const refusal = "error: You must be logged in to the server (Unauthorized)"
+    const transport: NitroTransport = {
+      ...fake.transport,
+      exec: async (cmd, args, options) => {
+        if (cmd === "aws" && args.includes("get-token")) ended = false
+        if (cmd === "kubectl" && ended) return { code: 1, stdout: "", stderr: refusal }
+        return fake.transport.exec(cmd, args, options)
+      },
+      forward: async (command, args) => {
+        if (ended) throw new SbxError({ message: `kubectl port-forward: ${refusal}` })
+        return fake.transport.forward(command, args)
+      },
+    }
+    const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(nitroWith(REGION, { transport }).layer)))
+    const made = await create(service)
+    const signIns = () => fake.calls.filter((call) => call.cmd === "aws" && call.args.includes("get-token")).length
+    const before = signIns()
+
+    ended = true
+    expect((await run(made.exec("pwd"))).code).toBe(0)
+    expect(signIns()).toBe(before + 1)
+    ended = true
+    expect((await run(made.connectToken(2222, "{}"))).url).toBe("http://127.0.0.1:40001")
+    expect(signIns()).toBe(before + 2)
+    // Nothing is asked of AWS again while the cluster takes the token.
+    expect((await run(made.exec("pwd"))).code).toBe(0)
+    expect(signIns()).toBe(before + 2)
+
+    // A kubeconfig of the person's own is theirs to keep signed in: the refusal is passed on as it is.
+    const theirs = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(nitroWith({ ...REGION, kubeconfig: "/tmp/my-kube" }, { transport }).layer)))
+    ended = true
+    expect(await refused(theirs.find(made.id))).toContain("You must be logged in to the server")
+    expect(signIns()).toBe(before + 2)
+    ended = false
+  })
+
   test("sleeps by losing its pod and wakes on the same disk", async () => {
     const { fake, service } = await makeService()
     await run(service.putSecret("sbx-github", { GITHUB_TOKEN: "ghp_secret" }))
@@ -320,6 +362,24 @@ describe("a sandbox on the cluster", () => {
     fake.newPodPhase = "Running"
     await create(service, { name: "sbx-web" })
     expect(fake.the("pod", "sbx-web")!.status.phase).toBe("Running")
+
+    // A pod that runs on a disk no sandbox was recorded on is what a stopped `sbx up` left of a
+    // sandbox that never was: making that sandbox takes it over, once it is plainly not being made.
+    const left = (age: number) => {
+      fake.objects.set("pod/sbx/sbx-new", { kind: "Pod", metadata: { name: "sbx-new", namespace: "sbx", labels: { "sbxctl.dev/sandbox": "sbx-new", "sbxctl.dev/boot": "left" }, creationTimestamp: new Date(Date.now() - age).toISOString() }, status: { phase: "Running" } })
+      fake.objects.set("pvc/sbx/sbx-new-disk", { kind: "PersistentVolumeClaim", metadata: { name: "sbx-new-disk", namespace: "sbx", annotations: { "sbxctl.dev/image": "old" } }, spec: {} })
+    }
+    left(5_000)
+    const making = await Effect.runPromiseExit(service.create(request({ name: "sbx-new" }), { announceBuild: () => {} }))
+    expect(Exit.isFailure(making) && Cause.squash(making.cause) instanceof NameInUse).toBe(true)
+    left(300_000)
+    const taken = await create(service, { name: "sbx-new" })
+    expect(fake.the("pod", "sbx-new")!.metadata.labels["sbxctl.dev/boot"]).not.toBe("left")
+    expect(fake.the("pvc", "sbx-new-disk")!.metadata.annotations["sbxctl.dev/image"]).not.toBe("old")
+    // One that a sandbox was recorded on is that sandbox's, awake: its name is in use.
+    const again = await Effect.runPromiseExit(service.create(request({ name: "sbx-new" }), { announceBuild: () => {} }))
+    expect(Exit.isFailure(again) && Cause.squash(again.cause) instanceof NameInUse).toBe(true)
+    await run(taken.terminate)
   })
 })
 

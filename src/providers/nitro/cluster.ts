@@ -44,6 +44,8 @@ const BOOTED = "sbxctl.dev/booted"
 const EGRESS_IMAGE = "public.ecr.aws/docker/library/python:3.12-slim-bookworm"
 /** A pod that has not been given a node for this long was left by an sbx that was stopped. */
 const ABANDONED_PENDING_MS = 600_000
+/** A pod is marked as booted within a moment of running: one that still is not after this long never will be. */
+const UNMARKED_MS = 60_000
 const IN_SANDBOX = ["bash", "/run/sbx-nitro/launch.sh", "--in"]
 /** How long a sign-in token for the cluster is used: ten of the fifteen minutes it is good for. */
 const TOKEN_KEPT_MS = 600_000
@@ -65,6 +67,11 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
    * brings: a kubeconfig, and next to it the token that credential signs in with. A token is good
    * for fifteen minutes; one is kept for ten, for every sbx on this machine, because asking AWS for
    * one on each kubectl call costs most of a second.
+   *
+   * A token is also only as good as the AWS session that signed it, and that can end sooner (one
+   * from `aws login` lasts fifteen minutes itself, so a token signed late in it is refused within
+   * a few). So a call the cluster refuses for its token signs in again and is made once more
+   * (`signedIn`).
    */
   const own = join(STATE_DIR, "nitro", `${config.region}-${config.cluster}`)
   const ownKubeconfig = `${own}.kubeconfig`
@@ -83,30 +90,64 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     }
     writeFileSync(ownKubeconfig, JSON.stringify(kubeconfig), { mode: 0o600 })
   }
+  const theirs = Boolean(config.kubeconfig || config.kubeContext)
+  /** When the kept token was written; 0 when there is none. */
+  const tokenAt = () => (existsSync(tokenFile) ? statSync(tokenFile).mtimeMs : 0)
   let signingIn: Promise<void> | undefined
-  const signIn = () =>
-    (signingIn ??= (async () => {
+  /** `refusedAt`: the token written then was refused, so only one from after it will do. */
+  const signIn = async (refusedAt?: number): Promise<void> => {
+    const good = () => (refusedAt === undefined ? Date.now() - tokenAt() < TOKEN_KEPT_MS : tokenAt() > refusedAt)
+    // Another call of this process may be signing in right now: what it brings may do.
+    if (signingIn) await signingIn.catch(() => undefined)
+    if (existsSync(ownKubeconfig) && good()) return
+    await (signingIn ??= (async () => {
       if (!existsSync(ownKubeconfig)) await writeKubeconfig()
-      if (existsSync(tokenFile) && Date.now() - statSync(tokenFile).mtimeMs < TOKEN_KEPT_MS) return
       const made = await aws.awsJson<{ status?: { token?: string } }>(["eks", "get-token", "--cluster-name", config.cluster])
       if (!made.status?.token) throw fail(`aws eks get-token gave no token for ${config.cluster}`)
       writeFileSync(`${tokenFile}.${process.pid}`, made.status.token, { mode: 0o600 })
       renameSync(`${tokenFile}.${process.pid}`, tokenFile)
     })().finally(() => (signingIn = undefined)))
-  const kubeFlags = async (): Promise<string[]> => {
-    if (config.kubeconfig || config.kubeContext) {
-      return [...(config.kubeconfig ? ["--kubeconfig", config.kubeconfig] : []), ...(config.kubeContext ? ["--context", config.kubeContext] : [])]
-    }
-    await signIn()
+  }
+  const kubeFlags = async (refusedAt?: number): Promise<string[]> => {
+    if (theirs) return [...(config.kubeconfig ? ["--kubeconfig", config.kubeconfig] : []), ...(config.kubeContext ? ["--context", config.kubeContext] : [])]
+    await signIn(refusedAt)
     return ["--kubeconfig", ownKubeconfig]
   }
+  const REFUSED = /Unauthorized|must be logged in to the server/i
+  /**
+   * Run kubectl with the way in to the cluster. When the cluster refuses the kept token, sign in
+   * again and run it once more; a kubeconfig of the person's own is theirs to keep signed in.
+   */
+  const signedIn = async <A>(run: (flags: string[]) => Promise<A>, refused: (result: A) => boolean, refusal: (error: unknown) => boolean = () => false): Promise<A> => {
+    const flags = await kubeFlags()
+    const used = tokenAt()
+    const again = async () => run(await kubeFlags(used))
+    try {
+      const result = await run(flags)
+      return !theirs && refused(result) ? await again() : result
+    } catch (error) {
+      if (theirs || !refusal(error)) throw error
+      return again()
+    }
+  }
+  /** A `kubectl port-forward` to a pod, on a local port of its own choosing (see NitroTransport.forward). */
+  const forward = (pod: string, port: number) =>
+    signedIn(
+      (flags) => transport.forward("kubectl", [...flags, "-n", ns, "port-forward", "--address", "127.0.0.1", `pod/${pod}`, `:${port}`]),
+      () => false,
+      (error) => REFUSED.test(error instanceof Error ? error.message : String(error)),
+    )
 
   const kubectl = async (args: ReadonlyArray<string>, options: { input?: string; timeoutMs?: number; namespaced?: boolean; onStdout?: (text: string) => void } = {}) => {
-    const done = await transport.exec("kubectl", [...(await kubeFlags()), ...(options.namespaced === false ? [] : ["-n", ns]), ...args], {
-      ...(options.input !== undefined ? { input: options.input } : {}),
-      ...(options.onStdout ? { onStdout: options.onStdout } : {}),
-      timeoutMs: options.timeoutMs ?? 60_000,
-    })
+    const done = await signedIn(
+      (flags) =>
+        transport.exec("kubectl", [...flags, ...(options.namespaced === false ? [] : ["-n", ns]), ...args], {
+          ...(options.input !== undefined ? { input: options.input } : {}),
+          ...(options.onStdout ? { onStdout: options.onStdout } : {}),
+          timeoutMs: options.timeoutMs ?? 60_000,
+        }),
+      (result) => result.code !== 0 && REFUSED.test(result.stderr),
+    )
     if (done.code === -1 && done.stderr.includes("ENOENT")) throw fail("kubectl is not installed (or not on PATH)")
     return done
   }
@@ -267,17 +308,21 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const pod = k8sName(request.name)
     if (pod.length > 50) throw fail(`${request.name} is too long a name for a pod and what goes with it (50 characters)`)
 
+    const first = "spec" in request.image
+    let disk = diskOf(pod)
     const there = await get("pod", pod)
     if (there) {
       const phase = there.status?.phase as string | undefined
       const age = Date.now() - Date.parse(there.metadata?.creationTimestamp ?? "")
-      const abandoned = phase === "Pending" && !there.status?.startTime && age > ABANDONED_PENDING_MS
+      // What an sbx that was stopped while creating left: a pod no node ever took; or, under a
+      // sandbox that is only now being made, one that runs on a disk no sandbox was ever recorded on.
+      const abandoned =
+        (phase === "Pending" && !there.status?.startTime && age > ABANDONED_PENDING_MS) ||
+        (first && phase === "Running" && !there.metadata?.deletionTimestamp && age > UNMARKED_MS && !(await get("pvc", disk))?.metadata?.annotations?.[BOOTED])
       if (!abandoned && (there.metadata?.deletionTimestamp || phase === "Running" || phase === "Pending")) throw new NameInUse({ name: request.name })
       await stop(pod)
     }
 
-    const first = "spec" in request.image
-    let disk = diskOf(pod)
     let image: string
     // Its pods run where its image runs: a sandbox made for another kind of machine stays on that kind.
     let arch = config.platform.split("/")[1]!
@@ -506,7 +551,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     return findings
   }
 
-  return { create, find, alive, snapshot, stop, removeDisk, exitSnapshot, deleteSnapshot, identity, doctor, execIn, waitRunning, kubeFlags, namespace: ns, sidecarPod: (pod: string, sidecar: string) => `${pod}-${k8sName(sidecar)}` }
+  return { create, find, alive, snapshot, stop, removeDisk, exitSnapshot, deleteSnapshot, identity, doctor, execIn, waitRunning, forward, sidecarPod: (pod: string, sidecar: string) => `${pod}-${k8sName(sidecar)}` }
 }
 
 export type Cluster = ReturnType<typeof createCluster>

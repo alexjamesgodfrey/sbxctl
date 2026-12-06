@@ -60,7 +60,7 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     // good for a later connection (a connection is carried by the process that asked).
     connectToken: (port) =>
       attempt("connect", async () => {
-        const local = await transport.forward("kubectl", [...(await cluster.kubeFlags()), "-n", cluster.namespace, "port-forward", "--address", "127.0.0.1", `pod/${running.pod}`, `:${port}`])
+        const local = await cluster.forward(running.pod, port)
         return { url: `http://127.0.0.1:${local}`, token: "port-forward" }
       }),
     sidecarExec: (sidecar, command, options) => attempt(`exec in ${sidecar}`, () => cluster.execIn(cluster.sidecarPod(running.pod, sidecar), "sidecar", command, options)),
