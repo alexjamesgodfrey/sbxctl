@@ -171,14 +171,24 @@ def ensure_ca(directory):
 
 
 def certificate_for(directory, ca_key, ca_cert, host):
-    """A certificate for one intercepted host, signed by the VM's CA. Kept between boots."""
-    safe = hashlib.sha256(host.encode()).hexdigest()[:24]
+    """A certificate for one intercepted host, signed by the VM's CA. Kept between boots.
+
+    With key identifiers, which Python 3.13 and later require of a chain (VERIFY_X509_STRICT).
+    The "-2" in its name leaves the ones made without them behind, to be made again."""
+    safe = hashlib.sha256(host.encode()).hexdigest()[:24] + "-2"
     key, cert = os.path.join(directory, "certs", safe + ".key"), os.path.join(directory, "certs", safe + ".crt")
     if not (os.path.exists(key) and os.path.exists(cert)):
         request = openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", key, "-subj", f"/CN={host[:60]}")
         extensions = os.path.join(directory, "certs", safe + ".ext")
         with open(extensions, "w") as f:
-            f.write(f"subjectAltName=DNS:{host}\nextendedKeyUsage=serverAuth\n")
+            f.write(
+                f"subjectAltName=DNS:{host}\n"
+                "basicConstraints=CA:FALSE\n"
+                "keyUsage=digitalSignature,keyEncipherment\n"
+                "extendedKeyUsage=serverAuth\n"
+                "subjectKeyIdentifier=hash\n"
+                "authorityKeyIdentifier=keyid,issuer\n"
+            )
         signed = openssl("x509", "-req", "-CA", ca_cert, "-CAkey", ca_key, "-CAcreateserial", "-days", "825", "-extfile", extensions, stdin=request)
         with open(cert, "wb") as f:
             f.write(signed)

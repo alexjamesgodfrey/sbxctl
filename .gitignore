@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 # Without a slash: a worktree that links to another checkout's node_modules has a link, not a folder.
 node_modules
+dist/
+.vercel/

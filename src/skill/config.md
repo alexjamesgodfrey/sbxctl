@@ -21,6 +21,9 @@ There are two forms, and a machine uses one:
   provider, or local Docker. When it exists it is used and `config.toml` is ignored. `sbx profile
   set` refuses it: edit the code. It is a program the person wrote, so change it only as asked.
 
+A configuration a teammate sent is added to the person's with `sbx config import FILE` (`sbx skill
+show`, "Set up a configuration someone gave the person"): not by hand.
+
 A repo can carry a config of its own, `<repo>/.sbxctl/config.toml` (or `config.ts`), with
 `.sbxctl/setup.sh` next to it. It is read only after the person ran `sbx trust` in that repo.
 **Never run `sbx trust` yourself**, and say so when you changed a file under `.sbxctl/`: sbx may
@@ -245,7 +248,8 @@ slow and rarely changes goes in `sandbox.image` instead, as Dockerfile commands.
   names (`secret = "..."` of an MCP server or an egress header) is one the person creates with
   the provider's own tool, under that name, with the keys the headers use: on Modal,
   `modal secret create NAME KEY=value --env ENVIRONMENT`. When you were handed a token, do not
-  write it anywhere: name the secret in the config and give the person that command to run.
+  write it anywhere, and do not give it to an sbx command: name the secret in the config and give
+  the person that command to run.
 - **Cloud accounts.** `sbx init` and `sbx aws-setup` create a certificate authority and an AWS
   role. The tailnet's policy and OAuth client are set up in Tailscale's console.
 - **Trust.** `sbx trust`, for a repo's config.

@@ -1,0 +1,57 @@
+# Releases: what `curl -fsSL https://sbxctl.dev/install | bash` downloads (the latest one).
+#
+# - A push to main whose package.json version has no release yet makes release v<version>, with
+#   sbx for each platform (scripts/build.ts) and SHA256SUMS. So a release is a version bump on main.
+# - A tag v<version>-<anything> (v0.4.0-rc.1) makes a prerelease, which only SBX_VERSION installs.
+#
+# On macOS, so that the Mac files are signed as they are built.
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*-*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  release:
+    runs-on: macos-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Which release
+        id: which
+        run: |
+          version="v$(jq -r .version package.json)"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            case "$GITHUB_REF_NAME" in "$version"-*) ;; *) echo "tag $GITHUB_REF_NAME, but package.json says $version" >&2; exit 1 ;; esac
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "flags=--prerelease" >> "$GITHUB_OUTPUT"
+          elif gh release view "$version" >/dev/null 2>&1; then
+            echo "$version is released already: bump version in package.json for a new one"
+          else
+            echo "tag=$version" >> "$GITHUB_OUTPUT"
+            echo "flags=--latest --target $GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: oven-sh/setup-bun@v2
+        if: steps.which.outputs.tag
+        with:
+          bun-version: "1.4.4"
+      - if: steps.which.outputs.tag
+        run: bun install --frozen-lockfile --os='*' --cpu='*'
+      - if: steps.which.outputs.tag
+        run: bun test
+      - if: steps.which.outputs.tag
+        run: bun scripts/build.ts
+      - name: The Mac file runs
+        if: steps.which.outputs.tag
+        run: ./dist/sbx-darwin-arm64 version --json
+      - name: Release
+        if: steps.which.outputs.tag
+        run: gh release create "${{ steps.which.outputs.tag }}" dist/* --title "${{ steps.which.outputs.tag }}" --generate-notes ${{ steps.which.outputs.flags }}

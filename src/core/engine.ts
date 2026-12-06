@@ -157,7 +157,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     }
     /** For a shared profile: the registry everyone's sandboxes are kept in (see shared.ts). */
     const sharing = makeSharing(provider.kv, store, profile)
-    const trustedRepo = profile.repo ? (originOf(profile.repo) ?? settings.repo) : undefined
+    // The repo whose config the person trusted: the one that defines the profile, or the main repo
+    // of one imported from that repo's config (sandbox.repo_setup).
+    const trustedRepo = profile.repo ? (originOf(profile.repo) ?? settings.repo) : settings.repoSetup ? settings.repo : undefined
     const ownSetup = trustedRepo ? repoDirname(repoUrl(trustedRepo)) : ""
     /** The engine's own notes on a sandbox, next to the plugins' in the state database. */
     const notes = (name: string) => store.plugin(name, "core")
