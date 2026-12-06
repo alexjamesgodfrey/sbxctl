@@ -334,13 +334,13 @@ The numbers the built-in plugins use, so you can place yours:
 | --- | --- | --- |
 | 10 | aws | AWS hostnames point at the edge sidecar |
 | 20 | tailscale | the tailnet is up, and the registry's `forwards` are reachable |
-| 21 | ssh | sshd and the relay are up; people's accounts are brought up to date (their `/run/sbx/person.d/*.sh` steps) |
+| 21 | ssh | sshd and the relay are up; people's accounts are brought up to date (their `/run/sbx/person.d/*.sh` steps); the umask is 002 from here on, so that what later steps and their programs make in `/work` is open to people's accounts (group `sbx`) |
 | 25 | tailscale-ssh | the second tailnet and its SSH aliases |
+| 25, 26 | claude, codex | the agents' CLIs are installed and configured |
+| 28 | antigravity | `agy` is installed, with the registered MCP servers; nobody is signed in by it |
 | 29 | coauthors | its hooks, and the `git` that gives them to a commit by the shared account |
 | 30 | docker | dockerd is running, and the containers from before the sleep |
 | 60 | repos | the repos are cloned under `/work` (the `base` plugin's step) |
-| 65, 66 | claude, codex | the agents' CLIs are installed and configured |
-| 68 | antigravity | `agy` is installed, with the registered MCP servers; nobody is signed in by it |
 | 70 | rex | the Rex server |
 | 80 | t3 | the T3 server, which starts agents as it comes up |
 

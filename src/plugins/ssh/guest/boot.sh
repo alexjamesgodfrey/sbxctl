@@ -1,6 +1,12 @@
 # SSH, the way people reach this sandbox: sshd on loopback only, and a relay that carries SSH over
 # the WebSocket connections the provider's proxy lets through (each needs a connect token). Who
 # may log in is decided by each person's account here (see person.sh); there is no password.
+#
+# People work in /work side by side with the sandbox itself (root: the clone, T3, the agents), so
+# from here on files are made writable by their group. This step is sourced, so every later step
+# and what it starts has this umask. (The boot used to leave 077 behind, and gVisor applies the
+# umask even under a default ACL: a person could not so much as enter the clone.)
+umask 002
 if ! command -v sshd >/dev/null 2>&1; then
   state "installing ssh"
   { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server sudo acl; } >/var/log/ssh-install.log 2>&1 \
@@ -45,15 +51,27 @@ echo "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" >> /run
 chmod 644 /run/sbx/ssh/environment
 
 # Everyone in group sbx can work in /work, whoever made a file there (the sandbox itself runs as
-# root). Done once for what exists; the default ACL covers what comes later, the clone included.
+# root): directories hand their group on (setgid), and the umask above, here and in people's
+# sessions, keeps files open to it. The default ACL does the same for a root process with another
+# umask, where the kernel lets it. Some providers' snapshots keep neither the setgid bit nor the
+# ACLs, so this is not done once: a boot that finds /work without them puts them back, /work
+# itself at once (the clone lands in it) and what is in it in the background, in one walk that
+# changes only what is wrong, so that nothing waits for a large repo.
 mkdir -p /work
-if [ ! -e /var/lib/sbx/ssh-work-shared ]; then
-  state "sharing /work"
-  chgrp -R sbx /work 2>/dev/null; chmod -R g+rwX /work 2>/dev/null
-  find /work -type d -exec chmod g+s {} + 2>/dev/null
-  setfacl -R -m g:sbx:rwX -m d:g:sbx:rwX /work 2>/dev/null || echo "[sbx] warning: no ACLs on /work; files made later by root may need sudo to change"
-  touch /var/lib/sbx/ssh-work-shared
+if [ ! -g /work ]; then
+  chgrp sbx /work; chmod g+rwxs /work
+  setfacl -m g:sbx:rwX -m d:g:sbx:rwX /work 2>/dev/null || echo "[sbx] warning: no ACLs on /work; files made there by root outside a boot (sbx run) may need sudo to change"
+  (
+    t0=$(date +%s%N)
+    # Group sbx everywhere; the group may do what the owner may; directories as /work above.
+    find /work -mindepth 1 \( ! -group sbx -exec chgrp -h sbx {} + \) , \
+      \( ! -type l \( -perm -u+r ! -perm -g+r -o -perm -u+w ! -perm -g+w -o -perm -u+x ! -perm -g+x \) -exec chmod g=u {} + \) , \
+      \( -type d \( ! -perm -g+s -exec chmod g+s {} + \) , \( -type d -exec setfacl -m g:sbx:rwX -m d:g:sbx:rwX {} + \) \) 2>/dev/null
+    echo "[sbx] /work shared with people's accounts: $(( ($(date +%s%N) - t0) / 1000000 )) ms"
+  ) &
 fi
+# People's own sessions: sshd passes on no umask below 022, so theirs is set as a session opens.
+[ -f /etc/pam.d/sshd ] && ! grep -q 'pam_umask.so umask=002' /etc/pam.d/sshd && echo 'session optional pam_umask.so umask=002' >> /etc/pam.d/sshd
 
 (while [ ! -e /run/sbx/stopping ]; do
    python3 /run/sbx/ssh/relay.py >>/var/log/ssh-relay.log 2>&1

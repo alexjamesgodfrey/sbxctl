@@ -603,4 +603,24 @@ describe("bootFromStdin", () => {
     expect(bootLog).not.toContain("SECRET")
     expect(statSync(join(runDir, "env")).mode & 0o777).toBe(0o600)
   })
+
+  test("the tight umask is for the bundle only: the boot script starts with the usual one", () => {
+    const root = mkdtempSync(join(TMP, "bootstdin-"))
+    const runDir = join(root, "run")
+    const logDir = join(root, "log")
+    mkdirSync(runDir, { recursive: true })
+    mkdirSync(logDir, { recursive: true })
+    const files = new Map([
+      [`${runDir}/deep/kept`, { content: "x\n", mode: "600" }],
+      [`${runDir}/boot.sh`, { content: `umask > '${root}/umask'\necho made > '${root}/made'\n`, mode: "700" }],
+    ])
+    const [, , src] = bootFromStdin()
+    const relocated = src!.replaceAll("/run/sbx", runDir).replaceAll("/var/log/sbx-boot.log", join(logDir, "sbx-boot.log")).replaceAll("/var/log", logDir)
+    const res = spawnSync("python3", ["-c", relocated], { input: encodeCompactPayload(files), encoding: "utf8" })
+    expect(res.status).toBe(0)
+    expect(readFileSync(join(root, "umask"), "utf8").trim()).toBe("0022")
+    expect(statSync(join(root, "made")).mode & 0o777).toBe(0o644)
+    // The bundle itself stays closed.
+    expect(statSync(join(runDir, "deep")).mode & 0o777).toBe(0o700)
+  })
 })
