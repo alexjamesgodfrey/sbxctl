@@ -62,12 +62,14 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("profiles", "read", "flag", "profile ls [--json]", "the profiles, and which is the default"),
   command("profiles", "read", "always", "profile show NAME", "one profile resolved, as JSON"),
   command("profiles", "read", "flag", "profile settings NAME [--json]", "every setting, where it comes from, and which are yours to change"),
+  command("profiles", "change", "flag", "profile default NAME [--json]", "make NAME the profile commands use without -p (written to your config.toml)"),
   command("profiles", "change", "flag", "profile set NAME SECTION.KEY VALUE [--json]", "change a setting of yours (written to your config.toml)"),
   command("profiles", "change", "flag", "profile unset NAME SECTION.KEY [--json]", "take a setting of yours out again"),
   command("profiles", "change", "flag", "profile rm NAME [--json]", "remove one of your profiles"),
   command("profiles", "read", "flag", "doctor [--provider P] [--json]", "check that a profile is ready: on each of its providers, or on P alone"),
   command("profiles", "read", "flag", "config path [--json]", "where the configuration and the state are"),
   command("profiles", "read", "flag", "config check [--json]", "check the configuration without touching anything: settings sbx does not know, profiles that do not resolve"),
+  command("profiles", "interactive", "no", "config setup", "set up your configuration by answering questions: a teammate's file, your sign-ins, the default profile (for a person at a terminal)"),
   command("profiles", "change", "flag", "config import FILE [--repo R] [--replace] [--dry-run] [--json]", "add the profiles of a configuration someone gave you to yours (FILE - reads stdin; --repo R: it is that repo's own config)"),
   command("profiles", "change", "flag", "state setup [--json]", "make the store a shared profile keeps its sandboxes in ([state]): once, by someone allowed to"),
   command("profiles", "change", "no", "trust [--base PROFILE] [--revoke]", "use this repo's sandbox config (.sbxctl/) on this machine"),
@@ -79,6 +81,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("agents", "read", "flag", "commands [--json]", "every command, with those of the profile's plugins"),
   command("agents", "read", "flag", "version [--json]", "which sbxctl this is"),
 
+  command("elsewhere", "change", "flag", "uninstall [--dry-run] [--json]", "take sbx off this machine, as the install script put it there; your configuration and sandboxes stay"),
   command("elsewhere", "serve", "no", "doorman [--port N]", "serve links that wake a sandbox when opened (on an always-on host)"),
 ]
 

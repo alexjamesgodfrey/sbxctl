@@ -110,8 +110,10 @@ describe("AWS Secrets Manager", () => {
   test("says what to do when it can't be read", async () => {
     const message = (answer: Partial<RunResult>) => awsSecrets({}, cli(answer)).read("team/dev/modal").then(() => "read", (e: Error) => e.message)
     expect(await message({ code: 255, stderr: "\nUnable to locate credentials. You can configure credentials by running \"aws login\".\n" })).toBe(
-      'Unable to locate credentials. You can configure credentials by running "aws login". Sign in to AWS first (aws login, SSO or AWS_PROFILE)',
+      'Unable to locate credentials. You can configure credentials by running "aws login". Sign in to AWS with your default profile (`aws sso login`), or name the one you use: `sbx profile set PROFILE secrets.profile <yours>` (an AWS profile in ~/.aws/config)',
     )
+    const named = await awsSecrets({ profile: "acme" }, cli({ code: 255, stderr: "expired" })).read("x").then(() => "read", (e: Error) => e.message)
+    expect(named).toBe("expired. Sign in with the AWS profile acme (`aws sso login --profile acme`), or name the one you use: `sbx profile set PROFILE secrets.profile <yours>`")
     expect(await message({ code: -1, stderr: "Error: spawn aws ENOENT" })).toBe("it is read with the aws CLI, which didn't start (Error: spawn aws ENOENT)")
     expect(await message({ stdout: "not json" })).toBe('its value is not a JSON object of fields, like {"name": "value"}')
     expect(await message({ stdout: '["a"]' })).toBe('its value is not a JSON object of fields, like {"name": "value"}')

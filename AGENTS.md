@@ -30,7 +30,8 @@ keeps that true is below, and `test/agent-native.test.ts` fails when one of thes
    instead>` on stderr and exit 1; an option that does not exist is refused (exit 2), never
    passed over. Parse arguments strictly (`values({...})`, `parseArgs` with `strict: true`).
 3. **Nothing prompts.** A command that needs an answer takes it as an option or on stdin, or
-   fails and says which. Only `sbx tui` is interactive.
+   fails and says which. Only `sbx tui` and `sbx config setup` are interactive, and like the TUI,
+   `config setup` (`src/config-setup.ts`) only runs other `sbx` commands with the answers.
 4. **The TUI adds nothing of its own.** An action there is an `sbx` command
    (`src/tui/actions.ts`), and what it shows is read through a command with `--json` or through
    the same function that command prints (`src/core/report.ts`, `src/core/inspect.ts`).

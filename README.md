@@ -36,14 +36,18 @@ curl -fsSL https://sbxctl.dev/install | bash
 
 On macOS or Linux, this puts `sbx` and `sbxctl` in `~/.sbx/bin` and adds that to your PATH. It is one
 file with Bun inside, so nothing else is needed. Run it again to update; `SBX_VERSION=v0.3.0` installs
-a given release. The files come from this repo's [releases](https://github.com/alexjamesgodfrey/sbxctl/releases),
+a given release, and `sbx uninstall` takes it off again (your configuration stays). The files come from this repo's [releases](https://github.com/alexjamesgodfrey/sbxctl/releases),
 checked against their `SHA256SUMS` (the script is [site/install.sh](site/install.sh)). To work on
 sbxctl itself, run it from a checkout instead ([Setup](#setup)).
 
-A configuration a teammate sent goes into yours with `sbx config import FILE`. That covers a
-repo's own `.sbxctl/config.toml` too, with no checkout of the repo: `--repo OWNER/NAME` gives its
-sandboxes that repo and runs its `.sbxctl/setup.sh` (`sandbox.repo_setup`). Then `sbx doctor` says
-what is left, usually a sign-in of your own.
+With no configuration yet, the install then asks for one (`sbx config setup`, which you can run
+any time): the file a teammate sent you, which of your AWS profiles (or 1Password accounts) reads
+the team's credentials, and your default profile. Each answer is a command an agent can run too:
+`sbx config import FILE` adds a teammate's profiles to yours, `sbx profile set NAME
+secrets.profile P` names your AWS profile, `sbx profile default NAME`. A repo's own
+`.sbxctl/config.toml` works with no checkout of the repo: when it names its repo
+(`[profiles.NAME.sandbox] repo`) its sandboxes get that repo and run its `.sbxctl/setup.sh`
+(`sandbox.repo_setup`); `--repo OWNER/NAME` says which when it does not.
 
 ## Profiles
 

@@ -41,9 +41,10 @@ The command may be installed as `sbx` or `sbxctl`; they are the same. A repo can
    and still print the report.) Exit 2 is a command or an option that does not exist: an option
    a command does not have is refused, not passed over. A command and each of its options are
    separate words: `sbx ls --json`.
-2. **Nothing prompts.** No command waits for an answer. Two things are for a person at a
-   terminal: `sbx tui`, which you never run, and `sbx ssh NAME` without a command, which opens a
-   shell; always give `sbx ssh` a command after `--`. Commands that take a secret read it from
+2. **Nothing prompts.** No command waits for an answer. Three things are for a person at a
+   terminal: `sbx tui` and `sbx config setup`, which you never run (the commands below do what
+   they do), and `sbx ssh NAME` without a command, which opens a shell; always give `sbx ssh` a
+   command after `--`. Commands that take a secret read it from
    stdin.
 3. **Pass `--no-open` to `sbx up`, `sbx pair` and `sbx preview`** unless the person asked to have
    the sandbox in their apps. Without it sbx opens a pairing prompt in T3 Code on the person's
@@ -143,17 +144,20 @@ command fails and says which there are.
 | `sbx profile settings NAME` | every setting: its value, where it comes from, whether it is yours to change, what it is for | `--json` |
 | `sbx profile set NAME SECTION.KEY VALUE` | change one setting | `--json`: `{ profile, setting, value, changed, file, copy }` |
 | `sbx profile unset NAME SECTION.KEY` | take one setting out again | `--json`: the same, with `value` null |
+| `sbx profile default NAME` | make it the profile commands use without `-p` | `--json`: `{ defaultProfile, changed, file, copy }` |
 | `sbx profile rm NAME` | remove a profile from the person's config. Ask first | `--json`: `{ removed, file, copy }` |
 | `sbx doctor [-p PROFILE] [--provider P]` | is the profile ready: credentials, and what each plugin needs. Exit 1 when not. A profile with several providers is checked on each: `ready` and `findings` are about its own, and `otherProviders` has `{ name, provider, ready, findings }` for each other one, with only the findings that differ. With `--provider P`: that one alone | `--json` |
 | `sbx config path` | where the configuration and the state are | `--json` |
+| `sbx config setup` | questions for a person at a terminal: a teammate's file, their sign-ins, the default profile. Never run it: each answer is one of `config import`, `profile set`, `profile default` | |
 | `sbx config check` | check the configuration without touching anything. Exit 1 when something is wrong | `--json` |
-| `sbx config import FILE [--repo R] [--replace] [--dry-run]` | add the profiles of a configuration the person was given to theirs (`FILE` `-`: stdin). `--repo R`: the file is that repo's own `.sbxctl/config.toml` | `--json`: `{ profiles, replaced, defaultProfile, repo, dropped, notes, file, dryRun, copy }` |
+| `sbx config import FILE [--repo R] [--replace] [--dry-run]` | add the profiles of a configuration the person was given to theirs (`FILE` `-`: stdin). `--repo R`: the file is that repo's own `.sbxctl/config.toml`, and does not name the repo | `--json`: `{ profiles, replaced, defaultProfile, repo, dropped, notes, file, dryRun, copy }` |
 | `sbx state setup [-p PROFILE]` | make the store a shared profile keeps its sandboxes in (a DynamoDB table, a D1 database), once. The person's decision: it makes something in their account | `--json`: `{ profile, state, made }` |
 | `sbx trust [--base PROFILE] [--revoke]` | use a repo's sandbox config on this machine (`--base`: which profile of the person's own it builds on). The person's decision | |
 | `sbx commands` | every command | `--json` |
 | `sbx version` | which sbxctl this is | `--json` |
 | `sbx skill show [config]` | this guide; `config` is the reference for the configuration | text |
 | `sbx skill status`, `sbx skill setup`, `sbx skill remove` | whether this guide's skill is installed in each coding agent; install it; remove it | `--json` |
+| `sbx uninstall [--dry-run]` | take sbx off this machine (the file the install script put there, and its PATH lines); the configuration and the sandboxes stay. Only when the person asks | `--json`: `{ removed, kept, dryRun }` |
 | `sbx doorman [--port N]` | a server that wakes sandboxes when their link is opened. Runs until stopped: not for a task | |
 | `sbx tui` | a screen for a person. Never run it | |
 
@@ -214,16 +218,17 @@ sbx doctor -p deployment --json                # what is still needed, and by wh
 - **Pasted text** rather than a file: `sbx config import - --json < file`, after writing it to a
   file of its own, or `pbpaste | sbx config import - --json`.
 - **A repo's own config** pins sbxctl (`sbxctl = "<commit>"`; the import lists the pin in
-  `dropped`, and without `--repo` its `notes` say this): in it the repo is implied. Import it with `--repo OWNER/NAME` when the person or the file names the repo
-  (a repo's config usually says in its comments): its sandboxes then get that repo, and the repo's
-  own `.sbxctl/setup.sh` runs in them (`sandbox.repo_setup`). Without `--repo` the sandboxes get
-  no repo, and nothing from it runs. When the person has that repo checked out and only wants its
+  `dropped`). When it names its repo (`[profiles.NAME.sandbox] repo`), the import takes it as that
+  repo's: its sandboxes get the repo, and the repo's own `.sbxctl/setup.sh` runs in them
+  (`sandbox.repo_setup`); `notes` says so. When it does not, `notes` says that too: import it with
+  `--repo OWNER/NAME` when the person or the file's comments name the repo, else the sandboxes
+  get no repo and nothing from it runs. When the person has that repo checked out and only wants its
   sandboxes, nothing is imported: they run `sbx trust` in it (rule 6).
 - **A profile the person has already** is refused. Use `--replace` only when they say the new one
   replaces theirs; the old file is kept beside it (`copy`).
 - **What is left out** is in `dropped`: a repo's pin, and a default profile when the person has
   one already. `defaultProfile` is the one in effect; to make an imported one the default, when
-  the person wants that, change the `default_profile` line at the top of their `config.toml`.
+  the person wants that: `sbx profile default NAME`.
 - **A token in it** (a key, a password, `ghp_...`): it never goes into the configuration, and
   `config import` refuses a file with one. Import the rest from a copy without the token's line,
   and tell the person how that credential is given instead, by them: GitHub's with
@@ -234,9 +239,11 @@ sbx doctor -p deployment --json                # what is still needed, and by wh
   `repos/<repo>/setup.sh` (runs in that repo's checkout) and `edge-ca.crt`.
 
 What `doctor` then reports with level `fix` is mostly the person's own sign-in: to AWS or
-1Password, where the profile's provider credentials are kept, or to GitHub. Pass each on with its
-`fix`. Which of their AWS profiles or 1Password accounts to read with is theirs to say (`secrets.profile`,
-`secrets.account`): ask, then `sbx profile set NAME secrets.profile THEIRS`. Report the profiles
+1Password, where the profile's provider credentials are kept (`sbx profile show NAME` says
+which, as `credentials`), or to GitHub. Pass each on with its `fix`. Which of their sign-ins sbx
+reads with is theirs to say: for AWS (`secrets.provider` `"aws"`, the default) it is an AWS
+profile in their `~/.aws/config`, `secrets.profile`, which also reaches a DynamoDB `[state]`;
+for 1Password, `secrets.account`. Ask, then `sbx profile set NAME secrets.profile THEIRS`. Report the profiles
 added, the default one, and what is left for the person.
 
 ### Run something in a sandbox

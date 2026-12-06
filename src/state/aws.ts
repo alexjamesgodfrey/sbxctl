@@ -10,6 +10,7 @@
 import { createHash, createHmac } from "node:crypto"
 import { run as runLocal, type RunResult } from "../core/host.ts"
 import type { StateProvider } from "../core/state-provider.ts"
+import { signIn as signInHelp } from "../secrets/aws.ts"
 
 export interface AwsStateOptions {
   /** The table. Default "sbx-state". */
@@ -62,9 +63,9 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
     const out = await run("aws", options.profile ? [...args, "--profile", options.profile] : args, { timeoutMs: 60_000 })
     if (out.timedOut) throw new Error("the aws CLI did not answer within a minute")
     if (out.code === -1) throw new Error(`it is reached with your AWS sign-in, through the aws CLI, which didn't start (${lastLine(out.stderr) || "is it installed?"})`)
-    if (out.code !== 0) throw new Error(`${lastLine(out.stderr) || `aws exited ${out.code}`}. Sign in to AWS first (aws login, SSO or AWS_PROFILE)`)
+    if (out.code !== 0) throw new Error(`${lastLine(out.stderr) || `aws exited ${out.code}`}. ${signInHelp(options.profile)}`)
     const found = JSON.parse(out.stdout) as Credentials
-    if (!found.AccessKeyId || !found.SecretAccessKey) throw new Error("the aws CLI gave no credentials. Sign in to AWS first (aws login, SSO or AWS_PROFILE)")
+    if (!found.AccessKeyId || !found.SecretAccessKey) throw new Error(`the aws CLI gave no credentials. ${signInHelp(options.profile)}`)
     return found
   }
   /** This command's credentials, asked for again shortly before they run out. */

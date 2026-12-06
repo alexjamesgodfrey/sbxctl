@@ -40,10 +40,10 @@
   <p class="note">macOS and Linux. It installs <code>sbx</code> (and <code>sbxctl</code>, the same command) into <code>~/.sbx/bin</code> and adds that to your PATH. Run it again to update. <a href="/install">Read the script</a>.</p>
 
   <h2>Your team's configuration</h2>
-  <p>A team keeps its sandbox setup in a profile. When a teammate sends you theirs, put it in <code>~/.config/sbx/config.toml</code>, or let sbx do it:</p>
+  <p>A team keeps its sandbox setup in a profile. Right after installing, sbx asks for the file a teammate sent you, which of your sign-ins reads the team's credentials, and your default profile. <code>sbx config setup</code> asks again any time. Without the questions:</p>
 <pre>sbx config import team.toml     # adds its profiles to your configuration
 sbx doctor                      # what is still needed: usually a sign-in of your own</pre>
-  <p>A repo's own <code>.sbxctl/config.toml</code> works without a checkout: <code>sbx config import config.toml --repo owner/name</code>.</p>
+  <p>A repo's own <code>.sbxctl/config.toml</code> works without a checkout of the repo.</p>
   <p>Or hand the file to a coding agent and say “set up sbx with this”. An agent without sbx yet can start from <a href="/llms.txt">sbxctl.dev/llms.txt</a>. Agents learn sbx from the guide it ships with (<code>sbx skill show</code>), and <code>sbx skill setup</code> points the agents on your machine at it, when you want that.</p>
 
   <h2>Then</h2>
