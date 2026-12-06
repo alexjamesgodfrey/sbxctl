@@ -5,7 +5,7 @@
  */
 import { describe, expect, test } from "bun:test"
 import { createTestRenderer } from "@opentui/core/testing"
-import { newSandbox, profileActions, sandboxActions } from "../src/tui/actions.ts"
+import { choicesOf, newSandbox, profileActions, sandboxActions } from "../src/tui/actions.ts"
 import { createTui, type TuiDeps } from "../src/tui/app.ts"
 import { bareDetails, BROKEN, liveDetails, NOW, profiles, sandboxes } from "../src/tui/fixtures.ts"
 import { matches } from "../src/tui/fuzzy.ts"
@@ -358,7 +358,8 @@ describe("a new sandbox", () => {
     expect((await render("new-repo")).text).toContain("Repo: acme/api█")
     const other = await render("new-profile", ["up", "return"])
     expect(other.text).toContain("Repo: █")
-    expect(other.app.state.modal?.answers).toEqual(["billing", "personal"])
+    // The third is the provider, which a profile with one is not asked about.
+    expect(other.app.state.modal?.answers).toEqual(["billing", "personal", ""])
   })
 
   test("builds the command from the answers", async () => {
@@ -403,7 +404,60 @@ describe("a new sandbox", () => {
   test("is not offered when no profile resolves", () => {
     expect(newSandbox({ defaultProfile: "lab", profiles: [{ name: "lab", error: BROKEN }] }, [])).toBeUndefined()
     const action = newSandbox(profiles(), ["api"])!
-    expect(action.asks!.map((ask) => ask.label)).toEqual(["Name", "Profile", "Repo", "Branch"])
+    expect(action.asks!.map((ask) => ask.label)).toEqual(["Name", "Profile", "Provider", "Repo", "Branch"])
+  })
+})
+
+describe("a new sandbox in a profile with several providers", () => {
+  const NITRO = { name: "nitro", description: "AWS Nitro sbx/sbx (us-west-2)" }
+  /** The fixture, with `work` able to make a sandbox on AWS as well. */
+  const world = (): World => {
+    const base = fixtureWorld()
+    const profiles = base.profiles.profiles.map((p) => (p.name === "work" && !("error" in p) ? { ...p, providers: [...p.providers, NITRO] } : p))
+    return { ...base, profiles: { ...base.profiles, profiles }, sandboxes: base.sandboxes.map((s) => (s.name === "web" ? { ...s, plugins: { core: { provider: "nitro" } } } : s)) }
+  }
+  const named = (...steps: Keys) => renderScenario(keys("n", { type: "billing" }, "return", ...steps), 120, 34, world())
+
+  test("asks which, offering the ones its configuration names, its own chosen", async () => {
+    const { text, app } = await named("return")
+    expect(text).toContain("Provider")
+    expect(text).toContain("where it runs, and stays")
+    expect(text).toContain("› (•) modal  Modal acme/dev · default")
+    expect(text).toContain("( ) nitro  AWS Nitro sbx/sbx (us-west-2)")
+    expect(text).toContain("3 of 6")
+    expect(app.state.modal?.answers).toEqual(["billing", "work"])
+  })
+
+  test("the one chosen goes into the command", async () => {
+    const chosen = await named("return", "down", "return", "return", "return")
+    expect(chosen.text).toContain("$ sbx up billing -p work --provider nitro --repo acme/api")
+    expect((await named("return", "down", "return", "return", "return", "y", WAIT)).ran).toEqual([["up", "billing", "-p", "work", "--provider", "nitro", "--repo", "acme/api"]])
+    expect((await named("return", "return", "return", "return", "y", WAIT)).ran).toEqual([["up", "billing", "-p", "work", "--provider", "modal", "--repo", "acme/api"]])
+  })
+
+  test("a profile with one is not asked, on the way forward or back", async () => {
+    const repo = await named("up", "return")
+    expect(repo.text).toContain("Repo: █")
+    expect(repo.text).toContain("3 of 5")
+    expect((await named("up", "return", "escape")).text).toContain("› (•) personal")
+    expect((await named("up", "return", "return", "return", "y", WAIT)).ran).toEqual([["up", "billing", "-p", "personal"]])
+  })
+
+  test("esc from the repo comes back to it, keeping the choice", async () => {
+    const back = await named("return", "down", "return", "escape")
+    expect(back.text).toContain("› (•) nitro")
+    expect(back.app.state.modal?.answers).toEqual(["billing", "work"])
+    expect((await named("return", "down", "return", "escape", "escape")).text).toContain("› (•) work")
+  })
+
+  test("the profile says where else, and a sandbox where it is", async () => {
+    const home = await renderScenario(keys(), 120, 34, world())
+    expect(home.text).toContain("work · default  Modal acme/dev (or nitro)")
+    // The cursor on web, which was made on the second provider.
+    const web = await renderScenario(keys(...ON.web), 120, 34, world())
+    expect(web.text).toContain("work · AWS Nitro sbx/sbx (us-west-2)")
+    const api = await renderScenario(keys(), 120, 34, world())
+    expect(api.text).toMatch(/Profile +work · Modal acme\/dev +│/)
   })
 })
 
@@ -578,7 +632,7 @@ describe("profiles", () => {
     expect(ran).toEqual([])
     expect(profileActions({ name: "lab", error: BROKEN }).map((a) => a.command([]))).toEqual([["profile", "rm", "lab"]])
     // A repo's profile is the repo's to change.
-    expect(profileActions({ name: "app", provider: "Modal acme/dev", plugins: [], defaultRepo: null, fromRepo: "/src/app" }).map((a) => a.id)).toEqual(["doctor", "settings"])
+    expect(profileActions({ name: "app", provider: "Modal acme/dev", providers: [{ name: "modal", description: "Modal acme/dev" }], plugins: [], defaultRepo: null, fromRepo: "/src/app" }).map((a) => a.id)).toEqual(["doctor", "settings"])
   })
 
   test("doctor runs for the selected profile", async () => {
@@ -865,7 +919,7 @@ describe("small terminals", () => {
 })
 
 describe("a profile's settings", () => {
-  const work = { name: "work", provider: "Modal acme/dev", plugins: [], defaultRepo: null }
+  const work = { name: "work", provider: "Modal acme/dev", providers: [{ name: "modal", description: "Modal acme/dev" }], plugins: [], defaultRepo: null }
 
   test("are listed by sbx, read only", () => {
     const settings = profileActions(work).find((a) => a.id === "settings")!
@@ -877,7 +931,7 @@ describe("a profile's settings", () => {
     const team = { ...work, name: "team", fromRepo: "/src/team", switches: [{ key: "rex.app", value: true }, { key: "t3.auto_pair", value: false }] }
     const change = profileActions(team).find((a) => a.id === "change")!
     expect(change).toMatchObject({ key: "e", confirm: { kind: "yes" } })
-    expect(change.asks![0]!.choices!.options.map((o) => o.label)).toEqual(["rex.app  on → off", "t3.auto_pair  off → on"])
+    expect(choicesOf(change.asks![0], [])!.options.map((o) => o.label)).toEqual(["rex.app  on → off", "t3.auto_pair  off → on"])
     expect(change.command(["rex.app"])).toEqual(["profile", "set", "team", "rex.app", "false"])
     expect(change.command(["t3.auto_pair"])).toEqual(["profile", "set", "team", "t3.auto_pair", "true"])
     expect(change.effect).toContain("What shapes its sandboxes is the repo's.")

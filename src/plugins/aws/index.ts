@@ -62,7 +62,7 @@ const EDGE_IMAGE: ImageSpec = {
 }
 
 /** The profile's edge CA certificate on the broker host. Its key exists only in the provider secret. */
-export const caCertificatePath = (ctx: ProfileContext) => join(ctx.profile.dir, "edge-ca.crt")
+export const caCertificatePath = (ctx: ProfileContext) => join(ctx.profile.providerDir, "edge-ca.crt")
 
 /** The domains the edge handles: the profile's AWS ones and what other plugins ask for. */
 const edgeDomains = (ctx: ProfileContext, intercept: ReadonlyArray<string>) => [...new Set([...intercept, ...ctx.registry.edge.domains])]
@@ -101,15 +101,15 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
       await caCertificate(ctx)
     },
     doctor: async (ctx): Promise<Finding[]> => {
-      const name = ctx.profile.base
+      const at = ctx.profile.flags
       const findings: Finding[] = [
         (await ctx.provider.hasSecret(caSecret))
           ? { level: "ok", label: "edge CA" }
-          : { level: "fix", label: "edge CA", fix: `sbx init -p ${name}` },
+          : { level: "fix", label: "edge CA", fix: `sbx init ${at}` },
       ]
       if (roleArn) findings.push({ level: "ok", label: `AWS role ${roleArn.split("/").pop()}` })
       else if (await ctx.provider.hasSecret(secret)) findings.push({ level: "ok", label: "AWS static keys secret" })
-      else findings.push({ level: "fix", label: "AWS static keys secret", fix: `sbx aws-setup -p ${name} --aws-profile …   (a role, no stored keys; or static keys: sbx secret aws -p ${name} --aws-profile …)` })
+      else findings.push({ level: "fix", label: "AWS static keys secret", fix: `sbx aws-setup ${at} --aws-profile …   (a role, no stored keys; or static keys: sbx secret aws ${at} --aws-profile …)` })
       return findings
     },
 
@@ -198,7 +198,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
     sandbox: async (ctx) => {
       // A first boot builds the image; without the certificate it would trust no edge, for good.
       if (ctx.sandbox.firstBoot && !ctx.planning && !(await caCertificate(ctx))) {
-        throw new Error(`profile ${ctx.profile.base} has no edge CA yet: run \`sbx init -p ${ctx.profile.base}\` first`)
+        throw new Error(`profile ${ctx.profile.base} has no edge CA on ${ctx.provider.description} yet: run \`sbx init ${ctx.profile.flags}\` first`)
       }
       const domains = edgeDomains(ctx, intercept)
       const more: string[] = []

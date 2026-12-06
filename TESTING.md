@@ -377,9 +377,12 @@ Several at once, and one that is stopped (exe.dev only):
 | `sbx sleep t1`, then `sbx up t1` and `kill -9` it right after `waking t1` | `sbx ls` says `t1` is asleep while its VM runs. Ten minutes later, any `sbx up` in the profile says `paused sbx-t1-<id> at exe.dev: it was up with no sandbox running in it`; `sbx up t1` then wakes it with its files |
 | `ssh exe.dev restart sbx-t1-<id>` while `t1` is awake (as when exe.dev boots a VM again) | `sbx ls` says `t1 went to sleep by itself`: nothing of the instance survived the boot, and sbx doesn't take a leftover pid for it |
 
-Changing provider: with a sandbox made on one provider, set the profile to the other. `sbx up` of that
-sandbox is refused with `… was made with the modal provider, and profile P now uses exe …`; a new
-sandbox is made on the new one; set it back and the first works again.
+Two providers in one profile: give a profile both sections and `provider = "modal"`. `sbx up a` makes
+`a` on Modal and `sbx up b --provider exe` makes `b` on exe.dev; `sbx ls` shows which under `ON`;
+`sbx sleep b`, `sbx up b` and `sbx rm a b` need no `--provider`; `sbx up a --provider exe` is refused
+with `a runs on modal, not exe: a sandbox stays on the provider it was made on`. `sbx doctor` lists
+what exe.dev lacks under `with --provider exe`. Take the `[exe]` section out: `sbx up b` is refused with
+`… was made with the exe provider, which profile P no longer has …`; put it back and it works again.
 
 ## Where to look
 | What | Where |

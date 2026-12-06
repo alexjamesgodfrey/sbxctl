@@ -27,7 +27,7 @@ process.env.OPENCODE_BROWSER_PORT = NO_RELAY
 const registry = (): Registry => ({ agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } })
 const context = (o: { name?: string; owner?: string; reg?: Registry; ports?: Array<{ name: string; port: number }> } = {}): SandboxContext =>
   ({
-    profile: { name: "team", base: "team", dir: TMP },
+    profile: { name: "team", base: "team", dir: TMP, providerDir: TMP, flags: "-p team" },
     settings: { ports: o.ports ?? [], preview: {} },
     registry: o.reg ?? registry(),
     say: () => {},

@@ -85,7 +85,7 @@ export const models = (options: ModelsOptions): SandboxPlugin => {
         findings.push(
           (await ctx.provider.hasSecret(keySecret))
             ? { level: "ok", label: `model proxy key (${keySecret})` }
-            : { level: "fix", label: "model proxy key", fix: `sbx secret models -p ${ctx.profile.base} < key-file` },
+            : { level: "fix", label: "model proxy key", fix: `sbx secret models ${ctx.profile.flags} < key-file` },
         )
       }
       try {

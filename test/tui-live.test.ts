@@ -164,8 +164,8 @@ describe("the profiles", () => {
     expect(profilesOf(root)).toEqual({
       defaultProfile: "work",
       profiles: [
-        { name: "personal", provider: "Modal jdoe/main", plugins: [], defaultRepo: null },
-        { name: "work", provider: "Modal acme/dev", plugins: ["tailscale", "t3"], defaultRepo: "acme/api" },
+        { name: "personal", provider: "Modal jdoe/main", providers: [{ name: "fake", description: "Modal jdoe/main" }], plugins: [], defaultRepo: null },
+        { name: "work", provider: "Modal acme/dev", providers: [{ name: "fake", description: "Modal acme/dev" }], plugins: ["tailscale", "t3"], defaultRepo: "acme/api" },
         { name: "lab", error: 'profile lab: needs a sandbox provider, e.g. provider: modal({ profile: "..." })' },
         { name: "Not-A-Name", error: "profile Not-A-Name: profile names are lowercase letters, digits and dashes (max 20)" },
       ],

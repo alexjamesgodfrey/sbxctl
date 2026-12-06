@@ -38,7 +38,7 @@ export const codex = (options: CodexOptions = {}): SandboxPlugin => {
       if (auth !== "api-key") return []
       return (await ctx.provider.hasSecret(secret))
         ? [{ level: "ok", label: "OpenAI API key (Codex)" }]
-        : [{ level: "fix", label: "OpenAI API key (Codex)", fix: `sbx secret openai -p ${ctx.profile.base}   (key on stdin)` }]
+        : [{ level: "fix", label: "OpenAI API key (Codex)", fix: `sbx secret openai ${ctx.profile.flags}   (key on stdin)` }]
     },
     commands: [
       {

@@ -75,7 +75,7 @@ Every hook gets a context. Hooks about one sandbox get a `SandboxContext`, the o
 
 | `ProfileContext` | |
 | --- | --- |
-| `profile` | `{ name, base, dir }`. `base` is the profile whose accounts and credentials this one uses: itself, or the profile it extends (a repo's profile built on one of the user's own). Name tags, roles and secrets after `base`, never after `name`. `dir` is the base profile's directory on the broker host (`~/.config/sbx/profiles/<base>`): setup scripts, certificates, anything of the user's that is per profile. |
+| `profile` | `{ name, base, dir, providerDir, flags }`. `base` is the profile whose accounts and credentials this one uses: itself, or the profile it extends (a repo's profile built on one of the user's own). Name tags, roles and secrets after `base`, never after `name`. `dir` is the base profile's directory on the broker host (`~/.config/sbx/profiles/<base>`): setup scripts, anything of the user's that is per profile. `providerDir` is where to keep what was read back from the provider (a certificate whose key is a provider secret): `dir` for the profile's own provider, a folder of its own for [another one](#a-profile-with-several-providers). `flags` is how a command names this profile and provider, for a line that tells a person what to run: `` `sbx secret acme ${ctx.profile.flags}` ``. |
 | `settings` | The profile's settings: `cpu`, `memoryMiB`, `timeoutHours`, `idleMinutes`, `keepSnapshots`, `region`, `runtime`, `git`, `welcome`, `repo`, `repos`, `repoPanes`, `image`, `ports`, `preview`. |
 | `provider` | `name`, `description`, `app`, `capabilities`, and the provider's secrets: `hasSecret(name)`, `putSecret(name, values)`, `readSecret(name)`. Also `identity(sidecar)`: the OIDC issuer, audience and subject patterns of a sidecar's identity token. |
 | `registry` | What plugins offer each other. See [The registry](#the-registry). |
@@ -662,8 +662,25 @@ to it:
 doctor: async (ctx) =>
   (await ctx.provider.hasSecret(secret))
     ? [{ level: "ok", label: "Acme API token" }]
-    : [{ level: "fix", label: "Acme API token", fix: `sbx secret acme -p ${ctx.profile.name}   (token on stdin)` }],
+    : [{ level: "fix", label: "Acme API token", fix: `sbx secret acme ${ctx.profile.flags}   (token on stdin)` }],
 ```
+
+### A profile with several providers
+
+A profile can have more than one sandbox provider (`[modal]` and `[nitro]`; in code, `providers: [...]`
+next to `provider`), and each sandbox stays on the one it was made on. A plugin never has to know. Every
+hook and every command runs with the context of one provider: the one the sandbox is on, or for a
+command that is about no sandbox, the profile's own or the one `--provider` names. So `ctx.provider` is
+always the right one, and a secret a plugin stores is stored with it. Three things follow:
+
+- Don't branch on `ctx.provider.name`. Ask for what you need with `requires`, or look at
+  `ctx.provider.capabilities`.
+- Write `ctx.profile.flags` where a message names the command to run, so that it reaches the same
+  provider again (`-p work --provider nitro`).
+- Keep a file that mirrors something of the provider's under `ctx.profile.providerDir`, not `dir`.
+
+A command is about a sandbox when its first argument names one of the profile's (`sbx ssh api`): it
+then runs on that sandbox's provider without being told.
 
 ## Walk-through: the dotfiles plugin
 

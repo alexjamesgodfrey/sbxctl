@@ -401,7 +401,7 @@ const context = (
   sandbox: string,
   o: { repos?: string[]; repoPanes?: SandboxContext["settings"]["repoPanes"]; previewPanes?: SandboxContext["settings"]["repoPanes"]; kind?: "dev" | "preview"; network?: NetworkInfo | null; said?: string[] } = {},
 ): SandboxContext => ({
-  profile: { name: "work", base: "work", dir: "/nowhere" },
+  profile: { name: "work", base: "work", dir: "/nowhere", providerDir: "/nowhere", flags: "-p work" },
   settings: {
     cpu: 2, memoryMiB: 4096, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 1,
     git: { name: "", email: "" }, welcome: { enabled: true, prompt: "" }, repos: [], repoPanes: o.repoPanes ?? {}, image: [], ports: [],

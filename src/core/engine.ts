@@ -8,7 +8,8 @@
  */
 import { randomBytes } from "node:crypto"
 import { Cause, Effect, Exit, Schedule } from "effect"
-import type { ProfileConfig } from "./config.ts"
+import { join } from "node:path"
+import { providersOf, type ProfileConfig } from "./config.ts"
 import { assemble, bootFromStdin, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
 import { isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
 import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
@@ -135,8 +136,16 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const settings = profile.settings
     const plugins: ReadonlyArray<SandboxPlugin> = [base(), ...profile.plugins]
     const registry: Registry = { agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }
+    // The profile's own provider, or another one a sandbox of it can be made on (config.ts, onProvider).
+    const own = providersOf(profile)[0]!.name === provider.name
     const pctx: ProfileContext = {
-      profile: { name: profile.name, base: profile.base, dir: profile.dir },
+      profile: {
+        name: profile.name,
+        base: profile.base,
+        dir: profile.dir,
+        providerDir: own ? profile.dir : join(profile.dir, "providers", provider.name),
+        flags: own ? `-p ${profile.base}` : `-p ${profile.base} --provider ${provider.name}`,
+      },
       settings,
       provider: {
         name: provider.name,
@@ -230,14 +239,19 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     /**
      * A sandbox stays with the provider it was made with: its snapshots and its instance are
-     * that provider's. The name of another provider, when the profile has changed to one since.
+     * that provider's. The name of another provider than this engine's, for a sandbox made on one:
+     * a command reaches such a sandbox through the engine of its own provider (cli-main.ts).
      */
     const madeElsewhere = (sandbox: Sandbox) => {
       const made = notes(sandbox.name).get().provider
       return typeof made === "string" && made !== provider.name ? made : null
     }
     const elsewhere = (sandbox: Sandbox, made: string) =>
-      fail(`${sandbox.name} was made with the ${made} provider, and profile ${profile.name} now uses ${provider.name}: use and remove it with the profile's provider set back to ${made}`)
+      fail(
+        providersOf(profile).some((p) => p.name === made)
+          ? `${sandbox.name} runs on ${made}, not ${provider.name}: a sandbox stays on the provider it was made on`
+          : `${sandbox.name} was made with the ${made} provider, which profile ${profile.name} no longer has: give the profile its [${made}] section back to use or remove it`,
+      )
 
     const need = (name: string) =>
       Effect.gen(function* () {

@@ -783,11 +783,15 @@ describe("configuration", () => {
     expect(input.provider).toMatchObject({ name: "exe", description: "exe.dev (team)" })
   })
 
-  test("config.toml: with both, the profile says which, and one line swaps them", () => {
+  test("config.toml: with both, a sandbox can be made on either, and the profile says which a new one gets", () => {
     const both = { modal: { profile: "acme" }, exe: { ssh_key: "/dev/null" } }
-    expect(() => profileInput("p", sections(both))).toThrow('has credentials for both Modal and exe.dev: say which runs its sandboxes, [profiles.p] provider = "modal" or provider = "exe"')
-    expect(profileInput("p", sections({ ...both, provider: "exe" })).provider!.name).toBe("exe")
-    expect(profileInput("p", sections({ ...both, provider: "modal" })).provider!.name).toBe("modal")
+    expect(() => profileInput("p", sections(both))).toThrow('has settings for several providers (modal, exe): say which a new sandbox is made on unless another is asked for, [profiles.p] provider = "modal" or "exe"')
+    const onExe = profileInput("p", sections({ ...both, provider: "exe" }))
+    expect([onExe.provider!.name, ...onExe.providers!.map((p) => p.name)]).toEqual(["exe", "modal"])
+    const onModal = profileInput("p", sections({ ...both, provider: "modal" }))
+    expect([onModal.provider!.name, ...onModal.providers!.map((p) => p.name)]).toEqual(["modal", "exe"])
+    // With one, there is no other.
+    expect(profileInput("p", sections({ modal: { profile: "acme" } })).providers).toEqual([])
     expect(() => profileInput("p", sections({ ...both, provider: "gcp" }))).toThrow('provider is "modal", "exe" or "nitro", not "gcp"')
     expect(() => profileInput("p", sections({ modal: { profile: "acme" }, provider: "exe" }))).toThrow("needs exe.dev credentials")
     expect(() => profileInput("p", sections({ exe: { ssh_key: "/dev/null", llm: "no" } }))).toThrow('[exe] llm is true, false or ""')
@@ -910,11 +914,18 @@ describe("the engine on exe.dev", () => {
     const there = await Effect.runPromise(
       makeEngine({ name: "test", base: "test", dir: "/nonexistent", provider: other.definition, plugins: [], settings: SETTINGS, shared: false, source: "" }, store).pipe(Effect.provide(other.layer)),
     )
-    const message = "api was made with the exe provider, and profile test now uses modal: use and remove it with the profile's provider set back to exe"
-    for (const command of [there.up("api"), there.sleep("api"), there.rm("api"), there.run("api", "true")]) {
-      const exit = await Effect.runPromiseExit(command.pipe(Effect.provideService(Clock.Clock, quick)))
-      expect(Exit.isFailure(exit) && (Cause.squash(exit.cause) as Error).message).toBe(message)
+    const refused = async (engine: typeof there, message: string) => {
+      for (const command of [engine.up("api"), engine.sleep("api"), engine.rm("api"), engine.run("api", "true")]) {
+        const exit = await Effect.runPromiseExit(command.pipe(Effect.provideService(Clock.Clock, quick)))
+        expect(Exit.isFailure(exit) && (Cause.squash(exit.cause) as Error).message).toBe(message)
+      }
     }
+    await refused(there, "api was made with the exe provider, which profile test no longer has: give the profile its [exe] section back to use or remove it")
+    // A profile that has both: the sandbox is reached through its own provider's engine, not this one.
+    const both = await Effect.runPromise(
+      makeEngine({ name: "test", base: "test", dir: "/nonexistent", provider: other.definition, providers: [other.definition, here.engine.profile.provider], plugins: [], settings: SETTINGS, shared: false, source: "" }, store).pipe(Effect.provide(other.layer)),
+    )
+    await refused(both, "api runs on exe, not modal: a sandbox stays on the provider it was made on")
     // Looking at what is awake doesn't ask the wrong provider about it.
     await go(there.check)
     expect(other.timeline).toEqual([])

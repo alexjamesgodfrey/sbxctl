@@ -246,7 +246,7 @@ describe("the CLI, as an agent runs it", () => {
     const listed = sbx("profile", "ls", "--json")
     expect(listed.json()).toEqual({
       defaultProfile: "work",
-      profiles: [{ name: "work", provider: "Modal m/dev", plugins: ["ssh", "codex", "claude", "antigravity", "lazyvim", "t3", "rex", "sleep"], defaultRepo: "acme/app", sandboxes: 0 }],
+      profiles: [{ name: "work", provider: "Modal m/dev", providers: [{ name: "modal", description: "Modal m/dev" }], plugins: ["ssh", "codex", "claude", "antigravity", "lazyvim", "t3", "rex", "sleep"], defaultRepo: "acme/app", sandboxes: 0 }],
     })
     expect(sbx("preview", "ls", "--json", "--local").code).not.toBe(0) // an option that does not exist is refused, not ignored
   })
@@ -424,6 +424,61 @@ describe("the CLI, as an agent runs it", () => {
     expect(JSON.parse(run("ls", "--local", "--json").stdout)).toEqual({ sandboxes: [] })
     // Without --json, as before: what people read is on stdout.
     expect(run("up", "web", "--no-open").stdout).toContain("web: sb-1")
+  })
+
+  test("a profile with several providers: a new sandbox goes where it is asked to, and a command finds it there by itself", () => {
+    const dir = join(home, "several")
+    mkdirSync(dir)
+    writeFileSync(
+      join(dir, "sbxctl.config.ts"),
+      `import { defineConfig } from "sbxctl"\nimport { fakeProvider } from ${JSON.stringify(join(import.meta.dir, "fake-provider.ts"))}\n` +
+        `const one = fakeProvider({ name: "one", description: "Fake one" }).definition\nconst two = fakeProvider({ name: "two", description: "Fake two" }).definition\n` +
+        `export default defineConfig({ profiles: { test: { provider: one, providers: [two], plugins: [] } } })\n`,
+    )
+    const run = (...args: string[]) => {
+      const r = spawnSync(process.execPath, [join(SRC, "cli.ts"), ...args], { cwd: home, encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: dir, SBX_STATE_DIR: join(dir, "state"), SBX_NO_PIN: "1", SBXCTL_PROG: "sbx" } })
+      return { code: r.status, stdout: r.stdout, stderr: r.stderr, json: <T = any>(): T => JSON.parse(r.stdout) as T }
+    }
+    const listed = () => Object.fromEntries((run("ls", "--local", "--json").json().sandboxes as Array<{ name: string; provider: string; status: string }>).map((s) => [s.name, `${s.status} on ${s.provider}`]))
+
+    // The configuration says which there are, its own first.
+    const profile = run("profile", "ls", "--json").json().profiles[0]
+    expect(profile).toMatchObject({ provider: "Fake one", providers: [{ name: "one", description: "Fake one" }, { name: "two", description: "Fake two" }] })
+    expect(run("profile", "ls").stdout).toContain("Fake one (or two)")
+
+    // Nothing is made on a provider the profile does not have.
+    const nope = run("up", "a", "--provider", "three", "--no-open", "--json")
+    expect([nope.code, nope.stdout, nope.stderr]).toEqual([1, "", 'sbx: profile test has no provider called "three": --provider is one or two\n'])
+    expect(run("plan", "a", "--json").json().provider).toBe("Fake one")
+    expect(run("plan", "a", "--provider", "two", "--json").json().provider).toBe("Fake two")
+
+    expect(run("up", "a", "--no-open", "--json").json().sandbox).toMatchObject({ name: "a", provider: "one" })
+    expect(run("up", "b", "--provider", "two", "--no-open", "--json").json().sandbox).toMatchObject({ name: "b", provider: "two" })
+    expect(listed()).toEqual({ a: "awake on one", b: "awake on two" })
+    expect(run("ls", "--local").stdout).toMatch(/NAME +PROFILE +ON +STATUS[^\n]*\na +test +one +awake[^\n]*\nb +test +two +awake/)
+
+    // Later commands need no --provider, and one that names another provider is refused.
+    expect(run("plan", "b", "--json").json().provider).toBe("Fake two")
+    // (Each run is a new process, where the fake's instance is gone: what matters is which provider was asked.)
+    expect(run("sleep", "b", "--json").json().sandbox).toMatchObject({ name: "b", provider: "two" })
+    const moved = run("up", "b", "--provider", "one", "--no-open")
+    expect([moved.code, moved.stderr]).toEqual([1, "sbx: b runs on two, not one: a sandbox stays on the provider it was made on\n"])
+    expect(run("up", "b", "--provider", "two", "--no-open", "--json").json().sandbox).toMatchObject({ provider: "two", status: "awake" })
+
+    // The profile is checked on each; whether it is ready is about its own.
+    const doctor = run("doctor", "--json")
+    expect(doctor.json()).toMatchObject({ profile: "test", provider: "Fake one", ready: true, otherProviders: [{ name: "two", provider: "Fake two", ready: true, findings: [{ level: "ok", label: "Fake two: credentials work" }] }] })
+    expect(run("doctor").stdout).toContain("with --provider two: Fake two\n  ok   Fake two: credentials work\n")
+    const only = run("doctor", "--provider", "two", "--json").json()
+    expect([only.provider, only.otherProviders]).toEqual(["Fake two", undefined])
+
+    // Several at once, each through its own.
+    expect(run("rm", "a", "b", "--force", "--json").json()).toEqual({ removed: ["a", "b"] })
+    expect(listed()).toEqual({})
+
+    // A command that is about no provider refuses the option.
+    const ls = run("ls", "--provider", "two")
+    expect([ls.code, ls.stderr]).toEqual([2, expect.stringContaining("sbx: ls takes no --provider")])
   })
 
   test("--help on a command says how that command is used", () => {

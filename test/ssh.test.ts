@@ -22,7 +22,7 @@ const registry = (): Registry => ({ agents: [], mcpServers: [], lends: [], forwa
 const context = (o: { name?: string; ports?: Array<{ name: string; port: number }>; owner?: string; secrets?: Map<string, Record<string, string>>; said?: string[]; reg?: Registry } = {}): SandboxContext => {
   const secrets = o.secrets ?? new Map()
   return {
-    profile: { name: "team", base: "team", dir: join(HOME, "profile") },
+    profile: { name: "team", base: "team", dir: join(HOME, "profile"), providerDir: join(HOME, "profile"), flags: "-p team" },
     settings: {
       cpu: 2, memoryMiB: 4096, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 1,
       git: { name: "", email: "" }, welcome: { enabled: true, prompt: "" }, repos: [], repoPanes: {}, image: [], ports: o.ports ?? [], preview: {},

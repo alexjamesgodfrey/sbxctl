@@ -360,8 +360,20 @@ export interface ProfileContext {
      * (a repo's profile built on one of your own). Name tags, roles and secrets after this one.
      */
     readonly base: string
-    /** The base profile's directory on the broker host: certificates, your own setup scripts. */
+    /** The base profile's directory on the broker host: your own setup scripts. */
     readonly dir: string
+    /**
+     * Where this machine keeps what it read back from the provider (a certificate, say). A
+     * profile can have several providers, each with secrets of its own, so what is kept of one
+     * is kept apart: `dir` itself for the profile's own provider, a folder in it for another.
+     */
+    readonly providerDir: string
+    /**
+     * How a command names this profile and provider, for a line that tells a person what to run:
+     * `sbx init ${flags}`. "-p work", or "-p work --provider nitro" for a provider that is not
+     * the profile's own.
+     */
+    readonly flags: string
   }
   readonly settings: CoreSettings
   readonly provider: ProviderAccess

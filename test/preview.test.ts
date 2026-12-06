@@ -224,7 +224,7 @@ describe("sbx preview", () => {
   test("its panes and its idle time are the preview's, where the profile has some", async () => {
     const ctx = (kind: "dev" | "preview") =>
       ({
-        profile: { name: "app", base: "mine", dir: EMPTY_DIR },
+        profile: { name: "app", base: "mine", dir: EMPTY_DIR, providerDir: EMPTY_DIR, flags: "-p mine" },
         settings: { ...SETTINGS, repoPanes: { app: [{ label: "dev", command: "./dev.sh" }], docs: [{ label: "docs", command: "make serve" }] }, preview: { idleMinutes: 10, repoPanes: { app: [{ label: "dev", command: "./dev.sh --public" }] } } },
         provider: { name: "fake", capabilities: new Set() },
         registry: { agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } },
@@ -272,7 +272,7 @@ describe("published ports", () => {
   })
 
   test("the tailnet plugin says where each is", async () => {
-    const ctx = { profile: { name: "app", base: "mine", dir: EMPTY_DIR }, settings: { ...SETTINGS, ports: PORTS }, registry: { agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as unknown as SandboxContext
+    const ctx = { profile: { name: "app", base: "mine", dir: EMPTY_DIR, providerDir: EMPTY_DIR, flags: "-p mine" }, settings: { ...SETTINGS, ports: PORTS }, registry: { agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as unknown as SandboxContext
     const plugin = net()
     plugin.register!(ctx)
     const instance = { id: "sb", exec: async (command: string) => ({ code: 0, stdout: dns(command)?.stdout ?? "", stderr: "" }), tunnelUrl: async () => "", connectToken: async () => ({ url: "", token: "" }), sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }) } as Instance
@@ -350,7 +350,7 @@ describe("published ports", () => {
   })
 
   test("the device's own record of its name is believed only as this sandbox's name on this tailnet", async () => {
-    const ctx = { profile: { name: "app", base: "mine", dir: EMPTY_DIR }, settings: SETTINGS, registry: { agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as unknown as SandboxContext
+    const ctx = { profile: { name: "app", base: "mine", dir: EMPTY_DIR, providerDir: EMPTY_DIR, flags: "-p mine" }, settings: SETTINGS, registry: { agents: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as unknown as SandboxContext
     net().register!(ctx)
     const at = (recorded: string) => ctx.registry.network!.url("api", { id: "sb", exec: async () => ({ code: 0, stdout: `${recorded}\n`, stderr: "" }), tunnelUrl: async () => "", connectToken: async () => ({ url: "", token: "" }), sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }) } as Instance)
     expect(await at("mine-api.example.ts.net")).toBe("https://mine-api.example.ts.net")

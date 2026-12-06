@@ -8,6 +8,7 @@ import type { Sandbox, Status } from "../core/state.ts"
 import { type Action, commandLine } from "./actions.ts"
 import {
   currentAsk,
+  currentChoices,
   groups,
   itemActions,
   keyActions,
@@ -16,6 +17,7 @@ import {
   type ProfileInfo,
   type RunState,
   shortRepo,
+  stepOf,
   subject,
   subjectProfile,
   type Theme,
@@ -211,15 +213,22 @@ const statusNote = (sandbox: Sandbox, now: number) => {
 
 // ---------------------------------------------------------------- sandboxes
 
-/** What the configuration says of a sandbox's profile; nothing while the configuration is unread. */
-const profileNote = (state: TuiState, info: ProfileInfo | undefined, gap: string): Segment =>
+/**
+ * What the configuration says of a sandbox's profile; nothing while the configuration is unread.
+ * For one sandbox: the provider it is on, which in a profile with several need not be the first.
+ */
+const profileNote = (state: TuiState, info: ProfileInfo | undefined, gap: string, sandbox?: Sandbox): Segment =>
   !state.profiles
     ? segment("")
     : !info
       ? segment(`${gap}not in the configuration`, COLORS.warn)
       : "error" in info
         ? segment(`${gap}✗ does not resolve`, COLORS.bad)
-        : segment(`${gap}${info.provider}`, COLORS.dim)
+        : segment(`${gap}${sandbox ? (info.providers.find((one) => one.name === sandbox.plugins.core?.provider)?.description ?? info.provider) : providersNote(info)}`, COLORS.dim)
+
+/** A profile's provider, and the names of the others a sandbox of it can be made on. */
+const providersNote = (info: { provider: string; providers: ReadonlyArray<{ name: string }> }) =>
+  `${info.provider}${info.providers.length > 1 ? ` (or ${info.providers.slice(1).map((one) => one.name).join(", ")})` : ""}`
 
 const groupHeading = (state: TuiState, group: Group): Row =>
   row(segment(group.profile, COLORS.dim, true), segment(group.isDefault ? " · default" : "", COLORS.accent), profileNote(state, group.info, "  "))
@@ -349,7 +358,7 @@ const sandboxDetails = (state: TuiState, sandbox: Sandbox): Row[] => {
   const older = sandbox.snapshotHistory.length
   return [
     row(segment(`${mark} ${sandbox.status}`, COLORS[tone], true), segment(` · ${statusNote(sandbox, state.now)}`, COLORS.dim)),
-    field("Profile", segment(sandbox.profile), profileNote(state, profile, " · ")),
+    field("Profile", segment(sandbox.profile), profileNote(state, profile, " · ", sandbox)),
     field("Repo", sandbox.repo ? segment(shortRepo(sandbox.repo)) : segment("— none", COLORS.dim)),
     field("Branch", sandbox.branch ? segment(sandbox.branch) : segment("the repo's default", COLORS.dim)),
     field("Workdir", segment(sandbox.workdir)),
@@ -400,7 +409,7 @@ const profileList = (state: TuiState): { rows: Row[]; cursor: number } => {
           ? [...name, segment(`✗ ${profile.error}`, COLORS.bad)]
           : [
               ...name,
-              segment(pad(profile.provider, PROFILE_COLUMNS[1][1])),
+              segment(pad(providersNote(profile), PROFILE_COLUMNS[1][1])),
               segment(pad(counted((state.sandboxes ?? []).filter((sandbox) => sandbox.profile === profile.name)), PROFILE_COLUMNS[2][1])),
               segment(profile.plugins.join(", "), COLORS.dim),
             ],
@@ -422,7 +431,10 @@ const profileDetails = (state: TuiState, profile: ProfileInfo, width: number): R
   const mine = (state.sandboxes ?? []).filter((sandbox) => sandbox.profile === profile.name)
   const plugins = wrap(profile.plugins.join(", ") || "none", Math.max(8, width - 12))
   return [
-    row(label("Provider"), segment(profile.provider)),
+    // Each one a sandbox of it can be made on, and how a new one gets there.
+    ...profile.providers.map((one, i) =>
+      row(label(i === 0 ? "Provider" : ""), segment(one.description), segment(profile.providers.length > 1 ? (i === 0 ? "  for new sandboxes, unless another is chosen" : `  --provider ${one.name}`) : "", COLORS.dim)),
+    ),
     row(label("Repo"), profile.defaultRepo ? segment(profile.defaultRepo) : segment("— none", COLORS.dim), segment("  for new sandboxes", COLORS.dim)),
     ...plugins.map((text, i) => row(label(i === 0 ? "Plugins" : ""), segment(text))),
     row(
@@ -616,12 +628,13 @@ const modalBox = (state: TuiState, width: number, height: number) => {
   const action = modal.action
   const inner = Math.max(12, Math.min(width - 8, 96) - 4)
   const ask = currentAsk(modal)
-  const steps = (action.asks?.length ?? 0) + (action.confirm.kind === "none" ? 0 : 1)
-  const stage = segment(steps > 1 ? `${modal.answers.length + 1} of ${steps}` : "", COLORS.dim)
+  const choices = currentChoices(modal)
+  const step = stepOf(modal)
+  const stage = segment(step.of > 1 ? `${step.at} of ${step.of}` : "", COLORS.dim)
   const keys = (text: string) => row(segment(text, COLORS.dim), segment("  "), stage)
   const parts: Part[] = [{ kind: "effect" }, { kind: "gap" }]
-  if (ask?.choices) {
-    const options = ask.choices.options.map((option, i): Row => {
+  if (ask && choices) {
+    const options = choices.options.map((option, i): Row => {
       const here = i === modal.pick
       return row(
         segment(here ? "› " : "  ", COLORS.accent, true),
@@ -739,7 +752,7 @@ const footer = (state: TuiState, width: number): string => {
   const modal = state.modal
   if (modal) {
     const back = modal.answers.length > 0 ? "esc back" : "esc close"
-    const keys = currentAsk(modal)?.choices
+    const keys = currentChoices(modal)
       ? "↑↓ choose · enter ok"
       : modal.kind === "ask"
         ? "type · enter ok"
