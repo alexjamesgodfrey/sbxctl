@@ -18,10 +18,18 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "secrets.account": "for \"1password\": which of your accounts, when you have several (yours, per machine)",
   "secrets.keep_hours": "for \"1password\", which asks you to approve each time it is read: how many hours what was read is kept on your machine, in a file only you can read, before it is asked again. 0: never kept, and asked every time (yours, per machine)",
 
+  "state.provider": "where the profile's sandboxes are kept for everyone who uses it: \"aws\" (a DynamoDB table) or \"cloudflare\" (a D1 database). A profile with one is shared; \"\" keeps its sandboxes on each machine. Made once with `sbx state setup`",
+  "state.table": "for \"aws\": the DynamoDB table",
+  "state.region": "for \"aws\": the table's region; \"\" is [secrets] region when the secret provider is AWS, else us-west-2",
+  "state.profile": "for \"aws\": the local AWS profile that reaches it, when it is not your default sign-in; \"\" is [secrets] profile when the secret provider is AWS (yours, per machine)",
+  "state.account_id": "for \"cloudflare\": the Cloudflare account's id",
+  "state.database": "for \"cloudflare\": the D1 database, by name",
+  "state.secret": "for \"cloudflare\": the API token, a secret of the profile's secret provider ([secrets]) with the field api_token; it needs \"D1: Edit\"",
+
   "modal.profile": "Modal credentials: a profile in ~/.modal.toml. This or secret makes Modal the provider",
   "modal.secret": "Modal credentials for a team: a secret of the profile's secret provider ([secrets]) with the fields token_id and token_secret, read with each person's own sign-in there",
   "modal.workspace": "the Modal workspace's name, for people; nothing is looked up with it",
-  "modal.environment": "the Modal environment the sandboxes, secrets and registry live in",
+  "modal.environment": "the Modal environment the sandboxes and secrets live in",
   "modal.app": "the Modal app instances are created in. The AWS role's trust policy names it: change with care",
 
   "exe.ssh_key": "exe.dev credentials: a private key file whose public half is registered with the account. This or secret makes exe.dev the provider",
@@ -34,7 +42,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "nitro.region": "the AWS region of the cluster sandboxes run on. This (or aws_profile) makes AWS Nitro Sandboxes the provider. Everything else in [nitro] is a name the setup (infra/nitro) uses, to change only for a cluster set up another way",
   "nitro.aws_profile": "AWS credentials: a profile of the aws CLI on this machine; \"\" is the CLI's default credentials",
-  "nitro.app": "groups the profile's sandboxes, secrets and registry; names the namespace",
+  "nitro.app": "groups the profile's sandboxes and secrets; names the namespace",
   "nitro.cluster": "the EKS cluster: Auto Mode, Kubernetes 1.36 or later",
   "nitro.namespace": "the Kubernetes namespace everything of the profile is made in; \"\" is app",
   "nitro.runtime_class": "the RuntimeClass that puts a pod in a Nitro Sandbox",
@@ -162,7 +170,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
 /** At a profile's top level, next to its sections. */
 export const PROFILE_KEYS: Readonly<Record<string, string>> = {
-  shared: "true: the profile's sandboxes are kept in the provider's registry, so everyone who uses the profile sees and wakes the same ones",
+  shared: "no longer used: a profile is shared when it has a state provider, [state] provider. true without one is refused, with what to write instead",
   extends: "in a repo's config only: the profile of your own that it builds on, which holds the accounts",
   provider: "\"modal\", \"exe\" or \"nitro\": which runs the sandboxes, for a profile that has settings for more than one",
 }

@@ -335,7 +335,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         console.log(
           JSON.stringify(
             {
-              profile: p.name, source: p.source, ...(p.base === p.name ? {} : { builtOn: p.base }), shared: p.shared, dir: p.dir,
+              profile: p.name, source: p.source, ...(p.base === p.name ? {} : { builtOn: p.base }), shared: p.shared, ...(p.state ? { state: p.state.description } : {}), dir: p.dir,
               provider: p.provider.description, ...(p.provider.credentials ? { credentials: p.provider.credentials } : {}), plugins: p.plugins.map((x) => `${x.id} (${x.kind})`), settings: p.settings,
               ...(p.ignored?.length ? { ignoredOfYours: p.ignored } : {}),
             },
@@ -730,6 +730,25 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const broken = findings.some((f) => f.level === "fix")
       console.log(broken ? "\nnot ready: fix the items above" : "\nready")
       return broken ? 1 : 0
+    }
+    case "state": {
+      const given = values({ json: { type: "boolean" } })
+      const v = given.values
+      if (given.positionals.join(" ") !== "setup") throw fail(`usage: ${prog} state setup [--json]`)
+      const profile = root.profile(profileName)
+      if (!profile.state) {
+        throw fail(`profile ${profile.name} keeps its sandboxes on each machine: it has no state provider to set up. Give it one first: [profiles.${profile.name}.state] provider = "aws" or "cloudflare"`)
+      }
+      say(`setting up ${profile.state.description} for profile ${profile.name}`)
+      let done: { made: boolean; said: string }
+      try {
+        done = await profile.state.setup()
+      } catch (e) {
+        throw fail(`could not set up ${profile.state.description}: ${text(e)}`)
+      }
+      if (v.json) printJson({ profile: profile.name, state: profile.state.description, made: done.made })
+      else console.log(done.said)
+      return 0
     }
     // Internal: print a provider secret as JSON, for commands that copy one between profiles.
     case "_export-secret": {

@@ -4,7 +4,7 @@ Everything sbxctl does for a sandbox beyond its lifecycle comes from plugins: th
 credentials, the agents, T3 and Rex are all built on the interface described here, and so is anything you
 add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This guide explains it.
 
-- [Three kinds of extension](#three-kinds-of-extension)
+- [Four kinds of extension](#four-kinds-of-extension)
 - [A plugin is an object](#a-plugin-is-an-object)
 - [What hooks receive](#what-hooks-receive)
 - [The hooks](#the-hooks) and [when they run](#when-they-run)
@@ -19,16 +19,17 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 - [Testing a plugin](#testing-a-plugin)
 - [Writing a provider](#writing-a-provider)
 - [Writing a secret provider](#writing-a-secret-provider)
+- [Writing a state provider](#writing-a-state-provider)
 
-## Three kinds of extension
+## Four kinds of extension
 
-| | Sandbox provider | Secret provider | Sandbox plugin |
-| --- | --- | --- | --- |
-| How many per profile | one | one, or none | any number |
-| What it owns | compute: images, instances, running commands in them, snapshots, secrets | where the sandbox provider's own credentials are kept: a store a team already signs in to | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
-| Built in | Modal, exe.dev, AWS Nitro Sandboxes, local Docker | AWS Secrets Manager, 1Password | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, antigravity, opencode, docker, lazyvim, t3, rex, sleep |
-| Written with | Effect (a service) | a plain object with one function | plain objects; no Effect needed |
-| Declares | the [capabilities](#capabilities-and-requires) it has | nothing | the capabilities it `requires`, and what it `needs` from the network |
+| | Sandbox provider | Secret provider | State provider | Sandbox plugin |
+| --- | --- | --- | --- | --- |
+| How many per profile | one | one, or none | one, or none | any number |
+| What it owns | compute: images, instances, running commands in them, snapshots, secrets | where the sandbox provider's own credentials are kept: a store a team already signs in to | where a shared profile keeps its sandboxes, for everyone who uses it: a profile with one is shared | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
+| Built in | Modal, exe.dev, AWS Nitro Sandboxes, local Docker | AWS Secrets Manager, 1Password | AWS DynamoDB, Cloudflare D1, a SQLite file (one machine) | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, antigravity, opencode, docker, lazyvim, t3, rex, sleep |
+| Written with | Effect (a service) | a plain object with one function | a plain object with five functions | plain objects; no Effect needed |
+| Declares | the [capabilities](#capabilities-and-requires) it has | nothing | nothing | the capabilities it `requires`, and what it `needs` from the network |
 
 Most extensions are sandbox plugins, and most of this guide is about them. Plugins never import each
 other: what one offers another goes through the [registry](#the-registry).
@@ -542,7 +543,6 @@ Providers differ, and a plugin says which differences it can't live with:
 | Capability | What the provider can do | Modal | local Docker |
 | --- | --- | --- | --- |
 | `snapshots` | filesystem snapshots (sleep and wake) | yes | yes |
-| `registry` | a small key-value store that everyone using the provider account sees, where a shared profile keeps its sandboxes | yes | yes |
 | `egress.headerInjection` | set request headers from a secret, outside the sandbox | yes | no |
 | `secrets` | named secrets stored with the provider | yes | no |
 | `sidecars` | containers next to the sandbox, reachable by name, with their own secrets | yes | no |
@@ -904,7 +904,6 @@ export const myCloud = (options: { region?: string } = {}): ProviderDefinition =
     deleteSnapshot: (id) => /* … */,
     exitSnapshot: (id) => Effect.succeed({ none: "mycloud keeps nothing of a stopped instance" }),
     discardExitSnapshot: () => Effect.void,
-    kv: { list: () => no("a registry"), get: () => no("a registry"), put: () => no("a registry"), delete: () => no("a registry") },
     hasSecret: () => Effect.succeed(false),
     putSecret: () => no("secrets"),
     readSecret: () => no("secrets"),
@@ -931,8 +930,7 @@ What the engine expects of each part, with how the Docker provider does it:
 | `lifetimeLimit` (optional) | `false` when an instance runs until it is stopped and `timeoutSeconds` limits nothing (exe.dev). Sandboxes then don't put themselves to sleep ahead of a limit. | Not set: there is one |
 | `exitSnapshot(id)` | Every provider has it: it is what lets a sandbox put itself to sleep. The snapshot an instance left when its main process ended (it put itself to sleep, or hit your lifetime limit), kept like one from `snapshot`, or `{ none: why }`. Fail while it is still being written; the engine asks again. | A container whose main process ended is still there, stopped: `docker commit` it, then `docker rm` |
 | `discardExitSnapshot(id)` | Delete the exit snapshot of an instance the engine snapshotted itself and then terminated, if your platform made one anyway. | Nothing to do: `terminate` removed the container |
-| `kv` | For the capability `registry`: `list(prefix)`, `get(key)`, `put(key, value, { ifAbsent })`, `delete(key)` on a store that every user of the same account reads and writes. `put` with `ifAbsent` must write only when the key is missing and say whether it wrote; sbxctl's locks are built on that. Values are small JSON texts. | An empty Docker volume per key, with the key and value as labels: a volume's labels are set when it is created and never change |
-| `capabilities` | Only what really works. Plugins that need more are then refused by name. | `snapshots`, `registry` |
+| `capabilities` | Only what really works. Plugins that need more are then refused by name. Where a shared profile keeps its sandboxes is not the provider's: that is a [state provider](#writing-a-state-provider), so any provider can be shared. | `snapshots` |
 | secrets, `identity`, `tunnelUrl`, `connectToken`, `sidecarExec` | Needed for the capabilities `secrets`, `sidecars.identity`, `tunnels`, `connectTokens`, `sidecars`. Without them, fail with an `SbxError` (`hasSecret` can just say no). | Not there |
 | `connectToken` | `{ url, token, header? }`: the client sends `Bearer <token>` in `header` (default `Authorization`). What it verified about the client (`metadata`) reaches the server inside in a header of the proxy's; name it in the instance's environment as `SBX_CONNECT_METADATA_HEADER` unless it is `X-Verified-User-Data`. | Not there |
 | a sidecar | Reachable from the sandbox by its `name`, with `secrets` in its environment only. With `identityToken`, its OIDC token is in the file `SBX_IDENTITY_TOKEN_FILE` names, kept fresh (or in Modal's own variables). A provider whose sidecars are not on the sandbox's network carries the connections to the `ports` the sidecar names, and refuses one that names none. | Not there |
@@ -1008,3 +1006,58 @@ Things to know:
   own is for `sbxctl.config.ts`.
 - To have a sandbox provider of your own take a secret, give it an option of the type `SecretRef` and
   read it with `secretFields(ref, "the Acme token", ["token"])`, inside its layer, when first needed.
+
+## Writing a state provider
+
+A shared profile keeps its sandboxes in a store everyone who uses it can reach, apart from the sandbox
+provider: that store is its state provider, and a profile with one is shared. It is a small key-value
+store with five calls. The contract is [src/core/state-provider.ts](../src/core/state-provider.ts); the
+built-in ones are [src/state/aws.ts](../src/state/aws.ts) (a DynamoDB table),
+[src/state/cloudflare.ts](../src/state/cloudflare.ts) (a D1 database) and
+[src/state/file.ts](../src/state/file.ts) (a SQLite file, for one machine).
+
+```ts
+import type { StateProvider } from "sbxctl"
+
+/** A table in the team's Postgres, through a small HTTP service of its own. */
+export const ourStore = (options: { url: string; token: string }): StateProvider => {
+  const call = async (body: object) => {
+    const response = await fetch(options.url, { method: "POST", headers: { authorization: `Bearer ${options.token}` }, body: JSON.stringify(body) })
+    if (!response.ok) throw new Error(`the store answered ${response.status}. Is ${options.url} up?`)
+    return response.json()
+  }
+  return {
+    kind: "state",
+    name: "ours",
+    description: `our store at ${options.url}`,
+    list: (prefix) => call({ op: "list", prefix }),        // [{ key, value }]
+    get: (key) => call({ op: "get", key }),                // the value, or null
+    put: (key, value, opts) => call({ op: "put", key, value, ifAbsent: opts?.ifAbsent ?? false }), // whether it wrote
+    delete: (key) => call({ op: "delete", key }),
+    setup: async () => ({ made: false, said: "the service makes its table itself" }),
+  }
+}
+```
+
+A profile written as code is given one with `state: ourStore({ … })`.
+
+Things to know:
+
+- **Two promises it must keep.** A read sees every write made before it, from anyone: no copy that lags.
+  And `put` with `ifAbsent` writes only when the key isn't there, at once for everyone, and says whether
+  it wrote. sbxctl's locks, which serve two people who wake one sandbox one after the other, are made of
+  that. Workers KV, S3 without conditional writes, and anything eventually consistent are not enough.
+- **Keys and values are short texts**: `sandbox/<name>`, `lock/<name>` and `gone/<name>`, each a JSON
+  document of a few kilobytes. `list("")` is every key; `list("sandbox/")` the ones that start so.
+- **Throw an `Error` whose message says what is wrong and what to do.** It is shown with `description` in
+  front: `DynamoDB table sbx-state (us-west-2): there is no table … Make it once …: sbx state setup`.
+- **`setup` makes the store**, as someone allowed to, and leaves one that is there alone. It is what
+  `sbx state setup` runs; nothing else calls it, so the other four never make anything.
+- **Its own credentials** come from the person's sign-in (AWS) or from the profile's
+  [secret provider](#writing-a-secret-provider) (Cloudflare's token, given as a `SecretRef` and read with
+  `secretFields` when first needed), never from the sandbox provider's account.
+- **A store may lose entries.** A machine that finds one of its own sandboxes missing puts it back, so a
+  store that drops what nobody touched for a week, or a new store a profile moved to, loses nothing a
+  machine has a copy of.
+- **In `config.toml`** a profile chooses between the built-in ones with `[state] provider`. One of your own,
+  and the SQLite file, are for `sbxctl.config.ts`.

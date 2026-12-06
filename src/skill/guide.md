@@ -56,8 +56,13 @@ The command may be installed as `sbx` or `sbxctl`; they are the same. A repo can
    config is not trusted, say so and stop: do not get around it. (`SBX_REPO=off`, which the
    message names, runs a command as if the repo had no config. That is for a task that has
    nothing to do with the repo's own sandboxes, not a way to make one for it.)
-7. **In a shared profile the sandboxes are everyone's.** `sbx ls --json` shows who made each
-   (`owner`). Do not sleep or remove someone else's sandbox unless asked.
+7. **In a shared profile the sandboxes are everyone's.** A profile is shared when it has a state
+   provider (`[state]`), the store its sandboxes are kept in for everyone; `sbx profile ls --json`
+   gives a shared one's `state`. `sbx ls --json` shows who made each sandbox (`owner`). Do not
+   sleep or remove someone else's sandbox unless asked. Add a profile's `[state]` when the person
+   asks for its sandboxes to be shared (see "Share a profile's sandboxes" below), and do not
+   change or remove one otherwise. `sbx state setup` makes a table or database in the team's
+   account: run it only when the person asks for that.
 8. **`sbx run` runs as root inside the sandbox** and returns the command's own exit status. It
    gives up after 10 minutes, so start anything longer in the background there (see below).
 9. **Run `sbx skill setup` and `sbx skill remove` only when the person asked for it.** They write
@@ -130,6 +135,7 @@ and dashes, 31 at most, unique across profiles.
 | `sbx doctor [-p PROFILE]` | is the profile ready: credentials, and what each plugin needs. Exit 1 when not | `--json` |
 | `sbx config path` | where the configuration and the state are | `--json` |
 | `sbx config check` | check the configuration without touching anything. Exit 1 when something is wrong | `--json` |
+| `sbx state setup [-p PROFILE]` | make the store a shared profile keeps its sandboxes in (a DynamoDB table, a D1 database), once. The person's decision: it makes something in their account | `--json`: `{ profile, state, made }` |
 | `sbx trust [--base PROFILE] [--revoke]` | use a repo's sandbox config on this machine (`--base`: which profile of the person's own it builds on). The person's decision | |
 | `sbx commands` | every command | `--json` |
 | `sbx version` | which sbxctl this is | `--json` |
@@ -310,6 +316,27 @@ word: `sbx config check --json` names it.
 
 A changed setting reaches a sandbox on its next wake (`sbx sleep NAME`, then `sbx up NAME`).
 Image settings (`sandbox.image`) only reach sandboxes made afterwards.
+
+### Share a profile's sandboxes
+
+"My team should see and wake each other's sandboxes" is a state provider: the store the profile's
+sandboxes are kept in. It is apart from where they run, so the profile keeps its sandbox provider.
+"We're on AWS" or "we use Cloudflare" says which store, not that the sandboxes move.
+
+```sh
+sbx profile set work state.provider aws          # a DynamoDB table, reached with each person's AWS sign-in
+sbx config check --json
+sbx profile show work                            # "state": which table, in which region
+```
+
+With `aws`, the table is `sbx-state` in `[secrets] region` (or `us-west-2`), reached with the
+sign-in `[secrets] profile` names (or the default one); `state.table`, `state.region` and
+`state.profile` say otherwise when the person gives them. With `cloudflare` it needs
+`state.account_id` and `state.secret` (a secret of the profile's secret provider holding the API
+token as `api_token`): ask the person for both. Then tell the person what is left, which is theirs:
+someone allowed to runs `sbx state setup -p work` once to make the table; every teammate needs the
+same profile (a repo's `.sbxctl/config.toml` is how a team shares one) and a sign-in that can use
+the table; `sbx doctor -p work` says whether this machine reaches it.
 
 ### Install this guide for other agents
 

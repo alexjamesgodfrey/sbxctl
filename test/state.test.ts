@@ -1,0 +1,305 @@
+/**
+ * State providers (src/state): where a shared profile keeps its sandboxes. Each is tried against a
+ * stand-in for its service that behaves as the real one does where sbx depends on it: a write
+ * that happens only when the key is absent, reads that see every write before them, lists that
+ * come in pages. Cloudflare's stand-in runs the SQL it is sent in a real SQLite database.
+ */
+import { Database } from "bun:sqlite"
+import { describe, expect, test } from "bun:test"
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import type { SecretProvider } from "../src/core/secrets.ts"
+import type { StateProvider } from "../src/core/state-provider.ts"
+import { awsState } from "../src/state/aws.ts"
+import { cloudflareState } from "../src/state/cloudflare.ts"
+import { fileState } from "../src/state/file.ts"
+
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-state-test-")))
+process.env.SBX_CONFIG_DIR = join(TMP, "config")
+process.env.SBX_STATE_DIR = join(TMP, "state")
+mkdirSync(join(TMP, "config"), { recursive: true })
+
+/** What every state provider has to do, whatever keeps it. */
+const behaves = async (state: StateProvider) => {
+  expect(await state.get("lock/api")).toBeNull()
+  expect(await state.put("lock/api", "alice", { ifAbsent: true })).toBe(true)
+  expect(await state.put("lock/api", "bob", { ifAbsent: true })).toBe(false)
+  expect(await state.get("lock/api")).toBe("alice")
+  await state.put("sandbox/api", '{"rev":1}')
+  await state.put("sandbox/api", '{"rev":2}')
+  await state.put("sandbox/web", "x".repeat(5000))
+  await state.put("gone/old", "{}")
+  expect(await state.get("sandbox/api")).toBe('{"rev":2}')
+  expect((await state.list("sandbox/")).map((e) => e.key).sort()).toEqual(["sandbox/api", "sandbox/web"])
+  expect((await state.list("")).length).toBe(4)
+  await state.delete("lock/api")
+  await state.delete("lock/never-there")
+  expect(await state.get("lock/api")).toBeNull()
+  expect(await state.put("lock/api", "bob", { ifAbsent: true })).toBe(true)
+}
+
+// ---------------------------------------------------------------- AWS: a DynamoDB table
+
+const fakeDynamo = (options: { pageSize?: number } = {}) => {
+  const tables = new Map<string, Map<string, string>>()
+  const calls: Array<{ action: string; headers: Record<string, string>; body: any }> = []
+  const answer = (status: number, body: unknown) => ({ status, text: async () => JSON.stringify(body) })
+  const fail = (type: string, message: string) => answer(400, { __type: `com.amazonaws.dynamodb.v20120810#${type}`, message })
+  const fetch = async (url: string, init: { method: string; headers: Record<string, string>; body: string }) => {
+    const action = init.headers["x-amz-target"]!.replace("DynamoDB_20120810.", "")
+    const body = JSON.parse(init.body)
+    calls.push({ action, headers: init.headers, body })
+    expect(url).toBe("https://dynamodb.eu-west-1.amazonaws.com/")
+    if (action === "CreateTable") {
+      tables.set(body.TableName, new Map())
+      return answer(200, { TableDescription: { TableStatus: "CREATING" } })
+    }
+    const table = tables.get(body.TableName)
+    if (!table) return fail("ResourceNotFoundException", "Requested resource not found")
+    switch (action) {
+      case "DescribeTable":
+        return answer(200, { Table: { TableStatus: "ACTIVE", KeySchema: [{ AttributeName: "k", KeyType: "HASH" }] } })
+      case "GetItem": {
+        const value = table.get(body.Key.k.S)
+        return answer(200, value === undefined ? {} : { Item: { k: { S: body.Key.k.S }, v: { S: value } } })
+      }
+      case "PutItem":
+        if (body.ConditionExpression === "attribute_not_exists(k)" && table.has(body.Item.k.S)) return fail("ConditionalCheckFailedException", "The conditional request failed")
+        table.set(body.Item.k.S, body.Item.v.S)
+        return answer(200, {})
+      case "DeleteItem":
+        table.delete(body.Key.k.S)
+        return answer(200, {})
+      case "Scan": {
+        const keys = [...table.keys()].sort()
+        const from = body.ExclusiveStartKey ? keys.indexOf(body.ExclusiveStartKey.k.S) + 1 : 0
+        const page = keys.slice(from, from + (options.pageSize ?? 100))
+        const prefix = body.ExpressionAttributeValues?.[":p"]?.S ?? ""
+        return answer(200, {
+          Items: page.filter((k) => k.startsWith(prefix)).map((k) => ({ k: { S: k }, v: { S: table.get(k)! } })),
+          ...(from + page.length < keys.length ? { LastEvaluatedKey: { k: { S: page.at(-1)! } } } : {}),
+        })
+      }
+    }
+    return fail("UnknownOperationException", action)
+  }
+  return { tables, calls, fetch }
+}
+
+const signedIn = { AccessKeyId: "AKIDEXAMPLE", SecretAccessKey: "secret", SessionToken: "session", Expiration: "2099-01-01T00:00:00Z" }
+
+describe("aws: a DynamoDB table", () => {
+  test("keeps what it is given as every state provider must, with one sign-in per command", async () => {
+    const dynamo = fakeDynamo({ pageSize: 1 })
+    const runs: string[][] = []
+    const state = awsState(
+      { table: "team-sbx", region: "eu-west-1", profile: "work" },
+      { fetch: dynamo.fetch, run: async (command, args) => (runs.push([command, ...args]), { code: 0, stdout: JSON.stringify(signedIn), stderr: "" }) },
+    )
+    expect(state.description).toBe("DynamoDB table team-sbx (eu-west-1)")
+    expect(await state.setup()).toEqual({ made: true, said: "made DynamoDB table team-sbx (eu-west-1)" })
+    expect(await state.setup()).toEqual({ made: false, said: "DynamoDB table team-sbx (eu-west-1) is there already" })
+    await behaves(state)
+    expect(runs).toEqual([["aws", "configure", "export-credentials", "--format", "process", "--profile", "work"]])
+    const call = dynamo.calls.find((c) => c.action === "GetItem")!
+    expect(call.body.ConsistentRead).toBe(true)
+    expect(call.headers["x-amz-security-token"]).toBe("session")
+    expect(call.headers.authorization).toMatch(/^AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE\/\d{8}\/eu-west-1\/dynamodb\/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-amz-target, Signature=[0-9a-f]{64}$/)
+    expect(dynamo.calls.find((c) => c.action === "CreateTable")!.body).toMatchObject({ BillingMode: "PAY_PER_REQUEST", KeySchema: [{ AttributeName: "k", KeyType: "HASH" }] })
+  })
+
+  test("signs as AWS does (Signature Version 4)", async () => {
+    // Worked out independently of the code under test, from the steps AWS documents.
+    const { createHash, createHmac } = await import("node:crypto")
+    let seen: Record<string, string> = {}
+    const state = awsState(
+      { region: "eu-west-1" },
+      {
+        now: () => new Date("2026-12-05T10:20:30.456Z"),
+        run: async () => ({ code: 0, stdout: JSON.stringify({ AccessKeyId: "AKID", SecretAccessKey: "s3cret" }), stderr: "" }),
+        fetch: async (_url, init) => ((seen = init.headers), { status: 200, text: async () => "{}" }),
+      },
+    )
+    await state.get("x")
+    const body = JSON.stringify({ TableName: "sbx-state", Key: { k: { S: "x" } }, ConsistentRead: true })
+    const hash = (s: string) => createHash("sha256").update(s).digest("hex")
+    const canonical = `POST\n/\n\ncontent-type:application/x-amz-json-1.0\nhost:dynamodb.eu-west-1.amazonaws.com\nx-amz-date:20261205T102030Z\nx-amz-target:DynamoDB_20120810.GetItem\n\ncontent-type;host;x-amz-date;x-amz-target\n${hash(body)}`
+    const toSign = `AWS4-HMAC-SHA256\n20261205T102030Z\n20261205/eu-west-1/dynamodb/aws4_request\n${hash(canonical)}`
+    let key: Buffer = createHmac("sha256", "AWS4s3cret").update("20261205").digest()
+    for (const part of ["eu-west-1", "dynamodb", "aws4_request"]) key = createHmac("sha256", key).update(part).digest()
+    expect(seen.authorization).toBe(`AWS4-HMAC-SHA256 Credential=AKID/20261205/eu-west-1/dynamodb/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-target, Signature=${createHmac("sha256", key).update(toSign).digest("hex")}`)
+  })
+
+  test("says what to do: no table yet, no sign-in, no aws CLI", async () => {
+    const dynamo = fakeDynamo()
+    const ok = async () => ({ code: 0, stdout: JSON.stringify(signedIn), stderr: "" })
+    await expect(awsState({ region: "eu-west-1" }, { fetch: dynamo.fetch, run: ok }).get("x")).rejects.toThrow("there is no table sbx-state in eu-west-1. Make it once, as someone allowed to: sbx state setup")
+    const out = awsState({ region: "eu-west-1" }, { fetch: dynamo.fetch, run: async () => ({ code: 255, stdout: "", stderr: "Error loading SSO Token: Token for work does not exist" }) })
+    await expect(out.get("x")).rejects.toThrow("Error loading SSO Token: Token for work does not exist. Sign in to AWS first (aws login, SSO or AWS_PROFILE)")
+    const none = awsState({ region: "eu-west-1" }, { fetch: dynamo.fetch, run: async () => ({ code: -1, stdout: "", stderr: "spawn aws ENOENT" }) })
+    await expect(none.get("x")).rejects.toThrow("it is reached with your AWS sign-in, through the aws CLI, which didn't start (spawn aws ENOENT)")
+  })
+
+  test("asks for credentials again shortly before they run out", async () => {
+    const dynamo = fakeDynamo()
+    dynamo.tables.set("sbx-state", new Map())
+    let now = new Date("2026-12-05T10:00:00Z")
+    let asked = 0
+    const state = awsState(
+      { region: "eu-west-1" },
+      { fetch: dynamo.fetch, now: () => now, run: async () => (asked++, { code: 0, stdout: JSON.stringify({ ...signedIn, Expiration: "2026-12-05T11:00:00Z" }), stderr: "" }) },
+    )
+    await state.get("a")
+    await state.get("b")
+    expect(asked).toBe(1)
+    now = new Date("2026-12-05T10:59:30Z")
+    await state.get("c")
+    expect(asked).toBe(2)
+  })
+})
+
+// ---------------------------------------------------------------- Cloudflare: a D1 database
+
+const fakeCloudflare = (token = "cf-token") => {
+  const databases = new Map<string, { uuid: string; db: Database }>()
+  const requests: string[] = []
+  const answer = (status: number, body: unknown) => ({ status, text: async () => JSON.stringify(body) })
+  const fetch = async (url: string, init: { method: string; headers: Record<string, string>; body?: string }) => {
+    const path = url.replace("https://api.cloudflare.com/client/v4/accounts/acct-1", "")
+    requests.push(`${init.method} ${path}`)
+    if (init.headers.authorization !== `Bearer ${token}`) return answer(403, { success: false, errors: [{ code: 10000, message: "Authentication error" }] })
+    if (init.method === "GET" && path.startsWith("/d1/database?")) {
+      const name = new URL(url).searchParams.get("name")!
+      return answer(200, { success: true, result: [...databases].filter(([n]) => n.includes(name)).map(([n, d]) => ({ name: n, uuid: d.uuid })) })
+    }
+    if (init.method === "POST" && path === "/d1/database") {
+      const { name } = JSON.parse(init.body!)
+      databases.set(name, { uuid: `uuid-${databases.size + 1}`, db: new Database(":memory:") })
+      return answer(200, { success: true, result: { uuid: databases.get(name)!.uuid, name } })
+    }
+    const query = path.match(/^\/d1\/database\/([^/]+)\/query$/)
+    if (init.method === "POST" && query) {
+      const found = [...databases.values()].find((d) => d.uuid === query[1])
+      if (!found) return answer(404, { success: false, errors: [{ code: 7404, message: "database not found" }] })
+      const { sql, params } = JSON.parse(init.body!)
+      try {
+        const statement = found.db.prepare(sql)
+        if (/^\s*SELECT/i.test(sql)) return answer(200, { success: true, result: [{ results: statement.all(...params), success: true, meta: { changes: 0 } }] })
+        const done = statement.run(...params)
+        return answer(200, { success: true, result: [{ results: [], success: true, meta: { changes: done.changes } }] })
+      } catch (cause) {
+        return answer(400, { success: false, errors: [{ code: 7500, message: `${(cause as Error).message}: SQLITE_ERROR` }] })
+      }
+    }
+    return answer(404, { success: false, errors: [{ message: `no route ${init.method} ${path}` }] })
+  }
+  return { databases, requests, fetch }
+}
+
+/** A secret provider that has one secret, and counts how often it is read. */
+const holding = (fields: Record<string, string>) => {
+  const counts = { reads: 0, forgotten: 0 }
+  const from: SecretProvider = {
+    kind: "secrets",
+    name: "test",
+    description: "the test vault",
+    read: async () => (counts.reads++, fields),
+    forget: () => void counts.forgotten++,
+  }
+  return { from, counts }
+}
+
+describe("cloudflare: a D1 database", () => {
+  test("keeps what it is given as every state provider must, with the token from the secret provider", async () => {
+    const cf = fakeCloudflare()
+    const secrets = holding({ api_token: "cf-token" })
+    const state = cloudflareState({ accountId: "acct-1", token: { from: secrets.from, name: "team/cloudflare" } }, { fetch: cf.fetch })
+    expect(state.description).toBe("Cloudflare D1 database sbx-state")
+    expect(await state.setup()).toEqual({ made: true, said: "made Cloudflare D1 database sbx-state in account acct-1" })
+    expect(await state.setup()).toEqual({ made: false, said: "Cloudflare D1 database sbx-state is there already" })
+    await behaves(state)
+    expect(secrets.counts.reads).toBe(1)
+    // The database is looked up by its name once, not before every query.
+    expect(cf.requests.filter((r) => r.startsWith("GET")).length).toBe(4) // two setups, each looking and looking again after
+  })
+
+  test("a database whose name only starts the same is not taken for it", async () => {
+    const cf = fakeCloudflare()
+    const state = cloudflareState({ accountId: "acct-1", database: "sbx", token: { from: holding({ api_token: "cf-token" }).from, name: "t" } }, { fetch: cf.fetch })
+    const other = cloudflareState({ accountId: "acct-1", database: "sbx-other", token: { from: holding({ api_token: "cf-token" }).from, name: "t" } }, { fetch: cf.fetch })
+    await other.setup()
+    await expect(state.get("x")).rejects.toThrow("there is no D1 database sbx in Cloudflare account acct-1. Make it once, as someone allowed to: sbx state setup")
+  })
+
+  test("says what to do: a refused token is read again next time; no table yet; no token in the secret", async () => {
+    const cf = fakeCloudflare()
+    const secrets = holding({ api_token: "old-token" })
+    const state = cloudflareState({ accountId: "acct-1", token: { from: secrets.from, name: "team/cloudflare" } }, { fetch: cf.fetch })
+    await expect(state.get("x")).rejects.toThrow('Cloudflare refused the API token in secret team/cloudflare in the test vault (Authentication error); it needs "D1: Edit" on account acct-1')
+    await Bun.sleep(0)
+    expect(secrets.counts.forgotten).toBe(1)
+
+    const fine = cloudflareState({ accountId: "acct-1", token: { from: holding({ api_token: "cf-token" }).from, name: "t2" } }, { fetch: cf.fetch })
+    cf.databases.set("sbx-state", { uuid: "uuid-x", db: new Database(":memory:") })
+    await expect(fine.get("x")).rejects.toThrow("the D1 database sbx-state has no table sbx_state yet. Make it once: sbx state setup")
+
+    const empty = cloudflareState({ accountId: "acct-1", token: { from: holding({ other: "x" }).from, name: "t3" } }, { fetch: cf.fetch })
+    await expect(empty.get("x")).rejects.toThrow("secret t3 in the test vault should hold the Cloudflare API token as api_token; it has no api_token")
+  })
+})
+
+// ---------------------------------------------------------------- a file, for one machine
+
+describe("file: a SQLite file", () => {
+  test("keeps what it is given as every state provider must, also between two that open it", async () => {
+    const path = join(TMP, "shared", "state.db")
+    await behaves(fileState({ path }))
+    const other = fileState({ path })
+    expect(await other.put("lock/api", "eli", { ifAbsent: true })).toBe(false)
+    expect(await other.get("sandbox/api")).toBe('{"rev":2}')
+  })
+})
+
+// ---------------------------------------------------------------- in config.toml
+
+describe("[state] in config.toml", () => {
+  const load = async (toml: string) => {
+    writeFileSync(join(TMP, "config", "config.toml"), toml)
+    const { tomlRoot } = await import("../src/core/toml.ts")
+    return tomlRoot(join(TMP, "config", "config.toml"))
+  }
+  const BASE = '[profiles.team.modal]\nprofile = "t"\n[profiles.team.ssh]\nenabled = true\n'
+
+  test("a profile with a state provider is shared; one without is not", async () => {
+    expect((await load(BASE)).profile("team")).toMatchObject({ shared: false })
+    expect((await load(BASE)).profile("team").state).toBeUndefined()
+    const team = (await load(`${BASE}[profiles.team.state]\nprovider = "aws"\n`)).profile("team")
+    expect(team.shared).toBe(true)
+    expect(team.state!.description).toBe("DynamoDB table sbx-state (us-west-2)")
+  })
+
+  test("aws: the region is the secret provider's unless it says its own", async () => {
+    const withSecrets = `${BASE}[profiles.team.secrets]\nregion = "eu-west-1"\n[profiles.team.state]\nprovider = "aws"\ntable = "acme-sbx"\n`
+    expect((await load(withSecrets)).profile("team").state!.description).toBe("DynamoDB table acme-sbx (eu-west-1)")
+    expect((await load(`${withSecrets}region = "ap-south-1"\n`)).profile("team").state!.description).toBe("DynamoDB table acme-sbx (ap-south-1)")
+  })
+
+  test("cloudflare: the account and the token's secret are needed, and the token is read through the secret provider", async () => {
+    await expect(load(`${BASE}[profiles.team.state]\nprovider = "cloudflare"\n`).then((r) => r.profile("team"))).rejects.toThrow(
+      'profile team: [state] provider = "cloudflare" needs the account: account_id = "<the Cloudflare account\'s id>"',
+    )
+    await expect(load(`${BASE}[profiles.team.state]\nprovider = "cloudflare"\naccount_id = "acct"\n`).then((r) => r.profile("team"))).rejects.toThrow(
+      'profile team: [state] provider = "cloudflare" needs its API token: secret = "<a secret of the profile\'s secret provider, [secrets], with the field api_token>"',
+    )
+    const team = (await load(`${BASE}[profiles.team.state]\nprovider = "cloudflare"\naccount_id = "acct"\nsecret = "team/cloudflare"\n`)).profile("team")
+    expect(team.state!.description).toBe("Cloudflare D1 database sbx-state")
+  })
+
+  test("shared = true from before state providers says what to write instead", async () => {
+    await expect(load(`[profiles.team]\nshared = true\n${BASE}`).then((r) => r.profile("team"))).rejects.toThrow(
+      'profile team: shared = true is now said by where the sandboxes are kept. In its place: [profiles.team.state] provider = "aws" (a DynamoDB table, with your AWS sign-in) or "cloudflare" (a D1 database), then `sbx state setup` once',
+    )
+    await expect(load(`${BASE}[profiles.team.state]\nprovider = "redis"\n`).then((r) => r.profile("team"))).rejects.toThrow('profile team: [state] provider is "aws" or "cloudflare", not "redis"')
+  })
+})

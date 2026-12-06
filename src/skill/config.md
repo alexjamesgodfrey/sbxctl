@@ -96,6 +96,15 @@ things, and `config check` says which is missing:
 2. **A network.** Exactly one of `[tailscale] enabled = true` (with `tailnet`) and
    `[ssh] enabled = true`.
 
+A profile is **shared** when it has a state provider: `[profiles.NAME.state] provider = "aws"`
+(a DynamoDB table, reached with each person's AWS sign-in; `region` and `profile` default to
+`[secrets]`'s) or `"cloudflare"` (a D1 database: `account_id`, and `secret`, a secret of the
+profile's secret provider holding the API token as `api_token`). Its sandboxes are then kept
+there, and everyone who uses the profile sees and wakes the same ones. Someone allowed to makes
+the store once, with `sbx state setup -p NAME`. Without `[state]`, a profile's sandboxes are
+known only to the machine that made them. `shared = true`, which this was before, is refused
+with what to write instead.
+
 Everything else has a default. These are on unless turned off: Claude Code (`[claude]`),
 Codex (`[codex]`), Google Antigravity (`[antigravity]`), Neovim with lazygit (`[editor] lazyvim`), T3 (`[t3]`), Rex (`[rex]`), idle
 sleep (`[sleep]`). These are off unless turned on: `[github]`, `[aws]`, `[browse]`, the Codex
@@ -118,7 +127,7 @@ sbx profile unset NAME SECTION.KEY
 ```
 
 - `SECTION.KEY` is a key from the tables below, such as `sandbox.memory`. At the profile's top
-  level there is no section: `sbx profile set NAME shared true`.
+  level there is no section: `sbx profile set NAME provider modal`.
 - With `--json` it prints `{ profile, setting, value, changed, file, copy }`: `changed` is false
   when the setting already had that value, and `copy` is where the old file was kept.
 - `VALUE` is read as TOML when it is TOML: `true`, `16384`, `'["pane:dev"]'`,
@@ -281,8 +290,8 @@ slow and rarely changes goes in `sandbox.image` instead, as Dockerfile commands.
 
 ## Every setting
 
-At a profile's top level: `shared` (true: its sandboxes are kept with the provider, so everyone
-who uses the profile sees and wakes the same ones), `extends` (in a repo's config only: the
-profile of the person's own that it builds on) and `provider` (`"modal"` or `"exe"`).
+At a profile's top level: `extends` (in a repo's config only: the profile of the person's own
+that it builds on) and `provider` (`"modal"`, `"exe"` or `"nitro"`). `shared` is no longer used:
+a profile is shared when it has a `[state]` provider.
 
 {{settings}}

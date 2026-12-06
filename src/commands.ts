@@ -68,6 +68,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("profiles", "read", "flag", "doctor [--json]", "check that a profile is ready"),
   command("profiles", "read", "flag", "config path [--json]", "where the configuration and the state are"),
   command("profiles", "read", "flag", "config check [--json]", "check the configuration without touching anything: settings sbx does not know, profiles that do not resolve"),
+  command("profiles", "change", "flag", "state setup [--json]", "make the store a shared profile keeps its sandboxes in ([state]): once, by someone allowed to"),
   command("profiles", "change", "no", "trust [--base PROFILE] [--revoke]", "use this repo's sandbox config (.sbxctl/) on this machine"),
 
   command("agents", "read", "no", "skill show [TOPIC]", "the guide for coding agents: how to drive sbx (topics: config)"),

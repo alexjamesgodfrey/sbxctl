@@ -103,7 +103,7 @@ describe("options and config.toml", () => {
     const dir = mkdtempSync(join(tmpdir(), "sbx-nitro-repo-"))
     try {
       const repoFile = join(dir, "repo.toml")
-      Bun.write(repoFile, `[profiles.team]\nshared = true\n[profiles.team.nitro]\nregion = "us-west-2"\ncluster = "prod"\n[profiles.team.ssh]\nenabled = true\n`)
+      Bun.write(repoFile, `[profiles.team.state]\nprovider = "aws"\n[profiles.team.nitro]\nregion = "us-west-2"\ncluster = "prod"\n[profiles.team.ssh]\nenabled = true\n`)
       const userRoot = {
         path: join(dir, "user.toml"),
         defaultProfile: "team",
@@ -132,20 +132,6 @@ describe("what a profile keeps in the AWS account", () => {
     expect(await run(service.hasSecret("github"))).toBe(false)
     await run(service.putSecret("github", { GITHUB_TOKEN: "ghp_456" }))
     expect(await run(service.readSecret("github"))).toEqual({ GITHUB_TOKEN: "ghp_456" })
-  })
-
-  test("the registry: a lock is taken once, lists come in pages, large values fit", async () => {
-    const { fake, service } = await makeService()
-    fake.ssmPageSize = 1
-    expect(await run(service.kv.put("lock/api", "holder-1", { ifAbsent: true }))).toBe(true)
-    expect(await run(service.kv.put("lock/api", "holder-2", { ifAbsent: true }))).toBe(false)
-    expect(await run(service.kv.get("lock/api"))).toBe("holder-1")
-    const large = "x".repeat(5000)
-    await run(service.kv.put("sandbox/big", large))
-    expect(fake.ssmParams.get("/sbx/sbx/kv/sandbox/big")?.tier).toBe("Advanced")
-    expect(await run(service.kv.list("sandbox/"))).toEqual([{ key: "sandbox/big", value: large }])
-    await run(service.kv.delete("lock/api"))
-    expect(await run(service.kv.get("lock/api"))).toBeNull()
   })
 
   test("an image is built and pushed once, into the repository the setup made", async () => {

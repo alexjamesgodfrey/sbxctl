@@ -15,6 +15,8 @@ export interface ResolvedProfile {
   defaultRepo: string | null
   /** The repo whose config defines it, when it isn't one of yours. */
   fromRepo?: string
+  /** For a shared profile: where its sandboxes are kept for everyone (its state provider). */
+  state?: string
   /** The on/off settings that are yours to change here, as they are now ("section.key"). */
   switches?: Array<{ key: string; value: boolean }>
 }
@@ -47,6 +49,7 @@ export const profilesOf = (root: Root): Profiles => ({
       return {
         name, provider: profile.provider.description, plugins: profile.plugins.map((plugin) => plugin.id), defaultRepo: profile.settings.repo ?? null,
         ...(profile.repo ? { fromRepo: profile.repo } : {}),
+        ...(profile.state ? { state: profile.state.description } : {}),
         ...(root.describe ? { switches: switchesOf(root, name) } : {}),
       }
     } catch (error) {

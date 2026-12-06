@@ -698,7 +698,7 @@ describe("a sidecar", () => {
 })
 
 describe("the vault", () => {
-  test("is made on first use, shut off from the internet, and keeps secrets and the registry", async () => {
+  test("is made on first use, shut off from the internet, and keeps secrets", async () => {
     const { fake, service } = await provider({ app: "team" })
     expect(await run(service.hasSecret("sbx-github"))).toBe(false)
     const vault = [...fake.vms.values()].find((v) => v.tags.has("sbx-team-vault"))!
@@ -708,13 +708,6 @@ describe("the vault", () => {
     expect(await run(service.readSecret("sbx-github"))).toEqual({ TOKEN: "t", PEM: "a\nb" })
     expect(await refused(service.readSecret("nope"))).toContain("has no secret named nope")
 
-    expect(await run(service.kv.put("lock/api", "me", { ifAbsent: true }))).toBe(true)
-    expect(await run(service.kv.put("lock/api", "you", { ifAbsent: true }))).toBe(false)
-    expect(await run(service.kv.get("lock/api"))).toBe("me")
-    await run(service.kv.put("sandbox/api", "{}"))
-    expect(await run(service.kv.list("sandbox/"))).toEqual([{ key: "sandbox/api", value: "{}" }])
-    await run(service.kv.delete("lock/api"))
-    expect(await run(service.kv.get("lock/api"))).toBeNull()
     // One vault, found again by another process, and woken if it was paused.
     vault.status = "paused"
     const other = await provider({ app: "team" }, fake)

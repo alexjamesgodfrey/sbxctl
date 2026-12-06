@@ -16,6 +16,8 @@ import { exe } from "../providers/exe/index.ts"
 import { modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
 import { onePassword } from "../secrets/onepassword.ts"
+import { awsState } from "../state/aws.ts"
+import { cloudflareState } from "../state/cloudflare.ts"
 import { nitro } from "../providers/nitro/index.ts"
 import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
@@ -33,6 +35,13 @@ export const DEFAULTS: Record<string, Section> = {
   // machine before it is asked again (0: never kept). [modal] secret and [exe] secret name a
   // secret in it.
   secrets: { provider: "aws", region: "us-west-2", profile: "", vault: "", account: "", keep_hours: 12 },
+  // The profile's state provider: where its sandboxes are kept for everyone who uses it. A profile
+  // with one is shared; one without keeps its sandboxes on each machine. provider: "aws" (a
+  // DynamoDB table, reached with your AWS sign-in: table, region, and profile for a sign-in that
+  // isn't your default one; region and profile default to [secrets]'s) or "cloudflare" (a D1
+  // database: account_id, database, and secret, a secret of the profile's secret provider with
+  // the field api_token). Made once with `sbx state setup`.
+  state: { provider: "", table: "sbx-state", region: "", profile: "", account_id: "", database: "sbx-state", secret: "" },
   // Credentials: profile, a profile in ~/.modal.toml; or secret, a secret of the profile's secret
   // provider ([secrets]) with the fields token_id and token_secret. workspace only names the
   // Modal workspace for people.
@@ -209,7 +218,7 @@ const read = (path: string): Section => {
  * are the only ones your own config can change; the rest is the repo's.
  */
 export const MACHINE_ONLY: ReadonlyArray<string> = [
-  "secrets.profile", "secrets.account", "secrets.keep_hours",
+  "secrets.profile", "secrets.account", "secrets.keep_hours", "state.profile",
   "nitro.aws_profile", "nitro.kubeconfig", "nitro.kube_context",
   "models.anthropic_base_url", "models.openai_base_url", "models.key_secret",
   "opencode.model", "opencode.providers",
@@ -224,6 +233,14 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
 interface Layer {
   readonly from: string
   readonly data: Section
+}
+
+/** Whether a profile's own sections (over [defaults]) give it a state provider: it is shared.
+ * `shared = true` as well, from before there were state providers, which is refused when the
+ * profile is read with a message saying what to write instead. */
+const sharedIn = (own: Section | undefined, defaults: Section | undefined): boolean => {
+  const provider = (isTable(own?.state) && own.state.provider !== undefined ? own.state.provider : isTable(defaults?.state) ? defaults.state.provider : undefined) ?? ""
+  return Boolean(provider) || (own?.shared ?? defaults?.shared) === true
 }
 
 /** The keys of a profile's own sections, as "section.key" ("key" for one at its top level). */
@@ -345,6 +362,21 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   const repoPanes = panesOf(c.repo)
   const previewPanes = panesOf(c.preview!.repo)
   if (c.shared !== undefined && typeof c.shared !== "boolean") refuse(`shared is true or false, not ${JSON.stringify(c.shared)}`)
+  const st = c.state!
+  if (!["", "aws", "cloudflare"].includes(st.provider)) refuse(`[state] provider is "aws" or "cloudflare", not ${JSON.stringify(st.provider)}`)
+  if ((c.shared as unknown) === true && !st.provider) {
+    refuse(`shared = true is now said by where the sandboxes are kept. In its place: [profiles.${name}.state] provider = "aws" (a DynamoDB table, with your AWS sign-in) or "cloudflare" (a D1 database), then \`sbx state setup\` once`)
+  }
+  if (st.provider === "cloudflare" && !st.account_id) refuse(`[state] provider = "cloudflare" needs the account: account_id = "<the Cloudflare account's id>"`)
+  if (st.provider === "cloudflare" && !st.secret) refuse(`[state] provider = "cloudflare" needs its API token: secret = "<a secret of the profile's secret provider, [secrets], with the field api_token>"`)
+  /** The aws sign-in is the secret provider's, unless the state provider says another. */
+  const fromAws = from.provider === "aws"
+  const state =
+    st.provider === "aws"
+      ? awsState({ table: st.table, region: st.region || (fromAws ? from.region : "") || "us-west-2", ...((st.profile || (fromAws && from.profile)) ? { profile: st.profile || from.profile } : {}) })
+      : st.provider === "cloudflare"
+        ? checked("[state]", () => cloudflareState({ accountId: st.account_id, database: st.database, token: { from: secretProvider(), name: st.secret } }))
+        : undefined
 
   return {
     provider:
@@ -452,7 +484,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       ...(c.preview!.ports ? { ports: c.preview!.ports } : {}),
       ...(c.preview!.wake_url ? { wakeUrl: c.preview!.wake_url } : {}),
     },
-    ...(c.shared !== undefined ? { shared: c.shared as unknown as boolean } : {}),
+    ...(state ? { state } : {}),
   }
 }
 
@@ -582,7 +614,7 @@ export const tomlRoot = (path: string): Root => {
           { from: "yours", data: file.profiles?.[name] ?? {} },
         ],
         () => true,
-        { source: path, shared: file.profiles?.[name]?.shared === true, ignored: [] },
+        { source: path, shared: sharedIn(file.profiles?.[name], file.defaults), ignored: [] },
       ),
   }
 }
@@ -612,7 +644,7 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
       // Your own additions to the repo's profile, e.g. another base or a longer idle time. In a
       // shared profile only what touches your own machine: the sandboxes are everyone's, and
       // whoever wakes one makes it from their config.
-      const shared = (own.shared ?? file.defaults?.shared) === true
+      const shared = sharedIn(own, file.defaults)
       const yoursAll: Section = user?.toml?.profiles?.[name] ?? {}
       const { kept, ignored } = shared ? machineOnly(yoursAll) : { kept: yoursAll, ignored: [] as string[] }
       const mine: Section = kept
@@ -641,7 +673,7 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
     },
     describe: (name) => {
       const own: Section = file.profiles?.[name] ?? {}
-      const shared = (own.shared ?? file.defaults?.shared) === true
+      const shared = sharedIn(own, file.defaults)
       const yoursAll: Section = user?.toml?.profiles?.[name] ?? {}
       const { kept, ignored } = shared ? machineOnly(yoursAll) : { kept: yoursAll, ignored: [] as string[] }
       const baseName: string | undefined = bases[name] ?? yoursAll.extends ?? own.extends

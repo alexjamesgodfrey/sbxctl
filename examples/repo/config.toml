@@ -7,8 +7,11 @@ default_profile = "app"
 # A profile each person has in their own ~/.config/sbx/config.toml. It holds the accounts: the
 # sandbox provider, the tailnet, GitHub and AWS access. `sbx trust --base NAME` picks another.
 extends = "work"
-# The sandboxes are the team's: everyone sees them in `sbx ls` and can wake or join them.
-shared = true
+
+# The sandboxes are the team's: everyone sees them in `sbx ls` and can wake or join them. They are
+# kept in a DynamoDB table, with each person's AWS sign-in (`sbx state setup` makes it, once).
+[profiles.app.state]
+provider = "aws"
 
 [profiles.app.sandbox]
 cpu = 4.0

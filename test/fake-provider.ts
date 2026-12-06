@@ -12,11 +12,10 @@
 import { Effect, Layer } from "effect"
 import type { Capability, ExecResult } from "../src/core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../src/core/provider.ts"
+import type { StateProvider } from "../src/core/state-provider.ts"
 
-/** Everything a provider can do, but keep a registry. Every provider snapshots an instance as it exits. */
+/** Everything a provider can do. Every provider snapshots an instance as it exits. */
 export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens"]
-/** A provider account several people use: it keeps the registry of their shared sandboxes. */
-export const SHARED: ReadonlyArray<Capability> = [...ALL_CAPABILITIES, "registry"]
 
 export interface ExecCall {
   /** The instance's id. */
@@ -70,7 +69,7 @@ export interface FakeProviderOptions {
   readonly capabilities?: Iterable<Capability>
   readonly exec?: ExecScript
   readonly secrets?: Readonly<Record<string, Readonly<Record<string, string>>>>
-  /** Share one registry between several fake providers: several people on one provider account. */
+  /** Share one store of shared sandboxes between several fakes: several people on one team. */
   readonly registry?: Map<string, string>
 }
 
@@ -94,8 +93,10 @@ export interface FakeProvider {
   /** The snapshot each stopped instance left, by instance id. */
   readonly exitSnapshots: Map<string, string>
   readonly secrets: Map<string, Readonly<Record<string, string>>>
-  /** The registry (capability `registry`): what everyone using this provider account sees. */
+  /** What `state` keeps: the shared sandboxes everyone on the team sees. */
   readonly registry: Map<string, string>
+  /** A state provider over `registry`, for a shared profile's `state`. */
+  readonly state: StateProvider
   /**
    * One line per thing the provider did, in order: "create sbx-a", "exec sb-1: <command>",
    * "snapshot sb-1 -> im-1", "terminate sb-1", "delete im-1", "exit sb-1 -> im-2" (the snapshot
@@ -136,6 +137,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     deletedSnapshots: [],
     exitSnapshots: new Map(),
     registry: options.registry ?? new Map(),
+    state: undefined as never, // set below: it needs `fake`
     secrets: new Map(Object.entries(options.secrets ?? {})),
     timeline: [],
     exec: options.exec ?? defaultExec,
@@ -166,8 +168,25 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     fake.timeline.push(`exit ${instance.id} -> ${id}`)
   }
 
-  /** While `failing.registry` is set, the registry can't be reached. */
-  const down = () => Effect.suspend(() => (fake.failing.registry === undefined ? Effect.void : Effect.fail(new SbxError({ message: `${name} registry: ${fake.failing.registry}` }))))
+  /** While `failing.registry` is set, the store of shared sandboxes can't be reached. */
+  const down = async () => {
+    if (fake.failing.registry !== undefined) throw new Error(fake.failing.registry)
+  }
+  ;(fake as { state: StateProvider }).state = {
+    kind: "state",
+    name: "fake",
+    description: `${name} registry`,
+    list: async (prefix) => (await down(), [...fake.registry].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value }))),
+    get: async (key) => (await down(), fake.registry.get(key) ?? null),
+    put: async (key, value, opts) => {
+      await down()
+      if (opts?.ifAbsent && fake.registry.has(key)) return false
+      fake.registry.set(key, value)
+      return true
+    },
+    delete: async (key) => void (await down(), fake.registry.delete(key)),
+    setup: async () => ({ made: false, said: "there already" }),
+  }
   const stopped = (instance: FakeInstance, what: string) => new SbxError({ message: `${name} ${what}: instance ${instance.id} is not running` })
 
   const wrap = (instance: FakeInstance): ProviderInstance => ({
@@ -291,21 +310,6 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
         }
         return Effect.void
       }),
-    kv: {
-      list: (prefix) => down().pipe(Effect.andThen(Effect.sync(() => [...fake.registry].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value }))))),
-      get: (key) => down().pipe(Effect.andThen(Effect.sync(() => fake.registry.get(key) ?? null))),
-      put: (key, value, opts) =>
-        down().pipe(
-          Effect.andThen(
-            Effect.sync(() => {
-              if (opts?.ifAbsent && fake.registry.has(key)) return false
-              fake.registry.set(key, value)
-              return true
-            }),
-          ),
-        ),
-      delete: (key) => down().pipe(Effect.andThen(Effect.sync(() => void fake.registry.delete(key)))),
-    },
     hasSecret: (secret) => Effect.sync(() => fake.secrets.has(secret)),
     putSecret: (secret, values) => Effect.sync(() => void fake.secrets.set(secret, { ...values })),
     readSecret: (secret) =>

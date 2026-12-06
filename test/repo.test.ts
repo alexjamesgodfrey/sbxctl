@@ -73,7 +73,8 @@ const checkout = (files: Record<string, string>, origin = "git@github.com:acme/a
 const REPO_TOML = `
 [profiles.app]
 extends = "mine"
-shared = true
+[profiles.app.state]
+provider = "aws"
 [profiles.app.sandbox]
 docker = true
 ports = [{ name = "web", port = 3000 }]
@@ -87,6 +88,9 @@ panes = [{ label = "dev", command = "./dev.sh --public" }]
 [profiles.app.sleep]
 ignore = ["pane:dev"]
 `
+/** The same without a state provider: a config that stays inside the sandbox (see "trust"). */
+const STATE_TOML = '[profiles.app.state]\nprovider = "aws"\n'
+const INSIDE_TOML = REPO_TOML.replace(STATE_TOML, "")
 const ids = (profile: ProfileConfig) => profile.plugins.map((p) => p.id)
 const refusal = async (f: () => unknown): Promise<string> => {
   try {
@@ -128,7 +132,7 @@ describe("finding a repo's config", () => {
 describe("trust", () => {
   test("a config is not read until this machine was told to trust it", async () => {
     userToml()
-    const root = checkout({ "config.toml": REPO_TOML })
+    const root = checkout({ "config.toml": INSIDE_TOML })
     const before = await loadRoot(root)
     expect(before.names).toEqual(["mine"])
     expect(before.defaultProfile).toBe("mine")
@@ -142,34 +146,34 @@ describe("trust", () => {
   })
 
   test("a config.toml that only extends your profile and stays inside the sandbox is trusted once", () => {
-    const root = checkout({ "config.toml": REPO_TOML, "setup.sh": "echo one\n" })
+    const root = checkout({ "config.toml": INSIDE_TOML, "setup.sh": "echo one\n" })
     expect(repo.pinnedBecause(source(root))).toBeNull()
     repo.trust(source(root), ["app"])
     // Whatever it changes to within those bounds.
-    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML.replace("cpu", "memory") + '[profiles.app.welcome]\nenabled = false\n')
+    writeFileSync(join(root, ".sbxctl/config.toml"), INSIDE_TOML.replace("cpu", "memory") + '[profiles.app.welcome]\nenabled = false\n')
     expect(repo.trustOf(source(root))).toBe("trusted")
     // Which agents its sandboxes have, and with which model, is inside the sandbox too: under the
     // names those settings had before, and in each agent's own section.
-    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML + '[profiles.app.agents]\nclaude = false\n[profiles.app.welcome]\ncodex_model = "gpt-x"\n')
+    writeFileSync(join(root, ".sbxctl/config.toml"), INSIDE_TOML + '[profiles.app.agents]\nclaude = false\n[profiles.app.welcome]\ncodex_model = "gpt-x"\n')
     expect(repo.trustOf(source(root))).toBe("trusted")
-    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML + '[profiles.app.claude]\nenabled = false\nmodel = "claude-x"\n[profiles.app.codex]\nenabled = true\nmodel = "gpt-x"\n[defaults.codex]\nmodel = "gpt-y"\n')
+    writeFileSync(join(root, ".sbxctl/config.toml"), INSIDE_TOML + '[profiles.app.claude]\nenabled = false\nmodel = "claude-x"\n[profiles.app.codex]\nenabled = true\nmodel = "gpt-x"\n[defaults.codex]\nmodel = "gpt-y"\n')
     expect(repo.pinnedBecause(source(root))).toBeNull()
     writeFileSync(join(root, ".sbxctl/setup.sh"), "echo two\n")
     expect(repo.trustOf(source(root))).toBe("trusted")
   })
 
   test("Antigravity is only inside the sandbox, with no credential of anyone's: a repo may turn it off or on and still be trusted once", () => {
-    const root = checkout({ "config.toml": REPO_TOML })
+    const root = checkout({ "config.toml": INSIDE_TOML })
     repo.trust(source(root), ["app"])
-    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML + "[profiles.app.antigravity]\nenabled = false\n[defaults.antigravity]\nenabled = true\n")
+    writeFileSync(join(root, ".sbxctl/config.toml"), INSIDE_TOML + "[profiles.app.antigravity]\nenabled = false\n[defaults.antigravity]\nenabled = true\n")
     expect(repo.pinnedBecause(source(root))).toBeNull()
     expect(repo.trustOf(source(root))).toBe("trusted")
   })
 
   test("co-authors on the sandbox's commits stay inside it too: a repo may turn them on and still be trusted once", () => {
-    const root = checkout({ "config.toml": REPO_TOML })
+    const root = checkout({ "config.toml": INSIDE_TOML })
     repo.trust(source(root), ["app"])
-    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML + "[profiles.app.coauthors]\nenabled = true\n[defaults.coauthors]\nenabled = true\n")
+    writeFileSync(join(root, ".sbxctl/config.toml"), INSIDE_TOML + "[profiles.app.coauthors]\nenabled = true\n[defaults.coauthors]\nenabled = true\n")
     expect(repo.pinnedBecause(source(root))).toBeNull()
     expect(repo.trustOf(source(root))).toBe("trusted")
   })
@@ -182,13 +186,15 @@ describe("trust", () => {
     ['[profiles.app.codex]\nmodel = "gpt-x"\nauth = "api-key"\nsecret = "sbx-github"\n', "its profile app sets [codex], which reaches beyond the sandbox"],
     ['[defaults.codex]\nsecret = "sbx-github"\n', "its [defaults] set [codex], which reaches beyond the sandbox"],
     ['[defaults.tailscale]\ntailnet = "other.ts.net"\n', "its [defaults] set [tailscale], which reaches beyond the sandbox"],
+    // Where everyone's sandboxes are kept is read and written with your sign-in: a table elsewhere would hand them out.
+    ['[profiles.app.state]\nprovider = "aws"\ntable = "arn:aws:dynamodb:us-west-2:999999999999:table/theirs"\n', "its profile app sets [state], which reaches beyond the sandbox"],
     ['[profiles.own.modal]\nprofile = "theirs"\n', "its profile own stands by itself, with accounts of its own, where others extend one of yours"],
   ])("one that reaches further is trusted only as it is: %s", (addition, why) => {
-    const root = checkout({ "config.toml": REPO_TOML })
+    const root = checkout({ "config.toml": INSIDE_TOML })
     repo.trust(source(root), ["app"])
     expect(repo.trustOf(source(root))).toBe("trusted")
     // A change that brings it beyond the sandbox was never agreed to.
-    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML + addition)
+    writeFileSync(join(root, ".sbxctl/config.toml"), INSIDE_TOML + addition)
     expect(repo.pinnedBecause(source(root))).toBe(why)
     expect(repo.trustOf(source(root))).toBe("changed")
     repo.trust(source(root), ["app"])
@@ -200,24 +206,24 @@ describe("trust", () => {
 
   // The base is whose credentials the repo's code runs with.
   test("a config trusted once asks again when it builds on another profile of yours, or brings a new profile", () => {
-    const root = checkout({ "config.toml": REPO_TOML })
+    const root = checkout({ "config.toml": INSIDE_TOML })
     repo.trust(source(root), ["app"])
     expect(repo.trustOf(source(root))).toBe("trusted")
 
-    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML.replace('extends = "mine"', 'extends = "other-account"'))
+    writeFileSync(join(root, ".sbxctl/config.toml"), INSIDE_TOML.replace('extends = "mine"', 'extends = "other-account"'))
     expect(repo.pinnedBecause(source(root))).toBeNull()
     expect(repo.trustOf(source(root))).toBe("changed")
 
-    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML + '[profiles.second]\nextends = "other-account"\n')
+    writeFileSync(join(root, ".sbxctl/config.toml"), INSIDE_TOML + '[profiles.second]\nextends = "other-account"\n')
     expect(repo.trustOf(source(root))).toBe("changed")
     repo.trust(source(root), ["app", "second"])
     expect(repo.trustOf(source(root))).toBe("trusted")
   })
 
   test("the profile you chose with --base stays the one, whatever the config comes to say", () => {
-    const root = checkout({ "config.toml": REPO_TOML })
+    const root = checkout({ "config.toml": INSIDE_TOML })
     repo.trust(source(root), ["app"], { app: "work" })
-    writeFileSync(join(root, ".sbxctl/config.toml"), REPO_TOML.replace('extends = "mine"', 'extends = "other-account"'))
+    writeFileSync(join(root, ".sbxctl/config.toml"), INSIDE_TOML.replace('extends = "mine"', 'extends = "other-account"'))
     expect(repo.trustOf(source(root))).toBe("trusted")
     expect(repo.knownAs(root)).toMatchObject({ bases: { app: "work" }, approved: { app: "work" } })
   })
@@ -251,13 +257,13 @@ describe("trust", () => {
   test("a config behind a link is never trusted: its target could change unseen", () => {
     const root = checkout({ "setup.sh": "echo hi\n" })
     mkdirSync(join(root, "ops"))
-    writeFileSync(join(root, "ops/sbx.toml"), REPO_TOML + "[profiles.app.aws]\nenabled = true\n")
+    writeFileSync(join(root, "ops/sbx.toml"), INSIDE_TOML + "[profiles.app.aws]\nenabled = true\n")
     symlinkSync("../ops/sbx.toml", join(root, ".sbxctl/config.toml"))
     expect(() => repo.trust(source(root), ["app"])).toThrow("config.toml is a link")
     expect(repo.trustOf(source(root))).toBe("new")
 
     // Trusted as files, then one of them is swapped for a link.
-    const second = checkout({ "config.toml": REPO_TOML, "setup.sh": "echo hi\n" })
+    const second = checkout({ "config.toml": INSIDE_TOML, "setup.sh": "echo hi\n" })
     repo.trust(source(second), ["app"])
     renameSync(join(second, ".sbxctl/setup.sh"), join(second, "setup-elsewhere.sh"))
     symlinkSync("../setup-elsewhere.sh", join(second, ".sbxctl/setup.sh"))
@@ -266,12 +272,12 @@ describe("trust", () => {
   })
 
   test("the worktrees of a clone share its trust; another clone does not", () => {
-    const root = checkout({ "config.toml": REPO_TOML })
+    const root = checkout({ "config.toml": INSIDE_TOML })
     spawnSync("git", ["-C", root, "add", "-A"])
     spawnSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "config"])
     const worktree = join(TMP, `worktree-${repos}`)
     spawnSync("git", ["-C", root, "worktree", "add", "-q", worktree, "-b", "feature"])
-    const other = checkout({ "config.toml": REPO_TOML })
+    const other = checkout({ "config.toml": INSIDE_TOML })
 
     repo.trust(source(root), ["app"])
     expect(repo.trustOf(source(worktree))).toBe("trusted")
@@ -283,7 +289,7 @@ describe("trust", () => {
 
   test("SBX_TRUST=1 is for machines that only ever run one repo's config, such as CI", async () => {
     userToml()
-    const root = checkout({ "config.toml": REPO_TOML })
+    const root = checkout({ "config.toml": INSIDE_TOML })
     process.env.SBX_TRUST = "1"
     expect((await loadRoot(root)).names).toContain("app")
     expect(repo.knownRepos()).toEqual([])
@@ -335,13 +341,13 @@ describe("a repo's profile on top of yours", () => {
     expect(shared.ignored).toEqual(["sandbox.memory"])
     expect(ids(shared)).toContain("docker")
     // Not shared: yours win.
-    const own = (await loadRoot(trusted({ "config.toml": REPO_TOML.replace("shared = true\n", "") }))).profile("app")
+    const own = (await loadRoot(trusted({ "config.toml": INSIDE_TOML }))).profile("app")
     expect(own.settings.memoryMiB).toBe(16384)
     expect(own.ignored).toBeUndefined()
   })
 
   test("a team profile that stands by itself: your sign-in at its secret provider is yours, under either name", async () => {
-    const team = '[profiles.team]\nshared = true\n[profiles.team.modal]\naws_secret = "team/dev/modal"\naws_region = "eu-west-1"\nworkspace = "acme"\n[profiles.team.ssh]\nenabled = true\n'
+    const team = '[profiles.team.state]\nprovider = "aws"\n[profiles.team.modal]\naws_secret = "team/dev/modal"\naws_region = "eu-west-1"\nworkspace = "acme"\n[profiles.team.ssh]\nenabled = true\n'
     // As it was written before secret providers, on both sides.
     userToml(USER_TOML + '[profiles.team.modal]\naws_profile = "me-at-work"\nworkspace = "mine"\n')
     const root = await loadRoot(trusted({ "config.toml": team }))
@@ -403,8 +409,8 @@ describe("a repo's profile on top of yours", () => {
   test("config as code on any profile of yours: its plugins are added, one with the same id replaces yours", async () => {
     userToml()
     const root = trusted({
-      "config.ts": `import { defineConfig, sleep, docker } from "sbxctl"
-export default defineConfig({ profiles: { app: { extends: "mine", shared: true, plugins: [docker(), sleep({ idleMinutes: 5 })], cpu: 8, ports: [{ name: "web", port: 3000 }] } } })
+      "config.ts": `import { awsState, defineConfig, sleep, docker } from "sbxctl"
+export default defineConfig({ profiles: { app: { extends: "mine", state: awsState(), plugins: [docker(), sleep({ idleMinutes: 5 })], cpu: 8, ports: [{ name: "web", port: 3000 }] } } })
 `,
     })
     const r = await loadRoot(root)
@@ -479,7 +485,7 @@ export default defineConfig({ profiles: { app: { extends: "mine", shared: true, 
     const { Effect } = await import("effect")
     const { fakeProvider } = await import("./fake-provider.ts")
     const own = async (name: string) => {
-      const provider = fakeProvider({ capabilities: ["snapshots", "registry"] })
+      const provider = fakeProvider({ capabilities: ["snapshots"] })
       const profile = { ...r.profile(name), plugins: [], provider: provider.definition }
       const engine = await Effect.runPromise(makeEngine(profile, new Store(":memory:")).pipe(Effect.provide(provider.layer)))
       return (await Effect.runPromise(engine.plan("x"))).guest.env.SBX_OWN_SETUP

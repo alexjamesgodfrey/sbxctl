@@ -393,7 +393,7 @@ describe("the CLI, as an agent runs it", () => {
     expect(readFileSync(join(config, "config.toml"), "utf8")).toBe(GOOD)
 
     expect(sbx("profile", "set", "work", "sandbox.ports", '[{ name = "web", port = 3000 }]').code).toBe(0)
-    expect(sbx("profile", "set", "work", "shared", "true").code).toBe(0)
+    expect(sbx("profile", "set", "work", "state.provider", "aws").code).toBe(0)
     expect(readFileSync(join(config, "config.toml"), "utf8")).toContain('ports = [{ name = "web", port = 3000 }]')
     expect(sbx("config", "check", "--json").json().ok).toBe(true)
     write(GOOD)

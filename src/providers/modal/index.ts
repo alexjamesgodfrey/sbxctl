@@ -32,11 +32,9 @@ export interface ModalOptions {
 }
 
 const CAPABILITIES: ReadonlySet<Capability> = new Set([
-  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "registry", "connectTokens",
+  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens",
 ])
 const OVERWRITE_IF_EXISTS = 3 // ObjectCreationType.CREATE_OVERWRITE_IF_EXISTS
-const CREATE_IF_MISSING = 1 // ObjectCreationType.CREATE_IF_MISSING
-const bytes = (text: string) => new TextEncoder().encode(text)
 const decoder = new TextDecoder("utf-8", { fatal: false }) // tools can emit invalid UTF-8
 
 const credentials = (profile: string) => {
@@ -140,14 +138,12 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
       }
       yield* Effect.addFinalizer(() => Effect.sync(() => close(made)))
       let appPromise: ReturnType<ModalClient["apps"]["fromName"]> | undefined
-      let dictPromise: Promise<string> | undefined
       const resetOnAuthError = (cause: unknown) => {
         if (secret && !options.profile && /UNAUTHENTICATED|invalid.*token|auth/i.test(message(cause))) {
           forgetSecret(secret)
           close(made)
           made = undefined
           appPromise = undefined
-          dictPromise = undefined
         }
       }
       const attempt = <A>(what: string, f: () => Promise<A>) =>
@@ -160,12 +156,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         })
 
       const app = () => (appPromise ??= client().then((c) => c.apps.fromName(appName, { createIfMissing: true })))
-      const dict = () =>
-        (dictPromise ??= client()
-          .then((c) => c.cpClient.dictGetOrCreate({ deploymentName: `${appName}-sandboxes`, environmentName: environment, objectCreationType: CREATE_IF_MISSING, data: [] }))
-          .then((r) => r.dictId))
       const withApp = async <A>(fn: (resolved: App) => Promise<A>): Promise<A> => fn(await app())
-      const withDict = async <A>(fn: (dictId: string) => Promise<A>): Promise<A> => fn(await dict())
 
       const build = async (spec: ImageSpec): Promise<Image> => {
         let image = (await client()).images.fromRegistry(spec.base)
@@ -441,38 +432,6 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
             }
             await (await client()).images.delete(image.imageId)
           }),
-
-        // A Modal Dict in the environment. The SDK has no class for one, only the calls. Modal
-        // drops an entry nobody has read or written for 7 days, which core/shared.ts allows for.
-        kv: {
-          list: (prefix) =>
-            attempt("registry", () =>
-              withDict(async (dictId) => {
-                const found: Array<{ key: string; value: string }> = []
-                for await (const entry of (await client()).cpClient.dictContents({ dictId, keys: true, values: true })) {
-                  const key = decoder.decode(entry.key)
-                  if (key.startsWith(prefix)) found.push({ key, value: decoder.decode(entry.value) })
-                }
-                return found
-              }),
-            ),
-          get: (key) =>
-            attempt("registry", () =>
-              withDict(async (dictId) => {
-                const got = await (await client()).cpClient.dictGet({ dictId, key: bytes(key) })
-                return got.found && got.value ? decoder.decode(got.value) : null
-              }),
-            ),
-          put: (key, value, options) =>
-            attempt("registry", () =>
-              withDict(async (dictId) => {
-                const ifNotExists = options?.ifAbsent ?? false
-                const done = await (await client()).cpClient.dictUpdate({ dictId, updates: [{ key: bytes(key), value: bytes(value) }], ifNotExists })
-                return ifNotExists ? done.created : true
-              }),
-            ),
-          delete: (key) => attempt("registry", () => withDict(async (dictId) => void (await (await client()).cpClient.dictPop({ dictId, key: bytes(key) })))),
-        },
 
         hasSecret: (name) =>
           Effect.tryPromise({

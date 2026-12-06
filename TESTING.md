@@ -139,16 +139,17 @@ The sandbox sleeps after two minutes without use, with nothing running on this s
 | `sbx run t1 -- /run/sbx/sleep.sh`, then `sbx ls` | sleeps at once, on request from inside |
 
 ### A repo's config, shared between two people
-Two people are two config and state directories here, and the Docker daemon is the account they share.
+Two people are two config and state directories here, on one Docker daemon, and a SQLite file is the
+state provider they share (on a team it is a DynamoDB table or a D1 database: [State providers](README.md#state-providers)).
 A repo brings the profile; each person brings the profile it builds on.
 ```sh
 mkdir -p /tmp/sbx-try/{dana,eli}/config /tmp/sbx-try/repo/.sbxctl
 for who in dana eli; do cp "$SBX_CONFIG_DIR/sbxctl.config.ts" /tmp/sbx-try/$who/config/; done
 (cd /tmp/sbx-try/repo && git init -q && git remote add origin https://github.com/octocat/Hello-World.git)
 cat > /tmp/sbx-try/repo/.sbxctl/config.ts <<'EOF'
-import { defineConfig } from "sbxctl"
+import { defineConfig, fileState } from "sbxctl"
 
-export default defineConfig({ profiles: { hello: { extends: "local", shared: true } } })
+export default defineConfig({ profiles: { hello: { extends: "local", state: fileState({ path: "/tmp/sbx-try/shared.db" }) } } })
 EOF
 as() { (cd /tmp/sbx-try/repo && SBX_USER=$1 SBX_CONFIG_DIR=/tmp/sbx-try/$1/config SBX_STATE_DIR=/tmp/sbx-try/$1/state sbx "${@:2}"); }
 ```
@@ -162,7 +163,7 @@ as() { (cd /tmp/sbx-try/repo && SBX_USER=$1 SBX_CONFIG_DIR=/tmp/sbx-try/$1/confi
 | `as eli up box` | `box is already awake`: no second container |
 | `as eli sleep box`, then `as dana ls` | `asleep` on Dana's side too |
 | `as dana up box` | wakes from the snapshot Eli's sleep took |
-| `docker volume ls --filter label=sbxctl.kv` | one volume: the registry's entry for `box` |
+| `sqlite3 /tmp/sbx-try/shared.db 'select k from sbx_state'` | `sandbox/box`: its one entry |
 | `as dana rm box`, then `as eli ls` | `box was removed by dana`, and the list is empty |
 
 ### Clean-up
@@ -271,7 +272,7 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
 In a checkout of a repo you can push to, with the `gh` CLI signed in:
 
 1. Add `.sbxctl/config.toml` ([examples/repo/config.toml](examples/repo/config.toml)) with `extends`
-   naming your profile, `shared = true` and a port your app serves, and `.sbxctl/setup.sh`. Commit and
+   naming your profile, `[profiles.app.state] provider = "aws"` (and `sbx state setup` once) and a port your app serves, and `.sbxctl/setup.sh`. Commit and
    push them on a branch.
 2. `sbx trust`, then `sbx profile ls`: the repo's profile is listed as built on yours, and is the default
    in this directory. `sbx plan x` shows the boot step `22-tailscale-ports`.

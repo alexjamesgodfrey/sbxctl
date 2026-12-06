@@ -29,7 +29,6 @@ export type Capability =
   | "snapshots" // filesystem snapshots (sleep and wake)
   | "runtime.vm" // a full VM with its own kernel (needed for Docker)
   | "secrets" // named secrets stored with the provider
-  | "registry" // a small key-value store that everyone using the provider account sees (shared sandboxes)
   | "tunnels" // provider-managed public HTTPS to a port
   | "connectTokens" // short-lived tokens that let one client through the provider's HTTPS proxy to one port
 

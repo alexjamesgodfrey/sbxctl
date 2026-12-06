@@ -75,8 +75,8 @@ Remove the sandboxes first (`sbx rm`), so that their volumes go with them, then:
 bun alchemy destroy --stage sbx
 ```
 
-Secrets (`sbx/secret/…`) and the registry (`/sbx/sbx/kv/…`) are sbx's data, not the stack's: they stay
-until you delete them.
+Secrets (`sbx/secret/…`) and a shared profile's DynamoDB table (`sbx-state`) are sbx's data, not the
+stack's: they stay until you delete them.
 
 ## What the provider expects
 

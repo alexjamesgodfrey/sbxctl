@@ -16,6 +16,7 @@ import { join } from "node:path"
 import { CONFIG_DIR, isRepo } from "./host.ts"
 import type { CoreSettings, PublishedPort, SandboxPlugin } from "./plugin.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
+import type { StateProvider } from "./state-provider.ts"
 import { findRepo, knownAs, knownRepos, originOf, reposDefining, touch, trustOf, type RepoSource } from "./repo.ts"
 
 export interface ProfileConfig {
@@ -27,7 +28,9 @@ export interface ProfileConfig {
   readonly provider: ProviderDefinition
   readonly plugins: ReadonlyArray<SandboxPlugin>
   readonly settings: CoreSettings
-  /** Its sandboxes are kept in the provider's registry, for everyone who uses the profile. */
+  /** Where its sandboxes are kept for everyone who uses the profile: its state provider. */
+  readonly state?: StateProvider
+  /** It has a state provider: everyone who uses the profile sees and wakes the same sandboxes. */
   readonly shared: boolean
   /** The config file that defines it. */
   readonly source: string
@@ -85,8 +88,11 @@ export interface ProfileInput {
    * profile each person has in their own `~/.config/sbx`.
    */
   readonly extends?: string
-  /** Keep the sandboxes in the provider's registry, so that everyone using the profile sees
-   * and can wake the same ones. Needs a provider with the capability `registry`. */
+  /** Keep the sandboxes in this store, so that everyone using the profile sees and can wake the
+   * same ones: `awsState({ table })`, `cloudflareState({ accountId, token })`. Without one, a
+   * profile's sandboxes are known only to the machine that made them. */
+  readonly state?: StateProvider
+  /** No longer used: a profile is shared when it has a `state`. `true` without one is refused. */
   readonly shared?: boolean
   readonly provider?: ProviderDefinition
   /** Falsy entries are skipped, so `condition && plugin()` works. */
@@ -211,13 +217,22 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
     if (!isRepo(spec)) refuse(`a repo is "owner/name" or a git URL, not ${JSON.stringify(spec)}`)
   }
   const baseName = base?.base ?? origin.baseName ?? name
+  const state: StateProvider | undefined = pick("state") ?? base?.state
+  if (state !== undefined && state?.kind !== "state") refuse("state is a state provider, such as awsState({ table }) or cloudflareState({ accountId, token })")
+  if (pick("shared") === true && !state) {
+    refuse(
+      "shared = true is now said by where the sandboxes are kept: a state provider. " +
+        'In config.toml, [profiles.<name>.state] provider = "aws" (a DynamoDB table) or "cloudflare" (a D1 database); in config as code, state: awsState({ ... })',
+    )
+  }
   return {
     name,
     base: baseName,
     dir: base?.dir ?? profileDir(baseName),
     provider,
     plugins,
-    shared: pick("shared") ?? base?.shared ?? false,
+    ...(state ? { state } : {}),
+    shared: state !== undefined,
     source: origin.source ?? "",
     ...(origin.repo ? { repo: origin.repo } : {}),
     ...(origin.ignored?.length ? { ignored: origin.ignored } : {}),

@@ -20,6 +20,7 @@ import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } 
 import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, publishedPorts } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import { makeSharing, me } from "./shared.ts"
+import { stateStore } from "./state-provider.ts"
 import type { Kind, Sandbox, Store } from "./state.ts"
 import { base, BASE_IMAGE, setupFiles } from "../plugins/base/index.ts"
 
@@ -152,11 +153,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       say,
     }
 
-    if (profile.shared && !provider.capabilities.has("registry")) {
-      return yield* fail(`profile ${profile.name} is shared, which needs a provider that keeps a registry of sandboxes; ${provider.name} doesn't`)
-    }
-    /** For a shared profile: the registry everyone's sandboxes are kept in (see shared.ts). */
-    const sharing = makeSharing(provider.kv, store, profile)
+    /** For a shared profile: its state provider, where everyone's sandboxes are kept (see shared.ts). */
+    const sharing = makeSharing(profile.state, store, profile)
     const trustedRepo = profile.repo ? (originOf(profile.repo) ?? settings.repo) : undefined
     const ownSetup = trustedRepo ? repoDirname(repoUrl(trustedRepo)) : ""
     /** The engine's own notes on a sandbox, next to the plugins' in the state database. */
@@ -917,9 +915,15 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (result._tag === "Success") findings.push(...result.success)
         else findings.push({ level: "fix", label: `${plugin.id}: check failed`, fix: result.failure.message })
       }
-      if (profile.shared) {
-        findings.push({ level: "info", label: `shared: its sandboxes are kept in ${provider.description}'s registry. Everyone who uses the profile sees them, and acts with the credentials stored there` })
-      }
+      if (profile.state) {
+        const state = profile.state
+        const reached = yield* stateStore(state).get("sandbox/").pipe(Effect.result)
+        findings.push(
+          reached._tag === "Success"
+            ? { level: "ok", label: `shared: its sandboxes are kept in ${state.description}. Everyone who uses the profile sees them, and acts with the credentials of ${provider.description}` }
+            : { level: "fix", label: `shared: ${state.description}`, fix: reached.failure.message },
+        )
+      } else findings.push({ level: "info", label: "not shared: its sandboxes are known only to the machine that made them (a state provider shares them: [state] provider)" })
       if (!plugins.some((p) => p.id === "sleep")) {
         findings.push({ level: "info", label: `idle sleep: off (add the sleep plugin). Sandboxes sleep by \`sbx sleep\`${provider.lifetimeLimit !== false ? " or at the lifetime limit" : ""}` })
       }

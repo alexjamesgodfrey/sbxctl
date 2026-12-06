@@ -4,7 +4,7 @@
 // A repo's config.ts runs on the machine of everyone who uses it, so sbx asks each person to
 // trust it again whenever a file under .sbxctl/ changes. A config.toml that only extends a
 // profile is trusted once.
-import { defineConfig, docker, sleep } from "sbxctl"
+import { awsState, defineConfig, docker, sleep } from "sbxctl"
 
 export default defineConfig({
   defaultProfile: "app",
@@ -14,7 +14,8 @@ export default defineConfig({
       // settings are this one's too; the plugins listed here are added, and one with the same
       // id (sleep, here) takes the place of theirs.
       extends: "work",
-      shared: true,
+      // The sandboxes are the team's, kept in a DynamoDB table (`sbx state setup` makes it).
+      state: awsState({ table: "sbx-state" }),
       cpu: 4,
       memoryMiB: 8192,
       plugins: [docker(), sleep({ idleMinutes: 30, ignore: ["pane:dev"] })],

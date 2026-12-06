@@ -1,7 +1,7 @@
 /**
  * Shared sandboxes (src/core/shared.ts): two people, each with their own machine (their own
- * state database), on one provider account, which keeps the registry both read and write.
- * Here the "account" is one in-memory provider that both engines use.
+ * state database), and one state provider both read and write. Here that is the in-memory
+ * store of one fake provider that both engines use.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
@@ -12,7 +12,8 @@ import type { Engine } from "../src/core/engine.ts"
 import type { CoreSettings, SandboxPlugin } from "../src/core/plugin.ts"
 import { SbxError } from "../src/core/provider.ts"
 import type { Store } from "../src/core/state.ts"
-import { ALL_CAPABILITIES, fakeProvider, SHARED, type FakeProvider } from "./fake-provider.ts"
+import type { StateProvider } from "../src/core/state-provider.ts"
+import { fakeProvider, type FakeProvider } from "./fake-provider.ts"
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-shared-test-")))
 process.env.SBX_CONFIG_DIR = join(TMP, "config")
@@ -72,7 +73,7 @@ const person = async (name: string, provider: FakeProvider, options: { profile?:
   const store: Store = options.store ?? new state.Store(":memory:")
   const profile = options.profile ?? "team"
   const engine: Engine = await Effect.runPromise(
-    makeEngine({ name: profile, base: "mine", dir: EMPTY_DIR, provider: provider.definition, plugins: options.plugins ?? [], settings: SETTINGS, shared: options.shared ?? true, source: "" }, store).pipe(
+    makeEngine({ name: profile, base: "mine", dir: EMPTY_DIR, provider: provider.definition, plugins: options.plugins ?? [], settings: SETTINGS, ...((options.shared ?? true) ? { state: provider.state } : {}), shared: options.shared ?? true, source: "" }, store).pipe(
       Effect.provide(provider.layer),
     ),
   )
@@ -92,7 +93,7 @@ const person = async (name: string, provider: FakeProvider, options: { profile?:
     },
   }
 }
-const account = () => fakeProvider({ capabilities: SHARED })
+const account = () => fakeProvider()
 const entry = (provider: FakeProvider, name: string) => JSON.parse(provider.registry.get(`sandbox/${name}`) ?? "null") as { by: string; at: number; sandbox: { status: string; owner: string; rev: number; snapshotId: string | null; instanceId: string | null } } | null
 const statuses = (store: Store) => Object.fromEntries(store.all().map((sandbox) => [sandbox.name, sandbox.status]))
 
@@ -201,7 +202,7 @@ describe("a shared profile", () => {
     const cut: SandboxPlugin = { id: "cut", kind: "tool", removed: () => void (cuts-- > 0 && (provider.failing.registry = "no network")) }
     const alice = await person("alice", provider, { plugins: [cut] })
     await alice.does((e) => e.up("api"))
-    expect(await alice.refused((e) => e.rm("api"))).toBe("api is removed, but the registry still lists it (fake registry: no network). Run `sbx rm --force api` again")
+    expect(await alice.refused((e) => e.rm("api"))).toBe("api is removed, but the shared list still has it (fake registry: no network). Run `sbx rm --force api` again")
     delete provider.failing.registry
     // It is back in the list, as the registry has it.
     await alice.does((e) => e.sync)
@@ -240,7 +241,7 @@ describe("a shared profile", () => {
   })
 
   test("looking from one machine takes over a sandbox another person woke", async () => {
-    const provider = fakeProvider({ capabilities: SHARED })
+    const provider = fakeProvider()
     const alice = await person("alice", provider)
     const bob = await person("bob", provider)
     await alice.does((e) => e.up("api"))
@@ -419,7 +420,7 @@ describe("the registry", () => {
     const provider = account()
     const alice = await person("alice", provider)
     const findings = await alice.does((e) => e.doctor)
-    expect(findings.map((f) => f.label)).toContain("shared: its sandboxes are kept in Fake fake's registry. Everyone who uses the profile sees them, and acts with the credentials stored there")
+    expect(findings.map((f) => f.label)).toContain("shared: its sandboxes are kept in fake registry. Everyone who uses the profile sees them, and acts with the credentials of Fake fake")
     const alone = await person("alice", provider, { shared: false })
     expect((await alone.does((e) => e.doctor)).some((f) => f.label.startsWith("shared"))).toBe(false)
   })
@@ -433,9 +434,13 @@ describe("the registry", () => {
     expect([...provider.registry.keys()]).toEqual([])
   })
 
-  test("sharing needs a provider that keeps a registry", async () => {
-    const provider = fakeProvider({ capabilities: ALL_CAPABILITIES })
-    await expect(person("alice", provider)).rejects.toThrow("profile team is shared, which needs a provider that keeps a registry of sandboxes; fake doesn't")
+  test("any provider can be shared: the store is the state provider's, not the provider's", async () => {
+    const provider = fakeProvider({ capabilities: ["snapshots"] })
+    const alice = await person("alice", provider)
+    const bob = await person("bob", provider)
+    await alice.does((e) => e.up("api"))
+    await bob.does((e) => e.sync)
+    expect(bob.store.get("api")).toMatchObject({ owner: "alice", status: "awake" })
   })
 
   test("when it can't be reached, listing goes by what this machine last saw, and changing things waits", async () => {
@@ -459,7 +464,7 @@ describe("the registry", () => {
     // Nobody read or wrote it for longer than the store keeps entries.
     provider.registry.clear()
     await alice.does((e) => e.sync)
-    expect(said).toContain("api was missing from the registry of Fake fake; put back from this machine's copy")
+    expect(said).toContain("api was missing from fake registry; put back from this machine's copy")
     expect(alice.store.get("api")).toMatchObject({ status: "asleep", snapshotId: "im-1" })
     expect(entry(provider, "api")).toMatchObject({ sandbox: { status: "asleep", snapshotId: "im-1" } })
   })
@@ -512,21 +517,15 @@ describe("the registry", () => {
     const provider = account()
     const kvCalls: string[] = []
     const store = new state.Store(":memory:")
-    const kv = {
-      list: (prefix: string) => (kvCalls.push(`list:${prefix}`), Effect.sync(() => [...provider.registry].filter(([k]) => k.startsWith(prefix)).map(([k, v]) => ({ key: k, value: v })))),
-      get: (key: string) => (kvCalls.push(`get:${key}`), Effect.sync(() => provider.registry.get(key) ?? null)),
-      put: (key: string, value: string, opts?: { ifAbsent?: boolean }) => (
-        kvCalls.push(`put:${key}`),
-        Effect.sync(() => {
-          if (opts?.ifAbsent && provider.registry.has(key)) return false
-          provider.registry.set(key, value)
-          return true
-        })
-      ),
-      delete: (key: string) => (kvCalls.push(`delete:${key}`), Effect.sync(() => void provider.registry.delete(key))),
+    const kept: StateProvider = {
+      ...provider.state,
+      list: (prefix) => (kvCalls.push(`list:${prefix}`), provider.state.list(prefix)),
+      get: (key) => (kvCalls.push(`get:${key}`), provider.state.get(key)),
+      put: (key, value, opts) => (kvCalls.push(`put:${key}`), provider.state.put(key, value, opts)),
+      delete: (key) => (kvCalls.push(`delete:${key}`), provider.state.delete(key)),
     }
-    const profile = { name: "team", base: "mine", dir: EMPTY_DIR, provider: provider.definition, plugins: [], settings: SETTINGS, shared: true, source: "" }
-    const sharing = makeSharing(kv, store, profile)
+    const profile = { name: "team", base: "mine", dir: EMPTY_DIR, provider: provider.definition, plugins: [], settings: SETTINGS, state: kept, shared: true, source: "" }
+    const sharing = makeSharing(kept, store, profile)
     process.env.SBX_USER = "alice"
 
     await Effect.runPromise(

@@ -1,7 +1,6 @@
 /**
  * What the provider keeps in the AWS account itself, as Modal keeps it in a workspace: named
- * secrets in Secrets Manager and the shared registry in SSM Parameter Store. Both are data, made
- * and removed as sbx is used; nothing here is setup.
+ * secrets in Secrets Manager. They are data, made and removed as sbx is used; nothing here is setup.
  */
 import { spawnSync } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -22,12 +21,6 @@ export interface AwsServices {
   readonly awsJson: <A = Record<string, any>>(args: ReadonlyArray<string>, options?: AwsExecOptions) => Promise<A>
   readonly awsText: (args: ReadonlyArray<string>, options?: AwsExecOptions) => Promise<string>
   readonly accountId: () => Promise<{ readonly account: string; readonly arn: string }>
-  readonly kv: {
-    readonly list: (prefix: string) => Promise<ReadonlyArray<{ readonly key: string; readonly value: string }>>
-    readonly get: (key: string) => Promise<string | null>
-    readonly put: (key: string, value: string, options?: { readonly ifAbsent?: boolean }) => Promise<boolean>
-    readonly delete: (key: string) => Promise<void>
-  }
   readonly hasSecret: (name: string) => Promise<boolean>
   readonly putSecret: (name: string, values: Readonly<Record<string, string>>) => Promise<void>
   readonly readSecret: (name: string) => Promise<Readonly<Record<string, string>>>
@@ -238,57 +231,5 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     return Object.fromEntries(byDomain)
   }
 
-  // ---------------------------------------------------------------- SSM Parameter Store (registry KV)
-
-  const kvPrefix = `/sbx/${config.app}/kv/`
-  const paramName = (key: string) => `${kvPrefix}${key.replace(/^\/+/, "")}`
-
-  const kv: AwsServices["kv"] = {
-    list: async (prefix) => {
-      const found: Array<{ key: string; value: string }> = []
-      let nextToken: string | undefined
-      do {
-        const args = ["ssm", "get-parameters-by-path", "--path", kvPrefix, "--recursive"]
-        if (nextToken) args.push("--next-token", nextToken)
-        const page = await awsJson<{ Parameters?: ReadonlyArray<{ Name: string; Value: string }>; NextToken?: string }>(args)
-        for (const p of page.Parameters ?? []) {
-          const key = p.Name.startsWith(kvPrefix) ? p.Name.slice(kvPrefix.length) : p.Name
-          if (key.startsWith(prefix)) found.push({ key, value: p.Value })
-        }
-        nextToken = page.NextToken
-      } while (nextToken)
-      return found
-    },
-    get: async (key) => {
-      const res = await awsRaw(["ssm", "get-parameter", "--name", paramName(key)], { json: true })
-      if (res.code !== 0) {
-        if (/ParameterNotFound/.test(res.stderr)) return null
-        throw formatAwsError(["ssm", "get-parameter"], res.stderr, res.code)
-      }
-      return (JSON.parse(res.stdout) as { Parameter?: { Value?: string } }).Parameter?.Value ?? null
-    },
-    put: async (key, value, options) => {
-      const tier = Buffer.byteLength(value, "utf8") > 4096 ? "Advanced" : "Standard"
-      const args = [
-        "ssm", "put-parameter",
-        "--name", paramName(key),
-        "--type", "String",
-        "--tier", tier,
-        "--value", value,
-        ...(options?.ifAbsent ? [] : ["--overwrite"]),
-      ]
-      const res = await awsRaw(args, { json: true })
-      if (res.code === 0) return true
-      if (options?.ifAbsent && /ParameterAlreadyExists/.test(res.stderr)) return false
-      throw formatAwsError(["ssm", "put-parameter"], res.stderr, res.code)
-    },
-    delete: async (key) => {
-      const res = await awsRaw(["ssm", "delete-parameter", "--name", paramName(key)], { json: true })
-      if (res.code !== 0 && !/ParameterNotFound/.test(res.stderr)) {
-        throw formatAwsError(["ssm", "delete-parameter"], res.stderr, res.code)
-      }
-    },
-  }
-
-  return { awsJson, awsText, accountId, kv, hasSecret, putSecret, readSecret, resolveEgressRoutes }
+  return { awsJson, awsText, accountId, hasSecret, putSecret, readSecret, resolveEgressRoutes }
 }
