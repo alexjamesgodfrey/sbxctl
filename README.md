@@ -1547,12 +1547,12 @@ docs/plugins.md         writing plugins and providers
 AGENTS.md               for whoever changes sbxctl, person or agent: what has to stay true
 ```
 
-**A release** is a tag: `git tag v0.3.0 && git push origin v0.3.0`, with `version` in package.json the
-same. [.github/workflows/release.yml](.github/workflows/release.yml) then builds sbx for each platform
-(`bun scripts/build.ts`, which needs `bun install --os='*' --cpu='*'` first) and makes the GitHub
-release that the install script downloads. A tag with a dash (`v0.3.0-rc.1`) makes a prerelease,
-which only `SBX_VERSION` installs. [site/](site) is sbxctl.dev, on Vercel: the page and the
-install script it serves at `/install`.
+**A release** is a version bump: a push to main whose `version` in package.json has no release yet
+makes release `v<version>` ([.github/workflows/release.yml](.github/workflows/release.yml)). It builds
+sbx for each platform (`bun scripts/build.ts`, which needs `bun install --os='*' --cpu='*'` first), and
+the newest release is what the install script downloads. A tag `v<version>-<anything>`
+(`v0.4.0-rc.1`) makes a prerelease, which only `SBX_VERSION` installs. [site/](site) is sbxctl.dev,
+the page and the install script it serves at `/install`: Vercel deploys it from main.
 
 `experiments/` holds throwaway probes of Modal behaviour. Test without Tailscale: `network.mode = "tunnel"`
 plus `tunnel_allow_cidrs = ["<your ip>/32"]`.
