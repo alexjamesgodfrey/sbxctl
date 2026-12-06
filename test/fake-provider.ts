@@ -10,12 +10,12 @@
  * running instance only, a snapshot must exist to be restored, a stopped instance runs nothing.
  */
 import { Effect, Layer } from "effect"
-import type { Capability, ExecResult } from "../src/core/plugin.ts"
+import type { Capability, ExecResult, ImageSpec } from "../src/core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../src/core/provider.ts"
 import type { StateProvider } from "../src/core/state-provider.ts"
 
 /** Everything a provider can do. Every provider snapshots an instance as it exits. */
-export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens"]
+export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens", "images"]
 
 export interface ExecCall {
   /** The instance's id. */
@@ -81,6 +81,8 @@ export interface FakeProvider {
   readonly capabilities: Set<Capability>
   /** Every create call, including the refused ones. */
   readonly requests: CreateRequest[]
+  /** Every image built ahead of a sandbox (`buildImage`), oldest first: `built-1` is the first. */
+  readonly builds: ImageSpec[]
   /** Every instance created, oldest first; running or not. */
   readonly instances: FakeInstance[]
   /** Every command run, in any instance, in order. */
@@ -130,6 +132,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     definition: undefined as never,
     capabilities: new Set(options.capabilities ?? ALL_CAPABILITIES),
     requests: [],
+    builds: [],
     instances: [],
     execs: [],
     sidecarCalls: [],
@@ -279,6 +282,13 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
         fake.instances.push(instance)
         fake.timeline.push(`create ${request.name}`)
         return Effect.succeed(wrap(instance))
+      }),
+    // Only used while the capability `images` is there, as with a real provider.
+    buildImage: (spec) =>
+      Effect.sync(() => {
+        fake.builds.push(spec)
+        fake.timeline.push(`build built-${fake.builds.length}`)
+        return `built-${fake.builds.length}`
       }),
     find: (id) =>
       Effect.sync(() => {

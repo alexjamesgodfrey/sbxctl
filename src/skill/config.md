@@ -120,7 +120,7 @@ Everything else has a default. These are on unless turned off: Claude Code (`[cl
 Codex (`[codex]`), Google Antigravity (`[antigravity]`), Neovim with lazygit (`[editor] lazyvim`), T3 (`[t3]`), Rex (`[rex]`), idle
 sleep (`[sleep]`). These are off unless turned on: `[github]`, `[aws]`, `[browse]`, the Codex
 desktop app (`[codex_app]`), co-author trailers (`[coauthors]`), Docker (`[sandbox] docker`), stored sessions (`[sessions]`),
-OpenCode (`[opencode]`).
+OpenCode (`[opencode]`), images built ahead of time (`[image]`).
 
 Some settings had another name before: `agents.codex` is `codex.enabled` now, `agents.claude` is
 `claude.enabled`, `welcome.codex_model` and `welcome.claude_model` are `codex.model` and
@@ -168,7 +168,7 @@ the repo's: change `.sbxctl/config.toml` in the repo, as a change to the repo li
 - On a sandbox's next wake (`sbx sleep NAME`, then `sbx up NAME --no-open`): sizing, ports,
   panes, the sleep rule, agents, MCP servers, a plugin turned on or off. A plugin turned on
   installs what it needs on that wake.
-- For sandboxes made afterwards only: `sandbox.image`.
+- For sandboxes made afterwards only: `sandbox.image`, `image.base`, `image.prebuilt`.
 - A profile with no sandboxes yet has nothing to wake: the next `sbx up` makes one as configured.
 - `sbx setup NAME` runs the setup scripts again in an awake sandbox, without a restart.
 
@@ -275,6 +275,23 @@ every boot. Write each step so that it is skipped once done:
 
 `sbx setup SANDBOX` runs them now and prints the log; its exit status is the scripts'. What is
 slow and rarely changes goes in `sandbox.image` instead, as Dockerfile commands.
+
+`[image]`, off unless `enabled = true`, is for a profile that wants more say over its image:
+
+- `base`: what the image is built on, in place of sbx's own `python:3.12-slim-bookworm`. A
+  registry reference (`"ubuntu:24.04"`, `"ghcr.io/acme/base:1"`), Debian or Ubuntu underneath,
+  since the plugins' layers install with apt. It need not have Python. Node 24 is installed with
+  apt as on sbx's own base; a base that has another Node earlier on the `PATH` keeps using that.
+- `prebuilt`: an image made ahead of time, by `sbx image build` or `sbx image bake`, that new
+  sandboxes start from. Its value is the id that command printed, whole: never write one by hand,
+  and never shorten it to the provider's own part (`im-...`), which is refused. The id says which
+  layers the image has, so a profile that has gained one since still works: it is added on top,
+  and `sbx plan NAME` says which. It belongs to the provider that made it; on another of the
+  profile's providers sandboxes are built from the base.
+
+A repo's own config that sets anything in `[image]` is trusted only as it is, and asked about
+again when it changes: what is in an image cannot be read in the config. Setting it for a repo's
+profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) needs no trust.
 
 ## What stays with the person
 

@@ -113,6 +113,7 @@ plain value, a Promise or an Effect (`Effect<A, unknown, never>`): sbxctl runs w
 | `doctor` | `ProfileContext` | `Finding[]` | `sbx doctor`: is everything this plugin needs in place? A finding is `{ level: "ok" \| "fix" \| "info", label, fix? }`; any `fix` makes the profile not ready, and its `fix` text says what to do. |
 | `commands` | | `PluginCommand[]` (a field, not a hook) | Subcommands added to the CLI. See [Plugin commands](#plugin-commands). |
 | `image` | `ProfileContext` | `ImageStep[]` | Layers for the sandbox image. |
+| `startFrom` | `ProfileContext`, `ImageSpec` | `ImageSpec` | Change what a new sandbox starts from. It is given the profile's image (sbxctl's base and every plugin's layers) and returns it with another `base`, or with `prebuilt`, an image the provider already has, and only the steps that image lacks. Asked for every new sandbox and by `sbx plan`: it changes nothing. The `image` plugin is the one that has it. |
 | `sandbox` | `SandboxContext` | `Partial<SandboxSpec>` | Environment, egress rules, sidecars and runtime of the sandbox. |
 | `guest` | `SandboxContext` | `GuestContribution` | Just before a boot: files to put in the sandbox, steps to run there and their settings. May mint one-shot values. |
 | `afterBoot` | context, instance | nothing | After every boot attempt, successful or not: record what the boot registered. |
@@ -341,6 +342,7 @@ The numbers the built-in plugins use, so you can place yours:
 | 29 | coauthors | its hooks, and the `git` that gives them to a commit by the shared account |
 | 30 | docker | dockerd is running, and the containers from before the sleep |
 | 60 | repos | the repos are cloned under `/work` (the `base` plugin's step) |
+| 61 | image | in a sandbox made from a baked image, on its first boot: the repos that were in the image are at the heads of their branches |
 | 70 | rex | the Rex server |
 | 80 | t3 | the T3 server, which starts agents as it comes up |
 
@@ -576,6 +578,7 @@ Providers differ, and a plugin says which differences it can't live with:
 | `sidecars.identity` | a sidecar gets an OIDC identity token of its own | yes | no |
 | `runtime.vm` | a full VM with its own kernel | yes | no |
 | `tunnels` | provider-managed public HTTPS to a port | yes | no |
+| `images` | images built ahead of a sandbox, each of which any number of sandboxes start from | yes | yes |
 
 ```ts
 requires: ["egress.headerInjection", "secrets"],
@@ -680,6 +683,23 @@ commands: [
   stdin or an option, and fail with a message that says what was missing. Print a result to stdout
   and progress with `ctx.say` (stderr); where the result is something to read, take a `json` option
   and print one JSON document.
+
+A command's context has three things beyond the profile's, for a command that works on images or
+needs a sandbox of its own:
+
+- `ctx.imageSpec()` is the profile's image as it is built from sbxctl's base: every plugin's layers.
+- `ctx.buildImage(spec)` builds an image now and returns what the provider calls it.
+- `ctx.scratch({ image, repo?, branch? }, use)` makes a sandbox that is nobody's and is thrown
+  away. It is created as any sandbox of the profile is, from `image`. Inside it run the steps of
+  `base` (the repos, the setup scripts), of the credential plugins and of your plugin, and no
+  others: no account, no network identity, no agent, no app, and no machine is introduced to it.
+  `use(ctx, instance)` is handed it once it is ready, which is before its setup scripts have
+  finished. When `use` returns, a snapshot is taken and the sandbox is removed, also when
+  something failed. In it `ctx.sandbox.scratch` is true, which is how your `guest` hook knows to
+  give it other steps.
+
+The last two are refused, saying so, where the provider lacks the capability `images`.
+`src/plugins/image` is built on these and on `startFrom`.
 
 This is where setup belongs: storing a secret with the provider, creating a role, generating a
 certificate. Pair each with a `doctor` finding whose `fix` names the command, so `sbx doctor` leads people
@@ -969,6 +989,7 @@ What the engine expects of each part, with how the Docker provider does it:
 | `alive`, `find(id)` | Whether it still runs. `find` resolves to `null` for one that doesn't: that is how the engine notices an instance that stopped by itself. | `docker inspect` |
 | `snapshot` | The whole filesystem, kept until `deleteSnapshot`. A sandbox's installs, repos and device identities live there. | `docker commit`, plus a tag so `docker image prune` leaves it alone |
 | `terminate` | Stop it and free the name. | `docker rm -f` |
+| `buildImage(spec)` (optional) | With the capability `images`: build an image now, start nothing from it, and return what you call it. Two promises go with it. A spec may then name such an image, or a snapshot your `snapshot` returned, as `spec.prebuilt`: start from that in place of `spec.base`, with the steps on top. And any number of sandboxes can be started from one, which stays as it was. Where a snapshot is one sandbox's own disk or VM (exe.dev, AWS Nitro), leave both out. | The same build as for `create`; a commit is named by its tag |
 | `destroy` (optional) | Stop it and keep nothing of it. Only where the snapshot of an instance is the instance itself (exe.dev: a paused VM): there `terminate` leaves that VM, which is right for a sleep and wrong for `sbx rm`. The engine uses it for a removal, and `terminate` where there is none. | Not there |
 | `doctor` (optional) | What `sbx doctor` says about the provider beyond its credentials: one finding per piece of a setup it uses and never makes itself (AWS Nitro: the cluster, its namespace and classes), with what to do about a missing one. Asked once `check` has passed. | Not set: `check` is all |
 | `lifetimeLimit` (optional) | `false` when an instance runs until it is stopped and `timeoutSeconds` limits nothing (exe.dev). Sandboxes then don't put themselves to sleep ahead of a limit. | Not set: there is one |

@@ -10,7 +10,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseArgs } from "node:util"
 import { run, type RunResult } from "../src/core/host.ts"
-import type { Awaitable, Capability, Finding, ProfileContext, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
+import type { Awaitable, Capability, CommandContext, Finding, ProfileContext, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
 import { constrainedDomains, generateCa } from "../src/plugins/aws/ca.ts"
 import { aws, awsStaticHosts, awsWith, type AwsOptions } from "../src/plugins/aws/index.ts"
 import { trustPolicy, type Exec } from "../src/plugins/aws/setup.ts"
@@ -97,7 +97,8 @@ const plain = async <A>(value: Awaitable<A>) => (await value) as A
 
 /** Run a plugin command the way the CLI does: its declared options parse the arguments. */
 const invoke = async (p: SandboxPlugin, name: string, argv: string[], ctx: ProfileContext) => {
-  const full = { ...ctx, open: async () => null }
+  // No command here builds an image or makes a throwaway sandbox.
+  const full = { ...ctx, open: async () => null } as unknown as CommandContext
   const command = p.commands!.find((c) => c.name === name)!
   const args = parseArgs({ args: argv, options: { ...command.options }, allowPositionals: true, strict: true })
   return plain(command.run(full, { values: args.values, positionals: args.positionals }))

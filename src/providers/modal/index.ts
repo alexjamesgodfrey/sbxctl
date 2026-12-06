@@ -32,7 +32,7 @@ export interface ModalOptions {
 }
 
 const CAPABILITIES: ReadonlySet<Capability> = new Set([
-  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens",
+  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens", "images",
 ])
 const OVERWRITE_IF_EXISTS = 3 // ObjectCreationType.CREATE_OVERWRITE_IF_EXISTS
 const decoder = new TextDecoder("utf-8", { fatal: false }) // tools can emit invalid UTF-8
@@ -158,8 +158,13 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
       const app = () => (appPromise ??= client().then((c) => c.apps.fromName(appName, { createIfMissing: true })))
       const withApp = async <A>(fn: (resolved: App) => Promise<A>): Promise<A> => fn(await app())
 
+      /** The image a spec describes: from a registry, or from an image of this environment's own
+       * (one built here, or a snapshot), with the steps on top. Modal builds each layer once. */
       const build = async (spec: ImageSpec): Promise<Image> => {
-        let image = (await client()).images.fromRegistry(spec.base)
+        const modal = await client()
+        let image = spec.prebuilt ? await modal.images.fromId(spec.prebuilt) : modal.images.fromRegistry(spec.base)
+        // An image of its own with nothing to add is that image.
+        if (spec.prebuilt && spec.steps.length === 0) return image
         for (const step of orderedSteps(spec)) image = image.dockerfileCommands([...step.commands])
         return withApp((resolved) => image.build(resolved))
       }
@@ -308,6 +313,17 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         capabilities: CAPABILITIES,
         supportsStdinBoot: true,
         check: attempt("credentials", async () => void (await (await client()).cpClient.tokenInfoGet({}))),
+
+        // A Modal image, built or snapshotted, starts any number of Sandboxes and stays as it was.
+        buildImage: (spec, { announceBuild }) =>
+          attempt("build image", async () => {
+            const slow = setTimeout(() => announceBuild("building the image (the first build takes several minutes)"), 5000)
+            try {
+              return (await build(spec)).imageId
+            } finally {
+              clearTimeout(slow)
+            }
+          }),
 
         create: (request, { announceBuild }) =>
           Effect.tryPromise({

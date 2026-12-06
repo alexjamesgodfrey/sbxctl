@@ -32,6 +32,7 @@ export type Capability =
   | "secrets" // named secrets stored with the provider
   | "tunnels" // provider-managed public HTTPS to a port
   | "connectTokens" // short-lived tokens that let one client through the provider's HTTPS proxy to one port
+  | "images" // images built ahead of a sandbox (`buildImage`), each of which any number of sandboxes start from
 
 /**
  * What a profile's network can do for people and their machines. A plugin lists the ones it cannot
@@ -66,8 +67,15 @@ export interface ImageFile {
 }
 
 export interface ImageSpec {
+  /** A registry reference any provider can pull, such as "python:3.12-slim-bookworm". */
   readonly base: string
   readonly steps: ReadonlyArray<ImageStep>
+  /**
+   * An image the provider itself made earlier (it built it, or it is a snapshot it took): start
+   * from that in place of `base`, with `steps` on top. Only a provider with the capability
+   * `images` is ever given one, and nothing but that provider reads the text.
+   */
+  readonly prebuilt?: string
 }
 
 /** Set `headers` on HTTPS requests to `domain`. `$NAME` in a value is a key of `secret`. */
@@ -377,6 +385,9 @@ export interface ProfileContext {
      * the profile's own.
      */
     readonly flags: string
+    /** The file the profile is defined in, when it is known: a `.toml` that `sbx profile set`
+     * changes, or code (`sbxctl.config.ts`), which only its author changes. */
+    readonly source?: string
   }
   readonly settings: CoreSettings
   readonly provider: ProviderAccess
@@ -396,6 +407,9 @@ export interface SandboxInfo {
   readonly kind: "dev" | "preview"
   /** Who created it (their user name on their machine). */
   readonly owner: string
+  /** true: made by a plugin's command to be thrown away (`CommandContext.scratch`). Nobody
+   * connects to it, and only a few plugins take part in it. */
+  readonly scratch?: boolean
 }
 
 /** A plugin's own persistent data for one sandbox (a JSON object in the state database). */
@@ -434,6 +448,26 @@ export interface CommandContext extends ProfileContext {
    * a sandbox that is asleep is null. Output of a wake goes to stderr.
    */
   readonly open: (name: string, options?: { readonly wake?: boolean }) => Promise<{ readonly ctx: SandboxContext; readonly instance: Instance } | null>
+  /** What the profile's image is built from when no plugin changes it (`startFrom`): sbxctl's
+   * base, and every plugin's layers. */
+  readonly imageSpec: () => ImageSpec
+  /** Build an image now, without starting anything from it: what the provider calls it. Refused,
+   * saying so, where the provider has no capability `images`. */
+  readonly buildImage: (spec: ImageSpec) => Promise<string>
+  /**
+   * A sandbox that is nobody's, made to be thrown away: it is created as any sandbox of the
+   * profile is, from `image`, and inside it run the steps of `base` (the repos, the setup
+   * scripts), of the credential plugins (what a clone and a setup script need) and of this
+   * plugin, and no others. So it has no account, no network identity, no agent and no app in
+   * it, and no machine is introduced to it. `use` is handed it once it is ready, which is before
+   * its setup scripts have finished. When `use` returns, a snapshot is taken and the sandbox is
+   * removed, also when anything failed. Returns the snapshot, which stays: an image for a
+   * provider with the capability `images`.
+   */
+  readonly scratch: (
+    options: { readonly image: ImageSpec; readonly repo?: string; readonly branch?: string },
+    use: (ctx: SandboxContext, instance: Instance) => Promise<void>,
+  ) => Promise<{ readonly snapshot: string; readonly repo: string | null; readonly branch: string | null }>
 }
 
 /** A subcommand a plugin adds to the CLI, e.g. `sbx aws-setup`. Runs in a profile. */
@@ -485,6 +519,13 @@ export interface SandboxPlugin {
 
   /** Layers for the sandbox image (built once, then reused by every sandbox of the profile). */
   readonly image?: (ctx: ProfileContext) => ReadonlyArray<ImageStep>
+  /**
+   * Change what a new sandbox starts from. `spec` is the profile's image: sbxctl's base and every
+   * plugin's layers (or what a plugin before this one made of it). Return it with another `base`,
+   * or with `prebuilt` and only the steps that image lacks. Asked for every new sandbox and by
+   * `sbx plan`, so it reads and changes nothing.
+   */
+  readonly startFrom?: (ctx: ProfileContext, spec: ImageSpec) => Awaitable<ImageSpec>
   /** Environment, egress rules, sidecars and runtime for the sandbox. */
   readonly sandbox?: (ctx: SandboxContext) => Awaitable<Partial<SandboxSpec>>
   /** Just before a boot: what to put and run inside the sandbox. May mint one-shot values. */
