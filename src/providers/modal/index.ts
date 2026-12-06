@@ -8,10 +8,10 @@
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { Effect, Layer } from "effect"
-import { AlreadyExistsError, App, InvalidError, ModalClient, NotFoundError, OutboundPolicy, OutboundRoute, SnapshotCreationError, type Image, type Sandbox } from "modal"
+import { AlreadyExistsError, App, InvalidError, ModalClient, NotFoundError, OutboundPolicy, OutboundRoute, SnapshotCreationError, type Image, type Sandbox, type Volume } from "modal"
 import { parse as parseToml } from "smol-toml"
 import { orderedSteps } from "../../core/image.ts"
-import type { Capability, ExecResult, ImageSpec } from "../../core/plugin.ts"
+import type { Capability, ExecResult, ImageSpec, VolumeMountSpec } from "../../core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type ExitSnapshot, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
 import { describeSecret, forgetSecret, secretFields, type SecretRef } from "../../core/secrets.ts"
 import { awsSecrets } from "../../secrets/aws.ts"
@@ -32,8 +32,33 @@ export interface ModalOptions {
 }
 
 const CAPABILITIES: ReadonlySet<Capability> = new Set([
-  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "tunnels", "connectTokens",
+  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "volumes", "tunnels", "connectTokens",
 ])
+
+/**
+ * The Modal Volumes for a sandbox's mounts, by mount path. A volume is made the first time it is
+ * asked for, as a Volume v2: the kind that several sandboxes can write at once. One that exists
+ * already is used as it is, whichever kind it is.
+ */
+export const mountVolumes = async (
+  volumes: { readonly fromName: (name: string, params?: { createIfMissing?: boolean; version?: 1 | 2 }) => Promise<Volume> },
+  mounts: ReadonlyArray<VolumeMountSpec>,
+): Promise<Record<string, Volume>> =>
+  Object.fromEntries(
+    await Promise.all(
+      mounts.map(async (mount) => {
+        let volume: Volume
+        try {
+          volume = await volumes.fromName(mount.name)
+        } catch (cause) {
+          if (!(cause instanceof NotFoundError)) throw cause
+          volume = await volumes.fromName(mount.name, { createIfMissing: true, version: 2 })
+        }
+        const options = { ...(mount.readOnly ? { readOnly: true } : {}), ...(mount.subPath ? { subPath: mount.subPath } : {}) }
+        return [mount.mountPath, Object.keys(options).length ? volume.withMountOptions(options) : volume] as const
+      }),
+    ),
+  )
 const OVERWRITE_IF_EXISTS = 3 // ObjectCreationType.CREATE_OVERWRITE_IF_EXISTS
 const decoder = new TextDecoder("utf-8", { fatal: false }) // tools can emit invalid UTF-8
 
@@ -317,13 +342,14 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
               let appResolved: Awaited<ReturnType<ModalClient["apps"]["fromName"]>>
               let image: Image
               let routes: OutboundRoute[]
+              let volumes: Record<string, Volume>
               let sidecarPreps: Array<{
                 readonly side: (typeof spec.sidecars)[number]
                 readonly image: Image
                 readonly secrets: Awaited<ReturnType<ModalClient["secrets"]["fromName"]>>[]
               }>
               try {
-                ;[appResolved, image, routes, sidecarPreps] = await Promise.all([
+                ;[appResolved, image, routes, volumes, sidecarPreps] = await Promise.all([
                   app(),
                   "snapshot" in request.image ? client().then(((id) => (c: ModalClient) => c.images.fromId(id))(request.image.snapshot)) : build(request.image.spec),
                   Promise.all(
@@ -334,6 +360,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                       }),
                     ),
                   ),
+                  client().then((c) => mountVolumes(c.volumes, spec.volumes ?? [])),
                   Promise.all(
                     spec.sidecars.map(async (side) => ({
                       side,
@@ -359,6 +386,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                   ...(request.region ? { regions: [request.region] } : {}),
                   ...(spec.runtime ? { runtime: spec.runtime } : {}),
                   ...(routes.length ? { outboundPolicy: new OutboundPolicy({ allowTlsDecryption: true, routes: [...routes, OutboundRoute.any()] }) } : {}),
+                  ...(Object.keys(volumes).length ? { volumes } : {}),
                   ...(spec.ports?.length ? { encryptedPorts: [...spec.ports] } : {}),
                   ...(spec.inboundCidrs?.length ? { inboundCidrAllowlist: [...spec.inboundCidrs] } : {}),
                   // Snapshot the filesystem whenever the instance exits, which is what lets a

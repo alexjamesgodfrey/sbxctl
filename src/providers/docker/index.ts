@@ -6,12 +6,15 @@
  * It has few capabilities: no egress header injection, no sidecars, no secrets. Plugins that keep
  * credentials outside the sandbox (GitHub, AWS) therefore refuse to run on it, which is the point
  * of declaring capabilities.
+ *
+ * A volume is a named Docker volume (`docker volume ls`), which outlives the containers that mount
+ * it and is in no snapshot. `sbx rm` leaves it; `docker volume rm NAME` removes it.
  */
 import { createHash } from "node:crypto"
 import { Effect, Layer } from "effect"
 import { run } from "../../core/host.ts"
 import { orderedSteps } from "../../core/image.ts"
-import type { Capability, ImageSpec } from "../../core/plugin.ts"
+import type { Capability, ImageSpec, VolumeMountSpec } from "../../core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type ProviderDefinition, type ProviderInstance } from "../../core/provider.ts"
 
 export interface DockerOptions {
@@ -21,7 +24,18 @@ export interface DockerOptions {
   readonly platform?: string
 }
 
-const CAPABILITIES: ReadonlySet<Capability> = new Set(["snapshots"])
+const CAPABILITIES: ReadonlySet<Capability> = new Set(["snapshots", "volumes"])
+
+/** Mounting one directory of a volume came with Docker Engine 26 (API 1.45). */
+const SUBPATH_API = [1, 45] as const
+
+/** `docker run` arguments that mount the volumes. */
+export const volumeArgs = (volumes: ReadonlyArray<VolumeMountSpec>): string[] =>
+  volumes.flatMap((v) =>
+    v.subPath
+      ? ["--mount", `type=volume,src=${v.name},dst=${v.mountPath},volume-subpath=${v.subPath}${v.readOnly ? ",readonly" : ""}`]
+      : ["-v", `${v.name}:${v.mountPath}${v.readOnly ? ":ro" : ""}`],
+  )
 
 export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => {
   const cli = options.command ?? "docker"
@@ -58,6 +72,27 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
       return image
     })
 
+  /**
+   * Docker mounts a directory of a volume only when it is there already, so make it: in a
+   * container of the sandbox's own image that does nothing else.
+   */
+  const prepareSubPaths = (image: string, volumes: ReadonlyArray<VolumeMountSpec>) =>
+    Effect.gen(function* () {
+      const parts = volumes.filter((v) => v.subPath)
+      if (!parts.length) return
+      const api = yield* docker("version", ["version", "--format", "{{.Server.APIVersion}}"])
+      const [major = 0, minor = 0] = api.split(".").map(Number)
+      if (major < SUBPATH_API[0] || (major === SUBPATH_API[0] && minor < SUBPATH_API[1])) {
+        const first = parts[0]!
+        return yield* new SbxError({
+          message: `docker: mounting one directory of a volume (${first.subPath} of ${first.name}) needs Docker Engine 26 or later; this one speaks API ${api || "?"}. Update Docker, or mount the whole volume`,
+        })
+      }
+      for (const v of parts) {
+        yield* docker(`volume ${v.name}`, ["run", "--rm", ...platform, "--entrypoint", "mkdir", "-v", `${v.name}:/sbx-volume`, image, "-p", `/sbx-volume/${v.subPath}`])
+      }
+    })
+
   const wrap = (id: string): ProviderInstance => ({
     id,
     exec: (command, opts) =>
@@ -89,10 +124,12 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
         const taken = yield* Effect.promise(() => run(cli, ["inspect", "-f", "{{.State.Running}}", request.name]))
         if (taken.code === 0 && taken.stdout.trim() === "true") return yield* new NameInUse({ name: request.name })
         if (taken.code === 0) yield* docker("rm", ["rm", "-f", request.name]) // a stopped leftover
+        yield* prepareSubPaths(image, spec.volumes ?? [])
         const id = yield* docker("run", [
           "run", "-d", ...platform, "--name", request.name, "--hostname", request.name.replace(/^sbx-/, ""), "--label", "sbxctl=1",
           "--cpus", String(request.cpu), "--memory", `${request.memoryMiB}m`,
           ...Object.entries(spec.env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
+          ...volumeArgs(spec.volumes ?? []),
           image, ...request.command,
         ])
         return wrap(id)
