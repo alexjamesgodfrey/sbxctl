@@ -48,8 +48,9 @@ const fakeProfile = (options: { dir?: string; secrets?: string[]; capabilities?:
   const put: Array<{ name: string; values: Record<string, string> }> = []
   const identityOf: string[] = []
   const secrets = new Set(options.secrets ?? [])
+  const dir = options.dir ?? join(emptyDir(), "profiles", "work")
   const ctx: ProfileContext = {
-    profile: { name: "work", base: "work", dir: options.dir ?? join(emptyDir(), "profiles", "work") },
+    profile: { name: "work", base: "work", dir, providerDir: dir, flags: "-p work" },
     settings: {
       cpu: 4, memoryMiB: 8192, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 2,
       git: { name: "", email: "" }, welcome: { enabled: false, prompt: "" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {},

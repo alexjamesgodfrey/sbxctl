@@ -22,11 +22,22 @@ export interface Ask {
   pattern: RegExp
   /** A reason to turn down an answer the pattern allows. */
   refuse?: (value: string) => string | undefined
-  /** Pick one instead of typing; `selected` is the value the cursor starts on. */
-  choices?: { options: Choice[]; selected: string }
+  /** Pick one instead of typing; `selected` is the value the cursor starts on. A function: what
+   * there is to pick from depends on the answers before it. */
+  choices?: Choices | ((answers: string[]) => Choices)
   /** What the prompt opens with, given the answers before it. */
   prefill?: (answers: string[]) => string
+  /** Its answer when the answers before it leave nothing to ask: the question is then not put. */
+  given?: (answers: string[]) => string | undefined
 }
+
+export interface Choices {
+  options: Choice[]
+  selected: string
+}
+
+export const choicesOf = (ask: Ask | undefined, answers: string[]): Choices | undefined =>
+  typeof ask?.choices === "function" ? ask.choices(answers) : ask?.choices
 
 export interface Action {
   /** Also its short name in the footer's key hints. */
@@ -222,6 +233,9 @@ export const newSandbox = (profiles: Profiles, taken: ReadonlyArray<string>): Ac
   const usable = profiles.profiles.flatMap((profile) => ("error" in profile ? [] : [profile]))
   const first = usable.find((profile) => profile.name === profiles.defaultProfile) ?? usable[0]
   if (!first) return undefined
+  const providers = (profile: string | undefined) => usable.find((p) => p.name === profile)?.providers ?? []
+  // Before a profile is chosen: whether any of them would be asked which provider.
+  const several = usable.some((p) => p.providers.length > 1)
   return {
     id: "new",
     key: "n",
@@ -249,6 +263,17 @@ export const newSandbox = (profiles: Profiles, taken: ReadonlyArray<string>): Ac
         },
       },
       {
+        // Only for a profile that has more than one, and then they are the ones its configuration names.
+        label: "Provider",
+        hint: "where it runs, and stays: a sandbox is not moved to another provider later",
+        pattern: /./,
+        choices: ([, profile]) => ({
+          options: providers(profile).map((provider, i) => ({ value: provider.name, label: `${provider.name}  ${provider.description}${i === 0 ? " · default" : ""}` })),
+          selected: providers(profile)[0]?.name ?? "",
+        }),
+        given: ([, profile]) => ((profile === undefined ? several : providers(profile).length > 1) ? undefined : ""),
+      },
+      {
         label: "Repo",
         hint: "owner/name or a git URL; empty takes the profile's own repo, or none",
         pattern: /^\S*$/,
@@ -260,11 +285,12 @@ export const newSandbox = (profiles: Profiles, taken: ReadonlyArray<string>): Ac
         pattern: /^\S*$/,
       },
     ],
-    command: ([name, profile, repo, branch]) => [
+    command: ([name, profile, provider, repo, branch]) => [
       "up",
       name!,
       "-p",
       profile!,
+      ...(provider ? ["--provider", provider] : []),
       ...(repo ? ["--repo", repo] : []),
       ...(branch ? ["--branch", branch] : []),
     ],

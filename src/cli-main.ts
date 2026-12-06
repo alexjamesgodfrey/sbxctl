@@ -8,7 +8,7 @@ import { parseArgs } from "node:util"
 import { Cause, Effect, Exit } from "effect"
 import { COMMANDS, commandLine } from "./commands.ts"
 import { checkConfig, configPaths, meant, meantSetting } from "./core/check.ts"
-import { loadRepo, loadRoot, loadUser, profileDir, type Root } from "./core/config.ts"
+import { loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type Root } from "./core/config.ts"
 import { makeEngine, type Engine } from "./core/engine.ts"
 import { CONFIG_DIR, duration, repoUrl, say } from "./core/host.ts"
 import type { Finding, PluginCommand } from "./core/plugin.ts"
@@ -23,6 +23,8 @@ import { Store } from "./core/state.ts"
 
 export interface CliParsed {
   profile?: string
+  /** `--provider`: which of the profile's sandbox providers, for what is not an existing sandbox. */
+  provider?: string
   command: string
   rest: string[]
 }
@@ -61,9 +63,10 @@ const execute = async <A>(effect: Effect.Effect<A, SbxError>): Promise<A> => {
   throw error instanceof SbxError ? error : new Error(Cause.pretty(exit.cause))
 }
 
-const withEngine = <A>(root: Root, store: Store, profileName: string, use: (engine: Engine) => Effect.Effect<A, SbxError>) =>
+/** The profile's engine on one of its providers: its own, unless another is named. */
+const withEngine = <A>(root: Root, store: Store, profileName: string, use: (engine: Engine) => Effect.Effect<A, SbxError>, providerName?: string) =>
   Effect.gen(function* () {
-    const profile = yield* Effect.try({ try: () => root.profile(profileName), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) })
+    const profile = yield* Effect.try({ try: () => onProvider(root.profile(profileName), providerName), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) })
     return yield* Effect.gen(function* () {
       const engine = yield* makeEngine(profile, store)
       // `finish` also runs when the command fails part-way, so what did happen is flushed.
@@ -96,6 +99,21 @@ const pickProfile = (root: Root, store: Store, parsed: CliParsed): string => {
   const chosen = parsed.profile ?? root.defaultProfile
   if (!chosen) throw fail("no profile given and no default profile in the configuration (see `sbx profile ls`)")
   return chosen
+}
+
+/**
+ * The provider that reaches a sandbox: the one it was made on, while its profile still has it.
+ * Otherwise nothing, which is the profile's own: that one says what to do about such a sandbox.
+ */
+const madeOn = (root: Root, store: Store, name: string): string | undefined => {
+  const sandbox = store.get(name)
+  const made = sandbox?.plugins.core?.provider
+  if (!sandbox || typeof made !== "string") return undefined
+  try {
+    return providersOf(root.profile(sandbox.profile)).some((p) => p.name === made) ? made : undefined
+  } catch {
+    return undefined
+  }
 }
 
 const since = (seconds: number | null) => {
@@ -280,9 +298,21 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   /** For the shared profiles this machine knows: read what teammates did since. */
   const syncShared = () => forEachProfile(sharedProfiles(), (engine) => engine.sync)
 
-  /** Also record the sandboxes that went to sleep by themselves, in every profile with one awake. */
-  const checkAll = () =>
-    forEachProfile(new Set([...sharedProfiles(), ...store.all().filter((sandbox) => sandbox.status === "awake").map((sandbox) => sandbox.profile)]), (engine) => engine.check)
+  /**
+   * Also record the sandboxes that went to sleep by themselves, in every profile with one awake.
+   * A profile's own provider first, which also reads what teammates did; then each other provider
+   * of it that a sandbox is awake on.
+   */
+  const checkAll = async () => {
+    const awake = () => store.all().filter((sandbox) => sandbox.status === "awake")
+    await forEachProfile(new Set([...sharedProfiles(), ...awake().map((sandbox) => sandbox.profile)]), (engine) => engine.check)
+    const others = new Map<string, readonly [profile: string, provider: string]>()
+    for (const sandbox of awake()) {
+      const made = madeOn(root, store, sandbox.name)
+      if (made && made !== root.profile(sandbox.profile).provider.name) others.set(`${sandbox.profile} ${made}`, [sandbox.profile, made])
+    }
+    await Promise.all([...others.values()].map(([profileName, made]) => execute(withEngine(root, store, profileName, (engine) => engine.check, made)).catch((e) => say(`warning: ${profileName} on ${made}: ${text(e)}`))))
+  }
 
   switch (command) {
     case "doorman": {
@@ -296,9 +326,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         return sandbox.profile
       }
       const handle = doorman({
-        urls: async (name) => execute(withEngine(root, store, await profileOf(name), (e) => e.urls(name))),
+        urls: async (name) => execute(withEngine(root, store, await profileOf(name), (e) => e.urls(name), madeOn(root, store, name))),
         // Never touches this machine's apps: it runs unattended.
-        wake: async (name) => execute(withEngine(root, store, await profileOf(name), (e) => e.up(name, { open: false }))),
+        wake: async (name) => execute(withEngine(root, store, await profileOf(name), (e) => e.up(name, { open: false }), madeOn(root, store, name))),
         list: async () => {
           await syncShared()
           return store.all()
@@ -319,11 +349,20 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       if (root.untrusted) say(`note: this repo's sandbox config (${root.untrusted.file}) is not trusted on this machine; \`${prog} trust\` to use it`)
       const all = store.all()
       const wide = Math.max(18, ...all.map((sandbox) => sandbox.name.length))
-      console.log(`${"NAME".padEnd(wide)} ${"PROFILE".padEnd(12)} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} ${"BY".padEnd(10)} REPO`)
+      // Which provider each is on, once a profile here has more than one to be on.
+      const several = root.names.some((profileName) => {
+        try {
+          return providersOf(root.profile(profileName)).length > 1
+        } catch {
+          return false
+        }
+      })
+      const on = (text: string) => (several ? ` ${text.padEnd(8)}` : "")
+      console.log(`${"NAME".padEnd(wide)} ${"PROFILE".padEnd(12)}${on("ON")} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} ${"BY".padEnd(10)} REPO`)
       for (const sandbox of all) {
         const when = sandbox.status === "awake" ? sandbox.wokeAt : (sandbox.sleptAt ?? sandbox.createdAt)
         const what = `${sandbox.repo ?? "-"}${sandbox.kind === "preview" ? `  (preview of ${sandbox.branch})` : ""}`
-        console.log(`${sandbox.name.padEnd(wide)} ${sandbox.profile.padEnd(12)} ${sandbox.status.padEnd(8)} ${since(when).padEnd(12)} ${(sandbox.owner || "-").padEnd(10)} ${what}`)
+        console.log(`${sandbox.name.padEnd(wide)} ${sandbox.profile.padEnd(12)}${on(sandboxReport(sandbox).provider ?? "-")} ${sandbox.status.padEnd(8)} ${since(when).padEnd(12)} ${(sandbox.owner || "-").padEnd(10)} ${what}`)
       }
       return 0
     }
@@ -347,13 +386,23 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           })
           return 0
         }
-        console.log(`${"PROFILE".padEnd(14)} ${"PROVIDER".padEnd(28)} ${"SANDBOXES".padEnd(11)} PLUGINS`)
+        // Where a profile's sandboxes run: its own provider, and the names of the others one can be made on.
+        const where = (profileName: string) => {
+          try {
+            const [own, ...more] = providersOf(root.profile(profileName))
+            return `${own!.description}${more.length ? ` (or ${more.map((other) => other.name).join(", ")})` : ""}`
+          } catch {
+            return ""
+          }
+        }
+        const wide = Math.max(28, ...root.names.map((profileName) => where(profileName).length))
+        console.log(`${"PROFILE".padEnd(14)} ${"PROVIDER".padEnd(wide)} ${"SANDBOXES".padEnd(11)} PLUGINS`)
         const fromRepos: string[] = []
         for (const profileName of root.names) {
           const mark = profileName === root.defaultProfile ? "*" : " "
           try {
             const p = root.profile(profileName)
-            console.log(`${mark}${profileName.padEnd(13)} ${p.provider.description.padEnd(28)} ${String(counts.get(profileName) ?? 0).padEnd(11)} ${p.plugins.map((x) => x.id).join(", ")}`)
+            console.log(`${mark}${profileName.padEnd(13)} ${where(profileName).padEnd(wide)} ${String(counts.get(profileName) ?? 0).padEnd(11)} ${p.plugins.map((x) => x.id).join(", ")}`)
             if (p.repo) fromRepos.push(`  ${profileName}: from ${p.source}${p.base === p.name ? "" : `, built on ${p.base}`}${p.shared ? ", shared" : ""}`)
           } catch (e) {
             console.log(`${mark}${profileName.padEnd(13)} ${text(e)}`)
@@ -370,7 +419,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           JSON.stringify(
             {
               profile: p.name, source: p.source, ...(p.base === p.name ? {} : { builtOn: p.base }), shared: p.shared, ...(p.state ? { state: p.state.description } : {}), dir: p.dir,
-              provider: p.provider.description, ...(p.provider.credentials ? { credentials: p.provider.credentials } : {}), plugins: p.plugins.map((x) => `${x.id} (${x.kind})`), settings: p.settings,
+              provider: p.provider.description, ...(p.provider.credentials ? { credentials: p.provider.credentials } : {}),
+              ...(providersOf(p).length > 1 ? { providers: providersOf(p).map((one) => ({ name: one.name, description: one.description })) } : {}), plugins: p.plugins.map((x) => `${x.id} (${x.kind})`), settings: p.settings,
               ...(p.ignored?.length ? { ignoredOfYours: p.ignored } : {}),
             },
             null,
@@ -514,7 +564,44 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     if (!first) throw fail(`usage: ${prog} ${command} NAME`)
     return first
   }
-  const engine = <A>(use: (engine: Engine) => Effect.Effect<A, SbxError>) => execute(withEngine(root, store, profileName, use))
+  const asked = parsed.provider
+  if (asked !== undefined && !providersOf(root.profile(profileName)).some((p) => p.name === asked)) {
+    throw fail(`profile ${profileName} has no provider called ${JSON.stringify(asked)}: --provider is ${providersOf(root.profile(profileName)).map((p) => p.name).join(" or ")}`)
+  }
+  /**
+   * Which of the profile's providers a command runs on: the one an existing sandbox was made on,
+   * as its profile is its own; else --provider; else the profile's own (nothing).
+   */
+  const providerFor = (sandbox: string | undefined, strict = true): string | undefined => {
+    const existing = sandbox ? store.get(sandbox) : undefined
+    if (!existing || existing.profile !== profileName) return asked
+    const noted = existing.plugins.core?.provider
+    const made = typeof noted === "string" ? noted : root.profile(profileName).provider.name
+    if (asked !== undefined && asked !== made) {
+      if (!strict) return asked
+      throw fail(`${existing.name} runs on ${made}, not ${asked}: a sandbox stays on the provider it was made on`)
+    }
+    return madeOn(root, store, existing.name)
+  }
+  // A sandbox this machine never saw may be a teammate's, on another of the profile's providers
+  // than its own: read the shared ones before deciding where a command on it runs.
+  const about = firstPositional(rest)
+  if (about && !store.get(about)) {
+    const profile = root.profile(profileName)
+    if (profile.state && providersOf(profile).length > 1) await execute(withEngine(root, store, profileName, (e) => e.sync)).catch((e) => say(`warning: ${text(e)}`))
+  }
+  /** Run with the profile's engine: on the provider of the sandbox the command is about (its first argument), unless one is given. */
+  const engine = <A>(use: (engine: Engine) => Effect.Effect<A, SbxError>, on: string | undefined = providerFor(SANDBOX_COMMANDS.has(command) ? firstPositional(rest) : undefined)) =>
+    execute(withEngine(root, store, profileName, use, on))
+  /** The same for several sandboxes, which may be on different providers: each group through its own. */
+  const engineEach = async (sandboxes: ReadonlyArray<string>, use: (engine: Engine, sandbox: string) => Effect.Effect<unknown, SbxError>) => {
+    const groups = new Map<string | undefined, string[]>()
+    for (const sandbox of sandboxes) {
+      const on = providerFor(sandbox)
+      groups.set(on, [...(groups.get(on) ?? []), sandbox])
+    }
+    for (const [on, group] of groups) await engine((e) => Effect.forEach(group, (sandbox) => use(e, sandbox), { discard: true }), on)
+  }
   /** With --json, what a command prints for people while it works goes to stderr, so that stdout is its result alone. */
   const quietly = async <A>(json: boolean | undefined, work: () => Promise<A>): Promise<A> => {
     if (!json) return work()
@@ -527,7 +614,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     }
   }
   /** A sandbox after `up`: what it is now, and where it is reached. */
-  const result = async (sandbox: string) => ({ sandbox: sandboxReport(store.get(sandbox)!), urls: addresses(await engine((e) => e.urls(sandbox))) })
+  const result = async (sandbox: string) => ({ sandbox: sandboxReport(store.get(sandbox)!), urls: addresses(await engine((e) => e.urls(sandbox), providerFor(sandbox))) })
 
   switch (command) {
     case "up": {
@@ -554,9 +641,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     case "rm": {
       const v = values({ force: { type: "boolean" }, "keep-snapshot": { type: "boolean" }, json: { type: "boolean" } })
       if (!v.positionals.length) throw fail(`usage: ${prog} rm NAME [MORE...]`)
-      await quietly(v.values.json, () =>
-        engine((e) => Effect.forEach(v.positionals, (n) => e.rm(n, { force: v.values.force ?? false, keepSnapshot: v.values["keep-snapshot"] ?? false }), { discard: true })),
-      )
+      await quietly(v.values.json, () => engineEach(v.positionals, (e, n) => e.rm(n, { force: v.values.force ?? false, keepSnapshot: v.values["keep-snapshot"] ?? false })))
       if (v.values.json) printJson({ removed: v.positionals })
       return 0
     }
@@ -698,7 +783,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           if (store.get(sandbox)?.kind !== "preview") throw fail(`${sandbox} is not a preview; \`${prog} rm ${sandbox}\` removes a sandbox`)
         }
         // A preview is made again from its branch at any time: no question about threads in it.
-        await engine((e) => Effect.forEach(doomed, (sandbox) => e.rm(sandbox, { force: true }), { discard: true }))
+        await engineEach(doomed, (e, sandbox) => e.rm(sandbox, { force: true }))
         return 0
       }
 
@@ -713,8 +798,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const repo = slug(repoUrl(profile.settings.repo))
       const pr = v.values.pr ? Number(v.values.pr) : repo ? (await pullRequestFor(repo, branch))?.number : undefined
       const sandbox = v.values.name ?? previewName(branch, pr)
-      await quietly(v.values.json, () => engine((e) => e.preview(sandbox, { branch, head, ...(pr ? { pr } : {}), pair: v.values.pair ?? false, open: !v.values["no-open"] })))
-      const urls = await engine((e) => e.urls(sandbox))
+      // A preview that exists is brought up to date where it is; a new one is made on --provider, else the profile's own.
+      await quietly(v.values.json, () => engine((e) => e.preview(sandbox, { branch, head, ...(pr ? { pr } : {}), pair: v.values.pair ?? false, open: !v.values["no-open"] }), providerFor(sandbox)))
+      const urls = await engine((e) => e.urls(sandbox), providerFor(sandbox))
       const wakeUrl = profile.settings.preview.wakeUrl
       if (v.values.json) printJson({ sandbox: sandboxReport(store.get(sandbox)!), urls: addresses(urls), branch, head, pr: pr ?? null, ...(wakeUrl ? { wakeUrl: `${wakeUrl}/${sandbox}` } : {}) })
       else if (wakeUrl) console.log(`  a link that wakes it: ${wakeUrl}/${sandbox}`)
@@ -730,7 +816,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     }
     case "doctor": {
       const v = values({ json: { type: "boolean" } }).values
-      const profile = root.profile(profileName)
+      const profile = onProvider(root.profile(profileName), asked)
       // A note, never something to fix: whether this machine's coding agents know how to drive sbx.
       const skill = async (): Promise<Finding[]> => {
         const { status } = await import("./skill/install.ts")
@@ -746,24 +832,44 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         const names = (list: typeof found) => list.map((agent) => agent.name).join(", ")
         return [{ level: "info", label: behind.length ? `coding agents on this machine: the sbxctl skill is not installed, or is out of date, for ${names(behind)} (\`${prog} skill setup\`)` : `coding agents on this machine: the sbxctl skill is installed for ${names(found)}` }]
       }
+      // A profile with several providers is checked on each of them, unless one is asked for.
+      // Whether it is ready is about the one asked for, else the one a new sandbox is made on.
+      const others = asked === undefined ? providersOf(profile).slice(1) : []
+      const [mine, ...theirs] = await Promise.all([
+        engine((e) => e.doctor),
+        ...others.map((other) => engine((e) => e.doctor, other.name).catch((e): ReadonlyArray<Finding> => [{ level: "fix", label: `${other.description}: check failed`, fix: text(e) }])),
+      ])
+      const findings = [...mine!, ...(await skill())]
+      const ready = !findings.some((f) => f.level === "fix")
+      // Under another provider: only what differs from the profile's own (its credentials, its setup, its secrets).
+      const told = (f: Finding) => findings.some((own) => own.level === f.level && own.label === f.label && own.fix === f.fix)
+      const elsewhere = others.map((other, i) => ({ name: other.name, provider: other.description, ready: !theirs[i]!.some((f) => f.level === "fix"), findings: theirs[i]!.filter((f) => !told(f)) }))
       if (v.json) {
-        const findings = [...(await engine((e) => e.doctor)), ...(await skill())]
-        const ready = !findings.some((f) => f.level === "fix")
-        printJson({ profile: profile.name, provider: profile.provider.description, ready, findings, ...(profile.ignored?.length ? { ignoredOfYours: profile.ignored } : {}) })
+        printJson({
+          profile: profile.name, provider: profile.provider.description, ready, findings,
+          ...(elsewhere.length ? { otherProviders: elsewhere } : {}),
+          ...(profile.ignored?.length ? { ignoredOfYours: profile.ignored } : {}),
+        })
         return ready ? 0 : 1
       }
+      const list = (found: ReadonlyArray<Finding>) => {
+        for (const f of found) {
+          const tag = f.level === "ok" ? "ok " : f.level === "fix" ? "FIX" : "-- "
+          console.log(`  ${tag}  ${f.label}${f.level === "fix" && f.fix ? `\n         → ${f.fix}` : ""}`)
+        }
+      }
       console.log(`profile ${profile.name}: ${profile.provider.description}`)
-      const findings = [...(await engine((e) => e.doctor)), ...(await skill())]
-      for (const f of findings) {
-        const tag = f.level === "ok" ? "ok " : f.level === "fix" ? "FIX" : "-- "
-        console.log(`  ${tag}  ${f.label}${f.level === "fix" && f.fix ? `\n         → ${f.fix}` : ""}`)
+      list(findings)
+      for (const other of elsewhere) {
+        console.log(`with --provider ${other.name}: ${other.provider}`)
+        list(other.findings)
       }
       if (profile.ignored?.length) {
         console.log(`  --   yours, ignored here (a shared profile's sandboxes are everyone's): ${profile.ignored.join(", ")}`)
       }
-      const broken = findings.some((f) => f.level === "fix")
-      console.log(broken ? "\nnot ready: fix the items above" : "\nready")
-      return broken ? 1 : 0
+      const unready = elsewhere.filter((other) => !other.ready).map((other) => `--provider ${other.name}`)
+      console.log(!ready ? "\nnot ready: fix the items above" : unready.length ? `\nready, but not with ${unready.join(" or ")}: fix the items under it` : "\nready")
+      return ready ? 0 : 1
     }
     case "state": {
       const given = values({ json: { type: "boolean" } })
@@ -791,7 +897,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         Effect.gen(function* () {
           const provider = yield* SandboxProvider
           return yield* provider.readSecret(secret)
-        }).pipe(Effect.provide(root.profile(profileName).provider.layer)),
+        }).pipe(Effect.provide(onProvider(root.profile(profileName), asked).provider.layer)),
       )
       process.stdout.write(JSON.stringify(out))
       return 0
@@ -815,18 +921,22 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   // `sbx secret opencode --help`: how a plugin's command is used, as for sbx's own.
   if (own.includes("--help") || own.includes("-h")) {
     const options = Object.entries(found.options ?? {}).map(([name, o]) => ` [--${name}${o.type === "string" ? ` ${name.toUpperCase()}` : ""}]`).join("")
-    process.stdout.write(`usage: ${prog} ${found.name}${found.positionals ? ` ${found.positionals}` : ""}${options} [-p PROFILE]\n  ${found.summary}\n`)
+    process.stdout.write(`usage: ${prog} ${found.name}${found.positionals ? ` ${found.positionals}` : ""}${options} [-p PROFILE] [--provider P]\n  ${found.summary}\n`)
     return 0
   }
   const args = parseArgs({ args: own, options: { ...found.options }, allowPositionals: true, strict: true })
-  const code = await engine((e) =>
-    Effect.tryPromise({
-      try: async () => {
-        const out = found.run(e.commandContext(e.plugins.find((p) => p.id === found.plugin)!), { values: args.values, positionals: args.positionals })
-        return Effect.isEffect(out) ? await Effect.runPromise(out as Effect.Effect<void | number>) : await out
-      },
-      catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),
-    }),
+  // A plugin's command is about a sandbox when its first argument names one of the profile's
+  // (`sbx ssh NAME`): it runs on that sandbox's provider. --provider, when given, is what it runs on.
+  const code = await engine(
+    (e) =>
+      Effect.tryPromise({
+        try: async () => {
+          const out = found.run(e.commandContext(e.plugins.find((p) => p.id === found.plugin)!), { values: args.values, positionals: args.positionals })
+          return Effect.isEffect(out) ? await Effect.runPromise(out as Effect.Effect<void | number>) : await out
+        },
+        catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),
+      }),
+    providerFor(args.positionals[0], false),
   )
   return typeof code === "number" ? code : 0
 }

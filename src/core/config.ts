@@ -25,7 +25,11 @@ export interface ProfileConfig {
   readonly base: string
   /** The base profile's files on the broker host: your setup scripts, certificates. */
   readonly dir: string
+  /** The provider its sandboxes run on. Where a profile has several, the one a new sandbox is
+   * made on unless another is named (`sbx up NAME --provider X`); see `onProvider`. */
   readonly provider: ProviderDefinition
+  /** Every provider a sandbox of the profile can be made on: its own first. Left out: only that one. */
+  readonly providers?: ReadonlyArray<ProviderDefinition>
   readonly plugins: ReadonlyArray<SandboxPlugin>
   readonly settings: CoreSettings
   /** Where its sandboxes are kept for everyone who uses the profile: its state provider. */
@@ -95,6 +99,11 @@ export interface ProfileInput {
   /** No longer used: a profile is shared when it has a `state`. `true` without one is refused. */
   readonly shared?: boolean
   readonly provider?: ProviderDefinition
+  /**
+   * More providers a sandbox of this profile can be made on, next to `provider`, which stays the
+   * one a new sandbox gets unless another is named. A sandbox stays on the one it was made on.
+   */
+  readonly providers?: ReadonlyArray<ProviderDefinition>
   /** Falsy entries are skipped, so `condition && plugin()` works. */
   readonly plugins?: ReadonlyArray<SandboxPlugin | false | null | undefined>
   readonly cpu?: number
@@ -177,6 +186,23 @@ const checkedImage = (refuse: (message: string) => never, commands: ReadonlyArra
 }
 
 /** Fill in defaults and check what can be checked without talking to anything. */
+/** Every provider a sandbox of the profile can be made on, its own (the default) first. */
+export const providersOf = (profile: Pick<ProfileConfig, "provider" | "providers"> | undefined): ReadonlyArray<ProviderDefinition> =>
+  profile ? (profile.providers?.length ? profile.providers : [profile.provider]) : []
+
+/**
+ * The profile as one of its providers runs it: the same profile, with `provider` the one named.
+ * Without a name, as it is. Everything that works on a sandbox works on the profile this gives
+ * for the sandbox's provider.
+ */
+export const onProvider = (profile: ProfileConfig, name: string | undefined): ProfileConfig => {
+  if (name === undefined || name === profile.provider.name) return profile
+  const all = providersOf(profile)
+  const chosen = all.find((p) => p.name === name)
+  if (!chosen) throw new SbxError({ message: `profile ${profile.name} has no provider called ${name}: it has ${all.map((p) => p.name).join(", ")}` })
+  return { ...profile, provider: chosen, providers: all }
+}
+
 export const resolveProfile = (name: string, input: ProfileInput, defaults: ProfileInput = {}, origin: Origin = {}): ProfileConfig => {
   const refuse = (message: string): never => {
     throw new SbxError({ message: `profile ${name}: ${message}` })
@@ -184,6 +210,12 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   if (!PROFILE_RE.test(name)) refuse("profile names are lowercase letters, digits and dashes (max 20)")
   const base = origin.base
   const provider = input.provider ?? defaults.provider ?? base?.provider ?? refuse("needs a sandbox provider, e.g. provider: modal({ profile: \"...\" })")
+  // Its own first, then the others it names, then the base's: one of each name.
+  const providers: ProviderDefinition[] = []
+  for (const one of [provider, ...(input.providers ?? defaults.providers ?? []), ...providersOf(base)]) {
+    if (one?.kind !== "provider") refuse("providers is a list of sandbox providers, such as [nitro({ region: \"us-west-2\" })]")
+    if (!providers.some((p) => p.name === one.name)) providers.push(one)
+  }
   const pick = <K extends keyof ProfileInput>(key: K) => input[key] ?? defaults[key]
   const from = <K extends keyof CoreSettings>(key: K): CoreSettings[K] | undefined => base?.settings[key]
 
@@ -233,6 +265,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
     base: baseName,
     dir: base?.dir ?? profileDir(baseName),
     provider,
+    providers,
     plugins,
     ...(state ? { state } : {}),
     shared: state !== undefined,

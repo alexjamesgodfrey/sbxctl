@@ -6,7 +6,7 @@
 import type { LiveDetails } from "../core/inspect.ts"
 import type { ProfileInfo, Profiles } from "../core/report.ts"
 import type { Sandbox } from "../core/state.ts"
-import { type Action, type Ask, newSandbox, profileActions, sandboxActions } from "./actions.ts"
+import { type Action, type Ask, choicesOf, newSandbox, profileActions, sandboxActions } from "./actions.ts"
 import { matches } from "./fuzzy.ts"
 
 // ---------------------------------------------------------------- what is shown
@@ -191,6 +191,20 @@ export const keyActions = (state: TuiState): Action[] => {
 export const currentAsk = (modal: Modal | null): Ask | undefined =>
   modal?.kind === "ask" ? modal.action.asks![modal.answers.length] : undefined
 
+/** What the current question offers to pick from, if it is one that is picked. */
+export const currentChoices = (modal: Modal | null) => choicesOf(currentAsk(modal), modal?.answers ?? [])
+
+/**
+ * Where a prompt is among its steps: the questions that are put, and the confirmation. A
+ * question whose answer is given by the ones before it is not a step.
+ */
+export const stepOf = (modal: Modal): { at: number; of: number } => {
+  const asks = modal.action.asks ?? []
+  const put = asks.map((ask, i) => ask.given?.(modal.answers.slice(0, i)) === undefined)
+  const before = put.slice(0, modal.answers.length).filter(Boolean).length
+  return { at: before + 1, of: put.filter(Boolean).length + (modal.action.confirm.kind === "none" ? 0 : 1) }
+}
+
 // ---------------------------------------------------------------- keeping it consistent
 
 const kept = (names: string[], wanted: string | null, at: number) =>
@@ -332,7 +346,7 @@ const insert = (field: Field, text: string) => {
 /** Where typed text goes now, if anywhere. */
 const typedInto = (state: TuiState): Field | null => {
   const modal = state.modal
-  if (modal) return currentAsk(modal)?.choices || modal.kind === "confirm" ? null : modal
+  if (modal) return currentChoices(modal) || modal.kind === "confirm" ? null : modal
   return state.filter.typing ? state.filter : null
 }
 
@@ -347,11 +361,18 @@ export const pasteText = (state: TuiState, text: string) => {
 /** Open the current question: with the answer it had when coming back to it, else its own start. */
 const begin = (modal: Modal, previous?: string) => {
   const ask = currentAsk(modal)!
+  const choices = currentChoices(modal)
   modal.error = undefined
-  modal.buffer = ask.choices ? "" : (previous ?? ask.prefill?.(modal.answers) ?? "")
+  modal.buffer = choices ? "" : (previous ?? ask.prefill?.(modal.answers) ?? "")
   modal.caret = modal.buffer.length
-  const values = ask.choices?.options.map((option) => option.value) ?? []
-  modal.pick = Math.max(0, values.indexOf(previous ?? ask.choices?.selected ?? ""))
+  const values = choices?.options.map((option) => option.value) ?? []
+  modal.pick = Math.max(0, values.indexOf(previous ?? choices?.selected ?? ""))
+}
+
+/** Answer, without putting them, the questions that the answers so far leave nothing to ask about. */
+const pass = (modal: Modal) => {
+  const asks = modal.action.asks ?? []
+  for (let given = asks[modal.answers.length]?.given?.(modal.answers); given !== undefined; given = asks[modal.answers.length]?.given?.(modal.answers)) modal.answers.push(given)
 }
 
 const run = (state: TuiState, action: Action, answers: string[]): Effect => {
@@ -373,12 +394,15 @@ const start = (state: TuiState, action: Action): Effect => {
   }
   if (!action.asks?.length) return confirming(state, action, [])
   state.modal = { kind: "ask", action, answers: [], buffer: "", caret: 0, pick: 0 }
+  pass(state.modal)
+  if (state.modal.answers.length === action.asks.length) return confirming(state, action, state.modal.answers)
   begin(state.modal)
   return NONE
 }
 
 const answer = (state: TuiState, modal: Modal, value: string): Effect => {
   modal.answers.push(value)
+  pass(modal)
   if (modal.answers.length === modal.action.asks!.length) return confirming(state, modal.action, modal.answers)
   begin(modal)
   return NONE
@@ -386,7 +410,10 @@ const answer = (state: TuiState, modal: Modal, value: string): Effect => {
 
 /** Escape in a prompt: back to the question before, and out of the prompt from its first. */
 const stepBack = (state: TuiState, modal: Modal) => {
-  const previous = modal.answers.pop()
+  const asks = modal.action.asks ?? []
+  let previous = modal.answers.pop()
+  // A question that was not put is not come back to either.
+  while (previous !== undefined && asks[modal.answers.length]?.given?.(modal.answers) !== undefined) previous = modal.answers.pop()
   if (previous === undefined) {
     state.modal = null
     return
@@ -401,8 +428,9 @@ const modalKey = (state: TuiState, modal: Modal, key: Key): Effect => {
     return NONE
   }
   const ask = currentAsk(modal)
-  if (ask?.choices) {
-    const options = ask.choices.options
+  const choices = currentChoices(modal)
+  if (choices) {
+    const options = choices.options
     const step =
       key.name === "up" || key.name === "k" || (key.ctrl && key.name === "p")
         ? -1

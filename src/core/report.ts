@@ -3,13 +3,16 @@
  * --json` print, and what the TUI lists. One definition, so that what a person sees in the TUI
  * and what an agent reads from the CLI are the same thing.
  */
-import type { Root } from "./config.ts"
+import { providersOf, type Root } from "./config.ts"
 import type { Sandbox } from "./state.ts"
 
 export interface ResolvedProfile {
   name: string
-  /** For people: where its sandboxes run, e.g. "Modal acme/dev". */
+  /** For people: where its sandboxes run, e.g. "Modal acme/dev". With several providers: where
+   * a new one is made unless another is asked for. */
   provider: string
+  /** Every provider a sandbox of it can be made on, that one first; `name` is what `--provider` takes. */
+  providers: Array<{ name: string; description: string }>
   plugins: string[]
   /** The repo `up` uses without --repo. */
   defaultRepo: string | null
@@ -47,7 +50,7 @@ export const profilesOf = (root: Root): Profiles => ({
     try {
       const profile = root.profile(name)
       return {
-        name, provider: profile.provider.description, plugins: profile.plugins.map((plugin) => plugin.id), defaultRepo: profile.settings.repo ?? null,
+        name, provider: profile.provider.description, providers: providersOf(profile).map((one) => ({ name: one.name, description: one.description })), plugins: profile.plugins.map((plugin) => plugin.id), defaultRepo: profile.settings.repo ?? null,
         ...(profile.repo ? { fromRepo: profile.repo } : {}),
         ...(profile.state ? { state: profile.state.description } : {}),
         ...(root.describe ? { switches: switchesOf(root, name) } : {}),
@@ -73,6 +76,9 @@ export interface SandboxReport {
   workdir: string
   /** Who made it. */
   owner: string
+  /** The sandbox provider it was made on and stays on: a `name` of its profile's `providers`.
+   * null for one made before sbx noted it, which is on its profile's own. */
+  provider: string | null
   createdAt: string
   wokeAt: string | null
   sleptAt: string | null
@@ -89,6 +95,7 @@ export const sandboxReport = (sandbox: Sandbox): SandboxReport => ({
   branch: sandbox.branch,
   workdir: sandbox.workdir,
   owner: sandbox.owner,
+  provider: typeof sandbox.plugins.core?.provider === "string" ? sandbox.plugins.core.provider : null,
   createdAt: iso(sandbox.createdAt)!,
   wokeAt: iso(sandbox.wokeAt),
   sleptAt: iso(sandbox.sleptAt),

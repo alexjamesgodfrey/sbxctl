@@ -71,7 +71,7 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
       doctor: async (ctx): Promise<Finding[]> =>
         (await ctx.provider.hasSecret(secret))
           ? [{ level: "ok", label: "GitHub token" }]
-          : [{ level: "fix", label: "GitHub token", fix: `sbx secret github -p ${ctx.profile.base}   (token on stdin, or --from-profile OTHER)` }],
+          : [{ level: "fix", label: "GitHub token", fix: `sbx secret github ${ctx.profile.flags}   (token on stdin, or --from-profile OTHER)` }],
       commands: [
         {
           name: "secret github",

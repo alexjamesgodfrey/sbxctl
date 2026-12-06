@@ -574,7 +574,7 @@ starts a new one from the latest snapshot.
 
 | command | what happens |
 | --- | --- |
-| `sbx up NAME [-p P] [--repo URL] [--branch B]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app |
+| `sbx up NAME [-p P] [--repo URL] [--branch B] [--provider X]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app. `--provider`: which of the profile's [providers](#providers) it is made on, for a profile with several |
 | `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for its previous instance to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
 | `sbx sleep NAME` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s) |
 | `sbx activity NAME [--json]` | what is in use in a running sandbox (each agent, T3, each terminal) and whether it would sleep now |
@@ -585,14 +585,14 @@ starts a new one from the latest snapshot.
 | `sbx trust [--base PROFILE] [--revoke]` | use the [config of the repo](#in-a-repo-one-sandbox-definition-for-everyone) you are in on this machine |
 | `sbx doorman [--port N]` | serve links that wake a sandbox when opened and send the browser on to it (see [Previews](#previews)) |
 | `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the sandbox is asleep (`--force` to override); copies transcripts, deletes its running instance, its snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
-| `sbx ls [--local] [--json]` | every sandbox of every profile: profile, status, since when, who made it, repo. Reads the state provider of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
+| `sbx ls [--local] [--json]` | every sandbox of every profile: profile, status, since when, who made it, repo, and which provider it is on once a profile has several. Reads the state provider of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again: T3 Code's pairing, Rex.app's host list. A teammate runs this (or `sbx up NAME`) to get a shared sandbox into their own apps |
 | `sbx logs NAME [-n LINES]` | the boot log (with the time each boot step took), T3's and tailscaled's |
 | `sbx run NAME -- COMMAND…` | run a command in a sandbox; a single quoted argument is run as a shell command line |
 | `sbx setup NAME` | upload the setup scripts as they are now and run them |
-| `sbx plan NAME [-p P] [--repo URL] [--json]` | what the sandbox would be made of. Creates and mints nothing; works for names that don't exist yet |
+| `sbx plan NAME [-p P] [--repo URL] [--provider X] [--json]` | what the sandbox would be made of. Creates and mints nothing; works for names that don't exist yet |
 | `sbx tui` | a [terminal UI](#terminal-ui) over these commands |
-| `sbx profile ls`, `sbx profile show P`, `sbx doctor [-p P]` | the profiles; one resolved; is a profile ready |
+| `sbx profile ls`, `sbx profile show P`, `sbx doctor [-p P] [--provider X]` | the profiles; one resolved; is a profile ready (on each of its providers, or on one) |
 | `sbx config path`, `sbx config check` | where the configuration and the state are; is the configuration in order (settings sbx does not know, profiles that do not resolve), without touching anything |
 | `sbx commands`, `sbx version` | every command, with the ones the profile's plugins add; which sbxctl this is |
 | `sbx skill show`, `sbx skill setup`, `sbx skill status`, `sbx skill remove` | the guide for [coding agents](#from-a-coding-agent), and its skill in each agent on this machine |
@@ -705,9 +705,10 @@ type, shown before it runs, and its output streams into a run screen.
   beside the list. `/` filters by name, profile or repo; `enter` opens one; `i` reads what runs in an
   awake sandbox (boot state, the last setup run, T3 threads, Docker containers).
 - **Actions:** `w` wake, `s` sleep, `p` connect this machine's apps again, `t` run the setup scripts, `l` logs, `a` plan,
-  `x` remove (you type the name to confirm; `f` removes anyway once `sbx` refused), `n` new sandbox.
+  `x` remove (you type the name to confirm; `f` removes anyway once `sbx` refused), `n` new sandbox
+  (its name, profile, repo and branch, and in a profile with several providers, which one it is made on).
   A key acts only where it applies: a sleeping sandbox has no sleep.
-- **Profiles** (`tab`): the provider, plugins and sandboxes of each, and profiles that don't resolve with
+- **Profiles** (`tab`): the providers, plugins and sandboxes of each, and profiles that don't resolve with
   their error. `d` runs doctor.
 - `o` returns to the last action's output, `r` reads everything again, `?` lists the keys, `q` quits.
 
@@ -1418,47 +1419,44 @@ program in a sandbox can use models at the account's cost. exe.dev can't leave o
 `llm = false` detaches it from all of them, once, and says so; `llm = true` attaches it to each sandbox;
 left out, sbx leaves the account as it is.
 
-**Changing a profile's provider.** Give the profile both sections and say which one runs its sandboxes:
+**More than one provider in a profile.** Give the profile a section for each, and say which one a new
+sandbox is made on when nothing else is asked for:
 
 ```toml
 [profiles.work]
-provider = "exe"          # or "modal": this line is the change
+provider = "modal"        # where a new sandbox goes, unless another is asked for
 
 [profiles.work.modal]
 profile = "acme"
-[profiles.work.exe]
-ssh_key = "~/.ssh/exe_dev_sbx"
-```
-
-What a provider keeps is that provider's, so do once with each what you did with the first:
-`sbx secret github` (and the other `sbx secret …`), `sbx init`, and `sbx aws-setup`, which adds the new
-provider's identity to the role and keeps the other's, so the same `role_arn` works with both.
-`sbx doctor` says what is missing. A sandbox stays with the provider it was made with: after the
-change, its commands are refused with a line that says so, and work again when the profile is changed
-back. Not on exe.dev: public tunnels.
-
-**Two providers side by side.** A profile runs on one provider, so to choose where each new sandbox
-runs, give each provider a profile and keep what they share once, under `[defaults]`:
-
-```toml
-default_profile = "work"
-
-[profiles.work.modal]               # sbx up api
-profile = "acme"
-
-[profiles.work-aws.nitro]           # sbx up api -p work-aws
+[profiles.work.nitro]
 region = "us-west-2"
-
-[defaults.github]                   # the same in both
-enabled = true
-[defaults.sandbox]
-docker = true
 ```
 
-`sbx up NAME -p PROFILE` says which when a sandbox is made, and `sbx tui` asks (its list shows each
-profile's provider). Afterwards a command on that sandbox finds its profile by itself. Each profile
-has its own secrets and role, so `sbx doctor -p PROFILE` and the setup commands are run for
-each.
+```sh
+sbx up api                    # on Modal
+sbx up big --provider nitro   # on AWS
+sbx sleep big                 # no --provider: a sandbox knows where it is
+```
+
+`sbx tui` asks which when it makes a sandbox in such a profile, listing the ones the profile has. A
+sandbox stays on the provider it was made on. That is noted with the sandbox (for a
+[shared](#shared-sandboxes) profile in its state provider, so every teammate's machine knows), and
+every later command finds it by itself; `--provider` with a sandbox that is on another one is refused.
+`sbx ls` shows which each is on, `sbx profile ls` each profile's providers. In `sbxctl.config.ts`:
+`provider: modal({ ... }), providers: [nitro({ region: "us-west-2" })]`.
+
+Everything else in the profile is the same on both: its plugins, its settings, its repo, the people it
+is shared with. What a provider *keeps* is that provider's, so do once with each what you did with the
+first, naming the other: `sbx secret github --provider nitro` (and the other `sbx secret …`),
+`sbx init --provider nitro`, and `sbx aws-setup --provider nitro`, which adds that provider's identity
+to the role and keeps the other's, so the same `role_arn` works with both. `sbx doctor` checks each
+provider and lists what one lacks under `with --provider NAME`, with the line to run; whether the
+profile is ready is about the one new sandboxes go to (`sbx doctor --provider nitro` checks that one
+alone).
+
+Changing the `provider` line changes where new sandboxes go and moves none. A sandbox whose provider's
+section was taken out of the profile is refused with a line that says so, and works again when the
+section is back. Not on exe.dev: public tunnels.
 
 ### AWS Nitro Sandboxes
 

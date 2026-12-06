@@ -26,13 +26,13 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "state.database": "for \"cloudflare\": the D1 database, by name",
   "state.secret": "for \"cloudflare\": the API token, a secret of the profile's secret provider ([secrets]) with the field api_token; it needs \"D1: Edit\"",
 
-  "modal.profile": "Modal credentials: a profile in ~/.modal.toml. This or secret makes Modal the provider",
+  "modal.profile": "Modal credentials: a profile in ~/.modal.toml. This or secret makes Modal a provider of the profile: the one its sandboxes run on, or with a section for another as well, one of those a sandbox can be made on (see provider)",
   "modal.secret": "Modal credentials for a team: a secret of the profile's secret provider ([secrets]) with the fields token_id and token_secret, read with each person's own sign-in there",
   "modal.workspace": "the Modal workspace's name, for people; nothing is looked up with it",
   "modal.environment": "the Modal environment the sandboxes and secrets live in",
   "modal.app": "the Modal app instances are created in. The AWS role's trust policy names it: change with care",
 
-  "exe.ssh_key": "exe.dev credentials: a private key file whose public half is registered with the account. This or secret makes exe.dev the provider",
+  "exe.ssh_key": "exe.dev credentials: a private key file whose public half is registered with the account. This or secret makes exe.dev a provider of the profile (see modal.profile)",
   "exe.secret": "exe.dev credentials for a team: a secret of the profile's secret provider ([secrets]) with the field ssh_key",
   "exe.app": "what the profile's VMs are grouped under (their tag)",
   "exe.placement": "\"standalone\" (a sandbox's VM is billed while it is awake) or \"pool\"",
@@ -40,7 +40,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "exe.disk": "disk size of a sandbox's VM, e.g. \"50GB\"; \"\" is the account's default",
   "exe.llm": "exe.dev's model gateway: false takes it off every VM of the account, true gives it to each sandbox, \"\" leaves the account as it is",
 
-  "nitro.region": "the AWS region of the cluster sandboxes run on. This (or aws_profile) makes AWS Nitro Sandboxes the provider. Everything else in [nitro] is a name the setup (infra/nitro) uses, to change only for a cluster set up another way",
+  "nitro.region": "the AWS region of the cluster sandboxes run on. This (or aws_profile) makes AWS Nitro Sandboxes a provider of the profile (see modal.profile). Everything else in [nitro] is a name the setup (infra/nitro) uses, to change only for a cluster set up another way",
   "nitro.aws_profile": "AWS credentials: a profile of the aws CLI on this machine; \"\" is the CLI's default credentials",
   "nitro.app": "groups the profile's sandboxes and secrets; names the namespace",
   "nitro.cluster": "the EKS cluster: Auto Mode, Kubernetes 1.36 or later",
@@ -173,7 +173,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
 export const PROFILE_KEYS: Readonly<Record<string, string>> = {
   shared: "no longer used: a profile is shared when it has a state provider, [state] provider. true without one is refused, with what to write instead",
   extends: "in a repo's config only: the profile of your own that it builds on, which holds the accounts",
-  provider: "\"modal\", \"exe\" or \"nitro\": which runs the sandboxes, for a profile that has settings for more than one",
+  provider: "\"modal\", \"exe\" or \"nitro\", for a profile that has settings for more than one: which a new sandbox is made on unless another is asked for (`sbx up NAME --provider nitro`). A sandbox stays on the one it was made on",
 }
 
 /** At the top of the file. */

@@ -24,7 +24,7 @@ const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-config-test-")))
 process.env.SBX_CONFIG_DIR = join(TMP, "config")
 process.env.SBX_STATE_DIR = join(TMP, "state")
 const { CONFIG_DIR } = await import("../src/core/host.ts")
-const { defineConfig, rootFromInput } = await import("../src/core/config.ts")
+const { defineConfig, onProvider, providersOf, rootFromInput } = await import("../src/core/config.ts")
 const { DEFAULTS, layered, tomlRoot } = await import("../src/core/toml.ts")
 const { makeEngine } = await import("../src/core/engine.ts")
 const { Store } = await import("../src/core/state.ts")
@@ -665,6 +665,51 @@ describe("config as code", () => {
 })
 
 // ---------------------------------------------------------------- which profile a command runs in
+
+describe("a profile with several sandbox providers", () => {
+  const both = 'default_profile = "p"\n[profiles.p]\nprovider = "modal"\n[profiles.p.modal]\nprofile = "acme"\n[profiles.p.nitro]\nregion = "us-west-2"\n[profiles.p.ssh]\nenabled = true\n'
+
+  test("config.toml: a section for each, and `provider` says which a new sandbox is made on", () => {
+    const profile = root(both).profile("p")
+    expect(profile.provider.name).toBe("modal")
+    expect(providersOf(profile).map((p) => p.name)).toEqual(["modal", "nitro"])
+    expect(providersOf(root(both.replace('"modal"', '"nitro"')).profile("p")).map((p) => p.name)).toEqual(["nitro", "modal"])
+    // Without the line there is no telling which, and the refusal says how to say it.
+    expect(refusal(() => root(both.replace('provider = "modal"\n', "")).profile("p"))).toContain('say which a new sandbox is made on unless another is asked for, [profiles.p] provider = "modal" or "nitro"')
+    // One section: that one, and nothing to choose.
+    expect(providersOf(root(both.replace('[profiles.p.nitro]\nregion = "us-west-2"\n', "")).profile("p")).map((p) => p.name)).toEqual(["modal"])
+  })
+
+  test("as code: `providers` next to `provider`, one of each name", () => {
+    const one = fakeProvider({ name: "one" }).definition
+    const two = fakeProvider({ name: "two" }).definition
+    const r = rootFromInput("x", { profiles: { p: { provider: one, providers: [two, one], git: GIT }, single: { provider: one, git: GIT } } })
+    expect(providersOf(r.profile("p")).map((p) => p.name)).toEqual(["one", "two"])
+    expect(providersOf(r.profile("single")).map((p) => p.name)).toEqual(["one"])
+    expect(refusal(() => rootFromInput("x", { profiles: { p: { provider: one, providers: ["two" as never], git: GIT } } }).profile("p"))).toContain("providers is a list of sandbox providers")
+  })
+
+  test("onProvider is the same profile as one of them runs it, and refuses one it does not have", () => {
+    const profile = root(both).profile("p")
+    expect(onProvider(profile, undefined)).toBe(profile)
+    expect(onProvider(profile, "modal")).toBe(profile)
+    const there = onProvider(profile, "nitro")
+    expect([there.name, there.provider.name, there.plugins, there.settings]).toEqual([profile.name, "nitro", profile.plugins, profile.settings])
+    // Still the same list, its own first: which one is the profile's own does not change.
+    expect(providersOf(there).map((p) => p.name)).toEqual(["modal", "nitro"])
+    expect(refusal(() => onProvider(profile, "exe"))).toBe("profile p has no provider called exe: it has modal, nitro")
+  })
+
+  test("a plugin is told which provider it is on: where to keep its files, and how a command names it", async () => {
+    const one = fakeProvider({ name: "one" })
+    const two = fakeProvider({ name: "two" })
+    const profile = rootFromInput("x", { profiles: { p: { provider: one.definition, providers: [two.definition], git: GIT } } }).profile("p")
+    const context = async (name: string, fake: typeof one) =>
+      (await Effect.runPromise(makeEngine({ ...onProvider(profile, name), dir: PROFILE_DIR }, new Store(":memory:")).pipe(Effect.provide(fake.layer)))).context.profile
+    expect(await context("one", one)).toMatchObject({ dir: PROFILE_DIR, providerDir: PROFILE_DIR, flags: "-p p" })
+    expect(await context("two", two)).toMatchObject({ dir: PROFILE_DIR, providerDir: join(PROFILE_DIR, "providers", "two"), flags: "-p p --provider two" })
+  })
+})
 
 /**
  * The CLI itself, in a process of its own: its configuration, state and home directory are temp

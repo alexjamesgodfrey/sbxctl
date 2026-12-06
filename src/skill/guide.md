@@ -14,8 +14,12 @@ read or change its configuration.
   Docker, where a sandbox is a container on this machine and nothing is billed), how they are
   reached (Tailscale or ssh), credentials and settings. Every sandbox belongs
   to one profile. A command on an existing sandbox uses that sandbox's profile; a new sandbox goes
-  into `-p PROFILE`, else the default profile. A profile runs on one provider, so choosing where a new
-  sandbox runs is choosing its profile: `sbx profile ls` shows each profile's provider.
+  into `-p PROFILE`, else the default profile.
+- **A provider** is where a profile's sandboxes run. Most profiles have one. One that has several
+  (`providers` in `sbx profile ls --json`) makes a new sandbox on its own, the first, unless
+  `--provider NAME` names another: `sbx up api --provider nitro`. A sandbox stays on the provider
+  it was made on (`provider` in `sbx ls --json`), and every later command on it finds that by
+  itself: never pass `--provider` for a sandbox that exists.
 - **The broker host** is the machine `sbx` runs on, usually the person's own computer. It holds the
   configuration, the list of sandboxes and the provider's credentials. `sbx` is not installed
   inside sandboxes.
@@ -86,13 +90,17 @@ configuration to set up, see "Set up a configuration someone gave the person" be
 read `sbx skill show config`.
 
 `sbx profile ls --json` prints `{ "defaultProfile", "profiles": [...] }`. Each profile has `name`,
-`provider`, `plugins`, `defaultRepo` and `sandboxes` (how many it has); one that does not resolve
-has `error` instead, and one that a repo's config defines has `fromRepo`.
+`provider` (for people: where a new sandbox of it is made), `providers` (each one a sandbox of it
+can be made on, as `{ name, description }`, that one first; `name` is what `--provider` takes),
+`plugins`, `defaultRepo` and `sandboxes` (how many it has); one that does not resolve has `error`
+instead, and one that a repo's config defines has `fromRepo`.
 
 `sbx ls --json` prints `{ "sandboxes": [...] }`. Each has `name`, `profile`, `status`, `kind`
 (`dev` or `preview`), `repo`, `branch` (the one asked for with `--branch`; null means the repo's
-default), `workdir` (where its repo is, inside it), `owner`, `createdAt`, `wokeAt` and `sleptAt`
-(ISO 8601, or null). `sbx up --json` and `sbx sleep --json` print the same record as `sandbox`.
+default), `workdir` (where its repo is, inside it), `owner`, `provider` (the name of the one it
+was made on and stays on; null for an old sandbox, which is on its profile's own), `createdAt`,
+`wokeAt` and `sleptAt` (ISO 8601, or null). `sbx up --json` and `sbx sleep --json` print the same
+record as `sandbox`.
 `status` is one of:
 
 | status | meaning | what you can do |
@@ -108,11 +116,14 @@ are current. `sbx ls --local --json` skips that and is instant.
 ## Commands
 
 `-p PROFILE` goes before or after the command. NAME is a sandbox's name: lowercase letters, digits
-and dashes, 31 at most, unique across profiles.
+and dashes, 31 at most, unique across profiles. `--provider P` goes the same way, and only where a
+row or the text below says so: it picks one of the profile's providers for something that is not
+an existing sandbox. Where the profile has no such provider, or the sandbox is on another one, the
+command fails and says which there are.
 
 | command | what it does | JSON |
 | --- | --- | --- |
-| `sbx up NAME [--repo R] [--branch B] [--pair] [--no-open]` | create it, or wake it. `R` is `owner/name` on GitHub or a git URL; without it the profile's own repo, or none. Safe to run on one that is already awake | `--json`: `{ sandbox, urls }` once it is ready |
+| `sbx up NAME [--repo R] [--branch B] [--provider P] [--pair] [--no-open]` | create it, or wake it. `R` is `owner/name` on GitHub or a git URL; without it the profile's own repo, or none. `P`, for a new one only: which of the profile's providers it is made on, when the person said; without it the profile's own. Safe to run on one that is already awake | `--json`: `{ sandbox, urls }` once it is ready |
 | `sbx sleep NAME` | snapshot it and stop it | `--json`: `{ sandbox }` |
 | `sbx rm NAME [MORE...] [--force] [--keep-snapshot]` | delete it for good. Refuses while T3 lists unarchived threads in it | `--json`: `{ removed }` |
 | `sbx ls [--local]` | every sandbox of every profile | `--json` |
@@ -120,11 +131,11 @@ and dashes, 31 at most, unique across profiles.
 | `sbx activity NAME` | what is in use in it, and whether it would sleep now | `--json` |
 | `sbx url NAME` | where it and its published ports are reached | `--json` |
 | `sbx logs NAME [-n LINES]` | the end of its boot, T3 and network logs | text |
-| `sbx plan NAME [--repo R]` | what it would be made of: image, environment, boot steps. Creates nothing; NAME need not exist | `--json` |
+| `sbx plan NAME [--repo R] [--provider P]` | what it would be made of: image, environment, boot steps. Creates nothing; NAME need not exist | `--json` |
 | `sbx run NAME -- COMMAND...` | run a command in it | the command's output |
 | `sbx setup NAME` | upload the setup scripts as they are now and run them | |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again (T3 Code, Rex.app, the Codex app): for the person, when they ask | |
-| `sbx preview [BRANCH] [--name N] [--pr N] [--pair] [--comment] [--no-open]` | a sandbox for one branch, at the head that is pushed | `--json`: `{ sandbox, urls, branch, head, pr }` |
+| `sbx preview [BRANCH] [--name N] [--pr N] [--provider P] [--pair] [--comment] [--no-open]` | a sandbox for one branch, at the head that is pushed | `--json`: `{ sandbox, urls, branch, head, pr }` |
 | `sbx preview ls` | the previews | `--json` |
 | `sbx preview rm NAME...`, `sbx preview rm --closed` | remove previews: the named ones, or those of closed pull requests | |
 | `sbx profile ls` | the profiles | `--json` |
@@ -133,7 +144,7 @@ and dashes, 31 at most, unique across profiles.
 | `sbx profile set NAME SECTION.KEY VALUE` | change one setting | `--json`: `{ profile, setting, value, changed, file, copy }` |
 | `sbx profile unset NAME SECTION.KEY` | take one setting out again | `--json`: the same, with `value` null |
 | `sbx profile rm NAME` | remove a profile from the person's config. Ask first | `--json`: `{ removed, file, copy }` |
-| `sbx doctor [-p PROFILE]` | is the profile ready: credentials, and what each plugin needs. Exit 1 when not | `--json` |
+| `sbx doctor [-p PROFILE] [--provider P]` | is the profile ready: credentials, and what each plugin needs. Exit 1 when not. A profile with several providers is checked on each: `ready` and `findings` are about its own, and `otherProviders` has `{ name, provider, ready, findings }` for each other one, with only the findings that differ. With `--provider P`: that one alone | `--json` |
 | `sbx config path` | where the configuration and the state are | `--json` |
 | `sbx config check` | check the configuration without touching anything. Exit 1 when something is wrong | `--json` |
 | `sbx config import FILE [--repo R] [--replace] [--dry-run]` | add the profiles of a configuration the person was given to theirs (`FILE` `-`: stdin). `--repo R`: the file is that repo's own `.sbxctl/config.toml` | `--json`: `{ profiles, replaced, defaultProfile, repo, dropped, notes, file, dryRun, copy }` |
@@ -156,6 +167,11 @@ A profile's plugins add commands, listed under `pluginCommands` in `sbx commands
 | `sbx browse status`, `sbx browse attach NAME`, `sbx browse detach NAME`, `sbx browse context ls` | browse | which sandboxes the person's browser is lent to; lend it to one, or stop |
 | `sbx browse setup`, `sbx browse pair`, `sbx browse context add NAME`, `sbx browse context rm NAME` | browse | pair a browser with this machine. They need the person at the browser |
 
+What a plugin keeps with the provider (a secret, the certificate authority, the role's trust) is
+kept with one provider. In a profile with several, these commands act on the profile's own unless
+`--provider P` names another, and `sbx doctor` gives the exact line to run for each one that lacks
+something (`sbx init -p work --provider nitro`).
+
 ## What a person does in `sbx tui`, as commands
 
 Every action of the terminal UI is one of the commands above.
@@ -164,7 +180,7 @@ Every action of the terminal UI is one of the commands above.
 | --- | --- |
 | the list of sandboxes, `r` refresh | `sbx ls --json` |
 | `i` what runs in a sandbox | `sbx inspect NAME --json` |
-| `n` new sandbox | `sbx up NAME -p PROFILE [--repo R] [--branch B] --no-open` |
+| `n` new sandbox (it asks which provider when the profile has several) | `sbx up NAME -p PROFILE [--provider P] [--repo R] [--branch B] --no-open` |
 | `w` wake, boot, or create again | `sbx up NAME --no-open` |
 | `s` sleep | `sbx sleep NAME` |
 | `p` add to this machine's apps again | `sbx pair NAME` |
@@ -267,8 +283,19 @@ take seconds. `--branch` checks the branch out, creating it when the repo does n
 `sbx inspect NAME --json` shows `setup`: `exitCode` and `at` once they have run, null before
 that and when the profile has no setup script (`/var/log/sbx-setup.log` in the sandbox says).
 
-In `sbx plan --json`, `resources` has `cpu`, `memoryMiB` and `region`; `image.steps` is what the
-image is built from; `spec.env` is the environment (settings and placeholders, never a
+**Where it runs.** When the person says where ("on AWS", "on Modal", "on nitro"), look at the
+profile's `providers` in `sbx profile ls --json` and pass the `name` that matches:
+`sbx up web -p work --provider nitro --no-open`. When they do not say, pass nothing: the profile's
+own provider is the default they chose. A profile whose `providers` has one entry has nothing to
+choose, and `--provider` with a name it lacks fails with the names it has. Where a provider was
+never set up for this profile, `sbx up` stops and says what to run; setup that reaches a cloud
+account (`sbx init`, `sbx aws-setup`, `sbx secret ...`) is the person's to run. A sandbox whose
+first `sbx up` failed is still there, as `new`, on the provider it was asked for: once the cause
+is fixed, `sbx up NAME --no-open` boots it. `sbx doctor -p work --provider nitro --json` before
+the first one on a provider says whether it would get that far.
+
+In `sbx plan --json`, `provider` says where it would be made; `resources` has `cpu`, `memoryMiB`
+and `region`; `image.steps` is what the image is built from; `spec.env` is the environment (settings and placeholders, never a
 credential); `spec.egress` lists the hosts that get a header added outside the sandbox.
 
 **In a repo that has a sandbox config of its own** (`.sbxctl/config.toml`), run `sbx` from inside

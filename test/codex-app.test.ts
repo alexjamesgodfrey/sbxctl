@@ -57,7 +57,7 @@ const machine = (o: { running?: boolean; platform?: string; opens?: boolean; unk
     ssh: { host: (s) => `sbx-${s}`, user: "alice", ...((o.noWake ?? true) ? { noWakeHost: (s: string) => (made.push(s), `sbx-${s}.nowake`) } : {}) },
   }
   const ctx = (name = "api", repos: string[] = ["app"]): SandboxContext => ({
-    profile: { name: "team", base: "team", dir: join(dir, "profile") },
+    profile: { name: "team", base: "team", dir: join(dir, "profile"), providerDir: join(dir, "profile"), flags: "-p team" },
     settings: { cpu: 2, memoryMiB: 4096, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 1, git: { name: "", email: "" }, welcome: { enabled: true, prompt: "" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {} },
     provider: {
       name: "fake", description: "Fake team", app: "sbx", capabilities: new Set(),

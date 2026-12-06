@@ -214,7 +214,7 @@ describe("making an engine", () => {
     const provider = fakeProvider({ name: "fake", description: "Fake cloud", app: "sbx-app", secrets: { "sbx-there": { TOKEN: "t0" } } })
     const { engine } = await setup([], { provider, profile: "work", dir: join(TMP, "somewhere") })
     const ctx = engine.context
-    expect(ctx.profile).toEqual({ name: "work", base: "work", dir: join(TMP, "somewhere") })
+    expect(ctx.profile).toEqual({ name: "work", base: "work", dir: join(TMP, "somewhere"), providerDir: join(TMP, "somewhere"), flags: "-p work" })
     expect(ctx.settings).toEqual(SETTINGS)
     expect(ctx.provider).toMatchObject({ name: "fake", description: "Fake cloud", app: "sbx-app" })
     expect(ctx.provider.capabilities.has("snapshots")).toBe(true)

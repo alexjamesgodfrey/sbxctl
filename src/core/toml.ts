@@ -321,13 +321,14 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   const hasExe = Boolean(x.ssh_key || x.secret)
   const hasNitro = Boolean(n.region || n.aws_profile)
   const configured = [hasModal && "modal", hasExe && "exe", hasNitro && "nitro"].filter(Boolean) as string[]
-  // With credentials for one of them, that is the provider; with several, the profile says which.
+  // With settings for one of them, that is the provider. With several, a sandbox of the profile can
+  // be made on any of them, and `provider` names the one a new sandbox gets unless another is
+  // asked for (`sbx up NAME --provider X`).
   const which: unknown = c.provider ?? (configured.length === 1 ? configured[0]! : "modal")
   if (which !== "modal" && which !== "exe" && which !== "nitro") refuse(`provider is "modal", "exe" or "nitro", not ${JSON.stringify(which)}`)
-  if (c.provider === undefined && hasNitro && configured.length > 1) {
-    refuse(`has settings for several providers (${configured.join(", ")}): say which runs its sandboxes, [profiles.${name}] provider = "modal", "exe" or "nitro"`)
+  if (c.provider === undefined && configured.length > 1) {
+    refuse(`has settings for several providers (${configured.join(", ")}): say which a new sandbox is made on unless another is asked for, [profiles.${name}] provider = ${configured.map((p) => `"${p}"`).join(" or ")}`)
   }
-  if (c.provider === undefined && hasModal && hasExe) refuse(`has credentials for both Modal and exe.dev: say which runs its sandboxes, [profiles.${name}] provider = "modal" or provider = "exe"`)
   if (which === "modal" && !hasModal) refuse(`needs Modal credentials: [profiles.${name}.modal] profile = "<a profile in ~/.modal.toml>", or secret = "<a secret of its secret provider, [secrets]>"`)
   if (which === "exe" && !hasExe) refuse(`needs exe.dev credentials: [profiles.${name}.exe] ssh_key = "<a private key registered with your exe.dev account>", or secret = "<a secret of its secret provider, [secrets]>"`)
   if (which === "nitro" && !n.region && !process.env.AWS_REGION && !process.env.AWS_DEFAULT_REGION) refuse(`needs the AWS region of its cluster: [profiles.${name}.nitro] region = "us-west-2"`)
@@ -380,43 +381,47 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
         ? checked("[state]", () => cloudflareState({ accountId: st.account_id, database: st.database, token: { from: secretProvider(), name: st.secret } }))
         : undefined
 
+  const build = {
+    modal: () =>
+      modal({
+        ...(m.profile ? { profile: m.profile } : { secret: { from: secretProvider(), name: m.secret } }),
+        ...(m.workspace ? { workspace: m.workspace } : {}),
+        environment: m.environment,
+        app: m.app,
+      }),
+    exe: () =>
+      checked("[exe]", () =>
+        exe({
+          ...(x.ssh_key ? { sshKey: x.ssh_key } : { secret: { from: secretProvider(), name: x.secret } }),
+          app: x.app,
+          placement: x.placement,
+          ...(x.pool ? { pool: x.pool } : {}),
+          ...(x.disk ? { disk: x.disk } : {}),
+          ...(typeof x.llm === "boolean" ? { llm: x.llm } : {}),
+        }),
+      ),
+    nitro: () =>
+      checked("[nitro]", () =>
+        nitro({
+          ...(n.region ? { region: n.region } : {}),
+          ...(n.aws_profile ? { awsProfile: n.aws_profile } : {}),
+          app: n.app,
+          cluster: n.cluster,
+          ...(n.namespace ? { namespace: n.namespace } : {}),
+          runtimeClass: n.runtime_class,
+          ...(n.storage_class ? { storageClass: n.storage_class } : {}),
+          ...(n.sidecar_service_account ? { sidecarServiceAccount: n.sidecar_service_account } : {}),
+          ...(n.ecr_repo ? { ecrRepo: n.ecr_repo } : {}),
+          diskGiB: n.disk_gib,
+          platform: n.platform,
+          ...(n.kubeconfig ? { kubeconfig: n.kubeconfig } : {}),
+          ...(n.kube_context ? { kubeContext: n.kube_context } : {}),
+        }),
+      ),
+  }
   return {
-    provider:
-      which === "nitro"
-        ? checked("[nitro]", () =>
-            nitro({
-              ...(n.region ? { region: n.region } : {}),
-              ...(n.aws_profile ? { awsProfile: n.aws_profile } : {}),
-              app: n.app,
-              cluster: n.cluster,
-              ...(n.namespace ? { namespace: n.namespace } : {}),
-              runtimeClass: n.runtime_class,
-              ...(n.storage_class ? { storageClass: n.storage_class } : {}),
-              ...(n.sidecar_service_account ? { sidecarServiceAccount: n.sidecar_service_account } : {}),
-              ...(n.ecr_repo ? { ecrRepo: n.ecr_repo } : {}),
-              diskGiB: n.disk_gib,
-              platform: n.platform,
-              ...(n.kubeconfig ? { kubeconfig: n.kubeconfig } : {}),
-              ...(n.kube_context ? { kubeContext: n.kube_context } : {}),
-            }),
-          )
-        : which === "exe"
-          ? checked("[exe]", () =>
-              exe({
-                ...(x.ssh_key ? { sshKey: x.ssh_key } : { secret: { from: secretProvider(), name: x.secret } }),
-                app: x.app,
-                placement: x.placement,
-                ...(x.pool ? { pool: x.pool } : {}),
-                ...(x.disk ? { disk: x.disk } : {}),
-                ...(typeof x.llm === "boolean" ? { llm: x.llm } : {}),
-              }),
-            )
-          : modal({
-              ...(m.profile ? { profile: m.profile } : { secret: { from: secretProvider(), name: m.secret } }),
-              ...(m.workspace ? { workspace: m.workspace } : {}),
-              environment: m.environment,
-              app: m.app,
-            }),
+    provider: build[which as keyof typeof build](),
+    providers: (configured as Array<keyof typeof build>).filter((other) => other !== which).map((other) => build[other]()),
     plugins: [
       tailnet &&
         tailscale({

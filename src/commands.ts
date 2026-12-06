@@ -42,7 +42,7 @@ const command = (group: Group, effect: CommandInfo["effect"], json: CommandInfo[
 }
 
 export const COMMANDS: ReadonlyArray<CommandInfo> = [
-  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--pair] [--no-open] [--json]", "create (in PROFILE) or wake"),
+  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--provider P] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P) or wake"),
   command("sandboxes", "change", "flag", "sleep NAME [--json]", "snapshot and stop"),
   command("sandboxes", "change", "flag", "rm NAME [MORE...] [--force] [--keep-snapshot] [--json]", "delete sandboxes and what they registered"),
   command("sandboxes", "read", "flag", "ls [--local] [--json]", "all sandboxes, every profile (shared ones: everyone's)"),
@@ -50,11 +50,11 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "read", "flag", "activity NAME [--json]", "what is in use in it, and whether it would sleep"),
   command("sandboxes", "read", "flag", "url NAME [--json]", "where it and its published ports are reached"),
   command("sandboxes", "read", "no", "logs NAME [-n LINES]", "boot, T3 and network logs"),
-  command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--json]", "what it would be made of"),
+  command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--provider P] [--json]", "what it would be made of"),
   command("sandboxes", "change", "no", "run NAME -- COMMAND...", "run a command in a sandbox"),
   command("sandboxes", "change", "no", "setup NAME", "re-run the setup scripts now"),
   command("sandboxes", "change", "no", "pair NAME [--no-open]", "add it to this machine's apps again (T3, Rex)"),
-  command("sandboxes", "change", "flag", "preview [BRANCH] [--name N] [--pr N] [--pair] [--comment] [--no-open] [--json]", "a sandbox for one branch, at that branch's head"),
+  command("sandboxes", "change", "flag", "preview [BRANCH] [--name N] [--pr N] [--provider P] [--pair] [--comment] [--no-open] [--json]", "a sandbox for one branch, at that branch's head"),
   command("sandboxes", "read", "flag", "preview ls [--json]", "the previews"),
   command("sandboxes", "change", "no", "preview rm NAME... | --closed", "remove previews: the named ones, or those of closed PRs"),
   command("sandboxes", "interactive", "no", "tui", "sandboxes, profiles and their actions, in the terminal"),
@@ -65,7 +65,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("profiles", "change", "flag", "profile set NAME SECTION.KEY VALUE [--json]", "change a setting of yours (written to your config.toml)"),
   command("profiles", "change", "flag", "profile unset NAME SECTION.KEY [--json]", "take a setting of yours out again"),
   command("profiles", "change", "flag", "profile rm NAME [--json]", "remove one of your profiles"),
-  command("profiles", "read", "flag", "doctor [--json]", "check that a profile is ready"),
+  command("profiles", "read", "flag", "doctor [--provider P] [--json]", "check that a profile is ready: on each of its providers, or on P alone"),
   command("profiles", "read", "flag", "config path [--json]", "where the configuration and the state are"),
   command("profiles", "read", "flag", "config check [--json]", "check the configuration without touching anything: settings sbx does not know, profiles that do not resolve"),
   command("profiles", "change", "flag", "config import FILE [--repo R] [--replace] [--dry-run] [--json]", "add the profiles of a configuration someone gave you to yours (FILE - reads stdin; --repo R: it is that repo's own config)"),
@@ -93,7 +93,8 @@ export const commandLine = (c: { readonly name: string; readonly args?: string; 
 export const helpText = (prog: string) =>
   `usage: ${prog} [-p PROFILE] COMMAND ...\n\nSleepable cloud dev sandboxes for T3 Code and Rex\n` +
   GROUPS.map(({ id, title }) => `\n${title}\n${COMMANDS.filter((c) => c.group === id).map(commandLine).join("\n")}\n`).join("") +
-  `\nA profile's plugins add commands of their own (secret github, ssh, browse ...): \`${prog} commands\` lists them.\n`
+  `\nA profile's plugins add commands of their own (secret github, ssh, browse ...): \`${prog} commands\` lists them.\n` +
+  `A profile with several sandbox providers makes a sandbox on its own, or on the one --provider names; a sandbox stays where it was made.\n`
 
 /** The rows for a command as it was typed: the one it names, else every one that starts with its first word. */
 export const rowsFor = (words: ReadonlyArray<string>): ReadonlyArray<CommandInfo> => {

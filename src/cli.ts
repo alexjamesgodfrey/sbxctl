@@ -5,6 +5,9 @@
  * Every command runs in one profile. Commands on an existing sandbox use that sandbox's
  * profile; otherwise `-p/--profile`, else the default profile: the repo's, inside a repo that has
  * a sandbox config of its own (.sbxctl/), else your configuration's.
+ *
+ * A profile with several sandbox providers runs a command on one of them: the one an existing
+ * sandbox was made on; otherwise `--provider`, else the profile's own.
  */
 import { homedir } from "node:os"
 import { basename } from "node:path"
@@ -19,14 +22,16 @@ const HELP = helpText(PROG)
 
 interface Parsed {
   profile?: string
+  provider?: string
   command?: string
   rest: string[]
 }
 
-/** `-p/--profile` is accepted before or after the command, up to a `--`. */
+/** `-p/--profile` and `--provider` are accepted before or after the command, up to a `--`. */
 const split = (argv: string[]): Parsed => {
   const rest: string[] = []
   let profile: string | undefined
+  let provider: string | undefined
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
     if (arg === "--") {
@@ -35,11 +40,16 @@ const split = (argv: string[]): Parsed => {
     }
     if (arg === "-p" || arg === "--profile") profile = argv[++i]
     else if (arg.startsWith("--profile=")) profile = arg.slice("--profile=".length)
+    else if (arg === "--provider") provider = argv[++i] ?? ""
+    else if (arg.startsWith("--provider=")) provider = arg.slice("--provider=".length)
     else rest.push(arg)
   }
   const [command, ...more] = rest
-  return { ...(profile ? { profile } : {}), ...(command ? { command } : {}), rest: more }
+  return { ...(profile ? { profile } : {}), ...(provider !== undefined ? { provider } : {}), ...(command ? { command } : {}), rest: more }
 }
+
+// Not about one provider of a profile: `--provider` given to one of these is refused, never passed over.
+const NO_PROVIDER = new Set(["skill", "version", "--version", "tui", "trust", "config", "commands", "ls", "profile", "doorman", "state"])
 
 const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
 
@@ -68,6 +78,10 @@ const main = async (argv: string[]): Promise<number> => {
       process.stdout.write(usage)
       return 0
     }
+  }
+  if (parsed.provider !== undefined && NO_PROVIDER.has(command)) {
+    process.stderr.write(`${PROG}: ${command} takes no --provider: that is for a command that runs on one of a profile's sandbox providers (up, plan, preview, doctor, and a plugin's own such as init)\n`)
+    return 2
   }
   // Neither needs a configuration: the guide for agents has to print on a machine that has none yet.
   if (command === "skill") return (await import("./skill/index.ts")).runSkill(rest, PROG)

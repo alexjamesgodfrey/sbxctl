@@ -90,12 +90,20 @@ things, and `config check` says which is missing:
    is kept on their machine for `secrets.keep_hours` (12); do not set that to 0 for them, and a
    command that waits on 1Password is waiting for the person, not stuck. When a command says that
    1Password "asked for approval earlier and nobody gave it", do not retry: ask the person to run
-   `sbx doctor -p NAME` in a terminal and approve there. With more than one of these sections,
-   `provider = "modal"`, `"exe"` or `"nitro"` at the profile's top level says which. A profile
-   runs on one provider. For sandboxes on two (some on Modal, some on AWS), make a profile for
-   each and write what they share once, under `[defaults.SECTION]`; `sbx up NAME -p PROFILE` then
-   says where a new one runs. Each profile has its own secrets and role, so the person runs
-   `sbx doctor -p PROFILE` and what it asks for, for each.
+   `sbx doctor -p NAME` in a terminal and approve there.
+
+   A profile can have more than one of these sections, and a sandbox of it can then be made on
+   any of them: for sandboxes on two providers (some on Modal, some on AWS), give the one profile
+   both sections, not a second profile. `provider = "modal"`, `"exe"` or `"nitro"` at the
+   profile's top level is then required, and says which a new sandbox is made on unless another
+   is asked for: `sbx up NAME --provider nitro`, or the choice `sbx tui` offers. A sandbox stays
+   on the provider it was made on; that is noted with the sandbox (for a shared profile, in its
+   state provider, so every teammate's machine knows), and later commands need no `--provider`.
+   Changing the `provider` line changes where new sandboxes go, and moves none. Everything else
+   in the profile is the same on each provider. What is kept *with* a provider is not: its
+   secrets, the edge's certificate authority and the AWS role's trust are set up once for each,
+   by the person, with the lines `sbx doctor -p NAME` gives (`sbx init -p NAME --provider nitro`
+   and the like).
 2. **A network.** Exactly one of `[tailscale] enabled = true` (with `tailnet`) and
    `[ssh] enabled = true`.
 
