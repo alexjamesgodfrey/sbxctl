@@ -39,7 +39,7 @@ export const DEFAULTS: Record<string, Section> = {
   // "" is that name.
   nitro: {
     region: "", aws_profile: "", app: "sbx", cluster: "sbx", namespace: "", runtime_class: "isolated-sandbox", storage_class: "",
-    sidecar_service_account: "", ecr_repo: "", disk_gib: 30, platform: "linux/amd64", kubeconfig: "", kube_context: "",
+    sidecar_service_account: "", ecr_repo: "", disk_gib: 30, platform: "linux/arm64", kubeconfig: "", kube_context: "",
   },
   sandbox: {
     // "auto": match the T3 desktop app on the broker host. Or pin an exact npm version of `t3`.

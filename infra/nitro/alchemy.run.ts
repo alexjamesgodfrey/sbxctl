@@ -4,7 +4,8 @@
  * It makes, once per AWS account and region, everything the provider expects to find and never
  * makes itself: an EKS Auto Mode cluster (which runs Nitro Sandboxes with no node setup), and in
  * it a namespace, a StorageClass for the sandboxes' disks, the service account an AWS edge takes
- * its identity from, and what a person who uses sbx is allowed to do. In the account: the image
+ * its identity from, the node pools sandboxes run on (one node of them always on), and what a
+ * person who uses sbx is allowed to do. In the account: the image
  * repository and an IAM policy for those people.
  *
  * The names are the provider's defaults, so a profile on this setup needs only
@@ -28,6 +29,11 @@ const APP = Config.String("SBX_APP").pipe(Config.withDefault("sbx"))
 const CLUSTER = Config.String("SBX_CLUSTER").pipe(Config.withDefault("sbx"))
 /** IAM roles or users, by ARN and separated by commas, who use sbx besides whoever deploys this. */
 const USERS = Config.String("SBX_USERS").pipe(Config.withDefault(""))
+
+/** How many sandbox nodes stay up when no sandbox runs, so that `sbx up` never waits for one. 0: none. */
+const WARM_NODES = Config.String("SBX_WARM_NODES").pipe(Config.withDefault("1"))
+/** The size of such a node, in vCPUs. A default sandbox takes 4 of them. */
+const WARM_NODE_CPU = Config.String("SBX_WARM_NODE_CPU").pipe(Config.withDefault("16"))
 
 /** Nitro Sandboxes need Kubernetes 1.36 or later. */
 const KUBERNETES_VERSION = "1.37"
@@ -128,6 +134,7 @@ export default Alchemy.Stack(
         { apiGroups: [""], resources: ["namespaces"], verbs: ["get"] },
         { apiGroups: ["node.k8s.io"], resources: ["runtimeclasses"], verbs: ["get"] },
         { apiGroups: ["storage.k8s.io"], resources: ["storageclasses"], verbs: ["get"] },
+        { apiGroups: ["karpenter.sh"], resources: ["nodepools"], verbs: ["get", "list"] },
       ],
     })
     yield* manifest("UsersClusterRoleBinding", {
@@ -137,6 +144,53 @@ export default Alchemy.Stack(
       roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: group },
       subjects: [{ apiGroup: "rbac.authorization.k8s.io", kind: "Group", name: group }],
     })
+
+    // ---------------------------------------------------------------- the nodes sandboxes run on
+
+    // Graviton: an image built on an Apple Silicon machine runs there as it is, and a sandbox gets
+    // whole cores (on Intel and AMD nodes two sandboxes never share a core's two threads, which
+    // leaves them about half the vCPUs). All in one zone: a sandbox's disk lives in a zone, and it
+    // can only wake on a node there. A profile that builds for linux/amd64 lands on Auto Mode's own
+    // `general-purpose` pool instead.
+    const zone = network.availabilityZones[0]!
+    const nodes = (always?: { readonly cpus: string }) => ({
+      metadata: { labels },
+      spec: {
+        nodeClassRef: { group: "eks.amazonaws.com", kind: "NodeClass", name: "default" },
+        requirements: [
+          // Launched able to run Nitro Sandboxes. A node that comes for a waiting sandbox is anyway;
+          // one that is made ahead of time is only when the pool says so.
+          { key: "eks.amazonaws.com/nitro-sandbox", operator: "In", values: ["true"] },
+          { key: "kubernetes.io/arch", operator: "In", values: ["arm64"] },
+          { key: "kubernetes.io/os", operator: "In", values: ["linux"] },
+          { key: "karpenter.sh/capacity-type", operator: "In", values: ["on-demand"] },
+          // A node that is always there is a general purpose one, with 4 GiB to a vCPU: what a sandbox
+          // is given of memory is its own, so memory is what runs out. One that comes for the
+          // sandboxes waiting is whichever fits them.
+          { key: "eks.amazonaws.com/instance-category", operator: "In", values: always ? ["m"] : ["c", "m", "r"] },
+          { key: "eks.amazonaws.com/instance-generation", operator: "Gt", values: ["6"] },
+          { key: "topology.kubernetes.io/zone", operator: "In", values: [zone] },
+          ...(always ? [{ key: "eks.amazonaws.com/instance-cpu", operator: "In", values: [always.cpus] }] : []),
+        ],
+      },
+    })
+    // Nodes that come when sandboxes need them and go ten minutes after the last one left.
+    yield* manifest("Nodes", {
+      apiVersion: "karpenter.sh/v1",
+      kind: "NodePool",
+      metadata: { name: prefix, labels },
+      spec: { template: nodes(), disruption: { consolidationPolicy: "WhenEmpty", consolidateAfter: "10m" } },
+    })
+    // And the ones that stay: with one always there, a sandbox starts on a node that is up and has its image.
+    const warm = Number(yield* WARM_NODES)
+    if (warm > 0) {
+      yield* manifest("WarmNodes", {
+        apiVersion: "karpenter.sh/v1",
+        kind: "NodePool",
+        metadata: { name: `${prefix}-warm`, labels },
+        spec: { replicas: warm, limits: { nodes: warm + 1 }, template: nodes({ cpus: yield* WARM_NODE_CPU }) },
+      })
+    }
 
     // ---------------------------------------------------------------- in the account
 
@@ -158,7 +212,7 @@ export default Alchemy.Stack(
           {
             Effect: "Allow",
             Action: [
-              "ecr:DescribeImages", "ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer",
+              "ecr:DescribeRepositories", "ecr:DescribeImages", "ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer",
               "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload", "ecr:PutImage",
             ],
             Resource: [images.repositoryArn],

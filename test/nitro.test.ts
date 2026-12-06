@@ -78,7 +78,7 @@ describe("options and config.toml", () => {
     expect(() => nitro({})).toThrow("needs region")
     expect(resolveNitroOptions(REGION)).toMatchObject({
       cluster: "sbx", namespace: "sbx", runtimeClass: "isolated-sandbox", storageClass: "sbx", sidecarServiceAccount: "sbx-sidecar", ecrRepo: "sbx-images",
-      diskGiB: 30, platform: "linux/amd64", description: "AWS Nitro sbx/sbx (us-west-2)",
+      diskGiB: 30, platform: "linux/arm64", description: "AWS Nitro sbx/sbx (us-west-2)",
     })
     // Another app is another namespace, with its own names in the account.
     expect(resolveNitroOptions({ ...REGION, app: "team" })).toMatchObject({ namespace: "team", storageClass: "sbx-team", sidecarServiceAccount: "sbx-team-sidecar", ecrRepo: "sbx-team-images" })
@@ -153,7 +153,7 @@ describe("what a profile keeps in the AWS account", () => {
     const { fake, service } = await makeService()
     await create(service)
     expect(fake.dockerBuilds).toHaveLength(1)
-    expect([...fake.ecrImages]).toEqual([`sbx-images:sbx-${imageHash(IMAGE, "linux/amd64")}`])
+    expect([...fake.ecrImages]).toEqual([`sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`])
     expect(said.some((s) => s.includes("building the sandbox image on this machine"))).toBe(true)
     said = []
     await create(service, { name: "sbx-web" })
@@ -177,7 +177,7 @@ describe("a sandbox on the cluster", () => {
     expect(made.id).toMatch(/^nitro:pod:sbx-api:[0-9a-f]{8}$/)
 
     const pod = fake.the("pod", "sbx-api")!
-    expect(pod.spec).toMatchObject({ runtimeClassName: "isolated-sandbox", restartPolicy: "Never", automountServiceAccountToken: false, activeDeadlineSeconds: 86400, nodeSelector: { "kubernetes.io/arch": "amd64" } })
+    expect(pod.spec).toMatchObject({ runtimeClassName: "isolated-sandbox", restartPolicy: "Never", automountServiceAccountToken: false, activeDeadlineSeconds: 86400, nodeSelector: { "kubernetes.io/arch": "arm64" } })
     expect(pod.metadata.annotations).toEqual({ "karpenter.sh/do-not-disrupt": "true" })
     const [container] = pod.spec.containers
     expect(container.command).toEqual(["bash", "/run/sbx-nitro/launch.sh", "bash", "-c", "echo runner"])
@@ -187,6 +187,7 @@ describe("a sandbox on the cluster", () => {
     const disk = fake.the("pvc", "sbx-api-disk")!
     expect(disk.spec).toEqual({ accessModes: ["ReadWriteOncePod"], storageClassName: "sbx", resources: { requests: { storage: "30Gi" } } })
     expect(disk.metadata.annotations["sbxctl.dev/image"]).toBe(container.image)
+    expect(disk.metadata.annotations["sbxctl.dev/arch"]).toBe("arm64")
     expect(disk.metadata.annotations["sbxctl.dev/booted"]).toBeTruthy()
 
     // Nothing next to it holds a credential: nothing to fence, and nothing the setup owns was made.
@@ -237,7 +238,9 @@ describe("a sandbox on the cluster", () => {
     fake.onExec = (cmd) => ({ code: 0, stdout: `ran:${cmd}`, stderr: "" })
     expect((await run(made.exec("pwd"))).stdout).toBe("ran:pwd")
     expect((await run(made.sidecarExec("edge", "id"))).stdout).toBe("ran:id")
-    expect(fake.execs.at(-1)).toMatchObject({ pod: "sbx-api-edge", container: "sidecar" })
+    // A command in the sandbox runs in its filesystem on the disk; one in a sidecar, in that pod as it is.
+    expect(fake.execs.at(-2)).toMatchObject({ pod: "sbx-api", command: "pwd", inSandbox: true })
+    expect(fake.execs.at(-1)).toMatchObject({ pod: "sbx-api-edge", container: "sidecar", inSandbox: false })
   })
 
   test("ssh reaches it through the cluster's own port-forward, on this machine only", async () => {
@@ -260,15 +263,19 @@ describe("a sandbox on the cluster", () => {
 
     const snapshot = await run(made.snapshot)
     expect(snapshot).toBe("nitro:disk:sbx-api-disk")
-    expect(fake.execs.at(-1)).toMatchObject({ pod: "sbx-api", command: "bash /run/sbx-nitro/launch.sh --save" })
+    expect(fake.execs.at(-1)).toMatchObject({ pod: "sbx-api", command: "sync", inSandbox: true })
     await run(made.terminate)
     expect(fake.names("pod")).toEqual([])
     expect([fake.names("service"), fake.names("secret"), fake.names("networkpolicy"), fake.names("configmap")]).toEqual([[], [], [], []])
     expect(fake.names("pvc")).toEqual(["sbx-api-disk"])
     expect(await run(service.find(made.id))).toBeNull()
 
-    // Waking builds nothing and makes no disk: the one it has says which image it runs.
-    const woken = await create(service, { image: { snapshot } })
+    // Waking builds nothing and makes no disk: the one it has says which image it runs, and for
+    // which kind of machine, whatever this machine would build for.
+    const elsewhere = (await makeService({ ...REGION, platform: "linux/amd64" }, fake)).service
+    const woken = await create(elsewhere, { image: { snapshot }, spec: GUARDED })
+    expect(fake.the("pod", "sbx-api")!.spec.nodeSelector).toEqual({ "kubernetes.io/arch": "arm64" })
+    expect(fake.the("pod", "sbx-api-edge")!.spec.nodeSelector).toEqual({ "kubernetes.io/arch": "arm64" })
     expect(fake.dockerBuilds).toHaveLength(1)
     expect(fake.the("pod", "sbx-api")!.spec.containers[0].image).toBe(image)
     expect(woken.id).not.toBe(made.id)
@@ -349,6 +356,7 @@ describe("sbx doctor on a setup", () => {
       "ok runtime class isolated-sandbox",
       "ok storage class sbx",
       "ok service account sbx-sidecar",
+      "ok nodes for linux/arm64: sbx, sbx-warm (always on: sbx-warm)",
       "ok ECR repository sbx-images",
       "ok network policies are enforced",
       "ok Docker, to build sandbox images on this machine",
@@ -371,6 +379,12 @@ describe("sbx doctor on a setup", () => {
       "Docker: start Docker: a sandbox image is built on this machine the first time it is used",
     ])
     expect(missing.findings.find((f) => f.level === "info")?.label).toContain("could not confirm the cluster enforces them")
+
+    // An image no node pool starts nodes for: said before a sandbox waits for a node that never comes.
+    const other = fixes((await doctor(() => {}, { ...REGION, platform: "linux/amd64" })).findings)
+    expect(other).toEqual([])
+    const none = await doctor((fake) => (fake.objects.delete("nodepool//sbx"), fake.objects.delete("nodepool//sbx-warm")))
+    expect(fixes(none.findings)[0]).toContain("nodes for linux/arm64: no node pool of this cluster starts arm64 nodes")
 
     // Without the cluster, or without a way in, there is nothing more to look at.
     expect(fixes((await doctor(() => {}, { ...REGION, cluster: "elsewhere" })).findings)[0]).toContain("EKS cluster elsewhere: ")

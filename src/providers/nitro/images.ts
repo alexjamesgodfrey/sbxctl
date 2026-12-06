@@ -10,8 +10,8 @@ import type { AwsServices } from "./aws.ts"
 import type { NitroConfig, NitroTransport } from "./types.ts"
 
 export interface ImageBuilder {
-  /** The image's URI in the registry, building and pushing it first if it isn't there. */
-  readonly ensure: (spec: ImageSpec, announce: (message: string) => void) => Promise<string>
+  /** The image's URI in the registry for `platform` ("linux/arm64"), building and pushing it first if it isn't there. */
+  readonly ensure: (spec: ImageSpec, platform: string, announce: (message: string) => void) => Promise<string>
 }
 
 export const dockerfileOf = (spec: ImageSpec): string => [`FROM ${spec.base}`, ...orderedSteps(spec).flatMap((s) => s.commands)].join("\n") + "\n"
@@ -31,10 +31,10 @@ export const createImageBuilder = (config: NitroConfig, aws: AwsServices, transp
     if (done.code !== 0) throw new SbxError({ message: `docker ${what} failed: ${lastLines(done.stderr, 5) || `exit ${done.code}`}` })
   }
 
-  const build = async (spec: ImageSpec, announce: (message: string) => void) => {
+  const build = async (spec: ImageSpec, platform: string, announce: (message: string) => void) => {
     const { account } = await aws.accountId()
     const registry = `${account}.dkr.ecr.${config.region}.amazonaws.com`
-    const tag = `sbx-${imageHash(spec, config.platform)}`
+    const tag = `sbx-${imageHash(spec, platform)}`
     const uri = `${registry}/${config.ecrRepo}:${tag}`
     const there = await aws.awsJson(["ecr", "describe-images", "--repository-name", config.ecrRepo, "--image-ids", `imageTag=${tag}`]).then(
       () => true,
@@ -49,7 +49,7 @@ export const createImageBuilder = (config: NitroConfig, aws: AwsServices, transp
     )
     if (there) return uri
     announce(`building the sandbox image on this machine and pushing it to ECR (${tag}; once per image)`)
-    await docker("build", ["build", "--platform", config.platform, "-t", uri, "-"], { input: dockerfileOf(spec), timeoutMs: 3_600_000 })
+    await docker("build", ["build", "--platform", platform, "-t", uri, "-"], { input: dockerfileOf(spec), timeoutMs: 3_600_000 })
     const password = await aws.awsText(["ecr", "get-login-password"])
     await docker("login", ["login", "--username", "AWS", "--password-stdin", registry], { input: `${password}\n`, timeoutMs: 60_000 })
     await docker("push", ["push", uri], { timeoutMs: 3_600_000 })
@@ -57,11 +57,11 @@ export const createImageBuilder = (config: NitroConfig, aws: AwsServices, transp
   }
 
   return {
-    ensure: (spec, announce) => {
-      const hash = imageHash(spec, config.platform)
+    ensure: (spec, platform, announce) => {
+      const hash = imageHash(spec, platform)
       const running = building.get(hash)
       if (running) return running
-      const work = build(spec, announce).catch((cause) => {
+      const work = build(spec, platform, announce).catch((cause) => {
         building.delete(hash)
         throw cause
       })

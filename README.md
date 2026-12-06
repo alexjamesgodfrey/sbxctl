@@ -1075,8 +1075,9 @@ on an EKS Auto Mode cluster. With Modal and exe.dev you sign in and run `sbx up`
 to be there first, and sbx keeps the two apart:
 
 **The setup** is what stays when no sandbox runs: the cluster and, in it, a namespace, a StorageClass
-for the sandboxes' disks and a service account for AWS edges; in the account, an ECR repository for
-images. It is made once per account and region. The recommended one is [infra/nitro](infra/nitro), an
+for the sandboxes' disks, a service account for AWS edges and the node pools sandboxes run on (Graviton
+nodes, one of them always on); in the account, an ECR repository for images. It is made once per
+account and region. The recommended one is [infra/nitro](infra/nitro), an
 [Alchemy](https://alchemy.run) stack:
 
 ```sh
@@ -1099,7 +1100,7 @@ region = "us-west-2"
 # sidecar_service_account = "sbx-sidecar"
 # ecr_repo = "sbx-images"
 # disk_gib = 30                  # a new sandbox's disk
-# platform = "linux/amd64"       # or "linux/arm64": what images are built for, and the nodes they run on
+# platform = "linux/arm64"       # or "linux/amd64": what images are built for, and the nodes they run on
 # kubeconfig = "~/.kube/config"  # to reach the cluster your own way; without it sbx signs in with the AWS credential
 # kube_context = ""
 ```
@@ -1110,13 +1111,13 @@ region = "us-west-2"
 
 | | On AWS Nitro |
 | --- | --- |
-| `sbx up` of a new sandbox | a pod on a new encrypted EBS volume. Its image is built with Docker on this machine and pushed to ECR, once per image. The first pod on an idle cluster waits for a node |
-| `sbx sleep`, and a sandbox sleeping by itself | the pod is removed and the volume stays: a sleeping sandbox costs its volume |
-| `sbx up` of one that sleeps | a new pod on the same volume |
+| `sbx up` of a new sandbox | a pod on a new encrypted EBS volume, in about half a minute on the node the setup keeps on. Its image is built with Docker on this machine and pushed to ECR, once per image. When that node is full, the next sandbox waits a minute or two for another |
+| `sbx sleep`, and a sandbox sleeping by itself | the pod is removed and the volume stays, in under ten seconds: a sleeping sandbox costs its volume |
+| `sbx up` of one that sleeps | a new pod on the same volume, in about twenty seconds |
 | `sbx rm` | the volume is removed, with everything else of the sandbox |
 | Lifetime | `timeout_hours`, as on Modal: the pod is ended then, and the sandbox is asleep |
 | Snapshots | one, the volume itself (as a VM is on exe.dev): `keep_snapshots` has nothing to keep |
-| What a sleep keeps | `/work`, `/root`, `/home`, `/opt`, `/usr/local`, Docker's and Tailscale's state, logs, and the accounts made in the sandbox. The rest of the filesystem comes from the image again: a package installed with `apt` is gone after a sleep, so put those in `[sandbox] image` |
+| What a sleep keeps | the whole filesystem, as on Modal and exe.dev: the sandbox runs on its image with everything written since kept on the volume. Only `/run` starts empty, as after a boot |
 | Runtime | always a VM, so Docker works |
 
 Credentials stay outside the sandbox the same way as on Modal:
@@ -1133,13 +1134,12 @@ Credentials stay outside the sandbox the same way as on Modal:
 - **SSH**: a sandbox has no address on the internet, and the setup has no load balancer. `sbx ssh` and
   the forwarder go through `kubectl port-forward`, signed in to the cluster as you.
 
-The machine that runs sbx needs `aws`, `kubectl`, `docker` (to build images) and `openssl`.
+The machine that runs sbx needs `aws`, `kubectl`, `docker` (to build images) and `openssl`. Images are
+built for `linux/arm64`, which an Apple Silicon machine does without emulation; `platform =
+"linux/amd64"` builds for Intel and AMD nodes instead, which Auto Mode starts when a sandbox needs one.
 
 Not on AWS Nitro: public tunnels, and confidential mode (`confidential-sandbox` denies the `exec` sbx
 boots a sandbox with). ECS and plain EC2 can run Nitro Sandboxes too; this provider is for EKS only.
-
-So far this provider has run against a cluster in memory only ([test/fake-nitro.ts](test/fake-nitro.ts)),
-and the stack has been type-checked, not deployed. Expect to fix things on the first real `sbx up`.
 
 ## Setup
 

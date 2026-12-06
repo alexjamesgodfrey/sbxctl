@@ -23,7 +23,8 @@ export interface FakeNitro {
   readonly forwards: Array<ReadonlyArray<string>>
   readonly calls: Array<{ cmd: string; args: ReadonlyArray<string>; input?: string }>
   /** Commands run in pods, in order. */
-  readonly execs: Array<{ pod: string; container: string; command: string; stdin?: string }>
+  /** `inSandbox`: run in the sandbox's own filesystem, not the pod's. */
+  readonly execs: Array<{ pod: string; container: string; command: string; inSandbox: boolean; stdin?: string }>
   dockerRunning: boolean
   /** What a new pod's phase is: "Pending" keeps it from ever running. */
   newPodPhase: "Running" | "Pending"
@@ -43,9 +44,9 @@ const flag = (args: ReadonlyArray<string>, name: string): string | undefined => 
 
 const KINDS: Record<string, string> = {
   pod: "pod", pods: "pod", pvc: "pvc", persistentvolumeclaim: "pvc", service: "service", secret: "secret", configmap: "configmap",
-  networkpolicy: "networkpolicy", namespace: "namespace", runtimeclass: "runtimeclass", storageclass: "storageclass", serviceaccount: "serviceaccount",
+  networkpolicy: "networkpolicy", namespace: "namespace", "nodepools.karpenter.sh": "nodepool", nodepool: "nodepool", runtimeclass: "runtimeclass", storageclass: "storageclass", serviceaccount: "serviceaccount",
 }
-const CLUSTER_WIDE = new Set(["namespace", "runtimeclass", "storageclass"])
+const CLUSTER_WIDE = new Set(["namespace", "runtimeclass", "storageclass", "nodepool"])
 
 export const fakeNitro = (): FakeNitro => {
   const account = "123456789012"
@@ -65,6 +66,12 @@ export const fakeNitro = (): FakeNitro => {
   put({ kind: "StorageClass", metadata: { name: "sbx" }, provisioner: "ebs.csi.eks.amazonaws.com" })
   put({ kind: "ServiceAccount", metadata: { name: "sbx-sidecar", namespace: "sbx" } })
   put({ kind: "ConfigMap", metadata: { name: "amazon-vpc-cni", namespace: "kube-system" }, data: { "enable-network-policy-controller": "true" } })
+  const pool = (name: string, arch: string, more: KubeObject = {}) =>
+    put({ kind: "NodePool", metadata: { name }, spec: { ...more, template: { spec: { requirements: [{ key: "kubernetes.io/arch", operator: "In", values: [arch] }] } } } })
+  pool("general-purpose", "amd64")
+  put({ kind: "NodePool", metadata: { name: "system" }, spec: { template: { spec: { taints: [{ key: "CriticalAddonsOnly", effect: "NoSchedule" }], requirements: [{ key: "kubernetes.io/arch", operator: "In", values: ["amd64", "arm64"] }] } } } })
+  pool("sbx", "arm64")
+  pool("sbx-warm", "arm64", { replicas: 1 })
 
   const state: FakeNitro = {
     account,
@@ -123,10 +130,12 @@ export const fakeNitro = (): FakeNitro => {
     if (svc === "sts" && op === "get-caller-identity") return ok(JSON.stringify({ Account: account, Arn: `arn:aws:iam::${account}:user/tester` }))
 
     if (svc === "eks") {
-      const cluster = state.clusters.get(flag(args, "--name") ?? "")
+      const cluster = state.clusters.get(flag(args, "--name") ?? flag(args, "--cluster-name") ?? "")
       if (!cluster) return err("An error occurred (ResourceNotFoundException) when calling the DescribeCluster operation: No cluster found")
-      if (op === "update-kubeconfig") return ok("Added new context\n")
-      if (op === "describe-cluster") return ok(JSON.stringify({ cluster: { status: cluster.status, version: cluster.version, identity: { oidc: { issuer: cluster.oidcIssuer } } } }))
+      if (op === "get-token") return ok(JSON.stringify({ status: { token: "k8s-aws-v1.fake" } }))
+      if (op === "describe-cluster") {
+        return ok(JSON.stringify({ cluster: { status: cluster.status, version: cluster.version, endpoint: "https://FAKE.gr7.us-west-2.eks.amazonaws.com", certificateAuthority: { data: "RkFLRQ==" }, identity: { oidc: { issuer: cluster.oidcIssuer } } } }))
+      }
     }
 
     if (svc === "ecr") {
@@ -216,7 +225,7 @@ export const fakeNitro = (): FakeNitro => {
     if (op === "get") {
       const kind = KINDS[args[1]!.toLowerCase()] ?? args[1]!.toLowerCase()
       const output = flag(args, "-o") ?? ""
-      if (selector) return ok(JSON.stringify({ kind: "List", items: matching(kind).map(([, o]) => o) }))
+      if (selector || !args[2] || args[2].startsWith("-")) return ok(JSON.stringify({ kind: "List", items: matching(kind).map(([, o]) => o) }))
       const name = args[2]!
       const found = objects.get(key(kind, name, ns))
       if (!found) return notFound(kind, name)
@@ -245,9 +254,10 @@ export const fakeNitro = (): FakeNitro => {
 
     if (op === "exec") {
       const pod = args[args.indexOf("-i") + 1]!
-      const command = args[args.indexOf("--") + 3] ?? ""
+      const command = args.at(-1) ?? ""
+      const inSandbox = args.includes("--in")
       if (objects.get(key("pod", pod, ns))?.status?.phase !== "Running") return err(`pod "${pod}" is not running`)
-      state.execs.push({ pod, container: flag(args, "-c") ?? "", command, ...(input !== undefined ? { stdin: input } : {}) })
+      state.execs.push({ pod, container: flag(args, "-c") ?? "", command, inSandbox, ...(input !== undefined ? { stdin: input } : {}) })
       const done = state.onExec?.(command, input) ?? ok()
       if (done.stdout) onStdout?.(done.stdout)
       return done

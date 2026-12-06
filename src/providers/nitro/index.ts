@@ -3,8 +3,8 @@
  * (`runtimeClassName: isolated-sandbox`) on an EKS Auto Mode cluster.
  *
  * The provider and its setup are two things. The setup is whatever stays when no sandbox runs:
- * the cluster and, in it, a namespace, a StorageClass and a service account; in the account, an
- * image repository. It is made once, by infra/nitro (an Alchemy stack) or any other way, and the
+ * the cluster and, in it, a namespace, a StorageClass, a service account and the node pools
+ * sandboxes run on; in the account, an image repository. It is made once, by infra/nitro (an Alchemy stack) or any other way, and the
  * provider only uses it: `sbx doctor` says what is missing. The provider makes what belongs to one
  * sandbox (cluster.ts) and keeps a profile's secrets and registry in the account (aws.ts).
  *
@@ -12,7 +12,6 @@
  *
  * What differs from Modal, by what AWS offers:
  * - A sandbox's disk is its one snapshot (as a VM is on exe.dev): `keep_snapshots` keeps nothing.
- *   What is on the disk is a list of directories (guest/launch.sh), not the whole filesystem.
  * - Images are built with Docker on this machine.
  * - A connect token leads through `kubectl port-forward`, on this machine's loopback: there is
  *   no address on the internet for a sandbox, and none to set up.

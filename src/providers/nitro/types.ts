@@ -34,7 +34,8 @@ export interface NitroOptions {
   readonly ecrRepo?: string
   /** The size of a new sandbox's disk. Default 30. */
   readonly diskGiB?: number
-  /** What images are built for, and so which nodes run them. Default "linux/amd64". */
+  /** What images are built for, and so which nodes run them. Default "linux/arm64": the nodes of
+   * the recommended setup, and what an Apple Silicon machine builds without emulation. */
   readonly platform?: string
   /** A kubeconfig to use as it is. Without it, the provider keeps one of its own for the cluster,
    * signed in with the AWS credential. */
@@ -79,7 +80,7 @@ export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => 
   }
   const diskGiB = options.diskGiB ?? 30
   if (!Number.isInteger(diskGiB) || diskGiB < 1) refuse(`diskGiB must be a positive integer, not ${JSON.stringify(options.diskGiB)}`)
-  const platform = options.platform || "linux/amd64"
+  const platform = options.platform || "linux/arm64"
   if (!/^linux\/(amd64|arm64)$/.test(platform)) refuse(`platform is "linux/amd64" or "linux/arm64", not ${JSON.stringify(platform)}`)
   const cluster = options.cluster || "sbx"
   const namespace = named("namespace", options.namespace, app)
@@ -127,11 +128,13 @@ const forward = async (command: string, args: ReadonlyArray<string>): Promise<nu
   // would end kubectl at its next line.
   const log = join(dir, `forward-${process.pid}-${++forwards}.log`)
   const fd = openSync(log, "w", 0o600)
-  const child = spawn(command, [...args], { stdio: ["ignore", fd, fd] })
+  // It ends when this process does, however that is: ssh ends its ProxyCommand with a signal,
+  // which leaves no moment to stop a child. So a shell next to it watches for this process.
+  const watched = '"$@" & child=$!; trap "kill $child 2>/dev/null" TERM INT HUP; while kill -0 $PPID 2>/dev/null && kill -0 $child 2>/dev/null; do sleep 1; done; kill $child 2>/dev/null'
+  const child = spawn("sh", ["-c", watched, "sh", command, ...args], { stdio: ["ignore", fd, fd] })
   closeSync(fd)
   child.unref()
   const stop = () => void child.kill()
-  process.once("exit", stop)
   const state = { ended: "" }
   child.once("error", (e) => (state.ended ||= String(e)))
   child.once("exit", (code) => (state.ended ||= `exit ${code}`))

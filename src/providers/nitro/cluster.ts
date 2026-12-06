@@ -8,10 +8,11 @@
  * repository are expected to be there (`doctor` says which are not), and are never made here.
  *
  * A sandbox's disk outlives its pods, and is its one snapshot: sleeping removes the pod, waking
- * starts a new one on the same disk. Only `sbx rm` removes the disk.
+ * starts a new one on the same disk. Only `sbx rm` removes the disk. The disk holds everything the
+ * sandbox wrote on top of its image, anywhere in its filesystem (guest/launch.sh).
  */
 import { randomBytes } from "node:crypto"
-import { existsSync, mkdirSync } from "node:fs"
+import { existsSync, mkdirSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { STATE_DIR } from "../../core/host.ts"
 import type { ExecResult, Finding, SidecarSpec } from "../../core/plugin.ts"
@@ -36,12 +37,18 @@ export interface Running {
 const SANDBOX = "sbxctl.dev/sandbox"
 const ROLE = "sbxctl.dev/role"
 const BOOT = "sbxctl.dev/boot"
-/** On a disk: the image its sandbox runs, and that a sandbox has run on it. */
+/** On a disk: the image its sandbox runs and the machine that image is for, and that a sandbox has run on it. */
 const IMAGE = "sbxctl.dev/image"
+const ARCH = "sbxctl.dev/arch"
 const BOOTED = "sbxctl.dev/booted"
 const EGRESS_IMAGE = "public.ecr.aws/docker/library/python:3.12-slim-bookworm"
 /** A pod that has not been given a node for this long was left by an sbx that was stopped. */
 const ABANDONED_PENDING_MS = 600_000
+const IN_SANDBOX = ["bash", "/run/sbx-nitro/launch.sh", "--in"]
+/** How long a sign-in token for the cluster is used: ten of the fifteen minutes it is good for. */
+const TOKEN_KEPT_MS = 600_000
+/** The pods next to a sandbox keep nothing: stopping one doesn't wait for it to finish anything. */
+const GONE_AT_ONCE = 1
 const IMAGE_TROUBLE = new Set(["ErrImagePull", "ImagePullBackOff", "InvalidImageName", "CreateContainerConfigError", "CreateContainerError"])
 
 const fail = (message: string) => new SbxError({ message })
@@ -50,26 +57,47 @@ const k8sName = (raw: string) => raw.toLowerCase().replace(/[^a-z0-9-]+/g, "-").
 
 export const createCluster = (config: NitroConfig, aws: AwsServices, images: ImageBuilder, transport: NitroTransport) => {
   const ns = config.namespace
-  const arch = config.platform.split("/")[1]!
 
   // ---------------------------------------------------------------- kubectl
 
-  /** The provider's own kubeconfig for the cluster: the AWS credential is the only one a person brings. */
-  const ownKubeconfig = join(STATE_DIR, "nitro", `${config.region}-${config.cluster}.kubeconfig`)
-  let written: Promise<void> | undefined
-  const writeKubeconfig = () =>
-    (written = (async () => {
-      mkdirSync(join(STATE_DIR, "nitro"), { recursive: true, mode: 0o700 })
-      await aws.awsText(["eks", "update-kubeconfig", "--name", config.cluster, "--kubeconfig", ownKubeconfig])
-    })().catch((cause) => {
-      written = undefined
-      throw cause
-    }))
+  /**
+   * The provider's own way in to the cluster, so that the AWS credential is the only one a person
+   * brings: a kubeconfig, and next to it the token that credential signs in with. A token is good
+   * for fifteen minutes; one is kept for ten, for every sbx on this machine, because asking AWS for
+   * one on each kubectl call costs most of a second.
+   */
+  const own = join(STATE_DIR, "nitro", `${config.region}-${config.cluster}`)
+  const ownKubeconfig = `${own}.kubeconfig`
+  const tokenFile = `${own}.token`
+  const writeKubeconfig = async () => {
+    const { cluster } = await aws.awsJson<{ cluster?: { endpoint?: string; certificateAuthority?: { data?: string } } }>(["eks", "describe-cluster", "--name", config.cluster])
+    if (!cluster?.endpoint || !cluster.certificateAuthority?.data) throw fail(`EKS cluster ${config.cluster} has no address yet`)
+    mkdirSync(join(STATE_DIR, "nitro"), { recursive: true, mode: 0o700 })
+    const kubeconfig = {
+      apiVersion: "v1",
+      kind: "Config",
+      "current-context": "sbx",
+      clusters: [{ name: "sbx", cluster: { server: cluster.endpoint, "certificate-authority-data": cluster.certificateAuthority.data } }],
+      users: [{ name: "sbx", user: { tokenFile } }],
+      contexts: [{ name: "sbx", context: { cluster: "sbx", user: "sbx" } }],
+    }
+    writeFileSync(ownKubeconfig, JSON.stringify(kubeconfig), { mode: 0o600 })
+  }
+  let signingIn: Promise<void> | undefined
+  const signIn = () =>
+    (signingIn ??= (async () => {
+      if (!existsSync(ownKubeconfig)) await writeKubeconfig()
+      if (existsSync(tokenFile) && Date.now() - statSync(tokenFile).mtimeMs < TOKEN_KEPT_MS) return
+      const made = await aws.awsJson<{ status?: { token?: string } }>(["eks", "get-token", "--cluster-name", config.cluster])
+      if (!made.status?.token) throw fail(`aws eks get-token gave no token for ${config.cluster}`)
+      writeFileSync(`${tokenFile}.${process.pid}`, made.status.token, { mode: 0o600 })
+      renameSync(`${tokenFile}.${process.pid}`, tokenFile)
+    })().finally(() => (signingIn = undefined)))
   const kubeFlags = async (): Promise<string[]> => {
     if (config.kubeconfig || config.kubeContext) {
       return [...(config.kubeconfig ? ["--kubeconfig", config.kubeconfig] : []), ...(config.kubeContext ? ["--context", config.kubeContext] : [])]
     }
-    if (!existsSync(ownKubeconfig)) await (written ?? writeKubeconfig())
+    await signIn()
     return ["--kubeconfig", ownKubeconfig]
   }
 
@@ -97,8 +125,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
   const apply = (what: string, objects: ReadonlyArray<KubeObject>) =>
     kube(what, ["apply", "-f", "-"], { input: JSON.stringify({ apiVersion: "v1", kind: "List", items: objects }) })
 
+  /** A command in a pod. A sandbox's own runs in the sandbox's filesystem (guest/launch.sh), not the pod's. */
   const execIn = (podName: string, container: string, command: string, options: ExecOptions = {}): Promise<ExecResult> =>
-    kubectl(["exec", "-i", podName, "-c", container, "--", "bash", "-c", command], {
+    kubectl(["exec", "-i", podName, "-c", container, "--", ...(container === "sandbox" ? IN_SANDBOX : []), "bash", "-c", command], {
       ...(options.stdin !== undefined ? { input: options.stdin } : {}),
       ...(options.onStdout ? { onStdout: options.onStdout } : {}),
       timeoutMs: (options.timeoutSeconds ?? 120) * 1000,
@@ -113,7 +142,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
   })
 
   /** What every pod of a sandbox has: its own microVM, an end, and no token for the cluster's API. */
-  const podSpec = (lifetimeSeconds: number, more: KubeObject): KubeObject => ({
+  const podSpec = (arch: string, lifetimeSeconds: number, more: KubeObject): KubeObject => ({
     runtimeClassName: config.runtimeClass,
     restartPolicy: "Never",
     automountServiceAccountToken: false,
@@ -124,7 +153,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
   /** Auto Mode moves pods to pack nodes tighter. A pod that is not restarted must stay where it is. */
   const STAY = { "karpenter.sh/do-not-disrupt": "true" }
 
-  const sidecarObjects = async (pod: string, side: SidecarSpec, image: string, lifetimeSeconds: number): Promise<KubeObject[]> => {
+  const sidecarObjects = async (pod: string, side: SidecarSpec, image: string, arch: string, lifetimeSeconds: number): Promise<KubeObject[]> => {
     const name = `${pod}-${k8sName(side.name)}`
     const values: Record<string, string> = { ...(side.env ?? {}) }
     for (const secret of side.secrets ?? []) Object.assign(values, await aws.readSecret(secret))
@@ -139,7 +168,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         apiVersion: "v1",
         kind: "Pod",
         metadata: { ...meta(name, pod, "sidecar", { "sbxctl.dev/pod": name }), annotations: STAY },
-        spec: podSpec(lifetimeSeconds, {
+        spec: podSpec(arch, lifetimeSeconds, {
+          terminationGracePeriodSeconds: GONE_AT_ONCE,
           ...(side.identityToken ? { serviceAccountName: config.sidecarServiceAccount } : {}),
           containers: [
             {
@@ -160,7 +190,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
   /** The egress proxy, and the certificate the sandbox is to trust. The rules' secrets and the
    * certificate authority's key go to the proxy's pod only. */
-  const egressObjects = async (pod: string, request: CreateRequest, lifetimeSeconds: number) => {
+  const egressObjects = async (pod: string, request: CreateRequest, arch: string, lifetimeSeconds: number) => {
     const name = `${pod}-egress`
     const routes = await aws.resolveEgressRoutes(request.spec.egress)
     const ca = generateEphemeralCa(`${pod} egress`)
@@ -177,7 +207,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         apiVersion: "v1",
         kind: "Pod",
         metadata: { ...meta(name, pod, "egress", { "sbxctl.dev/pod": name }), annotations: STAY },
-        spec: podSpec(lifetimeSeconds, {
+        spec: podSpec(arch, lifetimeSeconds, {
+          terminationGracePeriodSeconds: GONE_AT_ONCE,
           containers: [
             {
               name: "egress",
@@ -248,6 +279,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const first = "spec" in request.image
     let disk = diskOf(pod)
     let image: string
+    // Its pods run where its image runs: a sandbox made for another kind of machine stays on that kind.
+    let arch = config.platform.split("/")[1]!
     if ("snapshot" in request.image) {
       const parsed = parseSnapshotId(request.image.snapshot)
       if (!parsed) throw fail(`${request.image.snapshot} is not a disk of the nitro provider: wake this sandbox with the provider it was made with`)
@@ -256,8 +289,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       if (!claim) throw fail(`the disk of ${request.name} (${disk}) is gone from ${config.description}`)
       image = claim.metadata?.annotations?.[IMAGE] ?? ""
       if (!image) throw fail(`disk ${disk} does not say which image its sandbox runs`)
+      arch = claim.metadata?.annotations?.[ARCH] ?? arch
     } else {
-      image = await images.ensure(request.image.spec, announce)
+      image = await images.ensure(request.image.spec, `linux/${arch}`, announce)
       const claim = await get("pvc", disk)
       if (claim?.metadata?.annotations?.[BOOTED]) {
         throw fail(
@@ -271,7 +305,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         {
           apiVersion: "v1",
           kind: "PersistentVolumeClaim",
-          metadata: { name: disk, namespace: ns, labels: { "sbxctl.dev/app": config.app, "sbxctl.dev/disk-of": pod }, annotations: { [IMAGE]: image } },
+          metadata: { name: disk, namespace: ns, labels: { "sbxctl.dev/app": config.app, "sbxctl.dev/disk-of": pod }, annotations: { [IMAGE]: image, [ARCH]: arch } },
           spec: { accessModes: ["ReadWriteOncePod"], storageClassName: config.storageClass, resources: { requests: { storage: `${config.diskGiB}Gi` } } },
         },
       ])
@@ -279,11 +313,11 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
     const boot = randomBytes(4).toString("hex")
     try {
-      const sidecarImages = await Promise.all(spec.sidecars.map((side) => images.ensure(side.image, announce)))
+      const sidecarImages = await Promise.all(spec.sidecars.map((side) => images.ensure(side.image, `linux/${arch}`, announce)))
       // The pods next to it end shortly after it would at the latest, with or without an sbx to stop them.
       const lifetime = request.timeoutSeconds > 0 ? request.timeoutSeconds + 600 : 0
-      const sidecars = await Promise.all(spec.sidecars.map((side, i) => sidecarObjects(pod, side, sidecarImages[i]!, lifetime)))
-      const egress = spec.egress.length ? await egressObjects(pod, request, lifetime) : null
+      const sidecars = await Promise.all(spec.sidecars.map((side, i) => sidecarObjects(pod, side, sidecarImages[i]!, arch, lifetime)))
+      const egress = spec.egress.length ? await egressObjects(pod, request, arch, lifetime) : null
       const next = [...sidecars.flat(), ...(egress?.objects ?? [])]
       const companions = next.filter((o) => o.kind === "Pod").map((o) => String(o.metadata.name))
 
@@ -313,14 +347,14 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           apiVersion: "v1",
           kind: "Pod",
           metadata: { ...meta(pod, pod, "sandbox", { [BOOT]: boot }), annotations: STAY },
-          spec: podSpec(request.timeoutSeconds, {
+          spec: podSpec(arch, request.timeoutSeconds, {
             containers: [
               {
                 name: "sandbox",
                 image,
                 command: ["bash", "/run/sbx-nitro/launch.sh", ...request.command],
                 env: Object.entries(spec.env).map(([name, value]) => ({ name, value })),
-                // Root in its own microVM, not on the node: what mounting the disk's directories and Docker need.
+                // Root in its own microVM, not on the node: what layering its filesystem over the disk and Docker need.
                 securityContext: { privileged: true },
                 resources: { requests: resources, limits: resources },
                 volumeMounts: [
@@ -358,9 +392,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     return found?.status?.phase === "Running" && found.metadata?.labels?.[BOOT] === boot
   }
 
-  /** The disk is the snapshot: all there is to do is to write to it what is not there yet. */
+  /** The disk is the snapshot: all there is to do is to write to it what is still in memory. */
   const snapshot = async ({ pod }: Running) => {
-    const saved = await execIn(pod, "sandbox", "bash /run/sbx-nitro/launch.sh --save", { timeoutSeconds: 120 })
+    const saved = await execIn(pod, "sandbox", "sync", { timeoutSeconds: 120 })
     if (saved.code !== 0) throw fail(`writing ${pod}'s disk: ${lastLine(saved.stderr || saved.stdout) || `exit ${saved.code}`}`)
     return snapshotId(diskOf(pod))
   }
@@ -432,6 +466,23 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         ? { level: "ok", label: "network policies are enforced" }
         : { level: "info", label: "network policies: could not confirm the cluster enforces them. Where it doesn't, any pod in the cluster can reach a sandbox's sidecars and egress proxy (infra/nitro turns them on)" }
     }
+    // A sandbox whose image no node pool starts nodes for would wait for one until it gives up.
+    const arch = config.platform.split("/")[1]!
+    const nodes = async (): Promise<Finding> => {
+      const listed = await kubectl(["get", "nodepools.karpenter.sh", "-o", "json"], { namespaced: false })
+      if (listed.code !== 0) return { level: "info", label: `nodes for ${config.platform}: could not look at the cluster's node pools` }
+      const pools = ((JSON.parse(listed.stdout) as { items?: ReadonlyArray<KubeObject> }).items ?? []).filter((pool) => {
+        const template = pool.spec?.template?.spec ?? {}
+        // A pool with a taint is for pods that say they bear it: the cluster's own, not a sandbox's.
+        if (template.taints?.length) return false
+        const wanted = ((template.requirements ?? []) as ReadonlyArray<KubeObject>).find((r) => r.key === "kubernetes.io/arch")
+        return !wanted || (wanted.operator === "In" && (wanted.values as string[]).includes(arch))
+      })
+      const always = pools.filter((pool) => pool.spec?.replicas > 0).map((pool) => pool.metadata.name)
+      return pools.length
+        ? { level: "ok", label: `nodes for ${config.platform}: ${pools.map((pool) => pool.metadata.name).join(", ")}${always.length ? ` (always on: ${always.join(", ")})` : " (none always on: the first sandbox waits for one)"}` }
+        : { level: "fix", label: `nodes for ${config.platform}`, fix: `no node pool of this cluster starts ${arch} nodes, so a sandbox would wait for one until it gives up. infra/nitro makes one; or build for what the cluster has: [nitro] platform` }
+    }
     const repository = async (): Promise<Finding> =>
       aws.awsJson(["ecr", "describe-repositories", "--repository-names", config.ecrRepo]).then(
         (): Finding => ({ level: "ok", label: `ECR repository ${config.ecrRepo}` }),
@@ -446,6 +497,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         piece(`runtime class ${config.runtimeClass}`, "runtime_class", ["runtimeclass", config.runtimeClass], false),
         piece(`storage class ${config.storageClass}`, "storage_class", ["storageclass", config.storageClass], false),
         piece(`service account ${config.sidecarServiceAccount}`, "sidecar_service_account", ["serviceaccount", config.sidecarServiceAccount], true),
+        nodes(),
         repository(),
         enforced(),
         builder(),
