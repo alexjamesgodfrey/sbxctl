@@ -49,7 +49,7 @@ const split = (argv: string[]): Parsed => {
 }
 
 // Not about one provider of a profile: `--provider` given to one of these is refused, never passed over.
-const NO_PROVIDER = new Set(["skill", "version", "--version", "tui", "trust", "config", "commands", "ls", "profile", "doorman", "state", "uninstall"])
+const NO_PROVIDER = new Set(["skill", "version", "--version", "tui", "trust", "config", "commands", "ls", "profile", "doorman", "state", "uninstall", "update"])
 
 const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
 
@@ -60,10 +60,11 @@ const main = async (argv: string[]): Promise<number> => {
   } catch {
     process.chdir(homedir())
   }
-  // A repo that pins another sbxctl is run with that one (core/pin.ts).
-  const pinned = runPinned(argv)
-  if (pinned !== undefined) return pinned
   const parsed = split(argv)
+  // A repo that pins another sbxctl is run with that one (core/pin.ts); not `update`, which is
+  // about the sbx installed on this machine.
+  const pinned = parsed.command === "update" ? undefined : runPinned(argv)
+  if (pinned !== undefined) return pinned
   const { command, rest } = parsed
   if (!command || command === "help" || command === "-h" || command === "--help") {
     process.stdout.write(HELP)

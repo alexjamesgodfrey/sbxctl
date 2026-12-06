@@ -1,7 +1,7 @@
-/** `sbx uninstall` (src/uninstall.ts), and a command that does not exist when there is no configuration. */
+/** `sbx uninstall` (src/uninstall.ts), `sbx update` (src/update.ts), and a command that does not exist when there is no configuration. */
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { uninstall, withoutPathLines } from "../src/uninstall.ts"
@@ -56,5 +56,41 @@ describe("without a configuration", () => {
     const r = sbx("uninstall")
     expect(r.status).toBe(1)
     expect(r.stderr).toContain("bun unlink")
+  })
+})
+
+describe("sbx update", () => {
+  const home = mkdtempSync(join(tmpdir(), "sbx-update-"))
+  const sbx = (...args: string[]) =>
+    spawnSync(process.execPath, [resolve(import.meta.dir, "..", "src", "cli.ts"), ...args], {
+      cwd: home, encoding: "utf8",
+      env: { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: join(home, "config"), SBX_STATE_DIR: join(home, "state"), SBX_NO_PIN: "1", SBXCTL_PROG: "sbx" },
+    })
+
+  test("is sbx's own command, and from a checkout says to use git", () => {
+    const r = sbx("update")
+    expect(r.status).toBe(1)
+    expect(r.stderr).toContain("git pull")
+  })
+
+  test("takes no arguments, options it does not have, or --provider", () => {
+    expect(sbx("update", "box").status).toBe(1)
+    expect(sbx("update", "--force").status).toBe(2)
+    expect(sbx("update", "--provider", "docker").status).toBe(2)
+  })
+
+  test("updates only a file where the install script puts sbx", async () => {
+    const { installedAt, update } = await import("../src/update.ts")
+    const bin = join(home, ".sbx", "bin")
+    mkdirSync(bin, { recursive: true })
+    writeFileSync(join(bin, "sbx"), "")
+    expect(installedAt(join(bin, "sbx"))).toBe(realpathSync(join(bin, "sbx")))
+    writeFileSync(join(home, "elsewhere"), "")
+    expect(() => installedAt(join(home, "elsewhere"))).toThrow("not where the install script puts sbx")
+    const pkg = (await import("../package.json")).default
+    const same = await update({ exe: join(bin, "sbx"), version: pkg.version, dryRun: false })
+    expect(same).toMatchObject({ from: `v${pkg.version}`, to: `v${pkg.version}`, updated: false })
+    const dry = await update({ exe: join(bin, "sbx"), version: "0.0.1", dryRun: true })
+    expect(dry).toMatchObject({ to: "v0.0.1", updated: false, dryRun: true })
   })
 })

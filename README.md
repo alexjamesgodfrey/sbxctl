@@ -35,8 +35,8 @@ curl -fsSL https://sbxctl.dev/install | bash
 ```
 
 On macOS or Linux, this puts `sbx` and `sbxctl` in `~/.sbx/bin` and adds that to your PATH. It is one
-file with Bun inside, so nothing else is needed. Run it again to update; `SBX_VERSION=v0.3.0` installs
-a given release, and `sbx uninstall` takes it off again (your configuration stays). The files come from this repo's [releases](https://github.com/alexjamesgodfrey/sbxctl/releases),
+file with Bun inside, so nothing else is needed. `sbx update` updates it (or run the script again); `sbx update --version v0.3.0`
+installs a given release, and `sbx uninstall` takes it off again (your configuration stays). The files come from this repo's [releases](https://github.com/alexjamesgodfrey/sbxctl/releases),
 checked against their `SHA256SUMS` (the script is [site/install.sh](site/install.sh)). To work on
 sbxctl itself, run it from a checkout instead ([Setup](#setup)).
 

@@ -275,6 +275,24 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     return 0
   }
 
+  // sbx itself, updated where the install script put it. It needs no configuration.
+  if (command === "update") {
+    const { values: v, positionals } = values({ json: { type: "boolean" }, "dry-run": { type: "boolean" }, version: { type: "string" } })
+    if (positionals.length) throw fail(`update takes no arguments (got ${positionals.join(" ")}): \`${prog} update --version V\` for a given release`)
+    const { update } = await import("./update.ts")
+    let done: Awaited<ReturnType<typeof update>>
+    try {
+      done = await update({ dryRun: v["dry-run"] ?? false, ...(v.version ? { version: v.version } : {}) })
+    } catch (cause) {
+      throw fail(text(cause))
+    }
+    if (done.from === done.to) say(`sbx is already ${done.to} (${done.path})`)
+    else if (done.dryRun) say(`would update ${done.path} from ${done.from} to ${done.to}`)
+    else say(`updated ${done.path} from ${done.from} to ${done.to}`)
+    if (v.json) printJson(done)
+    return 0
+  }
+
   // What the install script put here, taken away again. It needs no configuration.
   if (command === "uninstall") {
     const v = values({ json: { type: "boolean" }, "dry-run": { type: "boolean" } }).values
