@@ -1,12 +1,19 @@
 {
   "name": "sbxctl",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "description": "Sleepable cloud dev sandboxes for T3 Code and Rex, with credentials kept at the network edge",
   "type": "module",
   "license": "MIT",
-  "bin": { "sbxctl": "./src/cli.ts", "sbx": "./src/cli.ts" },
-  "exports": { ".": "./src/index.ts" },
-  "files": ["src"],
+  "bin": {
+    "sbxctl": "./src/cli.ts",
+    "sbx": "./src/cli.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src"
+  ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test"
