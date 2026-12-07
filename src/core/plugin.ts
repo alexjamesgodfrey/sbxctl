@@ -301,7 +301,18 @@ export interface Registry {
     hosts: string[]
     secrets: Array<(sandbox: SandboxInfo, planning: boolean) => Promise<ReadonlyArray<string>>>
   }
+  /**
+   * The provider secrets that are one person's own, by their account name: what a plugin keeps
+   * for each person (their GitHub token). Through a control plane a person may write these for
+   * themselves, and no one else's; any other secret is the team's, kept by its admins. Left out
+   * by a registry that names none.
+   */
+  personSecrets?: Array<(account: string) => string>
 }
+
+/** The provider secrets a person keeps for themselves under names of their own choosing: the
+ * dots keep them apart from every other name, since an account name has none. */
+export const ownSecret = (account: string, name: string) => `p.${account}.${name}`
 
 // ---------------------------------------------------------------- contexts
 

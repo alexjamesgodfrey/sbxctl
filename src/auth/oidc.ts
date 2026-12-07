@@ -8,6 +8,12 @@
  * keys, that it is the issuer's, made out to `clientId`, and not expired. An access token is taken
  * in its place only when `audience` names what it must be for, and it is.
  *
+ * Some issuers leave the email out of the ID token and give it only at their userinfo endpoint.
+ * For those the client also sends the access token of the same sign-in, and the issuer is asked
+ * once for each sign-in: the answer counts only when it is about the person the ID token names.
+ * The ID token is still what says the sign-in was to this client; an access token alone, which
+ * could have been made for any other client of the issuer, is never enough.
+ *
  * Who may use the profile is the profile's to say, not the issuer's: `allow` (emails) and
  * `allowDomain`. An issuer signs in anyone it knows.
  */
@@ -161,7 +167,20 @@ export const oidc = (options: OidcOptions): AuthProvider => {
     throw new Error(`that token is not signed by ${issuer} (sign in again: \`sbx login\`)`)
   }
 
-  const verify = async (token: string): Promise<Identity> => {
+  /** Who each token was found to be, until it ends: the issuer is not asked about every request. */
+  const known = new Map<string, { readonly identity: Identity; readonly until: number }>()
+  const verify = async (token: string, more: { readonly accessToken?: string } = {}): Promise<Identity> => {
+    const before = known.get(token)
+    if (before && before.until > now()) return before.identity
+    known.delete(token)
+    const { identity, until } = await identify(token, more.accessToken)
+    // Not for long, so that someone taken off the issuer is not let in for hours.
+    if (known.size > 10_000) known.clear()
+    known.set(token, { identity, until: Math.min(until, now() + 600) })
+    return identity
+  }
+
+  const identify = async (token: string, accessToken: string | undefined): Promise<{ readonly identity: Identity; readonly until: number }> => {
     const claims = await signedClaims(token)
     if (String(claims.iss ?? "").replace(/\/+$/, "") !== issuer) throw new Error(`that token is from ${String(claims.iss)}, and this profile takes ${issuer}'s`)
     if (typeof claims.exp !== "number" || claims.exp <= now() - 30) throw new Error("your sign-in has expired: `sbx login`")
@@ -176,14 +195,17 @@ export const oidc = (options: OidcOptions): AuthProvider => {
     }
     let email = typeof claims.email === "string" ? claims.email : ""
     let verified = claims.email_verified
-    // An access token names the person and not their email: the issuer says it, asked with the token.
-    if (!email && !forClient) {
+    // A token that names the person and not their email: the issuer says it, asked with an access
+    // token (the one sent along, or this token itself when it is one). Its answer counts only
+    // when it is about the same person.
+    if (!email) {
+      const asking = forClient ? accessToken : token
       const { userinfo_endpoint } = await configuration()
-      if (userinfo_endpoint) {
-        const response = await get(userinfo_endpoint, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) })
-        if (response.ok) {
-          const info = (await response.json()) as { email?: string; email_verified?: unknown; sub?: string }
-          if (info.sub === claims.sub) {
+      if (asking && userinfo_endpoint) {
+        const response = await get(userinfo_endpoint, { headers: { Authorization: `Bearer ${asking}` }, signal: AbortSignal.timeout(15_000) }).catch(() => null)
+        if (response?.ok) {
+          const info = (await response.json().catch(() => ({}))) as { email?: string; email_verified?: unknown; sub?: string }
+          if (info.sub !== undefined && info.sub === claims.sub) {
             email = info.email ?? ""
             verified = info.email_verified
           }
@@ -195,7 +217,7 @@ export const oidc = (options: OidcOptions): AuthProvider => {
     if (verified === false) throw new Error(`${email} is not verified at ${issuer}`)
     const admin = admins.includes(email)
     if (!admin && !allow.includes(email) && !(domain && email.endsWith(`@${domain}`))) throw new Error(`${email} may not use this profile: whoever runs its control plane adds you to [auth] allow`)
-    return { subject: String(claims.sub ?? email), email, person: people[email] ?? personOf(email), admin }
+    return { identity: { subject: String(claims.sub ?? email), email, person: people[email] ?? personOf(email), admin }, until: claims.exp }
   }
 
   const signIn = (): SignIn => ({

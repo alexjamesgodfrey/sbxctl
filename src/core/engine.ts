@@ -19,10 +19,10 @@ import type {
   Awaitable, CommandContext, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
 } from "./plugin.ts"
 import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } from "./provider.ts"
-import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, publishedPorts, VOLUME_NAME_RE, type VolumeMountSpec } from "./plugin.ts"
+import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, VOLUME_NAME_RE, type VolumeMountSpec } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import { served, type PersonInfo } from "./served.ts"
-import { makeSharing, me } from "./shared.ts"
+import { account, makeSharing, me } from "./shared.ts"
 import { stateStore } from "./state-provider.ts"
 import type { Kind, Sandbox, Store } from "./state.ts"
 import { MAX_TAGS, tagsOf, type Tags } from "./tags.ts"
@@ -1451,6 +1451,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     return {
       profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, setup, logs, run, inspect, check, activity, plan, doctor, finish, sync, schedule, tag, wakeDue, lastRun,
       instance,
+      /**
+       * Whether whoever this engine acts for may keep the provider secret `name`. On a control
+       * plane (served.ts): a secret that is their own, by the names plugins declare for a person
+       * and the names under `p.<account>.`; anything else only as one of the profile's admins.
+       * Anywhere else it is their own machine, with the profile's credentials: anything.
+       */
+      mayKeep: (name: string): boolean =>
+        !acting || process.env.SBX_PERSON_ADMIN === "1" || name.startsWith(ownSecret(account(), "")) || (registry.personSecrets ?? []).some((of) => of(account()) === name),
       /** Bring this machine's copy of one sandbox up to date. */
       refresh: (name: string) => sharing.refresh(name),
       /** What the provider is, for a machine that reaches it through a control plane. */

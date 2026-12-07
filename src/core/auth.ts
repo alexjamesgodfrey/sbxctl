@@ -47,9 +47,11 @@ export interface AuthProvider {
   readonly signIn: () => SignIn
   /**
    * Who `token` belongs to. Rejects with an Error whose message says why not, in words for the
-   * person who sent it: it is what they are shown.
+   * person who sent it: it is what they are shown. `accessToken`: the access token of the same
+   * sign-in, when the client sent it, for an issuer that says who someone is only when asked
+   * with one.
    */
-  readonly verify: (token: string) => Promise<Identity>
+  readonly verify: (token: string, more?: { readonly accessToken?: string }) => Promise<Identity>
 }
 
 /** A person's name in sbx from their email: what stands before the `@`, made fit for an account. */

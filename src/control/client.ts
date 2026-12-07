@@ -15,7 +15,7 @@
  * for a script, or a machine nobody signs in on.
  */
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { SignIn } from "../core/auth.ts"
 import { STATE_DIR, sleep } from "../core/host.ts"
@@ -50,6 +50,9 @@ interface Kept {
   readonly clientId?: string
   /** What is sent: the ID token where the issuer gave one, else the access token. */
   readonly token: string
+  /** The access token of the same sign-in, sent along with an ID token: an issuer that leaves
+   * the email out of that one says it when asked with this one. */
+  readonly accessToken?: string
   readonly refreshToken?: string
   /** Epoch seconds. */
   readonly expiresAt?: number
@@ -128,6 +131,7 @@ const keep = (url: string, signIn: SignIn, answer: TokenAnswer, before?: Kept): 
     issuer: signIn.issuer,
     clientId: signIn.clientId,
     token,
+    ...(answer.id_token && answer.access_token ? { accessToken: answer.access_token } : {}),
     // An issuer that gives no new refresh token means the one there is stays good.
     ...(answer.refresh_token ?? before?.refreshToken ? { refreshToken: answer.refresh_token ?? before!.refreshToken! } : {}),
     ...(expiresAt ? { expiresAt } : {}),
@@ -141,8 +145,39 @@ const keep = (url: string, signIn: SignIn, answer: TokenAnswer, before?: Kept): 
 const form = (fields: Record<string, string | undefined>) =>
   new URLSearchParams(Object.entries(fields).filter((entry): entry is [string, string] => entry[1] !== undefined && entry[1] !== ""))
 
-/** A new token from the refresh token; null when the issuer no longer takes it. */
-const renew = async (kept: Kept): Promise<Kept | null> => {
+/**
+ * A new token from the refresh token; null when the issuer no longer takes it. One renewal at a
+ * time on this machine: an issuer that hands out a new refresh token each time takes the old one
+ * only briefly, so two commands that renew at once must not each use it.
+ */
+const renew = async (given: Kept): Promise<Kept | null> => {
+  const lock = `${keptPath(given.url)}.renewing`
+  let held = false
+  for (let attempt = 0; attempt < 100 && !held; attempt++) {
+    try {
+      mkdirSync(lock)
+      held = true
+    } catch {
+      // Left by a command that was stopped in the middle: not kept for ever.
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > 30_000) rmSync(lock, { recursive: true, force: true })
+      } catch {
+        // Gone in the meantime.
+      }
+      await sleep(100)
+    }
+  }
+  try {
+    // Another command renewed it while this one waited: that one is the sign-in now.
+    const now = readKept(given.url)
+    if (now && now.token !== given.token && (now.expiresAt === undefined || now.expiresAt - Date.now() / 1000 > 60)) return now
+    return await renewed(now ?? given)
+  } finally {
+    if (held) rmSync(lock, { recursive: true, force: true })
+  }
+}
+
+const renewed = async (kept: Kept): Promise<Kept | null> => {
   if (!kept.refreshToken || !kept.issuer || !kept.clientId) return null
   try {
     const { token_endpoint } = await discover(kept.issuer)
@@ -189,15 +224,22 @@ export interface Me {
   readonly signedIn: boolean
 }
 
+/** What says who this is: the token, and with a kept sign-in its access token beside it. */
+const signIn = (url: string, token: string | undefined): Record<string, string> => {
+  if (!token) return {}
+  const access = process.env.SBX_TOKEN ? process.env.SBX_ACCESS_TOKEN?.trim() : readKept(url)?.accessToken
+  return { authorization: `Bearer ${token}`, ...(access ? { "x-sbx-access-token": access } : {}) }
+}
+
 const authorized = async (url: string, path: string, init: RequestInit = {}): Promise<Response> => {
   const token = await bearer(url)
-  const headers = { ...(init.headers as Record<string, string> | undefined), ...(token ? { authorization: `Bearer ${token}` } : {}) }
+  const headers = { ...(init.headers as Record<string, string> | undefined), ...signIn(url, token) }
   let response = await reach(url, path, { ...init, headers })
   // A sign-in that ended between two commands: renewed once, and asked again.
   if (response.status === 401 && token && !process.env.SBX_TOKEN) {
     const kept = readKept(url)
     const fresh = kept ? await renew(kept) : null
-    if (fresh && fresh.token !== token) response = await reach(url, path, { ...init, headers: { ...headers, authorization: `Bearer ${fresh.token}` } })
+    if (fresh && fresh.token !== token) response = await reach(url, path, { ...init, headers: { ...headers, ...signIn(url, fresh.token) } })
   }
   if (!response.ok) throw await refusal(url, response)
   return response
@@ -206,6 +248,40 @@ const authorized = async (url: string, path: string, init: RequestInit = {}): Pr
 export const whoami = async (given: string): Promise<Me> => {
   const url = controlUrl(given)
   return (await (await authorized(url, "/v1/me", { signal: AbortSignal.timeout(30_000) })).json()) as Me
+}
+
+/**
+ * Who the control plane takes this machine's person to be, by the name they have in its
+ * sandboxes: as it was noted at sign-in, or asked now (with SBX_TOKEN, once for each token).
+ * Undefined when this machine is not signed in, or it can't be asked.
+ */
+export const personAt = async (given: string): Promise<string | undefined> => {
+  const url = controlUrl(given)
+  const token = process.env.SBX_TOKEN?.trim()
+  const kept = token ? null : readKept(url)
+  if (kept?.person) return kept.person
+  if (!token && !kept) return undefined
+  // A token given in the environment: who it is, noted by the token's hash so that it is asked once.
+  const path = token ? join(STATE_DIR, "control", `${createHash("sha256").update(`${url}\0${token}`).digest("hex").slice(0, 16)}.person`) : undefined
+  if (path) {
+    try {
+      const noted = readFileSync(path, "utf8").trim()
+      if (noted) return noted
+    } catch {
+      // Not asked yet.
+    }
+  }
+  try {
+    const me = await whoami(url)
+    if (!me.signedIn) return undefined
+    if (path) {
+      mkdirSync(join(STATE_DIR, "control"), { recursive: true, mode: 0o700 })
+      writeFileSync(path, `${me.person}\n`, { mode: 0o600 })
+    } else if (kept) writeKept({ ...kept, person: me.person, ...(me.email ? { email: me.email } : {}) })
+    return me.person
+  } catch {
+    return undefined
+  }
 }
 
 /** Forget this machine's sign-in for it. True when there was one. */

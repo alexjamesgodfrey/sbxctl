@@ -19,7 +19,7 @@ import { profilesOf, sandboxReport, wakeReport, type ProfileInfo } from "./core/
 import { served } from "./core/served.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
 import { earlierNames, MACHINE_ONLY, todaysName, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
-import { releaseHeld } from "./core/shared.ts"
+import { me, releaseHeld } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
 import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
 import { checkZone, parseCron, parseWhen } from "./core/wake.ts"
@@ -857,6 +857,20 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   if (control) {
     const rows = rowsFor([command, ...rest.filter((word) => !word.startsWith("-"))])
     if (rows.length === 1 && rows[0]!.control === "forward") return forward()
+    // In this profile's sandboxes the person is who its control plane says they are: their
+    // account there has that name. Where this machine calls them something else, the command
+    // runs again as that person, so that everything of it agrees (the ssh host's user, whose
+    // sandbox is whose).
+    if (!process.env.SBX_USER) {
+      const { personAt } = await import("./control/client.ts")
+      const person = await personAt(control.url)
+      if (person && person !== me()) {
+        const { selfCommand } = await import("./core/self.ts")
+        const again = Bun.spawn([...selfCommand(), ...process.argv.slice(2)], { env: { ...process.env, SBX_USER: person }, stdin: "inherit", stdout: "inherit", stderr: "inherit" })
+        for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => again.kill(signal))
+        return again.exited
+      }
+    }
   }
   /** The sandbox of this profile that runs as the instance `id`, for what a control plane is asked about one. */
   const runningAs = async (id: string): Promise<Sandbox> => {
@@ -921,6 +935,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     case "_secret": {
       values({})
       const request = JSON.parse(await Bun.stdin.text()) as { action: "has" | "put"; name: string; values?: Record<string, string> }
+      if (request.action === "put" && !(await engine((e) => Effect.succeed(e.mayKeep(request.name))))) {
+        throw fail(`${request.name} is not a secret of your own, and you are not among profile ${profileName}'s admins ([auth] admins), who keep the team's`)
+      }
       const has = await execute(
         Effect.gen(function* () {
           const provider = yield* SandboxProvider

@@ -161,6 +161,8 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
     register: (ctx) => {
       ctx.registry.edge.domains.push(...DOMAINS)
       ctx.registry.edge.hosts.push(...HOSTS)
+      // Each person's token is theirs to keep, and nobody else's.
+      ;(ctx.registry.personSecrets ??= []).push(personSecret)
       // The tokens the edge starts with: the sandbox's maker's (what the sandbox itself runs acts
       // as them) and this person's. Others' are given to the running edge when they connect.
       ctx.registry.edge.secrets.push(async (sandbox, planning) => {

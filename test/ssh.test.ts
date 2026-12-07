@@ -620,7 +620,7 @@ describe("what only touches your machine", () => {
 describe("sbx ssh --no-wake", () => {
   const run = async (values: Record<string, unknown>, awake: boolean, env: string | undefined = undefined) => {
     const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
-    const asked: Array<{ wake?: boolean }> = []
+    const asked: Array<{ wake?: boolean; admit?: boolean }> = []
     const ctx = { ...context(), open: async (_name: string, options: { wake?: boolean } = {}) => (asked.push(options), awake ? null : null) }
     const before = process.env.SBX_SSH_NO_WAKE
     if (env === undefined) delete process.env.SBX_SSH_NO_WAKE

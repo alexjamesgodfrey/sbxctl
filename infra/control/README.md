@@ -1,0 +1,70 @@
+# The recommended AWS setup for a control plane
+
+A control plane is an `sbx` that runs where a team's credentials are (`sbx serve`), so that the
+people who use the team's profile need only a sign-in: it makes, wakes and removes their sandboxes
+as them. sbxctl never makes the place it runs in. This is that part: an
+[Alchemy](https://alchemy.run) stack that makes it once per team. sbxctl does not depend on it:
+`sbx serve` runs on any machine that is always on, and [what it needs](#what-it-needs) is the
+whole contract.
+
+Written against Alchemy 2.0.0-beta.88, which is a beta: expect to adjust it when Alchemy changes.
+
+## What it makes
+
+- **One EC2 instance** (`t4g.medium`, Amazon Linux 2023) in a private subnet, running `sbx serve`
+  as a service, with the profile's configuration. It has no address on the internet and no ssh.
+  It also has Docker and `kubectl`, for a profile whose provider builds images or talks to a
+  cluster.
+- **A role** for it, with the policies you name: what the profile's provider does in the account.
+- **A CloudFront distribution**, which is the HTTPS address. It reaches the instance inside the
+  VPC (a VPC origin); the instance's security group lets nothing else in.
+
+Nothing of it is about one sandbox provider. A profile whose sandboxes run on Modal needs the role
+to read one secret; one on the nitro provider needs that stack's `usersPolicy` and an entry on the
+cluster.
+
+## Deploy
+
+You need Bun, AWS credentials that can make an instance, a role and a distribution, a region
+(`AWS_REGION`, or your AWS profile's), and the profile's configuration as a file.
+
+```sh
+bun install
+SBX_CONTROL_CONFIG=../../team/config.toml bun alchemy plan --stage sbx     # what it would make
+SBX_CONTROL_CONFIG=../../team/config.toml bun alchemy deploy --stage sbx   # about ten minutes, most of it CloudFront
+```
+
+| Input | Default | |
+| --- | --- | --- |
+| `SBX_CONTROL_CONFIG` | (needed) | the profile's configuration, as a file on this machine: a `config.toml`, or config as code. It holds no secret, and becomes the instance's own. Its profiles need an auth provider (`[auth]`): one without is not served |
+| `SBX_CONTROL_SBXCTL` | `main` | which sbxctl it runs: a commit, a tag or a branch |
+| `SBX_CONTROL_POLICIES` | none | managed policies for its role, by ARN, with commas between |
+| `SBX_CONTROL_ENV` | none | environment for `sbx serve`, `NAME=VALUE` with commas between: what the configuration reads from its environment. Never a secret |
+| `SBX_CONTROL_SUBNET`, `SBX_CONTROL_VPC` | a small network of its own, with a NAT gateway | a private subnet that has a way out, and its VPC: to run it in a network there is already. The VPC needs an internet gateway, which CloudFront asks of a VPC it reaches into |
+| `SBX_CONTROL_INSTANCE` | `t4g.medium` | arm64 by default: the nitro provider's nodes are, and it builds their images |
+| `SBX_CONTROL_NAME` | `sbx-control` | what everything is called |
+
+It prints three things:
+
+- `url`: give it to the profile, in the configuration everyone uses: `[profiles.P.control] url`.
+  Each person then runs `sbx login` once.
+- `role`: what the instance is in the account. Give it what the profile's provider asks of a
+  person. For the nitro provider: add it to `SBX_USERS` and deploy that stack again.
+- `instance`: `aws ssm start-session --target <instance>` is a shell on it, where `sbx` is the
+  service's own (`sbx doctor`, `sudo journalctl -u sbx-serve`).
+
+A change to the configuration, to which sbxctl it runs or to its environment makes a new instance
+in place of the old one, which takes a few minutes during which nobody can wake a sandbox.
+Nothing on the instance is worth keeping: the sandboxes are in the profile's state provider.
+
+To take it away: `bun alchemy destroy --stage sbx`. Sandboxes stay; nobody reaches them through
+it any more.
+
+## What it needs
+
+For a control plane made another way: a machine that is always on, with Bun, git and sbxctl; the
+profile's configuration (`SBX_CONFIG_DIR`); whatever the profile's provider needs to sign in with
+(a role, a key file) and the tools it uses (`docker`, `kubectl`, the `aws` CLI); `sbx serve --host
+0.0.0.0 --port N` kept running; and HTTPS in front of it, with WebSockets, that passes
+`Authorization` on and does not end a response that is silent for ten seconds. Only profiles with
+an auth provider are served to other machines, and they must all sign people in the same way.

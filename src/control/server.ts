@@ -142,7 +142,8 @@ export const serve = (options: ServeOptions) => {
     const token = /^Bearer\s+(\S+)$/i.exec(header)?.[1]
     if (!token) throw new Refused(401, "not signed in: `sbx login` (a program sends the sign-in as Authorization: Bearer)")
     try {
-      return { profile, identity: await profile.auth.verify(token), person }
+      const accessToken = request.headers.get("x-sbx-access-token")?.trim()
+      return { profile, identity: await profile.auth.verify(token, accessToken ? { accessToken } : {}), person }
     } catch (cause) {
       throw new Refused(401, text(cause))
     }
@@ -155,7 +156,7 @@ export const serve = (options: ServeOptions) => {
    */
   const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined) => {
     const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined }
-    if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_NO_PIN: "1" })
+    if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_NO_PIN: "1" })
     const child = Bun.spawn([...self, "-p", who.profile.name, ...argv], { env: env as Record<string, string>, stdin: stdin === undefined ? "ignore" : "pipe", stdout: "pipe", stderr: "pipe" })
     if (stdin !== undefined && child.stdin && typeof child.stdin !== "number") {
       child.stdin.write(stdin)
@@ -262,7 +263,7 @@ export const serve = (options: ServeOptions) => {
   /** The same, for what this process asks of its own sbx: the document, or what the command said. */
   const ask = async <A>(who: Caller, argv: ReadonlyArray<string>, stdin?: string): Promise<A> => {
     const done = await complete(who, argv, stdin)
-    if (done.exit !== 0 || done.document === null) throw new Refused(502, done.stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || `sbx ${argv[0]} failed (exit ${done.exit})`)
+    if (done.exit !== 0 || done.document === null) throw new Refused(done.exit === 1 ? 400 : 502, done.stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || `sbx ${argv[0]} failed (exit ${done.exit})`)
     return done.document as A
   }
 
@@ -328,9 +329,8 @@ export const serve = (options: ServeOptions) => {
     if (typeof values !== "object" || values === null || Array.isArray(values) || !Object.keys(values).length || Object.entries(values).some(([key, value]) => !/^[A-Za-z_][A-Za-z0-9_]{0,100}$/.test(key) || typeof value !== "string") || JSON.stringify(values).length > 65_536) {
       throw new Refused(400, 'a secret is kept as "values": { NAME: "text", ... }, 64 KB at most')
     }
-    if (who.identity && !who.identity.admin && !name.endsWith(`-${account(who.identity.person)}`)) {
-      throw new Refused(403, `${name} is not a secret of your own (those end with -${account(who.identity.person)}), and you are not among this profile's admins ([auth] admins), who keep the team's`)
-    }
+    // Whether it is theirs to keep is the command's own to say: it knows which names the
+    // profile's plugins give a person (core/engine.ts, `mayKeep`).
     return ask<{ has: boolean }>(who, [...providerOf(who, body.provider), "_secret"], JSON.stringify({ action: "put", name, values }))
   }
 
