@@ -120,6 +120,8 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "t3.auto_pair": "open the pairing link in T3 Code when a sandbox is made; false only prints it (yours, per machine)",
   "t3.auto_confirm": "click Confirm in T3 Code's pairing prompt through macOS accessibility (yours, per machine)",
   "t3.strip_client": "drop T3's bundled web UI assets from the sandbox image (~163 MB smaller, for T3 Desktop only; browser access to T3 stops working)",
+  "t3.per_person": "each ssh user gets their own T3 server in ~/.t3, reached by T3 Code over direct ssh (sbx-<name>) instead of one shared server and port forward; needs [ssh]",
+  "t3.prestart": "with per_person = true, start each person's T3 server during ssh account setup so T3 Code adopts it warm on connect",
 
   "repo.<repo>.panes": "per repo (its directory name under /work): terminals started on every boot, [{ label = \"dev\", command = \"./dev.sh\" }]",
 

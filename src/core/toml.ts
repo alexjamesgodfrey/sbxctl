@@ -129,7 +129,9 @@ export const DEFAULTS: Record<string, Section> = {
   // enabled = false: no T3 server in sandboxes. app = false: leave T3 Code on this machine alone
   // (no pairing), for yourself, while sandboxes keep their T3 server. strip_client = true: drop
   // bundled web UI assets from the sandbox image for T3 Desktop only (~163 MB smaller).
-  t3: { enabled: true, app: true, auto_pair: true, auto_confirm: true, strip_client: false },
+  // per_person = true: each ssh user gets their own T3 server in ~/.t3 over direct ssh instead of
+  // one shared server and port forward (needs [ssh]). prestart = true: start it during ssh setup.
+  t3: { enabled: true, app: true, auto_pair: true, auto_confirm: true, strip_client: false, per_person: false, prestart: true },
   repo: {},
   // What differs in the sandboxes `sbx preview` makes: idle_minutes (0: the profile's), ports
   // in place of [sandbox] ports, and [preview.repo.<name>] panes in place of the repo's own.
@@ -391,6 +393,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   const servers = c.mcp!.servers
   if (!isTable(servers)) refuse("[mcp] servers is a table of servers: [mcp.servers.NAME]")
   if (c.github!.per_person && !c.aws!.enabled) refuse("[github] per_person = true needs [aws]: each person's token is added by the edge sidecar")
+  if (c.t3!.enabled !== false && c.t3!.per_person === true && !sshOn) refuse("[t3] per_person = true needs [ssh] enabled = true")
   const panesOf = (repos: Section | undefined) => {
     const panes: Record<string, Array<{ label: string; command: string }>> = {}
     for (const [repo, settings] of Object.entries(repos ?? {})) if (settings?.panes) panes[repo] = settings.panes
@@ -547,6 +550,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
             welcomeThreads: c.welcome!.threads,
             app: c.t3!.app !== false,
             stripClient: c.t3!.strip_client === true,
+            perPerson: c.t3!.per_person === true,
+            prestart: c.t3!.prestart !== false,
           }),
         ),
       (tailnet || sshOn) && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch, app: c.rex!.app !== false }),

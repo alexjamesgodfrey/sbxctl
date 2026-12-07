@@ -1,7 +1,8 @@
 /** The T3 plugin's probe for whether its threads are in use, and its removal guard. */
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { GuestContribution, Instance, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
@@ -172,8 +173,11 @@ describe("[t3] app = false", () => {
     expect(match).not.toBeNull()
     const inner = match![1]!
     expect(spawnSync("bash", ["-n"], { input: inner, encoding: "utf8" }).status).toBe(0)
-    for (const script of ["boot.sh", "post-project.sh", "stop.sh", "activity.sh"]) {
+    for (const script of ["boot.sh", "ensure.sh", "person.sh", "post-project.sh", "stop.sh", "activity.sh"]) {
       expect(spawnSync("bash", ["-n", join(import.meta.dir, `../src/plugins/t3/guest/${script}`)], { encoding: "utf8" }).status).toBe(0)
+    }
+    for (const py of ["launch.py", "sessions.py"]) {
+      expect(spawnSync("python3", ["-m", "py_compile", join(import.meta.dir, `../src/plugins/t3/guest/${py}`)], { encoding: "utf8" }).status).toBe(0)
     }
     const wrapperLine = inner.split("; ").find((part) => part.includes("> /usr/local/bin/t3"))!
     const wrapperOut = join(TMP, "wrapper-t3")
@@ -220,5 +224,249 @@ describe("[t3] app = false", () => {
     await plugin.ready!(sctx, inst, { pair: true, open: false })
     expect(execs).toHaveLength(1)
     expect(pairedVal).toBe(false)
+  })
+})
+
+describe("[t3] per_person = true", () => {
+  const perPersonPlugin = (opts: { prestart?: boolean; app?: boolean } = {}) =>
+    t3({ version: "0.1.20", perPerson: true, ...opts }, { desktopVersion: () => "0.1.20" })
+
+  test("keeps plugin id 't3', requires ssh, omits clientPorts, and shares the exact same image layer", () => {
+    const shared = t3({ version: "0.1.20", stripClient: true }, { desktopVersion: () => "0.1.20" })
+    const own = t3({ version: "0.1.20", stripClient: true, perPerson: true }, { desktopVersion: () => "0.1.20" })
+    expect(own.id).toBe("t3")
+    expect(own.kind).toBe("client")
+    expect(own.needs).toEqual(["ssh"])
+    expect(own.image!({} as never)).toEqual(shared.image!({} as never))
+
+    const reg = { agents: [], sessionSources: [] as Array<{ harness: string; command: string }>, mcpServers: [], lends: [], forwards: [], clientPorts: [] as Array<{ name: string; port: number }>, edge: { domains: [], hosts: [], secrets: [] } }
+    own.register!( { registry: reg } as never )
+    expect(reg.clientPorts).toEqual([])
+    expect(reg.sessionSources).toEqual([{ harness: "t3", command: "python3 /run/sbx/sessions.d/t3.py" }])
+  })
+
+  test("contributes t3-ensure, launch.py (755), zz-t3.sh, stop, post-project, activity, and sessions.py", () => {
+    const plugin = perPersonPlugin({ prestart: true })
+    const g = guest(plugin)
+    expect(g.env).toMatchObject({
+      SBX_T3_VERSION: "0.1.20",
+      SBX_T3_PER_PERSON: "1",
+      SBX_T3_PRESTART: "1",
+      SBX_T3_STRIP_CLIENT: "0",
+    })
+    expect(g.files!.find((f) => f.path === "/run/sbx/t3/launch.py")?.mode).toBe("755")
+    expect(g.files!.some((f) => f.path === "/run/sbx/person.d/zz-t3.sh")).toBe(true)
+    expect(g.files!.some((f) => f.path === "/run/sbx/sessions.d/t3.py")).toBe(true)
+    expect(g.steps!.map((s) => `${s.kind}:${s.order ?? ""}:${s.name}`)).toEqual([
+      "boot:25:t3-ensure",
+      "stop:10:t3",
+      "post:5:t3-project",
+      "activity::t3",
+    ])
+    const offPrestart = guest(perPersonPlugin({ prestart: false }))
+    expect(offPrestart.env!.SBX_T3_PRESTART).toBe("0")
+  })
+
+  test("bootEvent and ready skip pairing/t3confirm and print the SSH connection hint on first boot or --pair", async () => {
+    const plugin = perPersonPlugin()
+    const execs: string[] = []
+    const said: string[] = []
+    const inst: Instance = {
+      id: "sb-1",
+      exec: async (command: string) => (execs.push(command), { code: 0, stdout: "", stderr: "" }),
+      tunnelUrl: async () => "",
+      connectToken: async () => ({ url: "", token: "" }),
+      sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    }
+    const sctx = {
+      ...ctx,
+      sandbox: { ...ctx.sandbox, firstBoot: true },
+      registry: {
+        ...ctx.registry,
+        network: { kind: "ssh", hostname: (n: string) => n, url: async () => "", ssh: { host: (n: string) => `sbx-${n}`, noWakeHost: (n: string) => `sbx-${n}.nowake` } },
+      },
+      local: { get: () => ({}), set: () => {} },
+      say: (m: string) => void said.push(m),
+    } as unknown as SandboxContext
+    await plugin.bootEvent!(sctx, inst, "t3:ready", { pair: true, open: true })
+    await plugin.ready!(sctx, inst, { pair: false, open: true })
+    expect(execs).toEqual([])
+    expect(said).toHaveLength(1)
+    expect(said[0]).toContain("sbx-api")
+    expect(said[0]).toContain("sbx-api.nowake")
+    expect(said[0]).toContain("Settings → Environments → Add environment → SSH")
+
+    said.length = 0
+    await perPersonPlugin({ app: false }).ready!(sctx, inst, { pair: true, open: true })
+    expect(said).toEqual([])
+  })
+
+  test("beforeRemove checks per-person threads and refuses when unarchived threads exist", async () => {
+    const plugin = perPersonPlugin()
+    const refused = await plugin.beforeRemove!(
+      ctx,
+      instance([{ baseDir: "/home/alice/.t3", thread: { threadId: "t1", title: "Alice work", archivedAt: null } }]),
+    )
+    expect(refused).toContain('"Alice work"')
+    expect(
+      await plugin.beforeRemove!(
+        ctx,
+        instance([{ baseDir: "/home/alice/.t3", thread: { threadId: "t1", title: "Alice work", archivedAt: "2026-12-01T00:00:00Z" } }]),
+      ),
+    ).toBeNull()
+  })
+
+  test("launch.py spawns detached t3 serve with env vars and avoids colliding loopback ports", async () => {
+    const launchScript = join(import.meta.dir, "../src/plugins/t3/guest/launch.py")
+    const workDir = realpathSync(mkdtempSync(join(TMP, "launch-")))
+    const fakeHome = join(workDir, "home")
+    const workdir = join(workDir, "work")
+    const envFile1 = join(workDir, "test1.env")
+    const envFile2 = join(workDir, "test2.env")
+    const fakeT3 = join(workDir, "t3")
+    const pidFile1 = join(workDir, "ssh-launch", "sbx-boot-1.pid")
+    const logFile1 = join(workDir, "ssh-launch", "sbx-boot-1.log")
+    const outDir1 = join(workDir, "out1")
+    const outDir2 = join(workDir, "out2")
+    mkdirSync(fakeHome, { recursive: true })
+    mkdirSync(workdir, { recursive: true })
+    mkdirSync(outDir1, { recursive: true })
+    mkdirSync(outDir2, { recursive: true })
+
+    const baseEnv = [
+      "# comment line",
+      "SBX_NAME=demo-box",
+      `SBX_WORKDIR=${workdir}`,
+      "QUOTED_SPACES=hello world 'with' \"quotes\"",
+      "PATH=/usr/local/bin:/usr/bin:/bin",
+    ]
+    writeFileSync(envFile1, [...baseEnv, `TEST_OUT_DIR=${outDir1}`].join("\n"))
+    writeFileSync(envFile2, [...baseEnv, `TEST_OUT_DIR=${outDir2}`].join("\n"))
+    writeFileSync(
+      fakeT3,
+      `#!/usr/bin/env python3
+import os, sys, time
+out_dir = os.environ["TEST_OUT_DIR"]
+with open(os.path.join(out_dir, "args.txt"), "w") as f:
+    f.write("\\n".join(sys.argv[1:]))
+with open(os.path.join(out_dir, "env.txt"), "w") as f:
+    f.write(f"CWD={os.getcwd()}\\n")
+    for k in ("HOME", "USER", "T3CODE_NO_BROWSER", "T3CODE_SERVER_BROWSER_SANDBOX", "T3CODE_ENVIRONMENT_LABEL", "QUOTED_SPACES"):
+        f.write(f"{k}={os.environ.get(k, '')}\\n")
+print("Token: STARTUP123", flush=True)
+time.sleep(0.05)
+`,
+    )
+    chmodSync(fakeT3, 0o755)
+
+    const user = process.env.USER || spawnSync("id", ["-un"], { encoding: "utf8" }).stdout.trim()
+    const res1 = spawnSync("python3", [launchScript, user, fakeHome, envFile1, fakeT3, join(fakeHome, ".t3"), pidFile1, logFile1], {
+      encoding: "utf8",
+    })
+    expect(res1.status).toBe(0)
+    expect(existsSync(pidFile1)).toBe(true)
+    const spawnedPid = Number(readFileSync(pidFile1, "utf8").trim())
+    expect(Number.isInteger(spawnedPid) && spawnedPid > 0).toBe(true)
+
+    for (let i = 0; i < 40 && !existsSync(join(outDir1, "env.txt")); i++) await Bun.sleep(25)
+    const args1 = readFileSync(join(outDir1, "args.txt"), "utf8").trim().split("\n")
+    expect(args1.slice(0, 3)).toEqual(["serve", "--host", "127.0.0.1"])
+    expect(args1[3]).toBe("--port")
+    const port1 = Number(args1[4])
+    expect(port1).toBeGreaterThanOrEqual(3773)
+    expect(args1.slice(5)).toEqual(["--base-dir", join(fakeHome, ".t3")])
+
+    const capturedEnv = readFileSync(join(outDir1, "env.txt"), "utf8")
+    expect(capturedEnv).toContain(`CWD=${workdir}`)
+    expect(capturedEnv).toContain("T3CODE_NO_BROWSER=1")
+    expect(capturedEnv).toContain("T3CODE_SERVER_BROWSER_SANDBOX=0")
+    expect(capturedEnv).toContain("T3CODE_ENVIRONMENT_LABEL=demo-box")
+    expect(capturedEnv).toContain("QUOTED_SPACES=hello world 'with' \"quotes\"")
+
+    for (let i = 0; i < 40 && !readFileSync(logFile1, "utf8").includes("Token: STARTUP123"); i++) await Bun.sleep(25)
+    expect(readFileSync(logFile1, "utf8")).toContain("Token: STARTUP123")
+
+    // Hold port1 with a real listening socket and ensure a second launch picks a different free port.
+    const blocker = createServer()
+    await new Promise<void>((resolve) => blocker.listen(port1, "127.0.0.1", () => resolve()))
+    try {
+      const pidFile2 = join(workDir, "ssh-launch", "sbx-boot-2.pid")
+      const logFile2 = join(workDir, "ssh-launch", "sbx-boot-2.log")
+      const res2 = spawnSync("python3", [launchScript, user, fakeHome, envFile2, fakeT3, join(fakeHome, ".t3"), pidFile2, logFile2], {
+        encoding: "utf8",
+      })
+      expect(res2.status).toBe(0)
+      for (let i = 0; i < 40 && !existsSync(join(outDir2, "args.txt")); i++) await Bun.sleep(25)
+      const args2 = readFileSync(join(outDir2, "args.txt"), "utf8").trim().split("\n")
+      const port2 = Number(args2[4])
+      expect(port2).toBeGreaterThan(port1)
+    } finally {
+      blocker.close()
+    }
+  })
+
+  test.skipIf(!hasJq)("activity.sh and sessions.py aggregate across multiple per-person base dirs", () => {
+    const root = realpathSync(mkdtempSync(join(TMP, "multi-")))
+    const binDir = join(root, "bin")
+    const aliceBase = join(root, "home/alice/.t3")
+    const bobBase = join(root, "home/bob/.t3")
+    mkdirSync(binDir, { recursive: true })
+    mkdirSync(aliceBase, { recursive: true })
+    mkdirSync(bobBase, { recursive: true })
+
+    writeFileSync(
+      join(binDir, "t3"),
+      `#!/bin/bash
+cmd="$1 $2"
+tid="$3"
+base=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --base-dir) base="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ "$cmd" = "thread list" ]; then
+  if [ "$base" = "${aliceBase}" ]; then
+    cat "${root}/alice-threads.json"
+  else
+    cat "${root}/bob-threads.json"
+  fi
+elif [ "$cmd" = "thread show" ]; then
+  echo "[user] from $base: $tid"
+fi
+`,
+      { mode: 0o755 },
+    )
+
+    writeFileSync(join(root, "alice-threads.json"), JSON.stringify([{ threadId: "a1", title: "Alice idle", status: "completed", updatedAt: "2026-01-01T10:00:00Z" }]))
+    writeFileSync(join(root, "bob-threads.json"), JSON.stringify([{ threadId: "b1", title: "Bob running", status: "running", updatedAt: "2026-01-02T10:00:00Z" }]))
+
+    const activityScript = join(import.meta.dir, "../src/plugins/t3/guest/activity.sh")
+    const env = {
+      PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      SBX_WORKDIR: "/work/app",
+      SBX_T3_PER_PERSON: "1",
+      SBX_T3_BASE_DIRS: `${aliceBase}:${bobBase}`,
+    }
+    expect(spawnSync("bash", [activityScript], { encoding: "utf8", env }).stdout.trim()).toBe("busy")
+
+    writeFileSync(join(root, "bob-threads.json"), JSON.stringify([{ threadId: "b1", title: "Bob idle", status: "completed", updatedAt: "2026-01-02T10:00:00Z" }]))
+    expect(spawnSync("bash", [activityScript], { encoding: "utf8", env }).stdout.trim()).toBe(String(Date.parse("2026-01-02T10:00:00Z") / 1000))
+
+    const sessionsScript = join(import.meta.dir, "../src/plugins/t3/guest/sessions.py")
+    const exported = spawnSync("python3", [sessionsScript], { input: JSON.stringify({ a1: "2026-01-01T10:00:00Z" }), encoding: "utf8", env })
+    expect(exported.status).toBe(0)
+    const rows = exported.stdout.trim().split("\n").map((l) => JSON.parse(l))
+    expect(rows).toEqual([
+      {
+        id: "b1",
+        title: "Bob idle",
+        updatedAt: "2026-01-02T10:00:00Z",
+        createdAt: "",
+        cwd: "/work/app",
+        transcript: `[user] from ${bobBase}: b1\n`,
+      },
+    ])
   })
 })
