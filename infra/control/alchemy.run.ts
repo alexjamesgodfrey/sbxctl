@@ -335,9 +335,18 @@ export default Alchemy.Stack(
           vpcOriginConfig: { vpcOriginId: origin.vpcOriginId, originReadTimeout: "60 seconds", originKeepaliveTimeout: "60 seconds" },
         },
       ],
-      // Alchemy's own defaults for a behaviour are what this wants: nothing is ever cached, every
-      // method is allowed, and everything a client sends reaches the origin, its sign-in too.
-      defaultCacheBehavior: { targetOriginId: "sbx", viewerProtocolPolicy: "https-only" },
+      // Nothing is ever cached, every method is allowed, and everything a client sends reaches
+      // the origin, its sign-in too. Said in full: what CloudFront does by itself is GET and
+      // HEAD only, without the Authorization header.
+      defaultCacheBehavior: {
+        targetOriginId: "sbx",
+        viewerProtocolPolicy: "https-only",
+        allowedMethods: ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"],
+        forwardedValues: { QueryString: true, Cookies: { Forward: "all" }, Headers: { Quantity: 1, Items: ["*"] } },
+        minTtl: "0 seconds",
+        defaultTtl: "0 seconds",
+        maxTtl: "0 seconds",
+      },
       tags,
     })
 

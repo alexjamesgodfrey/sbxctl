@@ -107,7 +107,9 @@ const refusal = async (url: string, response: Response): Promise<SbxError> => {
   } catch {
     // Not one of ours (a proxy in front of it): the status has to do.
   }
-  if (response.status === 401) return fail(said ? `${said}` : `not signed in to the control plane at ${url}: \`sbx login ${url}\``)
+  // Nothing was sent to say who this is: this machine was never signed in, or signed out.
+  if (response.status === 401 && !process.env.SBX_TOKEN && !readKept(url)) return fail(`not signed in to the control plane at ${url}: \`sbx login ${url}\` signs you in`)
+  if (response.status === 401) return fail(said || `the control plane at ${url} did not take your sign-in: \`sbx login ${url}\``)
   return fail(said || `the control plane at ${url} answered HTTP ${response.status}`)
 }
 
