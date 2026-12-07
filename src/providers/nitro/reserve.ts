@@ -185,7 +185,9 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
     if (unknown.length) throw fail(`profile ${profile} holds no reservation ${unknown.join(", ")}${held.length ? ` (it holds ${held.map((r) => r.id).join(", ")})` : " (it holds none)"}`)
     const found = going as Reservation[]
     for (const r of found) {
-      const gone = await cluster.kubectl(["delete", "pod", "-l", `${mine(profile)},${RESERVATION}=${r.id}`, "--ignore-not-found", "--wait=false"])
+      // Until they are gone: room that is still being given back looks taken to whatever is made
+      // next, and the cluster would bring a node for it that nobody needs.
+      const gone = await cluster.kubectl(["delete", "pod", "-l", `${mine(profile)},${RESERVATION}=${r.id}`, "--ignore-not-found", "--wait=true", "--timeout=120s"], { timeoutMs: 140_000 })
       if (gone.code !== 0) throw fail(`letting reservation ${r.id} go: ${lastLine(gone.stderr) || `kubectl exit ${gone.code}`}`)
     }
     return found
