@@ -1,0 +1,60 @@
+/**
+ * Auth providers: who may use a profile through a control plane (`sbx serve`), and how they say
+ * who they are.
+ *
+ * It is the sixth kind of extension, next to the sandbox provider, the plugins, the secret
+ * provider, the state provider and the cron provider, and as small as the last three: tell a
+ * client how to sign in, and say who a token belongs to. A profile has at most one. Without one
+ * a control plane serves the profile only on the machine it runs on, to whoever runs it.
+ *
+ * Built in: any OpenID Connect issuer (auth/oidc.ts): a company's own sign-in, Google, Okta.
+ * Anything that can answer these two calls can be another, in a profile written as code.
+ */
+import { SbxError } from "./provider.ts"
+
+/** Who a token belongs to. */
+export interface Identity {
+  /** The issuer's own name for them, which never changes. */
+  readonly subject: string
+  readonly email?: string
+  /**
+   * Their name in sbx, as teammates see it and as their account in a sandbox is called: what
+   * `SBX_USER` is for the commands the control plane runs for them.
+   */
+  readonly person: string
+  /** They may change what is the team's: a secret that is not their own. */
+  readonly admin: boolean
+}
+
+/** What a client needs to get a token by itself. */
+export interface SignIn {
+  /** "oidc": an OpenID Connect issuer, signed in to with a device code (RFC 8628). */
+  readonly kind: string
+  readonly issuer: string
+  readonly clientId: string
+  readonly scopes: ReadonlyArray<string>
+  /** The resource the token is asked for (RFC 8707), when the issuer wants one named. */
+  readonly audience?: string
+}
+
+export interface AuthProvider {
+  readonly kind: "auth"
+  /** "oidc". */
+  readonly name: string
+  /** For people, without connecting: "OpenID Connect at https://auth.example.com". */
+  readonly description: string
+  /** How a client signs in. */
+  readonly signIn: () => SignIn
+  /**
+   * Who `token` belongs to. Rejects with an Error whose message says why not, in words for the
+   * person who sent it: it is what they are shown.
+   */
+  readonly verify: (token: string) => Promise<Identity>
+}
+
+/** A person's name in sbx from their email: what stands before the `@`, made fit for an account. */
+export const personOf = (email: string): string => {
+  const name = email.split("@")[0]!.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z_]+/, "").replace(/-+$/, "").slice(0, 32)
+  if (!name || name === "root" || name === "cron") throw new SbxError({ message: `${email} gives no name to use in sandboxes: name them, [auth.people] "${email}" = "<name>"` })
+  return name
+}

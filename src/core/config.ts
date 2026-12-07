@@ -16,7 +16,10 @@ import { join } from "node:path"
 import { CONFIG_DIR, isRepo } from "./host.ts"
 import type { CoreSettings, PublishedPort, SandboxPlugin } from "./plugin.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
+import type { AuthProvider } from "./auth.ts"
 import type { CronProvider } from "./cron-provider.ts"
+import { controlOff, served } from "./served.ts"
+import { controlProvider, type Control } from "../control/provider.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { findRepo, knownAs, knownRepos, originOf, reposDefining, touch, trustOf, type RepoSource } from "./repo.ts"
 
@@ -39,6 +42,18 @@ export interface ProfileConfig {
   readonly shared: boolean
   /** What wakes its sandboxes on their schedules with nobody's machine on: its cron provider. */
   readonly cron?: CronProvider
+  /** Who may use it through a control plane (`sbx serve`), and how they sign in: its auth provider. */
+  readonly auth?: AuthProvider
+  /**
+   * Its control plane, on a machine that uses it through one: `provider` and `providers` are then
+   * the ones the control plane has, reached through it, and its sandboxes are everyone's. Not set
+   * where the profile is used with its own credentials: on the control plane itself, and with
+   * SBX_CONTROL=off.
+   */
+  readonly control?: Control
+  /** Its control plane as the config names it, in use or not, and its providers as they are
+   * without one: what a profile that builds on this one starts from. */
+  readonly direct?: { readonly control?: Control; readonly providers: ReadonlyArray<ProviderDefinition> }
   /** The config file that defines it. */
   readonly source: string
   /** The repo whose config defines it, if one does. */
@@ -104,6 +119,11 @@ export interface ProfileInput {
   /** Run `sbx wake --due` for the profile every minute, somewhere that is always on:
    * `modalCron({ ... })`. Set up once with `sbx cron setup`; needs a `state`. */
   readonly cron?: CronProvider
+  /** Who may use the profile through a control plane, and how they sign in: `oidc({ ... })`. */
+  readonly auth?: AuthProvider
+  /** Where the profile's control plane is: an `sbx serve` that has its credentials. With it, a
+   * person's machine needs none of them, only a sign-in there (`sbx login`). */
+  readonly control?: Control
   readonly provider?: ProviderDefinition
   /**
    * More providers a sandbox of this profile can be made on, next to `provider`, which stays the
@@ -215,13 +235,28 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   }
   if (!PROFILE_RE.test(name)) refuse("profile names are lowercase letters, digits and dashes (max 20)")
   const base = origin.base
-  const provider = input.provider ?? defaults.provider ?? base?.provider ?? refuse("needs a sandbox provider, e.g. provider: modal({ profile: \"...\" })")
+  // A base that is used through its control plane: this one builds on its providers as they are.
+  const baseProviders = base?.direct?.providers ?? providersOf(base)
+  const own = input.provider ?? defaults.provider ?? baseProviders[0] ?? refuse("needs a sandbox provider, e.g. provider: modal({ profile: \"...\" })")
   // Its own first, then the others it names, then the base's: one of each name.
-  const providers: ProviderDefinition[] = []
-  for (const one of [provider, ...(input.providers ?? defaults.providers ?? []), ...providersOf(base)]) {
+  const direct: ProviderDefinition[] = []
+  for (const one of [own, ...(input.providers ?? defaults.providers ?? []), ...baseProviders]) {
     if (one?.kind !== "provider") refuse("providers is a list of sandbox providers, such as [nitro({ region: \"us-west-2\" })]")
-    if (!providers.some((p) => p.name === one.name)) providers.push(one)
+    if (!direct.some((p) => p.name === one.name)) direct.push(one)
   }
+  const given: Control | undefined = input.control ?? defaults.control ?? base?.direct?.control
+  if (given !== undefined && typeof given?.url !== "string") refuse('control is where the profile\'s control plane is: { url: "https://..." }')
+  // Through its control plane, unless this is the control plane's own sbx, or it is switched off.
+  const control = given?.url && !served() && !controlOff() ? given : undefined
+  let providers: ProviderDefinition[] = direct
+  if (control) {
+    try {
+      providers = direct.map((one) => controlProvider(one, control, name))
+    } catch (cause) {
+      refuse(`[control] url: ${(cause as Error).message}`)
+    }
+  }
+  const provider = providers[0]!
   const pick = <K extends keyof ProfileInput>(key: K) => input[key] ?? defaults[key]
   const from = <K extends keyof CoreSettings>(key: K): CoreSettings[K] | undefined => base?.settings[key]
 
@@ -258,9 +293,11 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
     if (!isRepo(spec)) refuse(`a repo is "owner/name" or a git URL, not ${JSON.stringify(spec)}`)
   }
   const baseName = base?.base ?? origin.baseName ?? name
-  const state: StateProvider | undefined = pick("state") ?? base?.state
-  if (state !== undefined && state?.kind !== "state") refuse("state is a state provider, such as awsState({ table }) or cloudflareState({ accountId, token })")
-  if (pick("shared") === true && !state) {
+  const kept: StateProvider | undefined = pick("state") ?? base?.state
+  if (kept !== undefined && kept?.kind !== "state") refuse("state is a state provider, such as awsState({ table }) or cloudflareState({ accountId, token })")
+  // Through a control plane the sandboxes are read from it, not from where it keeps them.
+  const state = control ? undefined : kept
+  if (pick("shared") === true && !kept) {
     refuse(
       "shared = true is now said by where the sandboxes are kept: a state provider. " +
         'In config.toml, [profiles.<name>.state] provider = "aws" (a DynamoDB table) or "cloudflare" (a D1 database); in config as code, state: awsState({ ... })',
@@ -268,6 +305,8 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   }
   const cron: CronProvider | undefined = pick("cron") ?? base?.cron
   if (cron !== undefined && cron?.kind !== "cron") refuse("cron is a cron provider, such as modalCron({ ... })")
+  const auth: AuthProvider | undefined = pick("auth") ?? base?.auth
+  if (auth !== undefined && auth?.kind !== "auth") refuse("auth is an auth provider, such as oidc({ issuer, clientId, allow })")
   return {
     name,
     base: baseName,
@@ -276,8 +315,11 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
     providers,
     plugins,
     ...(state ? { state } : {}),
-    shared: state !== undefined,
+    shared: state !== undefined || control !== undefined,
     ...(cron ? { cron } : {}),
+    ...(auth ? { auth } : {}),
+    ...(control ? { control } : {}),
+    direct: { ...(given?.url ? { control: given } : {}), providers: direct },
     source: origin.source ?? "",
     ...(origin.repo ? { repo: origin.repo } : {}),
     ...(origin.ignored?.length ? { ignored: origin.ignored } : {}),

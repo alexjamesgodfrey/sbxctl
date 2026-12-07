@@ -19,6 +19,7 @@
  */
 import type { Effect } from "effect"
 import type { SessionSource } from "./knowledge.ts"
+import type { PersonInfo } from "./served.ts"
 
 // ---------------------------------------------------------------- capabilities
 
@@ -466,9 +467,11 @@ export interface CommandContext extends ProfileContext {
   /**
    * A sandbox of the profile and its running instance, with this plugin's context for it.
    * `wake`: wake it when it is asleep (without introducing it to this machine's apps); otherwise
-   * a sandbox that is asleep is null. Output of a wake goes to stderr.
+   * a sandbox that is asleep is null. Output of a wake goes to stderr. `admit`: and let this
+   * person in to one that was awake already (the plugins' `admit`), for a command that then
+   * enters it: someone else may have woken it.
    */
-  readonly open: (name: string, options?: { readonly wake?: boolean }) => Promise<{ readonly ctx: SandboxContext; readonly instance: Instance } | null>
+  readonly open: (name: string, options?: { readonly wake?: boolean; readonly admit?: boolean }) => Promise<{ readonly ctx: SandboxContext; readonly instance: Instance } | null>
   /** What the profile's image is built from when no plugin changes it (`startFrom`): sbxctl's
    * base, and every plugin's layers. */
   readonly imageSpec: () => ImageSpec
@@ -500,6 +503,11 @@ export interface PluginCommand {
   readonly positionals?: string
   /** Hidden from the command list: run by sbxctl itself (an ssh ProxyCommand, say). */
   readonly internal?: boolean
+  /**
+   * It needs the profile's credentials and nothing of the machine it is typed on: for a profile
+   * with a control plane, the control plane runs it, and what it prints is shown here.
+   */
+  readonly remote?: boolean
   readonly run: (ctx: CommandContext, args: { values: Record<string, unknown>; positionals: string[] }) => Awaitable<void | number>
 }
 
@@ -557,7 +565,25 @@ export interface SandboxPlugin {
   /** Called asynchronously during boot when the instance is created ("created") or when the guest
    * writes a milestone to /run/sbx/events (e.g. "ssh:ready", "t3:ready"). */
   readonly bootEvent?: (ctx: SandboxContext, instance: Instance, event: string, options: { readonly pair: boolean; readonly open: boolean }) => Awaitable<void>
-  /** The sandbox is up. `firstBoot` and `pair` say whether to introduce it to clients. */
+  /**
+   * On a person's machine, before a sandbox is made or woken for them by the profile's control
+   * plane: what of theirs it needs from here. What is returned is told to the control plane with
+   * the request (their public key, their git name); what is to be kept for later wakes the hook
+   * stores itself, as a secret of the provider (their GitHub token). Only called for a profile
+   * that has a control plane.
+   */
+  readonly bring?: (ctx: ProfileContext) => Awaitable<PersonInfo | void>
+  /**
+   * A person is let in to a sandbox that runs: what they need inside it and at its edge, done
+   * with the profile's credentials (their account and key, their token at the edge). Called where
+   * those credentials are: on the person's own machine before `ready`, or on the profile's
+   * control plane, where `ready` is never called.
+   */
+  readonly admit?: (ctx: SandboxContext, instance: Instance) => Awaitable<void>
+  /**
+   * The sandbox is up: this machine's half (its way in, its apps). `firstBoot` and `pair` say
+   * whether to introduce it to clients. Never called on a control plane.
+   */
   readonly ready?: (ctx: SandboxContext, instance: Instance, options: { pair: boolean; open: boolean }) => Awaitable<void>
   /** Lines for `sbx up` to print about a running sandbox. */
   readonly info?: (ctx: SandboxContext, instance: Instance) => Awaitable<ReadonlyArray<string>>

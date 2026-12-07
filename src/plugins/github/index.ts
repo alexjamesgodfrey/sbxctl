@@ -12,6 +12,8 @@
  *   T3, Rex) acts as the person who made the sandbox. A person's token is kept as a provider
  *   secret so that it is there at every wake, and given to the running edge when they connect.
  *   Everyone who can use the provider account could read those secrets, as they could any other.
+ *   With a control plane (core/served.ts) only it can: a person's machine hands their token to
+ *   it (`bring`), and the control plane's sbx takes it from the secret, never from a machine.
  */
 import { createHash } from "node:crypto"
 import { spawnSync } from "node:child_process"
@@ -19,6 +21,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { STATE_DIR, sq } from "../../core/host.ts"
 import { self } from "../../core/self.ts"
+import { served } from "../../core/served.ts"
 import type { Finding, ProfileContext, SandboxPlugin } from "../../core/plugin.ts"
 import { account } from "../../core/shared.ts"
 import boot from "./guest/boot.sh" with { type: "text" }
@@ -113,9 +116,18 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
   let mine: Promise<{ token: string; login: string } | null> | undefined
   let confirmedSecret = false
   const attachedFor = new Set<string>()
+  /** As the control plane's sbx: the token of the person it acts for, as their machine left it. */
+  const keptMine = async (ctx: ProfileContext): Promise<{ token: string; login: string } | null> => {
+    if (!(await ctx.provider.hasSecret(personSecret(me)))) return null
+    const kept = await ctx.provider.readSecret(personSecret(me))
+    const token = kept[`SBX_GH_TOKEN_${envName(me)}`]
+    return token ? { token, login: kept[`SBX_GH_LOGIN_${envName(me)}`] ?? "x-access-token" } : null
+  }
   /** This person's token, stored as their provider secret when that is new or changed. */
   const storeMine = (ctx: ProfileContext) =>
     (mine ??= (async () => {
+      // Nothing of the machine a control plane runs on is anyone's: their own machine stored it.
+      if (served()) return null
       const token = tokenHere()
       if (!token) {
         ctx.say("warning: no GitHub token on this machine (`gh auth login`), so you can't act on GitHub in sandboxes")
@@ -165,7 +177,12 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
         return found
       })
     },
-    doctor: async (): Promise<Finding[]> => {
+    doctor: async (ctx): Promise<Finding[]> => {
+      if (served()) {
+        return (await ctx.provider.hasSecret(personSecret(me)))
+          ? [{ level: "ok", label: `your GitHub token (kept for ${me})` }]
+          : [{ level: "fix", label: "your GitHub token", fix: "gh auth login on your machine, then `sbx up` a sandbox from it: your token is kept for the sandboxes you use" }]
+      }
       const token = tokenHere()
       if (!token) return [{ level: "fix", label: "your GitHub token", fix: "gh auth login (sandboxes act on GitHub as you, with gh's token)" }]
       try {
@@ -180,10 +197,15 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
       files: [{ path: "/run/sbx/person.d/github.sh", content: person }],
       steps: [{ kind: "boot", order: 12, name: "github", script: boot }],
     }),
-    // On this machine: the running edge gets this person's token, in case it started without it.
-    ready: async (ctx, instance) => {
+    // What a control plane needs of this person, from their machine: their token, kept as a secret.
+    bring: async (ctx) => {
+      await storeMine(ctx)
+    },
+    // Where the profile's credentials are: the running edge gets this person's token, in case it
+    // started without it.
+    admit: async (ctx, instance) => {
       if (attachedFor.delete(ctx.sandbox.name)) return
-      const found = await storeMine(ctx)
+      const found = served() ? await keptMine(ctx) : await storeMine(ctx)
       if (!found) return
       const r = await instance.sidecarExec("edge", `mkdir -p /run/edge/people && umask 077 && cat > /run/edge/people/${sq(me)}.json`, {
         stdin: JSON.stringify({ token: found.token, login: found.login }),

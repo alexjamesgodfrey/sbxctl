@@ -20,6 +20,7 @@ import { person } from "../knowledge/person.ts"
 import { s3Store } from "../knowledge/s3.ts"
 import { onePassword } from "../secrets/onepassword.ts"
 import { modalCron } from "../cron/modal.ts"
+import { oidc } from "../auth/oidc.ts"
 import { secretFields } from "./secrets.ts"
 import { awsState } from "../state/aws.ts"
 import { cloudflareState } from "../state/cloudflare.ts"
@@ -54,6 +55,17 @@ export const DEFAULTS: Record<string, Section> = {
   // secrets or state are there; secret names a Modal secret whose keys it gets in its
   // environment. Made once with `sbx cron setup`; needs a state provider.
   cron: { provider: "", app: "", role_arn: "", region: "", secret: "" },
+  // The profile's control plane: an `sbx serve` that runs where the profile's credentials are.
+  // With url, a person's machine needs none of them, only a sign-in there (`sbx login`): the
+  // control plane makes, wakes and removes the sandboxes, and this machine keeps its own half
+  // (its way in, its apps). On the control plane itself, and with SBX_CONTROL=off, it is not used.
+  control: { url: "" },
+  // The profile's auth provider: who may use it through a control plane, and how they sign in.
+  // provider: "oidc" (any OpenID Connect issuer: issuer, and client_id, the public client people
+  // sign in to with a device code). Who may: allow (emails) and allow_domain; admins may also
+  // change what is the team's. [auth.people] names a person where the start of their email is
+  // not their name; [auth.require] lists claims a sign-in must carry.
+  auth: { provider: "", issuer: "", client_id: "", audience: "", scopes: [], allow: [], allow_domain: "", admins: [], people: {}, require: {} },
   // Credentials: profile, a profile in ~/.modal.toml; or secret, a secret of the profile's secret
   // provider ([secrets]) with the fields token_id and token_secret. workspace only names the
   // Modal workspace for people.
@@ -437,6 +449,29 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
         })
       : undefined
 
+  const ctl = c.control!
+  if (typeof ctl.url !== "string") refuse(`[control] url is the address of the profile's control plane, not ${JSON.stringify(ctl.url)}`)
+  const au = c.auth!
+  if (!["", "oidc"].includes(au.provider)) refuse(`[auth] provider is "oidc", not ${JSON.stringify(au.provider)}`)
+  for (const key of ["scopes", "allow", "admins"]) if (!Array.isArray(au[key])) refuse(`[auth] ${key} is a list, not ${JSON.stringify(au[key])}`)
+  for (const key of ["people", "require"]) if (!isTable(au[key])) refuse(`[auth.${key}] is a table, not ${JSON.stringify(au[key])}`)
+  const auth =
+    au.provider === "oidc"
+      ? checked("[auth]", () =>
+          oidc({
+            issuer: String(au.issuer),
+            clientId: String(au.client_id),
+            ...(au.audience ? { audience: String(au.audience) } : {}),
+            ...(au.scopes.length ? { scopes: au.scopes.map(String) } : {}),
+            allow: au.allow.map(String),
+            ...(au.allow_domain ? { allowDomain: String(au.allow_domain) } : {}),
+            admins: au.admins.map(String),
+            people: Object.fromEntries(Object.entries(au.people).map(([email, person]) => [email, String(person)])),
+            require: Object.fromEntries(Object.entries(au.require).map(([claim, value]) => [claim, String(value)])),
+          }),
+        )
+      : undefined
+
   const build = {
     modal: () =>
       modal({
@@ -576,6 +611,8 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
     },
     ...(state ? { state } : {}),
     ...(cron ? { cron } : {}),
+    ...(auth ? { auth } : {}),
+    ...(ctl.url ? { control: { url: ctl.url } } : {}),
   }
 }
 

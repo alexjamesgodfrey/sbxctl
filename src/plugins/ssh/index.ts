@@ -33,6 +33,7 @@ import { gitGlobal, sleep, sq } from "../../core/host.ts"
 import { lendSocket, publishedPorts, type CommandContext, type Instance, type PluginCommand, type SandboxContext, type SandboxPlugin } from "../../core/plugin.ts"
 import { findRepo } from "../../core/repo.ts"
 import { selfCommand } from "../../core/self.ts"
+import { served, servedPerson } from "../../core/served.ts"
 import { account } from "../../core/shared.ts"
 import {
   carry, configPath, forwarderPid, hostAlias, hostsPath, keyPath, lendLogPath, lendPidPath, lenderPid, logPath, pidPath, portsPath,
@@ -311,7 +312,30 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
   const mintToken = (instance: Instance) =>
     instance.connectToken(relayPort, JSON.stringify({ user, from: hostname() })).catch(() => null)
 
-  /** This person's account in the sandbox, this machine's host entry and forwarder. */
+  /**
+   * Who is let in, and with which key: the person at this machine, with its key; or, for the
+   * control plane's sbx (served.ts), the person it acts for, as their own machine described them.
+   * One who sent no key has no account: they use the sandbox some other way than ssh.
+   */
+  const entrant = (ctx: { readonly settings: SandboxContext["settings"] }): { readonly key: string; readonly gitName: string; readonly gitEmail: string } => {
+    if (!served()) return { key: ensureKey(), gitName: ctx.settings.git.name || gitGlobal("name"), gitEmail: ctx.settings.git.email || gitGlobal("email") }
+    const person = servedPerson()
+    return { key: person.key ?? "", gitName: person.gitName ?? "", gitEmail: person.gitEmail ?? "" }
+  }
+
+  /** This person's account in the sandbox, with their key: what lets them in. */
+  const letIn = async (ctx: SandboxContext, instance: Instance) => {
+    const { name } = ctx.sandbox
+    // Made while it booted (`init-person`).
+    if (bootedUsers.delete(name)) return
+    const { key, gitName, gitEmail } = served() ? entrant(ctx) : { key: ensureKey(), gitName: gitGlobal("name"), gitEmail: gitGlobal("email") }
+    if (!key) return
+    const made = await instance.exec(`/run/sbx/ssh/person.sh ${sq(user)}`, { stdin: `${key}\n${gitName}\n${gitEmail}\n`, timeoutSeconds: 120 })
+    if (made.code !== 0) throw new Error(`could not set up your account (${user}) in ${name}: ${(made.stderr || made.stdout).trim().slice(-300)}`)
+    for (const line of made.stdout.split("\n")) if (line.startsWith("[sbx]")) ctx.say(line.slice(6))
+  }
+
+  /** This machine's host entry and forwarder for a sandbox its person was let in to. */
   const connect = async (ctx: SandboxContext, instance: Instance) => {
     const { name } = ctx.sandbox
     const pendingEarly = earlyForward.get(name)
@@ -319,14 +343,9 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       earlyForward.delete(name)
       await pendingEarly
     }
-    const key = ensureKey()
+    ensureKey()
     // It is awake, whatever a connection that doesn't wake it found a moment ago.
     noteAwake(name)
-    if (!bootedUsers.delete(name)) {
-      const made = await instance.exec(`/run/sbx/ssh/person.sh ${sq(user)}`, { stdin: `${key}\n${gitGlobal("name")}\n${gitGlobal("email")}\n`, timeoutSeconds: 120 })
-      if (made.code !== 0) throw new Error(`could not set up your account (${user}) in ${name}: ${(made.stderr || made.stdout).trim().slice(-300)}`)
-      for (const line of made.stdout.split("\n")) if (line.startsWith("[sbx]")) ctx.say(line.slice(6))
-    }
     const pendingPrep = createdPrep.get(name)
     createdPrep.delete(name)
     const allocation = await (pendingPrep ?? prepareHost(ctx, name))
@@ -364,7 +383,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         const [name, ...command] = positionals
         if (!name) throw new Error("usage: sbx ssh NAME [--no-wake] [-- COMMAND...]")
         const noWake = values["no-wake"] === true || process.env.SBX_SSH_NO_WAKE === "1"
-        const opened = await ctx.open(name, { wake: !noWake })
+        const opened = await ctx.open(name, { wake: !noWake, admit: true })
         if (!opened) {
           if (!noWake) throw new Error(`${name} did not wake`)
           process.stderr.write(`sbx: ${name} is asleep (--no-wake): \`sbx up ${name}\` wakes it\n`)
@@ -635,11 +654,11 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         { path: "/run/sbx/ssh/person.sh", content: person, mode: "700" },
       ]
       if (!ctx.planning && ctx.sandbox.firstBoot) {
-        const key = ensureKey()
-        const gitName = ctx.settings.git.name || gitGlobal("name")
-        const gitEmail = ctx.settings.git.email || gitGlobal("email")
-        files.push({ path: "/run/sbx/ssh/init-person", content: `${user}\n${key}\n${gitName}\n${gitEmail}\n`, mode: "600" })
-        bootedUsers.add(ctx.sandbox.name)
+        const { key, gitName, gitEmail } = entrant(ctx)
+        if (key) {
+          files.push({ path: "/run/sbx/ssh/init-person", content: `${user}\n${key}\n${gitName}\n${gitEmail}\n`, mode: "600" })
+          bootedUsers.add(ctx.sandbox.name)
+        }
       }
       return {
         env: {
@@ -690,6 +709,13 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         await p
       }
     },
+    // What a control plane is told of the person at this machine, to let them in.
+    bring: (ctx) => {
+      const { key, gitName, gitEmail } = entrant(ctx)
+      return { key, ...(gitName ? { gitName } : {}), ...(gitEmail ? { gitEmail } : {}) }
+    },
+    // Where the profile's credentials are: the person's account, with their key.
+    admit: letIn,
     // On this machine, every time the sandbox is brought up from here: before T3 pairs (its
     // pairing link points at the forward).
     ready: async (ctx, instance) => {

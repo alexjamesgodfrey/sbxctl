@@ -1,0 +1,210 @@
+/**
+ * The OpenID Connect auth provider: people sign in at an issuer a team already has (its own
+ * sign-in, Google, Okta), and the control plane takes the issuer's word for who they are.
+ *
+ * What a client sends is the issuer's ID token for `clientId`: a signed statement, made out to
+ * this client, of who signed in. That is what Kubernetes takes from its users too. It is checked
+ * here without asking the issuer about each request: its signature against the issuer's published
+ * keys, that it is the issuer's, made out to `clientId`, and not expired. An access token is taken
+ * in its place only when `audience` names what it must be for, and it is.
+ *
+ * Who may use the profile is the profile's to say, not the issuer's: `allow` (emails) and
+ * `allowDomain`. An issuer signs in anyone it knows.
+ */
+import { personOf, type AuthProvider, type Identity, type SignIn } from "../core/auth.ts"
+
+export interface OidcOptions {
+  /** The issuer, as its tokens name it: "https://auth.example.com". Its configuration is read
+   * from <issuer>/.well-known/openid-configuration. */
+  readonly issuer: string
+  /** The public client people sign in to, with a device code. Their ID tokens are made out to it. */
+  readonly clientId: string
+  readonly scopes?: ReadonlyArray<string>
+  /** Also take an access token that is for this audience (its `aud`). */
+  readonly audience?: string
+  /** Who may use the profile, by the email the issuer verified. */
+  readonly allow?: ReadonlyArray<string>
+  /** And everyone with an email at this domain: "example.com". */
+  readonly allowDomain?: string
+  /** Who of them may change what is the team's. */
+  readonly admins?: ReadonlyArray<string>
+  /** A person's name in sbx, by email, where what stands before the `@` is not it. */
+  readonly people?: Readonly<Record<string, string>>
+  /** Claims a token must carry, by name: the value itself, or a list that has it. */
+  readonly require?: Readonly<Record<string, string>>
+  /** Stand-in for the network (tests). */
+  readonly fetch?: (url: string, init?: RequestInit) => Promise<Response>
+  /** Stand-in for the clock (tests): epoch seconds. */
+  readonly now?: () => number
+}
+
+export const DEFAULT_SCOPES = ["openid", "email", "profile", "offline_access"]
+
+interface Discovery {
+  readonly issuer: string
+  readonly jwks_uri: string
+  readonly userinfo_endpoint?: string
+  readonly token_endpoint?: string
+  readonly device_authorization_endpoint?: string
+}
+
+/** A key as an issuer publishes it. */
+interface Jwk {
+  readonly kty?: string
+  readonly kid?: string
+  readonly alg?: string
+  readonly crv?: string
+  readonly use?: string
+  readonly [field: string]: unknown
+}
+type ImportParams = Parameters<typeof crypto.subtle.importKey>[2]
+type VerifyParams = Parameters<typeof crypto.subtle.verify>[0]
+
+const b64url = (text: string): Uint8Array<ArrayBuffer> => {
+  const bytes = Buffer.from(text.replace(/-/g, "+").replace(/_/g, "/"), "base64")
+  const out = new Uint8Array(new ArrayBuffer(bytes.length))
+  out.set(bytes)
+  return out
+}
+
+/** How WebCrypto checks a signature made with `alg`, or null for one this does not take. */
+const algorithm = (alg: string, jwk: Jwk): { readonly key: ImportParams; readonly verify: VerifyParams } | null => {
+  const hash = `SHA-${alg.slice(2)}`
+  if (/^RS(256|384|512)$/.test(alg)) return { key: { name: "RSASSA-PKCS1-v1_5", hash }, verify: { name: "RSASSA-PKCS1-v1_5" } }
+  if (/^PS(256|384|512)$/.test(alg)) return { key: { name: "RSA-PSS", hash }, verify: { name: "RSA-PSS", saltLength: Number(alg.slice(2)) / 8 } }
+  if (/^ES(256|384|512)$/.test(alg)) return { key: { name: "ECDSA", namedCurve: jwk.crv ?? `P-${alg === "ES512" ? "521" : alg.slice(2)}` }, verify: { name: "ECDSA", hash } }
+  if (alg === "EdDSA" && jwk.crv === "Ed25519") return { key: { name: "Ed25519" }, verify: { name: "Ed25519" } }
+  return null
+}
+
+/** The issuer's configuration document. */
+export const discover = async (issuer: string, get: (url: string, init?: RequestInit) => Promise<Response> = fetch): Promise<Discovery> => {
+  const base = issuer.replace(/\/+$/, "")
+  let response: Response
+  try {
+    response = await get(`${base}/.well-known/openid-configuration`, { signal: AbortSignal.timeout(15_000) })
+  } catch (cause) {
+    throw new Error(`could not reach the issuer ${base}: ${cause instanceof Error ? cause.message : String(cause)}`)
+  }
+  if (!response.ok) throw new Error(`${base} has no OpenID Connect configuration (HTTP ${response.status} from /.well-known/openid-configuration)`)
+  const found = (await response.json()) as Discovery
+  if (typeof found.jwks_uri !== "string" || typeof found.issuer !== "string") throw new Error(`${base}/.well-known/openid-configuration names no issuer or no keys`)
+  // What a token of it says, to the letter: one that names another issuer is not this one's.
+  if (found.issuer.replace(/\/+$/, "") !== base) throw new Error(`${base} says it is ${found.issuer}: [auth] issuer has to be that, exactly`)
+  return found
+}
+
+export const oidc = (options: OidcOptions): AuthProvider => {
+  const issuer = String(options.issuer ?? "").replace(/\/+$/, "")
+  if (!/^https:\/\/[^\s/]+/.test(issuer) && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(issuer)) throw new Error(`issuer is the https address of an OpenID Connect issuer, not ${JSON.stringify(options.issuer)}`)
+  if (!options.clientId) throw new Error("client_id is the public client people sign in to at the issuer")
+  const lower = (list: ReadonlyArray<string> | undefined) => (list ?? []).map((one) => String(one).trim().toLowerCase()).filter(Boolean)
+  const allow = lower(options.allow)
+  const admins = lower(options.admins)
+  const domain = (options.allowDomain ?? "").trim().toLowerCase().replace(/^@/, "")
+  if (!allow.length && !domain && !admins.length) throw new Error('says nobody may use the profile: allow = ["person@example.com"], or allow_domain = "example.com"')
+  const people = Object.fromEntries(Object.entries(options.people ?? {}).map(([email, name]) => [email.trim().toLowerCase(), String(name)]))
+  for (const [email, name] of Object.entries(people)) {
+    if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(name) || name === "root" || name === "cron") throw new Error(`[auth.people] ${email}: a name in sandboxes is lowercase letters, digits, dashes and underscores, not ${JSON.stringify(name)}`)
+  }
+  const get = options.fetch ?? fetch
+  const now = options.now ?? (() => Date.now() / 1000)
+  const scopes = options.scopes?.length ? [...options.scopes] : DEFAULT_SCOPES
+
+  let discovery: Promise<Discovery> | undefined
+  const configuration = () => {
+    discovery ??= discover(issuer, get)
+    // A failure isn't kept: an issuer that was down is asked again by the next request.
+    discovery.catch(() => (discovery = undefined))
+    return discovery
+  }
+  let keys: { readonly at: number; readonly found: ReadonlyArray<Jwk> } | undefined
+  const jwks = async (fresh: boolean): Promise<ReadonlyArray<Jwk>> => {
+    // Asked anew for a key it has not seen (the issuer changed keys), but not more than once a minute.
+    if (keys && (!fresh || now() - keys.at < 60)) return keys.found
+    const { jwks_uri } = await configuration()
+    const response = await get(jwks_uri, { signal: AbortSignal.timeout(15_000) })
+    if (!response.ok) throw new Error(`could not read the issuer's keys (HTTP ${response.status} from ${jwks_uri})`)
+    const found = ((await response.json()) as { keys?: Jwk[] }).keys ?? []
+    keys = { at: now(), found }
+    return found
+  }
+
+  /** A token's claims, once its signature is the issuer's. */
+  const signedClaims = async (token: string): Promise<Record<string, unknown>> => {
+    const parts = token.split(".")
+    if (parts.length !== 3) throw new Error("that is not a signed token of the issuer (sign in again: `sbx login`)")
+    let header: { alg?: string; kid?: string }
+    let claims: Record<string, unknown>
+    try {
+      header = JSON.parse(new TextDecoder().decode(b64url(parts[0]!))) as { alg?: string; kid?: string }
+      claims = JSON.parse(new TextDecoder().decode(b64url(parts[1]!))) as Record<string, unknown>
+    } catch {
+      throw new Error("that token can't be read (sign in again: `sbx login`)")
+    }
+    const alg = String(header.alg ?? "")
+    const matching = (list: ReadonlyArray<Jwk>) => list.filter((key) => (header.kid === undefined || key.kid === header.kid) && (key.alg === undefined || key.alg === alg) && (key.use === undefined || key.use === "sig"))
+    let candidates = matching(await jwks(false))
+    if (!candidates.length) candidates = matching(await jwks(true))
+    const signed = new TextEncoder().encode(`${parts[0]}.${parts[1]}`)
+    const signature = b64url(parts[2]!)
+    for (const jwk of candidates) {
+      const how = algorithm(alg, jwk)
+      if (!how) continue
+      try {
+        const key = await (crypto.subtle.importKey as (format: "jwk", key: Jwk, algorithm: ImportParams, extractable: boolean, usages: string[]) => Promise<Parameters<typeof crypto.subtle.verify>[1]>)("jwk", jwk, how.key, false, ["verify"])
+        if (await crypto.subtle.verify(how.verify, key, signature, signed)) return claims
+      } catch {
+        // A key that can't be used for this token: the next one.
+      }
+    }
+    throw new Error(`that token is not signed by ${issuer} (sign in again: \`sbx login\`)`)
+  }
+
+  const verify = async (token: string): Promise<Identity> => {
+    const claims = await signedClaims(token)
+    if (String(claims.iss ?? "").replace(/\/+$/, "") !== issuer) throw new Error(`that token is from ${String(claims.iss)}, and this profile takes ${issuer}'s`)
+    if (typeof claims.exp !== "number" || claims.exp <= now() - 30) throw new Error("your sign-in has expired: `sbx login`")
+    if (typeof claims.nbf === "number" && claims.nbf > now() + 60) throw new Error("that token is not valid yet (is this machine's clock right?)")
+    const audiences = (Array.isArray(claims.aud) ? claims.aud : [claims.aud]).map(String)
+    const forClient = audiences.includes(options.clientId)
+    const forAudience = options.audience !== undefined && options.audience !== "" && audiences.includes(options.audience)
+    if (!forClient && !forAudience) throw new Error(`that token is for ${audiences.join(", ") || "nothing"}, not for this profile's client (${options.clientId}): \`sbx login\` gets the right one`)
+    for (const [name, wanted] of Object.entries(options.require ?? {})) {
+      const value = claims[name]
+      if (!(Array.isArray(value) ? value.map(String).includes(wanted) : value !== undefined && String(value) === wanted)) throw new Error(`your sign-in lacks ${name} = ${wanted}, which this profile asks for`)
+    }
+    let email = typeof claims.email === "string" ? claims.email : ""
+    let verified = claims.email_verified
+    // An access token names the person and not their email: the issuer says it, asked with the token.
+    if (!email && !forClient) {
+      const { userinfo_endpoint } = await configuration()
+      if (userinfo_endpoint) {
+        const response = await get(userinfo_endpoint, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) })
+        if (response.ok) {
+          const info = (await response.json()) as { email?: string; email_verified?: unknown; sub?: string }
+          if (info.sub === claims.sub) {
+            email = info.email ?? ""
+            verified = info.email_verified
+          }
+        }
+      }
+    }
+    email = email.trim().toLowerCase()
+    if (!email) throw new Error("your sign-in names no email, which is how this profile knows its people (sign in again with the scope email: `sbx login`)")
+    if (verified === false) throw new Error(`${email} is not verified at ${issuer}`)
+    const admin = admins.includes(email)
+    if (!admin && !allow.includes(email) && !(domain && email.endsWith(`@${domain}`))) throw new Error(`${email} may not use this profile: whoever runs its control plane adds you to [auth] allow`)
+    return { subject: String(claims.sub ?? email), email, person: people[email] ?? personOf(email), admin }
+  }
+
+  const signIn = (): SignIn => ({
+    kind: "oidc",
+    issuer,
+    clientId: options.clientId,
+    scopes,
+    ...(options.audience ? { audience: options.audience } : {}),
+  })
+
+  return { kind: "auth", name: "oidc", description: `OpenID Connect at ${issuer}`, signIn, verify }
+}

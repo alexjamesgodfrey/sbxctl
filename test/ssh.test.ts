@@ -108,6 +108,8 @@ describe("the ssh plugin", () => {
     const auth = await freePort()
     const ctx = context({ ports: [{ name: "auth", port: auth }] })
     plugin.register!(ctx)
+    // Letting the person in (their account), then this machine's half, as the engine does.
+    await plugin.admit!(ctx, instance(calls))
     await plugin.ready!(ctx, instance(calls), { pair: false, open: true })
 
     expect(calls).toHaveLength(1)
@@ -207,9 +209,10 @@ describe("the ssh plugin", () => {
     const calls: Call[] = []
     const inst: Instance = { ...instance(calls), connectToken: async () => ({ url: "https://x", token: "header.e30=.sig" }) }
 
-    // A wake: `ready` alone.
+    // A wake: letting the person in, and `ready`.
     const ctx = context({ name: "bare", reg: nothing() })
     plugin.register!(ctx)
+    await plugin.admit!(ctx, inst)
     await plugin.ready!(ctx, inst, { pair: false, open: false })
     expect(started).toEqual([])
     expect(calls.map((c) => c.command)).toEqual([`/run/sbx/ssh/person.sh '${account()}'`])
@@ -534,7 +537,7 @@ describe("GitHub as each person", () => {
     const ctx = context()
     const p = plugin()
     p.register!(ctx)
-    await p.ready!(ctx, instance([], sidecar), { pair: false, open: true })
+    await p.admit!(ctx, instance([], sidecar))
     expect(sidecar).toHaveLength(1)
     expect(sidecar[0]!.command).toBe(`edge: mkdir -p /run/edge/people && umask 077 && cat > /run/edge/people/'${account()}'.json`)
     expect(JSON.parse(sidecar[0]!.stdin!)).toEqual({ token: "ghp_alice", login: "alice-gh" })
@@ -550,7 +553,7 @@ describe("GitHub as each person", () => {
     expect(await p.doctor!(ctx)).toEqual([{ level: "fix", label: "your GitHub token", fix: "gh auth login (sandboxes act on GitHub as you, with gh's token)" }])
   })
 
-  test("cached token hash skips login() and attached edge secret skips sidecarExec in ready()", async () => {
+  test("cached token hash skips login() and attached edge secret skips sidecarExec in admit()", async () => {
     let loginCalls = 0
     const secrets = new Map<string, Record<string, string>>()
     const ctx1 = context({ secrets })
@@ -567,8 +570,8 @@ describe("GitHub as each person", () => {
     await ctx2.registry.edge.secrets[0]!(ctx2.sandbox, false)
     expect(loginCalls).toBe(1)
 
-    // edge.secrets attached the user's secret for this sandbox, so ready() skips sidecarExec.
-    await p2.ready!(ctx2, instance([], sidecar), { pair: false, open: true })
+    // edge.secrets attached the user's secret for this sandbox, so admit() skips sidecarExec.
+    await p2.admit!(ctx2, instance([], sidecar))
     expect(sidecar).toHaveLength(0)
   })
 })
@@ -637,15 +640,15 @@ describe("sbx ssh --no-wake", () => {
 
   test("does not wake a sandbox that sleeps: exit 255, and says how to wake it", async () => {
     const r = await run({ "no-wake": true }, false)
-    expect(r.asked).toEqual([{ wake: false }])
+    expect(r.asked).toEqual([{ wake: false, admit: true }])
     expect(r.code).toBe(255)
     expect(r.said).toContain("api is asleep (--no-wake): `sbx up api` wakes it")
   })
 
   test("SBX_SSH_NO_WAKE=1 is the same; without either it wakes", async () => {
-    expect((await run({}, false, "1")).asked).toEqual([{ wake: false }])
+    expect((await run({}, false, "1")).asked).toEqual([{ wake: false, admit: true }])
     const woken = await run({}, false)
-    expect(woken.asked).toEqual([{ wake: true }])
+    expect(woken.asked).toEqual([{ wake: true, admit: true }])
     expect(woken.code).toBe("api did not wake")
   })
 })

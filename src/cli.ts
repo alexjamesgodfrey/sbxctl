@@ -49,7 +49,7 @@ const split = (argv: string[]): Parsed => {
 }
 
 // Not about one provider of a profile: `--provider` given to one of these is refused, never passed over.
-const NO_PROVIDER = new Set(["skill", "version", "--version", "tui", "trust", "config", "commands", "ls", "profile", "doorman", "state", "uninstall", "update"])
+const NO_PROVIDER = new Set(["skill", "version", "--version", "tui", "trust", "config", "commands", "ls", "profile", "doorman", "serve", "login", "logout", "whoami", "state", "uninstall", "update"])
 
 const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
 

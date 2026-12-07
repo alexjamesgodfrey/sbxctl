@@ -6,7 +6,7 @@ import { dirname, join } from "node:path"
 import { parse } from "smol-toml"
 import { parseArgs } from "node:util"
 import { Cause, Effect, Exit } from "effect"
-import { COMMANDS, commandLine } from "./commands.ts"
+import { COMMANDS, commandLine, rowsFor } from "./commands.ts"
 import { checkConfig, configPaths, meant, meantSetting } from "./core/check.ts"
 import { loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type ProfileConfig, type Root } from "./core/config.ts"
 import { makeEngine, type Engine, type WakeOutcome, type WakeRun } from "./core/engine.ts"
@@ -16,6 +16,7 @@ import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pul
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
 import { profilesOf, sandboxReport, wakeReport, type ProfileInfo } from "./core/report.ts"
+import { served } from "./core/served.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
 import { earlierNames, MACHINE_ONLY, todaysName, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
 import { releaseHeld } from "./core/shared.ts"
@@ -379,6 +380,51 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     return 0
   }
 
+  // A sign-in to a control plane: the one at URL, which needs no configuration here, or the
+  // profile's own ([control] url).
+  if (command === "login" || command === "logout" || command === "whoami") {
+    const given = values({ json: { type: "boolean" }, ...(command === "login" ? { "token-stdin": { type: "boolean" }, "no-open": { type: "boolean" } } : {}) })
+    const v = given.values as { json?: boolean; "token-stdin"?: boolean; "no-open"?: boolean }
+    if (given.positionals.length > 1) throw fail(`usage: ${prog} ${command} [URL]`)
+    const client = await import("./control/client.ts")
+    let url = given.positionals[0]
+    if (!url) {
+      const loaded = await loadRoot()
+      const profileName = parsed.profile ?? loaded.defaultProfile
+      if (!profileName) throw fail(`no profile given and no default profile: \`${prog} ${command} URL\`, with the address of a control plane`)
+      const control = loaded.profile(profileName).direct?.control
+      if (!control) throw fail(`profile ${profileName} has no control plane ([control] url): it is used with its provider's own credentials, and there is nothing to sign in to. For another one: \`${prog} ${command} URL\``)
+      url = control.url
+    }
+    url = client.controlUrl(url)
+    if (command === "logout") {
+      const signedOut = client.logout(url)
+      say(signedOut ? `signed out of ${url} on this machine` : `this machine was not signed in to ${url}`)
+      if (v.json) printJson({ url, signedOut })
+      return 0
+    }
+    if (command === "login") {
+      const { run } = await import("./core/host.ts")
+      const me = await client.login(url, {
+        ...(v["token-stdin"] ? { token: await Bun.stdin.text() } : {}),
+        say,
+        // Opened for a person at a terminal; a program reads the address from stderr.
+        ...(!v["no-open"] && process.stderr.isTTY && process.platform === "darwin" ? { open: (address: string) => void run("open", [address]) } : {}),
+      })
+      say(me.signedIn ? `signed in to ${url} as ${me.person}${me.email ? ` (${me.email})` : ""}${me.admin ? ", an admin" : ""}` : `${url} asks for no sign-in: it runs on this machine, as ${me.person}`)
+      if (v.json) printJson(me)
+      return 0
+    }
+    const me = await client.whoami(url)
+    const kept = client.signedIn(url)
+    if (v.json) printJson({ url, ...me, kept })
+    else {
+      console.log(me.signedIn ? `${me.person}${me.email ? `  (${me.email})` : ""}${me.admin ? "  admin" : ""}` : `${me.person}  (no sign-in: ${url} runs on this machine)`)
+      if (kept?.expiresAt) console.log(`  this machine's sign-in ${kept.renews ? "renews itself; the token it has now ends" : "ends"} ${new Date(kept.expiresAt * 1000).toISOString()}`)
+    }
+    return 0
+  }
+
   let root: Root
   try {
     root = await loadRoot()
@@ -432,7 +478,28 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     await Promise.all([...others.values()].map(([profileName, made]) => execute(withEngine(root, store, profileName, (engine) => engine.check, made)).catch((e) => say(`warning: ${profileName} on ${made}: ${text(e)}`))))
   }
 
+  /** The same for one profile: what a control plane looks at for whoever asks about it. */
+  const checkProfile = async (profileName: string) => {
+    await execute(withEngine(root, store, profileName, (engine) => engine.check)).catch((e) => say(`warning: ${profileName}: ${text(e)}`))
+    const own = root.profile(profileName).provider.name
+    const others = new Set(store.all().filter((sandbox) => sandbox.profile === profileName && sandbox.status === "awake").map((sandbox) => madeOn(root, store, sandbox.name)).filter((made): made is string => !!made && made !== own))
+    await Promise.all([...others].map((made) => execute(withEngine(root, store, profileName, (engine) => engine.check, made)).catch((e) => say(`warning: ${profileName} on ${made}: ${text(e)}`))))
+  }
+
   switch (command) {
+    case "serve": {
+      const v = values({ host: { type: "string" }, port: { type: "string" } }).values
+      const port = Number(v.port ?? 8321)
+      if (!Number.isInteger(port) || port < 0 || port > 65535) throw fail(`--port is a port number, not ${JSON.stringify(v.port)}`)
+      const { serve } = await import("./control/server.ts")
+      try {
+        serve({ root, host: v.host ?? "127.0.0.1", port, say })
+      } catch (cause) {
+        throw fail(text(cause))
+      }
+      await new Promise(() => {})
+      return 0
+    }
     case "doorman": {
       const v = values({ port: { type: "string" } }).values
       const { doorman } = await import("./core/doorman.ts")
@@ -470,13 +537,16 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         const { tags } = sandboxReport(sandbox)
         return wanted.every(([key, value]) => Object.hasOwn(tags, key) && (value === undefined || tags[key] === value))
       }
-      if (!v.local) await checkAll()
+      // For someone signed in to a control plane: the profile they asked about, and no other of this machine's.
+      const only = served() ? (parsed.profile ?? root.defaultProfile) : undefined
+      const shown = (sandbox: Sandbox) => has(sandbox) && (only === undefined || sandbox.profile === only)
+      if (!v.local) await (only === undefined ? checkAll() : checkProfile(only))
       if (v.json) {
-        printJson({ sandboxes: store.all().filter(has).map(sandboxReport) })
+        printJson({ sandboxes: store.all().filter(shown).map(sandboxReport) })
         return 0
       }
       if (root.untrusted) say(`note: this repo's sandbox config (${root.untrusted.file}) is not trusted on this machine; \`${prog} trust\` to use it`)
-      const all = store.all().filter(has)
+      const all = store.all().filter(shown)
       const wide = Math.max(18, ...all.map((sandbox) => sandbox.name.length))
       // Which provider each is on, once a profile here has more than one to be on.
       const several = root.names.some((profileName) => {
@@ -768,7 +838,100 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   /** A sandbox after `up`: what it is now, and where it is reached. */
   const result = async (sandbox: string) => ({ sandbox: sandboxReport(store.get(sandbox)!), urls: addresses(await engine((e) => e.urls(sandbox), providerFor(sandbox))) })
 
+  /**
+   * For a profile that is used through its control plane (core/served.ts): run this command there,
+   * as it was typed, and show what it prints. What it needs is the profile's credentials, and
+   * nothing of this machine.
+   */
+  const control = root.profile(profileName).control
+  const forward = async (): Promise<number> => {
+    const { runRemote } = await import("./control/client.ts")
+    const own = rest.includes("--") ? rest.slice(0, rest.indexOf("--")) : rest
+    const stdin = command === "run" && own.includes("--stdin") ? await Bun.stdin.text() : undefined
+    return runRemote(
+      control!.url,
+      { profile: profileName, argv: [...(asked !== undefined ? ["--provider", asked] : []), command, ...rest], ...(stdin !== undefined ? { stdin } : {}) },
+      { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) },
+    )
+  }
+  if (control) {
+    const rows = rowsFor([command, ...rest.filter((word) => !word.startsWith("-"))])
+    if (rows.length === 1 && rows[0]!.control === "forward") return forward()
+  }
+  /** The sandbox of this profile that runs as the instance `id`, for what a control plane is asked about one. */
+  const runningAs = async (id: string): Promise<Sandbox> => {
+    const find = () => store.all().find((sandbox) => sandbox.profile === profileName && sandbox.instanceId === id)
+    // One this machine has not seen run yet: a teammate woke it.
+    if (!find()) await execute(withEngine(root, store, profileName, (e) => e.sync)).catch((e) => say(`warning: ${text(e)}`))
+    const found = find()
+    if (!found) throw fail(`no sandbox of profile ${profileName} runs as ${id}: it went to sleep or was removed (\`${prog} up\` it again)`)
+    return found
+  }
+
   switch (command) {
+    // Internal, for a control plane (control/server.ts) and the machines that use a profile
+    // through one: this profile's sandboxes as they are kept, whole.
+    case "_records": {
+      const given = values({ check: { type: "boolean" } })
+      const only = given.positionals[0]
+      if (only) await engine((e) => e.refresh(only), providerFor(only, false))
+      else if (given.values.check) await checkProfile(profileName)
+      else await engine((e) => e.sync)
+      printJson({ sandboxes: store.all().filter((sandbox) => sandbox.profile === profileName && (only === undefined || sandbox.name === only)) })
+      return 0
+    }
+    // Internal: what the provider is, for a machine that only reaches it through a control plane.
+    case "_provider": {
+      values({})
+      printJson(await engine((e) => Effect.succeed(e.facts)))
+      return 0
+    }
+    // Internal: something asked of a running instance by its id (stdin: the request, as JSON).
+    case "_instance": {
+      values({})
+      let request: { id: string; action: string; command?: string; stdin?: string; timeoutSeconds?: number; port?: number }
+      try {
+        request = JSON.parse(await Bun.stdin.text()) as typeof request
+      } catch {
+        throw fail("_instance reads a JSON request on stdin")
+      }
+      if (typeof request?.id !== "string" || typeof request.action !== "string") throw fail('_instance reads { "id": ..., "action": ... } on stdin')
+      const sandbox = await runningAs(request.id)
+      printJson(await engine((e) => e.instance(sandbox.name, request), madeOn(root, store, sandbox.name)))
+      return 0
+    }
+    // Internal, only ever started by a control plane: a way in to a port of an instance, printed
+    // as one line. One that lives with the process that asked (`held`) keeps this one running.
+    case "_connect": {
+      const given = values({ port: { type: "string" }, metadata: { type: "string" } })
+      const id = given.positionals[0]
+      if (!id || !given.values.port) throw fail("usage: _connect INSTANCE --port N [--metadata JSON]")
+      const sandbox = await runningAs(id)
+      const made = (await engine((e) => e.instance(sandbox.name, { id, action: "connect", port: Number(given.values.port), metadata: given.values.metadata ?? "{}" }), madeOn(root, store, sandbox.name))) as { url: string; token: string; header?: string }
+      const held = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/.test(made.url)
+      process.stdout.write(`${JSON.stringify({ ...made, ...(held ? { held: true } : {}) })}\n`)
+      if (!held) return 0
+      // Until whoever started this ends it, or is gone itself.
+      const parent = process.ppid
+      await new Promise<void>((done) => setInterval(() => process.ppid !== parent && done(), 5_000))
+      return 0
+    }
+    // Internal, only ever started by a control plane: keep a provider secret, or look for one
+    // (stdin: the request, as JSON). Nothing of a secret is printed.
+    case "_secret": {
+      values({})
+      const request = JSON.parse(await Bun.stdin.text()) as { action: "has" | "put"; name: string; values?: Record<string, string> }
+      const has = await execute(
+        Effect.gen(function* () {
+          const provider = yield* SandboxProvider
+          if (request.action === "has") return yield* provider.hasSecret(request.name)
+          yield* provider.putSecret(request.name, request.values ?? {})
+          return true
+        }).pipe(Effect.provide(onProvider(root.profile(profileName), asked).provider.layer)),
+      )
+      printJson({ has })
+      return 0
+    }
     case "up": {
       const v = values({ repo: { type: "string" }, branch: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
       let tags: Record<string, string> = {}
@@ -1368,6 +1531,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     return 0
   }
   const args = parseArgs({ args: own, options: { ...found.options }, allowPositionals: true, strict: true })
+  // One that needs the profile's credentials and nothing of this machine: its control plane runs it.
+  if (control && found.remote) return forward()
   // A provider's own command runs on that provider, and on no other.
   if (found.provider && asked !== undefined && asked !== found.provider) throw fail(`\`${prog} ${found.name}\` is the ${found.provider} provider's: it does not take --provider ${asked}`)
   // A plugin's command is about a sandbox when its first argument names one of the profile's

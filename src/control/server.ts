@@ -1,0 +1,439 @@
+/**
+ * The control plane (`sbx serve`): sbx's commands over HTTP, for programs, and for people who
+ * have a sign-in in place of the profile's credentials.
+ *
+ * It adds nothing of its own. A request is one sbx command, run as a process of its own exactly
+ * as a person would type it, and answered with what that command printed: the same JSON documents
+ * (`--json`), the same messages. So whatever sbx can do, a program can do through this, and a
+ * command that is added to sbx is here without anything being written twice.
+ *
+ * Two ways to run it:
+ *
+ *   - On your own machine (it listens on loopback): for an app that drives sbx without spawning
+ *     it. No sign-in: whoever can reach loopback is you, and every command runs as you would run it.
+ *   - Where a team's credentials are, for profiles with an auth provider (`[auth]`): a person signs
+ *     in at the team's issuer, and each command they send runs here as them (core/served.ts): with
+ *     the profile's provider, and with nothing of this machine added to the sandbox. Only what
+ *     needs those credentials is taken (`control` in commands.ts); the rest is their own machine's.
+ *
+ * What it must never do is hand out the credentials themselves, or what they guard: a provider
+ * secret is written or looked for, never read back, and a sidecar is not reachable from here.
+ */
+import { randomBytes, timingSafeEqual } from "node:crypto"
+import { hostname } from "node:os"
+import pkg from "../../package.json" with { type: "json" }
+import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
+import type { Identity, SignIn } from "../core/auth.ts"
+import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
+import { selfCommand } from "../core/self.ts"
+import { checkedPerson, type PersonInfo } from "../core/served.ts"
+import { account, me } from "../core/shared.ts"
+import type { About, Me } from "./client.ts"
+
+export interface ServeOptions {
+  readonly root: Root
+  readonly host: string
+  readonly port: number
+  readonly say: (line: string) => void
+  /** How this sbx is started again for a request (tests). */
+  readonly self?: ReadonlyArray<string>
+}
+
+/** Commands the control plane runs for a client's own half, which are not in the table. */
+const INTERNAL = new Set(["_records", "_instance", "_provider"])
+/** What a command of a client may not carry: where it runs is the request's to say. */
+const PROFILE_FLAG = /^(-p|--profile)(=|$)/
+
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1"])
+const HEARTBEAT_MS = 10_000
+/** A way in that this process carries, if nobody connects to it: how long it is kept. */
+const CARRY_IDLE_MS = 60_000
+
+class Refused extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message)
+  }
+}
+
+const json = (value: unknown, status = 200) => new Response(`${JSON.stringify(value)}\n`, { status, headers: { "content-type": "application/json", "cache-control": "no-store" } })
+const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
+
+/** Who a request is from, and which profile it is about. */
+interface Caller {
+  readonly profile: ProfileConfig
+  /** Who they are; null when nobody signs in here (this machine's own). */
+  readonly identity: Identity | null
+  readonly person: PersonInfo
+}
+
+interface Carry {
+  readonly token: string
+  /** Where this machine reaches the sandbox's port, for as long as `child` lives. */
+  readonly target: string
+  readonly targetToken: string
+  readonly header: string
+  readonly child: { kill: (signal?: number | NodeJS.Signals) => void }
+  connections: number
+  idle?: ReturnType<typeof setTimeout>
+}
+
+/** The rows of the table, by what a control plane does with each. */
+const row = (argv: ReadonlyArray<string>): CommandInfo | undefined => {
+  const words = argv.filter((word) => !word.startsWith("-"))
+  const found = rowsFor(words)
+  return found.length === 1 ? found[0] : undefined
+}
+
+export const serve = (options: ServeOptions) => {
+  const { root, say } = options
+  const self = options.self ?? selfCommand()
+  const local = LOOPBACK.has(options.host)
+
+  // The profiles it serves: every one that resolves, and (anywhere but on loopback) says who may use it.
+  const profiles = new Map<string, ProfileConfig>()
+  for (const name of root.names) {
+    let profile: ProfileConfig
+    try {
+      profile = root.profile(name)
+    } catch (cause) {
+      say(`not serving profile ${name}: ${text(cause)}`)
+      continue
+    }
+    if (!profile.auth && !local) {
+      say(`not serving profile ${name}: it has no auth provider, so nobody could be told apart ([profiles.${name}.auth] provider = "oidc")`)
+      continue
+    }
+    profiles.set(name, profile)
+  }
+  if (!profiles.size) throw new Error(local ? "no profile to serve: the configuration has none that resolves" : `no profile to serve on ${options.host}: one that is reached from other machines needs an auth provider, [profiles.NAME.auth] provider = "oidc"`)
+  // One sign-in for all of it: a client keeps one for the address, not one for each profile.
+  const signIns = [...new Set([...profiles.values()].map((profile) => JSON.stringify(profile.auth?.signIn() ?? null)))]
+  if (signIns.length > 1) throw new Error("the profiles here sign people in differently (their [auth] sections name different issuers or clients, or only some have one): a control plane has one sign-in, so serve them apart")
+  const signIn = JSON.parse(signIns[0]!) as SignIn | null
+  const defaultProfile = profiles.has(root.defaultProfile) ? root.defaultProfile : [...profiles.keys()][0]!
+
+  const carries = new Map<string, Carry>()
+  const dropCarry = (id: string) => {
+    const carry = carries.get(id)
+    if (!carry) return
+    carries.delete(id)
+    if (carry.idle) clearTimeout(carry.idle)
+    carry.child.kill()
+  }
+
+  const caller = async (request: Request, named: unknown): Promise<Caller> => {
+    const name = typeof named === "string" && named ? named : defaultProfile
+    const profile = profiles.get(name)
+    if (!profile) throw new Refused(404, `this control plane has no profile called ${name}: it serves ${[...profiles.keys()].join(", ")}`)
+    let person: PersonInfo = {}
+    const sent = request.headers.get("x-sbx-person")
+    if (sent) {
+      try {
+        person = checkedPerson(JSON.parse(Buffer.from(sent, "base64").toString("utf8")))
+      } catch {
+        throw new Refused(400, "x-sbx-person is not what a person's machine sends (base64 of a JSON object)")
+      }
+    }
+    if (!profile.auth) return { profile, identity: null, person }
+    const header = request.headers.get("authorization") ?? ""
+    const token = /^Bearer\s+(\S+)$/i.exec(header)?.[1]
+    if (!token) throw new Refused(401, "not signed in: `sbx login` (a program sends the sign-in as Authorization: Bearer)")
+    try {
+      return { profile, identity: await profile.auth.verify(token), person }
+    } catch (cause) {
+      throw new Refused(401, text(cause))
+    }
+  }
+
+  /**
+   * How a request's command is started: the same sbx, in the profile it is about. Signed in, it
+   * runs as that person and as the control plane's own (core/served.ts); on a machine nobody
+   * signs in to, as this machine's person would run it themselves.
+   */
+  const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined) => {
+    const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined }
+    if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_NO_PIN: "1" })
+    const child = Bun.spawn([...self, "-p", who.profile.name, ...argv], { env: env as Record<string, string>, stdin: stdin === undefined ? "ignore" : "pipe", stdout: "pipe", stderr: "pipe" })
+    if (stdin !== undefined && child.stdin && typeof child.stdin !== "number") {
+      child.stdin.write(stdin)
+      void child.stdin.end()
+    }
+    return child
+  }
+
+  /** Whether this control plane runs a command for a client, and if not, why. */
+  const takes = (who: Caller, argv: ReadonlyArray<string>): void => {
+    if (!argv.length || argv.length > 400 || argv.some((word) => typeof word !== "string" || word.length > 200_000)) throw new Refused(400, "argv is what follows `sbx` on a command line: a list of strings")
+    const options = argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv
+    if (options.some((word) => PROFILE_FLAG.test(word))) throw new Refused(400, 'the profile is the request\'s "profile", not an option among argv')
+    // `--provider P` may come first: which of the profile's providers.
+    const words = options[0] === "--provider" ? options.slice(2) : options[0]?.startsWith("--provider=") ? options.slice(1) : options
+    const command = words[0] ?? ""
+    if (INTERNAL.has(command)) return
+    const found = row(words)
+    if (found) {
+      if (found.effect === "interactive" || found.effect === "serve") throw new Refused(400, `\`sbx ${found.name}\` is for a person at a terminal: it is not run through a control plane`)
+      // On a machine nobody signs in to, a request is its person's own: any command they could type.
+      if (!who.identity || found.control !== "local") return
+      throw new Refused(400, `\`sbx ${found.name}\` is about the machine it is typed on, so this control plane does not run it: run it there`)
+    }
+    // A command of one of the profile's plugins or providers.
+    const added = [...who.profile.plugins.flatMap((plugin) => plugin.commands ?? []), ...providersOf(who.profile.direct ? { provider: who.profile.direct.providers[0]!, providers: who.profile.direct.providers } : who.profile).flatMap((provider) => provider.commands ?? [])]
+    const theirs = added.filter((one) => one.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.name.length - a.name.length)[0]
+    if (!theirs) throw new Refused(400, `sbx has no command "${command}" in profile ${who.profile.name}: GET /v1/commands lists them`)
+    if (who.identity && !theirs.remote) throw new Refused(400, `\`sbx ${theirs.name}\` is about the machine it is typed on, so this control plane does not run it: run it there`)
+  }
+
+  /** One command, answered as it runs: a line of JSON for each piece it prints, and one for how it ended. */
+  const run = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, signal: AbortSignal): Response => {
+    takes(who, argv)
+    const child = start(who, argv, stdin)
+    const encoder = new TextEncoder()
+    let closed = false
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const send = (event: Record<string, unknown>) => {
+          if (closed) return
+          try {
+            controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`))
+          } catch {
+            closed = true
+          }
+        }
+        // Something in front of this may end a connection that is silent for long: a wake takes minutes.
+        const beat = setInterval(() => send({}), HEARTBEAT_MS)
+        const pump = async (stream: ReadableStream<Uint8Array>, key: "out" | "err") => {
+          const decoder = new TextDecoder()
+          for await (const chunk of stream as unknown as AsyncIterable<Uint8Array>) send({ [key]: decoder.decode(chunk, { stream: true }) })
+          const rest = decoder.decode()
+          if (rest) send({ [key]: rest })
+        }
+        // Whoever asked went away: the command stops as it would on Ctrl-C, giving back what it held.
+        const stop = () => {
+          child.kill("SIGINT")
+          setTimeout(() => child.kill("SIGKILL"), 15_000).unref()
+        }
+        signal.addEventListener("abort", stop)
+        void Promise.all([pump(child.stdout as ReadableStream<Uint8Array>, "out"), pump(child.stderr as ReadableStream<Uint8Array>, "err"), child.exited])
+          .then(([, , exit]) => send({ exit }))
+          .catch((cause) => send({ error: text(cause) }))
+          .finally(() => {
+            clearInterval(beat)
+            signal.removeEventListener("abort", stop)
+            if (!closed) {
+              closed = true
+              try {
+                controller.close()
+              } catch {
+                // Already gone.
+              }
+            }
+          })
+      },
+      cancel() {
+        closed = true
+        child.kill("SIGINT")
+      },
+    })
+    return new Response(body, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-store", "x-accel-buffering": "no" } })
+  }
+
+  /** One command to its end: what it printed, and the document that was, when it printed one. */
+  const finish = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined) => {
+    takes(who, argv)
+    return complete(who, argv, stdin)
+  }
+  /** The same without asking whether a client may send it: for what this process starts itself. */
+  const complete = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined) => {
+    const child = start(who, argv, stdin)
+    const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout as ReadableStream<Uint8Array>).text(), new Response(child.stderr as ReadableStream<Uint8Array>).text(), child.exited])
+    let document: unknown
+    try {
+      document = JSON.parse(stdout)
+    } catch {
+      document = null
+    }
+    return { exit, stdout, stderr, document }
+  }
+
+  /** The same, for what this process asks of its own sbx: the document, or what the command said. */
+  const ask = async <A>(who: Caller, argv: ReadonlyArray<string>, stdin?: string): Promise<A> => {
+    const done = await complete(who, argv, stdin)
+    if (done.exit !== 0 || done.document === null) throw new Refused(502, done.stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || `sbx ${argv[0]} failed (exit ${done.exit})`)
+    return done.document as A
+  }
+
+  const providerOf = (who: Caller, named: unknown): string[] => {
+    if (named === undefined || named === null || named === "") return []
+    const all = who.profile.direct?.providers ?? providersOf(who.profile)
+    if (typeof named !== "string" || !all.some((provider) => provider.name === named)) throw new Refused(400, `profile ${who.profile.name} has no provider called ${JSON.stringify(named)}: it has ${all.map((provider) => provider.name).join(", ")}`)
+    return ["--provider", named]
+  }
+
+  /**
+   * A way in to a port of a running sandbox. Where the provider has a proxy of its own, the
+   * token leads there and this process is out of it. Where the way in lives and ends with the
+   * process that asked (a port-forward), this one keeps it and carries the connection itself.
+   */
+  const connect = async (who: Caller, body: { provider?: unknown; instance?: unknown; port?: unknown; metadata?: unknown }) => {
+    const instance = String(body.instance ?? "")
+    const port = Number(body.port)
+    if (!instance || !Number.isInteger(port) || port < 1 || port > 65535) throw new Refused(400, 'a way in is asked for with { "instance": ID, "port": N }')
+    // Who connects is this process's to say: what the sandbox hears of it, a client can't make up.
+    let from = ""
+    try {
+      from = String((JSON.parse(String(body.metadata ?? "{}")) as { from?: unknown }).from ?? "").slice(0, 100)
+    } catch {
+      from = ""
+    }
+    const metadata = JSON.stringify({ user: account(who.identity?.person ?? me()), ...(from ? { from } : {}) })
+    const child = start(who, [...providerOf(who, body.provider), "_connect", instance, "--port", String(port), "--metadata", metadata], "")
+    // Its first line is the way in. It then stays for as long as that way in needs it to.
+    const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
+    const decoder = new TextDecoder()
+    let line = ""
+    while (!line.includes("\n")) {
+      const { value, done } = await reader.read()
+      if (done) break
+      line += decoder.decode(value, { stream: true })
+    }
+    reader.releaseLock()
+    let made: { url: string; token: string; header?: string; held?: boolean }
+    try {
+      made = JSON.parse(line.split("\n")[0]!) as typeof made
+    } catch {
+      const said = await new Response(child.stderr as ReadableStream<Uint8Array>).text()
+      child.kill()
+      throw new Refused(502, said.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || "no way in to that sandbox")
+    }
+    if (!made.held) return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}) }
+    const id = randomBytes(18).toString("base64url")
+    const carry: Carry = { token: randomBytes(32).toString("base64url"), target: made.url, targetToken: made.token, header: made.header ?? "Authorization", child, connections: 0 }
+    carry.idle = setTimeout(() => dropCarry(id), CARRY_IDLE_MS)
+    carries.set(id, carry)
+    void child.exited.then(() => dropCarry(id))
+    return { carry: `/v1/carry/${id}`, token: carry.token }
+  }
+
+  /** A provider secret: kept, or looked for. A person keeps their own; what is the team's, an admin. */
+  const secret = async (who: Caller, body: { provider?: unknown; action?: unknown; name?: unknown; values?: unknown }) => {
+    const name = String(body.name ?? "")
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(name)) throw new Refused(400, "a secret's name is letters, digits, dashes, dots and underscores")
+    if (body.action === "has") return ask<{ has: boolean }>(who, [...providerOf(who, body.provider), "_secret"], JSON.stringify({ action: "has", name }))
+    if (body.action !== "put") throw new Refused(400, 'a secret is asked about with "action": "has" or "put"')
+    const values = body.values
+    if (typeof values !== "object" || values === null || Array.isArray(values) || !Object.keys(values).length || Object.entries(values).some(([key, value]) => !/^[A-Za-z_][A-Za-z0-9_]{0,100}$/.test(key) || typeof value !== "string") || JSON.stringify(values).length > 65_536) {
+      throw new Refused(400, 'a secret is kept as "values": { NAME: "text", ... }, 64 KB at most')
+    }
+    if (who.identity && !who.identity.admin && !name.endsWith(`-${account(who.identity.person)}`)) {
+      throw new Refused(403, `${name} is not a secret of your own (those end with -${account(who.identity.person)}), and you are not among this profile's admins ([auth] admins), who keep the team's`)
+    }
+    return ask<{ has: boolean }>(who, [...providerOf(who, body.provider), "_secret"], JSON.stringify({ action: "put", name, values }))
+  }
+
+  const handle = async (request: Request, upgrade: (data: { readonly id: string }) => boolean): Promise<Response | undefined> => {
+    const url = new URL(request.url)
+    const path = url.pathname.replace(/\/+$/, "") || "/"
+    if (path === "/healthz") return new Response("ok\n")
+    if (path === "/v1" && request.method === "GET") {
+      return json({ name: "sbxctl", version: pkg.version, profiles: [...profiles.keys()], defaultProfile, signIn } satisfies About)
+    }
+    const carried = /^\/v1\/carry\/([A-Za-z0-9_-]+)$/.exec(path)
+    if (carried) {
+      const carry = carries.get(carried[1]!)
+      const given = Buffer.from(/^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1] ?? "")
+      const wanted = Buffer.from(carry?.token ?? "")
+      if (!carry || given.length !== wanted.length || !timingSafeEqual(given, wanted)) return json({ error: "there is no such way in (it was not used in time, or its sandbox went away): ask for it again" }, 404)
+      return upgrade({ id: carried[1]! }) ? undefined : json({ error: "this is a WebSocket" }, 426)
+    }
+    if (path === "/v1/me" && request.method === "GET") {
+      const who = await caller(request, url.searchParams.get("profile"))
+      return json({ person: who.identity?.person ?? me(), email: who.identity?.email ?? null, admin: who.identity?.admin ?? true, signedIn: who.identity !== null } satisfies Me)
+    }
+    if (path === "/v1/commands" && request.method === "GET") {
+      const who = await caller(request, url.searchParams.get("profile"))
+      const added = who.profile.plugins.flatMap((plugin) => (plugin.commands ?? []).filter((one) => !one.internal).map((one) => ({ name: one.name, args: one.positionals ?? "", summary: one.summary, plugin: plugin.id, options: Object.keys(one.options ?? {}).map((o) => `--${o}`), control: one.remote ? "forward" : "local" })))
+      return json({ commands: COMMANDS, profile: who.profile.name, pluginCommands: added })
+    }
+    if (request.method !== "POST") return json({ error: `there is nothing at ${request.method} ${path}: see GET /v1` }, 404)
+    let body: Record<string, unknown>
+    try {
+      body = (await request.json()) as Record<string, unknown>
+      if (typeof body !== "object" || body === null || Array.isArray(body)) throw new Error("not an object")
+    } catch {
+      return json({ error: "the request is a JSON object" }, 400)
+    }
+    const who = await caller(request, body.profile)
+    const argv = (): string[] => {
+      if (Array.isArray(body.argv)) return body.argv as string[]
+      // The same command as its parts: { "command": "up", "args": ["api"], "options": { "repo": "acme/app" } }.
+      if (typeof body.command !== "string") throw new Refused(400, 'a command is "argv": [...], or "command" with "args" and "options"')
+      const options = (typeof body.options === "object" && body.options !== null ? body.options : {}) as Record<string, unknown>
+      const flags = Object.entries(options).flatMap(([name, value]) =>
+        value === true ? [`--${name}`] : value === false || value === null || value === undefined ? [] : Array.isArray(value) ? value.flatMap((one) => [`--${name}`, String(one)]) : [`--${name}`, String(value)],
+      )
+      return [...body.command.split(" ").filter(Boolean), ...flags, ...(Array.isArray(body.args) ? (body.args as unknown[]).map(String) : [])]
+    }
+    const stdin = typeof body.stdin === "string" ? body.stdin : undefined
+    if (path === "/v1/run") return run(who, argv(), stdin, request.signal)
+    if (path === "/v1/call") return json(await finish(who, argv(), stdin))
+    if (path === "/v1/connect") return json(await connect(who, body))
+    if (path === "/v1/secret") return json(await secret(who, body))
+    return json({ error: `there is nothing at POST ${path}: see GET /v1` }, 404)
+  }
+
+  const server = Bun.serve<{ readonly id: string; upstream?: WebSocket; waiting?: Array<string | Uint8Array | ArrayBuffer> }, never>({
+    hostname: options.host,
+    port: options.port,
+    idleTimeout: 255,
+    fetch: async (request, bun) => {
+      try {
+        return (await handle(request, (data) => bun.upgrade(request, { data }))) as Response
+      } catch (cause) {
+        if (cause instanceof Refused) return json({ error: cause.message }, cause.status)
+        return json({ error: text(cause) }, 500)
+      }
+    },
+    websocket: {
+      // A way in this process carries: what comes from the client goes to the sandbox's port, and back.
+      open(socket) {
+        const carry = carries.get(socket.data.id)
+        if (!carry) return socket.close(1011, "gone")
+        if (carry.idle) clearTimeout(carry.idle)
+        carry.connections++
+        socket.data.waiting = []
+        const upstream = new WebSocket(carry.target.replace(/^http/, "ws"), { headers: { [carry.header]: `Bearer ${carry.targetToken}` } } as unknown as string[])
+        upstream.binaryType = "arraybuffer"
+        socket.data.upstream = upstream
+        upstream.onopen = () => {
+          for (const message of socket.data.waiting ?? []) upstream.send(message)
+          delete socket.data.waiting
+        }
+        upstream.onmessage = (event) => void socket.send(event.data as ArrayBuffer)
+        upstream.onclose = () => socket.close()
+        upstream.onerror = () => socket.close(1011, "the sandbox's port did not answer")
+      },
+      message(socket, message) {
+        const upstream = socket.data.upstream
+        if (socket.data.waiting) socket.data.waiting.push(typeof message === "string" ? message : new Uint8Array(message))
+        else upstream?.send(message)
+      },
+      close(socket) {
+        try {
+          socket.data.upstream?.close()
+        } catch {
+          // Already closed.
+        }
+        const carry = carries.get(socket.data.id)
+        if (!carry) return
+        // A connection that never opened is tried again with the same way in: it stays a little.
+        if (--carry.connections <= 0) carry.idle = setTimeout(() => dropCarry(socket.data.id), CARRY_IDLE_MS / 4)
+      },
+    },
+  })
+  say(`serving ${[...profiles.keys()].join(", ")} on http://${options.host}:${server.port} (${hostname().split(".")[0]})${signIn ? `, signed in to at ${signIn.issuer}` : ": no sign-in, every request runs as you"}`)
+  return { server, stop: () => (carries.forEach((_carry, id) => dropCarry(id)), server.stop(true)) }
+}
