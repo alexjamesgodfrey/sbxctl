@@ -30,6 +30,9 @@ const client = await import("../src/control/client.ts")
 const { serve } = await import("../src/control/server.ts")
 const { resolveProfile, rootFromInput } = await import("../src/core/config.ts")
 const { makeEngine } = await import("../src/core/engine.ts")
+// Where sbx keeps its state in this process: this file's own directory, unless another test
+// file was first to import core/host.ts.
+const { STATE_DIR } = await import("../src/core/host.ts")
 const { checkedPerson } = await import("../src/core/served.ts")
 const { account, me } = await import("../src/core/shared.ts")
 const state = await import("../src/core/state.ts")
@@ -485,7 +488,7 @@ describe("a person's machine", () => {
     expect(client.signedIn(TEAM)).toMatchObject({ person: "bo", email: "bo@example.com", renews: true })
     expect(await client.personAt(TEAM)).toBe("bo")
     // Kept where only this person reads it.
-    const kept = join(TMP, "state", "control")
+    const kept = join(STATE_DIR, "control")
     const file = join(kept, (await Array.fromAsync(new Bun.Glob("*.json").scan(kept))).find((name) => !name.includes(".provider"))!)
     expect(statSync(file).mode & 0o777).toBe(0o600)
     expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ url: TEAM, issuer: ISSUER, clientId: "sbx", accessToken: "access-bo@example.com", person: "bo" })
