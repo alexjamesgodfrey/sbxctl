@@ -332,10 +332,6 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   start that sign-in, do not open its link, and do not copy a login into a sandbox from anywhere.
   The login then stays in that sandbox, so it is only for a sandbox the person alone uses: for a
   profile whose sandboxes are shared, say so, and offer `[antigravity] enabled = false`.
-- **The sign-in to T3 Connect.** With `[t3_connect]`, a person signs a sandbox in to their T3
-  account with `sbx t3-connect NAME`: T3 shows an address and a code for them to open. Tell them
-  the command; do not run it, and do not open its link. `sbx t3-connect NAME --status` only
-  reads. That sign-in stays in the sandbox, so it is for a sandbox the person alone uses.
 - **The cache volume.** `sbx rm` leaves it, and sbx has no command that empties or deletes it. Do
   not delete it yourself (`modal volume delete`, `docker volume rm`): tell the person the command.
   It is also where one of their sandboxes leaves things for the next, so do not turn `[cache]` on

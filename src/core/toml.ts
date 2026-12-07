@@ -11,7 +11,7 @@
  */
 import { readFileSync } from "node:fs"
 import { parse, stringify } from "smol-toml"
-import { antigravity, aws, browse, cache, claude, coauthors, codex, codexApp, docker, egressHeader, github, image, lazyvim, mcp, models as modelProxy, t3Connect, opencode, rex, sessions, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { antigravity, aws, browse, cache, claude, coauthors, codex, codexApp, docker, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
@@ -168,10 +168,6 @@ export const DEFAULTS: Record<string, Section> = {
   // project folders; needs [ssh] and [codex]. Yours to choose, per machine: nothing of it is in a
   // sandbox.
   codex_app: { enabled: false },
-  // T3 Connect for the sandbox's T3 server: it joins a person's T3 Connect account and then
-  // shows up in T3 Code on all their devices; needs [t3] and [ssh]. The person signs it in
-  // themselves: `sbx t3-connect NAME`. The rest names a fork's own Connect service; "" is T3's.
-  t3_connect: { enabled: false, relay_url: "", hosted_app_url: "", clerk_publishable_key: "", clerk_cli_oauth_client_id: "", clerk_jwt_template: "" },
   egress: { header: [] },
   // MCP servers for the agents, [mcp.servers.NAME]: command (with args, env) for one the agent
   // starts, or url for an HTTP one, whose headers are written as they are, or, with secret (a
@@ -590,19 +586,6 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
         ),
       (tailnet || sshOn) && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch, app: c.rex!.app !== false }),
       c.codex_app!.enabled === true && codexApp(),
-      c.t3_connect!.enabled === true &&
-        checked("[t3_connect]", () => {
-          const tc = c.t3_connect!
-          if (c.t3!.enabled === false) throw new Error("needs the T3 server in sandboxes: [t3] enabled = true")
-          if (!sshOn) throw new Error("needs [ssh]: the person signs a sandbox in over ssh")
-          return t3Connect({
-            ...(tc.relay_url ? { relayUrl: String(tc.relay_url) } : {}),
-            ...(tc.hosted_app_url ? { hostedAppUrl: String(tc.hosted_app_url) } : {}),
-            ...(tc.clerk_publishable_key ? { clerkPublishableKey: String(tc.clerk_publishable_key) } : {}),
-            ...(tc.clerk_cli_oauth_client_id ? { clerkCliOauthClientId: String(tc.clerk_cli_oauth_client_id) } : {}),
-            ...(tc.clerk_jwt_template ? { clerkJwtTemplate: String(tc.clerk_jwt_template) } : {}),
-          })
-        }),
       rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, checkSeconds: rest.check_seconds })),
     ],
     cpu: sandbox.cpu,

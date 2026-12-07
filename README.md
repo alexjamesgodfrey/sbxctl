@@ -1436,37 +1436,6 @@ The T3 server in a sandbox is the version of the T3 desktop app on the broker ho
 (`[sandbox] t3_version = "auto"`, read from `~/.t3/bin/t3 --version`), installed again on the next wake
 after the app updates. Or pin an npm version of `t3`.
 
-## T3 Connect
-
-Another way to reach a sandbox's T3 server, next to the profile's network: the sandbox joins your
-T3 Connect account, and then shows up in T3 Code on every device you are signed in on, a phone
-among them, with nothing forwarded and nothing paired. Off unless turned on; needs `[t3]` and
-`[ssh]`.
-
-```toml
-[profiles.app.t3_connect]
-enabled = true
-# A fork of T3 Code that runs its own Connect service names it; without these it is T3's.
-# relay_url = "https://relay.example.com"
-# hosted_app_url = "https://app.example.com"
-# clerk_publishable_key = "pk_live_…"
-# clerk_cli_oauth_client_id = "…"
-# clerk_jwt_template = "t3-relay"
-```
-
-```
-$ sbx t3-connect api              # once for a sandbox: T3 prints an address and a code to open
-$ sbx sleep api && sbx up api     # its T3 server takes the link up when it next starts
-$ sbx t3-connect api --status     # whether it is linked
-```
-
-sbx starts no sign-in by itself and holds nothing of it: you sign the sandbox in, and what T3
-keeps of that is in the sandbox (`/root/.t3`), where it is after a sleep too. So do it in a
-sandbox that is yours alone, as with [Antigravity](#antigravity). The settings are given to the
-sandbox's T3 server in its environment (`T3CODE_RELAY_URL` and the rest), which is how a build of
-T3 Code is told its Connect service; the sandbox has to run a T3 that reads them (`[t3]` runs the
-release your desktop app is, or the one `T3CODE_RELEASE_BASE_URL` names).
-
 ## Rex
 
 Every sandbox also runs a [Rex](https://www.superlogical.com/rex) server, one for the sandbox, which
