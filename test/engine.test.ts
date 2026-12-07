@@ -8,10 +8,10 @@ import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mo
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Cause, Clock, Duration, Effect, Exit } from "effect"
+import { Cause, Clock, Duration, Effect, Exit, Layer } from "effect"
 import type { Engine } from "../src/core/engine.ts"
 import type { CoreSettings, EgressRule, Finding, SandboxInfo, SandboxPlugin, SidecarSpec } from "../src/core/plugin.ts"
-import { SbxError } from "../src/core/provider.ts"
+import { SandboxProvider, SbxError, type ProviderInstance } from "../src/core/provider.ts"
 import type { Store } from "../src/core/state.ts"
 import { fakeProvider, type FakeProvider } from "./fake-provider.ts"
 
@@ -1389,6 +1389,104 @@ describe("pair, run, logs and finish", () => {
     // stderr is where `said` listens.
     expect(said.join("")).toBe("FAILED test_x")
     expect(provider.execs.at(-2)).toMatchObject({ instance: "sb-1", command: "make test" })
+  })
+
+  test("run supports cwd, timeoutSeconds, stdin, and streams onStdout without duplicating output", async () => {
+    const provider = fakeProvider()
+    const baseSvc = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(provider.layer)))
+    const chunks: string[] = []
+    const wrapInst = (inst: ProviderInstance): ProviderInstance => ({
+      ...inst,
+      exec: (command, execOpts) =>
+        Effect.map(inst.exec(command, execOpts), (res) => {
+          if (command.includes("stream-me")) {
+            execOpts?.onStdout?.("")
+            execOpts?.onStdout?.("first ")
+            execOpts?.onStdout?.("second\n")
+            return { code: 0, stdout: "first second\n", stderr: "" }
+          }
+          return res
+        }),
+    })
+    const streamingLayer = Layer.succeed(SandboxProvider, {
+      ...baseSvc,
+      create: (req, opts) => Effect.map(baseSvc.create(req, opts), wrapInst),
+      find: (id) => Effect.map(baseSvc.find(id), (inst) => (inst ? wrapInst(inst) : null)),
+    })
+    const store = new state.Store(":memory:")
+    const engine = await Effect.runPromise(
+      makeEngine({ name: "test", base: "test", dir: EMPTY_DIR, provider: { ...provider.definition, layer: streamingLayer }, plugins: [], settings: SETTINGS, shared: false, source: "" }, store).pipe(
+        Effect.provide(streamingLayer),
+      ),
+    )
+    await run(engine.up("api"))
+
+    const stdout = spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => (chunks.push(String(chunk)), true)) as typeof process.stdout.write)
+    try {
+      expect(await run(engine.run("api", "stream-me; true", { cwd: "/work/my app", timeoutSeconds: 45, stdin: "payload" }))).toBe(0)
+    } finally {
+      stdout.mockRestore()
+    }
+    expect(chunks).toEqual(["first ", "second\n"])
+    expect(provider.execs.at(-1)).toEqual({
+      instance: "sb-1",
+      command: "cd '/work/my app' || exit $?\nstream-me; true",
+      stdin: "payload",
+      timeoutSeconds: 45,
+    })
+  })
+
+  test("up with waitSetup waits for completion, surfaces setup failures, and tolerates older sandboxes", async () => {
+    // 1. Succeeds on exit 0 (including polling past empty output before ready) and on "none"
+    let setupPolls = 0
+    const okProvider = fakeProvider()
+    okProvider.exec = (command) => {
+      if (command.includes("/run/sbx/setup-done")) {
+        setupPolls++
+        return { stdout: setupPolls === 1 ? "" : "done\n0\n" }
+      }
+    }
+    const okWorld = await setup([], { provider: okProvider })
+    await run(okWorld.engine.up("api", { waitSetup: true }))
+    expect(setupPolls).toBe(2)
+    expect(said).toContain("waiting for setup scripts on api")
+    expect(said).toContain("  setup scripts succeeded")
+
+    // Already-awake sandbox also waits when waitSetup is requested
+    okProvider.exec = (command) => (command.includes("/run/sbx/setup-done") ? { stdout: "done\nnone\n" } : undefined)
+    said.length = 0
+    await run(okWorld.engine.up("api", { waitSetup: true }))
+    expect(said).toContain("api is already awake")
+    expect(said).toContain("  no setup script applies")
+
+    // 2. Older sandbox without setup-done marker skips wait instead of hanging
+    const legacyProvider = fakeProvider()
+    legacyProvider.exec = (command) => (command.includes("/run/sbx/setup-done") ? { stdout: "legacy\n" } : undefined)
+    const legacyWorld = await setup([], { provider: legacyProvider })
+    await run(legacyWorld.engine.up("old", { waitSetup: true }))
+    expect(said).toContain("  setup completion marker is absent (sandbox booted with an older sbxctl); skipping wait")
+
+    // 3. Setup failure fails up with tail of /var/log/sbx-setup.log while leaving sandbox awake
+    const badProvider = fakeProvider()
+    badProvider.exec = (command) => {
+      if (command.includes("/run/sbx/setup-done")) return { stdout: "done\n2\n" }
+      if (command.includes("/var/log/sbx-setup.log")) return { stdout: "npm ERR! missing lockfile\n" }
+    }
+    const badWorld = await setup([], { provider: badProvider })
+    expect(await refused(badWorld.engine.up("broken", { waitSetup: true }))).toBe("setup scripts failed (exit 2)\nnpm ERR! missing lockfile")
+    expect(badWorld.store.get("broken")?.status).toBe("awake")
+    expect(badProvider.running()).toHaveLength(1)
+
+    // 4. Instance exiting while setup runs is reported
+    const dyingProvider = fakeProvider()
+    dyingProvider.exec = (command, call) => {
+      if (command.includes("/run/sbx/setup-done")) {
+        dyingProvider.kill(call.instance)
+        return { stdout: "" }
+      }
+    }
+    const dyingWorld = await setup([], { provider: dyingProvider })
+    expect(await refused(dyingWorld.engine.up("dying", { waitSetup: true }))).toBe("the instance exited while setup scripts ran")
   })
 
   test("logs prints the last lines asked for", async () => {

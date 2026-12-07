@@ -42,7 +42,7 @@ const command = (group: Group, effect: CommandInfo["effect"], json: CommandInfo[
 }
 
 export const COMMANDS: ReadonlyArray<CommandInfo> = [
-  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--provider P] [--tag KEY=VALUE] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P) or wake; each --tag is set on it as `tag` does"),
+  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P) or wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
   command("sandboxes", "change", "flag", "sleep NAME [--json]", "snapshot and stop"),
   command("sandboxes", "change", "flag", "rm NAME [MORE...] [--force] [--keep-snapshot] [--json]", "delete sandboxes and what they registered"),
   command("sandboxes", "read", "flag", "ls [--tag KEY[=VALUE]] [--local] [--json]", "all sandboxes, every profile (shared ones: everyone's); with --tag only those that have the tag KEY, or have it as VALUE (several: all of them)"),
@@ -51,7 +51,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "read", "flag", "url NAME [--json]", "where it and its published ports are reached"),
   command("sandboxes", "read", "no", "logs NAME [-n LINES]", "boot, T3 and network logs"),
   command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--provider P] [--json]", "what it would be made of"),
-  command("sandboxes", "change", "no", "run NAME -- COMMAND...", "run a command in a sandbox"),
+  command("sandboxes", "change", "no", "run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...", "run a command in a sandbox (stdout streams as it runs; --stdin forwards standard input)"),
   command("sandboxes", "change", "no", "setup NAME", "re-run the setup scripts now"),
   command("sandboxes", "change", "no", "pair NAME [--no-open]", "add it to this machine's apps again (T3, Rex)"),
   command("sandboxes", "change", "flag", "preview [BRANCH] [--name N] [--pr N] [--provider P] [--pair] [--comment] [--no-open] [--json]", "a sandbox for one branch, at that branch's head"),

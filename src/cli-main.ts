@@ -80,7 +80,7 @@ const withEngine = <A>(root: Root, store: Store, profileName: string, use: (engi
 const OPT_IN_COMMANDS: Readonly<Record<string, string>> = { image: "image.enabled", sessions: "sessions.enabled", browse: "browse.enabled" }
 
 /** The first positional argument, skipping options and the values of those that take one. */
-const VALUE_OPTIONS = new Set(["--repo", "--branch", "-n", "--cron", "--tz", "--at", "--rm", "--tag"])
+const VALUE_OPTIONS = new Set(["--repo", "--branch", "-n", "--cron", "--tz", "--at", "--rm", "--tag", "--cwd", "--timeout"])
 const firstPositional = (args: ReadonlyArray<string>): string | undefined => {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
@@ -757,7 +757,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
 
   switch (command) {
     case "up": {
-      const v = values({ repo: { type: "string" }, branch: { type: "string" }, tag: { type: "string", multiple: true }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string" }, branch: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
       let tags: Record<string, string> = {}
       try {
         tags = Object.fromEntries((v.tag ?? []).map(parseTag))
@@ -770,6 +770,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
             ...(v.repo ? { repo: v.repo } : {}),
             ...(v.branch ? { branch: v.branch } : {}),
             ...(v.tag?.length ? { tags } : {}),
+            ...(v["wait-setup"] ? { waitSetup: true } : {}),
             pair: v.pair ?? false,
             open: !v["no-open"],
           }),
@@ -803,13 +804,47 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     }
     case "run": {
       const dashes = rest.indexOf("--")
-      // Before the `--` there is the sandbox and nothing else: an option there is not sbx's.
-      if (dashes >= 0 && parseArgs({ args: rest.slice(0, dashes), options: {}, allowPositionals: true, strict: true }).positionals.length !== 1) throw fail(`usage: ${prog} run NAME -- COMMAND...`)
-      const words = dashes >= 0 ? rest.slice(dashes + 1) : rest.slice(1)
-      if (!words.length) throw fail(`usage: ${prog} run NAME -- COMMAND...`)
+      const runUsage = `usage: ${prog} run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...`
+      const runOpts = { cwd: { type: "string" }, timeout: { type: "string" }, stdin: { type: "boolean" } } as const
+      let sandbox: string
+      let words: string[]
+      let cwd: string | undefined
+      let timeoutSeconds: number | undefined
+      let readStdin = false
+      if (dashes >= 0) {
+        const before = parseArgs({ args: rest.slice(0, dashes), options: runOpts, allowPositionals: true, strict: true })
+        if (before.positionals.length !== 1) throw fail(runUsage)
+        sandbox = before.positionals[0]!
+        words = rest.slice(dashes + 1)
+        cwd = before.values.cwd
+        readStdin = before.values.stdin ?? false
+        if (cwd !== undefined && cwd === "") throw fail("--cwd must not be empty")
+        if (before.values.timeout !== undefined) {
+          const parsedTimeout = Number(before.values.timeout)
+          if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0) {
+            throw fail(`--timeout must be a positive number of seconds, not ${JSON.stringify(before.values.timeout)}`)
+          }
+          timeoutSeconds = parsedTimeout
+        }
+      } else {
+        if (rest[0]?.startsWith("-")) {
+          parseArgs({ args: rest, options: runOpts, allowPositionals: true, strict: true })
+          throw fail(`${runUsage} (put -- before the command when passing options)`)
+        }
+        sandbox = rest[0] ?? ""
+        words = rest.slice(1)
+      }
+      if (!sandbox || !words.length) throw fail(runUsage)
       // One word is taken as a shell command line; several are quoted as given.
       const line = words.length === 1 ? words[0]! : words.map((w) => `'${w.replaceAll("'", `'\\''`)}'`).join(" ")
-      return engine((e) => e.run(name(), line))
+      const stdin = readStdin ? await Bun.stdin.text() : undefined
+      return engine((e) =>
+        e.run(sandbox, line, {
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+          ...(stdin !== undefined ? { stdin } : {}),
+        }),
+      )
     }
     case "setup":
       values({}) // it takes no option: one that is given is refused, not passed over

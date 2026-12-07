@@ -624,3 +624,49 @@ describe("bootFromStdin", () => {
     expect(statSync(join(runDir, "deep")).mode & 0o777).toBe(0o700)
   })
 })
+
+describe("post-setup.sh (plugins/base/guest/post-setup.sh)", () => {
+  const postSetup = readFileSync(join(import.meta.dir, "../src/plugins/base/guest/post-setup.sh"), "utf8")
+  const runSetup = readFileSync(join(import.meta.dir, "../src/plugins/base/guest/run-setup.sh"), "utf8")
+
+  const runPost = (options: { executable?: boolean; profileScript?: string } = {}) => {
+    const root = newRoot()
+    const runDir = join(root, "run")
+    const libDir = join(root, "lib")
+    const logDir = join(root, "log")
+    const homeDir = join(root, "home")
+    mkdirSync(join(runDir, "setup"), { recursive: true })
+    mkdirSync(libDir, { recursive: true })
+    mkdirSync(logDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+    const relocateScript = (text: string) =>
+      text
+        .replaceAll("/run/sbx", runDir)
+        .replaceAll("/var/lib/sbx", libDir)
+        .replaceAll("/var/log", logDir)
+        .replaceAll(" /root ", ` ${homeDir} `)
+    if (options.executable !== false) {
+      writeFileSync(join(runDir, "run-setup.sh"), relocateScript(runSetup), { mode: 0o700 })
+    }
+    if (options.profileScript !== undefined) {
+      writeFileSync(join(runDir, "setup", "profile.sh"), options.profileScript, { mode: 0o700 })
+    }
+    const res = spawnSync("bash", ["-c", relocateScript(postSetup)], { encoding: "utf8", env: { PATH: process.env.PATH ?? "" } })
+    const donePath = join(runDir, "setup-done")
+    return {
+      code: res.status,
+      done: existsSync(donePath) ? readFileSync(donePath, "utf8") : null,
+      tmpExists: existsSync(join(runDir, "setup-done.tmp")),
+    }
+  }
+
+  test("records 'none' when run-setup.sh is missing or no setup script applies", () => {
+    expect(runPost({ executable: false })).toEqual({ code: 0, done: "none\n", tmpExists: false })
+    expect(runPost()).toEqual({ code: 0, done: "none\n", tmpExists: false })
+  })
+
+  test("records '0' when setup scripts succeed and the failing code when one fails", () => {
+    expect(runPost({ profileScript: "echo ok\n" })).toEqual({ code: 0, done: "0\n", tmpExists: false })
+    expect(runPost({ profileScript: "echo boom >&2\nexit 7\n" })).toEqual({ code: 0, done: "7\n", tmpExists: false })
+  })
+})

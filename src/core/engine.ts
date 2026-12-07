@@ -111,6 +111,12 @@ export interface Verdict {
   readonly idleSeconds: number
 }
 
+export interface RunOptions {
+  readonly cwd?: string
+  readonly timeoutSeconds?: number
+  readonly stdin?: string
+}
+
 export interface UpOptions {
   readonly repo?: string
   readonly branch?: string
@@ -122,6 +128,8 @@ export interface UpOptions {
   readonly pair?: boolean
   /** Open desktop apps; false prints links instead. */
   readonly open?: boolean
+  /** Wait for post-boot setup scripts (`/run/sbx/setup-done`) to finish; fail if they exit non-zero. */
+  readonly waitSetup?: boolean
   /** For a new sandbox made by `CommandContext.scratch`: the plugin it is made for, and the image
    * it starts from. */
   readonly scratch?: { readonly plugin: string; readonly image: ImageSpec }
@@ -459,6 +467,46 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         return yield* fail("timed out waiting for the sandbox to boot")
       })
 
+    const waitSetup = (name: string, instance: ProviderInstance, timeoutSeconds = 1800) =>
+      Effect.gen(function* () {
+        say(`waiting for setup scripts on ${name}`)
+        const deadline = Date.now() + timeoutSeconds * 1000
+        const checkCmd =
+          "if [ ! -e /run/sbx/setup-done ] && ! grep -q setup-done /run/sbx/post.d/10-setup.sh 2>/dev/null; then printf 'legacy\\n'; exit 0; fi; " +
+          "for _ in $(seq 1 150); do if [ -e /run/sbx/setup-done ]; then printf 'done\\n'; cat /run/sbx/setup-done; exit 0; fi; sleep 0.2; done"
+        while (Date.now() < deadline) {
+          const res = yield* instance
+            .exec(checkCmd, { timeoutSeconds: 60 })
+            .pipe(Effect.catch(() => Effect.succeed({ code: 1, stdout: "", stderr: "" })))
+          const lines = res.stdout.trimEnd().split("\n")
+          if (lines[0] === "legacy") {
+            say("  setup completion marker is absent (sandbox booted with an older sbxctl); skipping wait")
+            return
+          }
+          if (lines[0] === "done") {
+            const status = (lines[1] ?? "").trim()
+            if (status === "none") {
+              say("  no setup script applies")
+              return
+            }
+            if (status === "0") {
+              say("  setup scripts succeeded")
+              return
+            }
+            const log = yield* instance
+              .exec("tail -n 40 /var/log/sbx-setup.log 2>/dev/null || true", { timeoutSeconds: 30 })
+              .pipe(Effect.catch(() => Effect.succeed({ code: 0, stdout: "", stderr: "" })))
+            const tail = log.stdout.trimEnd()
+            return yield* fail(`setup scripts failed (exit ${status || "?"})${tail ? `\n${tail}` : ""}`)
+          }
+          if (!(yield* instance.alive.pipe(Effect.catch(() => Effect.succeed(true))))) {
+            return yield* fail("the instance exited while setup scripts ran")
+          }
+          yield* Effect.sleep("100 millis")
+        }
+        return yield* fail(`timed out waiting for setup scripts on ${name}`)
+      })
+
     const printInfo = (sandbox: Sandbox, instance: ProviderInstance) =>
       Effect.gen(function* () {
         const lines = yield* each((p) => p.info && lift(p.id, () => p.info!(wctx(p, sandbox), handle(instance))).pipe(Effect.catch(() => Effect.succeed([] as ReadonlyArray<string>))))
@@ -592,6 +640,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (already) {
           say(`${name} is already awake`)
           if (unseen) return
+          if (options.waitSetup) yield* waitSetup(name, already)
           // Someone else may have woken it: this machine still needs its way in.
           yield* introduce(sandbox, already, { pair: options.pair ?? false, open: options.open ?? true }, false, sandbox.kind === "preview" && !options.pair)
           return yield* printInfo(sandbox, already)
@@ -734,6 +783,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         // By now the instance this one replaced has finished stopping, and its exit snapshot exists.
         yield* discardLeftovers(name)
         if (unseen) return yield* sharing.flush(name)
+        if (options.waitSetup) yield* waitSetup(name, instance)
         // A preview is for looking at the running app: it is only added to your apps when asked.
         // The network still gives this machine its way in.
         if (options.unattended) return yield* sharing.flush(name)
@@ -927,11 +977,21 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         console.log(out.stdout)
       })
 
-    const run = (name: string, command: string) =>
+    const run = (name: string, command: string, options: RunOptions = {}) =>
       Effect.gen(function* () {
         const instance = yield* needAwake(yield* need(name))
-        const out = yield* instance.exec(command, { timeoutSeconds: 600 })
-        process.stdout.write(out.stdout)
+        const full = options.cwd !== undefined ? `cd ${sq(options.cwd)} || exit $?\n${command}` : command
+        let streamed = false
+        const out = yield* instance.exec(full, {
+          timeoutSeconds: options.timeoutSeconds ?? 600,
+          ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+          onStdout: (chunk) => {
+            if (!chunk) return
+            streamed = true
+            process.stdout.write(chunk)
+          },
+        })
+        if (!streamed && out.stdout) process.stdout.write(out.stdout)
         process.stderr.write(out.stderr)
         return out.code
       })

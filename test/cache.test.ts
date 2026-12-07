@@ -186,6 +186,34 @@ describe("volumes on local Docker", () => {
     expect(message).toBe("docker: mounting one directory of a volume (users/ada of cache) needs Docker Engine 26 or later; this one speaks API 1.43. Update Docker, or mount the whole volume")
     expect(docker.calls().some((c) => c.startsWith("run"))).toBe(false)
   })
+
+  test("exec forwards stdin and streams stdout chunks via onStdout", async () => {
+    const dir = mkdtempSync(join(TMP, "docker-stream-"))
+    const cli = join(dir, "docker")
+    writeFileSync(
+      cli,
+      `#!/usr/bin/env bash
+case "$1" in
+  image) exit 0 ;;
+  inspect) exit 1 ;;
+  run) echo container-stream ;;
+  exec)
+    body=$(cat)
+    printf 'chunk-1:%s\\n' "$body"
+    sleep 0.05
+    printf 'chunk-2\\n'
+    ;;
+esac
+`,
+    )
+    chmodSync(cli, 0o755)
+    const instance = await Effect.runPromise(createOn(cli, []))
+    const chunks: string[] = []
+    const res = await Effect.runPromise(instance.exec("ignored", { stdin: "hi", onStdout: (text) => void chunks.push(text) }))
+    expect(res).toEqual({ code: 0, stdout: "chunk-1:hi\nchunk-2\n", stderr: "" })
+    expect(chunks.join("")).toBe("chunk-1:hi\nchunk-2\n")
+    expect(chunks.length).toBeGreaterThanOrEqual(2)
+  })
 })
 
 // ---------------------------------------------------------------- Modal
