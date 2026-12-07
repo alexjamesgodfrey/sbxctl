@@ -48,12 +48,20 @@ const ENVIRONMENT = Config.String("SBX_CONTROL_ENV").pipe(Config.withDefault("")
  * network there is already. Without them the stack makes a small network of its own. */
 const SUBNET = Config.String("SBX_CONTROL_SUBNET").pipe(Config.withDefault(""))
 const VPC = Config.String("SBX_CONTROL_VPC").pipe(Config.withDefault(""))
+/** Security groups that have to let the instance in on 443, by id, with commas between: a
+ * cluster's own, where the cluster's address is a private one inside the VPC the instance is in. */
+const LET_IN = Config.String("SBX_CONTROL_LET_IN").pipe(Config.withDefault(""))
 /** arm64 by default: it builds sandbox images for the nitro provider's nodes, which are arm64. */
 const INSTANCE = Config.String("SBX_CONTROL_INSTANCE").pipe(Config.withDefault("t4g.medium"))
 const BUN = Config.String("SBX_CONTROL_BUN").pipe(Config.withDefault("1.4.4"))
 
+/** GiB of its data disk: Docker's images, and what sbx notes. */
+const DISK_GIB = Config.Number("SBX_CONTROL_DISK_GIB").pipe(Config.withDefault(80))
+
 /** The port `sbx serve` listens on, inside the VPC only. */
 const PORT = 8321
+/** Where the data disk is attached. */
+const DISK = "/dev/sdf"
 
 const list = (text: string) => text.split(",").map((one) => one.trim()).filter(Boolean)
 
@@ -85,13 +93,26 @@ export default Alchemy.Stack(
     const subnetId = network ? network.privateSubnetIds[0]! : (subnet as AWS.EC2.SubnetId)
 
     // Only CloudFront reaches it, and only on the one port. Out, it reaches what sbx needs.
-    const group = yield* AWS.EC2.SecurityGroup("Instance", {
+    const group = yield* AWS.EC2.SecurityGroup("Access", {
       vpcId,
       description: `${name}: sbx serve, reached by CloudFront only`,
       ingress: [{ ipProtocol: "tcp", fromPort: PORT, toPort: PORT, prefixListId: AWS.EC2.managedPrefixListId("com.amazonaws.global.cloudfront.origin-facing"), description: "CloudFront" }],
       egress: [{ ipProtocol: "-1", cidrIpv4: "0.0.0.0/0", description: "the provider, the issuer, package downloads" }],
       tags,
     })
+
+    // What it reaches inside the VPC that would not let it in by itself: a cluster, say.
+    for (const [index, groupId] of list(yield* LET_IN).entries()) {
+      yield* AWS.EC2.SecurityGroupRule(`LetIn${index}`, {
+        groupId: groupId as AWS.EC2.SecurityGroupId,
+        type: "ingress",
+        ipProtocol: "tcp",
+        fromPort: 443,
+        toPort: 443,
+        referencedGroupId: group.groupId,
+        description: `${name}: sbxctl's control plane`,
+      })
+    }
 
     // What it may do in the account: what the profile's provider needs, as the profile says, and
     // Session Manager, which is how an operator gets a shell on it.
@@ -104,8 +125,9 @@ export default Alchemy.Stack(
     })
     const profile = yield* AWS.IAM.InstanceProfile("Profile", { instanceProfileName: name, roleName: role.roleName, tags })
 
-    // What the instance does on its first boot. A change here makes a new instance: nothing on
-    // it is worth keeping (the sandboxes are in the profile's state provider).
+    // What the instance does on its first boot. A change here makes a new instance. What is worth
+    // keeping is on a disk of its own, which the next instance is given: the images Docker built,
+    // and what sbx noted. The sandboxes themselves are in the profile's state provider.
     const unit = [
       "[Unit]",
       "Description=sbxctl control plane (sbx serve)",
@@ -126,11 +148,22 @@ export default Alchemy.Stack(
       "#!/bin/bash",
       "set -euxo pipefail",
       `# sbxctl's control plane ${name}: sbxctl ${sbxctl}, configuration ${createHash("sha256").update(config).digest("hex").slice(0, 12)}`,
-      "dnf install -y -q git docker tar gzip unzip",
+      "export HOME=/root",
+      "dnf install -y -q git docker tar gzip unzip xfsprogs",
+      // Its data disk is attached a moment after the instance starts. New, it is formatted; one
+      // that an earlier instance had is used as it is.
+      `for _ in $(seq 1 120); do [ -e ${DISK} ] && break; sleep 5; done`,
+      `[ -e ${DISK} ] || { echo "the data disk ${DISK} never came"; exit 1; }`,
+      `blkid ${DISK} >/dev/null 2>&1 || mkfs.xfs -q ${DISK}`,
+      `install -d /var/lib/sbx && mount ${DISK} /var/lib/sbx`,
+      `echo "UUID=$(blkid -s UUID -o value ${DISK}) /var/lib/sbx xfs defaults,nofail 0 2" >> /etc/fstab`,
+      "install -d /var/lib/sbx/docker /etc/docker",
+      `echo '{"data-root":"/var/lib/sbx/docker"}' > /etc/docker/daemon.json`,
       "systemctl enable --now docker",
-      "useradd --system --create-home --home-dir /var/lib/sbx/home --shell /sbin/nologin sbx",
+      "useradd --system --home-dir /var/lib/sbx/home --shell /sbin/nologin sbx",
       "usermod -aG docker sbx",
-      "install -d -o sbx -g sbx /var/lib/sbx/state",
+      "install -d -o sbx -g sbx /var/lib/sbx/home /var/lib/sbx/state",
+      "chown -R sbx:sbx /var/lib/sbx/home /var/lib/sbx/state",
       "arch=$(uname -m); case $arch in aarch64) arch=arm64 ;; x86_64) arch=amd64 ;; esac",
       // kubectl, for a profile whose sandboxes run on a cluster.
       'curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/$arch/kubectl" && chmod 755 /usr/local/bin/kubectl',
@@ -139,8 +172,10 @@ export default Alchemy.Stack(
       "cd /opt/sbxctl && /opt/bun/bin/bun install --frozen-lockfile --silent",
       // A person on the instance (through Session Manager) runs the same sbx the service does.
       "printf '%s\\n' '#!/bin/sh' 'exec sudo -u sbx env HOME=/var/lib/sbx/home SBX_CONFIG_DIR=/etc/sbx SBX_STATE_DIR=/var/lib/sbx/state SBX_NO_PIN=1 SBXCTL_PROG=sbx AWS_REGION=" + region + " PATH=/opt/bun/bin:/usr/local/bin:/usr/bin:/bin " + environment.join(" ") + " /opt/bun/bin/bun /opt/sbxctl/src/cli.ts \"$@\"' > /usr/local/bin/sbx && chmod 755 /usr/local/bin/sbx",
-      "install -d /etc/sbx",
+      // Its own: sbx keeps what it reads back about a profile next to the configuration.
+      "install -d -o sbx -g sbx /etc/sbx",
       `echo ${gzipSync(config).toString("base64")} | base64 -d | gunzip > /etc/sbx/${configName}`,
+      "chown -R sbx:sbx /etc/sbx",
       `echo ${Buffer.from(unit).toString("base64")} | base64 -d > /etc/systemd/system/sbx-serve.service`,
       "systemctl daemon-reload",
       "systemctl enable --now sbx-serve",
@@ -159,6 +194,11 @@ export default Alchemy.Stack(
       userData,
       tags: { ...tags, Name: name },
     })
+
+    // Docker's images (a sandbox image is several GB) and sbx's own notes: more than the
+    // instance's own small disk holds, and kept when the instance is made anew.
+    const disk = yield* AWS.EC2.Volume("Disk", { availabilityZone: instance.availabilityZone as unknown as string, size: yield* DISK_GIB, volumeType: "gp3", encrypted: true, tags: { ...tags, Name: `${name}-data` } })
+    yield* AWS.EC2.VolumeAttachment("DiskAttached", { volumeId: disk.volumeId, instanceId: instance.instanceId, device: DISK })
 
     // ---------------------------------------------------------------- how it is reached
 

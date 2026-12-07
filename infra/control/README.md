@@ -14,7 +14,7 @@ Written against Alchemy 2.0.0-beta.88, which is a beta: expect to adjust it when
 - **One EC2 instance** (`t4g.medium`, Amazon Linux 2023) in a private subnet, running `sbx serve`
   as a service, with the profile's configuration. It has no address on the internet and no ssh.
   It also has Docker and `kubectl`, for a profile whose provider builds images or talks to a
-  cluster.
+  cluster, and a data disk of its own.
 - **A role** for it, with the policies you name: what the profile's provider does in the account.
 - **A CloudFront distribution**, which is the HTTPS address. It reaches the instance inside the
   VPC (a VPC origin); the instance's security group lets nothing else in.
@@ -41,7 +41,9 @@ SBX_CONTROL_CONFIG=../../team/config.toml bun alchemy deploy --stage sbx   # abo
 | `SBX_CONTROL_POLICIES` | none | managed policies for its role, by ARN, with commas between |
 | `SBX_CONTROL_ENV` | none | environment for `sbx serve`, `NAME=VALUE` with commas between: what the configuration reads from its environment. Never a secret |
 | `SBX_CONTROL_SUBNET`, `SBX_CONTROL_VPC` | a small network of its own, with a NAT gateway | a private subnet that has a way out, and its VPC: to run it in a network there is already. The VPC needs an internet gateway, which CloudFront asks of a VPC it reaches into |
+| `SBX_CONTROL_LET_IN` | none | security groups that have to let the instance in on 443, by id, with commas between. For a cluster whose address is a private one inside the VPC the instance is in (an EKS cluster with private access): the cluster's security group |
 | `SBX_CONTROL_INSTANCE` | `t4g.medium` | arm64 by default: the nitro provider's nodes are, and it builds their images |
+| `SBX_CONTROL_DISK_GIB` | `80` | its data disk: the images Docker builds, and what sbx notes |
 | `SBX_CONTROL_NAME` | `sbx-control` | what everything is called |
 
 It prints three things:
@@ -54,8 +56,9 @@ It prints three things:
   service's own (`sbx doctor`, `sudo journalctl -u sbx-serve`).
 
 A change to the configuration, to which sbxctl it runs or to its environment makes a new instance
-in place of the old one, which takes a few minutes during which nobody can wake a sandbox.
-Nothing on the instance is worth keeping: the sandboxes are in the profile's state provider.
+in place of the old one, which takes a few minutes during which nobody can wake a sandbox. What
+is worth keeping is on the data disk, which the new instance is given: the images Docker built.
+The sandboxes themselves are in the profile's state provider.
 
 To take it away: `bun alchemy destroy --stage sbx`. Sandboxes stay; nobody reaches them through
 it any more.

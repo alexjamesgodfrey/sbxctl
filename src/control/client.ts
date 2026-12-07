@@ -114,9 +114,8 @@ const refusal = async (url: string, response: Response): Promise<SbxError> => {
 export const about = async (given: string): Promise<About> => {
   const url = controlUrl(given)
   const response = await reach(url, "/v1", { signal: AbortSignal.timeout(20_000) })
-  if (!response.ok) throw await refusal(url, response)
-  const found = (await response.json().catch(() => null)) as About | null
-  if (found?.name !== "sbxctl" || !Array.isArray(found.profiles)) throw fail(`${url} is not an sbx control plane (it did not answer /v1 as one)`)
+  const found = (response.ok ? await response.json().catch(() => null) : null) as About | null
+  if (found?.name !== "sbxctl" || !Array.isArray(found.profiles)) throw fail(`${url} is not an sbx control plane (it did not answer /v1 as one${response.ok ? "" : `: HTTP ${response.status}`})`)
   return found
 }
 
@@ -170,7 +169,8 @@ const renew = async (given: Kept): Promise<Kept | null> => {
   try {
     // Another command renewed it while this one waited: that one is the sign-in now.
     const now = readKept(given.url)
-    if (now && now.token !== given.token && (now.expiresAt === undefined || now.expiresAt - Date.now() / 1000 > 60)) return now
+    const changed = now !== null && (now.token !== given.token || now.refreshToken !== given.refreshToken)
+    if (now && changed && (now.expiresAt === undefined || now.expiresAt - Date.now() / 1000 > 60)) return now
     return await renewed(now ?? given)
   } finally {
     if (held) rmSync(lock, { recursive: true, force: true })
