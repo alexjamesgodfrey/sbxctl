@@ -456,8 +456,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         return false
       }
     })
+  /** The profiles whose sandboxes could not be read just now, and why: what is shown of them is what this machine last saw. */
+  const unread: Array<{ profile: string; why: string }> = []
   const forEachProfile = (names: Iterable<string>, use: (engine: Engine) => Effect.Effect<unknown, SbxError>) =>
-    Promise.all([...names].map((profileName) => execute(withEngine(root, store, profileName, use)).catch((e) => say(`warning: ${profileName}: ${text(e)}`))))
+    Promise.all(
+      [...names].map((profileName) =>
+        execute(withEngine(root, store, profileName, use)).catch((e) => {
+          unread.push({ profile: profileName, why: text(e) })
+          say(`warning: ${profileName}: ${text(e)}`)
+        }),
+      ),
+    )
 
   /** For the shared profiles this machine knows: read what teammates did since. */
   const syncShared = () => forEachProfile(sharedProfiles(), (engine) => engine.sync)
@@ -542,7 +551,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const shown = (sandbox: Sandbox) => has(sandbox) && (only === undefined || sandbox.profile === only)
       if (!v.local) await (only === undefined ? checkAll() : checkProfile(only))
       if (v.json) {
-        printJson({ sandboxes: store.all().filter(shown).map(sandboxReport) })
+        // A profile that could not be read is said in the document too: its sandboxes here are
+        // only what this machine last saw, which may be none.
+        printJson({ sandboxes: store.all().filter(shown).map(sandboxReport), ...(unread.length ? { unread } : {}) })
         return 0
       }
       if (root.untrusted) say(`note: this repo's sandbox config (${root.untrusted.file}) is not trusted on this machine; \`${prog} trust\` to use it`)

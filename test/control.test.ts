@@ -703,10 +703,10 @@ describe("the engine on a person's machine, for a profile with a control plane",
     store.local("api", "ssh").set({ port: 37730 })
     await run(engine.sync)
     expect(store.local("api", "ssh").get()).toEqual({ port: 37730 })
-    // Without the control plane, what this machine last saw has to do.
+    // Without the control plane the check fails, saying why, and what this machine last saw stays:
+    // whoever asked says that the list may be behind (`unread` in `sbx ls --json`).
     delete process.env.SBX_TOKEN
-    await run(engine.check)
-    expect(lines.join("\n")).toContain("couldn't read team's sandboxes from its control plane")
+    expect(await failure(engine.check)).toContain("not signed in to the control plane")
     expect(store.get("api")).not.toBeNull()
   })
 })

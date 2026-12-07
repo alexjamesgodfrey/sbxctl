@@ -1117,11 +1117,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      */
     const check = Effect.gen(function* () {
       // Through a control plane, looking is the control plane's: this machine takes what it found.
-      if (mirror) {
-        return yield* mirror.checked.pipe(
-          Effect.catch((e) => Effect.sync(() => say(`warning: couldn't read ${profile.name}'s sandboxes from its control plane (${e.message}); going by what this machine last saw`))),
-        )
-      }
+      // One that can't be asked (nobody signed in here, say) fails the check: what this machine
+      // last saw is then all there is, and whoever asked says so.
+      if (mirror) return yield* mirror.checked
       // A teammate may have woken a sandbox this machine never saw.
       yield* sync
       const awake = store.all().filter((s) => s.status === "awake" && s.profile === profile.name && !madeElsewhere(s))

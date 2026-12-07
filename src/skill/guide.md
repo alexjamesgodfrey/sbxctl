@@ -117,7 +117,10 @@ can be made on, as `{ name, description }`, that one first; `name` is what `--pr
 `plugins`, `defaultRepo` and `sandboxes` (how many it has); one that does not resolve has `error`
 instead, and one that a repo's config defines has `fromRepo`.
 
-`sbx ls --json` prints `{ "sandboxes": [...] }`. Each has `name`, `profile`, `status`, `kind`
+`sbx ls --json` prints `{ "sandboxes": [...] }`, and, when a profile's sandboxes could not be
+read just now, `"unread": [{ profile, why }]`: what the list has of that profile is then only
+what this machine last saw, which may be nothing, so say `why` (for a control plane it is
+usually that the person has to run `sbx login`) and do not report the list as complete. Each sandbox has `name`, `profile`, `status`, `kind`
 (`dev` or `preview`), `repo`, `branch` (the one asked for with `--branch`; null means the repo's
 default), `workdir` (where its repo is, inside it), `owner`, `provider` (the name of the one it
 was made on and stays on; null for an old sandbox, which is on its profile's own), `createdAt`,
