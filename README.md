@@ -838,6 +838,28 @@ The guide tells an agent, among other things, to pass `--no-open` (so that your 
 are left alone unless you asked), to put a sandbox back to sleep when it woke it, and to leave
 `sbx rm` and `sbx trust` to you.
 
+### From Python
+
+A Python 3.10+ SDK lives in [sdk/python](sdk/python/README.md) with zero third-party runtime
+dependencies. It talks to a persistent `sbx bridge --stdio` subprocess, so `sbxctl.config.ts`,
+all providers, secrets, and egress rules work as they do from the CLI:
+
+```python
+from sbxctl import Sbx
+
+with Sbx(profile="work") as sbx:
+    with sbx.pool(size=4, wait_setup=True) as pool:
+        @sbx.function(pool=pool)
+        def run_eval(x: int) -> int:
+            return x * x
+
+        print(run_eval.map([1, 2, 3, 4]))
+```
+
+It covers full sandbox lifecycle management (`up`, `spawn`, `sleep`, `wake`, `snapshot`,
+`restore`, `fork`, `rm`), binary file I/O, live streaming, AWS Nitro reservations (`reserve`),
+warm pools (`pool`), Modal-style remote Python functions (`@sbx.function`), and `AsyncSbx`.
+
 ## First boot
 
 A new sandbox opens ready to use (`[welcome]`, on by default):
@@ -1932,7 +1954,9 @@ Run from a checkout with `bun src/cli.ts …` in place of `sbx`; `bunx tsc --noE
 
 ```
 src/cli.ts              the command line;  cli-main.ts  the commands themselves
+src/bridge.ts           persistent stdio JSON-RPC 2.0 server (`sbx bridge --stdio`)
 src/commands.ts         every command, as data: the help, `sbx commands` and the tests come from it
+sdk/python/             Python SDK (`Sbx`, `AsyncSbx`, `SandboxPool`, `@sbx.function`)
 src/core/build.ts       what a release was built from (its commit), and whether this is one
 scripts/build.ts        sbx as one file per platform, for a release
 site/                   sbxctl.dev: index.html, install.sh (served at /install), llms.txt
