@@ -291,7 +291,10 @@ describe("two people at the same sandbox", () => {
     const bob = await person("bob", provider)
     await alice.does((e) => e.up("api"))
     expect(await alice.does((e) => e.tag("api", { team: "search", ticket: "ENG-812" }, []))).toEqual({ team: "search", ticket: "ENG-812" })
-    expect(entry(provider, "api")).toMatchObject({ by: "alice", sandbox: { rev: 2 } })
+    expect(entry(provider, "api")).toMatchObject({
+      by: "alice",
+      sandbox: { rev: 2, plugins: { core: { resources: { cpu: 2, memory_mb: 4096 } } } },
+    })
     await alice.does((e) => e.sleep("api"))
 
     // Bob's machine never saw it: his change is made on the store's version, not over it.
@@ -299,6 +302,7 @@ describe("two people at the same sandbox", () => {
     expect(provider.running()).toHaveLength(0)
     await alice.does((e) => e.sync)
     expect(alice.store.get("api")!.plugins.core!.tags).toEqual({ env: "dev", team: "search" })
+    expect(alice.store.get("api")!.plugins.core!.resources).toEqual({ cpu: 2, memory_mb: 4096 })
     expect(alice.store.get("api")).toMatchObject({ status: "asleep", owner: "alice" })
 
     const many = Object.fromEntries(Array.from({ length: 49 }, (_, i) => [`k${i}`, ""]))
