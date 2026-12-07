@@ -10,10 +10,17 @@ import shlex
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, TypeVar, overload
 
+from ._mounts import (
+    MountSpec,
+    apply_mounts_sync,
+    normalize_mounts,
+    pack_directory_tar_gz,
+    unpack_directory_tar_gz,
+)
 from ._pool import SandboxPool
 from ._remote import RemoteFunction, build_remote_invocation, make_stdout_filter, parse_remote_output
 from ._transport import SyncBridgeTransport
-from .errors import SbxNotFoundError
+from .errors import SbxError, SbxNotFoundError, SbxUnsupportedError
 from .types import (
     ActivityInfo,
     BridgeVersion,
@@ -501,9 +508,33 @@ class Sandbox:
         *,
         mode: Optional[str] = None,
         mkdir: bool = True,
+        exclude: Sequence[str] = (),
+        clean: bool = False,
         timeout: Optional[float] = None,
     ) -> int:
-        return self.write_bytes(remote_path, Path(local_path).read_bytes(), mode=mode, mkdir=mkdir, timeout=timeout)
+        p = Path(local_path).expanduser()
+        if p.is_dir():
+            return self.upload_dir(p, remote_path, exclude=exclude, mkdir=mkdir, clean=clean, timeout=timeout)
+        return self.write_bytes(remote_path, p.read_bytes(), mode=mode, mkdir=mkdir, timeout=timeout)
+
+    def upload_dir(
+        self,
+        local_dir: str | Path,
+        remote_dir: str,
+        *,
+        exclude: Sequence[str] = (),
+        mkdir: bool = True,
+        clean: bool = False,
+        timeout: Optional[float] = None,
+    ) -> int:
+        archive, file_count = pack_directory_tar_gz(Path(local_dir), exclude=exclude)
+        encoded = base64.b64encode(archive).decode("ascii")
+        q_remote = shlex.quote(remote_dir)
+        clean_step = 'rm -rf "$p" && ' if clean else ""
+        mkdir_step = 'mkdir -p "$p" && ' if (mkdir or clean) else ""
+        cmd = f"p={q_remote}\n{clean_step}{mkdir_step}base64 -d | tar -xzf - -C \"$p\""
+        self.run(cmd, stdin=encoded, timeout=timeout, check=True)
+        return file_count
 
     def download(self, remote_path: str, local_path: str | Path, *, timeout: Optional[float] = None) -> int:
         data = self.read_bytes(remote_path, timeout=timeout)
@@ -511,6 +542,66 @@ class Sandbox:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
         return len(data)
+
+    def download_dir(
+        self,
+        remote_dir: str,
+        local_dir: str | Path,
+        *,
+        exclude: Sequence[str] = (),
+        timeout: Optional[float] = None,
+    ) -> int:
+        q_remote = shlex.quote(remote_dir)
+        excl_args = " ".join(f"--exclude={shlex.quote(pat)}" for pat in exclude)
+        cmd = (
+            f"p={q_remote}\n"
+            'if [ ! -e "$p" ]; then exit 66; fi\n'
+            'if [ ! -d "$p" ]; then exit 67; fi\n'
+            f'tar {excl_args} -czf - -C "$p" . | base64 | tr -d "\\n"'
+        )
+        res = self.run(cmd, timeout=timeout, check=False)
+        if res.code == 66:
+            raise SbxNotFoundError(f"no such directory in {self.name}: {remote_dir}")
+        if res.code == 67:
+            raise SbxError(f"path in {self.name} is not a directory: {remote_dir}")
+        res.raise_for_status(command=f"download_dir {remote_dir}", sandbox=self.name)
+        archive = base64.b64decode(res.stdout.replace("\n", "").strip())
+        return unpack_directory_tar_gz(archive, Path(local_dir))
+
+    def mount(self, *mounts: MountSpec, timeout: Optional[float] = None) -> Sandbox:
+        normalized = normalize_mounts(mounts)
+        apply_mounts_sync(self, normalized, timeout=timeout)
+        return self
+
+    @contextlib.contextmanager
+    def checkpoint(
+        self,
+        *,
+        restore_on: str = "always",
+        wake: bool = True,
+        wait_setup: bool = False,
+    ) -> Iterator[SnapshotInfo]:
+        if restore_on not in ("always", "error", "never"):
+            raise ValueError(f"restore_on must be 'always', 'error', or 'never', got {restore_on!r}")
+        if restore_on != "never" and self.provider in ("nitro", "exe"):
+            raise SbxUnsupportedError(
+                f"{self.provider} keeps one disk per sandbox and cannot roll back to a checkpoint snapshot"
+            )
+        snap = self.snapshot()
+        errored = False
+        try:
+            yield snap
+        except BaseException:
+            errored = True
+            raise
+        finally:
+            should_restore = restore_on == "always" or (restore_on == "error" and errored)
+            if should_restore:
+                try:
+                    self.restore(snap.snapshot_id, wake=wake, wait_setup=wait_setup)
+                except Exception:
+                    if not errored:
+                        raise
 
     def stat(self, path: str, *, timeout: Optional[float] = None) -> FileStat:
         params: dict[str, Any] = {"name": self.name, "path": path, **self._pargs()}
@@ -613,6 +704,7 @@ class Sbx:
             merged_env["SBX_CONFIG_DIR"] = str(config_dir)
         if state_dir is not None:
             merged_env["SBX_STATE_DIR"] = str(state_dir)
+        self._owned_pools: list[Any] = []
         self._transport = SyncBridgeTransport(
             binary=binary,
             cwd=cwd,
@@ -620,6 +712,10 @@ class Sbx:
             on_stderr=on_stderr,
             default_timeout=timeout,
         )
+
+    def _track_owned_pool(self, pool: Any) -> None:
+        if pool not in self._owned_pools:
+            self._owned_pools.append(pool)
 
     def _profile(self, override: Optional[str]) -> Optional[str]:
         return override if override is not None else self.profile
@@ -631,6 +727,13 @@ class Sbx:
         return self._transport.call(method, params, timeout=timeout)
 
     def close(self) -> None:
+        pools = list(self._owned_pools)
+        self._owned_pools.clear()
+        for p in pools:
+            try:
+                p.close()
+            except Exception:
+                pass
         self._transport.close()
 
     def __enter__(self) -> Sbx:
@@ -723,10 +826,12 @@ class Sbx:
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
+        mounts: Optional[Sequence[MountSpec]] = None,
         wait_setup: bool = False,
         pair: bool = False,
         open: bool = False,
     ) -> Sandbox:
+        normalized_mounts = normalize_mounts(mounts)
         params: dict[str, Any] = {
             "name": name,
             "waitSetup": wait_setup,
@@ -750,7 +855,10 @@ class Sbx:
         data = self._call("sandbox.up", params)
         info = SandboxInfo.from_dict(data["sandbox"])
         urls = tuple(UrlInfo.from_dict(u) for u in (data.get("urls") or []))
-        return Sandbox(self, info.name, profile=info.profile, info=info, urls=urls)
+        box = Sandbox(self, info.name, profile=info.profile, info=info, urls=urls)
+        if normalized_mounts:
+            apply_mounts_sync(box, normalized_mounts)
+        return box
 
     def spawn(
         self,
@@ -763,6 +871,7 @@ class Sbx:
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
+        mounts: Optional[Sequence[MountSpec]] = None,
         wait_setup: bool = False,
         pair: bool = False,
         open: bool = False,
@@ -775,6 +884,7 @@ class Sbx:
             branch=branch,
             snapshot=snapshot,
             tags=tags,
+            mounts=mounts,
             wait_setup=wait_setup,
             pair=pair,
             open=open,
@@ -870,11 +980,13 @@ class Sbx:
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
+        mounts: Optional[Sequence[MountSpec]] = None,
         wait_setup: bool = False,
         on_exit: str = "rm",
     ) -> Iterator[Sandbox]:
         if on_exit not in ("rm", "sleep", "keep"):
             raise ValueError(f"on_exit must be 'rm', 'sleep', or 'keep', got {on_exit!r}")
+        normalized_mounts = normalize_mounts(mounts)
         box = self.up(
             name or _auto_name(prefix),
             profile=profile,
@@ -888,6 +1000,8 @@ class Sbx:
             open=False,
         )
         try:
+            if normalized_mounts:
+                apply_mounts_sync(box, normalized_mounts)
             yield box
         finally:
             if on_exit == "rm":
@@ -957,6 +1071,8 @@ class Sbx:
         reset_cmd: Optional[str] = None,
         replenish: bool = True,
         max_concurrency: int = 8,
+        discard_on_error: bool = False,
+        mounts: Optional[Sequence[MountSpec]] = None,
         tags: Optional[Mapping[str, str]] = None,
         name: Optional[str] = None,
         resume: bool = False,
@@ -977,6 +1093,8 @@ class Sbx:
             reset_cmd=reset_cmd,
             replenish=replenish,
             max_concurrency=max_concurrency,
+            discard_on_error=discard_on_error,
+            mounts=mounts,
             tags=tags,
             name=name,
             resume=resume,
@@ -1015,11 +1133,23 @@ class Sbx:
         provider: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        snapshot: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: bool = False,
         on_exit: str = "rm",
         pool: Optional[SandboxPool] = None,
         sandbox: Optional[str | Sandbox] = None,
+        pool_size: Optional[int] = None,
+        pool_max_size: Optional[int] = None,
+        reset_cmd: Optional[str] = None,
+        on_release: str = "reuse",
+        pool_on_exit: str = "rm",
+        replenish: bool = True,
+        discard_on_error: bool = False,
+        pool_name: Optional[str] = None,
+        pool_resume: bool = False,
+        max_concurrency: int = 8,
+        mounts: Optional[Sequence[MountSpec]] = None,
         packages: Sequence[str] = (),
         setup_cmd: Optional[str | Sequence[str]] = None,
         files: Optional[Mapping[str, bytes | str | Path]] = None,
@@ -1042,11 +1172,23 @@ class Sbx:
         provider: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        snapshot: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: bool = False,
         on_exit: str = "rm",
         pool: Optional[SandboxPool] = None,
         sandbox: Optional[str | Sandbox] = None,
+        pool_size: Optional[int] = None,
+        pool_max_size: Optional[int] = None,
+        reset_cmd: Optional[str] = None,
+        on_release: str = "reuse",
+        pool_on_exit: str = "rm",
+        replenish: bool = True,
+        discard_on_error: bool = False,
+        pool_name: Optional[str] = None,
+        pool_resume: bool = False,
+        max_concurrency: int = 8,
+        mounts: Optional[Sequence[MountSpec]] = None,
         packages: Sequence[str] = (),
         setup_cmd: Optional[str | Sequence[str]] = None,
         files: Optional[Mapping[str, bytes | str | Path]] = None,
@@ -1067,11 +1209,23 @@ class Sbx:
                 provider=self._provider(provider),
                 repo=repo,
                 branch=branch,
+                snapshot=snapshot,
                 tags=tags,
                 wait_setup=wait_setup,
                 on_exit=on_exit,
                 pool=pool,
                 sandbox=sandbox,
+                pool_size=pool_size,
+                pool_max_size=pool_max_size,
+                reset_cmd=reset_cmd,
+                on_release=on_release,
+                pool_on_exit=pool_on_exit,
+                replenish=replenish,
+                discard_on_error=discard_on_error,
+                pool_name=pool_name,
+                pool_resume=pool_resume,
+                max_concurrency=max_concurrency,
+                mounts=mounts,
                 packages=packages,
                 setup_cmd=setup_cmd,
                 files=files,

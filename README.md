@@ -845,20 +845,28 @@ dependencies. It talks to a persistent `sbx bridge --stdio` subprocess, so `sbxc
 all providers, secrets, and egress rules work as they do from the CLI:
 
 ```python
-from sbxctl import Sbx
+from sbxctl import App, Mount
 
-with Sbx(profile="work") as sbx:
-    with sbx.pool(size=4, wait_setup=True) as pool:
-        @sbx.function(pool=pool)
-        def run_eval(x: int) -> int:
-            return x * x
+app = App(profile="work", reserve=4)
 
-        print(run_eval.map([1, 2, 3, 4]))
+@app.function(
+    pool_size=4,
+    mounts=[Mount.from_local_dir("./evals", "/work/evals")],
+    discard_on_error=True,
+)
+def run_eval(x: int) -> int:
+    return x * x
+
+with app.run():
+    print(run_eval.map([1, 2, 3, 4]))
 ```
 
 It covers full sandbox lifecycle management (`up`, `spawn`, `sleep`, `wake`, `snapshot`,
-`restore`, `fork`, `rm`), binary file I/O, live streaming, AWS Nitro reservations (`reserve`),
-warm pools (`pool`), Modal-style remote Python functions (`@sbx.function`), and `AsyncSbx`.
+`restore`, `fork`, `rm`), file and directory sync (`upload`, `upload_dir`, `download_dir`,
+`Mount`), snapshot checkpoints (`with box.checkpoint():`), live streaming, AWS Nitro
+reservations (`reserve`), warm pools (`pool`), Modal-style remote Python functions (`App`,
+`@app.function`, `@sbx.function` with `.remote()`, `.local()`, `.map()`, `.aio`), and
+`AsyncSbx` / `AsyncApp`.
 
 ## First boot
 

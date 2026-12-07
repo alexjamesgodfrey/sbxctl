@@ -164,8 +164,11 @@ class RemoteFunctionTests(unittest.TestCase):
             print("before error")
             raise ValueError(msg)
 
-        with self.assertRaises(SbxRemoteError) as ctx:
+        with self.assertRaises(TypeError):
             explode("kaboom")
+
+        with self.assertRaises(SbxRemoteError) as ctx:
+            explode.remote("kaboom")
         self.assertEqual(ctx.exception.exc_type, "ValueError")
         self.assertEqual(ctx.exception.exc_message, "kaboom")
         self.assertIn("ValueError: kaboom", ctx.exception.remote_traceback)
@@ -189,7 +192,7 @@ class RemoteFunctionTests(unittest.TestCase):
             import os
             return x + y, os.environ.get("FOO", "")
 
-        self.assertEqual(run_case(3, 4), (7, "bar"))
+        self.assertEqual(run_case.remote(3, 4), (7, "bar"))
         self.assertEqual(box.uploaded["/tmp/a.txt"], b"hello")
         self.assertEqual(run_case.map([1, 2, 3], [10, 20, 30]), [(11, "bar"), (22, "bar"), (33, "bar")])
         self.assertEqual(run_case.starmap([(2, 5), (6, 7)]), [(7, "bar"), (13, "bar")])
@@ -238,7 +241,10 @@ class RemoteFunctionTests(unittest.TestCase):
                 await asyncio.sleep(0)
                 return a * b
 
-            self.assertEqual(await mul(6, 7), 42)
+            with self.assertRaises(TypeError):
+                mul(6, 7)
+
+            self.assertEqual(await mul.remote(6, 7), 42)
             self.assertEqual(await mul.local(6, 7), 42)
             self.assertEqual(await mul.map([2, 3, 4], [5, 6, 7]), [10, 18, 28])
             call = mul.spawn(9, 9)

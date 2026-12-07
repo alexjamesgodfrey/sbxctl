@@ -10,8 +10,9 @@ import secrets
 import threading
 import time
 from collections import deque
-from typing import TYPE_CHECKING, Any, AsyncIterator, Iterator, Mapping, Optional
+from typing import TYPE_CHECKING, Any, AsyncIterator, Iterator, Mapping, Optional, Sequence
 
+from ._mounts import MountSpec, apply_mounts_async, apply_mounts_sync, normalize_mounts
 from .errors import SbxPoolExhaustedError
 from .types import PoolStats
 
@@ -69,6 +70,8 @@ class SandboxPool:
         reset_cmd: Optional[str] = None,
         replenish: bool = True,
         max_concurrency: int = 8,
+        discard_on_error: bool = False,
+        mounts: Optional[Sequence[MountSpec]] = None,
         tags: Optional[Mapping[str, str]] = None,
         name: Optional[str] = None,
         resume: bool = False,
@@ -89,6 +92,8 @@ class SandboxPool:
         self.reset_cmd = reset_cmd
         self.replenish = replenish
         self.max_concurrency = max_concurrency
+        self.discard_on_error = discard_on_error
+        self.mounts = normalize_mounts(mounts)
         self._base_tags = {str(k): str(v) for k, v in (tags or {}).items() if k not in (_TAG_POOL, _TAG_STATE)}
         self.pool_id = name or f"pool-{secrets.token_hex(4)}"
         self.resume = resume
@@ -116,7 +121,7 @@ class SandboxPool:
 
     def _boot_one(self, *, state: str) -> Sandbox:
         sb_name = _make_sandbox_name(self.prefix)
-        return self._client.up(
+        box = self._client.up(
             sb_name,
             profile=self.profile,
             provider=self.provider,
@@ -128,9 +133,16 @@ class SandboxPool:
             pair=False,
             open=False,
         )
+        if self.mounts:
+            try:
+                apply_mounts_sync(box, self.mounts)
+            except BaseException:
+                self._dispose_box(box, "rm")
+                raise
+        return box
 
     def _wake_one(self, existing: Sandbox, *, state: str) -> Sandbox:
-        return self._client.up(
+        box = self._client.up(
             existing.name,
             profile=existing.profile,
             tags={_TAG_STATE: state},
@@ -138,6 +150,9 @@ class SandboxPool:
             pair=False,
             open=False,
         )
+        if self.mounts:
+            apply_mounts_sync(box, self.mounts)
+        return box
 
     def _sync_state_tag(self, box: Sandbox) -> None:
         with self._cond:
@@ -422,15 +437,21 @@ class SandboxPool:
         self._schedule_replenish()
 
     @contextlib.contextmanager
-    def acquire(self, *, timeout: Optional[float] = None) -> Iterator[Sandbox]:
+    def acquire(
+        self,
+        *,
+        timeout: Optional[float] = None,
+        discard_on_error: Optional[bool] = None,
+    ) -> Iterator[Sandbox]:
         """Borrow a warm sandbox and automatically return/dispose on context exit."""
         box = self.checkout(timeout=timeout)
+        should_discard = self.discard_on_error if discard_on_error is None else discard_on_error
         broken = False
         try:
             yield box
         except BaseException:
-            # Keep sandbox reusable on caller errors unless caller marks broken or pool uses rm;
-            # still run reset_cmd cleanly on release.
+            if should_discard:
+                broken = True
             raise
         finally:
             self.release(box, broken=broken)
@@ -513,6 +534,8 @@ class AsyncSandboxPool:
         reset_cmd: Optional[str] = None,
         replenish: bool = True,
         max_concurrency: int = 8,
+        discard_on_error: bool = False,
+        mounts: Optional[Sequence[MountSpec]] = None,
         tags: Optional[Mapping[str, str]] = None,
         name: Optional[str] = None,
         resume: bool = False,
@@ -533,6 +556,8 @@ class AsyncSandboxPool:
         self.reset_cmd = reset_cmd
         self.replenish = replenish
         self.max_concurrency = max_concurrency
+        self.discard_on_error = discard_on_error
+        self.mounts = normalize_mounts(mounts)
         self._base_tags = {str(k): str(v) for k, v in (tags or {}).items() if k not in (_TAG_POOL, _TAG_STATE)}
         self.pool_id = name or f"pool-{secrets.token_hex(4)}"
         self.resume = resume
@@ -564,7 +589,7 @@ class AsyncSandboxPool:
         assert self._sem is not None
         sb_name = _make_sandbox_name(self.prefix)
         async with self._sem:
-            return await self._client.up(
+            box = await self._client.up(
                 sb_name,
                 profile=self.profile,
                 provider=self.provider,
@@ -576,11 +601,18 @@ class AsyncSandboxPool:
                 pair=False,
                 open=False,
             )
+            if self.mounts:
+                try:
+                    await apply_mounts_async(box, self.mounts)
+                except BaseException:
+                    await self._dispose_box(box, "rm")
+                    raise
+            return box
 
     async def _wake_one(self, existing: AsyncSandbox, *, state: str) -> AsyncSandbox:
         assert self._sem is not None
         async with self._sem:
-            return await self._client.up(
+            box = await self._client.up(
                 existing.name,
                 profile=existing.profile,
                 tags={_TAG_STATE: state},
@@ -588,6 +620,9 @@ class AsyncSandboxPool:
                 pair=False,
                 open=False,
             )
+            if self.mounts:
+                await apply_mounts_async(box, self.mounts)
+            return box
 
     async def _sync_state_tag(self, box: AsyncSandbox) -> None:
         if self._closed:
@@ -869,11 +904,21 @@ class AsyncSandboxPool:
         await self._schedule_replenish()
 
     @contextlib.asynccontextmanager
-    async def acquire(self, *, timeout: Optional[float] = None) -> AsyncIterator[AsyncSandbox]:
+    async def acquire(
+        self,
+        *,
+        timeout: Optional[float] = None,
+        discard_on_error: Optional[bool] = None,
+    ) -> AsyncIterator[AsyncSandbox]:
         box = await self.checkout(timeout=timeout)
+        should_discard = self.discard_on_error if discard_on_error is None else discard_on_error
         broken = False
         try:
             yield box
+        except BaseException:
+            if should_discard:
+                broken = True
+            raise
         finally:
             await self.release(box, broken=broken)
 

@@ -6,12 +6,14 @@ import ast
 import asyncio
 import base64
 import concurrent.futures
+import functools
 import importlib
 import inspect
 import json
 import pickle
 import secrets
 import textwrap
+import threading
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -27,10 +29,11 @@ from typing import (
     overload,
 )
 
+from ._mounts import Mount, MountSpec, apply_mounts_async, apply_mounts_sync, normalize_mounts
 from .errors import SbxCommandError, SbxRemoteError, SbxSerializationError
 
 if TYPE_CHECKING:
-    from .types import ExecResult
+    from .types import ExecResult, PoolStats
 
 T = TypeVar("T")
 
@@ -496,23 +499,53 @@ class AsyncFunctionCall(Generic[T]):
         return self._task.__await__()
 
 
+class _DualMethod:
+    """Wrapper providing `method(...)` synchronously and `await method.aio(...)` asynchronously."""
+
+    def __init__(self, sync_fn: Callable[..., Any], async_fn: Callable[..., Any]) -> None:
+        self._sync_fn = sync_fn
+        self._async_fn = async_fn
+        functools.update_wrapper(self, sync_fn)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._sync_fn(*args, **kwargs)
+
+    @property
+    def aio(self) -> Callable[..., Any]:
+        return self._async_fn
+
+
 class RemoteFunction(Generic[T]):
-    """Modal-style remote function wrapper bound to an `Sbx` client."""
+    """Modal-style remote function wrapper bound to an `Sbx` client or `App`."""
 
     def __init__(
         self,
         client: Any,
         fn: Callable[..., T],
         *,
+        app: Any = None,
         profile: Optional[str] = None,
         provider: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        snapshot: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: bool = False,
         on_exit: str = "rm",
         pool: Any = None,
         sandbox: Any = None,
+        pool_size: Optional[int] = None,
+        pool_max_size: Optional[int] = None,
+        reset_cmd: Optional[str] = None,
+        on_release: str = "reuse",
+        pool_on_exit: str = "rm",
+        replenish: bool = True,
+        discard_on_error: bool = False,
+        pool_name: Optional[str] = None,
+        pool_resume: bool = False,
+        max_concurrency: int = 8,
+        mounts: Optional[Sequence[MountSpec]] = None,
+        pool_boot_mounts: Optional[Sequence[Mount]] = None,
         packages: Sequence[str] = (),
         setup_cmd: Optional[str | Sequence[str]] = None,
         files: Optional[Mapping[str, bytes | str | Path]] = None,
@@ -526,6 +559,7 @@ class RemoteFunction(Generic[T]):
         acquire_timeout: Optional[float] = None,
     ) -> None:
         self._client = client
+        self.app = app
         self.fn = fn
         self.__wrapped__ = fn
         self.__name__ = getattr(fn, "__name__", "remote_fn")
@@ -534,11 +568,24 @@ class RemoteFunction(Generic[T]):
         self.provider = provider
         self.repo = repo
         self.branch = branch
+        self.snapshot = snapshot
         self.tags = dict(tags) if tags else None
         self.wait_setup = wait_setup
         self.on_exit = on_exit
         self.pool = pool
         self.sandbox = sandbox
+        self.pool_size = pool_size
+        self.pool_max_size = pool_max_size
+        self.reset_cmd = reset_cmd
+        self.on_release = on_release
+        self.pool_on_exit = pool_on_exit
+        self.replenish = replenish
+        self.discard_on_error = discard_on_error
+        self.pool_name = pool_name
+        self.pool_resume = pool_resume
+        self.max_concurrency = max_concurrency
+        self.mounts = normalize_mounts(mounts)
+        self._pool_boot_mounts = tuple(pool_boot_mounts) if pool_boot_mounts else ()
         self.packages = tuple(packages)
         self.setup_cmd = setup_cmd
         self.files = dict(files) if files else None
@@ -551,6 +598,54 @@ class RemoteFunction(Generic[T]):
         self.on_stdout = on_stdout
         self.acquire_timeout = acquire_timeout
 
+        self._pool_lock = threading.Lock()
+        self._own_sync_pool: Any = None
+        self._own_async_pool: Any = None
+        self._async_pool_lock: Optional[asyncio.Lock] = None
+
+    def with_options(self, **overrides: Any) -> RemoteFunction[T]:
+        """Return a new `RemoteFunction` copy with updated execution/sandbox/pool settings."""
+        opts: dict[str, Any] = {
+            "app": self.app,
+            "profile": self.profile,
+            "provider": self.provider,
+            "repo": self.repo,
+            "branch": self.branch,
+            "snapshot": self.snapshot,
+            "tags": self.tags,
+            "wait_setup": self.wait_setup,
+            "on_exit": self.on_exit,
+            "pool": self.pool,
+            "sandbox": self.sandbox,
+            "pool_size": self.pool_size,
+            "pool_max_size": self.pool_max_size,
+            "reset_cmd": self.reset_cmd,
+            "on_release": self.on_release,
+            "pool_on_exit": self.pool_on_exit,
+            "replenish": self.replenish,
+            "discard_on_error": self.discard_on_error,
+            "pool_name": self.pool_name,
+            "pool_resume": self.pool_resume,
+            "max_concurrency": self.max_concurrency,
+            "mounts": self.mounts,
+            "pool_boot_mounts": self._pool_boot_mounts,
+            "packages": self.packages,
+            "setup_cmd": self.setup_cmd,
+            "files": self.files,
+            "cwd": self.cwd,
+            "env": self.env,
+            "timeout": self.timeout,
+            "serializer": self.serializer,
+            "python": self.python,
+            "stream_stdout": self.stream_stdout,
+            "on_stdout": self.on_stdout,
+            "acquire_timeout": self.acquire_timeout,
+        }
+        opts.update(overrides)
+        if "mounts" in overrides:
+            opts["pool_boot_mounts"] = ()
+        return RemoteFunction(self._client, self.fn, **opts)
+
     def _effective_on_stdout(self) -> Optional[Callable[[str], None]]:
         if self.on_stdout is not None:
             return self.on_stdout
@@ -558,20 +653,103 @@ class RemoteFunction(Generic[T]):
             return lambda chunk: print(chunk, end="", flush=True)
         return None
 
-    def _upload_files(self, box: _SyncTarget) -> None:
-        if not self.files:
-            return
-        for remote_path, content in self.files.items():
-            if isinstance(content, Path):
-                data = content.read_bytes()
-            elif isinstance(content, str):
-                data = content.encode("utf-8")
-            else:
-                data = bytes(content)
-            box.write_bytes(remote_path, data)
+    def _sync_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        if self.app is not None:
+            return self.app._ensure_sync_client()
+        raise RuntimeError(f"RemoteFunction {self.__name__!r} has no client or App bound")
 
-    def _run_in_sandbox(self, box: _SyncTarget, args: tuple[Any, ...], kwargs: Mapping[str, Any], *, timeout: Optional[float]) -> T:
-        self._upload_files(box)
+    def _register_sync_pool(self, pool: Any) -> None:
+        if self.app is not None:
+            self.app._track_sync_pool(pool)
+        elif self._client is not None and hasattr(self._client, "_track_owned_pool"):
+            self._client._track_owned_pool(pool)
+
+    def _register_async_pool(self, pool: Any) -> None:
+        if self.app is not None:
+            self.app._track_async_pool(pool)
+        elif hasattr(self._client, "_track_owned_pool"):
+            self._client._track_owned_pool(pool)
+
+    def _ensure_own_sync_pool(self) -> Any:
+        assert self.pool_size is not None and self.pool_size > 0
+        with self._pool_lock:
+            if self._own_sync_pool is not None and not self._own_sync_pool.stats().closed:
+                return self._own_sync_pool
+            client = self._sync_client()
+            pool = client.pool(
+                size=self.pool_size,
+                max_size=self.pool_max_size,
+                profile=self.profile,
+                provider=self.provider,
+                repo=self.repo,
+                branch=self.branch,
+                snapshot=self.snapshot,
+                wait_setup=self.wait_setup,
+                on_release=self.on_release,
+                on_exit=self.pool_on_exit,
+                reset_cmd=self.reset_cmd,
+                replenish=self.replenish,
+                max_concurrency=self.max_concurrency,
+                discard_on_error=self.discard_on_error,
+                mounts=self.mounts,
+                tags=self.tags,
+                name=self.pool_name,
+                resume=self.pool_resume,
+                prefix=self.__name__,
+            )
+            pool.start()
+            self._own_sync_pool = pool
+            self._register_sync_pool(pool)
+            return pool
+
+    def prewarm(self) -> Optional[PoolStats]:
+        """Synchronously boot this function's implicit pool if `pool_size` is configured."""
+        if self.pool is not None or self.pool_size is None or self.pool_size <= 0:
+            return None
+        return self._ensure_own_sync_pool().stats()
+
+    async def aprewarm(self) -> Optional[PoolStats]:
+        """Asynchronously boot this function's implicit pool if `pool_size` is configured."""
+        if self.pool is not None or self.pool_size is None or self.pool_size <= 0:
+            return None
+        pool = await self._ensure_own_async_pool()
+        return pool.stats()
+
+    def pool_stats(self) -> Optional[PoolStats]:
+        if self.pool is not None:
+            return self.pool.stats()
+        if self._own_sync_pool is not None:
+            return self._own_sync_pool.stats()
+        if self._own_async_pool is not None:
+            return self._own_async_pool.stats()
+        return None
+
+    def close(self) -> None:
+        with self._pool_lock:
+            p = self._own_sync_pool
+            self._own_sync_pool = None
+        if p is not None:
+            p.close()
+
+    async def aclose(self) -> None:
+        p = self._own_async_pool
+        self._own_async_pool = None
+        if p is not None:
+            await p.aclose() if hasattr(p, "aclose") else await p.close()
+
+    def _run_in_sandbox(
+        self,
+        box: _SyncTarget,
+        args: tuple[Any, ...],
+        kwargs: Mapping[str, Any],
+        *,
+        timeout: Optional[float],
+        extra_mounts: Sequence[Mount],
+    ) -> T:
+        if extra_mounts or self.files:
+            apply_mounts_sync(box, extra_mounts, self.files, timeout=self.timeout)  # type: ignore[arg-type]
         return box.run_python(
             self.fn,
             *args,
@@ -586,30 +764,145 @@ class RemoteFunction(Generic[T]):
             **kwargs,
         )
 
-    def remote(self, *args: Any, **kwargs: Any) -> T:
+    def _extra_mounts_for_pool(self, pool_mounts: Sequence[Mount]) -> tuple[Mount, ...]:
+        booted = set(pool_mounts) | set(self._pool_boot_mounts)
+        return tuple(m for m in self.mounts if m not in booted)
+
+    def _remote_sync(self, *args: Any, **kwargs: Any) -> T:
         if self.pool is not None:
-            with self.pool.acquire(timeout=self.acquire_timeout) as box:
-                return self._run_in_sandbox(box, args, kwargs, timeout=None)
+            extra = self._extra_mounts_for_pool(getattr(self.pool, "mounts", ()))
+            with self.pool.acquire(timeout=self.acquire_timeout, discard_on_error=self.discard_on_error) as box:
+                return self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=extra)
+
+        if self.pool_size is not None and self.pool_size > 0:
+            pool = self._ensure_own_sync_pool()
+            with pool.acquire(timeout=self.acquire_timeout, discard_on_error=self.discard_on_error) as box:
+                return self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=())
+
+        client = self._sync_client()
 
         if self.sandbox is not None:
-            box = self._client.sandbox(self.sandbox) if isinstance(self.sandbox, str) else self.sandbox
+            box = client.sandbox(self.sandbox) if isinstance(self.sandbox, str) else self.sandbox
             if box.status != "awake":
                 box.up(wait_setup=self.wait_setup)
-            return self._run_in_sandbox(box, args, kwargs, timeout=None)
+            return self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=self.mounts)
 
-        with self._client.ephemeral(
+        if self.app is not None and self.app._sync_pool is not None:
+            app_pool = self.app._sync_pool
+            extra = self._extra_mounts_for_pool(getattr(app_pool, "mounts", ()))
+            with app_pool.acquire(timeout=self.acquire_timeout, discard_on_error=self.discard_on_error) as box:
+                return self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=extra)
+
+        with client.ephemeral(
             profile=self.profile,
             provider=self.provider,
             repo=self.repo,
             branch=self.branch,
+            snapshot=self.snapshot,
             tags=self.tags,
             wait_setup=self.wait_setup,
+            mounts=self.mounts,
             on_exit=self.on_exit,
         ) as box:
-            return self._run_in_sandbox(box, args, kwargs, timeout=None)
+            return self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=())
+
+    async def _ensure_own_async_pool(self) -> Any:
+        assert self.pool_size is not None and self.pool_size > 0
+        if self._async_pool_lock is None:
+            self._async_pool_lock = asyncio.Lock()
+        async with self._async_pool_lock:
+            if self._own_async_pool is not None and not self._own_async_pool.stats().closed:
+                return self._own_async_pool
+            assert self.app is not None
+            aclass = self.app._ensure_async_client()
+            pool = aclass.pool(
+                size=self.pool_size,
+                max_size=self.pool_max_size,
+                profile=self.profile,
+                provider=self.provider,
+                repo=self.repo,
+                branch=self.branch,
+                snapshot=self.snapshot,
+                wait_setup=self.wait_setup,
+                on_release=self.on_release,
+                on_exit=self.pool_on_exit,
+                reset_cmd=self.reset_cmd,
+                replenish=self.replenish,
+                max_concurrency=self.max_concurrency,
+                discard_on_error=self.discard_on_error,
+                mounts=self.mounts,
+                tags=self.tags,
+                name=self.pool_name,
+                resume=self.pool_resume,
+                prefix=self.__name__,
+            )
+            await pool.start()
+            self._own_async_pool = pool
+            self._register_async_pool(pool)
+            return pool
+
+    async def _run_in_async_sandbox(
+        self,
+        box: Any,
+        args: tuple[Any, ...],
+        kwargs: Mapping[str, Any],
+        *,
+        extra_mounts: Sequence[Mount],
+    ) -> T:
+        if extra_mounts or self.files:
+            await apply_mounts_async(box, extra_mounts, self.files, timeout=self.timeout)
+        return await box.run_python(
+            self.fn,
+            *args,
+            serializer=self.serializer,
+            packages=self.packages,
+            setup_cmd=self.setup_cmd,
+            cwd=self.cwd,
+            env=self.env,
+            timeout=self.timeout,
+            python=self.python,
+            on_stdout=self._effective_on_stdout(),
+            **kwargs,
+        )
+
+    async def _remote_aio(self, *args: Any, **kwargs: Any) -> T:
+        # When bound to an App in async mode (or App without a purely sync client), use native AsyncSbx!
+        if self.app is not None and self.pool is None and self.sandbox is None:
+            if self.app._async_client is not None or self.app._sync_client is None:
+                if self.pool_size is not None and self.pool_size > 0:
+                    apool = await self._ensure_own_async_pool()
+                    async with apool.acquire(timeout=self.acquire_timeout, discard_on_error=self.discard_on_error) as box:
+                        return await self._run_in_async_sandbox(box, args, kwargs, extra_mounts=())
+                if self.app._async_pool is not None:
+                    apool = self.app._async_pool
+                    extra = self._extra_mounts_for_pool(getattr(apool, "mounts", ()))
+                    async with apool.acquire(timeout=self.acquire_timeout, discard_on_error=self.discard_on_error) as box:
+                        return await self._run_in_async_sandbox(box, args, kwargs, extra_mounts=extra)
+                aclient = self.app._ensure_async_client()
+                async with aclient.ephemeral(
+                    profile=self.profile,
+                    provider=self.provider,
+                    repo=self.repo,
+                    branch=self.branch,
+                    snapshot=self.snapshot,
+                    tags=self.tags,
+                    wait_setup=self.wait_setup,
+                    mounts=self.mounts,
+                    on_exit=self.on_exit,
+                ) as box:
+                    return await self._run_in_async_sandbox(box, args, kwargs, extra_mounts=())
+
+        return await asyncio.to_thread(self._remote_sync, *args, **kwargs)
+
+    @property
+    def remote(self) -> _DualMethod:
+        return _DualMethod(self._remote_sync, self._remote_aio)
 
     def __call__(self, *args: Any, **kwargs: Any) -> T:
-        return self.remote(*args, **kwargs)
+        raise TypeError(
+            f"RemoteFunction {self.__name__!r} cannot be called directly; "
+            f"use {self.__name__}.remote(...) to run in a sandbox or {self.__name__}.local(...) to run locally"
+        )
 
     def local(self, *args: Any, **kwargs: Any) -> T:
         res = self.fn(*args, **kwargs)
@@ -617,13 +910,20 @@ class RemoteFunction(Generic[T]):
             return asyncio.run(res)
         return res
 
-    def spawn(self, *args: Any, **kwargs: Any) -> FunctionCall[T]:
+    def _spawn_sync(self, *args: Any, **kwargs: Any) -> FunctionCall[T]:
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        fut = executor.submit(self.remote, *args, **kwargs)
+        fut = executor.submit(self._remote_sync, *args, **kwargs)
         fut.add_done_callback(lambda _f: executor.shutdown(wait=False))
         return FunctionCall(fut)
 
-    def map(
+    async def _spawn_aio(self, *args: Any, **kwargs: Any) -> AsyncFunctionCall[T]:
+        return AsyncFunctionCall(asyncio.create_task(self._remote_aio(*args, **kwargs)))
+
+    @property
+    def spawn(self) -> _DualMethod:
+        return _DualMethod(self._spawn_sync, self._spawn_aio)
+
+    def _map_sync(
         self,
         *iterables: Iterable[Any],
         max_concurrency: int = 8,
@@ -632,9 +932,27 @@ class RemoteFunction(Generic[T]):
         if not iterables:
             return []
         call_args = list(zip(*iterables))
-        return self.starmap(call_args, max_concurrency=max_concurrency, return_exceptions=return_exceptions)
+        return self._starmap_sync(call_args, max_concurrency=max_concurrency, return_exceptions=return_exceptions)
 
-    def starmap(
+    async def _map_aio(
+        self,
+        *iterables: Iterable[Any],
+        max_concurrency: int = 8,
+        return_exceptions: bool = False,
+    ) -> list[Any]:
+        if not iterables:
+            return []
+        return await self._starmap_aio(
+            list(zip(*iterables)),
+            max_concurrency=max_concurrency,
+            return_exceptions=return_exceptions,
+        )
+
+    @property
+    def map(self) -> _DualMethod:
+        return _DualMethod(self._map_sync, self._map_aio)
+
+    def _starmap_sync(
         self,
         iterable: Iterable[tuple[Any, ...]],
         *,
@@ -647,7 +965,7 @@ class RemoteFunction(Generic[T]):
         workers = max(1, min(max_concurrency, len(items)))
         results: list[Any] = [None] * len(items)
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-            future_map = {ex.submit(self.remote, *item): idx for idx, item in enumerate(items)}
+            future_map = {ex.submit(self._remote_sync, *item): idx for idx, item in enumerate(items)}
             try:
                 for fut in concurrent.futures.as_completed(future_map):
                     idx = future_map[fut]
@@ -664,24 +982,60 @@ class RemoteFunction(Generic[T]):
                 raise
         return results
 
+    async def _starmap_aio(
+        self,
+        iterable: Iterable[tuple[Any, ...]],
+        *,
+        max_concurrency: int = 8,
+        return_exceptions: bool = False,
+    ) -> list[Any]:
+        items = [tuple(x) for x in iterable]
+        if not items:
+            return []
+        sem = asyncio.Semaphore(max(1, max_concurrency))
+
+        async def _one(item: tuple[Any, ...]) -> Any:
+            async with sem:
+                return await self._remote_aio(*item)
+
+        return list(await asyncio.gather(*(_one(item) for item in items), return_exceptions=return_exceptions))
+
+    @property
+    def starmap(self) -> _DualMethod:
+        return _DualMethod(self._starmap_sync, self._starmap_aio)
+
 
 class AsyncRemoteFunction(Generic[T]):
-    """Modal-style remote function wrapper bound to an `AsyncSbx` client."""
+    """Modal-style asynchronous remote function wrapper bound to an `AsyncSbx` client or `AsyncApp`."""
 
     def __init__(
         self,
         client: Any,
         fn: Callable[..., Any],
         *,
+        app: Any = None,
         profile: Optional[str] = None,
         provider: Optional[str] = None,
         repo: Optional[str] = None,
         branch: Optional[str] = None,
+        snapshot: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: bool = False,
         on_exit: str = "rm",
         pool: Any = None,
         sandbox: Any = None,
+        pool_size: Optional[int] = None,
+        pool_max_size: Optional[int] = None,
+        reset_cmd: Optional[str] = None,
+        on_release: str = "reuse",
+        pool_on_exit: str = "rm",
+        replenish: bool = True,
+        discard_on_error: bool = False,
+        pool_name: Optional[str] = None,
+        pool_resume: bool = False,
+        max_concurrency: int = 8,
+        mounts: Optional[Sequence[MountSpec]] = None,
+        pool_boot_mounts: Optional[Sequence[Mount]] = None,
         packages: Sequence[str] = (),
         setup_cmd: Optional[str | Sequence[str]] = None,
         files: Optional[Mapping[str, bytes | str | Path]] = None,
@@ -695,6 +1049,7 @@ class AsyncRemoteFunction(Generic[T]):
         acquire_timeout: Optional[float] = None,
     ) -> None:
         self._client = client
+        self.app = app
         self.fn = fn
         self.__wrapped__ = fn
         self.__name__ = getattr(fn, "__name__", "remote_fn")
@@ -703,11 +1058,24 @@ class AsyncRemoteFunction(Generic[T]):
         self.provider = provider
         self.repo = repo
         self.branch = branch
+        self.snapshot = snapshot
         self.tags = dict(tags) if tags else None
         self.wait_setup = wait_setup
         self.on_exit = on_exit
         self.pool = pool
         self.sandbox = sandbox
+        self.pool_size = pool_size
+        self.pool_max_size = pool_max_size
+        self.reset_cmd = reset_cmd
+        self.on_release = on_release
+        self.pool_on_exit = pool_on_exit
+        self.replenish = replenish
+        self.discard_on_error = discard_on_error
+        self.pool_name = pool_name
+        self.pool_resume = pool_resume
+        self.max_concurrency = max_concurrency
+        self.mounts = normalize_mounts(mounts)
+        self._pool_boot_mounts = tuple(pool_boot_mounts) if pool_boot_mounts else ()
         self.packages = tuple(packages)
         self.setup_cmd = setup_cmd
         self.files = dict(files) if files else None
@@ -720,6 +1088,52 @@ class AsyncRemoteFunction(Generic[T]):
         self.on_stdout = on_stdout
         self.acquire_timeout = acquire_timeout
 
+        self._pool_lock: Optional[asyncio.Lock] = None
+        self._own_pool: Any = None
+
+    def with_options(self, **overrides: Any) -> AsyncRemoteFunction[T]:
+        """Return a new `AsyncRemoteFunction` copy with updated execution/sandbox/pool settings."""
+        opts: dict[str, Any] = {
+            "app": self.app,
+            "profile": self.profile,
+            "provider": self.provider,
+            "repo": self.repo,
+            "branch": self.branch,
+            "snapshot": self.snapshot,
+            "tags": self.tags,
+            "wait_setup": self.wait_setup,
+            "on_exit": self.on_exit,
+            "pool": self.pool,
+            "sandbox": self.sandbox,
+            "pool_size": self.pool_size,
+            "pool_max_size": self.pool_max_size,
+            "reset_cmd": self.reset_cmd,
+            "on_release": self.on_release,
+            "pool_on_exit": self.pool_on_exit,
+            "replenish": self.replenish,
+            "discard_on_error": self.discard_on_error,
+            "pool_name": self.pool_name,
+            "pool_resume": self.pool_resume,
+            "max_concurrency": self.max_concurrency,
+            "mounts": self.mounts,
+            "pool_boot_mounts": self._pool_boot_mounts,
+            "packages": self.packages,
+            "setup_cmd": self.setup_cmd,
+            "files": self.files,
+            "cwd": self.cwd,
+            "env": self.env,
+            "timeout": self.timeout,
+            "serializer": self.serializer,
+            "python": self.python,
+            "stream_stdout": self.stream_stdout,
+            "on_stdout": self.on_stdout,
+            "acquire_timeout": self.acquire_timeout,
+        }
+        opts.update(overrides)
+        if "mounts" in overrides:
+            opts["pool_boot_mounts"] = ()
+        return AsyncRemoteFunction(self._client, self.fn, **opts)
+
     def _effective_on_stdout(self) -> Optional[Callable[[str], Any]]:
         if self.on_stdout is not None:
             return self.on_stdout
@@ -727,20 +1141,84 @@ class AsyncRemoteFunction(Generic[T]):
             return lambda chunk: print(chunk, end="", flush=True)
         return None
 
-    async def _upload_files(self, box: Any) -> None:
-        if not self.files:
-            return
-        for remote_path, content in self.files.items():
-            if isinstance(content, Path):
-                data = content.read_bytes()
-            elif isinstance(content, str):
-                data = content.encode("utf-8")
-            else:
-                data = bytes(content)
-            await box.write_bytes(remote_path, data)
+    def _async_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        if self.app is not None:
+            return self.app._ensure_async_client()
+        raise RuntimeError(f"AsyncRemoteFunction {self.__name__!r} has no client or AsyncApp bound")
 
-    async def _run_in_sandbox(self, box: Any, args: tuple[Any, ...], kwargs: Mapping[str, Any], *, timeout: Optional[float]) -> T:
-        await self._upload_files(box)
+    async def _ensure_own_pool(self) -> Any:
+        assert self.pool_size is not None and self.pool_size > 0
+        if self._pool_lock is None:
+            self._pool_lock = asyncio.Lock()
+        async with self._pool_lock:
+            if self._own_pool is not None and not self._own_pool.stats().closed:
+                return self._own_pool
+            client = self._async_client()
+            pool = client.pool(
+                size=self.pool_size,
+                max_size=self.pool_max_size,
+                profile=self.profile,
+                provider=self.provider,
+                repo=self.repo,
+                branch=self.branch,
+                snapshot=self.snapshot,
+                wait_setup=self.wait_setup,
+                on_release=self.on_release,
+                on_exit=self.pool_on_exit,
+                reset_cmd=self.reset_cmd,
+                replenish=self.replenish,
+                max_concurrency=self.max_concurrency,
+                discard_on_error=self.discard_on_error,
+                mounts=self.mounts,
+                tags=self.tags,
+                name=self.pool_name,
+                resume=self.pool_resume,
+                prefix=self.__name__,
+            )
+            await pool.start()
+            self._own_pool = pool
+            if self.app is not None:
+                self.app._track_async_pool(pool)
+            elif hasattr(client, "_track_owned_pool"):
+                client._track_owned_pool(pool)
+            return pool
+
+    async def aprewarm(self) -> Optional[PoolStats]:
+        if self.pool is not None or self.pool_size is None or self.pool_size <= 0:
+            return None
+        pool = await self._ensure_own_pool()
+        return pool.stats()
+
+    def pool_stats(self) -> Optional[PoolStats]:
+        if self.pool is not None:
+            return self.pool.stats()
+        if self._own_pool is not None:
+            return self._own_pool.stats()
+        return None
+
+    async def aclose(self) -> None:
+        p = self._own_pool
+        self._own_pool = None
+        if p is not None:
+            await p.close()
+
+    def _extra_mounts_for_pool(self, pool_mounts: Sequence[Mount]) -> tuple[Mount, ...]:
+        booted = set(pool_mounts) | set(self._pool_boot_mounts)
+        return tuple(m for m in self.mounts if m not in booted)
+
+    async def _run_in_sandbox(
+        self,
+        box: Any,
+        args: tuple[Any, ...],
+        kwargs: Mapping[str, Any],
+        *,
+        timeout: Optional[float],
+        extra_mounts: Sequence[Mount],
+    ) -> T:
+        if extra_mounts or self.files:
+            await apply_mounts_async(box, extra_mounts, self.files, timeout=self.timeout)
         return await box.run_python(
             self.fn,
             *args,
@@ -757,28 +1235,47 @@ class AsyncRemoteFunction(Generic[T]):
 
     async def remote(self, *args: Any, **kwargs: Any) -> T:
         if self.pool is not None:
-            async with self.pool.acquire(timeout=self.acquire_timeout) as box:
-                return await self._run_in_sandbox(box, args, kwargs, timeout=None)
+            extra = self._extra_mounts_for_pool(getattr(self.pool, "mounts", ()))
+            async with self.pool.acquire(timeout=self.acquire_timeout, discard_on_error=self.discard_on_error) as box:
+                return await self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=extra)
+
+        if self.pool_size is not None and self.pool_size > 0:
+            pool = await self._ensure_own_pool()
+            async with pool.acquire(timeout=self.acquire_timeout, discard_on_error=self.discard_on_error) as box:
+                return await self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=())
+
+        client = self._async_client()
 
         if self.sandbox is not None:
-            box = self._client.sandbox(self.sandbox) if isinstance(self.sandbox, str) else self.sandbox
+            box = client.sandbox(self.sandbox) if isinstance(self.sandbox, str) else self.sandbox
             if box.status != "awake":
                 await box.up(wait_setup=self.wait_setup)
-            return await self._run_in_sandbox(box, args, kwargs, timeout=None)
+            return await self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=self.mounts)
 
-        async with self._client.ephemeral(
+        if self.app is not None and getattr(self.app, "_pool", None) is not None:
+            app_pool = self.app._pool
+            extra = self._extra_mounts_for_pool(getattr(app_pool, "mounts", ()))
+            async with app_pool.acquire(timeout=self.acquire_timeout, discard_on_error=self.discard_on_error) as box:
+                return await self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=extra)
+
+        async with client.ephemeral(
             profile=self.profile,
             provider=self.provider,
             repo=self.repo,
             branch=self.branch,
+            snapshot=self.snapshot,
             tags=self.tags,
             wait_setup=self.wait_setup,
+            mounts=self.mounts,
             on_exit=self.on_exit,
         ) as box:
-            return await self._run_in_sandbox(box, args, kwargs, timeout=None)
+            return await self._run_in_sandbox(box, args, kwargs, timeout=None, extra_mounts=())
 
-    async def __call__(self, *args: Any, **kwargs: Any) -> T:
-        return await self.remote(*args, **kwargs)
+    def __call__(self, *args: Any, **kwargs: Any) -> T:
+        raise TypeError(
+            f"AsyncRemoteFunction {self.__name__!r} cannot be called directly; "
+            f"use `await {self.__name__}.remote(...)` to run in a sandbox or `await {self.__name__}.local(...)` to run locally"
+        )
 
     async def local(self, *args: Any, **kwargs: Any) -> T:
         res = self.fn(*args, **kwargs)

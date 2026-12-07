@@ -8,9 +8,13 @@ import unittest
 from pathlib import Path
 
 from sbxctl import (
+    App,
+    AsyncApp,
     AsyncSbx,
+    Mount,
     Sbx,
     SbxCommandError,
+    SbxError,
     SbxNotFoundError,
     SbxRemoteError,
     SbxUnsupportedError,
@@ -149,8 +153,11 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
                 def fail_fn() -> None:
                     raise RuntimeError("boom inside sandbox")
 
-                with self.assertRaises(SbxRemoteError) as rerr:
+                with self.assertRaises(TypeError):
                     fail_fn()
+
+                with self.assertRaises(SbxRemoteError) as rerr:
+                    fail_fn.remote()
                 self.assertEqual(rerr.exception.exc_type, "RuntimeError")
                 self.assertEqual(rerr.exception.exc_message, "boom inside sandbox")
 
@@ -176,7 +183,10 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
                         await asyncio.sleep(0)
                         return x * x
 
-                    self.assertEqual(await async_square(9), 81)
+                    with self.assertRaises(TypeError):
+                        async_square(9)
+
+                    self.assertEqual(await async_square.remote(9), 81)
                     self.assertEqual(await async_square.map([2, 3, 4, 5]), [4, 9, 16, 25])
                     call = async_square.spawn(11)
                     self.assertEqual(await call, 121)
@@ -184,6 +194,185 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
                 await box.rm(force=True)
 
         asyncio.run(go())
+
+    def test_sync_upload_download_dir_mounts_and_checkpoint(self) -> None:
+        base_env = {k: v for k, v in self.env.items() if k not in ("SBX_CONFIG_DIR", "SBX_STATE_DIR")}
+        with tempfile.TemporaryDirectory() as tmp_local:
+            local_root = Path(tmp_local)
+            src_dir = local_root / "src_tree"
+            (src_dir / "nested").mkdir(parents=True)
+            (src_dir / ".git").mkdir()
+            (src_dir / "__pycache__").mkdir()
+            (src_dir / "hello.txt").write_text("hello world\n", encoding="utf-8")
+            (src_dir / "nested" / "data.bin").write_bytes(b"\x00\xff\x10\x20")
+            (src_dir / ".git" / "HEAD").write_text("ref: main\n", encoding="utf-8")
+            (src_dir / "__pycache__" / "mod.pyc").write_bytes(b"\x01\x02")
+            (src_dir / "ignore.log").write_text("skip", encoding="utf-8")
+
+            with Sbx(
+                profile="local",
+                cwd=REPO_ROOT,
+                env=base_env,
+                config_dir=self.cfg_dir,
+                state_dir=self.state_dir,
+            ) as sbx:
+                box = sbx.up("dir-ckpt-box")
+
+                # Upload directory with exclusions via directory-aware upload()
+                uploaded_count = box.upload(src_dir, "workspace/tree", exclude=[".git", "__pycache__", "*.log"])
+                self.assertEqual(uploaded_count, 2)
+                self.assertEqual(box.read_file("workspace/tree/hello.txt"), "hello world\n")
+                self.assertEqual(box.read_bytes("workspace/tree/nested/data.bin"), b"\x00\xff\x10\x20")
+                self.assertEqual(
+                    box.run("test ! -e workspace/tree/.git && test ! -e workspace/tree/__pycache__ && test ! -e workspace/tree/ignore.log").code,
+                    0,
+                )
+
+                # Mutate remote directory and upload_dir(..., clean=True) replaces stale files
+                box.write_file("workspace/tree/stale.txt", "old")
+                box.upload_dir(src_dir, "workspace/tree", exclude=[".git", "__pycache__", "*.log"], clean=True)
+                self.assertEqual(box.run("test ! -e workspace/tree/stale.txt").code, 0)
+
+                # Modify & download_dir back locally
+                box.write_file("workspace/tree/from_box.txt", "synced-back")
+                dl_dir = local_root / "downloaded"
+                dl_count = box.download_dir("workspace/tree", dl_dir)
+                self.assertEqual(dl_count, 3)
+                self.assertEqual((dl_dir / "hello.txt").read_text(encoding="utf-8"), "hello world\n")
+                self.assertEqual((dl_dir / "nested" / "data.bin").read_bytes(), b"\x00\xff\x10\x20")
+                self.assertEqual((dl_dir / "from_box.txt").read_text(encoding="utf-8"), "synced-back")
+
+                # Error handling for missing or non-directory download_dir targets
+                with self.assertRaises(SbxNotFoundError):
+                    box.download_dir("workspace/missing-dir", local_root / "nope")
+                with self.assertRaises(SbxError):
+                    box.download_dir("workspace/tree/hello.txt", local_root / "not-a-dir")
+
+                # Checkpoint restore_on="always" rolls back even on clean exit
+                box.write_file("ckpt.txt", "before")
+                with box.checkpoint(restore_on="always") as snap1:
+                    self.assertTrue(bool(snap1.snapshot_id))
+                    box.write_file("ckpt.txt", "during")
+                    self.assertEqual(box.read_file("ckpt.txt"), "during")
+                self.assertEqual(box.read_file("ckpt.txt"), "before")
+
+                # Checkpoint restore_on="error" keeps on success, rolls back on exception
+                with box.checkpoint(restore_on="error"):
+                    box.write_file("ckpt.txt", "committed")
+                self.assertEqual(box.read_file("ckpt.txt"), "committed")
+
+                with self.assertRaises(RuntimeError):
+                    with box.checkpoint(restore_on="error"):
+                        box.write_file("ckpt.txt", "bad-mutation")
+                        raise RuntimeError("abort trial")
+                self.assertEqual(box.read_file("ckpt.txt"), "committed")
+
+                box.rm(force=True)
+                self.assertEqual(sbx.ls(), ())
+
+    def test_app_and_async_app_end_to_end(self) -> None:
+        base_env = {k: v for k, v in self.env.items() if k not in ("SBX_CONFIG_DIR", "SBX_STATE_DIR")}
+        with tempfile.TemporaryDirectory() as tmp_local:
+            fixtures = Path(tmp_local) / "fixtures"
+            fixtures.mkdir()
+            (fixtures / "factor.txt").write_text("3", encoding="utf-8")
+
+            app = App(
+                name="sdk-e2e-app",
+                profile="local",
+                reserve=2,
+                mounts=[
+                    Mount.from_local_dir(fixtures, "fixtures"),
+                    Mount.from_text("OFFSET=1\n", "cfg.env"),
+                ],
+                cwd=REPO_ROOT,
+                env=base_env,
+                config_dir=self.cfg_dir,
+                state_dir=self.state_dir,
+            )
+
+            @app.function(pool_size=2, reset_cmd="rm -f dirty.txt", discard_on_error=True)
+            def compute_with_mount(x: int, *, crash: bool = False) -> tuple[int, bool]:
+                import os
+                from pathlib import Path
+
+                had_dirty = Path("dirty.txt").exists()
+                Path("dirty.txt").write_text("dirty", encoding="utf-8")
+                if crash:
+                    raise ValueError("discard me")
+                factor = int(Path("fixtures/factor.txt").read_text(encoding="utf-8").strip())
+                offset = int(Path("cfg.env").read_text(encoding="utf-8").strip().split("=")[1])
+                return (x * factor + offset, had_dirty)
+
+            with self.assertRaises(TypeError):
+                compute_with_mount(5)
+
+            with app.run():
+                self.assertIsNotNone(app.reservation)
+                self.assertEqual(app.reservation.slots, 2)  # type: ignore[union-attr]
+                st = compute_with_mount.pool_stats()
+                self.assertIsNotNone(st)
+                self.assertEqual(st.ready, 2)  # type: ignore[union-attr]
+
+                self.assertEqual(compute_with_mount.remote(4), (13, False))
+                self.assertEqual(compute_with_mount.map([1, 2, 3, 4]), [(4, False), (7, False), (10, False), (13, False)])
+
+                # Derived tuned handle
+                tuned = compute_with_mount.with_options(timeout=30)
+                self.assertEqual(tuned.remote(5), (16, False))
+
+                # Error triggers discard_on_error=True; sandbox is destroyed and replenished cleanly
+                with self.assertRaises(SbxRemoteError) as rerr:
+                    compute_with_mount.remote(9, crash=True)
+                self.assertEqual(rerr.exception.exc_type, "ValueError")
+
+                # Next calls succeed with clean mounted workspace (pool size restored by replenish)
+                self.assertEqual(compute_with_mount.map([6, 7]), [(19, False), (22, False)])
+
+            # App teardown removes all sandboxes and releases reservations
+            with Sbx(
+                profile="local",
+                cwd=REPO_ROOT,
+                env=base_env,
+                config_dir=self.cfg_dir,
+                state_dir=self.state_dir,
+            ) as verify_sbx:
+                self.assertEqual(verify_sbx.ls(), ())
+                self.assertEqual(verify_sbx.reservations().held, 0)
+
+            # AsyncApp end-to-end
+            async_app = AsyncApp(
+                name="sdk-async-e2e",
+                profile="local",
+                mounts=[Mount.from_text("9", "num.txt")],
+                cwd=REPO_ROOT,
+                env=base_env,
+                config_dir=self.cfg_dir,
+                state_dir=self.state_dir,
+            )
+
+            @async_app.function(pool_size=2)
+            async def async_mul(x: int) -> int:
+                from pathlib import Path
+
+                base = int(Path("num.txt").read_text(encoding="utf-8").strip())
+                return x * base
+
+            async def run_async_app() -> None:
+                async with async_app.run():
+                    self.assertEqual(await async_mul.remote(3), 27)
+                    self.assertEqual(await async_mul.map([1, 2, 3]), [9, 18, 27])
+
+            asyncio.run(run_async_app())
+
+            with Sbx(
+                profile="local",
+                cwd=REPO_ROOT,
+                env=base_env,
+                config_dir=self.cfg_dir,
+                state_dir=self.state_dir,
+            ) as verify_async_sbx:
+                self.assertEqual(verify_async_sbx.ls(), ())
 
 
 if __name__ == "__main__":

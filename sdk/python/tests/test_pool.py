@@ -6,6 +6,7 @@ import threading
 import time
 import unittest
 
+from sbxctl import Mount
 from sbxctl._pool import AsyncSandboxPool, SandboxPool
 from sbxctl.errors import SbxPoolExhaustedError
 from sbxctl.types import ExecResult, SandboxInfo
@@ -20,6 +21,7 @@ class _MemoryBox:
         self.tag_map = dict(tags or {})
         self.removed = False
         self.slept_count = 0
+        self.mounted: list[tuple[str, str]] = []
 
     def run(self, command: str) -> ExecResult:
         with self.client.lock:
@@ -39,6 +41,28 @@ class _MemoryBox:
                 b = self.client.boxes[self.name]
                 b.tag_map = dict(self.tag_map)
             return dict(self.tag_map)
+
+    def upload(self, local_path, remote_path: str, *, mode=None, mkdir: bool = True, exclude=(), clean: bool = False, timeout=None) -> int:
+        with self.client.lock:
+            self.mounted.append(("upload", remote_path))
+            self.client.mount_ops.append((self.name, "upload", remote_path))
+        return 1
+
+    def upload_dir(self, local_dir, remote_dir: str, *, exclude=(), mkdir: bool = True, clean: bool = False, timeout=None) -> int:
+        with self.client.lock:
+            self.mounted.append(("upload_dir", remote_dir))
+            self.client.mount_ops.append((self.name, "upload_dir", remote_dir))
+        return 1
+
+    def write_bytes(self, remote_path: str, data: bytes, *, mode=None, mkdir: bool = True, timeout=None) -> None:
+        with self.client.lock:
+            self.mounted.append(("write_bytes", remote_path))
+            self.client.mount_ops.append((self.name, "write_bytes", remote_path))
+
+    def write_file(self, remote_path: str, text: str, *, encoding: str = "utf-8", mode=None, mkdir: bool = True, timeout=None) -> None:
+        with self.client.lock:
+            self.mounted.append(("write_file", remote_path))
+            self.client.mount_ops.append((self.name, "write_file", remote_path))
 
     def sleep(self) -> SandboxInfo:
         with self.client.lock:
@@ -82,6 +106,7 @@ class _MemoryClient:
         self.fail_on_boot_number: int | None = None
         self.failing_reset_cmds: set[str] = set()
         self.failing_reset_boxes: set[str] = set()
+        self.mount_ops: list[tuple[str, str, str]] = []
 
     def up(self, name: str, *, profile=None, tags=None, **_kwargs) -> _MemoryBox:
         if self.boot_delay:
@@ -148,6 +173,22 @@ class _AsyncBoxAdapter:
     async def rm(self, *, force: bool = False, keep_snapshot: bool = False) -> None:
         await asyncio.sleep(0)
         self._b.rm(force=force, keep_snapshot=keep_snapshot)
+
+    async def upload(self, local_path, remote_path: str, *, mode=None, mkdir: bool = True, exclude=(), clean: bool = False, timeout=None) -> int:
+        await asyncio.sleep(0)
+        return self._b.upload(local_path, remote_path, mode=mode, mkdir=mkdir, exclude=exclude, clean=clean, timeout=timeout)
+
+    async def upload_dir(self, local_dir, remote_dir: str, *, exclude=(), mkdir: bool = True, clean: bool = False, timeout=None) -> int:
+        await asyncio.sleep(0)
+        return self._b.upload_dir(local_dir, remote_dir, exclude=exclude, mkdir=mkdir, clean=clean, timeout=timeout)
+
+    async def write_bytes(self, remote_path: str, data: bytes, *, mode=None, mkdir: bool = True, timeout=None) -> None:
+        await asyncio.sleep(0)
+        self._b.write_bytes(remote_path, data, mode=mode, mkdir=mkdir, timeout=timeout)
+
+    async def write_file(self, remote_path: str, text: str, *, encoding: str = "utf-8", mode=None, mkdir: bool = True, timeout=None) -> None:
+        await asyncio.sleep(0)
+        self._b.write_file(remote_path, text, encoding=encoding, mode=mode, mkdir=mkdir, timeout=timeout)
 
 
 class _AsyncMemoryClient:
@@ -336,6 +377,72 @@ class PoolTests(unittest.TestCase):
                 self.assertEqual(resumed.stats().ready, 2)
                 self.assertTrue(all(b.status == "awake" for b in client2.sync.boxes.values()))
             self.assertEqual(len(client2.sync.boxes), 0)
+
+        asyncio.run(go())
+
+    def test_sync_pool_discard_on_error_and_mounts(self) -> None:
+        client = _MemoryClient(boot_delay=0.005)
+        with SandboxPool(
+            client,  # type: ignore[arg-type]
+            size=2,
+            reset_cmd="reset-ws",
+            on_release="reuse",
+            on_exit="rm",
+            discard_on_error=True,
+            mounts=[Mount.from_text("ENV=1", "/work/.env")],
+        ) as pool:
+            # Mounts applied once per booted sandbox
+            self.assertEqual(len(client.mount_ops), 2)
+            self.assertEqual(all(op[2] == "/work/.env" for op in client.mount_ops), True)
+
+            # Exception inside acquire discards sandbox, skips reset_cmd, and replenishes with mounts
+            with self.assertRaises(ValueError):
+                with pool.acquire() as bad_box:
+                    bad_name = bad_box.name
+                    raise ValueError("corrupted sandbox")
+
+            self.assertIn(bad_name, client.removed)
+            self.assertNotIn((bad_name, "reset-ws"), client.runs)
+            deadline = time.monotonic() + 2.0
+            while pool.stats().ready < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(pool.stats().ready, 2)
+            self.assertEqual(len(client.mount_ops), 3)
+
+            # Per-acquire override discard_on_error=False keeps and resets sandbox even on exception
+            with self.assertRaises(RuntimeError):
+                with pool.acquire(discard_on_error=False) as kept_box:
+                    kept_name = kept_box.name
+                    raise RuntimeError("harmless error")
+
+            self.assertNotIn(kept_name, client.removed)
+            self.assertIn((kept_name, "reset-ws"), client.runs)
+
+    def test_async_pool_discard_on_error_and_mounts(self) -> None:
+        async def go() -> None:
+            client = _AsyncMemoryClient(boot_delay=0.005)
+            async with AsyncSandboxPool(
+                client,  # type: ignore[arg-type]
+                size=2,
+                reset_cmd="reset-ws",
+                on_release="reuse",
+                on_exit="rm",
+                discard_on_error=False,
+                mounts=[Mount.from_text("A=B", "/work/cfg")],
+            ) as pool:
+                self.assertEqual(len(client.sync.mount_ops), 2)
+
+                with self.assertRaises(ValueError):
+                    async with pool.acquire(discard_on_error=True) as bad_box:
+                        bad_name = bad_box.name
+                        raise ValueError("dirty async")
+
+                self.assertIn(bad_name, client.sync.removed)
+                deadline = time.monotonic() + 2.0
+                while pool.stats().ready < 2 and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                self.assertEqual(pool.stats().ready, 2)
+                self.assertEqual(len(client.sync.mount_ops), 3)
 
         asyncio.run(go())
 
