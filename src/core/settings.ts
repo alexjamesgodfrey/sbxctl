@@ -169,6 +169,12 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "rex.app_relaunch": "quit and relaunch Rex.app when its host list changes, which is how it learns of a sandbox (yours, per machine)",
   "rex.app": "false: leave Rex.app on this machine alone; sandboxes keep their Rex server (yours, per machine)",
 
+  "t3_connect.enabled": "T3 Connect for the sandbox's T3 server: once a person signed a sandbox in (`sbx t3-connect NAME`, theirs to run), it shows up in T3 Code on all their devices, with nothing forwarded or paired; needs [t3] and [ssh]. The sign-in is kept in the sandbox, so it is for a sandbox that is the person's alone",
+  "t3_connect.relay_url": "a fork's own T3 Connect relay, as an https address; \"\" is T3's",
+  "t3_connect.hosted_app_url": "that fork's hosted web app, where its sign-in sends people; \"\" is T3's",
+  "t3_connect.clerk_publishable_key": "that fork's sign-in (Clerk): its publishable key, which is public; \"\" is T3's",
+  "t3_connect.clerk_cli_oauth_client_id": "that fork's sign-in: the public OAuth client its CLI signs in to; \"\" is T3's",
+  "t3_connect.clerk_jwt_template": "that fork's sign-in: the name of the token template its relay takes; \"\" is T3's",
   "codex_app.enabled": "the Codex desktop app on this machine gets each sandbox as a remote connection, its repos as project folders; needs [ssh] and [codex] (yours, per machine)",
 
   "knowledge.backend": "where the profile keeps what should outlast its sandboxes, by repo and by person: \"local\" (a directory on this machine) or \"s3\" (a bucket a team shares)",
