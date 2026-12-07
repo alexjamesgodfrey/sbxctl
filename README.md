@@ -680,7 +680,7 @@ stays awake: in use (t3)
 | `claude`, `codex`, `opencode` | the agent writes to a session's transcript (OpenCode: its database), whoever started it (T3, a terminal, a script) |
 | `antigravity` | it writes to a conversation, in T3 or at a terminal |
 | `t3` | a thread is running or has background tasks; otherwise, when a thread last changed |
-| `pane:<label>` | that Rex pane is typed into or prints something: an agent working in it, a dev server logging requests |
+| `pane:<label>` | that Rex pane is typed into or prints something: an agent working in it, a dev server logging requests. The editor's pane (`pane:nvim`) only when it is typed into: an editor redraws by itself |
 | `tty:<N>` | the same for any other terminal (T3's, tmux) |
 | `load` | with `load` set: the 5-minute load average is at least that |
 | your own names | with `keep_awake`: your command exits 0 |

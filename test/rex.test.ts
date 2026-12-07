@@ -450,6 +450,8 @@ describe("the rex plugin", () => {
     expect(script("post", "rex-panes")).toContain("[ -x /run/sbx/panes.sh ] && /run/sbx/panes.sh")
     // Each pane is reported under its label, with its terminal, so the sleep rule can name it.
     expect(script("activity", "rex")).toContain('echo "pane:${label:-${tty##*/}} $(( typed > printed ? typed : printed )) $tty"')
+    // The editor's pane counts when it is typed into, not when it redraws by itself.
+    expect(script("activity", "rex")).toContain('if [ -n "$label" ] && [ "$label" = "${SBX_EDITOR_LABEL:-}" ]; then printed=$typed; fi')
   })
 
   test("the panes of the sandbox's repos are listed for it, each in its repo", async () => {
