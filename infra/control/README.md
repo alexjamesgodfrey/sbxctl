@@ -45,6 +45,7 @@ SBX_CONTROL_CONFIG=../../team/config.toml bun alchemy deploy --stage sbx   # abo
 | `SBX_CONTROL_ENV` | none | environment for `sbx serve`, `NAME=VALUE` with commas between: what the configuration reads from its environment. Never a secret |
 | `SBX_CONTROL_SUBNET`, `SBX_CONTROL_VPC` | a small network of its own, with a NAT gateway | a private subnet that has a way out, and its VPC: to run it in a network there is already. The VPC needs an internet gateway, which CloudFront asks of a VPC it reaches into |
 | `SBX_CONTROL_LET_IN` | none | security groups that have to let the instance in on 443, by id, with commas between. For a cluster whose address is a private one inside the VPC the instance is in (an EKS cluster with private access): the cluster's security group |
+| `SBX_CONTROL_DOMAIN` | none: CloudFront's own name | a name of your own for its address, such as `sbx.example.com`. It needs a public Route 53 zone in the account that has the name (a subdomain delegated to it is enough): the certificate is validated there and the record made there. CloudFront's own name keeps working |
 | `SBX_CONTROL_INSTANCE` | `t4g.medium` | arm64 by default: the nitro provider's nodes are, and it builds their images |
 | `SBX_CONTROL_DISK_GIB` | `80` | its data disk: the images Docker builds, and what sbx notes |
 | `SBX_CONTROL_NAME` | `sbx-control` | what everything is called |

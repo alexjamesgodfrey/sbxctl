@@ -51,6 +51,10 @@ const VPC = Config.String("SBX_CONTROL_VPC").pipe(Config.withDefault(""))
 /** Security groups that have to let the instance in on 443, by id, with commas between: a
  * cluster's own, where the cluster's address is a private one inside the VPC the instance is in. */
 const LET_IN = Config.String("SBX_CONTROL_LET_IN").pipe(Config.withDefault(""))
+/** A name of your own for its address, such as "sbx.example.com": in a Route 53 zone of this
+ * account that has it (the zone is found by name), where its certificate is validated and its
+ * record made. "" keeps CloudFront's own name, which works all the same. */
+const DOMAIN = Config.String("SBX_CONTROL_DOMAIN").pipe(Config.withDefault(""))
 /** arm64 by default: it builds sandbox images for the nitro provider's nodes, which are arm64. */
 const INSTANCE = Config.String("SBX_CONTROL_INSTANCE").pipe(Config.withDefault("t4g.medium"))
 const BUN = Config.String("SBX_CONTROL_BUN").pipe(Config.withDefault("1.4.4"))
@@ -324,6 +328,12 @@ export default Alchemy.Stack(
     // A connection that says nothing for an hour is still someone's ssh session.
     yield* AWS.ELBv2.Listener("Listener", { loadBalancerArn: balancer.loadBalancerArn, targetGroupArn: targets.targetGroupArn, port: PORT, protocol: "TCP", attributes: { "tcp.idle_timeout.seconds": "3600" } })
 
+    // Its own name: a certificate for it (CloudFront takes one from us-east-1 only), validated
+    // in the zone that has the name.
+    const domain = (yield* DOMAIN).trim().toLowerCase().replace(/\.$/, "")
+    if (domain && !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(domain)) return yield* Effect.die(new Error(`SBX_CONTROL_DOMAIN is a DNS name, not ${JSON.stringify(domain)}`))
+    const certificate = domain ? yield* AWS.ACM.Certificate("Certificate", { domainName: domain, validationMethod: "DNS", region: "us-east-1", tags }) : undefined
+
     const origin = yield* AWS.CloudFront.VpcOrigin("Entrance", { name: `${name}-entrance`, arn: balancer.loadBalancerArn, httpPort: PORT, originProtocolPolicy: "http-only", tags })
     const distribution = yield* AWS.CloudFront.Distribution("Address", {
       comment: `${name}: sbxctl's control plane`,
@@ -338,6 +348,9 @@ export default Alchemy.Stack(
       // Nothing is ever cached, every method is allowed, and everything a client sends reaches
       // the origin, its sign-in too. Said in full: what CloudFront does by itself is GET and
       // HEAD only, without the Authorization header.
+      ...(certificate
+        ? { aliases: [domain], viewerCertificate: { acmCertificateArn: certificate.certificateArn, sslSupportMethod: "sni-only", minimumProtocolVersion: "TLSv1.2_2021" } }
+        : {}),
       defaultCacheBehavior: {
         targetOriginId: "sbx",
         viewerProtocolPolicy: "https-only",
@@ -350,9 +363,19 @@ export default Alchemy.Stack(
       tags,
     })
 
+    // The name, pointing at CloudFront: in the zone that has it (found by name, as for the
+    // certificate). An alias, and for IPv6 too.
+    if (domain) {
+      for (const type of ["A", "AAAA"] as const) {
+        yield* AWS.Route53.Record(`Name${type}`, { name: domain, type, aliasTarget: { hostedZoneId: distribution.hostedZoneId, dnsName: distribution.domainName } })
+      }
+    }
+
     return {
       /** `[profiles.P.control] url`: what a person's machine is given. */
-      url: Output.interpolate`https://${distribution.domainName}`,
+      url: domain ? `https://${domain}` : Output.interpolate`https://${distribution.domainName}`,
+      /** CloudFront's own name for it, which keeps working with a name of your own too. */
+      cloudfront: Output.interpolate`https://${distribution.domainName}`,
       /** What it is in the account: give it what the profile's provider asks of a person (for the
        * nitro provider, an entry on the cluster: SBX_USERS of infra/nitro). */
       role: role.roleArn,
