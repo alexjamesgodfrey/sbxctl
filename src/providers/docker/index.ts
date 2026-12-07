@@ -104,7 +104,11 @@ export const dockerLocal = (options: DockerOptions = {}): ProviderDefinition => 
     id,
     exec: (command, opts) =>
       Effect.promise(() =>
-        run(cli, ["exec", "-i", id, "bash", "-c", command], { input: opts?.stdin ?? "", timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000 }),
+        run(cli, ["exec", "-i", id, "bash", "-c", command], {
+          input: opts?.stdin ?? "",
+          timeoutMs: (opts?.timeoutSeconds ?? 120) * 1000,
+          ...(opts?.onStdout ? { onStdout: opts.onStdout } : {}),
+        }),
       ),
     alive: Effect.promise(async () => (await run(cli, ["inspect", "-f", "{{.State.Running}}", id])).stdout.trim() === "true"),
     snapshot: commit(id),

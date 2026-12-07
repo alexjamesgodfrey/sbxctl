@@ -355,6 +355,11 @@ describe("the CLI, as an agent runs it", () => {
     }
     // Before the `--` of `run` there is the sandbox and nothing of the command's.
     expect(sbx("run", "x", "--jsno", "--", "true").code).toBe(2)
+    expect(sbx("run", "--jsno", "x", "--", "true").code).toBe(2)
+    expect(sbx("run", "--cwd", "/work", "x", "true").code).toBe(1)
+    expect(sbx("run", "x", "--timeout", "0", "--", "true").code).toBe(1)
+    expect(sbx("run", "x", "--timeout", "abc", "--", "true").code).toBe(1)
+    expect(sbx("run", "x", "--cwd", "", "--", "true").code).toBe(1)
     // `run` is the one that takes any words: they are the command for the sandbox.
     for (const c of COMMANDS.filter((c) => c.json === "no" && c.effect === "change" && c.name !== "run")) {
       const r = sbx(...c.name.split(" "), "x", "--json")
@@ -428,6 +433,68 @@ describe("the CLI, as an agent runs it", () => {
     expect(run("up", "web", "--no-open").stdout).toContain("web: sb-1")
   })
 
+  test("run options (--cwd, --timeout, --stdin) and up --wait-setup work end-to-end through the CLI", () => {
+    const dir = join(home, "run-and-wait")
+    mkdirSync(dir)
+    writeFileSync(
+      join(dir, "sbxctl.config.ts"),
+      `import { defineConfig, SandboxProvider } from "sbxctl"\n` +
+        `import { Effect, Layer } from ${JSON.stringify(import.meta.resolve("effect"))}\n` +
+        `import { fakeProvider } from ${JSON.stringify(join(import.meta.dir, "fake-provider.ts"))}\n` +
+        `const p = fakeProvider({ exec: (cmd) => {\n` +
+        `  if (cmd.includes("/run/sbx/setup-done")) return { stdout: "done\\n" + (process.env.TEST_SETUP_EXIT ?? "0") + "\\n" }\n` +
+        `  if (cmd.includes("/var/log/sbx-setup.log")) return { stdout: "setup line 1\\n" }\n` +
+        `} })\n` +
+        `const base = Effect.runSync(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(p.definition.layer)))\n` +
+        `const layer = Layer.succeed(SandboxProvider, {\n` +
+        `  ...base,\n` +
+        `  find: (id) => Effect.map(base.find(id), (found) => found ?? (id === "sb-1" ? {\n` +
+        `    id,\n` +
+        `    exec: (command, opts) => Effect.sync(() => {\n` +
+        `      const out = JSON.stringify({ cmd: command, stdin: opts?.stdin ?? null, timeout: opts?.timeoutSeconds ?? null }) + "\\n"\n` +
+        `      opts?.onStdout?.(out)\n` +
+        `      return { code: 0, stdout: out, stderr: "" }\n` +
+        `    }),\n` +
+        `    alive: Effect.succeed(true),\n` +
+        `    snapshot: Effect.succeed("im-1"),\n` +
+        `    terminate: Effect.void,\n` +
+        `    tunnelUrl: () => Effect.die("unused"),\n` +
+        `    connectToken: () => Effect.die("unused"),\n` +
+        `    sidecarExec: () => Effect.die("unused"),\n` +
+        `  } : null)),\n` +
+        `})\n` +
+        `export default defineConfig({ profiles: { test: { provider: { ...p.definition, layer }, plugins: [] } } })\n`,
+    )
+    const runWith = (args: string[], opts: { input?: string; setupExit?: string } = {}) => {
+      const r = spawnSync(process.execPath, [join(SRC, "cli.ts"), ...args], {
+        cwd: home, encoding: "utf8",
+        ...(opts.input !== undefined ? { input: opts.input } : {}),
+        env: { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: dir, SBX_STATE_DIR: join(dir, "state"), SBX_NO_PIN: "1", SBXCTL_PROG: "sbx", ...(opts.setupExit ? { TEST_SETUP_EXIT: opts.setupExit } : {}) },
+      })
+      return { code: r.status, stdout: r.stdout, stderr: r.stderr }
+    }
+
+    const upOk = runWith(["up", "api", "--wait-setup", "--no-open", "--json"])
+    expect(upOk.code).toBe(0)
+    expect(upOk.stderr).toContain("waiting for setup scripts on api")
+    expect(upOk.stderr).toContain("setup scripts succeeded")
+    expect(JSON.parse(upOk.stdout).sandbox.status).toBe("awake")
+
+    const upFail = runWith(["up", "bad", "--wait-setup", "--no-open", "--json"], { setupExit: "4" })
+    expect(upFail.code).toBe(1)
+    expect(upFail.stdout).toBe("")
+    expect(upFail.stderr).toContain("setup scripts failed (exit 4)")
+
+    // Options after NAME and before NAME both locate the sandbox and forward cwd/timeout/stdin.
+    const r1 = runWith(["run", "api", "--cwd", "/work/app", "--timeout", "42", "--stdin", "--", "probe-echo --flag"], { input: "hello stdin\n" })
+    expect(r1.code).toBe(0)
+    expect(JSON.parse(r1.stdout)).toEqual({ cmd: "cd '/work/app' || exit $?\nprobe-echo --flag", stdin: "hello stdin\n", timeout: 42 })
+
+    const r2 = runWith(["run", "--cwd", "/work/other", "--timeout", "15", "api", "--", "probe-echo", "two words"])
+    expect(r2.code).toBe(0)
+    expect(JSON.parse(r2.stdout)).toEqual({ cmd: "cd '/work/other' || exit $?\n'probe-echo' 'two words'", stdin: null, timeout: 15 })
+  })
+
   test("a profile with several providers: a new sandbox goes where it is asked to, and a command finds it there by itself", () => {
     const dir = join(home, "several")
     mkdirSync(dir)
@@ -495,6 +562,8 @@ describe("the CLI, as an agent runs it", () => {
     expect(help.stdout).toContain(plugin.summary)
     // What follows the `--` of `run`, or its sandbox, is the sandbox's own.
     expect(sbx("run", "x", "--", "ls", "--help").stderr).toContain("no sandbox named x")
+    expect(sbx("run", "--help").stdout).toBe("usage: sbx run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...\n  run a command in a sandbox (stdout streams as it runs; --stdin forwards standard input)\n")
+    expect(sbx("run", "x", "--cwd", "/work", "--help", "--", "ls").stdout).toStartWith("usage: sbx run NAME [--cwd DIR]")
     // An option it does not have: the command's usage, not advice about dashes.
     expect(sbx("ls", "--jsno").stderr).toBe("sbx: Unknown option '--jsno'\nusage: sbx ls [--tag KEY[=VALUE]] [--local] [--json]\n  all sandboxes, every profile (shared ones: everyone's); with --tag only those that have the tag KEY, or have it as VALUE (several: all of them)\n")
   })

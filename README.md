@@ -591,7 +591,7 @@ starts a new one from the latest snapshot.
 
 | command | what happens |
 | --- | --- |
-| `sbx up NAME [-p P] [--repo URL] [--branch B] [--provider X] [--tag KEY=VALUE]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app. `--provider`: which of the profile's [providers](#providers) it is made on, for a profile with several. `--tag` (as often as needed): a tag to set on it, as `sbx tag` does |
+| `sbx up NAME [-p P] [--repo URL] [--branch B] [--provider X] [--tag KEY=VALUE] [--wait-setup]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app. `--provider`: which of the profile's [providers](#providers) it is made on, for a profile with several. `--tag` (as often as needed): a tag to set on it, as `sbx tag` does. `--wait-setup`: wait for setup scripts to finish (and fail if one exits non-zero) |
 | `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for its previous instance to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
 | `sbx sleep NAME` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s) |
 | `sbx wake NAME [--cron "…"] [--at TIME] [--tz ZONE] [--off] [--json]` | when it [wakes by itself](#scheduled-wakes): on a cron line, once at a time, or (`--off`) never. Without those: its schedule; without NAME: every schedule. `sbx wake --due` wakes what is due now, and is what a cron runs every minute |
@@ -608,7 +608,7 @@ starts a new one from the latest snapshot.
 | `sbx ls [--local] [--json]` | every sandbox of every profile: profile, status, since when, who made it, repo, and which provider it is on once a profile has several. Reads the state provider of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again: T3 Code's pairing, Rex.app's host list. A teammate runs this (or `sbx up NAME`) to get a shared sandbox into their own apps |
 | `sbx logs NAME [-n LINES]` | the boot log (with the time each boot step took), T3's and tailscaled's |
-| `sbx run NAME -- COMMAND…` | run a command in a sandbox; a single quoted argument is run as a shell command line |
+| `sbx run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND…` | run a command in a sandbox, streaming stdout; a single quoted argument is run as a shell command line |
 | `sbx setup NAME` | upload the setup scripts as they are now and run them |
 | `sbx plan NAME [-p P] [--repo URL] [--provider X] [--json]` | what the sandbox would be made of. Creates and mints nothing; works for names that don't exist yet |
 | `sbx tui` | a [terminal UI](#terminal-ui) over these commands |

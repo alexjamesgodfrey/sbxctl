@@ -74,7 +74,8 @@ The command may be installed as `sbx` or `sbxctl`; they are the same. A repo can
    everyone's sandboxes: run them only when the person asks for that. Reading is free: `sbx wake`,
    `sbx wake NAME`, `sbx cron status`.
 9. **`sbx run` runs as root inside the sandbox** and returns the command's own exit status. It
-   gives up after 10 minutes, so start anything longer in the background there (see below).
+   gives up after 10 minutes unless `--timeout` says otherwise, so pass `--timeout SECONDS` or
+   start long jobs in the background there (see below).
 10. **Run `sbx skill setup` and `sbx skill remove` only when the person asked for it.** They write
    into the configuration of the coding agents on the person's machine (with `--project`, into
    the repo). Nothing in sbx runs them by itself. `sbx doctor` notes when an agent is without the
@@ -132,7 +133,7 @@ command fails and says which there are.
 
 | command | what it does | JSON |
 | --- | --- | --- |
-| `sbx up NAME [--repo R] [--branch B] [--provider P] [--tag KEY=VALUE]... [--pair] [--no-open]` | create it, or wake it. `R` is `owner/name` on GitHub or a git URL; without it the profile's own repo, or none. `P`, for a new one only: which of the profile's providers it is made on, when the person said; without it the profile's own. Each `--tag` is set on it as `sbx tag` does, new or not. Safe to run on one that is already awake | `--json`: `{ sandbox, urls }` once it is ready |
+| `sbx up NAME [--repo R] [--branch B] [--provider P] [--tag KEY=VALUE]... [--wait-setup] [--pair] [--no-open]` | create it, or wake it. `R` is `owner/name` on GitHub or a git URL; without it the profile's own repo, or none. `P`, for a new one only: which of the profile's providers it is made on, when the person said; without it the profile's own. Each `--tag` is set on it as `sbx tag` does, new or not. `--wait-setup` waits for the setup scripts to finish and fails if one exits non-zero. Safe to run on one that is already awake | `--json`: `{ sandbox, urls }` once it is ready |
 | `sbx sleep NAME` | snapshot it and stop it | `--json`: `{ sandbox }` |
 | `sbx rm NAME [MORE...] [--force] [--keep-snapshot]` | delete it for good. Refuses while T3 lists unarchived threads in it | `--json`: `{ removed }` |
 | `sbx ls [--tag KEY[=VALUE]]... [--local]` | every sandbox of every profile. With `--tag`: only those that have the tag `KEY`, or have it as `VALUE`; given several times, those that match them all | `--json` |
@@ -141,7 +142,7 @@ command fails and says which there are.
 | `sbx url NAME` | where it and its published ports are reached | `--json` |
 | `sbx logs NAME [-n LINES]` | the end of its boot, T3 and network logs | text |
 | `sbx plan NAME [--repo R] [--provider P]` | what it would be made of: image, environment, boot steps. Creates nothing; NAME need not exist | `--json` |
-| `sbx run NAME -- COMMAND...` | run a command in it | the command's output |
+| `sbx run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...` | run a command in it, streaming stdout as it runs. `--cwd`: start in `DIR`. `--timeout`: seconds before giving up (default 600). `--stdin`: forward standard input | the command's output |
 | `sbx setup NAME` | upload the setup scripts as they are now and run them | |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again (T3 Code, Rex.app, the Codex app): for the person, when they ask | |
 | `sbx wake NAME [--cron "M H DOM MON DOW"] [--at TIME] [--tz ZONE]` | give it a schedule: it wakes by itself on the cron line (five fields, read in `ZONE`, an IANA name such as `America/Los_Angeles`; UTC without `--tz`), once at `TIME` (`2026-12-08T08:00` in `ZONE` or this machine's zone, `2026-12-08T16:00Z`, or `+90m`, `+2h`, `+3d` from now), or both. What is given is the whole schedule: it replaces the one before. A wake only wakes it; it sleeps again when idle. Only when the person asks: every wake is billed | `--json`: `{ sandbox, wake, acting }`; `acting` false means nothing is running `sbx wake --due` for its profile, so the schedule is kept but not acted on |
@@ -294,17 +295,21 @@ set up once (`infra/nitro`): that is not yours to make.
 ### Run something in a sandbox
 
 ```sh
-sbx ls --json                                  # is it there, and awake?
-sbx up api --no-open --json                    # wake it (or create it); a no-op when it is awake
-sbx run api -- 'cd /work/app && npm test'      # one quoted argument is a shell command line
-sbx sleep api --json                           # when you woke it and are done
+sbx ls --json                                              # is it there, and awake?
+sbx up api --no-open --json                                # wake it (or create it); a no-op when it is awake
+sbx run api --cwd /work/app -- 'npm test'                  # one quoted argument is a shell command line
+sbx run api --stdin -- 'cat > /tmp/data.json' < data.json  # forward stdin; stdout streams as it runs
+sbx sleep api --json                                       # when you woke it and are done
 ```
 
 Leave a sandbox as you found it: asleep again when you woke it, still awake when it was awake.
 
-`sbx run NAME -- CMD ARG...` with several words runs that program with those arguments, quoted
-as given. One quoted word is run by `bash -c`, so pipes, `&&` and `cd` work in it. The command
-does not start in the repo: `cd` to the sandbox's `workdir` (from `sbx ls --json`) first.
+`sbx run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- CMD ARG...` with several words runs
+that program with those arguments, quoted as given. One quoted word is run by `bash -c`, so
+pipes, `&&` and `cd` work in it. Without `--cwd`, the command does not start in the repo: pass
+`--cwd` (or `cd` to the sandbox's `workdir` from `sbx ls --json`). Standard output streams as the
+command runs. `--timeout` replaces the default 10-minute limit, and `--stdin` passes standard input
+through to the command.
 
 For something longer than 10 minutes, start it detached and read its log later:
 
@@ -331,7 +336,9 @@ sbx url web --json                             # where it is reached
 
 The first `sbx up` of a profile builds its image, which can take several minutes; later ones
 take seconds. `--branch` checks the branch out, creating it when the repo does not have it.
-`sbx up` ends when the sandbox is ready. The setup scripts run after that, in the background:
+`sbx up` ends when the sandbox is ready. The setup scripts run after that, in the background,
+unless `--wait-setup` asks `sbx up` to wait for them (and fail with the end of
+`/var/log/sbx-setup.log` if one exits non-zero):
 `sbx inspect NAME --json` shows `setup`: `exitCode` and `at` once they have run, null before
 that and when the profile has no setup script (`/var/log/sbx-setup.log` in the sandbox says).
 

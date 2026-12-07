@@ -70,9 +70,9 @@ const main = async (argv: string[]): Promise<number> => {
     process.stdout.write(HELP)
     return 0
   }
-  // `sbx COMMAND --help`: how that command is used. Up to a `--`; and for `run`, whose words are
-  // the sandbox's own command, only right after it.
-  const own = rest.slice(0, command === "run" ? 1 : rest.includes("--") ? rest.indexOf("--") : rest.length)
+  // `sbx COMMAND --help`: how that command is used. Up to a `--`; and for `run` without `--`,
+  // everything after the sandbox name belongs to the command inside the sandbox.
+  const own = rest.slice(0, rest.includes("--") ? rest.indexOf("--") : command === "run" ? 1 : rest.length)
   if (own.includes("--help") || own.includes("-h")) {
     const usage = usageText(PROG, [command, ...rest.filter((a) => !a.startsWith("-"))])
     if (usage) {
