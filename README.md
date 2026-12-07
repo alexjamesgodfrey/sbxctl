@@ -1436,6 +1436,23 @@ The T3 server in a sandbox is the version of the T3 desktop app on the broker ho
 (`[sandbox] t3_version = "auto"`, read from `~/.t3/bin/t3 --version`), installed again on the next wake
 after the app updates. Or pin an npm version of `t3`.
 
+## S3 Connect
+
+For S3 Code (a fork of T3 Code with its own Connect relay): `s3Connect({ relayUrl, accounts })` in a
+profile written as code links each new sandbox to its maker's S3 Connect account, so that it shows up on
+their phone and other devices with nothing paired or approved. It needs `t3()` in the profile.
+
+```ts
+s3Connect({ relayUrl: "https://relay.example.com", accounts: { ada: "ada@personal.example" } })
+```
+
+It links where the profile's credentials are (on a control plane, as the person who signed in to it),
+with the relay's service link secret, kept as the team secret `s3-connect` (field `S3_LINK_SECRET`).
+That secret can only link and unlink, and only for the accounts the relay lists. Nothing of it enters the
+sandbox. A sandbox stays linked across sleeps, and `sbx rm` unlinks it. `accounts` maps a person's name
+in sandboxes to their S3 account's email, where that is not the email they signed in to the control
+plane with.
+
 ## Rex
 
 Every sandbox also runs a [Rex](https://www.superlogical.com/rex) server, one for the sandbox, which

@@ -156,7 +156,7 @@ export const serve = (options: ServeOptions) => {
    */
   const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined) => {
     const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined }
-    if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_NO_PIN: "1" })
+    if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_EMAIL: who.identity.email, SBX_NO_PIN: "1" })
     const child = Bun.spawn([...self, "-p", who.profile.name, ...argv], { env: env as Record<string, string>, stdin: stdin === undefined ? "ignore" : "pipe", stdout: "pipe", stderr: "pipe" })
     if (stdin !== undefined && child.stdin && typeof child.stdin !== "number") {
       child.stdin.write(stdin)

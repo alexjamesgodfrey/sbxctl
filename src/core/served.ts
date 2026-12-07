@@ -19,6 +19,9 @@
 /** This `sbx` was started by a control plane to act for one person. */
 export const served = (): boolean => process.env.SBX_SERVED === "1"
 
+/** For a served `sbx`: the email the person signed in to the control plane with, as the issuer verified it. */
+export const servedEmail = (): string | undefined => (served() ? process.env.SBX_EMAIL || undefined : undefined)
+
 /** SBX_CONTROL=off: use a profile's own provider even though it names a control plane (for
  * whoever holds the credentials: the people who run it). */
 export const controlOff = (): boolean => process.env.SBX_CONTROL === "off"
