@@ -38,11 +38,45 @@ export const INSPECT_SECONDS = 90
 export const INSPECT_SCRIPT = `
 [ -f /var/lib/sbx/sbx.env ] && . /var/lib/sbx/sbx.env
 part() { "$@" 2>/dev/null | base64 | tr -d '\\n'; }
+t3_threads() {
+  if [ "\${SBX_T3_PER_PERSON:-0}" != 1 ]; then
+    timeout 20 t3 thread list --json --project "\${SBX_WORKDIR:-}" --base-dir /root/.t3
+    return
+  fi
+  local t3_bin=t3
+  [ -n "\${SBX_T3_VERSION:-}" ] && [ -x "/opt/t3/runtime/versions/\${SBX_T3_VERSION}/t3" ] && t3_bin="/opt/t3/runtime/versions/\${SBX_T3_VERSION}/t3"
+  local bases=() b owner raw out=""
+  if [ -n "\${SBX_T3_BASE_DIRS:-}" ]; then
+    while IFS= read -r b; do [ -n "$b" ] && bases+=("$b"); done < <(printf '%s\\n' "$SBX_T3_BASE_DIRS" | tr ': ' '\\n\\n')
+  else
+    for b in /home/*/.t3; do
+      [ -d "$b" ] || continue
+      if [ -f "$b/userdata/server-runtime.json" ] || [ -f "$b/userdata/statev2.sqlite" ]; then
+        bases+=("$b")
+      fi
+    done
+  fi
+  local is_root=0
+  [ "$(id -u 2>/dev/null || echo 1)" = "0" ] && is_root=1
+  for b in "\${bases[@]}"; do
+    owner=""
+    [ "$is_root" -eq 1 ] && [ -d "$b" ] && owner=$(stat -c '%U' "$b" 2>/dev/null || true)
+    if [ "$is_root" -eq 1 ] && [ -n "$owner" ] && [ "$owner" != "root" ] && [ "$owner" != "UNKNOWN" ]; then
+      raw=$(timeout 20 sudo -u "$owner" "$t3_bin" thread list --json --project "\${SBX_WORKDIR:-}" --base-dir "$b" 2>/dev/null) || continue
+    else
+      raw=$(timeout 20 "$t3_bin" thread list --json --project "\${SBX_WORKDIR:-}" --base-dir "$b" 2>/dev/null) || continue
+    fi
+    raw=$(jq -c . <<<"$raw" 2>/dev/null) || continue
+    out+="\${raw}"$'\\n'
+  done
+  [ -n "$out" ] || return 1
+  jq -rs 'add // []' <<<"$out"
+}
 docker=false; command -v docker >/dev/null 2>&1 && docker=true
 printf '{"state":"%s","setup":"%s","threads":"%s","docker":%s,"containers":"%s"}\\n' \\
   "$(part cat /run/sbx/state)" \\
   "$(part cat /var/lib/sbx/setup-status)" \\
-  "$(part timeout 20 t3 thread list --json --project "\${SBX_WORKDIR:-}" --base-dir /root/.t3)" \\
+  "$(part t3_threads)" \\
   "$docker" \\
   "$(part timeout 20 docker ps --format '{{json .}}')"
 `

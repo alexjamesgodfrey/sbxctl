@@ -982,7 +982,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       Effect.gen(function* () {
         const instance = yield* needAwake(yield* need(name))
         const out = yield* instance.exec(
-          `tail -n ${lines} /var/log/sbx-boot.log; echo '--- t3'; tail -n ${lines} /var/log/t3.log 2>/dev/null; echo '--- tailscaled'; tail -n 20 /var/log/tailscaled.log 2>/dev/null; echo '--- sleep'; tail -n 20 /var/log/sbx-sleep.log 2>/dev/null`,
+          `tail -n ${lines} /var/log/sbx-boot.log; echo '--- t3'; tail -n ${lines} /var/log/t3.log 2>/dev/null; for f in /home/*/.t3/ssh-launch/sbx-boot.log; do [ -f "$f" ] && { echo "==> $f <=="; tail -n ${lines} "$f"; }; done; echo '--- tailscaled'; tail -n 20 /var/log/tailscaled.log 2>/dev/null; echo '--- sleep'; tail -n 20 /var/log/sbx-sleep.log 2>/dev/null`,
         )
         console.log(out.stdout)
       })

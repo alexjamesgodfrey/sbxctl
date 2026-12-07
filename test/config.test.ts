@@ -798,6 +798,16 @@ describe("turning T3 off", () => {
     expect(MACHINE_ONLY).toContain("t3.app")
     expect(MACHINE_ONLY).not.toContain("t3.enabled")
     expect(MACHINE_ONLY).not.toContain("t3.strip_client")
+    expect(MACHINE_ONLY).not.toContain("t3.per_person")
+    expect(MACHINE_ONLY).not.toContain("t3.prestart")
+  })
+
+  test("[t3] per_person = true keeps plugin id 't3', needs [ssh], and refuses [tailscale]", () => {
+    const perPerson = root(ssh + "[profiles.solo.t3]\nper_person = true\n").profile("solo")
+    expect(ids(perPerson)).toContain("t3")
+    expect(perPerson.plugins.find((p) => p.id === "t3")?.needs).toEqual(["ssh"])
+    const tail = '[profiles.solo.modal]\nprofile = "m"\n[profiles.solo.tailscale]\nenabled = true\ntailnet = "x.ts.net"\n[profiles.solo.t3]\nper_person = true\n'
+    expect(refusal(() => root(tail).profile("solo"))).toBe("profile solo: [t3] per_person = true needs [ssh] enabled = true")
   })
 })
 

@@ -112,6 +112,38 @@ echo '{"Names":"api-redis-1","Image":"redis:7","Status":"Up 5 minutes (healthy)"
     expect(() => parseInspect("sbx: api is asleep\n")).toThrow("the sandbox did not answer the read")
     expect(() => parseInspect("")).toThrow("the sandbox did not answer the read")
   })
+
+  test("merges threads across multiple per-person base dirs when SBX_T3_PER_PERSON=1", () => {
+    const root = sandbox()
+    const aliceBase = join(root, "home/alice/.t3")
+    const bobBase = join(root, "home/bob/.t3")
+    mkdirSync(aliceBase, { recursive: true })
+    mkdirSync(bobBase, { recursive: true })
+    writeFileSync(join(root, "run", "state"), "ready\n")
+    writeFileSync(
+      join(root, "lib", "sbx.env"),
+      `SBX_NAME='api'\nSBX_WORKDIR='/work/api'\nSBX_T3_PER_PERSON='1'\nSBX_T3_BASE_DIRS='${aliceBase}:${bobBase}'\n`,
+    )
+    command(root, "timeout", 'shift; exec "$@"')
+    command(
+      root,
+      "t3",
+      `case "$*" in
+  *"--base-dir ${aliceBase}"*) echo '[{"threadId":"t1","title":"Alice","status":"running","updatedAt":"2026-12-02T17:59:00Z","archivedAt":null}]' ;;
+  *"--base-dir ${bobBase}"*) echo '[{"threadId":"t2","title":"Bob","status":"idle","archivedAt":"2026-12-01T10:00:00Z"}]' ;;
+  *) exit 1 ;;
+esac`,
+    )
+    expect(parseInspect(inspect(root))).toEqual({
+      boot: "ready",
+      setup: null,
+      threads: [
+        { title: "Alice", status: "running", updatedAt: "2026-12-02T17:59:00Z", archived: false },
+        { title: "Bob", status: "idle", updatedAt: null, archived: true },
+      ],
+      containers: null,
+    })
+  })
 })
 
 describe("running the CLI", () => {

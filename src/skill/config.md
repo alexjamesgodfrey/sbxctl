@@ -141,6 +141,15 @@ under `.spec.volumes`. On Modal the first installs in a new sandbox are slower w
 (the volume is a network filesystem): say so when someone turns it on for speed, and offer
 `pkg_caches = false`, which keeps only the mirrors.
 
+By default, every sandbox runs one shared T3 server in `/root/.t3` and pairs it to T3 Code over
+`sbx ssh-forward` (or Tailscale). Setting `[t3] per_person = true` (which needs `[ssh] enabled = true`)
+gives each SSH user their own T3 server and SQLite database under `~/.t3`, with their own git
+author, GitHub token (when `[github] per_person = true`), and Antigravity sign-in. Instead of a
+`t3code://pair` link, T3 Code connects directly over SSH (`sbx-<name>`, or `sbx-<name>.nowake` to
+keep a sleeping sandbox asleep), added once in T3 Code's *Settings → Environments → Add
+environment → SSH*. `sbx profile set NAME t3.per_person false` reverts to the shared server with
+auto-pairing (existing threads stay in whichever database created them).
+
 Some settings had another name before: `agents.codex` is `codex.enabled` now, `agents.claude` is
 `claude.enabled`, `welcome.codex_model` and `welcome.claude_model` are `codex.model` and
 `claude.model`, `models.codex_auth` and `models.openai_secret` are `codex.auth` and

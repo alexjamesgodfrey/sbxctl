@@ -11,6 +11,9 @@ import { expandHome, run, sleep, sq, STATE_DIR } from "../../core/host.ts"
 import type { ExecResult, ImageStep, Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
+import ensure from "./guest/ensure.sh" with { type: "text" }
+import launchPy from "./guest/launch.py" with { type: "text" }
+import personScript from "./guest/person.sh" with { type: "text" }
 import postProject from "./guest/post-project.sh" with { type: "text" }
 import postWelcome from "./guest/post-welcome.sh" with { type: "text" }
 import sessions from "./guest/sessions.py" with { type: "text" }
@@ -35,6 +38,12 @@ export interface T3Options {
   readonly stripClient?: boolean
   /** Override base URL for downloading T3 standalone release archives. */
   readonly releaseBaseUrl?: string
+  /** Each ssh user gets their own T3 server in ~/.t3, reached by T3 Code over direct ssh
+   * (sbx-<name>) instead of one shared server and port forward (needs [ssh]). */
+  readonly perPerson?: boolean
+  /** With perPerson: pre-start each person's T3 server during ssh account setup so T3 Code adopts
+   * it warm on connect (default: true). */
+  readonly prestart?: boolean
   /** T3's provider for an agent it doesn't know by itself, by the agent's id: `{ myagent: "opencode" }`. */
   readonly providers?: Readonly<Record<string, string>>
 }
@@ -157,6 +166,11 @@ interface Thread {
   archivedAt?: string | null
 }
 
+interface ScopedThread {
+  readonly baseDir: string
+  readonly thread: Thread
+}
+
 const threads = async (ctx: SandboxContext, instance: Instance): Promise<Thread[] | null> => {
   const r = await instance.exec(`t3 thread list --json --project ${sq(ctx.sandbox.workdir)} ${BASE}`, { timeoutSeconds: 60 })
   if (r.code !== 0) return null
@@ -167,10 +181,70 @@ const threads = async (ctx: SandboxContext, instance: Instance): Promise<Thread[
   }
 }
 
+const perPersonThreads = async (ctx: SandboxContext, instance: Instance, ver: string): Promise<ScopedThread[] | null> => {
+  const py = [
+    "import glob,json,os,subprocess,sys",
+    "workdir,ver=sys.argv[1],sys.argv[2]",
+    "t3_bin=f'/opt/t3/runtime/versions/{ver}/t3' if ver and os.path.isfile(f'/opt/t3/runtime/versions/{ver}/t3') else 't3'",
+    "out=[]",
+    "for base in sorted(glob.glob('/home/*/.t3')):",
+    " if not (os.path.isfile(os.path.join(base,'userdata','statev2.sqlite')) or os.path.isfile(os.path.join(base,'userdata','server-runtime.json'))): continue",
+    " kw={'capture_output':True,'text':True,'timeout':60}",
+    " if os.geteuid()==0:",
+    "  try:",
+    "   st=os.stat(base)",
+    "   if st.st_uid!=0: kw.update(user=st.st_uid,group=st.st_gid,env={**os.environ,'HOME':os.path.dirname(base)})",
+    "  except OSError: pass",
+    " r=subprocess.run([t3_bin,'thread','list','--json','--project',workdir,'--base-dir',base],**kw)",
+    " if r.returncode!=0: continue",
+    " try: rows=json.loads(r.stdout)",
+    " except ValueError: continue",
+    " if isinstance(rows,list): out.extend({'baseDir':base,'thread':t} for t in rows)",
+    "print(json.dumps(out))",
+  ].join("\n")
+  const r = await instance.exec(`python3 -c ${sq(py)} ${sq(ctx.sandbox.workdir)} ${sq(ver)}`, { timeoutSeconds: 60 })
+  if (r.code !== 0) return null
+  try {
+    const parsed = JSON.parse(r.stdout)
+    if (!Array.isArray(parsed)) return null
+    return parsed.map((item: unknown) => {
+      if (item && typeof item === "object" && "thread" in item && "baseDir" in item) {
+        return item as ScopedThread
+      }
+      return { baseDir: "/root/.t3", thread: item as Thread }
+    })
+  } catch {
+    return null
+  }
+}
+
+const showPerPersonThread = async (instance: Instance, ver: string, baseDir: string, threadId: string): Promise<ExecResult> => {
+  if (baseDir === "/root/.t3") {
+    return instance.exec(`t3 thread show ${sq(threadId)} ${BASE} 2>&1`, { timeoutSeconds: 60 })
+  }
+  const py = [
+    "import os,subprocess,sys",
+    "ver,base,tid=sys.argv[1],sys.argv[2],sys.argv[3]",
+    "t3_bin=f'/opt/t3/runtime/versions/{ver}/t3' if ver and os.path.isfile(f'/opt/t3/runtime/versions/{ver}/t3') else 't3'",
+    "kw={'stdout':subprocess.PIPE,'stderr':subprocess.STDOUT,'text':True,'timeout':60}",
+    "if os.geteuid()==0:",
+    " try:",
+    "  st=os.stat(base)",
+    "  if st.st_uid!=0: kw.update(user=st.st_uid,group=st.st_gid,env={**os.environ,'HOME':os.path.dirname(base)})",
+    " except OSError: pass",
+    "r=subprocess.run([t3_bin,'thread','show',tid,'--base-dir',base],**kw)",
+    "sys.stdout.write(r.stdout or '')",
+    "sys.exit(r.returncode)",
+  ].join("\n")
+  return instance.exec(`python3 -c ${sq(py)} ${sq(ver)} ${sq(baseDir)} ${sq(threadId)}`, { timeoutSeconds: 60 })
+}
+
 export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): SandboxPlugin => {
   const autoPair = options.autoPair ?? true
   const autoConfirm = options.autoConfirm ?? true
   const stripClient = options.stripClient ?? false
+  const perPerson = options.perPerson ?? false
+  const prestart = options.prestart ?? true
   const releaseBaseUrl = normalizeReleaseBaseUrl(
     options.releaseBaseUrl ?? process.env.T3CODE_RELEASE_BASE_URL ?? DEFAULT_RELEASE_BASE_URL,
   )
@@ -276,36 +350,59 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
   return {
     id: "t3",
     kind: "client",
+    needs: perPerson ? ["ssh"] : [],
     register: (ctx) => {
-      ctx.registry.clientPorts.push({ name: "t3", port: PORT })
+      if (!perPerson) ctx.registry.clientPorts.push({ name: "t3", port: PORT })
       ctx.registry.sessionSources.push({ harness: "t3", command: "python3 /run/sbx/sessions.d/t3.py" })
     },
     image: () => [buildT3ImageStep({ version: pinned(), stripClient, releaseBaseUrl })],
     sandbox: () => ({ env: { T3CODE_SERVER_BROWSER_SANDBOX: "0" } }),
-    guest: (ctx) => ({
-      env: {
+    guest: (ctx) => {
+      const env: Record<string, string> = {
         SBX_T3_VERSION: pinned(),
         SBX_T3_PROVIDERS: [...new Set(known(ctx).map((a) => providers[a.id]!))].join(" "),
         SBX_T3_LABEL: ctx.registry.network?.hostname(ctx.sandbox.name) ?? ctx.sandbox.name,
         SBX_WELCOME_THREADS: (options.welcomeThreads ?? true) ? "1" : "0",
         SBX_T3_STRIP_CLIENT: stripClient ? "1" : "0",
+        SBX_T3_PER_PERSON: perPerson ? "1" : "0",
+        ...(perPerson ? { SBX_T3_PRESTART: prestart ? "1" : "0" } : {}),
         ...(releaseBaseUrl !== DEFAULT_RELEASE_BASE_URL ? { SBX_T3_RELEASE_BASE_URL: releaseBaseUrl } : {}),
-      },
-      // For the first-boot threads: [{ name, provider, model? }].
-      files: [
-        { path: "/run/sbx/t3/agents.json", content: JSON.stringify(welcomed(ctx)) },
-        { path: "/run/sbx/sessions.d/t3.py", content: sessions },
-      ],
-      steps: [
-        { kind: "boot", order: 80, name: "t3", script: boot },
-        { kind: "stop", order: 10, name: "t3", script: stop },
-        { kind: "post", order: 5, name: "t3-project", script: postProject },
-        { kind: "post", order: 25, name: "t3-welcome", script: postWelcome },
-        { kind: "activity", name: "t3", script: activity },
-      ],
-    }),
+      }
+      if (perPerson) {
+        return {
+          env,
+          files: [
+            { path: "/run/sbx/t3/launch.py", content: launchPy, mode: "755" },
+            // `zz-` runs after agent/github person.d steps so provider settings and tokens are in env/settings.
+            { path: "/run/sbx/person.d/zz-t3.sh", content: personScript },
+            { path: "/run/sbx/sessions.d/t3.py", content: sessions },
+          ],
+          steps: [
+            { kind: "boot", order: 25, name: "t3-ensure", script: ensure },
+            { kind: "stop", order: 10, name: "t3", script: stop },
+            { kind: "post", order: 5, name: "t3-project", script: postProject },
+            { kind: "activity", name: "t3", script: activity },
+          ],
+        }
+      }
+      return {
+        env,
+        // For the first-boot threads: [{ name, provider, model? }].
+        files: [
+          { path: "/run/sbx/t3/agents.json", content: JSON.stringify(welcomed(ctx)) },
+          { path: "/run/sbx/sessions.d/t3.py", content: sessions },
+        ],
+        steps: [
+          { kind: "boot", order: 80, name: "t3", script: boot },
+          { kind: "stop", order: 10, name: "t3", script: stop },
+          { kind: "post", order: 5, name: "t3-project", script: postProject },
+          { kind: "post", order: 25, name: "t3-welcome", script: postWelcome },
+          { kind: "activity", name: "t3", script: activity },
+        ],
+      }
+    },
     bootEvent: (ctx, instance, event, { pair: wanted, open }) => {
-      if (options.app === false) return
+      if (perPerson || options.app === false) return
       if (event.startsWith("t3:pair-url:")) {
         const url = event.slice("t3:pair-url:".length).trim()
         if (url && (wanted || (open && ctx.local.get().paired === undefined))) {
@@ -326,6 +423,16 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     },
     ready: async (ctx, instance, { pair: wanted, open }) => {
       if (options.app === false) return
+      if (perPerson) {
+        if (wanted || (open && ctx.sandbox.firstBoot)) {
+          const host = ctx.registry.network?.ssh?.host(ctx.sandbox.name) ?? ctx.sandbox.name
+          const noWake = ctx.registry.network?.ssh?.noWakeHost?.(ctx.sandbox.name)
+          ctx.say(
+            `T3 Code (per-person): connect over SSH to ${noWake ? `${host} (or ${noWake})` : host} in Settings → Environments → Add environment → SSH`,
+          )
+        }
+        return
+      }
       // Asked to, or this machine's T3 Code was never introduced to it (a teammate's sandbox).
       if (!wanted && !(open && ctx.local.get().paired === undefined)) return
       const network = ctx.registry.network
@@ -334,6 +441,19 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     },
     // Transcripts are copied to the broker host, so they survive `sbx rm`.
     beforeSleep: async (ctx, instance) => {
+      if (perPerson) {
+        const items = await perPersonThreads(ctx, instance, pinned())
+        if (!items) return
+        const dest = join(STATE_DIR, "archive", ctx.sandbox.name)
+        mkdirSync(dest, { recursive: true })
+        writeFileSync(join(dest, "threads.json"), JSON.stringify(items.map((i) => i.thread)))
+        for (const item of items) {
+          if (!item.thread.threadId) continue
+          const shown = await showPerPersonThread(instance, pinned(), item.baseDir, item.thread.threadId)
+          if (shown.code === 0) writeFileSync(join(dest, `${item.thread.threadId}.txt`), shown.stdout)
+        }
+        return
+      }
       const r = await instance.exec(`t3 thread list --json --project ${sq(ctx.sandbox.workdir)} ${BASE}`, { timeoutSeconds: 60 })
       if (r.code !== 0) return
       let list: Thread[]
@@ -369,7 +489,8 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
         )
         return null
       }
-      const open = ((await threads(ctx, instance)) ?? []).filter((t) => !t.archivedAt)
+      const list = perPerson ? (await perPersonThreads(ctx, instance, pinned()))?.map((i) => i.thread) : await threads(ctx, instance)
+      const open = (list ?? []).filter((t) => !t.archivedAt)
       if (!open.length) return null
       const titles = open.slice(0, 5).map((t) => JSON.stringify(t.title ?? t.threadId)).join(", ")
       return `${name} still has ${open.length} unarchived thread(s) in T3 (${titles}). Archive them in T3 first, or \`sbx rm --force ${name}\`.`

@@ -10,15 +10,44 @@ if [ -n "${SBX_T3_VERSION:-}" ]; then
     T3_BIN="/root/.t3/runtime/versions/${SBX_T3_VERSION}/t3"
   fi
 fi
-if [ ! -e /var/lib/sbx/project-added ]; then
-  mkdir -p "$SBX_WORKDIR"
-  "$T3_BIN" project add "$SBX_WORKDIR" --title "$SBX_NAME" --base-dir /root/.t3 && touch /var/lib/sbx/project-added \
-    || echo "[sbx] warning: could not add the project"
+add_projects() {
+  local base=$1 owner=${2:-} suffix=${3:-}
+  local main_marker="/var/lib/sbx/project-added${suffix}"
+  local cmd=("$T3_BIN")
+  if [ -n "$owner" ] && [ "$owner" != "root" ]; then
+    cmd=(sudo -u "$owner" "$T3_BIN")
+  fi
+  if [ ! -e "$main_marker" ]; then
+    mkdir -p "$SBX_WORKDIR"
+    "${cmd[@]}" project add "$SBX_WORKDIR" --title "$SBX_NAME" --base-dir "$base" && touch "$main_marker" \
+      || echo "[sbx] warning: could not add the project"
+  fi
+  for d in ${SBX_REPO_DIRS:-}; do
+    [ "$d" = "$SBX_WORKDIR" ] && continue
+    local m="/var/lib/sbx/project-added${suffix}-$(basename "$d")"
+    [ -d "$d/.git" ] && [ ! -e "$m" ] && { "${cmd[@]}" project add "$d" --title "$(basename "$d")" --base-dir "$base" >/dev/null && touch "$m" \
+      || echo "[sbx] warning: could not add project $d"; }
+  done
+}
+if [ "${SBX_T3_PER_PERSON:-0}" = "1" ]; then
+  for base in /home/*/.t3; do
+    [ -d "$base" ] || continue
+    owner=$(stat -c '%U' "$base" 2>/dev/null || true)
+    [ -n "$owner" ] && [ "$owner" != "root" ] && [ "$owner" != "UNKNOWN" ] || continue
+    if [ ! -f "$base/userdata/server-runtime.json" ] && [ -f "$base/ssh-launch/sbx-boot.pid" ]; then
+      pid=$(cat "$base/ssh-launch/sbx-boot.pid" 2>/dev/null || true)
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        for _ in $(seq 1 75); do
+          [ -f "$base/userdata/server-runtime.json" ] && break
+          kill -0 "$pid" 2>/dev/null || break
+          sleep 0.2
+        done
+      fi
+    fi
+    [ -f "$base/userdata/server-runtime.json" ] || [ -f "$base/userdata/statev2.sqlite" ] || continue
+    add_projects "$base" "$owner" "-$owner"
+  done
+else
+  add_projects "/root/.t3"
 fi
-for d in ${SBX_REPO_DIRS:-}; do
-  [ "$d" = "$SBX_WORKDIR" ] && continue
-  m="/var/lib/sbx/project-added-$(basename "$d")"
-  [ -d "$d/.git" ] && [ ! -e "$m" ] && { "$T3_BIN" project add "$d" --title "$(basename "$d")" --base-dir /root/.t3 >/dev/null && touch "$m" \
-    || echo "[sbx] warning: could not add project $d"; }
-done
 true
