@@ -1,8 +1,7 @@
 """Python SDK for sbxctl: sandboxes, snapshots, warm pools, capacity reservations, and remote functions."""
 
-from ._app import App, AsyncApp
-from ._async_client import AsyncReservation, AsyncSandbox, AsyncSbx
-from ._client import Reservation, Sandbox, Sbx
+from ._async_client import AsyncReservation, AsyncSandbox, AsyncSandboxInstance
+from ._client import Reservation, Sandbox, SandboxInstance
 from ._mounts import Mount
 from ._pool import AsyncSandboxPool, SandboxPool
 from ._remote import AsyncFunctionCall, AsyncRemoteFunction, FunctionCall, RemoteFunction
@@ -54,18 +53,16 @@ from .types import (
 __all__ = [
     "__version__",
     "PROTOCOL_VERSION",
-    # Apps, Clients & Handles
-    "App",
-    "AsyncApp",
+    # Clients, Instances & Orchestration
     "Mount",
-    "Sbx",
     "Sandbox",
+    "SandboxInstance",
     "Reservation",
     "SandboxPool",
     "RemoteFunction",
     "FunctionCall",
-    "AsyncSbx",
     "AsyncSandbox",
+    "AsyncSandboxInstance",
     "AsyncReservation",
     "AsyncSandboxPool",
     "AsyncRemoteFunction",

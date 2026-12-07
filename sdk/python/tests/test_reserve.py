@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import unittest
 
-from sbxctl import AsyncSbx, Sbx, SbxUnsupportedError
+from sbxctl import AsyncSandbox, Sandbox, SbxUnsupportedError
 
 
 class _MockTransport:
@@ -72,7 +72,7 @@ class _AsyncMockTransport(_MockTransport):
 
 class ReserveTests(unittest.TestCase):
     def test_sync_reservation_context_manager_and_errors(self) -> None:
-        sbx = Sbx(profile="nitro-work")
+        sbx = Sandbox(profile="nitro-work")
         tr = _MockTransport()
         sbx._transport = tr  # type: ignore[assignment]
 
@@ -95,14 +95,14 @@ class ReserveTests(unittest.TestCase):
         self.assertEqual(rel.removed, ("res-abc",))
         self.assertEqual(rel.slots, 4)
 
-        sbx_bad = Sbx(profile="modal")
+        sbx_bad = Sandbox(profile="modal")
         sbx_bad._transport = _MockTransport(unsupported=True)  # type: ignore[assignment]
         with self.assertRaises(SbxUnsupportedError):
             sbx_bad.reserve(2)
 
     def test_async_reservation_context_manager(self) -> None:
         async def go() -> None:
-            sbx = AsyncSbx(profile="nitro-work")
+            sbx = AsyncSandbox(profile="nitro-work")
             tr = _AsyncMockTransport()
             sbx._transport = tr  # type: ignore[assignment]
 

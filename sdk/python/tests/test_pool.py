@@ -137,7 +137,7 @@ class _MemoryClient:
                 out.append(b.to_info())
             return tuple(out)
 
-    def sandbox(self, name: str, *, profile=None, info=None) -> _MemoryBox:
+    def instance(self, name: str, *, profile=None, info=None) -> _MemoryBox:
         with self.lock:
             if name in self.boxes:
                 return self.boxes[name]
@@ -205,8 +205,8 @@ class _AsyncMemoryClient:
         await asyncio.sleep(0)
         return self.sync.ls(**kwargs)
 
-    def sandbox(self, name: str, *, profile=None, info=None) -> _AsyncBoxAdapter:
-        return _AsyncBoxAdapter(self.sync.sandbox(name, profile=profile, info=info))
+    def instance(self, name: str, *, profile=None, info=None) -> _AsyncBoxAdapter:
+        return _AsyncBoxAdapter(self.sync.instance(name, profile=profile, info=info))
 
 
 class PoolTests(unittest.TestCase):

@@ -17,8 +17,8 @@ from .errors import SbxPoolExhaustedError
 from .types import PoolStats
 
 if TYPE_CHECKING:
-    from ._async_client import AsyncSandbox, AsyncSbx
-    from ._client import Sandbox, Sbx
+    from ._async_client import AsyncSandbox, AsyncSandboxInstance
+    from ._client import Sandbox, SandboxInstance
 
 _VALID_ON_RELEASE = ("reuse", "rm", "sleep")
 _VALID_ON_EXIT = ("rm", "sleep", "keep")
@@ -55,7 +55,7 @@ class SandboxPool:
 
     def __init__(
         self,
-        client: Sbx,
+        client: Sandbox,
         *,
         size: int = 2,
         max_size: Optional[int] = None,
@@ -100,8 +100,8 @@ class SandboxPool:
         self.prefix = prefix
 
         self._cond = threading.Condition()
-        self._ready: deque[Sandbox] = deque()
-        self._busy: dict[str, Sandbox] = {}
+        self._ready: deque[SandboxInstance] = deque()
+        self._busy: dict[str, SandboxInstance] = {}
         self._creating = 0
         self._started = False
         self._closed = False
@@ -119,9 +119,10 @@ class SandboxPool:
     def _boot_tags(self, state: str) -> dict[str, str]:
         return {**self._base_tags, _TAG_POOL: self.pool_id, _TAG_STATE: state}
 
-    def _boot_one(self, *, state: str) -> Sandbox:
+    def _boot_one(self, *, state: str) -> SandboxInstance:
         sb_name = _make_sandbox_name(self.prefix)
-        box = self._client.up(
+        up_fn = getattr(self._client, "_up_raw", self._client.up)
+        box = up_fn(
             sb_name,
             profile=self.profile,
             provider=self.provider,
@@ -141,8 +142,9 @@ class SandboxPool:
                 raise
         return box
 
-    def _wake_one(self, existing: Sandbox, *, state: str) -> Sandbox:
-        box = self._client.up(
+    def _wake_one(self, existing: SandboxInstance, *, state: str) -> SandboxInstance:
+        up_fn = getattr(self._client, "_up_raw", self._client.up)
+        box = up_fn(
             existing.name,
             profile=existing.profile,
             tags={_TAG_STATE: state},
@@ -154,7 +156,7 @@ class SandboxPool:
             apply_mounts_sync(box, self.mounts)
         return box
 
-    def _sync_state_tag(self, box: Sandbox) -> None:
+    def _sync_state_tag(self, box: SandboxInstance) -> None:
         with self._cond:
             if self._closed:
                 return
@@ -179,7 +181,7 @@ class SandboxPool:
 
             fut.add_done_callback(_done)
 
-    def _dispose_box(self, box: Sandbox, action: str) -> None:
+    def _dispose_box(self, box: SandboxInstance, action: str) -> None:
         if action == "keep":
             return
         try:
@@ -199,17 +201,17 @@ class SandboxPool:
                 return self
             self._started = True
 
-        adopted_awake: list[Sandbox] = []
-        to_wake: list[Sandbox] = []
+        adopted_awake: list[SandboxInstance] = []
+        to_wake: list[SandboxInstance] = []
         if self.resume:
             existing = self._client.ls(profile=self.profile, tags={_TAG_POOL: self.pool_id})
             for info in existing:
                 if info.tags.get(_TAG_STATE) == "busy":
                     continue
                 if info.status == "awake":
-                    adopted_awake.append(self._client.sandbox(info.name, profile=info.profile, info=info))
+                    adopted_awake.append(self._client.instance(info.name, profile=info.profile, info=info))
                 elif info.status in ("asleep", "new"):
-                    to_wake.append(self._client.sandbox(info.name, profile=info.profile, info=info))
+                    to_wake.append(self._client.instance(info.name, profile=info.profile, info=info))
 
         with self._cond:
             for box in adopted_awake:
@@ -224,9 +226,9 @@ class SandboxPool:
                 return self
             self._creating += total_new
 
-        created_here: list[Sandbox] = []
+        created_here: list[SandboxInstance] = []
         ex = self._get_executor()
-        futs: list[concurrent.futures.Future[Sandbox]] = []
+        futs: list[concurrent.futures.Future[SandboxInstance]] = []
         for box in to_wake:
             futs.append(ex.submit(self._wake_one, box, state="ready"))
         for _ in range(boot_needed):
@@ -287,7 +289,7 @@ class SandboxPool:
             self._spawn_bg(self._replenish_one)
 
     def _replenish_one(self) -> None:
-        box: Optional[Sandbox] = None
+        box: Optional[SandboxInstance] = None
         try:
             with self._cond:
                 if self._closed:
@@ -314,7 +316,7 @@ class SandboxPool:
                 self._creating = max(0, self._creating - 1)
                 self._cond.notify_all()
 
-    def checkout(self, *, timeout: Optional[float] = None) -> Sandbox:
+    def checkout(self, *, timeout: Optional[float] = None) -> SandboxInstance:
         """Acquire a sandbox manually. Caller must call `release(box)` when finished."""
         with self._cond:
             need_start = not self._started and not self._closed
@@ -352,7 +354,7 @@ class SandboxPool:
                     self._cond.wait()
 
         if boot_on_demand:
-            box: Optional[Sandbox] = None
+            box: Optional[SandboxInstance] = None
             try:
                 box = self._boot_one(state="busy")
             except BaseException:
@@ -378,7 +380,7 @@ class SandboxPool:
 
         raise SbxPoolExhaustedError(f"pool {self.pool_id} is exhausted")
 
-    def release(self, box: Sandbox, *, broken: bool = False) -> None:
+    def release(self, box: SandboxInstance, *, broken: bool = False) -> None:
         """Return a checked-out sandbox to the pool (or dispose of it per `on_release`)."""
         with self._cond:
             self._busy.pop(box.name, None)
@@ -442,7 +444,7 @@ class SandboxPool:
         *,
         timeout: Optional[float] = None,
         discard_on_error: Optional[bool] = None,
-    ) -> Iterator[Sandbox]:
+    ) -> Iterator[SandboxInstance]:
         """Borrow a warm sandbox and automatically return/dispose on context exit."""
         box = self.checkout(timeout=timeout)
         should_discard = self.discard_on_error if discard_on_error is None else discard_on_error
@@ -519,7 +521,7 @@ class AsyncSandboxPool:
 
     def __init__(
         self,
-        client: AsyncSbx,
+        client: AsyncSandbox,
         *,
         size: int = 2,
         max_size: Optional[int] = None,
@@ -566,8 +568,8 @@ class AsyncSandboxPool:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._cond: Optional[asyncio.Condition] = None
         self._sem: Optional[asyncio.Semaphore] = None
-        self._ready: deque[AsyncSandbox] = deque()
-        self._busy: dict[str, AsyncSandbox] = {}
+        self._ready: deque[AsyncSandboxInstance] = deque()
+        self._busy: dict[str, AsyncSandboxInstance] = {}
         self._creating = 0
         self._started = False
         self._closed = False
@@ -585,11 +587,12 @@ class AsyncSandboxPool:
     def _boot_tags(self, state: str) -> dict[str, str]:
         return {**self._base_tags, _TAG_POOL: self.pool_id, _TAG_STATE: state}
 
-    async def _boot_one(self, *, state: str) -> AsyncSandbox:
+    async def _boot_one(self, *, state: str) -> AsyncSandboxInstance:
         assert self._sem is not None
         sb_name = _make_sandbox_name(self.prefix)
         async with self._sem:
-            box = await self._client.up(
+            up_fn = getattr(self._client, "_up_raw", self._client.up)
+            box = await up_fn(
                 sb_name,
                 profile=self.profile,
                 provider=self.provider,
@@ -609,10 +612,11 @@ class AsyncSandboxPool:
                     raise
             return box
 
-    async def _wake_one(self, existing: AsyncSandbox, *, state: str) -> AsyncSandbox:
+    async def _wake_one(self, existing: AsyncSandboxInstance, *, state: str) -> AsyncSandboxInstance:
         assert self._sem is not None
         async with self._sem:
-            box = await self._client.up(
+            up_fn = getattr(self._client, "_up_raw", self._client.up)
+            box = await up_fn(
                 existing.name,
                 profile=existing.profile,
                 tags={_TAG_STATE: state},
@@ -624,7 +628,7 @@ class AsyncSandboxPool:
                 await apply_mounts_async(box, self.mounts)
             return box
 
-    async def _sync_state_tag(self, box: AsyncSandbox) -> None:
+    async def _sync_state_tag(self, box: AsyncSandboxInstance) -> None:
         if self._closed:
             return
         state = "busy" if box.name in self._busy else "ready"
@@ -642,7 +646,7 @@ class AsyncSandboxPool:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _dispose_box(self, box: AsyncSandbox, action: str) -> None:
+    async def _dispose_box(self, box: AsyncSandboxInstance, action: str) -> None:
         if action == "keep":
             return
         try:
@@ -662,17 +666,17 @@ class AsyncSandboxPool:
                 return self
             self._started = True
 
-        adopted_awake: list[AsyncSandbox] = []
-        to_wake: list[AsyncSandbox] = []
+        adopted_awake: list[AsyncSandboxInstance] = []
+        to_wake: list[AsyncSandboxInstance] = []
         if self.resume:
             existing = await self._client.ls(profile=self.profile, tags={_TAG_POOL: self.pool_id})
             for info in existing:
                 if info.tags.get(_TAG_STATE) == "busy":
                     continue
                 if info.status == "awake":
-                    adopted_awake.append(self._client.sandbox(info.name, profile=info.profile, info=info))
+                    adopted_awake.append(self._client.instance(info.name, profile=info.profile, info=info))
                 elif info.status in ("asleep", "new"):
-                    to_wake.append(self._client.sandbox(info.name, profile=info.profile, info=info))
+                    to_wake.append(self._client.instance(info.name, profile=info.profile, info=info))
 
         async with cond:
             for box in adopted_awake:
@@ -691,7 +695,7 @@ class AsyncSandboxPool:
             self._boot_one(state="ready") for _ in range(boot_needed)
         ]
         results = await asyncio.gather(*coros, return_exceptions=True)
-        created_here: list[AsyncSandbox] = []
+        created_here: list[AsyncSandboxInstance] = []
         first_error: Optional[BaseException] = None
         for r in results:
             if isinstance(r, BaseException):
@@ -708,7 +712,7 @@ class AsyncSandboxPool:
             await asyncio.gather(*(self._dispose_box(b, "rm") for b in created_here), return_exceptions=True)
             raise first_error
 
-        dispose_boxes: list[tuple[AsyncSandbox, str]] = []
+        dispose_boxes: list[tuple[AsyncSandboxInstance, str]] = []
         async with cond:
             self._creating = max(0, self._creating - total_new)
             if self._closed:
@@ -750,7 +754,7 @@ class AsyncSandboxPool:
 
     async def _replenish_one(self) -> None:
         cond = self._ensure_primitives()
-        box: Optional[AsyncSandbox] = None
+        box: Optional[AsyncSandboxInstance] = None
         try:
             async with cond:
                 if self._closed:
@@ -777,7 +781,7 @@ class AsyncSandboxPool:
                 self._creating = max(0, self._creating - 1)
                 cond.notify_all()
 
-    async def checkout(self, *, timeout: Optional[float] = None) -> AsyncSandbox:
+    async def checkout(self, *, timeout: Optional[float] = None) -> AsyncSandboxInstance:
         cond = self._ensure_primitives()
         async with cond:
             need_start = not self._started and not self._closed
@@ -820,7 +824,7 @@ class AsyncSandboxPool:
                     await cond.wait()
 
         if boot_on_demand:
-            box: Optional[AsyncSandbox] = None
+            box: Optional[AsyncSandboxInstance] = None
             try:
                 box = await self._boot_one(state="busy")
             except BaseException:
@@ -846,7 +850,7 @@ class AsyncSandboxPool:
 
         raise SbxPoolExhaustedError(f"pool {self.pool_id} is exhausted")
 
-    async def release(self, box: AsyncSandbox, *, broken: bool = False) -> None:
+    async def release(self, box: AsyncSandboxInstance, *, broken: bool = False) -> None:
         cond = self._ensure_primitives()
         async with cond:
             self._busy.pop(box.name, None)
@@ -909,7 +913,7 @@ class AsyncSandboxPool:
         *,
         timeout: Optional[float] = None,
         discard_on_error: Optional[bool] = None,
-    ) -> AsyncIterator[AsyncSandbox]:
+    ) -> AsyncIterator[AsyncSandboxInstance]:
         box = await self.checkout(timeout=timeout)
         should_discard = self.discard_on_error if discard_on_error is None else discard_on_error
         broken = False

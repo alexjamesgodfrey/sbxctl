@@ -14,8 +14,8 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, Mapping, Optional, Sequence
 
 if TYPE_CHECKING:
-    from ._async_client import AsyncSandbox
-    from ._client import Sandbox
+    from ._async_client import AsyncSandboxInstance
+    from ._client import SandboxInstance
 
 
 @dataclass(frozen=True)
@@ -137,6 +137,13 @@ def normalize_mounts(mounts: Optional[Sequence[MountSpec]]) -> tuple[Mount, ...]
     return tuple(out)
 
 
+def merge_mounts(base: Sequence[Mount], extra: Optional[Sequence[MountSpec]] = None) -> tuple[Mount, ...]:
+    """Combine `base` mounts with optional `extra` mount specs, preserving order without duplicates."""
+    if not extra:
+        return tuple(base)
+    return tuple(dict.fromkeys((*base, *normalize_mounts(extra))))
+
+
 def _matches_exclude(rel_posix: str, exclude: Sequence[str]) -> bool:
     if not exclude:
         return False
@@ -239,7 +246,7 @@ def unpack_directory_tar_gz(archive_bytes: bytes, local_dir: Path) -> int:
 
 
 def apply_mounts_sync(
-    box: Sandbox,
+    box: SandboxInstance,
     mounts: Sequence[Mount],
     files: Optional[Mapping[str, bytes | str | Path]] = None,
     *,
@@ -268,7 +275,7 @@ def apply_mounts_sync(
 
 
 async def apply_mounts_async(
-    box: AsyncSandbox,
+    box: AsyncSandboxInstance,
     mounts: Sequence[Mount],
     files: Optional[Mapping[str, bytes | str | Path]] = None,
     *,

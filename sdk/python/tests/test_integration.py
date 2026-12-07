@@ -8,11 +8,12 @@ import unittest
 from pathlib import Path
 
 from sbxctl import (
-    App,
-    AsyncApp,
-    AsyncSbx,
+    AsyncSandbox,
+    AsyncSandboxInstance,
     Mount,
-    Sbx,
+    Reservation,
+    Sandbox,
+    SandboxInstance,
     SbxCommandError,
     SbxError,
     SbxNotFoundError,
@@ -56,7 +57,7 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
 
     def test_sync_end_to_end_lifecycle_files_snapshots_pool_reserve_and_remote_fn(self) -> None:
         base_env = {k: v for k, v in self.env.items() if k not in ("SBX_CONFIG_DIR", "SBX_STATE_DIR")}
-        with Sbx(
+        with Sandbox(
             profile="local",
             cwd=REPO_ROOT,
             env=base_env,
@@ -71,6 +72,7 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
 
             # Up + tags + run (string and list args) + stream
             box = sbx.up("py-box", tags={"env": "test"}, wait_setup=True)
+            self.assertIsInstance(box, SandboxInstance)
             self.assertEqual(box.status, "awake")
             res = box.run("printf 'ok\\n'", check=True)
             self.assertEqual(res.stdout, "ok\n")
@@ -166,8 +168,9 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
 
     def test_async_end_to_end_pool_and_remote_functions(self) -> None:
         async def go() -> None:
-            async with AsyncSbx(profile="local", cwd=REPO_ROOT, env=self.env) as sbx:
+            async with AsyncSandbox(profile="local", cwd=REPO_ROOT, env=self.env) as sbx:
                 box = await sbx.spawn(prefix="abox", tags={"mode": "async"})
+                self.assertIsInstance(box, AsyncSandboxInstance)
                 self.assertEqual(box.status, "awake")
 
                 big = bytes([1, 0, 254, 255]) * 60000  # 240 KiB
@@ -209,7 +212,7 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
             (src_dir / "__pycache__" / "mod.pyc").write_bytes(b"\x01\x02")
             (src_dir / "ignore.log").write_text("skip", encoding="utf-8")
 
-            with Sbx(
+            with Sandbox(
                 profile="local",
                 cwd=REPO_ROOT,
                 env=base_env,
@@ -270,16 +273,16 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
                 box.rm(force=True)
                 self.assertEqual(sbx.ls(), ())
 
-    def test_app_and_async_app_end_to_end(self) -> None:
+    def test_unified_sandbox_run_and_async_sandbox_run_end_to_end(self) -> None:
         base_env = {k: v for k, v in self.env.items() if k not in ("SBX_CONFIG_DIR", "SBX_STATE_DIR")}
         with tempfile.TemporaryDirectory() as tmp_local:
             fixtures = Path(tmp_local) / "fixtures"
             fixtures.mkdir()
             (fixtures / "factor.txt").write_text("3", encoding="utf-8")
 
-            app = App(
-                name="sdk-e2e-app",
+            sbx = Sandbox(
                 profile="local",
+                name="sdk-e2e-sbx",
                 reserve=2,
                 mounts=[
                     Mount.from_local_dir(fixtures, "fixtures"),
@@ -291,9 +294,8 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
                 state_dir=self.state_dir,
             )
 
-            @app.function(pool_size=2, reset_cmd="rm -f dirty.txt", discard_on_error=True)
+            @sbx.function(pool_size=2, reset_cmd="rm -f dirty.txt", discard_on_error=True)
             def compute_with_mount(x: int, *, crash: bool = False) -> tuple[int, bool]:
-                import os
                 from pathlib import Path
 
                 had_dirty = Path("dirty.txt").exists()
@@ -307,9 +309,9 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 compute_with_mount(5)
 
-            with app.run():
-                self.assertIsNotNone(app.reservation)
-                self.assertEqual(app.reservation.slots, 2)  # type: ignore[union-attr]
+            with sbx.run():
+                self.assertIsInstance(sbx.reservation, Reservation)
+                self.assertEqual(sbx.reservation.slots, 2)  # type: ignore[union-attr]
                 st = compute_with_mount.pool_stats()
                 self.assertIsNotNone(st)
                 self.assertEqual(st.ready, 2)  # type: ignore[union-attr]
@@ -321,6 +323,12 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
                 tuned = compute_with_mount.with_options(timeout=30)
                 self.assertEqual(tuned.remote(5), (16, False))
 
+                # Can also run imperative lifecycle operations on the same unified Sandbox client
+                inst = sbx.up("imperative-in-run")
+                self.assertIsInstance(inst, SandboxInstance)
+                self.assertEqual(inst.read_file("cfg.env"), "OFFSET=1\n")
+                inst.rm(force=True)
+
                 # Error triggers discard_on_error=True; sandbox is destroyed and replenished cleanly
                 with self.assertRaises(SbxRemoteError) as rerr:
                     compute_with_mount.remote(9, crash=True)
@@ -329,8 +337,8 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
                 # Next calls succeed with clean mounted workspace (pool size restored by replenish)
                 self.assertEqual(compute_with_mount.map([6, 7]), [(19, False), (22, False)])
 
-            # App teardown removes all sandboxes and releases reservations
-            with Sbx(
+            # Run exit removes all pools/sandboxes and releases reservations
+            with Sandbox(
                 profile="local",
                 cwd=REPO_ROOT,
                 env=base_env,
@@ -340,10 +348,10 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
                 self.assertEqual(verify_sbx.ls(), ())
                 self.assertEqual(verify_sbx.reservations().held, 0)
 
-            # AsyncApp end-to-end
-            async_app = AsyncApp(
-                name="sdk-async-e2e",
+            # AsyncSandbox end-to-end
+            async_sbx = AsyncSandbox(
                 profile="local",
+                name="sdk-async-e2e",
                 mounts=[Mount.from_text("9", "num.txt")],
                 cwd=REPO_ROOT,
                 env=base_env,
@@ -351,21 +359,21 @@ class PythonBridgeIntegrationTests(unittest.TestCase):
                 state_dir=self.state_dir,
             )
 
-            @async_app.function(pool_size=2)
+            @async_sbx.function(pool_size=2)
             async def async_mul(x: int) -> int:
                 from pathlib import Path
 
                 base = int(Path("num.txt").read_text(encoding="utf-8").strip())
                 return x * base
 
-            async def run_async_app() -> None:
-                async with async_app.run():
+            async def run_async_sbx() -> None:
+                async with async_sbx.run():
                     self.assertEqual(await async_mul.remote(3), 27)
                     self.assertEqual(await async_mul.map([1, 2, 3]), [9, 18, 27])
 
-            asyncio.run(run_async_app())
+            asyncio.run(run_async_sbx())
 
-            with Sbx(
+            with Sandbox(
                 profile="local",
                 cwd=REPO_ROOT,
                 env=base_env,

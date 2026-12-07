@@ -6,7 +6,7 @@ import subprocess
 import sys
 import unittest
 
-from sbxctl import AsyncSbx, Sbx, SbxRemoteError, SbxSerializationError
+from sbxctl import AsyncSandbox, Sandbox, SbxRemoteError, SbxSerializationError
 from sbxctl._remote import (
     _REMOTE_RUNNER,
     build_remote_invocation,
@@ -108,7 +108,7 @@ class _DummyBox:
 
 class RemoteFunctionTests(unittest.TestCase):
     def test_serialization_helpers_closures_imports_and_async(self) -> None:
-        sbx = Sbx()
+        sbx = Sandbox()
 
         @sbx.function
         def compute(x: int, factor: int = 2) -> int:
@@ -145,9 +145,9 @@ class RemoteFunctionTests(unittest.TestCase):
     def test_stdout_isolation_and_remote_exception(self) -> None:
         captured: list[str] = []
         box = _DummyBox()
-        sbx = Sbx()
+        sbx = Sandbox()
 
-        @sbx.function(sandbox=box, on_stdout=captured.append)
+        @sbx.function(instance=box, on_stdout=captured.append)
         def noisy(val: int) -> int:
             print("hello without newline", end="")
             print("\nsecond line")
@@ -159,7 +159,7 @@ class RemoteFunctionTests(unittest.TestCase):
         self.assertIn("second line", joined)
         self.assertNotIn("__SBX_PY_RESULT_", joined)
 
-        @sbx.function(sandbox=box)
+        @sbx.function(instance=box)
         def explode(msg: str) -> None:
             print("before error")
             raise ValueError(msg)
@@ -185,9 +185,9 @@ class RemoteFunctionTests(unittest.TestCase):
 
     def test_map_starmap_spawn_and_files_on_target_sandbox(self) -> None:
         box = _DummyBox("target-1")
-        sbx = Sbx()
+        sbx = Sandbox()
 
-        @sbx.function(sandbox=box, files={"/tmp/a.txt": "hello"}, env={"FOO": "bar"})
+        @sbx.function(instance=box, files={"/tmp/a.txt": "hello"}, env={"FOO": "bar"})
         def run_case(x: int, y: int) -> tuple[int, str]:
             import os
             return x + y, os.environ.get("FOO", "")
@@ -203,7 +203,7 @@ class RemoteFunctionTests(unittest.TestCase):
 
     def test_async_remote_function_map_and_spawn(self) -> None:
         async def go() -> None:
-            asbx = AsyncSbx()
+            asbx = AsyncSandbox()
 
             class _AsyncDummyBox:
                 name = "adummy"
@@ -236,7 +236,7 @@ class RemoteFunctionTests(unittest.TestCase):
                         **kwargs,
                     )
 
-            @asbx.function(sandbox=_AsyncDummyBox())
+            @asbx.function(instance=_AsyncDummyBox())
             async def mul(a: int, b: int) -> int:
                 await asyncio.sleep(0)
                 return a * b

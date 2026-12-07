@@ -1,4 +1,4 @@
-"""Asynchronous `sbxctl` client (`AsyncSbx`, `AsyncSandbox`, `AsyncReservation`)."""
+"""Asynchronous `sbxctl` client (`AsyncSandbox`, `AsyncSandboxInstance`, `AsyncReservation`)."""
 
 from __future__ import annotations
 
@@ -10,10 +10,11 @@ import shlex
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence, TypeVar, overload
 
-from ._client import _auto_name, _rpc_timeout
+from ._client import _auto_name, _merge_setup_cmds, _rpc_timeout
 from ._mounts import (
     MountSpec,
     apply_mounts_async,
+    merge_mounts,
     normalize_mounts,
     pack_directory_tar_gz,
     unpack_directory_tar_gz,
@@ -53,7 +54,7 @@ async def _maybe_await(cb: Callable[[str], Any], chunk: str) -> None:
 class AsyncReservation:
     """Async handle to a cluster capacity reservation (`sbx reserve`), usable with `async with`."""
 
-    def __init__(self, client: AsyncSbx, info: ReservationInfo, *, profile: Optional[str]) -> None:
+    def __init__(self, client: AsyncSandbox, info: ReservationInfo, *, profile: Optional[str]) -> None:
         self._client = client
         self.info = info
         self.profile = info.profile or profile
@@ -126,12 +127,12 @@ class AsyncReservation:
             pass
 
 
-class AsyncSandbox:
-    """Asynchronous handle to a named `sbxctl` sandbox."""
+class AsyncSandboxInstance:
+    """Asynchronous handle to a single `sbxctl` sandbox instance."""
 
     def __init__(
         self,
-        client: AsyncSbx,
+        client: AsyncSandbox,
         name: str,
         *,
         profile: Optional[str] = None,
@@ -204,7 +205,7 @@ class AsyncSandbox:
         wait_setup: bool = False,
         pair: bool = False,
         open: bool = False,
-    ) -> AsyncSandbox:
+    ) -> AsyncSandboxInstance:
         params: dict[str, Any] = {
             "name": self.name,
             **self._pargs(),
@@ -286,7 +287,7 @@ class AsyncSandbox:
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: bool = False,
         prefix: Optional[str] = None,
-    ) -> AsyncSandbox:
+    ) -> AsyncSandboxInstance:
         target_snapshot = snapshot_id
         if target_snapshot is None:
             info = await self.refresh(local=True)
@@ -298,7 +299,7 @@ class AsyncSandbox:
         if not target_snapshot:
             raise SbxNotFoundError(f"{self.name} has no snapshot to fork from")
         fork_name = name or _auto_name(prefix or f"{self.name[:16]}-fork")
-        return await self._client.up(
+        return await self._client._up_raw(
             fork_name,
             profile=self.profile,
             provider=self.provider,
@@ -341,7 +342,7 @@ class AsyncSandbox:
             res = ExecResult.from_dict(data)
         else:
             res_dict: Optional[dict[str, Any]] = None
-            async for kind, payload in self._client._transport.stream(
+            async for kind, payload in self._client._ensure_transport().stream(
                 "sandbox.exec",
                 params,
                 timeout=_rpc_timeout(timeout),
@@ -386,7 +387,7 @@ class AsyncSandbox:
             params["stdin"] = stdin
 
         res_dict: Optional[dict[str, Any]] = None
-        async for kind, payload in self._client._transport.stream(
+        async for kind, payload in self._client._ensure_transport().stream(
             "sandbox.exec",
             params,
             timeout=_rpc_timeout(timeout),
@@ -594,7 +595,7 @@ class AsyncSandbox:
         archive = base64.b64decode(res.stdout.replace("\n", "").strip())
         return await asyncio.to_thread(unpack_directory_tar_gz, archive, Path(local_dir))
 
-    async def mount(self, *mounts: MountSpec, timeout: Optional[float] = None) -> AsyncSandbox:
+    async def mount(self, *mounts: MountSpec, timeout: Optional[float] = None) -> AsyncSandboxInstance:
         normalized = normalize_mounts(mounts)
         await apply_mounts_async(self, normalized, timeout=timeout)
         return self
@@ -704,16 +705,51 @@ class AsyncSandbox:
         return tags_dict
 
     def __repr__(self) -> str:
-        return f"AsyncSandbox(name={self.name!r}, profile={self.profile!r}, status={self.status!r})"
+        return f"AsyncSandboxInstance(name={self.name!r}, profile={self.profile!r}, status={self.status!r})"
 
 
-class AsyncSbx:
-    """Asynchronous client for managing `sbxctl` sandboxes, pools, reservations, and remote functions."""
+class _AsyncSandboxRunContext:
+    """Async context manager returned by `AsyncSandbox.run(...)`."""
+
+    def __init__(
+        self,
+        sbx: AsyncSandbox,
+        *,
+        reserve: Optional[int],
+        reserve_ttl: Optional[str | int],
+        reserve_wait: bool,
+        reserve_no_image: bool,
+        prewarm: bool,
+    ) -> None:
+        self._sbx = sbx
+        self._reserve = reserve
+        self._reserve_ttl = reserve_ttl
+        self._reserve_wait = reserve_wait
+        self._reserve_no_image = reserve_no_image
+        self._prewarm = prewarm
+
+    async def __aenter__(self) -> AsyncSandbox:
+        await self._sbx._start(
+            reserve=self._reserve,
+            reserve_ttl=self._reserve_ttl,
+            reserve_wait=self._reserve_wait,
+            reserve_no_image=self._reserve_no_image,
+            prewarm=self._prewarm,
+        )
+        return self._sbx
+
+    async def __aexit__(self, *_args: object) -> None:
+        await self._sbx._stop()
+
+
+class AsyncSandbox:
+    """Unified, lazy asynchronous client and orchestrator for `sbxctl` sandboxes, pools, reservations, and functions."""
 
     def __init__(
         self,
         profile: Optional[str] = None,
         *,
+        name: str = "sbx",
         provider: Optional[str] = None,
         binary: Optional[str | Path] = None,
         cwd: Optional[str | Path] = None,
@@ -722,22 +758,102 @@ class AsyncSbx:
         state_dir: Optional[str | Path] = None,
         timeout: Optional[float] = None,
         on_stderr: Optional[Callable[[str], None]] = None,
+        reserve: Optional[int] = None,
+        reserve_ttl: Optional[str | int] = None,
+        reserve_wait: bool = True,
+        reserve_no_image: bool = False,
+        pool_size: Optional[int] = None,
+        pool_max_size: Optional[int] = None,
+        repo: Optional[str] = None,
+        branch: Optional[str] = None,
+        snapshot: Optional[str] = None,
+        wait_setup: bool = False,
+        reset_cmd: Optional[str] = None,
+        on_release: str = "reuse",
+        pool_on_exit: str = "rm",
+        replenish: bool = True,
+        discard_on_error: bool = False,
+        mounts: Optional[Sequence[MountSpec]] = None,
+        tags: Optional[Mapping[str, str]] = None,
+        packages: Sequence[str] = (),
+        setup_cmd: Optional[str | Sequence[str]] = None,
+        remote_env: Optional[Mapping[str, str]] = None,
+        python: str = "python3",
+        serializer: str = "pickle",
+        max_concurrency: int = 8,
     ) -> None:
+        self.name = name
         self.profile = profile
         self.provider = provider
+        self._binary = binary
+        self._cwd = cwd
+        self._config_dir = config_dir
+        self._state_dir = state_dir
+        self._timeout = timeout
+        self._on_stderr = on_stderr
+
         merged_env = dict(env) if env is not None else {}
         if config_dir is not None:
             merged_env["SBX_CONFIG_DIR"] = str(config_dir)
         if state_dir is not None:
             merged_env["SBX_STATE_DIR"] = str(state_dir)
-        self._owned_pools: list[Any] = []
-        self._transport = AsyncBridgeTransport(
-            binary=binary,
-            cwd=cwd,
-            env=merged_env or None,
-            on_stderr=on_stderr,
-            default_timeout=timeout,
+        self._merged_env: Optional[dict[str, str]] = merged_env or None
+
+        self.reserve_count = reserve
+        self.reserve_ttl = reserve_ttl
+        self.reserve_wait = reserve_wait
+        self.reserve_no_image = reserve_no_image
+        self.pool_size = pool_size
+        self.pool_max_size = pool_max_size
+        self.repo = repo
+        self.branch = branch
+        self.snapshot = snapshot
+        self.wait_setup = wait_setup
+        self.reset_cmd = reset_cmd
+        self.on_release = on_release
+        self.pool_on_exit = pool_on_exit
+        self.replenish = replenish
+        self.discard_on_error = discard_on_error
+        self.mounts = normalize_mounts(mounts)
+        self.tags = {str(k): str(v) for k, v in tags.items()} if tags else None
+        self.packages = tuple(packages)
+        self.setup_cmd = setup_cmd
+        self.remote_env = dict(remote_env) if remote_env else None
+        self.python = python
+        self.serializer = serializer
+        self.max_concurrency = max_concurrency
+
+        self._transport: Optional[AsyncBridgeTransport] = None
+        self._functions: list[AsyncRemoteFunction[Any]] = []
+        self._owned_pools: list[AsyncSandboxPool] = []
+        self._shared_pool: Optional[AsyncSandboxPool] = None
+        self._reservation: Optional[AsyncReservation] = None
+
+    @property
+    def functions(self) -> tuple[AsyncRemoteFunction[Any], ...]:
+        return tuple(self._functions)
+
+    @property
+    def reservation(self) -> Optional[AsyncReservation]:
+        return self._reservation
+
+    @property
+    def default_pool(self) -> Optional[AsyncSandboxPool]:
+        return self._shared_pool
+
+    def _new_transport(self) -> AsyncBridgeTransport:
+        return AsyncBridgeTransport(
+            binary=self._binary,
+            cwd=self._cwd,
+            env=self._merged_env,
+            on_stderr=self._on_stderr,
+            default_timeout=self._timeout,
         )
+
+    def _ensure_transport(self) -> AsyncBridgeTransport:
+        if self._transport is None:
+            self._transport = self._new_transport()
+        return self._transport
 
     def _track_owned_pool(self, pool: Any) -> None:
         if pool not in self._owned_pools:
@@ -756,25 +872,128 @@ class AsyncSbx:
         *,
         timeout: Optional[float] = None,
     ) -> Any:
-        return await self._transport.call(method, params, timeout=timeout)
+        return await self._ensure_transport().call(method, params, timeout=timeout)
 
-    async def aclose(self) -> None:
+    async def _start(
+        self,
+        *,
+        reserve: Optional[int],
+        reserve_ttl: Optional[str | int],
+        reserve_wait: bool,
+        reserve_no_image: bool,
+        prewarm: bool,
+    ) -> None:
+        try:
+            if reserve is not None and reserve > 0 and self._reservation is None:
+                self._reservation = await self.reserve(
+                    reserve,
+                    ttl=reserve_ttl,
+                    wait=reserve_wait,
+                    no_image=reserve_no_image,
+                    profile=self.profile,
+                )
+            if self.pool_size is not None and self.pool_size > 0 and self._shared_pool is None:
+                p = self.pool(
+                    size=self.pool_size,
+                    max_size=self.pool_max_size,
+                    profile=self.profile,
+                    provider=self.provider,
+                    repo=self.repo,
+                    branch=self.branch,
+                    snapshot=self.snapshot,
+                    wait_setup=self.wait_setup,
+                    on_release=self.on_release,
+                    on_exit=self.pool_on_exit,
+                    reset_cmd=self.reset_cmd,
+                    replenish=self.replenish,
+                    max_concurrency=self.max_concurrency,
+                    discard_on_error=self.discard_on_error,
+                    mounts=self.mounts,
+                    tags=self.tags,
+                    prefix=self.name,
+                )
+                await p.start()
+                self._shared_pool = p
+            if prewarm:
+                for fn in self._functions:
+                    await fn.aprewarm()
+        except BaseException:
+            await self._stop()
+            raise
+
+    async def _stop(self) -> None:
         pools = list(self._owned_pools)
         self._owned_pools.clear()
+        shared_pool = self._shared_pool
+        self._shared_pool = None
+        res = self._reservation
+        self._reservation = None
+
         for p in pools:
             try:
                 await p.close()
             except Exception:
                 pass
-        await self._transport.aclose()
+        for fn in self._functions:
+            try:
+                await fn.aclose()
+            except Exception:
+                pass
+        if shared_pool is not None:
+            try:
+                await shared_pool.close()
+            except Exception:
+                pass
+        if res is not None:
+            try:
+                await res.release()
+            except Exception:
+                pass
+
+        tr = self._transport
+        self._transport = None
+        if tr is not None:
+            try:
+                await tr.aclose()
+            except Exception:
+                pass
+
+    def run(
+        self,
+        *,
+        reserve: Optional[int] = None,
+        reserve_ttl: Optional[str | int] = None,
+        reserve_wait: Optional[bool] = None,
+        reserve_no_image: Optional[bool] = None,
+        prewarm: bool = True,
+    ) -> _AsyncSandboxRunContext:
+        """Start configured reservations and warm pools cleanly for `async with sbx.run():`."""
+        return _AsyncSandboxRunContext(
+            self,
+            reserve=self.reserve_count if reserve is None else reserve,
+            reserve_ttl=self.reserve_ttl if reserve_ttl is None else reserve_ttl,
+            reserve_wait=self.reserve_wait if reserve_wait is None else reserve_wait,
+            reserve_no_image=self.reserve_no_image if reserve_no_image is None else reserve_no_image,
+            prewarm=prewarm,
+        )
+
+    async def aclose(self) -> None:
+        await self._stop()
 
     close = aclose
 
-    async def __aenter__(self) -> AsyncSbx:
+    async def __aenter__(self) -> AsyncSandbox:
+        await self._start(
+            reserve=self.reserve_count,
+            reserve_ttl=self.reserve_ttl,
+            reserve_wait=self.reserve_wait,
+            reserve_no_image=self.reserve_no_image,
+            prewarm=True,
+        )
         return self
 
     async def __aexit__(self, *_args: object) -> None:
-        await self.aclose()
+        await self._stop()
 
     async def ping(self) -> dict[str, Any]:
         return dict(await self._call("ping", {}))
@@ -802,16 +1021,16 @@ class AsyncSbx:
             params["provider"] = prov
         return DoctorResult.from_dict(await self._call("doctor", params))
 
-    def sandbox(
+    def instance(
         self,
         name: str,
         *,
         profile: Optional[str] = None,
         info: Optional[SandboxInfo] = None,
-    ) -> AsyncSandbox:
-        return AsyncSandbox(self, name, profile=self._profile(profile), info=info)
+    ) -> AsyncSandboxInstance:
+        return AsyncSandboxInstance(self, name, profile=self._profile(profile), info=info)
 
-    async def get(self, name: str, *, profile: Optional[str] = None, local: bool = False) -> Optional[AsyncSandbox]:
+    async def get(self, name: str, *, profile: Optional[str] = None, local: bool = False) -> Optional[AsyncSandboxInstance]:
         params: dict[str, Any] = {"name": name, "local": local}
         p = self._profile(profile)
         if p is not None:
@@ -821,7 +1040,7 @@ class AsyncSbx:
         if raw is None:
             return None
         info = SandboxInfo.from_dict(raw)
-        return AsyncSandbox(self, info.name, profile=info.profile, info=info)
+        return AsyncSandboxInstance(self, info.name, profile=info.profile, info=info)
 
     async def ls(
         self,
@@ -850,6 +1069,49 @@ class AsyncSbx:
         data = await self._call("sandbox.check", params)
         return tuple(SandboxInfo.from_dict(item) for item in (data.get("sandboxes") or []))
 
+    async def _up_raw(
+        self,
+        name: str,
+        *,
+        profile: Optional[str] = None,
+        provider: Optional[str] = None,
+        repo: Optional[str] = None,
+        branch: Optional[str] = None,
+        snapshot: Optional[str] = None,
+        tags: Optional[Mapping[str, str]] = None,
+        wait_setup: Optional[bool] = None,
+        pair: bool = False,
+        open: bool = False,
+    ) -> AsyncSandboxInstance:
+        params: dict[str, Any] = {
+            "name": name,
+            "waitSetup": self.wait_setup if wait_setup is None else wait_setup,
+            "pair": pair,
+            "open": open,
+        }
+        p = self._profile(profile)
+        prov = self._provider(provider)
+        eff_repo = self.repo if repo is None else repo
+        eff_branch = self.branch if branch is None else branch
+        eff_snapshot = self.snapshot if snapshot is None else snapshot
+        merged_tags = {**(self.tags or {}), **({str(k): str(v) for k, v in tags.items()} if tags else {})}
+        if p is not None:
+            params["profile"] = p
+        if prov is not None:
+            params["provider"] = prov
+        if eff_repo is not None:
+            params["repo"] = eff_repo
+        if eff_branch is not None:
+            params["branch"] = eff_branch
+        if eff_snapshot is not None:
+            params["snapshot"] = eff_snapshot
+        if merged_tags:
+            params["tags"] = merged_tags
+        data = await self._call("sandbox.up", params)
+        info = SandboxInfo.from_dict(data["sandbox"])
+        urls = tuple(UrlInfo.from_dict(u) for u in (data.get("urls") or []))
+        return AsyncSandboxInstance(self, info.name, profile=info.profile, info=info, urls=urls)
+
     async def up(
         self,
         name: str,
@@ -861,37 +1123,25 @@ class AsyncSbx:
         snapshot: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
-        wait_setup: bool = False,
+        wait_setup: Optional[bool] = None,
         pair: bool = False,
         open: bool = False,
-    ) -> AsyncSandbox:
-        normalized_mounts = normalize_mounts(mounts)
-        params: dict[str, Any] = {
-            "name": name,
-            "waitSetup": wait_setup,
-            "pair": pair,
-            "open": open,
-        }
-        p = self._profile(profile)
-        prov = self._provider(provider)
-        if p is not None:
-            params["profile"] = p
-        if prov is not None:
-            params["provider"] = prov
-        if repo is not None:
-            params["repo"] = repo
-        if branch is not None:
-            params["branch"] = branch
-        if snapshot is not None:
-            params["snapshot"] = snapshot
-        if tags:
-            params["tags"] = {str(k): str(v) for k, v in tags.items()}
-        data = await self._call("sandbox.up", params)
-        info = SandboxInfo.from_dict(data["sandbox"])
-        urls = tuple(UrlInfo.from_dict(u) for u in (data.get("urls") or []))
-        box = AsyncSandbox(self, info.name, profile=info.profile, info=info, urls=urls)
-        if normalized_mounts:
-            await apply_mounts_async(box, normalized_mounts)
+    ) -> AsyncSandboxInstance:
+        merged_mounts = merge_mounts(self.mounts, mounts)
+        box = await self._up_raw(
+            name,
+            profile=profile,
+            provider=provider,
+            repo=repo,
+            branch=branch,
+            snapshot=snapshot,
+            tags=tags,
+            wait_setup=wait_setup,
+            pair=pair,
+            open=open,
+        )
+        if merged_mounts:
+            await apply_mounts_async(box, merged_mounts)
         return box
 
     async def spawn(
@@ -906,10 +1156,10 @@ class AsyncSbx:
         snapshot: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
-        wait_setup: bool = False,
+        wait_setup: Optional[bool] = None,
         pair: bool = False,
         open: bool = False,
-    ) -> AsyncSandbox:
+    ) -> AsyncSandboxInstance:
         return await self.up(
             name or _auto_name(prefix),
             profile=profile,
@@ -932,8 +1182,8 @@ class AsyncSbx:
         wait_setup: bool = False,
         pair: bool = False,
         open: bool = False,
-    ) -> AsyncSandbox:
-        return await self.up(name, profile=profile, wait_setup=wait_setup, pair=pair, open=open)
+    ) -> AsyncSandboxInstance:
+        return await self._up_raw(name, profile=profile, wait_setup=wait_setup, pair=pair, open=open)
 
     async def sleep(self, name: str, *, profile: Optional[str] = None) -> SandboxInfo:
         params: dict[str, Any] = {"name": name}
@@ -986,7 +1236,7 @@ class AsyncSbx:
         wake: bool = True,
         wait_setup: bool = False,
         profile: Optional[str] = None,
-    ) -> AsyncSandbox:
+    ) -> AsyncSandboxInstance:
         params: dict[str, Any] = {
             "name": name,
             "wake": wake,
@@ -1000,7 +1250,7 @@ class AsyncSbx:
         data = await self._call("sandbox.restore", params)
         info = SandboxInfo.from_dict(data["sandbox"])
         urls = tuple(UrlInfo.from_dict(u) for u in (data.get("urls") or []))
-        return AsyncSandbox(self, info.name, profile=info.profile, info=info, urls=urls)
+        return AsyncSandboxInstance(self, info.name, profile=info.profile, info=info, urls=urls)
 
     @contextlib.asynccontextmanager
     async def ephemeral(
@@ -1015,13 +1265,13 @@ class AsyncSbx:
         snapshot: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
-        wait_setup: bool = False,
+        wait_setup: Optional[bool] = None,
         on_exit: str = "rm",
-    ) -> AsyncIterator[AsyncSandbox]:
+    ) -> AsyncIterator[AsyncSandboxInstance]:
         if on_exit not in ("rm", "sleep", "keep"):
             raise ValueError(f"on_exit must be 'rm', 'sleep', or 'keep', got {on_exit!r}")
-        normalized_mounts = normalize_mounts(mounts)
-        box = await self.up(
+        merged_mounts = merge_mounts(self.mounts, mounts)
+        box = await self._up_raw(
             name or _auto_name(prefix),
             profile=profile,
             provider=provider,
@@ -1034,8 +1284,8 @@ class AsyncSbx:
             open=False,
         )
         try:
-            if normalized_mounts:
-                await apply_mounts_async(box, normalized_mounts)
+            if merged_mounts:
+                await apply_mounts_async(box, merged_mounts)
             yield box
         finally:
             if on_exit == "rm":
@@ -1099,37 +1349,38 @@ class AsyncSbx:
         repo: Optional[str] = None,
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
-        wait_setup: bool = False,
-        on_release: str = "reuse",
-        on_exit: str = "rm",
+        wait_setup: Optional[bool] = None,
+        on_release: Optional[str] = None,
+        on_exit: Optional[str] = None,
         reset_cmd: Optional[str] = None,
-        replenish: bool = True,
-        max_concurrency: int = 8,
-        discard_on_error: bool = False,
+        replenish: Optional[bool] = None,
+        max_concurrency: Optional[int] = None,
+        discard_on_error: Optional[bool] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
         tags: Optional[Mapping[str, str]] = None,
         name: Optional[str] = None,
         resume: bool = False,
         prefix: str = "pool",
     ) -> AsyncSandboxPool:
+        merged_tags = {**(self.tags or {}), **(tags or {})} or None
         return AsyncSandboxPool(
             self,
             size=size,
             max_size=max_size,
             profile=self._profile(profile),
             provider=self._provider(provider),
-            repo=repo,
-            branch=branch,
-            snapshot=snapshot,
-            wait_setup=wait_setup,
-            on_release=on_release,
-            on_exit=on_exit,
-            reset_cmd=reset_cmd,
-            replenish=replenish,
-            max_concurrency=max_concurrency,
-            discard_on_error=discard_on_error,
-            mounts=mounts,
-            tags=tags,
+            repo=self.repo if repo is None else repo,
+            branch=self.branch if branch is None else branch,
+            snapshot=self.snapshot if snapshot is None else snapshot,
+            wait_setup=self.wait_setup if wait_setup is None else wait_setup,
+            on_release=self.on_release if on_release is None else on_release,
+            on_exit=self.pool_on_exit if on_exit is None else on_exit,
+            reset_cmd=self.reset_cmd if reset_cmd is None else reset_cmd,
+            replenish=self.replenish if replenish is None else replenish,
+            max_concurrency=self.max_concurrency if max_concurrency is None else max_concurrency,
+            discard_on_error=self.discard_on_error if discard_on_error is None else discard_on_error,
+            mounts=merge_mounts(self.mounts, mounts),
+            tags=merged_tags,
             name=name,
             resume=resume,
             prefix=prefix,
@@ -1169,20 +1420,20 @@ class AsyncSbx:
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
-        wait_setup: bool = False,
+        wait_setup: Optional[bool] = None,
         on_exit: str = "rm",
         pool: Optional[AsyncSandboxPool] = None,
-        sandbox: Optional[str | AsyncSandbox] = None,
+        instance: Optional[str | AsyncSandboxInstance] = None,
         pool_size: Optional[int] = None,
         pool_max_size: Optional[int] = None,
         reset_cmd: Optional[str] = None,
-        on_release: str = "reuse",
-        pool_on_exit: str = "rm",
-        replenish: bool = True,
-        discard_on_error: bool = False,
+        on_release: Optional[str] = None,
+        pool_on_exit: Optional[str] = None,
+        replenish: Optional[bool] = None,
+        discard_on_error: Optional[bool] = None,
         pool_name: Optional[str] = None,
         pool_resume: bool = False,
-        max_concurrency: int = 8,
+        max_concurrency: Optional[int] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
         packages: Sequence[str] = (),
         setup_cmd: Optional[str | Sequence[str]] = None,
@@ -1190,8 +1441,8 @@ class AsyncSbx:
         cwd: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         timeout: Optional[float] = None,
-        serializer: str = "pickle",
-        python: str = "python3",
+        serializer: Optional[str] = None,
+        python: Optional[str] = None,
         stream_stdout: bool = False,
         on_stdout: Optional[Callable[[str], Any]] = None,
         acquire_timeout: Optional[float] = None,
@@ -1208,20 +1459,20 @@ class AsyncSbx:
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
-        wait_setup: bool = False,
+        wait_setup: Optional[bool] = None,
         on_exit: str = "rm",
         pool: Optional[AsyncSandboxPool] = None,
-        sandbox: Optional[str | AsyncSandbox] = None,
+        instance: Optional[str | AsyncSandboxInstance] = None,
         pool_size: Optional[int] = None,
         pool_max_size: Optional[int] = None,
         reset_cmd: Optional[str] = None,
-        on_release: str = "reuse",
-        pool_on_exit: str = "rm",
-        replenish: bool = True,
-        discard_on_error: bool = False,
+        on_release: Optional[str] = None,
+        pool_on_exit: Optional[str] = None,
+        replenish: Optional[bool] = None,
+        discard_on_error: Optional[bool] = None,
         pool_name: Optional[str] = None,
         pool_resume: bool = False,
-        max_concurrency: int = 8,
+        max_concurrency: Optional[int] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
         packages: Sequence[str] = (),
         setup_cmd: Optional[str | Sequence[str]] = None,
@@ -1229,49 +1480,57 @@ class AsyncSbx:
         cwd: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         timeout: Optional[float] = None,
-        serializer: str = "pickle",
-        python: str = "python3",
+        serializer: Optional[str] = None,
+        python: Optional[str] = None,
         stream_stdout: bool = False,
         on_stdout: Optional[Callable[[str], Any]] = None,
         acquire_timeout: Optional[float] = None,
     ) -> Any:
+        merged_mounts = merge_mounts(self.mounts, mounts)
+        merged_tags = {**(self.tags or {}), **(tags or {})} or None
+        merged_packages = tuple(dict.fromkeys([*self.packages, *packages]))
+        merged_setup = _merge_setup_cmds(self.setup_cmd, setup_cmd)
+        merged_env = {**(self.remote_env or {}), **(env or {})} or None
+
         def _wrap(fn: Callable[..., Any]) -> AsyncRemoteFunction[Any]:
-            return AsyncRemoteFunction(
+            wrapped = AsyncRemoteFunction(
                 self,
                 fn,
                 profile=self._profile(profile),
                 provider=self._provider(provider),
-                repo=repo,
-                branch=branch,
-                snapshot=snapshot,
-                tags=tags,
-                wait_setup=wait_setup,
+                repo=self.repo if repo is None else repo,
+                branch=self.branch if branch is None else branch,
+                snapshot=self.snapshot if snapshot is None else snapshot,
+                tags=merged_tags,
+                wait_setup=self.wait_setup if wait_setup is None else wait_setup,
                 on_exit=on_exit,
                 pool=pool,
-                sandbox=sandbox,
+                instance=instance,
                 pool_size=pool_size,
                 pool_max_size=pool_max_size,
-                reset_cmd=reset_cmd,
-                on_release=on_release,
-                pool_on_exit=pool_on_exit,
-                replenish=replenish,
-                discard_on_error=discard_on_error,
+                reset_cmd=self.reset_cmd if reset_cmd is None else reset_cmd,
+                on_release=self.on_release if on_release is None else on_release,
+                pool_on_exit=self.pool_on_exit if pool_on_exit is None else pool_on_exit,
+                replenish=self.replenish if replenish is None else replenish,
+                discard_on_error=self.discard_on_error if discard_on_error is None else discard_on_error,
                 pool_name=pool_name,
                 pool_resume=pool_resume,
-                max_concurrency=max_concurrency,
-                mounts=mounts,
-                packages=packages,
-                setup_cmd=setup_cmd,
+                max_concurrency=self.max_concurrency if max_concurrency is None else max_concurrency,
+                mounts=merged_mounts,
+                packages=merged_packages,
+                setup_cmd=merged_setup,
                 files=files,
                 cwd=cwd,
-                env=env,
+                env=merged_env,
                 timeout=timeout,
-                serializer=serializer,
-                python=python,
+                serializer=self.serializer if serializer is None else serializer,
+                python=self.python if python is None else python,
                 stream_stdout=stream_stdout,
                 on_stdout=on_stdout,
                 acquire_timeout=acquire_timeout,
             )
+            self._functions.append(wrapped)
+            return wrapped
 
         if _fn is not None:
             return _wrap(_fn)

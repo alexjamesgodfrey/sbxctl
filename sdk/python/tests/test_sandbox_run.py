@@ -5,7 +5,7 @@ import unittest
 from contextlib import asynccontextmanager, contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from sbxctl import App, AsyncApp, Mount
+from sbxctl import AsyncSandbox, Mount, Sandbox
 from sbxctl._pool import PoolStats
 
 
@@ -123,29 +123,33 @@ class _FakeAsyncPool:
         yield box
 
 
-class TestApp(unittest.TestCase):
-    def test_direct_call_forbidden_and_local_works_without_client(self) -> None:
-        app = App(name="test-app")
+class TestSandboxOrchestration(unittest.TestCase):
+    def test_lazy_init_direct_call_forbidden_and_local_works(self) -> None:
+        sbx = Sandbox(name="test-sbx")
+        self.assertIsNone(sbx._transport)
 
-        @app.function
+        @sbx.function
         def add(a: int, b: int) -> int:
             return a + b
 
-        self.assertEqual(app.functions, (add,))
+        self.assertEqual(sbx.functions, (add,))
         with self.assertRaises(TypeError) as ctx:
             add(1, 2)
         self.assertIn(".remote(", str(ctx.exception))
         self.assertIn(".local(", str(ctx.exception))
 
         self.assertEqual(add.local(2, 3), 5)
-        self.assertIsNone(app.client)
+        self.assertIsNone(sbx._transport)
 
-    def test_sync_app_run_reserve_prewarm_with_options_and_teardown(self) -> None:
+    def test_sync_sandbox_run_with_and_reuse_across_runs(self) -> None:
         created_pools: list[_FakePool] = []
         created_res: list[_FakeReservation] = []
+        transports: list[MagicMock] = []
 
-        fake_client = MagicMock()
-        fake_client.closed = False
+        def _new_transport() -> MagicMock:
+            t = MagicMock()
+            transports.append(t)
+            return t
 
         def _reserve(count: int, **kwargs) -> _FakeReservation:
             r = _FakeReservation(count)
@@ -161,18 +165,15 @@ class TestApp(unittest.TestCase):
             created_pools.append(p)
             return p
 
-        fake_client.reserve.side_effect = _reserve
-        fake_client.pool.side_effect = _pool
-
-        app = App(
-            name="eval-app",
+        sbx = Sandbox(
             profile="nitro",
+            name="eval-sbx",
             reserve=2,
             mounts=[Mount.from_text("v=1", "/work/.env")],
             discard_on_error=True,
         )
 
-        @app.function(pool_size=3)
+        @sbx.function(pool_size=3)
         def eval_one(x: int) -> int:
             return x * 10
 
@@ -180,8 +181,11 @@ class TestApp(unittest.TestCase):
         self.assertIsNot(tuned, eval_one)
         self.assertIsNone(tuned.pool_stats())
 
-        with patch.object(app, "_new_sync_client", return_value=fake_client):
-            with app.run():
+        with patch.object(sbx, "_new_transport", side_effect=_new_transport), patch.object(
+            sbx, "reserve", side_effect=_reserve
+        ), patch.object(sbx, "pool", side_effect=_pool):
+            # First run via `with sbx.run():`
+            with sbx.run():
                 self.assertEqual(len(created_res), 1)
                 self.assertEqual(created_res[0].count, 2)
                 self.assertFalse(created_res[0].released)
@@ -201,92 +205,104 @@ class TestApp(unittest.TestCase):
 
             self.assertTrue(created_res[0].released)
             self.assertTrue(all(p.closed for p in created_pools))
-            fake_client.close.assert_called_once()
-            self.assertIsNone(app.client)
+            self.assertIsNone(sbx._transport)
 
-    def test_sync_app_prewarm_false_and_lazy_fallback_outside_run(self) -> None:
+            # Second run using `with sbx:` reuses the same module-level Sandbox cleanly
+            with sbx:
+                self.assertEqual(len(created_res), 2)
+                self.assertEqual(eval_one.remote(9), 90)
+
+            self.assertTrue(created_res[1].released)
+            self.assertTrue(all(p.closed for p in created_pools))
+            self.assertIsNone(sbx._transport)
+
+    def test_sync_prewarm_false_and_lazy_fallback_outside_run(self) -> None:
         created_pools: list[_FakePool] = []
-        fake_client = MagicMock()
 
         def _pool(**kw) -> _FakePool:
             p = _FakePool(size=kw["size"], mounts=kw.get("mounts") or ())
             created_pools.append(p)
             return p
 
-        fake_client.pool.side_effect = _pool
+        sbx = Sandbox(profile="local", name="lazy-sbx")
 
-        app = App(name="lazy-app", profile="local")
-
-        @app.function(pool_size=2)
+        @sbx.function(pool_size=2)
         def double(x: int) -> int:
             return x * 2
 
-        with patch.object(app, "_new_sync_client", return_value=fake_client):
-            with app.run(prewarm=False):
+        with patch.object(sbx, "_new_transport", return_value=MagicMock()), patch.object(
+            sbx, "pool", side_effect=_pool
+        ):
+            with sbx.run(prewarm=False):
                 self.assertEqual(len(created_pools), 0)
                 self.assertEqual(double.remote(5), 10)
                 self.assertEqual(len(created_pools), 1)
                 self.assertTrue(created_pools[0].started)
             self.assertTrue(created_pools[0].closed)
 
-            # Calling outside app.run() works lazily and app.close() tears down
+            # Calling outside `with sbx.run():` works lazily and `sbx.close()` tears down
             self.assertEqual(double.remote(6), 12)
             self.assertEqual(len(created_pools), 2)
             self.assertFalse(created_pools[1].closed)
-            app.close()
+            sbx.close()
             self.assertTrue(created_pools[1].closed)
 
-    def test_app_startup_failure_rolls_back_reservation_and_pool(self) -> None:
+    def test_startup_failure_rolls_back_reservation_pool_and_transport(self) -> None:
         res = _FakeReservation(2)
-        app_pool = _FakePool(size=2)
-        fake_client = MagicMock()
-        fake_client.reserve.return_value = res
-        fake_client.pool.side_effect = [app_pool, RuntimeError("prewarm failed")]
+        shared_pool = _FakePool(size=2)
+        tr = MagicMock()
 
-        app = App(name="rollback-app", reserve=2, pool_size=2)
+        sbx = Sandbox(name="rollback-sbx", reserve=2, pool_size=2)
 
-        @app.function(pool_size=1)
+        @sbx.function(pool_size=1)
         def f(x: int) -> int:
             return x
 
-        with patch.object(app, "_new_sync_client", return_value=fake_client):
+        with patch.object(sbx, "_new_transport", return_value=tr), patch.object(
+            sbx, "reserve", return_value=res
+        ), patch.object(sbx, "pool", side_effect=[shared_pool, RuntimeError("prewarm failed")]):
             with self.assertRaises(RuntimeError):
-                with app.run():
+                with sbx.run():
                     pass
 
         self.assertTrue(res.released)
-        self.assertTrue(app_pool.closed)
-        fake_client.close.assert_called_once()
+        self.assertTrue(shared_pool.closed)
+        self.assertIsNone(sbx._shared_pool)
+        self.assertIsNone(sbx._reservation)
+        self.assertIsNone(sbx._transport)
 
-    def test_dual_sync_app_with_async_context_and_aio_methods(self) -> None:
+    def test_dual_sync_sandbox_with_async_run_and_aio_methods(self) -> None:
         created_pools: list[_FakeAsyncPool] = []
         created_res: list[_FakeAsyncReservation] = []
 
-        fake_async_client = MagicMock()
-        fake_async_client.aclose = AsyncMock()
+        fake_async_delegate = MagicMock()
+        fake_async_delegate.aclose = AsyncMock()
+        fake_async_delegate._shared_pool = None
 
-        async def _reserve(count: int, **kwargs) -> _FakeAsyncReservation:
-            r = _FakeAsyncReservation(count)
+        async def _delegate_start(**kwargs) -> None:
+            r = _FakeAsyncReservation(kwargs["reserve"])
             created_res.append(r)
-            return r
+            fake_async_delegate.reservation = r
+
+        fake_async_delegate._start = AsyncMock(side_effect=_delegate_start)
+        fake_async_delegate._stop = AsyncMock()
 
         def _pool(**kwargs) -> _FakeAsyncPool:
             p = _FakeAsyncPool(size=kwargs["size"], mounts=kwargs.get("mounts") or ())
             created_pools.append(p)
             return p
 
-        fake_async_client.reserve = AsyncMock(side_effect=_reserve)
-        fake_async_client.pool.side_effect = _pool
+        fake_async_delegate.pool.side_effect = _pool
 
-        app = App(name="dual-app", reserve=1)
+        sbx = Sandbox(name="dual-sbx", reserve=1)
 
-        @app.function(pool_size=2)
+        @sbx.function(pool_size=2)
         def triple(x: int) -> int:
             return x * 3
 
         async def go() -> None:
-            with patch.object(app, "_new_async_client", return_value=fake_async_client):
-                async with app.run():
+            with patch.object(sbx, "_new_async_delegate", return_value=fake_async_delegate):
+                async with sbx.run():
                     self.assertEqual(len(created_res), 1)
                     self.assertEqual(len(created_pools), 1)
                     self.assertTrue(created_pools[0].started)
@@ -297,41 +313,47 @@ class TestApp(unittest.TestCase):
                     call = await triple.spawn.aio(6)
                     self.assertEqual(await call.result(), 18)
 
-                self.assertTrue(created_res[0].released)
                 self.assertTrue(created_pools[0].closed)
-                fake_async_client.aclose.assert_awaited_once()
+                fake_async_delegate.aclose.assert_awaited_once()
+                self.assertIsNone(sbx._async_delegate)
 
         asyncio.run(go())
 
-    def test_async_app_run_explicit_remote_and_teardown(self) -> None:
+    def test_async_sandbox_run_explicit_remote_and_teardown(self) -> None:
         created_pools: list[_FakeAsyncPool] = []
-        fake_async_client = MagicMock()
-        fake_async_client.aclose = AsyncMock()
-        fake_async_client.pool.side_effect = (
-            lambda **kw: created_pools.append(_FakeAsyncPool(size=kw["size"], mounts=kw.get("mounts") or ()))
-            or created_pools[-1]
-        )
+        fake_tr = MagicMock()
+        fake_tr.aclose = AsyncMock()
 
-        app = AsyncApp(name="async-app", pool_size=None)
+        sbx = AsyncSandbox(name="async-sbx")
+        self.assertIsNone(sbx._transport)
 
-        @app.function(pool_size=2)
+        @sbx.function(pool_size=2)
         async def square(x: int) -> int:
             return x * x
 
         with self.assertRaises(TypeError):
             square(5)
 
+        def _pool(**kw) -> _FakeAsyncPool:
+            p = _FakeAsyncPool(size=kw["size"], mounts=kw.get("mounts") or ())
+            created_pools.append(p)
+            return p
+
         async def go() -> None:
             self.assertEqual(await square.local(5), 25)
-            with patch.object(app, "_new_async_client", return_value=fake_async_client):
-                async with app.run():
+            self.assertIsNone(sbx._transport)
+
+            with patch.object(sbx, "_new_transport", return_value=fake_tr), patch.object(
+                sbx, "pool", side_effect=_pool
+            ):
+                async with sbx.run():
                     self.assertEqual(len(created_pools), 1)
                     self.assertTrue(created_pools[0].started)
                     self.assertEqual(await square.remote(7), 49)
                     self.assertEqual(await square.map([2, 3]), [4, 9])
 
                 self.assertTrue(created_pools[0].closed)
-                fake_async_client.aclose.assert_awaited_once()
+                self.assertIsNone(sbx._transport)
 
         asyncio.run(go())
 
