@@ -187,6 +187,8 @@ command fails and says which there are.
 | `sbx cron setup [-p PROFILE]` | make what runs `sbx wake --due` for a shared profile every minute (a Modal function), or bring it up to date after the profile's config changed. The person's decision: it deploys into their team's account | `--json`: `{ profile, cron, runs, identity }` |
 | `sbx cron rm [-p PROFILE]` | take that away; schedules stay and nothing acts on them. The person's decision | `--json`: `{ profile, cron, removed }` |
 | `sbx trust [--base PROFILE] [--revoke]` | use a repo's sandbox config on this machine (`--base`: which profile of the person's own it builds on). The person's decision | |
+| `sbx secret set NAME [--team]` | keep a secret with the profile's provider, for sandboxes: the person's own (kept as `p.<their name>.NAME`; a profile names it `p.{person}.NAME`), or with `--team` one for everyone. It reads `KEY=VALUE` lines on stdin: the person runs it, you never handle the values | `--json`: `{ profile, name, team, secret, keys }` |
+| `sbx secret has NAME [--team]` | whether that secret is kept. Exit 1 when not. A secret is never printed | `--json`: `{ profile, name, team, secret, has }` |
 | `sbx whoami [URL]` | who the profile's control plane (or the one at `URL`) takes the person to be, and whether this machine is signed in to it. Fails, saying so, for a profile without one | `--json`: `{ url, person, email, admin, signedIn, kept }` |
 | `sbx login [URL] [--token-stdin] [--no-open]` | sign in to the profile's control plane. It prints where to sign in and waits for a person to do so in a browser: the person runs it, never you | `--json` |
 | `sbx logout [URL]` | forget this machine's sign-in. The person's decision | `--json`: `{ url, signedOut }` |

@@ -1370,6 +1370,37 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       }
       return 0
     }
+    // A secret kept with the profile's provider: a person's own (`p.<account>.NAME`), or with
+    // --team one for everyone. Anything else after `secret` is a plugin's (`secret github`).
+    case "secret": {
+      if (rest[0] !== "set" && rest[0] !== "has") break
+      const given = parseArgs({ args: rest.slice(1), options: { team: { type: "boolean" }, json: { type: "boolean" } }, allowPositionals: true, strict: true })
+      const [secretName, ...more] = given.positionals
+      if (!secretName || more.length) throw fail(`usage: ${prog} secret ${rest[0]} NAME [--team] [--json]`)
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,60}$/.test(secretName)) throw fail(`a secret's name is letters, digits, dashes and underscores, not ${JSON.stringify(secretName)}`)
+      const { ownSecret } = await import("./core/plugin.ts")
+      const { account } = await import("./core/shared.ts")
+      const kept = given.values.team ? secretName : ownSecret(account(), secretName)
+      const whose = given.values.team ? "the team's" : "yours"
+      if (rest[0] === "has") {
+        const has = await engine((e) => Effect.tryPromise({ try: () => e.context.provider.hasSecret(kept), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) }))
+        if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, has })
+        else console.log(has ? `${kept} is kept (${whose})` : `${kept} is not kept`)
+        return has ? 0 : 1
+      }
+      const values: Record<string, string> = {}
+      for (const line of (await Bun.stdin.text()).split("\n")) {
+        if (!line.trim()) continue
+        const found = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line)
+        if (!found) throw fail(`a secret is given on stdin as KEY=VALUE lines (KEY: letters, digits and underscores); this line is not one, and nothing was kept`)
+        values[found[1]!] = found[2]!
+      }
+      if (!Object.keys(values).length) throw fail(`nothing on stdin: a secret is given as KEY=VALUE lines, e.g. printf 'LINEAR_API_KEY=%s\\n' "$KEY" | ${prog} secret set ${secretName}`)
+      await engine((e) => Effect.tryPromise({ try: () => e.context.provider.putSecret(kept, values), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) }))
+      say(`kept ${Object.keys(values).join(", ")} as ${kept} (${whose}) with ${root.profile(profileName).provider.description}${given.values.team ? "" : `; a profile names it "p.{person}.${secretName}"`}`)
+      if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, keys: Object.keys(values) })
+      return 0
+    }
     case "tag": {
       const given = values({ rm: { type: "string", multiple: true }, json: { type: "boolean" } })
       const [sandbox, ...pairs] = given.positionals
@@ -1521,7 +1552,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     const spaced = /\s/.test(command) ? " It was given as one word: a command and its options are separate arguments." : ""
     // A command of a plugin that is off unless a profile turns it on: say that, not "unknown".
     // The first word of some of the profile's plugin commands, with nothing that matches after it.
-    const family = commands.filter((c) => !c.internal && c.name.split(" ")[0] === command).map((c) => `\`${prog} ${c.name}\``)
+    // sbx's own commands of that first word (`secret set`), then the profile's plugins' (`secret github`).
+    const family = [...COMMANDS.filter((c) => c.name.includes(" ") && c.name.split(" ")[0] === command).map((c) => `\`${prog} ${c.name}\``), ...commands.filter((c) => !c.internal && c.name.split(" ")[0] === command).map((c) => `\`${prog} ${c.name}\``)]
     if (family.length) {
       process.stderr.write(`${prog}: \`${prog} ${command}\` is ${family.join(", ")}: say which. \`${prog} commands\` lists what each does\n`)
       return 2

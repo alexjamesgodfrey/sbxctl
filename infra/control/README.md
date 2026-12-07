@@ -17,7 +17,10 @@ Written against Alchemy 2.0.0-beta.88, which is a beta: expect to adjust it when
   cluster, and a data disk of its own.
 - **A role** for it, with the policies you name: what the profile's provider does in the account.
 - **A CloudFront distribution**, which is the HTTPS address. It reaches the instance inside the
-  VPC (a VPC origin); the instance's security group lets nothing else in.
+  VPC (a VPC origin), by way of a small network load balancer there, so that the address stays
+  what it is when the instance is made anew. The security groups let nothing else in.
+- **A parameter** (`/sbx-control/release`) that says which sbxctl the instance runs and with which
+  configuration. The instance looks at it every minute and brings itself to it.
 
 Nothing of it is about one sandbox provider. A profile whose sandboxes run on Modal needs the role
 to read one secret; one on the nitro provider needs that stack's `usersPolicy` and an entry on the
@@ -55,10 +58,12 @@ It prints three things:
 - `instance`: `aws ssm start-session --target <instance>` is a shell on it, where `sbx` is the
   service's own (`sbx doctor`, `sudo journalctl -u sbx-serve`).
 
-A change to the configuration, to which sbxctl it runs or to its environment makes a new instance
-in place of the old one, which takes a few minutes during which nobody can wake a sandbox. What
-is worth keeping is on the data disk, which the new instance is given: the images Docker built.
-The sandboxes themselves are in the profile's state provider.
+A change to the configuration, to which sbxctl it runs or to its environment is a deploy of
+seconds: the instance takes it up within a minute and restarts the service, which stops what it
+was doing for anyone at that moment. A change to the instance itself (its type, this stack's own
+setup) makes a new instance in place of the old one, which takes a few minutes during which
+nobody can wake a sandbox. What is worth keeping is on the data disk, which the new instance is
+given: the images Docker built. The sandboxes themselves are in the profile's state provider.
 
 To take it away: `bun alchemy destroy --stage sbx`. Sandboxes stay; nobody reaches them through
 it any more.

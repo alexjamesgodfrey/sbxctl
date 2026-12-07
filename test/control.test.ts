@@ -13,7 +13,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Cause, Effect, Exit } from "effect"
 import { COMMANDS } from "../src/commands.ts"
-import type { CoreSettings, Instance, SandboxPlugin } from "../src/core/plugin.ts"
+import type { CoreSettings, Instance, SandboxPlugin, SandboxSpec } from "../src/core/plugin.ts"
 import { SbxError } from "../src/core/provider.ts"
 import type { Sandbox } from "../src/core/state.ts"
 import { fakeProvider } from "./fake-provider.ts"
@@ -782,6 +782,45 @@ describe("the engine, where the profile's credentials are", () => {
       delete process.env.SBX_SERVED
       delete process.env.SBX_USER
       delete process.env.SBX_PERSON_ADMIN
+    }
+  })
+})
+
+describe("a secret that is a person's own", () => {
+  test("a profile names it for whoever made the sandbox: {person} is their account", async () => {
+    const provider = fakeProvider()
+    const store = new state.Store(":memory:")
+    const rules: SandboxPlugin = {
+      id: "rules",
+      kind: "credential",
+      sandbox: (): Partial<SandboxSpec> => ({
+        egress: [
+          { domain: "api.linear.app", headers: { Authorization: "Bearer $LINEAR_API_KEY" }, secret: "p.{person}.linear" },
+          { domain: "api.example.com", headers: { "X-Key": "$KEY" }, secret: "team-key" },
+          { domain: "plain.example.com", headers: { "X-A": "b" } },
+        ],
+        sidecars: [{ name: "edge", image: { base: "x", steps: [] }, command: ["run"], memoryMiB: 256, secrets: ["sbx-github-{person}", "sbx-edge-ca"] }],
+      }),
+    }
+    process.env.SBX_USER = "bo"
+    try {
+      const engine = await Effect.runPromise(
+        makeEngine({ name: "team", base: "team", dir: DIR, provider: provider.definition, plugins: [rules], settings: FULL, shared: false, source: "" }, store).pipe(Effect.provide(provider.layer)),
+      )
+      const plan = await run(engine.plan("mine"))
+      expect(plan.spec.egress.map((rule) => rule.secret)).toEqual(["p.bo.linear", "team-key", undefined])
+      expect(plan.spec.sidecars[0]!.secrets).toEqual(["sbx-github-bo", "sbx-edge-ca"])
+      // In a sandbox someone else made, it is theirs, whoever wakes it.
+      await run(engine.up("mine", { open: false }))
+      process.env.SBX_USER = "ada"
+      const theirs = await Effect.runPromise(
+        makeEngine({ name: "team", base: "team", dir: DIR, provider: provider.definition, plugins: [rules], settings: FULL, shared: false, source: "" }, store).pipe(Effect.provide(provider.layer)),
+      )
+      await run(theirs.sleep("mine"))
+      await run(theirs.up("mine", { open: false }))
+      expect(provider.requests.at(-1)!.spec.egress[0]!.secret).toBe("p.bo.linear")
+    } finally {
+      delete process.env.SBX_USER
     }
   })
 })

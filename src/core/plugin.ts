@@ -314,6 +314,13 @@ export interface Registry {
  * dots keep them apart from every other name, since an account name has none. */
 export const ownSecret = (account: string, name: string) => `p.${account}.${name}`
 
+/**
+ * A secret's name as a profile writes it, for one person: `{person}` in it is their account. So
+ * `secret = "p.{person}.linear"` is, in each sandbox, the secret its maker keeps as `linear`
+ * (`sbx secret set linear`).
+ */
+export const secretOf = (name: string, account: string) => name.replaceAll("{person}", account)
+
 // ---------------------------------------------------------------- contexts
 
 export interface ExecResult {

@@ -19,7 +19,7 @@ import type {
   Awaitable, CommandContext, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
 } from "./plugin.ts"
 import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } from "./provider.ts"
-import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, VOLUME_NAME_RE, type VolumeMountSpec } from "./plugin.ts"
+import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, VOLUME_NAME_RE, type VolumeMountSpec } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import { served, type PersonInfo } from "./served.ts"
 import { account, makeSharing, me } from "./shared.ts"
@@ -396,7 +396,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           }
         }
         if (mounts.size) spec = { ...spec, volumes: [...mounts.values()].map((m) => m.volume) }
-        return spec
+        // A secret named for a person is, in a sandbox, its maker's own.
+        const maker = account(sandbox.owner || me())
+        return {
+          ...spec,
+          egress: spec.egress.map((rule) => (rule.secret ? { ...rule, secret: secretOf(rule.secret, maker) } : rule)),
+          sidecars: spec.sidecars.map((sidecar) => (sidecar.secrets ? { ...sidecar, secrets: sidecar.secrets.map((name) => secretOf(name, maker)) } : sidecar)),
+        }
       })
 
     const guestBundle = (sandbox: Sandbox, flags: { firstBoot: boolean; planning: boolean }) =>
