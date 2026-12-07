@@ -127,8 +127,9 @@ export const DEFAULTS: Record<string, Section> = {
   models: { anthropic_base_url: "", openai_base_url: "", tailnet_forwards: [], key_secret: "" },
   editor: { lazyvim: true, nvim_version: "0.12.4", lazygit_version: "0.67.0", nvim_config: "~/.config/nvim" },
   // enabled = false: no T3 server in sandboxes. app = false: leave T3 Code on this machine alone
-  // (no pairing), for yourself, while sandboxes keep their T3 server.
-  t3: { enabled: true, app: true, auto_pair: true, auto_confirm: true },
+  // (no pairing), for yourself, while sandboxes keep their T3 server. strip_client = true: drop
+  // bundled web UI assets from the sandbox image for T3 Desktop only (~163 MB smaller).
+  t3: { enabled: true, app: true, auto_pair: true, auto_confirm: true, strip_client: false },
   repo: {},
   // What differs in the sandboxes `sbx preview` makes: idle_minutes (0: the profile's), ports
   // in place of [sandbox] ports, and [preview.repo.<name>] panes in place of the repo's own.
@@ -538,7 +539,16 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       c.editor!.lazyvim && lazyvim({ nvimVersion: c.editor!.nvim_version, lazygitVersion: c.editor!.lazygit_version, config: c.editor!.nvim_config }),
       // T3 before Rex: clients are introduced in this order, and T3's pairing is the one to see first.
       c.t3!.enabled !== false &&
-        t3({ version: sandbox.t3_version, autoPair: c.t3!.auto_pair, autoConfirm: c.t3!.auto_confirm, welcomeThreads: c.welcome!.threads, app: c.t3!.app !== false }),
+        checked("[t3]", () =>
+          t3({
+            version: sandbox.t3_version,
+            autoPair: c.t3!.auto_pair,
+            autoConfirm: c.t3!.auto_confirm,
+            welcomeThreads: c.welcome!.threads,
+            app: c.t3!.app !== false,
+            stripClient: c.t3!.strip_client === true,
+          }),
+        ),
       (tailnet || sshOn) && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch, app: c.rex!.app !== false }),
       c.codex_app!.enabled === true && codexApp(),
       rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, checkSeconds: rest.check_seconds })),

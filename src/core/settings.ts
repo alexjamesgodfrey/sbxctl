@@ -61,7 +61,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "nitro.kube_context": "the context of that kubeconfig to use; \"\" is its current one",
   "nitro.reserve": "`sbx reserve`: how many sandboxes' worth of room on the cluster the profile's people may hold ahead of time, in all, so that a batch of new sandboxes starts in seconds instead of each waiting two minutes for a node and its image. Held room costs what its nodes cost until it ends. 0, the default: none, and the profile has no `sbx reserve`",
 
-  "sandbox.t3_version": "the T3 server in sandboxes: \"auto\" matches the T3 desktop app on this machine, or an exact npm version of t3",
+  "sandbox.t3_version": "the T3 server in sandboxes: \"auto\" matches the T3 desktop app on this machine, or an exact release version of t3",
   "sandbox.cpu": "CPUs of a sandbox",
   "sandbox.memory": "memory of a sandbox, in MiB",
   "sandbox.timeout_hours": "the provider's lifetime limit: how long a sandbox stays awake at a stretch (Modal; exe.dev has none)",
@@ -119,6 +119,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "t3.app": "false: leave T3 Code on this machine alone (no pairing); sandboxes keep their T3 server (yours, per machine)",
   "t3.auto_pair": "open the pairing link in T3 Code when a sandbox is made; false only prints it (yours, per machine)",
   "t3.auto_confirm": "click Confirm in T3 Code's pairing prompt through macOS accessibility (yours, per machine)",
+  "t3.strip_client": "drop T3's bundled web UI assets from the sandbox image (~163 MB smaller, for T3 Desktop only; browser access to T3 stops working)",
 
   "repo.<repo>.panes": "per repo (its directory name under /work): terminals started on every boot, [{ label = \"dev\", command = \"./dev.sh\" }]",
 

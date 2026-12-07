@@ -3,14 +3,57 @@
 # until the broker asks us to stop, and with every repo added as a project in post-project.
 T3_BIN=""
 if [ -n "${SBX_T3_VERSION:-}" ]; then
+  T3_OPT="/opt/t3/runtime/versions/${SBX_T3_VERSION}"
   T3_RT="/root/.t3/runtime/versions/${SBX_T3_VERSION}"
-  if [ -f "$T3_RT/.install-complete" ] && [ "$(cat "$T3_RT/.install-complete" 2>/dev/null)" = "$SBX_T3_VERSION" ] && [ -x "$T3_RT/t3" ]; then
+  if [ -f "$T3_OPT/.install-complete" ] && [ "$(cat "$T3_OPT/.install-complete" 2>/dev/null)" = "$SBX_T3_VERSION" ] && [ -x "$T3_OPT/t3" ]; then
+    T3_BIN="$T3_OPT/t3"
+  elif [ -f "$T3_RT/.install-complete" ] && [ "$(cat "$T3_RT/.install-complete" 2>/dev/null)" = "$SBX_T3_VERSION" ] && [ -x "$T3_RT/t3" ]; then
     T3_BIN="$T3_RT/t3"
-  elif [ "$(t3 --version 2>/dev/null | awk '{print $2}')" != "v${SBX_T3_VERSION}" ]; then
+  elif [ "$(t3 --version 2>/dev/null | awk '{print $2}')" = "v${SBX_T3_VERSION}" ]; then
+    T3_BIN="t3"
+  else
     state "installing t3 ${SBX_T3_VERSION}"
-    npm i -g "t3@${SBX_T3_VERSION}" >/var/log/t3-install.log 2>&1 || fail "t3 install"
-    t3 --version >/dev/null 2>&1 || true
-    [ -x "$T3_RT/t3" ] && T3_BIN="$T3_RT/t3"
+    if (
+      set -euo pipefail
+      arch=$(uname -m)
+      case "$arch" in
+        x86_64|amd64) plat=linux-x64 ;;
+        aarch64|arm64) plat=linux-arm64 ;;
+        *) exit 1 ;;
+      esac
+      tmp=$(mktemp -d)
+      trap 'rm -rf "$tmp"' EXIT
+      base="${SBX_T3_RELEASE_BASE_URL:-https://github.com/pingdotgg/t3code/releases/download}"
+      base="${base%/}"
+      tar="t3-${SBX_T3_VERSION}-${plat}.tar.gz"
+      curl -fsSL --connect-timeout 20 --max-time 120 "${base}/v${SBX_T3_VERSION}/SHA256SUMS" -o "$tmp/SHA256SUMS"
+      expected=$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?${tar}$" "$tmp/SHA256SUMS" | head -n1 | tr -s '[:space:]' ' ' | cut -d' ' -f1 || true)
+      [ -n "$expected" ]
+      curl -fsSL --connect-timeout 20 --max-time 300 "${base}/v${SBX_T3_VERSION}/$tar" -o "$tmp/$tar"
+      printf '%s  %s\n' "$expected" "$tmp/$tar" | sha256sum -c -
+      rm -rf "$T3_OPT"; mkdir -p "$T3_OPT"
+      tar -xzf "$tmp/$tar" -C "$T3_OPT" --strip-components=1 --no-same-owner
+      if [ "${SBX_T3_STRIP_CLIENT:-0}" = "1" ]; then
+        rm -rf "$T3_OPT/client"; mkdir -p "$T3_OPT/client"
+        printf '<!doctype html><title>t3</title>\n' > "$T3_OPT/client/index.html"
+      fi
+      printf '%s\n' "$SBX_T3_VERSION" > "$T3_OPT/.install-complete"
+      "$T3_OPT/t3" --version >/dev/null
+      printf '%s\n' '#!/bin/sh' "exec /opt/t3/runtime/versions/${SBX_T3_VERSION}/t3 \"\$@\"" > /usr/local/bin/t3
+      chmod 755 /usr/local/bin/t3
+      mkdir -p /opt/t3/template "$tmp/tpl"
+      T3CODE_NO_BROWSER=1 "$T3_OPT/t3" auth session list --base-dir "$tmp/tpl" >/dev/null
+      command -v sqlite3 >/dev/null 2>&1 && sqlite3 "$tmp/tpl/userdata/statev2.sqlite" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true
+      cp "$tmp/tpl/userdata/statev2.sqlite" "/opt/t3/template/statev2-${SBX_T3_VERSION}.sqlite"
+      chmod 644 "/opt/t3/template/statev2-${SBX_T3_VERSION}.sqlite"
+      chmod -R a+rX /opt/t3
+    ) >/var/log/t3-install.log 2>&1 && [ -x "$T3_OPT/t3" ]; then
+      T3_BIN="$T3_OPT/t3"
+    else
+      npm i -g "t3@${SBX_T3_VERSION}" >>/var/log/t3-install.log 2>&1 || fail "t3 install"
+      t3 --version >/dev/null 2>&1 || true
+      [ -x "$T3_RT/t3" ] && T3_BIN="$T3_RT/t3"
+    fi
   fi
 elif ! command -v t3 >/dev/null 2>&1; then
   state "installing t3"
@@ -22,6 +65,9 @@ fi
 # A provider per enabled agent. Providers this did enable on an earlier boot and whose agent is
 # gone are disabled; providers you added yourself are left alone.
 mkdir -p /root/.t3/userdata
+if [ -n "${SBX_T3_VERSION:-}" ] && [ ! -e /root/.t3/userdata/statev2.sqlite ] && [ -f "/opt/t3/template/statev2-${SBX_T3_VERSION}.sqlite" ]; then
+  install -m 600 "/opt/t3/template/statev2-${SBX_T3_VERSION}.sqlite" /root/.t3/userdata/statev2.sqlite
+fi
 [ -f /root/.t3/userdata/settings.json ] || echo '{}' > /root/.t3/userdata/settings.json
 T3_ON=$(printf '%s\n' ${SBX_T3_PROVIDERS:-} | jq -R 'select(length > 0)' | jq -s .)
 T3_MANAGED=$({ cat /var/lib/sbx/t3-providers 2>/dev/null || printf 'claudeAgent\ncodex\n'; } | jq -R 'select(length > 0)' | jq -s .)

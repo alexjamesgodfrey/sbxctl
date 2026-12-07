@@ -797,6 +797,7 @@ describe("turning T3 off", () => {
     const { MACHINE_ONLY } = await import("../src/core/toml.ts")
     expect(MACHINE_ONLY).toContain("t3.app")
     expect(MACHINE_ONLY).not.toContain("t3.enabled")
+    expect(MACHINE_ONLY).not.toContain("t3.strip_client")
   })
 })
 
