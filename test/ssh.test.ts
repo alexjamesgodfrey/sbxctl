@@ -7,11 +7,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, w
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { lendSocket, type GuestContribution, type Instance, type Lend, type NetworkInfo, type ProfileContext, type Registry, type SandboxContext } from "../src/core/plugin.ts"
+import { lendSocket, type CommandContext, type GuestContribution, type Instance, type Lend, type NetworkInfo, type ProfileContext, type Registry, type SandboxContext } from "../src/core/plugin.ts"
 import { account } from "../src/core/shared.ts"
 import { github, personSecret } from "../src/plugins/github/index.ts"
 import { rex } from "../src/plugins/rex/index.ts"
-import { knownAsleep, noteAsleep, noteAwake } from "../src/plugins/ssh/fast.ts"
+import { knownAsleep, noteAsleep, noteAwake, tryCachedProxy, writeJson } from "../src/plugins/ssh/fast.ts"
 import { hostAlias, lendWait, paths, ssh, sshDir } from "../src/plugins/ssh/index.ts"
 
 const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
@@ -361,6 +361,54 @@ describe("the ssh plugin", () => {
   test("its commands: ssh for people, the proxy and the forwarder for sbx itself", () => {
     const commands = ssh().commands!
     expect(commands.map((c) => [c.name, c.internal === true])).toEqual([["ssh", false], ["ssh-proxy", true], ["ssh-forward", true], ["ssh-lend", true]])
+  })
+
+  test("ssh-proxy honors SBX_SSH_NO_WAKE=1 without waking and remembers asleep state", async () => {
+    const plugin = ssh()
+    const proxyCmd = plugin.commands!.find((c) => c.name === "ssh-proxy")!
+    const openCalls: Array<{ name: string; wake?: boolean }> = []
+    const prevEnv = process.env.SBX_SSH_NO_WAKE
+    process.env.SBX_SSH_NO_WAKE = "1"
+    const stderrChunks: string[] = []
+    const origWrite = process.stderr.write.bind(process.stderr)
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderrChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"))
+      return true
+    }) as typeof process.stderr.write
+    try {
+      const code = await proxyCmd.run(
+        {
+          ...context(),
+          open: async (name: string, opts?: { readonly wake?: boolean }) => {
+            openCalls.push({ name, wake: opts?.wake })
+            return null
+          },
+        } as unknown as CommandContext,
+        { values: {}, positionals: ["sleepy"] },
+      )
+      expect(code).toBe(255)
+      expect(openCalls).toEqual([{ name: "sleepy", wake: false }])
+      expect(knownAsleep("sleepy")).toBe(true)
+      expect(stderrChunks.join("")).toContain("sbx: sleepy is asleep")
+    } finally {
+      process.stderr.write = origWrite
+      if (prevEnv === undefined) delete process.env.SBX_SSH_NO_WAKE
+      else process.env.SBX_SSH_NO_WAKE = prevEnv
+    }
+  })
+
+  test("tryCachedProxy deletes refused cached token file so retries do not stall on dead instances", async () => {
+    const unused = await freePort()
+    const payload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url")
+    writeJson(paths.tokenPath("stale"), {
+      instance: "sb-dead",
+      url: `http://127.0.0.1:${unused}`,
+      token: `h.${payload}.s`,
+    })
+    expect(existsSync(paths.tokenPath("stale"))).toBe(true)
+    const ok = await tryCachedProxy("stale")
+    expect(ok).toBe(false)
+    expect(existsSync(paths.tokenPath("stale"))).toBe(false)
   })
 })
 

@@ -105,7 +105,7 @@ export const secondsLeft = (token: string) => {
 }
 
 /** Carry stdin and stdout over the WebSocket. "refused" when it never opened. */
-export const carry = (url: string, token: string, header = "Authorization") =>
+export const carry = (url: string, token: string, header = "Authorization", openTimeoutMs = 8000) =>
   new Promise<"done" | "refused">((resolve) => {
     const ws = new WebSocket(url.replace(/^http/, "ws"), { headers: { [header]: `Bearer ${token}` } } as unknown as string[])
     ws.binaryType = "arraybuffer"
@@ -113,22 +113,35 @@ export const carry = (url: string, token: string, header = "Authorization") =>
     let settled = false
     const out = Bun.stdout.writer()
     let openTimer: ReturnType<typeof setTimeout> | undefined
+    const closeSocket = () => {
+      try {
+        ws.close()
+      } catch {
+        // ignore
+      }
+    }
+    const onInputClosed = () => {
+      if (!opened) {
+        closeSocket()
+        finish("refused")
+      }
+    }
     const finish = (result: "done" | "refused") => {
       if (settled) return
       settled = true
       if (openTimer) clearTimeout(openTimer)
+      process.stdin.off("end", onInputClosed)
+      process.stdin.off("close", onInputClosed)
       resolve(result)
     }
+    process.stdin.once("end", onInputClosed)
+    process.stdin.once("close", onInputClosed)
     openTimer = setTimeout(() => {
       if (!opened) {
-        try {
-          ws.close()
-        } catch {
-          // ignore
-        }
+        closeSocket()
         finish("refused")
       }
-    }, 8000)
+    }, openTimeoutMs)
     ws.onmessage = (event) => {
       out.write(new Uint8Array(event.data as ArrayBuffer))
       out.flush()
@@ -139,8 +152,10 @@ export const carry = (url: string, token: string, header = "Authorization") =>
     }
     ws.onopen = async () => {
       opened = true
-      clearTimeout(openTimer)
+      if (openTimer) clearTimeout(openTimer)
       openTimer = undefined
+      process.stdin.off("end", onInputClosed)
+      process.stdin.off("close", onInputClosed)
       for await (const chunk of Bun.stdin.stream()) {
         ws.send(chunk)
         while (ws.bufferedAmount > 1 << 22) await sleep(5)
@@ -151,9 +166,15 @@ export const carry = (url: string, token: string, header = "Authorization") =>
 
 /** Fast path for `ssh-proxy`: carry a connection over an already-cached token without loading profiles or providers. */
 export const tryCachedProxy = async (name: string): Promise<boolean> => {
-  const cached = readJson<CachedToken | null>(tokenPath(name), null)
+  const path = tokenPath(name)
+  const cached = readJson<CachedToken | null>(path, null)
   if (!cached || secondsLeft(cached.token) <= 300) return false
-  return (await carry(cached.url, cached.token, cached.header)) === "done"
+  const result = await carry(cached.url, cached.token, cached.header, 3000)
+  if (result === "refused") {
+    rmSync(path, { force: true })
+    return false
+  }
+  return result === "done"
 }
 
 /** Fast path for `ssh-forward`: run the initial SSH tunnel immediately when `SBX_FORWARD_READY=1` is passed,

@@ -657,6 +657,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const bootId = randomBytes(6).toString("hex")
         const useStdinBoot = Boolean(provider.supportsStdinBoot)
         say(`${firstBoot ? "creating" : "waking"} ${name}`)
+        const beforeWake = { status: sandbox.status, instanceId: sandbox.instanceId, wokeAt: sandbox.wokeAt }
         if (from?.prebuilt !== undefined && !unseen) {
           const added = orderedSteps(from).map((step) => step.id)
           say(`  from the prebuilt image ${from.prebuilt}${added.length ? `, with ${added.length === 1 ? "the layer" : "the layers"} ${added.join(", ")} it lacks added on top` : ""}`)
@@ -775,6 +776,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 ),
               ),
             ),
+          ),
+          Effect.onInterrupt(() =>
+            Effect.gen(function* () {
+              yield* Effect.ignore(instance.terminate)
+              store.update(name, beforeWake)
+            }),
           ),
         )
         yield* recordBoot
@@ -1257,7 +1264,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             let sandbox = yield* need(name)
             let instance = yield* running(sandbox)
             if (!instance) {
-              if (!options.wake) return null
+              if (!options.wake) {
+                if (sandbox.status === "awake") {
+                  yield* Effect.ignore(sharing.exclusive(sandbox.name, "checking on", settle(sandbox, 0), { skipIfBusy: true }))
+                }
+                return null
+              }
               // Whatever the wake prints is for people; this command's output may be a byte stream.
               const log = console.log
               console.log = (...args: unknown[]) => console.error(...args)

@@ -137,7 +137,7 @@ const carriedEnv = () => {
   const names = ["PATH", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_SDK_LOAD_CONFIG", "OP_ACCOUNT"]
   const env: Record<string, string> = {}
   for (const name of names) if (process.env[name]) env[name] = process.env[name]!
-  for (const [name, value] of Object.entries(process.env)) if (name.startsWith("SBX_") && value) env[name] = value
+  for (const [name, value] of Object.entries(process.env)) if (name.startsWith("SBX_") && name !== "SBX_SSH_NO_WAKE" && value) env[name] = value
   const repo = findRepo()
   if (repo && !env.SBX_REPO) env.SBX_REPO = repo.root
   return env
@@ -379,20 +379,34 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       run: async (ctx: CommandContext, { values, positionals }) => {
         const name = positionals[0]
         if (!name) throw new Error("usage: sbx ssh-proxy NAME [--no-wake]")
-        const cached = readJson<CachedToken | null>(tokenPath(name), null)
-        if (cached && secondsLeft(cached.token) > 300 && (await carry(cached.url, cached.token, cached.header)) === "done") return 0
-        const opened = await ctx.open(name, { wake: values["no-wake"] !== true })
+        const envNoWake = process.env.SBX_SSH_NO_WAKE === "1"
+        const noWake = values["no-wake"] === true || envNoWake
+        const rememberAsleep = values["remember-asleep"] === true || envNoWake
+        const tokenFile = tokenPath(name)
+        const cached = readJson<CachedToken | null>(tokenFile, null)
+        if (cached && secondsLeft(cached.token) > 300) {
+          const cachedResult = await carry(cached.url, cached.token, cached.header, 3000)
+          if (cachedResult === "done") return 0
+          if (cachedResult === "refused") rmSync(tokenFile, { force: true })
+        }
+        const opened = await ctx.open(name, { wake: !noWake })
         if (!opened) {
-          if (values["remember-asleep"] === true) noteAsleep(name)
+          if (rememberAsleep) noteAsleep(name)
           process.stderr.write(`sbx: ${name} is asleep\n`)
           return 255
         }
         noteAwake(name)
         const made = await opened.instance.connectToken(relayPort, JSON.stringify({ user, from: hostname() }))
-        writeJson(tokenPath(name), cachedToken(opened.instance.id, made))
+        writeJson(tokenFile, cachedToken(opened.instance.id, made))
         // A new instance can take a moment before its proxy route answers.
         for (let attempt = 0; attempt < 10; attempt++) {
-          if ((await carry(made.url, made.token, made.header)) === "done") return 0
+          if (process.stdin.readableEnded || process.stdin.destroyed || process.stdout.destroyed || process.stdout.writableEnded) {
+            return 255
+          }
+          if ((await carry(made.url, made.token, made.header, 4000)) === "done") return 0
+          if (process.stdin.readableEnded || process.stdin.destroyed || process.stdout.destroyed || process.stdout.writableEnded) {
+            return 255
+          }
           await sleep(1000)
         }
         process.stderr.write(`sbx: could not reach ${name}'s ssh\n`)
