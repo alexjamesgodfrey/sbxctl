@@ -192,7 +192,7 @@ command fails and says which there are.
 | `sbx trust [--base PROFILE] [--revoke]` | use a repo's sandbox config on this machine (`--base`: which profile of the person's own it builds on). The person's decision | |
 | `sbx secret set NAME [--team]` | keep a secret with the profile's provider, for sandboxes: the person's own (kept as `p.<their name>.NAME`; a profile names it `p.{person}.NAME`), or with `--team` one for everyone. It reads `KEY=VALUE` lines on stdin: the person runs it, you never handle the values | `--json`: `{ profile, name, team, secret, keys }` |
 | `sbx secret has NAME [--team]` | whether that secret is kept. Exit 1 when not. A secret is never printed | `--json`: `{ profile, name, team, secret, has }` |
-| `sbx whoami [URL]` | who the profile's control plane (or the one at `URL`) takes the person to be, and whether this machine is signed in to it. Fails, saying so, for a profile without one | `--json`: `{ url, person, email, admin, signedIn, kept }` |
+| `sbx whoami [URL]` | who the profile's control plane (or the one at `URL`) takes the person to be, and whether this machine is signed in to it. Fails, saying so, for a profile without one | `--json`: `{ url, person, email, admin, signedIn, kept }`; `kept.expiresAt` is when this machine's token ends, in seconds since 1970, and `kept.renews` whether it renews by itself |
 | `sbx login [URL] [--token-stdin] [--no-open]` | sign in to the profile's control plane. It prints where to sign in and waits for a person to do so in a browser: the person runs it, never you | `--json` |
 | `sbx logout [URL]` | forget this machine's sign-in. The person's decision | `--json`: `{ url, signedOut }` |
 | `sbx commands` | every command | `--json` |
@@ -560,6 +560,9 @@ sbx ls --json                 # the profile's sandboxes are everyone's: `owner` 
 sbx up api --no-open --json   # made or woken by the control plane, as the person; then this machine's way in
 ```
 
+- `sbx ls --json` has `unread` for the profile while this machine is not signed in: its list, and
+  the profile's `sandboxes` count in `sbx profile ls --json`, are then only what this machine last
+  saw. Say that, not "there are none".
 - When a command fails with `not signed in to the control plane ...` or `your sign-in has expired`,
   the person runs `sbx login -p work` themselves: say so and stop. `... may not use this profile`
   means whoever runs the control plane has to add them: say that.
@@ -574,6 +577,38 @@ sbx up api --no-open --json   # made or woken by the control plane, as the perso
 
 Giving a profile a control plane, or taking it away, is the person's decision, and theirs to do:
 `sbx profile set work control.url https://sbx.example.com`, then `sbx login -p work`.
+
+### Keep a secret of the person's own
+
+"Keep my Linear key for my sandboxes" is a secret of the person's own, kept with the profile's
+provider and added to requests outside the sandbox. You never handle the value: when the person
+sent it to you, do not use it, and tell them it should be replaced since it was sent in a
+message. Give them the command to run, and say what you chose:
+
+```sh
+printf 'LINEAR_API_KEY=%s\n' "$(pbpaste)" | sbx secret set linear -p work    # the person runs this, with the key on their clipboard
+sbx secret has linear -p work --json                                         # you may: { ..., "secret": "p.<their name>.linear", "has": true }
+```
+
+- `linear` is the secret's name, yours to choose with them. It is kept as `p.<their name>.linear`,
+  theirs alone. `--team` keeps one for everyone under the name as it is, which through a control
+  plane only an admin may.
+- `LINEAR_API_KEY` is a key inside the secret, also yours to choose: it is what a setting's
+  header names as `$LINEAR_API_KEY`. The two have to agree.
+- A secret does nothing until a setting names it, and a setting names a person's own as
+  `p.{person}.NAME`: in each sandbox that is the secret of whoever made it. For a token in a
+  header (`sbx skill show config`, "Things to write by hand", has the forms):
+
+  ```toml
+  [[profiles.work.egress.header]]
+  domain = "api.linear.app"
+  headers = { Authorization = "Bearer $LINEAR_API_KEY" }
+  secret = "p.{person}.linear"
+  ```
+
+  Which host the key is for is the person's to say; ask when it is not plain. Changing the
+  profile's configuration is a change like any other (`sbx config check --json` after it), and
+  reaches sandboxes when they next wake.
 
 ### Share a profile's sandboxes
 
