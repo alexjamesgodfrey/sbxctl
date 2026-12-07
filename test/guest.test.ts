@@ -414,6 +414,13 @@ describe("waitThenBoot", () => {
       main.kill("SIGKILL")
     }
   })
+
+  test("prefers /opt/t3 over /root/.t3 when pre-warming the T3 binary", () => {
+    const [, , line] = waitThenBoot("0a1b2c")
+    expect(line).toContain("/opt/t3/runtime/versions/*/t3")
+    expect(line).toContain("/root/.t3/runtime/versions/*/t3")
+    expect(line!.indexOf("/opt/t3/runtime/versions/*/t3")).toBeLessThan(line!.indexOf("/root/.t3/runtime/versions/*/t3"))
+  })
 })
 
 describe("uploadCompact", () => {
@@ -647,6 +654,13 @@ describe("bootFromStdin", () => {
       encoding: "utf8",
     })
     expect(res.status).toBe(1)
+  })
+
+  test("prefers /opt/t3 over /root/.t3 when pre-warming the T3 binary", () => {
+    const [, , src] = bootFromStdin()
+    expect(src).toContain("/opt/t3/runtime/versions/*/t3")
+    expect(src).toContain("/root/.t3/runtime/versions/*/t3")
+    expect(src!.indexOf("/opt/t3/runtime/versions/*/t3")).toBeLessThan(src!.indexOf("/root/.t3/runtime/versions/*/t3"))
   })
 })
 

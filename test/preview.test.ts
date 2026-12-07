@@ -528,7 +528,11 @@ describe("the T3 server's version on a machine without the desktop app", () => {
     // The boot step only checks/reinstalls a pinned version when one was given.
     expect(guest.steps!.find((s) => s.kind === "boot")!.script).toContain('if [ -n "${SBX_T3_VERSION:-}" ]; then')
     // With the app there, or a version given, that is the one.
-    expect(t3({}, { desktopVersion: () => "0.1.20" }).image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3@0.1.20 && t3 --version"])
-    expect(t3({ version: "0.1.14" }, { desktopVersion: () => "0.1.20" }).image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3@0.1.14 && t3 --version"])
+    const autoCmd = t3({}, { desktopVersion: () => "0.1.20" }).image!({} as never)[0]!.commands[0]!
+    expect(autoCmd).toContain('"/opt/t3/runtime/versions/0.1.20"')
+    expect(autoCmd).toContain("/opt/t3/template/statev2-0.1.20.sqlite")
+    const pinnedCmd = t3({ version: "0.1.14" }, { desktopVersion: () => "0.1.20" }).image!({} as never)[0]!.commands[0]!
+    expect(pinnedCmd).toContain('"/opt/t3/runtime/versions/0.1.14"')
+    expect(pinnedCmd).toContain("/opt/t3/template/statev2-0.1.14.sqlite")
   })
 })

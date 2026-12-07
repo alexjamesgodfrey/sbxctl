@@ -8,7 +8,7 @@ import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { expandHome, run, sleep, sq, STATE_DIR } from "../../core/host.ts"
-import type { ExecResult, Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
+import type { ExecResult, ImageStep, Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import postProject from "./guest/post-project.sh" with { type: "text" }
@@ -19,7 +19,7 @@ import confirmSource from "./t3confirm.swift" with { type: "text" }
 
 export interface T3Options {
   /** "auto": match the T3 desktop app on this host (`~/.t3/bin/t3 --version`), since the app and
-   * server are released together. Or an exact npm version of `t3`. */
+   * server are released together. Or an exact release version of `t3`. */
   readonly version?: string
   /** Open pairing links in the T3 Code app on this Mac. */
   readonly autoPair?: boolean
@@ -31,9 +31,15 @@ export interface T3Options {
   /** false: leave T3 Code on this machine alone, no pairing and no links (the sandbox still runs
    * its T3 server, for whoever else uses it). */
   readonly app?: boolean
+  /** Drop T3's bundled web UI assets (~163 MB smaller, for T3 Desktop only; browser access stops working). */
+  readonly stripClient?: boolean
+  /** Override base URL for downloading T3 standalone release archives. */
+  readonly releaseBaseUrl?: string
   /** T3's provider for an agent it doesn't know by itself, by the agent's id: `{ myagent: "opencode" }`. */
   readonly providers?: Readonly<Record<string, string>>
 }
+
+export const DEFAULT_RELEASE_BASE_URL = "https://github.com/pingdotgg/t3code/releases/download"
 
 /** What T3 calls the provider that runs each agent, by the agent's id in the registry. */
 const T3_PROVIDERS: Readonly<Record<string, string>> = { claude: "claudeAgent", codex: "codex", antigravity: "antigravity", opencode: "opencode" }
@@ -49,8 +55,74 @@ const desktopVersion = () => {
   return r.status === 0 && r.stdout ? r.stdout.trim().split(/\s+/).pop()!.replace(/^v/, "") : ""
 }
 
+export const normalizeVersion = (raw: string): string => {
+  const cleaned = raw.trim().replace(/^v/, "")
+  if (!cleaned) return ""
+  if (!/^[A-Za-z0-9._-]+$/.test(cleaned)) {
+    throw new Error(`t3: invalid version "${raw}"`)
+  }
+  return cleaned
+}
+
+export const normalizeReleaseBaseUrl = (raw: string): string => {
+  const base = (raw.trim() || DEFAULT_RELEASE_BASE_URL).replace(/\/+$/, "")
+  if (/['\s]/.test(base)) {
+    throw new Error(`t3: invalid releaseBaseUrl "${raw}"`)
+  }
+  return base
+}
+
+/** Build the Docker layer that installs the standalone T3 release runtime, /usr/local/bin/t3
+ * wrapper, and pre-migrated SQLite template. Falls back to npm when no version is pinned. */
+export const buildT3ImageStep = (options: {
+  readonly version: string
+  readonly stripClient: boolean
+  readonly releaseBaseUrl: string
+}): ImageStep => {
+  const ver = normalizeVersion(options.version)
+  const base = normalizeReleaseBaseUrl(options.releaseBaseUrl)
+  if (!ver) {
+    return { id: "t3", order: 40, commands: ["RUN npm i -g t3 && t3 --version"] }
+  }
+  const tarName = `t3-${ver}-\${plat}.tar.gz`
+  const stripClientCmd = options.stripClient
+    ? 'rm -rf "$dest/client"; mkdir -p "$dest/client"; printf "<!doctype html><title>t3</title>\\n" > "$dest/client/index.html"; '
+    : ""
+  const script =
+    'arch=$(uname -m); case "$arch" in x86_64|amd64) plat=linux-x64 ;; aarch64|arm64) plat=linux-arm64 ;; *) echo "unsupported arch: $arch" >&2; exit 1 ;; esac; ' +
+    'tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT; ' +
+    `tar="${tarName}"; ` +
+    `curl -fsSL "${base}/v${ver}/SHA256SUMS" -o "$tmp/SHA256SUMS"; ` +
+    'expected=$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\\*?${tar}$" "$tmp/SHA256SUMS" | head -n1 | tr -s "[:space:]" " " | cut -d" " -f1 || true); ' +
+    '[ -n "$expected" ] || { echo "checksum missing for $tar" >&2; exit 1; }; ' +
+    `curl -fsSL "${base}/v${ver}/$tar" -o "$tmp/$tar"; ` +
+    'printf "%s  %s\\n" "$expected" "$tmp/$tar" | sha256sum -c -; ' +
+    `dest="/opt/t3/runtime/versions/${ver}"; ` +
+    'rm -rf "$dest"; mkdir -p "$dest"; ' +
+    'tar -xzf "$tmp/$tar" -C "$dest" --strip-components=1 --no-same-owner; ' +
+    stripClientCmd +
+    `printf "%s\\n" "${ver}" > "$dest/.install-complete"; ` +
+    '"$dest/t3" --version; ' +
+    `printf "%s\\n" "#!/bin/sh" "exec /opt/t3/runtime/versions/${ver}/t3 \\"\\$@\\"" > /usr/local/bin/t3; ` +
+    "chmod 755 /usr/local/bin/t3; " +
+    'mkdir -p /opt/t3/template "$tmp/tpl"; ' +
+    'T3CODE_NO_BROWSER=1 "$dest/t3" auth session list --base-dir "$tmp/tpl" >/dev/null; ' +
+    'command -v sqlite3 >/dev/null 2>&1 && sqlite3 "$tmp/tpl/userdata/statev2.sqlite" "PRAGMA wal_checkpoint(TRUNCATE);" >/dev/null 2>&1 || true; ' +
+    `cp "$tmp/tpl/userdata/statev2.sqlite" "/opt/t3/template/statev2-${ver}.sqlite"; ` +
+    `chmod 644 "/opt/t3/template/statev2-${ver}.sqlite"; ` +
+    "chmod -R a+rX /opt/t3"
+
+  return {
+    id: "t3",
+    order: 40,
+    commands: [`RUN bash -euo pipefail -c '${script}'`],
+  }
+}
+
 const t3Exec = (ver: string) =>
-  ver ? `T3_CMD=${sq(`/root/.t3/runtime/versions/${ver}/t3`)}; [ -x "$T3_CMD" ] || T3_CMD=t3; "$T3_CMD"` : "t3"
+  ver
+    ? `T3_CMD=${sq(`/opt/t3/runtime/versions/${ver}/t3`)}; [ -x "$T3_CMD" ] || T3_CMD=${sq(`/root/.t3/runtime/versions/${ver}/t3`)}; [ -x "$T3_CMD" ] || T3_CMD=t3; "$T3_CMD"`
+    : "t3"
 
 /** Stand-ins for what the plugin asks this machine (tests). */
 export interface T3Overrides {
@@ -98,6 +170,13 @@ const threads = async (ctx: SandboxContext, instance: Instance): Promise<Thread[
 export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): SandboxPlugin => {
   const autoPair = options.autoPair ?? true
   const autoConfirm = options.autoConfirm ?? true
+  const stripClient = options.stripClient ?? false
+  const releaseBaseUrl = normalizeReleaseBaseUrl(
+    options.releaseBaseUrl ?? process.env.T3CODE_RELEASE_BASE_URL ?? DEFAULT_RELEASE_BASE_URL,
+  )
+  if (options.version !== undefined && options.version !== "auto") {
+    normalizeVersion(options.version)
+  }
   let version: string | undefined
   // "auto" with no desktop app to go by is "": the sandbox then keeps the version it has.
   const providers = { ...T3_PROVIDERS, ...options.providers }
@@ -108,7 +187,10 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
    * to gets none: nobody has yet, so the thread would only fail. */
   const welcomed = (ctx: SandboxContext) =>
     known(ctx).flatMap((a) => (a.signIn ? [] : [{ name: a.name, provider: providers[a.id]!, ...(a.model ? { model: a.model } : {}) }]))
-  const pinned = () => (version ??= (options.version ?? "auto") === "auto" ? (overrides.desktopVersion ?? desktopVersion)() : options.version!)
+  const pinned = () =>
+    (version ??= normalizeVersion(
+      (options.version ?? "auto") === "auto" ? (overrides.desktopVersion ?? desktopVersion)() : options.version!,
+    ))
 
   const earlyPair = new Map<string, Promise<ExecResult>>()
   const startupUrlsByReg = new WeakMap<object, Map<string, string>>()
@@ -198,7 +280,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       ctx.registry.clientPorts.push({ name: "t3", port: PORT })
       ctx.registry.sessionSources.push({ harness: "t3", command: "python3 /run/sbx/sessions.d/t3.py" })
     },
-    image: () => [{ id: "t3", order: 40, commands: [`RUN npm i -g t3${pinned() ? `@${pinned()}` : ""} && t3 --version`] }],
+    image: () => [buildT3ImageStep({ version: pinned(), stripClient, releaseBaseUrl })],
     sandbox: () => ({ env: { T3CODE_SERVER_BROWSER_SANDBOX: "0" } }),
     guest: (ctx) => ({
       env: {
@@ -206,6 +288,8 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
         SBX_T3_PROVIDERS: [...new Set(known(ctx).map((a) => providers[a.id]!))].join(" "),
         SBX_T3_LABEL: ctx.registry.network?.hostname(ctx.sandbox.name) ?? ctx.sandbox.name,
         SBX_WELCOME_THREADS: (options.welcomeThreads ?? true) ? "1" : "0",
+        SBX_T3_STRIP_CLIENT: stripClient ? "1" : "0",
+        ...(releaseBaseUrl !== DEFAULT_RELEASE_BASE_URL ? { SBX_T3_RELEASE_BASE_URL: releaseBaseUrl } : {}),
       },
       // For the first-boot threads: [{ name, provider, model? }].
       files: [
