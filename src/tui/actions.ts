@@ -5,6 +5,7 @@
  */
 import { type Field, NEW_PROVIDERS } from "../core/new-profile.ts"
 import type { Sandbox } from "../core/state.ts"
+import { parseTag, tagKey, tagsLine, tagsOf } from "../core/tags.ts"
 import type { ProfileInfo, Profiles } from "./state.ts"
 
 /** `yes`: a Yes/No choice, Yes first, so enter runs it. `destructive` shows it in the warning
@@ -68,6 +69,48 @@ const on = (subject: string, action: Omit<Action, "title">): Action => ({
   ...action,
   title: `${action.label.replace(/…$/, "")} · ${subject}`,
 })
+
+/** Tags as typed into one prompt: `KEY=VALUE` sets one, `-KEY` takes one away. */
+const typedTags = (text: string) => {
+  const words = text.split(/\s+/).filter(Boolean)
+  return { set: words.filter((word) => !word.startsWith("-")), remove: words.filter((word) => word.startsWith("-")).map((word) => word.slice(1)) }
+}
+/** Why what was typed is not that, in the CLI's own words; `removing`: `-KEY` is allowed. */
+const refuseTags = (removing: boolean) => (text: string) => {
+  const { set, remove } = typedTags(text)
+  try {
+    set.forEach(parseTag)
+    if (remove.length && !removing) throw new Error("a new sandbox has no tags to take away")
+    remove.forEach(tagKey)
+  } catch (cause) {
+    const said = cause instanceof Error ? cause.message : String(cause)
+    return `${said[0]!.toUpperCase()}${said.slice(1).replace(/ \(to take a tag away: --rm (.*)\)$/, removing ? " (to take a tag away: -$1)" : "")}.`
+  }
+  return undefined
+}
+
+const tag = (sandbox: Sandbox): Action => {
+  const has = tagsLine(tagsOf(sandbox.plugins.core?.tags))
+  return on(sandbox.name, {
+    id: "tags",
+    key: "m",
+    label: "Tags…",
+    effect: `Notes something on ${sandbox.name} as tags, or takes tags away; the others stay. ${has ? `It has: ${has}.` : "It has none."} Wakes nothing; in a shared profile the tags are everyone's.`,
+    confirm: { kind: "yes" },
+    asks: [
+      {
+        label: "Tags",
+        hint: "tags to set as KEY=VALUE and to take away as -KEY, separated by spaces",
+        pattern: /\S/,
+        refuse: refuseTags(true),
+      },
+    ],
+    command: ([text]) => {
+      const { set, remove } = typedTags(text ?? "")
+      return ["tag", sandbox.name, ...set, ...remove.flatMap((key) => ["--rm", key])]
+    },
+  })
+}
 
 const wake = (sandbox: Sandbox): Action =>
   on(sandbox.name, {
@@ -155,6 +198,7 @@ export const sandboxActions = (sandbox: Sandbox): Action[] => [
     confirm: { kind: "none" },
     command: () => ["plan", sandbox.name],
   }),
+  tag(sandbox),
   on(sandbox.name, {
     id: "remove",
     key: "x",
@@ -287,8 +331,14 @@ export const newSandbox = (profiles: Profiles, taken: ReadonlyArray<string>): Ac
         hint: "a branch to check out; empty takes the repo's default",
         pattern: /^\S*$/,
       },
+      {
+        label: "Tags",
+        hint: "tags to note on it as KEY=VALUE, separated by spaces; empty for none",
+        pattern: /^.*$/,
+        refuse: refuseTags(false),
+      },
     ],
-    command: ([name, profile, provider, repo, branch]) => [
+    command: ([name, profile, provider, repo, branch, tags]) => [
       "up",
       name!,
       "-p",
@@ -296,6 +346,7 @@ export const newSandbox = (profiles: Profiles, taken: ReadonlyArray<string>): Ac
       ...(provider ? ["--provider", provider] : []),
       ...(repo ? ["--repo", repo] : []),
       ...(branch ? ["--branch", branch] : []),
+      ...typedTags(tags ?? "").set.flatMap((one) => ["--tag", one]),
     ],
     creates: ([name]) => name!,
   }

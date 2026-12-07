@@ -285,6 +285,27 @@ describe("two people at the same sandbox", () => {
   const holding = (provider: FakeProvider, name: string, lock: { by: string; what: string; secondsAgo: number }) =>
     provider.registry.set(`lock/${name}`, JSON.stringify({ id: "other", by: lock.by, host: "laptop", what: lock.what, at: Date.now() / 1000 - lock.secondsAgo }))
 
+  test("tags are kept with the sandbox: what one sets, the other reads and adds to, asleep or awake", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    const bob = await person("bob", provider)
+    await alice.does((e) => e.up("api"))
+    expect(await alice.does((e) => e.tag("api", { team: "search", ticket: "ENG-812" }, []))).toEqual({ team: "search", ticket: "ENG-812" })
+    expect(entry(provider, "api")).toMatchObject({ by: "alice", sandbox: { rev: 2 } })
+    await alice.does((e) => e.sleep("api"))
+
+    // Bob's machine never saw it: his change is made on the store's version, not over it.
+    expect(await bob.does((e) => e.tag("api", { env: "dev" }, ["ticket"]))).toEqual({ env: "dev", team: "search" })
+    expect(provider.running()).toHaveLength(0)
+    await alice.does((e) => e.sync)
+    expect(alice.store.get("api")!.plugins.core!.tags).toEqual({ env: "dev", team: "search" })
+    expect(alice.store.get("api")).toMatchObject({ status: "asleep", owner: "alice" })
+
+    const many = Object.fromEntries(Array.from({ length: 49 }, (_, i) => [`k${i}`, ""]))
+    expect(await bob.refused((e) => e.tag("api", many, []))).toBe("api would have 51 tags; a sandbox has 50 at most")
+    expect(await bob.refused((e) => e.tag("nope", { a: "b" }, []))).toBe("no sandbox named nope")
+  })
+
   test("while one is changing it, the other is told who and what, and nothing happens", async () => {
     const provider = account()
     const alice = await person("alice", provider)

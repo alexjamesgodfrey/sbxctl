@@ -5,6 +5,7 @@
  */
 import { providersOf, type Root } from "./config.ts"
 import type { Sandbox } from "./state.ts"
+import { tagsOf, type Tags } from "./tags.ts"
 import { nextWake, scheduleOf } from "./wake.ts"
 
 export interface ResolvedProfile {
@@ -86,6 +87,8 @@ export interface SandboxReport {
   /** When it wakes by itself (`sbx wake`): a cron line in a time zone, a single time, or both;
    * `next` is the next of them. null: it only wakes when someone wakes it. */
   wake: WakeReport | null
+  /** What people and agents noted on it (`sbx tag`), as `{ key: value }`: any keys, sbxctl gives them no meaning. */
+  tags: Tags
 }
 
 export interface WakeReport {
@@ -127,4 +130,5 @@ export const sandboxReport = (sandbox: Sandbox): SandboxReport => ({
   wokeAt: iso(sandbox.wokeAt),
   sleptAt: iso(sandbox.sleptAt),
   wake: wakeReport(sandbox),
+  tags: tagsOf(sandbox.plugins.core?.tags),
 })

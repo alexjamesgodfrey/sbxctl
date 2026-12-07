@@ -105,9 +105,11 @@ instead, and one that a repo's config defines has `fromRepo`.
 (`dev` or `preview`), `repo`, `branch` (the one asked for with `--branch`; null means the repo's
 default), `workdir` (where its repo is, inside it), `owner`, `provider` (the name of the one it
 was made on and stays on; null for an old sandbox, which is on its profile's own), `createdAt`,
-`wokeAt` and `sleptAt` (ISO 8601, or null), and `wake`: null, or when it wakes by itself (`sbx
-wake`), as `{ cron, tz, at, next, last, error, by }`. `sbx up --json` and `sbx sleep --json` print
-the same record as `sandbox`.
+`wokeAt` and `sleptAt` (ISO 8601, or null), `wake`: null, or when it wakes by itself (`sbx
+wake`), as `{ cron, tz, at, next, last, error, by }`, and `tags`: what was noted on it with `sbx
+tag`, as `{ key: value }` (`{}` when nothing was). `sbx up --json` and `sbx sleep --json` print
+the same record as `sandbox`. `sbx ls --tag team=search --json` lists only the sandboxes with that
+tag, and `--tag team` those that have the key at all.
 `status` is one of:
 
 | status | meaning | what you can do |
@@ -130,10 +132,10 @@ command fails and says which there are.
 
 | command | what it does | JSON |
 | --- | --- | --- |
-| `sbx up NAME [--repo R] [--branch B] [--provider P] [--pair] [--no-open]` | create it, or wake it. `R` is `owner/name` on GitHub or a git URL; without it the profile's own repo, or none. `P`, for a new one only: which of the profile's providers it is made on, when the person said; without it the profile's own. Safe to run on one that is already awake | `--json`: `{ sandbox, urls }` once it is ready |
+| `sbx up NAME [--repo R] [--branch B] [--provider P] [--tag KEY=VALUE]... [--pair] [--no-open]` | create it, or wake it. `R` is `owner/name` on GitHub or a git URL; without it the profile's own repo, or none. `P`, for a new one only: which of the profile's providers it is made on, when the person said; without it the profile's own. Each `--tag` is set on it as `sbx tag` does, new or not. Safe to run on one that is already awake | `--json`: `{ sandbox, urls }` once it is ready |
 | `sbx sleep NAME` | snapshot it and stop it | `--json`: `{ sandbox }` |
 | `sbx rm NAME [MORE...] [--force] [--keep-snapshot]` | delete it for good. Refuses while T3 lists unarchived threads in it | `--json`: `{ removed }` |
-| `sbx ls [--local]` | every sandbox of every profile | `--json` |
+| `sbx ls [--tag KEY[=VALUE]]... [--local]` | every sandbox of every profile. With `--tag`: only those that have the tag `KEY`, or have it as `VALUE`; given several times, those that match them all | `--json` |
 | `sbx inspect NAME` | what runs in an awake one: boot state, the last setup run, T3 threads, Docker containers | `--json` |
 | `sbx activity NAME` | what is in use in it, and whether it would sleep now | `--json` |
 | `sbx url NAME` | where it and its published ports are reached | `--json` |
@@ -146,6 +148,8 @@ command fails and says which there are.
 | `sbx wake NAME --off` | take its schedule away | `--json`: `{ sandbox, wake: null }` |
 | `sbx wake NAME`, `sbx wake` | one sandbox's schedule; every sandbox with one. Never wakes anything: `sbx up NAME` wakes a sandbox now | `--json`: `{ sandbox, wake, acting }`; `{ wakes, profiles }`, each profile with `acting` and `lastRun` |
 | `sbx wake --due [-p PROFILE]` | wake the profile's sandboxes whose schedule says now. It is what a cron runs every minute, on a machine that is always on; not for a task | `--json`: `{ profile, outcomes }`, each `{ sandbox, outcome }` with `woken`, `awake`, `skipped`, `busy` or `failed` (and `error`). Exit 1 when one failed |
+| `sbx tag NAME KEY=VALUE... [--rm KEY]...` | note something on it as tags: any key (no spaces, no `=`), any one-line value, which may be empty; sbx gives them no meaning. Sets the ones given, takes away each `--rm KEY`, and leaves the others as they are. Use the keys the other sandboxes already have (`sbx ls --json`) before making up one, and say which you used. Works on a sleeping one too, wakes nothing, and costs nothing. In a shared profile the tags are everyone's: change the ones the person asked for, or your own | `--json`: `{ sandbox, tags }`, with all its tags afterwards |
+| `sbx tag NAME` | its tags | `--json`: `{ sandbox, tags }` |
 | `sbx preview [BRANCH] [--name N] [--pr N] [--provider P] [--pair] [--comment] [--no-open]` | a sandbox for one branch, at the head that is pushed | `--json`: `{ sandbox, urls, branch, head, pr }` |
 | `sbx preview ls` | the previews | `--json` |
 | `sbx preview rm NAME...`, `sbx preview rm --closed` | remove previews: the named ones, or those of closed pull requests | |
@@ -203,7 +207,7 @@ Every action of the terminal UI is one of the commands above.
 | --- | --- |
 | the list of sandboxes, `r` refresh | `sbx ls --json` |
 | `i` what runs in a sandbox | `sbx inspect NAME --json` |
-| `n` new sandbox (it asks which provider when the profile has several) | `sbx up NAME -p PROFILE [--provider P] [--repo R] [--branch B] --no-open` |
+| `n` new sandbox (it asks which provider when the profile has several, and for tags) | `sbx up NAME -p PROFILE [--provider P] [--repo R] [--branch B] [--tag KEY=VALUE]... --no-open` |
 | `w` wake, boot, or create again | `sbx up NAME --no-open` |
 | `s` sleep | `sbx sleep NAME` |
 | `p` add to this machine's apps again | `sbx pair NAME` |
@@ -211,6 +215,8 @@ Every action of the terminal UI is one of the commands above.
 | `l` logs | `sbx logs NAME` |
 | `u` activity | `sbx activity NAME --json` |
 | `a` plan | `sbx plan NAME --json` |
+| `m` tags: set some, take some away | `sbx tag NAME KEY=VALUE... [--rm KEY]...` |
+| `/` filter (by name, profile, repo or tag) | `sbx ls --tag KEY[=VALUE] --json` for the tag |
 | `x` remove, `f` remove anyway | `sbx rm NAME`, `sbx rm --force NAME` |
 | the list of profiles | `sbx profile ls --json` |
 | `N` new profile (on the profiles, or when there is none: provider first, Modal unless another is picked) | `sbx profile add NAME --provider P [--modal-profile P --environment E \| --ssh-key FILE \| --region R --aws-profile P] [--repo R]` |

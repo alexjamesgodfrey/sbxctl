@@ -24,6 +24,7 @@ import { originOf } from "./repo.ts"
 import { makeSharing, me } from "./shared.ts"
 import { stateStore } from "./state-provider.ts"
 import type { Kind, Sandbox, Store } from "./state.ts"
+import { MAX_TAGS, tagsOf, type Tags } from "./tags.ts"
 import { dueNow, scheduleOf, type WakeSchedule } from "./wake.ts"
 import { base, BASE_IMAGE, setupFiles } from "../plugins/base/index.ts"
 
@@ -115,6 +116,8 @@ export interface UpOptions {
   readonly branch?: string
   /** For a new sandbox: "preview" makes it one branch's preview (see `sbx preview`). */
   readonly kind?: Kind
+  /** Tags to set on it, new or not (tags.ts); the ones it has stay. */
+  readonly tags?: Tags
   /** Introduce the sandbox to clients again (it always happens on the first boot). */
   readonly pair?: boolean
   /** Open desktop apps; false prints links instead. */
@@ -557,6 +560,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const waking = (name: string, options: UpOptions) =>
       Effect.gen(function* () {
         let sandbox = store.get(name)
+        // Before anything is made or woken: with these it would have too many.
+        const tags = { ...tagsOf(sandbox?.plugins.core?.tags), ...options.tags }
+        if (options.tags && Object.keys(tags).length > MAX_TAGS) return yield* fail(`${name} would have ${Object.keys(tags).length} tags; a sandbox has ${MAX_TAGS} at most`)
         if (!sandbox) {
           const chosen = options.repo ?? settings.repo
           const repo = chosen ? repoUrl(chosen) : null
@@ -577,6 +583,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         } else if (scratchOf(sandbox) && !options.scratch) {
           return yield* fail(`${name} is a throwaway sandbox the ${scratchOf(sandbox)} plugin made, left over from a command that did not finish: remove it with \`sbx rm ${name} --force ${pctx.profile.flags}\``)
         }
+        if (options.tags && Object.keys(options.tags).length) notes(name).set({ tags })
         // A scratch sandbox is nobody's: it is in no one's apps, and no way in is printed.
         const unseen = scratchOf(sandbox) !== null
         const part = partOf(sandbox)
@@ -1086,6 +1093,25 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         )
         .pipe(Effect.map((kept) => kept ?? null))
 
+    // ------------------------------------------------------------ tags (tags.ts)
+
+    /** Set tags on a sandbox and take others away; the rest stay. Resolves to all it has afterwards. */
+    const tag = (name: string, set: Tags, remove: ReadonlyArray<string>): Effect.Effect<Tags, SbxError> =>
+      sharing
+        .exclusive(
+          name,
+          "tagging",
+          Effect.gen(function* () {
+            yield* need(name)
+            const next = { ...tagsOf(notes(name).get().tags), ...set }
+            for (const key of remove) delete next[key]
+            if (Object.keys(next).length > MAX_TAGS) return yield* fail(`${name} would have ${Object.keys(next).length} tags; a sandbox has ${MAX_TAGS} at most`)
+            notes(name).set({ tags: next })
+            return tagsOf(next)
+          }),
+        )
+        .pipe(Effect.map((kept) => kept ?? {}))
+
     /** Where the last run of `wakeDue` for the profile is noted, for everyone to read. */
     const runKey = `cron/${profile.name}/${provider.name}`
     const lastRun: Effect.Effect<WakeRun | null, SbxError> = profile.state
@@ -1216,7 +1242,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ),
     })
 
-    return { profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, setup, logs, run, inspect, check, activity, plan, doctor, finish, sync, schedule, wakeDue, lastRun }
+    return { profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, setup, logs, run, inspect, check, activity, plan, doctor, finish, sync, schedule, tag, wakeDue, lastRun }
   })
 
 export type Engine = Effect.Success<ReturnType<typeof makeEngine>>

@@ -591,10 +591,11 @@ starts a new one from the latest snapshot.
 
 | command | what happens |
 | --- | --- |
-| `sbx up NAME [-p P] [--repo URL] [--branch B] [--provider X]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app. `--provider`: which of the profile's [providers](#providers) it is made on, for a profile with several |
+| `sbx up NAME [-p P] [--repo URL] [--branch B] [--provider X] [--tag KEY=VALUE]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app. `--provider`: which of the profile's [providers](#providers) it is made on, for a profile with several. `--tag` (as often as needed): a tag to set on it, as `sbx tag` does |
 | `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for its previous instance to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
 | `sbx sleep NAME` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s) |
 | `sbx wake NAME [--cron "…"] [--at TIME] [--tz ZONE] [--off] [--json]` | when it [wakes by itself](#scheduled-wakes): on a cron line, once at a time, or (`--off`) never. Without those: its schedule; without NAME: every schedule. `sbx wake --due` wakes what is due now, and is what a cron runs every minute |
+| `sbx tag NAME [KEY=VALUE...] [--rm KEY] [--json]` | note something on it as tags: any keys, any values (`sbx tag api team=search ticket=ENG-812`). Sets the ones given, takes away each `--rm KEY` and leaves the rest; without either, prints its tags. `sbx ls` shows them, `sbx ls --json` has them as `tags`, and `sbx ls --tag team=search` (or `--tag team`, for any value) lists only the sandboxes that have it. In a [shared profile](#shared-sandboxes) they are kept with the sandbox, for everyone |
 | `sbx cron setup\|status\|rm [--json]` | the profile's [cron provider](#scheduled-wakes): what runs `sbx wake --due` every minute with nobody's machine on |
 | `sbx activity NAME [--json]` | what is in use in a running sandbox (each agent, T3, each terminal) and whether it would sleep now |
 | `sbx inspect NAME [--json]` | what runs in a running sandbox: the boot's state, the last setup run, T3's threads, Docker containers (the TUI's `i`) |
@@ -789,11 +790,11 @@ machine only, and only that machine's own cron can act on their schedules.
 type, shown before it runs, and its output streams into a run screen.
 
 - **Sandboxes** (home): grouped by profile, each with its status, and the details of the selected one
-  beside the list. `/` filters by name, profile or repo; `enter` opens one; `i` reads what runs in an
+  beside the list. `/` filters by name, profile, repo or tag; `enter` opens one; `i` reads what runs in an
   awake sandbox (boot state, the last setup run, T3 threads, Docker containers).
 - **Actions:** `w` wake, `s` sleep, `p` connect this machine's apps again, `t` run the setup scripts, `l` logs, `a` plan,
-  `x` remove (you type the name to confirm; `f` removes anyway once `sbx` refused), `n` new sandbox
-  (its name, profile, repo and branch, and in a profile with several providers, which one it is made on).
+  `m` tags (set some as `KEY=VALUE`, take some away as `-KEY`), `x` remove (you type the name to confirm; `f` removes anyway once `sbx` refused), `n` new sandbox
+  (its name, profile, repo, branch and tags, and in a profile with several providers, which one it is made on).
   A key acts only where it applies: a sleeping sandbox has no sleep.
 - **Profiles** (`tab`): the providers, plugins and sandboxes of each, and profiles that don't resolve with
   their error. `d` runs doctor.

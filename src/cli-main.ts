@@ -19,7 +19,8 @@ import { profilesOf, sandboxReport, wakeReport, type ProfileInfo } from "./core/
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
 import { earlierNames, MACHINE_ONLY, todaysName, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
 import { releaseHeld } from "./core/shared.ts"
-import { Store } from "./core/state.ts"
+import { Store, type Sandbox } from "./core/state.ts"
+import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
 import { checkZone, parseCron, parseWhen } from "./core/wake.ts"
 
 export interface CliParsed {
@@ -30,7 +31,7 @@ export interface CliParsed {
   rest: string[]
 }
 
-const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect", "wake"])
+const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect", "wake", "tag"])
 
 /**
  * Keep a config file as it was, beside it, before it is changed. Never over a copy that is
@@ -79,7 +80,7 @@ const withEngine = <A>(root: Root, store: Store, profileName: string, use: (engi
 const OPT_IN_COMMANDS: Readonly<Record<string, string>> = { image: "image.enabled", sessions: "sessions.enabled", browse: "browse.enabled" }
 
 /** The first positional argument, skipping options and the values of those that take one. */
-const VALUE_OPTIONS = new Set(["--repo", "--branch", "-n", "--cron", "--tz", "--at"])
+const VALUE_OPTIONS = new Set(["--repo", "--branch", "-n", "--cron", "--tz", "--at", "--rm", "--tag"])
 const firstPositional = (args: ReadonlyArray<string>): string | undefined => {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
@@ -444,14 +445,25 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       return 0
     }
     case "ls": {
-      const v = values({ local: { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ tag: { type: "string", multiple: true }, local: { type: "boolean" }, json: { type: "boolean" } }).values
+      // --tag KEY: it has that tag. --tag KEY=VALUE: and as that value. Several: all of them.
+      let wanted: Array<readonly [string, string | undefined]> = []
+      try {
+        wanted = (v.tag ?? []).map((one) => (one.includes("=") ? parseTag(one) : [tagKey(one), undefined]))
+      } catch (cause) {
+        throw fail(text(cause))
+      }
+      const has = (sandbox: Sandbox) => {
+        const { tags } = sandboxReport(sandbox)
+        return wanted.every(([key, value]) => Object.hasOwn(tags, key) && (value === undefined || tags[key] === value))
+      }
       if (!v.local) await checkAll()
       if (v.json) {
-        printJson({ sandboxes: store.all().map(sandboxReport) })
+        printJson({ sandboxes: store.all().filter(has).map(sandboxReport) })
         return 0
       }
       if (root.untrusted) say(`note: this repo's sandbox config (${root.untrusted.file}) is not trusted on this machine; \`${prog} trust\` to use it`)
-      const all = store.all()
+      const all = store.all().filter(has)
       const wide = Math.max(18, ...all.map((sandbox) => sandbox.name.length))
       // Which provider each is on, once a profile here has more than one to be on.
       const several = root.names.some((profileName) => {
@@ -462,11 +474,16 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         }
       })
       const on = (text: string) => (several ? ` ${text.padEnd(8)}` : "")
-      console.log(`${"NAME".padEnd(wide)} ${"PROFILE".padEnd(12)}${on("ON")} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} ${"BY".padEnd(10)} REPO`)
+      const repoOf = (sandbox: (typeof all)[number]) => `${sandbox.repo ?? "-"}${sandbox.kind === "preview" ? `  (preview of ${sandbox.branch})` : ""}`
+      // Their tags (`sbx tag`), once one of them has any.
+      const tagged = all.some((sandbox) => Object.keys(sandboxReport(sandbox).tags).length > 0)
+      const repoWide = Math.max(4, ...all.map((sandbox) => repoOf(sandbox).length))
+      const tags = (repo: string, text: string) => (tagged ? `${repo.padEnd(repoWide)}  ${text}`.trimEnd() : repo)
+      console.log(`${"NAME".padEnd(wide)} ${"PROFILE".padEnd(12)}${on("ON")} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} ${"BY".padEnd(10)} ${tags("REPO", "TAGS")}`)
       for (const sandbox of all) {
         const when = sandbox.status === "awake" ? sandbox.wokeAt : (sandbox.sleptAt ?? sandbox.createdAt)
-        const what = `${sandbox.repo ?? "-"}${sandbox.kind === "preview" ? `  (preview of ${sandbox.branch})` : ""}`
-        console.log(`${sandbox.name.padEnd(wide)} ${sandbox.profile.padEnd(12)}${on(sandboxReport(sandbox).provider ?? "-")} ${sandbox.status.padEnd(8)} ${since(when).padEnd(12)} ${(sandbox.owner || "-").padEnd(10)} ${what}`)
+        const report = sandboxReport(sandbox)
+        console.log(`${sandbox.name.padEnd(wide)} ${sandbox.profile.padEnd(12)}${on(report.provider ?? "-")} ${sandbox.status.padEnd(8)} ${since(when).padEnd(12)} ${(sandbox.owner || "-").padEnd(10)} ${tags(repoOf(sandbox), tagsLine(report.tags))}`)
       }
       return 0
     }
@@ -740,12 +757,19 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
 
   switch (command) {
     case "up": {
-      const v = values({ repo: { type: "string" }, branch: { type: "string" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string" }, branch: { type: "string" }, tag: { type: "string", multiple: true }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      let tags: Record<string, string> = {}
+      try {
+        tags = Object.fromEntries((v.tag ?? []).map(parseTag))
+      } catch (cause) {
+        throw fail(text(cause))
+      }
       await quietly(v.json, () =>
         engine((e) =>
           e.up(name(), {
             ...(v.repo ? { repo: v.repo } : {}),
             ...(v.branch ? { branch: v.branch } : {}),
+            ...(v.tag?.length ? { tags } : {}),
             pair: v.pair ?? false,
             open: !v["no-open"],
           }),
@@ -1116,6 +1140,34 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (report?.last) console.log(`  last acted on: ${when(report.last)}${report.error ? `; it failed: ${report.error}` : ""}`)
         if (run) console.log(`  \`${prog} wake --due\` last ran ${ago(run)}`)
       }
+      return 0
+    }
+    case "tag": {
+      const given = values({ rm: { type: "string", multiple: true }, json: { type: "boolean" } })
+      const [sandbox, ...pairs] = given.positionals
+      if (!sandbox) throw fail(`usage: ${prog} tag NAME [KEY=VALUE...] [--rm KEY] [--json]`)
+      let set: Record<string, string> = {}
+      const remove = given.values.rm ?? []
+      try {
+        set = Object.fromEntries(pairs.map(parseTag))
+        for (const key of remove) {
+          if (Object.hasOwn(set, tagKey(key))) throw new Error(`tag ${key} is both set and taken away: which is it?`)
+        }
+      } catch (cause) {
+        throw fail(text(cause))
+      }
+      const changing = pairs.length > 0 || remove.length > 0
+      // One this machine never saw may be a teammate's: read the shared ones first.
+      if (!store.get(sandbox)) await execute(withEngine(root, store, profileName, (e) => e.sync)).catch(() => {})
+      if (changing) await engine((e) => e.tag(sandbox, set, remove), providerFor(sandbox))
+      else await engine((e) => e.sync.pipe(Effect.andThen(Effect.sync(() => {}))), providerFor(sandbox))
+      const now_ = store.get(sandbox)
+      if (!now_) throw fail(`no sandbox named ${sandbox}`)
+      const { tags } = sandboxReport(now_)
+      const line = Object.keys(tags).length ? `${sandbox}: ${tagsLine(tags)}` : `${sandbox} has no tags (\`${prog} tag ${sandbox} KEY=VALUE\` gives it one)`
+      if (changing) say(line)
+      if (given.values.json) printJson({ sandbox, tags })
+      else if (!changing) console.log(line)
       return 0
     }
     case "cron": {

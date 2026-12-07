@@ -496,7 +496,7 @@ describe("the CLI, as an agent runs it", () => {
     // What follows the `--` of `run`, or its sandbox, is the sandbox's own.
     expect(sbx("run", "x", "--", "ls", "--help").stderr).toContain("no sandbox named x")
     // An option it does not have: the command's usage, not advice about dashes.
-    expect(sbx("ls", "--jsno").stderr).toBe("sbx: Unknown option '--jsno'\nusage: sbx ls [--local] [--json]\n  all sandboxes, every profile (shared ones: everyone's)\n")
+    expect(sbx("ls", "--jsno").stderr).toBe("sbx: Unknown option '--jsno'\nusage: sbx ls [--tag KEY[=VALUE]] [--local] [--json]\n  all sandboxes, every profile (shared ones: everyone's); with --tag only those that have the tag KEY, or have it as VALUE (several: all of them)\n")
   })
 
   test("a command that does not exist exits 2 and says what there is", () => {

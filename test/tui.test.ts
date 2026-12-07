@@ -160,12 +160,58 @@ describe("the filter", () => {
   })
 })
 
+describe("tags", () => {
+  /** The fake setup, with tags on web (asleep, the third of the list). */
+  const tagged = (): World => {
+    const world = fixtureWorld()
+    return { ...world, sandboxes: world.sandboxes.map((s) => (s.name === "web" ? { ...s, plugins: { ...s.plugins, core: { tags: { team: "search", ticket: "ENG-812" } } } } : s)) }
+  }
+  const on = (...steps: Keys) => renderScenario(keys(...steps), 120, 40, tagged())
+
+  test("are shown with the sandbox, and the filter finds it by them", async () => {
+    expect((await on(...ON.web)).text).toMatch(/Tags +team=search ticket=ENG-812/)
+    expect((await on(...ON.web)).text).not.toContain("core")
+    expect((await on()).text).toMatch(/Tags +— none/)
+    const found = await on("/", { type: "eng-812" })
+    expect(found.app.state.selected.sandbox).toBe("web")
+    expect(found.text).not.toContain("● api")
+  })
+
+  test("m sets the ones typed and takes away the ones with a dash, as `sbx tag` does", async () => {
+    const asked = await on(...ON.web, "m")
+    // Over two lines of the prompt.
+    expect(asked.text).toContain("It has: team=search")
+    expect(asked.text).toContain("ticket=ENG-812. Wakes nothing")
+    expect(asked.text).toContain("tags to set as KEY=VALUE and to take away as -KEY, separated by spaces")
+    const confirm = await on(...ON.web, "m", { type: "team=infra env=dev -ticket" }, "return")
+    expect(confirm.text).toContain("$ sbx tag web team=infra env=dev --rm ticket")
+    expect((await on(...ON.web, "m", { type: "team=infra env=dev -ticket" }, "return", "y", WAIT)).ran).toEqual([["tag", "web", "team=infra", "env=dev", "--rm", "ticket"]])
+    // One that has none, awake or not.
+    expect((await on("m")).text).toContain("It has none.")
+    expect((await on("m", { type: "-old" }, "return", "y", WAIT)).ran).toEqual([["tag", "api", "--rm", "old"]])
+  })
+
+  test("what is not a tag is turned down where it is typed, in the CLI's words", async () => {
+    const bare = await on("m", { type: "team" }, "return")
+    expect(bare.text).toContain('A tag is KEY=VALUE: "team" has no "=" (to take a tag away: -team).')
+    expect(bare.app.state.modal?.answers).toEqual([])
+    expect((await on("m", "return")).text).toContain("That is not tags to set as KEY=VALUE")
+  })
+
+  test("a new sandbox is asked for its tags, which go into its one command", async () => {
+    const made = await render(keys("n", { type: "billing" }, "return", "return", "return", "return", { type: "team=search ticket=ENG-9" }, "return", "y", WAIT))
+    expect(made.ran).toEqual([["up", "billing", "-p", "work", "--repo", "acme/api", "--tag", "team=search", "--tag", "ticket=ENG-9"]])
+    const refused = await render(keys("n", { type: "billing" }, "return", "return", "return", "return", { type: "-team" }, "return"))
+    expect(refused.text).toContain("A new sandbox has no tags to take away.")
+  })
+})
+
 describe("actions on a sandbox", () => {
   test("offer only what its status allows", () => {
-    expect(ids("api")).toEqual(["sleep", "pair", "setup", "logs", "activity", "plan", "remove"])
-    expect(ids("web")).toEqual(["wake", "plan", "remove"])
-    expect(ids("notes")).toEqual(["wake", "plan", "remove"])
-    expect(ids("render")).toEqual(["wake", "plan", "remove"])
+    expect(ids("api")).toEqual(["sleep", "pair", "setup", "logs", "activity", "plan", "tags", "remove"])
+    expect(ids("web")).toEqual(["wake", "plan", "tags", "remove"])
+    expect(ids("notes")).toEqual(["wake", "plan", "tags", "remove"])
+    expect(ids("render")).toEqual(["wake", "plan", "tags", "remove"])
   })
 
   test("are listed with their keys for the sandbox under the cursor", async () => {
@@ -332,7 +378,7 @@ describe("a new sandbox", () => {
   test("asks for a name and refuses one the CLI would", async () => {
     const { text } = await render("new-name")
     expect(text).toContain("Name: billing█")
-    expect(text).toContain("1 of 5")
+    expect(text).toContain("1 of 6")
     for (const bad of ["Billing", "-billing", "bill_ing", "a".repeat(32)]) {
       const refused = await render(keys("n", { type: bad }, "return"))
       expect(refused.text, bad).toContain("That is not a new name: lowercase letters, digits and dashes, 31 at most.")
@@ -370,30 +416,32 @@ describe("a new sandbox", () => {
     expect(text).toContain("$ sbx up billing -p work --repo acme/api --branch payments")
     expect(ran).toEqual([])
     expect((await render("new-confirm", ["y", WAIT])).ran).toEqual([["up", "billing", "-p", "work", "--repo", "acme/api", "--branch", "payments"]])
-    const bare = await render(keys("n", { type: "billing" }, "return", "up", "return", "return", "return", "y", WAIT))
+    const bare = await render(keys("n", { type: "billing" }, "return", "up", "return", "return", "return", "return", "y", WAIT))
     expect(bare.ran).toEqual([["up", "billing", "-p", "personal"]])
-    const typed = await render(keys("n", { type: "billing" }, "return", "up", "return", { type: "jdoe/billing" }, "return", "return", "y", WAIT))
+    const typed = await render(keys("n", { type: "billing" }, "return", "up", "return", { type: "jdoe/billing" }, "return", "return", "return", "y", WAIT))
     expect(typed.ran).toEqual([["up", "billing", "-p", "personal", "--repo", "jdoe/billing"]])
   })
 
   test("a repo emptied by hand is left out", async () => {
     const emptied = Array.from("acme/api", () => "backspace")
-    const { ran } = await render("new-repo", [...emptied, "return", "return", "y", WAIT])
+    const { ran } = await render("new-repo", [...emptied, "return", "return", "return", "y", WAIT])
     expect(ran).toEqual([["up", "billing", "-p", "work"]])
-    const edited = await render("new-repo", ["ctrl+u", { type: "acme/billing" }, "return", "return", "y", WAIT])
+    const edited = await render("new-repo", ["ctrl+u", { type: "acme/billing" }, "return", "return", "return", "y", WAIT])
     expect(edited.ran).toEqual([["up", "billing", "-p", "work", "--repo", "acme/billing"]])
   })
 
   test("esc goes back a question, keeping its answer, and out from the first", async () => {
-    const back = await render("new-confirm", ["escape"])
+    const tags = await render("new-confirm", ["escape"])
+    expect(tags.text).toContain("Tags: █")
+    const back = await render("new-confirm", ["escape", "escape"])
     expect(back.text).toContain("Branch: payments█")
-    const repo = await render("new-confirm", ["escape", "escape"])
+    const repo = await render("new-confirm", ["escape", "escape", "escape"])
     expect(repo.text).toContain("Repo: acme/api█")
-    const profile = await render("new-confirm", ["escape", "escape", "escape"])
+    const profile = await render("new-confirm", ["escape", "escape", "escape", "escape"])
     expect(profile.text).toContain("› (•) work")
-    const name = await render("new-confirm", ["escape", "escape", "escape", "escape"])
+    const name = await render("new-confirm", ["escape", "escape", "escape", "escape", "escape"])
     expect(name.text).toContain("Name: billing█")
-    const out = await render("new-confirm", ["escape", "escape", "escape", "escape", "escape", WAIT])
+    const out = await render("new-confirm", ["escape", "escape", "escape", "escape", "escape", "escape", WAIT])
     expect(out.app.state.modal).toBeNull()
     expect(out.ran).toEqual([])
   })
@@ -407,7 +455,7 @@ describe("a new sandbox", () => {
   test("is not offered when no profile resolves", () => {
     expect(newSandbox({ defaultProfile: "lab", profiles: [{ name: "lab", error: BROKEN }] }, [])).toBeUndefined()
     const action = newSandbox(profiles(), ["api"])!
-    expect(action.asks!.map((ask) => ask.label)).toEqual(["Name", "Profile", "Provider", "Repo", "Branch"])
+    expect(action.asks!.map((ask) => ask.label)).toEqual(["Name", "Profile", "Provider", "Repo", "Branch", "Tags"])
   })
 })
 
@@ -427,23 +475,23 @@ describe("a new sandbox in a profile with several providers", () => {
     expect(text).toContain("where it runs, and stays")
     expect(text).toContain("› (•) modal  Modal acme/dev · default")
     expect(text).toContain("( ) nitro  AWS Nitro sbx/sbx (us-west-2)")
-    expect(text).toContain("3 of 6")
+    expect(text).toContain("3 of 7")
     expect(app.state.modal?.answers).toEqual(["billing", "work"])
   })
 
   test("the one chosen goes into the command", async () => {
-    const chosen = await named("return", "down", "return", "return", "return")
+    const chosen = await named("return", "down", "return", "return", "return", "return")
     expect(chosen.text).toContain("$ sbx up billing -p work --provider nitro --repo acme/api")
-    expect((await named("return", "down", "return", "return", "return", "y", WAIT)).ran).toEqual([["up", "billing", "-p", "work", "--provider", "nitro", "--repo", "acme/api"]])
-    expect((await named("return", "return", "return", "return", "y", WAIT)).ran).toEqual([["up", "billing", "-p", "work", "--provider", "modal", "--repo", "acme/api"]])
+    expect((await named("return", "down", "return", "return", "return", "return", "y", WAIT)).ran).toEqual([["up", "billing", "-p", "work", "--provider", "nitro", "--repo", "acme/api"]])
+    expect((await named("return", "return", "return", "return", "return", "y", WAIT)).ran).toEqual([["up", "billing", "-p", "work", "--provider", "modal", "--repo", "acme/api"]])
   })
 
   test("a profile with one is not asked, on the way forward or back", async () => {
     const repo = await named("up", "return")
     expect(repo.text).toContain("Repo: █")
-    expect(repo.text).toContain("3 of 5")
+    expect(repo.text).toContain("3 of 6")
     expect((await named("up", "return", "escape")).text).toContain("› (•) personal")
-    expect((await named("up", "return", "return", "return", "y", WAIT)).ran).toEqual([["up", "billing", "-p", "personal"]])
+    expect((await named("up", "return", "return", "return", "return", "y", WAIT)).ran).toEqual([["up", "billing", "-p", "personal"]])
   })
 
   test("esc from the repo comes back to it, keeping the choice", async () => {
