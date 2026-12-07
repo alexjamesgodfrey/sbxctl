@@ -7,7 +7,7 @@
  * sandbox itself (its name, repo and snapshots) is the engine's to keep, in state.ts.
  */
 import { Context, Data, type Effect, type Layer } from "effect"
-import type { Capability, ExecResult, Finding, ImageSpec, SandboxSpec } from "./plugin.ts"
+import type { Capability, ExecResult, Finding, ImageSpec, PluginCommand, SandboxSpec } from "./plugin.ts"
 
 /** A failure with a message meant for the person running the command. */
 export class SbxError extends Data.TaggedError("SbxError")<{ readonly message: string; readonly cause?: unknown }> {}
@@ -130,6 +130,12 @@ export interface ProviderDefinition {
    * "secret team/dev/modal in AWS Secrets Manager (us-west-2)". */
   readonly credentials?: string
   readonly layer: Layer.Layer<SandboxProvider, SbxError>
+  /**
+   * Commands this provider adds to `sbx` in a profile that has it, for what only it can do and
+   * no plugin could ask of every provider (nitro's `sbx reserve`). They are a plugin's commands
+   * in every way but where they come from, and run on this provider.
+   */
+  readonly commands?: ReadonlyArray<PluginCommand>
 }
 
 export const fail = (message: string, cause?: unknown) => new SbxError({ message, cause })

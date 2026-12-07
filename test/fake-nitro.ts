@@ -2,7 +2,8 @@
  * An AWS account and an EKS cluster in memory, for testing `src/providers/nitro`: the `aws`,
  * `kubectl` and `docker` commands the provider runs are answered here. It starts as the
  * recommended setup leaves an account: cluster `sbx`, namespace `sbx`, the classes, the sidecars'
- * service account and the image repository. A test takes a piece away to see what is said.
+ * service account, the priority class for held room and the image repository. A test takes a
+ * piece away to see what is said.
  */
 import { readFileSync } from "node:fs"
 import type { RunResult } from "../src/core/host.ts"
@@ -43,8 +44,9 @@ const flag = (args: ReadonlyArray<string>, name: string): string | undefined => 
 const KINDS: Record<string, string> = {
   pod: "pod", pods: "pod", pvc: "pvc", persistentvolumeclaim: "pvc", service: "service", secret: "secret", configmap: "configmap",
   networkpolicy: "networkpolicy", namespace: "namespace", "nodepools.karpenter.sh": "nodepool", nodepool: "nodepool", runtimeclass: "runtimeclass", storageclass: "storageclass", serviceaccount: "serviceaccount",
+  priorityclass: "priorityclass",
 }
-const CLUSTER_WIDE = new Set(["namespace", "runtimeclass", "storageclass", "nodepool"])
+const CLUSTER_WIDE = new Set(["namespace", "runtimeclass", "storageclass", "nodepool", "priorityclass"])
 
 export const fakeNitro = (): FakeNitro => {
   const account = "123456789012"
@@ -62,6 +64,7 @@ export const fakeNitro = (): FakeNitro => {
   put({ kind: "RuntimeClass", metadata: { name: "isolated-sandbox" } })
   put({ kind: "StorageClass", metadata: { name: "sbx" }, provisioner: "ebs.csi.eks.amazonaws.com" })
   put({ kind: "ServiceAccount", metadata: { name: "sbx-sidecar", namespace: "sbx" } })
+  put({ kind: "PriorityClass", metadata: { name: "sbx-reserve" }, value: -10, preemptionPolicy: "Never" })
   put({ kind: "ConfigMap", metadata: { name: "amazon-vpc-cni", namespace: "kube-system" }, data: { "enable-network-policy-controller": "true" } })
   const pool = (name: string, arch: string, more: KubeObject = {}) =>
     put({ kind: "NodePool", metadata: { name }, spec: { ...more, template: { spec: { requirements: [{ key: "kubernetes.io/arch", operator: "In", values: [arch] }] } } } })
@@ -183,15 +186,19 @@ export const fakeNitro = (): FakeNitro => {
       else args.push(raw[i]!)
     }
     const [op] = args
-    const selector = flag(args, "-l")?.split("=")
+    // `-l a=b,c=d`: every one of them.
+    const selector = flag(args, "-l")?.split(",").map((pair) => pair.split("=") as [string, string])
     const matching = (kind: string) =>
-      [...objects.entries()].filter(([k, o]) => k.startsWith(`${kind}/${CLUSTER_WIDE.has(kind) ? "" : ns}/`) && (!selector || o.metadata?.labels?.[selector[0]!] === selector[1]))
+      [...objects.entries()].filter(([k, o]) => k.startsWith(`${kind}/${CLUSTER_WIDE.has(kind) ? "" : ns}/`) && (!selector || selector.every(([label, value]) => o.metadata?.labels?.[label] === value)))
     const notFound = (kind: string, name: string) => err(`Error from server (NotFound): ${kind} "${name}" not found`)
 
     if (op === "apply") {
       const given = JSON.parse(input ?? "{}") as KubeObject
       for (const object of (given.kind === "List" ? given.items : [given]) as KubeObject[]) {
         if (object.kind === "PersistentVolumeClaim" && !state.the("storageclass", object.spec.storageClassName)) return err(`storageclass "${object.spec.storageClassName}" not found`)
+        if (object.kind === "Pod" && object.spec.priorityClassName && !state.the("priorityclass", object.spec.priorityClassName)) {
+          return err(`Error from server (Forbidden): pods "${object.metadata.name}" is forbidden: no PriorityClass with name ${object.spec.priorityClassName} was found`)
+        }
         if (object.kind === "Pod") object.status = { phase: state.newPodPhase, podIP: `10.77.0.${++seq}`, containerStatuses: [{ state: state.newPodPhase === "Running" ? { running: {} } : {} }] }
         if (object.kind === "Pod") object.metadata.creationTimestamp ??= new Date().toISOString()
         if (object.kind === "Service") object.spec.clusterIP = `172.20.0.${++seq}`
@@ -215,9 +222,11 @@ export const fakeNitro = (): FakeNitro => {
     if (op === "delete") {
       const kinds = args[1]!.split(",").map((k) => KINDS[k.toLowerCase()] ?? k.toLowerCase())
       if (kinds.includes("pod") && state.deleteFails) return err(state.deleteFails)
+      // The names given: what stands between the kind and the first option.
+      const named = args.slice(2, args.findIndex((arg, i) => i >= 2 && arg.startsWith("-")) < 0 ? undefined : args.findIndex((arg, i) => i >= 2 && arg.startsWith("-")))
       for (const kind of kinds) {
         if (selector) for (const [k] of matching(kind)) objects.delete(k)
-        else if (!objects.delete(key(kind, args[2]!, ns)) && !args.includes("--ignore-not-found")) return notFound(kind, args[2]!)
+        else for (const name of named) if (!objects.delete(key(kind, name, ns)) && !args.includes("--ignore-not-found")) return notFound(kind, name)
       }
       return ok("deleted\n")
     }

@@ -1026,6 +1026,12 @@ Things to know:
   its client there).
 - **The image must be able to run the runner**: `bash`, `base64` and the usual coreutils, which the base
   image has.
+- **A provider can add commands**: `commands` on the `ProviderDefinition`, written as a
+  [plugin's commands](#plugin-commands) are. They are for what only this provider can do, and no
+  plugin could ask of every provider: the nitro provider's `sbx reserve` holds nodes on its cluster
+  ahead of time. They are listed with the profile's other commands, run on this provider (and
+  refuse another `--provider`), and get the same context, under the provider's name. Leave them
+  out of a profile that did not ask for them, as nitro does unless `reserve` says how much.
 - **Use it** from `sbxctl.config.ts`: `provider: myCloud({ region: "…" })`. `config.toml` profiles are
   always Modal.
 - **Effect** is imported by the provider itself, so a provider outside the sbxctl repository needs

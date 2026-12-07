@@ -537,7 +537,18 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       (await transport.exec("docker", ["info", "--format", "{{.ServerVersion}}"], { timeoutMs: 20_000 })).code === 0
         ? { level: "ok", label: "Docker, to build sandbox images on this machine" }
         : { level: "fix", label: "Docker", fix: "start Docker: a sandbox image is built on this machine the first time it is used" }
+    // Only for a profile that holds room ahead of time (`sbx reserve`): what lets a sandbox take that room.
+    const reserving = async (): Promise<Finding[]> => {
+      if (!config.reserve) return []
+      const label = `priority class ${config.reservePriorityClass}, for sbx reserve`
+      const found = await kubectl(["get", "priorityclass", config.reservePriorityClass, "-o", "name"], { namespaced: false })
+      if (found.code === 0) return [{ level: "ok", label }]
+      return /NotFound|not found/i.test(found.stderr)
+        ? [{ level: "fix", label, fix: `this cluster's setup does not have it, so \`sbx reserve\` cannot hold room: infra/nitro in sbxctl's repository makes it. Or turn reserving off: [nitro] reserve = 0` }]
+        : [{ level: "info", label: `${label}: could not look (${lastLine(found.stderr).slice(0, 120)})` }]
+    }
     findings.push(
+      ...(await reserving()),
       ...(await Promise.all([
         piece(`runtime class ${config.runtimeClass}`, "runtime_class", ["runtimeclass", config.runtimeClass], false),
         piece(`storage class ${config.storageClass}`, "storage_class", ["storageclass", config.storageClass], false),
@@ -551,7 +562,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     return findings
   }
 
-  return { create, find, alive, snapshot, stop, removeDisk, exitSnapshot, deleteSnapshot, identity, doctor, execIn, waitRunning, forward, sidecarPod: (pod: string, sidecar: string) => `${pod}-${k8sName(sidecar)}` }
+  return { create, find, alive, snapshot, stop, removeDisk, exitSnapshot, deleteSnapshot, identity, doctor, execIn, waitRunning, forward, kubectl, apply, sidecarPod: (pod: string, sidecar: string) => `${pod}-${k8sName(sidecar)}` }
 }
 
 export type Cluster = ReturnType<typeof createCluster>

@@ -41,6 +41,11 @@ export interface NitroOptions {
    * signed in with the AWS credential. */
   readonly kubeconfig?: string
   readonly kubeContext?: string
+  /**
+   * `sbx reserve`: how many sandboxes' worth of room on the cluster the profile's people may
+   * hold ahead of time, in all. 0, the default: none, and there is no `sbx reserve`.
+   */
+  readonly reserve?: number
 }
 
 export interface NitroConfig {
@@ -59,6 +64,10 @@ export interface NitroConfig {
   readonly platform: string
   readonly kubeconfig?: string
   readonly kubeContext?: string
+  /** The most room `sbx reserve` may hold for the profile, in sandboxes. 0: it is off. */
+  readonly reserve: number
+  /** The PriorityClass of what holds that room: lower than a sandbox's, so a sandbox takes its place. */
+  readonly reservePriorityClass: string
   readonly description: string
 }
 
@@ -84,6 +93,8 @@ export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => 
   if (!/^linux\/(amd64|arm64)$/.test(platform)) refuse(`platform is "linux/amd64" or "linux/arm64", not ${JSON.stringify(platform)}`)
   const cluster = options.cluster || "sbx"
   const namespace = named("namespace", options.namespace, app)
+  const reserve = options.reserve ?? 0
+  if (!Number.isInteger(reserve) || reserve < 0) refuse(`reserve is how many sandboxes' worth of room may be held ahead of time, 0 or more, not ${JSON.stringify(options.reserve)}`)
   return {
     region,
     ...(options.awsProfile ? { awsProfile: options.awsProfile } : {}),
@@ -99,6 +110,8 @@ export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => 
     platform,
     ...(options.kubeconfig ? { kubeconfig: options.kubeconfig } : {}),
     ...(options.kubeContext ? { kubeContext: options.kubeContext } : {}),
+    reserve,
+    reservePriorityClass: `${prefix}-reserve`,
     description: `AWS Nitro ${cluster}/${namespace} (${region})`,
   }
 }

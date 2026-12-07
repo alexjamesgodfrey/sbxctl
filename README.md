@@ -1767,7 +1767,7 @@ region = "us-west-2"
 
 | | On AWS Nitro |
 | --- | --- |
-| `sbx up` of a new sandbox | a pod on a new encrypted EBS volume, in about half a minute on the node the setup keeps on. Its image is built with Docker on this machine and pushed to ECR, once per image. When that node is full, the next sandbox waits a minute or two for another |
+| `sbx up` of a new sandbox | a pod on a new encrypted EBS volume, in about half a minute on the node the setup keeps on. Its image is built with Docker on this machine and pushed to ECR, once per image. When that node is full, the next sandbox waits a minute or two for another, unless room was [held ahead of time](#aws-nitro-sandboxes) (`sbx reserve`) |
 | `sbx sleep`, and a sandbox sleeping by itself | the pod is removed and the volume stays, in under ten seconds: a sleeping sandbox costs its volume |
 | `sbx up` of one that sleeps | a new pod on the same volume, in about twenty seconds |
 | `sbx rm` | the volume is removed, with everything else of the sandbox |
@@ -1788,6 +1788,33 @@ Credentials stay outside the sandbox the same way as on Modal:
 - **Secrets** are kept in the account, in Secrets Manager (`sbx/secret/…`).
 - **SSH**: a sandbox has no address on the internet, and the setup has no load balancer. `sbx ssh` and
   the forwarder go through `kubectl port-forward`, signed in to the cluster as you.
+
+**Holding room ahead of time.** When the nodes that are up are full, a new sandbox waits about two
+minutes: for a node to come, and for that node to pull the sandbox image. For a batch of sandboxes
+that should not each wait, a profile can hold room first. It is off unless the profile says how
+much may be held, in sandboxes:
+
+```toml
+[profiles.work.nitro]
+region = "us-west-2"
+reserve = 8                      # at most 8 sandboxes' worth of room held at once; 0, the default: none
+```
+
+```sh
+sbx reserve --count 6 --ttl 1h --wait     # nodes that are up and have the profile's image; prints the reservation's id
+sbx reserve ls                            # what is held, by whom, how much of it is ready, until when
+sbx up job-1                              # takes one slot's place, in about the time it takes on a free node
+sbx reserve rm ID                         # let it go before its time (--all: every one you made)
+```
+
+A slot is a pod that asks for what one sandbox and the pods next to it ask for, runs the profile's
+image and does nothing, at a priority below every sandbox's. So the cluster ends a slot to make
+room for a sandbox, whoever makes that sandbox, and `sbx up` does nothing different. Held room
+costs what its nodes cost, which is why it always has an end (`--ttl`, 30 minutes unless said, 12
+hours at most): the cluster ends a slot at its time whether or not your machine is still there.
+`--no-image` holds the nodes without the image. The setup has to have the priority class for it
+(the recommended one does, and `sbx doctor` says when a cluster lacks it). It is the nitro
+provider's own: no other provider has `sbx reserve`.
 
 The machine that runs sbx needs `aws`, `kubectl`, `docker` (to build images) and `openssl`. Images are
 built for `linux/arm64`, which an Apple Silicon machine does without emulation; `platform =

@@ -441,6 +441,186 @@ describe("sbx doctor on a setup", () => {
   })
 })
 
+// ---------------------------------------------------------------- room held ahead of time
+
+describe("room held ahead of time (sbx reserve)", () => {
+  /** The provider of a profile that may hold room for `reserve` sandboxes, its commands, and a way to run one. */
+  const holding = (reserve = 4, fake: FakeNitro = fakeNitro()) => {
+    const def = nitroWith({ ...REGION, reserve }, { transport: fake.transport })
+    const printed: string[] = []
+    const ctx = { profile: { name: "work", flags: "-p work" }, settings: { cpu: 4, memoryMiB: 8192 }, imageSpec: () => IMAGE, say: (message: string) => void said.push(message) }
+    const sbx = async (name: string, values: Record<string, unknown> = {}, positionals: string[] = []) => {
+      const log = spyOn(console, "log").mockImplementation((line?: unknown) => void printed.push(String(line)))
+      try {
+        await def.commands!.find((c) => c.name === name)!.run(ctx as never, { values, positionals })
+      } finally {
+        log.mockRestore()
+      }
+      return printed.splice(0).join("\n")
+    }
+    const failing = (name: string, values: Record<string, unknown> = {}, positionals: string[] = []) => sbx(name, values, positionals).then(() => "it went through", (e: Error) => e.message)
+    return { fake, def, sbx, failing, slots: () => fake.names("pod").filter((name) => name.startsWith("hold-")) }
+  }
+
+  test("is the provider's own, and only in a profile that says how much may be held", () => {
+    expect(nitroWith(REGION, { transport: fakeNitro().transport }).commands).toBeUndefined()
+    expect(holding().def.commands!.map((c) => c.name)).toEqual(["reserve", "reserve ls", "reserve rm"])
+    // From config.toml: one number, off at 0.
+    const profile = (nitro: Record<string, unknown>) => profileInput("work", layered({ profiles: { work: { nitro: { region: "us-west-2", ...nitro }, ssh: { enabled: true } } } }, "work"))
+    expect(profile({}).provider!.commands).toBeUndefined()
+    expect(profile({ reserve: 3 }).provider!.commands!.map((c) => c.name)).toContain("reserve")
+    expect(() => profile({ reserve: true })).toThrow("reserve is how many sandboxes' worth of room may be held ahead of time")
+    expect(() => resolveNitroOptions({ ...REGION, reserve: -1 })).toThrow("0 or more")
+  })
+
+  test("a slot asks for what a sandbox and the pods next to it ask for, runs its image, yields to a sandbox, and ends by itself", async () => {
+    const { fake, sbx, slots } = holding()
+    const made = JSON.parse(await sbx("reserve", { count: "2", ttl: "1h", json: true }))
+    expect(made).toMatchObject({ profile: "work", slots: 2, cpu: 4.5, memoryMiB: 9216, ttlSeconds: 3600, max: 4 })
+    expect(made.id).toMatch(/^[0-9a-f]{6}$/)
+    expect(slots()).toEqual([`hold-${made.id}-1`, `hold-${made.id}-2`])
+    const pod = fake.the("pod", `hold-${made.id}-1`)!
+    expect(pod.spec).toMatchObject({
+      runtimeClassName: "isolated-sandbox",
+      nodeSelector: { "kubernetes.io/arch": "arm64" },
+      priorityClassName: "sbx-reserve",
+      restartPolicy: "Never",
+      activeDeadlineSeconds: 3600,
+      automountServiceAccountToken: false,
+    })
+    expect(pod.spec.containers).toEqual([
+      { name: "hold", image: `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`, command: ["sleep", "infinity"], resources: { requests: { cpu: "4500m", memory: "9216Mi" }, limits: { cpu: "4500m", memory: "9216Mi" } } },
+    ])
+    expect(pod.metadata.labels).toMatchObject({ "sbxctl.dev/role": "reservation", "sbxctl.dev/reservation": made.id, "sbxctl.dev/profile": "work" })
+    // No disk, nothing next to it, and nothing a sandbox's own pods are found by.
+    expect(pod.metadata.labels["sbxctl.dev/sandbox"]).toBeUndefined()
+    expect(fake.names("pvc")).toEqual([])
+    expect(fake.names("service")).toEqual([])
+    // The profile's image was built for it, as for a sandbox.
+    expect(fake.dockerBuilds).toHaveLength(1)
+    expect(said.join("\n")).toContain("holding room for 2 sandboxes of profile work")
+    expect(said.join("\n")).toContain(`sbx reserve rm ${made.id} -p work`)
+  })
+
+  test("without the image it holds the nodes only, and builds nothing", async () => {
+    const { fake, sbx, slots } = holding()
+    const id = await sbx("reserve", { count: "1", "no-image": true })
+    expect(id).toMatch(/^[0-9a-f]{6}$/)
+    expect(fake.the("pod", slots()[0]!)!.spec.containers[0].image).toBe("public.ecr.aws/docker/library/python:3.12-slim-bookworm")
+    expect(fake.the("pod", slots()[0]!)!.spec.activeDeadlineSeconds).toBe(1800)
+    expect(fake.dockerBuilds).toEqual([])
+  })
+
+  test("no more is held than the profile may, whoever holds it, and never without an end", async () => {
+    const { sbx, failing, slots } = holding(3)
+    await sbx("reserve", { count: "2", "no-image": true })
+    expect(await failing("reserve", { count: "2", "no-image": true })).toBe("profile work may hold room for 3 sandboxes in all ([nitro] reserve), and 2 are held already (`sbx reserve ls`): 2 more is too many")
+    expect(slots()).toHaveLength(2)
+    await sbx("reserve", { count: "1", "no-image": true })
+    expect(slots()).toHaveLength(3)
+    expect(await failing("reserve", {})).toContain("--count is how many sandboxes to hold room for")
+    expect(await failing("reserve", { count: "0" })).toContain("--count is how many")
+    expect(await failing("reserve", { count: "1" }, ["now"])).toContain("usage: sbx reserve --count N")
+    expect(await failing("reserve", { count: "1", ttl: "forever" })).toContain("like 30m or 2h")
+    expect(await failing("reserve", { count: "1", ttl: "13h" })).toContain("between 1m and 12h")
+    expect(await failing("reserve", { count: "1", ttl: "30s" })).toContain("between 1m and 12h")
+  })
+
+  test("another profile's room is not this one's: not counted, not listed, not let go", async () => {
+    const fake = fakeNitro()
+    const work = holding(2, fake)
+    await work.sbx("reserve", { count: "2", "no-image": true })
+    const other = nitroWith({ ...REGION, reserve: 2 }, { transport: fake.transport })
+    const printed: string[] = []
+    const log = spyOn(console, "log").mockImplementation((line?: unknown) => void printed.push(String(line)))
+    try {
+      const ctx = { profile: { name: "lab", flags: "-p lab" }, settings: { cpu: 2, memoryMiB: 4096 }, imageSpec: () => IMAGE, say: () => {} }
+      await other.commands!.find((c) => c.name === "reserve")!.run(ctx as never, { values: { count: "2", "no-image": true }, positionals: [] })
+      await other.commands!.find((c) => c.name === "reserve ls")!.run(ctx as never, { values: { json: true }, positionals: [] })
+    } finally {
+      log.mockRestore()
+    }
+    expect(JSON.parse(printed.at(-1)!)).toMatchObject({ profile: "lab", held: 2, reservations: [{ slots: 2, cpu: 2.5, memoryMiB: 5120 }] })
+    expect(work.slots()).toHaveLength(4)
+  })
+
+  test("ls says what is left and ready; a slot a sandbox took or whose time came is no longer held", async () => {
+    const { fake, sbx, slots } = holding()
+    const made = JSON.parse(await sbx("reserve", { count: "3", "no-image": true, json: true }))
+    expect(JSON.parse(await sbx("reserve ls", { json: true }))).toEqual({
+      profile: "work",
+      max: 4,
+      held: 3,
+      reservations: [{ id: made.id, by: expect.any(String), slots: 3, ready: 3, expires: made.expires, cpu: 4.5, memoryMiB: 9216, image: "public.ecr.aws/docker/library/python:3.12-slim-bookworm" }],
+    })
+    // The cluster gives a size back as it likes to write it.
+    fake.the("pod", slots()[0]!)!.spec.containers[0].resources.requests = { cpu: "4500m", memory: "9Gi" }
+    expect(JSON.parse(await sbx("reserve ls", { json: true })).reservations[0]).toMatchObject({ cpu: 4.5, memoryMiB: 9216 })
+    // A sandbox took the first one's place (the cluster removed it), the second's time came, the third still waits for a node.
+    fake.objects.delete(`pod/sbx/hold-${made.id}-1`)
+    fake.the("pod", `hold-${made.id}-2`)!.status = { phase: "Failed", reason: "DeadlineExceeded" }
+    fake.the("pod", `hold-${made.id}-3`)!.status = { phase: "Pending" }
+    expect(JSON.parse(await sbx("reserve ls", { json: true }))).toMatchObject({ held: 1, reservations: [{ id: made.id, slots: 1, ready: 0 }] })
+    // What ended is gone from the cluster too.
+    expect(slots()).toEqual([`hold-${made.id}-3`])
+    expect(await sbx("reserve ls")).toContain("1 of 4 held")
+    fake.objects.delete(`pod/sbx/hold-${made.id}-3`)
+    expect(await sbx("reserve ls")).toBe("no room is held for profile work (it may hold 4: sbx reserve --count N)")
+  })
+
+  test("--wait waits for the nodes and the image, and says how far it is", async () => {
+    const { fake, sbx } = holding()
+    fake.newPodPhase = "Pending"
+    const sleeps: number[] = []
+    const sleep = fake.transport.sleep
+    ;(fake.transport as { sleep: NitroTransport["sleep"] }).sleep = async (ms) => {
+      sleeps.push(ms)
+      // A node comes for one after the first look, for the other after the second.
+      const waiting = fake.names("pod").filter((name) => fake.the("pod", name)!.status.phase === "Pending")
+      if (waiting[0]) fake.the("pod", waiting[0])!.status = { phase: "Running" }
+      return sleep(ms)
+    }
+    const made = JSON.parse(await sbx("reserve", { count: "2", "no-image": true, wait: true, json: true }))
+    expect(made).toMatchObject({ slots: 2, ready: 2 })
+    expect(sleeps.length).toBe(2)
+    expect(said.filter((line) => / of 2 ready/.test(line))).toEqual(["0 of 2 ready: the rest wait for a node, or for the image on it", "1 of 2 ready: the rest wait for a node, or for the image on it"])
+    expect(said.join("\n")).toContain("all 2 ready after")
+  })
+
+  test("rm lets go what is named, or all that this person made, and nothing else", async () => {
+    const { fake, sbx, failing, slots } = holding()
+    const first = await sbx("reserve", { count: "1", "no-image": true })
+    const second = await sbx("reserve", { count: "2", "no-image": true })
+    // A teammate's, in the same profile.
+    for (const name of slots().filter((slot) => slot.startsWith(`hold-${second}-`))) fake.the("pod", name)!.metadata.labels["sbxctl.dev/owner"] = "dana"
+    expect(await failing("reserve rm", {}, [])).toContain("usage: sbx reserve rm ID...")
+    expect(await failing("reserve rm", { all: true }, [first])).toContain("usage: sbx reserve rm ID...")
+    expect(await failing("reserve rm", {}, ["nope"])).toBe(`profile work holds no reservation nope (it holds ${first}, ${second})`)
+    expect(JSON.parse(await sbx("reserve rm", { all: true, json: true }))).toEqual({ profile: "work", removed: [first], slots: 1 })
+    expect(slots()).toEqual([`hold-${second}-1`, `hold-${second}-2`])
+    expect(JSON.parse(await sbx("reserve rm", { json: true }, [second]))).toEqual({ profile: "work", removed: [second], slots: 2 })
+    expect(slots()).toEqual([])
+    await sbx("reserve rm", { all: true })
+    expect(said.at(-1)).toBe("you hold no room")
+  })
+
+  test("a cluster whose setup has no priority class for it says so, in doctor and when asked to hold room", async () => {
+    const fake = fakeNitro()
+    fake.objects.delete("priorityclass//sbx-reserve")
+    const { def, failing, slots } = holding(2, fake)
+    expect(await failing("reserve", { count: "1", "no-image": true })).toContain("AWS Nitro sbx/sbx (us-west-2) has no priority class sbx-reserve, which is what lets a sandbox take held room: its setup makes it")
+    expect(slots()).toEqual([])
+    const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+    const findings = await run(service.doctor!)
+    expect(findings.find((f) => f.label.includes("sbx-reserve"))).toMatchObject({ level: "fix", fix: expect.stringContaining("[nitro] reserve = 0") })
+    // With it, doctor says so; and a profile that holds no room is told nothing of it.
+    const there = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(holding(2).def.layer)))
+    expect((await run(there.doctor!)).map((f) => `${f.level} ${f.label}`)).toContain("ok priority class sbx-reserve, for sbx reserve")
+    const off = await makeService()
+    expect((await run(off.service.doctor!)).some((f) => f.label.includes("reserve"))).toBe(false)
+  })
+})
+
 // ---------------------------------------------------------------- the engine on top
 
 const realClock = await Effect.runPromise(Effect.clockWith((clock) => Effect.succeed(clock)))

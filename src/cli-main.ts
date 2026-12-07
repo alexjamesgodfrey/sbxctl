@@ -8,10 +8,10 @@ import { parseArgs } from "node:util"
 import { Cause, Effect, Exit } from "effect"
 import { COMMANDS, commandLine } from "./commands.ts"
 import { checkConfig, configPaths, meant, meantSetting } from "./core/check.ts"
-import { loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type Root } from "./core/config.ts"
+import { loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type ProfileConfig, type Root } from "./core/config.ts"
 import { makeEngine, type Engine, type WakeOutcome, type WakeRun } from "./core/engine.ts"
 import { CONFIG_DIR, duration, repoUrl, say } from "./core/host.ts"
-import type { Finding, PluginCommand } from "./core/plugin.ts"
+import type { Finding, PluginCommand, SandboxPlugin } from "./core/plugin.ts"
 import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
@@ -76,8 +76,22 @@ const withEngine = <A>(root: Root, store: Store, profileName: string, use: (engi
     }).pipe(Effect.provide(profile.provider.layer))
   })
 
-/** The commands of plugins that are off unless a profile turns them on, with the setting that does. */
-const OPT_IN_COMMANDS: Readonly<Record<string, string>> = { image: "image.enabled", sessions: "sessions.enabled", browse: "browse.enabled" }
+/**
+ * The commands of what is off unless a profile turns it on: the setting that does, what to set it
+ * to, and whose commands they are. `provider`: they are that provider's, for a profile that has it.
+ */
+const OPT_IN_COMMANDS: Readonly<Record<string, { readonly setting: string; readonly on: string; readonly of: string; readonly provider?: string }>> = {
+  image: { setting: "image.enabled", on: "true", of: "the image plugin" },
+  sessions: { setting: "sessions.enabled", on: "true", of: "the sessions plugin" },
+  browse: { setting: "browse.enabled", on: "true", of: "the browse plugin" },
+  reserve: { setting: "nitro.reserve", on: "N (how many sandboxes' worth of room may be held at once)", of: "holding room ahead of time", provider: "nitro" },
+}
+
+/** The commands a profile's plugins add, and those its providers add (ProviderDefinition.commands). */
+const addedCommands = (profile: ProfileConfig) => [
+  ...profile.plugins.flatMap((p) => (p.commands ?? []).map((c) => ({ ...c, plugin: p.id, provider: undefined as string | undefined }))),
+  ...providersOf(profile).flatMap((d) => (d.commands ?? []).map((c) => ({ ...c, plugin: d.name, provider: d.name as string | undefined }))),
+]
 
 /** The first positional argument, skipping options and the values of those that take one. */
 const VALUE_OPTIONS = new Set(["--repo", "--branch", "-n", "--cron", "--tz", "--at", "--rm", "--tag", "--cwd", "--timeout"])
@@ -308,12 +322,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     try {
       const loaded = await loadRoot()
       const profileName = parsed.profile ?? loaded.defaultProfile
-      const plugins = loaded.profile(profileName).plugins
       from = {
         profile: profileName,
-        commands: plugins.flatMap((p) =>
-          (p.commands ?? []).filter((c) => !c.internal).map((c) => ({ name: c.name, args: c.positionals ?? "", summary: c.summary, plugin: p.id, options: Object.keys(c.options ?? {}).map((o) => `--${o}`) })),
-        ),
+        commands: addedCommands(loaded.profile(profileName))
+          .filter((c) => !c.internal)
+          .map((c) => ({ name: c.name, args: c.positionals ?? "", summary: c.summary, plugin: c.plugin, options: Object.keys(c.options ?? {}).map((o) => `--${o}`) })),
       }
     } catch (e) {
       note = `the commands of a profile's plugins are not listed: ${text(e)}`
@@ -1315,9 +1328,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     }
   }
 
-  // A command contributed by one of the profile's plugins, e.g. `secret github`, `aws-setup`.
+  // A command contributed by one of the profile's plugins, e.g. `secret github`, `aws-setup`, or
+  // by one of its providers (`reserve`).
   const profile = root.profile(profileName)
-  const commands = profile.plugins.flatMap((p) => (p.commands ?? []).map((c) => ({ ...c, plugin: p.id })))
+  const commands = addedCommands(profile)
   const all = [command, ...rest]
   const match = (c: PluginCommand) => c.name.split(" ").every((word, i) => all[i] === word)
   const found = commands.filter(match).sort((a, b) => b.name.length - a.name.length)[0]
@@ -1333,8 +1347,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       return 2
     }
     const off = OPT_IN_COMMANDS[command]
-    if (off && !profile.plugins.some((p) => p.id === command)) {
-      process.stderr.write(`${prog}: \`${prog} ${command}\` comes with the ${command} plugin, which is off in profile ${profileName}: \`${prog} profile set ${profileName} ${off} true\` turns it on, which is the person's decision\n`)
+    if (off?.provider && !providersOf(profile).some((d) => d.name === off.provider)) {
+      process.stderr.write(`${prog}: \`${prog} ${command}\` is the ${off.provider} provider's, which profile ${profileName} does not have (it is on ${providersOf(profile).map((d) => d.name).join(" and ")})\n`)
+      return 2
+    }
+    if (off) {
+      process.stderr.write(`${prog}: \`${prog} ${command}\` comes with ${off.of}, which is off in profile ${profileName}: \`${prog} profile set ${profileName} ${off.setting} ${off.on}\` turns it on, which is the person's decision\n`)
       return 2
     }
     process.stderr.write(`${prog}: unknown command "${command}".${spaced}${meant(command, known)} \`${prog} commands\` lists every command, with those of profile ${profileName}'s plugins\n`)
@@ -1348,18 +1366,22 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     return 0
   }
   const args = parseArgs({ args: own, options: { ...found.options }, allowPositionals: true, strict: true })
+  // A provider's own command runs on that provider, and on no other.
+  if (found.provider && asked !== undefined && asked !== found.provider) throw fail(`\`${prog} ${found.name}\` is the ${found.provider} provider's: it does not take --provider ${asked}`)
   // A plugin's command is about a sandbox when its first argument names one of the profile's
   // (`sbx ssh NAME`): it runs on that sandbox's provider. --provider, when given, is what it runs on.
   const code = await engine(
     (e) =>
       Effect.tryPromise({
         try: async () => {
-          const out = found.run(e.commandContext(e.plugins.find((p) => p.id === found.plugin)!), { values: args.values, positionals: args.positionals })
+          // A provider is no plugin: its command gets a plugin's context under the provider's name.
+          const owner: SandboxPlugin = found.provider ? { id: found.provider, kind: "core" } : e.plugins.find((p) => p.id === found.plugin)!
+          const out = found.run(e.commandContext(owner), { values: args.values, positionals: args.positionals })
           return Effect.isEffect(out) ? await Effect.runPromise(out as Effect.Effect<void | number>) : await out
         },
         catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),
       }),
-    providerFor(args.positionals[0], false),
+    found.provider ?? providerFor(args.positionals[0], false),
   )
   return typeof code === "number" ? code : 0
 }
