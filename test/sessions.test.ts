@@ -12,6 +12,7 @@ import { dirname, join } from "node:path"
 import { allEntries, indexKey, part, readIndex, repoKey } from "../src/core/knowledge.ts"
 import type { CommandContext, GuestContribution, Instance, ProfileContext, Registry, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
 import { localStore } from "../src/knowledge/local.ts"
+import { modalVolumeStore, type ModalVolumeClient } from "../src/knowledge/modal.ts"
 import { s3Store } from "../src/knowledge/s3.ts"
 import { antigravity } from "../src/plugins/antigravity/index.ts"
 import { claude } from "../src/plugins/claude/index.ts"
@@ -103,6 +104,183 @@ describe("a knowledge store that is an S3 bucket", () => {
     expect(store.list("v1/")).rejects.toThrow(/could not read S3 bucket team-knowledge \(us-west-2\): Your session has expired.*Sign in to AWS/)
     expect(() => s3Store({ bucket: "" })).toThrow("bucket is the name of an S3 bucket")
     expect(() => s3Store({ bucket: "s3://x/y" })).toThrow("bucket is the name of an S3 bucket")
+  })
+})
+
+describe("a knowledge store that is a Modal Volume", () => {
+  /** In-memory Modal Volume v2 control plane + block storage, speaking the real two-phase protocol. */
+  const fakeModalVolume = (initial: Record<string, { body: string; mtime?: number }> = {}, opts: { version?: 1 | 2; fail?: string } = {}) => {
+    const version = opts.version ?? 2
+    const blobs = new Map<string, Uint8Array>()
+    const files = new Map<string, { blocks: string[]; size: number; mtime: number }>()
+    const encoder = new TextEncoder()
+    const calls = { getOrCreate: 0, list: 0, get: 0, put: 0, downloads: 0, uploads: 0 }
+    let clock = 1_700_000_000
+    const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex")
+    const sha256Hex = (data: Uint8Array) => new Bun.CryptoHasher("sha256").update(data).digest("hex")
+
+    for (const [key, entry] of Object.entries(initial)) {
+      const bytes = encoder.encode(entry.body)
+      const hash = sha256Hex(bytes)
+      if (bytes.byteLength > 0) blobs.set(hash, bytes)
+      files.set(key, { blocks: bytes.byteLength > 0 ? [hash] : [], size: bytes.byteLength, mtime: entry.mtime ?? ++clock })
+    }
+
+    const notFound = (msg: string) => Object.assign(new Error(msg), { code: 5 })
+    const cpClient: ModalVolumeClient = {
+      volumeGetOrCreate: (async () => {
+        calls.getOrCreate++
+        if (opts.fail) throw new Error(opts.fail)
+        return { volumeId: "vo-test123", version, metadata: { version, name: "sbx-knowledge", creationInfo: undefined } }
+      }) as ModalVolumeClient["volumeGetOrCreate"],
+
+      volumeListFiles2: (async function* (req: { path: string }) {
+        calls.list++
+        if (opts.fail) throw new Error(opts.fail)
+        const base = req.path === "/" ? "" : req.path.replace(/^\/+|\/+$/g, "")
+        const entries = [...files.entries()]
+          .filter(([k]) => !base || k === base || k.startsWith(`${base}/`))
+          .map(([k, f]) => ({ path: `/${k}`, type: 1, mtime: f.mtime, size: f.size }))
+        if (base && entries.length === 0) throw notFound(`no such path: ${req.path}`)
+        // Also include a directory entry to verify directories are ignored.
+        yield { entries: [{ path: "/v1", type: 2, mtime: 0, size: 0 }, ...entries] }
+      }) as unknown as ModalVolumeClient["volumeListFiles2"],
+
+      volumeGetFile2: (async (req: { path: string }) => {
+        calls.get++
+        if (opts.fail) throw new Error(opts.fail)
+        const f = files.get(req.path)
+        if (!f) throw notFound(`no such file: ${req.path}`)
+        return {
+          getUrls: f.blocks.map((h) => `https://modal-blocks.test/get/${h}`),
+          size: f.size,
+          start: 0,
+          len: f.size,
+        }
+      }) as ModalVolumeClient["volumeGetFile2"],
+
+      volumePutFiles2: (async (req: { files: Array<{ path: string; size: number; blocks: Array<{ contentsSha256: Uint8Array; putResponse?: Uint8Array }> }> }) => {
+        calls.put++
+        if (opts.fail) throw new Error(opts.fail)
+        const missingBlocks: Array<{ fileIndex: number; blockIndex: number; putUrl: string }> = []
+        for (let fi = 0; fi < req.files.length; fi++) {
+          const f = req.files[fi]!
+          for (let bi = 0; bi < f.blocks.length; bi++) {
+            const b = f.blocks[bi]!
+            const h = hex(b.contentsSha256)
+            if (!blobs.has(h) && !b.putResponse) {
+              missingBlocks.push({ fileIndex: fi, blockIndex: bi, putUrl: `https://modal-blocks.test/put/${h}` })
+            }
+          }
+        }
+        if (missingBlocks.length > 0) return { missingBlocks }
+        for (const f of req.files) {
+          files.set(f.path, { blocks: f.blocks.map((b) => hex(b.contentsSha256)), size: f.size, mtime: ++clock })
+        }
+        return { missingBlocks: [] }
+      }) as ModalVolumeClient["volumePutFiles2"],
+    }
+
+    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+      if (init?.method === "PUT") {
+        calls.uploads++
+        const hash = url.split("/").pop()!
+        const data = init.body instanceof Uint8Array ? new Uint8Array(init.body) : new Uint8Array(await new Response(init.body).arrayBuffer())
+        expect(sha256Hex(data)).toBe(hash)
+        blobs.set(hash, data)
+        return new Response(new Uint8Array([1, 2, 3]), { status: 200 })
+      }
+      calls.downloads++
+      const hash = url.split("/").pop()!
+      const data = blobs.get(hash)
+      if (!data) return new Response("not found", { status: 404 })
+      return new Response(Buffer.from(data), { status: 200 })
+    }) as unknown as typeof fetch
+
+    return { cpClient, fetch: fakeFetch, calls, files, blobs }
+  }
+
+  test("lists, reads, writes (including multi-block and empty files), and caches reads by remote mtime and size", async () => {
+    const vol = fakeModalVolume({
+      "v1/repos/acme/app/people/bo/sessions/_index/web.jsonl": { body: "theirs\n", mtime: 100 },
+    })
+    const cacheDir = dir()
+    const store = modalVolumeStore(
+      { volume: "team-knowledge", profile: "acme", environment: "prod" },
+      { cpClient: vol.cpClient, fetch: vol.fetch, dir: cacheDir, blockSize: 16 },
+    )
+    expect(store.name).toBe("modal")
+    expect(store.description).toBe("Modal volume team-knowledge (acme/prod)")
+
+    // Missing file returns null; listing a missing prefix returns [].
+    expect(await store.get("v1/repos/acme/app/people/ana/sessions/_index/api.jsonl")).toBeNull()
+    expect(await store.list("v1/repos/other/")).toEqual([])
+
+    // List + get downloads once; a second list + get with unchanged mtime/size hits the local cache.
+    expect(await store.list("v1/repos/")).toEqual(["v1/repos/acme/app/people/bo/sessions/_index/web.jsonl"])
+    expect(await store.get("v1/repos/acme/app/people/bo/sessions/_index/web.jsonl")).toBe("theirs\n")
+    expect(vol.calls.downloads).toBe(1)
+
+    const store2 = modalVolumeStore(
+      { volume: "team-knowledge", profile: "acme", environment: "prod" },
+      { cpClient: vol.cpClient, fetch: vol.fetch, dir: cacheDir, blockSize: 16 },
+    )
+    expect(await store2.list("v1/repos/")).toEqual(["v1/repos/acme/app/people/bo/sessions/_index/web.jsonl"])
+    expect(await store2.get("v1/repos/acme/app/people/bo/sessions/_index/web.jsonl")).toBe("theirs\n")
+    expect(vol.calls.downloads).toBe(1) // served from local cache
+
+    // Writing a multi-block file uploads missing blocks and commits; writing identical content deduplicates.
+    const big = "0123456789abcdef-second-block-third-block"
+    await store.put("v1/repos/acme/app/people/ana/sessions/items/api/claude/s1/transcript.md", big)
+    expect(vol.calls.uploads).toBe(3) // 41 bytes / 16-byte blocks = 3 blocks
+    expect(await store.get("v1/repos/acme/app/people/ana/sessions/items/api/claude/s1/transcript.md")).toBe(big)
+
+    // Reading back from a fresh store downloads all 3 blocks and reassembles them in order.
+    expect(await store2.get("v1/repos/acme/app/people/ana/sessions/items/api/claude/s1/transcript.md")).toBe(big)
+    expect(vol.calls.downloads).toBe(4)
+
+    // Writing the same bytes again needs no block uploads (content-addressed dedup).
+    const uploadsBefore = vol.calls.uploads
+    await store.put("v1/repos/acme/app/people/ana/sessions/items/api/claude/s2/transcript.md", big)
+    expect(vol.calls.uploads).toBe(uploadsBefore)
+
+    // Empty file: 0 blocks, reads back as "".
+    await store.put("v1/repos/acme/app/people/ana/sessions/_index/empty.jsonl", "")
+    expect(await store2.get("v1/repos/acme/app/people/ana/sessions/_index/empty.jsonl")).toBe("")
+
+    // Remote update (new mtime/size) invalidates the local cache on next list + get.
+    await store.put("v1/repos/acme/app/people/bo/sessions/_index/web.jsonl", "updated remotely\n")
+    expect(await store2.list("v1/repos/")).toContain("v1/repos/acme/app/people/bo/sessions/_index/web.jsonl")
+    expect(await store2.get("v1/repos/acme/app/people/bo/sessions/_index/web.jsonl")).toBe("updated remotely\n")
+  })
+
+  test("refuses a v1 volume, invalid volume names, missing credentials, and bad keys", async () => {
+    const v1 = fakeModalVolume({}, { version: 1 })
+    const store = modalVolumeStore({ volume: "old-vol", profile: "acme" }, { cpClient: v1.cpClient, fetch: v1.fetch, dir: dir() })
+    await expect(store.list("v1/")).rejects.toThrow(/is a v1 volume; the Modal knowledge store requires a v2 volume/)
+
+    expect(() => modalVolumeStore({ volume: "", profile: "acme" })).toThrow("volume is the name of a Modal Volume")
+    expect(() => modalVolumeStore({ volume: "bad/name", profile: "acme" })).toThrow("volume is the name of a Modal Volume")
+    expect(() => modalVolumeStore({ volume: "sbx-knowledge" })).toThrow("needs a profile in ~/.modal.toml, a secret, or a token")
+
+    const ok = fakeModalVolume()
+    const valid = modalVolumeStore({ volume: "sbx-knowledge", profile: "acme" }, { cpClient: ok.cpClient, fetch: ok.fetch, dir: dir() })
+    for (const key of ["../x", "/etc/passwd", "v1//x", "v1/../../x", ""]) {
+      await expect(valid.put(key, "x")).rejects.toThrow("not a key")
+    }
+  })
+
+  test("works end-to-end with the sessions plugin", async () => {
+    const vol = fakeModalVolume()
+    const store = modalVolumeStore({ volume: "sbx-knowledge", profile: "acme" }, { cpClient: vol.cpClient, fetch: vol.fetch, dir: dir() })
+    const plugin = sessions({ store, person: async () => "ana-gh" })
+    const box = sandbox({ claude: [{ id: "m1", title: "Modal volume test", updatedAt: "2026-12-05T10:00:00Z", transcript: "## User\n\nhello modal\n" }] })
+    await plugin.beforeSleep!(box.ctx(), box.instance)
+    const listed = JSON.parse(await command(plugin, "sessions ls", [], { json: true }))
+    expect(listed.store).toBe("Modal volume sbx-knowledge (acme/dev)")
+    expect(listed.sessions.map((s: { id: string }) => s.id)).toEqual(["m1"])
+    expect(await command(plugin, "sessions show", ["m1"])).toBe("## User\n\nhello modal\n")
   })
 })
 

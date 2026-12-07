@@ -16,6 +16,7 @@ export { describeSecret, forgetSecret, secretFields, type SecretProvider, type S
 export { awsSecrets, type AwsSecretsOptions } from "./secrets/aws.ts"
 export type { Entry, KnowledgeStore, SessionSource } from "./core/knowledge.ts"
 export { localStore, type LocalStoreOptions } from "./knowledge/local.ts"
+export { modalVolumeStore, type ModalVolumeStoreOptions } from "./knowledge/modal.ts"
 export { s3Store, type S3StoreOptions } from "./knowledge/s3.ts"
 export { person as knowledgePerson } from "./knowledge/person.ts"
 export { onePassword, type OnePasswordOptions } from "./secrets/onepassword.ts"

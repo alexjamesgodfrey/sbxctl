@@ -158,11 +158,12 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "codex_app.enabled": "the Codex desktop app on this machine gets each sandbox as a remote connection, its repos as project folders; needs [ssh] and [codex] (yours, per machine)",
 
-  "knowledge.backend": "where the profile keeps what should outlast its sandboxes, by repo and by person: \"local\" (a directory on this machine) or \"s3\" (a bucket a team shares)",
+  "knowledge.backend": "where the profile keeps what should outlast its sandboxes, by repo and by person: \"local\" (a directory on this machine), \"s3\" (a bucket a team shares) or \"modal\" (a Modal Volume v2 in the profile's Modal workspace)",
   "knowledge.path": "for \"local\": the directory; \"\" is knowledge in sbx's state directory (yours, per machine)",
   "knowledge.bucket": "for \"s3\": the bucket (made once by infra/knowledge)",
   "knowledge.region": "for \"s3\": the bucket's region",
   "knowledge.aws_profile": "for \"s3\": the AWS sign-in to reach it with, when it isn't your default one (yours, per machine)",
+  "knowledge.volume": "for \"modal\": the Modal Volume's name (created as a Volume v2 on first use, in the workspace and environment of [modal])",
   "knowledge.person": "who you are in the knowledge store; \"\" is the GitHub name `gh` is signed in with, else this machine's account (yours, per machine)",
 
   "sessions.enabled": "the agents' sessions (T3's threads, Claude Code's, Codex's, OpenCode's, Antigravity's) are kept in the knowledge store when a sandbox sleeps and wakes, to list, search, read and restore: `sbx sessions ls`",
