@@ -259,6 +259,11 @@ A profile has one network, switched on by its section: how people reach its sand
   - **A host per sandbox**, `sbx-<name>`, in its own ssh config, included from `~/.ssh/config`. Its
     ProxyCommand mints the token and wakes the sandbox if it is asleep, so `ssh sbx-api`, editors (VS
     Code, Cursor, Zed) and `sbx ssh api` just work.
+  - **A host that never wakes it**, `sbx-<name>.nowake`: the same sandbox, but a connection to it
+    fails at once (exit 255) while the sandbox sleeps, instead of waking it. For anything that
+    connects again by itself, an app, a script or a monitor, which would otherwise keep every
+    sandbox it knows awake. `sbx ssh api --no-wake` is the same from sbx, and `SBX_SSH_NO_WAKE=1`
+    in the environment of `ssh` makes any connection to `sbx-<name>` one that never wakes.
   - **An account in the sandbox** for each person, named after them (`SBX_USER`, else their login),
     with their key, their git name and email, and sudo. Accounts say who did what; they don't keep
     people apart. Everyone in the sandbox's `sbx` group can work in `/work`, whoever made a file
@@ -1389,8 +1394,8 @@ file when it next starts. `--no-open` leaves both alone.
 
 The app connects to the hosts it knows again by itself, when it starts and whenever a connection drops.
 By the sandbox's usual name, `sbx-<name>`, that would wake every sandbox it knows, and none would stay
-asleep. So the app gets a second name, `sbx-<name>.nowake`, which sbx adds to its ssh config for such a
-sandbox: the same host, but a connection to it never wakes the sandbox. A sandbox that sleeps drops out
+asleep. So the app gets the sandbox's second name, `sbx-<name>.nowake`: the same host, but a connection
+to it never wakes the sandbox. A sandbox that sleeps drops out
 of the app, and `sbx up NAME` brings it back. While it sleeps the app tries again every twenty seconds;
 sbx remembers for a few minutes that it found the sandbox asleep, so those tries ask nobody and cost
 nothing (one woken by a teammate is therefore back in your app within five minutes, or at once with

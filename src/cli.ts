@@ -90,9 +90,10 @@ const main = async (argv: string[]): Promise<number> => {
   if (command === "version" || command === "--version") return (await import("./skill/index.ts")).runVersion(rest)
   if (command === "ssh-proxy") {
     const target = rest.find((a) => !a.startsWith("-"))
+    const envNoWake = process.env.SBX_SSH_NO_WAKE === "1"
     // An app's connection, which tries again every few seconds: a sandbox just seen asleep is
     // not asked about again (see fast.ts).
-    if (target && rest.includes("--remember-asleep") && knownAsleep(target)) {
+    if (target && (rest.includes("--remember-asleep") || envNoWake) && knownAsleep(target)) {
       process.stderr.write(`sbx: ${target} is asleep\n`)
       return 255
     }

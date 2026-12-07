@@ -238,6 +238,30 @@ describe.skipIf(!has("find", "/", "-maxdepth", "0", "-printf", ""))("Codex's pro
   })
 })
 
+describe("Claude's probe", () => {
+  test("scans both /root/.claude/projects and /home/*/.claude/projects", () => {
+    const script = readFileSync(join(import.meta.dir, "../src/plugins/claude/guest/activity.sh"), "utf8")
+    expect(script).toContain("/root/.claude/projects")
+    expect(script).toContain("/home/*/.claude/projects")
+  })
+})
+
+describe.skipIf(!has("find", "/", "-maxdepth", "0", "-printf", ""))("Claude's probe execution", () => {
+  test("finds newest transcript across root and SSH user homes", () => {
+    const root = sandboxRoot()
+    for (const [path, at] of Object.entries({
+      "root/.claude/projects/p/a.jsonl": 1_700_000_400,
+      "home/alice/.claude/projects/p/b.jsonl": 1_700_000_850,
+    })) {
+      mkdirSync(join(root, path, ".."), { recursive: true })
+      writeFileSync(join(root, path), "")
+      utimesSync(join(root, path), at, at)
+    }
+    const script = readFileSync(join(import.meta.dir, "../src/plugins/claude/guest/activity.sh"), "utf8").replaceAll("/root/", `${root}/root/`).replaceAll("/home/", `${root}/home/`)
+    expect(spawnSync("bash", ["-c", script], { encoding: "utf8" }).stdout).toBe("1700000850\n")
+  })
+})
+
 // ---------------------------------------------------------------- the watchdog
 
 describe.skipIf(!has("timeout", "1", "true"))("the watchdog", () => {

@@ -636,6 +636,18 @@ describe("bootFromStdin", () => {
     // The bundle itself stays closed.
     expect(statSync(join(runDir, "deep")).mode & 0o777).toBe(0o700)
   })
+
+  test("guards stdin with signal.alarm and exits 1 when stdin payload is empty", () => {
+    const [_py, _flag, src] = bootFromStdin()
+    expect(src).toContain("signal.alarm(90)")
+    expect(src).toContain("signal.alarm(0)")
+    const root = mkdtempSync(join(TMP, "bootstdin-empty-"))
+    const res = spawnSync("python3", ["-c", src!.replaceAll("/run/sbx", join(root, "run"))], {
+      input: "   \n",
+      encoding: "utf8",
+    })
+    expect(res.status).toBe(1)
+  })
 })
 
 describe("post-setup.sh (plugins/base/guest/post-setup.sh)", () => {

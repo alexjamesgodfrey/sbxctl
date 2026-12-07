@@ -587,3 +587,18 @@ describe("the CLI, as an agent runs it", () => {
     expect(off.stderr).toBe("sbx: `sbx image` comes with the image plugin, which is off in profile work: `sbx profile set work image.enabled true` turns it on, which is the person's decision\n")
   })
 })
+
+describe("a plugin's command and --help", () => {
+  test("-h after -- is the sandbox's command, not a request for help", () => {
+    const home = mkdtempSync(join(tmpdir(), "sbx-dash-h-"))
+    mkdirSync(join(home, "config"))
+    writeFileSync(join(home, "config", "config.toml"), '[profiles.work.modal]\nprofile = "m"\n[profiles.work.ssh]\nenabled = true\n')
+    const sbx = (...args: string[]) =>
+      spawnSync(process.execPath, [join(SRC, "cli.ts"), ...args], { cwd: home, encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: join(home, "config"), SBX_STATE_DIR: join(home, "state"), SBX_NO_PIN: "1", SBXCTL_PROG: "sbx", SBX_REPO: "off" } })
+    const ran = sbx("ssh", "api", "--no-wake", "--", "df", "-h", "/")
+    expect(ran.stdout).not.toContain("usage:")
+    expect(ran.stderr).toContain("api")
+    expect(ran.status).not.toBe(0)
+    expect(sbx("ssh", "--help").stdout).toContain("usage: sbx ssh NAME [-- COMMAND...] [--no-wake]")
+  })
+})

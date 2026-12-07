@@ -1359,8 +1359,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     return 2
   }
   const own = all.slice(found.name.split(" ").length)
-  // `sbx secret opencode --help`: how a plugin's command is used, as for sbx's own.
-  if (own.includes("--help") || own.includes("-h")) {
+  // `sbx secret opencode --help`: how a plugin's command is used, as for sbx's own. Not after a
+  // `--`: what follows it is the sandbox's command (`sbx ssh api -- df -h`).
+  const ownOptions = own.includes("--") ? own.slice(0, own.indexOf("--")) : own
+  if (ownOptions.includes("--help") || ownOptions.includes("-h")) {
     const options = Object.entries(found.options ?? {}).map(([name, o]) => ` [--${name}${o.type === "string" ? ` ${name.toUpperCase()}` : ""}]`).join("")
     process.stdout.write(`usage: ${prog} ${found.name}${found.positionals ? ` ${found.positionals}` : ""}${options} [-p PROFILE] [--provider P]\n  ${found.summary}\n`)
     return 0

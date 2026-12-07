@@ -153,13 +153,16 @@ export const bootFromStdin = () => {
   const warmPy =
     "import os,sys,concurrent.futures as cf\np=sys.argv[1];sz=os.path.getsize(p);fd=os.open(p,os.O_RDONLY);c=4<<20\nwith cf.ThreadPoolExecutor(16) as ex:list(ex.map(lambda o:os.pread(fd,min(c,sz-o),o),range(0,sz,c)))\nos.close(fd)"
   const py = [
-    "import os,sys,gzip,base64,glob,shutil,subprocess",
+    "import os,sys,gzip,base64,glob,shutil,subprocess,signal",
     "os.umask(0o077)",
     "bins=sorted(glob.glob('/root/.t3/runtime/versions/*/t3'))",
     `bins and subprocess.Popen(['python3','-c',${JSON.stringify(warmPy)},bins[-1]],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,start_new_session=True)`,
     "os.makedirs('/run/sbx',0o700,exist_ok=True)",
     "for e in os.listdir('/run/sbx'):\n ep=os.path.join('/run/sbx',e)\n shutil.rmtree(ep,True) if os.path.isdir(ep) else os.unlink(ep)",
+    "signal.alarm(90)",
     "raw=sys.stdin.read()",
+    "signal.alarm(0)",
+    "if not raw.strip(): sys.exit(1)",
     "for line in gzip.decompress(base64.b64decode(raw)).split(b'\\n'):",
     " if not line: continue",
     " p,m,b=line.split(b'\\x00',2)",
