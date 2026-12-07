@@ -7,21 +7,39 @@
  * Nothing in here is setup. The namespace, the classes, the service account and the image
  * repository are expected to be there (`doctor` says which are not), and are never made here.
  *
- * A sandbox's disk outlives its pods, and is its one snapshot: sleeping removes the pod, waking
- * starts a new one on the same disk. Only `sbx rm` removes the disk. The disk holds everything the
- * sandbox wrote on top of its image, anywhere in its filesystem (guest/launch.sh).
+ * A sandbox's disk (`/sbx-disk`) defaults to local ephemeral node storage (`emptyDir` backed by a
+ * sparse loopback `ext4` filesystem capped at `diskGiB`) for instant starts, or an opt-in
+ * Generic Ephemeral EBS Volume (`[nitro] disk = "ebs"`). On sleep or self-exit, `/sbx-disk/upper`
+ * (excluding throwaway caches/temps) and changed `/sbx-disk/docker` state are archived by
+ * `guest/launch.sh` and streamed through a per-sandbox `<pod>-snapshot` sidecar (authenticated via
+ * EKS Pod Identity) into S3 (`snapshots/<id>`), using incremental overlayfs deltas with periodic
+ * and large-delta rebasing. Legacy `nitro:disk:<pvc>` snapshots remain wakeable and removable.
  */
 import { randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { STATE_DIR } from "../../core/host.ts"
-import type { ExecResult, Finding, SidecarSpec } from "../../core/plugin.ts"
+import type { ExecResult, Finding, ImageSpec, SidecarSpec } from "../../core/plugin.ts"
 import { NameInUse, SbxError, type CreateRequest, type ExitSnapshot } from "../../core/provider.ts"
 import { generateEphemeralCa, type AwsServices } from "./aws.ts"
 import egressPy from "./guest/egress.py" with { type: "text" }
 import launchSh from "./guest/launch.sh" with { type: "text" }
+import layerPy from "./guest/layer.py" with { type: "text" }
+import snapshotPy from "./guest/snapshot.py" with { type: "text" }
 import type { ImageBuilder } from "./images.ts"
-import { diskOf, parseInstanceId, parseSnapshotId, shortMessage, snapshotId, type NitroConfig, type NitroTransport } from "./types.ts"
+import {
+  diskOf,
+  diskSnapshotId,
+  parseInstanceId,
+  parsePrebuiltId,
+  parseSnapshotId,
+  prebuiltImageId,
+  s3SnapshotId,
+  shortMessage,
+  type NitroConfig,
+  type NitroTransport,
+  type SnapshotManifest,
+} from "./types.ts"
 
 type KubeObject = Record<string, any>
 type ExecOptions = { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void }
@@ -32,6 +50,8 @@ export interface Running {
   readonly boot: string
   /** The pods next to it, when this process started them: they may still be coming up. */
   readonly companions: ReadonlyArray<string>
+  /** Set only when waking a legacy `nitro:disk:<pvc>` sandbox so `destroy` removes that PVC. */
+  readonly legacyDisk?: string
 }
 
 const SANDBOX = "sbxctl.dev/sandbox"
@@ -266,13 +286,137 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     return { name, domains: Object.keys(routes), certificate: ca.caCert, objects }
   }
 
+  /**
+   * The snapshot sidecar: runs behind the fence with EKS Pod Identity (so zero AWS credentials ever
+   * enter the sandbox microVM) and streams archives between the sandbox and S3.
+   */
+  const snapshotObjects = (
+    pod: string,
+    boot: string,
+    sandboxName: string,
+    image: string,
+    arch: string,
+    bucket: string,
+    lifetimeSeconds: number,
+    restore?: SnapshotManifest,
+  ) => {
+    const name = `${pod}-snapshot`
+    const tokenSecret = `${pod}-snapshot-token`
+    const token = randomBytes(32).toString("hex")
+    const exitId = `${pod}-${boot}-exit`
+    const restoreLayers = restore
+      ? [...(restore.ancestors ?? []), { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }]
+      : []
+    const restoreDepth = restore ? (restore.depth ?? (restore.ancestors?.length ?? 0)) : 0
+    const restoreBaseId = restore ? (restore.baseId ?? restoreLayers[0]!.id) : ""
+    const restoreBaseBytes = restore ? (restore.baseSizeBytes ?? restoreLayers[0]!.sizeBytes) : 0
+    const restoreCumDeltaBytes = restore ? (restore.cumulativeDeltaBytes ?? 0) : 0
+    const restoreDocker = restore?.dockerKey
+      ? {
+          key: restore.dockerKey,
+          compression: restore.dockerCompression ?? restore.compression,
+          size_bytes: restore.dockerSizeBytes ?? 0,
+          owner: restore.dockerOwner ?? restore.id,
+          digest: restore.dockerDigest ?? "",
+        }
+      : undefined
+    const configJson = {
+      listen: "0.0.0.0",
+      port: 8080,
+      bucket,
+      region: config.region,
+      pod,
+      boot,
+      image,
+      arch,
+      sandbox: sandboxName,
+      token,
+      exit_id: exitId,
+      ...(restore
+        ? {
+            restore_layers: restoreLayers.map((l) => ({
+              id: l.id,
+              data_key: l.dataKey,
+              compression: l.compression,
+              size_bytes: l.sizeBytes,
+            })),
+            restore_id: restore.id,
+            restore_base_id: restoreBaseId,
+            restore_base_bytes: restoreBaseBytes,
+            restore_cum_delta_bytes: restoreCumDeltaBytes,
+            restore_key: restore.dataKey,
+            restore_compression: restore.compression,
+            ...(restoreDocker ? { restore_docker: restoreDocker } : {}),
+          }
+        : {}),
+    }
+    const restoreLayersJson = restore
+      ? JSON.stringify({
+          layers: restoreLayers.map((l, index) => ({ index, compression: l.compression })),
+          ...(restoreDocker ? { docker: { compression: restoreDocker.compression } } : {}),
+        })
+      : ""
+    const restoreMetaJson = restore
+      ? JSON.stringify({
+          layer_count: restoreLayers.length,
+          depth: restoreDepth,
+          base_bytes: restoreBaseBytes,
+          cum_delta_bytes: restoreCumDeltaBytes,
+          has_docker: Boolean(restoreDocker),
+          docker_digest: restoreDocker?.digest ?? "",
+        })
+      : ""
+    const objects: KubeObject[] = [
+      {
+        apiVersion: "v1",
+        kind: "Secret",
+        metadata: meta(name, pod, "snapshot"),
+        type: "Opaque",
+        stringData: { "config.json": JSON.stringify(configJson), "snapshot.py": snapshotPy },
+      },
+      {
+        apiVersion: "v1",
+        kind: "Secret",
+        metadata: meta(tokenSecret, pod, "snapshot"),
+        type: "Opaque",
+        stringData: { token },
+      },
+      {
+        apiVersion: "v1",
+        kind: "Service",
+        metadata: meta(name, pod, "snapshot"),
+        spec: { selector: { "sbxctl.dev/pod": name }, ports: [{ name: "http", port: 8080, targetPort: 8080 }] },
+      },
+      {
+        apiVersion: "v1",
+        kind: "Pod",
+        metadata: { ...meta(name, pod, "snapshot", { "sbxctl.dev/pod": name }), annotations: STAY },
+        spec: podSpec(arch, lifetimeSeconds, {
+          terminationGracePeriodSeconds: GONE_AT_ONCE,
+          serviceAccountName: config.snapshotServiceAccount,
+          containers: [
+            {
+              name: "snapshot",
+              image: EGRESS_IMAGE,
+              command: ["python3", "/etc/sbx-snapshot/snapshot.py", "/etc/sbx-snapshot/config.json"],
+              volumeMounts: [{ name: "config", mountPath: "/etc/sbx-snapshot", readOnly: true }],
+              resources: { requests: { cpu: "250m", memory: "256Mi" }, limits: { memory: "512Mi" } },
+            },
+          ],
+          volumes: [{ name: "config", secret: { secretName: name } }],
+        }),
+      },
+    ]
+    return { name, tokenSecret, exitId, objects, restoreLayersJson, restoreMetaJson }
+  }
+
   /** Only the sandbox's own pod reaches the pods that hold its credentials. */
   const fence = (pod: string): KubeObject => ({
     apiVersion: "networking.k8s.io/v1",
     kind: "NetworkPolicy",
     metadata: meta(pod, pod, "fence"),
     spec: {
-      podSelector: { matchLabels: { [SANDBOX]: pod }, matchExpressions: [{ key: ROLE, operator: "In", values: ["sidecar", "egress"] }] },
+      podSelector: { matchLabels: { [SANDBOX]: pod }, matchExpressions: [{ key: ROLE, operator: "In", values: ["sidecar", "egress", "snapshot"] }] },
       policyTypes: ["Ingress"],
       ingress: [{ from: [{ podSelector: { matchLabels: { [SANDBOX]: pod, [ROLE]: "sandbox" } } }] }],
     },
@@ -292,9 +436,11 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     throw fail(`${label} (${name}) was not running after ${Math.round(timeoutMs / 1000)}s: ${config.description} may have no node for it yet (kubectl -n ${ns} describe pod ${name})`)
   }
 
-  /** Remove a sandbox's pods and what they had, and keep its disk. Fails if something stays. */
+  /** Remove a sandbox's pods and what they had (Kubernetes removes its ephemeral disk with the pod). */
   const stop = async (pod: string) => {
     const mine = ["-l", `${SANDBOX}=${pod}`, "--ignore-not-found"]
+    // Take the snapshot sidecar down first so `sbx rm` doesn't linger uploading an exit snapshot.
+    await kubectl(["delete", "pod", "-l", `${SANDBOX}=${pod},${ROLE}=snapshot`, "--ignore-not-found", "--wait=false"])
     await kube(`stopping ${pod}`, ["delete", "pod", ...mine, "--wait=true", "--timeout=180s"], { timeoutMs: 200_000 })
     await kube(`removing what ${pod} had`, ["delete", "service,secret,configmap,networkpolicy", ...mine])
   }
@@ -309,51 +455,62 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     if (pod.length > 50) throw fail(`${request.name} is too long a name for a pod and what goes with it (50 characters)`)
 
     const first = "spec" in request.image
-    let disk = diskOf(pod)
     const there = await get("pod", pod)
     if (there) {
       const phase = there.status?.phase as string | undefined
       const age = Date.now() - Date.parse(there.metadata?.creationTimestamp ?? "")
       // What an sbx that was stopped while creating left: a pod no node ever took; or, under a
-      // sandbox that is only now being made, one that runs on a disk no sandbox was ever recorded on.
+      // sandbox that is only now being made, one that runs without ever finishing its first boot.
       const abandoned =
         (phase === "Pending" && !there.status?.startTime && age > ABANDONED_PENDING_MS) ||
-        (first && phase === "Running" && !there.metadata?.deletionTimestamp && age > UNMARKED_MS && !(await get("pvc", disk))?.metadata?.annotations?.[BOOTED])
+        (first && phase === "Running" && !there.metadata?.deletionTimestamp && age > UNMARKED_MS && !there.metadata?.annotations?.[BOOTED])
       if (!abandoned && (there.metadata?.deletionTimestamp || phase === "Running" || phase === "Pending")) throw new NameInUse({ name: request.name })
       await stop(pod)
     }
 
+    const bucket = await aws.snapshotBucket()
     let image: string
     // Its pods run where its image runs: a sandbox made for another kind of machine stays on that kind.
     let arch = config.platform.split("/")[1]!
+    let restore: SnapshotManifest | undefined
+    let legacyDisk: string | undefined
+
     if ("snapshot" in request.image) {
       const parsed = parseSnapshotId(request.image.snapshot)
-      if (!parsed) throw fail(`${request.image.snapshot} is not a disk of the nitro provider: wake this sandbox with the provider it was made with`)
-      disk = parsed.disk
-      const claim = await get("pvc", disk)
-      if (!claim) throw fail(`the disk of ${request.name} (${disk}) is gone from ${config.description}`)
-      image = claim.metadata?.annotations?.[IMAGE] ?? ""
-      if (!image) throw fail(`disk ${disk} does not say which image its sandbox runs`)
-      arch = claim.metadata?.annotations?.[ARCH] ?? arch
+      if (!parsed) throw fail(`${request.image.snapshot} is not a snapshot of the nitro provider: wake this sandbox with the provider it was made with`)
+      if (parsed.kind === "s3") {
+        const manifest = await aws.readSnapshotManifest(bucket, parsed.id)
+        if (!manifest) throw fail(`snapshot ${parsed.id} of ${request.name} is gone from s3://${bucket}`)
+        image = manifest.image
+        arch = manifest.arch || arch
+        restore = manifest
+      } else {
+        legacyDisk = parsed.disk
+        const claim = await get("pvc", legacyDisk)
+        if (!claim) throw fail(`the disk of ${request.name} (${legacyDisk}) is gone from ${config.description}`)
+        image = claim.metadata?.annotations?.[IMAGE] ?? ""
+        if (!image) throw fail(`disk ${legacyDisk} does not say which image its sandbox runs`)
+        arch = claim.metadata?.annotations?.[ARCH] ?? arch
+      }
+    } else if (request.image.spec.prebuilt) {
+      const parsed = parsePrebuiltId(request.image.spec.prebuilt)
+      if (!parsed) throw fail(`${request.image.spec.prebuilt} is not an image or snapshot of the nitro provider`)
+      if (parsed.kind === "image") {
+        arch = parsed.arch
+        image = request.image.spec.steps.length
+          ? await images.ensure({ base: parsed.uri, prebuilt: parsed.uri, steps: request.image.spec.steps }, `linux/${arch}`, announce)
+          : parsed.uri
+      } else {
+        const manifest = await aws.readSnapshotManifest(bucket, parsed.id)
+        if (!manifest) throw fail(`prebuilt snapshot ${parsed.id} is gone from s3://${bucket}`)
+        arch = manifest.arch || arch
+        restore = manifest
+        image = request.image.spec.steps.length
+          ? await images.ensure({ base: manifest.image, prebuilt: manifest.image, steps: request.image.spec.steps }, `linux/${arch}`, announce)
+          : manifest.image
+      }
     } else {
       image = await images.ensure(request.image.spec, `linux/${arch}`, announce)
-      const claim = await get("pvc", disk)
-      if (claim?.metadata?.annotations?.[BOOTED]) {
-        throw fail(
-          `${config.description} already has a disk ${disk}: a sandbox of this name made from another machine, or one whose removal did not finish. ` +
-            `Use another name, or remove the disk: kubectl -n ${ns} delete pvc ${disk}`,
-        )
-      }
-      // One no sandbox ever ran on: what an sbx that was stopped while creating left.
-      if (claim) await removeDisk(disk)
-      await apply(`creating the disk of ${request.name}`, [
-        {
-          apiVersion: "v1",
-          kind: "PersistentVolumeClaim",
-          metadata: { name: disk, namespace: ns, labels: { "sbxctl.dev/app": config.app, "sbxctl.dev/disk-of": pod }, annotations: { [IMAGE]: image, [ARCH]: arch } },
-          spec: { accessModes: ["ReadWriteOncePod"], storageClassName: config.storageClass, resources: { requests: { storage: `${config.diskGiB}Gi` } } },
-        },
-      ])
     }
 
     const boot = randomBytes(4).toString("hex")
@@ -363,36 +520,66 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const lifetime = request.timeoutSeconds > 0 ? request.timeoutSeconds + 600 : 0
       const sidecars = await Promise.all(spec.sidecars.map((side, i) => sidecarObjects(pod, side, sidecarImages[i]!, arch, lifetime)))
       const egress = spec.egress.length ? await egressObjects(pod, request, arch, lifetime) : null
-      const next = [...sidecars.flat(), ...(egress?.objects ?? [])]
+      const snap = snapshotObjects(pod, boot, request.name, image, arch, bucket, lifetime, restore)
+      const next = [...sidecars.flat(), ...(egress?.objects ?? []), ...snap.objects]
       const companions = next.filter((o) => o.kind === "Pod").map((o) => String(o.metadata.name))
 
       const hosts: string[] = []
-      if (next.length) {
-        await apply(`starting what runs next to ${request.name}`, [fence(pod), ...next])
-        const services = JSON.parse(await kube("looking at its services", ["get", "service", "-l", `${SANDBOX}=${pod}`, "-o", "json"])) as { items?: ReadonlyArray<KubeObject> }
-        const address = (name: string) => {
-          const ip = services.items?.find((s) => s.metadata?.name === name)?.spec?.clusterIP as string | undefined
-          if (!ip || ip === "None") throw fail(`service ${name} has no address`)
-          return ip
-        }
-        for (const side of spec.sidecars) hosts.push(`${address(`${pod}-${k8sName(side.name)}`)} ${side.name} # sbx-nitro`)
-        if (egress?.domains.length) hosts.push(`${address(egress.name)} ${egress.domains.join(" ")} # sbx-nitro`)
+      await apply(`starting what runs next to ${request.name}`, [fence(pod), ...next])
+      const services = JSON.parse(await kube("looking at its services", ["get", "service", "-l", `${SANDBOX}=${pod}`, "-o", "json"])) as { items?: ReadonlyArray<KubeObject> }
+      const address = (name: string) => {
+        const ip = services.items?.find((s) => s.metadata?.name === name)?.spec?.clusterIP as string | undefined
+        if (!ip || ip === "None") throw fail(`service ${name} has no address`)
+        return ip
       }
+      for (const side of spec.sidecars) hosts.push(`${address(`${pod}-${k8sName(side.name)}`)} ${side.name} # sbx-nitro`)
+      if (egress?.domains.length) hosts.push(`${address(egress.name)} ${egress.domains.join(" ")} # sbx-nitro`)
+      const snapshotUrl = `http://${address(snap.name)}:8080`
 
       const resources = { cpu: String(request.cpu), memory: `${request.memoryMiB}Mi` }
+      const diskMode = legacyDisk ? "ebs" : config.disk
+      const diskVolName = legacyDisk ? "disk" : diskMode === "ebs" ? `disk-${boot}` : "disk"
+      const diskVolume = legacyDisk
+        ? { name: diskVolName, persistentVolumeClaim: { claimName: legacyDisk } }
+        : diskMode === "ebs"
+          ? {
+              name: diskVolName,
+              ephemeral: {
+                volumeClaimTemplate: {
+                  metadata: { labels: { "sbxctl.dev/app": config.app, [SANDBOX]: pod, "sbxctl.dev/disk-of": pod } },
+                  spec: { accessModes: ["ReadWriteOncePod"], storageClassName: config.storageClass, resources: { requests: { storage: `${config.diskGiB}Gi` } } },
+                },
+              },
+            }
+          : { name: diskVolName, emptyDir: { sizeLimit: `${config.diskGiB}Gi` } }
+      const diskMountPath = diskMode === "ebs" ? "/sbx-disk" : "/sbx-disk-backing"
+
       await apply(`starting ${request.name}`, [
         {
           apiVersion: "v1",
           kind: "ConfigMap",
           metadata: meta(`${pod}-cfg`, pod, "config"),
           // Nothing secret: this is mounted in the sandbox.
-          data: { "launch.sh": launchSh, hosts: hosts.length ? `${hosts.join("\n")}\n` : "", "egress-ca.crt": egress?.certificate ?? "" },
+          data: {
+            "launch.sh": launchSh,
+            "layer.py": layerPy,
+            "disk-mode": diskMode,
+            "disk-gib": String(config.diskGiB),
+            hosts: hosts.length ? `${hosts.join("\n")}\n` : "",
+            "egress-ca.crt": egress?.certificate ?? "",
+            "snapshot-url": snapshotUrl,
+            "exit-id": snap.exitId,
+            "restore-compression": restore?.compression ?? "",
+            "restore-layers.json": snap.restoreLayersJson,
+            "restore-meta.json": snap.restoreMetaJson,
+          },
         },
         {
           apiVersion: "v1",
           kind: "Pod",
           metadata: { ...meta(pod, pod, "sandbox", { [BOOT]: boot }), annotations: STAY },
           spec: podSpec(arch, request.timeoutSeconds, {
+            terminationGracePeriodSeconds: 300,
             containers: [
               {
                 name: "sandbox",
@@ -403,24 +590,25 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
                 securityContext: { privileged: true },
                 resources: { requests: resources, limits: resources },
                 volumeMounts: [
-                  { name: "disk", mountPath: "/sbx-disk" },
+                  { name: diskVolName, mountPath: diskMountPath },
                   { name: "config", mountPath: "/run/sbx-nitro", readOnly: true },
+                  { name: "snapshot-token", mountPath: "/run/sbx-snapshot", readOnly: true },
                 ],
               },
             ],
             volumes: [
-              { name: "disk", persistentVolumeClaim: { claimName: disk } },
+              diskVolume,
               { name: "config", configMap: { name: `${pod}-cfg`, defaultMode: 0o755 } },
+              { name: "snapshot-token", secret: { secretName: snap.tokenSecret, defaultMode: 0o400 } },
             ],
           }),
         },
       ])
       await waitRunning(pod, `sandbox ${request.name}`)
-      if (first) await kube(`marking disk ${disk}`, ["annotate", "pvc", disk, `${BOOTED}=${boot}`, "--overwrite"])
-      return { pod, boot, companions }
+      if (first) await kube(`marking ${pod} as booted`, ["annotate", "pod", pod, `${BOOTED}=${boot}`, "--overwrite"])
+      return { pod, boot, companions, ...(legacyDisk ? { legacyDisk } : {}) }
     } catch (cause) {
       await stop(pod).catch(() => undefined)
-      if (first) await removeDisk(disk).catch(() => undefined)
       throw cause
     }
   }
@@ -437,36 +625,70 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     return found?.status?.phase === "Running" && found.metadata?.labels?.[BOOT] === boot
   }
 
-  /** The disk is the snapshot: all there is to do is to write to it what is still in memory. */
-  const snapshot = async ({ pod }: Running) => {
-    const saved = await execIn(pod, "sandbox", "sync", { timeoutSeconds: 120 })
-    if (saved.code !== 0) throw fail(`writing ${pod}'s disk: ${lastLine(saved.stderr || saved.stdout) || `exit ${saved.code}`}`)
-    return snapshotId(diskOf(pod))
+  /** Archive `/sbx-disk/upper` and `/sbx-disk/docker` into S3 via `<pod>-snapshot`. */
+  const snapshot = async ({ pod, boot }: Running) => {
+    const snapId = `${pod}-${boot}-${randomBytes(4).toString("hex")}`
+    const saved = await kubectl(["exec", "-i", pod, "-c", "sandbox", "--", "bash", "/run/sbx-nitro/launch.sh", "--snapshot", snapId], {
+      timeoutMs: 600_000,
+    })
+    if (saved.code !== 0) throw fail(`snapshotting ${pod}: ${lastLine(saved.stderr || saved.stdout) || `exit ${saved.code}`}`)
+    return s3SnapshotId(snapId)
   }
 
   const exitSnapshot = async (id: string, waitSeconds: number): Promise<ExitSnapshot> => {
     const parsed = parseInstanceId(id)
     if (!parsed) return { none: "it is not an instance of the nitro provider" }
-    const disk = diskOf(parsed.pod)
+    const bucket = await aws.snapshotBucket()
     for (const deadline = Date.now() + waitSeconds * 1000; ; await transport.sleep(Math.min(3000, Math.max(200, deadline - Date.now())))) {
       const found = await get("pod", parsed.pod)
       if (found && found.metadata?.labels?.[BOOT] !== parsed.boot) throw fail(`${parsed.pod} was woken again since`)
       const phase = found?.status?.phase as string | undefined
       if (!found || phase === "Succeeded" || phase === "Failed") {
-        // However its pod ended (by itself, at its lifetime limit, with its node), the disk has its work.
-        const claim = await get("pvc", disk)
-        if (!claim?.metadata?.annotations?.[BOOTED]) return { none: "its disk is gone" }
+        const exit = await aws.readExitRecord(bucket, parsed.pod, parsed.boot)
+        if (exit?.snapshot) {
+          await stop(parsed.pod)
+          return { snapshot: exit.snapshot }
+        }
+        // Legacy PVC-backed sandboxes from before S3 snapshotting keep their disk on exit.
+        const legacyDisk = diskOf(parsed.pod)
+        const claim = await get("pvc", legacyDisk)
+        if (claim?.metadata?.annotations?.[BOOTED]) {
+          await stop(parsed.pod)
+          return { snapshot: diskSnapshotId(legacyDisk) }
+        }
         await stop(parsed.pod)
-        return { snapshot: snapshotId(disk) }
+        return { none: "its pod stopped without leaving a snapshot in S3" }
       }
       if (Date.now() >= deadline) throw fail(`${parsed.pod} is still ${phase ?? "running"}`)
     }
   }
 
+  const discardExitSnapshot = async (id: string) => {
+    const parsed = parseInstanceId(id)
+    if (!parsed) return
+    const bucket = await aws.snapshotBucket()
+    const exit = await aws.readExitRecord(bucket, parsed.pod, parsed.boot)
+    if (exit?.snapshot) {
+      const snap = parseSnapshotId(exit.snapshot)
+      if (snap?.kind === "s3") await aws.deleteS3Snapshot(bucket, snap.id)
+      await aws.deleteExitRecord(bucket, parsed.pod, parsed.boot)
+    }
+  }
+
   const deleteSnapshot = async (id: string) => {
     const parsed = parseSnapshotId(id)
-    if (!parsed) throw fail(`${id} is not a disk of the nitro provider`)
-    await removeDisk(parsed.disk)
+    if (!parsed) throw fail(`${id} is not a snapshot of the nitro provider`)
+    if (parsed.kind === "s3") {
+      await aws.deleteS3Snapshot(await aws.snapshotBucket(), parsed.id)
+    } else {
+      await removeDisk(parsed.disk)
+    }
+  }
+
+  const buildImage = async (spec: ImageSpec, announce: (message: string) => void): Promise<string> => {
+    const arch = config.platform.split("/")[1]!
+    const uri = await images.ensure(spec, `linux/${arch}`, announce)
+    return prebuiltImageId(arch, uri)
   }
 
   const identity = async (sidecar: string) => {
@@ -547,22 +769,76 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         ? [{ level: "fix", label, fix: `this cluster's setup does not have it, so \`sbx reserve\` cannot hold room: infra/nitro in sbxctl's repository makes it. Or turn reserving off: [nitro] reserve = 0` }]
         : [{ level: "info", label: `${label}: could not look (${lastLine(found.stderr).slice(0, 120)})` }]
     }
+    const bucketName = await aws.snapshotBucket()
+    const snapshotBucketFinding = async (): Promise<Finding> =>
+      (await aws.hasBucket(bucketName))
+        ? { level: "ok", label: `S3 snapshot bucket ${bucketName}` }
+        : { level: "fix", label: `S3 snapshot bucket ${bucketName}`, fix: setup("snapshot_bucket") }
+    const snapshotIdentity = async (): Promise<Finding[]> => {
+      const sa = await get("serviceaccount", config.snapshotServiceAccount)
+      if (!sa) {
+        return [{ level: "fix", label: `service account ${config.snapshotServiceAccount}`, fix: setup("snapshot_service_account") }]
+      }
+      const out: Finding[] = [{ level: "ok", label: `service account ${config.snapshotServiceAccount}` }]
+      const irsa = sa.metadata?.annotations?.["eks.amazonaws.com/role-arn"] as string | undefined
+      const podId = await aws.hasPodIdentity(config.cluster, ns, config.snapshotServiceAccount)
+      if (podId === "ok") {
+        out.push({ level: "ok", label: `pod identity for ${config.snapshotServiceAccount}` })
+      } else if (irsa) {
+        out.push({ level: "ok", label: `IAM role for ${config.snapshotServiceAccount} (${irsa})` })
+      } else if (podId === "missing") {
+        out.push({
+          level: "fix",
+          label: `pod identity for ${config.snapshotServiceAccount}`,
+          fix: `no EKS Pod Identity association binds ${ns}/${config.snapshotServiceAccount} to an S3 IAM role (infra/nitro in sbxctl's repository makes it)`,
+        })
+      } else {
+        out.push({
+          level: "info",
+          label: `pod identity for ${config.snapshotServiceAccount}: could not confirm (${podId.unknown})`,
+        })
+      }
+      return out
+    }
     findings.push(
       ...(await reserving()),
       ...(await Promise.all([
         piece(`runtime class ${config.runtimeClass}`, "runtime_class", ["runtimeclass", config.runtimeClass], false),
-        piece(`storage class ${config.storageClass}`, "storage_class", ["storageclass", config.storageClass], false),
+        config.disk === "ebs"
+          ? piece(`storage class ${config.storageClass}`, "storage_class", ["storageclass", config.storageClass], false)
+          : Promise.resolve<Finding>({ level: "ok", label: `running disk: ephemeral (local node storage, ${config.diskGiB} GiB)` }),
         piece(`service account ${config.sidecarServiceAccount}`, "sidecar_service_account", ["serviceaccount", config.sidecarServiceAccount], true),
         nodes(),
         repository(),
         enforced(),
         builder(),
+        snapshotBucketFinding(),
       ])),
+      ...(await snapshotIdentity()),
     )
     return findings
   }
 
-  return { create, find, alive, snapshot, stop, removeDisk, exitSnapshot, deleteSnapshot, identity, doctor, execIn, waitRunning, forward, kubectl, apply, sidecarPod: (pod: string, sidecar: string) => `${pod}-${k8sName(sidecar)}` }
+  return {
+    create,
+    find,
+    alive,
+    snapshot,
+    stop,
+    removeDisk,
+    exitSnapshot,
+    discardExitSnapshot,
+    deleteSnapshot,
+    buildImage,
+    identity,
+    doctor,
+    execIn,
+    waitRunning,
+    forward,
+    kubectl,
+    apply,
+    sidecarPod: (pod: string, sidecar: string) => `${pod}-${k8sName(sidecar)}`,
+  }
 }
 
 export type Cluster = ReturnType<typeof createCluster>

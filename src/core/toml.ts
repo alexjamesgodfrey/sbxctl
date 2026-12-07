@@ -86,8 +86,8 @@ export const DEFAULTS: Record<string, Section> = {
   // recommended setup (infra/nitro) uses, to be changed only for a cluster set up another way:
   // "" is that name.
   nitro: {
-    region: "", aws_profile: "", app: "sbx", cluster: "sbx", namespace: "", runtime_class: "isolated-sandbox", storage_class: "",
-    sidecar_service_account: "", ecr_repo: "", disk_gib: 30, platform: "linux/arm64", kubeconfig: "", kube_context: "",
+    region: "", aws_profile: "", app: "sbx", cluster: "sbx", namespace: "", runtime_class: "isolated-sandbox", disk: "ephemeral", storage_class: "",
+    sidecar_service_account: "", snapshot_service_account: "", snapshot_bucket: "", ecr_repo: "", disk_gib: 30, platform: "linux/arm64", kubeconfig: "", kube_context: "",
     // `sbx reserve`: how much room may be held on the cluster ahead of time, in sandboxes. 0: none.
     reserve: 0,
   },
@@ -593,8 +593,11 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           cluster: n.cluster,
           ...(n.namespace ? { namespace: n.namespace } : {}),
           runtimeClass: n.runtime_class,
+          disk: n.disk,
           ...(n.storage_class ? { storageClass: n.storage_class } : {}),
           ...(n.sidecar_service_account ? { sidecarServiceAccount: n.sidecar_service_account } : {}),
+          ...(n.snapshot_service_account ? { snapshotServiceAccount: n.snapshot_service_account } : {}),
+          ...(n.snapshot_bucket ? { snapshotBucket: n.snapshot_bucket } : {}),
           ...(n.ecr_repo ? { ecrRepo: n.ecr_repo } : {}),
           diskGiB: n.disk_gib,
           platform: n.platform,

@@ -11,8 +11,13 @@
  * So a profile on the recommended setup brings one credential, as with Modal: an AWS profile.
  *
  * What differs from Modal, by what AWS offers:
- * - A sandbox's disk is its one snapshot (as a VM is on exe.dev): `keep_snapshots` keeps nothing.
- * - Images are built with Docker on this machine.
+ * - Running disks default to fast local ephemeral storage (`[nitro] disk = "ephemeral"`, via
+ *   `emptyDir` + sparse loopback ext4) or opt-in Generic Ephemeral EBS (`disk = "ebs"`), and
+ *   snapshots archive incrementally into S3 via a per-sandbox snapshot sidecar (with Pod Identity):
+ *   sleeping removes the pod, waking restores layers in parallel onto a fresh disk, large or deep
+ *   chains rebase automatically, and `keep_snapshots` prunes via ref-counted tombstones (legacy
+ *   `nitro:disk:<pvc>` snapshots remain wakeable and removable).
+ * - Images are built with Docker on this machine and pushed to ECR (`sbx image build`/`bake` work).
  * - A connect token leads through `kubectl port-forward`, on this machine's loopback: there is
  *   no address on the internet for a sandbox, and none to set up.
  * - No public tunnels.
@@ -26,12 +31,37 @@ import { createAwsServices } from "./aws.ts"
 import { createCluster, type Running } from "./cluster.ts"
 import { createImageBuilder, type ImageBuilder } from "./images.ts"
 import { createReservations, reserveCommands } from "./reserve.ts"
-import { defaultNitroTransport, diskOf, instanceId, resolveNitroOptions, shortMessage, type NitroOptions, type NitroTransport } from "./types.ts"
+import { defaultNitroTransport, instanceId, resolveNitroOptions, shortMessage, type NitroOptions, type NitroTransport } from "./types.ts"
 
 export { dockerfileOf, imageHash, type ImageBuilder } from "./images.ts"
-export { parseInstanceId, parseSnapshotId, resolveNitroOptions, type NitroConfig, type NitroOptions, type NitroTransport } from "./types.ts"
+export {
+  diskSnapshotId,
+  parseInstanceId,
+  parsePrebuiltId,
+  parseSnapshotId,
+  prebuiltImageId,
+  resolveNitroOptions,
+  s3SnapshotId,
+  type ExitRecord,
+  type NitroConfig,
+  type NitroOptions,
+  type NitroTransport,
+  type ParsedPrebuiltId,
+  type ParsedSnapshotId,
+  type SnapshotLayer,
+  type SnapshotManifest,
+} from "./types.ts"
 
-const CAPABILITIES: ReadonlySet<Capability> = new Set(["snapshots", "runtime.vm", "secrets", "egress.headerInjection", "sidecars", "sidecars.identity", "connectTokens"])
+const CAPABILITIES: ReadonlySet<Capability> = new Set([
+  "snapshots",
+  "images",
+  "runtime.vm",
+  "secrets",
+  "egress.headerInjection",
+  "sidecars",
+  "sidecars.identity",
+  "connectTokens",
+])
 
 /** `nitro` with its local commands and image builder replaced, for tests. */
 export const nitroWith = (options: NitroOptions, deps: { readonly transport?: NitroTransport; readonly imageBuilder?: ImageBuilder } = {}): ProviderDefinition => {
@@ -53,11 +83,16 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
       : {}),
     snapshot: attempt("snapshot", () => cluster.snapshot(running)),
     terminate: attempt("stop", () => cluster.stop(running.pod)),
-    // The disk is the snapshot: removing a sandbox that never slept has to take it too.
-    destroy: attempt("remove", async () => {
-      await cluster.stop(running.pod)
-      await cluster.removeDisk(diskOf(running.pod))
-    }),
+    // Legacy disk-backed sandboxes keep a standalone PVC that `destroy` removes; S3-backed ones
+    // use an ephemeral PVC that Kubernetes automatically deletes with the pod.
+    ...(running.legacyDisk
+      ? {
+          destroy: attempt("remove", async () => {
+            await cluster.stop(running.pod)
+            await cluster.removeDisk(running.legacyDisk!)
+          }),
+        }
+      : {}),
     tunnelUrl: () => Effect.fail(new SbxError({ message: "the nitro provider has no public tunnels" })),
     // The cluster's own way in to a pod, signed in as this person: nothing listens anywhere but
     // on this machine, for as long as this process runs. So the token says nothing and is never
@@ -82,11 +117,11 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
         try: () => cluster.create(request, announceBuild).then(instance),
         catch: (cause): SbxError | NameInUse => (cause instanceof NameInUse || cause instanceof SbxError ? cause : new SbxError({ message: `nitro create: ${shortMessage(cause)}`, cause })),
       }),
+    buildImage: (spec, { announceBuild }) => attempt("build image", () => cluster.buildImage(spec, announceBuild)),
     find: (id) => attempt("find", () => cluster.find(id).then((running) => (running ? instance(running) : null))),
     deleteSnapshot: (id) => attempt("remove", () => cluster.deleteSnapshot(id).then(() => undefined)),
     exitSnapshot: (id, { waitSeconds }) => attempt("exit", () => cluster.exitSnapshot(id, waitSeconds)),
-    // The disk an instance leaves is the sandbox's one snapshot: there is never one to throw away.
-    discardExitSnapshot: () => Effect.void,
+    discardExitSnapshot: (id) => attempt("discard exit", () => cluster.discardExitSnapshot(id)),
     hasSecret: (name) => attempt(`secret ${name}`, () => aws.hasSecret(name)),
     putSecret: (name, values) => attempt(`secret ${name}`, () => aws.putSecret(name, values)),
     readSecret: (name) => attempt(`reading secret ${name}`, () => aws.readSecret(name)),

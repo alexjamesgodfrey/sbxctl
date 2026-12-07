@@ -3,10 +3,11 @@
  *
  * It makes, once per AWS account and region, everything the provider expects to find and never
  * makes itself: an EKS Auto Mode cluster (which runs Nitro Sandboxes with no node setup), and in
- * it a namespace, a StorageClass for the sandboxes' disks, the service account an AWS edge takes
- * its identity from, the node pools sandboxes run on (one node of them always on), and what a
- * person who uses sbx is allowed to do. In the account: the image
- * repository and an IAM policy for those people.
+ * it a namespace, a StorageClass for running sandboxes' ephemeral disks, the service accounts for
+ * AWS edges and S3 snapshot sidecars (with EKS Pod Identity), the node pools sandboxes run on (one
+ * node of them always on), and what a person who uses sbx is allowed to do. In the account: the
+ * image repository, the S3 snapshot bucket, the snapshot sidecar IAM role, and an IAM policy for
+ * those people.
  *
  * The names are the provider's defaults, so a profile on this setup needs only
  * `[profiles.P.nitro] region = "…"`. Change one here and say the same in the profile.
@@ -29,6 +30,17 @@ const APP = Config.String("SBX_APP").pipe(Config.withDefault("sbx"))
 const CLUSTER = Config.String("SBX_CLUSTER").pipe(Config.withDefault("sbx"))
 /** IAM roles or users, by ARN and separated by commas, who use sbx besides whoever deploys this. */
 const USERS = Config.String("SBX_USERS").pipe(Config.withDefault(""))
+/** `[nitro] snapshot_bucket`. Default: <prefix>-snapshots-<account id>-<region>. */
+const SNAPSHOT_BUCKET = Config.String("SBX_SNAPSHOT_BUCKET").pipe(Config.withDefault(""))
+
+/** Node ephemeral disk size in GiB (used for emptyDir scratch disks and cached images). */
+const NODE_DISK_GB = Config.String("SBX_NODE_DISK_GB").pipe(Config.withDefault("300"))
+/** Node gp3 ephemeral disk throughput in MiB/s. */
+const NODE_DISK_THROUGHPUT = Config.String("SBX_NODE_DISK_THROUGHPUT").pipe(Config.withDefault("500"))
+/** Node gp3 ephemeral disk IOPS. */
+const NODE_DISK_IOPS = Config.String("SBX_NODE_DISK_IOPS").pipe(Config.withDefault("6000"))
+/** "gp3" (node EBS ephemeral volume, default) or "instance-store" (Graviton NVMe instances like m7gd/c7gd). */
+const NODE_STORAGE = Config.String("SBX_NODE_STORAGE").pipe(Config.withDefault("gp3"))
 
 /** How many sandbox nodes stay up when no sandbox runs, so that `sbx up` never waits for one. 0: none. */
 const WARM_NODES = Config.String("SBX_WARM_NODES").pipe(Config.withDefault("1"))
@@ -45,13 +57,26 @@ export default Alchemy.Stack(
     const app = yield* APP
     const clusterName = yield* CLUSTER
     const users = (yield* USERS).split(",").map((arn: string) => arn.trim()).filter(Boolean)
+    const overrideBucket = yield* SNAPSHOT_BUCKET
+    const nodeDiskGb = Number(yield* NODE_DISK_GB)
+    if (!Number.isInteger(nodeDiskGb) || nodeDiskGb < 80) throw new Error(`SBX_NODE_DISK_GB must be an integer >= 80, not ${nodeDiskGb}`)
+    const nodeDiskThroughput = Number(yield* NODE_DISK_THROUGHPUT)
+    if (!Number.isInteger(nodeDiskThroughput) || nodeDiskThroughput < 125) {
+      throw new Error(`SBX_NODE_DISK_THROUGHPUT must be an integer >= 125, not ${nodeDiskThroughput}`)
+    }
+    const nodeDiskIops = Number(yield* NODE_DISK_IOPS)
+    if (!Number.isInteger(nodeDiskIops) || nodeDiskIops < 3000) throw new Error(`SBX_NODE_DISK_IOPS must be an integer >= 3000, not ${nodeDiskIops}`)
+    const nodeStorage = yield* NODE_STORAGE
+    if (nodeStorage !== "gp3" && nodeStorage !== "instance-store") {
+      throw new Error(`SBX_NODE_STORAGE must be "gp3" or "instance-store", not ${JSON.stringify(nodeStorage)}`)
+    }
     const prefix = app.startsWith("sbx") ? app : `sbx-${app}`
     const group = `${prefix}-users`
     const labels = { "sbxctl.dev/app": app }
 
     // ---------------------------------------------------------------- the cluster
 
-    const network = yield* AWS.EC2.Network("Network", { cidrBlock: "10.77.0.0/16", availabilityZones: 2, nat: "single" })
+    const network = yield* AWS.EC2.Network("Network", { cidrBlock: "10.77.0.0/16", availabilityZones: 2, nat: "single", gatewayEndpoints: ["s3"] })
 
     // Auto Mode: nodes come and go with the sandboxes, and `runtimeClassName: isolated-sandbox`
     // works with no AMI or node group of ours. The API endpoint is public, behind IAM: it is what
@@ -70,8 +95,9 @@ export default Alchemy.Stack(
     const namespace = made.name
     const manifest = (id: string, object: Alchemy.Input<Kubernetes.KubernetesManifest>) => Kubernetes.Manifest(id, { cluster, manifest: object })
 
-    // A sandbox's disk: an encrypted EBS volume that outlives its pod, which is how a sandbox
-    // sleeps and wakes. `Delete` so that `sbx rm` takes the volume with the claim.
+    // A running sandbox's disk: an encrypted EBS volume attached for one boot via a Generic
+    // Ephemeral Volume (`Delete` so Kubernetes removes the volume when the pod stops; snapshots
+    // live in S3 so sleeping sandboxes cost no EBS).
     yield* manifest("StorageClass", {
       apiVersion: "storage.k8s.io/v1",
       kind: "StorageClass",
@@ -97,6 +123,9 @@ export default Alchemy.Stack(
 
     // What an AWS edge next to a sandbox signs in as (`sbx aws-setup` makes a role trust it).
     yield* manifest("SidecarAccount", { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: `${prefix}-sidecar`, namespace, labels } })
+
+    // What the snapshot sidecar next to a sandbox signs in as to reach S3 (via EKS Pod Identity).
+    yield* manifest("SnapshotAccount", { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: `${prefix}-snapshot`, namespace, labels } })
 
     // Network policies are off on a new Auto Mode cluster. The provider writes one per sandbox,
     // so that only that sandbox reaches the pods holding its credentials.
@@ -148,6 +177,7 @@ export default Alchemy.Stack(
         { apiGroups: ["node.k8s.io"], resources: ["runtimeclasses"], verbs: ["get"] },
         { apiGroups: ["storage.k8s.io"], resources: ["storageclasses"], verbs: ["get"] },
         { apiGroups: ["karpenter.sh"], resources: ["nodepools"], verbs: ["get", "list"] },
+        { apiGroups: ["eks.amazonaws.com"], resources: ["nodeclasses"], verbs: ["get", "list"] },
         { apiGroups: ["scheduling.k8s.io"], resources: ["priorityclasses"], verbs: ["get"] },
       ],
     })
@@ -161,16 +191,34 @@ export default Alchemy.Stack(
 
     // ---------------------------------------------------------------- the nodes sandboxes run on
 
+    // Custom NodeClass giving sandbox nodes fast 300 GiB @ 500 MB/s gp3 ephemeral storage (or NVMe
+    // instance-store when SBX_NODE_STORAGE=instance-store), so emptyDir disks start in milliseconds.
+    const nodeClass = yield* manifest("NodeClass", {
+      apiVersion: "eks.amazonaws.com/v1",
+      kind: "NodeClass",
+      metadata: { name: prefix, labels },
+      spec: {
+        role: cluster.managedNodeRoleName,
+        subnetSelectorTerms: network.privateSubnetIds.map((id) => ({ id })),
+        securityGroupSelectorTerms: [{ id: cluster.resourcesVpcConfig.clusterSecurityGroupId }],
+        ephemeralStorage: {
+          size: `${nodeDiskGb}Gi`,
+          iops: nodeDiskIops,
+          throughput: nodeDiskThroughput,
+        },
+      },
+    })
+
     // Graviton: an image built on an Apple Silicon machine runs there as it is, and a sandbox gets
     // whole cores (on Intel and AMD nodes two sandboxes never share a core's two threads, which
-    // leaves them about half the vCPUs). All in one zone: a sandbox's disk lives in a zone, and it
-    // can only wake on a node there. A profile that builds for linux/amd64 lands on Auto Mode's own
-    // `general-purpose` pool instead.
+    // leaves them about half the vCPUs). Kept in one zone to avoid cross-AZ NAT charges (S3
+    // traffic uses the gateway endpoint and snapshots wake in any zone). A profile that builds for
+    // linux/amd64 lands on Auto Mode's own `general-purpose` pool instead.
     const zone = network.availabilityZones[0]!
     const nodes = (always?: { readonly cpus: string }) => ({
       metadata: { labels },
       spec: {
-        nodeClassRef: { group: "eks.amazonaws.com", kind: "NodeClass", name: "default" },
+        nodeClassRef: { group: "eks.amazonaws.com", kind: "NodeClass", name: nodeClass.name },
         requirements: [
           // Launched able to run Nitro Sandboxes. A node that comes for a waiting sandbox is anyway;
           // one that is made ahead of time is only when the pool says so.
@@ -184,6 +232,7 @@ export default Alchemy.Stack(
           { key: "eks.amazonaws.com/instance-category", operator: "In", values: always ? ["m"] : ["c", "m", "r"] },
           { key: "eks.amazonaws.com/instance-generation", operator: "Gt", values: ["6"] },
           { key: "topology.kubernetes.io/zone", operator: "In", values: [zone] },
+          ...(nodeStorage === "instance-store" ? [{ key: "eks.amazonaws.com/instance-local-nvme", operator: "Gt", values: ["0"] }] : []),
           ...(always ? [{ key: "eks.amazonaws.com/instance-cpu", operator: "In", values: [always.cpus] }] : []),
         ],
       },
@@ -213,6 +262,70 @@ export default Alchemy.Stack(
 
     const { accountId, region } = yield* AWS.AWSEnvironment.current
     const arn = (service: string, resource: string) => `arn:aws:${service}:${region}:${accountId}:${resource}`
+    const snapshotBucketName = overrideBucket || `${prefix}-snapshots-${accountId}-${region}`
+    const snapshotBucketArn = `arn:aws:s3:::${snapshotBucketName}`
+
+    // Immutable sandbox snapshots while asleep, reached free over the VPC's S3 gateway endpoint.
+    const snapshots = yield* AWS.S3.Bucket("Snapshots", {
+      bucketName: snapshotBucketName,
+      encryption: { sseAlgorithm: "AES256", bucketKeyEnabled: true },
+      publicAccessBlock: { blockPublicAcls: true, ignorePublicAcls: true, blockPublicPolicy: true, restrictPublicBuckets: true },
+      objectOwnership: "BucketOwnerEnforced",
+      lifecycleRules: [
+        {
+          ID: "abort-incomplete-uploads",
+          Status: "Enabled",
+          Filter: { Prefix: "" },
+          AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 },
+        },
+        {
+          ID: "expire-exit-pointers",
+          Status: "Enabled",
+          Filter: { Prefix: "exits/" },
+          Expiration: { Days: 7 },
+        },
+      ],
+      tags: labels,
+    })
+
+    // Least-privilege IAM role for `<prefix>-snapshot` sidecars: can read/write snapshots and exit
+    // records, never delete or list.
+    const snapshotRole = yield* AWS.IAM.Role("SnapshotRole", {
+      roleName: `${prefix}-snapshot`,
+      description: "What sbxctl's nitro snapshot sidecar does with S3 on behalf of a sandbox",
+      assumeRolePolicyDocument: {
+        Version: "2012-10-17",
+        Statement: [
+          {
+            Effect: "Allow",
+            Principal: { Service: "pods.eks.amazonaws.com" },
+            Action: ["sts:AssumeRole", "sts:TagSession"],
+          },
+        ],
+      },
+      inlinePolicies: {
+        Snapshots: {
+          Version: "2012-10-17",
+          Statement: [
+            { Effect: "Allow", Action: ["s3:GetObject"], Resource: [`${snapshotBucketArn}/snapshots/*`] },
+            {
+              Effect: "Allow",
+              Action: ["s3:PutObject", "s3:AbortMultipartUpload"],
+              Resource: [`${snapshotBucketArn}/snapshots/*`, `${snapshotBucketArn}/exits/*`, `${snapshotBucketArn}/refs/*`],
+            },
+          ],
+        },
+      },
+      tags: labels,
+    })
+
+    yield* AWS.EKS.PodIdentityAssociation("SnapshotPodIdentity", {
+      clusterName: cluster.clusterName,
+      namespace: app,
+      serviceAccount: `${prefix}-snapshot`,
+      roleArn: snapshotRole.roleArn,
+      tags: labels,
+    })
 
     // Everything the provider does in the account, and nothing else: attach it to whoever uses sbx.
     const policy = yield* AWS.IAM.Policy("UsersPolicy", {
@@ -221,7 +334,7 @@ export default Alchemy.Stack(
       policyDocument: {
         Version: "2012-10-17",
         Statement: [
-          { Effect: "Allow", Action: ["eks:DescribeCluster"], Resource: [cluster.clusterArn] },
+          { Effect: "Allow", Action: ["eks:DescribeCluster", "eks:ListPodIdentityAssociations"], Resource: [cluster.clusterArn] },
           { Effect: "Allow", Action: ["ecr:GetAuthorizationToken"], Resource: ["*"] },
           {
             Effect: "Allow",
@@ -231,6 +344,15 @@ export default Alchemy.Stack(
             ],
             Resource: [images.repositoryArn],
           },
+          // S3 snapshots: `sbx doctor` checks the bucket, wake/exit read manifests/exit records,
+          // and `sbx rm` / `keep_snapshots` pruning manage ref-counted tombstones and delete old snapshot objects.
+          { Effect: "Allow", Action: ["s3:ListBucket", "s3:GetBucketLocation"], Resource: [snapshotBucketArn] },
+          {
+            Effect: "Allow",
+            Action: ["s3:GetObject", "s3:DeleteObject"],
+            Resource: [`${snapshotBucketArn}/snapshots/*`, `${snapshotBucketArn}/exits/*`, `${snapshotBucketArn}/refs/*`, `${snapshotBucketArn}/tombstones/*`],
+          },
+          { Effect: "Allow", Action: ["s3:PutObject"], Resource: [`${snapshotBucketArn}/tombstones/*`] },
           // Named secrets (`sbx secret …`), kept as `<prefix>/secret/<name>`.
           {
             Effect: "Allow",
@@ -251,10 +373,17 @@ export default Alchemy.Stack(
 
     return {
       /** Paste into `[profiles.P.nitro]`; with the defaults, `region` is the only line. */
-      profile: { region, ...(app === "sbx" ? {} : { app }), ...(clusterName === "sbx" ? {} : { cluster: clusterName }) },
+      profile: {
+        region,
+        ...(app === "sbx" ? {} : { app }),
+        ...(clusterName === "sbx" ? {} : { cluster: clusterName }),
+        ...(overrideBucket ? { snapshot_bucket: overrideBucket } : {}),
+      },
       cluster: cluster.clusterName,
       namespace: app,
       images: images.repositoryUri,
+      snapshots: snapshots.bucketName,
+      snapshotRole: snapshotRole.roleArn,
       /** Attach to each of SBX_USERS. */
       usersPolicy: policy.policyArn,
     }

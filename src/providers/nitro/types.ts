@@ -26,10 +26,16 @@ export interface NitroOptions {
   readonly namespace?: string
   /** Default "isolated-sandbox". */
   readonly runtimeClass?: string
-  /** The StorageClass of a sandbox's disk. Default: `app`, with "sbx-" before it if it has none. */
+  /** How a running sandbox's writable disk is backed. "ephemeral" (default): fast local emptyDir + loopback ext4. "ebs": Generic Ephemeral EBS volume. */
+  readonly disk?: "ephemeral" | "ebs"
+  /** The StorageClass of a sandbox's EBS disk (when `disk` is "ebs" or waking legacy PVCs). Default: `app`, with "sbx-" before it if it has none. */
   readonly storageClass?: string
   /** The ServiceAccount a sidecar takes its identity from. Default "<prefix>-sidecar". */
   readonly sidecarServiceAccount?: string
+  /** The ServiceAccount the snapshot sidecar takes its identity from. Default "<prefix>-snapshot". */
+  readonly snapshotServiceAccount?: string
+  /** The S3 bucket where snapshots are kept. Default "<prefix>-snapshots-<account>-<region>". */
+  readonly snapshotBucket?: string
   /** The ECR repository images are pushed to. Default "<prefix>-images". */
   readonly ecrRepo?: string
   /** The size of a new sandbox's disk. Default 30. */
@@ -57,8 +63,11 @@ export interface NitroConfig {
   readonly cluster: string
   readonly namespace: string
   readonly runtimeClass: string
+  readonly disk: "ephemeral" | "ebs"
   readonly storageClass: string
   readonly sidecarServiceAccount: string
+  readonly snapshotServiceAccount: string
+  readonly snapshotBucket?: string
   readonly ecrRepo: string
   readonly diskGiB: number
   readonly platform: string
@@ -87,6 +96,8 @@ export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => 
     if (!NAME_RE.test(name)) refuse(`${key} must be a Kubernetes name (lowercase letters, digits and dashes), not ${JSON.stringify(name)}`)
     return name
   }
+  const disk = options.disk ?? "ephemeral"
+  if (disk !== "ephemeral" && disk !== "ebs") refuse(`disk is "ephemeral" or "ebs", not ${JSON.stringify(options.disk)}`)
   const diskGiB = options.diskGiB ?? 30
   if (!Number.isInteger(diskGiB) || diskGiB < 1) refuse(`diskGiB must be a positive integer, not ${JSON.stringify(options.diskGiB)}`)
   const platform = options.platform || "linux/arm64"
@@ -95,6 +106,10 @@ export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => 
   const namespace = named("namespace", options.namespace, app)
   const reserve = options.reserve ?? 0
   if (!Number.isInteger(reserve) || reserve < 0) refuse(`reserve is how many sandboxes' worth of room may be held ahead of time, 0 or more, not ${JSON.stringify(options.reserve)}`)
+  const snapshotBucket = options.snapshotBucket || undefined
+  if (snapshotBucket !== undefined && !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(snapshotBucket)) {
+    refuse(`snapshotBucket must be a valid S3 bucket name, not ${JSON.stringify(options.snapshotBucket)}`)
+  }
   return {
     region,
     ...(options.awsProfile ? { awsProfile: options.awsProfile } : {}),
@@ -103,8 +118,11 @@ export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => 
     cluster,
     namespace,
     runtimeClass: named("runtimeClass", options.runtimeClass, "isolated-sandbox"),
+    disk,
     storageClass: named("storageClass", options.storageClass, prefix),
     sidecarServiceAccount: named("sidecarServiceAccount", options.sidecarServiceAccount, `${prefix}-sidecar`),
+    snapshotServiceAccount: named("snapshotServiceAccount", options.snapshotServiceAccount, `${prefix}-snapshot`),
+    ...(snapshotBucket ? { snapshotBucket } : {}),
     ecrRepo: options.ecrRepo || `${prefix}-images`,
     diskGiB,
     platform,
@@ -176,12 +194,65 @@ export const parseInstanceId = (id: string): { readonly pod: string; readonly bo
   return provider === "nitro" && kind === "pod" && pod && boot && !rest.length ? { pod, boot } : null
 }
 
-/** A sandbox's one snapshot is its disk: the volume claim that outlives its pods. */
+/** A sandbox's snapshot is an immutable S3 archive (`nitro:s3:<id>`), or from an earlier version its kept PVC (`nitro:disk:<pvc>`). */
+export const SNAPSHOT_ID_RE = /^[a-z0-9][a-z0-9-]{0,80}$/
 export const diskOf = (pod: string) => `${pod}-disk`
-export const snapshotId = (disk: string) => `nitro:disk:${disk}`
-export const parseSnapshotId = (id: string): { readonly disk: string } | null => {
-  const [provider, kind, disk, ...rest] = id.split(":")
-  return provider === "nitro" && kind === "disk" && disk && !rest.length ? { disk } : null
+export const s3SnapshotId = (id: string) => `nitro:s3:${id}`
+export const diskSnapshotId = (disk: string) => `nitro:disk:${disk}`
+export const snapshotId = s3SnapshotId
+export type ParsedSnapshotId = { readonly kind: "s3"; readonly id: string } | { readonly kind: "disk"; readonly disk: string }
+export const parseSnapshotId = (id: string): ParsedSnapshotId | null => {
+  const [provider, kind, value, ...rest] = id.split(":")
+  if (provider !== "nitro" || !value || rest.length) return null
+  if (kind === "s3") return SNAPSHOT_ID_RE.test(value) ? { kind: "s3", id: value } : null
+  if (kind === "disk") return { kind: "disk", disk: value }
+  return null
+}
+
+/** A prebuilt image for `sbx image build` (`nitro:image:<arch>:<ecrUri>`) or `sbx image bake` (`nitro:s3:<id>`). */
+export const prebuiltImageId = (arch: string, uri: string) => `nitro:image:${arch}:${uri}`
+export type ParsedPrebuiltId = { readonly kind: "image"; readonly arch: string; readonly uri: string } | { readonly kind: "s3"; readonly id: string }
+export const parsePrebuiltId = (raw: string): ParsedPrebuiltId | null => {
+  const match = /^nitro:image:(amd64|arm64):(.+)$/.exec(raw)
+  if (match) return { kind: "image", arch: match[1]!, uri: match[2]! }
+  const snap = parseSnapshotId(raw)
+  return snap?.kind === "s3" ? snap : null
+}
+
+export interface SnapshotLayer {
+  readonly id: string
+  readonly dataKey: string
+  readonly compression: "zstd" | "gzip"
+  readonly sizeBytes: number
+}
+
+export interface SnapshotManifest {
+  readonly version: 1 | 2
+  readonly id: string
+  readonly image: string
+  readonly arch: string
+  readonly compression: "zstd" | "gzip"
+  readonly dataKey: string
+  readonly sizeBytes: number
+  readonly kind?: "base" | "delta"
+  readonly parent?: string
+  readonly baseId?: string
+  readonly depth?: number
+  readonly ancestors?: ReadonlyArray<SnapshotLayer>
+  readonly baseSizeBytes?: number
+  readonly cumulativeDeltaBytes?: number
+  readonly dockerKey?: string
+  readonly dockerCompression?: "zstd" | "gzip"
+  readonly dockerSizeBytes?: number
+  readonly dockerOwner?: string
+  readonly dockerDigest?: string
+  readonly sandbox?: string
+  readonly createdAt: string
+}
+
+export interface ExitRecord {
+  readonly snapshot: string
+  readonly createdAt: string
 }
 
 export const shortMessage = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)).split("\n")[0]!.slice(0, 400)

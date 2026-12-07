@@ -16,6 +16,8 @@ export interface FakeNitro {
   readonly secrets: Map<string, { value: string; arn: string; deleted: boolean }>
   readonly ecrRepos: Set<string>
   readonly ecrImages: Set<string>
+  readonly s3Buckets: Map<string, Map<string, string>>
+  readonly podIdentities: Set<string>
   readonly clusters: Map<string, { status: string; version: string; oidcIssuer: string }>
   /** Every object in the cluster, by `kind/namespace/name` (no namespace for cluster-wide kinds). */
   readonly objects: Map<string, KubeObject>
@@ -64,6 +66,7 @@ export const fakeNitro = (): FakeNitro => {
   put({ kind: "RuntimeClass", metadata: { name: "isolated-sandbox" } })
   put({ kind: "StorageClass", metadata: { name: "sbx" }, provisioner: "ebs.csi.eks.amazonaws.com" })
   put({ kind: "ServiceAccount", metadata: { name: "sbx-sidecar", namespace: "sbx" } })
+  put({ kind: "ServiceAccount", metadata: { name: "sbx-snapshot", namespace: "sbx" } })
   put({ kind: "PriorityClass", metadata: { name: "sbx-reserve" }, value: -10, preemptionPolicy: "Never" })
   put({ kind: "ConfigMap", metadata: { name: "amazon-vpc-cni", namespace: "kube-system" }, data: { "enable-network-policy-controller": "true" } })
   const pool = (name: string, arch: string, more: KubeObject = {}) =>
@@ -78,6 +81,8 @@ export const fakeNitro = (): FakeNitro => {
     secrets,
     ecrRepos: new Set(["sbx-images"]),
     ecrImages: new Set(),
+    s3Buckets: new Map([[`sbx-snapshots-${account}-us-west-2`, new Map()]]),
+    podIdentities: new Set(["sbx/sbx/sbx-snapshot"]),
     clusters: new Map([["sbx", { status: "ACTIVE", version: "1.37", oidcIssuer: "https://oidc.eks.us-west-2.amazonaws.com/id/FAKECLUSTER123" }]]),
     objects,
     dockerBuilds: [],
@@ -128,12 +133,60 @@ export const fakeNitro = (): FakeNitro => {
     if (svc === "sts" && op === "get-caller-identity") return ok(JSON.stringify({ Account: account, Arn: `arn:aws:iam::${account}:user/tester` }))
 
     if (svc === "eks") {
-      const cluster = state.clusters.get(flag(args, "--name") ?? flag(args, "--cluster-name") ?? "")
+      const clusterName = flag(args, "--name") ?? flag(args, "--cluster-name") ?? ""
+      const cluster = state.clusters.get(clusterName)
       if (!cluster) return err("An error occurred (ResourceNotFoundException) when calling the DescribeCluster operation: No cluster found")
       if (op === "get-token") return ok(JSON.stringify({ status: { token: "k8s-aws-v1.fake" } }))
       if (op === "describe-cluster") {
         return ok(JSON.stringify({ cluster: { status: cluster.status, version: cluster.version, endpoint: "https://FAKE.gr7.us-west-2.eks.amazonaws.com", certificateAuthority: { data: "RkFLRQ==" }, identity: { oidc: { issuer: cluster.oidcIssuer } } } }))
       }
+      if (op === "list-pod-identity-associations") {
+        const ns = flag(args, "--namespace") ?? ""
+        const sa = flag(args, "--service-account") ?? ""
+        const has = state.podIdentities.has(`${clusterName}/${ns}/${sa}`)
+        return ok(JSON.stringify({ associations: has ? [{ clusterName, namespace: ns, serviceAccount: sa, associationId: "a-fake123", associationArn: `arn:aws:eks:${region}:${account}:podidentityassociation/${clusterName}/a-fake123` }] : [] }))
+      }
+    }
+
+    if (svc === "s3api") {
+      const b = flag(args, "--bucket") ?? ""
+      if (op === "head-bucket") {
+        return state.s3Buckets.has(b) ? ok() : err("An error occurred (404) when calling the HeadBucket operation: Not Found")
+      }
+      if (op === "put-object") {
+        const objectsInBucket = state.s3Buckets.get(b)
+        if (!objectsInBucket) return err("An error occurred (NoSuchBucket) when calling the PutObject operation")
+        objectsInBucket.set(flag(args, "--key") ?? "", input ?? "")
+        return ok(JSON.stringify({ ETag: '"fake"' }))
+      }
+      if (op === "head-object") {
+        const objectsInBucket = state.s3Buckets.get(b)
+        if (!objectsInBucket) return err("An error occurred (NoSuchBucket) when calling the HeadObject operation")
+        const val = objectsInBucket.get(flag(args, "--key") ?? "")
+        return val !== undefined ? ok(JSON.stringify({ ContentLength: Buffer.byteLength(val) })) : err("An error occurred (404) when calling the HeadObject operation: Not Found")
+      }
+      if (op === "list-objects-v2") {
+        const objectsInBucket = state.s3Buckets.get(b)
+        if (!objectsInBucket) return err("An error occurred (NoSuchBucket) when calling the ListObjectsV2 operation")
+        const prefix = flag(args, "--prefix") ?? ""
+        const maxKeys = Number(flag(args, "--max-keys") ?? "1000")
+        const keys = [...objectsInBucket.keys()].filter((k) => k.startsWith(prefix)).sort().slice(0, maxKeys)
+        return ok(JSON.stringify({ Contents: keys.map((Key) => ({ Key })) }))
+      }
+      if (op === "delete-object") {
+        const objectsInBucket = state.s3Buckets.get(b)
+        if (!objectsInBucket) return err("An error occurred (NoSuchBucket) when calling the DeleteObject operation")
+        objectsInBucket.delete(flag(args, "--key") ?? "")
+        return ok()
+      }
+    }
+
+    if (svc === "s3" && op === "cp") {
+      const match = /^s3:\/\/([^/]+)\/(.+)$/.exec(args[2] ?? "")
+      if (!match) return err(`bad s3 uri: ${args[2]}`)
+      const content = state.s3Buckets.get(match[1]!)?.get(match[2]!)
+      if (content === undefined) return err("fatal error: An error occurred (404) when calling the HeadObject operation: Key does not exist")
+      return ok(content)
     }
 
     if (svc === "ecr") {
@@ -196,6 +249,12 @@ export const fakeNitro = (): FakeNitro => {
       const given = JSON.parse(input ?? "{}") as KubeObject
       for (const object of (given.kind === "List" ? given.items : [given]) as KubeObject[]) {
         if (object.kind === "PersistentVolumeClaim" && !state.the("storageclass", object.spec.storageClassName)) return err(`storageclass "${object.spec.storageClassName}" not found`)
+        if (object.kind === "Pod") {
+          for (const vol of (object.spec?.volumes ?? []) as KubeObject[]) {
+            const sc = vol?.ephemeral?.volumeClaimTemplate?.spec?.storageClassName
+            if (sc && !state.the("storageclass", sc)) return err(`storageclass "${sc}" not found`)
+          }
+        }
         if (object.kind === "Pod" && object.spec.priorityClassName && !state.the("priorityclass", object.spec.priorityClassName)) {
           return err(`Error from server (Forbidden): pods "${object.metadata.name}" is forbidden: no PriorityClass with name ${object.spec.priorityClassName} was found`)
         }
@@ -241,11 +300,50 @@ export const fakeNitro = (): FakeNitro => {
 
     if (op === "exec") {
       const pod = args[args.indexOf("-i") + 1]!
-      const command = args.at(-1) ?? ""
+      const snapIdx = args.indexOf("--snapshot")
+      const snapId = snapIdx >= 0 ? args[snapIdx + 1] ?? "" : ""
+      const command = snapIdx >= 0 ? `--snapshot ${snapId}` : (args.at(-1) ?? "")
       const inSandbox = args.includes("--in")
       if (objects.get(key("pod", pod, ns))?.status?.phase !== "Running") return err(`pod "${pod}" is not running`)
       state.execs.push({ pod, container: flag(args, "-c") ?? "", command, inSandbox, ...(input !== undefined ? { stdin: input } : {}) })
       const done = state.onExec?.(command, input) ?? ok()
+      if (snapIdx >= 0 && done.code === 0) {
+        const snapSecret = objects.get(key("secret", `${pod}-snapshot`, ns))
+        const cfg = snapSecret?.stringData?.["config.json"] ? (JSON.parse(snapSecret.stringData["config.json"]) as Record<string, any>) : null
+        if (cfg) {
+          const bucketMap = state.s3Buckets.get(String(cfg.bucket))
+          if (bucketMap) {
+            const dataKey = `snapshots/${snapId}.tar.zst`
+            const prevLayers = ((cfg.restore_layers as Array<{ id: string; data_key: string; compression: string; size_bytes: number }>) ?? []).slice()
+            const isDelta = prevLayers.length > 0 && prevLayers.length <= 5
+            const ancestors = isDelta
+              ? prevLayers.map((l) => ({ id: l.id, dataKey: l.data_key, compression: l.compression, sizeBytes: l.size_bytes }))
+              : []
+            const sizeBytes = isDelta ? 7 : 17
+            const manifest = {
+              version: 2,
+              kind: isDelta ? "delta" : "base",
+              id: snapId,
+              image: cfg.image,
+              arch: cfg.arch,
+              compression: "zstd",
+              dataKey,
+              sizeBytes,
+              baseId: isDelta ? String(cfg.restore_base_id || ancestors[0]!.id) : snapId,
+              depth: ancestors.length,
+              ancestors,
+              ...(isDelta ? { parent: ancestors.at(-1)!.id } : {}),
+              baseSizeBytes: isDelta ? Number(cfg.restore_base_bytes || ancestors[0]!.sizeBytes || 17) : sizeBytes,
+              cumulativeDeltaBytes: isDelta ? Number(cfg.restore_cum_delta_bytes || 0) + sizeBytes : 0,
+              sandbox: cfg.sandbox,
+              createdAt: new Date().toISOString(),
+            }
+            for (const a of ancestors) bucketMap.set(`refs/${a.id}/${snapId}`, "")
+            bucketMap.set(dataKey, isDelta ? "delta-7" : "fake-zstd-archive")
+            bucketMap.set(`snapshots/${snapId}.json`, JSON.stringify(manifest))
+          }
+        }
+      }
       if (done.stdout) onStdout?.(done.stdout)
       return done
     }

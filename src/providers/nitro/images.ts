@@ -14,7 +14,7 @@ export interface ImageBuilder {
   readonly ensure: (spec: ImageSpec, platform: string, announce: (message: string) => void) => Promise<string>
 }
 
-export const dockerfileOf = (spec: ImageSpec): string => [`FROM ${spec.base}`, ...orderedSteps(spec).flatMap((s) => s.commands)].join("\n") + "\n"
+export const dockerfileOf = (spec: ImageSpec): string => [`FROM ${spec.prebuilt || spec.base}`, ...orderedSteps(spec).flatMap((s) => s.commands)].join("\n") + "\n"
 
 /** What an image is tagged with: the same steps for the same platform are the same image. */
 export const imageHash = (spec: ImageSpec, platform: string): string => createHash("sha256").update(`${platform}\n${dockerfileOf(spec)}`).digest("hex").slice(0, 16)
@@ -49,16 +49,24 @@ export const createImageBuilder = (config: NitroConfig, aws: AwsServices, transp
     )
     if (there) return uri
     announce(`building the sandbox image on this machine and pushing it to ECR (${tag}; once per image)`)
+    let loggedIn = false
+    const login = async () => {
+      if (loggedIn) return
+      const password = await aws.awsText(["ecr", "get-login-password"])
+      await docker("login", ["login", "--username", "AWS", "--password-stdin", registry], { input: `${password}\n`, timeoutMs: 60_000 })
+      loggedIn = true
+    }
+    if (spec.prebuilt?.includes(".dkr.ecr.")) await login()
     await docker("build", ["build", "--platform", platform, "-t", uri, "-"], { input: dockerfileOf(spec), timeoutMs: 3_600_000 })
-    const password = await aws.awsText(["ecr", "get-login-password"])
-    await docker("login", ["login", "--username", "AWS", "--password-stdin", registry], { input: `${password}\n`, timeoutMs: 60_000 })
+    await login()
     await docker("push", ["push", uri], { timeoutMs: 3_600_000 })
     return uri
   }
 
   return {
     ensure: (spec, platform, announce) => {
-      const hash = imageHash(spec, platform)
+      if (spec.prebuilt && spec.steps.length === 0) return Promise.resolve(spec.prebuilt)
+      const hash = `${platform}:${imageHash(spec, platform)}`
       const running = building.get(hash)
       if (running) return running
       const work = build(spec, platform, announce).catch((cause) => {
