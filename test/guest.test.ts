@@ -449,33 +449,46 @@ describe("uploadCompact", () => {
       .replace("mkdir -p /run/sbx", `mkdir -p '${root}'`)
       .replaceAll("/run/sbx/events", `${root}/events`)
       .replaceAll("/run/sbx/state", `${root}/state`)
-    const driver = `
-      set -e
-      while [ ! -e '${root}/go-0a1b2c' ]; do sleep 0.02; done
-      echo 'ssh:ready' >> '${root}/events'
-      echo 'booting' > '${root}/state'
-      sleep 0.08
-      echo 't3:ready' >> '${root}/events'
-      echo 'ready' > '${root}/state'
-    `
-    const drv = spawn("bash", ["-c", driver], { stdio: "ignore" })
+    const proc = spawn("bash", ["-s"], { stdio: ["pipe", "pipe", "pipe"] })
+    let stdout = ""
+    let stderr = ""
+    let ended = false
+    let look = () => {}
+    proc.stdout.on("data", (chunk) => ((stdout += String(chunk)), look()))
+    proc.stderr.on("data", (chunk) => (stderr += String(chunk)))
+    const exit = new Promise<number | null>((resolve) => proc.once("close", (code) => ((ended = true), look(), resolve(code))))
+    /**
+     * Until the watcher has printed `line`. It looks at the files every so often, and a state that
+     * is written over before it looked is one it never saw: so each step here waits for the one
+     * before it to have been seen, however slow the machine is.
+     */
+    const printed = (line: string) =>
+      new Promise<void>((resolve, reject) => {
+        look = () => {
+          if (stdout.split("\n").includes(line)) resolve()
+          else if (ended) reject(new Error(`the watcher ended without printing ${line}: ${JSON.stringify(stdout)} ${stderr}`))
+        }
+        look()
+      })
     try {
-      const proc = spawn("bash", ["-s"], { stdio: ["pipe", "pipe", "pipe"] })
       proc.stdin.end(moved)
-      const [code, stdout, stderr] = await Promise.all([
-        new Promise<number | null>((resolve) => proc.once("exit", resolve)),
-        new Response(proc.stdout as unknown as ReadableStream).text(),
-        new Response(proc.stderr as unknown as ReadableStream).text(),
-      ])
-      expect({ code, stderr }).toEqual({ code: 0, stderr: "" })
-      const lines = stdout.trim().split("\n")
-      expect(lines[0]).toBe("__SBX_UPLOADED__")
-      expect(lines).toContain("E:ssh:ready")
-      expect(lines).toContain("E:t3:ready")
-      expect(lines).toContain("S:booting")
-      expect(lines).toContain("S:ready")
+      // The marker comes after the files and the flag: the boot may start.
+      await printed("__SBX_UPLOADED__")
+      expect(existsSync(`${root}/go-0a1b2c`)).toBe(true)
+      expect(readFileSync(`${root}/a.txt`, "utf8")).toBe("ok\n")
+      // The boot, as runner.sh writes it: events are added to one file, the state replaces another.
+      writeFileSync(`${root}/events`, "ssh:ready\n")
+      await printed("E:ssh:ready")
+      writeFileSync(`${root}/state`, "booting\n")
+      await printed("S:booting")
+      writeFileSync(`${root}/events`, "ssh:ready\nt3:ready\n")
+      await printed("E:t3:ready")
+      writeFileSync(`${root}/state`, "ready\n")
+      expect({ code: await exit, stderr }).toEqual({ code: 0, stderr: "" })
+      // Each event once, each state once, in the order they happened; and nothing after ready.
+      expect(stdout.trim().split("\n")).toEqual(["__SBX_UPLOADED__", "E:ssh:ready", "S:booting", "E:t3:ready", "S:ready"])
     } finally {
-      drv.kill("SIGKILL")
+      proc.kill("SIGKILL")
     }
   })
 })
