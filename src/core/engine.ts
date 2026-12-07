@@ -777,9 +777,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               ),
             ),
           ),
+          // Stopped while it boots (Ctrl-C): the new instance goes, and the record is as it was. A
+          // sandbox's first instance is all there is of it, so it goes entirely (where stopping
+          // only pauses it, as on exe.dev, it would be left behind holding the name).
           Effect.onInterrupt(() =>
             Effect.gen(function* () {
-              yield* Effect.ignore(instance.terminate)
+              yield* Effect.ignore(firstBoot ? (instance.destroy ?? instance.terminate) : instance.terminate)
               store.update(name, beforeWake)
             }),
           ),

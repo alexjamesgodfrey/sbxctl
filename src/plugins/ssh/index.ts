@@ -11,9 +11,9 @@
  *   - a key (<state dir>/ssh/id_ed25519) and a `Host sbx-<sandbox>` entry, included from
  *     ~/.ssh/config, whose ProxyCommand is `sbx ssh-proxy`: it mints the token, wakes the
  *     sandbox when it is asleep, and carries the connection. Rex, editors and `ssh` use it as is.
- *   - for a sandbox that a plugin asked it for (the network's `noWakeHost`), a second entry,
- *     `Host sbx-<sandbox>.nowake`, the same but for a connection that never wakes the sandbox:
- *     for an app that connects again by itself, which would otherwise keep it awake.
+ *   - a second entry, `Host sbx-<sandbox>.nowake`, the same but for a connection that never
+ *     wakes the sandbox: for an app that connects again by itself, which would otherwise keep
+ *     it awake. SBX_SSH_NO_WAKE=1 in the environment of ssh does the same for any connection.
  *   - while the sandbox is awake, a forwarder in the background (`sbx ssh-forward`) that brings
  *     its T3 server and its published ports to this machine's loopback, each on a port of its
  *     own that stays the same, so T3 Code and a browser always find it at one address. A
@@ -201,20 +201,18 @@ const writeConfig = (hosts: Record<string, HostEntry>) => {
 export const noWakeAlias = (sandbox: string) => `${hostAlias(sandbox)}.nowake`
 
 /**
- * A sandbox's host in this machine's ssh config, as `entry(wake)` makes it. Its name wakes it. Its
- * no-wake name is written once something asks for one (`noWake`), and from then on whenever the
- * name is. null: the sandbox is gone, and so are both.
+ * A sandbox's hosts in this machine's ssh config, as `entry(wake)` makes them: its name, which
+ * wakes it, and its no-wake name, which never does. null: the sandbox is gone, and so are both.
  */
-const setHost = (sandbox: string, entry: ((wake: boolean) => HostEntry) | null, noWake = false) => {
+const setHost = (sandbox: string, entry: ((wake: boolean) => HostEntry) | null) => {
   const hosts = readJson<Record<string, HostEntry>>(hostsPath(), {})
   const [name, quiet] = [hostAlias(sandbox), noWakeAlias(sandbox)]
   if (!entry) {
     delete hosts[name]
     delete hosts[quiet]
-  } else if (noWake) hosts[quiet] = entry(false)
-  else {
+  } else {
     hosts[name] = entry(true)
-    if (hosts[quiet]) hosts[quiet] = entry(false)
+    hosts[quiet] = entry(false)
   }
   writeJson(hostsPath(), hosts)
   writeConfig(hosts)
@@ -359,15 +357,22 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
   const commands: PluginCommand[] = [
     {
       name: "ssh",
-      summary: "a shell in a sandbox, waking it if it is asleep; a command after --",
+      summary: "a shell in a sandbox, waking it if it is asleep; a command after --. --no-wake: only if it is awake (exit 255 when asleep)",
       positionals: "NAME [-- COMMAND...]",
-      run: async (ctx: CommandContext, { positionals }) => {
+      options: { "no-wake": { type: "boolean", description: "never wake it: when it is asleep, say so and exit 255" } },
+      run: async (ctx: CommandContext, { values, positionals }) => {
         const [name, ...command] = positionals
-        if (!name) throw new Error("usage: sbx ssh NAME [-- COMMAND...]")
-        const opened = await ctx.open(name, { wake: true })
-        if (!opened) throw new Error(`${name} did not wake`)
+        if (!name) throw new Error("usage: sbx ssh NAME [--no-wake] [-- COMMAND...]")
+        const noWake = values["no-wake"] === true || process.env.SBX_SSH_NO_WAKE === "1"
+        const opened = await ctx.open(name, { wake: !noWake })
+        if (!opened) {
+          if (!noWake) throw new Error(`${name} did not wake`)
+          process.stderr.write(`sbx: ${name} is asleep (--no-wake): \`sbx up ${name}\` wakes it\n`)
+          return 255
+        }
         await connect(opened.ctx, opened.instance)
-        const r = spawnSync("ssh", ["-F", configPath(), ...(command.length ? [] : ["-t"]), hostAlias(name), ...command], { stdio: "inherit" })
+        const host = noWake ? noWakeAlias(name) : hostAlias(name)
+        const r = spawnSync("ssh", ["-F", configPath(), ...(command.length ? [] : ["-t"]), host, ...command], { stdio: "inherit" })
         return r.status ?? 1
       },
     },
@@ -589,7 +594,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
           // Made when asked for, so that nobody gets a second host per sandbox they didn't want.
           noWakeHost: (sandbox) => {
             ensureKey()
-            setHost(sandbox, hostEntry(ctx.profile.name, sandbox), true)
+            setHost(sandbox, hostEntry(ctx.profile.name, sandbox))
             return noWakeAlias(sandbox)
           },
         },

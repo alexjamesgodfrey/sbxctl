@@ -120,22 +120,12 @@ export const carry = (url: string, token: string, header = "Authorization", open
         // ignore
       }
     }
-    const onInputClosed = () => {
-      if (!opened) {
-        closeSocket()
-        finish("refused")
-      }
-    }
     const finish = (result: "done" | "refused") => {
       if (settled) return
       settled = true
       if (openTimer) clearTimeout(openTimer)
-      process.stdin.off("end", onInputClosed)
-      process.stdin.off("close", onInputClosed)
       resolve(result)
     }
-    process.stdin.once("end", onInputClosed)
-    process.stdin.once("close", onInputClosed)
     openTimer = setTimeout(() => {
       if (!opened) {
         closeSocket()
@@ -154,8 +144,6 @@ export const carry = (url: string, token: string, header = "Authorization", open
       opened = true
       if (openTimer) clearTimeout(openTimer)
       openTimer = undefined
-      process.stdin.off("end", onInputClosed)
-      process.stdin.off("close", onInputClosed)
       for await (const chunk of Bun.stdin.stream()) {
         ws.send(chunk)
         while (ws.bufferedAmount > 1 << 22) await sleep(5)

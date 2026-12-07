@@ -2,7 +2,7 @@
  * SSH as the network, GitHub as each person, and Rex over ssh. Nothing leaves the process: the
  * instance is a stand-in that records what it is asked, and the forwarder is never started.
  */
-import { beforeEach, describe, expect, test } from "bun:test"
+import { beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
@@ -293,15 +293,14 @@ describe("the ssh plugin", () => {
     expect(existsSync(paths.tokenPath("api"))).toBe(false)
   })
 
-  test("a name that never wakes the sandbox: made when asked for, kept up to date, removed with it", async () => {
+  test("a name that never wakes the sandbox: there for every sandbox, kept up to date, removed with it", async () => {
     const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
     const ctx = context()
     plugin.register!(ctx)
     await plugin.ready!(ctx, instance(), { pair: false, open: true })
     const block = (alias: string) => readFileSync(paths.configPath(), "utf8").split(/^(?=Host )/m).filter((b) => b.startsWith(`Host ${alias}\n`)).map((b) => `${b.trimEnd()}\n`)
-    // Nobody asked for one: a sandbox is one host in your ssh config.
-    expect(readFileSync(paths.configPath(), "utf8")).not.toContain("nowake")
-    expect(readFileSync(paths.hostsPath(), "utf8")).not.toContain("nowake")
+    // Without anyone asking: every sandbox has both names.
+    expect(block("sbx-api.nowake")).toHaveLength(1)
 
     const { noWakeHost } = ctx.registry.network!.ssh!
     expect(noWakeHost!("api")).toBe("sbx-api.nowake")
@@ -328,7 +327,7 @@ describe("the ssh plugin", () => {
     // Another sandbox's stays as it is, and goes only with that sandbox.
     expect(noWakeHost!("web")).toBe("sbx-web.nowake")
     await plugin.removed!(ctx)
-    expect(Object.keys(JSON.parse(readFileSync(paths.hostsPath(), "utf8")))).toEqual(["sbx-web.nowake"])
+    expect(Object.keys(JSON.parse(readFileSync(paths.hostsPath(), "utf8")))).toEqual(["sbx-web", "sbx-web.nowake"])
     expect(block("sbx-api")).toEqual([])
     expect(block("sbx-api.nowake")).toEqual([])
     expect(block("sbx-web.nowake")).toHaveLength(1)
@@ -612,5 +611,41 @@ describe("what only touches your machine", () => {
     const theirs = (await claude().sandbox!({ ...context({ owner: "someone-else" }), registry: reg })) as { env: Record<string, string> }
     expect(mine.env.ANTHROPIC_BASE_URL).toBe("https://my-proxy.example")
     expect(theirs.env.ANTHROPIC_BASE_URL).toBeUndefined()
+  })
+})
+
+describe("sbx ssh --no-wake", () => {
+  const run = async (values: Record<string, unknown>, awake: boolean, env: string | undefined = undefined) => {
+    const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+    const asked: Array<{ wake?: boolean }> = []
+    const ctx = { ...context(), open: async (_name: string, options: { wake?: boolean } = {}) => (asked.push(options), awake ? null : null) }
+    const before = process.env.SBX_SSH_NO_WAKE
+    if (env === undefined) delete process.env.SBX_SSH_NO_WAKE
+    else process.env.SBX_SSH_NO_WAKE = env
+    const err = spyOn(process.stderr, "write").mockImplementation(() => true)
+    try {
+      const code = await Promise.resolve()
+        .then(() => plugin.commands!.find((c) => c.name === "ssh")!.run(ctx as never, { values, positionals: ["api"] }))
+        .catch((e: Error) => e.message)
+      return { code, asked, said: err.mock.calls.map((call: unknown[]) => String(call[0])).join("") }
+    } finally {
+      err.mockRestore()
+      if (before === undefined) delete process.env.SBX_SSH_NO_WAKE
+      else process.env.SBX_SSH_NO_WAKE = before
+    }
+  }
+
+  test("does not wake a sandbox that sleeps: exit 255, and says how to wake it", async () => {
+    const r = await run({ "no-wake": true }, false)
+    expect(r.asked).toEqual([{ wake: false }])
+    expect(r.code).toBe(255)
+    expect(r.said).toContain("api is asleep (--no-wake): `sbx up api` wakes it")
+  })
+
+  test("SBX_SSH_NO_WAKE=1 is the same; without either it wakes", async () => {
+    expect((await run({}, false, "1")).asked).toEqual([{ wake: false }])
+    const woken = await run({}, false)
+    expect(woken.asked).toEqual([{ wake: true }])
+    expect(woken.code).toBe("api did not wake")
   })
 })
