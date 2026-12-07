@@ -5,6 +5,13 @@ if ! command -v codex >/dev/null 2>&1; then
   state "installing codex"
   npm i -g @openai/codex >/var/log/codex-install.log 2>&1 || echo "[sbx] warning: codex did not install (see /var/log/codex-install.log)"
 fi
+# A sandbox from an image, or a snapshot, where npm left out Codex's own program for this platform
+# (see the image step): put it in now, once. Looked for as a directory, which costs nothing.
+codex_dir=$(dirname "$(dirname "$(readlink -f "$(command -v codex 2>/dev/null)" 2>/dev/null)")" 2>/dev/null)
+if [ -f "$codex_dir/package.json" ] && ! ls -d "$codex_dir"/node_modules/@openai/codex-linux-* >/dev/null 2>&1; then
+  state "repairing codex"
+  npm i -g --force @openai/codex >/var/log/codex-install.log 2>&1 || echo "[sbx] warning: codex could not be repaired (see /var/log/codex-install.log)"
+fi
 mkdir -p /root/.codex
 if [ "${SBX_CODEX_AUTH:-proxy}" = api-key ]; then
   # Straight to OpenAI: Codex sends the placeholder OPENAI_API_KEY and the sandbox's egress layer

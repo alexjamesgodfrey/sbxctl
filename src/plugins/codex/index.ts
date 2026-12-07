@@ -23,6 +23,14 @@ export interface CodexOptions {
   readonly baseUrl?: string
 }
 
+/**
+ * Codex's own program is an optional dependency of its npm package, one per platform, and npm
+ * passes over an optional dependency it could not fetch without a word: the install succeeds and
+ * `codex` then fails with "Missing optional dependency". So the image is only built with a Codex
+ * that runs, trying once more before giving up.
+ */
+const CODEX_INSTALL = "RUN npm i -g @openai/codex && (codex --version || (sleep 15 && npm i -g --force @openai/codex && codex --version))"
+
 export const codex = (options: CodexOptions = {}): SandboxPlugin => {
   const model = options.model ?? "gpt-6.2-sol"
   const auth = options.auth ?? "proxy"
@@ -56,7 +64,7 @@ export const codex = (options: CodexOptions = {}): SandboxPlugin => {
         },
       },
     ],
-    image: () => [{ id: "codex", order: 42, commands: ["RUN npm i -g @openai/codex"] }],
+    image: () => [{ id: "codex", order: 42, commands: [CODEX_INSTALL] }],
     sandbox: () =>
       auth === "api-key"
         ? { env: { OPENAI_API_KEY: "sbx-placeholder" }, egress: [{ domain: "api.openai.com", headers: { Authorization: "Bearer $OPENAI_API_KEY" }, secret }] }
