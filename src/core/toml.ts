@@ -72,6 +72,8 @@ export const DEFAULTS: Record<string, Section> = {
   nitro: {
     region: "", aws_profile: "", app: "sbx", cluster: "sbx", namespace: "", runtime_class: "isolated-sandbox", storage_class: "",
     sidecar_service_account: "", ecr_repo: "", disk_gib: 30, platform: "linux/arm64", kubeconfig: "", kube_context: "",
+    // `sbx reserve`: how much room may be held on the cluster ahead of time, in sandboxes. 0: none.
+    reserve: 0,
   },
   sandbox: {
     // "auto": match the T3 desktop app on the broker host. Or pin an exact npm version of `t3`.
@@ -469,6 +471,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
           platform: n.platform,
           ...(n.kubeconfig ? { kubeconfig: n.kubeconfig } : {}),
           ...(n.kube_context ? { kubeContext: n.kube_context } : {}),
+          reserve: n.reserve,
         }),
       ),
   }

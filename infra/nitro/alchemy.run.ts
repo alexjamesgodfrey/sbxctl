@@ -82,6 +82,19 @@ export default Alchemy.Stack(
       parameters: { type: "gp3", encrypted: "true" },
     })
 
+    // Room held ahead of time (`sbx reserve`): what holds it runs below every sandbox, so a
+    // sandbox that finds no room is given its place, and it never takes anyone's place itself.
+    // Nothing uses it unless a profile turns reserving on ([nitro] reserve).
+    yield* manifest("ReservePriority", {
+      apiVersion: "scheduling.k8s.io/v1",
+      kind: "PriorityClass",
+      metadata: { name: `${prefix}-reserve`, labels },
+      value: -10,
+      preemptionPolicy: "Never",
+      globalDefault: false,
+      description: "Room held for sandboxes to come (sbx reserve): a sandbox takes its place",
+    })
+
     // What an AWS edge next to a sandbox signs in as (`sbx aws-setup` makes a role trust it).
     yield* manifest("SidecarAccount", { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: `${prefix}-sidecar`, namespace, labels } })
 
@@ -135,6 +148,7 @@ export default Alchemy.Stack(
         { apiGroups: ["node.k8s.io"], resources: ["runtimeclasses"], verbs: ["get"] },
         { apiGroups: ["storage.k8s.io"], resources: ["storageclasses"], verbs: ["get"] },
         { apiGroups: ["karpenter.sh"], resources: ["nodepools"], verbs: ["get", "list"] },
+        { apiGroups: ["scheduling.k8s.io"], resources: ["priorityclasses"], verbs: ["get"] },
       ],
     })
     yield* manifest("UsersClusterRoleBinding", {

@@ -188,6 +188,7 @@ A profile's plugins add commands, listed under `pluginCommands` in `sbx commands
 | `sbx ssh NAME -- COMMAND...` | ssh | a command in the sandbox over ssh, as the person's own account; wakes it if it is asleep. Without a command it is a shell for a person |
 | `sbx secret github`, `sbx secret openai`, `sbx secret models`, `sbx secret aws`, `sbx secret opencode PROVIDER` | github, codex, models, aws, opencode | store a credential with the provider. The secret is read from stdin: the person runs these, as `sbx secret opencode morph -p work < key-file` or `pbpaste \| sbx secret opencode morph -p work`, never with the key typed on the command line. `--help` says what one takes |
 | `sbx init [--rotate-ca]`, `sbx aws-setup --aws-profile P` | aws | once per profile: the edge's certificate authority, and the AWS role. They change cloud accounts: the person runs these |
+| `sbx reserve --count N [--ttl 30m] [--wait] [--no-image]`, `sbx reserve ls`, `sbx reserve rm ID...` (or `--all`: every one the person made) | the nitro provider | hold room on an AWS Nitro cluster for N sandboxes ahead of time, so that a batch of new ones starts in seconds instead of each waiting about two minutes for a node and its image. A sandbox that is made takes a slot's place by itself. Held room costs what its nodes cost until `--ttl` (12h at most) or `rm`: only when the person asks for it. `--json`: `reserve` `{ id, slots, ready, expires, cpu, memoryMiB, image, ttlSeconds, max }`; `ls` `{ profile, max, held, reservations: [{ id, by, slots, ready, expires, ... }] }`; `rm` `{ removed, slots }` |
 | `sbx sessions ls [--repo OWNER/NAME] [--person P] [--sandbox NAME] [--harness H]`, `sbx sessions search QUERY...` (same options), `sbx sessions show ID` | sessions | what the agents in sandboxes said, kept after a sandbox sleeps or is removed, from every repo, person and sandbox the profile's store holds: list, find the ones that have every word of QUERY, read one. Nothing is woken. `--json`: `sessions` of `{ id, title, harness, sandbox, person, repo, updatedAt }`, with `branch` and `commit` (where the sandbox's repo stood when the session was stored) when known (`search` adds `snippet`; `show` is one of them with `transcript`). A transcript is what was asked and answered, without tool calls or diffs: what a session changed in the code is in git, on that branch, if it was pushed |
 | `sbx sessions restore ID NAME` | sessions | put a stored session into the awake sandbox NAME. `--json`: `how` is `resumable` (Claude Code, OpenCode: `next` is the command that goes on with it there) or `transcript` (any other harness: `next` says where its transcript now is, a file under `/var/lib/sbx/knowledge/restored/`, for a new session to read) |
 | `sbx sessions sync NAME` | sessions | store what is new in an awake sandbox now, and hand it the stored sessions of its repo (both also happen at every wake, the first at every sleep). `--json`. Inside a sandbox its own person made, those sessions are files under `/var/lib/sbx/knowledge/sessions/` and the agents there have an MCP server `sessions` (`search_sessions`, `read_session`): a new sandbox of a repo has them without a `restore` |
@@ -394,6 +395,23 @@ works and is slower the first time. To be rid of the wait, bake again and set th
 `image.base` changed, the old image is refused and says so: bake again, or set `image.prebuilt`
 to `''`. On a provider that has no prebuilt images (exe.dev, AWS Nitro) both `image` commands
 stop and say that; nothing is lost, sandboxes there build their image when first made.
+
+**Many sandboxes at once, on AWS Nitro.** When the person is about to make a batch of sandboxes
+and does not want each to wait for a node, room can be held first: `sbx reserve --count N --wait
+-p work`, then the `sbx up`s, then `sbx reserve rm ID -p work` for what is left. The `sbx up`s
+need nothing for it: any new sandbox on the cluster takes a slot's place by itself. `sbx reserve`
+is always on the profile's nitro provider, also when that is not the profile's default: it needs
+no `--provider`. It needs what a sandbox there needs, the person's AWS sign-in first
+(`sbx doctor -p work --provider nitro --json` says, and whether the cluster's setup allows held
+room).
+
+It is only there in a profile that says how much may be held: `nitro.reserve`, the most
+sandboxes' worth of room held at once by everyone in the profile together, 0 unless set. At 0
+`sbx reserve` exits 2 and says that it is off; a `--count` beyond what is left of it is refused.
+Turning it on is the person's decision, as holding room is: it costs what the nodes cost for as
+long as it is held. "Make them start fast" is not that decision: say what holding room does and
+costs, and ask. Do not hold room for one sandbox, or without being asked.
+`sbx reserve ls --json` says what is held (`held` of `max`) and how much of it is `ready`.
 
 A new sandbox downloads its packages and clones its repos anew. A profile can keep both in a
 cache that outlives sandboxes, `[cache]`, off unless turned on (`cache.enabled`): `sbx skill show

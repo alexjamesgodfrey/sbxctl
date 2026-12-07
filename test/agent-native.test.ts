@@ -114,7 +114,7 @@ describe("the guide", () => {
     for (const c of COMMANDS) expect(GUIDE, `the guide does not mention \`sbx ${c.name}\``).toContain(`sbx ${c.name}`)
   })
 
-  test("names every command the built-in plugins add", () => {
+  test("names every command the built-in plugins and providers add", () => {
     // A profile with every plugin that has commands: both networks cannot be on at once.
     const all = (network: "ssh" | "tailscale") =>
       profileInput(
@@ -140,7 +140,10 @@ describe("the guide", () => {
         ),
       )
     const commands = [...all("ssh").plugins!, ...all("tailscale").plugins!].flatMap((plugin) => (plugin ? (plugin.commands ?? []) : [])).filter((c) => !c.internal)
-    const names = [...new Set(commands.map((c) => c.name))]
+    // And those a provider adds to a profile that asks for them (nitro's `sbx reserve`).
+    const provided = profileInput("p", layered({ profiles: { p: { nitro: { region: "us-west-2", reserve: 1 }, ssh: { enabled: true } } } }, "p")).provider!.commands ?? []
+    expect(provided.length).toBeGreaterThan(0)
+    const names = [...new Set([...commands, ...provided].map((c) => c.name))]
     expect(names.length).toBeGreaterThan(10)
     for (const name of names) expect(GUIDE, `the guide does not mention \`sbx ${name}\``).toContain(`sbx ${name}`)
   })
