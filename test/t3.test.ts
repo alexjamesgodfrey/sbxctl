@@ -1,6 +1,7 @@
 /** The T3 plugin's probe for whether its threads are in use, and its removal guard. */
 import { afterAll, describe, expect, test } from "bun:test"
-import { spawnSync } from "node:child_process"
+import { Database } from "bun:sqlite"
+import { spawn, spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
@@ -19,58 +20,158 @@ const instance = (threads: unknown[] | null): Instance => ({
   tunnelUrl: async () => "", connectToken: async () => ({ url: "", token: "" }), sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }),
 })
 
-// The probe runs inside the sandbox; here it runs under this machine's bash and jq, against a
-// `t3` that prints what the test gives each project.
-const TMP = mkdtempSync(join(tmpdir(), "sbx-t3-test-"))
+// The probe runs inside the sandbox; here it runs under this machine's bash and python3 against
+// SQLite databases under a temp base directory.
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-t3-test-")))
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
-const hasJq = spawnSync("jq", ["--version"]).status === 0
 
-describe.skipIf(!hasJq)("the activity probe", () => {
+const createV2ActivitySchema = (db: Database) => {
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, status TEXT, requested_at TEXT, completed_at TEXT);
+    CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, updated_at TEXT, deleted_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, status TEXT, updated_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_runtime_requests (runtime_request_id TEXT PRIMARY KEY, thread_id TEXT, status TEXT, created_at TEXT, resolved_at TEXT);
+    CREATE TABLE orchestration_v2_projection_provider_turns (provider_turn_id TEXT PRIMARY KEY, thread_id TEXT, status TEXT, started_at TEXT, completed_at TEXT);
+    CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT, type TEXT, status TEXT, updated_at TEXT);
+    CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, updated_at TEXT, latest_user_message_at TEXT, deleted_at TEXT);
+    CREATE TABLE projection_thread_sessions (thread_id TEXT PRIMARY KEY, status TEXT, active_turn_id TEXT);
+  `)
+}
+
+describe("the activity probe", () => {
+  const activityScript = join(import.meta.dir, "../src/plugins/t3/guest/activity.sh")
   const probe = (guest(t3()).steps ?? []).find((s) => s.kind === "activity")!
-  let run = 0
-  /** What the probe prints when `t3 thread list` answers with `projects[<dir>]` (absent: it fails). */
-  const probed = (projects: Record<string, unknown[]>, repoDirs = "") => {
-    const dir = join(TMP, `run-${++run}`)
-    mkdirSync(join(dir, "bin"), { recursive: true })
-    for (const [project, threads] of Object.entries(projects)) writeFileSync(join(dir, `${project.replaceAll("/", "_")}.json`), JSON.stringify(threads))
-    // t3 thread list --json --project DIR --base-dir /root/.t3
-    writeFileSync(join(dir, "bin/t3"), `#!/bin/bash\necho "$5" >> '${dir}/asked'\ncat "${dir}/$(echo "$5" | tr / _).json" 2>/dev/null || { echo "No T3 Code project matches"; exit 1; }\n`, { mode: 0o755 })
-    const done = spawnSync("bash", ["-c", probe.script], { env: { PATH: `${join(dir, "bin")}:${process.env.PATH}`, SBX_WORKDIR: "/work/app", SBX_REPO_DIRS: repoDirs }, encoding: "utf8" })
-    return { out: done.stdout.trim(), asked: existsSync(join(dir, "asked")) ? readFileSync(join(dir, "asked"), "utf8").trim().split("\n") : [] }
-  }
+  const runProbe = (baseDirs: string, extraEnv: Record<string, string> = {}) =>
+    spawnSync("bash", ["-c", probe.script], {
+      encoding: "utf8",
+      env: { ...process.env, SBX_T3_BASE_DIRS: baseDirs, ...extraEnv },
+    })
+  const epoch = (iso: string) => String(Math.floor(Date.parse(iso) / 1000))
 
-  test("it reports under the plugin's name", () => {
+  test("it reports under the plugin's name and passes bash syntax check", () => {
     expect(probe.name).toBe("t3")
+    expect(spawnSync("bash", ["-n", activityScript], { encoding: "utf8" }).status).toBe(0)
   })
 
-  test("a running thread means busy", () => {
-    expect(probed({ "/work/app": [{ status: "running", updatedAt: "2026-01-01T00:00:00.000Z" }] }).out).toBe("busy")
+  test("missing or empty DB outputs nothing and exits 0", () => {
+    const missing = runProbe(join(TMP, "missing-base"))
+    expect(missing.status).toBe(0)
+    expect(missing.stdout).toBe("")
+
+    const emptyBase = join(TMP, "probe-empty")
+    mkdirSync(join(emptyBase, "userdata"), { recursive: true })
+    const db = new Database(join(emptyBase, "userdata", "statev2.sqlite"))
+    createV2ActivitySchema(db)
+    db.close()
+
+    const empty = runProbe(emptyBase)
+    expect(empty.status).toBe(0)
+    expect(empty.stdout).toBe("")
   })
 
-  test("so does a thread with pending background tasks", () => {
-    expect(probed({ "/work/app": [{ status: "completed", pendingBackgroundTasks: [{ id: "task" }], updatedAt: "2026-01-01T00:00:00.000Z" }] }).out).toBe("busy")
-  })
+  test("gates busy on live t3 serve, excludes waiting/deleted/unawaited work, and ignores metadata-only thread updates", async () => {
+    const baseDir = join(TMP, "probe-v2")
+    const userdataDir = join(baseDir, "userdata")
+    mkdirSync(userdataDir, { recursive: true })
+    const db = new Database(join(userdataDir, "statev2.sqlite"))
+    createV2ActivitySchema(db)
 
-  test("an empty list of pending tasks is not busy: the last change counts, as an epoch second", () => {
-    const threads = [
-      { status: "completed", pendingBackgroundTasks: [], updatedAt: "2026-01-01T10:00:00.123Z" },
-      { status: "completed", pendingBackgroundTasks: [], updatedAt: "2026-01-02T10:00:00Z" },
-    ]
-    expect(probed({ "/work/app": threads }).out).toBe(String(Date.parse("2026-01-02T10:00:00Z") / 1000))
-  })
+    // Non-work orchestration_v2_projection_threads.updated_at (e.g. auto-settle / PR sync) is ignored;
+    // latest run/turn/item timestamp on non-deleted threads is returned instead.
+    db.exec(`
+      INSERT INTO orchestration_v2_projection_threads VALUES ('t1', '2026-12-07T09:00:00Z', NULL, '{}');
+      INSERT INTO orchestration_v2_projection_threads VALUES ('t-del', '2026-12-07T10:00:00Z', '2026-12-07T10:00:00Z', '{}');
+      INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 't1', 'completed', '2026-12-07T04:00:00Z', '2026-12-07T04:30:00Z');
+      INSERT INTO orchestration_v2_projection_provider_turns VALUES ('pt1', 't1', 'completed', '2026-12-07T04:01:00Z', '2026-12-07T04:29:00Z');
+      INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti1', 't1', 'assistant_message', 'completed', '2026-12-07T04:31:00Z');
+      INSERT INTO orchestration_v2_projection_turn_items VALUES ('ti-del', 't-del', 'assistant_message', 'completed', '2026-12-07T08:00:00Z');
+    `)
+    expect(runProbe(baseDir).stdout.trim()).toBe(epoch("2026-12-07T04:31:00Z"))
 
-  test("every repo's project is asked once, and one that isn't a project doesn't spoil the rest", () => {
-    const result = probed(
-      { "/work/app": [{ status: "completed", updatedAt: "2026-01-01T00:00:00Z" }], "/work/tools": [{ status: "running" }] },
-      "/work/app /work/tools /work/notes",
+    // Active running run on non-deleted thread -> busy.
+    db.exec(`INSERT INTO orchestration_v2_projection_runs VALUES ('r2', 't1', 'running', '2026-12-07T05:10:00Z', NULL);`)
+    expect(runProbe(baseDir).stdout.trim()).toBe("busy")
+
+    // Active running run on deleted thread -> NOT busy.
+    db.exec(`UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = '2026-12-07T05:12:00Z' WHERE run_id = 'r2';`)
+    db.exec(`INSERT INTO orchestration_v2_projection_runs VALUES ('r-del', 't-del', 'running', '2026-12-07T08:30:00Z', NULL);`)
+    expect(runProbe(baseDir).stdout.trim()).toBe(epoch("2026-12-07T05:12:00Z"))
+
+    // Active running run blocked on pending runtime request -> NOT busy; includes runtime_requests.created_at.
+    db.exec(`INSERT INTO orchestration_v2_projection_runs VALUES ('r3', 't1', 'running', '2026-12-07T05:15:00Z', NULL);`)
+    db.exec(`INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('rr1', 't1', 'pending', '2026-12-07T05:16:00Z', NULL);`)
+    expect(runProbe(baseDir).stdout.trim()).toBe(epoch("2026-12-07T05:16:00Z"))
+
+    // Thread A blocked on pending runtime request + Thread B with unblocked running run -> busy.
+    db.exec(`
+      INSERT INTO orchestration_v2_projection_threads VALUES ('t2', '2026-12-07T05:20:00Z', NULL, '{}');
+      INSERT INTO orchestration_v2_projection_runs VALUES ('r4', 't2', 'running', '2026-12-07T05:20:00Z', NULL);
+    `)
+    expect(runProbe(baseDir).stdout.trim()).toBe("busy")
+
+    // Resolved runtime request while run is running -> busy.
+    db.exec(`UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = '2026-12-07T05:21:00Z' WHERE run_id = 'r4';`)
+    db.exec(`UPDATE orchestration_v2_projection_runtime_requests SET status = 'resolved', resolved_at = '2026-12-07T05:22:00Z' WHERE runtime_request_id = 'rr1';`)
+    expect(runProbe(baseDir).stdout.trim()).toBe("busy")
+
+    db.exec(`UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = '2026-12-07T05:21:30Z' WHERE run_id = 'r3';`)
+    expect(runProbe(baseDir).stdout.trim()).toBe(epoch("2026-12-07T05:22:00Z"))
+
+    // orchestration_v2_projection_provider_threads.pendingBackgroundTasks filtering.
+    db.exec(`
+      INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pth-1', 't1', 'idle', '2026-12-07T05:22:00Z', '{"pendingBackgroundTasks":[{"taskId":"sub-1","kind":"subagent"}]}');
+    `)
+    expect(runProbe(baseDir).stdout.trim()).toBe("busy")
+
+    db.exec(`UPDATE orchestration_v2_projection_provider_threads SET payload_json = '{"pendingBackgroundTasks":[{"taskId":"bg-1","kind":"background_task"}]}' WHERE provider_thread_id = 'pth-1';`)
+    expect(runProbe(baseDir).stdout.trim()).toBe("busy")
+
+    db.exec(`UPDATE orchestration_v2_projection_provider_threads SET payload_json = '{"pendingBackgroundTasks":[{"taskId":"cmd-wait","kind":"command","awaited":true}]}' WHERE provider_thread_id = 'pth-1';`)
+    expect(runProbe(baseDir).stdout.trim()).toBe("busy")
+
+    // Unawaited command (dev server), unawaited monitor, awaited PR watch -> NOT busy.
+    db.exec(`UPDATE orchestration_v2_projection_provider_threads SET payload_json = '{"pendingBackgroundTasks":[{"taskId":"cmd-dev","kind":"command"},{"taskId":"mon-1","kind":"monitor"},{"taskId":"pull-request-watch:github.com/org/repo#1","kind":"monitor","awaited":true}]}' WHERE provider_thread_id = 'pth-1';`)
+    expect(runProbe(baseDir).stdout.trim()).toBe(epoch("2026-12-07T05:22:00Z"))
+
+    // Subagent on deleted thread -> NOT busy.
+    db.exec(`INSERT INTO orchestration_v2_projection_provider_threads VALUES ('pth-del', 't-del', 'idle', '2026-12-07T08:00:00Z', '{"pendingBackgroundTasks":[{"taskId":"sub-del","kind":"subagent"}]}');`)
+    expect(runProbe(baseDir).stdout.trim()).toBe(epoch("2026-12-07T05:22:00Z"))
+
+    // Legacy projection_thread_sessions & projection_threads.
+    db.exec(`
+      INSERT INTO projection_threads VALUES ('legacy-live', '2026-12-07T09:50:00Z', '2026-12-07T05:25:00Z', NULL);
+      INSERT INTO projection_threads VALUES ('legacy-del', '2026-12-07T09:55:00Z', '2026-12-07T09:55:00Z', '2026-12-07T09:55:00Z');
+      INSERT INTO projection_thread_sessions VALUES ('legacy-live', 'idle', 'stale-turn-id');
+      INSERT INTO projection_thread_sessions VALUES ('legacy-del', 'starting', 'turn-del');
+    `)
+    expect(runProbe(baseDir).stdout.trim()).toBe(epoch("2026-12-07T05:25:00Z"))
+
+    db.exec(`UPDATE projection_thread_sessions SET status = 'running' WHERE thread_id = 'legacy-live';`)
+    expect(runProbe(baseDir).stdout.trim()).toBe("busy")
+    db.exec(`UPDATE projection_thread_sessions SET status = 'idle' WHERE thread_id = 'legacy-live';`)
+
+    // Process liveness gating (SBX_T3_ACTIVITY_CHECK_PROC=1).
+    db.exec(`INSERT INTO orchestration_v2_projection_runs VALUES ('r-proc', 't1', 'running', '2026-12-07T05:30:00Z', NULL);`)
+    expect(runProbe(baseDir, { SBX_T3_ACTIVITY_CHECK_PROC: "1" }).stdout.trim()).toBe(epoch("2026-12-07T05:30:00Z"))
+
+    const runtimePath = join(userdataDir, "server-runtime.json")
+    writeFileSync(runtimePath, JSON.stringify({ pid: 999999 }))
+    expect(runProbe(baseDir, { SBX_T3_ACTIVITY_CHECK_PROC: "1" }).stdout.trim()).toBe(epoch("2026-12-07T05:30:00Z"))
+
+    const dummy = spawn(
+      "python3",
+      ["-c", "import time; time.sleep(10)", "serve", "--host", "127.0.0.1", "--port", "3773", "--base-dir", baseDir],
+      { stdio: "ignore" },
     )
-    expect(result.asked).toEqual(["/work/app", "/work/tools", "/work/notes"])
-    expect(result.out).toBe("busy")
-  })
-
-  test("no threads, or a server that can't be asked: nothing to say", () => {
-    expect(probed({ "/work/app": [] }).out).toBe("")
-    expect(probed({}).out).toBe("")
+    try {
+      expect(dummy.pid).toBeGreaterThan(0)
+      writeFileSync(runtimePath, JSON.stringify({ pid: dummy.pid }))
+      await Bun.sleep(50)
+      expect(runProbe(baseDir, { SBX_T3_ACTIVITY_CHECK_PROC: "1" }).stdout.trim()).toBe("busy")
+    } finally {
+      dummy.kill("SIGKILL")
+      db.close()
+    }
   })
 })
 
@@ -405,14 +506,14 @@ time.sleep(0.05)
     }
   })
 
-  test.skipIf(!hasJq)("activity.sh and sessions.py aggregate across multiple per-person base dirs", () => {
+  test("activity.sh and sessions.py aggregate across multiple per-person base dirs", () => {
     const root = realpathSync(mkdtempSync(join(TMP, "multi-")))
     const binDir = join(root, "bin")
     const aliceBase = join(root, "home/alice/.t3")
     const bobBase = join(root, "home/bob/.t3")
     mkdirSync(binDir, { recursive: true })
-    mkdirSync(aliceBase, { recursive: true })
-    mkdirSync(bobBase, { recursive: true })
+    mkdirSync(join(aliceBase, "userdata"), { recursive: true })
+    mkdirSync(join(bobBase, "userdata"), { recursive: true })
 
     writeFileSync(
       join(binDir, "t3"),
@@ -440,7 +541,22 @@ fi
     )
 
     writeFileSync(join(root, "alice-threads.json"), JSON.stringify([{ threadId: "a1", title: "Alice idle", status: "completed", updatedAt: "2026-01-01T10:00:00Z" }]))
-    writeFileSync(join(root, "bob-threads.json"), JSON.stringify([{ threadId: "b1", title: "Bob running", status: "running", updatedAt: "2026-01-02T10:00:00Z" }]))
+    writeFileSync(join(root, "bob-threads.json"), JSON.stringify([{ threadId: "b1", title: "Bob idle", status: "completed", updatedAt: "2026-01-02T10:00:00Z" }]))
+
+    const aliceDb = new Database(join(aliceBase, "userdata", "statev2.sqlite"))
+    createV2ActivitySchema(aliceDb)
+    aliceDb.exec(`
+      INSERT INTO orchestration_v2_projection_threads VALUES ('a1', '2026-01-01T10:00:00Z', NULL, '{}');
+      INSERT INTO orchestration_v2_projection_runs VALUES ('ra1', 'a1', 'completed', '2026-01-01T09:50:00Z', '2026-01-01T10:00:00Z');
+    `)
+    aliceDb.close()
+
+    const bobDb = new Database(join(bobBase, "userdata", "statev2.sqlite"))
+    createV2ActivitySchema(bobDb)
+    bobDb.exec(`
+      INSERT INTO orchestration_v2_projection_threads VALUES ('b1', '2026-01-02T10:00:00Z', NULL, '{}');
+      INSERT INTO orchestration_v2_projection_runs VALUES ('rb1', 'b1', 'running', '2026-12-07T09:50:00Z', NULL);
+    `)
 
     const activityScript = join(import.meta.dir, "../src/plugins/t3/guest/activity.sh")
     const env = {
@@ -451,7 +567,11 @@ fi
     }
     expect(spawnSync("bash", [activityScript], { encoding: "utf8", env }).stdout.trim()).toBe("busy")
 
-    writeFileSync(join(root, "bob-threads.json"), JSON.stringify([{ threadId: "b1", title: "Bob idle", status: "completed", updatedAt: "2026-01-02T10:00:00Z" }]))
+    bobDb.exec(`
+      UPDATE orchestration_v2_projection_runs SET status = 'completed', requested_at = '2026-01-02T09:50:00Z', completed_at = '2026-01-02T10:00:00Z' WHERE run_id = 'rb1';
+      UPDATE orchestration_v2_projection_threads SET updated_at = '2026-01-02T10:30:00Z' WHERE thread_id = 'b1';
+    `)
+    bobDb.close()
     expect(spawnSync("bash", [activityScript], { encoding: "utf8", env }).stdout.trim()).toBe(String(Date.parse("2026-01-02T10:00:00Z") / 1000))
 
     const sessionsScript = join(import.meta.dir, "../src/plugins/t3/guest/sessions.py")
