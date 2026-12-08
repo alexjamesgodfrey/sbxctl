@@ -205,6 +205,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "cache.git_mirrors": "keep a bare mirror of each of the sandbox's repos in it, refreshed after a boot; a new sandbox's clone borrows from it and still asks the real remote what is current",
   "cache.pkg_caches": "point uv, pip, npm, pnpm, bun and Go's module cache at it",
 
+  "egress.allow": "hold sandboxes to a list of destinations, enforced outside them: [\"api.example.com\", \"*.example.com\", \"203.0.113.0/24\"]. A domain is reached as TLS on port 443 (*.: its subdomains, not the domain itself), a CIDR on any port. With a list, sandboxes reach these, the hosts their credentials are for (GitHub, a model's key, egress headers), and nothing else: no package registry, no other site, unless listed. [] is only those hosts; false (the default): no list, anywhere. On Modal",
   "egress.header": "tokens for other services, added outside the sandbox: [[profiles.P.egress.header]] with domain, secret and headers = { Authorization = \"Bearer $TOKEN\" }",
 
   "mcp.servers": "MCP servers for every agent, one table each, [profiles.P.mcp.servers.NAME]: command (with args, env), or url (with headers, and secret to add them outside the sandbox)",

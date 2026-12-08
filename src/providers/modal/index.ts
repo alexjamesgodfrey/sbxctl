@@ -31,8 +31,23 @@ export interface ModalOptions {
   readonly app?: string
 }
 
+/**
+ * The end of a sandbox's outbound routes. Held to a list: the listed domains as TLS on port 443,
+ * never decrypted, the listed CIDRs on any port, and everything else blocked. Not held: anything.
+ * The header rules, which go before these, are reached either way.
+ */
+export const outboundRoutes = (
+  route: { tls: (p: { domains: string[] }) => OutboundRoute; ip: (p: { cidrs: string[] }) => OutboundRoute; any: () => OutboundRoute },
+  outbound: { readonly only?: boolean; readonly allow: ReadonlyArray<string> } | undefined,
+): OutboundRoute[] => {
+  if (!outbound?.only) return [route.any()]
+  const cidrs = outbound.allow.filter((entry) => entry.includes("/"))
+  const domains = outbound.allow.filter((entry) => !entry.includes("/"))
+  return [...(domains.length ? [route.tls({ domains })] : []), ...(cidrs.length ? [route.ip({ cidrs })] : []), route.any().block()]
+}
+
 const CAPABILITIES: ReadonlySet<Capability> = new Set([
-  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "volumes", "tunnels", "connectTokens", "images",
+  "egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "volumes", "tunnels", "connectTokens", "images", "egress.allowlist",
 ])
 
 /**
@@ -414,7 +429,15 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
                   timeoutMs: request.timeoutSeconds * 1000,
                   ...(request.region ? { regions: [request.region] } : {}),
                   ...(spec.runtime ? { runtime: spec.runtime } : {}),
-                  ...(routes.length ? { outboundPolicy: new OutboundPolicy({ allowTlsDecryption: true, routes: [...routes, OutboundRoute.any()] }) } : {}),
+                  ...(routes.length || spec.outbound
+                    ? {
+                        outboundPolicy: new OutboundPolicy({
+                          // Only header rules are decrypted; a list of destinations alone decrypts nothing.
+                          allowTlsDecryption: routes.length > 0,
+                          routes: [...routes, ...outboundRoutes(OutboundRoute, spec.outbound)],
+                        }),
+                      }
+                    : {}),
                   ...(Object.keys(volumes).length ? { volumes } : {}),
                   ...(spec.ports?.length ? { encryptedPorts: [...spec.ports] } : {}),
                   ...(spec.inboundCidrs?.length ? { inboundCidrAllowlist: [...spec.inboundCidrs] } : {}),

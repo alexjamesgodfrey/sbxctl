@@ -1674,6 +1674,24 @@ This relies on what version 26.1123 of the app reads, which an update could chan
   named for them: `secret = "p.{person}.linear"` is, in each sandbox, the secret its maker keeps with
   `sbx secret set linear` (`printf 'LINEAR_API_KEY=%s\n' "$KEY" | sbx secret set linear`). An [MCP server](#mcp-servers) with
   a `secret` gets its headers the same way.
+- **Where a sandbox may connect to**: anywhere, unless the profile holds its sandboxes to a list:
+
+  ```toml
+  [profiles.jobs.egress]
+  allow = ["registry.npmjs.org", "*.githubusercontent.com", "203.0.113.0/24"]
+  ```
+
+  They then reach those, the hosts their credentials are for (GitHub's, a model's key, each
+  `[[egress.header]]`), and nothing else. A domain is reached as TLS on port 443, by the name the
+  client asks for (`*.example.com`: its subdomains, not the domain itself); a CIDR on any port.
+  `allow = []` leaves only the credentials' hosts. It is enforced outside the sandbox, by the
+  provider, so nothing in the sandbox can lift it, root included: an agent that was told what to
+  do by something it read cannot send what it found to an address of its choosing. It is for
+  sandboxes that run with nobody watching ([a start command](#a-start-command)); what a person
+  works in usually needs the whole internet. Package registries, a sign-in page, an MCP server:
+  whatever the work needs has to be on the list, and what is missing fails as a refused
+  connection. On Modal; a profile with a list on another provider is refused, with that said.
+  Only the profile's file changes it, not `sbx profile set` on a control plane.
 - **The browser**: the relay's token and the browser's sessions stay on the machine that lends it. The
   sandbox has a socket and no token; sbx's proxy on that machine adds the token and passes on only
   what browse's clients ask of a relay (its version, tools, instructions, tool calls and status), not
@@ -1743,6 +1761,7 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 | `connectTokens` | short-lived tokens through the provider's proxy to one port | yes | yes | yes | no | ssh |
 | `images` | images built ahead of a sandbox, that any number of sandboxes start from | yes | no | yes | yes | `sbx image build` and `bake` |
 | `volumes` | persistent named volumes mounted into sandboxes | yes | no | no | yes | cache |
+| `egress.allowlist` | a sandbox held to a list of destinations, everything else refused outside it | yes | no | no | no | `[egress] allow` |
 
 - **Modal** (`[profiles.P.modal]`, or `modal({ profile, environment, app })`). Credentials
   come from a profile in `~/.modal.toml`. Instances are created in the Modal app `sbx` of the environment

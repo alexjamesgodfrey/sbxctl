@@ -13,7 +13,7 @@ import { readFileSync } from "node:fs"
 import { servedSettings } from "./person-settings.ts"
 import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
 import { parse, stringify } from "smol-toml"
-import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
@@ -181,7 +181,10 @@ export const DEFAULTS: Record<string, Section> = {
   // project folders; needs [ssh] and [codex]. Yours to choose, per machine: nothing of it is in a
   // sandbox.
   codex_app: { enabled: false },
-  egress: { header: [] },
+  // header: tokens for other services, added outside the sandbox. allow: hold sandboxes to a list
+  // of destinations, domains ("*.example.com": its subdomains) and CIDRs; with it they reach
+  // these, the hosts their credentials are for, and nothing else. false: no list, anywhere.
+  egress: { header: [], allow: false },
   // MCP servers for the agents, [mcp.servers.NAME]: command (with args, env) for one the agent
   // starts, or url for an HTTP one, whose headers are written as they are, or, with secret (a
   // provider secret whose keys `$NAME` in a header names), added outside the sandbox.
@@ -679,6 +682,11 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           memoryMiB: c.edge!.memory,
         }),
       ...(c.egress!.header as Array<{ domain: string; headers: Record<string, string>; secret?: string }>).map((rule) => egressHeader(rule)),
+      c.egress!.allow !== false &&
+        checked("[egress]", () => {
+          if (!Array.isArray(c.egress!.allow)) throw new Error(`allow is a list of domains and CIDRs, or false for no list, not ${JSON.stringify(c.egress!.allow)}`)
+          return egressAllow({ allow: c.egress!.allow as string[] })
+        }),
       sandbox.docker && docker(),
       Object.keys(servers).length > 0 && checked("[mcp]", () => mcp(servers)),
       browseOn &&

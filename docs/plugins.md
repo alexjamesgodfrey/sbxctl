@@ -269,6 +269,7 @@ this way, except Tailscale.
 | `runtime` | `"vm"` wins over anything else | `runtime.vm` |
 | `volumes` | appended. A mount is `{ name, mountPath, readOnly?, subPath? }`: a persistent volume of the provider's, by name, at an absolute path in the sandbox, optionally only one directory of it (`subPath: "users/ada"`). Two volumes at one path are refused, with both plugins named. | `volumes` |
 | `ports`, `inboundCidrs` | appended: ports the provider publishes, and who may connect | `tunnels` |
+| `outbound` | `{ only?, allow }`: `allow` lists are joined. With `only` from any plugin (the profile's `[egress] allow`), the sandbox reaches the `egress` rules' domains and the joined list, nothing else. A plugin whose own part needs a destination (a relay, a tunnel's addresses) lists it in `allow` without `only`: it counts only where something holds the sandbox to a list | `egress.allowlist` |
 
 The spec never holds a credential. It is printed by `sbx plan --json`, values included, so `env` is for
 settings and placeholders (`GH_TOKEN: "sbx-placeholder"`); the real value is added outside the sandbox by
@@ -616,6 +617,7 @@ Providers differ, and a plugin says which differences it can't live with:
 | `sidecars.identity` | a sidecar gets an OIDC identity token of its own | yes | no |
 | `runtime.vm` | a full VM with its own kernel | yes | no |
 | `tunnels` | provider-managed public HTTPS to a port | yes | no |
+| `egress.allowlist` | hold a sandbox to a list of destinations, refusing the rest outside it | yes | no |
 | `images` | images built ahead of a sandbox, each of which any number of sandboxes start from | yes | yes |
 | `volumes` | persistent named volumes mounted into sandboxes | yes | yes |
 

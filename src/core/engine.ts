@@ -410,6 +410,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           const runtime = part.runtime === "vm" || spec.runtime === "vm" ? "vm" : (part.runtime ?? spec.runtime)
           const ports = [...(spec.ports ?? []), ...(part.ports ?? [])]
           const inboundCidrs = [...(spec.inboundCidrs ?? []), ...(part.inboundCidrs ?? [])]
+          const outbound =
+            spec.outbound || part.outbound
+              ? { ...(spec.outbound?.only || part.outbound?.only ? { only: true } : {}), allow: [...new Set([...(spec.outbound?.allow ?? []), ...(part.outbound?.allow ?? [])])] }
+              : undefined
           spec = {
             env: { ...spec.env, ...part.env },
             egress: [...spec.egress, ...(part.egress ?? [])],
@@ -417,7 +421,16 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(ports.length ? { ports } : {}),
             ...(inboundCidrs.length ? { inboundCidrs } : {}),
             ...(runtime ? { runtime } : {}),
+            ...(outbound ? { outbound } : {}),
           }
+        }
+        // What plugins would need of a list only counts where something holds the sandbox to one.
+        if (spec.outbound && !spec.outbound.only) {
+          const { outbound: _unheld, ...open } = spec
+          spec = open
+        }
+        if (spec.outbound && !provider.capabilities.has("egress.allowlist")) {
+          return yield* fail(`profile ${profile.name}: its sandboxes are held to a list of destinations ([egress] allow), which the ${provider.name} provider can't do ("egress.allowlist")`)
         }
         if (mounts.size) spec = { ...spec, volumes: [...mounts.values()].map((m) => m.volume) }
         // A secret named for a person is, in a sandbox, its maker's own.
