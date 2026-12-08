@@ -35,6 +35,8 @@ export interface S3ConnectOverrides {
   readonly fetch?: (url: string, init: RequestInit) => Promise<Response>
   /** The link secret, in place of reading the provider secret. */
   readonly linkSecret?: () => Promise<string>
+  /** The wait between two tries at the relay. */
+  readonly pause?: (ms: number) => Promise<void>
 }
 
 /** The tunnel client T3's server runs for S3 Connect, at the version it asks for (2026.10.3 or
@@ -191,19 +193,22 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
       // A person's machine using a control plane has no secret to read: the control plane did it.
       const readable = overrides.linkSecret !== undefined || (await ctx.provider.readSecret(secretName).then(() => true, () => false))
       if (!readable) return
-      // The link goes at once. Its tunnel goes once Cloudflare has seen the sandbox's connections
-      // close, which can take a minute after the sandbox stopped: the relay is asked again until then.
-      for (const old of stale ?? []) await unlink(ctx, old.environmentId, old.email).catch(() => false)
-      const path = `/v1/client/environment-links/${encodeURIComponent(environmentId)}`
-      for (let attempt = 1; ; attempt++) {
-        try {
-          await relayCall(ctx, email, "DELETE", path)
-          return
-        } catch (cause) {
-          if (attempt >= 12 || !/upstream_unavailable/.test(String(cause))) throw cause
-          await new Promise((done) => setTimeout(done, 10_000))
+      // Each link goes at once. Its tunnel goes once Cloudflare has seen the server's connections
+      // close, which can take a minute after it stopped: the relay is asked again until then.
+      // That holds for the links of T3 servers this sandbox had before as much as for its
+      // last one: after this, nothing remembers them.
+      const pause = overrides.pause ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)))
+      const gone = async (id: string, of: string) => {
+        for (let attempt = 1; ; attempt++) {
+          if (await unlink(ctx, id, of)) return
+          if (attempt >= 12) throw new Error(`S3 Connect still holds ${id} for ${of}: its tunnel has not closed`)
+          await pause(10_000)
         }
       }
+      const failed: string[] = []
+      for (const old of stale ?? []) await gone(old.environmentId, old.email).catch((cause) => void failed.push(String(cause instanceof Error ? cause.message : cause)))
+      await gone(environmentId, email)
+      if (failed.length) throw new Error(failed.join("; "))
     },
   }
 }

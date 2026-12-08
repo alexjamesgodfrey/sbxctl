@@ -119,6 +119,24 @@ describe("the S3 Connect plugin", () => {
     expect(w.relay.map((r) => `${r.method} ${r.path}`)).toEqual(["DELETE /v1/client/environment-links/env-1"])
   })
 
+  test("removing it also takes away the links its earlier T3 servers had, asking again while a tunnel is still closing", async () => {
+    const relay: string[] = []
+    let busy = 2
+    const fetch = async (url: string, init: RequestInit) => {
+      const path = url.replace(RELAY, "")
+      relay.push(`${String(init.method)} ${path}`)
+      // The old server's tunnel has not closed yet, twice.
+      if (path.endsWith("/env-0") && busy-- > 0) return new Response(JSON.stringify({ reason: "upstream_unavailable" }), { status: 503 })
+      return new Response(JSON.stringify({ ok: true }))
+    }
+    const state: Record<string, unknown> = { environmentId: "env-1", email: "me@example.com", stale: [{ environmentId: "env-0", email: "me@example.com" }] }
+    const waits: number[] = []
+    const plugin = s3Connect({ relayUrl: RELAY, accounts: { [account()]: "me@example.com" } }, { fetch, linkSecret: async () => "relaylink_s", pause: async (ms) => void waits.push(ms) })
+    await plugin.removed!({ sandbox: { name: "api", owner: account() }, state: { get: () => state, set: () => {} }, say: () => {}, provider: {} } as unknown as SandboxContext)
+    expect(relay).toEqual(["DELETE /v1/client/environment-links/env-0", "DELETE /v1/client/environment-links/env-0", "DELETE /v1/client/environment-links/env-0", "DELETE /v1/client/environment-links/env-1"])
+    expect(waits).toEqual([10_000, 10_000])
+  })
+
   test("tells the sandbox's T3 its relay, and needs T3", () => {
     const { plugin } = world()
     expect(plugin.sandbox!({} as never)).toEqual({ env: { T3CODE_RELAY_URL: RELAY } })
