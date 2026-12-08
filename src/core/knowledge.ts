@@ -5,7 +5,8 @@
  *
  * Like a secret provider, a profile has one or none, and it is not a sandbox plugin: plugins
  * are handed it. Anything that can answer `list`, `get` and `put` for keys of text can be one.
- * Built in: a directory on this machine (knowledge/local.ts) and an S3 bucket (knowledge/s3.ts).
+ * Built in: a directory on this machine (knowledge/local.ts), an S3 bucket (knowledge/s3.ts) and
+ * a Modal Volume v2 (knowledge/modal.ts).
  *
  * The layout, with its version first so it can change. A repo is on top, because what is known
  * is mostly known about a codebase; under it each person, by their GitHub name; under that the
@@ -22,7 +23,7 @@
 
 export interface KnowledgeStore {
   readonly kind: "knowledge"
-  /** "local", "s3". */
+  /** "local", "s3", "modal". */
   readonly name: string
   /** For people, without connecting: "S3 bucket acme-sbx-knowledge (us-west-2)". */
   readonly description: string

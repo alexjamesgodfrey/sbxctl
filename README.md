@@ -106,7 +106,7 @@ The built-in ones:
 | opencode | harness | [OpenCode](#opencode), with model providers of yours whose keys are added at the egress | `[opencode] enabled = true`, `model`, `providers` | `opencode({ model, providers })` | with a provider secret: `egress.headerInjection`, `secrets` |
 | mcp | tool | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
 | browse | tool | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
-| sessions | tool | the agents' [sessions](#sessions) are kept in the profile's knowledge store, to list, search and read after the sandbox is gone | `[sessions] enabled = true`, `in_sandbox`, `[knowledge] backend`, `bucket` | `sessions({ store })` | |
+| sessions | tool | the agents' [sessions](#sessions) are kept in the profile's knowledge store, to list, search and read after the sandbox is gone | `[sessions] enabled = true`, `in_sandbox`, `[knowledge] backend`, `bucket`, `volume` | `sessions({ store })` | |
 | image | tool | [images built once](#images-built-ahead-of-time): a base image of your own, and an image with the repo cloned and its setup run, for new sandboxes to start from | `[image] enabled = true`, `base`, `prebuilt` | `image({ base, prebuilt })` | for `sbx image build` and `bake`: `images` |
 | coauthors | tool | a commit made by the sandbox's shared account [names the people connected](#co-authors) at that moment, in `Co-authored-by:` trailers | `[coauthors] enabled = true` | `coauthors()` | the ssh network |
 | cache | tool | [a cache that outlives sandboxes](#the-cache): a volume that keeps what package managers downloaded and bare mirrors of the repos, each person's sandboxes in a part of their own | `[cache] enabled = true`, `volume`, `mount_path`, `git_mirrors`, `pkg_caches` | `cache({…})` | `volumes` |
@@ -1048,9 +1048,10 @@ writing next to `sessions/`, with the same kind of index.
 | --- | --- |
 | `"local"` (the default) | a directory on this machine: `path`, or `knowledge/` in sbx's state directory |
 | `"s3"` | a bucket: `bucket`, `region`, and `aws_profile` when it isn't your default sign-in. [infra/knowledge](infra/knowledge) makes the bucket and the policy with which everyone reads all of it and writes only under their own name. sbx keeps a copy on your machine and brings it up to date once per command, so listing and searching are fast |
+| `"modal"` | a Modal Volume v2 in `[modal]`'s workspace and environment: `volume` (default `"sbx-knowledge"`, created on first use). Reached through Modal's API with the profile's Modal credentials — nothing is mounted into sandboxes. sbx keeps a local copy keyed by each file's remote mtime and size, so listing and searching only download what changed |
 
 In `sbxctl.config.ts` anything that can `list`, `get` and `put` text by key can be a store
-(`KnowledgeStore`): `sessions({ store: s3Store({ bucket }) })`.
+(`KnowledgeStore`): `sessions({ store: s3Store({ bucket }) })` or `sessions({ store: modalVolumeStore({ volume: "sbx-knowledge", profile: "acme" }) })`.
 
 Search reads every transcript it is asked about: fine for hundreds of sessions, and due an index beyond
 that.
