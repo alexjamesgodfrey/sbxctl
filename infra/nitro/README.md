@@ -45,6 +45,7 @@ added to `AWS.state({ name: "sbx" })` (`bun alchemy state migrate --stack sbx-ni
 | `SBX_NODE_DISK_IOPS` | `6000` | Node `gp3` ephemeral disk IOPS |
 | `SBX_NODE_STORAGE` | `gp3` | `gp3` (fast node EBS volume) or `instance-store` (Graviton NVMe instances such as `m7gd`/`c7gd`) |
 | `SBX_CACHE_MAX_GB` | auto (`min(80, max(20, floor(disk/3)))`) | Per-node Tier 2 snapshot blob cache size in GiB on the node's fast disk (`0` disables it) |
+| `SBX_CONTROL_CIDR` | none | Optional dedicated CIDR (e.g. a `/32` in-VPC `sbx serve` host IP, never a sandbox subnet) allowed to reach `node-proxy` (`:8082`, `:8445`) and `snapshot-proxy` (`:8081`) directly |
 
 Then attach the policy it prints (`usersPolicy`) to each of `SBX_USERS`, give the profile its region,
 and ask sbx:
@@ -72,13 +73,24 @@ sbx doctor -p work
   nodes that come when that one is full and go ten minutes after the last sandbox left them.
 - In the cluster: the namespace `sbx`; the `StorageClass` `sbx` (encrypted gp3, removed with its
   claim, for opt-in `[nitro] disk = "ebs"` and legacy PVC wakes); the service accounts `sbx-sidecar`
-  (for AWS edges) and `sbx-snapshot` (for S3 snapshot sidecars); network policies turned on; the
-  node-local snapshot blob cache (`DaemonSet`/`Service` `sbx-blob-cache` with
-  `internalTrafficPolicy: Local`, holding up to `SBX_CACHE_MAX_GB` GiB of immutable snapshot
-  archives behind an HMAC capability secret `sbx-blob-cache-auth` and a `NetworkPolicy`); the
-  priority class `sbx-reserve`, which nothing uses unless a profile holds room ahead of time
-  (`sbx reserve`); and a role, bound to the group `sbx-users`, that allows what the provider does
-  (including read-only `nodes` `get`/`list` for locality-aware sandbox scheduling) and nothing else.
+  (for AWS/GitHub edges, with read-only pod-watch RBAC) and `sbx-snapshot` (for S3 snapshot proxies,
+  with read-only pod-watch RBAC); network policies turned on; the shared per-node DaemonSets
+  (`sbx-node-proxy` serving AWS/GitHub edge on `sbx-edge:443 -> 8443`, Egress MITM on
+  `sbx-egress:443 -> 8444` using a stable cluster Egress CA stored in `Secret/sbx-egress-ca` and
+  `ConfigMap/sbx-egress-ca-pub`, and the `:8082` Agent Gateway on `sbx-agent-gateway` behind
+  `Secret/sbx-agent-master`; `sbx-snapshot-proxy` serving `sbx-snapshot:8080` with EKS Pod Identity;
+  and `sbx-blob-cache` holding up to `SBX_CACHE_MAX_GB` GiB behind `Secret/sbx-blob-cache-auth`, all
+  using `internalTrafficPolicy: Local` and `OnDelete` updates, with admin APIs authenticated by
+  `Secret/sbx-node-proxy-auth`); static cluster-level `NetworkPolicy` resources
+  (`sbx-sandbox-isolation` denying pod-to-pod sandbox ingress and allowing TCP `19222` strictly from
+  `sbx-node-proxy`, `sbx-node-proxy` allowing sandbox ingress only on `8443`/`8444`, and
+  `sbx-snapshot-proxy` allowing sandbox ingress only on `8080`); the priority class `sbx-reserve`,
+  which nothing uses unless a profile holds room ahead of time (`sbx reserve`); and a role, bound to
+  the group `sbx-users`, that allows what the provider does (including `pods/proxy` and read-only
+  `nodes` `get`/`list` for locality-aware sandbox scheduling) and nothing else.
+- Stack outputs include `vpcId`, `privateSubnetIds`, and `clusterSecurityGroupId` for wiring
+  `infra/control` directly into the cluster VPC (`SBX_CONTROL_VPC`, `SBX_CONTROL_SUBNET`,
+  `SBX_CONTROL_LET_IN`).
 - In the account: the ECR repository `sbx-images`; the private encrypted S3 bucket
   `sbx-snapshots-<account>-<region>` (with lifecycle rules aborting incomplete multipart uploads
   after 1 day and expiring exit-pointer records after 7 days); the IAM role `sbx-snapshot` bound to

@@ -51,9 +51,13 @@ const ENVIRONMENT = Config.String("SBX_CONTROL_ENV").pipe(Config.withDefault("")
  * network there is already. Without them the stack makes a small network of its own. */
 const SUBNET = Config.String("SBX_CONTROL_SUBNET").pipe(Config.withDefault(""))
 const VPC = Config.String("SBX_CONTROL_VPC").pipe(Config.withDefault(""))
-/** Security groups that have to let the instance in on 443, by id, with commas between: a
- * cluster's own, where the cluster's address is a private one inside the VPC the instance is in. */
+/** Security groups that have to let the instance in on 443 and SBX_CONTROL_AGENT_PORT, by id,
+ * with commas between: a cluster's own, where the cluster's address is a private one inside the
+ * VPC the instance is in. */
 const LET_IN = Config.String("SBX_CONTROL_LET_IN").pipe(Config.withDefault(""))
+/** Node-proxy agent gateway TCP port opened alongside 443 on SBX_CONTROL_LET_IN security groups
+ * (0 disables it). */
+const AGENT_PORT = Config.Number("SBX_CONTROL_AGENT_PORT").pipe(Config.withDefault(8082))
 /** A name of your own for its address, such as "sbx.example.com": in a Route 53 zone of this
  * account that has it (the zone is found by name), where its certificate is validated and its
  * record made. "" keeps CloudFront's own name, which works all the same. */
@@ -116,6 +120,11 @@ export default Alchemy.Stack(
       tags,
     })
 
+    const agentPort = yield* AGENT_PORT
+    if (!Number.isInteger(agentPort) || agentPort < 0 || agentPort > 65535) {
+      return yield* Effect.die(new Error(`SBX_CONTROL_AGENT_PORT must be an integer between 0 and 65535, not ${agentPort}`))
+    }
+
     // What it reaches inside the VPC that would not let it in by itself: a cluster, say.
     for (const [index, groupId] of list(yield* LET_IN).entries()) {
       yield* AWS.EC2.SecurityGroupRule(`LetIn${index}`, {
@@ -127,6 +136,17 @@ export default Alchemy.Stack(
         referencedGroupId: group.groupId,
         description: `${name} (sbxctl control plane)`,
       })
+      if (agentPort > 0 && agentPort !== 443) {
+        yield* AWS.EC2.SecurityGroupRule(`LetInAgent${index}`, {
+          groupId: groupId as AWS.EC2.SecurityGroupId,
+          type: "ingress",
+          ipProtocol: "tcp",
+          fromPort: agentPort,
+          toPort: agentPort,
+          referencedGroupId: group.groupId,
+          description: `${name} (sbxctl agent gateway)`,
+        })
+      }
     }
 
     // What it runs: which sbxctl, and the profile's configuration. The instance looks at this
