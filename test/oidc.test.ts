@@ -205,3 +205,45 @@ describe("the OpenID Connect auth provider", () => {
     expect(await refused(lying.verify(await token(key, claims())))).toBe(`${ISSUER} says it is https://other.example.com: [auth] issuer has to be that, exactly`)
   })
 })
+
+describe("more than one issuer (also)", () => {
+  const OTHER = "https://clerk.example.com"
+  const both = async () => {
+    const own = issuer([await makeKey("EdDSA", "own")])
+    const otherKey = await makeKey("RS256", "other")
+    const fetch = async (url: string, init?: RequestInit): Promise<Response> => {
+      const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } })
+      if (url === `${OTHER}/.well-known/openid-configuration`) return json({ issuer: OTHER, jwks_uri: `${OTHER}/jwks` })
+      if (url === `${OTHER}/jwks`) return json({ keys: [otherKey.jwk] })
+      return own.fetch(url, init)
+    }
+    const auth = oidc({
+      issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com", "ada@personal.example"], people: { "ada@personal.example": "ada" },
+      also: [{ issuer: OTHER, audience: "sbx-app" }], fetch, now: () => NOW,
+    })
+    return { auth, own, otherKey }
+  }
+
+  test("takes the other issuer's token for its audience, as the same person by email", async () => {
+    const { auth, own, otherKey } = await both()
+    const mine = await auth.verify(await token(own.keys[0]!, claims()))
+    const app = await auth.verify(await token(otherKey, claims({ iss: OTHER, aud: "sbx-app", sub: "user_9", email: "ada@personal.example" })))
+    expect(mine.person).toBe("ada")
+    expect(app.person).toBe("ada")
+    expect(app.subject).toBe(`${OTHER}#user_9`)
+  })
+
+  test("refuses a token of the other issuer for another audience, or signed by the wrong one", async () => {
+    const { auth, own, otherKey } = await both()
+    await expect(auth.verify(await token(otherKey, claims({ iss: OTHER, aud: "t3-code-relay", email: "ada@personal.example" })))).rejects.toThrow(/not for this profile's client/)
+    // Says it is the other issuer's, and is signed with the first one's key.
+    await expect(auth.verify(await token(own.keys[0]!, claims({ iss: OTHER, aud: "sbx-app" })))).rejects.toThrow(/not signed by/)
+    await expect(auth.verify(await token(otherKey, claims({ iss: OTHER, aud: "sbx-app", email: "eve@example.com" })))).rejects.toThrow(/may not use/)
+  })
+
+  test("signs in at the first issuer only", async () => {
+    const { auth } = await both()
+    expect(auth.signIn().issuer).toBe(ISSUER)
+    expect(auth.description).toContain(OTHER)
+  })
+})

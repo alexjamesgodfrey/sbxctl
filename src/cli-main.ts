@@ -17,6 +17,7 @@ import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
 import { profilesOf, sandboxReport, wakeReport, type ProfileInfo } from "./core/report.ts"
 import { served } from "./core/served.ts"
+import { writePersonSetting } from "./core/person-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
 import { earlierNames, MACHINE_ONLY, todaysName, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
 import { me, releaseHeld } from "./core/shared.ts"
@@ -412,7 +413,15 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         ...(!v["no-open"] && process.stderr.isTTY && process.platform === "darwin" ? { open: (address: string) => void run("open", [address]) } : {}),
       })
       say(me.signedIn ? `signed in to ${url} as ${me.person}${me.email ? ` (${me.email})` : ""}${me.admin ? ", an admin" : ""}` : `${url} asks for no sign-in: it runs on this machine, as ${me.person}`)
-      if (v.json) printJson(me)
+      // Its profiles, as it hands them to this person: usable from here on, with no config of one's own.
+      let profiles: ReadonlyArray<string> = []
+      try {
+        profiles = Object.keys((await client.fetchConfig(url)).profiles)
+        if (profiles.length) say(`its profiles are yours to use from this machine: ${profiles.join(", ")} (\`${prog} profile ls\`)`)
+      } catch (cause) {
+        say(`its profiles were not handed over (${text(cause)}): use them with a config of your own that names it ([control] url)`)
+      }
+      if (v.json) printJson({ ...me, profiles })
       return 0
     }
     const me = await client.whoami(url)
@@ -588,6 +597,20 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const given = parseArgs({ args: rest.slice(1), options: { json: { type: "boolean" } }, allowPositionals: true, strict: true })
       const [name, asWritten, value] = given.positionals
       const json = given.values.json ?? false
+      // A profile a control plane handed this machine: its settings, and this person's own, are
+      // the control plane's to show and keep.
+      const handedBy = name ? root.handed?.[name] : undefined
+      if (handedBy && (action === "settings" || action === "set" || action === "unset")) {
+        const { fetchConfig, runRemote } = await import("./control/client.ts")
+        const exit = await runRemote(
+          handedBy,
+          { profile: name, argv: ["profile", ...rest] },
+          { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) },
+        )
+        // What it hands over has the change in: this machine uses it from the next command on.
+        if (exit === 0 && action !== "settings") await fetchConfig(handedBy).catch((cause) => say(`warning: ${text(cause)}`))
+        return exit
+      }
       if (action === "ls") {
         const counts = new Map<string, number>()
         for (const sandbox of store.all()) counts.set(sandbox.profile, (counts.get(sandbox.profile) ?? 0) + 1)
@@ -713,6 +736,18 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           } catch {
             literal = JSON.stringify(value)
           }
+        }
+        // On a control plane, for the person who asked: kept for them there, not in a file.
+        if (served()) {
+          if (!MACHINE_ONLY.includes(key)) throw fail(`${key} shapes ${name}'s sandboxes, which are everyone's: only the team's config changes it. Yours to change: ${MACHINE_ONLY.join(", ")}`)
+          const state = root.profile(name).state
+          if (!state) throw fail(`${name} keeps nothing for its people (it has no [state]): your settings for it can't be kept here`)
+          const person = process.env.SBX_USER!
+          const now = literal === undefined ? undefined : (parse(`v = ${literal}`) as { v: unknown }).v
+          const changed = await writePersonSetting(state, name, person, key, now)
+          say(changed ? (action === "set" ? `${name}: ${key} = ${literal} (yours, kept by the control plane)` : `${name}: ${key} unset (yours, kept by the control plane)`) : `${key} of ${name} was already ${action === "set" ? value : "unset"}`)
+          if (json) printJson({ profile: name, setting: key, value: now ?? null, changed, kept: "control plane" })
+          return 0
         }
         const user = await loadUser()
         if (user && !user.path.endsWith(".toml")) throw fail(`your configuration is code (${user.path}): change it there`)

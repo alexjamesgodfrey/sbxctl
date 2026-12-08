@@ -577,6 +577,17 @@ sbx up api --no-open --json   # made or woken by the control plane, as the perso
 Giving a profile a control plane, or taking it away, is the person's decision, and theirs to do:
 `sbx profile set work control.url https://sbx.example.com`, then `sbx login -p work`.
 
+A control plane whose configuration is data (a `config.toml`) also hands its profiles to whoever
+signs in: after the person's `sbx login https://sbx.example.com`, its profiles are in
+`sbx profile ls --json` with no config file on this machine. For such a profile:
+
+- `sbx profile settings NAME --json` is answered by the control plane: `from` is `team` for what
+  the team's config says and `yours` for the person's own, and `changeable` is true only for what
+  is theirs to change (their model proxy, their apps, `git.name`, `git.email`).
+- `sbx profile set NAME SECTION.KEY VALUE` and `unset` change the person's own setting on the
+  control plane (`--json`: `{ profile, setting, value, changed, kept: "control plane" }`), so it
+  follows them to every machine and app. Anything else is the team's config, and is refused.
+
 ### Keep a secret of the person's own
 
 "Keep my Linear key for my sandboxes" is a secret of the person's own, kept with the profile's

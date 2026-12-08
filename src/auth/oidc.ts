@@ -38,10 +38,24 @@ export interface OidcOptions {
   readonly people?: Readonly<Record<string, string>>
   /** Claims a token must carry, by name: the value itself, or a list that has it. */
   readonly require?: Readonly<Record<string, string>>
+  /**
+   * Other issuers whose tokens are taken too, for the same people (`allow`, `admins` and `people`
+   * are by email, whoever vouches for it): an app that signs its people in elsewhere and sends
+   * its own tokens. `sbx login` signs in at the first issuer only.
+   */
+  readonly also?: ReadonlyArray<OidcIssuer>
   /** Stand-in for the network (tests). */
   readonly fetch?: (url: string, init?: RequestInit) => Promise<Response>
   /** Stand-in for the clock (tests): epoch seconds. */
   readonly now?: () => number
+}
+
+/** One more issuer for a profile's people: its tokens are made out to `clientId`, or for `audience`. */
+export interface OidcIssuer {
+  readonly issuer: string
+  readonly clientId?: string
+  readonly audience?: string
+  readonly require?: Readonly<Record<string, string>>
 }
 
 export const DEFAULT_SCOPES = ["openid", "email", "profile", "offline_access"]
@@ -100,10 +114,29 @@ export const discover = async (issuer: string, get: (url: string, init?: Request
   return found
 }
 
+const issuerUrl = (given: unknown): string => {
+  const issuer = String(given ?? "").replace(/\/+$/, "")
+  if (!/^https:\/\/[^\s/]+/.test(issuer) && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(issuer)) throw new Error(`issuer is the https address of an OpenID Connect issuer, not ${JSON.stringify(given)}`)
+  return issuer
+}
+
+/** What a token was read to say, before anything about it is believed: whose it claims to be. */
+const claimedIssuer = (token: string): string => {
+  try {
+    const claims = JSON.parse(new TextDecoder().decode(b64url(token.split(".")[1] ?? ""))) as { iss?: unknown }
+    return String(claims.iss ?? "").replace(/\/+$/, "")
+  } catch {
+    return ""
+  }
+}
+
 export const oidc = (options: OidcOptions): AuthProvider => {
-  const issuer = String(options.issuer ?? "").replace(/\/+$/, "")
-  if (!/^https:\/\/[^\s/]+/.test(issuer) && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(issuer)) throw new Error(`issuer is the https address of an OpenID Connect issuer, not ${JSON.stringify(options.issuer)}`)
+  const issuer = issuerUrl(options.issuer)
   if (!options.clientId) throw new Error("client_id is the public client people sign in to at the issuer")
+  for (const other of options.also ?? []) {
+    issuerUrl(other.issuer)
+    if (!other.clientId && !other.audience) throw new Error(`${other.issuer}: also needs client_id or audience, what its tokens are made out to`)
+  }
   const lower = (list: ReadonlyArray<string> | undefined) => (list ?? []).map((one) => String(one).trim().toLowerCase()).filter(Boolean)
   const allow = lower(options.allow)
   const admins = lower(options.admins)
@@ -117,6 +150,46 @@ export const oidc = (options: OidcOptions): AuthProvider => {
   const now = options.now ?? (() => Date.now() / 1000)
   const scopes = options.scopes?.length ? [...options.scopes] : DEFAULT_SCOPES
 
+  /** Each issuer whose tokens are taken: the profile's own first. */
+  const issuers = [
+    { issuer, clientId: options.clientId, audience: options.audience, require: options.require },
+    ...(options.also ?? []).map((other) => ({ issuer: issuerUrl(other.issuer), clientId: other.clientId, audience: other.audience, require: other.require })),
+  ].map((spec) => checker(spec))
+
+  /** Who each token was found to be, until it ends: the issuer is not asked about every request. */
+  const known = new Map<string, { readonly identity: Identity; readonly until: number }>()
+  const verify = async (token: string, more: { readonly accessToken?: string } = {}): Promise<Identity> => {
+    const before = known.get(token)
+    if (before && before.until > now()) return before.identity
+    known.delete(token)
+    // The issuer the token names is the one that has to have signed it.
+    const claimed = claimedIssuer(token)
+    const by = issuers.find((one) => one.issuer === claimed) ?? issuers[0]!
+    const { email, verified, claims } = await by.identify(token, more.accessToken)
+    if (!email) throw new Error("your sign-in names no email, which is how this profile knows its people (sign in again with the scope email: `sbx login`)")
+    if (verified === false || verified === "false") throw new Error(`${email} is not verified at ${by.issuer}`)
+    const admin = admins.includes(email)
+    if (!admin && !allow.includes(email) && !(domain && email.endsWith(`@${domain}`))) throw new Error(`${email} may not use this profile: whoever runs its control plane adds you to [auth] allow`)
+    const identity: Identity = { subject: `${by.issuer === issuer ? "" : `${by.issuer}#`}${String(claims.sub ?? email)}`, email, person: people[email] ?? personOf(email), admin }
+    // Not for long, so that someone taken off the issuer is not let in for hours.
+    if (known.size > 10_000) known.clear()
+    known.set(token, { identity, until: Math.min(Number(claims.exp), now() + 600) })
+    return identity
+  }
+
+  const signIn = (): SignIn => ({
+    kind: "oidc",
+    issuer,
+    clientId: options.clientId,
+    scopes,
+    ...(options.audience ? { audience: options.audience } : {}),
+  })
+
+  return { kind: "auth", name: "oidc", description: `OpenID Connect at ${[issuer, ...issuers.slice(1).map((one) => one.issuer)].join(" and ")}`, signIn, verify }
+
+  /** One issuer: its keys, and what a token of it says, once its signature is checked. */
+  function checker(spec: { readonly issuer: string; readonly clientId?: string | undefined; readonly audience?: string | undefined; readonly require?: Readonly<Record<string, string>> | undefined }) {
+  const issuer = spec.issuer
   let discovery: Promise<Discovery> | undefined
   const configuration = () => {
     discovery ??= discover(issuer, get)
@@ -167,29 +240,16 @@ export const oidc = (options: OidcOptions): AuthProvider => {
     throw new Error(`that token is not signed by ${issuer} (sign in again: \`sbx login\`)`)
   }
 
-  /** Who each token was found to be, until it ends: the issuer is not asked about every request. */
-  const known = new Map<string, { readonly identity: Identity; readonly until: number }>()
-  const verify = async (token: string, more: { readonly accessToken?: string } = {}): Promise<Identity> => {
-    const before = known.get(token)
-    if (before && before.until > now()) return before.identity
-    known.delete(token)
-    const { identity, until } = await identify(token, more.accessToken)
-    // Not for long, so that someone taken off the issuer is not let in for hours.
-    if (known.size > 10_000) known.clear()
-    known.set(token, { identity, until: Math.min(until, now() + 600) })
-    return identity
-  }
-
-  const identify = async (token: string, accessToken: string | undefined): Promise<{ readonly identity: Identity; readonly until: number }> => {
+  const identify = async (token: string, accessToken: string | undefined): Promise<{ readonly email: string; readonly verified: unknown; readonly claims: Record<string, unknown> }> => {
     const claims = await signedClaims(token)
     if (String(claims.iss ?? "").replace(/\/+$/, "") !== issuer) throw new Error(`that token is from ${String(claims.iss)}, and this profile takes ${issuer}'s`)
     if (typeof claims.exp !== "number" || claims.exp <= now() - 30) throw new Error("your sign-in has expired: `sbx login`")
     if (typeof claims.nbf === "number" && claims.nbf > now() + 60) throw new Error("that token is not valid yet (is this machine's clock right?)")
     const audiences = (Array.isArray(claims.aud) ? claims.aud : [claims.aud]).map(String)
-    const forClient = audiences.includes(options.clientId)
-    const forAudience = options.audience !== undefined && options.audience !== "" && audiences.includes(options.audience)
-    if (!forClient && !forAudience) throw new Error(`that token is for ${audiences.join(", ") || "nothing"}, not for this profile's client (${options.clientId}): \`sbx login\` gets the right one`)
-    for (const [name, wanted] of Object.entries(options.require ?? {})) {
+    const forClient = spec.clientId !== undefined && spec.clientId !== "" && audiences.includes(spec.clientId)
+    const forAudience = spec.audience !== undefined && spec.audience !== "" && audiences.includes(spec.audience)
+    if (!forClient && !forAudience) throw new Error(`that token is for ${audiences.join(", ") || "nothing"}, not for this profile's client (${spec.clientId || spec.audience}): \`sbx login\` gets the right one`)
+    for (const [name, wanted] of Object.entries(spec.require ?? {})) {
       const value = claims[name]
       if (!(Array.isArray(value) ? value.map(String).includes(wanted) : value !== undefined && String(value) === wanted)) throw new Error(`your sign-in lacks ${name} = ${wanted}, which this profile asks for`)
     }
@@ -212,21 +272,9 @@ export const oidc = (options: OidcOptions): AuthProvider => {
         }
       }
     }
-    email = email.trim().toLowerCase()
-    if (!email) throw new Error("your sign-in names no email, which is how this profile knows its people (sign in again with the scope email: `sbx login`)")
-    if (verified === false) throw new Error(`${email} is not verified at ${issuer}`)
-    const admin = admins.includes(email)
-    if (!admin && !allow.includes(email) && !(domain && email.endsWith(`@${domain}`))) throw new Error(`${email} may not use this profile: whoever runs its control plane adds you to [auth] allow`)
-    return { identity: { subject: String(claims.sub ?? email), email, person: people[email] ?? personOf(email), admin }, until: claims.exp }
+    return { email: email.trim().toLowerCase(), verified, claims }
   }
 
-  const signIn = (): SignIn => ({
-    kind: "oidc",
-    issuer,
-    clientId: options.clientId,
-    scopes,
-    ...(options.audience ? { audience: options.audience } : {}),
-  })
-
-  return { kind: "auth", name: "oidc", description: `OpenID Connect at ${issuer}`, signIn, verify }
+  return { issuer, identify }
+  }
 }

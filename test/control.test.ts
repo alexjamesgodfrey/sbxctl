@@ -36,6 +36,9 @@ const { STATE_DIR } = await import("../src/core/host.ts")
 const { checkedPerson } = await import("../src/core/served.ts")
 const { account, me } = await import("../src/core/shared.ts")
 const state = await import("../src/core/state.ts")
+const { tomlRoot } = await import("../src/core/toml.ts")
+const { fileState } = await import("../src/state/file.ts")
+const { writePersonSetting } = await import("../src/core/person-settings.ts")
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 
 // ---------------------------------------------------------------- an issuer, in this process
@@ -121,7 +124,7 @@ import { join } from "node:path"
 const WORLD = ${JSON.stringify(WORLD)}
 const all = process.argv.slice(2)
 const stdin = await Bun.stdin.text()
-const env = Object.fromEntries(["SBX_SERVED", "SBX_USER", "SBX_PERSON", "SBX_PERSON_ADMIN", "SBX_TOKEN", "SBX_NO_PIN"].map((name) => [name, process.env[name]]))
+const env = Object.fromEntries(["SBX_SERVED", "SBX_USER", "SBX_PERSON", "SBX_PERSON_ADMIN", "SBX_TOKEN", "SBX_NO_PIN", "SBX_PERSON_SETTINGS"].map((name) => [name, process.env[name]]))
 appendFileSync(join(WORLD, "calls.jsonl"), JSON.stringify({ argv: all, env, stdin }) + "\\n")
 // After "-p PROFILE" and an optional "--provider P".
 let argv = all.slice(2)
@@ -198,6 +201,8 @@ afterAll(() => void echo.stop(true))
 // ---------------------------------------------------------------- the two control planes
 
 const SETTINGS = { cpu: 2, memoryMiB: 4096 }
+/** What a person's own settings are handed to a command as, when nothing is kept for them. */
+const NO_SETTINGS = JSON.stringify({ profile: "team", sections: {} })
 const fake = fakeProvider()
 const remote: SandboxPlugin = { id: "remote", kind: "tool", commands: [{ name: "batch", summary: "x", remote: true, run: () => {} }, { name: "here", summary: "y", run: () => {} }] }
 const teamRoot = rootFromInput(join(TMP, "team.ts"), {
@@ -240,9 +245,9 @@ describe("the command table", () => {
   test("says where each command runs for a profile with a control plane", () => {
     const where = (kind: string) => COMMANDS.filter((c) => c.control === kind).map((c) => c.name)
     expect(where("both")).toEqual(["up", "sleep", "rm", "ls", "preview ls", "preview rm"])
-    expect(where("forward")).toEqual(["inspect", "activity", "logs", "plan", "run", "setup", "wake", "tag", "doctor"])
+    expect(where("forward")).toEqual(["inspect", "activity", "logs", "plan", "run", "setup", "wake", "tag", "profile ls", "profile settings", "profile set", "profile unset", "doctor"])
     // What is about the machine it is typed on, or sets up a cloud account, stays there.
-    for (const name of ["pair", "url", "profile set", "config import", "state setup", "cron setup", "trust", "skill setup", "login", "serve", "tui"]) {
+    for (const name of ["pair", "url", "profile default", "config import", "state setup", "cron setup", "trust", "skill setup", "login", "serve", "tui"]) {
       expect(COMMANDS.find((c) => c.name === name)!.control, name).toBe("local")
     }
   })
@@ -291,13 +296,13 @@ describe("a team's control plane", () => {
     expect(done.body.exit).toBe(0)
     expect(done.body.document).toEqual({
       argv: ["inspect", "api", "--json"],
-      env: { SBX_SERVED: "1", SBX_USER: "ada", SBX_PERSON: JSON.stringify({ key: "ssh-ed25519 AAAAC3Nza ada@laptop", gitName: "Ada L", gitEmail: "ada@example.com" }), SBX_PERSON_ADMIN: "1", SBX_NO_PIN: "1" },
+      env: { SBX_SERVED: "1", SBX_USER: "ada", SBX_PERSON: JSON.stringify({ key: "ssh-ed25519 AAAAC3Nza ada@laptop", gitName: "Ada L", gitEmail: "ada@example.com" }), SBX_PERSON_ADMIN: "1", SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: NO_SETTINGS },
       stdin: "in",
     })
     expect(world.calls()[0]!.argv).toEqual(["-p", "team", "inspect", "api", "--json"])
     // Someone who is no admin, and who sent nothing of themselves.
     const bo = await post(TEAM, "/v1/call", { argv: ["activity", "api", "--json"] }, await as("bo@example.com"))
-    expect(bo.body.document.env).toEqual({ SBX_SERVED: "1", SBX_USER: "bo", SBX_PERSON: "{}", SBX_NO_PIN: "1" })
+    expect(bo.body.document.env).toEqual({ SBX_SERVED: "1", SBX_USER: "bo", SBX_PERSON: "{}", SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: NO_SETTINGS })
     expect((await post(TEAM, "/v1/call", { argv: ["ls"] }, { ...(await as("bo@example.com")), "x-sbx-person": "not base64 json" })).body.error).toContain("x-sbx-person is not what a person's machine sends")
   })
 
@@ -319,7 +324,7 @@ describe("a team's control plane", () => {
   test("takes only what needs the profile's credentials, and never which profile from the command itself", async () => {
     const ada = await as("ada@example.com")
     const error = async (argv: string[]) => (await post(TEAM, "/v1/call", { argv }, ada)).body.error
-    expect(await error(["profile", "ls"])).toBe("`sbx profile ls` is about the machine it is typed on, so this control plane does not run it: run it there")
+    expect(await error(["profile", "default", "team"])).toBe("`sbx profile default` is about the machine it is typed on, so this control plane does not run it: run it there")
     expect(await error(["pair", "api"])).toContain("is about the machine it is typed on")
     expect(await error(["config", "import", "/etc/passwd"])).toContain("is about the machine it is typed on")
     expect(await error(["tui"])).toBe("`sbx tui` is for a person at a terminal: it is not run through a control plane")
@@ -822,5 +827,43 @@ describe("a secret that is a person's own", () => {
     } finally {
       delete process.env.SBX_USER
     }
+  })
+})
+
+describe("a control plane whose configuration is data", () => {
+  test("hands each person the profiles with their own settings in, and hands those to what it runs for them", async () => {
+    const file = join(TMP, "keeper.toml")
+    writeFileSync(
+      file,
+      `[profiles.team]\nprovider = "modal"\n[profiles.team.modal]\nprofile = "team"\n[profiles.team.ssh]\nenabled = true\n[profiles.team.git]\nname = "Team Bot"\n` +
+        `[profiles.team.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com", "bo@example.com"]\n`,
+    )
+    const toml = tomlRoot(file)
+    const kept = fileState({ path: join(TMP, "keeper.db") })
+    await writePersonSetting(kept, "team", "ada", "git.name", "Ada L")
+    // The profile as it is, with a store of its own in place of DynamoDB.
+    const root = { ...toml, profile: (name: string) => ({ ...toml.profile(name), state: kept }) }
+    const keeper = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, self: SELF })
+    try {
+      const at = `http://127.0.0.1:${keeper.server.port}`
+      const config = await fetch(`${at}/v1/config`, { headers: await as("ada@example.com") })
+      const body = (await config.json()) as { profiles: Record<string, any>; defaultProfile: string; person: string }
+      expect(body.person).toBe("ada")
+      expect(body.defaultProfile).toBe("team")
+      expect(body.profiles.team.git.name).toBe("Ada L")
+      expect(body.profiles.team.auth).toBeUndefined()
+      const bo = (await (await fetch(`${at}/v1/config`, { headers: await as("bo@example.com") })).json()) as { profiles: Record<string, any> }
+      expect(bo.profiles.team.git.name).toBe("Team Bot")
+      expect((await fetch(`${at}/v1/config`)).status).toBe(401)
+      await post(at, "/v1/call", { argv: ["inspect", "api", "--json"] }, await as("ada@example.com"))
+      expect(JSON.parse(world.calls()[0]!.env.SBX_PERSON_SETTINGS!)).toEqual({ profile: "team", sections: { git: { name: "Ada L" } } })
+    } finally {
+      keeper.stop()
+    }
+  })
+
+  test("one whose configuration is code hands none over", async () => {
+    const response = await fetch(`${TEAM}/v1/config`, { headers: await as("ada@example.com") })
+    expect(response.status).toBe(404)
   })
 })

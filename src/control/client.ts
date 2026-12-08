@@ -15,10 +15,10 @@
  * for a script, or a machine nobody signs in on.
  */
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { SignIn } from "../core/auth.ts"
-import { STATE_DIR, sleep } from "../core/host.ts"
+import { STATE_DIR, say, sleep } from "../core/host.ts"
 import { SbxError } from "../core/provider.ts"
 import type { PersonInfo } from "../core/served.ts"
 import { discover } from "../auth/oidc.ts"
@@ -288,7 +288,9 @@ export const personAt = async (given: string): Promise<string | undefined> => {
 
 /** Forget this machine's sign-in for it. True when there was one. */
 export const logout = (given: string): boolean => {
-  const path = keptPath(controlUrl(given))
+  const url = controlUrl(given)
+  const path = keptPath(url)
+  rmSync(handedPath(url), { force: true })
   if (!existsSync(path)) return false
   rmSync(path)
   return true
@@ -458,4 +460,75 @@ export const secretRemote = async (
   const url = controlUrl(given)
   const response = await authorized(url, "/v1/secret", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(request), signal: AbortSignal.timeout(120_000) })
   return (await response.json()) as { has: boolean }
+}
+
+/** What a control plane hands a person's machine: its profiles as that person uses them (GET /v1/config). */
+export interface HandedConfig {
+  readonly url: string
+  /** When it was read, epoch seconds. */
+  readonly at: number
+  readonly defaultProfile: string
+  /** Each profile's sections, as a config.toml has them. */
+  readonly profiles: Readonly<Record<string, Record<string, unknown>>>
+}
+
+const handedPath = (url: string) => keptPath(url).replace(/\.json$/, ".config.json")
+/** How long what was handed over is used before it is asked for again. */
+const HANDED_SECONDS = 600
+
+/** Ask the control plane for its profiles as this person uses them, and keep them on this machine. */
+export const fetchConfig = async (given: string): Promise<HandedConfig> => {
+  const url = controlUrl(given)
+  const found = (await (await authorized(url, "/v1/config", { signal: AbortSignal.timeout(15_000) })).json()) as { defaultProfile?: unknown; profiles?: unknown }
+  if (typeof found.profiles !== "object" || found.profiles === null) throw fail(`the control plane at ${url} handed over no profiles`)
+  const handed: HandedConfig = { url, at: Math.floor(Date.now() / 1000), defaultProfile: String(found.defaultProfile ?? ""), profiles: found.profiles as HandedConfig["profiles"] }
+  mkdirSync(join(STATE_DIR, "control"), { recursive: true, mode: 0o700 })
+  writeFileSync(handedPath(url), `${JSON.stringify(handed, null, 2)}\n`, { mode: 0o600 })
+  return handed
+}
+
+const readHanded = (url: string): HandedConfig | null => {
+  try {
+    const handed = JSON.parse(readFileSync(handedPath(url), "utf8")) as HandedConfig
+    return handed.url === url && typeof handed.profiles === "object" ? handed : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The profiles of every control plane this machine is signed in to, as each last handed them
+ * over: asked for again when that was a while ago, and kept as they were when it can't be reached.
+ * `SBX_CONTROL=off`, or a control plane's own sbx, uses none.
+ */
+export const handedConfigs = async (): Promise<ReadonlyArray<HandedConfig>> => {
+  if (process.env.SBX_CONTROL === "off" || process.env.SBX_SERVED === "1") return []
+  let files: string[]
+  try {
+    files = readdirSync(join(STATE_DIR, "control")).filter((file) => /^[0-9a-f]{16}\.json$/.test(file))
+  } catch {
+    return []
+  }
+  const urls = files.flatMap((file) => {
+    try {
+      const kept = JSON.parse(readFileSync(join(STATE_DIR, "control", file), "utf8")) as Kept
+      return typeof kept.url === "string" ? [kept.url] : []
+    } catch {
+      return []
+    }
+  })
+  const all = await Promise.all(
+    urls.map(async (url) => {
+      const before = readHanded(url)
+      if (before && Date.now() / 1000 - before.at < HANDED_SECONDS) return before
+      try {
+        return await fetchConfig(url)
+      } catch (cause) {
+        // A control plane whose configuration is code hands none over: nothing to say about it.
+        if (before) say(`warning: using the profiles ${url} handed over ${Math.round((Date.now() / 1000 - before.at) / 60)} minutes ago: ${text(cause)}`)
+        return before
+      }
+    }),
+  )
+  return all.filter((one): one is HandedConfig => one !== null)
 }
