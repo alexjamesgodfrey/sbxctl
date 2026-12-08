@@ -12,6 +12,8 @@
 import { readFileSync } from "node:fs"
 import { servedSettings } from "./person-settings.ts"
 import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
+import { authWithTeam, DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
+import type { StateProvider } from "./state-provider.ts"
 import { parse, stringify } from "smol-toml"
 import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
@@ -27,6 +29,7 @@ import { oidc } from "../auth/oidc.ts"
 import { secretFields } from "./secrets.ts"
 import { awsState } from "../state/aws.ts"
 import { cloudflareState } from "../state/cloudflare.ts"
+import { fileState } from "../state/file.ts"
 import { nitro } from "../providers/nitro/index.ts"
 import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
@@ -50,8 +53,9 @@ export const DEFAULTS: Record<string, Section> = {
   // DynamoDB table, reached with your AWS sign-in: table, region, and profile for a sign-in that
   // isn't your default one; region and profile default to [secrets]'s) or "cloudflare" (a D1
   // database: account_id, database, and secret, a secret of the profile's secret provider with
-  // the field api_token). Made once with `sbx state setup`.
-  state: { provider: "", table: "sbx-state", region: "", profile: "", account_id: "", database: "sbx-state", secret: "" },
+  // the field api_token) or "file" (a SQLite file, path: for one machine, such as a control plane's
+  // own). Made once with `sbx state setup`.
+  state: { provider: "", table: "sbx-state", region: "", profile: "", account_id: "", database: "sbx-state", secret: "", path: "" },
   // The profile's cron provider: what runs `sbx wake --due` every minute with nobody's machine on,
   // so that sandboxes wake when their schedules say (`sbx wake NAME --cron "0 8 * * 1-5"`).
   // provider: "modal" (a Modal function on a schedule, in the workspace and environment of
@@ -538,7 +542,8 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   const previewPanes = panesOf(c.preview!.repo)
   if (c.shared !== undefined && typeof c.shared !== "boolean") refuse(`shared is true or false, not ${JSON.stringify(c.shared)}`)
   const st = c.state!
-  if (!["", "aws", "cloudflare"].includes(st.provider)) refuse(`[state] provider is "aws" or "cloudflare", not ${JSON.stringify(st.provider)}`)
+  if (!["", "aws", "cloudflare", "file"].includes(st.provider)) refuse(`[state] provider is "aws", "cloudflare" or "file", not ${JSON.stringify(st.provider)}`)
+  if (st.provider === "file" && !st.path) refuse(`[state] provider = "file" needs the SQLite file: path = "/var/lib/sbx/state.db"`)
   if ((c.shared as unknown) === true && !st.provider) {
     refuse(`shared = true is now said by where the sandboxes are kept. In its place: [profiles.${name}.state] provider = "aws" (a DynamoDB table, with your AWS sign-in) or "cloudflare" (a D1 database), then \`sbx state setup\` once`)
   }
@@ -552,7 +557,9 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
       ? awsState({ table: st.table, region: st.region || (fromAws ? from.region : "") || "us-west-2", ...(stateProfile ? { profile: stateProfile } : {}) })
       : st.provider === "cloudflare"
         ? checked("[state]", () => cloudflareState({ accountId: st.account_id, database: st.database, token: { from: secretProvider(), name: st.secret } }))
-        : undefined
+        : st.provider === "file"
+          ? fileState({ path: st.path })
+          : undefined
 
   const cr = c.cron!
   if (!["", "modal"].includes(cr.provider)) refuse(`[cron] provider is "modal", not ${JSON.stringify(cr.provider)}`)
@@ -870,13 +877,42 @@ export const withSetting = (text: string, profile: string, key: string, literal:
   return result
 }
 
-export const tomlRoot = (path: string): Root => {
-  const file = read(path)
-  const names = Object.keys(file.profiles ?? {})
-  for (const name of names) {
+/**
+ * A config.toml as parsed, with what its control plane keeps (core/stored-profiles.ts): the
+ * profiles made there after the file's own (one of the same name as the file's is not used), and
+ * its team in [defaults.auth]. `stored` names the profiles that came from there.
+ */
+export const withCatalog = (file: Section, catalog: Catalog | undefined): { file: Section; stored: string[] } => {
+  if (!catalog || (!Object.keys(catalog.profiles).length && !Object.keys(catalog.team).length)) return { file, stored: [] }
+  const own = file.profiles ?? {}
+  const stored = Object.keys(catalog.profiles).filter((name) => !(name in own) && PROFILE_RE.test(name) && name !== DEFAULTS_PROFILE).sort()
+  const profiles: Section = { ...own }
+  for (const name of stored) profiles[name] = renamed(structuredClone(catalog.profiles[name]!.sections) as Section)
+  const defaults: Section = { ...(file.defaults ?? {}) }
+  if (isTable(defaults.auth) && Object.keys(catalog.team).length) defaults.auth = authWithTeam(merge(DEFAULTS.auth!, defaults.auth), catalog.team)
+  return { file: { ...file, defaults, profiles }, stored }
+}
+
+/** Where a control plane whose configuration is this file keeps the profiles and people made on it: its [defaults]' state provider. */
+export const catalogStateOf = (file: Section, path: string): StateProvider | undefined => defaultsProfileOf(file, path).state
+
+/** The file's [defaults] resolved as a profile of their own: what a control plane with no profile yet signs people in with. */
+export const defaultsProfileOf = (file: Section, path: string) =>
+  resolveProfile(DEFAULTS_PROFILE, profileInput(DEFAULTS_PROFILE, layered({ ...file, profiles: {} }, DEFAULTS_PROFILE), yoursOf(file, path)), {}, { source: path })
+
+/** Where `sbx profile settings` says the settings of a profile made on its control plane come from. */
+export const STORED_LAYER = "profile (control plane)"
+
+export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCatalog()): Root => {
+  const read_ = read(path)
+  const own = Object.keys(read_.profiles ?? {})
+  for (const name of own) {
     if (!PROFILE_RE.test(name)) throw new SbxError({ message: `${path}: profile name "${name}" must be lowercase letters, digits, dashes (max 20)` })
   }
+  const { file, stored } = withCatalog(read_, catalog)
+  const names = [...own, ...stored]
   const yours = yoursOf(file, path)
+  const sourceOf = (name: string) => (stored.includes(name) ? `${path} (made on its control plane by ${catalog!.profiles[name]!.by})` : path)
   return {
     path,
     defaultProfile: file.default_profile || names[0] || "",
@@ -889,25 +925,28 @@ export const tomlRoot = (path: string): Root => {
       const team = withTeam(file, name, servedTeamSettings(name), path)
       const person = personLayer(name)
       const sections = person ? (merge(team, person.kept) as Record<string, Section>) : team
-      return resolveProfile(name, profileInput(name, sections, yours), {}, { source: path, ...(person?.ignored.length ? { ignored: person.ignored } : {}) })
+      return resolveProfile(name, profileInput(name, sections, yours), {}, { source: sourceOf(name), ...(person?.ignored.length ? { ignored: person.ignored } : {}) })
     },
     describe: (name) => {
       const person = personLayer(name)
       const team = servedTeamSettings(name)
       // An admin may change the team's too, on the control plane (`sbx profile set`), save what stays in the file.
       const admin = process.env.SBX_PERSON_ADMIN === "1"
+      const made = stored.includes(name) ? catalog!.profiles[name]! : undefined
+      // A profile made on the control plane is its maker's and the admins' to change, as it was made.
+      const owner = admin || (made !== undefined && made.by === process.env.SBX_USER)
       // Seen by a person through a control plane, this file is the team's, and theirs is what it keeps for them.
       return describe(
         [
           { from: "default", data: DEFAULTS },
           ...yoursLayer(yours),
           { from: person ? "team defaults" : "your defaults", data: file.defaults ?? {} },
-          { from: person ? "team" : "yours", data: file.profiles?.[name] ?? {} },
+          { from: made ? STORED_LAYER : person ? "team" : "yours", data: file.profiles?.[name] ?? {} },
           ...(team ? [{ from: TEAM_LAYER, data: teamKept(team) }] : []),
           ...(person ? [{ from: "yours", data: person.kept }] : []),
         ],
-        person ? (key) => PERSON_ONLY.includes(key) || (admin && !teamFileOnly(key)) : () => true,
-        { source: path, shared: sharedIn(file.profiles?.[name], file.defaults), ignored: person?.ignored ?? [] },
+        person ? (key) => PERSON_ONLY.includes(key) || (made ? owner && !storedRefusal(key, admin) : admin && !teamFileOnly(key)) : () => true,
+        { source: sourceOf(name), shared: sharedIn(file.profiles?.[name], file.defaults), ignored: person?.ignored ?? [] },
       )
     },
   }

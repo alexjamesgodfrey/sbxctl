@@ -179,14 +179,18 @@ command fails and says which there are.
 | `sbx preview rm NAME...`, `sbx preview rm --closed` | remove previews: the named ones, or those of closed pull requests | |
 | `sbx profile ls` | the profiles | `--json` |
 | `sbx profile add NAME [--provider modal\|exe\|nitro] [--repo R] [--default] [--dry-run]` | make a profile of the person's own on a provider (Modal when none is named), with what it needs: `--modal-profile P --environment E` (`modal.profile`, `modal.environment`), `--ssh-key FILE` (`exe.ssh_key`), or `--region R --aws-profile P` (`nitro.region`, `nitro.aws_profile`). One not given is taken from the machine (the active profile in `~/.modal.toml`, a key in `~/.ssh`), else its default (environment `main`, region `us-west-2`, the AWS CLI's default sign-in), or the command says which to give. Its network is ssh; everything else is the defaults, changed after with `sbx profile set` (`codex.enabled false`). A key file or Modal sign-in that is not on this machine yet does not stop it: the profile is written as asked, and `notes` says what the person still has to make (theirs to make, not yours). Refuses a name that is taken | `--json`: `{ profile, provider, settings, network, repo, defaultProfile, notes, file, dryRun, copy }` |
+| `sbx profile add NAME --control [--provider P] [--repo R] [--like PROFILE] [--set SECTION.KEY=VALUE]... [--settings FILE] [--default] [--dry-run]` | make a profile on the control plane this machine is signed in to (`-p` names one of its profiles when there are several), for everyone there, on its [defaults] and its credentials: no file of anyone's changes. `--like` starts from another of its profiles' settings, `--set` gives one setting (a TOML value, as `profile set` takes), `--settings` the sections as TOML or JSON (`-`: stdin). Credentials, secrets and who may use it are an admin's to set; how people sign in and where things are kept are never a profile's. Refuses a name that is taken, a setting sbx does not know and a profile that would not work, saying why | `--json`: `{ profile, made, dryRun, by, at, sections, kept }` |
 | `sbx profile show NAME` | one profile resolved, with every default filled in | always JSON |
 | `sbx profile settings NAME` | every setting: its value, where it comes from, whether it is yours to change, what it is for | `--json` |
 | `sbx profile set NAME SECTION.KEY VALUE [--team]` | change one setting. For a profile from a control plane it is kept there: the person's own, or, when they are an admin and the setting is not theirs alone, the team's for everyone (`layer: "team"`; `--team` makes one of the person's own the team's too). A change for the team is the person's to ask for: say who it touches | `--json`: `{ profile, setting, value, changed, file, copy }` (from a control plane: `kept`, `layer` in place of `file`) |
 | `sbx profile unset NAME SECTION.KEY [--team]` | take one setting out again (the team's: the config file's value counts again) | `--json`: the same, with `value` null |
-| `sbx profile history NAME` | for a profile from a control plane: each change admins made there to the team's settings, the newest first | `--json`: `{ profile, changes: [{ person, setting, before, after, at }] }` |
+| `sbx profile history NAME` | for a profile from a control plane: each change admins made there to the team's settings, and for one made there each change to it, the newest first. `setting` is `(made)` for its making, with its sections in `after` | `--json`: `{ profile, changes: [{ person, setting, before, after, at }] }` |
 | `sbx profile default NAME` | make it the profile commands use without `-p` | `--json`: `{ defaultProfile, changed, file, copy }` |
 | `sbx config aws-profile [NAME]` | the person's AWS sign-in on this machine, said once for every profile: the profile of the aws CLI that sbx uses wherever a profile names none of its own. Without `NAME`: which it is, and which the machine has. `--unset` takes it out. A name the machine's aws CLI does not have is written all the same, with `found: false`: making that profile is the person's (`aws configure sso --profile NAME`), so say so | `--json`: `{ awsProfile, file, awsProfiles, own }`; with `NAME`: `{ awsProfile, changed, file, copy, found, own }` (`own`: the profiles that name a sign-in of their own, and keep it) |
-| `sbx profile rm NAME` | remove a profile from the person's config. Ask first | `--json`: `{ removed, file, copy }` |
+| `sbx profile rm NAME` | remove a profile from the person's config; one made on a control plane, from there, by its maker or an admin, once it has no sandboxes. Ask first | `--json`: `{ removed, file, copy }`; from a control plane `{ removed, kept }` |
+| `sbx team ls` | who may sign in to the control plane this machine is signed in to: each person's email, their name in sandboxes, whether they are an admin, and whether the config file or the control plane says so; programs that may call it | `--json`: `{ members: [{ email, name, admin, from }], allowDomain, programs, you, admin }`; `allowDomain` null when no domain is let in as a whole |
+| `sbx team add EMAIL [--admin] [--not-admin] [--name NAME]` | an admin's: let someone sign in to the control plane, or change them (`--admin`, `--not-admin`; `--name`, their name in sandboxes, where the start of their email is not it). Only the person asks for this: it lets someone use the team's accounts | `--json`: `{ email, name, admin, added, kept }` |
+| `sbx team rm EMAIL` | an admin's: no longer let someone sign in. Their sandboxes stay. Only those `team add` let in; the config file's own are the file's. Ask first | `--json`: `{ removed, kept }` |
 | `sbx doctor [-p PROFILE] [--provider P]` | is the profile ready: credentials, and what each plugin needs. Exit 1 when not. A profile with several providers is checked on each: `ready` and `findings` are about its own, and `otherProviders` has `{ name, provider, ready, findings }` for each other one, with only the findings that differ. With `--provider P`: that one alone | `--json` |
 | `sbx config path` | where the configuration and the state are | `--json` |
 | `sbx config setup` | questions for a person at a terminal: a teammate's file, their sign-ins, the default profile. Never run it: each answer is one of `config import`, `profile add`, `config aws-profile`, `profile set`, `profile default` | |
@@ -630,7 +634,52 @@ signs in: after the person's `sbx login https://sbx.example.com`, its profiles a
   is theirs to change (their model proxy, their apps, `git.name`, `git.email`).
 - `sbx profile set NAME SECTION.KEY VALUE` and `unset` change the person's own setting on the
   control plane (`--json`: `{ profile, setting, value, changed, kept: "control plane" }`), so it
-  follows them to every machine and app. Anything else is the team's config, and is refused.
+  follows them to every machine and app. Anything else is the team's config, and is refused,
+  except in a profile made on the control plane by the person, which is theirs to change
+  (`layer: "profile"`, for everyone who uses it).
+
+### Make a profile on a control plane
+
+"Make a profile for acme/api" on a machine that is signed in to a control plane (`sbx whoami
+--json` says so) is made there, for the whole team, with nothing written to a file and nothing
+deployed: it uses the control plane's [defaults] (its provider, its credentials, its plugins) with
+what you give over them. It is everyone's from that moment, so its name and repo are the
+person's to say.
+
+```sh
+sbx profile ls --json                                           # what is there: a profile for that repo may exist
+sbx profile add api --control --repo acme/api --dry-run --json  # what it would be; nothing is kept
+sbx profile add api --control --repo acme/api --set sandbox.cpu=8 --json
+sbx profile add api-gpu --control --like api --set sandbox.memory=32768 --json
+sbx profile add web --control --settings web.toml --json        # [sandbox] repo = "acme/web", ports = [...], [repo.web] panes = [...]
+sbx up api-1 -p api --no-open --json
+```
+
+- `sections` in the output is what the profile has over the control plane's [defaults];
+  `sbx profile settings NAME --json` has every setting with where it comes from. The names
+  `--set` takes are the ones `sbx profile settings` lists (`sbx skill show config` says what
+  each does).
+- `--like P` copies everything `P` has over [defaults] (its repo, plugins turned on or off, its
+  AWS role, its secrets' names); what you give goes over that. Read `--dry-run`'s `sections`.
+- A setting that names credentials or a secret, or where one is sent (`github.secret`,
+  `aws.role_arn`, `models.*`, `egress.*`, ...), and `[auth]` (who may use it) are only an admin's
+  to give: for anyone else the command fails and says which. Say that to the person; do not look
+  for another way to get it in. `admin` in `sbx whoami --json` says whether the person is one. A
+  secret it names is not looked for when the profile is made: `sbx secret has NAME --team -p
+  PROFILE` says whether it is there.
+- Its maker and the admins change it later with `sbx profile set` and `unset` (`layer:
+  "profile"`), and remove it with `sbx profile rm`; `sbx profile history NAME --json` has who
+  made and changed it.
+
+Who may sign in is kept there too: `sbx team ls --json`. Letting someone in (`sbx team add
+EMAIL`), making them an admin (`--admin`) or taking them out (`sbx team rm EMAIL`) is only ever
+what the person asked for, and only an admin's.
+
+A program that has a sign-in reaches the same as HTTP: `GET /v1/profiles`, `POST /v1/profiles`
+(`{ name, provider, repo, like, settings, dryRun }`), `GET`, `PATCH` (`{ set: { "section.key":
+value }, unset: [...] }`) and `DELETE /v1/profiles/NAME`, `GET /v1/profiles/NAME/history`,
+`GET /v1/team`, `POST /v1/team` (`{ email, admin, name }`), `PUT` and `DELETE /v1/team/EMAIL`.
+Each answers with the document the command prints, or `{ error }`.
 
 ### Keep a secret of the person's own
 

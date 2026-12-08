@@ -18,12 +18,13 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "secrets.account": "for \"1password\": which of your accounts, when you have several (yours, per machine)",
   "secrets.keep_hours": "for \"1password\", which asks you to approve each time it is read: how many hours what was read is kept on your machine, in a file only you can read, before it is asked again. 0: never kept, and asked every time (yours, per machine)",
 
-  "state.provider": "where the profile's sandboxes are kept for everyone who uses it: \"aws\" (a DynamoDB table) or \"cloudflare\" (a D1 database). A profile with one is shared; \"\" keeps its sandboxes on each machine. Made once with `sbx state setup`",
+  "state.provider": "where the profile's sandboxes are kept for everyone who uses it: \"aws\" (a DynamoDB table), \"cloudflare\" (a D1 database) or \"file\" (a SQLite file, for the people of one machine, such as a control plane). A profile with one is shared; \"\" keeps its sandboxes on each machine. Made once with `sbx state setup`",
   "state.table": "for \"aws\": the DynamoDB table",
   "state.region": "for \"aws\": the table's region; \"\" is [secrets] region when the secret provider is AWS, else us-west-2",
   "state.profile": "for \"aws\": the local AWS profile that reaches it, for this profile only; \"\" is [secrets] profile when the secret provider is AWS, else your aws_profile (`sbx config aws-profile NAME`), else the aws CLI's default sign-in (yours, per machine)",
   "state.account_id": "for \"cloudflare\": the Cloudflare account's id",
   "state.database": "for \"cloudflare\": the D1 database, by name",
+  "state.path": "for \"file\": the SQLite file, made when it is first used. Not on a network share: its locks don't hold there",
   "state.secret": "for \"cloudflare\": the API token, a secret of the profile's secret provider ([secrets]) with the field api_token; it needs \"D1: Edit\"",
 
   "cron.provider": "what wakes the profile's sandboxes on their schedules (`sbx wake`) with nobody's machine on: \"modal\" (a Modal function that runs `sbx wake --due` every minute, in the workspace of [modal]). \"\": nothing does, unless a machine's own cron runs that command. Made once with `sbx cron setup`; needs [state]",

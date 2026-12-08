@@ -197,8 +197,74 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     return 0
   }
 
+  // A profile made on a control plane, for everyone there: on it (served), or sent to it from here.
+  if (command === "profile" && rest[0] === "add" && (served() || rest.includes("--control"))) {
+    const { NEW_PROFILE_FLAGS } = await import("./core/new-profile.ts")
+    const mine = NEW_PROFILE_FLAGS.filter((flag) => flag !== "provider" && rest.some((word) => word === `--${flag}` || word.startsWith(`--${flag}=`)))
+    if (mine.length) throw fail(`--${mine[0]} is about the credentials on this machine, and a profile made on a control plane uses the control plane's: leave it out`)
+    const given = parseArgs({
+      args: rest.slice(1),
+      options: { json: { type: "boolean" }, "dry-run": { type: "boolean" }, default: { type: "boolean" }, control: { type: "boolean" }, repo: { type: "string" }, like: { type: "string" }, set: { type: "string", multiple: true }, settings: { type: "string" } },
+      allowPositionals: true,
+      strict: true,
+    })
+    const [name, extra] = given.positionals
+    const v = given.values
+    if (!name || extra !== undefined) throw fail(`usage: ${prog} profile add NAME --control [--provider modal|exe|nitro] [--repo R] [--like PROFILE] [--set SECTION.KEY=VALUE]... [--settings FILE] [--default] [--dry-run] [--json]`)
+    const manage = await import("./control/manage.ts")
+    if (served()) {
+      // Only what the request carries: a file on the control plane is not the person's to read.
+      if (v.settings !== undefined && v.settings !== "-") throw fail("--settings is - here: what the request carries on stdin")
+      if (v.default) throw fail("--default is about a person's own machine: set it there, `sbx profile default NAME`")
+      return manage.addServed(await loadRoot(), {
+        name, ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}), ...(v.repo !== undefined ? { repo: v.repo } : {}), ...(v.like !== undefined ? { like: v.like } : {}),
+        set: v.set ?? [], ...(v.settings !== undefined ? { settings: await Bun.stdin.text() } : {}), dryRun: v["dry-run"] ?? false, json: v.json ?? false,
+      })
+    }
+    const here = await loadRoot().catch(() => null)
+    const url = await manage.controlPlaneFor(here, parsed.profile)
+    const settings = v.settings === undefined ? undefined : v.settings === "-" ? await Bun.stdin.text() : readFileSync(v.settings, "utf8")
+    const argv = [
+      "profile", "add", name, ...(parsed.provider !== undefined ? ["--provider", parsed.provider] : []), ...(v.repo !== undefined ? ["--repo", v.repo] : []), ...(v.like !== undefined ? ["--like", v.like] : []),
+      ...(v.set ?? []).flatMap((one) => ["--set", one]), ...(settings !== undefined ? ["--settings", "-"] : []), ...(v["dry-run"] ? ["--dry-run"] : []), ...(v.json ? ["--json"] : []),
+    ]
+    const { fetchConfig, runRemote } = await import("./control/client.ts")
+    const exit = await runRemote(url, { argv, ...(settings !== undefined ? { stdin: settings } : {}) }, { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) })
+    if (exit !== 0 || v["dry-run"]) return exit
+    // This machine has it from the next command on.
+    await fetchConfig(url).catch((cause) => say(`warning: ${text(cause)}`))
+    if (v.default) {
+      const path = join(CONFIG_DIR, "config.toml")
+      const before = existsSync(path) ? readFileSync(path, "utf8") : ""
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(path, withDefault(before, name), { mode: 0o600 })
+      say(`${name} is the default profile (in ${path})`)
+    }
+    return exit
+  }
+
+  // Who may sign in to a control plane: on it (served), or asked of it from here.
+  if (command === "team") {
+    const given = values({ json: { type: "boolean" }, admin: { type: "boolean" }, "not-admin": { type: "boolean" }, name: { type: "string" } })
+    const [action, email, extra] = given.positionals
+    const v = given.values
+    const usage = `usage: ${prog} team ls | team add EMAIL [--admin] [--not-admin] [--name NAME] | team rm EMAIL  [--json]`
+    if (!action || !["ls", "add", "rm"].includes(action) || extra !== undefined || (action === "ls") !== (email === undefined)) throw fail(usage)
+    if (action !== "add" && (v.admin || v["not-admin"] || v.name !== undefined)) throw fail(`--admin, --not-admin and --name are for \`${prog} team add\``)
+    if (v.admin && v["not-admin"]) throw fail("--admin or --not-admin, not both")
+    const manage = await import("./control/manage.ts")
+    if (served()) {
+      return manage.teamServed(await loadRoot(), { action, ...(email !== undefined ? { email } : {}), ...(v.admin ? { admin: true } : v["not-admin"] ? { admin: false } : {}), ...(v.name !== undefined ? { name: v.name } : {}), json: v.json ?? false })
+    }
+    const url = await manage.controlPlaneFor(await loadRoot().catch(() => null), parsed.profile)
+    const { runRemote } = await import("./control/client.ts")
+    return runRemote(url, { argv: ["team", ...rest] }, { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) })
+  }
+
   // A new profile of the person's own. Before the configuration is loaded: there may be none yet.
   if (command === "profile" && rest[0] === "add") {
+    const control = ["--like", "--set", "--settings"].find((flag) => rest.some((word) => word === flag || word.startsWith(`${flag}=`)))
+    if (control) throw fail(`${control} is for a profile made on a control plane: add --control`)
     const { NEW_PROFILE_FLAGS, newProfile } = await import("./core/new-profile.ts")
     const given = parseArgs({
       args: rest.slice(1),
@@ -505,6 +571,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   let root: Root
   try {
     root = await loadRoot()
+    // A profile someone made on a control plane since this machine last asked it for its profiles.
+    const asked = parsed.profile ?? (command === "profile" && ["show", "settings", "set", "unset", "history", "default", "rm"].includes(rest[0] ?? "") ? rest.slice(1).find((word) => !word.startsWith("-")) : undefined)
+    if (asked && !root.names.includes(asked) && !served()) {
+      const { signedInUrls } = await import("./control/client.ts")
+      if (signedInUrls().length) root = await loadRoot(process.cwd(), { freshHanded: true })
+    }
   } catch (cause) {
     // A command that is not sbx's own may be a plugin's, which only a configuration has. One that
     // is neither is said to be unknown, not that the configuration is missing.
@@ -673,7 +745,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       // A profile a control plane handed this machine: its settings, and this person's own, are
       // the control plane's to show and keep.
       const handedBy = name ? root.handed?.[name] : undefined
-      if (handedBy && (action === "settings" || action === "set" || action === "unset" || action === "history")) {
+      if (handedBy && (action === "settings" || action === "set" || action === "unset" || action === "history" || action === "rm")) {
         const { fetchConfig, runRemote } = await import("./control/client.ts")
         const exit = await runRemote(
           handedBy,
@@ -681,7 +753,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) },
         )
         // What it hands over has the change in: this machine uses it from the next command on.
-        if (exit === 0 && (action === "set" || action === "unset")) await fetchConfig(handedBy).catch((cause) => say(`warning: ${text(cause)}`))
+        if (exit === 0 && (action === "set" || action === "unset" || action === "rm")) await fetchConfig(handedBy).catch((cause) => say(`warning: ${text(cause)}`))
         return exit
       }
       if (action === "ls") {
@@ -752,8 +824,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           // On a control plane, `scope`: where `profile set` would keep a change by the one who
           // asked ("yours", "team"), or null when it is not theirs to change; and `admin`.
           const admin = served() && process.env.SBX_PERSON_ADMIN === "1"
+          const madeThere = served() && (await import("./control/manage.ts")).isStoredSet(root, name)
           const scope = (setting: string, changeable: boolean) => {
             if (!changeable) return null
+            // A profile made on the control plane: a change by its maker or an admin is the profile's own.
+            if (madeThere && !PERSON_ONLY.includes(setting)) return "profile"
             const layer = settingLayer(setting, { admin, team: false, personOnly: PERSON_ONLY, profile: name })
             return "layer" in layer ? (layer.layer === "person" ? "yours" : "team") : null
           }
@@ -843,6 +918,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (given.values.team && !served()) throw fail(`--team is for a profile used through its control plane, which keeps the team's settings: ${name}'s are in ${settings.source}, \`${prog} profile set ${name} ${key} ...\` without --team changes that`)
         // On a control plane, an admin changes the team's settings: kept there for everyone, with no
         // file changed. A setting that is a person's own is the team's only with --team.
+        // A profile made on the control plane, changed by its maker or an admin: the profile itself.
+        if (served() && !(PERSON_ONLY.includes(key) && !given.values.team)) {
+          const manage = await import("./control/manage.ts")
+          if (manage.isStoredSet(root, name)) return manage.setStoredServed(root, name, key, literal === undefined ? undefined : manage.valueOf(literal), json)
+        }
         const layer = served() ? settingLayer(key, { admin: process.env.SBX_PERSON_ADMIN === "1", team: given.values.team ?? false, personOnly: PERSON_ONLY, profile: name }) : undefined
         if (layer && "refused" in layer) throw fail(layer.refused)
         if (layer?.layer === "team") {
@@ -925,6 +1005,19 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         return 0
       }
       if (action === "rm" && name) {
+        // On a control plane: one made there.
+        if (served()) {
+          const manage = await import("./control/manage.ts")
+          return manage.rmServed(
+            root,
+            name,
+            async () => {
+              await checkProfile(name)
+              return store.all().filter((sandbox) => sandbox.profile === name).map((sandbox) => sandbox.name)
+            },
+            json,
+          )
+        }
         let fromRepo: string | undefined
         try {
           fromRepo = root.profile(name).repo

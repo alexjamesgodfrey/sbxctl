@@ -138,6 +138,28 @@ const claimedIssuer = (token: string): string => {
   }
 }
 
+type UserInfo = { readonly email?: string; readonly email_verified?: unknown; readonly sub?: string }
+/**
+ * What an issuer's userinfo endpoint said for an access token, for every verifier in this process:
+ * a control plane has one for each profile it serves, all asking about the same sign-in, and an
+ * issuer that is asked many times at once may refuse some. Asked once, a token is known for ten
+ * minutes; an answer that did not come is asked for again.
+ */
+const userinfos = new Map<string, { readonly answer: Promise<UserInfo | null>; readonly until: number }>()
+const userinfo = (endpoint: string, token: string, ask: () => Promise<UserInfo | null>): Promise<UserInfo | null> => {
+  const key = `${endpoint}\n${token}`
+  const at = Date.now()
+  const kept = userinfos.get(key)
+  if (kept && kept.until > at) return kept.answer
+  if (userinfos.size > 10_000) userinfos.clear()
+  const answer = ask().then((info) => {
+    if (!info) userinfos.delete(key)
+    return info
+  })
+  userinfos.set(key, { answer, until: at + 600_000 })
+  return answer
+}
+
 export const oidc = (options: OidcOptions): AuthProvider => {
   const issuer = issuerUrl(options.issuer)
   if (!options.clientId) throw new Error("client_id is the public client people sign in to at the issuer")
@@ -301,13 +323,14 @@ export const oidc = (options: OidcOptions): AuthProvider => {
       const asking = forClient ? accessToken : token
       const { userinfo_endpoint } = await configuration()
       if (asking && userinfo_endpoint) {
-        const response = await get(userinfo_endpoint, { headers: { Authorization: `Bearer ${asking}` }, signal: AbortSignal.timeout(15_000) }).catch(() => null)
-        if (response?.ok) {
-          const info = (await response.json().catch(() => ({}))) as { email?: string; email_verified?: unknown; sub?: string }
-          if (info.sub !== undefined && info.sub === claims.sub) {
-            email = info.email ?? ""
-            verified = info.email_verified
-          }
+        const info = await userinfo(userinfo_endpoint, asking, () =>
+          get(userinfo_endpoint, { headers: { Authorization: `Bearer ${asking}` }, signal: AbortSignal.timeout(15_000) })
+            .then(async (response) => (response.ok ? ((await response.json().catch(() => ({}))) as UserInfo) : null))
+            .catch(() => null),
+        )
+        if (info && info.sub !== undefined && info.sub === claims.sub) {
+          email = info.email ?? ""
+          verified = info.email_verified
         }
       }
     }

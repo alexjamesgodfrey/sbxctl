@@ -613,6 +613,19 @@ What changes with it:
   are used (`[auth]`, `[state]`, `[secrets]`, `[cron]`, `[knowledge]`, `[control]`, the provider's
   own credentials, a provider secret's name and the addresses one is sent to) stays the file's:
   changed from a sign-in, it could lock everyone out or send a secret elsewhere.
+- **Profiles and people are made on it, too.** `sbx profile add api --control --repo acme/api`
+  makes a profile for everyone signed in to the control plane, on its file's `[defaults]` (its
+  provider, credentials and plugins) with what is given over them, kept in `[defaults.state]`:
+  nothing is deployed, and every machine signed in to it has the profile from its next command.
+  `--like web` starts from another profile, `--set SECTION.KEY=VALUE` and `--settings FILE` (TOML
+  or JSON) give its settings. Anyone signed in makes one; what names credentials or a secret, or
+  who may use it, only an admin. Its maker and the admins change it with `sbx profile set` and
+  remove it with `sbx profile rm`. Who may sign in is kept the same way: `sbx team ls`, and for an
+  admin `sbx team add EMAIL [--admin] [--name NAME]` and `sbx team rm EMAIL`. So a control plane's
+  own file can be just `[defaults]` with `[defaults.auth]` (the sign-in and its first admins) and
+  `[defaults.state]`. Programs have the same as HTTP: `/v1/profiles` (GET, POST),
+  `/v1/profiles/NAME` (GET, PATCH, DELETE), `/v1/profiles/NAME/history`, `/v1/team` (GET, POST)
+  and `/v1/team/EMAIL` (PUT, DELETE), each answering with what the command prints.
 - **ssh goes where the provider's way in is.** `ssh sbx-api` asks the control plane for a way in. On
   Modal and exe.dev that is a token for the provider's own proxy, and the connection goes there
   straight from your machine. On AWS Nitro there is no such proxy, so the control plane carries the

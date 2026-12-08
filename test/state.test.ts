@@ -310,6 +310,6 @@ describe("[state] in config.toml", () => {
     await expect(load(`[profiles.team]\nshared = true\n${BASE}`).then((r) => r.profile("team"))).rejects.toThrow(
       'profile team: shared = true is now said by where the sandboxes are kept. In its place: [profiles.team.state] provider = "aws" (a DynamoDB table, with your AWS sign-in) or "cloudflare" (a D1 database), then `sbx state setup` once',
     )
-    await expect(load(`${BASE}[profiles.team.state]\nprovider = "redis"\n`).then((r) => r.profile("team"))).rejects.toThrow('profile team: [state] provider is "aws" or "cloudflare", not "redis"')
+    await expect(load(`${BASE}[profiles.team.state]\nprovider = "redis"\n`).then((r) => r.profile("team"))).rejects.toThrow('profile team: [state] provider is "aws", "cloudflare" or "file", not "redis"')
   })
 })
