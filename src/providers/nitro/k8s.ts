@@ -9,7 +9,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
 import type { AwsServices } from "./aws.ts"
-import type { NitroExecWs, NitroExecWsResult, NitroFetch, NitroFetchResponse } from "./types.ts"
+import type { NitroExecWs, NitroExecWsResult, NitroFetch, NitroFetchResponse, NitroPortForwardWs, NitroPortForwardWsResult } from "./types.ts"
 
 export type KubeObject = Record<string, any>
 
@@ -38,6 +38,7 @@ export interface K8sClientOptions {
   readonly aws: AwsServices
   readonly fetch: NitroFetch
   readonly execWs?: NitroExecWs
+  readonly portForwardWs?: NitroPortForwardWs
 }
 
 interface ResourceSpec {
@@ -149,10 +150,19 @@ export const createK8sClient = (options: K8sClientOptions) => {
   }
 
   const tokenAt = () => (existsSync(options.tokenFile) ? statSync(options.tokenFile).mtimeMs : 0)
+  let cachedToken: { readonly token: string; readonly mtimeMs: number } | undefined
   let signingIn: Promise<string> | undefined
 
+  const isCachedGood = (refusedAt?: number) => {
+    if (!cachedToken) return false
+    return refusedAt === undefined ? Date.now() - cachedToken.mtimeMs < options.tokenKeptMs : cachedToken.mtimeMs > refusedAt
+  }
+
   const signIn = async (refusedAt?: number): Promise<string> => {
-    const good = () => (refusedAt === undefined ? Date.now() - tokenAt() < options.tokenKeptMs : tokenAt() > refusedAt)
+    if (isCachedGood(refusedAt)) return cachedToken!.token
+    if (refusedAt !== undefined && cachedToken && cachedToken.mtimeMs <= refusedAt) {
+      cachedToken = undefined
+    }
     const readKept = () => {
       try {
         return readFileSync(options.tokenFile, "utf8").trim()
@@ -161,9 +171,15 @@ export const createK8sClient = (options: K8sClientOptions) => {
       }
     }
     if (signingIn) await signingIn.catch(() => undefined)
-    if (good()) {
+    if (isCachedGood(refusedAt)) return cachedToken!.token
+    const diskAt = tokenAt()
+    const diskGood = refusedAt === undefined ? Date.now() - diskAt < options.tokenKeptMs : diskAt > refusedAt
+    if (diskGood) {
       const kept = readKept()
-      if (kept) return kept
+      if (kept) {
+        cachedToken = { token: kept, mtimeMs: diskAt }
+        return kept
+      }
     }
     return (signingIn ??= (async () => {
       await ensureEndpoint()
@@ -172,11 +188,15 @@ export const createK8sClient = (options: K8sClientOptions) => {
       const tmp = `${options.tokenFile}.${process.pid}`
       writeFileSync(tmp, token, { mode: 0o600 })
       renameSync(tmp, options.tokenFile)
+      const writtenAt = Math.max(tokenAt() || Date.now(), (refusedAt ?? 0) + 1)
+      cachedToken = { token, mtimeMs: writtenAt }
       return token
     })().finally(() => {
       signingIn = undefined
     }))
   }
+
+  const currentTokenAt = () => cachedToken?.mtimeMs ?? tokenAt()
 
   const rawRequest = async (
     method: string,
@@ -185,7 +205,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
     refusedAt?: number,
   ): Promise<NitroFetchResponse> => {
     const [{ endpoint, caPem }, token] = await Promise.all([ensureEndpoint(), signIn(refusedAt)])
-    const usedAt = tokenAt()
+    const usedAt = currentTokenAt()
     const res = await options.fetch(`${endpoint}${path}`, {
       method,
       headers: {
@@ -297,6 +317,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
       readonly labelSelector?: string
       readonly fieldSelector?: string
       readonly namespace?: string
+      readonly signal?: AbortSignal
       readonly initial?: { readonly items: ReadonlyArray<KubeObject>; readonly resourceVersion: string }
     },
     onEvent: (event: WatchEvent) => T | undefined,
@@ -304,14 +325,14 @@ export const createK8sClient = (options: K8sClientOptions) => {
   ): Promise<T | undefined> => {
     const deadline = Date.now() + timeoutMs
     let seeded = opts.initial?.resourceVersion ? opts.initial : undefined
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !opts.signal?.aborted) {
       const initial = seeded ?? (await list(kind, opts))
       seeded = undefined
       const immediate = onEvent({ type: "INITIAL", items: initial.items })
       if (immediate !== undefined) return immediate
 
       const remainingMs = deadline - Date.now()
-      if (remainingMs <= 0) break
+      if (remainingMs <= 0 || opts.signal?.aborted) break
       const watchSeconds = Math.max(1, Math.min(60, Math.ceil(remainingMs / 1000)))
       const params = new URLSearchParams()
       params.set("watch", "true")
@@ -321,6 +342,8 @@ export const createK8sClient = (options: K8sClientOptions) => {
       if (opts.fieldSelector) params.set("fieldSelector", opts.fieldSelector)
 
       const ac = new AbortController()
+      const onOuterAbort = () => ac.abort()
+      opts.signal?.addEventListener("abort", onOuterAbort, { once: true })
       const timer = setTimeout(() => ac.abort(), remainingMs)
       timer.unref?.()
       let reader: ReturnType<NonNullable<NitroFetchResponse["body"]>["getReader"]> | undefined
@@ -388,6 +411,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
       } catch (cause) {
         if (!ac.signal.aborted) throw cause
       } finally {
+        opts.signal?.removeEventListener("abort", onOuterAbort)
         clearTimeout(timer)
         await reader?.cancel().catch(() => undefined)
         reader?.releaseLock()
@@ -517,7 +541,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
           refusedAt?: number,
         ): Promise<NitroExecWsResult> => {
           const [{ endpoint, caPem }, token] = await Promise.all([ensureEndpoint(), signIn(refusedAt)])
-          const usedAt = tokenAt()
+          const usedAt = currentTokenAt()
           const wsEndpoint = endpoint.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:")
           const params = new URLSearchParams({ container, stdout: "true", stderr: "true" })
           if (opts.stdin !== undefined) params.set("stdin", "true")
@@ -541,6 +565,46 @@ export const createK8sClient = (options: K8sClientOptions) => {
       })()
     : undefined
 
+  const portForwardWs = options.portForwardWs
+  const portForward = portForwardWs
+    ? (() => {
+        const runPortForward = async (
+          pod: string,
+          port: number,
+          opts: { readonly timeoutMs?: number } = {},
+          refusedAt?: number,
+        ): Promise<NitroPortForwardWsResult> => {
+          const buildConn = async (refuse?: number) => {
+            const [{ endpoint, caPem }, token] = await Promise.all([ensureEndpoint(), signIn(refuse)])
+            const wsEndpoint = endpoint.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:")
+            return {
+              url: `${wsEndpoint}/api/v1/namespaces/${encodeURIComponent(options.namespace)}/pods/${encodeURIComponent(pod)}/portforward?ports=${encodeURIComponent(String(port))}`,
+              headers: { authorization: `Bearer ${token}` },
+              ca: caPem,
+            }
+          }
+          let usedAt = 0
+          let firstCall = true
+          const res = await portForwardWs(
+            async () => {
+              const conn = await buildConn(firstCall ? refusedAt : undefined)
+              if (firstCall) {
+                usedAt = currentTokenAt()
+                firstCall = false
+              }
+              return conn
+            },
+            opts,
+          )
+          if (res.upgradeStatus === 401 && refusedAt === undefined) {
+            return runPortForward(pod, port, opts, usedAt)
+          }
+          return res
+        }
+        return runPortForward
+      })()
+    : undefined
+
   return {
     writeKubeconfig,
     ensureEndpoint,
@@ -555,6 +619,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
     deleteOne,
     deleteBySelector,
     ...(exec ? { exec } : {}),
+    ...(portForward ? { portForward } : {}),
   }
 }
 

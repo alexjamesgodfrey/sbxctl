@@ -25,6 +25,7 @@ import { Store, type Sandbox } from "../core/state.ts"
 import { parseTag, tagKey, tagsLine } from "../core/tags.ts"
 import type { TeamSections } from "../core/team-settings.ts"
 import { checkZone, parseCron, parseWhen } from "../core/wake.ts"
+import { getInProcessNitroScheduler } from "../providers/nitro/scheduler.ts"
 import type { ProviderFacts } from "./provider.ts"
 
 /** Caller info passed from `server.ts` into the in-process runner. */
@@ -770,8 +771,8 @@ export const createInProcessRunner = (options: {
     cb: InProcessCallbacks,
   ): Promise<number> => {
     installStdioMultiplexer()
-    // Ensure in-process Nitro cluster clients can reach the control plane's loopback scheduler.
-    if (options.schedulerEnv && !process.env.SBX_NITRO_SCHEDULER_URL) {
+    // Fall back to loopback scheduler env only when no in-process NitroSchedulerRegistry is wired.
+    if (options.schedulerEnv && !getInProcessNitroScheduler() && !process.env.SBX_NITRO_SCHEDULER_URL) {
       process.env.SBX_NITRO_SCHEDULER_URL = options.schedulerEnv.url
       process.env.SBX_NITRO_SCHEDULER_TOKEN = options.schedulerEnv.token
       didSetSchedulerEnv = true

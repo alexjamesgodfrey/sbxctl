@@ -18,12 +18,12 @@
 import { randomBytes } from "node:crypto"
 import type { ImageSpec, PluginCommand } from "../../core/plugin.ts"
 import { SbxError, validateReserveKey } from "../../core/provider.ts"
-import { served } from "../../core/served.ts"
+import { served, servedAdmin } from "../../core/served.ts"
 import { me } from "../../core/shared.ts"
 import type { Cluster } from "./cluster.ts"
 import { imageHash, type ImageBuilder } from "./images.ts"
 import type { WatchEvent } from "./k8s.ts"
-import { RESERVATION_KEY, type NitroConfig, type NitroTransport } from "./types.ts"
+import { parsePrebuiltId, RESERVATION_KEY, type NitroConfig, type NitroTransport } from "./types.ts"
 
 type KubeObject = Record<string, any>
 
@@ -158,20 +158,42 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
         `profile ${profile} may hold room for ${config.reserve} sandbox${config.reserve === 1 ? "" : "es"} in all ([nitro] reserve)${held ? `, and ${held} ${held === 1 ? "is" : "are"} held already (\`sbx reserve ls\`)` : ""}: ${request.count} more is too many`,
       )
     }
-    const resolved = request.image ? await cluster.resolveImage(request.image, announce) : null
-    const arch = resolved?.arch ?? config.platform.split("/")[1]!
-    const platform = `linux/${arch}`
-    let image = resolved?.image ?? SMALL_IMAGE
-    let initImages: string[] = []
-    if (request.image) {
+    const defaultArch = config.platform.split("/")[1]!
+    const prebuiltParsed = request.image?.prebuilt ? parsePrebuiltId(request.image.prebuilt) : null
+    const knownArch =
+      !request.image
+        ? defaultArch
+        : !request.image.prebuilt
+          ? defaultArch
+          : prebuiltParsed?.kind === "image"
+            ? prebuiltParsed.arch
+            : null
+
+    const ensureWarmImages = async (platform: string): Promise<string[]> => {
       const uniqueWarm = new Map<string, ImageSpec>()
       for (const warm of request.warmImages ?? []) {
         const hash = imageHash(warm, platform)
         if (!uniqueWarm.has(hash)) uniqueWarm.set(hash, warm)
       }
-      const warmUris = await Promise.all([...uniqueWarm.values()].map((spec) => images.ensure(spec, platform, announce)))
-      initImages = [...new Set([...warmUris, ...(request.hasEgress ? [SMALL_IMAGE] : [])])].filter((uri) => uri !== image)
+      return Promise.all([...uniqueWarm.values()].map((spec) => images.ensure(spec, platform, announce)))
     }
+
+    let resolved: Awaited<ReturnType<Cluster["resolveImage"]>> | null = null
+    let warmUris: string[] = []
+    if (request.image && knownArch) {
+      ;[resolved, warmUris] = await Promise.all([
+        cluster.resolveImage(request.image, announce),
+        ensureWarmImages(`linux/${knownArch}`),
+      ])
+    } else if (request.image) {
+      resolved = await cluster.resolveImage(request.image, announce)
+      warmUris = await ensureWarmImages(`linux/${resolved.arch}`)
+    }
+    const arch = resolved?.arch ?? defaultArch
+    let image = resolved?.image ?? SMALL_IMAGE
+    const initImages = request.image
+      ? [...new Set([...warmUris, ...(request.hasEgress ? [SMALL_IMAGE] : [])])].filter((uri) => uri !== image)
+      : []
     const id = randomBytes(3).toString("hex")
     const expires = new Date(Date.now() + request.seconds * 1000).toISOString()
     const profileLabel = labelOf(profile)
@@ -317,7 +339,7 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
   const release = async (profile: string, which: ReadonlyArray<string> | "mine" | { readonly key: string }): Promise<Reservation[]> => {
     const held = await list(profile)
     const person = labelOf(me())
-    const checkOwner = served() && process.env.SBX_PERSON_ADMIN !== "1"
+    const checkOwner = served() && !servedAdmin()
     let found: Reservation[]
     if (which === "mine") {
       found = held.filter((r) => r.by === person)

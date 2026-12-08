@@ -35,6 +35,7 @@ import { createReservations, reserveCommands } from "./reserve.ts"
 import { defaultNitroTransport, instanceId, resolveNitroOptions, shortMessage, type NitroOptions, type NitroTransport } from "./types.ts"
 
 export { dockerfileOf, imageHash, type ImageBuilder } from "./images.ts"
+export { getInProcessNitroScheduler, setInProcessNitroScheduler } from "./scheduler.ts"
 export {
   diskSnapshotId,
   parseInstanceId,
@@ -77,6 +78,7 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
 
   const instance = (running: Running): ProviderInstance => ({
     id: instanceId(running.pod, running.boot),
+    ...(running.bundleDelivered ? { bundleDelivered: true } : {}),
     exec: (command, options) => attempt("exec", () => cluster.execIn(running.pod, "sandbox", command, options)),
     alive: attempt("alive", () => cluster.alive(running)),
     ...(running.companions.length

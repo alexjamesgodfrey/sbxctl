@@ -17,6 +17,7 @@
  * 50-image status cap), and short-lived in-flight capacity leases across spawned `sbx` workers.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto"
+import type { WatchEvent } from "./k8s.ts"
 import { RESERVATION_KEY } from "./types.ts"
 
 export type KubeObject = Record<string, any>
@@ -403,15 +404,142 @@ export const buildLocalityNodeAffinity = (
       }
     : undefined
 
+// ---------------------------------------------------------------- compact projections & watch informer
+
+/** Strip bulky fields (managedFields, status addresses, image sizes) while keeping everything scheduling/matching inspects. */
+export const projectNode = (node: KubeObject): KubeObject => {
+  const labels = node.metadata?.labels ?? {}
+  const readyCond = ((node.status?.conditions ?? []) as ReadonlyArray<KubeObject>).find((c) => c?.type === "Ready")
+  const images = Array.isArray(node.status?.images)
+    ? (node.status.images as ReadonlyArray<KubeObject>)
+        .map((e) => (Array.isArray(e?.names) ? { names: (e.names as unknown[]).filter((n): n is string => typeof n === "string" && n.length > 0) } : null))
+        .filter((e): e is { names: string[] } => Boolean(e && e.names.length > 0))
+    : undefined
+  return {
+    kind: "Node",
+    metadata: {
+      name: String(node.metadata?.name ?? ""),
+      ...(labels["kubernetes.io/arch"] ? { labels: { "kubernetes.io/arch": labels["kubernetes.io/arch"] } } : {}),
+      ...(node.metadata?.deletionTimestamp ? { deletionTimestamp: node.metadata.deletionTimestamp } : {}),
+    },
+    spec: {
+      ...(node.spec?.unschedulable === true ? { unschedulable: true } : {}),
+      ...(Array.isArray(node.spec?.taints) && node.spec.taints.length
+        ? { taints: (node.spec.taints as ReadonlyArray<KubeObject>).map((t) => ({ effect: t?.effect })) }
+        : {}),
+    },
+    status: {
+      ...(readyCond ? { conditions: [{ type: "Ready", status: readyCond.status }] } : {}),
+      ...(node.status?.allocatable ? { allocatable: { cpu: node.status.allocatable.cpu, memory: node.status.allocatable.memory, pods: node.status.allocatable.pods } } : {}),
+      ...(node.status?.capacity && !node.status?.allocatable
+        ? { capacity: { cpu: node.status.capacity.cpu, memory: node.status.capacity.memory, pods: node.status.capacity.pods } }
+        : {}),
+      ...(images?.length ? { images } : {}),
+    },
+  }
+}
+
+const projectContainers = (list: unknown) =>
+  Array.isArray(list)
+    ? (list as ReadonlyArray<KubeObject>).map((c) => ({
+        ...(typeof c?.image === "string" && c.image ? { image: c.image } : {}),
+        ...(c?.resources ? { resources: { ...(c.resources.requests ? { requests: c.resources.requests } : {}), ...(c.resources.limits ? { limits: c.resources.limits } : {}) } } : {}),
+      }))
+    : undefined
+
+/** Strip bulky pod fields (env, volumes, managedFields) while keeping scheduling, standby, hold, and NameInUse fields. */
+export const projectPod = (pod: KubeObject): KubeObject => {
+  const rawAnns = (pod.metadata?.annotations ?? {}) as Record<string, unknown>
+  const annotations: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(rawAnns)) {
+    if (k.startsWith("sbxctl.dev/") || k.startsWith("karpenter.sh/")) annotations[k] = v
+  }
+  const containers = projectContainers(pod.spec?.containers)
+  const initContainers = projectContainers(pod.spec?.initContainers)
+  const statuses = Array.isArray(pod.status?.containerStatuses)
+    ? (pod.status.containerStatuses as ReadonlyArray<KubeObject>).map((s) => (s?.state?.running ? { state: { running: {} } } : {}))
+    : undefined
+  return {
+    kind: "Pod",
+    metadata: {
+      name: String(pod.metadata?.name ?? ""),
+      ...(pod.metadata?.namespace ? { namespace: pod.metadata.namespace } : {}),
+      ...(pod.metadata?.resourceVersion ? { resourceVersion: String(pod.metadata.resourceVersion) } : {}),
+      ...(pod.metadata?.creationTimestamp ? { creationTimestamp: pod.metadata.creationTimestamp } : {}),
+      ...(pod.metadata?.deletionTimestamp ? { deletionTimestamp: pod.metadata.deletionTimestamp } : {}),
+      ...(pod.metadata?.labels ? { labels: { ...pod.metadata.labels } } : {}),
+      ...(Object.keys(annotations).length ? { annotations } : {}),
+    },
+    spec: {
+      ...(pod.spec?.nodeName ? { nodeName: String(pod.spec.nodeName) } : {}),
+      ...(pod.spec?.priorityClassName ? { priorityClassName: pod.spec.priorityClassName } : {}),
+      ...(pod.spec?.activeDeadlineSeconds !== undefined ? { activeDeadlineSeconds: pod.spec.activeDeadlineSeconds } : {}),
+      ...(pod.spec?.nodeSelector ? { nodeSelector: pod.spec.nodeSelector } : {}),
+      ...(containers?.length ? { containers } : {}),
+      ...(initContainers?.length ? { initContainers } : {}),
+    },
+    status: {
+      ...(pod.status?.phase ? { phase: pod.status.phase } : {}),
+      ...(pod.status?.podIP ? { podIP: pod.status.podIP } : {}),
+      ...(pod.status?.startTime ? { startTime: pod.status.startTime } : {}),
+      ...(statuses?.length ? { containerStatuses: statuses } : {}),
+    },
+  }
+}
+
+export interface InformerK8sSource {
+  readonly list: (kind: "node" | "pod") => Promise<{ readonly items: ReadonlyArray<KubeObject>; readonly resourceVersion: string }>
+  readonly watch: <T>(
+    kind: "node" | "pod",
+    opts: {
+      readonly signal?: AbortSignal
+      readonly initial?: { readonly items: ReadonlyArray<KubeObject>; readonly resourceVersion: string }
+    },
+    onEvent: (event: WatchEvent) => T | undefined,
+    timeoutMs: number,
+  ) => Promise<T | undefined>
+}
+
+export interface PlanCreateRequest {
+  readonly podName: string
+  readonly app: string
+  readonly arch: string
+  readonly cpu: number
+  readonly memoryMiB: number
+  readonly image: string
+  readonly baseSnapshotKey?: string
+  readonly overlayKey?: string
+  readonly reserveKey?: string
+  readonly reservePriorityClass?: string
+  readonly ephemeralDisk?: boolean
+  readonly legacyDisk?: boolean
+  readonly standbyFilter?: {
+    readonly imageHash: string
+    readonly diskGiB: number
+    readonly standbyCfgHash: string
+    readonly timeoutSeconds: number
+  }
+}
+
+export interface PlanCreateResult extends ScheduleDecision {
+  readonly existingPods: ReadonlyArray<KubeObject>
+  readonly standbyPods: ReadonlyArray<KubeObject>
+  readonly holdPods: ReadonlyArray<KubeObject>
+}
+
 // ---------------------------------------------------------------- persistent control-plane registry
 
 interface ClusterEntry {
-  nodes: KubeObject[]
-  pods: KubeObject[]
+  readonly nodesByName: Map<string, KubeObject>
+  readonly podsByName: Map<string, KubeObject>
   fetchedAtMs: number
   readonly nodeImages: Map<string, Set<string>>
   readonly nodeBlobs: Map<string, Set<string>>
   readonly leases: Map<string, InFlightLease>
+  informerAc?: AbortController
+  informerSynced: boolean
+  informerInit?: Promise<boolean>
+  nodesForbidden: boolean
 }
 
 export interface ScheduleDecision {
@@ -421,6 +549,108 @@ export interface ScheduleDecision {
   readonly standbyOrder: ReadonlyArray<string>
   readonly holdOrder?: ReadonlyArray<string>
 }
+
+const filterExistingPods = (pods: Iterable<KubeObject>, podName: string): KubeObject[] => {
+  const out: KubeObject[] = []
+  for (const p of pods) {
+    const name = String(p.metadata?.name ?? "")
+    const labels = (p.metadata?.labels ?? {}) as Record<string, string>
+    if (name === podName || (labels["sbxctl.dev/sandbox"] === podName && labels["sbxctl.dev/role"] === "sandbox")) {
+      out.push(p)
+    }
+  }
+  return out
+}
+
+const filterStandbyPods = (pods: Iterable<KubeObject>, app: string, reserveKey?: string): KubeObject[] => {
+  const out: KubeObject[] = []
+  for (const p of pods) {
+    const labels = (p.metadata?.labels ?? {}) as Record<string, string>
+    if (labels["sbxctl.dev/app"] !== app || labels["sbxctl.dev/role"] !== "standby") continue
+    if (reserveKey ? labels[RESERVATION_KEY] !== reserveKey : Boolean(labels[RESERVATION_KEY])) continue
+    out.push(p)
+  }
+  return out
+}
+
+const filterHoldPods = (pods: Iterable<KubeObject>, app: string, reserveKey?: string): KubeObject[] => {
+  if (!reserveKey) return []
+  const out: KubeObject[] = []
+  for (const p of pods) {
+    const labels = (p.metadata?.labels ?? {}) as Record<string, string>
+    if (labels["sbxctl.dev/app"] !== app || labels["sbxctl.dev/role"] !== "reservation") continue
+    if (labels[RESERVATION_KEY] !== reserveKey) continue
+    out.push(p)
+  }
+  return out
+}
+
+const isNotExpiringAt = (item: KubeObject, nowMs: number) => {
+  const expMs = Date.parse(String(item.metadata?.annotations?.["sbxctl.dev/expires"] ?? ""))
+  return Number.isNaN(expMs) || expMs - nowMs > 15_000
+}
+
+const isReadyStandbyMatch = (item: KubeObject, req: PlanCreateRequest, nowMs: number): boolean => {
+  if (item.metadata?.deletionTimestamp) return false
+  if (item.status?.phase !== "Running" || !item.status?.podIP) return false
+  const statuses = (item.status?.containerStatuses ?? []) as ReadonlyArray<KubeObject>
+  if (!statuses.some((s) => s.state?.running)) return false
+  const labels = (item.metadata?.labels ?? {}) as Record<string, string>
+  if (labels["sbxctl.dev/role"] !== "standby") return false
+  if (req.reserveKey ? labels[RESERVATION_KEY] !== req.reserveKey : Boolean(labels[RESERVATION_KEY])) return false
+  const sf = req.standbyFilter
+  if (sf) {
+    if (
+      labels["sbxctl.dev/image-hash"] !== sf.imageHash ||
+      labels["sbxctl.dev/arch"] !== req.arch ||
+      labels["sbxctl.dev/cpu"] !== String(req.cpu) ||
+      labels["sbxctl.dev/mem"] !== String(req.memoryMiB) ||
+      labels["sbxctl.dev/disk-gib"] !== String(sf.diskGiB) ||
+      labels["sbxctl.dev/standby-cfg"] !== sf.standbyCfgHash
+    ) {
+      return false
+    }
+    if (sf.timeoutSeconds > 0 && item.spec?.activeDeadlineSeconds) {
+      const startMs = Date.parse(String(item.status?.startTime ?? item.metadata?.creationTimestamp ?? ""))
+      const deadlineMs = Number(item.spec.activeDeadlineSeconds) * 1000
+      if (!Number.isNaN(startMs) && startMs + deadlineMs - nowMs < sf.timeoutSeconds * 1000) return false
+    }
+  }
+  return isNotExpiringAt(item, nowMs)
+}
+
+const isReadyHoldMatch = (item: KubeObject, req: PlanCreateRequest, nowMs: number): boolean => {
+  if (!req.reserveKey || item.metadata?.deletionTimestamp) return false
+  if (item.status?.phase !== "Running") return false
+  const statuses = (item.status?.containerStatuses ?? []) as ReadonlyArray<KubeObject>
+  if (statuses.length && !statuses.some((s) => s.state?.running)) return false
+  const labels = (item.metadata?.labels ?? {}) as Record<string, string>
+  if (labels["sbxctl.dev/role"] !== "reservation" || labels[RESERVATION_KEY] !== req.reserveKey) return false
+  if (!isNotExpiringAt(item, nowMs)) return false
+  const slotArch = labels["sbxctl.dev/arch"] ?? String(item.spec?.nodeSelector?.["kubernetes.io/arch"] ?? "")
+  if (slotArch && slotArch !== req.arch) return false
+  if (labels["sbxctl.dev/cpu"] !== undefined && Number(labels["sbxctl.dev/cpu"]) < req.cpu) return false
+  if (labels["sbxctl.dev/mem"] !== undefined && Number(labels["sbxctl.dev/mem"]) < req.memoryMiB) return false
+  return true
+}
+
+const sleepAbortable = (ms: number, signal: AbortSignal): Promise<void> =>
+  new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve()
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal.addEventListener("abort", onAbort, { once: true })
+  })
 
 export class NitroSchedulerRegistry {
   private readonly clusters = new Map<string, ClusterEntry>()
@@ -435,7 +665,16 @@ export class NitroSchedulerRegistry {
   private entry(clusterKey: string): ClusterEntry {
     let found = this.clusters.get(clusterKey)
     if (!found) {
-      found = { nodes: [], pods: [], fetchedAtMs: 0, nodeImages: new Map(), nodeBlobs: new Map(), leases: new Map() }
+      found = {
+        nodesByName: new Map(),
+        podsByName: new Map(),
+        fetchedAtMs: 0,
+        nodeImages: new Map(),
+        nodeBlobs: new Map(),
+        leases: new Map(),
+        informerSynced: false,
+        nodesForbidden: false,
+      }
       this.clusters.set(clusterKey, found)
     }
     return found
@@ -447,20 +686,197 @@ export class NitroSchedulerRegistry {
     }
   }
 
+  private rememberNodeFromPod(entry: ClusterEntry, pod: KubeObject) {
+    const nodeName = typeof pod.spec?.nodeName === "string" ? pod.spec.nodeName : ""
+    if (!nodeName) return
+    const imgs = entry.nodeImages.get(nodeName) ?? new Set<string>()
+    for (const group of [pod.spec?.containers, pod.spec?.initContainers]) {
+      for (const c of (Array.isArray(group) ? group : []) as ReadonlyArray<KubeObject>) {
+        if (typeof c?.image === "string" && c.image) imgs.add(c.image)
+      }
+    }
+    if (imgs.size) entry.nodeImages.set(nodeName, imgs)
+    const anns = pod.metadata?.annotations ?? {}
+    const blobs = entry.nodeBlobs.get(nodeName) ?? new Set<string>()
+    for (const key of [anns[BASE_SNAPSHOT_ANN], anns[OVERLAY_ANN]]) {
+      if (typeof key === "string" && key) blobs.add(key)
+    }
+    if (blobs.size) entry.nodeBlobs.set(nodeName, blobs)
+  }
+
+  private applyNodeEvent(entry: ClusterEntry, ev: WatchEvent) {
+    entry.fetchedAtMs = Date.now()
+    if (ev.type === "INITIAL") {
+      entry.nodesByName.clear()
+      const present = new Set<string>()
+      for (const raw of ev.items) {
+        const node = projectNode(raw)
+        const name = String(node.metadata?.name ?? "")
+        if (!name) continue
+        present.add(name)
+        entry.nodesByName.set(name, node)
+        entry.nodeImages.set(name, nodeCachedImages(node, [], entry.nodeImages.get(name)))
+      }
+      for (const nodeName of entry.nodeImages.keys()) if (!present.has(nodeName)) entry.nodeImages.delete(nodeName)
+      for (const nodeName of entry.nodeBlobs.keys()) if (!present.has(nodeName)) entry.nodeBlobs.delete(nodeName)
+      for (const [podName, lease] of entry.leases) if (!present.has(lease.nodeName)) entry.leases.delete(podName)
+      return
+    }
+    const node = projectNode(ev.object)
+    const name = String(node.metadata?.name ?? "")
+    if (!name) return
+    if (ev.type === "DELETED") {
+      entry.nodesByName.delete(name)
+      entry.nodeImages.delete(name)
+      entry.nodeBlobs.delete(name)
+      for (const [podName, lease] of entry.leases) if (lease.nodeName === name) entry.leases.delete(podName)
+    } else {
+      entry.nodesByName.set(name, node)
+      entry.nodeImages.set(name, nodeCachedImages(node, [], entry.nodeImages.get(name)))
+    }
+  }
+
+  private applyPodEvent(entry: ClusterEntry, ev: WatchEvent) {
+    entry.fetchedAtMs = Date.now()
+    if (ev.type === "INITIAL") {
+      entry.podsByName.clear()
+      for (const raw of ev.items) {
+        const pod = projectPod(raw)
+        const name = String(pod.metadata?.name ?? "")
+        if (!name) continue
+        entry.podsByName.set(name, pod)
+        this.rememberNodeFromPod(entry, pod)
+      }
+      return
+    }
+    const pod = projectPod(ev.object)
+    const name = String(pod.metadata?.name ?? "")
+    if (!name) return
+    if (ev.type === "DELETED") {
+      entry.podsByName.delete(name)
+      entry.leases.delete(name)
+    } else {
+      entry.podsByName.set(name, pod)
+      this.rememberNodeFromPod(entry, pod)
+      if (pod.spec?.nodeName) entry.leases.delete(name)
+    }
+  }
+
+  /**
+   * Start (single-flight) background Kubernetes `watch("node")` + `watch("pod")` informers for `clusterKey`.
+   * Once synced, `isSnapshotFresh`, `schedule`, and `planCreate` serve directly from live projected maps (<1ms).
+   */
+  ensureInformer(clusterKey: string, source: InformerK8sSource): Promise<boolean> {
+    const entry = this.entry(clusterKey)
+    if (entry.informerSynced && entry.informerAc && !entry.informerAc.signal.aborted) {
+      return Promise.resolve(true)
+    }
+    if (entry.informerInit) return entry.informerInit
+    const init = (async () => {
+      const [nodesRes, podsRes] = await Promise.all([
+        source.list("node").catch(() => null),
+        source.list("pod").catch(() => null),
+      ])
+      if (!podsRes) return false
+      entry.nodesForbidden = nodesRes === null
+      this.updateSnapshot(clusterKey, nodesRes?.items ?? [], podsRes.items)
+      entry.informerSynced = true
+
+      const ac = new AbortController()
+      entry.informerAc = ac
+      const runLoop = (kind: "node" | "pod", initialRes: { readonly items: ReadonlyArray<KubeObject>; readonly resourceVersion: string }) => {
+        void (async () => {
+          let seeded: { readonly items: ReadonlyArray<KubeObject>; readonly resourceVersion: string } | undefined = initialRes
+          let backoffMs = 200
+          let consecutiveErrors = 0
+          while (!ac.signal.aborted) {
+            let sawEvent = false
+            try {
+              await source.watch(
+                kind,
+                { signal: ac.signal, ...(seeded ? { initial: seeded } : {}) },
+                (ev) => {
+                  sawEvent = true
+                  consecutiveErrors = 0
+                  if (kind === "pod" && !entry.informerSynced) entry.informerSynced = true
+                  if (kind === "node") this.applyNodeEvent(entry, ev)
+                  else this.applyPodEvent(entry, ev)
+                  return undefined
+                },
+                300_000,
+              )
+              seeded = undefined
+              if (sawEvent) consecutiveErrors = 0
+            } catch {
+              seeded = undefined
+              consecutiveErrors++
+              if (consecutiveErrors >= 2) {
+                entry.informerSynced = false
+              }
+            }
+            if (ac.signal.aborted) break
+            backoffMs = sawEvent ? 200 : Math.min(5_000, backoffMs * 2)
+            const jitter = Math.floor(Math.random() * Math.max(50, backoffMs * 0.25))
+            await sleepAbortable(backoffMs + jitter, ac.signal)
+          }
+        })()
+      }
+      runLoop("pod", podsRes)
+      if (nodesRes) runLoop("node", nodesRes)
+      return true
+    })().finally(() => {
+      if (entry.informerInit === init) entry.informerInit = undefined
+    })
+    entry.informerInit = init
+    return init
+  }
+
+  stopInformer(clusterKey?: string): void {
+    if (clusterKey) {
+      const entry = this.clusters.get(clusterKey)
+      if (!entry) return
+      entry.informerAc?.abort()
+      entry.informerAc = undefined
+      entry.informerSynced = false
+      return
+    }
+    for (const entry of this.clusters.values()) {
+      entry.informerAc?.abort()
+      entry.informerAc = undefined
+      entry.informerSynced = false
+    }
+  }
+
+  stop(): void {
+    this.stopInformer()
+  }
+
   isSnapshotFresh(clusterKey: string, nowMs = Date.now()): boolean {
     const entry = this.clusters.get(clusterKey)
-    return Boolean(entry && entry.fetchedAtMs > 0 && nowMs - entry.fetchedAtMs <= this.snapshotTtlMs)
+    if (!entry) return false
+    if (entry.informerSynced && entry.informerAc && !entry.informerAc.signal.aborted) return true
+    return entry.fetchedAtMs > 0 && nowMs - entry.fetchedAtMs <= this.snapshotTtlMs
   }
 
   updateSnapshot(clusterKey: string, nodes: ReadonlyArray<KubeObject>, pods: ReadonlyArray<KubeObject>, nowMs = Date.now()): void {
     const entry = this.entry(clusterKey)
-    entry.nodes = [...nodes]
-    entry.pods = [...pods]
+    const projNodes = nodes.map(projectNode)
+    const projPods = pods.map(projectPod)
+    entry.nodesByName.clear()
+    for (const node of projNodes) {
+      const name = String(node.metadata?.name ?? "")
+      if (name) entry.nodesByName.set(name, node)
+    }
+    entry.podsByName.clear()
+    for (const pod of projPods) {
+      const name = String(pod.metadata?.name ?? "")
+      if (name) entry.podsByName.set(name, pod)
+    }
     entry.fetchedAtMs = nowMs
 
     const present = new Set<string>()
-    const { byNode } = groupPodsByNode(pods)
-    for (const node of nodes) {
+    const { byNode } = groupPodsByNode(projPods)
+    for (const node of projNodes) {
       const nodeName = typeof node.metadata?.name === "string" ? node.metadata.name : ""
       if (!nodeName) continue
       present.add(nodeName)
@@ -468,9 +884,36 @@ export class NitroSchedulerRegistry {
       entry.nodeImages.set(nodeName, nodeCachedImages(node, podsOnNode, entry.nodeImages.get(nodeName)))
       entry.nodeBlobs.set(nodeName, nodeCachedBlobs(podsOnNode, entry.nodeBlobs.get(nodeName)))
     }
-    for (const nodeName of entry.nodeImages.keys()) if (!present.has(nodeName)) entry.nodeImages.delete(nodeName)
-    for (const nodeName of entry.nodeBlobs.keys()) if (!present.has(nodeName)) entry.nodeBlobs.delete(nodeName)
-    for (const [podName, lease] of entry.leases) if (!present.has(lease.nodeName)) entry.leases.delete(podName)
+    if (projNodes.length > 0 || !entry.nodesForbidden) {
+      for (const nodeName of entry.nodeImages.keys()) if (!present.has(nodeName)) entry.nodeImages.delete(nodeName)
+      for (const nodeName of entry.nodeBlobs.keys()) if (!present.has(nodeName)) entry.nodeBlobs.delete(nodeName)
+      for (const [podName, lease] of entry.leases) if (!present.has(lease.nodeName)) entry.leases.delete(podName)
+    }
+  }
+
+  /** Incrementally upsert a single pod into cached state (avoids full snapshot invalidation). */
+  upsertPod(clusterKey: string, pod: KubeObject): void {
+    const entry = this.clusters.get(clusterKey)
+    if (!entry) return
+    const proj = projectPod(pod)
+    const name = String(proj.metadata?.name ?? "")
+    if (!name) return
+    entry.podsByName.set(name, proj)
+    this.rememberNodeFromPod(entry, proj)
+    if (proj.spec?.nodeName) entry.leases.delete(name)
+  }
+
+  /** Incrementally remove a pod (or all pods labelled with `sbxctl.dev/sandbox=podName`) from cached state. */
+  removePod(clusterKey: string, podName: string, bySandbox = false): void {
+    const entry = this.clusters.get(clusterKey)
+    if (!entry) return
+    entry.leases.delete(podName)
+    entry.podsByName.delete(podName)
+    if (bySandbox) {
+      for (const [name, p] of entry.podsByName) {
+        if (p.metadata?.labels?.["sbxctl.dev/sandbox"] === podName) entry.podsByName.delete(name)
+      }
+    }
   }
 
   schedule(
@@ -491,13 +934,15 @@ export class NitroSchedulerRegistry {
 
     const entry = this.entry(clusterKey)
     this.pruneExpiredLeases(entry, nowMs)
+    const nodes = [...entry.nodesByName.values()]
+    const pods = [...entry.podsByName.values()]
     const state: NodeHistoryState = { images: entry.nodeImages, blobs: entry.nodeBlobs, leases: [...entry.leases.values()] }
-    const ranked = rankNodes(entry.nodes, entry.pods, request, state)
+    const ranked = rankNodes(nodes, pods, request, state)
     const standby = request.standbyCandidates?.length
-      ? rankStandbyCandidates(request.standbyCandidates, entry.pods, request, state)
+      ? rankStandbyCandidates(request.standbyCandidates, pods, request, state)
       : []
     const holds = request.holdCandidates?.length
-      ? rankHoldCandidates(request.holdCandidates, entry.nodes, entry.pods, request, state)
+      ? rankHoldCandidates(request.holdCandidates, nodes, pods, request, state)
       : []
 
     const topNode = ranked[0]?.nodeName
@@ -520,6 +965,71 @@ export class NitroSchedulerRegistry {
     }
   }
 
+  /**
+   * One-shot Wave-1 planner: returns existing pods (`NameInUse`), matching standby/hold pools, and
+   * locality-ranked nodes from the cached/informer state in <1ms without extra K8s LIST/GET calls.
+   */
+  planCreate(
+    clusterKey: string,
+    request: PlanCreateRequest,
+    options: {
+      readonly snapshot?: { readonly nodes: ReadonlyArray<KubeObject>; readonly pods: ReadonlyArray<KubeObject> }
+      readonly reserveLease?: boolean
+      readonly nowMs?: number
+    } = {},
+  ): PlanCreateResult {
+    const nowMs = options.nowMs ?? Date.now()
+    if (options.snapshot) {
+      this.updateSnapshot(clusterKey, options.snapshot.nodes, options.snapshot.pods, nowMs)
+    } else if (!this.isSnapshotFresh(clusterKey, nowMs)) {
+      return { stale: true, existingPods: [], standbyPods: [], holdPods: [], preferredNodes: [], standbyOrder: [] }
+    }
+
+    const entry = this.entry(clusterKey)
+    const allPods = [...entry.podsByName.values()]
+    const existingPods = filterExistingPods(allPods, request.podName)
+    const standbyPods =
+      request.ephemeralDisk !== false && !request.legacyDisk
+        ? filterStandbyPods(allPods, request.app, request.reserveKey)
+        : []
+    const holdPods = filterHoldPods(allPods, request.app, request.reserveKey)
+
+    const toCandidate = (item: KubeObject): StandbyCandidate => ({
+      name: String(item.metadata?.name ?? ""),
+      ...(item.spec?.nodeName ? { nodeName: String(item.spec.nodeName) } : {}),
+      createdAtMs: Date.parse(String(item.metadata?.creationTimestamp ?? "")) || 0,
+    })
+    const readyStandby = standbyPods.filter((p) => isReadyStandbyMatch(p, request, nowMs)).map(toCandidate)
+    const readyHolds = holdPods.filter((p) => isReadyHoldMatch(p, request, nowMs)).map(toCandidate)
+
+    const decision = this.schedule(
+      clusterKey,
+      {
+        podName: request.podName,
+        arch: request.arch,
+        cpuMilli: Math.round(request.cpu * 1000),
+        memoryMiB: request.memoryMiB,
+        image: request.image,
+        ...(request.baseSnapshotKey ? { baseSnapshotKey: request.baseSnapshotKey } : {}),
+        ...(request.overlayKey ? { overlayKey: request.overlayKey } : {}),
+        ...(request.reservePriorityClass ? { reservePriorityClass: request.reservePriorityClass } : {}),
+        ...(readyStandby.length ? { standbyCandidates: readyStandby } : {}),
+        ...(readyHolds.length ? { holdCandidates: readyHolds } : {}),
+      },
+      {
+        reserveLease: options.reserveLease ?? (!request.reserveKey && readyStandby.length === 0),
+        nowMs,
+      },
+    )
+
+    return {
+      ...decision,
+      existingPods,
+      standbyPods,
+      holdPods,
+    }
+  }
+
   report(
     clusterKey: string,
     data: {
@@ -528,10 +1038,12 @@ export class NitroSchedulerRegistry {
       readonly image?: string
       readonly blobs?: ReadonlyArray<string>
       readonly releaseLease?: boolean
+      readonly pod?: KubeObject
     },
   ): void {
     const entry = this.entry(clusterKey)
     if (data.podName && data.releaseLease !== false) entry.leases.delete(data.podName)
+    if (data.pod) this.upsertPod(clusterKey, data.pod)
     if (!data.nodeName) return
     if (data.image) {
       let set = entry.nodeImages.get(data.nodeName)
@@ -545,11 +1057,18 @@ export class NitroSchedulerRegistry {
     }
   }
 
+  /**
+   * Release a pod's lease and remove its cached pods incrementally (avoiding thundering-herd snapshot
+   * invalidations on `stop()`). Only wipes `fetchedAtMs` when no `podName` is specified and no informer is synced.
+   */
   invalidate(clusterKey: string, podName?: string): void {
     const entry = this.clusters.get(clusterKey)
     if (!entry) return
-    if (podName) entry.leases.delete(podName)
-    entry.fetchedAtMs = 0
+    if (podName) {
+      this.removePod(clusterKey, podName, true)
+      return
+    }
+    if (!entry.informerSynced) entry.fetchedAtMs = 0
   }
 
   /** Test inspection helper. */
@@ -558,6 +1077,9 @@ export class NitroSchedulerRegistry {
     if (!entry) return null
     return {
       fetchedAtMs: entry.fetchedAtMs,
+      informerSynced: entry.informerSynced,
+      nodeCount: entry.nodesByName.size,
+      podCount: entry.podsByName.size,
       leases: [...entry.leases.values()],
       images: Object.fromEntries([...entry.nodeImages.entries()].map(([k, v]) => [k, [...v]])),
       blobs: Object.fromEntries([...entry.nodeBlobs.entries()].map(([k, v]) => [k, [...v]])),
@@ -565,7 +1087,17 @@ export class NitroSchedulerRegistry {
   }
 }
 
-// ---------------------------------------------------------------- loopback HTTP RPC server + client
+// ---------------------------------------------------------------- in-process seam & loopback HTTP RPC
+
+let inProcessScheduler: NitroSchedulerRegistry | null = null
+
+/** Register an in-process `NitroSchedulerRegistry` (used by `sbx serve` in-process mode to skip loopback HTTP). */
+export const setInProcessNitroScheduler = (registry: NitroSchedulerRegistry | null): void => {
+  inProcessScheduler = registry
+}
+
+/** Current in-process `NitroSchedulerRegistry`, or null when running out-of-process. */
+export const getInProcessNitroScheduler = (): NitroSchedulerRegistry | null => inProcessScheduler
 
 const authOk = (header: string | null, expected: string): boolean => {
   const m = /^Bearer\s+(\S+)$/i.exec(header ?? "")
@@ -609,8 +1141,23 @@ export const startNitroSchedulerServer = (options: { readonly snapshotTtlMs?: nu
           }),
         )
       }
+      if (url.pathname === "/v1/plan-create") {
+        return json(
+          registry.planCreate(clusterKey, body.request as PlanCreateRequest, {
+            ...(body.snapshot ? { snapshot: body.snapshot } : {}),
+            ...(typeof body.reserveLease === "boolean" ? { reserveLease: body.reserveLease } : {}),
+          }),
+        )
+      }
       if (url.pathname === "/v1/report") {
         registry.report(clusterKey, body)
+        return json({ ok: true })
+      }
+      if (url.pathname === "/v1/pod-event") {
+        if (body.op === "upsert" && body.pod) registry.upsertPod(clusterKey, body.pod)
+        else if (body.op === "remove" && typeof body.podName === "string") {
+          registry.removePod(clusterKey, body.podName, body.bySandbox === true)
+        }
         return json({ ok: true })
       }
       if (url.pathname === "/v1/invalidate") {
@@ -621,11 +1168,20 @@ export const startNitroSchedulerServer = (options: { readonly snapshotTtlMs?: nu
     },
   })
 
-  return { url: `http://127.0.0.1:${server.port}`, token, registry, stop: () => void server.stop(true) }
+  return {
+    url: `http://127.0.0.1:${server.port}`,
+    token,
+    registry,
+    stop: () => {
+      registry.stop()
+      server.stop(true)
+    },
+  }
 }
 
 export interface NitroSchedulerClient {
   readonly isSnapshotFresh: (clusterKey: string) => Promise<boolean>
+  readonly ensureInformer?: (clusterKey: string, source: InformerK8sSource) => Promise<boolean>
   readonly schedule: (
     clusterKey: string,
     request: ScheduleRequest,
@@ -634,6 +1190,14 @@ export interface NitroSchedulerClient {
       readonly reserveLease?: boolean
     },
   ) => Promise<ScheduleDecision | null>
+  readonly planCreate: (
+    clusterKey: string,
+    request: PlanCreateRequest,
+    options?: {
+      readonly snapshot?: { readonly nodes: ReadonlyArray<KubeObject>; readonly pods: ReadonlyArray<KubeObject> }
+      readonly reserveLease?: boolean
+    },
+  ) => Promise<PlanCreateResult | null>
   readonly report: (
     clusterKey: string,
     data: {
@@ -642,10 +1206,25 @@ export interface NitroSchedulerClient {
       readonly image?: string
       readonly blobs?: ReadonlyArray<string>
       readonly releaseLease?: boolean
+      readonly pod?: KubeObject
     },
   ) => Promise<void>
+  readonly upsertPod: (clusterKey: string, pod: KubeObject) => Promise<void>
+  readonly removePod: (clusterKey: string, podName: string, bySandbox?: boolean) => Promise<void>
   readonly invalidate: (clusterKey: string, podName?: string) => Promise<void>
 }
+
+/** Direct zero-HTTP client backed by an in-process `NitroSchedulerRegistry`. */
+export const createInProcessSchedulerClient = (registry: NitroSchedulerRegistry): NitroSchedulerClient => ({
+  isSnapshotFresh: async (clusterKey) => registry.isSnapshotFresh(clusterKey),
+  ensureInformer: (clusterKey, source) => registry.ensureInformer(clusterKey, source),
+  schedule: async (clusterKey, request, options = {}) => registry.schedule(clusterKey, request, options),
+  planCreate: async (clusterKey, request, options = {}) => registry.planCreate(clusterKey, request, options),
+  report: async (clusterKey, data) => void registry.report(clusterKey, data),
+  upsertPod: async (clusterKey, pod) => void registry.upsertPod(clusterKey, pod),
+  removePod: async (clusterKey, podName, bySandbox) => void registry.removePod(clusterKey, podName, bySandbox),
+  invalidate: async (clusterKey, podName) => void registry.invalidate(clusterKey, podName),
+})
 
 const RPC_TIMEOUT_MS = 1_500
 
@@ -666,6 +1245,9 @@ export const createNitroSchedulerClient = (baseUrl: string, token: string): Nitr
       return null
     }
   }
+  const projectSnapshot = (snapshot?: { readonly nodes: ReadonlyArray<KubeObject>; readonly pods: ReadonlyArray<KubeObject> }) =>
+    snapshot ? { nodes: snapshot.nodes.map(projectNode), pods: snapshot.pods.map(projectPod) } : undefined
+
   return {
     isSnapshotFresh: async (clusterKey) => {
       try {
@@ -680,12 +1262,43 @@ export const createNitroSchedulerClient = (baseUrl: string, token: string): Nitr
         return false
       }
     },
-    schedule: (clusterKey, request, options = {}) => post<ScheduleDecision>("/v1/schedule", { clusterKey, request, ...options }),
+    schedule: (clusterKey, request, options = {}) =>
+      post<ScheduleDecision>("/v1/schedule", {
+        clusterKey,
+        request,
+        ...(options.snapshot ? { snapshot: projectSnapshot(options.snapshot) } : {}),
+        ...(typeof options.reserveLease === "boolean" ? { reserveLease: options.reserveLease } : {}),
+      }),
+    planCreate: (clusterKey, request, options = {}) =>
+      post<PlanCreateResult>("/v1/plan-create", {
+        clusterKey,
+        request,
+        ...(options.snapshot ? { snapshot: projectSnapshot(options.snapshot) } : {}),
+        ...(typeof options.reserveLease === "boolean" ? { reserveLease: options.reserveLease } : {}),
+      }),
     report: async (clusterKey, data) => {
-      await post("/v1/report", { clusterKey, ...data })
+      await post("/v1/report", {
+        clusterKey,
+        ...data,
+        ...(data.pod ? { pod: projectPod(data.pod) } : {}),
+      })
+    },
+    upsertPod: async (clusterKey, pod) => {
+      await post("/v1/pod-event", { clusterKey, op: "upsert", pod: projectPod(pod) })
+    },
+    removePod: async (clusterKey, podName, bySandbox = false) => {
+      await post("/v1/pod-event", { clusterKey, op: "remove", podName, bySandbox })
     },
     invalidate: async (clusterKey, podName) => {
       await post("/v1/invalidate", { clusterKey, ...(podName ? { podName } : {}) })
     },
   }
+}
+
+/** Resolve scheduler client: in-process registry first (zero HTTP), else `SBX_NITRO_SCHEDULER_URL` loopback RPC, else null. */
+export const schedulerClientFromEnv = (): NitroSchedulerClient | null => {
+  if (inProcessScheduler) return createInProcessSchedulerClient(inProcessScheduler)
+  const url = process.env.SBX_NITRO_SCHEDULER_URL
+  const token = process.env.SBX_NITRO_SCHEDULER_TOKEN
+  return url && token ? createNitroSchedulerClient(url, token) : null
 }
