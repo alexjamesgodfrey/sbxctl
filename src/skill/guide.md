@@ -126,7 +126,8 @@ default), `workdir` (where its repo is, inside it), `owner`, `provider` (the nam
 was made on and stays on; null for an old sandbox, which is on its profile's own), `createdAt`,
 `wokeAt` and `sleptAt` (ISO 8601, or null), `wake`: null, or when it wakes by itself (`sbx
 wake`), as `{ cron, tz, at, next, last, error, by }`, and `tags`: what was noted on it with `sbx
-tag`, as `{ key: value }` (`{}` when nothing was). `sbx up --json` and `sbx sleep --json` print
+tag`, as `{ key: value }` (`{}` when nothing was), and `s3EnvironmentId`: the sandbox's environment
+in its maker's S3 Connect account, once it is linked (`[s3]`), else null. `sbx up --json` and `sbx sleep --json` print
 the same record as `sandbox`. `sbx ls --tag team=search --json` lists only the sandboxes with that
 tag, and `--tag team` those that have the key at all.
 `status` is one of:
