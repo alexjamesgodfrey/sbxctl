@@ -42,6 +42,7 @@ SBX_CONTROL_CONFIG=../../team/config.toml bun alchemy deploy --stage sbx   # abo
 | `SBX_CONTROL_CONFIG` | (needed) | the profile's configuration, as a file on this machine: a `config.toml`, or config as code. It holds no secret, and becomes the instance's own. Its profiles need an auth provider (`[auth]`): one without is not served |
 | `SBX_CONTROL_SBXCTL` | `main` | which sbxctl it runs: a commit, a tag or a branch |
 | `SBX_CONTROL_POLICIES` | none | managed policies for its role, by ARN, with commas between |
+| `SBX_CONTROL_READ_SECRETS` | none | Secrets Manager secrets its role may read, by name, with commas between: what the profile's secret provider holds for a sandbox provider (a Modal token) |
 | `SBX_CONTROL_ENV` | none | environment for `sbx serve`, `NAME=VALUE` with commas between: what the configuration reads from its environment. Never a secret |
 | `SBX_CONTROL_SUBNET`, `SBX_CONTROL_VPC` | a small network of its own, with a NAT gateway | a private subnet that has a way out, and its VPC: to run it in a network there is already. The VPC needs an internet gateway, which CloudFront asks of a VPC it reaches into |
 | `SBX_CONTROL_LET_IN` | none | security groups that have to let the instance in on 443, by id, with commas between. For a cluster whose address is a private one inside the VPC the instance is in (an EKS cluster with private access): the cluster's security group |
