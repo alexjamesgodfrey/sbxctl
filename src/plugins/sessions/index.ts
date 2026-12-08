@@ -71,11 +71,19 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
     const stored: Record<string, number> = {}
     const writes: Array<readonly [string, string]> = []
     // Where the repo stood: a transcript says what was asked and answered, the code is in git.
-    const head = (await instance.exec(`git -C ${sq(ctx.sandbox.workdir)} rev-parse HEAD 2>/dev/null`, { timeoutSeconds: 20 }).catch(() => null))?.stdout.trim() ?? ""
+    // Query HEAD and every harness exporter concurrently, then process results in deterministic order.
+    const [headRan, ...sourceResults] = await Promise.all([
+      instance.exec(`git -C ${sq(ctx.sandbox.workdir)} rev-parse HEAD 2>/dev/null`, { timeoutSeconds: 20 }).catch(() => null),
+      ...ctx.registry.sessionSources.map((source) => {
+        const known = Object.fromEntries(before.filter((e) => e.extra?.harness === source.harness).map((e) => [e.id, e.updatedAt]))
+        return instance.exec(source.command, { stdin: JSON.stringify(known), timeoutSeconds: 180 })
+      }),
+    ])
+    const head = headRan?.stdout.trim() ?? ""
     const commit = /^[0-9a-f]{40}$/.test(head) ? head : ""
-    for (const source of ctx.registry.sessionSources) {
-      const known = Object.fromEntries(before.filter((e) => e.extra?.harness === source.harness).map((e) => [e.id, e.updatedAt]))
-      const ran = await instance.exec(source.command, { stdin: JSON.stringify(known), timeoutSeconds: 180 })
+    for (let i = 0; i < ctx.registry.sessionSources.length; i++) {
+      const source = ctx.registry.sessionSources[i]!
+      const ran = sourceResults[i]!
       if (ran.code !== 0) {
         ctx.say(`sessions: could not read ${source.harness}'s (${(ran.stderr || ran.stdout).trim().split("\n").pop()?.slice(0, 200) ?? `exit ${ran.code}`})`)
         continue
@@ -118,7 +126,7 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
         stored[source.harness] = (stored[source.harness] ?? 0) + 1
       }
     }
-    await inBatches(writes, ([key, body]) => store.put(key, body))
+    await inBatches(writes, ([key, body]) => store.put(key, body), 16)
     // The index is written last: an entry never points at a transcript that isn't there yet.
     if (Object.keys(stored).length) await writeIndex(store, repo, person, FOLDER, name, [...entries.values()])
     return stored
@@ -135,8 +143,18 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
     const files: Record<string, string> = {}
     const index: string[] = []
     let chars = 0
-    for (const e of (await allEntries(store, FOLDER, repoKey(ctx.sandbox.repo))).slice(0, HAND_OVER.sessions)) {
-      const body = (await store.get(e.bodyKey)) ?? ""
+    const recent = (await allEntries(store, FOLDER, repoKey(ctx.sandbox.repo))).slice(0, HAND_OVER.sessions)
+    const bodies = new Array<string>(recent.length)
+    await inBatches(
+      recent.map((e, i) => [e, i] as const),
+      async ([e, i]) => {
+        bodies[i] = (await store.get(e.bodyKey)) ?? ""
+      },
+      16,
+    )
+    for (let i = 0; i < recent.length; i++) {
+      const e = recent[i]!
+      const body = bodies[i]!
       if (!body || chars + body.length > HAND_OVER.chars) continue
       chars += body.length
       const file = `${part(e.person)}/${part(e.source)}/${part(e.extra?.harness ?? "agent")}/${part(e.id)}.md`
@@ -254,8 +272,18 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
           const words = positionals.join(" ").toLowerCase().split(/\s+/).filter(Boolean)
           if (!words.length) throw new Error("say what to look for: sbx sessions search QUERY")
           const found: Array<ReturnType<typeof row> & { snippet?: string }> = []
-          for (const e of await chosen(values)) {
-            const body = (await store.get(e.bodyKey)) ?? ""
+          const entries = await chosen(values)
+          const bodies = new Array<string>(entries.length)
+          await inBatches(
+            entries.map((e, i) => [e, i] as const),
+            async ([e, i]) => {
+              bodies[i] = (await store.get(e.bodyKey)) ?? ""
+            },
+            16,
+          )
+          for (let i = 0; i < entries.length; i++) {
+            const e = entries[i]!
+            const body = bodies[i]!
             const all = `${e.title}\n${body}`.toLowerCase()
             if (!words.every((w) => all.includes(w))) continue
             const hit = body.toLowerCase().indexOf(words[0]!)

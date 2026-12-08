@@ -133,22 +133,30 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
         ctx.say("warning: no GitHub token on this machine (`gh auth login`), so you can't act on GitHub in sandboxes")
         return null
       }
-      const hash = createHash("sha256").update(`${me}:${token}`).digest("hex")
+      const hash = createHash("sha256").update(`${ctx.provider.name}\0${ctx.provider.app}\0${me}:${token}`).digest("hex")
       const path = storedPath(ctx)
-      let known: { hash?: string; login?: string } | undefined
+      let known: { hash?: string; login?: string; confirmedAt?: number } | undefined
       if (existsSync(path)) {
         try {
-          known = JSON.parse(readFileSync(path, "utf8")) as { hash?: string; login?: string }
+          known = JSON.parse(readFileSync(path, "utf8")) as { hash?: string; login?: string; confirmedAt?: number }
         } catch {
           known = undefined
         }
       }
       const who = known?.hash === hash && known.login ? known.login : await login(token)
-      if (known?.hash !== hash || !(await ctx.provider.hasSecret(personSecret(me)))) {
+      const CONFIRM_TTL_MS = 24 * 60 * 60 * 1000
+      const confirmedRecently =
+        known?.hash === hash &&
+        typeof known.confirmedAt === "number" &&
+        Date.now() - known.confirmedAt < CONFIRM_TTL_MS
+      if (known?.hash !== hash || (!confirmedRecently && !(await ctx.provider.hasSecret(personSecret(me))))) {
         await ctx.provider.putSecret(personSecret(me), { [`SBX_GH_TOKEN_${envName(me)}`]: token, [`SBX_GH_LOGIN_${envName(me)}`]: who })
         mkdirSync(join(STATE_DIR, "github"), { recursive: true, mode: 0o700 })
-        writeFileSync(path, JSON.stringify({ hash, login: who }), { mode: 0o600 })
+        writeFileSync(path, JSON.stringify({ hash, login: who, confirmedAt: Date.now() }), { mode: 0o600 })
         ctx.say(`your GitHub token (${who}) is stored for sandboxes as ${ctx.provider.description} secret ${personSecret(me)}`)
+      } else if (!confirmedRecently) {
+        mkdirSync(join(STATE_DIR, "github"), { recursive: true, mode: 0o700 })
+        writeFileSync(path, JSON.stringify({ hash, login: who, confirmedAt: Date.now() }), { mode: 0o600 })
       }
       confirmedSecret = true
       return { token, login: who }
@@ -168,10 +176,16 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
       ctx.registry.edge.secrets.push(async (sandbox, planning) => {
         const stored = !planning ? await storeMine(ctx) : null
         const people = [...new Set([account(sandbox.owner || me), me])]
+        const checks = await Promise.all(
+          people.map(async (p) => {
+            const sec = personSecret(p)
+            const ok = planning || (p === me && stored && confirmedSecret) || (await ctx.provider.hasSecret(sec))
+            return { p, sec, ok }
+          }),
+        )
         const found: string[] = []
-        for (const p of people) {
-          const sec = personSecret(p)
-          if (planning || (p === me && stored && confirmedSecret) || (await ctx.provider.hasSecret(sec))) {
+        for (const { p, sec, ok } of checks) {
+          if (ok) {
             found.push(sec)
             if (!planning && p === me) attachedFor.add(sandbox.name)
           }

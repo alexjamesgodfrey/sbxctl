@@ -29,6 +29,10 @@ export interface CreateRequest {
   readonly region?: string
   /** Optional reservation key (`--reserve-key`) to claim/schedule only onto slots reserved with `--key`. */
   readonly reserveKey?: string
+  /** Optional lazy supplier of the compact gzip+base64 guest bundle (`encodeCompactPayload`),
+   * allowing providers to deliver the bundle during `create` (e.g. warm-standby `--claim`)
+   * without a separate post-create upload exec round-trip. */
+  readonly getCompactBundle?: () => Promise<string>
 }
 
 /** What an instance left behind when it stopped by itself: a snapshot, or why there is none. */
@@ -36,6 +40,9 @@ export type ExitSnapshot = { readonly snapshot: string } | { readonly none: stri
 
 export interface ProviderInstance {
   readonly id: string
+  /** True when `create` already delivered and unpacked the guest bundle (e.g. via warm-standby
+   * `--claim`), so the engine can watch readiness directly without re-uploading the bundle. */
+  readonly bundleDelivered?: boolean
   readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void; stopOnLine?: string }) => Effect.Effect<ExecResult, SbxError>
   readonly alive: Effect.Effect<boolean, SbxError>
   readonly awaitSidecars?: Effect.Effect<void, SbxError>

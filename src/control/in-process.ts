@@ -19,7 +19,7 @@ import type { Sections } from "../core/person-settings.ts"
 import type { PluginCommand, SandboxPlugin } from "../core/plugin.ts"
 import { fail, SandboxProvider, SbxError } from "../core/provider.ts"
 import { sandboxReport } from "../core/report.ts"
-import { currentServedContext, runWithServedContext, WAKE_UNOWNED, type PersonInfo } from "../core/served.ts"
+import { currentServedContext, runWithServedContext, WAKE_UNOWNED, withControlBootEventSink, type PersonInfo } from "../core/served.ts"
 import { account } from "../core/shared.ts"
 import { Store, type Sandbox } from "../core/state.ts"
 import { parseTag, tagKey, tagsLine } from "../core/tags.ts"
@@ -461,25 +461,40 @@ export const createInProcessRunner = (options: {
           throw fail(text(cause))
         }
         const before = store.get(sandboxName)
-        await quietly(v.json, () =>
-          engine((e) =>
-            e.up(sandboxName, {
-              ...(v.repo ? { repo: v.repo } : {}),
-              ...(v.branch ? { branch: v.branch } : {}),
-              ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
-              ...(v["reserve-key"] !== undefined ? { reserveKey: v["reserve-key"] } : {}),
-              ...(v.tag?.length ? { tags } : {}),
-              ...(v["wait-setup"] ? { waitSetup: true } : {}),
-              pair: v.pair ?? false,
-              open: !v["no-open"],
-            }),
-          ),
-        )
-        const after = store.get(sandboxName)
-        if (after) {
+        const startedAt = Date.now() / 1000
+        const runUp = () =>
+          quietly(v.json, () =>
+            engine((e) =>
+              Effect.gen(function* () {
+                yield* e.up(sandboxName, {
+                  ...(v.repo ? { repo: v.repo } : {}),
+                  ...(v.branch ? { branch: v.branch } : {}),
+                  ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
+                  ...(v["reserve-key"] !== undefined ? { reserveKey: v["reserve-key"] } : {}),
+                  ...(v.tag?.length ? { tags } : {}),
+                  ...(v["wait-setup"] ? { waitSetup: true } : {}),
+                  pair: v.pair ?? false,
+                  open: !v["no-open"],
+                })
+                const after = store.get(sandboxName)
+                if (!after) return null
+                const urls =
+                  cb.onResult || v.json
+                    ? yield* e.urls(sandboxName, { refresh: false }).pipe(Effect.catch(() => Effect.succeed([] as Array<{ name: string; url: string }>)))
+                    : []
+                return { after, urls }
+              }),
+            ),
+          )
+        const done = await (cb.onEvent ? withControlBootEventSink(cb.onEvent, runUp) : runUp())
+        if (done) {
+          const { after, urls } = done
           indexSandbox(after)
-          const firstBoot = after.snapshotId === null && after.wokeAt !== before?.wokeAt && before?.status !== "awake"
-          const urls = cb.onResult || v.json ? await engine((e) => e.urls(sandboxName), providerFor(profile, asked, sandboxName)).catch(() => []) : []
+          const firstBoot =
+            after.snapshotId === null &&
+            before?.status !== "awake" &&
+            after.wokeAt !== before?.wokeAt &&
+            (after.wokeAt ?? 0) >= startedAt - 1
           cb.onResult?.({ sandbox: after, firstBoot, urls })
           if (v.json) writeJson({ sandbox: sandboxReport(after), urls: addresses(urls) })
         }

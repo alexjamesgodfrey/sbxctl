@@ -2,6 +2,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { run, STATE_DIR } from "../core/host.ts"
+import { currentServedContext } from "../core/served.ts"
 import { account, me } from "../core/shared.ts"
 
 let asked: Promise<string> | undefined
@@ -13,7 +14,7 @@ let asked: Promise<string> | undefined
  */
 export const person = (given?: string): Promise<string> => {
   if (given) return Promise.resolve(given)
-  if (process.env.SBX_USER) return Promise.resolve(account())
+  if (currentServedContext()?.user || process.env.SBX_USER) return Promise.resolve(account())
   return (asked ??= (async () => {
     const kept = join(STATE_DIR, "knowledge-person")
     if (existsSync(kept)) {

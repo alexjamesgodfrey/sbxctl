@@ -21,6 +21,19 @@ got=$(getent ahostsv4 sts.amazonaws.com | awk '{print $1; exit}')
 [ "$got" = "$EDGE_IP" ] || fail "AWS names do not resolve to the edge ($got != $EDGE_IP)"
 mkdir -p /run/sbx/bg
 touch /run/sbx/aws-edge-wait
+# If the edge CA is already baked into the image/snapshot and matches the bundle copy, do not
+# block `state ready` on edge microVM startup; `/run/sbx/aws-edge-wait` still serializes git/AWS
+# callers until the edge answers.
+EDGE_CA_BAKED=0
+if [ -f /run/sbx/aws/edge-ca.crt ] && [ -f /usr/local/share/ca-certificates/sbx-edge.crt ]; then
+  if cmp -s /run/sbx/aws/edge-ca.crt /usr/local/share/ca-certificates/sbx-edge.crt; then
+    EDGE_CA_BAKED=1
+  else
+    _b_fp=$(openssl x509 -noout -fingerprint -sha256 -in /run/sbx/aws/edge-ca.crt 2>/dev/null || true)
+    _i_fp=$(openssl x509 -noout -fingerprint -sha256 -in /usr/local/share/ca-certificates/sbx-edge.crt 2>/dev/null || true)
+    [ -n "$_b_fp" ] && [ "$_b_fp" = "$_i_fp" ] && EDGE_CA_BAKED=1
+  fi
+fi
 (
   trap 'rm -f /run/sbx/aws-edge-wait' EXIT
   for _ in $(seq 1 400); do curl -s -o /dev/null --max-time 1 "http://$EDGE_IP:443/" 2>/dev/null; [ $? -ne 7 ] && break; sleep 0.05; done
@@ -39,5 +52,5 @@ touch /run/sbx/aws-edge-wait
     printf "$EDGE_IP %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
   fi
 ) &
-echo $! > /run/sbx/bg/aws-edge.pid
+[ "$EDGE_CA_BAKED" = "1" ] || echo $! > /run/sbx/bg/aws-edge.pid
 echo "[sbx] AWS traffic via edge $EDGE_IP"

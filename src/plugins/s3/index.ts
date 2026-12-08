@@ -49,7 +49,16 @@ const T3 = "http://127.0.0.1:3773"
  * proof or config; stdin: the request.
  */
 const ASK = `set -euo pipefail
-token=$(t3 auth session issue --scope relay:read --scope relay:write --scope relay:configure --ttl 5m --label sbx-s3 --token-only --base-dir /root/.t3 2>/dev/null)
+tf=/run/sbx/s3-token
+token=""
+if [ -s "$tf" ]; then
+  age=$(( $(date +%s) - $(stat -c %Y "$tf" 2>/dev/null || echo 0) ))
+  [ "$age" -lt 240 ] && token=$(cat "$tf")
+fi
+if [ -z "$token" ]; then
+  token=$(t3 auth session issue --scope relay:read --scope relay:write --scope relay:configure --ttl 5m --label sbx-s3 --token-only --base-dir /root/.t3 2>/dev/null)
+  (umask 077; mkdir -p /run/sbx && printf '%s' "$token" > "$tf") 2>/dev/null || true
+fi
 case "$1" in
   state) path=/api/connect/link-state; method=GET ;;
   proof) path=/api/connect/link-proof; method=POST ;;
@@ -66,6 +75,7 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
   if (!/^https:\/\/[^\s/]+$/.test(relay)) throw new Error(`s3: relay_url is the relay's https address, not ${JSON.stringify(options.relayUrl)}`)
   const secretName = options.secret ?? "s3-connect"
   const get = overrides.fetch ?? fetch
+  const secretCache = new Map<string, string>()
 
   const ask = async (instance: Instance, action: "state" | "proof" | "config", body?: unknown) => {
     const done = await instance.exec(`bash -c ${shellQuote(ASK)} ask ${action}`, { ...(body === undefined ? {} : { stdin: JSON.stringify(body) }), timeoutSeconds: 120 })
@@ -73,9 +83,20 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     return JSON.parse(done.stdout) as Record<string, unknown>
   }
 
+  const readLinkSecret = async (ctx: SandboxContext): Promise<string> => {
+    if (overrides.linkSecret) return overrides.linkSecret()
+    const key = `${ctx.provider.name}\0${ctx.provider.app}`
+    let secret = secretCache.get(key)
+    if (!secret) {
+      secret = (await ctx.provider.readSecret(secretName)).S3_LINK_SECRET
+      if (secret) secretCache.set(key, secret)
+    }
+    return secret ?? ""
+  }
+
   /** The relay, as the team's service, for `email`'s account. */
   const relayCall = async (ctx: SandboxContext, email: string, method: string, path: string, body?: unknown) => {
-    const secret = overrides.linkSecret ? await overrides.linkSecret() : (await ctx.provider.readSecret(secretName)).S3_LINK_SECRET
+    const secret = await readLinkSecret(ctx)
     if (!secret) throw new Error(`the provider secret ${secretName} has no S3_LINK_SECRET`)
     const response = await get(`${relay}${path}`, {
       method,
@@ -117,10 +138,28 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
       if (account(ctx.sandbox.owner || undefined) !== account()) return
       const email = emailOf(ctx)
       if (!email) return ctx.say(`s3: no S3 Connect account for ${account()}: [s3] accounts or a sign-in to the control plane names one`)
-      const state = await ask(instance, "state")
-      if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return
+      // Once linked, the link lives in the snapshot across sleeps; avoid a guest exec on every wake.
+      const recorded = ctx.state.get() as { environmentId?: unknown; email?: unknown }
+      if (!ctx.sandbox.firstBoot && typeof recorded.environmentId === "string" && recorded.environmentId && recorded.email === email) return
       const flags = { notificationsEnabled: true, liveActivitiesEnabled: true, managedTunnelsEnabled: true }
-      const { challenge } = await relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", flags)
+      let challenge: unknown
+      if (ctx.sandbox.firstBoot) {
+        // Overlap link-state verification with challenge minting on first boot.
+        const [state, chal] = await Promise.all([
+          ask(instance, "state"),
+          relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", flags).then(
+            (value) => ({ ok: true as const, value }),
+            (err) => ({ ok: false as const, err }),
+          ),
+        ])
+        if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return
+        if (!chal.ok) throw chal.err
+        challenge = chal.value.challenge
+      } else {
+        const state = await ask(instance, "state")
+        if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return
+        challenge = (await relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", flags)).challenge
+      }
       const proof = await ask(instance, "proof", {
         challenge,
         relayIssuer: relay,
