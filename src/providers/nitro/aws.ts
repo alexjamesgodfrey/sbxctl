@@ -1,14 +1,30 @@
 /**
  * What the provider keeps in the AWS account itself, as Modal keeps it in a workspace: named
- * secrets in Secrets Manager. They are data, made and removed as sbx is used; nothing here is setup.
+ * secrets in Secrets Manager and S3 snapshots/manifests. They are data, made and removed as sbx is
+ * used; nothing here is setup.
+ *
+ * Uses direct AWS SigV4 HTTPS calls (`src/core/aws-sigv4.ts`) whenever `transport.fetch` is
+ * available and no custom endpoint/CA override is set, falling back to the `aws` CLI otherwise.
  */
 import { spawnSync } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import {
+  awsEndpointDomain,
+  AwsExportError,
+  canUseDirectAwsHttp,
+  exportAwsCredentials,
+  invalidateAwsCredentials,
+  presignEksToken,
+  rfc3986,
+  signAwsRequest,
+  type AwsCredentials,
+} from "../../core/aws-sigv4.ts"
+import { run } from "../../core/host.ts"
 import type { EgressRule } from "../../core/plugin.ts"
 import { SbxError } from "../../core/provider.ts"
-import type { ExitRecord, NitroConfig, NitroTransport, SnapshotManifest } from "./types.ts"
+import { defaultNitroTransport, type ExitRecord, type NitroConfig, type NitroTransport, type SnapshotManifest } from "./types.ts"
 
 export interface AwsExecOptions {
   readonly input?: string
@@ -16,11 +32,24 @@ export interface AwsExecOptions {
   readonly timeoutMs?: number
 }
 
+export interface AwsClusterInfo {
+  readonly status?: string
+  readonly version?: string
+  readonly endpoint?: string
+  readonly certificateAuthority?: { readonly data?: string }
+  readonly identity?: { readonly oidc?: { readonly issuer?: string } }
+}
+
 export interface AwsServices {
   /** Run the aws CLI and parse what it prints. Fails with what AWS said. */
   readonly awsJson: <A = Record<string, any>>(args: ReadonlyArray<string>, options?: AwsExecOptions) => Promise<A>
   readonly awsText: (args: ReadonlyArray<string>, options?: AwsExecOptions) => Promise<string>
   readonly accountId: () => Promise<{ readonly account: string; readonly arn: string }>
+  readonly describeCluster: (clusterName: string) => Promise<AwsClusterInfo>
+  readonly eksToken: (clusterName: string, options?: { readonly forceRefresh?: boolean }) => Promise<string>
+  readonly describeEcrRepo: (repoName: string) => Promise<void>
+  readonly hasEcrImage: (repoName: string, tag: string) => Promise<boolean>
+  readonly ecrLoginPassword: () => Promise<string>
   readonly snapshotBucket: () => Promise<string>
   readonly hasBucket: (bucket: string) => Promise<boolean>
   readonly readSnapshotManifest: (bucket: string, id: string) => Promise<SnapshotManifest | null>
@@ -40,25 +69,39 @@ export interface CaPair {
   readonly caCert: string
 }
 
+const caOpenSslArgs = (keyPath: string, certPath: string, commonName: string) => [
+  "req",
+  "-x509",
+  "-newkey",
+  "ec",
+  "-pkeyopt",
+  "ec_paramgen_curve:prime256v1",
+  "-nodes",
+  "-keyout",
+  keyPath,
+  "-out",
+  certPath,
+  "-days",
+  "30",
+  "-subj",
+  `/CN=${commonName}`,
+  "-addext",
+  "basicConstraints=critical,CA:TRUE,pathlen:0",
+  "-addext",
+  "keyUsage=critical,keyCertSign",
+  "-addext",
+  "subjectKeyIdentifier=hash",
+  "-addext",
+  "authorityKeyIdentifier=keyid:always,issuer",
+]
+
 /** Generate an ephemeral EC P-256 CA key + self-signed certificate using OpenSSL. */
 export const generateEphemeralCa = (commonName = "sbx-nitro egress proxy"): CaPair => {
   const dir = mkdtempSync(join(tmpdir(), "sbx-nitro-ca-"))
   try {
     const keyPath = join(dir, "ca.key")
     const certPath = join(dir, "ca.crt")
-    const out = spawnSync(
-      "openssl",
-      [
-        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-        "-nodes", "-keyout", keyPath, "-out", certPath, "-days", "30",
-        "-subj", `/CN=${commonName}`,
-        "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
-        "-addext", "keyUsage=critical,keyCertSign",
-        "-addext", "subjectKeyIdentifier=hash",
-        "-addext", "authorityKeyIdentifier=keyid:always,issuer",
-      ],
-      { encoding: "utf8" },
-    )
+    const out = spawnSync("openssl", caOpenSslArgs(keyPath, certPath, commonName), { encoding: "utf8" })
     if (out.status === 0) {
       return { caKey: readFileSync(keyPath, "utf8"), caCert: readFileSync(certPath, "utf8") }
     }
@@ -67,6 +110,29 @@ export const generateEphemeralCa = (commonName = "sbx-nitro egress proxy"): CaPa
     rmSync(dir, { recursive: true, force: true })
   }
 }
+
+/** Generate an ephemeral EC P-256 CA key + self-signed certificate without blocking the event loop. */
+export const generateEphemeralCaAsync = async (commonName = "sbx-nitro egress proxy"): Promise<CaPair> => {
+  const dir = mkdtempSync(join(tmpdir(), "sbx-nitro-ca-"))
+  try {
+    const keyPath = join(dir, "ca.key")
+    const certPath = join(dir, "ca.crt")
+    const out = await run("openssl", caOpenSslArgs(keyPath, certPath, commonName), { timeoutMs: 30_000 })
+    if (out.code === 0) {
+      return { caKey: readFileSync(keyPath, "utf8"), caCert: readFileSync(certPath, "utf8") }
+    }
+    throw new SbxError({ message: `generating ephemeral egress CA failed: ${out.stderr.trim().slice(0, 300) || `exit ${out.code}`}` })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+const UNSUPPORTED_EXPORT_RE = /Unknown options|Invalid choice|usage:\s*aws/i
+const RETRYABLE_CRED_ERR_RE = /ExpiredToken|InvalidClientTokenId|SignatureDoesNotMatch|UnrecognizedClient|InvalidSignature/i
+
+type AwsHttpResponse =
+  | { readonly ok: true; readonly status: number; readonly text: string }
+  | { readonly ok: false; readonly status: number; readonly errType: string; readonly errMessage: string; readonly text: string }
 
 export const createAwsServices = (config: NitroConfig, transport: NitroTransport): AwsServices => {
   const baseArgs = (json = true) => [
@@ -108,7 +174,11 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
         message: `the aws CLI on this machine has no profile called ${config.awsProfile}: make it (\`aws configure sso --profile ${config.awsProfile}\`, or \`aws configure --profile ${config.awsProfile}\`), or name the one you sign in with: \`sbx config aws-profile <yours>\` (or [nitro] aws_profile, where the profile names its own)`,
       })
     }
-    if (/Unable to locate credentials|ExpiredToken|Token has expired|sso login|AuthFailure|InvalidClientTokenId/i.test(stderr)) {
+    if (
+      /Unable to locate credentials|ExpiredToken|Token has expired|sso login|AuthFailure|InvalidClientTokenId|Error loading SSO|SSO.*expired|No credentials|TokenRetrievalError|failed to refresh cached credentials/i.test(
+        stderr,
+      )
+    ) {
       return new SbxError({
         message: `sign in to AWS first${config.awsProfile ? ` (\`aws sso login --profile ${config.awsProfile}\`, or however ${config.awsProfile} signs in)` : " (`aws sso login`, or name the profile you sign in with: `sbx config aws-profile <yours>`)"}: aws ${args.slice(0, 2).join(" ")} said: ${line}`,
       })
@@ -136,16 +206,281 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     return res.stdout.trim()
   }
 
-  let callerPromise: Promise<{ readonly account: string; readonly arn: string }> | undefined
-  const accountId = () =>
-    (callerPromise ??= awsJson<{ Account: string; Arn: string }>(["sts", "get-caller-identity"])
-      .then((out) => ({ account: String(out.Account), arn: String(out.Arn) }))
-      .catch((cause) => {
-        callerPromise = undefined
+  // ---------------------------------------------------------------- direct SigV4 HTTP
+
+  const domain = awsEndpointDomain(config.region)
+  const isDefaultExec = transport.exec === defaultNitroTransport.exec
+  let cliOnly = false
+  let localCreds: Promise<AwsCredentials> | undefined
+
+  const canHttp = () => Boolean(transport.fetch) && canUseDirectAwsHttp() && !cliOnly
+
+  const loadCredentials = async (forceRefresh = false): Promise<AwsCredentials | null> => {
+    if (forceRefresh) {
+      if (isDefaultExec) invalidateAwsCredentials(config.awsProfile)
+      localCreds = undefined
+    }
+    try {
+      if (isDefaultExec) {
+        return await exportAwsCredentials(config.awsProfile)
+      }
+      if (localCreds) {
+        const known = await localCreds.catch(() => undefined)
+        if (known && (!known.Expiration || Date.parse(known.Expiration) - Date.now() > 60_000)) return known
+        localCreds = undefined
+      }
+      const loading = exportAwsCredentials(
+        config.awsProfile,
+        (cmd, args, opts) => transport.exec(cmd, args, opts),
+        { allowEnv: false },
+      ).catch((cause) => {
+        if (localCreds === loading) localCreds = undefined
         throw cause
-      }))
+      })
+      localCreds = loading
+      return await loading
+    } catch (cause) {
+      if (cause instanceof AwsExportError) {
+        if (cause.code === -1 && cause.stderr.includes("ENOENT")) {
+          throw new SbxError({ message: "the aws CLI is not installed (or not on PATH)" })
+        }
+        if (UNSUPPORTED_EXPORT_RE.test(cause.stderr)) {
+          cliOnly = true
+          return null
+        }
+        throw formatAwsError(["configure", "export-credentials"], cause.stderr || cause.message, cause.code)
+      }
+      throw cause
+    }
+  }
+
+  const parseHttpError = (status: number, raw: string, headerType: string | null) => {
+    let errType = headerType?.split("#").pop()?.split(":")[0] ?? ""
+    let errMessage = ""
+    try {
+      const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
+      const rawType = typeof parsed.__type === "string" ? parsed.__type : typeof parsed.code === "string" ? parsed.code : typeof parsed.Code === "string" ? parsed.Code : ""
+      if (rawType) errType = rawType.split("#").pop()?.split(":")[0] ?? errType
+      errMessage = String(parsed.message ?? parsed.Message ?? "")
+    } catch {
+      const codeMatch = /<Code>([^<]+)<\/Code>/i.exec(raw)
+      const msgMatch = /<Message>([^<]+)<\/Message>/i.exec(raw)
+      if (codeMatch?.[1]) errType = codeMatch[1]
+      if (msgMatch?.[1]) errMessage = msgMatch[1]
+      if (!errMessage && raw.trim()) errMessage = raw.trim().slice(0, 300)
+    }
+    return { errType: errType || `HTTP ${status}`, errMessage }
+  }
+
+  const awsHttp = async (
+    service: string,
+    cliLabel: ReadonlyArray<string>,
+    opts: { readonly method: string; readonly url: string; readonly headers?: Readonly<Record<string, string>>; readonly body?: string; readonly timeoutMs?: number },
+    retried = false,
+  ): Promise<AwsHttpResponse | null> => {
+    const creds = await loadCredentials(false)
+    if (!creds) return null
+    const signed = signAwsRequest({
+      method: opts.method,
+      url: opts.url,
+      region: config.region,
+      service,
+      credentials: creds,
+      ...(opts.headers ? { headers: opts.headers } : {}),
+      ...(opts.body !== undefined ? { body: opts.body } : {}),
+    })
+    let res: Awaited<ReturnType<NonNullable<NitroTransport["fetch"]>>>
+    try {
+      res = await transport.fetch!(signed.url, {
+        method: opts.method,
+        headers: signed.headers,
+        ...(opts.body !== undefined ? { body: opts.body } : {}),
+        timeoutMs: opts.timeoutMs ?? 60_000,
+      })
+    } catch (cause) {
+      throw new SbxError({ message: `aws ${cliLabel.join(" ")} failed: ${cause instanceof Error ? cause.message : String(cause)}`, cause })
+    }
+    const text = await res.text()
+    if (res.status >= 200 && res.status < 300) return { ok: true, status: res.status, text }
+    const { errType, errMessage } = parseHttpError(res.status, text, res.headers.get("x-amzn-errortype"))
+    if (!retried && RETRYABLE_CRED_ERR_RE.test(errType)) {
+      await loadCredentials(true)
+      return awsHttp(service, cliLabel, opts, true)
+    }
+    return { ok: false, status: res.status, errType, errMessage, text }
+  }
+
+  const awsHttpJsonTarget = async <A = Record<string, any>>(
+    service: string,
+    host: string,
+    targetPrefix: string,
+    action: string,
+    body: Record<string, unknown>,
+    cliLabel: ReadonlyArray<string>,
+  ): Promise<{ readonly fallback: true } | { readonly fallback: false; readonly res: AwsHttpResponse; readonly data?: A }> => {
+    const res = await awsHttp(service, cliLabel, {
+      method: "POST",
+      url: `https://${host}/`,
+      headers: { "content-type": "application/x-amz-json-1.1", "x-amz-target": `${targetPrefix}.${action}` },
+      body: JSON.stringify(body),
+    })
+    if (!res) return { fallback: true }
+    if (!res.ok) return { fallback: false, res }
+    return { fallback: false, res, data: (res.text.trim() ? JSON.parse(res.text) : {}) as A }
+  }
+
+  const throwHttpError = (cliLabel: ReadonlyArray<string>, res: Extract<AwsHttpResponse, { ok: false }>): never => {
+    throw formatAwsError(cliLabel, `${res.errType}${res.errMessage ? `: ${res.errMessage}` : ""}`, res.status)
+  }
+
+  // ---------------------------------------------------------------- STS / EKS / ECR
+
+  let callerPromise: Promise<{ readonly account: string; readonly arn: string }> | undefined
+  const fetchAccountId = async (): Promise<{ readonly account: string; readonly arn: string }> => {
+    if (canHttp()) {
+      const res = await awsHttp("sts", ["sts", "get-caller-identity"], {
+        method: "POST",
+        url: `https://sts.${config.region}.${domain}/`,
+        headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+        body: "Action=GetCallerIdentity&Version=2011-06-15",
+      })
+      if (res) {
+        if (!res.ok) throwHttpError(["sts", "get-caller-identity"], res)
+        try {
+          const parsed = JSON.parse(res.text) as { GetCallerIdentityResponse?: { GetCallerIdentityResult?: { Account?: string; Arn?: string } } }
+          const result = parsed.GetCallerIdentityResponse?.GetCallerIdentityResult
+          if (result?.Account && result?.Arn) return { account: String(result.Account), arn: String(result.Arn) }
+        } catch {
+          // XML fallback
+        }
+        const acct = /<Account>([^<]+)<\/Account>/.exec(res.text)?.[1]
+        const arn = /<Arn>([^<]+)<\/Arn>/.exec(res.text)?.[1]
+        if (acct && arn) return { account: acct, arn }
+        throw new SbxError({ message: "aws sts get-caller-identity returned unexpected response" })
+      }
+    }
+    const out = await awsJson<{ Account: string; Arn: string }>(["sts", "get-caller-identity"])
+    return { account: String(out.Account), arn: String(out.Arn) }
+  }
+
+  const accountId = () =>
+    (callerPromise ??= fetchAccountId().catch((cause) => {
+      callerPromise = undefined
+      throw cause
+    }))
+
+  const clusterCache = new Map<string, Promise<AwsClusterInfo>>()
+  const describeCluster = (clusterName: string): Promise<AwsClusterInfo> => {
+    const cached = clusterCache.get(clusterName)
+    if (cached) return cached
+    const work = (async () => {
+      if (canHttp()) {
+        const res = await awsHttp("eks", ["eks", "describe-cluster"], {
+          method: "GET",
+          url: `https://eks.${config.region}.${domain}/clusters/${rfc3986(clusterName)}`,
+        })
+        if (res) {
+          if (!res.ok) throwHttpError(["eks", "describe-cluster"], res)
+          const parsed = JSON.parse(res.text) as { cluster?: AwsClusterInfo }
+          return parsed.cluster ?? {}
+        }
+      }
+      const out = await awsJson<{ cluster?: AwsClusterInfo }>(["eks", "describe-cluster", "--name", clusterName])
+      return out.cluster ?? {}
+    })().catch((cause) => {
+      if (clusterCache.get(clusterName) === work) clusterCache.delete(clusterName)
+      throw cause
+    })
+    clusterCache.set(clusterName, work)
+    return work
+  }
+
+  const eksToken = async (clusterName: string, options: { readonly forceRefresh?: boolean } = {}): Promise<string> => {
+    if (canHttp()) {
+      const creds = await loadCredentials(options.forceRefresh)
+      if (creds) return presignEksToken({ cluster: clusterName, region: config.region, credentials: creds })
+    }
+    const made = await awsJson<{ status?: { token?: string } }>(["eks", "get-token", "--cluster-name", clusterName])
+    if (!made.status?.token) throw new SbxError({ message: `aws eks get-token gave no token for ${clusterName}` })
+    return made.status.token
+  }
+
+  const ecrHost = `api.ecr.${config.region}.${domain}`
+  const describeEcrRepo = async (repoName: string): Promise<void> => {
+    if (canHttp()) {
+      const got = await awsHttpJsonTarget("ecr", ecrHost, "AmazonEC2ContainerRegistry_V20150921", "DescribeRepositories", { repositoryNames: [repoName] }, [
+        "ecr",
+        "describe-repositories",
+      ])
+      if (!got.fallback) {
+        if (!got.res.ok) throwHttpError(["ecr", "describe-repositories"], got.res)
+        return
+      }
+    }
+    await awsJson(["ecr", "describe-repositories", "--repository-names", repoName])
+  }
+
+  const hasEcrImage = async (repoName: string, tag: string): Promise<boolean> => {
+    if (canHttp()) {
+      const got = await awsHttpJsonTarget(
+        "ecr",
+        ecrHost,
+        "AmazonEC2ContainerRegistry_V20150921",
+        "DescribeImages",
+        { repositoryName: repoName, imageIds: [{ imageTag: tag }] },
+        ["ecr", "describe-images"],
+      )
+      if (!got.fallback) {
+        if (got.res.ok) return true
+        if (got.res.errType === "ImageNotFoundException") return false
+        if (got.res.errType === "RepositoryNotFoundException") {
+          throw new SbxError({ message: `${config.description} has no ECR repository ${repoName}: it is part of the setup (\`sbx doctor\`)` })
+        }
+        throwHttpError(["ecr", "describe-images"], got.res)
+      }
+    }
+    return awsJson(["ecr", "describe-images", "--repository-name", repoName, "--image-ids", `imageTag=${tag}`]).then(
+      () => true,
+      (cause: unknown) => {
+        const message = cause instanceof Error ? cause.message : String(cause)
+        if (/ImageNotFoundException/.test(message)) return false
+        if (/RepositoryNotFoundException/.test(message)) {
+          throw new SbxError({ message: `${config.description} has no ECR repository ${repoName}: it is part of the setup (\`sbx doctor\`)` })
+        }
+        throw cause
+      },
+    )
+  }
+
+  const ecrLoginPassword = async (): Promise<string> => {
+    if (canHttp()) {
+      const got = await awsHttpJsonTarget<{ authorizationData?: Array<{ authorizationToken?: string }> }>(
+        "ecr",
+        ecrHost,
+        "AmazonEC2ContainerRegistry_V20150921",
+        "GetAuthorizationToken",
+        {},
+        ["ecr", "get-login-password"],
+      )
+      if (!got.fallback) {
+        if (!got.res.ok) throwHttpError(["ecr", "get-login-password"], got.res)
+        const tokenB64 = got.data?.authorizationData?.[0]?.authorizationToken
+        if (!tokenB64) throw new SbxError({ message: "aws ecr GetAuthorizationToken returned no authorization token" })
+        const decoded = Buffer.from(tokenB64, "base64").toString("utf8")
+        return decoded.startsWith("AWS:") ? decoded.slice(4) : decoded
+      }
+    }
+    return awsText(["ecr", "get-login-password"])
+  }
 
   // ---------------------------------------------------------------- S3 snapshots & Pod Identity
+
+  const s3Url = (bucket: string, key = "") => {
+    const encodedKey = key ? key.split("/").map(rfc3986).join("/") : ""
+    return bucket.includes(".")
+      ? `https://s3.${config.region}.${domain}/${rfc3986(bucket)}${encodedKey ? `/${encodedKey}` : ""}`
+      : `https://${bucket}.s3.${config.region}.${domain}/${encodedKey}`
+  }
 
   const snapshotBucket = async (): Promise<string> => {
     if (config.snapshotBucket) return config.snapshotBucket
@@ -154,6 +489,14 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
   }
 
   const hasBucket = async (bucket: string): Promise<boolean> => {
+    if (canHttp()) {
+      const res = await awsHttp("s3", ["s3api", "head-bucket"], { method: "HEAD", url: s3Url(bucket) })
+      if (res) {
+        if (res.ok) return true
+        if (res.status === 404 || /NoSuchBucket|NotFound/i.test(res.errType)) return false
+        throwHttpError(["s3api", "head-bucket"], res)
+      }
+    }
     const res = await awsRaw(["s3api", "head-bucket", "--bucket", bucket], { json: true })
     if (res.code === 0) return true
     if (/404|Not Found|NoSuchBucket/i.test(res.stderr)) return false
@@ -161,19 +504,46 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
   }
 
   const s3GetJson = async <A>(bucket: string, key: string): Promise<A | null> => {
-    const res = await awsRaw(["s3", "cp", `s3://${bucket}/${key}`, "-", "--only-show-errors"], { json: false })
-    if (res.code !== 0) {
-      if (/404|NoSuchKey|does not exist|Not Found/i.test(res.stderr)) return null
-      throw formatAwsError(["s3", "cp"], res.stderr, res.code)
+    let rawText: string
+    if (canHttp()) {
+      const res = await awsHttp("s3", ["s3", "cp"], { method: "GET", url: s3Url(bucket, key) })
+      if (res) {
+        if (!res.ok) {
+          if (res.status === 404 || /NoSuchKey|NoSuchBucket|NotFound/i.test(res.errType)) return null
+          throwHttpError(["s3", "cp"], res)
+        }
+        rawText = res.text
+      } else {
+        const cliRes = await awsRaw(["s3", "cp", `s3://${bucket}/${key}`, "-", "--only-show-errors"], { json: false })
+        if (cliRes.code !== 0) {
+          if (/404|NoSuchKey|does not exist|Not Found/i.test(cliRes.stderr)) return null
+          throw formatAwsError(["s3", "cp"], cliRes.stderr, cliRes.code)
+        }
+        rawText = cliRes.stdout
+      }
+    } else {
+      const cliRes = await awsRaw(["s3", "cp", `s3://${bucket}/${key}`, "-", "--only-show-errors"], { json: false })
+      if (cliRes.code !== 0) {
+        if (/404|NoSuchKey|does not exist|Not Found/i.test(cliRes.stderr)) return null
+        throw formatAwsError(["s3", "cp"], cliRes.stderr, cliRes.code)
+      }
+      rawText = cliRes.stdout
     }
     try {
-      return JSON.parse(res.stdout) as A
+      return JSON.parse(rawText) as A
     } catch {
       throw new SbxError({ message: `S3 object s3://${bucket}/${key} does not contain valid JSON` })
     }
   }
 
   const s3DeleteObject = async (bucket: string, key: string): Promise<void> => {
+    if (canHttp()) {
+      const res = await awsHttp("s3", ["s3api", "delete-object"], { method: "DELETE", url: s3Url(bucket, key) })
+      if (res) {
+        if (res.ok || res.status === 404 || /NoSuchKey|NoSuchBucket|NotFound/i.test(res.errType)) return
+        throwHttpError(["s3api", "delete-object"], res)
+      }
+    }
     const res = await awsRaw(["s3api", "delete-object", "--bucket", bucket, "--key", key], { json: true })
     if (res.code !== 0 && !/404|NoSuchKey|Not Found/i.test(res.stderr)) {
       throw formatAwsError(["s3api", "delete-object"], res.stderr, res.code)
@@ -181,11 +551,26 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
   }
 
   const s3PutEmpty = async (bucket: string, key: string): Promise<void> => {
+    if (canHttp()) {
+      const res = await awsHttp("s3", ["s3api", "put-object"], { method: "PUT", url: s3Url(bucket, key), body: "" })
+      if (res) {
+        if (!res.ok) throwHttpError(["s3api", "put-object"], res)
+        return
+      }
+    }
     const res = await awsRaw(["s3api", "put-object", "--bucket", bucket, "--key", key], { json: true })
     if (res.code !== 0) throw formatAwsError(["s3api", "put-object"], res.stderr, res.code)
   }
 
   const s3HeadObject = async (bucket: string, key: string): Promise<boolean> => {
+    if (canHttp()) {
+      const res = await awsHttp("s3", ["s3api", "head-object"], { method: "HEAD", url: s3Url(bucket, key) })
+      if (res) {
+        if (res.ok) return true
+        if (res.status === 404 || /NoSuchKey|NoSuchBucket|NotFound/i.test(res.errType)) return false
+        throwHttpError(["s3api", "head-object"], res)
+      }
+    }
     const res = await awsRaw(["s3api", "head-object", "--bucket", bucket, "--key", key], { json: true })
     if (res.code === 0) return true
     if (/404|NoSuchKey|NoSuchBucket|Not Found/i.test(res.stderr)) return false
@@ -193,6 +578,17 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
   }
 
   const s3HasPrefix = async (bucket: string, prefix: string): Promise<boolean> => {
+    if (canHttp()) {
+      const url = `${s3Url(bucket)}?list-type=2&max-keys=1&prefix=${rfc3986(prefix)}`
+      const res = await awsHttp("s3", ["s3api", "list-objects-v2"], { method: "GET", url })
+      if (res) {
+        if (!res.ok) {
+          if (res.status === 404 || /NoSuchBucket|NotFound/i.test(res.errType)) return false
+          throwHttpError(["s3api", "list-objects-v2"], res)
+        }
+        return /<Contents>/i.test(res.text)
+      }
+    }
     const res = await awsRaw(["s3api", "list-objects-v2", "--bucket", bucket, "--prefix", prefix, "--max-keys", "1"], { json: true })
     if (res.code !== 0) {
       if (/404|NoSuchBucket|Not Found/i.test(res.stderr)) return false
@@ -281,6 +677,22 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     namespace: string,
     serviceAccount: string,
   ): Promise<"ok" | "missing" | { readonly unknown: string }> => {
+    if (canHttp()) {
+      try {
+        const url = `https://eks.${config.region}.${domain}/clusters/${rfc3986(cluster)}/pod-identity-associations?namespace=${rfc3986(namespace)}&serviceAccount=${rfc3986(serviceAccount)}`
+        const res = await awsHttp("eks", ["eks", "list-pod-identity-associations"], { method: "GET", url })
+        if (res) {
+          if (!res.ok) {
+            return { unknown: `${res.errType}${res.errMessage ? `: ${res.errMessage}` : ""}`.slice(0, 200) }
+          }
+          const parsed = JSON.parse(res.text || "{}") as { associations?: ReadonlyArray<unknown> }
+          return (parsed.associations?.length ?? 0) > 0 ? "ok" : "missing"
+        }
+      } catch (cause) {
+        const msg = cause instanceof Error ? cause.message : String(cause)
+        return { unknown: msg.slice(0, 200) }
+      }
+    }
     const res = await awsRaw(
       ["eks", "list-pod-identity-associations", "--cluster-name", cluster, "--namespace", namespace, "--service-account", serviceAccount],
       { json: true },
@@ -299,9 +711,22 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
 
   // ---------------------------------------------------------------- Secrets Manager
 
+  const smHost = `secretsmanager.${config.region}.${domain}`
   const secretId = (name: string) => `${config.prefix}/secret/${name}`
+  const secretCache = new Map<string, Promise<Readonly<Record<string, string>>>>()
 
-  const describeSecret = async (id: string) => {
+  const describeSecret = async (id: string): Promise<{ ARN: string; DeletedDate?: unknown } | null> => {
+    if (canHttp()) {
+      const got = await awsHttpJsonTarget<{ ARN: string; DeletedDate?: unknown }>("secretsmanager", smHost, "secretsmanager", "DescribeSecret", { SecretId: id }, [
+        "secretsmanager",
+        "describe-secret",
+      ])
+      if (!got.fallback) {
+        if (got.res.ok) return got.data ?? null
+        if (got.res.errType === "ResourceNotFoundException") return null
+        throwHttpError(["secretsmanager", "describe-secret"], got.res)
+      }
+    }
     const res = await awsRaw(["secretsmanager", "describe-secret", "--secret-id", id], { json: true })
     if (res.code !== 0) {
       if (/ResourceNotFoundException/.test(res.stderr)) return null
@@ -312,10 +737,77 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
 
   const hasSecret = async (name: string): Promise<boolean> => {
     const info = await describeSecret(secretId(name))
-    return Boolean(info && !info.DeletedDate)
+    const present = Boolean(info && !info.DeletedDate)
+    if (!present) secretCache.delete(name)
+    return present
   }
 
   const upsertSecretString = async (id: string, secretString: string, tags: ReadonlyArray<string>): Promise<string> => {
+    const parsedTags = tags.map((t) => {
+      const [Key, Value] = t.split("=")
+      return { Key: Key!, Value: Value! }
+    })
+    if (canHttp()) {
+      const putHttp = await awsHttpJsonTarget<{ ARN?: string }>(
+        "secretsmanager",
+        smHost,
+        "secretsmanager",
+        "PutSecretValue",
+        { SecretId: id, SecretString: secretString },
+        ["secretsmanager", "put-secret-value"],
+      )
+      if (!putHttp.fallback) {
+        if (putHttp.res.ok) return putHttp.data?.ARN ?? id
+        const res = putHttp.res
+        if (res.errType === "InvalidRequestException" || /marked for deletion/i.test(res.errMessage)) {
+          const restored = await awsHttpJsonTarget("secretsmanager", smHost, "secretsmanager", "RestoreSecret", { SecretId: id }, ["secretsmanager", "restore-secret"])
+          if (!restored.fallback && !restored.res.ok) throwHttpError(["secretsmanager", "restore-secret"], restored.res)
+          const retry = await awsHttpJsonTarget<{ ARN?: string }>(
+            "secretsmanager",
+            smHost,
+            "secretsmanager",
+            "PutSecretValue",
+            { SecretId: id, SecretString: secretString },
+            ["secretsmanager", "put-secret-value"],
+          )
+          if (!retry.fallback) {
+            if (!retry.res.ok) throwHttpError(["secretsmanager", "put-secret-value"], retry.res)
+            return retry.data?.ARN ?? id
+          }
+        } else if (res.errType === "ResourceNotFoundException") {
+          const created = await awsHttpJsonTarget<{ ARN?: string }>(
+            "secretsmanager",
+            smHost,
+            "secretsmanager",
+            "CreateSecret",
+            { Name: id, SecretString: secretString, Tags: parsedTags },
+            ["secretsmanager", "create-secret"],
+          )
+          if (!created.fallback) {
+            if (created.res.ok) return created.data?.ARN ?? id
+            if (created.res.errType === "ResourceExistsException") {
+              const retry = await awsHttpJsonTarget<{ ARN?: string }>(
+                "secretsmanager",
+                smHost,
+                "secretsmanager",
+                "PutSecretValue",
+                { SecretId: id, SecretString: secretString },
+                ["secretsmanager", "put-secret-value"],
+              )
+              if (!retry.fallback) {
+                if (!retry.res.ok) throwHttpError(["secretsmanager", "put-secret-value"], retry.res)
+                return retry.data?.ARN ?? id
+              }
+            } else {
+              throwHttpError(["secretsmanager", "create-secret"], created.res)
+            }
+          }
+        } else {
+          throwHttpError(["secretsmanager", "put-secret-value"], res)
+        }
+      }
+    }
+
     const payload = JSON.stringify({ SecretId: id, SecretString: secretString })
     const put = await awsRaw(["secretsmanager", "put-secret-value"], { json: true, cliInputJson: payload })
     if (put.code === 0) return (JSON.parse(put.stdout) as { ARN?: string }).ARN ?? id
@@ -327,14 +819,7 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     if (!/ResourceNotFoundException/.test(put.stderr)) {
       throw formatAwsError(["secretsmanager", "put-secret-value"], put.stderr, put.code)
     }
-    const createPayload = JSON.stringify({
-      Name: id,
-      SecretString: secretString,
-      Tags: tags.map((t) => {
-        const [Key, Value] = t.split("=")
-        return { Key: Key!, Value: Value! }
-      }),
-    })
+    const createPayload = JSON.stringify({ Name: id, SecretString: secretString, Tags: parsedTags })
     const created = await awsRaw(["secretsmanager", "create-secret"], { json: true, cliInputJson: createPayload })
     if (created.code === 0) return (JSON.parse(created.stdout) as { ARN?: string }).ARN ?? id
     if (/ResourceExistsException/.test(created.stderr)) {
@@ -345,21 +830,42 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
   }
 
   const putSecret = async (name: string, values: Readonly<Record<string, string>>) => {
+    secretCache.delete(name)
     await upsertSecretString(secretId(name), JSON.stringify(values), [`sbxctl:app=${config.app}`, "sbxctl:kind=secret"])
   }
 
-  const readSecret = async (name: string): Promise<Readonly<Record<string, string>>> => {
+  const readSecretUncached = async (name: string): Promise<Readonly<Record<string, string>>> => {
     const id = secretId(name)
-    const res = await awsRaw(["secretsmanager", "get-secret-value", "--secret-id", id], { json: true })
-    if (res.code !== 0) {
-      if (/ResourceNotFoundException/.test(res.stderr)) {
-        throw new SbxError({ message: `${config.description} has no secret named ${name}` })
+    let secretString: string | undefined
+    let usedHttp = false
+    if (canHttp()) {
+      const got = await awsHttpJsonTarget<{ SecretString?: string }>("secretsmanager", smHost, "secretsmanager", "GetSecretValue", { SecretId: id }, [
+        "secretsmanager",
+        "get-secret-value",
+      ])
+      if (!got.fallback) {
+        usedHttp = true
+        if (!got.res.ok) {
+          if (got.res.errType === "ResourceNotFoundException") {
+            throw new SbxError({ message: `${config.description} has no secret named ${name}` })
+          }
+          throwHttpError(["secretsmanager", "get-secret-value"], got.res)
+        }
+        secretString = got.data?.SecretString
       }
-      throw formatAwsError(["secretsmanager", "get-secret-value"], res.stderr, res.code)
     }
-    const parsed = JSON.parse(res.stdout) as { SecretString?: string }
+    if (!usedHttp) {
+      const res = await awsRaw(["secretsmanager", "get-secret-value", "--secret-id", id], { json: true })
+      if (res.code !== 0) {
+        if (/ResourceNotFoundException/.test(res.stderr)) {
+          throw new SbxError({ message: `${config.description} has no secret named ${name}` })
+        }
+        throw formatAwsError(["secretsmanager", "get-secret-value"], res.stderr, res.code)
+      }
+      secretString = (JSON.parse(res.stdout) as { SecretString?: string }).SecretString
+    }
     try {
-      const obj = JSON.parse(parsed.SecretString ?? "{}") as unknown
+      const obj = JSON.parse(secretString ?? "{}") as unknown
       if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
         throw new Error("not a JSON object")
       }
@@ -369,10 +875,23 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     }
   }
 
+  const readSecret = (name: string): Promise<Readonly<Record<string, string>>> => {
+    const existing = secretCache.get(name)
+    if (existing) return existing
+    const work = readSecretUncached(name).catch((cause) => {
+      if (secretCache.get(name) === work) secretCache.delete(name)
+      throw cause
+    })
+    secretCache.set(name, work)
+    return work
+  }
+
   const resolveEgressRoutes = async (rules: ReadonlyArray<EgressRule>) => {
+    const uniqueSecrets = [...new Set(rules.map((r) => r.secret).filter((s): s is string => Boolean(s)))]
+    const loaded = new Map(await Promise.all(uniqueSecrets.map(async (s) => [s, await readSecret(s)] as const)))
     const byDomain = new Map<string, Array<readonly [string, string]>>()
     for (const rule of rules) {
-      const values = rule.secret ? await readSecret(rule.secret) : {}
+      const values = rule.secret ? (loaded.get(rule.secret) ?? {}) : {}
       const headers = Object.entries(rule.headers).map(([headerName, rawValue]) => {
         const filled = rawValue.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_, key: string) => {
           if (values[key] === undefined) {
@@ -384,8 +903,8 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
         })
         return [headerName, filled] as const
       })
-      const domain = rule.domain.toLowerCase()
-      byDomain.set(domain, [...(byDomain.get(domain) ?? []), ...headers])
+      const domainName = rule.domain.toLowerCase()
+      byDomain.set(domainName, [...(byDomain.get(domainName) ?? []), ...headers])
     }
     return Object.fromEntries(byDomain)
   }
@@ -394,6 +913,11 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     awsJson,
     awsText,
     accountId,
+    describeCluster,
+    eksToken,
+    describeEcrRepo,
+    hasEcrImage,
+    ecrLoginPassword,
     snapshotBucket,
     hasBucket,
     readSnapshotManifest,

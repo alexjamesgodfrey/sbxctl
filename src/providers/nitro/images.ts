@@ -12,6 +12,8 @@ import type { NitroConfig, NitroTransport } from "./types.ts"
 export interface ImageBuilder {
   /** The image's URI in the registry for `platform` ("linux/arm64"), building and pushing it first if it isn't there. */
   readonly ensure: (spec: ImageSpec, platform: string, announce: (message: string) => void) => Promise<string>
+  /** Read-only check: returns the image URI if already cached in-process or present in ECR, else null. Never runs docker build. */
+  readonly find?: (spec: ImageSpec, platform: string) => Promise<string | null>
 }
 
 export const dockerfileOf = (spec: ImageSpec): string => [`FROM ${spec.prebuilt || spec.base}`, ...orderedSteps(spec).flatMap((s) => s.commands)].join("\n") + "\n"
@@ -21,6 +23,8 @@ export const imageHash = (spec: ImageSpec, platform: string): string => createHa
 
 export const createImageBuilder = (config: NitroConfig, aws: AwsServices, transport: NitroTransport): ImageBuilder => {
   const building = new Map<string, Promise<string>>()
+  const resolved = new Map<string, string>()
+  const loggedIn = new Map<string, Promise<void>>()
   const lastLines = (text: string, count: number) => text.trim().split("\n").slice(-count).join(" | ")
 
   const docker = async (what: string, args: ReadonlyArray<string>, options: { input?: string; timeoutMs: number }) => {
@@ -31,39 +35,56 @@ export const createImageBuilder = (config: NitroConfig, aws: AwsServices, transp
     if (done.code !== 0) throw new SbxError({ message: `docker ${what} failed: ${lastLines(done.stderr, 5) || `exit ${done.code}`}` })
   }
 
-  const build = async (spec: ImageSpec, platform: string, announce: (message: string) => void) => {
-    const { account } = await aws.accountId()
-    const registry = `${account}.dkr.ecr.${config.region}.amazonaws.com`
-    const tag = `sbx-${imageHash(spec, platform)}`
-    const uri = `${registry}/${config.ecrRepo}:${tag}`
-    const there = await aws.awsJson(["ecr", "describe-images", "--repository-name", config.ecrRepo, "--image-ids", `imageTag=${tag}`]).then(
-      () => true,
-      (cause: unknown) => {
-        const message = cause instanceof Error ? cause.message : String(cause)
-        if (/ImageNotFoundException/.test(message)) return false
-        if (/RepositoryNotFoundException/.test(message)) {
-          throw new SbxError({ message: `${config.description} has no ECR repository ${config.ecrRepo}: it is part of the setup (\`sbx doctor\`)` })
-        }
-        throw cause
-      },
-    )
-    if (there) return uri
-    announce(`building the sandbox image on this machine and pushing it to ECR (${tag}; once per image)`)
-    let loggedIn = false
-    const login = async () => {
-      if (loggedIn) return
-      const password = await aws.awsText(["ecr", "get-login-password"])
+  const dockerLogin = (registry: string): Promise<void> => {
+    const existing = loggedIn.get(registry)
+    if (existing) return existing
+    const work = (async () => {
+      const password = await aws.ecrLoginPassword()
       await docker("login", ["login", "--username", "AWS", "--password-stdin", registry], { input: `${password}\n`, timeoutMs: 60_000 })
-      loggedIn = true
+    })().catch((cause) => {
+      if (loggedIn.get(registry) === work) loggedIn.delete(registry)
+      throw cause
+    })
+    loggedIn.set(registry, work)
+    return work
+  }
+
+  const find = async (spec: ImageSpec, platform: string): Promise<string | null> => {
+    if (spec.prebuilt && spec.steps.length === 0) return spec.prebuilt
+    const hash = imageHash(spec, platform)
+    const cached = resolved.get(hash)
+    if (cached) return cached
+    const tag = `sbx-${hash}`
+    const [{ account }, there] = await Promise.all([aws.accountId(), aws.hasEcrImage(config.ecrRepo, tag)])
+    if (!there) return null
+    const uri = `${account}.dkr.ecr.${config.region}.amazonaws.com/${config.ecrRepo}:${tag}`
+    resolved.set(hash, uri)
+    return uri
+  }
+
+  const build = async (spec: ImageSpec, platform: string, announce: (message: string) => void) => {
+    const hash = imageHash(spec, platform)
+    const cached = resolved.get(hash)
+    if (cached) return cached
+    const tag = `sbx-${hash}`
+    const [{ account }, there] = await Promise.all([aws.accountId(), aws.hasEcrImage(config.ecrRepo, tag)])
+    const registry = `${account}.dkr.ecr.${config.region}.amazonaws.com`
+    const uri = `${registry}/${config.ecrRepo}:${tag}`
+    if (there) {
+      resolved.set(hash, uri)
+      return uri
     }
-    if (spec.prebuilt?.includes(".dkr.ecr.")) await login()
+    announce(`building the sandbox image on this machine and pushing it to ECR (${tag}; once per image)`)
+    if (spec.prebuilt?.includes(".dkr.ecr.")) await dockerLogin(registry)
     await docker("build", ["build", "--platform", platform, "-t", uri, "-"], { input: dockerfileOf(spec), timeoutMs: 3_600_000 })
-    await login()
+    await dockerLogin(registry)
     await docker("push", ["push", uri], { timeoutMs: 3_600_000 })
+    resolved.set(hash, uri)
     return uri
   }
 
   return {
+    find,
     ensure: (spec, platform, announce) => {
       if (spec.prebuilt && spec.steps.length === 0) return Promise.resolve(spec.prebuilt)
       const hash = `${platform}:${imageHash(spec, platform)}`

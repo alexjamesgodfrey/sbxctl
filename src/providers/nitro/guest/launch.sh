@@ -28,10 +28,93 @@ if [ "${1:-}" = "--in" ]; then
       exit 70
     fi
     tries=$((tries + 1))
-    [ "$tries" -gt 12000 ] && { echo "sbx: this sandbox's filesystem was never mounted" >&2; exit 70; }
-    sleep 0.05
+    [ "$tries" -gt 60000 ] && { echo "sbx: this sandbox's filesystem was never mounted" >&2; exit 70; }
+    sleep 0.01
   done
   exec chroot "$ROOT" "$@"
+fi
+
+sync_egress_ca() {
+  python3 - "$1" "${2:-}" <<'SBX_SYNC_CA'
+import os, re, subprocess, sys
+
+root = sys.argv[1]
+src = sys.argv[2] if len(sys.argv) > 2 else ""
+trusted = os.path.join(root, "usr", "local", "share", "ca-certificates", "sbx-nitro-egress.crt")
+certs_dir = os.path.join(root, "etc", "ssl", "certs")
+bundle = os.path.join(certs_dir, "ca-certificates.crt")
+pem_link = os.path.join(certs_dir, "sbx-nitro-egress.pem")
+
+if not os.path.isfile(bundle):
+    sys.exit(1)
+
+old_pem = ""
+if os.path.isfile(trusted):
+    with open(trusted, "r", encoding="utf-8", errors="ignore") as f:
+        old_pem = f.read().strip()
+
+new_pem = ""
+if src and os.path.isfile(src):
+    with open(src, "r", encoding="utf-8") as f:
+        new_pem = f.read().strip()
+
+with open(bundle, "r", encoding="utf-8", errors="ignore") as f:
+    text = f.read()
+
+cleaned = re.sub(r"\n?# BEGIN sbx-nitro-egress\r?\n.*?# END sbx-nitro-egress\r?\n?", "\n", text, flags=re.S)
+if old_pem:
+    cleaned = cleaned.replace(old_pem + "\n", "").replace(old_pem, "")
+cleaned = cleaned.rstrip("\n")
+cleaned = (cleaned + "\n") if cleaned else ""
+
+for entry in os.listdir(certs_dir):
+    p = os.path.join(certs_dir, entry)
+    if os.path.islink(p):
+        try:
+            target = os.readlink(p)
+        except OSError:
+            continue
+        if target == "sbx-nitro-egress.pem" or target.endswith("/sbx-nitro-egress.pem"):
+            os.unlink(p)
+
+if new_pem:
+    tdir = os.path.dirname(trusted)
+    os.makedirs(tdir, exist_ok=True)
+    tmp_t = os.path.join(tdir, f".sbx-nitro-egress.{os.getpid()}.tmp")
+    with open(tmp_t, "w", encoding="utf-8") as f:
+        f.write(new_pem + "\n")
+    os.chmod(tmp_t, 0o644)
+    os.replace(tmp_t, trusted)
+
+    h = subprocess.run(["openssl", "x509", "-noout", "-subject_hash", "-in", trusted], check=True, capture_output=True, text=True).stdout.strip()
+    if not h:
+        sys.exit(1)
+    if os.path.lexists(pem_link):
+        os.unlink(pem_link)
+    os.symlink(os.path.relpath(trusted, certs_dir), pem_link)
+    n = 0
+    while os.path.lexists(os.path.join(certs_dir, f"{h}.{n}")):
+        n += 1
+    os.symlink("sbx-nitro-egress.pem", os.path.join(certs_dir, f"{h}.{n}"))
+    cleaned += f"\n# BEGIN sbx-nitro-egress\n{new_pem}\n# END sbx-nitro-egress\n"
+else:
+    if os.path.lexists(trusted):
+        os.unlink(trusted)
+    if os.path.lexists(pem_link):
+        os.unlink(pem_link)
+
+tmp_b = os.path.join(certs_dir, f".ca-certificates.{os.getpid()}.tmp")
+with open(tmp_b, "w", encoding="utf-8") as f:
+    f.write(cleaned)
+os.chmod(tmp_b, 0o644)
+os.replace(tmp_b, bundle)
+SBX_SYNC_CA
+}
+
+if [ "${1:-}" = "--sync-ca" ]; then
+  shift
+  sync_egress_ca "${1:?missing root}" "${2:-}"
+  exit $?
 fi
 
 die() {
@@ -292,8 +375,8 @@ if [ -s /run/sbx-nitro/restore.json ]; then
   t_health=$(_sbx_now_ms)
   until _sbx_http_health "${snap_url}/health"; do
     health_tries=$((health_tries + 1))
-    [ "$health_tries" -gt 900 ] && die "snapshot sidecar did not become ready"
-    sleep 0.1
+    [ "$health_tries" -gt 3600 ] && die "snapshot sidecar did not become ready"
+    sleep 0.05
   done
   health_wait_ms=$(( $(_sbx_now_ms) - t_health ))
   t_restore=$(_sbx_now_ms)
@@ -309,8 +392,8 @@ elif [ -s /run/sbx-nitro/restore-compression ]; then
   t_health=$(_sbx_now_ms)
   until _sbx_http_health "${snap_url}/health"; do
     health_tries=$((health_tries + 1))
-    [ "$health_tries" -gt 900 ] && die "snapshot sidecar did not become ready"
-    sleep 0.1
+    [ "$health_tries" -gt 3600 ] && die "snapshot sidecar did not become ready"
+    sleep 0.05
   done
   health_wait_ms=$(( $(_sbx_now_ms) - t_health ))
   t_restore=$(_sbx_now_ms)
@@ -341,12 +424,16 @@ mkdir -p "$ROOT/var/lib/docker" && mount --bind "$DISK/docker" "$ROOT/var/lib/do
 
 # The egress proxy's certificate for this boot, never its key. One from an earlier boot goes.
 trusted="$ROOT/usr/local/share/ca-certificates/sbx-nitro-egress.crt"
-if [ -s /run/sbx-nitro/egress-ca.crt ]; then
-  mkdir -p "${trusted%/*}" && cp /run/sbx-nitro/egress-ca.crt "$trusted"
-  chroot "$ROOT" update-ca-certificates >/dev/null 2>&1 || true
-elif [ -e "$trusted" ]; then
-  rm -f "$trusted"
-  chroot "$ROOT" update-ca-certificates --fresh >/dev/null 2>&1 || true
+if [ -s /run/sbx-nitro/egress-ca.crt ] || [ -e "$trusted" ]; then
+  if ! sync_egress_ca "$ROOT" /run/sbx-nitro/egress-ca.crt 2>/dev/null; then
+    if [ -s /run/sbx-nitro/egress-ca.crt ]; then
+      mkdir -p "${trusted%/*}" && cp /run/sbx-nitro/egress-ca.crt "$trusted"
+      chroot "$ROOT" update-ca-certificates >/dev/null 2>&1 || true
+    elif [ -e "$trusted" ]; then
+      rm -f "$trusted"
+      chroot "$ROOT" update-ca-certificates --fresh >/dev/null 2>&1 || true
+    fi
+  fi
 fi
 
 # The sidecars, and the domains the egress proxy answers for, by name.

@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # A person's account: made the first time they connect, brought up to date each time after.
-#   person.sh USER            stdin: their public key, then their git name, then their email
-#   person.sh USER --refresh  only what other plugins add (on every boot)
+#   person.sh USER [--account-only]  stdin: their public key, then their git name, then their email
+#   person.sh USER --refresh         only what other plugins add (on every boot)
 # Everyone with an account may use sudo: the account is for knowing who did what, not to keep
 # people apart. Plugins add steps of their own in /run/sbx/person.d/*.sh, which get $person.
 set -euo pipefail
 person=$1
+mode=${2:-}
 [[ "$person" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && [ "$person" != root ] || { echo "not an account name: $person" >&2; exit 2; }
 home=$(getent passwd "$person" | cut -d: -f6 || true)
-if [ "${2:-}" != --refresh ]; then
+if [ "$mode" != --refresh ]; then
   IFS= read -r key; IFS= read -r name || true; IFS= read -r email || true
   [[ "$key" =~ ^ssh-(ed25519|rsa)\ [A-Za-z0-9+/=]+ ]] || { echo "not a public key" >&2; exit 2; }
   getent group sbx >/dev/null || groupadd sbx
@@ -17,19 +18,42 @@ if [ "${2:-}" != --refresh ]; then
     home=$(getent passwd "$person" | cut -d: -f6)
     echo "[sbx] made an account for $person"
   fi
-  usermod -aG sbx "$person"
-  getent group docker >/dev/null && usermod -aG docker "$person"
-  echo "$person ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/sbx-$person" && chmod 440 "/etc/sudoers.d/sbx-$person"
-  install -d -m 700 -o "$person" -g "$person" "$home/.ssh"
-  touch "$home/.ssh/authorized_keys"
-  grep -qxF "$key" "$home/.ssh/authorized_keys" || echo "$key" >> "$home/.ssh/authorized_keys"
-  chown "$person:$person" "$home/.ssh/authorized_keys" && chmod 600 "$home/.ssh/authorized_keys"
-  if [ -n "$name" ]; then sudo -u "$person" git config --global user.name "$name"; fi
-  if [ -n "$email" ]; then sudo -u "$person" git config --global user.email "$email"; fi
-  sudo -u "$person" git config --global --replace-all safe.directory '*'
+  groups_of=" $(id -nG "$person" 2>/dev/null || true) "
+  case "$groups_of" in *" sbx "*) ;; *) usermod -aG sbx "$person" ;; esac
+  if getent group docker >/dev/null; then
+    case "$groups_of" in *" docker "*) ;; *) usermod -aG docker "$person" ;; esac
+  fi
+  [ -f "/etc/sudoers.d/sbx-$person" ] || { echo "$person ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/sbx-$person" && chmod 440 "/etc/sudoers.d/sbx-$person"; }
+  [ -d "$home/.ssh" ] || install -d -m 700 -o "$person" -g "$person" "$home/.ssh"
+  if [ ! -f "$home/.ssh/authorized_keys" ]; then
+    printf '%s\n' "$key" > "$home/.ssh/authorized_keys"
+    chown "$person:$person" "$home/.ssh/authorized_keys" && chmod 600 "$home/.ssh/authorized_keys"
+  elif ! grep -qxF "$key" "$home/.ssh/authorized_keys"; then
+    printf '%s\n' "$key" >> "$home/.ssh/authorized_keys"
+    chown "$person:$person" "$home/.ssh/authorized_keys" && chmod 600 "$home/.ssh/authorized_keys"
+  fi
+  gitconfig="$home/.gitconfig"
+  git_cur=$([ -f "$gitconfig" ] && git config --file "$gitconfig" --list 2>/dev/null || true)
+  git_changed=0
+  if [ -n "$name" ] && ! printf '%s\n' "$git_cur" | grep -qxF "user.name=$name"; then
+    git config --file "$gitconfig" user.name "$name"
+    git_changed=1
+  fi
+  if [ -n "$email" ] && ! printf '%s\n' "$git_cur" | grep -qxF "user.email=$email"; then
+    git config --file "$gitconfig" user.email "$email"
+    git_changed=1
+  fi
+  if ! printf '%s\n' "$git_cur" | grep -qxF "safe.directory=*"; then
+    git config --file "$gitconfig" --replace-all safe.directory '*'
+    git_changed=1
+  fi
+  if [ "$git_changed" -eq 1 ] && [ -f "$gitconfig" ]; then
+    chown "$person:$person" "$gitconfig" && chmod 644 "$gitconfig"
+  fi
   grep -q 'umask 002' "$home/.profile" 2>/dev/null || echo 'umask 002' >> "$home/.profile"
   grep -q 'SBX_WORKDIR' "$home/.bashrc" 2>/dev/null || echo '[ "$PWD" = "$HOME" ] && [ -n "${SBX_WORKDIR:-}" ] && cd "$SBX_WORKDIR"' >> "$home/.bashrc"
 fi
+if [ "$mode" = --account-only ]; then exit 0; fi
 [ -n "$home" ] || exit 0
 mkdir -p /run/sbx/ssh/people
 for step in /run/sbx/person.d/*.sh; do

@@ -354,7 +354,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     const pendingToken = preTokens.get(name)
     preTokens.delete(name)
     if (!alreadyStarted && !forwarderPid(name)) {
-      const made = pendingToken ? await pendingToken : await mintToken(instance)
+      const made = ctx.provider.ephemeralConnectTokens ? null : (pendingToken ? await pendingToken : await mintToken(instance))
       if (made) writeJson(tokenPath(name), cachedToken(instance.id, made))
       start(ctx.profile.name, name, args, proxyCommand(ctx.profile.name, name, false))
     }
@@ -653,7 +653,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         { path: "/run/sbx/ssh/relay.py", content: relay },
         { path: "/run/sbx/ssh/person.sh", content: person, mode: "700" },
       ]
-      if (!ctx.planning && ctx.sandbox.firstBoot) {
+      if (!ctx.planning && !ctx.sandbox.unattended) {
         const { key, gitName, gitEmail } = entrant(ctx)
         if (key) {
           files.push({ path: "/run/sbx/ssh/init-person", content: `${user}\n${key}\n${gitName}\n${gitEmail}\n`, mode: "600" })
@@ -679,7 +679,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     bootEvent: async (ctx, instance, event) => {
       const { name } = ctx.sandbox
       if (event === "created") {
-        if (!forwarderPid(name) && !preTokens.has(name)) preTokens.set(name, mintToken(instance))
+        if (!ctx.provider.ephemeralConnectTokens && !forwarderPid(name) && !preTokens.has(name)) preTokens.set(name, mintToken(instance))
         if (!createdPrep.has(name)) createdPrep.set(name, prepareHost(ctx, name))
         await createdPrep.get(name)
         return
@@ -691,7 +691,7 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
           preTokens.delete(name)
           const [allocation, tok] = await Promise.all([
             createdPrep.get(name) ?? prepareHost(ctx, name),
-            pendingToken ? pendingToken : mintToken(instance),
+            ctx.provider.ephemeralConnectTokens ? Promise.resolve(null) : (pendingToken ?? mintToken(instance)),
           ])
           createdPrep.delete(name)
           if (tok) writeJson(tokenPath(name), cachedToken(instance.id, tok))

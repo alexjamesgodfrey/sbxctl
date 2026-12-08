@@ -498,6 +498,44 @@ describe("uploadCompact", () => {
       proc.kill("SIGKILL")
     }
   })
+
+  test("watch: true streams /run/sbx/t3-pair-url without shell forks and removes the file", async () => {
+    const root = newRoot()
+    const script = uploadCompact(files({ [`${root}/a.txt`]: ["ok\n", "600"] }), { flag: `${root}/go-0a1b2c`, watch: true })
+    const moved = script
+      .replace("rm -rf /run/sbx/* 2>/dev/null || true", `rm -rf '${root}'/* 2>/dev/null || true`)
+      .replace("mkdir -p /run/sbx", `mkdir -p '${root}'`)
+      .replaceAll("/run/sbx/events", `${root}/events`)
+      .replaceAll("/run/sbx/t3-pair-url", `${root}/t3-pair-url`)
+      .replaceAll("/run/sbx/state", `${root}/state`)
+    const proc = spawn("bash", ["-s"], { stdio: ["pipe", "pipe", "pipe"] })
+    let stdout = ""
+    let stderr = ""
+    let ended = false
+    let look = () => {}
+    proc.stdout.on("data", (chunk) => ((stdout += String(chunk)), look()))
+    proc.stderr.on("data", (chunk) => (stderr += String(chunk)))
+    const exit = new Promise<number | null>((resolve) => proc.once("close", (code) => ((ended = true), look(), resolve(code))))
+    const printed = (line: string) =>
+      new Promise<void>((resolve, reject) => {
+        look = () => {
+          if (stdout.split("\n").includes(line)) resolve()
+          else if (ended) reject(new Error(`the watcher ended without printing ${line}: ${JSON.stringify(stdout)} ${stderr}`))
+        }
+        look()
+      })
+    try {
+      proc.stdin.end(moved)
+      await printed("__SBX_UPLOADED__")
+      writeFileSync(`${root}/t3-pair-url`, "http://127.0.0.1:37730/pair#token=abc\n")
+      await printed("E:t3:pair-url:http://127.0.0.1:37730/pair#token=abc")
+      expect(existsSync(`${root}/t3-pair-url`)).toBe(false)
+      writeFileSync(`${root}/state`, "ready\n")
+      expect({ code: await exit, stderr }).toEqual({ code: 0, stderr: "" })
+    } finally {
+      proc.kill("SIGKILL")
+    }
+  })
 })
 
 describe("parallel boot steps and background pids in runner.sh", () => {

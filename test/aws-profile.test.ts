@@ -134,6 +134,11 @@ describe("sbx config aws-profile", () => {
 })
 
 describe("what signs in with it", () => {
+  type DoctorJson = {
+    findings: Array<{ label: string; fix?: string }>
+    otherProviders?: Array<{ name: string; findings: Array<{ label: string; fix?: string }> }>
+  }
+
   test("every AWS sign-in of every profile: the provider's token, the list of sandboxes, the cluster", () => {
     const { sbx, calls } = machine(`aws_profile = "acme"\n${WORK}`)
     const doctor = sbx(["doctor", "-p", "work", "--json"])
@@ -142,8 +147,9 @@ describe("what signs in with it", () => {
     expect(made.length).toBeGreaterThanOrEqual(3)
     for (const call of made) expect(call).toContain("--profile acme")
     expect(made.some((call) => call.startsWith("secretsmanager get-secret-value"))).toBe(true)
-    expect(made.some((call) => call.startsWith("sts get-caller-identity"))).toBe(true)
-    expect(made.some((call) => call.startsWith("configure export-credentials"))).toBe(true)
+    expect(made.filter((call) => call.startsWith("configure export-credentials")).length).toBeGreaterThanOrEqual(2)
+    const parsedDoctor = JSON.parse(doctor.stdout) as DoctorJson
+    expect(parsedDoctor.otherProviders?.find((p) => p.name === "nitro")?.findings[0]?.fix).toContain("--profile acme")
     // What to do about it names the sign-in that was used, and how to name another once.
     expect(doctor.stdout).toContain("aws sso login --profile acme")
     expect(doctor.stdout).toContain("sbx config aws-profile <yours>")
@@ -164,13 +170,17 @@ describe("what signs in with it", () => {
 
   test("a profile that names its own keeps it, for that part of it", () => {
     const { sbx, calls } = machine(`aws_profile = "acme"\n${WORK}[profiles.work.secrets]\nprofile = "tokens"\n`)
-    sbx(["doctor", "-p", "work", "--json"])
+    const doctor = sbx(["doctor", "-p", "work", "--json"])
     const made = calls()
     // The secret, and the list of sandboxes, which follows the secret provider's sign-in.
     expect(made.find((call) => call.startsWith("secretsmanager"))).toContain("--profile tokens")
-    expect(made.find((call) => call.startsWith("configure export-credentials"))).toContain("--profile tokens")
+    const exports = made.filter((call) => call.startsWith("configure export-credentials"))
+    expect(exports.some((call) => call.includes("--profile tokens"))).toBe(true)
     // The cluster names none: yours for every profile.
-    expect(made.find((call) => call.startsWith("sts"))).toContain("--profile acme")
+    expect(exports.some((call) => call.includes("--profile acme"))).toBe(true)
+    const parsedDoctor = JSON.parse(doctor.stdout) as DoctorJson
+    expect(parsedDoctor.findings.find((f) => f.label.startsWith("shared:"))?.fix).toContain("--profile tokens")
+    expect(parsedDoctor.otherProviders?.find((p) => p.name === "nitro")?.findings[0]?.fix).toContain("--profile acme")
     expect(settings(sbx, "work")).toMatchObject({ "secrets.profile": '"tokens" (yours)', "nitro.aws_profile": '"acme" (your aws_profile)' })
   })
 

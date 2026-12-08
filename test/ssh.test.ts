@@ -88,7 +88,9 @@ describe("the ssh plugin", () => {
     expect(plugin).toMatchObject({ id: "ssh", kind: "network", requires: ["connectTokens"] })
     const guest = (await plugin.guest!(context())) as GuestContribution
     expect(guest.env).toEqual({ SBX_NETWORK: "ssh", SBX_SSH_RELAY_PORT: "2300", SBX_PORTS: "", SBX_LENDS: "" })
-    expect(guest.files!.map((f) => f.path)).toEqual(["/run/sbx/ssh/relay.py", "/run/sbx/ssh/person.sh"])
+    expect(guest.files!.map((f) => f.path)).toEqual(["/run/sbx/ssh/relay.py", "/run/sbx/ssh/person.sh", "/run/sbx/ssh/init-person"])
+    const unattendedGuest = (await plugin.guest!({ ...context(), sandbox: { ...context().sandbox, unattended: true } })) as GuestContribution
+    expect(unattendedGuest.files!.map((f) => f.path)).toEqual(["/run/sbx/ssh/relay.py", "/run/sbx/ssh/person.sh"])
     expect(guest.steps).toEqual([expect.objectContaining({ kind: "boot", order: 21, name: "ssh" })])
     // A published port is watched for use: a browser on it keeps the sandbox awake.
     const withPorts = (await plugin.guest!(context({ ports: [{ name: "auth", port: 3010 }] }))) as GuestContribution
@@ -175,6 +177,78 @@ describe("the ssh plugin", () => {
     expect(calls).toHaveLength(0)
   })
 
+  test("interactive wake embeds init-person and skips person.sh exec in ready(), whereas unattended wake omits it", async () => {
+    const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+    const wakeCtx = context()
+    plugin.register!(wakeCtx)
+    const wakeGuest = (await plugin.guest!(wakeCtx)) as GuestContribution
+    expect(wakeGuest.files!.some((f) => f.path === "/run/sbx/ssh/init-person")).toBe(true)
+
+    const calls: Call[] = []
+    await plugin.ready!(wakeCtx, instance(calls), { pair: false, open: true })
+    expect(calls).toHaveLength(0)
+
+    const unattendedPlugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+    const unattendedCtx = { ...context({ name: "bg" }), sandbox: { ...context({ name: "bg" }).sandbox, unattended: true } }
+    unattendedPlugin.register!(unattendedCtx)
+    const unattendedGuest = (await unattendedPlugin.guest!(unattendedCtx)) as GuestContribution
+    expect(unattendedGuest.files!.some((f) => f.path === "/run/sbx/ssh/init-person")).toBe(false)
+  })
+
+  test("person.sh configures git without sudo, skips unchanged wake updates, and supports --account-only", async () => {
+    const { spawnSync } = await import("node:child_process")
+    const dir = mkdtempSync(join(tmpdir(), "sbx-person-sh-"))
+    try {
+      const bin = join(dir, "bin")
+      const aliceHome = join(dir, "alice")
+      const etcDir = join(dir, "etc")
+      mkdirSync(bin, { recursive: true })
+      mkdirSync(aliceHome, { recursive: true })
+      mkdirSync(join(etcDir, "sudoers.d"), { recursive: true })
+      const log = join(dir, "calls.log")
+      const personScript = readFileSync(join(import.meta.dir, "../src/plugins/ssh/guest/person.sh"), "utf8")
+        .replaceAll("/etc/sudoers.d", join(etcDir, "sudoers.d"))
+        .replaceAll("/run/sbx/ssh/people", join(dir, "people"))
+        .replaceAll("/run/sbx/ssh/environment", join(dir, "ssh-env"))
+        .replaceAll("/run/sbx/person.d", join(dir, "person.d"))
+      const scriptPath = join(dir, "person.sh")
+      writeFileSync(scriptPath, personScript, { mode: 0o755 })
+      writeFileSync(join(dir, "ssh-env"), "FOO=bar\n")
+      mkdirSync(join(dir, "person.d"), { recursive: true })
+      writeFileSync(join(dir, "person.d/01-test.sh"), `mkdir -p ${join(dir, "people")}; echo 'FROM_STEP=1' >> ${join(dir, "people")}/"$person".env\n`)
+
+      const stub = (name: string, body: string) => writeFileSync(join(bin, name), `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 })
+      stub("sudo", `echo "sudo $*" >> ${log}; exit 99`)
+      stub("getent", `if [ "$1" = passwd ]; then echo "alice:x:1000:1000::${aliceHome}:/bin/bash"; elif [ "$1" = group ] && [ "$2" = sbx ]; then echo "sbx:x:1001:alice"; else exit 2; fi`)
+      stub("id", `echo "alice sbx"`)
+      stub("usermod", `echo "usermod $*" >> ${log}`)
+      stub("chown", `echo "chown $*" >> ${log}`)
+      stub("install", 'mkdir -p "${@: -1}"')
+
+      const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` }
+      const pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForPersonShOnly alice@host"
+
+      // --account-only creates authorized_keys and .gitconfig without running person.d or writing .ssh/environment.
+      const r1 = spawnSync("bash", [scriptPath, "alice", "--account-only"], { input: `${pub}\nAlice Example\nalice@example.com\n`, env, encoding: "utf8" })
+      expect({ status: r1.status, stderr: r1.stderr }).toEqual({ status: 0, stderr: "" })
+      expect(readFileSync(join(aliceHome, ".ssh/authorized_keys"), "utf8").trim()).toBe(pub)
+      expect(readFileSync(join(aliceHome, ".gitconfig"), "utf8")).toContain("Alice Example")
+      expect(readFileSync(join(aliceHome, ".gitconfig"), "utf8")).toContain("directory = *")
+      expect(existsSync(join(aliceHome, ".ssh/environment"))).toBe(false)
+      expect(readFileSync(log, "utf8")).not.toContain("sudo")
+      expect(readFileSync(log, "utf8")).not.toContain("usermod")
+
+      // Full run on wake is idempotent and runs person.d + writes .ssh/environment.
+      const r2 = spawnSync("bash", [scriptPath, "alice"], { input: `${pub}\nAlice Example\nalice@example.com\n`, env, encoding: "utf8" })
+      expect({ status: r2.status, stderr: r2.stderr }).toEqual({ status: 0, stderr: "" })
+      const sshEnv = readFileSync(join(aliceHome, ".ssh/environment"), "utf8")
+      expect(sshEnv).toContain("FOO=bar")
+      expect(sshEnv).toContain("FROM_STEP=1")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("bootEvent('created') + bootEvent('ssh:ready') starts forwarder early without duplicating in ready()", async () => {
     const started: Array<{ profile: string; sandbox: string; args?: string[]; proxy?: string }> = []
     const plugin = ssh({}, { startForwarder: (profile, sandbox, args, proxy) => void started.push({ profile, sandbox, args, proxy }), reachable: async () => true })
@@ -246,8 +320,13 @@ describe("the ssh plugin", () => {
     expect(step.script.startsWith("# sbx-parallel")).toBe(false)
     expect(step.order).toBeLessThan(25)
     const umask = step.script.indexOf("\numask 002\n")
+    const websockets = step.script.indexOf("websockets")
+    const relay = step.script.indexOf("python3 /run/sbx/ssh/relay.py")
+    const sshd = step.script.indexOf("/usr/sbin/sshd")
     expect(umask).toBeGreaterThan(-1)
-    expect(step.script.indexOf("/usr/sbin/sshd")).toBeGreaterThan(umask)
+    expect(websockets).toBeGreaterThan(umask)
+    expect(relay).toBeGreaterThan(websockets)
+    expect(sshd).toBeGreaterThan(relay)
     // People's sessions get theirs from PAM, and /work is shared again whenever a boot finds it is not.
     expect(step.script).toContain("pam_umask.so umask=002")
     expect(step.script).toContain("if [ ! -g /work ]; then")
@@ -650,5 +729,41 @@ describe("sbx ssh --no-wake", () => {
     const woken = await run({}, false)
     expect(woken.asked).toEqual([{ wake: true, admit: true }])
     expect(woken.code).toBe("api did not wake")
+  })
+})
+
+describe("ephemeralConnectTokens providers (such as Nitro)", () => {
+  test("skip pre-minting connectToken during bootEvent and ready while still writing ssh config and starting forwarder", async () => {
+    const prevRepo = process.env.SBX_REPO
+    process.env.SBX_REPO = "off"
+    try {
+      const started: Array<{ profile: string; sandbox: string; args?: string[]; proxy?: string }> = []
+      const plugin = ssh({}, { startForwarder: (profile, sandbox, args, proxy) => void started.push({ profile, sandbox, args, proxy }), reachable: async () => true })
+      const baseCtx = context()
+      const ephCtx: SandboxContext = {
+        ...baseCtx,
+        provider: { ...baseCtx.provider, ephemeralConnectTokens: true },
+        sandbox: { ...baseCtx.sandbox, firstBoot: true },
+      }
+      plugin.register!(ephCtx)
+      await plugin.guest!(ephCtx)
+
+      let tokens = 0
+      const inst: Instance = {
+        ...instance(),
+        connectToken: async () => (tokens++, { url: "http://127.0.0.1:40001", token: "port-forward" }),
+      }
+      await plugin.bootEvent!(ephCtx, inst, "created", { pair: true, open: false })
+      await plugin.bootEvent!(ephCtx, inst, "ssh:ready", { pair: true, open: false })
+      await plugin.ready!(ephCtx, inst, { pair: true, open: false })
+
+      expect(tokens).toBe(0)
+      expect(started).toHaveLength(1)
+      expect(existsSync(paths.tokenPath("api"))).toBe(false)
+      expect(readFileSync(paths.configPath(), "utf8")).toContain(`Host ${hostAlias("api")}\n`)
+    } finally {
+      if (prevRepo === undefined) delete process.env.SBX_REPO
+      else process.env.SBX_REPO = prevRepo
+    }
   })
 })

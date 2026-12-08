@@ -8,7 +8,7 @@
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { Effect, Layer } from "effect"
-import { AlreadyExistsError, App, InvalidError, ModalClient, NotFoundError, OutboundPolicy, OutboundRoute, SnapshotCreationError, type Image, type Sandbox, type Volume } from "modal"
+import type { App, Image, ModalClient, OutboundRoute, Sandbox, Volume } from "modal"
 import { parse as parseToml } from "smol-toml"
 import { orderedSteps } from "../../core/image.ts"
 import type { Capability, ExecResult, ImageSpec, VolumeMountSpec } from "../../core/plugin.ts"
@@ -43,8 +43,9 @@ const CAPABILITIES: ReadonlySet<Capability> = new Set([
 export const mountVolumes = async (
   volumes: { readonly fromName: (name: string, params?: { createIfMissing?: boolean; version?: 1 | 2 }) => Promise<Volume> },
   mounts: ReadonlyArray<VolumeMountSpec>,
-): Promise<Record<string, Volume>> =>
-  Object.fromEntries(
+): Promise<Record<string, Volume>> => {
+  const { NotFoundError } = await loadModal()
+  return Object.fromEntries(
     await Promise.all(
       mounts.map(async (mount) => {
         let volume: Volume
@@ -59,8 +60,19 @@ export const mountVolumes = async (
       }),
     ),
   )
+}
 const OVERWRITE_IF_EXISTS = 3 // ObjectCreationType.CREATE_OVERWRITE_IF_EXISTS
 const decoder = new TextDecoder("utf-8", { fatal: false }) // tools can emit invalid UTF-8
+
+type ModalSdk = typeof import("modal")
+let modalSdkPromise: Promise<ModalSdk> | undefined
+let modalSdk: ModalSdk | undefined
+const loadModal = async (): Promise<ModalSdk> => {
+  if (modalSdk) return modalSdk
+  modalSdkPromise ??= import("modal")
+  modalSdk = await modalSdkPromise
+  return modalSdk
+}
 
 export const credentials = (profile: string) => {
   let config: Record<string, any>
@@ -156,7 +168,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
       const close = (client: Promise<ModalClient> | undefined) => void client?.then((c) => c.close(), () => {})
       const client = () => {
         if (made) return made
-        const making: Promise<ModalClient> = token().then((found) => new ModalClient({ ...found, environment }))
+        const making: Promise<ModalClient> = Promise.all([token(), loadModal()]).then(([found, sdk]) => new sdk.ModalClient({ ...found, environment }))
         // A token that couldn't be read isn't kept: signing in and trying again must work.
         making.catch(() => made === making && (made = undefined))
         return (made = making)
@@ -354,6 +366,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
           Effect.tryPromise({
             try: async () => {
               const { spec } = request
+              const { OutboundPolicy, OutboundRoute } = await loadModal()
               const slow = setTimeout(() => announceBuild("building the image (the first build takes several minutes)"), 5000)
               let appResolved: Awaited<ReturnType<ModalClient["apps"]["fromName"]>>
               let image: Image
@@ -430,7 +443,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
             },
             catch: (cause) => {
               resetOnAuthError(cause)
-              return cause instanceof AlreadyExistsError ? new NameInUse({ name: request.name }) : new SbxError({ message: `Modal create: ${message(cause)}`, cause })
+              return modalSdk && cause instanceof modalSdk.AlreadyExistsError ? new NameInUse({ name: request.name }) : new SbxError({ message: `Modal create: ${message(cause)}`, cause })
             },
           }),
 
@@ -447,6 +460,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
 
         exitSnapshot: (id, { waitSeconds }) =>
           attempt("exit snapshot", async (): Promise<ExitSnapshot> => {
+            const { InvalidError, NotFoundError, SnapshotCreationError } = await loadModal()
             let image: Image
             try {
               image = await (await (await client()).sandboxes.fromId(id)).experimentalGetExitSnapshot({ timeoutMs: waitSeconds * 1000 })
@@ -467,6 +481,7 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
 
         discardExitSnapshot: (id) =>
           attempt("discard exit snapshot", async () => {
+            const { InvalidError, NotFoundError, SnapshotCreationError } = await loadModal()
             let image: Image
             try {
               image = await (await (await client()).sandboxes.fromId(id)).experimentalGetExitSnapshot({ timeoutMs: 0 })
@@ -480,13 +495,14 @@ export const modal = (options: ModalOptions): ProviderDefinition => {
         hasSecret: (name) =>
           Effect.tryPromise({
             try: async () => {
+              await loadModal()
               await (await client()).secrets.fromName(name)
               return true
             },
             catch: (cause) => (resetOnAuthError(cause), cause),
           }).pipe(
             Effect.catch((cause) =>
-              cause instanceof NotFoundError ? Effect.succeed(false) : Effect.fail(new SbxError({ message: `Modal secret ${name}: ${message(cause)}`, cause })),
+              modalSdk && cause instanceof modalSdk.NotFoundError ? Effect.succeed(false) : Effect.fail(new SbxError({ message: `Modal secret ${name}: ${message(cause)}`, cause })),
             ),
           ),
 
