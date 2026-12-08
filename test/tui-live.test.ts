@@ -55,7 +55,10 @@ describe("reading a sandbox", () => {
   test("with nothing there to read, every part is absent and the script still answers", () => {
     const stdout = inspect(sandbox())
     expect(stdout.trim().split("\n")).toHaveLength(1)
-    expect(parseInspect(stdout)).toEqual({ boot: null, setup: null, threads: null, containers: null })
+    // The script runs with this machine's /usr/bin, which may have Docker (a CI runner does):
+    // then it says which containers run here, where a sandbox without Docker says none can be read.
+    const hasDocker = spawnSync("bash", ["-c", "command -v docker"], { env: { PATH: "/usr/bin:/bin" } }).status === 0
+    expect(parseInspect(stdout)).toEqual({ boot: null, setup: null, threads: null, containers: hasDocker ? expect.any(Array) : null })
   })
 
   test("reads the boot's state, the last setup, T3's threads and the containers", () => {

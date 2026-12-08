@@ -822,6 +822,19 @@ describe("the Codex app", () => {
 })
 
 describe("co-authors", () => {
+  test("[start]: a command the sandbox runs on every wake; [sandbox] fresh starts every wake from the image", () => {
+    expect(ids(root(BASE).profile("a"))).not.toContain("start")
+    expect(root(BASE).profile("a").settings.fresh).toBeUndefined()
+    const job = root(BASE + '[profiles.a.start]\ncommand = ".sbxctl/jobs/nightly.sh"\ntimeout_minutes = 30\n[profiles.a.sandbox]\nfresh = true\n').profile("a")
+    expect(ids(job)).toContain("start")
+    expect(job.settings.fresh).toBe(true)
+    // Its results go where the profile keeps what outlasts its sandboxes, with or without [sessions].
+    expect(ids(root(BASE + '[profiles.a.start]\ncommand = "true"\n[profiles.a.knowledge]\nbackend = "s3"\nbucket = "team-knowledge"\n').profile("a"))).toContain("start")
+    expect(refusal(() => root(BASE + '[profiles.a.start]\ncommand = "true"\n[profiles.a.knowledge]\nbackend = "efs"\n').profile("a"))).toContain('[knowledge] backend is "local"')
+    expect(refusal(() => root(BASE + '[profiles.a.start]\ncommand = "true"\ntimeout_minutes = -5\n').profile("a"))).toContain("[start] timeout_minutes is a number of minutes")
+    expect(refusal(() => root(BASE + "[profiles.a.start]\ncommand = 5\n").profile("a"))).toContain("[start] command is a shell command line")
+  })
+
   test("[sessions]: off unless turned on, kept in the profile's knowledge store, a directory unless said otherwise", () => {
     expect(ids(root(BASE).profile("a"))).not.toContain("sessions")
     expect(ids(root(BASE + "[profiles.a.sessions]\nenabled = true\n").profile("a"))).toContain("sessions")

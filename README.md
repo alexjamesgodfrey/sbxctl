@@ -115,6 +115,7 @@ The built-in ones:
 | t3 | client | the T3 server, pairing with T3 Code, first-boot threads, transcripts | `[t3] enabled` (on); `app = false` leaves your T3 Code alone; `[sandbox] t3_version` | `t3({ app })` | |
 | rex | client | the Rex server, the host in Rex.app, the first-boot layout, repo panes | `[rex] enabled` (on) | `rex()` | |
 | codex-app | client | each sandbox as a remote connection in [the Codex desktop app](#the-codex-app) on your machine, its repos as project folders; nothing of it is in the sandbox | `[codex_app] enabled = true` | `codexApp()` | the ssh network, and the codex plugin |
+| start | core | [a command the sandbox runs by itself](#a-start-command) on every wake, how it ended, and what it left: with a wake schedule, a job | `[start] command`, `timeout_minutes` | `start({ command, timeoutMinutes, store })` | |
 | sleep | core | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | |
 
 A plugin that needs something the profile's provider can't do is refused by name as soon as the profile
@@ -715,7 +716,7 @@ starts a new one from the latest snapshot.
 
 | command | what happens |
 | --- | --- |
-| `sbx up NAME [-p P] [--repo URL] [--branch B] [--provider X] [--tag KEY=VALUE] [--wait-setup]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app. `--provider`: which of the profile's [providers](#providers) it is made on, for a profile with several. `--tag` (as often as needed): a tag to set on it, as `sbx tag` does. `--wait-setup`: wait for setup scripts to finish (and fail if one exits non-zero) |
+| `sbx up NAME [-p P] [--repo URL] [--branch B] [--provider X] [--tag KEY=VALUE] [--wait-setup] [--no-start]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app. `--provider`: which of the profile's [providers](#providers) it is made on, for a profile with several. `--tag` (as often as needed): a tag to set on it, as `sbx tag` does. `--wait-setup`: wait for setup scripts to finish (and fail if one exits non-zero). `--no-start`: do not run the profile's [start command](#a-start-command) on this boot |
 | `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for its previous instance to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
 | `sbx sleep NAME` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s) |
 | `sbx wake NAME [--cron "…"] [--at TIME] [--tz ZONE] [--off] [--json]` | when it [wakes by itself](#scheduled-wakes): on a cron line, once at a time, or (`--off`) never. Without those: its schedule; without NAME: every schedule. `sbx wake --due` wakes what is due now, and is what a cron runs every minute |
@@ -863,8 +864,8 @@ zone, one with a zone of its own (`2026-12-08T16:00Z`), or `+90m`, `+2h`, `+3d` 
 give is the whole schedule, and replaces the one before.
 
 A wake only wakes. The sandbox boots as it does on `sbx up`, with its repo panes and whatever its
-boot starts, and goes back to sleep by [the usual rule](#sleeping); a job for it to run then belongs
-in a pane, or in the sandbox's own cron. It is woken as its maker's sandbox, whoever made the
+boot starts, and goes back to sleep by [the usual rule](#sleeping); a job for it to run then is the
+profile's [start command](#a-start-command). It is woken as its maker's sandbox, whoever made the
 schedule: their GitHub sign-in, their model proxy (see [Shared sandboxes](#shared-sandboxes)). One
 that is awake at its time is left alone. A wake that fails is tried once and said (`sbx wake NAME`),
 not tried again every minute; one that was missed by more than an hour is skipped.
@@ -912,6 +913,64 @@ It signs in as itself, never as you:
 `sbx doctor` says whether it ran in the last five minutes, and `sbx wake NAME` warns when nothing is
 acting on the schedule it just set. Without a state provider a profile's sandboxes are known to one
 machine only, and only that machine's own cron can act on their schedules.
+
+### A start command
+
+A profile can name one command for its sandboxes to run by themselves, on every wake:
+
+```toml
+[profiles.jobs.start]
+command = ".sbxctl/jobs/nightly.sh"   # a shell command line, in the main repo's directory
+timeout_minutes = 45                  # ended after that (exit 124); 0: no limit. Default 60
+
+[profiles.jobs.sandbox]
+fresh = true                          # every wake starts from the profile's image
+```
+
+It runs as root after the [setup scripts](#setup-scripts), with its output in
+`/var/log/sbx-start.log`, and what it wants kept it writes as text files under `$SBX_OUT`. With a
+[schedule](#scheduled-wakes) that is a job: `sbx wake nightly --cron "0 3 * * *"` wakes the
+sandbox, the command runs, and the sandbox goes back to sleep when it has ended, unless something
+else in it is in use by then. A sandbox someone woke by hand (`sbx up NAME`) runs it too, and then
+stays up until it is idle, like any other; `sbx up NAME --no-start` wakes one without running it.
+While the command runs the sandbox counts as in use (`start` in `sbx activity`).
+
+**How it ended** is read out of the sandbox, which is given no credential for that, by whatever
+acts on the profile's schedules: every `sbx wake --due` also looks at the sandboxes that are
+awake, so within a minute of the command ending its result is taken. `sbx sleep NAME` takes it
+too. The exit status is noted on the sandbox (`lastRun` in `sbx ls --json`), and the end of the
+log and the files in `$SBX_OUT` are kept in the profile's [knowledge store](#sessions), next to
+the sessions:
+
+```
+v1/repos/<owner>/<name>/people/<person>/runs/_index/<sandbox>.jsonl
+v1/repos/<owner>/<name>/people/<person>/runs/items/<sandbox>/<run>/status.json, log.txt, out/<file>
+```
+
+```sh
+sbx runs ls                 # every run that was kept, newest first; --sandbox NAME for one sandbox's
+sbx runs show RUN           # how it ended, the end of its log, its files (--json: their contents)
+```
+
+Up to 200 text files of 1 MiB each are kept, 8 MiB in all, and the last 256 KiB of the log; what
+is left out is listed in the run's `status.json`. Anything larger belongs where the command puts
+it itself.
+
+**`fresh`.** A sandbox wakes from the snapshot its last sleep left, so one run's files, installs
+and mistakes are there for the next. With `[sandbox] fresh = true` every wake starts from the
+profile's image instead (the [prebuilt](#images-built-ahead-of-time) one, when the profile has
+one), as a new sandbox does. A snapshot is still taken at each sleep: `sbx restore NAME` wakes the
+sandbox from it, without running the command again, to look at what a run left. A bake never
+runs the start command, only the setup scripts.
+
+Things to know:
+
+- The command runs with everything the profile's sandboxes may reach, and nobody watching. Give a
+  profile that runs one only what the job needs.
+- Where nothing acts on the profile's schedules, nothing reads a result out; `sbx sleep NAME` still
+  does, and the last run's status and log are in the sandbox until its next boot.
+- After a scheduled wake the sandbox waits up to three minutes for its result to be taken before
+  it sleeps, and sleeps then in any case.
 
 ### Terminal UI
 

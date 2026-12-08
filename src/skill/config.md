@@ -141,7 +141,7 @@ none: the control plane acts on its schedules itself.
 
 Everything else has a default. These are on unless turned off: Claude Code (`[claude]`),
 Codex (`[codex]`), Google Antigravity (`[antigravity]`), Neovim with lazygit (`[editor] lazyvim`), T3 (`[t3]`), Rex (`[rex]`), idle
-sleep (`[sleep]`). These are off unless turned on: `[github]`, `[aws]`, `[browse]`, the Codex
+sleep (`[sleep]`). These are off unless turned on: a start command (`[start] command`), `[github]`, `[aws]`, `[browse]`, the Codex
 desktop app (`[codex_app]`), co-author trailers (`[coauthors]`), Docker (`[sandbox] docker`), stored sessions (`[sessions]`),
 OpenCode (`[opencode]`), images built ahead of time (`[image]`), the cache (`[cache]`).
 
@@ -279,6 +279,21 @@ domain = "api.example.com"
 secret = "example-api"
 headers = { Authorization = "Bearer $TOKEN" }
 ```
+
+A command the sandbox runs by itself on every wake, which with a schedule (`sbx wake NAME --cron
+...`) is a job (`sbx skill show`, "A sandbox that does a job by itself"):
+
+```toml
+[profiles.jobs.start]
+command = ".sbxctl/jobs/nightly.sh"    # in the main repo's directory, after the setup scripts
+timeout_minutes = 45                   # ended after that, as exit 124; 0: no limit
+
+[profiles.jobs.sandbox]
+fresh = true                           # every wake from the profile's image, not from the last run's disk
+```
+
+While the command runs the sandbox counts as in use (`start` in `sbx activity`), so it needs no
+`keep_awake` of its own.
 
 To keep a sandbox awake through a long job that nothing else notices:
 
