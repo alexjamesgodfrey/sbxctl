@@ -11,7 +11,7 @@ import { s3Connect } from "../src/plugins/s3/index.ts"
 const RELAY = "https://relay.example.com"
 const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [{ name: "t3", port: 3773 }], edge: { domains: [], hosts: [], secrets: [] } })
 
-const world = (linked = false, more: { account?: string } = {}) => {
+const world = (linked = false, more: { account?: string; accounts?: Record<string, string> } = {}) => {
   const asked: Array<{ action: string; body: unknown }> = []
   const relay: Array<{ method: string; path: string; headers: Record<string, string>; body: unknown }> = []
   const state: Record<string, unknown> = {}
