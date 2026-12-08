@@ -134,6 +134,7 @@ describe("the guide", () => {
                 browse: { enabled: network === "ssh" },
                 sandbox: { docker: true },
                 image: { enabled: true },
+                telemetry: { enabled: true },
               },
             },
           },

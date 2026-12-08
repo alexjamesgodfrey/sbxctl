@@ -430,6 +430,8 @@ export interface ProfileContext {
     /** The file the profile is defined in, when it is known: a `.toml` that `sbx profile set`
      * changes, or code (`sbxctl.config.ts`), which only its author changes. */
     readonly source?: string
+    /** The profile's control plane URL (`[control] url`), if configured. */
+    readonly controlUrl?: string
   }
   readonly settings: CoreSettings
   readonly provider: ProviderAccess

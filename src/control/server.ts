@@ -32,6 +32,8 @@ import type { About, Me } from "./client.ts"
 import { readPersonSettings, type Sections } from "../core/person-settings.ts"
 import { readTeamSettings, type TeamSections } from "../core/team-settings.ts"
 import { profileWithTeam, sectionsForClient } from "../core/toml.ts"
+import { openTelemetryStore, validateTelemetryPayload, type TelemetryStore } from "./telemetry-db.ts"
+import { resolveSigningKey, verifyTelemetryToken } from "./telemetry-token.ts"
 
 export interface ServeOptions {
   readonly root: Root
@@ -43,6 +45,12 @@ export interface ServeOptions {
   /** How often it acts on the schedules of the shared profiles it serves to people who sign in
    * (`wake --due`); 0: never. A minute, as a cron would. */
   readonly wakeEveryMs?: number
+  /** PostgreSQL or SQLite URL for the central telemetry database (overrides SBX_TELEMETRY_DATABASE_URL). */
+  readonly telemetryDb?: string
+  /** HMAC signing key override for sandbox telemetry bearer tokens (tests). */
+  readonly telemetrySecret?: string
+  /** Hours to retain historical telemetry samples (default 168). */
+  readonly telemetryRetentionHours?: number
 }
 
 /** Commands the control plane runs for a client's own half, which are not in the table. */
@@ -54,6 +62,7 @@ const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1"])
 const HEARTBEAT_MS = 10_000
 /** A way in that this process carries, if nobody connects to it: how long it is kept. */
 const CARRY_IDLE_MS = 60_000
+const MAX_TELEMETRY_BYTES = 65_536
 
 class Refused extends Error {
   constructor(
@@ -124,6 +133,24 @@ export const serve = (options: ServeOptions) => {
   if (signIns.length > 1) throw new Error("the profiles here sign people in differently (their [auth] sections name different issuers or clients, or only some have one): a control plane has one sign-in, so serve them apart")
   const signIn = JSON.parse(signIns[0]!) as SignIn | null
   const defaultProfile = profiles.has(root.defaultProfile) ? root.defaultProfile : [...profiles.keys()][0]!
+
+  // Telemetry store & HMAC signing key: initialized eagerly if explicitly configured, else lazily on first telemetry request.
+  const explicitDb = Boolean(options.telemetryDb?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL_FILE?.trim())
+  let telemetryStore: TelemetryStore | undefined
+  let signingKey: string | undefined
+  const getSigningKey = () => (signingKey ??= resolveSigningKey(options.telemetrySecret ? { secret: options.telemetrySecret } : {}))
+  const getTelemetryStore = () =>
+    (telemetryStore ??= openTelemetryStore({
+      ...(options.telemetryDb ? { url: options.telemetryDb } : {}),
+      ...(options.telemetryRetentionHours !== undefined ? { retentionHours: options.telemetryRetentionHours } : {}),
+    }))
+  if (explicitDb) {
+    const store = getTelemetryStore()
+    void store.setup().then(
+      () => say(`telemetry store (${store.dialect}): ${store.description}`),
+      (cause) => say(`warning: telemetry store (${store.dialect}) setup failed: ${text(cause)}`),
+    )
+  }
 
   const carries = new Map<string, Carry>()
   const dropCarry = (id: string) => {
@@ -211,7 +238,15 @@ export const serve = (options: ServeOptions) => {
    * signs in to, as this machine's person would run it themselves.
    */
   const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
-    const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined, [WAKE_FOR]: undefined, ...more }
+    const env: Record<string, string | undefined> = {
+      ...process.env,
+      SBXCTL_PROG: "sbx",
+      SBX_TOKEN: undefined,
+      [WAKE_FOR]: undefined,
+      ...(options.telemetryDb ? { SBX_TELEMETRY_DATABASE_URL: options.telemetryDb } : {}),
+      ...(options.telemetrySecret ? { SBX_TELEMETRY_SECRET: options.telemetrySecret } : {}),
+      ...more,
+    }
     if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_EMAIL: who.identity.email, SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }), SBX_TEAM_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.team ?? {} }) })
     else {
       delete env.SBX_PERSON_SETTINGS
@@ -481,6 +516,116 @@ export const serve = (options: ServeOptions) => {
       const added = who.profile.plugins.flatMap((plugin) => (plugin.commands ?? []).filter((one) => !one.internal).map((one) => ({ name: one.name, args: one.positionals ?? "", summary: one.summary, plugin: plugin.id, options: Object.keys(one.options ?? {}).map((o) => `--${o}`), control: one.remote ? "forward" : "local" })))
       return json({ commands: COMMANDS, profile: who.profile.name, pluginCommands: added })
     }
+    if (path === "/v1/telemetry" && request.method === "GET") {
+      const who = await caller(request, url.searchParams.get("profile"))
+      const staleParam = url.searchParams.get("staleSeconds")
+      let staleSeconds: number | undefined
+      if (staleParam !== null && staleParam !== "") {
+        staleSeconds = Number(staleParam)
+        if (!Number.isFinite(staleSeconds) || staleSeconds < 1) throw new Refused(400, "staleSeconds must be a positive number")
+      }
+      const activeParam = url.searchParams.get("active")
+      const active = activeParam === "true" || activeParam === "1" ? true : activeParam === "false" || activeParam === "0" ? false : undefined
+      const store = getTelemetryStore()
+      const sandboxes = await store.listLatest({
+        profile: who.profile.name,
+        ...(url.searchParams.get("sandbox") ? { sandbox: url.searchParams.get("sandbox")! } : {}),
+        ...(url.searchParams.get("state") ? { state: url.searchParams.get("state")! } : {}),
+        ...(active !== undefined ? { active } : {}),
+        ...(staleSeconds !== undefined ? { staleSeconds } : {}),
+      })
+      return json({ profile: who.profile.name, dialect: store.dialect, database: store.description, sandboxes })
+    }
+    if (path === "/v1/telemetry/agents" && request.method === "GET") {
+      const who = await caller(request, url.searchParams.get("profile"))
+      const sessions = await getTelemetryStore().listAgentSessions({
+        profile: who.profile.name,
+        ...(url.searchParams.get("sandbox") ? { sandbox: url.searchParams.get("sandbox")! } : {}),
+        ...(url.searchParams.get("state") ? { state: url.searchParams.get("state")! } : {}),
+        ...(url.searchParams.get("app") ? { app: url.searchParams.get("app")! } : {}),
+      })
+      return json({ profile: who.profile.name, sessions })
+    }
+    const telemetrySandboxMatch = /^\/v1\/telemetry\/([a-z0-9][a-z0-9-]{0,30})$/.exec(path)
+    if (telemetrySandboxMatch && request.method === "GET") {
+      const sandbox = telemetrySandboxMatch[1]!
+      const who = await caller(request, url.searchParams.get("profile"))
+      const historyParam = url.searchParams.get("history")
+      let historyLimit = 0
+      if (historyParam !== null && historyParam !== "") {
+        historyLimit = Number(historyParam)
+        if (!Number.isInteger(historyLimit) || historyLimit < 0 || historyLimit > 1000) {
+          throw new Refused(400, "history must be an integer between 0 and 1000")
+        }
+      }
+      const sinceParam = url.searchParams.get("since")
+      let since: string | undefined
+      if (sinceParam) {
+        const parsed = Date.parse(sinceParam)
+        if (!Number.isFinite(parsed)) throw new Refused(400, "since must be an ISO 8601 timestamp")
+        since = new Date(parsed).toISOString()
+      }
+      const staleParam = url.searchParams.get("staleSeconds")
+      let staleSeconds: number | undefined
+      if (staleParam !== null && staleParam !== "") {
+        staleSeconds = Number(staleParam)
+        if (!Number.isFinite(staleSeconds) || staleSeconds < 1) throw new Refused(400, "staleSeconds must be a positive number")
+      }
+      const data = await getTelemetryStore().getSandbox(who.profile.name, sandbox, { historyLimit, since, staleSeconds })
+      if (!data.latest) return json({ error: `no telemetry recorded yet for ${sandbox} in profile ${who.profile.name}` }, 404)
+      return json({ profile: who.profile.name, sandbox, ...data })
+    }
+    if (telemetrySandboxMatch && request.method === "DELETE") {
+      const sandbox = telemetrySandboxMatch[1]!
+      const who = await caller(request, url.searchParams.get("profile"))
+      const store = getTelemetryStore()
+      const existing = await store.getSandbox(who.profile.name, sandbox)
+      if (
+        who.identity &&
+        !who.identity.admin &&
+        existing.latest &&
+        existing.latest.owner &&
+        account(existing.latest.owner) !== account(who.identity.person)
+      ) {
+        throw new Refused(403, `only an admin or ${existing.latest.owner} may delete telemetry for ${sandbox}`)
+      }
+      if (!existing.latest) return json({ error: `no telemetry recorded yet for ${sandbox} in profile ${who.profile.name}` }, 404)
+      await store.deleteSandbox(who.profile.name, sandbox)
+      return json({ deleted: true, profile: who.profile.name, sandbox })
+    }
+    if (path === "/v1/telemetry/report" && request.method === "POST") {
+      const header = request.headers.get("authorization") ?? ""
+      const token = /^Bearer\s+(\S+)$/i.exec(header)?.[1]
+      if (!token) throw new Refused(401, "missing telemetry bearer token")
+      const claims = verifyTelemetryToken(token, getSigningKey())
+      if (!claims) throw new Refused(401, "invalid or expired telemetry bearer token")
+      if (!profiles.has(claims.profile)) {
+        throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
+      }
+      const contentLen = Number(request.headers.get("content-length") ?? 0)
+      if (Number.isFinite(contentLen) && contentLen > MAX_TELEMETRY_BYTES) {
+        return json({ error: `telemetry report exceeds ${MAX_TELEMETRY_BYTES} bytes` }, 413)
+      }
+      const rawBuf = new Uint8Array(await request.arrayBuffer())
+      if (rawBuf.byteLength > MAX_TELEMETRY_BYTES) {
+        return json({ error: `telemetry report exceeds ${MAX_TELEMETRY_BYTES} bytes` }, 413)
+      }
+      let rawBody: unknown
+      try {
+        rawBody = JSON.parse(Buffer.from(rawBuf).toString("utf8"))
+      } catch {
+        return json({ error: "telemetry report must be valid JSON" }, 400)
+      }
+      let validated: ReturnType<typeof validateTelemetryPayload>
+      try {
+        validated = validateTelemetryPayload(rawBody)
+      } catch (cause) {
+        return json({ error: text(cause) }, 400)
+      }
+      const receivedAt = new Date()
+      await getTelemetryStore().ingest(claims, validated, receivedAt)
+      return json({ ok: true, profile: claims.profile, sandbox: claims.sandbox, receivedAt: receivedAt.toISOString() })
+    }
     if (request.method !== "POST") return json({ error: `there is nothing at ${request.method} ${path}: see GET /v1` }, 404)
     let body: Record<string, unknown>
     try {
@@ -559,5 +704,5 @@ export const serve = (options: ServeOptions) => {
   })
   say(`serving ${[...profiles.keys()].join(", ")} on http://${options.host}:${server.port} (${hostname().split(".")[0]})${signIn ? `, signed in to at ${signIn.issuer}` : ": no sign-in, every request runs as you"}`)
   if (wakes) say(`acting on the schedules of ${scheduled.map((profile) => profile.name).join(", ")} every ${Math.round(wakeEvery / 1000)}s (\`sbx wake --due\`)`)
-  return { server, stop: () => (clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), server.stop(true)) }
+  return { server, stop: () => (clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), void telemetryStore?.close().catch(() => {}), server.stop(true)) }
 }

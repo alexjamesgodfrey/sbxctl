@@ -116,6 +116,7 @@ The built-in ones:
 | rex | client | the Rex server, the host in Rex.app, the first-boot layout, repo panes | `[rex] enabled` (on) | `rex()` | |
 | codex-app | client | each sandbox as a remote connection in [the Codex desktop app](#the-codex-app) on your machine, its repos as project folders; nothing of it is in the sandbox | `[codex_app] enabled = true` | `codexApp()` | the ssh network, and the codex plugin |
 | sleep | core | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | |
+| telemetry | tool | in-sandbox daemon tracking hardware usage (CPU, memory, disk, power, network) and live agent status via the Program Status Protocol (OSC 7501), reported to the control plane database (PostgreSQL or SQLite) | `[telemetry] enabled = true`, `url`, `interval_seconds`, `retention_hours` | `telemetry({…})` | |
 
 A plugin that needs something the profile's provider can't do is refused by name as soon as the profile
 is used; see [Providers](#providers). `sbx profile ls` shows each profile's plugins.
@@ -730,7 +731,7 @@ starts a new one from the latest snapshot.
 | `sbx doorman [--port N]` | serve links that wake a sandbox when opened and send the browser on to it (see [Previews](#previews)) |
 | `sbx secret set NAME [--team]`, `sbx secret has NAME [--team]` | keep a secret of your own with the profile's provider (`KEY=VALUE` lines on stdin), or with `--team` one for everyone; say whether it is kept. A setting names yours `p.{person}.NAME`: in each sandbox, the secret of whoever made it |
 | `sbx login [URL] [--token-stdin] [--no-open]`, `sbx logout [URL]`, `sbx whoami [URL]` | sign in to a profile's [control plane](#a-control-plane), forget the sign-in, say who it takes you to be |
-| `sbx serve [--host H] [--port N]` | sbx's commands over HTTP: for programs on this machine, or as a team's [control plane](#a-control-plane) |
+| `sbx serve [--host H] [--port N] [--telemetry-db URL]` | sbx's commands over HTTP: for programs on this machine, or as a team's [control plane](#a-control-plane) |
 | `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the sandbox is asleep (`--force` to override); copies transcripts, deletes its running instance, its snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
 | `sbx ls [--local] [--json]` | every sandbox of every profile: profile, status, since when, who made it, repo, and which provider it is on once a profile has several. Reads the state provider of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again: T3 Code's pairing, Rex.app's host list. A teammate runs this (or `sbx up NAME`) to get a shared sandbox into their own apps |

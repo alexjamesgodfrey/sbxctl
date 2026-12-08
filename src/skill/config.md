@@ -143,7 +143,7 @@ Everything else has a default. These are on unless turned off: Claude Code (`[cl
 Codex (`[codex]`), Google Antigravity (`[antigravity]`), Neovim with lazygit (`[editor] lazyvim`), T3 (`[t3]`), Rex (`[rex]`), idle
 sleep (`[sleep]`). These are off unless turned on: `[github]`, `[aws]`, `[browse]`, the Codex
 desktop app (`[codex_app]`), co-author trailers (`[coauthors]`), Docker (`[sandbox] docker`), stored sessions (`[sessions]`),
-OpenCode (`[opencode]`), images built ahead of time (`[image]`), the cache (`[cache]`).
+OpenCode (`[opencode]`), images built ahead of time (`[image]`), the cache (`[cache]`), telemetry (`[telemetry]`).
 
 The cache (`[cache] enabled = true`) mounts a volume of the provider's into every sandbox of the
 profile, which keeps what package managers downloaded and bare mirrors of the repos from one sandbox
@@ -364,7 +364,10 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   `sbx profile settings NAME --json` shows such a value with `from: "team (control plane)"`, and
   `sbx profile history NAME` lists every such change. `[auth]`, `[state]`, `[secrets]`, `[cron]`,
   `[knowledge]`, `[control]`, the provider's credentials and the names of provider secrets are not
-  changed this way: only in the control plane's config file.
+  changed this way: only in the control plane's config file. Nor is `telemetry.url` changed this
+  way, and the central telemetry database URL (PostgreSQL via `SBX_TELEMETRY_DATABASE_URL`,
+  `SBX_TELEMETRY_DATABASE_URL_FILE`, or `sbx serve --telemetry-db`) stays on the control plane host
+  itself, never in `config.toml` or inside sandboxes.
 - **Trust.** `sbx trust`, for a repo's config.
 - **Their apps.** `t3.app`, `rex.app`, `browse.lend` decide what sbx does to the person's own
   machine: change them when asked.

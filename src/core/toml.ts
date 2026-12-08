@@ -13,7 +13,7 @@ import { readFileSync } from "node:fs"
 import { servedSettings } from "./person-settings.ts"
 import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
 import { parse, stringify } from "smol-toml"
-import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, t3, tailscale, tailscaleSsh, telemetry } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
@@ -215,6 +215,9 @@ export const DEFAULTS: Record<string, Section> = {
   // shows ("pane:dev", "tty:*"). load: awake while the 5-minute load average is at least this
   // (0: off). keep_awake: [{ name, command }], awake while the command exits 0.
   sleep: { enabled: true, idle_minutes: 0, ignore: [], load: 0, keep_awake: [], check_seconds: 60 },
+  // In-sandbox telemetry daemon: tracks hardware usage and Program Status Protocol (OSC 7501)
+  // agent status, reporting to the control plane database.
+  telemetry: { enabled: false, url: "", interval_seconds: 15, retention_hours: 168 },
 }
 
 const isTable = (v: unknown): v is Section => typeof v === "object" && v !== null && !Array.isArray(v)
@@ -707,6 +710,14 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           })
         }),
       rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, checkSeconds: rest.check_seconds })),
+      c.telemetry!.enabled === true &&
+        checked("[telemetry]", () =>
+          telemetry({
+            ...(c.telemetry!.url ? { url: String(c.telemetry!.url) } : {}),
+            intervalSeconds: c.telemetry!.interval_seconds,
+            retentionHours: c.telemetry!.retention_hours,
+          }),
+        ),
     ],
     cpu: sandbox.cpu,
     memoryMiB: sandbox.memory,

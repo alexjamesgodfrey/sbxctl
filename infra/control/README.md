@@ -78,3 +78,16 @@ profile's configuration (`SBX_CONFIG_DIR`); whatever the profile's provider need
 0.0.0.0 --port N` kept running; and HTTPS in front of it, with WebSockets, that passes
 `Authorization` on and does not end a response that is silent for ten seconds. Only profiles with
 an auth provider are served to other machines, and they must all sign people in the same way.
+
+### Telemetry database (PostgreSQL)
+
+When profiles enable `[telemetry]`, sandboxes send hardware and Program Status Protocol (OSC 7501)
+status reports to `POST /v1/telemetry/report` using per-boot HMAC bearer tokens. To store telemetry
+in PostgreSQL instead of the default local SQLite file (`$SBX_STATE_DIR/telemetry.db`), provide the
+connection URL on the control plane host only (never in `config.toml`):
+
+- Pass `SBX_TELEMETRY_DATABASE_URL=postgres://...` (or `SBX_TELEMETRY_DATABASE_URL_FILE=/path/to/url`)
+  in `/etc/sbx/env` / `SBX_CONTROL_ENV` (use `_FILE` or instance secrets for credentials).
+- Or pass `--telemetry-db postgres://...` directly to `sbx serve`.
+- Run `sbx telemetry setup` once to verify connectivity and create tables, or let `sbx serve` create
+  them automatically on startup.
