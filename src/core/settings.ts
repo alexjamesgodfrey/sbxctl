@@ -43,6 +43,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "auth.allow_domain": "and everyone whose email is at this domain, e.g. \"example.com\"",
   "auth.admins": "who of them may also change what is the team's: a provider secret that is not a person's own",
   "auth.people": "a person's name in sandboxes by their email, [auth.people] \"ada.l@example.com\" = \"ada\", where what stands before the @ is not it",
+  "auth.also": "other issuers whose tokens are taken for the same people, [[auth.also]] issuer = \"https://...\" with client_id or audience (what its tokens are made out to) and an optional [auth.also.require]: an app that signs its people in elsewhere. `sbx login` signs in at the first issuer",
   "auth.require": "claims a sign-in must carry, [auth.require] NAME = \"VALUE\": the token has that value there, or a list with it",
 
   "modal.profile": "Modal credentials: a profile in ~/.modal.toml. This or secret makes Modal a provider of the profile: the one its sandboxes run on, or with a section for another as well, one of those a sandbox can be made on (see provider)",
@@ -128,6 +129,10 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "editor.lazygit_version": "the lazygit release installed",
   "editor.nvim_config": "your Neovim config on this machine, copied in on every boot",
 
+  "s3.enabled": "S3 Connect: each sandbox's T3 server is linked to its maker's S3 Code account, so that it shows up on their phone and other devices with nothing paired; needs [t3]. It links where the profile's credentials are: on its control plane",
+  "s3.relay_url": "the S3 Connect relay's https address",
+  "s3.secret": "the provider secret with the relay's link secret, as the field S3_LINK_SECRET (a team secret: `sbx secret set NAME --team`)",
+  "s3.accounts": "a person's S3 Code account by their name in sandboxes, [s3.accounts] ada = \"ada@example.com\", where it is not the email they signed in to the control plane with",
   "t3.enabled": "a T3 server in sandboxes",
   "t3.app": "false: leave T3 Code on this machine alone (no pairing); sandboxes keep their T3 server (yours, per machine)",
   "t3.auto_pair": "open the pairing link in T3 Code when a sandbox is made; false only prints it (yours, per machine)",

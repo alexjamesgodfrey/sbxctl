@@ -29,6 +29,8 @@ import { selfCommand } from "../core/self.ts"
 import { checkedPerson, type PersonInfo } from "../core/served.ts"
 import { account, me } from "../core/shared.ts"
 import type { About, Me } from "./client.ts"
+import { readPersonSettings, type Sections } from "../core/person-settings.ts"
+import { sectionsForClient } from "../core/toml.ts"
 
 export interface ServeOptions {
   readonly root: Root
@@ -67,6 +69,8 @@ interface Caller {
   /** Who they are; null when nobody signs in here (this machine's own). */
   readonly identity: Identity | null
   readonly person: PersonInfo
+  /** Their own settings for the profile, as the control plane keeps them (core/person-settings.ts). */
+  readonly settings?: Sections
 }
 
 interface Carry {
@@ -143,9 +147,21 @@ export const serve = (options: ServeOptions) => {
     if (!token) throw new Refused(401, "not signed in: `sbx login` (a program sends the sign-in as Authorization: Bearer)")
     try {
       const accessToken = request.headers.get("x-sbx-access-token")?.trim()
-      return { profile, identity: await profile.auth.verify(token, accessToken ? { accessToken } : {}), person }
+      const identity = await profile.auth.verify(token, accessToken ? { accessToken } : {})
+      return { profile, identity, person, settings: await settingsOf(profile, identity.person) }
     } catch (cause) {
+      if (cause instanceof Refused) throw cause
       throw new Refused(401, text(cause))
+    }
+  }
+
+  /** A person's own settings for a profile, from where it keeps its sandboxes; none without such a place. */
+  const settingsOf = async (profile: ProfileConfig, person: string): Promise<Sections> => {
+    if (!profile.state) return {}
+    try {
+      return await readPersonSettings(profile.state, profile.name, person)
+    } catch (cause) {
+      throw new Refused(503, `could not read ${person}'s settings for ${profile.name} from ${profile.state.description}: ${text(cause)}`)
     }
   }
 
@@ -156,7 +172,8 @@ export const serve = (options: ServeOptions) => {
    */
   const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined) => {
     const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined }
-    if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_EMAIL: who.identity.email, SBX_NO_PIN: "1" })
+    if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_EMAIL: who.identity.email, SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }) })
+    else delete env.SBX_PERSON_SETTINGS
     const child = Bun.spawn([...self, "-p", who.profile.name, ...argv], { env: env as Record<string, string>, stdin: stdin === undefined ? "ignore" : "pipe", stdout: "pipe", stderr: "pipe" })
     if (stdin !== undefined && child.stdin && typeof child.stdin !== "number") {
       child.stdin.write(stdin)
@@ -352,6 +369,19 @@ export const serve = (options: ServeOptions) => {
     if (path === "/v1/me" && request.method === "GET") {
       const who = await caller(request, url.searchParams.get("profile"))
       return json({ person: who.identity?.person ?? me(), email: who.identity?.email ?? null, admin: who.identity?.admin ?? true, signedIn: who.identity !== null } satisfies Me)
+    }
+    // The profiles as a person's machine uses them, with their own settings in: what lets a
+    // machine with nothing but a sign-in use them (`sbx login`). Only for a configuration that is
+    // data: code runs where it is read, and is not handed out.
+    if (path === "/v1/config" && request.method === "GET") {
+      const who = await caller(request, url.searchParams.get("profile"))
+      if (!root.toml) return json({ error: "this control plane's configuration is code, which it does not hand out: a machine uses its profiles with a config of its own ([control] url)" }, 404)
+      const all: Record<string, unknown> = {}
+      for (const name of profiles.keys()) {
+        const settings = who.identity ? (name === who.profile.name ? who.settings : await settingsOf(profiles.get(name)!, who.identity.person)) : undefined
+        all[name] = sectionsForClient(root.toml, name, settings)
+      }
+      return json({ defaultProfile, profiles: all, person: who.identity?.person ?? me() })
     }
     if (path === "/v1/commands" && request.method === "GET") {
       const who = await caller(request, url.searchParams.get("profile"))

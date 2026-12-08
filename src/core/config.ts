@@ -94,6 +94,8 @@ export interface Root {
   readonly untrusted?: RepoSource
   /** Each setting with where it comes from; only for profiles in a `config.toml`. */
   readonly describe?: (name: string) => ProfileSettings
+  /** Profiles a control plane handed this machine (`sbx login`), by name: the control plane's address. */
+  readonly handed?: Readonly<Record<string, string>>
 }
 
 export const PROFILE_RE = /^[a-z][a-z0-9-]{0,19}$/
@@ -432,7 +434,16 @@ export const loadRoot = async (cwd: string = process.cwd()): Promise<Root> => {
   const here = found && trustOf(found) === "trusted" ? await loadRepo(found, user) : null
   const untrusted = found && !here ? found : undefined
   if (here) touch(found!, here.names)
-  if (!user && !here) {
+  // Profiles of the control planes this machine signed in to: theirs, used through them.
+  const { handedConfigs } = await import("../control/client.ts")
+  const { controlledProfile } = await import("./toml.ts")
+  const handed = new Map<string, { readonly url: string; readonly sections: Record<string, unknown> }>()
+  let handedDefault = ""
+  for (const config of await handedConfigs()) {
+    for (const [name, sections] of Object.entries(config.profiles)) if (!handed.has(name)) handed.set(name, { url: config.url, sections })
+    handedDefault ||= config.defaultProfile
+  }
+  if (!user && !here && !handed.size) {
     const also = untrusted ? `, or trust this repo's config (${untrusted.file}) with \`sbx trust\`` : ""
     throw new SbxError({ message: `no configuration: create ${join(CONFIG_DIR, "config.toml")} or ${join(CONFIG_DIR, "sbxctl.config.ts")} (see the README)${also}` })
   }
@@ -458,14 +469,17 @@ export const loadRoot = async (cwd: string = process.cwd()): Promise<Root> => {
     }
   }
 
-  const names = [...new Set([...(here?.names ?? []), ...(user?.names ?? []), ...elsewhere.keys()])]
+  const names = [...new Set([...(here?.names ?? []), ...handed.keys(), ...(user?.names ?? []), ...elsewhere.keys()])]
+  const fromControl = (name: string) => (here?.names.includes(name) ? undefined : handed.get(name))
   return {
-    path: here?.path ?? user!.path,
+    path: here?.path ?? user?.path ?? [...handed.values()][0]!.url,
     // In a repo, its profile is the one you mean.
-    defaultProfile: here?.defaultProfile || user?.defaultProfile || "",
+    defaultProfile: here?.defaultProfile || user?.defaultProfile || handedDefault || "",
     names,
     profile: (name) => {
       if (here?.names.includes(name)) return here.profile(name)
+      const control = fromControl(name)
+      if (control) return controlledProfile(name, control.sections, control.url, user?.toml?.profiles?.[name], control.url)
       const other = elsewhere.get(name)
       if (other instanceof SbxError) throw other
       if (other) return other.profile(name)
@@ -473,6 +487,7 @@ export const loadRoot = async (cwd: string = process.cwd()): Promise<Root> => {
       throw unknown(name, names)
     },
     describe: (name) => {
+      if (fromControl(name)) throw new SbxError({ message: `${name} comes from the control plane at ${fromControl(name)!.url}, which says what its settings are: \`sbx profile settings ${name}\`` })
       const from = here?.names.includes(name) ? here : elsewhere.get(name)
       if (from instanceof SbxError) throw from
       const root = from ?? (user?.names.includes(name) ? user : undefined)
@@ -482,6 +497,7 @@ export const loadRoot = async (cwd: string = process.cwd()): Promise<Root> => {
     },
     ...(user?.toml ? { toml: user.toml } : {}),
     ...(here?.repo ? { repo: here.repo } : {}),
+    ...(handed.size ? { handed: Object.fromEntries([...handed].filter(([name]) => fromControl(name)).map(([name, one]) => [name, one.url])) } : {}),
     ...(untrusted ? { untrusted } : {}),
   }
 }

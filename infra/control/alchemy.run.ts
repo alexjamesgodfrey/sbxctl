@@ -41,6 +41,9 @@ const SBXCTL_REPO = Config.String("SBX_CONTROL_SBXCTL_REPO").pipe(Config.withDef
 /** Managed policies for the instance's role, by ARN, with commas between: what the profile's
  * provider does in the account (for the nitro provider, the `usersPolicy` of infra/nitro). */
 const POLICIES = Config.String("SBX_CONTROL_POLICIES").pipe(Config.withDefault(""))
+/** Secrets of Secrets Manager it may read, by name, with commas between: what the profile's own
+ * secret provider holds for its sandbox providers (a Modal token, say). */
+const READ_SECRETS = Config.String("SBX_CONTROL_READ_SECRETS").pipe(Config.withDefault(""))
 /** Environment for `sbx serve`, as NAME=VALUE with commas between: what the profile's
  * configuration reads from its environment, if anything. Never a secret. */
 const ENVIRONMENT = Config.String("SBX_CONTROL_ENV").pipe(Config.withDefault(""))
@@ -141,12 +144,21 @@ export default Alchemy.Stack(
 
     // What it may do in the account: what the profile's provider needs, as the profile says;
     // reading what it is to run; and Session Manager, which is how an operator gets a shell on it.
+    const readSecrets = list(yield* READ_SECRETS)
     const role = yield* AWS.IAM.Role("Role", {
       roleName: name,
       description: "sbxctl's control plane: what sbx does in the account for the people signed in to it",
       assumeRolePolicyDocument: { Version: "2012-10-17", Statement: [{ Effect: "Allow", Principal: { Service: "ec2.amazonaws.com" }, Action: ["sts:AssumeRole"] }] },
       managedPolicyArns: ["arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore", ...list(yield* POLICIES)],
       inlinePolicies: {
+        ...(readSecrets.length
+          ? {
+              secrets: {
+                Version: "2012-10-17",
+                Statement: [{ Effect: "Allow", Action: ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"], Resource: readSecrets.map((name) => `arn:aws:secretsmanager:${region}:${accountId}:secret:${name}-*`) }],
+              },
+            }
+          : {}),
         release: { Version: "2012-10-17", Statement: [{ Effect: "Allow", Action: ["ssm:GetParameter"], Resource: [`arn:aws:ssm:${region}:${accountId}:parameter${releaseName}`] }] },
         // Putting itself behind its load balancer, which it finds by name.
         behind: {

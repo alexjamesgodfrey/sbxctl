@@ -10,8 +10,9 @@
  * where <base> is the profile of yours that the repo's profile `extends`.
  */
 import { readFileSync } from "node:fs"
+import { servedSettings } from "./person-settings.ts"
 import { parse, stringify } from "smol-toml"
-import { antigravity, aws, browse, cache, claude, coauthors, codex, codexApp, docker, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
@@ -64,8 +65,9 @@ export const DEFAULTS: Record<string, Section> = {
   // provider: "oidc" (any OpenID Connect issuer: issuer, and client_id, the public client people
   // sign in to with a device code). Who may: allow (emails) and allow_domain; admins may also
   // change what is the team's. [auth.people] names a person where the start of their email is
-  // not their name; [auth.require] lists claims a sign-in must carry.
-  auth: { provider: "", issuer: "", client_id: "", audience: "", scopes: [], allow: [], allow_domain: "", admins: [], people: {}, require: {} },
+  // not their name; [auth.require] lists claims a sign-in must carry. [[auth.also]]: another issuer
+  // whose tokens are taken for the same people (issuer, client_id or audience, require).
+  auth: { provider: "", issuer: "", client_id: "", audience: "", scopes: [], allow: [], allow_domain: "", admins: [], people: {}, require: {}, also: [] },
   // Credentials: profile, a profile in ~/.modal.toml; or secret, a secret of the profile's secret
   // provider ([secrets]) with the fields token_id and token_secret. workspace only names the
   // Modal workspace for people.
@@ -142,6 +144,11 @@ export const DEFAULTS: Record<string, Section> = {
   // (no pairing), for yourself, while sandboxes keep their T3 server. strip_client = true: drop
   // bundled web UI assets from the sandbox image for T3 Desktop only (~163 MB smaller).
   t3: { enabled: true, app: true, auto_pair: true, auto_confirm: true, strip_client: false },
+  // S3 Connect: each sandbox's T3 server is linked to its maker's S3 Code account at relay_url, so
+  // that it shows up on their phone. It links where the credentials are (on a control plane), with
+  // the relay's link secret in the provider secret `secret` (field S3_LINK_SECRET). [s3.accounts]:
+  // a person's S3 account by their name in sandboxes, where it is not the email they signed in with.
+  s3: { enabled: false, relay_url: "", secret: "s3-connect", accounts: {} },
   repo: {},
   // What differs in the sandboxes `sbx preview` makes: idle_minutes (0: the profile's), ports
   // in place of [sandbox] ports, and [preview.repo.<name>] panes in place of the repo's own.
@@ -277,6 +284,22 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
   "knowledge.path", "knowledge.aws_profile", "knowledge.person",
 ]
 
+/**
+ * Of those, what a person may keep on a control plane for themselves: what touches only their own
+ * apps and sandboxes. Not how the control plane reaches the team's accounts (its AWS sign-in, its
+ * cluster, where it keeps things). A provider secret's name only when the secret is their own
+ * (`OWN_SECRET`): another would let a person have a team secret sent where they say.
+ */
+export const PERSON_ONLY: ReadonlyArray<string> = MACHINE_ONLY.filter(
+  (key) => !/^(secrets|state|nitro|knowledge)\./.test(key) && key !== "opencode.providers",
+)
+
+/** A person's own setting that names a provider secret must name one of theirs: `p.{person}.NAME`,
+ * which is in each sandbox its maker's, or `p.<their name>.NAME`. */
+const OWN_SECRET = new Set(["models.key_secret"])
+export const ownSecretValue = (key: string, value: unknown, person: string): boolean =>
+  !OWN_SECRET.has(key) || (typeof value === "string" && (value.startsWith("p.{person}.") || value.startsWith(`p.${person}.`)))
+
 /** One layer of a profile's settings, and who it is from (for `sbx profile settings`). */
 interface Layer {
   readonly from: string
@@ -296,7 +319,7 @@ const keysOf = (data: Section): string[] =>
   Object.entries(data).flatMap(([section, value]) => (isTable(value) ? Object.keys(value).map((key) => `${section}.${key}`) : [section]))
 
 /** Only what your own config may change in a shared repo profile; and what was left out. */
-const machineOnly = (mine: Section): { kept: Section; ignored: string[] } => {
+const machineOnly = (mine: Section, allowed: ReadonlyArray<string> = MACHINE_ONLY): { kept: Section; ignored: string[] } => {
   const kept: Section = {}
   const ignored: string[] = []
   for (const [section, value] of Object.entries(mine)) {
@@ -309,7 +332,7 @@ const machineOnly = (mine: Section): { kept: Section; ignored: string[] } => {
       continue
     }
     for (const [key, setting] of Object.entries(value)) {
-      if (MACHINE_ONLY.includes(`${section}.${key}`)) (kept[section] ??= {})[key] = setting
+      if (allowed.includes(`${section}.${key}`)) (kept[section] ??= {})[key] = setting
       else ignored.push(`${section}.${key}`)
     }
   }
@@ -455,6 +478,7 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
   if (!["", "oidc"].includes(au.provider)) refuse(`[auth] provider is "oidc", not ${JSON.stringify(au.provider)}`)
   for (const key of ["scopes", "allow", "admins"]) if (!Array.isArray(au[key])) refuse(`[auth] ${key} is a list, not ${JSON.stringify(au[key])}`)
   for (const key of ["people", "require"]) if (!isTable(au[key])) refuse(`[auth.${key}] is a table, not ${JSON.stringify(au[key])}`)
+  if (!Array.isArray(au.also) || au.also.some((one: unknown) => !isTable(one))) refuse(`[[auth.also]] is a list of tables (issuer, client_id or audience), not ${JSON.stringify(au.also)}`)
   const auth =
     au.provider === "oidc"
       ? checked("[auth]", () =>
@@ -468,6 +492,16 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
             admins: au.admins.map(String),
             people: Object.fromEntries(Object.entries(au.people).map(([email, person]) => [email, String(person)])),
             require: Object.fromEntries(Object.entries(au.require).map(([claim, value]) => [claim, String(value)])),
+            ...(au.also.length
+              ? {
+                  also: au.also.map((one: Section) => ({
+                    issuer: String(one.issuer ?? ""),
+                    ...(one.client_id ? { clientId: String(one.client_id) } : {}),
+                    ...(one.audience ? { audience: String(one.audience) } : {}),
+                    ...(isTable(one.require) ? { require: Object.fromEntries(Object.entries(one.require).map(([claim, value]) => [claim, String(value)])) } : {}),
+                  })),
+                }
+              : {}),
           }),
         )
       : undefined
@@ -586,6 +620,15 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
         ),
       (tailnet || sshOn) && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch, app: c.rex!.app !== false }),
       c.codex_app!.enabled === true && codexApp(),
+      c.s3!.enabled === true &&
+        checked("[s3]", () => {
+          if (!isTable(c.s3!.accounts)) throw new Error(`accounts is a table, [s3.accounts] NAME = "EMAIL", not ${JSON.stringify(c.s3!.accounts)}`)
+          return s3Connect({
+            relayUrl: String(c.s3!.relay_url),
+            secret: String(c.s3!.secret || "s3-connect"),
+            accounts: Object.fromEntries(Object.entries(c.s3!.accounts).map(([person, email]) => [person, String(email)])),
+          })
+        }),
       rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, checkSeconds: rest.check_seconds })),
     ],
     cpu: sandbox.cpu,
@@ -730,21 +773,69 @@ export const tomlRoot = (path: string): Root => {
     toml: file,
     profile: (name) => {
       if (!names.includes(name)) throw new SbxError({ message: `unknown profile "${name}" (configured: ${names.join(", ") || "none"}; see \`sbx profile ls\`)` })
-      const sections = layered(file, name)
-      if (sections.extends) throw new SbxError({ message: `profile ${name}: only a repo's config (.sbxctl/config.toml) can extend a profile; in ${path} give ${name} its own sections` })
-      return resolveProfile(name, profileInput(name, sections), {}, { source: path })
+      const team = layered(file, name)
+      if (team.extends) throw new SbxError({ message: `profile ${name}: only a repo's config (.sbxctl/config.toml) can extend a profile; in ${path} give ${name} its own sections` })
+      // On a control plane, for one person: their own settings on top, what is theirs to change.
+      const person = personLayer(name)
+      const sections = person ? (merge(team, person.kept) as Record<string, Section>) : team
+      return resolveProfile(name, profileInput(name, sections), {}, { source: path, ...(person?.ignored.length ? { ignored: person.ignored } : {}) })
     },
-    describe: (name) =>
-      describe(
+    describe: (name) => {
+      const person = personLayer(name)
+      // Seen by a person through a control plane, this file is the team's, and theirs is what it keeps for them.
+      return describe(
         [
           { from: "default", data: DEFAULTS },
-          { from: "your defaults", data: file.defaults ?? {} },
-          { from: "yours", data: file.profiles?.[name] ?? {} },
+          { from: person ? "team defaults" : "your defaults", data: file.defaults ?? {} },
+          { from: person ? "team" : "yours", data: file.profiles?.[name] ?? {} },
+          ...(person ? [{ from: "yours", data: person.kept }] : []),
         ],
-        () => true,
-        { source: path, shared: sharedIn(file.profiles?.[name], file.defaults), ignored: [] },
-      ),
+        person ? (key) => PERSON_ONLY.includes(key) : () => true,
+        { source: path, shared: sharedIn(file.profiles?.[name], file.defaults), ignored: person?.ignored ?? [] },
+      )
+    },
   }
+}
+
+/** A person's own settings for a profile, as the control plane that runs this command read them. */
+const personLayer = (name: string): { kept: Section; ignored: string[] } | undefined => {
+  const given = servedSettings(name)
+  if (!given) return undefined
+  const found = machineOnly(given, PERSON_ONLY)
+  // Kept before this rule, or written around it: a secret that is not theirs is left out.
+  const person = process.env.SBX_USER ?? ""
+  for (const [section, values] of Object.entries(found.kept)) {
+    if (!isTable(values)) continue
+    for (const [key, value] of Object.entries(values)) {
+      if (!ownSecretValue(`${section}.${key}`, value, person)) {
+        delete values[key]
+        found.ignored.push(`${section}.${key}`)
+      }
+    }
+  }
+  return found
+}
+
+/**
+ * A profile as a person's machine gets it from its control plane: its sections as the control
+ * plane has them for that person, used through it (`url`). `mine` is the person's own
+ * `[profiles.<name>]` on this machine, of which only what is theirs to change counts.
+ */
+export const controlledProfile = (name: string, sections: Section, url: string, mine: Section | undefined, source: string) => {
+  const { kept, ignored } = machineOnly(mine ?? {})
+  delete kept.extends
+  const all = merge(merge(merge(DEFAULTS, renamed(sections)), kept), { control: { url } }) as Record<string, Section>
+  return resolveProfile(name, profileInput(name, all), {}, { source, ignored })
+}
+
+/** A profile's sections for a person's machine: everything but who signs in and where it is kept. */
+export const sectionsForClient = (file: Section, name: string, person: Section | undefined): Section => {
+  const all = layered(file, name) as Section
+  const sections = person ? merge(all, machineOnly(person, PERSON_ONLY).kept) : all
+  delete sections.auth
+  delete sections.state
+  delete sections.cron
+  return sections
 }
 
 /**

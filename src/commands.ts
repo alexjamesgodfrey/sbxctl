@@ -40,6 +40,7 @@ export interface CommandInfo {
 /** Where each command runs for a profile with a control plane; one that is not here is `local`. */
 const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
   up: "both", sleep: "both", rm: "both", ls: "both", "preview ls": "both", "preview rm": "both",
+  "profile ls": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward",
   inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", doctor: "forward",
 }
 

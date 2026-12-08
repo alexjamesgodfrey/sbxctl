@@ -126,7 +126,8 @@ default), `workdir` (where its repo is, inside it), `owner`, `provider` (the nam
 was made on and stays on; null for an old sandbox, which is on its profile's own), `createdAt`,
 `wokeAt` and `sleptAt` (ISO 8601, or null), `wake`: null, or when it wakes by itself (`sbx
 wake`), as `{ cron, tz, at, next, last, error, by }`, and `tags`: what was noted on it with `sbx
-tag`, as `{ key: value }` (`{}` when nothing was). `sbx up --json` and `sbx sleep --json` print
+tag`, as `{ key: value }` (`{}` when nothing was), and `s3EnvironmentId`: the sandbox's environment
+in its maker's S3 Connect account, once it is linked (`[s3]`), else null. `sbx up --json` and `sbx sleep --json` print
 the same record as `sandbox`. `sbx ls --tag team=search --json` lists only the sandboxes with that
 tag, and `--tag team` those that have the key at all.
 `status` is one of:
@@ -576,6 +577,17 @@ sbx up api --no-open --json   # made or woken by the control plane, as the perso
 
 Giving a profile a control plane, or taking it away, is the person's decision, and theirs to do:
 `sbx profile set work control.url https://sbx.example.com`, then `sbx login -p work`.
+
+A control plane whose configuration is data (a `config.toml`) also hands its profiles to whoever
+signs in: after the person's `sbx login https://sbx.example.com`, its profiles are in
+`sbx profile ls --json` with no config file on this machine. For such a profile:
+
+- `sbx profile settings NAME --json` is answered by the control plane: `from` is `team` for what
+  the team's config says and `yours` for the person's own, and `changeable` is true only for what
+  is theirs to change (their model proxy, their apps, `git.name`, `git.email`).
+- `sbx profile set NAME SECTION.KEY VALUE` and `unset` change the person's own setting on the
+  control plane (`--json`: `{ profile, setting, value, changed, kept: "control plane" }`), so it
+  follows them to every machine and app. Anything else is the team's config, and is refused.
 
 ### Keep a secret of the person's own
 

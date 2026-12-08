@@ -89,6 +89,8 @@ export interface SandboxReport {
   wake: WakeReport | null
   /** What people and agents noted on it (`sbx tag`), as `{ key: value }`: any keys, sbxctl gives them no meaning. */
   tags: Tags
+  /** Its environment in its maker's S3 Connect account ([s3]), once linked; else null. */
+  s3EnvironmentId: string | null
 }
 
 export interface WakeReport {
@@ -131,4 +133,5 @@ export const sandboxReport = (sandbox: Sandbox): SandboxReport => ({
   sleptAt: iso(sandbox.sleptAt),
   wake: wakeReport(sandbox),
   tags: tagsOf(sandbox.plugins.core?.tags),
+  s3EnvironmentId: typeof sandbox.plugins.s3?.environmentId === "string" ? sandbox.plugins.s3.environmentId : null,
 })
