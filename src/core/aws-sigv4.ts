@@ -145,6 +145,51 @@ export const presignEksToken = (options: {
   return `k8s-aws-v1.${Buffer.from(presignedUrl, "utf8").toString("base64url")}`
 }
 
+/**
+ * Presign a virtual-hosted S3 GET URL using AWS SigV4 query-string authentication (`UNSIGNED-PAYLOAD`).
+ */
+export const presignS3GetUrl = (options: {
+  readonly bucket: string
+  readonly key: string
+  readonly region: string
+  readonly credentials: AwsCredentials
+  readonly expiresSeconds?: number
+  readonly now?: Date
+  readonly domain?: string
+}): string => {
+  const stamp = amzDate(options.now ?? new Date())
+  const day = stamp.slice(0, 8)
+  const domain = options.domain ?? awsEndpointDomain(options.region)
+  const host = `${options.bucket}.s3.${options.region}.${domain}`
+  const encodedKey = options.key
+    .replace(/^\/+/, "")
+    .split("/")
+    .map((seg) => rfc3986(seg))
+    .join("/")
+  const canonicalUri = `/${encodedKey}`
+  const scope = `${day}/${options.region}/s3/aws4_request`
+  const expires = String(Math.max(1, Math.min(604_800, Math.floor(options.expiresSeconds ?? 300))))
+  const params: Array<readonly [string, string]> = (
+    [
+      ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
+      ["X-Amz-Credential", `${options.credentials.AccessKeyId}/${scope}`],
+      ["X-Amz-Date", stamp],
+      ["X-Amz-Expires", expires],
+      ...(options.credentials.SessionToken ? ([["X-Amz-Security-Token", options.credentials.SessionToken]] as const) : []),
+      ["X-Amz-SignedHeaders", "host"],
+    ] as const
+  )
+    .slice()
+    .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])))
+  const qs = params.map(([k, v]) => `${rfc3986(k)}=${rfc3986(v)}`).join("&")
+  const canonical = ["GET", canonicalUri, qs, `host:${host}\n`, "host", "UNSIGNED-PAYLOAD"].join("\n")
+  const key = signingKey(options.credentials.SecretAccessKey, day, options.region, "s3")
+  const sig = createHmac("sha256", key)
+    .update(["AWS4-HMAC-SHA256", stamp, scope, sha256(canonical)].join("\n"))
+    .digest("hex")
+  return `https://${host}${canonicalUri}?${qs}&X-Amz-Signature=${sig}`
+}
+
 const credentialCache = new Map<string, Promise<AwsCredentials>>()
 const EXPIRING_SOON_MS = 60_000
 const STATIC_CREDS_TTL_MS = 600_000

@@ -11,7 +11,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { Cause, Clock, Duration, Effect, Exit, Layer } from "effect"
-import { exportAwsCredentials, invalidateAwsCredentials, presignEksToken } from "../src/core/aws-sigv4.ts"
+import { exportAwsCredentials, invalidateAwsCredentials, presignEksToken, presignS3GetUrl } from "../src/core/aws-sigv4.ts"
 import { STATE_DIR } from "../src/core/host.ts"
 import type { CoreSettings, SandboxPlugin, SandboxSpec } from "../src/core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type SandboxProviderShape } from "../src/core/provider.ts"
@@ -3323,6 +3323,564 @@ EOF
         server.stop(true)
       }
     } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("Tier 2 warm standby pods and direct client-signed restore", () => {
+  const go = <A, E>(e: Effect.Effect<A, E>) =>
+    Effect.runPromiseExit(e).then((exit) => {
+      if (Exit.isSuccess(exit)) return exit.value
+      throw Cause.squash(exit.cause)
+    })
+
+  test("presignS3GetUrl generates virtual-hosted SigV4 query URLs with canonical query ordering", () => {
+    const fixed = new Date("2026-12-08T01:02:03.000Z")
+    const withTok = presignS3GetUrl({
+      bucket: "sbx-snapshots-123456789012-us-west-2",
+      key: "/snapshots/sbx my-snap.tar.zst",
+      region: "us-west-2",
+      credentials: { AccessKeyId: "AKIATEST", SecretAccessKey: "secretkey", SessionToken: "tok/+=1" },
+      expiresSeconds: 300,
+      now: fixed,
+    })
+    const u = new URL(withTok)
+    expect(u.hostname).toBe("sbx-snapshots-123456789012-us-west-2.s3.us-west-2.amazonaws.com")
+    expect(u.pathname).toBe("/snapshots/sbx%20my-snap.tar.zst")
+    expect([...u.searchParams.keys()]).toEqual([
+      "X-Amz-Algorithm",
+      "X-Amz-Credential",
+      "X-Amz-Date",
+      "X-Amz-Expires",
+      "X-Amz-Security-Token",
+      "X-Amz-SignedHeaders",
+      "X-Amz-Signature",
+    ])
+    expect(u.searchParams.get("X-Amz-Expires")).toBe("300")
+    expect(u.searchParams.get("X-Amz-SignedHeaders")).toBe("host")
+    expect(u.searchParams.get("X-Amz-Signature")).toMatch(/^[0-9a-f]{64}$/)
+
+    const noTok = presignS3GetUrl({
+      bucket: "bkt",
+      key: "a/b.tar.zst",
+      region: "us-west-2",
+      credentials: { AccessKeyId: "AKIAONLY", SecretAccessKey: "secretonly" },
+      now: fixed,
+    })
+    expect(new URL(noTok).searchParams.has("X-Amz-Security-Token")).toBe(false)
+  })
+
+  test("launch.sh --standby wakes on go / exits on SIGTERM, --claim rejects double claim, and --restore handles direct-restore cache hit & standby direct_s3 miss", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-tier2-launch-"))
+    const launchPath = resolve(import.meta.dir, "../src/providers/nitro/guest/launch.sh")
+    try {
+      // 1. Real --standby process startup + prompt SIGTERM shutdown.
+      const standbyRun = join(dir, "s-run")
+      const standbyBin = join(dir, "s-bin")
+      const standbyDisk = join(dir, "s-disk")
+      const standbyRoot = join(dir, "s-root")
+      mkdirSync(standbyRun, { recursive: true })
+      mkdirSync(standbyBin, { recursive: true })
+      writeFileSync(join(standbyBin, "launch.sh"), readFileSync(launchPath, "utf8"), { mode: 0o755 })
+      writeFileSync(join(standbyBin, "layer.py"), "# stub layer.py\n")
+
+      const t0 = performance.now()
+      const standbyProc = Bun.spawn(["bash", launchPath, "--standby", "60", "1"], {
+        env: {
+          ...process.env,
+          SBX_RUN_DIR: standbyRun,
+          SBX_DISK_DIR: standbyDisk,
+          SBX_ROOT_DIR: standbyRoot,
+          SBX_STANDBY_BIN_DIR: standbyBin,
+        },
+        stderr: "pipe",
+        stdout: "pipe",
+      })
+      for (let i = 0; i < 100 && !existsSync(join(standbyRun, "sbx-standby-disk-ready")); i++) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      expect(existsSync(join(standbyRun, "sbx-standby-disk-ready"))).toBe(true)
+      standbyProc.kill("SIGTERM")
+      const [standbyCode, standbyStderr] = await Promise.all([standbyProc.exited, new Response(standbyProc.stderr).text()])
+      expect(standbyCode).toBe(0)
+      expect(performance.now() - t0).toBeLessThan(3000)
+      expect(standbyStderr).toContain("phase=standby_ready")
+
+      // 2. --claim populates files, signals FIFO, and rejects concurrent double claim with exit 2.
+      const cRun = join(dir, "c-run")
+      const cNitro = join(cRun, "sbx-nitro")
+      const cSnap = join(cRun, "sbx-snapshot")
+      mkdirSync(cRun, { recursive: true })
+      expect(spawnSync("mkfifo", ["-m", "600", join(cRun, "sbx-claim-fifo")]).status).toBe(0)
+      writeFileSync(join(cRun, "sbx-standby-disk-ready"), "")
+
+      const reader = Bun.spawn(["bash", "-c", `cat ${JSON.stringify(join(cRun, "sbx-claim-fifo"))}`], { stdout: "pipe" })
+      const multilineCmd = ["bash", "-c", "printf '%s\\n' 'line1'\nprintf '%s\\n' 'line2'"]
+      const claimPayload = JSON.stringify({
+        diskMode: "ephemeral",
+        diskGib: 30,
+        hosts: "10.0.0.2 side\n",
+        snapshotUrl: "",
+        exitId: "warm-abc-1-boot1-exit",
+        restoreJson: JSON.stringify({ base: { compression: "zstd" } }),
+        token: "tok-claim",
+        directRestoreJson: "{\"base\":{}}",
+        env: { FOO_VAR: "bar 'baz'", EMPTY_VAR: "" },
+        command: multilineCmd,
+      })
+      const claim1 = Bun.spawn(["bash", launchPath, "--claim"], {
+        stdin: Buffer.from(claimPayload),
+        env: { ...process.env, SBX_RUN_DIR: cRun, SBX_NITRO_DIR: cNitro, SBX_SNAPSHOT_DIR: cSnap },
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      const [claimCode, fifoOut, claimErr] = await Promise.all([
+        claim1.exited,
+        new Response(reader.stdout).text(),
+        new Response(claim1.stderr).text(),
+      ])
+      expect({ claimCode, fifoOut, claimErr }).toEqual({ claimCode: 0, fifoOut: "go\n", claimErr: "" })
+      expect(existsSync(join(cRun, "sbx-standby-claimed"))).toBe(true)
+      expect(readFileSync(join(cSnap, "token"), "utf8")).toBe("tok-claim")
+      expect(lstatSync(join(cSnap, "token")).mode & 0o777).toBe(0o400)
+      expect(lstatSync(join(cSnap, "direct-restore.json")).mode & 0o777).toBe(0o400)
+      expect(readFileSync(join(cRun, "sbx-claim-env.sh"), "utf8")).toContain("export FOO_VAR=")
+      expect(JSON.parse(readFileSync(join(cRun, "sbx-claim-command.json"), "utf8"))).toEqual(multilineCmd)
+      expect(existsSync(join(cNitro, "env.sh"))).toBe(false)
+      // Verify launch.sh's NUL-delimited standby_cmd parser keeps embedded newlines intact.
+      const parsedCmd = spawnSync(
+        "bash",
+        [
+          "-c",
+          `mapfile -d '' -t standby_cmd < <(jq -j '.[] + "\\u0000"' ${JSON.stringify(join(cRun, "sbx-claim-command.json"))}); printf '%d|%s' "\${#standby_cmd[@]}" "\${standby_cmd[2]}"`,
+        ],
+        { encoding: "utf8" },
+      )
+      expect(parsedCmd.status).toBe(0)
+      expect(parsedCmd.stdout).toBe(`3|${multilineCmd[2]}`)
+
+      const claim2 = Bun.spawn(["bash", launchPath, "--claim"], {
+        stdin: Buffer.from("{}"),
+        env: { ...process.env, SBX_RUN_DIR: cRun, SBX_NITRO_DIR: cNitro, SBX_SNAPSHOT_DIR: cSnap },
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      expect(await claim2.exited).toBe(2)
+
+      // 3. --restore with direct-restore.json: zero-sidecar cache hit and standby direct_s3 miss + POST /warm.
+      const mkArchive = (name: string, relDir: string, fileName: string, body: string) => {
+        const src = join(dir, `src-${name}`)
+        mkdirSync(join(src, relDir), { recursive: true })
+        writeFileSync(join(src, relDir, fileName), body)
+        const out = join(dir, `${name}.tar.zst`)
+        expect(spawnSync("bash", ["-c", `tar --numeric-owner -cf - -C ${JSON.stringify(src)} ${relDir} | zstd -q -1 -o ${JSON.stringify(out)}`]).status).toBe(0)
+        return readFileSync(out)
+      }
+      const baseBlob = mkArchive("base", "upper", "base.txt", "direct-base\n")
+      const deltaBlob = mkArchive("delta", "upper", "delta.txt", "direct-delta\n")
+
+      let baseCacheMiss = false
+      let deltaCacheMiss = false
+      let s3Hits = 0
+      const warmPosts: Array<{ path: string; body: string }> = []
+      const srv = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(req) {
+          const url = new URL(req.url)
+          if (url.pathname === "/health") return new Response("ok\n")
+          if (url.pathname === "/blobs/base.tar.zst") return baseCacheMiss ? new Response("miss", { status: 404 }) : new Response(baseBlob)
+          if (url.pathname === "/blobs/delta.tar.zst") return deltaCacheMiss ? new Response("miss", { status: 404 }) : new Response(deltaBlob)
+          if (url.pathname === "/s3/base.tar.zst") {
+            s3Hits += 1
+            return new Response(baseBlob)
+          }
+          if (url.pathname === "/s3/delta.tar.zst") {
+            s3Hits += 1
+            return new Response(deltaBlob)
+          }
+          if (url.pathname.startsWith("/warm/")) {
+            warmPosts.push({ path: url.pathname, body: await req.text() })
+            return new Response("accepted", { status: 202 })
+          }
+          return new Response("unexpected", { status: 500 })
+        },
+      })
+      try {
+        const origin = `http://127.0.0.1:${srv.port}`
+        const directJson = join(dir, "direct.json")
+        const restoreJson = join(dir, "restore.json")
+        const tok = join(dir, "tok")
+        writeFileSync(tok, "t")
+        writeFileSync(restoreJson, JSON.stringify({ base: { compression: "zstd" }, delta: { compression: "zstd" } }))
+        writeFileSync(
+          directJson,
+          JSON.stringify({
+            base: {
+              compression: "zstd",
+              sizeBytes: baseBlob.length,
+              cacheUrl: `${origin}/blobs/base.tar.zst`,
+              s3Url: `${origin}/s3/base.tar.zst`,
+              cacheWarmUrl: `${origin}/warm/base.tar.zst`,
+            },
+            delta: {
+              compression: "zstd",
+              sizeBytes: deltaBlob.length,
+              cacheUrl: `${origin}/blobs/delta.tar.zst`,
+              s3Url: `${origin}/s3/delta.tar.zst`,
+              cacheWarmUrl: `${origin}/warm/delta.tar.zst`,
+            },
+          }),
+        )
+
+        const hitDisk = join(dir, "disk-hit")
+        const pHit = Bun.spawn(["bash", launchPath, "--restore", hitDisk, restoreJson, "", tok, "/nonexistent/layer.py", directJson], {
+          env: { ...process.env, SBX_RUN_DIR: join(dir, "no-standby-run") },
+          stderr: "pipe",
+          stdout: "pipe",
+        })
+        const [cHit, eHit] = await Promise.all([pHit.exited, new Response(pHit.stderr).text()])
+        expect({ cHit, eHit }).toMatchObject({ cHit: 0 })
+        expect(eHit).toContain("mode=cache")
+        expect(s3Hits).toBe(0)
+        expect(readFileSync(join(hitDisk, "base/upper/base.txt"), "utf8")).toBe("direct-base\n")
+        expect(readFileSync(join(hitDisk, "upper/delta.txt"), "utf8")).toBe("direct-delta\n")
+
+        // Mixed cache hit/miss on non-standby run: 105MB-like base stays in cache while small delta falls back to direct_s3.
+        deltaCacheMiss = true
+        const mixedDisk = join(dir, "disk-mixed")
+        const pMixed = Bun.spawn(["bash", launchPath, "--restore", mixedDisk, restoreJson, "http://127.0.0.1:9", tok, "/nonexistent/layer.py", directJson], {
+          env: { ...process.env, SBX_RUN_DIR: join(dir, "no-standby-run-2") },
+          stderr: "pipe",
+          stdout: "pipe",
+        })
+        const [cMixed, eMixed] = await Promise.all([pMixed.exited, new Response(pMixed.stderr).text()])
+        expect({ cMixed, eMixed }).toMatchObject({ cMixed: 0 })
+        expect(eMixed).toContain("part=base mode=cache")
+        expect(eMixed).toContain("part=delta mode=direct_s3")
+        expect(s3Hits).toBe(1)
+        expect(readFileSync(join(mixedDisk, "base/upper/base.txt"), "utf8")).toBe("direct-base\n")
+        expect(readFileSync(join(mixedDisk, "upper/delta.txt"), "utf8")).toBe("direct-delta\n")
+        await new Promise((r) => setTimeout(r, 80))
+        expect(warmPosts.map((w) => JSON.parse(w.body).url)).toEqual([`${origin}/s3/delta.tar.zst`])
+
+        s3Hits = 0
+        warmPosts.length = 0
+        baseCacheMiss = true
+        deltaCacheMiss = true
+        const missDisk = join(dir, "disk-miss")
+        const pMiss = Bun.spawn(["bash", launchPath, "--restore", missDisk, restoreJson, "", tok, "/nonexistent/layer.py", directJson], {
+          env: { ...process.env, SBX_RUN_DIR: cRun },
+          stderr: "pipe",
+          stdout: "pipe",
+        })
+        const [cMiss, eMiss] = await Promise.all([pMiss.exited, new Response(pMiss.stderr).text()])
+        expect({ cMiss, eMiss }).toMatchObject({ cMiss: 0 })
+        expect(eMiss).toContain("mode=direct_s3")
+        expect(s3Hits).toBe(2)
+        expect(readFileSync(join(missDisk, "base/upper/base.txt"), "utf8")).toBe("direct-base\n")
+        expect(readFileSync(join(missDisk, "upper/delta.txt"), "utf8")).toBe("direct-delta\n")
+        await new Promise((r) => setTimeout(r, 80))
+        expect(warmPosts.length).toBe(2)
+        expect(warmPosts.map((w) => JSON.parse(w.body).url).sort()).toEqual([`${origin}/s3/base.tar.zst`, `${origin}/s3/delta.tar.zst`])
+      } finally {
+        srv.stop(true)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("sbx reserve --warm validates disk/flags, builds standby pods, excludes claimed pods from reserve rm", async () => {
+    const fake = fakeNitro()
+    const { createAwsServices } = await import("../src/providers/nitro/aws.ts")
+    const makeHarness = (extra: NitroOptions = {}) => {
+      const opts = resolveNitroOptions({ ...REGION, reserve: 4, ...extra })
+      const aws = createAwsServices(opts, fake.transport)
+      const images = createImageBuilder(opts, aws, fake.transport)
+      const cluster = createCluster(opts, aws, images, fake.transport)
+      const held = createReservations(opts, cluster, images, fake.transport)
+      const commands = reserveCommands(opts, held)
+      const ctx = {
+        profile: { name: "work", flags: "-p work" },
+        settings: { cpu: 2, memoryMiB: 4096 },
+        imageSpec: () => IMAGE,
+        companionSpecs: async () => ({ sidecarImages: [], hasEgress: true }),
+        say: () => {},
+      }
+      const runCmd = async (name: string, values: Record<string, string | boolean>) => {
+        const printed: string[] = []
+        const log = spyOn(console, "log").mockImplementation((l?: unknown) => void printed.push(String(l)))
+        try {
+          await commands.find((c) => c.name === name)!.run(ctx as never, { values, positionals: [] })
+        } finally {
+          log.mockRestore()
+        }
+        return printed.at(-1) ?? ""
+      }
+      return { runCmd }
+    }
+
+    const ebsHarness = makeHarness({ disk: "ebs" })
+    await expect(ebsHarness.runCmd("reserve", { count: "1", warm: true })).rejects.toThrow('disk = "ephemeral"')
+
+    const ephHarness = makeHarness()
+    await expect(ephHarness.runCmd("reserve", { count: "1", warm: true, "no-image": true })).rejects.toThrow("--no-image")
+
+    const regJson = JSON.parse(await ephHarness.runCmd("reserve", { count: "1", "no-image": true, json: true }))
+    expect(regJson.warm).toBeUndefined()
+
+    const warmJson = JSON.parse(await ephHarness.runCmd("reserve", { count: "2", ttl: "1h", warm: true, wait: true, json: true }))
+    expect(warmJson).toMatchObject({ warm: true, slots: 2, ready: 2, cpu: 2, memoryMiB: 4096 })
+
+    const cmNames = fake.names("configmap").filter((n) => n.startsWith("sbx-standby-cfg-"))
+    expect(cmNames).toHaveLength(1)
+    expect(fake.the("pod", `warm-${warmJson.id}-1`)!.metadata.labels["sbxctl.dev/role"]).toBe("standby")
+    expect(fake.the("pod", `warm-${warmJson.id}-1`)!.spec.priorityClassName).toBeUndefined()
+    expect(fake.the("pod", `warm-${warmJson.id}-1`)!.spec.containers[0].command).toEqual([
+      "bash",
+      "/run/sbx-standby-bin/launch.sh",
+      "--standby",
+      "3600",
+      "30",
+    ])
+    expect(fake.the("pod", `warm-${warmJson.id}-1`)!.metadata.annotations["sandbox.amazonaws.com/ingress-bandwidth"]).toBe("2G")
+
+    const listed = JSON.parse(await ephHarness.runCmd("reserve ls", { json: true }))
+    expect(listed.reservations.find((r: any) => r.id === warmJson.id)).toMatchObject({ warm: true, slots: 2 })
+
+    // Simulate claiming slot 1 by changing role -> sandbox; reserve rm must leave it untouched.
+    fake.the("pod", `warm-${warmJson.id}-1`)!.metadata.labels["sbxctl.dev/role"] = "sandbox"
+    fake.the("pod", `warm-${warmJson.id}-1`)!.metadata.labels["sbxctl.dev/sandbox"] = "sbx-api"
+    const rmJson = JSON.parse(await ephHarness.runCmd("reserve rm", { json: true, all: true }))
+    expect(rmJson.removed).toContain(warmJson.id)
+    expect(fake.the("pod", `warm-${warmJson.id}-1`)).toBeDefined()
+    expect(fake.the("pod", `warm-${warmJson.id}-2`)).toBeUndefined()
+  })
+
+  test("cluster.create atomically claims matching standby pod on 409 retry, excludes snapshot from companions, enforces NameInUse, and stop removes all", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-claim-cluster-"))
+    const ca = generateEphemeralCa("claim-cluster-ca")
+    const req = spawnSync("openssl", ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", join(dir, "k.key"), "-subj", "/CN=127.0.0.1"], { encoding: "utf8" })
+    writeFileSync(join(dir, "ca.crt"), ca.caCert)
+    writeFileSync(join(dir, "ca.key"), ca.caKey)
+    writeFileSync(join(dir, "k.csr"), req.stdout)
+    writeFileSync(join(dir, "ext.cnf"), "subjectAltName=IP:127.0.0.1\n")
+    const signed = spawnSync("openssl", ["x509", "-req", "-in", join(dir, "k.csr"), "-CA", join(dir, "ca.crt"), "-CAkey", join(dir, "ca.key"), "-CAcreateserial", "-days", "1", "-extfile", join(dir, "ext.cnf")], { encoding: "utf8" })
+
+    const launchSh = readFileSync(resolve(import.meta.dir, "../src/providers/nitro/guest/launch.sh"), "utf8")
+    const layerPy = readFileSync(resolve(import.meta.dir, "../src/providers/nitro/guest/layer.py"), "utf8")
+    const standbyCfgHash = createHash("sha256").update(`${launchSh}\0${layerPy}`).digest("hex").slice(0, 12)
+    const imgUri = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`
+    const imgHash = createHash("sha256").update(imgUri).digest("hex").slice(0, 16)
+
+    const mkStandby = (name: string, ts: string) => ({
+      kind: "Pod",
+      metadata: {
+        name,
+        namespace: "sbx",
+        resourceVersion: "5",
+        creationTimestamp: ts,
+        labels: {
+          "sbxctl.dev/app": "sbx",
+          "sbxctl.dev/role": "standby",
+          "sbxctl.dev/image-hash": imgHash,
+          "sbxctl.dev/arch": "arm64",
+          "sbxctl.dev/cpu": "2",
+          "sbxctl.dev/mem": "4096",
+          "sbxctl.dev/disk-gib": "30",
+          "sbxctl.dev/standby-cfg": standbyCfgHash,
+        },
+        annotations: { "sbxctl.dev/expires": new Date(Date.now() + 300_000).toISOString() },
+      },
+      spec: { activeDeadlineSeconds: 90000, nodeName: "node-a" },
+      status: { phase: "Running", podIP: "10.0.0.21", startTime: ts, containerStatuses: [{ state: { running: {} } }] },
+    })
+
+    const nowMs = Date.now()
+    const objects = new Map<string, Record<string, any>>([
+      ["services/sbx/sbx-blob-cache", { kind: "Service", metadata: { name: "sbx-blob-cache", namespace: "sbx" }, spec: { clusterIP: "172.20.8.8" } }],
+      ["secrets/sbx/sbx-blob-cache-auth", { kind: "Secret", metadata: { name: "sbx-blob-cache-auth", namespace: "sbx" }, data: { token: Buffer.from("cache-hmac-secret").toString("base64") } }],
+      ["pods/sbx/warm-aa-2", mkStandby("warm-aa-2", new Date(nowMs - 1000).toISOString())],
+      ["pods/sbx/warm-aa-1", mkStandby("warm-aa-1", new Date(nowMs - 2000).toISOString())],
+    ])
+    let rv = 20
+    let svcSeq = 10
+    let patchAttempts = 0
+    let allowWarm2 = false
+    const execCalls: Array<{ pod: string; command: ReadonlyArray<string>; stdin?: string }> = []
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: signed.stdout, key: readFileSync(join(dir, "k.key"), "utf8") },
+      async fetch(req) {
+        const url = new URL(req.url)
+        const parts = url.pathname.split("/").filter(Boolean)
+        const plural = parts[4] ?? ""
+        const name = parts[5]
+        if (req.method === "GET" && url.searchParams.get("watch") === "true") {
+          return new Response(new ReadableStream({ start() {} }), { status: 200 })
+        }
+        if (req.method === "GET" && !name) {
+          const sel = url.searchParams.get("labelSelector")?.split(",").map((s) => s.split("=") as [string, string]) ?? []
+          const items = [...objects.entries()]
+            .filter(([k, o]) => k.startsWith(`${plural}/sbx/`) && sel.every(([lk, lv]) => o.metadata?.labels?.[lk] === lv))
+            .map(([, o]) => o)
+          return Response.json({ kind: "List", metadata: { resourceVersion: String(rv) }, items })
+        }
+        if (req.method === "GET" && name) {
+          const found = objects.get(`${plural}/sbx/${name}`)
+          return found ? Response.json(found) : Response.json({ status: "Failure", reason: "NotFound" }, 404)
+        }
+        if (req.method === "POST") {
+          const obj = JSON.parse(await req.text()) as Record<string, any>
+          const k = `${plural}/sbx/${obj.metadata.name}`
+          obj.metadata.resourceVersion = String(++rv)
+          if (plural === "services") obj.spec.clusterIP = `172.20.9.${++svcSeq}`
+          if (plural === "pods") obj.status = { phase: "Pending", containerStatuses: [] }
+          objects.set(k, obj)
+          return Response.json(obj, 201)
+        }
+        if (req.method === "PATCH") {
+          patchAttempts += 1
+          if (name === "warm-aa-2" && !allowWarm2) {
+            return Response.json({ status: "Failure", reason: "Conflict", message: "test mismatch" }, 409)
+          }
+          const cur = objects.get(`${plural}/sbx/${name}`)
+          if (!cur) return Response.json({ status: "Failure", reason: "NotFound" }, 404)
+          const ops = JSON.parse(await req.text()) as Array<{ op: string; path: string; value?: any }>
+          for (const op of ops) {
+            if (op.op === "replace" || op.op === "add") {
+              if (op.path.startsWith("/metadata/labels/")) {
+                const lk = op.path.slice("/metadata/labels/".length).replaceAll("~1", "/")
+                cur.metadata.labels[lk] = op.value
+              } else if (op.path.startsWith("/metadata/annotations/")) {
+                const ak = op.path.slice("/metadata/annotations/".length).replaceAll("~1", "/")
+                cur.metadata.annotations[ak] = op.value
+              }
+            }
+          }
+          cur.metadata.resourceVersion = String(++rv)
+          return Response.json(cur)
+        }
+        if (req.method === "DELETE") {
+          const sel = url.searchParams.get("labelSelector")?.split(",").map((s) => s.split("=") as [string, string]) ?? []
+          for (const [k, o] of [...objects.entries()]) {
+            if (!k.startsWith(`${plural}/sbx/`)) continue
+            if (name ? o.metadata.name === name : sel.every(([lk, lv]) => o.metadata?.labels?.[lk] === lv)) {
+              objects.delete(k)
+            }
+          }
+          return Response.json({ kind: "Status", status: "Success" })
+        }
+        return Response.json({ kind: "List", items: [] })
+      },
+    })
+
+    const clusterName = `claim-${Date.now()}`
+    const ownPrefix = join(STATE_DIR, "nitro", `us-west-2-${clusterName}`)
+    try {
+      const fake = fakeNitro()
+      fake.ecrImages.add(`sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`)
+      const transport: NitroTransport = {
+        ...fake.transport,
+        sleep: async () => {},
+        exec: async (cmd, args) => {
+          if (cmd === "aws" && args[0] === "configure") {
+            return { code: 0, stdout: JSON.stringify({ AccessKeyId: "AKIACLAIM", SecretAccessKey: "sec", SessionToken: "tok" }), stderr: "" }
+          }
+          return fake.transport.exec(cmd, args)
+        },
+        execWs: async (url, opts) => {
+          const u = new URL(url)
+          const podName = u.pathname.split("/").filter(Boolean)[5]!
+          const command = u.searchParams.getAll("command")
+          execCalls.push({ pod: podName, command, ...(opts?.stdin !== undefined ? { stdin: opts.stdin } : {}) })
+          return { code: 0, stdout: "", stderr: "" }
+        },
+        fetch: async (url, init) => {
+          if (url.startsWith("https://127.0.0.1:")) return defaultNitroTransport.fetch!(url, init)
+          if (url.startsWith("https://sts.")) return { status: 200, headers: new Headers(), text: async () => `<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:t</Arn></GetCallerIdentityResult></GetCallerIdentityResponse>`, body: null }
+          if (url.startsWith("https://eks.")) return { status: 200, headers: new Headers(), text: async () => JSON.stringify({ cluster: { status: "ACTIVE", version: "1.37", endpoint: `https://127.0.0.1:${server.port}`, certificateAuthority: { data: Buffer.from(ca.caCert).toString("base64") } } }), body: null }
+          if (url.includes("/snapshots/snap-wake1.json")) {
+            return {
+              status: 200,
+              headers: new Headers(),
+              text: async () =>
+                JSON.stringify({
+                  version: 2,
+                  kind: "base",
+                  id: "snap-wake1",
+                  image: imgUri,
+                  arch: "arm64",
+                  compression: "zstd",
+                  dataKey: "snapshots/snap-wake1.tar.zst",
+                  sizeBytes: 1234,
+                  sandbox: "sbx-api",
+                  createdAt: new Date().toISOString(),
+                }),
+              body: null,
+            }
+          }
+          return { status: 200, headers: new Headers(), text: async () => "{}", body: null }
+        },
+      }
+      const def = nitroWith({ region: "us-west-2", cluster: clusterName }, { transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+      const made = await create(service)
+      expect(patchAttempts).toBe(2)
+      expect(made.id).toStartWith("nitro:pod:warm-aa-1:")
+      expect(made.awaitSidecars).toBeUndefined()
+      expect(execCalls).toHaveLength(1)
+      expect(execCalls[0]!.pod).toBe("warm-aa-1")
+      expect(execCalls[0]!.command).toEqual(["bash", "/run/sbx-standby-bin/launch.sh", "--claim"])
+      const sent = JSON.parse(execCalls[0]!.stdin!)
+      expect(sent.env).toEqual({ GIT_TERMINAL_PROMPT: "0" })
+      expect(sent.command).toEqual(["bash", "-c", "echo runner"])
+      expect(sent.snapshotUrl).toMatch(/^http:\/\/172\.20\.9\.\d+:8080$/)
+
+      const snapPodKeys = [...objects.keys()].filter((k) => /^pods\/sbx\/sbx-api-sn-[0-9a-f]{8}$/.test(k))
+      expect(snapPodKeys).toHaveLength(1)
+      expect(objects.get(snapPodKeys[0]!)?.spec?.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution?.[0]?.preference?.matchExpressions?.[0]).toEqual({
+        key: "kubernetes.io/hostname",
+        operator: "In",
+        values: ["node-a"],
+      })
+      expect(JSON.parse(objects.get("secrets/sbx/sbx-api-snapshot")!.stringData["config.json"]).pod).toBe("warm-aa-1")
+
+      const snapOut = await go(made.snapshot)
+      expect(snapOut).toStartWith("nitro:s3:warm-aa-1-")
+      const snapExec = execCalls.find((c) => c.command.includes("--snapshot"))
+      expect(snapExec?.pod).toBe("warm-aa-1")
+      expect(snapExec?.command).toEqual(["bash", "/run/sbx-nitro/launch.sh", "--snapshot", snapOut.replace(/^nitro:s3:/, "")])
+
+      // NameInUse rejects a second create() for the same sandbox name even though pod name is warm-aa-1.
+      const dup = await Effect.runPromiseExit(service.create(request(), { announceBuild: () => {} }))
+      expect(Exit.isFailure(dup) && Cause.squash(dup.cause) instanceof NameInUse).toBe(true)
+
+      await go(made.terminate)
+      expect(objects.has("pods/sbx/warm-aa-1")).toBe(false)
+      expect(objects.has(snapPodKeys[0]!)).toBe(false)
+      expect(objects.has("pods/sbx/warm-aa-2")).toBe(true)
+
+      // Waking from an S3 snapshot claims warm-aa-2 and populates signed directRestoreJson.
+      allowWarm2 = true
+      const woken = await create(service, { image: { snapshot: s3SnapshotId("snap-wake1") } })
+      expect(woken.id).toStartWith("nitro:pod:warm-aa-2:")
+      const wakeClaim = JSON.parse(execCalls.find((c) => c.pod === "warm-aa-2" && c.command.includes("--claim"))!.stdin!)
+      const direct = JSON.parse(wakeClaim.directRestoreJson)
+      expect(direct.base.compression).toBe("zstd")
+      expect(direct.base.cacheUrl).toMatch(/^http:\/\/172\.20\.8\.8:8081\/blobs\/snapshots\/snap-wake1\.tar\.zst\?exp=/)
+      expect(direct.base.s3Url).toContain("X-Amz-Signature=")
+      expect(direct.base.cacheWarmUrl).toMatch(/^http:\/\/172\.20\.8\.8:8081\/warm\/snapshots\/snap-wake1\.tar\.zst\?exp=/)
+      await go(woken.terminate)
+      expect(objects.has("pods/sbx/warm-aa-2")).toBe(false)
+    } finally {
+      server.stop(true)
+      rmSync(`${ownPrefix}.kubeconfig`, { force: true })
+      rmSync(`${ownPrefix}.token`, { force: true })
       rmSync(dir, { recursive: true, force: true })
     }
   })

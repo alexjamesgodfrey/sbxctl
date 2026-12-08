@@ -84,13 +84,13 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
       : {}),
     snapshot: attempt("snapshot", () => cluster.snapshot(running)),
     stopAndSnapshot: attempt("snapshot", () => cluster.stopAndSnapshot(running)),
-    terminate: attempt("stop", () => cluster.stop(running.pod)),
+    terminate: attempt("stop", () => cluster.stop(running.sandboxKey ?? running.pod)),
     // Legacy disk-backed sandboxes keep a standalone PVC that `destroy` removes; S3-backed ones
     // use ephemeral disks that Kubernetes removes with the pod.
     ...(running.legacyDisk
       ? {
           destroy: attempt("remove", async () => {
-            await Promise.all([cluster.stop(running.pod), cluster.removeDisk(running.legacyDisk!)])
+            await Promise.all([cluster.stop(running.sandboxKey ?? running.pod), cluster.removeDisk(running.legacyDisk!)])
           }),
         }
       : {}),
@@ -103,7 +103,7 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
         const local = await cluster.forward(running.pod, port)
         return { url: `http://127.0.0.1:${local}`, token: "port-forward" }
       }),
-    sidecarExec: (sidecar, command, options) => attempt(`exec in ${sidecar}`, () => cluster.execIn(cluster.sidecarPod(running.pod, sidecar), "sidecar", command, options)),
+    sidecarExec: (sidecar, command, options) => attempt(`exec in ${sidecar}`, () => cluster.execIn(cluster.sidecarPod(running.sandboxKey ?? running.pod, sidecar), "sidecar", command, options)),
   })
 
   const service: SandboxProviderShape = {

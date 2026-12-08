@@ -77,14 +77,23 @@ export interface Reservation {
   readonly cpu: number
   readonly memoryMiB: number
   readonly image: string
+  /** Set when slots are pre-booted warm standby microVMs (`sbx reserve --warm`). */
+  readonly warm?: boolean
 }
 
 export const createReservations = (config: NitroConfig, cluster: Cluster, images: ImageBuilder, transport: NitroTransport) => {
-  const mine = (profile: string) => `${ROLE}=reservation,${PROFILE}=${labelOf(profile)}`
+  const mine = (profile: string, role: "reservation" | "standby" = "reservation") => `${ROLE}=${role},${PROFILE}=${labelOf(profile)}`
+  const isPodRunning = (pod: KubeObject) =>
+    pod.status?.phase === "Running" &&
+    (!(pod.status?.containerStatuses?.length) || (pod.status.containerStatuses as ReadonlyArray<KubeObject>).some((s) => Boolean(s.state?.running)))
 
   /** The profile's slots that still hold room. One that ended (its time came) holds none: it is removed here. */
   const slots = async (profile: string): Promise<KubeObject[]> => {
-    const all = (await cluster.listPods(mine(profile))).filter((pod) => !pod.metadata?.deletionTimestamp)
+    const [regular, warm] = await Promise.all([
+      cluster.listPods(mine(profile, "reservation")),
+      cluster.listPods(mine(profile, "standby")),
+    ])
+    const all = [...regular, ...warm].filter((pod) => !pod.metadata?.deletionTimestamp)
     const over = all.filter((pod) => pod.status?.phase === "Succeeded" || pod.status?.phase === "Failed")
     if (over.length) await cluster.deletePodsByNames(over.map((pod) => String(pod.metadata.name)))
     return all.filter((pod) => !over.includes(pod))
@@ -98,16 +107,18 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
     }
     return [...byId.entries()].map(([id, of]) => {
       const first = of[0]!
+      const isWarm = first.metadata?.labels?.[ROLE] === "standby"
       const asked = first.spec?.containers?.[0]?.resources?.requests ?? {}
       return {
         id,
         by: String(first.metadata?.labels?.[OWNER] ?? ""),
         slots: of.length,
-        ready: of.filter((pod) => pod.status?.phase === "Running").length,
+        ready: of.filter(isPodRunning).length,
         expires: String(first.metadata?.annotations?.[EXPIRES] ?? ""),
         cpu: cpus(String(asked.cpu ?? "0")),
         memoryMiB: mebibytes(String(asked.memory ?? "0")),
         image: String(first.spec?.containers?.[0]?.image ?? ""),
+        ...(isWarm ? { warm: true } : {}),
       }
     })
   }
@@ -123,9 +134,16 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
       readonly image?: ImageSpec
       readonly warmImages?: ReadonlyArray<ImageSpec>
       readonly hasEgress?: boolean
+      readonly warm?: boolean
     },
     announce: (message: string) => void,
   ): Promise<Reservation> => {
+    if (request.warm && !request.image) {
+      throw fail("--warm needs the profile's image and cannot be combined with --no-image")
+    }
+    if (request.warm && config.disk !== "ephemeral") {
+      throw fail(`warm standby pods need [nitro] disk = "ephemeral", not ${JSON.stringify(config.disk)}`)
+    }
     const held = (await slots(profile)).length
     if (held + request.count > config.reserve) {
       throw fail(
@@ -151,37 +169,59 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
     }
     const id = randomBytes(3).toString("hex")
     const expires = new Date(Date.now() + request.seconds * 1000).toISOString()
-    const asked = { cpu: `${Math.round(request.cpu * 1000) + BESIDE.cpuMilli}m`, memory: `${request.memoryMiB + BESIDE.memoryMiB}Mi` }
-    const initContainers = initImages.map((img, idx) => ({
-      name: `warm-${idx + 1}`,
-      image: img,
-      command: ["true"],
-      resources: { requests: { cpu: "50m", memory: "64Mi" }, limits: { cpu: "50m", memory: "64Mi" } },
-    }))
-    const pods = Array.from({ length: request.count }, (_, i): KubeObject => ({
-      apiVersion: "v1",
-      kind: "Pod",
-      metadata: {
-        // No sandbox's pod is called this: theirs start with "sbx-".
-        name: `hold-${id}-${i + 1}`,
-        namespace: config.namespace,
-        labels: { "sbxctl.dev/app": config.app, [ROLE]: "reservation", [RESERVATION]: id, [PROFILE]: labelOf(profile), [OWNER]: labelOf(me()) },
-        annotations: { "karpenter.sh/do-not-disrupt": "true", [EXPIRES]: expires },
-      },
-      spec: {
-        // As a sandbox's pod, so that it is given the kind of node a sandbox is given.
-        runtimeClassName: config.runtimeClass,
-        nodeSelector: { "kubernetes.io/arch": arch },
-        priorityClassName: config.reservePriorityClass,
-        restartPolicy: "Never",
-        automountServiceAccountToken: false,
-        enableServiceLinks: false,
-        terminationGracePeriodSeconds: 1,
-        activeDeadlineSeconds: request.seconds,
-        ...(initContainers.length ? { initContainers } : {}),
-        containers: [{ name: "hold", image, command: [...HOLD_COMMAND], resources: { requests: asked, limits: asked } }],
-      },
-    }))
+    const profileLabel = labelOf(profile)
+    const ownerLabel = labelOf(me())
+    let pods: KubeObject[]
+    if (request.warm) {
+      await cluster.ensureStandbyConfigMap()
+      pods = Array.from({ length: request.count }, (_, i) =>
+        cluster.standbyPodSpec({
+          reservationId: id,
+          slotIndex: i + 1,
+          profileLabel,
+          ownerLabel,
+          ttlSeconds: request.seconds,
+          expires,
+          cpu: request.cpu,
+          memoryMiB: request.memoryMiB,
+          image,
+          arch,
+          ...(initImages.length ? { initImages } : {}),
+        }),
+      )
+    } else {
+      const asked = { cpu: `${Math.round(request.cpu * 1000) + BESIDE.cpuMilli}m`, memory: `${request.memoryMiB + BESIDE.memoryMiB}Mi` }
+      const initContainers = initImages.map((img, idx) => ({
+        name: `warm-${idx + 1}`,
+        image: img,
+        command: ["true"],
+        resources: { requests: { cpu: "50m", memory: "64Mi" }, limits: { cpu: "50m", memory: "64Mi" } },
+      }))
+      pods = Array.from({ length: request.count }, (_, i): KubeObject => ({
+        apiVersion: "v1",
+        kind: "Pod",
+        metadata: {
+          // No sandbox's pod is called this: theirs start with "sbx-".
+          name: `hold-${id}-${i + 1}`,
+          namespace: config.namespace,
+          labels: { "sbxctl.dev/app": config.app, [ROLE]: "reservation", [RESERVATION]: id, [PROFILE]: profileLabel, [OWNER]: ownerLabel },
+          annotations: { "karpenter.sh/do-not-disrupt": "true", [EXPIRES]: expires },
+        },
+        spec: {
+          // As a sandbox's pod, so that it is given the kind of node a sandbox is given.
+          runtimeClassName: config.runtimeClass,
+          nodeSelector: { "kubernetes.io/arch": arch },
+          priorityClassName: config.reservePriorityClass,
+          restartPolicy: "Never",
+          automountServiceAccountToken: false,
+          enableServiceLinks: false,
+          terminationGracePeriodSeconds: 1,
+          activeDeadlineSeconds: request.seconds,
+          ...(initContainers.length ? { initContainers } : {}),
+          containers: [{ name: "hold", image, command: [...HOLD_COMMAND], resources: { requests: asked, limits: asked } }],
+        },
+      }))
+    }
     try {
       await cluster.apply(`holding room on ${config.description}`, pods)
     } catch (cause) {
@@ -195,10 +235,10 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
   }
 
   /** Wait until every slot of a reservation that is still held is on a node, with its image. */
-  const wait = async (profile: string, id: string, say: (message: string) => void, timeoutMs = 900_000): Promise<Reservation | null> => {
+  const wait = async (profile: string, id: string, say: (message: string) => void, timeoutMs = 900_000, warm = false): Promise<Reservation | null> => {
     let said = -1
     if (cluster.watchPods) {
-      const selector = `${mine(profile)},${RESERVATION}=${id}`
+      const selector = `${mine(profile, warm ? "standby" : "reservation")},${RESERVATION}=${id}`
       const pods = new Map<string, KubeObject>()
       let result: Reservation | null = null
       let done = false
@@ -265,7 +305,11 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
       found.map((r) =>
         // Until they are gone: room that is still being given back looks taken to whatever is made
         // next, and the cluster would bring a node for it that nobody needs.
-        cluster.deletePodsBySelector(`letting reservation ${r.id} go`, `${mine(profile)},${RESERVATION}=${r.id}`, 120),
+        cluster.deletePodsBySelector(
+          `letting reservation ${r.id} go`,
+          `${mine(profile, r.warm ? "standby" : "reservation")},${RESERVATION}=${r.id}`,
+          120,
+        ),
       ),
     )
     return found
@@ -291,17 +335,20 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
       count: { type: "string", description: "how many sandboxes' worth of room" },
       ttl: { type: "string", description: "how long it is held at the most: 30m, 2h (default 30m, at most 12h)" },
       wait: { type: "boolean", description: "wait until the nodes are up and have the image" },
+      warm: { type: "boolean", description: "pre-boot warm standby sandboxes (ephemeral disk, ready to claim)" },
       "no-image": { type: "boolean", description: "hold the nodes only, without the profile's image on them" },
       json: { type: "boolean", description: "print the reservation as JSON" },
     },
     run: async (ctx, { values, positionals }) => {
-      const usage = "usage: sbx reserve --count N [--ttl 30m] [--wait] [--no-image] [--json]"
+      const usage = "usage: sbx reserve --count N [--ttl 30m] [--wait] [--warm] [--no-image] [--json]"
       if (positionals.length) throw new Error(`${usage} (\`sbx reserve ls\` lists what is held, \`sbx reserve rm ID\` lets it go)`)
       const count = Number(values.count)
       if (typeof values.count !== "string" || !Number.isInteger(count) || count < 1) throw new Error(`${usage}: --count is how many sandboxes to hold room for, 1 or more`)
       const seconds = ttlSeconds(values.ttl as string | undefined)
       const { cpu, memoryMiB } = ctx.settings
       const noImage = values["no-image"] === true
+      const warm = values.warm === true
+      if (warm && noImage) throw new Error(`${usage}: --warm cannot be combined with --no-image`)
       const companions = noImage ? undefined : await ctx.companionSpecs?.().catch(() => undefined)
       let made = await held.reserve(
         ctx.profile.name,
@@ -310,16 +357,17 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
           seconds,
           cpu,
           memoryMiB,
+          ...(warm ? { warm: true } : {}),
           ...(noImage ? {} : { image: ctx.imageSpec(), ...(companions ? { warmImages: companions.sidecarImages, hasEgress: companions.hasEgress } : {}) }),
         },
         ctx.say,
       )
       ctx.say(
-        `holding room for ${count} sandbox${count === 1 ? "" : "es"} of profile ${ctx.profile.name} on ${config.description} until ${until(made.expires)} at the latest (reservation ${made.id}): ${made.cpu} vCPU and ${made.memoryMiB} MiB each`,
+        `holding ${warm ? "warm standby " : "room for "}${count} sandbox${count === 1 ? "" : "es"} of profile ${ctx.profile.name} on ${config.description} until ${until(made.expires)} at the latest (reservation ${made.id}): ${made.cpu} vCPU and ${made.memoryMiB} MiB each`,
       )
       if (values.wait === true) {
         const t0 = Date.now()
-        made = (await held.wait(ctx.profile.name, made.id, ctx.say)) ?? { ...made, slots: 0, ready: 0 }
+        made = (await held.wait(ctx.profile.name, made.id, ctx.say, 900_000, warm)) ?? { ...made, slots: 0, ready: 0 }
         ctx.say(made.slots ? `all ${made.slots} ready after ${Math.round((Date.now() - t0) / 1000)}s: a new sandbox starts there in seconds` : `sandboxes took every slot while it waited`)
       } else ctx.say(`the nodes and the image are coming: \`sbx reserve ls ${ctx.profile.flags}\` says when they are there`)
       ctx.say(`it costs what its nodes cost until then: \`sbx reserve rm ${made.id} ${ctx.profile.flags}\` lets it go sooner`)
@@ -337,7 +385,7 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
       if (values.json === true) return void console.log(JSON.stringify({ profile: ctx.profile.name, max: config.reserve, held: total, reservations: all }, null, 2))
       if (!all.length) return void console.log(`no room is held for profile ${ctx.profile.name} (it may hold ${config.reserve}: sbx reserve --count N)`)
       console.log(`${"ID".padEnd(8)} ${"BY".padEnd(12)} ${"SLOTS".padEnd(6)} ${"READY".padEnd(6)} ${"UNTIL".padEnd(6)} EACH`)
-      for (const r of all) console.log(`${r.id.padEnd(8)} ${r.by.padEnd(12)} ${String(r.slots).padEnd(6)} ${String(r.ready).padEnd(6)} ${until(r.expires).padEnd(6)} ${r.cpu} vCPU, ${r.memoryMiB} MiB`)
+      for (const r of all) console.log(`${r.id.padEnd(8)} ${r.by.padEnd(12)} ${String(r.slots).padEnd(6)} ${String(r.ready).padEnd(6)} ${until(r.expires).padEnd(6)} ${r.cpu} vCPU, ${r.memoryMiB} MiB${r.warm ? " (warm)" : ""}`)
       console.log(`\n${total} of ${config.reserve} held`)
     },
   },
