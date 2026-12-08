@@ -49,7 +49,7 @@ export interface FakeNitro {
     headers: Record<string, string>
     body?: string
   }) => { status: number; headers?: Record<string, string>; body: string } | Promise<{ status: number; headers?: Record<string, string>; body: string }>
-  /** Seed shared `snapshot-proxy` + `node-proxy` DaemonSet pods, Services, Secrets, and Egress CA into the fake cluster. */
+  /** Seed shared `snapshot-proxy`, `node-proxy`, and `blob-cache` DaemonSet pods, Services, Secrets, and Egress CA into the fake cluster. */
   readonly enableSharedProxies: (opts?: {
     readonly prefix?: string
     readonly namespace?: string
@@ -57,9 +57,12 @@ export interface FakeNitro {
     readonly nodeInternalIp?: string
     readonly adminKey?: string
     readonly agentMasterKey?: string
+    readonly blobCacheKey?: string
+    readonly blobCachePodIp?: string
   }) => {
     readonly adminKey: string
     readonly agentMasterKey: string
+    readonly blobCacheKey: string
     readonly egressCaCert: string
     readonly egressCaHash: string
     readonly snapshotSvcIp: string
@@ -67,6 +70,7 @@ export interface FakeNitro {
     readonly egressSvcIp: string
     readonly nodeProxyPod: KubeObject
     readonly snapshotProxyPod: KubeObject
+    readonly blobCachePod: KubeObject
   }
   /** Build a derived `NitroTransport` injecting deterministic `SharedProxyClient` / `AgentClient` doubles. */
   readonly transportWith: (overrides: {
@@ -147,6 +151,8 @@ export const fakeNitro = (): FakeNitro => {
       const nodeInternalIp = opts.nodeInternalIp ?? "10.0.1.10"
       const adminKey = opts.adminKey ?? "test-node-proxy-admin-key-32bytes"
       const agentMasterKey = opts.agentMasterKey ?? "test-agent-master-key-32bytes-ok"
+      const blobCacheKey = opts.blobCacheKey ?? "test-blob-cache-hmac-key-32bytes"
+      const blobCachePodIp = opts.blobCachePodIp ?? "10.77.9.12"
       const ca = generateEphemeralCa(`${prefix}-egress-ca`)
       const snapshotSvcIp = "172.20.2.10"
       const edgeSvcIp = "172.20.2.11"
@@ -162,7 +168,9 @@ export const fakeNitro = (): FakeNitro => {
       })
       put({ kind: "Secret", metadata: { name: `${prefix}-node-proxy-auth`, namespace }, data: { token: Buffer.from(adminKey).toString("base64") } }, namespace)
       put({ kind: "Secret", metadata: { name: `${prefix}-agent-master`, namespace }, data: { token: Buffer.from(agentMasterKey).toString("base64") } }, namespace)
+      put({ kind: "Secret", metadata: { name: `${prefix}-blob-cache-auth`, namespace }, data: { token: Buffer.from(blobCacheKey).toString("base64") } }, namespace)
       put({ kind: "ConfigMap", metadata: { name: `${prefix}-egress-ca-pub`, namespace }, data: { "ca.crt": ca.caCert, "ca.hash": ca.caHash } }, namespace)
+      put({ kind: "Service", metadata: { name: `${prefix}-blob-cache`, namespace }, spec: { internalTrafficPolicy: "Local", clusterIP: "10.96.1.99", ports: [{ name: "http", port: 8081, targetPort: 8081 }] } }, namespace)
       put({ kind: "Service", metadata: { name: `${prefix}-snapshot`, namespace }, spec: { internalTrafficPolicy: "Local", clusterIP: snapshotSvcIp, ports: [{ name: "http", port: 8080, targetPort: 8080 }] } }, namespace)
       put({ kind: "Service", metadata: { name: `${prefix}-edge`, namespace }, spec: { internalTrafficPolicy: "Local", clusterIP: edgeSvcIp, ports: [{ name: "https", port: 443, targetPort: 8443 }] } }, namespace)
       put({ kind: "Service", metadata: { name: `${prefix}-egress`, namespace }, spec: { internalTrafficPolicy: "Local", clusterIP: egressSvcIp, ports: [{ name: "https", port: 443, targetPort: 8444 }] } }, namespace)
@@ -198,11 +206,29 @@ export const fakeNitro = (): FakeNitro => {
           containerStatuses: [{ ready: true, restartCount: 0, state: { running: {} } }],
         },
       }
+      const blobCachePod: KubeObject = {
+        kind: "Pod",
+        metadata: {
+          name: `${prefix}-blob-cache-${nodeName}`,
+          namespace,
+          uid: `uid-bc-${nodeName}`,
+          labels: { "sbxctl.dev/app": prefix, "sbxctl.dev/role": "blob-cache" },
+        },
+        spec: { nodeName },
+        status: {
+          phase: "Running",
+          podIP: blobCachePodIp,
+          conditions: [{ type: "Ready", status: "True" }],
+          containerStatuses: [{ ready: true, restartCount: 0, state: { running: {} } }],
+        },
+      }
       put(nodeProxyPod, namespace)
       put(snapshotProxyPod, namespace)
+      put(blobCachePod, namespace)
       return {
         adminKey,
         agentMasterKey,
+        blobCacheKey,
         egressCaCert: ca.caCert,
         egressCaHash: ca.caHash,
         snapshotSvcIp,
@@ -210,6 +236,7 @@ export const fakeNitro = (): FakeNitro => {
         egressSvcIp,
         nodeProxyPod,
         snapshotProxyPod,
+        blobCachePod,
       }
     },
     transportWith: (overrides) => ({

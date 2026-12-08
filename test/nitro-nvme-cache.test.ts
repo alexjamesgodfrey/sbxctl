@@ -1,0 +1,1746 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { createHash, createHmac, randomBytes } from "node:crypto"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createServer, request as httpRequest, type IncomingMessage, type Server } from "node:http"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import { spawn, spawnSync, type ChildProcess } from "node:child_process"
+import { createAwsServices } from "../src/providers/nitro/aws.ts"
+import { createCluster } from "../src/providers/nitro/cluster.ts"
+import { createImageBuilder } from "../src/providers/nitro/images.ts"
+import { resolveNitroOptions, s3SnapshotId, setInProcessNitroScheduler } from "../src/providers/nitro/index.ts"
+import { NitroSchedulerRegistry } from "../src/providers/nitro/scheduler.ts"
+import type { NitroTransport } from "../src/providers/nitro/types.ts"
+import { fakeNitro } from "./fake-nitro.ts"
+
+const REPO_ROOT = resolve(import.meta.dir, "..")
+const GUEST_DIR = join(REPO_ROOT, "src", "providers", "nitro", "guest")
+const BLOB_CACHE_PY = join(GUEST_DIR, "blob-cache.py")
+const SNAPSHOT_DAEMON_PY = join(GUEST_DIR, "snapshot-daemon.py")
+const LAYER_PY = join(GUEST_DIR, "layer.py")
+const LAUNCH_SH = join(GUEST_DIR, "launch.sh")
+
+const hasPython = spawnSync("python3", ["--version"]).status === 0
+const hasCurl = spawnSync("curl", ["--version"]).status === 0
+const hasJq = spawnSync("jq", ["--version"]).status === 0
+const hasZstd = spawnSync("zstd", ["--version"]).status === 0
+const COMP = hasZstd ? "zstd" : "gzip"
+const EXT = hasZstd ? "zst" : "gz"
+
+const cleanups: Array<() => Promise<void> | void> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop()!
+    try {
+      await fn()
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+})
+
+function mkTmpDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+function trackChild(child: ChildProcess): ChildProcess {
+  cleanups.push(async () => {
+    if (child.exitCode === null && !child.killed) {
+      child.kill("SIGTERM")
+      await new Promise<void>((res) => {
+        const t = setTimeout(() => {
+          try {
+            child.kill("SIGKILL")
+          } catch {
+            // ignore
+          }
+          res()
+        }, 4000)
+        child.once("exit", () => {
+          clearTimeout(t)
+          res()
+        })
+      })
+    }
+  })
+  return child
+}
+
+function signCache(secret: string, op: "GET" | "PUT" | "WARM", key: string, exp: number, origin = ""): string {
+  const originHash = origin ? createHash("sha256").update(origin).digest("hex") : ""
+  return createHmac("sha256", secret).update(`${op}\n${key}\n${originHash}\n${exp}`).digest("hex")
+}
+
+function signAdminHeaders(
+  key: string,
+  method: string,
+  pathWithQuery: string,
+  body: string | Buffer = "",
+): Record<string, string> {
+  const ts = String(Math.floor(Date.now() / 1000))
+  const bodyBuf = typeof body === "string" ? Buffer.from(body, "utf8") : body
+  const bodyHash = createHash("sha256").update(bodyBuf).digest("hex")
+  const canonical = `${method.toUpperCase()}\n${pathWithQuery}\n${ts}\n${bodyHash}`
+  const sig = createHmac("sha256", key).update(canonical).digest("hex")
+  return {
+    "X-Sbx-Timestamp": ts,
+    "X-Sbx-Signature": sig,
+  }
+}
+
+async function waitReadyPort(path: string, child: ChildProcess, timeoutMs = 8000): Promise<number> {
+  let stderr = ""
+  child.stderr?.on("data", (d) => (stderr += String(d)))
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(`blob-cache exited early (code=${child.exitCode}): ${stderr}`)
+    }
+    if (existsSync(path)) {
+      const raw = readFileSync(path, "utf8").trim()
+      const port = Number(raw)
+      if (Number.isInteger(port) && port > 0) return port
+    }
+    await Bun.sleep(20)
+  }
+  throw new Error(`timeout waiting for ready file ${path}; stderr=${stderr}`)
+}
+
+async function waitReadyJson<T>(path: string, child: ChildProcess, timeoutMs = 8000): Promise<T> {
+  let stderr = ""
+  child.stderr?.on("data", (d) => (stderr += String(d)))
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(`daemon exited early (code=${child.exitCode}): ${stderr}`)
+    }
+    if (existsSync(path)) {
+      const raw = readFileSync(path, "utf8").trim()
+      if (raw) return JSON.parse(raw) as T
+    }
+    await Bun.sleep(25)
+  }
+  throw new Error(`timeout waiting for ready file ${path}; stderr=${stderr}`)
+}
+
+async function stopChild(child: ChildProcess): Promise<number | null> {
+  if (child.exitCode !== null) return child.exitCode
+  const exitP = new Promise<number | null>((res) => child.once("exit", (code) => res(code)))
+  child.kill("SIGTERM")
+  return await exitP
+}
+
+function makeArchive(files: Record<string, Buffer | string>): Buffer {
+  const dir = mkdtempSync(join(tmpdir(), "sbx-nvme-arch-"))
+  try {
+    for (const [rel, data] of Object.entries(files)) {
+      const dst = join(dir, rel)
+      mkdirSync(dirname(dst), { recursive: true })
+      writeFileSync(dst, data)
+    }
+    const entries = Object.keys(files)
+      .map((f) => f.split("/")[0]!)
+      .filter((v, i, a) => a.indexOf(v) === i)
+    const cmd = hasZstd
+      ? `tar -cf - -C '${dir}' ${entries.map((e) => `'${e}'`).join(" ")} | zstd -T0 -1 -c`
+      : `tar -czf - -C '${dir}' ${entries.map((e) => `'${e}'`).join(" ")}`
+    const r = spawnSync("bash", ["-c", cmd], { maxBuffer: 64 * 1024 * 1024 })
+    if (r.status !== 0) throw new Error(`tar failed: ${String(r.stderr)}`)
+    return Buffer.from(r.stdout)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+async function runCmd(
+  bin: string,
+  args: string[],
+  opts: { env?: Record<string, string>; stdin?: string | Buffer } = {},
+): Promise<{ status: number; stdout: string; stderr: string }> {
+  return await new Promise((resolveDone, reject) => {
+    const child = spawn(bin, args, {
+      env: opts.env ?? (process.env as Record<string, string>),
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    let stdout = ""
+    let stderr = ""
+    child.stdout.on("data", (d) => (stdout += String(d)))
+    child.stderr.on("data", (d) => (stderr += String(d)))
+    child.on("error", reject)
+    child.on("close", (code) => resolveDone({ status: code ?? 1, stdout, stderr }))
+    if (opts.stdin !== undefined) {
+      child.stdin.end(opts.stdin)
+    } else {
+      child.stdin.end()
+    }
+  })
+}
+
+async function rawHttp(opts: {
+  port: number
+  method?: string
+  path: string
+  headers?: Record<string, string>
+  body?: string | Buffer
+}): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }> {
+  return await new Promise((resolveDone, reject) => {
+    const bodyBuf = opts.body === undefined ? undefined : typeof opts.body === "string" ? Buffer.from(opts.body) : opts.body
+    const headers: Record<string, string> = { ...(opts.headers ?? {}) }
+    if (bodyBuf !== undefined && !Object.keys(headers).some((k) => k.toLowerCase() === "content-length")) {
+      headers["Content-Length"] = String(bodyBuf.length)
+    }
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port: opts.port,
+        method: opts.method ?? "GET",
+        path: opts.path,
+        headers,
+        agent: false,
+      },
+      (res: IncomingMessage) => {
+        const chunks: Buffer[] = []
+        res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)))
+        res.on("end", () =>
+          resolveDone({
+            status: res.statusCode ?? 0,
+            headers: res.headers as Record<string, string | string[] | undefined>,
+            body: Buffer.concat(chunks),
+          }),
+        )
+      },
+    )
+    req.on("error", reject)
+    if (bodyBuf !== undefined && bodyBuf.length > 0) {
+      req.write(bodyBuf)
+    }
+    req.end()
+  })
+}
+
+async function startBlobCache(
+  dir: string,
+  cfg: Record<string, unknown>,
+  name = "bc",
+): Promise<{ port: number; base: string; proc: ChildProcess; stdout: () => string; stderr: () => string }> {
+  const cfgPath = join(dir, `${name}-cfg.json`)
+  const readyPath = join(dir, `${name}-ready`)
+  if (existsSync(readyPath)) rmSync(readyPath)
+  writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      listen: "127.0.0.1",
+      port: 0,
+      ready_file: readyPath,
+      ...cfg,
+    }),
+  )
+  const proc = trackChild(spawn("python3", [BLOB_CACHE_PY, cfgPath], { stdio: ["ignore", "pipe", "pipe"] }))
+  let out = ""
+  let err = ""
+  proc.stdout?.on("data", (d) => (out += String(d)))
+  proc.stderr?.on("data", (d) => (err += String(d)))
+  const port = await waitReadyPort(readyPath, proc)
+  return { port, base: `http://127.0.0.1:${port}`, proc, stdout: () => out, stderr: () => err }
+}
+
+interface FakeS3State {
+  objects: Map<string, Buffer>
+  blobPutDelayMs: number
+  blobPutCount: number
+  getCount: number
+  url: string
+  close: () => Promise<void>
+}
+
+async function startFakeS3(bucket: string): Promise<FakeS3State> {
+  const objects = new Map<string, Buffer>()
+  const multiparts = new Map<string, { key: string; parts: Map<number, Buffer> }>()
+  let mpSeq = 0
+  const state: FakeS3State = {
+    objects,
+    blobPutDelayMs: 0,
+    blobPutCount: 0,
+    getCount: 0,
+    url: "",
+    close: async () => {},
+  }
+
+  const srv: Server = createServer((req, res) => {
+    const parsed = new URL(req.url ?? "/", "http://127.0.0.1")
+    const prefix = `/${bucket}/`
+    const key = parsed.pathname.startsWith(prefix) ? decodeURIComponent(parsed.pathname.slice(prefix.length)) : parsed.pathname.slice(1)
+    const chunks: Buffer[] = []
+    req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)))
+    req.on("end", async () => {
+      const body = Buffer.concat(chunks)
+      if (req.method === "HEAD") {
+        const obj = objects.get(key)
+        if (!obj) {
+          res.writeHead(404)
+          res.end()
+          return
+        }
+        res.writeHead(200, { "Content-Length": String(obj.length) })
+        res.end()
+        return
+      }
+      if (req.method === "GET") {
+        state.getCount += 1
+        const obj = objects.get(key)
+        if (!obj) {
+          res.writeHead(404)
+          res.end("not found")
+          return
+        }
+        res.writeHead(200, { "Content-Length": String(obj.length) })
+        res.end(obj)
+        return
+      }
+      if (req.method === "POST" && parsed.searchParams.has("uploads")) {
+        mpSeq += 1
+        const uploadId = `mp-${mpSeq}`
+        multiparts.set(uploadId, { key, parts: new Map() })
+        res.writeHead(200, { "Content-Type": "application/xml" })
+        res.end(`<InitiateMultipartUploadResult><UploadId>${uploadId}</UploadId></InitiateMultipartUploadResult>`)
+        return
+      }
+      if (req.method === "PUT" && parsed.searchParams.has("uploadId")) {
+        const uploadId = parsed.searchParams.get("uploadId")!
+        const pnum = Number(parsed.searchParams.get("partNumber") ?? "1")
+        const mp = multiparts.get(uploadId)
+        if (!mp) {
+          res.writeHead(404)
+          res.end("no upload")
+          return
+        }
+        if (state.blobPutDelayMs > 0) await Bun.sleep(state.blobPutDelayMs)
+        mp.parts.set(pnum, body)
+        const etag = `"${createHash("md5").update(body).digest("hex")}"`
+        res.writeHead(200, { ETag: etag })
+        res.end()
+        return
+      }
+      if (req.method === "POST" && parsed.searchParams.has("uploadId")) {
+        const uploadId = parsed.searchParams.get("uploadId")!
+        const mp = multiparts.get(uploadId)
+        if (!mp) {
+          res.writeHead(404)
+          res.end("no upload")
+          return
+        }
+        const ordered = [...mp.parts.entries()].sort((a, b) => a[0] - b[0]).map(([, b]) => b)
+        objects.set(mp.key, Buffer.concat(ordered))
+        multiparts.delete(uploadId)
+        state.blobPutCount += 1
+        res.writeHead(200, { "Content-Type": "application/xml" })
+        res.end("<CompleteMultipartUploadResult/>")
+        return
+      }
+      if (req.method === "DELETE" && parsed.searchParams.has("uploadId")) {
+        multiparts.delete(parsed.searchParams.get("uploadId")!)
+        res.writeHead(204)
+        res.end()
+        return
+      }
+      if (req.method === "PUT") {
+        const isBlob = key.startsWith("snapshots/") && !key.endsWith(".json")
+        if (isBlob && state.blobPutDelayMs > 0) {
+          await Bun.sleep(state.blobPutDelayMs)
+        }
+        if (req.headers["if-none-match"] === "*" && objects.has(key)) {
+          res.writeHead(412)
+          res.end("exists")
+          return
+        }
+        objects.set(key, body)
+        if (isBlob) state.blobPutCount += 1
+        res.writeHead(200)
+        res.end()
+        return
+      }
+      res.writeHead(405)
+      res.end()
+    })
+  })
+
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r))
+  const port = (srv.address() as { port: number }).port
+  state.url = `http://127.0.0.1:${port}`
+  state.close = () => new Promise<void>((r) => srv.close(() => r()))
+  cleanups.push(() => state.close())
+  return state
+}
+
+describe("PR 7 Track 1: blob-cache.py pinned tier, HEAD, stats, and peer pull-through", () => {
+  test.skipIf(!hasPython)(
+    "protects user and pending_s3 pins from LRU eviction, returns 507 when full, persists pins.json across restart, and supports HEAD/stats/warm-pin",
+    async () => {
+      const dir = mkTmpDir("sbx-nvme-pins-")
+      const cacheDir = join(dir, "cache")
+      const secret = "pin-tier-secret"
+      const exp = Math.floor(Date.now() / 1000) + 600
+
+      // Simple origin server for POST /warm with pin: true
+      const warmBlob = randomBytes(1500)
+      const originSrv = createServer((req, res) => {
+        if (req.url === "/baked.tar.zst") {
+          res.writeHead(200, { "Content-Length": String(warmBlob.length) })
+          res.end(warmBlob)
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      })
+      await new Promise<void>((r) => originSrv.listen(0, "127.0.0.1", r))
+      const originPort = (originSrv.address() as { port: number }).port
+      cleanups.push(() => new Promise<void>((r) => originSrv.close(() => r())))
+
+      // max_bytes=10000, max_pin_bytes=5000 (default 50%)
+      const bc = await startBlobCache(
+        dir,
+        {
+          cache_dir: cacheDir,
+          max_bytes: 10000,
+          hmac_key: secret,
+          allow_insecure_origin: true,
+          allow_private_origin: true,
+        },
+        "bc1",
+      )
+
+      const putBlob = async (key: string, data: Buffer, pin?: string) => {
+        const sig = signCache(secret, "PUT", key, exp)
+        const pinQ = pin ? `&pin=${encodeURIComponent(pin)}` : ""
+        return await fetch(`${bc.base}/blobs/${key}?exp=${exp}&sig=${sig}${pinQ}`, {
+          method: "PUT",
+          body: new Uint8Array(data),
+        })
+      }
+      const headBlob = async (base: string, key: string) => {
+        const sig = signCache(secret, "GET", key, exp)
+        return await fetch(`${base}/blobs/${key}?exp=${exp}&sig=${sig}`, { method: "HEAD" })
+      }
+      const getStats = async (base: string) => {
+        const sig = signCache(secret, "WARM", "_stats", exp)
+        const r = await fetch(`${base}/stats?exp=${exp}&sig=${sig}`)
+        expect(r.status).toBe(200)
+        return (await r.json()) as {
+          bytes: number
+          pinnedBytes: number
+          pendingS3Bytes: number
+          count: number
+          pinnedCount: number
+          pendingS3Count: number
+        }
+      }
+
+      // 1. PUT a user-pinned blob (3000B) and unpinned blobs that force LRU eviction
+      const kUser = "overlays/baked-base.tar.zst"
+      const bUser = randomBytes(3000)
+      expect((await putBlob(kUser, bUser, "user")).status).toBe(200)
+
+      const kUnpin1 = "snapshots/u1.tar.zst"
+      const kUnpin2 = "snapshots/u2.tar.zst"
+      const kUnpin3 = "snapshots/u3.tar.zst"
+      expect((await putBlob(kUnpin1, randomBytes(3000))).status).toBe(200)
+      expect((await putBlob(kUnpin2, randomBytes(3000))).status).toBe(200)
+      // Total = 9000. Inserting u3 (3000) must evict u1 (3000), NOT kUser!
+      expect((await putBlob(kUnpin3, randomBytes(3000))).status).toBe(200)
+
+      const headUser = await headBlob(bc.base, kUser)
+      expect(headUser.status).toBe(200)
+      expect(headUser.headers.get("content-length")).toBe("3000")
+      expect(headUser.headers.get("x-sbx-pinned")).toBe("user")
+
+      expect((await headBlob(bc.base, kUnpin1)).status).toBe(404)
+      expect((await headBlob(bc.base, kUnpin3)).status).toBe(200)
+      expect((await headBlob(bc.base, kUnpin3)).headers.get("x-sbx-pinned")).toBe("0")
+
+      // 2. POST /warm/<key> with pin: true pins as user upon completion
+      const kWarm = "overlays/warmed.tar.zst"
+      const warmOrigin = `http://127.0.0.1:${originPort}/baked.tar.zst`
+      const warmSig = signCache(secret, "WARM", kWarm, exp, warmOrigin)
+      const warmResp = await fetch(`${bc.base}/warm/${kWarm}?exp=${exp}&sig=${warmSig}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: warmOrigin, pin: true }),
+      })
+      expect([200, 202]).toContain(warmResp.status)
+      // Wait for async warm to land and pin
+      for (let i = 0; i < 40; i++) {
+        const h = await headBlob(bc.base, kWarm)
+        if (h.status === 200 && h.headers.get("x-sbx-pinned") === "user") break
+        await Bun.sleep(25)
+      }
+      const headWarm = await headBlob(bc.base, kWarm)
+      expect(headWarm.status).toBe(200)
+      expect(headWarm.headers.get("x-sbx-pinned")).toBe("user")
+
+      // 3. PUT pending_s3 blob (5000B): evicts unpinned u2/u3 so total = 3000 + 1500 + 5000 = 9500
+      const kPending = "snapshots/pending-1.tar.zst"
+      const bPending = randomBytes(5000)
+      expect((await putBlob(kPending, bPending, "pending_s3")).status).toBe(200)
+
+      const headPending = await headBlob(bc.base, kPending)
+      expect(headPending.status).toBe(200)
+      expect(headPending.headers.get("content-length")).toBe("5000")
+      expect(headPending.headers.get("x-sbx-pinned")).toBe("pending_s3")
+
+      // 4. GET /stats verifies exact byte & count accounting (and rejects bad auth)
+      expect((await fetch(`${bc.base}/stats?exp=${exp}&sig=bad`)).status).toBe(403)
+      const st = await getStats(bc.base)
+      expect(st.bytes).toBe(9500)
+      expect(st.pinnedBytes).toBe(4500)
+      expect(st.pendingS3Bytes).toBe(5000)
+      expect(st.count).toBe(3)
+      expect(st.pinnedCount).toBe(2)
+      expect(st.pendingS3Count).toBe(1)
+
+      // 5. Cache now holds 9500B of pinned blobs (user + pending_s3). Inserting 1000B cannot evict -> 507!
+      const kOverflow = "snapshots/overflow.tar.zst"
+      expect((await putBlob(kOverflow, randomBytes(1000))).status).toBe(507)
+      // Neither pending_s3 nor user blobs were evicted!
+      expect((await headBlob(bc.base, kPending)).status).toBe(200)
+      expect((await headBlob(bc.base, kUser)).status).toBe(200)
+      expect((await headBlob(bc.base, kOverflow)).status).toBe(404)
+
+      // 6. Restart blob-cache on the SAME cache_dir -> pins.json preserves all pins!
+      expect(existsSync(join(cacheDir, "pins.json"))).toBe(true)
+      await stopChild(bc.proc)
+      const bc2 = await startBlobCache(
+        dir,
+        {
+          cache_dir: cacheDir,
+          max_bytes: 10000,
+          hmac_key: secret,
+          allow_insecure_origin: true,
+          allow_private_origin: true,
+        },
+        "bc2",
+      )
+      expect((await headBlob(bc2.base, kUser)).headers.get("x-sbx-pinned")).toBe("user")
+      expect((await headBlob(bc2.base, kWarm)).headers.get("x-sbx-pinned")).toBe("user")
+      expect((await headBlob(bc2.base, kPending)).headers.get("x-sbx-pinned")).toBe("pending_s3")
+      const st2 = await getStats(bc2.base)
+      expect(st2).toEqual(st)
+
+      // 7. DELETE /pin/<kPending>?kind=pending_s3 unpins it -> subsequent PUT evicts kPending and succeeds!
+      const unpinSig = signCache(secret, "WARM", kPending, exp)
+      const unpinResp = await fetch(`${bc2.base}/pin/${kPending}?exp=${exp}&sig=${unpinSig}&kind=pending_s3`, {
+        method: "DELETE",
+      })
+      expect(unpinResp.status).toBe(200)
+      expect((await headBlob(bc2.base, kPending)).headers.get("x-sbx-pinned")).toBe("0")
+
+      const putOverflowSig = signCache(secret, "PUT", kOverflow, exp)
+      const okPut = await fetch(`${bc2.base}/blobs/${kOverflow}?exp=${exp}&sig=${putOverflowSig}`, {
+        method: "PUT",
+        body: new Uint8Array(randomBytes(2000)),
+      })
+      expect(okPut.status).toBe(200)
+      expect((await headBlob(bc2.base, kPending)).status).toBe(404)
+      expect((await headBlob(bc2.base, kUser)).status).toBe(200)
+    },
+  )
+
+  test.skipIf(!hasPython)(
+    "supports intra-AZ peer pull-through hit (0 S3 requests), peer 404 transparent fallback to S3, and strict peer SSRF/HMAC rejection",
+    async () => {
+      const dir = mkTmpDir("sbx-nvme-peer-")
+      const secret = "shared-cluster-blob-secret"
+      const exp = Math.floor(Date.now() / 1000) + 600
+
+      const blobPeerHit = randomBytes(24 * 1024)
+      const blobS3Only = randomBytes(18 * 1024)
+      let s3HitsPeerKey = 0
+      let s3HitsFallbackKey = 0
+      const originSrv = createServer((req, res) => {
+        if (req.url === "/peer-hit.tar.zst") {
+          s3HitsPeerKey += 1
+          res.writeHead(200, { "Content-Length": String(blobPeerHit.length) })
+          res.end(blobPeerHit)
+          return
+        }
+        if (req.url === "/s3-fallback.tar.zst") {
+          s3HitsFallbackKey += 1
+          res.writeHead(200, { "Content-Length": String(blobS3Only.length) })
+          res.end(blobS3Only)
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      })
+      await new Promise<void>((r) => originSrv.listen(0, "127.0.0.1", r))
+      const originPort = (originSrv.address() as { port: number }).port
+      cleanups.push(() => new Promise<void>((r) => originSrv.close(() => r())))
+
+      // Peer A (source node holding blobPeerHit)
+      const peerA = await startBlobCache(
+        dir,
+        {
+          cache_dir: join(dir, "cache-a"),
+          max_bytes: 8 * 1024 * 1024,
+          hmac_key: secret,
+          allow_insecure_origin: true,
+          allow_private_origin: true,
+        },
+        "peerA",
+      )
+
+      const hitKey = "snapshots/peer-hit.tar.zst"
+      const putSig = signCache(secret, "PUT", hitKey, exp)
+      expect(
+        (await fetch(`${peerA.base}/blobs/${hitKey}?exp=${exp}&sig=${putSig}`, { method: "PUT", body: new Uint8Array(blobPeerHit) }))
+          .status,
+      ).toBe(200)
+
+      // Node B configured with peer_port = peerA.port and test-only allow_loopback_peer = true
+      const nodeB = await startBlobCache(
+        dir,
+        {
+          cache_dir: join(dir, "cache-b"),
+          max_bytes: 8 * 1024 * 1024,
+          hmac_key: secret,
+          peer_port: peerA.port,
+          allow_loopback_peer: true,
+          allow_insecure_origin: true,
+          allow_private_origin: true,
+        },
+        "nodeB",
+      )
+
+      // 1. Peer hit: Node B pulls from Peer A -> 0 S3 requests!
+      const hitOrigin = `http://127.0.0.1:${originPort}/peer-hit.tar.zst`
+      const hitGetSig = signCache(secret, "GET", hitKey, exp)
+      const hitWarmSig = signCache(secret, "WARM", hitKey, exp, hitOrigin)
+      const peerHitUrl = `${peerA.base}/blobs/${hitKey}?exp=${exp}&sig=${hitGetSig}`
+      const nodeBPtUrl =
+        `${nodeB.base}/blobs/${hitKey}?exp=${exp}&sig=${hitGetSig}` +
+        `&origin=${encodeURIComponent(hitOrigin)}&origin_exp=${exp}&origin_sig=${hitWarmSig}` +
+        `&peer=${encodeURIComponent(peerHitUrl)}`
+
+      const r1 = await fetch(nodeBPtUrl)
+      expect(r1.status).toBe(200)
+      expect(Buffer.from(await r1.arrayBuffer()).equals(blobPeerHit)).toBe(true)
+      expect(s3HitsPeerKey).toBe(0)
+      expect(nodeB.stdout()).toContain("source=peer")
+
+      // Verify Node B cached it locally (HEAD 200)
+      expect((await fetch(`${nodeB.base}/blobs/${hitKey}?exp=${exp}&sig=${hitGetSig}`, { method: "HEAD" })).status).toBe(200)
+
+      // 2. Peer 404 transparent fallback to S3!
+      const fbKey = "snapshots/s3-fallback.tar.zst"
+      const fbOrigin = `http://127.0.0.1:${originPort}/s3-fallback.tar.zst`
+      const fbGetSig = signCache(secret, "GET", fbKey, exp)
+      const fbWarmSig = signCache(secret, "WARM", fbKey, exp, fbOrigin)
+      const peerMissUrl = `${peerA.base}/blobs/${fbKey}?exp=${exp}&sig=${fbGetSig}`
+      const nodeBFbUrl =
+        `${nodeB.base}/blobs/${fbKey}?exp=${exp}&sig=${fbGetSig}` +
+        `&origin=${encodeURIComponent(fbOrigin)}&origin_exp=${exp}&origin_sig=${fbWarmSig}` +
+        `&peer=${encodeURIComponent(peerMissUrl)}`
+
+      const r2 = await fetch(nodeBFbUrl)
+      expect(r2.status).toBe(200)
+      expect(Buffer.from(await r2.arrayBuffer()).equals(blobS3Only)).toBe(true)
+      expect(s3HitsFallbackKey).toBeGreaterThanOrEqual(1)
+      expect(nodeB.stdout()).toContain("source=origin")
+
+      // 3. Strict SSRF + HMAC validation on a default-strict instance (allow_loopback_peer=false, peer_port=8081)
+      const strictNode = await startBlobCache(
+        dir,
+        {
+          cache_dir: join(dir, "cache-strict"),
+          max_bytes: 1024 * 1024,
+          hmac_key: secret,
+          allow_insecure_origin: true,
+          allow_private_origin: true,
+        },
+        "strict",
+      )
+      const sKey = "snapshots/ssrf-peer.tar.zst"
+      const sGetSig = signCache(secret, "GET", sKey, exp)
+      const sWarmSig = signCache(secret, "WARM", sKey, exp, hitOrigin)
+      const makeStrictReq = (peerUrl: string) =>
+        fetch(
+          `${strictNode.base}/blobs/${sKey}?exp=${exp}&sig=${sGetSig}` +
+            `&origin=${encodeURIComponent(hitOrigin)}&origin_exp=${exp}&origin_sig=${sWarmSig}` +
+            `&peer=${encodeURIComponent(peerUrl)}`,
+        )
+
+      const badSsrfPeers = [
+        `http://169.254.169.254:8081/blobs/${sKey}?exp=${exp}&sig=${sGetSig}`, // IMDS
+        `http://127.0.0.1:8081/blobs/${sKey}?exp=${exp}&sig=${sGetSig}`, // loopback disallowed by default
+        `http://8.8.8.8:8081/blobs/${sKey}?exp=${exp}&sig=${sGetSig}`, // public IP
+        `http://peer.sbx.svc.cluster.local:8081/blobs/${sKey}?exp=${exp}&sig=${sGetSig}`, // hostname
+        `http://10.0.1.5:9090/blobs/${sKey}?exp=${exp}&sig=${sGetSig}`, // wrong port
+        `http://10.0.1.5:8081/blobs/snapshots/other-key.tar.zst?exp=${exp}&sig=${signCache(secret, "GET", "snapshots/other-key.tar.zst", exp)}`, // wrong path
+        `https://10.0.1.5:8081/blobs/${sKey}?exp=${exp}&sig=${sGetSig}`, // wrong scheme
+        `http://10.0.1.5:8081/blobs/${sKey}?exp=${exp}&sig=${sGetSig}&origin=https://example.com/a`, // nested origin
+      ]
+      for (const bad of badSsrfPeers) {
+        const resp = await makeStrictReq(bad)
+        expect(resp.status).toBe(400)
+      }
+
+      // Missing or forged peer HMAC -> 403
+      expect((await makeStrictReq(`http://10.0.1.5:8081/blobs/${sKey}`)).status).toBe(403)
+      expect((await makeStrictReq(`http://10.0.1.5:8081/blobs/${sKey}?exp=${exp}&sig=${"0".repeat(64)}`)).status).toBe(403)
+    },
+  )
+})
+
+describe("PR 7 Track 1: snapshot-daemon.py + layer.py write-through local NVMe, async S3 flush, SIGTERM drain, and 507 fallback", () => {
+  test.skipIf(!hasPython)(
+    "writes through to local blob-cache, commits immediately before slow S3 finishes, flushes & unpins in background, and drains on SIGTERM",
+    async () => {
+      const dir = mkTmpDir("sbx-nvme-wb-")
+      const bucket = "test-nvme-bucket"
+      const cacheSecret = "wb-cache-secret"
+      const adminSecret = "wb-admin-secret"
+      const sbxToken = "wb-sandbox-token-1"
+      const s3 = await startFakeS3(bucket)
+      s3.blobPutDelayMs = 600 // slow S3 blob upload; manifest .json PUTs stay instant (0ms)
+
+      const bc = await startBlobCache(
+        dir,
+        {
+          cache_dir: join(dir, "blob-cache"),
+          max_bytes: 8 * 1024 * 1024,
+          hmac_key: cacheSecret,
+          allow_insecure_origin: true,
+          allow_private_origin: true,
+        },
+        "bc",
+      )
+
+      const stateFile = join(dir, "daemon-state.enc")
+      const daemonCfgPath = join(dir, "daemon-cfg.json")
+      const daemonReadyPath = join(dir, "daemon-ready.json")
+      writeFileSync(
+        daemonCfgPath,
+        JSON.stringify({
+          listen: "127.0.0.1",
+          port: 0,
+          admin_listen: "127.0.0.1",
+          admin_port: 0,
+          hmac_key: adminSecret,
+          bucket,
+          region: "us-west-2",
+          s3_endpoint: s3.url,
+          unsigned_payload: false,
+          cache_url: bc.base,
+          cache_key: cacheSecret,
+          async_s3_writeback: true,
+          node_name: "ip-10-77-1-42.us-west-2.compute.internal",
+          state_file: stateFile,
+          ready_file: daemonReadyPath,
+          writeback_retry_base_seconds: 0.05,
+        }),
+      )
+
+      const daemonProc = trackChild(
+        spawn("python3", [SNAPSHOT_DAEMON_PY, daemonCfgPath], {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE",
+            AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+          },
+        }),
+      )
+      const ready = await waitReadyJson<{ port: number; adminPort: number; bootId: string }>(daemonReadyPath, daemonProc)
+      const dataUrl = `http://127.0.0.1:${ready.port}`
+
+      // Register sandbox session via admin API
+      const sessBody = JSON.stringify({
+        podName: "sbx-pod-1",
+        podIp: "127.0.0.1",
+        boot: "b1",
+        token: sbxToken,
+        bucket,
+        region: "us-west-2",
+        image: "test-img:latest",
+        arch: "arm64",
+      })
+      const putSess = await rawHttp({
+        port: ready.adminPort,
+        method: "PUT",
+        path: "/admin/sessions/s1",
+        headers: {
+          "Content-Type": "application/json",
+          ...signAdminHeaders(adminSecret, "PUT", "/admin/sessions/s1", sessBody),
+        },
+        body: sessBody,
+      })
+      expect(putSess.status).toBe(200)
+
+      const tokenFile = join(dir, "token")
+      writeFileSync(tokenFile, sbxToken)
+
+      // 1. Run layer.py upload -> writes directly to local blob-cache with pin=pending_s3
+      const snapId = "sbx-pod-1-b1-snap1"
+      const archive = makeArchive({ "upper/hello.txt": "write-through-nvme" })
+      const localKeysFile = join(dir, "local-keys.txt")
+      const upRes = await runCmd(
+        "python3",
+        [
+          LAYER_PY,
+          "upload",
+          "--url",
+          dataUrl,
+          "--token-file",
+          tokenFile,
+          "--id",
+          snapId,
+          "--compression",
+          COMP,
+          "--part",
+          "upper",
+          "--local-keys-file",
+          localKeysFile,
+        ],
+        { stdin: archive },
+      )
+      expect(upRes.status).toBe(0)
+      expect(upRes.stderr).toContain("mode=local_write_through")
+      const recordedKeys = readFileSync(localKeysFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+      const expectedKey = `snapshots/${snapId}.tar.${EXT}`
+      expect(recordedKeys).toEqual([expectedKey])
+
+      // Verify blob is in blob-cache with pending_s3 pin AND NOT YET in S3
+      const exp = Math.floor(Date.now() / 1000) + 600
+      const headSig = signCache(cacheSecret, "GET", expectedKey, exp)
+      const headBefore = await fetch(`${bc.base}/blobs/${expectedKey}?exp=${exp}&sig=${headSig}`, { method: "HEAD" })
+      expect(headBefore.status).toBe(200)
+      expect(headBefore.headers.get("x-sbx-pinned")).toBe("pending_s3")
+      expect(s3.objects.has(expectedKey)).toBe(false)
+
+      // Reject cross-tenant/wrong localFlushedKeys on /commit
+      const badCommit = await rawHttp({
+        port: ready.port,
+        method: "POST",
+        path: `/commit?id=${snapId}&kind=base&docker=none`,
+        headers: { "X-Sbx-Snapshot-Token": sbxToken, "Content-Type": "application/json" },
+        body: JSON.stringify({ localFlushedKeys: ["snapshots/other-pod-snap.tar.zst"] }),
+      })
+      expect(badCommit.status).toBe(403)
+
+      // 2. POST /commit with localFlushedKeys returns IMMEDIATELY (before 600ms S3 blob upload completes!)
+      const tCommit0 = Date.now()
+      const commitRes = await rawHttp({
+        port: ready.port,
+        method: "POST",
+        path: `/commit?id=${snapId}&kind=base&docker=none`,
+        headers: { "X-Sbx-Snapshot-Token": sbxToken, "Content-Type": "application/json" },
+        body: JSON.stringify({ localFlushedKeys: recordedKeys }),
+      })
+      const commitMs = Date.now() - tCommit0
+      expect(commitRes.status).toBe(200)
+      expect(commitMs).toBeLessThan(400)
+
+      // Manifest is ALREADY in S3 with cacheNode metadata, while blob is still flushing in background!
+      const manifestBuf = s3.objects.get(`snapshots/${snapId}.json`)
+      expect(manifestBuf).toBeDefined()
+      const manifest = JSON.parse(manifestBuf!.toString("utf8"))
+      expect(manifest.id).toBe(snapId)
+      expect(manifest.dataKey).toBe(expectedKey)
+      expect(manifest.cacheNode).toBe("ip-10-77-1-42.us-west-2.compute.internal")
+
+      // GET /admin/pending-uploads shows the in-flight upload
+      const pend1 = await rawHttp({
+        port: ready.adminPort,
+        method: "GET",
+        path: "/admin/pending-uploads",
+        headers: signAdminHeaders(adminSecret, "GET", "/admin/pending-uploads"),
+      })
+      expect(pend1.status).toBe(200)
+      const pend1Json = JSON.parse(pend1.body.toString("utf8")) as { count: number; pending: Array<{ key: string }> }
+      expect(pend1Json.count).toBe(1)
+      expect(pend1Json.pending[0]!.key).toBe(expectedKey)
+
+      // 3. Wait for background S3 write-back to complete & unpin pending_s3
+      for (let i = 0; i < 60; i++) {
+        const p = await rawHttp({
+          port: ready.adminPort,
+          method: "GET",
+          path: "/admin/pending-uploads",
+          headers: signAdminHeaders(adminSecret, "GET", "/admin/pending-uploads"),
+        })
+        const pj = JSON.parse(p.body.toString("utf8")) as { count: number }
+        if (pj.count === 0) break
+        await Bun.sleep(50)
+      }
+      expect(s3.objects.get(expectedKey)?.equals(archive)).toBe(true)
+      const headAfter = await fetch(`${bc.base}/blobs/${expectedKey}?exp=${exp}&sig=${headSig}`, { method: "HEAD" })
+      expect(headAfter.status).toBe(200)
+      expect(headAfter.headers.get("x-sbx-pinned")).toBe("0")
+
+      // 4. SIGTERM drain test: direct /presign/upload/local -> PUT cache -> /commit -> immediate SIGTERM!
+      const snapId2 = "sbx-pod-1-b1-snap2"
+      const archive2 = makeArchive({ "upper/drain.txt": "must-flush-on-sigterm" })
+      const locInit = await rawHttp({
+        port: ready.port,
+        method: "POST",
+        path: `/presign/upload/local?id=${snapId2}&compression=${COMP}&part=upper`,
+        headers: { "X-Sbx-Snapshot-Token": sbxToken },
+      })
+      expect(locInit.status).toBe(200)
+      const locJson = JSON.parse(locInit.body.toString("utf8")) as { mode: string; key: string; cachePutUrl: string }
+      expect(locJson.mode).toBe("local-write-through")
+      expect(locJson.cachePutUrl).toContain("pin=pending_s3")
+
+      const putCache2 = await fetch(locJson.cachePutUrl, { method: "PUT", body: new Uint8Array(archive2) })
+      expect(putCache2.status).toBe(200)
+
+      // Commit directly with localFlushedKeys (without calling /presign/upload/finish)
+      const commit2 = await rawHttp({
+        port: ready.port,
+        method: "POST",
+        path: `/commit?id=${snapId2}&kind=base&docker=none`,
+        headers: { "X-Sbx-Snapshot-Token": sbxToken, "Content-Type": "application/json" },
+        body: JSON.stringify({ localFlushedKeys: [locJson.key] }),
+      })
+      expect(commit2.status).toBe(200)
+      expect(s3.objects.has(locJson.key)).toBe(false)
+
+      // Immediately send SIGTERM while 600ms S3 upload is in flight -> daemon must drain before exiting!
+      const exitCode = await stopChild(daemonProc)
+      expect(exitCode).toBe(0)
+      expect(s3.objects.get(locJson.key)?.equals(archive2)).toBe(true)
+      const head2Sig = signCache(cacheSecret, "GET", locJson.key, exp)
+      const head2After = await fetch(`${bc.base}/blobs/${locJson.key}?exp=${exp}&sig=${head2Sig}`, { method: "HEAD" })
+      expect(head2After.status).toBe(200)
+      expect(head2After.headers.get("x-sbx-pinned")).toBe("0")
+    },
+  )
+
+  test.skipIf(!hasPython)(
+    "falls back seamlessly to synchronous S3 upload when blob-cache returns 507 Insufficient Storage",
+    async () => {
+      const dir = mkTmpDir("sbx-nvme-507-")
+      const bucket = "test-507-bucket"
+      const cacheSecret = "507-cache-secret"
+      const adminSecret = "507-admin-secret"
+      const sbxToken = "507-sandbox-token"
+      const s3 = await startFakeS3(bucket)
+
+      // Tiny blob-cache completely filled with an un-evictable pending_s3 blob
+      const bc = await startBlobCache(
+        dir,
+        {
+          cache_dir: join(dir, "blob-cache"),
+          max_bytes: 2048,
+          hmac_key: cacheSecret,
+          allow_insecure_origin: true,
+          allow_private_origin: true,
+        },
+        "bc507",
+      )
+      const exp = Math.floor(Date.now() / 1000) + 600
+      const fillerKey = "snapshots/pinned-filler.tar.zst"
+      const fillerSig = signCache(cacheSecret, "PUT", fillerKey, exp)
+      expect(
+        (
+          await fetch(`${bc.base}/blobs/${fillerKey}?exp=${exp}&sig=${fillerSig}&pin=pending_s3`, {
+            method: "PUT",
+            body: new Uint8Array(randomBytes(2000)),
+          })
+        ).status,
+      ).toBe(200)
+
+      const daemonCfgPath = join(dir, "daemon-cfg.json")
+      const daemonReadyPath = join(dir, "daemon-ready.json")
+      writeFileSync(
+        daemonCfgPath,
+        JSON.stringify({
+          listen: "127.0.0.1",
+          port: 0,
+          admin_listen: "127.0.0.1",
+          admin_port: 0,
+          hmac_key: adminSecret,
+          bucket,
+          region: "us-west-2",
+          s3_endpoint: s3.url,
+          unsigned_payload: false,
+          cache_url: bc.base,
+          cache_key: cacheSecret,
+          async_s3_writeback: true,
+          ready_file: daemonReadyPath,
+        }),
+      )
+      const daemonProc = trackChild(
+        spawn("python3", [SNAPSHOT_DAEMON_PY, daemonCfgPath], {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE",
+            AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+          },
+        }),
+      )
+      const ready = await waitReadyJson<{ port: number; adminPort: number }>(daemonReadyPath, daemonProc)
+
+      const sessBody = JSON.stringify({
+        podName: "sbx-507",
+        podIp: "127.0.0.1",
+        boot: "b1",
+        token: sbxToken,
+        bucket,
+        region: "us-west-2",
+      })
+      expect(
+        (
+          await rawHttp({
+            port: ready.adminPort,
+            method: "PUT",
+            path: "/admin/sessions/s507",
+            headers: {
+              "Content-Type": "application/json",
+              ...signAdminHeaders(adminSecret, "PUT", "/admin/sessions/s507", sessBody),
+            },
+            body: sessBody,
+          })
+        ).status,
+      ).toBe(200)
+
+      const tokenFile = join(dir, "token")
+      writeFileSync(tokenFile, sbxToken)
+
+      // Archive (> 48 bytes) cannot fit in remaining 48B of blob-cache -> 507 -> layer.py falls back to sync S3!
+      const snapId = "sbx-507-b1-snap1"
+      const archive = makeArchive({ "upper/fallback.txt": "fell-back-to-s3-after-507".repeat(20) })
+      const localKeysFile = join(dir, "local-keys.txt")
+      const upRes = await runCmd(
+        "python3",
+        [
+          LAYER_PY,
+          "upload",
+          "--url",
+          `http://127.0.0.1:${ready.port}`,
+          "--token-file",
+          tokenFile,
+          "--id",
+          snapId,
+          "--compression",
+          COMP,
+          "--part",
+          "upper",
+          "--local-keys-file",
+          localKeysFile,
+        ],
+        { stdin: archive },
+      )
+      expect(upRes.status).toBe(0)
+      expect(upRes.stderr).toContain("507")
+      expect(upRes.stderr).toContain("mode=presigned_single")
+      expect(existsSync(localKeysFile)).toBe(false)
+
+      const expectedKey = `snapshots/${snapId}.tar.${EXT}`
+      expect(s3.objects.get(expectedKey)?.equals(archive)).toBe(true)
+
+      const commitRes = await rawHttp({
+        port: ready.port,
+        method: "POST",
+        path: `/commit?id=${snapId}&kind=base&docker=none`,
+        headers: { "X-Sbx-Snapshot-Token": sbxToken },
+      })
+      expect(commitRes.status).toBe(200)
+      expect(s3.objects.has(`snapshots/${snapId}.json`)).toBe(true)
+    },
+  )
+})
+
+describe("PR 7 Track 1: launch.sh peerUrl pull-through integration", () => {
+  test.skipIf(!hasPython || !hasCurl || !hasJq)(
+    "appends &peer=<encoded peerUrl> onto pull-through URL so Node B restores from Peer A with 0 S3 hits",
+    async () => {
+      const dir = mkTmpDir("sbx-nvme-launch-")
+      const secret = "launch-peer-secret"
+      const exp = Math.floor(Date.now() / 1000) + 600
+      const archive = makeArchive({ "upper/from-peer.txt": "restored-via-peer-nvme" })
+
+      let s3Hits = 0
+      const s3Srv = createServer((_req, res) => {
+        s3Hits += 1
+        res.writeHead(200, { "Content-Length": String(archive.length) })
+        res.end(archive)
+      })
+      await new Promise<void>((r) => s3Srv.listen(0, "127.0.0.1", r))
+      const s3Port = (s3Srv.address() as { port: number }).port
+      cleanups.push(() => new Promise<void>((r) => s3Srv.close(() => r())))
+
+      const peerA = await startBlobCache(
+        dir,
+        {
+          cache_dir: join(dir, "cache-a"),
+          max_bytes: 8 * 1024 * 1024,
+          hmac_key: secret,
+          allow_insecure_origin: true,
+          allow_private_origin: true,
+        },
+        "peerA",
+      )
+      const blobKey = `snapshots/launch-peer-base.tar.${EXT}`
+      const putSig = signCache(secret, "PUT", blobKey, exp)
+      expect(
+        (await fetch(`${peerA.base}/blobs/${blobKey}?exp=${exp}&sig=${putSig}`, { method: "PUT", body: new Uint8Array(archive) }))
+          .status,
+      ).toBe(200)
+
+      const nodeB = await startBlobCache(
+        dir,
+        {
+          cache_dir: join(dir, "cache-b"),
+          max_bytes: 8 * 1024 * 1024,
+          hmac_key: secret,
+          peer_port: peerA.port,
+          allow_loopback_peer: true,
+          allow_insecure_origin: true,
+          allow_private_origin: true,
+        },
+        "nodeB",
+      )
+
+      const s3Url = `http://127.0.0.1:${s3Port}/base.tar.${EXT}`
+      const getSig = signCache(secret, "GET", blobKey, exp)
+      const warmSig = signCache(secret, "WARM", blobKey, exp, s3Url)
+      const cacheUrl = `${nodeB.base}/blobs/${blobKey}?exp=${exp}&sig=${getSig}`
+      const cacheWarmUrl = `${nodeB.base}/warm/${blobKey}?exp=${exp}&sig=${warmSig}`
+      const peerUrl = `${peerA.base}/blobs/${blobKey}?exp=${exp}&sig=${getSig}`
+
+      const disk = join(dir, "disk")
+      mkdirSync(disk, { recursive: true })
+      const restoreJson = join(dir, "restore.json")
+      const directJson = join(dir, "direct-restore.json")
+      const tokenFile = join(dir, "token")
+      writeFileSync(restoreJson, "{}")
+      writeFileSync(tokenFile, "unused")
+      writeFileSync(
+        directJson,
+        JSON.stringify({
+          pullThrough: true,
+          base: {
+            cacheUrl,
+            s3Url,
+            cacheWarmUrl,
+            peerUrl,
+            compression: COMP,
+            sizeBytes: archive.length,
+          },
+          layers: [
+            {
+              name: "base",
+              phase: "sync",
+              targetDir: "base",
+              cacheUrl,
+              s3Url,
+              cacheWarmUrl,
+              peerUrl,
+              compression: COMP,
+              sizeBytes: archive.length,
+            },
+          ],
+        }),
+      )
+
+      const res = await runCmd("bash", [LAUNCH_SH, "--restore", disk, restoreJson, "", tokenFile, LAYER_PY, directJson])
+      expect(res.status).toBe(0)
+      expect(readFileSync(join(disk, "base", "upper", "from-peer.txt"), "utf8")).toBe("restored-via-peer-nvme")
+      expect(s3Hits).toBe(0)
+      expect(nodeB.stdout()).toContain("source=peer")
+    },
+  )
+
+  test("infra/nitro/alchemy.run.ts defines NVMe auto + gp3 fallback NodePools, OnDelete blob-cache, peer NetworkPolicy, and 120s snapshot-proxy drain", () => {
+    const infra = readFileSync(join(REPO_ROOT, "infra", "nitro", "alchemy.run.ts"), "utf8")
+    expect(infra).toContain('Config.String("SBX_NODE_STORAGE").pipe(Config.withDefault("auto"))')
+    expect(infra).toContain("weight: 50")
+    expect(infra).toContain("weight: 10")
+    expect(infra).toContain("`${prefix}-gp3`")
+    expect(infra).toContain('eks.amazonaws.com/instance-local-nvme')
+    expect(infra).toContain("terminationGracePeriodSeconds: 120")
+    expect(infra).toContain("matchLabels: cacheLabels")
+    expect(infra).toContain("async_s3_writeback: true")
+  })
+
+  test.if(hasPython && hasCurl && hasJq)(
+    "end-to-end cross-track integration: cluster.ts signed direct-restore peerUrl -> launch.sh -> Node B blob-cache pulls from Node A (0 S3 hits) + prewarmSnapshotBlobs(pin:true) via portForward -> real /stats pinned + launch.sh --snapshot -> snapshot-daemon -> cluster.stopAndSnapshot immediate scheduler report",
+    async () => {
+      const dir = mkTmpDir("sbx-nvme-e2e-xtrack-")
+      const cacheSecret = "e2e-xtrack-hmac-secret-" + randomBytes(8).toString("hex")
+      const adminSecret = "e2e-xtrack-admin-secret-" + randomBytes(8).toString("hex")
+      const sbxToken = "e2e-xtrack-sbx-token-" + randomBytes(8).toString("hex")
+      const bucket = "sbx-e2e-xtrack-bucket"
+      const exp = Math.floor(Date.now() / 1000) + 600
+
+      // 1. Real local S3 origin server tracking hits for peer restore + serving pre-warm blobs.
+      const baseArchive = makeArchive({ "upper/from-cluster-peer.txt": "peer-verified-by-cluster-hmac" })
+      const warmPayload = Buffer.concat([Buffer.from("pinned-prewarm-blob-"), randomBytes(64 * 1024)])
+      const baseBlobKey = `snapshots/xtrack-base.tar.${EXT}`
+      const warmBlobKey = `snapshots/xtrack-prewarm.tar.${EXT}`
+      let baseS3Hits = 0
+      const s3Origin = createServer((req, res) => {
+        const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname.replace(/^\/+/, "")
+        if (pathname === baseBlobKey) {
+          baseS3Hits++
+          res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(baseArchive.length) })
+          res.end(baseArchive)
+          return
+        }
+        if (pathname === warmBlobKey) {
+          res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(warmPayload.length) })
+          res.end(warmPayload)
+          return
+        }
+        res.writeHead(404)
+        res.end("not found")
+      })
+      await new Promise<void>((r) => s3Origin.listen(0, "127.0.0.1", () => r()))
+      const s3OriginPort = (s3Origin.address() as { port: number }).port
+      cleanups.push(() => new Promise<void>((r) => s3Origin.close(() => r())))
+
+      // 2. Start real Node A & Node B blob-cache.py daemons sharing `cacheSecret`.
+      const peerA = await startBlobCache(
+        dir,
+        {
+          cache_dir: join(dir, "cache-a"),
+          max_bytes: 16 * 1024 * 1024,
+          hmac_key: cacheSecret,
+          allow_insecure_origin: true,
+          allow_private_origin: true,
+        },
+        "e2e-peerA",
+      )
+      const putSig = signCache(cacheSecret, "PUT", baseBlobKey, exp)
+      expect(
+        (await fetch(`${peerA.base}/blobs/${baseBlobKey}?exp=${exp}&sig=${putSig}`, { method: "PUT", body: new Uint8Array(baseArchive) })).status,
+      ).toBe(200)
+
+      const nodeB = await startBlobCache(
+        dir,
+        {
+          cache_dir: join(dir, "cache-b"),
+          max_bytes: 16 * 1024 * 1024,
+          hmac_key: cacheSecret,
+          peer_port: peerA.port,
+          allow_loopback_peer: true,
+          allow_insecure_origin: true,
+          allow_private_origin: true,
+        },
+        "e2e-nodeB",
+      )
+
+      // 3. Build a real NitroCluster wired to an in-process NitroSchedulerRegistry + fake K8s API server.
+      const fake = fakeNitro()
+      const putObj = (obj: Record<string, any>) => {
+        const ns = obj.metadata?.namespace ?? ""
+        const plural = obj.kind === "Node" ? "nodes" : obj.kind === "Pod" ? "pods" : obj.kind === "Service" ? "services" : obj.kind === "Secret" ? "secrets" : obj.kind === "ConfigMap" ? "configmaps" : `${String(obj.kind).toLowerCase()}s`
+        fake.objects.set(`${plural}/${ns}/${obj.metadata.name}`, obj)
+      }
+      // Register blob-cache Service + Auth Secret + DaemonSet pods on node-a (peer holding blob) and node-b (target node).
+      putObj({
+        kind: "Service",
+        metadata: { name: "sbx-blob-cache", namespace: "sbx" },
+        spec: { clusterIP: "10.96.0.81" },
+      })
+      putObj({
+        kind: "Secret",
+        metadata: { name: "sbx-blob-cache-auth", namespace: "sbx" },
+        data: { token: Buffer.from(cacheSecret, "utf8").toString("base64") },
+      })
+      // node-a has <2 CPU free so scheduler deterministically schedules the new 2-CPU sandbox onto node-b while discovering node-a as peer!
+      putObj({
+        kind: "Node",
+        metadata: { name: "node-a", labels: { "kubernetes.io/arch": "arm64", "sbxctl.dev/app": "sbx" } },
+        status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "1", memory: "1Gi", pods: "110" } },
+      })
+      putObj({
+        kind: "Node",
+        metadata: { name: "node-b", labels: { "kubernetes.io/arch": "arm64", "sbxctl.dev/app": "sbx" } },
+        status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "16", memory: "64Gi", pods: "110" } },
+      })
+      putObj({
+        kind: "Pod",
+        metadata: {
+          name: "sbx-blob-cache-node-a",
+          namespace: "sbx",
+          uid: "uid-bc-node-a",
+          labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "blob-cache" },
+        },
+        spec: { nodeName: "node-a" },
+        status: {
+          phase: "Running",
+          podIP: "10.77.10.1",
+          conditions: [{ type: "Ready", status: "True" }],
+          containerStatuses: [{ ready: true, restartCount: 0, state: { running: {} } }],
+        },
+      })
+      putObj({
+        kind: "Pod",
+        metadata: {
+          name: "sbx-blob-cache-node-b",
+          namespace: "sbx",
+          uid: "uid-bc-node-b",
+          labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "blob-cache" },
+        },
+        spec: { nodeName: "node-b" },
+        status: {
+          phase: "Running",
+          podIP: "10.77.10.2",
+          conditions: [{ type: "Ready", status: "True" }],
+          containerStatuses: [{ ready: true, restartCount: 0, state: { running: {} } }],
+        },
+      })
+
+      const snapIdForRestore = "xtrack-base-snap"
+      const restoreManifest = {
+        version: 2,
+        kind: "base",
+        id: snapIdForRestore,
+        image: "123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx:latest",
+        arch: "arm64",
+        compression: COMP,
+        dataKey: baseBlobKey,
+        sizeBytes: baseArchive.length,
+        createdAt: new Date().toISOString(),
+      }
+      const k8sServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: async (req) => {
+          const proxied = await fake.handleProxyPodRequest(req)
+          if (proxied) return proxied
+          const u = new URL(req.url)
+          const nsMatch = /^\/(?:api\/v1|apis\/[^/]+\/[^/]+)\/namespaces\/([^/]+)\/([a-z]+)(?:\/([^/]+))?$/.exec(u.pathname)
+          const clMatch = /^\/api\/v1\/(nodes)(?:\/([^/]+))?$/.exec(u.pathname)
+          if (clMatch) {
+            const items = [...fake.objects.values()].filter((o) => o.kind === "Node")
+            return Response.json({ items })
+          }
+          if (nsMatch) {
+            const [, ns, plural, name] = nsMatch
+            const kindMap: Record<string, string> = {
+              pods: "Pod",
+              services: "Service",
+              secrets: "Secret",
+              configmaps: "ConfigMap",
+              networkpolicies: "NetworkPolicy",
+              persistentvolumeclaims: "PersistentVolumeClaim",
+            }
+            if (name) {
+              if (req.method === "GET") {
+                const obj = fake.objects.get(`${plural}/${ns}/${name}`)
+                return obj ? Response.json(obj) : new Response('{"reason":"NotFound"}', { status: 404 })
+              }
+              if (req.method === "PUT") {
+                const obj = (await req.json()) as Record<string, any>
+                fake.objects.set(`${plural}/${ns}/${name}`, obj)
+                return Response.json(obj)
+              }
+              if (req.method === "PATCH") {
+                const existing = fake.objects.get(`${plural}/${ns}/${name}`)
+                if (!existing) return new Response('{"reason":"NotFound"}', { status: 404 })
+                const patch = (await req.json()) as Record<string, any>
+                const merged = {
+                  ...existing,
+                  metadata: {
+                    ...existing.metadata,
+                    ...(patch.metadata ?? {}),
+                    labels: { ...(existing.metadata?.labels ?? {}), ...(patch.metadata?.labels ?? {}) },
+                    annotations: { ...(existing.metadata?.annotations ?? {}), ...(patch.metadata?.annotations ?? {}) },
+                  },
+                }
+                fake.objects.set(`${plural}/${ns}/${name}`, merged)
+                return Response.json(merged)
+              }
+              if (req.method === "DELETE") {
+                fake.objects.delete(`${plural}/${ns}/${name}`)
+                return Response.json({ status: "Success" })
+              }
+            }
+            if (req.method === "GET") {
+              let items = [...fake.objects.values()].filter((o) => o.kind === kindMap[plural!] && o.metadata?.namespace === ns)
+              const sel = u.searchParams.get("labelSelector")
+              if (sel) {
+                const pairs = sel.split(",").map((p) => p.split("=", 2))
+                items = items.filter((o) => pairs.every(([k, v]) => o.metadata?.labels?.[k!] === v))
+              }
+              const fieldSel = u.searchParams.get("fieldSelector")
+              if (fieldSel?.startsWith("metadata.name=")) {
+                const want = fieldSel.slice("metadata.name=".length)
+                items = items.filter((o) => o.metadata?.name === want)
+              }
+              if (u.searchParams.get("watch") === "true") {
+                const lines = items.map((o) => JSON.stringify({ type: "ADDED", object: o })).join("\n") + "\n"
+                return new Response(lines, { status: 200, headers: { "content-type": "application/json" } })
+              }
+              return Response.json({ items })
+            }
+            if (req.method === "POST") {
+              const obj = (await req.json()) as Record<string, any>
+              const objName = obj.metadata?.name
+              const stored =
+                plural === "services"
+                  ? {
+                      ...obj,
+                      metadata: { ...obj.metadata, namespace: ns },
+                      spec: { ...(obj.spec ?? {}), clusterIP: obj.spec?.clusterIP ?? "10.96.1.10" },
+                    }
+                  : {
+                      ...obj,
+                      metadata: { ...obj.metadata, namespace: ns, uid: obj.metadata?.uid ?? `uid-${objName}` },
+                      spec: { ...(obj.spec ?? {}), nodeName: obj.spec?.nodeName ?? "node-b" },
+                      status: {
+                        phase: "Running",
+                        podIP: "10.77.50.9",
+                        conditions: [{ type: "Ready", status: "True" }],
+                        containerStatuses: [{ ready: true, restartCount: 0, state: { running: {} } }],
+                      },
+                    }
+              fake.objects.set(`${plural}/${ns}/${objName}`, stored)
+              return Response.json(stored, { status: 201 })
+            }
+          }
+          return new Response("not found", { status: 404 })
+        },
+      })
+      cleanups.push(() => k8sServer.stop(true))
+
+      // Simulate EKS Auto Mode: CNI NetworkPolicy blocks kube-apiserver proxyPod to blob-cache:8081 (503).
+      fake.onProxyPod = async (req) => {
+        if (req.port === 8081) return { status: 503, body: '{"error":"dial tcp i/o timeout"}' }
+        return { status: 200, body: "{}" }
+      }
+
+      const reg = new NitroSchedulerRegistry()
+      setInProcessNitroScheduler(reg)
+      cleanups.push(() => {
+        setInProcessNitroScheduler(null)
+        reg.stop()
+      })
+      const clusterKey = "us-west-2:sbx-xtrack-eks:sbx"
+      reg.updateSnapshot(
+        clusterKey,
+        [...fake.objects.values()].filter((o) => o.kind === "Node"),
+        [...fake.objects.values()].filter((o) => o.kind === "Pod"),
+      )
+      // Record that Node A holds `baseBlobKey` (Node B does NOT!).
+      reg.report(clusterKey, { nodeName: "node-a", blobs: [baseBlobKey], releaseLease: false })
+
+      let pfOpened = 0
+      let pfClosed = 0
+      let nextExecOutput: { stdout: string; stderr: string } | null = null
+      let allowS3ManifestRead = true
+      const baseExec = fake.transport.exec
+      const transport: NitroTransport = {
+        ...fake.transport,
+        exec: async (cmd, args, opts) => {
+          if (cmd === "aws" && args[0] === "configure" && args[1] === "export-credentials") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({ AccessKeyId: "AKIAXTRACKTEST", SecretAccessKey: "secret-xtrack", SessionToken: "sess-xtrack" }),
+              stderr: "",
+            }
+          }
+          if (cmd === "aws" && args[0] === "eks" && args[1] === "describe-cluster") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                cluster: {
+                  endpoint: `http://127.0.0.1:${k8sServer.port}`,
+                  certificateAuthority: { data: Buffer.from("fake-ca").toString("base64") },
+                },
+              }),
+              stderr: "",
+            }
+          }
+          if (cmd === "aws" && args[0] === "eks" && args[1] === "get-token") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({ status: { token: "k8s-aws-v1.xtrack-token" } }),
+              stderr: "",
+            }
+          }
+          if (cmd === "kubectl" && args.includes("exec") && nextExecOutput) {
+            const out = nextExecOutput
+            nextExecOutput = null
+            return { code: 0, stdout: out.stdout, stderr: out.stderr }
+          }
+          return baseExec(cmd, args, opts)
+        },
+        fetch: async (url, init) => {
+          if (url === "https://eks.us-west-2.amazonaws.com/clusters/sbx-xtrack-eks") {
+            return {
+              status: 200,
+              headers: new Headers({ "content-type": "application/json" }),
+              text: async () =>
+                JSON.stringify({
+                  cluster: {
+                    name: "sbx-xtrack-eks",
+                    status: "ACTIVE",
+                    endpoint: `http://127.0.0.1:${k8sServer.port}`,
+                    certificateAuthority: { data: Buffer.from("fake-ca").toString("base64") },
+                  },
+                }),
+              body: null,
+            }
+          }
+          if (url.startsWith(`http://127.0.0.1:${k8sServer.port}`)) {
+            const r = await fetch(url, {
+              method: init?.method ?? "GET",
+              headers: init?.headers,
+              body: init?.body,
+            })
+            return { status: r.status, headers: r.headers, text: () => r.text(), body: r.body }
+          }
+          if (url.startsWith("http://10.77.10.2:8081/warm/")) {
+            throw new Error("ECONNREFUSED")
+          }
+          if (url.includes(`snapshots/${snapIdForRestore}.json`)) {
+            if (!allowS3ManifestRead) return { status: 404, headers: new Headers(), text: async () => "NotFound", body: null }
+            return { status: 200, headers: new Headers(), text: async () => JSON.stringify(restoreManifest), body: null }
+          }
+          if (url.includes("snapshots/") && url.endsWith(".json") && !allowS3ManifestRead) {
+            throw new Error("S3 manifest GET should not be needed when launch.sh emits /commit JSON")
+          }
+          throw new Error(`unexpected fetch in e2e test: ${url}`)
+        },
+        portForwardWs: async (buildConn) => {
+          const conn = await buildConn()
+          expect(conn.url).toContain("/pods/sbx-blob-cache-node-b/portforward?ports=8081")
+          pfOpened++
+          return {
+            localPort: nodeB.port,
+            close: () => {
+              pfClosed++
+            },
+          }
+        },
+      }
+
+      const cfg = resolveNitroOptions({ region: "us-west-2", cluster: "sbx-xtrack-eks" })
+      const rawAws = createAwsServices(cfg, transport)
+      const aws = {
+        ...rawAws,
+        snapshotBucket: async () => bucket,
+        presignS3Get: async (_b: string, key: string) => `http://127.0.0.1:${s3OriginPort}/${key.replace(/^\/+/, "")}`,
+      }
+      const images = createImageBuilder(cfg, aws, transport)
+      const cluster = createCluster(cfg, aws, images, transport)
+
+      // --- Seam 1: Real cluster.ts creates a sandbox on node-b -> emits direct-restore.json w/ signed peerUrl -> real launch.sh -> real Node B pulls from Node A (0 S3 hits!) ---
+      const created = await cluster.create(
+        {
+          name: "sbx-xtrack-peer",
+          image: { snapshot: s3SnapshotId(snapIdForRestore) },
+          command: ["sleep", "60"],
+          spec: { env: {}, sidecars: [], egress: [] },
+          cpu: 2,
+          memoryMiB: 4096,
+          timeoutSeconds: 300,
+        },
+        () => {},
+      )
+      const createdPod = fake.objects.get(`pods/sbx/${created.pod}`)
+      expect(createdPod).toBeDefined()
+      const snapSecret = fake.objects.get(`secrets/sbx/${created.pod}-snapshot-token`)
+      const rawDirectJson = String(snapSecret?.stringData?.["direct-restore.json"] ?? "")
+      expect(rawDirectJson.length).toBeGreaterThan(0)
+      const parsedDirect = JSON.parse(rawDirectJson) as Record<string, any>
+      // Verify cluster.ts produced the exact peerUrl pointing at Node A's blob-cache IP!
+      expect(parsedDirect.base.peerUrl).toMatch(new RegExp(`^http://10\\.77\\.10\\.1:8081/blobs/${baseBlobKey.replace(/\./g, "\\.")}\\?exp=\\d+&sig=[0-9a-f]{64}$`))
+      expect(parsedDirect.layers[0].peerUrl).toBe(parsedDirect.base.peerUrl)
+
+      // Re-point only host:port (HMAC covers `GET\n<key>\n\n<exp>` and `WARM\n<key>\n<sha256(origin)>\n<exp>`, untouched!)
+      const rewrittenDirectJson = rawDirectJson
+        .replaceAll("http://10.96.0.81:8081", nodeB.base)
+        .replaceAll("http://10.77.10.1:8081", peerA.base)
+      const restoreDisk = join(dir, "restore-disk")
+      mkdirSync(restoreDisk, { recursive: true })
+      const restoreJsonPath = join(dir, "restore.json")
+      const directJsonPath = join(dir, "direct-restore.json")
+      const restoreTokPath = join(dir, "restore-tok")
+      writeFileSync(restoreJsonPath, "{}")
+      writeFileSync(directJsonPath, rewrittenDirectJson)
+      writeFileSync(restoreTokPath, "unused")
+
+      const restoreRes = await runCmd("bash", [LAUNCH_SH, "--restore", restoreDisk, restoreJsonPath, "", restoreTokPath, LAYER_PY, directJsonPath])
+      expect(restoreRes.status).toBe(0)
+      expect(readFileSync(join(restoreDisk, "base", "upper", "from-cluster-peer.txt"), "utf8")).toBe("peer-verified-by-cluster-hmac")
+      expect(baseS3Hits).toBe(0)
+      expect(nodeB.stdout()).toContain("source=peer")
+
+      // --- Seam 2: Real cluster.ts prewarmSnapshotBlobs(pin: true) -> EKS Auto Mode portForward fallback -> real Node B blob-cache.py -> verify pinned in /stats ---
+      const warmRes = await cluster.prewarmSnapshotBlobs([warmBlobKey], { pin: true, nodes: ["node-b"] })
+      expect(warmRes).toEqual({ warmed: 1, failed: 0 })
+      expect(pfOpened).toBe(1)
+      expect(pfClosed).toBe(1)
+
+      // Poll real Node B GET /stats until the background warm finishes and pins the blob.
+      const statsSig = signCache(cacheSecret, "WARM", "_stats", exp)
+      let pinnedStats: { pinnedCount: number; pinnedBytes: number } = { pinnedCount: 0, pinnedBytes: 0 }
+      for (let i = 0; i < 60; i++) {
+        const stRes = await fetch(`${nodeB.base}/stats?exp=${exp}&sig=${statsSig}`)
+        expect(stRes.status).toBe(200)
+        pinnedStats = (await stRes.json()) as { pinnedCount: number; pinnedBytes: number }
+        if (pinnedStats.pinnedCount >= 1 && pinnedStats.pinnedBytes >= warmPayload.length) break
+        await Bun.sleep(50)
+      }
+      expect(pinnedStats.pinnedCount).toBeGreaterThanOrEqual(1)
+      expect(pinnedStats.pinnedBytes).toBeGreaterThanOrEqual(warmPayload.length)
+      const headWarmSig = signCache(cacheSecret, "GET", warmBlobKey, exp)
+      const headWarm = await fetch(`${nodeB.base}/blobs/${warmBlobKey}?exp=${exp}&sig=${headWarmSig}`, { method: "HEAD" })
+      expect(headWarm.status).toBe(200)
+      expect(headWarm.headers.get("x-sbx-pinned")).toBe("user")
+
+      // --- Seam 3: Real launch.sh --snapshot -> real snapshot-daemon.py (/commit w/ localFlushedKeys + base/delta/docker) -> real cluster.ts stopAndSnapshot immediate scheduler report while S3 write-back is still in flight ---
+      const fakeS3 = await startFakeS3(bucket)
+      // Delay S3 blob PUT so write-back is guaranteed still in-flight when launch.sh + stopAndSnapshot return!
+      fakeS3.blobPutDelayMs = 800
+      const daemonCfgPath = join(dir, "xtrack-snap-daemon.json")
+      const daemonReadyPath = join(dir, "xtrack-snap-daemon-ready.json")
+      writeFileSync(
+        daemonCfgPath,
+        JSON.stringify({
+          listen: "127.0.0.1",
+          port: 0,
+          admin_listen: "127.0.0.1",
+          admin_port: 0,
+          hmac_key: adminSecret,
+          bucket,
+          region: "us-west-2",
+          s3_endpoint: fakeS3.url,
+          unsigned_payload: false,
+          cache_url: peerA.base,
+          cache_key: cacheSecret,
+          async_s3_writeback: true,
+          node_name: "node-b",
+          state_file: join(dir, "xtrack-snap-state.enc"),
+          ready_file: daemonReadyPath,
+          writeback_retry_base_seconds: 0.05,
+        }),
+      )
+      const daemonProc = trackChild(
+        spawn("python3", [SNAPSHOT_DAEMON_PY, daemonCfgPath], {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE",
+            AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+          },
+        }),
+      )
+      const daemonReady = await waitReadyJson<{ port: number; adminPort: number }>(daemonReadyPath, daemonProc)
+      const sessBody = JSON.stringify({
+        podName: created.pod,
+        podIp: "127.0.0.1",
+        boot: created.boot,
+        token: sbxToken,
+        bucket,
+        region: "us-west-2",
+        image: restoreManifest.image,
+        arch: "arm64",
+        restoreBase: {
+          id: snapIdForRestore,
+          dataKey: baseBlobKey,
+          compression: COMP,
+          sizeBytes: baseArchive.length,
+        },
+        restoreDocker: {
+          key: `snapshots/inherited-docker.tar.${EXT}`,
+          compression: COMP,
+          sizeBytes: 1234,
+          owner: snapIdForRestore,
+          digest: "sha256:abc123",
+        },
+      })
+      const putSess = await rawHttp({
+        port: daemonReady.adminPort,
+        method: "PUT",
+        path: "/admin/sessions/xtrack-s1",
+        headers: {
+          "Content-Type": "application/json",
+          ...signAdminHeaders(adminSecret, "PUT", "/admin/sessions/xtrack-s1", sessBody),
+        },
+        body: sessBody,
+      })
+      expect(putSess.status).toBe(200)
+
+      // Set up synthetic sandbox dirs for REAL `bash launch.sh --snapshot <id>`
+      const snapDisk = join(dir, "snap-disk")
+      const snapRoot = join(dir, "snap-root")
+      const snapRun = join(dir, "snap-run")
+      const snapNitro = join(snapRun, "sbx-nitro")
+      const snapDir = join(snapRun, "sbx-snapshot")
+      mkdirSync(join(snapDisk, "base", "upper"), { recursive: true })
+      mkdirSync(join(snapDisk, "upper"), { recursive: true })
+      mkdirSync(join(snapDisk, "docker"), { recursive: true })
+      mkdirSync(snapRoot, { recursive: true })
+      mkdirSync(snapNitro, { recursive: true })
+      mkdirSync(snapDir, { recursive: true })
+      writeFileSync(join(snapDisk, "upper", "delta-work.txt"), "sleep-delta-state")
+      writeFileSync(join(snapDisk, "docker", "layer.bin"), "docker-layer-bytes")
+      writeFileSync(join(snapRun, "sbx-root-ready"), "")
+      writeFileSync(join(snapNitro, "disk-mode"), "ephemeral")
+      writeFileSync(join(snapNitro, "snapshot-url"), `http://127.0.0.1:${daemonReady.port}`)
+      writeFileSync(
+        join(snapNitro, "restore-meta.json"),
+        JSON.stringify({
+          has_base: true,
+          base_bytes: 100_000,
+          has_docker: true,
+          docker_digest: "sha256:stale-digest",
+        }),
+      )
+      writeFileSync(join(snapDir, "token"), sbxToken)
+
+      const sleepSnapId = `${created.pod}-${created.boot}-e2esleep`
+      const launchSnap = await runCmd("bash", [LAUNCH_SH, "--snapshot", sleepSnapId], {
+        env: {
+          SBX_DISK_DIR: snapDisk,
+          SBX_ROOT_DIR: snapRoot,
+          SBX_RUN_DIR: snapRun,
+          SBX_NITRO_DIR: snapNitro,
+          SBX_RUNTIME_DIR: GUEST_DIR,
+          SBX_SNAPSHOT_DIR: snapDir,
+        },
+      })
+      expect(launchSnap.status).toBe(0)
+      // Verify launch.sh emitted the `/commit` JSON on stdout with localFlushedKeys + dataKey + base + dockerKey!
+      const commitJsonLine = launchSnap.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.startsWith("{") && l.endsWith("}"))
+      expect(commitJsonLine).toBeDefined()
+      const commitParsed = JSON.parse(commitJsonLine!) as Record<string, any>
+      const expectedDeltaKey = `snapshots/${sleepSnapId}.tar.${EXT}`
+      const expectedDockerKey = `snapshots/${sleepSnapId}.docker.tar.${EXT}`
+      expect(commitParsed.localFlushedKeys).toEqual(expect.arrayContaining([expectedDeltaKey, expectedDockerKey]))
+      expect(commitParsed.dataKey).toBe(expectedDeltaKey)
+      expect(commitParsed.base?.dataKey).toBe(baseBlobKey)
+      expect(commitParsed.dockerKey).toBe(expectedDockerKey)
+      // Background S3 write-back has NOT finished putting the delta or docker blobs yet!
+      expect(fakeS3.objects.has(expectedDeltaKey)).toBe(false)
+      expect(fakeS3.objects.has(expectedDockerKey)).toBe(false)
+
+      // Feed REAL launch.sh stdout/stderr through REAL cluster.stopAndSnapshot (with S3 manifest read forbidden!)
+      allowS3ManifestRead = false
+      nextExecOutput = { stdout: launchSnap.stdout, stderr: launchSnap.stderr }
+      await cluster.stopAndSnapshot({ ...created, nodeName: "node-b" })
+      const reportedBlobs = reg.snapshotState(clusterKey)!.blobs["node-b"] ?? []
+      expect(reportedBlobs).toContain(expectedDeltaKey)
+      expect(reportedBlobs).toContain(baseBlobKey)
+      expect(reportedBlobs).toContain(expectedDockerKey)
+      // Peer lookup from another node IMMEDIATELY discovers node-b as peer host for the fresh delta & docker while S3 write-back is still in-flight!
+      expect(reg.findPeerBlobHost(clusterKey, expectedDeltaKey, "node-a", "sbx")?.podIp).toBe("10.77.10.2")
+      expect(reg.findPeerBlobHost(clusterKey, expectedDockerKey, "node-a", "sbx")?.podIp).toBe("10.77.10.2")
+    },
+  )
+})

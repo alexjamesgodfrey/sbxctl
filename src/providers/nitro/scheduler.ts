@@ -606,6 +606,7 @@ export interface ProxyPodInfo {
   readonly podName: string
   readonly podIp: string
   readonly podUid: string
+  readonly nodeName?: string
   readonly nodeInternalIp?: string
   readonly ready: boolean
 }
@@ -625,6 +626,7 @@ export interface PlanCreateResult extends ScheduleDecision {
   readonly holdPods: ReadonlyArray<KubeObject>
   readonly nodeProxyByNode: Record<string, ProxyPodInfo>
   readonly snapshotProxyByNode: Record<string, ProxyPodInfo>
+  readonly blobCacheByNode: Record<string, ProxyPodInfo>
 }
 
 // ---------------------------------------------------------------- persistent control-plane registry
@@ -773,14 +775,19 @@ export const collectProxyPodsByNode = (
   pods: Iterable<ProjectedPod>,
   nodesByName: ReadonlyMap<string, ProjectedNode>,
   app?: string,
-): { readonly nodeProxyByNode: Record<string, ProxyPodInfo>; readonly snapshotProxyByNode: Record<string, ProxyPodInfo> } => {
+): {
+  readonly nodeProxyByNode: Record<string, ProxyPodInfo>
+  readonly snapshotProxyByNode: Record<string, ProxyPodInfo>
+  readonly blobCacheByNode: Record<string, ProxyPodInfo>
+} => {
   const nodeProxyByNode: Record<string, ProxyPodInfo> = {}
   const snapshotProxyByNode: Record<string, ProxyPodInfo> = {}
+  const blobCacheByNode: Record<string, ProxyPodInfo> = {}
   for (const pod of pods) {
     if (pod.metadata?.deletionTimestamp || isTerminalPod(pod)) continue
     const labels = (pod.metadata?.labels ?? {}) as Record<string, string>
     const role = labels["sbxctl.dev/role"]
-    if (role !== "node-proxy" && role !== "snapshot-proxy") continue
+    if (role !== "node-proxy" && role !== "snapshot-proxy" && role !== "blob-cache") continue
     if (app && labels["sbxctl.dev/app"] && labels["sbxctl.dev/app"] !== app) continue
     const nodeName = typeof pod.spec?.nodeName === "string" ? pod.spec.nodeName : ""
     const podName = String(pod.metadata?.name ?? "")
@@ -795,13 +802,13 @@ export const collectProxyPodsByNode = (
       ...(nodeInternalIp ? { nodeInternalIp } : {}),
       ready: Boolean(pod.ready),
     }
-    const target = role === "node-proxy" ? nodeProxyByNode : snapshotProxyByNode
+    const target = role === "node-proxy" ? nodeProxyByNode : role === "snapshot-proxy" ? snapshotProxyByNode : blobCacheByNode
     const existing = target[nodeName]
     if (!existing || (!existing.ready && candidate.ready) || (!existing.podIp && candidate.podIp)) {
       target[nodeName] = candidate
     }
   }
-  return { nodeProxyByNode, snapshotProxyByNode }
+  return { nodeProxyByNode, snapshotProxyByNode, blobCacheByNode }
 }
 
 export class NitroSchedulerRegistry {
@@ -979,14 +986,72 @@ export class NitroSchedulerRegistry {
     return this.clusters.get(clusterKey)?.nodesByName.get(nodeName)?.internalIP
   }
 
-  /** Current node-proxy and snapshot-proxy pods keyed by nodeName from cached informer state. */
+  /** Current node-proxy, snapshot-proxy, and blob-cache pods keyed by nodeName from cached informer state. */
   getProxyPods(
     clusterKey: string,
     app?: string,
-  ): { readonly nodeProxyByNode: Record<string, ProxyPodInfo>; readonly snapshotProxyByNode: Record<string, ProxyPodInfo> } {
+  ): {
+    readonly nodeProxyByNode: Record<string, ProxyPodInfo>
+    readonly snapshotProxyByNode: Record<string, ProxyPodInfo>
+    readonly blobCacheByNode: Record<string, ProxyPodInfo>
+  } {
     const entry = this.clusters.get(clusterKey)
-    if (!entry) return { nodeProxyByNode: {}, snapshotProxyByNode: {} }
+    if (!entry) return { nodeProxyByNode: {}, snapshotProxyByNode: {}, blobCacheByNode: {} }
     return collectProxyPodsByNode(entry.podsByName.values(), entry.nodesByName, app)
+  }
+
+  /**
+   * Find a ready peer node's `blob-cache` pod (excluding `excludeNodeName`) known to hold `blobKey`.
+   * Enables intra-AZ peer-to-peer pull-through (Local NVMe -> Peer Node -> S3).
+   */
+  findPeerBlobHost(clusterKey: string, blobKey: string, excludeNodeName?: string, app?: string): ProxyPodInfo | null {
+    const normalizedKey = blobKey.trim().replace(/^\/+/, "")
+    if (!normalizedKey) return null
+    const entry = this.clusters.get(clusterKey)
+    if (!entry) return null
+    const { blobCacheByNode } = collectProxyPodsByNode(entry.podsByName.values(), entry.nodesByName, app)
+    const candidates: string[] = []
+    for (const [nodeName, blobs] of entry.nodeBlobs) {
+      if (excludeNodeName && nodeName === excludeNodeName) continue
+      if (!blobs.has(blobKey) && !blobs.has(normalizedKey)) continue
+      const cachePod = blobCacheByNode[nodeName]
+      if (cachePod && cachePod.ready && cachePod.podIp) candidates.push(nodeName)
+    }
+    if (!candidates.length) {
+      for (const [nodeName, cachePod] of Object.entries(blobCacheByNode)) {
+        if (excludeNodeName && nodeName === excludeNodeName) continue
+        if (!cachePod.ready || !cachePod.podIp) continue
+        for (const pod of entry.podsByName.values()) {
+          if (pod.spec?.nodeName !== nodeName) continue
+          const anns = pod.metadata?.annotations ?? {}
+          if (
+            anns[BASE_SNAPSHOT_ANN] === blobKey ||
+            anns[BASE_SNAPSHOT_ANN] === normalizedKey ||
+            anns[OVERLAY_ANN] === blobKey ||
+            anns[OVERLAY_ANN] === normalizedKey
+          ) {
+            candidates.push(nodeName)
+            break
+          }
+        }
+      }
+    }
+    if (!candidates.length) return null
+    candidates.sort()
+    const pickedNode = candidates[0]!
+    const picked = blobCacheByNode[pickedNode]
+    return picked ? { ...picked, nodeName: pickedNode } : null
+  }
+
+  /** List all ready `blob-cache` DaemonSet pods across cluster nodes (with `nodeName` populated) for pre-warming. */
+  listBlobCacheNodes(clusterKey: string, app?: string): ProxyPodInfo[] {
+    const entry = this.clusters.get(clusterKey)
+    if (!entry) return []
+    const { blobCacheByNode } = collectProxyPodsByNode(entry.podsByName.values(), entry.nodesByName, app)
+    return Object.entries(blobCacheByNode)
+      .filter(([, info]) => info.ready && Boolean(info.podName))
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([nodeName, info]) => ({ ...info, nodeName }))
   }
 
   private pruneExpiredLeases(entry: ClusterEntry, nowMs: number) {
@@ -1310,6 +1375,7 @@ export class NitroSchedulerRegistry {
         holdPods: [],
         nodeProxyByNode: {},
         snapshotProxyByNode: {},
+        blobCacheByNode: {},
         preferredNodes: [],
         standbyOrder: [],
       }
@@ -1323,7 +1389,7 @@ export class NitroSchedulerRegistry {
         ? filterStandbyPods(allPods, request.app, request.reserveKey)
         : []
     const holdPods = filterHoldPods(allPods, request.app, request.reserveKey)
-    const { nodeProxyByNode, snapshotProxyByNode } = collectProxyPodsByNode(allPods, entry.nodesByName, request.app)
+    const { nodeProxyByNode, snapshotProxyByNode, blobCacheByNode } = collectProxyPodsByNode(allPods, entry.nodesByName, request.app)
 
     const toCandidate = (item: KubeObject): StandbyCandidate => ({
       name: String(item.metadata?.name ?? ""),
@@ -1360,6 +1426,7 @@ export class NitroSchedulerRegistry {
       holdPods,
       nodeProxyByNode,
       snapshotProxyByNode,
+      blobCacheByNode,
     }
   }
 
@@ -1497,6 +1564,17 @@ export const startNitroSchedulerServer = (options: { readonly snapshotTtlMs?: nu
         registry.invalidate(clusterKey, typeof body.podName === "string" ? body.podName : undefined)
         return json({ ok: true })
       }
+      if (url.pathname === "/v1/peer-blob") {
+        const blobKey = typeof body.blobKey === "string" ? body.blobKey : ""
+        if (!blobKey) return json({ error: "blobKey required" }, 400)
+        const excludeNodeName = typeof body.excludeNodeName === "string" ? body.excludeNodeName : undefined
+        const app = typeof body.app === "string" ? body.app : undefined
+        return json({ peer: registry.findPeerBlobHost(clusterKey, blobKey, excludeNodeName, app) })
+      }
+      if (url.pathname === "/v1/blob-cache-nodes") {
+        const app = typeof body.app === "string" ? body.app : undefined
+        return json({ nodes: registry.listBlobCacheNodes(clusterKey, app) })
+      }
       return json({ error: "not found" }, 404)
     },
   })
@@ -1556,7 +1634,18 @@ export interface NitroSchedulerClient {
   readonly getProxyPods?: (
     clusterKey: string,
     app?: string,
-  ) => { readonly nodeProxyByNode: Record<string, ProxyPodInfo>; readonly snapshotProxyByNode: Record<string, ProxyPodInfo> }
+  ) => {
+    readonly nodeProxyByNode: Record<string, ProxyPodInfo>
+    readonly snapshotProxyByNode: Record<string, ProxyPodInfo>
+    readonly blobCacheByNode: Record<string, ProxyPodInfo>
+  }
+  readonly findPeerBlobHost?: (
+    clusterKey: string,
+    blobKey: string,
+    excludeNodeName?: string,
+    app?: string,
+  ) => Promise<ProxyPodInfo | null>
+  readonly listBlobCacheNodes?: (clusterKey: string, app?: string) => Promise<ProxyPodInfo[]>
   readonly getNodeInternalIp?: (clusterKey: string, nodeName: string) => string | undefined
 }
 
@@ -1573,6 +1662,9 @@ export const createInProcessSchedulerClient = (registry: NitroSchedulerRegistry)
   waitForPod: (clusterKey, podName, predicate, timeoutMs, signal) => registry.waitForPod(clusterKey, podName, predicate, timeoutMs, signal),
   onProxyRestart: (cb) => registry.onProxyRestart(cb),
   getProxyPods: (clusterKey, app) => registry.getProxyPods(clusterKey, app),
+  findPeerBlobHost: async (clusterKey, blobKey, excludeNodeName, app) =>
+    registry.findPeerBlobHost(clusterKey, blobKey, excludeNodeName, app),
+  listBlobCacheNodes: async (clusterKey, app) => registry.listBlobCacheNodes(clusterKey, app),
   getNodeInternalIp: (clusterKey, nodeName) => registry.getNodeInternalIp(clusterKey, nodeName),
 })
 
@@ -1641,6 +1733,22 @@ export const createNitroSchedulerClient = (baseUrl: string, token: string): Nitr
     },
     invalidate: async (clusterKey, podName) => {
       await post("/v1/invalidate", { clusterKey, ...(podName ? { podName } : {}) })
+    },
+    findPeerBlobHost: async (clusterKey, blobKey, excludeNodeName, app) => {
+      const res = await post<{ peer?: ProxyPodInfo | null }>("/v1/peer-blob", {
+        clusterKey,
+        blobKey,
+        ...(excludeNodeName ? { excludeNodeName } : {}),
+        ...(app ? { app } : {}),
+      })
+      return res?.peer ?? null
+    },
+    listBlobCacheNodes: async (clusterKey, app) => {
+      const res = await post<{ nodes?: ProxyPodInfo[] }>("/v1/blob-cache-nodes", {
+        clusterKey,
+        ...(app ? { app } : {}),
+      })
+      return Array.isArray(res?.nodes) ? res.nodes : []
     },
   }
 }

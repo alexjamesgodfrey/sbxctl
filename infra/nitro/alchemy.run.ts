@@ -164,9 +164,9 @@ const NODE_DISK_GB = Config.String("SBX_NODE_DISK_GB").pipe(Config.withDefault("
 const NODE_DISK_THROUGHPUT = Config.String("SBX_NODE_DISK_THROUGHPUT").pipe(Config.withDefault("500"))
 /** Node gp3 ephemeral disk IOPS. */
 const NODE_DISK_IOPS = Config.String("SBX_NODE_DISK_IOPS").pipe(Config.withDefault("6000"))
-/** "gp3" (node EBS ephemeral volume, default) or "instance-store" (Graviton NVMe instances like m7gd/c7gd). */
-const NODE_STORAGE = Config.String("SBX_NODE_STORAGE").pipe(Config.withDefault("gp3"))
-/** Per-node Tier 2 snapshot blob cache size in GiB ("0" disables it; "" picks based on SBX_NODE_DISK_GB). */
+/** "auto" (NVMe instance-store primary + gp3 fallback, default), "instance-store" (NVMe only), or "gp3" (node EBS only). */
+const NODE_STORAGE = Config.String("SBX_NODE_STORAGE").pipe(Config.withDefault("auto"))
+/** Per-node Tier 2 snapshot blob cache size in GiB ("0" disables it; "" picks 200 GiB on NVMe/auto or disk/3 on gp3). */
 const CACHE_MAX_GB = Config.String("SBX_CACHE_MAX_GB").pipe(Config.withDefault(""))
 
 /** How many sandbox nodes stay up when no sandbox runs, so that `sbx up` never waits for one. 0: none. */
@@ -203,13 +203,20 @@ export default Alchemy.Stack(
     const nodeDiskIops = Number(yield* NODE_DISK_IOPS)
     if (!Number.isInteger(nodeDiskIops) || nodeDiskIops < 3000) throw new Error(`SBX_NODE_DISK_IOPS must be an integer >= 3000, not ${nodeDiskIops}`)
     const nodeStorage = yield* NODE_STORAGE
-    if (nodeStorage !== "gp3" && nodeStorage !== "instance-store") {
-      throw new Error(`SBX_NODE_STORAGE must be "gp3" or "instance-store", not ${JSON.stringify(nodeStorage)}`)
+    if (nodeStorage !== "auto" && nodeStorage !== "gp3" && nodeStorage !== "instance-store") {
+      throw new Error(`SBX_NODE_STORAGE must be "auto", "instance-store", or "gp3", not ${JSON.stringify(nodeStorage)}`)
     }
     const rawCacheMaxGb = (yield* CACHE_MAX_GB).trim()
-    const cacheMaxGb = rawCacheMaxGb === "" ? Math.min(80, Math.max(20, Math.floor(nodeDiskGb / 3))) : Number(rawCacheMaxGb)
-    if (!Number.isInteger(cacheMaxGb) || cacheMaxGb < 0 || (cacheMaxGb > 0 && cacheMaxGb > nodeDiskGb - 40)) {
-      throw new Error(`SBX_CACHE_MAX_GB must be 0 or an integer between 1 and ${nodeDiskGb - 40}, not ${JSON.stringify(rawCacheMaxGb)}`)
+    const defaultCacheMaxGb =
+      nodeStorage !== "gp3" && nodeDiskGb >= 300 ? 200 : Math.min(80, Math.max(20, Math.floor(nodeDiskGb / 3)))
+    const cacheMaxGb = rawCacheMaxGb === "" ? defaultCacheMaxGb : Number(rawCacheMaxGb)
+    const maxAllowedCacheGb = nodeStorage === "instance-store" ? Number.MAX_SAFE_INTEGER : nodeDiskGb - 40
+    if (!Number.isInteger(cacheMaxGb) || cacheMaxGb < 0 || (cacheMaxGb > 0 && cacheMaxGb > maxAllowedCacheGb)) {
+      throw new Error(
+        nodeStorage === "instance-store"
+          ? `SBX_CACHE_MAX_GB must be a non-negative integer, not ${JSON.stringify(rawCacheMaxGb)}`
+          : `SBX_CACHE_MAX_GB must be 0 or an integer between 1 and ${nodeDiskGb - 40}, not ${JSON.stringify(rawCacheMaxGb)}`,
+      )
     }
     const prefix = app.startsWith("sbx") ? app : `sbx-${app}`
     const group = `${prefix}-users`
@@ -273,6 +280,7 @@ export default Alchemy.Stack(
       const blobCacheConfigJson = JSON.stringify({
         listen: "0.0.0.0",
         port: 8081,
+        peer_port: 8081,
         cache_dir: "/cache",
         max_bytes: cacheMaxGb * 1024 * 1024 * 1024,
         hmac_key_file: "/etc/sbx-cache/token",
@@ -321,6 +329,11 @@ export default Alchemy.Stack(
                     matchExpressions: [{ key: "sbxctl.dev/role", operator: "In", values: ["sandbox", "standby", "snapshot", "snapshot-proxy"] }],
                   },
                 },
+                {
+                  podSelector: {
+                    matchLabels: cacheLabels,
+                  },
+                },
               ],
               ports: [{ protocol: "TCP", port: 8081 }],
             },
@@ -332,6 +345,7 @@ export default Alchemy.Stack(
         kind: "DaemonSet",
         metadata: { name: cacheName, namespace, labels },
         spec: {
+          updateStrategy: { type: "OnDelete" },
           selector: { matchLabels: cacheLabels },
           template: {
             metadata: { labels: cacheLabels, annotations: { "sbxctl.dev/config-hash": blobCacheHash } },
@@ -467,6 +481,7 @@ export default Alchemy.Stack(
         ? {
             blob_cache_key_file: "/etc/sbx-cache/token",
             blob_cache_url: `http://${prefix}-blob-cache.${app}.svc.cluster.local:8081`,
+            async_s3_writeback: true,
           }
         : {}),
       state_file: "/run/sbx-proxy-state/sessions.enc",
@@ -531,7 +546,7 @@ export default Alchemy.Stack(
           metadata: { labels: snapshotProxyLabels, annotations: { "sbxctl.dev/config-hash": snapshotProxyHash } },
           spec: {
             serviceAccountName: `${prefix}-snapshot`,
-            terminationGracePeriodSeconds: 15,
+            terminationGracePeriodSeconds: 120,
             nodeSelector: { "sbxctl.dev/app": app, "eks.amazonaws.com/nitro-sandbox": "true" },
             securityContext: { runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, fsGroup: 65534 },
             containers: [
@@ -881,7 +896,7 @@ export default Alchemy.Stack(
     // traffic uses the gateway endpoint and snapshots wake in any zone). A profile that builds for
     // linux/amd64 lands on Auto Mode's own `general-purpose` pool instead.
     const zone = network.availabilityZones[0]!
-    const nodes = (always?: { readonly cpus: string }) => ({
+    const nodes = (opts?: { readonly cpus?: string; readonly nvme?: boolean }) => ({
       metadata: { labels },
       spec: {
         nodeClassRef: { group: "eks.amazonaws.com", kind: "NodeClass", name: nodeClass.name },
@@ -895,21 +910,40 @@ export default Alchemy.Stack(
           // A node that is always there is a general purpose one, with 4 GiB to a vCPU: what a sandbox
           // is given of memory is its own, so memory is what runs out. One that comes for the
           // sandboxes waiting is whichever fits them.
-          { key: "eks.amazonaws.com/instance-category", operator: "In", values: always ? ["m"] : ["c", "m", "r"] },
+          { key: "eks.amazonaws.com/instance-category", operator: "In", values: opts?.cpus ? ["m"] : ["c", "m", "r"] },
           { key: "eks.amazonaws.com/instance-generation", operator: "Gt", values: ["6"] },
           { key: "topology.kubernetes.io/zone", operator: "In", values: [zone] },
-          ...(nodeStorage === "instance-store" ? [{ key: "eks.amazonaws.com/instance-local-nvme", operator: "Gt", values: ["0"] }] : []),
-          ...(always ? [{ key: "eks.amazonaws.com/instance-cpu", operator: "In", values: [always.cpus] }] : []),
+          ...(opts?.nvme ? [{ key: "eks.amazonaws.com/instance-local-nvme", operator: "Gt", values: ["0"] }] : []),
+          ...(opts?.cpus ? [{ key: "eks.amazonaws.com/instance-cpu", operator: "In", values: [opts.cpus] }] : []),
         ],
       },
     })
+    const preferNvme = nodeStorage !== "gp3"
     // Nodes that come when sandboxes need them and go ten minutes after the last one left.
+    // Under SBX_NODE_STORAGE=auto (default), prefer NVMe instance-store (weight 50) with a
+    // gp3 fallback NodePool (weight 10) if NVMe capacity is unavailable in the AZ.
     yield* manifest("Nodes", {
       apiVersion: "karpenter.sh/v1",
       kind: "NodePool",
       metadata: { name: prefix, labels },
-      spec: { template: nodes(), disruption: { consolidationPolicy: "WhenEmpty", consolidateAfter: "10m" } },
+      spec: {
+        ...(nodeStorage === "auto" ? { weight: 50 } : {}),
+        template: nodes({ nvme: preferNvme }),
+        disruption: { consolidationPolicy: "WhenEmpty", consolidateAfter: "10m" },
+      },
     })
+    if (nodeStorage === "auto") {
+      yield* manifest("NodesGp3", {
+        apiVersion: "karpenter.sh/v1",
+        kind: "NodePool",
+        metadata: { name: `${prefix}-gp3`, labels },
+        spec: {
+          weight: 10,
+          template: nodes({ nvme: false }),
+          disruption: { consolidationPolicy: "WhenEmpty", consolidateAfter: "10m" },
+        },
+      })
+    }
     // And the ones that stay: with one always there, a sandbox starts on a node that is up and has its image.
     const warm = Number(yield* WARM_NODES)
     if (warm > 0) {
@@ -917,7 +951,12 @@ export default Alchemy.Stack(
         apiVersion: "karpenter.sh/v1",
         kind: "NodePool",
         metadata: { name: `${prefix}-warm`, labels },
-        spec: { replicas: warm, limits: { nodes: warm + 1 }, template: nodes({ cpus: yield* WARM_NODE_CPU }) },
+        spec: {
+          ...(nodeStorage === "auto" ? { weight: 50 } : {}),
+          replicas: warm,
+          limits: { nodes: warm + 1 },
+          template: nodes({ cpus: yield* WARM_NODE_CPU, nvme: preferNvme }),
+        },
       })
     }
 
