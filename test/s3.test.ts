@@ -81,6 +81,36 @@ describe("the S3 Connect plugin", () => {
     expect(theirs.asked).toEqual([])
   })
 
+  test("a scheduled wake links it too, as its maker's; a wake someone asked for is left to admit", async () => {
+    const scheduled = world()
+    const unattended = { ...scheduled.ctx(account()), sandbox: { name: "api", owner: account(), unattended: true } } as unknown as SandboxContext
+    await scheduled.plugin.afterBoot!(unattended, scheduled.instance)
+    expect(scheduled.relay.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /v1/client/environment-link-challenges", "POST /v1/client/environment-links"])
+    expect(scheduled.state).toEqual({ environmentId: "env-1", email: "me@example.com" })
+    const attended = world()
+    await attended.plugin.afterBoot!(attended.ctx(account()), attended.instance)
+    expect(attended.relay).toEqual([])
+    // Someone else's is not linked by whoever happens to run the schedules.
+    const theirs = world()
+    await theirs.plugin.afterBoot!({ ...theirs.ctx("someone-else"), sandbox: { name: "api", owner: "someone-else", unattended: true } } as unknown as SandboxContext, theirs.instance)
+    expect(theirs.relay).toEqual([])
+  })
+
+  test("a sandbox whose T3 server is a new one takes the old server's link away, and keeps it in mind until the relay lets go", async () => {
+    // What was noted of the server before: another environment than the one it is linked as now.
+    const w = world()
+    Object.assign(w.state, { environmentId: "env-0", email: "me@example.com" })
+    await w.plugin.admit!(w.ctx(account()), w.instance)
+    expect(w.relay.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /v1/client/environment-link-challenges", "POST /v1/client/environment-links", "DELETE /v1/client/environment-links/env-0"])
+    expect(w.state).toEqual({ environmentId: "env-1", email: "me@example.com", stale: [] })
+    // The same server linked again (its link was revoked): nothing of its own is taken away.
+    const same = world()
+    Object.assign(same.state, { environmentId: "env-1", email: "me@example.com" })
+    await same.plugin.admit!(same.ctx(account()), same.instance)
+    expect(same.relay.some((r) => r.method === "DELETE")).toBe(false)
+    expect(same.state).toEqual({ environmentId: "env-1", email: "me@example.com" })
+  })
+
   test("unlinks it when it is removed", async () => {
     const w = world()
     w.state.environmentId = "env-1"

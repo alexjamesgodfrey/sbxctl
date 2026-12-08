@@ -1614,6 +1614,13 @@ sandbox. A sandbox stays linked across sleeps, and `sbx rm` unlinks it. `account
 in sandboxes to their S3 account's email, where that is not the email they signed in to the control
 plane with.
 
+A sandbox that [wakes on a schedule](#scheduled-wakes) is woken as its maker's, so it is in their
+S3 Connect then too. One that starts every wake from the profile's image (`[sandbox] fresh`) has a
+new T3 server each time: it is linked again on each wake, and the link the last server had is
+taken away. One sandbox is in one account: S3 Code's server keeps a single account it is linked
+to, so a teammate sees someone else's sandbox in the list of the control plane's sandboxes, not
+among their own environments.
+
 ## Rex
 
 Every sandbox also runs a [Rex](https://www.superlogical.com/rex) server, one for the sandbox, which
