@@ -219,7 +219,7 @@ export const parsePrebuiltId = (raw: string): ParsedPrebuiltId | null => {
   return snap?.kind === "s3" ? snap : null
 }
 
-export interface SnapshotLayer {
+export interface SnapshotBaseRef {
   readonly id: string
   readonly dataKey: string
   readonly compression: "zstd" | "gzip"
@@ -235,12 +235,8 @@ export interface SnapshotManifest {
   readonly dataKey: string
   readonly sizeBytes: number
   readonly kind?: "base" | "delta"
-  readonly parent?: string
-  readonly baseId?: string
-  readonly depth?: number
-  readonly ancestors?: ReadonlyArray<SnapshotLayer>
-  readonly baseSizeBytes?: number
-  readonly cumulativeDeltaBytes?: number
+  /** For kind = "delta": the single base snapshot this delta sits on top of (never another delta). */
+  readonly base?: SnapshotBaseRef
   readonly dockerKey?: string
   readonly dockerCompression?: "zstd" | "gzip"
   readonly dockerSizeBytes?: number

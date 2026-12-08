@@ -5,7 +5,7 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test, type Mock } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
-import { createHash, createHmac } from "node:crypto"
+import { createHash, createHmac, randomBytes } from "node:crypto"
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import { tmpdir } from "node:os"
@@ -14,6 +14,7 @@ import { Cause, Clock, Duration, Effect, Exit } from "effect"
 import type { CoreSettings, SandboxPlugin, SandboxSpec } from "../src/core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type SandboxProviderShape } from "../src/core/provider.ts"
 import { layered, profileInput, repoTomlRoot } from "../src/core/toml.ts"
+import { base as basePlugin } from "../src/plugins/base/index.ts"
 import { image as imagePlugin } from "../src/plugins/image/index.ts"
 import { secondsLeft } from "../src/plugins/ssh/fast.ts"
 import { dockerfileOf, imageHash, nitro, nitroWith, resolveNitroOptions, s3SnapshotId, type NitroOptions } from "../src/providers/nitro/index.ts"
@@ -171,6 +172,10 @@ describe("what a profile keeps in the AWS account", () => {
 
 describe("a sandbox on the cluster", () => {
   test("is a pod in its own microVM, on an ephemeral disk that the setup's storage class provides", async () => {
+    // Base image includes zstd so Nitro snapshots compress/decompress with zstd -T0 instead of gzip.
+    const baseLayers = basePlugin().image!({ settings: { image: [] } } as any)
+    expect(baseLayers.find((l) => l.id === "base")?.commands.join("\n")).toContain("zstd")
+
     const { fake, service } = await makeService()
     const made = await create(service)
     expect(made.id).toMatch(/^nitro:pod:sbx-api:[0-9a-f]{8}$/)
@@ -198,6 +203,14 @@ describe("a sandbox on the cluster", () => {
     expect(container.volumeMounts.find((m: Record<string, any>) => m.name === "disk")?.mountPath).toBe("/sbx-disk-backing")
     expect(fake.the("pod", "sbx-api-snapshot")!.spec.serviceAccountName).toBe("sbx-snapshot")
     expect(fake.the("pod", "sbx-api-snapshot")!.spec.automountServiceAccountToken).toBe(false)
+    const snapContainer = fake.the("pod", "sbx-api-snapshot")!.spec.containers[0]
+    expect(snapContainer.readinessProbe).toMatchObject({ httpGet: { path: "/health", port: 8080 }, periodSeconds: 1, timeoutSeconds: 2 })
+    expect(snapContainer.volumeMounts).toContainEqual({ name: "cache-auth", mountPath: "/etc/sbx-cache", readOnly: true })
+    expect(fake.the("pod", "sbx-api-snapshot")!.spec.volumes).toContainEqual({
+      name: "cache-auth",
+      secret: { secretName: "sbx-blob-cache-auth", optional: true, defaultMode: 0o400 },
+    })
+    expect(pod.spec.volumes.some((v: Record<string, any>) => String(v.name).includes("cache") || v.secret?.secretName === "sbx-blob-cache-auth")).toBe(false)
     const snapToken = fake.the("secret", "sbx-api-snapshot-token")!.stringData.token
     expect(snapToken).toMatch(/^[0-9a-f]{64}$/)
     expect(fake.the("configmap", "sbx-api-cfg")!.data["snapshot-url"]).toBe(`http://${fake.the("service", "sbx-api-snapshot")!.spec.clusterIP}:8080`)
@@ -340,7 +353,7 @@ describe("a sandbox on the cluster", () => {
     expect(bucket.has(`snapshots/${snapId}.tar.zst`)).toBe(true)
     await run(made.terminate)
     expect(fake.names("pod")).toEqual([])
-    expect([fake.names("service"), fake.names("secret"), fake.names("networkpolicy"), fake.names("configmap"), fake.names("pvc")]).toEqual([[], [], [], [], []])
+    expect([fake.names("service"), fake.names("secret"), fake.names("networkpolicy"), fake.names("configmap"), fake.names("pvc")]).toEqual([["sbx-blob-cache"], [], [], [], []])
     expect(await run(service.find(made.id))).toBeNull()
 
     // Waking builds nothing: the S3 manifest says which image it runs, and for which kind of machine,
@@ -482,6 +495,7 @@ describe("sbx doctor on a setup", () => {
       "ok network policies are enforced",
       "ok Docker, to build sandbox images on this machine",
       "ok S3 snapshot bucket sbx-snapshots-123456789012-us-west-2",
+      "ok node blob cache sbx-blob-cache",
       "ok service account sbx-snapshot",
       "ok pod identity for sbx-snapshot",
     ])
@@ -514,6 +528,11 @@ describe("sbx doctor on a setup", () => {
       "pod identity for sbx-snapshot: no EKS Pod Identity association binds sbx/sbx-snapshot to an S3 IAM role (infra/nitro in sbxctl's repository makes it)",
     ])
     expect(missing.findings.find((f) => f.level === "info")?.label).toContain("could not confirm the cluster enforces them")
+
+    // Missing optional node blob cache reports info (never blocks doctor).
+    const noCache = await doctor((fake) => void fake.objects.delete("service/sbx/sbx-blob-cache"))
+    expect(fixes(noCache.findings)).toEqual([])
+    expect(noCache.findings.find((f) => f.level === "info")?.label).toContain("node blob cache sbx-blob-cache: not installed")
 
     // Missing snapshot service account reports that directly.
     const noSnapSa = await doctor((fake) => void fake.objects.delete("serviceaccount/sbx/sbx-snapshot"))
@@ -615,7 +634,7 @@ describe("room held ahead of time (sbx reserve)", () => {
     // No disk, nothing next to it, and nothing a sandbox's own pods are found by.
     expect(pod.metadata.labels["sbxctl.dev/sandbox"]).toBeUndefined()
     expect(fake.names("pvc")).toEqual([])
-    expect(fake.names("service")).toEqual([])
+    expect(fake.names("service")).toEqual(["sbx-blob-cache"])
     // The profile's image was built for it, as for a sandbox.
     expect(fake.dockerBuilds).toHaveLength(1)
     expect(said.join("\n")).toContain("holding room for 2 sandboxes of profile work")
@@ -790,8 +809,8 @@ describe("the engine on the nitro provider", () => {
     expect(ebsDoc.filter((f) => f.level === "fix").map((f) => f.label)).toEqual(["storage class sbx"])
     fake.objects.set("storageclass//sbx", { kind: "StorageClass", metadata: { name: "sbx" } })
 
-    // Boot 1 (base) -> sleep 1 -> wake 2 -> sleep 2 (delta 1) -> wake 3 -> sleep 3 (delta 2):
-    // keepSnapshots = 2 prunes snap1, which is tombstoned while snap2/snap3 still depend on it.
+    // Boot 1 (base) -> sleep 1 -> wake 2 -> sleep 2 (delta of snap1) -> wake 3 -> sleep 3 (delta of snap1):
+    // keepSnapshots = 2 prunes snap1 (tombstoned while snap3 still references it); snap2 is never a parent.
     await on(engine.up("api", { open: false }))
     expect(store.get("api")?.status).toBe("awake")
 
@@ -807,12 +826,14 @@ describe("the engine on the nitro provider", () => {
     const snap2 = store.get("api")?.snapshotId!
     const snap2Id = snap2.slice("nitro:s3:".length)
     expect(snap2).not.toBe(snap1)
+    expect(JSON.parse(bucket.get(`snapshots/${snap2Id}.json`)!)).toMatchObject({ kind: "delta", base: { id: snap1Id } })
     expect(store.get("api")!.snapshotHistory).toEqual([snap1])
 
     await on(engine.up("api", { open: false }))
     await on(engine.sleep("api"))
     const snap3 = store.get("api")?.snapshotId!
     const snap3Id = snap3.slice("nitro:s3:".length)
+    expect(JSON.parse(bucket.get(`snapshots/${snap3Id}.json`)!)).toMatchObject({ kind: "delta", base: { id: snap1Id } })
     expect(store.get("api")!.snapshotHistory).toEqual([snap2])
     expect(bucket.has(`snapshots/${snap1Id}.json`)).toBe(true)
     expect(bucket.has(`tombstones/${snap1Id}`)).toBe(true)
@@ -832,11 +853,13 @@ describe("the engine on the nitro provider", () => {
     fake.the("pod", "sbx-api")!.status.phase = "Succeeded"
     await on(engine.check)
     expect(store.get("api")).toMatchObject({ status: "asleep", snapshotId: snap4 })
+    // Exit snapshot pruned snap2 immediately (no tombstones because snap3 never depended on snap2).
+    expect(bucket.has(`snapshots/${snap2Id}.json`)).toBe(false)
 
     await on(engine.rm("api", { force: true }))
     expect(store.get("api")).toBeNull()
     expect([fake.names("pod"), fake.names("pvc")]).toEqual([[], []])
-    // Removing snap3 clears refs to snap2 and cascades deletion through tombstoned snap2 -> snap1.
+    // Removing snap3 clears refs to tombstoned snap1 and deletes both cleanly.
     expect([...bucket.keys()].filter((k) => k.startsWith("snapshots/") || k.startsWith("tombstones/") || k.startsWith("refs/"))).toEqual([])
   })
 
@@ -926,30 +949,33 @@ describe("the engine on the nitro provider", () => {
     await go(withBake.rm("b", { force: true }).pipe(Effect.provide(def.layer)))
     expect(bucket.has(`snapshots/${bakedSnapId}.json`)).toBe(true)
 
-    // 3. Incremental delta chain from bake -> periodic rebase at depth > 5 -> shared bake stays intact on rm.
-    await go(withBake.up("inc", { open: false }).pipe(Effect.provide(def.layer)))
-    const snaps: string[] = []
-    for (let i = 1; i <= 6; i++) {
-      await go(withBake.sleep("inc").pipe(Effect.provide(def.layer)))
-      const sid = bakeStore.get("inc")!.snapshotId!.slice("nitro:s3:".length)
-      snaps.push(sid)
-      if (i < 6) await go(withBake.up("inc", { open: false }).pipe(Effect.provide(def.layer)))
+    // 3. Base + single delta from bake with keepSnapshots = 1:
+    // every sleep writes a depth-1 delta pointing directly at bake, immediately deleting the prior delta.
+    const incStore = new state.Store(":memory:")
+    const withBakeOne = await go(
+      makeEngine(
+        { name: "work", base: "work", dir: "/tmp/sbx-nitro-img", source: "test", shared: false, settings: { ...SETTINGS, keepSnapshots: 1 }, provider: def, plugins: [imagePlugin({ prebuilt: bakedJson!.image })] },
+        incStore,
+      ).pipe(Effect.provide(def.layer)),
+    )
+    const sleepIds: string[] = []
+    for (let i = 0; i < 4; i++) {
+      await go(withBakeOne.up("inc", { open: false }).pipe(Effect.provide(def.layer)))
+      await go(withBakeOne.sleep("inc").pipe(Effect.provide(def.layer)))
+      const sid = incStore.get("inc")!.snapshotId!.slice("nitro:s3:".length)
+      sleepIds.push(sid)
+      const m = JSON.parse(bucket.get(`snapshots/${sid}.json`)!) as { kind: string; base: { id: string } }
+      expect(m).toMatchObject({ kind: "delta", base: { id: bakedSnapId } })
+      expect([...bucket.keys()].filter((k) => k.startsWith("tombstones/"))).toEqual([])
+      expect([...bucket.keys()].filter((k) => k.startsWith("refs/"))).toEqual([`refs/${bakedSnapId}/${sid}`])
+      expect([...bucket.keys()].filter((k) => k.startsWith("snapshots/") && k.endsWith(".json")).sort()).toEqual(
+        [`snapshots/${bakedSnapId}.json`, `snapshots/${sid}.json`].sort(),
+      )
     }
-    const depths = snaps.map((id) => JSON.parse(bucket.get(`snapshots/${id}.json`)!) as { kind: string; depth: number; ancestors: unknown[] })
-    expect(depths.map((m) => [m.kind, m.depth])).toEqual([
-      ["delta", 1],
-      ["delta", 2],
-      ["delta", 3],
-      ["delta", 4],
-      ["delta", 5],
-      ["base", 0],
-    ])
-    expect(depths[5]!.ancestors).toEqual([])
-    // Prior tombstoned deltas (1..4) were cascade-cleaned after delta 5 & rebase, and bake still survives rm.
-    await go(withBake.rm("inc", { force: true }).pipe(Effect.provide(def.layer)))
+    expect(new Set(sleepIds).size).toBe(4)
+    await go(withBakeOne.rm("inc", { force: true }).pipe(Effect.provide(def.layer)))
     expect(bucket.has(`snapshots/${bakedSnapId}.json`)).toBe(true)
-    expect([...bucket.keys()].filter((k) => k.startsWith("refs/"))).toEqual([])
-    expect([...bucket.keys()].filter((k) => k.startsWith("tombstones/"))).toEqual([])
+    expect([...bucket.keys()].filter((k) => k.startsWith("refs/") || k.startsWith("tombstones/"))).toEqual([])
   })
 })
 
@@ -964,7 +990,7 @@ describe("layer.py helper", () => {
     return out.stdout.trim()
   }
 
-  test.skipIf(!hasPython)("excludes throwaways, triggers rebase on depth and large/cumulative deltas, and merges layers", () => {
+  test.skipIf(!hasPython)("excludes throwaways, triggers rebase on large deltas, and merges base + delta", () => {
     const dir = mkdtempSync(join(tmpdir(), "sbx-layer-py-"))
     try {
       const disk = join(dir, "disk")
@@ -989,69 +1015,57 @@ describe("layer.py helper", () => {
 
       // 1. Throwaways excluded from upper_bytes, user cache preserved; initial commit is base.
       writeFileSync(meta, "")
-      const p0 = JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--max-depth", "5", "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))
+      const p0 = JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))
       expect(p0).toMatchObject({ kind: "base", reason: "initial", needs_merge: false, docker_mode: "none", upper_bytes: 125 })
 
       // 2. Docker present + matching digest -> docker_mode = "inherit" on small delta.
       writeFileSync(join(disk, "docker", "image.db"), "d1")
       const digest = runPy(["docker-digest", join(disk, "docker")])
       expect(digest).toMatch(/^[0-9a-f]{64}$/)
-      writeFileSync(meta, JSON.stringify({ layer_count: 1, depth: 0, base_bytes: 1000, cum_delta_bytes: 0, has_docker: true, docker_digest: digest }))
-      const pDelta = JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--max-depth", "5", "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))
-      expect(pDelta).toMatchObject({ kind: "delta", reason: "incremental", needs_merge: false, docker_mode: "inherit" })
+      writeFileSync(meta, JSON.stringify({ has_base: true, base_bytes: 1000, has_docker: true, docker_digest: digest }))
+      const pDelta = JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))
+      expect(pDelta).toMatchObject({ kind: "delta", reason: "delta", needs_merge: false, docker_mode: "inherit" })
 
       // Docker changed -> docker_mode = "new".
       writeFileSync(join(disk, "docker", "container.json"), "{}")
-      const pDockerChanged = JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--max-depth", "5", "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))
+      const pDockerChanged = JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))
       expect(pDockerChanged).toMatchObject({ kind: "delta", docker_mode: "new" })
 
-      // 3. Rebase triggers: max_depth, large_delta, delta_exceeds_base, cumulative_ratio.
-      writeFileSync(meta, JSON.stringify({ layer_count: 6, depth: 5, base_bytes: 10000, cum_delta_bytes: 100, has_docker: false }))
-      expect(JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--max-depth", "5", "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))).toMatchObject({
-        kind: "base", reason: "max_depth", needs_merge: true,
-      })
-      writeFileSync(meta, JSON.stringify({ layer_count: 2, depth: 1, base_bytes: 10000, cum_delta_bytes: 100, has_docker: false }))
-      expect(JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--max-depth", "5", "--rebase-delta-bytes", "100", "--min-rebase-bytes", "50"]))).toMatchObject({
+      // 3. Rebase triggers: large_delta (>= --rebase-delta-bytes) and large_delta_ratio (>= 50% of base_bytes).
+      writeFileSync(meta, JSON.stringify({ has_base: true, base_bytes: 10000, has_docker: false }))
+      expect(JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--rebase-delta-bytes", "100", "--min-rebase-bytes", "50"]))).toMatchObject({
         kind: "base", reason: "large_delta", needs_merge: true,
       })
-      writeFileSync(meta, JSON.stringify({ layer_count: 2, depth: 1, base_bytes: 110, cum_delta_bytes: 10, has_docker: false }))
-      expect(JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--max-depth", "5", "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))).toMatchObject({
-        kind: "base", reason: "delta_exceeds_base", needs_merge: true,
-      })
-      writeFileSync(meta, JSON.stringify({ layer_count: 3, depth: 2, base_bytes: 1000, cum_delta_bytes: 600, has_docker: false }))
-      expect(JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--max-depth", "5", "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))).toMatchObject({
-        kind: "base", reason: "cumulative_ratio", needs_merge: true,
+      writeFileSync(meta, JSON.stringify({ has_base: true, base_bytes: 200, has_docker: false }))
+      expect(JSON.parse(runPy(["plan", "--disk", disk, "--meta", meta, "--rebase-delta-bytes", "500", "--min-rebase-bytes", "50"]))).toMatchObject({
+        kind: "base", reason: "large_delta_ratio", needs_merge: true,
       })
 
-      // 4. Merge 2 restored layers + current upper: overwrites, symlinks, file<->dir swap, opaque dir, whiteout, throwaways.
-      const l0 = join(disk, "layers", "0", "upper")
-      const l1 = join(disk, "layers", "1", "upper")
-      mkdirSync(join(l0, "etc"), { recursive: true })
-      mkdirSync(join(l0, "opaq"), { recursive: true })
-      mkdirSync(join(l0, "wasdir"), { recursive: true })
-      writeFileSync(join(l0, "etc", "conf"), "v0")
-      writeFileSync(join(l0, "etc", "del"), "bye")
-      writeFileSync(join(l0, "opaq", "stale"), "old")
-      writeFileSync(join(l0, "wasdir", "inner"), "inside")
-      writeFileSync(join(l0, "wasfile"), "file-to-dir")
+      // 4. Merge base/upper + current upper: overwrites, symlinks, file<->dir swap, opaque dir, whiteout, throwaways.
+      const baseUpper = join(disk, "base", "upper")
+      mkdirSync(join(baseUpper, "etc"), { recursive: true })
+      mkdirSync(join(baseUpper, "opaq"), { recursive: true })
+      mkdirSync(join(baseUpper, "wasdir"), { recursive: true })
+      writeFileSync(join(baseUpper, "etc", "conf"), "v0")
+      writeFileSync(join(baseUpper, "etc", "del"), "bye")
+      writeFileSync(join(baseUpper, "opaq", "stale"), "old")
+      writeFileSync(join(baseUpper, "wasdir", "inner"), "inside")
+      writeFileSync(join(baseUpper, "wasfile"), "file-to-dir")
 
-      mkdirSync(join(l1, "etc"), { recursive: true })
-      mkdirSync(join(l1, "opaq"), { recursive: true })
-      mkdirSync(join(l1, "wasfile"), { recursive: true })
-      writeFileSync(join(l1, "etc", "conf"), "v1")
-      writeFileSync(join(l1, "opaq", "fresh"), "new")
-      writeFileSync(join(l1, "wasfile", "child"), "dir-content")
-      symlinkSync("/etc/conf", join(l1, "etc", "link"))
-
-      // Whiteout for /etc/del + file replacing /wasdir in current upper; use user.* xattrs for unprivileged test.
-      writeFileSync(join(disk, "upper", "wasdir"), "now-a-file")
       mkdirSync(join(disk, "upper", "etc"), { recursive: true })
+      mkdirSync(join(disk, "upper", "opaq"), { recursive: true })
+      mkdirSync(join(disk, "upper", "wasfile"), { recursive: true })
+      writeFileSync(join(disk, "upper", "etc", "conf"), "v1")
+      writeFileSync(join(disk, "upper", "opaq", "fresh"), "new")
+      writeFileSync(join(disk, "upper", "wasfile", "child"), "dir-content")
+      symlinkSync("/etc/conf", join(disk, "upper", "etc", "link"))
+      writeFileSync(join(disk, "upper", "wasdir"), "now-a-file")
       const wo = join(disk, "upper", "etc", "del")
       writeFileSync(wo, "")
-      spawnSync("python3", ["-c", 'import os,sys; os.setxattr(sys.argv[1],"user.overlay.opaque",b"y"); os.setxattr(sys.argv[2],"user.overlay.whiteout",b"y")', join(l1, "opaq"), wo])
+      spawnSync("python3", ["-c", 'import os,sys; os.setxattr(sys.argv[1],"user.overlay.opaque",b"y"); os.setxattr(sys.argv[2],"user.overlay.whiteout",b"y")', join(disk, "upper", "opaq"), wo])
 
       const stage = join(dir, "stage")
-      runPy(["merge", "--disk", disk, "--layers-count", "2", "--dest", stage, "--opaque-xattr", "user.overlay.opaque", "--whiteout-xattr", "user.overlay.whiteout"])
+      runPy(["merge", "--disk", disk, "--dest", stage, "--opaque-xattr", "user.overlay.opaque", "--whiteout-xattr", "user.overlay.whiteout"])
       expect(readFileSync(join(stage, "upper", "etc", "conf"), "utf8")).toBe("v1")
       expect(readlinkSync(join(stage, "upper", "etc", "link"))).toBe("/etc/conf")
       expect(existsSync(join(stage, "upper", "opaq", "stale"))).toBe(false)
@@ -1059,9 +1073,7 @@ describe("layer.py helper", () => {
       expect(readFileSync(join(stage, "upper", "wasdir"), "utf8")).toBe("now-a-file")
       expect(readFileSync(join(stage, "upper", "wasfile", "child"), "utf8")).toBe("dir-content")
       expect(lstatSync(join(stage, "upper", "etc", "del")).isFile()).toBe(true)
-      // Whiteout entry replaced old file's content cleanly.
       expect(readFileSync(join(stage, "upper", "etc", "del"), "utf8")).toBe("")
-      // Throwaway children excluded, parent dir kept, user cache kept.
       expect(existsSync(join(stage, "upper", "tmp"))).toBe(true)
       expect(existsSync(join(stage, "upper", "tmp", "junk.bin"))).toBe(false)
       expect(existsSync(join(stage, "upper", "var", "lib", "apt", "lists", "Packages"))).toBe(false)
@@ -1076,14 +1088,18 @@ describe("layer.py helper", () => {
 
 describe("snapshot.py sidecar", () => {
   const SNAPSHOT_PY = join(import.meta.dir, "..", "src", "providers", "nitro", "guest", "snapshot.py")
+  const LAYER_PY = join(import.meta.dir, "..", "src", "providers", "nitro", "guest", "layer.py")
+  const BLOB_CACHE_PY = join(import.meta.dir, "..", "src", "providers", "nitro", "guest", "blob-cache.py")
   const hasPython = Bun.spawnSync(["python3", "--version"]).exitCode === 0
 
-  const startHttp = (handler: (req: IncomingMessage, res: ServerResponse, body: Buffer) => void) =>
+  const startHttp = (handler: (req: IncomingMessage, res: ServerResponse, body: Buffer) => void | boolean) =>
     new Promise<{ readonly port: number; readonly close: () => Promise<void> }>((resolve) => {
       const server = createServer((req, res) => {
         const chunks: Buffer[] = []
         req.on("data", (c: Buffer) => chunks.push(c))
-        req.on("end", () => handler(req, res, Buffer.concat(chunks)))
+        req.on("end", () => {
+          handler(req, res, Buffer.concat(chunks))
+        })
       })
       server.listen(0, "127.0.0.1", () => {
         const addr = server.address() as { port: number }
@@ -1091,24 +1107,93 @@ describe("snapshot.py sidecar", () => {
       })
     })
 
-  const verifySigV4 = (req: IncomingMessage, body: Buffer, secretKey: string, region: string) => {
+  const encodeAws = (s: string, slash = true) =>
+    encodeURIComponent(s)
+      .replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+      .replace(/%2F/gi, slash ? "%2F" : "/")
+
+  const signAws = (secretKey: string, dateStamp: string, region: string, sts: string) => {
+    const hmac = (k: string | Buffer, d: string) => createHmac("sha256", k).update(d).digest()
+    return createHmac("sha256", hmac(hmac(hmac(hmac(`AWS4${secretKey}`, dateStamp), region), "s3"), "aws4_request")).update(sts).digest("hex")
+  }
+
+  const verifySigV4 = (req: IncomingMessage, body: Buffer, secretKey: string, region: string, expectedToken?: string) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1")
+    if (url.searchParams.has("X-Amz-Algorithm")) {
+      const alg = url.searchParams.get("X-Amz-Algorithm")
+      const cred = url.searchParams.get("X-Amz-Credential") ?? ""
+      const amzDate = url.searchParams.get("X-Amz-Date") ?? ""
+      const signedHeaders = url.searchParams.get("X-Amz-SignedHeaders") ?? ""
+      const sig = url.searchParams.get("X-Amz-Signature") ?? ""
+      const secTok = url.searchParams.get("X-Amz-Security-Token") ?? ""
+      if (alg !== "AWS4-HMAC-SHA256") return `bad presign algorithm: ${alg}`
+      if (expectedToken && secTok !== expectedToken) return `presign missing/bad security token`
+      const [, dateStamp, sigRegion] = cred.split("/")
+      if (!dateStamp || sigRegion !== region) return `presign region mismatch: ${sigRegion}`
+      const query = [...url.searchParams.entries()]
+        .filter(([k]) => k !== "X-Amz-Signature")
+        .map(([k, v]) => [encodeAws(k), encodeAws(v)] as const)
+        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1].localeCompare(b[1])))
+        .map(([k, v]) => `${k}=${v}`)
+        .join("&")
+      const canonicalHeaders = signedHeaders.split(";").map((h) => `${h}:${String(req.headers[h] ?? "").trim()}\n`).join("")
+      const canonical = [req.method, url.pathname, query, canonicalHeaders, signedHeaders, "UNSIGNED-PAYLOAD"].join("\n")
+      const scope = `${dateStamp}/${region}/s3/aws4_request`
+      const sts = ["AWS4-HMAC-SHA256", amzDate, scope, createHash("sha256").update(canonical).digest("hex")].join("\n")
+      return sig === signAws(secretKey, dateStamp, region, sts) ? null : `presign signature mismatch`
+    }
+
     const auth = req.headers.authorization ?? ""
     const m = /^AWS4-HMAC-SHA256 Credential=([^/]+)\/(\d{8})\/([^/]+)\/s3\/aws4_request, SignedHeaders=([^,]+), Signature=([0-9a-f]+)$/.exec(auth)
     if (!m) return `bad auth header: ${auth}`
     const [, , dateStamp, sigRegion, signedHeaders, sig] = m
     if (sigRegion !== region) return `region mismatch: ${sigRegion}`
-    const url = new URL(req.url ?? "/", "http://127.0.0.1")
-    const encode = (s: string, slash = true) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`).replace(/%2F/gi, slash ? "%2F" : "/")
-    const query = [...url.searchParams.entries()].map(([k, v]) => [encode(k), encode(v)] as const).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1].localeCompare(b[1]))).map(([k, v]) => `${k}=${v}`).join("&")
+    if (expectedToken && req.headers["x-amz-security-token"] !== expectedToken) return `missing security token`
+    const query = [...url.searchParams.entries()]
+      .map(([k, v]) => [encodeAws(k), encodeAws(v)] as const)
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1].localeCompare(b[1])))
+      .map(([k, v]) => `${k}=${v}`)
+      .join("&")
     const canonicalHeaders = signedHeaders!.split(";").map((h) => `${h}:${String(req.headers[h] ?? "").trim()}\n`).join("")
-    const payloadHash = createHash("sha256").update(body).digest("hex")
+    const hdrHash = String(req.headers["x-amz-content-sha256"] ?? "")
+    const payloadHash = hdrHash === "UNSIGNED-PAYLOAD" ? "UNSIGNED-PAYLOAD" : createHash("sha256").update(body).digest("hex")
     const canonical = [req.method, url.pathname, query, canonicalHeaders, signedHeaders, payloadHash].join("\n")
     const amzDate = String(req.headers["x-amz-date"] ?? "")
     const scope = `${dateStamp}/${region}/s3/aws4_request`
     const sts = ["AWS4-HMAC-SHA256", amzDate, scope, createHash("sha256").update(canonical).digest("hex")].join("\n")
-    const hmac = (k: string | Buffer, d: string) => createHmac("sha256", k).update(d).digest()
-    const expected = createHmac("sha256", hmac(hmac(hmac(hmac(`AWS4${secretKey}`, dateStamp!), region), "s3"), "aws4_request")).update(sts).digest("hex")
-    return sig === expected ? null : `signature mismatch`
+    return sig === signAws(secretKey, dateStamp!, region, sts) ? null : `signature mismatch`
+  }
+
+  const runPy = (args: string[]) =>
+    new Promise<{ status: number; stdout: string; stderr: string }>((resolve) => {
+      const child = spawn("python3", args, { stdio: ["ignore", "pipe", "pipe"] })
+      let out = ""
+      let errOut = ""
+      child.stdout.on("data", (d) => (out += String(d)))
+      child.stderr.on("data", (d) => (errOut += String(d)))
+      child.once("exit", (code) => resolve({ status: code ?? 1, stdout: out, stderr: errOut }))
+    })
+
+  const runPyWithStdin = (args: string[], input: Buffer) =>
+    new Promise<{ status: number; stdout: string; stderr: string }>((resolve) => {
+      const child = spawn("python3", args, { stdio: ["pipe", "pipe", "pipe"] })
+      let out = ""
+      let errOut = ""
+      child.stdout.on("data", (d) => (out += String(d)))
+      child.stderr.on("data", (d) => (errOut += String(d)))
+      child.once("exit", (code) => resolve({ status: code ?? 1, stdout: out, stderr: errOut }))
+      child.stdin.end(input)
+    })
+
+  const waitReadyFile = async (readyFile: string) => {
+    for (const deadline = Date.now() + 10_000; Date.now() < deadline; ) {
+      try {
+        const text = await Bun.file(readyFile).text()
+        if (text.trim()) return Number(text.trim())
+      } catch {}
+      await Bun.sleep(50)
+    }
+    throw new Error(`timeout waiting for ${readyFile}`)
   }
 
   test.skipIf(!hasPython)("serves /health, enforces token, validates ids, signs single & multipart S3 uploads, restores, and aborts", async () => {
@@ -1130,11 +1215,17 @@ describe("snapshot.py sidecar", () => {
       res.end(JSON.stringify({ AccessKeyId: AK, SecretAccessKey: SK, Token: TOK, Expiration: new Date(Date.now() + 3600_000).toISOString() }))
     })
     const s3Srv = await startHttp((req, res, body) => {
-      const sigErr = verifySigV4(req, body, SK, "us-west-2")
+      const sigErr = verifySigV4(req, body, SK, "us-west-2", TOK)
       if (sigErr) sigErrors.push(`${req.method} ${req.url}: ${sigErr}`)
-      if (req.headers["x-amz-security-token"] !== TOK) sigErrors.push(`missing security token`)
       const url = new URL(req.url ?? "/", "http://127.0.0.1")
       const key = decodeURIComponent(url.pathname.replace(/^\/test-bucket\//, ""))
+      if (req.method === "HEAD") {
+        const val = objects.get(key)
+        if (!val) return void (res.writeHead(404), res.end())
+        res.writeHead(200, { "Content-Length": String(val.length) })
+        res.end()
+        return
+      }
       if (req.method === "POST" && url.searchParams.has("uploads")) {
         // Include +, /, ~ to exercise SigV4 encoding of special query characters.
         const uploadId = `up+load/id~${++uploadSeq}`
@@ -1186,6 +1277,18 @@ describe("snapshot.py sidecar", () => {
       if (req.method === "GET") {
         const val = objects.get(key)
         if (!val) return void (res.writeHead(404), res.end())
+        const range = req.headers.range
+        if (range) {
+          const rm = /^bytes=(\d+)-(\d*)$/.exec(String(range))
+          if (rm) {
+            const start = Number(rm[1])
+            const end = rm[2] ? Math.min(Number(rm[2]), val.length - 1) : val.length - 1
+            const slice = val.subarray(start, end + 1)
+            res.writeHead(206, { "Content-Range": `bytes ${start}-${end}/${val.length}`, "Content-Length": String(slice.length) })
+            res.end(slice)
+            return
+          }
+        }
         res.writeHead(200, { "Content-Length": String(val.length) })
         res.end(val)
         return
@@ -1214,7 +1317,7 @@ describe("snapshot.py sidecar", () => {
     }
     objects.set("snapshots/b0.tar.gz", makeTgz(layer0Src, "upper"))
     objects.set("snapshots/d1.tar.gz", makeTgz(layer1Src, "upper"))
-    objects.set("snapshots/d1.docker.tar.gz", makeTgz(dockerSrc, "docker"))
+    objects.set("snapshots/b0.docker.tar.gz", makeTgz(dockerSrc, "docker"))
     writeFileSync(tokenFile, POD_ID_TOKEN)
     writeFileSync(
       cfgFile,
@@ -1230,17 +1333,12 @@ describe("snapshot.py sidecar", () => {
         sandbox: "api",
         token: snapToken,
         exit_id: "sbx-api-a1b2c3d4-exit",
-        restore_layers: [
-          { id: "b0", data_key: "snapshots/b0.tar.gz", compression: "gzip", size_bytes: objects.get("snapshots/b0.tar.gz")!.length },
-          { id: "d1", data_key: "snapshots/d1.tar.gz", compression: "gzip", size_bytes: objects.get("snapshots/d1.tar.gz")!.length },
-        ],
-        restore_base_id: "b0",
-        restore_base_bytes: objects.get("snapshots/b0.tar.gz")!.length,
-        restore_cum_delta_bytes: objects.get("snapshots/d1.tar.gz")!.length,
+        restore_base: { id: "b0", data_key: "snapshots/b0.tar.gz", compression: "gzip", size_bytes: objects.get("snapshots/b0.tar.gz")!.length },
+        restore_delta: { id: "d1", data_key: "snapshots/d1.tar.gz", compression: "gzip", size_bytes: objects.get("snapshots/d1.tar.gz")!.length },
         restore_docker: {
-          key: "snapshots/d1.docker.tar.gz",
+          key: "snapshots/b0.docker.tar.gz",
           compression: "gzip",
-          size_bytes: objects.get("snapshots/d1.docker.tar.gz")!.length,
+          size_bytes: objects.get("snapshots/b0.docker.tar.gz")!.length,
           owner: "b0",
           digest: "deadbeef",
         },
@@ -1258,21 +1356,20 @@ describe("snapshot.py sidecar", () => {
       },
       stdio: ["ignore", "pipe", "pipe"],
     })
+    let pyOut = ""
     let pyErr = ""
+    proc.stdout.on("data", (d) => (pyOut += String(d)))
     proc.stderr.on("data", (d) => (pyErr += String(d)))
 
     try {
-      let port = 0
-      for (const deadline = Date.now() + 10_000; Date.now() < deadline; ) {
-        try {
-          const text = await Bun.file(readyFile).text()
-          if (text.trim()) { port = Number(text.trim()); break }
-        } catch {}
-        await Bun.sleep(50)
-      }
+      const port = await waitReadyFile(readyFile)
       expect(port).toBeGreaterThan(0)
       const base = `http://127.0.0.1:${port}`
       const hdr = { "X-Sbx-Snapshot-Token": snapToken }
+
+      // Credentials were warmed at startup before ready_file was written.
+      expect(pyOut).toContain("sbx-timing: phase=creds_warmup")
+      expect(pyOut).toContain("ok=1")
 
       // /health without auth, auth enforcement on other endpoints, id & compression validation
       expect(await (await fetch(`${base}/health`)).text()).toBe("ok\n")
@@ -1281,24 +1378,20 @@ describe("snapshot.py sidecar", () => {
       expect((await fetch(`${base}/upload?id=other-pod-1&compression=zstd`, { method: "PUT", headers: hdr, body: "x" })).status).toBe(400)
       expect((await fetch(`${base}/upload?id=sbx-api-bad&compression=lz4`, { method: "PUT", headers: hdr, body: "x" })).status).toBe(400)
 
-      // /restore streams layers and docker archive in parallel via layer.py restore
+      // /restore streams base, delta (directly into upper/), and docker archive in parallel via layer.py restore
       const snapTokenFile = join(dir, "snap-token")
-      const layersJsonFile = join(dir, "layers.json")
+      const restoreJsonFile = join(dir, "restore.json")
       const restoredDisk = join(dir, "restored-disk")
       writeFileSync(snapTokenFile, snapToken)
-      writeFileSync(layersJsonFile, JSON.stringify({ layers: [{ index: 0, compression: "gzip" }, { index: 1, compression: "gzip" }], docker: { compression: "gzip" } }))
-      const LAYER_PY = join(import.meta.dir, "..", "src", "providers", "nitro", "guest", "layer.py")
-      const restoreRes = await new Promise<{ status: number; stderr: string }>((resolve) => {
-        const child = spawn("python3", [LAYER_PY, "restore", "--url", base, "--token-file", snapTokenFile, "--disk", restoredDisk, "--layers-json", layersJsonFile], { stdio: ["ignore", "pipe", "pipe"] })
-        let errOut = ""
-        child.stderr.on("data", (d) => (errOut += String(d)))
-        child.once("exit", (code) => resolve({ status: code ?? 1, stderr: errOut }))
-      })
-      expect(restoreRes).toEqual({ status: 0, stderr: "" })
-      expect(readFileSync(join(restoredDisk, "layers", "0", "upper", "from-b0.txt"), "utf8")).toBe("base-hello")
-      expect(readFileSync(join(restoredDisk, "layers", "1", "upper", "from-d1.txt"), "utf8")).toBe("delta-world")
+      writeFileSync(restoreJsonFile, JSON.stringify({ base: { compression: "gzip" }, delta: { compression: "gzip" }, docker: { compression: "gzip" } }))
+      const restoreRes = await runPy([LAYER_PY, "restore", "--url", base, "--token-file", snapTokenFile, "--disk", restoredDisk, "--restore-json", restoreJsonFile])
+      expect(restoreRes.status).toBe(0)
+      expect(restoreRes.stderr).toContain("sbx-timing: phase=restore_part")
+      expect(restoreRes.stderr).toContain("mode=presigned_single")
+      expect(readFileSync(join(restoredDisk, "base", "upper", "from-b0.txt"), "utf8")).toBe("base-hello")
+      expect(readFileSync(join(restoredDisk, "upper", "from-d1.txt"), "utf8")).toBe("delta-world")
       expect(readFileSync(join(restoredDisk, "docker", "state.txt"), "utf8")).toBe("docker-data")
-      expect((await fetch(`${base}/restore?index=99`, { headers: hdr })).status).toBe(404)
+      expect((await fetch(`${base}/restore?part=unknown`, { headers: hdr })).status).toBe(400)
       expect(podAuthHeader).toBe(POD_ID_TOKEN)
 
       // Single-PUT small base snapshot (< 1024 bytes) + commit -> v2 base manifest
@@ -1308,29 +1401,29 @@ describe("snapshot.py sidecar", () => {
       expect((await fetch(`${base}/commit?id=sbx-api-small&kind=base&docker=none`, { method: "POST", headers: hdr })).status).toBe(200)
       expect(objects.get("snapshots/sbx-api-small.tar.zst")).toEqual(small)
       expect(JSON.parse(objects.get("snapshots/sbx-api-small.json")!.toString("utf8"))).toMatchObject({
-        version: 2, kind: "base", depth: 0, baseId: "sbx-api-small", ancestors: [], cumulativeDeltaBytes: 0,
-        id: "sbx-api-small", compression: "zstd", dataKey: "snapshots/sbx-api-small.tar.zst", sizeBytes: small.length, sandbox: "api",
+        version: 2, kind: "base", id: "sbx-api-small", compression: "zstd", dataKey: "snapshots/sbx-api-small.tar.zst", sizeBytes: small.length, sandbox: "api",
       })
       // Duplicate commit refused with 409
       expect((await fetch(`${base}/commit?id=sbx-api-small`, { method: "POST", headers: hdr })).status).toBe(409)
 
-      // Incremental delta upload inheriting docker writes refs/ for b0, d1 (plus dockerOwner b0).
+      // Depth-1 delta upload inheriting docker writes refs/ only to base b0 (never to previous delta d1).
       expect((await fetch(`${base}/upload?id=sbx-api-delta&compression=zstd&part=upper`, { method: "PUT", headers: hdr, body: Buffer.from("delta-payload") })).status).toBe(200)
       expect((await fetch(`${base}/commit?id=sbx-api-delta&kind=delta&docker=inherit`, { method: "POST", headers: hdr })).status).toBe(200)
       expect(JSON.parse(objects.get("snapshots/sbx-api-delta.json")!.toString("utf8"))).toMatchObject({
-        version: 2, kind: "delta", depth: 2, parent: "d1", baseId: "b0", dockerOwner: "b0", dockerKey: "snapshots/d1.docker.tar.gz", dockerDigest: "deadbeef",
+        version: 2, kind: "delta", base: { id: "b0" }, dockerOwner: "b0", dockerKey: "snapshots/b0.docker.tar.gz", dockerDigest: "deadbeef",
       })
       expect(objects.has("refs/b0/sbx-api-delta")).toBe(true)
-      expect(objects.has("refs/d1/sbx-api-delta")).toBe(true)
+      expect(objects.has("refs/d1/sbx-api-delta")).toBe(false)
 
-      // Incremental delta with changed docker uploads part=docker and claims ownership.
+      // Depth-1 delta with changed docker uploads part=docker and claims docker ownership while referencing base b0.
       expect((await fetch(`${base}/upload?id=sbx-api-d2&compression=zstd&part=upper`, { method: "PUT", headers: hdr, body: Buffer.from("d2-u") })).status).toBe(200)
       expect((await fetch(`${base}/upload?id=sbx-api-d2&compression=zstd&part=docker`, { method: "PUT", headers: hdr, body: Buffer.from("d2-docker") })).status).toBe(200)
       expect((await fetch(`${base}/commit?id=sbx-api-d2&kind=delta&docker=new&docker_digest=cafebabe`, { method: "POST", headers: hdr })).status).toBe(200)
       expect(objects.get("snapshots/sbx-api-d2.docker.tar.zst")?.toString("utf8")).toBe("d2-docker")
       expect(JSON.parse(objects.get("snapshots/sbx-api-d2.json")!.toString("utf8"))).toMatchObject({
-        version: 2, kind: "delta", dockerOwner: "sbx-api-d2", dockerDigest: "cafebabe", dockerKey: "snapshots/sbx-api-d2.docker.tar.zst",
+        version: 2, kind: "delta", base: { id: "b0" }, dockerOwner: "sbx-api-d2", dockerDigest: "cafebabe", dockerKey: "snapshots/sbx-api-d2.docker.tar.zst",
       })
+      expect(objects.has("refs/b0/sbx-api-d2")).toBe(true)
 
       // Large multipart snapshot (> 2 * 1024 bytes) via streamed body + commit
       const large = Buffer.alloc(2500, 0xab)
@@ -1371,6 +1464,384 @@ describe("snapshot.py sidecar", () => {
       await new Promise((r) => proc.once("exit", r))
       await idSrv.close()
       await s3Srv.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(!hasPython)("presigned direct S3 upload/ranged-restore, chunk stall retry, proxy fallback, and Tier 2 blob-cache", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-cache-e2e-"))
+    const objects = new Map<string, Buffer>()
+    const uploads = new Map<string, { key: string; parts: Map<number, { etag: string; data: Buffer }> }>()
+    const sigErrors: string[] = []
+    const AK = "AKIAFAKEKEY123"
+    const SK = "secretFakeKey456"
+    const TOK = "sessionToken789"
+    const POD_ID_TOKEN = "pod-identity-bearer-xyz"
+    const CACHE_SECRET = "super-secret-cache-hmac-key"
+    let uploadSeq = 0
+    let s3GetCount = 0
+    let stallRangeStart: number | null = null
+    let stalledOnce = false
+    let blockDirectS3 = false
+    let sawUnsignedPayload = false
+
+    const idSrv = await startHttp((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ AccessKeyId: AK, SecretAccessKey: SK, Token: TOK, Expiration: new Date(Date.now() + 3600_000).toISOString() }))
+    })
+    const s3Srv = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1")
+      if (blockDirectS3 && url.searchParams.has("X-Amz-Algorithm")) {
+        req.socket.destroy()
+        return
+      }
+      const chunks: Buffer[] = []
+      req.on("data", (c: Buffer) => chunks.push(c))
+      req.on("end", () => {
+        const body = Buffer.concat(chunks)
+        if (req.headers["x-amz-content-sha256"] === "UNSIGNED-PAYLOAD") sawUnsignedPayload = true
+        const sigErr = verifySigV4(req, body, SK, "us-west-2", TOK)
+        if (sigErr) sigErrors.push(`${req.method} ${req.url}: ${sigErr}`)
+        const key = decodeURIComponent(url.pathname.replace(/^\/test-bucket\//, ""))
+        if (req.method === "HEAD") {
+          const val = objects.get(key)
+          if (!val) return void (res.writeHead(404), res.end())
+          res.writeHead(200, { "Content-Length": String(val.length) })
+          res.end()
+          return
+        }
+        if (req.method === "POST" && url.searchParams.has("uploads")) {
+          const uploadId = `mp-${++uploadSeq}`
+          uploads.set(uploadId, { key, parts: new Map() })
+          res.writeHead(200, { "Content-Type": "application/xml" })
+          res.end(`<InitiateMultipartUploadResult><UploadId>${uploadId}</UploadId></InitiateMultipartUploadResult>`)
+          return
+        }
+        if (req.method === "PUT" && url.searchParams.has("uploadId")) {
+          const up = uploads.get(url.searchParams.get("uploadId")!)
+          if (!up) return void (res.writeHead(404), res.end())
+          const num = Number(url.searchParams.get("partNumber"))
+          const etag = `"etag-${num}"`
+          up.parts.set(num, { etag, data: body })
+          res.writeHead(200, { ETag: etag })
+          res.end()
+          return
+        }
+        if (req.method === "POST" && url.searchParams.has("uploadId")) {
+          const uid = url.searchParams.get("uploadId")!
+          const up = uploads.get(uid)
+          if (!up) return void (res.writeHead(404), res.end())
+          const combined = Buffer.concat([...up.parts.entries()].sort((a, b) => a[0] - b[0]).map(([, p]) => p.data))
+          objects.set(up.key, combined)
+          uploads.delete(uid)
+          res.writeHead(200, { "Content-Type": "application/xml" })
+          res.end(`<CompleteMultipartUploadResult><Key>${up.key}</Key></CompleteMultipartUploadResult>`)
+          return
+        }
+        if (req.method === "DELETE" && url.searchParams.has("uploadId")) {
+          uploads.delete(url.searchParams.get("uploadId")!)
+          res.writeHead(204)
+          res.end()
+          return
+        }
+        if (req.method === "PUT") {
+          objects.set(key, body)
+          res.writeHead(200)
+          res.end()
+          return
+        }
+        if (req.method === "GET") {
+          s3GetCount += 1
+          const val = objects.get(key)
+          if (!val) return void (res.writeHead(404), res.end())
+          const range = req.headers.range
+          if (range) {
+            const rm = /^bytes=(\d+)-(\d*)$/.exec(String(range))
+            if (rm) {
+              const start = Number(rm[1])
+              const end = rm[2] ? Math.min(Number(rm[2]), val.length - 1) : val.length - 1
+              if (stallRangeStart !== null && start === stallRangeStart && !stalledOnce) {
+                stalledOnce = true
+                // Deliberately hold connection open without sending headers so read_timeout triggers retry.
+                setTimeout(() => { if (!res.writableEnded) res.destroy() }, 1500)
+                return
+              }
+              const slice = val.subarray(start, end + 1)
+              res.writeHead(206, { "Content-Range": `bytes ${start}-${end}/${val.length}`, "Content-Length": String(slice.length) })
+              res.end(slice)
+              return
+            }
+          }
+          res.writeHead(200, { "Content-Length": String(val.length) })
+          res.end(val)
+          return
+        }
+        res.writeHead(400)
+        res.end()
+      })
+    })
+    await new Promise<void>((r) => s3Srv.listen(0, "127.0.0.1", r))
+    const s3Port = (s3Srv.address() as { port: number }).port
+
+    // Build a real compressed tar archive (> 20 KiB so multi-batch presigned multipart + ranged GET exercise).
+    const bigSrc = join(dir, "big-src")
+    mkdirSync(join(bigSrc, "upper"), { recursive: true })
+    const pseudoRandom = randomBytes(64 * 1024)
+    writeFileSync(join(bigSrc, "upper", "payload.bin"), pseudoRandom)
+    const zstCheck = spawnSync("zstd", ["--version"])
+    const useZstd = zstCheck.status === 0
+    const comp = useZstd ? "zstd" : "gzip"
+    const ext = useZstd ? "zst" : "gz"
+    const tarR = spawnSync("bash", ["-c", useZstd ? `tar -cf - -C '${bigSrc}' upper | zstd -T0 -1 -c` : `tar -czf - -C '${bigSrc}' upper`])
+    expect(tarR.status).toBe(0)
+    const archiveBytes = Buffer.from(tarR.stdout)
+    expect(archiveBytes.length).toBeGreaterThan(20_000)
+
+    const cacheDir = join(dir, "cache")
+    const cacheCfg = join(dir, "cache-cfg.json")
+    const cacheReady = join(dir, "cache-ready")
+    const cacheKeyFile = join(dir, "cache-key")
+    writeFileSync(cacheKeyFile, CACHE_SECRET)
+    writeFileSync(cacheCfg, JSON.stringify({ listen: "127.0.0.1", port: 0, cache_dir: cacheDir, max_bytes: 2 * 1024 * 1024, hmac_key_file: cacheKeyFile, ready_file: cacheReady }))
+
+    const cacheProc = spawn("python3", [BLOB_CACHE_PY, cacheCfg], { stdio: ["ignore", "pipe", "pipe"] })
+    let cacheErr = ""
+    cacheProc.stderr.on("data", (d) => (cacheErr += String(d)))
+
+    let snapProc: ReturnType<typeof spawn> | null = null
+    let snapErr = ""
+    try {
+      const cachePort = await waitReadyFile(cacheReady)
+      const cacheBase = `http://127.0.0.1:${cachePort}`
+
+      // Standalone blob-cache HMAC auth, key validation, and Range checks
+      expect(await (await fetch(`${cacheBase}/health`)).text()).toBe("ok\n")
+      expect((await fetch(`${cacheBase}/blobs/snapshots/foo.tar.zst`)).status).toBe(403)
+      expect((await fetch(`${cacheBase}/blobs/snapshots/bad..key?exp=9999999999&sig=00`)).status).toBe(400)
+      expect((await fetch(`${cacheBase}/blobs/other/bad.bin?exp=9999999999&sig=00`)).status).toBe(400)
+      const traversalStatus = await new Promise<number>((resolve, reject) => {
+        import("node:http").then(({ request }) => {
+          const r = request({ hostname: "127.0.0.1", port: cachePort, path: "/blobs/../etc/passwd?exp=9999999999&sig=00", method: "GET" }, (resp) => {
+            resp.resume()
+            resolve(resp.statusCode ?? 0)
+          })
+          r.on("error", reject)
+          r.end()
+        })
+      })
+      expect(traversalStatus).toBe(400)
+      expect((await fetch(`${cacheBase}/blobs/snapshots/foo.tar.zst?exp=1&sig=deadbeef`)).status).toBe(403)
+
+      const seedKey = `snapshots/cold-base.tar.${ext}`
+      objects.set(seedKey, archiveBytes)
+
+      const podTokenFile = join(dir, "pod-token")
+      const snapToken = "sidecar-secret-token"
+      const snapTokenFile = join(dir, "snap-token")
+      const snapCfg = join(dir, "snap-cfg.json")
+      const snapReady = join(dir, "snap-ready")
+      writeFileSync(podTokenFile, POD_ID_TOKEN)
+      writeFileSync(snapTokenFile, snapToken)
+      writeFileSync(
+        snapCfg,
+        JSON.stringify({
+          listen: "127.0.0.1",
+          port: 0,
+          bucket: "test-bucket",
+          region: "us-west-2",
+          pod: "sbx-cache",
+          boot: "b00t1234",
+          image: "123.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-1",
+          arch: "arm64",
+          sandbox: "cache-sbx",
+          token: snapToken,
+          exit_id: "sbx-cache-b00t1234-exit",
+          restore_base: { id: "cold-base", data_key: seedKey, compression: comp, size_bytes: 0 },
+          part_size_bytes: 1024,
+          unsigned_payload: true,
+          cache_url: cacheBase,
+          cache_key_file: cacheKeyFile,
+          s3_endpoint: `http://127.0.0.1:${s3Port}`,
+          ready_file: snapReady,
+        }),
+      )
+
+      const spawnedSnap = spawn("python3", [SNAPSHOT_PY, snapCfg], {
+        env: {
+          PATH: process.env.PATH ?? "",
+          AWS_CONTAINER_CREDENTIALS_FULL_URI: `http://127.0.0.1:${idSrv.port}/v1/credentials`,
+          AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE: podTokenFile,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      snapProc = spawnedSnap
+      spawnedSnap.stderr.on("data", (d) => (snapErr += String(d)))
+      const snapPort = await waitReadyFile(snapReady)
+      const snapBase = `http://127.0.0.1:${snapPort}`
+      const hdr = { "X-Sbx-Snapshot-Token": snapToken }
+
+      // 1. Cold restore: misses cache -> parallel ranged S3 GET with simulated stall on chunk 1 -> retries=1 -> warms cache!
+      const restoreJson = join(dir, "restore.json")
+      writeFileSync(restoreJson, JSON.stringify({ base: { compression: comp } }))
+      const d1 = join(dir, "disk-1")
+      stallRangeStart = 8192
+      stalledOnce = false
+      const r1 = await runPy([
+        LAYER_PY, "restore", "--url", snapBase, "--token-file", snapTokenFile, "--disk", d1, "--restore-json", restoreJson,
+        "--range-threshold-bytes", "4096", "--range-chunk-bytes", "8192", "--read-timeout", "0.35",
+      ])
+      expect(r1.status).toBe(0)
+      expect(r1.stderr).toContain("mode=presigned_range")
+      expect(r1.stderr).toContain("retries=1")
+      expect(readFileSync(join(d1, "base", "upper", "payload.bin"))).toEqual(pseudoRandom)
+      const getsAfterCold = s3GetCount
+      expect(getsAfterCold).toBeGreaterThanOrEqual(2)
+
+      // Poll GET <cacheUrl> directly until background cache warm completes, then restore once with zero S3 GETs.
+      const presignInfo = await (await fetch(`${snapBase}/presign/restore?part=base`, { headers: hdr })).json() as { cacheUrl: string }
+      let warmed = false
+      for (let attempt = 0; attempt < 40; attempt++) {
+        if ((await fetch(presignInfo.cacheUrl)).status === 200) {
+          warmed = true
+          break
+        }
+        await Bun.sleep(50)
+      }
+      expect(warmed).toBe(true)
+      const getsBeforeHit = s3GetCount
+      const d2 = join(dir, "disk-2")
+      const rHit = await runPy([
+        LAYER_PY, "restore", "--url", snapBase, "--token-file", snapTokenFile, "--disk", d2, "--restore-json", restoreJson,
+        "--range-threshold-bytes", "4096", "--range-chunk-bytes", "8192",
+      ])
+      expect(rHit.status).toBe(0)
+      expect(rHit.stderr).toContain("mode=cache")
+      expect(readFileSync(join(d2, "base", "upper", "payload.bin"))).toEqual(pseudoRandom)
+      expect(s3GetCount).toBe(getsBeforeHit)
+
+      // 2. Presigned direct multipart upload (> 16 parts) with write-through to Tier 2 cache!
+      const up1 = await runPyWithStdin(
+        [LAYER_PY, "upload", "--url", snapBase, "--token-file", snapTokenFile, "--id", "sbx-cache-up1", "--compression", comp, "--part", "upper", "--part-size-bytes", "1024"],
+        archiveBytes,
+      )
+      expect(up1.status).toBe(0)
+      expect(up1.stderr).toContain("mode=presigned_multipart")
+      expect(up1.stderr).toContain("cache=ok")
+      expect((await fetch(`${snapBase}/commit?id=sbx-cache-up1&kind=base&docker=none`, { method: "POST", headers: hdr })).status).toBe(200)
+      expect(objects.get(`snapshots/sbx-cache-up1.tar.${ext}`)).toEqual(archiveBytes)
+
+      // Single-PUT presigned upload + write-through to Tier 2 cache!
+      const smallBuf = Buffer.from("tiny-delta-zst")
+      const upSingle = await runPyWithStdin(
+        [LAYER_PY, "upload", "--url", snapBase, "--token-file", snapTokenFile, "--id", "sbx-cache-small", "--compression", comp, "--part", "upper", "--part-size-bytes", "1024"],
+        smallBuf,
+      )
+      expect(upSingle.status).toBe(0)
+      expect(upSingle.stderr).toContain("mode=presigned_single")
+      expect(upSingle.stderr).toContain("cache=ok")
+      expect((await fetch(`${snapBase}/commit?id=sbx-cache-small&kind=base&docker=none`, { method: "POST", headers: hdr })).status).toBe(200)
+      expect(objects.get(`snapshots/sbx-cache-small.tar.${ext}`)).toEqual(smallBuf)
+
+      // 3. Proxy fallback: when direct S3 from sandbox fails, upload (single & multipart) and restore seamlessly fall back to sidecar proxy!
+      blockDirectS3 = true
+      const upProxyMp = await runPyWithStdin(
+        [LAYER_PY, "upload", "--url", snapBase, "--token-file", snapTokenFile, "--id", "sbx-cache-fallback-mp", "--compression", comp, "--part", "upper", "--part-size-bytes", "1024"],
+        archiveBytes,
+      )
+      expect(upProxyMp.status).toBe(0)
+      expect(upProxyMp.stderr).toContain("mode=proxy")
+      expect(sawUnsignedPayload).toBe(true)
+      expect((await fetch(`${snapBase}/commit?id=sbx-cache-fallback-mp&kind=base&docker=none`, { method: "POST", headers: hdr })).status).toBe(200)
+      expect(objects.get(`snapshots/sbx-cache-fallback-mp.tar.${ext}`)).toEqual(archiveBytes)
+
+      const upProxySingle = await runPyWithStdin(
+        [LAYER_PY, "upload", "--url", snapBase, "--token-file", snapTokenFile, "--id", "sbx-cache-fallback-sm", "--compression", comp, "--part", "upper", "--part-size-bytes", "1024"],
+        smallBuf,
+      )
+      expect(upProxySingle.status).toBe(0)
+      expect(upProxySingle.stderr).toContain("mode=proxy")
+      expect((await fetch(`${snapBase}/commit?id=sbx-cache-fallback-sm&kind=base&docker=none`, { method: "POST", headers: hdr })).status).toBe(200)
+      expect(objects.get(`snapshots/sbx-cache-fallback-sm.tar.${ext}`)).toEqual(smallBuf)
+
+      // Force proxy fallback on restore too (--proxy-only exercises /restore directly against snapshot.py ranged/chunked S3).
+      const dProxy = join(dir, "disk-proxy")
+      const rProxy = await runPy([
+        LAYER_PY, "restore", "--url", snapBase, "--token-file", snapTokenFile, "--disk", dProxy, "--restore-json", restoreJson, "--proxy-only",
+      ])
+      expect(rProxy.status).toBe(0)
+      expect(rProxy.stderr).toContain("mode=proxy")
+      expect(readFileSync(join(dProxy, "base", "upper", "payload.bin"))).toEqual(pseudoRandom)
+
+      expect(sigErrors).toEqual([])
+      expect(cacheErr).toBe("")
+      expect(snapErr).toBe("")
+    } finally {
+      cacheProc.kill("SIGTERM")
+      await new Promise((r) => cacheProc.once("exit", r))
+      if (snapProc) {
+        snapProc.kill("SIGTERM")
+        await new Promise((r) => snapProc!.once("exit", r))
+      }
+      await idSrv.close()
+      await new Promise<void>((done) => s3Srv.close(() => done()))
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(!hasPython)("blob-cache.py enforces HMAC, immutability, Range, and LRU eviction", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-lru-"))
+    const key = "test-hmac-key"
+    const cacheDir = join(dir, "cache")
+    const cfg = join(dir, "cfg.json")
+    const ready = join(dir, "ready")
+    writeFileSync(cfg, JSON.stringify({ listen: "127.0.0.1", port: 0, cache_dir: cacheDir, max_bytes: 20, hmac_key: key, ready_file: ready }))
+    const proc = spawn("python3", [BLOB_CACHE_PY, cfg], { stdio: ["ignore", "pipe", "pipe"] })
+    let errOut = ""
+    proc.stderr.on("data", (d) => (errOut += String(d)))
+
+    const signUrl = (op: string, blobKey: string, exp: number, origin = "") => {
+      const originHash = origin ? createHash("sha256").update(origin).digest("hex") : ""
+      const sig = createHmac("sha256", key).update(`${op}\n${blobKey}\n${originHash}\n${exp}`).digest("hex")
+      return { exp, sig }
+    }
+
+    try {
+      const port = await waitReadyFile(ready)
+      const base = `http://127.0.0.1:${port}`
+      const future = Math.floor(Date.now() / 1000) + 300
+
+      // Put 12-byte blob k1
+      const s1Put = signUrl("PUT", "snapshots/k1.tar.zst", future)
+      expect((await fetch(`${base}/blobs/snapshots/k1.tar.zst?exp=${s1Put.exp}&sig=${s1Put.sig}`, { method: "PUT", body: "0123456789ab" })).status).toBe(200)
+      // Immutable: second PUT to k1 with different content leaves original bytes intact
+      const put2 = await fetch(`${base}/blobs/snapshots/k1.tar.zst?exp=${s1Put.exp}&sig=${s1Put.sig}`, { method: "PUT", body: "XXXXXXXXXXXX" })
+      expect(await put2.json()).toMatchObject({ cached: true, existed: true })
+      const s1Get = signUrl("GET", "snapshots/k1.tar.zst", future)
+      const rangeResp = await fetch(`${base}/blobs/snapshots/k1.tar.zst?exp=${s1Get.exp}&sig=${s1Get.sig}`, { headers: { Range: "bytes=2-5" } })
+      expect(rangeResp.status).toBe(206)
+      expect(rangeResp.headers.get("content-range")).toBe("bytes 2-5/12")
+      expect(await rangeResp.text()).toBe("2345")
+
+      // Warm auth refuses wrong origin URL signature
+      const sWarmBad = signUrl("WARM", "snapshots/k2.tar.zst", future, "http://evil.invalid/x")
+      expect((await fetch(`${base}/warm/snapshots/k2.tar.zst?exp=${sWarmBad.exp}&sig=${sWarmBad.sig}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: "http://other.invalid/y" }),
+      })).status).toBe(403)
+
+      // Oversized blob > max_bytes rejected with 413
+      const sBigPut = signUrl("PUT", "snapshots/big.tar.zst", future)
+      expect((await fetch(`${base}/blobs/snapshots/big.tar.zst?exp=${sBigPut.exp}&sig=${sBigPut.sig}`, { method: "PUT", body: "a".repeat(25) })).status).toBe(413)
+
+      // Put 12-byte blob k2 (12 + 12 = 24 > 20 max_bytes -> evicts k1 LRU!)
+      const s2Put = signUrl("PUT", "snapshots/k2.tar.zst", future)
+      expect((await fetch(`${base}/blobs/snapshots/k2.tar.zst?exp=${s2Put.exp}&sig=${s2Put.sig}`, { method: "PUT", body: "abcdefghijkl" })).status).toBe(200)
+      expect((await fetch(`${base}/blobs/snapshots/k1.tar.zst?exp=${s1Get.exp}&sig=${s1Get.sig}`)).status).toBe(404)
+      const s2Get = signUrl("GET", "snapshots/k2.tar.zst", future)
+      expect(await (await fetch(`${base}/blobs/snapshots/k2.tar.zst?exp=${s2Get.exp}&sig=${s2Get.sig}`)).text()).toBe("abcdefghijkl")
+      expect(errOut).toBe("")
+    } finally {
+      proc.kill("SIGTERM")
+      await new Promise((r) => proc.once("exit", r))
       rmSync(dir, { recursive: true, force: true })
     }
   })

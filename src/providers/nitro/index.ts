@@ -14,8 +14,9 @@
  * - Running disks default to fast local ephemeral storage (`[nitro] disk = "ephemeral"`, via
  *   `emptyDir` + sparse loopback ext4) or opt-in Generic Ephemeral EBS (`disk = "ebs"`), and
  *   snapshots archive incrementally into S3 via a per-sandbox snapshot sidecar (with Pod Identity):
- *   sleeping removes the pod, waking restores layers in parallel onto a fresh disk, large or deep
- *   chains rebase automatically, and `keep_snapshots` prunes via ref-counted tombstones (legacy
+ *   sleeping removes the pod, waking restores at most a base and a single delta into writable
+ *   `upper/` in parallel onto a fresh disk, large deltas merge into a fresh base, and
+ *   `keep_snapshots` prunes old deltas immediately via ref-counted tombstones (legacy
  *   `nitro:disk:<pvc>` snapshots remain wakeable and removable).
  * - Images are built with Docker on this machine and pushed to ECR (`sbx image build`/`bake` work).
  * - A connect token leads through `kubectl port-forward`, on this machine's loopback: there is
@@ -48,7 +49,7 @@ export {
   type NitroTransport,
   type ParsedPrebuiltId,
   type ParsedSnapshotId,
-  type SnapshotLayer,
+  type SnapshotBaseRef,
   type SnapshotManifest,
 } from "./types.ts"
 

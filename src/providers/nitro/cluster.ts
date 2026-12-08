@@ -12,8 +12,9 @@
  * Generic Ephemeral EBS Volume (`[nitro] disk = "ebs"`). On sleep or self-exit, `/sbx-disk/upper`
  * (excluding throwaway caches/temps) and changed `/sbx-disk/docker` state are archived by
  * `guest/launch.sh` and streamed through a per-sandbox `<pod>-snapshot` sidecar (authenticated via
- * EKS Pod Identity) into S3 (`snapshots/<id>`), using incremental overlayfs deltas with periodic
- * and large-delta rebasing. Legacy `nitro:disk:<pvc>` snapshots remain wakeable and removable.
+ * EKS Pod Identity) into S3 (`snapshots/<id>`), capping overlayfs state at a base plus a single
+ * delta (merging into a new base when the delta grows large). Legacy `nitro:disk:<pvc>` snapshots
+ * remain wakeable and removable.
  */
 import { randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, renameSync, statSync, writeFileSync } from "node:fs"
@@ -304,13 +305,16 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const tokenSecret = `${pod}-snapshot-token`
     const token = randomBytes(32).toString("hex")
     const exitId = `${pod}-${boot}-exit`
-    const restoreLayers = restore
-      ? [...(restore.ancestors ?? []), { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }]
-      : []
-    const restoreDepth = restore ? (restore.depth ?? (restore.ancestors?.length ?? 0)) : 0
-    const restoreBaseId = restore ? (restore.baseId ?? restoreLayers[0]!.id) : ""
-    const restoreBaseBytes = restore ? (restore.baseSizeBytes ?? restoreLayers[0]!.sizeBytes) : 0
-    const restoreCumDeltaBytes = restore ? (restore.cumulativeDeltaBytes ?? 0) : 0
+    const isDelta = restore?.kind === "delta" && Boolean(restore.base)
+    const restoreBase = restore
+      ? isDelta
+        ? restore.base!
+        : { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }
+      : undefined
+    const restoreDelta =
+      restore && isDelta
+        ? { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }
+        : undefined
     const restoreDocker = restore?.dockerKey
       ? {
           key: restore.dockerKey,
@@ -332,40 +336,46 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       sandbox: sandboxName,
       token,
       exit_id: exitId,
-      ...(restore
+      cache_url: `http://${config.prefix}-blob-cache.${ns}.svc.cluster.local:8081`,
+      cache_key_file: "/etc/sbx-cache/token",
+      ...(restoreBase
         ? {
-            restore_layers: restoreLayers.map((l) => ({
-              id: l.id,
-              data_key: l.dataKey,
-              compression: l.compression,
-              size_bytes: l.sizeBytes,
-            })),
-            restore_id: restore.id,
-            restore_base_id: restoreBaseId,
-            restore_base_bytes: restoreBaseBytes,
-            restore_cum_delta_bytes: restoreCumDeltaBytes,
-            restore_key: restore.dataKey,
-            restore_compression: restore.compression,
+            restore_base: {
+              id: restoreBase.id,
+              data_key: restoreBase.dataKey,
+              compression: restoreBase.compression,
+              size_bytes: restoreBase.sizeBytes,
+            },
+            ...(restoreDelta
+              ? {
+                  restore_delta: {
+                    id: restoreDelta.id,
+                    data_key: restoreDelta.dataKey,
+                    compression: restoreDelta.compression,
+                    size_bytes: restoreDelta.sizeBytes,
+                  },
+                }
+              : {}),
+            restore_id: restore!.id,
+            restore_key: restoreBase.dataKey,
+            restore_compression: restoreBase.compression,
             ...(restoreDocker ? { restore_docker: restoreDocker } : {}),
           }
         : {}),
     }
-    const restoreLayersJson = restore
+    const restoreJson = restoreBase
       ? JSON.stringify({
-          layers: restoreLayers.map((l, index) => ({ index, compression: l.compression })),
+          base: { compression: restoreBase.compression },
+          ...(restoreDelta ? { delta: { compression: restoreDelta.compression } } : {}),
           ...(restoreDocker ? { docker: { compression: restoreDocker.compression } } : {}),
         })
       : ""
-    const restoreMetaJson = restore
-      ? JSON.stringify({
-          layer_count: restoreLayers.length,
-          depth: restoreDepth,
-          base_bytes: restoreBaseBytes,
-          cum_delta_bytes: restoreCumDeltaBytes,
-          has_docker: Boolean(restoreDocker),
-          docker_digest: restoreDocker?.digest ?? "",
-        })
-      : ""
+    const restoreMetaJson = JSON.stringify({
+      has_base: Boolean(restoreBase),
+      base_bytes: restoreBase?.sizeBytes ?? 0,
+      has_docker: Boolean(restoreDocker),
+      docker_digest: restoreDocker?.digest ?? "",
+    })
     const objects: KubeObject[] = [
       {
         apiVersion: "v1",
@@ -399,15 +409,29 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
               name: "snapshot",
               image: EGRESS_IMAGE,
               command: ["python3", "/etc/sbx-snapshot/snapshot.py", "/etc/sbx-snapshot/config.json"],
-              volumeMounts: [{ name: "config", mountPath: "/etc/sbx-snapshot", readOnly: true }],
+              ports: [{ containerPort: 8080 }],
+              readinessProbe: {
+                httpGet: { path: "/health", port: 8080 },
+                initialDelaySeconds: 0,
+                periodSeconds: 1,
+                timeoutSeconds: 2,
+                failureThreshold: 30,
+              },
+              volumeMounts: [
+                { name: "config", mountPath: "/etc/sbx-snapshot", readOnly: true },
+                { name: "cache-auth", mountPath: "/etc/sbx-cache", readOnly: true },
+              ],
               resources: { requests: { cpu: "250m", memory: "256Mi" }, limits: { memory: "512Mi" } },
             },
           ],
-          volumes: [{ name: "config", secret: { secretName: name } }],
+          volumes: [
+            { name: "config", secret: { secretName: name } },
+            { name: "cache-auth", secret: { secretName: `${config.prefix}-blob-cache-auth`, optional: true, defaultMode: 0o400 } },
+          ],
         }),
       },
     ]
-    return { name, tokenSecret, exitId, objects, restoreLayersJson, restoreMetaJson }
+    return { name, tokenSecret, exitId, objects, restoreJson, restoreMetaJson }
   }
 
   /** Only the sandbox's own pod reaches the pods that hold its credentials. */
@@ -570,7 +594,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             "snapshot-url": snapshotUrl,
             "exit-id": snap.exitId,
             "restore-compression": restore?.compression ?? "",
-            "restore-layers.json": snap.restoreLayersJson,
+            "restore.json": snap.restoreJson,
             "restore-meta.json": snap.restoreMetaJson,
           },
         },
@@ -774,6 +798,10 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       (await aws.hasBucket(bucketName))
         ? { level: "ok", label: `S3 snapshot bucket ${bucketName}` }
         : { level: "fix", label: `S3 snapshot bucket ${bucketName}`, fix: setup("snapshot_bucket") }
+    const blobCache = async (): Promise<Finding> =>
+      (await get("service", `${config.prefix}-blob-cache`))
+        ? { level: "ok", label: `node blob cache ${config.prefix}-blob-cache` }
+        : { level: "info", label: `node blob cache ${config.prefix}-blob-cache: not installed (optional; snapshots still use S3 directly; infra/nitro adds it)` }
     const snapshotIdentity = async (): Promise<Finding[]> => {
       const sa = await get("serviceaccount", config.snapshotServiceAccount)
       if (!sa) {
@@ -813,6 +841,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         enforced(),
         builder(),
         snapshotBucketFinding(),
+        blobCache(),
       ])),
       ...(await snapshotIdentity()),
     )

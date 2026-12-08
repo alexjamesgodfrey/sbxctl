@@ -17,12 +17,16 @@
  * Nothing in here is per sandbox: pods, disks and the rest are the provider's, made on
  * `sbx up` and removed on `sbx rm`. sbxctl itself does not depend on Alchemy.
  */
+import { createHash } from "node:crypto"
+import { readFileSync } from "node:fs"
 import * as AWS from "@alchemy.run/aws"
 import * as Kubernetes from "@alchemy.run/kubernetes"
 import * as Alchemy from "alchemy"
+import * as Output from "alchemy/Output"
 import * as Config from "effect/Config"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
+import * as Redacted from "effect/Redacted"
 
 /** `sbx` as the provider reads it: `[nitro] app`. It names the namespace and prefixes the rest. */
 const APP = Config.String("SBX_APP").pipe(Config.withDefault("sbx"))
@@ -41,6 +45,8 @@ const NODE_DISK_THROUGHPUT = Config.String("SBX_NODE_DISK_THROUGHPUT").pipe(Conf
 const NODE_DISK_IOPS = Config.String("SBX_NODE_DISK_IOPS").pipe(Config.withDefault("6000"))
 /** "gp3" (node EBS ephemeral volume, default) or "instance-store" (Graviton NVMe instances like m7gd/c7gd). */
 const NODE_STORAGE = Config.String("SBX_NODE_STORAGE").pipe(Config.withDefault("gp3"))
+/** Per-node Tier 2 snapshot blob cache size in GiB ("0" disables it; "" picks based on SBX_NODE_DISK_GB). */
+const CACHE_MAX_GB = Config.String("SBX_CACHE_MAX_GB").pipe(Config.withDefault(""))
 
 /** How many sandbox nodes stay up when no sandbox runs, so that `sbx up` never waits for one. 0: none. */
 const WARM_NODES = Config.String("SBX_WARM_NODES").pipe(Config.withDefault("1"))
@@ -69,6 +75,11 @@ export default Alchemy.Stack(
     const nodeStorage = yield* NODE_STORAGE
     if (nodeStorage !== "gp3" && nodeStorage !== "instance-store") {
       throw new Error(`SBX_NODE_STORAGE must be "gp3" or "instance-store", not ${JSON.stringify(nodeStorage)}`)
+    }
+    const rawCacheMaxGb = (yield* CACHE_MAX_GB).trim()
+    const cacheMaxGb = rawCacheMaxGb === "" ? Math.min(80, Math.max(20, Math.floor(nodeDiskGb / 3))) : Number(rawCacheMaxGb)
+    if (!Number.isInteger(cacheMaxGb) || cacheMaxGb < 0 || (cacheMaxGb > 0 && cacheMaxGb > nodeDiskGb - 40)) {
+      throw new Error(`SBX_CACHE_MAX_GB must be 0 or an integer between 1 and ${nodeDiskGb - 40}, not ${JSON.stringify(rawCacheMaxGb)}`)
     }
     const prefix = app.startsWith("sbx") ? app : `sbx-${app}`
     const group = `${prefix}-users`
@@ -126,6 +137,116 @@ export default Alchemy.Stack(
 
     // What the snapshot sidecar next to a sandbox signs in as to reach S3 (via EKS Pod Identity).
     yield* manifest("SnapshotAccount", { apiVersion: "v1", kind: "ServiceAccount", metadata: { name: `${prefix}-snapshot`, namespace, labels } })
+
+    if (cacheMaxGb > 0) {
+      const blobCachePy = readFileSync(new URL("../../src/providers/nitro/guest/blob-cache.py", import.meta.url), "utf8")
+      const blobCacheConfigJson = JSON.stringify({
+        listen: "0.0.0.0",
+        port: 8081,
+        cache_dir: "/cache",
+        max_bytes: cacheMaxGb * 1024 * 1024 * 1024,
+        hmac_key_file: "/etc/sbx-cache/token",
+      })
+      const blobCacheHash = createHash("sha256").update(blobCachePy).update("\0").update(blobCacheConfigJson).digest("hex").slice(0, 16)
+      const cacheKey = yield* Alchemy.Random("BlobCacheKey", { bytes: 32 })
+      const cacheLabels = { ...labels, "sbxctl.dev/role": "blob-cache" }
+      const cacheName = `${prefix}-blob-cache`
+
+      yield* manifest("BlobCacheAuth", {
+        apiVersion: "v1",
+        kind: "Secret",
+        metadata: { name: `${cacheName}-auth`, namespace, labels },
+        type: "Opaque",
+        stringData: { token: Output.map(cacheKey.text, (v) => Redacted.value(v)) },
+      })
+      yield* manifest("BlobCacheConfig", {
+        apiVersion: "v1",
+        kind: "ConfigMap",
+        metadata: { name: cacheName, namespace, labels },
+        data: { "blob-cache.py": blobCachePy, "config.json": blobCacheConfigJson },
+      })
+      yield* manifest("BlobCacheService", {
+        apiVersion: "v1",
+        kind: "Service",
+        metadata: { name: cacheName, namespace, labels },
+        spec: {
+          internalTrafficPolicy: "Local",
+          selector: cacheLabels,
+          ports: [{ name: "http", port: 8081, targetPort: 8081 }],
+        },
+      })
+      yield* manifest("BlobCachePolicy", {
+        apiVersion: "networking.k8s.io/v1",
+        kind: "NetworkPolicy",
+        metadata: { name: cacheName, namespace, labels },
+        spec: {
+          podSelector: { matchLabels: cacheLabels },
+          policyTypes: ["Ingress"],
+          ingress: [
+            {
+              from: [
+                {
+                  podSelector: {
+                    matchLabels: labels,
+                    matchExpressions: [{ key: "sbxctl.dev/role", operator: "In", values: ["sandbox", "snapshot"] }],
+                  },
+                },
+              ],
+              ports: [{ protocol: "TCP", port: 8081 }],
+            },
+          ],
+        },
+      })
+      yield* manifest("BlobCache", {
+        apiVersion: "apps/v1",
+        kind: "DaemonSet",
+        metadata: { name: cacheName, namespace, labels },
+        spec: {
+          selector: { matchLabels: cacheLabels },
+          template: {
+            metadata: { labels: cacheLabels, annotations: { "sbxctl.dev/config-hash": blobCacheHash } },
+            spec: {
+              automountServiceAccountToken: false,
+              terminationGracePeriodSeconds: 5,
+              nodeSelector: { "sbxctl.dev/app": app, "eks.amazonaws.com/nitro-sandbox": "true" },
+              containers: [
+                {
+                  name: "blob-cache",
+                  image: "public.ecr.aws/docker/library/python:3.12-slim-bookworm",
+                  command: ["python3", "/etc/sbx-cache-cfg/blob-cache.py", "/etc/sbx-cache-cfg/config.json"],
+                  ports: [{ containerPort: 8081 }],
+                  readinessProbe: {
+                    httpGet: { path: "/health", port: 8081 },
+                    initialDelaySeconds: 0,
+                    periodSeconds: 2,
+                    timeoutSeconds: 2,
+                    failureThreshold: 15,
+                  },
+                  livenessProbe: {
+                    httpGet: { path: "/health", port: 8081 },
+                    initialDelaySeconds: 5,
+                    periodSeconds: 10,
+                    timeoutSeconds: 2,
+                    failureThreshold: 3,
+                  },
+                  volumeMounts: [
+                    { name: "config", mountPath: "/etc/sbx-cache-cfg", readOnly: true },
+                    { name: "auth", mountPath: "/etc/sbx-cache", readOnly: true },
+                    { name: "cache", mountPath: "/cache" },
+                  ],
+                  resources: { requests: { cpu: "100m", memory: "128Mi" }, limits: { memory: "512Mi" } },
+                },
+              ],
+              volumes: [
+                { name: "config", configMap: { name: cacheName, defaultMode: 0o644 } },
+                { name: "auth", secret: { secretName: `${cacheName}-auth`, defaultMode: 0o400 } },
+                { name: "cache", emptyDir: { sizeLimit: `${cacheMaxGb}Gi` } },
+              ],
+            },
+          },
+        },
+      })
+    }
 
     // Network policies are off on a new Auto Mode cluster. The provider writes one per sandbox,
     // so that only that sandbox reaches the pods holding its credentials.

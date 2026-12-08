@@ -67,6 +67,7 @@ export const fakeNitro = (): FakeNitro => {
   put({ kind: "StorageClass", metadata: { name: "sbx" }, provisioner: "ebs.csi.eks.amazonaws.com" })
   put({ kind: "ServiceAccount", metadata: { name: "sbx-sidecar", namespace: "sbx" } })
   put({ kind: "ServiceAccount", metadata: { name: "sbx-snapshot", namespace: "sbx" } })
+  put({ kind: "Service", metadata: { name: "sbx-blob-cache", namespace: "sbx" }, spec: { internalTrafficPolicy: "Local", clusterIP: "10.96.1.99", ports: [{ name: "http", port: 8081, targetPort: 8081 }] } })
   put({ kind: "PriorityClass", metadata: { name: "sbx-reserve" }, value: -10, preemptionPolicy: "Never" })
   put({ kind: "ConfigMap", metadata: { name: "amazon-vpc-cni", namespace: "kube-system" }, data: { "enable-network-policy-controller": "true" } })
   const pool = (name: string, arch: string, more: KubeObject = {}) =>
@@ -314,11 +315,8 @@ export const fakeNitro = (): FakeNitro => {
           const bucketMap = state.s3Buckets.get(String(cfg.bucket))
           if (bucketMap) {
             const dataKey = `snapshots/${snapId}.tar.zst`
-            const prevLayers = ((cfg.restore_layers as Array<{ id: string; data_key: string; compression: string; size_bytes: number }>) ?? []).slice()
-            const isDelta = prevLayers.length > 0 && prevLayers.length <= 5
-            const ancestors = isDelta
-              ? prevLayers.map((l) => ({ id: l.id, dataKey: l.data_key, compression: l.compression, sizeBytes: l.size_bytes }))
-              : []
+            const base = cfg.restore_base as { id: string; data_key: string; compression: string; size_bytes: number } | undefined
+            const isDelta = Boolean(base)
             const sizeBytes = isDelta ? 7 : 17
             const manifest = {
               version: 2,
@@ -329,16 +327,13 @@ export const fakeNitro = (): FakeNitro => {
               compression: "zstd",
               dataKey,
               sizeBytes,
-              baseId: isDelta ? String(cfg.restore_base_id || ancestors[0]!.id) : snapId,
-              depth: ancestors.length,
-              ancestors,
-              ...(isDelta ? { parent: ancestors.at(-1)!.id } : {}),
-              baseSizeBytes: isDelta ? Number(cfg.restore_base_bytes || ancestors[0]!.sizeBytes || 17) : sizeBytes,
-              cumulativeDeltaBytes: isDelta ? Number(cfg.restore_cum_delta_bytes || 0) + sizeBytes : 0,
+              ...(isDelta && base
+                ? { base: { id: base.id, dataKey: base.data_key, compression: base.compression, sizeBytes: base.size_bytes } }
+                : {}),
               sandbox: cfg.sandbox,
               createdAt: new Date().toISOString(),
             }
-            for (const a of ancestors) bucketMap.set(`refs/${a.id}/${snapId}`, "")
+            if (isDelta && base) bucketMap.set(`refs/${base.id}/${snapId}`, "")
             bucketMap.set(dataKey, isDelta ? "delta-7" : "fake-zstd-archive")
             bucketMap.set(`snapshots/${snapId}.json`, JSON.stringify(manifest))
           }

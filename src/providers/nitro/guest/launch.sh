@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # What a sandbox's pod runs, around sbxctl's own command.
 #
-# A pod's own filesystem is lost when the pod stops; /sbx-disk (an ephemeral EBS volume while awake)
-# holds everything written on top of its image (upper/ and docker/). On wake from an S3 snapshot,
-# launch.sh streams the archive from the <pod>-snapshot sidecar into /sbx-disk before mounting
-# overlayfs. On `sbx sleep` (`--snapshot ID`), self-sleep, or lifetime exit, it streams upper/ and
-# docker/ back out to the sidecar. Only /run starts empty, as after a boot.
+# A pod's own filesystem is lost when the pod stops; /sbx-disk (ephemeral local disk by default,
+# or an opt-in ephemeral EBS volume) holds everything written on top of its image (upper/ and
+# docker/). On wake from an S3 snapshot, launch.sh restores layers into /sbx-disk (via Tier 2
+# node-local blob cache, direct presigned S3, or sidecar proxy fallback) before mounting
+# overlayfs. On `sbx sleep` (`--snapshot ID`), self-sleep, or lifetime exit, it archives upper/
+# and docker/ directly to S3 + node cache via presigned URLs (or proxy fallback).
 #
 #   launch.sh COMMAND...        restore if asked, mount overlayfs, run COMMAND, upload exit snapshot
 #   launch.sh --in COMMAND...   run COMMAND inside the mounted filesystem
-#   launch.sh --snapshot ID     stream /sbx-disk/upper and /sbx-disk/docker to the snapshot sidecar
+#   launch.sh --snapshot ID     stream /sbx-disk/upper and /sbx-disk/docker to S3/sidecar
 set -u
 
 DISK=/sbx-disk
@@ -39,13 +40,30 @@ die() {
   exit 70
 }
 
+_sbx_now_ms() {
+  local ms
+  ms=$(date +%s%3N 2>/dev/null || true)
+  if [[ "$ms" =~ ^[0-9]+$ ]]; then
+    echo "$ms"
+  else
+    echo "$(($(date +%s) * 1000))"
+  fi
+}
+
+_sbx_timing() {
+  echo "sbx-timing: $*" >&2
+  if [ "$$" -ne 1 ] && [ -w /proc/1/fd/2 ]; then
+    echo "sbx-timing: $*" > /proc/1/fd/2 2>/dev/null || true
+  fi
+}
+
 _sbx_http_health() {
   local url="$1"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --connect-timeout 2 --max-time 5 "$url" >/dev/null 2>&1
+    curl -fsS --connect-timeout 1 --max-time 3 "$url" >/dev/null 2>&1
   elif command -v python3 >/dev/null 2>&1; then
     python3 -c 'import sys, urllib.request
-with urllib.request.urlopen(sys.argv[1], timeout=5) as r:
+with urllib.request.urlopen(sys.argv[1], timeout=3) as r:
     sys.exit(0 if r.status == 200 else 1)' "$url" >/dev/null 2>&1
   else
     return 1
@@ -68,35 +86,6 @@ with urllib.request.urlopen(req, timeout=600) as r:
             break
         sys.stdout.buffer.write(chunk)
     sys.stdout.buffer.flush()' "$url" "$token"
-  else
-    return 1
-  fi
-}
-
-_sbx_http_put() {
-  local url="$1" token="$2"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsS --connect-timeout 5 -H "Expect:" -H "X-Sbx-Snapshot-Token: $token" -T - "$url" >/dev/null
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import http.client, sys, urllib.parse
-u = urllib.parse.urlsplit(sys.argv[1])
-conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=600)
-conn.putrequest("PUT", f"{u.path}?{u.query}" if u.query else u.path)
-conn.putheader("Host", u.netloc)
-conn.putheader("Transfer-Encoding", "chunked")
-conn.putheader("X-Sbx-Snapshot-Token", sys.argv[2])
-conn.endheaders()
-while True:
-    chunk = sys.stdin.buffer.read(262144)
-    if not chunk:
-        break
-    conn.send(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
-conn.send(b"0\r\n\r\n")
-resp = conn.getresponse()
-body = resp.read()
-if resp.status >= 300:
-    sys.stderr.write(body.decode(errors="replace") + "\n")
-    sys.exit(1)' "$url" "$token"
   else
     return 1
   fi
@@ -137,7 +126,9 @@ _sbx_compress() {
 
 _sbx_decompress() {
   if [ "$1" = "zstd" ]; then
-    zstd -d -c
+    zstd -d -T0 -c
+  elif command -v pigz >/dev/null 2>&1; then
+    pigz -d -c
   else
     gzip -d -c
   fi
@@ -161,20 +152,29 @@ _sbx_find_mkfs() {
 _sbx_upload_snapshot() {
   local snap_id="$1" is_exit="${2:-0}"
   local url token comp exit_q=""
+  local t_total_start t_step
+  local sync_ms=0 plan_ms=0 merge_ms=0 upload_upper_ms=0 upload_docker_ms=0 commit_ms=0 total_ms=0
+  t_total_start=$(_sbx_now_ms)
+
   url=$(cat /run/sbx-nitro/snapshot-url 2>/dev/null || true)
   token=$(cat /run/sbx-snapshot/token 2>/dev/null || true)
-  [ -n "$url" ] && [ -n "$token" ] || { echo "sbx: snapshot sidecar config missing" >&2; return 1; }
+  [ -n "$url" ] && [ -n "$token" ] && [ -s /run/sbx-snapshot/token ] || { echo "sbx: snapshot sidecar config missing" >&2; return 1; }
   [ "$is_exit" = "1" ] && exit_q="&exit=1"
   mkdir -p "$DISK/upper" "$DISK/docker"
-  sync
 
-  local SBX_KIND="" SBX_REBASE_REASON="" SBX_NEEDS_MERGE=0 SBX_DOCKER_MODE="" SBX_DOCKER_DIGEST="" SBX_LAYER_COUNT=0
+  t_step=$(_sbx_now_ms)
+  sync
+  sync_ms=$(( $(_sbx_now_ms) - t_step ))
+
+  local SBX_KIND="" SBX_REBASE_REASON="" SBX_NEEDS_MERGE=0 SBX_DOCKER_MODE="" SBX_DOCKER_DIGEST=""
   local plan_out=""
+  t_step=$(_sbx_now_ms)
   plan_out=$(python3 /run/sbx-nitro/layer.py plan --disk "$DISK" --meta /run/sbx-nitro/restore-meta.json --shell) || {
     echo "sbx: could not plan snapshot" >&2
     return 1
   }
   eval "$plan_out"
+  plan_ms=$(( $(_sbx_now_ms) - t_step ))
 
   local -a excludes=(
     "--exclude=upper/tmp/*"
@@ -192,18 +192,22 @@ _sbx_upload_snapshot() {
     stage="$DISK/.merge-stage-$$"
     rm -rf "$stage"
     mkdir -p "$stage"
-    if ! python3 /run/sbx-nitro/layer.py merge --disk "$DISK" --layers-count "$SBX_LAYER_COUNT" --dest "$stage"; then
+    t_step=$(_sbx_now_ms)
+    if ! python3 /run/sbx-nitro/layer.py merge --disk "$DISK" --dest "$stage"; then
       rm -rf "$stage"
-      echo "sbx: merging snapshot layers failed" >&2
+      echo "sbx: merging base and delta failed" >&2
       return 1
     fi
+    merge_ms=$(( $(_sbx_now_ms) - t_step ))
     upper_src="$stage"
   fi
 
+  t_step=$(_sbx_now_ms)
   tar --xattrs --xattrs-include='*' --numeric-owner --warning=no-file-changed --warning=no-file-removed "${excludes[@]}" -cf - -C "$upper_src" upper \
     | _sbx_compress "$comp" \
-    | _sbx_http_put "${url}/upload?id=${snap_id}&compression=${comp}&part=upper" "$token"
+    | python3 /run/sbx-nitro/layer.py upload --url "$url" --token-file /run/sbx-snapshot/token --id "$snap_id" --compression "$comp" --part upper
   local rc=("${PIPESTATUS[@]}")
+  upload_upper_ms=$(( $(_sbx_now_ms) - t_step ))
   [ -n "$stage" ] && rm -rf "$stage"
   local tar_rc="${rc[0]:-1}" comp_rc="${rc[1]:-1}" put_rc="${rc[2]:-1}"
   if { [ "$tar_rc" -ne 0 ] && [ "$tar_rc" -ne 1 ]; } || [ "$comp_rc" -ne 0 ] || [ "$put_rc" -ne 0 ]; then
@@ -213,10 +217,12 @@ _sbx_upload_snapshot() {
   fi
 
   if [ "$SBX_DOCKER_MODE" = "new" ]; then
+    t_step=$(_sbx_now_ms)
     tar --xattrs --xattrs-include='*' --numeric-owner --warning=no-file-changed --warning=no-file-removed -cf - -C "$DISK" docker \
       | _sbx_compress "$comp" \
-      | _sbx_http_put "${url}/upload?id=${snap_id}&compression=${comp}&part=docker" "$token"
+      | python3 /run/sbx-nitro/layer.py upload --url "$url" --token-file /run/sbx-snapshot/token --id "$snap_id" --compression "$comp" --part docker
     rc=("${PIPESTATUS[@]}")
+    upload_docker_ms=$(( $(_sbx_now_ms) - t_step ))
     tar_rc="${rc[0]:-1}"; comp_rc="${rc[1]:-1}"; put_rc="${rc[2]:-1}"
     if { [ "$tar_rc" -ne 0 ] && [ "$tar_rc" -ne 1 ]; } || [ "$comp_rc" -ne 0 ] || [ "$put_rc" -ne 0 ]; then
       _sbx_http_post "${url}/abort?id=${snap_id}" "$token" >/dev/null 2>&1 || true
@@ -225,11 +231,15 @@ _sbx_upload_snapshot() {
     fi
   fi
 
+  t_step=$(_sbx_now_ms)
   if ! _sbx_http_post "${url}/commit?id=${snap_id}&kind=${SBX_KIND}&docker=${SBX_DOCKER_MODE}&docker_digest=${SBX_DOCKER_DIGEST}${exit_q}" "$token"; then
     _sbx_http_post "${url}/abort?id=${snap_id}" "$token" >/dev/null 2>&1 || true
     echo "sbx: snapshot commit failed" >&2
     return 1
   fi
+  commit_ms=$(( $(_sbx_now_ms) - t_step ))
+  total_ms=$(( $(_sbx_now_ms) - t_total_start ))
+  _sbx_timing "phase=snapshot id=$snap_id exit=$is_exit kind=$SBX_KIND reason=$SBX_REBASE_REASON comp=$comp sync_ms=$sync_ms plan_ms=$plan_ms merge_ms=$merge_ms upload_upper_ms=$upload_upper_ms upload_docker_ms=$upload_docker_ms commit_ms=$commit_ms total_ms=$total_ms"
 }
 
 if [ "${1:-}" = "--snapshot" ]; then
@@ -246,59 +256,70 @@ for pair in fd:/proc/self/fd stdin:/proc/self/fd/0 stdout:/proc/self/fd/1 stderr
   [ -e "/dev/${pair%%:*}" ] || ln -s "${pair#*:}" "/dev/${pair%%:*}" 2>/dev/null || true
 done
 
+t_boot_start=$(_sbx_now_ms)
+mkfs_ms=0
+health_wait_ms=0
+health_tries=0
+restore_ms=0
+overlay_ms=0
+
 mkdir -p "$DISK" "$ROOT" || die "the disk is not writable"
 
 disk_mode=$(cat /run/sbx-nitro/disk-mode 2>/dev/null || echo "ebs")
 if [ "$disk_mode" = "ephemeral" ] && [ -d /sbx-disk-backing ]; then
   disk_gib=$(cat /run/sbx-nitro/disk-gib 2>/dev/null || echo "30")
   mkfs_bin=$(_sbx_find_mkfs || true)
+  t_mkfs=$(_sbx_now_ms)
   if [ -n "$mkfs_bin" ] && truncate -s "${disk_gib}G" /sbx-disk-backing/disk.img 2>/dev/null \
-    && "$mkfs_bin" -q -F -E lazy_itable_init=1,lazy_journal_init=1 /sbx-disk-backing/disk.img >/dev/null 2>&1 \
-    && mount -o loop /sbx-disk-backing/disk.img "$DISK" 2>/dev/null; then
-    :
+    && "$mkfs_bin" -q -F -O ^has_journal -E lazy_itable_init=1 /sbx-disk-backing/disk.img >/dev/null 2>&1 \
+    && mount -o loop,noatime /sbx-disk-backing/disk.img "$DISK" 2>/dev/null; then
+    mkfs_ms=$(( $(_sbx_now_ms) - t_mkfs ))
   else
     rm -f /sbx-disk-backing/disk.img 2>/dev/null || true
     mount --bind /sbx-disk-backing "$DISK" || die "the disk is not writable"
+    mkfs_ms=$(( $(_sbx_now_ms) - t_mkfs ))
   fi
 fi
 
 lowerdir="/"
-if [ -s /run/sbx-nitro/restore-layers.json ]; then
+if [ -s /run/sbx-nitro/restore.json ]; then
   snap_url=$(cat /run/sbx-nitro/snapshot-url 2>/dev/null || true)
   [ -n "$snap_url" ] && [ -e /run/sbx-snapshot/token ] || die "snapshot sidecar config missing for restore"
-  tries=0
+  t_health=$(_sbx_now_ms)
   until _sbx_http_health "${snap_url}/health"; do
-    tries=$((tries + 1))
-    [ "$tries" -gt 900 ] && die "snapshot sidecar did not become ready"
-    sleep 0.2
+    health_tries=$((health_tries + 1))
+    [ "$health_tries" -gt 900 ] && die "snapshot sidecar did not become ready"
+    sleep 0.1
   done
-  python3 /run/sbx-nitro/layer.py restore --url "$snap_url" --token-file /run/sbx-snapshot/token --disk "$DISK" --layers-json /run/sbx-nitro/restore-layers.json \
+  health_wait_ms=$(( $(_sbx_now_ms) - t_health ))
+  t_restore=$(_sbx_now_ms)
+  python3 /run/sbx-nitro/layer.py restore --url "$snap_url" --token-file /run/sbx-snapshot/token --disk "$DISK" --restore-json /run/sbx-nitro/restore.json \
     || die "could not restore snapshot from S3"
-  layer_count=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("layers") or []))' /run/sbx-nitro/restore-layers.json 2>/dev/null || echo 0)
-  i=0
-  while [ "$i" -lt "$layer_count" ]; do
-    lowerdir="$DISK/layers/$i/upper:${lowerdir}"
-    i=$((i + 1))
-  done
+  restore_ms=$(( $(_sbx_now_ms) - t_restore ))
+  [ -d "$DISK/base/upper" ] && lowerdir="$DISK/base/upper:/"
 elif [ -s /run/sbx-nitro/restore-compression ]; then
   restore_comp=$(cat /run/sbx-nitro/restore-compression)
   snap_url=$(cat /run/sbx-nitro/snapshot-url 2>/dev/null || true)
   snap_token=$(cat /run/sbx-snapshot/token 2>/dev/null || true)
   [ -n "$snap_url" ] && [ -n "$snap_token" ] || die "snapshot sidecar config missing for restore"
-  tries=0
+  t_health=$(_sbx_now_ms)
   until _sbx_http_health "${snap_url}/health"; do
-    tries=$((tries + 1))
-    [ "$tries" -gt 900 ] && die "snapshot sidecar did not become ready"
-    sleep 0.2
+    health_tries=$((health_tries + 1))
+    [ "$health_tries" -gt 900 ] && die "snapshot sidecar did not become ready"
+    sleep 0.1
   done
+  health_wait_ms=$(( $(_sbx_now_ms) - t_health ))
+  t_restore=$(_sbx_now_ms)
   _sbx_http_get "${snap_url}/restore" "$snap_token" \
     | _sbx_decompress "$restore_comp" \
     | tar --xattrs --xattrs-include='*' --numeric-owner -xf - -C "$DISK"
   rc=("${PIPESTATUS[@]}")
+  restore_ms=$(( $(_sbx_now_ms) - t_restore ))
   [ "${rc[0]:-1}" -eq 0 ] && [ "${rc[1]:-1}" -eq 0 ] && [ "${rc[2]:-1}" -eq 0 ] \
     || die "could not restore snapshot from S3 (get=${rc[0]:-1} decompress=${rc[1]:-1} tar=${rc[2]:-1})"
 fi
 
+t_overlay=$(_sbx_now_ms)
 mkdir -p "$DISK/upper" "$DISK/work" "$DISK/docker" || die "the restored disk is missing directories"
 mount -t overlay overlay -o "lowerdir=${lowerdir},upperdir=$DISK/upper,workdir=$DISK/work" "$ROOT" || die "could not layer the filesystem over the disk"
 # What is not a file of the image comes along as it is in the pod.
@@ -330,7 +351,10 @@ if [ -s /run/sbx-nitro/hosts ]; then
   cat /run/sbx-hosts > /etc/hosts 2>/dev/null || true
 fi
 
+overlay_ms=$(( $(_sbx_now_ms) - t_overlay ))
 : > "$READY"
+boot_ready_ms=$(( $(_sbx_now_ms) - t_boot_start ))
+_sbx_timing "phase=boot mkfs_ms=$mkfs_ms health_wait_ms=$health_wait_ms health_tries=$health_tries restore_ms=$restore_ms overlay_ms=$overlay_ms boot_ready_ms=$boot_ready_ms"
 
 child=""
 trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null || true' TERM INT

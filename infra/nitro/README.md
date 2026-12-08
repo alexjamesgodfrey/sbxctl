@@ -44,6 +44,7 @@ added to `AWS.state({ name: "sbx" })` (`bun alchemy state migrate --stack sbx-ni
 | `SBX_NODE_DISK_THROUGHPUT` | `500` | Node `gp3` ephemeral disk throughput (MiB/s) |
 | `SBX_NODE_DISK_IOPS` | `6000` | Node `gp3` ephemeral disk IOPS |
 | `SBX_NODE_STORAGE` | `gp3` | `gp3` (fast node EBS volume) or `instance-store` (Graviton NVMe instances such as `m7gd`/`c7gd`) |
+| `SBX_CACHE_MAX_GB` | auto (`min(80, max(20, floor(disk/3)))`) | Per-node Tier 2 snapshot blob cache size in GiB on the node's fast disk (`0` disables it) |
 
 Then attach the policy it prints (`usersPolicy`) to each of `SBX_USERS`, give the profile its region,
 and ask sbx:
@@ -72,6 +73,9 @@ sbx doctor -p work
 - In the cluster: the namespace `sbx`; the `StorageClass` `sbx` (encrypted gp3, removed with its
   claim, for opt-in `[nitro] disk = "ebs"` and legacy PVC wakes); the service accounts `sbx-sidecar`
   (for AWS edges) and `sbx-snapshot` (for S3 snapshot sidecars); network policies turned on; the
+  node-local snapshot blob cache (`DaemonSet`/`Service` `sbx-blob-cache` with
+  `internalTrafficPolicy: Local`, holding up to `SBX_CACHE_MAX_GB` GiB of immutable snapshot
+  archives behind an HMAC capability secret `sbx-blob-cache-auth` and a `NetworkPolicy`); the
   priority class `sbx-reserve`, which nothing uses unless a profile holds room ahead of time
   (`sbx reserve`); and a role, bound to the group `sbx-users`, that allows what the provider does
   and nothing else.

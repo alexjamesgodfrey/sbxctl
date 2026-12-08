@@ -257,8 +257,7 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
             deps.push(depId)
           }
         }
-        // Traverse youngest ancestors first so multi-level tombstones cascade down cleanly.
-        for (const ancestor of [...(manifest?.ancestors ?? [])].reverse()) addDep(ancestor.id)
+        addDep(manifest?.base?.id)
         addDep(manifest?.dockerOwner)
         await Promise.all(deps.map((dep) => s3DeleteObject(bucket, `refs/${dep}/${targetId}`)))
         for (const dep of deps) {
