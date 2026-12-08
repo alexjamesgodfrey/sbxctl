@@ -43,7 +43,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "auth.allow_domain": "and everyone whose email is at this domain, e.g. \"example.com\"",
   "auth.admins": "who of them may also change what is the team's: a provider secret that is not a person's own",
   "auth.people": "a person's name in sandboxes by their email, [auth.people] \"ada.l@example.com\" = \"ada\", where what stands before the @ is not it",
-  "auth.also": "other issuers whose tokens are taken for the same people, [[auth.also]] issuer = \"https://...\" with client_id or audience (what its tokens are made out to) and an optional [auth.also.require]: an app that signs its people in elsewhere. `sbx login` signs in at the first issuer",
+  "auth.also": "other issuers whose tokens are taken for the same people, [[auth.also]] issuer = \"https://...\" with client_id or audience (what its tokens are made out to) and an optional [auth.also.require]. With person = \"NAME\" it is an issuer of programs, not people (GitHub Actions: issuer https://token.actions.githubusercontent.com): a token that carries every [auth.also.require] claim (repository, ref or job_workflow_ref) is that one name in sbx, with no email and never an admin; require must then name a claim, since such an issuer signs for anyone's programs: an app that signs its people in elsewhere. `sbx login` signs in at the first issuer",
   "auth.require": "claims a sign-in must carry, [auth.require] NAME = \"VALUE\": the token has that value there, or a list with it",
 
   "modal.profile": "Modal credentials: a profile in ~/.modal.toml. This or secret makes Modal a provider of the profile: the one its sandboxes run on, or with a section for another as well, one of those a sandbox can be made on (see provider)",

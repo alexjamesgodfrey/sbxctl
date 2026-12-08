@@ -247,3 +247,55 @@ describe("more than one issuer (also)", () => {
     expect(auth.description).toContain(OTHER)
   })
 })
+
+describe("an issuer of programs (also, with person)", () => {
+  const ACTIONS = "https://token.actions.githubusercontent.com"
+  const REQUIRE = { repository: "acme/app", ref: "refs/heads/main" }
+  const setup = async (more: Partial<OidcOptions> = {}) => {
+    const own = issuer([await makeKey("EdDSA", "own")])
+    const actionsKey = await makeKey("RS256", "actions")
+    const fetch = async (url: string, init?: RequestInit): Promise<Response> => {
+      const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } })
+      if (url === `${ACTIONS}/.well-known/openid-configuration`) return json({ issuer: ACTIONS, jwks_uri: `${ACTIONS}/.well-known/jwks` })
+      if (url === `${ACTIONS}/.well-known/jwks`) return json({ keys: [actionsKey.jwk] })
+      return own.fetch(url, init)
+    }
+    const auth = oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com"], also: [{ issuer: ACTIONS, audience: "https://sbx.example.com", require: REQUIRE, person: "ci" }], fetch, now: () => NOW, ...more })
+    return { auth, own, actionsKey }
+  }
+  const workflow = (more: Record<string, unknown> = {}) => ({
+    iss: ACTIONS, aud: "https://sbx.example.com", sub: "repo:acme/app:ref:refs/heads/main", repository: "acme/app", ref: "refs/heads/main", iat: NOW - 10, exp: NOW + 300, ...more,
+  })
+
+  test("a token with every required claim is that one name, with no email, and never an admin", async () => {
+    const { auth, actionsKey } = await setup()
+    expect(await auth.verify(await token(actionsKey, workflow()))).toEqual({ subject: `${ACTIONS}#repo:acme/app:ref:refs/heads/main`, person: "ci", admin: false })
+  })
+
+  test("another repository's workflow, another branch's, another audience's and a token signed elsewhere are refused", async () => {
+    const { auth, own, actionsKey } = await setup()
+    await expect(auth.verify(await token(actionsKey, workflow({ repository: "eve/app" })))).rejects.toThrow("lacks repository = acme/app")
+    await expect(auth.verify(await token(actionsKey, workflow({ ref: "refs/pull/7/merge" })))).rejects.toThrow("lacks ref = refs/heads/main")
+    await expect(auth.verify(await token(actionsKey, workflow({ aud: "https://github.com/acme" })))).rejects.toThrow(/not for this profile's client/)
+    await expect(auth.verify(await token(own.keys[0]!, workflow()))).rejects.toThrow(/not signed by/)
+    await expect(auth.verify(await token(actionsKey, workflow({ exp: NOW - 60 })))).rejects.toThrow("expired")
+  })
+
+  test("people still sign in by email, at the profile's own issuer", async () => {
+    const { auth, own } = await setup()
+    expect((await auth.verify(await token(own.keys[0]!, claims()))).person).toBe("ada")
+    // The first issuer names no program, whatever its token leaves out.
+    await expect(auth.verify(await token(own.keys[0]!, claims({ email: undefined })))).rejects.toThrow("names no email")
+  })
+
+  test("is refused without required claims, with a name that is no account, or with a person's name", async () => {
+    const also = (one: Record<string, unknown>) => () => oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com", "bo@example.com"], people: { "bo@example.com": "robert" }, also: [{ issuer: ACTIONS, audience: "sbx", ...one }] as never })
+    expect(also({ person: "ci" })).toThrow("with person, require says which of the issuer's programs these are")
+    expect(also({ person: "ci", require: {} })).toThrow("with person, require says which")
+    expect(also({ person: "CI Bot", require: REQUIRE })).toThrow("person is a name in sandboxes")
+    expect(also({ person: "root", require: REQUIRE })).toThrow("person is a name in sandboxes")
+    expect(also({ person: "ada", require: REQUIRE })).toThrow('person "ada" is the name of one of the profile\'s people')
+    expect(also({ person: "robert", require: REQUIRE })).toThrow('person "robert" is the name of one of the profile\'s people')
+    expect(also({ person: "ci", require: REQUIRE })).not.toThrow()
+  })
+})

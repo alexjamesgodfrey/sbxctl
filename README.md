@@ -651,6 +651,34 @@ drives sbx through it without spawning it:
 A request to a team's control plane carries the issuer's ID token as `Authorization: Bearer`
 (`SBX_TOKEN` gives `sbx` one in place of `sbx login`, for a script).
 
+**A program as a caller.** A workflow has no email to be let in by. An issuer that signs in
+programs is named as one more issuer, with the name everything it signs for goes by:
+
+```toml
+[[profiles.jobs.auth.also]]
+issuer = "https://token.actions.githubusercontent.com"     # GitHub Actions
+audience = "https://sbx.example.com"                       # what the workflow asks its token for
+person = "ci"                                              # its name in sbx: no email, never an admin
+
+[profiles.jobs.auth.also.require]                          # which of the issuer's programs: it signs for anyone's
+repository = "acme/app"
+ref = "refs/heads/main"
+```
+
+A token of that issuer that carries every `require` claim is `ci`: it makes, wakes and runs
+commands in the profile's sandboxes like any person of the profile, keeps no team secret, and
+has no secrets of its own unless someone keeps them under its name. `require` has to name a
+claim, and the name may not be a person's. Say it in the profiles a program is for, not in
+`[defaults]`: whoever can run that workflow can then run commands in every sandbox of the
+profile. In a GitHub workflow (`permissions: id-token: write`), each command gets a token of its
+own, since they last minutes:
+
+```sh
+token() { curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://sbx.example.com" | jq -r .value; }
+token | sbx login https://sbx.example.com --token-stdin    # once: the control plane hands over its profiles
+SBX_TOKEN=$(token) sbx up nightly -p jobs --no-open --json
+```
+
 ### Published ports
 
 `ports` are what people open from outside a sandbox: a dev server, a preview.

@@ -69,7 +69,9 @@ export const DEFAULTS: Record<string, Section> = {
   // sign in to with a device code). Who may: allow (emails) and allow_domain; admins may also
   // change what is the team's. [auth.people] names a person where the start of their email is
   // not their name; [auth.require] lists claims a sign-in must carry. [[auth.also]]: another issuer
-  // whose tokens are taken for the same people (issuer, client_id or audience, require).
+  // whose tokens are taken for the same people (issuer, client_id or audience, require). With
+  // person, it is an issuer of programs (a CI system): a token with every require claim is that
+  // one name, with no email.
   auth: { provider: "", issuer: "", client_id: "", audience: "", scopes: [], allow: [], allow_domain: "", admins: [], people: {}, require: {}, also: [] },
   // Credentials: profile, a profile in ~/.modal.toml; or secret, a secret of the profile's secret
   // provider ([secrets]) with the fields token_id and token_secret. workspace only names the
@@ -601,6 +603,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
                     ...(one.client_id ? { clientId: String(one.client_id) } : {}),
                     ...(one.audience ? { audience: String(one.audience) } : {}),
                     ...(isTable(one.require) ? { require: Object.fromEntries(Object.entries(one.require).map(([claim, value]) => [claim, String(value)])) } : {}),
+                    ...(one.person !== undefined ? { person: String(one.person) } : {}),
                   })),
                 }
               : {}),
