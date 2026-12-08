@@ -8,8 +8,8 @@
  * from your own config and are only given to sandboxes you made, so that waking a teammate's
  * sandbox never hands it your key.
  */
-import type { EgressRule, Finding, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
-import { makersOwn } from "../../core/shared.ts"
+import { secretOf, type EgressRule, type Finding, type SandboxContext, type SandboxPlugin } from "../../core/plugin.ts"
+import { account, makersOwn } from "../../core/shared.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import config from "./guest/config.sh" with { type: "text" }
@@ -91,7 +91,7 @@ export const opencode = (options: OpenCodeOptions = {}): SandboxPlugin => {
     doctor: async (ctx): Promise<Finding[]> =>
       Promise.all(
         keyed.map(async ({ id, secret }): Promise<Finding> =>
-          (await ctx.provider.hasSecret(secret))
+          (await ctx.provider.hasSecret(secretOf(secret, account())))
             ? { level: "ok", label: `${id} key (OpenCode)` }
             : { level: "fix", label: `${id} key (OpenCode)`, fix: `sbx secret opencode ${id} -p ${ctx.profile.base} < key-file` },
         ),
@@ -115,8 +115,8 @@ export const opencode = (options: OpenCodeOptions = {}): SandboxPlugin => {
           if (!key) throw new Error("no key on stdin")
           const check = await fetch(`${target.baseUrl}/models`, { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(15_000) }).catch(() => null)
           if (check && (check.status === 401 || check.status === 403)) throw new Error(`${target.host} rejected the key (HTTP ${check.status}); nothing stored`)
-          await ctx.provider.putSecret(target.secret, { [OPENCODE_KEY]: key })
-          ctx.say(`stored the ${id} key as ${ctx.provider.description} secret ${target.secret}${check?.ok ? ` (${target.host} accepted it)` : ""}`)
+          await ctx.provider.putSecret(secretOf(target.secret, account()), { [OPENCODE_KEY]: key })
+          ctx.say(`stored the ${id} key as ${ctx.provider.description} secret ${secretOf(target.secret, account())}${check?.ok ? ` (${target.host} accepted it)` : ""}`)
         },
       },
     ],

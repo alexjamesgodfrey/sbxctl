@@ -869,7 +869,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           const person = process.env.SBX_USER!
           const now = literal === undefined ? undefined : (parse(`v = ${literal}`) as { v: unknown }).v
           if (now !== undefined && !ownSecretValue(key, now, process.env.SBX_USER!)) {
-            throw fail(`${key} names a provider secret, which has to be one of yours here: "p.{person}.NAME" (keep it with \`${prog} secret set NAME\`)`)
+            throw fail(
+              key === "opencode.providers"
+                ? `each of your OpenCode providers names its secret, one of yours here: secret = "p.{person}.NAME" (keep it with \`${prog} secret set NAME\`, API_KEY=... on stdin)`
+                : `${key} names a provider secret, which has to be one of yours here: "p.{person}.NAME" (keep it with \`${prog} secret set NAME\`)`,
+            )
           }
           const changed = await writePersonSetting(state, name, person, key, now)
           say(changed ? (action === "set" ? `${name}: ${key} = ${literal} (yours, kept by the control plane)` : `${name}: ${key} unset (yours, kept by the control plane)`) : `${key} of ${name} was already ${action === "set" ? value : "unset"}`)
