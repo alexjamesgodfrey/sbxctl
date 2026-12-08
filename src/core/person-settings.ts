@@ -10,7 +10,15 @@
  * write them.
  */
 import type { StateProvider } from "./state-provider.ts"
-import { served } from "./served.ts"
+import { currentServedContext, served } from "./served.ts"
+
+const writeListeners = new Set<(state: StateProvider, profile: string, person: string) => void>()
+
+/** Subscribe to in-process person settings writes (used by `sbx serve` to invalidate its TTL cache). */
+export const onPersonSettingsWritten = (listener: (state: StateProvider, profile: string, person: string) => void): (() => void) => {
+  writeListeners.add(listener)
+  return () => void writeListeners.delete(listener)
+}
 
 /** A TOML document's tables, as parsed: { git: { name: "Ada" } }. */
 export type Sections = Record<string, Record<string, unknown>>
@@ -48,6 +56,7 @@ export const writePersonSetting = async (state: StateProvider, profile: string, 
   if (!Object.keys(table).length) delete next[section!]
   if (Object.keys(next).length) await state.put(settingsKey(profile, person), JSON.stringify(next))
   else await state.delete(settingsKey(profile, person))
+  for (const listener of writeListeners) listener(state, profile, person)
   return true
 }
 
@@ -56,6 +65,12 @@ export const writePersonSetting = async (state: StateProvider, profile: string, 
  * them for this request. Undefined anywhere else, and for another profile.
  */
 export const servedSettings = (profile: string): Sections | undefined => {
+  const ctx = currentServedContext()
+  if (ctx) {
+    if (!ctx.served) return undefined
+    const given = ctx.personSettings
+    return given?.profile === profile && isTable(given.sections) ? (given.sections as Sections) : undefined
+  }
   if (!served()) return undefined
   try {
     const given = JSON.parse(process.env.SBX_PERSON_SETTINGS ?? "null") as { profile?: unknown; sections?: unknown } | null

@@ -74,6 +74,10 @@ export class Store {
     // Several sbx at once (two `sbx up` in two terminals) write here: one waits for the other
     // instead of failing with "database is locked".
     this.db.run("PRAGMA busy_timeout = 10000")
+    if (path !== ":memory:") {
+      this.db.run("PRAGMA journal_mode = WAL")
+      this.db.run("PRAGMA synchronous = NORMAL")
+    }
     this.db.run(SCHEMA)
   }
 

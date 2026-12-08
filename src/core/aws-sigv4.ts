@@ -193,6 +193,85 @@ export const presignS3GetUrl = (options: {
 const credentialCache = new Map<string, Promise<AwsCredentials>>()
 const EXPIRING_SOON_MS = 60_000
 const STATIC_CREDS_TTL_MS = 600_000
+const DEFAULT_IMDS_ENDPOINT = "http://169.254.169.254"
+const IMDS_RETRY_BACKOFF_MS = 60_000
+
+let ec2HostCached: boolean | undefined
+let imdsFailedUntil = 0
+
+/** Best-effort check for EC2 Linux hosts using DMI/hypervisor sysfs files (~0.05ms, zero network). */
+const isEc2Host = (): boolean => {
+  if (process.env.AWS_EC2_METADATA_DISABLED === "true") return false
+  if (process.env.AWS_EC2_METADATA_SERVICE_ENDPOINT) return true
+  if (ec2HostCached !== undefined) return ec2HostCached
+  if (process.platform !== "linux") return (ec2HostCached = false)
+  const readTrim = (path: string): string => {
+    try {
+      return readFileSync(path, "utf8").trim()
+    } catch {
+      return ""
+    }
+  }
+  const vendor = `${readTrim("/sys/devices/virtual/dmi/id/sys_vendor")} ${readTrim("/sys/devices/virtual/dmi/id/bios_vendor")} ${readTrim("/sys/devices/virtual/dmi/id/board_vendor")}`
+  const uuid = readTrim("/sys/devices/virtual/dmi/id/product_uuid") || readTrim("/sys/hypervisor/uuid")
+  ec2HostCached = /amazon ec2/i.test(vendor) || /^ec2/i.test(uuid)
+  return ec2HostCached
+}
+
+/**
+ * Fetch temporary IAM role credentials directly from EC2 IMDSv2 over loopback HTTP (~2-5ms),
+ * avoiding spawning the Python `aws` CLI on the control plane EC2 instance. Returns null if IMDS
+ * is disabled, unreachable, or has no instance role.
+ */
+export const fetchImdsCredentials = async (
+  options: { readonly endpoint?: string; readonly fetchFn?: typeof fetch; readonly timeoutMs?: number } = {},
+): Promise<AwsCredentials | null> => {
+  if (process.env.AWS_EC2_METADATA_DISABLED === "true" && !options.endpoint) return null
+  const endpoint = (options.endpoint ?? process.env.AWS_EC2_METADATA_SERVICE_ENDPOINT ?? DEFAULT_IMDS_ENDPOINT).replace(/\/+$/, "")
+  const get = options.fetchFn ?? fetch
+  const tokenTimeout = options.timeoutMs ?? 500
+  const metaTimeout = options.timeoutMs ?? 1000
+  try {
+    const tokenRes = await get(`${endpoint}/latest/api/token`, {
+      method: "PUT",
+      headers: { "x-aws-ec2-metadata-token-ttl-seconds": "21600" },
+      signal: AbortSignal.timeout(tokenTimeout),
+    })
+    if (!tokenRes.ok) return null
+    const token = (await tokenRes.text()).trim()
+    if (!token) return null
+    const rolesRes = await get(`${endpoint}/latest/meta-data/iam/security-credentials/`, {
+      method: "GET",
+      headers: { "x-aws-ec2-metadata-token": token },
+      signal: AbortSignal.timeout(metaTimeout),
+    })
+    if (!rolesRes.ok) return null
+    const role = (await rolesRes.text())
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(Boolean)
+    if (!role) return null
+    const credRes = await get(`${endpoint}/latest/meta-data/iam/security-credentials/${encodeURIComponent(role)}`, {
+      method: "GET",
+      headers: { "x-aws-ec2-metadata-token": token },
+      signal: AbortSignal.timeout(metaTimeout),
+    })
+    if (!credRes.ok) return null
+    const raw = (await credRes.json()) as { Code?: string; AccessKeyId?: string; SecretAccessKey?: string; Token?: string; Expiration?: string }
+    if (raw.Code && raw.Code !== "Success") return null
+    if (!raw.AccessKeyId || !raw.SecretAccessKey) return null
+    return {
+      AccessKeyId: raw.AccessKeyId,
+      SecretAccessKey: raw.SecretAccessKey,
+      ...(raw.Token ? { SessionToken: raw.Token } : {}),
+      ...(raw.Expiration ? { Expiration: raw.Expiration } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
+const hasSharedCredentialsFile = (): boolean => fileStamp(expandHome(process.env.AWS_SHARED_CREDENTIALS_FILE ?? "~/.aws/credentials")) !== "none"
 
 const cacheKey = (profile: string | undefined) => profile ?? ""
 
@@ -281,6 +360,7 @@ const runExportCredentials = async (profile: string | undefined, execFn: AwsExec
 /** Forget cached credentials for `profile` (e.g., after AWS refuses them as expired). */
 export const invalidateAwsCredentials = (profile?: string): void => {
   credentialCache.delete(cacheKey(profile))
+  imdsFailedUntil = 0
   try {
     rmSync(diskCredsPath(profile), { force: true })
   } catch {
@@ -289,13 +369,19 @@ export const invalidateAwsCredentials = (profile?: string): void => {
 }
 
 /**
- * Load AWS credentials in-process and on disk across short-lived CLI invocations. Custom `execFn`
- * callers bypass both caches so tests remain isolated.
+ * Load AWS credentials in-process and on disk across short-lived CLI invocations. On EC2 hosts
+ * without an explicit AWS profile, tries direct IMDSv2 HTTP before spawning the Python `aws` CLI.
+ * Custom `execFn` callers bypass caches so tests remain isolated.
  */
 export const exportAwsCredentials = async (
   profile?: string,
   execFn?: AwsExecFn,
-  options: { readonly now?: () => Date; readonly allowEnv?: boolean } = {},
+  options: {
+    readonly now?: () => Date
+    readonly allowEnv?: boolean
+    readonly imdsEndpoint?: string
+    readonly imdsFetch?: typeof fetch
+  } = {},
 ): Promise<AwsCredentials> => {
   const nowFn = options.now ?? (() => new Date())
   const now = nowFn()
@@ -307,7 +393,16 @@ export const exportAwsCredentials = async (
       ...(process.env.AWS_SESSION_TOKEN ? { SessionToken: process.env.AWS_SESSION_TOKEN } : {}),
     }
   }
+  const canTryImds =
+    !profile &&
+    !process.env.AWS_PROFILE &&
+    !process.env.AWS_WEB_IDENTITY_TOKEN_FILE &&
+    (options.imdsEndpoint !== undefined || (!execFn && now.getTime() >= imdsFailedUntil && isEc2Host() && !hasSharedCredentialsFile()))
   if (execFn) {
+    if (canTryImds) {
+      const imds = await fetchImdsCredentials({ endpoint: options.imdsEndpoint, fetchFn: options.imdsFetch })
+      if (imds && isFresh(imds, now)) return imds
+    }
     return runExportCredentials(profile, execFn)
   }
   const key = cacheKey(profile)
@@ -323,6 +418,14 @@ export const exportAwsCredentials = async (
   const loading = (async () => {
     const onDisk = readDiskCache<{ readonly creds?: AwsCredentials; readonly cachedAt?: number }>(diskPath)
     if (isFreshDiskCreds(onDisk, nowFn())) return onDisk.creds
+    if (canTryImds) {
+      const imds = await fetchImdsCredentials({ endpoint: options.imdsEndpoint, fetchFn: options.imdsFetch })
+      if (imds && isFresh(imds, nowFn())) {
+        writeDiskCache(diskPath, { creds: imds, cachedAt: nowFn().getTime() })
+        return imds
+      }
+      if (!options.imdsEndpoint) imdsFailedUntil = nowFn().getTime() + IMDS_RETRY_BACKOFF_MS
+    }
     const exported = await runExportCredentials(profile, runLocal)
     writeDiskCache(diskPath, { creds: exported, cachedAt: nowFn().getTime() })
     return exported

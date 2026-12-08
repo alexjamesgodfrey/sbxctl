@@ -16,8 +16,85 @@
  * Anything else is plain: a profile without a control plane, where one `sbx` does both.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks"
+
+/**
+ * Per-request execution context when `sbx serve` handles requests in-process.
+ * Stored in AsyncLocalStorage so concurrent requests never share or mutate `process.env`.
+ */
+export interface ServedRequestContext {
+  /** Unique token identifying this request's lock ownership scope in `core/shared.ts`. */
+  readonly scope: object
+  readonly served: boolean
+  readonly user?: string
+  readonly person?: PersonInfo
+  readonly admin?: boolean
+  readonly email?: string
+  readonly wakeFor?: string
+  readonly personSettings?: { readonly profile: string; readonly sections: Record<string, Record<string, unknown>> }
+  readonly teamSettings?: { readonly profile: string; readonly sections: Record<string, unknown> }
+  /** Optional sink for streaming boot milestones (`created`, `ssh:ready`, `t3:pair-url:...`, etc.). */
+  readonly onBootEvent?: (ev: string) => void
+  /** Optional per-request stream writers for in-process stdout/stderr capture. */
+  readonly stdout?: (chunk: string) => void
+  readonly stderr?: (chunk: string) => void
+}
+
+const requestContext = new AsyncLocalStorage<ServedRequestContext>()
+
+/** Active per-request context when running in-process under `sbx serve`, or undefined otherwise. */
+export const currentServedContext = (): ServedRequestContext | undefined => requestContext.getStore()
+
+/** Run `fn` inside an isolated per-request served context (never mutates `process.env`). */
+export const runWithServedContext = <A>(ctx: Omit<ServedRequestContext, "scope"> & { readonly scope?: object }, fn: () => A): A =>
+  requestContext.run({ ...ctx, scope: ctx.scope ?? {} }, fn)
+
+/**
+ * Emit a boot milestone event (`created`, `ssh:ready`, `t3:ready`, `t3:pair-url:...`, `overlay:ready`)
+ * to the active control-plane stream sink, if any. Never throws and never logs sensitive events.
+ */
+export const emitControlBootEvent = (ev: string): void => {
+  const sink = requestContext.getStore()?.onBootEvent
+  if (!sink || !ev) return
+  try {
+    sink(ev)
+  } catch {
+    // Sink failures must never abort a sandbox boot.
+  }
+}
+
+/** Run `fn` with a boot-event sink attached to the current AsyncLocalStorage context. */
+export const withControlBootEventSink = <A>(sink: (ev: string) => void, fn: () => A): A => {
+  const parent = requestContext.getStore()
+  if (parent) {
+    return requestContext.run({ ...parent, onBootEvent: sink }, fn)
+  }
+  return requestContext.run(
+    {
+      scope: {},
+      served: process.env.SBX_SERVED === "1",
+      ...(process.env.SBX_USER ? { user: process.env.SBX_USER } : {}),
+      ...(process.env.SBX_PERSON_ADMIN === "1" ? { admin: true } : {}),
+      ...(process.env.SBX_EMAIL ? { email: process.env.SBX_EMAIL } : {}),
+      ...(process.env[WAKE_FOR] ? { wakeFor: process.env[WAKE_FOR] } : {}),
+      onBootEvent: sink,
+    },
+    fn,
+  )
+}
+
 /** This `sbx` was started by a control plane to act for one person. */
-export const served = (): boolean => process.env.SBX_SERVED === "1"
+export const served = (): boolean => {
+  const ctx = requestContext.getStore()
+  return ctx ? ctx.served : process.env.SBX_SERVED === "1"
+}
+
+/** Whether the active served caller is an admin of the profile. */
+export const servedAdmin = (): boolean => {
+  const ctx = requestContext.getStore()
+  if (ctx) return ctx.served && ctx.admin === true
+  return process.env.SBX_SERVED === "1" && process.env.SBX_PERSON_ADMIN === "1"
+}
 
 /**
  * Whose sandboxes `wake --due` acts on, when a control plane runs it (control/server.ts): it runs
@@ -27,8 +104,18 @@ export const served = (): boolean => process.env.SBX_SERVED === "1"
 export const WAKE_FOR = "SBX_WAKE_FOR"
 export const WAKE_UNOWNED = "-"
 
+export const servedWakeFor = (): string | undefined => {
+  const ctx = requestContext.getStore()
+  if (ctx) return ctx.wakeFor
+  return process.env[WAKE_FOR] || undefined
+}
+
 /** For a served `sbx`: the email the person signed in to the control plane with, as the issuer verified it. */
-export const servedEmail = (): string | undefined => (served() ? process.env.SBX_EMAIL || undefined : undefined)
+export const servedEmail = (): string | undefined => {
+  const ctx = requestContext.getStore()
+  if (ctx) return ctx.served ? ctx.email || undefined : undefined
+  return served() ? process.env.SBX_EMAIL || undefined : undefined
+}
 
 /** SBX_CONTROL=off: use a profile's own provider even though it names a control plane (for
  * whoever holds the credentials: the people who run it). */
@@ -60,6 +147,8 @@ export const checkedPerson = (given: unknown): PersonInfo => {
 
 /** For a served `sbx`: the person it acts for, as their machine described them. */
 export const servedPerson = (): PersonInfo => {
+  const ctx = requestContext.getStore()
+  if (ctx) return ctx.served ? checkedPerson(ctx.person ?? {}) : {}
   if (!served()) return {}
   try {
     return checkedPerson(JSON.parse(process.env.SBX_PERSON ?? "{}"))
