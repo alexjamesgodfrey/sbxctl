@@ -121,7 +121,9 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
   /** Link a running sandbox to its maker's account, when the maker is the one bringing it up and it is not linked yet. */
   const link = async (ctx: SandboxContext, instance: Instance) => {
     if (account(ctx.sandbox.owner || undefined) !== account()) return
-    const email = emailOf(ctx)
+    // A schedule's wake runs as the maker with no sign-in of theirs to read an email from: the
+    // account this sandbox was linked to before is theirs still.
+    const email = emailOf(ctx) || (ctx.state.get() as Noted).email
     if (!email) return ctx.say(`s3: no S3 Connect account for ${account()}: [s3] accounts or a sign-in to the control plane names one`)
     const state = await ask(instance, "state")
     if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return

@@ -96,6 +96,20 @@ describe("the S3 Connect plugin", () => {
     expect(theirs.relay).toEqual([])
   })
 
+  test("a scheduled wake of someone known only by their sign-in links to the account the sandbox had before", async () => {
+    // No [s3] accounts entry and no s3.account: the email came from their sign-in, which a schedule's wake has none of.
+    const w = world(false, { accounts: {} })
+    Object.assign(w.state, { environmentId: "env-0", email: "signed-in@example.com" })
+    await w.plugin.afterBoot!({ ...w.ctx(account()), sandbox: { name: "api", owner: account(), unattended: true } } as unknown as SandboxContext, w.instance)
+    expect(w.relay[0]!.headers).toMatchObject({ "x-relay-link-for": "signed-in@example.com" })
+    expect(w.state).toMatchObject({ environmentId: "env-1", email: "signed-in@example.com" })
+    // With nothing to go by, it says so and links nothing.
+    const none = world(false, { accounts: {} })
+    await none.plugin.afterBoot!({ ...none.ctx(account()), sandbox: { name: "api", owner: account(), unattended: true } } as unknown as SandboxContext, none.instance)
+    expect(none.relay).toEqual([])
+    expect(none.said.join(" ")).toContain("no S3 Connect account")
+  })
+
   test("a sandbox whose T3 server is a new one takes the old server's link away, and keeps it in mind until the relay lets go", async () => {
     // What was noted of the server before: another environment than the one it is linked as now.
     const w = world()
