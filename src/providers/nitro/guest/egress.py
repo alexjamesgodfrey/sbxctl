@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import os
 import ssl
@@ -67,16 +68,24 @@ def ensure_ca(directory: str, ca_cert_pem: str | None, ca_key_pem: str | None, c
     return key_path, cert_path
 
 
-def certificate_for(directory: str, ca_key: str, ca_cert: str, host: str) -> tuple[str, str]:
-    safe = hashlib.sha256(host.encode()).hexdigest()[:24]
+def certificate_for_hosts(directory: str, ca_key: str, ca_cert: str, hosts: list[str]) -> tuple[str, str]:
+    unique = sorted({h.strip().lower() for h in hosts if h and h.strip()}) or ["localhost"]
+    safe = hashlib.sha256("\n".join(unique).encode()).hexdigest()[:24]
     key = os.path.join(directory, "certs", safe + ".key")
     cert = os.path.join(directory, "certs", safe + ".crt")
     if not (os.path.exists(key) and os.path.exists(cert)):
-        req = openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", key, "-subj", f"/CN={host[:60]}")
+        req = openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", key, "-subj", f"/CN={unique[0][:60]}")
+        sans: list[str] = []
+        for h in unique:
+            try:
+                ipaddress.ip_address(h)
+                sans.append(f"IP:{h}")
+            except ValueError:
+                sans.append(f"DNS:{h}")
         ext = os.path.join(directory, "certs", safe + ".ext")
         with open(ext, "w") as f:
             f.write(
-                f"subjectAltName=DNS:{host}\n"
+                f"subjectAltName={','.join(sans)}\n"
                 "basicConstraints=CA:FALSE\n"
                 "keyUsage=digitalSignature,keyEncipherment\n"
                 "extendedKeyUsage=serverAuth\n"
@@ -88,6 +97,10 @@ def certificate_for(directory: str, ca_key: str, ca_cert: str, host: str) -> tup
             f.write(signed)
         os.chmod(key, 0o600)
     return key, cert
+
+
+def certificate_for(directory: str, ca_key: str, ca_cert: str, host: str) -> tuple[str, str]:
+    return certificate_for_hosts(directory, ca_key, ca_cert, [host])
 
 
 # ---------------------------------------------------------------- HTTP framing
@@ -178,24 +191,13 @@ class EgressProxy:
         self.routes: dict[str, list[list[str]]] = {k.lower(): v for k, v in cfg.get("routes", {}).items()}
         directory = cfg.get("ca_dir") or tempfile.mkdtemp(prefix="sbx-nitro-ca-")
         ca_key, ca_cert = ensure_ca(directory, cfg.get("ca_cert"), cfg.get("ca_key"), cfg.get("ca_cert_out"))
-        self.contexts: dict[str, ssl.SSLContext] = {}
-        for host in self.routes:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.load_cert_chain(*reversed(certificate_for(directory, ca_key, ca_cert, host)))
-            ctx.set_alpn_protocols(["http/1.1"])
-            self.contexts[host] = ctx
+        key_path, cert_path = certificate_for_hosts(directory, ca_key, ca_cert, ["localhost", *self.routes.keys()])
         self.base = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        self.base.load_cert_chain(*reversed(certificate_for(directory, ca_key, ca_cert, "localhost")))
+        self.base.load_cert_chain(cert_path, key_path)
         self.base.set_alpn_protocols(["http/1.1"])
-        self.base.sni_callback = self._sni
+        self.contexts: dict[str, ssl.SSLContext] = {host: self.base for host in self.routes}
         self.upstream_ssl = ssl.create_default_context()
         self.upstream_ssl.set_alpn_protocols(["http/1.1"])
-
-    def _sni(self, sslobj: ssl.SSLObject, name: str | None, _ctx: ssl.SSLContext) -> None:
-        if name:
-            ctx = self.contexts.get(name.lower())
-            if ctx is not None:
-                sslobj.context = ctx
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         up_writer: asyncio.StreamWriter | None = None

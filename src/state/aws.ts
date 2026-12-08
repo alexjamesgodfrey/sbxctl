@@ -7,8 +7,8 @@
  *
  * On demand billing: a team's few dozen sandboxes cost nothing to speak of.
  */
-import { createHash, createHmac } from "node:crypto"
-import { run as runLocal, type RunResult } from "../core/host.ts"
+import { AwsExportError, exportAwsCredentials, invalidateAwsCredentials, signAwsRequest } from "../core/aws-sigv4.ts"
+import type { RunResult } from "../core/host.ts"
 import type { StateProvider } from "../core/state-provider.ts"
 import { signIn as signInHelp } from "../secrets/aws.ts"
 
@@ -36,8 +36,6 @@ export interface AwsStateOverrides {
 }
 
 const lastLine = (text: string) => text.trim().split("\n").pop()?.slice(0, 300).replace(/\.$/, "") ?? ""
-const sha256 = (data: string) => createHash("sha256").update(data).digest("hex")
-const hmac = (key: string | Buffer, data: string) => createHmac("sha256", key).update(data).digest()
 
 /** An AWS error by its short name: "ConditionalCheckFailedException". */
 class AwsError extends Error {
@@ -52,24 +50,30 @@ class AwsError extends Error {
 export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverrides = {}): StateProvider => {
   const table = options.table || "sbx-state"
   const region = options.region || "us-west-2"
-  const run = overrides.run ?? runLocal
+  const customRun = overrides.run
   const send = overrides.fetch ?? ((url, init) => fetch(url, init))
   const now = overrides.now ?? (() => new Date())
   const description = `DynamoDB table ${table} (${region})`
 
+  const formatExportError = (cause: unknown): Error => {
+    if (!(cause instanceof AwsExportError)) return cause instanceof Error ? cause : new Error(String(cause))
+    if (cause.timedOut) return new Error("the aws CLI did not answer within a minute")
+    if (cause.code === -1) return new Error(`it is reached with your AWS sign-in, through the aws CLI, which didn't start (${lastLine(cause.stderr) || "is it installed?"})`)
+    if (cause.code !== 0) return new Error(`${lastLine(cause.stderr) || `aws exited ${cause.code}`}. ${signInHelp(options.profile, cause.stderr)}`)
+    return new Error(`the aws CLI gave no credentials. ${signInHelp(options.profile)}`)
+  }
+
   let credentials: Promise<Credentials> | undefined
   const signIn = async (): Promise<Credentials> => {
-    const args = ["configure", "export-credentials", "--format", "process"]
-    const out = await run("aws", options.profile ? [...args, "--profile", options.profile] : args, { timeoutMs: 60_000 })
-    if (out.timedOut) throw new Error("the aws CLI did not answer within a minute")
-    if (out.code === -1) throw new Error(`it is reached with your AWS sign-in, through the aws CLI, which didn't start (${lastLine(out.stderr) || "is it installed?"})`)
-    if (out.code !== 0) throw new Error(`${lastLine(out.stderr) || `aws exited ${out.code}`}. ${signInHelp(options.profile, out.stderr)}`)
-    const found = JSON.parse(out.stdout) as Credentials
-    if (!found.AccessKeyId || !found.SecretAccessKey) throw new Error(`the aws CLI gave no credentials. ${signInHelp(options.profile)}`)
-    return found
+    try {
+      return await exportAwsCredentials(options.profile, customRun, { now, allowEnv: !customRun })
+    } catch (cause) {
+      throw formatExportError(cause)
+    }
   }
   /** This command's credentials, asked for again shortly before they run out. */
   const current = async (): Promise<Credentials> => {
+    if (!customRun) return signIn()
     if (credentials) {
       const known = await credentials.catch(() => undefined)
       if (known && (!known.Expiration || Date.parse(known.Expiration) - now().getTime() > 60_000)) return known
@@ -84,24 +88,22 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
     const creds = await current()
     const host = `dynamodb.${region}.amazonaws.com`
     const payload = JSON.stringify(body)
-    const stamp = now().toISOString().replace(/[-:]|\.\d{3}/g, "")
-    const day = stamp.slice(0, 8)
-    const headers: Record<string, string> = {
-      "content-type": "application/x-amz-json-1.0",
-      host,
-      "x-amz-date": stamp,
-      "x-amz-target": `DynamoDB_20120810.${action}`,
-      ...(creds.SessionToken ? { "x-amz-security-token": creds.SessionToken } : {}),
-    }
-    const names = Object.keys(headers).sort()
-    const canonical = ["POST", "/", "", ...names.map((name) => `${name}:${headers[name]}`), "", names.join(";"), sha256(payload)].join("\n")
-    const scope = `${day}/${region}/dynamodb/aws4_request`
-    const key = hmac(hmac(hmac(hmac(`AWS4${creds.SecretAccessKey}`, day), region), "dynamodb"), "aws4_request")
-    const signature = createHmac("sha256", key).update(["AWS4-HMAC-SHA256", stamp, scope, sha256(canonical)].join("\n")).digest("hex")
-    const authorization = `AWS4-HMAC-SHA256 Credential=${creds.AccessKeyId}/${scope}, SignedHeaders=${names.join(";")}, Signature=${signature}`
+    const { headers } = signAwsRequest({
+      method: "POST",
+      url: `https://${host}/`,
+      region,
+      service: "dynamodb",
+      credentials: creds,
+      headers: {
+        "content-type": "application/x-amz-json-1.0",
+        "x-amz-target": `DynamoDB_20120810.${action}`,
+      },
+      body: payload,
+      now: now(),
+    })
     let response: { status: number; text: () => Promise<string> }
     try {
-      response = await send(`https://${host}/`, { method: "POST", headers: { ...headers, authorization }, body: payload })
+      response = await send(`https://${host}/`, { method: "POST", headers, body: payload })
     } catch (cause) {
       throw new Error(`could not reach DynamoDB in ${region} (${cause instanceof Error ? cause.message : String(cause)})`)
     }
@@ -116,7 +118,10 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
     const type = String(parsed.__type ?? "").split("#").pop() || `HTTP ${response.status}`
     const message = String(parsed.message ?? parsed.Message ?? "").replace(/\.$/, "")
     // Credentials that ran out in the middle of a command: ask for them again next time.
-    if (/ExpiredToken|UnrecognizedClient|InvalidSignature/.test(type)) credentials = undefined
+    if (/ExpiredToken|UnrecognizedClient|InvalidSignature/.test(type)) {
+      if (customRun) credentials = undefined
+      else invalidateAwsCredentials(options.profile)
+    }
     throw new AwsError(type, message)
   }
 

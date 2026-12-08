@@ -12,7 +12,13 @@ if ! command -v sshd >/dev/null 2>&1; then
   { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server sudo acl; } >/var/log/ssh-install.log 2>&1 \
     || fail "installing openssh-server (see /var/log/ssh-install.log)"
 fi
-python3 -c 'import websockets' 2>/dev/null || pip install -q websockets >>/var/log/ssh-install.log 2>&1 || fail "installing the ssh relay"
+compgen -G '/usr/local/lib/python*/site-packages/websockets' >/dev/null || compgen -G '/usr/lib/python*/dist-packages/websockets' >/dev/null || python3 -c 'import websockets' 2>/dev/null || pip install -q websockets >>/var/log/ssh-install.log 2>&1 || fail "installing the ssh relay"
+# Start the relay as soon as websockets is available so Python import overlaps with sshd,
+# environment setup, and later boot steps; relay.py only dials 127.0.0.1:22 on client connect.
+(while [ ! -e /run/sbx/stopping ]; do
+   python3 /run/sbx/ssh/relay.py >>/var/log/ssh-relay.log 2>&1
+   [ -e /run/sbx/stopping ] || sleep 1
+ done) &
 getent group sbx >/dev/null || groupadd sbx
 mkdir -p /run/sshd /etc/ssh/sshd_config.d
 # Not the group's to write, whatever the umask above made it: sshd refuses to start otherwise.
@@ -76,31 +82,47 @@ fi
 # People's own sessions: sshd passes on no umask below 022, so theirs is set as a session opens.
 [ -f /etc/pam.d/sshd ] && ! grep -q 'pam_umask.so umask=002' /etc/pam.d/sshd && echo 'session optional pam_umask.so umask=002' >> /etc/pam.d/sshd
 
-(while [ ! -e /run/sbx/stopping ]; do
-   python3 /run/sbx/ssh/relay.py >>/var/log/ssh-relay.log 2>&1
-   [ -e /run/sbx/stopping ] || sleep 1
- done) &
-
-# Wait for the relay and run account setup in the background so heavy boot steps overlap;
-# runner.sh waits on /run/sbx/bg/*.pid before marking the sandbox ready.
+# Start account setup in parallel with relay startup and heavy boot steps so neither blocks the
+# other; runner.sh waits on /run/sbx/bg/*.pid before marking the sandbox ready.
 mkdir -p /run/sbx/bg
 (
-  for _ in $(seq 1 200); do (exec 3<>/dev/tcp/127.0.0.1/${SBX_SSH_RELAY_PORT:-2222}) 2>/dev/null && break; sleep 0.05; done
-  for _ in $(seq 1 100); do [ -e /run/sbx/boot-serial-done ] && break; sleep 0.05; done
+  has_person_d=0
+  for _f in /run/sbx/person.d/*.sh; do
+    [ -e "$_f" ] && { has_person_d=1; break; }
+  done
   init_user=""
   if [ -f /run/sbx/ssh/init-person ]; then
     IFS= read -r init_user < /run/sbx/ssh/init-person || init_user=""
     if [ -n "$init_user" ]; then
-      tail -n +2 /run/sbx/ssh/init-person | /run/sbx/ssh/person.sh "$init_user" >>/var/log/sbx-people.log 2>&1 || true
-      echo "ssh:ready" >> /run/sbx/events
+      if [ "$has_person_d" -eq 0 ]; then
+        tail -n +2 /run/sbx/ssh/init-person | /run/sbx/ssh/person.sh "$init_user" >>/var/log/sbx-people.log 2>&1 || true
+      else
+        tail -n +2 /run/sbx/ssh/init-person | /run/sbx/ssh/person.sh "$init_user" --account-only >>/var/log/sbx-people.log 2>&1 || true
+      fi
     fi
     rm -f /run/sbx/ssh/init-person
+  fi
+  if [ "$has_person_d" -eq 1 ]; then
+    i=0
+    while [ ! -e /run/sbx/boot-serial-done ] && [ "$i" -lt 1000 ]; do
+      i=$((i + 1))
+      sleep 0.01
+    done
+    if [ -n "$init_user" ]; then
+      /run/sbx/ssh/person.sh "$init_user" --refresh </dev/null >>/var/log/sbx-people.log 2>&1 || true
+    fi
   fi
   for person in $(getent group sbx | cut -d: -f4 | tr ',' ' '); do
     [ "$person" = "$init_user" ] && continue
     /run/sbx/ssh/person.sh "$person" --refresh </dev/null >>/var/log/sbx-people.log 2>&1 || true
   done
-  [ -z "$init_user" ] && echo "ssh:ready" >> /run/sbx/events
+  i=0
+  while [ "$i" -lt 1000 ]; do
+    (exec 3<>/dev/tcp/127.0.0.1/${SBX_SSH_RELAY_PORT:-2222}) 2>/dev/null && break
+    i=$((i + 1))
+    sleep 0.01
+  done
+  echo "ssh:ready" >> /run/sbx/events
 ) &
 echo $! > /run/sbx/bg/ssh.pid
 echo "[sbx] ssh on port ${SBX_SSH_RELAY_PORT:-2222}, through the provider's proxy"

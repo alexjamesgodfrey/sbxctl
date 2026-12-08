@@ -83,14 +83,14 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
       ? { awaitSidecars: attempt("sidecars", () => Promise.all(running.companions.map((name) => cluster.waitRunning(name, "a pod next to the sandbox"))).then(() => undefined)) }
       : {}),
     snapshot: attempt("snapshot", () => cluster.snapshot(running)),
+    stopAndSnapshot: attempt("snapshot", () => cluster.stopAndSnapshot(running)),
     terminate: attempt("stop", () => cluster.stop(running.pod)),
     // Legacy disk-backed sandboxes keep a standalone PVC that `destroy` removes; S3-backed ones
-    // use an ephemeral PVC that Kubernetes automatically deletes with the pod.
+    // use ephemeral disks that Kubernetes removes with the pod.
     ...(running.legacyDisk
       ? {
           destroy: attempt("remove", async () => {
-            await cluster.stop(running.pod)
-            await cluster.removeDisk(running.legacyDisk!)
+            await Promise.all([cluster.stop(running.pod), cluster.removeDisk(running.legacyDisk!)])
           }),
         }
       : {}),
@@ -111,6 +111,9 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     description: config.description,
     app: config.app,
     capabilities: CAPABILITIES,
+    supportsCompactWatch: true,
+    ephemeralConnectTokens: true,
+    noExitSnapshotOnTerminate: true,
     check: attempt("credentials", () => aws.accountId().then(() => undefined)),
     doctor: attempt("doctor", () => cluster.doctor()),
     create: (request, { announceBuild }) =>
@@ -120,6 +123,8 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
       }),
     buildImage: (spec, { announceBuild }) => attempt("build image", () => cluster.buildImage(spec, announceBuild)),
     find: (id) => attempt("find", () => cluster.find(id).then((running) => (running ? instance(running) : null))),
+    ...(cluster.listRunning ? { listRunning: attempt("list running", () => cluster.listRunning!()) } : {}),
+    ...(transport.execWs ? { directExec: (id: string, command: string, options) => attempt("exec", () => cluster.directExec(id, command, options)) } : {}),
     deleteSnapshot: (id) => attempt("remove", () => cluster.deleteSnapshot(id).then(() => undefined)),
     exitSnapshot: (id, { waitSeconds }) => attempt("exit", () => cluster.exitSnapshot(id, waitSeconds)),
     discardExitSnapshot: (id) => attempt("discard exit", () => cluster.discardExitSnapshot(id)),

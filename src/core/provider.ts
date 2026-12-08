@@ -44,6 +44,10 @@ export interface ProviderInstance {
   ) => Effect.Effect<{ readonly ok: boolean; readonly eof?: boolean; readonly error?: string }, SbxError>
   /** Snapshot the filesystem, with no expiry. Returns the snapshot's id. */
   readonly snapshot: Effect.Effect<string, SbxError>
+  /** Run guest stop steps and take the snapshot in one remote exec round trip when supported. */
+  readonly stopAndSnapshot?: Effect.Effect<string, SbxError>
+  /** Return the snapshot id when guest stop + `sync` already persisted the disk during sleep. */
+  readonly snapshotSynced?: Effect.Effect<string, SbxError>
   readonly terminate: Effect.Effect<void, SbxError>
   /**
    * Stop it and keep nothing of it: for a sandbox that is being removed. Only a provider whose
@@ -85,6 +89,12 @@ export interface SandboxProviderShape {
   readonly doctor?: Effect.Effect<ReadonlyArray<Finding>, SbxError>
   /** True if `create` supports `bootFromStdin` and instances implement `streamBoot`. */
   readonly supportsStdinBoot?: boolean
+  /** True when the provider's image includes python3 and exec supports streaming stdout, so upload + boot watching can share one exec (`uploadCompact(..., { watch: true })`). */
+  readonly supportsCompactWatch?: boolean
+  /** True when `connectToken` opens a process-bound transport (such as `kubectl port-forward`) that cannot be cached for another process. */
+  readonly ephemeralConnectTokens?: boolean
+  /** True when explicit `sleep` / `rm` skips leaving an exit snapshot in the background, so callers can omit `discardExitSnapshot` leftover lookups. */
+  readonly noExitSnapshotOnTerminate?: boolean
   readonly create: (request: CreateRequest, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<ProviderInstance, SbxError | NameInUse>
   /**
    * Capability `images`: build an image now, without starting anything from it, and say what the
@@ -96,6 +106,14 @@ export interface SandboxProviderShape {
   readonly buildImage?: (spec: ImageSpec, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<string, SbxError>
   /** A running instance by id, or null when it no longer runs. */
   readonly find: (id: string) => Effect.Effect<ProviderInstance | null, SbxError>
+  /** Return the set of currently running instance ids in a single provider call (`sbx ls`). */
+  readonly listRunning?: Effect.Effect<ReadonlySet<string>, SbxError>
+  /** Fast direct exec by instance id without a preflight `find` check; returns null to fall back to `needAwake`. */
+  readonly directExec?: (
+    id: string,
+    command: string,
+    options?: { readonly timeoutSeconds?: number; readonly stdin?: string; readonly onStdout?: (text: string) => void },
+  ) => Effect.Effect<ExecResult | null, SbxError>
   readonly deleteSnapshot: (id: string) => Effect.Effect<void, SbxError>
   /**
    * The snapshot an instance left when it stopped, kept without expiry like one from `snapshot`.

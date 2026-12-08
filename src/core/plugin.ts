@@ -393,6 +393,8 @@ export interface ProviderAccess {
   /** false: the provider lets an instance run until it is stopped, so `timeoutHours` limits
    * nothing. Left out or true: it stops an instance after `timeoutHours`. */
   readonly lifetimeLimit?: boolean
+  /** True when `connectToken` opens a process-bound transport that cannot be reused by a separate process. */
+  readonly ephemeralConnectTokens?: boolean
   /** Named secrets stored with the provider (capability `secrets`). */
   readonly hasSecret: (name: string) => Promise<boolean>
   readonly putSecret: (name: string, values: Readonly<Record<string, string>>) => Promise<void>
@@ -450,6 +452,8 @@ export interface SandboxInfo {
   /** true: made by a plugin's command to be thrown away (`CommandContext.scratch`). Nobody
    * connects to it, and only a few plugins take part in it. */
   readonly scratch?: boolean
+  /** true: an unattended background wake (`sbx wake --due`), where no caller is connecting from this machine. */
+  readonly unattended?: boolean
 }
 
 /** A plugin's own persistent data for one sandbox (a JSON object in the state database). */
@@ -493,6 +497,8 @@ export interface CommandContext extends ProfileContext {
   /** What the profile's image is built from when no plugin changes it (`startFrom`): sbxctl's
    * base, and every plugin's layers. */
   readonly imageSpec: () => ImageSpec
+  /** Sidecar image specs and whether egress proxy is used, computed in planning mode without minting credentials. */
+  readonly companionSpecs?: () => Promise<{ readonly sidecarImages: ReadonlyArray<ImageSpec>; readonly hasEgress: boolean }>
   /** Build an image now, without starting anything from it: what the provider calls it. Refused,
    * saying so, where the provider has no capability `images`. */
   readonly buildImage: (spec: ImageSpec) => Promise<string>

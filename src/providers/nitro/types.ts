@@ -136,7 +136,43 @@ export const resolveNitroOptions = (options: NitroOptions = {}): NitroConfig => 
 
 // ---------------------------------------------------------------- local commands
 
-/** Everything the provider does goes through local commands (`aws`, `kubectl`, `docker`): tests replace this. */
+export interface NitroFetchInit {
+  readonly method?: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly body?: string
+  readonly ca?: string
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
+}
+
+export interface NitroFetchResponse {
+  readonly status: number
+  readonly headers: { readonly get: (name: string) => string | null }
+  readonly text: () => Promise<string>
+  readonly body: ReadableStream<Uint8Array> | null
+}
+
+export type NitroFetch = (url: string, init?: NitroFetchInit) => Promise<NitroFetchResponse>
+
+export interface NitroExecWsOptions {
+  readonly headers?: Readonly<Record<string, string>>
+  readonly ca?: string
+  readonly stdin?: string
+  readonly timeoutMs?: number
+  readonly onStdout?: (text: string) => void
+}
+
+export interface NitroExecWsResult {
+  readonly code: number
+  readonly stdout: string
+  readonly stderr: string
+  readonly upgradeStatus?: number
+  readonly fallbackToKubectl?: boolean
+}
+
+export type NitroExecWs = (url: string, options?: NitroExecWsOptions) => Promise<NitroExecWsResult>
+
+/** Everything the provider does goes through local commands (`aws`, `kubectl`, `docker`) and HTTPS: tests replace this. */
 export interface NitroTransport {
   readonly exec: (
     command: string,
@@ -149,7 +185,192 @@ export interface NitroTransport {
    * running for as long as this process does, and never keeps it from ending.
    */
   readonly forward: (command: string, args: ReadonlyArray<string>) => Promise<number>
+  /** Optional HTTPS transport (used by defaultNitroTransport; omitted in legacy CLI-only test doubles). */
+  readonly fetch?: NitroFetch
+  /** Optional direct Kubernetes WebSocket exec transport (used by defaultNitroTransport). */
+  readonly execWs?: NitroExecWs
 }
+
+const nitroFetch: NitroFetch = (url, init = {}) => {
+  let signal = init.signal
+  if (init.timeoutMs !== undefined) {
+    const timed = AbortSignal.timeout(init.timeoutMs)
+    signal = signal ? AbortSignal.any([signal, timed]) : timed
+  }
+  const reqInit = {
+    ...(init.method ? { method: init.method } : {}),
+    ...(init.headers ? { headers: init.headers } : {}),
+    ...(init.body !== undefined ? { body: init.body } : {}),
+    ...(signal ? { signal } : {}),
+    ...(init.ca ? { tls: { ca: init.ca } } : {}),
+  } as RequestInit
+  return fetch(url, reqInit)
+}
+
+const WS_STDIN_CHUNK_BYTES = 32_768
+const WS_TEXT_ENCODER = new TextEncoder()
+
+const toBytes = (data: unknown): Uint8Array => {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data)
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+  if (typeof data === "string") return WS_TEXT_ENCODER.encode(data)
+  return new Uint8Array(0)
+}
+
+const nitroExecWs: NitroExecWs = (url, options = {}) =>
+  new Promise<NitroExecWsResult>((resolve) => {
+    let ws: WebSocket
+    try {
+      ws = new WebSocket(url, {
+        protocols: ["v5.channel.k8s.io", "v4.channel.k8s.io"],
+        ...(options.headers ? { headers: options.headers } : {}),
+        ...(options.ca ? { tls: { ca: options.ca } } : {}),
+      } as any)
+    } catch (cause) {
+      resolve({ code: 1, stdout: "", stderr: shortMessage(cause) })
+      return
+    }
+    ws.binaryType = "arraybuffer"
+
+    const outDecoder = new TextDecoder("utf-8", { fatal: false })
+    const errDecoder = new TextDecoder("utf-8", { fatal: false })
+    let stdout = ""
+    let stderr = ""
+    let exitCode: number | null = null
+    let upgradeStatus: number | undefined
+    let errorMsg = ""
+    let opened = false
+    let timedOut = false
+    let fallbackToKubectl = false
+    let settled = false
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined
+    let closeGraceTimer: ReturnType<typeof setTimeout> | undefined
+
+    const done = (override?: NitroExecWsResult) => {
+      if (settled) return
+      settled = true
+      if (timeoutTimer) clearTimeout(timeoutTimer)
+      if (closeGraceTimer) clearTimeout(closeGraceTimer)
+      if (override) {
+        resolve(override)
+        return
+      }
+      const outTail = outDecoder.decode()
+      if (outTail) {
+        stdout += outTail
+        options.onStdout?.(outTail)
+      }
+      const errTail = errDecoder.decode()
+      if (errTail) stderr += errTail
+      if (fallbackToKubectl) {
+        resolve({ code: -1, stdout: "", stderr: "", fallbackToKubectl: true })
+        return
+      }
+      const code = timedOut ? 124 : exitCode !== null ? exitCode : !opened || upgradeStatus !== undefined ? 1 : 0
+      const finalStderr = !stderr && code !== 0 && errorMsg ? errorMsg : stderr
+      resolve({
+        code,
+        stdout,
+        stderr: finalStderr,
+        ...(upgradeStatus !== undefined ? { upgradeStatus } : {}),
+      })
+    }
+
+    if (options.timeoutMs !== undefined) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true
+        errorMsg ||= `timed out after ${Math.round(options.timeoutMs! / 1000)}s`
+        try {
+          ws.close()
+        } catch {
+          // ignore
+        }
+        closeGraceTimer = setTimeout(() => done(), 150)
+        closeGraceTimer.unref?.()
+      }, options.timeoutMs)
+      timeoutTimer.unref?.()
+    }
+
+    ws.onopen = () => {
+      opened = true
+      if (options.stdin === undefined) return
+      if (ws.protocol !== "v5.channel.k8s.io") {
+        fallbackToKubectl = true
+        try {
+          ws.close()
+        } catch {
+          done()
+        }
+        return
+      }
+      const bytes = WS_TEXT_ENCODER.encode(options.stdin)
+      for (let offset = 0; offset < bytes.length; offset += WS_STDIN_CHUNK_BYTES) {
+        const end = Math.min(bytes.length, offset + WS_STDIN_CHUNK_BYTES)
+        const frame = new Uint8Array(1 + end - offset)
+        frame[0] = 0
+        frame.set(bytes.subarray(offset, end), 1)
+        ws.send(frame)
+      }
+      // v5.channel.k8s.io channel 255 byte 0 closes stdin cleanly (EOF).
+      ws.send(new Uint8Array([255, 0]))
+    }
+
+    ws.onmessage = (ev) => {
+      const frame = toBytes(ev.data)
+      if (frame.length < 1) return
+      const channel = frame[0]
+      const body = frame.subarray(1)
+      if (channel === 1) {
+        if (body.length === 0) return
+        const chunk = outDecoder.decode(body, { stream: true })
+        if (chunk) {
+          stdout += chunk
+          options.onStdout?.(chunk)
+        }
+      } else if (channel === 2) {
+        if (body.length === 0) return
+        const chunk = errDecoder.decode(body, { stream: true })
+        if (chunk) stderr += chunk
+      } else if (channel === 3) {
+        const raw = new TextDecoder().decode(body)
+        try {
+          const parsed = JSON.parse(raw) as {
+            status?: string
+            reason?: string
+            message?: string
+            details?: { causes?: ReadonlyArray<{ reason?: string; message?: string }> }
+          }
+          if (parsed.status === "Success") {
+            exitCode = 0
+          } else {
+            const cause = parsed.details?.causes?.find((c) => c.reason === "ExitCode")
+            const parsedCode = cause?.message !== undefined ? Number(cause.message) : NaN
+            exitCode = Number.isInteger(parsedCode) && parsedCode >= 0 ? parsedCode : 1
+            if (parsed.reason !== "NonZeroExitCode" && parsed.message) {
+              errorMsg ||= parsed.message
+            }
+          }
+        } catch {
+          exitCode = 1
+          if (raw.trim()) errorMsg ||= raw.trim()
+        }
+      }
+    }
+
+    ws.onerror = (ev: any) => {
+      const msg = String(ev?.message ?? ev?.error?.message ?? ev?.error ?? "")
+      const match = /Expected 101 status code:\s*(\d+)/i.exec(msg)
+      if (match) upgradeStatus = Number(match[1])
+      if (msg) errorMsg ||= msg
+    }
+
+    ws.onclose = (ev) => {
+      if (!opened && upgradeStatus === undefined && exitCode === null && !ev.wasClean && !errorMsg) {
+        errorMsg = ev.reason || `websocket closed (${ev.code})`
+      }
+      done()
+    }
+  })
 
 let forwards = 0
 const forward = async (command: string, args: ReadonlyArray<string>): Promise<number> => {
@@ -183,7 +404,7 @@ const forward = async (command: string, args: ReadonlyArray<string>): Promise<nu
   }
 }
 
-export const defaultNitroTransport: NitroTransport = { exec: (command, args, options) => run(command, args, options), sleep, forward }
+export const defaultNitroTransport: NitroTransport = { exec: (command, args, options) => run(command, args, options), sleep, forward, fetch: nitroFetch, execWs: nitroExecWs }
 
 // ---------------------------------------------------------------- ids
 

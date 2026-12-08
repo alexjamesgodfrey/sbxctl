@@ -115,7 +115,8 @@ export const uploadCompact = (files: ReadonlyMap<string, { content: string; mode
       "printf '__SBX_UPLOADED__\\n'",
       "set +e",
       "last=''; ev_n=0",
-      "for _ in $(seq 1 600); do",
+      "i=0",
+      'while [ "$i" -lt 9000 ]; do',
       "  if [ -f /run/sbx/events ]; then",
       "    ev_i=0",
       '    while IFS= read -r ev || [ -n "$ev" ]; do',
@@ -126,13 +127,19 @@ export const uploadCompact = (files: ReadonlyMap<string, { content: string; mode
       "      ev_i=$((ev_i + 1))",
       "    done < /run/sbx/events",
       "  fi",
+      "  if [ -s /run/sbx/t3-pair-url ]; then",
+      '    _p=""; { IFS= read -r _p < /run/sbx/t3-pair-url || true; } 2>/dev/null',
+      "    rm -f /run/sbx/t3-pair-url",
+      '    if [ -n "$_p" ]; then printf \'E:t3:pair-url:%s\\n\' "$_p"; fi',
+      "  fi",
       '  s=""; if [ -f /run/sbx/state ]; then { IFS= read -r s < /run/sbx/state || true; } 2>/dev/null; fi',
       '  if [ -n "$s" ] && [ "$s" != "$last" ]; then',
       "    printf 'S:%s\\n' \"$s\"",
       '    last="$s"',
       "  fi",
       '  if [ "$s" = ready ] || [ "${s#failed}" != "$s" ]; then exit 0; fi',
-      "  sleep 0.05",
+      "  i=$((i + 1))",
+      "  sleep 0.01",
       "done",
     )
   }
@@ -143,7 +150,7 @@ export const uploadCompact = (files: ReadonlyMap<string, { content: string; mode
  * The per-boot flag keeps a leftover from an earlier boot from starting things early. */
 export const waitThenBoot = (bootId: string) => [
   "bash", "-c",
-  `mkdir -p /run/sbx; _w=""; for _p in /opt/t3/runtime/versions/*/t3; do [ -r "$_p" ] && _w="$_p"; done; if [ -z "$_w" ]; then for _p in /root/.t3/runtime/versions/*/t3; do [ -r "$_p" ] && _w="$_p"; done; fi; [ -n "$_w" ] && (python3 -c 'import os,sys,concurrent.futures as cf\np=sys.argv[1]; sz=os.path.getsize(p); fd=os.open(p,os.O_RDONLY); c=4<<20\nwith cf.ThreadPoolExecutor(16) as ex: list(ex.map(lambda o: os.pread(fd,min(c,sz-o),o), range(0,sz,c)))\nos.close(fd)' "$_w" </dev/null >/dev/null 2>&1 &); while [ ! -e /run/sbx/go-${bootId} ]; do sleep 0.05; done; exec bash /run/sbx/boot.sh`,
+  `mkdir -p /run/sbx; _w=""; for _p in /opt/t3/runtime/versions/*/t3; do [ -r "$_p" ] && _w="$_p"; done; if [ -z "$_w" ]; then for _p in /root/.t3/runtime/versions/*/t3; do [ -r "$_p" ] && _w="$_p"; done; fi; [ -n "$_w" ] && (python3 -c 'import os,sys,concurrent.futures as cf\np=sys.argv[1]; sz=os.path.getsize(p); fd=os.open(p,os.O_RDONLY); c=4<<20\nwith cf.ThreadPoolExecutor(16) as ex: list(ex.map(lambda o: os.pread(fd,min(c,sz-o),o), range(0,sz,c)))\nos.close(fd)' "$_w" </dev/null >/dev/null 2>&1 &); while [ ! -e /run/sbx/go-${bootId} ]; do sleep 0.01; done; exec bash /run/sbx/boot.sh`,
 ]
 
 /** PID 1 command for stdin-capable providers: pre-warms T3 binary in parallel with reading the

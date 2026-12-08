@@ -206,6 +206,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         app: provider.app,
         capabilities: provider.capabilities,
         lifetimeLimit: provider.lifetimeLimit !== false,
+        ...(provider.ephemeralConnectTokens ? { ephemeralConnectTokens: true } : {}),
         hasSecret: (name) => promise(provider.hasSecret(name)),
         putSecret: (name, values) => promise(provider.putSecret(name, values)),
         readSecret: (name) => promise(provider.readSecret(name)),
@@ -283,10 +284,21 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     // ------------------------------------------------------------ helpers
 
-    const info = (sandbox: Sandbox, firstBoot: boolean): SandboxInfo => {
+    const info = (sandbox: Sandbox, firstBoot: boolean, unattended = false): SandboxInfo => {
       const repos = sandbox.repo ? [repoDirname(sandbox.workdir)] : []
       for (const r of settings.repos) if (!repos.includes(repoDirname(repoUrl(r)))) repos.push(repoDirname(repoUrl(r)))
-      return { name: sandbox.name, repo: sandbox.repo, branch: sandbox.branch, workdir: sandbox.workdir, repos, firstBoot, kind: sandbox.kind, owner: sandbox.owner, ...(scratchOf(sandbox) ? { scratch: true } : {}) }
+      return {
+        name: sandbox.name,
+        repo: sandbox.repo,
+        branch: sandbox.branch,
+        workdir: sandbox.workdir,
+        repos,
+        firstBoot,
+        kind: sandbox.kind,
+        owner: sandbox.owner,
+        ...(scratchOf(sandbox) ? { scratch: true } : {}),
+        ...(unattended ? { unattended: true } : {}),
+      }
     }
     /** The plugin a sandbox was made for by `CommandContext.scratch`; null for one people use. */
     const scratchOf = (sandbox: Sandbox): string | null => {
@@ -300,9 +312,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      */
     const takesPart = (by: string | null) => (plugin: SandboxPlugin) => by === null || plugin.id === "base" || plugin.kind === "credential" || plugin.id === by
     const partOf = (sandbox: Sandbox) => takesPart(scratchOf(sandbox))
-    const wctx = (plugin: SandboxPlugin, sandbox: Sandbox, flags: { firstBoot?: boolean; planning?: boolean } = {}): SandboxContext => ({
+    const wctx = (plugin: SandboxPlugin, sandbox: Sandbox, flags: { firstBoot?: boolean; planning?: boolean; unattended?: boolean } = {}): SandboxContext => ({
       ...pctx,
-      sandbox: info(sandbox, flags.firstBoot ?? false),
+      sandbox: info(sandbox, flags.firstBoot ?? false, flags.unattended ?? false),
       state: store.plugin(sandbox.name, plugin.id),
       local: store.local(sandbox.name, plugin.id),
       planning: flags.planning ?? false,
@@ -366,7 +378,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       return spec
     })
 
-    const sandboxSpec = (sandbox: Sandbox, flags: { firstBoot: boolean; planning: boolean }) =>
+    const sandboxSpec = (sandbox: Sandbox, flags: { firstBoot: boolean; planning: boolean; unattended?: boolean }) =>
       Effect.gen(function* () {
         let spec: SandboxSpec = { env: CORE_ENV, egress: [], sidecars: [], ...(settings.runtime ? { runtime: settings.runtime } : {}) }
         const parts = yield* each((p) => p.sandbox && lift(p.id, () => p.sandbox!(wctx(p, sandbox, flags))))
@@ -411,7 +423,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         }
       })
 
-    const guestBundle = (sandbox: Sandbox, flags: { firstBoot: boolean; planning: boolean }) =>
+    const guestBundle = (sandbox: Sandbox, flags: { firstBoot: boolean; planning: boolean; unattended?: boolean }) =>
       Effect.gen(function* () {
         const part = partOf(sandbox)
         const parts = yield* each((p) => (part(p) && p.guest ? lift(p.id, () => p.guest!(wctx(p, sandbox, flags))) : undefined))
@@ -749,7 +761,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
         const t0 = Date.now()
         const firstBoot = sandbox.snapshotId === null
-        const flags = { firstBoot, planning: false }
+        const flags = { firstBoot, planning: false, unattended: Boolean(options.unattended) }
         const from = !firstBoot ? undefined : (options.scratch?.image ?? (yield* startSpec))
         const [spec, bundle] = yield* Effect.all([sandboxSpec(sandbox, flags), guestBundle(sandbox, flags)], { concurrency: 2 })
         const bootId = randomBytes(6).toString("hex")
@@ -825,7 +837,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 if (streamed.eof) {
                   yield* waitReady(instance, 600, { last, onEvent: dispatchEvent })
                 }
-              } else if (provider.name === "modal") {
+              } else if (provider.supportsCompactWatch || provider.name === "modal") {
                 let uploaded = false
                 let last = ""
                 const stream = lineStreamer((line) => {
@@ -1009,15 +1021,24 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const part = partOf(sandbox)
         yield* eachSoft("before sleep", (p) => (part(p) && p.beforeSleep ? lift(p.id, () => p.beforeSleep!(wctx(p, sandbox), handle(instance))) : undefined))
         const t1 = Date.now()
-        // Stopping cleanly is best effort. If it can't be confirmed (the connection dropped, e.g.
-        // because this machine slept mid-way), the snapshot is still taken: an instance must never
-        // be left running with its services half-stopped.
-        yield* instance.exec("[ -x /run/sbx/stop.sh ] && /run/sbx/stop.sh; rm -rf /run/sbx/*", { timeoutSeconds: 180 }).pipe(
-          Effect.catch((e) => Effect.sync(() => say(`warning: couldn't confirm a clean stop (${e.message}); snapshotting anyway`))),
-        )
-        const t2 = Date.now()
-        yield* sharing.holding(name)
-        const taken = yield* instance.snapshot.pipe(Effect.result)
+        let t2 = t1
+        const taken = yield* (instance.stopAndSnapshot
+          ? Effect.gen(function* () {
+              yield* sharing.holding(name)
+              return yield* instance.stopAndSnapshot!.pipe(Effect.result)
+            })
+          : Effect.gen(function* () {
+              // Stopping cleanly is best effort. If it can't be confirmed (the connection dropped, e.g.
+              // because this machine slept mid-way), the snapshot is still taken: an instance must never
+              // be left running with its services half-stopped.
+              const stopRes = yield* instance
+                .exec("[ -x /run/sbx/stop.sh ] && /run/sbx/stop.sh; rm -rf /run/sbx/*", { timeoutSeconds: 180 })
+                .pipe(Effect.catch((e) => Effect.sync(() => (say(`warning: couldn't confirm a clean stop (${e.message}); snapshotting anyway`), null))))
+              t2 = Date.now()
+              yield* sharing.holding(name)
+              const stopConfirmed = stopRes !== null && stopRes.code === 0 && stopRes.stdout.split(/\r?\n/).some((line) => line.trim() === "stopped")
+              return yield* (stopConfirmed && instance.snapshotSynced ? instance.snapshotSynced : instance.snapshot).pipe(Effect.result)
+            }))
         if (taken._tag === "Failure") {
           // It may have put itself to sleep in the meantime, which is just as good.
           if (yield* instance.alive.pipe(Effect.catch(() => Effect.succeed(true)))) return yield* taken.failure
@@ -1031,7 +1052,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const older = keep(sandbox, snapshot)
         yield* instance.terminate
         store.update(name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
-        notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), instance.id] })
+        if (!provider.noExitSnapshotOnTerminate) {
+          notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), instance.id] })
+        }
         yield* prune(name, older)
         const parts = { "before sleep": t1 - t0, stopping: t2 - t1, snapshot: t3 - t2 }
         const detail = Object.entries(parts).filter(([, ms]) => ms >= 3000).map(([k, ms]) => `${k} ${Math.round(ms / 1000)}s`).join(", ")
@@ -1067,8 +1090,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           yield* sharing.holding(name)
           // Where the instance is its own snapshot, stopping it would leave it behind.
           yield* options.keepSnapshot || !instance.destroy ? instance.terminate : instance.destroy
-          // The provider snapshots it on the way out all the same: wait briefly for that, to delete it.
-          yield* Effect.ignore(provider.discardExitSnapshot(instance.id).pipe(Effect.retry({ times: 6, schedule: Schedule.spaced("3 seconds") })))
+          // Providers that snapshot on terminate leave an exit snapshot to discard.
+          if (!provider.noExitSnapshotOnTerminate) {
+            yield* Effect.ignore(provider.discardExitSnapshot(instance.id).pipe(Effect.retry({ times: 6, schedule: Schedule.spaced("3 seconds") })))
+          }
         }
         yield* sharing.holding(name)
         if (!options.keepSnapshot) {
@@ -1210,13 +1235,28 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     const exec = (name: string, command: string, options: ExecOptions = {}): Effect.Effect<ExecResult, SbxError> =>
       Effect.gen(function* () {
-        const instance = yield* needAwake(yield* need(name))
+        const sandbox = yield* need(name)
         const full = options.cwd !== undefined ? `cd ${sq(options.cwd)} || exit $?\n${command}` : command
-        return yield* instance.exec(full, {
+        let streamed = false
+        const execOpts = {
           timeoutSeconds: options.timeoutSeconds ?? 600,
           ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
-          ...(options.onStdout ? { onStdout: options.onStdout } : {}),
-        })
+          ...(options.onStdout
+            ? {
+                onStdout: (chunk: string) => {
+                  if (chunk) streamed = true
+                  options.onStdout!(chunk)
+                },
+              }
+            : {}),
+        }
+        const direct =
+          sandbox.status === "awake" && sandbox.instanceId && provider.directExec
+            ? yield* provider.directExec(sandbox.instanceId, full, execOpts).pipe(
+                Effect.catch((e) => (streamed ? Effect.fail(e) : Effect.succeed(null))),
+              )
+            : null
+        return direct ?? (yield* (yield* needAwake(sandbox)).exec(full, execOpts))
       })
 
     const run = (name: string, command: string, options: RunOptions = {}) =>
@@ -1256,8 +1296,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       // A teammate may have woken a sandbox this machine never saw.
       yield* sync
       const awake = store.all().filter((s) => s.status === "awake" && s.profile === profile.name && !madeElsewhere(s))
+      if (!awake.length) return
+      const liveIds = provider.listRunning ? yield* provider.listRunning.pipe(Effect.catch(() => Effect.succeed(null))) : null
+      const missing = liveIds ? awake.filter((s) => !s.instanceId || !liveIds.has(s.instanceId)) : awake
+      if (!missing.length) return
       yield* Effect.forEach(
-        awake,
+        missing,
         (listed) =>
           sharing
             .exclusive(
@@ -1265,7 +1309,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               "checking on",
               Effect.gen(function* () {
                 const sandbox = store.get(listed.name)
-                if (sandbox?.status === "awake" && !(yield* running(sandbox))) yield* Effect.ignore(settle(sandbox, 0))
+                if (sandbox?.status === "awake" && !(liveIds && sandbox.instanceId && liveIds.has(sandbox.instanceId)) && !(yield* running(sandbox))) {
+                  yield* Effect.ignore(settle(sandbox, 0))
+                }
               }),
               { skipIfBusy: true },
             )
@@ -1563,6 +1609,20 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           }),
         ),
       imageSpec,
+      companionSpecs: () =>
+        promise(
+          Effect.gen(function* () {
+            const chosen = settings.repo
+            const repo = chosen ? repoUrl(chosen) : null
+            const dummy: Sandbox = {
+              name: "reserve", profile: profile.name, repo, branch: null, workdir: `/work/${repoDirname(repo)}`, status: "new",
+              instanceId: null, snapshotId: null, snapshotHistory: [], createdAt: 0, wokeAt: null, sleptAt: null, plugins: {},
+              kind: "dev", owner: me(), rev: 0,
+            }
+            const spec = yield* sandboxSpec(dummy, { firstBoot: true, planning: true })
+            return { sidecarImages: spec.sidecars.map((s) => s.image), hasEgress: spec.egress.length > 0 }
+          }),
+        ),
       buildImage: (spec) => promise(canPrebuild ? provider.buildImage!(spec, { announceBuild: say }) : Effect.fail(noImages())),
       scratch: (options, use) =>
         promise(

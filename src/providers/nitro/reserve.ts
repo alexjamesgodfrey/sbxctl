@@ -20,7 +20,8 @@ import type { ImageSpec, PluginCommand } from "../../core/plugin.ts"
 import { SbxError } from "../../core/provider.ts"
 import { me } from "../../core/shared.ts"
 import type { Cluster } from "./cluster.ts"
-import type { ImageBuilder } from "./images.ts"
+import { imageHash, type ImageBuilder } from "./images.ts"
+import type { WatchEvent } from "./k8s.ts"
 import type { NitroConfig, NitroTransport } from "./types.ts"
 
 type KubeObject = Record<string, any>
@@ -35,6 +36,8 @@ const BESIDE = { cpuMilli: 500, memoryMiB: 1024 }
 /** For room without the profile's image (`--no-image`): the one the egress proxy runs, which the cluster pulls anyway. */
 const SMALL_IMAGE = "public.ecr.aws/docker/library/python:3.12-slim-bookworm"
 const TTL = { usual: 30 * 60, least: 60, most: 12 * 3600 }
+/** Trap TERM/INT on the hold container so Kubernetes preemption ends it right away without waiting for SIGKILL. */
+export const HOLD_COMMAND = ["sh", "-c", "trap 'exit 0' TERM INT; sleep infinity & wait $!"] as const
 
 const fail = (message: string) => new SbxError({ message })
 const lastLine = (text: string) => text.trim().split("\n").pop() ?? ""
@@ -81,11 +84,9 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
 
   /** The profile's slots that still hold room. One that ended (its time came) holds none: it is removed here. */
   const slots = async (profile: string): Promise<KubeObject[]> => {
-    const listed = await cluster.kubectl(["get", "pod", "-l", mine(profile), "-o", "json"])
-    if (listed.code !== 0) throw fail(`looking at what is held on ${config.description}: ${lastLine(listed.stderr) || `kubectl exit ${listed.code}`}`)
-    const all = ((JSON.parse(listed.stdout) as { items?: KubeObject[] }).items ?? []).filter((pod) => !pod.metadata?.deletionTimestamp)
+    const all = (await cluster.listPods(mine(profile))).filter((pod) => !pod.metadata?.deletionTimestamp)
     const over = all.filter((pod) => pod.status?.phase === "Succeeded" || pod.status?.phase === "Failed")
-    if (over.length) await cluster.kubectl(["delete", "pod", ...over.map((pod) => String(pod.metadata.name)), "--ignore-not-found", "--wait=false"])
+    if (over.length) await cluster.deletePodsByNames(over.map((pod) => String(pod.metadata.name)))
     return all.filter((pod) => !over.includes(pod))
   }
 
@@ -114,7 +115,15 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
   /** Hold room for `count` sandboxes of `cpu` and `memoryMiB`, until `seconds` from now at the latest. */
   const reserve = async (
     profile: string,
-    request: { readonly count: number; readonly seconds: number; readonly cpu: number; readonly memoryMiB: number; readonly image?: ImageSpec },
+    request: {
+      readonly count: number
+      readonly seconds: number
+      readonly cpu: number
+      readonly memoryMiB: number
+      readonly image?: ImageSpec
+      readonly warmImages?: ReadonlyArray<ImageSpec>
+      readonly hasEgress?: boolean
+    },
     announce: (message: string) => void,
   ): Promise<Reservation> => {
     const held = (await slots(profile)).length
@@ -124,10 +133,31 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
       )
     }
     const arch = config.platform.split("/")[1]!
-    const image = request.image ? await images.ensure(request.image, `linux/${arch}`, announce) : SMALL_IMAGE
+    const platform = `linux/${arch}`
+    let image = SMALL_IMAGE
+    let initImages: string[] = []
+    if (request.image) {
+      const uniqueWarm = new Map<string, ImageSpec>()
+      for (const warm of request.warmImages ?? []) {
+        const hash = imageHash(warm, platform)
+        if (!uniqueWarm.has(hash)) uniqueWarm.set(hash, warm)
+      }
+      const [mainUri, ...warmUris] = await Promise.all([
+        images.ensure(request.image, platform, announce),
+        ...[...uniqueWarm.values()].map((spec) => images.ensure(spec, platform, announce)),
+      ])
+      image = mainUri!
+      initImages = [...new Set([...warmUris, ...(request.hasEgress ? [SMALL_IMAGE] : [])])].filter((uri) => uri !== image)
+    }
     const id = randomBytes(3).toString("hex")
     const expires = new Date(Date.now() + request.seconds * 1000).toISOString()
     const asked = { cpu: `${Math.round(request.cpu * 1000) + BESIDE.cpuMilli}m`, memory: `${request.memoryMiB + BESIDE.memoryMiB}Mi` }
+    const initContainers = initImages.map((img, idx) => ({
+      name: `warm-${idx + 1}`,
+      image: img,
+      command: ["true"],
+      resources: { requests: { cpu: "50m", memory: "64Mi" }, limits: { cpu: "50m", memory: "64Mi" } },
+    }))
     const pods = Array.from({ length: request.count }, (_, i): KubeObject => ({
       apiVersion: "v1",
       kind: "Pod",
@@ -145,9 +175,11 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
         priorityClassName: config.reservePriorityClass,
         restartPolicy: "Never",
         automountServiceAccountToken: false,
+        enableServiceLinks: false,
         terminationGracePeriodSeconds: 1,
         activeDeadlineSeconds: request.seconds,
-        containers: [{ name: "hold", image, command: ["sleep", "infinity"], resources: { requests: asked, limits: asked } }],
+        ...(initContainers.length ? { initContainers } : {}),
+        containers: [{ name: "hold", image, command: [...HOLD_COMMAND], resources: { requests: asked, limits: asked } }],
       },
     }))
     try {
@@ -165,6 +197,51 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
   /** Wait until every slot of a reservation that is still held is on a node, with its image. */
   const wait = async (profile: string, id: string, say: (message: string) => void, timeoutMs = 900_000): Promise<Reservation | null> => {
     let said = -1
+    if (cluster.watchPods) {
+      const selector = `${mine(profile)},${RESERVATION}=${id}`
+      const pods = new Map<string, KubeObject>()
+      let result: Reservation | null = null
+      let done = false
+      const track = (pod: KubeObject) => {
+        const name = String(pod.metadata?.name ?? "")
+        if (!name) return
+        if (pod.metadata?.deletionTimestamp || pod.status?.phase === "Succeeded" || pod.status?.phase === "Failed") {
+          pods.delete(name)
+        } else {
+          pods.set(name, pod)
+        }
+      }
+      const evaluate = (): boolean | undefined => {
+        const now = reservations([...pods.values()]).find((r) => r.id === id) ?? null
+        result = now
+        if (!now || now.ready === now.slots) {
+          done = true
+          return true
+        }
+        if (now.ready !== said) say(`${now.ready} of ${now.slots} ready: the rest wait for a node, or for the image on it`)
+        said = now.ready
+        return undefined
+      }
+      await cluster.watchPods(
+        selector,
+        (ev: WatchEvent) => {
+          if (ev.type === "INITIAL") {
+            pods.clear()
+            for (const item of ev.items) track(item)
+          } else if (ev.type === "DELETED") {
+            pods.delete(String(ev.object.metadata?.name ?? ""))
+          } else {
+            track(ev.object)
+          }
+          return evaluate()
+        },
+        timeoutMs,
+      )
+      if (done) return result
+      const remaining = (result as Reservation | null)?.slots ?? 0
+      const ready = (result as Reservation | null)?.ready ?? 0
+      throw fail(`${remaining - ready} of reservation ${id}'s slots were not ready after ${Math.round(timeoutMs / 60_000)} minutes: kubectl -n ${config.namespace} describe pod -l ${RESERVATION}=${id}`)
+    }
     for (const deadline = Date.now() + timeoutMs; ; await transport.sleep(3000)) {
       const now = reservations(await slots(profile)).find((r) => r.id === id) ?? null
       if (!now || now.ready === now.slots) return now
@@ -184,12 +261,13 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
     const unknown = going.filter((r): r is string => typeof r === "string")
     if (unknown.length) throw fail(`profile ${profile} holds no reservation ${unknown.join(", ")}${held.length ? ` (it holds ${held.map((r) => r.id).join(", ")})` : " (it holds none)"}`)
     const found = going as Reservation[]
-    for (const r of found) {
-      // Until they are gone: room that is still being given back looks taken to whatever is made
-      // next, and the cluster would bring a node for it that nobody needs.
-      const gone = await cluster.kubectl(["delete", "pod", "-l", `${mine(profile)},${RESERVATION}=${r.id}`, "--ignore-not-found", "--wait=true", "--timeout=120s"], { timeoutMs: 140_000 })
-      if (gone.code !== 0) throw fail(`letting reservation ${r.id} go: ${lastLine(gone.stderr) || `kubectl exit ${gone.code}`}`)
-    }
+    await Promise.all(
+      found.map((r) =>
+        // Until they are gone: room that is still being given back looks taken to whatever is made
+        // next, and the cluster would bring a node for it that nobody needs.
+        cluster.deletePodsBySelector(`letting reservation ${r.id} go`, `${mine(profile)},${RESERVATION}=${r.id}`, 120),
+      ),
+    )
     return found
   }
 
@@ -223,7 +301,19 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
       if (typeof values.count !== "string" || !Number.isInteger(count) || count < 1) throw new Error(`${usage}: --count is how many sandboxes to hold room for, 1 or more`)
       const seconds = ttlSeconds(values.ttl as string | undefined)
       const { cpu, memoryMiB } = ctx.settings
-      let made = await held.reserve(ctx.profile.name, { count, seconds, cpu, memoryMiB, ...(values["no-image"] === true ? {} : { image: ctx.imageSpec() }) }, ctx.say)
+      const noImage = values["no-image"] === true
+      const companions = noImage ? undefined : await ctx.companionSpecs?.().catch(() => undefined)
+      let made = await held.reserve(
+        ctx.profile.name,
+        {
+          count,
+          seconds,
+          cpu,
+          memoryMiB,
+          ...(noImage ? {} : { image: ctx.imageSpec(), ...(companions ? { warmImages: companions.sidecarImages, hasEgress: companions.hasEgress } : {}) }),
+        },
+        ctx.say,
+      )
       ctx.say(
         `holding room for ${count} sandbox${count === 1 ? "" : "es"} of profile ${ctx.profile.name} on ${config.description} until ${until(made.expires)} at the latest (reservation ${made.id}): ${made.cpu} vCPU and ${made.memoryMiB} MiB each`,
       )
