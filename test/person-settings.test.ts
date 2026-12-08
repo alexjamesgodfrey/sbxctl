@@ -164,6 +164,15 @@ describe("what a person may keep on a control plane", () => {
     expect(tomlRoot(TEAM).profile("team").ignored).toEqual(["opencode.providers"])
   })
 
+  test("their S3 Connect account is theirs to keep", () => {
+    process.env.SBX_SERVED = "1"
+    process.env.SBX_USER = "ada"
+    process.env.SBX_PERSON_SETTINGS = JSON.stringify({ profile: "team", sections: { s3: { account: "ada@personal.example" } } })
+    const root = tomlRoot(TEAM)
+    expect(root.profile("team").ignored ?? []).toEqual([])
+    expect(root.describe!("team").sections.find((s) => s.name === "s3")!.entries.find((e) => e.key === "account")).toMatchObject({ value: "ada@personal.example", from: "yours", changeable: true })
+  })
+
   test("their own model proxy without their own key gets no key, not the team's", () => {
     const team = join(TMP, "team-models.toml")
     writeFileSync(team, `[profiles.team]\nprovider = "modal"\n[profiles.team.modal]\nprofile = "team"\n[profiles.team.state]\nprovider = "aws"\ntable = "sbx-state"\n[profiles.team.models]\nanthropic_base_url = "https://team-proxy.example.com"\nkey_secret = "team-models"\n`)

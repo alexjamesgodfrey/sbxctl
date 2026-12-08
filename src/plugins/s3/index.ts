@@ -23,6 +23,9 @@ export interface S3ConnectOptions {
   /** Each person's S3 Connect account, by their name in sandboxes, where it is not the email
    * they signed in to the control plane with. */
   readonly accounts?: Readonly<Record<string, string>>
+  /** The S3 Connect account of whoever runs this, their own setting (an app they are signed in to
+   * S3 Connect with keeps it for them on the control plane): over `accounts` and their sign-in. */
+  readonly account?: string
   /** The team secret of the provider holding the relay's link secret, as S3_LINK_SECRET. */
   readonly secret?: string
 }
@@ -88,7 +91,8 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
   /** Whose S3 Connect account a sandbox is linked to: its maker's. */
   const emailOf = (ctx: SandboxContext) => {
     const maker = account(ctx.sandbox.owner || undefined)
-    return options.accounts?.[maker] ?? (maker === account() ? servedEmail() : undefined)
+    if (maker !== account()) return options.accounts?.[maker]
+    return options.account || options.accounts?.[maker] || servedEmail()
   }
 
   return {

@@ -150,7 +150,7 @@ export const DEFAULTS: Record<string, Section> = {
   // that it shows up on their phone. It links where the credentials are (on a control plane), with
   // the relay's link secret in the provider secret `secret` (field S3_LINK_SECRET). [s3.accounts]:
   // a person's S3 account by their name in sandboxes, where it is not the email they signed in with.
-  s3: { enabled: false, relay_url: "", secret: "s3-connect", accounts: {} },
+  s3: { enabled: false, relay_url: "", secret: "s3-connect", accounts: {}, account: "" },
   repo: {},
   // What differs in the sandboxes `sbx preview` makes: idle_minutes (0: the profile's), ports
   // in place of [sandbox] ports, and [preview.repo.<name>] panes in place of the repo's own.
@@ -285,6 +285,7 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
   "codex_app.enabled",
   "browse.lend", "browse.context",
   "git.name", "git.email",
+  "s3.account",
   "knowledge.path", "knowledge.aws_profile", "knowledge.person",
 ]
 
@@ -697,6 +698,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
             relayUrl: String(c.s3!.relay_url),
             secret: String(c.s3!.secret || "s3-connect"),
             accounts: Object.fromEntries(Object.entries(c.s3!.accounts).map(([person, email]) => [person, String(email)])),
+            ...(c.s3!.account ? { account: String(c.s3!.account) } : {}),
           })
         }),
       rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, checkSeconds: rest.check_seconds })),

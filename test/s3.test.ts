@@ -11,7 +11,7 @@ import { s3Connect } from "../src/plugins/s3/index.ts"
 const RELAY = "https://relay.example.com"
 const registry = (): Registry => ({ agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [{ name: "t3", port: 3773 }], edge: { domains: [], hosts: [], secrets: [] } })
 
-const world = (linked = false) => {
+const world = (linked = false, more: { account?: string } = {}) => {
   const asked: Array<{ action: string; body: unknown }> = []
   const relay: Array<{ method: string; path: string; headers: Record<string, string>; body: unknown }> = []
   const state: Record<string, unknown> = {}
@@ -42,7 +42,7 @@ const world = (linked = false) => {
       say: (line: string) => void said.push(line),
       provider: { readSecret: async () => ({ S3_LINK_SECRET: "relaylink_s" }) },
     }) as unknown as SandboxContext
-  const plugin = s3Connect({ relayUrl: RELAY, accounts: { [account()]: "me@example.com" } }, { fetch })
+  const plugin = s3Connect({ relayUrl: RELAY, accounts: { [account()]: "me@example.com" }, ...more }, { fetch })
   return { asked, relay, state, said, instance, ctx, plugin }
 }
 
@@ -59,6 +59,17 @@ describe("the S3 Connect plugin", () => {
     expect(w.asked[2]!.body).toEqual({ relayUrl: RELAY, relayIssuer: RELAY, cloudUserId: "user_1", environmentCredential: "cred", cloudMintPublicKey: "key", endpointRuntime: null })
     expect(JSON.stringify(w.asked)).not.toContain("relaylink_s")
     expect(w.state).toEqual({ environmentId: "env-1", email: "me@example.com" })
+  })
+
+  test("links to the account its maker keeps as theirs (s3.account), over the team's list", async () => {
+    const w = world(false, { account: "mine@personal.example" })
+    await w.plugin.admit!(w.ctx(account()), w.instance)
+    expect(w.relay[0]!.headers).toMatchObject({ "x-relay-link-for": "mine@personal.example" })
+    expect(w.state).toMatchObject({ email: "mine@personal.example" })
+    // Theirs only: a sandbox someone else made is not linked to it.
+    const theirs = world(false, { account: "mine@personal.example" })
+    await theirs.plugin.admit!(theirs.ctx("someone-else"), theirs.instance)
+    expect(theirs.relay).toEqual([])
   })
 
   test("leaves one that is linked, or someone else's, as it is", async () => {
