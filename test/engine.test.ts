@@ -747,7 +747,11 @@ describe("hooks", () => {
 
     expect(store.get("api")!.plugins).toMatchObject({ one: { boots: 2, oneWas: "here" }, two: { boots: 2, twoWas: "here" } })
     // Next to the plugins' own: the engine's note of the provider the sandbox was made with.
-    expect(store.get("web")!.plugins).toEqual({ core: { provider: "fake" }, one: { boots: 1, oneWas: "here" }, two: { boots: 1, twoWas: "here" } })
+    expect(store.get("web")!.plugins).toEqual({
+      core: { provider: "fake", resources: { cpu: 2, memory_mb: 4096 } },
+      one: { boots: 1, oneWas: "here" },
+      two: { boots: 1, twoWas: "here" },
+    })
     // On api's second boot each plugin found what it had left, and nothing of the other's.
     expect(seen.filter((s) => s.sandbox === "api" && !s.planning)).toEqual([
       { id: "one", sandbox: "api", planning: false },

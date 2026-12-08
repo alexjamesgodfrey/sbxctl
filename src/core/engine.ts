@@ -620,7 +620,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           // And if what it would start from can't be used (an image built ahead on another base).
           if (!options.scratch) yield* startSpec
           sandbox = store.create(name, profile.name, repo, options.branch ?? null, `/work/${repoDirname(repo)}`, { owner: me(), kind: options.kind ?? "dev" })
-          notes(name).set({ provider: provider.name, ...(options.scratch ? { scratch: options.scratch.plugin } : {}) })
+          notes(name).set({
+            provider: provider.name,
+            resources: { cpu: settings.cpu, memory_mb: settings.memoryMiB },
+            ...(options.scratch ? { scratch: options.scratch.plugin } : {}),
+          })
           say(`created sandbox ${name} in profile ${profile.name}`)
         } else if (sandbox.profile !== profile.name) {
           return yield* fail(`${name} belongs to profile ${sandbox.profile}, not ${profile.name}`)
@@ -673,6 +677,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           ...(settings.region ? { region: settings.region } : {}),
         })
         store.update(name, { instanceId: instance.id, status: "awake", wokeAt: Date.now() / 1000 })
+        notes(name).set({ resources: { cpu: settings.cpu, memory_mb: settings.memoryMiB } })
         const current = store.get(name)!
 
         const introOpts = { pair: options.pair || firstBoot, open: options.open ?? true }
