@@ -54,7 +54,7 @@ describe("sbx reserve", () => {
     expect(of("work")).toEqual([])
     expect(of("aws")).toEqual([])
     expect(of("batch").map((c) => `${c.name} (${c.plugin})`)).toEqual(["reserve (nitro)", "reserve ls (nitro)", "reserve rm (nitro)"])
-    expect(of("batch")[0]!.options).toEqual(["--count", "--ttl", "--wait", "--no-image", "--json"])
+    expect(of("batch")[0]!.options).toEqual(["--count", "--ttl", "--wait", "--warm", "--no-image", "--json"])
     // Also when nitro is not the profile's first provider.
     expect(of("both").map((c) => c.name)).toEqual(["reserve", "reserve ls", "reserve rm"])
   })
@@ -71,7 +71,7 @@ describe("sbx reserve", () => {
   test("says how it is used, refuses an option it does not have, and runs on no other provider", () => {
     const help = sbx("reserve", "--help", "-p", "batch")
     expect(help.code).toBe(0)
-    expect(help.stdout).toContain("usage: sbx reserve [--count COUNT] [--ttl TTL] [--wait] [--no-image] [--json]")
+    expect(help.stdout).toContain("usage: sbx reserve [--count COUNT] [--ttl TTL] [--wait] [--warm] [--no-image] [--json]")
     expect(help.stdout).toContain("Costs what the nodes cost until --ttl")
     expect(sbx("reserve", "ls", "--frob", "-p", "batch").code).toBe(2)
     const elsewhere = sbx("reserve", "ls", "-p", "both", "--provider", "modal")
@@ -83,6 +83,9 @@ describe("sbx reserve", () => {
     expect(bare.stderr).toContain("--count is how many sandboxes to hold room for")
     const long = sbx("reserve", "--count", "2", "--ttl", "2d", "-p", "batch")
     expect(long.stderr).toContain("like 30m or 2h")
+    const warmNoImg = sbx("reserve", "--count", "1", "--warm", "--no-image", "-p", "batch")
+    expect(warmNoImg.code).toBe(1)
+    expect(warmNoImg.stderr).toContain("--warm cannot be combined with --no-image")
   })
 
   test("the setting is one of the profile's, with what it is for and what it costs", () => {

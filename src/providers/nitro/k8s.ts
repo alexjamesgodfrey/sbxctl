@@ -279,6 +279,16 @@ export const createK8sClient = (options: K8sClientOptions) => {
     return JSON.parse(await res.text()) as KubeObject
   }
 
+  const patchJson = async (kind: string, name: string, ops: ReadonlyArray<Record<string, unknown>>, namespace?: string): Promise<KubeObject> => {
+    const res = await rawRequest("PATCH", resourcePath(kind, name, namespace), {
+      headers: { "content-type": "application/json-patch+json" },
+      body: JSON.stringify(ops),
+      timeoutMs: 60_000,
+    })
+    if (res.status < 200 || res.status >= 300) throw await parseStatusError(res, `patching ${kind} ${name}`)
+    return JSON.parse(await res.text()) as KubeObject
+  }
+
   const watch = async <T>(
     kind: string,
     opts: {
@@ -538,6 +548,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
     list,
     createOrApply,
     patchAnnotations,
+    patchJson,
     watch,
     deleteOne,
     deleteBySelector,

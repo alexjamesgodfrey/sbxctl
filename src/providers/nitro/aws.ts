@@ -19,6 +19,7 @@ import {
   exportAwsCredentials,
   invalidateAwsCredentials,
   presignEksToken,
+  presignS3GetUrl,
   readDiskCache,
   rfc3986,
   signAwsRequest,
@@ -57,6 +58,7 @@ export interface AwsServices {
   readonly snapshotBucket: () => Promise<string>
   readonly hasBucket: (bucket: string) => Promise<boolean>
   readonly readSnapshotManifest: (bucket: string, id: string) => Promise<SnapshotManifest | null>
+  readonly presignS3Get?: (bucket: string, key: string, expiresSeconds?: number) => Promise<string | null>
   readonly deleteS3Snapshot: (bucket: string, id: string) => Promise<void>
   readonly readExitRecord: (bucket: string, pod: string, boot: string) => Promise<ExitRecord | null>
   readonly deleteExitRecord: (bucket: string, pod: string, boot: string) => Promise<void>
@@ -632,6 +634,13 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
   const readSnapshotManifest = (bucket: string, id: string): Promise<SnapshotManifest | null> =>
     s3GetJson<SnapshotManifest>(bucket, `snapshots/${id}.json`)
 
+  const presignS3Get = async (bucket: string, key: string, expiresSeconds = 300): Promise<string | null> => {
+    if (!canHttp()) return null
+    const creds = await loadCredentials(false).catch(() => null)
+    if (!creds) return null
+    return presignS3GetUrl({ bucket, key, region: config.region, credentials: creds, expiresSeconds, domain })
+  }
+
   /** Delete an S3 snapshot, deferring via a tombstone while younger delta/docker snapshots still depend on it. */
   const deleteS3Snapshot = async (bucket: string, id: string): Promise<void> => {
     const deleted = new Set<string>()
@@ -951,6 +960,7 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     snapshotBucket,
     hasBucket,
     readSnapshotManifest,
+    presignS3Get,
     deleteS3Snapshot,
     readExitRecord,
     deleteExitRecord,
