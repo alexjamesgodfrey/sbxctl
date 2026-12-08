@@ -165,6 +165,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "aws.role_arn": "the role sandboxes act with; `sbx aws-setup` creates it and prints this",
   "aws.secret": "the provider secret for static keys, when there is no role (`sbx secret aws`)",
   "aws.region": "the default AWS region in sandboxes",
+  "aws.bedrock": "Amazon Bedrock with the profile's AWS credentials; false (the default): the edge refuses Bedrock, so an agent not signed in can't run models on the team's account unasked. Yours too",
   "aws.intercept": "the domains routed through the edge",
 
   "edge.ca_secret": "the provider secret holding the edge's certificate authority (`sbx init`)",

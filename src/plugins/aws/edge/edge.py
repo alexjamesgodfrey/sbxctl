@@ -102,6 +102,17 @@ def github_auth(auth: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+# AWS services the edge signs nothing for (SBX_AWS_DENY, by the service names requests are signed
+# for, or their hosts begin with): Amazon Bedrock unless the profile asks for it.
+DENY = [d.strip().lower() for d in os.environ.get("SBX_AWS_DENY", "").split(",") if d.strip()]
+
+
+def denied(host: str, service: str = "") -> bool:
+    host = host.rstrip(".").lower()
+    service = service.lower()
+    return any(service.startswith(d) or host.startswith(d + ".") or host.startswith(d + "-") for d in DENY)
+
+
 def intercepted(host: str) -> bool:
     host = host.rstrip(".").lower()
     return any(host == d or host.endswith("." + d) for d in INTERCEPT)
@@ -298,6 +309,8 @@ class Gateway:
         host = (request.headers.get("Host") or request.host or "").split(":")[0].lower()
         if not intercepted(host):
             return web.Response(status=421, text=f"sbx edge: {host} is not an intercepted host\n")
+        if denied(host):
+            return aws_error(403, "SbxEdgeServiceOff", f"sbx edge: {host} is off for this sandbox (Amazon Bedrock is used only where a profile sets aws.bedrock = true)")
         raw = request.raw_path
         raw_path, _, raw_query = raw.partition("?")
         auth = request.headers.get("Authorization", "")
@@ -323,6 +336,8 @@ class Gateway:
             service = "github"
         elif m and m.group(1) == PLACEHOLDER_AKID:
             _, _, region, service, signed_hdrs, _ = m.groups()
+            if denied(host, service):
+                return aws_error(403, "SbxEdgeServiceOff", f"sbx edge: {service} is off for this sandbox (Amazon Bedrock is used only where a profile sets aws.bedrock = true)")
             payload_hash = request.headers.get("x-amz-content-sha256")
             if payload_hash and payload_hash.startswith("STREAMING-AWS4-HMAC-SHA256"):
                 return web.Response(status=501, text="sbx edge: signed streaming uploads are not supported; use HTTPS (the default) so the SDK sends unsigned trailers\n")

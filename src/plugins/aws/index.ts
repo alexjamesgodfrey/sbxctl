@@ -33,6 +33,9 @@ export interface AwsOptions {
   readonly caSecret?: string
   /** Memory for the edge sidecar, in MiB. */
   readonly memoryMiB?: number
+  /** Amazon Bedrock with the profile's AWS credentials. Off unless asked for: an agent that is not
+   * signed in would otherwise find the credentials and run its models on the team's account. */
+  readonly bedrock?: boolean
 }
 
 // Static Go binaries (terraform providers, etc.) skip NSS, so common endpoints also go in /etc/hosts.
@@ -224,6 +227,7 @@ export const awsWith = (options: AwsOptions, exec: Exec): SandboxPlugin => {
               ...(ctx.registry.edge.domains.length ? { SBX_GITHUB_DOMAINS: ctx.registry.edge.domains.join(",") } : {}),
               SBX_NAME: ctx.sandbox.name,
               AWS_REGION: region,
+              ...(options.bedrock ? {} : { SBX_AWS_DENY: "bedrock" }),
               // With a role, the sidecar trades its own identity token for short-lived credentials.
               ...(roleArn ? { AWS_ROLE_ARN: roleArn } : {}),
             },
