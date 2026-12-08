@@ -102,7 +102,7 @@ afterAll(() => void issuerServer.stop(true))
 const WORLD = join(TMP, "world")
 mkdirSync(WORLD, { recursive: true })
 const world = {
-  calls: (): Array<{ argv: string[]; env: Record<string, string | undefined>; stdin: string }> =>
+  calls: (): Array<{ argv: string[]; env: Record<string, string | undefined>; stdin: string; at: number }> =>
     existsSync(join(WORLD, "calls.jsonl")) ? readFileSync(join(WORLD, "calls.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [],
   records: (): Sandbox[] => (existsSync(join(WORLD, "records.json")) ? JSON.parse(readFileSync(join(WORLD, "records.json"), "utf8")) : []),
   setRecords: (records: Sandbox[]) => writeFileSync(join(WORLD, "records.json"), JSON.stringify(records)),
@@ -125,8 +125,8 @@ import { join } from "node:path"
 const WORLD = ${JSON.stringify(WORLD)}
 const all = process.argv.slice(2)
 const stdin = await Bun.stdin.text()
-const env = Object.fromEntries(["SBX_SERVED", "SBX_USER", "SBX_PERSON", "SBX_PERSON_ADMIN", "SBX_TOKEN", "SBX_NO_PIN", "SBX_PERSON_SETTINGS", "SBX_TEAM_SETTINGS"].map((name) => [name, process.env[name]]))
-appendFileSync(join(WORLD, "calls.jsonl"), JSON.stringify({ argv: all, env, stdin }) + "\\n")
+const env = Object.fromEntries(["SBX_SERVED", "SBX_USER", "SBX_PERSON", "SBX_PERSON_ADMIN", "SBX_TOKEN", "SBX_NO_PIN", "SBX_PERSON_SETTINGS", "SBX_TEAM_SETTINGS", "SBX_WAKE_FOR"].map((name) => [name, process.env[name]]))
+appendFileSync(join(WORLD, "calls.jsonl"), JSON.stringify({ argv: all, env, stdin, at: Date.now() }) + "\\n")
 // After "-p PROFILE" and an optional "--provider P".
 let argv = all.slice(2)
 if (argv[0] === "--provider") argv = argv.slice(2)
@@ -135,7 +135,14 @@ const records = () => (existsSync(join(WORLD, "records.json")) ? JSON.parse(read
 const save = (list) => writeFileSync(join(WORLD, "records.json"), JSON.stringify(list))
 const out = (value) => console.log(JSON.stringify(value))
 const name = rest.find((word) => !word.startsWith("-"))
-if (command === "_records") out({ sandboxes: records().filter((sandbox) => name === undefined || sandbox.name === name) })
+if (command === "_records" && all[1] === "broken") {
+  process.stderr.write("sbx: the state provider said no\\n")
+  process.exit(1)
+} else if (command === "wake" && rest.includes("--due")) {
+  await Bun.sleep(Number(process.env.STUB_WAKE_MS ?? 0))
+  appendFileSync(join(WORLD, "calls.jsonl"), JSON.stringify({ argv: ["(done)"], env, stdin, at: Date.now() }) + "\\n")
+  out({ profile: all[1], outcomes: [] })
+} else if (command === "_records") out({ sandboxes: records().filter((sandbox) => name === undefined || sandbox.name === name) })
 else if (command === "_provider") out({ name: "fake", description: "a fake", app: "sbx", capabilities: ["snapshots", "secrets", "connectTokens", "sidecars"], lifetimeLimit: true })
 else if (command === "_instance") {
   const request = JSON.parse(stdin)
@@ -246,7 +253,7 @@ describe("the command table", () => {
   test("says where each command runs for a profile with a control plane", () => {
     const where = (kind: string) => COMMANDS.filter((c) => c.control === kind).map((c) => c.name)
     expect(where("both")).toEqual(["up", "sleep", "rm", "ls", "preview ls", "preview rm"])
-    expect(where("forward")).toEqual(["inspect", "activity", "logs", "plan", "run", "setup", "wake", "tag", "profile ls", "profile settings", "profile set", "profile unset", "profile history", "doctor"])
+    expect(where("forward")).toEqual(["inspect", "activity", "logs", "plan", "run", "setup", "wake", "tag", "profile ls", "profile settings", "profile set", "profile unset", "profile history", "doctor", "cron status"])
     // What is about the machine it is typed on, or sets up a cloud account, stays there.
     for (const name of ["pair", "url", "profile default", "config import", "state setup", "cron setup", "trust", "skill setup", "login", "serve", "tui"]) {
       expect(COMMANDS.find((c) => c.name === name)!.control, name).toBe("local")
@@ -897,5 +904,75 @@ describe("a control plane whose configuration is data", () => {
   test("one whose configuration is code hands none over", async () => {
     const response = await fetch(`${TEAM}/v1/config`, { headers: await as("ada@example.com") })
     expect(response.status).toBe(404)
+  })
+})
+
+describe("a control plane's scheduled wakes", () => {
+  const kept = fileState({ path: join(TMP, "wakes.db") })
+  const shared = (name: string) => resolveProfile(name, { provider: fake.definition, ...SETTINGS, state: kept, auth: oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com"] }) }, {}, { source: "" })
+  const plane = (every: number) => {
+    const root = rootFromInput(join(TMP, "wakes.ts"), { profiles: { team: { provider: fake.definition, ...SETTINGS } } })
+    const lines: string[] = []
+    const made = serve({ root: { ...root, names: ["team", "broken"], profile: (name: string) => shared(name) }, host: "127.0.0.1", port: 0, say: (line) => void lines.push(line), self: SELF, wakeEveryMs: every })
+    return { ...made, lines }
+  }
+  const wakes = (of = "team") => world.calls().filter((call) => call.argv[1] === of && call.argv[2] === "wake")
+  const until = async (done: () => boolean) => {
+    for (let i = 0; i < 200 && !done(); i++) await Bun.sleep(20)
+  }
+  const scheduledBy = (name: string, owner: string, wake = true) => record(name, { owner, plugins: { core: { provider: "fake", ...(wake ? { wake: { cron: "0 8 * * *", tz: "UTC" } } : {}) } } })
+
+  test("runs `wake --due` once for each maker, as them and with their own settings, and once as itself for sandboxes nobody made", async () => {
+    await writePersonSetting(kept, "team", "ada", "models.url", "https://models.example")
+    world.setRecords([scheduledBy("a1", "ada"), scheduledBy("a2", "ada"), scheduledBy("b1", "bo"), scheduledBy("c1", "ada", false), scheduledBy("old", "")])
+    const p = plane(50)
+    try {
+      await until(() => wakes().length >= 3)
+    } finally {
+      p.stop()
+    }
+    expect(p.lines).toContain("acting on the schedules of team, broken every 0s (`sbx wake --due`)")
+    const [ada, bo, nobody] = wakes()
+    expect(ada!.argv).toEqual(["-p", "team", "wake", "--due", "--json"])
+    expect(ada!.env).toMatchObject({ SBX_SERVED: "1", SBX_USER: "ada", SBX_WAKE_FOR: "ada", SBX_PERSON_SETTINGS: JSON.stringify({ profile: "team", sections: { models: { url: "https://models.example" } } }) })
+    expect(ada!.env.SBX_PERSON_ADMIN).toBeUndefined()
+    expect(bo!.env).toMatchObject({ SBX_SERVED: "1", SBX_USER: "bo", SBX_WAKE_FOR: "bo", SBX_PERSON_SETTINGS: JSON.stringify({ profile: "team", sections: {} }) })
+    expect(nobody!.env).toMatchObject({ SBX_WAKE_FOR: "-" })
+    expect(nobody!.env.SBX_SERVED).toBeUndefined()
+    expect(nobody!.env.SBX_USER).toBeUndefined()
+    // What a person asks it is not one maker's.
+    await post(`http://127.0.0.1:${p.server.port}`, "/v1/call", { argv: ["inspect", "a1", "--json"] }, await as("ada@example.com")).catch(() => {})
+  })
+
+  test("with no schedule, it still runs, as itself, so that it is seen to act; one profile that fails stops no other", async () => {
+    world.setRecords([scheduledBy("c1", "ada", false)])
+    const p = plane(50)
+    try {
+      await until(() => wakes().length >= 2 && p.lines.some((line) => line.includes("broken")))
+    } finally {
+      p.stop()
+    }
+    expect(wakes()[0]!.env).toMatchObject({ SBX_WAKE_FOR: "-" })
+    expect(p.lines).toContain("scheduled wakes in broken: the state provider said no")
+    expect(wakes("broken")).toEqual([])
+  })
+
+  test("a profile's next run waits for its last", async () => {
+    world.setRecords([scheduledBy("a1", "ada")])
+    process.env.STUB_WAKE_MS = "300"
+    const p = plane(40)
+    try {
+      await until(() => world.calls().filter((call) => call.argv[0] === "(done)").length >= 2)
+    } finally {
+      p.stop()
+      delete process.env.STUB_WAKE_MS
+    }
+    // Each run of the team's starts with its list, after the one before it is done.
+    const team = world.calls().filter((call) => (call.argv[1] === "team" && call.argv[2] === "_records") || call.argv[0] === "(done)")
+    for (let i = 1; i < team.length; i++) expect(team[i]!.argv[0] === "(done)").toBe(team[i - 1]!.argv[0] !== "(done)")
+  })
+
+  test("not for a profile nobody signs in to, nor for one that is not shared", () => {
+    expect(said.some((line) => line.startsWith("acting on the schedules"))).toBe(false)
   })
 })

@@ -1478,6 +1478,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           has = root.profile(of).cron !== undefined
           shared = root.profile(of).shared
         } catch {}
+        // Through a control plane, which acts on the schedules of the shared profiles it serves itself.
+        if (served() && shared && !has) return `profile ${of}'s control plane acts on its schedules every minute, but has not for the last 5 minutes, so they are kept and not acted on now: whoever runs the control plane finds why in its log`
         const how = has
           ? `\`${prog} cron setup -p ${of}\` sets up its cron, and \`${prog} cron status -p ${of}\` says why one that is set up does not run`
           : shared
@@ -1491,10 +1493,15 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (sandbox !== undefined || setting || v.off) throw fail(`--due takes no sandbox and no schedule: it wakes whichever sandboxes of profile ${profileName} are due now`)
         const profile = root.profile(profileName)
         const outcomes: WakeOutcome[] = []
+        // Run by a control plane: one maker's sandboxes, as them (control/server.ts).
+        const { WAKE_FOR, WAKE_UNOWNED } = await import("./core/served.ts")
+        const { account } = await import("./core/shared.ts")
+        const maker = process.env[WAKE_FOR]
+        const only = maker === undefined ? undefined : (s: Sandbox) => (s.owner ? account(s.owner) === maker : maker === WAKE_UNOWNED)
         await quietly(true, async () => {
           for (const one of providersOf(profile)) {
             try {
-              outcomes.push(...(await execute(withEngine(root, store, profileName, (e) => e.wakeDue(now), one.name))))
+              outcomes.push(...(await execute(withEngine(root, store, profileName, (e) => e.wakeDue(now, only), one.name))))
             } catch (e) {
               // A provider this machine cannot reach is said, and the others still get their turn.
               if (!store.all().some((s) => s.profile === profileName && s.plugins.core?.wake && (s.plugins.core?.provider ?? profile.provider.name) === one.name)) continue
@@ -1648,6 +1655,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         return runs.filter((run): run is WakeRun => run !== null).sort((a, b) => b.at - a.at)[0] ?? null
       }
       const scheduled = () => store.all().filter((s) => s.profile === profileName && wakeReport(s) !== null).length
+      // A control plane acts on the schedules of the shared profiles it serves (control/server.ts).
+      const byControl = !cron && served() && profile.shared
+      const CONTROL_PLANE = "control plane (sbx serve)"
       if (action === "status") {
         await execute(withEngine(root, store, profileName, (e) => e.sync)).catch((e) => say(`warning: ${text(e)}`))
         let status: { deployed: boolean; said: string } | null = null
@@ -1664,7 +1674,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         const fresh = run !== null && now - run.at < 300
         if (v.json) {
           printJson({
-            profile: profileName, cron: cron?.description ?? null, deployed: status?.deployed ?? null, ...(problem ? { problem } : {}), acting: fresh,
+            profile: profileName, cron: cron?.description ?? (byControl ? CONTROL_PLANE : null), deployed: status?.deployed ?? null, ...(problem ? { problem } : {}), acting: fresh,
             lastRun: run ? { at: new Date(run.at * 1000).toISOString(), by: run.by, host: run.host } : null,
             // The last few things it did, newest first: most runs find nothing due.
             recent: (run?.recent ?? []).map(({ at, ...o }) => ({ ...o, at: new Date(at * 1000).toISOString() })),
@@ -1673,7 +1683,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           return 0
         }
         if (problem) console.log(problem)
-        else console.log(status ? status.said : `profile ${profileName} has no cron provider ([cron] provider): its schedules are acted on only where a machine's own cron runs \`${prog} wake --due -p ${profileName}\``)
+        else console.log(status ? status.said : byControl ? `profile ${profileName}'s schedules are acted on by its ${CONTROL_PLANE}, every minute` : `profile ${profileName} has no cron provider ([cron] provider): its schedules are acted on only where a machine's own cron runs \`${prog} wake --due -p ${profileName}\``)
         console.log(run ? `\`${prog} wake --due\` last ran ${duration((now - run.at) * 1000)} ago, by ${run.by} on ${run.host}${fresh ? "" : ": too long ago, so nothing is acting on the schedules now"}` : `nothing has run \`${prog} wake --due\` for this profile yet`)
         for (const o of run?.recent ?? []) console.log(`  ${since(o.at)}  ${o.sandbox}  ${o.outcome}${o.error ? `  ${o.error}` : ""}`)
         console.log(`${scheduled()} of its sandboxes ${scheduled() === 1 ? "has" : "have"} a schedule (\`${prog} wake\`)`)

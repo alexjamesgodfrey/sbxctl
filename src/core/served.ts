@@ -19,6 +19,14 @@
 /** This `sbx` was started by a control plane to act for one person. */
 export const served = (): boolean => process.env.SBX_SERVED === "1"
 
+/**
+ * Whose sandboxes `wake --due` acts on, when a control plane runs it (control/server.ts): it runs
+ * once for each person who made a sandbox with a schedule, as them, and once as itself for the
+ * sandboxes nobody made (WAKE_UNOWNED). Unset: all of the profile's.
+ */
+export const WAKE_FOR = "SBX_WAKE_FOR"
+export const WAKE_UNOWNED = "-"
+
 /** For a served `sbx`: the email the person signed in to the control plane with, as the issuer verified it. */
 export const servedEmail = (): string | undefined => (served() ? process.env.SBX_EMAIL || undefined : undefined)
 

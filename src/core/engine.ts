@@ -1370,6 +1370,16 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               },
         )
       }
+      // Through a control plane: it acts on the schedules of the shared profiles it serves itself.
+      if (!profile.cron && profile.state && served()) {
+        const run = yield* lastRun.pipe(Effect.catch(() => Effect.succeed(null)))
+        const ago = run ? Date.now() / 1000 - run.at : Infinity
+        findings.push(
+          ago < 300
+            ? { level: "ok", label: `scheduled wakes: the control plane ran \`sbx wake --due\` ${Math.round(ago)}s ago` }
+            : { level: "fix", label: "scheduled wakes: the control plane", fix: `${run ? `\`sbx wake --due\` last ran ${duration(ago * 1000)} ago` : "nothing has run `sbx wake --due` for this profile yet"}, so no schedule is acted on: whoever runs the control plane finds why in its log` },
+        )
+      }
       if (!plugins.some((p) => p.id === "sleep")) {
         findings.push({ level: "info", label: `idle sleep: off (add the sleep plugin). Sandboxes sleep by \`sbx sleep\`${provider.lifetimeLimit !== false ? " or at the lifetime limit" : ""}` })
       }
@@ -1436,12 +1446,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      * nobody watching, every minute: a schedule is marked as acted on before its sandbox is woken,
      * so a wake that fails is tried once and said, not tried again each minute.
      */
-    const wakeDue = (now: number = Date.now() / 1000): Effect.Effect<ReadonlyArray<WakeOutcome>, SbxError> =>
+    const wakeDue = (now: number = Date.now() / 1000, only: (sandbox: Sandbox) => boolean = () => true): Effect.Effect<ReadonlyArray<WakeOutcome>, SbxError> =>
       Effect.gen(function* () {
         // Not going by what this machine last saw: where it runs there may be nothing to go by,
         // and a run that could not read the schedules has to say so, not find nothing due.
         yield* sharing.pull
-        const scheduled = store.all().filter((s) => s.profile === profile.name && !madeElsewhere(s) && scheduleOf(s.plugins.core?.wake))
+        const scheduled = store.all().filter((s) => s.profile === profile.name && !madeElsewhere(s) && scheduleOf(s.plugins.core?.wake) && only(s))
         const outcomes: WakeOutcome[] = []
         for (const listed of scheduled) {
           // Before taking its lock: most minutes nothing is due.

@@ -585,7 +585,7 @@ What changes with it:
 - **A person needs nothing of the provider.** The control plane makes, wakes, puts to sleep and
   removes sandboxes with the profile as it has it. A person's machine keeps its own half: its ssh
   host entry and key, its forwards, T3 Code and Rex. `sbx ls`, `sbx up`, `sbx sleep` and `sbx rm`
-  work as they did; `inspect`, `activity`, `logs`, `run`, `setup`, `plan`, `wake`, `tag` and
+  work as they did; `inspect`, `activity`, `logs`, `run`, `setup`, `plan`, `wake`, `tag`, `cron status` and
   `doctor` run on the control plane and print here.
 - **Who you are is who signed in.** Your name in sandboxes is what stands before the `@` of your
   email (`[auth.people]` says otherwise for someone: `"ada.l@example.com" = "ada"`), whatever your
@@ -617,6 +617,11 @@ What changes with it:
   straight from your machine. On AWS Nitro there is no such proxy, so the control plane carries the
   connection itself. Either way it is ssh end to end, with your key: the control plane cannot read
   it.
+- **Schedules need no cron.** The control plane acts on the [scheduled wakes](#scheduled-wakes) of the
+  shared profiles it serves that have no cron provider of their own, every minute: for each person who made a sandbox with a
+  schedule, it runs `sbx wake --due` as them, so a sandbox it wakes comes up as its maker's (their
+  GitHub sign-in, their model proxy, their own settings). `sbx cron status` says so, and when it
+  last ran.
 - Not through a control plane yet: `sbx preview BRANCH` (use `sbx up NAME --branch B`), and what
   sets up the team's cloud account (`sbx state setup`, `sbx cron setup`, `sbx init`), which whoever
   holds the credentials does where they are: `SBX_CONTROL=off sbx ...` uses the profile without its
@@ -871,8 +876,9 @@ schedule is kept with the sandbox, and something that is always on runs this eve
 sbx wake --due -p work     # wake the profile's sandboxes whose schedule says now
 ```
 
-That can be a line in any machine's own cron. For a [shared](#shared-sandboxes) profile it can be the
-profile's **cron provider**, which needs no machine of yours:
+That can be a line in any machine's own cron. A shared profile used through a
+[control plane](#a-control-plane) needs nothing more: the control plane runs it. For another
+[shared](#shared-sandboxes) profile it can be the profile's **cron provider**, which needs no machine of yours:
 
 ```toml
 [profiles.work.cron]
