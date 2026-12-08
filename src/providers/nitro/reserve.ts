@@ -17,12 +17,13 @@
  */
 import { randomBytes } from "node:crypto"
 import type { ImageSpec, PluginCommand } from "../../core/plugin.ts"
-import { SbxError } from "../../core/provider.ts"
+import { SbxError, validateReserveKey } from "../../core/provider.ts"
+import { served } from "../../core/served.ts"
 import { me } from "../../core/shared.ts"
 import type { Cluster } from "./cluster.ts"
 import { imageHash, type ImageBuilder } from "./images.ts"
 import type { WatchEvent } from "./k8s.ts"
-import type { NitroConfig, NitroTransport } from "./types.ts"
+import { RESERVATION_KEY, type NitroConfig, type NitroTransport } from "./types.ts"
 
 type KubeObject = Record<string, any>
 
@@ -83,6 +84,8 @@ export interface Reservation {
   readonly image: string
   /** Set when slots are pre-booted warm standby microVMs (`sbx reserve --warm`). */
   readonly warm?: boolean
+  /** Reservation key restricting these slots to sandboxes created with `--reserve-key KEY`. */
+  readonly key?: string
 }
 
 export const createReservations = (config: NitroConfig, cluster: Cluster, images: ImageBuilder, transport: NitroTransport) => {
@@ -92,10 +95,11 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
     (!(pod.status?.containerStatuses?.length) || (pod.status.containerStatuses as ReadonlyArray<KubeObject>).some((s) => Boolean(s.state?.running)))
 
   /** The profile's slots that still hold room. One that ended (its time came) holds none: it is removed here. */
-  const slots = async (profile: string): Promise<KubeObject[]> => {
+  const slots = async (profile: string, key?: string): Promise<KubeObject[]> => {
+    const suffix = key ? `,${RESERVATION_KEY}=${key}` : ""
     const [regular, warm] = await Promise.all([
-      cluster.listPods(mine(profile, "reservation")),
-      cluster.listPods(mine(profile, "standby")),
+      cluster.listPods(`${mine(profile, "reservation")}${suffix}`),
+      cluster.listPods(`${mine(profile, "standby")}${suffix}`),
     ])
     const all = [...regular, ...warm].filter((pod) => !pod.metadata?.deletionTimestamp)
     const over = all.filter((pod) => pod.status?.phase === "Succeeded" || pod.status?.phase === "Failed")
@@ -112,6 +116,7 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
     return [...byId.entries()].map(([id, of]) => {
       const first = of[0]!
       const isWarm = first.metadata?.labels?.[ROLE] === "standby"
+      const resKey = first.metadata?.labels?.[RESERVATION_KEY]
       const asked = first.spec?.containers?.[0]?.resources?.requests ?? {}
       return {
         id,
@@ -123,6 +128,7 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
         memoryMiB: mebibytes(String(asked.memory ?? "0")),
         image: String(first.spec?.containers?.[0]?.image ?? ""),
         ...(isWarm ? { warm: true } : {}),
+        ...(resKey ? { key: String(resKey) } : {}),
       }
     })
   }
@@ -139,9 +145,11 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
       readonly warmImages?: ReadonlyArray<ImageSpec>
       readonly hasEgress?: boolean
       readonly warm?: boolean
+      readonly key?: string
     },
     announce: (message: string) => void,
   ): Promise<Reservation> => {
+    const key = request.key !== undefined ? validateReserveKey(request.key, "--key") : undefined
     if (request.warm && !request.image) {
       throw fail("--warm needs the profile's image and cannot be combined with --no-image")
     }
@@ -154,9 +162,10 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
         `profile ${profile} may hold room for ${config.reserve} sandbox${config.reserve === 1 ? "" : "es"} in all ([nitro] reserve)${held ? `, and ${held} ${held === 1 ? "is" : "are"} held already (\`sbx reserve ls\`)` : ""}: ${request.count} more is too many`,
       )
     }
-    const arch = config.platform.split("/")[1]!
+    const resolved = request.image ? await cluster.resolveImage(request.image, announce) : null
+    const arch = resolved?.arch ?? config.platform.split("/")[1]!
     const platform = `linux/${arch}`
-    let image = SMALL_IMAGE
+    let image = resolved?.image ?? SMALL_IMAGE
     let initImages: string[] = []
     if (request.image) {
       const uniqueWarm = new Map<string, ImageSpec>()
@@ -164,11 +173,7 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
         const hash = imageHash(warm, platform)
         if (!uniqueWarm.has(hash)) uniqueWarm.set(hash, warm)
       }
-      const [mainUri, ...warmUris] = await Promise.all([
-        images.ensure(request.image, platform, announce),
-        ...[...uniqueWarm.values()].map((spec) => images.ensure(spec, platform, announce)),
-      ])
-      image = mainUri!
+      const warmUris = await Promise.all([...uniqueWarm.values()].map((spec) => images.ensure(spec, platform, announce)))
       initImages = [...new Set([...warmUris, ...(request.hasEgress ? [SMALL_IMAGE] : [])])].filter((uri) => uri !== image)
     }
     const id = randomBytes(3).toString("hex")
@@ -190,6 +195,7 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
           memoryMiB: request.memoryMiB,
           image,
           arch,
+          ...(key ? { reservationKey: key } : {}),
           ...(initImages.length ? { initImages } : {}),
         }),
       )
@@ -208,14 +214,25 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
           // No sandbox's pod is called this: theirs start with "sbx-".
           name: `hold-${id}-${i + 1}`,
           namespace: config.namespace,
-          labels: { "sbxctl.dev/app": config.app, [ROLE]: "reservation", [RESERVATION]: id, [PROFILE]: profileLabel, [OWNER]: ownerLabel },
+          labels: {
+            "sbxctl.dev/app": config.app,
+            [ROLE]: "reservation",
+            [RESERVATION]: id,
+            ...(key ? { [RESERVATION_KEY]: key } : {}),
+            [PROFILE]: profileLabel,
+            [OWNER]: ownerLabel,
+            "sbxctl.dev/arch": arch,
+            "sbxctl.dev/cpu": String(request.cpu),
+            "sbxctl.dev/mem": String(request.memoryMiB),
+          },
           annotations: { "karpenter.sh/do-not-disrupt": "true", [EXPIRES]: expires },
         },
         spec: {
           // As a sandbox's pod, so that it is given the kind of node a sandbox is given.
           runtimeClassName: config.runtimeClass,
           nodeSelector: { "kubernetes.io/arch": arch },
-          priorityClassName: config.reservePriorityClass,
+          // Unkeyed slots yield to any sandbox (`sbx-reserve`); keyed slots run at normal priority so unkeyed sandboxes cannot preempt them.
+          ...(key ? {} : { priorityClassName: config.reservePriorityClass }),
           restartPolicy: "Never",
           automountServiceAccountToken: false,
           enableServiceLinks: false,
@@ -295,16 +312,42 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
     }
   }
 
-  const list = async (profile: string): Promise<Reservation[]> => reservations(await slots(profile))
+  const list = async (profile: string, opts?: { readonly key?: string }): Promise<Reservation[]> => {
+    const key = opts?.key !== undefined ? validateReserveKey(opts.key, "--key") : undefined
+    return reservations(await slots(profile, key))
+  }
 
-  /** Let room go: the reservations named, or every one this person made. Returns what was let go. */
-  const release = async (profile: string, which: ReadonlyArray<string> | "mine"): Promise<Reservation[]> => {
+  /** Let room go: the reservations named, by key, or every one this person made. Returns what was let go. */
+  const release = async (profile: string, which: ReadonlyArray<string> | "mine" | { readonly key: string }): Promise<Reservation[]> => {
     const held = await list(profile)
     const person = labelOf(me())
-    const going = which === "mine" ? held.filter((r) => r.by === person) : which.map((id) => held.find((r) => r.id === id) ?? id)
-    const unknown = going.filter((r): r is string => typeof r === "string")
-    if (unknown.length) throw fail(`profile ${profile} holds no reservation ${unknown.join(", ")}${held.length ? ` (it holds ${held.map((r) => r.id).join(", ")})` : " (it holds none)"}`)
-    const found = going as Reservation[]
+    const checkOwner = served() && process.env.SBX_PERSON_ADMIN !== "1"
+    let found: Reservation[]
+    if (which === "mine") {
+      found = held.filter((r) => r.by === person)
+    } else if (!Array.isArray(which) && "key" in which) {
+      const key = validateReserveKey(which.key, "--key")
+      found = held.filter((r) => r.key === key)
+      if (!found.length) {
+        const heldKeys = [...new Set(held.map((r) => r.key).filter(Boolean))]
+        throw fail(
+          `profile ${profile} holds no reservation with key "${key}"${heldKeys.length ? ` (it holds keys ${heldKeys.join(", ")})` : held.length ? " (only unkeyed reservations are held)" : " (it holds none)"}`,
+        )
+      }
+      if (checkOwner) {
+        const other = found.find((r) => r.by !== person)
+        if (other) throw fail(`reservation ${other.id} (key ${key}) was made by ${other.by}, not you (an admin may release it)`)
+      }
+    } else {
+      const matched = which.map((id) => held.find((r) => r.id === id) ?? id)
+      const unknown = matched.filter((r): r is string => typeof r === "string")
+      if (unknown.length) throw fail(`profile ${profile} holds no reservation ${unknown.join(", ")}${held.length ? ` (it holds ${held.map((r) => r.id).join(", ")})` : " (it holds none)"}`)
+      found = matched as Reservation[]
+      if (checkOwner) {
+        const other = found.find((r) => r.by !== person)
+        if (other) throw fail(`reservation ${other.id} was made by ${other.by}, not you (an admin may release it)`)
+      }
+    }
     await Promise.all(
       found.map((r) =>
         // Until they are gone: room that is still being given back looks taken to whatever is made
@@ -334,25 +377,29 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
   {
     name: "reserve",
     summary:
-      "hold room on the cluster for COUNT sandboxes ahead of time: nodes that are up and have the profile's image, so that new sandboxes start in seconds. A sandbox that is made takes a slot's place. Costs what the nodes cost until --ttl (30m; 12h at most) or `sbx reserve rm`. Prints the reservation's id",
+      "hold room on the cluster for COUNT sandboxes ahead of time: nodes that are up and have the profile's image, so that new sandboxes start in seconds. A sandbox that is made takes a slot's place (with --key, only sandboxes created with --reserve-key KEY). Costs what the nodes cost until --ttl (30m; 12h at most) or `sbx reserve rm`. Prints the reservation's id",
+    remote: true,
     options: {
       count: { type: "string", description: "how many sandboxes' worth of room" },
       ttl: { type: "string", description: "how long it is held at the most: 30m, 2h (default 30m, at most 12h)" },
       wait: { type: "boolean", description: "wait until the nodes are up and have the image" },
       warm: { type: "boolean", description: "pre-boot warm standby sandboxes (ephemeral disk, ready to claim)" },
+      key: { type: "string", description: "hold these slots exclusively for sandboxes created with --reserve-key KEY" },
       "no-image": { type: "boolean", description: "hold the nodes only, without the profile's image on them" },
       json: { type: "boolean", description: "print the reservation as JSON" },
     },
     run: async (ctx, { values, positionals }) => {
-      const usage = "usage: sbx reserve --count N [--ttl 30m] [--wait] [--warm] [--no-image] [--json]"
+      const usage = "usage: sbx reserve --count N [--ttl 30m] [--wait] [--warm] [--key KEY] [--no-image] [--json]"
       if (positionals.length) throw new Error(`${usage} (\`sbx reserve ls\` lists what is held, \`sbx reserve rm ID\` lets it go)`)
       const count = Number(values.count)
       if (typeof values.count !== "string" || !Number.isInteger(count) || count < 1) throw new Error(`${usage}: --count is how many sandboxes to hold room for, 1 or more`)
+      const key = typeof values.key === "string" ? validateReserveKey(values.key, "--key") : undefined
       const seconds = ttlSeconds(values.ttl as string | undefined)
       const { cpu, memoryMiB } = ctx.settings
       const noImage = values["no-image"] === true
       const warm = values.warm === true
       if (warm && noImage) throw new Error(`${usage}: --warm cannot be combined with --no-image`)
+      const startImage = noImage ? undefined : await (ctx.startSpec ? ctx.startSpec() : ctx.imageSpec())
       const companions = noImage ? undefined : await ctx.companionSpecs?.().catch(() => undefined)
       let made = await held.reserve(
         ctx.profile.name,
@@ -362,13 +409,15 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
           cpu,
           memoryMiB,
           ...(warm ? { warm: true } : {}),
-          ...(noImage ? {} : { image: ctx.imageSpec(), ...(companions ? { warmImages: companions.sidecarImages, hasEgress: companions.hasEgress } : {}) }),
+          ...(key ? { key } : {}),
+          ...(startImage ? { image: startImage, ...(companions ? { warmImages: companions.sidecarImages, hasEgress: companions.hasEgress } : {}) } : {}),
         },
         ctx.say,
       )
       ctx.say(
-        `holding ${warm ? "warm standby " : "room for "}${count} sandbox${count === 1 ? "" : "es"} of profile ${ctx.profile.name} on ${config.description} until ${until(made.expires)} at the latest (reservation ${made.id}): ${made.cpu} vCPU and ${made.memoryMiB} MiB each`,
+        `holding ${warm ? "warm standby " : "room for "}${count} sandbox${count === 1 ? "" : "es"} of profile ${ctx.profile.name} on ${config.description} until ${until(made.expires)} at the latest (reservation ${made.id}${made.key ? `, key ${made.key}` : ""}): ${made.cpu} vCPU and ${made.memoryMiB} MiB each`,
       )
+      if (made.key) ctx.say(`only sandboxes created with \`--reserve-key ${made.key}\` will use these slots`)
       if (values.wait === true) {
         const t0 = Date.now()
         made = (await held.wait(ctx.profile.name, made.id, ctx.say, 900_000, warm)) ?? { ...made, slots: 0, ready: 0 }
@@ -381,30 +430,53 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
   {
     name: "reserve ls",
     summary: "the room that is held for the profile: each reservation, who made it, how many of its slots are left and ready, and when it ends",
-    options: { json: { type: "boolean", description: "print them as JSON" } },
+    remote: true,
+    options: {
+      key: { type: "string", description: "only reservations with this key" },
+      json: { type: "boolean", description: "print them as JSON" },
+    },
     run: async (ctx, { values, positionals }) => {
-      if (positionals.length) throw new Error("usage: sbx reserve ls [--json]")
-      const all = await held.list(ctx.profile.name)
+      if (positionals.length) throw new Error("usage: sbx reserve ls [--key KEY] [--json]")
+      const key = typeof values.key === "string" ? validateReserveKey(values.key, "--key") : undefined
+      const all = await held.list(ctx.profile.name, key ? { key } : undefined)
       const total = all.reduce((n, r) => n + r.slots, 0)
       if (values.json === true) return void console.log(JSON.stringify({ profile: ctx.profile.name, max: config.reserve, held: total, reservations: all }, null, 2))
-      if (!all.length) return void console.log(`no room is held for profile ${ctx.profile.name} (it may hold ${config.reserve}: sbx reserve --count N)`)
-      console.log(`${"ID".padEnd(8)} ${"BY".padEnd(12)} ${"SLOTS".padEnd(6)} ${"READY".padEnd(6)} ${"UNTIL".padEnd(6)} EACH`)
-      for (const r of all) console.log(`${r.id.padEnd(8)} ${r.by.padEnd(12)} ${String(r.slots).padEnd(6)} ${String(r.ready).padEnd(6)} ${until(r.expires).padEnd(6)} ${r.cpu} vCPU, ${r.memoryMiB} MiB${r.warm ? " (warm)" : ""}`)
+      if (!all.length) {
+        return void console.log(
+          key
+            ? `no room is held for profile ${ctx.profile.name} with key ${key} (it may hold ${config.reserve}: sbx reserve --count N --key ${key})`
+            : `no room is held for profile ${ctx.profile.name} (it may hold ${config.reserve}: sbx reserve --count N)`,
+        )
+      }
+      const hasKeys = all.some((r) => Boolean(r.key))
+      const keyCol = hasKeys ? Math.max(5, ...all.map((r) => (r.key ?? "-").length)) + 1 : 0
+      console.log(`${"ID".padEnd(8)} ${"BY".padEnd(12)} ${"SLOTS".padEnd(6)} ${"READY".padEnd(6)} ${"UNTIL".padEnd(6)} ${hasKeys ? `${"KEY".padEnd(keyCol)}` : ""}EACH`)
+      for (const r of all) {
+        console.log(`${r.id.padEnd(8)} ${r.by.padEnd(12)} ${String(r.slots).padEnd(6)} ${String(r.ready).padEnd(6)} ${until(r.expires).padEnd(6)} ${hasKeys ? `${(r.key ?? "-").padEnd(keyCol)}` : ""}${r.cpu} vCPU, ${r.memoryMiB} MiB${r.warm ? " (warm)" : ""}`)
+      }
       console.log(`\n${total} of ${config.reserve} held`)
     },
   },
   {
     name: "reserve rm",
-    summary: "let held room go before its time: the reservations named, or with --all every one you made",
+    summary: "let held room go before its time: the reservations named, those with --key, or with --all every one you made",
+    remote: true,
     positionals: "ID...",
-    options: { all: { type: "boolean", description: "every reservation you made" }, json: { type: "boolean", description: "print what was let go as JSON" } },
+    options: {
+      all: { type: "boolean", description: "every reservation you made" },
+      key: { type: "string", description: "every reservation with this key" },
+      json: { type: "boolean", description: "print what was let go as JSON" },
+    },
     run: async (ctx, { values, positionals }) => {
       const all = values.all === true
-      if (all === positionals.length > 0) throw new Error("usage: sbx reserve rm ID... [--json], or sbx reserve rm --all [--json]")
-      const gone = await held.release(ctx.profile.name, all ? "mine" : positionals)
+      const byKey = typeof values.key === "string"
+      const modes = Number(all) + Number(byKey) + Number(positionals.length > 0)
+      if (modes !== 1) throw new Error("usage: sbx reserve rm ID... [--json], sbx reserve rm --key KEY [--json], or sbx reserve rm --all [--json]")
+      const key = byKey ? validateReserveKey(values.key as string, "--key") : undefined
+      const gone = await held.release(ctx.profile.name, all ? "mine" : key ? { key } : positionals)
       const slots = gone.reduce((n, r) => n + r.slots, 0)
       ctx.say(gone.length ? `let go of ${gone.map((r) => r.id).join(", ")}: room for ${slots} sandbox${slots === 1 ? "" : "es"}. A node with nothing left on it goes ten minutes later` : "you hold no room")
-      if (values.json === true) console.log(JSON.stringify({ profile: ctx.profile.name, removed: gone.map((r) => r.id), slots }, null, 2))
+      if (values.json === true) console.log(JSON.stringify({ profile: ctx.profile.name, removed: gone.map((r) => r.id), slots, ...(key ? { key } : {}) }, null, 2))
     },
   },
 ]

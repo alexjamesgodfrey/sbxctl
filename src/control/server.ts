@@ -25,6 +25,7 @@ import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import type { Identity, SignIn } from "../core/auth.ts"
 import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
+import type { PluginCommand } from "../core/plugin.ts"
 import { selfCommand } from "../core/self.ts"
 import { checkedPerson, WAKE_FOR, WAKE_UNOWNED, type PersonInfo } from "../core/served.ts"
 import { account, me } from "../core/shared.ts"
@@ -96,6 +97,16 @@ const row = (argv: ReadonlyArray<string>): CommandInfo | undefined => {
   const found = rowsFor(words)
   return found.length === 1 ? found[0] : undefined
 }
+
+/** Direct (unproxied) providers for a profile, falling back to `profile` when already direct. */
+const directProvidersOf = (profile: ProfileConfig) =>
+  providersOf(profile.direct ? { provider: profile.direct.providers[0]!, providers: profile.direct.providers } : profile)
+
+/** Plugin and provider commands defined for a profile, preserving their owning plugin/provider id. */
+const profileCommands = (profile: ProfileConfig): ReadonlyArray<{ readonly command: PluginCommand; readonly plugin: string }> => [
+  ...profile.plugins.flatMap((plugin) => (plugin.commands ?? []).map((command) => ({ command, plugin: plugin.id }))),
+  ...directProvidersOf(profile).flatMap((provider) => (provider.commands ?? []).map((command) => ({ command, plugin: provider.name }))),
+]
 
 export const serve = (options: ServeOptions) => {
   const { root, say } = options
@@ -242,9 +253,18 @@ export const serve = (options: ServeOptions) => {
       throw new Refused(400, `\`sbx ${found.name}\` is about the machine it is typed on, so this control plane does not run it: run it there`)
     }
     // A command of one of the profile's plugins or providers.
-    const added = [...who.profile.plugins.flatMap((plugin) => plugin.commands ?? []), ...providersOf(who.profile.direct ? { provider: who.profile.direct.providers[0]!, providers: who.profile.direct.providers } : who.profile).flatMap((provider) => provider.commands ?? [])]
-    const theirs = added.filter((one) => one.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.name.length - a.name.length)[0]
-    if (!theirs) throw new Refused(400, `sbx has no command "${command}" in profile ${who.profile.name}: GET /v1/commands lists them`)
+    const added = profileCommands(who.profile)
+    const theirs = added.filter((one) => one.command.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.command.name.length - a.command.name.length)[0]?.command
+    if (!theirs) {
+      if (command === "reserve") {
+        const hasNitro = directProvidersOf(who.profile).some((p) => p.name === "nitro")
+        if (hasNitro) {
+          throw new Refused(400, `\`sbx reserve\` is off in profile ${who.profile.name} ([nitro] reserve = 0): an admin can turn it on with \`sbx profile set ${who.profile.name} nitro.reserve N\``)
+        }
+        throw new Refused(400, `\`sbx reserve\` is the nitro provider's, which profile ${who.profile.name} does not have`)
+      }
+      throw new Refused(400, `sbx has no command "${command}" in profile ${who.profile.name}: GET /v1/commands lists them`)
+    }
     if (who.identity && !theirs.remote) throw new Refused(400, `\`sbx ${theirs.name}\` is about the machine it is typed on, so this control plane does not run it: run it there`)
   }
 
@@ -478,7 +498,9 @@ export const serve = (options: ServeOptions) => {
     }
     if (path === "/v1/commands" && request.method === "GET") {
       const who = await caller(request, url.searchParams.get("profile"))
-      const added = who.profile.plugins.flatMap((plugin) => (plugin.commands ?? []).filter((one) => !one.internal).map((one) => ({ name: one.name, args: one.positionals ?? "", summary: one.summary, plugin: plugin.id, options: Object.keys(one.options ?? {}).map((o) => `--${o}`), control: one.remote ? "forward" : "local" })))
+      const added = profileCommands(who.profile)
+        .filter(({ command }) => !command.internal)
+        .map(({ command: one, plugin }) => ({ name: one.name, args: one.positionals ?? "", summary: one.summary, plugin, options: Object.keys(one.options ?? {}).map((o) => `--${o}`), control: one.remote ? "forward" : "local" }))
       return json({ commands: COMMANDS, profile: who.profile.name, pluginCommands: added })
     }
     if (request.method !== "POST") return json({ error: `there is nothing at ${request.method} ${path}: see GET /v1` }, 404)

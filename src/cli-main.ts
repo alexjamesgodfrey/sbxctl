@@ -83,11 +83,11 @@ const withEngine = <A>(root: Root, store: Store, profileName: string, use: (engi
  * The commands of what is off unless a profile turns it on: the setting that does, what to set it
  * to, and whose commands they are. `provider`: they are that provider's, for a profile that has it.
  */
-const OPT_IN_COMMANDS: Readonly<Record<string, { readonly setting: string; readonly on: string; readonly of: string; readonly provider?: string }>> = {
+const OPT_IN_COMMANDS: Readonly<Record<string, { readonly setting: string; readonly on: string; readonly of: string; readonly provider?: string; readonly remote?: boolean }>> = {
   image: { setting: "image.enabled", on: "true", of: "the image plugin" },
   sessions: { setting: "sessions.enabled", on: "true", of: "the sessions plugin" },
   browse: { setting: "browse.enabled", on: "true", of: "the browse plugin" },
-  reserve: { setting: "nitro.reserve", on: "N (how many sandboxes' worth of room may be held at once)", of: "holding room ahead of time", provider: "nitro" },
+  reserve: { setting: "nitro.reserve", on: "N (how many sandboxes' worth of room may be held at once)", of: "holding room ahead of time", provider: "nitro", remote: true },
 }
 
 /** The commands a profile's plugins add, and those its providers add (ProviderDefinition.commands). */
@@ -97,7 +97,7 @@ const addedCommands = (profile: ProfileConfig) => [
 ]
 
 /** The first positional argument, skipping options and the values of those that take one. */
-const VALUE_OPTIONS = new Set(["--repo", "--branch", "--snapshot", "-n", "--cron", "--tz", "--at", "--rm", "--tag", "--cwd", "--timeout"])
+const VALUE_OPTIONS = new Set(["--repo", "--branch", "--snapshot", "--reserve-key", "-n", "--cron", "--tz", "--at", "--rm", "--tag", "--cwd", "--timeout"])
 const firstPositional = (args: ReadonlyArray<string>): string | undefined => {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
@@ -1127,7 +1127,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       return 0
     }
     case "up": {
-      const v = values({ repo: { type: "string" }, branch: { type: "string" }, snapshot: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string" }, branch: { type: "string" }, snapshot: { type: "string" }, "reserve-key": { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
       let tags: Record<string, string> = {}
       try {
         tags = Object.fromEntries((v.tag ?? []).map(parseTag))
@@ -1140,6 +1140,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
             ...(v.repo ? { repo: v.repo } : {}),
             ...(v.branch ? { branch: v.branch } : {}),
             ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
+            ...(v["reserve-key"] !== undefined ? { reserveKey: v["reserve-key"] } : {}),
             ...(v.tag?.length ? { tags } : {}),
             ...(v["wait-setup"] ? { waitSetup: true } : {}),
             pair: v.pair ?? false,
@@ -1778,6 +1779,15 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   const match = (c: PluginCommand) => c.name.split(" ").every((word, i) => all[i] === word)
   const found = commands.filter(match).sort((a, b) => b.name.length - a.name.length)[0]
   if (!found) {
+    // If a profile uses a control plane whose team settings may have enabled an opt-in remote
+    // command (`nitro.reserve`), forward so the control plane decides authoritatively.
+    const off = OPT_IN_COMMANDS[command]
+    if (control && off?.remote && (!off.provider || providersOf(profile).some((d) => d.name === off.provider))) {
+      if (off.provider && asked !== undefined && asked !== off.provider) {
+        throw fail(`\`${prog} ${command}\` is the ${off.provider} provider's: it does not take --provider ${asked}`)
+      }
+      return forward()
+    }
     // One line, as every failure is: the list itself is `sbx commands`.
     const known = [...new Set([...COMMANDS.map((c) => c.name.split(" ")[0]!), ...commands.filter((c) => !c.internal).map((c) => c.name.split(" ")[0]!)])]
     const spaced = /\s/.test(command) ? " It was given as one word: a command and its options are separate arguments." : ""
@@ -1789,7 +1799,6 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       process.stderr.write(`${prog}: \`${prog} ${command}\` is ${family.join(", ")}: say which. \`${prog} commands\` lists what each does\n`)
       return 2
     }
-    const off = OPT_IN_COMMANDS[command]
     if (off?.provider && !providersOf(profile).some((d) => d.name === off.provider)) {
       process.stderr.write(`${prog}: \`${prog} ${command}\` is the ${off.provider} provider's, which profile ${profileName} does not have (it is on ${providersOf(profile).map((d) => d.name).join(" and ")})\n`)
       return 2
@@ -1811,10 +1820,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     return 0
   }
   const args = parseArgs({ args: own, options: { ...found.options }, allowPositionals: true, strict: true })
-  // One that needs the profile's credentials and nothing of this machine: its control plane runs it.
-  if (control && found.remote) return forward()
   // A provider's own command runs on that provider, and on no other.
   if (found.provider && asked !== undefined && asked !== found.provider) throw fail(`\`${prog} ${found.name}\` is the ${found.provider} provider's: it does not take --provider ${asked}`)
+  // One that needs the profile's credentials and nothing of this machine: its control plane runs it.
+  if (control && found.remote) return forward()
   // A plugin's command is about a sandbox when its first argument names one of the profile's
   // (`sbx ssh NAME`): it runs on that sandbox's provider. --provider, when given, is what it runs on.
   const code = await engine(

@@ -30,6 +30,8 @@ export interface FakeNitro {
   dockerRunning: boolean
   /** What a new pod's phase is: "Pending" keeps it from ever running. */
   newPodPhase: "Running" | "Pending"
+  /** Default spec.nodeName for a Running Pod if spec.nodeName is unset. */
+  newPodNodeName?: string
   /** Make `kubectl delete pod` fail with this. */
   deleteFails?: string
   onExec?: (command: string, stdin?: string) => RunResult | undefined
@@ -259,7 +261,13 @@ export const fakeNitro = (): FakeNitro => {
         if (object.kind === "Pod" && object.spec.priorityClassName && !state.the("priorityclass", object.spec.priorityClassName)) {
           return err(`Error from server (Forbidden): pods "${object.metadata.name}" is forbidden: no PriorityClass with name ${object.spec.priorityClassName} was found`)
         }
-        if (object.kind === "Pod") object.status = { phase: state.newPodPhase, podIP: `10.77.0.${++seq}`, containerStatuses: [{ state: state.newPodPhase === "Running" ? { running: {} } : {} }] }
+        if (object.kind === "Pod") {
+          object.status = { phase: state.newPodPhase, podIP: `10.77.0.${++seq}`, containerStatuses: [{ state: state.newPodPhase === "Running" ? { running: {} } : {} }] }
+          object.metadata.resourceVersion ??= String(++seq)
+          if (state.newPodPhase === "Running") {
+            object.spec = { ...object.spec, nodeName: object.spec?.nodeName ?? state.newPodNodeName ?? "node-1" }
+          }
+        }
         if (object.kind === "Pod") object.metadata.creationTimestamp ??= new Date().toISOString()
         if (object.kind === "Service") object.spec.clusterIP = `172.20.0.${++seq}`
         put(object, ns)

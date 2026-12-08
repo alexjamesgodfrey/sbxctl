@@ -646,6 +646,17 @@ describe("the engine on a person's machine, for a profile with a control plane",
     expect(await failure(engine.preview("pr-1", { branch: "feat" }))).toContain("team's control plane does not make them yet")
   })
 
+  test("up: forwards --reserve-key to the control plane and validates locally first", async () => {
+    const { engine } = await through([])
+    await run(engine.up("keyed", { reserveKey: "eval-1", open: false }))
+    const up = world.calls().find((call) => call.argv.includes("up"))!
+    expect(up.argv).toEqual(["-p", "team", "up", "keyed", "--reserve-key", "eval-1"])
+
+    const before = world.calls().length
+    expect(await failure(engine.up("keyed", { reserveKey: "bad key!", open: false }))).toContain("--reserve-key")
+    expect(world.calls().length).toBe(before)
+  })
+
   test("a command that enters a sandbox someone else woke asks the control plane to let this person in, once", async () => {
     const said: string[] = []
     const plugin = noting(said)
@@ -974,5 +985,63 @@ describe("a control plane's scheduled wakes", () => {
 
   test("not for a profile nobody signs in to, nor for one that is not shared", () => {
     expect(said.some((line) => line.startsWith("acting on the schedules"))).toBe(false)
+  })
+})
+
+describe("provider commands and reserve integration through the control plane", () => {
+  test("lists nitro provider commands as forward, runs reserve through POST /v1/call with SBX_SERVED=1, and refuses with 400 when disabled", async () => {
+    const { nitro } = await import("../src/providers/nitro/index.ts")
+    const { ssh } = await import("../src/plugins/ssh/index.ts")
+    const auth = oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com"] })
+    const nitroBase = fakeProvider().definition
+    const nitroWithCmds: typeof nitroBase = {
+      ...nitroBase,
+      name: "nitro",
+      commands: [
+        { name: "reserve", summary: "hold room", remote: true, options: { count: { type: "string" }, warm: { type: "boolean" }, key: { type: "string" }, json: { type: "boolean" } }, run: () => {} },
+        { name: "reserve ls", summary: "list room", remote: true, options: { key: { type: "string" }, json: { type: "boolean" } }, run: () => {} },
+        { name: "reserve rm", summary: "release room", remote: true, positionals: "ID...", options: { all: { type: "boolean" }, key: { type: "string" }, json: { type: "boolean" } }, run: () => {} },
+      ],
+    }
+    const srvRoot = rootFromInput(join(TMP, "nitro-cp.ts"), {
+      profiles: {
+        nitroteam: { provider: nitroWithCmds, plugins: [], ...SETTINGS, auth },
+        noreserve: { provider: nitro({ region: "us-west-2", reserve: 0 }), plugins: [ssh()], ...SETTINGS, auth },
+        other: { provider: fakeProvider().definition, plugins: [], ...SETTINGS, auth },
+      },
+    })
+    const srv = serve({ root: srvRoot, host: "127.0.0.1", port: 0, say: () => {}, self: SELF })
+    const base = `http://127.0.0.1:${srv.server.port}`
+    try {
+      const bo = await as("bo@example.com")
+      const listed = (await (await fetch(`${base}/v1/commands?profile=nitroteam`, { headers: bo })).json()) as {
+        profile: string
+        pluginCommands: Array<{ name: string; plugin: string; control: string }>
+      }
+      expect(listed.profile).toBe("nitroteam")
+      expect(listed.pluginCommands).toEqual([
+        expect.objectContaining({ name: "reserve", plugin: "nitro", control: "forward" }),
+        expect.objectContaining({ name: "reserve ls", plugin: "nitro", control: "forward" }),
+        expect.objectContaining({ name: "reserve rm", plugin: "nitro", control: "forward" }),
+      ])
+
+      const called = await post(base, "/v1/call", { profile: "nitroteam", argv: ["reserve", "--count", "2", "--warm", "--key", "eval-1", "--json"] }, bo)
+      expect(called.status).toBe(200)
+      expect(called.body.exit).toBe(0)
+      const out = JSON.parse(called.body.stdout) as { argv: string[]; env: Record<string, string | undefined> }
+      expect(out.argv).toEqual(["reserve", "--count", "2", "--warm", "--key", "eval-1", "--json"])
+      expect(out.env).toMatchObject({ SBX_SERVED: "1", SBX_USER: "bo" })
+
+      const off = await post(base, "/v1/call", { profile: "noreserve", argv: ["reserve", "--count", "1"] }, bo)
+      expect(off.status).toBe(400)
+      expect(off.body.error).toContain("[nitro] reserve = 0")
+      expect(off.body.error).toContain("sbx profile set noreserve nitro.reserve N")
+
+      const wrong = await post(base, "/v1/call", { profile: "other", argv: ["reserve", "--count", "1"] }, bo)
+      expect(wrong.status).toBe(400)
+      expect(wrong.body.error).toContain("the nitro provider's")
+    } finally {
+      srv.stop()
+    }
   })
 })

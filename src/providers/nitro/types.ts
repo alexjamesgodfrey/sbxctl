@@ -473,3 +473,6 @@ export interface ExitRecord {
 }
 
 export const shortMessage = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)).split("\n")[0]!.slice(0, 400)
+
+/** Label tying reserved nodes/standby pods and keyed sandboxes to a reservation pool (`--key` / `--reserve-key`). */
+export const RESERVATION_KEY = "sbxctl.dev/reservation-key"

@@ -91,6 +91,14 @@ class AsyncReservation:
     def image(self) -> str:
         return self.info.image
 
+    @property
+    def warm(self) -> bool:
+        return self.info.warm
+
+    @property
+    def key(self) -> Optional[str]:
+        return self.info.key
+
     async def refresh(self) -> ReservationInfo:
         listed = await self._client.reservations(profile=self.profile)
         for item in listed.reservations:
@@ -106,6 +114,8 @@ class AsyncReservation:
             cpu=self.info.cpu,
             memory_mib=self.info.memory_mib,
             image=self.info.image,
+            warm=self.info.warm,
+            key=self.info.key,
             profile=self.profile,
             ttl_seconds=self.info.ttl_seconds,
             max=self.info.max,
@@ -201,6 +211,7 @@ class AsyncSandboxInstance:
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
         provider: Optional[str] = None,
+        reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: bool = False,
         pair: bool = False,
@@ -221,6 +232,8 @@ class AsyncSandboxInstance:
             params["snapshot"] = snapshot
         if provider is not None:
             params["provider"] = provider
+        if reserve_key is not None:
+            params["reserveKey"] = reserve_key
         if tags:
             params["tags"] = dict(tags)
         data = await self._client._call("sandbox.up", params)
@@ -719,6 +732,8 @@ class _AsyncSandboxRunContext:
         reserve_ttl: Optional[str | int],
         reserve_wait: bool,
         reserve_no_image: bool,
+        reserve_warm: bool,
+        reserve_key: Optional[str],
         prewarm: bool,
     ) -> None:
         self._sbx = sbx
@@ -726,6 +741,8 @@ class _AsyncSandboxRunContext:
         self._reserve_ttl = reserve_ttl
         self._reserve_wait = reserve_wait
         self._reserve_no_image = reserve_no_image
+        self._reserve_warm = reserve_warm
+        self._reserve_key = reserve_key
         self._prewarm = prewarm
 
     async def __aenter__(self) -> AsyncSandbox:
@@ -734,6 +751,8 @@ class _AsyncSandboxRunContext:
             reserve_ttl=self._reserve_ttl,
             reserve_wait=self._reserve_wait,
             reserve_no_image=self._reserve_no_image,
+            reserve_warm=self._reserve_warm,
+            reserve_key=self._reserve_key,
             prewarm=self._prewarm,
         )
         return self._sbx
@@ -762,6 +781,8 @@ class AsyncSandbox:
         reserve_ttl: Optional[str | int] = None,
         reserve_wait: bool = True,
         reserve_no_image: bool = False,
+        reserve_warm: bool = False,
+        reserve_key: Optional[str] = None,
         pool_size: Optional[int] = None,
         pool_max_size: Optional[int] = None,
         repo: Optional[str] = None,
@@ -803,6 +824,8 @@ class AsyncSandbox:
         self.reserve_ttl = reserve_ttl
         self.reserve_wait = reserve_wait
         self.reserve_no_image = reserve_no_image
+        self.reserve_warm = reserve_warm
+        self.reserve_key = reserve_key
         self.pool_size = pool_size
         self.pool_max_size = pool_max_size
         self.repo = repo
@@ -828,6 +851,7 @@ class AsyncSandbox:
         self._owned_pools: list[AsyncSandboxPool] = []
         self._shared_pool: Optional[AsyncSandboxPool] = None
         self._reservation: Optional[AsyncReservation] = None
+        self._run_reserve_key: Optional[str] = None
 
     @property
     def functions(self) -> tuple[AsyncRemoteFunction[Any], ...]:
@@ -874,6 +898,13 @@ class AsyncSandbox:
     ) -> Any:
         return await self._ensure_transport().call(method, params, timeout=timeout)
 
+    def _resolve_reserve_key(self, reserve_key: Optional[str]) -> Optional[str]:
+        if reserve_key is not None:
+            return reserve_key
+        if self._run_reserve_key is not None:
+            return self._run_reserve_key
+        return self.reserve_key
+
     async def _start(
         self,
         *,
@@ -881,14 +912,19 @@ class AsyncSandbox:
         reserve_ttl: Optional[str | int],
         reserve_wait: bool,
         reserve_no_image: bool,
+        reserve_warm: bool,
+        reserve_key: Optional[str],
         prewarm: bool,
     ) -> None:
+        self._run_reserve_key = reserve_key
         try:
             if reserve is not None and reserve > 0 and self._reservation is None:
                 self._reservation = await self.reserve(
                     reserve,
                     ttl=reserve_ttl,
                     wait=reserve_wait,
+                    warm=reserve_warm,
+                    key=reserve_key,
                     no_image=reserve_no_image,
                     profile=self.profile,
                 )
@@ -901,6 +937,7 @@ class AsyncSandbox:
                     repo=self.repo,
                     branch=self.branch,
                     snapshot=self.snapshot,
+                    reserve_key=reserve_key,
                     wait_setup=self.wait_setup,
                     on_release=self.on_release,
                     on_exit=self.pool_on_exit,
@@ -928,6 +965,7 @@ class AsyncSandbox:
         self._shared_pool = None
         res = self._reservation
         self._reservation = None
+        self._run_reserve_key = None
 
         for p in pools:
             try:
@@ -965,6 +1003,8 @@ class AsyncSandbox:
         reserve_ttl: Optional[str | int] = None,
         reserve_wait: Optional[bool] = None,
         reserve_no_image: Optional[bool] = None,
+        reserve_warm: Optional[bool] = None,
+        reserve_key: Optional[str] = None,
         prewarm: bool = True,
     ) -> _AsyncSandboxRunContext:
         """Start configured reservations and warm pools cleanly for `async with sbx.run():`."""
@@ -974,6 +1014,8 @@ class AsyncSandbox:
             reserve_ttl=self.reserve_ttl if reserve_ttl is None else reserve_ttl,
             reserve_wait=self.reserve_wait if reserve_wait is None else reserve_wait,
             reserve_no_image=self.reserve_no_image if reserve_no_image is None else reserve_no_image,
+            reserve_warm=self.reserve_warm if reserve_warm is None else reserve_warm,
+            reserve_key=self.reserve_key if reserve_key is None else reserve_key,
             prewarm=prewarm,
         )
 
@@ -988,6 +1030,8 @@ class AsyncSandbox:
             reserve_ttl=self.reserve_ttl,
             reserve_wait=self.reserve_wait,
             reserve_no_image=self.reserve_no_image,
+            reserve_warm=self.reserve_warm,
+            reserve_key=self.reserve_key,
             prewarm=True,
         )
         return self
@@ -1078,6 +1122,7 @@ class AsyncSandbox:
         repo: Optional[str] = None,
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
+        reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: Optional[bool] = None,
         pair: bool = False,
@@ -1094,6 +1139,7 @@ class AsyncSandbox:
         eff_repo = self.repo if repo is None else repo
         eff_branch = self.branch if branch is None else branch
         eff_snapshot = self.snapshot if snapshot is None else snapshot
+        eff_reserve_key = self._resolve_reserve_key(reserve_key)
         merged_tags = {**(self.tags or {}), **({str(k): str(v) for k, v in tags.items()} if tags else {})}
         if p is not None:
             params["profile"] = p
@@ -1105,6 +1151,8 @@ class AsyncSandbox:
             params["branch"] = eff_branch
         if eff_snapshot is not None:
             params["snapshot"] = eff_snapshot
+        if eff_reserve_key is not None:
+            params["reserveKey"] = eff_reserve_key
         if merged_tags:
             params["tags"] = merged_tags
         data = await self._call("sandbox.up", params)
@@ -1121,6 +1169,7 @@ class AsyncSandbox:
         repo: Optional[str] = None,
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
+        reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
         wait_setup: Optional[bool] = None,
@@ -1135,6 +1184,7 @@ class AsyncSandbox:
             repo=repo,
             branch=branch,
             snapshot=snapshot,
+            reserve_key=reserve_key,
             tags=tags,
             wait_setup=wait_setup,
             pair=pair,
@@ -1154,6 +1204,7 @@ class AsyncSandbox:
         repo: Optional[str] = None,
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
+        reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
         wait_setup: Optional[bool] = None,
@@ -1167,6 +1218,7 @@ class AsyncSandbox:
             repo=repo,
             branch=branch,
             snapshot=snapshot,
+            reserve_key=reserve_key,
             tags=tags,
             mounts=mounts,
             wait_setup=wait_setup,
@@ -1179,11 +1231,12 @@ class AsyncSandbox:
         name: str,
         *,
         profile: Optional[str] = None,
+        reserve_key: Optional[str] = None,
         wait_setup: bool = False,
         pair: bool = False,
         open: bool = False,
     ) -> AsyncSandboxInstance:
-        return await self._up_raw(name, profile=profile, wait_setup=wait_setup, pair=pair, open=open)
+        return await self._up_raw(name, profile=profile, reserve_key=reserve_key, wait_setup=wait_setup, pair=pair, open=open)
 
     async def sleep(self, name: str, *, profile: Optional[str] = None) -> SandboxInfo:
         params: dict[str, Any] = {"name": name}
@@ -1263,6 +1316,7 @@ class AsyncSandbox:
         repo: Optional[str] = None,
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
+        reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         mounts: Optional[Sequence[MountSpec]] = None,
         wait_setup: Optional[bool] = None,
@@ -1278,6 +1332,7 @@ class AsyncSandbox:
             repo=repo,
             branch=branch,
             snapshot=snapshot,
+            reserve_key=reserve_key,
             tags=tags,
             wait_setup=wait_setup,
             pair=False,
@@ -1305,6 +1360,8 @@ class AsyncSandbox:
         *,
         ttl: Optional[str | int] = None,
         wait: bool = False,
+        warm: bool = False,
+        key: Optional[str] = None,
         no_image: bool = False,
         profile: Optional[str] = None,
     ) -> AsyncReservation:
@@ -1312,8 +1369,11 @@ class AsyncSandbox:
         params: dict[str, Any] = {
             "count": int(count),
             "wait": wait,
+            "warm": warm,
             "noImage": no_image,
         }
+        if key is not None:
+            params["key"] = key
         if ttl is not None:
             params["ttl"] = f"{ttl}s" if isinstance(ttl, int) else ttl
         if p is not None:
@@ -1321,20 +1381,31 @@ class AsyncSandbox:
         info = ReservationInfo.from_dict(await self._call("reserve.create", params))
         return AsyncReservation(self, info, profile=p)
 
-    async def reservations(self, *, profile: Optional[str] = None) -> ReservationList:
+    async def reservations(self, *, key: Optional[str] = None, profile: Optional[str] = None) -> ReservationList:
         p = self._profile(profile)
-        return ReservationList.from_dict(await self._call("reserve.list", {"profile": p} if p is not None else {}))
+        params: dict[str, Any] = {}
+        if key is not None:
+            params["key"] = key
+        if p is not None:
+            params["profile"] = p
+        return ReservationList.from_dict(await self._call("reserve.list", params))
 
     async def release_reservation(
         self,
         *ids: str,
         all: bool = False,
+        key: Optional[str] = None,
         profile: Optional[str] = None,
     ) -> ReleaseResult:
+        modes = int(all) + int(key is not None) + int(bool(ids))
+        if modes != 1:
+            raise ValueError("Pass either reservation IDs, key=..., or all=True")
         p = self._profile(profile)
         params: dict[str, Any] = {"all": all}
         if ids:
             params["ids"] = list(ids)
+        if key is not None:
+            params["key"] = key
         if p is not None:
             params["profile"] = p
         return ReleaseResult.from_dict(await self._call("reserve.rm", params))
@@ -1349,6 +1420,7 @@ class AsyncSandbox:
         repo: Optional[str] = None,
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
+        reserve_key: Optional[str] = None,
         wait_setup: Optional[bool] = None,
         on_release: Optional[str] = None,
         on_exit: Optional[str] = None,
@@ -1372,6 +1444,7 @@ class AsyncSandbox:
             repo=self.repo if repo is None else repo,
             branch=self.branch if branch is None else branch,
             snapshot=self.snapshot if snapshot is None else snapshot,
+            reserve_key=self._resolve_reserve_key(reserve_key),
             wait_setup=self.wait_setup if wait_setup is None else wait_setup,
             on_release=self.on_release if on_release is None else on_release,
             on_exit=self.pool_on_exit if on_exit is None else on_exit,
@@ -1419,6 +1492,7 @@ class AsyncSandbox:
         repo: Optional[str] = None,
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
+        reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: Optional[bool] = None,
         on_exit: str = "rm",
@@ -1458,6 +1532,7 @@ class AsyncSandbox:
         repo: Optional[str] = None,
         branch: Optional[str] = None,
         snapshot: Optional[str] = None,
+        reserve_key: Optional[str] = None,
         tags: Optional[Mapping[str, str]] = None,
         wait_setup: Optional[bool] = None,
         on_exit: str = "rm",
@@ -1501,6 +1576,7 @@ class AsyncSandbox:
                 repo=self.repo if repo is None else repo,
                 branch=self.branch if branch is None else branch,
                 snapshot=self.snapshot if snapshot is None else snapshot,
+                reserve_key=reserve_key,
                 tags=merged_tags,
                 wait_setup=self.wait_setup if wait_setup is None else wait_setup,
                 on_exit=on_exit,
