@@ -3885,3 +3885,464 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
     }
   })
 })
+
+
+// ---------------------------------------------------------------- keyed reservations & control plane integration
+
+const { RESERVATION_KEY } = await import("../src/providers/nitro/types.ts")
+
+describe("keyed reservations and control plane integration (sbx reserve --key)", () => {
+
+  const makeMockK8s = async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-keyed-k8s-"))
+    const ca = generateEphemeralCa("keyed-k8s-ca")
+    const req = spawnSync("openssl", ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", join(dir, "k.key"), "-subj", "/CN=127.0.0.1"], { encoding: "utf8" })
+    writeFileSync(join(dir, "ca.crt"), ca.caCert)
+    writeFileSync(join(dir, "ca.key"), ca.caKey)
+    writeFileSync(join(dir, "k.csr"), req.stdout)
+    writeFileSync(join(dir, "ext.cnf"), "subjectAltName=IP:127.0.0.1\n")
+    const signed = spawnSync("openssl", ["x509", "-req", "-in", join(dir, "k.csr"), "-CA", join(dir, "ca.crt"), "-CAkey", join(dir, "ca.key"), "-CAcreateserial", "-days", "1", "-extfile", join(dir, "ext.cnf")], { encoding: "utf8" })
+
+    const objects = new Map<string, Record<string, any>>()
+    let rv = 10
+    let svcSeq = 10
+    let postPhase: "Running" | "Pending" = "Running"
+    const patches: Array<{ name: string; ops: Array<{ op: string; path: string; value?: any }> }> = []
+    const opOrder: string[] = []
+    let rejectPatchOnce: string | null = null
+    let onWatch: ((url: URL, send: (ev: Record<string, unknown>) => void, close: () => void) => void) | undefined
+
+    const matchesSelectors = (url: URL, plural: string, key: string, o: Record<string, any>) => {
+      if (!key.startsWith(`${plural}/sbx/`)) return false
+      const lsel = url.searchParams.get("labelSelector")?.split(",").filter(Boolean).map((s) => s.split("=") as [string, string]) ?? []
+      const fsel = url.searchParams.get("fieldSelector")?.split(",").filter(Boolean).map((s) => s.split("=") as [string, string]) ?? []
+      return (
+        lsel.every(([lk, lv]) => o.metadata?.labels?.[lk] === lv) &&
+        fsel.every(([fk, fv]) => (fk === "metadata.name" ? o.metadata?.name === fv : true))
+      )
+    }
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: signed.stdout, key: readFileSync(join(dir, "k.key"), "utf8") },
+      async fetch(req) {
+        const url = new URL(req.url)
+        const parts = url.pathname.split("/").filter(Boolean)
+        const plural = parts[4] ?? ""
+        const name = parts[5]
+        if (req.method === "GET" && url.searchParams.get("watch") === "true") {
+          let timer: ReturnType<typeof setTimeout> | undefined
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                const enc = new TextEncoder()
+                const send = (ev: Record<string, unknown>) => controller.enqueue(enc.encode(`${JSON.stringify(ev)}\n`))
+                const close = () => {
+                  if (timer) clearTimeout(timer)
+                  try {
+                    controller.close()
+                  } catch {}
+                }
+                if (onWatch) onWatch(url, send, close)
+              },
+              cancel() {
+                if (timer) clearTimeout(timer)
+              },
+            }),
+            { status: 200 },
+          )
+        }
+        if (req.method === "GET" && !name) {
+          const items = [...objects.entries()].filter(([k, o]) => matchesSelectors(url, plural, k, o)).map(([, o]) => o)
+          return Response.json({ kind: "List", metadata: { resourceVersion: String(rv) }, items })
+        }
+        if (req.method === "GET" && name) {
+          const found = objects.get(`${plural}/sbx/${name}`)
+          return found ? Response.json(found) : Response.json({ status: "Failure", reason: "NotFound" }, 404)
+        }
+        if (req.method === "POST") {
+          const obj = JSON.parse(await req.text()) as Record<string, any>
+          const k = `${plural}/sbx/${obj.metadata.name}`
+          obj.metadata.resourceVersion = String(++rv)
+          if (plural === "services") obj.spec.clusterIP = `172.20.9.${++svcSeq}`
+          if (plural === "pods") {
+            obj.status = { phase: postPhase, ...(postPhase === "Running" ? { podIP: `10.0.0.${++svcSeq}`, containerStatuses: [{ state: { running: {} } }] } : { containerStatuses: [] }) }
+            opOrder.push(`create:${obj.metadata.name}`)
+          }
+          objects.set(k, obj)
+          return Response.json(obj, 201)
+        }
+        if (req.method === "PATCH") {
+          if (rejectPatchOnce && name === rejectPatchOnce) {
+            rejectPatchOnce = null
+            return Response.json({ status: "Failure", reason: "Conflict", message: "test mismatch" }, 409)
+          }
+          const cur = objects.get(`${plural}/sbx/${name}`)
+          if (!cur) return Response.json({ status: "Failure", reason: "NotFound" }, 404)
+          const patchBody = JSON.parse(await req.text()) as
+            | Array<{ op: string; path: string; value?: any }>
+            | { metadata?: { labels?: Record<string, string>; annotations?: Record<string, string> } }
+          if (Array.isArray(patchBody)) {
+            patches.push({ name: name!, ops: patchBody })
+            for (const op of patchBody) {
+              if (op.op === "replace" || op.op === "add") {
+                if (op.path.startsWith("/metadata/labels/")) {
+                  const lk = op.path.slice("/metadata/labels/".length).replaceAll("~1", "/")
+                  cur.metadata.labels[lk] = op.value
+                } else if (op.path.startsWith("/metadata/annotations/")) {
+                  const ak = op.path.slice("/metadata/annotations/".length).replaceAll("~1", "/")
+                  cur.metadata.annotations[ak] = op.value
+                }
+              }
+            }
+          } else if (patchBody.metadata) {
+            if (patchBody.metadata.labels) Object.assign(cur.metadata.labels, patchBody.metadata.labels)
+            if (patchBody.metadata.annotations) Object.assign(cur.metadata.annotations, patchBody.metadata.annotations)
+          }
+          cur.metadata.resourceVersion = String(++rv)
+          return Response.json(cur)
+        }
+        if (req.method === "DELETE") {
+          const sel = url.searchParams.get("labelSelector")?.split(",").filter(Boolean).map((s) => s.split("=") as [string, string]) ?? []
+          for (const [k, o] of [...objects.entries()]) {
+            if (!k.startsWith(`${plural}/sbx/`)) continue
+            if (name ? o.metadata.name === name : sel.every(([lk, lv]) => o.metadata?.labels?.[lk] === lv)) {
+              if (plural === "pods") opOrder.push(`delete:${o.metadata.name}`)
+              objects.delete(k)
+            }
+          }
+          return Response.json({ kind: "Status", status: "Success" })
+        }
+        return Response.json({ kind: "List", items: [] })
+      },
+    })
+
+    const clusterName = `keyed-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    const ownPrefix = join(STATE_DIR, "nitro", `us-west-2-${clusterName}`)
+    const fake = fakeNitro()
+    fake.ecrImages.add(`sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`)
+    const transport: NitroTransport = {
+      ...fake.transport,
+      sleep: async () => {},
+      exec: async (cmd, args) => {
+        if (cmd === "aws" && args[0] === "configure") {
+          return { code: 0, stdout: JSON.stringify({ AccessKeyId: "AKIAKEYED", SecretAccessKey: "sec", SessionToken: "tok" }), stderr: "" }
+        }
+        return fake.transport.exec(cmd, args)
+      },
+      execWs: async () => ({ code: 0, stdout: "", stderr: "" }),
+      fetch: async (url, init) => {
+        if (url.startsWith("https://127.0.0.1:")) return defaultNitroTransport.fetch!(url, init)
+        if (url.startsWith("https://sts.")) return { status: 200, headers: new Headers(), text: async () => `<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:t</Arn></GetCallerIdentityResult></GetCallerIdentityResponse>`, body: null }
+        if (url.startsWith("https://eks.")) return { status: 200, headers: new Headers(), text: async () => JSON.stringify({ cluster: { status: "ACTIVE", version: "1.37", endpoint: `https://127.0.0.1:${server.port}`, certificateAuthority: { data: Buffer.from(ca.caCert).toString("base64") } } }), body: null }
+        return { status: 200, headers: new Headers(), text: async () => "{}", body: null }
+      },
+    }
+    const opts = { region: "us-west-2", cluster: clusterName, reserve: 4 }
+    const def = nitroWith(opts, { transport })
+    const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+    return {
+      fake,
+      objects,
+      patches,
+      opOrder,
+      def,
+      service,
+      setRejectPatchOnce: (n: string | null) => {
+        rejectPatchOnce = n
+      },
+      setWatch: (fn: typeof onWatch) => {
+        onWatch = fn
+      },
+      bumpRv: () => ++rv,
+      cleanup: () => {
+        server.stop(true)
+        rmSync(`${ownPrefix}.kubeconfig`, { force: true })
+        rmSync(`${ownPrefix}.token`, { force: true })
+        rmSync(dir, { recursive: true, force: true })
+      },
+    }
+  }
+
+  test("keyed warm standby: isolates from unkeyed & mismatched keys, retries 409, and reserve rm --key excludes claimed sandboxes", async () => {
+    const k = await makeMockK8s()
+    try {
+      const launchSh = readFileSync(resolve(import.meta.dir, "../src/providers/nitro/guest/launch.sh"), "utf8")
+      const layerPy = readFileSync(resolve(import.meta.dir, "../src/providers/nitro/guest/layer.py"), "utf8")
+      const standbyCfgHash = createHash("sha256").update(`${launchSh}\0${layerPy}`).digest("hex").slice(0, 12)
+      const imgUri = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`
+      const imgHash = createHash("sha256").update(imgUri).digest("hex").slice(0, 16)
+      const mkStandby = (name: string, ts: string, key = "eval-1") => ({
+        kind: "Pod",
+        metadata: {
+          name,
+          namespace: "sbx",
+          resourceVersion: String(k.bumpRv()),
+          creationTimestamp: ts,
+          labels: {
+            "sbxctl.dev/app": "sbx",
+            "sbxctl.dev/role": "standby",
+            [RESERVATION_KEY]: key,
+            "sbxctl.dev/image-hash": imgHash,
+            "sbxctl.dev/arch": "arm64",
+            "sbxctl.dev/cpu": "2",
+            "sbxctl.dev/mem": "4096",
+            "sbxctl.dev/disk-gib": "30",
+            "sbxctl.dev/standby-cfg": standbyCfgHash,
+          },
+          annotations: { "sbxctl.dev/expires": new Date(Date.now() + 300_000).toISOString() },
+        },
+        spec: { activeDeadlineSeconds: 90000, nodeName: "node-warm-1" },
+        status: { phase: "Running", podIP: "10.0.0.21", startTime: ts, containerStatuses: [{ state: { running: {} } }] },
+      })
+
+      const now = Date.now()
+      k.objects.set("pods/sbx/warm-k1-2", mkStandby("warm-k1-2", new Date(now - 1000).toISOString(), "eval-1"))
+      k.objects.set("pods/sbx/warm-k1-1", mkStandby("warm-k1-1", new Date(now - 2000).toISOString(), "eval-1"))
+
+      // 1. Unkeyed create must NOT claim keyed standby pods.
+      const unkeyed = await create(k.service, { name: "cold-unkeyed" })
+      expect(unkeyed.id).toStartWith("nitro:pod:cold-unkeyed:")
+      expect(k.objects.get("pods/sbx/warm-k1-1")?.metadata.labels["sbxctl.dev/role"]).toBe("standby")
+      expect(k.objects.get("pods/sbx/warm-k1-2")?.metadata.labels["sbxctl.dev/role"]).toBe("standby")
+      await run(unkeyed.terminate)
+
+      // 2. Wrong key fails instead of falling back to cold or other keys.
+      expect(await refused(k.service.create(request({ name: "wrong-key", reserveKey: "other" }), { announceBuild: () => {} }))).toContain(
+        'no reserved slots are available for key "other"',
+      )
+
+      // 3. Matching key atomically claims warm-k1-1 on 409 conflict on warm-k1-2 and keeps RESERVATION_KEY.
+      k.setRejectPatchOnce("warm-k1-2")
+      const claimed = await create(k.service, { name: "right-key", reserveKey: "eval-1" })
+      expect(claimed.id).toStartWith("nitro:pod:warm-k1-1:")
+      expect(k.objects.get("pods/sbx/warm-k1-1")?.metadata.labels).toMatchObject({
+        "sbxctl.dev/role": "sandbox",
+        "sbxctl.dev/sandbox": "right-key",
+        [RESERVATION_KEY]: "eval-1",
+      })
+      await run(claimed.terminate)
+    } finally {
+      k.cleanup()
+    }
+
+    // 4. reserve --warm --key, reserve ls --key, reserve rm --key excludes claimed role=sandbox pods.
+    const fake = fakeNitro()
+    const def = nitroWith({ ...REGION, reserve: 4 }, { transport: fake.transport })
+    const printed: string[] = []
+    const ctx = {
+      profile: { name: "work", flags: "-p work" },
+      settings: { cpu: 2, memoryMiB: 4096 },
+      imageSpec: () => IMAGE,
+      say: () => {},
+    }
+    const callCmd = async (name: string, values: Record<string, string | boolean>) => {
+      const log = spyOn(console, "log").mockImplementation((l?: unknown) => void printed.push(String(l)))
+      try {
+        await def.commands!.find((c) => c.name === name)!.run(ctx as never, { values, positionals: [] })
+      } finally {
+        log.mockRestore()
+      }
+      return JSON.parse(printed.pop() ?? "{}")
+    }
+    const res1 = await callCmd("reserve", { count: "2", warm: true, wait: true, key: "eval-1", json: true })
+    await callCmd("reserve", { count: "1", warm: true, wait: true, key: "other", json: true })
+    expect(res1).toMatchObject({ warm: true, key: "eval-1", slots: 2 })
+    expect(fake.the("pod", `warm-${res1.id}-1`)!.metadata.labels[RESERVATION_KEY]).toBe("eval-1")
+
+    const lsKeyed = await callCmd("reserve ls", { key: "eval-1", json: true })
+    expect(lsKeyed.reservations).toHaveLength(1)
+    expect(lsKeyed.reservations[0]).toMatchObject({ id: res1.id, key: "eval-1" })
+
+    // Simulate slot 1 claimed as sandbox; reserve rm --key eval-1 must leave it untouched.
+    fake.the("pod", `warm-${res1.id}-1`)!.metadata.labels["sbxctl.dev/role"] = "sandbox"
+    const rmKey = await callCmd("reserve rm", { key: "eval-1", json: true })
+    expect(rmKey).toMatchObject({ removed: [res1.id], key: "eval-1" })
+    expect(fake.the("pod", `warm-${res1.id}-1`)).toBeDefined()
+    expect(fake.the("pod", `warm-${res1.id}-2`)).toBeUndefined()
+  })
+
+  test("keyed node holds: priorityClassName omission, k8s & kubectl claim, nodeAffinity, Pending->Running wait, and sizing errors", async () => {
+    // 1. Hold pod priorityClassName & labels check
+    const fake = fakeNitro()
+    const def = nitroWith({ ...REGION, reserve: 4 }, { transport: fake.transport })
+    const printed: string[] = []
+    const ctx = { profile: { name: "work", flags: "-p work" }, settings: { cpu: 2, memoryMiB: 4096 }, imageSpec: () => IMAGE, say: () => {} }
+    const callCmd = async (name: string, values: Record<string, string | boolean>, positionals: string[] = []) => {
+      const log = spyOn(console, "log").mockImplementation((l?: unknown) => void printed.push(String(l)))
+      try {
+        await def.commands!.find((c) => c.name === name)!.run(ctx as never, { values, positionals })
+      } finally {
+        log.mockRestore()
+      }
+      return JSON.parse(printed.pop() ?? "{}")
+    }
+    const unkeyed = await callCmd("reserve", { count: "1", json: true })
+    const keyed = await callCmd("reserve", { count: "1", key: "eval-1", json: true })
+    expect(fake.the("pod", `hold-${unkeyed.id}-1`)!.spec.priorityClassName).toBe("sbx-reserve")
+    const keyedHold = fake.the("pod", `hold-${keyed.id}-1`)!
+    expect(keyedHold.spec.priorityClassName).toBeUndefined()
+    expect(keyedHold.metadata.labels).toMatchObject({
+      [RESERVATION_KEY]: "eval-1",
+      "sbxctl.dev/arch": "arm64",
+      "sbxctl.dev/cpu": "2",
+      "sbxctl.dev/mem": "4096",
+    })
+
+    // 2. Sized mismatch fails with clear message before touching slots
+    const { service: kubectlSvc } = await makeService({ ...REGION, reserve: 4 }, fake)
+    expect(await refused(kubectlSvc.create(request({ name: "too-big", cpu: 8, reserveKey: "eval-1" }), { announceBuild: () => {} }))).toContain("none match this sandbox")
+
+    // 3. !k8s kubectl path claims & deletes keyed hold pod, labels sandboxPod, applies nodeAffinity
+    const kubectlMade = await create(kubectlSvc, { name: "sbx-held-kubectl", reserveKey: "eval-1" })
+    expect(fake.the("pod", `hold-${keyed.id}-1`)).toBeUndefined()
+    const kubectlPod = fake.the("pod", "sbx-held-kubectl")!
+    expect(kubectlPod.metadata.labels[RESERVATION_KEY]).toBe("eval-1")
+    expect(kubectlPod.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchExpressions[0].values).toEqual(["node-1"])
+    await run(kubectlMade.terminate)
+
+    // 4. !k8s Pending -> Running hold wait
+    fake.newPodPhase = "Pending"
+    const waitRes = await callCmd("reserve", { count: "1", key: "eval-wait", json: true })
+    fake.newPodPhase = "Running"
+    let slept = 0
+    const waitTransport: NitroTransport = {
+      ...fake.transport,
+      sleep: async () => {
+        if (++slept === 1) {
+          const p = fake.the("pod", `hold-${waitRes.id}-1`)!
+          p.status = { phase: "Running", podIP: "10.77.0.99", containerStatuses: [{ state: { running: {} } }] }
+          p.spec = { ...p.spec, nodeName: "node-wait-kubectl" }
+        }
+      },
+    }
+    const { service: waitSvc } = await makeService({ ...REGION, reserve: 4 }, Object.assign(fake, {}))
+    const waitDef = nitroWith({ ...REGION, reserve: 4 }, { transport: waitTransport })
+    const waitService = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(waitDef.layer)))
+    void waitSvc
+    const waitedKubectl = await create(waitService, { name: "sbx-waited-kubectl", reserveKey: "eval-wait" })
+    expect(fake.the("pod", "sbx-waited-kubectl")!.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchExpressions[0].values).toEqual(["node-wait-kubectl"])
+    await run(waitedKubectl.terminate)
+
+    // 5. TLS K8s API (k8s path): atomic patch role=claimed + delete before Wave 3 + nodeAffinity on sandbox & companions + Pending watch
+    const k = await makeMockK8s()
+    try {
+      const holdObj = (name: string, key: string, phase: "Running" | "Pending", nodeName?: string) => ({
+        kind: "Pod",
+        metadata: {
+          name,
+          namespace: "sbx",
+          resourceVersion: String(k.bumpRv()),
+          creationTimestamp: new Date().toISOString(),
+          labels: {
+            "sbxctl.dev/app": "sbx",
+            "sbxctl.dev/role": "reservation",
+            "sbxctl.dev/reservation": "hh1",
+            [RESERVATION_KEY]: key,
+            "sbxctl.dev/arch": "arm64",
+            "sbxctl.dev/cpu": "2",
+            "sbxctl.dev/mem": "4096",
+          },
+          annotations: { "sbxctl.dev/expires": new Date(Date.now() + 300_000).toISOString() },
+        },
+        spec: { ...(nodeName ? { nodeName } : {}) },
+        status: phase === "Running" ? { phase: "Running", containerStatuses: [{ state: { running: {} } }] } : { phase: "Pending", containerStatuses: [] },
+      })
+      k.objects.set("pods/sbx/hold-hh-1", holdObj("hold-hh-1", "eval-1", "Running", "node-hold-1"))
+      const companionSpec: SandboxSpec = {
+        env: {},
+        egress: [],
+        sidecars: [{ name: "edge", image: IMAGE, command: ["echo", "edge"], secrets: [], memoryMiB: 256, ports: [8080] }],
+      }
+      const k8sMade = await create(k.service, { name: "sbx-held-k8s", spec: companionSpec, reserveKey: "eval-1" })
+      expect(k.patches.some((p) => p.name === "hold-hh-1" && p.ops.some((o) => o.path.includes("role") && o.value === "claimed"))).toBe(true)
+      expect(k.patches.some((p) => p.name === "hold-hh-1" && p.ops.some((o) => o.path.includes("sandbox") && o.value === "sbx-held-k8s"))).toBe(true)
+      expect(k.opOrder.indexOf("delete:hold-hh-1")).toBeGreaterThan(-1)
+      expect(k.opOrder.indexOf("delete:hold-hh-1")).toBeLessThan(k.opOrder.indexOf("create:sbx-held-k8s"))
+
+      const sbxPod = k.objects.get("pods/sbx/sbx-held-k8s")!
+      expect(sbxPod.metadata.labels[RESERVATION_KEY]).toBe("eval-1")
+      expect(sbxPod.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchExpressions[0].values).toEqual(["node-hold-1"])
+      const edgePod = k.objects.get("pods/sbx/sbx-held-k8s-edge")!
+      expect(edgePod.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchExpressions[0].values).toEqual(["node-hold-1"])
+      await run(k8sMade.terminate)
+
+      // Pending -> Running via k8s watch stream
+      const pendingHold = holdObj("hold-watch-1", "eval-watch", "Pending")
+      k.objects.set("pods/sbx/hold-watch-1", pendingHold)
+      k.setWatch((url, send, close) => {
+        if (url.searchParams.get("labelSelector")?.includes(`${RESERVATION_KEY}=eval-watch`)) {
+          setTimeout(() => {
+            pendingHold.status = { phase: "Running", containerStatuses: [{ state: { running: {} } }] }
+            pendingHold.spec = { nodeName: "node-watch-1" }
+            pendingHold.metadata.resourceVersion = String(k.bumpRv())
+            send({ type: "MODIFIED", object: pendingHold })
+            close()
+          }, 20)
+        }
+      })
+      const watchMade = await create(k.service, { name: "sbx-watched-k8s", reserveKey: "eval-watch" })
+      expect(k.objects.get("pods/sbx/sbx-watched-k8s")!.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchExpressions[0].values).toEqual([
+        "node-watch-1",
+      ])
+      await run(watchMade.terminate)
+    } finally {
+      k.cleanup()
+    }
+  })
+
+  test("reserve uses ctx.startSpec() and enforces served ownership on reserve rm", async () => {
+    const fake = fakeNitro()
+    const def = nitroWith({ ...REGION, reserve: 4 }, { transport: fake.transport })
+    const printed: string[] = []
+    const customSpec = { base: "ubuntu:24.04", steps: [{ id: "start-only", order: 10, commands: ["RUN echo from-start-spec"] }] }
+    const ctx = {
+      profile: { name: "work", flags: "-p work" },
+      settings: { cpu: 2, memoryMiB: 4096 },
+      imageSpec: () => {
+        throw new Error("imageSpec must not be called when startSpec is present")
+      },
+      startSpec: async () => customSpec,
+      say: () => {},
+    }
+    const callCmd = async (name: string, values: Record<string, string | boolean>, positionals: string[] = []) => {
+      const log = spyOn(console, "log").mockImplementation((l?: unknown) => void printed.push(String(l)))
+      try {
+        await def.commands!.find((c) => c.name === name)!.run(ctx as never, { values, positionals })
+      } finally {
+        log.mockRestore()
+      }
+      return JSON.parse(printed.pop() ?? "{}")
+    }
+
+    const prevServed = process.env.SBX_SERVED
+    const prevUser = process.env.SBX_USER
+    const prevAdmin = process.env.SBX_PERSON_ADMIN
+    try {
+      process.env.SBX_SERVED = "1"
+      process.env.SBX_USER = "alice"
+      delete process.env.SBX_PERSON_ADMIN
+
+      const made = await callCmd("reserve", { count: "1", key: "eval-own", json: true })
+      const holdPod = fake.the("pod", `hold-${made.id}-1`)!
+      expect(holdPod.spec.containers[0].image).toContain(imageHash(customSpec, "linux/arm64"))
+
+      process.env.SBX_USER = "bob"
+      await expect(callCmd("reserve rm", { json: true }, [made.id])).rejects.toThrow("was made by alice, not you")
+      await expect(callCmd("reserve rm", { key: "eval-own", json: true })).rejects.toThrow("was made by alice, not you")
+
+      process.env.SBX_USER = "ada"
+      process.env.SBX_PERSON_ADMIN = "1"
+      const removed = await callCmd("reserve rm", { key: "eval-own", json: true })
+      expect(removed).toMatchObject({ removed: [made.id], key: "eval-own" })
+    } finally {
+      if (prevServed === undefined) delete process.env.SBX_SERVED
+      else process.env.SBX_SERVED = prevServed
+      if (prevUser === undefined) delete process.env.SBX_USER
+      else process.env.SBX_USER = prevUser
+      if (prevAdmin === undefined) delete process.env.SBX_PERSON_ADMIN
+      else process.env.SBX_PERSON_ADMIN = prevAdmin
+    }
+  })
+})

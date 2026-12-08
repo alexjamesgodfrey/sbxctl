@@ -114,6 +114,7 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     supportsCompactWatch: true,
     ephemeralConnectTokens: true,
     noExitSnapshotOnTerminate: true,
+    supportsReserveKey: true,
     check: attempt("credentials", () => aws.accountId().then(() => undefined)),
     doctor: attempt("doctor", () => cluster.doctor()),
     create: (request, { announceBuild }) =>

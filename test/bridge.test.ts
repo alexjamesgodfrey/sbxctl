@@ -3,7 +3,7 @@
  */
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
@@ -228,18 +228,28 @@ describe("sbx bridge --stdio", () => {
       expect(forked.sandbox.status).toBe("awake")
       expect(Buffer.from((await client.call("file.read", { name: "box-fork", path: "state.txt" })).contentBase64, "base64").toString()).toBe("v1")
 
-      // Mock reserve commands via reserve.* RPC
-      const res = await client.call("reserve.create", { count: 3, ttl: "30m", wait: true })
-      expect(res).toMatchObject({ profile: "local", slots: 3, ready: 3, max: 16 })
-      const listedRes = await client.call("reserve.list", {})
+      // Mock reserve commands via reserve.* RPC (warm, key, filtering, release by key)
+      const res = await client.call("reserve.create", { count: 3, ttl: "30m", wait: true, warm: true, key: "eval-1" })
+      expect(res).toMatchObject({ profile: "local", slots: 3, ready: 3, max: 16, warm: true, key: "eval-1" })
+      const unkeyed = await client.call("reserve.create", { count: 1, wait: true })
+      const listedRes = await client.call("reserve.list", { key: "eval-1" })
       expect(listedRes.held).toBe(3)
-      const released = await client.call("reserve.rm", { all: true })
-      expect(released).toMatchObject({ profile: "local", removed: [res.id], slots: 3 })
+      expect(listedRes.reservations).toHaveLength(1)
+      expect(listedRes.reservations[0]).toMatchObject({ id: res.id, warm: true, key: "eval-1" })
+
+      const keyedBox = await client.call("sandbox.up", { name: "box-keyed", reserveKey: "eval-1" })
+      expect(keyedBox.sandbox.status).toBe("awake")
+      expect(readFileSync(join(TMP, "full", "provider-fs", "sbx-box-keyed.reserve-key"), "utf8")).toBe("eval-1")
+
+      const releasedKey = await client.call("reserve.rm", { key: "eval-1" })
+      expect(releasedKey).toMatchObject({ profile: "local", removed: [res.id], slots: 3 })
+      const releasedRest = await client.call("reserve.rm", { all: true })
+      expect(releasedRest).toMatchObject({ profile: "local", removed: [unkeyed.id], slots: 1 })
 
       // Delete rm-file & sandboxes
       expect(await client.call("file.rm", { name: "box-a", path: "sub", recursive: true })).toEqual({ path: "sub", removed: true })
       await client.call("sandbox.sleep", { name: "box-b" })
-      await client.call("sandbox.rm", { names: ["box-a", "box-b", "box-fork"], force: true })
+      await client.call("sandbox.rm", { names: ["box-a", "box-b", "box-fork", "box-keyed"], force: true })
     } finally {
       expect(await client.close()).toBe(0)
     }
@@ -272,6 +282,14 @@ describe("sbx bridge --stdio", () => {
         unsup = e
       }
       expect(unsup?.kind).toBe("unsupported")
+
+      let unsupKey: any
+      try {
+        await c2.call("sandbox.up", { name: "bad-key", reserveKey: "eval-1" })
+      } catch (e) {
+        unsupKey = e
+      }
+      expect(unsupKey?.kind).toBe("unsupported")
     } finally {
       expect(await c2.close()).toBe(0)
     }
@@ -297,6 +315,88 @@ describe("sbx bridge --stdio", () => {
       expect((await client.call("ping")).protocolVersion).toBe(1)
       await client.call("sandbox.rm", { names: ["slow-box"], force: true })
     } finally {
+      expect(await client.close()).toBe(0)
+    }
+  })
+
+  test("forwards reserve.* through a [control] url control plane via runRemote", async () => {
+    const calls: Array<{ profile?: string; argv: string[] }> = []
+    let failOff = false
+    const stub = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/v1") {
+          return Response.json({ name: "sbxctl", version: "test", profiles: ["team"], defaultProfile: "team", signIn: null })
+        }
+        if (url.pathname === "/v1/run") {
+          const body = (await req.json()) as { profile?: string; argv: string[] }
+          calls.push(body)
+          if (failOff) {
+            return new Response(
+              `${JSON.stringify({ err: "sbx: `sbx reserve` is off in profile team ([nitro] reserve = 0)\n" })}\n${JSON.stringify({ exit: 1 })}\n`,
+              { headers: { "content-type": "application/x-ndjson" } },
+            )
+          }
+          let out = "{}"
+          if (body.argv[1] === "ls") {
+            out = JSON.stringify({ profile: "team", max: 16, held: 2, reservations: [{ id: "cp-1", by: "ada", slots: 2, ready: 2, expires: "2099-01-01T00:00:00.000Z", cpu: 2, memoryMiB: 4096, image: "img", warm: true, key: "cp-key" }] })
+          } else if (body.argv[1] === "rm") {
+            out = JSON.stringify({ profile: "team", removed: ["cp-1"], slots: 2 })
+          } else {
+            out = JSON.stringify({ profile: "team", id: "cp-1", by: "ada", slots: 2, ready: 2, expires: "2099-01-01T00:00:00.000Z", cpu: 2, memoryMiB: 4096, image: "img", ttlSeconds: 1800, max: 16, warm: true, key: "cp-key" })
+          }
+          return new Response(`${JSON.stringify({ out: `${out}\n` })}\n${JSON.stringify({ exit: 0 })}\n`, { headers: { "content-type": "application/x-ndjson" } })
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+
+    const cpDir = join(TMP, "bridge-cp")
+    const cfgDir = join(cpDir, "config")
+    const stateDir = join(cpDir, "state")
+    mkdirSync(cfgDir, { recursive: true })
+    writeFileSync(
+      join(cfgDir, "config.toml"),
+      [
+        `default_profile = "team"`,
+        `[defaults.ssh]`,
+        `enabled = true`,
+        `[profiles.team]`,
+        `provider = "nitro"`,
+        `[profiles.team.nitro]`,
+        `region = "us-west-2"`,
+        `reserve = 0`,
+        `[profiles.team.control]`,
+        `url = "http://127.0.0.1:${stub.port}"`,
+        ``,
+      ].join("\n"),
+    )
+
+    const client = startBridge({ SBX_CONFIG_DIR: cfgDir, SBX_STATE_DIR: stateDir, SBX_TOKEN: "" })
+    try {
+      const created = await client.call("reserve.create", { count: 2, warm: true, key: "cp-key", wait: true })
+      expect(created).toMatchObject({ id: "cp-1", warm: true, key: "cp-key" })
+      const listed = await client.call("reserve.list", { key: "cp-key" })
+      expect(listed).toMatchObject({ held: 2, reservations: [expect.objectContaining({ id: "cp-1", warm: true, key: "cp-key" })] })
+      const removed = await client.call("reserve.rm", { key: "cp-key" })
+      expect(removed).toMatchObject({ removed: ["cp-1"], slots: 2 })
+
+      expect(calls[0]!.argv).toEqual(expect.arrayContaining(["reserve", "--count", "2", "--wait", "--warm", "--key", "cp-key", "--json"]))
+      expect(calls[1]!.argv).toEqual(expect.arrayContaining(["reserve", "ls", "--key", "cp-key", "--json"]))
+      expect(calls[2]!.argv).toEqual(expect.arrayContaining(["reserve", "rm", "--key", "cp-key", "--json"]))
+
+      failOff = true
+      let err: any
+      try {
+        await client.call("reserve.create", { count: 1 })
+      } catch (e) {
+        err = e
+      }
+      expect(err?.kind).toBe("unsupported")
+    } finally {
+      stub.stop(true)
       expect(await client.close()).toBe(0)
     }
   })
