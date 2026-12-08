@@ -313,3 +313,96 @@ describe("[state] in config.toml", () => {
     await expect(load(`${BASE}[profiles.team.state]\nprovider = "redis"\n`).then((r) => r.profile("team"))).rejects.toThrow('profile team: [state] provider is "aws" or "cloudflare", not "redis"')
   })
 })
+
+describe("local SQLite Store WAL mode", () => {
+  test("enables WAL journal_mode and NORMAL synchronous for file-backed stores", async () => {
+    const { Store } = await import("../src/core/state.ts")
+    const path = join(TMP, "wal-store", "state.db")
+    const store = new Store(path)
+    try {
+      const mode = (store.db.query("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode
+      const sync = (store.db.query("PRAGMA synchronous").get() as { synchronous: number }).synchronous
+      expect(mode.toLowerCase()).toBe("wal")
+      expect(sync).toBe(1)
+      const sb = store.create("wal-test", "team", null, null, "/work/app", { owner: "ada" })
+      expect(store.get("wal-test")).toMatchObject({ name: "wal-test", owner: "ada", createdAt: sb.createdAt })
+    } finally {
+      store.db.close()
+    }
+  })
+})
+
+describe("direct EC2 IMDSv2 credential fetch (aws-sigv4.ts)", () => {
+  test("fetches temporary IAM role credentials over IMDSv2 without spawning aws CLI, and falls back when unreachable", async () => {
+    const { exportAwsCredentials, fetchImdsCredentials } = await import("../src/core/aws-sigv4.ts")
+    const hits: string[] = []
+    let failImds = false
+    const imds = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (request) => {
+        const path = new URL(request.url).pathname
+        hits.push(`${request.method} ${path}`)
+        if (failImds) return new Response("unavailable", { status: 503 })
+        if (request.method === "PUT" && path === "/latest/api/token") {
+          expect(request.headers.get("x-aws-ec2-metadata-token-ttl-seconds")).toBe("21600")
+          return new Response("imds-tok-123")
+        }
+        if (request.headers.get("x-aws-ec2-metadata-token") !== "imds-tok-123") {
+          return new Response("unauthorized", { status: 401 })
+        }
+        if (request.method === "GET" && path === "/latest/meta-data/iam/security-credentials/") {
+          return new Response("sbx-control-role\n")
+        }
+        if (request.method === "GET" && path === "/latest/meta-data/iam/security-credentials/sbx-control-role") {
+          return new Response(
+            JSON.stringify({
+              Code: "Success",
+              AccessKeyId: "ASIAIMDS123",
+              SecretAccessKey: "imds-secret",
+              Token: "imds-session",
+              Expiration: "2099-01-01T00:00:00Z",
+            }),
+          )
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+    const prevProfile = process.env.AWS_PROFILE
+    const prevKey = process.env.AWS_ACCESS_KEY_ID
+    delete process.env.AWS_PROFILE
+    delete process.env.AWS_ACCESS_KEY_ID
+    try {
+      const endpoint = `http://127.0.0.1:${imds.port}`
+      let cliCalls = 0
+      const execFn = async () => {
+        cliCalls++
+        return { code: 0, stdout: JSON.stringify({ AccessKeyId: "AKIDCLI", SecretAccessKey: "cli-secret" }), stderr: "" }
+      }
+      const creds = await exportAwsCredentials(undefined, execFn, { imdsEndpoint: endpoint })
+      expect(creds).toEqual({
+        AccessKeyId: "ASIAIMDS123",
+        SecretAccessKey: "imds-secret",
+        SessionToken: "imds-session",
+        Expiration: "2099-01-01T00:00:00Z",
+      })
+      expect(cliCalls).toBe(0)
+      expect(hits).toEqual([
+        "PUT /latest/api/token",
+        "GET /latest/meta-data/iam/security-credentials/",
+        "GET /latest/meta-data/iam/security-credentials/sbx-control-role",
+      ])
+
+      // When IMDS fails, cleanly falls back to `aws configure export-credentials`.
+      failImds = true
+      expect(await fetchImdsCredentials({ endpoint })).toBeNull()
+      const fallback = await exportAwsCredentials(undefined, execFn, { imdsEndpoint: endpoint })
+      expect(fallback).toEqual({ AccessKeyId: "AKIDCLI", SecretAccessKey: "cli-secret" })
+      expect(cliCalls).toBe(1)
+    } finally {
+      if (prevProfile !== undefined) process.env.AWS_PROFILE = prevProfile
+      if (prevKey !== undefined) process.env.AWS_ACCESS_KEY_ID = prevKey
+      imds.stop(true)
+    }
+  })
+})

@@ -1082,3 +1082,269 @@ describe("the control plane's Nitro locality scheduler", () => {
     await expect(fetch(`${schedUrl}/v1/snapshot-fresh?clusterKey=us-west-2:sbx:sbx`)).rejects.toThrow()
   })
 })
+
+describe("in-process control plane, streaming boot events, providerFacts & settings TTL cache", () => {
+  test("runs concurrent requests in-process with isolated identity/settings/stdout, streams boot events + final sandbox frame, and embeds providerFacts", async () => {
+    const { emitControlBootEvent, served, servedPerson } = await import("../src/core/served.ts")
+    const { controlProvider } = await import("../src/control/provider.ts")
+    const { makeMirror } = await import("../src/control/mirror.ts")
+    const provider = fakeProvider()
+    const baseState = fileState({ path: join(TMP, "inproc-state.db") })
+    const stateGets: string[] = []
+    const countedState: typeof baseState = {
+      ...baseState,
+      get: (key) => (stateGets.push(key), baseState.get(key)),
+    }
+    await writePersonSetting(baseState, "team", "ada", "git.name", "Ada Lovelace")
+    await writePersonSetting(baseState, "team", "bo", "git.name", "Bo Tester")
+
+    // Plugin that emits boot milestones and checks isolated caller identity during concurrent ops.
+    const eventsPlugin: SandboxPlugin = {
+      id: "events-probe",
+      kind: "tool",
+      admit: async (ctx) => {
+        emitControlBootEvent("ssh:ready")
+        emitControlBootEvent(`t3:pair-url:https://secret.example/${ctx.sandbox.name}`)
+        await Bun.sleep(25)
+        ctx.say(`admitted ${ctx.sandbox.name} as ${me()} served=${served()} key=${servedPerson().key ?? "none"}`)
+      },
+      commands: [
+        {
+          name: "whoami-inproc",
+          summary: "print isolated caller info",
+          remote: true,
+          run: async (ctx) => {
+            await Bun.sleep(25)
+            console.log(JSON.stringify({ user: me(), served: served(), person: servedPerson(), profile: ctx.profile.name }))
+          },
+        },
+      ],
+    }
+
+    const auth = oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com"] })
+    const inProcStore = new state.Store(":memory:")
+    const srvRoot = rootFromInput(join(TMP, "inproc.ts"), {
+      profiles: {
+        team: { provider: provider.definition, plugins: [eventsPlugin], ...SETTINGS, state: countedState, auth },
+      },
+    })
+    const srv = serve({ root: srvRoot, host: "127.0.0.1", port: 0, say: () => {}, store: inProcStore, wakeEveryMs: 0 })
+    const base = `http://127.0.0.1:${srv.server.port}`
+    try {
+      // 1. GET /v1 embeds providerFacts and client.about() caches them so controlProvider needs ZERO `_provider` RPCs.
+      const aboutDoc = await client.about(base)
+      expect(aboutDoc.providerFacts?.team?.fake).toMatchObject({
+        name: "fake",
+        lifetimeLimit: true,
+      })
+      const { SandboxProvider } = await import("../src/core/provider.ts")
+      const proxied = controlProvider(provider.definition, { url: base }, "team")
+      // Even without SBX_TOKEN, providerFacts are served straight from disk cache populated by about()!
+      const svc = await Effect.runPromise(Effect.scoped(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(proxied.layer))))
+      expect(svc.name).toBe("fake")
+      expect(svc.capabilities.has("snapshots")).toBe(true)
+
+      // 2. Concurrent in-process requests for ada and bo never cross-talk identity, person, or stdout.
+      const adaPerson = Buffer.from(JSON.stringify({ key: "ssh-ed25519 AAAA ada@mac", gitName: "Ada" })).toString("base64")
+      const boPerson = Buffer.from(JSON.stringify({ key: "ssh-ed25519 BBBB bo@linux", gitName: "Bo" })).toString("base64")
+      const [adaRes, boRes] = await Promise.all([
+        post(base, "/v1/call", { argv: ["whoami-inproc"] }, { ...(await as("ada@example.com")), "x-sbx-person": adaPerson }),
+        post(base, "/v1/call", { argv: ["whoami-inproc"] }, { ...(await as("bo@example.com")), "x-sbx-person": boPerson }),
+      ])
+      expect(adaRes.status).toBe(200)
+      expect(boRes.status).toBe(200)
+      expect(adaRes.body.document).toEqual({ user: "ada", served: true, person: { key: "ssh-ed25519 AAAA ada@mac", gitName: "Ada" }, profile: "team" })
+      expect(boRes.body.document).toEqual({ user: "bo", served: true, person: { key: "ssh-ed25519 BBBB bo@linux", gitName: "Bo" }, profile: "team" })
+
+      // 3. Settings TTL cache: a second call for ada within 30s does NOT re-read settings/team from state;
+      //    and /v1/me + _provider skip settings reads altogether.
+      const beforeGets = stateGets.length
+      await post(base, "/v1/call", { argv: ["whoami-inproc"] }, await as("ada@example.com"))
+      await fetch(`${base}/v1/me`, { headers: await as("bo@example.com") })
+      await post(base, "/v1/call", { argv: ["_provider"] }, await as("bo@example.com"))
+      expect(stateGets.slice(beforeGets)).toEqual([])
+
+      // 4. Streaming `up` via client.ask() emits live boot events + final `{ sandbox, firstBoot, urls }` frame,
+      //    without leaking `t3:pair-url:` to stderr logs, and mirror.adopt() populates local store with 0 `_records`.
+      process.env.SBX_TOKEN = (await as("ada@example.com")).authorization.slice(7)
+      try {
+        const events: string[] = []
+        let stderrText = ""
+        const first = await client.ask(
+          base,
+          { profile: "team", argv: ["up", "streamed", "--no-open"], person: { key: "ssh-ed25519 AAAA ada@mac" } },
+          {
+            stdout: () => {},
+            stderr: (chunk) => {
+              stderrText += chunk
+            },
+            onEvent: (ev) => void events.push(ev),
+          },
+        )
+        expect(first.exit).toBe(0)
+        expect(events).toEqual(["ssh:ready", "t3:pair-url:https://secret.example/streamed"])
+        expect(stderrText).not.toContain("t3:pair-url:")
+        expect(stderrText).toContain("admitted streamed as ada served=true key=ssh-ed25519 AAAA ada@mac")
+        expect(first.result).toBeDefined()
+        expect(first.result!.firstBoot).toBe(true)
+        expect(first.result!.sandbox).toMatchObject({ name: "streamed", profile: "team", status: "awake", owner: "ada" })
+
+        const clientStore = new state.Store(":memory:")
+        const mirror = makeMirror({ url: base }, clientStore, resolveProfile("team", { provider: provider.definition, control: { url: base }, ...SETTINGS }))
+        expect(mirror.adopt(first.result!.sandbox)).toBe(true)
+        expect(clientStore.get("streamed")).toMatchObject({ name: "streamed", status: "awake", owner: "ada" })
+
+        // Second `up` on already-awake sandbox reports firstBoot = false.
+        const second = await client.ask(base, { profile: "team", argv: ["up", "streamed", "--no-open"] }, { stdout: () => {}, stderr: () => {} })
+        expect(second.exit).toBe(0)
+        expect(second.result?.firstBoot).toBe(false)
+      } finally {
+        delete process.env.SBX_TOKEN
+      }
+    } finally {
+      srv.stop()
+    }
+  })
+
+  test("caches OIDC token_endpoint across refreshes and serves stale handedConfigs without blocking", async () => {
+    // 1. Login caches tokenEndpoint in Kept so renewal skips /.well-known/openid-configuration.
+    client.logout(TEAM)
+    issuing.email = "ada@example.com"
+    issuing.ttl = 3600
+    await client.login(TEAM, { say: () => {} })
+    const keptDir = join(STATE_DIR, "control")
+    const keptFile = join(keptDir, (await Array.fromAsync(new Bun.Glob("*.json").scan(keptDir))).find((name) => /^[0-9a-f]{16}\.json$/.test(name))!)
+    const keptBefore = JSON.parse(readFileSync(keptFile, "utf8")) as { tokenEndpoint?: string; url: string }
+    expect(keptBefore.tokenEndpoint).toBe(`${ISSUER}/token`)
+
+    // 2. Stale handedConfig returns immediately (stale-while-revalidate) while refreshing in the background.
+    const file = join(TMP, "swr.toml")
+    writeFileSync(
+      file,
+      `[profiles.swr]\nprovider = "modal"\n[profiles.swr.modal]\nprofile = "t"\n[profiles.swr.ssh]\nenabled = true\n` +
+        `[profiles.swr.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\n`,
+    )
+    const toml = tomlRoot(file)
+    const srv = serve({ root: toml, host: "127.0.0.1", port: 0, say: () => {}, wakeEveryMs: 0 })
+    const at = `http://127.0.0.1:${srv.server.port}`
+    try {
+      await client.login(at, { token: await idToken("ada@example.com"), say: () => {} })
+      const fetched = await client.fetchConfig(at)
+      expect(fetched.providerFacts?.swr?.modal).toMatchObject({ name: "modal" })
+      // Age the cached config file past HANDED_SECONDS (600s) and mutate its defaultProfile sentinel.
+      const configFile = join(keptDir, (await Array.fromAsync(new Bun.Glob("*.config.json").scan(keptDir))).find((name) => {
+        try {
+          return (JSON.parse(readFileSync(join(keptDir, name), "utf8")) as { url?: string }).url === at
+        } catch {
+          return false
+        }
+      })!)
+      writeFileSync(configFile, JSON.stringify({ ...fetched, at: Math.floor(Date.now() / 1000) - 3600, defaultProfile: "stale-sentinel" }))
+      const handed = await client.handedConfigs()
+      // Immediate return gives the stale cached copy (non-blocking SWR).
+      expect(handed.find((h) => h.url === at)?.defaultProfile).toBe("stale-sentinel")
+      // Background revalidation updates the file on disk shortly after.
+      for (let i = 0; i < 40; i++) {
+        const cur = JSON.parse(readFileSync(configFile, "utf8")) as { defaultProfile: string }
+        if (cur.defaultProfile === "swr") break
+        await Bun.sleep(25)
+      }
+      expect((JSON.parse(readFileSync(configFile, "utf8")) as { defaultProfile: string }).defaultProfile).toBe("swr")
+    } finally {
+      client.logout(at)
+      client.logout(TEAM)
+      srv.stop()
+    }
+  })
+
+  test("aborting a streaming in-process request interrupts its Effect fiber and releases state locks", async () => {
+    const provider = fakeProvider()
+    const kept = fileState({ path: join(TMP, "abort-state.db") })
+    let interrupted = false
+    let started!: () => void
+    const startedP = new Promise<void>((r) => {
+      started = r
+    })
+    const hangPlugin: SandboxPlugin = {
+      id: "hang",
+      kind: "tool",
+      preflight: () =>
+        Effect.sync(() => {
+          started()
+        }).pipe(
+          Effect.andThen(Effect.never),
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              interrupted = true
+            }),
+          ),
+        ),
+    }
+    const auth = oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com"] })
+    const srvRoot = rootFromInput(join(TMP, "abort.ts"), {
+      profiles: { team: { provider: provider.definition, plugins: [hangPlugin], ...SETTINGS, state: kept, auth } },
+    })
+    const srv = serve({ root: srvRoot, host: "127.0.0.1", port: 0, say: () => {}, store: new state.Store(":memory:"), wakeEveryMs: 0 })
+    const base = `http://127.0.0.1:${srv.server.port}`
+    process.env.SBX_TOKEN = (await as("ada@example.com")).authorization.slice(7)
+    try {
+      const ac = new AbortController()
+      const req = client.ask(base, { profile: "team", argv: ["up", "cancelme", "--no-open"] }, { stdout: () => {}, stderr: () => {}, signal: ac.signal }).catch(() => "aborted")
+      await startedP
+      ac.abort()
+      await req
+      for (let i = 0; i < 40 && !interrupted; i++) await Bun.sleep(25)
+      expect(interrupted).toBe(true)
+      // Lock was released by Effect.ensuring when the fiber interrupted.
+      for (let i = 0; i < 40 && (await kept.get("lock/cancelme")) !== null; i++) await Bun.sleep(25)
+      expect(await kept.get("lock/cancelme")).toBeNull()
+    } finally {
+      delete process.env.SBX_TOKEN
+      srv.stop()
+    }
+  })
+
+  test("invalidates cached ManagedRuntime when team provider settings change", async () => {
+    const { createInProcessRunner } = await import("../src/control/in-process.ts")
+    const { Layer } = await import("effect")
+    const { SandboxProvider } = await import("../src/core/provider.ts")
+    let providerBuilds = 0
+    const makeTrackedProvider = (tag: string) => {
+      const fake = fakeProvider({ description: `fake-${tag}` })
+      return {
+        ...fake.definition,
+        layer: Layer.effect(
+          SandboxProvider,
+          Effect.gen(function* () {
+            providerBuilds++
+            const svc = yield* SandboxProvider
+            return { ...svc, description: `fake-${tag}` }
+          }).pipe(Effect.provide(fake.definition.layer)),
+        ),
+      }
+    }
+    const p1 = makeTrackedProvider("v1")
+    const p2 = makeTrackedProvider("v2")
+    const rtRoot = rootFromInput(join(TMP, "rt-inval.ts"), {
+      profiles: { team: { provider: p1, plugins: [], ...SETTINGS } },
+    })
+    const runner = createInProcessRunner({ root: rtRoot, store: new state.Store(":memory:") })
+    try {
+      const profV1 = rtRoot.profile("team")
+      const r1 = await runner.complete({ profile: profV1, identity: { subject: "s", person: "ada", admin: true }, person: {}, team: { nitro: { cpu: 2 } } }, ["_provider"], undefined)
+      expect(r1.exit).toBe(0)
+      expect((r1.document as { description: string }).description).toBe("fake-v1")
+      expect(providerBuilds).toBe(1)
+
+      // Team provider settings change -> invalidateProfile evicts cached ManagedRuntime and new team key builds fresh runtime.
+      runner.invalidateProfile("team")
+      const profV2 = { ...profV1, provider: p2, providers: [p2], direct: { providers: [p2] } }
+      const r2 = await runner.complete({ profile: profV2, identity: { subject: "s", person: "ada", admin: true }, person: {}, team: { nitro: { cpu: 4 } } }, ["_provider"], undefined)
+      expect(r2.exit).toBe(0)
+      expect((r2.document as { description: string }).description).toBe("fake-v2")
+      expect(providerBuilds).toBe(2)
+    } finally {
+      await runner.dispose()
+    }
+  })
+})

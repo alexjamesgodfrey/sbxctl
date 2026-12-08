@@ -17,7 +17,7 @@ import { Effect, Layer } from "effect"
 import { STATE_DIR } from "../core/host.ts"
 import type { Capability, ExecResult } from "../core/plugin.ts"
 import { SandboxProvider, SbxError, type ProviderDefinition, type ProviderInstance, type SandboxProviderShape } from "../core/provider.ts"
-import { connectRemote, controlUrl, documentRemote, secretRemote, whoami } from "./client.ts"
+import { connectRemote, controlUrl, documentRemote, readHandedProviderFacts, secretRemote, whoami } from "./client.ts"
 
 /** Where a profile's control plane is. */
 export interface Control {
@@ -38,14 +38,48 @@ const FACTS_SECONDS = 3600
 const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
 const attempt = <A>(use: () => Promise<A>) => Effect.tryPromise({ try: use, catch: (cause) => (cause instanceof SbxError ? cause : new SbxError({ message: text(cause), cause })) })
 
+export const providerFactsPath = (url: string, profile: string, provider: string) =>
+  join(STATE_DIR, "control", `${createHash("sha256").update(`${url}\0${profile}\0${provider}`).digest("hex").slice(0, 16)}.provider.json`)
+
+/** Persist providerFacts embedded in GET /v1 or GET /v1/config so `controlProvider` skips `_provider` RPCs. */
+export const cacheProviderFacts = (
+  url: string,
+  byProfile: Readonly<Record<string, Readonly<Record<string, ProviderFacts>>>> | undefined,
+): void => {
+  if (!byProfile || typeof byProfile !== "object") return
+  const now = Date.now() / 1000
+  try {
+    mkdirSync(join(STATE_DIR, "control"), { recursive: true, mode: 0o700 })
+    for (const [profile, providers] of Object.entries(byProfile)) {
+      if (!providers || typeof providers !== "object") continue
+      for (const [provider, found] of Object.entries(providers)) {
+        if (!found || typeof found.name !== "string" || !Array.isArray(found.capabilities)) continue
+        writeFileSync(providerFactsPath(url, profile, provider), JSON.stringify({ at: now, facts: found }), { mode: 0o600 })
+      }
+    }
+  } catch {
+    // Best-effort cache write.
+  }
+}
+
 /** What the provider is, as the control plane last said: asked again after an hour. */
 const facts = async (url: string, profile: string, provider: string): Promise<ProviderFacts> => {
-  const path = join(STATE_DIR, "control", `${createHash("sha256").update(`${url}\0${profile}\0${provider}`).digest("hex").slice(0, 16)}.provider.json`)
+  const path = providerFactsPath(url, profile, provider)
   try {
     const kept = JSON.parse(readFileSync(path, "utf8")) as { at: number; facts: ProviderFacts }
     if (Date.now() / 1000 - kept.at < FACTS_SECONDS && kept.facts.name === provider) return kept.facts
   } catch {
     // Not kept yet.
+  }
+  const handed = readHandedProviderFacts(url, profile, provider)
+  if (handed && handed.name === provider) {
+    try {
+      mkdirSync(join(STATE_DIR, "control"), { recursive: true, mode: 0o700 })
+      writeFileSync(path, JSON.stringify({ at: Date.now() / 1000, facts: handed }), { mode: 0o600 })
+    } catch {
+      // Best-effort cache write.
+    }
+    return handed
   }
   const found = await documentRemote<ProviderFacts>(url, { profile, argv: ["--provider", provider, "_provider"] })
   mkdirSync(join(STATE_DIR, "control"), { recursive: true, mode: 0o700 })

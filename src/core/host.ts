@@ -2,6 +2,7 @@
 import { spawn, spawnSync } from "node:child_process"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
+import { currentServedContext } from "./served.ts"
 
 const gitGlobalMemo = new Map<string, string>()
 
@@ -67,7 +68,12 @@ export const run = (
   })
 
 /** Progress lines go to stderr, like `sbx: waking api`; results go to stdout. */
-export const say = (message: string) => process.stderr.write(`sbx: ${message}\n`)
+export const say = (message: string) => {
+  const line = `sbx: ${message}\n`
+  const sink = currentServedContext()?.stderr
+  if (sink) sink(line)
+  else process.stderr.write(line)
+}
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
