@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { EgressRule } from "../../core/plugin.ts"
 import { SbxError } from "../../core/provider.ts"
-import type { NitroConfig, NitroTransport } from "./types.ts"
+import type { ExitRecord, NitroConfig, NitroTransport, SnapshotManifest } from "./types.ts"
 
 export interface AwsExecOptions {
   readonly input?: string
@@ -21,6 +21,13 @@ export interface AwsServices {
   readonly awsJson: <A = Record<string, any>>(args: ReadonlyArray<string>, options?: AwsExecOptions) => Promise<A>
   readonly awsText: (args: ReadonlyArray<string>, options?: AwsExecOptions) => Promise<string>
   readonly accountId: () => Promise<{ readonly account: string; readonly arn: string }>
+  readonly snapshotBucket: () => Promise<string>
+  readonly hasBucket: (bucket: string) => Promise<boolean>
+  readonly readSnapshotManifest: (bucket: string, id: string) => Promise<SnapshotManifest | null>
+  readonly deleteS3Snapshot: (bucket: string, id: string) => Promise<void>
+  readonly readExitRecord: (bucket: string, pod: string, boot: string) => Promise<ExitRecord | null>
+  readonly deleteExitRecord: (bucket: string, pod: string, boot: string) => Promise<void>
+  readonly hasPodIdentity: (cluster: string, namespace: string, serviceAccount: string) => Promise<"ok" | "missing" | { readonly unknown: string }>
   readonly hasSecret: (name: string) => Promise<boolean>
   readonly putSecret: (name: string, values: Readonly<Record<string, string>>) => Promise<void>
   readonly readSecret: (name: string) => Promise<Readonly<Record<string, string>>>
@@ -138,6 +145,158 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
         throw cause
       }))
 
+  // ---------------------------------------------------------------- S3 snapshots & Pod Identity
+
+  const snapshotBucket = async (): Promise<string> => {
+    if (config.snapshotBucket) return config.snapshotBucket
+    const { account } = await accountId()
+    return `${config.prefix}-snapshots-${account}-${config.region}`
+  }
+
+  const hasBucket = async (bucket: string): Promise<boolean> => {
+    const res = await awsRaw(["s3api", "head-bucket", "--bucket", bucket], { json: true })
+    if (res.code === 0) return true
+    if (/404|Not Found|NoSuchBucket/i.test(res.stderr)) return false
+    throw formatAwsError(["s3api", "head-bucket"], res.stderr, res.code)
+  }
+
+  const s3GetJson = async <A>(bucket: string, key: string): Promise<A | null> => {
+    const res = await awsRaw(["s3", "cp", `s3://${bucket}/${key}`, "-", "--only-show-errors"], { json: false })
+    if (res.code !== 0) {
+      if (/404|NoSuchKey|does not exist|Not Found/i.test(res.stderr)) return null
+      throw formatAwsError(["s3", "cp"], res.stderr, res.code)
+    }
+    try {
+      return JSON.parse(res.stdout) as A
+    } catch {
+      throw new SbxError({ message: `S3 object s3://${bucket}/${key} does not contain valid JSON` })
+    }
+  }
+
+  const s3DeleteObject = async (bucket: string, key: string): Promise<void> => {
+    const res = await awsRaw(["s3api", "delete-object", "--bucket", bucket, "--key", key], { json: true })
+    if (res.code !== 0 && !/404|NoSuchKey|Not Found/i.test(res.stderr)) {
+      throw formatAwsError(["s3api", "delete-object"], res.stderr, res.code)
+    }
+  }
+
+  const s3PutEmpty = async (bucket: string, key: string): Promise<void> => {
+    const res = await awsRaw(["s3api", "put-object", "--bucket", bucket, "--key", key], { json: true })
+    if (res.code !== 0) throw formatAwsError(["s3api", "put-object"], res.stderr, res.code)
+  }
+
+  const s3HeadObject = async (bucket: string, key: string): Promise<boolean> => {
+    const res = await awsRaw(["s3api", "head-object", "--bucket", bucket, "--key", key], { json: true })
+    if (res.code === 0) return true
+    if (/404|NoSuchKey|NoSuchBucket|Not Found/i.test(res.stderr)) return false
+    throw formatAwsError(["s3api", "head-object"], res.stderr, res.code)
+  }
+
+  const s3HasPrefix = async (bucket: string, prefix: string): Promise<boolean> => {
+    const res = await awsRaw(["s3api", "list-objects-v2", "--bucket", bucket, "--prefix", prefix, "--max-keys", "1"], { json: true })
+    if (res.code !== 0) {
+      if (/404|NoSuchBucket|Not Found/i.test(res.stderr)) return false
+      throw formatAwsError(["s3api", "list-objects-v2"], res.stderr, res.code)
+    }
+    try {
+      const parsed = JSON.parse(res.stdout || "{}") as { Contents?: ReadonlyArray<unknown> }
+      return (parsed.Contents?.length ?? 0) > 0
+    } catch {
+      throw new SbxError({ message: "aws s3api list-objects-v2 did not print JSON" })
+    }
+  }
+
+  const readSnapshotManifest = (bucket: string, id: string): Promise<SnapshotManifest | null> =>
+    s3GetJson<SnapshotManifest>(bucket, `snapshots/${id}.json`)
+
+  /** Delete an S3 snapshot, deferring via a tombstone while younger delta/docker snapshots still depend on it. */
+  const deleteS3Snapshot = async (bucket: string, id: string): Promise<void> => {
+    const deleted = new Set<string>()
+    const visiting = new Set<string>()
+    const deleteOne = async (targetId: string): Promise<void> => {
+      if (deleted.has(targetId) || visiting.has(targetId)) return
+      visiting.add(targetId)
+      try {
+        let manifest: SnapshotManifest | null = null
+        try {
+          manifest = await readSnapshotManifest(bucket, targetId)
+        } catch (cause) {
+          if (!(cause instanceof SbxError && cause.message.includes("does not contain valid JSON"))) throw cause
+        }
+        if (await s3HasPrefix(bucket, `refs/${targetId}/`)) {
+          await s3PutEmpty(bucket, `tombstones/${targetId}`)
+          return
+        }
+        const deletions: Array<Promise<void>> = [
+          s3DeleteObject(bucket, `snapshots/${targetId}.json`),
+          s3DeleteObject(bucket, `tombstones/${targetId}`),
+        ]
+        if (manifest?.dataKey) {
+          deletions.push(s3DeleteObject(bucket, manifest.dataKey))
+        } else {
+          deletions.push(s3DeleteObject(bucket, `snapshots/${targetId}.tar.zst`), s3DeleteObject(bucket, `snapshots/${targetId}.tar.gz`))
+        }
+        if (manifest?.dockerKey) {
+          if (!manifest.dockerOwner || manifest.dockerOwner === targetId) {
+            deletions.push(s3DeleteObject(bucket, manifest.dockerKey))
+          }
+        } else if (!manifest) {
+          deletions.push(
+            s3DeleteObject(bucket, `snapshots/${targetId}.docker.tar.zst`),
+            s3DeleteObject(bucket, `snapshots/${targetId}.docker.tar.gz`),
+          )
+        }
+        await Promise.all(deletions)
+        deleted.add(targetId)
+
+        const deps: string[] = []
+        const seenDeps = new Set<string>()
+        const addDep = (depId: string | undefined) => {
+          if (depId && depId !== targetId && !seenDeps.has(depId)) {
+            seenDeps.add(depId)
+            deps.push(depId)
+          }
+        }
+        addDep(manifest?.base?.id)
+        addDep(manifest?.dockerOwner)
+        await Promise.all(deps.map((dep) => s3DeleteObject(bucket, `refs/${dep}/${targetId}`)))
+        for (const dep of deps) {
+          if (!deleted.has(dep) && (await s3HeadObject(bucket, `tombstones/${dep}`))) await deleteOne(dep)
+        }
+      } finally {
+        visiting.delete(targetId)
+      }
+    }
+    await deleteOne(id)
+  }
+
+  const readExitRecord = (bucket: string, pod: string, boot: string): Promise<ExitRecord | null> =>
+    s3GetJson<ExitRecord>(bucket, `exits/${pod}/${boot}.json`)
+
+  const deleteExitRecord = (bucket: string, pod: string, boot: string): Promise<void> =>
+    s3DeleteObject(bucket, `exits/${pod}/${boot}.json`)
+
+  const hasPodIdentity = async (
+    cluster: string,
+    namespace: string,
+    serviceAccount: string,
+  ): Promise<"ok" | "missing" | { readonly unknown: string }> => {
+    const res = await awsRaw(
+      ["eks", "list-pod-identity-associations", "--cluster-name", cluster, "--namespace", namespace, "--service-account", serviceAccount],
+      { json: true },
+    )
+    if (res.code !== 0) {
+      const line = res.stderr.trim().split("\n").map((l) => l.trim()).filter(Boolean).join(" ").slice(0, 200)
+      return { unknown: line || `exit ${res.code}` }
+    }
+    try {
+      const parsed = JSON.parse(res.stdout) as { associations?: ReadonlyArray<unknown> }
+      return (parsed.associations?.length ?? 0) > 0 ? "ok" : "missing"
+    } catch {
+      return { unknown: "aws eks list-pod-identity-associations did not print JSON" }
+    }
+  }
+
   // ---------------------------------------------------------------- Secrets Manager
 
   const secretId = (name: string) => `${config.prefix}/secret/${name}`
@@ -231,5 +390,20 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     return Object.fromEntries(byDomain)
   }
 
-  return { awsJson, awsText, accountId, hasSecret, putSecret, readSecret, resolveEgressRoutes }
+  return {
+    awsJson,
+    awsText,
+    accountId,
+    snapshotBucket,
+    hasBucket,
+    readSnapshotManifest,
+    deleteS3Snapshot,
+    readExitRecord,
+    deleteExitRecord,
+    hasPodIdentity,
+    hasSecret,
+    putSecret,
+    readSecret,
+    resolveEgressRoutes,
+  }
 }

@@ -1369,8 +1369,8 @@ sbx profile set work image.prebuilt 'modal/9c1f0a.4be2d1/im-01JX...'
 New sandboxes of a profile whose `prebuilt` is that id start from the snapshot: the repo is there and is
 brought to the head of its branch, and the setup scripts, which run on every boot, find their work done.
 It saves the clone and what the setup did, so it pays off with a large repo or a slow setup, and saves
-seconds otherwise. It works on Modal and local Docker; exe.dev and AWS Nitro build an image per sandbox
-and refuse both commands.
+seconds otherwise. It works on Modal, AWS Nitro and local Docker; exe.dev builds an image per sandbox
+and refuses both commands.
 
 The sandbox a bake uses runs only the clone, the setup scripts and the credential plugins (GitHub, AWS,
 the model proxy). No account is made in it and no agent, T3 or Rex starts there, so nothing of a person is
@@ -1682,7 +1682,7 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 | `runtime.vm` | a full VM with its own kernel | yes | always | always | no | docker |
 | `tunnels` | public HTTPS to a port | yes | no | no | no | |
 | `connectTokens` | short-lived tokens through the provider's proxy to one port | yes | yes | yes | no | ssh |
-| `images` | images built ahead of a sandbox, that any number of sandboxes start from | yes | no | no | yes | `sbx image build` and `bake` |
+| `images` | images built ahead of a sandbox, that any number of sandboxes start from | yes | no | yes | yes | `sbx image build` and `bake` |
 | `volumes` | persistent named volumes mounted into sandboxes | yes | no | no | yes | cache |
 
 - **Modal** (`[profiles.P.modal]`, or `modal({ profile, environment, app })`). Credentials
@@ -1913,10 +1913,12 @@ A sandbox is a pod in a microVM of its own
 on an EKS Auto Mode cluster. With Modal and exe.dev you sign in and run `sbx up`. On AWS something has
 to be there first, and sbx keeps the two apart:
 
-**The setup** is what stays when no sandbox runs: the cluster and, in it, a namespace, a StorageClass
-for the sandboxes' disks, a service account for AWS edges and the node pools sandboxes run on (Graviton
-nodes, one of them always on); in the account, an ECR repository for images. It is made once per
-account and region. The recommended one is [infra/nitro](infra/nitro), an
+**The setup** is what stays when no sandbox runs: the cluster and, in it, a namespace, a custom EKS
+Auto Mode `NodeClass` (`300 GiB` gp3 @ `500 MB/s` / `6000 IOPS`, or NVMe instance-store), a
+`StorageClass` for opt-in EBS disks, service accounts for AWS edges and S3 snapshot sidecars (with
+EKS Pod Identity), and the node pools sandboxes run on (Graviton nodes, one of them always on); in
+the account, an ECR repository for images and a private encrypted S3 bucket for snapshots. It is made
+once per account and region. The recommended one is [infra/nitro](infra/nitro), an
 [Alchemy](https://alchemy.run) stack:
 
 ```sh
@@ -1935,8 +1937,11 @@ region = "us-west-2"
 # cluster = "sbx"                # EKS Auto Mode, Kubernetes 1.36 or later
 # namespace = "sbx"              # default: app
 # runtime_class = "isolated-sandbox"
-# storage_class = "sbx"          # an EBS StorageClass
+# disk = "ephemeral"             # or "ebs" for a dedicated gp3 EBS volume per boot
+# storage_class = "sbx"          # EBS StorageClass when disk = "ebs" or waking legacy PVCs
 # sidecar_service_account = "sbx-sidecar"
+# snapshot_service_account = "sbx-snapshot"
+# snapshot_bucket = "sbx-snapshots-<account>-<region>"
 # ecr_repo = "sbx-images"
 # disk_gib = 30                  # a new sandbox's disk
 # platform = "linux/arm64"       # or "linux/amd64": what images are built for, and the nodes they run on
@@ -1950,13 +1955,13 @@ region = "us-west-2"
 
 | | On AWS Nitro |
 | --- | --- |
-| `sbx up` of a new sandbox | a pod on a new encrypted EBS volume, in about half a minute on the node the setup keeps on. Its image is built with Docker on this machine and pushed to ECR, once per image. When that node is full, the next sandbox waits a minute or two for another, unless room was [held ahead of time](#aws-nitro-sandboxes) (`sbx reserve`) |
-| `sbx sleep`, and a sandbox sleeping by itself | the pod is removed and the volume stays, in under ten seconds: a sleeping sandbox costs its volume |
-| `sbx up` of one that sleeps | a new pod on the same volume, in about twenty seconds |
-| `sbx rm` | the volume is removed, with everything else of the sandbox |
-| Lifetime | `timeout_hours`, as on Modal: the pod is ended then, and the sandbox is asleep |
-| Snapshots | one, the volume itself (as a VM is on exe.dev): `keep_snapshots` has nothing to keep |
-| What a sleep keeps | the whole filesystem, as on Modal and exe.dev: the sandbox runs on its image with everything written since kept on the volume. Only `/run` starts empty, as after a boot |
+| `sbx up` of a new sandbox | a pod on local ephemeral node storage (`emptyDir` + loopback `ext4` with no journal, or an ephemeral gp3 EBS volume with `disk = "ebs"`), in seconds on the warm node. Its image is built with Docker on this machine and pushed to ECR, once per image (or started from a prebuilt `sbx image build` / `bake` id). When that node is full, the next sandbox waits a minute or two for another, unless room was [held ahead of time](#aws-nitro-sandboxes) (`sbx reserve`) |
+| `sbx sleep`, and a sandbox sleeping by itself | non-throwaway overlayfs `upper` changes and any modified Docker state are compressed with multi-threaded `zstd` and uploaded directly to S3 via short-lived presigned URLs (with the per-sandbox `Pod Identity` snapshot sidecar owning manifests, refs, proxy fallback, and async post-commit node blob-cache warming; zero AWS credentials inside the sandbox) as a depth-1 delta against the base (merging into a fresh base when the delta grows large); then the pod is removed so a sleeping sandbox costs only its compressed S3 snapshot |
+| `sbx up` of one that sleeps | a new pod on a fresh disk restoring base, single delta, and Docker state in parallel from the node-local blob cache (`internalTrafficPolicy: Local`) on same-node wakes or parallel byte-range presigned S3 GETs on cold wakes (the delta applied directly into writable `upper/` over read-only `base/`; legacy `nitro:disk:…` PVC snapshots migrate to S3 on their next sleep) |
+| `sbx rm` | the pod and its S3 snapshots are removed (deferring shared ancestors with tombstones until their last child goes) |
+| Lifetime | `timeout_hours`, as on Modal: the pod is ended then, leaves an exit snapshot in S3, and the sandbox is asleep |
+| Snapshots | immutable S3 base + single-delta pairs pruned per `keep_snapshots` (and `sbx image bake` produces a base any number of new sandboxes can start from) |
+| What a sleep keeps | the sandbox's installed tools, repos, config, and caches on top of its image (excluding `/run`, `/tmp`, `/var/tmp`, apt package caches, and systemd journal logs) |
 | Runtime | always a VM, so Docker works |
 
 Credentials stay outside the sandbox the same way as on Modal:

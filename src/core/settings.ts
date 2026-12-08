@@ -66,8 +66,11 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "nitro.cluster": "the EKS cluster: Auto Mode, Kubernetes 1.36 or later",
   "nitro.namespace": "the Kubernetes namespace everything of the profile is made in; \"\" is app",
   "nitro.runtime_class": "the RuntimeClass that puts a pod in a Nitro Sandbox",
-  "nitro.storage_class": "the StorageClass of a sandbox's disk; \"\" is the setup's (app, with sbx- before it if it has none)",
+  "nitro.disk": "\"ephemeral\" (local node disk via emptyDir, no EBS attach wait) or \"ebs\" (per-boot gp3 EBS volume from storage_class)",
+  "nitro.storage_class": "the StorageClass of a running sandbox's EBS disk when nitro.disk = \"ebs\" (or for legacy disks); \"\" is the setup's (app, with sbx- before it if it has none)",
   "nitro.sidecar_service_account": "the service account a sidecar signs in to AWS as; \"\" is the setup's (<prefix>-sidecar). The AWS role's trust policy names it: change with care",
+  "nitro.snapshot_service_account": "the service account the snapshot sidecar signs in to AWS as to reach S3; \"\" is the setup's (<prefix>-snapshot)",
+  "nitro.snapshot_bucket": "the S3 bucket where sleeping sandboxes' snapshots are kept; \"\" is the setup's (<prefix>-snapshots-<account>-<region>)",
   "nitro.ecr_repo": "the ECR repository sandbox images are pushed to; \"\" is the setup's (<prefix>-images)",
   "nitro.disk_gib": "the size of a new sandbox's disk, in GiB",
   "nitro.platform": "what images are built for and the nodes they run on: \"linux/arm64\" (the setup's nodes) or \"linux/amd64\"",
@@ -188,7 +191,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sessions.enabled": "the agents' sessions (T3's threads, Claude Code's, Codex's, OpenCode's, Antigravity's) are kept in the knowledge store when a sandbox sleeps and wakes, to list, search, read and restore: `sbx sessions ls`",
   "sessions.in_sandbox": "a sandbox you made is handed what is stored about its repo when it wakes, as files and an MCP server for its agents; false: nothing is put in sandboxes",
 
-  "image.enabled": "turns on images made ahead of time: the commands `sbx image build` and `sbx image bake` (Modal and local Docker), and the two settings below. Off: every new sandbox is built from sbxctl's base, cloned and set up",
+  "image.enabled": "turns on images made ahead of time: the commands `sbx image build` and `sbx image bake` (Modal, AWS Nitro and local Docker), and the two settings below. Off: every new sandbox is built from sbxctl's base, cloned and set up",
   "image.base": "the image the sandbox image is built on, in place of python:3.12-slim-bookworm: a registry reference such as \"ubuntu:24.04\" (Debian or Ubuntu underneath). The plugins' layers still go on top. Only new sandboxes get it",
   "image.prebuilt": "an image built ahead of time that new sandboxes start from: the id `sbx image build` or `sbx image bake` printed, as it is. Layers the profile has gained since are added on top; after a change to image.base, make it again",
 
