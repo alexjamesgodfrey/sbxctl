@@ -406,8 +406,27 @@ export const buildLocalityNodeAffinity = (
 
 // ---------------------------------------------------------------- compact projections & watch informer
 
+export interface ProjectedNode extends KubeObject {
+  readonly kind: "Node"
+  readonly metadata: KubeObject
+  readonly spec: KubeObject
+  readonly status: KubeObject
+  readonly internalIP?: string
+}
+
+export interface ProjectedPod extends KubeObject {
+  readonly kind: "Pod"
+  readonly metadata: KubeObject
+  readonly spec: KubeObject
+  readonly status: KubeObject
+  readonly podIP?: string
+  readonly uid?: string
+  readonly ready: boolean
+  readonly restartCount: number
+}
+
 /** Strip bulky fields (managedFields, status addresses, image sizes) while keeping everything scheduling/matching inspects. */
-export const projectNode = (node: KubeObject): KubeObject => {
+export const projectNode = (node: KubeObject): ProjectedNode => {
   const labels = node.metadata?.labels ?? {}
   const readyCond = ((node.status?.conditions ?? []) as ReadonlyArray<KubeObject>).find((c) => c?.type === "Ready")
   const images = Array.isArray(node.status?.images)
@@ -415,6 +434,15 @@ export const projectNode = (node: KubeObject): KubeObject => {
         .map((e) => (Array.isArray(e?.names) ? { names: (e.names as unknown[]).filter((n): n is string => typeof n === "string" && n.length > 0) } : null))
         .filter((e): e is { names: string[] } => Boolean(e && e.names.length > 0))
     : undefined
+  const internalIP =
+    typeof node.internalIP === "string" && node.internalIP
+      ? node.internalIP
+      : typeof node.status?.internalIP === "string" && node.status.internalIP
+        ? node.status.internalIP
+        : ((Array.isArray(node.status?.addresses) ? node.status.addresses : []) as ReadonlyArray<KubeObject>).find(
+            (a) => a?.type === "InternalIP" && typeof a?.address === "string" && a.address.length > 0,
+          )?.address
+  const internalIpStr = typeof internalIP === "string" && internalIP.length > 0 ? internalIP : undefined
   return {
     kind: "Node",
     metadata: {
@@ -435,7 +463,9 @@ export const projectNode = (node: KubeObject): KubeObject => {
         ? { capacity: { cpu: node.status.capacity.cpu, memory: node.status.capacity.memory, pods: node.status.capacity.pods } }
         : {}),
       ...(images?.length ? { images } : {}),
+      ...(internalIpStr ? { internalIP: internalIpStr } : {}),
     },
+    ...(internalIpStr ? { internalIP: internalIpStr } : {}),
   }
 }
 
@@ -448,7 +478,7 @@ const projectContainers = (list: unknown) =>
     : undefined
 
 /** Strip bulky pod fields (env, volumes, managedFields) while keeping scheduling, standby, hold, and NameInUse fields. */
-export const projectPod = (pod: KubeObject): KubeObject => {
+export const projectPod = (pod: KubeObject): ProjectedPod => {
   const rawAnns = (pod.metadata?.annotations ?? {}) as Record<string, unknown>
   const annotations: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(rawAnns)) {
@@ -456,14 +486,57 @@ export const projectPod = (pod: KubeObject): KubeObject => {
   }
   const containers = projectContainers(pod.spec?.containers)
   const initContainers = projectContainers(pod.spec?.initContainers)
-  const statuses = Array.isArray(pod.status?.containerStatuses)
-    ? (pod.status.containerStatuses as ReadonlyArray<KubeObject>).map((s) => (s?.state?.running ? { state: { running: {} } } : {}))
+  const rawStatuses = Array.isArray(pod.status?.containerStatuses) ? (pod.status.containerStatuses as ReadonlyArray<KubeObject>) : undefined
+  const statuses = rawStatuses
+    ? rawStatuses.map((s) => ({
+        ...(s?.state?.running ? { state: { running: {} as Record<string, never> } } : {}),
+        ...(!s?.state?.running && s?.state?.waiting
+          ? {
+              state: {
+                waiting: {
+                  ...(typeof s.state.waiting.reason === "string" ? { reason: s.state.waiting.reason } : {}),
+                  ...(typeof s.state.waiting.message === "string" ? { message: s.state.waiting.message.slice(0, 240) } : {}),
+                },
+              },
+            }
+          : {}),
+        ...(typeof s?.ready === "boolean" ? { ready: s.ready } : {}),
+        ...(typeof s?.restartCount === "number" && Number.isFinite(s.restartCount) ? { restartCount: s.restartCount } : {}),
+      }))
     : undefined
+  const readyCond = ((Array.isArray(pod.status?.conditions) ? pod.status.conditions : []) as ReadonlyArray<KubeObject>).find((c) => c?.type === "Ready")
+  const uid =
+    typeof pod.metadata?.uid === "string" && pod.metadata.uid
+      ? pod.metadata.uid
+      : typeof pod.uid === "string" && pod.uid
+        ? pod.uid
+        : undefined
+  const podIP =
+    typeof pod.status?.podIP === "string" && pod.status.podIP
+      ? pod.status.podIP
+      : typeof pod.podIP === "string" && pod.podIP
+        ? pod.podIP
+        : undefined
+  const ready =
+    readyCond !== undefined
+      ? readyCond.status === "True"
+      : statuses && statuses.length > 0
+        ? statuses.every((s) => (typeof s.ready === "boolean" ? s.ready : Boolean(s.state?.running)))
+        : typeof pod.ready === "boolean"
+          ? pod.ready
+          : false
+  const restartCount =
+    statuses && statuses.length > 0
+      ? statuses.reduce((sum, s) => sum + (typeof s.restartCount === "number" ? s.restartCount : 0), 0)
+      : typeof pod.restartCount === "number" && Number.isFinite(pod.restartCount)
+        ? pod.restartCount
+        : 0
   return {
     kind: "Pod",
     metadata: {
       name: String(pod.metadata?.name ?? ""),
       ...(pod.metadata?.namespace ? { namespace: pod.metadata.namespace } : {}),
+      ...(uid ? { uid } : {}),
       ...(pod.metadata?.resourceVersion ? { resourceVersion: String(pod.metadata.resourceVersion) } : {}),
       ...(pod.metadata?.creationTimestamp ? { creationTimestamp: pod.metadata.creationTimestamp } : {}),
       ...(pod.metadata?.deletionTimestamp ? { deletionTimestamp: pod.metadata.deletionTimestamp } : {}),
@@ -480,10 +553,17 @@ export const projectPod = (pod: KubeObject): KubeObject => {
     },
     status: {
       ...(pod.status?.phase ? { phase: pod.status.phase } : {}),
-      ...(pod.status?.podIP ? { podIP: pod.status.podIP } : {}),
+      ...(typeof pod.status?.reason === "string" ? { reason: pod.status.reason } : {}),
+      ...(typeof pod.status?.message === "string" ? { message: pod.status.message.slice(0, 240) } : {}),
+      ...(podIP ? { podIP } : {}),
       ...(pod.status?.startTime ? { startTime: pod.status.startTime } : {}),
+      ...(readyCond ? { conditions: [{ type: "Ready", status: readyCond.status }] } : {}),
       ...(statuses?.length ? { containerStatuses: statuses } : {}),
     },
+    ...(podIP ? { podIP } : {}),
+    ...(uid ? { uid } : {}),
+    ready,
+    restartCount,
   }
 }
 
@@ -517,25 +597,61 @@ export interface PlanCreateRequest {
     readonly imageHash: string
     readonly diskGiB: number
     readonly standbyCfgHash: string
+    readonly legacyStandbyCfgHash?: string
     readonly timeoutSeconds: number
   }
+}
+
+export interface ProxyPodInfo {
+  readonly podName: string
+  readonly podIp: string
+  readonly podUid: string
+  readonly nodeInternalIp?: string
+  readonly ready: boolean
+}
+
+export interface ProxyRestartEvent {
+  readonly clusterKey: string
+  readonly role: "node-proxy" | "snapshot-proxy"
+  readonly nodeName: string
+  readonly podName: string
+  readonly podUid: string
+  readonly podIp: string
 }
 
 export interface PlanCreateResult extends ScheduleDecision {
   readonly existingPods: ReadonlyArray<KubeObject>
   readonly standbyPods: ReadonlyArray<KubeObject>
   readonly holdPods: ReadonlyArray<KubeObject>
+  readonly nodeProxyByNode: Record<string, ProxyPodInfo>
+  readonly snapshotProxyByNode: Record<string, ProxyPodInfo>
 }
 
 // ---------------------------------------------------------------- persistent control-plane registry
 
+interface PodWaiter {
+  readonly predicate: (pod: ProjectedPod) => boolean
+  readonly resolve: (pod: ProjectedPod | null) => void
+  readonly cleanup: () => void
+}
+
+interface TrackedProxyPod {
+  readonly podName: string
+  readonly podUid: string
+  readonly podIp: string
+  readonly restartCount: number
+}
+
 interface ClusterEntry {
-  readonly nodesByName: Map<string, KubeObject>
-  readonly podsByName: Map<string, KubeObject>
+  readonly clusterKey: string
+  readonly nodesByName: Map<string, ProjectedNode>
+  readonly podsByName: Map<string, ProjectedPod>
   fetchedAtMs: number
   readonly nodeImages: Map<string, Set<string>>
   readonly nodeBlobs: Map<string, Set<string>>
   readonly leases: Map<string, InFlightLease>
+  readonly podWaiters: Map<string, Set<PodWaiter>>
+  readonly proxyPodsByRoleNode: Map<string, TrackedProxyPod>
   informerAc?: AbortController
   informerSynced: boolean
   informerInit?: Promise<boolean>
@@ -606,7 +722,8 @@ const isReadyStandbyMatch = (item: KubeObject, req: PlanCreateRequest, nowMs: nu
       labels["sbxctl.dev/cpu"] !== String(req.cpu) ||
       labels["sbxctl.dev/mem"] !== String(req.memoryMiB) ||
       labels["sbxctl.dev/disk-gib"] !== String(sf.diskGiB) ||
-      labels["sbxctl.dev/standby-cfg"] !== sf.standbyCfgHash
+      (labels["sbxctl.dev/standby-cfg"] !== sf.standbyCfgHash &&
+        (!sf.legacyStandbyCfgHash || labels["sbxctl.dev/standby-cfg"] !== sf.legacyStandbyCfgHash))
     ) {
       return false
     }
@@ -652,8 +769,44 @@ const sleepAbortable = (ms: number, signal: AbortSignal): Promise<void> =>
     signal.addEventListener("abort", onAbort, { once: true })
   })
 
+export const collectProxyPodsByNode = (
+  pods: Iterable<ProjectedPod>,
+  nodesByName: ReadonlyMap<string, ProjectedNode>,
+  app?: string,
+): { readonly nodeProxyByNode: Record<string, ProxyPodInfo>; readonly snapshotProxyByNode: Record<string, ProxyPodInfo> } => {
+  const nodeProxyByNode: Record<string, ProxyPodInfo> = {}
+  const snapshotProxyByNode: Record<string, ProxyPodInfo> = {}
+  for (const pod of pods) {
+    if (pod.metadata?.deletionTimestamp || isTerminalPod(pod)) continue
+    const labels = (pod.metadata?.labels ?? {}) as Record<string, string>
+    const role = labels["sbxctl.dev/role"]
+    if (role !== "node-proxy" && role !== "snapshot-proxy") continue
+    if (app && labels["sbxctl.dev/app"] && labels["sbxctl.dev/app"] !== app) continue
+    const nodeName = typeof pod.spec?.nodeName === "string" ? pod.spec.nodeName : ""
+    const podName = String(pod.metadata?.name ?? "")
+    if (!nodeName || !podName) continue
+    const podIp = String(pod.podIP ?? pod.status?.podIP ?? "")
+    const podUid = String(pod.uid ?? pod.metadata?.uid ?? "")
+    const nodeInternalIp = nodesByName.get(nodeName)?.internalIP
+    const candidate: ProxyPodInfo = {
+      podName,
+      podIp,
+      podUid,
+      ...(nodeInternalIp ? { nodeInternalIp } : {}),
+      ready: Boolean(pod.ready),
+    }
+    const target = role === "node-proxy" ? nodeProxyByNode : snapshotProxyByNode
+    const existing = target[nodeName]
+    if (!existing || (!existing.ready && candidate.ready) || (!existing.podIp && candidate.podIp)) {
+      target[nodeName] = candidate
+    }
+  }
+  return { nodeProxyByNode, snapshotProxyByNode }
+}
+
 export class NitroSchedulerRegistry {
   private readonly clusters = new Map<string, ClusterEntry>()
+  private readonly proxyRestartListeners = new Set<(ev: ProxyRestartEvent) => void>()
   private readonly snapshotTtlMs: number
   private readonly leaseTtlMs: number
 
@@ -666,18 +819,174 @@ export class NitroSchedulerRegistry {
     let found = this.clusters.get(clusterKey)
     if (!found) {
       found = {
+        clusterKey,
         nodesByName: new Map(),
         podsByName: new Map(),
         fetchedAtMs: 0,
         nodeImages: new Map(),
         nodeBlobs: new Map(),
         leases: new Map(),
+        podWaiters: new Map(),
+        proxyPodsByRoleNode: new Map(),
         informerSynced: false,
         nodesForbidden: false,
       }
       this.clusters.set(clusterKey, found)
     }
     return found
+  }
+
+  private notifyPodWaiters(entry: ClusterEntry, podName: string, pod: ProjectedPod) {
+    const waiters = entry.podWaiters.get(podName)
+    if (!waiters || waiters.size === 0) return
+    for (const waiter of [...waiters]) {
+      let matched = false
+      try {
+        matched = waiter.predicate(pod)
+      } catch {
+        matched = false
+      }
+      if (matched) {
+        waiter.cleanup()
+        waiter.resolve(pod)
+      }
+    }
+  }
+
+  private clearPodWaiters(entry: ClusterEntry) {
+    for (const waiters of [...entry.podWaiters.values()]) {
+      for (const waiter of [...waiters]) {
+        waiter.cleanup()
+        waiter.resolve(null)
+      }
+    }
+    entry.podWaiters.clear()
+  }
+
+  private trackProxyPod(entry: ClusterEntry, pod: ProjectedPod) {
+    if (pod.metadata?.deletionTimestamp || isTerminalPod(pod)) return
+    const labels = (pod.metadata?.labels ?? {}) as Record<string, string>
+    const role = labels["sbxctl.dev/role"]
+    if (role !== "node-proxy" && role !== "snapshot-proxy") return
+    const nodeName = typeof pod.spec?.nodeName === "string" ? pod.spec.nodeName : ""
+    const podName = String(pod.metadata?.name ?? "")
+    const podUid = String(pod.uid ?? pod.metadata?.uid ?? "")
+    const podIp = String(pod.podIP ?? pod.status?.podIP ?? "")
+    if (!nodeName || !podName || !podUid) return
+    const key = `${role}:${nodeName}`
+    const prev = entry.proxyPodsByRoleNode.get(key)
+    if (!prev) {
+      entry.proxyPodsByRoleNode.set(key, { podName, podUid, podIp, restartCount: pod.restartCount })
+      return
+    }
+    const uidChanged = prev.podUid !== podUid
+    const containerRestarted = prev.podUid === podUid && pod.restartCount > prev.restartCount
+    if (!uidChanged && !containerRestarted) {
+      if (podIp && podIp !== prev.podIp) {
+        entry.proxyPodsByRoleNode.set(key, { podName, podUid, podIp, restartCount: pod.restartCount })
+      }
+      return
+    }
+    // Wait until the restarted/replacement pod has a PodIP and is ready before emitting re-sync.
+    if (!podIp || !pod.ready) return
+    entry.proxyPodsByRoleNode.set(key, { podName, podUid, podIp, restartCount: pod.restartCount })
+    const ev: ProxyRestartEvent = {
+      clusterKey: entry.clusterKey,
+      role,
+      nodeName,
+      podName,
+      podUid,
+      podIp,
+    }
+    for (const cb of [...this.proxyRestartListeners]) {
+      try {
+        cb(ev)
+      } catch {
+        // Listener errors must never disrupt the informer watch loop.
+      }
+    }
+  }
+
+  /** Register a listener called whenever a `node-proxy` or `snapshot-proxy` DaemonSet pod restarts or is replaced on a node. */
+  onProxyRestart(cb: (ev: ProxyRestartEvent) => void): () => void {
+    this.proxyRestartListeners.add(cb)
+    return () => {
+      this.proxyRestartListeners.delete(cb)
+    }
+  }
+
+  /**
+   * Wait in-memory on pod watch/upsert updates until `predicate(pod)` returns true, or return `null` on timeout/abort.
+   * Resolves immediately if the cached pod already satisfies `predicate`.
+   */
+  waitForPod(
+    clusterKey: string,
+    podName: string,
+    predicate: (pod: ProjectedPod) => boolean,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<ProjectedPod | null> {
+    const entry = this.entry(clusterKey)
+    const existing = entry.podsByName.get(podName)
+    if (existing) {
+      let matched = false
+      try {
+        matched = predicate(existing)
+      } catch {
+        matched = false
+      }
+      if (matched) return Promise.resolve(existing)
+    }
+    if (signal?.aborted || timeoutMs <= 0) return Promise.resolve(null)
+    return new Promise<ProjectedPod | null>((resolve) => {
+      let settled = false
+      const settle = (value: ProjectedPod | null) => {
+        if (settled) return
+        settled = true
+        resolve(value)
+      }
+      const onAbort = () => {
+        waiter.cleanup()
+        settle(null)
+      }
+      const timer = setTimeout(() => {
+        waiter.cleanup()
+        settle(null)
+      }, timeoutMs)
+      timer.unref?.()
+      const waiter: PodWaiter = {
+        predicate,
+        resolve: settle,
+        cleanup: () => {
+          clearTimeout(timer)
+          signal?.removeEventListener("abort", onAbort)
+          const set = entry.podWaiters.get(podName)
+          if (set) {
+            set.delete(waiter)
+            if (set.size === 0) entry.podWaiters.delete(podName)
+          }
+        },
+      }
+      let set = entry.podWaiters.get(podName)
+      if (!set) entry.podWaiters.set(podName, (set = new Set()))
+      set.add(waiter)
+      signal?.addEventListener("abort", onAbort, { once: true })
+    })
+  }
+
+  /** Lookup cached node internal IP (if projected from `node.status.addresses`). */
+  getNodeInternalIp(clusterKey: string, nodeName: string): string | undefined {
+    return this.clusters.get(clusterKey)?.nodesByName.get(nodeName)?.internalIP
+  }
+
+  /** Current node-proxy and snapshot-proxy pods keyed by nodeName from cached informer state. */
+  getProxyPods(
+    clusterKey: string,
+    app?: string,
+  ): { readonly nodeProxyByNode: Record<string, ProxyPodInfo>; readonly snapshotProxyByNode: Record<string, ProxyPodInfo> } {
+    const entry = this.clusters.get(clusterKey)
+    if (!entry) return { nodeProxyByNode: {}, snapshotProxyByNode: {} }
+    return collectProxyPodsByNode(entry.podsByName.values(), entry.nodesByName, app)
   }
 
   private pruneExpiredLeases(entry: ClusterEntry, nowMs: number) {
@@ -746,6 +1055,8 @@ export class NitroSchedulerRegistry {
         if (!name) continue
         entry.podsByName.set(name, pod)
         this.rememberNodeFromPod(entry, pod)
+        this.trackProxyPod(entry, pod)
+        this.notifyPodWaiters(entry, name, pod)
       }
       return
     }
@@ -759,6 +1070,8 @@ export class NitroSchedulerRegistry {
       entry.podsByName.set(name, pod)
       this.rememberNodeFromPod(entry, pod)
       if (pod.spec?.nodeName) entry.leases.delete(name)
+      this.trackProxyPod(entry, pod)
+      this.notifyPodWaiters(entry, name, pod)
     }
   }
 
@@ -838,12 +1151,14 @@ export class NitroSchedulerRegistry {
       entry.informerAc?.abort()
       entry.informerAc = undefined
       entry.informerSynced = false
+      this.clearPodWaiters(entry)
       return
     }
     for (const entry of this.clusters.values()) {
       entry.informerAc?.abort()
       entry.informerAc = undefined
       entry.informerSynced = false
+      this.clearPodWaiters(entry)
     }
   }
 
@@ -870,7 +1185,11 @@ export class NitroSchedulerRegistry {
     entry.podsByName.clear()
     for (const pod of projPods) {
       const name = String(pod.metadata?.name ?? "")
-      if (name) entry.podsByName.set(name, pod)
+      if (name) {
+        entry.podsByName.set(name, pod)
+        this.trackProxyPod(entry, pod)
+        this.notifyPodWaiters(entry, name, pod)
+      }
     }
     entry.fetchedAtMs = nowMs
 
@@ -901,6 +1220,8 @@ export class NitroSchedulerRegistry {
     entry.podsByName.set(name, proj)
     this.rememberNodeFromPod(entry, proj)
     if (proj.spec?.nodeName) entry.leases.delete(name)
+    this.trackProxyPod(entry, proj)
+    this.notifyPodWaiters(entry, name, proj)
   }
 
   /** Incrementally remove a pod (or all pods labelled with `sbxctl.dev/sandbox=podName`) from cached state. */
@@ -982,7 +1303,16 @@ export class NitroSchedulerRegistry {
     if (options.snapshot) {
       this.updateSnapshot(clusterKey, options.snapshot.nodes, options.snapshot.pods, nowMs)
     } else if (!this.isSnapshotFresh(clusterKey, nowMs)) {
-      return { stale: true, existingPods: [], standbyPods: [], holdPods: [], preferredNodes: [], standbyOrder: [] }
+      return {
+        stale: true,
+        existingPods: [],
+        standbyPods: [],
+        holdPods: [],
+        nodeProxyByNode: {},
+        snapshotProxyByNode: {},
+        preferredNodes: [],
+        standbyOrder: [],
+      }
     }
 
     const entry = this.entry(clusterKey)
@@ -993,6 +1323,7 @@ export class NitroSchedulerRegistry {
         ? filterStandbyPods(allPods, request.app, request.reserveKey)
         : []
     const holdPods = filterHoldPods(allPods, request.app, request.reserveKey)
+    const { nodeProxyByNode, snapshotProxyByNode } = collectProxyPodsByNode(allPods, entry.nodesByName, request.app)
 
     const toCandidate = (item: KubeObject): StandbyCandidate => ({
       name: String(item.metadata?.name ?? ""),
@@ -1027,6 +1358,8 @@ export class NitroSchedulerRegistry {
       existingPods,
       standbyPods,
       holdPods,
+      nodeProxyByNode,
+      snapshotProxyByNode,
     }
   }
 
@@ -1212,6 +1545,19 @@ export interface NitroSchedulerClient {
   readonly upsertPod: (clusterKey: string, pod: KubeObject) => Promise<void>
   readonly removePod: (clusterKey: string, podName: string, bySandbox?: boolean) => Promise<void>
   readonly invalidate: (clusterKey: string, podName?: string) => Promise<void>
+  readonly waitForPod?: (
+    clusterKey: string,
+    podName: string,
+    predicate: (pod: ProjectedPod) => boolean,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ) => Promise<ProjectedPod | null>
+  readonly onProxyRestart?: (cb: (ev: ProxyRestartEvent) => void) => () => void
+  readonly getProxyPods?: (
+    clusterKey: string,
+    app?: string,
+  ) => { readonly nodeProxyByNode: Record<string, ProxyPodInfo>; readonly snapshotProxyByNode: Record<string, ProxyPodInfo> }
+  readonly getNodeInternalIp?: (clusterKey: string, nodeName: string) => string | undefined
 }
 
 /** Direct zero-HTTP client backed by an in-process `NitroSchedulerRegistry`. */
@@ -1224,6 +1570,10 @@ export const createInProcessSchedulerClient = (registry: NitroSchedulerRegistry)
   upsertPod: async (clusterKey, pod) => void registry.upsertPod(clusterKey, pod),
   removePod: async (clusterKey, podName, bySandbox) => void registry.removePod(clusterKey, podName, bySandbox),
   invalidate: async (clusterKey, podName) => void registry.invalidate(clusterKey, podName),
+  waitForPod: (clusterKey, podName, predicate, timeoutMs, signal) => registry.waitForPod(clusterKey, podName, predicate, timeoutMs, signal),
+  onProxyRestart: (cb) => registry.onProxyRestart(cb),
+  getProxyPods: (clusterKey, app) => registry.getProxyPods(clusterKey, app),
+  getNodeInternalIp: (clusterKey, nodeName) => registry.getNodeInternalIp(clusterKey, nodeName),
 })
 
 const RPC_TIMEOUT_MS = 1_500
