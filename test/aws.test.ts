@@ -213,7 +213,7 @@ describe("the plugin", () => {
     const edge = part.sidecars![0]!
     expect(edge.name).toBe("edge")
     expect(edge.command).toEqual(["python3", "/opt/sbx/edge.py"])
-    expect(edge.env).toEqual({ SBX_INTERCEPT: "amazonaws.com", SBX_NAME: "api", AWS_REGION: "eu-west-1", AWS_ROLE_ARN: ROLE })
+    expect(edge.env).toEqual({ SBX_INTERCEPT: "amazonaws.com", SBX_NAME: "api", AWS_REGION: "eu-west-1", SBX_AWS_DENY: "bedrock", AWS_ROLE_ARN: ROLE })
     expect(edge.secrets).toEqual(["sbx-edge-ca"])
     expect(edge.identityToken).toBe(true)
     expect(edge.memoryMiB).toBe(768)
@@ -225,10 +225,31 @@ describe("the plugin", () => {
     expect(part.env!.AWS_REGION).toBe("us-west-2")
     expect(Object.keys(part.env!).sort()).toEqual(["AWS_ACCESS_KEY_ID", "AWS_CA_BUNDLE", "AWS_DEFAULT_REGION", "AWS_REGION", "AWS_SECRET_ACCESS_KEY", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"])
     const edge = part.sidecars![0]!
-    expect(edge.env).toEqual({ SBX_INTERCEPT: "amazonaws.com,example.org", SBX_NAME: "api", AWS_REGION: "us-west-2" })
+    expect(edge.env).toEqual({ SBX_INTERCEPT: "amazonaws.com,example.org", SBX_NAME: "api", AWS_REGION: "us-west-2", SBX_AWS_DENY: "bedrock" })
     expect(edge.secrets).toEqual(["my-ca", "my-keys"])
     expect(edge.identityToken).toBe(false)
     expect(edge.memoryMiB).toBe(512)
+  })
+
+  test("Amazon Bedrock only where asked for: the edge refuses it otherwise", async () => {
+    const { ctx } = fakeProfile()
+    const off = await plain(plugin({}).sandbox!(sandboxOf(ctx)))
+    expect(off.sidecars![0]!.env!.SBX_AWS_DENY).toBe("bedrock")
+    const on = await plain(plugin({ bedrock: true }).sandbox!(sandboxOf(ctx)))
+    expect(on.sidecars![0]!.env!.SBX_AWS_DENY).toBeUndefined()
+    // The edge's own rule: by the service a request is signed for, or the host it is sent to.
+    const check = Bun.spawnSync(["python3", "-c", `
+import importlib.util, os, sys
+os.environ["SBX_AWS_DENY"] = "bedrock"
+spec = importlib.util.spec_from_file_location("edge", sys.argv[1])
+src = open(sys.argv[1]).read()
+start = src.index("DENY = ")
+ns = {"os": os}
+exec(src[start:src.index("def intercepted")], ns)
+d = ns["denied"]
+print([d("bedrock-runtime.us-west-2.amazonaws.com"), d("bedrock.us-west-2.amazonaws.com"), d("x.amazonaws.com", "bedrock"), d("s3.us-west-2.amazonaws.com", "s3"), d("bedrockish.example.com")])
+`, join(import.meta.dir, "../src/plugins/aws/edge/edge.py")])
+    expect(check.stdout.toString().trim()).toBe("[True, True, True, False, False]")
   })
 
   test("the edge image is python with aiohttp, cryptography and edge.py", async () => {

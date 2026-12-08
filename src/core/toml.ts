@@ -161,7 +161,7 @@ export const DEFAULTS: Record<string, Section> = {
   // the edge (needs [aws]); otherwise everyone acts with the token in secret.
   github: { enabled: false, secret: "sbx-github", per_person: false },
   git: { name: "auto", email: "auto" },
-  aws: { enabled: false, role_arn: "", secret: "sbx-aws", region: "us-west-2", intercept: ["amazonaws.com"] },
+  aws: { enabled: false, role_arn: "", secret: "sbx-aws", region: "us-west-2", intercept: ["amazonaws.com"], bedrock: false },
   edge: { ca_secret: "sbx-edge-ca", memory: 512 },
   rex: {
     enabled: true,
@@ -286,6 +286,7 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
   "browse.lend", "browse.context",
   "git.name", "git.email",
   "s3.account",
+  "aws.bedrock",
   "knowledge.path", "knowledge.aws_profile", "knowledge.person",
 ]
 
@@ -636,6 +637,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           secret: c.aws!.secret,
           region: c.aws!.region,
           intercept: c.aws!.intercept,
+          bedrock: c.aws!.bedrock === true,
           caSecret: c.edge!.ca_secret,
           memoryMiB: c.edge!.memory,
         }),
