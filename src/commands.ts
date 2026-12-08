@@ -40,7 +40,7 @@ export interface CommandInfo {
 /** Where each command runs for a profile with a control plane; one that is not here is `local`. */
 const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
   up: "both", sleep: "both", rm: "both", ls: "both", "preview ls": "both", "preview rm": "both",
-  "profile ls": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward",
+  "profile ls": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward", "profile history": "forward",
   inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", doctor: "forward", "cron status": "forward",
 }
 
@@ -93,8 +93,9 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("profiles", "read", "always", "profile show NAME", "one profile resolved, as JSON"),
   command("profiles", "read", "flag", "profile settings NAME [--json]", "every setting, where it comes from, and which are yours to change"),
   command("profiles", "change", "flag", "profile default NAME [--json]", "make NAME the profile commands use without -p (written to your config.toml)"),
-  command("profiles", "change", "flag", "profile set NAME SECTION.KEY VALUE [--json]", "change a setting of yours (written to your config.toml)"),
-  command("profiles", "change", "flag", "profile unset NAME SECTION.KEY [--json]", "take a setting of yours out again"),
+  command("profiles", "change", "flag", "profile set NAME SECTION.KEY VALUE [--team] [--json]", "change a setting of yours (written to your config.toml). Through a control plane: kept there for you; an admin's change to a setting of the team's is kept there for everyone (--team: also one that is otherwise each person's own)"),
+  command("profiles", "change", "flag", "profile unset NAME SECTION.KEY [--team] [--json]", "take a setting of yours out again (an admin's, of the team's: the config file's value counts again)"),
+  command("profiles", "read", "flag", "profile history NAME [--json]", "through a control plane: every change admins made there to the team's settings, the newest first, with who made it"),
   command("profiles", "change", "flag", "profile rm NAME [--json]", "remove one of your profiles"),
   command("profiles", "read", "flag", "doctor [--provider P] [--json]", "check that a profile is ready: on each of its providers, or on P alone"),
   command("profiles", "read", "flag", "config path [--json]", "where the configuration and the state are"),

@@ -557,7 +557,7 @@ describe("the CLI, as an agent runs it", () => {
   test("--help on a command says how that command is used", () => {
     expect(sbx("profile", "settings", "--help").stdout).toBe("usage: sbx profile settings NAME [--json]\n  every setting, where it comes from, and which are yours to change\n")
     expect(sbx("up", "-h").stdout).toStartWith("usage: sbx up NAME [--repo URL]")
-    expect(sbx("profile", "--help").stdout).toContain("  profile set NAME SECTION.KEY VALUE [--json]")
+    expect(sbx("profile", "--help").stdout).toContain("  profile set NAME SECTION.KEY VALUE [--team] [--json]")
     for (const c of COMMANDS) expect(sbx(...c.name.split(" "), "--help").code, c.name).toBe(0)
     // A plugin's command too, without running it.
     const plugin = (JSON.parse(sbx("commands", "--json").stdout).pluginCommands as Array<{ name: string; summary: string }>)[0]!

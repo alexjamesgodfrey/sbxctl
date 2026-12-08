@@ -597,6 +597,21 @@ What changes with it:
   admin keeps. Nobody reads a secret back, and the sidecar that holds them at a sandbox's edge is
   not reachable from a person's machine. Inside one sandbox people are still not kept apart: use
   separate sandboxes for that.
+- **Settings change on the control plane, with no file edited and nothing deployed.** `sbx profile
+  set NAME SECTION.KEY VALUE`, for a profile that comes from a control plane, is kept there in the
+  profile's `[state]`. What is a person's own (their model proxy, their apps, their commit author)
+  is kept for them alone. An admin's change to anything else is the team's, for everyone, over the
+  file: `sbx profile set app sandbox.cpu 8`, `sbx profile set app provider nitro`,
+  `sbx profile set app codex.enabled false`; `unset` gives the file's value back. `--team` makes
+  an admin's change to a person's own setting the team's as well (`--team git.name ...`: the
+  default for those who set none of their own). The layers, each over the last: built in, the
+  file's `[defaults]`, its `[profiles.NAME]`, the team's kept on the control plane, a person's own.
+  `sbx profile settings NAME` says which each value comes from ("team (control plane)" for the
+  team's), and `sbx profile history NAME` lists every change admins made there, newest first, with
+  who made it. What decides who gets in, where things are kept and which credentials and secrets
+  are used (`[auth]`, `[state]`, `[secrets]`, `[cron]`, `[knowledge]`, `[control]`, the provider's
+  own credentials, a provider secret's name and the addresses one is sent to) stays the file's:
+  changed from a sign-in, it could lock everyone out or send a secret elsewhere.
 - **ssh goes where the provider's way in is.** `ssh sbx-api` asks the control plane for a way in. On
   Modal and exe.dev that is a token for the provider's own proxy, and the connection goes there
   straight from your machine. On AWS Nitro there is no such proxy, so the control plane carries the

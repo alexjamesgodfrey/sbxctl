@@ -11,6 +11,7 @@
  */
 import { readFileSync } from "node:fs"
 import { servedSettings } from "./person-settings.ts"
+import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
 import { parse, stringify } from "smol-toml"
 import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
@@ -824,15 +825,18 @@ export const tomlRoot = (path: string): Root => {
     toml: file,
     profile: (name) => {
       if (!names.includes(name)) throw new SbxError({ message: `unknown profile "${name}" (configured: ${names.join(", ") || "none"}; see \`sbx profile ls\`)` })
-      const team = layered(file, name)
-      if (team.extends) throw new SbxError({ message: `profile ${name}: only a repo's config (.sbxctl/config.toml) can extend a profile; in ${path} give ${name} its own sections` })
-      // On a control plane, for one person: their own settings on top, what is theirs to change.
+      // On a control plane: the team's settings it keeps over the file's, then the person's own
+      // on top, what is theirs to change.
+      const team = withTeam(file, name, servedTeamSettings(name), path)
       const person = personLayer(name)
       const sections = person ? (merge(team, person.kept) as Record<string, Section>) : team
       return resolveProfile(name, profileInput(name, sections, yours), {}, { source: path, ...(person?.ignored.length ? { ignored: person.ignored } : {}) })
     },
     describe: (name) => {
       const person = personLayer(name)
+      const team = servedTeamSettings(name)
+      // An admin may change the team's too, on the control plane (`sbx profile set`), save what stays in the file.
+      const admin = process.env.SBX_PERSON_ADMIN === "1"
       // Seen by a person through a control plane, this file is the team's, and theirs is what it keeps for them.
       return describe(
         [
@@ -840,14 +844,32 @@ export const tomlRoot = (path: string): Root => {
           ...yoursLayer(yours),
           { from: person ? "team defaults" : "your defaults", data: file.defaults ?? {} },
           { from: person ? "team" : "yours", data: file.profiles?.[name] ?? {} },
+          ...(team ? [{ from: TEAM_LAYER, data: teamKept(team) }] : []),
           ...(person ? [{ from: "yours", data: person.kept }] : []),
         ],
-        person ? (key) => PERSON_ONLY.includes(key) : () => true,
+        person ? (key) => PERSON_ONLY.includes(key) || (admin && !teamFileOnly(key)) : () => true,
         { source: path, shared: sharedIn(file.profiles?.[name], file.defaults), ignored: person?.ignored ?? [] },
       )
     },
   }
 }
+
+/** Where `sbx profile settings` says a setting of the team's kept by the control plane comes from. */
+export const TEAM_LAYER = "team (control plane)"
+
+/**
+ * A profile's sections in a config.toml, with the team's settings that its control plane keeps
+ * (core/team-settings.ts) over the file's: what stays in the file is left out of those.
+ */
+export const withTeam = (file: Section, name: string, team: TeamSections | undefined, path: string): Record<string, Section> => {
+  const sections = layered(file, name)
+  if (sections.extends) throw new SbxError({ message: `profile ${name}: only a repo's config (.sbxctl/config.toml) can extend a profile; in ${path} give ${name} its own sections` })
+  return team ? (merge(sections, teamKept(team)) as Record<string, Section>) : sections
+}
+
+/** A profile of a config.toml as it is with `team`'s settings: for a control plane, for what it runs and to check a change. */
+export const profileWithTeam = (file: Section, name: string, team: TeamSections, path: string) =>
+  resolveProfile(name, profileInput(name, withTeam(file, name, team, path), yoursOf(file, path)), {}, { source: path })
 
 /** A person's own settings for a profile, as the control plane that runs this command read them. */
 const personLayer = (name: string): { kept: Section; ignored: string[] } | undefined => {
@@ -880,9 +902,9 @@ export const controlledProfile = (name: string, sections: Section, url: string, 
   return resolveProfile(name, profileInput(name, all), {}, { source, ignored })
 }
 
-/** A profile's sections for a person's machine: everything but who signs in and where it is kept. */
-export const sectionsForClient = (file: Section, name: string, person: Section | undefined): Section => {
-  const all = layered(file, name) as Section
+/** A profile's sections for a person's machine, with the team's and their own settings in: everything but who signs in and where it is kept. */
+export const sectionsForClient = (file: Section, name: string, person: Section | undefined, team?: TeamSections): Section => {
+  const all = (team ? merge(layered(file, name), teamKept(team)) : layered(file, name)) as Section
   const sections = person ? merge(all, machineOnly(person, PERSON_ONLY).kept) : all
   delete sections.auth
   delete sections.state
