@@ -135,7 +135,9 @@ whose keys it gets in its environment. Someone allowed to sets it up with `sbx c
 NAME`, once and again after the profile's config changed, and `sbx cron status` says whether it
 runs. It needs the profile's Modal token in the secret provider (`[modal] secret`, not a
 `profile` of one machine's `~/.modal.toml`). Add `[cron]` when the person asks for scheduled
-wakes in a shared profile; never run `sbx cron setup` or `sbx cron rm` unasked.
+wakes in a shared profile; never run `sbx cron setup` or `sbx cron rm` unasked. A shared profile
+that is used through a control plane (`[auth]` on it, `[control] url` on people's machines) needs
+none: the control plane acts on its schedules itself.
 
 Everything else has a default. These are on unless turned off: Claude Code (`[claude]`),
 Codex (`[codex]`), Google Antigravity (`[antigravity]`), Neovim with lazygit (`[editor] lazyvim`), T3 (`[t3]`), Rex (`[rex]`), idle

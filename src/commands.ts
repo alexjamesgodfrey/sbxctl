@@ -41,7 +41,7 @@ export interface CommandInfo {
 const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
   up: "both", sleep: "both", rm: "both", ls: "both", "preview ls": "both", "preview rm": "both",
   "profile ls": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward",
-  inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", doctor: "forward",
+  inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", doctor: "forward", "cron status": "forward",
 }
 
 /** The options a usage line names: `[--repo URL]` takes a value, `[--pair]` is a switch. */

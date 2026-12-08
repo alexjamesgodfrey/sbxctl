@@ -190,7 +190,7 @@ command fails and says which there are.
 | `sbx config check` | check the configuration without touching anything. Exit 1 when something is wrong | `--json` |
 | `sbx config import FILE [--repo R] [--replace] [--dry-run]` | add the profiles of a configuration the person was given to theirs (`FILE` `-`: stdin). `--repo R`: the file is that repo's own `.sbxctl/config.toml`, and does not name the repo | `--json`: `{ profiles, replaced, defaultProfile, repo, dropped, notes, file, dryRun, copy }` |
 | `sbx state setup [-p PROFILE]` | make the store a shared profile keeps its sandboxes in (a DynamoDB table, a D1 database), once. The person's decision: it makes something in their account | `--json`: `{ profile, state, made }` |
-| `sbx cron status [-p PROFILE]` | whether anything acts on the profile's schedules: its cron provider (`[cron]`), and when `sbx wake --due` last ran for it | `--json`: `{ profile, cron, deployed, acting, lastRun, recent, scheduled }`; `problem` when it could not be asked whether it is deployed |
+| `sbx cron status [-p PROFILE]` | whether anything acts on the profile's schedules: its cron provider (`[cron]`) or its control plane, and when `sbx wake --due` last ran for it | `--json`: `{ profile, cron, deployed, acting, lastRun, recent, scheduled }`; `problem` when it could not be asked whether it is deployed |
 | `sbx cron setup [-p PROFILE]` | make what runs `sbx wake --due` for a shared profile every minute (a Modal function), or bring it up to date after the profile's config changed. The person's decision: it deploys into their team's account | `--json`: `{ profile, cron, runs, identity }` |
 | `sbx cron rm [-p PROFILE]` | take that away; schedules stay and nothing acts on them. The person's decision | `--json`: `{ profile, cron, removed }` |
 | `sbx trust [--base PROFILE] [--revoke]` | use a repo's sandbox config on this machine (`--base`: which profile of the person's own it builds on). The person's decision | |
@@ -607,6 +607,9 @@ sbx up api --no-open --json   # made or woken by the control plane, as the perso
   a sandbox on that branch.
 - `sbx state setup`, `sbx cron setup` and anything else that sets up the team's cloud account is
   done by whoever holds its credentials, where they are: not through a control plane.
+- Schedules (`sbx wake NAME --cron ...`) need no cron provider: the control plane acts on them
+  every minute, and a sandbox it wakes comes up as its maker's, with their own settings.
+  `sbx cron status --json` is answered by the control plane and says so in `cron`.
 
 Giving a profile a control plane, or taking it away, is the person's decision, and theirs to do:
 `sbx profile set work control.url https://sbx.example.com`, then `sbx login -p work`.
@@ -695,6 +698,9 @@ schedules: it runs `sbx wake --due` every minute. Look at `acting` in what `sbx 
 When it is false the schedule is kept and nothing will happen: tell the person, and say what
 is missing, from `sbx cron status --json`:
 
+- `cron` is `"control plane (sbx serve)"`: the profile is used through a control plane, which acts
+  on its schedules itself every minute. `acting` false means it has not lately: whoever runs the
+  control plane looks at its log. There is nothing to set up.
 - `cron` is null: the profile has no cron provider. For a shared profile see "Scheduled wakes for
   a shared profile" below. A profile that is not shared (`state` missing in `sbx profile ls
   --json`) keeps its sandboxes on one machine, so only that machine's own cron can act: a line
