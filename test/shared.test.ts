@@ -680,6 +680,40 @@ describe("a scheduled wake", () => {
   })
 })
 
+describe("a scheduled wake on a control plane", () => {
+  test("a person who signed in gives a sandbox a schedule; each maker's run wakes only theirs, as them", async () => {
+    const provider = account()
+    const seen: string[] = []
+    const watching: SandboxPlugin = { id: "watching", kind: "client", guest: () => (seen.push(`guest as ${process.env.SBX_USER}`), {}) }
+    process.env.SBX_SERVED = "1"
+    try {
+      const alice = await person("alice", provider, { plugins: [watching] })
+      const bob = await person("bob", provider, { plugins: [watching] })
+      await alice.does((e) => e.up("api"))
+      await bob.does((e) => e.up("web"))
+      const now = spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-07T07:00:00Z"))
+      // What `sbx wake NAME --cron ... --tz ...` and `--off` do, for someone signed in to the control plane.
+      await alice.does((e) => e.schedule("api", { cron: "0 8 * * *", tz: "America/Los_Angeles" }))
+      expect(await bob.does((e) => e.schedule("web", { cron: "0 8 * * *", tz: "UTC" }))).toMatchObject({ cron: "0 8 * * *", tz: "UTC", by: "bob" })
+      expect(await bob.does((e) => e.schedule("web", null))).toBeNull()
+      await bob.does((e) => e.schedule("web", { cron: "0 8 * * *", tz: "UTC" }))
+      now.mockRestore()
+      await alice.does((e) => e.sleep("api"))
+      await bob.does((e) => e.sleep("web"))
+      seen.length = 0
+      // The control plane's run for bob, as bob (control/server.ts).
+      const forBob = await person("bob", provider, { plugins: [watching] })
+      expect(await forBob.does((e) => e.wakeDue(Date.parse("2026-12-07T08:00:10Z") / 1000, (s) => s.owner === "bob"))).toEqual([{ sandbox: "web", outcome: "woken" }])
+      expect(seen).toEqual(["guest as bob"])
+      expect(entry(provider, "web")).toMatchObject({ by: "bob", sandbox: { status: "awake", owner: "bob" } })
+      expect(entry(provider, "api")).toMatchObject({ sandbox: { status: "asleep", owner: "alice" } })
+      expect(await forBob.does((e) => e.lastRun)).toMatchObject({ by: "bob", outcomes: [{ sandbox: "web", outcome: "woken" }] })
+    } finally {
+      delete process.env.SBX_SERVED
+    }
+  })
+})
+
 describe("a scheduled wake, and whoever runs it", () => {
   test("adds nothing of its own to the sandbox: no hook that introduces a machine or its person runs", async () => {
     const provider = account()

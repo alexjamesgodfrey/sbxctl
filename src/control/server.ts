@@ -26,7 +26,7 @@ import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import type { Identity, SignIn } from "../core/auth.ts"
 import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
 import { selfCommand } from "../core/self.ts"
-import { checkedPerson, type PersonInfo } from "../core/served.ts"
+import { checkedPerson, WAKE_FOR, WAKE_UNOWNED, type PersonInfo } from "../core/served.ts"
 import { account, me } from "../core/shared.ts"
 import type { About, Me } from "./client.ts"
 import { readPersonSettings, type Sections } from "../core/person-settings.ts"
@@ -39,6 +39,9 @@ export interface ServeOptions {
   readonly say: (line: string) => void
   /** How this sbx is started again for a request (tests). */
   readonly self?: ReadonlyArray<string>
+  /** How often it acts on the schedules of the shared profiles it serves to people who sign in
+   * (`wake --due`); 0: never. A minute, as a cron would. */
+  readonly wakeEveryMs?: number
 }
 
 /** Commands the control plane runs for a client's own half, which are not in the table. */
@@ -170,8 +173,8 @@ export const serve = (options: ServeOptions) => {
    * runs as that person and as the control plane's own (core/served.ts); on a machine nobody
    * signs in to, as this machine's person would run it themselves.
    */
-  const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined) => {
-    const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined }
+  const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
+    const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined, [WAKE_FOR]: undefined, ...more }
     if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_EMAIL: who.identity.email, SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }) })
     else delete env.SBX_PERSON_SETTINGS
     const child = Bun.spawn([...self, "-p", who.profile.name, ...argv], { env: env as Record<string, string>, stdin: stdin === undefined ? "ignore" : "pipe", stdout: "pipe", stderr: "pipe" })
@@ -265,8 +268,8 @@ export const serve = (options: ServeOptions) => {
     return complete(who, argv, stdin)
   }
   /** The same without asking whether a client may send it: for what this process starts itself. */
-  const complete = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined) => {
-    const child = start(who, argv, stdin)
+  const complete = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
+    const child = start(who, argv, stdin, more)
     const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout as ReadableStream<Uint8Array>).text(), new Response(child.stderr as ReadableStream<Uint8Array>).text(), child.exited])
     let document: unknown
     try {
@@ -350,6 +353,49 @@ export const serve = (options: ServeOptions) => {
     // profile's plugins give a person (core/engine.ts, `mayKeep`).
     return ask<{ has: boolean }>(who, [...providerOf(who, body.provider), "_secret"], JSON.stringify({ action: "put", name, values }))
   }
+
+  /**
+   * Scheduled wakes: what a cron provider does for a profile, done here for the shared profiles
+   * people sign in to that have none, so that nothing else has to run. Every minute, for each such profile,
+   * `wake --due` once for each person who made a sandbox with a schedule, as them: a sandbox it
+   * wakes comes up as its maker's, with their own settings, as if they had woken it. A run that
+   * finds nothing (or the one for sandboxes with no maker) is the control plane's own; each run
+   * is noted where the profile keeps its sandboxes, which is what says that something acts on
+   * its schedules (`sbx cron status`). One profile's run never waits on another's, a profile's
+   * next run waits for its last, and what goes wrong is said here and tried again next minute.
+   */
+  const wakeEvery = options.wakeEveryMs ?? 60_000
+  // A profile with a cron provider of its own ([cron]) has that act on its schedules instead.
+  const scheduled = [...profiles.values()].filter((profile) => profile.auth && profile.state && !profile.cron)
+  const wakingNow = new Set<string>()
+  const wakeDue = async (profile: ProfileConfig) => {
+    if (wakingNow.has(profile.name)) return
+    wakingNow.add(profile.name)
+    const own: Caller = { profile, identity: null, person: {} }
+    try {
+      const { sandboxes } = await ask<{ sandboxes: Array<{ owner?: string; plugins?: { core?: { wake?: unknown } } }> }>(own, ["_records"])
+      const makers = [...new Set(sandboxes.filter((sandbox) => sandbox.plugins?.core?.wake).map((sandbox) => (sandbox.owner ? account(sandbox.owner) : WAKE_UNOWNED)))]
+      for (const maker of makers.length ? makers : [WAKE_UNOWNED]) {
+        let who = own
+        if (maker !== WAKE_UNOWNED) {
+          let settings: Sections = {}
+          try {
+            settings = await settingsOf(profile, maker)
+          } catch (cause) {
+            say(`scheduled wakes in ${profile.name}: ${maker}'s own settings were not read, so their sandboxes wake with the team's: ${text(cause)}`)
+          }
+          who = { profile, identity: { subject: `sbx-wake:${maker}`, person: maker, admin: false }, person: {}, settings }
+        }
+        const done = await complete(who, ["wake", "--due", "--json"], undefined, { [WAKE_FOR]: maker })
+        if (done.exit !== 0) say(`scheduled wakes in ${profile.name}${maker === WAKE_UNOWNED ? "" : ` for ${maker}`}: ${done.stderr.trim().split("\n").pop() || `exit ${done.exit}`}`)
+      }
+    } catch (cause) {
+      say(`scheduled wakes in ${profile.name}: ${text(cause)}`)
+    } finally {
+      wakingNow.delete(profile.name)
+    }
+  }
+  const wakes = wakeEvery > 0 && scheduled.length ? setInterval(() => scheduled.forEach((profile) => void wakeDue(profile)), wakeEvery) : undefined
 
   const handle = async (request: Request, upgrade: (data: { readonly id: string }) => boolean): Promise<Response | undefined> => {
     const url = new URL(request.url)
@@ -465,5 +511,6 @@ export const serve = (options: ServeOptions) => {
     },
   })
   say(`serving ${[...profiles.keys()].join(", ")} on http://${options.host}:${server.port} (${hostname().split(".")[0]})${signIn ? `, signed in to at ${signIn.issuer}` : ": no sign-in, every request runs as you"}`)
-  return { server, stop: () => (carries.forEach((_carry, id) => dropCarry(id)), server.stop(true)) }
+  if (wakes) say(`acting on the schedules of ${scheduled.map((profile) => profile.name).join(", ")} every ${Math.round(wakeEvery / 1000)}s (\`sbx wake --due\`)`)
+  return { server, stop: () => (clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), server.stop(true)) }
 }
