@@ -320,6 +320,11 @@ slow and rarely changes goes in `sandbox.image` instead, as Dockerfile commands.
   layers the image has, so a profile that has gained one since still works: it is added on top,
   and `sbx plan NAME` says which. It belongs to the provider that made it; on another of the
   profile's providers sandboxes are built from the base.
+- `overlay`: an async overlay id made ahead of time by `sbx image bake --overlay` (AWS Nitro, e.g.
+  `"nitro/overlay/..."`), extracted into new sandboxes in parallel with boot services. Sandboxes
+  already awake or waking from their own snapshot do not re-apply it.
+- `overlays`: a table of per-repo async overlay ids, `[image.overlays] "owner/repo" = "nitro/overlay/..."`,
+  overriding `overlay` when a new sandbox's repo matches (and itself overridden by `sbx up --overlay`).
 
 A repo's own config that sets anything in `[image]` is trusted only as it is, and asked about
 again when it changes: what is in an image cannot be read in the config. Setting it for a repo's

@@ -818,6 +818,18 @@ class SnapshotState:
         rd = cfg.get("restore_docker")
         self.restore_docker: dict | None = rd if isinstance(rd, dict) and rd.get("key") else None
 
+        ro = cfg.get("restore_overlay")
+        self.restore_overlay: dict | None = (
+            {
+                "id": str(ro.get("id") or ""),
+                "data_key": str(ro["data_key"]),
+                "compression": str(ro.get("compression") or "zstd"),
+                "size_bytes": int(ro.get("size_bytes") or 0),
+            }
+            if isinstance(ro, dict) and ro.get("data_key")
+            else None
+        )
+
     def resolve_cache_url(self) -> None:
         if not self.cache_url:
             return
@@ -977,6 +989,16 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     str(state.restore_delta.get("compression") or "zstd"),
                     int(state.restore_delta.get("size_bytes") or 0),
                 )
+            if part == "overlay":
+                if not state.restore_overlay:
+                    self._send_json(404, {"error": "no restore overlay archive configured"})
+                    return None
+                return (
+                    part,
+                    str(state.restore_overlay["data_key"]),
+                    str(state.restore_overlay.get("compression") or "zstd"),
+                    int(state.restore_overlay.get("size_bytes") or 0),
+                )
             if part == "base":
                 if not state.restore_base:
                     self._send_json(404, {"error": "no restore snapshot configured"})
@@ -987,7 +1009,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     str(state.restore_base.get("compression") or "zstd"),
                     int(state.restore_base.get("size_bytes") or 0),
                 )
-            self._send_json(400, {"error": "part must be base, delta, or docker"})
+            self._send_json(400, {"error": "part must be base, delta, overlay, or docker"})
             return None
 
         def _read_request_bytes(self, max_bytes: int = MAX_JSON_BODY) -> bytes:
@@ -1634,14 +1656,20 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
             kind = (qs.get("kind") or ["base"])[0]
             docker_mode_raw = (qs.get("docker") or [""])[0]
             docker_digest = (qs.get("docker_digest") or [""])[0]
-            if kind not in ("base", "delta"):
-                self._send_json(400, {"error": "kind must be base or delta"})
+            if kind not in ("base", "delta", "overlay"):
+                self._send_json(400, {"error": "kind must be base, delta, or overlay"})
                 return
             if kind == "delta" and not state.restore_base:
                 self._send_json(400, {"error": "delta commit requires restore_base"})
                 return
+            if kind == "overlay" and is_exit:
+                self._send_json(400, {"error": "overlay commit cannot be an exit snapshot"})
+                return
             if docker_mode_raw and docker_mode_raw not in ("none", "inherit", "new"):
                 self._send_json(400, {"error": "docker must be none, inherit, or new"})
+                return
+            if kind == "overlay" and docker_mode_raw and docker_mode_raw != "none":
+                self._send_json(400, {"error": "overlay commit cannot include docker"})
                 return
 
             with state.lock:
@@ -1655,7 +1683,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                 if not parts_map or "upper" not in parts_map:
                     self._send_json(404, {"error": "no pending upload for id"})
                     return
-                docker_mode = docker_mode_raw or ("new" if "docker" in parts_map else "none")
+                docker_mode = "none" if kind == "overlay" else (docker_mode_raw or ("new" if "docker" in parts_map else "none"))
                 if docker_mode == "new" and "docker" not in parts_map:
                     self._send_json(400, {"error": "docker=new requires a pending docker upload"})
                     return
@@ -1745,7 +1773,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                 )
                 manifest_ms = int((time.monotonic() - t_step) * 1000)
 
-                full_id = f"nitro:s3:{snap_id}"
+                full_id = f"nitro:overlay:{snap_id}" if kind == "overlay" else f"nitro:s3:{snap_id}"
                 if is_exit:
                     t_step = time.monotonic()
                     exit_record = {"snapshot": full_id, "createdAt": now}

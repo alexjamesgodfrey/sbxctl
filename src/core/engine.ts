@@ -28,6 +28,7 @@ import type { Kind, Sandbox, Store } from "./state.ts"
 import { MAX_TAGS, tagsOf, type Tags } from "./tags.ts"
 import { dueNow, scheduleOf, type WakeSchedule } from "./wake.ts"
 import { base, BASE_IMAGE, setupFiles } from "../plugins/base/index.ts"
+import { readOverlay } from "../plugins/image/id.ts"
 import { runRemote } from "../control/client.ts"
 import { makeMirror } from "../control/mirror.ts"
 
@@ -129,6 +130,10 @@ export interface UpOptions {
   readonly branch?: string
   /** Boot a brand-new sandbox directly from an existing provider snapshot (`sbx up --snapshot`). */
   readonly snapshot?: string
+  /** Async overlay id (`sbx image bake --overlay`) to layer onto a new sandbox during boot. */
+  readonly overlay?: string
+  /** Return once the sandbox's base system, SSH, and T3 are reachable instead of waiting for all boot steps. */
+  readonly early?: boolean
   /** Claim or schedule onto a Nitro reservation pool created with `sbx reserve --key KEY`. */
   readonly reserveKey?: string
   /** For a new sandbox: "preview" makes it one branch's preview (see `sbx preview`). */
@@ -177,7 +182,12 @@ export interface Plan {
   /** What a new sandbox's image is built from: `base` and the `steps` put on top of it. With
    * `prebuilt`, an image the provider already has is what it starts from, and `steps` are only
    * the layers that image lacks. */
-  readonly image: { readonly base: string; readonly steps: ReadonlyArray<{ id: string; commands: ReadonlyArray<string> }>; readonly prebuilt?: string }
+  readonly image: {
+    readonly base: string
+    readonly steps: ReadonlyArray<{ id: string; commands: ReadonlyArray<string> }>
+    readonly prebuilt?: string
+    readonly overlay?: string
+  }
   /** `lifetimeLimit` false: the provider has no limit, and `timeoutHours` applies to nothing. */
   readonly resources: { cpu: number; memoryMiB: number; timeoutHours: number; lifetimeLimit: boolean; region?: string }
   readonly spec: SandboxSpec
@@ -370,15 +380,26 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const noImages = () =>
       fail(`the ${provider.name} provider has no images built ahead of a sandbox: it builds a sandbox's image when the sandbox is first made, and what it keeps of one is that sandbox's own`)
     /** What a new sandbox starts from: the profile's image, or what a plugin makes of it (`startFrom`). */
-    const startSpec: Effect.Effect<ImageSpec, SbxError> = Effect.gen(function* () {
-      let spec = imageSpec()
-      for (const p of plugins) {
-        if (!p.startFrom) continue
-        spec = yield* lift(p.id, () => p.startFrom!(pctx, spec))
-        if (spec.prebuilt !== undefined && !canPrebuild) return yield* fail(`the ${p.id} plugin starts new sandboxes from an image built ahead of time, and ${noImages().message}`)
-      }
-      return spec
-    })
+    const resolveStartSpec = (target?: { readonly repo?: string | null; readonly overlay?: string }): Effect.Effect<ImageSpec, SbxError> =>
+      Effect.gen(function* () {
+        let spec = imageSpec()
+        for (const p of plugins) {
+          if (!p.startFrom) continue
+          spec = yield* lift(p.id, () => p.startFrom!(pctx, spec, target))
+        }
+        if (target?.overlay && spec.overlay === undefined) {
+          const parsed = yield* Effect.try({ try: () => readOverlay(target.overlay!), catch: asSbx("overlay") })
+          if (parsed.provider !== provider.name) {
+            return yield* fail(`the overlay ${parsed.text} is the ${parsed.provider} provider's, not ${provider.name}`)
+          }
+          spec = { ...spec, overlay: parsed.id }
+        }
+        if (spec.prebuilt !== undefined && !canPrebuild) return yield* fail(`an image plugin starts new sandboxes from an image built ahead of time, and ${noImages().message}`)
+        if (spec.overlay !== undefined && !provider.capabilities.has("overlays")) {
+          return yield* fail(`the ${provider.name} provider does not support async overlays ("overlays")`)
+        }
+        return spec
+      })
 
     const sandboxSpec = (sandbox: Sandbox, flags: { firstBoot: boolean; planning: boolean; unattended?: boolean }) =>
       Effect.gen(function* () {
@@ -480,11 +501,15 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const waitReady = (
       instance: ProviderInstance,
       timeoutSeconds = 600,
-      opts: { last?: string; onEvent?: (ev: string) => void } = {},
+      opts: { last?: string; onEvent?: (ev: string) => void; earlyEvents?: ReadonlyArray<string>; isEarlyMet?: () => boolean } = {},
     ) =>
       Effect.gen(function* () {
         const deadline = Date.now() + timeoutSeconds * 1000
         let last = opts.last ?? ""
+        const earlyTail = opts.earlyEvents?.length
+          ? ` _sbx_early=1; ${opts.earlyEvents.map((ev) => `case "$ev_seen" in *${sq(` ${ev} `)}*) :;; *) _sbx_early=0;; esac`).join("; ")}; if [ "$_sbx_early" -eq 1 ]; then exit 0; fi;`
+          : ""
+        const cmd = `last=${sq(last)}; ev_n=0; ev_seen=' '; for _ in $(seq 1 300); do if [ -f /run/sbx/events ]; then ev_i=0; while IFS= read -r ev || [ -n "$ev" ]; do if [ "$ev_i" -ge "$ev_n" ] && [ -n "$ev" ]; then printf 'E:%s\\n' "$ev"; ev_seen="\${ev_seen}\${ev} "; ev_n=$((ev_i + 1)); fi; ev_i=$((ev_i + 1)); done < /run/sbx/events; fi; if [ -s /run/sbx/t3-pair-url ]; then printf 'E:t3:pair-url:%s\\n' "$(cat /run/sbx/t3-pair-url)"; rm -f /run/sbx/t3-pair-url; fi; s=$(cat /run/sbx/state 2>/dev/null || true); if [ -n "$s" ] && [ "$s" != "$last" ]; then printf 'S:%s\\n' "$s"; last="$s"; fi; if [ "$s" = ready ] || [ "\${s#failed}" != "$s" ]; then exit 0; fi;${earlyTail} sleep 0.05; done`
         while (Date.now() < deadline) {
           const stream = lineStreamer((line) => {
             if (line.startsWith("E:")) {
@@ -498,13 +523,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             }
           })
           const res = yield* instance
-            .exec(
-              `last=${sq(last)}; ev_n=0; for _ in $(seq 1 300); do if [ -f /run/sbx/events ]; then ev_i=0; while IFS= read -r ev || [ -n "$ev" ]; do if [ "$ev_i" -ge "$ev_n" ] && [ -n "$ev" ]; then printf 'E:%s\\n' "$ev"; ev_n=$((ev_i + 1)); fi; ev_i=$((ev_i + 1)); done < /run/sbx/events; fi; if [ -s /run/sbx/t3-pair-url ]; then printf 'E:t3:pair-url:%s\\n' "$(cat /run/sbx/t3-pair-url)"; rm -f /run/sbx/t3-pair-url; fi; s=$(cat /run/sbx/state 2>/dev/null || true); if [ -n "$s" ] && [ "$s" != "$last" ]; then printf 'S:%s\\n' "$s"; last="$s"; fi; if [ "$s" = ready ] || [ "\${s#failed}" != "$s" ]; then exit 0; fi; sleep 0.05; done`,
-              { timeoutSeconds: 30, onStdout: stream.onStdout },
-            )
+            .exec(cmd, { timeoutSeconds: 30, onStdout: stream.onStdout })
             .pipe(Effect.catch(() => Effect.succeed({ code: 1, stdout: "", stderr: "" })))
           stream.flush(res.stdout)
-          if (last === "ready") return
+          if (last === "ready" || opts.isEarlyMet?.()) return
           if (last.startsWith("failed")) {
             const log = yield* instance.exec("tail -40 /var/log/sbx-boot.log; echo ---; tail -40 /var/log/t3.log 2>/dev/null")
             return yield* fail(`boot ${last}\n${log.stdout}`)
@@ -659,14 +681,18 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ? Effect.fail(fail(`a repo is "owner/name" or a git URL, not ${JSON.stringify(options.repo)}`))
             : options.snapshot !== undefined && !options.snapshot.trim()
               ? Effect.fail(fail("snapshot id must not be empty"))
-              : Effect.gen(function* () {
-                  if (options.reserveKey !== undefined) {
-                    yield* Effect.try({ try: () => validateReserveKey(options.reserveKey!, "--reserve-key"), catch: asSbx("reserve key") })
-                  }
-                  yield* control
-                    ? asked(name, options)
-                    : sharing.exclusive(name, "waking", waking(name, options)).pipe(Effect.asVoid)
-                })
+              : options.overlay !== undefined && !options.overlay.trim()
+                ? Effect.fail(fail("overlay id must not be empty"))
+                : options.early && options.waitSetup
+                  ? Effect.fail(fail("--early cannot be used with --wait-setup"))
+                  : Effect.gen(function* () {
+                      if (options.reserveKey !== undefined) {
+                        yield* Effect.try({ try: () => validateReserveKey(options.reserveKey!, "--reserve-key"), catch: asSbx("reserve key") })
+                      }
+                      yield* control
+                        ? asked(name, options)
+                        : sharing.exclusive(name, "waking", waking(name, options)).pipe(Effect.asVoid)
+                    })
 
     /**
      * `up` for a profile used through its control plane: the control plane makes or wakes the
@@ -689,6 +715,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(options.branch ? ["--branch", options.branch] : []),
             ...(options.snapshot ? ["--snapshot", options.snapshot] : []),
             ...(options.reserveKey ? ["--reserve-key", options.reserveKey] : []),
+            ...(options.overlay ? ["--overlay", options.overlay] : []),
+            ...(options.early ? ["--early"] : []),
             ...Object.entries(options.tags ?? {}).flatMap(([key, value]) => ["--tag", `${key}=${value}`]),
             ...(options.waitSetup ? ["--wait-setup"] : []),
           ],
@@ -713,6 +741,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         // Before anything is made or woken: with these it would have too many.
         const tags = { ...tagsOf(sandbox?.plugins.core?.tags), ...options.tags }
         if (options.tags && Object.keys(tags).length > MAX_TAGS) return yield* fail(`${name} would have ${Object.keys(tags).length} tags; a sandbox has ${MAX_TAGS} at most`)
+        if (options.overlay !== undefined) {
+          if (sandbox) return yield* fail(`${name} already exists; --overlay applies only to a new sandbox`)
+          if (options.snapshot !== undefined) return yield* fail("--overlay cannot be combined with --snapshot")
+        }
         if (options.snapshot !== undefined) {
           if (sandbox) return yield* fail(`${name} already exists; use \`sbx restore ${name} ${options.snapshot}\` or choose a new name`)
           if (provider.name === "nitro" || provider.name === "exe") {
@@ -729,7 +761,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           const part = takesPart(options.scratch?.plugin ?? null)
           yield* each((p) => (part(p) && p.preflight ? lift(p.id, () => p.preflight!(pctx)) : undefined))
           // And if what it would start from can't be used (an image built ahead on another base).
-          if (!options.scratch && !options.snapshot) yield* startSpec
+          if (!options.scratch && !options.snapshot) yield* resolveStartSpec({ repo, ...(options.overlay ? { overlay: options.overlay } : {}) })
           sandbox = store.create(name, profile.name, repo, options.branch ?? null, `/work/${repoDirname(repo)}`, { owner: me(), kind: options.kind ?? "dev" })
           notes(name).set({
             provider: provider.name,
@@ -773,7 +805,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const t0 = Date.now()
         const firstBoot = sandbox.snapshotId === null
         const flags = { firstBoot, planning: false, unattended: Boolean(options.unattended) }
-        const from = !firstBoot ? undefined : (options.scratch?.image ?? (yield* startSpec))
+        const from = !firstBoot
+          ? undefined
+          : (options.scratch?.image ?? (yield* resolveStartSpec({ repo: sandbox.repo, ...(options.overlay ? { overlay: options.overlay } : {}) })))
         const [spec, bundle] = yield* Effect.all([sandboxSpec(sandbox, flags), guestBundle(sandbox, flags)], { concurrency: 2 })
         const bootId = randomBytes(6).toString("hex")
         const useStdinBoot = Boolean(provider.supportsStdinBoot)
@@ -782,6 +816,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (from?.prebuilt !== undefined && !unseen) {
           const added = orderedSteps(from).map((step) => step.id)
           say(`  from the prebuilt image ${from.prebuilt}${added.length ? `, with ${added.length === 1 ? "the layer" : "the layers"} ${added.join(", ")} it lacks added on top` : ""}`)
+        }
+        if (from?.overlay !== undefined && !unseen) {
+          say(`  with async overlay ${from.overlay}`)
         }
         const instance = yield* create(name, {
           name: instanceName(name),
@@ -793,6 +830,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           timeoutSeconds: Math.round(settings.timeoutHours * 3600),
           ...(settings.region ? { region: settings.region } : {}),
           ...(options.reserveKey ? { reserveKey: options.reserveKey } : {}),
+          ...(from?.overlay ? { overlay: from.overlay } : {}),
         })
         store.update(name, { instanceId: instance.id, status: "awake", wokeAt: Date.now() / 1000 })
         notes(name).set({ resources: { cpu: settings.cpu, memory_mb: settings.memoryMiB } })
@@ -800,9 +838,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
         const introOpts = { pair: options.pair || firstBoot, open: options.open ?? true }
         const networkOnly = current.kind === "preview" && !options.pair
+        const earlyEvents: string[] = []
+        if (options.early && !unseen) {
+          if (plugins.some((p) => part(p) && p.id === "t3")) earlyEvents.push("t3:ready")
+          if (plugins.some((p) => part(p) && p.id === "ssh")) earlyEvents.push("ssh:ready")
+        }
+        const observedEvents = new Set<string>()
+        const earlyMet = () => earlyEvents.length > 0 && earlyEvents.every((ev) => observedEvents.has(ev))
         const seenEvents = new Set<string>()
         const pendingEvents: Promise<unknown>[] = []
         const dispatchEvent = (ev: string) => {
+          observedEvents.add(ev)
           // Boot events are for the machine a person is at: its forwarder, its apps.
           if (options.unattended || acting || seenEvents.has(ev)) return
           seenEvents.add(ev)
@@ -816,6 +862,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         dispatchEvent("created")
 
         const recordBoot = eachSoft("recording the boot", (p) => (part(p) && p.afterBoot ? lift(p.id, () => p.afterBoot!(wctx(p, current, flags), handle(instance))) : undefined))
+        let lastBootState = ""
         yield* Effect.all(
           [
             Effect.gen(function* () {
@@ -833,12 +880,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                       if (state && state !== last) {
                         say(`  ${state}`)
                         last = state
+                        lastBootState = state
                       }
                     }
                   },
                   { timeoutSeconds: 600 },
                 )
-                if (last === "ready") return
+                if (last === "ready" || earlyMet()) return
                 if (last.startsWith("failed")) {
                   const log = yield* instance.exec("tail -40 /var/log/sbx-boot.log; echo ---; tail -40 /var/log/t3.log 2>/dev/null")
                   return yield* fail(`boot ${last}\n${log.stdout}`)
@@ -847,7 +895,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                   return yield* fail(streamed.error ?? "boot failed")
                 }
                 if (streamed.eof) {
-                  yield* waitReady(instance, 600, { last, onEvent: dispatchEvent })
+                  yield* waitReady(instance, 600, { last, onEvent: dispatchEvent, ...(earlyEvents.length ? { earlyEvents, isEarlyMet: earlyMet } : {}) })
                 }
               } else if (provider.supportsCompactWatch || provider.name === "modal") {
                 let uploaded = false
@@ -862,26 +910,27 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                     if (state && state !== last) {
                       say(`  ${state}`)
                       last = state
+                      lastBootState = state
                     }
                   }
                 })
                 const put = yield* instance.exec("bash -s", {
-                  stdin: uploadCompact(bundle.files, { flag: `/run/sbx/go-${bootId}`, watch: true }),
+                  stdin: uploadCompact(bundle.files, { flag: `/run/sbx/go-${bootId}`, watch: true, ...(earlyEvents.length ? { earlyEvents } : {}) }),
                   timeoutSeconds: 600,
                   onStdout: stream.onStdout,
                 })
                 stream.flush(put.stdout)
                 if (!uploaded && put.code !== 0) return yield* fail(`uploading the boot files failed: ${put.stderr.slice(-400)}`)
-                if (last === "ready") return
+                if (last === "ready" || earlyMet()) return
                 if (last.startsWith("failed")) {
                   const log = yield* instance.exec("tail -40 /var/log/sbx-boot.log; echo ---; tail -40 /var/log/t3.log 2>/dev/null")
                   return yield* fail(`boot ${last}\n${log.stdout}`)
                 }
-                yield* waitReady(instance, 600, { last, onEvent: dispatchEvent })
+                yield* waitReady(instance, 600, { last, onEvent: dispatchEvent, ...(earlyEvents.length ? { earlyEvents, isEarlyMet: earlyMet } : {}) })
               } else {
                 const put = yield* instance.exec("bash -s", { stdin: uploadScript(bundle.files, { flag: `/run/sbx/go-${bootId}` }) })
                 if (put.code !== 0) return yield* fail(`uploading the boot files failed: ${put.stderr.slice(-400)}`)
-                yield* waitReady(instance, 600, { onEvent: dispatchEvent })
+                yield* waitReady(instance, 600, { onEvent: dispatchEvent, ...(earlyEvents.length ? { earlyEvents, isEarlyMet: earlyMet } : {}) })
               }
             }),
             instance.awaitSidecars ?? Effect.void,
@@ -913,7 +962,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         )
         yield* recordBoot
         if (notes(name).get().sync === true) notes(name).set({ sync: false })
-        say(`${name} ready in ${Math.round((Date.now() - t0) / 1000)}s`)
+        say(`${name} ${earlyMet() && lastBootState !== "ready" ? "reachable" : "ready"} in ${Math.round((Date.now() - t0) / 1000)}s${earlyMet() && lastBootState !== "ready" ? " (remaining boot steps finishing in background)" : ""}`)
         // By now the instance this one replaced has finished stopping, and its exit snapshot exists.
         yield* discardLeftovers(name)
         if (unseen) return yield* sharing.flush(name)
@@ -1352,8 +1401,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       })
 
     /** What `up` would create, without creating or minting anything. */
-    const plan = (name: string, options: { repo?: string } = {}): Effect.Effect<Plan, SbxError> =>
+    const plan = (name: string, options: { repo?: string; overlay?: string } = {}): Effect.Effect<Plan, SbxError> =>
       Effect.gen(function* () {
+        if (options.overlay !== undefined && !options.overlay.trim()) return yield* fail("overlay id must not be empty")
         const chosen = options.repo ?? settings.repo
         const repo = chosen ? repoUrl(chosen) : null
         const sandbox: Sandbox = store.get(name) ?? {
@@ -1366,12 +1416,20 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const bundle: GuestBundle = yield* guestBundle(sandbox, flags)
         // One that has a snapshot wakes from it, whatever a new one would start from: a plugin's
         // refusal of that is not about this sandbox.
-        const image = yield* flags.firstBoot ? startSpec : startSpec.pipe(Effect.catch(() => Effect.succeed(imageSpec())))
+        const target = { repo: sandbox.repo, ...(options.overlay ? { overlay: options.overlay } : {}) }
+        const image = yield* flags.firstBoot
+          ? resolveStartSpec(target)
+          : resolveStartSpec(target).pipe(Effect.catch(() => Effect.succeed(imageSpec())))
         return {
           sandbox: name,
           profile: profile.name,
           provider: provider.description,
-          image: { base: image.base, steps: orderedSteps(image).map((s) => ({ id: s.id, commands: s.commands })), ...(image.prebuilt !== undefined ? { prebuilt: image.prebuilt } : {}) },
+          image: {
+            base: image.base,
+            steps: orderedSteps(image).map((s) => ({ id: s.id, commands: s.commands })),
+            ...(image.prebuilt !== undefined ? { prebuilt: image.prebuilt } : {}),
+            ...(image.overlay !== undefined ? { overlay: image.overlay } : {}),
+          },
           resources: { cpu: settings.cpu, memoryMiB: settings.memoryMiB, timeoutHours: settings.timeoutHours, lifetimeLimit: provider.lifetimeLimit !== false, ...(settings.region ? { region: settings.region } : {}) },
           spec,
           guest: { env: bundle.env, oneShot: bundle.secretNames, files: [...bundle.files.keys()].sort() },
@@ -1621,7 +1679,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           }),
         ),
       imageSpec,
-      startSpec: () => promise(startSpec),
+      startSpec: () => promise(resolveStartSpec({ repo: settings.repo ? repoUrl(settings.repo) : null })),
       companionSpecs: () =>
         promise(
           Effect.gen(function* () {
@@ -1640,7 +1698,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       scratch: (options, use) =>
         promise(
           Effect.gen(function* () {
-            if (!canPrebuild) return yield* noImages()
+            if (options.overlay) {
+              if (!provider.capabilities.has("overlays")) {
+                return yield* fail(`the ${provider.name} provider does not support async overlays ("overlays")`)
+              }
+            } else if (!canPrebuild) {
+              return yield* noImages()
+            }
             const name = `${plugin.id}-${randomBytes(4).toString("hex")}`
             return yield* Effect.gen(function* () {
               yield* up(name, {
@@ -1653,7 +1717,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               const sandbox = yield* need(name)
               const instance = yield* needAwake(sandbox)
               yield* Effect.tryPromise({ try: () => use(wctx(plugin, sandbox), handle(instance)), catch: asSbx(plugin.id) })
-              const snapshot = yield* instance.snapshot
+              const snapshot = options.overlay
+                ? instance.snapshotOverlay
+                  ? yield* instance.snapshotOverlay({ ...(options.overlayPaths?.length ? { paths: options.overlayPaths } : {}) })
+                  : yield* fail(`the ${provider.name} provider does not support async overlays ("overlays")`)
+                : yield* instance.snapshot
               return { snapshot, repo: sandbox.repo, branch: sandbox.branch }
             }).pipe(
               // Whatever happened, the sandbox goes, with what it registered. The snapshot was

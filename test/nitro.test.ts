@@ -23,7 +23,7 @@ import { ssh } from "../src/plugins/ssh/index.ts"
 import { generateEphemeralCa } from "../src/providers/nitro/aws.ts"
 import { createCluster } from "../src/providers/nitro/cluster.ts"
 import { createImageBuilder } from "../src/providers/nitro/images.ts"
-import { dockerfileOf, imageHash, nitro, nitroWith, resolveNitroOptions, s3SnapshotId, type NitroOptions } from "../src/providers/nitro/index.ts"
+import { dockerfileOf, imageHash, nitro, nitroWith, overlayId, parseOverlayId, resolveNitroOptions, s3SnapshotId, type NitroOptions } from "../src/providers/nitro/index.ts"
 import { createReservations, HOLD_COMMAND, reserveCommands } from "../src/providers/nitro/reserve.ts"
 import {
   BASE_SNAPSHOT_ANN,
@@ -4763,5 +4763,740 @@ describe("locality-aware Nitro scheduling", () => {
     expect(pod.spec.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution).toEqual([
       { weight: 100, preference: { matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: ["node-warm"] }] } },
     ])
+  })
+})
+
+describe("Nitro async image overlays", () => {
+  const LAYER_PY = join(import.meta.dir, "..", "src", "providers", "nitro", "guest", "layer.py")
+  const SNAPSHOT_PY = join(import.meta.dir, "..", "src", "providers", "nitro", "guest", "snapshot.py")
+  const LAUNCH_SH = resolve(import.meta.dir, "../src/providers/nitro/guest/launch.sh")
+  const hasPython = spawnSync("python3", ["--version"]).status === 0
+  const runCmd = (cmd: string, args: string[], opts: { input?: string; env?: Record<string, string | undefined> } = {}) =>
+    new Promise<{ status: number; stdout: string; stderr: string }>((resolveCmd) => {
+      const child = spawn(cmd, args, { env: opts.env, stdio: [opts.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"] })
+      let out = ""
+      let errOut = ""
+      child.stdout!.on("data", (d) => (out += String(d)))
+      child.stderr!.on("data", (d) => (errOut += String(d)))
+      child.once("exit", (code) => resolveCmd({ status: code ?? 1, stdout: out, stderr: errOut }))
+      if (opts.input !== undefined) child.stdin!.end(opts.input)
+    })
+
+  test("overlayId/parseOverlayId, CAPABILITIES, snapshotOverlay, and deleteSnapshot handle nitro:overlay: ids", async () => {
+    expect(overlayId("ov-123")).toBe("nitro:overlay:ov-123")
+    expect(parseOverlayId("nitro:overlay:ov-123")).toBe("ov-123")
+    expect(parseOverlayId("nitro:s3:ov-123")).toBeNull()
+    expect(parseOverlayId("nitro:overlay:bad/id")).toBeNull()
+
+    const fake = fakeNitro()
+    fake.newPodNodeName = "n-1"
+    fake.ecrImages.add(`sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`)
+    fake.objects.set("node//n-1", {
+      kind: "Node",
+      metadata: { name: "n-1", labels: { "kubernetes.io/arch": "arm64" } },
+      status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "8", memory: "32Gi", pods: "110" } },
+    })
+    const schedSrv = startNitroSchedulerServer()
+    const prevUrl = process.env.SBX_NITRO_SCHEDULER_URL
+    const prevTok = process.env.SBX_NITRO_SCHEDULER_TOKEN
+    process.env.SBX_NITRO_SCHEDULER_URL = schedSrv.url
+    process.env.SBX_NITRO_SCHEDULER_TOKEN = schedSrv.token
+    try {
+      const { service } = await makeService(REGION, fake)
+      expect(service.capabilities.has("overlays")).toBe(true)
+
+      const inst = await create(service, { name: "sbx-bake" })
+      const snapId = await run(inst.snapshotOverlay!({ paths: ["/work", "/var/lib/sbx/baked"] }))
+      const rawOvId = parseOverlayId(snapId)
+      expect(rawOvId).toBeTruthy()
+      const exec = fake.execs.find((e) => e.command.startsWith("--snapshot-overlay "))
+      expect(exec?.command).toBe(`--snapshot-overlay ${rawOvId} /work /var/lib/sbx/baked`)
+
+      const bucket = [...fake.s3Buckets.values()][0]!
+      const manifest = JSON.parse(bucket.get(`snapshots/${rawOvId}.json`)!)
+      expect(manifest).toMatchObject({ version: 2, kind: "overlay", id: rawOvId, dataKey: `snapshots/${rawOvId}.tar.zst` })
+      expect(bucket.has(`snapshots/${rawOvId}.tar.zst`)).toBe(true)
+      expect(schedSrv.registry.snapshotState("us-west-2:sbx:sbx")?.blobs["n-1"]).toContain(`snapshots/${rawOvId}.tar.zst`)
+
+      await run(inst.terminate)
+      await run(service.deleteSnapshot(snapId))
+      expect(bucket.has(`snapshots/${rawOvId}.json`)).toBe(false)
+      expect(bucket.has(`snapshots/${rawOvId}.tar.zst`)).toBe(false)
+    } finally {
+      if (prevUrl === undefined) delete process.env.SBX_NITRO_SCHEDULER_URL
+      else process.env.SBX_NITRO_SCHEDULER_URL = prevUrl
+      if (prevTok === undefined) delete process.env.SBX_NITRO_SCHEDULER_TOKEN
+      else process.env.SBX_NITRO_SCHEDULER_TOKEN = prevTok
+      schedSrv.stop()
+    }
+  })
+
+  test("cluster.create wires overlay manifests, annotations, and 3-tier locality on fakeNitro", async () => {
+    const fake = fakeNitro()
+    const img = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`
+    fake.ecrImages.add(`sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`)
+    const bucket = [...fake.s3Buckets.values()][0]!
+    bucket.set(
+      "snapshots/ov-app.json",
+      JSON.stringify({
+        version: 2,
+        kind: "overlay",
+        id: "ov-app",
+        image: img,
+        arch: "arm64",
+        compression: "zstd",
+        dataKey: "snapshots/ov-app.tar.zst",
+        sizeBytes: 42,
+        createdAt: new Date().toISOString(),
+      }),
+    )
+    bucket.set(
+      "snapshots/not-ov.json",
+      JSON.stringify({
+        version: 2,
+        kind: "base",
+        id: "not-ov",
+        image: img,
+        arch: "arm64",
+        compression: "zstd",
+        dataKey: "snapshots/not-ov.tar.zst",
+        sizeBytes: 10,
+        createdAt: new Date().toISOString(),
+      }),
+    )
+
+    const nodeObj = (name: string, withImg: boolean) => ({
+      kind: "Node",
+      metadata: { name, labels: { "kubernetes.io/arch": "arm64" } },
+      status: {
+        conditions: [{ type: "Ready", status: "True" }],
+        allocatable: { cpu: "8", memory: "32Gi", pods: "110" },
+        ...(withImg ? { images: [{ names: [img] }] } : {}),
+      },
+    })
+    fake.objects.set("node//n-cold", nodeObj("n-cold", false))
+    fake.objects.set("node//n-img", nodeObj("n-img", true))
+    fake.objects.set("node//n-ov", nodeObj("n-ov", true))
+    fake.objects.set("pod/sbx/prior-ov", {
+      kind: "Pod",
+      metadata: { name: "prior-ov", namespace: "sbx", annotations: { [OVERLAY_ANN]: "snapshots/ov-app.tar.zst" } },
+      spec: { nodeName: "n-ov", containers: [{ name: "sandbox", resources: { requests: { cpu: "1", memory: "1Gi" } } }] },
+      status: { phase: "Running" },
+    })
+
+    const schedSrv = startNitroSchedulerServer()
+    const prevUrl = process.env.SBX_NITRO_SCHEDULER_URL
+    const prevTok = process.env.SBX_NITRO_SCHEDULER_TOKEN
+    process.env.SBX_NITRO_SCHEDULER_URL = schedSrv.url
+    process.env.SBX_NITRO_SCHEDULER_TOKEN = schedSrv.token
+    try {
+      const { service } = await makeService(REGION, fake)
+      await expect(run(service.create(request({ name: "sbx-bad-ov", overlay: "nitro:s3:bad" }), { announceBuild: () => {} }))).rejects.toThrow(
+        "is not an overlay of the nitro provider",
+      )
+      await expect(run(service.create(request({ name: "sbx-missing-ov", overlay: "nitro:overlay:missing" }), { announceBuild: () => {} }))).rejects.toThrow(
+        "overlay missing is gone from",
+      )
+      await expect(run(service.create(request({ name: "sbx-wrong-kind", overlay: "nitro:overlay:not-ov" }), { announceBuild: () => {} }))).rejects.toThrow(
+        "is not an overlay (base)",
+      )
+
+      // Cold pod picks n-ov (Tier 1: image + overlay) over n-img (Tier 2: image) and n-cold (Tier 3).
+      const cold = await create(service, { name: "sbx-cold-ov", overlay: "nitro:overlay:ov-app" })
+      const coldPod = fake.the("pod", "sbx-cold-ov")!
+      expect(coldPod.spec.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution?.[0]?.preference?.matchExpressions?.[0]?.values).toEqual(["n-ov"])
+      expect(coldPod.metadata.annotations?.[OVERLAY_ANN]).toBe("snapshots/ov-app.tar.zst")
+      const cfgMap = fake.the("configmap", "sbx-cold-ov-cfg")!
+      expect(JSON.parse(cfgMap.data["overlay.json"])).toEqual({ id: "ov-app", compression: "zstd", sizeBytes: 42 })
+      const snapCfg = JSON.parse(fake.the("secret", "sbx-cold-ov-snapshot")!.stringData["config.json"])
+      expect(snapCfg.restore_overlay).toEqual({ id: "ov-app", data_key: "snapshots/ov-app.tar.zst", compression: "zstd", size_bytes: 42 })
+      expect(schedSrv.registry.snapshotState("us-west-2:sbx:sbx")?.blobs["n-ov"]).toContain("snapshots/ov-app.tar.zst")
+      await run(cold.terminate)
+    } finally {
+      if (prevUrl === undefined) delete process.env.SBX_NITRO_SCHEDULER_URL
+      else process.env.SBX_NITRO_SCHEDULER_URL = prevUrl
+      if (prevTok === undefined) delete process.env.SBX_NITRO_SCHEDULER_TOKEN
+      else process.env.SBX_NITRO_SCHEDULER_TOKEN = prevTok
+      schedSrv.stop()
+    }
+  })
+
+  test("cluster.create via TLS K8s API populates signed direct-overlay.json and claims overlay-local standby pod", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-overlay-k8s-"))
+    const ca = generateEphemeralCa("overlay-k8s-ca")
+    const req = spawnSync("openssl", ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", join(dir, "k.key"), "-subj", "/CN=127.0.0.1"], { encoding: "utf8" })
+    writeFileSync(join(dir, "ca.crt"), ca.caCert)
+    writeFileSync(join(dir, "ca.key"), ca.caKey)
+    writeFileSync(join(dir, "k.csr"), req.stdout)
+    writeFileSync(join(dir, "ext.cnf"), "subjectAltName=IP:127.0.0.1\n")
+    const signed = spawnSync("openssl", ["x509", "-req", "-in", join(dir, "k.csr"), "-CA", join(dir, "ca.crt"), "-CAkey", join(dir, "ca.key"), "-CAcreateserial", "-days", "1", "-extfile", join(dir, "ext.cnf")], { encoding: "utf8" })
+
+    const launchSh = readFileSync(LAUNCH_SH, "utf8")
+    const layerPy = readFileSync(LAYER_PY, "utf8")
+    const standbyCfgHash = createHash("sha256").update(`${launchSh}\0${layerPy}`).digest("hex").slice(0, 12)
+    const imgUri = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`
+    const imgHash = createHash("sha256").update(imgUri).digest("hex").slice(0, 16)
+
+    const mkStandby = (name: string, nodeName: string) => ({
+      kind: "Pod",
+      metadata: {
+        name,
+        namespace: "sbx",
+        resourceVersion: "5",
+        creationTimestamp: new Date().toISOString(),
+        labels: {
+          "sbxctl.dev/app": "sbx",
+          "sbxctl.dev/role": "standby",
+          "sbxctl.dev/image-hash": imgHash,
+          "sbxctl.dev/arch": "arm64",
+          "sbxctl.dev/cpu": "2",
+          "sbxctl.dev/mem": "4096",
+          "sbxctl.dev/disk-gib": "30",
+          "sbxctl.dev/standby-cfg": standbyCfgHash,
+        },
+        annotations: { "sbxctl.dev/expires": new Date(Date.now() + 300_000).toISOString() },
+      },
+      spec: { activeDeadlineSeconds: 90000, nodeName },
+      status: { phase: "Running", podIP: "10.0.0.21", startTime: new Date().toISOString(), containerStatuses: [{ state: { running: {} } }] },
+    })
+
+    const objects = new Map<string, Record<string, any>>([
+      ["services/sbx/sbx-blob-cache", { kind: "Service", metadata: { name: "sbx-blob-cache", namespace: "sbx" }, spec: { clusterIP: "172.20.8.8" } }],
+      ["secrets/sbx/sbx-blob-cache-auth", { kind: "Secret", metadata: { name: "sbx-blob-cache-auth", namespace: "sbx" }, data: { token: Buffer.from("cache-hmac-secret").toString("base64") } }],
+      ["nodes//n-cold", { kind: "Node", metadata: { name: "n-cold", labels: { "kubernetes.io/arch": "arm64" } }, status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "8", memory: "32Gi", pods: "110" } } }],
+      ["nodes//n-img", { kind: "Node", metadata: { name: "n-img", labels: { "kubernetes.io/arch": "arm64" } }, status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "8", memory: "32Gi", pods: "110" }, images: [{ names: [imgUri] }] } }],
+      ["nodes//n-ov", { kind: "Node", metadata: { name: "n-ov", labels: { "kubernetes.io/arch": "arm64" } }, status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "8", memory: "32Gi", pods: "110" }, images: [{ names: [imgUri] }] } }],
+      [
+        "pods/sbx/prior-ov",
+        {
+          kind: "Pod",
+          metadata: { name: "prior-ov", namespace: "sbx", labels: {}, annotations: { [OVERLAY_ANN]: "snapshots/ov-app.tar.zst" } },
+          spec: { nodeName: "n-ov", containers: [{ name: "sandbox", resources: { requests: { cpu: "1", memory: "1Gi" } } }] },
+          status: { phase: "Running" },
+        },
+      ],
+    ])
+    let rv = 20
+    let svcSeq = 10
+    const execCalls: Array<{ pod: string; command: ReadonlyArray<string>; stdin?: string }> = []
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: signed.stdout, key: readFileSync(join(dir, "k.key"), "utf8") },
+      async fetch(req) {
+        const url = new URL(req.url)
+        const parts = url.pathname.split("/").filter(Boolean)
+        const apiV1 = parts[0] === "api" && parts[1] === "v1"
+        const plural = apiV1 ? (parts[2] === "namespaces" ? parts[4] ?? "" : parts[2] ?? "") : ""
+        const nsScoped = apiV1 && parts[2] === "namespaces"
+        const name = apiV1 ? (nsScoped ? parts[5] : parts[3]) : undefined
+        const keyPrefix = plural === "nodes" ? "nodes//" : `${plural}/sbx/`
+
+        if (req.method === "GET" && url.searchParams.get("watch") === "true") {
+          const field = url.searchParams.get("fieldSelector") ?? ""
+          const targetName = field.startsWith("metadata.name=") ? field.slice("metadata.name=".length) : undefined
+          const targetObj = targetName ? objects.get(`${keyPrefix}${targetName}`) : undefined
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                if (targetObj) controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ type: "MODIFIED", object: targetObj })}\n`))
+              },
+            }),
+            { status: 200 },
+          )
+        }
+        if (req.method === "GET" && !name) {
+          const sel = url.searchParams.get("labelSelector")?.split(",").filter(Boolean).map((s) => s.split("=") as [string, string]) ?? []
+          const items = [...objects.entries()]
+            .filter(([k, o]) => k.startsWith(keyPrefix) && sel.every(([lk, lv]) => o.metadata?.labels?.[lk] === lv))
+            .map(([, o]) => o)
+          return Response.json({ kind: "List", metadata: { resourceVersion: String(rv) }, items })
+        }
+        if (req.method === "GET" && name) {
+          const found = objects.get(`${keyPrefix}${name}`)
+          return found ? Response.json(found) : Response.json({ status: "Failure", reason: "NotFound" }, 404)
+        }
+        if (req.method === "POST") {
+          const obj = JSON.parse(await req.text()) as Record<string, any>
+          const k = `${keyPrefix}${obj.metadata.name}`
+          obj.metadata.resourceVersion = String(++rv)
+          if (plural === "services") obj.spec.clusterIP = `172.20.9.${++svcSeq}`
+          if (plural === "pods") obj.status = { phase: "Running", podIP: "10.0.1.9", containerStatuses: [{ state: { running: {} } }] }
+          objects.set(k, obj)
+          return Response.json(obj, 201)
+        }
+        if (req.method === "PATCH") {
+          const cur = objects.get(`${keyPrefix}${name}`)
+          if (!cur) return Response.json({ status: "Failure", reason: "NotFound" }, 404)
+          const parsedPatch = JSON.parse(await req.text()) as Array<{ op: string; path: string; value?: any }> | { metadata?: { annotations?: Record<string, string>; labels?: Record<string, string> } }
+          if (Array.isArray(parsedPatch)) {
+            for (const op of parsedPatch) {
+              if (op.op === "replace" || op.op === "add") {
+                if (op.path.startsWith("/metadata/labels/")) {
+                  const lk = op.path.slice("/metadata/labels/".length).replaceAll("~1", "/")
+                  cur.metadata.labels[lk] = op.value
+                } else if (op.path.startsWith("/metadata/annotations/")) {
+                  const ak = op.path.slice("/metadata/annotations/".length).replaceAll("~1", "/")
+                  cur.metadata.annotations[ak] = op.value
+                }
+              }
+            }
+          } else {
+            if (parsedPatch.metadata?.annotations) {
+              cur.metadata.annotations = { ...(cur.metadata.annotations ?? {}), ...parsedPatch.metadata.annotations }
+            }
+            if (parsedPatch.metadata?.labels) {
+              cur.metadata.labels = { ...(cur.metadata.labels ?? {}), ...parsedPatch.metadata.labels }
+            }
+          }
+          cur.metadata.resourceVersion = String(++rv)
+          return Response.json(cur)
+        }
+        if (req.method === "DELETE") {
+          const sel = url.searchParams.get("labelSelector")?.split(",").filter(Boolean).map((s) => s.split("=") as [string, string]) ?? []
+          for (const [k, o] of [...objects.entries()]) {
+            if (!k.startsWith(keyPrefix)) continue
+            if (name ? o.metadata.name === name : sel.every(([lk, lv]) => o.metadata?.labels?.[lk] === lv)) {
+              objects.delete(k)
+            }
+          }
+          return Response.json({ kind: "Status", status: "Success" })
+        }
+        return Response.json({ kind: "List", items: [] })
+      },
+    })
+
+    const clusterName = `ov-k8s-${Date.now()}`
+    const ownPrefix = join(STATE_DIR, "nitro", `us-west-2-${clusterName}`)
+    try {
+      const fake = fakeNitro()
+      fake.ecrImages.add(`sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`)
+      const transport: NitroTransport = {
+        ...fake.transport,
+        sleep: async () => {},
+        exec: async (cmd, args) => {
+          if (cmd === "aws" && args[0] === "configure") {
+            return { code: 0, stdout: JSON.stringify({ AccessKeyId: "AKIAOVK8S", SecretAccessKey: "sec", SessionToken: "tok" }), stderr: "" }
+          }
+          return fake.transport.exec(cmd, args)
+        },
+        execWs: async (url, opts) => {
+          const u = new URL(url)
+          const podName = u.pathname.split("/").filter(Boolean)[5]!
+          const command = u.searchParams.getAll("command")
+          execCalls.push({ pod: podName, command, ...(opts?.stdin !== undefined ? { stdin: opts.stdin } : {}) })
+          return { code: 0, stdout: "", stderr: "" }
+        },
+        fetch: async (url, init) => {
+          if (url.startsWith("https://127.0.0.1:")) return defaultNitroTransport.fetch!(url, init)
+          if (url.startsWith("https://sts.")) {
+            return {
+              status: 200,
+              headers: new Headers(),
+              text: async () => `<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:t</Arn></GetCallerIdentityResult></GetCallerIdentityResponse>`,
+              body: null,
+            }
+          }
+          if (url.startsWith("https://eks.")) {
+            return {
+              status: 200,
+              headers: new Headers(),
+              text: async () =>
+                JSON.stringify({
+                  cluster: {
+                    status: "ACTIVE",
+                    version: "1.37",
+                    endpoint: `https://127.0.0.1:${server.port}`,
+                    certificateAuthority: { data: Buffer.from(ca.caCert).toString("base64") },
+                  },
+                }),
+              body: null,
+            }
+          }
+          if (url.includes("/snapshots/ov-app.json")) {
+            return {
+              status: 200,
+              headers: new Headers(),
+              text: async () =>
+                JSON.stringify({
+                  version: 2,
+                  kind: "overlay",
+                  id: "ov-app",
+                  image: imgUri,
+                  arch: "arm64",
+                  compression: "zstd",
+                  dataKey: "snapshots/ov-app.tar.zst",
+                  sizeBytes: 42,
+                  createdAt: new Date().toISOString(),
+                }),
+              body: null,
+            }
+          }
+          return { status: 200, headers: new Headers(), text: async () => "{}", body: null }
+        },
+      }
+      const def = nitroWith({ region: "us-west-2", cluster: clusterName }, { transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+
+      // 1. Cold pod receives signed direct-overlay.json (cacheUrl + s3Url + cacheWarmUrl), overlay.json, and OVERLAY_ANN.
+      const cold = await create(service, { name: "sbx-k8s-ov", overlay: "nitro:overlay:ov-app" })
+      const coldPod = objects.get("pods/sbx/sbx-k8s-ov")!
+      expect(coldPod.spec.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution?.[0]?.preference?.matchExpressions?.[0]?.values).toEqual(["n-ov"])
+      expect(coldPod.metadata.annotations?.[OVERLAY_ANN]).toBe("snapshots/ov-app.tar.zst")
+      const tokSec = objects.get("secrets/sbx/sbx-k8s-ov-snapshot-token")!
+      const directCold = JSON.parse(tokSec.stringData["direct-overlay.json"])
+      expect(directCold.cacheUrl).toContain("http://172.20.8.8:8081/blobs/snapshots/ov-app.tar.zst")
+      expect(directCold.s3Url).toContain("/snapshots/ov-app.tar.zst?")
+      expect(directCold.cacheWarmUrl).toContain("/warm/snapshots/ov-app.tar.zst")
+      await run(cold.terminate)
+
+      // 2. Warm standby claim prefers standby on n-ov over n-img, patches OVERLAY_ANN, and forwards overlayJson + directOverlayJson in --claim stdin.
+      objects.set("pods/sbx/warm-img", mkStandby("warm-img", "n-img"))
+      objects.set("pods/sbx/warm-ov", mkStandby("warm-ov", "n-ov"))
+      const claimed = await create(service, { name: "sbx-warm-ov", overlay: "nitro:overlay:ov-app" })
+      expect(claimed.id).toStartWith("nitro:pod:warm-ov:")
+      const claimedPod = objects.get("pods/sbx/warm-ov")!
+      expect(claimedPod.metadata.annotations?.[OVERLAY_ANN]).toBe("snapshots/ov-app.tar.zst")
+      const claimExec = execCalls.find((e) => e.pod === "warm-ov" && e.command.includes("--claim"))!
+      const claimBody = JSON.parse(claimExec.stdin!)
+      expect(JSON.parse(claimBody.overlayJson)).toEqual({ id: "ov-app", compression: "zstd", sizeBytes: 42 })
+      const directClaim = JSON.parse(claimBody.directOverlayJson)
+      expect(directClaim.cacheUrl).toContain("http://172.20.8.8:8081/blobs/snapshots/ov-app.tar.zst")
+      expect(directClaim.s3Url).toContain("/snapshots/ov-app.tar.zst?")
+      await run(claimed.terminate)
+    } finally {
+      server.stop(true)
+      rmSync(ownPrefix, { recursive: true, force: true })
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(!hasPython)("snapshot.py, layer.py stage-overlay & restore-overlay, and launch.sh async overlay path work end-to-end", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-nitro-overlay-e2e-"))
+    const snapToken = randomBytes(16).toString("hex")
+    const podIdTok = "pod-ov-tok"
+    const s3Secret = "ov-secret"
+    const region = "us-west-2"
+    const s3Objects = new Map<string, Buffer>()
+    const warmCalls: string[] = []
+    let failCacheWith404 = false
+
+    const startSrv = (handler: (req: IncomingMessage, res: ServerResponse, body: Buffer) => void) =>
+      new Promise<{ readonly port: number; readonly close: () => Promise<void> }>((resolveSrv) => {
+        const server = createServer((req, res) => {
+          const chunks: Buffer[] = []
+          req.on("data", (c: Buffer) => chunks.push(c))
+          req.on("end", () => handler(req, res, Buffer.concat(chunks)))
+        })
+        server.listen(0, "127.0.0.1", () => {
+          const addr = server.address() as { port: number }
+          resolveSrv({ port: addr.port, close: () => new Promise<void>((done) => server.close(() => done())) })
+        })
+      })
+
+    const podIdSrv = await startSrv((req, res) => {
+      if (req.url === "/identity") {
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify({ AccessKeyId: "AKIAOV", SecretAccessKey: s3Secret, Token: "SESSOV", Expiration: "2099-01-01T00:00:00Z" }))
+        return
+      }
+      res.writeHead(404).end()
+    })
+
+    const s3Srv = await startSrv((req, res, body) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1")
+      const objKey = decodeURIComponent(url.pathname.replace(/^\/ov-bucket\//, "").replace(/^\/+/, ""))
+      if (req.method === "HEAD") {
+        const obj = s3Objects.get(objKey)
+        if (!obj) return void res.writeHead(404).end()
+        return void res.writeHead(200, { "content-length": String(obj.length) }).end()
+      }
+      if (req.method === "GET") {
+        const obj = s3Objects.get(objKey)
+        if (!obj) return void res.writeHead(404).end("NoSuchKey")
+        res.writeHead(200, { "content-length": String(obj.length) })
+        return void res.end(obj)
+      }
+      if (req.method === "PUT") {
+        if (req.headers["if-none-match"] === "*" && s3Objects.has(objKey)) {
+          return void res.writeHead(412).end("<Error><Code>PreconditionFailed</Code></Error>")
+        }
+        s3Objects.set(objKey, body)
+        return void res.writeHead(200, { etag: '"e1"' }).end()
+      }
+      res.writeHead(405).end()
+    })
+
+    const cacheSrv = await startSrv((req, res, body) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1")
+      if (url.pathname === "/health") return void res.writeHead(200).end("ok")
+      if (req.method === "POST" && url.pathname.startsWith("/warm/")) {
+        warmCalls.push(JSON.parse(body.toString("utf8")).url)
+        return void res.writeHead(202).end("accepted")
+      }
+      if (req.method === "GET" && url.pathname.startsWith("/blobs/")) {
+        if (failCacheWith404) return void res.writeHead(404).end("miss")
+        const objKey = decodeURIComponent(url.pathname.slice("/blobs/".length))
+        const obj = s3Objects.get(objKey)
+        if (!obj) return void res.writeHead(404).end("miss")
+        res.writeHead(200, { "content-length": String(obj.length) })
+        return void res.end(obj)
+      }
+      res.writeHead(404).end()
+    })
+
+    let snapProc: ReturnType<typeof spawn> | undefined
+    try {
+      // 1. Test stage-overlay (default upper exclusions & explicit --path inclusion + validation).
+      const disk = join(dir, "disk")
+      const rootDir = join(dir, "root")
+      mkdirSync(join(disk, "upper", "work", "repo"), { recursive: true })
+      mkdirSync(join(disk, "upper", "var", "lib", "sbx", "knowledge"), { recursive: true })
+      mkdirSync(join(disk, "upper", "root", ".cache", "pip"), { recursive: true })
+      mkdirSync(join(disk, "upper", "tmp"), { recursive: true })
+      mkdirSync(join(disk, "upper", "run"), { recursive: true })
+      mkdirSync(join(disk, "upper", "etc"), { recursive: true })
+      mkdirSync(join(disk, "upper", "var", "lib", "docker"), { recursive: true })
+      mkdirSync(join(disk, "upper", "var", "log"), { recursive: true })
+
+      writeFileSync(join(disk, "upper", "work", "repo", "app.py"), "print('ov')\n")
+      writeFileSync(join(disk, "upper", "var", "lib", "sbx", "baked"), "")
+      writeFileSync(join(disk, "upper", "var", "lib", "sbx", "knowledge", "note.md"), "# note\n")
+      writeFileSync(join(disk, "upper", "root", ".cache", "pip", "w.whl"), "whl")
+      writeFileSync(join(disk, "upper", "tmp", "junk.txt"), "skip")
+      writeFileSync(join(disk, "upper", "run", "pid"), "123")
+      writeFileSync(join(disk, "upper", "etc", "hosts"), "127.0.0.1 localhost")
+      writeFileSync(join(disk, "upper", "var", "lib", "sbx", "sbx.env"), "SECRET=1")
+      writeFileSync(join(disk, "upper", "var", "lib", "sbx", "welcomed-t3"), "1")
+      writeFileSync(join(disk, "upper", "var", "lib", "docker", "img"), "skip")
+      writeFileSync(join(disk, "upper", "var", "log", "boot.log"), "skip")
+      // Mirror subset in rootDir for explicit --path staging test.
+      mkdirSync(join(rootDir, "work", "repo"), { recursive: true })
+      mkdirSync(join(rootDir, "opt", "tools"), { recursive: true })
+      writeFileSync(join(rootDir, "work", "repo", "app.py"), "print('ov')\n")
+      writeFileSync(join(rootDir, "opt", "tools", "bin"), "tool")
+
+      const stageAll = join(dir, "stage-all")
+      const rAll = spawnSync("python3", [LAYER_PY, "stage-overlay", "--disk", disk, "--root", rootDir, "--dest", stageAll], { encoding: "utf8" })
+      expect(rAll.status).toBe(0)
+      expect(readFileSync(join(stageAll, "work", "repo", "app.py"), "utf8")).toBe("print('ov')\n")
+      expect(existsSync(join(stageAll, "var", "lib", "sbx", "baked"))).toBe(true)
+      expect(readFileSync(join(stageAll, "var", "lib", "sbx", "knowledge", "note.md"), "utf8")).toBe("# note\n")
+      expect(readFileSync(join(stageAll, "root", ".cache", "pip", "w.whl"), "utf8")).toBe("whl")
+      expect(existsSync(join(stageAll, "tmp", "junk.txt"))).toBe(false)
+      expect(existsSync(join(stageAll, "run"))).toBe(false)
+      expect(existsSync(join(stageAll, "etc", "hosts"))).toBe(false)
+      expect(existsSync(join(stageAll, "var", "lib", "sbx", "sbx.env"))).toBe(false)
+      expect(existsSync(join(stageAll, "var", "lib", "sbx", "welcomed-t3"))).toBe(false)
+      expect(existsSync(join(stageAll, "var", "lib", "docker"))).toBe(false)
+
+      const stagePaths = join(dir, "stage-paths")
+      const rPaths = spawnSync("python3", [LAYER_PY, "stage-overlay", "--disk", disk, "--root", rootDir, "--dest", stagePaths, "--path", "/work"], { encoding: "utf8" })
+      expect(rPaths.status).toBe(0)
+      expect(readFileSync(join(stagePaths, "work", "repo", "app.py"), "utf8")).toBe("print('ov')\n")
+      expect(existsSync(join(stagePaths, "opt"))).toBe(false)
+      expect(spawnSync("python3", [LAYER_PY, "stage-overlay", "--disk", disk, "--root", rootDir, "--dest", stagePaths, "--path", "/missing"], { encoding: "utf8" }).status).not.toBe(0)
+      expect(spawnSync("python3", [LAYER_PY, "stage-overlay", "--disk", disk, "--root", rootDir, "--dest", stagePaths, "--path", "/proc"], { encoding: "utf8" }).status).not.toBe(0)
+
+      // Build valid tar.gz from stageAll for S3/cache/snapshot.py restore tests.
+      const ovTarGz = spawnSync("sh", ["-c", "tar -cf - -C \"$1\" . | gzip -c", "_", stageAll])
+      expect(ovTarGz.status).toBe(0)
+      const seedTarGz = Buffer.from(ovTarGz.stdout)
+      s3Objects.set("snapshots/ov-seed.tar.gz", seedTarGz)
+
+      // 2. Start snapshot.py with restore_overlay configured and test /presign/restore, /restore, and /commit?kind=overlay.
+      const podTokFile = join(dir, "pod-id-tok")
+      const cacheKeyFile = join(dir, "cache-key")
+      const cfgFile = join(dir, "snap-cfg.json")
+      writeFileSync(podTokFile, podIdTok)
+      writeFileSync(cacheKeyFile, "cache-secret")
+      writeFileSync(
+        cfgFile,
+        JSON.stringify({
+          listen: "127.0.0.1",
+          port: 0,
+          bucket: "ov-bucket",
+          region,
+          pod: "sbx-api",
+          boot: "a1b2c3d4",
+          image: "img:1",
+          arch: "arm64",
+          sandbox: "api",
+          token: snapToken,
+          exit_id: "sbx-api-a1b2c3d4-exit",
+          cache_url: `http://127.0.0.1:${cacheSrv.port}`,
+          cache_key_file: cacheKeyFile,
+          s3_endpoint: `http://127.0.0.1:${s3Srv.port}`,
+          restore_overlay: { id: "ov-seed", data_key: "snapshots/ov-seed.tar.gz", compression: "gzip", size_bytes: seedTarGz.length },
+        }),
+      )
+      snapProc = spawn("python3", ["-u", SNAPSHOT_PY, cfgFile], {
+        env: {
+          ...process.env,
+          AWS_CONTAINER_CREDENTIALS_FULL_URI: `http://127.0.0.1:${podIdSrv.port}/identity`,
+          AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE: podTokFile,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      const sidecarBase = await new Promise<string>((resolvePort, rejectPort) => {
+        let buf = ""
+        const timer = setTimeout(() => rejectPort(new Error(`snapshot.py did not listen: ${buf}`)), 5000)
+        snapProc!.stdout!.on("data", (chunk: Buffer) => {
+          buf += chunk.toString("utf8")
+          const m = /snapshot ready (127\.0\.0\.1) (\d+)/.exec(buf)
+          if (m) {
+            clearTimeout(timer)
+            resolvePort(`http://${m[1]}:${m[2]}`)
+          }
+        })
+      })
+      const hdr = { "X-Sbx-Snapshot-Token": snapToken }
+
+      const presignOv = await fetch(`${sidecarBase}/presign/restore?part=overlay`, { headers: hdr })
+      expect(presignOv.status).toBe(200)
+      const presignBody = (await presignOv.json()) as { part: string; cacheUrl: string; cacheWarmUrl: string; url: string }
+      expect(presignBody.part).toBe("overlay")
+      expect(presignBody.cacheUrl).toContain("/blobs/snapshots/ov-seed.tar.gz")
+
+      expect((await fetch(`${sidecarBase}/upload?id=sbx-api-ov1&compression=gzip&part=upper`, { method: "PUT", headers: hdr, body: seedTarGz })).status).toBe(200)
+      expect((await fetch(`${sidecarBase}/commit?id=sbx-api-ov1&kind=overlay&exit=1`, { method: "POST", headers: hdr })).status).toBe(400)
+      expect((await fetch(`${sidecarBase}/commit?id=sbx-api-ov1&kind=overlay&docker=new`, { method: "POST", headers: hdr })).status).toBe(400)
+      const commitOv = await fetch(`${sidecarBase}/commit?id=sbx-api-ov1&kind=overlay`, { method: "POST", headers: hdr })
+      expect(commitOv.status).toBe(200)
+      expect(await commitOv.json()).toMatchObject({ snapshot: "nitro:overlay:sbx-api-ov1", sizeBytes: seedTarGz.length, kind: "overlay" })
+      expect(JSON.parse(s3Objects.get("snapshots/sbx-api-ov1.json")!.toString("utf8"))).toMatchObject({ kind: "overlay", id: "sbx-api-ov1" })
+      expect(s3Objects.has("exits/sbx-api/a1b2c3d4.json")).toBe(false)
+
+      // 3. Test layer.py restore-overlay across cache hit, cache-miss -> S3 fallback + warm, and proxy fallback without wiping existing root files or dir symlinks.
+      const prepTarget = (name: string) => {
+        const target = join(dir, name)
+        mkdirSync(join(target, "etc"), { recursive: true })
+        mkdirSync(join(target, "usr", "bin"), { recursive: true })
+        symlinkSync("usr/bin", join(target, "bin"))
+        writeFileSync(join(target, "etc", "keep.conf"), "untouched")
+        writeFileSync(join(target, "usr", "bin", "sh"), "sh-bin")
+        return target
+      }
+      const ovJsonFile = join(dir, "overlay.json")
+      const tokFile = join(dir, "snap-tok")
+      const directJsonFile = join(dir, "direct-overlay.json")
+      writeFileSync(ovJsonFile, JSON.stringify({ id: "ov-seed", compression: "gzip", sizeBytes: seedTarGz.length }))
+      writeFileSync(tokFile, snapToken)
+      writeFileSync(
+        directJsonFile,
+        JSON.stringify({
+          compression: "gzip",
+          sizeBytes: seedTarGz.length,
+          cacheUrl: presignBody.cacheUrl,
+          cacheWarmUrl: presignBody.cacheWarmUrl,
+          s3Url: `http://127.0.0.1:${s3Srv.port}/ov-bucket/snapshots/ov-seed.tar.gz`,
+        }),
+      )
+
+      const tCache = prepTarget("root-cache")
+      expect((await runCmd("python3", [LAYER_PY, "restore-overlay", "--target", tCache, "--overlay-json", ovJsonFile, "--direct-json", directJsonFile])).status).toBe(0)
+      expect(readFileSync(join(tCache, "work", "repo", "app.py"), "utf8")).toBe("print('ov')\n")
+      expect(readFileSync(join(tCache, "etc", "keep.conf"), "utf8")).toBe("untouched")
+      expect(lstatSync(join(tCache, "bin")).isSymbolicLink()).toBe(true)
+
+      failCacheWith404 = true
+      const tS3 = prepTarget("root-s3")
+      expect((await runCmd("python3", [LAYER_PY, "restore-overlay", "--target", tS3, "--overlay-json", ovJsonFile, "--direct-json", directJsonFile])).status).toBe(0)
+      expect(readFileSync(join(tS3, "work", "repo", "app.py"), "utf8")).toBe("print('ov')\n")
+      expect(readFileSync(join(tS3, "etc", "keep.conf"), "utf8")).toBe("untouched")
+      expect(warmCalls.length).toBeGreaterThanOrEqual(1)
+
+      const tProxy = prepTarget("root-proxy")
+      expect(
+        (
+          await runCmd("python3", [
+            LAYER_PY,
+            "restore-overlay",
+            "--target",
+            tProxy,
+            "--overlay-json",
+            ovJsonFile,
+            "--url",
+            sidecarBase,
+            "--token-file",
+            tokFile,
+            "--proxy-only",
+          ])
+        ).status,
+      ).toBe(0)
+      expect(readFileSync(join(tProxy, "work", "repo", "app.py"), "utf8")).toBe("print('ov')\n")
+      expect(readFileSync(join(tProxy, "etc", "keep.conf"), "utf8")).toBe("untouched")
+
+      // 4. Test launch.sh --restore-overlay (fast cache hit without layer.py AND fallback to layer.py on cache 404).
+      failCacheWith404 = false
+      const tLaunchFast = prepTarget("root-launch-fast")
+      const rFast = await runCmd("bash", [LAUNCH_SH, "--restore-overlay", tLaunchFast, ovJsonFile, sidecarBase, tokFile, "/nonexistent/layer.py", directJsonFile])
+      expect(rFast.status).toBe(0)
+      expect(rFast.stderr).toContain("phase=restore_part part=overlay mode=cache")
+      expect(readFileSync(join(tLaunchFast, "work", "repo", "app.py"), "utf8")).toBe("print('ov')\n")
+      expect(readFileSync(join(tLaunchFast, "etc", "keep.conf"), "utf8")).toBe("untouched")
+
+      failCacheWith404 = true
+      const tLaunchFb = prepTarget("root-launch-fb")
+      const badDirect = join(dir, "bad-direct.json")
+      writeFileSync(badDirect, JSON.stringify({ compression: "gzip", sizeBytes: seedTarGz.length, cacheUrl: presignBody.cacheUrl }))
+      const rFb = await runCmd("bash", [LAUNCH_SH, "--restore-overlay", tLaunchFb, ovJsonFile, sidecarBase, tokFile, LAYER_PY, badDirect])
+      expect(rFb.status).toBe(0)
+      expect(readFileSync(join(tLaunchFb, "work", "repo", "app.py"), "utf8")).toBe("print('ov')\n")
+      expect(readFileSync(join(tLaunchFb, "etc", "keep.conf"), "utf8")).toBe("untouched")
+
+      // 5. Verify launch.sh --claim writes overlay.json & 0400 direct-overlay.json, and _sbx_wait_overlay honors pending/error.
+      const claimEnvDir = join(dir, "claim-env")
+      const claimRun = join(claimEnvDir, "run")
+      const claimNitro = join(claimEnvDir, "nitro")
+      const claimSnap = join(claimEnvDir, "snap")
+      const claimRoot = join(claimEnvDir, "root")
+      mkdirSync(claimRun, { recursive: true })
+      mkdirSync(join(claimRoot, "run", "sbx-overlay"), { recursive: true })
+      writeFileSync(join(claimRun, "sbx-standby-disk-ready"), "")
+      await runCmd("mkfifo", [join(claimRun, "sbx-claim-fifo")])
+      const goDrain = spawn("cat", [join(claimRun, "sbx-claim-fifo")])
+      const claimRes = await runCmd("bash", [LAUNCH_SH, "--claim"], {
+        env: { ...process.env, SBX_RUN_DIR: claimRun, SBX_NITRO_DIR: claimNitro, SBX_SNAPSHOT_DIR: claimSnap },
+        input: JSON.stringify({
+          diskMode: "ephemeral",
+          diskGib: 30,
+          snapshotUrl: sidecarBase,
+          exitId: "p-b-exit",
+          token: snapToken,
+          overlayJson: JSON.stringify({ id: "ov-seed", compression: "gzip", sizeBytes: seedTarGz.length }),
+          directOverlayJson: JSON.stringify({ cacheUrl: presignBody.cacheUrl, compression: "gzip", sizeBytes: seedTarGz.length }),
+          env: { FOO: "bar" },
+          command: ["bash"],
+        }),
+      })
+      goDrain.kill("SIGTERM")
+      expect(claimRes.status).toBe(0)
+      expect(JSON.parse(readFileSync(join(claimNitro, "overlay.json"), "utf8"))).toEqual({
+        id: "ov-seed",
+        compression: "gzip",
+        sizeBytes: seedTarGz.length,
+      })
+      expect(JSON.parse(readFileSync(join(claimSnap, "direct-overlay.json"), "utf8")).cacheUrl).toBe(presignBody.cacheUrl)
+      expect(lstatSync(join(claimSnap, "direct-overlay.json")).mode & 0o777).toBe(0o400)
+
+      writeFileSync(join(claimRun, "sbx-root-ready"), "")
+      writeFileSync(join(claimRoot, "run", "sbx-overlay", "pending"), "")
+      writeFileSync(join(claimRoot, "run", "sbx-overlay", "error"), "disk full\n")
+      const waitFail = await runCmd(
+        "bash",
+        ["-c", `(sleep 0.1; rm -f "$SBX_ROOT_DIR/run/sbx-overlay/pending") & exec bash "$1" --snapshot s-fail`, "_", LAUNCH_SH],
+        {
+          env: { ...process.env, SBX_ROOT_DIR: claimRoot, SBX_RUN_DIR: claimRun, SBX_NITRO_DIR: claimNitro, SBX_SNAPSHOT_DIR: claimSnap },
+        },
+      )
+      expect(waitFail.status).not.toBe(0)
+      expect(waitFail.stderr).toContain("disk full")
+    } finally {
+      snapProc?.kill("SIGTERM")
+      await Promise.all([podIdSrv.close(), s3Srv.close(), cacheSrv.close()])
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

@@ -37,7 +37,9 @@ import { defaultNitroTransport, instanceId, resolveNitroOptions, shortMessage, t
 export { dockerfileOf, imageHash, type ImageBuilder } from "./images.ts"
 export {
   diskSnapshotId,
+  overlayId,
   parseInstanceId,
+  parseOverlayId,
   parsePrebuiltId,
   parseSnapshotId,
   prebuiltImageId,
@@ -56,6 +58,7 @@ export {
 const CAPABILITIES: ReadonlySet<Capability> = new Set([
   "snapshots",
   "images",
+  "overlays",
   "runtime.vm",
   "secrets",
   "egress.headerInjection",
@@ -83,6 +86,7 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
       ? { awaitSidecars: attempt("sidecars", () => Promise.all(running.companions.map((name) => cluster.waitRunning(name, "a pod next to the sandbox"))).then(() => undefined)) }
       : {}),
     snapshot: attempt("snapshot", () => cluster.snapshot(running)),
+    snapshotOverlay: (options) => attempt("snapshot", () => cluster.snapshotOverlay(running, options)),
     stopAndSnapshot: attempt("snapshot", () => cluster.stopAndSnapshot(running)),
     terminate: attempt("stop", () => cluster.stop(running.sandboxKey ?? running.pod)),
     // Legacy disk-backed sandboxes keep a standalone PVC that `destroy` removes; S3-backed ones

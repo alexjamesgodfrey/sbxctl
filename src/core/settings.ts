@@ -191,9 +191,11 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sessions.enabled": "the agents' sessions (T3's threads, Claude Code's, Codex's, OpenCode's, Antigravity's) are kept in the knowledge store when a sandbox sleeps and wakes, to list, search, read and restore: `sbx sessions ls`",
   "sessions.in_sandbox": "a sandbox you made is handed what is stored about its repo when it wakes, as files and an MCP server for its agents; false: nothing is put in sandboxes",
 
-  "image.enabled": "turns on images made ahead of time: the commands `sbx image build` and `sbx image bake` (Modal, AWS Nitro and local Docker), and the two settings below. Off: every new sandbox is built from sbxctl's base, cloned and set up",
+  "image.enabled": "turns on images and async overlays made ahead of time: the commands `sbx image build` and `sbx image bake` (Modal, AWS Nitro and local Docker), and the settings below. Off: every new sandbox is built from sbxctl's base, cloned and set up",
   "image.base": "the image the sandbox image is built on, in place of python:3.12-slim-bookworm: a registry reference such as \"ubuntu:24.04\" (Debian or Ubuntu underneath). The plugins' layers still go on top. Only new sandboxes get it",
   "image.prebuilt": "an image built ahead of time that new sandboxes start from: the id `sbx image build` or `sbx image bake` printed, as it is. Layers the profile has gained since are added on top; after a change to image.base, make it again",
+  "image.overlay": "default async overlay extracted on top of the base image as a new sandbox boots: an id printed by `sbx image bake --overlay` (e.g. \"nitro/overlay/...\"); loaded in parallel with boot services",
+  "image.overlays": "async overlay per repo, [image.overlays] \"owner/repo\" = \"nitro/overlay/...\", overriding image.overlay when a new sandbox's repo matches",
 
   "coauthors.enabled": "a commit made by the sandbox's shared account (T3, Rex, an agent) names the people connected at that moment, each in a Co-authored-by trailer; needs [ssh]",
 

@@ -55,3 +55,24 @@ export const lacking = (prebuilt: Prebuilt, spec: ImageSpec): { readonly otherBa
   otherBase: prebuilt.base !== baseMark(spec.base),
   missing: orderedSteps(spec).filter((step) => !prebuilt.layers.has(layerMark(step))),
 })
+
+export interface Overlay {
+  /** The id as `sbx image bake --overlay` prints it and `[image]` / `sbx up --overlay` take it. */
+  readonly text: string
+  /** The provider that holds it (e.g. "nitro"). */
+  readonly provider: string
+  /** Provider-specific snapshot/overlay id. */
+  readonly id: string
+}
+
+/** Format an async overlay archive id as `<provider>/overlay/<id>`. */
+export const overlayId = (provider: string, id: string): string => `${provider}/overlay/${id}`
+
+/** Parse an id made by `overlayId`. Throws, saying what to give, for anything else. */
+export const readOverlay = (text: string): Overlay => {
+  const match = /^([a-z][a-z0-9-]*)\/overlay\/(\S+)$/.exec(text.trim())
+  if (!match) {
+    throw new Error(`${JSON.stringify(text)} is not an overlay id of sbx's: it takes the id that \`sbx image bake --overlay\` printed (e.g. "nitro/overlay/...")`)
+  }
+  return { text: text.trim(), provider: match[1]!, id: match[2]! }
+}

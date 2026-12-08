@@ -29,6 +29,8 @@ export interface CreateRequest {
   readonly region?: string
   /** Optional reservation key (`--reserve-key`) to claim/schedule only onto slots reserved with `--key`. */
   readonly reserveKey?: string
+  /** Provider-specific async overlay archive id extracted onto the writable root during boot. */
+  readonly overlay?: string
 }
 
 /** What an instance left behind when it stopped by itself: a snapshot, or why there is none. */
@@ -46,6 +48,8 @@ export interface ProviderInstance {
   ) => Effect.Effect<{ readonly ok: boolean; readonly eof?: boolean; readonly error?: string }, SbxError>
   /** Snapshot the filesystem, with no expiry. Returns the snapshot's id. */
   readonly snapshot: Effect.Effect<string, SbxError>
+  /** Archive only the writable upper layer as a reusable async overlay, optionally filtered to specific paths. */
+  readonly snapshotOverlay?: (options?: { readonly paths?: ReadonlyArray<string> }) => Effect.Effect<string, SbxError>
   /** Run guest stop steps and take the snapshot in one remote exec round trip when supported. */
   readonly stopAndSnapshot?: Effect.Effect<string, SbxError>
   /** Return the snapshot id when guest stop + `sync` already persisted the disk during sleep. */

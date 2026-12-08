@@ -81,6 +81,8 @@ export interface FakeProvider {
   readonly capabilities: Set<Capability>
   /** Every create call, including the refused ones. */
   readonly requests: CreateRequest[]
+  /** Every `snapshotOverlay` call made on instances of this provider. */
+  readonly overlayCalls: Array<{ readonly instance: string; readonly paths?: ReadonlyArray<string> }>
   /** Every image built ahead of a sandbox (`buildImage`), oldest first: `built-1` is the first. */
   readonly builds: ImageSpec[]
   /** Every instance created, oldest first; running or not. */
@@ -132,6 +134,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
     definition: undefined as never,
     capabilities: new Set(options.capabilities ?? ALL_CAPABILITIES),
     requests: [],
+    overlayCalls: [],
     builds: [],
     instances: [],
     execs: [],
@@ -231,6 +234,18 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
       fake.timeline.push(`snapshot ${instance.id} -> ${id}`)
       return Effect.succeed(id)
     }),
+    snapshotOverlay: (opts) =>
+      Effect.suspend(() => {
+        if (!fake.capabilities.has("overlays")) return Effect.fail(new SbxError({ message: `${name} does not support async overlays ("overlays")` }))
+        if (fake.failing.snapshot !== undefined) return Effect.fail(new SbxError({ message: `${name} snapshotOverlay: ${fake.failing.snapshot}` }))
+        if (!instance.running) return Effect.fail(stopped(instance, "snapshotOverlay"))
+        const id = `ov-${++snapshotCount}`
+        fake.snapshots.add(id)
+        instance.snapshots.push(id)
+        fake.overlayCalls.push({ instance: instance.id, ...(opts?.paths ? { paths: opts.paths } : {}) })
+        fake.timeline.push(`snapshotOverlay ${instance.id} -> ${id}`)
+        return Effect.succeed(id)
+      }),
     terminate: Effect.suspend(() => {
       if (fake.failing.terminate !== undefined) return Effect.fail(new SbxError({ message: `${name} terminate: ${fake.failing.terminate}` }))
       fake.timeline.push(`terminate ${instance.id}`)

@@ -90,7 +90,7 @@ export const encodeCompactPayload = (files: ReadonlyMap<string, { readonly conte
  * A compressed single-process uploader (`gzip` + `python3`) for providers with Python in the
  * base image. Writes the same bundle as `uploadScript` in roughly half the bytes and time.
  */
-export const uploadCompact = (files: ReadonlyMap<string, { content: string; mode: string }>, boot?: { flag: string; watch?: boolean }) => {
+export const uploadCompact = (files: ReadonlyMap<string, { content: string; mode: string }>, boot?: { flag: string; watch?: boolean; earlyEvents?: ReadonlyArray<string> }) => {
   const gzB64 = encodeCompactPayload(files)
   const lines = ["set -e", "umask 077"]
   if (boot) lines.push("rm -rf /run/sbx/* 2>/dev/null || true", "mkdir -p /run/sbx")
@@ -111,10 +111,13 @@ export const uploadCompact = (files: ReadonlyMap<string, { content: string; mode
   )
   if (boot) lines.push(`touch ${sq(boot.flag)}`)
   if (boot?.watch) {
+    const earlyCheck = boot.earlyEvents?.length
+      ? `${boot.earlyEvents.map((ev) => `case "$ev_seen" in *${sq(` ${ev} `)}*) :;; *) _sbx_early=0;; esac`).join("; ")}; `
+      : ""
     lines.push(
       "printf '__SBX_UPLOADED__\\n'",
       "set +e",
-      "last=''; ev_n=0",
+      "last=''; ev_n=0; ev_seen=' '",
       "i=0",
       'while [ "$i" -lt 9000 ]; do',
       "  if [ -f /run/sbx/events ]; then",
@@ -122,6 +125,7 @@ export const uploadCompact = (files: ReadonlyMap<string, { content: string; mode
       '    while IFS= read -r ev || [ -n "$ev" ]; do',
       '      if [ "$ev_i" -ge "$ev_n" ] && [ -n "$ev" ]; then',
       '        printf \'E:%s\\n\' "$ev"',
+      '        ev_seen="${ev_seen}${ev} "',
       "        ev_n=$((ev_i + 1))",
       "      fi",
       "      ev_i=$((ev_i + 1))",
@@ -138,6 +142,7 @@ export const uploadCompact = (files: ReadonlyMap<string, { content: string; mode
       '    last="$s"',
       "  fi",
       '  if [ "$s" = ready ] || [ "${s#failed}" != "$s" ]; then exit 0; fi',
+      ...(earlyCheck ? [`  _sbx_early=1; ${earlyCheck}if [ "$_sbx_early" -eq 1 ]; then exit 0; fi`] : []),
       "  i=$((i + 1))",
       "  sleep 0.01",
       "done",

@@ -97,7 +97,7 @@ const addedCommands = (profile: ProfileConfig) => [
 ]
 
 /** The first positional argument, skipping options and the values of those that take one. */
-const VALUE_OPTIONS = new Set(["--repo", "--branch", "--snapshot", "--reserve-key", "-n", "--cron", "--tz", "--at", "--rm", "--tag", "--cwd", "--timeout"])
+const VALUE_OPTIONS = new Set(["--repo", "--branch", "--snapshot", "--overlay", "--reserve-key", "-n", "--cron", "--tz", "--at", "--rm", "--tag", "--cwd", "--timeout"])
 const firstPositional = (args: ReadonlyArray<string>): string | undefined => {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
@@ -1127,7 +1127,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       return 0
     }
     case "up": {
-      const v = values({ repo: { type: "string" }, branch: { type: "string" }, snapshot: { type: "string" }, "reserve-key": { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string" }, branch: { type: "string" }, snapshot: { type: "string" }, overlay: { type: "string" }, "reserve-key": { type: "string" }, early: { type: "boolean" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
       let tags: Record<string, string> = {}
       try {
         tags = Object.fromEntries((v.tag ?? []).map(parseTag))
@@ -1141,6 +1141,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
             ...(v.branch ? { branch: v.branch } : {}),
             ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
             ...(v["reserve-key"] !== undefined ? { reserveKey: v["reserve-key"] } : {}),
+            ...(v.overlay !== undefined ? { overlay: v.overlay } : {}),
+            ...(v.early ? { early: true } : {}),
             ...(v.tag?.length ? { tags } : {}),
             ...(v["wait-setup"] ? { waitSetup: true } : {}),
             pair: v.pair ?? false,
@@ -1265,8 +1267,13 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       values({}) // it takes no option: one that is given is refused, not passed over
       return engine((e) => e.setup(name()))
     case "plan": {
-      const v = values({ repo: { type: "string" }, json: { type: "boolean" } }).values
-      const plan = await engine((e) => e.plan(name(), v.repo ? { repo: v.repo } : {}))
+      const v = values({ repo: { type: "string" }, overlay: { type: "string" }, json: { type: "boolean" } }).values
+      const plan = await engine((e) =>
+        e.plan(name(), {
+          ...(v.repo ? { repo: v.repo } : {}),
+          ...(v.overlay !== undefined ? { overlay: v.overlay } : {}),
+        }),
+      )
       if (v.json) {
         console.log(JSON.stringify(plan, null, 2))
         return 0
@@ -1279,6 +1286,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           ? `  image: prebuilt, ${plan.image.prebuilt}\n    ${layers ? `it lacks ${plan.image.steps.length === 1 ? "the layer" : "the layers"} ${layers} of this profile, added on top (\`${prog} image bake\` makes an image that has them)` : "it has every layer of this profile"}`
           : `  image: ${plan.image.base} + ${layers}`,
       )
+      if (plan.image.overlay !== undefined) console.log(`  overlay: ${plan.image.overlay} (async)`)
       console.log(`  environment: ${Object.keys(plan.spec.env).sort().join(", ")}`)
       console.log(`  egress headers added for: ${plan.spec.egress.map((r) => r.domain).join(", ") || "none"}`)
       console.log(`  sidecars: ${plan.spec.sidecars.map((s) => `${s.name} (${s.memoryMiB} MiB${s.identityToken ? ", own identity" : ""})`).join(", ") || "none"}`)

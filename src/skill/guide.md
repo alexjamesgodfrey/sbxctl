@@ -152,7 +152,7 @@ command fails and says which there are.
 
 | command | what it does | JSON |
 | --- | --- | --- |
-| `sbx up NAME [--repo R] [--branch B] [--snapshot ID] [--provider P] [--reserve-key KEY] [--tag KEY=VALUE]... [--wait-setup] [--pair] [--no-open]` | create it, or wake it. `R` is `owner/name` on GitHub or a git URL; without it the profile's own repo, or none. `P`, for a new one only: which of the profile's providers it is made on, when the person said; without it the profile's own. `--snapshot` boots a brand-new sandbox from an existing snapshot (where snapshots are separate images). `--reserve-key KEY` (Nitro) binds the sandbox to a reservation pool created with `--key KEY`, so it claims from that pool instead of unkeyed capacity. Each `--tag` is set on it as `sbx tag` does, new or not. `--wait-setup` waits for the setup scripts to finish and fails if one exits non-zero. Safe to run on one that is already awake | `--json`: `{ sandbox, urls }` once it is ready |
+| `sbx up NAME [--repo R] [--branch B] [--snapshot ID] [--overlay ID] [--provider P] [--reserve-key KEY] [--tag KEY=VALUE]... [--early] [--wait-setup] [--pair] [--no-open]` | create it, or wake it. `R` is `owner/name` on GitHub or a git URL; without it the profile's own repo, or none. `P`, for a new one only: which of the profile's providers it is made on, when the person said; without it the profile's own. `--snapshot` boots a brand-new sandbox from an existing snapshot (where snapshots are separate images). `--overlay ID` layers an async overlay (`sbx image bake --overlay`) onto the new sandbox in parallel with boot services (AWS Nitro), overriding `[image] overlay` and `[image.overlays]`. `--reserve-key KEY` (Nitro) binds the sandbox to a reservation pool created with `--key KEY`, so it claims from that pool instead of unkeyed capacity. Each `--tag` is set on it as `sbx tag` does, new or not. `--early` returns as soon as SSH and T3 are reachable without waiting for the overlay or boot setup to finish (cannot be combined with `--wait-setup`). `--wait-setup` waits for the setup scripts to finish and fails if one exits non-zero. Safe to run on one that is already awake | `--json`: `{ sandbox, urls }` once it is ready |
 | `sbx sleep NAME` | snapshot it and stop it | `--json`: `{ sandbox }` |
 | `sbx rm NAME [MORE...] [--force] [--keep-snapshot]` | delete it for good. Refuses while T3 lists unarchived threads in it | `--json`: `{ removed }` |
 | `sbx snapshot NAME [--ls]` | snapshot an awake sandbox without stopping it, or (`--ls`) list its current snapshot and history | `--json`: `{ sandbox, snapshotId, history }` or `{ sandbox, current, history }` |
@@ -162,7 +162,7 @@ command fails and says which there are.
 | `sbx activity NAME` | what is in use in it, and whether it would sleep now | `--json` |
 | `sbx url NAME` | where it and its published ports are reached | `--json` |
 | `sbx logs NAME [-n LINES]` | the end of its boot, T3 and network logs | text |
-| `sbx plan NAME [--repo R] [--provider P]` | what it would be made of: image, environment, boot steps. Creates nothing; NAME need not exist | `--json` |
+| `sbx plan NAME [--repo R] [--overlay ID] [--provider P]` | what it would be made of: image, environment, async overlay, boot steps. Creates nothing; NAME need not exist | `--json` |
 | `sbx run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...` | run a command in it, streaming stdout as it runs. `--cwd`: start in `DIR`. `--timeout`: seconds before giving up (default 600). `--stdin`: forward standard input | the command's output |
 | `sbx setup NAME` | upload the setup scripts as they are now and run them | |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again (T3 Code, Rex.app, the Codex app): for the person, when they ask | |
@@ -222,7 +222,7 @@ A profile's plugins add commands, listed under `pluginCommands` in `sbx commands
 | `sbx sessions ls [--repo OWNER/NAME] [--person P] [--sandbox NAME] [--harness H]`, `sbx sessions search QUERY...` (same options), `sbx sessions show ID` | sessions | what the agents in sandboxes said, kept after a sandbox sleeps or is removed, from every repo, person and sandbox the profile's store holds: list, find the ones that have every word of QUERY, read one. Nothing is woken. `--json`: `sessions` of `{ id, title, harness, sandbox, person, repo, updatedAt }`, with `branch` and `commit` (where the sandbox's repo stood when the session was stored) when known (`search` adds `snippet`; `show` is one of them with `transcript`). A transcript is what was asked and answered, without tool calls or diffs: what a session changed in the code is in git, on that branch, if it was pushed |
 | `sbx sessions restore ID NAME` | sessions | put a stored session into the awake sandbox NAME. `--json`: `how` is `resumable` (Claude Code, OpenCode: `next` is the command that goes on with it there) or `transcript` (any other harness: `next` says where its transcript now is, a file under `/var/lib/sbx/knowledge/restored/`, for a new session to read) |
 | `sbx sessions sync NAME` | sessions | store what is new in an awake sandbox now, and hand it the stored sessions of its repo (both also happen at every wake, the first at every sleep). `--json`. Inside a sandbox its own person made, those sessions are files under `/var/lib/sbx/knowledge/sessions/` and the agents there have an MCP server `sessions` (`search_sessions`, `read_session`): a new sandbox of a repo has them without a `restore` |
-| `sbx image build`, `sbx image bake [--repo R] [--branch B]` | image | `build`: build the profile's sandbox image now (its base and every plugin's layers), so that the first sandbox does not wait for it; it makes no sandbox. `bake`: an image with the repo cloned and the setup scripts already run, for new sandboxes to start from; it makes a sandbox of its own, waits for its setup, snapshots it and removes it again: minutes, and billed meanwhile. Each prints the image's id. `--json`: `{ image, provider, base, layers, seconds }`, and for a bake `repo` and `branch`. On Modal, AWS Nitro and local Docker only |
+| `sbx image build`, `sbx image bake [--repo R] [--branch B] [--overlay [--path DIR]]` | image | `build`: build the profile's sandbox image now (its base and every plugin's layers), so that the first sandbox does not wait for it; it makes no sandbox. `bake`: an image with the repo cloned and the setup scripts already run, for new sandboxes to start from; it makes a sandbox of its own, waits for its setup, snapshots it and removes it again: minutes, and billed meanwhile. With `--overlay` (AWS Nitro), archives the writable layer (or only `--path DIR`, repeatable) into a small async overlay (`nitro/overlay/...`) extracted concurrently with boot services instead of a full image snapshot. `--json`: `{ image, provider, base, layers, repo, branch, seconds }`, or for `--overlay` `{ overlay, provider, repo, branch, paths?, seconds }`. `build`/`bake` work on Modal, AWS Nitro and local Docker; `--overlay` requires AWS Nitro |
 | `sbx browse status`, `sbx browse attach NAME`, `sbx browse detach NAME`, `sbx browse context ls` | browse | which sandboxes the person's browser is lent to; lend it to one, or stop |
 | `sbx browse setup`, `sbx browse pair`, `sbx browse context add NAME`, `sbx browse context rm NAME` | browse | pair a browser with this machine. They need the person at the browser |
 
@@ -454,6 +454,25 @@ works and is slower the first time. To be rid of the wait, bake again and set th
 `image.base` changed, the old image is refused and says so: bake again, or set `image.prebuilt`
 to `''`. On a provider that has no prebuilt images (exe.dev) both `image` commands
 stop and say that; nothing is lost, sandboxes there build their image when first made.
+
+**Async overlays on AWS Nitro.** Instead of rebaking a full image per repo, a profile using AWS
+Nitro can keep one shared base image (`image.prebuilt` or `sbx reserve --warm`) and layer repo
+checkouts and setup artifacts asynchronously via `--overlay`:
+
+```sh
+sbx image bake -p work --repo acme/web --overlay --json          # { overlay: "nitro/overlay/...", ... }
+sbx image bake -p work --overlay --path /work --json             # restrict archive to --path DIR (repeatable)
+sbx profile set work image.overlay 'nitro/overlay/...'           # default overlay for new sandboxes
+# or per repo in config.toml: [profiles.work.image.overlays] "acme/web" = "nitro/overlay/..."
+sbx up web -p work --overlay 'nitro/overlay/...' --early --json  # overrides config; returns once SSH/T3 are up
+```
+
+When a sandbox boots with an overlay, Nitro schedules towards nodes that already hold the base
+image and overlay in their node cache, streams the overlay into the live filesystem in parallel
+with SSH and T3 startup, and waits for it automatically before cloning `/work` or snapshotting on
+sleep (so subsequent wakes include the overlay in the sandbox's own snapshot). Passing `--early`
+on `sbx up` returns as soon as SSH and T3 are reachable rather than waiting for overlay extraction
+and setup scripts; `--early` cannot be paired with `--wait-setup`.
 
 **Many sandboxes at once, on AWS Nitro.** When the person is about to make a batch of sandboxes
 and does not want each to wait for a node, room can be held first: `sbx reserve --count N --wait

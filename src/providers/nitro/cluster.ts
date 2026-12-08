@@ -45,7 +45,9 @@ import {
   diskOf,
   diskSnapshotId,
   instanceId,
+  overlayId,
   parseInstanceId,
+  parseOverlayId,
   parsePrebuiltId,
   parseSnapshotId,
   prebuiltImageId,
@@ -646,6 +648,25 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     return JSON.stringify({ base, ...(delta ? { delta } : {}), ...(docker ? { docker } : {}) })
   }
 
+  const buildDirectOverlayJson = async (
+    bucket: string,
+    overlay: SnapshotManifest | undefined,
+    blobCacheInfo: { readonly url: string; readonly key: string } | null,
+  ): Promise<string> => {
+    if (!overlay) return ""
+    const s3Url = aws.presignS3Get ? await aws.presignS3Get(bucket, overlay.dataKey, 300) : null
+    const cacheUrl = blobCacheInfo ? signBlobCacheUrl(blobCacheInfo, "GET", overlay.dataKey, 300) : ""
+    const cacheWarmUrl = blobCacheInfo && s3Url ? signBlobCacheUrl(blobCacheInfo, "WARM", overlay.dataKey, 300, s3Url) : ""
+    if (!cacheUrl && !s3Url) return ""
+    return JSON.stringify({
+      compression: overlay.compression,
+      sizeBytes: overlay.sizeBytes,
+      ...(cacheUrl ? { cacheUrl } : {}),
+      ...(s3Url ? { s3Url } : {}),
+      ...(cacheWarmUrl ? { cacheWarmUrl } : {}),
+    })
+  }
+
   const preferNodeAffinity = (nodeName?: string): KubeObject =>
     nodeName
       ? {
@@ -733,7 +754,15 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     bucket: string,
     lifetimeSeconds: number,
     restore?: SnapshotManifest,
-    opts?: { readonly cacheUrlOverride?: string; readonly exitPod?: string; readonly directRestoreJson?: string; readonly snapshotPodName?: string; readonly preferNode?: string },
+    opts?: {
+      readonly cacheUrlOverride?: string
+      readonly exitPod?: string
+      readonly directRestoreJson?: string
+      readonly overlay?: SnapshotManifest
+      readonly directOverlayJson?: string
+      readonly snapshotPodName?: string
+      readonly preferNode?: string
+    },
   ) => {
     const name = `${pod}-snapshot`
     const podName = opts?.snapshotPodName ?? name
@@ -798,6 +827,16 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             ...(restoreDocker ? { restore_docker: restoreDocker } : {}),
           }
         : {}),
+      ...(opts?.overlay
+        ? {
+            restore_overlay: {
+              id: opts.overlay.id,
+              data_key: opts.overlay.dataKey,
+              compression: opts.overlay.compression,
+              size_bytes: opts.overlay.sizeBytes,
+            },
+          }
+        : {}),
     }
     const restoreJson = restoreBase
       ? JSON.stringify({
@@ -812,6 +851,13 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       has_docker: Boolean(restoreDocker),
       docker_digest: restoreDocker?.digest ?? "",
     })
+    const overlayJson = opts?.overlay
+      ? JSON.stringify({
+          id: opts.overlay.id,
+          compression: opts.overlay.compression,
+          sizeBytes: opts.overlay.sizeBytes,
+        })
+      : ""
     const objects: KubeObject[] = [
       {
         apiVersion: "v1",
@@ -825,7 +871,11 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         kind: "Secret",
         metadata: meta(tokenSecret, pod, "snapshot"),
         type: "Opaque",
-        stringData: { token, ...(opts?.directRestoreJson ? { "direct-restore.json": opts.directRestoreJson } : {}) },
+        stringData: {
+          token,
+          ...(opts?.directRestoreJson ? { "direct-restore.json": opts.directRestoreJson } : {}),
+          ...(opts?.directOverlayJson ? { "direct-overlay.json": opts.directOverlayJson } : {}),
+        },
       },
       {
         apiVersion: "v1",
@@ -861,7 +911,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         }),
       },
     ]
-    return { name, podName, tokenSecret, exitId, objects, restoreJson, restoreMetaJson }
+    return { name, podName, tokenSecret, exitId, objects, restoreJson, restoreMetaJson, overlayJson }
   }
 
   /** Only the sandbox's own pod reaches the pods that hold its credentials. */
@@ -996,12 +1046,14 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const pod = k8sName(request.name)
     if (pod.length > 50) throw fail(`${request.name} is too long a name for a pod and what goes with it (50 characters)`)
     const reserveKey = request.reserveKey !== undefined ? validateReserveKey(request.reserveKey, "--reserve-key") : undefined
+    const parsedOverlay = request.overlay ? parseOverlayId(request.overlay) : null
+    if (request.overlay && !parsedOverlay) throw fail(`${request.overlay} is not an overlay of the nitro provider`)
 
     const first = "spec" in request.image
     const defaultArch = config.platform.split("/")[1]!
     const sched = schedulerClient()
 
-    const [there, bucket, directRestoreJson, sidecars, egress] = await (async () => {
+    const [there, bucket, directRestoreJson, directOverlayJson, sidecars, egress] = await (async () => {
       const thereP = k8s
         ? Promise.all([
             get("pod", pod),
@@ -1035,10 +1087,11 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const parsedPrebuilt = first && request.image.spec.prebuilt ? parsePrebuiltId(request.image.spec.prebuilt) : null
       const snapManifestP = !first && parsedSnap?.kind === "s3" ? settled(bucketP.then((b) => aws.readSnapshotManifest(b, parsedSnap.id))) : null
       const prebuiltManifestP = first && parsedPrebuilt?.kind === "s3" ? settled(bucketP.then((b) => aws.readSnapshotManifest(b, parsedPrebuilt.id))) : null
+      const overlayManifestP = parsedOverlay ? settled(bucketP.then((b) => aws.readSnapshotManifest(b, parsedOverlay))) : null
       const mainFindP =
         first && !request.image.spec.prebuilt && images.find ? settled(images.find(request.image.spec, `linux/${defaultArch}`)) : null
       const sidecarFindP = images.find ? Promise.all(spec.sidecars.map((s) => settled(images.find!(s.image, `linux/${defaultArch}`)))) : null
-      const blobCacheP = k8s && (snapManifestP || prebuiltManifestP) ? settled(loadBlobCacheInfo()) : null
+      const blobCacheP = k8s && (snapManifestP || prebuiltManifestP || overlayManifestP) ? settled(loadBlobCacheInfo()) : null
       const standbyListP =
         k8s && config.disk === "ephemeral"
           ? settled(
@@ -1119,6 +1172,15 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         restore = resolved.restore
       }
 
+      let overlay: SnapshotManifest | undefined
+      if (overlayManifestP) {
+        const oRes = await overlayManifestP
+        if (!oRes.ok) throw oRes.error
+        if (!oRes.value) throw fail(`overlay ${parsedOverlay} is gone from s3://${resolvedBucket}`)
+        if (oRes.value.kind && oRes.value.kind !== "overlay") throw fail(`snapshot ${parsedOverlay} is not an overlay (${oRes.value.kind})`)
+        overlay = oRes.value
+      }
+
       const secretResults = await secretFetchesP
       for (const res of secretResults) if (!res.ok) throw res.error
       let preCa: CaPair | undefined
@@ -1150,8 +1212,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const holdPods = holdRes?.ok ? holdRes.value : []
 
       const lifetime = request.timeoutSeconds > 0 ? request.timeoutSeconds + 600 : 0
-      const [builtDirectJson, builtSidecars, builtEgress] = await Promise.all([
+      const [builtDirectJson, builtDirectOverlayJson, builtSidecars, builtEgress] = await Promise.all([
         buildDirectRestoreJson(resolvedBucket, restore, blobCacheInfo),
+        buildDirectOverlayJson(resolvedBucket, overlay, blobCacheInfo),
         Promise.all(spec.sidecars.map((side, i) => sidecarObjects(pod, side, sidecarImages[i]!, arch, lifetime))),
         spec.egress.length ? egressObjects(pod, request, arch, lifetime, preCa) : Promise.resolve(null),
       ])
@@ -1219,7 +1282,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       })
 
       const baseSnapshotKey = restore ? (restore.base?.dataKey ?? restore.dataKey) : undefined
-      const overlayKey: string | undefined = undefined
+      const overlayKey = overlay?.dataKey
       const reportedBlobs = [baseSnapshotKey, overlayKey].filter((k): k is string => Boolean(k))
       const scheduleReq: ScheduleRequest = {
         podName: pod,
@@ -1277,6 +1340,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           image,
           arch,
           restore,
+          overlay,
           legacyDisk,
           blobCacheInfo,
           standbyPods,
@@ -1297,6 +1361,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         },
         resolvedBucket,
         builtDirectJson,
+        builtDirectOverlayJson,
         builtSidecars,
         builtEgress,
       ] as const
@@ -1308,6 +1373,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       image,
       arch,
       restore,
+      overlay,
       legacyDisk,
       blobCacheInfo,
       standbyPods,
@@ -1516,6 +1582,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           : {}),
         ...(targetNode ? { preferNode: targetNode } : {}),
         ...(directRestoreJson ? { directRestoreJson } : {}),
+        ...(overlay ? { overlay } : {}),
+        ...(directOverlayJson ? { directOverlayJson } : {}),
       })
       const next = [...sidecars.flat().map((o) => withPreferNode(o, targetNode)), ...(egress?.objects ?? []).map((o) => withPreferNode(o, targetNode)), ...snap.objects]
       const companions = next.filter((o) => o.kind === "Pod").map((o) => String(o.metadata.name))
@@ -1578,9 +1646,11 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           restoreCompression: restore?.compression ?? "",
           restoreJson: snap.restoreJson,
           restoreMetaJson: snap.restoreMetaJson,
+          overlayJson: snap.overlayJson,
           timeoutSeconds: request.timeoutSeconds,
           token: snapToken,
           directRestoreJson,
+          directOverlayJson,
           env: spec.env,
           command: request.command,
         })
@@ -1654,6 +1724,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           "restore-compression": restore?.compression ?? "",
           "restore.json": snap.restoreJson,
           "restore-meta.json": snap.restoreMetaJson,
+          "overlay.json": snap.overlayJson,
         },
       })
 
@@ -1822,6 +1893,23 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
   const snapshot = (running: Running) => runSnapshotCommand(running, false)
   const stopAndSnapshot = (running: Running) => runSnapshotCommand(running, true)
 
+  /** Capture `/work` and baked plugin state (or explicit guest paths) into an async overlay archive in S3. */
+  const snapshotOverlay = async ({ pod, boot, nodeName }: Running, options?: { readonly paths?: ReadonlyArray<string> }) => {
+    const snapId = `${pod}-${boot}-${randomBytes(4).toString("hex")}`
+    const paths = options?.paths ?? []
+    const saved = await runPodExec(
+      pod,
+      "sandbox",
+      ["bash", "/run/sbx-nitro/launch.sh", "--snapshot-overlay", snapId, ...paths],
+      { timeoutMs: 600_000, maxRetries: 2 },
+    )
+    if (saved.code !== 0) throw fail(`snapshotting overlay of ${pod}: ${lastLine(saved.stderr || saved.stdout) || `exit ${saved.code}`}`)
+    if (nodeName) {
+      await schedulerClient()?.report(clusterKey, { nodeName, blobs: [`snapshots/${snapId}.tar.zst`], releaseLease: false })
+    }
+    return overlayId(snapId)
+  }
+
   const exitSnapshot = async (id: string, waitSeconds: number): Promise<ExitSnapshot> => {
     const parsed = parseInstanceId(id)
     if (!parsed) return { none: "it is not an instance of the nitro provider" }
@@ -1889,6 +1977,11 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
   }
 
   const deleteSnapshot = async (id: string) => {
+    const parsedOverlay = parseOverlayId(id)
+    if (parsedOverlay) {
+      await aws.deleteS3Snapshot(await aws.snapshotBucket(), parsedOverlay)
+      return
+    }
     const parsed = parseSnapshotId(id)
     if (!parsed) throw fail(`${id} is not a snapshot of the nitro provider`)
     if (parsed.kind === "s3") {
@@ -2127,6 +2220,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     find,
     alive,
     snapshot,
+    snapshotOverlay,
     stopAndSnapshot,
     stop,
     removeDisk,
