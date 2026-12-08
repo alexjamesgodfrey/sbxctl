@@ -34,7 +34,7 @@ import { createInProcessRunner, directProvidersOf, profileCommands } from "./in-
 import { onPersonSettingsWritten, readPersonSettings, type Sections } from "../core/person-settings.ts"
 import { onTeamSettingsWritten, readTeamSettings, type TeamSections } from "../core/team-settings.ts"
 import { profileWithTeam, sectionsForClient } from "../core/toml.ts"
-import { startNitroSchedulerServer } from "../providers/nitro/scheduler.ts"
+import { getInProcessNitroScheduler, setInProcessNitroScheduler, startNitroSchedulerServer } from "../providers/nitro/scheduler.ts"
 
 export interface ServeOptions {
   readonly root: Root
@@ -157,6 +157,7 @@ export const serve = (options: ServeOptions) => {
   const carries = new Map<string, Carry>()
   const nitroScheduler = startNitroSchedulerServer()
   const useInProcess = options.inProcess ?? options.self === undefined
+  if (useInProcess) setInProcessNitroScheduler(nitroScheduler.registry)
   const inProcess = useInProcess
     ? createInProcessRunner({
         root,
@@ -723,6 +724,15 @@ export const serve = (options: ServeOptions) => {
   return {
     server,
     nitroScheduler,
-    stop: () => (clearInterval(wakes), unsubPerson(), unsubTeam(), carries.forEach((_carry, id) => dropCarry(id)), void inProcess?.dispose(), nitroScheduler.stop(), server.stop(true)),
+    stop: () => {
+      clearInterval(wakes)
+      unsubPerson()
+      unsubTeam()
+      carries.forEach((_carry, id) => dropCarry(id))
+      if (useInProcess && getInProcessNitroScheduler() === nitroScheduler.registry) setInProcessNitroScheduler(null)
+      void inProcess?.dispose()
+      nitroScheduler.stop()
+      server.stop(true)
+    },
   }
 }

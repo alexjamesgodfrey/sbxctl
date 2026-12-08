@@ -41,6 +41,7 @@ const { tomlRoot } = await import("../src/core/toml.ts")
 const { fileState } = await import("../src/state/file.ts")
 const { writePersonSetting } = await import("../src/core/person-settings.ts")
 const { writeTeamSetting } = await import("../src/core/team-settings.ts")
+const { getInProcessNitroScheduler } = await import("../src/providers/nitro/scheduler.ts")
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 
 // ---------------------------------------------------------------- an issuer, in this process
@@ -1305,7 +1306,7 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
     }
   })
 
-  test("Seam A: in-process control plane streams live bootEvents (keeping pair URL out of logs), and client up + urls makes 0 _records RPCs", async () => {
+  test("Seam A + B: in-process control plane wires NitroSchedulerRegistry, streams live bootEvents (keeping pair URL out of logs), and client up + urls makes 0 _records RPCs", async () => {
     const provider = fakeProvider({
       exec: (command) =>
         command.includes("cat /run/sbx/state")
@@ -1337,6 +1338,8 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
       profiles: { team: { provider: provider.definition, plugins: [netPlugin], ...SETTINGS, auth } },
     })
     const srv = serve({ root: srvRoot, host: "127.0.0.1", port: 0, say: () => {}, store: new state.Store(":memory:"), wakeEveryMs: 0 })
+    // Seam B: in-process NitroSchedulerRegistry is registered on startup.
+    expect(getInProcessNitroScheduler()).toBe(srv.nitroScheduler.registry)
 
     // Track every HTTP request hitting the control plane via a lightweight passthrough proxy.
     const recordedCalls: Array<{ readonly path: string; readonly argv?: ReadonlyArray<string> }> = []
@@ -1424,6 +1427,8 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
       delete process.env.SBX_TOKEN
       proxy.stop(true)
       srv.stop()
+      // Seam B: stopping the server clears the in-process NitroSchedulerRegistry.
+      expect(getInProcessNitroScheduler()).toBeNull()
     }
   })
 
