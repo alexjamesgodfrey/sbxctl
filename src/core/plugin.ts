@@ -35,6 +35,7 @@ export type Capability =
   | "tunnels" // provider-managed public HTTPS to a port
   | "connectTokens" // short-lived tokens that let one client through the provider's HTTPS proxy to one port
   | "images" // images built ahead of a sandbox (`buildImage`), each of which any number of sandboxes start from
+  | "overlays" // async overlays extracted on top of the base image during boot
 
 /**
  * What a profile's network can do for people and their machines. A plugin lists the ones it cannot
@@ -78,6 +79,8 @@ export interface ImageSpec {
    * `images` is ever given one, and nothing but that provider reads the text.
    */
   readonly prebuilt?: string
+  /** Provider-specific async overlay archive id (from `sbx image bake --overlay`) extracted during boot. */
+  readonly overlay?: string
 }
 
 /** Set `headers` on HTTPS requests to `domain`. `$NAME` in a value is a key of `secret`. */
@@ -515,7 +518,13 @@ export interface CommandContext extends ProfileContext {
    * provider with the capability `images`.
    */
   readonly scratch: (
-    options: { readonly image: ImageSpec; readonly repo?: string; readonly branch?: string },
+    options: {
+      readonly image: ImageSpec
+      readonly repo?: string
+      readonly branch?: string
+      readonly overlay?: boolean
+      readonly overlayPaths?: ReadonlyArray<string>
+    },
     use: (ctx: SandboxContext, instance: Instance) => Promise<void>,
   ) => Promise<{ readonly snapshot: string; readonly repo: string | null; readonly branch: string | null }>
 }
@@ -580,7 +589,11 @@ export interface SandboxPlugin {
    * or with `prebuilt` and only the steps that image lacks. Asked for every new sandbox and by
    * `sbx plan`, so it reads and changes nothing.
    */
-  readonly startFrom?: (ctx: ProfileContext, spec: ImageSpec) => Awaitable<ImageSpec>
+  readonly startFrom?: (
+    ctx: ProfileContext,
+    spec: ImageSpec,
+    target?: { readonly repo?: string | null; readonly overlay?: string },
+  ) => Awaitable<ImageSpec>
   /** Environment, egress rules, sidecars, volumes and runtime for the sandbox. */
   readonly sandbox?: (ctx: SandboxContext) => Awaitable<Partial<SandboxSpec>>
   /** Just before a boot: what to put and run inside the sandbox. May mint one-shot values. */

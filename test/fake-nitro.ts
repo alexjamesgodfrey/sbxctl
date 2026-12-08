@@ -313,40 +313,64 @@ export const fakeNitro = (): FakeNitro => {
     if (op === "exec") {
       const pod = args[args.indexOf("-i") + 1]!
       const snapIdx = args.indexOf("--snapshot")
-      const snapId = snapIdx >= 0 ? args[snapIdx + 1] ?? "" : ""
-      const command = snapIdx >= 0 ? `--snapshot ${snapId}` : (args.at(-1) ?? "")
+      const overlayIdx = args.indexOf("--snapshot-overlay")
+      const snapId = snapIdx >= 0 ? args[snapIdx + 1] ?? "" : overlayIdx >= 0 ? args[overlayIdx + 1] ?? "" : ""
+      const overlayPaths = overlayIdx >= 0 ? args.slice(overlayIdx + 2) : []
+      const command =
+        snapIdx >= 0
+          ? `--snapshot ${snapId}`
+          : overlayIdx >= 0
+            ? `--snapshot-overlay ${snapId}${overlayPaths.length ? ` ${overlayPaths.join(" ")}` : ""}`
+            : (args.at(-1) ?? "")
       const inSandbox = args.includes("--in")
       if (objects.get(key("pod", pod, ns))?.status?.phase !== "Running") return err(`pod "${pod}" is not running`)
       state.execs.push({ pod, container: flag(args, "-c") ?? "", command, inSandbox, ...(input !== undefined ? { stdin: input } : {}) })
       const done = state.onExec?.(command, input) ?? ok()
-      if (snapIdx >= 0 && done.code === 0) {
+      if ((snapIdx >= 0 || overlayIdx >= 0) && done.code === 0) {
         const snapSecret = objects.get(key("secret", `${pod}-snapshot`, ns))
         const cfg = snapSecret?.stringData?.["config.json"] ? (JSON.parse(snapSecret.stringData["config.json"]) as Record<string, any>) : null
         if (cfg) {
           const bucketMap = state.s3Buckets.get(String(cfg.bucket))
           if (bucketMap) {
             const dataKey = `snapshots/${snapId}.tar.zst`
-            const base = cfg.restore_base as { id: string; data_key: string; compression: string; size_bytes: number } | undefined
-            const isDelta = Boolean(base)
-            const sizeBytes = isDelta ? 7 : 17
-            const manifest = {
-              version: 2,
-              kind: isDelta ? "delta" : "base",
-              id: snapId,
-              image: cfg.image,
-              arch: cfg.arch,
-              compression: "zstd",
-              dataKey,
-              sizeBytes,
-              ...(isDelta && base
-                ? { base: { id: base.id, dataKey: base.data_key, compression: base.compression, sizeBytes: base.size_bytes } }
-                : {}),
-              sandbox: cfg.sandbox,
-              createdAt: new Date().toISOString(),
+            if (overlayIdx >= 0) {
+              const manifest = {
+                version: 2,
+                kind: "overlay",
+                id: snapId,
+                image: cfg.image,
+                arch: cfg.arch,
+                compression: "zstd",
+                dataKey,
+                sizeBytes: 11,
+                sandbox: cfg.sandbox,
+                createdAt: new Date().toISOString(),
+              }
+              bucketMap.set(dataKey, "fake-overlay-zst")
+              bucketMap.set(`snapshots/${snapId}.json`, JSON.stringify(manifest))
+            } else {
+              const base = cfg.restore_base as { id: string; data_key: string; compression: string; size_bytes: number } | undefined
+              const isDelta = Boolean(base)
+              const sizeBytes = isDelta ? 7 : 17
+              const manifest = {
+                version: 2,
+                kind: isDelta ? "delta" : "base",
+                id: snapId,
+                image: cfg.image,
+                arch: cfg.arch,
+                compression: "zstd",
+                dataKey,
+                sizeBytes,
+                ...(isDelta && base
+                  ? { base: { id: base.id, dataKey: base.data_key, compression: base.compression, sizeBytes: base.size_bytes } }
+                  : {}),
+                sandbox: cfg.sandbox,
+                createdAt: new Date().toISOString(),
+              }
+              if (isDelta && base) bucketMap.set(`refs/${base.id}/${snapId}`, "")
+              bucketMap.set(dataKey, isDelta ? "delta-7" : "fake-zstd-archive")
+              bucketMap.set(`snapshots/${snapId}.json`, JSON.stringify(manifest))
             }
-            if (isDelta && base) bucketMap.set(`refs/${base.id}/${snapId}`, "")
-            bucketMap.set(dataKey, isDelta ? "delta-7" : "fake-zstd-archive")
-            bucketMap.set(`snapshots/${snapId}.json`, JSON.stringify(manifest))
           }
         }
       }

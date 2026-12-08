@@ -10,8 +10,8 @@ import { join } from "node:path"
 import { Cause, Clock, Duration, Effect, Exit } from "effect"
 import type { Engine } from "../src/core/engine.ts"
 import type { CoreSettings, SandboxPlugin } from "../src/core/plugin.ts"
-import { lacking, prebuiltId, readPrebuilt } from "../src/plugins/image/id.ts"
-import { fakeProvider, type ExecScript, type FakeProvider } from "./fake-provider.ts"
+import { lacking, overlayId, prebuiltId, readOverlay, readPrebuilt } from "../src/plugins/image/id.ts"
+import { ALL_CAPABILITIES, fakeProvider, type ExecScript, type FakeProvider } from "./fake-provider.ts"
 
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-image-test-")))
 process.env.SBX_CONFIG_DIR = join(TMP, "config")
@@ -300,5 +300,118 @@ describe("a prebuilt image", () => {
     await run(engine.sleep("web"))
     await run(engine.up("web", { open: false }))
     expect("snapshot" in provider.requests.at(-1)!.image).toBe(true)
+  })
+})
+
+describe("async overlays and --early boot", () => {
+  test("overlayId formats and readOverlay validates provider/overlay/id", () => {
+    const formatted = overlayId("nitro", "nitro:overlay:ov-123")
+    expect(formatted).toBe("nitro/overlay/nitro:overlay:ov-123")
+    expect(readOverlay(formatted)).toEqual({
+      text: formatted,
+      provider: "nitro",
+      id: "nitro:overlay:ov-123",
+    })
+    expect(() => readOverlay("nitro:overlay:ov-123")).toThrow("is not an overlay id of sbx's")
+    expect(() => image({ overlay: "nitro:overlay:bad" })).toThrow("is not an overlay id of sbx's")
+    expect(() => image({ overlays: { "acme/app": "bad" } })).toThrow("is not an overlay id of sbx's")
+  })
+
+  test("sbx image bake --overlay captures overlay snapshots with optional --path filters and validates flags", async () => {
+    const noOverlayProv = fakeProvider({ name: "fake", exec: baking() })
+    const noCap = await setup([image()], noOverlayProv)
+    await expect(noCap.command("image bake", { overlay: true })).rejects.toThrow('does not support async overlays ("overlays")')
+
+    const prov = fakeProvider({ name: "fake", capabilities: [...ALL_CAPABILITIES, "overlays"], exec: baking() })
+    const { command, store } = await setup([image(), noisy("agent", "harness")], prov)
+
+    await expect(command("image bake", { path: ["/work"] })).rejects.toThrow("--path can only be used with --overlay")
+    await expect(command("image bake", { overlay: true, path: ["work/rel"] })).rejects.toThrow('--path takes an absolute path in the sandbox (such as "/work")')
+
+    const printedId = await command("image bake", { overlay: true, repo: "octocat/Hello-World", branch: "main" })
+    expect(readOverlay(printedId)).toMatchObject({ provider: "fake", id: "ov-1" })
+    expect(prov.overlayCalls).toEqual([{ instance: "sb-1" }])
+    expect(store.all()).toEqual([])
+    expect(prov.running()).toEqual([])
+
+    const pathJson = JSON.parse(await command("image bake", { overlay: true, repo: "octocat/Hello-World", branch: "main", path: ["/work", "/var/lib/sbx/baked"], json: true }))
+    expect(pathJson).toMatchObject({
+      provider: "fake",
+      repo: "https://github.com/octocat/Hello-World",
+      branch: "main",
+      paths: ["/work", "/var/lib/sbx/baked"],
+    })
+    expect(readOverlay(pathJson.overlay)).toMatchObject({ provider: "fake", id: expect.stringMatching(/^ov-\d+$/) })
+    expect(prov.overlayCalls[1]).toEqual({ instance: "sb-2", paths: ["/work", "/var/lib/sbx/baked"] })
+  })
+
+  test("resolves overlay with precedence --overlay > [image.overlays] repo match > [image] overlay", async () => {
+    const prov = fakeProvider({ name: "fake", capabilities: [...ALL_CAPABILITIES, "overlays"], exec: baking() })
+    const defOv = overlayId("fake", "nitro:overlay:default")
+    const repoOv = overlayId("fake", "nitro:overlay:repo")
+    const cliOv = overlayId("fake", "nitro:overlay:cli")
+    const otherProvOv = overlayId("nitro", "nitro:overlay:other-provider")
+
+    const { engine } = await setup(
+      [
+        image({
+          overlay: defOv,
+          overlays: {
+            "octocat/Hello-World": repoOv,
+          },
+        }),
+      ],
+      prov,
+    )
+
+    // Default overlay applies when repo has no entry.
+    expect((await run(engine.plan("a", { repo: "acme/other" }))).image.overlay).toBe("nitro:overlay:default")
+    await run(engine.up("a", { repo: "acme/other", open: false }))
+    expect(prov.requests.at(-1)!.overlay).toBe("nitro:overlay:default")
+
+    // Per-repo overlay overrides default overlay.
+    expect((await run(engine.plan("b", { repo: "https://github.com/octocat/Hello-World.git" }))).image.overlay).toBe("nitro:overlay:repo")
+    await run(engine.up("b", { repo: "octocat/Hello-World", open: false }))
+    expect(prov.requests.at(-1)!.overlay).toBe("nitro:overlay:repo")
+
+    // Explicit --overlay overrides both repo map and default.
+    expect((await run(engine.plan("c", { repo: "octocat/Hello-World", overlay: cliOv }))).image.overlay).toBe("nitro:overlay:cli")
+    await run(engine.up("c", { repo: "octocat/Hello-World", overlay: cliOv, open: false }))
+    expect(prov.requests.at(-1)!.overlay).toBe("nitro:overlay:cli")
+
+    // Mismatched provider on CLI --overlay is refused; configured overlay of another provider is skipped.
+    const mismatchMsg = await refused(engine.up("d", { overlay: otherProvOv, open: false }))
+    expect(mismatchMsg).toContain("is the nitro provider's, not fake")
+
+    const foreign = await setup([image({ overlay: otherProvOv })], prov)
+    await run(foreign.engine.up("e", { open: false }))
+    expect(foreign.provider.requests.at(-1)!.overlay).toBeUndefined()
+  })
+
+  test("sbx up --early returns on t3:ready + ssh:ready before ready and refuses --wait-setup", async () => {
+    let waitedCount = 0
+    const seenEvents: string[] = []
+    const prov = fakeProvider({
+      name: "fake",
+      capabilities: [...ALL_CAPABILITIES, "overlays"],
+      exec: (command) => {
+        if (command.includes("cat /run/sbx/state")) {
+          waitedCount++
+          return { stdout: "S:starting\nE:t3:ready\nE:ssh:ready\n" }
+        }
+        return {}
+      },
+    })
+    const fakeT3: SandboxPlugin = { ...noisy("t3", "harness"), bootEvent: (_c, _i, ev) => void seenEvents.push(`t3:${ev}`) }
+    const fakeSsh: SandboxPlugin = { ...noisy("ssh", "network"), bootEvent: (_c, _i, ev) => void seenEvents.push(`ssh:${ev}`) }
+    const { engine } = await setup([fakeSsh, fakeT3], prov)
+
+    const conflictMsg = await refused(engine.up("web", { early: true, waitSetup: true, open: false }))
+    expect(conflictMsg).toContain("--early cannot be used with --wait-setup")
+
+    await run(engine.up("web", { early: true, open: false, pair: false }))
+    expect(waitedCount).toBe(1)
+    expect(seenEvents).toEqual(expect.arrayContaining(["t3:t3:ready", "ssh:ssh:ready"]))
+    expect(told).toEqual(expect.arrayContaining(["t3 ready", "ssh ready"]))
   })
 })

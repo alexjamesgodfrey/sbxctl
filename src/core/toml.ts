@@ -205,8 +205,9 @@ export const DEFAULTS: Record<string, Section> = {
   // Images made ahead of time, off unless enabled: `sbx image build`, `sbx image bake`.
   // base: the registry image the sandbox image is built on ("" is sbxctl's own,
   // python:3.12-slim-bookworm). prebuilt: the id one of those two commands printed, which new
-  // sandboxes then start from ("" builds the image when it is first needed).
-  image: { enabled: false, base: "", prebuilt: "" },
+  // sandboxes then start from ("" builds the image when it is first needed). overlay / overlays:
+  // default or per-repo async overlay ids from `sbx image bake --overlay`.
+  image: { enabled: false, base: "", prebuilt: "", overlay: "", overlays: {} },
   // A cache that outlives sandboxes: a volume of the provider's (Modal, local Docker), mounted at
   // mount_path, that keeps what package managers downloaded (pkg_caches) and bare mirrors of the
   // repos to clone with (git_mirrors). Each person's sandboxes use a part of it of their own.
@@ -670,7 +671,16 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           return sessions({ store, person: () => person(k.person ? String(k.person) : undefined), inSandbox: c.sessions!.in_sandbox !== false })
         }),
       c.image!.enabled === true &&
-        checked("[image]", () => image({ ...(c.image!.base ? { base: String(c.image!.base) } : {}), ...(c.image!.prebuilt ? { prebuilt: String(c.image!.prebuilt) } : {}) })),
+        checked("[image]", () => {
+          if (!isTable(c.image!.overlays)) throw new Error(`overlays is a table, [image.overlays] "owner/repo" = "ID", not ${JSON.stringify(c.image!.overlays)}`)
+          const overlays = Object.fromEntries(Object.entries(c.image!.overlays).map(([repo, id]) => [repo, String(id)]))
+          return image({
+            ...(c.image!.base ? { base: String(c.image!.base) } : {}),
+            ...(c.image!.prebuilt ? { prebuilt: String(c.image!.prebuilt) } : {}),
+            ...(c.image!.overlay ? { overlay: String(c.image!.overlay) } : {}),
+            ...(Object.keys(overlays).length ? { overlays } : {}),
+          })
+        }),
       c.cache!.enabled === true &&
         checked("[cache]", () => cache({ volume: String(c.cache!.volume), mountPath: String(c.cache!.mount_path), gitMirrors: c.cache!.git_mirrors !== false, pkgCaches: c.cache!.pkg_caches !== false })),
       // Agents in the order of the first-boot layout, top to bottom.

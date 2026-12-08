@@ -4,6 +4,12 @@
 # one to the branch that was asked for. What the setup scripts made stays where it is, and the
 # setup scripts run after this as on every boot. A repo that can't be moved is left as it is.
 # On every other boot this does nothing.
+if [ -f /run/sbx-overlay/pending ]; then
+  while [ -f /run/sbx-overlay/pending ]; do sleep 0.05; done
+fi
+if [ -f /run/sbx-overlay/error ]; then
+  fail "overlay: $(cat /run/sbx-overlay/error)"
+fi
 if [ -e /var/lib/sbx/baked ]; then
   rm -f /var/lib/sbx/baked
   # As for a clone: the edge sidecar that holds the credentials may still be coming up.

@@ -419,9 +419,16 @@ export const parseInstanceId = (id: string): { readonly pod: string; readonly bo
 export const SNAPSHOT_ID_RE = /^[a-z0-9][a-z0-9-]{0,80}$/
 export const diskOf = (pod: string) => `${pod}-disk`
 export const s3SnapshotId = (id: string) => `nitro:s3:${id}`
+export const overlayId = (id: string) => `nitro:overlay:${id}`
 export const diskSnapshotId = (disk: string) => `nitro:disk:${disk}`
 export const snapshotId = s3SnapshotId
 export type ParsedSnapshotId = { readonly kind: "s3"; readonly id: string } | { readonly kind: "disk"; readonly disk: string }
+
+export const parseOverlayId = (raw: string): string | null => {
+  if (!raw.startsWith("nitro:overlay:")) return null
+  const id = raw.slice("nitro:overlay:".length)
+  return SNAPSHOT_ID_RE.test(id) ? id : null
+}
 export const parseSnapshotId = (id: string): ParsedSnapshotId | null => {
   const [provider, kind, value, ...rest] = id.split(":")
   if (provider !== "nitro" || !value || rest.length) return null
@@ -455,7 +462,7 @@ export interface SnapshotManifest {
   readonly compression: "zstd" | "gzip"
   readonly dataKey: string
   readonly sizeBytes: number
-  readonly kind?: "base" | "delta"
+  readonly kind?: "base" | "delta" | "overlay"
   /** For kind = "delta": the single base snapshot this delta sits on top of (never another delta). */
   readonly base?: SnapshotBaseRef
   readonly dockerKey?: string

@@ -1,11 +1,13 @@
 """Overlayfs snapshot layer helper for AWS Nitro Sandboxes.
 
 Python 3.12 standard library only. Handles:
-  docker-digest <dir>
-  plan          --disk DIR --meta FILE [--rebase-delta-bytes ...]
-  merge         --disk DIR --dest STAGE [--opaque-xattr trusted.overlay.opaque]
-  restore       --url URL --token-file FILE --disk DIR --restore-json FILE [...]
-  upload        --url URL --token-file FILE --id ID --compression zstd|gzip --part upper|docker [...]
+  docker-digest   <dir>
+  plan            --disk DIR --meta FILE [--rebase-delta-bytes ...]
+  merge           --disk DIR --dest STAGE [--opaque-xattr trusted.overlay.opaque]
+  stage-overlay   --disk DIR --root DIR --dest STAGE [--path DIR ...]
+  restore         --url URL --token-file FILE --disk DIR --restore-json FILE [...]
+  restore-overlay --target DIR --overlay-json FILE [--url URL] [--token-file FILE] [--direct-json FILE] [...]
+  upload          --url URL --token-file FILE --id ID --compression zstd|gzip --part upper|docker [...]
 """
 
 from __future__ import annotations
@@ -46,6 +48,61 @@ THROWAWAY_DIRS = (
     "var/lib/apt/lists",
     "var/log/journal",
 )
+
+OVERLAY_VIRTUAL_MOUNTS = (
+    "run",
+    "proc",
+    "sys",
+    "dev",
+    "sbx-disk",
+    "sbx-disk-backing",
+)
+
+OVERLAY_EXCLUDED_TREES = (
+    *OVERLAY_VIRTUAL_MOUNTS,
+    "mnt",
+    "media",
+    "var/lib/docker",
+    "var/log",
+    "var/cache/apt",
+)
+
+OVERLAY_EXCLUDED_FILES = (
+    "etc/hosts",
+    "etc/resolv.conf",
+    "etc/hostname",
+    "usr/local/share/ca-certificates/sbx-nitro-egress.crt",
+    "var/lib/sbx/sbx.env",
+    "var/lib/sbx/setup-status",
+    "var/lib/sbx/docker-running",
+    "var/lib/sbx/unshallow-pending",
+    "var/lib/sbx/served-ports",
+    "var/lib/sbx/t3-providers",
+    "var/lib/sbx/rex-agent-panes",
+)
+
+OVERLAY_EXCLUDED_PREFIXES = (
+    "var/lib/sbx/ts-",
+    "var/lib/sbx/ts2-",
+    "var/lib/sbx/project-added",
+    "var/lib/sbx/welcomed",
+)
+
+
+def _is_overlay_excluded(rel: str) -> bool:
+    """Return True if a relative path should not be baked into an async overlay archive."""
+    clean = rel.lstrip("/")
+    if not clean:
+        return False
+    if is_throwaway(clean) or _is_throwaway_tree(clean):
+        return True
+    if clean in OVERLAY_EXCLUDED_FILES:
+        return True
+    if any(clean == tree or clean.startswith(f"{tree}/") for tree in OVERLAY_EXCLUDED_TREES):
+        return True
+    if any(clean.startswith(prefix) for prefix in OVERLAY_EXCLUDED_PREFIXES):
+        return True
+    return False
 
 
 def _timing(**fields: object) -> None:
@@ -354,17 +411,29 @@ def _remove_path(path: str) -> None:
         os.unlink(path)
 
 
-def _copy_xattrs(src: str, dst: str) -> None:
+def _copy_xattrs(src: str, dst: str, *, skip_prefix: str = "") -> None:
     try:
         names = os.listxattr(src, follow_symlinks=False)
     except (OSError, AttributeError):
         return
     for name in names:
+        if skip_prefix and name.startswith(skip_prefix):
+            continue
         try:
             val = os.getxattr(src, name, follow_symlinks=False)
             os.setxattr(dst, name, val, follow_symlinks=False)
         except OSError:
             continue
+
+
+def _has_xattr_prefix(path: str, prefix: str) -> bool:
+    if not prefix:
+        return False
+    try:
+        names = os.listxattr(path, follow_symlinks=False)
+    except (OSError, AttributeError):
+        return False
+    return any(name.startswith(prefix) for name in names)
 
 
 def _apply_owner_and_mode(src_st: os.stat_result, dst: str, *, is_symlink: bool = False) -> None:
@@ -379,33 +448,38 @@ def _apply_owner_and_mode(src_st: os.stat_result, dst: str, *, is_symlink: bool 
             pass
 
 
-def _copy_entry(src: str, dst: str, st: os.stat_result) -> None:
+def _copy_entry(src: str, dst: str, st: os.stat_result, *, strip_overlay_xattrs: bool = False) -> None:
+    skip_prefix = "trusted.overlay." if strip_overlay_xattrs else ""
+    must_copy = strip_overlay_xattrs and _has_xattr_prefix(src, skip_prefix)
     mode = st.st_mode
     if stat.S_ISLNK(mode):
-        try:
-            os.link(src, dst, follow_symlinks=False)
-            return
-        except OSError:
-            os.symlink(os.readlink(src), dst)
-            _apply_owner_and_mode(st, dst, is_symlink=True)
-            _copy_xattrs(src, dst)
+        if not must_copy:
             try:
-                os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
-            except (OSError, NotImplementedError):
+                os.link(src, dst, follow_symlinks=False)
+                return
+            except OSError:
                 pass
-            return
+        os.symlink(os.readlink(src), dst)
+        _apply_owner_and_mode(st, dst, is_symlink=True)
+        _copy_xattrs(src, dst, skip_prefix=skip_prefix)
+        try:
+            os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+        except (OSError, NotImplementedError):
+            pass
+        return
 
     # Fast path: hardlink preserves content, mode, uid/gid, timestamps, device nodes, and xattrs.
-    try:
-        os.link(src, dst)
-        return
-    except OSError:
-        pass
+    if not must_copy:
+        try:
+            os.link(src, dst)
+            return
+        except OSError:
+            pass
 
     if stat.S_ISREG(mode):
         shutil.copyfile(src, dst, follow_symlinks=False)
         _apply_owner_and_mode(st, dst)
-        _copy_xattrs(src, dst)
+        _copy_xattrs(src, dst, skip_prefix=skip_prefix)
         try:
             os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
         except OSError:
@@ -413,11 +487,11 @@ def _copy_entry(src: str, dst: str, st: os.stat_result) -> None:
     elif stat.S_ISFIFO(mode):
         os.mkfifo(dst, stat.S_IMODE(mode))
         _apply_owner_and_mode(st, dst)
-        _copy_xattrs(src, dst)
+        _copy_xattrs(src, dst, skip_prefix=skip_prefix)
     elif stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
         os.mknod(dst, mode, st.st_rdev)
         _apply_owner_and_mode(st, dst)
-        _copy_xattrs(src, dst)
+        _copy_xattrs(src, dst, skip_prefix=skip_prefix)
 
 
 def merge_layers(
@@ -518,6 +592,112 @@ def merge_layers(
     return out_upper
 
 
+def stage_overlay(
+    disk: str,
+    root_dir: str,
+    dest: str,
+    paths: list[str] | None = None,
+) -> str:
+    """Stage upper changes (or explicit root paths) into dest for an async overlay archive."""
+    _clean_owned_dir(dest)
+    dir_times: dict[str, tuple[int, int]] = {}
+
+    def is_char_whiteout(st: os.stat_result) -> bool:
+        return stat.S_ISCHR(st.st_mode) and os.major(st.st_rdev) == 0 and os.minor(st.st_rdev) == 0
+
+    def is_virtual_or_throwaway(rel: str) -> bool:
+        clean = rel.lstrip("/")
+        if not clean:
+            return False
+        if is_throwaway(clean) or _is_throwaway_tree(clean):
+            return True
+        return any(clean == tree or clean.startswith(f"{tree}/") for tree in OVERLAY_VIRTUAL_MOUNTS)
+
+    def copy_tree(src_dir: str, dst_dir: str, rel_prefix: str, exclude_fn) -> None:
+        try:
+            entries = sorted(os.scandir(src_dir), key=lambda e: e.name)
+        except FileNotFoundError:
+            return
+        for entry in entries:
+            rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+            if exclude_fn(rel):
+                continue
+            src = entry.path
+            dst = os.path.join(dst_dir, entry.name)
+            try:
+                st = os.lstat(src)
+            except FileNotFoundError:
+                continue
+            if is_char_whiteout(st) or stat.S_ISSOCK(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                os.makedirs(dst, exist_ok=True)
+                _apply_owner_and_mode(st, dst)
+                _copy_xattrs(src, dst, skip_prefix="trusted.overlay.")
+                dir_times[dst] = (st.st_atime_ns, st.st_mtime_ns)
+                copy_tree(src, dst, rel, exclude_fn)
+            else:
+                _remove_path(dst)
+                _copy_entry(src, dst, st, strip_overlay_xattrs=True)
+
+    if paths:
+        for raw_path in paths:
+            stripped = raw_path.strip()
+            if not stripped.startswith("/"):
+                raise ValueError(f"overlay path must be absolute: {raw_path}")
+            norm = os.path.normpath(stripped).lstrip("/")
+            if not norm or norm == "." or norm == ".." or norm.startswith("../"):
+                raise ValueError(f"invalid overlay path: {raw_path}")
+            if any(norm == tree or norm.startswith(f"{tree}/") for tree in OVERLAY_VIRTUAL_MOUNTS):
+                raise ValueError(f"overlay path cannot target runtime mount /{norm}")
+            src = os.path.join(root_dir, norm)
+            try:
+                st = os.lstat(src)
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(f"overlay path does not exist: /{norm}") from exc
+
+            parts = [part for part in norm.split("/") if part]
+            cur_src = root_dir
+            cur_dst = dest
+            for parent in parts[:-1]:
+                cur_src = os.path.join(cur_src, parent)
+                cur_dst = os.path.join(cur_dst, parent)
+                os.makedirs(cur_dst, exist_ok=True)
+                try:
+                    p_st = os.lstat(cur_src)
+                    if stat.S_ISDIR(p_st.st_mode):
+                        _apply_owner_and_mode(p_st, cur_dst)
+                        _copy_xattrs(cur_src, cur_dst, skip_prefix="trusted.overlay.")
+                        dir_times[cur_dst] = (p_st.st_atime_ns, p_st.st_mtime_ns)
+                except OSError:
+                    pass
+
+            target_dst = os.path.join(dest, norm)
+            if is_char_whiteout(st) or stat.S_ISSOCK(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                os.makedirs(target_dst, exist_ok=True)
+                _apply_owner_and_mode(st, target_dst)
+                _copy_xattrs(src, target_dst, skip_prefix="trusted.overlay.")
+                dir_times[target_dst] = (st.st_atime_ns, st.st_mtime_ns)
+                copy_tree(src, target_dst, norm, is_virtual_or_throwaway)
+            else:
+                _remove_path(target_dst)
+                _copy_entry(src, target_dst, st, strip_overlay_xattrs=True)
+    else:
+        upper_dir = os.path.join(disk, "upper")
+        if os.path.isdir(upper_dir):
+            copy_tree(upper_dir, dest, "", _is_overlay_excluded)
+
+    for path in sorted(dir_times.keys(), key=len, reverse=True):
+        if os.path.isdir(path) and not os.path.islink(path):
+            try:
+                os.utime(path, ns=dir_times[path])
+            except OSError:
+                pass
+    return dest
+
+
 # ---------------------------------------------------------------- parallel restore
 
 
@@ -537,7 +717,7 @@ def _clean_owned_dir(owned_dir: str) -> None:
     os.makedirs(owned_dir, exist_ok=True)
 
 
-def _start_extract_pipeline(compression: str, target_dir: str) -> tuple[subprocess.Popen[bytes], subprocess.Popen[bytes]]:
+def _start_extract_pipeline(compression: str, target_dir: str, *, overlay: bool = False) -> tuple[subprocess.Popen[bytes], subprocess.Popen[bytes]]:
     os.makedirs(target_dir, exist_ok=True)
     decomp = subprocess.Popen(
         _decompress_argv(compression),
@@ -545,8 +725,12 @@ def _start_extract_pipeline(compression: str, target_dir: str) -> tuple[subproce
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+    tar_argv = ["tar", "--xattrs", "--xattrs-include=*"]
+    if overlay:
+        tar_argv.extend(["--xattrs-exclude=trusted.overlay.*", "--no-overwrite-dir", "--keep-directory-symlink"])
+    tar_argv.extend(["--numeric-owner", "-xf", "-", "-C", target_dir])
     tar_proc = subprocess.Popen(
-        ["tar", "--xattrs", "--xattrs-include=*", "--numeric-owner", "-xf", "-", "-C", target_dir],
+        tar_argv,
         stdin=decomp.stdout,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
@@ -593,6 +777,7 @@ def _stream_url_to_tar(
     read_timeout: float,
     max_retries: int,
     label: str,
+    overlay: bool = False,
 ) -> tuple[int, int, int, int]:
     """Stream GET `url` directly into decompress | tar, resuming with Range on mid-stream stall.
 
@@ -642,7 +827,7 @@ def _stream_url_to_tar(
                                 expected_len = int(cl)
                             except ValueError:
                                 expected_len = None
-                    decomp, tar_proc = _start_extract_pipeline(effective_comp, target_dir)
+                    decomp, tar_proc = _start_extract_pipeline(effective_comp, target_dir, overlay=overlay)
 
                 skip = sent if (sent > 0 and resp.status == 200) else 0
                 assert decomp is not None and decomp.stdin is not None
@@ -784,6 +969,7 @@ def _restore_url_ranged(
     connect_timeout: float,
     read_timeout: float,
     label: str,
+    overlay: bool = False,
 ) -> tuple[int, int, int, int, int]:
     """Download `url` via parallel Range requests and extract. Returns `(bytes, chunks, retries, ttfb_ms, dl_ms)`."""
     t0 = time.monotonic()
@@ -809,7 +995,7 @@ def _restore_url_ranged(
         )
         total_retries += r0
         ttfb_ms = int((time.monotonic() - t0) * 1000)
-        decomp, tar_proc = _start_extract_pipeline(compression, target_dir)
+        decomp, tar_proc = _start_extract_pipeline(compression, target_dir, overlay=overlay)
         assert decomp.stdin is not None
         try:
             decomp.stdin.write(data0)
@@ -888,6 +1074,31 @@ def _trigger_cache_warm(warm_url: str, s3_url: str) -> None:
         pass
 
 
+def _wait_sidecar_health(base_url: str, timeout: float = 60.0) -> None:
+    health_url = f"{base_url.rstrip('/')}/health"
+    scheme, host, port, _netloc, target = _url_parts(health_url)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = _open_conn(scheme, host, port, 2.0)
+            conn.request("GET", target)
+            resp = conn.getresponse()
+            resp.read()
+            if resp.status == 200:
+                return
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        time.sleep(0.1)
+    raise RuntimeError(f"snapshot sidecar did not become healthy within {timeout}s")
+
+
 def _restore_one(
     base_url: str,
     token: str,
@@ -901,6 +1112,10 @@ def _restore_one(
     range_workers: int = DEFAULT_RANGE_WORKERS,
     read_timeout: float = DEFAULT_READ_TIMEOUT,
     proxy_only: bool = False,
+    clean_on_retry: bool = True,
+    overlay: bool = False,
+    direct_spec: dict | None = None,
+    wait_sidecar: bool = False,
 ) -> None:
     os.makedirs(target_dir, exist_ok=True)
     t_total = time.monotonic()
@@ -909,18 +1124,36 @@ def _restore_one(
     cache_url: str | None = None
     cache_warm_url: str | None = None
     cache_missed = False
-    eff_comp = compression
+    eff_comp = compression or "zstd"
+    cache_attempted = False
 
-    if not proxy_only:
+    if direct_spec:
+        if isinstance(direct_spec.get("s3Url"), str) and direct_spec["s3Url"]:
+            s3_url = str(direct_spec["s3Url"])
+        if isinstance(direct_spec.get("cacheUrl"), str) and direct_spec["cacheUrl"]:
+            cache_url = str(direct_spec["cacheUrl"])
+        if isinstance(direct_spec.get("cacheWarmUrl"), str) and direct_spec["cacheWarmUrl"]:
+            cache_warm_url = str(direct_spec["cacheWarmUrl"])
+        if direct_spec.get("compression"):
+            eff_comp = str(direct_spec["compression"])
+        if direct_spec.get("sizeBytes") is not None:
+            size_bytes = int(direct_spec.get("sizeBytes") or 0)
+
+    def fetch_presign() -> None:
+        nonlocal s3_url, eff_comp, size_bytes, cache_url, cache_warm_url
+        if not base_url or proxy_only:
+            return
+        if wait_sidecar:
+            _wait_sidecar_health(base_url)
         try:
             status, info = _sidecar_json("GET", base_url, f"/presign/restore?part={part}", token, timeout=15.0)
             if status == 200 and isinstance(info.get("url"), str):
                 s3_url = str(info["url"])
-                eff_comp = str(info.get("compression") or compression or "zstd")
+                eff_comp = str(info.get("compression") or eff_comp or "zstd")
                 size_bytes = int(info.get("sizeBytes") or 0)
-                if isinstance(info.get("cacheUrl"), str):
+                if not cache_url and isinstance(info.get("cacheUrl"), str):
                     cache_url = str(info["cacheUrl"])
-                if isinstance(info.get("cacheWarmUrl"), str):
+                if not cache_warm_url and isinstance(info.get("cacheWarmUrl"), str):
                     cache_warm_url = str(info["cacheWarmUrl"])
             elif status == 404:
                 err_msg = str(info.get("error") or "")
@@ -934,8 +1167,12 @@ def _restore_one(
         except Exception:
             s3_url = None
 
+    if not direct_spec and not proxy_only and base_url:
+        fetch_presign()
+
     # Step A: Try node-local blob cache first.
     if cache_url:
+        cache_attempted = True
         try:
             b_cnt, r_cnt, ttfb_ms, dl_ms = _stream_url_to_tar(
                 cache_url,
@@ -945,6 +1182,7 @@ def _restore_one(
                 read_timeout=read_timeout,
                 max_retries=0,
                 label=f"cache:{part}",
+                overlay=overlay,
             )
             total_ms = int((time.monotonic() - t_total) * 1000)
             extract_ms = max(0, total_ms - dl_ms)
@@ -965,10 +1203,50 @@ def _restore_one(
         except HttpStatusError as e:
             if e.status == 404:
                 cache_missed = True
-            else:
+            elif clean_on_retry:
                 _clean_owned_dir(owned_dir)
         except Exception:
-            _clean_owned_dir(owned_dir)
+            if clean_on_retry:
+                _clean_owned_dir(owned_dir)
+
+    if not s3_url and not proxy_only and base_url:
+        fetch_presign()
+        if cache_url and not cache_attempted:
+            try:
+                b_cnt, r_cnt, ttfb_ms, dl_ms = _stream_url_to_tar(
+                    cache_url,
+                    eff_comp,
+                    target_dir,
+                    connect_timeout=2.0,
+                    read_timeout=read_timeout,
+                    max_retries=0,
+                    label=f"cache:{part}",
+                    overlay=overlay,
+                )
+                total_ms = int((time.monotonic() - t_total) * 1000)
+                extract_ms = max(0, total_ms - dl_ms)
+                _timing(
+                    phase="restore_part",
+                    part=part,
+                    mode="cache",
+                    comp=eff_comp,
+                    bytes=b_cnt,
+                    chunks=1,
+                    retries=r_cnt,
+                    s3_ttfb_ms=ttfb_ms,
+                    download_ms=dl_ms,
+                    extract_ms=extract_ms,
+                    total_ms=total_ms,
+                )
+                return
+            except HttpStatusError as e:
+                if e.status == 404:
+                    cache_missed = True
+                elif clean_on_retry:
+                    _clean_owned_dir(owned_dir)
+            except Exception:
+                if clean_on_retry:
+                    _clean_owned_dir(owned_dir)
 
     # Step B: Direct presigned S3 (ranged when large, single GET otherwise).
     if s3_url:
@@ -985,6 +1263,7 @@ def _restore_one(
                     connect_timeout=DEFAULT_CONNECT_TIMEOUT,
                     read_timeout=read_timeout,
                     label=f"s3:{part}",
+                    overlay=overlay,
                 )
                 mode = "presigned_range"
             else:
@@ -996,6 +1275,7 @@ def _restore_one(
                     read_timeout=read_timeout,
                     max_retries=3,
                     label=f"s3:{part}",
+                    overlay=overlay,
                 )
                 c_cnt = 1
                 mode = "presigned_single"
@@ -1020,24 +1300,32 @@ def _restore_one(
                 _trigger_cache_warm(cache_warm_url, s3_url)
             return
         except HttpStatusError as e:
-            _clean_owned_dir(owned_dir)
+            if clean_on_retry:
+                _clean_owned_dir(owned_dir)
             if e.status == 404:
                 raise RuntimeError(f"S3 restore ({part}) returned HTTP 404") from e
         except Exception:
-            _clean_owned_dir(owned_dir)
+            if clean_on_retry:
+                _clean_owned_dir(owned_dir)
+
+    if not base_url:
+        raise RuntimeError(f"restore ({part}) failed without snapshot sidecar fallback")
 
     # Step C: Proxy fallback via snapshot sidecar.
+    if wait_sidecar:
+        _wait_sidecar_health(base_url)
     t_proxy = time.monotonic()
     proxy_target = f"{base_url.rstrip('/')}/restore?part={part}"
     b_cnt, r_cnt, ttfb_ms, dl_ms = _stream_url_to_tar(
         proxy_target,
-        compression,
+        eff_comp,
         target_dir,
         headers={"X-Sbx-Snapshot-Token": token},
         connect_timeout=DEFAULT_CONNECT_TIMEOUT,
         read_timeout=read_timeout,
         max_retries=2,
         label=f"proxy:{part}",
+        overlay=overlay,
     )
     after_extract_ms = int((time.monotonic() - t_proxy) * 1000)
     extract_ms = max(0, after_extract_ms - dl_ms)
@@ -1127,6 +1415,55 @@ def restore_layers(
                     if os.path.isdir(dest_docker):
                         os.rmdir(dest_docker)
                     shutil.move(legacy_docker, dest_docker)
+
+
+def restore_overlay(
+    url: str,
+    token_file: str,
+    target_dir: str,
+    overlay_json_path: str,
+    *,
+    direct_json_path: str = "",
+    range_threshold: int = DEFAULT_RANGE_THRESHOLD,
+    range_chunk: int = DEFAULT_RANGE_CHUNK,
+    range_workers: int = DEFAULT_RANGE_WORKERS,
+    read_timeout: float = DEFAULT_READ_TIMEOUT,
+    proxy_only: bool = False,
+) -> None:
+    """Download and extract an async overlay archive onto target_dir without deleting existing files."""
+    with open(overlay_json_path, encoding="utf-8") as f:
+        spec = json.load(f)
+    compression = str(spec.get("compression") or "zstd")
+
+    direct_spec: dict | None = None
+    if direct_json_path and os.path.isfile(direct_json_path) and os.path.getsize(direct_json_path) > 0:
+        with open(direct_json_path, encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                direct_spec = loaded
+
+    token = ""
+    if token_file and os.path.isfile(token_file):
+        with open(token_file, encoding="utf-8") as f:
+            token = f.read().strip()
+
+    _restore_one(
+        url,
+        token,
+        "overlay",
+        compression,
+        target_dir,
+        target_dir,
+        range_threshold=range_threshold,
+        range_chunk=range_chunk,
+        range_workers=range_workers,
+        read_timeout=read_timeout,
+        proxy_only=proxy_only,
+        clean_on_retry=False,
+        overlay=True,
+        direct_spec=direct_spec,
+        wait_sidecar=bool(url),
+    )
 
 
 # ---------------------------------------------------------------- parallel upload
@@ -1594,6 +1931,12 @@ def main(argv: list[str] | None = None) -> int:
     p_merge.add_argument("--opaque-xattr", default="trusted.overlay.opaque")
     p_merge.add_argument("--whiteout-xattr", default="")
 
+    p_stage_overlay = sub.add_parser("stage-overlay")
+    p_stage_overlay.add_argument("--disk", required=True)
+    p_stage_overlay.add_argument("--root", required=True)
+    p_stage_overlay.add_argument("--dest", required=True)
+    p_stage_overlay.add_argument("--path", action="append", default=[])
+
     p_restore = sub.add_parser("restore")
     p_restore.add_argument("--url", required=True)
     p_restore.add_argument("--token-file", required=True)
@@ -1605,6 +1948,18 @@ def main(argv: list[str] | None = None) -> int:
     p_restore.add_argument("--range-workers", type=int, default=DEFAULT_RANGE_WORKERS)
     p_restore.add_argument("--read-timeout", type=float, default=DEFAULT_READ_TIMEOUT)
     p_restore.add_argument("--proxy-only", action="store_true")
+
+    p_restore_overlay = sub.add_parser("restore-overlay")
+    p_restore_overlay.add_argument("--url", default="")
+    p_restore_overlay.add_argument("--token-file", default="")
+    p_restore_overlay.add_argument("--target", required=True)
+    p_restore_overlay.add_argument("--overlay-json", required=True)
+    p_restore_overlay.add_argument("--direct-json", default="")
+    p_restore_overlay.add_argument("--range-threshold-bytes", type=int, default=DEFAULT_RANGE_THRESHOLD)
+    p_restore_overlay.add_argument("--range-chunk-bytes", type=int, default=DEFAULT_RANGE_CHUNK)
+    p_restore_overlay.add_argument("--range-workers", type=int, default=DEFAULT_RANGE_WORKERS)
+    p_restore_overlay.add_argument("--read-timeout", type=float, default=DEFAULT_READ_TIMEOUT)
+    p_restore_overlay.add_argument("--proxy-only", action="store_true")
 
     p_upload = sub.add_parser("upload")
     p_upload.add_argument("--url", required=True)
@@ -1649,6 +2004,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.cmd == "stage-overlay":
+        stage_overlay(args.disk, args.root, args.dest, paths=args.path or None)
+        return 0
+
     if args.cmd == "restore":
         restore_layers(
             args.url,
@@ -1656,6 +2015,21 @@ def main(argv: list[str] | None = None) -> int:
             args.disk,
             args.restore_json,
             workers=args.workers,
+            range_threshold=args.range_threshold_bytes,
+            range_chunk=args.range_chunk_bytes,
+            range_workers=args.range_workers,
+            read_timeout=args.read_timeout,
+            proxy_only=args.proxy_only,
+        )
+        return 0
+
+    if args.cmd == "restore-overlay":
+        restore_overlay(
+            args.url,
+            args.token_file,
+            args.target,
+            args.overlay_json,
+            direct_json_path=args.direct_json,
             range_threshold=args.range_threshold_bytes,
             range_chunk=args.range_chunk_bytes,
             range_workers=args.range_workers,

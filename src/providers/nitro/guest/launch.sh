@@ -243,8 +243,26 @@ _sbx_find_mkfs() {
   return 1
 }
 
+_sbx_wait_overlay() {
+  local overlay_dir="${ROOT}/run/sbx-overlay"
+  if [ -f "${overlay_dir}/pending" ]; then
+    local wait_tries=0
+    while [ -f "${overlay_dir}/pending" ]; do
+      wait_tries=$((wait_tries + 1))
+      [ "$wait_tries" -gt 12000 ] && { echo "sbx: timed out waiting for overlay restore" >&2; return 1; }
+      sleep 0.05
+    done
+  fi
+  if [ -f "${overlay_dir}/error" ]; then
+    echo "sbx: overlay failed: $(cat "${overlay_dir}/error" 2>/dev/null || true)" >&2
+    return 1
+  fi
+  return 0
+}
+
 _sbx_upload_snapshot() {
   local snap_id="$1" is_exit="${2:-0}"
+  _sbx_wait_overlay || return 1
   local url token comp exit_q=""
   local t_total_start t_step
   local sync_ms=0 plan_ms=0 merge_ms=0 upload_upper_ms=0 upload_docker_ms=0 commit_ms=0 total_ms=0
@@ -346,6 +364,76 @@ _sbx_upload_snapshot() {
   _sbx_timing "phase=snapshot id=$snap_id exit=$is_exit kind=$SBX_KIND reason=$SBX_REBASE_REASON comp=$comp sync_ms=$sync_ms plan_ms=$plan_ms merge_ms=$merge_ms upload_upper_ms=$upload_upper_ms upload_docker_ms=$upload_docker_ms commit_ms=$commit_ms total_ms=$total_ms"
 }
 
+_sbx_upload_overlay() {
+  local snap_id="$1"
+  shift
+  _sbx_wait_overlay || return 1
+  local url token comp
+  local t_total_start t_step
+  local sync_ms=0 stage_ms=0 upload_ms=0 commit_ms=0 total_ms=0
+  t_total_start=$(_sbx_now_ms)
+
+  url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
+  token=$(cat "${SNAPSHOT_DIR}/token" 2>/dev/null || true)
+  [ -n "$url" ] && [ -n "$token" ] && [ -s "${SNAPSHOT_DIR}/token" ] || { echo "sbx: snapshot sidecar config missing" >&2; return 1; }
+  local wait_tries=0
+  until _sbx_http_health "${url}/health"; do
+    wait_tries=$((wait_tries + 1))
+    [ "$wait_tries" -gt 1200 ] && { echo "sbx: snapshot sidecar did not become ready" >&2; return 1; }
+    sleep 0.05
+  done
+
+  local disk_mode
+  disk_mode=$(cat "${NITRO_DIR}/disk-mode" 2>/dev/null || echo "ebs")
+  if [ "$disk_mode" != "ephemeral" ]; then
+    t_step=$(_sbx_now_ms)
+    sync
+    sync_ms=$(( $(_sbx_now_ms) - t_step ))
+  fi
+
+  local stage="$DISK/.overlay-stage-$$"
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  local -a stage_args=(stage-overlay --disk "$DISK" --root "$ROOT" --dest "$stage")
+  local p
+  for p in "$@"; do
+    [ -n "$p" ] && stage_args+=(--path "$p")
+  done
+
+  t_step=$(_sbx_now_ms)
+  if ! python3 "${NITRO_DIR}/layer.py" "${stage_args[@]}"; then
+    rm -rf "$stage"
+    echo "sbx: staging overlay failed" >&2
+    return 1
+  fi
+  stage_ms=$(( $(_sbx_now_ms) - t_step ))
+
+  comp=$(_sbx_pick_compression)
+  t_step=$(_sbx_now_ms)
+  tar --xattrs --xattrs-include='*' --xattrs-exclude='trusted.overlay.*' --numeric-owner --warning=no-file-changed --warning=no-file-removed -cf - -C "$stage" . \
+    | _sbx_compress "$comp" \
+    | python3 "${NITRO_DIR}/layer.py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part upper
+  local rc=("${PIPESTATUS[@]}")
+  upload_ms=$(( $(_sbx_now_ms) - t_step ))
+  rm -rf "$stage"
+  local tar_rc="${rc[0]:-1}" comp_rc="${rc[1]:-1}" put_rc="${rc[2]:-1}"
+  if { [ "$tar_rc" -ne 0 ] && [ "$tar_rc" -ne 1 ]; } || [ "$comp_rc" -ne 0 ] || [ "$put_rc" -ne 0 ]; then
+    _sbx_http_post "${url}/abort?id=${snap_id}" "$token" >/dev/null 2>&1 || true
+    echo "sbx: overlay upload failed (tar=$tar_rc compress=$comp_rc upload=$put_rc)" >&2
+    return 1
+  fi
+
+  t_step=$(_sbx_now_ms)
+  if ! _sbx_http_post "${url}/commit?id=${snap_id}&kind=overlay" "$token"; then
+    _sbx_http_post "${url}/abort?id=${snap_id}" "$token" >/dev/null 2>&1 || true
+    echo "sbx: overlay commit failed" >&2
+    return 1
+  fi
+  commit_ms=$(( $(_sbx_now_ms) - t_step ))
+  total_ms=$(( $(_sbx_now_ms) - t_total_start ))
+  _sbx_timing "phase=snapshot_overlay id=$snap_id comp=$comp sync_ms=$sync_ms stage_ms=$stage_ms upload_ms=$upload_ms commit_ms=$commit_ms total_ms=$total_ms"
+}
+
 _sbx_probe_cache_health() {
   local cache_url="$1"
   local base="${cache_url%%/blobs/*}"
@@ -357,6 +445,54 @@ _sbx_probe_cache_health() {
     sleep 0.02
   done
   return 0
+}
+
+_sbx_stream_overlay_url() {
+  local mode="$1" src_url="$2" comp="$3" size_bytes="$4" target_dir="$5"
+  local t_p0 total_p_ms rc
+  t_p0=$(_sbx_now_ms)
+  mkdir -p "$target_dir"
+  curl -fsS --connect-timeout 2 --speed-limit 1 --speed-time 30 --max-time 180 "$src_url" 2>/dev/null \
+    | _sbx_decompress "$comp" \
+    | tar --xattrs --xattrs-include='*' --xattrs-exclude='trusted.overlay.*' --no-overwrite-dir --keep-directory-symlink --numeric-owner -xf - -C "$target_dir"
+  rc=("${PIPESTATUS[@]}")
+  [ "${rc[0]:-1}" -eq 0 ] && [ "${rc[1]:-1}" -eq 0 ] && [ "${rc[2]:-1}" -eq 0 ] || return 1
+  total_p_ms=$(( $(_sbx_now_ms) - t_p0 ))
+  _sbx_timing "phase=restore_part part=overlay mode=$mode comp=$comp bytes=$size_bytes chunks=1 retries=0 fast=1 total_ms=$total_p_ms"
+}
+
+_sbx_restore_overlay() {
+  local target="$1" overlay_json="$2" snap_url="${3:-}" token_file="${4:-${SNAPSHOT_DIR}/token}" layer_py="${5:-${NITRO_DIR}/layer.py}" direct_json="${6:-${SNAPSHOT_DIR}/direct-overlay.json}"
+  [ -s "$overlay_json" ] || return 0
+  if [ -s "$direct_json" ] && command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+    local c_url="" s_url="" w_url="" comp="" bytes="0"
+    IFS='|' read -r c_url s_url w_url comp bytes < <(
+      jq -r '[(.cacheUrl // ""), (.s3Url // ""), (.cacheWarmUrl // ""), (.compression // ""), ((.sizeBytes // 0) | tostring)] | join("|")' "$direct_json" 2>/dev/null || true
+    )
+    if [ "$comp" = "zstd" ] || [ "$comp" = "gzip" ]; then
+      if [ -n "$c_url" ]; then
+        _sbx_probe_cache_health "$c_url"
+        if _sbx_stream_overlay_url "cache" "$c_url" "$comp" "${bytes:-0}" "$target"; then
+          return 0
+        fi
+      fi
+      if [ -n "$s_url" ] && { [ "${bytes:-0}" -le 16777216 ] 2>/dev/null || [ -z "$snap_url" ] || [ -e "${RUN_DIR}/sbx-standby-claimed" ]; }; then
+        if [ -n "$w_url" ]; then
+          local warm_body
+          warm_body=$(jq -cn --arg u "$s_url" '{url:$u}' 2>/dev/null || true)
+          [ -n "$warm_body" ] && curl -s -X POST --connect-timeout 0.5 --max-time 2 -H "Content-Type: application/json" -d "$warm_body" "$w_url" </dev/null >/dev/null 2>&1 &
+        fi
+        if _sbx_stream_overlay_url "direct_s3" "$s_url" "$comp" "${bytes:-0}" "$target"; then
+          return 0
+        fi
+      fi
+    fi
+  fi
+  local -a args=(restore-overlay --target "$target" --overlay-json "$overlay_json")
+  [ -n "$snap_url" ] && args+=(--url "$snap_url")
+  [ -s "$token_file" ] && args+=(--token-file "$token_file")
+  [ -s "$direct_json" ] && args+=(--direct-json "$direct_json")
+  python3 "$layer_py" "${args[@]}"
 }
 
 _sbx_stream_cache_part() {
@@ -631,19 +767,20 @@ _sbx_claim() {
   chmod 600 "$claim_tmp" || { rm -f "$claim_tmp"; exit 1; }
   cat > "$claim_tmp" || { rm -f "$claim_tmp"; exit 1; }
 
-  for f in disk-mode disk-gib hosts egress-ca.crt snapshot-url exit-id restore-compression restore.json restore-meta.json timeout-seconds; do
+  for f in disk-mode disk-gib hosts egress-ca.crt snapshot-url exit-id restore-compression restore.json restore-meta.json overlay.json timeout-seconds; do
     : > "${NITRO_DIR}/${f}"
   done
   (
     umask 077
     : > "${SNAPSHOT_DIR}/token"
     : > "${SNAPSHOT_DIR}/direct-restore.json"
+    : > "${SNAPSHOT_DIR}/direct-overlay.json"
   )
 
   while IFS='|' read -r key b64; do
     [ -n "$key" ] && [ -n "$b64" ] || continue
     case "$key" in
-      token|direct-restore.json)
+      token|direct-restore.json|direct-overlay.json)
         dst="${SNAPSHOT_DIR}/${key}"
         printf '%s' "$b64" | base64 -d > "$dst"
         chmod 400 "$dst"
@@ -665,9 +802,11 @@ _sbx_claim() {
         ["restore-compression", (.restoreCompression // "")],
         ["restore.json", (.restoreJson // "")],
         ["restore-meta.json", (.restoreMetaJson // "")],
+        ["overlay.json", (.overlayJson // "")],
         ["timeout-seconds", ((.timeoutSeconds // 0) | tostring)],
         ["token", (.token // "")],
-        ["direct-restore.json", (.directRestoreJson // "")]
+        ["direct-restore.json", (.directRestoreJson // "")],
+        ["direct-overlay.json", (.directOverlayJson // "")]
       ][] | select(.[1] != "") | [.[0], (.[1] | @base64)] | join("|")
     ' "$claim_tmp"
   )
@@ -710,6 +849,15 @@ if [ "${1:-}" = "--snapshot" ]; then
   exit 0
 fi
 
+if [ "${1:-}" = "--snapshot-overlay" ]; then
+  snap_id="${2:-}"
+  [ -n "$snap_id" ] || { echo "sbx: missing overlay snapshot id" >&2; exit 1; }
+  [ -e "$READY" ] || { echo "sbx: this sandbox's filesystem was never mounted" >&2; exit 1; }
+  shift 2
+  _sbx_upload_overlay "$snap_id" "$@" || exit 1
+  exit 0
+fi
+
 if [ "${1:-}" = "--claim" ]; then
   _sbx_claim
   exit $?
@@ -718,6 +866,12 @@ fi
 if [ "${1:-}" = "--restore" ]; then
   shift
   _sbx_restore_layers "${1:?missing disk}" "${2:?missing restore.json}" "${3:-}" "${4:?missing token_file}" "${5:-${NITRO_DIR}/layer.py}" "${6:-${SNAPSHOT_DIR}/direct-restore.json}"
+  exit $?
+fi
+
+if [ "${1:-}" = "--restore-overlay" ]; then
+  shift
+  _sbx_restore_overlay "${1:?missing target}" "${2:?missing overlay.json}" "${3:-}" "${4:-${SNAPSHOT_DIR}/token}" "${5:-${NITRO_DIR}/layer.py}" "${6:-${SNAPSHOT_DIR}/direct-overlay.json}"
   exit $?
 fi
 
@@ -873,6 +1027,25 @@ fi
 if [ -s "${NITRO_DIR}/hosts" ]; then
   { grep -v '# sbx-nitro$' /etc/hosts; cat "${NITRO_DIR}/hosts"; } > "${RUN_DIR}/sbx-hosts" 2>/dev/null
   cat "${RUN_DIR}/sbx-hosts" > /etc/hosts 2>/dev/null || true
+fi
+
+if [ -s "${NITRO_DIR}/overlay.json" ]; then
+  overlay_dir="${ROOT}/run/sbx-overlay"
+  mkdir -p "$overlay_dir" || die "could not create /run/sbx-overlay"
+  rm -f "${overlay_dir}/done" "${overlay_dir}/error"
+  : > "${overlay_dir}/pending"
+  overlay_snap_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
+  (
+    err_file=$(mktemp "${TMPDIR:-/tmp}/sbx-overlay-err.XXXXXX" 2>/dev/null || echo "/tmp/sbx-overlay-err.$$")
+    if _sbx_restore_overlay "$ROOT" "${NITRO_DIR}/overlay.json" "$overlay_snap_url" "${SNAPSHOT_DIR}/token" "${NITRO_DIR}/layer.py" "${SNAPSHOT_DIR}/direct-overlay.json" 2>"$err_file"; then
+      : > "${overlay_dir}/done"
+    else
+      msg=$(grep -v '^sbx-timing:' "$err_file" 2>/dev/null | tail -n1 | tr -d '\r')
+      printf '%s\n' "${msg:-overlay restore failed}" > "${overlay_dir}/error"
+    fi
+    grep '^sbx-timing:' "$err_file" >&2 || true
+    rm -f "$err_file" "${overlay_dir}/pending"
+  ) </dev/null >/dev/null &
 fi
 
 overlay_ms=$(( $(_sbx_now_ms) - t_overlay ))
