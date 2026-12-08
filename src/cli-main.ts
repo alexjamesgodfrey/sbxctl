@@ -33,7 +33,7 @@ export interface CliParsed {
   rest: string[]
 }
 
-const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect", "wake", "tag"])
+const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "snapshot", "restore", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect", "wake", "tag"])
 
 /**
  * Keep a config file as it was, beside it, before it is changed. Never over a copy that is
@@ -96,7 +96,7 @@ const addedCommands = (profile: ProfileConfig) => [
 ]
 
 /** The first positional argument, skipping options and the values of those that take one. */
-const VALUE_OPTIONS = new Set(["--repo", "--branch", "-n", "--cron", "--tz", "--at", "--rm", "--tag", "--cwd", "--timeout"])
+const VALUE_OPTIONS = new Set(["--repo", "--branch", "--snapshot", "-n", "--cron", "--tz", "--at", "--rm", "--tag", "--cwd", "--timeout"])
 const firstPositional = (args: ReadonlyArray<string>): string | undefined => {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
@@ -432,6 +432,13 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       if (kept?.expiresAt) console.log(`  this machine's sign-in ${kept.renews ? "renews itself; the token it has now ends" : "ends"} ${new Date(kept.expiresAt * 1000).toISOString()}`)
     }
     return 0
+  }
+
+  // Long-lived JSON-RPC bridge over stdio, used by SDKs (e.g. Python). Config loads lazily per request.
+  if (command === "bridge") {
+    const given = values({ stdio: { type: "boolean" } })
+    if (given.positionals.length) throw fail(`usage: ${prog} bridge [--stdio]`)
+    return await (await import("./bridge.ts")).runBridge()
   }
 
   let root: Root
@@ -999,7 +1006,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       return 0
     }
     case "up": {
-      const v = values({ repo: { type: "string" }, branch: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string" }, branch: { type: "string" }, snapshot: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
       let tags: Record<string, string> = {}
       try {
         tags = Object.fromEntries((v.tag ?? []).map(parseTag))
@@ -1011,6 +1018,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           e.up(name(), {
             ...(v.repo ? { repo: v.repo } : {}),
             ...(v.branch ? { branch: v.branch } : {}),
+            ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
             ...(v.tag?.length ? { tags } : {}),
             ...(v["wait-setup"] ? { waitSetup: true } : {}),
             pair: v.pair ?? false,
@@ -1032,6 +1040,49 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       if (!v.positionals.length) throw fail(`usage: ${prog} rm NAME [MORE...]`)
       await quietly(v.values.json, () => engineEach(v.positionals, (e, n) => e.rm(n, { force: v.values.force ?? false, keepSnapshot: v.values["keep-snapshot"] ?? false })))
       if (v.values.json) printJson({ removed: v.positionals })
+      return 0
+    }
+    case "snapshot": {
+      const given = values({ ls: { type: "boolean" }, json: { type: "boolean" } })
+      const v = given.values
+      const [sandboxName, extra] = given.positionals
+      if (!sandboxName || extra !== undefined) throw fail(`usage: ${prog} snapshot NAME [--ls] [--json]`)
+      if (v.ls) {
+        const listed = await engine((e) => e.snapshots(sandboxName))
+        if (v.json) printJson(listed)
+        else {
+          console.log(`${listed.sandbox}: current ${listed.current ?? "none"}`)
+          if (listed.history.length) console.log(`  history: ${listed.history.join(", ")}`)
+        }
+        return 0
+      }
+      const took = await quietly(v.json, () => engine((e) => e.snapshot(sandboxName)))
+      if (v.json) printJson(took)
+      else console.log(took.snapshotId)
+      return 0
+    }
+    case "restore": {
+      const given = values({ "no-wake": { type: "boolean" }, "wait-setup": { type: "boolean" }, json: { type: "boolean" } })
+      const v = given.values
+      const [sandboxName, snapshotId, extra] = given.positionals
+      if (!sandboxName || extra !== undefined) throw fail(`usage: ${prog} restore NAME [SNAPSHOT] [--no-wake] [--wait-setup] [--json]`)
+      const wake = !v["no-wake"]
+      const restored = await quietly(v.json, () =>
+        engine((e) =>
+          e.restore(sandboxName, {
+            ...(snapshotId !== undefined ? { snapshotId } : {}),
+            wake,
+            ...(v["wait-setup"] ? { waitSetup: true } : {}),
+          }),
+        ),
+      )
+      if (v.json) {
+        printJson({
+          sandbox: sandboxReport(store.get(sandboxName)!),
+          snapshotId: restored.snapshotId,
+          urls: restored.status === "awake" ? addresses(await engine((e) => e.urls(sandboxName), providerFor(sandboxName))) : [],
+        })
+      }
       return 0
     }
     case "pair": {

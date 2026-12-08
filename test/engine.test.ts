@@ -747,7 +747,11 @@ describe("hooks", () => {
 
     expect(store.get("api")!.plugins).toMatchObject({ one: { boots: 2, oneWas: "here" }, two: { boots: 2, twoWas: "here" } })
     // Next to the plugins' own: the engine's note of the provider the sandbox was made with.
-    expect(store.get("web")!.plugins).toEqual({ core: { provider: "fake" }, one: { boots: 1, oneWas: "here" }, two: { boots: 1, twoWas: "here" } })
+    expect(store.get("web")!.plugins).toEqual({
+      core: { provider: "fake", resources: { cpu: 2, memory_mb: 4096 } },
+      one: { boots: 1, oneWas: "here" },
+      two: { boots: 1, twoWas: "here" },
+    })
     // On api's second boot each plugin found what it had left, and nothing of the other's.
     expect(seen.filter((s) => s.sandbox === "api" && !s.planning)).toEqual([
       { id: "one", sandbox: "api", planning: false },
@@ -1579,5 +1583,87 @@ describe("setup scripts in the profile's directory", () => {
     expect(await refused(engine.setup("api"))).toBe(`no setup script applies to api: create your own ${EMPTY_DIR}/setup.sh (every sandbox) or ${EMPTY_DIR}/repos/api/setup.sh (that repo)`)
     // A profile of your own lets no repo run a script by itself.
     expect(envFile(provider)).toContain("SBX_OWN_SETUP=''")
+  })
+})
+
+describe("snapshot, restore, fork, exec and readLogs", () => {
+  test("snapshot takes a live snapshot without stopping, snapshots lists it, and restore wakes from an older one", async () => {
+    const provider = fakeProvider()
+    const { engine, store } = await setup([], { provider, settings: { keepSnapshots: 3 } })
+    await run(engine.up("api"))
+    const snap1 = await run(engine.snapshot("api"))
+    expect(snap1.snapshotId).toBe("im-1")
+    expect(store.get("api")!.status).toBe("awake")
+    expect(provider.instance(store.get("api")!.instanceId)!.running).toBe(true)
+
+    const snap2 = await run(engine.snapshot("api"))
+    expect(snap2.snapshotId).toBe("im-2")
+    expect(snap2.history).toEqual(["im-1"])
+    expect(await run(engine.snapshots("api"))).toEqual({ sandbox: "api", current: "im-2", history: ["im-1"] })
+
+    // Restore back to im-1 while awake: terminates sb-1 and wakes sb-2 on im-1
+    const restored = await run(engine.restore("api", { snapshotId: "im-1" }))
+    expect(restored).toEqual({ sandbox: "api", snapshotId: "im-1", status: "awake" })
+    expect(provider.instance("sb-1")!.running).toBe(false)
+    expect(provider.requests[1]!.image).toEqual({ snapshot: "im-1" })
+    expect(store.get("api")!.snapshotId).toBe("im-1")
+    expect(store.get("api")!.snapshotHistory).toEqual(["im-2"])
+
+    // Restore with wake: false leaves it asleep at the chosen snapshot
+    const paused = await run(engine.restore("api", { snapshotId: "im-2", wake: false }))
+    expect(paused).toEqual({ sandbox: "api", snapshotId: "im-2", status: "asleep" })
+    expect(store.get("api")!.snapshotId).toBe("im-2")
+    expect(store.get("api")!.snapshotHistory).toEqual(["im-1"])
+  })
+
+  test("up --snapshot forks a new sandbox and protects shared snapshots from deletion until last user is removed", async () => {
+    const provider = fakeProvider()
+    const { engine, store } = await setup([], { provider, settings: { keepSnapshots: 1 } })
+    await run(engine.up("base"))
+    const snap = await run(engine.snapshot("base"))
+    expect(snap.snapshotId).toBe("im-1")
+
+    await run(engine.up("forked", { snapshot: snap.snapshotId }))
+    expect(provider.requests[1]!.image).toEqual({ snapshot: "im-1" })
+    expect(store.get("forked")!.snapshotId).toBe("im-1")
+
+    // Putting base to sleep creates a new snapshot im-3 (`prune` with keepSnapshots=1 wants to delete im-1),
+    // OR removing base should keep im-1 alive because forked still uses im-1.
+    await run(engine.sleep("base"))
+    expect(provider.deletedSnapshots).not.toContain("im-1")
+
+    await run(engine.rm("base", { force: true }))
+    expect(provider.deletedSnapshots).not.toContain("im-1")
+
+    // Removing the last user deletes im-1
+    await run(engine.rm("forked", { force: true }))
+    expect(provider.deletedSnapshots).toContain("im-1")
+  })
+
+  test("restore and up --snapshot refuse single-disk providers cleanly", async () => {
+    const singleDisk = fakeProvider({ name: "nitro" })
+    const { engine } = await setup([], { provider: singleDisk })
+    await run(engine.up("box"))
+    const snap = await run(engine.snapshot("box"))
+    expect(await refused(engine.restore("box", { snapshotId: snap.snapshotId }))).toContain("nitro keeps one disk per sandbox")
+    expect(await refused(engine.up("other", { snapshot: snap.snapshotId }))).toContain("nitro keeps one disk per sandbox")
+  })
+
+  test("exec, readLogs, and runSetup return structured results without printing directly", async () => {
+    const provider = fakeProvider()
+    provider.exec = (command) => {
+      if (command.startsWith("cd '/work/app'")) return { code: 0, stdout: "hi\n", stderr: "err\n" }
+      if (command.startsWith("tail -n 10")) return { code: 0, stdout: "boot-ok\n" }
+      if (command === "/run/sbx/run-setup.sh") return { code: 0, stdout: "done\n" }
+      if (command.startsWith("awk ")) return { code: 0, stdout: "setup-log\n" }
+    }
+    const { engine } = await setup([], { provider })
+    await run(engine.up("api"))
+    printed.length = 0
+    const res = await run(engine.exec("api", "pwd", { cwd: "/work/app" }))
+    expect(res).toEqual({ code: 0, stdout: "hi\n", stderr: "err\n" })
+    expect(printed).toEqual([])
+    expect(await run(engine.readLogs("api", 10))).toBe("boot-ok\n")
+    expect(await run(engine.runSetup("api"))).toEqual({ code: 0, log: "setup-log" })
   })
 })

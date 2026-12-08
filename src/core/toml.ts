@@ -17,6 +17,7 @@ import { exe } from "../providers/exe/index.ts"
 import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
 import { localStore } from "../knowledge/local.ts"
+import { modalVolumeStore } from "../knowledge/modal.ts"
 import { person } from "../knowledge/person.ts"
 import { s3Store } from "../knowledge/s3.ts"
 import { onePassword } from "../secrets/onepassword.ts"
@@ -192,8 +193,10 @@ export const DEFAULTS: Record<string, Section> = {
   // The knowledge store: where a profile keeps what should outlast its sandboxes, by repo and
   // by person. backend "local": a directory on this machine (path; "" is <state dir>/knowledge).
   // backend "s3": a bucket a team shares (bucket, region, aws_profile; made once by
-  // infra/knowledge). person: who you are in it; "" is the GitHub name `gh` is signed in with.
-  knowledge: { backend: "local", path: "", bucket: "", region: "us-west-2", aws_profile: "", person: "" },
+  // infra/knowledge). backend "modal": a Modal Volume v2 in [modal]'s workspace and environment
+  // (volume, created on first use). person: who you are in it; "" is the GitHub name `gh` is
+  // signed in with.
+  knowledge: { backend: "local", path: "", bucket: "", region: "us-west-2", aws_profile: "", volume: "sbx-knowledge", person: "" },
   // The agents' sessions (T3's threads, Claude Code's, Codex's, OpenCode's, Antigravity's) are
   // kept in the knowledge store when a sandbox sleeps and wakes: `sbx sessions ls`, `search`,
   // `show`, `restore`. in_sandbox: a sandbox you made is handed what is stored about its repo.
@@ -588,11 +591,23 @@ export const profileInput = (name: string, c: Record<string, Section>): ProfileI
       c.sessions!.enabled === true &&
         checked("[knowledge]", () => {
           const k = c.knowledge!
-          if (k.backend !== "local" && k.backend !== "s3") throw new Error(`backend is "local" (a directory on this machine) or "s3" (a bucket), not ${JSON.stringify(k.backend)}`)
+          if (k.backend !== "local" && k.backend !== "s3" && k.backend !== "modal") {
+            throw new Error(`backend is "local" (a directory on this machine), "s3" (a bucket) or "modal" (a Modal Volume), not ${JSON.stringify(k.backend)}`)
+          }
           const store =
             k.backend === "s3"
               ? s3Store({ bucket: String(k.bucket ?? ""), region: String(k.region || "us-west-2"), ...(k.aws_profile ? { profile: String(k.aws_profile) } : {}) })
-              : localStore(k.path ? { path: String(k.path) } : {})
+              : k.backend === "modal"
+                ? (() => {
+                    if (!hasModal) throw new Error(`backend = "modal" keeps its volume in the Modal workspace of [modal], which this profile has no credentials for: [profiles.${name}.modal] profile = "..." or secret = "..."`)
+                    return modalVolumeStore({
+                      volume: String(k.volume ?? "sbx-knowledge"),
+                      ...(m.profile ? { profile: m.profile } : { secret: { from: secretProvider(), name: m.secret } }),
+                      ...(m.workspace ? { workspace: m.workspace } : {}),
+                      environment: m.environment,
+                    })
+                  })()
+                : localStore(k.path ? { path: String(k.path) } : {})
           return sessions({ store, person: () => person(k.person ? String(k.person) : undefined), inSandbox: c.sessions!.in_sandbox !== false })
         }),
       c.image!.enabled === true &&

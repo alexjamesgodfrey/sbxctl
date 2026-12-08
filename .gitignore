@@ -6,3 +6,9 @@ __pycache__/
 node_modules
 dist/
 .vercel/
+*.egg-info/
+.pytest_cache/
+sdk/python/build/
+sdk/python/dist/
+sdk/python/src/sbxctl/_bin/sbx
+sdk/python/src/sbxctl/_bin/sbx.exe

@@ -65,9 +65,11 @@ const command = (group: Group, effect: CommandInfo["effect"], json: CommandInfo[
 }
 
 export const COMMANDS: ReadonlyArray<CommandInfo> = [
-  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P) or wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
+  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--snapshot ID] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P; --snapshot forks from an existing snapshot) or wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
   command("sandboxes", "change", "flag", "sleep NAME [--json]", "snapshot and stop"),
   command("sandboxes", "change", "flag", "rm NAME [MORE...] [--force] [--keep-snapshot] [--json]", "delete sandboxes and what they registered"),
+  command("sandboxes", "change", "flag", "snapshot NAME [--ls] [--json]", "snapshot a running sandbox without stopping it, or (--ls) list its snapshots"),
+  command("sandboxes", "change", "flag", "restore NAME [SNAPSHOT] [--no-wake] [--wait-setup] [--json]", "restore a sandbox to a snapshot (default: its current snapshot) and wake it unless --no-wake"),
   command("sandboxes", "read", "flag", "ls [--tag KEY[=VALUE]] [--local] [--json]", "all sandboxes, every profile (shared ones: everyone's); with --tag only those that have the tag KEY, or have it as VALUE (several: all of them)"),
   command("sandboxes", "read", "flag", "inspect NAME [--json]", "what runs in it: boot state, last setup run, T3 threads, containers"),
   command("sandboxes", "read", "flag", "activity NAME [--json]", "what is in use in it, and whether it would sleep"),
@@ -114,6 +116,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("agents", "change", "flag", "skill remove [--agent A] [--project] [--dry-run] [--json]", "take the skill out again"),
   command("agents", "read", "flag", "commands [--json]", "every command, with those of the profile's plugins"),
   command("agents", "read", "flag", "version [--json]", "which sbxctl this is"),
+  command("agents", "serve", "no", "bridge [--stdio]", "serve JSON-RPC 2.0 over stdin and stdout for programmatic SDK clients"),
 
   command("elsewhere", "change", "flag", "update [--version V] [--dry-run] [--json]", "update sbx itself to the latest release (or V), where the install script put it"),
   command("elsewhere", "change", "flag", "uninstall [--dry-run] [--json]", "take sbx off this machine, as the install script put it there; your configuration and sandboxes stay"),

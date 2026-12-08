@@ -535,7 +535,7 @@ where the harness finds it and prints how to go on (`src/plugins/claude/guest/se
 
 The `sessions` plugin runs every source and writes the profile's knowledge store, which is not a plugin:
 like a secret provider it is one object a profile has (`KnowledgeStore`: `list`, `get`, `put`; built in,
-`localStore` and `s3Store`), handed to the plugins that keep things in it. Its layout
+`localStore`, `s3Store` and `modalVolumeStore`), handed to the plugins that keep things in it. Its layout
 (`v1/repos/<owner>/<name>/people/<person>/<folder>/…`, in [src/core/knowledge.ts](../src/core/knowledge.ts))
 is what another plugin with a folder of its own writes next to `sessions/`.
 
