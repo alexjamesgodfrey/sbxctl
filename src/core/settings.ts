@@ -132,6 +132,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "s3.enabled": "S3 Connect: each sandbox's T3 server is linked to its maker's S3 Code account, so that it shows up on their phone and other devices with nothing paired; needs [t3]. It links where the profile's credentials are: on its control plane",
   "s3.relay_url": "the S3 Connect relay's https address",
   "s3.secret": "the provider secret with the relay's link secret, as the field S3_LINK_SECRET (a team secret: `sbx secret set NAME --team`)",
+  "s3.account": "your S3 Code account, the email you are signed in to S3 Connect with, where it is not the one you signed in to the control plane with (yours; S3 Code keeps it for you when you are signed in to both)",
   "s3.accounts": "a person's S3 Code account by their name in sandboxes, [s3.accounts] ada = \"ada@example.com\", where it is not the email they signed in to the control plane with",
   "t3.enabled": "a T3 server in sandboxes",
   "t3.app": "false: leave T3 Code on this machine alone (no pairing); sandboxes keep their T3 server (yours, per machine)",
