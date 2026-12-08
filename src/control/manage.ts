@@ -1,0 +1,323 @@
+/**
+ * Profiles and people made on a control plane (core/stored-profiles.ts): the commands that do it,
+ * in their two halves.
+ *
+ *   - served: what the `sbx` a control plane starts for one request does, as the person who asked
+ *     (`profile add`, `profile rm`, `profile set` of a profile made there, `team ...`). It reads
+ *     and writes where the control plane keeps them, and says what it did as a JSON document.
+ *   - client: what a person's machine does with the same commands: finds the control plane it is
+ *     signed in to and runs them there (`--control`, `team`).
+ */
+import { readFileSync } from "node:fs"
+import { parse, stringify } from "smol-toml"
+import { personOf } from "../core/auth.ts"
+import type { Root } from "../core/config.ts"
+import { PROFILE_RE } from "../core/config.ts"
+import { say } from "../core/host.ts"
+import { fail } from "../core/provider.ts"
+import { PROFILE_KEYS, isSetting, SETTABLE } from "../core/settings.ts"
+import type { StateProvider } from "../core/state-provider.ts"
+import {
+  DEFAULTS_PROFILE,
+  deleteStoredProfile,
+  EMAIL_RE,
+  logProfileChange,
+  PERSON_RE,
+  readStoredProfile,
+  readTeam,
+  sectionsRefusal,
+  settingsIn,
+  storedRefusal,
+  writeStoredProfile,
+  writeTeam,
+  type ProfileSections,
+  type TeamMember,
+} from "../core/stored-profiles.ts"
+import { teamKey, withTeamValue } from "../core/team-settings.ts"
+import { catalogStateOf, profileWithTeam, todaysName } from "../core/toml.ts"
+
+const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2))
+const isTable = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
+const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
+
+const merge = (base: Record<string, unknown>, over: Record<string, unknown>): Record<string, unknown> => {
+  const out: Record<string, unknown> = structuredClone(base)
+  for (const [key, value] of Object.entries(over)) out[key] = isTable(value) && isTable(out[key]) ? merge(out[key] as Record<string, unknown>, value) : structuredClone(value)
+  return out
+}
+
+/** A profile's sections as given: JSON (an object), else TOML. */
+export const parseSections = (given: string): ProfileSections => {
+  const trimmed = given.trim()
+  if (!trimmed) return {}
+  let parsed: unknown
+  try {
+    parsed = trimmed.startsWith("{") ? JSON.parse(trimmed) : parse(trimmed)
+  } catch (cause) {
+    throw fail(`--settings is a profile's sections, as TOML ([sandbox]\nrepo = "acme/app") or as JSON ({"sandbox": {"repo": "acme/app"}}): ${text(cause).split("\n")[0]}`)
+  }
+  if (!isTable(parsed)) throw fail("--settings is a profile's sections: a table of tables")
+  // Written as a whole [profiles.NAME] table: what is in it.
+  return parsed
+}
+
+/** A value as `sbx profile set` takes it: TOML (false, 16384, "x", ["a"]), else the text as a string. */
+export const valueOf = (given: string): unknown => {
+  try {
+    return (parse(`v = ${given}`) as { v: unknown }).v
+  } catch {
+    return given
+  }
+}
+
+/** `--set SECTION.KEY=VALUE`, each, into the sections. */
+export const withSets = (sections: ProfileSections, sets: ReadonlyArray<string>): ProfileSections => {
+  let out = sections
+  for (const one of sets) {
+    const at = one.indexOf("=")
+    const key = at > 0 ? todaysName(one.slice(0, at).trim()) : ""
+    if (!/^[\w-]+(\.[\w-]+)?$/.test(key)) throw fail(`--set is SECTION.KEY=VALUE (sandbox.cpu=8, sandbox.repo=acme/app), not ${JSON.stringify(one)}`)
+    out = withTeamValue(out, key, valueOf(one.slice(at + 1)))
+  }
+  return out
+}
+
+// ---------------------------------------------------------------- served: on the control plane
+
+interface Asker {
+  readonly person: string
+  readonly admin: boolean
+}
+
+const asker = (): Asker => ({ person: process.env.SBX_USER ?? "", admin: process.env.SBX_PERSON_ADMIN === "1" })
+
+/** Where this control plane keeps what is made on it. */
+const catalogOf = (root: Root): StateProvider => {
+  if (!root.toml || !root.path.endsWith(".toml")) throw fail("this control plane's configuration is code, so profiles and people are not made on it: add them to the code")
+  let state: StateProvider | undefined
+  try {
+    state = catalogStateOf(root.toml, root.path)
+  } catch (cause) {
+    throw fail(`its [defaults] do not resolve, so nothing can be kept: ${text(cause)}`)
+  }
+  if (!state) throw fail(`this control plane keeps nothing of its own: its config (${root.path}) has no [defaults.state], where profiles and people made on it would be kept`)
+  return state
+}
+
+/** The file's own profile, as it is in the file itself (not one made here). */
+const ownFile = (root: Root): Record<string, any> => parse(readFileSync(root.path, "utf8")) as Record<string, any>
+
+/** Why these sections are no profile: an unknown setting, or one that does not resolve. Says nothing when they are one. */
+const checkSections = (root: Root, name: string, sections: ProfileSections) => {
+  for (const setting of settingsIn(sections)) {
+    const [section, key] = setting.includes(".") ? [setting.slice(0, setting.indexOf(".")), setting.slice(setting.indexOf(".") + 1)] : ["", setting]
+    if (!isSetting(section, key)) throw fail(`there is no setting ${setting}: \`sbx profile settings NAME\` lists them (\`sbx skill show config\` says what each does)`)
+  }
+  try {
+    profileWithTeam({ ...root.toml, profiles: { ...(root.toml?.profiles ?? {}), [name]: sections } }, name, {}, root.path)
+  } catch (cause) {
+    throw fail(`${name} would not be a profile that works, so it was not kept: ${text(cause).replace(new RegExp(`^profile ${name}: `), "")}`)
+  }
+}
+
+export interface AddGiven {
+  readonly name: string
+  readonly provider?: string
+  readonly repo?: string
+  readonly like?: string
+  readonly set: ReadonlyArray<string>
+  readonly settings?: string
+  readonly dryRun: boolean
+  readonly json: boolean
+}
+
+/** `profile add` as a control plane runs it: a profile for everyone there, kept there. */
+export const addServed = async (root: Root, given: AddGiven): Promise<number> => {
+  const who = asker()
+  const state = catalogOf(root)
+  const { name } = given
+  if (!PROFILE_RE.test(name) || name === DEFAULTS_PROFILE) throw fail(`"${name}" is not a name a profile can have here: lowercase letters, digits and dashes, starting with a letter, 20 at most${name === DEFAULTS_PROFILE ? ` (and not "${DEFAULTS_PROFILE}")` : ""}`)
+  if (root.names.includes(name)) throw fail(`there is a profile called ${name} already: choose another name (\`sbx profile ls\`), or change it with \`sbx profile set ${name} SECTION.KEY VALUE\``)
+  let sections: ProfileSections = {}
+  if (given.like !== undefined) {
+    if (!root.names.includes(given.like)) throw fail(`--like ${given.like}: there is no profile called ${given.like} here (\`sbx profile ls\`)`)
+    sections = structuredClone((root.toml?.profiles?.[given.like] ?? {}) as ProfileSections)
+  }
+  if (given.settings !== undefined) sections = merge(sections, parseSections(given.settings))
+  sections = withSets(sections, given.set)
+  if (given.provider !== undefined) {
+    if (!["modal", "exe", "nitro"].includes(given.provider)) throw fail(`--provider is modal, exe or nitro, not ${JSON.stringify(given.provider)}`)
+    sections.provider = given.provider
+  }
+  if (given.repo !== undefined) sections = withTeamValue(sections, "sandbox.repo", given.repo)
+  const refused = sectionsRefusal(sections, who.admin)
+  if (refused) throw fail(`${name} was not made: ${refused}`)
+  checkSections(root, name, sections)
+  const at = new Date().toISOString()
+  if (!given.dryRun) {
+    if (!(await writeStoredProfile(state, name, { sections, by: who.person, at }, { create: true }))) throw fail(`someone made a profile called ${name} just now: choose another name`)
+    await logProfileChange(state, name, { person: who.person, setting: "(made)", before: null, after: sections })
+  }
+  say(`${given.dryRun ? "would make" : "made"} ${name} on the control plane, for everyone who signs in to it${settingsIn(sections).length ? ` (${settingsIn(sections).join(", ")})` : " (its [defaults] alone)"}`)
+  if (!given.dryRun) say(`next: \`sbx up NAME -p ${name}\`; \`sbx profile settings ${name}\` says what it is`)
+  if (given.json) printJson({ profile: name, made: !given.dryRun, dryRun: given.dryRun, by: who.person, at, sections, kept: "control plane" })
+  return 0
+}
+
+/** The profile made here, and whether the one who asked may change it; fails when it is not one. */
+const madeHere = async (root: Root, state: StateProvider, name: string, doing: string) => {
+  const stored = await readStoredProfile(state, name)
+  if (!stored) {
+    if (root.names.includes(name)) throw fail(`${name} is in the control plane's config file, not made on it: only that file ${doing} it`)
+    throw fail(`there is no profile called ${name} (\`sbx profile ls\`)`)
+  }
+  const who = asker()
+  if (!who.admin && stored.by !== who.person) throw fail(`${name} was made by ${stored.by}: only they or an admin of the control plane ${doing} it`)
+  return stored
+}
+
+/** `profile rm` as a control plane runs it: one made there, once it has no sandboxes. */
+export const rmServed = async (root: Root, name: string, sandboxes: () => Promise<ReadonlyArray<string>>, json: boolean): Promise<number> => {
+  const state = catalogOf(root)
+  await madeHere(root, state, name, "removes")
+  const left = await sandboxes()
+  if (left.length) throw fail(`${name} still has sandboxes: ${left.join(", ")}. Remove them first (\`sbx rm ${left.join(" ")} -p ${name}\`), or they'd be left with no profile to wake or remove them with`)
+  await deleteStoredProfile(state, name)
+  await state.delete(teamKey(name))
+  await logProfileChange(state, name, { person: asker().person, setting: "(removed)", before: null, after: null })
+  say(`removed ${name} from the control plane: nobody can use it any more`)
+  if (json) printJson({ removed: name, kept: "control plane" })
+  return 0
+}
+
+/** Whether `profile set` of this setting changes a profile made here as it was made (and not the team's settings, or the person's own). */
+export const isStoredSet = (root: Root, name: string): boolean => (root.toml?.profiles?.[name] !== undefined && !(name in (ownFile(root).profiles ?? {})))
+
+/** `profile set` and `unset` of a profile made here, by its maker or an admin: the profile itself changes. */
+export const setStoredServed = async (root: Root, name: string, key: string, value: unknown, json: boolean): Promise<number> => {
+  const state = catalogOf(root)
+  const stored = await madeHere(root, state, name, "changes")
+  const who = asker()
+  const why = storedRefusal(key, who.admin)
+  if (why) throw fail(`${key} was not changed: ${why}`)
+  if (value !== undefined && !SETTABLE.includes(key) && !/^repo\.[\w.-]+$/.test(key) && !(key in PROFILE_KEYS)) throw fail(`there is no setting ${key}: \`sbx profile settings ${name}\` lists them`)
+  const before = key.includes(".") ? (stored.sections[key.split(".")[0]!] as Record<string, unknown> | undefined)?.[key.slice(key.indexOf(".") + 1)] : stored.sections[key]
+  if (JSON.stringify(before) === JSON.stringify(value)) {
+    say(`${key} of ${name} was already ${value === undefined ? "unset" : stringify({ v: value }).replace(/^v = /, "").trim()}`)
+    if (json) printJson({ profile: name, setting: key, value: value ?? null, changed: false, kept: "control plane", layer: "profile" })
+    return 0
+  }
+  const sections = withTeamValue(stored.sections, key, value)
+  checkSections(root, name, sections)
+  await writeStoredProfile(state, name, { ...stored, sections, changedAt: new Date().toISOString() })
+  await logProfileChange(state, name, { person: who.person, setting: key, before: before ?? null, after: value ?? null })
+  say(value === undefined ? `${name}: ${key} unset (the profile's, for everyone, kept by the control plane)` : `${name}: ${key} = ${stringify({ v: value }).replace(/^v = /, "").trim()} (the profile's, for everyone, kept by the control plane)`)
+  if (json) printJson({ profile: name, setting: key, value: value ?? null, changed: true, kept: "control plane", layer: "profile" })
+  return 0
+}
+
+/** Who may sign in to the control plane: its file's [defaults.auth] and the team kept on it. */
+const teamOf = async (root: Root, state: StateProvider) => {
+  const auth = (ownFile(root).defaults?.auth ?? {}) as Record<string, any>
+  const list = (value: unknown) => (Array.isArray(value) ? value.map((one) => String(one).toLowerCase()) : [])
+  const people = (isTable(auth.people) ? auth.people : {}) as Record<string, string>
+  const nameOf = (email: string, kept?: TeamMember) => {
+    try {
+      return people[email] ?? kept?.person ?? personOf(email)
+    } catch {
+      return null
+    }
+  }
+  const kept = await readTeam(state)
+  const fromFile = [...new Set([...list(auth.allow), ...list(auth.admins)])]
+  const members = [
+    ...fromFile.map((email) => ({ email, name: nameOf(email), admin: list(auth.admins).includes(email), from: "config file" as const })),
+    ...Object.entries(kept)
+      .filter(([email]) => !fromFile.includes(email))
+      .map(([email, one]) => ({ email, name: nameOf(email, one), admin: one.admin, from: "control plane" as const, by: one.by, at: one.at })),
+  ]
+  const programs = (Array.isArray(auth.also) ? auth.also : []).filter((one: any) => isTable(one) && typeof one.person === "string").map((one: any) => ({ name: String(one.person), issuer: String(one.issuer ?? "") }))
+  return { members, kept, fromFile, ...(auth.allow_domain ? { allowDomain: String(auth.allow_domain) } : {}), programs }
+}
+
+export interface TeamGiven {
+  readonly action: string
+  readonly email?: string
+  /** --admin: true; --not-admin: false; neither: as they were. */
+  readonly admin?: boolean
+  readonly name?: string
+  readonly json: boolean
+}
+
+/** `team ls`, `add` and `rm` as a control plane runs them. */
+export const teamServed = async (root: Root, given: TeamGiven): Promise<number> => {
+  const state = catalogOf(root)
+  const team = await teamOf(root, state)
+  const who = asker()
+  if (given.action === "ls") {
+    if (given.json) printJson({ members: team.members, ...(team.allowDomain ? { allowDomain: team.allowDomain } : {}), programs: team.programs, you: who.person, admin: who.admin })
+    else {
+      for (const one of team.members) console.log(`${one.email.padEnd(36)} ${(one.name ?? "-").padEnd(14)} ${one.admin ? "admin" : "     "}  ${one.from}`)
+      if (team.allowDomain) console.log(`and everyone at ${team.allowDomain}`)
+      for (const one of team.programs) console.log(`program ${one.name} (${one.issuer})`)
+    }
+    return 0
+  }
+  if (!who.admin) throw fail(`only an admin of the control plane ${given.action === "add" ? "lets people in" : "takes people out"}: \`sbx team ls\` says who the admins are`)
+  const email = (given.email ?? "").trim().toLowerCase()
+  if (!EMAIL_RE.test(email)) throw fail(`${JSON.stringify(given.email ?? "")} is not an email: the one the person signs in with`)
+  if (team.fromFile.includes(email)) throw fail(`${email} is in the control plane's config file ([defaults.auth]), which says what they are: only that file changes it`)
+  const now = { ...team.kept }
+  if (given.action === "rm") {
+    if (!now[email]) throw fail(`${email} was not let in here (\`sbx team ls\`)`)
+    delete now[email]
+    await writeTeam(state, now)
+    say(`${email} can no longer sign in to the control plane (their sandboxes stay: \`sbx ls\`)`)
+    if (given.json) printJson({ removed: email, kept: "control plane" })
+    return 0
+  }
+  if (given.name !== undefined && (!PERSON_RE.test(given.name) || given.name === "root" || given.name === "cron")) throw fail(`--name is what they are called in sandboxes: lowercase letters, digits, - and _, starting with a letter, 32 at most (not root or cron)`)
+  const before = now[email]
+  const person = given.name ?? before?.person
+  let named: string
+  try {
+    named = person ?? personOf(email)
+  } catch {
+    throw fail(`${email} gives no name to use in sandboxes: --name NAME`)
+  }
+  const taken = team.members.find((one) => one.email !== email && one.name === named)
+  if (taken) throw fail(`${taken.email} is called ${named} in sandboxes already: give ${email} another, --name NAME`)
+  // An admin stays one, and someone else stays not one, unless --admin or --not-admin says otherwise.
+  const admin = given.admin === undefined ? (before?.admin ?? false) : given.admin
+  if (!admin && before?.admin && email === (process.env.SBX_EMAIL ?? "").toLowerCase()) throw fail("you can't take back your own admin: another admin does that")
+  now[email] = { admin, ...(person ? { person } : {}), by: who.person, at: before?.at ?? new Date().toISOString() }
+  await writeTeam(state, now)
+  say(`${email} ${before ? "is now" : "can sign in to the control plane, as"} ${named}${now[email]!.admin ? ", an admin" : ""}`)
+  if (given.json) printJson({ email, name: named, admin: now[email]!.admin, added: !before, kept: "control plane" })
+  return 0
+}
+
+// ---------------------------------------------------------------- client: on a person's machine
+
+/**
+ * The control plane a command that is about it goes to: that of the profile named (or the default
+ * one), else the only one this machine is signed in to.
+ */
+export const controlPlaneFor = async (root: Root | null, named: string | undefined): Promise<string> => {
+  const name = named ?? root?.defaultProfile
+  if (root && name && root.names.includes(name)) {
+    const handed = root.handed?.[name]
+    if (handed) return handed
+    try {
+      const url = root.profile(name).direct?.control?.url
+      if (url) return url
+    } catch {
+      // One that does not resolve here says nothing of where its control plane is.
+    }
+    if (named) throw fail(`profile ${named} has no control plane ([control] url): -p names a profile of the control plane to use, or leave it out when this machine is signed in to one`)
+  }
+  const { signedInUrls } = await import("./client.ts")
+  const urls = signedInUrls()
+  if (urls.length === 1) return urls[0]!
+  throw fail(urls.length ? `this machine is signed in to several control planes (${urls.join(", ")}): -p PROFILE, one of the profiles of the one to use` : "this machine is signed in to no control plane: `sbx login URL` first")
+}

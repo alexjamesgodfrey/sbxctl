@@ -120,7 +120,8 @@ things, and `config check` says which is missing:
 A profile is **shared** when it has a state provider: `[profiles.NAME.state] provider = "aws"`
 (a DynamoDB table, reached with each person's AWS sign-in; `region` and `profile` default to
 `[secrets]`'s) or `"cloudflare"` (a D1 database: `account_id`, and `secret`, a secret of the
-profile's secret provider holding the API token as `api_token`). Its sandboxes are then kept
+profile's secret provider holding the API token as `api_token`) or `"file"` (a SQLite file at
+`path`, for the people of one machine, such as a control plane's own). Its sandboxes are then kept
 there, and everyone who uses the profile sees and wakes the same ones. Someone allowed to makes
 the store once, with `sbx state setup -p NAME`. Without `[state]`, a profile's sandboxes are
 known only to the machine that made them. `shared = true`, which this was before, is refused
@@ -391,6 +392,14 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   `sbx profile history NAME` lists every such change. `[auth]`, `[state]`, `[secrets]`, `[cron]`,
   `[knowledge]`, `[control]`, the provider's credentials and the names of provider secrets are not
   changed this way: only in the control plane's config file.
+- **Profiles and people made on a control plane.** `sbx profile add NAME --control` makes a
+  profile for everyone who signs in there, kept by the control plane in its `[defaults]`' state
+  provider: a profile like a `[profiles.NAME]` of its config file, with nothing deployed. Make one
+  only when the person asks for it, with the name and repo they gave. `sbx team add EMAIL` lets
+  someone in: only when the person asks, and only an admin can. A control plane's own config file
+  then needs only `[defaults]`, with `[defaults.auth]` (how people sign in, and its first admins)
+  and `[defaults.state]` (where all of it is kept); a profile in the file wins over one of the
+  same name made there.
 - **Trust.** `sbx trust`, for a repo's config.
 - **Their apps.** `t3.app`, `rex.app`, `browse.lend` decide what sbx does to the person's own
   machine: change them when asked.

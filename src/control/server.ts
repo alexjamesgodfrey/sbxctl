@@ -21,6 +21,8 @@
  */
 import { randomBytes, timingSafeEqual } from "node:crypto"
 import { hostname } from "node:os"
+import { join } from "node:path"
+import { stringify } from "smol-toml"
 import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import type { Identity, SignIn } from "../core/auth.ts"
@@ -31,7 +33,10 @@ import { account, me } from "../core/shared.ts"
 import type { About, Me } from "./client.ts"
 import { readPersonSettings, type Sections } from "../core/person-settings.ts"
 import { readTeamSettings, type TeamSections } from "../core/team-settings.ts"
-import { profileWithTeam, sectionsForClient } from "../core/toml.ts"
+import { catalogStateOf, defaultsProfileOf, profileWithTeam, sectionsForClient, tomlRoot } from "../core/toml.ts"
+import { STATE_DIR } from "../core/host.ts"
+import type { StateProvider } from "../core/state-provider.ts"
+import { catalogSnapshot, readCatalog, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
 
 export interface ServeOptions {
   readonly root: Root
@@ -43,7 +48,17 @@ export interface ServeOptions {
   /** How often it acts on the schedules of the shared profiles it serves to people who sign in
    * (`wake --due`); 0: never. A minute, as a cron would. */
   readonly wakeEveryMs?: number
+  /** Where the profiles and the team made here are kept, in place of what the configuration's
+   * [defaults] say (tests); null: nowhere, so none are made here. */
+  readonly catalog?: StateProvider | null
+  /** How long what was read of them is used before it is read again, for a request. */
+  readonly freshMs?: number
 }
+
+/** What a command changes that this process decides with: it reads them again when one is done. */
+const CHANGES_CATALOG = /^(profile (add|rm|set|unset)|team (add|rm))$/
+/** What a request may ask of a control plane that has no profile yet: to make one, and its team. */
+const BARE = new Set(["profile add", "profile ls", "team ls", "team add", "team rm"])
 
 /** Commands the control plane runs for a client's own half, which are not in the table. */
 const INTERNAL = new Set(["_records", "_instance", "_provider"])
@@ -102,28 +117,118 @@ export const serve = (options: ServeOptions) => {
   const self = options.self ?? selfCommand()
   const local = LOOPBACK.has(options.host)
 
-  // The profiles it serves: every one that resolves, and (anywhere but on loopback) says who may use it.
-  const profiles = new Map<string, ProfileConfig>()
-  for (const name of root.names) {
-    let profile: ProfileConfig
+  // Where the profiles and the team made here are kept: for a configuration that is a config.toml
+  // of its own, the state provider of its [defaults].
+  const tomlPath = root.toml && root.path.endsWith(".toml") && !root.repo ? root.path : undefined
+  let catalogState: StateProvider | undefined
+  if (options.catalog !== undefined) catalogState = options.catalog ?? undefined
+  else if (tomlPath && root.toml?.defaults?.state?.provider) {
     try {
-      profile = root.profile(name)
+      catalogState = catalogStateOf(root.toml, tomlPath)
     } catch (cause) {
-      say(`not serving profile ${name}: ${text(cause)}`)
-      continue
+      say(`profiles and people can't be made here: [defaults.state] does not resolve: ${text(cause)}`)
     }
-    if (!profile.auth && !local) {
-      say(`not serving profile ${name}: it has no auth provider, so nobody could be told apart ([profiles.${name}.auth] provider = "oidc")`)
-      continue
-    }
-    profiles.set(name, profile)
   }
-  if (!profiles.size) throw new Error(local ? "no profile to serve: the configuration has none that resolves" : `no profile to serve on ${options.host}: one that is reached from other machines needs an auth provider, [profiles.NAME.auth] provider = "oidc"`)
-  // One sign-in for all of it: a client keeps one for the address, not one for each profile.
-  const signIns = [...new Set([...profiles.values()].map((profile) => JSON.stringify(profile.auth?.signIn() ?? null)))]
-  if (signIns.length > 1) throw new Error("the profiles here sign people in differently (their [auth] sections name different issuers or clients, or only some have one): a control plane has one sign-in, so serve them apart")
-  const signIn = JSON.parse(signIns[0]!) as SignIn | null
-  const defaultProfile = profiles.has(root.defaultProfile) ? root.defaultProfile : [...profiles.keys()][0]!
+
+  /** What it serves, as of the last time it read what is kept here. */
+  interface Serving {
+    readonly root: Root
+    /** Every profile that resolves, and (anywhere but on loopback) says who may use it. */
+    readonly profiles: Map<string, ProfileConfig>
+    readonly defaultProfile: string | undefined
+    /** Who a request that names no profile is asked of: the default profile, or with none yet, the file's [defaults]. */
+    readonly home: ProfileConfig
+    readonly signIn: SignIn | null
+    /** A command reads what is kept here from this file (core/stored-profiles.ts). */
+    readonly snapshot?: string
+    readonly scheduled: ReadonlyArray<ProfileConfig>
+  }
+  const noted = new Map<string, string>()
+  const note = (name: string, why: string) => {
+    if (noted.get(name) !== why) say(why)
+    noted.set(name, why)
+  }
+  const build = (catalog: Catalog | undefined): Serving => {
+    let current = root
+    if (catalog && tomlPath) {
+      const made = tomlRoot(tomlPath, catalog)
+      const names = [...new Set([...root.names, ...made.names])]
+      current = { ...root, names, toml: made.toml!, profile: (name) => (made.names.includes(name) ? made.profile(name) : root.profile(name)), ...(made.describe ? { describe: made.describe } : {}) }
+    }
+    const profiles = new Map<string, ProfileConfig>()
+    for (const name of current.names) {
+      let profile: ProfileConfig
+      try {
+        profile = current.profile(name)
+      } catch (cause) {
+        note(name, `not serving profile ${name}: ${text(cause)}`)
+        continue
+      }
+      if (!profile.auth && !local) {
+        note(name, `not serving profile ${name}: it has no auth provider, so nobody could be told apart ([profiles.${name}.auth] provider = "oidc")`)
+        continue
+      }
+      noted.delete(name)
+      profiles.set(name, profile)
+    }
+    const defaultProfile = profiles.has(current.defaultProfile) ? current.defaultProfile : [...profiles.keys()][0]
+    let home = defaultProfile ? profiles.get(defaultProfile) : undefined
+    if (!home && catalogState && tomlPath && current.toml) {
+      try {
+        const bare = defaultsProfileOf(current.toml, tomlPath)
+        if (bare.auth || local) home = bare
+      } catch (cause) {
+        note("", `the configuration's [defaults] do not resolve: ${text(cause)}`)
+      }
+    }
+    if (!home) {
+      throw new Error(
+        local ? "no profile to serve: the configuration has none that resolves" : `no profile to serve on ${options.host}: one that is reached from other machines needs an auth provider, [profiles.NAME.auth] provider = "oidc" (or, for profiles made on it, [defaults.auth] and [defaults.state])`,
+      )
+    }
+    // One sign-in for all of it: a client keeps one for the address, not one for each profile.
+    const signIns = [...new Set([home, ...profiles.values()].map((profile) => JSON.stringify(profile.auth?.signIn() ?? null)))]
+    if (signIns.length > 1) throw new Error("the profiles here sign people in differently (their [auth] sections name different issuers or clients, or only some have one): a control plane has one sign-in, so serve them apart")
+    withTeams.clear()
+    return {
+      root: current,
+      profiles,
+      defaultProfile,
+      home,
+      signIn: JSON.parse(signIns[0]!) as SignIn | null,
+      ...(catalog ? { snapshot: catalogSnapshot(join(STATE_DIR, "control"), catalog) } : {}),
+      // A profile with a cron provider of its own ([cron]) has that act on its schedules instead.
+      scheduled: [...profiles.values()].filter((profile) => profile.auth && profile.state && !profile.cron),
+    }
+  }
+  /** The profile's settings as the team's make them, made again only when those change (or what it serves does). */
+  const withTeams = new Map<string, { key: string; profile: ProfileConfig }>()
+  let now = build(undefined)
+  /** A request's profile that is no profile of its own: the file's [defaults], before any is made. */
+  const bare = (profile: ProfileConfig) => !now.profiles.has(profile.name)
+
+  // What is kept here, read again when a request finds it older than this, and as soon as a
+  // command changed it.
+  const freshMs = options.freshMs ?? 15_000
+  let loadedAt = 0
+  let loading: Promise<void> | undefined
+  const reload = (): Promise<void> => {
+    if (!catalogState) return Promise.resolve()
+    loading ??= (async () => {
+      try {
+        now = build(await readCatalog(catalogState!))
+      } catch (cause) {
+        say(`what is kept in ${catalogState!.description} was not read, so the profiles and people as they were are served: ${text(cause)}`)
+      } finally {
+        loadedAt = Date.now()
+        loading = undefined
+      }
+    })()
+    return loading
+  }
+  const fresh = () => (catalogState && Date.now() - loadedAt > freshMs ? reload() : loading)
+  const changes = (argv: ReadonlyArray<string>) => CHANGES_CATALOG.test(argv.filter((word) => !word.startsWith("-")).slice(0, 2).join(" "))
+  void reload()
 
   const carries = new Map<string, Carry>()
   const dropCarry = (id: string) => {
@@ -141,8 +246,9 @@ export const serve = (options: ServeOptions) => {
    */
   const caller = async (request: Request, named: unknown): Promise<Caller> => {
     if (typeof named === "string" && named) return callerOf(request, named)
+    const { defaultProfile, home, profiles } = now
     try {
-      return await callerOf(request, defaultProfile)
+      return await callerAt(request, home)
     } catch (first) {
       if (!(first instanceof Refused) || first.status !== 401 || !request.headers.get("authorization")) throw first
       for (const name of profiles.keys()) {
@@ -159,7 +265,7 @@ export const serve = (options: ServeOptions) => {
 
   /** Whether a profile lets in whoever sent the request (the profile's own word, not the default's). */
   const admits = async (request: Request, name: string): Promise<boolean> => {
-    const profile = profiles.get(name)
+    const profile = now.profiles.get(name)
     if (!profile?.auth) return true
     const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
     if (!token) return false
@@ -171,8 +277,12 @@ export const serve = (options: ServeOptions) => {
   }
 
   const callerOf = async (request: Request, name: string): Promise<Caller> => {
-    const profile = profiles.get(name)
-    if (!profile) throw new Refused(404, `this control plane has no profile called ${name}: it serves ${[...profiles.keys()].join(", ")}`)
+    const profile = now.profiles.get(name)
+    if (!profile) throw new Refused(404, `this control plane has no profile called ${name}: ${now.profiles.size ? `it serves ${[...now.profiles.keys()].join(", ")}` : "it has none yet (`sbx profile add NAME --control`)"}`)
+    return callerAt(request, profile)
+  }
+
+  const callerAt = async (request: Request, profile: ProfileConfig): Promise<Caller> => {
     let person: PersonInfo = {}
     const sent = request.headers.get("x-sbx-person")
     if (sent) {
@@ -189,6 +299,7 @@ export const serve = (options: ServeOptions) => {
     try {
       const accessToken = request.headers.get("x-sbx-access-token")?.trim()
       const identity = await profile.auth.verify(token, accessToken ? { accessToken } : {})
+      if (bare(profile)) return { profile, identity, person }
       // Theirs, and the team's as admins changed them here: read for each request.
       const [settings, team] = await Promise.all([settingsOf(profile, identity.person), teamOf(profile)])
       return { profile: withTeamOf(profile, team), identity, person, settings, team }
@@ -223,8 +334,8 @@ export const serve = (options: ServeOptions) => {
    * commands and providers a request may use. Who signs in and where things are kept stay as the
    * file says (those are never the team's to change here). Made again only when they change.
    */
-  const withTeams = new Map<string, { key: string; profile: ProfileConfig }>()
   const withTeamOf = (profile: ProfileConfig, team: TeamSections): ProfileConfig => {
+    const root = now.root
     if (!root.toml || !Object.keys(team).length) return profile
     const key = JSON.stringify(team)
     const made = withTeams.get(profile.name)
@@ -246,13 +357,14 @@ export const serve = (options: ServeOptions) => {
    * signs in to, as this machine's person would run it themselves.
    */
   const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
-    const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined, [WAKE_FOR]: undefined, ...more }
+    const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined, [WAKE_FOR]: undefined, [STORED_ENV]: now.snapshot, ...more }
     if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_EMAIL: who.identity.email, SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }), SBX_TEAM_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.team ?? {} }) })
     else {
       delete env.SBX_PERSON_SETTINGS
       delete env.SBX_TEAM_SETTINGS
     }
-    const child = Bun.spawn([...self, "-p", who.profile.name, ...argv], { env: env as Record<string, string>, stdin: stdin === undefined ? "ignore" : "pipe", stdout: "pipe", stderr: "pipe" })
+    for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key]
+    const child = Bun.spawn([...self, ...(bare(who.profile) ? [] : ["-p", who.profile.name]), ...argv], { env: env as Record<string, string>, stdin: stdin === undefined ? "ignore" : "pipe", stdout: "pipe", stderr: "pipe" })
     if (stdin !== undefined && child.stdin && typeof child.stdin !== "number") {
       child.stdin.write(stdin)
       void child.stdin.end()
@@ -268,8 +380,13 @@ export const serve = (options: ServeOptions) => {
     // `--provider P` may come first: which of the profile's providers.
     const words = options[0] === "--provider" ? options.slice(2) : options[0]?.startsWith("--provider=") ? options.slice(1) : options
     const command = words[0] ?? ""
-    if (INTERNAL.has(command)) return
     const found = row(words)
+    // Before a profile is made, only that, and the team.
+    if (bare(who.profile)) {
+      if (found && BARE.has(found.name)) return
+      throw new Refused(400, `this control plane has no profile yet, so \`sbx ${found?.name ?? command}\` has none to run in: make one first, \`sbx profile add NAME --control\` (POST /v1/profiles)`)
+    }
+    if (INTERNAL.has(command)) return
     if (found) {
       if (found.effect === "interactive" || found.effect === "serve") throw new Refused(400, `\`sbx ${found.name}\` is for a person at a terminal: it is not run through a control plane`)
       // On a machine nobody signs in to, a request is its person's own: any command they could type.
@@ -314,7 +431,11 @@ export const serve = (options: ServeOptions) => {
         }
         signal.addEventListener("abort", stop)
         void Promise.all([pump(child.stdout as ReadableStream<Uint8Array>, "out"), pump(child.stderr as ReadableStream<Uint8Array>, "err"), child.exited])
-          .then(([, , exit]) => send({ exit }))
+          // What it changed is served before it is said to be done: the next request has it.
+          .then(async ([, , exit]) => {
+            if (exit === 0 && changes(argv)) await reload()
+            send({ exit })
+          })
           .catch((cause) => send({ error: text(cause) }))
           .finally(() => {
             clearInterval(beat)
@@ -340,7 +461,9 @@ export const serve = (options: ServeOptions) => {
   /** One command to its end: what it printed, and the document that was, when it printed one. */
   const finish = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined) => {
     takes(who, argv)
-    return complete(who, argv, stdin)
+    const done = await complete(who, argv, stdin)
+    if (done.exit === 0 && changes(argv)) await reload()
+    return done
   }
   /** The same without asking whether a client may send it: for what this process starts itself. */
   const complete = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
@@ -440,8 +563,6 @@ export const serve = (options: ServeOptions) => {
    * next run waits for its last, and what goes wrong is said here and tried again next minute.
    */
   const wakeEvery = options.wakeEveryMs ?? 60_000
-  // A profile with a cron provider of its own ([cron]) has that act on its schedules instead.
-  const scheduled = [...profiles.values()].filter((profile) => profile.auth && profile.state && !profile.cron)
   const wakingNow = new Set<string>()
   const wakeDue = async (profile: ProfileConfig) => {
     if (wakingNow.has(profile.name)) return
@@ -476,14 +597,114 @@ export const serve = (options: ServeOptions) => {
       wakingNow.delete(profile.name)
     }
   }
-  const wakes = wakeEvery > 0 && scheduled.length ? setInterval(() => scheduled.forEach((profile) => void wakeDue(profile)), wakeEvery) : undefined
+  // Profiles made here later are acted on too, from the next minute on.
+  const wakes = wakeEvery > 0 && (now.scheduled.length || catalogState) ? setInterval(() => now.scheduled.forEach((profile) => void wakeDue(profile)), wakeEvery) : undefined
+
+  /** A request's JSON body, when it has one; {} when it has none. */
+  const bodyOf = async (request: Request): Promise<Record<string, unknown>> => {
+    const raw = await request.text()
+    if (!raw.trim()) return {}
+    let body: unknown
+    try {
+      body = JSON.parse(raw)
+    } catch {
+      throw new Refused(400, "the request is a JSON object")
+    }
+    if (typeof body !== "object" || body === null || Array.isArray(body)) throw new Refused(400, "the request is a JSON object")
+    return body as Record<string, unknown>
+  }
+  /** One command for a resource, answered with the document it printed, or with what it said went wrong. */
+  const command = async (request: Request, profile: string | undefined, argv: string[], stdin?: string) => {
+    const who = await caller(request, profile)
+    const done = await finish(who, argv, stdin)
+    if (done.exit === 0) return { ok: true as const, document: done.document ?? {} }
+    const said = done.stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || `sbx ${argv.slice(0, 2).join(" ")} failed (exit ${done.exit})`
+    return { ok: false as const, status: done.exit === 1 || done.exit === 2 ? (/only an admin|only they|is not yours|may not/.test(said) ? 403 : 400) : 502, error: said }
+  }
+  const answer = (done: Awaited<ReturnType<typeof command>>) => (done.ok ? json(done.document) : json({ error: done.error }, done.status))
+  /** A setting's value as `sbx profile set` takes it: TOML. */
+  const literal = (value: unknown) => {
+    if (value === undefined || value === null) throw new Refused(400, "a setting is set to a value (to take one out: unset)")
+    return stringify({ v: value }).replace(/^v = /, "").trim()
+  }
+  const adminFlag = (value: unknown): string[] => (value === true ? ["--admin"] : value === false ? ["--not-admin"] : [])
+  const flag = (name: string, value: unknown): string[] => (value === undefined || value === null || value === false ? [] : value === true ? [`--${name}`] : [`--${name}`, String(value)])
+
+  /**
+   * The profiles and the team, as resources (a client's machine has these as `sbx profile ...` and
+   * `sbx team ...`, which reach the same commands):
+   *
+   *   GET    /v1/profiles                  profile ls
+   *   POST   /v1/profiles                  profile add: { name, provider?, repo?, like?, settings?, dryRun? }
+   *   GET    /v1/profiles/NAME             profile settings
+   *   PATCH  /v1/profiles/NAME             profile set and unset: { set?: { "section.key": value }, unset?: [...], team? }
+   *   DELETE /v1/profiles/NAME             profile rm
+   *   GET    /v1/profiles/NAME/history     profile history
+   *   GET    /v1/team                      team ls
+   *   POST   /v1/team                      team add: { email, admin?, name? } (admin false: no longer one)
+   *   PUT    /v1/team/EMAIL                the same, for that email
+   *   DELETE /v1/team/EMAIL                team rm
+   */
+  const manage = async (request: Request, path: string, url: URL): Promise<Response | undefined> => {
+    const method = request.method
+    if (path === "/v1/profiles") {
+      if (method === "GET") return answer(await command(request, url.searchParams.get("profile") ?? undefined, ["profile", "ls", "--json"]))
+      if (method !== "POST") return json({ error: `${method} /v1/profiles: GET lists them, POST makes one` }, 405)
+      const body = await bodyOf(request)
+      if (typeof body.name !== "string" || !body.name) throw new Refused(400, 'a profile is made with { "name": NAME, ... }')
+      if (body.settings !== undefined && (typeof body.settings !== "object" || body.settings === null || Array.isArray(body.settings))) throw new Refused(400, '"settings" is its sections, as a config.toml\'s [profiles.NAME] has them: { "sandbox": { "repo": "acme/app" } }')
+      const argv = ["profile", "add", body.name, ...flag("provider", body.provider), ...flag("repo", body.repo), ...flag("like", body.like), ...flag("dry-run", body.dryRun), ...(body.settings ? ["--settings", "-"] : []), "--json"]
+      const done = await command(request, undefined, argv, body.settings ? JSON.stringify(body.settings) : undefined)
+      return done.ok ? json(done.document, 201) : answer(done)
+    }
+    const one = /^\/v1\/profiles\/([a-z][a-z0-9-]{0,19})(\/history)?$/.exec(path)
+    if (one) {
+      const name = one[1]!
+      if (one[2]) return method === "GET" ? answer(await command(request, name, ["profile", "history", name, "--json"])) : json({ error: "GET only" }, 405)
+      if (method === "GET") return answer(await command(request, name, ["profile", "settings", name, "--json"]))
+      if (method === "DELETE") return answer(await command(request, name, ["profile", "rm", name, "--json"]))
+      if (method !== "PATCH") return json({ error: `${method} /v1/profiles/${name}: GET, PATCH or DELETE` }, 405)
+      const body = await bodyOf(request)
+      const set = body.set ?? {}
+      const unset = body.unset ?? []
+      if (typeof set !== "object" || set === null || Array.isArray(set) || !Array.isArray(unset) || unset.some((key) => typeof key !== "string")) throw new Refused(400, '{ "set": { "section.key": value }, "unset": ["section.key"] }')
+      const steps = [...Object.entries(set as Record<string, unknown>).map(([key, value]) => ["profile", "set", name, key, "--", literal(value)]), ...(unset as string[]).map((key) => ["profile", "unset", name, key])]
+      if (!steps.length) throw new Refused(400, "nothing to change: { \"set\": {...} } or { \"unset\": [...] }")
+      // One at a time, in order: what was changed before one is refused stays changed, and is said.
+      const changes: unknown[] = []
+      for (const step of steps) {
+        const argv = [...step.slice(0, step.indexOf("--") < 0 ? step.length : step.indexOf("--")), ...(body.team ? ["--team"] : []), "--json", ...(step.includes("--") ? ["--", step[step.length - 1]!] : [])]
+        const done = await command(request, name, argv)
+        if (!done.ok) return json({ error: done.error, changes }, done.status)
+        changes.push(done.document)
+      }
+      return json({ profile: name, changes })
+    }
+    if (path === "/v1/team") {
+      if (method === "GET") return answer(await command(request, undefined, ["team", "ls", "--json"]))
+      if (method !== "POST") return json({ error: `${method} /v1/team: GET lists who may sign in, POST adds someone` }, 405)
+      const body = await bodyOf(request)
+      if (typeof body.email !== "string") throw new Refused(400, 'someone is added with { "email": EMAIL, "admin"?: true, "name"?: NAME }')
+      return answer(await command(request, undefined, ["team", "add", body.email, ...adminFlag(body.admin), ...flag("name", body.name), "--json"]))
+    }
+    const member = /^\/v1\/team\/([^/]+)$/.exec(path)
+    if (member) {
+      const email = decodeURIComponent(member[1]!)
+      if (method === "DELETE") return answer(await command(request, undefined, ["team", "rm", email, "--json"]))
+      if (method !== "PUT") return json({ error: `${method} /v1/team/${email}: PUT or DELETE` }, 405)
+      const body = await bodyOf(request)
+      return answer(await command(request, undefined, ["team", "add", email, ...adminFlag(body.admin), ...flag("name", body.name), "--json"]))
+    }
+    return undefined
+  }
 
   const handle = async (request: Request, upgrade: (data: { readonly id: string }) => boolean): Promise<Response | undefined> => {
     const url = new URL(request.url)
     const path = url.pathname.replace(/\/+$/, "") || "/"
     if (path === "/healthz") return new Response("ok\n")
+    await fresh()
     if (path === "/v1" && request.method === "GET") {
-      return json({ name: "sbxctl", version: pkg.version, profiles: [...profiles.keys()], defaultProfile, signIn } satisfies About)
+      return json({ name: "sbxctl", version: pkg.version, profiles: [...now.profiles.keys()], defaultProfile: now.defaultProfile ?? "", signIn: now.signIn } satisfies About)
     }
     const carried = /^\/v1\/carry\/([A-Za-z0-9_-]+)$/.exec(path)
     if (carried) {
@@ -502,6 +723,7 @@ export const serve = (options: ServeOptions) => {
     // data: code runs where it is read, and is not handed out.
     if (path === "/v1/config" && request.method === "GET") {
       const who = await caller(request, url.searchParams.get("profile"))
+      const { root, profiles, defaultProfile = "" } = now
       if (!root.toml) return json({ error: "this control plane's configuration is code, which it does not hand out: a machine uses its profiles with a config of its own ([control] url)" }, 404)
       const all: Record<string, unknown> = {}
       for (const name of profiles.keys()) {
@@ -518,6 +740,9 @@ export const serve = (options: ServeOptions) => {
       const added = who.profile.plugins.flatMap((plugin) => (plugin.commands ?? []).filter((one) => !one.internal).map((one) => ({ name: one.name, args: one.positionals ?? "", summary: one.summary, plugin: plugin.id, options: Object.keys(one.options ?? {}).map((o) => `--${o}`), control: one.remote ? "forward" : "local" })))
       return json({ commands: COMMANDS, profile: who.profile.name, pluginCommands: added })
     }
+    // The profiles and the team, as resources: each is the sbx command that does it.
+    const managed = await manage(request, path, url)
+    if (managed) return managed
     if (request.method !== "POST") return json({ error: `there is nothing at ${request.method} ${path}: see GET /v1` }, 404)
     let body: Record<string, unknown>
     try {
@@ -594,7 +819,8 @@ export const serve = (options: ServeOptions) => {
       },
     },
   })
-  say(`serving ${[...profiles.keys()].join(", ")} on http://${options.host}:${server.port} (${hostname().split(".")[0]})${signIn ? `, signed in to at ${signIn.issuer}` : ": no sign-in, every request runs as you"}`)
-  if (wakes) say(`acting on the schedules of ${scheduled.map((profile) => profile.name).join(", ")} every ${Math.round(wakeEvery / 1000)}s (\`sbx wake --due\`)`)
+  say(`serving ${[...now.profiles.keys()].join(", ") || "no profile yet"} on http://${options.host}:${server.port} (${hostname().split(".")[0]})${now.signIn ? `, signed in to at ${now.signIn.issuer}` : ": no sign-in, every request runs as you"}`)
+  if (catalogState) say(`profiles and people made here are kept in ${catalogState.description}`)
+  if (wakes) say(`acting on the schedules of ${now.scheduled.map((profile) => profile.name).join(", ") || "the profiles made here"} every ${Math.round(wakeEvery / 1000)}s (\`sbx wake --due\`)`)
   return { server, stop: () => (clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), server.stop(true)) }
 }

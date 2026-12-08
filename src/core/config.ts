@@ -432,7 +432,7 @@ export const loadRepo = async (source: RepoSource, user: Root | null): Promise<R
  * Load the configuration: yours, the repo's config in this directory (if you trust it), and the
  * configs of the other repos you trust, so that their profiles work from anywhere.
  */
-export const loadRoot = async (cwd: string = process.cwd()): Promise<Root> => {
+export const loadRoot = async (cwd: string = process.cwd(), options: { readonly freshHanded?: boolean } = {}): Promise<Root> => {
   const user = await loadUser()
   const found = findRepo(cwd)
   const here = found && trustOf(found) === "trusted" ? await loadRepo(found, user) : null
@@ -443,7 +443,7 @@ export const loadRoot = async (cwd: string = process.cwd()): Promise<Root> => {
   const { controlledProfile } = await import("./toml.ts")
   const handed = new Map<string, { readonly url: string; readonly sections: Record<string, unknown> }>()
   let handedDefault = ""
-  for (const config of await handedConfigs()) {
+  for (const config of await handedConfigs({ fresh: options.freshHanded ?? false })) {
     for (const [name, sections] of Object.entries(config.profiles)) if (!handed.has(name)) handed.set(name, { url: config.url, sections })
     handedDefault ||= config.defaultProfile
   }

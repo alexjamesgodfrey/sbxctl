@@ -1,8 +1,8 @@
 /**
  * A SQLite file as a profile's state provider (see core/state-provider.ts): for people who share
- * one machine, such as two config directories trying out a shared profile on local Docker, and
- * for tests. A file on a network share is not one: SQLite's locks don't hold there. Config as
- * code only: `state: fileState({ path })`.
+ * one machine, such as a control plane's own or two config directories trying out a shared
+ * profile on local Docker, and for tests. A file on a network share is not one: SQLite's locks
+ * don't hold there. `[state] provider = "file"` with `path`, or `state: fileState({ path })`.
  */
 import { Database } from "bun:sqlite"
 import { mkdirSync } from "node:fs"

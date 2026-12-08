@@ -462,6 +462,24 @@ export const secretRemote = async (
   return (await response.json()) as { has: boolean }
 }
 
+/** The control planes this machine signed in to (`sbx login`), by address. */
+export const signedInUrls = (): string[] => {
+  let files: string[]
+  try {
+    files = readdirSync(join(STATE_DIR, "control")).filter((file) => /^[0-9a-f]{16}\.json$/.test(file))
+  } catch {
+    return []
+  }
+  return files.flatMap((file) => {
+    try {
+      const kept = JSON.parse(readFileSync(join(STATE_DIR, "control", file), "utf8")) as Kept
+      return typeof kept.url === "string" ? [kept.url] : []
+    } catch {
+      return []
+    }
+  })
+}
+
 /** What a control plane hands a person's machine: its profiles as that person uses them (GET /v1/config). */
 export interface HandedConfig {
   readonly url: string
@@ -501,26 +519,13 @@ const readHanded = (url: string): HandedConfig | null => {
  * over: asked for again when that was a while ago, and kept as they were when it can't be reached.
  * `SBX_CONTROL=off`, or a control plane's own sbx, uses none.
  */
-export const handedConfigs = async (): Promise<ReadonlyArray<HandedConfig>> => {
+export const handedConfigs = async (options: { readonly fresh?: boolean } = {}): Promise<ReadonlyArray<HandedConfig>> => {
   if (process.env.SBX_CONTROL === "off" || process.env.SBX_SERVED === "1") return []
-  let files: string[]
-  try {
-    files = readdirSync(join(STATE_DIR, "control")).filter((file) => /^[0-9a-f]{16}\.json$/.test(file))
-  } catch {
-    return []
-  }
-  const urls = files.flatMap((file) => {
-    try {
-      const kept = JSON.parse(readFileSync(join(STATE_DIR, "control", file), "utf8")) as Kept
-      return typeof kept.url === "string" ? [kept.url] : []
-    } catch {
-      return []
-    }
-  })
+  const urls = signedInUrls()
   const all = await Promise.all(
     urls.map(async (url) => {
       const before = readHanded(url)
-      if (before && Date.now() / 1000 - before.at < HANDED_SECONDS) return before
+      if (before && !options.fresh && Date.now() / 1000 - before.at < HANDED_SECONDS) return before
       try {
         return await fetchConfig(url)
       } catch (cause) {

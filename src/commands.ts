@@ -40,7 +40,7 @@ export interface CommandInfo {
 /** Where each command runs for a profile with a control plane; one that is not here is `local`. */
 const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
   up: "both", sleep: "both", rm: "both", ls: "both", "preview ls": "both", "preview rm": "both",
-  "profile ls": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward", "profile history": "forward",
+  "profile ls": "forward", "profile add": "forward", "profile rm": "forward", "team ls": "forward", "team add": "forward", "team rm": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward", "profile history": "forward",
   inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", doctor: "forward", "cron status": "forward",
 }
 
@@ -89,14 +89,17 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("profiles", "read", "flag", "secret has NAME [--team] [--json]", "whether that secret is kept (exit 1 when not); a secret is never printed"),
 
   command("profiles", "read", "flag", "profile ls [--json]", "the profiles, and which is the default"),
-  command("profiles", "change", "flag", "profile add NAME [--provider modal|exe|nitro] [--modal-profile P] [--environment E] [--ssh-key FILE] [--region R] [--aws-profile P] [--repo R] [--default] [--dry-run] [--json]", "make a profile of your own on a provider (modal when none is given); what it needs is taken from this machine when not given"),
+  command("profiles", "change", "flag", "profile add NAME [--provider modal|exe|nitro] [--modal-profile P] [--environment E] [--ssh-key FILE] [--region R] [--aws-profile P] [--repo R] [--control] [--like PROFILE] [--set SECTION.KEY=VALUE] [--settings FILE] [--default] [--dry-run] [--json]", "make a profile of your own on a provider (modal when none is given); what it needs is taken from this machine when not given. --control: make it on the control plane you are signed in to, for everyone there, on its credentials: --like copies another of its profiles, --set and --settings (TOML or JSON sections, - reads stdin) give its settings"),
   command("profiles", "read", "always", "profile show NAME", "one profile resolved, as JSON"),
   command("profiles", "read", "flag", "profile settings NAME [--json]", "every setting, where it comes from, and which are yours to change"),
   command("profiles", "change", "flag", "profile default NAME [--json]", "make NAME the profile commands use without -p (written to your config.toml)"),
   command("profiles", "change", "flag", "profile set NAME SECTION.KEY VALUE [--team] [--json]", "change a setting of yours (written to your config.toml). Through a control plane: kept there for you; an admin's change to a setting of the team's is kept there for everyone (--team: also one that is otherwise each person's own)"),
   command("profiles", "change", "flag", "profile unset NAME SECTION.KEY [--team] [--json]", "take a setting of yours out again (an admin's, of the team's: the config file's value counts again)"),
   command("profiles", "read", "flag", "profile history NAME [--json]", "through a control plane: every change admins made there to the team's settings, the newest first, with who made it"),
-  command("profiles", "change", "flag", "profile rm NAME [--json]", "remove one of your profiles"),
+  command("profiles", "change", "flag", "profile rm NAME [--json]", "remove one of your profiles (through a control plane: one made there, by whoever made it or an admin)"),
+  command("profiles", "read", "flag", "team ls [--json]", "through a control plane: who may sign in to it, who of them is an admin, and what each is called in sandboxes"),
+  command("profiles", "change", "flag", "team add EMAIL [--admin] [--not-admin] [--name NAME] [--json]", "through a control plane, as an admin: let someone sign in to it, or change them: --admin makes them an admin and --not-admin no longer one, --name is what they are called in sandboxes"),
+  command("profiles", "change", "flag", "team rm EMAIL [--json]", "through a control plane, as an admin: no longer let someone sign in to it (only those added with `team add`; its config file's are the file's)"),
   command("profiles", "read", "flag", "doctor [--provider P] [--json]", "check that a profile is ready: on each of its providers, or on P alone"),
   command("profiles", "read", "flag", "config path [--json]", "where the configuration and the state are"),
   command("profiles", "read", "flag", "config check [--json]", "check the configuration without touching anything: settings sbx does not know, profiles that do not resolve"),
