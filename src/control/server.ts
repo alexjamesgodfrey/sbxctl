@@ -222,7 +222,12 @@ export const serve = (options: ServeOptions) => {
         const catalog = await readCatalog(catalogState!)
         // Made again only when it changed: what each sign-in verified stays known until then.
         const seen = JSON.stringify(catalog)
-        if (seen !== lastCatalog) now = build(catalog)
+        if (seen !== lastCatalog) {
+          const before = [...now.profiles.keys()].join(", ")
+          now = build(catalog)
+          const after = [...now.profiles.keys()].join(", ")
+          if (after !== before) say(`serving ${after || "no profile"}`)
+        }
         lastCatalog = seen
       } catch (cause) {
         say(`what is kept in ${catalogState!.description} was not read, so the profiles and people as they were are served: ${text(cause)}`)
@@ -831,7 +836,7 @@ export const serve = (options: ServeOptions) => {
       },
     },
   })
-  say(`serving ${[...now.profiles.keys()].join(", ") || "no profile yet"} on http://${options.host}:${server.port} (${hostname().split(".")[0]})${now.signIn ? `, signed in to at ${now.signIn.issuer}` : ": no sign-in, every request runs as you"}`)
+  say(`serving ${[...now.profiles.keys()].join(", ") || (catalogState ? "the profiles made here" : "no profile")} on http://${options.host}:${server.port} (${hostname().split(".")[0]})${now.signIn ? `, signed in to at ${now.signIn.issuer}` : ": no sign-in, every request runs as you"}`)
   if (catalogState) say(`profiles and people made here are kept in ${catalogState.description}`)
   if (wakes) say(`acting on the schedules of ${now.scheduled.map((profile) => profile.name).join(", ") || "the profiles made here"} every ${Math.round(wakeEvery / 1000)}s (\`sbx wake --due\`)`)
   return { server, stop: () => (clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), server.stop(true)) }
