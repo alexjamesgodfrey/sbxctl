@@ -353,7 +353,7 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
 
 ## What stays with the person
 
-- **Credentials.** `sbx secret github`, `sbx secret openai`, `sbx secret models`,
+- **Credentials.** `sbx secret github`, `sbx secret openai`, `sbx secret anthropic`, `sbx secret models`,
   `sbx secret opencode PROVIDER`, `sbx secret aws` and `sbx secret set NAME` read a secret from stdin and store it with the provider. Tell the person the
   command; do not ask for the token and do not put one in a file. `sbx secret set NAME` keeps
   one that is the person's own: a setting names it `p.{person}.NAME`, which is, in each

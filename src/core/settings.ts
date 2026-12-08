@@ -109,6 +109,8 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "codex.secret": "the provider secret holding the OpenAI key for auth \"api-key\" (`sbx secret openai`)",
 
   "claude.enabled": "Claude Code in sandboxes",
+  "claude.auth": "\"proxy\" (Claude Code through the model proxy, see [models]) or \"api-key\" (straight to Anthropic, the key added at the egress)",
+  "claude.secret": "the provider secret holding the Anthropic key for auth \"api-key\" (`sbx secret anthropic`)",
   "claude.model": "the model Claude starts with, in its first-boot pane and thread",
 
   "antigravity.enabled": "Google Antigravity in sandboxes: T3 runs it, a terminal has it as `agy`. A person signs in to it themselves, inside the sandbox, and only in a sandbox that is theirs alone",

@@ -130,7 +130,9 @@ export const DEFAULTS: Record<string, Section> = {
   // (straight to OpenAI, with the key in the provider secret `secret`, added at the egress:
   // `sbx secret openai`).
   codex: { enabled: true, model: "gpt-6.2-sol", auth: "proxy", secret: "sbx-openai" },
-  claude: { enabled: true, model: "claude-opus-5-5" },
+  // [claude] auth: "proxy" (through your model proxy) or "api-key" (straight to Anthropic, with
+  // the key in the provider secret `secret`, added at the egress: `sbx secret anthropic`).
+  claude: { enabled: true, model: "claude-opus-5-5", auth: "proxy", secret: "sbx-anthropic" },
   // Google Antigravity: Google's own client, which T3 runs and a terminal has as `agy`. sbx gives
   // it no credentials: a person signs in to it themselves, inside the sandbox, and that login
   // stays there. So sign in only in a sandbox that is yours alone.
@@ -704,7 +706,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
         checked("[cache]", () => cache({ volume: String(c.cache!.volume), mountPath: String(c.cache!.mount_path), gitMirrors: c.cache!.git_mirrors !== false, pkgCaches: c.cache!.pkg_caches !== false })),
       // Agents in the order of the first-boot layout, top to bottom.
       c.codex!.enabled && checked("[codex]", () => codex({ model: c.codex!.model, auth: c.codex!.auth, secret: c.codex!.secret })),
-      c.claude!.enabled && claude({ model: c.claude!.model }),
+      c.claude!.enabled && checked("[claude]", () => claude({ model: c.claude!.model, auth: c.claude!.auth, secret: c.claude!.secret })),
       c.antigravity!.enabled && antigravity(),
       c.opencode!.enabled === true &&
         checked("[opencode]", () => opencode({ version: String(c.opencode!.version), model: String(c.opencode!.model ?? ""), providers: c.opencode!.providers })),

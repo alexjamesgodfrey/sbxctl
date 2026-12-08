@@ -101,7 +101,7 @@ The built-in ones:
 | aws | credential | the edge sidecar that re-signs AWS requests | `[aws] enabled = true`, `[edge]` | `aws({ roleArn })` | `sidecars`, `secrets`; with a role also `sidecars.identity` |
 | egress-`<domain>` | credential | headers from a secret, set on requests to one domain | `[[egress.header]]` | `egressHeader({…})` | `egress.headerInjection` |
 | codex | harness | Codex, through the model proxy or with an API key added at the egress | `[codex] enabled` (on), `model`, `auth`, `secret` | `codex({ model, auth, secret })` | with an API key: `egress.headerInjection`, `secrets` |
-| claude | harness | Claude Code, through the model proxy | `[claude] enabled` (on), `model` | `claude({ model })` | |
+| claude | harness | Claude Code, through the model proxy or with an API key added at the egress | `[claude] enabled` (on), `model`, `auth`, `secret` | `claude({ model, auth, secret })` | with an API key: `egress.headerInjection`, `secrets` |
 | antigravity | harness | [Google Antigravity](#antigravity): Google's own client, which T3 runs and a terminal has as `agy`. A person signs in to it themselves, inside the sandbox | `[antigravity] enabled` (on) | `antigravity()` | |
 | opencode | harness | [OpenCode](#opencode), with model providers of yours whose keys are added at the egress | `[opencode] enabled = true`, `model`, `providers` | `opencode({ model, providers })` | with a provider secret: `egress.headerInjection`, `secrets` |
 | mcp | tool | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
@@ -446,7 +446,7 @@ credentials, and a `config.ts` is code that runs on your machine. sbx therefore 
 `sbx trust`, run in the repo (`sbx trust --revoke` takes it back):
 
 - A `config.toml` whose profiles all extend one of yours and set only `[sandbox]`, `[repo.*]`,
-  `[preview]`, `[sleep]`, `[welcome]`, `[claude]`, `[antigravity]`, `[codex] enabled` and `model` is
+  `[preview]`, `[sleep]`, `[welcome]`, `[antigravity]`, `[codex]` and `[claude] enabled` and `model` is
   trusted once, for the clone and its worktrees. It can change freely within that: none of it reaches your accounts.
   (`[cache]` is not on that list: its volume is where one sandbox leaves things for the next, so a
   repo's config that sets it is trusted only as it is.) Which of your
@@ -1095,7 +1095,10 @@ leave them out; `antigravity()` is the third). Off removes its CLI from the sand
 pane and skips its credentials; turning it back on restores it on the next boot.
 `[codex] auth = "api-key"` (`codex({ auth: "api-key" })`) sends Codex straight to api.openai.com with a
 key stored as the provider secret `sbx-openai` (`sbx secret openai -p P`), added at the egress; the
-default `"proxy"` uses the model proxy like Claude.
+default `"proxy"` uses the model proxy like Claude. Claude Code has the same choice:
+`[claude] auth = "api-key"` (`claude({ auth: "api-key" })`) sends it straight to api.anthropic.com with
+the key in the provider secret `sbx-anthropic` (`sbx secret anthropic -p P`), added at the egress, for a
+profile without a model proxy: sandboxes that run with nobody signed in, say.
 
 ### Antigravity
 
@@ -1665,6 +1668,9 @@ This relies on what version 26.1123 of the app reads, which an update could chan
   Statically linked Go binaries skip NSS, so common endpoints for the region are also listed in
   `/etc/hosts`. Anything that bypasses both reaches AWS with placeholder keys and fails.
   Not supported yet: presigned URLs made inside the sandbox, and S3's signed streaming uploads.
+- **Anthropic (optional)**: with `[claude] auth = "api-key"`, the egress policy sets the key as
+  `x-api-key` on requests to api.anthropic.com (`sbx secret anthropic -p P`); Claude Code in the
+  sandbox sends a placeholder in its place.
 - **OpenAI (optional)**: with `[codex] auth = "api-key"`, the egress policy adds the key to requests to
   api.openai.com.
 - **Antigravity**: the exception. sbx gives it nothing, and a person who signs in to it does so inside the
@@ -2137,6 +2143,7 @@ sbx secret github -p P < token                  # your GitHub token, on stdin
 sbx init -p P                                   # AWS: the edge CA; its key lives only in P's Modal environment
 sbx aws-setup -p P --aws-profile <aws-profile>  # AWS: OIDC provider + role; prints the role_arn to set
 sbx secret openai -p P < key                    # only for [codex] auth = "api-key"
+sbx secret anthropic -p P < key                 # only for [claude] auth = "api-key"
 sbx doctor -p P                                 # repeat until it says ready
 ```
 `sbx secret github -p P --from-profile Q` copies a token another profile already has.
