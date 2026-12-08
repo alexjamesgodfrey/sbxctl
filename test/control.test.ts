@@ -870,6 +870,59 @@ describe("a control plane whose configuration is data", () => {
     }
   })
 
+  test("a program that only one profile lets in is told who it is, and handed that profile alone", async () => {
+    // A second issuer, for programs: the same keys, another address.
+    let ci = ""
+    const ciServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (request): Response => {
+        const path = new URL(request.url).pathname
+        const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } })
+        if (path === "/.well-known/openid-configuration") return json({ issuer: ci, jwks_uri: `${ci}/jwks` })
+        if (path === "/jwks") return json({ keys: [jwk] })
+        return json({ error: "not found" }, 404)
+      },
+    })
+    ci = `http://127.0.0.1:${ciServer.port}`
+    const file = join(TMP, "programs.toml")
+    const auth = `provider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\n`
+    writeFileSync(
+      file,
+      `default_profile = "team"\n[profiles.team]\nprovider = "modal"\n[profiles.team.modal]\nprofile = "team"\n[profiles.team.ssh]\nenabled = true\n[profiles.team.auth]\n${auth}` +
+        `[profiles.jobs]\nprovider = "modal"\n[profiles.jobs.modal]\nprofile = "team"\n[profiles.jobs.ssh]\nenabled = true\n[profiles.jobs.auth]\n${auth}` +
+        `[[profiles.jobs.auth.also]]\nissuer = "${ci}"\naudience = "sbx-ci"\nperson = "ci"\n[profiles.jobs.auth.also.require]\nrepository = "acme/app"\n`,
+    )
+    const toml = tomlRoot(file)
+    const keeper = serve({ root: toml, host: "127.0.0.1", port: 0, say: () => {}, self: SELF })
+    try {
+      const at = `http://127.0.0.1:${keeper.server.port}`
+      const now = Math.floor(Date.now() / 1000)
+      const program = { authorization: `Bearer ${await sign({ iss: ci, aud: "sbx-ci", sub: "repo:acme/app:ref:refs/heads/main", repository: "acme/app", iat: now, exp: now + 300 })}` }
+      // Asked of no profile: the default one does not know it, the one it is for does.
+      expect(await (await fetch(`${at}/v1/me`, { headers: program })).json()).toEqual({ person: "ci", email: null, admin: false, signedIn: true })
+      const handed = (await (await fetch(`${at}/v1/config`, { headers: program })).json()) as { profiles: Record<string, unknown>; defaultProfile: string; person: string }
+      expect(Object.keys(handed.profiles)).toEqual(["jobs"])
+      expect(handed.defaultProfile).toBe("jobs")
+      expect(handed.person).toBe("ci")
+      // It runs commands in its own profile, and in no other.
+      world.reset()
+      expect((await post(at, "/v1/call", { profile: "jobs", argv: ["ls", "--json"] }, program)).status).toBe(200)
+      expect(world.calls()[0]!.env).toMatchObject({ SBX_SERVED: "1", SBX_USER: "ci" })
+      expect((await post(at, "/v1/call", { profile: "team", argv: ["ls", "--json"] }, program)).status).toBe(401)
+      // Another repository's program is nobody.
+      const other = { authorization: `Bearer ${await sign({ iss: ci, aud: "sbx-ci", sub: "repo:eve/app:ref:refs/heads/main", repository: "eve/app", iat: now, exp: now + 300 })}` }
+      expect((await fetch(`${at}/v1/me`, { headers: other })).status).toBe(401)
+      // A person of both profiles is handed both.
+      const ada = (await (await fetch(`${at}/v1/config`, { headers: await as("ada@example.com") })).json()) as { profiles: Record<string, unknown>; defaultProfile: string }
+      expect(Object.keys(ada.profiles).sort()).toEqual(["jobs", "team"])
+      expect(ada.defaultProfile).toBe("team")
+    } finally {
+      keeper.stop()
+      void ciServer.stop(true)
+    }
+  })
+
   test("hands everyone the team's settings its admins changed there, read for each request, under each person's own", async () => {
     const file = join(TMP, "team-keeper.toml")
     writeFileSync(

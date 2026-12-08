@@ -497,7 +497,7 @@ describe("config.toml", () => {
     const settings = root(BASE + '[defaults.welcome]\ncodex_model = "gpt-old"\n[profiles.a.agents]\nclaude = false\n[profiles.a.models]\ncodex_auth = "api-key"\n').describe!("a")
     const section = (name: string) => Object.fromEntries((settings.sections.find((s) => s.name === name)?.entries ?? []).map((e) => [e.key, `${JSON.stringify(e.value)} (${e.from})`]))
     expect(section("codex")).toEqual({ enabled: "true (default)", model: '"gpt-old" (your defaults)', auth: '"api-key" (yours)', secret: '"sbx-openai" (default)' })
-    expect(section("claude")).toEqual({ enabled: "false (yours)", model: '"claude-opus-5-5" (default)' })
+    expect(section("claude")).toEqual({ enabled: "false (yours)", model: '"claude-opus-5-5" (default)', auth: '"proxy" (default)', secret: '"sbx-anthropic" (default)' })
     expect(settings.sections.map((s) => s.name)).not.toContain("agents")
     expect(Object.keys(section("welcome"))).toEqual(["enabled", "prompt", "threads"])
     expect(Object.keys(section("models"))).toEqual(["anthropic_base_url", "openai_base_url", "tailnet_forwards", "key_secret"])
@@ -822,6 +822,25 @@ describe("the Codex app", () => {
 })
 
 describe("co-authors", () => {
+  test("[claude] auth: an API key added at the egress, in place of the model proxy", async () => {
+    const keyed = root(BASE + '[profiles.a.claude]\nauth = "api-key"\n').profile("a")
+    const claude = keyed.plugins.find((p) => p.id === "claude")!
+    expect(claude.requires).toEqual(["egress.headerInjection", "secrets"])
+    expect(claude.commands!.map((c) => c.name)).toEqual(["secret anthropic"])
+    const spec = await claude.sandbox!({ sandbox: {}, settings: {}, registry: {} } as never)
+    expect(spec).toEqual({
+      env: { IS_SANDBOX: "1", ANTHROPIC_API_KEY: "sbx-placeholder" },
+      egress: [{ domain: "api.anthropic.com", headers: { "x-api-key": "$ANTHROPIC_API_KEY" }, secret: "sbx-anthropic" }],
+    })
+    const named = root(BASE + '[profiles.a.claude]\nauth = "api-key"\nsecret = "jobs-anthropic"\n').profile("a").plugins.find((p) => p.id === "claude")!
+    expect(((await named.sandbox!({} as never)) as unknown as { egress: Array<{ secret: string }> }).egress[0]!.secret).toBe("jobs-anthropic")
+    // Through the proxy, as before: no requirement, no command, no egress rule.
+    const proxied = root(BASE).profile("a").plugins.find((p) => p.id === "claude")!
+    expect(proxied.requires).toBeUndefined()
+    expect(proxied.commands).toEqual([])
+    expect(refusal(() => root(BASE + '[profiles.a.claude]\nauth = "oauth"\n').profile("a"))).toContain('[claude] auth is "proxy" or "api-key"')
+  })
+
   test("[start]: a command the sandbox runs on every wake; [sandbox] fresh starts every wake from the image", () => {
     expect(ids(root(BASE).profile("a"))).not.toContain("start")
     expect(root(BASE).profile("a").settings.fresh).toBeUndefined()

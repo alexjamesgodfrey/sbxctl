@@ -134,8 +134,43 @@ export const serve = (options: ServeOptions) => {
     carry.child.kill()
   }
 
+  /**
+   * Who a request is from, for the profile it names. One that names none (who am I, what do you
+   * serve) is asked of the default profile first and then of the others: a profile can let in
+   * someone the default one does not know, such as a program that only it is for.
+   */
   const caller = async (request: Request, named: unknown): Promise<Caller> => {
-    const name = typeof named === "string" && named ? named : defaultProfile
+    if (typeof named === "string" && named) return callerOf(request, named)
+    try {
+      return await callerOf(request, defaultProfile)
+    } catch (first) {
+      if (!(first instanceof Refused) || first.status !== 401 || !request.headers.get("authorization")) throw first
+      for (const name of profiles.keys()) {
+        if (name === defaultProfile) continue
+        try {
+          return await callerOf(request, name)
+        } catch {
+          // Not this one's either: the next.
+        }
+      }
+      throw first
+    }
+  }
+
+  /** Whether a profile lets in whoever sent the request (the profile's own word, not the default's). */
+  const admits = async (request: Request, name: string): Promise<boolean> => {
+    const profile = profiles.get(name)
+    if (!profile?.auth) return true
+    const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1]
+    if (!token) return false
+    const accessToken = request.headers.get("x-sbx-access-token")?.trim()
+    return profile.auth.verify(token, accessToken ? { accessToken } : {}).then(
+      () => true,
+      () => false,
+    )
+  }
+
+  const callerOf = async (request: Request, name: string): Promise<Caller> => {
     const profile = profiles.get(name)
     if (!profile) throw new Refused(404, `this control plane has no profile called ${name}: it serves ${[...profiles.keys()].join(", ")}`)
     let person: PersonInfo = {}
@@ -470,11 +505,13 @@ export const serve = (options: ServeOptions) => {
       if (!root.toml) return json({ error: "this control plane's configuration is code, which it does not hand out: a machine uses its profiles with a config of its own ([control] url)" }, 404)
       const all: Record<string, unknown> = {}
       for (const name of profiles.keys()) {
+        // Only what they may use: a profile that would refuse them is not theirs to be handed.
+        if (who.identity && name !== who.profile.name && !(await admits(request, name))) continue
         const settings = who.identity ? (name === who.profile.name ? who.settings : await settingsOf(profiles.get(name)!, who.identity.person)) : undefined
         const team = who.identity ? (name === who.profile.name ? who.team : await teamOf(profiles.get(name)!)) : undefined
         all[name] = sectionsForClient(root.toml, name, settings, team)
       }
-      return json({ defaultProfile, profiles: all, person: who.identity?.person ?? me() })
+      return json({ defaultProfile: defaultProfile in all ? defaultProfile : (Object.keys(all)[0] ?? defaultProfile), profiles: all, person: who.identity?.person ?? me() })
     }
     if (path === "/v1/commands" && request.method === "GET") {
       const who = await caller(request, url.searchParams.get("profile"))

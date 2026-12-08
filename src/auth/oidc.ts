@@ -56,6 +56,14 @@ export interface OidcIssuer {
   readonly clientId?: string
   readonly audience?: string
   readonly require?: Readonly<Record<string, string>>
+  /**
+   * For an issuer that signs in programs, not people (a CI system's workflows): whatever shows a
+   * token of it that carries every `require` claim is this one name in sbx, with no email and
+   * never an admin. Such an issuer signs for anyone's programs, so `require` is what says whose
+   * these are (for GitHub Actions: `repository`, and `ref` or `job_workflow_ref`), and has to
+   * name at least one claim. The name may not be one a person of the profile has.
+   */
+  readonly person?: string
 }
 
 export const DEFAULT_SCOPES = ["openid", "email", "profile", "offline_access"]
@@ -136,6 +144,10 @@ export const oidc = (options: OidcOptions): AuthProvider => {
   for (const other of options.also ?? []) {
     issuerUrl(other.issuer)
     if (!other.clientId && !other.audience) throw new Error(`${other.issuer}: also needs client_id or audience, what its tokens are made out to`)
+    if (other.person !== undefined) {
+      if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(other.person) || other.person === "root" || other.person === "cron") throw new Error(`${other.issuer}: person is a name in sandboxes (lowercase letters, digits, dashes and underscores), not ${JSON.stringify(other.person)}`)
+      if (!Object.keys(other.require ?? {}).length) throw new Error(`${other.issuer}: with person, require says which of the issuer's programs these are: [auth.also.require] repository = "owner/name", say. Without it anyone's would be taken`)
+    }
   }
   const lower = (list: ReadonlyArray<string> | undefined) => (list ?? []).map((one) => String(one).trim().toLowerCase()).filter(Boolean)
   const allow = lower(options.allow)
@@ -146,15 +158,30 @@ export const oidc = (options: OidcOptions): AuthProvider => {
   for (const [email, name] of Object.entries(people)) {
     if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(name) || name === "root" || name === "cron") throw new Error(`[auth.people] ${email}: a name in sandboxes is lowercase letters, digits, dashes and underscores, not ${JSON.stringify(name)}`)
   }
+  // A program is never one of the profile's people: it would be given what is theirs.
+  const nameOf = (email: string): string | undefined => {
+    if (email in people) return people[email]
+    try {
+      return personOf(email)
+    } catch {
+      // An email that gives no name is refused when it signs in, not here.
+      return undefined
+    }
+  }
+  for (const other of options.also ?? []) {
+    if (other.person !== undefined && [...Object.values(people), ...[...allow, ...admins].map(nameOf)].includes(other.person)) {
+      throw new Error(`${other.issuer}: person "${other.person}" is the name of one of the profile's people; a program's name is its own`)
+    }
+  }
   const get = options.fetch ?? fetch
   const now = options.now ?? (() => Date.now() / 1000)
   const scopes = options.scopes?.length ? [...options.scopes] : DEFAULT_SCOPES
 
   /** Each issuer whose tokens are taken: the profile's own first. */
   const issuers = [
-    { issuer, clientId: options.clientId, audience: options.audience, require: options.require },
-    ...(options.also ?? []).map((other) => ({ issuer: issuerUrl(other.issuer), clientId: other.clientId, audience: other.audience, require: other.require })),
-  ].map((spec) => checker(spec))
+    { issuer, clientId: options.clientId, audience: options.audience, require: options.require, person: undefined as string | undefined },
+    ...(options.also ?? []).map((other) => ({ issuer: issuerUrl(other.issuer), clientId: other.clientId, audience: other.audience, require: other.require, person: other.person })),
+  ].map((spec) => ({ ...checker(spec), person: spec.person }))
 
   /** Who each token was found to be, until it ends: the issuer is not asked about every request. */
   const known = new Map<string, { readonly identity: Identity; readonly until: number }>()
@@ -166,10 +193,22 @@ export const oidc = (options: OidcOptions): AuthProvider => {
     const claimed = claimedIssuer(token)
     const by = issuers.find((one) => one.issuer === claimed) ?? issuers[0]!
     const { email, verified, claims } = await by.identify(token, more.accessToken)
+    if (by.person !== undefined) {
+      // A program's token: its issuer signed it, it is for this profile, and it carries what
+      // `require` asks. That is all there is to who it is.
+      const program: Identity = { subject: `${by.issuer}#${String(claims.sub ?? by.person)}`, person: by.person, admin: false }
+      if (known.size > 10_000) known.clear()
+      known.set(token, { identity: program, until: Math.min(Number(claims.exp), now() + 600) })
+      return program
+    }
     if (!email) throw new Error("your sign-in names no email, which is how this profile knows its people (sign in again with the scope email: `sbx login`)")
     if (verified === false || verified === "false") throw new Error(`${email} is not verified at ${by.issuer}`)
     const admin = admins.includes(email)
     if (!admin && !allow.includes(email) && !(domain && email.endsWith(`@${domain}`))) throw new Error(`${email} may not use this profile: whoever runs its control plane adds you to [auth] allow`)
+    // Someone let in by their domain whose name is a program's would be taken for it.
+    if ((options.also ?? []).some((other) => other.person !== undefined && other.person === (people[email] ?? personOf(email)))) {
+      throw new Error(`${email} would be called ${people[email] ?? personOf(email)} in sandboxes, which is a program's name in this profile: whoever runs its control plane names you, [auth.people] "${email}" = "<name>"`)
+    }
     const identity: Identity = { subject: `${by.issuer === issuer ? "" : `${by.issuer}#`}${String(claims.sub ?? email)}`, email, person: people[email] ?? personOf(email), admin }
     // Not for long, so that someone taken off the issuer is not let in for hours.
     if (known.size > 10_000) known.clear()

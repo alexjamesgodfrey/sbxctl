@@ -15,7 +15,7 @@ import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type Provider
 import type { StateProvider } from "../src/core/state-provider.ts"
 
 /** Everything a provider can do. Every provider snapshots an instance as it exits. */
-export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "volumes", "tunnels", "connectTokens", "images"]
+export const ALL_CAPABILITIES: ReadonlyArray<Capability> = ["egress.headerInjection", "sidecars", "sidecars.identity", "snapshots", "runtime.vm", "secrets", "volumes", "egress.allowlist", "tunnels", "connectTokens", "images"]
 
 export interface ExecCall {
   /** The instance's id. */

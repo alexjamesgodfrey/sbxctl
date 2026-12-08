@@ -410,6 +410,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           const runtime = part.runtime === "vm" || spec.runtime === "vm" ? "vm" : (part.runtime ?? spec.runtime)
           const ports = [...(spec.ports ?? []), ...(part.ports ?? [])]
           const inboundCidrs = [...(spec.inboundCidrs ?? []), ...(part.inboundCidrs ?? [])]
+          const outbound =
+            spec.outbound || part.outbound
+              ? { ...(spec.outbound?.only || part.outbound?.only ? { only: true } : {}), allow: [...new Set([...(spec.outbound?.allow ?? []), ...(part.outbound?.allow ?? [])])] }
+              : undefined
           spec = {
             env: { ...spec.env, ...part.env },
             egress: [...spec.egress, ...(part.egress ?? [])],
@@ -417,7 +421,16 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(ports.length ? { ports } : {}),
             ...(inboundCidrs.length ? { inboundCidrs } : {}),
             ...(runtime ? { runtime } : {}),
+            ...(outbound ? { outbound } : {}),
           }
+        }
+        // What plugins would need of a list only counts where something holds the sandbox to one.
+        if (spec.outbound && !spec.outbound.only) {
+          const { outbound: _unheld, ...open } = spec
+          spec = open
+        }
+        if (spec.outbound && !provider.capabilities.has("egress.allowlist")) {
+          return yield* fail(`profile ${profile.name}: its sandboxes are held to a list of destinations ([egress] allow), which the ${provider.name} provider can't do ("egress.allowlist")`)
         }
         if (mounts.size) spec = { ...spec, volumes: [...mounts.values()].map((m) => m.volume) }
         // A secret named for a person is, in a sandbox, its maker's own.
@@ -435,6 +448,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const parts = yield* each((p) => (part(p) && p.guest ? lift(p.id, () => p.guest!(wctx(p, sandbox, flags))) : undefined))
         const core = {
           SBX_NAME: sandbox.name,
+          SBX_PROFILE: profile.name,
           SBX_REPO: sandbox.repo ?? "",
           SBX_BRANCH: sandbox.branch ?? "",
           SBX_WORKDIR: sandbox.workdir,
@@ -455,6 +469,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const shared: GuestContribution = {
           files: [
             { path: "/run/sbx/agents.json", content: JSON.stringify(registry.agents) },
+            // What was noted on the sandbox (`sbx tag`), as it was when this boot began: how
+            // whoever wakes it tells what runs in it something (a commit, a pull request).
+            // Read anew: `sbx up NAME --tag ...` sets them just before the boot it starts.
+            { path: "/run/sbx/tags.json", content: JSON.stringify(tagsOf((store.get(sandbox.name) ?? sandbox).plugins.core?.tags)), mode: "644" },
             { path: "/run/sbx/mcp.json", content: JSON.stringify(registry.mcpServers), mode: "644" },
           ],
         }

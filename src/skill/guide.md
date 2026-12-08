@@ -218,7 +218,7 @@ A profile's plugins add commands, listed under `pluginCommands` in `sbx commands
 | command | plugin | what it does |
 | --- | --- | --- |
 | `sbx ssh NAME [--no-wake] -- COMMAND...` | ssh | a command in the sandbox over ssh, as the person's own account; wakes it if it is asleep. Without a command it is a shell for a person. `--no-wake`: only if it is awake, else exit 255 and nothing is woken. For plain `ssh` and for apps, the host `sbx-NAME` wakes it and `sbx-NAME.nowake` never does; `SBX_SSH_NO_WAKE=1` in ssh's environment makes any connection one that never wakes. Use the no-wake form for anything that connects again by itself |
-| `sbx secret github`, `sbx secret openai`, `sbx secret models`, `sbx secret aws`, `sbx secret opencode PROVIDER` | github, codex, models, aws, opencode | store a credential with the provider. The secret is read from stdin: the person runs these, as `sbx secret opencode morph -p work < key-file` or `pbpaste \| sbx secret opencode morph -p work`, never with the key typed on the command line. `--help` says what one takes |
+| `sbx secret github`, `sbx secret openai`, `sbx secret anthropic`, `sbx secret models`, `sbx secret aws`, `sbx secret opencode PROVIDER` | github, codex, claude, models, aws, opencode | store a credential with the provider. The secret is read from stdin: the person runs these, as `sbx secret opencode morph -p work < key-file` or `pbpaste \| sbx secret opencode morph -p work`, never with the key typed on the command line. `--help` says what one takes |
 | `sbx init [--rotate-ca]`, `sbx aws-setup --aws-profile P` | aws | once per profile: the edge's certificate authority, and the AWS role. They change cloud accounts: the person runs these |
 | `sbx reserve --count N [--ttl 30m] [--wait] [--warm] [--no-image]`, `sbx reserve ls`, `sbx reserve rm ID...` (or `--all`: every one the person made) | the nitro provider | hold room on an AWS Nitro cluster for N sandboxes ahead of time, so that a batch of new ones starts in seconds instead of each waiting about two minutes for a node and its image; `--warm` pre-boots idle standby microVMs (ephemeral disk, claimed in place on `sbx up` for first boot or wake in ~1–2s). A sandbox that is made takes a slot's place by itself. Held room costs what its nodes cost until `--ttl` (12h at most) or `rm`: only when the person asks for it. `--json`: `reserve` `{ id, slots, ready, expires, cpu, memoryMiB, image, ttlSeconds, max, warm? }`; `ls` `{ profile, max, held, reservations: [{ id, by, slots, ready, expires, ..., warm? }] }`; `rm` `{ removed, slots }` |
 | `sbx sessions ls [--repo OWNER/NAME] [--person P] [--sandbox NAME] [--harness H]`, `sbx sessions search QUERY...` (same options), `sbx sessions show ID` | sessions | what the agents in sandboxes said, kept after a sandbox sleeps or is removed, from every repo, person and sandbox the profile's store holds: list, find the ones that have every word of QUERY, read one. Nothing is woken. `--json`: `sessions` of `{ id, title, harness, sandbox, person, repo, updatedAt }`, with `branch` and `commit` (where the sandbox's repo stood when the session was stored) when known (`search` adds `snippet`; `show` is one of them with `transcript`). A transcript is what was asked and answered, without tool calls or diffs: what a session changed in the code is in git, on that branch, if it was pushed |
@@ -743,6 +743,11 @@ to `/var/log/sbx-start.log` in the sandbox. What it wants kept it writes as text
 `$SBX_OUT`. It needs no end of its own: after a scheduled wake the sandbox goes to sleep when
 the command has ended, unless something else in it is in use by then. After `sbx up NAME` it
 stays up until it is idle, as any sandbox does, since someone asked for it.
+
+To tell a run something (a commit, a pull request), note it on the sandbox as tags before it
+wakes: `sbx tag nightly ref=4f2a91c --json`. Every boot finds the tags, as they were when it
+began, in `/run/sbx/tags.json`, and `$SBX_PROFILE` and `$SBX_NAME` say which profile and sandbox
+it is.
 
 How a run ended:
 

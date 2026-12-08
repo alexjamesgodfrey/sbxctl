@@ -271,6 +271,17 @@ secret = "sbx-morph"                   # then the person runs: sbx secret openco
 models = { morph-kimik3 = { name = "Kimi K3 (Morph)", tool_call = true, reasoning = true } }
 ```
 
+To hold a profile's sandboxes to a list of destinations, for ones that run with nobody watching.
+They then reach these, the hosts their credentials are for (GitHub, a model's key, each
+`egress.header`), and nothing else, so list what the work needs (package registries too). A
+domain is TLS on port 443 (`*.example.com`: its subdomains); a CIDR, any port. Only the profile's
+file changes it. On Modal:
+
+```toml
+[profiles.jobs.egress]
+allow = ["registry.npmjs.org", "*.githubusercontent.com"]
+```
+
 A token for any other service, added to its requests outside the sandbox:
 
 ```toml
@@ -342,7 +353,7 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
 
 ## What stays with the person
 
-- **Credentials.** `sbx secret github`, `sbx secret openai`, `sbx secret models`,
+- **Credentials.** `sbx secret github`, `sbx secret openai`, `sbx secret anthropic`, `sbx secret models`,
   `sbx secret opencode PROVIDER`, `sbx secret aws` and `sbx secret set NAME` read a secret from stdin and store it with the provider. Tell the person the
   command; do not ask for the token and do not put one in a file. `sbx secret set NAME` keeps
   one that is the person's own: a setting names it `p.{person}.NAME`, which is, in each

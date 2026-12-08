@@ -35,6 +35,8 @@ export interface S3ConnectOverrides {
   readonly fetch?: (url: string, init: RequestInit) => Promise<Response>
   /** The link secret, in place of reading the provider secret. */
   readonly linkSecret?: () => Promise<string>
+  /** The wait between two tries at the relay. */
+  readonly pause?: (ms: number) => Promise<void>
 }
 
 /** The tunnel client T3's server runs for S3 Connect, at the version it asks for (2026.10.3 or
@@ -95,6 +97,73 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     return options.account || options.accounts?.[maker] || servedEmail()
   }
 
+  /** A link that was a sandbox's, as it is noted with the sandbox. */
+  interface Noted {
+    readonly environmentId?: string
+    readonly email?: string
+    /** Links of T3 servers this sandbox no longer has, still to be taken away at the relay. */
+    readonly stale?: ReadonlyArray<{ readonly environmentId: string; readonly email: string }>
+  }
+
+  /** Take one link away at the relay. true: gone (or it never was); false: not yet, ask again later. */
+  const unlink = async (ctx: SandboxContext, environmentId: string, email: string): Promise<boolean> => {
+    try {
+      await relayCall(ctx, email, "DELETE", `/v1/client/environment-links/${encodeURIComponent(environmentId)}`)
+      return true
+    } catch (cause) {
+      // Its tunnel goes once Cloudflare has seen the old server's connections close.
+      if (/upstream_unavailable/.test(String(cause))) return false
+      if (/not_found|404/.test(String(cause))) return true
+      throw cause
+    }
+  }
+
+  /** Link a running sandbox to its maker's account, when the maker is the one bringing it up and it is not linked yet. */
+  const link = async (ctx: SandboxContext, instance: Instance) => {
+    if (account(ctx.sandbox.owner || undefined) !== account()) return
+    // A schedule's wake runs as the maker with no sign-in of theirs to read an email from: the
+    // account this sandbox was linked to before is theirs still.
+    const email = emailOf(ctx) || (ctx.state.get() as Noted).email
+    if (!email) return ctx.say(`s3: no S3 Connect account for ${account()}: [s3] accounts or a sign-in to the control plane names one`)
+    const state = await ask(instance, "state")
+    if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return
+    const flags = { notificationsEnabled: true, liveActivitiesEnabled: true, managedTunnelsEnabled: true }
+    const { challenge } = await relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", flags)
+    const proof = await ask(instance, "proof", {
+      challenge,
+      relayIssuer: relay,
+      endpoint: { httpBaseUrl: T3, wsBaseUrl: T3.replace(/^http/, "ws"), providerKind: "cloudflare_tunnel" },
+      origin: { localHttpHost: "127.0.0.1", localHttpPort: 3773 },
+    })
+    const made = await relayCall(ctx, email, "POST", "/v1/client/environment-links", { proof, ...flags })
+    // A sandbox whose T3 server is another than the one that was linked before (it starts every
+    // wake from the profile's image) leaves that server's link behind: it is taken away below,
+    // and kept in mind until the relay lets it go.
+    const before = ctx.state.get() as Noted
+    const stale = [
+      ...(before.stale ?? []),
+      ...(before.environmentId && before.email && before.environmentId !== made.environmentId ? [{ environmentId: before.environmentId, email: before.email }] : []),
+    ]
+    // Noted first: whatever happens next, `sbx rm` takes the link away.
+    ctx.state.set({ environmentId: made.environmentId, email, ...(stale.length ? { stale } : {}) })
+    await ask(instance, "config", {
+      relayUrl: relay,
+      relayIssuer: made.relayIssuer,
+      cloudUserId: made.cloudUserId,
+      environmentCredential: made.environmentCredential,
+      cloudMintPublicKey: made.cloudMintPublicKey,
+      endpointRuntime: made.endpointRuntime,
+    })
+    ctx.say(`${ctx.sandbox.name} is in ${email}'s S3 Connect`)
+    if (stale.length) {
+      const left: Array<{ environmentId: string; email: string }> = []
+      for (const old of stale) {
+        if (!(await unlink(ctx, old.environmentId, old.email).catch(() => false))) left.push(old)
+      }
+      ctx.state.set({ stale: left })
+    }
+  }
+
   return {
     id: "s3",
     kind: "client",
@@ -112,53 +181,36 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     ],
     // The sandbox's T3 server talks to the S3 relay, not T3's.
     sandbox: () => ({ env: { T3CODE_RELAY_URL: relay } }),
-    admit: async (ctx, instance) => {
-      // Linked to its maker's account, when the maker is the one bringing it up.
-      if (account(ctx.sandbox.owner || undefined) !== account()) return
-      const email = emailOf(ctx)
-      if (!email) return ctx.say(`s3: no S3 Connect account for ${account()}: [s3] accounts or a sign-in to the control plane names one`)
-      const state = await ask(instance, "state")
-      if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return
-      const flags = { notificationsEnabled: true, liveActivitiesEnabled: true, managedTunnelsEnabled: true }
-      const { challenge } = await relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", flags)
-      const proof = await ask(instance, "proof", {
-        challenge,
-        relayIssuer: relay,
-        endpoint: { httpBaseUrl: T3, wsBaseUrl: T3.replace(/^http/, "ws"), providerKind: "cloudflare_tunnel" },
-        origin: { localHttpHost: "127.0.0.1", localHttpPort: 3773 },
-      })
-      const link = await relayCall(ctx, email, "POST", "/v1/client/environment-links", { proof, ...flags })
-      // Noted first: whatever happens next, `sbx rm` takes the link away.
-      ctx.state.set({ environmentId: link.environmentId, email })
-      await ask(instance, "config", {
-        relayUrl: relay,
-        relayIssuer: link.relayIssuer,
-        cloudUserId: link.cloudUserId,
-        environmentCredential: link.environmentCredential,
-        cloudMintPublicKey: link.cloudMintPublicKey,
-        endpointRuntime: link.endpointRuntime,
-      })
-      ctx.say(`${ctx.sandbox.name} is in ${email}'s S3 Connect`)
+    admit: (ctx, instance) => link(ctx, instance),
+    // A wake nobody asked for by hand (a schedule's) lets nobody in, so `admit` is not called
+    // for it. The sandbox is its maker's all the same, woken as them: one whose T3 server is not
+    // linked (it starts every wake from the profile's image) is linked here.
+    afterBoot: async (ctx, instance) => {
+      if (ctx.sandbox.unattended) await link(ctx, instance)
     },
     // Where the credentials are: the link goes with the sandbox.
     removed: async (ctx) => {
-      const { environmentId, email } = ctx.state.get() as { environmentId?: string; email?: string }
+      const { environmentId, email, stale } = ctx.state.get() as Noted
       if (!environmentId || !email) return
       // A person's machine using a control plane has no secret to read: the control plane did it.
       const readable = overrides.linkSecret !== undefined || (await ctx.provider.readSecret(secretName).then(() => true, () => false))
       if (!readable) return
-      // The link goes at once. Its tunnel goes once Cloudflare has seen the sandbox's connections
-      // close, which can take a minute after the sandbox stopped: the relay is asked again until then.
-      const path = `/v1/client/environment-links/${encodeURIComponent(environmentId)}`
-      for (let attempt = 1; ; attempt++) {
-        try {
-          await relayCall(ctx, email, "DELETE", path)
-          return
-        } catch (cause) {
-          if (attempt >= 12 || !/upstream_unavailable/.test(String(cause))) throw cause
-          await new Promise((done) => setTimeout(done, 10_000))
+      // Each link goes at once. Its tunnel goes once Cloudflare has seen the server's connections
+      // close, which can take a minute after it stopped: the relay is asked again until then.
+      // That holds for the links of T3 servers this sandbox had before as much as for its
+      // last one: after this, nothing remembers them.
+      const pause = overrides.pause ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)))
+      const gone = async (id: string, of: string) => {
+        for (let attempt = 1; ; attempt++) {
+          if (await unlink(ctx, id, of)) return
+          if (attempt >= 12) throw new Error(`S3 Connect still holds ${id} for ${of}: its tunnel has not closed`)
+          await pause(10_000)
         }
       }
+      const failed: string[] = []
+      for (const old of stale ?? []) await gone(old.environmentId, old.email).catch((cause) => void failed.push(String(cause instanceof Error ? cause.message : cause)))
+      await gone(environmentId, email)
+      if (failed.length) throw new Error(failed.join("; "))
     },
   }
 }

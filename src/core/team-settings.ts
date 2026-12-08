@@ -41,8 +41,8 @@ const FILE_ONLY_KEYS = new Set([
   "modal.profile", "modal.secret", "exe.ssh_key", "exe.secret", "nitro.aws_profile", "nitro.kubeconfig", "nitro.kube_context", "nitro.sidecar_service_account",
   "tailscale.oauth_file", "extra_tailnet.oauth_file",
   // Provider secrets, and the addresses a secret is sent to: a new one could send a team secret anywhere.
-  "codex.secret", "github.secret", "aws.secret", "aws.role_arn", "s3.secret", "s3.relay_url", "edge.ca_secret",
-  "models.key_secret", "models.anthropic_base_url", "models.openai_base_url", "opencode.providers", "egress.header", "mcp.servers",
+  "codex.secret", "claude.secret", "github.secret", "aws.secret", "aws.role_arn", "s3.secret", "s3.relay_url", "edge.ca_secret",
+  "models.key_secret", "models.anthropic_base_url", "models.openai_base_url", "opencode.providers", "egress.header", "egress.allow", "mcp.servers",
   // Whether the profile is shared at all, and what it is built on.
   "shared", "extends",
 ])

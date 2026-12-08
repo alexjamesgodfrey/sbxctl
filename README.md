@@ -101,7 +101,7 @@ The built-in ones:
 | aws | credential | the edge sidecar that re-signs AWS requests | `[aws] enabled = true`, `[edge]` | `aws({ roleArn })` | `sidecars`, `secrets`; with a role also `sidecars.identity` |
 | egress-`<domain>` | credential | headers from a secret, set on requests to one domain | `[[egress.header]]` | `egressHeader({…})` | `egress.headerInjection` |
 | codex | harness | Codex, through the model proxy or with an API key added at the egress | `[codex] enabled` (on), `model`, `auth`, `secret` | `codex({ model, auth, secret })` | with an API key: `egress.headerInjection`, `secrets` |
-| claude | harness | Claude Code, through the model proxy | `[claude] enabled` (on), `model` | `claude({ model })` | |
+| claude | harness | Claude Code, through the model proxy or with an API key added at the egress | `[claude] enabled` (on), `model`, `auth`, `secret` | `claude({ model, auth, secret })` | with an API key: `egress.headerInjection`, `secrets` |
 | antigravity | harness | [Google Antigravity](#antigravity): Google's own client, which T3 runs and a terminal has as `agy`. A person signs in to it themselves, inside the sandbox | `[antigravity] enabled` (on) | `antigravity()` | |
 | opencode | harness | [OpenCode](#opencode), with model providers of yours whose keys are added at the egress | `[opencode] enabled = true`, `model`, `providers` | `opencode({ model, providers })` | with a provider secret: `egress.headerInjection`, `secrets` |
 | mcp | tool | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
@@ -446,7 +446,7 @@ credentials, and a `config.ts` is code that runs on your machine. sbx therefore 
 `sbx trust`, run in the repo (`sbx trust --revoke` takes it back):
 
 - A `config.toml` whose profiles all extend one of yours and set only `[sandbox]`, `[repo.*]`,
-  `[preview]`, `[sleep]`, `[welcome]`, `[claude]`, `[antigravity]`, `[codex] enabled` and `model` is
+  `[preview]`, `[sleep]`, `[welcome]`, `[antigravity]`, `[codex]` and `[claude] enabled` and `model` is
   trusted once, for the clone and its worktrees. It can change freely within that: none of it reaches your accounts.
   (`[cache]` is not on that list: its volume is where one sandbox leaves things for the next, so a
   repo's config that sets it is trusted only as it is.) Which of your
@@ -650,6 +650,34 @@ drives sbx through it without spawning it:
 
 A request to a team's control plane carries the issuer's ID token as `Authorization: Bearer`
 (`SBX_TOKEN` gives `sbx` one in place of `sbx login`, for a script).
+
+**A program as a caller.** A workflow has no email to be let in by. An issuer that signs in
+programs is named as one more issuer, with the name everything it signs for goes by:
+
+```toml
+[[profiles.jobs.auth.also]]
+issuer = "https://token.actions.githubusercontent.com"     # GitHub Actions
+audience = "https://sbx.example.com"                       # what the workflow asks its token for
+person = "ci"                                              # its name in sbx: no email, never an admin
+
+[profiles.jobs.auth.also.require]                          # which of the issuer's programs: it signs for anyone's
+repository = "acme/app"
+ref = "refs/heads/main"
+```
+
+A token of that issuer that carries every `require` claim is `ci`: it makes, wakes and runs
+commands in the profile's sandboxes like any person of the profile, keeps no team secret, and
+has no secrets of its own unless someone keeps them under its name. `require` has to name a
+claim, and the name may not be a person's. Say it in the profiles a program is for, not in
+`[defaults]`: whoever can run that workflow can then run commands in every sandbox of the
+profile. In a GitHub workflow (`permissions: id-token: write`), each command gets a token of its
+own, since they last minutes:
+
+```sh
+token() { curl -sSf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://sbx.example.com" | jq -r .value; }
+token | sbx login https://sbx.example.com --token-stdin    # once: the control plane hands over its profiles
+SBX_TOKEN=$(token) sbx up nightly -p jobs --no-open --json
+```
 
 ### Published ports
 
@@ -935,6 +963,11 @@ else in it is in use by then. A sandbox someone woke by hand (`sbx up NAME`) run
 stays up until it is idle, like any other; `sbx up NAME --no-start` wakes one without running it.
 While the command runs the sandbox counts as in use (`start` in `sbx activity`).
 
+**Telling a run something.** Whoever wakes the sandbox notes it as [tags](#lifecycle-and-commands)
+first (`sbx tag nightly ref=4f2a91c pr=812`): each boot finds the sandbox's tags, as they were
+when it began, in `/run/sbx/tags.json`, and `$SBX_PROFILE` and `$SBX_NAME` say which profile and
+sandbox it is, for a script that serves several.
+
 **How it ended** is read out of the sandbox, which is given no credential for that, by whatever
 acts on the profile's schedules: every `sbx wake --due` also looks at the sandboxes that are
 awake, so within a minute of the command ending its result is taken. `sbx sleep NAME` takes it
@@ -1095,7 +1128,10 @@ leave them out; `antigravity()` is the third). Off removes its CLI from the sand
 pane and skips its credentials; turning it back on restores it on the next boot.
 `[codex] auth = "api-key"` (`codex({ auth: "api-key" })`) sends Codex straight to api.openai.com with a
 key stored as the provider secret `sbx-openai` (`sbx secret openai -p P`), added at the egress; the
-default `"proxy"` uses the model proxy like Claude.
+default `"proxy"` uses the model proxy like Claude. Claude Code has the same choice:
+`[claude] auth = "api-key"` (`claude({ auth: "api-key" })`) sends it straight to api.anthropic.com with
+the key in the provider secret `sbx-anthropic` (`sbx secret anthropic -p P`), added at the egress, for a
+profile without a model proxy: sandboxes that run with nobody signed in, say.
 
 ### Antigravity
 
@@ -1583,6 +1619,13 @@ sandbox. A sandbox stays linked across sleeps, and `sbx rm` unlinks it. `account
 in sandboxes to their S3 account's email, where that is not the email they signed in to the control
 plane with.
 
+A sandbox that [wakes on a schedule](#scheduled-wakes) is woken as its maker's, so it is in their
+S3 Connect then too. One that starts every wake from the profile's image (`[sandbox] fresh`) has a
+new T3 server each time: it is linked again on each wake, and the link the last server had is
+taken away. One sandbox is in one account: S3 Code's server keeps a single account it is linked
+to, so a teammate sees someone else's sandbox in the list of the control plane's sandboxes, not
+among their own environments.
+
 ## Rex
 
 Every sandbox also runs a [Rex](https://www.superlogical.com/rex) server, one for the sandbox, which
@@ -1665,6 +1708,9 @@ This relies on what version 26.1123 of the app reads, which an update could chan
   Statically linked Go binaries skip NSS, so common endpoints for the region are also listed in
   `/etc/hosts`. Anything that bypasses both reaches AWS with placeholder keys and fails.
   Not supported yet: presigned URLs made inside the sandbox, and S3's signed streaming uploads.
+- **Anthropic (optional)**: with `[claude] auth = "api-key"`, the egress policy sets the key as
+  `x-api-key` on requests to api.anthropic.com (`sbx secret anthropic -p P`); Claude Code in the
+  sandbox sends a placeholder in its place.
 - **OpenAI (optional)**: with `[codex] auth = "api-key"`, the egress policy adds the key to requests to
   api.openai.com.
 - **Antigravity**: the exception. sbx gives it nothing, and a person who signs in to it does so inside the
@@ -1674,6 +1720,24 @@ This relies on what version 26.1123 of the app reads, which an update could chan
   named for them: `secret = "p.{person}.linear"` is, in each sandbox, the secret its maker keeps with
   `sbx secret set linear` (`printf 'LINEAR_API_KEY=%s\n' "$KEY" | sbx secret set linear`). An [MCP server](#mcp-servers) with
   a `secret` gets its headers the same way.
+- **Where a sandbox may connect to**: anywhere, unless the profile holds its sandboxes to a list:
+
+  ```toml
+  [profiles.jobs.egress]
+  allow = ["registry.npmjs.org", "*.githubusercontent.com", "203.0.113.0/24"]
+  ```
+
+  They then reach those, the hosts their credentials are for (GitHub's, a model's key, each
+  `[[egress.header]]`), and nothing else. A domain is reached as TLS on port 443, by the name the
+  client asks for (`*.example.com`: its subdomains, not the domain itself); a CIDR on any port.
+  `allow = []` leaves only the credentials' hosts. It is enforced outside the sandbox, by the
+  provider, so nothing in the sandbox can lift it, root included: an agent that was told what to
+  do by something it read cannot send what it found to an address of its choosing. It is for
+  sandboxes that run with nobody watching ([a start command](#a-start-command)); what a person
+  works in usually needs the whole internet. Package registries, a sign-in page, an MCP server:
+  whatever the work needs has to be on the list, and what is missing fails as a refused
+  connection. On Modal; a profile with a list on another provider is refused, with that said.
+  Only the profile's file changes it, not `sbx profile set` on a control plane.
 - **The browser**: the relay's token and the browser's sessions stay on the machine that lends it. The
   sandbox has a socket and no token; sbx's proxy on that machine adds the token and passes on only
   what browse's clients ask of a relay (its version, tools, instructions, tool calls and status), not
@@ -1743,6 +1807,7 @@ Each provider declares what it can do, and each plugin declares what it can't wo
 | `connectTokens` | short-lived tokens through the provider's proxy to one port | yes | yes | yes | no | ssh |
 | `images` | images built ahead of a sandbox, that any number of sandboxes start from | yes | no | yes | yes | `sbx image build` and `bake` |
 | `volumes` | persistent named volumes mounted into sandboxes | yes | no | no | yes | cache |
+| `egress.allowlist` | a sandbox held to a list of destinations, everything else refused outside it | yes | no | no | no | `[egress] allow` |
 
 - **Modal** (`[profiles.P.modal]`, or `modal({ profile, environment, app })`). Credentials
   come from a profile in `~/.modal.toml`. Instances are created in the Modal app `sbx` of the environment
@@ -2118,6 +2183,7 @@ sbx secret github -p P < token                  # your GitHub token, on stdin
 sbx init -p P                                   # AWS: the edge CA; its key lives only in P's Modal environment
 sbx aws-setup -p P --aws-profile <aws-profile>  # AWS: OIDC provider + role; prints the role_arn to set
 sbx secret openai -p P < key                    # only for [codex] auth = "api-key"
+sbx secret anthropic -p P < key                 # only for [claude] auth = "api-key"
 sbx doctor -p P                                 # repeat until it says ready
 ```
 `sbx secret github -p P --from-profile Q` copies a token another profile already has.

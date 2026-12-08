@@ -1281,6 +1281,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       )
       console.log(`  environment: ${Object.keys(plan.spec.env).sort().join(", ")}`)
       console.log(`  egress headers added for: ${plan.spec.egress.map((r) => r.domain).join(", ") || "none"}`)
+      if (plan.spec.outbound?.only) console.log(`  reaches only: ${[...plan.spec.outbound.allow, ...plan.spec.egress.map((r) => r.domain)].join(", ") || "nothing"}`)
       console.log(`  sidecars: ${plan.spec.sidecars.map((s) => `${s.name} (${s.memoryMiB} MiB${s.identityToken ? ", own identity" : ""})`).join(", ") || "none"}`)
       console.log(`  volumes: ${(plan.spec.volumes ?? []).map((v) => `${v.name}${v.subPath ? ` (its ${v.subPath})` : ""} at ${v.mountPath}${v.readOnly ? ", read-only" : ""}`).join(", ") || "none"}`)
       const steps = (kind: string) => plan.guest.files.filter((f) => f.startsWith(`/run/sbx/${kind}.d/`)).map((f) => f.slice(`/run/sbx/${kind}.d/`.length, -3)).join(" ")

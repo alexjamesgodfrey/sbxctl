@@ -43,7 +43,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "auth.allow_domain": "and everyone whose email is at this domain, e.g. \"example.com\"",
   "auth.admins": "who of them may also change what is the team's: a provider secret that is not a person's own",
   "auth.people": "a person's name in sandboxes by their email, [auth.people] \"ada.l@example.com\" = \"ada\", where what stands before the @ is not it",
-  "auth.also": "other issuers whose tokens are taken for the same people, [[auth.also]] issuer = \"https://...\" with client_id or audience (what its tokens are made out to) and an optional [auth.also.require]: an app that signs its people in elsewhere. `sbx login` signs in at the first issuer",
+  "auth.also": "other issuers whose tokens are taken for the same people, [[auth.also]] issuer = \"https://...\" with client_id or audience (what its tokens are made out to) and an optional [auth.also.require]. With person = \"NAME\" it is an issuer of programs, not people (GitHub Actions: issuer https://token.actions.githubusercontent.com): a token that carries every [auth.also.require] claim (repository, ref or job_workflow_ref) is that one name in sbx, with no email and never an admin; require must then name a claim, since such an issuer signs for anyone's programs: an app that signs its people in elsewhere. `sbx login` signs in at the first issuer",
   "auth.require": "claims a sign-in must carry, [auth.require] NAME = \"VALUE\": the token has that value there, or a list with it",
 
   "modal.profile": "Modal credentials: a profile in ~/.modal.toml. This or secret makes Modal a provider of the profile: the one its sandboxes run on, or with a section for another as well, one of those a sandbox can be made on (see provider)",
@@ -109,6 +109,8 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "codex.secret": "the provider secret holding the OpenAI key for auth \"api-key\" (`sbx secret openai`)",
 
   "claude.enabled": "Claude Code in sandboxes",
+  "claude.auth": "\"proxy\" (Claude Code through the model proxy, see [models]) or \"api-key\" (straight to Anthropic, the key added at the egress)",
+  "claude.secret": "the provider secret holding the Anthropic key for auth \"api-key\" (`sbx secret anthropic`)",
   "claude.model": "the model Claude starts with, in its first-boot pane and thread",
 
   "antigravity.enabled": "Google Antigravity in sandboxes: T3 runs it, a terminal has it as `agy`. A person signs in to it themselves, inside the sandbox, and only in a sandbox that is theirs alone",
@@ -205,6 +207,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "cache.git_mirrors": "keep a bare mirror of each of the sandbox's repos in it, refreshed after a boot; a new sandbox's clone borrows from it and still asks the real remote what is current",
   "cache.pkg_caches": "point uv, pip, npm, pnpm, bun and Go's module cache at it",
 
+  "egress.allow": "hold sandboxes to a list of destinations, enforced outside them: [\"api.example.com\", \"*.example.com\", \"203.0.113.0/24\"]. A domain is reached as TLS on port 443 (*.: its subdomains, not the domain itself), a CIDR on any port. With a list, sandboxes reach these, the hosts their credentials are for (GitHub, a model's key, egress headers), and nothing else: no package registry, no other site, unless listed. [] is only those hosts; false (the default): no list, anywhere. On Modal",
   "egress.header": "tokens for other services, added outside the sandbox: [[profiles.P.egress.header]] with domain, secret and headers = { Authorization = \"Bearer $TOKEN\" }",
 
   "mcp.servers": "MCP servers for every agent, one table each, [profiles.P.mcp.servers.NAME]: command (with args, env), or url (with headers, and secret to add them outside the sandbox)",

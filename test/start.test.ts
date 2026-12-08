@@ -121,6 +121,17 @@ describe("a profile with a start command", () => {
     expect(envOf(provider)).toMatchObject({ SBX_START_UNATTENDED: "0", SBX_START_SKIP: "1" })
   })
 
+  test("every boot is handed the sandbox's tags as they are then, and the profile's name", async () => {
+    const { engine, provider } = await setup([start({ command: "true" })])
+    await run(engine.up("job", { tags: { ref: "4f2a91c", pr: "812" } }))
+    expect(JSON.parse(provider.instances[0]!.files.get("/run/sbx/tags.json")!.content)).toEqual({ pr: "812", ref: "4f2a91c" })
+    expect(envOf(provider)).toMatchObject({ SBX_PROFILE: "jobs", SBX_NAME: "job" })
+    await run(engine.sleep("job"))
+    await run(engine.tag("job", { ref: "9c0ffee" }, ["pr"]))
+    await run(engine.up("job"))
+    expect(JSON.parse(provider.instances.at(-1)!.files.get("/run/sbx/tags.json")!.content)).toEqual({ ref: "9c0ffee" })
+  })
+
   test("refuses a command that is empty or a time limit that is not one", () => {
     expect(() => start({ command: "  " })).toThrow("command is a shell command line")
     expect(() => start({ command: "true", timeoutMinutes: -1 })).toThrow("timeout_minutes")

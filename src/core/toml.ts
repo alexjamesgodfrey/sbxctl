@@ -13,7 +13,7 @@ import { readFileSync } from "node:fs"
 import { servedSettings } from "./person-settings.ts"
 import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
 import { parse, stringify } from "smol-toml"
-import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
@@ -69,7 +69,9 @@ export const DEFAULTS: Record<string, Section> = {
   // sign in to with a device code). Who may: allow (emails) and allow_domain; admins may also
   // change what is the team's. [auth.people] names a person where the start of their email is
   // not their name; [auth.require] lists claims a sign-in must carry. [[auth.also]]: another issuer
-  // whose tokens are taken for the same people (issuer, client_id or audience, require).
+  // whose tokens are taken for the same people (issuer, client_id or audience, require). With
+  // person, it is an issuer of programs (a CI system): a token with every require claim is that
+  // one name, with no email.
   auth: { provider: "", issuer: "", client_id: "", audience: "", scopes: [], allow: [], allow_domain: "", admins: [], people: {}, require: {}, also: [] },
   // Credentials: profile, a profile in ~/.modal.toml; or secret, a secret of the profile's secret
   // provider ([secrets]) with the fields token_id and token_secret. workspace only names the
@@ -130,7 +132,9 @@ export const DEFAULTS: Record<string, Section> = {
   // (straight to OpenAI, with the key in the provider secret `secret`, added at the egress:
   // `sbx secret openai`).
   codex: { enabled: true, model: "gpt-6.2-sol", auth: "proxy", secret: "sbx-openai" },
-  claude: { enabled: true, model: "claude-opus-5-5" },
+  // [claude] auth: "proxy" (through your model proxy) or "api-key" (straight to Anthropic, with
+  // the key in the provider secret `secret`, added at the egress: `sbx secret anthropic`).
+  claude: { enabled: true, model: "claude-opus-5-5", auth: "proxy", secret: "sbx-anthropic" },
   // Google Antigravity: Google's own client, which T3 runs and a terminal has as `agy`. sbx gives
   // it no credentials: a person signs in to it themselves, inside the sandbox, and that login
   // stays there. So sign in only in a sandbox that is yours alone.
@@ -181,7 +185,10 @@ export const DEFAULTS: Record<string, Section> = {
   // project folders; needs [ssh] and [codex]. Yours to choose, per machine: nothing of it is in a
   // sandbox.
   codex_app: { enabled: false },
-  egress: { header: [] },
+  // header: tokens for other services, added outside the sandbox. allow: hold sandboxes to a list
+  // of destinations, domains ("*.example.com": its subdomains) and CIDRs; with it they reach
+  // these, the hosts their credentials are for, and nothing else. false: no list, anywhere.
+  egress: { header: [], allow: false },
   // MCP servers for the agents, [mcp.servers.NAME]: command (with args, env) for one the agent
   // starts, or url for an HTTP one, whose headers are written as they are, or, with secret (a
   // provider secret whose keys `$NAME` in a header names), added outside the sandbox.
@@ -596,6 +603,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
                     ...(one.client_id ? { clientId: String(one.client_id) } : {}),
                     ...(one.audience ? { audience: String(one.audience) } : {}),
                     ...(isTable(one.require) ? { require: Object.fromEntries(Object.entries(one.require).map(([claim, value]) => [claim, String(value)])) } : {}),
+                    ...(one.person !== undefined ? { person: String(one.person) } : {}),
                   })),
                 }
               : {}),
@@ -679,6 +687,11 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           memoryMiB: c.edge!.memory,
         }),
       ...(c.egress!.header as Array<{ domain: string; headers: Record<string, string>; secret?: string }>).map((rule) => egressHeader(rule)),
+      c.egress!.allow !== false &&
+        checked("[egress]", () => {
+          if (!Array.isArray(c.egress!.allow)) throw new Error(`allow is a list of domains and CIDRs, or false for no list, not ${JSON.stringify(c.egress!.allow)}`)
+          return egressAllow({ allow: c.egress!.allow as string[] })
+        }),
       sandbox.docker && docker(),
       Object.keys(servers).length > 0 && checked("[mcp]", () => mcp(servers)),
       browseOn &&
@@ -696,7 +709,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
         checked("[cache]", () => cache({ volume: String(c.cache!.volume), mountPath: String(c.cache!.mount_path), gitMirrors: c.cache!.git_mirrors !== false, pkgCaches: c.cache!.pkg_caches !== false })),
       // Agents in the order of the first-boot layout, top to bottom.
       c.codex!.enabled && checked("[codex]", () => codex({ model: c.codex!.model, auth: c.codex!.auth, secret: c.codex!.secret })),
-      c.claude!.enabled && claude({ model: c.claude!.model }),
+      c.claude!.enabled && checked("[claude]", () => claude({ model: c.claude!.model, auth: c.claude!.auth, secret: c.claude!.secret })),
       c.antigravity!.enabled && antigravity(),
       c.opencode!.enabled === true &&
         checked("[opencode]", () => opencode({ version: String(c.opencode!.version), model: String(c.opencode!.model ?? ""), providers: c.opencode!.providers })),

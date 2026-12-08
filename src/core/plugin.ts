@@ -35,6 +35,7 @@ export type Capability =
   | "tunnels" // provider-managed public HTTPS to a port
   | "connectTokens" // short-lived tokens that let one client through the provider's HTTPS proxy to one port
   | "images" // images built ahead of a sandbox (`buildImage`), each of which any number of sandboxes start from
+  | "egress.allowlist" // a sandbox can be held to a list of destinations, everything else refused outside it
 
 /**
  * What a profile's network can do for people and their machines. A plugin lists the ones it cannot
@@ -130,7 +131,20 @@ export interface SandboxSpec {
   /** Ports the provider should publish as public tunnels (capability `tunnels`). */
   readonly ports?: ReadonlyArray<number>
   readonly inboundCidrs?: ReadonlyArray<string>
+  /**
+   * Where the sandbox may connect to, when it may not connect anywhere (capability
+   * `egress.allowlist`). With `only`, it reaches the domains of its `egress` rules and what
+   * `allow` lists, and nothing else: a domain is reached as TLS on port 443 (`*.example.com`:
+   * its subdomains at any depth, not the domain itself), a CIDR on any port. A plugin that needs
+   * a destination of its own lists it in `allow` without `only`: it counts once another part
+   * holds the sandbox to a list.
+   */
+  readonly outbound?: { readonly only?: boolean; readonly allow: ReadonlyArray<string> }
 }
+
+/** A destination an outbound list can hold: a domain, optionally with `*.` before it, or a CIDR. */
+export const OUTBOUND_DOMAIN_RE = /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$/
+export const OUTBOUND_CIDR_RE = /^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$|^[0-9a-f:]+\/\d{1,3}$/i
 
 // ---------------------------------------------------------------- inside the sandbox
 
