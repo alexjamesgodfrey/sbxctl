@@ -356,6 +356,13 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   when the person asks, and never add someone to `auth.allow` or `auth.admins` on your own. The
   sign-in itself is the person's (`sbx login`): you never run it, and never handle a token. In a
   repo's config either section makes the config trusted only as it is, so say that.
+- **The team's settings on a control plane.** For a profile from a control plane, an admin's
+  `sbx profile set` changes the team's settings for everyone, with no file edited: do that only
+  when the person asks for a change for the team, and say that it is everyone's.
+  `sbx profile settings NAME --json` shows such a value with `from: "team (control plane)"`, and
+  `sbx profile history NAME` lists every such change. `[auth]`, `[state]`, `[secrets]`, `[cron]`,
+  `[knowledge]`, `[control]`, the provider's credentials and the names of provider secrets are not
+  changed this way: only in the control plane's config file.
 - **Trust.** `sbx trust`, for a repo's config.
 - **Their apps.** `t3.app`, `rex.app`, `browse.lend` decide what sbx does to the person's own
   machine: change them when asked.

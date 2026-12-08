@@ -30,7 +30,8 @@ import { checkedPerson, type PersonInfo } from "../core/served.ts"
 import { account, me } from "../core/shared.ts"
 import type { About, Me } from "./client.ts"
 import { readPersonSettings, type Sections } from "../core/person-settings.ts"
-import { sectionsForClient } from "../core/toml.ts"
+import { readTeamSettings, type TeamSections } from "../core/team-settings.ts"
+import { profileWithTeam, sectionsForClient } from "../core/toml.ts"
 
 export interface ServeOptions {
   readonly root: Root
@@ -71,6 +72,8 @@ interface Caller {
   readonly person: PersonInfo
   /** Their own settings for the profile, as the control plane keeps them (core/person-settings.ts). */
   readonly settings?: Sections
+  /** The team's settings for the profile that its admins changed here (core/team-settings.ts). */
+  readonly team?: TeamSections
 }
 
 interface Carry {
@@ -148,7 +151,9 @@ export const serve = (options: ServeOptions) => {
     try {
       const accessToken = request.headers.get("x-sbx-access-token")?.trim()
       const identity = await profile.auth.verify(token, accessToken ? { accessToken } : {})
-      return { profile, identity, person, settings: await settingsOf(profile, identity.person) }
+      // Theirs, and the team's as admins changed them here: read for each request.
+      const [settings, team] = await Promise.all([settingsOf(profile, identity.person), teamOf(profile)])
+      return { profile: withTeamOf(profile, team), identity, person, settings, team }
     } catch (cause) {
       if (cause instanceof Refused) throw cause
       throw new Refused(401, text(cause))
@@ -165,6 +170,38 @@ export const serve = (options: ServeOptions) => {
     }
   }
 
+  /** The team's settings for a profile, from where it keeps its sandboxes; none without such a place. */
+  const teamOf = async (profile: ProfileConfig): Promise<TeamSections> => {
+    if (!profile.state) return {}
+    try {
+      return await readTeamSettings(profile.state, profile.name)
+    } catch (cause) {
+      throw new Refused(503, `could not read the team's settings for ${profile.name} from ${profile.state.description}: ${text(cause)}`)
+    }
+  }
+
+  /**
+   * The profile as the team's settings make it, for what this process decides itself: which
+   * commands and providers a request may use. Who signs in and where things are kept stay as the
+   * file says (those are never the team's to change here). Made again only when they change.
+   */
+  const withTeams = new Map<string, { key: string; profile: ProfileConfig }>()
+  const withTeamOf = (profile: ProfileConfig, team: TeamSections): ProfileConfig => {
+    if (!root.toml || !Object.keys(team).length) return profile
+    const key = JSON.stringify(team)
+    const made = withTeams.get(profile.name)
+    if (made?.key === key) return made.profile
+    let resolved: ProfileConfig
+    try {
+      resolved = { ...profileWithTeam(root.toml, profile.name, team, root.path), auth: profile.auth, state: profile.state }
+    } catch (cause) {
+      say(`profile ${profile.name}: the team's settings kept here don't resolve, so the file's are used for what this control plane decides itself: ${text(cause)}`)
+      resolved = profile
+    }
+    withTeams.set(profile.name, { key, profile: resolved })
+    return resolved
+  }
+
   /**
    * How a request's command is started: the same sbx, in the profile it is about. Signed in, it
    * runs as that person and as the control plane's own (core/served.ts); on a machine nobody
@@ -172,8 +209,11 @@ export const serve = (options: ServeOptions) => {
    */
   const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined) => {
     const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined }
-    if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_EMAIL: who.identity.email, SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }) })
-    else delete env.SBX_PERSON_SETTINGS
+    if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_EMAIL: who.identity.email, SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }), SBX_TEAM_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.team ?? {} }) })
+    else {
+      delete env.SBX_PERSON_SETTINGS
+      delete env.SBX_TEAM_SETTINGS
+    }
     const child = Bun.spawn([...self, "-p", who.profile.name, ...argv], { env: env as Record<string, string>, stdin: stdin === undefined ? "ignore" : "pipe", stdout: "pipe", stderr: "pipe" })
     if (stdin !== undefined && child.stdin && typeof child.stdin !== "number") {
       child.stdin.write(stdin)
@@ -379,7 +419,8 @@ export const serve = (options: ServeOptions) => {
       const all: Record<string, unknown> = {}
       for (const name of profiles.keys()) {
         const settings = who.identity ? (name === who.profile.name ? who.settings : await settingsOf(profiles.get(name)!, who.identity.person)) : undefined
-        all[name] = sectionsForClient(root.toml, name, settings)
+        const team = who.identity ? (name === who.profile.name ? who.team : await teamOf(profiles.get(name)!)) : undefined
+        all[name] = sectionsForClient(root.toml, name, settings, team)
       }
       return json({ defaultProfile, profiles: all, person: who.identity?.person ?? me() })
     }

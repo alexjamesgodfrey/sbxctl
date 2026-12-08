@@ -18,8 +18,9 @@ import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/
 import { profilesOf, sandboxReport, wakeReport, type ProfileInfo } from "./core/report.ts"
 import { served } from "./core/served.ts"
 import { writePersonSetting } from "./core/person-settings.ts"
+import { readTeamLog, readTeamSettings, settingLayer, withTeamValue, writeTeamSetting } from "./core/team-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
-import { earlierNames, MACHINE_ONLY, ownSecretValue, PERSON_ONLY, todaysName, withAwsProfile, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
+import { earlierNames, MACHINE_ONLY, ownSecretValue, PERSON_ONLY, profileWithTeam, todaysName, withAwsProfile, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
 import { me, releaseHeld } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
 import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
@@ -661,13 +662,18 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     case "profile": {
       const [action] = rest
       // --json goes anywhere after the action. A value that starts with a dash goes after `--`.
-      const given = parseArgs({ args: rest.slice(1), options: { json: { type: "boolean" } }, allowPositionals: true, strict: true })
+      const given = parseArgs({ args: rest.slice(1), options: { json: { type: "boolean" }, team: { type: "boolean" } }, allowPositionals: true, strict: true })
       const [name, asWritten, value] = given.positionals
       const json = given.values.json ?? false
+      // Only `set` and `unset` change the team's settings; anything else refuses --team, as it would any option it doesn't have.
+      if (given.values.team && action !== "set" && action !== "unset") {
+        say(`profile ${action ?? ""} has no option --team (only \`profile set\` and \`profile unset\` do)`)
+        return 2
+      }
       // A profile a control plane handed this machine: its settings, and this person's own, are
       // the control plane's to show and keep.
       const handedBy = name ? root.handed?.[name] : undefined
-      if (handedBy && (action === "settings" || action === "set" || action === "unset")) {
+      if (handedBy && (action === "settings" || action === "set" || action === "unset" || action === "history")) {
         const { fetchConfig, runRemote } = await import("./control/client.ts")
         const exit = await runRemote(
           handedBy,
@@ -675,7 +681,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) },
         )
         // What it hands over has the change in: this machine uses it from the next command on.
-        if (exit === 0 && action !== "settings") await fetchConfig(handedBy).catch((cause) => say(`warning: ${text(cause)}`))
+        if (exit === 0 && (action === "set" || action === "unset")) await fetchConfig(handedBy).catch((cause) => say(`warning: ${text(cause)}`))
         return exit
       }
       if (action === "ls") {
@@ -756,7 +762,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         console.log(
           settings.repo && settings.shared
             ? "  * yours to change, for this machine: `sbx profile set NAME SECTION.KEY VALUE`; the rest is the repo's\n"
-            : "  * yours to change: `sbx profile set NAME SECTION.KEY VALUE`\n",
+            : served() && process.env.SBX_PERSON_ADMIN === "1"
+              ? "  * yours to change: `sbx profile set NAME SECTION.KEY VALUE`. As an admin, that changes the team's settings for everyone, save those that are yours alone (--team: the team's for those too)\n"
+              : "  * yours to change: `sbx profile set NAME SECTION.KEY VALUE`\n",
         )
         for (const section of settings.sections) {
           console.log(section.name ? `[${section.name}]` : "(top level)")
@@ -769,6 +777,23 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (settings.ignored.length) {
           console.log(`\nyours, ignored here (a shared profile's sandboxes are everyone's; the repo decides): ${settings.ignored.join(", ")}`)
         }
+        return 0
+      }
+      if (action === "history" && name) {
+        if (!root.names.includes(name)) throw fail(`no profile called ${name} (see \`${prog} profile ls\`)`)
+        const state = root.profile(name).state
+        if (!state) throw fail(`${name} keeps nothing for its team (it has no [state]): it has no team settings, and no history of them`)
+        const changes = await readTeamLog(state, name)
+        if (json) {
+          printJson({ profile: name, changes })
+          return 0
+        }
+        if (!changes.length) {
+          console.log(`the team's settings of ${name} have not been changed on its control plane`)
+          return 0
+        }
+        const shown = (value: unknown) => (value === null || value === undefined ? "(unset)" : JSON.stringify(value))
+        for (const change of changes) console.log(`${change.at}  ${change.person.padEnd(12)} ${change.setting} ${shown(change.before)} -> ${shown(change.after)}`)
         return 0
       }
       if ((action === "set" || action === "unset") && name) {
@@ -804,9 +829,30 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
             literal = JSON.stringify(value)
           }
         }
+        if (given.values.team && !served()) throw fail(`--team is for a profile used through its control plane, which keeps the team's settings: ${name}'s are in ${settings.source}, \`${prog} profile set ${name} ${key} ...\` without --team changes that`)
+        // On a control plane, an admin changes the team's settings: kept there for everyone, with no
+        // file changed. A setting that is a person's own is the team's only with --team.
+        const layer = served() ? settingLayer(key, { admin: process.env.SBX_PERSON_ADMIN === "1", team: given.values.team ?? false, personOnly: PERSON_ONLY, profile: name }) : undefined
+        if (layer && "refused" in layer) throw fail(layer.refused)
+        if (layer?.layer === "team") {
+          const state = root.profile(name).state
+          if (!state) throw fail(`${name} keeps nothing for its team (it has no [state]): its settings can be changed only in its config file`)
+          const now = literal === undefined ? undefined : (parse(`v = ${literal}`) as { v: unknown }).v
+          // A change that leaves the profile unusable is not made: it would be everyone's.
+          if (now !== undefined && root.toml && !settings.repo && settings.source === root.path) {
+            try {
+              profileWithTeam(root.toml, name, withTeamValue(await readTeamSettings(state, name), key, now), settings.source)
+            } catch (cause) {
+              throw fail(`${key} = ${literal} would leave ${name} unusable for everyone, so it was not changed: ${text(cause)}`)
+            }
+          }
+          const { changed } = await writeTeamSetting(state, name, process.env.SBX_USER!, key, now)
+          say(changed ? (action === "set" ? `${name}: ${key} = ${literal} (the team's, for everyone, kept by the control plane)` : `${name}: ${key} unset (the team's, kept by the control plane): the file's value counts again`) : `${key} of ${name} was already ${action === "set" ? value : "unset"} for the team`)
+          if (json) printJson({ profile: name, setting: key, value: now ?? null, changed, kept: "control plane", layer: "team" })
+          return 0
+        }
         // On a control plane, for the person who asked: kept for them there, not in a file.
         if (served()) {
-          if (!PERSON_ONLY.includes(key)) throw fail(`${key} is the team's, in ${name}'s config: only that changes it. Yours to change here: ${PERSON_ONLY.join(", ")}`)
           const state = root.profile(name).state
           if (!state) throw fail(`${name} keeps nothing for its people (it has no [state]): your settings for it can't be kept here`)
           const person = process.env.SBX_USER!
@@ -892,7 +938,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (json) printJson({ removed: name, file: user.path, copy: backup })
         return 0
       }
-      throw fail(`usage: ${prog} profile ls | add NAME | show NAME | settings NAME | set NAME SECTION.KEY VALUE | unset NAME SECTION.KEY | default NAME | rm NAME`)
+      throw fail(`usage: ${prog} profile ls | add NAME | show NAME | settings NAME | set NAME SECTION.KEY VALUE [--team] | unset NAME SECTION.KEY [--team] | history NAME | default NAME | rm NAME`)
     }
   }
 

@@ -39,6 +39,7 @@ const state = await import("../src/core/state.ts")
 const { tomlRoot } = await import("../src/core/toml.ts")
 const { fileState } = await import("../src/state/file.ts")
 const { writePersonSetting } = await import("../src/core/person-settings.ts")
+const { writeTeamSetting } = await import("../src/core/team-settings.ts")
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 
 // ---------------------------------------------------------------- an issuer, in this process
@@ -124,7 +125,7 @@ import { join } from "node:path"
 const WORLD = ${JSON.stringify(WORLD)}
 const all = process.argv.slice(2)
 const stdin = await Bun.stdin.text()
-const env = Object.fromEntries(["SBX_SERVED", "SBX_USER", "SBX_PERSON", "SBX_PERSON_ADMIN", "SBX_TOKEN", "SBX_NO_PIN", "SBX_PERSON_SETTINGS"].map((name) => [name, process.env[name]]))
+const env = Object.fromEntries(["SBX_SERVED", "SBX_USER", "SBX_PERSON", "SBX_PERSON_ADMIN", "SBX_TOKEN", "SBX_NO_PIN", "SBX_PERSON_SETTINGS", "SBX_TEAM_SETTINGS"].map((name) => [name, process.env[name]]))
 appendFileSync(join(WORLD, "calls.jsonl"), JSON.stringify({ argv: all, env, stdin }) + "\\n")
 // After "-p PROFILE" and an optional "--provider P".
 let argv = all.slice(2)
@@ -245,7 +246,7 @@ describe("the command table", () => {
   test("says where each command runs for a profile with a control plane", () => {
     const where = (kind: string) => COMMANDS.filter((c) => c.control === kind).map((c) => c.name)
     expect(where("both")).toEqual(["up", "sleep", "rm", "ls", "preview ls", "preview rm"])
-    expect(where("forward")).toEqual(["inspect", "activity", "logs", "plan", "run", "setup", "wake", "tag", "profile ls", "profile settings", "profile set", "profile unset", "doctor"])
+    expect(where("forward")).toEqual(["inspect", "activity", "logs", "plan", "run", "setup", "wake", "tag", "profile ls", "profile settings", "profile set", "profile unset", "profile history", "doctor"])
     // What is about the machine it is typed on, or sets up a cloud account, stays there.
     for (const name of ["pair", "url", "profile default", "config import", "state setup", "cron setup", "trust", "skill setup", "login", "serve", "tui"]) {
       expect(COMMANDS.find((c) => c.name === name)!.control, name).toBe("local")
@@ -296,13 +297,13 @@ describe("a team's control plane", () => {
     expect(done.body.exit).toBe(0)
     expect(done.body.document).toEqual({
       argv: ["inspect", "api", "--json"],
-      env: { SBX_SERVED: "1", SBX_USER: "ada", SBX_PERSON: JSON.stringify({ key: "ssh-ed25519 AAAAC3Nza ada@laptop", gitName: "Ada L", gitEmail: "ada@example.com" }), SBX_PERSON_ADMIN: "1", SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: NO_SETTINGS },
+      env: { SBX_SERVED: "1", SBX_USER: "ada", SBX_PERSON: JSON.stringify({ key: "ssh-ed25519 AAAAC3Nza ada@laptop", gitName: "Ada L", gitEmail: "ada@example.com" }), SBX_PERSON_ADMIN: "1", SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: NO_SETTINGS, SBX_TEAM_SETTINGS: NO_SETTINGS },
       stdin: "in",
     })
     expect(world.calls()[0]!.argv).toEqual(["-p", "team", "inspect", "api", "--json"])
     // Someone who is no admin, and who sent nothing of themselves.
     const bo = await post(TEAM, "/v1/call", { argv: ["activity", "api", "--json"] }, await as("bo@example.com"))
-    expect(bo.body.document.env).toEqual({ SBX_SERVED: "1", SBX_USER: "bo", SBX_PERSON: "{}", SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: NO_SETTINGS })
+    expect(bo.body.document.env).toEqual({ SBX_SERVED: "1", SBX_USER: "bo", SBX_PERSON: "{}", SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: NO_SETTINGS, SBX_TEAM_SETTINGS: NO_SETTINGS })
     expect((await post(TEAM, "/v1/call", { argv: ["ls"] }, { ...(await as("bo@example.com")), "x-sbx-person": "not base64 json" })).body.error).toContain("x-sbx-person is not what a person's machine sends")
   })
 
@@ -857,6 +858,37 @@ describe("a control plane whose configuration is data", () => {
       expect((await fetch(`${at}/v1/config`)).status).toBe(401)
       await post(at, "/v1/call", { argv: ["inspect", "api", "--json"] }, await as("ada@example.com"))
       expect(JSON.parse(world.calls()[0]!.env.SBX_PERSON_SETTINGS!)).toEqual({ profile: "team", sections: { git: { name: "Ada L" } } })
+    } finally {
+      keeper.stop()
+    }
+  })
+
+  test("hands everyone the team's settings its admins changed there, read for each request, under each person's own", async () => {
+    const file = join(TMP, "team-keeper.toml")
+    writeFileSync(
+      file,
+      `[profiles.team]\nprovider = "modal"\n[profiles.team.modal]\nprofile = "team"\n[profiles.team.ssh]\nenabled = true\n[profiles.team.sandbox]\ncpu = 2\n[profiles.team.git]\nname = "Team Bot"\n` +
+        `[profiles.team.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com", "bo@example.com"]\n`,
+    )
+    const toml = tomlRoot(file)
+    const kept = fileState({ path: join(TMP, "team-keeper.db") })
+    await writePersonSetting(kept, "team", "ada", "git.name", "Ada L")
+    const root = { ...toml, profile: (name: string) => ({ ...toml.profile(name), state: kept }) }
+    const keeper = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, self: SELF })
+    try {
+      const at = `http://127.0.0.1:${keeper.server.port}`
+      const config = async (email: string) => ((await (await fetch(`${at}/v1/config`, { headers: await as(email) })).json()) as { profiles: Record<string, any> }).profiles.team
+      expect((await config("bo@example.com")).sandbox.cpu).toBe(2)
+      // Changed while it runs: the next request has it, with nothing deployed.
+      await writeTeamSetting(kept, "team", "ada", "sandbox.cpu", 8)
+      await writeTeamSetting(kept, "team", "ada", "git.name", "Team Kept")
+      const bo = await config("bo@example.com")
+      expect([bo.sandbox.cpu, bo.git.name]).toEqual([8, "Team Kept"])
+      const ada = await config("ada@example.com")
+      expect([ada.sandbox.cpu, ada.git.name, ada.auth]).toEqual([8, "Ada L", undefined])
+      world.reset()
+      await post(at, "/v1/call", { argv: ["inspect", "api", "--json"] }, await as("bo@example.com"))
+      expect(JSON.parse(world.calls()[0]!.env.SBX_TEAM_SETTINGS!)).toEqual({ profile: "team", sections: { sandbox: { cpu: 8 }, git: { name: "Team Kept" } } })
     } finally {
       keeper.stop()
     }
