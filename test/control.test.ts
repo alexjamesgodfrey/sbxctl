@@ -102,7 +102,7 @@ afterAll(() => void issuerServer.stop(true))
 const WORLD = join(TMP, "world")
 mkdirSync(WORLD, { recursive: true })
 const world = {
-  calls: (): Array<{ argv: string[]; env: Record<string, string | undefined>; stdin: string; at: number }> =>
+  calls: (): Array<{ argv: string[]; env: Record<string, string | undefined>; stdin: string; at: number; scheduler?: { url?: string; token?: string } }> =>
     existsSync(join(WORLD, "calls.jsonl")) ? readFileSync(join(WORLD, "calls.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [],
   records: (): Sandbox[] => (existsSync(join(WORLD, "records.json")) ? JSON.parse(readFileSync(join(WORLD, "records.json"), "utf8")) : []),
   setRecords: (records: Sandbox[]) => writeFileSync(join(WORLD, "records.json"), JSON.stringify(records)),
@@ -126,7 +126,8 @@ const WORLD = ${JSON.stringify(WORLD)}
 const all = process.argv.slice(2)
 const stdin = await Bun.stdin.text()
 const env = Object.fromEntries(["SBX_SERVED", "SBX_USER", "SBX_PERSON", "SBX_PERSON_ADMIN", "SBX_TOKEN", "SBX_NO_PIN", "SBX_PERSON_SETTINGS", "SBX_TEAM_SETTINGS", "SBX_WAKE_FOR"].map((name) => [name, process.env[name]]))
-appendFileSync(join(WORLD, "calls.jsonl"), JSON.stringify({ argv: all, env, stdin, at: Date.now() }) + "\\n")
+const scheduler = { url: process.env.SBX_NITRO_SCHEDULER_URL, token: process.env.SBX_NITRO_SCHEDULER_TOKEN }
+appendFileSync(join(WORLD, "calls.jsonl"), JSON.stringify({ argv: all, env, stdin, at: Date.now(), scheduler }) + "\\n")
 // After "-p PROFILE" and an optional "--provider P".
 let argv = all.slice(2)
 if (argv[0] === "--provider") argv = argv.slice(2)
@@ -1043,5 +1044,41 @@ describe("provider commands and reserve integration through the control plane", 
     } finally {
       srv.stop()
     }
+  })
+})
+
+describe("the control plane's Nitro locality scheduler", () => {
+  test("runs on loopback for spawned sbx processes, stays private from HTTP clients, and stops with serve()", async () => {
+    const root = rootFromInput(join(TMP, "sched-serve.ts"), {
+      profiles: {
+        own: {
+          provider: fake.definition,
+          ...SETTINGS,
+          auth: oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com"] }),
+        },
+      },
+    })
+    const local = serve({ root, host: "127.0.0.1", port: 0, say: () => {}, self: SELF })
+    let schedUrl = ""
+    try {
+      const at = `http://127.0.0.1:${local.server.port}`
+      const headers = await as("ada@example.com")
+      const v1 = await (await fetch(`${at}/v1`)).json() as Record<string, unknown>
+      expect(JSON.stringify(v1)).not.toContain(local.nitroScheduler.token)
+      world.reset()
+      await post(at, "/v1/call", { argv: ["doctor", "--json"] }, headers)
+      const childSched = world.calls()[0]!.scheduler!
+      schedUrl = childSched.url!
+      expect(schedUrl).toBe(local.nitroScheduler.url)
+      expect(childSched.token).toBe(local.nitroScheduler.token)
+      const res = await fetch(`${schedUrl}/v1/snapshot-fresh?clusterKey=us-west-2:sbx:sbx`, {
+        headers: { authorization: `Bearer ${childSched.token}` },
+      })
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ fresh: false })
+    } finally {
+      local.stop()
+    }
+    await expect(fetch(`${schedUrl}/v1/snapshot-fresh?clusterKey=us-west-2:sbx:sbx`)).rejects.toThrow()
   })
 })

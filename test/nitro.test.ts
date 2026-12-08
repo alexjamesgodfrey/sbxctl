@@ -25,6 +25,17 @@ import { createCluster } from "../src/providers/nitro/cluster.ts"
 import { createImageBuilder } from "../src/providers/nitro/images.ts"
 import { dockerfileOf, imageHash, nitro, nitroWith, resolveNitroOptions, s3SnapshotId, type NitroOptions } from "../src/providers/nitro/index.ts"
 import { createReservations, HOLD_COMMAND, reserveCommands } from "../src/providers/nitro/reserve.ts"
+import {
+  BASE_SNAPSHOT_ANN,
+  buildLocalityNodeAffinity,
+  NitroSchedulerRegistry,
+  OVERLAY_ANN,
+  parseCpuMilli,
+  parseMemoryMiB,
+  rankNodes,
+  rankStandbyCandidates,
+  startNitroSchedulerServer,
+} from "../src/providers/nitro/scheduler.ts"
 import { defaultNitroTransport, type NitroTransport } from "../src/providers/nitro/types.ts"
 import { fakeNitro, type FakeNitro } from "./fake-nitro.ts"
 
@@ -518,6 +529,7 @@ describe("sbx doctor on a setup", () => {
       "ok Docker, to build sandbox images on this machine",
       "ok S3 snapshot bucket sbx-snapshots-123456789012-us-west-2",
       "ok node blob cache sbx-blob-cache",
+      "ok locality-aware scheduling: 0 cluster nodes visible",
       "ok service account sbx-snapshot",
       "ok pod identity for sbx-snapshot",
     ])
@@ -4344,5 +4356,412 @@ describe("keyed reservations and control plane integration (sbx reserve --key)",
       if (prevAdmin === undefined) delete process.env.SBX_PERSON_ADMIN
       else process.env.SBX_PERSON_ADMIN = prevAdmin
     }
+  })
+})
+
+describe("locality-aware Nitro scheduling", () => {
+  const mkNode = (
+    name: string,
+    opts: {
+      cpu?: string
+      memory?: string
+      pods?: string
+      arch?: string
+      ready?: boolean
+      unschedulable?: boolean
+      taints?: Array<{ key: string; effect: string }>
+      images?: string[]
+    } = {},
+  ) => ({
+    kind: "Node",
+    metadata: { name, labels: { "kubernetes.io/arch": opts.arch ?? "arm64" } },
+    spec: {
+      ...(opts.unschedulable ? { unschedulable: true } : {}),
+      ...(opts.taints ? { taints: opts.taints } : {}),
+    },
+    status: {
+      conditions: [{ type: "Ready", status: opts.ready === false ? "False" : "True" }],
+      allocatable: { cpu: opts.cpu ?? "8", memory: opts.memory ?? "32Gi", pods: opts.pods ?? "110" },
+      images: (opts.images ?? []).map((img) => ({ names: [img] })),
+    },
+  })
+
+  const mkPod = (
+    name: string,
+    nodeName: string,
+    opts: {
+      cpu?: string
+      memory?: string
+      phase?: string
+      role?: string
+      priorityClassName?: string
+      image?: string
+      initImages?: string[]
+      labels?: Record<string, string>
+      annotations?: Record<string, string>
+    } = {},
+  ) => ({
+    kind: "Pod",
+    metadata: {
+      name,
+      namespace: "sbx",
+      labels: { ...(opts.role ? { "sbxctl.dev/role": opts.role } : {}), ...(opts.labels ?? {}) },
+      ...(opts.annotations ? { annotations: opts.annotations } : {}),
+    },
+    spec: {
+      nodeName,
+      ...(opts.priorityClassName ? { priorityClassName: opts.priorityClassName } : {}),
+      ...(opts.initImages?.length
+        ? { initContainers: opts.initImages.map((img, i) => ({ name: `init-${i}`, image: img, resources: { requests: { cpu: "50m", memory: "64Mi" } } })) }
+        : {}),
+      containers: [
+        {
+          name: "main",
+          image: opts.image ?? "123.dkr.ecr.us-west-2.amazonaws.com/sbx-images:other",
+          resources: { requests: { cpu: opts.cpu ?? "2", memory: opts.memory ?? "4Gi" } },
+        },
+      ],
+    },
+    status: { phase: opts.phase ?? "Running" },
+  })
+
+  test("parses CPU/memory quantities, filters schedulable nodes, and handles reservation preemption vs standby usage", () => {
+    expect(parseCpuMilli("4")).toBe(4000)
+    expect(parseCpuMilli("1500m")).toBe(1500)
+    expect(parseCpuMilli("250000u")).toBe(250)
+    expect(parseMemoryMiB("16Gi")).toBe(16384)
+    expect(parseMemoryMiB("4096Mi")).toBe(4096)
+    expect(parseMemoryMiB("1048576Ki")).toBe(1024)
+
+    const img = "123.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-abc"
+    const nodes = [
+      mkNode("cordoned", { unschedulable: true, images: [img] }),
+      mkNode("not-ready", { ready: false, images: [img] }),
+      mkNode("wrong-arch", { arch: "amd64", images: [img] }),
+      mkNode("tainted", { taints: [{ key: "CriticalAddonsOnly", effect: "NoSchedule" }], images: [img] }),
+      mkNode("full-warm", { cpu: "4", memory: "8Gi", images: [img] }),
+      mkNode("warm-with-hold", { cpu: "4", memory: "8Gi" }),
+      mkNode("cold-empty", { cpu: "8", memory: "32Gi" }),
+    ]
+    const pods = [
+      // Consumes capacity on full-warm (warm standby / running sandbox).
+      mkPod("sbx-busy", "full-warm", { cpu: "3", memory: "4Gi", role: "sandbox" }),
+      // Reservation hold pod IS preemptible so its 3 CPU don't reduce free capacity, AND its image counts as cached.
+      mkPod("hold-1", "warm-with-hold", { cpu: "3", memory: "6Gi", role: "reservation", priorityClassName: "sbx-reserve", image: img }),
+    ]
+
+    const ranked = rankNodes(nodes, pods, {
+      podName: "sbx-new",
+      arch: "arm64",
+      cpuMilli: 2000,
+      memoryMiB: 4096,
+      image: img,
+      reservePriorityClass: "sbx-reserve",
+    })
+    expect(ranked.map((r) => [r.nodeName, r.tier, r.hasImage])).toEqual([
+      ["warm-with-hold", 2, true],
+      ["cold-empty", 1, false],
+    ])
+    expect(buildLocalityNodeAffinity(ranked)?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution).toEqual([
+      { weight: 60, preference: { matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: ["warm-with-hold"] }] } },
+      { weight: 18, preference: { matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: ["cold-empty"] }] } },
+    ])
+  })
+
+  test("ranks image + overlay -> image -> no image with base blob and bin-pack tie-breaking", () => {
+    const img = "123.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-abc"
+    const overlayKey = "snapshots/ov-1.tar.zst"
+    const baseKey = "snapshots/base-1.tar.zst"
+    const nodes = [
+      mkNode("cold-node", { cpu: "8", memory: "32Gi" }),
+      mkNode("img-only-empty", { cpu: "16", memory: "64Gi", images: [img] }),
+      mkNode("img-only-baseblob", { cpu: "16", memory: "64Gi", images: [img] }),
+      mkNode("img-and-overlay", { cpu: "8", memory: "32Gi", images: [img] }),
+      mkNode("overlay-no-img", { cpu: "8", memory: "32Gi" }),
+    ]
+    const pods = [
+      mkPod("p-ov", "img-and-overlay", { cpu: "2", memory: "4Gi", annotations: { [OVERLAY_ANN]: overlayKey } }),
+      mkPod("p-base", "img-only-baseblob", { cpu: "2", memory: "4Gi", annotations: { [BASE_SNAPSHOT_ANN]: baseKey } }),
+      mkPod("p-ov-noimg", "overlay-no-img", { cpu: "2", memory: "4Gi", annotations: { [OVERLAY_ANN]: overlayKey } }),
+    ]
+
+    const ranked = rankNodes(nodes, pods, {
+      podName: "sbx-new",
+      arch: "arm64",
+      cpuMilli: 2000,
+      memoryMiB: 4096,
+      image: img,
+      baseSnapshotKey: baseKey,
+      overlayKey,
+    })
+    expect(ranked.map((r) => [r.nodeName, r.tier])).toEqual([
+      ["img-and-overlay", 3],
+      ["img-only-baseblob", 2],
+      ["img-only-empty", 2],
+      ["overlay-no-img", 1],
+      ["cold-node", 1],
+    ])
+    expect(ranked[0]!.weight).toBe(100)
+    expect(ranked[1]!.weight).toBeGreaterThan(ranked[3]!.weight)
+
+    // Warm standby ranking prefers standby pod on the node that has the overlay / base blob cached.
+    const standby = rankStandbyCandidates(
+      [
+        { name: "warm-cold", nodeName: "cold-node", createdAtMs: 3000 },
+        { name: "warm-base", nodeName: "img-only-baseblob", createdAtMs: 2000 },
+        { name: "warm-ov", nodeName: "img-and-overlay", createdAtMs: 1000 },
+      ],
+      pods,
+      { baseSnapshotKey: baseKey, overlayKey },
+    )
+    expect(standby.map((s) => s.name)).toEqual(["warm-ov", "warm-base", "warm-cold"])
+  })
+
+  test("NitroSchedulerRegistry prevents concurrent oversubscription via leases, remembers evicted node images/blobs, and enforces bearer auth", async () => {
+    const img = "123.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-abc"
+    const srv = startNitroSchedulerServer({ snapshotTtlMs: 5_000, leaseTtlMs: 30_000 })
+    try {
+      expect((await fetch(`${srv.url}/v1/snapshot-fresh?clusterKey=c1`)).status).toBe(401)
+      expect(srv.registry.isSnapshotFresh("c1")).toBe(false)
+
+      const nodes = [
+        mkNode("n-warm", { cpu: "4", memory: "8Gi", images: [img] }),
+        mkNode("n-cold", { cpu: "8", memory: "32Gi" }),
+      ]
+      const first = srv.registry.schedule("c1", {
+        podName: "sbx-1",
+        arch: "arm64",
+        cpuMilli: 4000,
+        memoryMiB: 4096,
+        image: img,
+      }, { snapshot: { nodes, pods: [] } })
+      expect(first.stale).toBe(false)
+      expect(first.topNode).toBe("n-warm")
+
+      // Concurrent launch hits the fresh cache and sees n-warm leased by sbx-1, so it lands on n-cold.
+      expect(srv.registry.isSnapshotFresh("c1")).toBe(true)
+      const second = srv.registry.schedule("c1", {
+        podName: "sbx-2",
+        arch: "arm64",
+        cpuMilli: 4000,
+        memoryMiB: 4096,
+        image: img,
+      })
+      expect(second.topNode).toBe("n-cold")
+
+      // Once sbx-1 appears scheduled in K8s pods, its lease is NOT double-counted; after sbx-1 terminates,
+      // persistent node history still remembers its image & blob.
+      srv.registry.report("c1", { podName: "sbx-1", nodeName: "n-warm", image: img, blobs: ["snapshots/b1.tar.zst"] })
+      srv.registry.updateSnapshot("c1", [
+        mkNode("n-warm", { cpu: "4", memory: "8Gi" }), // suppose kubelet truncated status.images
+        mkNode("n-cold", { cpu: "8", memory: "32Gi" }),
+      ], [])
+      const afterExit = srv.registry.schedule("c1", {
+        podName: "sbx-3",
+        arch: "arm64",
+        cpuMilli: 2000,
+        memoryMiB: 4096,
+        image: img,
+        baseSnapshotKey: "snapshots/b1.tar.zst",
+      })
+      expect(afterExit.topNode).toBe("n-warm")
+      expect(afterExit.preferredNodes[0]?.tier).toBe(2)
+
+      // Removing a node prunes its remembered images/blobs.
+      srv.registry.updateSnapshot("c1", [mkNode("n-cold", { cpu: "8", memory: "32Gi" })], [])
+      expect(srv.registry.snapshotState("c1")?.images["n-warm"]).toBeUndefined()
+    } finally {
+      srv.stop()
+    }
+  })
+
+  test("cluster.create applies locality nodeAffinity, degrades gracefully on 403 nodes RBAC, and shares persistent scheduler across processes", async () => {
+    const fake = fakeNitro()
+    const img = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`
+    fake.ecrImages.add(`sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`)
+    fake.objects.set("node//node-cold", {
+      kind: "Node",
+      metadata: { name: "node-cold", labels: { "kubernetes.io/arch": "arm64" } },
+      status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "16", memory: "64Gi", pods: "110" } },
+    })
+    fake.objects.set("node//node-warm", {
+      kind: "Node",
+      metadata: { name: "node-warm", labels: { "kubernetes.io/arch": "arm64" } },
+      status: {
+        conditions: [{ type: "Ready", status: "True" }],
+        allocatable: { cpu: "8", memory: "32Gi", pods: "110" },
+        images: [{ names: [img] }],
+      },
+    })
+
+    const schedSrv = startNitroSchedulerServer()
+    const prevUrl = process.env.SBX_NITRO_SCHEDULER_URL
+    const prevTok = process.env.SBX_NITRO_SCHEDULER_TOKEN
+    process.env.SBX_NITRO_SCHEDULER_URL = schedSrv.url
+    process.env.SBX_NITRO_SCHEDULER_TOKEN = schedSrv.token
+    try {
+      const { service } = await makeService(REGION, fake)
+      await create(service, { name: "sbx-local" })
+      const pod = fake.the("pod", "sbx-local")!
+      expect(pod.spec.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution?.[0]).toEqual({
+        weight: 60,
+        preference: { matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: ["node-warm"] }] },
+      })
+      const snapPod = fake.the("pod", "sbx-local-snapshot")!
+      expect(snapPod.spec.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution?.[0]).toEqual({
+        weight: 100,
+        preference: { matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: ["node-warm"] }] },
+      })
+      expect((await run(service.doctor!)).find((f) => f.label.startsWith("locality-aware scheduling"))).toEqual({
+        level: "ok",
+        label: "locality-aware scheduling: 2 cluster nodes visible",
+      })
+
+      // 403 Forbidden on nodes still creates pods cleanly without blocking doctor.
+      const restricted = fakeNitro()
+      restricted.denyNodes = true
+      restricted.clusters.set("restricted", {
+        status: "ACTIVE",
+        version: "1.37",
+        oidcIssuer: "https://oidc.eks.us-west-2.amazonaws.com/id/FAKECLUSTER123",
+      })
+      restricted.podIdentities.add("restricted/sbx/sbx-snapshot")
+      restricted.ecrImages.add(`sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`)
+      const { service: noNodesSvc } = await makeService({ ...REGION, cluster: "restricted" }, restricted)
+      await create(noNodesSvc, { name: "sbx-noperms" })
+      expect(restricted.the("pod", "sbx-noperms")?.spec?.affinity).toBeUndefined()
+      const doc = await run(noNodesSvc.doctor!)
+      expect(doc.some((f) => f.level === "fix")).toBe(false)
+      expect(doc.find((f) => f.label.startsWith("locality-aware scheduling"))).toMatchObject({ level: "info" })
+
+      // Standalone (no control-plane scheduler env) still performs stateless direct-K8s locality ranking.
+      delete process.env.SBX_NITRO_SCHEDULER_URL
+      delete process.env.SBX_NITRO_SCHEDULER_TOKEN
+      const standalone = fakeNitro()
+      standalone.ecrImages.add(`sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`)
+      standalone.objects.set("node//n-cold", {
+        kind: "Node",
+        metadata: { name: "n-cold", labels: { "kubernetes.io/arch": "arm64" } },
+        status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "8", memory: "32Gi", pods: "110" } },
+      })
+      standalone.objects.set("node//n-warm", {
+        kind: "Node",
+        metadata: { name: "n-warm", labels: { "kubernetes.io/arch": "arm64" } },
+        status: {
+          conditions: [{ type: "Ready", status: "True" }],
+          allocatable: { cpu: "8", memory: "32Gi", pods: "110" },
+          images: [{ names: [img] }],
+        },
+      })
+      const { service: standaloneSvc } = await makeService(REGION, standalone)
+      await create(standaloneSvc, { name: "sbx-direct" })
+      expect(standalone.the("pod", "sbx-direct")?.spec?.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution?.[0]).toEqual({
+        weight: 60,
+        preference: { matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: ["n-warm"] }] },
+      })
+    } finally {
+      if (prevUrl === undefined) delete process.env.SBX_NITRO_SCHEDULER_URL
+      else process.env.SBX_NITRO_SCHEDULER_URL = prevUrl
+      if (prevTok === undefined) delete process.env.SBX_NITRO_SCHEDULER_TOKEN
+      else process.env.SBX_NITRO_SCHEDULER_TOKEN = prevTok
+      schedSrv.stop()
+    }
+  })
+
+  test("treats keyed hold pods as non-preemptible and ranks keyed holds by node locality", async () => {
+    const { isPreemptibleReservation, rankHoldCandidates } = await import("../src/providers/nitro/scheduler.ts")
+    const img = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`
+    const overlayKey = "snapshots/ov-keyed.tar.zst"
+    const baseKey = "snapshots/base-keyed.tar.zst"
+    const nodes = [
+      mkNode("n-cold-fit", { cpu: "8", memory: "32Gi" }),
+      mkNode("n-keyed-busy", { cpu: "4", memory: "8Gi", images: [img] }),
+      mkNode("n-unkeyed-busy", { cpu: "4", memory: "8Gi", images: [img] }),
+      mkNode("n-hold-cold", { cpu: "8", memory: "32Gi" }),
+      mkNode("n-hold-img", { cpu: "8", memory: "32Gi", images: [img] }),
+      mkNode("n-hold-ov", { cpu: "8", memory: "32Gi", images: [img] }),
+    ]
+    const pods = [
+      // Unkeyed hold pod IS preemptible for normal scheduling; keyed hold pod MUST NOT be preempted.
+      mkPod("hold-unkeyed", "n-unkeyed-busy", { cpu: "2", memory: "4Gi", role: "reservation" }),
+      mkPod("hold-keyed-busy", "n-keyed-busy", { cpu: "4", memory: "8Gi", role: "reservation", labels: { [RESERVATION_KEY]: "eval-1" } }),
+      mkPod("p-ov", "n-hold-ov", { cpu: "1", memory: "2Gi", annotations: { [OVERLAY_ANN]: overlayKey } }),
+      mkPod("p-base", "n-hold-img", { cpu: "1", memory: "2Gi", annotations: { [BASE_SNAPSHOT_ANN]: baseKey } }),
+    ]
+
+    expect(isPreemptibleReservation(pods[0]!)).toBe(true)
+    expect(isPreemptibleReservation(pods[1]!)).toBe(false)
+
+    const unkeyedRank = rankNodes(nodes, pods, {
+      podName: "sbx-unkeyed",
+      arch: "arm64",
+      cpuMilli: 2000,
+      memoryMiB: 4096,
+      image: img,
+    })
+    expect(unkeyedRank.some((r) => r.nodeName === "n-keyed-busy")).toBe(false)
+    expect(unkeyedRank.some((r) => r.nodeName === "n-unkeyed-busy")).toBe(true)
+
+    const rankedHolds = rankHoldCandidates(
+      [
+        { name: "hold-cold", nodeName: "n-hold-cold", createdAtMs: 5000 },
+        { name: "hold-img", nodeName: "n-hold-img", createdAtMs: 2000 },
+        { name: "hold-ov", nodeName: "n-hold-ov", createdAtMs: 1000 },
+      ],
+      nodes,
+      pods,
+      { image: img, baseSnapshotKey: baseKey, overlayKey },
+    )
+    expect(rankedHolds.map((h) => h.name)).toEqual(["hold-ov", "hold-img", "hold-cold"])
+
+    // cluster.create with reserveKey picks the keyed hold pod on the warmer node and uses weight-100 affinity.
+    const fake = fakeNitro()
+    fake.ecrImages.add(`sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`)
+    fake.objects.set("node//node-cold", {
+      kind: "Node",
+      metadata: { name: "node-cold", labels: { "kubernetes.io/arch": "arm64" } },
+      status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "8", memory: "32Gi", pods: "110" } },
+    })
+    fake.objects.set("node//node-warm", {
+      kind: "Node",
+      metadata: { name: "node-warm", labels: { "kubernetes.io/arch": "arm64" } },
+      status: {
+        conditions: [{ type: "Ready", status: "True" }],
+        allocatable: { cpu: "8", memory: "32Gi", pods: "110" },
+        images: [{ names: [img] }],
+      },
+    })
+    const nowIso = new Date().toISOString()
+    fake.objects.set("pod/sbx/hold-k-cold", {
+      kind: "Pod",
+      metadata: {
+        name: "hold-k-cold",
+        namespace: "sbx",
+        creationTimestamp: new Date(Date.now() + 5000).toISOString(),
+        resourceVersion: "1",
+        labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "reservation", [RESERVATION_KEY]: "eval-loc", "sbxctl.dev/standby-arch": "arm64", "sbxctl.dev/standby-cpu": "2", "sbxctl.dev/standby-mem": "4096" },
+      },
+      spec: { nodeName: "node-cold" },
+      status: { phase: "Running", containerStatuses: [{ state: { running: {} } }] },
+    })
+    fake.objects.set("pod/sbx/hold-k-warm", {
+      kind: "Pod",
+      metadata: {
+        name: "hold-k-warm",
+        namespace: "sbx",
+        creationTimestamp: nowIso,
+        resourceVersion: "2",
+        labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "reservation", [RESERVATION_KEY]: "eval-loc", "sbxctl.dev/standby-arch": "arm64", "sbxctl.dev/standby-cpu": "2", "sbxctl.dev/standby-mem": "4096" },
+      },
+      spec: { nodeName: "node-warm" },
+      status: { phase: "Running", containerStatuses: [{ state: { running: {} } }] },
+    })
+    const { service } = await makeService(REGION, fake)
+    await create(service, { name: "sbx-keyed-local", reserveKey: "eval-loc" })
+    const pod = fake.the("pod", "sbx-keyed-local")!
+    expect(pod.metadata.labels?.[RESERVATION_KEY]).toBe("eval-loc")
+    expect(pod.spec.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution).toEqual([
+      { weight: 100, preference: { matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: ["node-warm"] }] } },
+    ])
   })
 })

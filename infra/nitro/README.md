@@ -78,7 +78,7 @@ sbx doctor -p work
   archives behind an HMAC capability secret `sbx-blob-cache-auth` and a `NetworkPolicy`); the
   priority class `sbx-reserve`, which nothing uses unless a profile holds room ahead of time
   (`sbx reserve`); and a role, bound to the group `sbx-users`, that allows what the provider does
-  and nothing else.
+  (including read-only `nodes` `get`/`list` for locality-aware sandbox scheduling) and nothing else.
 - In the account: the ECR repository `sbx-images`; the private encrypted S3 bucket
   `sbx-snapshots-<account>-<region>` (with lifecycle rules aborting incomplete multipart uploads
   after 1 day and expiring exit-pointer records after 7 days); the IAM role `sbx-snapshot` bound to
