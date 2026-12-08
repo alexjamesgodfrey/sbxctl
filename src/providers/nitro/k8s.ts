@@ -60,6 +60,8 @@ const RESOURCES: Readonly<Record<string, ResourceSpec>> = {
   configmaps: { prefix: "/api/v1", plural: "configmaps", namespaced: true },
   serviceaccount: { prefix: "/api/v1", plural: "serviceaccounts", namespaced: true },
   serviceaccounts: { prefix: "/api/v1", plural: "serviceaccounts", namespaced: true },
+  node: { prefix: "/api/v1", plural: "nodes", namespaced: false },
+  nodes: { prefix: "/api/v1", plural: "nodes", namespaced: false },
   namespace: { prefix: "/api/v1", plural: "namespaces", namespaced: false },
   namespaces: { prefix: "/api/v1", plural: "namespaces", namespaced: false },
   networkpolicy: { prefix: "/apis/networking.k8s.io/v1", plural: "networkpolicies", namespaced: true },

@@ -1,0 +1,691 @@
+/**
+ * Control-plane locality-aware scheduling for AWS Nitro Sandboxes.
+ *
+ * Ranks ready, schedulable cluster nodes that can fit the sandbox so pods land on warm nodes that
+ * already have the required container image and cached S3 artifacts in `sbx-blob-cache`:
+ *
+ *   1. `image + overlay` (when an overlay is requested)
+ *   2. `image`
+ *   3. `no image`
+ *
+ * Emits weighted `preferredDuringSchedulingIgnoredDuringExecution` `kubernetes.io/hostname`
+ * affinity terms so Kubernetes still falls back to another fitting node on races, and Karpenter
+ * still scales out when no existing node has capacity.
+ *
+ * Inside `sbx serve`, `startNitroSchedulerServer` hosts a loopback-only in-memory registry that
+ * shares short-TTL node/pod snapshots, persistent per-node image/blob history (surviving kubelet's
+ * 50-image status cap), and short-lived in-flight capacity leases across spawned `sbx` workers.
+ */
+import { randomBytes, timingSafeEqual } from "node:crypto"
+import { RESERVATION_KEY } from "./types.ts"
+
+export type KubeObject = Record<string, any>
+
+export const BASE_SNAPSHOT_ANN = "sbxctl.dev/base-snapshot"
+export const OVERLAY_ANN = "sbxctl.dev/overlay"
+
+const MAX_AFFINITY_TERMS = 8
+const DEFAULT_ALLOCATABLE_PODS = 110
+const DEFAULT_SNAPSHOT_TTL_MS = 5_000
+const DEFAULT_LEASE_TTL_MS = 45_000
+
+const MEM_BINARY: Readonly<Record<string, number>> = {
+  Ki: 1 / 1024,
+  Mi: 1,
+  Gi: 1024,
+  Ti: 1024 * 1024,
+  Pi: 1024 * 1024 * 1024,
+  Ei: 1024 * 1024 * 1024 * 1024,
+}
+const MEM_DECIMAL: Readonly<Record<string, number>> = {
+  k: 1e3 / (1024 * 1024),
+  M: 1e6 / (1024 * 1024),
+  G: 1e9 / (1024 * 1024),
+  T: 1e12 / (1024 * 1024),
+  P: 1e15 / (1024 * 1024),
+  E: 1e18 / (1024 * 1024),
+}
+
+/** Parse a Kubernetes CPU quantity into integer millicores. */
+export const parseCpuMilli = (raw: unknown): number => {
+  if (typeof raw === "number") return Number.isFinite(raw) && raw > 0 ? Math.floor(raw * 1000) : 0
+  if (typeof raw !== "string") return 0
+  const m = /^(\d+(?:\.\d+)?)(m|u|n)?$/.exec(raw.trim())
+  if (!m) return 0
+  const value = Number(m[1])
+  if (!Number.isFinite(value) || value <= 0) return 0
+  const unit = m[2] ?? ""
+  const scale = unit === "m" ? 1 : unit === "u" ? 1e-3 : unit === "n" ? 1e-6 : 1000
+  return Math.floor(value * scale)
+}
+
+/** Parse a Kubernetes memory quantity into integer MiB. */
+export const parseMemoryMiB = (raw: unknown): number => {
+  if (typeof raw === "number") return Number.isFinite(raw) && raw > 0 ? Math.floor(raw / (1024 * 1024)) : 0
+  if (typeof raw !== "string") return 0
+  const m = /^(\d+(?:\.\d+)?)(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$/.exec(raw.trim())
+  if (!m) return 0
+  const value = Number(m[1])
+  if (!Number.isFinite(value) || value <= 0) return 0
+  const unit = m[2] ?? ""
+  const factor = MEM_BINARY[unit] ?? MEM_DECIMAL[unit] ?? 1 / (1024 * 1024)
+  return Math.floor(value * factor)
+}
+
+const parsePodsCount = (raw: unknown): number => {
+  const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : NaN
+  return Number.isInteger(n) && n > 0 ? n : DEFAULT_ALLOCATABLE_PODS
+}
+
+/** Whether a cluster node is Ready, schedulable for `arch`, and bears no blocking taints. */
+export const isNodeSchedulable = (node: KubeObject, arch: string): boolean => {
+  if (node.spec?.unschedulable === true) return false
+  if (node.metadata?.deletionTimestamp) return false
+  if (node.metadata?.labels?.["kubernetes.io/arch"] !== arch) return false
+  const conditions = (node.status?.conditions ?? []) as ReadonlyArray<KubeObject>
+  if (!conditions.some((c) => c?.type === "Ready" && c?.status === "True")) return false
+  const taints = (node.spec?.taints ?? []) as ReadonlyArray<KubeObject>
+  return !taints.some((t) => t?.effect === "NoSchedule" || t?.effect === "NoExecute")
+}
+
+const sumContainers = (list: unknown): { readonly cpuMilli: number; readonly memoryMiB: number } => {
+  let cpuMilli = 0
+  let memoryMiB = 0
+  for (const c of (Array.isArray(list) ? list : []) as ReadonlyArray<KubeObject>) {
+    const req = c?.resources?.requests ?? c?.resources?.limits ?? {}
+    cpuMilli += parseCpuMilli(req.cpu)
+    memoryMiB += parseMemoryMiB(req.memory)
+  }
+  return { cpuMilli, memoryMiB }
+}
+
+/** Effective Kubernetes resource request of a pod across containers and initContainers. */
+export const podRequests = (pod: KubeObject): { readonly cpuMilli: number; readonly memoryMiB: number } => {
+  const regular = sumContainers(pod.spec?.containers)
+  let maxInitCpu = 0
+  let maxInitMem = 0
+  for (const init of (Array.isArray(pod.spec?.initContainers) ? pod.spec.initContainers : []) as ReadonlyArray<KubeObject>) {
+    const req = init?.resources?.requests ?? init?.resources?.limits ?? {}
+    maxInitCpu = Math.max(maxInitCpu, parseCpuMilli(req.cpu))
+    maxInitMem = Math.max(maxInitMem, parseMemoryMiB(req.memory))
+  }
+  return { cpuMilli: Math.max(regular.cpuMilli, maxInitCpu), memoryMiB: Math.max(regular.memoryMiB, maxInitMem) }
+}
+
+/** Reservation hold pods without a reservation key run below sandbox priority and are preemptible. */
+export const isPreemptibleReservation = (pod: KubeObject, reservePriorityClass?: string): boolean => {
+  if (pod.metadata?.labels?.[RESERVATION_KEY]) return false
+  return (
+    pod.metadata?.labels?.["sbxctl.dev/role"] === "reservation" ||
+    Boolean(reservePriorityClass && pod.spec?.priorityClassName === reservePriorityClass)
+  )
+}
+
+const isTerminalPod = (pod: KubeObject): boolean => {
+  const phase = pod.status?.phase
+  return phase === "Succeeded" || phase === "Failed"
+}
+
+/** Collect image references cached on a node from kubelet status, pods, and control-plane history. */
+export const nodeCachedImages = (
+  node: KubeObject,
+  podsOnNode: ReadonlyArray<KubeObject>,
+  rememberedImages?: ReadonlySet<string>,
+): Set<string> => {
+  const out = new Set<string>(rememberedImages)
+  for (const entry of (Array.isArray(node.status?.images) ? node.status.images : []) as ReadonlyArray<KubeObject>) {
+    for (const name of (Array.isArray(entry?.names) ? entry.names : []) as ReadonlyArray<unknown>) {
+      if (typeof name === "string" && name) out.add(name)
+    }
+  }
+  for (const pod of podsOnNode) {
+    for (const group of [pod.spec?.containers, pod.spec?.initContainers]) {
+      for (const c of (Array.isArray(group) ? group : []) as ReadonlyArray<KubeObject>) {
+        if (typeof c?.image === "string" && c.image) out.add(c.image)
+      }
+    }
+  }
+  return out
+}
+
+/** Match an exact image ref, its `@sha256:` digest suffix, or implicit `:latest` tag. */
+export const hasCachedImage = (cached: ReadonlySet<string>, wanted: string): boolean => {
+  if (!wanted) return false
+  if (cached.has(wanted)) return true
+  const digestAt = wanted.indexOf("@sha256:")
+  if (digestAt >= 0) {
+    const suffix = wanted.slice(digestAt)
+    for (const ref of cached) if (ref.endsWith(suffix)) return true
+  }
+  const slash = wanted.lastIndexOf("/")
+  const hasTagOrDigest = wanted.includes(":", slash + 1) || digestAt >= 0
+  if (!hasTagOrDigest && cached.has(`${wanted}:latest`)) return true
+  if (wanted.endsWith(":latest") && cached.has(wanted.slice(0, -":latest".length))) return true
+  return false
+}
+
+/** Collect S3 blob keys known to be warmed in a node's `blob-cache` from pods and history. */
+export const nodeCachedBlobs = (
+  podsOnNode: ReadonlyArray<KubeObject>,
+  rememberedBlobs?: ReadonlySet<string>,
+): Set<string> => {
+  const out = new Set<string>(rememberedBlobs)
+  for (const pod of podsOnNode) {
+    const anns = pod.metadata?.annotations ?? {}
+    for (const key of [anns[BASE_SNAPSHOT_ANN], anns[OVERLAY_ANN]]) {
+      if (typeof key === "string" && key) out.add(key)
+    }
+  }
+  return out
+}
+
+export interface InFlightLease {
+  readonly podName: string
+  readonly nodeName: string
+  readonly cpuMilli: number
+  readonly memoryMiB: number
+  readonly expiresAtMs: number
+}
+
+export interface NodeHistoryState {
+  readonly images?: ReadonlyMap<string, ReadonlySet<string>>
+  readonly blobs?: ReadonlyMap<string, ReadonlySet<string>>
+  readonly leases?: ReadonlyArray<InFlightLease>
+}
+
+export interface StandbyCandidate {
+  readonly name: string
+  readonly nodeName?: string
+  readonly createdAtMs: number
+}
+
+export interface ScheduleRequest {
+  readonly podName: string
+  readonly arch: string
+  readonly cpuMilli: number
+  readonly memoryMiB: number
+  readonly image: string
+  readonly baseSnapshotKey?: string
+  readonly overlayKey?: string
+  readonly reservePriorityClass?: string
+  readonly standbyCandidates?: ReadonlyArray<StandbyCandidate>
+  readonly holdCandidates?: ReadonlyArray<StandbyCandidate>
+}
+
+export interface RankedNode {
+  readonly nodeName: string
+  readonly tier: 1 | 2 | 3
+  readonly weight: number
+  readonly hasImage: boolean
+  readonly hasOverlay: boolean
+  readonly hasBaseBlob: boolean
+  readonly freeCpuMilli: number
+  readonly freeMemoryMiB: number
+  readonly freePods: number
+}
+
+const weightFor = (tier: 1 | 2 | 3, index: number): number =>
+  tier === 3 ? Math.max(75, 100 - index * 3) : tier === 2 ? Math.max(35, 60 - index * 3) : Math.max(5, 20 - index * 2)
+
+const groupPodsByNode = (pods: ReadonlyArray<KubeObject>): { byNode: Map<string, KubeObject[]>; scheduledNames: Set<string> } => {
+  const byNode = new Map<string, KubeObject[]>()
+  const scheduledNames = new Set<string>()
+  for (const pod of pods) {
+    const nodeName = typeof pod.spec?.nodeName === "string" ? pod.spec.nodeName : ""
+    if (!nodeName) continue
+    const list = byNode.get(nodeName)
+    if (list) list.push(pod)
+    else byNode.set(nodeName, [pod])
+    const name = typeof pod.metadata?.name === "string" ? pod.metadata.name : ""
+    if (name && !isTerminalPod(pod)) scheduledNames.add(name)
+  }
+  return { byNode, scheduledNames }
+}
+
+const nodeLocalityScore = (
+  node: KubeObject | undefined,
+  podsOnNode: ReadonlyArray<KubeObject>,
+  request: Pick<ScheduleRequest, "image" | "baseSnapshotKey" | "overlayKey">,
+  state?: Pick<NodeHistoryState, "images" | "blobs">,
+  nodeName?: string,
+) => {
+  const images = nodeCachedImages(node ?? {}, podsOnNode, nodeName ? state?.images?.get(nodeName) : undefined)
+  const blobs = nodeCachedBlobs(podsOnNode, nodeName ? state?.blobs?.get(nodeName) : undefined)
+  const hasImage = hasCachedImage(images, request.image)
+  const hasOverlay = Boolean(request.overlayKey) && blobs.has(request.overlayKey!)
+  const hasBaseBlob = Boolean(request.baseSnapshotKey) && blobs.has(request.baseSnapshotKey!)
+  const tier: 1 | 2 | 3 = request.overlayKey && hasImage && hasOverlay ? 3 : hasImage ? 2 : 1
+  return { tier, hasImage, hasOverlay, hasBaseBlob }
+}
+
+/** Rank eligible nodes in locality priority order: (3) `image+overlay` -> (2) `image` -> (1) `no image`. */
+export const rankNodes = (
+  nodes: ReadonlyArray<KubeObject>,
+  pods: ReadonlyArray<KubeObject>,
+  request: ScheduleRequest,
+  state?: NodeHistoryState,
+): RankedNode[] => {
+  const { byNode, scheduledNames } = groupPodsByNode(pods)
+  const leasesByNode = new Map<string, InFlightLease[]>()
+  for (const lease of state?.leases ?? []) {
+    // Once K8s has scheduled the pod onto a node, its requests are already in `pods`.
+    if (lease.podName === request.podName || scheduledNames.has(lease.podName)) continue
+    const list = leasesByNode.get(lease.nodeName)
+    if (list) list.push(lease)
+    else leasesByNode.set(lease.nodeName, [lease])
+  }
+
+  const candidates: Array<Omit<RankedNode, "weight">> = []
+  for (const node of nodes) {
+    const nodeName = typeof node.metadata?.name === "string" ? node.metadata.name : ""
+    if (!nodeName || !isNodeSchedulable(node, request.arch)) continue
+
+    const alloc = node.status?.allocatable ?? node.status?.capacity ?? {}
+    let freeCpuMilli = parseCpuMilli(alloc.cpu)
+    let freeMemoryMiB = parseMemoryMiB(alloc.memory)
+    let freePods = parsePodsCount(alloc.pods)
+
+    const podsOnNode = byNode.get(nodeName) ?? []
+    for (const pod of podsOnNode) {
+      if (isTerminalPod(pod) || isPreemptibleReservation(pod, request.reservePriorityClass)) continue
+      const req = podRequests(pod)
+      freeCpuMilli -= req.cpuMilli
+      freeMemoryMiB -= req.memoryMiB
+      freePods -= 1
+    }
+    for (const lease of leasesByNode.get(nodeName) ?? []) {
+      freeCpuMilli -= lease.cpuMilli
+      freeMemoryMiB -= lease.memoryMiB
+      freePods -= 1
+    }
+    if (freeCpuMilli < request.cpuMilli || freeMemoryMiB < request.memoryMiB || freePods < 1) continue
+
+    const { tier, hasImage, hasOverlay, hasBaseBlob } = nodeLocalityScore(node, podsOnNode, request, state, nodeName)
+    candidates.push({ nodeName, tier, hasImage, hasOverlay, hasBaseBlob, freeCpuMilli, freeMemoryMiB, freePods })
+  }
+
+  candidates.sort((a, b) => {
+    if (b.tier !== a.tier) return b.tier - a.tier
+    if (b.hasBaseBlob !== a.hasBaseBlob) return Number(b.hasBaseBlob) - Number(a.hasBaseBlob)
+    if (b.hasOverlay !== a.hasOverlay) return Number(b.hasOverlay) - Number(a.hasOverlay)
+    // Bin-pack warmer fitting nodes so emptier nodes remain consolidatable by Karpenter.
+    if (a.freeCpuMilli !== b.freeCpuMilli) return a.freeCpuMilli - b.freeCpuMilli
+    if (a.freeMemoryMiB !== b.freeMemoryMiB) return a.freeMemoryMiB - b.freeMemoryMiB
+    return a.nodeName.localeCompare(b.nodeName)
+  })
+
+  return candidates.slice(0, MAX_AFFINITY_TERMS).map((c, idx) => ({ ...c, weight: weightFor(c.tier, idx) }))
+}
+
+/** Rank matching warm standby pods by cached overlay/base blobs on their node, then newest-first. */
+export const rankStandbyCandidates = (
+  candidates: ReadonlyArray<StandbyCandidate>,
+  pods: ReadonlyArray<KubeObject>,
+  request: Pick<ScheduleRequest, "baseSnapshotKey" | "overlayKey">,
+  state?: Pick<NodeHistoryState, "blobs">,
+): StandbyCandidate[] => {
+  if (candidates.length <= 1) return [...candidates]
+  const { byNode } = groupPodsByNode(pods)
+  const blobsFor = (nodeName?: string) =>
+    nodeName ? nodeCachedBlobs(byNode.get(nodeName) ?? [], state?.blobs?.get(nodeName)) : new Set<string>()
+  const cache = new Map<string, { hasOverlay: boolean; hasBaseBlob: boolean }>()
+  const score = (nodeName?: string) => {
+    const key = nodeName ?? ""
+    let found = cache.get(key)
+    if (!found) {
+      const blobs = blobsFor(nodeName)
+      found = {
+        hasOverlay: Boolean(request.overlayKey) && blobs.has(request.overlayKey!),
+        hasBaseBlob: Boolean(request.baseSnapshotKey) && blobs.has(request.baseSnapshotKey!),
+      }
+      cache.set(key, found)
+    }
+    return found
+  }
+  return [...candidates].sort((a, b) => {
+    const sa = score(a.nodeName)
+    const sb = score(b.nodeName)
+    if (sb.hasOverlay !== sa.hasOverlay) return Number(sb.hasOverlay) - Number(sa.hasOverlay)
+    if (sb.hasBaseBlob !== sa.hasBaseBlob) return Number(sb.hasBaseBlob) - Number(sa.hasBaseBlob)
+    return b.createdAtMs - a.createdAtMs
+  })
+}
+
+/** Rank keyed hold pod candidates by hosting node locality (`image+overlay` -> `image` -> `no image`), base blob, overlay blob, then newest-first. */
+export const rankHoldCandidates = (
+  candidates: ReadonlyArray<StandbyCandidate>,
+  nodes: ReadonlyArray<KubeObject>,
+  pods: ReadonlyArray<KubeObject>,
+  request: Pick<ScheduleRequest, "image" | "baseSnapshotKey" | "overlayKey">,
+  state?: Pick<NodeHistoryState, "images" | "blobs">,
+): StandbyCandidate[] => {
+  if (candidates.length <= 1) return [...candidates]
+  const { byNode } = groupPodsByNode(pods)
+  const nodesByName = new Map<string, KubeObject>()
+  for (const n of nodes) {
+    const name = typeof n.metadata?.name === "string" ? n.metadata.name : ""
+    if (name) nodesByName.set(name, n)
+  }
+  const cache = new Map<string, { tier: 1 | 2 | 3; hasBaseBlob: boolean; hasOverlay: boolean }>()
+  const score = (nodeName?: string) => {
+    const key = nodeName ?? ""
+    let found = cache.get(key)
+    if (!found) {
+      found = nodeLocalityScore(nodesByName.get(key), byNode.get(key) ?? [], request, state, key || undefined)
+      cache.set(key, found)
+    }
+    return found
+  }
+  return [...candidates].sort((a, b) => {
+    const sa = score(a.nodeName)
+    const sb = score(b.nodeName)
+    if (sb.tier !== sa.tier) return sb.tier - sa.tier
+    if (sb.hasBaseBlob !== sa.hasBaseBlob) return Number(sb.hasBaseBlob) - Number(sa.hasBaseBlob)
+    if (sb.hasOverlay !== sa.hasOverlay) return Number(sb.hasOverlay) - Number(sa.hasOverlay)
+    return b.createdAtMs - a.createdAtMs
+  })
+}
+
+/** Build soft Kubernetes `nodeAffinity` terms from ranked nodes, or undefined when empty. */
+export const buildLocalityNodeAffinity = (
+  preferred: ReadonlyArray<{ readonly nodeName: string; readonly weight: number }>,
+): KubeObject | undefined =>
+  preferred.length
+    ? {
+        nodeAffinity: {
+          preferredDuringSchedulingIgnoredDuringExecution: preferred.map((p) => ({
+            weight: p.weight,
+            preference: {
+              matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: [p.nodeName] }],
+            },
+          })),
+        },
+      }
+    : undefined
+
+// ---------------------------------------------------------------- persistent control-plane registry
+
+interface ClusterEntry {
+  nodes: KubeObject[]
+  pods: KubeObject[]
+  fetchedAtMs: number
+  readonly nodeImages: Map<string, Set<string>>
+  readonly nodeBlobs: Map<string, Set<string>>
+  readonly leases: Map<string, InFlightLease>
+}
+
+export interface ScheduleDecision {
+  readonly stale: boolean
+  readonly preferredNodes: ReadonlyArray<{ readonly nodeName: string; readonly weight: number; readonly tier: 1 | 2 | 3 }>
+  readonly topNode?: string
+  readonly standbyOrder: ReadonlyArray<string>
+  readonly holdOrder?: ReadonlyArray<string>
+}
+
+export class NitroSchedulerRegistry {
+  private readonly clusters = new Map<string, ClusterEntry>()
+  private readonly snapshotTtlMs: number
+  private readonly leaseTtlMs: number
+
+  constructor(options: { readonly snapshotTtlMs?: number; readonly leaseTtlMs?: number } = {}) {
+    this.snapshotTtlMs = options.snapshotTtlMs ?? DEFAULT_SNAPSHOT_TTL_MS
+    this.leaseTtlMs = options.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS
+  }
+
+  private entry(clusterKey: string): ClusterEntry {
+    let found = this.clusters.get(clusterKey)
+    if (!found) {
+      found = { nodes: [], pods: [], fetchedAtMs: 0, nodeImages: new Map(), nodeBlobs: new Map(), leases: new Map() }
+      this.clusters.set(clusterKey, found)
+    }
+    return found
+  }
+
+  private pruneExpiredLeases(entry: ClusterEntry, nowMs: number) {
+    for (const [podName, lease] of entry.leases) {
+      if (lease.expiresAtMs <= nowMs) entry.leases.delete(podName)
+    }
+  }
+
+  isSnapshotFresh(clusterKey: string, nowMs = Date.now()): boolean {
+    const entry = this.clusters.get(clusterKey)
+    return Boolean(entry && entry.fetchedAtMs > 0 && nowMs - entry.fetchedAtMs <= this.snapshotTtlMs)
+  }
+
+  updateSnapshot(clusterKey: string, nodes: ReadonlyArray<KubeObject>, pods: ReadonlyArray<KubeObject>, nowMs = Date.now()): void {
+    const entry = this.entry(clusterKey)
+    entry.nodes = [...nodes]
+    entry.pods = [...pods]
+    entry.fetchedAtMs = nowMs
+
+    const present = new Set<string>()
+    const { byNode } = groupPodsByNode(pods)
+    for (const node of nodes) {
+      const nodeName = typeof node.metadata?.name === "string" ? node.metadata.name : ""
+      if (!nodeName) continue
+      present.add(nodeName)
+      const podsOnNode = byNode.get(nodeName) ?? []
+      entry.nodeImages.set(nodeName, nodeCachedImages(node, podsOnNode, entry.nodeImages.get(nodeName)))
+      entry.nodeBlobs.set(nodeName, nodeCachedBlobs(podsOnNode, entry.nodeBlobs.get(nodeName)))
+    }
+    for (const nodeName of entry.nodeImages.keys()) if (!present.has(nodeName)) entry.nodeImages.delete(nodeName)
+    for (const nodeName of entry.nodeBlobs.keys()) if (!present.has(nodeName)) entry.nodeBlobs.delete(nodeName)
+    for (const [podName, lease] of entry.leases) if (!present.has(lease.nodeName)) entry.leases.delete(podName)
+  }
+
+  schedule(
+    clusterKey: string,
+    request: ScheduleRequest,
+    options: {
+      readonly snapshot?: { readonly nodes: ReadonlyArray<KubeObject>; readonly pods: ReadonlyArray<KubeObject> }
+      readonly reserveLease?: boolean
+      readonly nowMs?: number
+    } = {},
+  ): ScheduleDecision {
+    const nowMs = options.nowMs ?? Date.now()
+    if (options.snapshot) {
+      this.updateSnapshot(clusterKey, options.snapshot.nodes, options.snapshot.pods, nowMs)
+    } else if (!this.isSnapshotFresh(clusterKey, nowMs)) {
+      return { stale: true, preferredNodes: [], standbyOrder: [] }
+    }
+
+    const entry = this.entry(clusterKey)
+    this.pruneExpiredLeases(entry, nowMs)
+    const state: NodeHistoryState = { images: entry.nodeImages, blobs: entry.nodeBlobs, leases: [...entry.leases.values()] }
+    const ranked = rankNodes(entry.nodes, entry.pods, request, state)
+    const standby = request.standbyCandidates?.length
+      ? rankStandbyCandidates(request.standbyCandidates, entry.pods, request, state)
+      : []
+    const holds = request.holdCandidates?.length
+      ? rankHoldCandidates(request.holdCandidates, entry.nodes, entry.pods, request, state)
+      : []
+
+    const topNode = ranked[0]?.nodeName
+    if (topNode && options.reserveLease !== false) {
+      entry.leases.set(request.podName, {
+        podName: request.podName,
+        nodeName: topNode,
+        cpuMilli: request.cpuMilli,
+        memoryMiB: request.memoryMiB,
+        expiresAtMs: nowMs + this.leaseTtlMs,
+      })
+    }
+
+    return {
+      stale: false,
+      preferredNodes: ranked.map(({ nodeName, weight, tier }) => ({ nodeName, weight, tier })),
+      ...(topNode ? { topNode } : {}),
+      standbyOrder: standby.map((s) => s.name),
+      ...(holds.length ? { holdOrder: holds.map((h) => h.name) } : {}),
+    }
+  }
+
+  report(
+    clusterKey: string,
+    data: {
+      readonly podName?: string
+      readonly nodeName?: string
+      readonly image?: string
+      readonly blobs?: ReadonlyArray<string>
+      readonly releaseLease?: boolean
+    },
+  ): void {
+    const entry = this.entry(clusterKey)
+    if (data.podName && data.releaseLease !== false) entry.leases.delete(data.podName)
+    if (!data.nodeName) return
+    if (data.image) {
+      let set = entry.nodeImages.get(data.nodeName)
+      if (!set) entry.nodeImages.set(data.nodeName, (set = new Set()))
+      set.add(data.image)
+    }
+    if (data.blobs?.length) {
+      let set = entry.nodeBlobs.get(data.nodeName)
+      if (!set) entry.nodeBlobs.set(data.nodeName, (set = new Set()))
+      for (const blob of data.blobs) if (blob) set.add(blob)
+    }
+  }
+
+  invalidate(clusterKey: string, podName?: string): void {
+    const entry = this.clusters.get(clusterKey)
+    if (!entry) return
+    if (podName) entry.leases.delete(podName)
+    entry.fetchedAtMs = 0
+  }
+
+  /** Test inspection helper. */
+  snapshotState(clusterKey: string) {
+    const entry = this.clusters.get(clusterKey)
+    if (!entry) return null
+    return {
+      fetchedAtMs: entry.fetchedAtMs,
+      leases: [...entry.leases.values()],
+      images: Object.fromEntries([...entry.nodeImages.entries()].map(([k, v]) => [k, [...v]])),
+      blobs: Object.fromEntries([...entry.nodeBlobs.entries()].map(([k, v]) => [k, [...v]])),
+    }
+  }
+}
+
+// ---------------------------------------------------------------- loopback HTTP RPC server + client
+
+const authOk = (header: string | null, expected: string): boolean => {
+  const m = /^Bearer\s+(\S+)$/i.exec(header ?? "")
+  if (!m) return false
+  const a = Buffer.from(m[1]!, "utf8")
+  const b = Buffer.from(expected, "utf8")
+  return a.length === b.length && timingSafeEqual(a, b)
+}
+
+/** Loopback-only HTTP server hosted inside `sbx serve` for child `sbx` invocations. */
+export const startNitroSchedulerServer = (options: { readonly snapshotTtlMs?: number; readonly leaseTtlMs?: number } = {}) => {
+  const token = randomBytes(32).toString("hex")
+  const registry = new NitroSchedulerRegistry(options)
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } })
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async (request) => {
+      if (!authOk(request.headers.get("authorization"), token)) return json({ error: "unauthorized" }, 401)
+      const url = new URL(request.url)
+      if (request.method === "GET" && url.pathname === "/v1/snapshot-fresh") {
+        const clusterKey = url.searchParams.get("clusterKey") ?? ""
+        return json({ fresh: Boolean(clusterKey) && registry.isSnapshotFresh(clusterKey) })
+      }
+      if (request.method !== "POST") return json({ error: "not found" }, 404)
+      let body: Record<string, any>
+      try {
+        body = (await request.json()) as Record<string, any>
+      } catch {
+        return json({ error: "invalid JSON" }, 400)
+      }
+      const clusterKey = typeof body.clusterKey === "string" ? body.clusterKey : ""
+      if (!clusterKey) return json({ error: "clusterKey required" }, 400)
+      if (url.pathname === "/v1/schedule") {
+        return json(
+          registry.schedule(clusterKey, body.request as ScheduleRequest, {
+            ...(body.snapshot ? { snapshot: body.snapshot } : {}),
+            ...(typeof body.reserveLease === "boolean" ? { reserveLease: body.reserveLease } : {}),
+          }),
+        )
+      }
+      if (url.pathname === "/v1/report") {
+        registry.report(clusterKey, body)
+        return json({ ok: true })
+      }
+      if (url.pathname === "/v1/invalidate") {
+        registry.invalidate(clusterKey, typeof body.podName === "string" ? body.podName : undefined)
+        return json({ ok: true })
+      }
+      return json({ error: "not found" }, 404)
+    },
+  })
+
+  return { url: `http://127.0.0.1:${server.port}`, token, registry, stop: () => void server.stop(true) }
+}
+
+export interface NitroSchedulerClient {
+  readonly isSnapshotFresh: (clusterKey: string) => Promise<boolean>
+  readonly schedule: (
+    clusterKey: string,
+    request: ScheduleRequest,
+    options?: {
+      readonly snapshot?: { readonly nodes: ReadonlyArray<KubeObject>; readonly pods: ReadonlyArray<KubeObject> }
+      readonly reserveLease?: boolean
+    },
+  ) => Promise<ScheduleDecision | null>
+  readonly report: (
+    clusterKey: string,
+    data: {
+      readonly podName?: string
+      readonly nodeName?: string
+      readonly image?: string
+      readonly blobs?: ReadonlyArray<string>
+      readonly releaseLease?: boolean
+    },
+  ) => Promise<void>
+  readonly invalidate: (clusterKey: string, podName?: string) => Promise<void>
+}
+
+const RPC_TIMEOUT_MS = 1_500
+
+export const createNitroSchedulerClient = (baseUrl: string, token: string): NitroSchedulerClient => {
+  const cleanUrl = baseUrl.replace(/\/+$/, "")
+  const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" }
+  const post = async <T>(path: string, body: unknown): Promise<T | null> => {
+    try {
+      const resp = await fetch(`${cleanUrl}${path}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
+      })
+      if (!resp.ok) return null
+      return (await resp.json()) as T
+    } catch {
+      return null
+    }
+  }
+  return {
+    isSnapshotFresh: async (clusterKey) => {
+      try {
+        const resp = await fetch(`${cleanUrl}/v1/snapshot-fresh?clusterKey=${encodeURIComponent(clusterKey)}`, {
+          headers: { authorization: headers.authorization },
+          signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
+        })
+        if (!resp.ok) return false
+        const body = (await resp.json()) as { fresh?: boolean }
+        return Boolean(body.fresh)
+      } catch {
+        return false
+      }
+    },
+    schedule: (clusterKey, request, options = {}) => post<ScheduleDecision>("/v1/schedule", { clusterKey, request, ...options }),
+    report: async (clusterKey, data) => {
+      await post("/v1/report", { clusterKey, ...data })
+    },
+    invalidate: async (clusterKey, podName) => {
+      await post("/v1/invalidate", { clusterKey, ...(podName ? { podName } : {}) })
+    },
+  }
+}

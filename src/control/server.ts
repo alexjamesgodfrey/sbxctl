@@ -33,6 +33,7 @@ import type { About, Me } from "./client.ts"
 import { readPersonSettings, type Sections } from "../core/person-settings.ts"
 import { readTeamSettings, type TeamSections } from "../core/team-settings.ts"
 import { profileWithTeam, sectionsForClient } from "../core/toml.ts"
+import { startNitroSchedulerServer } from "../providers/nitro/scheduler.ts"
 
 export interface ServeOptions {
   readonly root: Root
@@ -137,6 +138,7 @@ export const serve = (options: ServeOptions) => {
   const defaultProfile = profiles.has(root.defaultProfile) ? root.defaultProfile : [...profiles.keys()][0]!
 
   const carries = new Map<string, Carry>()
+  const nitroScheduler = startNitroSchedulerServer()
   const dropCarry = (id: string) => {
     const carry = carries.get(id)
     if (!carry) return
@@ -222,7 +224,15 @@ export const serve = (options: ServeOptions) => {
    * signs in to, as this machine's person would run it themselves.
    */
   const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
-    const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined, [WAKE_FOR]: undefined, ...more }
+    const env: Record<string, string | undefined> = {
+      ...process.env,
+      SBXCTL_PROG: "sbx",
+      SBX_TOKEN: undefined,
+      [WAKE_FOR]: undefined,
+      SBX_NITRO_SCHEDULER_URL: nitroScheduler.url,
+      SBX_NITRO_SCHEDULER_TOKEN: nitroScheduler.token,
+      ...more,
+    }
     if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_EMAIL: who.identity.email, SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }), SBX_TEAM_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.team ?? {} }) })
     else {
       delete env.SBX_PERSON_SETTINGS
@@ -581,5 +591,9 @@ export const serve = (options: ServeOptions) => {
   })
   say(`serving ${[...profiles.keys()].join(", ")} on http://${options.host}:${server.port} (${hostname().split(".")[0]})${signIn ? `, signed in to at ${signIn.issuer}` : ": no sign-in, every request runs as you"}`)
   if (wakes) say(`acting on the schedules of ${scheduled.map((profile) => profile.name).join(", ")} every ${Math.round(wakeEvery / 1000)}s (\`sbx wake --due\`)`)
-  return { server, stop: () => (clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), server.stop(true)) }
+  return {
+    server,
+    nitroScheduler,
+    stop: () => (clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), nitroScheduler.stop(), server.stop(true)),
+  }
 }
