@@ -255,7 +255,7 @@ export const teamServed = async (root: Root, given: TeamGiven): Promise<number> 
   const team = await teamOf(root, state)
   const who = asker()
   if (given.action === "ls") {
-    if (given.json) printJson({ members: team.members, ...(team.allowDomain ? { allowDomain: team.allowDomain } : {}), programs: team.programs, you: who.person, admin: who.admin })
+    if (given.json) printJson({ members: team.members, allowDomain: team.allowDomain ?? null, programs: team.programs, you: who.person, admin: who.admin })
     else {
       for (const one of team.members) console.log(`${one.email.padEnd(36)} ${(one.name ?? "-").padEnd(14)} ${one.admin ? "admin" : "     "}  ${one.from}`)
       if (team.allowDomain) console.log(`and everyone at ${team.allowDomain}`)

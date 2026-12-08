@@ -572,7 +572,8 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   try {
     root = await loadRoot()
     // A profile someone made on a control plane since this machine last asked it for its profiles.
-    if (parsed.profile && !root.names.includes(parsed.profile) && !served()) {
+    const asked = parsed.profile ?? (command === "profile" && ["show", "settings", "set", "unset", "history", "default", "rm"].includes(rest[0] ?? "") ? rest.slice(1).find((word) => !word.startsWith("-")) : undefined)
+    if (asked && !root.names.includes(asked) && !served()) {
       const { signedInUrls } = await import("./control/client.ts")
       if (signedInUrls().length) root = await loadRoot(process.cwd(), { freshHanded: true })
     }

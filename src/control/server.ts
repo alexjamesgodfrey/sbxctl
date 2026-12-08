@@ -57,6 +57,8 @@ export interface ServeOptions {
 
 /** What a command changes that this process decides with: it reads them again when one is done. */
 const CHANGES_CATALOG = /^(profile (add|rm|set|unset)|team (add|rm))$/
+/** What an auth provider says when a sign-in is not one of a profile's people (auth/oidc.ts), as against when it could not tell. */
+const REFUSED = /may not use|not for this profile|lacks |this profile takes|is not verified|not signed by|a program's name/
 /** What a request may ask of a control plane that has no profile yet: to make one, and its team. */
 const BARE = new Set(["profile add", "profile ls", "team ls", "team add", "team rm"])
 
@@ -277,7 +279,12 @@ export const serve = (options: ServeOptions) => {
     const accessToken = request.headers.get("x-sbx-access-token")?.trim()
     return profile.auth.verify(token, accessToken ? { accessToken } : {}).then(
       () => true,
-      () => false,
+      (cause) => {
+        // Not theirs: left out. Not known (the issuer did not answer): the request fails, so that
+        // a machine keeps the profiles it had rather than losing one it may use.
+        if (REFUSED.test(text(cause))) return false
+        throw new Refused(503, `could not tell whether you may use ${name}: ${text(cause)}`)
+      },
     )
   }
 
