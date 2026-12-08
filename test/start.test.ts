@@ -21,7 +21,7 @@ process.env.SBX_STATE_DIR = join(TMP, "state")
 const { makeEngine } = await import("../src/core/engine.ts")
 const state = await import("../src/core/state.ts")
 const { sandboxReport } = await import("../src/core/report.ts")
-const { start } = await import("../src/plugins/start/index.ts")
+const { fileKey, fileName, start } = await import("../src/plugins/start/index.ts")
 const EMPTY_DIR = join(TMP, "profile")
 mkdirSync(EMPTY_DIR)
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
@@ -219,6 +219,27 @@ describe("how a run ended", () => {
 })
 
 describe("the files a run left", () => {
+  test("are kept under names that never collide, and are read back as they were", async () => {
+    const names = ["report a.txt", "report_a.txt", "report+a.txt", "report+20a.txt", ".hidden", "dir/.env", "héllo wörld.md", "a/b/c.json", "we ird/na:me@x.txt"]
+    const keys = names.map(fileKey)
+    expect(new Set(keys).size).toBe(names.length)
+    for (const key of keys) expect(key).toMatch(/^[A-Za-z0-9_+./-]+$/)
+    for (const key of keys) for (const piece of key.split("/")) expect(piece.startsWith(".")).toBe(false)
+    expect(keys.map(fileName)).toEqual(names)
+    // A path cannot climb out, whatever it says.
+    expect(fileKey("../../etc/passwd")).toBe("etc/passwd")
+    expect(fileKey("a/./b//c")).toBe("a/b/c")
+
+    const kept = memoryStore()
+    const { engine, provider } = await setup([start({ command: "true", store: kept, person: async () => "octo" })])
+    await run(engine.up("job"))
+    ended(provider, DONE, { log: "", files: [{ path: "report a.txt", size: 1, text: "space" }, { path: "report_a.txt", size: 1, text: "underscore" }] })
+    await run(engine.wakeDue())
+    const at = `v1/repos/_none/_none/people/octo/runs/items/job/${DONE.run}/out`
+    expect(kept.kept.get(`${at}/report+20a.txt`)).toBe("space")
+    expect(kept.kept.get(`${at}/report_a.txt`)).toBe("underscore")
+  })
+
   test("are gathered as text, within bounds, with what is left out listed", async () => {
     const out = join(TMP, "out")
     mkdirSync(join(out, "nested"), { recursive: true })
@@ -257,6 +278,15 @@ describe("a profile whose sandboxes start every wake from its image", () => {
     await run(engine.restore("job"))
     expect(provider.requests.at(-1)!.image).toEqual({ snapshot: store.get("job")!.snapshotId! })
     expect(envOf(provider)).toMatchObject({ SBX_START_SKIP: "1" })
+  })
+
+  test("a new sandbox made from a snapshot that was asked for by name starts from that snapshot", async () => {
+    const { engine, provider, store } = await setup([start({ command: "true" })], { fresh: true })
+    await run(engine.up("job"))
+    await run(engine.sleep("job"))
+    const snapshot = store.get("job")!.snapshotId!
+    await run(engine.up("fork", { snapshot }))
+    expect(provider.requests.at(-1)!.image).toEqual({ snapshot })
   })
 
   test("a profile that does not ask for it wakes from its snapshot, as before", async () => {

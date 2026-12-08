@@ -785,10 +785,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         }
 
         const t0 = Date.now()
-        // A profile whose sandboxes start every wake from its image ([start] fresh): this boot
+        // A profile whose sandboxes start every wake from its image ([sandbox] fresh): this boot
         // is a first one, whatever the last one left. Not for a throwaway sandbox, which has no
-        // second boot, and not when a snapshot was asked for by name (`sbx restore`).
-        const fresh = settings.fresh === true && sandbox.snapshotId !== null && !unseen && !options.resume
+        // second boot, and not when a snapshot was asked for by name (`sbx restore`, `sbx up
+        // NEW --snapshot ID`).
+        const fresh = settings.fresh === true && sandbox.snapshotId !== null && !unseen && !options.resume && options.snapshot === undefined
         const firstBoot = sandbox.snapshotId === null || fresh
         const flags = { firstBoot, planning: false, unattended: Boolean(options.unattended), skipStart: options.start === false }
         const from = !firstBoot ? undefined : (options.scratch?.image ?? (yield* startSpec))

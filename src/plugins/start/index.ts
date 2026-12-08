@@ -91,8 +91,32 @@ const iso = (seconds: number) => new Date(seconds * 1000).toISOString()
 const inBatches = async <A>(items: ReadonlyArray<A>, each: (item: A) => Promise<void>, size = 6) => {
   for (let i = 0; i < items.length; i += size) await Promise.all(items.slice(i, i + size).map(each))
 }
-/** A file's place under a run: each part of its path kept apart, none of them able to climb out. */
-const fileKey = (path: string) => path.split("/").filter((p) => p && p !== "." && p !== "..").map(part).join("/")
+/**
+ * A file's place under a run, and back. Each part of its path is kept apart, and none can climb
+ * out. A character a key can't hold is written as `+` and its bytes in hex, as is `+` itself and
+ * a dot a part begins with: two different names never share a key, and the name is read back
+ * from the key as it was.
+ */
+export const fileKey = (path: string) =>
+  path
+    .split("/")
+    .filter((p) => p && p !== "." && p !== "..")
+    .map((p) => [...new TextEncoder().encode(p)].map((byte, at) => (/[A-Za-z0-9_-]/.test(String.fromCharCode(byte)) || (byte === 0x2e && at > 0) ? String.fromCharCode(byte) : `+${byte.toString(16).toUpperCase().padStart(2, "0")}`)).join(""))
+    .join("/")
+export const fileName = (key: string) =>
+  key
+    .split("/")
+    .map((p) => {
+      const bytes: number[] = []
+      for (let at = 0; at < p.length; at++) {
+        if (p[at] === "+" && /^[0-9A-F]{2}$/.test(p.slice(at + 1, at + 3))) {
+          bytes.push(parseInt(p.slice(at + 1, at + 3), 16))
+          at += 2
+        } else bytes.push(p.charCodeAt(at))
+      }
+      return new TextDecoder().decode(new Uint8Array(bytes))
+    })
+    .join("/")
 
 export const start = (options: StartOptions): SandboxPlugin => {
   const command = options.command.trim()
@@ -230,7 +254,7 @@ export const start = (options: StartOptions): SandboxPlugin => {
         const entry = found.find((e) => e.id === id) ?? found[0]!
         const at = entry.bodyKey.slice(0, -"/log.txt".length)
         const [log, statusText, keys] = await Promise.all([store.get(entry.bodyKey), store.get(`${at}/status.json`), store.list(`${at}/out/`)])
-        const files = Object.fromEntries(await Promise.all([...keys].sort().map(async (key) => [key.slice(`${at}/out/`.length), (await store.get(key)) ?? ""] as const)))
+        const files = Object.fromEntries(await Promise.all([...keys].sort().map(async (key) => [fileName(key.slice(`${at}/out/`.length)), (await store.get(key)) ?? ""] as const)))
         if (values.json) return console.log(JSON.stringify({ ...row(entry), store: store.description, at, status: statusText ? JSON.parse(statusText) : null, log: log ?? "", out: files }, null, 2))
         const r = row(entry)
         console.log(`${r.run}: ${r.sandbox} (${r.profile ?? "?"}), exit ${r.exit}${r.timedOut ? ", ended at its time limit" : ""}, ${r.startedAt ?? "?"} to ${r.endedAt}`)
