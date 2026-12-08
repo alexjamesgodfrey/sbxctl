@@ -25,7 +25,28 @@ export interface CommandInfo {
   readonly effect: "read" | "change" | "interactive" | "serve"
   /** `flag`: prints its result as JSON with --json. `always`: prints JSON whatever it is given. */
   readonly json: "flag" | "always" | "no"
+  /**
+   * Where it runs for a profile that has a control plane (`[control] url`, core/served.ts), which
+   * is also what a control plane takes from someone who signed in to it. `forward`: on the
+   * control plane, which has the profile's credentials; what it prints is shown here. `both`: the
+   * control plane does what needs those credentials, and this machine its own half. `local`: on
+   * the machine it is typed on, which is all it is about.
+   */
+  readonly control: "forward" | "both" | "local"
+  /** Its options, as the usage line has them: `value` is what one takes ("URL"), null for a switch. */
+  readonly options: ReadonlyArray<{ readonly name: string; readonly value: string | null }>
 }
+
+/** Where each command runs for a profile with a control plane; one that is not here is `local`. */
+const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
+  up: "both", sleep: "both", rm: "both", ls: "both", "preview ls": "both", "preview rm": "both",
+  "profile ls": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward",
+  inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", doctor: "forward",
+}
+
+/** The options a usage line names: `[--repo URL]` takes a value, `[--pair]` is a switch. */
+const optionsOf = (args: string): CommandInfo["options"] =>
+  [...args.matchAll(/\[(--?[A-Za-z][A-Za-z0-9-]*)(?: ("[^"]*"|[^\]\s[]+(?:\[[^\]]*\])?))?\]/g)].map((found) => ({ name: found[1]!, value: found[2] ?? null }))
 
 const GROUPS: ReadonlyArray<{ readonly id: Group; readonly title: string }> = [
   { id: "sandboxes", title: "sandboxes" },
@@ -38,7 +59,9 @@ const command = (group: Group, effect: CommandInfo["effect"], json: CommandInfo[
   // The name is the words before the first argument: one in capitals, in brackets, or an option.
   const words = usage.split(" ")
   const at = words.findIndex((word) => /^[[A-Z-]/.test(word))
-  return { name: words.slice(0, at < 0 ? words.length : at).join(" "), args: at < 0 ? "" : words.slice(at).join(" "), summary, group, effect, json }
+  const name = words.slice(0, at < 0 ? words.length : at).join(" ")
+  const args = at < 0 ? "" : words.slice(at).join(" ")
+  return { name, args, summary, group, effect, json, control: CONTROL[name] ?? "local", options: optionsOf(args) }
 }
 
 export const COMMANDS: ReadonlyArray<CommandInfo> = [
@@ -62,6 +85,8 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "change", "flag", "wake [NAME] [--cron \"M H DOM MON DOW\"] [--at TIME] [--tz ZONE] [--off] [--due] [--json]", "when NAME wakes by itself: on a cron line, once at a time, or (--off) never. With no option: its schedule, or without NAME every schedule. --due wakes what is due now (what a cron runs every minute)"),
   command("sandboxes", "change", "flag", "tag NAME [KEY=VALUE...] [--rm KEY] [--json]", "note something on NAME as tags: any keys, any values (team=search). Sets the ones given, takes away each --rm KEY, leaves the rest; shared profiles: for everyone. With neither: its tags"),
   command("sandboxes", "interactive", "no", "tui", "sandboxes, profiles and their actions, in the terminal"),
+  command("profiles", "change", "flag", "secret set NAME [--team] [--json]", "keep a secret of your own with PROFILE's provider, for the sandboxes you make (stdin: KEY=VALUE lines); a profile names it \"p.{person}.NAME\". --team: one for everyone, under NAME as it is (through a control plane: admins only)"),
+  command("profiles", "read", "flag", "secret has NAME [--team] [--json]", "whether that secret is kept (exit 1 when not); a secret is never printed"),
 
   command("profiles", "read", "flag", "profile ls [--json]", "the profiles, and which is the default"),
   command("profiles", "change", "flag", "profile add NAME [--provider modal|exe|nitro] [--modal-profile P] [--environment E] [--ssh-key FILE] [--region R] [--aws-profile P] [--repo R] [--default] [--dry-run] [--json]", "make a profile of your own on a provider (modal when none is given); what it needs is taken from this machine when not given"),
@@ -81,6 +106,9 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("profiles", "read", "flag", "cron status [--json]", "whether it is set up, and when `wake --due` last ran for the profile"),
   command("profiles", "change", "flag", "cron rm [--json]", "take it away; schedules stay, and nothing acts on them"),
   command("profiles", "change", "no", "trust [--base PROFILE] [--revoke]", "use this repo's sandbox config (.sbxctl/) on this machine"),
+  command("profiles", "change", "flag", "login [URL] [--token-stdin] [--no-open] [--json]", "sign in to PROFILE's control plane ([control] url), or to the one at URL: prints where to sign in and waits until you have; --token-stdin takes a token instead"),
+  command("profiles", "change", "flag", "logout [URL] [--json]", "forget this machine's sign-in to it"),
+  command("profiles", "read", "flag", "whoami [URL] [--json]", "who the control plane takes you to be, and whether this machine is signed in to it"),
 
   command("agents", "read", "no", "skill show [TOPIC]", "the guide for coding agents: how to drive sbx (topics: config)"),
   command("agents", "read", "flag", "skill status [--project] [--json]", "whether the skill is installed in each agent"),
@@ -93,6 +121,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("elsewhere", "change", "flag", "update [--version V] [--dry-run] [--json]", "update sbx itself to the latest release (or V), where the install script put it"),
   command("elsewhere", "change", "flag", "uninstall [--dry-run] [--json]", "take sbx off this machine, as the install script put it there; your configuration and sandboxes stay"),
   command("elsewhere", "serve", "no", "doorman [--port N]", "serve links that wake a sandbox when opened (on an always-on host)"),
+  command("elsewhere", "serve", "no", "serve [--host H] [--port N]", "sbx's commands over HTTP: for programs on this machine, or (for profiles with [auth], on a host that has their credentials) as a team's control plane"),
 ]
 
 const COLUMN = 64

@@ -48,8 +48,9 @@ describe("the command table", () => {
       for (const [, name] of source(file).matchAll(/\bcommand === "([a-z][a-z-]*)"/g)) handled.add(name!)
       for (const [, name] of source(file).matchAll(/^ {4}case "([a-z_-]+)":/gm)) handled.add(name!)
     }
-    // Not for people: the ssh plugin's own, and one the CLI runs on itself.
-    for (const internal of ["ssh-proxy", "ssh-forward", "_export-secret", "help"]) handled.delete(internal)
+    // Not for people: the ssh plugin's own, one the CLI runs on itself, and what a control plane
+    // and the machines that use a profile through one ask of each other (control/server.ts).
+    for (const internal of ["ssh-proxy", "ssh-forward", "_export-secret", "help", "_records", "_instance", "_provider", "_connect", "_secret"]) handled.delete(internal)
     const listed = new Set(COMMANDS.map((c) => c.name.split(" ")[0]!))
     expect([...handled].sort()).toEqual([...listed].sort())
   })

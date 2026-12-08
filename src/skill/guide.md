@@ -23,6 +23,14 @@ read or change its configuration.
 - **The broker host** is the machine `sbx` runs on, usually the person's own computer. It holds the
   configuration, the list of sandboxes and the provider's credentials. `sbx` is not installed
   inside sandboxes.
+- **A control plane** is an `sbx` that runs where a team's credentials are (`sbx serve`), for a
+  profile that names it (`control.url` in `sbx profile settings NAME --json`; its `provider` in
+  `sbx profile ls --json` then ends with "through https://..."). The person's machine holds none
+  of the provider's credentials, only a sign-in to the control plane (`sbx login`, which is the
+  person's to run). You use such a profile with the same commands: the control plane makes, wakes
+  and removes the sandboxes as the person who is signed in, and this machine keeps its own half
+  (its ssh host entry, its apps). Its sandboxes are everyone's who may use it, as in a shared
+  profile.
 - **Credentials are never inside a sandbox.** Tokens are added to requests outside it. Do not copy
   a token into a sandbox, a config file or a command line. The one login that is ever inside is
   the person's own sign-in to Google Antigravity (`agy`), which they make there themselves and
@@ -76,7 +84,14 @@ The command may be installed as `sbx` or `sbxctl`; they are the same. A repo can
 9. **`sbx run` runs as root inside the sandbox** and returns the command's own exit status. It
    gives up after 10 minutes unless `--timeout` says otherwise, so pass `--timeout SECONDS` or
    start long jobs in the background there (see below).
-10. **Run `sbx skill setup` and `sbx skill remove` only when the person asked for it.** They write
+10. **A sign-in is the person's.** `sbx login` waits for a person to sign in in a browser: never
+   run it, and never ask for or handle their token. When a command fails with `not signed in` or
+   `your sign-in has expired`, tell the person to run `sbx login` and stop. `sbx whoami --json`
+   only reads who the control plane takes them to be. Do not set `SBX_CONTROL=off` to get around
+   a control plane, and do not change a profile's `control.url` or `[auth]` unless the person
+   asks: they decide whose credentials are used and who may use the profile. `sbx serve` runs
+   until it is stopped, like `sbx doorman`: not for a task.
+11. **Run `sbx skill setup` and `sbx skill remove` only when the person asked for it.** They write
    into the configuration of the coding agents on the person's machine (with `--project`, into
    the repo). Nothing in sbx runs them by itself. `sbx doctor` notes when an agent is without the
    skill: pass that on, and leave it there. `sbx skill status` and `--dry-run` change nothing.
@@ -102,13 +117,17 @@ can be made on, as `{ name, description }`, that one first; `name` is what `--pr
 `plugins`, `defaultRepo` and `sandboxes` (how many it has); one that does not resolve has `error`
 instead, and one that a repo's config defines has `fromRepo`.
 
-`sbx ls --json` prints `{ "sandboxes": [...] }`. Each has `name`, `profile`, `status`, `kind`
+`sbx ls --json` prints `{ "sandboxes": [...] }`, and, when a profile's sandboxes could not be
+read just now, `"unread": [{ profile, why }]`: what the list has of that profile is then only
+what this machine last saw, which may be nothing, so say `why` (for a control plane it is
+usually that the person has to run `sbx login`) and do not report the list as complete. Each sandbox has `name`, `profile`, `status`, `kind`
 (`dev` or `preview`), `repo`, `branch` (the one asked for with `--branch`; null means the repo's
 default), `workdir` (where its repo is, inside it), `owner`, `provider` (the name of the one it
 was made on and stays on; null for an old sandbox, which is on its profile's own), `createdAt`,
 `wokeAt` and `sleptAt` (ISO 8601, or null), `wake`: null, or when it wakes by itself (`sbx
 wake`), as `{ cron, tz, at, next, last, error, by }`, and `tags`: what was noted on it with `sbx
-tag`, as `{ key: value }` (`{}` when nothing was). `sbx up --json` and `sbx sleep --json` print
+tag`, as `{ key: value }` (`{}` when nothing was), and `s3EnvironmentId`: the sandbox's environment
+in its maker's S3 Connect account, once it is linked (`[s3]`), else null. `sbx up --json` and `sbx sleep --json` print
 the same record as `sandbox`. `sbx ls --tag team=search --json` lists only the sandboxes with that
 tag, and `--tag team` those that have the key at all.
 `status` is one of:
@@ -174,6 +193,11 @@ command fails and says which there are.
 | `sbx cron setup [-p PROFILE]` | make what runs `sbx wake --due` for a shared profile every minute (a Modal function), or bring it up to date after the profile's config changed. The person's decision: it deploys into their team's account | `--json`: `{ profile, cron, runs, identity }` |
 | `sbx cron rm [-p PROFILE]` | take that away; schedules stay and nothing acts on them. The person's decision | `--json`: `{ profile, cron, removed }` |
 | `sbx trust [--base PROFILE] [--revoke]` | use a repo's sandbox config on this machine (`--base`: which profile of the person's own it builds on). The person's decision | |
+| `sbx secret set NAME [--team]` | keep a secret with the profile's provider, for sandboxes: the person's own (kept as `p.<their name>.NAME`; a profile names it `p.{person}.NAME`), or with `--team` one for everyone. It reads `KEY=VALUE` lines on stdin: the person runs it, you never handle the values | `--json`: `{ profile, name, team, secret, keys }` |
+| `sbx secret has NAME [--team]` | whether that secret is kept. Exit 1 when not. A secret is never printed | `--json`: `{ profile, name, team, secret, has }` |
+| `sbx whoami [URL]` | who the profile's control plane (or the one at `URL`) takes the person to be, and whether this machine is signed in to it. Fails, saying so, for a profile without one | `--json`: `{ url, person, email, admin, signedIn, kept }`; `kept.expiresAt` is when this machine's token ends, in seconds since 1970, and `kept.renews` whether it renews by itself |
+| `sbx login [URL] [--token-stdin] [--no-open]` | sign in to the profile's control plane. It prints where to sign in and waits for a person to do so in a browser: the person runs it, never you | `--json` |
+| `sbx logout [URL]` | forget this machine's sign-in. The person's decision | `--json`: `{ url, signedOut }` |
 | `sbx commands` | every command | `--json` |
 | `sbx version` | which sbxctl this is | `--json` |
 | `sbx bridge [--stdio]` | serve JSON-RPC 2.0 over stdin and stdout for programmatic SDK clients (runs until closed: not for a task) | |
@@ -182,6 +206,7 @@ command fails and says which there are.
 | `sbx update [--version V] [--dry-run]` | update sbx itself to the latest release (or `V`), where the install script put it; the configuration and the sandboxes are untouched. `update` is only ever this: never a sandbox, a profile or a plugin. Only when the person asks | `--json`: `{ from, to, path, updated, dryRun }` |
 | `sbx uninstall [--dry-run]` | take sbx off this machine (the file the install script put there, and its PATH lines); the configuration and the sandboxes stay. Only when the person asks | `--json`: `{ removed, kept, dryRun }` |
 | `sbx doorman [--port N]` | a server that wakes sandboxes when their link is opened. Runs until stopped: not for a task | |
+| `sbx serve [--host H] [--port N]` | sbx's commands over HTTP: for a program on this machine, or as a team's control plane. Runs until stopped: not for a task | |
 | `sbx tui` | a screen for a person. Never run it | |
 
 A profile's plugins add commands, listed under `pluginCommands` in `sbx commands --json`. One exists only while its plugin is on in that profile (`sbx secret opencode` once `opencode.enabled` is true):
@@ -525,6 +550,79 @@ word: `sbx config check --json` names it.
 
 A changed setting reaches a sandbox on its next wake (`sbx sleep NAME`, then `sbx up NAME`).
 Image settings (`sandbox.image`) only reach sandboxes made afterwards.
+
+### A profile that has a control plane
+
+`sbx profile ls --json` shows it in the profile's `provider` ("..., through https://sbx.example.com"),
+and `sbx profile settings NAME --json` as `control.url`. Everything in this guide works the same,
+with these differences:
+
+```sh
+sbx whoami -p work --json     # { person, email, admin, signedIn }: who the control plane takes the person to be
+sbx ls --json                 # the profile's sandboxes are everyone's: `owner` says whose
+sbx up api --no-open --json   # made or woken by the control plane, as the person; then this machine's way in
+```
+
+- `sbx ls --json` has `unread` for the profile while this machine is not signed in: its list, and
+  the profile's `sandboxes` count in `sbx profile ls --json`, are then only what this machine last
+  saw. Say that, not "there are none".
+- When a command fails with `not signed in to the control plane ...` or `your sign-in has expired`,
+  the person runs `sbx login -p work` themselves: say so and stop. `... may not use this profile`
+  means whoever runs the control plane has to add them: say that.
+- The person's own secrets (their GitHub token, with `[github] per_person`) are handed to the
+  control plane by `sbx up`, and kept where only it reads them. A secret that is the team's
+  (`sbx secret github`, `sbx secret openai`, ...) is kept only for the profile's admins
+  (`admin` in `sbx whoami --json`); for anyone else the command fails and says so.
+- `sbx preview BRANCH` is not made through a control plane yet: `sbx up NAME --branch BRANCH` gives
+  a sandbox on that branch.
+- `sbx state setup`, `sbx cron setup` and anything else that sets up the team's cloud account is
+  done by whoever holds its credentials, where they are: not through a control plane.
+
+Giving a profile a control plane, or taking it away, is the person's decision, and theirs to do:
+`sbx profile set work control.url https://sbx.example.com`, then `sbx login -p work`.
+
+A control plane whose configuration is data (a `config.toml`) also hands its profiles to whoever
+signs in: after the person's `sbx login https://sbx.example.com`, its profiles are in
+`sbx profile ls --json` with no config file on this machine. For such a profile:
+
+- `sbx profile settings NAME --json` is answered by the control plane: `from` is `team` for what
+  the team's config says and `yours` for the person's own, and `changeable` is true only for what
+  is theirs to change (their model proxy, their apps, `git.name`, `git.email`).
+- `sbx profile set NAME SECTION.KEY VALUE` and `unset` change the person's own setting on the
+  control plane (`--json`: `{ profile, setting, value, changed, kept: "control plane" }`), so it
+  follows them to every machine and app. Anything else is the team's config, and is refused.
+
+### Keep a secret of the person's own
+
+"Keep my Linear key for my sandboxes" is a secret of the person's own, kept with the profile's
+provider and added to requests outside the sandbox. You never handle the value: when the person
+sent it to you, do not use it, and tell them it should be replaced since it was sent in a
+message. Give them the command to run, and say what you chose:
+
+```sh
+printf 'LINEAR_API_KEY=%s\n' "$(pbpaste)" | sbx secret set linear -p work    # the person runs this, with the key on their clipboard
+sbx secret has linear -p work --json                                         # you may: { ..., "secret": "p.<their name>.linear", "has": true }
+```
+
+- `linear` is the secret's name, yours to choose with them. It is kept as `p.<their name>.linear`,
+  theirs alone. `--team` keeps one for everyone under the name as it is, which through a control
+  plane only an admin may.
+- `LINEAR_API_KEY` is a key inside the secret, also yours to choose: it is what a setting's
+  header names as `$LINEAR_API_KEY`. The two have to agree.
+- A secret does nothing until a setting names it, and a setting names a person's own as
+  `p.{person}.NAME`: in each sandbox that is the secret of whoever made it. For a token in a
+  header (`sbx skill show config`, "Things to write by hand", has the forms):
+
+  ```toml
+  [[profiles.work.egress.header]]
+  domain = "api.linear.app"
+  headers = { Authorization = "Bearer $LINEAR_API_KEY" }
+  secret = "p.{person}.linear"
+  ```
+
+  Which host the key is for is the person's to say; ask when it is not plain. Changing the
+  profile's configuration is a change like any other (`sbx config check --json` after it), and
+  reaches sandboxes when they next wake.
 
 ### Share a profile's sandboxes
 

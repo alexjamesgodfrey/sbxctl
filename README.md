@@ -531,6 +531,90 @@ is refused with what to write instead.
 sbx rewrites an entry nobody has touched for two days, and a machine that finds a sandbox of its own copy
 missing from the store puts it back: only `sbx rm` forgets a sandbox.
 
+### A control plane
+
+Sharing a profile as above gives everyone the same sandboxes, and with them the same cloud account:
+each person signs in to the provider themselves, and so could read every secret kept there, each
+other's GitHub tokens among them. A **control plane** takes that away. It is an `sbx` that runs
+where the team's credentials are (`sbx serve`), and people's machines hold only a sign-in to it:
+
+```
+your machine:  sbx up api          the control plane:  sbx up api, as you, with the profile's provider
+               ssh sbx-api                             a way in to api's ssh, for you
+               T3, Rex, your ports                     (nothing: that is your machine's half)
+```
+
+```toml
+# .sbxctl/config.toml, the same file on your machine and on the control plane
+[profiles.app.control]
+url = "https://sbx.example.com"       # where it is
+
+[profiles.app.auth]                   # who may use it, and how they sign in: read by the control plane
+provider = "oidc"
+issuer = "https://auth.example.com"   # your company's sign-in: any OpenID Connect issuer
+client_id = "sbx"                     # a public client there, with the device authorization grant
+allow_domain = "example.com"          # and/or: allow = ["ada@example.com"]
+admins = ["ada@example.com"]          # who may also keep what is the team's
+```
+
+```
+$ sbx login
+sbx: to sign in, open https://auth.example.com/device?user_code=WDJB-MJHT
+sbx: signed in to https://sbx.example.com as ada (ada@example.com)
+$ sbx up api                          # as before; no AWS, no Modal token, no kubectl on this machine
+$ ssh sbx-api                         # your own key, as before
+```
+
+What changes with it:
+
+- **A person needs nothing of the provider.** The control plane makes, wakes, puts to sleep and
+  removes sandboxes with the profile as it has it. A person's machine keeps its own half: its ssh
+  host entry and key, its forwards, T3 Code and Rex. `sbx ls`, `sbx up`, `sbx sleep` and `sbx rm`
+  work as they did; `inspect`, `activity`, `logs`, `run`, `setup`, `plan`, `wake`, `tag` and
+  `doctor` run on the control plane and print here.
+- **Who you are is who signed in.** Your name in sandboxes is what stands before the `@` of your
+  email (`[auth.people]` says otherwise for someone: `"ada.l@example.com" = "ada"`), whatever your
+  machine calls you. An issuer signs in anyone it knows: who may use the profile is `allow`,
+  `allow_domain` and `admins`, read by the control plane.
+- **Secrets are kept where only the control plane reads them.** A person keeps the ones that are
+  theirs: what a plugin keeps for each person (your GitHub token, with `[github] per_person`), and
+  any under `p.<your name>.`. What is the team's (`sbx secret github`, `sbx secret openai`) only an
+  admin keeps. Nobody reads a secret back, and the sidecar that holds them at a sandbox's edge is
+  not reachable from a person's machine. Inside one sandbox people are still not kept apart: use
+  separate sandboxes for that.
+- **ssh goes where the provider's way in is.** `ssh sbx-api` asks the control plane for a way in. On
+  Modal and exe.dev that is a token for the provider's own proxy, and the connection goes there
+  straight from your machine. On AWS Nitro there is no such proxy, so the control plane carries the
+  connection itself. Either way it is ssh end to end, with your key: the control plane cannot read
+  it.
+- Not through a control plane yet: `sbx preview BRANCH` (use `sbx up NAME --branch B`), and what
+  sets up the team's cloud account (`sbx state setup`, `sbx cron setup`, `sbx init`), which whoever
+  holds the credentials does where they are: `SBX_CONTROL=off sbx ...` uses the profile without its
+  control plane.
+
+**Running one.** `sbx serve --host 0.0.0.0 --port 8321`, on a machine that is always on and has the
+profile's configuration and what its provider signs in with, behind HTTPS. Only profiles with
+`[auth]` are served to other machines. It adds nothing of its own: a request is one sbx command, run
+as a process of its own as the person who signed in, and answered with what it printed, so the
+control plane always does exactly what that sbx does. [infra/control](infra/control/README.md) is the
+recommended setup on AWS (one small EC2 instance behind CloudFront); nothing in it is about one
+provider, and a profile whose sandboxes run on Modal needs none of the rest of AWS.
+
+**For programs.** `sbx serve` without `[auth]`, on loopback (the default), is the same thing for
+your own machine: whoever reaches it is you, and every command runs as you would run it. An app
+drives sbx through it without spawning it:
+
+| | |
+| --- | --- |
+| `GET /v1` | what it is, the profiles it serves, how to sign in |
+| `GET /v1/commands` | every command, with its options and where it runs |
+| `POST /v1/call` | one command, answered at its end: `{ "command": "up", "args": ["api"], "options": { "repo": "acme/app", "json": true } }` (or `"argv": [...]`) gives `{ exit, stdout, stderr, document }`, `document` being what `--json` printed |
+| `POST /v1/run` | the same, answered as it runs: a line of JSON for each piece it prints (`{"out": ...}`, `{"err": ...}`) and one for how it ended (`{"exit": 0}`) |
+| `POST /v1/connect`, `POST /v1/secret`, `GET /v1/me` | a way in to a port of a running sandbox; keep or look for a provider secret; who you are |
+
+A request to a team's control plane carries the issuer's ID token as `Authorization: Bearer`
+(`SBX_TOKEN` gives `sbx` one in place of `sbx login`, for a script).
+
 ### Published ports
 
 `ports` are what people open from outside a sandbox: a dev server, a preview.
@@ -609,6 +693,9 @@ starts a new one from the latest snapshot.
 | `sbx state setup [--json]` | make the store a [shared](#state-providers) profile keeps its sandboxes in, once: by someone allowed to |
 | `sbx trust [--base PROFILE] [--revoke]` | use the [config of the repo](#in-a-repo-one-sandbox-definition-for-everyone) you are in on this machine |
 | `sbx doorman [--port N]` | serve links that wake a sandbox when opened and send the browser on to it (see [Previews](#previews)) |
+| `sbx secret set NAME [--team]`, `sbx secret has NAME [--team]` | keep a secret of your own with the profile's provider (`KEY=VALUE` lines on stdin), or with `--team` one for everyone; say whether it is kept. A setting names yours `p.{person}.NAME`: in each sandbox, the secret of whoever made it |
+| `sbx login [URL] [--token-stdin] [--no-open]`, `sbx logout [URL]`, `sbx whoami [URL]` | sign in to a profile's [control plane](#a-control-plane), forget the sign-in, say who it takes you to be |
+| `sbx serve [--host H] [--port N]` | sbx's commands over HTTP: for programs on this machine, or as a team's [control plane](#a-control-plane) |
 | `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the sandbox is asleep (`--force` to override); copies transcripts, deletes its running instance, its snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
 | `sbx ls [--local] [--json]` | every sandbox of every profile: profile, status, since when, who made it, repo, and which provider it is on once a profile has several. Reads the state provider of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again: T3 Code's pairing, Rex.app's host list. A teammate runs this (or `sbx up NAME`) to get a shared sandbox into their own apps |
@@ -1383,6 +1470,23 @@ The T3 server in a sandbox is the version of the T3 desktop app on the broker ho
 (`[sandbox] t3_version = "auto"`, read from `~/.t3/bin/t3 --version`), installed again on the next wake
 after the app updates. Or pin an npm version of `t3`.
 
+## S3 Connect
+
+For S3 Code (a fork of T3 Code with its own Connect relay): `s3Connect({ relayUrl, accounts })` in a
+profile written as code links each new sandbox to its maker's S3 Connect account, so that it shows up on
+their phone and other devices with nothing paired or approved. It needs `t3()` in the profile.
+
+```ts
+s3Connect({ relayUrl: "https://relay.example.com", accounts: { ada: "ada@personal.example" } })
+```
+
+It links where the profile's credentials are (on a control plane, as the person who signed in to it),
+with the relay's service link secret, kept as the team secret `s3-connect` (field `S3_LINK_SECRET`).
+That secret can only link and unlink, and only for the accounts the relay lists. Nothing of it enters the
+sandbox. A sandbox stays linked across sleeps, and `sbx rm` unlinks it. `accounts` maps a person's name
+in sandboxes to their S3 account's email, where that is not the email they signed in to the control
+plane with.
+
 ## Rex
 
 Every sandbox also runs a [Rex](https://www.superlogical.com/rex) server, one for the sandbox, which
@@ -1470,7 +1574,9 @@ This relies on what version 26.1123 of the app reads, which an update could chan
 - **Antigravity**: the exception. sbx gives it nothing, and a person who signs in to it does so inside the
   sandbox, where that login then is ([Antigravity](#antigravity)).
 - **Anything else that takes a token in a header**: `[[egress.header]]` (`egressHeader({…})`) does for one
-  domain what the GitHub plugin does, from a Modal Secret you create. An [MCP server](#mcp-servers) with
+  domain what the GitHub plugin does, from a Modal Secret you create. One that is each person's own is
+  named for them: `secret = "p.{person}.linear"` is, in each sandbox, the secret its maker keeps with
+  `sbx secret set linear` (`printf 'LINEAR_API_KEY=%s\n' "$KEY" | sbx secret set linear`). An [MCP server](#mcp-servers) with
   a `secret` gets its headers the same way.
 - **The browser**: the relay's token and the browser's sessions stay on the machine that lends it. The
   sandbox has a socket and no token; sbx's proxy on that machine adds the token and passes on only

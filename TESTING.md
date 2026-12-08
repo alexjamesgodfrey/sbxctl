@@ -203,6 +203,46 @@ as() { (cd /tmp/sbx-try/repo && SBX_USER=$1 SBX_CONFIG_DIR=/tmp/sbx-try/$1/confi
 | `sqlite3 /tmp/sbx-try/shared.db 'select k from sbx_state'` | `sandbox/box`: its one entry |
 | `as dana rm box`, then `as eli ls` | `box was removed by dana`, and the list is empty |
 
+### A control plane, and two people signed in to it
+A control plane is `sbx serve` where the credentials are; here that is this machine and its Docker
+daemon. It needs an issuer to sign people in at. `test/control-issuer.ts` is a stand-in for one,
+for this only: it signs in whoever asks as `ISSUER_EMAIL`, and `/mint?email=` gives a token for
+anyone.
+
+```sh
+ISSUER_PORT=8399 ISSUER_EMAIL=ada@example.com bun test/control-issuer.ts &     # the stand-in issuer
+mkdir -p /tmp/sbx-try/{plane,ada,bo}/config
+cat > /tmp/sbx-try/plane/config/sbxctl.config.ts <<'CONFIG'
+import { defineConfig, dockerLocal, oidc, sleep } from "sbxctl"
+
+export default defineConfig({ profiles: { team: {
+  provider: dockerLocal(), plugins: [sleep({ idleMinutes: 30 })], cpu: 2, memoryMiB: 4096,
+  auth: oidc({ issuer: "http://127.0.0.1:8399", clientId: "sbx", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com"] }),
+} } })
+CONFIG
+for who in ada bo; do sed 's|auth: oidc.*|control: { url: "http://127.0.0.1:8321" },|' /tmp/sbx-try/plane/config/sbxctl.config.ts > /tmp/sbx-try/$who/config/sbxctl.config.ts; done
+at() { SBX_CONFIG_DIR=/tmp/sbx-try/$1/config SBX_STATE_DIR=/tmp/sbx-try/$1/state sbx "${@:2}"; }
+at plane serve &                                       # the control plane, on 127.0.0.1:8321
+```
+
+| Command | Expect |
+| --- | --- |
+| `curl -s 127.0.0.1:8321/v1` | the profile `team`, and `signIn`: the issuer and the client `sbx` |
+| `at ada ls` | a warning that the control plane's sandboxes could not be read: `not signed in to the control plane at http://127.0.0.1:8321` |
+| `at ada login` | the address to sign in at (the stand-in approves by itself), then `signed in ... as ada (ada@example.com), an admin` |
+| `curl -s '127.0.0.1:8399/mint?email=bo@example.com' \| at bo login --token-stdin` | `signed in ... as bo (bo@example.com)`: a token that was given, kept as it is |
+| `at ada up box --no-open` | `created sandbox box in profile team`, said by the control plane; `at plane ls --local` has it too, by `ada` |
+| `at bo ls` | `box`, `awake`, by `ada` |
+| `at bo run box -- id -un`, `at bo inspect box --json` | run on the control plane, printed here; `run` ends with the command's own status |
+| `at bo sleep box`, then `at ada up box --no-open` | asleep for both; woken by Ada from the snapshot Bo's sleep took |
+| `curl -s -H "authorization: Bearer $(curl -s '127.0.0.1:8399/mint?email=eve@example.com')" 127.0.0.1:8321/v1/me` | `eve@example.com may not use this profile` |
+| the same with `email=ada@example.com&aud=other` | `that token is for other, not for this profile's client (sbx)` |
+| `at bo rm box --force`, then `at ada ls` | gone for both |
+
+`SBX_CONTROL=off at ada ls` is Ada's profile without its control plane: her own Docker, and none of
+those sandboxes. What this leaves untried is ssh through a control plane, which local Docker has no
+way in for: [On Modal](#on-modal), step 8, with `[control] url` in the team's profile.
+
 ### Clean-up
 ```sh
 sbx rm t1                                       # the container and its snapshots

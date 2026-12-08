@@ -1,7 +1,7 @@
 /**
  * Secret providers: where a profile keeps the credentials sbxctl itself starts from.
  *
- * sbxctl has four kinds of extension. A sandbox provider owns compute, and plugins add to a
+ * sbxctl has several kinds of extension. A sandbox provider owns compute, and plugins add to a
  * sandbox (see plugin.ts); a state provider keeps a shared profile's sandboxes (state-provider.ts). A secret provider is where the sandbox provider's own credentials
  * come from (Modal's token, exe.dev's key): a store a team already signs in to, so that a
  * repo's config works for anyone who can sign in there and has nothing else set up. A profile

@@ -2,7 +2,7 @@
  * State providers: where a shared profile keeps its sandboxes, so that everyone who uses the
  * profile sees, wakes and removes the same ones (see shared.ts for what is kept and how).
  *
- * sbxctl has four kinds of extension. A sandbox provider owns compute and plugins add to a
+ * sbxctl has several kinds of extension. A sandbox provider owns compute and plugins add to a
  * sandbox (plugin.ts); a secret provider is where the sandbox provider's own credentials come
  * from (secrets.ts). A state provider is the fourth: a small key-value store a team can reach,
  * kept apart from the sandbox provider so that any provider can be shared, and the list of
