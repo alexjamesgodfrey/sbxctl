@@ -1,11 +1,13 @@
 """Overlayfs snapshot layer helper for AWS Nitro Sandboxes.
 
 Python 3.12 standard library only. Handles:
-  docker-digest <dir>
-  plan          --disk DIR --meta FILE [--rebase-delta-bytes ...]
-  merge         --disk DIR --dest STAGE [--opaque-xattr trusted.overlay.opaque]
-  restore       --url URL --token-file FILE --disk DIR --restore-json FILE [...]
-  upload        --url URL --token-file FILE --id ID --compression zstd|gzip --part upper|docker [...]
+  docker-digest  <dir>
+  plan           --disk DIR --meta FILE [--rebase-delta-bytes ...]
+  merge          --disk DIR --dest STAGE [--opaque-xattr trusted.overlay.opaque]
+  restore        --url URL --token-file FILE --disk DIR --restore-json FILE [...]
+  restore-direct --disk DIR --direct-json FILE [--root DIR] [--phase sync|async|all] [...]
+  restore-url    --url S3_URL --compression zstd|gzip --target-dir DIR --size-bytes N [...]
+  upload         --url URL --token-file FILE --id ID --compression zstd|gzip --part upper|docker [...]
 """
 
 from __future__ import annotations
@@ -26,11 +28,22 @@ import time
 import urllib.parse
 
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
 STREAM_CHUNK = 262_144
 DEFAULT_PART_SIZE = 16 * 1024 * 1024
-DEFAULT_RANGE_THRESHOLD = 16 * 1024 * 1024
-DEFAULT_RANGE_CHUNK = 16 * 1024 * 1024
-DEFAULT_RANGE_WORKERS = 4
+DEFAULT_RANGE_THRESHOLD = _env_int("SBX_RANGE_THRESHOLD_BYTES", 16 * 1024 * 1024)
+DEFAULT_RANGE_CHUNK = _env_int("SBX_RANGE_CHUNK_BYTES", 8 * 1024 * 1024)
+DEFAULT_RANGE_WORKERS = _env_int("SBX_RANGE_WORKERS", 8)
 DEFAULT_UPLOAD_WORKERS = 6
 DEFAULT_READ_TIMEOUT = 20.0
 DEFAULT_CONNECT_TIMEOUT = 5.0
@@ -530,6 +543,8 @@ def _decompress_argv(compression: str) -> list[str]:
 
 
 def _clean_owned_dir(owned_dir: str) -> None:
+    if not owned_dir:
+        return
     if os.path.isdir(owned_dir):
         with os.scandir(owned_dir) as it:
             for entry in it:
@@ -785,7 +800,10 @@ def _restore_url_ranged(
     read_timeout: float,
     label: str,
 ) -> tuple[int, int, int, int, int]:
-    """Download `url` via parallel Range requests and extract. Returns `(bytes, chunks, retries, ttfb_ms, dl_ms)`."""
+    """Download `url` via parallel Range requests and extract. Returns `(bytes, chunks, retries, ttfb_ms, dl_ms)`.
+
+    Launches chunks 0..window concurrently from startup so chunk 0 overlaps with subsequent chunks.
+    """
     t0 = time.monotonic()
     ranges = [
         (start, min(start + chunk_bytes - 1, size_bytes - 1))
@@ -794,38 +812,46 @@ def _restore_url_ranged(
     decomp: subprocess.Popen[bytes] | None = None
     tar_proc: subprocess.Popen[bytes] | None = None
     total_retries = 0
-    window = max(workers + 2, 2)
+    max_workers = max(1, min(workers, len(ranges)))
+    window = max(max_workers + 2, 2)
 
     try:
-        # Fetch chunk 0 first so TTFB is accurate and early errors don't touch target_dir.
-        c0_start, c0_end = ranges[0]
-        data0, r0, is_full = _fetch_url_range(
-            url,
-            c0_start,
-            c0_end,
-            connect_timeout=connect_timeout,
-            read_timeout=read_timeout,
-            total_size=size_bytes,
-        )
-        total_retries += r0
-        ttfb_ms = int((time.monotonic() - t0) * 1000)
-        decomp, tar_proc = _start_extract_pipeline(compression, target_dir)
-        assert decomp.stdin is not None
-        try:
-            decomp.stdin.write(data0)
-        except BrokenPipeError:
-            pass
-
-        if is_full or len(ranges) == 1:
-            dl_ms = int((time.monotonic() - t0) * 1000)
-            _finish_extract_pipeline(label, decomp, tar_proc)
-            decomp = None
-            tar_proc = None
-            return len(data0), 1, total_retries, ttfb_ms, dl_ms
-
-        with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="s3-range") as pool:
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="s3-range") as pool:
             futures: dict[int, Future[tuple[bytes, int, bool]]] = {}
-            next_submit = 1
+            next_submit = 0
+            while next_submit < len(ranges) and len(futures) < window:
+                s, e = ranges[next_submit]
+                futures[next_submit] = pool.submit(
+                    _fetch_url_range,
+                    url,
+                    s,
+                    e,
+                    connect_timeout=connect_timeout,
+                    read_timeout=read_timeout,
+                    total_size=size_bytes,
+                )
+                next_submit += 1
+
+            # Wait for chunk 0 first so TTFB is accurate and early errors don't touch target_dir.
+            data0, r0, is_full = futures.pop(0).result()
+            total_retries += r0
+            ttfb_ms = int((time.monotonic() - t0) * 1000)
+            decomp, tar_proc = _start_extract_pipeline(compression, target_dir)
+            assert decomp.stdin is not None
+            try:
+                decomp.stdin.write(data0)
+            except BrokenPipeError:
+                pass
+
+            if is_full or len(ranges) == 1:
+                for fut in futures.values():
+                    fut.cancel()
+                dl_ms = int((time.monotonic() - t0) * 1000)
+                _finish_extract_pipeline(label, decomp, tar_proc)
+                decomp = None
+                tar_proc = None
+                return len(data0), 1, total_retries, ttfb_ms, dl_ms
+
             while next_submit < len(ranges) and len(futures) < window:
                 s, e = ranges[next_submit]
                 futures[next_submit] = pool.submit(
@@ -972,6 +998,10 @@ def _restore_one(
 
     # Step B: Direct presigned S3 (ranged when large, single GET otherwise).
     if s3_url:
+        warm_thread: threading.Thread | None = None
+        if cache_missed and cache_warm_url:
+            warm_thread = threading.Thread(target=_trigger_cache_warm, args=(cache_warm_url, s3_url), daemon=True)
+            warm_thread.start()
         t_dl_start = time.monotonic()
         try:
             if size_bytes > range_threshold and range_chunk > 0:
@@ -1016,8 +1046,8 @@ def _restore_one(
                 extract_ms=extract_ms,
                 total_ms=total_ms,
             )
-            if cache_missed and cache_warm_url:
-                _trigger_cache_warm(cache_warm_url, s3_url)
+            if warm_thread is not None:
+                warm_thread.join(timeout=1.5)
             return
         except HttpStatusError as e:
             _clean_owned_dir(owned_dir)
@@ -1127,6 +1157,343 @@ def restore_layers(
                     if os.path.isdir(dest_docker):
                         os.rmdir(dest_docker)
                     shutil.move(legacy_docker, dest_docker)
+
+
+def _build_pull_through_url(cache_url: str, s3_url: str, cache_warm_url: str = "") -> str:
+    """Append signed pull-through `origin` params to `cache_url` using `cache_warm_url`'s HMAC if present."""
+    if not cache_url or not s3_url:
+        return ""
+    sep = "&" if "?" in cache_url else "?"
+    params: list[tuple[str, str]] = [("origin", s3_url)]
+    if cache_warm_url:
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(cache_warm_url).query, keep_blank_values=True)
+        w_exp = (qs.get("exp") or [""])[0]
+        w_sig = (qs.get("sig") or [""])[0]
+        if w_exp and w_sig:
+            params.append(("origin_exp", w_exp))
+            params.append(("origin_sig", w_sig))
+    return f"{cache_url}{sep}{urllib.parse.urlencode(params)}"
+
+
+def _resolve_target_dir(base_dir: str, raw_target: str) -> str:
+    """Safely resolve a layer targetDir inside `base_dir` (preventing path traversal)."""
+    base_real = os.path.abspath(base_dir)
+    clean = (raw_target or "").strip()
+    if not clean or clean in ("/", "."):
+        return base_real
+    rel = clean.lstrip("/")
+    joined = os.path.abspath(os.path.join(base_real, rel))
+    if joined != base_real and not joined.startswith(base_real + os.sep):
+        raise ValueError(f"targetDir escapes root: {raw_target}")
+    return joined
+
+
+def restore_direct_url(
+    s3_url: str,
+    compression: str,
+    target_dir: str,
+    *,
+    part: str = "base",
+    owned_dir: str = "",
+    size_bytes: int = 0,
+    cache_warm_url: str = "",
+    range_threshold: int = DEFAULT_RANGE_THRESHOLD,
+    range_chunk: int = DEFAULT_RANGE_CHUNK,
+    range_workers: int = DEFAULT_RANGE_WORKERS,
+    read_timeout: float = DEFAULT_READ_TIMEOUT,
+) -> None:
+    """Restore a single archive directly from a presigned S3 URL (zero snapshot sidecar)."""
+    os.makedirs(target_dir, exist_ok=True)
+    warm_thread: threading.Thread | None = None
+    if cache_warm_url:
+        warm_thread = threading.Thread(target=_trigger_cache_warm, args=(cache_warm_url, s3_url), daemon=True)
+        warm_thread.start()
+
+    t_total = time.monotonic()
+    try:
+        if size_bytes > range_threshold and range_chunk > 0:
+            b_cnt, c_cnt, r_cnt, ttfb_ms, dl_ms = _restore_url_ranged(
+                s3_url,
+                size_bytes,
+                compression,
+                target_dir,
+                chunk_bytes=range_chunk,
+                workers=range_workers,
+                connect_timeout=DEFAULT_CONNECT_TIMEOUT,
+                read_timeout=read_timeout,
+                label=f"s3:{part}",
+            )
+            mode = "direct_range"
+        else:
+            b_cnt, r_cnt, ttfb_ms, dl_ms = _stream_url_to_tar(
+                s3_url,
+                compression,
+                target_dir,
+                connect_timeout=DEFAULT_CONNECT_TIMEOUT,
+                read_timeout=read_timeout,
+                max_retries=3,
+                label=f"s3:{part}",
+            )
+            c_cnt = 1
+            mode = "direct_single"
+
+        total_ms = int((time.monotonic() - t_total) * 1000)
+        extract_ms = max(0, total_ms - dl_ms)
+        _timing(
+            phase="restore_part",
+            part=part,
+            mode=mode,
+            comp=compression,
+            bytes=b_cnt,
+            chunks=c_cnt,
+            retries=r_cnt,
+            s3_ttfb_ms=ttfb_ms,
+            download_ms=dl_ms,
+            extract_ms=extract_ms,
+            total_ms=total_ms,
+        )
+    except Exception:
+        if owned_dir:
+            _clean_owned_dir(owned_dir)
+        raise
+    finally:
+        if warm_thread is not None:
+            warm_thread.join(timeout=1.5)
+
+
+def _normalize_direct_layers(spec: dict, disk: str, root: str | None) -> list[dict[str, object]]:
+    """Normalize legacy `{base, delta, docker}` and generalized `layers: [...]` into a deduped list."""
+    out: list[dict[str, object]] = []
+    seen_names: set[str] = set()
+    pull_through = bool(spec.get("pullThrough", False))
+
+    raw_layers = spec.get("layers")
+    if isinstance(raw_layers, list):
+        for entry in raw_layers:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            if not name or name in seen_names:
+                continue
+            phase = str(entry.get("phase") or "sync").strip().lower()
+            if phase not in ("sync", "async"):
+                phase = "sync"
+            comp = str(entry.get("compression") or "zstd").strip()
+            cache_url = str(entry.get("cacheUrl") or "")
+            s3_url = str(entry.get("s3Url") or "")
+            warm_url = str(entry.get("cacheWarmUrl") or "")
+            if not cache_url and not s3_url:
+                continue
+            raw_target = str(entry.get("targetDir") or "")
+            if phase == "async":
+                target_dir = _resolve_target_dir(root or disk, raw_target)
+                # Never wipe a live mounted root or pre-existing overlay target on retry.
+                owned_dir = ""
+            else:
+                if raw_target:
+                    target_dir = _resolve_target_dir(disk, raw_target)
+                elif name == "base":
+                    target_dir = os.path.join(disk, "base")
+                else:
+                    target_dir = disk
+                if name == "base":
+                    owned_dir = target_dir
+                elif name == "delta":
+                    owned_dir = os.path.join(disk, "upper")
+                elif name == "docker":
+                    owned_dir = os.path.join(disk, "docker")
+                else:
+                    owned_dir = target_dir if target_dir != os.path.abspath(disk) else ""
+            seen_names.add(name)
+            out.append(
+                {
+                    "name": name,
+                    "phase": phase,
+                    "target_dir": target_dir,
+                    "owned_dir": owned_dir,
+                    "cache_url": cache_url,
+                    "s3_url": s3_url,
+                    "cache_warm_url": warm_url,
+                    "compression": comp,
+                    "size_bytes": int(entry.get("sizeBytes") or 0),
+                    "pull_through": bool(entry.get("pullThrough", pull_through)),
+                }
+            )
+
+    for legacy_name in ("base", "delta", "docker"):
+        if legacy_name in seen_names:
+            continue
+        entry = spec.get(legacy_name)
+        if not isinstance(entry, dict):
+            continue
+        cache_url = str(entry.get("cacheUrl") or "")
+        s3_url = str(entry.get("s3Url") or "")
+        if not cache_url and not s3_url:
+            continue
+        comp = str(entry.get("compression") or "zstd").strip()
+        target_dir = os.path.join(disk, "base") if legacy_name == "base" else disk
+        owned_dir = (
+            os.path.join(disk, "base")
+            if legacy_name == "base"
+            else os.path.join(disk, "docker")
+            if legacy_name == "docker"
+            else os.path.join(disk, "upper")
+        )
+        seen_names.add(legacy_name)
+        out.append(
+            {
+                "name": legacy_name,
+                "phase": "sync",
+                "target_dir": target_dir,
+                "owned_dir": owned_dir,
+                "cache_url": cache_url,
+                "s3_url": s3_url,
+                "cache_warm_url": str(entry.get("cacheWarmUrl") or ""),
+                "compression": comp,
+                "size_bytes": int(entry.get("sizeBytes") or 0),
+                "pull_through": pull_through,
+            }
+        )
+    return out
+
+
+def _restore_direct_layer(
+    layer: dict[str, object],
+    *,
+    range_threshold: int,
+    range_chunk: int,
+    range_workers: int,
+    read_timeout: float,
+) -> None:
+    name = str(layer["name"])
+    comp = str(layer["compression"])
+    target_dir = str(layer["target_dir"])
+    owned_dir = str(layer["owned_dir"])
+    cache_url = str(layer["cache_url"])
+    s3_url = str(layer["s3_url"])
+    warm_url = str(layer["cache_warm_url"])
+    size_bytes = int(layer["size_bytes"])  # type: ignore[arg-type]
+    pull_through = bool(layer["pull_through"])
+
+    os.makedirs(target_dir, exist_ok=True)
+    t_total = time.monotonic()
+
+    # Step A: Pull-through or direct blob-cache attempt (no sidecar required).
+    tried_pull_through = False
+    if cache_url:
+        fetch_url = cache_url
+        mode_label = "cache"
+        if pull_through and s3_url:
+            fetch_url = _build_pull_through_url(cache_url, s3_url, warm_url)
+            mode_label = "pull_through"
+            tried_pull_through = True
+        try:
+            b_cnt, r_cnt, ttfb_ms, dl_ms = _stream_url_to_tar(
+                fetch_url,
+                comp,
+                target_dir,
+                connect_timeout=0.5,
+                read_timeout=read_timeout,
+                max_retries=0,
+                label=f"{mode_label}:{name}",
+            )
+            total_ms = int((time.monotonic() - t_total) * 1000)
+            extract_ms = max(0, total_ms - dl_ms)
+            _timing(
+                phase="restore_part",
+                part=name,
+                mode=mode_label,
+                comp=comp,
+                bytes=b_cnt,
+                chunks=1,
+                retries=r_cnt,
+                s3_ttfb_ms=ttfb_ms,
+                download_ms=dl_ms,
+                extract_ms=extract_ms,
+                total_ms=total_ms,
+            )
+            return
+        except Exception:
+            if owned_dir:
+                _clean_owned_dir(owned_dir)
+            if not s3_url:
+                raise
+
+    # Step B: Direct presigned S3 (parallel ranged for large blobs, single stream otherwise).
+    if not s3_url:
+        raise RuntimeError(f"direct restore ({name}) has no cacheUrl or s3Url")
+
+    restore_direct_url(
+        s3_url,
+        comp,
+        target_dir,
+        part=name,
+        owned_dir=owned_dir,
+        size_bytes=size_bytes,
+        cache_warm_url="" if tried_pull_through else warm_url,
+        range_threshold=range_threshold,
+        range_chunk=range_chunk,
+        range_workers=range_workers,
+        read_timeout=read_timeout,
+    )
+
+
+def restore_direct_manifest(
+    disk: str,
+    direct_json_path: str,
+    *,
+    root: str | None = None,
+    phase: str = "sync",
+    workers: int = 3,
+    range_threshold: int = DEFAULT_RANGE_THRESHOLD,
+    range_chunk: int = DEFAULT_RANGE_CHUNK,
+    range_workers: int = DEFAULT_RANGE_WORKERS,
+    read_timeout: float = DEFAULT_READ_TIMEOUT,
+) -> int:
+    """Restore layers from `direct-restore.json` directly (zero snapshot sidecar). Returns count restored."""
+    with open(direct_json_path, encoding="utf-8") as f:
+        spec = json.load(f)
+    if not isinstance(spec, dict):
+        raise ValueError("direct-restore.json must be a JSON object")
+
+    all_layers = _normalize_direct_layers(spec, disk, root)
+    selected = [l for l in all_layers if phase == "all" or l["phase"] == phase]
+    if not selected:
+        return 0
+
+    if phase in ("sync", "all"):
+        os.makedirs(os.path.join(disk, "upper"), exist_ok=True)
+        os.makedirs(os.path.join(disk, "docker"), exist_ok=True)
+
+    max_workers = max(1, min(workers, len(selected)))
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="direct-layer") as pool:
+        futs = [
+            pool.submit(
+                _restore_direct_layer,
+                layer,
+                range_threshold=range_threshold,
+                range_chunk=range_chunk,
+                range_workers=range_workers,
+                read_timeout=read_timeout,
+            )
+            for layer in selected
+        ]
+        for fut in as_completed(futs):
+            fut.result()
+
+    names = {str(l["name"]) for l in selected}
+    if "base" in names and phase in ("sync", "all"):
+        os.makedirs(os.path.join(disk, "base", "upper"), exist_ok=True)
+        if "docker" not in names:
+            legacy_docker = os.path.join(disk, "base", "docker")
+            dest_docker = os.path.join(disk, "docker")
+            if os.path.isdir(legacy_docker):
+                dest_empty = not os.path.exists(dest_docker) or (os.path.isdir(dest_docker) and not os.listdir(dest_docker))
+                if dest_empty:
+                    if os.path.isdir(dest_docker):
+                        os.rmdir(dest_docker)
+                    shutil.move(legacy_docker, dest_docker)
+    return len(selected)
 
 
 # ---------------------------------------------------------------- parallel upload
@@ -1606,6 +1973,30 @@ def main(argv: list[str] | None = None) -> int:
     p_restore.add_argument("--read-timeout", type=float, default=DEFAULT_READ_TIMEOUT)
     p_restore.add_argument("--proxy-only", action="store_true")
 
+    p_rdir = sub.add_parser("restore-direct")
+    p_rdir.add_argument("--disk", required=True)
+    p_rdir.add_argument("--direct-json", required=True)
+    p_rdir.add_argument("--root", default="")
+    p_rdir.add_argument("--phase", choices=("sync", "async", "all"), default="sync")
+    p_rdir.add_argument("--workers", type=int, default=3)
+    p_rdir.add_argument("--range-threshold-bytes", type=int, default=DEFAULT_RANGE_THRESHOLD)
+    p_rdir.add_argument("--range-chunk-bytes", type=int, default=DEFAULT_RANGE_CHUNK)
+    p_rdir.add_argument("--range-workers", type=int, default=DEFAULT_RANGE_WORKERS)
+    p_rdir.add_argument("--read-timeout", type=float, default=DEFAULT_READ_TIMEOUT)
+
+    p_rurl = sub.add_parser("restore-url")
+    p_rurl.add_argument("--url", required=True)
+    p_rurl.add_argument("--compression", choices=("zstd", "gzip"), required=True)
+    p_rurl.add_argument("--target-dir", required=True)
+    p_rurl.add_argument("--owned-dir", default="")
+    p_rurl.add_argument("--size-bytes", type=int, default=0)
+    p_rurl.add_argument("--part", default="base")
+    p_rurl.add_argument("--cache-warm-url", default="")
+    p_rurl.add_argument("--range-threshold-bytes", type=int, default=DEFAULT_RANGE_THRESHOLD)
+    p_rurl.add_argument("--range-chunk-bytes", type=int, default=DEFAULT_RANGE_CHUNK)
+    p_rurl.add_argument("--range-workers", type=int, default=DEFAULT_RANGE_WORKERS)
+    p_rurl.add_argument("--read-timeout", type=float, default=DEFAULT_READ_TIMEOUT)
+
     p_upload = sub.add_parser("upload")
     p_upload.add_argument("--url", required=True)
     p_upload.add_argument("--token-file", required=True)
@@ -1661,6 +2052,36 @@ def main(argv: list[str] | None = None) -> int:
             range_workers=args.range_workers,
             read_timeout=args.read_timeout,
             proxy_only=args.proxy_only,
+        )
+        return 0
+
+    if args.cmd == "restore-direct":
+        restore_direct_manifest(
+            args.disk,
+            args.direct_json,
+            root=args.root or None,
+            phase=args.phase,
+            workers=args.workers,
+            range_threshold=args.range_threshold_bytes,
+            range_chunk=args.range_chunk_bytes,
+            range_workers=args.range_workers,
+            read_timeout=args.read_timeout,
+        )
+        return 0
+
+    if args.cmd == "restore-url":
+        restore_direct_url(
+            args.url,
+            args.compression,
+            args.target_dir,
+            part=args.part,
+            owned_dir=args.owned_dir,
+            size_bytes=args.size_bytes,
+            cache_warm_url=args.cache_warm_url,
+            range_threshold=args.range_threshold_bytes,
+            range_chunk=args.range_chunk_bytes,
+            range_workers=args.range_workers,
+            read_timeout=args.read_timeout,
         )
         return 0
 
