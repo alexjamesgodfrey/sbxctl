@@ -587,7 +587,12 @@ def _finish_extract_pipeline(
     _, tar_err = tar_proc.communicate()
     decomp_rc = decomp.wait()
     decomp_err = decomp.stderr.read() if decomp.stderr else b""
-    if decomp_rc != 0:
+    # gzip exits 2 for a warning: bytes after the stream ("trailing garbage ignored", which macOS's
+    # gzip says of what GNU gzip passes over), once tar has read every member. Not a failure.
+    warned_only = decomp_rc == 2 and tar_proc.returncode == 0 and all(
+        b"trailing garbage ignored" in line for line in decomp_err.strip().splitlines()
+    ) and bool(decomp_err.strip())
+    if decomp_rc != 0 and not warned_only:
         raise RuntimeError(f"decompress ({label}) exit {decomp_rc}: {decomp_err.decode(errors='replace').strip()}")
     if tar_proc.returncode != 0:
         raise RuntimeError(f"tar ({label}) exit {tar_proc.returncode}: {tar_err.decode(errors='replace').strip()}")

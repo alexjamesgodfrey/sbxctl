@@ -198,7 +198,7 @@ export const serve = (options: ServeOptions) => {
       defaultProfile,
       home,
       signIn: JSON.parse(signIns[0]!) as SignIn | null,
-      ...(catalog ? { snapshot: catalogSnapshot(join(STATE_DIR, "control"), catalog) } : {}),
+      ...(catalog ? { snapshot: catalogSnapshot(join(STATE_DIR, "served-profiles"), catalog) } : {}),
       // A profile with a cron provider of its own ([cron]) has that act on its schedules instead.
       scheduled: [...profiles.values()].filter((profile) => profile.auth && profile.state && !profile.cron),
     }
@@ -580,6 +580,7 @@ export const serve = (options: ServeOptions) => {
    * next run waits for its last, and what goes wrong is said here and tried again next minute.
    */
   const wakeEvery = options.wakeEveryMs ?? 60_000
+  let stopped = false
   const wakingNow = new Set<string>()
   const wakeDue = async (profile: ProfileConfig) => {
     if (wakingNow.has(profile.name)) return
@@ -589,6 +590,8 @@ export const serve = (options: ServeOptions) => {
       const { sandboxes } = await ask<{ sandboxes: Array<{ owner?: string; plugins?: { core?: { wake?: unknown } } }> }>(own, ["_records"])
       const makers = [...new Set(sandboxes.filter((sandbox) => sandbox.plugins?.core?.wake).map((sandbox) => (sandbox.owner ? account(sandbox.owner) : WAKE_UNOWNED)))]
       for (const maker of makers.length ? makers : [WAKE_UNOWNED]) {
+        // Stopped meanwhile: nothing more is started.
+        if (stopped) return
         let who = own
         if (maker !== WAKE_UNOWNED) {
           let settings: Sections = {}
@@ -839,5 +842,5 @@ export const serve = (options: ServeOptions) => {
   say(`serving ${[...now.profiles.keys()].join(", ") || (catalogState ? "the profiles made here" : "no profile")} on http://${options.host}:${server.port} (${hostname().split(".")[0]})${now.signIn ? `, signed in to at ${now.signIn.issuer}` : ": no sign-in, every request runs as you"}`)
   if (catalogState) say(`profiles and people made here are kept in ${catalogState.description}`)
   if (wakes) say(`acting on the schedules of ${now.scheduled.map((profile) => profile.name).join(", ") || "the profiles made here"} every ${Math.round(wakeEvery / 1000)}s (\`sbx wake --due\`)`)
-  return { server, stop: () => (clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), server.stop(true)) }
+  return { server, stop: () => ((stopped = true), clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), server.stop(true)) }
 }

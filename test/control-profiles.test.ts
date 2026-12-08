@@ -12,7 +12,15 @@ import { join, resolve } from "node:path"
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-control-profiles-")))
 const CONFIG = join(TMP, "config")
 mkdirSync(CONFIG, { recursive: true })
-// What the commands it starts read: this file's own world, never the machine's.
+// What the commands it starts read: this file's own world, never the machine's. Put back after,
+// for the test files that run after this one in the same process.
+const ENV_BEFORE = Object.fromEntries(["SBX_CONFIG_DIR", "SBX_STATE_DIR", "SBX_NO_PIN", "SBX_REPO", "HOME"].map((key) => [key, process.env[key]]))
+afterAll(() => {
+  for (const [key, value] of Object.entries(ENV_BEFORE)) {
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+})
 Object.assign(process.env, { SBX_CONFIG_DIR: CONFIG, SBX_STATE_DIR: join(TMP, "state"), SBX_NO_PIN: "1", SBX_REPO: "off", HOME: join(TMP, "home") })
 delete process.env.SBX_SERVED
 delete process.env.SBX_CONTROL
