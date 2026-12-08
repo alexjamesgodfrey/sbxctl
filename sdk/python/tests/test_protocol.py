@@ -1,0 +1,65 @@
+from __future__ import annotations
+
+import json
+import unittest
+
+from sbxctl._protocol import (
+    decode_frame,
+    encode_notification,
+    encode_request,
+    next_request_id,
+    rpc_error_to_exception,
+)
+from sbxctl.errors import (
+    SbxBridgeError,
+    SbxConfigError,
+    SbxError,
+    SbxNotAwakeError,
+    SbxNotFoundError,
+    SbxTimeoutError,
+    SbxUnsupportedError,
+)
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_encode_and_decode(self) -> None:
+        rid1 = next_request_id()
+        rid2 = next_request_id()
+        self.assertGreater(rid2, rid1)
+
+        raw_req = encode_request(rid1, "sandbox.up", {"name": "api"})
+        self.assertTrue(raw_req.endswith(b"\n"))
+        obj = decode_frame(raw_req)
+        self.assertEqual(obj, {"jsonrpc": "2.0", "id": rid1, "method": "sandbox.up", "params": {"name": "api"}})
+
+        raw_notif = encode_notification("cancel", {"id": rid1})
+        n_obj = json.loads(raw_notif.decode("utf-8"))
+        self.assertNotIn("id", n_obj)
+        self.assertEqual(n_obj["method"], "cancel")
+
+    def test_invalid_frame_raises_bridge_error(self) -> None:
+        with self.assertRaises(SbxBridgeError):
+            decode_frame(b"not-json")
+        with self.assertRaises(SbxBridgeError):
+            decode_frame(b"[1, 2, 3]")
+
+    def test_error_mapping(self) -> None:
+        cases = [
+            ({"code": -32001, "message": "no sandbox", "data": {"kind": "not_found"}}, SbxNotFoundError),
+            ({"code": -32002, "message": "asleep", "data": {"kind": "not_awake"}}, SbxNotAwakeError),
+            ({"code": -32003, "message": "timed out", "data": {"kind": "timeout"}}, SbxTimeoutError),
+            ({"code": -32004, "message": "no reserve", "data": {"kind": "unsupported"}}, SbxUnsupportedError),
+            ({"code": -32601, "message": "unknown method"}, SbxUnsupportedError),
+            ({"code": -32005, "message": "no config", "data": {"kind": "config"}}, SbxConfigError),
+            ({"code": -32700, "message": "bad json"}, SbxBridgeError),
+            ({"code": -32602, "message": "bad param", "data": {"kind": "invalid_params"}}, SbxError),
+            ({"code": -32000, "message": "boom", "data": {"kind": "sbx"}}, SbxError),
+        ]
+        for err_obj, expected_cls in cases:
+            exc = rpc_error_to_exception(err_obj)
+            self.assertIsInstance(exc, expected_cls)
+            self.assertEqual(str(exc), err_obj["message"])
+
+
+if __name__ == "__main__":
+    unittest.main()

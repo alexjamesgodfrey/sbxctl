@@ -838,6 +838,39 @@ The guide tells an agent, among other things, to pass `--no-open` (so that your 
 are left alone unless you asked), to put a sandbox back to sleep when it woke it, and to leave
 `sbx rm` and `sbx trust` to you.
 
+### From Python
+
+A Python 3.10+ SDK lives in [sdk/python](sdk/python/README.md) with zero third-party runtime
+dependencies. It talks to a persistent `sbx bridge --stdio` subprocess, so `sbxctl.config.ts`,
+all providers, secrets, and egress rules work as they do from the CLI:
+
+```python
+from sbxctl import Mount, Sandbox
+
+sbx = Sandbox(
+    profile="work",
+    reserve=4,
+    mounts=[Mount.from_local_dir("./evals", "/work/evals")],
+)
+
+@sbx.function(pool_size=4, discard_on_error=True)
+def run_eval(x: int) -> int:
+    return x * x
+
+with sbx.run():
+    print(run_eval.map([1, 2, 3, 4]))
+
+    # Or drive individual sandbox instances imperatively on the same client:
+    inst = sbx.up("dev")
+    print(inst.run("pytest -q", check=True).stdout)
+```
+
+It covers full sandbox lifecycle management (`up`, `spawn`, `sleep`, `wake`, `snapshot`,
+`restore`, `fork`, `rm` returning `SandboxInstance`), file and directory sync (`upload`,
+`upload_dir`, `download_dir`, `Mount`), snapshot checkpoints (`with inst.checkpoint():`), live
+streaming, AWS Nitro reservations (`reserve`), warm pools (`pool`), Modal-style remote Python
+functions (`@sbx.function` with `.remote()`, `.local()`, `.map()`, `.aio`), and `AsyncSandbox`.
+
 ## First boot
 
 A new sandbox opens ready to use (`[welcome]`, on by default):
@@ -1933,7 +1966,9 @@ Run from a checkout with `bun src/cli.ts …` in place of `sbx`; `bunx tsc --noE
 
 ```
 src/cli.ts              the command line;  cli-main.ts  the commands themselves
+src/bridge.ts           persistent stdio JSON-RPC 2.0 server (`sbx bridge --stdio`)
 src/commands.ts         every command, as data: the help, `sbx commands` and the tests come from it
+sdk/python/             Python SDK (`Sandbox`, `SandboxInstance`, `AsyncSandbox`, `SandboxPool`, `@sbx.function`)
 src/core/build.ts       what a release was built from (its commit), and whether this is one
 scripts/build.ts        sbx as one file per platform, for a release
 site/                   sbxctl.dev: index.html, install.sh (served at /install), llms.txt
