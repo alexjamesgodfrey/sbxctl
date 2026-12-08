@@ -8,10 +8,10 @@ import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mo
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Cause, Clock, Duration, Effect, Exit } from "effect"
+import { Cause, Clock, Duration, Effect, Exit, Layer } from "effect"
 import type { Engine } from "../src/core/engine.ts"
 import type { CoreSettings, EgressRule, Finding, SandboxInfo, SandboxPlugin, SidecarSpec } from "../src/core/plugin.ts"
-import { SbxError } from "../src/core/provider.ts"
+import { SandboxProvider, SbxError, type ProviderInstance } from "../src/core/provider.ts"
 import type { Store } from "../src/core/state.ts"
 import { fakeProvider, type FakeProvider } from "./fake-provider.ts"
 
@@ -747,7 +747,11 @@ describe("hooks", () => {
 
     expect(store.get("api")!.plugins).toMatchObject({ one: { boots: 2, oneWas: "here" }, two: { boots: 2, twoWas: "here" } })
     // Next to the plugins' own: the engine's note of the provider the sandbox was made with.
-    expect(store.get("web")!.plugins).toEqual({ core: { provider: "fake" }, one: { boots: 1, oneWas: "here" }, two: { boots: 1, twoWas: "here" } })
+    expect(store.get("web")!.plugins).toEqual({
+      core: { provider: "fake", resources: { cpu: 2, memory_mb: 4096 } },
+      one: { boots: 1, oneWas: "here" },
+      two: { boots: 1, twoWas: "here" },
+    })
     // On api's second boot each plugin found what it had left, and nothing of the other's.
     expect(seen.filter((s) => s.sandbox === "api" && !s.planning)).toEqual([
       { id: "one", sandbox: "api", planning: false },
@@ -1391,6 +1395,104 @@ describe("pair, run, logs and finish", () => {
     expect(provider.execs.at(-2)).toMatchObject({ instance: "sb-1", command: "make test" })
   })
 
+  test("run supports cwd, timeoutSeconds, stdin, and streams onStdout without duplicating output", async () => {
+    const provider = fakeProvider()
+    const baseSvc = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(provider.layer)))
+    const chunks: string[] = []
+    const wrapInst = (inst: ProviderInstance): ProviderInstance => ({
+      ...inst,
+      exec: (command, execOpts) =>
+        Effect.map(inst.exec(command, execOpts), (res) => {
+          if (command.includes("stream-me")) {
+            execOpts?.onStdout?.("")
+            execOpts?.onStdout?.("first ")
+            execOpts?.onStdout?.("second\n")
+            return { code: 0, stdout: "first second\n", stderr: "" }
+          }
+          return res
+        }),
+    })
+    const streamingLayer = Layer.succeed(SandboxProvider, {
+      ...baseSvc,
+      create: (req, opts) => Effect.map(baseSvc.create(req, opts), wrapInst),
+      find: (id) => Effect.map(baseSvc.find(id), (inst) => (inst ? wrapInst(inst) : null)),
+    })
+    const store = new state.Store(":memory:")
+    const engine = await Effect.runPromise(
+      makeEngine({ name: "test", base: "test", dir: EMPTY_DIR, provider: { ...provider.definition, layer: streamingLayer }, plugins: [], settings: SETTINGS, shared: false, source: "" }, store).pipe(
+        Effect.provide(streamingLayer),
+      ),
+    )
+    await run(engine.up("api"))
+
+    const stdout = spyOn(process.stdout, "write").mockImplementation(((chunk: unknown) => (chunks.push(String(chunk)), true)) as typeof process.stdout.write)
+    try {
+      expect(await run(engine.run("api", "stream-me; true", { cwd: "/work/my app", timeoutSeconds: 45, stdin: "payload" }))).toBe(0)
+    } finally {
+      stdout.mockRestore()
+    }
+    expect(chunks).toEqual(["first ", "second\n"])
+    expect(provider.execs.at(-1)).toEqual({
+      instance: "sb-1",
+      command: "cd '/work/my app' || exit $?\nstream-me; true",
+      stdin: "payload",
+      timeoutSeconds: 45,
+    })
+  })
+
+  test("up with waitSetup waits for completion, surfaces setup failures, and tolerates older sandboxes", async () => {
+    // 1. Succeeds on exit 0 (including polling past empty output before ready) and on "none"
+    let setupPolls = 0
+    const okProvider = fakeProvider()
+    okProvider.exec = (command) => {
+      if (command.includes("/run/sbx/setup-done")) {
+        setupPolls++
+        return { stdout: setupPolls === 1 ? "" : "done\n0\n" }
+      }
+    }
+    const okWorld = await setup([], { provider: okProvider })
+    await run(okWorld.engine.up("api", { waitSetup: true }))
+    expect(setupPolls).toBe(2)
+    expect(said).toContain("waiting for setup scripts on api")
+    expect(said).toContain("  setup scripts succeeded")
+
+    // Already-awake sandbox also waits when waitSetup is requested
+    okProvider.exec = (command) => (command.includes("/run/sbx/setup-done") ? { stdout: "done\nnone\n" } : undefined)
+    said.length = 0
+    await run(okWorld.engine.up("api", { waitSetup: true }))
+    expect(said).toContain("api is already awake")
+    expect(said).toContain("  no setup script applies")
+
+    // 2. Older sandbox without setup-done marker skips wait instead of hanging
+    const legacyProvider = fakeProvider()
+    legacyProvider.exec = (command) => (command.includes("/run/sbx/setup-done") ? { stdout: "legacy\n" } : undefined)
+    const legacyWorld = await setup([], { provider: legacyProvider })
+    await run(legacyWorld.engine.up("old", { waitSetup: true }))
+    expect(said).toContain("  setup completion marker is absent (sandbox booted with an older sbxctl); skipping wait")
+
+    // 3. Setup failure fails up with tail of /var/log/sbx-setup.log while leaving sandbox awake
+    const badProvider = fakeProvider()
+    badProvider.exec = (command) => {
+      if (command.includes("/run/sbx/setup-done")) return { stdout: "done\n2\n" }
+      if (command.includes("/var/log/sbx-setup.log")) return { stdout: "npm ERR! missing lockfile\n" }
+    }
+    const badWorld = await setup([], { provider: badProvider })
+    expect(await refused(badWorld.engine.up("broken", { waitSetup: true }))).toBe("setup scripts failed (exit 2)\nnpm ERR! missing lockfile")
+    expect(badWorld.store.get("broken")?.status).toBe("awake")
+    expect(badProvider.running()).toHaveLength(1)
+
+    // 4. Instance exiting while setup runs is reported
+    const dyingProvider = fakeProvider()
+    dyingProvider.exec = (command, call) => {
+      if (command.includes("/run/sbx/setup-done")) {
+        dyingProvider.kill(call.instance)
+        return { stdout: "" }
+      }
+    }
+    const dyingWorld = await setup([], { provider: dyingProvider })
+    expect(await refused(dyingWorld.engine.up("dying", { waitSetup: true }))).toBe("the instance exited while setup scripts ran")
+  })
+
   test("logs prints the last lines asked for", async () => {
     const provider = fakeProvider()
     provider.exec = (command) => (command.startsWith("tail -n 25 /var/log/sbx-boot.log") ? { stdout: "[sbx] ready\n--- t3\n" } : undefined)
@@ -1481,5 +1583,87 @@ describe("setup scripts in the profile's directory", () => {
     expect(await refused(engine.setup("api"))).toBe(`no setup script applies to api: create your own ${EMPTY_DIR}/setup.sh (every sandbox) or ${EMPTY_DIR}/repos/api/setup.sh (that repo)`)
     // A profile of your own lets no repo run a script by itself.
     expect(envFile(provider)).toContain("SBX_OWN_SETUP=''")
+  })
+})
+
+describe("snapshot, restore, fork, exec and readLogs", () => {
+  test("snapshot takes a live snapshot without stopping, snapshots lists it, and restore wakes from an older one", async () => {
+    const provider = fakeProvider()
+    const { engine, store } = await setup([], { provider, settings: { keepSnapshots: 3 } })
+    await run(engine.up("api"))
+    const snap1 = await run(engine.snapshot("api"))
+    expect(snap1.snapshotId).toBe("im-1")
+    expect(store.get("api")!.status).toBe("awake")
+    expect(provider.instance(store.get("api")!.instanceId)!.running).toBe(true)
+
+    const snap2 = await run(engine.snapshot("api"))
+    expect(snap2.snapshotId).toBe("im-2")
+    expect(snap2.history).toEqual(["im-1"])
+    expect(await run(engine.snapshots("api"))).toEqual({ sandbox: "api", current: "im-2", history: ["im-1"] })
+
+    // Restore back to im-1 while awake: terminates sb-1 and wakes sb-2 on im-1
+    const restored = await run(engine.restore("api", { snapshotId: "im-1" }))
+    expect(restored).toEqual({ sandbox: "api", snapshotId: "im-1", status: "awake" })
+    expect(provider.instance("sb-1")!.running).toBe(false)
+    expect(provider.requests[1]!.image).toEqual({ snapshot: "im-1" })
+    expect(store.get("api")!.snapshotId).toBe("im-1")
+    expect(store.get("api")!.snapshotHistory).toEqual(["im-2"])
+
+    // Restore with wake: false leaves it asleep at the chosen snapshot
+    const paused = await run(engine.restore("api", { snapshotId: "im-2", wake: false }))
+    expect(paused).toEqual({ sandbox: "api", snapshotId: "im-2", status: "asleep" })
+    expect(store.get("api")!.snapshotId).toBe("im-2")
+    expect(store.get("api")!.snapshotHistory).toEqual(["im-1"])
+  })
+
+  test("up --snapshot forks a new sandbox and protects shared snapshots from deletion until last user is removed", async () => {
+    const provider = fakeProvider()
+    const { engine, store } = await setup([], { provider, settings: { keepSnapshots: 1 } })
+    await run(engine.up("base"))
+    const snap = await run(engine.snapshot("base"))
+    expect(snap.snapshotId).toBe("im-1")
+
+    await run(engine.up("forked", { snapshot: snap.snapshotId }))
+    expect(provider.requests[1]!.image).toEqual({ snapshot: "im-1" })
+    expect(store.get("forked")!.snapshotId).toBe("im-1")
+
+    // Putting base to sleep creates a new snapshot im-3 (`prune` with keepSnapshots=1 wants to delete im-1),
+    // OR removing base should keep im-1 alive because forked still uses im-1.
+    await run(engine.sleep("base"))
+    expect(provider.deletedSnapshots).not.toContain("im-1")
+
+    await run(engine.rm("base", { force: true }))
+    expect(provider.deletedSnapshots).not.toContain("im-1")
+
+    // Removing the last user deletes im-1
+    await run(engine.rm("forked", { force: true }))
+    expect(provider.deletedSnapshots).toContain("im-1")
+  })
+
+  test("restore and up --snapshot refuse single-disk providers cleanly", async () => {
+    const singleDisk = fakeProvider({ name: "nitro" })
+    const { engine } = await setup([], { provider: singleDisk })
+    await run(engine.up("box"))
+    const snap = await run(engine.snapshot("box"))
+    expect(await refused(engine.restore("box", { snapshotId: snap.snapshotId }))).toContain("nitro keeps one disk per sandbox")
+    expect(await refused(engine.up("other", { snapshot: snap.snapshotId }))).toContain("nitro keeps one disk per sandbox")
+  })
+
+  test("exec, readLogs, and runSetup return structured results without printing directly", async () => {
+    const provider = fakeProvider()
+    provider.exec = (command) => {
+      if (command.startsWith("cd '/work/app'")) return { code: 0, stdout: "hi\n", stderr: "err\n" }
+      if (command.startsWith("tail -n 10")) return { code: 0, stdout: "boot-ok\n" }
+      if (command === "/run/sbx/run-setup.sh") return { code: 0, stdout: "done\n" }
+      if (command.startsWith("awk ")) return { code: 0, stdout: "setup-log\n" }
+    }
+    const { engine } = await setup([], { provider })
+    await run(engine.up("api"))
+    printed.length = 0
+    const res = await run(engine.exec("api", "pwd", { cwd: "/work/app" }))
+    expect(res).toEqual({ code: 0, stdout: "hi\n", stderr: "err\n" })
+    expect(printed).toEqual([])
+    expect(await run(engine.readLogs("api", 10))).toBe("boot-ok\n")
+    expect(await run(engine.runSetup("api"))).toEqual({ code: 0, log: "setup-log" })
   })
 })

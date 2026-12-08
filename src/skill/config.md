@@ -326,8 +326,10 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
 ## What stays with the person
 
 - **Credentials.** `sbx secret github`, `sbx secret openai`, `sbx secret models`,
-  `sbx secret opencode PROVIDER` and `sbx secret aws` read a secret from stdin and store it with the provider. Tell the person the
-  command; do not ask for the token and do not put one in a file. A secret that a setting only
+  `sbx secret opencode PROVIDER`, `sbx secret aws` and `sbx secret set NAME` read a secret from stdin and store it with the provider. Tell the person the
+  command; do not ask for the token and do not put one in a file. `sbx secret set NAME` keeps
+  one that is the person's own: a setting names it `p.{person}.NAME`, which is, in each
+  sandbox, the secret of whoever made it (`sbx secret has NAME --json` says whether theirs is kept). A secret that a setting only
   names (`secret = "..."` of an MCP server or an egress header) is one the person creates with
   the provider's own tool, under that name, with the keys the headers use: on Modal,
   `modal secret create NAME KEY=value --env ENVIRONMENT`. When you were handed a token, do not
@@ -348,6 +350,12 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   config is then trusted only as it is.
 - **Cloud accounts.** `sbx init` and `sbx aws-setup` create a certificate authority and an AWS
   role. The tailnet's policy and OAuth client are set up in Tailscale's console.
+- **A control plane and who may use it.** `[control] url` says that a profile's sandboxes are
+  made by an `sbx` that runs elsewhere with the team's credentials; `[auth]` says who may use the
+  profile through it. Both decide whose credentials are used and who gets in: change them only
+  when the person asks, and never add someone to `auth.allow` or `auth.admins` on your own. The
+  sign-in itself is the person's (`sbx login`): you never run it, and never handle a token. In a
+  repo's config either section makes the config trusted only as it is, so say that.
 - **Trust.** `sbx trust`, for a repo's config.
 - **Their apps.** `t3.app`, `rex.app`, `browse.lend` decide what sbx does to the person's own
   machine: change them when asked.

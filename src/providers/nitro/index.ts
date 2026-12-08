@@ -16,6 +16,8 @@
  * - A connect token leads through `kubectl port-forward`, on this machine's loopback: there is
  *   no address on the internet for a sandbox, and none to set up.
  * - No public tunnels.
+ * - Room on the cluster can be held ahead of time, for a batch of sandboxes (`sbx reserve`,
+ *   reserve.ts): only in a profile that says how much, and the one thing here that adds commands.
  */
 import { Effect, Layer } from "effect"
 import type { Capability } from "../../core/plugin.ts"
@@ -23,6 +25,7 @@ import { NameInUse, SandboxProvider, SbxError, type ProviderDefinition, type Pro
 import { createAwsServices } from "./aws.ts"
 import { createCluster, type Running } from "./cluster.ts"
 import { createImageBuilder, type ImageBuilder } from "./images.ts"
+import { createReservations, reserveCommands } from "./reserve.ts"
 import { defaultNitroTransport, diskOf, instanceId, resolveNitroOptions, shortMessage, type NitroOptions, type NitroTransport } from "./types.ts"
 
 export { dockerfileOf, imageHash, type ImageBuilder } from "./images.ts"
@@ -35,7 +38,8 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
   const config = resolveNitroOptions(options)
   const transport = deps.transport ?? defaultNitroTransport
   const aws = createAwsServices(config, transport)
-  const cluster = createCluster(config, aws, deps.imageBuilder ?? createImageBuilder(config, aws, transport), transport)
+  const images = deps.imageBuilder ?? createImageBuilder(config, aws, transport)
+  const cluster = createCluster(config, aws, images, transport)
 
   const attempt = <A>(what: string, work: () => Promise<A>): Effect.Effect<A, SbxError> =>
     Effect.tryPromise({ try: work, catch: (cause) => (cause instanceof SbxError ? cause : new SbxError({ message: `nitro ${what}: ${shortMessage(cause)}`, cause })) })
@@ -89,7 +93,14 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     identity: (sidecar) => attempt("identity", () => cluster.identity(sidecar)),
   }
 
-  return { kind: "provider", name: "nitro", description: config.description, layer: Layer.succeed(SandboxProvider, service) }
+  return {
+    kind: "provider",
+    name: "nitro",
+    description: config.description,
+    layer: Layer.succeed(SandboxProvider, service),
+    // Only in a profile that may hold room ahead of time: `sbx reserve` (reserve.ts).
+    ...(config.reserve > 0 ? { commands: reserveCommands(config, createReservations(config, cluster, images, transport)) } : {}),
+  }
 }
 
 /** AWS Nitro Sandboxes as a profile's sandbox provider: `provider: nitro({ region: "us-west-2" })`. */

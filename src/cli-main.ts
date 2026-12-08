@@ -6,20 +6,23 @@ import { dirname, join } from "node:path"
 import { parse } from "smol-toml"
 import { parseArgs } from "node:util"
 import { Cause, Effect, Exit } from "effect"
-import { COMMANDS, commandLine } from "./commands.ts"
+import { COMMANDS, commandLine, rowsFor } from "./commands.ts"
 import { checkConfig, configPaths, meant, meantSetting } from "./core/check.ts"
-import { loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type Root } from "./core/config.ts"
+import { loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type ProfileConfig, type Root } from "./core/config.ts"
 import { makeEngine, type Engine, type WakeOutcome, type WakeRun } from "./core/engine.ts"
 import { CONFIG_DIR, duration, repoUrl, say } from "./core/host.ts"
-import type { Finding, PluginCommand } from "./core/plugin.ts"
+import type { Finding, PluginCommand, SandboxPlugin } from "./core/plugin.ts"
 import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
 import { profilesOf, sandboxReport, wakeReport, type ProfileInfo } from "./core/report.ts"
+import { served } from "./core/served.ts"
+import { writePersonSetting } from "./core/person-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
-import { earlierNames, MACHINE_ONLY, todaysName, withAwsProfile, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
-import { releaseHeld } from "./core/shared.ts"
-import { Store } from "./core/state.ts"
+import { earlierNames, MACHINE_ONLY, ownSecretValue, PERSON_ONLY, todaysName, withAwsProfile, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
+import { me, releaseHeld } from "./core/shared.ts"
+import { Store, type Sandbox } from "./core/state.ts"
+import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
 import { checkZone, parseCron, parseWhen } from "./core/wake.ts"
 
 export interface CliParsed {
@@ -30,7 +33,7 @@ export interface CliParsed {
   rest: string[]
 }
 
-const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect", "wake"])
+const SANDBOX_COMMANDS = new Set(["up", "sleep", "rm", "snapshot", "restore", "pair", "logs", "run", "setup", "plan", "activity", "url", "inspect", "wake", "tag"])
 
 /**
  * Keep a config file as it was, beside it, before it is changed. Never over a copy that is
@@ -75,11 +78,25 @@ const withEngine = <A>(root: Root, store: Store, profileName: string, use: (engi
     }).pipe(Effect.provide(profile.provider.layer))
   })
 
-/** The commands of plugins that are off unless a profile turns them on, with the setting that does. */
-const OPT_IN_COMMANDS: Readonly<Record<string, string>> = { image: "image.enabled", sessions: "sessions.enabled", browse: "browse.enabled" }
+/**
+ * The commands of what is off unless a profile turns it on: the setting that does, what to set it
+ * to, and whose commands they are. `provider`: they are that provider's, for a profile that has it.
+ */
+const OPT_IN_COMMANDS: Readonly<Record<string, { readonly setting: string; readonly on: string; readonly of: string; readonly provider?: string }>> = {
+  image: { setting: "image.enabled", on: "true", of: "the image plugin" },
+  sessions: { setting: "sessions.enabled", on: "true", of: "the sessions plugin" },
+  browse: { setting: "browse.enabled", on: "true", of: "the browse plugin" },
+  reserve: { setting: "nitro.reserve", on: "N (how many sandboxes' worth of room may be held at once)", of: "holding room ahead of time", provider: "nitro" },
+}
+
+/** The commands a profile's plugins add, and those its providers add (ProviderDefinition.commands). */
+const addedCommands = (profile: ProfileConfig) => [
+  ...profile.plugins.flatMap((p) => (p.commands ?? []).map((c) => ({ ...c, plugin: p.id, provider: undefined as string | undefined }))),
+  ...providersOf(profile).flatMap((d) => (d.commands ?? []).map((c) => ({ ...c, plugin: d.name, provider: d.name as string | undefined }))),
+]
 
 /** The first positional argument, skipping options and the values of those that take one. */
-const VALUE_OPTIONS = new Set(["--repo", "--branch", "-n", "--cron", "--tz", "--at"])
+const VALUE_OPTIONS = new Set(["--repo", "--branch", "--snapshot", "-n", "--cron", "--tz", "--at", "--rm", "--tag", "--cwd", "--timeout"])
 const firstPositional = (args: ReadonlyArray<string>): string | undefined => {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
@@ -367,12 +384,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     try {
       const loaded = await loadRoot()
       const profileName = parsed.profile ?? loaded.defaultProfile
-      const plugins = loaded.profile(profileName).plugins
       from = {
         profile: profileName,
-        commands: plugins.flatMap((p) =>
-          (p.commands ?? []).filter((c) => !c.internal).map((c) => ({ name: c.name, args: c.positionals ?? "", summary: c.summary, plugin: p.id, options: Object.keys(c.options ?? {}).map((o) => `--${o}`) })),
-        ),
+        commands: addedCommands(loaded.profile(profileName))
+          .filter((c) => !c.internal)
+          .map((c) => ({ name: c.name, args: c.positionals ?? "", summary: c.summary, plugin: c.plugin, options: Object.keys(c.options ?? {}).map((o) => `--${o}`) })),
       }
     } catch (e) {
       note = `the commands of a profile's plugins are not listed: ${text(e)}`
@@ -425,6 +441,66 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     return 0
   }
 
+  // A sign-in to a control plane: the one at URL, which needs no configuration here, or the
+  // profile's own ([control] url).
+  if (command === "login" || command === "logout" || command === "whoami") {
+    const given = values({ json: { type: "boolean" }, ...(command === "login" ? { "token-stdin": { type: "boolean" }, "no-open": { type: "boolean" } } : {}) })
+    const v = given.values as { json?: boolean; "token-stdin"?: boolean; "no-open"?: boolean }
+    if (given.positionals.length > 1) throw fail(`usage: ${prog} ${command} [URL]`)
+    const client = await import("./control/client.ts")
+    let url = given.positionals[0]
+    if (!url) {
+      const loaded = await loadRoot()
+      const profileName = parsed.profile ?? loaded.defaultProfile
+      if (!profileName) throw fail(`no profile given and no default profile: \`${prog} ${command} URL\`, with the address of a control plane`)
+      const control = loaded.profile(profileName).direct?.control
+      if (!control) throw fail(`profile ${profileName} has no control plane ([control] url): it is used with its provider's own credentials, and there is nothing to sign in to. For another one: \`${prog} ${command} URL\``)
+      url = control.url
+    }
+    url = client.controlUrl(url)
+    if (command === "logout") {
+      const signedOut = client.logout(url)
+      say(signedOut ? `signed out of ${url} on this machine` : `this machine was not signed in to ${url}`)
+      if (v.json) printJson({ url, signedOut })
+      return 0
+    }
+    if (command === "login") {
+      const { run } = await import("./core/host.ts")
+      const me = await client.login(url, {
+        ...(v["token-stdin"] ? { token: await Bun.stdin.text() } : {}),
+        say,
+        // Opened for a person at a terminal; a program reads the address from stderr.
+        ...(!v["no-open"] && process.stderr.isTTY && process.platform === "darwin" ? { open: (address: string) => void run("open", [address]) } : {}),
+      })
+      say(me.signedIn ? `signed in to ${url} as ${me.person}${me.email ? ` (${me.email})` : ""}${me.admin ? ", an admin" : ""}` : `${url} asks for no sign-in: it runs on this machine, as ${me.person}`)
+      // Its profiles, as it hands them to this person: usable from here on, with no config of one's own.
+      let profiles: ReadonlyArray<string> = []
+      try {
+        profiles = Object.keys((await client.fetchConfig(url)).profiles)
+        if (profiles.length) say(`its profiles are yours to use from this machine: ${profiles.join(", ")} (\`${prog} profile ls\`)`)
+      } catch (cause) {
+        say(`its profiles were not handed over (${text(cause)}): use them with a config of your own that names it ([control] url)`)
+      }
+      if (v.json) printJson({ ...me, profiles })
+      return 0
+    }
+    const me = await client.whoami(url)
+    const kept = client.signedIn(url)
+    if (v.json) printJson({ url, ...me, kept })
+    else {
+      console.log(me.signedIn ? `${me.person}${me.email ? `  (${me.email})` : ""}${me.admin ? "  admin" : ""}` : `${me.person}  (no sign-in: ${url} runs on this machine)`)
+      if (kept?.expiresAt) console.log(`  this machine's sign-in ${kept.renews ? "renews itself; the token it has now ends" : "ends"} ${new Date(kept.expiresAt * 1000).toISOString()}`)
+    }
+    return 0
+  }
+
+  // Long-lived JSON-RPC bridge over stdio, used by SDKs (e.g. Python). Config loads lazily per request.
+  if (command === "bridge") {
+    const given = values({ stdio: { type: "boolean" } })
+    if (given.positionals.length) throw fail(`usage: ${prog} bridge [--stdio]`)
+    return await (await import("./bridge.ts")).runBridge()
+  }
+
   let root: Root
   try {
     root = await loadRoot()
@@ -456,8 +532,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         return false
       }
     })
+  /** The profiles whose sandboxes could not be read just now, and why: what is shown of them is what this machine last saw. */
+  const unread: Array<{ profile: string; why: string }> = []
   const forEachProfile = (names: Iterable<string>, use: (engine: Engine) => Effect.Effect<unknown, SbxError>) =>
-    Promise.all([...names].map((profileName) => execute(withEngine(root, store, profileName, use)).catch((e) => say(`warning: ${profileName}: ${text(e)}`))))
+    Promise.all(
+      [...names].map((profileName) =>
+        execute(withEngine(root, store, profileName, use)).catch((e) => {
+          unread.push({ profile: profileName, why: text(e) })
+          say(`warning: ${profileName}: ${text(e)}`)
+        }),
+      ),
+    )
 
   /** For the shared profiles this machine knows: read what teammates did since. */
   const syncShared = () => forEachProfile(sharedProfiles(), (engine) => engine.sync)
@@ -478,7 +563,28 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     await Promise.all([...others.values()].map(([profileName, made]) => execute(withEngine(root, store, profileName, (engine) => engine.check, made)).catch((e) => say(`warning: ${profileName} on ${made}: ${text(e)}`))))
   }
 
+  /** The same for one profile: what a control plane looks at for whoever asks about it. */
+  const checkProfile = async (profileName: string) => {
+    await execute(withEngine(root, store, profileName, (engine) => engine.check)).catch((e) => say(`warning: ${profileName}: ${text(e)}`))
+    const own = root.profile(profileName).provider.name
+    const others = new Set(store.all().filter((sandbox) => sandbox.profile === profileName && sandbox.status === "awake").map((sandbox) => madeOn(root, store, sandbox.name)).filter((made): made is string => !!made && made !== own))
+    await Promise.all([...others].map((made) => execute(withEngine(root, store, profileName, (engine) => engine.check, made)).catch((e) => say(`warning: ${profileName} on ${made}: ${text(e)}`))))
+  }
+
   switch (command) {
+    case "serve": {
+      const v = values({ host: { type: "string" }, port: { type: "string" } }).values
+      const port = Number(v.port ?? 8321)
+      if (!Number.isInteger(port) || port < 0 || port > 65535) throw fail(`--port is a port number, not ${JSON.stringify(v.port)}`)
+      const { serve } = await import("./control/server.ts")
+      try {
+        serve({ root, host: v.host ?? "127.0.0.1", port, say })
+      } catch (cause) {
+        throw fail(text(cause))
+      }
+      await new Promise(() => {})
+      return 0
+    }
     case "doorman": {
       const v = values({ port: { type: "string" } }).values
       const { doorman } = await import("./core/doorman.ts")
@@ -504,14 +610,30 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       return 0
     }
     case "ls": {
-      const v = values({ local: { type: "boolean" }, json: { type: "boolean" } }).values
-      if (!v.local) await checkAll()
+      const v = values({ tag: { type: "string", multiple: true }, local: { type: "boolean" }, json: { type: "boolean" } }).values
+      // --tag KEY: it has that tag. --tag KEY=VALUE: and as that value. Several: all of them.
+      let wanted: Array<readonly [string, string | undefined]> = []
+      try {
+        wanted = (v.tag ?? []).map((one) => (one.includes("=") ? parseTag(one) : [tagKey(one), undefined]))
+      } catch (cause) {
+        throw fail(text(cause))
+      }
+      const has = (sandbox: Sandbox) => {
+        const { tags } = sandboxReport(sandbox)
+        return wanted.every(([key, value]) => Object.hasOwn(tags, key) && (value === undefined || tags[key] === value))
+      }
+      // For someone signed in to a control plane: the profile they asked about, and no other of this machine's.
+      const only = served() ? (parsed.profile ?? root.defaultProfile) : undefined
+      const shown = (sandbox: Sandbox) => has(sandbox) && (only === undefined || sandbox.profile === only)
+      if (!v.local) await (only === undefined ? checkAll() : checkProfile(only))
       if (v.json) {
-        printJson({ sandboxes: store.all().map(sandboxReport) })
+        // A profile that could not be read is said in the document too: its sandboxes here are
+        // only what this machine last saw, which may be none.
+        printJson({ sandboxes: store.all().filter(shown).map(sandboxReport), ...(unread.length ? { unread } : {}) })
         return 0
       }
       if (root.untrusted) say(`note: this repo's sandbox config (${root.untrusted.file}) is not trusted on this machine; \`${prog} trust\` to use it`)
-      const all = store.all()
+      const all = store.all().filter(shown)
       const wide = Math.max(18, ...all.map((sandbox) => sandbox.name.length))
       // Which provider each is on, once a profile here has more than one to be on.
       const several = root.names.some((profileName) => {
@@ -522,11 +644,16 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         }
       })
       const on = (text: string) => (several ? ` ${text.padEnd(8)}` : "")
-      console.log(`${"NAME".padEnd(wide)} ${"PROFILE".padEnd(12)}${on("ON")} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} ${"BY".padEnd(10)} REPO`)
+      const repoOf = (sandbox: (typeof all)[number]) => `${sandbox.repo ?? "-"}${sandbox.kind === "preview" ? `  (preview of ${sandbox.branch})` : ""}`
+      // Their tags (`sbx tag`), once one of them has any.
+      const tagged = all.some((sandbox) => Object.keys(sandboxReport(sandbox).tags).length > 0)
+      const repoWide = Math.max(4, ...all.map((sandbox) => repoOf(sandbox).length))
+      const tags = (repo: string, text: string) => (tagged ? `${repo.padEnd(repoWide)}  ${text}`.trimEnd() : repo)
+      console.log(`${"NAME".padEnd(wide)} ${"PROFILE".padEnd(12)}${on("ON")} ${"STATUS".padEnd(8)} ${"SINCE".padEnd(12)} ${"BY".padEnd(10)} ${tags("REPO", "TAGS")}`)
       for (const sandbox of all) {
         const when = sandbox.status === "awake" ? sandbox.wokeAt : (sandbox.sleptAt ?? sandbox.createdAt)
-        const what = `${sandbox.repo ?? "-"}${sandbox.kind === "preview" ? `  (preview of ${sandbox.branch})` : ""}`
-        console.log(`${sandbox.name.padEnd(wide)} ${sandbox.profile.padEnd(12)}${on(sandboxReport(sandbox).provider ?? "-")} ${sandbox.status.padEnd(8)} ${since(when).padEnd(12)} ${(sandbox.owner || "-").padEnd(10)} ${what}`)
+        const report = sandboxReport(sandbox)
+        console.log(`${sandbox.name.padEnd(wide)} ${sandbox.profile.padEnd(12)}${on(report.provider ?? "-")} ${sandbox.status.padEnd(8)} ${since(when).padEnd(12)} ${(sandbox.owner || "-").padEnd(10)} ${tags(repoOf(sandbox), tagsLine(report.tags))}`)
       }
       return 0
     }
@@ -537,6 +664,20 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       const given = parseArgs({ args: rest.slice(1), options: { json: { type: "boolean" } }, allowPositionals: true, strict: true })
       const [name, asWritten, value] = given.positionals
       const json = given.values.json ?? false
+      // A profile a control plane handed this machine: its settings, and this person's own, are
+      // the control plane's to show and keep.
+      const handedBy = name ? root.handed?.[name] : undefined
+      if (handedBy && (action === "settings" || action === "set" || action === "unset")) {
+        const { fetchConfig, runRemote } = await import("./control/client.ts")
+        const exit = await runRemote(
+          handedBy,
+          { profile: name, argv: ["profile", ...rest] },
+          { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) },
+        )
+        // What it hands over has the change in: this machine uses it from the next command on.
+        if (exit === 0 && action !== "settings") await fetchConfig(handedBy).catch((cause) => say(`warning: ${text(cause)}`))
+        return exit
+      }
       if (action === "ls") {
         const counts = new Map<string, number>()
         for (const sandbox of store.all()) counts.set(sandbox.profile, (counts.get(sandbox.profile) ?? 0) + 1)
@@ -662,6 +803,21 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           } catch {
             literal = JSON.stringify(value)
           }
+        }
+        // On a control plane, for the person who asked: kept for them there, not in a file.
+        if (served()) {
+          if (!PERSON_ONLY.includes(key)) throw fail(`${key} is the team's, in ${name}'s config: only that changes it. Yours to change here: ${PERSON_ONLY.join(", ")}`)
+          const state = root.profile(name).state
+          if (!state) throw fail(`${name} keeps nothing for its people (it has no [state]): your settings for it can't be kept here`)
+          const person = process.env.SBX_USER!
+          const now = literal === undefined ? undefined : (parse(`v = ${literal}`) as { v: unknown }).v
+          if (now !== undefined && !ownSecretValue(key, now, process.env.SBX_USER!)) {
+            throw fail(`${key} names a provider secret, which has to be one of yours here: "p.{person}.NAME" (keep it with \`${prog} secret set NAME\`)`)
+          }
+          const changed = await writePersonSetting(state, name, person, key, now)
+          say(changed ? (action === "set" ? `${name}: ${key} = ${literal} (yours, kept by the control plane)` : `${name}: ${key} unset (yours, kept by the control plane)`) : `${key} of ${name} was already ${action === "set" ? value : "unset"}`)
+          if (json) printJson({ profile: name, setting: key, value: now ?? null, changed, kept: "control plane" })
+          return 0
         }
         const user = await loadUser()
         if (user && !user.path.endsWith(".toml")) throw fail(`your configuration is code (${user.path}): change it there`)
@@ -798,14 +954,133 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   /** A sandbox after `up`: what it is now, and where it is reached. */
   const result = async (sandbox: string) => ({ sandbox: sandboxReport(store.get(sandbox)!), urls: addresses(await engine((e) => e.urls(sandbox), providerFor(sandbox))) })
 
+  /**
+   * For a profile that is used through its control plane (core/served.ts): run this command there,
+   * as it was typed, and show what it prints. What it needs is the profile's credentials, and
+   * nothing of this machine.
+   */
+  const control = root.profile(profileName).control
+  const forward = async (): Promise<number> => {
+    const { runRemote } = await import("./control/client.ts")
+    const own = rest.includes("--") ? rest.slice(0, rest.indexOf("--")) : rest
+    const stdin = command === "run" && own.includes("--stdin") ? await Bun.stdin.text() : undefined
+    return runRemote(
+      control!.url,
+      { profile: profileName, argv: [...(asked !== undefined ? ["--provider", asked] : []), command, ...rest], ...(stdin !== undefined ? { stdin } : {}) },
+      { stdout: (chunk) => void process.stdout.write(chunk), stderr: (chunk) => void process.stderr.write(chunk) },
+    )
+  }
+  if (control) {
+    const rows = rowsFor([command, ...rest.filter((word) => !word.startsWith("-"))])
+    if (rows.length === 1 && rows[0]!.control === "forward") return forward()
+    // In this profile's sandboxes the person is who its control plane says they are: their
+    // account there has that name. Where this machine calls them something else, the command
+    // runs again as that person, so that everything of it agrees (the ssh host's user, whose
+    // sandbox is whose).
+    if (!process.env.SBX_USER) {
+      const { personAt } = await import("./control/client.ts")
+      const person = await personAt(control.url)
+      if (person && person !== me()) {
+        const { selfCommand } = await import("./core/self.ts")
+        const again = Bun.spawn([...selfCommand(), ...process.argv.slice(2)], { env: { ...process.env, SBX_USER: person }, stdin: "inherit", stdout: "inherit", stderr: "inherit" })
+        for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => again.kill(signal))
+        return again.exited
+      }
+    }
+  }
+  /** The sandbox of this profile that runs as the instance `id`, for what a control plane is asked about one. */
+  const runningAs = async (id: string): Promise<Sandbox> => {
+    const find = () => store.all().find((sandbox) => sandbox.profile === profileName && sandbox.instanceId === id)
+    // One this machine has not seen run yet: a teammate woke it.
+    if (!find()) await execute(withEngine(root, store, profileName, (e) => e.sync)).catch((e) => say(`warning: ${text(e)}`))
+    const found = find()
+    if (!found) throw fail(`no sandbox of profile ${profileName} runs as ${id}: it went to sleep or was removed (\`${prog} up\` it again)`)
+    return found
+  }
+
   switch (command) {
+    // Internal, for a control plane (control/server.ts) and the machines that use a profile
+    // through one: this profile's sandboxes as they are kept, whole.
+    case "_records": {
+      const given = values({ check: { type: "boolean" } })
+      const only = given.positionals[0]
+      if (only) await engine((e) => e.refresh(only), providerFor(only, false))
+      else if (given.values.check) await checkProfile(profileName)
+      else await engine((e) => e.sync)
+      printJson({ sandboxes: store.all().filter((sandbox) => sandbox.profile === profileName && (only === undefined || sandbox.name === only)) })
+      return 0
+    }
+    // Internal: what the provider is, for a machine that only reaches it through a control plane.
+    case "_provider": {
+      values({})
+      printJson(await engine((e) => Effect.succeed(e.facts)))
+      return 0
+    }
+    // Internal: something asked of a running instance by its id (stdin: the request, as JSON).
+    case "_instance": {
+      values({})
+      let request: { id: string; action: string; command?: string; stdin?: string; timeoutSeconds?: number; port?: number }
+      try {
+        request = JSON.parse(await Bun.stdin.text()) as typeof request
+      } catch {
+        throw fail("_instance reads a JSON request on stdin")
+      }
+      if (typeof request?.id !== "string" || typeof request.action !== "string") throw fail('_instance reads { "id": ..., "action": ... } on stdin')
+      const sandbox = await runningAs(request.id)
+      printJson(await engine((e) => e.instance(sandbox.name, request), madeOn(root, store, sandbox.name)))
+      return 0
+    }
+    // Internal, only ever started by a control plane: a way in to a port of an instance, printed
+    // as one line. One that lives with the process that asked (`held`) keeps this one running.
+    case "_connect": {
+      const given = values({ port: { type: "string" }, metadata: { type: "string" } })
+      const id = given.positionals[0]
+      if (!id || !given.values.port) throw fail("usage: _connect INSTANCE --port N [--metadata JSON]")
+      const sandbox = await runningAs(id)
+      const made = (await engine((e) => e.instance(sandbox.name, { id, action: "connect", port: Number(given.values.port), metadata: given.values.metadata ?? "{}" }), madeOn(root, store, sandbox.name))) as { url: string; token: string; header?: string }
+      const held = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/.test(made.url)
+      process.stdout.write(`${JSON.stringify({ ...made, ...(held ? { held: true } : {}) })}\n`)
+      if (!held) return 0
+      // Until whoever started this ends it, or is gone itself.
+      const parent = process.ppid
+      await new Promise<void>((done) => setInterval(() => process.ppid !== parent && done(), 5_000))
+      return 0
+    }
+    // Internal, only ever started by a control plane: keep a provider secret, or look for one
+    // (stdin: the request, as JSON). Nothing of a secret is printed.
+    case "_secret": {
+      values({})
+      const request = JSON.parse(await Bun.stdin.text()) as { action: "has" | "put"; name: string; values?: Record<string, string> }
+      if (request.action === "put" && !(await engine((e) => Effect.succeed(e.mayKeep(request.name))))) {
+        throw fail(`${request.name} is not a secret of your own, and you are not among profile ${profileName}'s admins ([auth] admins), who keep the team's`)
+      }
+      const has = await execute(
+        Effect.gen(function* () {
+          const provider = yield* SandboxProvider
+          if (request.action === "has") return yield* provider.hasSecret(request.name)
+          yield* provider.putSecret(request.name, request.values ?? {})
+          return true
+        }).pipe(Effect.provide(onProvider(root.profile(profileName), asked).provider.layer)),
+      )
+      printJson({ has })
+      return 0
+    }
     case "up": {
-      const v = values({ repo: { type: "string" }, branch: { type: "string" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string" }, branch: { type: "string" }, snapshot: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      let tags: Record<string, string> = {}
+      try {
+        tags = Object.fromEntries((v.tag ?? []).map(parseTag))
+      } catch (cause) {
+        throw fail(text(cause))
+      }
       await quietly(v.json, () =>
         engine((e) =>
           e.up(name(), {
             ...(v.repo ? { repo: v.repo } : {}),
             ...(v.branch ? { branch: v.branch } : {}),
+            ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
+            ...(v.tag?.length ? { tags } : {}),
+            ...(v["wait-setup"] ? { waitSetup: true } : {}),
             pair: v.pair ?? false,
             open: !v["no-open"],
           }),
@@ -827,6 +1102,49 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       if (v.values.json) printJson({ removed: v.positionals })
       return 0
     }
+    case "snapshot": {
+      const given = values({ ls: { type: "boolean" }, json: { type: "boolean" } })
+      const v = given.values
+      const [sandboxName, extra] = given.positionals
+      if (!sandboxName || extra !== undefined) throw fail(`usage: ${prog} snapshot NAME [--ls] [--json]`)
+      if (v.ls) {
+        const listed = await engine((e) => e.snapshots(sandboxName))
+        if (v.json) printJson(listed)
+        else {
+          console.log(`${listed.sandbox}: current ${listed.current ?? "none"}`)
+          if (listed.history.length) console.log(`  history: ${listed.history.join(", ")}`)
+        }
+        return 0
+      }
+      const took = await quietly(v.json, () => engine((e) => e.snapshot(sandboxName)))
+      if (v.json) printJson(took)
+      else console.log(took.snapshotId)
+      return 0
+    }
+    case "restore": {
+      const given = values({ "no-wake": { type: "boolean" }, "wait-setup": { type: "boolean" }, json: { type: "boolean" } })
+      const v = given.values
+      const [sandboxName, snapshotId, extra] = given.positionals
+      if (!sandboxName || extra !== undefined) throw fail(`usage: ${prog} restore NAME [SNAPSHOT] [--no-wake] [--wait-setup] [--json]`)
+      const wake = !v["no-wake"]
+      const restored = await quietly(v.json, () =>
+        engine((e) =>
+          e.restore(sandboxName, {
+            ...(snapshotId !== undefined ? { snapshotId } : {}),
+            wake,
+            ...(v["wait-setup"] ? { waitSetup: true } : {}),
+          }),
+        ),
+      )
+      if (v.json) {
+        printJson({
+          sandbox: sandboxReport(store.get(sandboxName)!),
+          snapshotId: restored.snapshotId,
+          urls: restored.status === "awake" ? addresses(await engine((e) => e.urls(sandboxName), providerFor(sandboxName))) : [],
+        })
+      }
+      return 0
+    }
     case "pair": {
       const v = values({ "no-open": { type: "boolean" } }).values
       await engine((e) => e.pair(name(), { open: !v["no-open"] }))
@@ -839,13 +1157,47 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     }
     case "run": {
       const dashes = rest.indexOf("--")
-      // Before the `--` there is the sandbox and nothing else: an option there is not sbx's.
-      if (dashes >= 0 && parseArgs({ args: rest.slice(0, dashes), options: {}, allowPositionals: true, strict: true }).positionals.length !== 1) throw fail(`usage: ${prog} run NAME -- COMMAND...`)
-      const words = dashes >= 0 ? rest.slice(dashes + 1) : rest.slice(1)
-      if (!words.length) throw fail(`usage: ${prog} run NAME -- COMMAND...`)
+      const runUsage = `usage: ${prog} run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...`
+      const runOpts = { cwd: { type: "string" }, timeout: { type: "string" }, stdin: { type: "boolean" } } as const
+      let sandbox: string
+      let words: string[]
+      let cwd: string | undefined
+      let timeoutSeconds: number | undefined
+      let readStdin = false
+      if (dashes >= 0) {
+        const before = parseArgs({ args: rest.slice(0, dashes), options: runOpts, allowPositionals: true, strict: true })
+        if (before.positionals.length !== 1) throw fail(runUsage)
+        sandbox = before.positionals[0]!
+        words = rest.slice(dashes + 1)
+        cwd = before.values.cwd
+        readStdin = before.values.stdin ?? false
+        if (cwd !== undefined && cwd === "") throw fail("--cwd must not be empty")
+        if (before.values.timeout !== undefined) {
+          const parsedTimeout = Number(before.values.timeout)
+          if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0) {
+            throw fail(`--timeout must be a positive number of seconds, not ${JSON.stringify(before.values.timeout)}`)
+          }
+          timeoutSeconds = parsedTimeout
+        }
+      } else {
+        if (rest[0]?.startsWith("-")) {
+          parseArgs({ args: rest, options: runOpts, allowPositionals: true, strict: true })
+          throw fail(`${runUsage} (put -- before the command when passing options)`)
+        }
+        sandbox = rest[0] ?? ""
+        words = rest.slice(1)
+      }
+      if (!sandbox || !words.length) throw fail(runUsage)
       // One word is taken as a shell command line; several are quoted as given.
       const line = words.length === 1 ? words[0]! : words.map((w) => `'${w.replaceAll("'", `'\\''`)}'`).join(" ")
-      return engine((e) => e.run(name(), line))
+      const stdin = readStdin ? await Bun.stdin.text() : undefined
+      return engine((e) =>
+        e.run(sandbox, line, {
+          ...(cwd !== undefined ? { cwd } : {}),
+          ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+          ...(stdin !== undefined ? { stdin } : {}),
+        }),
+      )
     }
     case "setup":
       values({}) // it takes no option: one that is given is refused, not passed over
@@ -1178,6 +1530,65 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       }
       return 0
     }
+    // A secret kept with the profile's provider: a person's own (`p.<account>.NAME`), or with
+    // --team one for everyone. Anything else after `secret` is a plugin's (`secret github`).
+    case "secret": {
+      if (rest[0] !== "set" && rest[0] !== "has") break
+      const given = parseArgs({ args: rest.slice(1), options: { team: { type: "boolean" }, json: { type: "boolean" } }, allowPositionals: true, strict: true })
+      const [secretName, ...more] = given.positionals
+      if (!secretName || more.length) throw fail(`usage: ${prog} secret ${rest[0]} NAME [--team] [--json]`)
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,60}$/.test(secretName)) throw fail(`a secret's name is letters, digits, dashes and underscores, not ${JSON.stringify(secretName)}`)
+      const { ownSecret } = await import("./core/plugin.ts")
+      const { account } = await import("./core/shared.ts")
+      const kept = given.values.team ? secretName : ownSecret(account(), secretName)
+      const whose = given.values.team ? "the team's" : "yours"
+      if (rest[0] === "has") {
+        const has = await engine((e) => Effect.tryPromise({ try: () => e.context.provider.hasSecret(kept), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) }))
+        if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, has })
+        else console.log(has ? `${kept} is kept (${whose})` : `${kept} is not kept`)
+        return has ? 0 : 1
+      }
+      const values: Record<string, string> = {}
+      for (const line of (await Bun.stdin.text()).split("\n")) {
+        if (!line.trim()) continue
+        const found = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line)
+        if (!found) throw fail(`a secret is given on stdin as KEY=VALUE lines (KEY: letters, digits and underscores); this line is not one, and nothing was kept`)
+        values[found[1]!] = found[2]!
+      }
+      if (!Object.keys(values).length) throw fail(`nothing on stdin: a secret is given as KEY=VALUE lines, e.g. printf 'LINEAR_API_KEY=%s\\n' "$KEY" | ${prog} secret set ${secretName}`)
+      await engine((e) => Effect.tryPromise({ try: () => e.context.provider.putSecret(kept, values), catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)) }))
+      say(`kept ${Object.keys(values).join(", ")} as ${kept} (${whose}) with ${root.profile(profileName).provider.description}${given.values.team ? "" : `; a profile names it "p.{person}.${secretName}"`}`)
+      if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, keys: Object.keys(values) })
+      return 0
+    }
+    case "tag": {
+      const given = values({ rm: { type: "string", multiple: true }, json: { type: "boolean" } })
+      const [sandbox, ...pairs] = given.positionals
+      if (!sandbox) throw fail(`usage: ${prog} tag NAME [KEY=VALUE...] [--rm KEY] [--json]`)
+      let set: Record<string, string> = {}
+      const remove = given.values.rm ?? []
+      try {
+        set = Object.fromEntries(pairs.map(parseTag))
+        for (const key of remove) {
+          if (Object.hasOwn(set, tagKey(key))) throw new Error(`tag ${key} is both set and taken away: which is it?`)
+        }
+      } catch (cause) {
+        throw fail(text(cause))
+      }
+      const changing = pairs.length > 0 || remove.length > 0
+      // One this machine never saw may be a teammate's: read the shared ones first.
+      if (!store.get(sandbox)) await execute(withEngine(root, store, profileName, (e) => e.sync)).catch(() => {})
+      if (changing) await engine((e) => e.tag(sandbox, set, remove), providerFor(sandbox))
+      else await engine((e) => e.sync.pipe(Effect.andThen(Effect.sync(() => {}))), providerFor(sandbox))
+      const now_ = store.get(sandbox)
+      if (!now_) throw fail(`no sandbox named ${sandbox}`)
+      const { tags } = sandboxReport(now_)
+      const line = Object.keys(tags).length ? `${sandbox}: ${tagsLine(tags)}` : `${sandbox} has no tags (\`${prog} tag ${sandbox} KEY=VALUE\` gives it one)`
+      if (changing) say(line)
+      if (given.values.json) printJson({ sandbox, tags })
+      else if (!changing) console.log(line)
+      return 0
+    }
     case "cron": {
       const given = values({ json: { type: "boolean" } })
       const v = given.values
@@ -1288,9 +1699,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     }
   }
 
-  // A command contributed by one of the profile's plugins, e.g. `secret github`, `aws-setup`.
+  // A command contributed by one of the profile's plugins, e.g. `secret github`, `aws-setup`, or
+  // by one of its providers (`reserve`).
   const profile = root.profile(profileName)
-  const commands = profile.plugins.flatMap((p) => (p.commands ?? []).map((c) => ({ ...c, plugin: p.id })))
+  const commands = addedCommands(profile)
   const all = [command, ...rest]
   const match = (c: PluginCommand) => c.name.split(" ").every((word, i) => all[i] === word)
   const found = commands.filter(match).sort((a, b) => b.name.length - a.name.length)[0]
@@ -1300,39 +1712,52 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     const spaced = /\s/.test(command) ? " It was given as one word: a command and its options are separate arguments." : ""
     // A command of a plugin that is off unless a profile turns it on: say that, not "unknown".
     // The first word of some of the profile's plugin commands, with nothing that matches after it.
-    const family = commands.filter((c) => !c.internal && c.name.split(" ")[0] === command).map((c) => `\`${prog} ${c.name}\``)
+    // sbx's own commands of that first word (`secret set`), then the profile's plugins' (`secret github`).
+    const family = [...COMMANDS.filter((c) => c.name.includes(" ") && c.name.split(" ")[0] === command).map((c) => `\`${prog} ${c.name}\``), ...commands.filter((c) => !c.internal && c.name.split(" ")[0] === command).map((c) => `\`${prog} ${c.name}\``)]
     if (family.length) {
       process.stderr.write(`${prog}: \`${prog} ${command}\` is ${family.join(", ")}: say which. \`${prog} commands\` lists what each does\n`)
       return 2
     }
     const off = OPT_IN_COMMANDS[command]
-    if (off && !profile.plugins.some((p) => p.id === command)) {
-      process.stderr.write(`${prog}: \`${prog} ${command}\` comes with the ${command} plugin, which is off in profile ${profileName}: \`${prog} profile set ${profileName} ${off} true\` turns it on, which is the person's decision\n`)
+    if (off?.provider && !providersOf(profile).some((d) => d.name === off.provider)) {
+      process.stderr.write(`${prog}: \`${prog} ${command}\` is the ${off.provider} provider's, which profile ${profileName} does not have (it is on ${providersOf(profile).map((d) => d.name).join(" and ")})\n`)
+      return 2
+    }
+    if (off) {
+      process.stderr.write(`${prog}: \`${prog} ${command}\` comes with ${off.of}, which is off in profile ${profileName}: \`${prog} profile set ${profileName} ${off.setting} ${off.on}\` turns it on, which is the person's decision\n`)
       return 2
     }
     process.stderr.write(`${prog}: unknown command "${command}".${spaced}${meant(command, known)} \`${prog} commands\` lists every command, with those of profile ${profileName}'s plugins\n`)
     return 2
   }
   const own = all.slice(found.name.split(" ").length)
-  // `sbx secret opencode --help`: how a plugin's command is used, as for sbx's own.
-  if (own.includes("--help") || own.includes("-h")) {
+  // `sbx secret opencode --help`: how a plugin's command is used, as for sbx's own. Not after a
+  // `--`: what follows it is the sandbox's command (`sbx ssh api -- df -h`).
+  const ownOptions = own.includes("--") ? own.slice(0, own.indexOf("--")) : own
+  if (ownOptions.includes("--help") || ownOptions.includes("-h")) {
     const options = Object.entries(found.options ?? {}).map(([name, o]) => ` [--${name}${o.type === "string" ? ` ${name.toUpperCase()}` : ""}]`).join("")
     process.stdout.write(`usage: ${prog} ${found.name}${found.positionals ? ` ${found.positionals}` : ""}${options} [-p PROFILE] [--provider P]\n  ${found.summary}\n`)
     return 0
   }
   const args = parseArgs({ args: own, options: { ...found.options }, allowPositionals: true, strict: true })
+  // One that needs the profile's credentials and nothing of this machine: its control plane runs it.
+  if (control && found.remote) return forward()
+  // A provider's own command runs on that provider, and on no other.
+  if (found.provider && asked !== undefined && asked !== found.provider) throw fail(`\`${prog} ${found.name}\` is the ${found.provider} provider's: it does not take --provider ${asked}`)
   // A plugin's command is about a sandbox when its first argument names one of the profile's
   // (`sbx ssh NAME`): it runs on that sandbox's provider. --provider, when given, is what it runs on.
   const code = await engine(
     (e) =>
       Effect.tryPromise({
         try: async () => {
-          const out = found.run(e.commandContext(e.plugins.find((p) => p.id === found.plugin)!), { values: args.values, positionals: args.positionals })
+          // A provider is no plugin: its command gets a plugin's context under the provider's name.
+          const owner: SandboxPlugin = found.provider ? { id: found.provider, kind: "core" } : e.plugins.find((p) => p.id === found.plugin)!
+          const out = found.run(e.commandContext(owner), { values: args.values, positionals: args.positionals })
           return Effect.isEffect(out) ? await Effect.runPromise(out as Effect.Effect<void | number>) : await out
         },
         catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),
       }),
-    providerFor(args.positionals[0], false),
+    found.provider ?? providerFor(args.positionals[0], false),
   )
   return typeof code === "number" ? code : 0
 }

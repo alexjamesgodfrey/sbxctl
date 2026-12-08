@@ -6,6 +6,7 @@
 import type { LiveDetails } from "../core/inspect.ts"
 import type { ProfileInfo, Profiles } from "../core/report.ts"
 import type { Sandbox } from "../core/state.ts"
+import { tagsOf } from "../core/tags.ts"
 import { type Action, type Ask, choicesOf, newProfile, newSandbox, profileActions, sandboxActions } from "./actions.ts"
 import { matches } from "./fuzzy.ts"
 
@@ -123,7 +124,7 @@ export const groups = (state: TuiState): Group[] => {
   const configured = state.profiles?.profiles ?? []
   const defaultProfile = state.profiles?.defaultProfile
   const shown = (state.sandboxes ?? []).filter((sandbox) =>
-    matches(state.filter.buffer, [sandbox.name, sandbox.profile, sandbox.repo ? shortRepo(sandbox.repo) : ""]),
+    matches(state.filter.buffer, [sandbox.name, sandbox.profile, sandbox.repo ? shortRepo(sandbox.repo) : "", ...Object.entries(tagsOf(sandbox.plugins.core?.tags)).map(([key, value]) => `${key}=${value}`)]),
   )
   const order = [...new Set([...configured.map((p) => p.name), ...shown.map((sandbox) => sandbox.profile)])].sort(
     (a, b) => Number(b === defaultProfile) - Number(a === defaultProfile),

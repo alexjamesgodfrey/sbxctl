@@ -797,6 +797,7 @@ describe("turning T3 off", () => {
     const { MACHINE_ONLY } = await import("../src/core/toml.ts")
     expect(MACHINE_ONLY).toContain("t3.app")
     expect(MACHINE_ONLY).not.toContain("t3.enabled")
+    expect(MACHINE_ONLY).not.toContain("t3.strip_client")
   })
 })
 
@@ -826,11 +827,21 @@ describe("co-authors", () => {
     expect(ids(root(BASE + "[profiles.a.sessions]\nenabled = true\n").profile("a"))).toContain("sessions")
     expect(ids(root(BASE + '[profiles.a.sessions]\nenabled = true\n[profiles.a.knowledge]\npath = "/tmp/sbx-knowledge-test"\n').profile("a"))).toContain("sessions")
     expect(ids(root(BASE + '[profiles.a.sessions]\nenabled = true\n[profiles.a.knowledge]\nbackend = "s3"\nbucket = "team-knowledge"\n').profile("a"))).toContain("sessions")
+    expect(ids(root(BASE + '[profiles.a.sessions]\nenabled = true\n[profiles.a.knowledge]\nbackend = "modal"\n').profile("a"))).toContain("sessions")
+    expect(ids(root(BASE + '[profiles.a.sessions]\nenabled = true\n[profiles.a.knowledge]\nbackend = "modal"\nvolume = "team-sessions"\n').profile("a"))).toContain("sessions")
+    expect(refusal(() => root(BASE + '[profiles.a.sessions]\nenabled = true\n[profiles.a.knowledge]\nbackend = "modal"\nvolume = "bad/name"\n').profile("a"))).toBe(
+      'profile a: [knowledge] volume is the name of a Modal Volume, not "bad/name"',
+    )
+    expect(
+      refusal(() =>
+        root('[profiles.e.exe]\nssh_key = "~/.ssh/id_ed25519"\n[profiles.e.ssh]\nenabled = true\n[profiles.e.sessions]\nenabled = true\n[profiles.e.knowledge]\nbackend = "modal"\n').profile("e"),
+      ),
+    ).toBe('profile e: [knowledge] backend = "modal" keeps its volume in the Modal workspace of [modal], which this profile has no credentials for: [profiles.e.modal] profile = "..." or secret = "..."')
     expect(refusal(() => root(BASE + '[profiles.a.sessions]\nenabled = true\n[profiles.a.knowledge]\nbackend = "s3"\n').profile("a"))).toBe(
       'profile a: [knowledge] bucket is the name of an S3 bucket, not ""',
     )
     expect(refusal(() => root(BASE + '[profiles.a.sessions]\nenabled = true\n[profiles.a.knowledge]\nbackend = "efs"\n').profile("a"))).toBe(
-      'profile a: [knowledge] backend is "local" (a directory on this machine) or "s3" (a bucket), not "efs"',
+      'profile a: [knowledge] backend is "local" (a directory on this machine), "s3" (a bucket) or "modal" (a Modal Volume), not "efs"',
     )
   })
 

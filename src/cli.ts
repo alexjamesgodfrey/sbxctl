@@ -49,7 +49,7 @@ const split = (argv: string[]): Parsed => {
 }
 
 // Not about one provider of a profile: `--provider` given to one of these is refused, never passed over.
-const NO_PROVIDER = new Set(["skill", "version", "--version", "tui", "trust", "config", "commands", "ls", "profile", "doorman", "state", "uninstall", "update"])
+const NO_PROVIDER = new Set(["skill", "version", "--version", "tui", "trust", "config", "commands", "ls", "profile", "doorman", "serve", "login", "logout", "whoami", "state", "uninstall", "update", "bridge"])
 
 const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
 
@@ -70,9 +70,9 @@ const main = async (argv: string[]): Promise<number> => {
     process.stdout.write(HELP)
     return 0
   }
-  // `sbx COMMAND --help`: how that command is used. Up to a `--`; and for `run`, whose words are
-  // the sandbox's own command, only right after it.
-  const own = rest.slice(0, command === "run" ? 1 : rest.includes("--") ? rest.indexOf("--") : rest.length)
+  // `sbx COMMAND --help`: how that command is used. Up to a `--`; and for `run` without `--`,
+  // everything after the sandbox name belongs to the command inside the sandbox.
+  const own = rest.slice(0, rest.includes("--") ? rest.indexOf("--") : command === "run" ? 1 : rest.length)
   if (own.includes("--help") || own.includes("-h")) {
     const usage = usageText(PROG, [command, ...rest.filter((a) => !a.startsWith("-"))])
     if (usage) {
@@ -90,9 +90,10 @@ const main = async (argv: string[]): Promise<number> => {
   if (command === "version" || command === "--version") return (await import("./skill/index.ts")).runVersion(rest)
   if (command === "ssh-proxy") {
     const target = rest.find((a) => !a.startsWith("-"))
+    const envNoWake = process.env.SBX_SSH_NO_WAKE === "1"
     // An app's connection, which tries again every few seconds: a sandbox just seen asleep is
     // not asked about again (see fast.ts).
-    if (target && rest.includes("--remember-asleep") && knownAsleep(target)) {
+    if (target && (rest.includes("--remember-asleep") || envNoWake) && knownAsleep(target)) {
       process.stderr.write(`sbx: ${target} is asleep\n`)
       return 255
     }

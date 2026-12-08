@@ -2,16 +2,16 @@
  * SSH as the network, GitHub as each person, and Rex over ssh. Nothing leaves the process: the
  * instance is a stand-in that records what it is asked, and the forwarder is never started.
  */
-import { beforeEach, describe, expect, test } from "bun:test"
+import { beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { lendSocket, type GuestContribution, type Instance, type Lend, type NetworkInfo, type ProfileContext, type Registry, type SandboxContext } from "../src/core/plugin.ts"
+import { lendSocket, type CommandContext, type GuestContribution, type Instance, type Lend, type NetworkInfo, type ProfileContext, type Registry, type SandboxContext } from "../src/core/plugin.ts"
 import { account } from "../src/core/shared.ts"
 import { github, personSecret } from "../src/plugins/github/index.ts"
 import { rex } from "../src/plugins/rex/index.ts"
-import { knownAsleep, noteAsleep, noteAwake } from "../src/plugins/ssh/fast.ts"
+import { knownAsleep, noteAsleep, noteAwake, tryCachedProxy, writeJson } from "../src/plugins/ssh/fast.ts"
 import { hostAlias, lendWait, paths, ssh, sshDir } from "../src/plugins/ssh/index.ts"
 
 const HOME = mkdtempSync(join(tmpdir(), "sbxctl-ssh-home-"))
@@ -108,6 +108,8 @@ describe("the ssh plugin", () => {
     const auth = await freePort()
     const ctx = context({ ports: [{ name: "auth", port: auth }] })
     plugin.register!(ctx)
+    // Letting the person in (their account), then this machine's half, as the engine does.
+    await plugin.admit!(ctx, instance(calls))
     await plugin.ready!(ctx, instance(calls), { pair: false, open: true })
 
     expect(calls).toHaveLength(1)
@@ -207,9 +209,10 @@ describe("the ssh plugin", () => {
     const calls: Call[] = []
     const inst: Instance = { ...instance(calls), connectToken: async () => ({ url: "https://x", token: "header.e30=.sig" }) }
 
-    // A wake: `ready` alone.
+    // A wake: letting the person in, and `ready`.
     const ctx = context({ name: "bare", reg: nothing() })
     plugin.register!(ctx)
+    await plugin.admit!(ctx, inst)
     await plugin.ready!(ctx, inst, { pair: false, open: false })
     expect(started).toEqual([])
     expect(calls.map((c) => c.command)).toEqual([`/run/sbx/ssh/person.sh '${account()}'`])
@@ -293,15 +296,14 @@ describe("the ssh plugin", () => {
     expect(existsSync(paths.tokenPath("api"))).toBe(false)
   })
 
-  test("a name that never wakes the sandbox: made when asked for, kept up to date, removed with it", async () => {
+  test("a name that never wakes the sandbox: there for every sandbox, kept up to date, removed with it", async () => {
     const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
     const ctx = context()
     plugin.register!(ctx)
     await plugin.ready!(ctx, instance(), { pair: false, open: true })
     const block = (alias: string) => readFileSync(paths.configPath(), "utf8").split(/^(?=Host )/m).filter((b) => b.startsWith(`Host ${alias}\n`)).map((b) => `${b.trimEnd()}\n`)
-    // Nobody asked for one: a sandbox is one host in your ssh config.
-    expect(readFileSync(paths.configPath(), "utf8")).not.toContain("nowake")
-    expect(readFileSync(paths.hostsPath(), "utf8")).not.toContain("nowake")
+    // Without anyone asking: every sandbox has both names.
+    expect(block("sbx-api.nowake")).toHaveLength(1)
 
     const { noWakeHost } = ctx.registry.network!.ssh!
     expect(noWakeHost!("api")).toBe("sbx-api.nowake")
@@ -328,7 +330,7 @@ describe("the ssh plugin", () => {
     // Another sandbox's stays as it is, and goes only with that sandbox.
     expect(noWakeHost!("web")).toBe("sbx-web.nowake")
     await plugin.removed!(ctx)
-    expect(Object.keys(JSON.parse(readFileSync(paths.hostsPath(), "utf8")))).toEqual(["sbx-web.nowake"])
+    expect(Object.keys(JSON.parse(readFileSync(paths.hostsPath(), "utf8")))).toEqual(["sbx-web", "sbx-web.nowake"])
     expect(block("sbx-api")).toEqual([])
     expect(block("sbx-api.nowake")).toEqual([])
     expect(block("sbx-web.nowake")).toHaveLength(1)
@@ -361,6 +363,54 @@ describe("the ssh plugin", () => {
   test("its commands: ssh for people, the proxy and the forwarder for sbx itself", () => {
     const commands = ssh().commands!
     expect(commands.map((c) => [c.name, c.internal === true])).toEqual([["ssh", false], ["ssh-proxy", true], ["ssh-forward", true], ["ssh-lend", true]])
+  })
+
+  test("ssh-proxy honors SBX_SSH_NO_WAKE=1 without waking and remembers asleep state", async () => {
+    const plugin = ssh()
+    const proxyCmd = plugin.commands!.find((c) => c.name === "ssh-proxy")!
+    const openCalls: Array<{ name: string; wake?: boolean }> = []
+    const prevEnv = process.env.SBX_SSH_NO_WAKE
+    process.env.SBX_SSH_NO_WAKE = "1"
+    const stderrChunks: string[] = []
+    const origWrite = process.stderr.write.bind(process.stderr)
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderrChunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"))
+      return true
+    }) as typeof process.stderr.write
+    try {
+      const code = await proxyCmd.run(
+        {
+          ...context(),
+          open: async (name: string, opts?: { readonly wake?: boolean }) => {
+            openCalls.push({ name, wake: opts?.wake })
+            return null
+          },
+        } as unknown as CommandContext,
+        { values: {}, positionals: ["sleepy"] },
+      )
+      expect(code).toBe(255)
+      expect(openCalls).toEqual([{ name: "sleepy", wake: false }])
+      expect(knownAsleep("sleepy")).toBe(true)
+      expect(stderrChunks.join("")).toContain("sbx: sleepy is asleep")
+    } finally {
+      process.stderr.write = origWrite
+      if (prevEnv === undefined) delete process.env.SBX_SSH_NO_WAKE
+      else process.env.SBX_SSH_NO_WAKE = prevEnv
+    }
+  })
+
+  test("tryCachedProxy deletes refused cached token file so retries do not stall on dead instances", async () => {
+    const unused = await freePort()
+    const payload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url")
+    writeJson(paths.tokenPath("stale"), {
+      instance: "sb-dead",
+      url: `http://127.0.0.1:${unused}`,
+      token: `h.${payload}.s`,
+    })
+    expect(existsSync(paths.tokenPath("stale"))).toBe(true)
+    const ok = await tryCachedProxy("stale")
+    expect(ok).toBe(false)
+    expect(existsSync(paths.tokenPath("stale"))).toBe(false)
   })
 })
 
@@ -487,7 +537,7 @@ describe("GitHub as each person", () => {
     const ctx = context()
     const p = plugin()
     p.register!(ctx)
-    await p.ready!(ctx, instance([], sidecar), { pair: false, open: true })
+    await p.admit!(ctx, instance([], sidecar))
     expect(sidecar).toHaveLength(1)
     expect(sidecar[0]!.command).toBe(`edge: mkdir -p /run/edge/people && umask 077 && cat > /run/edge/people/'${account()}'.json`)
     expect(JSON.parse(sidecar[0]!.stdin!)).toEqual({ token: "ghp_alice", login: "alice-gh" })
@@ -503,7 +553,7 @@ describe("GitHub as each person", () => {
     expect(await p.doctor!(ctx)).toEqual([{ level: "fix", label: "your GitHub token", fix: "gh auth login (sandboxes act on GitHub as you, with gh's token)" }])
   })
 
-  test("cached token hash skips login() and attached edge secret skips sidecarExec in ready()", async () => {
+  test("cached token hash skips login() and attached edge secret skips sidecarExec in admit()", async () => {
     let loginCalls = 0
     const secrets = new Map<string, Record<string, string>>()
     const ctx1 = context({ secrets })
@@ -520,8 +570,8 @@ describe("GitHub as each person", () => {
     await ctx2.registry.edge.secrets[0]!(ctx2.sandbox, false)
     expect(loginCalls).toBe(1)
 
-    // edge.secrets attached the user's secret for this sandbox, so ready() skips sidecarExec.
-    await p2.ready!(ctx2, instance([], sidecar), { pair: false, open: true })
+    // edge.secrets attached the user's secret for this sandbox, so admit() skips sidecarExec.
+    await p2.admit!(ctx2, instance([], sidecar))
     expect(sidecar).toHaveLength(0)
   })
 })
@@ -564,5 +614,41 @@ describe("what only touches your machine", () => {
     const theirs = (await claude().sandbox!({ ...context({ owner: "someone-else" }), registry: reg })) as { env: Record<string, string> }
     expect(mine.env.ANTHROPIC_BASE_URL).toBe("https://my-proxy.example")
     expect(theirs.env.ANTHROPIC_BASE_URL).toBeUndefined()
+  })
+})
+
+describe("sbx ssh --no-wake", () => {
+  const run = async (values: Record<string, unknown>, awake: boolean, env: string | undefined = undefined) => {
+    const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+    const asked: Array<{ wake?: boolean; admit?: boolean }> = []
+    const ctx = { ...context(), open: async (_name: string, options: { wake?: boolean } = {}) => (asked.push(options), awake ? null : null) }
+    const before = process.env.SBX_SSH_NO_WAKE
+    if (env === undefined) delete process.env.SBX_SSH_NO_WAKE
+    else process.env.SBX_SSH_NO_WAKE = env
+    const err = spyOn(process.stderr, "write").mockImplementation(() => true)
+    try {
+      const code = await Promise.resolve()
+        .then(() => plugin.commands!.find((c) => c.name === "ssh")!.run(ctx as never, { values, positionals: ["api"] }))
+        .catch((e: Error) => e.message)
+      return { code, asked, said: err.mock.calls.map((call: unknown[]) => String(call[0])).join("") }
+    } finally {
+      err.mockRestore()
+      if (before === undefined) delete process.env.SBX_SSH_NO_WAKE
+      else process.env.SBX_SSH_NO_WAKE = before
+    }
+  }
+
+  test("does not wake a sandbox that sleeps: exit 255, and says how to wake it", async () => {
+    const r = await run({ "no-wake": true }, false)
+    expect(r.asked).toEqual([{ wake: false, admit: true }])
+    expect(r.code).toBe(255)
+    expect(r.said).toContain("api is asleep (--no-wake): `sbx up api` wakes it")
+  })
+
+  test("SBX_SSH_NO_WAKE=1 is the same; without either it wakes", async () => {
+    expect((await run({}, false, "1")).asked).toEqual([{ wake: false, admit: true }])
+    const woken = await run({}, false)
+    expect(woken.asked).toEqual([{ wake: true, admit: true }])
+    expect(woken.code).toBe("api did not wake")
   })
 })

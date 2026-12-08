@@ -63,8 +63,9 @@ sbx doctor -p work
   `m7g.4xlarge` or the like), and `sbx`, nodes that come when that one is full and go ten minutes
   after the last sandbox left them.
 - In the cluster: the namespace `sbx`; the StorageClass `sbx` (encrypted gp3, removed with its claim);
-  the service account `sbx-sidecar`; network policies turned on; and a role, bound to the group
-  `sbx-users`, that allows what the provider does and nothing else.
+  the service account `sbx-sidecar`; network policies turned on; the priority class `sbx-reserve`,
+  which nothing uses unless a profile holds room ahead of time (`sbx reserve`); and a role, bound to
+  the group `sbx-users`, that allows what the provider does and nothing else.
 - In the account: the ECR repository `sbx-images`; the IAM policy `sbx-users` (the cluster's name,
   that repository, secrets under `sbx/secret/`, parameters under `/sbx/sbx/kv/`); and an access
   entry on the cluster for each of `SBX_USERS`.
@@ -103,6 +104,7 @@ its name differs.
 | An ECR repository the cluster's nodes can pull from | `sbx-images` | `ecr_repo` |
 | A node pool that starts nodes for the profile's images (Auto Mode's own starts `amd64` only) | arm64 | `platform` |
 | Network policies enforced (without them any pod can reach a sandbox's sidecars) | | |
+| Only for `sbx reserve` (`[nitro] reserve`): a PriorityClass below 0 that never preempts | `sbx-reserve` | |
 
 A person who uses sbx needs, in the namespace, every verb on pods (with `exec`, `portforward` and
 `log`), volume claims, services, secrets, config maps and network policies; and in the account what

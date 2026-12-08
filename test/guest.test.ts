@@ -414,6 +414,13 @@ describe("waitThenBoot", () => {
       main.kill("SIGKILL")
     }
   })
+
+  test("prefers /opt/t3 over /root/.t3 when pre-warming the T3 binary", () => {
+    const [, , line] = waitThenBoot("0a1b2c")
+    expect(line).toContain("/opt/t3/runtime/versions/*/t3")
+    expect(line).toContain("/root/.t3/runtime/versions/*/t3")
+    expect(line!.indexOf("/opt/t3/runtime/versions/*/t3")).toBeLessThan(line!.indexOf("/root/.t3/runtime/versions/*/t3"))
+  })
 })
 
 describe("uploadCompact", () => {
@@ -449,33 +456,46 @@ describe("uploadCompact", () => {
       .replace("mkdir -p /run/sbx", `mkdir -p '${root}'`)
       .replaceAll("/run/sbx/events", `${root}/events`)
       .replaceAll("/run/sbx/state", `${root}/state`)
-    const driver = `
-      set -e
-      while [ ! -e '${root}/go-0a1b2c' ]; do sleep 0.02; done
-      echo 'ssh:ready' >> '${root}/events'
-      echo 'booting' > '${root}/state'
-      sleep 0.08
-      echo 't3:ready' >> '${root}/events'
-      echo 'ready' > '${root}/state'
-    `
-    const drv = spawn("bash", ["-c", driver], { stdio: "ignore" })
+    const proc = spawn("bash", ["-s"], { stdio: ["pipe", "pipe", "pipe"] })
+    let stdout = ""
+    let stderr = ""
+    let ended = false
+    let look = () => {}
+    proc.stdout.on("data", (chunk) => ((stdout += String(chunk)), look()))
+    proc.stderr.on("data", (chunk) => (stderr += String(chunk)))
+    const exit = new Promise<number | null>((resolve) => proc.once("close", (code) => ((ended = true), look(), resolve(code))))
+    /**
+     * Until the watcher has printed `line`. It looks at the files every so often, and a state that
+     * is written over before it looked is one it never saw: so each step here waits for the one
+     * before it to have been seen, however slow the machine is.
+     */
+    const printed = (line: string) =>
+      new Promise<void>((resolve, reject) => {
+        look = () => {
+          if (stdout.split("\n").includes(line)) resolve()
+          else if (ended) reject(new Error(`the watcher ended without printing ${line}: ${JSON.stringify(stdout)} ${stderr}`))
+        }
+        look()
+      })
     try {
-      const proc = spawn("bash", ["-s"], { stdio: ["pipe", "pipe", "pipe"] })
       proc.stdin.end(moved)
-      const [code, stdout, stderr] = await Promise.all([
-        new Promise<number | null>((resolve) => proc.once("exit", resolve)),
-        new Response(proc.stdout as unknown as ReadableStream).text(),
-        new Response(proc.stderr as unknown as ReadableStream).text(),
-      ])
-      expect({ code, stderr }).toEqual({ code: 0, stderr: "" })
-      const lines = stdout.trim().split("\n")
-      expect(lines[0]).toBe("__SBX_UPLOADED__")
-      expect(lines).toContain("E:ssh:ready")
-      expect(lines).toContain("E:t3:ready")
-      expect(lines).toContain("S:booting")
-      expect(lines).toContain("S:ready")
+      // The marker comes after the files and the flag: the boot may start.
+      await printed("__SBX_UPLOADED__")
+      expect(existsSync(`${root}/go-0a1b2c`)).toBe(true)
+      expect(readFileSync(`${root}/a.txt`, "utf8")).toBe("ok\n")
+      // The boot, as runner.sh writes it: events are added to one file, the state replaces another.
+      writeFileSync(`${root}/events`, "ssh:ready\n")
+      await printed("E:ssh:ready")
+      writeFileSync(`${root}/state`, "booting\n")
+      await printed("S:booting")
+      writeFileSync(`${root}/events`, "ssh:ready\nt3:ready\n")
+      await printed("E:t3:ready")
+      writeFileSync(`${root}/state`, "ready\n")
+      expect({ code: await exit, stderr }).toEqual({ code: 0, stderr: "" })
+      // Each event once, each state once, in the order they happened; and nothing after ready.
+      expect(stdout.trim().split("\n")).toEqual(["__SBX_UPLOADED__", "E:ssh:ready", "S:booting", "E:t3:ready", "S:ready"])
     } finally {
-      drv.kill("SIGKILL")
+      proc.kill("SIGKILL")
     }
   })
 })
@@ -622,5 +642,70 @@ describe("bootFromStdin", () => {
     expect(statSync(join(root, "made")).mode & 0o777).toBe(0o644)
     // The bundle itself stays closed.
     expect(statSync(join(runDir, "deep")).mode & 0o777).toBe(0o700)
+  })
+
+  test("guards stdin with signal.alarm and exits 1 when stdin payload is empty", () => {
+    const [_py, _flag, src] = bootFromStdin()
+    expect(src).toContain("signal.alarm(90)")
+    expect(src).toContain("signal.alarm(0)")
+    const root = mkdtempSync(join(TMP, "bootstdin-empty-"))
+    const res = spawnSync("python3", ["-c", src!.replaceAll("/run/sbx", join(root, "run"))], {
+      input: "   \n",
+      encoding: "utf8",
+    })
+    expect(res.status).toBe(1)
+  })
+
+  test("prefers /opt/t3 over /root/.t3 when pre-warming the T3 binary", () => {
+    const [, , src] = bootFromStdin()
+    expect(src).toContain("/opt/t3/runtime/versions/*/t3")
+    expect(src).toContain("/root/.t3/runtime/versions/*/t3")
+    expect(src!.indexOf("/opt/t3/runtime/versions/*/t3")).toBeLessThan(src!.indexOf("/root/.t3/runtime/versions/*/t3"))
+  })
+})
+
+describe("post-setup.sh (plugins/base/guest/post-setup.sh)", () => {
+  const postSetup = readFileSync(join(import.meta.dir, "../src/plugins/base/guest/post-setup.sh"), "utf8")
+  const runSetup = readFileSync(join(import.meta.dir, "../src/plugins/base/guest/run-setup.sh"), "utf8")
+
+  const runPost = (options: { executable?: boolean; profileScript?: string } = {}) => {
+    const root = newRoot()
+    const runDir = join(root, "run")
+    const libDir = join(root, "lib")
+    const logDir = join(root, "log")
+    const homeDir = join(root, "home")
+    mkdirSync(join(runDir, "setup"), { recursive: true })
+    mkdirSync(libDir, { recursive: true })
+    mkdirSync(logDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+    const relocateScript = (text: string) =>
+      text
+        .replaceAll("/run/sbx", runDir)
+        .replaceAll("/var/lib/sbx", libDir)
+        .replaceAll("/var/log", logDir)
+        .replaceAll(" /root ", ` ${homeDir} `)
+    if (options.executable !== false) {
+      writeFileSync(join(runDir, "run-setup.sh"), relocateScript(runSetup), { mode: 0o700 })
+    }
+    if (options.profileScript !== undefined) {
+      writeFileSync(join(runDir, "setup", "profile.sh"), options.profileScript, { mode: 0o700 })
+    }
+    const res = spawnSync("bash", ["-c", relocateScript(postSetup)], { encoding: "utf8", env: { PATH: process.env.PATH ?? "" } })
+    const donePath = join(runDir, "setup-done")
+    return {
+      code: res.status,
+      done: existsSync(donePath) ? readFileSync(donePath, "utf8") : null,
+      tmpExists: existsSync(join(runDir, "setup-done.tmp")),
+    }
+  }
+
+  test("records 'none' when run-setup.sh is missing or no setup script applies", () => {
+    expect(runPost({ executable: false })).toEqual({ code: 0, done: "none\n", tmpExists: false })
+    expect(runPost()).toEqual({ code: 0, done: "none\n", tmpExists: false })
+  })
+
+  test("records '0' when setup scripts succeed and the failing code when one fails", () => {
+    expect(runPost({ profileScript: "echo ok\n" })).toEqual({ code: 0, done: "0\n", tmpExists: false })
+    expect(runPost({ profileScript: "echo boom >&2\nexit 7\n" })).toEqual({ code: 0, done: "7\n", tmpExists: false })
   })
 })

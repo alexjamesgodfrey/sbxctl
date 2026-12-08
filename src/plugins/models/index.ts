@@ -10,7 +10,7 @@
  *   requests to the proxy's host as they leave the sandbox (`keySecret`, `sbx secret models`).
  *   The key never enters the sandbox.
  */
-import type { EgressRule, Finding, SandboxPlugin } from "../../core/plugin.ts"
+import { secretOf, type EgressRule, type Finding, type SandboxPlugin } from "../../core/plugin.ts"
 import { account, makersOwn } from "../../core/shared.ts"
 
 /** What agents send as their token. It identifies nothing: access is decided outside the sandbox. */
@@ -54,7 +54,7 @@ export const models = (options: ModelsOptions): SandboxPlugin => {
             run: async (ctx) => {
               const key = (await Bun.stdin.text()).trim()
               if (!key) throw new Error("no key given on stdin")
-              await ctx.provider.putSecret(keySecret, { [MODELS_KEY]: key })
+              await ctx.provider.putSecret(secretOf(keySecret, account()), { [MODELS_KEY]: key })
               ctx.say(`stored the model proxy's key as ${ctx.provider.description} secret ${keySecret}`)
             },
           },
@@ -83,7 +83,7 @@ export const models = (options: ModelsOptions): SandboxPlugin => {
       const findings: Finding[] = []
       if (keySecret) {
         findings.push(
-          (await ctx.provider.hasSecret(keySecret))
+          (await ctx.provider.hasSecret(secretOf(keySecret, account())))
             ? { level: "ok", label: `model proxy key (${keySecret})` }
             : { level: "fix", label: "model proxy key", fix: `sbx secret models ${ctx.profile.flags} < key-file` },
         )

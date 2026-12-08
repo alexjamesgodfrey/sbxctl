@@ -50,7 +50,7 @@ export const SCENARIOS: Scenario[] = [
   {
     name: "new-confirm",
     about: "And the command it comes to",
-    keys: ["n", { type: "billing" }, "return", "return", "return", { type: "payments" }, "return"],
+    keys: ["n", { type: "billing" }, "return", "return", "return", { type: "payments" }, "return", "return"],
   },
   { name: "running", about: "An action under way, its output streaming in", keys: [...ON.web, "w", "y"], hang: true, frames: 5 },
   { name: "run-ok", about: "The action finished; the list behind it has been read again", keys: [...ON.web, "w", "y", { wait: "work" }] },

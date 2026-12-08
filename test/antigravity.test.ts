@@ -61,6 +61,9 @@ describe("the plugin", () => {
   test("counts as in use while a conversation is written, in T3's profile or anyone's own", () => {
     const probe = step("activity")
     expect(probe).toContain("/root/.t3/userdata/providers/antigravity/*/antigravity-acp/conversations")
+    expect(probe).toContain("/home/*/.t3/userdata/providers/antigravity/*/antigravity-acp/conversations")
+    expect(probe).toContain("/root/.t3/userdata/providers/antigravity/*/antigravity-acp/brain")
+    expect(probe).toContain("/home/*/.t3/userdata/providers/antigravity/*/antigravity-acp/brain")
     expect(probe).toContain("/root/.gemini/antigravity-cli/conversations")
     expect(probe).toContain("/home/*/.gemini/antigravity-cli/conversations")
   })

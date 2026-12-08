@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { GuestContribution, Instance, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
-import { t3 } from "../src/plugins/t3/index.ts"
+import { buildT3ImageStep, DEFAULT_RELEASE_BASE_URL, t3 } from "../src/plugins/t3/index.ts"
 
 const guest = (plugin: SandboxPlugin) => plugin.guest!({ registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as never) as GuestContribution
 
@@ -143,9 +143,43 @@ describe("[t3] app = false", () => {
     expect(((await t3({ app: false }).guest!(ctx)) as GuestContribution).steps!.some((s) => s.kind === "boot" && s.name === "t3")).toBe(true)
   })
 
-  test("t3.image() bakes the runtime with t3 --version and open:false skips desktopSessions", async () => {
+  test("t3.image() bakes standalone release runtime + wrapper + sqlite template and open:false skips desktopSessions", async () => {
     const plugin = t3({ version: "0.1.20" }, { desktopVersion: () => "0.1.20" })
-    expect(plugin.image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3@0.1.20 && t3 --version"])
+    const step = plugin.image!({} as never)[0]!
+    expect(step.id).toBe("t3")
+    expect(step.order).toBe(40)
+    const cmd = step.commands[0]!
+    expect(cmd).toContain("SHA256SUMS")
+    expect(cmd).toContain('"/opt/t3/runtime/versions/0.1.20"')
+    expect(cmd).toContain("/usr/local/bin/t3")
+    expect(cmd).toContain("/opt/t3/template/statev2-0.1.20.sqlite")
+    expect(cmd).toContain("chmod -R a+rX /opt/t3")
+    expect(cmd).not.toContain('rm -rf "$dest/client"')
+
+    const stripped = buildT3ImageStep({ version: "0.1.20", stripClient: true, releaseBaseUrl: DEFAULT_RELEASE_BASE_URL })
+    expect(stripped.commands[0]!).toContain('rm -rf "$dest/client"')
+    expect(stripped.commands[0]!).toContain("client/index.html")
+
+    const unpinned = t3({}, { desktopVersion: () => "" })
+    expect(unpinned.image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3 && t3 --version"])
+
+    expect(() => t3({ version: "bad version" })).toThrow(/invalid version/)
+    expect(() => t3({ releaseBaseUrl: "https://bad url" })).toThrow(/invalid releaseBaseUrl/)
+    expect(() => buildT3ImageStep({ version: "../evil", stripClient: false, releaseBaseUrl: DEFAULT_RELEASE_BASE_URL })).toThrow(/invalid version/)
+
+    // Verify Dockerfile RUN bash -c script has zero single quotes, passes bash -n, and emits exact /usr/local/bin/t3 wrapper.
+    const match = /^RUN bash -euo pipefail -c '([^']*)'$/.exec(cmd)
+    expect(match).not.toBeNull()
+    const inner = match![1]!
+    expect(spawnSync("bash", ["-n"], { input: inner, encoding: "utf8" }).status).toBe(0)
+    for (const script of ["boot.sh", "post-project.sh", "stop.sh", "activity.sh"]) {
+      expect(spawnSync("bash", ["-n", join(import.meta.dir, `../src/plugins/t3/guest/${script}`)], { encoding: "utf8" }).status).toBe(0)
+    }
+    const wrapperLine = inner.split("; ").find((part) => part.includes("> /usr/local/bin/t3"))!
+    const wrapperOut = join(TMP, "wrapper-t3")
+    const ran = spawnSync("sh", ["-c", `bash -euo pipefail -c '${wrapperLine.replace("/usr/local/bin/t3", wrapperOut)}'`], { encoding: "utf8" })
+    expect(ran.status).toBe(0)
+    expect(readFileSync(wrapperOut, "utf8")).toBe('#!/bin/sh\nexec /opt/t3/runtime/versions/0.1.20/t3 "$@"\n')
 
     const execs: string[] = []
     const inst: Instance = {

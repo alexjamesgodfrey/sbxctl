@@ -16,16 +16,20 @@ import { duration, isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
 import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
 import { orderedSteps } from "./image.ts"
 import type {
-  Awaitable, CommandContext, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
+  Awaitable, CommandContext, ExecResult, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
 } from "./plugin.ts"
 import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } from "./provider.ts"
-import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, publishedPorts, VOLUME_NAME_RE, type VolumeMountSpec } from "./plugin.ts"
+import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, VOLUME_NAME_RE, type VolumeMountSpec } from "./plugin.ts"
 import { originOf } from "./repo.ts"
-import { makeSharing, me } from "./shared.ts"
+import { served, type PersonInfo } from "./served.ts"
+import { account, makeSharing, me } from "./shared.ts"
 import { stateStore } from "./state-provider.ts"
 import type { Kind, Sandbox, Store } from "./state.ts"
+import { MAX_TAGS, tagsOf, type Tags } from "./tags.ts"
 import { dueNow, scheduleOf, type WakeSchedule } from "./wake.ts"
 import { base, BASE_IMAGE, setupFiles } from "../plugins/base/index.ts"
+import { runRemote } from "../control/client.ts"
+import { makeMirror } from "../control/mirror.ts"
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
 /** What git itself allows at least: nothing that reads as an option, no blanks. */
@@ -110,15 +114,31 @@ export interface Verdict {
   readonly idleSeconds: number
 }
 
+export interface RunOptions {
+  readonly cwd?: string
+  readonly timeoutSeconds?: number
+  readonly stdin?: string
+}
+
+export interface ExecOptions extends RunOptions {
+  readonly onStdout?: (chunk: string) => void
+}
+
 export interface UpOptions {
   readonly repo?: string
   readonly branch?: string
+  /** Boot a brand-new sandbox directly from an existing provider snapshot (`sbx up --snapshot`). */
+  readonly snapshot?: string
   /** For a new sandbox: "preview" makes it one branch's preview (see `sbx preview`). */
   readonly kind?: Kind
+  /** Tags to set on it, new or not (tags.ts); the ones it has stay. */
+  readonly tags?: Tags
   /** Introduce the sandbox to clients again (it always happens on the first boot). */
   readonly pair?: boolean
   /** Open desktop apps; false prints links instead. */
   readonly open?: boolean
+  /** Wait for post-boot setup scripts (`/run/sbx/setup-done`) to finish; fail if they exit non-zero. */
+  readonly waitSetup?: boolean
   /** For a new sandbox made by `CommandContext.scratch`: the plugin it is made for, and the image
    * it starts from. */
   readonly scratch?: { readonly plugin: string; readonly image: ImageSpec }
@@ -195,8 +215,27 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       say,
     }
 
+    /**
+     * The profile's control plane, on a person's machine that uses the profile through one
+     * (served.ts): it makes, wakes and removes the sandboxes, and this engine does this machine's
+     * half of them. And `acting`: this engine is the control plane's own, for one person's request.
+     */
+    const control = profile.control
+    const acting = served()
+    const mirror = control ? makeMirror(control, store, profile) : undefined
     /** For a shared profile: its state provider, where everyone's sandboxes are kept (see shared.ts). */
-    const sharing = makeSharing(profile.state, store, profile)
+    const sharing = mirror ?? makeSharing(profile.state, store, profile)
+    /** One sbx command run by the control plane, with what it prints shown here as it comes. */
+    const ask = (argv: ReadonlyArray<string>, person?: PersonInfo) =>
+      Effect.tryPromise({
+        try: () =>
+          runRemote(
+            control!.url,
+            { profile: profile.name, argv: own ? argv : ["--provider", provider.name, ...argv], ...(person ? { person } : {}) },
+            { stdout: (text) => process.stderr.write(text), stderr: (text) => process.stderr.write(text) },
+          ),
+        catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),
+      })
     // The repo whose config the person trusted: the one that defines the profile, or the main repo
     // of one imported from that repo's config (sandbox.repo_setup).
     const trustedRepo = profile.repo ? (originOf(profile.repo) ?? settings.repo) : settings.repoSetup ? settings.repo : undefined
@@ -363,7 +402,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           }
         }
         if (mounts.size) spec = { ...spec, volumes: [...mounts.values()].map((m) => m.volume) }
-        return spec
+        // A secret named for a person is, in a sandbox, its maker's own.
+        const maker = account(sandbox.owner || me())
+        return {
+          ...spec,
+          egress: spec.egress.map((rule) => (rule.secret ? { ...rule, secret: secretOf(rule.secret, maker) } : rule)),
+          sidecars: spec.sidecars.map((sidecar) => (sidecar.secrets ? { ...sidecar, secrets: sidecar.secrets.map((name) => secretOf(name, maker)) } : sidecar)),
+        }
       })
 
     const guestBundle = (sandbox: Sandbox, flags: { firstBoot: boolean; planning: boolean }) =>
@@ -456,6 +501,46 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         return yield* fail("timed out waiting for the sandbox to boot")
       })
 
+    const waitSetup = (name: string, instance: ProviderInstance, timeoutSeconds = 1800) =>
+      Effect.gen(function* () {
+        say(`waiting for setup scripts on ${name}`)
+        const deadline = Date.now() + timeoutSeconds * 1000
+        const checkCmd =
+          "if [ ! -e /run/sbx/setup-done ] && ! grep -q setup-done /run/sbx/post.d/10-setup.sh 2>/dev/null; then printf 'legacy\\n'; exit 0; fi; " +
+          "for _ in $(seq 1 150); do if [ -e /run/sbx/setup-done ]; then printf 'done\\n'; cat /run/sbx/setup-done; exit 0; fi; sleep 0.2; done"
+        while (Date.now() < deadline) {
+          const res = yield* instance
+            .exec(checkCmd, { timeoutSeconds: 60 })
+            .pipe(Effect.catch(() => Effect.succeed({ code: 1, stdout: "", stderr: "" })))
+          const lines = res.stdout.trimEnd().split("\n")
+          if (lines[0] === "legacy") {
+            say("  setup completion marker is absent (sandbox booted with an older sbxctl); skipping wait")
+            return
+          }
+          if (lines[0] === "done") {
+            const status = (lines[1] ?? "").trim()
+            if (status === "none") {
+              say("  no setup script applies")
+              return
+            }
+            if (status === "0") {
+              say("  setup scripts succeeded")
+              return
+            }
+            const log = yield* instance
+              .exec("tail -n 40 /var/log/sbx-setup.log 2>/dev/null || true", { timeoutSeconds: 30 })
+              .pipe(Effect.catch(() => Effect.succeed({ code: 0, stdout: "", stderr: "" })))
+            const tail = log.stdout.trimEnd()
+            return yield* fail(`setup scripts failed (exit ${status || "?"})${tail ? `\n${tail}` : ""}`)
+          }
+          if (!(yield* instance.alive.pipe(Effect.catch(() => Effect.succeed(true))))) {
+            return yield* fail("the instance exited while setup scripts ran")
+          }
+          yield* Effect.sleep("100 millis")
+        }
+        return yield* fail(`timed out waiting for setup scripts on ${name}`)
+      })
+
     const printInfo = (sandbox: Sandbox, instance: ProviderInstance) =>
       Effect.gen(function* () {
         const lines = yield* each((p) => p.info && lift(p.id, () => p.info!(wctx(p, sandbox), handle(instance))).pipe(Effect.catch(() => Effect.succeed([] as ReadonlyArray<string>))))
@@ -473,17 +558,22 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     // ------------------------------------------------------------ snapshots
 
+    /** True if another sandbox in the store still points at `snap`. */
+    const snapshotUsedElsewhere = (ownerName: string, snap: string) =>
+      store.all().some((other) => other.name !== ownerName && (other.snapshotId === snap || other.snapshotHistory.includes(snap)))
+
     /** Make `snapshot` the one the sandbox wakes from. Returns the older ones, newest first. */
     const keep = (sandbox: Sandbox, snapshot: string) => {
       const older = [sandbox.snapshotId, ...sandbox.snapshotHistory].filter((s): s is string => !!s && s !== snapshot)
       store.update(sandbox.name, { snapshotId: snapshot, snapshotHistory: older })
       return older
     }
-    /** Delete the snapshots beyond the profile's `keepSnapshots`. */
+    /** Delete the snapshots beyond the profile's `keepSnapshots`, unless another sandbox uses them. */
     const prune = (name: string, older: ReadonlyArray<string>) =>
       Effect.gen(function* () {
         const kept = Math.max(0, settings.keepSnapshots - 1)
         for (const old of older.slice(kept)) {
+          if (snapshotUsedElsewhere(name, old)) continue
           yield* provider.deleteSnapshot(old).pipe(Effect.catch((e) => Effect.sync(() => say(`could not delete old snapshot ${old}: ${e.message}`))))
         }
         store.update(name, { snapshotHistory: older.slice(0, kept) })
@@ -497,7 +587,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      */
     const settle = (sandbox: Sandbox, waitSeconds: number): Effect.Effect<Sandbox, SbxError> =>
       Effect.gen(function* () {
-        if (sandbox.status !== "awake") return sandbox
+        // Through a control plane, noting that is the control plane's (`sbx ls` asks it to).
+        if (sandbox.status !== "awake" || control) return sandbox
         const id = sandbox.instanceId
         const left = id ? yield* provider.exitSnapshot(id, { waitSeconds }) : { none: "" }
         // Another command (`sbx ls` elsewhere, say) may have dealt with it while this one waited.
@@ -534,7 +625,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     const needAwake = (sandbox: Sandbox) =>
       Effect.gen(function* () {
-        const instance = yield* running(sandbox)
+        const instance = sandbox.status === "awake" || !control ? yield* running(sandbox) : null
         if (!instance) {
           // Recorded as awake, so it stopped by itself: note that while we are here.
           yield* Effect.ignore(sharing.exclusive(sandbox.name, "checking on", settle(sandbox, 20), { skipIfBusy: true }))
@@ -552,11 +643,62 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           ? Effect.fail(fail(`${JSON.stringify(options.branch)} is not a branch name`))
           : options.repo !== undefined && !isRepo(options.repo)
             ? Effect.fail(fail(`a repo is "owner/name" or a git URL, not ${JSON.stringify(options.repo)}`))
-            : sharing.exclusive(name, "waking", waking(name, options)).pipe(Effect.asVoid)
+            : options.snapshot !== undefined && !options.snapshot.trim()
+              ? Effect.fail(fail("snapshot id must not be empty"))
+              : control
+                ? asked(name, options)
+                : sharing.exclusive(name, "waking", waking(name, options)).pipe(Effect.asVoid)
+
+    /**
+     * `up` for a profile used through its control plane: the control plane makes or wakes the
+     * sandbox and lets this person in, told what they bring from this machine; then this machine
+     * does its own half, as it would after waking it itself.
+     */
+    const asked = (name: string, options: UpOptions): Effect.Effect<void, SbxError> =>
+      Effect.gen(function* () {
+        if (options.scratch) return yield* fail(`a throwaway sandbox for the ${options.scratch.plugin} plugin is made where the profile's credentials are: on its control plane`)
+        const person: PersonInfo = {}
+        yield* eachSoft("what you bring to the sandbox", (p) => (p.bring ? lift(p.id, () => p.bring!(pctx)).pipe(Effect.tap((brought) => Effect.sync(() => void Object.assign(person, brought ?? {})))) : undefined))
+        yield* sharing.refresh(name)
+        const before = store.get(name)
+        if (before && before.profile !== profile.name) return yield* fail(`${name} belongs to profile ${before.profile}, not ${profile.name}`)
+        const firstBoot = !before || (before.snapshotId === null && before.status !== "awake")
+        const exit = yield* ask(
+          [
+            "up", name,
+            ...(options.repo ? ["--repo", options.repo] : []),
+            ...(options.branch ? ["--branch", options.branch] : []),
+            ...(options.snapshot ? ["--snapshot", options.snapshot] : []),
+            ...Object.entries(options.tags ?? {}).flatMap(([key, value]) => ["--tag", `${key}=${value}`]),
+            ...(options.waitSetup ? ["--wait-setup"] : []),
+          ],
+          person,
+        )
+        if (exit !== 0) return yield* fail(`${profile.name}'s control plane did not bring ${name} up: what it said is above`)
+        yield* sharing.refresh(name)
+        const sandbox = store.get(name)
+        if (!sandbox) return yield* fail(`${name} is not among ${profile.name}'s sandboxes after all`)
+        const instance = yield* running(sandbox)
+        if (!instance || sandbox.status !== "awake") return yield* fail(`${name} did not stay awake`)
+        // Let in to this instance: asked again only after it wakes anew.
+        store.local(name, "core").set({ admitted: instance.id })
+        if (options.unattended) return
+        yield* introduce(sandbox, instance, { pair: options.pair || firstBoot, open: options.open ?? true }, firstBoot, sandbox.kind === "preview" && !options.pair)
+        yield* printInfo(sandbox, instance)
+      })
 
     const waking = (name: string, options: UpOptions) =>
       Effect.gen(function* () {
         let sandbox = store.get(name)
+        // Before anything is made or woken: with these it would have too many.
+        const tags = { ...tagsOf(sandbox?.plugins.core?.tags), ...options.tags }
+        if (options.tags && Object.keys(tags).length > MAX_TAGS) return yield* fail(`${name} would have ${Object.keys(tags).length} tags; a sandbox has ${MAX_TAGS} at most`)
+        if (options.snapshot !== undefined) {
+          if (sandbox) return yield* fail(`${name} already exists; use \`sbx restore ${name} ${options.snapshot}\` or choose a new name`)
+          if (provider.name === "nitro" || provider.name === "exe") {
+            return yield* fail(`${provider.name} keeps one disk per sandbox and cannot fork a new sandbox from a snapshot`)
+          }
+        }
         if (!sandbox) {
           const chosen = options.repo ?? settings.repo
           const repo = chosen ? repoUrl(chosen) : null
@@ -564,9 +706,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           const part = takesPart(options.scratch?.plugin ?? null)
           yield* each((p) => (part(p) && p.preflight ? lift(p.id, () => p.preflight!(pctx)) : undefined))
           // And if what it would start from can't be used (an image built ahead on another base).
-          if (!options.scratch) yield* startSpec
+          if (!options.scratch && !options.snapshot) yield* startSpec
           sandbox = store.create(name, profile.name, repo, options.branch ?? null, `/work/${repoDirname(repo)}`, { owner: me(), kind: options.kind ?? "dev" })
-          notes(name).set({ provider: provider.name, ...(options.scratch ? { scratch: options.scratch.plugin } : {}) })
+          notes(name).set({
+            provider: provider.name,
+            resources: { cpu: settings.cpu, memory_mb: settings.memoryMiB },
+            ...(options.scratch ? { scratch: options.scratch.plugin } : {}),
+          })
+          if (options.snapshot !== undefined) {
+            store.update(name, { snapshotId: options.snapshot })
+            sandbox = store.get(name)!
+          }
           say(`created sandbox ${name} in profile ${profile.name}`)
         } else if (sandbox.profile !== profile.name) {
           return yield* fail(`${name} belongs to profile ${sandbox.profile}, not ${profile.name}`)
@@ -577,6 +727,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         } else if (scratchOf(sandbox) && !options.scratch) {
           return yield* fail(`${name} is a throwaway sandbox the ${scratchOf(sandbox)} plugin made, left over from a command that did not finish: remove it with \`sbx rm ${name} --force ${pctx.profile.flags}\``)
         }
+        if (options.tags && Object.keys(options.tags).length) notes(name).set({ tags })
         // A scratch sandbox is nobody's: it is in no one's apps, and no way in is printed.
         const unseen = scratchOf(sandbox) !== null
         const part = partOf(sandbox)
@@ -585,8 +736,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (already) {
           say(`${name} is already awake`)
           if (unseen) return
+          if (options.waitSetup) yield* waitSetup(name, already)
           // Someone else may have woken it: this machine still needs its way in.
           yield* introduce(sandbox, already, { pair: options.pair ?? false, open: options.open ?? true }, false, sandbox.kind === "preview" && !options.pair)
+          // On a control plane there is nothing of this machine to say: the person's own says it.
+          if (acting) return
           return yield* printInfo(sandbox, already)
         }
         if (sandbox.status === "awake") {
@@ -601,6 +755,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const bootId = randomBytes(6).toString("hex")
         const useStdinBoot = Boolean(provider.supportsStdinBoot)
         say(`${firstBoot ? "creating" : "waking"} ${name}`)
+        const beforeWake = { status: sandbox.status, instanceId: sandbox.instanceId, wokeAt: sandbox.wokeAt }
         if (from?.prebuilt !== undefined && !unseen) {
           const added = orderedSteps(from).map((step) => step.id)
           say(`  from the prebuilt image ${from.prebuilt}${added.length ? `, with ${added.length === 1 ? "the layer" : "the layers"} ${added.join(", ")} it lacks added on top` : ""}`)
@@ -616,6 +771,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           ...(settings.region ? { region: settings.region } : {}),
         })
         store.update(name, { instanceId: instance.id, status: "awake", wokeAt: Date.now() / 1000 })
+        notes(name).set({ resources: { cpu: settings.cpu, memory_mb: settings.memoryMiB } })
         const current = store.get(name)!
 
         const introOpts = { pair: options.pair || firstBoot, open: options.open ?? true }
@@ -623,7 +779,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const seenEvents = new Set<string>()
         const pendingEvents: Promise<unknown>[] = []
         const dispatchEvent = (ev: string) => {
-          if (options.unattended || seenEvents.has(ev)) return
+          // Boot events are for the machine a person is at: its forwarder, its apps.
+          if (options.unattended || acting || seenEvents.has(ev)) return
           seenEvents.add(ev)
           const h = handle(instance)
           for (const p of plugins) {
@@ -720,6 +877,15 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               ),
             ),
           ),
+          // Stopped while it boots (Ctrl-C): the new instance goes, and the record is as it was. A
+          // sandbox's first instance is all there is of it, so it goes entirely (where stopping
+          // only pauses it, as on exe.dev, it would be left behind holding the name).
+          Effect.onInterrupt(() =>
+            Effect.gen(function* () {
+              yield* Effect.ignore(firstBoot ? (instance.destroy ?? instance.terminate) : instance.terminate)
+              store.update(name, beforeWake)
+            }),
+          ),
         )
         yield* recordBoot
         if (notes(name).get().sync === true) notes(name).set({ sync: false })
@@ -727,6 +893,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         // By now the instance this one replaced has finished stopping, and its exit snapshot exists.
         yield* discardLeftovers(name)
         if (unseen) return yield* sharing.flush(name)
+        if (options.waitSetup) yield* waitSetup(name, instance)
         // A preview is for looking at the running app: it is only added to your apps when asked.
         // The network still gives this machine its way in.
         if (options.unattended) return yield* sharing.flush(name)
@@ -737,6 +904,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           ],
           { concurrency: 2, discard: true },
         )
+        if (acting) return
         yield* printInfo(store.get(name)!, instance)
       })
 
@@ -746,7 +914,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      * which is a sleep and a wake. Whatever was changed in it by hand is put aside with git stash.
      */
     const preview = (name: string, options: { branch: string; head?: string; pr?: number; pair?: boolean; open?: boolean }): Effect.Effect<void, SbxError> =>
-      !BRANCH_RE.test(options.branch)
+      control
+        ? Effect.fail(fail(`a preview is made and brought up to date where the profile's credentials are, and ${profile.name}'s control plane does not make them yet: \`sbx up NAME --branch ${options.branch}\` gives you a sandbox on that branch`))
+        : !BRANCH_RE.test(options.branch)
         ? Effect.fail(fail(`${JSON.stringify(options.branch)} is not a branch name`))
         : NAME_RE.test(name)
         ? sharing
@@ -801,7 +971,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     /** Tell the plugins a sandbox is up on this machine (its way in, pairing, host lists).
      * `networkOnly`: only the network plugin, for a sandbox that isn't added to apps. */
     const introduce = (sandbox: Sandbox, instance: ProviderInstance, options: { pair: boolean; open: boolean }, firstBoot = false, networkOnly = false) =>
-      eachSoft("introducing the sandbox", (p) => (!networkOnly || p.kind === "network") && p.ready ? lift(p.id, () => p.ready!(wctx(p, sandbox, { firstBoot }), handle(instance), options)) : undefined)
+      Effect.gen(function* () {
+        const takes = (p: SandboxPlugin) => !networkOnly || p.kind === "network"
+        // Letting the person in takes the profile's credentials: here, unless a control plane has
+        // them (it did this when it was asked to bring the sandbox up).
+        if (!control) yield* eachSoft("letting you in", (p) => (takes(p) && p.admit ? lift(p.id, () => p.admit!(wctx(p, sandbox, { firstBoot }), handle(instance))) : undefined))
+        // This machine's half: never a control plane's, which is nobody's machine.
+        if (!acting) yield* eachSoft("introducing the sandbox", (p) => (takes(p) && p.ready ? lift(p.id, () => p.ready!(wctx(p, sandbox, { firstBoot }), handle(instance), options)) : undefined))
+      })
 
     const pair = (name: string, options: { open?: boolean } = {}) =>
       Effect.gen(function* () {
@@ -810,7 +987,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         yield* introduce(sandbox, instance, { pair: true, open: options.open ?? true })
       })
 
-    const sleep = (name: string, reason = ""): Effect.Effect<void, SbxError> => sharing.exclusive(name, "putting to sleep", sleeping(name, reason)).pipe(Effect.asVoid)
+    const sleep = (name: string, reason = ""): Effect.Effect<void, SbxError> =>
+      control
+        ? Effect.gen(function* () {
+            if ((yield* ask(["sleep", name])) !== 0) return yield* fail(`${profile.name}'s control plane did not put ${name} to sleep: what it said is above`)
+            yield* sharing.refresh(name)
+          })
+        : sharing.exclusive(name, "putting to sleep", sleeping(name, reason)).pipe(Effect.asVoid)
 
     const sleeping = (name: string, reason: string) =>
       Effect.gen(function* () {
@@ -856,7 +1039,16 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       })
 
     const rm = (name: string, options: { keepSnapshot?: boolean; force?: boolean } = {}): Effect.Effect<void, SbxError> =>
-      sharing.exclusive(name, "removing", removing(name, options)).pipe(Effect.asVoid)
+      control
+        ? Effect.gen(function* () {
+            // As this machine has it now: what it set up for the sandbox goes once the sandbox has.
+            const sandbox = yield* need(name)
+            const exit = yield* ask(["rm", name, ...(options.force ? ["--force"] : []), ...(options.keepSnapshot ? ["--keep-snapshot"] : [])])
+            if (exit !== 0) return yield* fail(`${profile.name}'s control plane did not remove ${name}: what it said is above`)
+            yield* eachSoft("cleaning up", (p) => (p.removed ? lift(p.id, () => p.removed!(wctx(p, sandbox))) : undefined))
+            store.delete(name)
+          })
+        : sharing.exclusive(name, "removing", removing(name, options)).pipe(Effect.asVoid)
 
     const removing = (name: string, options: { keepSnapshot?: boolean; force?: boolean }) =>
       Effect.gen(function* () {
@@ -881,7 +1073,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         yield* sharing.holding(name)
         if (!options.keepSnapshot) {
           for (const snapshot of [sandbox.snapshotId, ...sandbox.snapshotHistory]) {
-            if (snapshot) yield* provider.deleteSnapshot(snapshot).pipe(Effect.catch((e) => Effect.sync(() => say(`could not delete snapshot ${snapshot}: ${e.message}`))))
+            if (snapshot && !snapshotUsedElsewhere(name, snapshot)) {
+              yield* provider.deleteSnapshot(snapshot).pipe(Effect.catch((e) => Effect.sync(() => say(`could not delete snapshot ${snapshot}: ${e.message}`))))
+            }
           }
         }
         yield* discardLeftovers(name)
@@ -890,8 +1084,90 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         say(`removed ${name}`)
       })
 
+    /** Take a live filesystem snapshot without stopping the sandbox. */
+    const snapshot = (name: string): Effect.Effect<{ readonly sandbox: string; readonly snapshotId: string; readonly history: ReadonlyArray<string> }, SbxError> =>
+      sharing
+        .exclusive(
+          name,
+          "snapshotting",
+          Effect.gen(function* () {
+            const sandbox = yield* need(name)
+            const instance = yield* needAwake(sandbox)
+            if (!provider.capabilities.has("snapshots")) {
+              return yield* fail(`the ${provider.name} provider does not support snapshots`)
+            }
+            const t0 = Date.now()
+            const snapshotId = yield* instance.snapshot
+            const older = keep(sandbox, snapshotId)
+            yield* prune(name, older)
+            say(`snapshotted ${name} (${snapshotId}, ${Math.round((Date.now() - t0) / 1000)}s)`)
+            return { sandbox: name, snapshotId, history: [...(store.get(name)?.snapshotHistory ?? [])] }
+          }),
+        )
+        .pipe(Effect.map((v) => v!))
+
+    /** Read known snapshots for a sandbox without modifying provider state. */
+    const snapshots = (name: string): Effect.Effect<{ readonly sandbox: string; readonly current: string | null; readonly history: ReadonlyArray<string> }, SbxError> =>
+      Effect.gen(function* () {
+        if (!store.get(name)) yield* sync
+        const sandbox = yield* need(name)
+        return { sandbox: name, current: sandbox.snapshotId, history: [...sandbox.snapshotHistory] }
+      })
+
+    /** Roll a sandbox back to `snapshotId` (default: its current `snapshotId`), terminating any
+     * running instance without snapshotting it and waking from the chosen snapshot unless `wake: false`. */
+    const restore = (
+      name: string,
+      options: { readonly snapshotId?: string; readonly wake?: boolean; readonly waitSetup?: boolean } = {},
+    ): Effect.Effect<{ readonly sandbox: string; readonly snapshotId: string; readonly status: Sandbox["status"] }, SbxError> =>
+      sharing
+        .exclusive(
+          name,
+          "restoring",
+          Effect.gen(function* () {
+            if (options.snapshotId !== undefined && !options.snapshotId.trim()) {
+              return yield* fail("snapshot id must not be empty")
+            }
+            let sandbox = yield* need(name)
+            if (provider.name === "nitro" || provider.name === "exe") {
+              return yield* fail(`${provider.name} keeps one disk per sandbox and cannot roll back to an earlier filesystem snapshot`)
+            }
+            const target = options.snapshotId ?? sandbox.snapshotId
+            if (!target) return yield* fail(`${name} has no snapshot to restore`)
+            const instance = yield* running(sandbox)
+            if (instance) {
+              if (instance.destroy) {
+                return yield* fail(`${provider.name} keeps one disk per sandbox and cannot roll back to an earlier filesystem snapshot`)
+              }
+              const part = partOf(sandbox)
+              yield* eachSoft("before sleep", (p) => (part(p) && p.beforeSleep ? lift(p.id, () => p.beforeSleep!(wctx(p, sandbox), handle(instance))) : undefined))
+              yield* sharing.holding(name)
+              yield* instance.terminate
+              notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), instance.id] })
+              store.update(name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
+            } else if (sandbox.status === "awake") {
+              if (sandbox.instanceId) {
+                notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), sandbox.instanceId] })
+              }
+              store.update(name, { status: "asleep", instanceId: null })
+            }
+            sandbox = store.get(name)!
+            const history = [
+              ...(sandbox.snapshotId && sandbox.snapshotId !== target ? [sandbox.snapshotId] : []),
+              ...sandbox.snapshotHistory.filter((s) => s !== target && s !== sandbox.snapshotId),
+            ]
+            store.update(name, { snapshotId: target, snapshotHistory: history })
+            say(`restored ${name} to snapshot ${target}`)
+            if (options.wake !== false) {
+              yield* waking(name, { open: false, pair: false, ...(options.waitSetup ? { waitSetup: true } : {}) })
+            }
+            return { sandbox: name, snapshotId: target, status: store.get(name)!.status }
+          }),
+        )
+        .pipe(Effect.map((v) => v!))
+
     /** Upload the current setup scripts to a running sandbox and run them now. */
-    const setup = (name: string) =>
+    const runSetup = (name: string): Effect.Effect<{ readonly code: number; readonly log: string }, SbxError> =>
       Effect.gen(function* () {
         const sandbox = yield* need(name)
         const instance = yield* needAwake(sandbox)
@@ -906,25 +1182,55 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           return yield* fail(`no setup script applies to ${name}: ${own}create your own ${profile.dir}/setup.sh (every sandbox) or ${profile.dir}/repos/${repo}/setup.sh (that repo)`)
         }
         const log = yield* instance.exec(`awk '/^===== sbx setup/{buf=""} {buf=buf $0 "\\n"} END{printf "%s", buf}' /var/log/sbx-setup.log`)
-        console.log(log.stdout.trimEnd())
         say(`setup on ${name} ${result.code === 0 ? "succeeded" : `failed (exit ${result.code})`}; full log: /var/log/sbx-setup.log`)
-        return result.code
+        return { code: result.code, log: log.stdout.trimEnd() }
+      })
+
+    const setup = (name: string) =>
+      Effect.gen(function* () {
+        const res = yield* runSetup(name)
+        console.log(res.log)
+        return res.code
+      })
+
+    const readLogs = (name: string, lines: number): Effect.Effect<string, SbxError> =>
+      Effect.gen(function* () {
+        const instance = yield* needAwake(yield* need(name))
+        const n = Math.max(1, Math.floor(lines))
+        const out = yield* instance.exec(
+          `tail -n ${n} /var/log/sbx-boot.log; echo '--- t3'; tail -n ${n} /var/log/t3.log 2>/dev/null; echo '--- tailscaled'; tail -n 20 /var/log/tailscaled.log 2>/dev/null; echo '--- sleep'; tail -n 20 /var/log/sbx-sleep.log 2>/dev/null`,
+        )
+        return out.stdout
       })
 
     const logs = (name: string, lines: number) =>
       Effect.gen(function* () {
-        const instance = yield* needAwake(yield* need(name))
-        const out = yield* instance.exec(
-          `tail -n ${lines} /var/log/sbx-boot.log; echo '--- t3'; tail -n ${lines} /var/log/t3.log 2>/dev/null; echo '--- tailscaled'; tail -n 20 /var/log/tailscaled.log 2>/dev/null; echo '--- sleep'; tail -n 20 /var/log/sbx-sleep.log 2>/dev/null`,
-        )
-        console.log(out.stdout)
+        console.log(yield* readLogs(name, lines))
       })
 
-    const run = (name: string, command: string) =>
+    const exec = (name: string, command: string, options: ExecOptions = {}): Effect.Effect<ExecResult, SbxError> =>
       Effect.gen(function* () {
         const instance = yield* needAwake(yield* need(name))
-        const out = yield* instance.exec(command, { timeoutSeconds: 600 })
-        process.stdout.write(out.stdout)
+        const full = options.cwd !== undefined ? `cd ${sq(options.cwd)} || exit $?\n${command}` : command
+        return yield* instance.exec(full, {
+          timeoutSeconds: options.timeoutSeconds ?? 600,
+          ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+          ...(options.onStdout ? { onStdout: options.onStdout } : {}),
+        })
+      })
+
+    const run = (name: string, command: string, options: RunOptions = {}) =>
+      Effect.gen(function* () {
+        let streamed = false
+        const out = yield* exec(name, command, {
+          ...options,
+          onStdout: (chunk) => {
+            if (!chunk) return
+            streamed = true
+            process.stdout.write(chunk)
+          },
+        })
+        if (!streamed && out.stdout) process.stdout.write(out.stdout)
         process.stderr.write(out.stderr)
         return out.code
       })
@@ -943,6 +1249,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      * still being written stays awake until the next look.
      */
     const check = Effect.gen(function* () {
+      // Through a control plane, looking is the control plane's: this machine takes what it found.
+      // One that can't be asked (nobody signed in here, say) fails the check: what this machine
+      // last saw is then all there is, and whoever asked says so.
+      if (mirror) return yield* mirror.checked
       // A teammate may have woken a sandbox this machine never saw.
       yield* sync
       const awake = store.all().filter((s) => s.status === "awake" && s.profile === profile.name && !madeElsewhere(s))
@@ -1086,6 +1396,25 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         )
         .pipe(Effect.map((kept) => kept ?? null))
 
+    // ------------------------------------------------------------ tags (tags.ts)
+
+    /** Set tags on a sandbox and take others away; the rest stay. Resolves to all it has afterwards. */
+    const tag = (name: string, set: Tags, remove: ReadonlyArray<string>): Effect.Effect<Tags, SbxError> =>
+      sharing
+        .exclusive(
+          name,
+          "tagging",
+          Effect.gen(function* () {
+            yield* need(name)
+            const next = { ...tagsOf(notes(name).get().tags), ...set }
+            for (const key of remove) delete next[key]
+            if (Object.keys(next).length > MAX_TAGS) return yield* fail(`${name} would have ${Object.keys(next).length} tags; a sandbox has ${MAX_TAGS} at most`)
+            notes(name).set({ tags: next })
+            return tagsOf(next)
+          }),
+        )
+        .pipe(Effect.map((kept) => kept ?? {}))
+
     /** Where the last run of `wakeDue` for the profile is noted, for everyone to read. */
     const runKey = `cron/${profile.name}/${provider.name}`
     const lastRun: Effect.Effect<WakeRun | null, SbxError> = profile.state
@@ -1162,6 +1491,32 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         return outcomes
       })
 
+    /**
+     * What a person's machine asks of a running sandbox through a control plane, by the id of its
+     * instance (control/provider.ts): a command in it, whether it runs, where a port of it is
+     * published, a way in to a port. Refused for an instance that is not the sandbox's now.
+     */
+    const reach = (name: string, id: string) =>
+      Effect.gen(function* () {
+        const sandbox = yield* need(name)
+        const instance = yield* needAwake(sandbox)
+        if (instance.id !== id) return yield* fail(`${name} woke again since: it is no longer ${id}`)
+        return instance
+      })
+    const instance = (name: string, request: { readonly id: string; readonly action: string; readonly command?: string; readonly stdin?: string; readonly timeoutSeconds?: number; readonly port?: number; readonly metadata?: string }) =>
+      Effect.gen(function* () {
+        if (request.action === "alive") return { alive: (yield* running(yield* need(name)))?.id === request.id }
+        const found = yield* reach(name, request.id)
+        if (request.action === "exec") {
+          if (typeof request.command !== "string") return yield* fail("no command given")
+          const done = yield* found.exec(request.command, { ...(request.stdin !== undefined ? { stdin: request.stdin } : {}), ...(request.timeoutSeconds ? { timeoutSeconds: request.timeoutSeconds } : {}) })
+          return { code: done.code, stdout: done.stdout, stderr: done.stderr }
+        }
+        if (request.action === "tunnel") return { url: yield* found.tunnelUrl(Number(request.port)) }
+        if (request.action === "connect") return yield* found.connectToken(Number(request.port), request.metadata ?? "{}")
+        return yield* fail(`nothing is called ${JSON.stringify(request.action)}`)
+      })
+
     /** What a plugin's command gets (see CommandContext). */
     const commandContext = (plugin: SandboxPlugin): CommandContext => ({
       ...pctx,
@@ -1171,7 +1526,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             let sandbox = yield* need(name)
             let instance = yield* running(sandbox)
             if (!instance) {
-              if (!options.wake) return null
+              if (!options.wake) {
+                if (sandbox.status === "awake") {
+                  yield* Effect.ignore(sharing.exclusive(sandbox.name, "checking on", settle(sandbox, 0), { skipIfBusy: true }))
+                }
+                return null
+              }
               // Whatever the wake prints is for people; this command's output may be a byte stream.
               const log = console.log
               console.log = (...args: unknown[]) => console.error(...args)
@@ -1179,6 +1539,15 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               sandbox = store.get(name)!
               instance = yield* running(sandbox)
               if (!instance) return yield* fail(`${name} did not stay awake`)
+            } else if (options.admit) {
+              if (!control) {
+                const awake = instance
+                yield* eachSoft("letting you in", (p) => (p.admit ? lift(p.id, () => p.admit!(wctx(p, sandbox, {}), handle(awake))) : undefined))
+              } else if (store.local(name, "core").get().admitted !== instance.id) {
+                // Someone else woke it: the control plane lets this person in, once for each time it wakes.
+                yield* asked(name, { open: false, unattended: true })
+                sandbox = store.get(name)!
+              }
             }
             return { ctx: wctx(plugin, sandbox), instance: handle(instance) }
           }),
@@ -1216,7 +1585,22 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ),
     })
 
-    return { profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, setup, logs, run, inspect, check, activity, plan, doctor, finish, sync, schedule, wakeDue, lastRun }
+    return {
+      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, snapshot, snapshots, restore, setup, runSetup, logs, readLogs, exec, run, inspect, check, activity, plan, doctor, finish, sync, schedule, tag, wakeDue, lastRun,
+      instance,
+      /**
+       * Whether whoever this engine acts for may keep the provider secret `name`. On a control
+       * plane (served.ts): a secret that is their own, by the names plugins declare for a person
+       * and the names under `p.<account>.`; anything else only as one of the profile's admins.
+       * Anywhere else it is their own machine, with the profile's credentials: anything.
+       */
+      mayKeep: (name: string): boolean =>
+        !acting || process.env.SBX_PERSON_ADMIN === "1" || name.startsWith(ownSecret(account(), "")) || (registry.personSecrets ?? []).some((of) => of(account()) === name),
+      /** Bring this machine's copy of one sandbox up to date. */
+      refresh: (name: string) => sharing.refresh(name),
+      /** What the provider is, for a machine that reaches it through a control plane. */
+      facts: { name: provider.name, description: provider.description, app: provider.app, capabilities: [...provider.capabilities].sort(), lifetimeLimit: provider.lifetimeLimit !== false },
+    }
   })
 
 export type Engine = Effect.Success<ReturnType<typeof makeEngine>>

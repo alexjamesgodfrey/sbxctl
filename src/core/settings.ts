@@ -32,6 +32,20 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "cron.region": "the AWS region it signs in to; \"\" is [secrets] region when the secret provider is AWS",
   "cron.secret": "a secret at the cron's own provider (a Modal secret) whose keys it gets in its environment, for whatever else it needs to sign in with",
 
+  "control.url": "where the profile's control plane is: an `sbx serve` that runs where the profile's credentials are (https://..., or http://127.0.0.1:PORT on this machine). With it a person's machine needs none of those credentials, only a sign-in there (`sbx login`): the control plane makes, wakes and removes sandboxes, and this machine keeps its own half. \"\": none, and each machine uses the provider itself. Not used on the control plane itself, or with SBX_CONTROL=off",
+
+  "auth.provider": "who may use the profile through a control plane, and how they sign in: \"oidc\" (any OpenID Connect issuer). \"\": nobody but whoever runs `sbx serve`, on that machine",
+  "auth.issuer": "for \"oidc\": the issuer's address, as its tokens name it; its configuration is read from <issuer>/.well-known/openid-configuration",
+  "auth.client_id": "for \"oidc\": the public client people sign in to with a device code. Their tokens are made out to it, and no other client's are taken",
+  "auth.audience": "for \"oidc\": also take an access token that is for this audience; \"\": only the ID token of client_id",
+  "auth.scopes": "for \"oidc\": the scopes a sign-in asks for; [] is openid, email, profile and offline_access",
+  "auth.allow": "who may use the profile, by the email the issuer verified. An issuer signs in anyone it knows: this list, allow_domain and admins are who the profile takes",
+  "auth.allow_domain": "and everyone whose email is at this domain, e.g. \"example.com\"",
+  "auth.admins": "who of them may also change what is the team's: a provider secret that is not a person's own",
+  "auth.people": "a person's name in sandboxes by their email, [auth.people] \"ada.l@example.com\" = \"ada\", where what stands before the @ is not it",
+  "auth.also": "other issuers whose tokens are taken for the same people, [[auth.also]] issuer = \"https://...\" with client_id or audience (what its tokens are made out to) and an optional [auth.also.require]: an app that signs its people in elsewhere. `sbx login` signs in at the first issuer",
+  "auth.require": "claims a sign-in must carry, [auth.require] NAME = \"VALUE\": the token has that value there, or a list with it",
+
   "modal.profile": "Modal credentials: a profile in ~/.modal.toml. This or secret makes Modal a provider of the profile: the one its sandboxes run on, or with a section for another as well, one of those a sandbox can be made on (see provider)",
   "modal.secret": "Modal credentials for a team: a secret of the profile's secret provider ([secrets]) with the fields token_id and token_secret, read with each person's own sign-in there",
   "modal.workspace": "the Modal workspace's name, for people; nothing is looked up with it",
@@ -59,8 +73,9 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "nitro.platform": "what images are built for and the nodes they run on: \"linux/arm64\" (the setup's nodes) or \"linux/amd64\"",
   "nitro.kubeconfig": "a kubeconfig file to reach the cluster with, as it is; \"\" lets sbx sign in with the AWS credential",
   "nitro.kube_context": "the context of that kubeconfig to use; \"\" is its current one",
+  "nitro.reserve": "`sbx reserve`: how many sandboxes' worth of room on the cluster the profile's people may hold ahead of time, in all, so that a batch of new sandboxes starts in seconds instead of each waiting two minutes for a node and its image. Held room costs what its nodes cost until it ends. 0, the default: none, and the profile has no `sbx reserve`",
 
-  "sandbox.t3_version": "the T3 server in sandboxes: \"auto\" matches the T3 desktop app on this machine, or an exact npm version of t3",
+  "sandbox.t3_version": "the T3 server in sandboxes: \"auto\" matches the T3 desktop app on this machine, or an exact release version of t3",
   "sandbox.cpu": "CPUs of a sandbox",
   "sandbox.memory": "memory of a sandbox, in MiB",
   "sandbox.timeout_hours": "the provider's lifetime limit: how long a sandbox stays awake at a stretch (Modal; exe.dev has none)",
@@ -114,10 +129,15 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "editor.lazygit_version": "the lazygit release installed",
   "editor.nvim_config": "your Neovim config on this machine, copied in on every boot",
 
+  "s3.enabled": "S3 Connect: each sandbox's T3 server is linked to its maker's S3 Code account, so that it shows up on their phone and other devices with nothing paired; needs [t3]. It links where the profile's credentials are: on its control plane",
+  "s3.relay_url": "the S3 Connect relay's https address",
+  "s3.secret": "the provider secret with the relay's link secret, as the field S3_LINK_SECRET (a team secret: `sbx secret set NAME --team`)",
+  "s3.accounts": "a person's S3 Code account by their name in sandboxes, [s3.accounts] ada = \"ada@example.com\", where it is not the email they signed in to the control plane with",
   "t3.enabled": "a T3 server in sandboxes",
   "t3.app": "false: leave T3 Code on this machine alone (no pairing); sandboxes keep their T3 server (yours, per machine)",
   "t3.auto_pair": "open the pairing link in T3 Code when a sandbox is made; false only prints it (yours, per machine)",
   "t3.auto_confirm": "click Confirm in T3 Code's pairing prompt through macOS accessibility (yours, per machine)",
+  "t3.strip_client": "drop T3's bundled web UI assets from the sandbox image (~163 MB smaller, for T3 Desktop only; browser access to T3 stops working)",
 
   "repo.<repo>.panes": "per repo (its directory name under /work): terminals started on every boot, [{ label = \"dev\", command = \"./dev.sh\" }]",
 
@@ -156,11 +176,12 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "codex_app.enabled": "the Codex desktop app on this machine gets each sandbox as a remote connection, its repos as project folders; needs [ssh] and [codex] (yours, per machine)",
 
-  "knowledge.backend": "where the profile keeps what should outlast its sandboxes, by repo and by person: \"local\" (a directory on this machine) or \"s3\" (a bucket a team shares)",
+  "knowledge.backend": "where the profile keeps what should outlast its sandboxes, by repo and by person: \"local\" (a directory on this machine), \"s3\" (a bucket a team shares) or \"modal\" (a Modal Volume v2 in the profile's Modal workspace)",
   "knowledge.path": "for \"local\": the directory; \"\" is knowledge in sbx's state directory (yours, per machine)",
   "knowledge.bucket": "for \"s3\": the bucket (made once by infra/knowledge)",
   "knowledge.region": "for \"s3\": the bucket's region",
   "knowledge.aws_profile": "for \"s3\": the AWS sign-in to reach it with, for this profile only; \"\" is your aws_profile (`sbx config aws-profile NAME`), else the aws CLI's default sign-in (yours, per machine)",
+  "knowledge.volume": "for \"modal\": the Modal Volume's name (created as a Volume v2 on first use, in the workspace and environment of [modal])",
   "knowledge.person": "who you are in the knowledge store; \"\" is the GitHub name `gh` is signed in with, else this machine's account (yours, per machine)",
 
   "sessions.enabled": "the agents' sessions (T3's threads, Claude Code's, Codex's, OpenCode's, Antigravity's) are kept in the knowledge store when a sandbox sleeps and wakes, to list, search, read and restore: `sbx sessions ls`",

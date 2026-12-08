@@ -106,7 +106,7 @@ The built-in ones:
 | opencode | harness | [OpenCode](#opencode), with model providers of yours whose keys are added at the egress | `[opencode] enabled = true`, `model`, `providers` | `opencode({ model, providers })` | with a provider secret: `egress.headerInjection`, `secrets` |
 | mcp | tool | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
 | browse | tool | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
-| sessions | tool | the agents' [sessions](#sessions) are kept in the profile's knowledge store, to list, search and read after the sandbox is gone | `[sessions] enabled = true`, `in_sandbox`, `[knowledge] backend`, `bucket` | `sessions({ store })` | |
+| sessions | tool | the agents' [sessions](#sessions) are kept in the profile's knowledge store, to list, search and read after the sandbox is gone | `[sessions] enabled = true`, `in_sandbox`, `[knowledge] backend`, `bucket`, `volume` | `sessions({ store })` | |
 | image | tool | [images built once](#images-built-ahead-of-time): a base image of your own, and an image with the repo cloned and its setup run, for new sandboxes to start from | `[image] enabled = true`, `base`, `prebuilt` | `image({ base, prebuilt })` | for `sbx image build` and `bake`: `images` |
 | coauthors | tool | a commit made by the sandbox's shared account [names the people connected](#co-authors) at that moment, in `Co-authored-by:` trailers | `[coauthors] enabled = true` | `coauthors()` | the ssh network |
 | cache | tool | [a cache that outlives sandboxes](#the-cache): a volume that keeps what package managers downloaded and bare mirrors of the repos, each person's sandboxes in a part of their own | `[cache] enabled = true`, `volume`, `mount_path`, `git_mirrors`, `pkg_caches` | `cache({…})` | `volumes` |
@@ -259,6 +259,11 @@ A profile has one network, switched on by its section: how people reach its sand
   - **A host per sandbox**, `sbx-<name>`, in its own ssh config, included from `~/.ssh/config`. Its
     ProxyCommand mints the token and wakes the sandbox if it is asleep, so `ssh sbx-api`, editors (VS
     Code, Cursor, Zed) and `sbx ssh api` just work.
+  - **A host that never wakes it**, `sbx-<name>.nowake`: the same sandbox, but a connection to it
+    fails at once (exit 255) while the sandbox sleeps, instead of waking it. For anything that
+    connects again by itself, an app, a script or a monitor, which would otherwise keep every
+    sandbox it knows awake. `sbx ssh api --no-wake` is the same from sbx, and `SBX_SSH_NO_WAKE=1`
+    in the environment of `ssh` makes any connection to `sbx-<name>` one that never wakes.
   - **An account in the sandbox** for each person, named after them (`SBX_USER`, else their login),
     with their key, their git name and email, and sudo. Accounts say who did what; they don't keep
     people apart. Everyone in the sandbox's `sbx` group can work in `/work`, whoever made a file
@@ -541,6 +546,90 @@ is refused with what to write instead.
 sbx rewrites an entry nobody has touched for two days, and a machine that finds a sandbox of its own copy
 missing from the store puts it back: only `sbx rm` forgets a sandbox.
 
+### A control plane
+
+Sharing a profile as above gives everyone the same sandboxes, and with them the same cloud account:
+each person signs in to the provider themselves, and so could read every secret kept there, each
+other's GitHub tokens among them. A **control plane** takes that away. It is an `sbx` that runs
+where the team's credentials are (`sbx serve`), and people's machines hold only a sign-in to it:
+
+```
+your machine:  sbx up api          the control plane:  sbx up api, as you, with the profile's provider
+               ssh sbx-api                             a way in to api's ssh, for you
+               T3, Rex, your ports                     (nothing: that is your machine's half)
+```
+
+```toml
+# .sbxctl/config.toml, the same file on your machine and on the control plane
+[profiles.app.control]
+url = "https://sbx.example.com"       # where it is
+
+[profiles.app.auth]                   # who may use it, and how they sign in: read by the control plane
+provider = "oidc"
+issuer = "https://auth.example.com"   # your company's sign-in: any OpenID Connect issuer
+client_id = "sbx"                     # a public client there, with the device authorization grant
+allow_domain = "example.com"          # and/or: allow = ["ada@example.com"]
+admins = ["ada@example.com"]          # who may also keep what is the team's
+```
+
+```
+$ sbx login
+sbx: to sign in, open https://auth.example.com/device?user_code=WDJB-MJHT
+sbx: signed in to https://sbx.example.com as ada (ada@example.com)
+$ sbx up api                          # as before; no AWS, no Modal token, no kubectl on this machine
+$ ssh sbx-api                         # your own key, as before
+```
+
+What changes with it:
+
+- **A person needs nothing of the provider.** The control plane makes, wakes, puts to sleep and
+  removes sandboxes with the profile as it has it. A person's machine keeps its own half: its ssh
+  host entry and key, its forwards, T3 Code and Rex. `sbx ls`, `sbx up`, `sbx sleep` and `sbx rm`
+  work as they did; `inspect`, `activity`, `logs`, `run`, `setup`, `plan`, `wake`, `tag` and
+  `doctor` run on the control plane and print here.
+- **Who you are is who signed in.** Your name in sandboxes is what stands before the `@` of your
+  email (`[auth.people]` says otherwise for someone: `"ada.l@example.com" = "ada"`), whatever your
+  machine calls you. An issuer signs in anyone it knows: who may use the profile is `allow`,
+  `allow_domain` and `admins`, read by the control plane.
+- **Secrets are kept where only the control plane reads them.** A person keeps the ones that are
+  theirs: what a plugin keeps for each person (your GitHub token, with `[github] per_person`), and
+  any under `p.<your name>.`. What is the team's (`sbx secret github`, `sbx secret openai`) only an
+  admin keeps. Nobody reads a secret back, and the sidecar that holds them at a sandbox's edge is
+  not reachable from a person's machine. Inside one sandbox people are still not kept apart: use
+  separate sandboxes for that.
+- **ssh goes where the provider's way in is.** `ssh sbx-api` asks the control plane for a way in. On
+  Modal and exe.dev that is a token for the provider's own proxy, and the connection goes there
+  straight from your machine. On AWS Nitro there is no such proxy, so the control plane carries the
+  connection itself. Either way it is ssh end to end, with your key: the control plane cannot read
+  it.
+- Not through a control plane yet: `sbx preview BRANCH` (use `sbx up NAME --branch B`), and what
+  sets up the team's cloud account (`sbx state setup`, `sbx cron setup`, `sbx init`), which whoever
+  holds the credentials does where they are: `SBX_CONTROL=off sbx ...` uses the profile without its
+  control plane.
+
+**Running one.** `sbx serve --host 0.0.0.0 --port 8321`, on a machine that is always on and has the
+profile's configuration and what its provider signs in with, behind HTTPS. Only profiles with
+`[auth]` are served to other machines. It adds nothing of its own: a request is one sbx command, run
+as a process of its own as the person who signed in, and answered with what it printed, so the
+control plane always does exactly what that sbx does. [infra/control](infra/control/README.md) is the
+recommended setup on AWS (one small EC2 instance behind CloudFront); nothing in it is about one
+provider, and a profile whose sandboxes run on Modal needs none of the rest of AWS.
+
+**For programs.** `sbx serve` without `[auth]`, on loopback (the default), is the same thing for
+your own machine: whoever reaches it is you, and every command runs as you would run it. An app
+drives sbx through it without spawning it:
+
+| | |
+| --- | --- |
+| `GET /v1` | what it is, the profiles it serves, how to sign in |
+| `GET /v1/commands` | every command, with its options and where it runs |
+| `POST /v1/call` | one command, answered at its end: `{ "command": "up", "args": ["api"], "options": { "repo": "acme/app", "json": true } }` (or `"argv": [...]`) gives `{ exit, stdout, stderr, document }`, `document` being what `--json` printed |
+| `POST /v1/run` | the same, answered as it runs: a line of JSON for each piece it prints (`{"out": ...}`, `{"err": ...}`) and one for how it ended (`{"exit": 0}`) |
+| `POST /v1/connect`, `POST /v1/secret`, `GET /v1/me` | a way in to a port of a running sandbox; keep or look for a provider secret; who you are |
+
+A request to a team's control plane carries the issuer's ID token as `Authorization: Bearer`
+(`SBX_TOKEN` gives `sbx` one in place of `sbx login`, for a script).
+
 ### Published ports
 
 `ports` are what people open from outside a sandbox: a dev server, a preview.
@@ -606,10 +695,11 @@ starts a new one from the latest snapshot.
 
 | command | what happens |
 | --- | --- |
-| `sbx up NAME [-p P] [--repo URL] [--branch B] [--provider X]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app. `--provider`: which of the profile's [providers](#providers) it is made on, for a profile with several |
+| `sbx up NAME [-p P] [--repo URL] [--branch B] [--provider X] [--tag KEY=VALUE] [--wait-setup]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app. `--provider`: which of the profile's [providers](#providers) it is made on, for a profile with several. `--tag` (as often as needed): a tag to set on it, as `sbx tag` does. `--wait-setup`: wait for setup scripts to finish (and fail if one exits non-zero) |
 | `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for its previous instance to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
 | `sbx sleep NAME` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s) |
 | `sbx wake NAME [--cron "…"] [--at TIME] [--tz ZONE] [--off] [--json]` | when it [wakes by itself](#scheduled-wakes): on a cron line, once at a time, or (`--off`) never. Without those: its schedule; without NAME: every schedule. `sbx wake --due` wakes what is due now, and is what a cron runs every minute |
+| `sbx tag NAME [KEY=VALUE...] [--rm KEY] [--json]` | note something on it as tags: any keys, any values (`sbx tag api team=search ticket=ENG-812`). Sets the ones given, takes away each `--rm KEY` and leaves the rest; without either, prints its tags. `sbx ls` shows them, `sbx ls --json` has them as `tags`, and `sbx ls --tag team=search` (or `--tag team`, for any value) lists only the sandboxes that have it. In a [shared profile](#shared-sandboxes) they are kept with the sandbox, for everyone |
 | `sbx cron setup\|status\|rm [--json]` | the profile's [cron provider](#scheduled-wakes): what runs `sbx wake --due` every minute with nobody's machine on |
 | `sbx activity NAME [--json]` | what is in use in a running sandbox (each agent, T3, each terminal) and whether it would sleep now |
 | `sbx inspect NAME [--json]` | what runs in a running sandbox: the boot's state, the last setup run, T3's threads, Docker containers (the TUI's `i`) |
@@ -618,11 +708,14 @@ starts a new one from the latest snapshot.
 | `sbx state setup [--json]` | make the store a [shared](#state-providers) profile keeps its sandboxes in, once: by someone allowed to |
 | `sbx trust [--base PROFILE] [--revoke]` | use the [config of the repo](#in-a-repo-one-sandbox-definition-for-everyone) you are in on this machine |
 | `sbx doorman [--port N]` | serve links that wake a sandbox when opened and send the browser on to it (see [Previews](#previews)) |
+| `sbx secret set NAME [--team]`, `sbx secret has NAME [--team]` | keep a secret of your own with the profile's provider (`KEY=VALUE` lines on stdin), or with `--team` one for everyone; say whether it is kept. A setting names yours `p.{person}.NAME`: in each sandbox, the secret of whoever made it |
+| `sbx login [URL] [--token-stdin] [--no-open]`, `sbx logout [URL]`, `sbx whoami [URL]` | sign in to a profile's [control plane](#a-control-plane), forget the sign-in, say who it takes you to be |
+| `sbx serve [--host H] [--port N]` | sbx's commands over HTTP: for programs on this machine, or as a team's [control plane](#a-control-plane) |
 | `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the sandbox is asleep (`--force` to override); copies transcripts, deletes its running instance, its snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
 | `sbx ls [--local] [--json]` | every sandbox of every profile: profile, status, since when, who made it, repo, and which provider it is on once a profile has several. Reads the state provider of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
 | `sbx pair NAME [--no-open]` | add it to this machine's apps again: T3 Code's pairing, Rex.app's host list. A teammate runs this (or `sbx up NAME`) to get a shared sandbox into their own apps |
 | `sbx logs NAME [-n LINES]` | the boot log (with the time each boot step took), T3's and tailscaled's |
-| `sbx run NAME -- COMMAND…` | run a command in a sandbox; a single quoted argument is run as a shell command line |
+| `sbx run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND…` | run a command in a sandbox, streaming stdout; a single quoted argument is run as a shell command line |
 | `sbx setup NAME` | upload the setup scripts as they are now and run them |
 | `sbx plan NAME [-p P] [--repo URL] [--provider X] [--json]` | what the sandbox would be made of. Creates and mints nothing; works for names that don't exist yet |
 | `sbx tui` | a [terminal UI](#terminal-ui) over these commands |
@@ -695,7 +788,7 @@ stays awake: in use (t3)
 | `claude`, `codex`, `opencode` | the agent writes to a session's transcript (OpenCode: its database), whoever started it (T3, a terminal, a script) |
 | `antigravity` | it writes to a conversation, in T3 or at a terminal |
 | `t3` | a thread is running or has background tasks; otherwise, when a thread last changed |
-| `pane:<label>` | that Rex pane is typed into or prints something: an agent working in it, a dev server logging requests |
+| `pane:<label>` | that Rex pane is typed into or prints something: an agent working in it, a dev server logging requests. The editor's pane (`pane:nvim`) only when it is typed into: an editor redraws by itself |
 | `tty:<N>` | the same for any other terminal (T3's, tmux) |
 | `load` | with `load` set: the 5-minute load average is at least that |
 | your own names | with `keep_awake`: your command exits 0 |
@@ -805,11 +898,11 @@ machine only, and only that machine's own cron can act on their schedules.
 type, shown before it runs, and its output streams into a run screen.
 
 - **Sandboxes** (home): grouped by profile, each with its status, and the details of the selected one
-  beside the list. `/` filters by name, profile or repo; `enter` opens one; `i` reads what runs in an
+  beside the list. `/` filters by name, profile, repo or tag; `enter` opens one; `i` reads what runs in an
   awake sandbox (boot state, the last setup run, T3 threads, Docker containers).
 - **Actions:** `w` wake, `s` sleep, `p` connect this machine's apps again, `t` run the setup scripts, `l` logs, `a` plan,
-  `x` remove (you type the name to confirm; `f` removes anyway once `sbx` refused), `n` new sandbox
-  (its name, profile, repo and branch, and in a profile with several providers, which one it is made on).
+  `m` tags (set some as `KEY=VALUE`, take some away as `-KEY`), `x` remove (you type the name to confirm; `f` removes anyway once `sbx` refused), `n` new sandbox
+  (its name, profile, repo, branch and tags, and in a profile with several providers, which one it is made on).
   A key acts only where it applies: a sleeping sandbox has no sleep.
 - **Profiles** (`tab`): the providers, plugins and sandboxes of each, and profiles that don't resolve with
   their error. `d` runs doctor.
@@ -847,6 +940,39 @@ on the machine is without it, and leaves it at that.
 The guide tells an agent, among other things, to pass `--no-open` (so that your T3 Code and Rex.app
 are left alone unless you asked), to put a sandbox back to sleep when it woke it, and to leave
 `sbx rm` and `sbx trust` to you.
+
+### From Python
+
+A Python 3.10+ SDK lives in [sdk/python](sdk/python/README.md) with zero third-party runtime
+dependencies. It talks to a persistent `sbx bridge --stdio` subprocess, so `sbxctl.config.ts`,
+all providers, secrets, and egress rules work as they do from the CLI:
+
+```python
+from sbxctl import Mount, Sandbox
+
+sbx = Sandbox(
+    profile="work",
+    reserve=4,
+    mounts=[Mount.from_local_dir("./evals", "/work/evals")],
+)
+
+@sbx.function(pool_size=4, discard_on_error=True)
+def run_eval(x: int) -> int:
+    return x * x
+
+with sbx.run():
+    print(run_eval.map([1, 2, 3, 4]))
+
+    # Or drive individual sandbox instances imperatively on the same client:
+    inst = sbx.up("dev")
+    print(inst.run("pytest -q", check=True).stdout)
+```
+
+It covers full sandbox lifecycle management (`up`, `spawn`, `sleep`, `wake`, `snapshot`,
+`restore`, `fork`, `rm` returning `SandboxInstance`), file and directory sync (`upload`,
+`upload_dir`, `download_dir`, `Mount`), snapshot checkpoints (`with inst.checkpoint():`), live
+streaming, AWS Nitro reservations (`reserve`), warm pools (`pool`), Modal-style remote Python
+functions (`@sbx.function` with `.remote()`, `.local()`, `.map()`, `.aio`), and `AsyncSandbox`.
 
 ## First boot
 
@@ -1025,9 +1151,10 @@ writing next to `sessions/`, with the same kind of index.
 | --- | --- |
 | `"local"` (the default) | a directory on this machine: `path`, or `knowledge/` in sbx's state directory |
 | `"s3"` | a bucket: `bucket`, `region`, and `aws_profile` when it isn't the sign-in you named for every profile (`sbx config aws-profile`). [infra/knowledge](infra/knowledge) makes the bucket and the policy with which everyone reads all of it and writes only under their own name. sbx keeps a copy on your machine and brings it up to date once per command, so listing and searching are fast |
+| `"modal"` | a Modal Volume v2 in `[modal]`'s workspace and environment: `volume` (default `"sbx-knowledge"`, created on first use). Reached through Modal's API with the profile's Modal credentials — nothing is mounted into sandboxes. sbx keeps a local copy keyed by each file's remote mtime and size, so listing and searching only download what changed |
 
 In `sbxctl.config.ts` anything that can `list`, `get` and `put` text by key can be a store
-(`KnowledgeStore`): `sessions({ store: s3Store({ bucket }) })`.
+(`KnowledgeStore`): `sessions({ store: s3Store({ bucket }) })` or `sessions({ store: modalVolumeStore({ volume: "sbx-knowledge", profile: "acme" }) })`.
 
 Search reads every transcript it is asked about: fine for hundreds of sessions, and due an index beyond
 that.
@@ -1359,6 +1486,23 @@ The T3 server in a sandbox is the version of the T3 desktop app on the broker ho
 (`[sandbox] t3_version = "auto"`, read from `~/.t3/bin/t3 --version`), installed again on the next wake
 after the app updates. Or pin an npm version of `t3`.
 
+## S3 Connect
+
+For S3 Code (a fork of T3 Code with its own Connect relay): `s3Connect({ relayUrl, accounts })` in a
+profile written as code links each new sandbox to its maker's S3 Connect account, so that it shows up on
+their phone and other devices with nothing paired or approved. It needs `t3()` in the profile.
+
+```ts
+s3Connect({ relayUrl: "https://relay.example.com", accounts: { ada: "ada@personal.example" } })
+```
+
+It links where the profile's credentials are (on a control plane, as the person who signed in to it),
+with the relay's service link secret, kept as the team secret `s3-connect` (field `S3_LINK_SECRET`).
+That secret can only link and unlink, and only for the accounts the relay lists. Nothing of it enters the
+sandbox. A sandbox stays linked across sleeps, and `sbx rm` unlinks it. `accounts` maps a person's name
+in sandboxes to their S3 account's email, where that is not the email they signed in to the control
+plane with.
+
 ## Rex
 
 Every sandbox also runs a [Rex](https://www.superlogical.com/rex) server, one for the sandbox, which
@@ -1404,8 +1548,8 @@ file when it next starts. `--no-open` leaves both alone.
 
 The app connects to the hosts it knows again by itself, when it starts and whenever a connection drops.
 By the sandbox's usual name, `sbx-<name>`, that would wake every sandbox it knows, and none would stay
-asleep. So the app gets a second name, `sbx-<name>.nowake`, which sbx adds to its ssh config for such a
-sandbox: the same host, but a connection to it never wakes the sandbox. A sandbox that sleeps drops out
+asleep. So the app gets the sandbox's second name, `sbx-<name>.nowake`: the same host, but a connection
+to it never wakes the sandbox. A sandbox that sleeps drops out
 of the app, and `sbx up NAME` brings it back. While it sleeps the app tries again every twenty seconds;
 sbx remembers for a few minutes that it found the sandbox asleep, so those tries ask nobody and cost
 nothing (one woken by a teammate is therefore back in your app within five minutes, or at once with
@@ -1446,7 +1590,9 @@ This relies on what version 26.1123 of the app reads, which an update could chan
 - **Antigravity**: the exception. sbx gives it nothing, and a person who signs in to it does so inside the
   sandbox, where that login then is ([Antigravity](#antigravity)).
 - **Anything else that takes a token in a header**: `[[egress.header]]` (`egressHeader({…})`) does for one
-  domain what the GitHub plugin does, from a Modal Secret you create. An [MCP server](#mcp-servers) with
+  domain what the GitHub plugin does, from a Modal Secret you create. One that is each person's own is
+  named for them: `secret = "p.{person}.linear"` is, in each sandbox, the secret its maker keeps with
+  `sbx secret set linear` (`printf 'LINEAR_API_KEY=%s\n' "$KEY" | sbx secret set linear`). An [MCP server](#mcp-servers) with
   a `secret` gets its headers the same way.
 - **The browser**: the relay's token and the browser's sessions stay on the machine that lends it. The
   sandbox has a socket and no token; sbx's proxy on that machine adds the token and passes on only
@@ -1783,7 +1929,7 @@ region = "us-west-2"
 
 | | On AWS Nitro |
 | --- | --- |
-| `sbx up` of a new sandbox | a pod on a new encrypted EBS volume, in about half a minute on the node the setup keeps on. Its image is built with Docker on this machine and pushed to ECR, once per image. When that node is full, the next sandbox waits a minute or two for another |
+| `sbx up` of a new sandbox | a pod on a new encrypted EBS volume, in about half a minute on the node the setup keeps on. Its image is built with Docker on this machine and pushed to ECR, once per image. When that node is full, the next sandbox waits a minute or two for another, unless room was [held ahead of time](#aws-nitro-sandboxes) (`sbx reserve`) |
 | `sbx sleep`, and a sandbox sleeping by itself | the pod is removed and the volume stays, in under ten seconds: a sleeping sandbox costs its volume |
 | `sbx up` of one that sleeps | a new pod on the same volume, in about twenty seconds |
 | `sbx rm` | the volume is removed, with everything else of the sandbox |
@@ -1804,6 +1950,33 @@ Credentials stay outside the sandbox the same way as on Modal:
 - **Secrets** are kept in the account, in Secrets Manager (`sbx/secret/…`).
 - **SSH**: a sandbox has no address on the internet, and the setup has no load balancer. `sbx ssh` and
   the forwarder go through `kubectl port-forward`, signed in to the cluster as you.
+
+**Holding room ahead of time.** When the nodes that are up are full, a new sandbox waits about two
+minutes: for a node to come, and for that node to pull the sandbox image. For a batch of sandboxes
+that should not each wait, a profile can hold room first. It is off unless the profile says how
+much may be held, in sandboxes:
+
+```toml
+[profiles.work.nitro]
+region = "us-west-2"
+reserve = 8                      # at most 8 sandboxes' worth of room held at once; 0, the default: none
+```
+
+```sh
+sbx reserve --count 6 --ttl 1h --wait     # nodes that are up and have the profile's image; prints the reservation's id
+sbx reserve ls                            # what is held, by whom, how much of it is ready, until when
+sbx up job-1                              # takes one slot's place, in about the time it takes on a free node
+sbx reserve rm ID                         # let it go before its time (--all: every one you made)
+```
+
+A slot is a pod that asks for what one sandbox and the pods next to it ask for, runs the profile's
+image and does nothing, at a priority below every sandbox's. So the cluster ends a slot to make
+room for a sandbox, whoever makes that sandbox, and `sbx up` does nothing different. Held room
+costs what its nodes cost, which is why it always has an end (`--ttl`, 30 minutes unless said, 12
+hours at most): the cluster ends a slot at its time whether or not your machine is still there.
+`--no-image` holds the nodes without the image. The setup has to have the priority class for it
+(the recommended one does, and `sbx doctor` says when a cluster lacks it). It is the nitro
+provider's own: no other provider has `sbx reserve`.
 
 The machine that runs sbx needs `aws`, `kubectl`, `docker` (to build images) and `openssl`. Images are
 built for `linux/arm64`, which an Apple Silicon machine does without emulation; `platform =
@@ -1916,7 +2089,9 @@ Run from a checkout with `bun src/cli.ts …` in place of `sbx`; `bunx tsc --noE
 
 ```
 src/cli.ts              the command line;  cli-main.ts  the commands themselves
+src/bridge.ts           persistent stdio JSON-RPC 2.0 server (`sbx bridge --stdio`)
 src/commands.ts         every command, as data: the help, `sbx commands` and the tests come from it
+sdk/python/             Python SDK (`Sandbox`, `SandboxInstance`, `AsyncSandbox`, `SandboxPool`, `@sbx.function`)
 src/core/build.ts       what a release was built from (its commit), and whether this is one
 scripts/build.ts        sbx as one file per platform, for a release
 site/                   sbxctl.dev: index.html, install.sh (served at /install), llms.txt

@@ -3,7 +3,13 @@
 set -uo pipefail
 [ -f /var/lib/sbx/sbx.env ] && { set -a; . /var/lib/sbx/sbx.env; set +a; }
 T3_BIN=t3
-[ -n "${SBX_T3_VERSION:-}" ] && [ -x "/root/.t3/runtime/versions/${SBX_T3_VERSION}/t3" ] && T3_BIN="/root/.t3/runtime/versions/${SBX_T3_VERSION}/t3"
+if [ -n "${SBX_T3_VERSION:-}" ]; then
+  if [ -x "/opt/t3/runtime/versions/${SBX_T3_VERSION}/t3" ]; then
+    T3_BIN="/opt/t3/runtime/versions/${SBX_T3_VERSION}/t3"
+  elif [ -x "/root/.t3/runtime/versions/${SBX_T3_VERSION}/t3" ]; then
+    T3_BIN="/root/.t3/runtime/versions/${SBX_T3_VERSION}/t3"
+  fi
+fi
 if [ ! -e /var/lib/sbx/project-added ]; then
   mkdir -p "$SBX_WORKDIR"
   "$T3_BIN" project add "$SBX_WORKDIR" --title "$SBX_NAME" --base-dir /root/.t3 && touch /var/lib/sbx/project-added \

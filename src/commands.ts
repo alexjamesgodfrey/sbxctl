@@ -25,7 +25,28 @@ export interface CommandInfo {
   readonly effect: "read" | "change" | "interactive" | "serve"
   /** `flag`: prints its result as JSON with --json. `always`: prints JSON whatever it is given. */
   readonly json: "flag" | "always" | "no"
+  /**
+   * Where it runs for a profile that has a control plane (`[control] url`, core/served.ts), which
+   * is also what a control plane takes from someone who signed in to it. `forward`: on the
+   * control plane, which has the profile's credentials; what it prints is shown here. `both`: the
+   * control plane does what needs those credentials, and this machine its own half. `local`: on
+   * the machine it is typed on, which is all it is about.
+   */
+  readonly control: "forward" | "both" | "local"
+  /** Its options, as the usage line has them: `value` is what one takes ("URL"), null for a switch. */
+  readonly options: ReadonlyArray<{ readonly name: string; readonly value: string | null }>
 }
+
+/** Where each command runs for a profile with a control plane; one that is not here is `local`. */
+const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
+  up: "both", sleep: "both", rm: "both", ls: "both", "preview ls": "both", "preview rm": "both",
+  "profile ls": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward",
+  inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", doctor: "forward",
+}
+
+/** The options a usage line names: `[--repo URL]` takes a value, `[--pair]` is a switch. */
+const optionsOf = (args: string): CommandInfo["options"] =>
+  [...args.matchAll(/\[(--?[A-Za-z][A-Za-z0-9-]*)(?: ("[^"]*"|[^\]\s[]+(?:\[[^\]]*\])?))?\]/g)].map((found) => ({ name: found[1]!, value: found[2] ?? null }))
 
 const GROUPS: ReadonlyArray<{ readonly id: Group; readonly title: string }> = [
   { id: "sandboxes", title: "sandboxes" },
@@ -38,27 +59,34 @@ const command = (group: Group, effect: CommandInfo["effect"], json: CommandInfo[
   // The name is the words before the first argument: one in capitals, in brackets, or an option.
   const words = usage.split(" ")
   const at = words.findIndex((word) => /^[[A-Z-]/.test(word))
-  return { name: words.slice(0, at < 0 ? words.length : at).join(" "), args: at < 0 ? "" : words.slice(at).join(" "), summary, group, effect, json }
+  const name = words.slice(0, at < 0 ? words.length : at).join(" ")
+  const args = at < 0 ? "" : words.slice(at).join(" ")
+  return { name, args, summary, group, effect, json, control: CONTROL[name] ?? "local", options: optionsOf(args) }
 }
 
 export const COMMANDS: ReadonlyArray<CommandInfo> = [
-  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--provider P] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P) or wake"),
+  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--snapshot ID] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P; --snapshot forks from an existing snapshot) or wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
   command("sandboxes", "change", "flag", "sleep NAME [--json]", "snapshot and stop"),
   command("sandboxes", "change", "flag", "rm NAME [MORE...] [--force] [--keep-snapshot] [--json]", "delete sandboxes and what they registered"),
-  command("sandboxes", "read", "flag", "ls [--local] [--json]", "all sandboxes, every profile (shared ones: everyone's)"),
+  command("sandboxes", "change", "flag", "snapshot NAME [--ls] [--json]", "snapshot a running sandbox without stopping it, or (--ls) list its snapshots"),
+  command("sandboxes", "change", "flag", "restore NAME [SNAPSHOT] [--no-wake] [--wait-setup] [--json]", "restore a sandbox to a snapshot (default: its current snapshot) and wake it unless --no-wake"),
+  command("sandboxes", "read", "flag", "ls [--tag KEY[=VALUE]] [--local] [--json]", "all sandboxes, every profile (shared ones: everyone's); with --tag only those that have the tag KEY, or have it as VALUE (several: all of them)"),
   command("sandboxes", "read", "flag", "inspect NAME [--json]", "what runs in it: boot state, last setup run, T3 threads, containers"),
   command("sandboxes", "read", "flag", "activity NAME [--json]", "what is in use in it, and whether it would sleep"),
   command("sandboxes", "read", "flag", "url NAME [--json]", "where it and its published ports are reached"),
   command("sandboxes", "read", "no", "logs NAME [-n LINES]", "boot, T3 and network logs"),
   command("sandboxes", "read", "flag", "plan NAME [--repo URL] [--provider P] [--json]", "what it would be made of"),
-  command("sandboxes", "change", "no", "run NAME -- COMMAND...", "run a command in a sandbox"),
+  command("sandboxes", "change", "no", "run NAME [--cwd DIR] [--timeout SECONDS] [--stdin] -- COMMAND...", "run a command in a sandbox (stdout streams as it runs; --stdin forwards standard input)"),
   command("sandboxes", "change", "no", "setup NAME", "re-run the setup scripts now"),
   command("sandboxes", "change", "no", "pair NAME [--no-open]", "add it to this machine's apps again (T3, Rex)"),
   command("sandboxes", "change", "flag", "preview [BRANCH] [--name N] [--pr N] [--provider P] [--pair] [--comment] [--no-open] [--json]", "a sandbox for one branch, at that branch's head"),
   command("sandboxes", "read", "flag", "preview ls [--json]", "the previews"),
   command("sandboxes", "change", "no", "preview rm NAME... | --closed", "remove previews: the named ones, or those of closed PRs"),
   command("sandboxes", "change", "flag", "wake [NAME] [--cron \"M H DOM MON DOW\"] [--at TIME] [--tz ZONE] [--off] [--due] [--json]", "when NAME wakes by itself: on a cron line, once at a time, or (--off) never. With no option: its schedule, or without NAME every schedule. --due wakes what is due now (what a cron runs every minute)"),
+  command("sandboxes", "change", "flag", "tag NAME [KEY=VALUE...] [--rm KEY] [--json]", "note something on NAME as tags: any keys, any values (team=search). Sets the ones given, takes away each --rm KEY, leaves the rest; shared profiles: for everyone. With neither: its tags"),
   command("sandboxes", "interactive", "no", "tui", "sandboxes, profiles and their actions, in the terminal"),
+  command("profiles", "change", "flag", "secret set NAME [--team] [--json]", "keep a secret of your own with PROFILE's provider, for the sandboxes you make (stdin: KEY=VALUE lines); a profile names it \"p.{person}.NAME\". --team: one for everyone, under NAME as it is (through a control plane: admins only)"),
+  command("profiles", "read", "flag", "secret has NAME [--team] [--json]", "whether that secret is kept (exit 1 when not); a secret is never printed"),
 
   command("profiles", "read", "flag", "profile ls [--json]", "the profiles, and which is the default"),
   command("profiles", "change", "flag", "profile add NAME [--provider modal|exe|nitro] [--modal-profile P] [--environment E] [--ssh-key FILE] [--region R] [--aws-profile P] [--repo R] [--default] [--dry-run] [--json]", "make a profile of your own on a provider (modal when none is given); what it needs is taken from this machine when not given"),
@@ -79,6 +107,9 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("profiles", "read", "flag", "cron status [--json]", "whether it is set up, and when `wake --due` last ran for the profile"),
   command("profiles", "change", "flag", "cron rm [--json]", "take it away; schedules stay, and nothing acts on them"),
   command("profiles", "change", "no", "trust [--base PROFILE] [--revoke]", "use this repo's sandbox config (.sbxctl/) on this machine"),
+  command("profiles", "change", "flag", "login [URL] [--token-stdin] [--no-open] [--json]", "sign in to PROFILE's control plane ([control] url), or to the one at URL: prints where to sign in and waits until you have; --token-stdin takes a token instead"),
+  command("profiles", "change", "flag", "logout [URL] [--json]", "forget this machine's sign-in to it"),
+  command("profiles", "read", "flag", "whoami [URL] [--json]", "who the control plane takes you to be, and whether this machine is signed in to it"),
 
   command("agents", "read", "no", "skill show [TOPIC]", "the guide for coding agents: how to drive sbx (topics: config)"),
   command("agents", "read", "flag", "skill status [--project] [--json]", "whether the skill is installed in each agent"),
@@ -86,10 +117,12 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("agents", "change", "flag", "skill remove [--agent A] [--project] [--dry-run] [--json]", "take the skill out again"),
   command("agents", "read", "flag", "commands [--json]", "every command, with those of the profile's plugins"),
   command("agents", "read", "flag", "version [--json]", "which sbxctl this is"),
+  command("agents", "serve", "no", "bridge [--stdio]", "serve JSON-RPC 2.0 over stdin and stdout for programmatic SDK clients"),
 
   command("elsewhere", "change", "flag", "update [--version V] [--dry-run] [--json]", "update sbx itself to the latest release (or V), where the install script put it"),
   command("elsewhere", "change", "flag", "uninstall [--dry-run] [--json]", "take sbx off this machine, as the install script put it there; your configuration and sandboxes stay"),
   command("elsewhere", "serve", "no", "doorman [--port N]", "serve links that wake a sandbox when opened (on an always-on host)"),
+  command("elsewhere", "serve", "no", "serve [--host H] [--port N]", "sbx's commands over HTTP: for programs on this machine, or (for profiles with [auth], on a host that has their credentials) as a team's control plane"),
 ]
 
 const COLUMN = 64

@@ -4,7 +4,7 @@ Everything sbxctl does for a sandbox beyond its lifecycle comes from plugins: th
 credentials, the agents, T3 and Rex are all built on the interface described here, and so is anything you
 add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This guide explains it.
 
-- [Five kinds of extension](#five-kinds-of-extension)
+- [Six kinds of extension](#six-kinds-of-extension)
 - [A plugin is an object](#a-plugin-is-an-object)
 - [What hooks receive](#what-hooks-receive)
 - [The hooks](#the-hooks) and [when they run](#when-they-run)
@@ -22,15 +22,15 @@ add. The contract is one file, [src/core/plugin.ts](../src/core/plugin.ts). This
 - [Writing a state provider](#writing-a-state-provider)
 - [Writing a cron provider](#writing-a-cron-provider)
 
-## Five kinds of extension
+## Six kinds of extension
 
-| | Sandbox provider | Secret provider | State provider | Cron provider | Sandbox plugin |
-| --- | --- | --- | --- | --- | --- |
-| How many per profile | one | one, or none | one, or none | one, or none | any number |
-| What it owns | compute: images, instances, running commands in them, snapshots, secrets | where the sandbox provider's own credentials are kept: a store a team already signs in to | where a shared profile keeps its sandboxes, for everyone who uses it: a profile with one is shared | what runs `sbx wake --due` every minute with nobody's machine on, so that sandboxes wake on their schedules | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
-| Built in | Modal, exe.dev, AWS Nitro Sandboxes, local Docker | AWS Secrets Manager, 1Password | AWS DynamoDB, Cloudflare D1, a SQLite file (one machine) | a Modal function on a schedule | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, antigravity, opencode, cache, docker, lazyvim, t3, rex, sleep |
-| Written with | Effect (a service) | a plain object with one function | a plain object with five functions | a plain object with three functions | plain objects; no Effect needed |
-| Declares | the [capabilities](#capabilities-and-requires) it has | nothing | nothing | nothing | the capabilities it `requires`, and what it `needs` from the network |
+| | Sandbox provider | Secret provider | State provider | Cron provider | Auth provider | Sandbox plugin |
+| --- | --- | --- | --- | --- | --- | --- |
+| How many per profile | one | one, or none | one, or none | one, or none | one, or none | any number |
+| What it owns | compute: images, instances, running commands in them, snapshots, secrets | where the sandbox provider's own credentials are kept: a store a team already signs in to | where a shared profile keeps its sandboxes, for everyone who uses it: a profile with one is shared | what runs `sbx wake --due` every minute with nobody's machine on, so that sandboxes wake on their schedules | who may use the profile through a [control plane](../README.md#a-control-plane) (`sbx serve`), and how they say who they are | one integration: what it adds to a sandbox, and what it does on the broker host around the sandbox's lifecycle |
+| Built in | Modal, exe.dev, AWS Nitro Sandboxes, local Docker | AWS Secrets Manager, 1Password | AWS DynamoDB, Cloudflare D1, a SQLite file (one machine) | a Modal function on a schedule | any OpenID Connect issuer | base, tailscale, ssh, tailscale-ssh, models, github, egress headers, aws, codex, claude, antigravity, opencode, cache, docker, lazyvim, t3, rex, sleep |
+| Written with | Effect (a service) | a plain object with one function | a plain object with five functions | a plain object with three functions | a plain object with two functions | plain objects; no Effect needed |
+| Declares | the [capabilities](#capabilities-and-requires) it has | nothing | nothing | nothing | nothing | the capabilities it `requires`, and what it `needs` from the network |
 
 Most extensions are sandbox plugins, and most of this guide is about them. Plugins never import each
 other: what one offers another goes through the [registry](#the-registry).
@@ -118,7 +118,9 @@ plain value, a Promise or an Effect (`Effect<A, unknown, never>`): sbxctl runs w
 | `sandbox` | `SandboxContext` | `Partial<SandboxSpec>` | Environment, egress rules, sidecars and runtime of the sandbox. |
 | `guest` | `SandboxContext` | `GuestContribution` | Just before a boot: files to put in the sandbox, steps to run there and their settings. May mint one-shot values. |
 | `afterBoot` | context, instance | nothing | After every boot attempt, successful or not: record what the boot registered. |
-| `ready` | context, instance, `{ pair, open }` | nothing | The sandbox is up. `pair` says whether to introduce it to clients (a first boot, `--pair`, `sbx pair`); `open` is false with `--no-open`: print links instead of opening apps. |
+| `bring` | `ProfileContext` | what to tell of the person (`{ key?, gitName?, gitEmail? }`), or nothing | Only for a profile with a [control plane](../README.md#a-control-plane), on the person's machine, before the control plane makes or wakes a sandbox for them: what of theirs it needs from here. Return what it is to be told (their public key); keep what later wakes need as a provider secret (their GitHub token), through `ctx.provider.putSecret`. |
+| `admit` | context, instance | nothing | A person is let in to a sandbox that runs: what they need inside it and at its edge, done with the profile's credentials (their account, their token at the edge). Runs where those credentials are: on the person's own machine before `ready`, or on a control plane, as the person it acts for. |
+| `ready` | context, instance, `{ pair, open }` | nothing | The sandbox is up: this machine's half. Never called on a control plane. `pair` says whether to introduce it to clients (a first boot, `--pair`, `sbx pair`); `open` is false with `--no-open`: print links instead of opening apps. |
 | `info` | context, instance | `string[]` | Lines for `sbx up` to print. The network plugin's first line (the sandbox's URL) becomes the headline. |
 | `beforeSleep` | context, instance | nothing | Before the stop steps and the snapshot. Also before `sbx rm` of a sandbox that is awake. |
 | `beforeRemove` | context, instance or `null` | a reason, or `null` | Return text to refuse `sbx rm` with (`--force` skips the question). `instance` is `null` when the sandbox is asleep. |
@@ -131,7 +133,7 @@ and what happens next depends on the hook:
 | Hooks | A failure |
 | --- | --- |
 | `sandbox`, `guest`, `beforeRemove` | stops the command with that message |
-| `afterBoot`, `ready`, `beforeSleep`, `removed`, `finish` | is printed as a warning; the command goes on |
+| `afterBoot`, `bring`, `admit`, `ready`, `beforeSleep`, `removed`, `finish` | is printed as a warning; the command goes on |
 | `doctor` | becomes a `fix` finding, `<plugin id>: check failed` |
 | `info` | prints no lines for that plugin |
 | `activity` | counts as `null` |
@@ -149,12 +151,12 @@ sbx up NAME (new)        guest (planning)    a pre-flight on every plugin: fail 
                          image               the image is built and the instance created
                            … inside the sandbox: cleanups of plugins that are gone, boot steps, "ready", post steps
                          afterBoot           also when the boot failed
-                         ready               pair is true
+                         admit, ready        pair is true
                          info
 sbx up NAME (asleep)     the same without the pre-flight and without image: the instance starts from the snapshot.
                          ready gets pair: false unless --pair
-sbx up NAME (awake)      ready (only with --pair), info
-sbx pair NAME            ready, with pair: true
+sbx up NAME (awake)      admit, ready (only with --pair), info
+sbx pair NAME            admit, ready, with pair: true
 sbx sleep NAME           beforeSleep  … stop steps, snapshot, stop
 sbx rm NAME              beforeRemove (not with --force), beforeSleep (if awake)  … instance and snapshots deleted …  removed
 sbx plan NAME            sandbox, guest (planning), image
@@ -178,6 +180,27 @@ whoever connects: T3's pairing, Rex.app's host list, browse's lending of a brows
 (take it away). `ready` runs on every `sbx up` and `sbx pair`, on the machine that runs it, also
 for a sandbox someone else woke. So in a shared profile a teammate gets a sandbox into their own
 apps with `sbx up NAME` or `sbx pair NAME`; nothing of it lives in the sandbox.
+
+**With a control plane, the two halves run in two places.** A profile that is used through a
+[control plane](../README.md#a-control-plane) is made, woken and removed by an `sbx` that runs where
+its credentials are, as the person who signed in; their own machine has none of those credentials.
+So a hook has to know which half it is:
+
+```
+on the person's machine          bring                what they bring: told to the control plane, or kept as a secret
+on the control plane             everything `sbx up` does as far as afterBoot, then admit. Never ready, bootEvent or info
+on the person's machine          ready, info          with an instance that reaches the sandbox through the control plane
+```
+
+There, `instance.exec` and `instance.connectToken` go through the control plane, a sidecar is not
+reachable (`sidecarExec` is refused: it holds the credentials themselves), and
+`ctx.provider.putSecret` keeps a secret only when it is the person's own: a name the plugin
+declared in `registry.personSecrets` (a function from the person's account name to the secret's
+name), or one under `p.<account>.`. On the control plane a hook finds out about the person it acts
+for from `servedPerson()` (their key and git name, as their machine sent them) and `account()`,
+never from the machine it runs on: `served()` says that it is a control plane's own. So: what
+needs the profile's credentials goes in `admit`, what is this machine's goes in `ready`, and a
+plugin that does both in `ready` works only without a control plane.
 
 To say "my part of the sandbox is in use", write an [activity probe](#activity-probes): it runs inside
 the sandbox, where the `sleep` plugin's watchdog reads it without the broker.
@@ -512,7 +535,7 @@ where the harness finds it and prints how to go on (`src/plugins/claude/guest/se
 
 The `sessions` plugin runs every source and writes the profile's knowledge store, which is not a plugin:
 like a secret provider it is one object a profile has (`KnowledgeStore`: `list`, `get`, `put`; built in,
-`localStore` and `s3Store`), handed to the plugins that keep things in it. Its layout
+`localStore`, `s3Store` and `modalVolumeStore`), handed to the plugins that keep things in it. Its layout
 (`v1/repos/<owner>/<name>/people/<person>/<folder>/…`, in [src/core/knowledge.ts](../src/core/knowledge.ts))
 is what another plugin with a folder of its own writes next to `sessions/`.
 
@@ -690,6 +713,12 @@ commands: [
 - `options` are those of `node:util`'s `parseArgs` (`type: "string" | "boolean"`, `short`, `multiple`);
   an option that isn't declared is an error. `run` gets `{ values, positionals }`.
 - Return a number to set the exit status; throw to fail with a message.
+- `remote: true` says the command needs the profile's credentials and nothing of the machine it is
+  typed on (holding room on a cluster, building an image). For a profile with a
+  [control plane](../README.md#a-control-plane) the control plane runs it, and what it prints is shown
+  here. A command without it runs on the person's machine, also then: with `ctx.open(name, { wake,
+  admit })` it reaches a sandbox through the control plane (`admit`: and has the person let in, for a
+  command that then enters it).
 - `sbx commands` lists the profile's plugin commands with their `summary`, `positionals` and
   options, for people and, as `--json`, for coding agents. So the `summary` is how an agent learns the
   command exists: say in it what the command does and where its input comes from ("on stdin").
@@ -1026,6 +1055,12 @@ Things to know:
   its client there).
 - **The image must be able to run the runner**: `bash`, `base64` and the usual coreutils, which the base
   image has.
+- **A provider can add commands**: `commands` on the `ProviderDefinition`, written as a
+  [plugin's commands](#plugin-commands) are. They are for what only this provider can do, and no
+  plugin could ask of every provider: the nitro provider's `sbx reserve` holds nodes on its cluster
+  ahead of time. They are listed with the profile's other commands, run on this provider (and
+  refuse another `--provider`), and get the same context, under the provider's name. Leave them
+  out of a profile that did not ask for them, as nitro does unless `reserve` says how much.
 - **Use it** from `sbxctl.config.ts`: `provider: myCloud({ region: "…" })`. `config.toml` profiles are
   always Modal.
 - **Effect** is imported by the provider itself, so a provider outside the sbxctl repository needs
@@ -1199,3 +1234,48 @@ keeps its maker's GitHub sign-in, model proxy and OpenCode providers (`makersOwn
 [src/core/shared.ts](../src/core/shared.ts)). A plugin whose options are a person's own, and only for
 the sandboxes that person makes, uses the same: `makersOwn(ctx, "key", mine)` in its `sandbox` or
 `guest` hook gives `mine` in the maker's hands and what the maker's last wake kept in anyone else's.
+
+## Writing an auth provider
+
+A [control plane](../README.md#a-control-plane) runs sbx's commands for people who hold no
+credentials of the profile's, so it has to know who each of them is and whether they may. That is
+the profile's auth provider: `auth: oidc({ ... })`, `[auth]` in a `config.toml`. The contract is
+[src/core/auth.ts](../src/core/auth.ts); the built-in one is [src/auth/oidc.ts](../src/auth/oidc.ts),
+any OpenID Connect issuer.
+
+```ts
+import { personOf, type AuthProvider } from "sbxctl"
+
+/** People as a company's own directory knows them, by a token that directory hands out. */
+export const directory = (options: { url: string; allow: string[] }): AuthProvider => ({
+  kind: "auth",
+  name: "directory",
+  description: `the directory at ${options.url}`,
+  // What a client needs to get a token by itself. `sbx login` knows "oidc" (a device code at
+  // the issuer); for another kind, people give sbx a token: `sbx login --token-stdin`, SBX_TOKEN.
+  signIn: () => ({ kind: "directory", issuer: options.url, clientId: "sbx", scopes: [] }),
+  verify: async (token) => {
+    const who = await lookUp(options.url, token) // throws, in words for the person, when it is nobody's
+    if (!options.allow.includes(who.email)) throw new Error(`${who.email} may not use this profile`)
+    return { subject: who.id, email: who.email, person: personOf(who.email), admin: who.isAdmin }
+  },
+})
+```
+
+Rules it has to keep:
+
+- **`verify` takes nothing on trust.** A token is someone's only when it was made for this profile's
+  control plane: the OpenID Connect one takes the issuer's ID token made out to its own client, and
+  never an access token alone, which another client of the same issuer could have been given.
+- **Who may use the profile is the profile's to say.** An issuer signs in anyone it knows. The
+  provider is given the list (`allow`, `allow_domain`, `admins`) and refuses everyone else, in words
+  that tell them who to ask.
+- **`person` is a name an account in a sandbox can have** (lowercase letters, digits, dashes and
+  underscores; not `root`): it is what `SBX_USER` is for every command the control plane runs for
+  them, their account inside sandboxes, and the owner of what they make. `personOf(email)` makes
+  one from what stands before the `@`, and refuses an email that gives none.
+- **`admin` is for what is the team's**: a provider secret that is not a person's own. Nothing
+  else is asked of it: anyone who may use the profile may wake, enter and remove its sandboxes, as
+  in a shared profile.
+- **A control plane has one sign-in.** `sbx serve` refuses to start when the profiles it would
+  serve to other machines say different things in `signIn()`.

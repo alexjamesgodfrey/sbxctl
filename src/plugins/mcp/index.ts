@@ -14,7 +14,8 @@
  * Other plugins register servers of their own the same way (`registry.mcpServers`), so this
  * plugin is only for the ones a profile names itself.
  */
-import { MCP_NAME_RE, type EgressRule, type Finding, type McpServer, type SandboxPlugin } from "../../core/plugin.ts"
+import { MCP_NAME_RE, secretOf, type EgressRule, type Finding, type McpServer, type SandboxPlugin } from "../../core/plugin.ts"
+import { account } from "../../core/shared.ts"
 
 export interface McpServerOptions {
   /** A stdio server: the command, on PATH or absolute, as it is run inside the sandbox. */
@@ -88,7 +89,7 @@ export const mcp = (servers: Readonly<Record<string, McpServerOptions>>): Sandbo
       const findings: Finding[] = []
       for (const rule of rules) {
         const label = `MCP server headers for ${rule.domain}`
-        findings.push((await ctx.provider.hasSecret(rule.secret!)) ? { level: "ok", label } : { level: "fix", label, fix: `create the ${ctx.provider.description} secret ${rule.secret}` })
+        findings.push((await ctx.provider.hasSecret(secretOf(rule.secret!, account()))) ? { level: "ok", label } : { level: "fix", label, fix: `create the ${ctx.provider.description} secret ${secretOf(rule.secret!, account())}` })
       }
       return findings
     },

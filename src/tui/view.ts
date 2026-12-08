@@ -5,6 +5,7 @@
  */
 import { Box, StyledText, Text, type TextChunk, bold as boldText, fg } from "@opentui/core"
 import type { Sandbox, Status } from "../core/state.ts"
+import { tagsLine, tagsOf } from "../core/tags.ts"
 import { type Action, commandLine } from "./actions.ts"
 import {
   currentAsk,
@@ -354,7 +355,10 @@ const liveRows = (state: TuiState, sandbox: Sandbox): Row[] => {
 const sandboxDetails = (state: TuiState, sandbox: Sandbox): Row[] => {
   const { mark, tone } = MARKS[sandbox.status]
   const profile = state.profiles?.profiles.find((p) => p.name === sandbox.profile)
+  // Its tags have a line of their own.
   const plugins = Object.entries(sandbox.plugins)
+    .map(([id, data]): [string, Record<string, unknown>] => [id, id === "core" ? Object.fromEntries(Object.entries(data).filter(([key]) => key !== "tags")) : data])
+    .filter(([id, data]) => id !== "core" || Object.keys(data).length > 0)
   const older = sandbox.snapshotHistory.length
   return [
     row(segment(`${mark} ${sandbox.status}`, COLORS[tone], true), segment(` · ${statusNote(sandbox, state.now)}`, COLORS.dim)),
@@ -362,6 +366,7 @@ const sandboxDetails = (state: TuiState, sandbox: Sandbox): Row[] => {
     field("Repo", sandbox.repo ? segment(shortRepo(sandbox.repo)) : segment("— none", COLORS.dim)),
     field("Branch", sandbox.branch ? segment(sandbox.branch) : segment("the repo's default", COLORS.dim)),
     field("Workdir", segment(sandbox.workdir)),
+    field("Tags", tagsLine(tagsOf(sandbox.plugins.core?.tags)) ? segment(tagsLine(tagsOf(sandbox.plugins.core?.tags))) : segment("— none", COLORS.dim)),
     field("Instance", sandbox.instanceId ? segment(sandbox.instanceId) : segment("— none running", COLORS.dim)),
     field(
       "Snapshot",
@@ -580,12 +585,13 @@ const HELP: [string, string][] = [
   ["↑ ↓  j k", "move, or scroll; g G go to the ends"],
   ["enter", "open; inside, run the chosen action"],
   ["esc", "back; in a prompt, back one question"],
-  ["/", "filter by name, profile or repo"],
+  ["/", "filter by name, profile, repo or tag"],
   ["tab", "the profiles, and back to the sandboxes"],
   ["n  N", "new sandbox · new profile (on the profiles)"],
   ["w  s", "wake a sandbox · sleep it"],
   ["p  t", "pair with T3 Code · run setup scripts"],
   ["l  a  u", "logs · plan · activity: what is in use in it"],
+  ["m", "tags: note something on a sandbox, or take it away"],
   ["x  f", "remove (a sandbox, or a profile of yours) · remove anyway, once sbx refused"],
   ["i", "read what runs in an awake sandbox"],
   ["d  z", "profile: doctor · sleep idle sandboxes"],
