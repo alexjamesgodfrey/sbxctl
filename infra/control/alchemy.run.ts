@@ -361,7 +361,7 @@ export default Alchemy.Stack(
       // the origin, its sign-in too. Said in full: what CloudFront does by itself is GET and
       // HEAD only, without the Authorization header.
       ...(certificate
-        ? { aliases: [domain], viewerCertificate: { acmCertificateArn: certificate.certificateArn, sslSupportMethod: "sni-only", minimumProtocolVersion: "TLSv1.2_2021" } }
+        ? { aliases: [domain], viewerCertificate: { cloudFrontDefaultCertificate: false, acmCertificateArn: certificate.certificateArn, sslSupportMethod: "sni-only", minimumProtocolVersion: "TLSv1.2_2021" } }
         : {}),
       defaultCacheBehavior: {
         targetOriginId: "sbx",
