@@ -656,11 +656,17 @@ sbx up api-1 -p api --no-open --json
 ```
 
 - `sections` in the output is what the profile has over the control plane's [defaults];
-  `sbx profile settings NAME --json` has every setting with where it comes from.
+  `sbx profile settings NAME --json` has every setting with where it comes from. The names
+  `--set` takes are the ones `sbx profile settings` lists (`sbx skill show config` says what
+  each does).
+- `--like P` copies everything `P` has over [defaults] (its repo, plugins turned on or off, its
+  AWS role, its secrets' names); what you give goes over that. Read `--dry-run`'s `sections`.
 - A setting that names credentials or a secret, or where one is sent (`github.secret`,
   `aws.role_arn`, `models.*`, `egress.*`, ...), and `[auth]` (who may use it) are only an admin's
   to give: for anyone else the command fails and says which. Say that to the person; do not look
-  for another way to get it in.
+  for another way to get it in. `admin` in `sbx whoami --json` says whether the person is one. A
+  secret it names is not looked for when the profile is made: `sbx secret has NAME --team -p
+  PROFILE` says whether it is there.
 - Its maker and the admins change it later with `sbx profile set` and `unset` (`layer:
   "profile"`), and remove it with `sbx profile rm`; `sbx profile history NAME --json` has who
   made and changed it.
