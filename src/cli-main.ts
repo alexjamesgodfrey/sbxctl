@@ -749,9 +749,20 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
             const line = section ? ABOUT[`${section}.${key}`] : PROFILE_KEYS[key]
             return line ? { about: line } : isSetting(section, key) ? {} : { unknown: true }
           }
+          // On a control plane, `scope`: where `profile set` would keep a change by the one who
+          // asked ("yours", "team"), or null when it is not theirs to change; and `admin`.
+          const admin = served() && process.env.SBX_PERSON_ADMIN === "1"
+          const scope = (setting: string, changeable: boolean) => {
+            if (!changeable) return null
+            const layer = settingLayer(setting, { admin, team: false, personOnly: PERSON_ONLY, profile: name })
+            return "layer" in layer ? (layer.layer === "person" ? "yours" : "team") : null
+          }
           // `setting`: the name `profile set` takes, so that one can be found by it.
-          const entry = (section: string, e: (typeof settings.sections)[number]["entries"][number]) => ({ setting: section ? `${section}.${e.key}` : e.key, ...e, ...about(section, e.key) })
-          printJson({ profile: name, ...settings, sections: settings.sections.map((s) => ({ ...s, entries: s.entries.map((e) => entry(s.name, e)) })) })
+          const entry = (section: string, e: (typeof settings.sections)[number]["entries"][number]) => {
+            const setting = section ? `${section}.${e.key}` : e.key
+            return { setting, ...e, ...about(section, e.key), ...(served() ? { scope: scope(setting, e.changeable) } : {}) }
+          }
+          printJson({ profile: name, ...settings, ...(served() ? { admin } : {}), sections: settings.sections.map((s) => ({ ...s, entries: s.entries.map((e) => entry(s.name, e)) })) })
           return 0
         }
         const shown = (value: unknown) => {

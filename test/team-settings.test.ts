@@ -5,7 +5,7 @@
  */
 import { afterAll, afterEach, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
@@ -202,6 +202,38 @@ describe("the CLI", () => {
     expect(set.code).toBe(1)
     expect(set.stderr).toContain("--team is for a profile used through its control plane")
     expect(sbx("profile", "settings", "work", "--team").code).toBe(2)
+  })
+
+  test("settings --json on a control plane says, for each, where a change by the one who asked is kept", () => {
+    const served = join(TMP, "served")
+    mkdirSync(served, { recursive: true })
+    writeFileSync(join(served, "config.toml"), readFileSync(TEAM, "utf8"))
+    const as = (admin: boolean) => {
+      const r = spawnSync(process.execPath, [join(SRC, "cli.ts"), "profile", "settings", "team", "--json"], {
+        cwd: home,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH ?? "", HOME: home, SBX_CONFIG_DIR: served, SBX_STATE_DIR: join(home, "state"), SBX_NO_PIN: "1", SBXCTL_PROG: "sbx", SBX_REPO: "off",
+          SBX_SERVED: "1", SBX_USER: admin ? "ada" : "bo", ...(admin ? { SBX_PERSON_ADMIN: "1" } : {}),
+          SBX_TEAM_SETTINGS: JSON.stringify({ profile: "team", sections: {} }), SBX_PERSON_SETTINGS: JSON.stringify({ profile: "team", sections: {} }),
+        },
+      })
+      expect(r.status).toBe(0)
+      const document = JSON.parse(r.stdout) as { admin: boolean; sections: Array<{ entries: Array<{ setting: string; scope: string | null }> }> }
+      const scopes = Object.fromEntries(document.sections.flatMap((s) => s.entries.map((e) => [e.setting, e.scope])))
+      return { admin: document.admin, scopes }
+    }
+    const ada = as(true)
+    expect(ada.admin).toBe(true)
+    expect([ada.scopes.provider, ada.scopes["sandbox.cpu"], ada.scopes["git.name"], ada.scopes["auth.issuer"], ada.scopes["state.table"]]).toEqual(["team", "team", "yours", null, null])
+    const bo = as(false)
+    expect(bo.admin).toBe(false)
+    expect([bo.scopes.provider, bo.scopes["sandbox.cpu"], bo.scopes["git.name"]]).toEqual([null, null, "yours"])
+    // Off a control plane, neither is said.
+    const local = sbx("profile", "settings", "work", "--json")
+    expect(local.code).toBe(0)
+    expect(local.stdout).not.toContain('"scope"')
+    expect(local.stdout).not.toContain('"admin"')
   })
 
   test("history needs a profile that keeps things for its team", () => {
