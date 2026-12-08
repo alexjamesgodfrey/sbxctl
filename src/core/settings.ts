@@ -227,6 +227,11 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sleep.load": "stay awake while the 5-minute load average is at least this; 0 is off",
   "sleep.keep_awake": "conditions of your own: [{ name, command }], awake while the command exits 0",
   "sleep.check_seconds": "how often the watchdog in a sandbox checks",
+
+  "telemetry.enabled": "run a telemetry daemon inside each sandbox that reports hardware usage (CPU, memory, disk, power, network) and live agent session status (Program Status Protocol / OSC 7501) to the control plane",
+  "telemetry.url": "control plane base URL to report telemetry to; \"\" uses the profile's [control] url (or local-only if there is none)",
+  "telemetry.interval_seconds": "how often the in-sandbox telemetry daemon samples and reports (minimum 5)",
+  "telemetry.retention_hours": "hours to retain historical telemetry samples in the control plane database (0 keeps forever)",
 }
 
 /** At a profile's top level, next to its sections. */
