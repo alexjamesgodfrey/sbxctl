@@ -37,7 +37,11 @@ const BESIDE = { cpuMilli: 500, memoryMiB: 1024 }
 const SMALL_IMAGE = "public.ecr.aws/docker/library/python:3.12-slim-bookworm"
 const TTL = { usual: 30 * 60, least: 60, most: 12 * 3600 }
 /** Trap TERM/INT on the hold container so Kubernetes preemption ends it right away without waiting for SIGKILL. */
-export const HOLD_COMMAND = ["sh", "-c", "trap 'exit 0' TERM INT; sleep infinity & wait $!"] as const
+export const HOLD_COMMAND = [
+  "sh",
+  "-c",
+  "trap 'kill $pid 2>/dev/null; exit 0' TERM INT; while :; do sleep 86400 & pid=$!; wait $pid; done",
+] as const
 
 const fail = (message: string) => new SbxError({ message })
 const lastLine = (text: string) => text.trim().split("\n").pop() ?? ""

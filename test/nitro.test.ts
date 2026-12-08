@@ -1131,13 +1131,14 @@ describe("layer.py helper", () => {
       writeFileSync(join(disk, "upper", "wasdir"), "now-a-file")
       const wo = join(disk, "upper", "etc", "del")
       writeFileSync(wo, "")
-      spawnSync("python3", ["-c", 'import os,sys; os.setxattr(sys.argv[1],"user.overlay.opaque",b"y"); os.setxattr(sys.argv[2],"user.overlay.whiteout",b"y")', join(disk, "upper", "opaq"), wo])
+      const setXattr = spawnSync("python3", ["-c", 'import os,sys; os.setxattr(sys.argv[1],"user.overlay.opaque",b"y"); os.setxattr(sys.argv[2],"user.overlay.whiteout",b"y")', join(disk, "upper", "opaq"), wo])
+      const hasXattr = setXattr.status === 0
 
       const stage = join(dir, "stage")
       runPy(["merge", "--disk", disk, "--dest", stage, "--opaque-xattr", "user.overlay.opaque", "--whiteout-xattr", "user.overlay.whiteout"])
       expect(readFileSync(join(stage, "upper", "etc", "conf"), "utf8")).toBe("v1")
       expect(readlinkSync(join(stage, "upper", "etc", "link"))).toBe("/etc/conf")
-      expect(existsSync(join(stage, "upper", "opaq", "stale"))).toBe(false)
+      if (hasXattr) expect(existsSync(join(stage, "upper", "opaq", "stale"))).toBe(false)
       expect(readFileSync(join(stage, "upper", "opaq", "fresh"), "utf8")).toBe("new")
       expect(readFileSync(join(stage, "upper", "wasdir"), "utf8")).toBe("now-a-file")
       expect(readFileSync(join(stage, "upper", "wasfile", "child"), "utf8")).toBe("dir-content")
@@ -1254,15 +1255,27 @@ describe("snapshot.py sidecar", () => {
       child.stdin.end(input)
     })
 
-  const waitReadyFile = async (readyFile: string) => {
+  const waitReadyFile = async (readyFile: string, proc?: ReturnType<typeof spawn>, getErr?: () => string) => {
     for (const deadline = Date.now() + 10_000; Date.now() < deadline; ) {
       try {
         const text = await Bun.file(readyFile).text()
         if (text.trim()) return Number(text.trim())
       } catch {}
+      if (proc && (proc.exitCode !== null || proc.signalCode !== null)) {
+        const err = getErr?.().trim() ?? ""
+        throw new Error(`process exited (${proc.exitCode ?? proc.signalCode}) before ${readyFile}${err ? `: ${err}` : ""}`)
+      }
       await Bun.sleep(50)
     }
     throw new Error(`timeout waiting for ${readyFile}`)
+  }
+
+  const stopChild = async (proc: ReturnType<typeof spawn> | null) => {
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return
+    const done = new Promise<void>((r) => proc.once("exit", () => r()))
+    proc.kill("SIGTERM")
+    if (proc.exitCode !== null || proc.signalCode !== null) return
+    await done
   }
 
   test.skipIf(!hasPython)("serves /health, enforces token, validates ids, signs single & multipart S3 uploads, restores, and aborts", async () => {
@@ -1431,7 +1444,7 @@ describe("snapshot.py sidecar", () => {
     proc.stderr.on("data", (d) => (pyErr += String(d)))
 
     try {
-      const port = await waitReadyFile(readyFile)
+      const port = await waitReadyFile(readyFile, proc, () => pyErr)
       expect(port).toBeGreaterThan(0)
       const base = `http://127.0.0.1:${port}`
       const hdr = { "X-Sbx-Snapshot-Token": snapToken }
@@ -1450,7 +1463,7 @@ describe("snapshot.py sidecar", () => {
       writeFileSync(snapTokenFile, snapToken)
       writeFileSync(restoreJsonFile, JSON.stringify({ base: { compression: "gzip" }, delta: { compression: "gzip" }, docker: { compression: "gzip" } }))
       const restoreRes = await runPy([LAYER_PY, "restore", "--url", base, "--token-file", snapTokenFile, "--disk", restoredDisk, "--restore-json", restoreJsonFile])
-      expect(restoreRes.status).toBe(0)
+      expect({ status: restoreRes.status, stderr: restoreRes.stderr }).toMatchObject({ status: 0 })
       expect(restoreRes.stderr).toContain("sbx-timing: phase=restore_part")
       expect(restoreRes.stderr).toContain("mode=presigned_single")
       expect(readFileSync(join(restoredDisk, "base", "upper", "from-b0.txt"), "utf8")).toBe("base-hello")
@@ -1527,8 +1540,7 @@ describe("snapshot.py sidecar", () => {
       expect(pyOut).toContain("ok=1")
       expect(pyErr).toBe("")
     } finally {
-      proc.kill("SIGTERM")
-      await new Promise((r) => proc.once("exit", r))
+      await stopChild(proc)
       await idSrv.close()
       await s3Srv.close()
       rmSync(dir, { recursive: true, force: true })
@@ -1681,7 +1693,7 @@ describe("snapshot.py sidecar", () => {
     let snapOut = ""
     let snapErr = ""
     try {
-      const cachePort = await waitReadyFile(cacheReady)
+      const cachePort = await waitReadyFile(cacheReady, cacheProc, () => cacheErr)
       const cacheBase = `http://127.0.0.1:${cachePort}`
 
       // Standalone blob-cache HMAC auth, key validation, and Range checks
@@ -1747,7 +1759,7 @@ describe("snapshot.py sidecar", () => {
       snapProc = spawnedSnap
       spawnedSnap.stdout.on("data", (d) => (snapOut += String(d)))
       spawnedSnap.stderr.on("data", (d) => (snapErr += String(d)))
-      const snapPort = await waitReadyFile(snapReady)
+      const snapPort = await waitReadyFile(snapReady, spawnedSnap, () => snapErr)
       const snapBase = `http://127.0.0.1:${snapPort}`
       const hdr = { "X-Sbx-Snapshot-Token": snapToken }
 
@@ -1887,12 +1899,8 @@ describe("snapshot.py sidecar", () => {
       expect(cacheErr).toBe("")
       expect(snapErr).toBe("")
     } finally {
-      cacheProc.kill("SIGTERM")
-      await new Promise((r) => cacheProc.once("exit", r))
-      if (snapProc) {
-        snapProc.kill("SIGTERM")
-        await new Promise((r) => snapProc!.once("exit", r))
-      }
+      await stopChild(cacheProc)
+      await stopChild(snapProc)
       await idSrv.close()
       await new Promise<void>((done) => s3Srv.close(() => done()))
       rmSync(dir, { recursive: true, force: true })
@@ -1917,7 +1925,7 @@ describe("snapshot.py sidecar", () => {
     }
 
     try {
-      const port = await waitReadyFile(ready)
+      const port = await waitReadyFile(ready, proc, () => errOut)
       const base = `http://127.0.0.1:${port}`
       const future = Math.floor(Date.now() / 1000) + 300
 
@@ -1951,8 +1959,7 @@ describe("snapshot.py sidecar", () => {
       expect(await (await fetch(`${base}/blobs/snapshots/k2.tar.zst?exp=${s2Get.exp}&sig=${s2Get.sig}`)).text()).toBe("abcdefghijkl")
       expect(errOut).toBe("")
     } finally {
-      proc.kill("SIGTERM")
-      await new Promise((r) => proc.once("exit", r))
+      await stopChild(proc)
       rmSync(dir, { recursive: true, force: true })
     }
   })
@@ -2593,10 +2600,16 @@ print(json.dumps({"certs": crts, "shared": proxy.contexts["api.github.com"] is p
   test("reserve HOLD_COMMAND exits promptly on SIGTERM and reserve pre-warms deduplicated companion images in initContainers", async () => {
     const t0 = performance.now()
     const proc = spawn(HOLD_COMMAND[0], HOLD_COMMAND.slice(1), { stdio: "ignore" })
-    await new Promise((r) => setTimeout(r, 40))
-    proc.kill("SIGTERM")
-    const code = await new Promise<number | null>((resolveCode) => proc.once("exit", (c) => resolveCode(c)))
-    expect(code).toBe(0)
+    const exited =
+      proc.exitCode !== null || proc.signalCode !== null
+        ? Promise.resolve({ code: proc.exitCode, signal: proc.signalCode })
+        : new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) =>
+            proc.once("exit", (code, signal) => resolveExit({ code, signal })),
+          )
+    await new Promise((r) => setTimeout(r, 150))
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGTERM")
+    const exitInfo = await exited
+    expect(exitInfo).toEqual({ code: 0, signal: null })
     expect(performance.now() - t0).toBeLessThan(1500)
 
     const fake = fakeNitro()
@@ -3453,11 +3466,12 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
         "bash",
         [
           "-c",
-          `mapfile -d '' -t standby_cmd < <(jq -j '.[] + "\\u0000"' ${JSON.stringify(join(cRun, "sbx-claim-command.json"))}); printf '%d|%s' "\${#standby_cmd[@]}" "\${standby_cmd[2]}"`,
+          `standby_cmd=(); while IFS= read -r -d '' _sbx_arg; do standby_cmd+=("$_sbx_arg"); done < <(jq -j '.[] + "\\u0000"' ${JSON.stringify(join(cRun, "sbx-claim-command.json"))}); printf '%d|%s' "\${#standby_cmd[@]}" "\${standby_cmd[2]}"`,
         ],
         { encoding: "utf8" },
       )
       expect(parsedCmd.status).toBe(0)
+      expect(parsedCmd.stderr).toBe("")
       expect(parsedCmd.stdout).toBe(`3|${multilineCmd[2]}`)
 
       const claim2 = Bun.spawn(["bash", launchPath, "--claim"], {
@@ -3562,7 +3576,7 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
         expect(s3Hits).toBe(1)
         expect(readFileSync(join(mixedDisk, "base/upper/base.txt"), "utf8")).toBe("direct-base\n")
         expect(readFileSync(join(mixedDisk, "upper/delta.txt"), "utf8")).toBe("direct-delta\n")
-        await new Promise((r) => setTimeout(r, 80))
+        for (let i = 0; i < 50 && warmPosts.length < 1; i++) await new Promise((r) => setTimeout(r, 20))
         expect(warmPosts.map((w) => JSON.parse(w.body).url)).toEqual([`${origin}/s3/delta.tar.zst`])
 
         s3Hits = 0
@@ -3581,7 +3595,7 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
         expect(s3Hits).toBe(2)
         expect(readFileSync(join(missDisk, "base/upper/base.txt"), "utf8")).toBe("direct-base\n")
         expect(readFileSync(join(missDisk, "upper/delta.txt"), "utf8")).toBe("direct-delta\n")
-        await new Promise((r) => setTimeout(r, 80))
+        for (let i = 0; i < 50 && warmPosts.length < 2; i++) await new Promise((r) => setTimeout(r, 20))
         expect(warmPosts.length).toBe(2)
         expect(warmPosts.map((w) => JSON.parse(w.body).url).sort()).toEqual([`${origin}/s3/base.tar.zst`, `${origin}/s3/delta.tar.zst`])
       } finally {

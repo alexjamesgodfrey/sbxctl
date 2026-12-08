@@ -223,7 +223,7 @@ describe.skipIf(!has("find", "/", "-maxdepth", "0", "-printf", ""))("Codex's pro
       writeFileSync(join(root, path), "")
       utimesSync(join(root, path), at, at)
     }
-    const script = readFileSync(join(import.meta.dir, "../src/plugins/codex/guest/activity.sh"), "utf8").replaceAll("/root/", `${root}/root/`).replaceAll("/home/", `${root}/home/`)
+    const script = readFileSync(join(import.meta.dir, "../src/plugins/codex/guest/activity.sh"), "utf8").replace(/\/(root|home)\//g, (_m, dir) => `${root}/${dir}/`)
     return spawnSync("bash", ["-c", script], { encoding: "utf8" }).stdout
   }
 
@@ -257,7 +257,7 @@ describe.skipIf(!has("find", "/", "-maxdepth", "0", "-printf", ""))("Claude's pr
       writeFileSync(join(root, path), "")
       utimesSync(join(root, path), at, at)
     }
-    const script = readFileSync(join(import.meta.dir, "../src/plugins/claude/guest/activity.sh"), "utf8").replaceAll("/root/", `${root}/root/`).replaceAll("/home/", `${root}/home/`)
+    const script = readFileSync(join(import.meta.dir, "../src/plugins/claude/guest/activity.sh"), "utf8").replace(/\/(root|home)\//g, (_m, dir) => `${root}/${dir}/`)
     expect(spawnSync("bash", ["-c", script], { encoding: "utf8" }).stdout).toBe("1700000850\n")
   })
 })

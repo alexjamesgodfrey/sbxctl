@@ -228,6 +228,24 @@ _sbx_decompress() {
   fi
 }
 
+_SBX_TAR_XATTRS=(--xattrs --xattrs-include='*')
+case "${OSTYPE:-}" in
+  darwin*)
+    if ! tar --version 2>&1 | grep -q "GNU tar"; then
+      _SBX_TAR_XATTRS=()
+    fi
+    ;;
+esac
+
+_sbx_tar_extract() {
+  local target_dir="$1"
+  if [ "${#_SBX_TAR_XATTRS[@]}" -gt 0 ]; then
+    tar "${_SBX_TAR_XATTRS[@]}" --numeric-owner -xf - -C "$target_dir"
+  else
+    tar --numeric-owner -xf - -C "$target_dir"
+  fi
+}
+
 _sbx_find_mkfs() {
   local cand
   for cand in mkfs.ext4 /sbin/mkfs.ext4 /usr/sbin/mkfs.ext4; do
@@ -366,7 +384,7 @@ _sbx_stream_cache_part() {
   mkdir -p "$target_dir"
   curl -fsS --connect-timeout 2 --speed-limit 1 --speed-time 30 --max-time 180 "$cache_url" 2>/dev/null \
     | _sbx_decompress "$comp" \
-    | tar --xattrs --xattrs-include='*' --numeric-owner -xf - -C "$target_dir"
+    | _sbx_tar_extract "$target_dir"
   rc=("${PIPESTATUS[@]}")
   [ "${rc[0]:-1}" -eq 0 ] && [ "${rc[1]:-1}" -eq 0 ] && [ "${rc[2]:-1}" -eq 0 ] || return 1
   total_p_ms=$(( $(_sbx_now_ms) - t_p0 ))
@@ -772,7 +790,10 @@ if [ "${1:-}" = "--standby" ]; then
   wait "$standby_wait_pid" || exit 0
   trap - TERM INT
 
-  mapfile -d '' -t standby_cmd < <(jq -j '.[] + "\u0000"' "${RUN_DIR}/sbx-claim-command.json")
+  standby_cmd=()
+  while IFS= read -r -d '' _sbx_arg; do
+    standby_cmd+=("$_sbx_arg")
+  done < <(jq -j '.[] + "\u0000"' "${RUN_DIR}/sbx-claim-command.json")
   [ "${#standby_cmd[@]}" -gt 0 ] || die "missing standby claim command"
   set -- "${standby_cmd[@]}"
   if [ -f "${RUN_DIR}/sbx-claim-env.sh" ]; then
@@ -832,7 +853,7 @@ elif [ -s "${NITRO_DIR}/restore-compression" ]; then
   t_restore=$(_sbx_now_ms)
   _sbx_http_get "${snap_url}/restore" "$snap_token" \
     | _sbx_decompress "$restore_comp" \
-    | tar --xattrs --xattrs-include='*' --numeric-owner -xf - -C "$DISK"
+    | _sbx_tar_extract "$DISK"
   rc=("${PIPESTATUS[@]}")
   restore_ms=$(( $(_sbx_now_ms) - t_restore ))
   [ "${rc[0]:-1}" -eq 0 ] && [ "${rc[1]:-1}" -eq 0 ] && [ "${rc[2]:-1}" -eq 0 ] \

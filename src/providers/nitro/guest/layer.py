@@ -385,7 +385,7 @@ def _copy_entry(src: str, dst: str, st: os.stat_result) -> None:
         try:
             os.link(src, dst, follow_symlinks=False)
             return
-        except OSError:
+        except (OSError, NotImplementedError):
             os.symlink(os.readlink(src), dst)
             _apply_owner_and_mode(st, dst, is_symlink=True)
             _copy_xattrs(src, dst)
@@ -440,14 +440,14 @@ def merge_layers(
         if whiteout_xattr:
             try:
                 return os.getxattr(src, whiteout_xattr, follow_symlinks=False) == b"y"
-            except OSError:
+            except (OSError, AttributeError):
                 return False
         return False
 
     def is_opaque(src: str) -> bool:
         try:
             return os.getxattr(src, opaque_xattr, follow_symlinks=False) == b"y"
-        except OSError:
+        except (OSError, AttributeError):
             return False
 
     def apply_layer_dir(src_dir: str, dst_dir: str, rel_prefix: str) -> None:
@@ -537,6 +537,23 @@ def _clean_owned_dir(owned_dir: str) -> None:
     os.makedirs(owned_dir, exist_ok=True)
 
 
+_TAR_XATTR_ARGS: list[str] | None = None
+
+
+def _tar_xattr_args() -> list[str]:
+    global _TAR_XATTR_ARGS
+    if _TAR_XATTR_ARGS is None:
+        if sys.platform.startswith("linux"):
+            _TAR_XATTR_ARGS = ["--xattrs", "--xattrs-include=*"]
+        else:
+            try:
+                out = subprocess.run(["tar", "--version"], capture_output=True, text=True, timeout=5)
+                _TAR_XATTR_ARGS = ["--xattrs", "--xattrs-include=*"] if "GNU tar" in (out.stdout + out.stderr) else []
+            except OSError:
+                _TAR_XATTR_ARGS = []
+    return _TAR_XATTR_ARGS
+
+
 def _start_extract_pipeline(compression: str, target_dir: str) -> tuple[subprocess.Popen[bytes], subprocess.Popen[bytes]]:
     os.makedirs(target_dir, exist_ok=True)
     decomp = subprocess.Popen(
@@ -546,7 +563,7 @@ def _start_extract_pipeline(compression: str, target_dir: str) -> tuple[subproce
         stderr=subprocess.PIPE,
     )
     tar_proc = subprocess.Popen(
-        ["tar", "--xattrs", "--xattrs-include=*", "--numeric-owner", "-xf", "-", "-C", target_dir],
+        ["tar", *_tar_xattr_args(), "--numeric-owner", "-xf", "-", "-C", target_dir],
         stdin=decomp.stdout,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,

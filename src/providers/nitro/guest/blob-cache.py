@@ -25,11 +25,11 @@ import json
 import os
 import re
 import signal
+import socketserver
 import sys
 import threading
 import time
 import urllib.parse
-import uuid
 
 
 BLOB_KEY_RE = re.compile(r"^snapshots/[a-z0-9][a-z0-9._-]{0,120}$")
@@ -170,7 +170,7 @@ class BlobStore:
         return os.path.isfile(self._dst_path(digest_for_key(key)))
 
     def new_temp_path(self) -> str:
-        return os.path.join(self.tmp_dir, f"{uuid.uuid4().hex}.tmp")
+        return os.path.join(self.tmp_dir, f"{os.urandom(16).hex()}.tmp")
 
     def commit_temp(self, key: str, tmp_path: str, size: int) -> bool:
         """Atomically publish tmp_path for immutable key. Returns True if already existed."""
@@ -280,6 +280,12 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
     request_queue_size = 64
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 def parse_byte_range(header: str, total_size: int) -> tuple[int, int] | None:
@@ -608,7 +614,8 @@ def run_server(cfg_path: str) -> None:
     with open(cfg_path, encoding="utf-8") as f:
         cfg = json.load(f)
     listen = str(cfg.get("listen") or "0.0.0.0")
-    port = int(cfg.get("port") or 8081)
+    port_raw = cfg.get("port")
+    port = 8081 if port_raw is None else int(port_raw)
     cache_dir = str(cfg.get("cache_dir") or "/cache")
     max_bytes = int(cfg.get("max_bytes") or DEFAULT_MAX_BYTES)
     hmac_key = _load_hmac_key(cfg)
