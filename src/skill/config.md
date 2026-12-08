@@ -60,6 +60,7 @@ edit: when the same finding was there before your change, say so and leave it to
 
 ```toml
 default_profile = "work"              # the profile commands use without -p
+aws_profile = "acme"                  # the person's AWS sign-in on this machine, for every profile
 
 [defaults.ssh]                        # [defaults.SECTION]: shared by every profile
 enabled = true
@@ -75,6 +76,15 @@ memory = 16384
 A setting's value is, in order: the built-in default, then `[defaults.SECTION]`, then
 `[profiles.NAME.SECTION]`. `sbx profile settings NAME --json` shows each setting with the value
 in effect and `from`: `default`, `your defaults`, `yours`, or for a repo's profile `repo`.
+
+`aws_profile` is the one thing a person says once for all their profiles: the profile of the aws
+CLI on their machine that sbx signs in to AWS with (`sbx config aws-profile NAME` writes it, and
+without `NAME` reads it). It stands in wherever a profile names no sign-in of its own, which
+`profile settings` shows as `from: "your aws_profile"` on `secrets.profile`, `nitro.aws_profile`
+and `knowledge.aws_profile` (`state.profile` follows `secrets.profile`). It is read from the
+person's own config only: in a repo's `.sbxctl/config.toml` it does nothing, and `config check`
+says so. It gives no profile a provider: a profile is on AWS Nitro when its own `[nitro]` says
+so.
 
 A profile's name is lowercase letters, digits and dashes, 20 at most. A profile needs two
 things, and `config check` says which is missing:
@@ -171,8 +181,9 @@ sbx profile unset NAME SECTION.KEY
 - A repo's own table is set whole, under the repo's name:
   `sbx profile set NAME repo.app '{ panes = [{ label = "dev", command = "./dev.sh" }] }'`.
 - Anything deeper (`[profiles.NAME.mcp.servers.X]`, `[profiles.NAME.preview.repo.X]`) and
-  anything outside one profile (`default_profile`, `[defaults.*]`, a new profile) is not for
-  `profile set`: edit the file, then `sbx config check --json`. Keep a copy of the file beside
+  anything outside one profile is not for `profile set`. `default_profile` is
+  `sbx profile default NAME`, `aws_profile` is `sbx config aws-profile NAME`, a new profile is
+  `sbx profile add`. For `[defaults.*]`, edit the file, then `sbx config check --json`. Keep a copy of the file beside
   it first, as `profile set` does, and keep its comments and order.
 
 `sbx profile set` also works for a repo's profile: what it writes is the person's own layer for
@@ -201,7 +212,7 @@ default_profile = "work"
 [profiles.work.modal]
 profile = "acme"                       # a profile in ~/.modal.toml
 # or exe.dev:  [profiles.work.exe]    ssh_key = "~/.ssh/exe_dev_sbx"
-# or AWS:      [profiles.work.nitro]  region = "us-west-2", aws_profile = "acme"
+# or AWS:      [profiles.work.nitro]  region = "us-west-2"   (signed in as aws_profile, at the top of the file)
 
 [profiles.work.ssh]
 enabled = true                         # or [profiles.work.tailscale] enabled = true, tailnet = "name.ts.net"

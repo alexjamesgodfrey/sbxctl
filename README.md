@@ -45,8 +45,8 @@ any time): the file a teammate sent you, or a profile of your own on Modal, exe.
 which of your AWS profiles (or 1Password accounts) reads the team's credentials; and your default
 profile. Each answer is a command an agent can run too: `sbx config import FILE` adds a teammate's
 profiles to yours, `sbx profile add NAME --provider exe --ssh-key FILE` makes one of your own
-(Modal when no provider is named; `N` in `sbx tui` does the same), `sbx profile set NAME
-secrets.profile P` names your AWS profile, `sbx profile default NAME`. A repo's own
+(Modal when no provider is named; `N` in `sbx tui` does the same), `sbx config aws-profile P`
+names your AWS profile, once for every profile, `sbx profile default NAME`. A repo's own
 `.sbxctl/config.toml` works with no checkout of the repo: when it names its repo
 (`[profiles.NAME.sandbox] repo`) its sandboxes get that repo and run its `.sbxctl/setup.sh`
 (`sandbox.repo_setup`); `--repo OWNER/NAME` says which when it does not.
@@ -351,12 +351,27 @@ goes for your OpenCode model and providers. What is kept is what you had when yo
 Anyone who joins one of yours uses what runs in it, though: its agents act with your proxy, as they act
 on GitHub as you.
 
+**Your AWS sign-in, once.** Which profile of the `aws` CLI you sign in with is yours and your
+machine's, and the same whichever profile or repo you work in. Say it once:
+
+```sh
+sbx config aws-profile acme     # aws_profile = "acme", at the top of your config.toml
+sbx config aws-profile          # which it is, and which your machine has
+```
+
+sbx then signs in to AWS with it wherever a profile names no sign-in of its own: to read a
+provider's credentials (`[secrets]`), to reach the team's list of sandboxes (`[state]`), an AWS
+Nitro cluster (`[nitro]`) and an S3 knowledge store (`[knowledge]`). Without it, it is the `aws`
+CLI's default sign-in. A profile in another AWS account names its own (`secrets.profile`,
+`state.profile`, `nitro.aws_profile`, `knowledge.aws_profile`). A repo's config cannot say it for
+you.
+
 In a **shared** profile, yours are limited to what only touches your own machine: the sandboxes are
 everyone's, and whoever wakes one makes it from their configuration. Those settings are:
 
 | Setting | What it does |
 | --- | --- |
-| `secrets.profile`, `secrets.account` | your sign-in at the secret provider: the AWS profile, or the 1Password account, that reads the sandbox provider's token |
+| `secrets.profile`, `secrets.account` | your sign-in at the secret provider, for this profile only: the AWS profile (when it is not the one of `sbx config aws-profile`), or the 1Password account, that reads the sandbox provider's token |
 | `secrets.keep_hours` | for 1Password, which asks you to approve: how long what was read is kept on your machine (12; `0`: never) |
 | `models.anthropic_base_url`, `openai_base_url`, `key_secret` | your model proxy |
 | `rex.app` (`false`: leave Rex.app alone; sandboxes still run their Rex server), `rex.cli`, `rex.icon`, `rex.app_relaunch` | Rex.app here |
@@ -489,7 +504,7 @@ provider can be shared and the list doesn't depend on the compute. A profile has
 provider = "aws"            # a DynamoDB table, with each person's AWS sign-in
 # table = "sbx-state"
 # region = ""               # "": [secrets] region when the secret provider is AWS, else us-west-2
-# profile = ""              # yours: the AWS profile to use, when it isn't your default sign-in
+# profile = ""              # yours: the AWS profile to use, when it isn't the one you sign in with everywhere (`sbx config aws-profile`)
 ```
 
 ```toml
@@ -706,6 +721,7 @@ starts a new one from the latest snapshot.
 | `sbx tui` | a [terminal UI](#terminal-ui) over these commands |
 | `sbx profile ls`, `sbx profile show P`, `sbx doctor [-p P] [--provider X]` | the profiles; one resolved; is a profile ready (on each of its providers, or on one) |
 | `sbx config path`, `sbx config check` | where the configuration and the state are; is the configuration in order (settings sbx does not know, profiles that do not resolve), without touching anything |
+| `sbx config aws-profile [NAME] [--unset]` | your AWS sign-in on this machine, once for every profile: the `aws` CLI profile sbx uses wherever a profile names none of its own. Without `NAME`: which it is |
 | `sbx commands`, `sbx version` | every command, with the ones the profile's plugins add; which sbxctl this is |
 | `sbx skill show`, `sbx skill setup`, `sbx skill status`, `sbx skill remove` | the guide for [coding agents](#from-a-coding-agent), and its skill in each agent on this machine |
 
@@ -1134,7 +1150,7 @@ writing next to `sessions/`, with the same kind of index.
 | `[knowledge] backend` | |
 | --- | --- |
 | `"local"` (the default) | a directory on this machine: `path`, or `knowledge/` in sbx's state directory |
-| `"s3"` | a bucket: `bucket`, `region`, and `aws_profile` when it isn't your default sign-in. [infra/knowledge](infra/knowledge) makes the bucket and the policy with which everyone reads all of it and writes only under their own name. sbx keeps a copy on your machine and brings it up to date once per command, so listing and searching are fast |
+| `"s3"` | a bucket: `bucket`, `region`, and `aws_profile` when it isn't the sign-in you named for every profile (`sbx config aws-profile`). [infra/knowledge](infra/knowledge) makes the bucket and the policy with which everyone reads all of it and writes only under their own name. sbx keeps a copy on your machine and brings it up to date once per command, so listing and searching are fast |
 | `"modal"` | a Modal Volume v2 in `[modal]`'s workspace and environment: `volume` (default `"sbx-knowledge"`, created on first use). Reached through Modal's API with the profile's Modal credentials — nothing is mounted into sandboxes. sbx keeps a local copy keyed by each file's remote mtime and size, so listing and searching only download what changed |
 
 In `sbxctl.config.ts` anything that can `list`, `get` and `put` text by key can be a store
@@ -1695,7 +1711,7 @@ secret = "sbx-modal"        # an item with the fields token_id and token_secret
 
 | `[secrets] provider` | A secret is | Read with | Settings |
 | --- | --- | --- | --- |
-| `"aws"` | a secret in AWS Secrets Manager whose value is a JSON object, `{"token_id": "…", "token_secret": "…"}` | the `aws` CLI and your AWS sign-in (`aws login`, SSO, `AWS_PROFILE`) | `region` (`us-west-2`); `profile`, yours: the AWS profile to read with |
+| `"aws"` | a secret in AWS Secrets Manager whose value is a JSON object, `{"token_id": "…", "token_secret": "…"}` | the `aws` CLI and your AWS sign-in (`aws login`, SSO, `AWS_PROFILE`) | `region` (`us-west-2`); `profile`, yours: the AWS profile to read with, when it is not the one you named for every profile (`sbx config aws-profile`) |
 | `"1password"` | an item, by its title or id; its fields are the item's fields by their labels | 1Password's `op` CLI (version 2): the desktop app asks you to approve (turn on Settings > Developer > "Integrate with 1Password CLI"), or `OP_SERVICE_ACCOUNT_TOKEN` on a machine without the app | `vault` (any you can read); yours: `account`, the account to read with when you have several, and `keep_hours` (12) |
 
 What each sandbox provider wants in its secret: Modal `token_id` and `token_secret`; exe.dev `ssh_key`, the
@@ -1867,7 +1883,8 @@ section is back. Not on exe.dev: public tunnels, and volumes (so no `[cache]`).
 ```toml
 [profiles.work.nitro]
 region = "us-west-2"             # where the setup is
-# aws_profile = "acme"           # a profile of your aws CLI; without it, its default credentials
+# aws_profile = "acme"           # yours: a profile of your aws CLI for this profile only; without it, the one
+                                 # you named for every profile (`sbx config aws-profile`), else its default credentials
 ```
 
 A sandbox is a pod in a microVM of its own

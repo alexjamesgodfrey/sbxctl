@@ -83,4 +83,5 @@ The bucket must be empty first: what is in it is sbx's data, not the stack's.
 For a bucket set up another way, this is all of it: a bucket the person can list
 (`s3:ListBucket`), read under `v1/` (`s3:GetObject`) and write under their own
 `v1/repos/*/*/people/<person>/` (`s3:PutObject`), reached with whatever sign-in the `aws` CLI
-finds (`[knowledge] aws_profile` names another).
+finds (`sbx config aws-profile NAME` names another for every profile, `[knowledge] aws_profile`
+for one).

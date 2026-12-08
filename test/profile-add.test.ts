@@ -55,6 +55,8 @@ describe("sbx profile add", () => {
     expect(key.notes).toEqual([expect.stringContaining("ssh-keygen -t ed25519")])
     const modal = JSON.parse(sbx(["profile", "add", "own", "--modal-profile", "jdoe", "--json"]).stdout)
     expect(modal.notes).toEqual([expect.stringContaining("modal token new --profile jdoe")])
+    const aws = JSON.parse(sbx(["profile", "add", "big", "--provider", "nitro", "--aws-profile", "nope", "--json"]).stdout)
+    expect(aws.notes).toEqual([expect.stringContaining("aws configure sso --profile nope")])
     expect(JSON.parse(sbx(["profile", "add", "work", "--json"]).stdout).notes).toEqual([])
   })
 
@@ -122,6 +124,16 @@ describe("the TUI's new profile", () => {
     const nitro = walk((label) => ({ Provider: "nitro", Name: "aws", "AWS region": "us-west-2", "AWS profile": "", Repo: "" })[label]!)
     expect(nitro.asked).toEqual(["Provider", "Name", "AWS region", "AWS profile", "Repo"])
     expect(nitro.command).toEqual(["profile", "add", "aws", "--provider", "nitro", "--region", "us-west-2"])
+  })
+
+  test("an AWS sign-in named for every profile is the answer already, unless another is picked", () => {
+    const action = newProfile([], found, (field) => (field.flag === "aws-profile" ? "everywhere" : undefined))
+    const ask = action.asks!.find((a) => a.label === "AWS profile")!
+    const choices = typeof ask.choices === "function" ? ask.choices(["nitro", "aws", "us-west-2"]) : ask.choices
+    expect(choices).toEqual({ options: [{ value: "", label: "none: everywhere, the one you named for every profile" }, { value: "acme", label: "acme" }], selected: "" })
+    // The other questions are as they were.
+    const key = action.asks!.find((a) => a.label === "ssh key")!
+    expect(typeof key.choices === "function" && key.choices(["exe", "lab"])).toMatchObject({ selected: "~/.ssh/exe_dev_sbx" })
   })
 
   test("the first provider is the one chosen, and a taken name is turned down", () => {

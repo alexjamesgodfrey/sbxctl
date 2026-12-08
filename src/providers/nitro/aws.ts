@@ -98,12 +98,12 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     // What to do about it, where that is known: a `fix` in `sbx doctor` is read as the next step.
     if (/config profile \(.*\) could not be found/i.test(stderr)) {
       return new SbxError({
-        message: `the aws CLI on this machine has no profile called ${config.awsProfile}: make it (\`aws configure sso --profile ${config.awsProfile}\`, or \`aws configure --profile ${config.awsProfile}\`), or name the one you sign in with in [nitro] aws_profile`,
+        message: `the aws CLI on this machine has no profile called ${config.awsProfile}: make it (\`aws configure sso --profile ${config.awsProfile}\`, or \`aws configure --profile ${config.awsProfile}\`), or name the one you sign in with: \`sbx config aws-profile <yours>\` (or [nitro] aws_profile, where the profile names its own)`,
       })
     }
     if (/Unable to locate credentials|ExpiredToken|Token has expired|sso login|AuthFailure|InvalidClientTokenId/i.test(stderr)) {
       return new SbxError({
-        message: `sign in to AWS first${config.awsProfile ? ` (\`aws sso login --profile ${config.awsProfile}\`, or however ${config.awsProfile} signs in)` : " (`aws sso login`, or set [nitro] aws_profile)"}: aws ${args.slice(0, 2).join(" ")} said: ${line}`,
+        message: `sign in to AWS first${config.awsProfile ? ` (\`aws sso login --profile ${config.awsProfile}\`, or however ${config.awsProfile} signs in)` : " (`aws sso login`, or name the profile you sign in with: `sbx config aws-profile <yours>`)"}: aws ${args.slice(0, 2).join(" ")} said: ${line}`,
       })
     }
     if (/AccessDenied|not authorized/i.test(stderr)) {

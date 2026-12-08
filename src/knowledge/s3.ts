@@ -40,8 +40,8 @@ export const s3Store = (options: S3StoreOptions, overrides: S3StoreOverrides = {
     const done = await run("aws", [...args, "--region", region, ...(options.profile ? ["--profile", options.profile] : [])], { timeoutMs: 300_000, ...(input === undefined ? {} : { input }) })
     if (done.code === 0) return
     const why = (done.stderr || done.stdout).trim().split("\n").pop()?.slice(0, 300) ?? `exit ${done.code}`
-    const signedOut = /expired|credentials|sso|login|token/i.test(why)
-    throw new Error(`could not ${what} ${description}: ${why}${signedOut ? `. ${signIn(options.profile)}` : ""}`)
+    const signedOut = /expired|credentials|sso|login|token|could not be found/i.test(why)
+    throw new Error(`could not ${what} ${description}: ${why}${signedOut ? `. ${signIn(options.profile, why)}` : ""}`)
   }
   let pulled: Promise<void> | undefined
   /** Once per command: what others wrote since. What this machine wrote is there already. */

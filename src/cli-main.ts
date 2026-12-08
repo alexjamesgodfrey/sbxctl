@@ -19,7 +19,7 @@ import { profilesOf, sandboxReport, wakeReport, type ProfileInfo } from "./core/
 import { served } from "./core/served.ts"
 import { writePersonSetting } from "./core/person-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
-import { earlierNames, MACHINE_ONLY, ownSecretValue, PERSON_ONLY, todaysName, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
+import { earlierNames, MACHINE_ONLY, ownSecretValue, PERSON_ONLY, todaysName, withAwsProfile, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
 import { me, releaseHeld } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
 import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
@@ -286,6 +286,66 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       if (v.json) printJson({ profiles: made.profiles, replaced: made.replaced, defaultProfile: made.defaultProfile, repo: v.repo ?? null, dropped: made.dropped, notes: made.notes, file: path, dryRun, ...(copy ? { copy } : {}) })
       return 0
     }
+    // The person's AWS sign-in on this machine, said once for every profile (`aws_profile`).
+    if (action === "aws-profile") {
+      const given = parseArgs({ args: more, options: { json: { type: "boolean" }, unset: { type: "boolean" } }, allowPositionals: true, strict: true })
+      const [name, extra] = given.positionals
+      const unset = given.values.unset ?? false
+      const json = given.values.json ?? false
+      if (extra !== undefined || (unset && name !== undefined)) throw fail(`usage: ${prog} config aws-profile [NAME] [--unset] [--json]`)
+      const code = join(CONFIG_DIR, "sbxctl.config.ts")
+      if (existsSync(code)) throw fail(`your configuration is code (${code}): name the AWS profile there, where it makes the providers (awsSecrets({ profile }), nitro({ awsProfile }))`)
+      const path = join(CONFIG_DIR, "config.toml")
+      const before = existsSync(path) ? readFileSync(path, "utf8") : ""
+      type Table = Record<string, unknown>
+      const table = (value: unknown): Table => (typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Table) : {})
+      let file: Table
+      try {
+        file = parse(before) as Table
+      } catch (cause) {
+        throw fail(`${path} is not valid TOML: ${text(cause).split("\n")[0]}`)
+      }
+      const current = typeof file.aws_profile === "string" && file.aws_profile ? file.aws_profile : null
+      const { awsProfiles } = await import("./core/new-profile.ts")
+      const onThisMachine = awsProfiles()
+      // A profile that names a sign-in of its own keeps it: say which, so that nobody wonders.
+      const own = Object.entries(table(file.profiles)).flatMap(([profile, sections]) =>
+        ["secrets.profile", "state.profile", "nitro.aws_profile", "knowledge.aws_profile"].flatMap((key) =>
+          [key, ...earlierNames(key)].flatMap((written) => {
+            const [section, setting] = written.split(".") as [string, string]
+            const value = table(table(sections)[section])[setting]
+            return typeof value === "string" && value ? [{ profile, setting: written, value }] : []
+          }),
+        ),
+      )
+      if (name === undefined && !unset) {
+        if (json) printJson({ awsProfile: current, file: path, awsProfiles: onThisMachine, own })
+        else {
+          console.log(current ?? "none: sbx signs in to AWS with the aws CLI's default sign-in")
+          if (onThisMachine.length) console.log(`the aws CLI on this machine has: ${onThisMachine.join(", ")}`)
+          for (const o of own) console.log(`${o.profile} names its own: ${o.setting} = ${o.value}`)
+        }
+        return 0
+      }
+      if (name !== undefined && !/^[^\s"'\\[\]#=]+$/.test(name)) throw fail(`an AWS profile's name has no spaces or quotes in it, and ${JSON.stringify(name)} does${onThisMachine.length ? ` (the aws CLI on this machine has: ${onThisMachine.join(", ")})` : ""}`)
+      const after = withAwsProfile(before, name)
+      const changed = after !== before
+      let copy: string | undefined
+      if (changed) {
+        mkdirSync(dirname(path), { recursive: true })
+        copy = before ? keepCopy(path, before) : undefined
+        writeFileSync(path, after, { mode: 0o600 })
+      }
+      const found = name === undefined || onThisMachine.includes(name)
+      if (name === undefined) say(changed ? `aws_profile taken out of ${path}: sbx signs in to AWS with the aws CLI's default sign-in` : "there was no aws_profile to take out")
+      else say(changed ? `sbx signs in to AWS as the profile ${name}, for every profile (aws_profile in ${path})` : `aws_profile was ${name} already`)
+      if (!found) say(`note: the aws CLI on this machine has no profile called ${name}${onThisMachine.length ? ` (it has: ${onThisMachine.join(", ")})` : ""}: \`aws configure sso --profile ${name}\` makes one`)
+      for (const o of name === undefined ? [] : own) {
+        say(o.value === name ? `note: ${o.profile} says the same itself (${o.setting}), which it no longer needs: \`${prog} profile unset ${o.profile} ${o.setting}\`` : `note: ${o.profile} names its own (${o.setting} = ${o.value}) and keeps it: \`${prog} profile unset ${o.profile} ${o.setting}\` to use ${name} there too`)
+      }
+      if (json) printJson({ awsProfile: name ?? null, changed, file: path, ...(copy ? { copy } : {}), ...(name === undefined ? {} : { found, own }) })
+      return 0
+    }
     const v = parseArgs({ args: more, options: { json: { type: "boolean" } }, strict: true }).values
     if (action === "path") {
       const paths = configPaths()
@@ -313,7 +373,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       }
       return report.ok ? 0 : 1
     }
-    throw fail(`usage: ${prog} config path [--json] | ${prog} config check [--json] | ${prog} config import FILE [--repo R] [--replace] [--dry-run] [--json] | ${prog} config setup`)
+    throw fail(`usage: ${prog} config path [--json] | ${prog} config check [--json] | ${prog} config aws-profile [NAME] [--unset] [--json] | ${prog} config import FILE [--repo R] [--replace] [--dry-run] [--json] | ${prog} config setup`)
   }
 
   // Every command there is. With a configuration, also those of the profile's plugins.

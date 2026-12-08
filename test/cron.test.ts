@@ -79,7 +79,8 @@ describe("[cron]", () => {
 
 describe("what a cron is handed", () => {
   test("a profile of your own: your config.toml without your other profiles and your machine's sign-ins, as a person called cron with no apps", async () => {
-    config(TEAM + CRON + OTHER)
+    // Your AWS sign-in for every profile is this machine's too.
+    config('aws_profile = "everywhere"\n' + TEAM + CRON + OTHER)
     const root = await loadRoot(TMP)
     const job = await cronJob(root, root.profile("team"))
     expect(job.profile).toBe("team")
@@ -88,6 +89,7 @@ describe("what a cron is handed", () => {
     expect(job.files.map((file) => file.path)).toEqual(["config/config.toml"])
     const file = parse(job.files[0]!.content) as { profiles: Record<string, Record<string, Record<string, unknown>>> }
     expect(Object.keys(file.profiles)).toEqual(["team"])
+    expect(file).not.toHaveProperty("aws_profile")
     expect(file.profiles.team!.modal).toEqual({ secret: "team/modal", workspace: "acme", environment: "dev" })
     expect(file.profiles.team!.t3).toEqual({ app: false })
     expect(file.profiles.team!.rex).toEqual({ app: false })

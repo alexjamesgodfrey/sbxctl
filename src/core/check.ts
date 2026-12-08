@@ -173,9 +173,11 @@ export const unknownSettings = (file: ConfigFile, text: string): ConfigProblem[]
   } catch (cause) {
     return [{ level: "error", file: file.path, message: `${file.path} is not valid TOML: ${cause instanceof Error ? cause.message.split("\n")[0] : String(cause)}` }]
   }
-  const top = Object.keys(FILE_KEYS).filter((key) => key !== "sbxctl" || file.whose === "repo")
+  const top = Object.keys(FILE_KEYS).filter((key) => (key !== "sbxctl" || file.whose === "repo") && (key !== "aws_profile" || file.whose !== "repo"))
   for (const key of Object.keys(parsed)) {
-    if (!top.includes(key)) {
+    if (key === "aws_profile" && file.whose === "repo") {
+      problems.push({ level: "warning", file: file.path, setting: key, message: "aws_profile at the top of a repo's config is not read: which AWS profile a person signs in with is theirs to say, in their own config (`sbx config aws-profile NAME`)" })
+    } else if (!top.includes(key)) {
       problems.push({ level: "warning", file: file.path, setting: key, message: `${key} at the top of the file is not something sbx reads: there is ${top.join(", ")}. A profile's settings go under [profiles.NAME.SECTION].${meant(key, top)}` })
     }
   }

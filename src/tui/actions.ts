@@ -360,9 +360,14 @@ export const commandLine = (command: string[]) =>
  * A new profile of the person's own: which provider (the first unless another is picked), its
  * name, what that provider needs, and its repo; then `sbx profile add`. `found` is what this
  * machine has to pick from for a field (Modal profiles, ssh keys, AWS profiles), read only when
- * that question is put; with nothing found, the answer is typed.
+ * that question is put; with nothing found, the answer is typed. `said` is what the person named
+ * once for every profile (their AWS sign-in): then that is the answer unless another is picked.
  */
-export const newProfile = (taken: ReadonlyArray<string>, found: (field: Field) => string[] = (field) => field.found()): Action => {
+export const newProfile = (
+  taken: ReadonlyArray<string>,
+  found: (field: Field) => string[] = (field) => field.found(),
+  said: (field: Field) => string | undefined = (field) => field.yours?.(),
+): Action => {
   const fields = NEW_PROVIDERS.flatMap((provider) => provider.fields.map((field) => ({ provider: provider.id, field })))
   return {
     id: "new profile",
@@ -391,6 +396,9 @@ export const newProfile = (taken: ReadonlyArray<string>, found: (field: Field) =
         pattern: field.fallback === "" ? /^\S*$/ : /^\S+$/,
         choices: () => {
           const options = found(field)
+          // Said once for every profile already: that is the answer unless another is picked.
+          const yours = said(field)
+          if (yours) return { options: [{ value: "", label: `none: ${yours}, the one you named for every profile` }, ...options.map((value) => ({ value, label: value }))], selected: "" }
           if (!options.length) return undefined
           const empty = field.fallback === "" ? [{ value: "", label: "none: the default" }] : []
           return { options: [...options.map((value) => ({ value, label: value })), ...empty], selected: options[0]! }

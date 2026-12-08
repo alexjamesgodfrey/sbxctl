@@ -182,10 +182,11 @@ command fails and says which there are.
 | `sbx profile set NAME SECTION.KEY VALUE` | change one setting | `--json`: `{ profile, setting, value, changed, file, copy }` |
 | `sbx profile unset NAME SECTION.KEY` | take one setting out again | `--json`: the same, with `value` null |
 | `sbx profile default NAME` | make it the profile commands use without `-p` | `--json`: `{ defaultProfile, changed, file, copy }` |
+| `sbx config aws-profile [NAME]` | the person's AWS sign-in on this machine, said once for every profile: the profile of the aws CLI that sbx uses wherever a profile names none of its own. Without `NAME`: which it is, and which the machine has. `--unset` takes it out. A name the machine's aws CLI does not have is written all the same, with `found: false`: making that profile is the person's (`aws configure sso --profile NAME`), so say so | `--json`: `{ awsProfile, file, awsProfiles, own }`; with `NAME`: `{ awsProfile, changed, file, copy, found, own }` (`own`: the profiles that name a sign-in of their own, and keep it) |
 | `sbx profile rm NAME` | remove a profile from the person's config. Ask first | `--json`: `{ removed, file, copy }` |
 | `sbx doctor [-p PROFILE] [--provider P]` | is the profile ready: credentials, and what each plugin needs. Exit 1 when not. A profile with several providers is checked on each: `ready` and `findings` are about its own, and `otherProviders` has `{ name, provider, ready, findings }` for each other one, with only the findings that differ. With `--provider P`: that one alone | `--json` |
 | `sbx config path` | where the configuration and the state are | `--json` |
-| `sbx config setup` | questions for a person at a terminal: a teammate's file, their sign-ins, the default profile. Never run it: each answer is one of `config import`, `profile add`, `profile set`, `profile default` | |
+| `sbx config setup` | questions for a person at a terminal: a teammate's file, their sign-ins, the default profile. Never run it: each answer is one of `config import`, `profile add`, `config aws-profile`, `profile set`, `profile default` | |
 | `sbx config check` | check the configuration without touching anything. Exit 1 when something is wrong | `--json` |
 | `sbx config import FILE [--repo R] [--replace] [--dry-run]` | add the profiles of a configuration the person was given to theirs (`FILE` `-`: stdin). `--repo R`: the file is that repo's own `.sbxctl/config.toml`, and does not name the repo | `--json`: `{ profiles, replaced, defaultProfile, repo, dropped, notes, file, dryRun, copy }` |
 | `sbx state setup [-p PROFILE]` | make the store a shared profile keeps its sandboxes in (a DynamoDB table, a D1 database), once. The person's decision: it makes something in their account | `--json`: `{ profile, state, made }` |
@@ -282,8 +283,8 @@ sbx doctor -p deployment --json                # what is still needed, and by wh
   sandboxes, nothing is imported: they run `sbx trust` in it (rule 6).
 - **A profile the person has already** is refused. Use `--replace` only when they say the new one
   replaces theirs; the old file is kept beside it (`copy`).
-- **What is left out** is in `dropped`: a repo's pin, and a default profile when the person has
-  one already. `defaultProfile` is the one in effect; to make an imported one the default, when
+- **What is left out** is in `dropped`: a repo's pin, the sender's own `aws_profile`, and a
+  default profile when the person has one already. `defaultProfile` is the one in effect; to make an imported one the default, when
   the person wants that: `sbx profile default NAME`.
 - **A token in it** (a key, a password, `ghp_...`): it never goes into the configuration, and
   `config import` refuses a file with one. Import the rest from a copy without the token's line,
@@ -297,21 +298,28 @@ sbx doctor -p deployment --json                # what is still needed, and by wh
 What `doctor` then reports with level `fix` is mostly the person's own sign-in: to AWS or
 1Password, where the profile's provider credentials are kept (`sbx profile show NAME` says
 which, as `credentials`), or to GitHub. Pass each on with its `fix`. Which of their sign-ins sbx
-reads with is theirs to say: for AWS (`secrets.provider` `"aws"`, the default) it is an AWS
-profile in their `~/.aws/config`, `secrets.profile`, which also reaches a DynamoDB `[state]`;
-for 1Password, `secrets.account`. Ask, then `sbx profile set NAME secrets.profile THEIRS`. Report the profiles
-added, the default one, and what is left for the person.
+reads with is theirs to say. For AWS it is a profile in their `~/.aws/config`, said once for
+every profile of sbx: ask which (`sbx config aws-profile --json` lists the ones on the machine,
+and says whether one is set already), then `sbx config aws-profile THEIRS`. That one sign-in reads
+the provider's credentials, reaches a DynamoDB `[state]`, an AWS Nitro cluster and an S3
+knowledge store, in every profile, a repo's included. Only a profile whose AWS account is another
+one names its own (`secrets.profile`, `state.profile`, `nitro.aws_profile`,
+`knowledge.aws_profile`, with `sbx profile set NAME ...`): do not set those to repeat the one
+that is theirs everywhere. For 1Password it is `secrets.account`, per profile. Report the
+profiles added, the default one, and what is left for the person.
 
 ### Make a profile of the person's own
 
 When the person has no configuration from a teammate and wants their own account to run
 sandboxes in. Which provider, and which of their sign-ins, are theirs to say: ask when they have
-not.
+not. This is for work the person has no profile for. Sandboxes of a profile they already have
+that should run somewhere else as well ("some of my work sandboxes on AWS") are not a new
+profile: [give that profile the other provider](#give-a-profile-another-provider).
 
 ```sh
 sbx profile add work --dry-run --json                 # Modal, with the active profile in ~/.modal.toml
 sbx profile add work --provider exe --ssh-key ~/.ssh/exe_dev_sbx --repo acme/api --json
-sbx profile add aws --provider nitro --region us-west-2 --aws-profile acme --json
+sbx profile add aws --provider nitro --region us-west-2 --json   # its AWS sign-in: the one `sbx config aws-profile` names, else one found on the machine
 sbx doctor -p work --json                             # what is still needed
 ```
 
@@ -320,6 +328,28 @@ the output is what was written to the provider's section, defaults included. A m
 (in `notes`, and in `doctor`) is the person's to make (`modal token new --profile NAME`; an ssh key added to their exe.dev
 account; `aws configure sso`), and `doctor` says which. A Nitro profile also needs its cluster,
 set up once (`infra/nitro`): that is not yours to make.
+
+### Give a profile another provider
+
+When sandboxes of a profile the person has should also run on another provider: some on Modal,
+some on the team's AWS cluster. One profile, with a section for each. Its repos, plugins,
+sign-ins and settings then hold for both, which a second profile would have to repeat.
+
+```sh
+sbx profile ls --json                            # the profile's `providers` now: one
+sbx profile set work provider modal              # first: which a new sandbox is made on unless another is asked for
+sbx profile set work nitro.region us-west-2      # then the other one's section: [nitro] region, [exe] ssh_key, [modal] profile
+sbx config check --json
+sbx profile ls --json                            # `providers`: both, the default first
+sbx doctor -p work --provider nitro --json       # what the new one still needs
+```
+
+Set `provider` before the second section: a profile with two sections and no `provider` does not
+resolve. The person's AWS sign-in is not a setting of the profile: `sbx config aws-profile NAME`,
+once. What `doctor` lists for the new provider (`sbx init`, `sbx aws-setup`, secrets, an entry on
+the cluster) changes a cloud account, so it is the person's to run. Then
+`sbx up NAME --provider nitro --no-open` makes a sandbox there, and without `--provider` it is
+made where it always was.
 
 ### Run something in a sandbox
 
@@ -637,7 +667,7 @@ sbx profile show work                            # "state": which table, in whic
 ```
 
 With `aws`, the table is `sbx-state` in `[secrets] region` (or `us-west-2`), reached with the
-sign-in `[secrets] profile` names (or the default one); `state.table`, `state.region` and
+person's AWS sign-in (`sbx config aws-profile`, or the aws CLI's default); `state.table`, `state.region` and
 `state.profile` say otherwise when the person gives them. With `cloudflare` it needs
 `state.account_id` and `state.secret` (a secret of the profile's secret provider holding the API
 token as `api_token`): ask the person for both. Then tell the person what is left, which is theirs:

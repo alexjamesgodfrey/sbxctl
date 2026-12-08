@@ -88,7 +88,7 @@ const filesUnder = (dir: string): Array<{ path: string; content: string }> => {
  * Refuses a profile the cron could not wake a sandbox of, saying what stands in the way.
  */
 export const cronJob = async (root: Root, profile: ProfileConfig): Promise<CronJob> => {
-  const { withoutProfile, withSetting, earlierNames } = await import("./toml.ts")
+  const { withoutProfile, withSetting, withAwsProfile, earlierNames } = await import("./toml.ts")
   const { loadUser } = await import("./config.ts")
   if (!profile.state) {
     refuse(
@@ -119,6 +119,8 @@ export const cronJob = async (root: Root, profile: ProfileConfig): Promise<CronJ
     if (!user?.path.endsWith(".toml")) refuse(`profile ${profile.name} builds on your configuration, which is code${user ? ` (${user.path})` : ""}: the cron is set up from a config.toml`)
     config = readFileSync(user!.path, "utf8")
     for (const other of user!.names) if (other !== profile.base) config = withoutProfile(config, other)
+    // Your AWS sign-ins are this machine's: where the cron runs it has its own.
+    config = withAwsProfile(config, undefined)
     for (const key of ["secrets.profile", "state.profile", "knowledge.aws_profile", "nitro.aws_profile"]) {
       for (const name of [key, ...earlierNames(key)]) config = withSetting(config, profile.base, name, undefined)
     }
