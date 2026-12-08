@@ -1021,16 +1021,24 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const part = partOf(sandbox)
         yield* eachSoft("before sleep", (p) => (part(p) && p.beforeSleep ? lift(p.id, () => p.beforeSleep!(wctx(p, sandbox), handle(instance))) : undefined))
         const t1 = Date.now()
-        // Stopping cleanly is best effort. If it can't be confirmed (the connection dropped, e.g.
-        // because this machine slept mid-way), the snapshot is still taken: an instance must never
-        // be left running with its services half-stopped.
-        const stopRes = yield* instance
-          .exec("[ -x /run/sbx/stop.sh ] && /run/sbx/stop.sh; rm -rf /run/sbx/*", { timeoutSeconds: 180 })
-          .pipe(Effect.catch((e) => Effect.sync(() => (say(`warning: couldn't confirm a clean stop (${e.message}); snapshotting anyway`), null))))
-        const t2 = Date.now()
-        yield* sharing.holding(name)
-        const stopConfirmed = stopRes !== null && stopRes.code === 0 && stopRes.stdout.split(/\r?\n/).some((line) => line.trim() === "stopped")
-        const taken = yield* (stopConfirmed && instance.snapshotSynced ? instance.snapshotSynced : instance.snapshot).pipe(Effect.result)
+        let t2 = t1
+        const taken = yield* (instance.stopAndSnapshot
+          ? Effect.gen(function* () {
+              yield* sharing.holding(name)
+              return yield* instance.stopAndSnapshot!.pipe(Effect.result)
+            })
+          : Effect.gen(function* () {
+              // Stopping cleanly is best effort. If it can't be confirmed (the connection dropped, e.g.
+              // because this machine slept mid-way), the snapshot is still taken: an instance must never
+              // be left running with its services half-stopped.
+              const stopRes = yield* instance
+                .exec("[ -x /run/sbx/stop.sh ] && /run/sbx/stop.sh; rm -rf /run/sbx/*", { timeoutSeconds: 180 })
+                .pipe(Effect.catch((e) => Effect.sync(() => (say(`warning: couldn't confirm a clean stop (${e.message}); snapshotting anyway`), null))))
+              t2 = Date.now()
+              yield* sharing.holding(name)
+              const stopConfirmed = stopRes !== null && stopRes.code === 0 && stopRes.stdout.split(/\r?\n/).some((line) => line.trim() === "stopped")
+              return yield* (stopConfirmed && instance.snapshotSynced ? instance.snapshotSynced : instance.snapshot).pipe(Effect.result)
+            }))
         if (taken._tag === "Failure") {
           // It may have put itself to sleep in the meantime, which is just as good.
           if (yield* instance.alive.pipe(Effect.catch(() => Effect.succeed(true)))) return yield* taken.failure
@@ -1044,7 +1052,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const older = keep(sandbox, snapshot)
         yield* instance.terminate
         store.update(name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
-        notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), instance.id] })
+        if (!provider.noExitSnapshotOnTerminate) {
+          notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), instance.id] })
+        }
         yield* prune(name, older)
         const parts = { "before sleep": t1 - t0, stopping: t2 - t1, snapshot: t3 - t2 }
         const detail = Object.entries(parts).filter(([, ms]) => ms >= 3000).map(([k, ms]) => `${k} ${Math.round(ms / 1000)}s`).join(", ")
@@ -1080,8 +1090,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           yield* sharing.holding(name)
           // Where the instance is its own snapshot, stopping it would leave it behind.
           yield* options.keepSnapshot || !instance.destroy ? instance.terminate : instance.destroy
-          // The provider snapshots it on the way out all the same: wait briefly for that, to delete it.
-          yield* Effect.ignore(provider.discardExitSnapshot(instance.id).pipe(Effect.retry({ times: 6, schedule: Schedule.spaced("3 seconds") })))
+          // Providers that snapshot on terminate leave an exit snapshot to discard.
+          if (!provider.noExitSnapshotOnTerminate) {
+            yield* Effect.ignore(provider.discardExitSnapshot(instance.id).pipe(Effect.retry({ times: 6, schedule: Schedule.spaced("3 seconds") })))
+          }
         }
         yield* sharing.holding(name)
         if (!options.keepSnapshot) {

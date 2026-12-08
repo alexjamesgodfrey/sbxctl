@@ -3009,4 +3009,321 @@ describe("direct K8s WebSocket exec, fast sleep, batch ls, and legacy concurrent
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test("exportAwsCredentials caches credentials across processes on disk and invalidates cleanly", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-aws-diskcache-"))
+    const binDir = join(dir, "bin")
+    const stateDir = join(dir, "state")
+    const awsConfig = join(dir, "config")
+    const awsCreds = join(dir, "credentials")
+    const logFile = join(dir, "calls.log")
+    mkdirSync(binDir, { recursive: true })
+    writeFileSync(awsConfig, "[profile testprof]\nregion = us-west-2\n")
+    writeFileSync(awsCreds, "[testprof]\n")
+    const fakeAws = `#!/usr/bin/env bash
+echo "called" >> ${JSON.stringify(logFile)}
+cat <<'EOF'
+{"AccessKeyId":"AKIADISK1","SecretAccessKey":"secdisk1","SessionToken":"tokdisk1","Expiration":"2099-01-01T00:00:00Z"}
+EOF
+`
+    writeFileSync(join(binDir, "aws"), fakeAws, { mode: 0o755 })
+
+    const runScript = (code: string) => {
+      const res = spawnSync(process.execPath, ["-e", code], {
+        cwd: resolve(import.meta.dir, ".."),
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          SBX_STATE_DIR: stateDir,
+          AWS_CONFIG_FILE: awsConfig,
+          AWS_SHARED_CREDENTIALS_FILE: awsCreds,
+          AWS_EC2_METADATA_DISABLED: "true",
+        },
+        encoding: "utf8",
+      })
+      expect({ status: res.status, stderr: res.stderr }).toEqual({ status: 0, stderr: "" })
+      return res.stdout.trim()
+    }
+
+    try {
+      const importPath = JSON.stringify(resolve(import.meta.dir, "../src/core/aws-sigv4.ts"))
+      const out1 = runScript(`import { exportAwsCredentials } from ${importPath}; const c = await exportAwsCredentials("testprof", undefined, { allowEnv: false }); console.log(c.AccessKeyId);`)
+      const out2 = runScript(`import { exportAwsCredentials } from ${importPath}; const c = await exportAwsCredentials("testprof", undefined, { allowEnv: false }); console.log(c.AccessKeyId);`)
+      expect([out1, out2]).toEqual(["AKIADISK1", "AKIADISK1"])
+      expect(readFileSync(logFile, "utf8").trim().split("\n")).toHaveLength(1)
+
+      // Invalidation removes the disk cache and forces a fresh export on the next process.
+      runScript(`import { invalidateAwsCredentials, exportAwsCredentials } from ${importPath}; invalidateAwsCredentials("testprof"); const c = await exportAwsCredentials("testprof", undefined, { allowEnv: false }); console.log(c.AccessKeyId);`)
+      expect(readFileSync(logFile, "utf8").trim().split("\n")).toHaveLength(2)
+
+      // Editing AWS config invalidates the key hash on the next process too.
+      writeFileSync(awsConfig, "[profile testprof]\nregion = us-east-1\noutput = json\n")
+      runScript(`import { exportAwsCredentials } from ${importPath}; const c = await exportAwsCredentials("testprof", undefined, { allowEnv: false }); console.log(c.AccessKeyId);`)
+      expect(readFileSync(logFile, "utf8").trim().split("\n")).toHaveLength(3)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("Nitro sleep uses single-exec --stop-first --snapshot and skips leftovers/discardExitSnapshot S3 GETs", async () => {
+    const fake = fakeNitro()
+    fake.onExec = (cmd) => (cmd.includes("/run/sbx/state") ? { code: 0, stdout: "S:ready\n", stderr: "" } : { code: 0, stdout: "", stderr: "" })
+    const def = nitroWith(REGION, { transport: fake.transport })
+    const store = new state.Store(":memory:")
+    const dir = mkdtempSync(join(tmpdir(), "sbx-single-sleep-"))
+    try {
+      const engine = await Effect.runPromise(
+        makeEngine(
+          {
+            name: "work",
+            base: "work",
+            dir,
+            source: "test",
+            shared: false,
+            settings: { cpu: 2, memoryMiB: 4096, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 2, git: { name: "", email: "" }, welcome: { enabled: false, prompt: "" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {} },
+            provider: def,
+            plugins: [],
+          },
+          store,
+        ).pipe(Effect.provide(def.layer), Effect.provideService(Clock.Clock, realClock)),
+      )
+      const on = <A>(eff: Effect.Effect<A, SbxError, SandboxProvider>) => Effect.runPromise(eff.pipe(Effect.provide(def.layer), Effect.provideService(Clock.Clock, realClock)))
+
+      await on(engine.up("api", { open: false }))
+      fake.execs.length = 0
+      fake.calls.length = 0
+
+      await on(engine.sleep("api"))
+      expect(fake.calls.some((c) => c.cmd === "kubectl" && c.args.includes("--stop-first") && c.args.includes("--snapshot"))).toBe(true)
+      expect(fake.execs.some((e) => e.command.includes("/run/sbx/stop.sh"))).toBe(false)
+      expect((store.get("api")!.plugins.core as Record<string, unknown>).leftovers).toBeUndefined()
+
+      await on(engine.up("api", { open: false }))
+      await on(engine.rm("api", { force: true }))
+      expect(fake.calls.some((c) => c.cmd === "aws" && c.args.some((a) => a.includes("exits/sbx-api/")))).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("cluster.create waits via Watch when existing pod is terminating, then creates fresh pod without NameInUse", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-wait-del-"))
+    const ca = generateEphemeralCa("wait-del-ca")
+    const req = spawnSync("openssl", ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", join(dir, "k.key"), "-subj", "/CN=127.0.0.1"], { encoding: "utf8" })
+    writeFileSync(join(dir, "ca.crt"), ca.caCert)
+    writeFileSync(join(dir, "ca.key"), ca.caKey)
+    writeFileSync(join(dir, "k.csr"), req.stdout)
+    writeFileSync(join(dir, "ext.cnf"), "subjectAltName=IP:127.0.0.1\n")
+    const signed = spawnSync("openssl", ["x509", "-req", "-in", join(dir, "k.csr"), "-CA", join(dir, "ca.crt"), "-CAkey", join(dir, "ca.key"), "-CAcreateserial", "-days", "1", "-extfile", join(dir, "ext.cnf")], { encoding: "utf8" })
+
+    const oldPod = {
+      kind: "Pod",
+      metadata: {
+        name: "sbx-api",
+        namespace: "sbx",
+        resourceVersion: "10",
+        deletionTimestamp: new Date().toISOString(),
+        labels: { "sbxctl.dev/sandbox": "sbx-api", "sbxctl.dev/boot": "old" },
+      },
+      status: { phase: "Running" },
+    }
+    const objects = new Map<string, Record<string, any>>([["pods/sbx/sbx-api", oldPod]])
+    let rv = 10
+    let svcSeq = 1
+    let watchedDeletion = false
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: signed.stdout, key: readFileSync(join(dir, "k.key"), "utf8") },
+      async fetch(req) {
+        const url = new URL(req.url)
+        const parts = url.pathname.split("/").filter(Boolean)
+        const plural = parts[4] ?? ""
+        const name = parts[5]
+        if (req.method === "GET" && url.searchParams.get("watch") === "true") {
+          const stream = new ReadableStream({
+            start(controller) {
+              const enc = new TextEncoder()
+              const existing = objects.get("pods/sbx/sbx-api")
+              if (existing?.metadata?.deletionTimestamp) {
+                watchedDeletion = true
+                setTimeout(() => {
+                  objects.delete("pods/sbx/sbx-api")
+                  try {
+                    controller.enqueue(enc.encode(JSON.stringify({ type: "DELETED", object: existing }) + "\n"))
+                  } catch {}
+                }, 20)
+                return
+              }
+              if (existing) {
+                setTimeout(() => {
+                  existing.status = { phase: "Running", podIP: "10.0.0.9", containerStatuses: [{ state: { running: {} } }] }
+                  try {
+                    controller.enqueue(enc.encode(JSON.stringify({ type: "MODIFIED", object: existing }) + "\n"))
+                  } catch {}
+                }, 20)
+              }
+            },
+          })
+          return new Response(stream, { status: 200 })
+        }
+        if (req.method === "GET" && name) {
+          const found = objects.get(`${plural}/sbx/${name}`)
+          return found ? Response.json(found) : Response.json({ status: "Failure", reason: "NotFound" }, 404)
+        }
+        if (req.method === "POST") {
+          const obj = JSON.parse(await req.text()) as Record<string, any>
+          const k = `${plural}/sbx/${obj.metadata.name}`
+          if (objects.has(k)) return Response.json({ status: "Failure", reason: "AlreadyExists", code: 409 }, 409)
+          obj.metadata.resourceVersion = String(++rv)
+          if (plural === "services") obj.spec.clusterIP = `172.20.2.${++svcSeq}`
+          if (plural === "pods") obj.status = { phase: "Pending", containerStatuses: [] }
+          objects.set(k, obj)
+          return Response.json(obj, 201)
+        }
+        if (req.method === "PATCH") {
+          const cur = objects.get(`${plural}/sbx/${name}`)
+          if (!cur) return Response.json({ status: "Failure", reason: "NotFound" }, 404)
+          const patch = JSON.parse(await req.text()) as Record<string, any>
+          if (patch.metadata?.annotations) cur.metadata.annotations = { ...(cur.metadata.annotations ?? {}), ...patch.metadata.annotations }
+          return Response.json(cur)
+        }
+        return Response.json({ kind: "List", items: [] })
+      },
+    })
+    const clusterName = `waitdel-${Date.now()}`
+    const ownPrefix = join(STATE_DIR, "nitro", `us-west-2-${clusterName}`)
+    try {
+      const fake = fakeNitro()
+      fake.ecrImages.add(`sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`)
+      const transport: NitroTransport = {
+        ...fake.transport,
+        sleep: async () => {},
+        exec: async (cmd, args) => {
+          if (cmd === "aws" && args[0] === "configure") {
+            return { code: 0, stdout: JSON.stringify({ AccessKeyId: "AKIAWD", SecretAccessKey: "sec", SessionToken: "tok" }), stderr: "" }
+          }
+          return fake.transport.exec(cmd, args)
+        },
+        fetch: async (url, init) => {
+          if (url.startsWith("https://127.0.0.1:")) return defaultNitroTransport.fetch!(url, init)
+          if (url.startsWith("https://sts.")) return { status: 200, headers: new Headers(), text: async () => `<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:t</Arn></GetCallerIdentityResult></GetCallerIdentityResponse>`, body: null }
+          if (url.startsWith("https://eks.")) return { status: 200, headers: new Headers(), text: async () => JSON.stringify({ cluster: { status: "ACTIVE", version: "1.37", endpoint: `https://127.0.0.1:${server.port}`, certificateAuthority: { data: Buffer.from(ca.caCert).toString("base64") } } }), body: null }
+          return { status: 200, headers: new Headers(), text: async () => "{}", body: null }
+        },
+      }
+      const def = nitroWith({ region: "us-west-2", cluster: clusterName }, { transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+      const made = await create(service)
+      expect(watchedDeletion).toBe(true)
+      expect(made.id).toStartWith("nitro:pod:sbx-api:")
+      expect(objects.get("pods/sbx/sbx-api")?.metadata?.labels?.["sbxctl.dev/boot"]).not.toBe("old")
+
+      // A live non-terminating pod still refuses with NameInUse.
+      const dup = await Effect.runPromiseExit(service.create(request(), { announceBuild: () => {} }))
+      expect(Exit.isFailure(dup) && Cause.squash(dup.cause) instanceof NameInUse).toBe(true)
+    } finally {
+      server.stop(true)
+      rmSync(`${ownPrefix}.kubeconfig`, { force: true })
+      rmSync(`${ownPrefix}.token`, { force: true })
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("launch.sh --restore uses zero-Python curl cache fast path on hit and falls back to layer.py on cache miss", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-fast-restore-"))
+    const launchPath = resolve(import.meta.dir, "../src/providers/nitro/guest/launch.sh")
+    try {
+      const mkArchive = (name: string, relDir: string, fileName: string, body: string) => {
+        const src = join(dir, `src-${name}`)
+        mkdirSync(join(src, relDir), { recursive: true })
+        writeFileSync(join(src, relDir, fileName), body)
+        const out = join(dir, `${name}.tar.zst`)
+        const packed = spawnSync("bash", ["-c", `tar --numeric-owner -cf - -C ${JSON.stringify(src)} ${relDir} | zstd -q -1 -o ${JSON.stringify(out)}`], { encoding: "utf8" })
+        expect(packed.status).toBe(0)
+        return readFileSync(out)
+      }
+      const baseBlob = mkArchive("base", "upper", "base.txt", "base-v1\n")
+      const deltaBlob = mkArchive("delta", "upper", "delta.txt", "delta-v2\n")
+      const fallbackLog = join(dir, "fallback.log")
+      const fakeLayerPy = join(dir, "layer.py")
+      writeFileSync(
+        fakeLayerPy,
+        `import os, sys\nopen(${JSON.stringify(fallbackLog)}, "a").write("called\\n")\ndisk = sys.argv[sys.argv.index("--disk") + 1]\nos.makedirs(os.path.join(disk, "upper"), exist_ok=True)\nos.makedirs(os.path.join(disk, "base", "upper"), exist_ok=True)\nopen(os.path.join(disk, "upper", "fallback.txt"), "w").write("from-layer-py\\n")\n`,
+      )
+
+      const restoreJson = join(dir, "restore.json")
+      const tokenFile = join(dir, "token")
+      writeFileSync(restoreJson, JSON.stringify({ base: { compression: "zstd" }, delta: { compression: "zstd" } }))
+      writeFileSync(tokenFile, "tok123")
+
+      // Reserve an ephemeral port, close it so the initial curls get ECONNREFUSED ("000"),
+      // then start the server returning one 503 before 200 to test both retry paths.
+      const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("init") })
+      const port = probe.port!
+      probe.stop(true)
+
+      let missDelta = false
+      let baseCalls = 0
+      const startServer = () =>
+        Bun.serve({
+          hostname: "127.0.0.1",
+          port,
+          fetch(req) {
+            const url = new URL(req.url)
+            if (url.pathname === "/health") return new Response("ok\n")
+            if (url.pathname === "/presign/restore") {
+              const part = url.searchParams.get("part")
+              const origin = url.origin
+              if (part === "base") {
+                baseCalls += 1
+                if (baseCalls === 1) return new Response("warming", { status: 503 })
+                return Response.json({ part: "base", compression: "zstd", sizeBytes: baseBlob.length, url: "http://unused", cacheUrl: `${origin}/cache/base.tar.zst` })
+              }
+              if (part === "delta") {
+                return Response.json({ part: "delta", compression: "zstd", sizeBytes: deltaBlob.length, url: "http://unused", cacheUrl: `${origin}/cache/delta.tar.zst` })
+              }
+            }
+            if (url.pathname === "/cache/base.tar.zst") return new Response(baseBlob)
+            if (url.pathname === "/cache/delta.tar.zst") return missDelta ? new Response("miss", { status: 404 }) : new Response(deltaBlob)
+            return new Response("not found", { status: 404 })
+          },
+        })
+
+      const disk1 = join(dir, "disk1")
+      const hitProc = Bun.spawn(["bash", launchPath, "--restore", disk1, restoreJson, `http://127.0.0.1:${port}`, tokenFile, fakeLayerPy], {
+        stderr: "pipe",
+        stdout: "pipe",
+      })
+      await new Promise((r) => setTimeout(r, 120))
+      const server = startServer()
+
+      try {
+        const [hitCode, hitStderr] = await Promise.all([hitProc.exited, new Response(hitProc.stderr).text()])
+        expect({ status: hitCode, stderr: hitStderr }).toMatchObject({ status: 0 })
+        expect(baseCalls).toBeGreaterThanOrEqual(2)
+        expect(hitStderr).toContain("fast=1")
+        expect(readFileSync(join(disk1, "base/upper/base.txt"), "utf8")).toBe("base-v1\n")
+        expect(readFileSync(join(disk1, "upper/delta.txt"), "utf8")).toBe("delta-v2\n")
+        expect(existsSync(fallbackLog)).toBe(false)
+
+        missDelta = true
+        const disk2 = join(dir, "disk2")
+        const missProc = Bun.spawn(["bash", launchPath, "--restore", disk2, restoreJson, `http://127.0.0.1:${server.port}`, tokenFile, fakeLayerPy], {
+          stderr: "pipe",
+          stdout: "pipe",
+        })
+        const missCode = await missProc.exited
+        expect(missCode).toBe(0)
+        expect(existsSync(join(disk2, "base/upper/base.txt"))).toBe(false)
+        expect(existsSync(fallbackLog)).toBe(true)
+        expect(readFileSync(join(disk2, "upper/fallback.txt"), "utf8")).toBe("from-layer-py\n")
+      } finally {
+        server.stop(true)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

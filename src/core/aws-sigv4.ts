@@ -4,7 +4,9 @@
  * spawning the Python-based `aws` CLI on every operation.
  */
 import { createHash, createHmac } from "node:crypto"
-import { run as runLocal, type RunResult } from "./host.ts"
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { expandHome, run as runLocal, type RunResult } from "./host.ts"
 
 export interface AwsCredentials {
   readonly AccessKeyId: string
@@ -145,10 +147,65 @@ export const presignEksToken = (options: {
 
 const credentialCache = new Map<string, Promise<AwsCredentials>>()
 const EXPIRING_SOON_MS = 60_000
+const STATIC_CREDS_TTL_MS = 600_000
 
 const cacheKey = (profile: string | undefined) => profile ?? ""
 
+/** Directory where nitro-related client caches live (`SBX_STATE_DIR` resolved dynamically for test isolation). */
+export const awsStateDir = (): string => join(expandHome(process.env.SBX_STATE_DIR ?? "~/.local/state/sbx"), "nitro")
+
+/** Read a best-effort JSON cache file from disk, returning `null` if missing or malformed. */
+export const readDiskCache = <T>(filePath: string): T | null => {
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8")) as T
+  } catch {
+    return null
+  }
+}
+
+/** Atomically write a JSON cache file to disk with `0600` permissions, ignoring non-fatal I/O errors. */
+export const writeDiskCache = (filePath: string, value: unknown): void => {
+  try {
+    mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
+    const tmp = `${filePath}.${process.pid}`
+    writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 })
+    renameSync(tmp, filePath)
+  } catch {
+    // Disk cache writes are strictly best-effort.
+  }
+}
+
+const fileStamp = (filePath: string): string => {
+  try {
+    const st = statSync(filePath)
+    return `${st.mtimeMs}:${st.size}`
+  } catch {
+    return "none"
+  }
+}
+
+const diskCredsPath = (profile: string | undefined): string => {
+  const configFile = expandHome(process.env.AWS_CONFIG_FILE ?? "~/.aws/config")
+  const credsFile = expandHome(process.env.AWS_SHARED_CREDENTIALS_FILE ?? "~/.aws/credentials")
+  const keyHash = sha256(
+    JSON.stringify({
+      profile: profile ?? process.env.AWS_PROFILE ?? "",
+      configFile,
+      configStamp: fileStamp(configFile),
+      credsFile,
+      credsStamp: fileStamp(credsFile),
+    }),
+  ).slice(0, 16)
+  return join(awsStateDir(), `aws-creds-${keyHash}.json`)
+}
+
 const isFresh = (creds: AwsCredentials, now: Date) => !creds.Expiration || Date.parse(creds.Expiration) - now.getTime() > EXPIRING_SOON_MS
+
+const isFreshDiskCreds = (entry: { readonly creds?: AwsCredentials; readonly cachedAt?: number } | null, now: Date): entry is { readonly creds: AwsCredentials; readonly cachedAt: number } => {
+  if (!entry?.creds?.AccessKeyId || !entry.creds.SecretAccessKey) return false
+  if (entry.creds.Expiration) return isFresh(entry.creds, now)
+  return typeof entry.cachedAt === "number" && now.getTime() - entry.cachedAt < STATIC_CREDS_TTL_MS
+}
 
 const lastLine = (text: string) => text.trim().split("\n").pop()?.slice(0, 300).replace(/\.$/, "") ?? ""
 
@@ -179,19 +236,24 @@ const runExportCredentials = async (profile: string | undefined, execFn: AwsExec
 /** Forget cached credentials for `profile` (e.g., after AWS refuses them as expired). */
 export const invalidateAwsCredentials = (profile?: string): void => {
   credentialCache.delete(cacheKey(profile))
+  try {
+    rmSync(diskCredsPath(profile), { force: true })
+  } catch {
+    // ignore
+  }
 }
 
 /**
- * Load AWS credentials in-process, caching across subsystems within this CLI invocation when using
- * the default local `aws` CLI runner. Custom `execFn` callers bypass the module-level cache so tests
- * stay isolated.
+ * Load AWS credentials in-process and on disk across short-lived CLI invocations. Custom `execFn`
+ * callers bypass both caches so tests remain isolated.
  */
 export const exportAwsCredentials = async (
   profile?: string,
   execFn?: AwsExecFn,
   options: { readonly now?: () => Date; readonly allowEnv?: boolean } = {},
 ): Promise<AwsCredentials> => {
-  const now = (options.now ?? (() => new Date()))()
+  const nowFn = options.now ?? (() => new Date())
+  const now = nowFn()
   const useEnv = options.allowEnv ?? !execFn
   if (useEnv && !profile && process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY) {
     return {
@@ -212,7 +274,14 @@ export const exportAwsCredentials = async (
     const current = credentialCache.get(key)
     if (current) return current
   }
-  const loading = runExportCredentials(profile, runLocal).catch((cause) => {
+  const diskPath = diskCredsPath(profile)
+  const loading = (async () => {
+    const onDisk = readDiskCache<{ readonly creds?: AwsCredentials; readonly cachedAt?: number }>(diskPath)
+    if (isFreshDiskCreds(onDisk, nowFn())) return onDisk.creds
+    const exported = await runExportCredentials(profile, runLocal)
+    writeDiskCache(diskPath, { creds: exported, cachedAt: nowFn().getTime() })
+    return exported
+  })().catch((cause) => {
     if (credentialCache.get(key) === loading) credentialCache.delete(key)
     throw cause
   })

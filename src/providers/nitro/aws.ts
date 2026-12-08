@@ -6,6 +6,7 @@
  * Uses direct AWS SigV4 HTTPS calls (`src/core/aws-sigv4.ts`) whenever `transport.fetch` is
  * available and no custom endpoint/CA override is set, falling back to the `aws` CLI otherwise.
  */
+import { createHash } from "node:crypto"
 import { spawnSync } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -13,12 +14,15 @@ import { join } from "node:path"
 import {
   awsEndpointDomain,
   AwsExportError,
+  awsStateDir,
   canUseDirectAwsHttp,
   exportAwsCredentials,
   invalidateAwsCredentials,
   presignEksToken,
+  readDiskCache,
   rfc3986,
   signAwsRequest,
+  writeDiskCache,
   type AwsCredentials,
 } from "../../core/aws-sigv4.ts"
 import { run } from "../../core/host.ts"
@@ -335,9 +339,22 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
 
   // ---------------------------------------------------------------- STS / EKS / ECR
 
+  const ACCOUNT_CACHE_TTL_MS = 3_600_000
+  const accountCachePath = (accessKeyId: string) =>
+    join(awsStateDir(), `aws-account-${createHash("sha256").update(`${config.region}\0${accessKeyId}`).digest("hex").slice(0, 16)}.json`)
+
   let callerPromise: Promise<{ readonly account: string; readonly arn: string }> | undefined
   const fetchAccountId = async (): Promise<{ readonly account: string; readonly arn: string }> => {
     if (canHttp()) {
+      if (isDefaultExec) {
+        const creds = await loadCredentials(false)
+        if (creds) {
+          const cached = readDiskCache<{ readonly account?: string; readonly arn?: string; readonly cachedAt?: number }>(accountCachePath(creds.AccessKeyId))
+          if (cached?.account && cached?.arn && typeof cached.cachedAt === "number" && Date.now() - cached.cachedAt < ACCOUNT_CACHE_TTL_MS) {
+            return { account: String(cached.account), arn: String(cached.arn) }
+          }
+        }
+      }
       const res = await awsHttp("sts", ["sts", "get-caller-identity"], {
         method: "POST",
         url: `https://sts.${config.region}.${domain}/`,
@@ -346,16 +363,26 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
       })
       if (res) {
         if (!res.ok) throwHttpError(["sts", "get-caller-identity"], res)
+        let identity: { readonly account: string; readonly arn: string } | undefined
         try {
           const parsed = JSON.parse(res.text) as { GetCallerIdentityResponse?: { GetCallerIdentityResult?: { Account?: string; Arn?: string } } }
           const result = parsed.GetCallerIdentityResponse?.GetCallerIdentityResult
-          if (result?.Account && result?.Arn) return { account: String(result.Account), arn: String(result.Arn) }
+          if (result?.Account && result?.Arn) identity = { account: String(result.Account), arn: String(result.Arn) }
         } catch {
           // XML fallback
         }
-        const acct = /<Account>([^<]+)<\/Account>/.exec(res.text)?.[1]
-        const arn = /<Arn>([^<]+)<\/Arn>/.exec(res.text)?.[1]
-        if (acct && arn) return { account: acct, arn }
+        if (!identity) {
+          const acct = /<Account>([^<]+)<\/Account>/.exec(res.text)?.[1]
+          const arn = /<Arn>([^<]+)<\/Arn>/.exec(res.text)?.[1]
+          if (acct && arn) identity = { account: acct, arn }
+        }
+        if (identity) {
+          if (isDefaultExec) {
+            const activeCreds = await loadCredentials(false).catch(() => null)
+            if (activeCreds) writeDiskCache(accountCachePath(activeCreds.AccessKeyId), { ...identity, cachedAt: Date.now() })
+          }
+          return identity
+        }
         throw new SbxError({ message: "aws sts get-caller-identity returned unexpected response" })
       }
     }
@@ -609,17 +636,20 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
   const deleteS3Snapshot = async (bucket: string, id: string): Promise<void> => {
     const deleted = new Set<string>()
     const visiting = new Set<string>()
+    const readManifestSafe = async (targetId: string): Promise<SnapshotManifest | null> => {
+      try {
+        return await readSnapshotManifest(bucket, targetId)
+      } catch (cause) {
+        if (!(cause instanceof SbxError && cause.message.includes("does not contain valid JSON"))) throw cause
+        return null
+      }
+    }
     const deleteOne = async (targetId: string): Promise<void> => {
       if (deleted.has(targetId) || visiting.has(targetId)) return
       visiting.add(targetId)
       try {
-        let manifest: SnapshotManifest | null = null
-        try {
-          manifest = await readSnapshotManifest(bucket, targetId)
-        } catch (cause) {
-          if (!(cause instanceof SbxError && cause.message.includes("does not contain valid JSON"))) throw cause
-        }
-        if (await s3HasPrefix(bucket, `refs/${targetId}/`)) {
+        const [manifest, hasRefs] = await Promise.all([readManifestSafe(targetId), s3HasPrefix(bucket, `refs/${targetId}/`)])
+        if (hasRefs) {
           await s3PutEmpty(bucket, `tombstones/${targetId}`)
           return
         }

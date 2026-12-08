@@ -581,7 +581,12 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       throw fail(`${label} (${name}) stopped as it started: ${found.status?.message ?? found.status?.reason ?? phase}`)
     }
     const stuck = statuses.map((s) => s.state?.waiting).find((w) => w && IMAGE_TROUBLE.has(w.reason))
-    if (stuck) throw fail(`${label} (${name}) cannot start: ${stuck.reason}${stuck.message ? ` (${String(stuck.message).slice(0, 200)})` : ""}`)
+    if (stuck) {
+      for (const c of (found.spec?.containers ?? []) as ReadonlyArray<KubeObject>) {
+        if (typeof c.image === "string") images.invalidate?.(c.image)
+      }
+      throw fail(`${label} (${name}) cannot start: ${stuck.reason}${stuck.message ? ` (${String(stuck.message).slice(0, 200)})` : ""}`)
+    }
     return undefined
   }
 
@@ -620,13 +625,13 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
   }
 
   /** Remove a sandbox's pods and what they had (Kubernetes removes its ephemeral disk with the pod). */
-  const stop = async (pod: string) => {
+  const stop = async (pod: string, opts: { readonly wait?: boolean } = {}) => {
     if (k8s) {
       try {
         // Take the snapshot sidecar down first so `sbx rm` doesn't linger uploading an exit snapshot.
         await k8s.deleteOne("pod", `${pod}-snapshot`, { ignoreNotFound: true, wait: false })
         await Promise.all([
-          k8s.deleteBySelector("pod", `${SANDBOX}=${pod}`, { wait: true, timeoutMs: 180_000 }),
+          k8s.deleteBySelector("pod", `${SANDBOX}=${pod}`, { wait: opts.wait ?? false, timeoutMs: 180_000 }),
           ...["service", "secret", "configmap", "networkpolicy"].map((kind) => k8s.deleteBySelector(kind, `${SANDBOX}=${pod}`, { wait: false })),
         ])
       } catch (cause) {
@@ -696,21 +701,40 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const caPromise = spec.egress.length ? settled(generateEphemeralCaAsync(`${pod} egress`)) : null
     const parsedSnap = !first ? parseSnapshotId(request.image.snapshot) : null
     const parsedPrebuilt = first && request.image.spec.prebuilt ? parsePrebuiltId(request.image.spec.prebuilt) : null
+    const snapManifestP = !first && parsedSnap?.kind === "s3" ? settled(bucketP.then((b) => aws.readSnapshotManifest(b, parsedSnap.id))) : null
+    const prebuiltManifestP = first && parsedPrebuilt?.kind === "s3" ? settled(bucketP.then((b) => aws.readSnapshotManifest(b, parsedPrebuilt.id))) : null
     const mainFindP =
       first && !request.image.spec.prebuilt && images.find ? settled(images.find(request.image.spec, `linux/${defaultArch}`)) : null
     const sidecarFindP = images.find ? Promise.all(spec.sidecars.map((s) => settled(images.find!(s.image, `linux/${defaultArch}`)))) : null
 
+    const waitPodDeleted = async (targetName: string, initialObj?: KubeObject): Promise<boolean> => {
+      if (!k8s) return false
+      const rv = initialObj?.metadata?.resourceVersion ? String(initialObj.metadata.resourceVersion) : undefined
+      return Boolean(
+        await k8s.watch(
+          "pod",
+          { fieldSelector: `metadata.name=${targetName}`, ...(rv ? { initial: { items: [initialObj!], resourceVersion: rv } } : {}) },
+          (ev) => (ev.type === "INITIAL" ? (ev.items.length === 0 ? true : undefined) : ev.type === "DELETED" ? true : undefined),
+          120_000,
+        ),
+      )
+    }
+
     const [there, bucket] = await Promise.all([thereP, bucketP])
     if (there) {
-      const phase = there.status?.phase as string | undefined
-      const age = Date.now() - Date.parse(there.metadata?.creationTimestamp ?? "")
-      // What an sbx that was stopped while creating left: a pod no node ever took; or, under a
-      // sandbox that is only now being made, one that runs without ever finishing its first boot.
-      const abandoned =
-        (phase === "Pending" && !there.status?.startTime && age > ABANDONED_PENDING_MS) ||
-        (first && phase === "Running" && !there.metadata?.deletionTimestamp && age > UNMARKED_MS && !there.metadata?.annotations?.[BOOTED])
-      if (!abandoned && (there.metadata?.deletionTimestamp || phase === "Running" || phase === "Pending")) throw new NameInUse({ name: request.name })
-      await stop(pod)
+      if (there.metadata?.deletionTimestamp && k8s) {
+        if (!(await waitPodDeleted(pod, there))) throw new NameInUse({ name: request.name })
+      } else {
+        const phase = there.status?.phase as string | undefined
+        const age = Date.now() - Date.parse(there.metadata?.creationTimestamp ?? "")
+        // What an sbx that was stopped while creating left: a pod no node ever took; or, under a
+        // sandbox that is only now being made, one that runs without ever finishing its first boot.
+        const abandoned =
+          (phase === "Pending" && !there.status?.startTime && age > ABANDONED_PENDING_MS) ||
+          (first && phase === "Running" && !there.metadata?.deletionTimestamp && age > UNMARKED_MS && !there.metadata?.annotations?.[BOOTED])
+        if (!abandoned && (there.metadata?.deletionTimestamp || phase === "Running" || phase === "Pending")) throw new NameInUse({ name: request.name })
+        await stop(pod, { wait: true })
+      }
     }
 
     const resolveImageSpec = async (imgSpec: ImageSpec, targetArch: string, findPrefetched?: ReturnType<typeof settled<string | null>> | null) => {
@@ -732,7 +756,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const parsed = parsedSnap
       if (!parsed) throw fail(`${request.image.snapshot} is not a snapshot of the nitro provider: wake this sandbox with the provider it was made with`)
       if (parsed.kind === "s3") {
-        const manifest = await aws.readSnapshotManifest(bucket, parsed.id)
+        const mRes = await snapManifestP!
+        if (!mRes.ok) throw mRes.error
+        const manifest = mRes.value
         if (!manifest) throw fail(`snapshot ${parsed.id} of ${request.name} is gone from s3://${bucket}`)
         image = manifest.image
         arch = manifest.arch || arch
@@ -757,7 +783,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           image = parsed.uri
         }
       } else {
-        const manifest = await aws.readSnapshotManifest(bucket, parsed.id)
+        const mRes = await prebuiltManifestP!
+        if (!mRes.ok) throw mRes.error
+        const manifest = mRes.value
         if (!manifest) throw fail(`prebuilt snapshot ${parsed.id} is gone from s3://${bucket}`)
         arch = manifest.arch || arch
         restore = manifest
@@ -887,30 +915,53 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
       let initialPod: { readonly items: ReadonlyArray<KubeObject>; readonly resourceVersion: string } | undefined
       if (k8s) {
+        const createPod = async (podObj: KubeObject, throwNameInUse = false): Promise<KubeObject> => {
+          const targetName = String(podObj.metadata?.name ?? "")
+          try {
+            return await k8s.createOrApply(podObj)
+          } catch (cause) {
+            if (cause instanceof KubeStatusError && cause.status === 409) {
+              const existing = await k8s.get("pod", targetName)
+              if (existing?.metadata?.deletionTimestamp && (await waitPodDeleted(targetName, existing))) {
+                try {
+                  return await k8s.createOrApply(podObj)
+                } catch (retryCause) {
+                  if (retryCause instanceof KubeStatusError && retryCause.status === 409 && throwNameInUse) throw new NameInUse({ name: request.name })
+                  throw retryCause
+                }
+              }
+              if (throwNameInUse) throw new NameInUse({ name: request.name })
+            }
+            throw cause
+          }
+        }
+
+        const snapPodObj = next.find((o) => o.kind === "Pod" && o.metadata?.name === snap.name)
+        const snapSecretObj = next.find((o) => o.kind === "Secret" && o.metadata?.name === snap.name)
         const companionServices = next.filter((o) => o.kind === "Service")
-        const companionSecrets = next.filter((o) => o.kind === "Secret")
-        const companionPods = next.filter((o) => o.kind === "Pod")
-        // Wave 2: Fence + companion Services + companion Secrets in parallel; read ClusterIPs straight from POST responses.
+        const companionSecrets = next.filter((o) => o.kind === "Secret" && o !== snapSecretObj)
+        const otherCompanionPods = next.filter((o) => o.kind === "Pod" && o !== snapPodObj)
+
+        // Wave 2: Fence + companion Services + companion Secrets in parallel, giving <pod>-snapshot a Wave-2 head start once its Secret exists.
+        const snapSecretP = snapSecretObj ? k8s.createOrApply(snapSecretObj) : null
+        const snapPodP = snapPodObj ? (snapSecretP ?? Promise.resolve()).then(() => createPod(snapPodObj)) : null
+        snapPodP?.catch(() => undefined)
         const [, createdServices] = await Promise.all([
           k8s.createOrApply(fence(pod)),
           Promise.all(companionServices.map((svc) => k8s.createOrApply(svc))),
           Promise.all(companionSecrets.map((sec) => k8s.createOrApply(sec))),
+          ...(snapSecretP ? [snapSecretP] : []),
         ])
         const serviceIps = new Map(createdServices.map((s) => [String(s.metadata?.name ?? ""), String(s.spec?.clusterIP ?? "")]))
         const { hosts, snapshotUrl } = buildHostsAndSnapUrl(serviceIps)
         const configMapObj = makeConfigMap(hosts, snapshotUrl)
-        const createSandboxPod = async (): Promise<KubeObject> => {
-          try {
-            return await k8s.createOrApply(sandboxPod)
-          } catch (cause) {
-            if (cause instanceof KubeStatusError && cause.status === 409) throw new NameInUse({ name: request.name })
-            throw cause
-          }
-        }
-        // Wave 3: Companion pods concurrently with ConfigMap -> Sandbox pod.
+
+        // Wave 3: ConfigMap, sandbox pod, <pod>-snapshot pod (started in Wave 2), and any remaining companion pods concurrently.
         const [, createdPod] = await Promise.all([
-          Promise.all(companionPods.map((p) => k8s.createOrApply(p))),
-          k8s.createOrApply(configMapObj).then(() => createSandboxPod()),
+          k8s.createOrApply(configMapObj),
+          createPod(sandboxPod, true),
+          ...(snapPodP ? [snapPodP] : []),
+          ...otherCompanionPods.map((p) => createPod(p)),
         ])
         if (createdPod.metadata?.resourceVersion) {
           initialPod = { items: [createdPod], resourceVersion: String(createdPod.metadata.resourceVersion) }
@@ -956,16 +1007,20 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     return found?.status?.phase === "Running" && found.metadata?.labels?.[BOOT] === boot
   }
 
-  /** Archive `/sbx-disk/upper` and `/sbx-disk/docker` into S3 via `<pod>-snapshot`. */
-  const snapshot = async ({ pod, boot }: Running) => {
+  /** Archive `/sbx-disk/upper` and `/sbx-disk/docker` into S3 via `<pod>-snapshot`, optionally stopping services in the same exec. */
+  const runSnapshotCommand = async ({ pod, boot }: Running, stopFirst: boolean) => {
     const snapId = `${pod}-${boot}-${randomBytes(4).toString("hex")}`
-    const saved = await runPodExec(pod, "sandbox", ["bash", "/run/sbx-nitro/launch.sh", "--snapshot", snapId], {
-      timeoutMs: 600_000,
-      maxRetries: 2,
-    })
+    const saved = await runPodExec(
+      pod,
+      "sandbox",
+      ["bash", "/run/sbx-nitro/launch.sh", ...(stopFirst ? ["--stop-first"] : []), "--snapshot", snapId],
+      { timeoutMs: 600_000, maxRetries: 2 },
+    )
     if (saved.code !== 0) throw fail(`snapshotting ${pod}: ${lastLine(saved.stderr || saved.stdout) || `exit ${saved.code}`}`)
     return s3SnapshotId(snapId)
   }
+  const snapshot = (running: Running) => runSnapshotCommand(running, false)
+  const stopAndSnapshot = (running: Running) => runSnapshotCommand(running, true)
 
   const exitSnapshot = async (id: string, waitSeconds: number): Promise<ExitSnapshot> => {
     const parsed = parseInstanceId(id)
@@ -1250,6 +1305,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     find,
     alive,
     snapshot,
+    stopAndSnapshot,
     stop,
     removeDisk,
     exitSnapshot,

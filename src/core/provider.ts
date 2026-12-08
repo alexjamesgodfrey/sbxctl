@@ -44,6 +44,8 @@ export interface ProviderInstance {
   ) => Effect.Effect<{ readonly ok: boolean; readonly eof?: boolean; readonly error?: string }, SbxError>
   /** Snapshot the filesystem, with no expiry. Returns the snapshot's id. */
   readonly snapshot: Effect.Effect<string, SbxError>
+  /** Run guest stop steps and take the snapshot in one remote exec round trip when supported. */
+  readonly stopAndSnapshot?: Effect.Effect<string, SbxError>
   /** Return the snapshot id when guest stop + `sync` already persisted the disk during sleep. */
   readonly snapshotSynced?: Effect.Effect<string, SbxError>
   readonly terminate: Effect.Effect<void, SbxError>
@@ -91,6 +93,8 @@ export interface SandboxProviderShape {
   readonly supportsCompactWatch?: boolean
   /** True when `connectToken` opens a process-bound transport (such as `kubectl port-forward`) that cannot be cached for another process. */
   readonly ephemeralConnectTokens?: boolean
+  /** True when explicit `sleep` / `rm` skips leaving an exit snapshot in the background, so callers can omit `discardExitSnapshot` leftover lookups. */
+  readonly noExitSnapshotOnTerminate?: boolean
   readonly create: (request: CreateRequest, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<ProviderInstance, SbxError | NameInUse>
   /**
    * Capability `images`: build an image now, without starting anything from it, and say what the

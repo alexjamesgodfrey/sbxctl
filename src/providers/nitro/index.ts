@@ -83,6 +83,7 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
       ? { awaitSidecars: attempt("sidecars", () => Promise.all(running.companions.map((name) => cluster.waitRunning(name, "a pod next to the sandbox"))).then(() => undefined)) }
       : {}),
     snapshot: attempt("snapshot", () => cluster.snapshot(running)),
+    stopAndSnapshot: attempt("snapshot", () => cluster.stopAndSnapshot(running)),
     terminate: attempt("stop", () => cluster.stop(running.pod)),
     // Legacy disk-backed sandboxes keep a standalone PVC that `destroy` removes; S3-backed ones
     // use ephemeral disks that Kubernetes removes with the pod.
@@ -112,6 +113,7 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     capabilities: CAPABILITIES,
     supportsCompactWatch: true,
     ephemeralConnectTokens: true,
+    noExitSnapshotOnTerminate: true,
     check: attempt("credentials", () => aws.accountId().then(() => undefined)),
     doctor: attempt("doctor", () => cluster.doctor()),
     create: (request, { announceBuild }) =>
