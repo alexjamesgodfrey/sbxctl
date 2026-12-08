@@ -38,6 +38,14 @@ export interface CreateRequest {
 /** What an instance left behind when it stopped by itself: a snapshot, or why there is none. */
 export type ExitSnapshot = { readonly snapshot: string } | { readonly none: string }
 
+/** A bidirectional byte tunnel opened directly to a port inside a running instance. */
+export interface DirectTunnel {
+  send(data: Uint8Array): void
+  onData(cb: (chunk: Uint8Array) => void): void
+  onClose(cb: () => void): void
+  close(): void
+}
+
 export interface ProviderInstance {
   readonly id: string
   /** True when `create` already delivered and unpacked the guest bundle (e.g. via warm-standby
@@ -73,6 +81,10 @@ export interface ProviderInstance {
   readonly connectToken: (port: number, metadata: string) => Effect.Effect<{ readonly url: string; readonly token: string; readonly header?: string }, SbxError>
   /** Run a shell command in a sidecar of the instance (capability `sidecars`). */
   readonly sidecarExec: (sidecar: string, command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Effect.Effect<ExecResult, SbxError>
+  /** Dynamically admit a person's GitHub credentials into a shared edge proxy (avoids `sidecarExec("edge", ...)`). */
+  readonly admitEdgePerson?: (person: string, creds: { readonly token: string; readonly login: string }) => Effect.Effect<void, SbxError>
+  /** Open a direct in-process byte tunnel to `port` (used by `sbx serve` `/v1/carry` to skip spawning `sbx _connect`). Returns `null` when unavailable so callers fall back cleanly. */
+  readonly openDirectTunnel?: (port: number) => Promise<DirectTunnel | null>
 }
 
 export interface SandboxProviderShape {

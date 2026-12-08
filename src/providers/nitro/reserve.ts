@@ -200,7 +200,7 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
     const ownerLabel = labelOf(me())
     let pods: KubeObject[]
     if (request.warm) {
-      await cluster.ensureStandbyConfigMap()
+      await cluster.ensureRuntimeConfigMap()
       pods = Array.from({ length: request.count }, (_, i) =>
         cluster.standbyPodSpec({
           reservationId: id,

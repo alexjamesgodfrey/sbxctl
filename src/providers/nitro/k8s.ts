@@ -530,6 +530,58 @@ export const createK8sClient = (options: K8sClientOptions) => {
     if (!gone) throw new Error(`timed out waiting for ${kind} matching ${labelSelector} to stop`)
   }
 
+  const toHeaders = (raw: NitroFetchResponse["headers"]): Headers => {
+    if (raw instanceof Headers) return raw
+    const out = new Headers()
+    const maybeIterable = raw as unknown as { forEach?: (cb: (value: string, key: string) => void) => void }
+    if (typeof maybeIterable.forEach === "function") {
+      maybeIterable.forEach((value, key) => out.set(key, value))
+    } else {
+      for (const name of ["content-type", "retry-after", "cache-control", "x-request-id"]) {
+        const value = raw.get(name)
+        if (value !== null) out.set(name, value)
+      }
+    }
+    return out
+  }
+
+  const proxyPod = async (
+    podName: string,
+    port: number,
+    method: string,
+    path: string,
+    opts: {
+      readonly headers?: Record<string, string>
+      readonly body?: string | Uint8Array
+      readonly timeoutMs?: number
+      readonly signal?: AbortSignal
+    } = {},
+  ): Promise<{ readonly status: number; readonly headers: Headers; readonly body: string }> => {
+    const normPath = path.startsWith("/") ? path : `/${path}`
+    const proxyPath = `/api/v1/namespaces/${encodeURIComponent(options.namespace)}/pods/${encodeURIComponent(podName)}:${port}/proxy${normPath}`
+    const filteredHeaders: Record<string, string> = {}
+    if (opts.headers) {
+      for (const [k, v] of Object.entries(opts.headers)) {
+        if (k.toLowerCase() === "authorization") continue
+        filteredHeaders[k] = v
+      }
+    }
+    const bodyStr =
+      opts.body === undefined
+        ? undefined
+        : typeof opts.body === "string"
+          ? opts.body
+          : Buffer.from(opts.body.buffer, opts.body.byteOffset, opts.body.byteLength).toString("utf8")
+    const res = await rawRequest(method.toUpperCase(), proxyPath, {
+      headers: filteredHeaders,
+      ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+      timeoutMs: opts.timeoutMs ?? 15_000,
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    })
+    const body = await res.text()
+    return { status: res.status, headers: toHeaders(res.headers), body }
+  }
+
   const execWs = options.execWs
   const exec = execWs
     ? (() => {
@@ -618,6 +670,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
     watch,
     deleteOne,
     deleteBySelector,
+    proxyPod,
     ...(exec ? { exec } : {}),
     ...(portForward ? { portForward } : {}),
   }

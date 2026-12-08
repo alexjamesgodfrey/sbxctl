@@ -93,13 +93,19 @@ const handles = new WeakMap<ProviderInstance, Instance>()
 const handle = (instance: ProviderInstance): Instance => {
   let cached = handles.get(instance)
   if (!cached) {
-    cached = {
+    const built: Instance & {
+      admitEdgePerson?: (person: string, creds: { readonly token: string; readonly login: string }) => Promise<void>
+    } = {
       id: instance.id,
       exec: (command, options) => promise(instance.exec(command, options)),
       tunnelUrl: (port) => promise(instance.tunnelUrl(port)),
       connectToken: (port, metadata) => promise(instance.connectToken(port, metadata)),
       sidecarExec: (sidecar, command, options) => promise(instance.sidecarExec(sidecar, command, options)),
+      ...(instance.admitEdgePerson
+        ? { admitEdgePerson: (person: string, creds: { readonly token: string; readonly login: string }) => promise(instance.admitEdgePerson!(person, creds)) }
+        : {}),
     }
+    cached = built
     handles.set(instance, cached)
   }
   return cached
@@ -1024,12 +1030,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         yield* Effect.all(
           [
             Effect.gen(function* () {
-              if (instance.bundleDelivered) {
-                yield* waitReady(instance, 600, { onEvent: dispatchEvent })
-              } else if (useStdinBoot && instance.streamBoot) {
+              if (instance.streamBoot) {
                 let last = ""
                 const streamed = yield* instance.streamBoot(
-                  compactPayload ?? encodeCompactPayload(bundle.files),
+                  compactPayload ?? (instance.bundleDelivered ? "" : encodeCompactPayload(bundle.files)),
                   (line) => {
                     if (line.startsWith("E:")) {
                       dispatchEvent(line.slice(2))
@@ -1056,6 +1060,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 if (streamed.eof) {
                   yield* waitReady(instance, 600, { last, onEvent: dispatchEvent })
                 }
+              } else if (instance.bundleDelivered) {
+                yield* waitReady(instance, 600, { onEvent: dispatchEvent })
               } else if (provider.supportsCompactWatch || provider.name === "modal") {
                 let uploaded = false
                 let last = ""

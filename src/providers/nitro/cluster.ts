@@ -16,13 +16,25 @@
  * and large-delta rebasing. Legacy `nitro:disk:<pvc>` snapshots remain wakeable and removable.
  */
 import { createHash, createHmac, randomBytes } from "node:crypto"
-import { existsSync, mkdirSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { createServer, type Socket } from "node:net"
 import { join } from "node:path"
 import { awsStateDir, readDiskCache, rfc3986, writeDiskCache } from "../../core/aws-sigv4.ts"
 import { STATE_DIR } from "../../core/host.ts"
 import type { ExecResult, Finding, ImageSpec, SidecarSpec } from "../../core/plugin.ts"
-import { NameInUse, SbxError, validateReserveKey, type CreateRequest, type ExitSnapshot } from "../../core/provider.ts"
+import { NameInUse, SbxError, validateReserveKey, type CreateRequest, type DirectTunnel, type ExitSnapshot } from "../../core/provider.ts"
+import {
+  AgentClient,
+  AgentRequestError,
+  AgentUnavailableError,
+  derivePodAgentToken,
+  SharedProxyClient,
+  SharedProxyError,
+  type AgentTarget,
+  type SharedProxyTarget,
+} from "./agent-client.ts"
 import { generateEphemeralCaAsync, type AwsServices, type CaPair } from "./aws.ts"
+import agentPy from "./guest/agent.py" with { type: "text" }
 import egressPy from "./guest/egress.py" with { type: "text" }
 import launchSh from "./guest/launch.sh" with { type: "text" }
 import layerPy from "./guest/layer.py" with { type: "text" }
@@ -32,16 +44,24 @@ import { createK8sClient, KubeStatusError, type WatchEvent } from "./k8s.ts"
 import {
   BASE_SNAPSHOT_ANN,
   buildLocalityNodeAffinity,
+  collectProxyPodsByNode,
+  getInProcessNitroScheduler,
   OVERLAY_ANN,
+  projectNode,
+  projectPod,
   rankHoldCandidates,
   rankNodes,
   rankStandbyCandidates,
   schedulerClientFromEnv,
+  type NitroSchedulerClient,
   type PlanCreateRequest,
+  type ProxyPodInfo,
+  type ProxyRestartEvent,
   type ScheduleDecision,
   type ScheduleRequest,
 } from "./scheduler.ts"
 import {
+  AGENT_NONCE_ANN,
   defaultNitroTransport,
   diskOf,
   diskSnapshotId,
@@ -52,6 +72,7 @@ import {
   prebuiltImageId,
   RESERVATION_KEY,
   s3SnapshotId,
+  SHARED_PROXY_ANN,
   shortMessage,
   type NitroConfig,
   type NitroTransport,
@@ -61,6 +82,25 @@ import {
 type KubeObject = Record<string, any>
 type ExecOptions = { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void }
 
+/** Live stream of `S:`/`E:`/`P:` boot lines produced by `AgentClient.claimStream` or `launch.sh --claim --stream`. */
+export interface BootStream {
+  readonly consume: (
+    onLine: (line: string) => void,
+    options?: { readonly timeoutSeconds?: number },
+  ) => Promise<{ readonly ok: boolean; readonly eof?: boolean; readonly error?: string }>
+}
+
+/** Cached cluster-wide shared proxy secrets, egress CA, and static Service ClusterIPs. */
+export interface SharedProxyInfo {
+  readonly adminKey: string | null
+  readonly agentMasterKey: string | null
+  readonly snapshotSvcIp: string | null
+  readonly edgeSvcIp: string | null
+  readonly egressSvcIp: string | null
+  readonly egressCaCert: string | null
+  readonly egressCaHash: string | null
+}
+
 /** A running sandbox pod, as the provider's instance uses it. */
 export interface Running {
   readonly pod: string
@@ -69,12 +109,22 @@ export interface Running {
   readonly sandboxKey?: string
   /** Cluster node running this pod, when known. */
   readonly nodeName?: string
+  /** Pod IP address, when known (used for direct `AgentClient` & shared proxy sessions). */
+  readonly podIp?: string
+  /** Pod UID, when known (recorded on shared proxy sessions). */
+  readonly podUid?: string
+  /** Per-pod agent nonce (`sbxctl.dev/agent-nonce`) used to derive the in-pod bearer token. */
+  readonly agentNonce?: string
+  /** True when this sandbox uses shared cluster `node-proxy` / `snapshot-proxy` DaemonSets. */
+  readonly sharedProxy?: boolean
   /** The pods next to it, when this process started them: they may still be coming up. */
   readonly companions: ReadonlyArray<string>
   /** Set only when waking a legacy `nitro:disk:<pvc>` sandbox so `destroy` removes that PVC. */
   readonly legacyDisk?: string
-  /** True when the guest boot bundle was already delivered inline via warm-standby `--claim`. */
+  /** True when the guest boot bundle was already delivered inline via `--claim`. */
   readonly bundleDelivered?: boolean
+  /** Live boot event stream (from `AgentClient.claimStream` or legacy `launch.sh --claim --stream`). */
+  readonly bootStream?: BootStream
 }
 
 /** Generalized layer entry in `direct-restore.json` (extensible for upcoming sync/async overlay layers). */
@@ -120,6 +170,102 @@ const TRANSIENT_EXEC_RE = /ContainerCreating|PodInitializing|container .* is not
 const fail = (message: string) => new SbxError({ message })
 const lastLine = (text: string) => text.trim().split("\n").pop() ?? ""
 const k8sName = (raw: string) => raw.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "")
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+const randomPlaceholderAkid = () => `AKIASBX${Array.from(randomBytes(13), (b) => BASE32_ALPHABET[b & 31]!).join("")}`
+const proxySessionId = (podName: string, boot: string) => `${podName}-${boot}`
+
+interface BootStreamController extends BootStream {
+  readonly pushLine: (line: string) => void
+  readonly pushChunk: (chunk: string) => void
+  readonly finish: (res?: { readonly ok?: boolean; readonly error?: string }) => void
+  readonly setFinalize: (fn: () => Promise<void>) => void
+}
+
+const createBootStream = (): BootStreamController => {
+  const buffered: string[] = []
+  let partial = ""
+  let listener: ((line: string) => void) | null = null
+  let sawReady = false
+  let sawFailed: string | null = null
+  let finalized: { readonly ok: boolean; readonly eof?: boolean; readonly error?: string } | null = null
+  let finalizeHook: (() => Promise<void>) | null = null
+  const waiters: Array<(res: { readonly ok: boolean; readonly eof?: boolean; readonly error?: string }) => void> = []
+
+  const emit = (rawLine: string) => {
+    const line = rawLine.replace(/\r$/, "")
+    if (!line) return
+    if (line === "S:ready") sawReady = true
+    else if (line === "S:failed" || line.startsWith("S:failed:")) sawFailed = line
+    if (listener) listener(line)
+    else buffered.push(line)
+  }
+
+  const pushChunk = (chunk: string) => {
+    if (!chunk) return
+    partial += chunk
+    let nl = partial.indexOf("\n")
+    while (nl >= 0) {
+      const line = partial.slice(0, nl)
+      partial = partial.slice(nl + 1)
+      emit(line)
+      nl = partial.indexOf("\n")
+    }
+  }
+
+  const finish = (res?: { readonly ok?: boolean; readonly error?: string }) => {
+    if (finalized) return
+    if (partial) {
+      const tail = partial
+      partial = ""
+      emit(tail)
+    }
+    if (res?.error) finalized = { ok: false, error: res.error }
+    else if (sawReady) finalized = { ok: true }
+    else if (sawFailed) finalized = { ok: false, error: sawFailed }
+    else if (res?.ok === false) finalized = { ok: false, error: "boot stream failed" }
+    else finalized = { ok: true, eof: true }
+    for (const resolve of waiters.splice(0)) resolve(finalized)
+  }
+
+  const consume: BootStream["consume"] = async (onLine, options) => {
+    listener = onLine
+    while (buffered.length > 0) onLine(buffered.shift()!)
+    const outcome =
+      finalized ??
+      (await new Promise<{ readonly ok: boolean; readonly eof?: boolean; readonly error?: string }>((resolve) => {
+        let settled = false
+        const done = (value: { readonly ok: boolean; readonly eof?: boolean; readonly error?: string }) => {
+          if (settled) return
+          settled = true
+          if (timer) clearTimeout(timer)
+          resolve(value)
+        }
+        const timeoutMs = options?.timeoutSeconds ? options.timeoutSeconds * 1000 : 0
+        const timer =
+          timeoutMs > 0
+            ? setTimeout(() => {
+                const idx = waiters.indexOf(done)
+                if (idx >= 0) waiters.splice(idx, 1)
+                done({ ok: false, error: `boot stream timed out after ${options!.timeoutSeconds}s` })
+              }, timeoutMs)
+            : undefined
+        timer?.unref?.()
+        waiters.push(done)
+      }))
+    if (finalizeHook) await finalizeHook()
+    return outcome
+  }
+
+  return {
+    pushLine: emit,
+    pushChunk,
+    finish,
+    setFinalize: (fn) => {
+      finalizeHook = fn
+    },
+    consume,
+  }
+}
 
 const settled = <T>(promise: Promise<T>): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: unknown }> =>
   promise.then(
@@ -193,11 +339,15 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     if (!snap.nodes || !snap.pods) return null
     return { nodes: snap.nodes, pods: snap.pods }
   }
-  const standbyCfgHash = createHash("sha256").update(`${launchSh}\0${layerPy}`).digest("hex").slice(0, 12)
-  const standbyConfigMapName = `${config.prefix}-standby-cfg-${standbyCfgHash}`
+  const runtimeCfgHash = createHash("sha256").update(`${launchSh}\0${layerPy}\0${agentPy}`).digest("hex").slice(0, 12)
+  const legacyStandbyCfgHash = createHash("sha256").update(`${launchSh}\0${layerPy}`).digest("hex").slice(0, 12)
+  const runtimeConfigMapName = `${config.prefix}-runtime-${runtimeCfgHash}`
   const BLOB_CACHE_TTL_MS = 300_000
+  const SHARED_PROXY_TTL_MS = 300_000
   const blobCacheDiskPath = () =>
     join(awsStateDir(), `blob-cache-${createHash("sha256").update(`${config.region}\0${config.cluster}\0${ns}`).digest("hex").slice(0, 12)}.json`)
+  const sharedProxyDiskPath = () =>
+    join(awsStateDir(), `shared-proxy-${createHash("sha256").update(`${config.region}\0${config.cluster}\0${ns}`).digest("hex").slice(0, 12)}.json`)
 
   const signBlobCacheUrl = (
     info: { readonly url: string; readonly key: string },
@@ -218,6 +368,17 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     return `${info.url}/${route}/${encodedKey}?exp=${exp}&sig=${sig}`
   }
 
+  const readSecretToken = (sec: KubeObject | null): string | null => {
+    const rawB64 = sec?.data?.token ? String(sec.data.token) : ""
+    const rawPlain = sec?.stringData?.token ? String(sec.stringData.token) : ""
+    const val = (rawB64 ? Buffer.from(rawB64, "base64").toString("utf8") : rawPlain).trim()
+    return val || null
+  }
+  const readSvcIp = (svc: KubeObject | null): string | null => {
+    const ip = String(svc?.spec?.clusterIP ?? "").trim()
+    return ip && ip !== "None" ? ip : null
+  }
+
   const loadBlobCacheInfo = async (): Promise<{ readonly url: string; readonly key: string } | null> => {
     if (!k8s) return null
     if (isDefaultExec) {
@@ -230,29 +391,348 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       k8s.get("service", `${config.prefix}-blob-cache`).catch(() => null),
       k8s.get("secret", `${config.prefix}-blob-cache-auth`).catch(() => null),
     ])
-    const ip = String(svc?.spec?.clusterIP ?? "")
-    const rawTokenB64 = sec?.data?.token ? String(sec.data.token) : ""
-    const rawTokenPlain = sec?.stringData?.token ? String(sec.stringData.token) : ""
-    const key = (rawTokenB64 ? Buffer.from(rawTokenB64, "base64").toString("utf8") : rawTokenPlain).trim()
-    if (!ip || ip === "None" || !key) return null
+    const ip = readSvcIp(svc)
+    const key = readSecretToken(sec)
+    if (!ip || !key) return null
     const info = { url: `http://${ip}:8081`, key }
     if (isDefaultExec) writeDiskCache(blobCacheDiskPath(), { ...info, cachedAt: Date.now() })
     return info
   }
 
-  const ensureStandbyConfigMap = async (): Promise<string> => {
+  // ---------------------------------------------------------------- shared proxies & direct agent
+
+  let sharedProxyMem: { readonly info: SharedProxyInfo; readonly cachedAt: number } | null = null
+  let sharedProxyInFlight: Promise<SharedProxyInfo | null> | null = null
+  let cachedSharedProxyClient: { readonly key: string; readonly client: SharedProxyClient } | null = null
+  let cachedAgentClient: { readonly key: string; readonly client: AgentClient } | null = null
+  let runtimeCmEnsured = false
+
+  interface ActiveProxySession {
+    readonly sessionId: string
+    readonly podName: string
+    readonly sandboxKey: string
+    readonly nodeName: string
+    readonly payload: Record<string, unknown>
+  }
+  interface PodRuntimeMeta {
+    readonly podName: string
+    readonly boot: string
+    readonly sandboxKey: string
+    readonly nodeName?: string
+    readonly podIp?: string
+    readonly podUid?: string
+    readonly agentNonce?: string
+    readonly sharedProxy?: boolean
+    readonly hasCustomSidecars?: boolean
+  }
+  const activeSnapshotSessions = new Map<string, ActiveProxySession>()
+  const activeNodeSessions = new Map<string, ActiveProxySession>()
+  const podRuntimeMeta = new Map<string, PodRuntimeMeta>()
+  let lastNodeProxyByNode: Record<string, ProxyPodInfo> = {}
+  let lastSnapshotProxyByNode: Record<string, ProxyPodInfo> = {}
+  let lastNodeInternalIpByNode: Record<string, string> = {}
+
+  const invalidateSharedProxyInfo = () => {
+    sharedProxyMem = null
+    cachedSharedProxyClient?.client.close()
+    cachedSharedProxyClient = null
+    cachedAgentClient?.client.close()
+    cachedAgentClient = null
+    if (isDefaultExec) {
+      try {
+        rmSync(sharedProxyDiskPath(), { force: true })
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const loadSharedProxyInfo = async (forceRefresh = false): Promise<SharedProxyInfo | null> => {
+    if (!k8s) return null
+    if (!forceRefresh) {
+      if (sharedProxyMem && Date.now() - sharedProxyMem.cachedAt < SHARED_PROXY_TTL_MS) {
+        return sharedProxyMem.info
+      }
+      if (isDefaultExec) {
+        const cached = readDiskCache<SharedProxyInfo & { readonly cachedAt?: number }>(sharedProxyDiskPath())
+        if (cached && typeof cached.cachedAt === "number" && Date.now() - cached.cachedAt < SHARED_PROXY_TTL_MS) {
+          const info: SharedProxyInfo = {
+            adminKey: cached.adminKey ?? null,
+            agentMasterKey: cached.agentMasterKey ?? null,
+            snapshotSvcIp: cached.snapshotSvcIp ?? null,
+            edgeSvcIp: cached.edgeSvcIp ?? null,
+            egressSvcIp: cached.egressSvcIp ?? null,
+            egressCaCert: cached.egressCaCert ?? null,
+            egressCaHash: cached.egressCaHash ?? null,
+          }
+          sharedProxyMem = { info, cachedAt: cached.cachedAt }
+          return info
+        }
+      }
+      if (sharedProxyInFlight) return sharedProxyInFlight
+    }
+    const fetchInfo = (async (): Promise<SharedProxyInfo> => {
+      const [authSec, agentSec, egressCaCm, snapSvc, edgeSvc, egressSvc] = await Promise.all([
+        k8s.get("secret", `${config.prefix}-node-proxy-auth`).catch(() => null),
+        k8s.get("secret", `${config.prefix}-agent-master`).catch(() => null),
+        k8s.get("configmap", `${config.prefix}-egress-ca-pub`).catch(() => null),
+        k8s.get("service", `${config.prefix}-snapshot`).catch(() => null),
+        k8s.get("service", `${config.prefix}-edge`).catch(() => null),
+        k8s.get("service", `${config.prefix}-egress`).catch(() => null),
+      ])
+      const caCertRaw = egressCaCm?.data?.["ca.crt"] ? String(egressCaCm.data["ca.crt"]) : ""
+      const caHashRaw = egressCaCm?.data?.["ca.hash"] ? String(egressCaCm.data["ca.hash"]).trim() : ""
+      const info: SharedProxyInfo = {
+        adminKey: readSecretToken(authSec),
+        agentMasterKey: readSecretToken(agentSec),
+        snapshotSvcIp: readSvcIp(snapSvc),
+        edgeSvcIp: readSvcIp(edgeSvc),
+        egressSvcIp: readSvcIp(egressSvc),
+        egressCaCert: caCertRaw.includes("BEGIN CERTIFICATE") ? caCertRaw : null,
+        egressCaHash: /^[0-9a-f]{8}$/i.test(caHashRaw) ? caHashRaw.toLowerCase() : null,
+      }
+      const now = Date.now()
+      sharedProxyMem = { info, cachedAt: now }
+      if (isDefaultExec) writeDiskCache(sharedProxyDiskPath(), { ...info, cachedAt: now })
+      return info
+    })().finally(() => {
+      if (sharedProxyInFlight === fetchInfo) sharedProxyInFlight = null
+    })
+    sharedProxyInFlight = fetchInfo
+    return fetchInfo
+  }
+
+  const updateCachedProxyMaps = (
+    nodeProxies: Record<string, ProxyPodInfo>,
+    snapProxies: Record<string, ProxyPodInfo>,
+  ) => {
+    if (Object.keys(nodeProxies).length) {
+      lastNodeProxyByNode = { ...nodeProxies }
+      for (const [nodeName, info] of Object.entries(nodeProxies)) {
+        if (info.nodeInternalIp) lastNodeInternalIpByNode[nodeName] = info.nodeInternalIp
+      }
+    }
+    if (Object.keys(snapProxies).length) {
+      lastSnapshotProxyByNode = { ...snapProxies }
+      for (const [nodeName, info] of Object.entries(snapProxies)) {
+        if (info.nodeInternalIp) lastNodeInternalIpByNode[nodeName] = info.nodeInternalIp
+      }
+    }
+  }
+
+  const pickReadyNodeProxy = (preferredNode?: string): ProxyPodInfo | undefined => {
+    const live = schedulerClient()?.getProxyPods?.(clusterKey, config.app)?.nodeProxyByNode
+    const map = live && Object.keys(live).length ? live : lastNodeProxyByNode
+    if (preferredNode && map[preferredNode]?.podIp) return map[preferredNode]
+    const entries = Object.values(map)
+    return entries.find((p) => p.ready && p.podIp) ?? entries.find((p) => p.podIp) ?? entries[0]
+  }
+
+  const getSharedProxyClient = (adminKey: string): SharedProxyClient => {
+    if (transport.sharedProxyClient) return transport.sharedProxyClient
+    if (cachedSharedProxyClient && cachedSharedProxyClient.key === adminKey) {
+      return cachedSharedProxyClient.client
+    }
+    cachedSharedProxyClient?.client.close()
+    const client = new SharedProxyClient({
+      adminKey,
+      ...(k8s ? { proxyPod: (podName, port, method, path, opts) => k8s.proxyPod(podName, port, method, path, opts) } : {}),
+      ...(k8s?.portForward
+        ? {
+            portForwardFn: async (podName, port, opts) => {
+              const res = await k8s.portForward!(podName, port, opts)
+              if (res.fallbackToKubectl || res.localPort === undefined) return { error: res.error ?? "portforward unavailable" }
+              return { localPort: res.localPort, ...(res.close ? { close: res.close } : {}) }
+            },
+          }
+        : {}),
+    })
+    cachedSharedProxyClient = { key: adminKey, client }
+    return client
+  }
+
+  const getAgentClient = (agentMasterKey: string): AgentClient => {
+    if (transport.agentClient) return transport.agentClient
+    if (cachedAgentClient && cachedAgentClient.key === agentMasterKey) {
+      return cachedAgentClient.client
+    }
+    cachedAgentClient?.client.close()
+    const client = new AgentClient({
+      gatewayHmacKey: agentMasterKey,
+      ...(k8s?.portForward
+        ? {
+            portForwardFn: async (podName, port, opts) => {
+              const res = await k8s.portForward!(podName, port, opts)
+              if (res.fallbackToKubectl || res.localPort === undefined) return { error: res.error ?? "portforward unavailable" }
+              return { localPort: res.localPort, ...(res.close ? { close: res.close } : {}) }
+            },
+          }
+        : {}),
+      pickGatewayPod: async () => {
+        const picked = pickReadyNodeProxy()
+        if (picked?.podName) return picked.podName
+        if (!k8s) return undefined
+        const listed = await k8s
+          .list("pod", { labelSelector: `sbxctl.dev/app=${config.app},${ROLE}=node-proxy` })
+          .then((r) => r.items)
+          .catch(() => [])
+        const { nodeProxyByNode } = collectProxyPodsByNode(listed.map(projectPod), new Map(), config.app)
+        updateCachedProxyMaps(nodeProxyByNode, {})
+        return pickReadyNodeProxy()?.podName
+      },
+    })
+    cachedAgentClient = { key: agentMasterKey, client }
+    return client
+  }
+
+  const withProxyAuthRetry = async <T>(
+    runWithClient: (info: SharedProxyInfo, client: SharedProxyClient) => Promise<T>,
+  ): Promise<T> => {
+    let info = await loadSharedProxyInfo()
+    if (!info?.adminKey) throw fail("shared proxy admin key is not available on this cluster")
+    try {
+      return await runWithClient(info, getSharedProxyClient(info.adminKey))
+    } catch (cause) {
+      if (cause instanceof SharedProxyError && (cause.status === 401 || cause.status === 403)) {
+        invalidateSharedProxyInfo()
+        info = await loadSharedProxyInfo(true)
+        if (!info?.adminKey) throw cause
+        return await runWithClient(info, getSharedProxyClient(info.adminKey))
+      }
+      throw cause
+    }
+  }
+
+  let registeredRestartKey: unknown = null
+  const handleProxyRestart = async (ev: ProxyRestartEvent) => {
+    if (ev.clusterKey !== clusterKey) return
+    if (ev.role === "node-proxy") {
+      lastNodeProxyByNode[ev.nodeName] = {
+        podName: ev.podName,
+        podIp: ev.podIp,
+        podUid: ev.podUid,
+        ...(lastNodeInternalIpByNode[ev.nodeName] ? { nodeInternalIp: lastNodeInternalIpByNode[ev.nodeName] } : {}),
+        ready: true,
+      }
+      cachedAgentClient?.client.invalidateTunnel(clusterKey)
+      cachedSharedProxyClient?.client.invalidatePortForward()
+      const matching = [...activeNodeSessions.values()].filter((s) => s.nodeName === ev.nodeName)
+      if (!matching.length) return
+      const target: SharedProxyTarget = { podName: ev.podName, podIp: ev.podIp, port: 8445 }
+      await withProxyAuthRetry((_info, client) =>
+        client.bulkSessions(
+          target,
+          matching.map((s) => s.payload),
+        ),
+      ).catch(() => undefined)
+    } else if (ev.role === "snapshot-proxy") {
+      lastSnapshotProxyByNode[ev.nodeName] = {
+        podName: ev.podName,
+        podIp: ev.podIp,
+        podUid: ev.podUid,
+        ...(lastNodeInternalIpByNode[ev.nodeName] ? { nodeInternalIp: lastNodeInternalIpByNode[ev.nodeName] } : {}),
+        ready: true,
+      }
+      cachedSharedProxyClient?.client.invalidatePortForward()
+      const matching = [...activeSnapshotSessions.values()].filter((s) => s.nodeName === ev.nodeName)
+      if (!matching.length) return
+      const target: SharedProxyTarget = { podName: ev.podName, podIp: ev.podIp, port: 8081 }
+      await withProxyAuthRetry((_info, client) =>
+        client.bulkSessions(
+          target,
+          matching.map((s) => s.payload),
+        ),
+      ).catch(() => undefined)
+    }
+  }
+  const ensureProxyRestartHook = (sched: NitroSchedulerClient | null) => {
+    const key = getInProcessNitroScheduler() ?? sched
+    if (!sched?.onProxyRestart || !key || registeredRestartKey === key) return
+    registeredRestartKey = key
+    sched.onProxyRestart((ev) => {
+      void handleProxyRestart(ev)
+    })
+  }
+  ensureProxyRestartHook(schedulerClient())
+
+  const resolveNodeInternalIp = async (nodeName: string): Promise<string | undefined> => {
+    const cached = schedulerClient()?.getNodeInternalIp?.(clusterKey, nodeName) ?? lastNodeInternalIpByNode[nodeName]
+    if (cached) return cached
+    if (!k8s) return undefined
+    const rawNode = await k8s.get("node", nodeName).catch(() => null)
+    const ip = rawNode ? projectNode(rawNode).internalIP : undefined
+    if (ip) lastNodeInternalIpByNode[nodeName] = ip
+    return ip
+  }
+
+  const lookupProxyForNode = async (
+    role: "node-proxy" | "snapshot-proxy",
+    nodeName: string,
+    knownByNode?: Record<string, ProxyPodInfo>,
+    waitTimeoutMs = 60_000,
+  ): Promise<ProxyPodInfo | null> => {
+    const requireReady = waitTimeoutMs > 0
+    const enrichNodeIp = async (info: ProxyPodInfo): Promise<ProxyPodInfo> => {
+      if (info.nodeInternalIp) return info
+      const ip = await resolveNodeInternalIp(nodeName)
+      return ip ? { ...info, nodeInternalIp: ip } : info
+    }
+    const checkLocal = (): ProxyPodInfo | null => {
+      const fromArg = knownByNode?.[nodeName]
+      if (fromArg?.podIp && fromArg.ready) return fromArg
+      const live = schedulerClient()?.getProxyPods?.(clusterKey, config.app)
+      const fromSched = role === "node-proxy" ? live?.nodeProxyByNode[nodeName] : live?.snapshotProxyByNode[nodeName]
+      if (fromSched?.podIp && fromSched.ready) return fromSched
+      const fromCache = role === "node-proxy" ? lastNodeProxyByNode[nodeName] : lastSnapshotProxyByNode[nodeName]
+      if (fromCache?.podIp && fromCache.ready) return fromCache
+      if (requireReady) return null
+      return fromArg?.podIp ? fromArg : fromSched?.podIp ? fromSched : fromCache?.podIp ? fromCache : null
+    }
+    const immediate = checkLocal()
+    if (immediate?.podIp) return enrichNodeIp(immediate)
+    if (!k8s) return null
+    const deadline = Date.now() + waitTimeoutMs
+    const knownNodeIp = await resolveNodeInternalIp(nodeName)
+    const nodesMap = new Map<string, ReturnType<typeof projectNode>>()
+    if (knownNodeIp) {
+      nodesMap.set(nodeName, projectNode({ metadata: { name: nodeName }, status: { internalIP: knownNodeIp } }))
+    }
+    for (let attempt = 0; ; attempt++) {
+      const listed = await k8s
+        .list("pod", { labelSelector: `sbxctl.dev/app=${config.app},${ROLE}=${role}` })
+        .then((r) => r.items)
+        .catch(() => [])
+      const maps = collectProxyPodsByNode(listed.map(projectPod), nodesMap, config.app)
+      updateCachedProxyMaps(maps.nodeProxyByNode, maps.snapshotProxyByNode)
+      const hit = role === "node-proxy" ? maps.nodeProxyByNode[nodeName] : maps.snapshotProxyByNode[nodeName]
+      if (hit?.podIp && (!requireReady || hit.ready)) return enrichNodeIp(hit)
+      if (waitTimeoutMs <= 0 || Date.now() >= deadline) break
+      // When informer is live, check if it has observed readiness without extra sleep overhead.
+      const fromInformer = checkLocal()
+      if (fromInformer?.podIp) return enrichNodeIp(fromInformer)
+      await transport.sleep(Math.min(1000, 200 + attempt * 50))
+    }
+    return null
+  }
+
+  const ensureRuntimeConfigMap = async (opts?: { readonly force?: boolean }): Promise<string> => {
+    if (!opts?.force && runtimeCmEnsured) return runtimeConfigMapName
     const cm: KubeObject = {
       apiVersion: "v1",
       kind: "ConfigMap",
       metadata: {
-        name: standbyConfigMapName,
+        name: runtimeConfigMapName,
         namespace: ns,
-        labels: { "sbxctl.dev/app": config.app, [ROLE]: "standby-cfg" },
+        labels: { "sbxctl.dev/app": config.app, [ROLE]: "runtime-cfg" },
       },
-      data: { "launch.sh": launchSh, "layer.py": layerPy },
+      data: { "launch.sh": launchSh, "layer.py": layerPy, "agent.py": agentPy },
     }
-    await apply("creating standby runtime ConfigMap", [cm])
-    return standbyConfigMapName
+    await Promise.all([
+      apply("creating runtime ConfigMap", [cm]),
+      k8s ? loadSharedProxyInfo().catch(() => null) : Promise.resolve(null),
+    ])
+    runtimeCmEnsured = true
+    return runtimeConfigMapName
   }
 
   const standbyPodSpec = (opts: {
@@ -268,7 +748,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     readonly arch: string
     readonly reservationKey?: string
     readonly initImages?: ReadonlyArray<string>
+    readonly agentMasterKey?: string | null
   }): KubeObject => {
+    const podName = `warm-${opts.reservationId}-${opts.slotIndex}`
     const imgHash = createHash("sha256").update(opts.image).digest("hex").slice(0, 16)
     const resources = { cpu: String(opts.cpu), memory: `${opts.memoryMiB}Mi` }
     const initContainers = (opts.initImages ?? []).map((img, idx) => ({
@@ -277,11 +759,14 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       command: ["true"],
       resources: { requests: { cpu: "50m", memory: "64Mi" }, limits: { cpu: "50m", memory: "64Mi" } },
     }))
+    const masterKey = opts.agentMasterKey !== undefined ? opts.agentMasterKey : (sharedProxyMem?.info.agentMasterKey ?? null)
+    const agentNonce = masterKey ? randomBytes(16).toString("hex") : undefined
+    const podTokenHash = masterKey && agentNonce ? derivePodAgentToken(masterKey, ns, podName, agentNonce).podTokenHash : undefined
     return {
       apiVersion: "v1",
       kind: "Pod",
       metadata: {
-        name: `warm-${opts.reservationId}-${opts.slotIndex}`,
+        name: podName,
         namespace: ns,
         labels: {
           "sbxctl.dev/app": config.app,
@@ -295,9 +780,13 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           [STANDBY_CPU]: String(opts.cpu),
           [STANDBY_MEM]: String(opts.memoryMiB),
           [STANDBY_DISK]: String(config.diskGiB),
-          [STANDBY_CFG]: standbyCfgHash,
+          [STANDBY_CFG]: runtimeCfgHash,
         },
-        annotations: { ...POD_ANNOTATIONS, [STANDBY_EXPIRES]: opts.expires },
+        annotations: {
+          ...POD_ANNOTATIONS,
+          [STANDBY_EXPIRES]: opts.expires,
+          ...(agentNonce ? { [AGENT_NONCE_ANN]: agentNonce } : {}),
+        },
       },
       spec: podSpec(opts.arch, Math.max(opts.ttlSeconds, 24 * 3600 + opts.ttlSeconds + 600), {
         terminationGracePeriodSeconds: 300,
@@ -306,18 +795,22 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           {
             name: "sandbox",
             image: opts.image,
-            command: ["bash", "/run/sbx-standby-bin/launch.sh", "--standby", String(opts.ttlSeconds), String(config.diskGiB)],
+            command: ["bash", "/run/sbx-runtime/launch.sh", "--standby", String(opts.ttlSeconds), String(config.diskGiB)],
+            env: [
+              { name: "SBX_RUNTIME_DIR", value: "/run/sbx-runtime" },
+              ...(podTokenHash ? [{ name: "SBX_AGENT_TOKEN_HASH", value: podTokenHash }] : []),
+            ],
             securityContext: { privileged: true },
             resources: { requests: resources, limits: resources },
             volumeMounts: [
               { name: "disk", mountPath: "/sbx-disk-backing" },
-              { name: "standby-bin", mountPath: "/run/sbx-standby-bin", readOnly: true },
+              { name: "runtime", mountPath: "/run/sbx-runtime", readOnly: true },
             ],
           },
         ],
         volumes: [
           { name: "disk", emptyDir: { sizeLimit: `${config.diskGiB}Gi` } },
-          { name: "standby-bin", configMap: { name: standbyConfigMapName, defaultMode: 0o755 } },
+          { name: "runtime", configMap: { name: runtimeConfigMapName, defaultMode: 0o755 } },
         ],
       }),
     }
@@ -386,8 +879,142 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       return again()
     }
   }
-  /** A port-forward to a pod on loopback: direct in-process K8s WS portforward first, falling back to `kubectl port-forward`. */
-  const forward = async (pod: string, port: number): Promise<number> => {
+  const resolveAgentTarget = async (
+    podName: string,
+    running?: Pick<Running, "pod" | "nodeName" | "podIp" | "agentNonce">,
+  ): Promise<{ readonly target: AgentTarget; readonly client: AgentClient } | null> => {
+    const metaHit = podRuntimeMeta.get(podName)
+    let podIp = running?.podIp ?? metaHit?.podIp
+    let agentNonce = running?.agentNonce ?? metaHit?.agentNonce
+    let nodeName = running?.nodeName ?? metaHit?.nodeName
+    if (!podIp || !agentNonce) {
+      const sched = schedulerClient()
+      const cachedPod = sched?.waitForPod ? await sched.waitForPod(clusterKey, podName, () => true, 0).catch(() => null) : null
+      if (cachedPod) {
+        podIp ??= String(cachedPod.podIP ?? cachedPod.status?.podIP ?? "") || undefined
+        agentNonce ??= String(cachedPod.metadata?.annotations?.[AGENT_NONCE_ANN] ?? "") || undefined
+        nodeName ??= typeof cachedPod.spec?.nodeName === "string" ? cachedPod.spec.nodeName : undefined
+      }
+    }
+    if (!podIp || !agentNonce) return null
+    const info = await loadSharedProxyInfo()
+    const masterKey = info?.agentMasterKey
+    if (!masterKey) return null
+    const sched = schedulerClient()
+    const nodeInternalIp =
+      (nodeName ? sched?.getNodeInternalIp?.(clusterKey, nodeName) ?? lastNodeInternalIpByNode[nodeName] : undefined) ??
+      (nodeName ? pickReadyNodeProxy(nodeName)?.nodeInternalIp : undefined)
+    let gatewayPodName = pickReadyNodeProxy(nodeName)?.podName
+    if (!gatewayPodName && !nodeInternalIp && k8s) {
+      const listed = await k8s
+        .list("pod", { labelSelector: `sbxctl.dev/app=${config.app},${ROLE}=node-proxy` })
+        .then((r) => r.items)
+        .catch(() => [])
+      const { nodeProxyByNode } = collectProxyPodsByNode(listed.map(projectPod), new Map(), config.app)
+      updateCachedProxyMaps(nodeProxyByNode, {})
+      gatewayPodName = pickReadyNodeProxy(nodeName)?.podName
+    }
+    if (!nodeInternalIp && !gatewayPodName && !transport.agentClient) return null
+    const { podToken } = derivePodAgentToken(masterKey, ns, podName, agentNonce)
+    return {
+      target: {
+        clusterKey,
+        podIp,
+        podToken,
+        ...(nodeInternalIp ? { nodeInternalIp } : {}),
+        ...(gatewayPodName ? { gatewayPodName } : {}),
+      },
+      client: getAgentClient(masterKey),
+    }
+  }
+
+  const openDirectTunnel = async (running: Running, port: number): Promise<DirectTunnel | null> => {
+    const resolved = await resolveAgentTarget(running.pod, running)
+    if (!resolved) return null
+    try {
+      return await resolved.client.openTunnel(resolved.target, port)
+    } catch (cause) {
+      if (cause instanceof AgentRequestError && (cause.status === 401 || cause.status === 403)) {
+        invalidateSharedProxyInfo()
+        const refreshed = await resolveAgentTarget(running.pod, running)
+        if (refreshed) {
+          try {
+            return await refreshed.client.openTunnel(refreshed.target, port)
+          } catch {
+            return null
+          }
+        }
+      }
+      return null
+    }
+  }
+
+  const bridgeAgentTunnelLoopback = async (
+    open: () => Promise<DirectTunnel>,
+  ): Promise<number | null> => {
+    let preopened: DirectTunnel
+    try {
+      preopened = await open()
+    } catch {
+      return null
+    }
+    let first: DirectTunnel | null = preopened
+    const bridge = (socket: Socket, tunnel: DirectTunnel) => {
+      const closeBoth = () => {
+        if (!socket.destroyed) socket.end()
+        tunnel.close()
+      }
+      tunnel.onData((chunk) => {
+        if (!socket.destroyed) socket.write(chunk)
+      })
+      tunnel.onClose(() => {
+        if (!socket.destroyed) socket.end()
+      })
+      socket.on("data", (data: Buffer) => tunnel.send(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)))
+      socket.on("end", closeBoth)
+      socket.on("error", closeBoth)
+      socket.on("close", closeBoth)
+    }
+    const server = createServer((socket) => {
+      if (first) {
+        const tunnel = first
+        first = null
+        bridge(socket, tunnel)
+        return
+      }
+      socket.pause()
+      void open()
+        .then((tunnel) => {
+          bridge(socket, tunnel)
+          socket.resume()
+        })
+        .catch(() => socket.destroy())
+    })
+    try {
+      const localPort = await new Promise<number>((resolve, reject) => {
+        server.once("error", reject)
+        server.listen(0, "127.0.0.1", () => {
+          const addr = server.address()
+          if (!addr || typeof addr === "string") reject(new Error("failed to bind local agent tunnel listener"))
+          else resolve(addr.port)
+        })
+      })
+      server.unref()
+      return localPort
+    } catch {
+      preopened.close()
+      server.close()
+      return null
+    }
+  }
+
+  /** A port-forward to a pod on loopback: direct `AgentClient` WS tunnel first, then K8s WS portforward, falling back to `kubectl port-forward`. */
+  const forward = async (pod: string, port: number, running?: Running): Promise<number> => {
+    const resolved = await resolveAgentTarget(pod, running)
+    if (resolved) {
+      const local = await bridgeAgentTunnelLoopback(() => resolved.client.openTunnel(resolved.target, port))
+      if (local !== null) return local
+    }
     if (k8s?.portForward) {
       const wsForward = await k8s.portForward(pod, port)
       if (!wsForward.fallbackToKubectl && wsForward.localPort !== undefined) {
@@ -492,19 +1119,104 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     }
   }
 
+  const tryAgentExec = async (
+    podName: string,
+    cmd: ReadonlyArray<string>,
+    inSandbox: boolean,
+    options: { timeoutMs: number; stdin?: string; onStdout?: (text: string) => void },
+    running?: Pick<Running, "pod" | "nodeName" | "podIp" | "agentNonce">,
+  ): Promise<ExecResult | null> => {
+    let emittedOutput = false
+    let capturedStdout = ""
+    const onStdout = (chunk: string) => {
+      if (chunk.length > 0) emittedOutput = true
+      capturedStdout += chunk
+      options.onStdout?.(chunk)
+    }
+    // Give HTTP transport +10s grace over `req.timeoutMs` so agent.py's clean `{"t":"x","code":124}` arrives first.
+    const transportTimeoutMs = options.timeoutMs > 0 ? options.timeoutMs + 10_000 : undefined
+    const runOnce = async (): Promise<ExecResult | null> => {
+      const resolved = await resolveAgentTarget(podName, running)
+      if (!resolved) return null
+      const res = await resolved.client.exec(
+        resolved.target,
+        {
+          cmd,
+          inSandbox,
+          ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+          timeoutMs: options.timeoutMs,
+        },
+        {
+          onStdout,
+          ...(transportTimeoutMs !== undefined ? { timeoutMs: transportTimeoutMs } : {}),
+        },
+      )
+      return { code: res.exitCode, stdout: res.stdout, stderr: res.stderr }
+    }
+    try {
+      return await runOnce()
+    } catch (cause) {
+      if (!emittedOutput && cause instanceof AgentRequestError && (cause.status === 401 || cause.status === 403)) {
+        invalidateSharedProxyInfo()
+        try {
+          return await runOnce()
+        } catch (retryCause) {
+          if (!emittedOutput && retryCause instanceof AgentUnavailableError) return null
+          throw retryCause
+        }
+      }
+      // Only fall back to K8s WS exec when the gateway/agent was unreachable BEFORE any output was emitted;
+      // never double-execute a command that already started streaming or timed out!
+      if (!emittedOutput && cause instanceof AgentUnavailableError) return null
+      if (cause instanceof Error && cause.name === "TimeoutError") {
+        return { code: 124, stdout: capturedStdout, stderr: `agent exec timed out after ${Math.round(options.timeoutMs / 1000)}s` }
+      }
+      throw cause
+    }
+  }
+
   /** A command in a pod. A sandbox's own runs in the sandbox's filesystem (guest/launch.sh), not the pod's. */
-  const execIn = (podName: string, container: string, command: string, options: ExecOptions = {}): Promise<ExecResult> =>
-    runPodExec(podName, container, [...(container === "sandbox" ? IN_SANDBOX : []), "bash", "-c", command], {
+  const execIn = async (
+    podName: string,
+    container: string,
+    command: string,
+    options: ExecOptions = {},
+    running?: Pick<Running, "pod" | "nodeName" | "podIp" | "agentNonce">,
+  ): Promise<ExecResult> => {
+    const timeoutMs = (options.timeoutSeconds ?? 120) * 1000
+    if (container === "sandbox") {
+      const viaAgent = await tryAgentExec(
+        podName,
+        ["bash", "-c", command],
+        true,
+        {
+          timeoutMs,
+          ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+          ...(options.onStdout ? { onStdout: options.onStdout } : {}),
+        },
+        running,
+      )
+      if (viaAgent) return viaAgent
+    }
+    return runPodExec(podName, container, [...(container === "sandbox" ? IN_SANDBOX : []), "bash", "-c", command], {
       ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
       ...(options.onStdout ? { onStdout: options.onStdout } : {}),
-      timeoutMs: (options.timeoutSeconds ?? 120) * 1000,
+      timeoutMs,
     })
+  }
 
-  /** Fast direct exec path skipping preflight GET and retries; returns null when falling back to full check/kubectl. */
+  /** Fast direct exec path skipping preflight GET and retries; tries `AgentClient` first (0 EKS calls), then K8s WS exec. */
   const directExec = async (id: string, command: string, options: ExecOptions = {}): Promise<ExecResult | null> => {
-    if (!k8s?.exec) return null
     const parsed = parseInstanceId(id)
     if (!parsed) return null
+    const timeoutMs = (options.timeoutSeconds ?? 120) * 1000
+    const viaAgent = await tryAgentExec(parsed.pod, ["bash", "-c", command], true, {
+      timeoutMs,
+      ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+      ...(options.onStdout ? { onStdout: options.onStdout } : {}),
+    })
+    if (viaAgent) return viaAgent
+    if (!k8s?.exec) return null
     let emittedStdout = false
     const onStdout = options.onStdout
       ? (text: string) => {
@@ -515,13 +1227,37 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const res = await k8s.exec(parsed.pod, "sandbox", [...IN_SANDBOX, "bash", "-c", command], {
       ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
       ...(onStdout ? { onStdout } : {}),
-      timeoutMs: (options.timeoutSeconds ?? 120) * 1000,
+      timeoutMs,
     })
     if (res.fallbackToKubectl) return null
     if ((res.upgradeStatus === 404 || res.upgradeStatus === 400) && !emittedStdout && res.stdout.length === 0) {
       return null
     }
     return { code: res.code, stdout: res.stdout, stderr: res.stderr }
+  }
+
+  const admitEdgePerson = async (
+    running: Running,
+    person: string,
+    creds: { readonly token: string; readonly login: string },
+  ): Promise<void> => {
+    const nodeName = running.nodeName ?? podRuntimeMeta.get(running.pod)?.nodeName
+    if (!nodeName) throw fail(`cannot admit ${person} on ${running.pod}: hosting node is unknown`)
+    const proxy = await lookupProxyForNode("node-proxy", nodeName, undefined, 5_000)
+    if (!proxy) throw fail(`cannot admit ${person} on ${running.pod}: node-proxy not found on ${nodeName}`)
+    const sid = proxySessionId(running.pod, running.boot)
+    const target: SharedProxyTarget = { podName: proxy.podName, ...(proxy.podIp ? { podIp: proxy.podIp } : {}), port: 8445 }
+    await withProxyAuthRetry((_info, client) => client.patchEdgePerson(target, sid, person, creds))
+    // Keep in-memory session record updated so a DaemonSet restart re-sync preserves admitted people.
+    const active = activeNodeSessions.get(sid)
+    if (active) {
+      const edge = active.payload.edge as Record<string, any> | undefined
+      if (edge) {
+        edge.github ??= { domains: [], people: {} }
+        edge.github.people ??= {}
+        edge.github.people[person] = { token: creds.token, login: creds.login }
+      }
+    }
   }
 
   // ---------------------------------------------------------------- what a sandbox is made of
@@ -803,6 +1539,197 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     return { image: await images.ensure(imgSpec, `linux/${arch}`, announce), arch }
   }
 
+  const buildRestoreParts = (restore?: SnapshotManifest) => {
+    const isDelta = restore?.kind === "delta" && Boolean(restore.base)
+    const restoreBase = restore
+      ? isDelta
+        ? restore.base!
+        : { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }
+      : undefined
+    const restoreDelta =
+      restore && isDelta
+        ? { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }
+        : undefined
+    const restoreDocker = restore?.dockerKey
+      ? {
+          key: restore.dockerKey,
+          compression: restore.dockerCompression ?? restore.compression,
+          size_bytes: restore.dockerSizeBytes ?? 0,
+          owner: restore.dockerOwner ?? restore.id,
+          digest: restore.dockerDigest ?? "",
+        }
+      : undefined
+    const restoreJson = restoreBase
+      ? JSON.stringify({
+          base: { compression: restoreBase.compression },
+          ...(restoreDelta ? { delta: { compression: restoreDelta.compression } } : {}),
+          ...(restoreDocker ? { docker: { compression: restoreDocker.compression } } : {}),
+        })
+      : ""
+    const restoreMetaJson = JSON.stringify({
+      has_base: Boolean(restoreBase),
+      base_bytes: restoreBase?.sizeBytes ?? 0,
+      has_docker: Boolean(restoreDocker),
+      docker_digest: restoreDocker?.digest ?? "",
+    })
+    return { restoreBase, restoreDelta, restoreDocker, restoreJson, restoreMetaJson }
+  }
+
+  const buildSnapshotSessionPayload = (opts: {
+    readonly sessionId: string
+    readonly podName: string
+    readonly podUid: string
+    readonly podIp: string
+    readonly boot: string
+    readonly sandboxName: string
+    readonly image: string
+    readonly arch: string
+    readonly bucket: string
+    readonly token: string
+    readonly exitId: string
+    readonly lifetimeSeconds: number
+    readonly restore?: SnapshotManifest
+  }): Record<string, unknown> => {
+    const { restoreBase, restoreDelta, restoreDocker } = buildRestoreParts(opts.restore)
+    return {
+      sessionId: opts.sessionId,
+      podName: opts.podName,
+      podUid: opts.podUid,
+      podIp: opts.podIp,
+      boot: opts.boot,
+      sandbox: opts.sandboxName,
+      image: opts.image,
+      arch: opts.arch,
+      bucket: opts.bucket,
+      region: config.region,
+      token: opts.token,
+      exitId: opts.exitId,
+      ttlSeconds: opts.lifetimeSeconds > 0 ? Math.min(opts.lifetimeSeconds, 86_400) : 86_400,
+      ...(restoreBase
+        ? {
+            restoreBase: {
+              id: restoreBase.id,
+              dataKey: restoreBase.dataKey,
+              compression: restoreBase.compression,
+              sizeBytes: restoreBase.sizeBytes,
+            },
+          }
+        : {}),
+      ...(restoreDelta
+        ? {
+            restoreDelta: {
+              id: restoreDelta.id,
+              dataKey: restoreDelta.dataKey,
+              compression: restoreDelta.compression,
+              sizeBytes: restoreDelta.sizeBytes,
+            },
+          }
+        : {}),
+      ...(restoreDocker
+        ? {
+            restoreDocker: {
+              key: restoreDocker.key,
+              compression: restoreDocker.compression,
+              sizeBytes: restoreDocker.size_bytes,
+              owner: restoreDocker.owner,
+              digest: restoreDocker.digest,
+            },
+          }
+        : {}),
+    }
+  }
+
+  const buildNodeProxySessionPayload = async (opts: {
+    readonly sessionId: string
+    readonly podName: string
+    readonly podUid: string
+    readonly podIp: string
+    readonly sandboxName: string
+    readonly lifetimeSeconds: number
+    readonly edgeSidecar?: SidecarSpec
+    readonly placeholderAkid?: string
+    readonly egressRoutes?: Readonly<Record<string, ReadonlyArray<readonly [string, string]>>>
+  }): Promise<Record<string, unknown>> => {
+    let edge: Record<string, unknown> | undefined
+    if (opts.edgeSidecar) {
+      const secretNames = opts.edgeSidecar.secrets ?? []
+      const secretEntries = await Promise.all(
+        secretNames.map(async (s) => [s, await aws.readSecret(s)] as const),
+      )
+      const merged: Record<string, string> = { ...(opts.edgeSidecar.env ?? {}) }
+      for (const [, map] of secretEntries) Object.assign(merged, map)
+
+      const intercept = (opts.edgeSidecar.env?.SBX_INTERCEPT ?? "amazonaws.com")
+        .split(",")
+        .map((d) => d.trim())
+        .filter(Boolean)
+      const ghDomains = (opts.edgeSidecar.env?.SBX_GITHUB_DOMAINS ?? "")
+        .split(",")
+        .map((d) => d.trim())
+        .filter(Boolean)
+      const people: Record<string, { readonly token: string; readonly login: string }> = {}
+      for (const [secName, map] of secretEntries) {
+        if (!secName.startsWith("sbx-github-")) continue
+        const person = secName.slice("sbx-github-".length)
+        const upper = person.toUpperCase().replace(/[^A-Z0-9]/g, "_")
+        const token = map[`SBX_GH_TOKEN_${upper}`]
+        if (token) {
+          people[person] = { token, login: map[`SBX_GH_LOGIN_${upper}`] || "x-access-token" }
+        }
+      }
+      for (const [k, v] of Object.entries(merged)) {
+        if (!k.startsWith("SBX_GH_TOKEN_") || !v) continue
+        const suffix = k.slice("SBX_GH_TOKEN_".length)
+        const already = Object.keys(people).some((p) => p.toUpperCase().replace(/[^A-Z0-9]/g, "_") === suffix)
+        if (!already) {
+          people[suffix.toLowerCase()] = { token: v, login: merged[`SBX_GH_LOGIN_${suffix}`] || "x-access-token" }
+        }
+      }
+
+      const roleArn = opts.edgeSidecar.env?.AWS_ROLE_ARN || merged.AWS_ROLE_ARN || undefined
+      const awsRegion = opts.edgeSidecar.env?.AWS_REGION || merged.AWS_REGION || config.region
+      const staticKeys =
+        !roleArn && merged.AWS_ACCESS_KEY_ID && merged.AWS_SECRET_ACCESS_KEY
+          ? {
+              accessKeyId: merged.AWS_ACCESS_KEY_ID,
+              secretAccessKey: merged.AWS_SECRET_ACCESS_KEY,
+              ...(merged.AWS_SESSION_TOKEN ? { sessionToken: merged.AWS_SESSION_TOKEN } : {}),
+            }
+          : undefined
+
+      edge = {
+        caCertPem: merged.SBX_CA_CERT ?? "",
+        caKeyPem: merged.SBX_CA_KEY ?? "",
+        intercept,
+        aws: {
+          region: awsRegion,
+          placeholderAkid: opts.placeholderAkid ?? "AKIASBXPLACEHOLDER00",
+          ...(roleArn ? { roleArn } : {}),
+          ...(staticKeys ? { staticKeys } : {}),
+        },
+        ...(ghDomains.length || Object.keys(people).length
+          ? { github: { domains: ghDomains, people } }
+          : {}),
+      }
+    }
+
+    const egress =
+      opts.egressRoutes && Object.keys(opts.egressRoutes).length > 0
+        ? { routes: opts.egressRoutes }
+        : undefined
+
+    return {
+      sessionId: opts.sessionId,
+      podName: opts.podName,
+      podUid: opts.podUid,
+      podIp: opts.podIp,
+      sandbox: opts.sandboxName,
+      ttlSeconds: opts.lifetimeSeconds > 0 ? Math.min(opts.lifetimeSeconds, 86_400) : 86_400,
+      ...(edge ? { edge } : {}),
+      ...(egress ? { egress } : {}),
+    }
+  }
+
   /**
    * The snapshot sidecar: runs behind the fence with EKS Pod Identity (so zero AWS credentials ever
    * enter the sandbox microVM) and streams archives between the sandbox and S3.
@@ -824,25 +1751,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const token = randomBytes(32).toString("hex")
     const podForExit = opts?.exitPod ?? pod
     const exitId = `${podForExit}-${boot}-exit`
-    const isDelta = restore?.kind === "delta" && Boolean(restore.base)
-    const restoreBase = restore
-      ? isDelta
-        ? restore.base!
-        : { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }
-      : undefined
-    const restoreDelta =
-      restore && isDelta
-        ? { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }
-        : undefined
-    const restoreDocker = restore?.dockerKey
-      ? {
-          key: restore.dockerKey,
-          compression: restore.dockerCompression ?? restore.compression,
-          size_bytes: restore.dockerSizeBytes ?? 0,
-          owner: restore.dockerOwner ?? restore.id,
-          digest: restore.dockerDigest ?? "",
-        }
-      : undefined
+    const { restoreBase, restoreDelta, restoreDocker, restoreJson, restoreMetaJson } = buildRestoreParts(restore)
     const configJson = {
       listen: "0.0.0.0",
       port: 8080,
@@ -882,19 +1791,6 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           }
         : {}),
     }
-    const restoreJson = restoreBase
-      ? JSON.stringify({
-          base: { compression: restoreBase.compression },
-          ...(restoreDelta ? { delta: { compression: restoreDelta.compression } } : {}),
-          ...(restoreDocker ? { docker: { compression: restoreDocker.compression } } : {}),
-        })
-      : ""
-    const restoreMetaJson = JSON.stringify({
-      has_base: Boolean(restoreBase),
-      base_bytes: restoreBase?.sizeBytes ?? 0,
-      has_docker: Boolean(restoreDocker),
-      docker_digest: restoreDocker?.digest ?? "",
-    })
     const objects: KubeObject[] = [
       {
         apiVersion: "v1",
@@ -984,6 +1880,28 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     initial?: { readonly items: ReadonlyArray<KubeObject>; readonly resourceVersion: string },
   ): Promise<KubeObject | null> => {
     if (k8s) {
+      // Zero per-pod WATCH streams when an in-process informer is synced.
+      const sched = schedulerClient()
+      const deadline = Date.now() + timeoutMs
+      if (sched?.waitForPod && (await sched.isSnapshotFresh(clusterKey))) {
+        const isTerminalOrReady = (p: KubeObject): boolean => {
+          const phase = p.status?.phase as string | undefined
+          if (phase === "Failed" || phase === "Succeeded") return true
+          const statuses = (p.status?.containerStatuses ?? []) as ReadonlyArray<KubeObject>
+          if (phase === "Running" && p.status?.podIP && statuses.some((s) => s?.state?.running)) return true
+          return statuses.some((s) => s?.state?.waiting && IMAGE_TROUBLE.has(s.state.waiting.reason))
+        }
+        const matched = await sched.waitForPod(clusterKey, name, isTerminalOrReady, timeoutMs)
+        if (matched) {
+          const ready = checkPodReady(matched, name, label)
+          if (ready) return ready
+        }
+        if (Date.now() >= deadline) {
+          throw fail(`${label} (${name}) was not running after ${Math.round(timeoutMs / 1000)}s: ${config.description} may have no node for it yet (kubectl -n ${ns} describe pod ${name})`)
+        }
+        // Informer disconnected before timeout; fall back cleanly to a single-pod watch for remaining budget.
+      }
+      const remainingMs = Math.max(1000, deadline - Date.now())
       const ready = await k8s.watch<KubeObject>(
         "pod",
         { fieldSelector: `metadata.name=${name}`, ...(initial ? { initial } : {}) },
@@ -995,7 +1913,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           if (ev.type === "DELETED") throw fail(`${label} (${name}) disappeared while starting`)
           return checkPodReady(ev.object, name, label)
         },
-        timeoutMs,
+        remainingMs,
       )
       if (!ready) {
         throw fail(`${label} (${name}) was not running after ${Math.round(timeoutMs / 1000)}s: ${config.description} may have no node for it yet (kubectl -n ${ns} describe pod ${name})`)
@@ -1012,18 +1930,106 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     throw fail(`${label} (${name}) was not running after ${Math.round(timeoutMs / 1000)}s: ${config.description} may have no node for it yet (kubectl -n ${ns} describe pod ${name})`)
   }
 
+  const cleanupProxySessionsFor = async (
+    sandboxOrPod: string,
+    running?: Running,
+  ): Promise<void> => {
+    const snapToDelete: Array<{ readonly sessionId: string; readonly nodeName: string }> = []
+    const nodeToDelete: Array<{ readonly sessionId: string; readonly nodeName: string }> = []
+    const seenSnap = new Set<string>()
+    const seenNode = new Set<string>()
+
+    for (const [sid, s] of [...activeSnapshotSessions.entries()]) {
+      if (s.sandboxKey === sandboxOrPod || s.podName === sandboxOrPod || (running && s.podName === running.pod)) {
+        activeSnapshotSessions.delete(sid)
+        seenSnap.add(sid)
+        snapToDelete.push({ sessionId: sid, nodeName: s.nodeName })
+      }
+    }
+    for (const [sid, s] of [...activeNodeSessions.entries()]) {
+      if (s.sandboxKey === sandboxOrPod || s.podName === sandboxOrPod || (running && s.podName === running.pod)) {
+        activeNodeSessions.delete(sid)
+        seenNode.add(sid)
+        nodeToDelete.push({ sessionId: sid, nodeName: s.nodeName })
+      }
+    }
+    if (running?.sharedProxy && running.nodeName) {
+      const sid = proxySessionId(running.pod, running.boot)
+      if (!seenSnap.has(sid)) snapToDelete.push({ sessionId: sid, nodeName: running.nodeName })
+      if (!seenNode.has(sid)) nodeToDelete.push({ sessionId: sid, nodeName: running.nodeName })
+    }
+    if (!snapToDelete.length && !nodeToDelete.length) return
+    const info = await loadSharedProxyInfo().catch(() => null)
+    if (!info?.adminKey) return
+    const client = getSharedProxyClient(info.adminKey)
+    const tasks: Array<Promise<unknown>> = []
+    for (const item of snapToDelete) {
+      tasks.push(
+        lookupProxyForNode("snapshot-proxy", item.nodeName, undefined, 0)
+          .then((proxy) =>
+            proxy ? client.deleteSession({ podName: proxy.podName, ...(proxy.podIp ? { podIp: proxy.podIp } : {}), port: 8081 }, item.sessionId) : undefined,
+          )
+          .catch(() => undefined),
+      )
+    }
+    for (const item of nodeToDelete) {
+      tasks.push(
+        lookupProxyForNode("node-proxy", item.nodeName, undefined, 0)
+          .then((proxy) =>
+            proxy ? client.deleteSession({ podName: proxy.podName, ...(proxy.podIp ? { podIp: proxy.podIp } : {}), port: 8445 }, item.sessionId) : undefined,
+          )
+          .catch(() => undefined),
+      )
+    }
+    await Promise.all(tasks)
+  }
+
   /** Remove a sandbox's pods and what they had (Kubernetes removes its ephemeral disk with the pod). */
-  const stop = async (pod: string, opts: { readonly wait?: boolean } = {}) => {
+  const stop = async (pod: string, opts: { readonly wait?: boolean; readonly running?: Running } = {}) => {
     const sched = schedulerClient()
     if (sched) await sched.report(clusterKey, { podName: pod, releaseLease: true }).catch(() => undefined)
+
+    // Resolve cached runtime metadata to see if this sandbox is a single shared-proxy pod with 0 companions.
+    let metaHit = opts.running ? podRuntimeMeta.get(opts.running.pod) : podRuntimeMeta.get(pod)
+    if (!metaHit) {
+      for (const m of podRuntimeMeta.values()) {
+        if (m.sandboxKey === pod || m.podName === pod) {
+          metaHit = m
+          break
+        }
+      }
+    }
+    const singlePodName = opts.running?.pod ?? metaHit?.podName
+    const isSharedSinglePod =
+      Boolean(k8s && singlePodName) &&
+      (Boolean(opts.running?.sharedProxy && opts.running.companions.length === 0) ||
+        Boolean(metaHit?.sharedProxy && !metaHit.hasCustomSidecars))
+
+    // Deregister shared-proxy sessions asynchronously alongside pod deletion so stop() never stalls.
+    const deregisterP = cleanupProxySessionsFor(pod, opts.running).catch(() => undefined)
+    if (singlePodName) podRuntimeMeta.delete(singlePodName)
+    podRuntimeMeta.delete(pod)
+
     try {
       if (k8s) {
+        if (isSharedSinglePod && singlePodName) {
+          try {
+            await Promise.all([
+              k8s.deleteOne("pod", singlePodName, { ignoreNotFound: true, wait: opts.wait ?? false, timeoutMs: 180_000 }),
+              deregisterP,
+            ])
+          } catch (cause) {
+            throw fail(`stopping ${pod}: ${cause instanceof Error ? cause.message : String(cause)}`)
+          }
+          return
+        }
         try {
           // Take the snapshot sidecar down first so `sbx rm` doesn't linger uploading an exit snapshot.
           await k8s.deleteBySelector("pod", `${SANDBOX}=${pod},${ROLE}=snapshot`, { wait: false })
           await Promise.all([
             k8s.deleteBySelector("pod", `${SANDBOX}=${pod}`, { wait: opts.wait ?? false, timeoutMs: 180_000 }),
             ...["service", "secret", "configmap", "networkpolicy"].map((kind) => k8s.deleteBySelector(kind, `${SANDBOX}=${pod}`, { wait: false })),
+            deregisterP,
           ])
         } catch (cause) {
           throw fail(`stopping ${pod}: ${cause instanceof Error ? cause.message : String(cause)}`)
@@ -1034,6 +2040,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       await kubectl(["delete", "pod", "-l", `${SANDBOX}=${pod},${ROLE}=snapshot`, "--ignore-not-found", "--wait=false"])
       await kube(`stopping ${pod}`, ["delete", "pod", ...mine, "--wait=true", "--timeout=180s"], { timeoutMs: 200_000 })
       await kube(`removing what ${pod} had`, ["delete", "service,secret,configmap,networkpolicy", ...mine])
+      await deregisterP
     } finally {
       if (sched) await sched.invalidate(clusterKey, pod).catch(() => undefined)
     }
@@ -1083,6 +2090,10 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const first = "spec" in request.image
     const defaultArch = config.platform.split("/")[1]!
     const sched = schedulerClient()
+    ensureProxyRestartHook(sched)
+
+    const edgeSidecar = spec.sidecars.find((s) => s.name === "edge")
+    const customSidecars = spec.sidecars.filter((s) => s.name !== "edge")
 
     const deriveExistingPods = (pods: ReadonlyArray<KubeObject>): KubeObject[] => {
       const seen = new Set<string>()
@@ -1135,19 +2146,21 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         ]),
       ]
       const secretFetchesP = Promise.all(uniqueSecrets.map((s) => settled(aws.readSecret(s))))
-      const caPromise = spec.egress.length ? settled(generateEphemeralCaAsync(`${pod} egress`)) : null
       const parsedSnap = !first ? parseSnapshotId(request.image.snapshot) : null
       const parsedPrebuilt = first && request.image.spec.prebuilt ? parsePrebuiltId(request.image.spec.prebuilt) : null
       const snapManifestP = !first && parsedSnap?.kind === "s3" ? settled(bucketP.then((b) => aws.readSnapshotManifest(b, parsedSnap.id))) : null
       const prebuiltManifestP = first && parsedPrebuilt?.kind === "s3" ? settled(bucketP.then((b) => aws.readSnapshotManifest(b, parsedPrebuilt.id))) : null
       const mainFindP =
         first && !request.image.spec.prebuilt && images.find ? settled(images.find(request.image.spec, `linux/${defaultArch}`)) : null
-      const sidecarFindP = images.find ? Promise.all(spec.sidecars.map((s) => settled(images.find!(s.image, `linux/${defaultArch}`)))) : null
+      // Always prefetch custom non-edge sidecars; defer `edge` image & ephemeral CA until we check whether shared node-proxy is present.
+      const customSidecarFindP = images.find
+        ? Promise.all(customSidecars.map((s) => settled(images.find!(s.image, `linux/${defaultArch}`))))
+        : null
       const blobCacheP = k8s && (snapManifestP || prebuiltManifestP) ? settled(loadBlobCacheInfo()) : null
 
       // Wave 1 deduplication: use in-process informer / scheduler cache when warm (0 K8s calls),
       // otherwise perform a SINGLE cluster snapshot (1 LIST node + 1 LIST pod) serving existingPods,
-      // standbyPods, holdPods, and locality ranking.
+      // standbyPods, holdPods, proxy pods, and locality ranking.
       type ClusterFetch = {
         readonly fromCache: boolean
         readonly nodes: ReadonlyArray<KubeObject> | null
@@ -1202,6 +2215,35 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         }
       }
 
+      // Extract proxy DaemonSet pods from either warm informer or standalone Wave 1 snapshot (0 extra K8s calls).
+      let nodeProxyByNode: Record<string, ProxyPodInfo> = {}
+      let snapshotProxyByNode: Record<string, ProxyPodInfo> = {}
+      const extractProxyMapsFromSnapshot = (nodes: ReadonlyArray<KubeObject> | null, pods: ReadonlyArray<KubeObject> | null) => {
+        if (!pods) return { nodeProxyByNode: {} as Record<string, ProxyPodInfo>, snapshotProxyByNode: {} as Record<string, ProxyPodInfo> }
+        const nodesByName = new Map<string, ReturnType<typeof projectNode>>()
+        for (const n of nodes ?? []) {
+          const proj = projectNode(n)
+          const nm = String(proj.metadata?.name ?? "")
+          if (nm) nodesByName.set(nm, proj)
+        }
+        return collectProxyPodsByNode(pods.map(projectPod), nodesByName, config.app)
+      }
+      if (clusterFetch.fromCache && sched?.getProxyPods) {
+        const live = sched.getProxyPods(clusterKey, config.app)
+        nodeProxyByNode = live.nodeProxyByNode
+        snapshotProxyByNode = live.snapshotProxyByNode
+      } else if (clusterFetch.pods !== null) {
+        const extracted = extractProxyMapsFromSnapshot(clusterFetch.nodes, clusterFetch.pods)
+        nodeProxyByNode = extracted.nodeProxyByNode
+        snapshotProxyByNode = extracted.snapshotProxyByNode
+      }
+      updateCachedProxyMaps(nodeProxyByNode, snapshotProxyByNode)
+
+      const hasAnyClusterProxy =
+        Boolean(k8s) &&
+        (Object.keys(nodeProxyByNode).length > 0 || Object.keys(snapshotProxyByNode).length > 0)
+      const sharedProxyInfoP = hasAnyClusterProxy ? settled(loadSharedProxyInfo()) : null
+
       let image: string
       let arch = defaultArch
       let restore: SnapshotManifest | undefined
@@ -1237,37 +2279,76 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         restore = resolved.restore
       }
 
-      const secretResults = await secretFetchesP
+      const [secretResults, sharedProxyRes] = await Promise.all([
+        secretFetchesP,
+        sharedProxyInfoP ?? Promise.resolve(null),
+      ])
       for (const res of secretResults) if (!res.ok) throw res.error
-      let preCa: CaPair | undefined
-      if (caPromise) {
-        const caRes = await caPromise
-        if (!caRes.ok) throw caRes.error
-        preCa = caRes.value
-      }
+      const sharedProxyInfo = sharedProxyRes?.ok ? sharedProxyRes.value : null
 
+      const useSharedSnapshotProxy = Boolean(
+        k8s &&
+          !legacyDisk &&
+          Object.keys(snapshotProxyByNode).length > 0 &&
+          sharedProxyInfo?.adminKey &&
+          sharedProxyInfo?.snapshotSvcIp,
+      )
+      const useSharedNodeProxy = Boolean(
+        k8s &&
+          !legacyDisk &&
+          Object.keys(nodeProxyByNode).length > 0 &&
+          sharedProxyInfo?.adminKey &&
+          (!edgeSidecar || sharedProxyInfo.edgeSvcIp) &&
+          (!spec.egress.length || (sharedProxyInfo.egressSvcIp && sharedProxyInfo.egressCaCert && sharedProxyInfo.egressCaHash)),
+      )
+      const hasAgentGateway = Boolean(
+        k8s && !legacyDisk && Object.keys(nodeProxyByNode).length > 0 && sharedProxyInfo?.agentMasterKey,
+      )
+
+      // When shared node-proxy is active, skip `EDGE_IMAGE` ECR lookup/build and per-boot `generateEphemeralCaAsync`!
+      const sidecarsToBuild = useSharedNodeProxy ? customSidecars : spec.sidecars
       let sidecarImages: string[]
-      if (sidecarFindP && arch === defaultArch) {
-        const foundSidecars = await sidecarFindP
+      if (useSharedNodeProxy) {
+        if (customSidecarFindP && arch === defaultArch) {
+          const foundCustom = await customSidecarFindP
+          sidecarImages = await Promise.all(
+            customSidecars.map(async (side, i) => {
+              const res = foundCustom[i]!
+              if (!res.ok) throw res.error
+              return res.value ?? images.ensure(side.image, `linux/${arch}`, announce)
+            }),
+          )
+        } else {
+          sidecarImages = await Promise.all(customSidecars.map((side) => images.ensure(side.image, `linux/${arch}`, announce)))
+        }
+      } else {
+        const foundCustom = customSidecarFindP && arch === defaultArch ? await customSidecarFindP : null
+        const customIdx = new Map(customSidecars.map((s, i) => [s, i]))
         sidecarImages = await Promise.all(
-          spec.sidecars.map(async (side, i) => {
-            const res = foundSidecars[i]!
-            if (!res.ok) throw res.error
-            return res.value ?? images.ensure(side.image, `linux/${arch}`, announce)
+          spec.sidecars.map(async (side) => {
+            const ci = customIdx.get(side)
+            if (foundCustom && ci !== undefined) {
+              const res = foundCustom[ci]!
+              if (!res.ok) throw res.error
+              if (res.value) return res.value
+            } else if (images.find) {
+              const found = await images.find(side.image, `linux/${arch}`)
+              if (found) return found
+            }
+            return images.ensure(side.image, `linux/${arch}`, announce)
           }),
         )
-      } else {
-        sidecarImages = await Promise.all(spec.sidecars.map((side) => images.ensure(side.image, `linux/${arch}`, announce)))
       }
 
       const blobCacheRes = blobCacheP ? await blobCacheP : null
       const blobCacheInfo = blobCacheRes?.ok ? blobCacheRes.value : null
 
       const lifetime = request.timeoutSeconds > 0 ? request.timeoutSeconds + 600 : 0
-      const [builtDirectJson, builtSidecars, builtEgress] = await Promise.all([
+      const [builtDirectJson, builtSidecars, builtEgress, sharedEgressRoutes] = await Promise.all([
         buildDirectRestoreJson(resolvedBucket, restore, blobCacheInfo),
-        Promise.all(spec.sidecars.map((side, i) => sidecarObjects(pod, side, sidecarImages[i]!, arch, lifetime))),
-        spec.egress.length ? egressObjects(pod, request, arch, lifetime, preCa) : Promise.resolve(null),
+        Promise.all(sidecarsToBuild.map((side, i) => sidecarObjects(pod, side, sidecarImages[i]!, arch, lifetime))),
+        !useSharedNodeProxy && spec.egress.length ? egressObjects(pod, request, arch, lifetime) : Promise.resolve(null),
+        useSharedNodeProxy && spec.egress.length ? aws.resolveEgressRoutes(spec.egress) : Promise.resolve(undefined),
       ])
 
       const wantedImgHash = createHash("sha256").update(image).digest("hex").slice(0, 16)
@@ -1287,7 +2368,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           labels[STANDBY_CPU] !== String(request.cpu) ||
           labels[STANDBY_MEM] !== String(request.memoryMiB) ||
           labels[STANDBY_DISK] !== String(config.diskGiB) ||
-          labels[STANDBY_CFG] !== standbyCfgHash
+          (labels[STANDBY_CFG] !== runtimeCfgHash && labels[STANDBY_CFG] !== legacyStandbyCfgHash)
         ) {
           return false
         }
@@ -1343,7 +2424,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         standbyFilter: {
           imageHash: wantedImgHash,
           diskGiB: config.diskGiB,
-          standbyCfgHash,
+          standbyCfgHash: runtimeCfgHash,
+          legacyStandbyCfgHash,
           timeoutSeconds: request.timeoutSeconds,
         },
       }
@@ -1374,6 +2456,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           existingPods = [...plan.existingPods]
           standbyPods = !legacyDisk ? [...plan.standbyPods] : []
           holdPods = [...plan.holdPods]
+          if (Object.keys(plan.nodeProxyByNode).length) nodeProxyByNode = plan.nodeProxyByNode
+          if (Object.keys(plan.snapshotProxyByNode).length) snapshotProxyByNode = plan.snapshotProxyByNode
+          updateCachedProxyMaps(nodeProxyByNode, snapshotProxyByNode)
           decision = plan
           try {
             assertNotInUse(existingPods)
@@ -1389,6 +2474,12 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         if (clusterFetch.fromCache) {
           const fresh = await fetchClusterSnapshot()
           clusterFetch = { fromCache: false, nodes: fresh.nodes, pods: fresh.pods }
+          if (fresh.pods !== null) {
+            const extracted = extractProxyMapsFromSnapshot(fresh.nodes, fresh.pods)
+            if (Object.keys(extracted.nodeProxyByNode).length) nodeProxyByNode = extracted.nodeProxyByNode
+            if (Object.keys(extracted.snapshotProxyByNode).length) snapshotProxyByNode = extracted.snapshotProxyByNode
+            updateCachedProxyMaps(nodeProxyByNode, snapshotProxyByNode)
+          }
         }
         if (clusterFetch.pods !== null) {
           existingPods = earlyExisting ?? deriveExistingPods(clusterFetch.pods)
@@ -1482,6 +2573,13 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           reportedBlobs,
           scheduleReq,
           decision,
+          nodeProxyByNode,
+          snapshotProxyByNode,
+          sharedProxyInfo,
+          useSharedSnapshotProxy,
+          useSharedNodeProxy,
+          hasAgentGateway,
+          sharedEgressRoutes,
         },
         resolvedBucket,
         builtDirectJson,
@@ -1513,8 +2611,150 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       reportedBlobs,
       scheduleReq,
       decision,
+      nodeProxyByNode,
+      snapshotProxyByNode,
+      sharedProxyInfo,
+      useSharedSnapshotProxy,
+      useSharedNodeProxy,
+      hasAgentGateway,
+      sharedEgressRoutes,
     } = there
     const boot = randomBytes(4).toString("hex")
+    const placeholderAkid = useSharedNodeProxy && edgeSidecar ? randomPlaceholderAkid() : undefined
+    const effectiveEnv: Record<string, string> = placeholderAkid
+      ? {
+          ...spec.env,
+          ...(spec.env.AWS_ACCESS_KEY_ID ? { AWS_ACCESS_KEY_ID: placeholderAkid } : {}),
+        }
+      : { ...spec.env }
+    const restoreParts = buildRestoreParts(restore)
+
+    const registerSharedSessionsForPod = async (opts: {
+      readonly podName: string
+      readonly podUid: string
+      readonly podIp: string
+      readonly nodeName: string
+      readonly snapToken: string
+      readonly exitId: string
+      readonly registerSnapshot: boolean
+      readonly registerNode: boolean
+    }) => {
+      const sid = proxySessionId(opts.podName, boot)
+      const [snapProxy, nodeProxy] = await Promise.all([
+        opts.registerSnapshot ? lookupProxyForNode("snapshot-proxy", opts.nodeName, snapshotProxyByNode) : Promise.resolve(null),
+        opts.registerNode && (edgeSidecar || sharedEgressRoutes)
+          ? lookupProxyForNode("node-proxy", opts.nodeName, nodeProxyByNode)
+          : Promise.resolve(null),
+      ])
+      if (opts.registerSnapshot && !snapProxy) {
+        throw fail(`shared snapshot-proxy pod not found on node ${opts.nodeName}`)
+      }
+      if (opts.registerNode && (edgeSidecar || sharedEgressRoutes) && !nodeProxy) {
+        throw fail(`shared node-proxy pod not found on node ${opts.nodeName}`)
+      }
+      const snapPayload = opts.registerSnapshot
+        ? buildSnapshotSessionPayload({
+            sessionId: sid,
+            podName: opts.podName,
+            podUid: opts.podUid,
+            podIp: opts.podIp,
+            boot,
+            sandboxName: request.name,
+            image,
+            arch,
+            bucket,
+            token: opts.snapToken,
+            exitId: opts.exitId,
+            lifetimeSeconds: lifetime,
+            restore,
+          })
+        : null
+      const nodePayload =
+        opts.registerNode && (edgeSidecar || sharedEgressRoutes)
+          ? await buildNodeProxySessionPayload({
+              sessionId: sid,
+              podName: opts.podName,
+              podUid: opts.podUid,
+              podIp: opts.podIp,
+              sandboxName: request.name,
+              lifetimeSeconds: lifetime,
+              ...(edgeSidecar ? { edgeSidecar } : {}),
+              ...(placeholderAkid ? { placeholderAkid } : {}),
+              ...(sharedEgressRoutes ? { egressRoutes: sharedEgressRoutes } : {}),
+            })
+          : null
+
+      const regBackoffs = [100, 200, 300, 500, 1000]
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await withProxyAuthRetry(async (_info, client) => {
+            const tasks: Array<Promise<unknown>> = []
+            if (snapProxy && snapPayload) {
+              const target: SharedProxyTarget = { podName: snapProxy.podName, ...(snapProxy.podIp ? { podIp: snapProxy.podIp } : {}), port: 8081 }
+              tasks.push(client.putSession(target, sid, snapPayload))
+            }
+            if (nodeProxy && nodePayload) {
+              const target: SharedProxyTarget = { podName: nodeProxy.podName, ...(nodeProxy.podIp ? { podIp: nodeProxy.podIp } : {}), port: 8445 }
+              tasks.push(client.putSession(target, sid, nodePayload))
+            }
+            await Promise.all(tasks)
+          })
+          break
+        } catch (cause) {
+          const transient =
+            cause instanceof SharedProxyError &&
+            (cause.status === 0 || cause.status === 502 || cause.status === 503 || cause.status === 504)
+          if (!transient || attempt >= regBackoffs.length) throw cause
+          await transport.sleep(regBackoffs[attempt]!)
+        }
+      }
+
+      if (snapPayload) {
+        activeSnapshotSessions.set(sid, { sessionId: sid, podName: opts.podName, sandboxKey: pod, nodeName: opts.nodeName, payload: snapPayload })
+      }
+      if (nodePayload) {
+        activeNodeSessions.set(sid, { sessionId: sid, podName: opts.podName, sandboxKey: pod, nodeName: opts.nodeName, payload: nodePayload })
+      }
+    }
+
+    const buildSharedHostsAndUrls = (
+      serviceIps?: ReadonlyMap<string, string>,
+      mode: {
+        readonly useSharedNode?: boolean
+        readonly useSharedSnap?: boolean
+        readonly legacyEgress?: Awaited<ReturnType<typeof egressObjects>> | null
+      } = {},
+    ) => {
+      const sharedNode = mode.useSharedNode ?? useSharedNodeProxy
+      const sharedSnap = mode.useSharedSnap ?? useSharedSnapshotProxy
+      const egressObj = mode.legacyEgress !== undefined ? mode.legacyEgress : egress
+      const address = (name: string) => {
+        const ip = serviceIps?.get(name)
+        if (!ip || ip === "None") throw fail(`service ${name} has no address`)
+        return ip
+      }
+      const hosts: string[] = []
+      for (const side of spec.sidecars) {
+        if (sharedNode && side.name === "edge") {
+          hosts.push(`${sharedProxyInfo!.edgeSvcIp!} edge # sbx-nitro`)
+        } else {
+          hosts.push(`${address(`${pod}-${k8sName(side.name)}`)} ${side.name} # sbx-nitro`)
+        }
+      }
+      if (sharedNode && sharedEgressRoutes) {
+        const domains = Object.keys(sharedEgressRoutes)
+        if (domains.length) hosts.push(`${sharedProxyInfo!.egressSvcIp!} ${domains.join(" ")} # sbx-nitro`)
+      } else if (egressObj?.domains.length) {
+        hosts.push(`${address(egressObj.name)} ${egressObj.domains.join(" ")} # sbx-nitro`)
+      }
+      const snapshotUrl = sharedSnap
+        ? `http://${sharedProxyInfo!.snapshotSvcIp!}:8080`
+        : `http://${address(`${pod}-snapshot`)}:8080`
+      const egressCaCrt = sharedNode ? (sharedProxyInfo?.egressCaCert ?? "") : (egressObj?.certificate ?? "")
+      const egressCaHash = sharedNode ? (sharedProxyInfo?.egressCaHash ?? "") : (egressObj?.caHash ?? "")
+      return { hosts, snapshotUrl, egressCaCrt, egressCaHash }
+    }
+
     try {
       let claimedPod: string | null = null
       let claimedNode: string | undefined
@@ -1522,6 +2762,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       let claimedHoldPod: string | null = null
       let claimedHoldNode: string | undefined
       let claimedHoldDeleted = false
+      let agentClaimedRunning: Running | null = null
 
       const sortByOrder = (items: ReadonlyArray<KubeObject>, order: ReadonlyMap<string, number>) => {
         const baseSorted = newestFirst(items)
@@ -1531,15 +2772,220 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         )
       }
 
+      const canAtomicAgentStandby =
+        Boolean(k8s && config.disk === "ephemeral" && !legacyDisk && hasAgentGateway && useSharedSnapshotProxy) &&
+        customSidecars.length === 0 &&
+        (!edgeSidecar || useSharedNodeProxy) &&
+        (!spec.egress.length || useSharedNodeProxy)
+
+      const tryClaimStandbyViaAgent = async (pods: ReadonlyArray<KubeObject>): Promise<Running | null> => {
+        if (!canAtomicAgentStandby || !sharedProxyInfo?.agentMasterKey || !k8s) return null
+        const nowMs = Date.now()
+        const candidates = sortByOrder(pods.filter((item) => standbyStaticMatch(item, nowMs) && isStandbyRunning(item)), standbyOrderIndex)
+        if (!candidates.length) return null
+
+        const agentCandidates = candidates.filter((cand) => {
+          const nonce = cand.metadata?.annotations?.[AGENT_NONCE_ANN]
+          const candIp = cand.status?.podIP
+          const candNode = cand.spec?.nodeName ? String(cand.spec.nodeName) : ""
+          return Boolean(nonce && candIp && candNode && snapshotProxyByNode[candNode]?.podIp)
+        })
+        if (!agentCandidates.length) return null
+
+        const bundleB64 = request.getCompactBundle ? await request.getCompactBundle() : undefined
+        const { hosts, snapshotUrl, egressCaCrt, egressCaHash } = buildSharedHostsAndUrls()
+        const client = getAgentClient(sharedProxyInfo.agentMasterKey)
+
+        for (const cand of agentCandidates) {
+          const candName = String(cand.metadata?.name ?? "")
+          const candNode = String(cand.spec?.nodeName ?? "")
+          const candIp = String(cand.status?.podIP ?? "")
+          const candUid = String(cand.metadata?.uid ?? "")
+          const candNonce = String(cand.metadata?.annotations?.[AGENT_NONCE_ANN] ?? "")
+          if (!candName || !candNode || !candIp || !candNonce) continue
+          if ((edgeSidecar || sharedEgressRoutes) && !nodeProxyByNode[candNode]?.podIp) continue
+
+          const snapToken = randomBytes(32).toString("hex")
+          const exitId = `${candName}-${boot}-exit`
+          const claimPayloadObj: Record<string, unknown> = {
+            diskMode: "ephemeral",
+            diskGib: config.diskGiB,
+            hosts: hosts.length ? `${hosts.join("\n")}\n` : "",
+            egressCaCrt,
+            egressCaHash,
+            snapshotUrl,
+            exitId,
+            restoreCompression: restore?.compression ?? "",
+            restoreJson: restoreParts.restoreJson,
+            restoreMetaJson: restoreParts.restoreMetaJson,
+            timeoutSeconds: request.timeoutSeconds,
+            token: snapToken,
+            directRestoreJson,
+            ...(bundleB64 ? { bundleB64 } : {}),
+            env: effectiveEnv,
+            command: request.command,
+          }
+
+          const { podToken } = derivePodAgentToken(sharedProxyInfo.agentMasterKey, ns, candName, candNonce)
+          const nodeInternalIp =
+            sched?.getNodeInternalIp?.(clusterKey, candNode) ??
+            nodeProxyByNode[candNode]?.nodeInternalIp ??
+            lastNodeInternalIpByNode[candNode]
+          const gatewayPodName = nodeProxyByNode[candNode]?.podName ?? pickReadyNodeProxy(candNode)?.podName
+          const target: AgentTarget = {
+            clusterKey,
+            podIp: candIp,
+            podToken,
+            ...(nodeInternalIp ? { nodeInternalIp } : {}),
+            ...(gatewayPodName ? { gatewayPodName } : {}),
+          }
+
+          const bootStream = createBootStream()
+          let claimRes: Awaited<ReturnType<AgentClient["claimStream"]>>
+          try {
+            claimRes = await client.claimStream(target, claimPayloadObj, (line) => bootStream.pushLine(line))
+          } catch (cause) {
+            if (cause instanceof AgentUnavailableError) {
+              // Topology C (gateway unreachable): fall back to K8s PATCH + WS --claim --stream.
+              return null
+            }
+            if (cause instanceof AgentRequestError && (cause.status === 401 || cause.status === 403)) {
+              invalidateSharedProxyInfo()
+              return null
+            }
+            throw cause
+          }
+          if (claimRes.status === 409) continue
+
+          // Atomic claim won (HTTP 200)! Guest boot is now streaming into `bootStream`.
+          // Wrap post-claim setup in try/catch so a failure in registerSharedSessionsForPod or patchP
+          // explicitly deletes `candName` (never leaking a running claimed pod with role=standby).
+          const cleanupClaimedStandby = async (runningRef?: Running) => {
+            await Promise.all([
+              k8s.deleteOne("pod", candName, { ignoreNotFound: true, wait: false }).catch(() => undefined),
+              cleanupProxySessionsFor(pod, runningRef).catch(() => undefined),
+            ])
+            podRuntimeMeta.delete(candName)
+            if (sched) await sched.invalidate(clusterKey, pod).catch(() => undefined)
+          }
+
+          void claimRes.done.then(
+            () => bootStream.finish({ ok: true }),
+            (err) => bootStream.finish({ ok: false, error: shortMessage(err) }),
+          )
+
+          // Immediately fire K8s PATCH pod asynchronously (overlapped with guest boot) AND register
+          // shared proxy sessions in parallel (0 blocking EKS calls!).
+          const claimAnnotations = {
+            ...(first ? { [BOOTED]: boot } : {}),
+            ...(baseSnapshotKey ? { [BASE_SNAPSHOT_ANN]: baseSnapshotKey } : {}),
+            ...(overlayKey ? { [OVERLAY_ANN]: overlayKey } : {}),
+            [SHARED_PROXY_ANN]: "1",
+          }
+          const annOps = Object.entries(claimAnnotations).map(([ak, av]) => ({
+            op: "add",
+            path: `/metadata/annotations/${ak.replaceAll("/", "~1")}`,
+            value: av,
+          }))
+          const patchP = k8s.patchJson("pod", candName, [
+            { op: "test", path: `/metadata/labels/${ROLE.replaceAll("/", "~1")}`, value: "standby" },
+            { op: "replace", path: `/metadata/labels/${ROLE.replaceAll("/", "~1")}`, value: "sandbox" },
+            { op: "add", path: `/metadata/labels/${SANDBOX.replaceAll("/", "~1")}`, value: pod },
+            { op: "add", path: `/metadata/labels/${BOOT.replaceAll("/", "~1")}`, value: boot },
+            ...annOps,
+          ])
+
+          const running: Running = {
+            pod: candName,
+            sandboxKey: pod,
+            boot,
+            nodeName: candNode,
+            podIp: candIp,
+            ...(candUid ? { podUid: candUid } : {}),
+            agentNonce: candNonce,
+            sharedProxy: true,
+            companions: [],
+            ...(bundleB64 ? { bundleDelivered: true } : {}),
+            bootStream,
+          }
+
+          // If PATCH pod fails early, abort bootStream immediately (no 600s stall) and clean up `candName`!
+          void patchP.then(
+            (patched) => {
+              if (sched) {
+                void sched
+                  .report(clusterKey, {
+                    podName: pod,
+                    nodeName: candNode,
+                    image,
+                    ...(reportedBlobs.length ? { blobs: reportedBlobs } : {}),
+                    pod: patched,
+                  })
+                  .catch(() => undefined)
+              }
+            },
+            (err) => {
+              bootStream.finish({ ok: false, error: `updating claimed standby pod ${candName}: ${shortMessage(err)}` })
+              void cleanupClaimedStandby(running)
+            },
+          )
+
+          try {
+            await registerSharedSessionsForPod({
+              podName: candName,
+              podUid: candUid,
+              podIp: candIp,
+              nodeName: candNode,
+              snapToken,
+              exitId,
+              registerSnapshot: true,
+              registerNode: useSharedNodeProxy,
+            })
+          } catch (cause) {
+            await cleanupClaimedStandby(running)
+            throw cause
+          }
+
+          podRuntimeMeta.set(candName, {
+            podName: candName,
+            boot,
+            sandboxKey: pod,
+            nodeName: candNode,
+            podIp: candIp,
+            ...(candUid ? { podUid: candUid } : {}),
+            agentNonce: candNonce,
+            sharedProxy: true,
+            hasCustomSidecars: false,
+          })
+          // Await overlapped K8s PATCH pod before `streamBoot` completes; clean up & fail if PATCH failed.
+          bootStream.setFinalize(async () => {
+            try {
+              await patchP
+            } catch (cause) {
+              await cleanupClaimedStandby(running)
+              throw fail(`updating claimed standby pod ${candName}: ${shortMessage(cause)}`)
+            }
+          })
+          return running
+        }
+        return null
+      }
+
       const tryClaimStandby = async (pods: ReadonlyArray<KubeObject>): Promise<boolean> => {
         if (!k8s || config.disk !== "ephemeral" || legacyDisk) return false
         const nowMs = Date.now()
         const candidates = sortByOrder(pods.filter((item) => standbyStaticMatch(item, nowMs) && isStandbyRunning(item)), standbyOrderIndex)
         if (!candidates.length) return false
+        const isFullySharedStandby =
+          useSharedSnapshotProxy &&
+          customSidecars.length === 0 &&
+          (!edgeSidecar || useSharedNodeProxy) &&
+          (!spec.egress.length || useSharedNodeProxy)
         const claimAnnotations = {
           ...(first ? { [BOOTED]: boot } : {}),
           ...(baseSnapshotKey ? { [BASE_SNAPSHOT_ANN]: baseSnapshotKey } : {}),
           ...(overlayKey ? { [OVERLAY_ANN]: overlayKey } : {}),
+          ...(isFullySharedStandby ? { [SHARED_PROXY_ANN]: "1" } : {}),
         }
         const annOps = Object.entries(claimAnnotations).map(([ak, av]) => ({
           op: "add",
@@ -1613,6 +3059,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         return false
       }
 
+      agentClaimedRunning = await tryClaimStandbyViaAgent(standbyPods)
+      if (agentClaimedRunning) return agentClaimedRunning
+
       if (!(await tryClaimStandby(standbyPods)) && reserveKey && !(await tryClaimHold(holdPods))) {
         const hasPendingMatching = (pods: ReadonlyArray<KubeObject>) => {
           const nowMs = Date.now()
@@ -1664,6 +3113,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
                 break
               }
             }
+            agentClaimedRunning = await tryClaimStandbyViaAgent(current)
+            if (agentClaimedRunning) return agentClaimedRunning
             if ((await tryClaimStandby(current)) || (await tryClaimHold(current))) break
             if (!hasPendingMatching(current)) break
           }
@@ -1702,49 +3153,76 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const preferredNodes = finalDecision?.preferredNodes ?? []
       const topNode = finalDecision?.topNode
       const targetNode = claimedNode ?? claimedHoldNode ?? topNode
-      const snap = snapshotObjects(pod, boot, request.name, image, arch, bucket, lifetime, restore, {
-        ...(blobCacheInfo ? { cacheUrlOverride: blobCacheInfo.url } : {}),
-        ...(claimedPod
-          ? { exitPod: claimedPod, snapshotPodName: `${pod}-sn-${boot}` }
-          : {}),
-        ...(targetNode ? { preferNode: targetNode } : {}),
-        ...(directRestoreJson ? { directRestoreJson } : {}),
-      })
-      const next = [...sidecars.flat().map((o) => withPreferNode(o, targetNode)), ...(egress?.objects ?? []).map((o) => withPreferNode(o, targetNode)), ...snap.objects]
-      // Exclude `<pod>-snapshot` from `companions` when `directRestoreJson` handles restore directly so `awaitSidecars` never blocks on it.
-      const companions = next
-        .filter((o) => o.kind === "Pod" && (!directRestoreJson || o.metadata?.name !== snap.podName))
-        .map((o) => String(o.metadata.name))
 
-      const buildHostsAndSnapUrl = (serviceIps: ReadonlyMap<string, string>) => {
-        const address = (name: string) => {
-          const ip = serviceIps.get(name)
-          if (!ip || ip === "None") throw fail(`service ${name} has no address`)
-          return ip
-        }
-        const hosts: string[] = []
-        for (const side of spec.sidecars) hosts.push(`${address(`${pod}-${k8sName(side.name)}`)} ${side.name} # sbx-nitro`)
-        if (egress?.domains.length) hosts.push(`${address(egress.name)} ${egress.domains.join(" ")} # sbx-nitro`)
-        return { hosts, snapshotUrl: `http://${address(snap.name)}:8080` }
-      }
-
-      if (k8s && claimedPod) {
-        const createPod = async (podObj: KubeObject): Promise<KubeObject> => {
-          const targetName = String(podObj.metadata?.name ?? "")
-          try {
-            return await k8s.createOrApply(podObj)
-          } catch (cause) {
-            if (cause instanceof KubeStatusError && cause.status === 409) {
-              const existing = await k8s.get("pod", targetName)
-              if (existing?.metadata?.deletionTimestamp && (await waitPodDeleted(targetName, existing))) {
+      const createPod = async (podObj: KubeObject, throwNameInUse = false): Promise<KubeObject> => {
+        if (!k8s) throw fail("k8s client required")
+        const targetName = String(podObj.metadata?.name ?? "")
+        try {
+          return await k8s.createOrApply(podObj)
+        } catch (cause) {
+          if (cause instanceof KubeStatusError && cause.status === 409) {
+            const existing = await k8s.get("pod", targetName)
+            if (existing?.metadata?.deletionTimestamp && (await waitPodDeleted(targetName, existing))) {
+              try {
                 return await k8s.createOrApply(podObj)
+              } catch (retryCause) {
+                if (retryCause instanceof KubeStatusError && retryCause.status === 409 && throwNameInUse) throw new NameInUse({ name: request.name })
+                throw retryCause
               }
             }
-            throw cause
+            if (throwNameInUse) throw new NameInUse({ name: request.name })
           }
+          throw cause
         }
+      }
 
-        const snapPodObj = next.find((o) => o.kind === "Pod" && o.metadata?.name === snap.podName)
+      // Warm-standby claimed via K8s PATCH pod (legacy clusters, Topology C, or custom sidecars).
+      if (k8s && claimedPod) {
+        const claimedPodIp = String(claimedStandbyObj?.status?.podIP ?? "")
+        const claimedPodUid = String(claimedStandbyObj?.metadata?.uid ?? "")
+        const claimedNonce = claimedStandbyObj?.metadata?.annotations?.[AGENT_NONCE_ANN]
+          ? String(claimedStandbyObj.metadata.annotations[AGENT_NONCE_ANN])
+          : undefined
+        const [resolvedSnapProxy, resolvedNodeProxy] = await Promise.all([
+          useSharedSnapshotProxy && claimedNode && claimedPodIp
+            ? lookupProxyForNode("snapshot-proxy", claimedNode, snapshotProxyByNode, 60_000)
+            : Promise.resolve(null),
+          useSharedNodeProxy && claimedNode && claimedPodIp
+            ? lookupProxyForNode("node-proxy", claimedNode, nodeProxyByNode, 60_000)
+            : Promise.resolve(null),
+        ])
+        const standbyHasSharedSnap = Boolean(resolvedSnapProxy?.podIp)
+        const standbyHasSharedNode = Boolean(resolvedNodeProxy?.podIp)
+        const standbySnap = standbyHasSharedSnap
+          ? null
+          : snapshotObjects(pod, boot, request.name, image, arch, bucket, lifetime, restore, {
+              ...(blobCacheInfo ? { cacheUrlOverride: blobCacheInfo.url } : {}),
+              exitPod: claimedPod,
+              snapshotPodName: `${pod}-sn-${boot}`,
+              ...(targetNode ? { preferNode: targetNode } : {}),
+              ...(directRestoreJson ? { directRestoreJson } : {}),
+            })
+        // If cluster had node-proxy on other nodes but NOT on `claimedNode`, rebuild legacy edge/egress companions!
+        const standbySidecars =
+          !standbyHasSharedNode && useSharedNodeProxy && edgeSidecar
+            ? await Promise.all(
+                spec.sidecars.map(async (side) => {
+                  const img = await images.ensure(side.image, `linux/${arch}`, announce)
+                  return sidecarObjects(pod, side, img, arch, lifetime)
+                }),
+              )
+            : sidecars
+        const standbyEgress =
+          !standbyHasSharedNode && !egress && spec.egress.length
+            ? await egressObjects(pod, request, arch, lifetime)
+            : egress
+        const next = [
+          ...standbySidecars.flat().map((o) => withPreferNode(o, targetNode)),
+          ...(!standbyHasSharedNode ? (standbyEgress?.objects ?? []).map((o) => withPreferNode(o, targetNode)) : []),
+          ...(standbySnap?.objects ?? []),
+        ]
+        const needsFence = next.some((o) => o.kind === "Pod")
+        const snapPodObj = standbySnap ? next.find((o) => o.kind === "Pod" && o.metadata?.name === standbySnap.podName) : undefined
         const companionServices = next.filter((o) => o.kind === "Service")
         const allCompanionSecrets = next.filter((o) => o.kind === "Secret")
         const otherCompanionPods = next.filter((o) => o.kind === "Pod" && o !== snapPodObj)
@@ -1752,8 +3230,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         // Start compact boot bundle preparation concurrently with Wave B K8s calls.
         const bundleB64P = request.getCompactBundle ? settled(request.getCompactBundle()) : null
 
-        // Wave B: Fence + companion Services + companion Secrets, chaining EVERY companion Pod
-        // (snapshot, sidecars, egress) immediately off its own Secret creation.
+        // Wave B: Fence + companion Services + companion Secrets (only for non-shared companions), chaining
+        // companion Pods off their own Secret creation.
         const secretPromises = new Map<string, Promise<KubeObject>>()
         for (const sec of allCompanionSecrets) {
           const secName = String(sec.metadata?.name ?? "")
@@ -1766,52 +3244,104 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           p.catch(() => undefined)
           chainedPodPs.push(p)
         }
-        if (snapPodObj) chainCompanionPod(snapPodObj, snap.name)
+        if (snapPodObj && standbySnap) chainCompanionPod(snapPodObj, standbySnap.name)
         for (const p of otherCompanionPods) chainCompanionPod(p, String(p.metadata?.name ?? ""))
 
+        const snapToken = standbySnap
+          ? String(allCompanionSecrets.find((s) => s.metadata?.name === standbySnap.tokenSecret)?.stringData?.token ?? "")
+          : randomBytes(32).toString("hex")
+        const exitId = standbySnap?.exitId ?? `${claimedPod}-${boot}-exit`
+
+        const sessionRegP =
+          (standbyHasSharedSnap || standbyHasSharedNode) && claimedNode && claimedPodIp
+            ? registerSharedSessionsForPod({
+                podName: claimedPod,
+                podUid: claimedPodUid,
+                podIp: claimedPodIp,
+                nodeName: claimedNode,
+                snapToken,
+                exitId,
+                registerSnapshot: standbyHasSharedSnap,
+                registerNode: standbyHasSharedNode,
+              })
+            : Promise.resolve()
+
         const [, createdServices, , bundleRes] = await Promise.all([
-          k8s.createOrApply(fence(pod)),
+          needsFence ? k8s.createOrApply(fence(pod)) : Promise.resolve(null),
           Promise.all(companionServices.map((svc) => k8s.createOrApply(svc))),
           Promise.all([...secretPromises.values()]),
           bundleB64P ?? Promise.resolve(null),
+          sessionRegP,
         ])
         if (bundleRes && !bundleRes.ok) throw bundleRes.error
         const bundleB64 = bundleRes?.ok && bundleRes.value ? bundleRes.value : undefined
         const serviceIps = new Map(createdServices.map((s) => [String(s.metadata?.name ?? ""), String(s.spec?.clusterIP ?? "")]))
-        const { hosts, snapshotUrl } = buildHostsAndSnapUrl(serviceIps)
-        const tokenSecretObj = allCompanionSecrets.find((s) => s.metadata?.name === snap.tokenSecret)
-        const snapToken = String(tokenSecretObj?.stringData?.token ?? "")
+        const { hosts, snapshotUrl, egressCaCrt, egressCaHash } = buildSharedHostsAndUrls(serviceIps, {
+          useSharedNode: standbyHasSharedNode,
+          useSharedSnap: standbyHasSharedSnap,
+          legacyEgress: standbyEgress,
+        })
 
         const claimPayload = JSON.stringify({
           diskMode: "ephemeral",
           diskGib: config.diskGiB,
           hosts: hosts.length ? `${hosts.join("\n")}\n` : "",
-          egressCaCrt: egress?.certificate ?? "",
-          egressCaHash: egress?.caHash ?? "",
+          egressCaCrt,
+          egressCaHash,
           snapshotUrl,
-          exitId: snap.exitId,
+          exitId,
           restoreCompression: restore?.compression ?? "",
-          restoreJson: snap.restoreJson,
-          restoreMetaJson: snap.restoreMetaJson,
+          restoreJson: standbySnap?.restoreJson ?? restoreParts.restoreJson,
+          restoreMetaJson: standbySnap?.restoreMetaJson ?? restoreParts.restoreMetaJson,
           timeoutSeconds: request.timeoutSeconds,
           token: snapToken,
           directRestoreJson,
           ...(bundleB64 ? { bundleB64 } : {}),
-          env: spec.env,
+          env: standbyHasSharedNode ? effectiveEnv : spec.env,
           command: request.command,
         })
 
-        const [claimRes] = await Promise.all([
-          runPodExec(claimedPod, "sandbox", ["bash", "/run/sbx-standby-bin/launch.sh", "--claim"], {
+        const launchPath =
+          claimedStandbyObj?.metadata?.labels?.[STANDBY_CFG] === runtimeCfgHash
+            ? "/run/sbx-runtime/launch.sh"
+            : "/run/sbx-standby-bin/launch.sh"
+
+        let bootStream: BootStream | undefined
+        if (bundleB64) {
+          // Stream S:/E:/P: lines directly over 1 single WS exec (`--claim --stream`) with 0 waitReady polling.
+          const streamCtrl = createBootStream()
+          bootStream = streamCtrl
+          const execP = runPodExec(claimedPod, "sandbox", ["bash", launchPath, "--claim", "--stream"], {
             stdin: claimPayload,
-            timeoutMs: 30_000,
+            timeoutMs: 600_000,
             maxRetries: 1,
-          }),
-          ...chainedPodPs,
-        ])
-        if (claimRes.code !== 0) {
-          throw fail(`claiming standby pod ${claimedPod}: ${lastLine(claimRes.stderr || claimRes.stdout) || `exit ${claimRes.code}`}`)
+            onStdout: (chunk) => streamCtrl.pushChunk(chunk),
+          })
+          void execP.then(
+            (res) => {
+              if (res.code !== 0) {
+                streamCtrl.finish({ ok: false, error: `claiming standby pod ${claimedPod}: ${lastLine(res.stderr || res.stdout) || `exit ${res.code}`}` })
+              } else {
+                streamCtrl.finish({ ok: true })
+              }
+            },
+            (err) => streamCtrl.finish({ ok: false, error: shortMessage(err) }),
+          )
+          if (chainedPodPs.length) await Promise.all(chainedPodPs)
+        } else {
+          const [claimRes] = await Promise.all([
+            runPodExec(claimedPod, "sandbox", ["bash", launchPath, "--claim"], {
+              stdin: claimPayload,
+              timeoutMs: 30_000,
+              maxRetries: 1,
+            }),
+            ...chainedPodPs,
+          ])
+          if (claimRes.code !== 0) {
+            throw fail(`claiming standby pod ${claimedPod}: ${lastLine(claimRes.stderr || claimRes.stdout) || `exit ${claimRes.code}`}`)
+          }
         }
+
         if (sched && claimedNode) {
           void sched
             .report(clusterKey, {
@@ -1824,13 +3354,30 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             .catch(() => undefined)
         }
         const otherCompanions = otherCompanionPods.map((o) => String(o.metadata.name))
+        const isShared = standbyHasSharedSnap && (!edgeSidecar || standbyHasSharedNode) && (!spec.egress.length || standbyHasSharedNode)
+        podRuntimeMeta.set(claimedPod, {
+          podName: claimedPod,
+          boot,
+          sandboxKey: pod,
+          ...(claimedNode ? { nodeName: claimedNode } : {}),
+          ...(claimedPodIp ? { podIp: claimedPodIp } : {}),
+          ...(claimedPodUid ? { podUid: claimedPodUid } : {}),
+          ...(claimedNonce ? { agentNonce: claimedNonce } : {}),
+          ...(isShared ? { sharedProxy: true } : {}),
+          hasCustomSidecars: customSidecars.length > 0 || otherCompanions.length > 0 || Boolean(snapPodObj),
+        })
         return {
           pod: claimedPod,
           sandboxKey: pod,
           boot,
           ...(claimedNode ? { nodeName: claimedNode } : {}),
+          ...(claimedPodIp ? { podIp: claimedPodIp } : {}),
+          ...(claimedPodUid ? { podUid: claimedPodUid } : {}),
+          ...(claimedNonce ? { agentNonce: claimedNonce } : {}),
+          ...(isShared ? { sharedProxy: true } : {}),
           companions: otherCompanions,
           ...(bundleB64 ? { bundleDelivered: true } : {}),
+          ...(bootStream ? { bootStream } : {}),
         }
       }
 
@@ -1861,6 +3408,269 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             }
           : { name: diskVolName, emptyDir: { sizeLimit: `${config.diskGiB}Gi` } }
       const diskMountPath = diskMode === "ebs" ? "/sbx-disk" : "/sbx-disk-backing"
+      const localityAffinity = buildLocalityNodeAffinity(preferredNodes)
+
+      // Cold-Agent single-POST path: 1 single POST /pods (0 per-sandbox ConfigMaps/Secrets/Services/NetPols/companions!).
+      const canUseColdAgent =
+        Boolean(k8s && !legacyDisk && useSharedSnapshotProxy && hasAgentGateway && sharedProxyInfo?.agentMasterKey) &&
+        customSidecars.length === 0 &&
+        (!edgeSidecar || useSharedNodeProxy) &&
+        (!spec.egress.length || useSharedNodeProxy)
+
+      if (canUseColdAgent && k8s && sharedProxyInfo?.agentMasterKey) {
+        const bundleB64P = request.getCompactBundle ? settled(request.getCompactBundle()) : null
+        await ensureRuntimeConfigMap()
+
+        const agentNonce = randomBytes(16).toString("hex")
+        const { podToken, podTokenHash } = derivePodAgentToken(sharedProxyInfo.agentMasterKey, ns, pod, agentNonce)
+        const coldAnnotations = {
+          ...POD_ANNOTATIONS,
+          ...(baseSnapshotKey ? { [BASE_SNAPSHOT_ANN]: baseSnapshotKey } : {}),
+          ...(overlayKey ? { [OVERLAY_ANN]: overlayKey } : {}),
+          [AGENT_NONCE_ANN]: agentNonce,
+          [SHARED_PROXY_ANN]: "1",
+        }
+        const coldPod: KubeObject = {
+          apiVersion: "v1",
+          kind: "Pod",
+          metadata: {
+            ...meta(pod, pod, "sandbox", { [BOOT]: boot, ...(reserveKey ? { [RESERVATION_KEY]: reserveKey } : {}) }),
+            annotations: coldAnnotations,
+          },
+          spec: podSpec(arch, request.timeoutSeconds, {
+            terminationGracePeriodSeconds: 300,
+            ...(claimedHoldNode ? preferNodeAffinity(claimedHoldNode) : localityAffinity ? { affinity: localityAffinity } : {}),
+            containers: [
+              {
+                name: "sandbox",
+                image,
+                command: ["bash", "/run/sbx-runtime/launch.sh", "--cold-agent", String(config.diskGiB)],
+                // Zero secrets or user env vars in Pod spec/etcd: delivered in-memory via `/v1/claim`.
+                env: [
+                  { name: "SBX_RUNTIME_DIR", value: "/run/sbx-runtime" },
+                  { name: "SBX_AGENT_TOKEN_HASH", value: podTokenHash },
+                ],
+                securityContext: { privileged: true },
+                resources: { requests: resources, limits: resources },
+                volumeMounts: [
+                  { name: diskVolName, mountPath: diskMountPath },
+                  { name: "runtime", mountPath: "/run/sbx-runtime", readOnly: true },
+                ],
+              },
+            ],
+            volumes: [
+              diskVolume,
+              { name: "runtime", configMap: { name: runtimeConfigMapName, defaultMode: 0o755 } },
+            ],
+          }),
+        }
+
+        const releaseHoldP =
+          claimedHoldPod && !claimedHoldDeleted ? k8s.deleteOne("pod", claimedHoldPod, { ignoreNotFound: true, wait: false }) : null
+        const [podRes] = await Promise.all([
+          settled(createPod(coldPod, true)),
+          ...(releaseHoldP ? [releaseHoldP] : []),
+        ])
+        if (!podRes.ok) throw podRes.error
+        const createdPod = podRes.value
+        if (sched) void sched.upsertPod(clusterKey, createdPod).catch(() => undefined)
+        const initialPod = createdPod.metadata?.resourceVersion
+          ? { items: [createdPod], resourceVersion: String(createdPod.metadata.resourceVersion) }
+          : undefined
+
+        const startedPod = await waitRunning(pod, `sandbox ${request.name}`, 300_000, initialPod)
+        const scheduledNode = startedPod?.spec?.nodeName ? String(startedPod.spec.nodeName) : (targetNode ?? "")
+        const podIp = String(startedPod?.status?.podIP ?? "")
+        const podUid = String(startedPod?.metadata?.uid ?? createdPod.metadata?.uid ?? "")
+        if (!scheduledNode || !podIp) {
+          throw fail(`sandbox ${request.name} started without nodeName/podIP`)
+        }
+
+        const snapToken = randomBytes(32).toString("hex")
+        const exitId = `${pod}-${boot}-exit`
+
+        const [, bundleRes] = await Promise.all([
+          registerSharedSessionsForPod({
+            podName: pod,
+            podUid,
+            podIp,
+            nodeName: scheduledNode,
+            snapToken,
+            exitId,
+            registerSnapshot: true,
+            registerNode: useSharedNodeProxy,
+          }),
+          bundleB64P ?? Promise.resolve(null),
+        ])
+        if (bundleRes && !bundleRes.ok) throw bundleRes.error
+        const bundleB64 = bundleRes?.ok && bundleRes.value ? bundleRes.value : undefined
+        const { hosts, snapshotUrl, egressCaCrt, egressCaHash } = buildSharedHostsAndUrls()
+
+        const claimPayloadObj: Record<string, unknown> = {
+          diskMode,
+          diskGib: config.diskGiB,
+          hosts: hosts.length ? `${hosts.join("\n")}\n` : "",
+          egressCaCrt,
+          egressCaHash,
+          snapshotUrl,
+          exitId,
+          restoreCompression: restore?.compression ?? "",
+          restoreJson: restoreParts.restoreJson,
+          restoreMetaJson: restoreParts.restoreMetaJson,
+          timeoutSeconds: request.timeoutSeconds,
+          token: snapToken,
+          directRestoreJson,
+          ...(bundleB64 ? { bundleB64 } : {}),
+          env: effectiveEnv,
+          command: request.command,
+        }
+
+        const nodeProxyOnNode = await lookupProxyForNode("node-proxy", scheduledNode, nodeProxyByNode, 60_000)
+        const nodeInternalIp =
+          nodeProxyOnNode?.nodeInternalIp ??
+          (await resolveNodeInternalIp(scheduledNode))
+        const gatewayPodName = nodeProxyOnNode?.podName ?? pickReadyNodeProxy(scheduledNode)?.podName
+        const target: AgentTarget = {
+          clusterKey,
+          podIp,
+          podToken,
+          ...(nodeInternalIp ? { nodeInternalIp } : {}),
+          ...(gatewayPodName ? { gatewayPodName } : {}),
+        }
+
+        const bootStream = createBootStream()
+        const client = getAgentClient(sharedProxyInfo.agentMasterKey)
+        let claimedViaAgent = false
+        const retryBackoffs = [50, 100, 150, 200, 300, 500]
+        for (let attempt = 0; attempt < 25; attempt++) {
+          try {
+            const res = await client.claimStream(target, claimPayloadObj, (line) => bootStream.pushLine(line))
+            if (res.status === 200) {
+              claimedViaAgent = true
+              void res.done.then(
+                () => bootStream.finish({ ok: true }),
+                (err) => bootStream.finish({ ok: false, error: shortMessage(err) }),
+              )
+              break
+            }
+            throw fail(`cold sandbox ${pod} returned unexpected 409 on claim`)
+          } catch (cause) {
+            if (cause instanceof AgentUnavailableError && /HTTP (502|503|504)/.test(cause.message) && attempt < 24) {
+              await transport.sleep(retryBackoffs[Math.min(attempt, retryBackoffs.length - 1)]!)
+              continue
+            }
+            if (cause instanceof AgentUnavailableError) {
+              // Topology C fallback: deliver claim over K8s WS `--claim --stream` (still 1 POST /pods!).
+              break
+            }
+            throw cause
+          }
+        }
+
+        if (!claimedViaAgent) {
+          const claimPayloadStr = JSON.stringify(claimPayloadObj)
+          if (bundleB64) {
+            const execP = runPodExec(pod, "sandbox", ["bash", "/run/sbx-runtime/launch.sh", "--claim", "--stream"], {
+              stdin: claimPayloadStr,
+              timeoutMs: 600_000,
+              maxRetries: 5,
+              onStdout: (chunk) => bootStream.pushChunk(chunk),
+            })
+            void execP.then(
+              (res) => {
+                if (res.code !== 0) {
+                  bootStream.finish({ ok: false, error: `claiming cold pod ${pod}: ${lastLine(res.stderr || res.stdout) || `exit ${res.code}`}` })
+                } else {
+                  bootStream.finish({ ok: true })
+                }
+              },
+              (err) => bootStream.finish({ ok: false, error: shortMessage(err) }),
+            )
+          } else {
+            const res = await runPodExec(pod, "sandbox", ["bash", "/run/sbx-runtime/launch.sh", "--claim"], {
+              stdin: claimPayloadStr,
+              timeoutMs: 30_000,
+              maxRetries: 5,
+            })
+            if (res.code !== 0) throw fail(`claiming cold pod ${pod}: ${lastLine(res.stderr || res.stdout) || `exit ${res.code}`}`)
+          }
+        }
+
+        if (sched) {
+          void sched
+            .report(clusterKey, {
+              podName: pod,
+              nodeName: scheduledNode,
+              image,
+              ...(reportedBlobs.length ? { blobs: reportedBlobs } : {}),
+              ...(startedPod ? { pod: startedPod } : { pod: createdPod }),
+            })
+            .catch(() => undefined)
+        }
+        if (first) {
+          void k8s.patchAnnotations("pod", pod, { [BOOTED]: boot }).catch(() => undefined)
+        }
+        podRuntimeMeta.set(pod, {
+          podName: pod,
+          boot,
+          sandboxKey: pod,
+          nodeName: scheduledNode,
+          podIp,
+          ...(podUid ? { podUid } : {}),
+          agentNonce,
+          sharedProxy: true,
+          hasCustomSidecars: false,
+        })
+        return {
+          pod,
+          boot,
+          nodeName: scheduledNode,
+          podIp,
+          ...(podUid ? { podUid } : {}),
+          agentNonce,
+          sharedProxy: true,
+          companions: [],
+          ...(bundleB64 ? { bundleDelivered: true } : {}),
+          ...(claimedViaAgent || bundleB64 ? { bootStream } : {}),
+        }
+      }
+
+      // Legacy cold-pod path (clusters without DaemonSets/agent-master, legacy PVCs, or custom sidecars).
+      const snap = snapshotObjects(pod, boot, request.name, image, arch, bucket, lifetime, restore, {
+        ...(blobCacheInfo ? { cacheUrlOverride: blobCacheInfo.url } : {}),
+        ...(targetNode ? { preferNode: targetNode } : {}),
+        ...(directRestoreJson ? { directRestoreJson } : {}),
+      })
+      const legacySidecars = useSharedNodeProxy && edgeSidecar
+        ? await Promise.all(
+            spec.sidecars.map(async (side) => {
+              const img = await images.ensure(side.image, `linux/${arch}`, announce)
+              return sidecarObjects(pod, side, img, arch, lifetime)
+            }),
+          )
+        : sidecars
+      const legacyEgress = !egress && spec.egress.length ? await egressObjects(pod, request, arch, lifetime) : egress
+      const next = [
+        ...legacySidecars.flat().map((o) => withPreferNode(o, targetNode)),
+        ...(legacyEgress?.objects ?? []).map((o) => withPreferNode(o, targetNode)),
+        ...snap.objects,
+      ]
+      // Exclude `<pod>-snapshot` from `companions` when `directRestoreJson` handles restore directly so `awaitSidecars` never blocks on it.
+      const companions = next
+        .filter((o) => o.kind === "Pod" && (!directRestoreJson || o.metadata?.name !== snap.podName))
+        .map((o) => String(o.metadata.name))
+
+      const buildLegacyHostsAndSnapUrl = (serviceIps: ReadonlyMap<string, string>) => {
+        const address = (name: string) => {
+          const ip = serviceIps.get(name)
+          if (!ip || ip === "None") throw fail(`service ${name} has no address`)
+          return ip
+        }
+        const hosts: string[] = []
+        for (const side of spec.sidecars) hosts.push(`${address(`${pod}-${k8sName(side.name)}`)} ${side.name} # sbx-nitro`)
+        if (legacyEgress?.domains.length) hosts.push(`${address(legacyEgress.name)} ${legacyEgress.domains.join(" ")} # sbx-nitro`)
+        return { hosts, snapshotUrl: `http://${address(snap.name)}:8080` }
+      }
 
       const makeConfigMap = (hosts: ReadonlyArray<string>, snapshotUrl: string): KubeObject => ({
         apiVersion: "v1",
@@ -1873,8 +3683,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           "disk-mode": diskMode,
           "disk-gib": String(config.diskGiB),
           hosts: hosts.length ? `${hosts.join("\n")}\n` : "",
-          "egress-ca.crt": egress?.certificate ?? "",
-          "egress-ca.hash": egress?.caHash ?? "",
+          "egress-ca.crt": legacyEgress?.certificate ?? "",
+          "egress-ca.hash": legacyEgress?.caHash ?? "",
           "snapshot-url": snapshotUrl,
           "exit-id": snap.exitId,
           "restore-compression": restore?.compression ?? "",
@@ -1883,7 +3693,6 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         },
       })
 
-      const localityAffinity = buildLocalityNodeAffinity(preferredNodes)
       const sandboxAnnotations = {
         ...POD_ANNOTATIONS,
         ...(baseSnapshotKey ? { [BASE_SNAPSHOT_ANN]: baseSnapshotKey } : {}),
@@ -1923,27 +3732,6 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       let initialPod: { readonly items: ReadonlyArray<KubeObject>; readonly resourceVersion: string } | undefined
       let createdPodForSched: KubeObject | undefined
       if (k8s) {
-        const createPod = async (podObj: KubeObject, throwNameInUse = false): Promise<KubeObject> => {
-          const targetName = String(podObj.metadata?.name ?? "")
-          try {
-            return await k8s.createOrApply(podObj)
-          } catch (cause) {
-            if (cause instanceof KubeStatusError && cause.status === 409) {
-              const existing = await k8s.get("pod", targetName)
-              if (existing?.metadata?.deletionTimestamp && (await waitPodDeleted(targetName, existing))) {
-                try {
-                  return await k8s.createOrApply(podObj)
-                } catch (retryCause) {
-                  if (retryCause instanceof KubeStatusError && retryCause.status === 409 && throwNameInUse) throw new NameInUse({ name: request.name })
-                  throw retryCause
-                }
-              }
-              if (throwNameInUse) throw new NameInUse({ name: request.name })
-            }
-            throw cause
-          }
-        }
-
         const snapPodObj = next.find((o) => o.kind === "Pod" && o.metadata?.name === snap.podName)
         const companionServices = next.filter((o) => o.kind === "Service")
         const allCompanionSecrets = next.filter((o) => o.kind === "Secret")
@@ -1975,7 +3763,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           ...(releaseHoldP ? [releaseHoldP] : []),
         ])
         const serviceIps = new Map(createdServices.map((s) => [String(s.metadata?.name ?? ""), String(s.spec?.clusterIP ?? "")]))
-        const { hosts, snapshotUrl } = buildHostsAndSnapUrl(serviceIps)
+        const { hosts, snapshotUrl } = buildLegacyHostsAndSnapUrl(serviceIps)
         const configMapObj = makeConfigMap(hosts, snapshotUrl)
 
         // Wave 3: ConfigMap, sandbox pod, and awaiting companion pods already launched in Wave 2.
@@ -1999,7 +3787,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         await apply(`starting what runs next to ${request.name}`, [fence(pod), ...next])
         const services = JSON.parse(await kube("looking at its services", ["get", "service", "-l", `${SANDBOX}=${pod}`, "-o", "json"])) as { items?: ReadonlyArray<KubeObject> }
         const serviceIps = new Map((services.items ?? []).map((s) => [String(s.metadata?.name ?? ""), String(s.spec?.clusterIP ?? "")]))
-        const { hosts, snapshotUrl } = buildHostsAndSnapUrl(serviceIps)
+        const { hosts, snapshotUrl } = buildLegacyHostsAndSnapUrl(serviceIps)
         await apply(`starting ${request.name}`, [makeConfigMap(hosts, snapshotUrl), sandboxPod])
       }
 
@@ -2036,11 +3824,45 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
   const find = async (id: string): Promise<Running | null> => {
     const parsed = parseInstanceId(id)
     if (!parsed) return null
-    const found = await get("pod", parsed.pod)
-    const nodeName = typeof found?.spec?.nodeName === "string" && found.spec.nodeName ? found.spec.nodeName : undefined
-    return found?.status?.phase === "Running" && found.metadata?.labels?.[BOOT] === parsed.boot
-      ? { pod: parsed.pod, sandboxKey: String(found.metadata?.labels?.[SANDBOX] ?? parsed.pod), boot: parsed.boot, ...(nodeName ? { nodeName } : {}), companions: [] }
-      : null
+    const sched = schedulerClient()
+    let found: KubeObject | null = null
+    if (sched?.waitForPod && (await sched.isSnapshotFresh(clusterKey))) {
+      found = await sched.waitForPod(clusterKey, parsed.pod, () => true, 0).catch(() => null)
+    }
+    if (!found) found = await get("pod", parsed.pod)
+    if (found?.status?.phase !== "Running" || found.metadata?.labels?.[BOOT] !== parsed.boot) return null
+    const nodeName = typeof found.spec?.nodeName === "string" && found.spec.nodeName ? found.spec.nodeName : undefined
+    const podIp = typeof found.status?.podIP === "string" && found.status.podIP ? found.status.podIP : undefined
+    const podUid = typeof found.metadata?.uid === "string" && found.metadata.uid ? found.metadata.uid : undefined
+    const agentNonce =
+      typeof found.metadata?.annotations?.[AGENT_NONCE_ANN] === "string" && found.metadata.annotations[AGENT_NONCE_ANN]
+        ? String(found.metadata.annotations[AGENT_NONCE_ANN])
+        : undefined
+    const sharedProxy = found.metadata?.annotations?.[SHARED_PROXY_ANN] === "1"
+    const sandboxKey = String(found.metadata?.labels?.[SANDBOX] ?? parsed.pod)
+    if (podIp || agentNonce || sharedProxy) {
+      podRuntimeMeta.set(parsed.pod, {
+        podName: parsed.pod,
+        boot: parsed.boot,
+        sandboxKey,
+        ...(nodeName ? { nodeName } : {}),
+        ...(podIp ? { podIp } : {}),
+        ...(podUid ? { podUid } : {}),
+        ...(agentNonce ? { agentNonce } : {}),
+        ...(sharedProxy ? { sharedProxy: true } : {}),
+      })
+    }
+    return {
+      pod: parsed.pod,
+      sandboxKey,
+      boot: parsed.boot,
+      ...(nodeName ? { nodeName } : {}),
+      ...(podIp ? { podIp } : {}),
+      ...(podUid ? { podUid } : {}),
+      ...(agentNonce ? { agentNonce } : {}),
+      ...(sharedProxy ? { sharedProxy: true } : {}),
+      companions: [],
+    }
   }
 
   const alive = async ({ pod, boot }: Running) => {
@@ -2048,15 +3870,15 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     return found?.status?.phase === "Running" && found.metadata?.labels?.[BOOT] === boot
   }
 
-  /** Archive `/sbx-disk/upper` and `/sbx-disk/docker` into S3 via `<pod>-snapshot`, optionally stopping services in the same exec. */
-  const runSnapshotCommand = async ({ pod, boot, nodeName }: Running, stopFirst: boolean) => {
+  /** Archive `/sbx-disk/upper` and `/sbx-disk/docker` into S3 via snapshot proxy, optionally stopping services in the same exec. */
+  const runSnapshotCommand = async (running: Running, stopFirst: boolean) => {
+    const { pod, boot, nodeName } = running
     const snapId = `${pod}-${boot}-${randomBytes(4).toString("hex")}`
-    const saved = await runPodExec(
-      pod,
-      "sandbox",
-      ["bash", "/run/sbx-nitro/launch.sh", ...(stopFirst ? ["--stop-first"] : []), "--snapshot", snapId],
-      { timeoutMs: 600_000, maxRetries: 2 },
-    )
+    const cmdVec = ["bash", "/run/sbx-nitro/launch.sh", ...(stopFirst ? ["--stop-first"] : []), "--snapshot", snapId]
+    const viaAgent = await tryAgentExec(pod, cmdVec, false, { timeoutMs: 600_000 }, running)
+    const saved =
+      viaAgent ??
+      (await runPodExec(pod, "sandbox", cmdVec, { timeoutMs: 600_000, maxRetries: 2 }))
     if (saved.code !== 0) throw fail(`snapshotting ${pod}: ${lastLine(saved.stderr || saved.stdout) || `exit ${saved.code}`}`)
     if (nodeName) {
       await schedulerClient()?.report(clusterKey, { nodeName, blobs: [`snapshots/${snapId}.tar.zst`], releaseLease: false })
@@ -2283,6 +4105,20 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       (await get("service", `${config.prefix}-blob-cache`))
         ? { level: "ok", label: `node blob cache ${config.prefix}-blob-cache` }
         : { level: "info", label: `node blob cache ${config.prefix}-blob-cache: not installed (optional; snapshots still use S3 directly; infra/nitro adds it)` }
+    const sharedProxies = async (): Promise<Finding> => {
+      const [snapSvc, edgeSvc, egressSvc] = await Promise.all([
+        get("service", `${config.prefix}-snapshot`).catch(() => null),
+        get("service", `${config.prefix}-edge`).catch(() => null),
+        get("service", `${config.prefix}-egress`).catch(() => null),
+      ])
+      if (snapSvc && edgeSvc && egressSvc) {
+        return { level: "ok", label: `shared node proxies (${config.prefix}-snapshot, ${config.prefix}-edge, ${config.prefix}-egress)` }
+      }
+      return {
+        level: "info",
+        label: `shared node proxies: not installed (optional; sandboxes use per-sandbox companions; infra/nitro adds them)`,
+      }
+    }
     const nodeLocality = async (): Promise<Finding> => {
       const infoMissing: Finding = {
         level: "info",
@@ -2342,6 +4178,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       builder(),
       snapshotBucketFinding(),
       blobCache(),
+      sharedProxies(),
       nodeLocality(),
     ])
     if (nsFinding.level !== "ok") return [...findings, nsFinding]
@@ -2393,8 +4230,13 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     watchPods,
     sidecarPod: (pod: string, sidecar: string) => `${pod}-${k8sName(sidecar)}`,
     resolveImage,
-    ensureStandbyConfigMap,
+    ensureRuntimeConfigMap,
+    ensureStandbyConfigMap: ensureRuntimeConfigMap,
     standbyPodSpec,
+    loadSharedProxyInfo,
+    invalidateSharedProxyInfo,
+    admitEdgePerson,
+    openDirectTunnel,
   }
 }
 
