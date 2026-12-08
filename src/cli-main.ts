@@ -19,7 +19,7 @@ import { profilesOf, sandboxReport, wakeReport, type ProfileInfo } from "./core/
 import { served } from "./core/served.ts"
 import { writePersonSetting } from "./core/person-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
-import { earlierNames, MACHINE_ONLY, todaysName, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
+import { earlierNames, MACHINE_ONLY, PERSON_ONLY, todaysName, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
 import { me, releaseHeld } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
 import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
@@ -739,7 +739,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         }
         // On a control plane, for the person who asked: kept for them there, not in a file.
         if (served()) {
-          if (!MACHINE_ONLY.includes(key)) throw fail(`${key} shapes ${name}'s sandboxes, which are everyone's: only the team's config changes it. Yours to change: ${MACHINE_ONLY.join(", ")}`)
+          if (!PERSON_ONLY.includes(key)) throw fail(`${key} is the team's, in ${name}'s config: only that changes it. Yours to change here: ${PERSON_ONLY.join(", ")}`)
           const state = root.profile(name).state
           if (!state) throw fail(`${name} keeps nothing for its people (it has no [state]): your settings for it can't be kept here`)
           const person = process.env.SBX_USER!

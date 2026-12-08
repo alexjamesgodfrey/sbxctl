@@ -284,6 +284,16 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
   "knowledge.path", "knowledge.aws_profile", "knowledge.person",
 ]
 
+/**
+ * Of those, what a person may keep on a control plane for themselves: what touches only their own
+ * apps and sandboxes. Not how the control plane reaches the team's accounts (its AWS sign-in, its
+ * cluster, where it keeps things) and not the names of provider secrets, which would let a person
+ * have a team secret sent where they say.
+ */
+export const PERSON_ONLY: ReadonlyArray<string> = MACHINE_ONLY.filter(
+  (key) => !/^(secrets|state|nitro|knowledge)\./.test(key) && key !== "models.key_secret" && key !== "opencode.providers",
+)
+
 /** One layer of a profile's settings, and who it is from (for `sbx profile settings`). */
 interface Layer {
   readonly from: string
@@ -303,7 +313,7 @@ const keysOf = (data: Section): string[] =>
   Object.entries(data).flatMap(([section, value]) => (isTable(value) ? Object.keys(value).map((key) => `${section}.${key}`) : [section]))
 
 /** Only what your own config may change in a shared repo profile; and what was left out. */
-const machineOnly = (mine: Section): { kept: Section; ignored: string[] } => {
+const machineOnly = (mine: Section, allowed: ReadonlyArray<string> = MACHINE_ONLY): { kept: Section; ignored: string[] } => {
   const kept: Section = {}
   const ignored: string[] = []
   for (const [section, value] of Object.entries(mine)) {
@@ -316,7 +326,7 @@ const machineOnly = (mine: Section): { kept: Section; ignored: string[] } => {
       continue
     }
     for (const [key, setting] of Object.entries(value)) {
-      if (MACHINE_ONLY.includes(`${section}.${key}`)) (kept[section] ??= {})[key] = setting
+      if (allowed.includes(`${section}.${key}`)) (kept[section] ??= {})[key] = setting
       else ignored.push(`${section}.${key}`)
     }
   }
@@ -774,7 +784,7 @@ export const tomlRoot = (path: string): Root => {
           { from: person ? "team" : "yours", data: file.profiles?.[name] ?? {} },
           ...(person ? [{ from: "yours", data: person.kept }] : []),
         ],
-        person ? (key) => MACHINE_ONLY.includes(key) : () => true,
+        person ? (key) => PERSON_ONLY.includes(key) : () => true,
         { source: path, shared: sharedIn(file.profiles?.[name], file.defaults), ignored: person?.ignored ?? [] },
       )
     },
@@ -784,7 +794,7 @@ export const tomlRoot = (path: string): Root => {
 /** A person's own settings for a profile, as the control plane that runs this command read them. */
 const personLayer = (name: string): { kept: Section; ignored: string[] } | undefined => {
   const given = servedSettings(name)
-  return given ? machineOnly(given) : undefined
+  return given ? machineOnly(given, PERSON_ONLY) : undefined
 }
 
 /**
@@ -802,7 +812,7 @@ export const controlledProfile = (name: string, sections: Section, url: string, 
 /** A profile's sections for a person's machine: everything but who signs in and where it is kept. */
 export const sectionsForClient = (file: Section, name: string, person: Section | undefined): Section => {
   const all = layered(file, name) as Section
-  const sections = person ? merge(all, machineOnly(person).kept) : all
+  const sections = person ? merge(all, machineOnly(person, PERSON_ONLY).kept) : all
   delete sections.auth
   delete sections.state
   delete sections.cron

@@ -119,3 +119,15 @@ describe("what a person's machine is handed", () => {
     expect(profile.ignored).toEqual(["sandbox.cpu"])
   })
 })
+
+describe("what a person may keep on a control plane", () => {
+  test("nothing of how the control plane reaches the team's accounts, and no secret's name", () => {
+    process.env.SBX_SERVED = "1"
+    process.env.SBX_PERSON_SETTINGS = JSON.stringify({
+      profile: "team",
+      sections: { nitro: { aws_profile: "mine" }, state: { profile: "mine" }, secrets: { profile: "mine" }, models: { key_secret: "team-secret", anthropic_base_url: "https://proxy.example.com" } },
+    })
+    const profile = tomlRoot(TEAM).profile("team")
+    expect(profile.ignored).toEqual(["nitro.aws_profile", "state.profile", "secrets.profile", "models.key_secret"])
+  })
+})
