@@ -112,7 +112,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "opencode.enabled": "OpenCode in sandboxes",
   "opencode.version": "the OpenCode release sandboxes get (github.com/anomalyco/opencode)",
   "opencode.model": "OpenCode's default model, \"provider/model\", also for its first-boot pane and thread (yours: only in sandboxes you made)",
-  "opencode.providers": "model providers for OpenCode, one table each, [profiles.P.opencode.providers.NAME]: OpenCode's own provider block (npm, name, options.baseURL, models), and secret, the provider secret whose key is added at the egress (`sbx secret opencode NAME`) (yours: only in sandboxes you made)",
+  "opencode.providers": "model providers for OpenCode, one table each, [profiles.P.opencode.providers.NAME]: OpenCode's own provider block (npm, name, options.baseURL, models), and secret, the provider secret whose key is added at the egress (`sbx secret opencode NAME`). Yours on a control plane too, each naming a secret of yours, secret = \"p.{person}.NAME\" (only in sandboxes you made)",
 
   "extra_tailnet.name": "a second tailnet, only for Tailscale SSH to hosts there; setting the name turns it on",
   "extra_tailnet.tag": "the tag sandboxes join that tailnet with",

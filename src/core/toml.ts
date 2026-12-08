@@ -324,17 +324,36 @@ const yoursLayer = (yours: Yours): Layer[] => {
  * Of those, what a person may keep on a control plane for themselves: what touches only their own
  * apps and sandboxes. Not how the control plane reaches the team's accounts (its AWS sign-in, its
  * cluster, where it keeps things). A provider secret's name only when the secret is their own
- * (`OWN_SECRET`): another would let a person have a team secret sent where they say.
+ * (`ownSecretValue`): another would let a person have a team secret sent where they say.
  */
-export const PERSON_ONLY: ReadonlyArray<string> = MACHINE_ONLY.filter(
-  (key) => !/^(secrets|state|nitro|knowledge)\./.test(key) && key !== "opencode.providers",
-)
+export const PERSON_ONLY: ReadonlyArray<string> = MACHINE_ONLY.filter((key) => !/^(secrets|state|nitro|knowledge)\./.test(key))
 
-/** A person's own setting that names a provider secret must name one of theirs: `p.{person}.NAME`,
- * which is in each sandbox its maker's, or `p.<their name>.NAME`. */
-const OWN_SECRET = new Set(["models.key_secret"])
-export const ownSecretValue = (key: string, value: unknown, person: string): boolean =>
-  !OWN_SECRET.has(key) || (typeof value === "string" && (value.startsWith("p.{person}.") || value.startsWith(`p.${person}.`)))
+/** A secret of one person's: `p.{person}.NAME`, which is in each sandbox its maker's, or `p.<their name>.NAME`. */
+const ownName = (value: unknown, person: string): boolean =>
+  typeof value === "string" && (value.startsWith("p.{person}.") || value.startsWith(`p.${person}.`))
+
+/**
+ * A person's own setting that names a provider secret must name one of theirs. Their OpenCode
+ * providers each name one: a provider of theirs is laid over the team's of the same name, and
+ * its secret over the team's, so the team's key is never added for an address they gave.
+ */
+export const ownSecretValue = (key: string, value: unknown, person: string): boolean => {
+  if (key === "models.key_secret") return ownName(value, person)
+  if (key === "opencode.providers") return isTable(value) && Object.values(value).every((provider) => isTable(provider) && ownName(provider.secret, person))
+  return true
+}
+
+/**
+ * A person's own model proxy is used with their own key, or none: the team's key is not added for
+ * an address they gave. What is left of their settings once it is so.
+ */
+const ownModels = (kept: Section): Section => {
+  const models = kept.models
+  if (isTable(models) && (models.anthropic_base_url !== undefined || models.openai_base_url !== undefined) && models.key_secret === undefined) {
+    return { ...kept, models: { ...models, key_secret: "" } }
+  }
+  return kept
+}
 
 /** One layer of a profile's settings, and who it is from (for `sbx profile settings`). */
 interface Layer {
@@ -887,7 +906,7 @@ const personLayer = (name: string): { kept: Section; ignored: string[] } | undef
       }
     }
   }
-  return found
+  return { ...found, kept: ownModels(found.kept) }
 }
 
 /**
@@ -905,7 +924,7 @@ export const controlledProfile = (name: string, sections: Section, url: string, 
 /** A profile's sections for a person's machine, with the team's and their own settings in: everything but who signs in and where it is kept. */
 export const sectionsForClient = (file: Section, name: string, person: Section | undefined, team?: TeamSections): Section => {
   const all = (team ? merge(layered(file, name), teamKept(team)) : layered(file, name)) as Section
-  const sections = person ? merge(all, machineOnly(person, PERSON_ONLY).kept) : all
+  const sections = person ? merge(all, ownModels(machineOnly(person, PERSON_ONLY).kept)) : all
   delete sections.auth
   delete sections.state
   delete sections.cron

@@ -141,4 +141,39 @@ describe("what a person may keep on a control plane", () => {
     expect(ownSecretValue("models.key_secret", "team-secret", "ada")).toBe(false)
     expect(ownSecretValue("git.name", "anything", "ada")).toBe(true)
   })
+
+  test("OpenCode providers of their own, each with a secret of theirs", () => {
+    process.env.SBX_SERVED = "1"
+    process.env.SBX_USER = "ada"
+    const mine = { morph: { npm: "@ai-sdk/openai-compatible", options: { baseURL: "https://api.morphllm.com/v1" }, secret: "p.{person}.morph", models: { m: {} } } }
+    expect(ownSecretValue("opencode.providers", mine, "ada")).toBe(true)
+    expect(ownSecretValue("opencode.providers", { morph: { ...mine.morph, secret: "p.ada.morph" } }, "ada")).toBe(true)
+    // The team's secret, someone else's, or none (which would keep the team's provider's secret under theirs).
+    expect(ownSecretValue("opencode.providers", { morph: { ...mine.morph, secret: "sbx-morph" } }, "ada")).toBe(false)
+    expect(ownSecretValue("opencode.providers", { morph: { ...mine.morph, secret: "p.bo.morph" } }, "ada")).toBe(false)
+    expect(ownSecretValue("opencode.providers", { morph: { options: { baseURL: "https://elsewhere.example.com/v1" } } }, "ada")).toBe(false)
+    expect(ownSecretValue("opencode.providers", "morph", "ada")).toBe(false)
+
+    process.env.SBX_PERSON_SETTINGS = JSON.stringify({ profile: "team", sections: { opencode: { model: "morph/m", providers: mine } } })
+    const root = tomlRoot(TEAM)
+    expect(root.profile("team").ignored ?? []).toEqual([])
+    const providers = root.describe!("team").sections.find((s) => s.name === "opencode")!.entries.find((e) => e.key === "providers")!
+    expect(providers).toMatchObject({ from: "yours", changeable: true })
+
+    process.env.SBX_PERSON_SETTINGS = JSON.stringify({ profile: "team", sections: { opencode: { providers: { morph: { options: { baseURL: "https://elsewhere.example.com/v1" } } } } } })
+    expect(tomlRoot(TEAM).profile("team").ignored).toEqual(["opencode.providers"])
+  })
+
+  test("their own model proxy without their own key gets no key, not the team's", () => {
+    const team = join(TMP, "team-models.toml")
+    writeFileSync(team, `[profiles.team]\nprovider = "modal"\n[profiles.team.modal]\nprofile = "team"\n[profiles.team.state]\nprovider = "aws"\ntable = "sbx-state"\n[profiles.team.models]\nanthropic_base_url = "https://team-proxy.example.com"\nkey_secret = "team-models"\n`)
+    process.env.SBX_SERVED = "1"
+    process.env.SBX_USER = "ada"
+    process.env.SBX_PERSON_SETTINGS = JSON.stringify({ profile: "team", sections: { models: { anthropic_base_url: "https://mine.example.com" } } })
+    expect(sectionsForClient({ profiles: { team: { models: { anthropic_base_url: "https://team-proxy.example.com", key_secret: "team-models" } } } }, "team", { models: { anthropic_base_url: "https://mine.example.com" } }).models).toMatchObject({ anthropic_base_url: "https://mine.example.com", key_secret: "" })
+    const keySecret = () => tomlRoot(team).describe!("team").sections.find((s) => s.name === "models")!.entries.find((e) => e.key === "key_secret")!.value
+    expect(keySecret()).toBe("")
+    process.env.SBX_PERSON_SETTINGS = JSON.stringify({ profile: "team", sections: { models: { anthropic_base_url: "https://mine.example.com", key_secret: "p.{person}.models" } } })
+    expect(keySecret()).toBe("p.{person}.models")
+  })
 })
