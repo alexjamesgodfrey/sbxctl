@@ -744,6 +744,11 @@ to `/var/log/sbx-start.log` in the sandbox. What it wants kept it writes as text
 the command has ended, unless something else in it is in use by then. After `sbx up NAME` it
 stays up until it is idle, as any sandbox does, since someone asked for it.
 
+To tell a run something (a commit, a pull request), note it on the sandbox as tags before it
+wakes: `sbx tag nightly ref=4f2a91c --json`. Every boot finds the tags, as they were when it
+began, in `/run/sbx/tags.json`, and `$SBX_PROFILE` and `$SBX_NAME` say which profile and sandbox
+it is.
+
 How a run ended:
 
 ```sh

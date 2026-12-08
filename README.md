@@ -963,6 +963,11 @@ else in it is in use by then. A sandbox someone woke by hand (`sbx up NAME`) run
 stays up until it is idle, like any other; `sbx up NAME --no-start` wakes one without running it.
 While the command runs the sandbox counts as in use (`start` in `sbx activity`).
 
+**Telling a run something.** Whoever wakes the sandbox notes it as [tags](#lifecycle-and-commands)
+first (`sbx tag nightly ref=4f2a91c pr=812`): each boot finds the sandbox's tags, as they were
+when it began, in `/run/sbx/tags.json`, and `$SBX_PROFILE` and `$SBX_NAME` say which profile and
+sandbox it is, for a script that serves several.
+
 **How it ended** is read out of the sandbox, which is given no credential for that, by whatever
 acts on the profile's schedules: every `sbx wake --due` also looks at the sandboxes that are
 awake, so within a minute of the command ending its result is taken. `sbx sleep NAME` takes it

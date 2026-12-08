@@ -448,6 +448,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const parts = yield* each((p) => (part(p) && p.guest ? lift(p.id, () => p.guest!(wctx(p, sandbox, flags))) : undefined))
         const core = {
           SBX_NAME: sandbox.name,
+          SBX_PROFILE: profile.name,
           SBX_REPO: sandbox.repo ?? "",
           SBX_BRANCH: sandbox.branch ?? "",
           SBX_WORKDIR: sandbox.workdir,
@@ -468,6 +469,10 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const shared: GuestContribution = {
           files: [
             { path: "/run/sbx/agents.json", content: JSON.stringify(registry.agents) },
+            // What was noted on the sandbox (`sbx tag`), as it was when this boot began: how
+            // whoever wakes it tells what runs in it something (a commit, a pull request).
+            // Read anew: `sbx up NAME --tag ...` sets them just before the boot it starts.
+            { path: "/run/sbx/tags.json", content: JSON.stringify(tagsOf((store.get(sandbox.name) ?? sandbox).plugins.core?.tags)), mode: "644" },
             { path: "/run/sbx/mcp.json", content: JSON.stringify(registry.mcpServers), mode: "644" },
           ],
         }
