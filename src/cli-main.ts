@@ -19,7 +19,7 @@ import { profilesOf, sandboxReport, wakeReport, type ProfileInfo } from "./core/
 import { served } from "./core/served.ts"
 import { writePersonSetting } from "./core/person-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
-import { earlierNames, MACHINE_ONLY, PERSON_ONLY, todaysName, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
+import { earlierNames, MACHINE_ONLY, ownSecretValue, PERSON_ONLY, todaysName, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
 import { me, releaseHeld } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
 import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
@@ -744,6 +744,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           if (!state) throw fail(`${name} keeps nothing for its people (it has no [state]): your settings for it can't be kept here`)
           const person = process.env.SBX_USER!
           const now = literal === undefined ? undefined : (parse(`v = ${literal}`) as { v: unknown }).v
+          if (now !== undefined && !ownSecretValue(key, now, process.env.SBX_USER!)) {
+            throw fail(`${key} names a provider secret, which has to be one of yours here: "p.{person}.NAME" (keep it with \`${prog} secret set NAME\`)`)
+          }
           const changed = await writePersonSetting(state, name, person, key, now)
           say(changed ? (action === "set" ? `${name}: ${key} = ${literal} (yours, kept by the control plane)` : `${name}: ${key} unset (yours, kept by the control plane)`) : `${key} of ${name} was already ${action === "set" ? value : "unset"}`)
           if (json) printJson({ profile: name, setting: key, value: now ?? null, changed, kept: "control plane" })

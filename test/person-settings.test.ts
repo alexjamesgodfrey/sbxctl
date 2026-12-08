@@ -14,7 +14,7 @@ delete process.env.SBX_SERVED
 delete process.env.SBX_PERSON_SETTINGS
 const { readPersonSettings, writePersonSetting, settingsKey } = await import("../src/core/person-settings.ts")
 const { fileState } = await import("../src/state/file.ts")
-const { tomlRoot, sectionsForClient, controlledProfile } = await import("../src/core/toml.ts")
+const { tomlRoot, sectionsForClient, controlledProfile, ownSecretValue } = await import("../src/core/toml.ts")
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 afterEach(() => {
   delete process.env.SBX_SERVED
@@ -129,5 +129,16 @@ describe("what a person may keep on a control plane", () => {
     })
     const profile = tomlRoot(TEAM).profile("team")
     expect(profile.ignored).toEqual(["nitro.aws_profile", "state.profile", "secrets.profile", "models.key_secret"])
+  })
+
+  test("a secret's name only when the secret is theirs", () => {
+    process.env.SBX_SERVED = "1"
+    process.env.SBX_USER = "ada"
+    for (const [name, kept] of [["p.{person}.models", true], ["p.ada.models", true], ["p.bo.models", false], ["p.ada", false]] as const) {
+      process.env.SBX_PERSON_SETTINGS = JSON.stringify({ profile: "team", sections: { models: { key_secret: name, anthropic_base_url: "https://proxy.example.com" } } })
+      expect(tomlRoot(TEAM).profile("team").ignored ?? [], name).toEqual(kept ? [] : ["models.key_secret"])
+    }
+    expect(ownSecretValue("models.key_secret", "team-secret", "ada")).toBe(false)
+    expect(ownSecretValue("git.name", "anything", "ada")).toBe(true)
   })
 })

@@ -287,12 +287,18 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
 /**
  * Of those, what a person may keep on a control plane for themselves: what touches only their own
  * apps and sandboxes. Not how the control plane reaches the team's accounts (its AWS sign-in, its
- * cluster, where it keeps things) and not the names of provider secrets, which would let a person
- * have a team secret sent where they say.
+ * cluster, where it keeps things). A provider secret's name only when the secret is their own
+ * (`OWN_SECRET`): another would let a person have a team secret sent where they say.
  */
 export const PERSON_ONLY: ReadonlyArray<string> = MACHINE_ONLY.filter(
-  (key) => !/^(secrets|state|nitro|knowledge)\./.test(key) && key !== "models.key_secret" && key !== "opencode.providers",
+  (key) => !/^(secrets|state|nitro|knowledge)\./.test(key) && key !== "opencode.providers",
 )
+
+/** A person's own setting that names a provider secret must name one of theirs: `p.{person}.NAME`,
+ * which is in each sandbox its maker's, or `p.<their name>.NAME`. */
+const OWN_SECRET = new Set(["models.key_secret"])
+export const ownSecretValue = (key: string, value: unknown, person: string): boolean =>
+  !OWN_SECRET.has(key) || (typeof value === "string" && (value.startsWith("p.{person}.") || value.startsWith(`p.${person}.`)))
 
 /** One layer of a profile's settings, and who it is from (for `sbx profile settings`). */
 interface Layer {
@@ -794,7 +800,20 @@ export const tomlRoot = (path: string): Root => {
 /** A person's own settings for a profile, as the control plane that runs this command read them. */
 const personLayer = (name: string): { kept: Section; ignored: string[] } | undefined => {
   const given = servedSettings(name)
-  return given ? machineOnly(given, PERSON_ONLY) : undefined
+  if (!given) return undefined
+  const found = machineOnly(given, PERSON_ONLY)
+  // Kept before this rule, or written around it: a secret that is not theirs is left out.
+  const person = process.env.SBX_USER ?? ""
+  for (const [section, values] of Object.entries(found.kept)) {
+    if (!isTable(values)) continue
+    for (const [key, value] of Object.entries(values)) {
+      if (!ownSecretValue(`${section}.${key}`, value, person)) {
+        delete values[key]
+        found.ignored.push(`${section}.${key}`)
+      }
+    }
+  }
+  return found
 }
 
 /**
