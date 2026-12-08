@@ -127,7 +127,9 @@ was made on and stays on; null for an old sandbox, which is on its profile's own
 `wokeAt` and `sleptAt` (ISO 8601, or null), `wake`: null, or when it wakes by itself (`sbx
 wake`), as `{ cron, tz, at, next, last, error, by }`, and `tags`: what was noted on it with `sbx
 tag`, as `{ key: value }` (`{}` when nothing was), and `s3EnvironmentId`: the sandbox's environment
-in its maker's S3 Connect account, once it is linked (`[s3]`), else null. `sbx up --json` and `sbx sleep --json` print
+in its maker's S3 Connect account, once it is linked (`[s3]`), else null, and `lastRun`: how the
+profile's start command ended the last time it ran in it (`[start]`), as `{ run, exit, startedAt,
+endedAt, timedOut, unattended, stored }`, else null. `sbx up --json` and `sbx sleep --json` print
 the same record as `sandbox`. `sbx ls --tag team=search --json` lists only the sandboxes with that
 tag, and `--tag team` those that have the key at all.
 `status` is one of:
@@ -152,7 +154,7 @@ command fails and says which there are.
 
 | command | what it does | JSON |
 | --- | --- | --- |
-| `sbx up NAME [--repo R] [--branch B] [--snapshot ID] [--provider P] [--tag KEY=VALUE]... [--wait-setup] [--pair] [--no-open]` | create it, or wake it. `R` is `owner/name` on GitHub or a git URL; without it the profile's own repo, or none. `P`, for a new one only: which of the profile's providers it is made on, when the person said; without it the profile's own. `--snapshot` boots a brand-new sandbox from an existing snapshot (where snapshots are separate images). Each `--tag` is set on it as `sbx tag` does, new or not. `--wait-setup` waits for the setup scripts to finish and fails if one exits non-zero. Safe to run on one that is already awake | `--json`: `{ sandbox, urls }` once it is ready |
+| `sbx up NAME [--repo R] [--branch B] [--snapshot ID] [--provider P] [--tag KEY=VALUE]... [--wait-setup] [--no-start] [--pair] [--no-open]` | create it, or wake it. `R` is `owner/name` on GitHub or a git URL; without it the profile's own repo, or none. `P`, for a new one only: which of the profile's providers it is made on, when the person said; without it the profile's own. `--snapshot` boots a brand-new sandbox from an existing snapshot (where snapshots are separate images). Each `--tag` is set on it as `sbx tag` does, new or not. `--wait-setup` waits for the setup scripts to finish and fails if one exits non-zero. `--no-start`: in a profile with a start command (`[start]`), do not run it on this boot. Safe to run on one that is already awake | `--json`: `{ sandbox, urls }` once it is ready |
 | `sbx sleep NAME` | snapshot it and stop it | `--json`: `{ sandbox }` |
 | `sbx rm NAME [MORE...] [--force] [--keep-snapshot]` | delete it for good. Refuses while T3 lists unarchived threads in it | `--json`: `{ removed }` |
 | `sbx snapshot NAME [--ls]` | snapshot an awake sandbox without stopping it, or (`--ls`) list its current snapshot and history | `--json`: `{ sandbox, snapshotId, history }` or `{ sandbox, current, history }` |
@@ -222,6 +224,7 @@ A profile's plugins add commands, listed under `pluginCommands` in `sbx commands
 | `sbx sessions ls [--repo OWNER/NAME] [--person P] [--sandbox NAME] [--harness H]`, `sbx sessions search QUERY...` (same options), `sbx sessions show ID` | sessions | what the agents in sandboxes said, kept after a sandbox sleeps or is removed, from every repo, person and sandbox the profile's store holds: list, find the ones that have every word of QUERY, read one. Nothing is woken. `--json`: `sessions` of `{ id, title, harness, sandbox, person, repo, updatedAt }`, with `branch` and `commit` (where the sandbox's repo stood when the session was stored) when known (`search` adds `snippet`; `show` is one of them with `transcript`). A transcript is what was asked and answered, without tool calls or diffs: what a session changed in the code is in git, on that branch, if it was pushed |
 | `sbx sessions restore ID NAME` | sessions | put a stored session into the awake sandbox NAME. `--json`: `how` is `resumable` (Claude Code, OpenCode: `next` is the command that goes on with it there) or `transcript` (any other harness: `next` says where its transcript now is, a file under `/var/lib/sbx/knowledge/restored/`, for a new session to read) |
 | `sbx sessions sync NAME` | sessions | store what is new in an awake sandbox now, and hand it the stored sessions of its repo (both also happen at every wake, the first at every sleep). `--json`. Inside a sandbox its own person made, those sessions are files under `/var/lib/sbx/knowledge/sessions/` and the agents there have an MCP server `sessions` (`search_sessions`, `read_session`): a new sandbox of a repo has them without a `restore` |
+| `sbx runs ls [--sandbox NAME]`, `sbx runs show RUN` | start | how the profile's start command ended each time it ran, the newest first (`--json`: `{ store, runs: [{ run, sandbox, profile, repo, person, exit, timedOut, unattended, startedAt, endedAt, files }] }`); one run, by its id or the start of it: how it ended, the end of its log, and the files it left in `$SBX_OUT` (`--json` adds `status`, `log` and `out`, the files' contents by path). Read from the profile's knowledge store, so a sandbox need not be awake, or exist any more |
 | `sbx image build`, `sbx image bake [--repo R] [--branch B]` | image | `build`: build the profile's sandbox image now (its base and every plugin's layers), so that the first sandbox does not wait for it; it makes no sandbox. `bake`: an image with the repo cloned and the setup scripts already run, for new sandboxes to start from; it makes a sandbox of its own, waits for its setup, snapshots it and removes it again: minutes, and billed meanwhile. Each prints the image's id. `--json`: `{ image, provider, base, layers, seconds }`, and for a bake `repo` and `branch`. On Modal, AWS Nitro and local Docker only |
 | `sbx browse status`, `sbx browse attach NAME`, `sbx browse detach NAME`, `sbx browse context ls` | browse | which sandboxes the person's browser is lent to; lend it to one, or stop |
 | `sbx browse setup`, `sbx browse pair`, `sbx browse context add NAME`, `sbx browse context rm NAME` | browse | pair a browser with this machine. They need the person at the browser |
@@ -717,9 +720,54 @@ is missing, from `sbx cron status --json`:
 
 A wake does nothing but wake: the sandbox boots as on `sbx up`, with its panes and what its
 boot starts, as its maker's sandbox (their GitHub sign-in, their model proxy), and goes back to
-sleep when it is idle. To have something run then, put it where a boot starts it (a pane in
-`repo.<repo>.panes`), or in the sandbox's own cron. One that is awake at its time is left as it
-is. A wake that fails is tried once: `wake.error` says why, until the next one.
+sleep when it is idle. To have something run then, give the profile a start command (next
+section). One that is awake at its time is left as it is. A wake that fails is tried once:
+`wake.error` says why, until the next one.
+
+### A sandbox that does a job by itself
+
+"Run the nightly check in a sandbox every night" is a profile with a start command and a
+sandbox of it with a schedule:
+
+```sh
+sbx profile set jobs start.command '.sbxctl/jobs/nightly.sh'   # in the main repo's directory, on every wake
+sbx profile set jobs start.timeout_minutes 45                  # ended after that, as exit 124; 0: no limit
+sbx profile set jobs sandbox.fresh true                        # every wake from the image: nothing left over from the last run
+sbx config check --json
+sbx up nightly -p jobs --no-open --json                        # the first boot runs it too; --no-start: not this time
+sbx wake nightly --cron "0 3 * * *" --tz America/Los_Angeles --json
+```
+
+The command is a shell command line, run as root after the setup scripts, with the output going
+to `/var/log/sbx-start.log` in the sandbox. What it wants kept it writes as text files under
+`$SBX_OUT`. It needs no end of its own: after a scheduled wake the sandbox goes to sleep when
+the command has ended, unless something else in it is in use by then. After `sbx up NAME` it
+stays up until it is idle, as any sandbox does, since someone asked for it.
+
+How a run ended:
+
+```sh
+sbx ls --json                # lastRun of each sandbox: exit, timedOut, startedAt, endedAt
+sbx runs ls --json           # every run that was kept, newest first
+sbx runs show RUN --json     # one: status, the end of its log, and `out`, the files it left
+sbx inspect nightly --json   # while it is awake: boot, setup
+```
+
+`exit` 0 is success; 124 with `timedOut` means it ran into `start.timeout_minutes`. A result is
+read out of the sandbox by whatever acts on the profile's schedules (the same `sbx wake --due`
+that wakes it), within a minute of the command ending, and by `sbx sleep NAME`. Where nothing
+acts on schedules, only `sbx sleep NAME` keeps it. The log and files are kept where the profile
+keeps what outlasts its sandboxes, `[knowledge]` (a directory on this machine unless the profile
+says a bucket), up to 200 text files of 1 MiB each; what was left out is listed in `status`.
+
+To look at what a run left on disk: `sbx restore NAME` wakes the sandbox from its last
+snapshot without running the command again, also in a profile with `sandbox.fresh`. To run it
+now: `sbx up NAME --no-open`, or, for a run that sleeps again by itself, a single scheduled
+time: `sbx wake NAME --at +1m` (which replaces its schedule: give the cron line again with it).
+
+Say what a start command is before you set one: it runs with nobody watching, with everything
+the profile's sandboxes may reach. In a profile with a baked image (`image.prebuilt`), the
+command is not part of the bake: a bake runs the setup scripts only.
 
 ### Scheduled wakes for a shared profile
 

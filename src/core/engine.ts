@@ -145,6 +145,11 @@ export interface UpOptions {
   /** A wake nobody is at (a schedule's): nothing of this machine or of whoever runs it is added
    * to the sandbox or kept here. No account in it, no way in from here, no apps. */
   readonly unattended?: boolean
+  /** false: this boot does not run the profile's start command (`sbx up NAME --no-start`). */
+  readonly start?: boolean
+  /** Wake from the sandbox's snapshot even where the profile starts every wake from its image
+   * ([start] fresh): what `sbx restore` asks for. */
+  readonly resume?: boolean
 }
 
 /** What `sbx wake --due` did about one sandbox whose schedule asked for a wake. */
@@ -284,7 +289,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     // ------------------------------------------------------------ helpers
 
-    const info = (sandbox: Sandbox, firstBoot: boolean, unattended = false): SandboxInfo => {
+    const info = (sandbox: Sandbox, firstBoot: boolean, unattended = false, skipStart = false): SandboxInfo => {
       const repos = sandbox.repo ? [repoDirname(sandbox.workdir)] : []
       for (const r of settings.repos) if (!repos.includes(repoDirname(repoUrl(r)))) repos.push(repoDirname(repoUrl(r)))
       return {
@@ -298,6 +303,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         owner: sandbox.owner,
         ...(scratchOf(sandbox) ? { scratch: true } : {}),
         ...(unattended ? { unattended: true } : {}),
+        ...(skipStart ? { skipStart: true } : {}),
       }
     }
     /** The plugin a sandbox was made for by `CommandContext.scratch`; null for one people use. */
@@ -312,9 +318,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
      */
     const takesPart = (by: string | null) => (plugin: SandboxPlugin) => by === null || plugin.id === "base" || plugin.kind === "credential" || plugin.id === by
     const partOf = (sandbox: Sandbox) => takesPart(scratchOf(sandbox))
-    const wctx = (plugin: SandboxPlugin, sandbox: Sandbox, flags: { firstBoot?: boolean; planning?: boolean; unattended?: boolean } = {}): SandboxContext => ({
+    const wctx = (plugin: SandboxPlugin, sandbox: Sandbox, flags: { firstBoot?: boolean; planning?: boolean; unattended?: boolean; skipStart?: boolean } = {}): SandboxContext => ({
       ...pctx,
-      sandbox: info(sandbox, flags.firstBoot ?? false, flags.unattended ?? false),
+      sandbox: info(sandbox, flags.firstBoot ?? false, flags.unattended ?? false, flags.skipStart ?? false),
       state: store.plugin(sandbox.name, plugin.id),
       local: store.local(sandbox.name, plugin.id),
       planning: flags.planning ?? false,
@@ -378,7 +384,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       return spec
     })
 
-    const sandboxSpec = (sandbox: Sandbox, flags: { firstBoot: boolean; planning: boolean; unattended?: boolean }) =>
+    const sandboxSpec = (sandbox: Sandbox, flags: { firstBoot: boolean; planning: boolean; unattended?: boolean; skipStart?: boolean }) =>
       Effect.gen(function* () {
         let spec: SandboxSpec = { env: CORE_ENV, egress: [], sidecars: [], ...(settings.runtime ? { runtime: settings.runtime } : {}) }
         const parts = yield* each((p) => p.sandbox && lift(p.id, () => p.sandbox!(wctx(p, sandbox, flags))))
@@ -423,7 +429,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         }
       })
 
-    const guestBundle = (sandbox: Sandbox, flags: { firstBoot: boolean; planning: boolean; unattended?: boolean }) =>
+    const guestBundle = (sandbox: Sandbox, flags: { firstBoot: boolean; planning: boolean; unattended?: boolean; skipStart?: boolean }) =>
       Effect.gen(function* () {
         const part = partOf(sandbox)
         const parts = yield* each((p) => (part(p) && p.guest ? lift(p.id, () => p.guest!(wctx(p, sandbox, flags))) : undefined))
@@ -683,6 +689,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(options.snapshot ? ["--snapshot", options.snapshot] : []),
             ...Object.entries(options.tags ?? {}).flatMap(([key, value]) => ["--tag", `${key}=${value}`]),
             ...(options.waitSetup ? ["--wait-setup"] : []),
+            ...(options.start === false ? ["--no-start"] : []),
           ],
           person,
         )
@@ -760,13 +767,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         }
 
         const t0 = Date.now()
-        const firstBoot = sandbox.snapshotId === null
-        const flags = { firstBoot, planning: false, unattended: Boolean(options.unattended) }
+        // A profile whose sandboxes start every wake from its image ([start] fresh): this boot
+        // is a first one, whatever the last one left. Not for a throwaway sandbox, which has no
+        // second boot, and not when a snapshot was asked for by name (`sbx restore`).
+        const fresh = settings.fresh === true && sandbox.snapshotId !== null && !unseen && !options.resume
+        const firstBoot = sandbox.snapshotId === null || fresh
+        const flags = { firstBoot, planning: false, unattended: Boolean(options.unattended), skipStart: options.start === false }
         const from = !firstBoot ? undefined : (options.scratch?.image ?? (yield* startSpec))
         const [spec, bundle] = yield* Effect.all([sandboxSpec(sandbox, flags), guestBundle(sandbox, flags)], { concurrency: 2 })
         const bootId = randomBytes(6).toString("hex")
         const useStdinBoot = Boolean(provider.supportsStdinBoot)
-        say(`${firstBoot ? "creating" : "waking"} ${name}`)
+        say(`${fresh ? "waking" : firstBoot ? "creating" : "waking"} ${name}${fresh ? " from the profile's image" : ""}`)
         const beforeWake = { status: sandbox.status, instanceId: sandbox.instanceId, wokeAt: sandbox.wokeAt }
         if (from?.prebuilt !== undefined && !unseen) {
           const added = orderedSteps(from).map((step) => step.id)
@@ -1184,7 +1195,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             store.update(name, { snapshotId: target, snapshotHistory: history })
             say(`restored ${name} to snapshot ${target}`)
             if (options.wake !== false) {
-              yield* waking(name, { open: false, pair: false, ...(options.waitSetup ? { waitSetup: true } : {}) })
+              // As the snapshot left it: the profile's start command is not run again over it.
+              yield* waking(name, { open: false, pair: false, resume: true, start: false, ...(options.waitSetup ? { waitSetup: true } : {}) })
             }
             return { sandbox: name, snapshotId: target, status: store.get(name)!.status }
           }),
@@ -1488,6 +1500,36 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       : Effect.succeed(null)
 
     /**
+     * Let the plugins look at the profile's sandboxes that are awake (`watch`): what has to be
+     * read out of one before it sleeps by itself, such as how its start command ended. Part of
+     * every `sbx wake --due`, so it happens each minute wherever something acts on the schedules.
+     * One that someone else is changing is left for the next run; nothing here fails the run.
+     */
+    const watchAwake = (only: (sandbox: Sandbox) => boolean = () => true): Effect.Effect<void, never> =>
+      Effect.gen(function* () {
+        if (!plugins.some((p) => p.watch)) return
+        const awake = store.all().filter((s) => s.profile === profile.name && !madeElsewhere(s) && s.status === "awake" && s.instanceId && !scratchOf(s) && only(s))
+        for (const listed of awake) {
+          yield* sharing
+            .exclusive(
+              listed.name,
+              "checking on",
+              Effect.gen(function* () {
+                const sandbox = store.get(listed.name)
+                if (!sandbox || sandbox.status !== "awake") return
+                const instance = yield* running(sandbox)
+                if (!instance) return
+                const part = partOf(sandbox)
+                yield* eachSoft("looking at the sandbox", (p) => (part(p) && p.watch ? lift(p.id, () => p.watch!(wctx(p, sandbox), handle(instance))) : undefined))
+                yield* sharing.flush(listed.name)
+              }),
+              { skipIfBusy: true },
+            )
+            .pipe(Effect.catch((e) => Effect.sync(() => say(`warning: could not look at ${listed.name}: ${e.message.split("\n")[0]}`))))
+        }
+      })
+
+    /**
      * Wake the profile's sandboxes on this provider whose schedule asks for it now. Runs with
      * nobody watching, every minute: a schedule is marked as acted on before its sandbox is woken,
      * so a wake that fails is tried once and said, not tried again each minute.
@@ -1536,6 +1578,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             say(`${name}: ${outcome.outcome === "woken" ? "woken, as scheduled" : outcome.outcome === "awake" ? "due, and awake already" : outcome.outcome === "skipped" ? "a scheduled wake was missed by more than an hour; skipped" : outcome.outcome === "busy" ? "due, but someone is changing it; looking again next time" : `its scheduled wake failed: ${outcome.error}`}`)
           }
         }
+        yield* watchAwake(only)
         if (profile.state) {
           const before = outcomes.length ? [] : ((yield* lastRun.pipe(Effect.catch(() => Effect.succeed(null))))?.recent ?? [])
           const recent = outcomes.length

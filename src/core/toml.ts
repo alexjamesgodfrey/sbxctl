@@ -13,7 +13,7 @@ import { readFileSync } from "node:fs"
 import { servedSettings } from "./person-settings.ts"
 import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
 import { parse, stringify } from "smol-toml"
-import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
@@ -32,6 +32,7 @@ import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type Profil
 import { SbxError } from "./provider.ts"
 import type { RepoSource } from "./repo.ts"
 import type { SecretProvider } from "./secrets.ts"
+import type { KnowledgeStore } from "./knowledge.ts"
 
 type Section = Record<string, any>
 
@@ -109,6 +110,9 @@ export const DEFAULTS: Record<string, Section> = {
     repo: "",
     // true: the main repo's own .sbxctl/setup.sh runs on every boot, as for its trusted config.
     repo_setup: false,
+    // true: every wake starts from the profile's image, as a new sandbox does, not from the
+    // snapshot the last one left. For sandboxes that wake to run [start] command.
+    fresh: false,
     repos: [],
     // What people open from outside a sandbox, [{ name = "web", port = 3000 }]. With
     // serve = false the app publishes the port itself and sbxctl only knows its address.
@@ -211,6 +215,12 @@ export const DEFAULTS: Record<string, Section> = {
   // mount_path, that keeps what package managers downloaded (pkg_caches) and bare mirrors of the
   // repos to clone with (git_mirrors). Each person's sandboxes use a part of it of their own.
   cache: { enabled: false, volume: "sbx-cache", mount_path: "/mnt/sbx-cache", git_mirrors: true, pkg_caches: true },
+  // What a sandbox does by itself on every wake: command, a shell command line run in the main
+  // repo's directory after the setup scripts ("": nothing). timeout_minutes: it is ended after
+  // that long (0: never). With a wake schedule (`sbx wake NAME --cron ...`) that is a job: after
+  // a scheduled wake the sandbox sleeps again when the command has ended. How it ended is noted
+  // on the sandbox, and its log and the files it left in $SBX_OUT are kept in [knowledge].
+  start: { command: "", timeout_minutes: 60 },
   // When a sandbox sleeps. ignore: sources that don't count as use, by the names `sbx activity`
   // shows ("pane:dev", "tty:*"). load: awake while the 5-minute load average is at least this
   // (0: off). keep_awake: [{ name, command }], awake while the command exits 0.
@@ -477,6 +487,33 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   const sandbox = c.sandbox!
   if (sandbox.docker && !["", "vm"].includes(sandbox.runtime)) refuse(`[sandbox] docker = true needs runtime = "vm", not "${sandbox.runtime}"`)
   const rest = c.sleep!
+  // The knowledge store, made when something asks for it: the stored sessions, a start command's results.
+  let madeStore: KnowledgeStore | undefined
+  const knowledgeStore = (): KnowledgeStore => {
+    if (madeStore) return madeStore
+    const k = c.knowledge!
+    if (k.backend !== "local" && k.backend !== "s3" && k.backend !== "modal") {
+      throw new Error(`backend is "local" (a directory on this machine), "s3" (a bucket) or "modal" (a Modal Volume), not ${JSON.stringify(k.backend)}`)
+    }
+    madeStore =
+      k.backend === "s3"
+        ? s3Store({ bucket: String(k.bucket ?? ""), region: String(k.region || "us-west-2"), ...(awsProfile(k.aws_profile) ? { profile: awsProfile(k.aws_profile) } : {}) })
+        : k.backend === "modal"
+          ? (() => {
+              if (!hasModal) throw new Error(`backend = "modal" keeps its volume in the Modal workspace of [modal], which this profile has no credentials for: [profiles.${name}.modal] profile = "..." or secret = "..."`)
+              return modalVolumeStore({
+                volume: String(k.volume ?? "sbx-knowledge"),
+                ...(m.profile ? { profile: m.profile } : { secret: { from: secretProvider(), name: m.secret } }),
+                ...(m.workspace ? { workspace: m.workspace } : {}),
+                environment: m.environment,
+              })
+            })()
+          : localStore(k.path ? { path: String(k.path) } : {})
+    return madeStore
+  }
+  const knowledgePerson = () => person(c.knowledge!.person ? String(c.knowledge!.person) : undefined)
+  if (typeof c.start!.command !== "string") refuse(`[start] command is a shell command line, not ${JSON.stringify(c.start!.command)}`)
+  const startCommand = String(c.start!.command).trim()
   if (!Array.isArray(rest.ignore) || !Array.isArray(rest.keep_awake)) refuse("[sleep] ignore and keep_awake are lists")
   const xt = c.extra_tailnet!
   const models = c.models!
@@ -650,27 +687,9 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
         ),
       c.coauthors!.enabled === true && coauthors(),
       c.sessions!.enabled === true &&
-        checked("[knowledge]", () => {
-          const k = c.knowledge!
-          if (k.backend !== "local" && k.backend !== "s3" && k.backend !== "modal") {
-            throw new Error(`backend is "local" (a directory on this machine), "s3" (a bucket) or "modal" (a Modal Volume), not ${JSON.stringify(k.backend)}`)
-          }
-          const store =
-            k.backend === "s3"
-              ? s3Store({ bucket: String(k.bucket ?? ""), region: String(k.region || "us-west-2"), ...(awsProfile(k.aws_profile) ? { profile: awsProfile(k.aws_profile) } : {}) })
-              : k.backend === "modal"
-                ? (() => {
-                    if (!hasModal) throw new Error(`backend = "modal" keeps its volume in the Modal workspace of [modal], which this profile has no credentials for: [profiles.${name}.modal] profile = "..." or secret = "..."`)
-                    return modalVolumeStore({
-                      volume: String(k.volume ?? "sbx-knowledge"),
-                      ...(m.profile ? { profile: m.profile } : { secret: { from: secretProvider(), name: m.secret } }),
-                      ...(m.workspace ? { workspace: m.workspace } : {}),
-                      environment: m.environment,
-                    })
-                  })()
-                : localStore(k.path ? { path: String(k.path) } : {})
-          return sessions({ store, person: () => person(k.person ? String(k.person) : undefined), inSandbox: c.sessions!.in_sandbox !== false })
-        }),
+        checked("[knowledge]", () => sessions({ store: knowledgeStore(), person: knowledgePerson, inSandbox: c.sessions!.in_sandbox !== false })),
+      startCommand !== "" &&
+        checked("[start]", () => start({ command: startCommand, timeoutMinutes: Number(c.start!.timeout_minutes), store: checked("[knowledge]", knowledgeStore), person: knowledgePerson })),
       c.image!.enabled === true &&
         checked("[image]", () => image({ ...(c.image!.base ? { base: String(c.image!.base) } : {}), ...(c.image!.prebuilt ? { prebuilt: String(c.image!.prebuilt) } : {}) })),
       c.cache!.enabled === true &&
@@ -719,6 +738,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     welcome: { enabled: c.welcome!.enabled, prompt: c.welcome!.prompt },
     ...(sandbox.repo ? { repo: sandbox.repo } : {}),
     ...(sandbox.repo_setup === true ? { repoSetup: true } : {}),
+    ...(sandbox.fresh === true ? { fresh: true } : {}),
     repos: sandbox.repos,
     repoPanes,
     ports: sandbox.ports,

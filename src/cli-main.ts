@@ -1127,7 +1127,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       return 0
     }
     case "up": {
-      const v = values({ repo: { type: "string" }, branch: { type: "string" }, snapshot: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
+      const v = values({ repo: { type: "string" }, branch: { type: "string" }, snapshot: { type: "string" }, tag: { type: "string", multiple: true }, "wait-setup": { type: "boolean" }, "no-start": { type: "boolean" }, pair: { type: "boolean" }, "no-open": { type: "boolean" }, json: { type: "boolean" } }).values
       let tags: Record<string, string> = {}
       try {
         tags = Object.fromEntries((v.tag ?? []).map(parseTag))
@@ -1142,6 +1142,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
             ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
             ...(v.tag?.length ? { tags } : {}),
             ...(v["wait-setup"] ? { waitSetup: true } : {}),
+            ...(v["no-start"] ? { start: false } : {}),
             pair: v.pair ?? false,
             open: !v["no-open"],
           }),

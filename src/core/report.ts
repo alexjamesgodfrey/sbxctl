@@ -91,6 +91,10 @@ export interface SandboxReport {
   tags: Tags
   /** Its environment in its maker's S3 Connect account ([s3]), once linked; else null. */
   s3EnvironmentId: string | null
+  /** How its start command ended the last time it ran ([start]): `exit` 0 is success, 124 with
+   * `timedOut` that it ran into its time limit; `unattended`: the wake was a schedule's. null:
+   * the profile has no start command, or no run of it has ended and been looked at yet. */
+  lastRun: { run: string; exit: number; startedAt: string; endedAt: string; timedOut: boolean; unattended: boolean; stored: string | null } | null
 }
 
 export interface WakeReport {
@@ -118,6 +122,13 @@ export const wakeReport = (sandbox: Sandbox, now: number = Date.now() / 1000): W
   return { cron: schedule.cron ?? null, tz: schedule.cron ? (schedule.tz ?? "UTC") : null, at: iso(schedule.at), next: iso(next), last: iso(schedule.last), error: schedule.error ?? null, by: schedule.by }
 }
 
+/** What the start plugin noted of a sandbox's last run (plugins/start), as `--json` prints it. */
+const lastRunReport = (sandbox: Sandbox): SandboxReport["lastRun"] => {
+  const last = sandbox.plugins.start?.last as { run?: unknown; exit?: unknown; startedAt?: unknown; endedAt?: unknown; timedOut?: unknown; unattended?: unknown; stored?: unknown } | undefined
+  if (!last || typeof last.run !== "string" || typeof last.exit !== "number" || typeof last.startedAt !== "number" || typeof last.endedAt !== "number") return null
+  return { run: last.run, exit: last.exit, startedAt: iso(last.startedAt)!, endedAt: iso(last.endedAt)!, timedOut: last.timedOut === true, unattended: last.unattended === true, stored: typeof last.stored === "string" ? last.stored : null }
+}
+
 export const sandboxReport = (sandbox: Sandbox): SandboxReport => ({
   name: sandbox.name,
   profile: sandbox.profile,
@@ -134,4 +145,5 @@ export const sandboxReport = (sandbox: Sandbox): SandboxReport => ({
   wake: wakeReport(sandbox),
   tags: tagsOf(sandbox.plugins.core?.tags),
   s3EnvironmentId: typeof sandbox.plugins.s3?.environmentId === "string" ? sandbox.plugins.s3.environmentId : null,
+  lastRun: lastRunReport(sandbox),
 })

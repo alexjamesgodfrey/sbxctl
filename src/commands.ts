@@ -65,7 +65,7 @@ const command = (group: Group, effect: CommandInfo["effect"], json: CommandInfo[
 }
 
 export const COMMANDS: ReadonlyArray<CommandInfo> = [
-  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--snapshot ID] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P; --snapshot forks from an existing snapshot) or wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
+  command("sandboxes", "change", "flag", "up NAME [--repo URL] [--branch B] [--snapshot ID] [--provider P] [--tag KEY=VALUE] [--wait-setup] [--no-start] [--pair] [--no-open] [--json]", "create (in PROFILE, on its provider or on P; --snapshot forks from an existing snapshot) or wake; each --tag is set on it as `tag` does; --wait-setup waits for setup scripts to finish"),
   command("sandboxes", "change", "flag", "sleep NAME [--json]", "snapshot and stop"),
   command("sandboxes", "change", "flag", "rm NAME [MORE...] [--force] [--keep-snapshot] [--json]", "delete sandboxes and what they registered"),
   command("sandboxes", "change", "flag", "snapshot NAME [--ls] [--json]", "snapshot a running sandbox without stopping it, or (--ls) list its snapshots"),

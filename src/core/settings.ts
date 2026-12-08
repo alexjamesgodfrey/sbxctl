@@ -89,6 +89,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sandbox.docker": "Docker Engine in every sandbox. Needs, and selects, runtime \"vm\"",
   "sandbox.repo": "the main repo for `sbx up NAME` without --repo: \"owner/name\" on GitHub or a git URL",
   "sandbox.repo_setup": "true: the main repo's own .sbxctl/setup.sh runs on every boot, as it does where that repo's config is trusted. For a repo's config imported without a checkout (`sbx config import FILE --repo R`); it runs as root with the profile's credentials, so only for a repo the person trusts",
+  "sandbox.fresh": "true: every wake starts from the profile's image (or its prebuilt one), as a new sandbox does, and not from the snapshot the last one left: nothing one run wrote is there for the next. For sandboxes that wake to run [start] command. `sbx restore NAME` still wakes one from its last snapshot, to look at what a run left",
   "sandbox.repos": "repos cloned next to it into /work, each its own T3 project",
   "sandbox.ports": "what people open from outside a sandbox: [{ name = \"web\", port = 3000 }]. serve = false: the app publishes the port itself; local = N: the app listens on another loopback port",
   "sandbox.image": "Dockerfile commands (RUN, ENV, WORKDIR, ARG, SHELL, USER) added to the sandbox image: slow installs, done once. Only new sandboxes get them",
@@ -212,6 +213,9 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "browse.version": "the release of browse that sandboxes get; \"\" is the one current when their image was built",
   "browse.lend": "which sandboxes this machine's browser is lent to: \"own\" (the ones you made), \"all\" or \"off\" (yours, per machine)",
   "browse.context": "which relay of yours is lent, see `sbx browse context add`; \"\" is the machine's own (yours, per machine)",
+
+  "start.command": "what a sandbox does by itself on every wake: a shell command line, run in the main repo's directory after the setup scripts, as root, with $SBX_OUT naming a directory for what it wants kept. \"\": nothing. With a wake schedule (`sbx wake NAME --cron ...`) it is a job: after a scheduled wake the sandbox sleeps again when the command has ended. How it ended is noted on the sandbox (`sbx ls --json`, lastRun), and its log and the text files in $SBX_OUT are kept in the knowledge store (`sbx runs ls`, `sbx runs show RUN`). `sbx up NAME --no-start` wakes a sandbox without running it",
+  "start.timeout_minutes": "the start command is ended after this many minutes, and its run counts as failed (exit 124); 0: no limit",
 
   "sleep.enabled": "sandboxes put themselves to sleep when idle; false: only `sbx sleep` and the provider's lifetime limit",
   "sleep.idle_minutes": "minutes without use before a sandbox sleeps; 0 takes [sandbox] idle_minutes (30)",

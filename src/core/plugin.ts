@@ -360,6 +360,9 @@ export interface CoreSettings {
   readonly repo?: string
   /** True: the main repo's own .sbxctl/setup.sh runs in its sandboxes, as for its trusted config. */
   readonly repoSetup?: boolean
+  /** True: every wake starts from the profile's image, as a new sandbox does, and not from the
+   * snapshot the last one left ([start] fresh). `sbx restore` still wakes from a snapshot. */
+  readonly fresh?: boolean
   readonly repos: ReadonlyArray<string>
   /** Per repo (by its directory name under /work): terminals to start on every boot. */
   readonly repoPanes: Readonly<Record<string, ReadonlyArray<{ readonly label: string; readonly command: string }>>>
@@ -454,6 +457,8 @@ export interface SandboxInfo {
   readonly scratch?: boolean
   /** true: an unattended background wake (`sbx wake --due`), where no caller is connecting from this machine. */
   readonly unattended?: boolean
+  /** true: this boot was asked not to run the profile's start command (`sbx up NAME --no-start`). */
+  readonly skipStart?: boolean
 }
 
 /** A plugin's own persistent data for one sandbox (a JSON object in the state database). */
@@ -611,6 +616,14 @@ export interface SandboxPlugin {
   readonly ready?: (ctx: SandboxContext, instance: Instance, options: { pair: boolean; open: boolean }) => Awaitable<void>
   /** Lines for `sbx up` to print about a running sandbox. */
   readonly info?: (ctx: SandboxContext, instance: Instance) => Awaitable<ReadonlyArray<string>>
+  /**
+   * Look at a sandbox that is awake, with nobody asking: called for each running sandbox of the
+   * profile by whatever acts on its schedules (`sbx wake --due`, every minute), as the sandbox's
+   * maker where a control plane runs it. For what has to be read out of a sandbox before it
+   * sleeps by itself (the start command's result). Keep it to one cheap command when nothing has
+   * changed. What it notes in `ctx.state` is published with the sandbox.
+   */
+  readonly watch?: (ctx: SandboxContext, instance: Instance) => Awaitable<void>
   readonly beforeSleep?: (ctx: SandboxContext, instance: Instance) => Awaitable<void>
   /** Return a reason to refuse `sbx rm` (overridden by --force). `instance` is null when asleep. */
   readonly beforeRemove?: (ctx: SandboxContext, instance: Instance | null) => Awaitable<string | null>

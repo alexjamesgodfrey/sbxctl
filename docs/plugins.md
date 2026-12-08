@@ -122,6 +122,7 @@ plain value, a Promise or an Effect (`Effect<A, unknown, never>`): sbxctl runs w
 | `admit` | context, instance | nothing | A person is let in to a sandbox that runs: what they need inside it and at its edge, done with the profile's credentials (their account, their token at the edge). Runs where those credentials are: on the person's own machine before `ready`, or on a control plane, as the person it acts for. |
 | `ready` | context, instance, `{ pair, open }` | nothing | The sandbox is up: this machine's half. Never called on a control plane. `pair` says whether to introduce it to clients (a first boot, `--pair`, `sbx pair`); `open` is false with `--no-open`: print links instead of opening apps. |
 | `info` | context, instance | `string[]` | Lines for `sbx up` to print. The network plugin's first line (the sandbox's URL) becomes the headline. |
+| `watch` | context, instance | nothing | A look at a sandbox that is awake, with nobody asking: called for each running sandbox of the profile by whatever acts on its schedules (`sbx wake --due`, every minute), as the sandbox's maker where a control plane runs it. For what has to be read out of a sandbox before it sleeps by itself (the start plugin reads how its command ended). One cheap command when nothing has changed; what it notes in `ctx.state` is published with the sandbox. |
 | `beforeSleep` | context, instance | nothing | Before the stop steps and the snapshot. Also before `sbx rm` of a sandbox that is awake. |
 | `beforeRemove` | context, instance or `null` | a reason, or `null` | Return text to refuse `sbx rm` with (`--force` skips the question). `instance` is `null` when the sandbox is asleep. |
 | `removed` | `SandboxContext` | nothing | The sandbox is gone, with its instance and its snapshots: delete what the plugin registered elsewhere. |
@@ -133,7 +134,7 @@ and what happens next depends on the hook:
 | Hooks | A failure |
 | --- | --- |
 | `sandbox`, `guest`, `beforeRemove` | stops the command with that message |
-| `afterBoot`, `bring`, `admit`, `ready`, `beforeSleep`, `removed`, `finish` | is printed as a warning; the command goes on |
+| `afterBoot`, `bring`, `admit`, `ready`, `watch`, `beforeSleep`, `removed`, `finish` | is printed as a warning; the command goes on |
 | `doctor` | becomes a `fix` finding, `<plugin id>: check failed` |
 | `info` | prints no lines for that plugin |
 | `activity` | counts as `null` |
@@ -157,6 +158,7 @@ sbx up NAME (asleep)     the same without the pre-flight and without image: the 
                          ready gets pair: false unless --pair
 sbx up NAME (awake)      admit, ready (only with --pair), info
 sbx pair NAME            admit, ready, with pair: true
+sbx wake --due           (each sandbox whose time has come: as sbx up)  … watch, for each that is awake
 sbx sleep NAME           beforeSleep  … stop steps, snapshot, stop
 sbx rm NAME              beforeRemove (not with --force), beforeSleep (if awake)  … instance and snapshots deleted …  removed
 sbx plan NAME            sandbox, guest (planning), image
