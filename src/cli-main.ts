@@ -823,8 +823,11 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           // On a control plane, `scope`: where `profile set` would keep a change by the one who
           // asked ("yours", "team"), or null when it is not theirs to change; and `admin`.
           const admin = served() && process.env.SBX_PERSON_ADMIN === "1"
+          const madeThere = served() && (await import("./control/manage.ts")).isStoredSet(root, name)
           const scope = (setting: string, changeable: boolean) => {
             if (!changeable) return null
+            // A profile made on the control plane: a change by its maker or an admin is the profile's own.
+            if (madeThere && !PERSON_ONLY.includes(setting)) return "profile"
             const layer = settingLayer(setting, { admin, team: false, personOnly: PERSON_ONLY, profile: name })
             return "layer" in layer ? (layer.layer === "person" ? "yours" : "team") : null
           }

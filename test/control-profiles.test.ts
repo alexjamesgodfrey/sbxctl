@@ -155,7 +155,7 @@ describe("a control plane whose file has only [defaults]", () => {
     expect(changed.body.changes).toEqual([expect.objectContaining({ setting: "sandbox.cpu", value: 2, layer: "profile" }), expect.objectContaining({ setting: "sandbox.memory", value: 16384 })])
     const settings = await call("GET", "/v1/profiles/web", "bo@example.com")
     const cpu = settings.body.sections.find((s: { name: string }) => s.name === "sandbox").entries.find((e: { key: string }) => e.key === "cpu")
-    expect(cpu).toMatchObject({ value: 2, from: "profile (control plane)", changeable: true })
+    expect(cpu).toMatchObject({ value: 2, from: "profile (control plane)", changeable: true, scope: "profile" })
     // Their own setting stays theirs, in any profile.
     expect((await call("PATCH", "/v1/profiles/api", "bo@example.com", { set: { "git.name": "Bob B" } })).body.changes[0]).toMatchObject({ setting: "git.name", kept: "control plane" })
     const history = await call("GET", "/v1/profiles/web/history", "ada@example.com")

@@ -211,12 +211,17 @@ export const serve = (options: ServeOptions) => {
   // command changed it.
   const freshMs = options.freshMs ?? 15_000
   let loadedAt = 0
+  let lastCatalog = ""
   let loading: Promise<void> | undefined
   const reload = (): Promise<void> => {
     if (!catalogState) return Promise.resolve()
     loading ??= (async () => {
       try {
-        now = build(await readCatalog(catalogState!))
+        const catalog = await readCatalog(catalogState!)
+        // Made again only when it changed: what each sign-in verified stays known until then.
+        const seen = JSON.stringify(catalog)
+        if (seen !== lastCatalog) now = build(catalog)
+        lastCatalog = seen
       } catch (cause) {
         say(`what is kept in ${catalogState!.description} was not read, so the profiles and people as they were are served: ${text(cause)}`)
       } finally {
