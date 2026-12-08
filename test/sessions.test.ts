@@ -602,4 +602,39 @@ describe.skipIf(!hasPython)("inside a sandbox", () => {
     expect(JSON.parse(replies[3].result.content[0].text)).toMatchObject({ id: "bbb-2", transcript: "add a dark mode toggle", truncated: false })
     expect(replies[4].error.code).toBe(-32601)
   })
+
+  test("handOver fetches transcripts concurrently while preserving newest-first index order", async () => {
+    const base = localStore({ path: dir() })
+    let inFlight = 0
+    let maxInFlight = 0
+    const trackedStore = {
+      ...base,
+      get: async (key: string) => {
+        inFlight++
+        if (inFlight > maxInFlight) maxInFlight = inFlight
+        await new Promise((r) => setTimeout(r, 15))
+        try {
+          return await base.get(key)
+        } finally {
+          inFlight--
+        }
+      },
+    }
+    const plugin = sessions({ store: trackedStore, person: async () => "ana-gh" })
+    const box = sandbox({
+      claude: [
+        { id: "s1", title: "First", updatedAt: "2026-12-01T10:00:00Z", transcript: "one\n" },
+        { id: "s2", title: "Second", updatedAt: "2026-12-02T10:00:00Z", transcript: "two\n" },
+        { id: "s3", title: "Third", updatedAt: "2026-12-03T10:00:00Z", transcript: "three\n" },
+      ],
+    })
+    await plugin.beforeSleep!(box.ctx(), box.instance)
+    maxInFlight = 0
+    const fresh = sandbox({})
+    await plugin.ready!(fresh.ctx({ name: "new", firstBoot: true }), fresh.instance, { pair: false, open: false })
+    expect(maxInFlight).toBeGreaterThan(1)
+    const handed = fresh.asked.handed as { files: Record<string, string> }
+    const ids = handed.files["index.jsonl"]!.trim().split("\n").map((l) => (JSON.parse(l) as { id: string }).id)
+    expect(ids).toEqual(["s3", "s2", "s1"])
+  })
 })

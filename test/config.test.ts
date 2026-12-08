@@ -919,4 +919,15 @@ describe("MCP servers and browse", () => {
     expect(MACHINE_ONLY).not.toContain("browse.enabled")
     expect(MACHINE_ONLY).not.toContain("mcp.servers")
   })
+
+  test("root.profile() memoizes resolution per key while isolating settings mutations", () => {
+    const r = root(ssh)
+    const p1 = r.profile("solo")
+    const p2 = r.profile("solo")
+    expect(p1.provider).toBe(p2.provider)
+    expect(p1.plugins).toBe(p2.plugins)
+    expect(p1.settings).not.toBe(p2.settings)
+    ;(p1.settings as { cpu: number }).cpu = 999
+    expect(r.profile("solo").settings.cpu).not.toBe(999)
+  })
 })

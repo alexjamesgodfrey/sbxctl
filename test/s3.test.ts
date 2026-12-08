@@ -95,4 +95,26 @@ describe("the S3 Connect plugin", () => {
     expect(() => plugin.register!({ registry: { ...registry(), clientPorts: [] } } as never)).toThrow("s3: needs the T3 server")
     expect(() => s3Connect({ relayUrl: "http://relay.example.com" })).toThrow("relay_url is the relay's https address")
   })
+
+  test("skips link-state exec on wake when environmentId and email are already in state, and caches S3_LINK_SECRET", async () => {
+    const w = world()
+    let secretReads = 0
+    const ctx = (firstBoot: boolean) => ({
+      ...w.ctx(account()),
+      sandbox: { name: "api", owner: account(), firstBoot },
+      provider: { readSecret: async () => (secretReads++, { S3_LINK_SECRET: "relaylink_s" }) },
+    }) as unknown as SandboxContext
+
+    // First boot links and only reads S3_LINK_SECRET once across challenge + environment-links.
+    await w.plugin.admit!(ctx(true), w.instance)
+    expect(secretReads).toBe(1)
+    expect(w.state).toEqual({ environmentId: "env-1", email: "me@example.com" })
+
+    // Subsequent wake with recorded environmentId skips guest exec and relay calls completely.
+    w.asked.length = 0
+    w.relay.length = 0
+    await w.plugin.admit!(ctx(false), w.instance)
+    expect(w.asked).toEqual([])
+    expect(w.relay).toEqual([])
+  })
 })

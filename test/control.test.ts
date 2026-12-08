@@ -33,8 +33,9 @@ const { makeEngine } = await import("../src/core/engine.ts")
 // Where sbx keeps its state in this process: this file's own directory, unless another test
 // file was first to import core/host.ts.
 const { STATE_DIR } = await import("../src/core/host.ts")
-const { checkedPerson } = await import("../src/core/served.ts")
+const { checkedPerson, runWithServedContext } = await import("../src/core/served.ts")
 const { account, me } = await import("../src/core/shared.ts")
+const { person: knowledgePerson } = await import("../src/knowledge/person.ts")
 const state = await import("../src/core/state.ts")
 const { tomlRoot } = await import("../src/core/toml.ts")
 const { fileState } = await import("../src/state/file.ts")
@@ -1182,7 +1183,7 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
           },
         )
         expect(first.exit).toBe(0)
-        expect(events).toEqual(["ssh:ready", "t3:pair-url:https://secret.example/streamed"])
+        expect(events).toEqual(["created", "ssh:ready", "t3:pair-url:https://secret.example/streamed"])
         expect(stderrText).not.toContain("t3:pair-url:")
         expect(stderrText).toContain("admitted streamed as ada served=true key=ssh-ed25519 AAAA ada@mac")
         expect(first.result).toBeDefined()
@@ -1304,7 +1305,186 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
     }
   })
 
-  test("invalidates cached ManagedRuntime when team provider settings change", async () => {
+  test("Seam A: in-process control plane streams live bootEvents (keeping pair URL out of logs), and client up + urls makes 0 _records RPCs", async () => {
+    const provider = fakeProvider({
+      exec: (command) =>
+        command.includes("cat /run/sbx/state")
+          ? {
+              stdout: [
+                "E:ssh:ready",
+                "E:t3:ready",
+                "E:t3:pair-url:https://pair.example/secret-tok-123",
+                "E:overlay:ready",
+                "S:ready",
+              ].join("\n") + "\n",
+            }
+          : {},
+    })
+    const auth = oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com"] })
+    const netPlugin: SandboxPlugin = {
+      id: "testnet",
+      kind: "network",
+      register: (ctx) => {
+        ctx.registry.network = {
+          kind: "tailscale",
+          hostname: (sb) => sb,
+          url: async (sb) => `https://${sb}.test.ts.net`,
+          forwards: true,
+        }
+      },
+    }
+    const srvRoot = rootFromInput(join(TMP, "seam-ab.ts"), {
+      profiles: { team: { provider: provider.definition, plugins: [netPlugin], ...SETTINGS, auth } },
+    })
+    const srv = serve({ root: srvRoot, host: "127.0.0.1", port: 0, say: () => {}, store: new state.Store(":memory:"), wakeEveryMs: 0 })
+
+    // Track every HTTP request hitting the control plane via a lightweight passthrough proxy.
+    const recordedCalls: Array<{ readonly path: string; readonly argv?: ReadonlyArray<string> }> = []
+    const proxy = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (req) => {
+        const url = new URL(req.url)
+        let bodyText: string | undefined
+        if (req.method === "POST") {
+          bodyText = await req.text()
+          try {
+            const parsed = JSON.parse(bodyText) as { argv?: ReadonlyArray<string> }
+            recordedCalls.push({ path: url.pathname, ...(parsed.argv ? { argv: parsed.argv } : {}) })
+          } catch {
+            recordedCalls.push({ path: url.pathname })
+          }
+        } else {
+          recordedCalls.push({ path: url.pathname })
+        }
+        return fetch(`http://127.0.0.1:${srv.server.port}${url.pathname}${url.search}`, {
+          method: req.method,
+          headers: req.headers,
+          ...(bodyText !== undefined ? { body: bodyText } : {}),
+        })
+      },
+    })
+    const proxyUrl = `http://127.0.0.1:${proxy.port}`
+    process.env.SBX_TOKEN = await idToken("ada@example.com")
+    try {
+      // Seed providerFacts via GET /v1 so controlProvider skips `_provider` too.
+      await client.about(proxyUrl)
+      recordedCalls.length = 0
+
+      const said: string[] = []
+      const clientNet: SandboxPlugin = {
+        ...netPlugin,
+        bring: () => (said.push("bring"), { key: "ssh-ed25519 AAAA ada@laptop" }),
+        bootEvent: (_ctx, _inst, ev) => void said.push(`event:${ev}`),
+        ready: (_ctx, _inst, opts) => void said.push(`ready:pair=${opts.pair}`),
+      }
+      const clientProfile = resolveProfile("team", { provider: provider.definition, plugins: [clientNet], control: { url: proxyUrl }, ...SETTINGS })
+      const clientStore = new state.Store(":memory:")
+      const clientEngine = await Effect.runPromise(
+        makeEngine({ ...clientProfile, dir: DIR, settings: FULL }, clientStore).pipe(Effect.provide(clientProfile.provider.layer)),
+      )
+
+      const liveEvents: string[] = []
+      const stderrBefore = lines.length
+      await run(clientEngine.up("stream-api", { open: false, onBootEvent: (ev) => void liveEvents.push(ev) }))
+      const upStderr = lines.slice(stderrBefore).join("\n")
+
+      // Seam A: live boot events streamed end-to-end while keeping pair URL out of logs!
+      expect(liveEvents).toEqual([
+        "created",
+        "ssh:ready",
+        "t3:ready",
+        "t3:pair-url:https://pair.example/secret-tok-123",
+        "overlay:ready",
+      ])
+      expect(upStderr).not.toContain("secret-tok-123")
+      expect(upStderr).not.toContain("t3:pair-url:")
+
+      // Client plugin received bootEvent + ready with firstBoot pair=true.
+      expect(said).toContain("event:t3:pair-url:https://pair.example/secret-tok-123")
+      expect(said).toContain("ready:pair=true")
+
+      // Client adopted the sandbox record and resolved urls({ refresh: false }) with ZERO `_records` RPCs!
+      expect(clientStore.get("stream-api")).toMatchObject({ name: "stream-api", profile: "team", status: "awake", owner: "ada" })
+      const urls = await run(clientEngine.urls("stream-api", { refresh: false }))
+      expect(urls).toEqual([{ name: "sandbox", url: "https://stream-api.test.ts.net" }])
+
+      const recordsCalls = recordedCalls.filter((c) => c.argv?.includes("_records"))
+      const runUpCalls = recordedCalls.filter((c) => c.path === "/v1/run" && c.argv?.[0] === "up")
+      expect(recordsCalls).toEqual([])
+      expect(runUpCalls.length).toBe(1)
+
+      // Second `up` on already-awake sandbox reports firstBoot=false -> pair=false, still 0 `_records` RPCs.
+      said.length = 0
+      recordedCalls.length = 0
+      await run(clientEngine.up("stream-api", { open: false }))
+      expect(said).toContain("ready:pair=false")
+      expect(recordedCalls.filter((c) => c.argv?.includes("_records"))).toEqual([])
+    } finally {
+      delete process.env.SBX_TOKEN
+      proxy.stop(true)
+      srv.stop()
+    }
+  })
+
+  test("Regression Bugs 2, 4, 6: AsyncLocalStorage personLayer/admin, knowledge/person isolation, and ManagedRuntime invalidation on team provider changes", async () => {
+    // Bug 2: personLayer() and describe() read AsyncLocalStorage user/admin even when SBX_USER/SBX_PERSON_ADMIN are unset.
+    const prevUser = process.env.SBX_USER
+    const prevAdmin = process.env.SBX_PERSON_ADMIN
+    delete process.env.SBX_USER
+    delete process.env.SBX_PERSON_ADMIN
+    try {
+      const tomlPath = join(TMP, "als-person-layer.toml")
+      writeFileSync(
+        tomlPath,
+        `[profiles.team]\nprovider = "modal"\n[profiles.team.modal]\nprofile = "t"\n[profiles.team.models]\nenabled = true\nkey_secret = "team-key"\n`,
+      )
+      const root = tomlRoot(tomlPath)
+      runWithServedContext(
+        {
+          served: true,
+          user: "ada",
+          admin: true,
+          personSettings: { profile: "team", sections: { models: { key_secret: "p.ada.my-key" } } },
+        },
+        () => {
+          const descAdmin = root.describe!("team")
+          const keyRow = descAdmin.sections.find((s) => s.name === "models")?.entries.find((e) => e.key === "key_secret")
+          expect(keyRow?.value).toBe("p.ada.my-key")
+          expect(descAdmin.ignored).not.toContain("models.key_secret")
+          // Admin sees non-file-only team settings as changeable.
+          const cpuRow = descAdmin.sections.find((s) => s.name === "sandbox")?.entries.find((e) => e.key === "cpu")
+          expect(cpuRow?.changeable).toBe(true)
+        },
+      )
+      runWithServedContext(
+        {
+          served: true,
+          user: "ada",
+          admin: false,
+          personSettings: { profile: "team", sections: { models: { key_secret: "p.bob.stolen-key" } } },
+        },
+        () => {
+          const descNonAdmin = root.describe!("team")
+          expect(descNonAdmin.ignored).toContain("models.key_secret")
+          const cpuRow = descNonAdmin.sections.find((s) => s.name === "sandbox")?.entries.find((e) => e.key === "cpu")
+          expect(cpuRow?.changeable).toBe(false)
+        },
+      )
+
+      // Bug 4: knowledge/person.ts returns per-caller ALS identity without caching host identity across users.
+      const [pAda, pBo] = await Promise.all([
+        runWithServedContext({ served: true, user: "ada" }, () => knowledgePerson()),
+        runWithServedContext({ served: true, user: "bo" }, () => knowledgePerson()),
+      ])
+      expect(pAda).toBe("ada")
+      expect(pBo).toBe("bo")
+    } finally {
+      if (prevUser !== undefined) process.env.SBX_USER = prevUser
+      if (prevAdmin !== undefined) process.env.SBX_PERSON_ADMIN = prevAdmin
+    }
+
+    // Bug 6: changing team settings invalidates cached ManagedRuntime so updated provider config takes effect in-process.
     const { createInProcessRunner } = await import("../src/control/in-process.ts")
     const { Layer } = await import("effect")
     const { SandboxProvider } = await import("../src/core/provider.ts")

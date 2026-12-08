@@ -28,10 +28,11 @@ import { secretFields } from "./secrets.ts"
 import { awsState } from "../state/aws.ts"
 import { cloudflareState } from "../state/cloudflare.ts"
 import { nitro } from "../providers/nitro/index.ts"
-import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
+import { memoizeProfile, missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
 import type { RepoSource } from "./repo.ts"
 import type { SecretProvider } from "./secrets.ts"
+import { currentServedContext, servedAdmin } from "./served.ts"
 
 type Section = Record<string, any>
 
@@ -847,7 +848,7 @@ export const tomlRoot = (path: string): Root => {
     defaultProfile: file.default_profile || names[0] || "",
     names,
     toml: file,
-    profile: (name) => {
+    profile: memoizeProfile((name) => {
       if (!names.includes(name)) throw new SbxError({ message: `unknown profile "${name}" (configured: ${names.join(", ") || "none"}; see \`sbx profile ls\`)` })
       // On a control plane: the team's settings it keeps over the file's, then the person's own
       // on top, what is theirs to change.
@@ -855,12 +856,12 @@ export const tomlRoot = (path: string): Root => {
       const person = personLayer(name)
       const sections = person ? (merge(team, person.kept) as Record<string, Section>) : team
       return resolveProfile(name, profileInput(name, sections, yours), {}, { source: path, ...(person?.ignored.length ? { ignored: person.ignored } : {}) })
-    },
+    }),
     describe: (name) => {
       const person = personLayer(name)
       const team = servedTeamSettings(name)
       // An admin may change the team's too, on the control plane (`sbx profile set`), save what stays in the file.
-      const admin = process.env.SBX_PERSON_ADMIN === "1"
+      const admin = servedAdmin()
       // Seen by a person through a control plane, this file is the team's, and theirs is what it keeps for them.
       return describe(
         [
@@ -901,7 +902,7 @@ const personLayer = (name: string): { kept: Section; ignored: string[] } | undef
   if (!given) return undefined
   const found = machineOnly(given, PERSON_ONLY)
   // Kept before this rule, or written around it: a secret that is not theirs is left out.
-  const person = process.env.SBX_USER ?? ""
+  const person = currentServedContext()?.user ?? process.env.SBX_USER ?? ""
   for (const [section, values] of Object.entries(found.kept)) {
     if (!isTable(values)) continue
     for (const [key, value] of Object.entries(values)) {
@@ -954,7 +955,7 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
     defaultProfile: names.includes(file.default_profile) ? file.default_profile : (names[0] ?? ""),
     names,
     repo: source,
-    profile: (name) => {
+    profile: memoizeProfile((name) => {
       if (!names.includes(name)) throw new SbxError({ message: `unknown profile "${name}" (${source.file} has: ${names.join(", ") || "none"})` })
       const refuse = (message: string): never => {
         throw new SbxError({ message: `profile ${name} (${source.file}): ${message}` })
@@ -989,7 +990,7 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
       layers.push(file.defaults ?? {}, own, mine)
       const sections = layers.reduce(merge) as Record<string, Section>
       return resolveProfile(name, profileInput(name, sections, yours), {}, { source: source.file, repo: source.root, ignored, ...(baseName ? { baseName } : {}) })
-    },
+    }),
     describe: (name) => {
       const own: Section = file.profiles?.[name] ?? {}
       const shared = sharedIn(own, file.defaults)

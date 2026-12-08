@@ -1,3 +1,4 @@
+# sbx-parallel: agents
 # browse (https://opencode.ai/browse) for the agents. Its command and its MCP server use the
 # browser of a person's own machine, lent to the sandbox while that person is connected: see
 # browse.py, which is what `browse` is here.

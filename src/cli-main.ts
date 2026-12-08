@@ -1013,7 +1013,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     }
   }
   /** A sandbox after `up`: what it is now, and where it is reached. */
-  const result = async (sandbox: string) => ({ sandbox: sandboxReport(store.get(sandbox)!), urls: addresses(await engine((e) => e.urls(sandbox), providerFor(sandbox))) })
+  const result = async (sandbox: string, opts?: { readonly refresh?: boolean }) => ({
+    sandbox: sandboxReport(store.get(sandbox)!),
+    urls: addresses(await engine((e) => e.urls(sandbox, opts), providerFor(sandbox))),
+  })
 
   /**
    * For a profile that is used through its control plane (core/served.ts): run this command there,
@@ -1035,17 +1038,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     const rows = rowsFor([command, ...rest.filter((word) => !word.startsWith("-"))])
     if (rows.length === 1 && rows[0]!.control === "forward") return forward()
     // In this profile's sandboxes the person is who its control plane says they are: their
-    // account there has that name. Where this machine calls them something else, the command
-    // runs again as that person, so that everything of it agrees (the ssh host's user, whose
-    // sandbox is whose).
+    // account there has that name. Set `SBX_USER` in-process before resolving profile plugins
+    // and engines (memoizeProfile keys on `me()` so plugins are freshly built as `person`),
+    // avoiding a full second Bun process spawn.
     if (!process.env.SBX_USER) {
       const { personAt } = await import("./control/client.ts")
       const person = await personAt(control.url)
       if (person && person !== me()) {
-        const { selfCommand } = await import("./core/self.ts")
-        const again = Bun.spawn([...selfCommand(), ...process.argv.slice(2)], { env: { ...process.env, SBX_USER: person }, stdin: "inherit", stdout: "inherit", stderr: "inherit" })
-        for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => again.kill(signal))
-        return again.exited
+        process.env.SBX_USER = person
       }
     }
   }
@@ -1134,21 +1134,27 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       } catch (cause) {
         throw fail(text(cause))
       }
-      await quietly(v.json, () =>
+      const sandboxName = name()
+      const report = await quietly(v.json, () =>
         engine((e) =>
-          e.up(name(), {
-            ...(v.repo ? { repo: v.repo } : {}),
-            ...(v.branch ? { branch: v.branch } : {}),
-            ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
-            ...(v["reserve-key"] !== undefined ? { reserveKey: v["reserve-key"] } : {}),
-            ...(v.tag?.length ? { tags } : {}),
-            ...(v["wait-setup"] ? { waitSetup: true } : {}),
-            pair: v.pair ?? false,
-            open: !v["no-open"],
+          Effect.gen(function* () {
+            yield* e.up(sandboxName, {
+              ...(v.repo ? { repo: v.repo } : {}),
+              ...(v.branch ? { branch: v.branch } : {}),
+              ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
+              ...(v["reserve-key"] !== undefined ? { reserveKey: v["reserve-key"] } : {}),
+              ...(v.tag?.length ? { tags } : {}),
+              ...(v["wait-setup"] ? { waitSetup: true } : {}),
+              pair: v.pair ?? false,
+              open: !v["no-open"],
+            })
+            if (!v.json) return null
+            const found = yield* e.urls(sandboxName, { refresh: false })
+            return { sandbox: sandboxReport(store.get(sandboxName)!), urls: addresses(found) }
           }),
         ),
       )
-      if (v.json) printJson(await result(name()))
+      if (v.json && report) printJson(report)
       return 0
     }
     case "sleep": {

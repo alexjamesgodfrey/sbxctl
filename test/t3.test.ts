@@ -221,4 +221,17 @@ describe("[t3] app = false", () => {
     expect(execs).toHaveLength(1)
     expect(pairedVal).toBe(false)
   })
+
+  test("SBX_T3_WANT_PAIR is only 1 on firstBoot when app is enabled and not unattended", async () => {
+    const mk = (sandboxOver: Record<string, unknown>, opts = {}) =>
+      (t3(opts, { desktopVersion: () => "" }).guest!({
+        ...ctx,
+        sandbox: { ...ctx.sandbox, ...sandboxOver },
+      } as unknown as SandboxContext) as GuestContribution).env!.SBX_T3_WANT_PAIR
+
+    expect(mk({ firstBoot: true })).toBe("1")
+    expect(mk({ firstBoot: false })).toBe("0")
+    expect(mk({ firstBoot: true, unattended: true })).toBe("0")
+    expect(mk({ firstBoot: true }, { app: false })).toBe("0")
+  })
 })
