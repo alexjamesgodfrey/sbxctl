@@ -162,9 +162,13 @@ _sbx_upload_snapshot() {
   [ "$is_exit" = "1" ] && exit_q="&exit=1"
   mkdir -p "$DISK/upper" "$DISK/docker"
 
-  t_step=$(_sbx_now_ms)
-  sync
-  sync_ms=$(( $(_sbx_now_ms) - t_step ))
+  local disk_mode
+  disk_mode=$(cat /run/sbx-nitro/disk-mode 2>/dev/null || echo "ebs")
+  if [ "$disk_mode" != "ephemeral" ]; then
+    t_step=$(_sbx_now_ms)
+    sync
+    sync_ms=$(( $(_sbx_now_ms) - t_step ))
+  fi
 
   local SBX_KIND="" SBX_REBASE_REASON="" SBX_NEEDS_MERGE=0 SBX_DOCKER_MODE="" SBX_DOCKER_DIGEST=""
   local plan_out=""
@@ -367,16 +371,16 @@ while kill -0 "$child" 2>/dev/null; do
   wait "$child"
   code=$?
 done
-sync
+[ "$disk_mode" != "ephemeral" ] && sync
 
 if [ -e "$READY" ] && [ ! -e /run/sbx-skip-exit ] && [ -s /run/sbx-nitro/snapshot-url ] && [ -s /run/sbx-nitro/exit-id ]; then
-  if [ -x "$ROOT/run/sbx/stop.sh" ] && [ ! -e "$ROOT/run/sbx/stopped" ]; then
-    timeout 60 chroot "$ROOT" /run/sbx/stop.sh >/dev/null 2>&1 || true
-    rm -rf "$ROOT/run/sbx/"* 2>/dev/null || true
-    sync
-  fi
   snap_url=$(cat /run/sbx-nitro/snapshot-url 2>/dev/null || true)
   if [ -n "$snap_url" ] && _sbx_http_health "${snap_url}/health"; then
+    if [ -x "$ROOT/run/sbx/stop.sh" ] && [ ! -e "$ROOT/run/sbx/stopped" ]; then
+      timeout 60 chroot "$ROOT" /run/sbx/stop.sh >/dev/null 2>&1 || true
+      rm -rf "$ROOT/run/sbx/"* 2>/dev/null || true
+      [ "$disk_mode" != "ephemeral" ] && sync
+    fi
     exit_id=$(cat /run/sbx-nitro/exit-id 2>/dev/null || true)
     [ -n "$exit_id" ] && _sbx_upload_snapshot "$exit_id" 1 || true
   fi

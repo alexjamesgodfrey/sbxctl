@@ -189,7 +189,16 @@ describe("a sandbox on the cluster", () => {
       activeDeadlineSeconds: 86400,
       nodeSelector: { "kubernetes.io/arch": "arm64" },
     })
-    expect(pod.metadata.annotations["karpenter.sh/do-not-disrupt"]).toBe("true")
+    const EXPECTED_THROTTLES = {
+      "karpenter.sh/do-not-disrupt": "true",
+      "sandbox.amazonaws.com/ingress-bandwidth": "2G",
+      "sandbox.amazonaws.com/egress-bandwidth": "2G",
+      "sandbox.amazonaws.com/ingress-packets-per-second": "200000",
+      "sandbox.amazonaws.com/egress-packets-per-second": "200000",
+      "sandbox.amazonaws.com/overlay-disk-bandwidth": "2G",
+      "sandbox.amazonaws.com/overlay-disk-iops": "6000",
+    }
+    expect(pod.metadata.annotations).toMatchObject(EXPECTED_THROTTLES)
     expect(pod.metadata.annotations["sbxctl.dev/booted"]).toBeTruthy()
     const [container] = pod.spec.containers
     expect(container.command).toEqual(["bash", "/run/sbx-nitro/launch.sh", "bash", "-c", "echo runner"])
@@ -203,8 +212,9 @@ describe("a sandbox on the cluster", () => {
     expect(container.volumeMounts.find((m: Record<string, any>) => m.name === "disk")?.mountPath).toBe("/sbx-disk-backing")
     expect(fake.the("pod", "sbx-api-snapshot")!.spec.serviceAccountName).toBe("sbx-snapshot")
     expect(fake.the("pod", "sbx-api-snapshot")!.spec.automountServiceAccountToken).toBe(false)
+    expect(fake.the("pod", "sbx-api-snapshot")!.metadata.annotations).toMatchObject(EXPECTED_THROTTLES)
     const snapContainer = fake.the("pod", "sbx-api-snapshot")!.spec.containers[0]
-    expect(snapContainer.readinessProbe).toMatchObject({ httpGet: { path: "/health", port: 8080 }, periodSeconds: 1, timeoutSeconds: 2 })
+    expect(snapContainer.readinessProbe).toBeUndefined()
     expect(snapContainer.volumeMounts).toContainEqual({ name: "cache-auth", mountPath: "/etc/sbx-cache", readOnly: true })
     expect(fake.the("pod", "sbx-api-snapshot")!.spec.volumes).toContainEqual({
       name: "cache-auth",
@@ -217,6 +227,9 @@ describe("a sandbox on the cluster", () => {
     expect(fake.the("configmap", "sbx-api-cfg")!.data["disk-mode"]).toBe("ephemeral")
     expect(fake.the("configmap", "sbx-api-cfg")!.data["disk-gib"]).toBe("30")
     expect(fake.the("configmap", "sbx-api-cfg")!.data["layer.py"]).toContain("plan_snapshot")
+    const launchShText = fake.the("configmap", "sbx-api-cfg")!.data["launch.sh"]
+    expect(launchShText).toContain('[ "$disk_mode" != "ephemeral" ] && sync')
+    expect(launchShText).toMatch(/_sbx_http_health "\$\{snap_url\}\/health"[\s\S]*stop\.sh/)
     expect(fake.the("configmap", "sbx-api-cfg")!.data["restore-compression"]).toBe("")
     expect(JSON.stringify(fake.the("configmap", "sbx-api-cfg")!.data)).not.toContain(snapToken)
     expect(fake.the("networkpolicy", "sbx-api")!.spec.podSelector.matchExpressions[0].values).toEqual(["sidecar", "egress", "snapshot"])
@@ -275,6 +288,8 @@ describe("a sandbox on the cluster", () => {
     })
     expect(fake.the("pod", "sbx-api")!.metadata.labels["sbxctl.dev/role"]).toBe("sandbox")
     expect(side.metadata.labels["sbxctl.dev/role"]).toBe("sidecar")
+    expect(side.metadata.annotations["sandbox.amazonaws.com/ingress-bandwidth"]).toBe("2G")
+    expect(fake.the("pod", "sbx-api-egress")!.metadata.annotations["sandbox.amazonaws.com/egress-packets-per-second"]).toBe("200000")
 
     await run(made.awaitSidecars!)
     fake.onExec = (cmd) => ({ code: 0, stdout: `ran:${cmd}`, stderr: "" })
@@ -1367,11 +1382,7 @@ describe("snapshot.py sidecar", () => {
       const base = `http://127.0.0.1:${port}`
       const hdr = { "X-Sbx-Snapshot-Token": snapToken }
 
-      // Credentials were warmed at startup before ready_file was written.
-      expect(pyOut).toContain("sbx-timing: phase=creds_warmup")
-      expect(pyOut).toContain("ok=1")
-
-      // /health without auth, auth enforcement on other endpoints, id & compression validation
+      // /health returns 200 immediately without waiting on credentials, auth enforced on other endpoints
       expect(await (await fetch(`${base}/health`)).text()).toBe("ok\n")
       expect((await fetch(`${base}/restore`)).status).toBe(403)
       expect((await fetch(`${base}/upload?id=sbx-api-1&compression=zstd`, { method: "PUT", headers: { "X-Sbx-Snapshot-Token": "wrong" }, body: "x" })).status).toBe(403)
@@ -1458,6 +1469,8 @@ describe("snapshot.py sidecar", () => {
       expect((await fetch(`${base}/commit?id=sbx-api-conflict`, { method: "POST", headers: hdr })).status).toBe(409)
 
       expect(sigErrors).toEqual([])
+      expect(pyOut).toContain("sbx-timing: phase=creds_warmup")
+      expect(pyOut).toContain("ok=1")
       expect(pyErr).toBe("")
     } finally {
       proc.kill("SIGTERM")
@@ -1605,10 +1618,13 @@ describe("snapshot.py sidecar", () => {
     writeFileSync(cacheCfg, JSON.stringify({ listen: "127.0.0.1", port: 0, cache_dir: cacheDir, max_bytes: 2 * 1024 * 1024, hmac_key_file: cacheKeyFile, ready_file: cacheReady }))
 
     const cacheProc = spawn("python3", [BLOB_CACHE_PY, cacheCfg], { stdio: ["ignore", "pipe", "pipe"] })
+    let cacheOut = ""
     let cacheErr = ""
+    cacheProc.stdout.on("data", (d) => (cacheOut += String(d)))
     cacheProc.stderr.on("data", (d) => (cacheErr += String(d)))
 
     let snapProc: ReturnType<typeof spawn> | null = null
+    let snapOut = ""
     let snapErr = ""
     try {
       const cachePort = await waitReadyFile(cacheReady)
@@ -1675,6 +1691,7 @@ describe("snapshot.py sidecar", () => {
         stdio: ["ignore", "pipe", "pipe"],
       })
       snapProc = spawnedSnap
+      spawnedSnap.stdout.on("data", (d) => (snapOut += String(d)))
       spawnedSnap.stderr.on("data", (d) => (snapErr += String(d)))
       const snapPort = await waitReadyFile(snapReady)
       const snapBase = `http://127.0.0.1:${snapPort}`
@@ -1719,28 +1736,68 @@ describe("snapshot.py sidecar", () => {
       expect(readFileSync(join(d2, "base", "upper", "payload.bin"))).toEqual(pseudoRandom)
       expect(s3GetCount).toBe(getsBeforeHit)
 
-      // 2. Presigned direct multipart upload (> 16 parts) with write-through to Tier 2 cache!
+      const signCacheGet = (blobKey: string) => {
+        const exp = Math.floor(Date.now() / 1000) + 300
+        const sig = createHmac("sha256", CACHE_SECRET).update(`GET\n${blobKey}\n\n${exp}`).digest("hex")
+        return `${cacheBase}/blobs/${blobKey}?exp=${exp}&sig=${sig}`
+      }
+      const waitCachedBytes = async (blobKey: string, expected: Buffer) => {
+        const getUrl = signCacheGet(blobKey)
+        for (let i = 0; i < 60; i++) {
+          const resp = await fetch(getUrl)
+          if (resp.status === 200) {
+            expect(Buffer.from(await resp.arrayBuffer()).equals(expected)).toBe(true)
+            return
+          }
+          await Bun.sleep(50)
+        }
+        throw new Error(`timeout waiting for cache warm of ${blobKey}`)
+      }
+
+      // 2. /presign/upload/init must not return cacheUrl (no synchronous write-through from sandbox).
+      const initProbe = await (await fetch(
+        `${snapBase}/presign/upload/init?id=sbx-cache-initcheck&compression=${comp}&part=upper&mode=single`,
+        { method: "POST", headers: hdr },
+      )).json() as Record<string, unknown>
+      expect(initProbe.cacheUrl).toBeUndefined()
+      expect((await fetch(`${snapBase}/abort?id=sbx-cache-initcheck&part=upper`, { method: "POST", headers: hdr })).status).toBe(200)
+
+      // Presigned direct multipart upload (> 16 parts) + async POST /warm after commit (no synchronous cache write-through).
       const up1 = await runPyWithStdin(
         [LAYER_PY, "upload", "--url", snapBase, "--token-file", snapTokenFile, "--id", "sbx-cache-up1", "--compression", comp, "--part", "upper", "--part-size-bytes", "1024"],
         archiveBytes,
       )
       expect(up1.status).toBe(0)
       expect(up1.stderr).toContain("mode=presigned_multipart")
-      expect(up1.stderr).toContain("cache=ok")
+      expect(up1.stderr).not.toContain("cache=")
       expect((await fetch(`${snapBase}/commit?id=sbx-cache-up1&kind=base&docker=none`, { method: "POST", headers: hdr })).status).toBe(200)
       expect(objects.get(`snapshots/sbx-cache-up1.tar.${ext}`)).toEqual(archiveBytes)
+      await waitCachedBytes(`snapshots/sbx-cache-up1.tar.${ext}`, archiveBytes)
 
-      // Single-PUT presigned upload + write-through to Tier 2 cache!
+      // Single-PUT presigned upload + async POST /warm on upper + docker=new after commit.
       const smallBuf = Buffer.from("tiny-delta-zst")
+      const dockerBuf = Buffer.from("docker-state-blob")
       const upSingle = await runPyWithStdin(
         [LAYER_PY, "upload", "--url", snapBase, "--token-file", snapTokenFile, "--id", "sbx-cache-small", "--compression", comp, "--part", "upper", "--part-size-bytes", "1024"],
         smallBuf,
       )
       expect(upSingle.status).toBe(0)
       expect(upSingle.stderr).toContain("mode=presigned_single")
-      expect(upSingle.stderr).toContain("cache=ok")
-      expect((await fetch(`${snapBase}/commit?id=sbx-cache-small&kind=base&docker=none`, { method: "POST", headers: hdr })).status).toBe(200)
+      expect(upSingle.stderr).not.toContain("cache=")
+      const upDocker = await runPyWithStdin(
+        [LAYER_PY, "upload", "--url", snapBase, "--token-file", snapTokenFile, "--id", "sbx-cache-small", "--compression", comp, "--part", "docker", "--part-size-bytes", "1024"],
+        dockerBuf,
+      )
+      expect(upDocker.status).toBe(0)
+      expect((await fetch(`${snapBase}/commit?id=sbx-cache-small&kind=base&docker=new&docker_digest=cafebabe`, { method: "POST", headers: hdr })).status).toBe(200)
       expect(objects.get(`snapshots/sbx-cache-small.tar.${ext}`)).toEqual(smallBuf)
+      expect(objects.get(`snapshots/sbx-cache-small.docker.tar.${ext}`)).toEqual(dockerBuf)
+      await waitCachedBytes(`snapshots/sbx-cache-small.tar.${ext}`, smallBuf)
+      await waitCachedBytes(`snapshots/sbx-cache-small.docker.tar.${ext}`, dockerBuf)
+
+      expect(snapOut).toContain("cache_warm=ok")
+      expect(cacheOut).toContain("phase=cache_warm")
+      expect(cacheOut).not.toContain("phase=cache_put")
 
       // 3. Proxy fallback: when direct S3 from sandbox fails, upload (single & multipart) and restore seamlessly fall back to sidecar proxy!
       blockDirectS3 = true

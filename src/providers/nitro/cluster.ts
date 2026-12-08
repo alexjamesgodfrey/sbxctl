@@ -214,6 +214,16 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
   })
   /** Auto Mode moves pods to pack nodes tighter. A pod that is not restarted must stay where it is. */
   const STAY = { "karpenter.sh/do-not-disrupt": "true" }
+  /** AWS Nitro Sandboxes default to 100M / 1500 PPS / 400M overlay disk; raise throttles to 2G. */
+  const SANDBOX_THROTTLES = {
+    "sandbox.amazonaws.com/ingress-bandwidth": "2G",
+    "sandbox.amazonaws.com/egress-bandwidth": "2G",
+    "sandbox.amazonaws.com/ingress-packets-per-second": "200000",
+    "sandbox.amazonaws.com/egress-packets-per-second": "200000",
+    "sandbox.amazonaws.com/overlay-disk-bandwidth": "2G",
+    "sandbox.amazonaws.com/overlay-disk-iops": "6000",
+  } as const
+  const POD_ANNOTATIONS = { ...STAY, ...SANDBOX_THROTTLES }
 
   const sidecarObjects = async (pod: string, side: SidecarSpec, image: string, arch: string, lifetimeSeconds: number): Promise<KubeObject[]> => {
     const name = `${pod}-${k8sName(side.name)}`
@@ -229,7 +239,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       {
         apiVersion: "v1",
         kind: "Pod",
-        metadata: { ...meta(name, pod, "sidecar", { "sbxctl.dev/pod": name }), annotations: STAY },
+        metadata: { ...meta(name, pod, "sidecar", { "sbxctl.dev/pod": name }), annotations: POD_ANNOTATIONS },
         spec: podSpec(arch, lifetimeSeconds, {
           terminationGracePeriodSeconds: GONE_AT_ONCE,
           ...(side.identityToken ? { serviceAccountName: config.sidecarServiceAccount } : {}),
@@ -268,7 +278,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       {
         apiVersion: "v1",
         kind: "Pod",
-        metadata: { ...meta(name, pod, "egress", { "sbxctl.dev/pod": name }), annotations: STAY },
+        metadata: { ...meta(name, pod, "egress", { "sbxctl.dev/pod": name }), annotations: POD_ANNOTATIONS },
         spec: podSpec(arch, lifetimeSeconds, {
           terminationGracePeriodSeconds: GONE_AT_ONCE,
           containers: [
@@ -400,7 +410,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       {
         apiVersion: "v1",
         kind: "Pod",
-        metadata: { ...meta(name, pod, "snapshot", { "sbxctl.dev/pod": name }), annotations: STAY },
+        metadata: { ...meta(name, pod, "snapshot", { "sbxctl.dev/pod": name }), annotations: POD_ANNOTATIONS },
         spec: podSpec(arch, lifetimeSeconds, {
           terminationGracePeriodSeconds: GONE_AT_ONCE,
           serviceAccountName: config.snapshotServiceAccount,
@@ -410,13 +420,6 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
               image: EGRESS_IMAGE,
               command: ["python3", "/etc/sbx-snapshot/snapshot.py", "/etc/sbx-snapshot/config.json"],
               ports: [{ containerPort: 8080 }],
-              readinessProbe: {
-                httpGet: { path: "/health", port: 8080 },
-                initialDelaySeconds: 0,
-                periodSeconds: 1,
-                timeoutSeconds: 2,
-                failureThreshold: 30,
-              },
               volumeMounts: [
                 { name: "config", mountPath: "/etc/sbx-snapshot", readOnly: true },
                 { name: "cache-auth", mountPath: "/etc/sbx-cache", readOnly: true },
@@ -601,7 +604,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         {
           apiVersion: "v1",
           kind: "Pod",
-          metadata: { ...meta(pod, pod, "sandbox", { [BOOT]: boot }), annotations: STAY },
+          metadata: { ...meta(pod, pod, "sandbox", { [BOOT]: boot }), annotations: POD_ANNOTATIONS },
           spec: podSpec(arch, request.timeoutSeconds, {
             terminationGracePeriodSeconds: 300,
             containers: [

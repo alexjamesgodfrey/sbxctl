@@ -322,6 +322,12 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
         def log_message(self, fmt: str, *args: object) -> None:
             log("http", self.address_string(), fmt % args)
 
+        def handle(self) -> None:
+            try:
+                super().handle()
+            except (ConnectionResetError, BrokenPipeError):
+                self.close_connection = True
+
         def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
             try:
                 self.send_response(status)

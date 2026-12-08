@@ -4,7 +4,7 @@ Runs in its own pod next to the sandbox behind the per-sandbox NetworkPolicy, au
 S3 with EKS Pod Identity (or IRSA / env fallback) so zero AWS credentials ever enter the sandbox
 microVM. Exposes a small HTTP/1.1 API on loopback/ClusterIP protected by a per-boot token:
 
-    GET  /health                                              -> 200 ok (503 if creds unavailable)
+    GET  /health                                              -> 200 ok
     GET  /presign/restore[?part=base|delta|docker]            -> presigned S3 GET + optional cache URLs
     GET  /restore[?part=base|delta|docker]                    -> stream S3 base, delta, or docker archive
     POST /presign/upload/init?id=ID&compression=...&part=...&mode=single|multipart
@@ -13,7 +13,7 @@ microVM. Exposes a small HTTP/1.1 API on loopback/ClusterIP protected by a per-b
     POST /presign/upload/finish?id=ID&part=...                -> register completed presigned upload
     PUT  /upload?id=ID&compression=zstd|gzip[&part=...]       -> proxy upload (parallel multipart) to S3
     POST /commit?id=ID[&kind=base|delta][&docker=none|inherit|new][&docker_digest=H][&exit=1]
-                                                              -> finalize + write refs/manifest/exit record
+                                                              -> finalize + write refs/manifest/exit + warm cache
     POST /abort?id=ID[&part=upper|docker]                     -> abort uncommitted multipart uploads
 
 Python 3.12 standard library only (runs on public.ecr.aws/docker/library/python:3.12-slim-bookworm).
@@ -775,7 +775,12 @@ class SnapshotState:
         self.pending: dict[str, dict[str, dict]] = {}
         self.committed: dict[str, dict] = {}
         self.cache_key = _load_cache_key(cfg)
-        self.cache_url = _resolve_cache_url(cfg.get("cache_url")) if self.cache_key else None
+        raw_cache_url = cfg.get("cache_url")
+        self.cache_url: str | None = (
+            raw_cache_url.strip().rstrip("/")
+            if (self.cache_key and isinstance(raw_cache_url, str) and raw_cache_url.strip())
+            else None
+        )
         self.read_timeout = float(cfg.get("read_timeout_seconds") or DEFAULT_READ_TIMEOUT)
         self.range_threshold = int(cfg.get("range_threshold_bytes") or DEFAULT_RANGE_THRESHOLD)
         self.range_chunk = int(cfg.get("range_chunk_bytes") or DEFAULT_RANGE_CHUNK)
@@ -813,6 +818,13 @@ class SnapshotState:
         rd = cfg.get("restore_docker")
         self.restore_docker: dict | None = rd if isinstance(rd, dict) and rd.get("key") else None
 
+    def resolve_cache_url(self) -> None:
+        if not self.cache_url:
+            return
+        resolved = _resolve_cache_url(self.cache_url)
+        if resolved:
+            self.cache_url = resolved
+
     def sign_cache_url(self, op: str, key: str, expires: int = PRESIGN_TTL_SECONDS, origin_url: str = "") -> str | None:
         if not self.cache_url or not self.cache_key:
             return None
@@ -823,6 +835,46 @@ class SnapshotState:
         route = "warm" if op == "WARM" else "blobs"
         encoded_key = aws_encode(key.lstrip("/"), encode_slash=False)
         return f"{self.cache_url}/{route}/{encoded_key}?exp={exp}&sig={sig}"
+
+    def warm_cache_blob(self, key: str, timeout: float = 1.0) -> str:
+        """Ask the Tier 2 node cache to asynchronously fetch `key` from S3."""
+        if not self.cache_url or not self.cache_key:
+            return "skip"
+        conn: http.client.HTTPConnection | None = None
+        try:
+            s3_url = self.s3.presign("GET", key, expires=PRESIGN_TTL_SECONDS)
+            warm_url = self.sign_cache_url("WARM", key, expires=PRESIGN_TTL_SECONDS, origin_url=s3_url)
+            if not warm_url:
+                return "skip"
+            parsed = urllib.parse.urlsplit(warm_url)
+            host = parsed.hostname or ""
+            target = parsed.path or "/"
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+            body = json.dumps({"url": s3_url}).encode("utf-8")
+            conn = (
+                http.client.HTTPSConnection(host, parsed.port or 443, timeout=timeout)
+                if parsed.scheme == "https"
+                else http.client.HTTPConnection(host, parsed.port or 80, timeout=timeout)
+            )
+            conn.request(
+                "POST",
+                target,
+                body=body,
+                headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
+            )
+            resp = conn.getresponse()
+            resp.read()
+            return "ok" if resp.status in (200, 202) else "err"
+        except Exception as e:
+            log("cache warm notify error:", key, e)
+            return "err"
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def validate_id(self, snap_id: str) -> str | None:
         if not snap_id or not SNAP_ID_RE.match(snap_id):
@@ -869,6 +921,12 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
 
         def log_message(self, fmt: str, *args: object) -> None:
             log("http", self.address_string(), fmt % args)
+
+        def handle(self) -> None:
+            try:
+                super().handle()
+            except (ConnectionResetError, BrokenPipeError):
+                self.close_connection = True
 
         def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
             try:
@@ -954,17 +1012,6 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
         def do_GET(self) -> None:
             path, qs = self._query()
             if path == "/health":
-                if not state.s3.creds.is_warm():
-                    t0 = time.monotonic()
-                    try:
-                        state.s3.creds.get()
-                        ms = int((time.monotonic() - t0) * 1000)
-                        log(f"sbx-timing: phase=creds_health creds_ms={ms} ok=1")
-                    except Exception as e:
-                        ms = int((time.monotonic() - t0) * 1000)
-                        log("health creds error:", f"creds_ms={ms}", e)
-                        self._send_bytes(503, "text/plain; charset=utf-8", b"credentials unavailable\n")
-                        return
                 self._send_bytes(200, "text/plain; charset=utf-8", b"ok\n")
                 return
             if not self._check_auth():
@@ -1463,9 +1510,6 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                         )
                         for n in range(1, count + 1)
                     }
-                cache_put = state.sign_cache_url("PUT", data_key, expires=PRESIGN_TTL_SECONDS)
-                if cache_put:
-                    resp["cacheUrl"] = cache_put
                 with state.lock:
                     state.presigned[upload_key] = {
                         "id": snap_id,
@@ -1712,13 +1756,21 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                         if_none_match=True,
                     )
                     exit_ms = int((time.monotonic() - t_step) * 1000)
+                t_warm = time.monotonic()
+                warm_results: list[str] = [state.warm_cache_blob(upper_entry["data_key"], timeout=1.0)]
+                if docker_entry is not None:
+                    warm_results.append(state.warm_cache_blob(docker_entry["data_key"], timeout=1.0))
+                warm_ms = int((time.monotonic() - t_warm) * 1000)
+                cache_warm_state = "ok" if "ok" in warm_results else ("err" if "err" in warm_results else "skip")
+
                 res = {"snapshot": full_id, "sizeBytes": upper_size, "kind": kind}
                 with state.lock:
                     state.committed[snap_id] = res
                 commit_ms = int((time.monotonic() - t_commit) * 1000)
                 log(
                     f"sbx-timing: phase=commit id={snap_id} kind={kind} complete_ms={complete_ms}"
-                    f" refs_ms={refs_ms} manifest_ms={manifest_ms} exit_ms={exit_ms} commit_ms={commit_ms}"
+                    f" refs_ms={refs_ms} manifest_ms={manifest_ms} exit_ms={exit_ms}"
+                    f" warm_ms={warm_ms} cache_warm={cache_warm_state} commit_ms={commit_ms}"
                 )
                 self._send_json(200, res)
             except S3ConflictError as e:
@@ -1745,11 +1797,6 @@ def run_server(cfg_path: str) -> None:
     with open(cfg_path, encoding="utf-8") as f:
         cfg = json.load(f)
     creds = CredentialProvider(cfg["region"])
-    warm_ok, creds_ms, warm_err = creds.warm()
-    log(f"sbx-timing: phase=creds_warmup creds_ms={creds_ms} ok={1 if warm_ok else 0}")
-    if not warm_ok:
-        log("creds warmup warning:", warm_err)
-
     s3 = S3Client(
         cfg["bucket"],
         cfg["region"],
@@ -1768,6 +1815,15 @@ def run_server(cfg_path: str) -> None:
 
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
+
+    def bg_warm() -> None:
+        warm_ok, creds_ms, warm_err = creds.warm()
+        log(f"sbx-timing: phase=creds_warmup creds_ms={creds_ms} ok={1 if warm_ok else 0}")
+        if not warm_ok:
+            log("creds warmup warning:", warm_err)
+        state.resolve_cache_url()
+
+    threading.Thread(target=bg_warm, name="bg-warm", daemon=True).start()
 
     if cfg.get("ready_file"):
         with open(cfg["ready_file"], "w", encoding="utf-8") as f:

@@ -16,7 +16,6 @@ import hashlib
 import http.client
 import json
 import os
-import queue
 import shlex
 import shutil
 import stat
@@ -1209,81 +1208,6 @@ def _put_bytes_with_retry(
     raise RuntimeError(f"direct PUT failed after {retries} retries: {last_err}")
 
 
-def _put_cache_single(cache_url: str, data: bytes, timeout: float, result_box: list[str]) -> None:
-    try:
-        scheme, host, port, _netloc, target = _url_parts(cache_url)
-        conn = _open_conn(scheme, host, port, min(2.0, timeout))
-        try:
-            conn.request(
-                "PUT",
-                target,
-                body=data,
-                headers={"Content-Type": "application/octet-stream", "Content-Length": str(len(data))},
-            )
-            if conn.sock is not None:
-                try:
-                    conn.sock.settimeout(timeout)
-                except OSError:
-                    pass
-            resp = conn.getresponse()
-            resp.read()
-            result_box[0] = "ok" if resp.status == 200 else "err"
-        finally:
-            conn.close()
-    except Exception:
-        result_box[0] = "err"
-
-
-def _put_cache_stream_worker(
-    cache_url: str,
-    q: queue.Queue[bytes | None],
-    stop_event: threading.Event,
-    result_box: list[str],
-    timeout: float,
-) -> None:
-    conn: http.client.HTTPConnection | None = None
-    try:
-        scheme, host, port, netloc, target = _url_parts(cache_url)
-        conn = _open_conn(scheme, host, port, min(2.0, timeout))
-        conn.putrequest("PUT", target)
-        conn.putheader("Host", netloc)
-        conn.putheader("Content-Type", "application/octet-stream")
-        conn.putheader("Transfer-Encoding", "chunked")
-        conn.endheaders()
-        if conn.sock is not None:
-            try:
-                conn.sock.settimeout(timeout)
-            except OSError:
-                pass
-        while not stop_event.is_set():
-            try:
-                item = q.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            if item is None:
-                break
-            view = memoryview(item)
-            for off in range(0, len(view), STREAM_CHUNK):
-                slice_bytes = bytes(view[off : off + STREAM_CHUNK])
-                conn.send(f"{len(slice_bytes):x}\r\n".encode("ascii") + slice_bytes + b"\r\n")
-        if stop_event.is_set():
-            result_box[0] = "err"
-            return
-        conn.send(b"0\r\n\r\n")
-        resp = conn.getresponse()
-        resp.read()
-        result_box[0] = "ok" if resp.status == 200 else "err"
-    except Exception:
-        stop_event.set()
-        result_box[0] = "err"
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-
 def _proxy_upload_stream(
     base_url: str,
     token: str,
@@ -1374,7 +1298,7 @@ def upload_stream(
         if proxy_only:
             _proxy_upload_stream(url, token, snap_id, compression, part, [first_chunk], None, timeout)
             ms = int((time.monotonic() - t0) * 1000)
-            _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=total_bytes, parts=1, retries=0, upload_ms=ms, cache="skip")
+            _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=total_bytes, parts=1, retries=0, upload_ms=ms)
             return {"mode": "proxy", "sizeBytes": total_bytes, "parts": 1}
 
         status, init = _sidecar_json(
@@ -1387,24 +1311,13 @@ def upload_stream(
         if status == 404 and init.get("error") == "not found":
             _proxy_upload_stream(url, token, snap_id, compression, part, [first_chunk], None, timeout)
             ms = int((time.monotonic() - t0) * 1000)
-            _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=total_bytes, parts=1, retries=0, upload_ms=ms, cache="skip")
+            _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=total_bytes, parts=1, retries=0, upload_ms=ms)
             return {"mode": "proxy", "sizeBytes": total_bytes, "parts": 1}
         if status != 200 or not isinstance(init.get("url"), str):
             raise RuntimeError(f"POST /presign/upload/init returned HTTP {status}: {init}")
 
         s3_url = str(init["url"])
         content_type = str(init.get("contentType") or ("application/zstd" if compression == "zstd" else "application/gzip"))
-        cache_url = str(init["cacheUrl"]) if isinstance(init.get("cacheUrl"), str) else ""
-        cache_box = ["skip"]
-        cache_thread: threading.Thread | None = None
-        if cache_url:
-            cache_box[0] = "err"
-            cache_thread = threading.Thread(
-                target=_put_cache_single,
-                args=(cache_url, first_chunk, min(10.0, timeout), cache_box),
-                daemon=True,
-            )
-            cache_thread.start()
 
         try:
             _, retries = _put_bytes_with_retry(
@@ -1418,14 +1331,9 @@ def upload_stream(
         except Exception:
             _abort_part_best_effort(url, token, snap_id, part)
             _proxy_upload_stream(url, token, snap_id, compression, part, [first_chunk], None, timeout)
-            if cache_thread is not None:
-                cache_thread.join(timeout=3.0)
             ms = int((time.monotonic() - t0) * 1000)
-            _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=total_bytes, parts=1, retries=0, upload_ms=ms, cache=cache_box[0])
+            _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=total_bytes, parts=1, retries=0, upload_ms=ms)
             return {"mode": "proxy", "sizeBytes": total_bytes, "parts": 1}
-
-        if cache_thread is not None:
-            cache_thread.join(timeout=3.0)
 
         fin_status, fin = _sidecar_json(
             "POST",
@@ -1450,9 +1358,8 @@ def upload_stream(
             parts=1,
             retries=retries,
             upload_ms=ms,
-            cache=cache_box[0],
         )
-        return {"mode": "presigned_single", "sizeBytes": total_bytes, "parts": 1, "cache": cache_box[0]}
+        return {"mode": "presigned_single", "sizeBytes": total_bytes, "parts": 1}
 
     # Multipart path (> part_size_bytes).
     part1 = first_chunk[:part_size_bytes]
@@ -1460,7 +1367,7 @@ def upload_stream(
     if proxy_only:
         total_bytes = _proxy_upload_stream(url, token, snap_id, compression, part, [part1, bytes(carry)], stream, timeout)
         ms = int((time.monotonic() - t0) * 1000)
-        _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=total_bytes, parts=0, retries=0, upload_ms=ms, cache="skip")
+        _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=total_bytes, parts=0, retries=0, upload_ms=ms)
         return {"mode": "proxy", "sizeBytes": total_bytes, "parts": 0}
 
     status, init = _sidecar_json(
@@ -1473,7 +1380,7 @@ def upload_stream(
     if status == 404 and init.get("error") == "not found":
         total_bytes = _proxy_upload_stream(url, token, snap_id, compression, part, [part1, bytes(carry)], stream, timeout)
         ms = int((time.monotonic() - t0) * 1000)
-        _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=total_bytes, parts=0, retries=0, upload_ms=ms, cache="skip")
+        _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=total_bytes, parts=0, retries=0, upload_ms=ms)
         return {"mode": "proxy", "sizeBytes": total_bytes, "parts": 0}
     if status != 200 or not isinstance(init.get("partUrls"), dict):
         raise RuntimeError(f"POST /presign/upload/init (multipart) returned HTTP {status}: {init}")
@@ -1492,32 +1399,6 @@ def upload_stream(
 
     content_type = str(init.get("contentType") or ("application/zstd" if compression == "zstd" else "application/gzip"))
     part_urls: dict[int, str] = {int(k): str(v) for k, v in dict(init["partUrls"]).items()}
-    cache_url = str(init["cacheUrl"]) if isinstance(init.get("cacheUrl"), str) else ""
-
-    cache_box = ["skip"]
-    cache_queue: queue.Queue[bytes | None] | None = None
-    cache_stop = threading.Event()
-    cache_thread: threading.Thread | None = None
-    if cache_url:
-        cache_box[0] = "err"
-        cache_queue = queue.Queue(maxsize=4)
-        cache_thread = threading.Thread(
-            target=_put_cache_stream_worker,
-            args=(cache_url, cache_queue, cache_stop, cache_box, max(10.0, timeout)),
-            daemon=True,
-        )
-        cache_thread.start()
-
-    def push_cache(pdata: bytes) -> None:
-        nonlocal cache_queue
-        if cache_queue is None or cache_stop.is_set():
-            return
-        try:
-            cache_queue.put(pdata, timeout=2.0)
-        except queue.Full:
-            cache_stop.set()
-            cache_box[0] = "err"
-            cache_queue = None
 
     def ensure_part_url(pnum: int) -> str:
         if pnum in part_urls:
@@ -1571,19 +1452,12 @@ def upload_stream(
             with fallback_lock:
                 if not s3_reachable.is_set():
                     fallback_parts.append(pdata)
-        push_cache(pdata)
         futures.append((pnum, pool.submit(upload_part_task, pnum, purl, pdata)))
 
     def fallback_to_proxy() -> dict[str, object]:
         with fallback_lock:
             buffered = list(fallback_parts)
             fallback_parts.clear()
-        cache_stop.set()
-        if cache_queue is not None:
-            try:
-                cache_queue.put_nowait(None)
-            except queue.Full:
-                pass
         for _pnum, fut in futures:
             if not fut.done():
                 try:
@@ -1594,10 +1468,8 @@ def upload_stream(
         if carry:
             buffered.append(bytes(carry))
         proxy_bytes = _proxy_upload_stream(url, token, snap_id, compression, part, buffered, stream, timeout)
-        if cache_thread is not None:
-            cache_thread.join(timeout=1.0)
         ms = int((time.monotonic() - t0) * 1000)
-        _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=proxy_bytes, parts=0, retries=0, upload_ms=ms, cache="err")
+        _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=proxy_bytes, parts=0, retries=0, upload_ms=ms)
         return {"mode": "proxy", "sizeBytes": proxy_bytes, "parts": 0}
 
     with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="s3-mp") as pool:
@@ -1655,12 +1527,6 @@ def upload_stream(
                 submit_part(pool, next_pnum, bytes(carry))
                 carry.clear()
 
-            if cache_queue is not None and not cache_stop.is_set():
-                try:
-                    cache_queue.put(None, timeout=2.0)
-                except queue.Full:
-                    cache_stop.set()
-
             uploaded_parts: list[dict[str, object]] = []
             for pnum, fut in futures:
                 etag, r_cnt = fut.result()
@@ -1668,7 +1534,6 @@ def upload_stream(
                 uploaded_parts.append({"partNumber": pnum, "etag": etag})
             uploaded_parts.sort(key=lambda item: int(item["partNumber"]))
         except Exception:
-            cache_stop.set()
             for _pnum, fut in futures:
                 if not fut.done():
                     try:
@@ -1677,9 +1542,6 @@ def upload_stream(
                         pass
             _abort_part_best_effort(url, token, snap_id, part)
             raise
-
-    if cache_thread is not None:
-        cache_thread.join(timeout=3.0)
 
     fin_status, fin = _sidecar_json(
         "POST",
@@ -1704,9 +1566,8 @@ def upload_stream(
         parts=len(uploaded_parts),
         retries=total_retries,
         upload_ms=ms,
-        cache=cache_box[0],
     )
-    return {"mode": "presigned_multipart", "sizeBytes": total_bytes, "parts": len(uploaded_parts), "cache": cache_box[0]}
+    return {"mode": "presigned_multipart", "sizeBytes": total_bytes, "parts": len(uploaded_parts)}
 
 
 # ---------------------------------------------------------------- CLI
