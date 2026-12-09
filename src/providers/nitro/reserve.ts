@@ -361,8 +361,12 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
         )
       }
       if (checkOwner) {
-        const other = found.find((r) => r.by !== person)
-        if (other) throw fail(`reservation ${other.id} (key ${key}) was made by ${other.by}, not you (an admin may release it)`)
+        const own = found.filter((r) => r.by === person)
+        if (!own.length) {
+          const other = found[0]!
+          throw fail(`reservation ${other.id} (key ${key}) was made by ${other.by}, not you (an admin may release it)`)
+        }
+        found = own
       }
     } else {
       const matched = which.map((id) => held.find((r) => r.id === id) ?? id)

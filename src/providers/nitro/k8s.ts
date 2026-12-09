@@ -392,18 +392,26 @@ export const createK8sClient = (options: K8sClientOptions) => {
           const decoder = new TextDecoder("utf-8")
           let buf = ""
           let reWatch = false
+          let sawDataEvent = false
+          const streamStartedAt = Date.now()
           const handleParsed = (ev: { type?: string; object?: KubeObject }): T | "error_410" | "error" | undefined => {
             if (ev.type === "ERROR") {
               const code = Number(ev.object?.code)
               const reason = String(ev.object?.reason ?? "")
+              if (code === 401 || code === 403) {
+                if (code === 401) cachedToken = undefined
+                throw new KubeStatusError(String(ev.object?.message || `watching ${kind} failed (HTTP ${code})`), code, reason)
+              }
               return code === 410 || reason === "Expired" ? "error_410" : "error"
             }
             if (ev.type === "BOOKMARK" && ev.object) {
+              sawDataEvent = true
               recordRv(ev.object)
               errorBackoffMs = 200
               return undefined
             }
             if ((ev.type === "ADDED" || ev.type === "MODIFIED" || ev.type === "DELETED") && ev.object) {
+              sawDataEvent = true
               recordRv(ev.object)
               errorBackoffMs = 200
               return onEvent({ type: ev.type, object: ev.object })
@@ -435,6 +443,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
                   break
                 }
                 if (out === "error") {
+                  needRelistBackoff = true
                   reWatch = true
                   break
                 }
@@ -454,7 +463,9 @@ export const createK8sClient = (options: K8sClientOptions) => {
                     lastRv = undefined
                     initialSent = false
                     needRelistBackoff = true
-                  } else if (out !== undefined && out !== "error") {
+                  } else if (out === "error") {
+                    needRelistBackoff = true
+                  } else if (out !== undefined) {
                     ac.abort()
                     return out
                   }
@@ -465,7 +476,15 @@ export const createK8sClient = (options: K8sClientOptions) => {
               break
             }
           }
-          if (!reWatch && !needRelistBackoff) errorBackoffMs = 200
+          if (!reWatch && !needRelistBackoff) {
+            if (!sawDataEvent && Date.now() - streamStartedAt < 2_000) {
+              needRelistBackoff = true
+            } else {
+              errorBackoffMs = 200
+            }
+          }
+        } else {
+          needRelistBackoff = true
         }
       } catch (cause) {
         if (!ac.signal.aborted) throw cause

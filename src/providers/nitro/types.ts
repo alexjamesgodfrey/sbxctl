@@ -559,8 +559,18 @@ const openPortForwardSocket = (
     }
   })
 
+const PF_HALF_CLOSE_IDLE_MS = 2_000
+
 const bridgeSocketToPfWs = (socket: Socket, stream: OpenedPfWs) => {
+  let halfCloseTimer: ReturnType<typeof setTimeout> | null = null
+  const clearHalfCloseTimer = () => {
+    if (halfCloseTimer) {
+      clearTimeout(halfCloseTimer)
+      halfCloseTimer = null
+    }
+  }
   const closeWs = () => {
+    clearHalfCloseTimer()
     if (!stream.closed) {
       try {
         stream.ws.close()
@@ -570,20 +580,32 @@ const bridgeSocketToPfWs = (socket: Socket, stream: OpenedPfWs) => {
     }
   }
   const closeBoth = () => {
+    clearHalfCloseTimer()
     if (!socket.destroyed) socket.destroy()
     closeWs()
+  }
+  const armHalfCloseTimer = () => {
+    clearHalfCloseTimer()
+    halfCloseTimer = setTimeout(closeBoth, PF_HALF_CLOSE_IDLE_MS)
+    halfCloseTimer.unref?.()
   }
   if (socket.destroyed) {
     closeWs()
     return
   }
   // Attach error/close handlers before flushing buffered data so EPIPE/reset never throws unhandled.
+  socket.removeAllListeners("error")
   socket.on("error", closeBoth)
   socket.on("close", closeWs)
+  socket.on("end", () => {
+    if (!socket.destroyed) armHalfCloseTimer()
+  })
   stream.onData = (chunk) => {
+    if (halfCloseTimer !== null) armHalfCloseTimer()
     if (!socket.destroyed) socket.write(chunk)
   }
   stream.onClose = (channelErr) => {
+    clearHalfCloseTimer()
     if (channelErr) {
       if (!socket.destroyed) socket.destroy(new Error(channelErr))
       return
@@ -595,6 +617,7 @@ const bridgeSocketToPfWs = (socket: Socket, stream: OpenedPfWs) => {
   }
   stream.pendingData.length = 0
   if (stream.closed) {
+    clearHalfCloseTimer()
     if (stream.errorMsg && !socket.destroyed) socket.destroy(new Error(stream.errorMsg))
     else if (!socket.destroyed) socket.end()
     return
@@ -642,6 +665,9 @@ export const nitroPortForwardWs: NitroPortForwardWs = async (openConnection, opt
   const activeSockets = new Set<Socket>()
   const server = createServer({ allowHalfOpen: true }, (socket) => {
     activeSockets.add(socket)
+    socket.on("error", () => {
+      if (!socket.destroyed) socket.destroy()
+    })
     socket.once("close", () => void activeSockets.delete(socket))
     if (prewarmed && !prewarmed.closed && prewarmed.ws.readyState === WebSocket.OPEN) {
       const stream = prewarmed

@@ -145,6 +145,39 @@ const isArtifactPod = (pod: KubeObject): boolean => {
   return phase !== "Pending" && phase !== "Failed"
 }
 
+const MAX_NODE_IMAGES = 256
+const MAX_NODE_BLOBS = 512
+
+const addBounded = (set: Set<string>, value: string, max: number): void => {
+  if (!value) return
+  if (set.has(value)) set.delete(value)
+  set.add(value)
+  while (set.size > max) {
+    const oldest = set.values().next().value
+    if (oldest === undefined) break
+    set.delete(oldest)
+  }
+}
+
+const imageMatches = (cachedRef: string, wanted: string): boolean => {
+  if (cachedRef === wanted) return true
+  const digestAt = wanted.indexOf("@sha256:")
+  if (digestAt >= 0 && cachedRef.endsWith(wanted.slice(digestAt))) return true
+  const slash = wanted.lastIndexOf("/")
+  const hasTagOrDigest = wanted.includes(":", slash + 1) || digestAt >= 0
+  if (!hasTagOrDigest && cachedRef === `${wanted}:latest`) return true
+  if (wanted.endsWith(":latest") && cachedRef === wanted.slice(0, -":latest".length)) return true
+  return false
+}
+
+/** Match an exact image ref, its `@sha256:` digest suffix, or implicit `:latest` tag. */
+export const hasCachedImage = (cached: ReadonlySet<string>, wanted: string): boolean => {
+  if (!wanted) return false
+  if (cached.has(wanted)) return true
+  for (const ref of cached) if (imageMatches(ref, wanted)) return true
+  return false
+}
+
 /** Collect image references cached on a node from kubelet status, non-Pending/Failed pods, and control-plane history. */
 export const nodeCachedImages = (
   node: KubeObject,
@@ -168,22 +201,6 @@ export const nodeCachedImages = (
   return out
 }
 
-/** Match an exact image ref, its `@sha256:` digest suffix, or implicit `:latest` tag. */
-export const hasCachedImage = (cached: ReadonlySet<string>, wanted: string): boolean => {
-  if (!wanted) return false
-  if (cached.has(wanted)) return true
-  const digestAt = wanted.indexOf("@sha256:")
-  if (digestAt >= 0) {
-    const suffix = wanted.slice(digestAt)
-    for (const ref of cached) if (ref.endsWith(suffix)) return true
-  }
-  const slash = wanted.lastIndexOf("/")
-  const hasTagOrDigest = wanted.includes(":", slash + 1) || digestAt >= 0
-  if (!hasTagOrDigest && cached.has(`${wanted}:latest`)) return true
-  if (wanted.endsWith(":latest") && cached.has(wanted.slice(0, -":latest".length))) return true
-  return false
-}
-
 /** Collect S3 blob keys known to be warmed on a node from non-Pending/Failed pods and history. */
 export const nodeCachedBlobs = (
   podsOnNode: ReadonlyArray<KubeObject>,
@@ -198,6 +215,45 @@ export const nodeCachedBlobs = (
     }
   }
   return out
+}
+
+const hasImageOnNode = (
+  node: KubeObject | undefined,
+  podsOnNode: ReadonlyArray<KubeObject>,
+  wanted: string,
+  rememberedImages?: ReadonlySet<string>,
+): boolean => {
+  if (!wanted) return false
+  if (rememberedImages && hasCachedImage(rememberedImages, wanted)) return true
+  for (const entry of (Array.isArray(node?.status?.images) ? node.status.images : []) as ReadonlyArray<KubeObject>) {
+    for (const name of (Array.isArray(entry?.names) ? entry.names : []) as ReadonlyArray<unknown>) {
+      if (typeof name === "string" && name && imageMatches(name, wanted)) return true
+    }
+  }
+  for (const pod of podsOnNode) {
+    if (!isArtifactPod(pod)) continue
+    for (const group of [pod.spec?.containers, pod.spec?.initContainers]) {
+      for (const c of (Array.isArray(group) ? group : []) as ReadonlyArray<KubeObject>) {
+        if (typeof c?.image === "string" && c.image && imageMatches(c.image, wanted)) return true
+      }
+    }
+  }
+  return false
+}
+
+const hasBlobOnNode = (
+  podsOnNode: ReadonlyArray<KubeObject>,
+  key: string | undefined,
+  rememberedBlobs?: ReadonlySet<string>,
+): boolean => {
+  if (!key) return false
+  if (rememberedBlobs?.has(key)) return true
+  for (const pod of podsOnNode) {
+    if (!isArtifactPod(pod)) continue
+    const anns = pod.metadata?.annotations ?? {}
+    if (anns[BASE_SNAPSHOT_ANN] === key || anns[OVERLAY_ANN] === key) return true
+  }
+  return false
 }
 
 export interface InFlightLease {
@@ -272,11 +328,10 @@ const nodeLocalityScore = (
   state?: Pick<NodeHistoryState, "images" | "blobs">,
   nodeName?: string,
 ) => {
-  const images = nodeCachedImages(node ?? {}, podsOnNode, nodeName ? state?.images?.get(nodeName) : undefined)
-  const blobs = nodeCachedBlobs(podsOnNode, nodeName ? state?.blobs?.get(nodeName) : undefined)
-  const hasImage = hasCachedImage(images, request.image)
-  const hasOverlay = Boolean(request.overlayKey) && blobs.has(request.overlayKey!)
-  const hasBaseBlob = Boolean(request.baseSnapshotKey) && blobs.has(request.baseSnapshotKey!)
+  const hasImage = hasImageOnNode(node, podsOnNode, request.image, nodeName ? state?.images?.get(nodeName) : undefined)
+  const rememberedBlobs = nodeName ? state?.blobs?.get(nodeName) : undefined
+  const hasOverlay = hasBlobOnNode(podsOnNode, request.overlayKey, rememberedBlobs)
+  const hasBaseBlob = hasBlobOnNode(podsOnNode, request.baseSnapshotKey, rememberedBlobs)
   const tier: 1 | 2 | 3 = request.overlayKey && hasImage && hasOverlay ? 3 : hasImage ? 2 : 1
   return { tier, hasImage, hasOverlay, hasBaseBlob }
 }
@@ -363,17 +418,16 @@ export const rankStandbyCandidates = (
 ): StandbyCandidate[] => {
   if (candidates.length <= 1) return [...candidates]
   const { byNode } = options?.grouped ?? groupPodsByNode(pods)
-  const blobsFor = (nodeName?: string) =>
-    nodeName ? nodeCachedBlobs(byNode.get(nodeName) ?? [], state?.blobs?.get(nodeName)) : new Set<string>()
   const cache = new Map<string, { hasOverlay: boolean; hasBaseBlob: boolean }>()
   const score = (nodeName?: string) => {
     const key = nodeName ?? ""
     let found = cache.get(key)
     if (!found) {
-      const blobs = blobsFor(nodeName)
+      const podsOnNode = nodeName ? (byNode.get(nodeName) ?? []) : []
+      const rememberedBlobs = nodeName ? state?.blobs?.get(nodeName) : undefined
       found = {
-        hasOverlay: Boolean(request.overlayKey) && blobs.has(request.overlayKey!),
-        hasBaseBlob: Boolean(request.baseSnapshotKey) && blobs.has(request.baseSnapshotKey!),
+        hasOverlay: nodeName ? hasBlobOnNode(podsOnNode, request.overlayKey, rememberedBlobs) : false,
+        hasBaseBlob: nodeName ? hasBlobOnNode(podsOnNode, request.baseSnapshotKey, rememberedBlobs) : false,
       }
       cache.set(key, found)
     }
@@ -844,6 +898,7 @@ interface ClusterEntry {
   readonly nodesByName: Map<string, ProjectedNode>
   readonly podsByName: Map<string, ProjectedPod>
   fetchedAtMs: number
+  snapshotPodsRv?: bigint
   readonly nodeImages: Map<string, Set<string>>
   readonly nodeBlobs: Map<string, Set<string>>
   readonly leases: Map<string, InFlightLease>
@@ -856,6 +911,19 @@ interface ClusterEntry {
   informerInit?: Promise<boolean>
   nodesForbidden: boolean
   standbyCursor: number
+}
+
+export interface ScheduleSnapshot {
+  readonly nodes: ReadonlyArray<KubeObject>
+  readonly pods: ReadonlyArray<KubeObject>
+  readonly fetchedAtMs?: number
+  readonly podsResourceVersion?: string
+}
+
+export interface UpdateSnapshotOptions {
+  readonly force?: boolean
+  readonly fetchedAtMs?: number
+  readonly podsResourceVersion?: string
 }
 
 const parseResourceVersion = (raw: unknown): bigint | null => {
@@ -1183,23 +1251,41 @@ export class NitroSchedulerRegistry {
     return this.clusters.get(clusterKey)?.nodesByName.get(nodeName)?.internalIP
   }
 
-  private rememberNodeFromPod(entry: ClusterEntry, pod: KubeObject) {
-    if (!isArtifactPod(pod)) return
-    const nodeName = typeof pod.spec?.nodeName === "string" ? pod.spec.nodeName : ""
+  private recordNodeArtifacts(entry: ClusterEntry, nodeName: string, node: KubeObject | undefined, podsOnNode: ReadonlyArray<KubeObject>) {
     if (!nodeName) return
-    const imgs = entry.nodeImages.get(nodeName) ?? new Set<string>()
-    for (const group of [pod.spec?.containers, pod.spec?.initContainers]) {
-      for (const c of (Array.isArray(group) ? group : []) as ReadonlyArray<KubeObject>) {
-        if (typeof c?.image === "string" && c.image) imgs.add(c.image)
+    let imgs = entry.nodeImages.get(nodeName)
+    for (const imgEntry of (Array.isArray(node?.status?.images) ? node.status.images : []) as ReadonlyArray<KubeObject>) {
+      for (const name of (Array.isArray(imgEntry?.names) ? imgEntry.names : []) as ReadonlyArray<unknown>) {
+        if (typeof name === "string" && name) {
+          if (!imgs) entry.nodeImages.set(nodeName, (imgs = new Set()))
+          addBounded(imgs, name, MAX_NODE_IMAGES)
+        }
       }
     }
-    if (imgs.size) entry.nodeImages.set(nodeName, imgs)
-    const anns = pod.metadata?.annotations ?? {}
-    const blobs = entry.nodeBlobs.get(nodeName) ?? new Set<string>()
-    for (const key of [anns[BASE_SNAPSHOT_ANN], anns[OVERLAY_ANN]]) {
-      if (typeof key === "string" && key) blobs.add(key)
+    let blobs = entry.nodeBlobs.get(nodeName)
+    for (const pod of podsOnNode) {
+      if (!isArtifactPod(pod)) continue
+      for (const group of [pod.spec?.containers, pod.spec?.initContainers]) {
+        for (const c of (Array.isArray(group) ? group : []) as ReadonlyArray<KubeObject>) {
+          if (typeof c?.image === "string" && c.image) {
+            if (!imgs) entry.nodeImages.set(nodeName, (imgs = new Set()))
+            addBounded(imgs, c.image, MAX_NODE_IMAGES)
+          }
+        }
+      }
+      const anns = pod.metadata?.annotations ?? {}
+      for (const key of [anns[BASE_SNAPSHOT_ANN], anns[OVERLAY_ANN]]) {
+        if (typeof key === "string" && key) {
+          if (!blobs) entry.nodeBlobs.set(nodeName, (blobs = new Set()))
+          addBounded(blobs, key, MAX_NODE_BLOBS)
+        }
+      }
     }
-    if (blobs.size) entry.nodeBlobs.set(nodeName, blobs)
+  }
+
+  private rememberNodeFromPod(entry: ClusterEntry, pod: KubeObject) {
+    const nodeName = typeof pod.spec?.nodeName === "string" ? pod.spec.nodeName : ""
+    if (nodeName) this.recordNodeArtifacts(entry, nodeName, undefined, [pod])
   }
 
   private reconcilePodSnapshot(entry: ClusterEntry, projPods: ReadonlyArray<ProjectedPod>, nowMs: number) {
@@ -1244,7 +1330,7 @@ export class NitroSchedulerRegistry {
         if (!name) continue
         present.add(name)
         entry.nodesByName.set(name, node)
-        entry.nodeImages.set(name, nodeCachedImages(node, [], entry.nodeImages.get(name)))
+        this.recordNodeArtifacts(entry, name, node, [])
       }
       for (const nodeName of entry.nodeImages.keys()) if (!present.has(nodeName)) entry.nodeImages.delete(nodeName)
       for (const nodeName of entry.nodeBlobs.keys()) if (!present.has(nodeName)) entry.nodeBlobs.delete(nodeName)
@@ -1261,7 +1347,7 @@ export class NitroSchedulerRegistry {
       for (const [podName, lease] of entry.leases) if (lease.nodeName === name) entry.leases.delete(podName)
     } else {
       entry.nodesByName.set(name, node)
-      entry.nodeImages.set(name, nodeCachedImages(node, [], entry.nodeImages.get(name)))
+      this.recordNodeArtifacts(entry, name, node, [])
     }
   }
 
@@ -1275,6 +1361,10 @@ export class NitroSchedulerRegistry {
     const pod = projectPod(ev.object)
     const name = String(pod.metadata?.name ?? "")
     if (!name) return
+    const podRv = parseResourceVersion(pod.metadata?.resourceVersion)
+    if (podRv !== null && (entry.snapshotPodsRv === undefined || podRv > entry.snapshotPodsRv)) {
+      entry.snapshotPodsRv = podRv
+    }
     if (ev.type === "DELETED") {
       this.recordTombstone(entry, name, ev.object, nowMs)
       entry.podsByName.delete(name)
@@ -1325,7 +1415,10 @@ export class NitroSchedulerRegistry {
       }
       entry.nodesForbidden = nodesForbidden
       entry.nodesSynced = nodesRes !== null
-      this.updateSnapshot(clusterKey, nodesRes?.items ?? [], podsRes.items)
+      this.updateSnapshot(clusterKey, nodesRes?.items ?? [], podsRes.items, Date.now(), {
+        force: true,
+        podsResourceVersion: podsRes.resourceVersion,
+      })
       entry.informerSynced = true
 
       const runLoop = (kind: "node" | "pod", initialRes?: { readonly items: ReadonlyArray<KubeObject>; readonly resourceVersion: string }) => {
@@ -1333,25 +1426,30 @@ export class NitroSchedulerRegistry {
           let seeded = initialRes
           let backoffMs = 200
           let consecutiveErrors = 0
-          while (!ac.signal.aborted) {
+          while (!ac.signal.aborted && entry.informerAc === ac) {
             let sawRealEvent = false
             let sawForbidden = false
+            const watchStartedAt = Date.now()
             try {
               await source.watch(
                 kind,
                 { signal: ac.signal, ...(seeded ? { initial: seeded } : {}) },
                 (ev) => {
-                  if (ac.signal.aborted) return undefined
+                  if (ac.signal.aborted || entry.informerAc !== ac) return undefined
                   if (ev.type !== "INITIAL") {
                     sawRealEvent = true
                     consecutiveErrors = 0
                     backoffMs = 200
                   }
                   if (kind === "pod") {
-                    if (!entry.informerSynced) entry.informerSynced = true
+                    if (!entry.informerSynced && (ev.type !== "INITIAL" || consecutiveErrors < 2)) {
+                      entry.informerSynced = true
+                    }
                     this.applyPodEvent(entry, ev)
                   } else {
-                    if (!entry.nodesSynced) entry.nodesSynced = true
+                    if (!entry.nodesSynced && (ev.type !== "INITIAL" || consecutiveErrors < 2)) {
+                      entry.nodesSynced = true
+                    }
                     this.applyNodeEvent(entry, ev)
                   }
                   return undefined
@@ -1359,12 +1457,17 @@ export class NitroSchedulerRegistry {
                 300_000,
               )
               seeded = undefined
+              if (ac.signal.aborted || entry.informerAc !== ac) break
               // Watch stream closed cleanly (e.g. normal renewal timeout).
               consecutiveErrors = 0
-              backoffMs = 200
-              if (kind === "node") entry.nodesSynced = true
+              if (sawRealEvent || Date.now() - watchStartedAt >= 2_000) {
+                backoffMs = 200
+                if (kind === "pod") entry.informerSynced = true
+                else entry.nodesSynced = true
+              }
             } catch (err) {
               seeded = undefined
+              if (ac.signal.aborted || entry.informerAc !== ac) break
               if (kind === "node" && isForbiddenError(err)) {
                 entry.nodesForbidden = true
                 entry.nodesSynced = false
@@ -1381,7 +1484,7 @@ export class NitroSchedulerRegistry {
                 }
               }
             }
-            if (ac.signal.aborted || sawForbidden) break
+            if (ac.signal.aborted || entry.informerAc !== ac || sawForbidden) break
             backoffMs = sawRealEvent ? 200 : Math.min(5_000, backoffMs * 2)
             const jitter = Math.floor(Math.random() * Math.max(50, backoffMs * 0.25))
             await sleepAbortable(backoffMs + jitter, ac.signal)
@@ -1430,8 +1533,20 @@ export class NitroSchedulerRegistry {
     return entry.fetchedAtMs > 0 && nowMs - entry.fetchedAtMs <= this.snapshotTtlMs
   }
 
-  updateSnapshot(clusterKey: string, nodes: ReadonlyArray<KubeObject>, pods: ReadonlyArray<KubeObject>, nowMs = Date.now()): void {
+  updateSnapshot(
+    clusterKey: string,
+    nodes: ReadonlyArray<KubeObject>,
+    pods: ReadonlyArray<KubeObject>,
+    nowMs = Date.now(),
+    opts?: UpdateSnapshotOptions,
+  ): void {
     const entry = this.entry(clusterKey)
+    const incomingRv = parseResourceVersion(opts?.podsResourceVersion)
+    if (!opts?.force) {
+      if (entry.informerSynced && entry.informerAc && !entry.informerAc.signal.aborted) return
+      if (opts?.fetchedAtMs !== undefined && nowMs - opts.fetchedAtMs > this.snapshotTtlMs) return
+      if (incomingRv !== null && entry.snapshotPodsRv !== undefined && incomingRv < entry.snapshotPodsRv) return
+    }
     const projNodes = nodes.map(projectNode)
     const projPods = pods.map(projectPod)
     entry.nodesByName.clear()
@@ -1439,7 +1554,10 @@ export class NitroSchedulerRegistry {
       const name = String(node.metadata?.name ?? "")
       if (name) entry.nodesByName.set(name, node)
     }
-    entry.fetchedAtMs = nowMs
+    entry.fetchedAtMs = opts?.fetchedAtMs ?? nowMs
+    if (incomingRv !== null && (entry.snapshotPodsRv === undefined || incomingRv > entry.snapshotPodsRv)) {
+      entry.snapshotPodsRv = incomingRv
+    }
     this.reconcilePodSnapshot(entry, projPods, nowMs)
 
     const present = new Set<string>()
@@ -1448,20 +1566,17 @@ export class NitroSchedulerRegistry {
       const nodeName = typeof node.metadata?.name === "string" ? node.metadata.name : ""
       if (!nodeName) continue
       present.add(nodeName)
-      const podsOnNode = byNode.get(nodeName) ?? []
-      entry.nodeImages.set(nodeName, nodeCachedImages(node, podsOnNode, entry.nodeImages.get(nodeName)))
-      entry.nodeBlobs.set(nodeName, nodeCachedBlobs(podsOnNode, entry.nodeBlobs.get(nodeName)))
+      this.recordNodeArtifacts(entry, nodeName, node, byNode.get(nodeName) ?? [])
     }
     // Always record node image/blob history from running pods even when nodes are forbidden or absent from the node list.
     for (const [nodeName, podsOnNode] of byNode) {
       if (present.has(nodeName)) continue
-      entry.nodeImages.set(nodeName, nodeCachedImages({}, podsOnNode, entry.nodeImages.get(nodeName)))
-      entry.nodeBlobs.set(nodeName, nodeCachedBlobs(podsOnNode, entry.nodeBlobs.get(nodeName)))
+      this.recordNodeArtifacts(entry, nodeName, undefined, podsOnNode)
     }
+    const validNodes = projNodes.length > 0 ? present : new Set<string>(byNode.keys())
+    for (const nodeName of entry.nodeImages.keys()) if (!validNodes.has(nodeName)) entry.nodeImages.delete(nodeName)
+    for (const nodeName of entry.nodeBlobs.keys()) if (!validNodes.has(nodeName)) entry.nodeBlobs.delete(nodeName)
     if (projNodes.length > 0 || !entry.nodesForbidden) {
-      const validNodes = projNodes.length > 0 ? present : new Set<string>(byNode.keys())
-      for (const nodeName of entry.nodeImages.keys()) if (!validNodes.has(nodeName)) entry.nodeImages.delete(nodeName)
-      for (const nodeName of entry.nodeBlobs.keys()) if (!validNodes.has(nodeName)) entry.nodeBlobs.delete(nodeName)
       for (const [podName, lease] of entry.leases) {
         if (projNodes.length === 0 || !present.has(lease.nodeName)) entry.leases.delete(podName)
       }
@@ -1518,7 +1633,7 @@ export class NitroSchedulerRegistry {
     clusterKey: string,
     request: ScheduleRequest,
     options: {
-      readonly snapshot?: { readonly nodes: ReadonlyArray<KubeObject>; readonly pods: ReadonlyArray<KubeObject> }
+      readonly snapshot?: ScheduleSnapshot
       readonly reserveLease?: boolean
       readonly reserveStandbyLease?: boolean
       readonly nowMs?: number
@@ -1526,7 +1641,10 @@ export class NitroSchedulerRegistry {
   ): ScheduleDecision {
     const nowMs = options.nowMs ?? Date.now()
     if (options.snapshot) {
-      this.updateSnapshot(clusterKey, options.snapshot.nodes, options.snapshot.pods, nowMs)
+      this.updateSnapshot(clusterKey, options.snapshot.nodes, options.snapshot.pods, nowMs, {
+        ...(options.snapshot.fetchedAtMs !== undefined ? { fetchedAtMs: options.snapshot.fetchedAtMs } : {}),
+        ...(options.snapshot.podsResourceVersion ? { podsResourceVersion: options.snapshot.podsResourceVersion } : {}),
+      })
     } else if (!this.isSnapshotFresh(clusterKey, nowMs)) {
       return { stale: true, preferredNodes: [], standbyOrder: [] }
     }
@@ -1589,14 +1707,17 @@ export class NitroSchedulerRegistry {
     clusterKey: string,
     request: PlanCreateRequest,
     options: {
-      readonly snapshot?: { readonly nodes: ReadonlyArray<KubeObject>; readonly pods: ReadonlyArray<KubeObject> }
+      readonly snapshot?: ScheduleSnapshot
       readonly reserveLease?: boolean
       readonly nowMs?: number
     } = {},
   ): PlanCreateResult {
     const nowMs = options.nowMs ?? Date.now()
     if (options.snapshot) {
-      this.updateSnapshot(clusterKey, options.snapshot.nodes, options.snapshot.pods, nowMs)
+      this.updateSnapshot(clusterKey, options.snapshot.nodes, options.snapshot.pods, nowMs, {
+        ...(options.snapshot.fetchedAtMs !== undefined ? { fetchedAtMs: options.snapshot.fetchedAtMs } : {}),
+        ...(options.snapshot.podsResourceVersion ? { podsResourceVersion: options.snapshot.podsResourceVersion } : {}),
+      })
     } else if (!this.isSnapshotFresh(clusterKey, nowMs)) {
       return { stale: true, existingPods: [], standbyPods: [], holdPods: [], preferredNodes: [], standbyOrder: [] }
     }
@@ -1662,16 +1783,17 @@ export class NitroSchedulerRegistry {
     const entry = this.entry(clusterKey)
     if (data.podName && data.releaseLease !== false) entry.leases.delete(data.podName)
     if (data.pod) this.upsertPod(clusterKey, data.pod)
-    if (!data.nodeName) return
-    if (data.image) {
-      let set = entry.nodeImages.get(data.nodeName)
-      if (!set) entry.nodeImages.set(data.nodeName, (set = new Set()))
-      set.add(data.image)
-    }
-    if (data.blobs?.length) {
-      let set = entry.nodeBlobs.get(data.nodeName)
-      if (!set) entry.nodeBlobs.set(data.nodeName, (set = new Set()))
-      for (const blob of data.blobs) if (blob) set.add(blob)
+    if (data.nodeName) {
+      if (data.image) {
+        let set = entry.nodeImages.get(data.nodeName)
+        if (!set) entry.nodeImages.set(data.nodeName, (set = new Set()))
+        addBounded(set, data.image, MAX_NODE_IMAGES)
+      }
+      if (data.blobs?.length) {
+        let set = entry.nodeBlobs.get(data.nodeName)
+        if (!set) entry.nodeBlobs.set(data.nodeName, (set = new Set()))
+        for (const blob of data.blobs) addBounded(set, blob, MAX_NODE_BLOBS)
+      }
     }
   }
 
@@ -1795,7 +1917,12 @@ export const startNitroSchedulerServer = (
       if (!Array.isArray(snap.nodes) || !Array.isArray(snap.pods)) {
         return json({ error: "nodes and pods arrays required" }, 400)
       }
-      registry.updateSnapshot(clusterKey, snap.nodes, snap.pods)
+      registry.updateSnapshot(clusterKey, snap.nodes, snap.pods, undefined, {
+        ...(typeof snap.fetchedAtMs === "number" ? { fetchedAtMs: snap.fetchedAtMs } : {}),
+        ...(typeof snap.podsResourceVersion === "string" && snap.podsResourceVersion
+          ? { podsResourceVersion: snap.podsResourceVersion }
+          : {}),
+      })
       return json({ ok: true })
     },
     "/v1/report": (clusterKey, body) => {
@@ -1880,7 +2007,7 @@ export interface NitroSchedulerClient {
     clusterKey: string,
     request: ScheduleRequest,
     options?: {
-      readonly snapshot?: { readonly nodes: ReadonlyArray<KubeObject>; readonly pods: ReadonlyArray<KubeObject> }
+      readonly snapshot?: ScheduleSnapshot
       readonly reserveLease?: boolean
       readonly reserveStandbyLease?: boolean
     },
@@ -1889,7 +2016,7 @@ export interface NitroSchedulerClient {
     clusterKey: string,
     request: PlanCreateRequest,
     options?: {
-      readonly snapshot?: { readonly nodes: ReadonlyArray<KubeObject>; readonly pods: ReadonlyArray<KubeObject> }
+      readonly snapshot?: ScheduleSnapshot
       readonly reserveLease?: boolean
     },
   ) => Promise<PlanCreateResult | null>
@@ -1955,8 +2082,15 @@ export const createNitroSchedulerClient = (baseUrl: string, token: string): Nitr
       return null
     }
   }
-  const projectSnapshot = (snapshot?: { readonly nodes: ReadonlyArray<KubeObject>; readonly pods: ReadonlyArray<KubeObject> }) =>
-    snapshot ? { nodes: snapshot.nodes.map(projectNode), pods: snapshot.pods.map(projectPod) } : undefined
+  const projectSnapshot = (snapshot?: ScheduleSnapshot) =>
+    snapshot
+      ? {
+          nodes: snapshot.nodes.map(projectNode),
+          pods: snapshot.pods.map(projectPod),
+          ...(typeof snapshot.fetchedAtMs === "number" ? { fetchedAtMs: snapshot.fetchedAtMs } : {}),
+          ...(snapshot.podsResourceVersion ? { podsResourceVersion: snapshot.podsResourceVersion } : {}),
+        }
+      : undefined
 
   return {
     isSnapshotFresh: async (clusterKey) => {
