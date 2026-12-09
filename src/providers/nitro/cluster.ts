@@ -3799,7 +3799,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
                 ...(targetNs ? { namespace: targetNs } : {}),
                 headers: { "Content-Type": "application/json" },
                 body,
-                timeoutMs: k8s.portForward ? 5_000 : 15_000,
+                timeoutMs: k8s.portForward ? 1_500 : 15_000,
               })
               if (proxied.status >= 200 && proxied.status < 300) return true
               if (proxied.status === 401 || proxied.status === 403) sharedProxies.invalidateSharedProxyInfo()

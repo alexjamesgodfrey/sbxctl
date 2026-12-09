@@ -3429,6 +3429,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 cleanup_failed_commit()
                 self._send_json(400, {"error": str(e)})
             except Exception as e:
+                log("commit error:", snap_id, repr(e))
                 cleanup_failed_commit()
                 self._send_json(502, {"error": str(e)})
 
