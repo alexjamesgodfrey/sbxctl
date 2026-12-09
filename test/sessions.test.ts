@@ -97,6 +97,8 @@ describe("a knowledge store that is an S3 bucket", () => {
     expect(await store.get("v1/repos/acme/app/people/ana/sessions/_index/api.jsonl")).toBe("mine\n")
     expect(aws.calls.filter((c) => c[1] === "sync").length).toBe(1)
     expect(aws.calls[0]!.slice(0, 3)).toEqual(["s3", "sync", "s3://team-knowledge/v1/"])
+    // What was taken out of the bucket leaves the copy too: else it is read, and indexed, again.
+    expect(aws.calls[0]).toContain("--delete")
     for (const call of aws.calls) expect(call.slice(-4)).toEqual(["--region", "eu-west-1", "--profile", "work"])
   })
 
