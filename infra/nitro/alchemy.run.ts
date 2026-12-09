@@ -212,7 +212,7 @@ export default Alchemy.Stack(
               containers: [
                 {
                   name: "blob-cache",
-                  image: "public.ecr.aws/docker/library/python:3.12-slim-bookworm",
+                  image: "public.ecr.aws/docker/library/python:3.12-slim-trixie",
                   command: ["python3", "/etc/sbx-cache-cfg/blob-cache.py", "/etc/sbx-cache-cfg/config.json"],
                   ports: [{ containerPort: 8081 }],
                   readinessProbe: {
