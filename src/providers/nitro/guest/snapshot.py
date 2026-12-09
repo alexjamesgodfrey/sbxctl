@@ -366,6 +366,7 @@ class S3Client:
         key: str,
         query: list[tuple[str, str]] | None = None,
         expires: int = PRESIGN_TTL_SECONDS,
+        signed_headers: dict[str, str] | None = None,
     ) -> str:
         """Generate an AWS SigV4 query-string presigned URL valid for `expires` seconds."""
         ak, sk, tok = self.creds.get()
@@ -375,6 +376,14 @@ class S3Client:
         scope = f"{date_stamp}/{self.region}/s3/aws4_request"
         canonical_uri = self._uri_for(key)
 
+        hdr_items: dict[str, str] = {"host": self.host_header}
+        if signed_headers:
+            for hk, hv in signed_headers.items():
+                hdr_items[hk.lower()] = hv.strip()
+        sorted_hdr_keys = sorted(hdr_items.keys())
+        canonical_headers = "".join(f"{k}:{hdr_items[k]}\n" for k in sorted_hdr_keys)
+        signed_headers_str = ";".join(sorted_hdr_keys)
+
         params: list[tuple[str, str]] = list(query or [])
         params.extend(
             [
@@ -382,7 +391,7 @@ class S3Client:
                 ("X-Amz-Credential", f"{ak}/{scope}"),
                 ("X-Amz-Date", amz_date),
                 ("X-Amz-Expires", str(int(expires))),
-                ("X-Amz-SignedHeaders", "host"),
+                ("X-Amz-SignedHeaders", signed_headers_str),
             ]
         )
         if tok:
@@ -390,14 +399,13 @@ class S3Client:
 
         sorted_query = sorted((aws_encode(k), aws_encode(v)) for k, v in params)
         canonical_query = "&".join(f"{k}={v}" for k, v in sorted_query)
-        canonical_headers = f"host:{self.host_header}\n"
         canonical_request = "\n".join(
             [
                 method,
                 canonical_uri,
                 canonical_query,
                 canonical_headers,
-                "host",
+                signed_headers_str,
                 "UNSIGNED-PAYLOAD",
             ]
         )
@@ -826,6 +834,38 @@ class SnapshotState:
         rd = cfg.get("restore_docker")
         self.restore_docker: dict | None = rd if isinstance(rd, dict) and rd.get("key") else None
 
+        self.restore_layers: dict[str, dict] = {}
+        raw_layers = cfg.get("restore_layers")
+        if isinstance(raw_layers, dict):
+            for k, v in raw_layers.items():
+                lname = str(k or "").strip()
+                if lname and isinstance(v, dict) and (v.get("data_key") or v.get("dataKey")):
+                    dk = str(v.get("data_key") or v.get("dataKey"))
+                    lfmt = str(v.get("format") or ("sbximg" if dk.endswith(".sbximg") else "tar"))
+                    self.restore_layers[lname] = {
+                        "id": str(v.get("id") or ""),
+                        "data_key": dk,
+                        "compression": str(v.get("compression") or "zstd"),
+                        "size_bytes": int(v.get("size_bytes") or v.get("sizeBytes") or 0),
+                        **({"format": "sbximg"} if lfmt == "sbximg" else {}),
+                        **({"toc_size_bytes": int(v.get("toc_size_bytes") or v.get("tocSizeBytes") or 0)} if (v.get("toc_size_bytes") or v.get("tocSizeBytes")) else {}),
+                    }
+        elif isinstance(raw_layers, list):
+            for v in raw_layers:
+                if isinstance(v, dict) and v.get("name") and (v.get("data_key") or v.get("dataKey")):
+                    lname = str(v.get("name") or "").strip()
+                    dk = str(v.get("data_key") or v.get("dataKey"))
+                    lfmt = str(v.get("format") or ("sbximg" if dk.endswith(".sbximg") else "tar"))
+                    if lname:
+                        self.restore_layers[lname] = {
+                            "id": str(v.get("id") or ""),
+                            "data_key": dk,
+                            "compression": str(v.get("compression") or "zstd"),
+                            "size_bytes": int(v.get("size_bytes") or v.get("sizeBytes") or 0),
+                            **({"format": "sbximg"} if lfmt == "sbximg" else {}),
+                            **({"toc_size_bytes": int(v.get("toc_size_bytes") or v.get("tocSizeBytes") or 0)} if (v.get("toc_size_bytes") or v.get("tocSizeBytes")) else {}),
+                        }
+
     def resolve_cache_url(self) -> None:
         if not self.cache_url:
             return
@@ -1009,7 +1049,22 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     str(state.restore_base.get("format") or ("sbximg" if dk.endswith(".sbximg") else "tar")),
                     int(state.restore_base.get("toc_size_bytes") or 0),
                 )
-            self._send_json(400, {"error": "part must be base, delta, or docker"})
+            if part == "layer":
+                layer_name = (qs.get("name") or [""])[0].strip()
+                layer = state.restore_layers.get(layer_name) if layer_name else None
+                if not layer:
+                    self._send_json(404, {"error": f"no restore layer {layer_name!r} configured"})
+                    return None
+                dk = str(layer["data_key"])
+                return (
+                    f"layer:{layer_name}",
+                    dk,
+                    str(layer.get("compression") or "zstd"),
+                    int(layer.get("size_bytes") or 0),
+                    str(layer.get("format") or ("sbximg" if dk.endswith(".sbximg") else "tar")),
+                    int(layer.get("toc_size_bytes") or 0),
+                )
+            self._send_json(400, {"error": "part must be base, delta, docker, or layer"})
             return None
 
         def _read_request_bytes(self, max_bytes: int = MAX_JSON_BODY) -> bytes:
@@ -1085,6 +1140,14 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
             if cache_get and cache_warm:
                 resp["cacheUrl"] = cache_get
                 resp["cacheWarmUrl"] = cache_warm
+                warm_qs = urllib.parse.parse_qs(urllib.parse.urlsplit(cache_warm).query, keep_blank_values=False)
+                origin_exp = (warm_qs.get("exp") or [""])[0]
+                origin_sig = (warm_qs.get("sig") or [""])[0]
+                if origin_exp and origin_sig and s3_url:
+                    sep = "&" if "?" in cache_get else "?"
+                    resp["pullThroughUrl"] = f"{cache_get}{sep}" + urllib.parse.urlencode(
+                        {"origin": s3_url, "origin_exp": origin_exp, "origin_sig": origin_sig}
+                    )
             log(f"sbx-timing: phase=presign_restore part={part} head_ms={head_ms} size_bytes={size_bytes} cache={1 if cache_get else 0}")
             self._send_json(200, resp)
 
@@ -1548,7 +1611,13 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     "partSizeBytes": part_size,
                 }
                 if mode == "single":
-                    resp["url"] = state.s3.presign("PUT", data_key, expires=PRESIGN_TTL_SECONDS)
+                    resp["url"] = state.s3.presign(
+                        "PUT",
+                        data_key,
+                        expires=PRESIGN_TTL_SECONDS,
+                        signed_headers={"If-None-Match": "*"},
+                    )
+                    resp["headers"] = {"If-None-Match": "*"}
                 else:
                     upload_id = state.s3.create_multipart(data_key, content_type)
                     resp["uploadId"] = upload_id

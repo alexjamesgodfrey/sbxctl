@@ -11,8 +11,8 @@
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
+import { gzipSync } from "node:zlib"
 import { repoUrl } from "../../core/host.ts"
-import { fileStep } from "../../core/image.ts"
 import type { Finding, GuestFile, ProfileContext, SandboxInfo, SandboxPlugin } from "../../core/plugin.ts"
 import lazyfsC from "../../providers/nitro/guest/lazyfs/sbx-lazyfs.c" with { type: "text" }
 import lazyfsH from "../../providers/nitro/guest/lazyfs/sbximg_format.h" with { type: "text" }
@@ -64,15 +64,21 @@ export const base = (): SandboxPlugin => ({
         "RUN ln -sf /usr/bin/fdfind /usr/local/bin/fd && git config --system init.defaultBranch main && git config --system advice.detachedHead false",
       ],
     },
-    fileStep(
-      "lazyfs",
-      11,
-      [
-        { path: "/opt/sbx/sbximg_format.h", content: lazyfsH },
-        { path: "/opt/sbx/sbx-lazyfs.c", content: lazyfsC },
-      ],
-      ["RUN gcc -O2 -Wall -pthread -s -o /usr/local/bin/sbx-lazyfs /opt/sbx/sbx-lazyfs.c -ldl"],
-    ),
+    ...(ctx.provider?.name === "nitro"
+      ? [
+          {
+            id: "lazyfs",
+            order: 85,
+            commands: [
+              `RUN tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT` +
+                ` && printf '%s' '${gzipSync(Buffer.from(lazyfsH, "utf8")).toString("base64")}' | base64 -d | gzip -d > "$tmp/sbximg_format.h"` +
+                ` && printf '%s' '${gzipSync(Buffer.from(lazyfsC, "utf8")).toString("base64")}' | base64 -d | gzip -d > "$tmp/sbx-lazyfs.c"` +
+                ` && gcc -O2 -Wall -pthread -s -I"$tmp" -o /usr/local/bin/sbx-lazyfs "$tmp/sbx-lazyfs.c" -ldl` +
+                ` && rm -rf "$tmp"`,
+            ],
+          },
+        ]
+      : []),
     {
       id: "node", order: 12,
       commands: ["RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && apt-get install -y -qq nodejs && rm -rf /var/lib/apt/lists/*"],

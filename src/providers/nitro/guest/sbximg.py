@@ -12,10 +12,11 @@ Binary layout (little-endian):
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
 import ctypes.util
+import errno
 import hashlib
 import http.client
 import json
@@ -46,8 +47,14 @@ CHUNK_FLAG_ZSTD = 0x0001
 CHUNK_IDX_ZERO = 0xFFFFFFFF
 
 DEFAULT_CHUNK_SIZE = 128 * 1024  # 128 KiB
+MIN_CHUNK_SIZE = 512
+MAX_CHUNK_SIZE = 16 * 1024 * 1024
+MAX_TOC_COMP_BYTES = 256 * 1024 * 1024
+MAX_TOC_RAW_BYTES = 512 * 1024 * 1024
 DEFAULT_TOC_HINT_BYTES = 512 * 1024
 DEFAULT_COALESCE_BYTES = 2 * 1024 * 1024
+DEFAULT_UNPACK_CACHE_BYTES = 32 * 1024 * 1024
+MAX_UNPACK_WINDOW_BYTES = 4 * 1024 * 1024
 
 DT_FIFO = 1
 DT_CHR = 2
@@ -350,10 +357,11 @@ def pack_dir(
     meta_out: str | None = None,
 ) -> dict[str, int]:
     """Pack directory `src_dir` into SBXIMG1 format on `out_stream` in a single forward pass."""
-    if chunk_size < 512 or chunk_size > 16 * 1024 * 1024:
+    if chunk_size < MIN_CHUNK_SIZE or chunk_size > MAX_CHUNK_SIZE:
         raise ValueError(f"invalid chunk_size: {chunk_size}")
     if not os.path.isdir(src_dir):
         raise FileNotFoundError(f"source directory not found: {src_dir}")
+    src_dir = os.path.realpath(src_dir)
 
     t0 = time.monotonic()
     pack_flags = FLAG_CHUNK_CRC32 | (FLAG_TOC_ZSTD if _ZSTD.available() else 0)
@@ -545,62 +553,82 @@ def pack_dir(
                 if not stat.S_ISREG(mode):
                     continue
 
-                c_ino = alloc_inode(st, full)
-                inodes[c_ino - 1][5] = 1
-                child_list.append((name_b, DT_REG, c_ino))
-
+                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
                 try:
-                    f = open(full, "rb")
-                except FileNotFoundError:
-                    inodes[c_ino - 1][0] = 0
+                    fd = os.open(full, open_flags)
+                except OSError as exc:
+                    if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENXIO, errno.ENOTDIR):
+                        continue
+                    raise
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        os.close(fd)
+                        continue
+                    hl_key = (fst.st_dev, fst.st_ino)
+                    if fst.st_nlink > 1 and hl_key in seen_hardlinks:
+                        os.close(fd)
+                        c_ino = seen_hardlinks[hl_key]
+                        inodes[c_ino - 1][5] += 1
+                        child_list.append((name_b, DT_REG, c_ino))
+                        continue
+                    f = os.fdopen(fd, "rb")
+                except Exception:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                     continue
-                if st.st_nlink > 1:
+
+                c_ino = alloc_inode(fst, full)
+                inodes[c_ino - 1][5] = 1
+                if fst.st_nlink > 1:
                     seen_hardlinks[hl_key] = c_ino
+                child_list.append((name_b, DT_REG, c_ino))
 
                 ext_start = len(extents)
                 actual_size = 0
                 try:
-                    if st.st_size <= chunk_size:
-                        data = f.read()
-                        actual_size = len(data)
-                        if actual_size == 0:
-                            pass
-                        elif actual_size <= chunk_size:
+                    first = f.read(chunk_size)
+                    if not first:
+                        actual_size = 0
+                    else:
+                        second = f.read(chunk_size)
+                        if not second:
+                            actual_size = len(first)
                             total_logical_bytes += actual_size
-                            if data.count(0) == actual_size:
+                            if first.count(0) == actual_size:
                                 extents.append([CHUNK_IDX_ZERO, 0, actual_size, 0])
                             else:
                                 if len(small_buf) + actual_size > chunk_size and small_buf:
                                     flush_small(pool)
                                 in_off = len(small_buf)
-                                small_buf.extend(data)
+                                small_buf.extend(first)
                                 ext_idx = len(extents)
                                 extents.append([0, in_off, actual_size, 0])
                                 small_targets.append((ext_idx, in_off))
                         else:
-                            # File grew past chunk_size while open: stream cleanly on chunk boundaries.
-                            for off in range(0, actual_size, chunk_size):
-                                sl = data[off : off + chunk_size]
-                                total_logical_bytes += len(sl)
-                                if sl.count(0) == len(sl):
-                                    extents.append([CHUNK_IDX_ZERO, 0, len(sl), 0])
+                            for blk in (first, second):
+                                actual_size += len(blk)
+                                total_logical_bytes += len(blk)
+                                if blk.count(0) == len(blk):
+                                    extents.append([CHUNK_IDX_ZERO, 0, len(blk), 0])
                                 else:
                                     ext_idx = len(extents)
-                                    extents.append([0, 0, len(sl), 0])
-                                    submit_chunk(pool, sl, [(ext_idx, 0)])
-                    else:
-                        while True:
-                            block = f.read(chunk_size)
-                            if not block:
-                                break
-                            actual_size += len(block)
-                            total_logical_bytes += len(block)
-                            if block.count(0) == len(block):
-                                extents.append([CHUNK_IDX_ZERO, 0, len(block), 0])
-                            else:
-                                ext_idx = len(extents)
-                                extents.append([0, 0, len(block), 0])
-                                submit_chunk(pool, block, [(ext_idx, 0)])
+                                    extents.append([0, 0, len(blk), 0])
+                                    submit_chunk(pool, blk, [(ext_idx, 0)])
+                            while True:
+                                block = f.read(chunk_size)
+                                if not block:
+                                    break
+                                actual_size += len(block)
+                                total_logical_bytes += len(block)
+                                if block.count(0) == len(block):
+                                    extents.append([CHUNK_IDX_ZERO, 0, len(block), 0])
+                                else:
+                                    ext_idx = len(extents)
+                                    extents.append([0, 0, len(block), 0])
+                                    submit_chunk(pool, block, [(ext_idx, 0)])
                 finally:
                     f.close()
 
@@ -745,7 +773,16 @@ def parse_footer(buf: bytes) -> dict[str, int]:
     calc_crc = zlib.crc32(buf[:52]) & 0xFFFFFFFF
     if calc_crc != footer_crc32:
         raise ValueError(f"SBXIMG1 footer CRC32 mismatch ({calc_crc:#x} != {footer_crc32:#x})")
-    if toc_offset < HEADER_STRUCT.size or chunk_size == 0 or inode_count == 0:
+    if (
+        toc_offset < HEADER_STRUCT.size
+        or chunk_size < MIN_CHUNK_SIZE
+        or chunk_size > MAX_CHUNK_SIZE
+        or toc_comp_size == 0
+        or toc_comp_size > MAX_TOC_COMP_BYTES
+        or toc_raw_size < TOC_HDR_STRUCT.size
+        or toc_raw_size > MAX_TOC_RAW_BYTES
+        or inode_count == 0
+    ):
         raise ValueError("invalid SBXIMG1 footer dimensions")
     return {
         "tocOffset": toc_offset,
@@ -761,16 +798,25 @@ def parse_footer(buf: bytes) -> dict[str, int]:
 
 
 def decode_toc(toc_payload: bytes, footer: dict[str, int]) -> dict[str, object]:
-    if len(toc_payload) != footer["tocCompBytes"]:
-        raise ValueError(f"TOC payload length mismatch: {len(toc_payload)} != {footer['tocCompBytes']}")
+    chunk_size = int(footer.get("chunkSize", 0))
+    toc_comp_size = int(footer.get("tocCompBytes", 0))
+    toc_raw_size = int(footer.get("tocRawBytes", 0))
+    if chunk_size < MIN_CHUNK_SIZE or chunk_size > MAX_CHUNK_SIZE:
+        raise ValueError(f"invalid TOC chunkSize: {chunk_size}")
+    if toc_comp_size <= 0 or toc_comp_size > MAX_TOC_COMP_BYTES:
+        raise ValueError(f"invalid TOC compressed size: {toc_comp_size}")
+    if toc_raw_size < TOC_HDR_STRUCT.size or toc_raw_size > MAX_TOC_RAW_BYTES:
+        raise ValueError(f"invalid TOC raw size: {toc_raw_size}")
+    if len(toc_payload) != toc_comp_size:
+        raise ValueError(f"TOC payload length mismatch: {len(toc_payload)} != {toc_comp_size}")
     calc_lo = int.from_bytes(hashlib.sha256(toc_payload).digest()[:8], "little")
     if calc_lo != footer["tocSha256Lo"]:
         raise ValueError("SBXIMG1 TOC SHA-256 mismatch")
 
     if footer["flags"] & FLAG_TOC_ZSTD:
-        toc_raw = _ZSTD.decompress(toc_payload, footer["tocRawBytes"])
+        toc_raw = _ZSTD.decompress(toc_payload, toc_raw_size)
     else:
-        if len(toc_payload) != footer["tocRawBytes"]:
+        if len(toc_payload) != toc_raw_size:
             raise ValueError("uncompressed TOC length mismatch")
         toc_raw = toc_payload
 
@@ -822,6 +868,14 @@ def decode_toc(toc_payload: bytes, footer: dict[str, int]) -> dict[str, object]:
     xattr_values = toc_raw[off : off + xval_size]
 
     # Strict bounds validation against malformed TOCs.
+    if inode_count == 0 or not stat.S_ISDIR(inodes[0][2]):
+        raise ValueError("TOC root inode 1 must be a directory")
+
+    toc_offset = int(footer["tocOffset"])
+    for foff, csz, rsz, _crc, _flg in chunks:
+        if foff < HEADER_STRUCT.size or csz == 0 or foff + csz > toc_offset or rsz > chunk_size:
+            raise ValueError("invalid chunk descriptor in TOC")
+
     for rec in inodes:
         mode = rec[2]
         first_c, cnt_c = rec[7], rec[8]
@@ -843,6 +897,63 @@ def decode_toc(toc_payload: bytes, footer: dict[str, int]) -> dict[str, object]:
             raise ValueError("dentry child_ino out of bounds")
         if n_off + n_len > str_size:
             raise ValueError("dentry name out of bounds")
+        name_b = strings[n_off : n_off + n_len]
+        if not name_b or name_b in (b".", b"..") or b"/" in name_b or b"\x00" in name_b:
+            raise ValueError("unsafe dentry name in TOC")
+
+    # Validate per-directory child name uniqueness, root non-child invariant, single-parent dirs, and acyclicity.
+    in_degree: dict[int, int] = {}
+    for ino_idx, rec in enumerate(inodes):
+        if not stat.S_ISDIR(rec[2]):
+            continue
+        cur_ino = ino_idx + 1
+        fc, cc = rec[7], rec[8]
+        seen_names: set[bytes] = set()
+        for d_idx in range(fc, fc + cc):
+            c_ino, n_off, n_len, _dt, _res, _nh = dentries[d_idx]
+            if c_ino == 1:
+                raise ValueError("root inode 1 cannot appear as a child dentry")
+            name_b = strings[n_off : n_off + n_len]
+            if name_b in seen_names:
+                raise ValueError(f"duplicate dentry name in dir inode {cur_ino}")
+            seen_names.add(name_b)
+            if stat.S_ISDIR(inodes[c_ino - 1][2]):
+                deg = in_degree.get(c_ino, 0) + 1
+                if deg > 1:
+                    raise ValueError(f"directory has multiple parents at inode {c_ino}")
+                in_degree[c_ino] = deg
+
+    # 3-color iterative DFS (0=unvisited, 1=visiting, 2=done) across all directory inodes.
+    color: dict[int, int] = {}
+    for ino_idx, rec in enumerate(inodes):
+        if not stat.S_ISDIR(rec[2]):
+            continue
+        start_ino = ino_idx + 1
+        if color.get(start_ino, 0) != 0:
+            continue
+        dfs: list[tuple[int, int]] = [(start_ino, 0)]
+        while dfs:
+            cur_ino, state = dfs.pop()
+            if state == 1:
+                color[cur_ino] = 2
+                continue
+            st_c = color.get(cur_ino, 0)
+            if st_c == 2:
+                continue
+            if st_c == 1:
+                raise ValueError(f"directory cycle at inode {cur_ino}")
+            color[cur_ino] = 1
+            dfs.append((cur_ino, 1))
+            d_rec = inodes[cur_ino - 1]
+            fc, cc = d_rec[7], d_rec[8]
+            for d_idx in range(fc, fc + cc):
+                c_ino = dentries[d_idx][0]
+                if stat.S_ISDIR(inodes[c_ino - 1][2]):
+                    cs = color.get(c_ino, 0)
+                    if cs == 1:
+                        raise ValueError(f"directory cycle to inode {c_ino}")
+                    if cs == 0:
+                        dfs.append((c_ino, 0))
 
     for n_off, n_len, _flg, v_off, v_len in xattrs:
         if n_off + n_len > str_size or v_off + v_len > xval_size:
@@ -905,11 +1016,18 @@ def _http_range_get(
             if resp.status == 206:
                 cr = (resp.getheader("Content-Range") or "").strip()
                 m = CONTENT_RANGE_RE.match(cr)
-                if m:
-                    r_start = int(m.group(1))
-                    if m.group(3) != "*":
-                        total_size = int(m.group(3))
+                if not m:
+                    raise RuntimeError(f"Range GET {range_spec} returned 206 without valid Content-Range: {cr!r}")
+                r_start = int(m.group(1))
+                r_end = int(m.group(2))
+                if m.group(3) != "*":
+                    total_size = int(m.group(3))
+                if r_end < r_start or len(body) != (r_end - r_start + 1):
+                    raise RuntimeError(
+                        f"Range GET {range_spec} Content-Range mismatch ({cr!r}, body={len(body)})"
+                    )
             else:
+                r_start = 0
                 total_size = len(body)
             return body, r_start, total_size
         except Exception as e:
@@ -963,13 +1081,29 @@ def read_toc_from_url(
     if total_size is not None and total_size != file_size:
         raise ValueError(f"remote file size mismatch: {total_size} != {file_size}")
     suffix_start = file_size - len(suffix)
+    if suffix_start < 0 or r_start != suffix_start:
+        raise ValueError(f"suffix range start mismatch: got {r_start}, expected {suffix_start}")
     if toc_offset >= suffix_start:
         rel = toc_offset - suffix_start
+        if rel + toc_comp > len(suffix) - FOOTER_STRUCT.size:
+            raise ValueError("TOC payload truncated in suffix response")
         toc_payload = suffix[rel : rel + toc_comp]
     else:
         missing_end = suffix_start - 1
-        prefix, _, _ = _http_range_get(url, f"bytes={toc_offset}-{missing_end}", headers=headers, timeout=timeout)
+        expected_prefix = missing_end - toc_offset + 1
+        prefix, p_start, p_total = _http_range_get(url, f"bytes={toc_offset}-{missing_end}", headers=headers, timeout=timeout)
+        if p_total is not None and p_total != file_size:
+            raise ValueError(f"prefix file size mismatch: {p_total} != {file_size}")
+        if p_start != toc_offset:
+            if p_start == 0 and len(prefix) >= toc_offset + expected_prefix:
+                prefix = prefix[toc_offset : toc_offset + expected_prefix]
+            else:
+                raise ValueError(f"prefix range start mismatch: got {p_start}, expected {toc_offset}")
+        if len(prefix) != expected_prefix:
+            raise ValueError(f"short TOC prefix fetch: got {len(prefix)}, expected {expected_prefix}")
         needed_from_suffix = toc_comp - len(prefix)
+        if needed_from_suffix < 0 or needed_from_suffix > len(suffix) - FOOTER_STRUCT.size:
+            raise ValueError("TOC prefix/suffix splice out of bounds")
         toc_payload = prefix + suffix[:needed_from_suffix]
     return decode_toc(toc_payload, footer), file_size
 
@@ -1020,146 +1154,530 @@ def _decode_chunk(raw_payload: bytes, chunk_desc: tuple[int, int, int, int, int]
     return raw
 
 
-def _apply_meta_and_xattrs(
-    dst: str,
+def _apply_meta_and_xattrs_fd(
+    target: int | str,
     rec: tuple[int, ...],
     xattrs: list[tuple[int, int, int, int, int]],
     strings: bytes,
     xvals: bytes,
     *,
+    dir_fd: int | None = None,
     is_symlink: bool = False,
 ) -> None:
     _, mtime_ns, mode, uid, gid, _nlink, _rdev, _fc, _cc, fx, cx, _flg, _res = rec
+    if isinstance(target, int):
+        try:
+            os.fchown(target, uid, gid)
+        except OSError:
+            pass
+        if not is_symlink:
+            try:
+                os.fchmod(target, stat.S_IMODE(mode))
+            except OSError:
+                pass
+        for i in range(fx, fx + cx):
+            n_off, n_len, _xf, v_off, v_len = xattrs[i]
+            name = strings[n_off : n_off + n_len].decode("utf-8", errors="surrogateescape")
+            val = xvals[v_off : v_off + v_len]
+            try:
+                os.setxattr(target, name, val)
+            except (OSError, AttributeError, ValueError):
+                pass
+        try:
+            os.utime(target, ns=(mtime_ns, mtime_ns))
+        except (OSError, NotImplementedError, ValueError):
+            pass
+        return
+
     try:
-        os.lchown(dst, uid, gid)
+        os.chown(target, uid, gid, dir_fd=dir_fd, follow_symlinks=False)
     except OSError:
         pass
     if not is_symlink:
         try:
-            os.chmod(dst, stat.S_IMODE(mode))
-        except OSError:
+            os.chmod(target, stat.S_IMODE(mode), dir_fd=dir_fd)
+        except (OSError, NotImplementedError):
             pass
-    for i in range(fx, fx + cx):
-        n_off, n_len, _xf, v_off, v_len = xattrs[i]
-        name = strings[n_off : n_off + n_len].decode("utf-8", errors="surrogateescape")
-        val = xvals[v_off : v_off + v_len]
-        try:
-            os.setxattr(dst, name, val, follow_symlinks=False)
-        except (OSError, AttributeError):
-            pass
+    elif cx > 0 and dir_fd is not None and sys.platform.startswith("linux"):
+        proc_path = f"/proc/self/fd/{dir_fd}/{target}"
+        for i in range(fx, fx + cx):
+            n_off, n_len, _xf, v_off, v_len = xattrs[i]
+            name = strings[n_off : n_off + n_len].decode("utf-8", errors="surrogateescape")
+            val = xvals[v_off : v_off + v_len]
+            try:
+                os.setxattr(proc_path, name, val, follow_symlinks=False)
+            except (OSError, AttributeError):
+                pass
+    if not is_symlink and cx > 0 and dir_fd is None:
+        for i in range(fx, fx + cx):
+            n_off, n_len, _xf, v_off, v_len = xattrs[i]
+            name = strings[n_off : n_off + n_len].decode("utf-8", errors="surrogateescape")
+            val = xvals[v_off : v_off + v_len]
+            try:
+                os.setxattr(target, name, val, follow_symlinks=False)
+            except (OSError, AttributeError):
+                pass
     try:
-        os.utime(dst, ns=(mtime_ns, mtime_ns), follow_symlinks=False)
-    except (OSError, NotImplementedError):
+        os.utime(target, ns=(mtime_ns, mtime_ns), dir_fd=dir_fd, follow_symlinks=False)
+    except (OSError, NotImplementedError, ValueError):
         pass
 
 
-def _unpack_with_fetcher(toc: dict[str, object], target_dir: str, needed_chunks_fn) -> None:
-    inodes: list[tuple[int, ...]] = toc["inodes"]  # type: ignore[assignment]
-    dentries: list[tuple[int, ...]] = toc["dentries"]  # type: ignore[assignment]
-    xattrs: list[tuple[int, ...]] = toc["xattrs"]  # type: ignore[assignment]
-    extents: list[tuple[int, ...]] = toc["extents"]  # type: ignore[assignment]
-    chunks: list[tuple[int, int, int, int, int]] = toc["chunks"]  # type: ignore[assignment]
-    strings: bytes = toc["strings"]  # type: ignore[assignment]
-    xvals: bytes = toc["xattrValues"]  # type: ignore[assignment]
+class _DictChunkReader:
+    def __init__(self, chunk_map: dict[int, bytes]) -> None:
+        self._map = chunk_map
 
-    os.makedirs(target_dir, exist_ok=True)
-    needed_chunk_ids: set[int] = set()
+    def get(self, cid: int) -> bytes:
+        return self._map[cid]
+
+    def close(self) -> None:
+        self._map.clear()
+
+
+class _FileChunkReader:
+    def __init__(
+        self,
+        src_path: str,
+        chunks: list[tuple[int, int, int, int, int]],
+        verify_crc: bool,
+        *,
+        max_cache_bytes: int = DEFAULT_UNPACK_CACHE_BYTES,
+    ) -> None:
+        self._f = open(src_path, "rb")
+        self._chunks = chunks
+        self._verify_crc = verify_crc
+        self._max_cache_bytes = max(1, int(max_cache_bytes))
+        self._lru: OrderedDict[int, bytes] = OrderedDict()
+        self._cache_bytes = 0
+
+    def get(self, cid: int) -> bytes:
+        hit = self._lru.get(cid)
+        if hit is not None:
+            self._lru.move_to_end(cid)
+            return hit
+        desc = self._chunks[cid]
+        self._f.seek(desc[0])
+        comp = self._f.read(desc[1])
+        raw = _decode_chunk(comp, desc, self._verify_crc)
+        self._insert(cid, raw)
+        return raw
+
+    def _insert(self, cid: int, raw: bytes) -> None:
+        if cid in self._lru:
+            self._lru.move_to_end(cid)
+            return
+        rlen = len(raw)
+        while self._lru and (self._cache_bytes + rlen > self._max_cache_bytes):
+            _old_k, old_v = self._lru.popitem(last=False)
+            self._cache_bytes -= len(old_v)
+        self._lru[cid] = raw
+        self._cache_bytes += rlen
+
+    def close(self) -> None:
+        try:
+            self._f.close()
+        finally:
+            self._lru.clear()
+            self._cache_bytes = 0
+
+
+class _UrlChunkReader:
+    def __init__(
+        self,
+        url: str,
+        chunks: list[tuple[int, int, int, int, int]],
+        needed_ids: list[int],
+        verify_crc: bool,
+        *,
+        headers: dict[str, str] | None = None,
+        workers: int = 4,
+        timeout: float = 30.0,
+        max_cache_bytes: int = DEFAULT_UNPACK_CACHE_BYTES,
+    ) -> None:
+        self._url = url
+        self._chunks = chunks
+        self._verify_crc = verify_crc
+        self._headers = headers
+        self._timeout = timeout
+        self._max_cache_bytes = max(1, int(max_cache_bytes))
+        self._lru: OrderedDict[int, bytes] = OrderedDict()
+        self._cache_bytes = 0
+        self._spans: list[tuple[int, int, list[int]]] = []
+        self._chunk_to_span: dict[int, int] = {}
+        self._high_water_span = 0
+        self._pending: dict[int, Future[list[tuple[int, bytes]]]] = {}
+        self._workers = max(1, min(8, int(workers)))
+
+        if needed_ids:
+            cur_ids: list[int] = [needed_ids[0]]
+            span_start = chunks[needed_ids[0]][0]
+            span_end = span_start + chunks[needed_ids[0]][1]
+            for cid in needed_ids[1:]:
+                foff, csz, _, _, _ = chunks[cid]
+                if foff == span_end and (foff + csz - span_start) <= DEFAULT_COALESCE_BYTES:
+                    cur_ids.append(cid)
+                    span_end = foff + csz
+                else:
+                    s_idx = len(self._spans)
+                    self._spans.append((span_start, span_end - 1, cur_ids))
+                    for item in cur_ids:
+                        self._chunk_to_span[item] = s_idx
+                    cur_ids = [cid]
+                    span_start = foff
+                    span_end = foff + csz
+            s_idx = len(self._spans)
+            self._spans.append((span_start, span_end - 1, cur_ids))
+            for item in cur_ids:
+                self._chunk_to_span[item] = s_idx
+
+        max_w = max(1, min(self._workers, max(1, len(self._spans))))
+        self._pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=max_w, thread_name_prefix="sbximg-get")
+            if max_w > 1 and len(self._spans) > 1
+            else None
+        )
+
+    def _fetch_span(self, s: int, e: int, ids: list[int]) -> list[tuple[int, bytes]]:
+        body, r_start, _ = _http_range_get(self._url, f"bytes={s}-{e}", headers=self._headers, timeout=self._timeout)
+        expected = e - s + 1
+        if r_start != s:
+            if r_start == 0 and len(body) >= s + expected:
+                body = body[s : s + expected]
+            else:
+                raise RuntimeError(f"range start mismatch for {s}-{e}: got {r_start}")
+        if len(body) != expected:
+            raise RuntimeError(f"short coalesced range {s}-{e}: got {len(body)}, expected {expected}")
+        decoded: list[tuple[int, bytes]] = []
+        for cid in ids:
+            desc = self._chunks[cid]
+            rel = desc[0] - s
+            decoded.append((cid, _decode_chunk(body[rel : rel + desc[1]], desc, self._verify_crc)))
+        return decoded
+
+    def _store_items(self, items: list[tuple[int, bytes]], keep_last: int | None = None) -> None:
+        for cid, raw in items:
+            if cid in self._lru:
+                self._lru.move_to_end(cid)
+                continue
+            rlen = len(raw)
+            while self._lru and (self._cache_bytes + rlen > self._max_cache_bytes):
+                if keep_last is not None and len(self._lru) == 1 and keep_last in self._lru:
+                    break
+                _old_k, old_v = self._lru.popitem(last=False)
+                self._cache_bytes -= len(old_v)
+            self._lru[cid] = raw
+            self._cache_bytes += rlen
+        if keep_last is not None and keep_last in self._lru:
+            self._lru.move_to_end(keep_last)
+
+    def _harvest_done(self) -> None:
+        done_keys = [k for k, fut in self._pending.items() if fut.done()]
+        for k in done_keys:
+            res = self._pending.pop(k).result()
+            self._store_items(res)
+
+    def _schedule_lookahead(self, from_span: int) -> None:
+        if self._pool is None:
+            return
+        max_inflight = self._workers
+        cand = from_span + 1
+        while len(self._pending) < max_inflight and cand < len(self._spans):
+            if cand not in self._pending:
+                first_cid = self._spans[cand][2][0]
+                if first_cid not in self._lru:
+                    self._pending[cand] = self._pool.submit(self._fetch_span, *self._spans[cand])
+            cand += 1
+
+    def get(self, cid: int) -> bytes:
+        hit = self._lru.get(cid)
+        if hit is not None:
+            self._lru.move_to_end(cid)
+            return hit
+
+        self._harvest_done()
+        hit = self._lru.get(cid)
+        if hit is not None:
+            self._lru.move_to_end(cid)
+            return hit
+
+        s_idx = self._chunk_to_span[cid]
+        if s_idx in self._pending:
+            self._schedule_lookahead(s_idx)
+            res = self._pending.pop(s_idx).result()
+            self._store_items(res, keep_last=cid)
+            return self._lru[cid]
+
+        if s_idx < self._high_water_span:
+            desc = self._chunks[cid]
+            res = self._fetch_span(desc[0], desc[0] + desc[1] - 1, [cid])
+            self._store_items(res, keep_last=cid)
+            return self._lru[cid]
+
+        self._high_water_span = max(self._high_water_span, s_idx + 1)
+        if self._pool is not None:
+            self._pending[s_idx] = self._pool.submit(self._fetch_span, *self._spans[s_idx])
+            self._schedule_lookahead(s_idx)
+            res = self._pending.pop(s_idx).result()
+        else:
+            res = self._fetch_span(*self._spans[s_idx])
+        self._store_items(res, keep_last=cid)
+        return self._lru[cid]
+
+    def close(self) -> None:
+        try:
+            for fut in self._pending.values():
+                fut.cancel()
+            self._pending.clear()
+        finally:
+            if self._pool is not None:
+                self._pool.shutdown(wait=True)
+                self._pool = None
+            self._lru.clear()
+            self._cache_bytes = 0
+
+
+def _collect_needed_chunk_ids(toc: dict[str, object]) -> list[int]:
+    inodes: list[tuple[int, ...]] = toc["inodes"]  # type: ignore[assignment]
+    extents: list[tuple[int, ...]] = toc["extents"]  # type: ignore[assignment]
+    needed: set[int] = set()
     for rec in inodes:
         if stat.S_ISREG(rec[2]):
             fc, cc = rec[7], rec[8]
             for i in range(fc, fc + cc):
                 cidx = extents[i][0]
                 if cidx != CHUNK_IDX_ZERO:
-                    needed_chunk_ids.add(cidx)
+                    needed.add(cidx)
+    return sorted(needed)
 
-    chunk_cache: dict[int, bytes] = needed_chunks_fn(sorted(needed_chunk_ids))
 
-    # Depth-first traversal creating dirs, hardlink targets, files, symlinks, and specials;
-    # directory perms/mtimes/xattrs applied bottom-up after populating children.
-    created_paths: dict[int, str] = {}
-    dir_meta_queue: list[tuple[str, tuple[int, ...]]] = []
+def _dir_open_flags() -> int:
+    return os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
-    def safe_child_path(parent_dir: str, name_b: bytes) -> str:
+
+def _rmtree_dir_fd(parent_fd: int, name: str) -> None:
+    dflags = _dir_open_flags()
+    stack: list[tuple[int, str, int, list[tuple[str, bool]] | None]] = []
+    dfd = os.open(name, dflags, dir_fd=parent_fd)
+    stack.append((parent_fd, name, dfd, None))
+    while stack:
+        pfd, dname, cur_fd, entries = stack[-1]
+        if entries is None:
+            items: list[tuple[str, bool]] = []
+            with os.scandir(cur_fd) as it:
+                for ent in it:
+                    if ent.name in (".", ".."):
+                        continue
+                    items.append((ent.name, ent.is_dir(follow_symlinks=False)))
+            stack[-1] = (pfd, dname, cur_fd, items)
+            continue
+        if entries:
+            ename, is_dir = entries.pop()
+            if is_dir:
+                sub_fd = os.open(ename, dflags, dir_fd=cur_fd)
+                stack.append((cur_fd, ename, sub_fd, None))
+            else:
+                os.unlink(ename, dir_fd=cur_fd)
+            continue
+        os.close(cur_fd)
+        stack.pop()
+        os.rmdir(dname, dir_fd=pfd)
+
+
+def _remove_existing_at(parent_fd: int, name: str) -> None:
+    try:
+        os.unlink(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    except (IsADirectoryError, PermissionError, OSError) as exc:
+        if isinstance(exc, FileNotFoundError):
+            return
+        # On Linux EISDIR/EPERM and on macOS EPERM indicate a directory; confirm via O_DIRECTORY | O_NOFOLLOW.
+        try:
+            _rmtree_dir_fd(parent_fd, name)
+        except (NotADirectoryError, OSError) as r_exc:
+            if r_exc.errno == errno.ENOENT:
+                return
+            raise exc
+
+
+def _open_or_mkdir_dir_fd(parent_fd: int, name: str) -> int:
+    dflags = _dir_open_flags()
+    try:
+        return os.open(name, dflags, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+            _remove_existing_at(parent_fd, name)
+            os.mkdir(name, 0o755, dir_fd=parent_fd)
+            return os.open(name, dflags, dir_fd=parent_fd)
+        if exc.errno == errno.ENOENT:
+            try:
+                os.mkdir(name, 0o755, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+            return os.open(name, dflags, dir_fd=parent_fd)
+        raise
+
+
+def _write_all_fd(fd: int, buf: memoryview | bytes) -> None:
+    view = memoryview(buf)
+    off = 0
+    total = len(view)
+    while off < total:
+        n = os.write(fd, view[off:])
+        if n <= 0:
+            raise OSError("short write to unpacked file")
+        off += n
+
+
+def _unpack_with_fetcher(toc: dict[str, object], target_dir: str, chunk_provider) -> None:
+    inodes: list[tuple[int, ...]] = toc["inodes"]  # type: ignore[assignment]
+    dentries: list[tuple[int, ...]] = toc["dentries"]  # type: ignore[assignment]
+    xattrs: list[tuple[int, int, int, int, int]] = toc["xattrs"]  # type: ignore[assignment]
+    extents: list[tuple[int, ...]] = toc["extents"]  # type: ignore[assignment]
+    strings: bytes = toc["strings"]  # type: ignore[assignment]
+    xvals: bytes = toc["xattrValues"]  # type: ignore[assignment]
+
+    if hasattr(chunk_provider, "get"):
+        reader = chunk_provider
+    else:
+        needed = _collect_needed_chunk_ids(toc)
+        reader = _DictChunkReader(chunk_provider(needed))
+
+    os.makedirs(target_dir, exist_ok=True)
+    dflags = _dir_open_flags()
+    root_fd = os.open(target_dir, dflags)
+
+    # Iterative DFS traversal anchored on root_fd with dir_fd + O_NOFOLLOW so symlinks inside
+    # pre-existing or unpacked directories can never redirect extraction outside target_dir.
+    created_rel: dict[int, tuple[str, ...]] = {}
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    reg_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+
+    def safe_child_name(name_b: bytes) -> str:
         name = name_b.decode("utf-8", errors="surrogateescape")
         if not name or name in (".", "..") or "/" in name or "\x00" in name:
             raise ValueError(f"unsafe dentry name in SBXIMG1: {name!r}")
-        return os.path.join(parent_dir, name)
+        return name
 
-    def extract_dir(ino: int, dst_dir: str) -> None:
-        rec = inodes[ino - 1]
-        dir_meta_queue.append((dst_dir, rec))
-        fc, cc = rec[7], rec[8]
-        for idx in range(fc, fc + cc):
-            c_ino, n_off, n_len, _dt, _res, _nh = dentries[idx]
-            name_b = strings[n_off : n_off + n_len]
-            dst = safe_child_path(dst_dir, name_b)
+    def open_rel_parent_fd(parts: tuple[str, ...]) -> tuple[int, str]:
+        cur_fd = os.dup(root_fd)
+        try:
+            for seg in parts[:-1]:
+                nxt = os.open(seg, dflags, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = nxt
+            return cur_fd, parts[-1]
+        except Exception:
+            os.close(cur_fd)
+            raise
+
+    stack: list[list[object]] = []
+    try:
+        # Stack frame: [dir_fd, dir_ino, next_dentry_idx, end_dentry_idx, rel_parts]
+        root_rec = inodes[0]
+        stack.append([root_fd, 1, root_rec[7], root_rec[7] + root_rec[8], ()])
+
+        while stack:
+            frame = stack[-1]
+            cur_fd = frame[0]  # type: ignore[assignment]
+            dir_ino = frame[1]  # type: ignore[assignment]
+            idx = frame[2]  # type: ignore[assignment]
+            end_idx = frame[3]  # type: ignore[assignment]
+            rel_parts = frame[4]  # type: ignore[assignment]
+
+            if idx >= end_idx:  # type: ignore[operator]
+                dir_rec = inodes[dir_ino - 1]  # type: ignore[operator]
+                _apply_meta_and_xattrs_fd(cur_fd, dir_rec, xattrs, strings, xvals)  # type: ignore[arg-type]
+                if cur_fd != root_fd:
+                    os.close(cur_fd)  # type: ignore[arg-type]
+                stack.pop()
+                continue
+
+            frame[2] = idx + 1  # type: ignore[operator]
+            c_ino, n_off, n_len, _dt, _res, _nh = dentries[idx]  # type: ignore[index]
+            name = safe_child_name(strings[n_off : n_off + n_len])
             c_rec = inodes[c_ino - 1]
             c_mode = c_rec[2]
 
             if stat.S_ISDIR(c_mode):
-                os.makedirs(dst, exist_ok=True)
-                os.chmod(dst, 0o755)
-                extract_dir(c_ino, dst)
+                sub_fd = _open_or_mkdir_dir_fd(cur_fd, name)  # type: ignore[arg-type]
+                try:
+                    os.fchmod(sub_fd, 0o755)
+                except OSError:
+                    pass
+                stack.append([sub_fd, c_ino, c_rec[7], c_rec[7] + c_rec[8], (*rel_parts, name)])  # type: ignore[misc]
                 continue
 
-            if c_ino in created_paths:
-                if os.path.lexists(dst):
-                    os.unlink(dst)
-                os.link(created_paths[c_ino], dst)
+            if c_ino in created_rel:
+                _remove_existing_at(cur_fd, name)  # type: ignore[arg-type]
+                src_pfd, src_name = open_rel_parent_fd(created_rel[c_ino])
+                try:
+                    os.link(src_name, name, src_dir_fd=src_pfd, dst_dir_fd=cur_fd)  # type: ignore[arg-type]
+                finally:
+                    os.close(src_pfd)
                 continue
 
-            if os.path.lexists(dst):
-                if os.path.isdir(dst) and not os.path.islink(dst):
-                    shutil.rmtree(dst)
-                else:
-                    os.unlink(dst)
+            _remove_existing_at(cur_fd, name)  # type: ignore[arg-type]
 
             if stat.S_ISLNK(c_mode):
                 t_off, t_len = c_rec[7], c_rec[8]
                 target_b = strings[t_off : t_off + t_len]
-                os.symlink(target_b.decode("utf-8", errors="surrogateescape"), dst)
-                _apply_meta_and_xattrs(dst, c_rec, xattrs, strings, xvals, is_symlink=True)
+                os.symlink(target_b.decode("utf-8", errors="surrogateescape"), name, dir_fd=cur_fd)  # type: ignore[arg-type]
+                _apply_meta_and_xattrs_fd(name, c_rec, xattrs, strings, xvals, dir_fd=cur_fd, is_symlink=True)  # type: ignore[arg-type]
             elif stat.S_ISREG(c_mode):
                 e_fc, e_cc = c_rec[7], c_rec[8]
-                with open(dst, "wb") as out:
+                out_fd = os.open(name, reg_flags, 0o600, dir_fd=cur_fd)  # type: ignore[arg-type]
+                try:
+                    total_written = 0
+                    saw_zero_tail = False
                     for e_idx in range(e_fc, e_fc + e_cc):
                         cidx, in_off, length, _ = extents[e_idx]
                         if cidx == CHUNK_IDX_ZERO:
-                            out.write(b"\x00" * length)
+                            if length > 0:
+                                os.lseek(out_fd, length, os.SEEK_CUR)
+                                total_written += length
+                                saw_zero_tail = True
                         else:
-                            chunk_raw = chunk_cache[cidx]
-                            out.write(chunk_raw[in_off : in_off + length])
-                _apply_meta_and_xattrs(dst, c_rec, xattrs, strings, xvals)
+                            chunk_raw = reader.get(cidx)
+                            _write_all_fd(out_fd, memoryview(chunk_raw)[in_off : in_off + length])
+                            total_written += length
+                            saw_zero_tail = False
+                    if saw_zero_tail and total_written > 0:
+                        os.ftruncate(out_fd, total_written)
+                    _apply_meta_and_xattrs_fd(out_fd, c_rec, xattrs, strings, xvals)
+                finally:
+                    os.close(out_fd)
             elif stat.S_ISFIFO(c_mode):
-                os.mkfifo(dst, stat.S_IMODE(c_mode))
-                _apply_meta_and_xattrs(dst, c_rec, xattrs, strings, xvals)
+                os.mkfifo(name, stat.S_IMODE(c_mode), dir_fd=cur_fd)  # type: ignore[arg-type]
+                _apply_meta_and_xattrs_fd(name, c_rec, xattrs, strings, xvals, dir_fd=cur_fd)  # type: ignore[arg-type]
             elif stat.S_ISCHR(c_mode) or stat.S_ISBLK(c_mode):
                 native_rdev = decode_portable_rdev(c_rec[6])
-                os.mknod(dst, c_mode, native_rdev)
-                _apply_meta_and_xattrs(dst, c_rec, xattrs, strings, xvals)
+                os.mknod(name, c_mode, native_rdev, dir_fd=cur_fd)  # type: ignore[arg-type]
+                _apply_meta_and_xattrs_fd(name, c_rec, xattrs, strings, xvals, dir_fd=cur_fd)  # type: ignore[arg-type]
 
-            created_paths[c_ino] = dst
-
-    extract_dir(1, target_dir)
-    for dpath, drec in reversed(dir_meta_queue):
-        _apply_meta_and_xattrs(dpath, drec, xattrs, strings, xvals)
+            created_rel[c_ino] = (*rel_parts, name)  # type: ignore[misc]
+    finally:
+        for frame in stack:
+            cfd = frame[0]
+            if isinstance(cfd, int) and cfd != root_fd:
+                try:
+                    os.close(cfd)
+                except OSError:
+                    pass
+        try:
+            os.close(root_fd)
+        except OSError:
+            pass
+        if hasattr(reader, "close"):
+            reader.close()
 
 
 def unpack_file(src_path: str, target_dir: str) -> dict[str, int]:
     toc, file_size = read_toc_from_file(src_path)
     chunks: list[tuple[int, int, int, int, int]] = toc["chunks"]  # type: ignore[assignment]
     verify_crc = bool(int(toc["flags"]) & FLAG_CHUNK_CRC32)  # type: ignore[arg-type]
-
-    def load_chunks(chunk_ids: list[int]) -> dict[int, bytes]:
-        out: dict[int, bytes] = {}
-        with open(src_path, "rb") as f:
-            for cid in chunk_ids:
-                desc = chunks[cid]
-                f.seek(desc[0])
-                out[cid] = _decode_chunk(f.read(desc[1]), desc, verify_crc)
-        return out
-
-    _unpack_with_fetcher(toc, target_dir, load_chunks)
+    reader = _FileChunkReader(src_path, chunks, verify_crc)
+    _unpack_with_fetcher(toc, target_dir, reader)
     return _toc_summary(toc, file_size)
 
 
@@ -1175,48 +1693,17 @@ def unpack_url(
     toc, file_size = read_toc_from_url(url, toc_hint_bytes=toc_hint_bytes, headers=headers, timeout=timeout)
     chunks: list[tuple[int, int, int, int, int]] = toc["chunks"]  # type: ignore[assignment]
     verify_crc = bool(int(toc["flags"]) & FLAG_CHUNK_CRC32)  # type: ignore[arg-type]
-
-    def load_chunks(chunk_ids: list[int]) -> dict[int, bytes]:
-        if not chunk_ids:
-            return {}
-        spans: list[tuple[int, int, list[int]]] = []
-        cur_ids: list[int] = [chunk_ids[0]]
-        span_start = chunks[chunk_ids[0]][0]
-        span_end = span_start + chunks[chunk_ids[0]][1]
-        for cid in chunk_ids[1:]:
-            foff, csz, _, _, _ = chunks[cid]
-            if foff == span_end and (foff + csz - span_start) <= DEFAULT_COALESCE_BYTES:
-                cur_ids.append(cid)
-                span_end = foff + csz
-            else:
-                spans.append((span_start, span_end - 1, cur_ids))
-                cur_ids = [cid]
-                span_start = foff
-                span_end = foff + csz
-        spans.append((span_start, span_end - 1, cur_ids))
-
-        out: dict[int, bytes] = {}
-
-        def fetch_span(span: tuple[int, int, list[int]]) -> list[tuple[int, bytes]]:
-            s, e, ids = span
-            body, _, _ = _http_range_get(url, f"bytes={s}-{e}", headers=headers, timeout=timeout)
-            expected = e - s + 1
-            if len(body) != expected:
-                raise RuntimeError(f"short coalesced range {s}-{e}: got {len(body)}, expected {expected}")
-            decoded: list[tuple[int, bytes]] = []
-            for cid in ids:
-                desc = chunks[cid]
-                rel = desc[0] - s
-                decoded.append((cid, _decode_chunk(body[rel : rel + desc[1]], desc, verify_crc)))
-            return decoded
-
-        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(spans))), thread_name_prefix="sbximg-get") as pool:
-            for res in pool.map(fetch_span, spans):
-                for cid, raw in res:
-                    out[cid] = raw
-        return out
-
-    _unpack_with_fetcher(toc, target_dir, load_chunks)
+    needed_ids = _collect_needed_chunk_ids(toc)
+    reader = _UrlChunkReader(
+        url,
+        chunks,
+        needed_ids,
+        verify_crc,
+        headers=headers,
+        workers=workers,
+        timeout=timeout,
+    )
+    _unpack_with_fetcher(toc, target_dir, reader)
     return _toc_summary(toc, file_size)
 
 

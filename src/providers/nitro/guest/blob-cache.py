@@ -188,6 +188,10 @@ class _OriginRangeUnsatisfiable(Exception):
         self.total_size = total_size
 
 
+class _OriginETagMismatch(Exception):
+    pass
+
+
 def resolve_origin_url(
     url: str,
     *,
@@ -320,6 +324,7 @@ class _SparseBlob:
         total_size: int,
         window_size: int,
         *,
+        fd: int = -1,
         bitmap: bytearray | None = None,
         tail_cached_from: int | None = None,
         etag: str = "",
@@ -338,6 +343,9 @@ class _SparseBlob:
             self.bitmap = bytearray(bmap_len)
         self.tail_cached_from = self.total_size if tail_cached_from is None else max(0, min(self.total_size, int(tail_cached_from)))
         self.etag = etag
+        self.fd = fd
+        self.superseded = False
+        self.unlinked = False
         self.lock = threading.Lock()
         self.inflight_windows: dict[int, _WindowFlight] = {}
         self.active_ops = 0
@@ -345,6 +353,15 @@ class _SparseBlob:
         self.present_windows = 0
         self.cached_bytes = 0
         self._recompute_counts()
+
+    def close_fd(self) -> None:
+        fd = self.fd
+        if fd >= 0:
+            self.fd = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def _window_bounds(self, idx: int) -> tuple[int, int]:
         ws = idx * self.window_size
@@ -651,6 +668,7 @@ class BlobStore:
         self._last_utime: dict[str, float] = {}
         self._total_bytes = 0
         self._reserved_bytes = 0
+        self._etags: dict[str, str] = {}
         self._inflight: dict[str, _InflightFetch] = {}
         self._warm_inflight: dict[str, _InflightFetch] = {}
         self._warm_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="blob-warm")
@@ -970,6 +988,7 @@ class BlobStore:
                     etag = str(meta.get("etag") or "")
                     if not os.path.isfile(dpath) or st.st_size != total_size or total_size <= 0:
                         raise ValueError("stale sparse file size")
+                    fd = os.open(dpath, os.O_RDWR)
                     entry = _SparseBlob(
                         digest,
                         key,
@@ -977,6 +996,7 @@ class BlobStore:
                         mpath,
                         total_size,
                         window_size,
+                        fd=fd,
                         bitmap=bytearray(bitmap_raw),
                         tail_cached_from=tail_from,
                         etag=etag,
@@ -1059,6 +1079,7 @@ class BlobStore:
             self._lru.pop(digest, None)
             self._lru_seq.pop(digest, None)
             self._last_utime.pop(digest, None)
+            self._etags.pop(digest, None)
             self._total_bytes = max(0, self._total_bytes - size)
             try:
                 os.unlink(path)
@@ -1070,13 +1091,27 @@ class BlobStore:
             self._sparse.pop(digest, None)
             self._sparse_seq.pop(digest, None)
             self._total_bytes = max(0, self._total_bytes - size)
-            self._unlink_sparse_files(sp.data_path, sp.meta_path)
+            sp.superseded = True
+            sp.close_fd()
+            if not sp.unlinked:
+                sp.unlinked = True
+                self._unlink_sparse_files(sp.data_path, sp.meta_path)
 
     def reserve_space(self, needed_bytes: int) -> int:
         if needed_bytes <= 0:
             return 0
         with self._lock:
             self._evict_locked(reserve=needed_bytes)
+            self._reserved_bytes += needed_bytes
+            return needed_bytes
+
+    def reserve_sparse_space(self, needed_bytes: int) -> int:
+        if needed_bytes <= 0:
+            return 0
+        with self._lock:
+            self._evict_locked(reserve=needed_bytes)
+            if self._total_bytes + self._reserved_bytes + needed_bytes > self.max_bytes:
+                raise InsufficientStorageError("cache full: pinned blobs cannot be evicted")
             self._reserved_bytes += needed_bytes
             return needed_bytes
 
@@ -1087,20 +1122,31 @@ class BlobStore:
             self._reserved_bytes = max(0, self._reserved_bytes - reserved_bytes)
 
     def evict_for_enospc(self, min_bytes: int = STREAM_CHUNK) -> bool:
-        to_evict: list[tuple[str, str, int]] = []
+        to_evict_lru: list[tuple[str, str, int]] = []
+        to_evict_sparse: list[tuple[str, _SparseBlob, int]] = []
         freed = 0
         with self._lock:
             self._expire_stale_pending_s3_locked()
             for digest, (path, size) in self._lru.items():
                 if self._pins.get(digest):
                     continue
-                to_evict.append((digest, path, size))
+                to_evict_lru.append((digest, path, size))
                 freed += size
                 if freed >= min_bytes:
                     break
-            for digest, path, size in to_evict:
+            if freed < min_bytes:
+                for digest, sp in self._sparse.items():
+                    if sp.active_ops != 0 or self._pins.get(digest):
+                        continue
+                    to_evict_sparse.append((digest, sp, sp.cached_bytes))
+                    freed += sp.cached_bytes
+                    if freed >= min_bytes:
+                        break
+            for digest, path, size in to_evict_lru:
                 self._lru.pop(digest, None)
+                self._lru_seq.pop(digest, None)
                 self._last_utime.pop(digest, None)
+                self._etags.pop(digest, None)
                 self._total_bytes = max(0, self._total_bytes - size)
                 try:
                     os.unlink(path)
@@ -1108,7 +1154,16 @@ class BlobStore:
                     pass
                 except OSError as e:
                     log("cache evict error:", path, e)
-        return bool(to_evict)
+            for digest, sp, size in to_evict_sparse:
+                self._sparse.pop(digest, None)
+                self._sparse_seq.pop(digest, None)
+                self._total_bytes = max(0, self._total_bytes - size)
+                sp.superseded = True
+                sp.close_fd()
+                if not sp.unlinked:
+                    sp.unlinked = True
+                    self._unlink_sparse_files(sp.data_path, sp.meta_path)
+        return bool(to_evict_lru or to_evict_sparse)
 
     def _pinned_bytes_locked(self, kind: str) -> int:
         total = 0
@@ -1410,6 +1465,15 @@ class BlobStore:
     def new_temp_path(self) -> str:
         return os.path.join(self.tmp_dir, f"{os.urandom(16).hex()}.tmp")
 
+    def etag_for(self, key: str) -> str:
+        digest = digest_for_key(key)
+        with self._lock:
+            et = self._etags.get(digest, "")
+            if et:
+                return et
+            sp = self._sparse.get(digest)
+            return sp.etag if sp else ""
+
     def commit_temp_tracked(
         self,
         key: str,
@@ -1419,6 +1483,7 @@ class BlobStore:
         *,
         pin_kind: str | None = None,
         strict_pin_cap: bool = True,
+        etag: str = "",
     ) -> tuple[bool, int, bool]:
         """Atomically publish tmp_path for immutable key. Returns (existed, pins_gen, added_pin)."""
         digest = digest_for_key(key)
@@ -1440,13 +1505,20 @@ class BlobStore:
                 self._access_seq += 1
                 self._lru.move_to_end(digest)
                 self._lru_seq[digest] = self._access_seq
+                if etag:
+                    self._etags[digest] = etag
                 existed = True
             else:
                 sp_old = self._sparse.pop(digest, None)
                 if sp_old is not None:
                     self._sparse_seq.pop(digest, None)
                     self._total_bytes = max(0, self._total_bytes - sp_old.cached_bytes)
-                    self._unlink_sparse_files(sp_old.data_path, sp_old.meta_path)
+                    sp_old.superseded = True
+                    if not sp_old.unlinked:
+                        sp_old.unlinked = True
+                        self._unlink_sparse_files(sp_old.data_path, sp_old.meta_path)
+                    if sp_old.active_ops == 0:
+                        sp_old.close_fd()
                 self._evict_locked(reserve=size)
                 if self._total_bytes + size > self.max_bytes:
                     raise InsufficientStorageError("cache full: pinned blobs cannot be evicted")
@@ -1461,6 +1533,8 @@ class BlobStore:
                     self._lru_seq[digest] = self._access_seq
                     self._total_bytes += size
                     self._last_utime[digest] = time.time()
+                    if etag:
+                        self._etags[digest] = etag
             pin_gen = self._pins_gen
             if pin_kind:
                 _, pin_gen, added_pin = self._pin_with_state_locked(digest, pin_kind, strict_cap=strict_pin_cap)
@@ -1475,6 +1549,7 @@ class BlobStore:
         *,
         pin_kind: str | None = None,
         strict_pin_cap: bool = True,
+        etag: str = "",
     ) -> bool:
         """Atomically publish tmp_path for immutable key. Returns True if already existed."""
         return self.commit_temp_tracked(
@@ -1484,6 +1559,7 @@ class BlobStore:
             reserved,
             pin_kind=pin_kind,
             strict_pin_cap=strict_pin_cap,
+            etag=etag,
         )[0]
 
     def _download_peer_to_temp(
@@ -1493,6 +1569,7 @@ class BlobStore:
         *,
         connect_timeout: float = PEER_CONNECT_TIMEOUT,
         read_timeout: float = PEER_READ_TIMEOUT,
+        etag_box: list[str] | None = None,
     ) -> int | None:
         """Try fetching a cached blob from an intra-AZ peer blob-cache. Returns size or None on miss/error."""
         parsed = urllib.parse.urlsplit(peer_url)
@@ -1513,6 +1590,8 @@ class BlobStore:
                 resp.read(256)
                 log("peer miss:", parsed.netloc, parsed.path, f"status={resp.status}")
                 return None
+            if etag_box is not None:
+                etag_box[0] = (resp.getheader("ETag") or "").strip()
             size, expected_len = _stream_resp_to_file(resp, tmp_path, self.max_bytes)
             if size == 0:
                 log("peer miss:", parsed.netloc, parsed.path, "empty body")
@@ -1540,6 +1619,7 @@ class BlobStore:
         timeout: float = WARM_TIMEOUT,
         pinned_ip: str | None = None,
         reserved_box: list[int] | None = None,
+        etag_box: list[str] | None = None,
     ) -> int:
         """Download `url` to `tmp_path`, streaming chunk 0 directly with retry and parallel ranged GETs."""
         if pinned_ip is None:
@@ -1604,6 +1684,8 @@ class BlobStore:
                         raise TimeoutError(f"short first range {r_start}-{r_end}: got {first_written}, expected {expected_first}")
                     break
                 if resp.status == 200:
+                    if etag_box is not None:
+                        etag_box[0] = (resp.getheader("ETag") or "").strip()
                     cl_raw = resp.getheader("Content-Length")
                     expected_len: int | None = None
                     if cl_raw is not None:
@@ -1665,6 +1747,8 @@ class BlobStore:
                 raise last_err
 
         assert first_status == 206
+        if etag_box is not None and etag0:
+            etag_box[0] = etag0
         if r_end + 1 >= total:
             return total
 
@@ -1764,8 +1848,9 @@ class BlobStore:
                 return
             tmp_path = self.new_temp_path()
             fetched_size: int | None = None
+            etag_box = [""]
             if peer_url:
-                fetched_size = self._download_peer_to_temp(peer_url, tmp_path)
+                fetched_size = self._download_peer_to_temp(peer_url, tmp_path, etag_box=etag_box)
                 if fetched_size is not None:
                     size = fetched_size
                     source = "peer"
@@ -1785,11 +1870,12 @@ class BlobStore:
                     timeout=timeout,
                     pinned_ip=pinned_ip,
                     reserved_box=reserved_box,
+                    etag_box=etag_box,
                 )
                 source = "origin"
             reserved = reserved_box[0]
             reserved_box[0] = 0
-            self.commit_temp(key, tmp_path, size, reserved=reserved, pin_kind=flight.pin_kind, strict_pin_cap=False)
+            self.commit_temp(key, tmp_path, size, reserved=reserved, pin_kind=flight.pin_kind, strict_pin_cap=False, etag=etag_box[0])
             flight.ok = True
             flight.status = 200
             flight.size = size
@@ -1933,21 +2019,6 @@ class BlobStore:
             raise
         return "warming"
 
-        if not self._warm_pool._shutdown:
-            pass
-        self._warm_pool.shutdown(wait=False)
-        with self._lock:
-            dirty_sparse = [sp for sp in self._sparse.values() if sp.dirty_writes > 0]
-        for sp in dirty_sparse:
-            self._save_sparse_meta(sp)
-        with self._pins_cond:
-            self._pins_stop = True
-            self._pins_cond.notify_all()
-        t = self._pins_thread
-        if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=5.0)
-        self.flush_pins_sync()
-
     # ---------------------------------------------------------------- Sparse Block-Cached Range Proxy
 
     @staticmethod
@@ -1972,39 +2043,63 @@ class BlobStore:
         else:
             self._sparse[digest] = entry
 
-    def _maybe_promote_sparse(self, entry: _SparseBlob) -> bool:
-        with entry.lock:
-            if not entry.is_complete():
-                return False
-            self._save_sparse_meta(entry)
+    def _promote_sparse_locked(self, entry: _SparseBlob) -> bool:
+        """Promote a complete idle _SparseBlob into self._lru. Caller holds self._lock and entry.lock."""
         digest = entry.digest
         dst = self._dst_path(digest)
-        with self._lock:
-            cur = self._sparse.get(digest)
-            if cur is not entry:
+        existed = digest in self._lru or os.path.isfile(dst)
+        if not existed:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            try:
+                os.link(entry.data_path, dst)
+            except FileExistsError:
+                existed = True
+            except OSError as e:
+                log("sparse promote link error:", dst, e)
                 return False
-            existed = digest in self._lru or os.path.isfile(dst)
-            if not existed:
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                try:
-                    os.link(entry.data_path, dst)
-                except FileExistsError:
-                    existed = True
-                except OSError as e:
-                    log("sparse promote link error:", dst, e)
-                    return False
-            self._sparse.pop(digest, None)
-            self._sparse_seq.pop(digest, None)
-            self._total_bytes = max(0, self._total_bytes - entry.cached_bytes)
-            if digest not in self._lru:
-                self._access_seq += 1
-                self._lru[digest] = (dst, entry.total_size)
-                self._lru_seq[digest] = self._access_seq
-                self._total_bytes += entry.total_size
-                self._last_utime[digest] = time.time()
-            self._evict_locked(reserve=0)
-        self._unlink_sparse_files(entry.data_path, entry.meta_path)
+        self._sparse.pop(digest, None)
+        self._sparse_seq.pop(digest, None)
+        self._total_bytes = max(0, self._total_bytes - entry.cached_bytes)
+        if digest not in self._lru:
+            self._access_seq += 1
+            self._lru[digest] = (dst, entry.total_size)
+            self._lru_seq[digest] = self._access_seq
+            self._total_bytes += entry.total_size
+            self._last_utime[digest] = time.time()
+        if entry.etag:
+            self._etags[digest] = entry.etag
+        entry.superseded = True
+        entry.close_fd()
+        if not entry.unlinked:
+            entry.unlinked = True
+            self._unlink_sparse_files(entry.data_path, entry.meta_path)
+        self._evict_locked(reserve=0)
         return True
+
+    def _release_sparse_entry(self, entry: _SparseBlob, *, try_promote: bool = False) -> None:
+        with self._lock:
+            entry.active_ops = max(0, entry.active_ops - 1)
+            if entry.active_ops == 0:
+                if entry.superseded:
+                    entry.close_fd()
+                    if not entry.unlinked:
+                        entry.unlinked = True
+                        self._unlink_sparse_files(entry.data_path, entry.meta_path)
+                elif try_promote and self._sparse.get(entry.digest) is entry:
+                    with entry.lock:
+                        if entry.is_complete() and not entry.superseded:
+                            self._save_sparse_meta(entry)
+                            self._promote_sparse_locked(entry)
+
+    def _maybe_promote_sparse(self, entry: _SparseBlob) -> bool:
+        with self._lock:
+            if self._sparse.get(entry.digest) is not entry or entry.active_ops != 0 or entry.superseded:
+                return False
+            with entry.lock:
+                if not entry.is_complete() or entry.superseded:
+                    return False
+                self._save_sparse_meta(entry)
+                return self._promote_sparse_locked(entry)
 
     def open_sparse_range_if_present(
         self, key: str, range_hdr: str
@@ -2013,7 +2108,7 @@ class BlobStore:
         digest = digest_for_key(key)
         with self._lock:
             entry = self._sparse.get(digest)
-            if entry is None:
+            if entry is None or entry.superseded:
                 return None
             parsed = parse_byte_range(range_hdr, entry.total_size)
             if parsed == "unsatisfiable":
@@ -2024,9 +2119,8 @@ class BlobStore:
         start, end = parsed
         try:
             with entry.lock:
-                covered = entry.covers_range(start, end)
-            if not covered:
-                return None
+                if entry.superseded or not entry.covers_range(start, end):
+                    return None
             try:
                 f = open(entry.data_path, "rb")
             except FileNotFoundError:
@@ -2040,8 +2134,7 @@ class BlobStore:
                     self._touch_sparse_locked(digest, entry)
             return f, entry.total_size, start, end
         finally:
-            with self._lock:
-                entry.active_ops = max(0, entry.active_ops - 1)
+            self._release_sparse_entry(entry)
 
     def _http_range_once(
         self,
@@ -2053,7 +2146,9 @@ class BlobStore:
         read_timeout: float,
         expected_etag: str = "",
         allow_200: bool = True,
+        max_resp_bytes: int | None = None,
     ) -> tuple[bytes, int, int, int, str]:
+        cap_bytes = self.max_bytes if max_resp_bytes is None else min(self.max_bytes, max_resp_bytes)
         target = _url_target(parsed)
         conn = _open_origin_conn(parsed, pinned_ip, connect_timeout)
         try:
@@ -2063,7 +2158,10 @@ class BlobStore:
                     conn.sock.settimeout(read_timeout)
                 except OSError:
                     pass
-            conn.request("GET", target, headers={"Range": range_hdr})
+            req_headers = {"Range": range_hdr}
+            if expected_etag:
+                req_headers["If-Match"] = expected_etag
+            conn.request("GET", target, headers=req_headers)
             resp = conn.getresponse()
             if resp.status == 416:
                 cr = (resp.getheader("Content-Range") or "").strip()
@@ -2071,6 +2169,9 @@ class BlobStore:
                 m_star = CONTENT_RANGE_STAR_RE.match(cr)
                 total_star = int(m_star.group(1)) if m_star else 0
                 raise _OriginRangeUnsatisfiable(total_star)
+            if resp.status == 412:
+                resp.read(256)
+                raise _OriginETagMismatch("origin returned 412 Precondition Failed")
             if resp.status == 200 and not allow_200:
                 resp.read(256)
                 raise _OriginHttpError(502, "origin ignored Range header")
@@ -2079,7 +2180,7 @@ class BlobStore:
                 raise _OriginHttpError(404 if resp.status == 404 else 502, f"origin HTTP {resp.status}: {body}")
             resp_etag = (resp.getheader("ETag") or "").strip()
             if expected_etag and resp_etag and resp_etag != expected_etag:
-                raise _OriginHttpError(502, "origin ETag changed during sparse fetch")
+                raise _OriginETagMismatch("origin ETag changed during sparse fetch")
             if resp.status == 206:
                 cr = (resp.getheader("Content-Range") or "").strip()
                 m = CONTENT_RANGE_RE.match(cr)
@@ -2091,6 +2192,8 @@ class BlobStore:
                 if total > self.max_bytes:
                     raise PayloadTooLargeError("blob exceeds max_bytes")
                 expected_len = re_end - rs + 1
+                if expected_len > cap_bytes:
+                    raise _OriginHttpError(502, f"upstream range {rs}-{re_end} exceeds buffer cap {cap_bytes}")
                 chunks: list[bytes] = []
                 got = 0
                 while True:
@@ -2105,6 +2208,11 @@ class BlobStore:
                     raise TimeoutError(f"short range {rs}-{re_end}: got {got}, expected {expected_len}")
                 return b"".join(chunks), rs, re_end, total, resp_etag
             # HTTP 200 (full small object returned)
+            cl_raw = resp.getheader("Content-Length")
+            if cl_raw is not None:
+                cl_s = cl_raw.strip()
+                if DIGITS_RE.match(cl_s) and int(cl_s) > cap_bytes:
+                    raise _OriginHttpError(502, f"upstream 200 response {cl_s} exceeds sparse buffer cap {cap_bytes}")
             chunks = []
             got = 0
             while True:
@@ -2112,8 +2220,8 @@ class BlobStore:
                 if not chunk:
                     break
                 got += len(chunk)
-                if got > self.max_bytes:
-                    raise PayloadTooLargeError("blob exceeds max_bytes")
+                if got > cap_bytes:
+                    raise _OriginHttpError(502, f"upstream 200 response exceeds sparse buffer cap {cap_bytes}")
                 chunks.append(chunk)
             if got <= 0:
                 raise _OriginHttpError(502, "origin returned empty blob")
@@ -2135,6 +2243,7 @@ class BlobStore:
         expected_etag: str = "",
         allow_200_from_nonzero: bool = False,
         req_start: int = 0,
+        max_resp_bytes: int | None = None,
     ) -> tuple[bytes, int, int, int, str, str]:
         if peer_url:
             p_parsed = urllib.parse.urlsplit(peer_url)
@@ -2148,11 +2257,10 @@ class BlobStore:
                     read_timeout=min(PEER_READ_TIMEOUT, PULL_THROUGH_TIMEOUT),
                     expected_etag=expected_etag,
                     allow_200=allow_200_from_nonzero,
+                    max_resp_bytes=max_resp_bytes,
                 )
                 return data, rs, re_end, total, etag, "peer"
-            except _OriginRangeUnsatisfiable:
-                raise
-            except PayloadTooLargeError:
+            except (_OriginRangeUnsatisfiable, _OriginETagMismatch, PayloadTooLargeError):
                 raise
             except Exception as e:
                 log("peer range miss:", p_parsed.netloc, p_parsed.path, e)
@@ -2171,9 +2279,10 @@ class BlobStore:
                     read_timeout=PULL_THROUGH_TIMEOUT,
                     expected_etag=expected_etag,
                     allow_200=allow_200_from_nonzero,
+                    max_resp_bytes=max_resp_bytes,
                 )
                 return data, rs, re_end, total, etag, "origin"
-            except (_OriginRangeUnsatisfiable, PayloadTooLargeError):
+            except (_OriginRangeUnsatisfiable, _OriginETagMismatch, PayloadTooLargeError):
                 raise
             except _OriginHttpError as e:
                 if e.status in (500, 502, 503, 504) and attempt < 3:
@@ -2189,18 +2298,12 @@ class BlobStore:
                 break
         raise _OriginHttpError(502, f"origin range failed: {last_err}")
 
-    def _pwrite_sparse_file(self, data_path: str, offset: int, data: bytes, *, total_size: int | None = None) -> None:
-        parent = os.path.dirname(data_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        flags = os.O_CREAT | os.O_RDWR
-        fd = os.open(data_path, flags, 0o600)
-        try:
-            if total_size is not None:
-                os.ftruncate(fd, total_size)
-            _pwrite_all(fd, data, offset)
-        finally:
-            os.close(fd)
+    def _pwrite_sparse_entry(self, entry: _SparseBlob, offset: int, data: bytes) -> bool:
+        with entry.lock:
+            if entry.superseded or entry.fd < 0:
+                return False
+            _pwrite_all(entry.fd, data, offset, store=self)
+            return True
 
     def _init_sparse_blob(
         self,
@@ -2212,6 +2315,9 @@ class BlobStore:
         peer_url: str,
         flight: _SparseInitFlight,
     ) -> None:
+        sparse_buf_cap = max(self.sparse_coalesce_bytes, 4 * 1024 * 1024)
+        tmp_data = ""
+        pre_res = 0
         try:
             m_suf = SUFFIX_RANGE_RE.match(range_hdr.strip())
             if m_suf:
@@ -2221,7 +2327,8 @@ class BlobStore:
                     flight.unsatisfiable_total = 0
                     flight.error = "unsatisfiable range"
                     return
-                upstream_range = f"bytes=-{suffix_n}"
+                fetch_n = min(suffix_n, sparse_buf_cap)
+                upstream_range = f"bytes=-{fetch_n}"
                 allow_200 = True
                 req_start = 0
             else:
@@ -2234,18 +2341,16 @@ class BlobStore:
                 req_end = int(m_exp.group(2)) if m_exp.group(2) else None
                 w = self.sparse_window_bytes
                 ws = (req_start // w) * w
+                max_we = ws + self.sparse_coalesce_bytes - 1
                 if req_end is not None:
-                    if (req_end - req_start + 1) <= self.sparse_coalesce_bytes:
-                        we = ((req_end // w) + 1) * w - 1
-                        if we - ws + 1 > self.sparse_coalesce_bytes:
-                            we = max(req_end, ws + self.sparse_coalesce_bytes - 1)
-                    else:
-                        we = req_end
+                    we = min(max_we, max(ws + w - 1, ((req_end // w) + 1) * w - 1))
                 else:
-                    we = ws + self.sparse_coalesce_bytes - 1
+                    we = max_we
                 upstream_range = f"bytes={ws}-{we}"
                 allow_200 = req_start == 0
+                fetch_n = we - ws + 1
 
+            pre_res = self.reserve_sparse_space(min(self.max_bytes, fetch_n))
             data, rs, re_end, total_size, etag, src = self._fetch_upstream_range(
                 origin_parsed,
                 pinned_ip,
@@ -2253,9 +2358,20 @@ class BlobStore:
                 peer_url=peer_url,
                 allow_200_from_nonzero=allow_200,
                 req_start=req_start,
+                max_resp_bytes=sparse_buf_cap,
             )
             data_path, meta_path = self._sparse_paths(digest)
-            self._pwrite_sparse_file(data_path, rs, data, total_size=total_size)
+            parent = os.path.dirname(data_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_data = f"{data_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            fd = os.open(tmp_data, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            entry_fd = -1
+            try:
+                _ftruncate_retry(fd, total_size, store=self)
+                _pwrite_all(fd, data, rs, store=self)
+            finally:
+                os.close(fd)
             entry = _SparseBlob(
                 digest,
                 key,
@@ -2266,22 +2382,37 @@ class BlobStore:
                 etag=etag,
             )
             added = entry.record_written_span(rs, re_end)
-            self._save_sparse_meta(entry)
             with self._lock:
+                if pre_res > 0:
+                    self._reserved_bytes = max(0, self._reserved_bytes - pre_res)
+                    pre_res = 0
                 if digest in self._lru:
-                    self._unlink_sparse_files(data_path, meta_path)
+                    try:
+                        os.unlink(tmp_data)
+                    except OSError:
+                        pass
+                    tmp_data = ""
                     flight.ok = True
                     flight.status = 200
                     flight.source = "local"
                     return
                 existing = self._sparse.get(digest)
                 if existing is not None:
+                    try:
+                        os.unlink(tmp_data)
+                    except OSError:
+                        pass
+                    tmp_data = ""
                     flight.entry = existing
                 else:
                     self._evict_locked(reserve=added)
-                    if self._total_bytes + added > self.max_bytes:
-                        self._unlink_sparse_files(data_path, meta_path)
+                    if self._total_bytes + self._reserved_bytes + added > self.max_bytes:
                         raise InsufficientStorageError("cache full: pinned blobs cannot be evicted")
+                    os.replace(tmp_data, data_path)
+                    tmp_data = ""
+                    entry_fd = os.open(data_path, os.O_RDWR)
+                    entry.fd = entry_fd
+                    self._save_sparse_meta(entry)
                     self._touch_sparse_locked(digest, entry)
                     self._total_bytes += added
                     flight.entry = entry
@@ -2312,6 +2443,13 @@ class BlobStore:
             flight.status = 502
             flight.error = str(e)
         finally:
+            if pre_res > 0:
+                self.release_space(pre_res)
+            if tmp_data:
+                try:
+                    os.unlink(tmp_data)
+                except OSError:
+                    pass
             with self._lock:
                 if self._sparse_init.get(digest) is flight:
                     del self._sparse_init[digest]
@@ -2330,8 +2468,11 @@ class BlobStore:
         Returns `(opened_tuple_or_None, status, err_msg, source_label, unsat_total)`.
         `opened_tuple` is `(file_obj, total_size, start, end)`.
         """
+        if not self._is_range_syntax(range_hdr):
+            return None, 400, "invalid Range header", "none", 0
         digest = digest_for_key(key)
         origin_parsed = urllib.parse.urlsplit(origin_url) if origin_url else None
+        sparse_buf_cap = max(self.sparse_coalesce_bytes, 4 * 1024 * 1024)
 
         for _attempt in range(8):
             opened = self.open_for_read(key)
@@ -2351,9 +2492,10 @@ class BlobStore:
             is_init_leader = False
             with self._lock:
                 entry = self._sparse.get(digest)
-                if entry is not None:
+                if entry is not None and not entry.superseded:
                     entry.active_ops += 1
                 else:
+                    entry = None
                     init_flight = self._sparse_init.get(digest)
                     if init_flight is None:
                         init_flight = _SparseInitFlight(key)
@@ -2368,14 +2510,17 @@ class BlobStore:
                     if not init_flight.event.wait(timeout=PULL_THROUGH_TIMEOUT):
                         return None, 504, "timed out waiting for sparse blob init", "none", 0
                 if not init_flight.ok:
+                    if not is_init_leader and (
+                        init_flight.status == 416 or (init_flight.status == 404 and origin_parsed is not None)
+                    ):
+                        continue
                     return None, init_flight.status, init_flight.error, "none", int(init_flight.unsatisfiable_total or 0)
-                # Retry loop: entry (or promoted complete blob) is now in cache; check if our range is covered!
                 entry = init_flight.entry
                 init_src = init_flight.source
                 if entry is None:
                     continue
                 with self._lock:
-                    if self._sparse.get(digest) is not entry:
+                    if self._sparse.get(digest) is not entry or entry.superseded:
                         entry_active = False
                     else:
                         entry.active_ops += 1
@@ -2390,7 +2535,7 @@ class BlobStore:
                         return None, 400, "invalid Range header", "sparse", 0
                     start, end = parsed_r
                     with entry.lock:
-                        covered_now = entry.covers_range(start, end)
+                        covered_now = (not entry.superseded) and entry.covers_range(start, end)
                     if covered_now:
                         try:
                             f = open(entry.data_path, "rb")
@@ -2403,8 +2548,7 @@ class BlobStore:
                                 self._touch_sparse_locked(digest, entry)
                         return (f, entry.total_size, start, end), 200, "", init_src or "origin", 0
                 finally:
-                    with self._lock:
-                        entry.active_ops = max(0, entry.active_ops - 1)
+                    self._release_sparse_entry(entry)
                 continue
 
             # `entry` is non-None and `entry.active_ops` was incremented above.
@@ -2418,7 +2562,7 @@ class BlobStore:
 
                 hit_file = None
                 with entry.lock:
-                    if entry.covers_range(start, end):
+                    if not entry.superseded and entry.covers_range(start, end):
                         try:
                             hit_file = open(entry.data_path, "rb")
                         except FileNotFoundError:
@@ -2431,6 +2575,8 @@ class BlobStore:
                     return (hit_file, entry.total_size, start, end), 200, "", "sparse", 0
 
                 with entry.lock:
+                    if entry.superseded:
+                        continue
                     check_end = min(end, entry.tail_cached_from - 1) if entry.tail_cached_from <= end else end
                     w = entry.window_size
                     w0 = start // w
@@ -2467,66 +2613,130 @@ class BlobStore:
                     etag = entry.etag
 
                 last_src = "sparse"
-                for run_wins, wf in my_runs:
-                    ws = run_wins[0] * entry.window_size
-                    we = min(entry.total_size - 1, (run_wins[-1] + 1) * entry.window_size - 1)
-                    try:
-                        data, rs, re_end, _total, resp_etag, src = self._fetch_upstream_range(
-                            origin_parsed,
-                            pinned_ip,
-                            f"bytes={ws}-{we}",
-                            peer_url=peer_url,
-                            expected_etag=etag,
-                            allow_200_from_nonzero=(ws == 0),
-                            req_start=ws,
-                        )
-                        self._pwrite_sparse_file(entry.data_path, rs, data)
-                        with entry.lock:
-                            added = entry.record_written_span(rs, re_end)
-                            if resp_etag and not entry.etag:
-                                entry.etag = resp_etag
-                            should_save = entry.dirty_writes >= 16 or entry.is_complete()
-                            for rw in run_wins:
-                                entry.inflight_windows.pop(rw, None)
-                        if should_save:
-                            self._save_sparse_meta(entry)
-                        with self._lock:
-                            self._total_bytes += added
-                            self._sparse_window_misses += len(run_wins)
-                            if src == "peer":
-                                self._sparse_peer_hits += 1
-                            else:
-                                self._sparse_origin_hits += 1
-                            if digest in self._sparse:
-                                self._touch_sparse_locked(digest, entry)
-                            self._evict_locked(reserve=0)
-                        last_src = src
-                        wf.ok = True
-                        wf.status = 200
-                        wf.source = src
-                    except _OriginHttpError as e:
-                        with entry.lock:
-                            for rw in run_wins:
-                                entry.inflight_windows.pop(rw, None)
-                        wf.ok = False
-                        wf.status = e.status
-                        wf.error = str(e)
-                    except PayloadTooLargeError as e:
-                        with entry.lock:
-                            for rw in run_wins:
-                                entry.inflight_windows.pop(rw, None)
-                        wf.ok = False
-                        wf.status = 413
-                        wf.error = str(e)
-                    except Exception as e:
-                        with entry.lock:
-                            for rw in run_wins:
-                                entry.inflight_windows.pop(rw, None)
-                        wf.ok = False
-                        wf.status = 502
-                        wf.error = str(e)
-                    finally:
-                        wf.event.set()
+                etag_invalidated = False
+                try:
+                    for run_idx, (run_wins, wf) in enumerate(my_runs):
+                        ws = run_wins[0] * entry.window_size
+                        we = min(entry.total_size - 1, (run_wins[-1] + 1) * entry.window_size - 1)
+                        run_res = 0
+                        try:
+                            run_res = self.reserve_sparse_space(we - ws + 1)
+                            data, rs, re_end, r_total, resp_etag, src = self._fetch_upstream_range(
+                                origin_parsed,
+                                pinned_ip,
+                                f"bytes={ws}-{we}",
+                                peer_url=peer_url,
+                                expected_etag=etag,
+                                allow_200_from_nonzero=(ws == 0),
+                                req_start=ws,
+                                max_resp_bytes=sparse_buf_cap,
+                            )
+                            if r_total != entry.total_size or rs != ws or re_end != we:
+                                raise _OriginETagMismatch(
+                                    f"upstream range {rs}-{re_end}/{r_total} mismatched {ws}-{we}/{entry.total_size}"
+                                )
+                            if not self._pwrite_sparse_entry(entry, rs, data):
+                                etag_invalidated = True
+                                wf.ok = True
+                                wf.status = 200
+                                wf.event.set()
+                                break
+                            with entry.lock:
+                                added = entry.record_written_span(rs, re_end)
+                                if resp_etag and not entry.etag:
+                                    entry.etag = resp_etag
+                                    etag = resp_etag
+                                should_save = entry.dirty_writes >= 16 or entry.is_complete()
+                                for rw in run_wins:
+                                    entry.inflight_windows.pop(rw, None)
+                            if should_save:
+                                self._save_sparse_meta(entry)
+                            with self._lock:
+                                if run_res > 0:
+                                    self._reserved_bytes = max(0, self._reserved_bytes - run_res)
+                                    run_res = 0
+                                self._total_bytes += added
+                                self._sparse_window_misses += len(run_wins)
+                                if src == "peer":
+                                    self._sparse_peer_hits += 1
+                                else:
+                                    self._sparse_origin_hits += 1
+                                if digest in self._sparse:
+                                    self._touch_sparse_locked(digest, entry)
+                                self._evict_locked(reserve=0)
+                            last_src = src
+                            wf.ok = True
+                            wf.status = 200
+                            wf.source = src
+                        except _OriginETagMismatch as e:
+                            with entry.lock:
+                                for rw in run_wins:
+                                    entry.inflight_windows.pop(rw, None)
+                            wf.ok = False
+                            wf.status = 412
+                            wf.error = str(e)
+                            etag_invalidated = True
+                        except _OriginHttpError as e:
+                            with entry.lock:
+                                for rw in run_wins:
+                                    entry.inflight_windows.pop(rw, None)
+                            wf.ok = False
+                            wf.status = e.status
+                            wf.error = str(e)
+                        except PayloadTooLargeError as e:
+                            with entry.lock:
+                                for rw in run_wins:
+                                    entry.inflight_windows.pop(rw, None)
+                            wf.ok = False
+                            wf.status = 413
+                            wf.error = str(e)
+                        except InsufficientStorageError as e:
+                            with entry.lock:
+                                for rw in run_wins:
+                                    entry.inflight_windows.pop(rw, None)
+                            wf.ok = False
+                            wf.status = 507
+                            wf.error = str(e)
+                        except Exception as e:
+                            with entry.lock:
+                                for rw in run_wins:
+                                    entry.inflight_windows.pop(rw, None)
+                            wf.ok = False
+                            wf.status = 502
+                            wf.error = str(e)
+                        finally:
+                            if run_res > 0:
+                                self.release_space(run_res)
+                            wf.event.set()
+                        if not wf.ok:
+                            for rem_wins, rem_wf in my_runs[run_idx + 1 :]:
+                                with entry.lock:
+                                    for rw in rem_wins:
+                                        entry.inflight_windows.pop(rw, None)
+                                rem_wf.ok = False
+                                rem_wf.status = wf.status
+                                rem_wf.error = wf.error
+                                rem_wf.event.set()
+                            break
+                finally:
+                    for rem_wins, rem_wf in my_runs:
+                        if not rem_wf.event.is_set():
+                            with entry.lock:
+                                for rw in rem_wins:
+                                    entry.inflight_windows.pop(rw, None)
+                            rem_wf.ok = False
+                            rem_wf.status = 502
+                            rem_wf.error = "aborted sparse range run"
+                            rem_wf.event.set()
+
+                if etag_invalidated:
+                    with self._lock:
+                        if self._sparse.get(digest) is entry:
+                            self._sparse.pop(digest, None)
+                            self._sparse_seq.pop(digest, None)
+                            self._total_bytes = max(0, self._total_bytes - entry.cached_bytes)
+                            entry.superseded = True
+                    continue
 
                 for run_wins, wf in my_runs:
                     if not wf.ok:
@@ -2536,33 +2746,38 @@ class BlobStore:
                     if not wf.event.wait(timeout=PULL_THROUGH_TIMEOUT):
                         return None, 504, "timed out waiting for inflight sparse window", "none", 0
                     if not wf.ok:
+                        if wf.status == 412:
+                            etag_invalidated = True
+                            break
                         return None, wf.status, wf.error or "sparse range fetch failed", "none", 0
                     if wf.source:
                         last_src = wf.source
+                if etag_invalidated:
+                    continue
 
                 with entry.lock:
-                    now_covered = entry.covers_range(start, end)
+                    now_covered = (not entry.superseded) and entry.covers_range(start, end)
                     complete_now = entry.is_complete()
                 if now_covered:
                     try:
                         f = open(entry.data_path, "rb")
                     except FileNotFoundError:
                         continue
-                    if complete_now:
-                        self._maybe_promote_sparse(entry)
                     return (f, entry.total_size, start, end), 200, "", last_src, 0
             finally:
-                with self._lock:
-                    entry.active_ops = max(0, entry.active_ops - 1)
+                self._release_sparse_entry(entry, try_promote=True)
 
         return None, 500, "sparse blob range retry exhausted", "none", 0
 
     def close(self) -> None:
         self._warm_pool.shutdown(wait=False)
         with self._lock:
-            dirty_sparse = [sp for sp in self._sparse.values() if sp.dirty_writes > 0]
+            dirty_sparse = [sp for sp in self._sparse.values() if sp.dirty_writes > 0 and not sp.superseded]
+            all_sparse = list(self._sparse.values())
         for sp in dirty_sparse:
             self._save_sparse_meta(sp)
+        for sp in all_sparse:
+            sp.close_fd()
         with self._pins_cond:
             self._pins_stop = True
             self._pins_cond.notify_all()
@@ -2844,15 +3059,16 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                 self._send_head_status(404)
                 return
             size, pin_lbl = info
-            self._send_head_status(
-                200,
-                {
-                    "Content-Type": "application/octet-stream",
-                    "Accept-Ranges": "bytes",
-                    "Content-Length": str(size),
-                    "X-Sbx-Pinned": pin_lbl,
-                },
-            )
+            head_hdrs = {
+                "Content-Type": "application/octet-stream",
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(size),
+                "X-Sbx-Pinned": pin_lbl,
+            }
+            etag = store.etag_for(key)
+            if etag:
+                head_hdrs["ETag"] = etag
+            self._send_head_status(200, head_hdrs)
 
         def do_GET(self) -> None:
             t0 = time.monotonic()
@@ -2947,6 +3163,9 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                         self.send_header("Accept-Ranges", "bytes")
                         self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
                         self.send_header("Content-Length", str(length))
+                        sp_etag = store.etag_for(key)
+                        if sp_etag:
+                            self.send_header("ETag", sp_etag)
                         self.send_header("X-Sbx-Cache-Source", sp_src)
                         self.end_headers()
                         used_sf = self._send_file_range(f, start, length)
@@ -2978,6 +3197,9 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                         self.send_header("Accept-Ranges", "bytes")
                         self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
                         self.send_header("Content-Length", str(length))
+                        sp_etag = store.etag_for(key)
+                        if sp_etag:
+                            self.send_header("ETag", sp_etag)
                         self.send_header("X-Sbx-Cache-Source", "sparse")
                         self.end_headers()
                         used_sf = self._send_file_range(f, start, length)
@@ -3026,6 +3248,7 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
+                etag_out = store.etag_for(key)
                 if isinstance(parsed_range, tuple):
                     start, end = parsed_range
                     length = end - start + 1
@@ -3034,6 +3257,8 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
                     self.send_header("Content-Length", str(length))
+                    if etag_out:
+                        self.send_header("ETag", etag_out)
                     self.send_header("X-Sbx-Cache-Source", source_label)
                     self.end_headers()
                     used_sf = self._send_file_range(f, start, length)
@@ -3047,6 +3272,8 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Content-Length", str(total_size))
+                    if etag_out:
+                        self.send_header("ETag", etag_out)
                     self.send_header("X-Sbx-Cache-Source", source_label)
                     self.end_headers()
                     used_sf = self._send_file_range(f, 0, total_size)

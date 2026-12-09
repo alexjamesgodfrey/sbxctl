@@ -1210,6 +1210,62 @@ def _trigger_cache_warm(warm_url: str, s3_url: str) -> None:
         pass
 
 
+def _download_url_to_file(
+    url: str,
+    dest_path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+    read_timeout: float = DEFAULT_READ_TIMEOUT,
+    max_retries: int = 2,
+    label: str = "download",
+) -> int:
+    scheme, host, port, _netloc, target = _url_parts(url)
+    last_err: Exception | None = None
+    for attempt in range(max_retries + 1):
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = _open_conn(scheme, host, port, min(connect_timeout, read_timeout))
+            conn.request("GET", target, headers=dict(headers or {}))
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(read_timeout)
+                except OSError:
+                    pass
+            resp = conn.getresponse()
+            if resp.status != 200:
+                err_body = resp.read(512).decode("utf-8", errors="replace")
+                raise HttpStatusError(resp.status, f"GET {label} returned HTTP {resp.status}: {err_body}")
+            cl_hdr = resp.getheader("Content-Length")
+            expected = int(cl_hdr) if cl_hdr and cl_hdr.isdigit() else None
+            total = 0
+            with open(dest_path, "wb") as out:
+                while True:
+                    chunk = resp.read(STREAM_CHUNK)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    total += len(chunk)
+            if expected is not None and total != expected:
+                raise RuntimeError(f"GET {label} short read ({total} != {expected})")
+            return total
+        except HttpStatusError as e:
+            if e.status < 500 and e.status != 429:
+                raise
+            last_err = e
+        except Exception as e:
+            last_err = e
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        if attempt < max_retries:
+            time.sleep(min(2.0, 0.2 * (2**attempt)))
+    raise RuntimeError(f"GET {label} failed: {last_err}")
+
+
 def _restore_one(
     base_url: str,
     token: str,
@@ -1223,6 +1279,8 @@ def _restore_one(
     range_workers: int = DEFAULT_RANGE_WORKERS,
     read_timeout: float = DEFAULT_READ_TIMEOUT,
     proxy_only: bool = False,
+    part_fmt: str = "tar",
+    toc_hint_bytes: int = 0,
 ) -> None:
     os.makedirs(target_dir, exist_ok=True)
     t_total = time.monotonic()
@@ -1230,8 +1288,11 @@ def _restore_one(
     size_bytes = 0
     cache_url: str | None = None
     cache_warm_url: str | None = None
+    pull_through_url: str | None = None
     cache_missed = False
     eff_comp = compression
+    eff_fmt = part_fmt or "tar"
+    eff_toc = int(toc_hint_bytes or 0)
 
     if not proxy_only:
         try:
@@ -1240,10 +1301,18 @@ def _restore_one(
                 s3_url = str(info["url"])
                 eff_comp = str(info.get("compression") or compression or "zstd")
                 size_bytes = int(info.get("sizeBytes") or 0)
+                if isinstance(info.get("format"), str) and info["format"].strip():
+                    eff_fmt = str(info["format"]).strip()
+                elif str(info.get("key") or "").endswith(".sbximg") or s3_url.split("?", 1)[0].endswith(".sbximg"):
+                    eff_fmt = "sbximg"
+                if info.get("tocSizeBytes"):
+                    eff_toc = int(info["tocSizeBytes"])
                 if isinstance(info.get("cacheUrl"), str):
                     cache_url = str(info["cacheUrl"])
                 if isinstance(info.get("cacheWarmUrl"), str):
                     cache_warm_url = str(info["cacheWarmUrl"])
+                if isinstance(info.get("pullThroughUrl"), str):
+                    pull_through_url = str(info["pullThroughUrl"])
             elif status == 404:
                 err_msg = str(info.get("error") or "")
                 if err_msg and err_msg != "not found":
@@ -1255,6 +1324,69 @@ def _restore_one(
             raise
         except Exception:
             s3_url = None
+
+    if eff_fmt == "sbximg":
+        unpack_dest = os.path.join(target_dir, "upper") if part == "base" else target_dir
+        primary = pull_through_url or cache_url or s3_url or ""
+        fallback = s3_url if (s3_url and s3_url != primary) else ""
+        if primary:
+            try:
+                unpack_sbximg_source(
+                    primary,
+                    unpack_dest,
+                    fallback_url=fallback,
+                    toc_hint_bytes=eff_toc,
+                    workers=range_workers,
+                    timeout=read_timeout,
+                )
+                total_ms = int((time.monotonic() - t_total) * 1000)
+                _timing(
+                    phase="restore_part",
+                    part=part,
+                    mode="sbximg_unpack",
+                    comp=eff_comp,
+                    bytes=size_bytes,
+                    chunks=1,
+                    retries=0,
+                    total_ms=total_ms,
+                )
+                return
+            except Exception:
+                _clean_owned_dir(owned_dir)
+        proxy_target = f"{base_url.rstrip('/')}/restore?part={part}"
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix=f"sbx-restore-{part}-", suffix=".sbximg")
+        os.close(tmp_fd)
+        try:
+            dl_bytes = _download_url_to_file(
+                proxy_target,
+                tmp_path,
+                headers={"X-Sbx-Snapshot-Token": token},
+                connect_timeout=DEFAULT_CONNECT_TIMEOUT,
+                read_timeout=read_timeout,
+                label=f"proxy:{part}",
+            )
+            os.makedirs(unpack_dest, exist_ok=True)
+            _load_sbximg().unpack_file(tmp_path, unpack_dest)
+            total_ms = int((time.monotonic() - t_total) * 1000)
+            _timing(
+                phase="restore_part",
+                part=part,
+                mode="proxy_sbximg",
+                comp=eff_comp,
+                bytes=dl_bytes or size_bytes,
+                chunks=1,
+                retries=0,
+                total_ms=total_ms,
+            )
+            return
+        except Exception:
+            _clean_owned_dir(owned_dir)
+            raise
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     # Step A: Try node-local blob cache first.
     if cache_url:
@@ -1426,16 +1558,37 @@ def restore_layers(
     os.makedirs(eff_upper_dir, exist_ok=True)
     os.makedirs(os.path.join(disk, "docker"), exist_ok=True)
 
-    tasks: list[tuple[str, str, str, str]] = []
+    tasks: list[tuple[str, str, str, str, str, int]] = []
     has_base = isinstance(base_spec, dict) and bool(base_spec.get("compression")) and "base" not in skip
     if has_base:
         base_dir = os.path.join(disk, "base")
         os.makedirs(base_dir, exist_ok=True)
-        tasks.append(("base", str(base_spec["compression"]), base_dir, base_dir))
+        tasks.append((
+            "base",
+            str(base_spec["compression"]),
+            base_dir,
+            base_dir,
+            str(base_spec.get("format") or "tar"),
+            int(base_spec.get("tocSizeBytes") or 0),
+        ))
     if isinstance(delta_spec, dict) and delta_spec.get("compression") and "delta" not in skip:
-        tasks.append(("delta", str(delta_spec["compression"]), eff_upper_parent, eff_upper_dir))
+        tasks.append((
+            "delta",
+            str(delta_spec["compression"]),
+            eff_upper_parent,
+            eff_upper_dir,
+            str(delta_spec.get("format") or "tar"),
+            int(delta_spec.get("tocSizeBytes") or 0),
+        ))
     if isinstance(docker_spec, dict) and docker_spec.get("compression") and "docker" not in skip:
-        tasks.append(("docker", str(docker_spec["compression"]), disk, os.path.join(disk, "docker")))
+        tasks.append((
+            "docker",
+            str(docker_spec["compression"]),
+            disk,
+            os.path.join(disk, "docker"),
+            str(docker_spec.get("format") or "tar"),
+            int(docker_spec.get("tocSizeBytes") or 0),
+        ))
 
     if tasks:
         max_workers = max(1, min(workers, len(tasks)))
@@ -1454,8 +1607,10 @@ def restore_layers(
                     range_workers=range_workers,
                     read_timeout=read_timeout,
                     proxy_only=proxy_only,
+                    part_fmt=pfmt,
+                    toc_hint_bytes=ptoc,
                 )
-                for part, comp, target, owned in tasks
+                for part, comp, target, owned, pfmt, ptoc in tasks
             ]
             for fut in as_completed(futs):
                 fut.result()
@@ -1801,13 +1956,17 @@ def _normalize_direct_layers(
             else:
                 if name == "delta" and raw_target in ("", ".", "/"):
                     target_dir = eff_upper_parent
+                elif name not in ("base", "delta", "docker"):
+                    target_dir = _resolve_target_dir(eff_upper_dir, raw_target)
                 elif raw_target:
                     target_dir = _resolve_target_dir(disk, raw_target)
                 elif name == "base":
                     target_dir = os.path.join(disk, "base")
                 else:
                     target_dir = disk
-                if os.path.realpath(target_dir) == disk_real and name not in ("delta", "docker"):
+                if name not in ("base", "delta", "docker"):
+                    owned_dir = ""
+                elif os.path.realpath(target_dir) == disk_real and name not in ("delta", "docker"):
                     owned_dir = ""
                 elif name == "base":
                     owned_dir = target_dir if os.path.realpath(target_dir) != disk_real else ""
@@ -1836,6 +1995,7 @@ def _normalize_direct_layers(
                     "fallback_cache_url": str(entry.get("fallbackCacheUrl") or ""),
                     "fallback_s3_url": str(entry.get("fallbackS3Url") or ""),
                     "fallback_compression": str(entry.get("fallbackCompression") or "zstd"),
+                    "fallback_size_bytes": int(entry.get("fallbackSizeBytes") or 0),
                     "format": fmt,
                     "toc_size_bytes": int(entry.get("tocSizeBytes") or 0),
                     "compression": comp,
@@ -1886,6 +2046,7 @@ def _normalize_direct_layers(
                 "fallback_cache_url": str(entry.get("fallbackCacheUrl") or ""),
                 "fallback_s3_url": str(entry.get("fallbackS3Url") or ""),
                 "fallback_compression": str(entry.get("fallbackCompression") or "zstd"),
+                "fallback_size_bytes": int(entry.get("fallbackSizeBytes") or 0),
                 "format": fmt,
                 "toc_size_bytes": int(entry.get("tocSizeBytes") or 0),
                 "compression": comp,

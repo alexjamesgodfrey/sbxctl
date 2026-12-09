@@ -737,11 +737,22 @@ def stage_rollback_payload(payload: dict, stage_dir: str) -> tuple[dict[str, str
         if snap_tok is not None and str(snap_tok):
             _write_file_mode(os.path.join(tmp_stage, "token"), str(snap_tok).encode("utf-8"), 0o400)
 
+        if "snapshotFormat" in payload:
+            raw_fmt = payload.get("snapshotFormat")
+            if raw_fmt is None or (isinstance(raw_fmt, str) and not raw_fmt.strip()):
+                norm_fmt: str | None = "auto"
+            elif isinstance(raw_fmt, str) and raw_fmt.strip() in ("auto", "tar", "sbximg"):
+                norm_fmt = raw_fmt.strip()
+            else:
+                raise ValueError(f"invalid snapshotFormat: {raw_fmt!r}")
+        else:
+            norm_fmt = None
+
         optional_nitro = [
             ("exit-id", payload.get("exitId")),
             ("snapshot-url", payload.get("snapshotUrl")),
             ("restore-compression", payload.get("restoreCompression")),
-            ("snapshot-format", payload.get("snapshotFormat")),
+            ("snapshot-format", norm_fmt),
             ("hosts", payload.get("hosts")),
             ("egress-ca.crt", payload.get("egressCaCrt")),
             ("egress-ca.hash", payload.get("egressCaHash")),

@@ -134,7 +134,14 @@ export const buildRestoreParts = (restore?: SnapshotManifest) => {
     : undefined
   const restoreDelta =
     restore && isDelta
-      ? { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }
+      ? {
+          id: restore.id,
+          dataKey: restore.dataKey,
+          compression: restore.compression,
+          sizeBytes: restore.sizeBytes,
+          ...(inferSnapshotFormat({ dataKey: restore.dataKey, format: restore.format }) === "sbximg" ? { format: "sbximg" as const } : {}),
+          ...(restore.tocSizeBytes ? { tocSizeBytes: restore.tocSizeBytes } : {}),
+        }
       : undefined
   const restoreDocker = restore?.dockerKey
     ? {
@@ -152,7 +159,15 @@ export const buildRestoreParts = (restore?: SnapshotManifest) => {
           ...(restoreBase.format === "sbximg" ? { format: "sbximg" } : {}),
           ...(restoreBase.tocSizeBytes ? { tocSizeBytes: restoreBase.tocSizeBytes } : {}),
         },
-        ...(restoreDelta ? { delta: { compression: restoreDelta.compression } } : {}),
+        ...(restoreDelta
+          ? {
+              delta: {
+                compression: restoreDelta.compression,
+                ...(restoreDelta.format === "sbximg" ? { format: "sbximg" } : {}),
+                ...(restoreDelta.tocSizeBytes ? { tocSizeBytes: restoreDelta.tocSizeBytes } : {}),
+              },
+            }
+          : {}),
         ...(restoreDocker ? { docker: { compression: restoreDocker.compression } } : {}),
       })
     : ""
@@ -181,8 +196,36 @@ export const buildSnapshotSessionPayload = (opts: {
   readonly exitId: string
   readonly lifetimeSeconds: number
   readonly restore?: SnapshotManifest
+  readonly restoreLayers?: Readonly<
+    Record<
+      string,
+      {
+        readonly id?: string
+        readonly dataKey: string
+        readonly compression?: string
+        readonly sizeBytes?: number
+        readonly format?: SnapshotFormat
+        readonly tocSizeBytes?: number
+      }
+    >
+  >
 }): Record<string, unknown> => {
   const { restoreBase, restoreDelta, restoreDocker } = buildRestoreParts(opts.restore)
+  const restoreLayers = opts.restoreLayers
+    ? Object.fromEntries(
+        Object.entries(opts.restoreLayers).map(([k, v]) => [
+          k,
+          {
+            id: v.id ?? "",
+            dataKey: v.dataKey,
+            compression: v.compression ?? "zstd",
+            sizeBytes: v.sizeBytes ?? 0,
+            ...(inferSnapshotFormat({ dataKey: v.dataKey, format: v.format }) === "sbximg" ? { format: "sbximg" } : {}),
+            ...(v.tocSizeBytes ? { tocSizeBytes: v.tocSizeBytes } : {}),
+          },
+        ]),
+      )
+    : undefined
   return {
     sessionId: opts.sessionId,
     podName: opts.podName,
@@ -216,9 +259,12 @@ export const buildSnapshotSessionPayload = (opts: {
             dataKey: restoreDelta.dataKey,
             compression: restoreDelta.compression,
             sizeBytes: restoreDelta.sizeBytes,
+            ...(restoreDelta.format === "sbximg" ? { format: restoreDelta.format } : {}),
+            ...(restoreDelta.tocSizeBytes ? { tocSizeBytes: restoreDelta.tocSizeBytes } : {}),
           },
         }
       : {}),
+    ...(restoreLayers && Object.keys(restoreLayers).length ? { restoreLayers } : {}),
     ...(restoreDocker
       ? {
           restoreDocker: {

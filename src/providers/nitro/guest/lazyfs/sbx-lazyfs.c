@@ -9,6 +9,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -45,6 +46,16 @@
 #define LAZYFS_COALESCE_SPAN (256U * 1024U)
 #define LAZYFS_HTTP_POOL_SIZE 8
 #define LAZYFS_VALID_SECS 3600ULL
+#define LAZYFS_MAX_WORKERS 64U
+#define LAZYFS_MAX_HTTP_BODY (64ULL * 1024ULL * 1024ULL)
+
+static pid_t waitpid_eintr(pid_t pid, int *status) {
+    pid_t r;
+    do {
+        r = waitpid(pid, status, 0);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
 
 /* ---------------------------------------------------------------- Timing & Logging */
 
@@ -270,13 +281,24 @@ typedef struct {
     pthread_mutex_t pool_lock;
     int socks[LAZYFS_HTTP_POOL_SIZE];
     int sock_count;
+    int refcnt;
 } http_endpoint_t;
+
+static int has_unsafe_ctl(const char *s) {
+    if (!s) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p < 0x20 || *p == 0x7f) return 1;
+    }
+    return 0;
+}
 
 static int parse_http_url(const char *url, http_endpoint_t *ep) {
     memset(ep, 0, sizeof(*ep));
     for (int i = 0; i < LAZYFS_HTTP_POOL_SIZE; i++) ep->socks[i] = -1;
     pthread_mutex_init(&ep->pool_lock, NULL);
+    ep->refcnt = 1;
 
+    if (!url || has_unsafe_ctl(url)) return -1;
     ep->raw_url = strdup(url);
     if (!ep->raw_url) return -1;
 
@@ -295,7 +317,7 @@ static int parse_http_url(const char *url, http_endpoint_t *ep) {
 
     const char *slash = strchr(p, '/');
     const char *qmark = strchr(p, '?');
-    const char *path_start = slash ? slash : qmark;
+    const char *path_start = (slash && qmark) ? (slash < qmark ? slash : qmark) : (slash ? slash : qmark);
     size_t auth_len = path_start ? (size_t)(path_start - p) : strlen(p);
     if (auth_len == 0 || auth_len >= sizeof(ep->host_header)) return -1;
 
@@ -350,6 +372,7 @@ static int parse_http_url(const char *url, http_endpoint_t *ep) {
 }
 
 static void free_http_endpoint(http_endpoint_t *ep) {
+    if (!ep) return;
     pthread_mutex_lock(&ep->pool_lock);
     for (int i = 0; i < ep->sock_count; i++) {
         if (ep->socks[i] >= 0) close(ep->socks[i]);
@@ -360,6 +383,41 @@ static void free_http_endpoint(http_endpoint_t *ep) {
     if (ep->addrs) freeaddrinfo(ep->addrs);
     free(ep->raw_url);
     free(ep->target);
+}
+
+static http_endpoint_t *endpoint_create(const char *url) {
+    http_endpoint_t *ep = malloc(sizeof(http_endpoint_t));
+    if (!ep) return NULL;
+    if (parse_http_url(url, ep) != 0) {
+        free_http_endpoint(ep);
+        free(ep);
+        return NULL;
+    }
+    return ep;
+}
+
+static http_endpoint_t *endpoint_retain(http_endpoint_t *ep) {
+    if (ep) __atomic_add_fetch(&ep->refcnt, 1, __ATOMIC_RELAXED);
+    return ep;
+}
+
+static void endpoint_release(http_endpoint_t *ep) {
+    if (!ep) return;
+    if (__atomic_sub_fetch(&ep->refcnt, 1, __ATOMIC_ACQ_REL) == 0) {
+        free_http_endpoint(ep);
+        free(ep);
+    }
+}
+
+static void endpoint_drain_pool(http_endpoint_t *ep) {
+    if (!ep) return;
+    pthread_mutex_lock(&ep->pool_lock);
+    for (int i = 0; i < ep->sock_count; i++) {
+        if (ep->socks[i] >= 0) close(ep->socks[i]);
+        ep->socks[i] = -1;
+    }
+    ep->sock_count = 0;
+    pthread_mutex_unlock(&ep->pool_lock);
 }
 
 static int connect_endpoint_sock(http_endpoint_t *ep) {
@@ -422,122 +480,78 @@ static int write_full(int fd, const void *buf, size_t len) {
     return 0;
 }
 
-static int fetch_https_curl(
-    const char *url,
-    const char *range_spec,
-    uint8_t **out_buf,
-    size_t *out_len,
-    uint64_t *out_r_start,
-    uint64_t *out_total_size,
-    int *out_status
-) {
-    int want_hdrs = (out_r_start != NULL || out_total_size != NULL || out_status != NULL);
-    int pfd[2];
-    if (pipe2(pfd, O_CLOEXEC) != 0) return -1;
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        return -1;
-    }
-    if (pid == 0) {
-        close(pfd[0]);
-        dup2(pfd[1], STDOUT_FILENO);
-        close(pfd[1]);
-        int dn = open("/dev/null", O_WRONLY);
-        if (dn >= 0) {
-            dup2(dn, STDERR_FILENO);
-            close(dn);
+static int write_curl_cfg_kv(FILE *f, const char *key, const char *val) {
+    if (!val || has_unsafe_ctl(val)) return -1;
+    if (fprintf(f, "%s = \"", key) < 0) return -1;
+    for (const char *p = val; *p; p++) {
+        if (*p == '\\' || *p == '"') {
+            if (fputc('\\', f) == EOF) return -1;
         }
-        const char *r_arg = strncmp(range_spec, "bytes=", 6) == 0 ? range_spec + 6 : range_spec;
-        execlp("curl", "curl", want_hdrs ? "-fsSi" : "-fsS",
-               "--connect-timeout", "5", "--max-time", "30",
-               "--range", r_arg, url, (char *)NULL);
-        _exit(127);
+        if (fputc((unsigned char)*p, f) == EOF) return -1;
     }
-    close(pfd[1]);
-    size_t cap = 65536;
-    size_t len = 0;
-    uint8_t *buf = malloc(cap);
-    if (!buf) {
-        close(pfd[0]);
-        waitpid(pid, NULL, 0);
-        return -1;
-    }
-    while (1) {
-        if (len == cap) {
-            if (cap > 64U * 1024U * 1024U) {
-                free(buf);
-                close(pfd[0]);
-                waitpid(pid, NULL, 0);
-                return -1;
-            }
-            cap *= 2;
-            uint8_t *nb = realloc(buf, cap);
-            if (!nb) {
-                free(buf);
-                close(pfd[0]);
-                waitpid(pid, NULL, 0);
-                return -1;
-            }
-            buf = nb;
-        }
-        ssize_t n = read(pfd[0], buf + len, cap - len);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            free(buf);
-            close(pfd[0]);
-            waitpid(pid, NULL, 0);
-            return -1;
-        }
-        if (n == 0) break;
-        len += (size_t)n;
-    }
-    close(pfd[0]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        free(buf);
-        return -1;
-    }
-    if (!want_hdrs) {
-        *out_buf = buf;
-        *out_len = len;
-        return 0;
-    }
+    if (fprintf(f, "\"\n") < 0) return -1;
+    return 0;
+}
 
-    /* Strip HTTP header block(s) (skipping any 1xx or proxy CONNECT headers) and parse Content-Range. */
+static int read_fd_into(int fd, uint8_t **bufp, size_t *lenp, size_t *capp, size_t max_bytes) {
+    if (*lenp >= *capp) {
+        if (*capp >= max_bytes) return -1;
+        size_t ncap = (*capp) * 2;
+        if (ncap > max_bytes) ncap = max_bytes;
+        if (ncap == *capp) return -1;
+        uint8_t *nb = realloc(*bufp, ncap + 1);
+        if (!nb) return -1;
+        *bufp = nb;
+        *capp = ncap;
+    }
+    ssize_t n = read(fd, *bufp + *lenp, *capp - *lenp);
+    if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return 1;
+        return -1;
+    }
+    if (n == 0) return 0; /* EOF */
+    *lenp += (size_t)n;
+    (*bufp)[*lenp] = '\0';
+    return 1;
+}
+
+static int parse_curl_headers(
+    char *hdr_buf,
+    size_t hdr_len,
+    int *out_status,
+    int *out_has_cr,
+    uint64_t *out_r_start,
+    uint64_t *out_total_sz
+) {
     size_t off = 0;
-    int http_status = 0;
-    int has_cr = 0;
-    uint64_t r_start = 0, total_sz = 0;
-    for (;;) {
-        if (off >= len) { free(buf); return -1; }
-        uint8_t *hend = memmem(buf + off, len - off, "\r\n\r\n", 4);
+    int last_status = 0;
+    int last_has_cr = 0;
+    uint64_t last_r_start = 0, last_total_sz = 0;
+
+    while (off < hdr_len) {
+        while (off < hdr_len && (hdr_buf[off] == '\r' || hdr_buf[off] == '\n')) off++;
+        if (off >= hdr_len) break;
+        char *hend = memmem(hdr_buf + off, hdr_len - off, "\r\n\r\n", 4);
         size_t sep = 4;
         if (!hend) {
-            hend = memmem(buf + off, len - off, "\n\n", 2);
+            hend = memmem(hdr_buf + off, hdr_len - off, "\n\n", 2);
             sep = 2;
         }
-        if (!hend) { free(buf); return -1; }
-        size_t hbytes = (size_t)(hend - (buf + off));
+        size_t hbytes = hend ? (size_t)(hend - (hdr_buf + off)) : (hdr_len - off);
         char *hdr = malloc(hbytes + 1);
-        if (!hdr) { free(buf); return -1; }
-        memcpy(hdr, buf + off, hbytes);
+        if (!hdr) return -1;
+        memcpy(hdr, hdr_buf + off, hbytes);
         hdr[hbytes] = '\0';
 
         char *save = NULL;
         char *first = strtok_r(hdr, "\r\n", &save);
-        http_status = 0;
-        if (first) {
+        int st = 0;
+        if (first && strncasecmp(first, "HTTP/", 5) == 0) {
             const char *sp = strchr(first, ' ');
-            if (sp) http_status = atoi(sp + 1);
+            if (sp) st = atoi(sp + 1);
         }
-        if (http_status >= 100 && http_status < 200) {
-            free(hdr);
-            off += hbytes + sep;
-            continue;
-        }
+        int cur_has_cr = 0;
+        uint64_t cur_r_start = 0, cur_total_sz = 0;
         for (char *ln = strtok_r(NULL, "\r\n", &save); ln != NULL; ln = strtok_r(NULL, "\r\n", &save)) {
             if (strncasecmp(ln, "content-range:", 14) == 0) {
                 const char *v = ln + 14;
@@ -548,37 +562,389 @@ static int fetch_https_curl(
                     uint64_t rs = strtoull(v, &dash, 10);
                     const char *sl = strchr(v, '/');
                     if (dash && *dash == '-' && sl) {
-                        r_start = rs;
-                        has_cr = 1;
+                        cur_r_start = rs;
+                        cur_has_cr = 1;
                         if (sl[1] && sl[1] != '*') {
-                            total_sz = strtoull(sl + 1, NULL, 10);
+                            cur_total_sz = strtoull(sl + 1, NULL, 10);
                         }
                     }
                 }
             }
         }
         free(hdr);
-        off += hbytes + sep;
-        break;
+        if (st > 0 && !(st >= 100 && st < 200)) {
+            int is_proxy_connect = (st == 200 && first && strcasestr(first, "Connection established") != NULL);
+            if (!is_proxy_connect) {
+                last_status = st;
+                last_has_cr = cur_has_cr;
+                last_r_start = cur_r_start;
+                last_total_sz = cur_total_sz;
+            }
+        }
+        off += hbytes + (hend ? sep : 0);
     }
 
-    size_t body_len = len - off;
-    if (body_len > 0 && off > 0) memmove(buf, buf + off, body_len);
+    *out_status = last_status;
+    *out_has_cr = last_has_cr;
+    *out_r_start = last_r_start;
+    *out_total_sz = last_total_sz;
+    return last_status > 0 ? 0 : -1;
+}
+
+static int fetch_https_curl_ex(
+    const char *url,
+    const char *range_spec,
+    const char *extra_header,
+    uint8_t **out_buf,
+    size_t *out_len,
+    uint64_t *out_r_start,
+    uint64_t *out_total_size,
+    int *out_status
+) {
+    if (out_status) *out_status = 0;
+    if (!url || has_unsafe_ctl(url)) return -1;
+
+    int in_pipe[2] = {-1, -1};
+    int body_pipe[2] = {-1, -1};
+    int hdr_pipe[2] = {-1, -1};
+    if (pipe2(in_pipe, O_CLOEXEC) != 0) return -1;
+    if (pipe2(body_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        close(in_pipe[0]); close(in_pipe[1]);
+        return -1;
+    }
+    if (pipe2(hdr_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(body_pipe[0]); close(body_pipe[1]);
+        return -1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(body_pipe[0]); close(body_pipe[1]);
+        close(hdr_pipe[0]); close(hdr_pipe[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(in_pipe[1]);
+        close(body_pipe[0]);
+        close(hdr_pipe[0]);
+        dup2(in_pipe[0], STDIN_FILENO);
+        close(in_pipe[0]);
+        dup2(body_pipe[1], STDOUT_FILENO);
+        close(body_pipe[1]);
+        fcntl(STDOUT_FILENO, F_SETFL, 0);
+        fcntl(STDIN_FILENO, F_SETFL, 0);
+        int hfd = hdr_pipe[1];
+        if (hfd <= STDERR_FILENO) {
+            hfd = fcntl(hdr_pipe[1], F_DUPFD, STDERR_FILENO + 1);
+            close(hdr_pipe[1]);
+            if (hfd < 0) _exit(127);
+        } else {
+            fcntl(hfd, F_SETFD, 0);
+        }
+        fcntl(hfd, F_SETFL, 0);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            dup2(dn, STDERR_FILENO);
+            if (dn > STDERR_FILENO) close(dn);
+        }
+        char hpath[64];
+        if (access("/proc/self/fd", X_OK) == 0) {
+            snprintf(hpath, sizeof(hpath), "/proc/self/fd/%d", hfd);
+        } else {
+            snprintf(hpath, sizeof(hpath), "/dev/fd/%d", hfd);
+        }
+        if (extra_header && *extra_header) {
+            execlp("curl", "curl", "-sS",
+                   "--connect-timeout", "5", "--max-time", "30",
+                   "--dump-header", hpath,
+                   "--config", "-", (char *)NULL);
+        } else {
+            execlp("curl", "curl", "-sS", "-L",
+                   "--connect-timeout", "5", "--max-time", "30",
+                   "--dump-header", hpath,
+                   "--config", "-", (char *)NULL);
+        }
+        _exit(127);
+    }
+
+    close(in_pipe[0]);
+    close(body_pipe[1]);
+    close(hdr_pipe[1]);
+
+    /* Write curl config over stdin pipe (never expose presigned URLs in argv). */
+    FILE *cfg_f = fdopen(in_pipe[1], "w");
+    int cfg_ok = 1;
+    if (!cfg_f) {
+        close(in_pipe[1]);
+        cfg_ok = 0;
+    } else {
+        if (write_curl_cfg_kv(cfg_f, "url", url) != 0) cfg_ok = 0;
+        if (cfg_ok && range_spec && *range_spec) {
+            const char *r_arg = strncmp(range_spec, "bytes=", 6) == 0 ? range_spec + 6 : range_spec;
+            if (write_curl_cfg_kv(cfg_f, "range", r_arg) != 0) cfg_ok = 0;
+        }
+        if (cfg_ok && extra_header && *extra_header) {
+            if (write_curl_cfg_kv(cfg_f, "header", extra_header) != 0) cfg_ok = 0;
+        }
+        if (fclose(cfg_f) != 0) cfg_ok = 0;
+    }
+    if (!cfg_ok) {
+        close(body_pipe[0]);
+        close(hdr_pipe[0]);
+        kill(pid, SIGKILL);
+        waitpid_eintr(pid, NULL);
+        return -1;
+    }
+
+    size_t bcap = 65536, blen = 0;
+    uint8_t *bbuf = malloc(bcap + 1);
+    size_t hcap = 8192, hlen = 0;
+    uint8_t *hbuf = malloc(hcap + 1);
+    if (!bbuf || !hbuf) {
+        free(bbuf);
+        free(hbuf);
+        close(body_pipe[0]);
+        close(hdr_pipe[0]);
+        kill(pid, SIGKILL);
+        waitpid_eintr(pid, NULL);
+        return -1;
+    }
+    bbuf[0] = '\0';
+    hbuf[0] = '\0';
+
+    int body_open = 1, hdr_open = 1, read_err = 0;
+    while ((body_open || hdr_open) && !read_err) {
+        struct pollfd pfds[2];
+        nfds_t nfds = 0;
+        int idx_body = -1, idx_hdr = -1;
+        if (body_open) {
+            idx_body = (int)nfds;
+            pfds[nfds].fd = body_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (hdr_open) {
+            idx_hdr = (int)nfds;
+            pfds[nfds].fd = hdr_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        int pr = poll(pfds, nfds, 35000);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            read_err = 1;
+            break;
+        }
+        if (pr == 0) {
+            read_err = 1;
+            break;
+        }
+        if (idx_body >= 0 && (pfds[idx_body].revents & (POLLIN | POLLHUP | POLLERR))) {
+            int rr = read_fd_into(body_pipe[0], &bbuf, &blen, &bcap, (size_t)LAZYFS_MAX_HTTP_BODY);
+            if (rr == 0) body_open = 0;
+            else if (rr < 0) read_err = 1;
+        }
+        if (!read_err && idx_hdr >= 0 && (pfds[idx_hdr].revents & (POLLIN | POLLHUP | POLLERR))) {
+            int rr = read_fd_into(hdr_pipe[0], &hbuf, &hlen, &hcap, 1024U * 1024U);
+            if (rr == 0) hdr_open = 0;
+            else if (rr < 0) read_err = 1;
+        }
+    }
+
+    close(body_pipe[0]);
+    close(hdr_pipe[0]);
+    if (read_err) {
+        kill(pid, SIGKILL);
+        waitpid_eintr(pid, NULL);
+        free(bbuf);
+        free(hbuf);
+        return -1;
+    }
+
+    int status = 0;
+    if (waitpid_eintr(pid, &status) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        free(bbuf);
+        free(hbuf);
+        return -1;
+    }
+
+    int http_status = 0, has_cr = 0;
+    uint64_t r_start = 0, total_sz = 0;
+    if (parse_curl_headers((char *)hbuf, hlen, &http_status, &has_cr, &r_start, &total_sz) != 0) {
+        free(bbuf);
+        free(hbuf);
+        return -1;
+    }
+    free(hbuf);
+    if (out_status) *out_status = http_status;
+    if (http_status != 200 && http_status != 206) {
+        free(bbuf);
+        return -1;
+    }
     if (!has_cr && http_status == 200) {
         r_start = 0;
-        total_sz = body_len;
+        total_sz = blen;
     }
-    if (out_status) *out_status = http_status ? http_status : 206;
     if (out_r_start) *out_r_start = r_start;
     if (out_total_size) *out_total_size = total_sz;
-    *out_buf = buf;
-    *out_len = body_len;
+    *out_buf = bbuf;
+    *out_len = blen;
     return 0;
+}
+
+static int decode_chunked_response(
+    int fd,
+    const uint8_t *initial,
+    size_t initial_len,
+    uint8_t **out_buf,
+    size_t *out_len
+) {
+    size_t rcap = initial_len > 8192 ? initial_len : 8192;
+    uint8_t *rbuf = malloc(rcap + 1);
+    if (!rbuf) return -1;
+    size_t rlen = initial_len;
+    if (initial_len > 0) memcpy(rbuf, initial, initial_len);
+    rbuf[rlen] = '\0';
+
+    size_t dcap = 4096, dlen = 0;
+    uint8_t *dbuf = malloc(dcap);
+    if (!dbuf) { free(rbuf); return -1; }
+
+    size_t pos = 0;
+    for (;;) {
+        uint8_t *eol = NULL;
+        while ((eol = memmem(rbuf + pos, rlen - pos, "\r\n", 2)) == NULL) {
+            if (rlen - pos >= 128U) {
+                if (pos > 0) {
+                    memmove(rbuf, rbuf + pos, rlen - pos);
+                    rlen -= pos;
+                    pos = 0;
+                }
+                if (rlen >= 8192U) { free(rbuf); free(dbuf); return -1; }
+            }
+            if (rlen == rcap) {
+                if (rcap >= 16U * 1024U * 1024U) { free(rbuf); free(dbuf); return -1; }
+                rcap *= 2;
+                uint8_t *nr = realloc(rbuf, rcap + 1);
+                if (!nr) { free(rbuf); free(dbuf); return -1; }
+                rbuf = nr;
+            }
+            ssize_t n = recv(fd, rbuf + rlen, rcap - rlen, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                free(rbuf); free(dbuf); return -1;
+            }
+            if (n == 0) { free(rbuf); free(dbuf); return -1; }
+            rlen += (size_t)n;
+            rbuf[rlen] = '\0';
+        }
+        *eol = '\0';
+        const char *lstr = (const char *)(rbuf + pos);
+        if (!isxdigit((unsigned char)lstr[0])) { free(rbuf); free(dbuf); return -1; }
+        errno = 0;
+        char *endptr = NULL;
+        unsigned long long raw_clen = strtoull(lstr, &endptr, 16);
+        if (errno != 0 || endptr == lstr ||
+            (*endptr != '\0' && *endptr != ';' && *endptr != ' ' && *endptr != '\t')) {
+            free(rbuf); free(dbuf); return -1;
+        }
+        pos = (size_t)(eol - rbuf) + 2;
+
+        if (raw_clen == 0) {
+            /* Consume trailer lines until empty line terminated by CRLF */
+            for (;;) {
+                while ((eol = memmem(rbuf + pos, rlen - pos, "\r\n", 2)) == NULL) {
+                    if (rlen == rcap) {
+                        if (pos > 0) {
+                            memmove(rbuf, rbuf + pos, rlen - pos);
+                            rlen -= pos;
+                            pos = 0;
+                        } else if (rcap >= 65536U) {
+                            free(rbuf); free(dbuf); return -1;
+                        } else {
+                            rcap *= 2;
+                            uint8_t *nr = realloc(rbuf, rcap + 1);
+                            if (!nr) { free(rbuf); free(dbuf); return -1; }
+                            rbuf = nr;
+                        }
+                    }
+                    ssize_t n = recv(fd, rbuf + rlen, rcap - rlen, 0);
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        free(rbuf); free(dbuf); return -1;
+                    }
+                    if (n == 0) { free(rbuf); free(dbuf); return -1; }
+                    rlen += (size_t)n;
+                    rbuf[rlen] = '\0';
+                }
+                size_t tlen = (size_t)(eol - (rbuf + pos));
+                pos = (size_t)(eol - rbuf) + 2;
+                if (tlen == 0) break;
+            }
+            free(rbuf);
+            *out_buf = dbuf;
+            *out_len = dlen;
+            return 0;
+        }
+
+        if (raw_clen > LAZYFS_MAX_HTTP_BODY - dlen) {
+            free(rbuf); free(dbuf); return -1;
+        }
+        size_t clen = (size_t)raw_clen;
+        size_t need_more = clen + 2;
+        if (dlen + clen > dcap) {
+            size_t ndcap = dcap;
+            while (ndcap < dlen + clen) {
+                if (ndcap >= (size_t)LAZYFS_MAX_HTTP_BODY) { free(rbuf); free(dbuf); return -1; }
+                ndcap *= 2;
+            }
+            if (ndcap < dlen + clen) ndcap = dlen + clen;
+            uint8_t *nd = realloc(dbuf, ndcap);
+            if (!nd) { free(rbuf); free(dbuf); return -1; }
+            dbuf = nd;
+            dcap = ndcap;
+        }
+
+        /* Compact consumed bytes before reading chunk data */
+        if (pos > 0) {
+            if (rlen > pos) memmove(rbuf, rbuf + pos, rlen - pos);
+            rlen -= pos;
+            pos = 0;
+        }
+        if (need_more > rcap) {
+            if (need_more > (size_t)LAZYFS_MAX_HTTP_BODY + 2) { free(rbuf); free(dbuf); return -1; }
+            uint8_t *nr = realloc(rbuf, need_more + 1);
+            if (!nr) { free(rbuf); free(dbuf); return -1; }
+            rbuf = nr;
+            rcap = need_more;
+        }
+        while (rlen < need_more) {
+            ssize_t n = recv(fd, rbuf + rlen, rcap - rlen, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                free(rbuf); free(dbuf); return -1;
+            }
+            if (n == 0) { free(rbuf); free(dbuf); return -1; }
+            rlen += (size_t)n;
+        }
+        if (rbuf[clen] != '\r' || rbuf[clen + 1] != '\n') {
+            free(rbuf); free(dbuf); return -1;
+        }
+        memcpy(dbuf + dlen, rbuf, clen);
+        dlen += clen;
+        pos = need_more;
+        rbuf[rlen] = '\0';
+    }
 }
 
 static int fetch_http_range_once(
     http_endpoint_t *ep,
     const char *range_spec,
+    const char *extra_header,
     uint8_t **out_buf,
     size_t *out_len,
     uint64_t *out_r_start,
@@ -587,11 +953,15 @@ static int fetch_http_range_once(
     int *allow_retry
 ) {
     *allow_retry = 0;
-    *out_status = 0;
+    if (out_status) *out_status = 0;
     if (ep->is_https) {
-        int st = 206;
-        if (fetch_https_curl(ep->raw_url, range_spec, out_buf, out_len, out_r_start, out_total_size, &st) != 0) return -1;
-        *out_status = st;
+        int st = 0;
+        int rc = fetch_https_curl_ex(ep->raw_url, range_spec, extra_header, out_buf, out_len, out_r_start, out_total_size, &st);
+        if (out_status) *out_status = st;
+        if (rc != 0) {
+            if (st >= 500 && st <= 504) *allow_retry = 1;
+            return -1;
+        }
         return 0;
     }
 
@@ -599,16 +969,42 @@ static int fetch_http_range_once(
     int fd = acquire_endpoint_sock(ep, &reused);
     if (fd < 0) return -1;
 
-    char req[8192];
-    int rlen = snprintf(
-        req, sizeof(req),
-        "GET %s HTTP/1.1\r\nHost: %s\r\nRange: %s\r\nConnection: keep-alive\r\n\r\n",
-        ep->target, ep->host_header, range_spec);
-    if (rlen <= 0 || (size_t)rlen >= sizeof(req)) {
+    size_t req_cap = 32768;
+    char *req = malloc(req_cap);
+    if (!req) {
         close(fd);
         return -1;
     }
-    if (write_full(fd, req, (size_t)rlen) != 0) {
+    int rlen = 0;
+    if (range_spec && *range_spec && extra_header && *extra_header) {
+        rlen = snprintf(
+            req, req_cap,
+            "GET %s HTTP/1.1\r\nHost: %s\r\nRange: %s\r\n%s\r\nConnection: keep-alive\r\n\r\n",
+            ep->target, ep->host_header, range_spec, extra_header);
+    } else if (range_spec && *range_spec) {
+        rlen = snprintf(
+            req, req_cap,
+            "GET %s HTTP/1.1\r\nHost: %s\r\nRange: %s\r\nConnection: keep-alive\r\n\r\n",
+            ep->target, ep->host_header, range_spec);
+    } else if (extra_header && *extra_header) {
+        rlen = snprintf(
+            req, req_cap,
+            "GET %s HTTP/1.1\r\nHost: %s\r\n%s\r\nConnection: keep-alive\r\n\r\n",
+            ep->target, ep->host_header, extra_header);
+    } else {
+        rlen = snprintf(
+            req, req_cap,
+            "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n",
+            ep->target, ep->host_header);
+    }
+    if (rlen <= 0 || (size_t)rlen >= req_cap) {
+        free(req);
+        close(fd);
+        return -1;
+    }
+    int wr_rc = write_full(fd, req, (size_t)rlen);
+    free(req);
+    if (wr_rc != 0) {
         close(fd);
         *allow_retry = reused;
         return -1;
@@ -665,7 +1061,7 @@ static int fetch_http_range_once(
         close(fd);
         return -1;
     }
-    *out_status = status;
+    if (out_status) *out_status = status;
 
     int64_t content_len = -1;
     int conn_close = 0;
@@ -714,66 +1110,28 @@ static int fetch_http_range_once(
     }
 
     if (is_chunked) {
-        /* Fallback handling for Transfer-Encoding: chunked */
-        size_t bcap = extra_len + 4096;
-        uint8_t *raw = malloc(bcap);
-        if (!raw) {
-            free(hbuf);
-            close(fd);
-            return -1;
-        }
-        memcpy(raw, hbuf + hdr_bytes, extra_len);
-        size_t raw_len = extra_len;
+        uint8_t *decoded = NULL;
+        size_t dlen = 0;
+        int dec_rc = decode_chunked_response(fd, (const uint8_t *)(hbuf + hdr_bytes), extra_len, &decoded, &dlen);
         free(hbuf);
-        for (;;) {
-            if (raw_len >= 5 && memcmp(raw + raw_len - 5, "0\r\n\r\n", 5) == 0) break;
-            if (raw_len == bcap) {
-                bcap *= 2;
-                if (bcap > 64U * 1024U * 1024U) { free(raw); close(fd); return -1; }
-                uint8_t *nr = realloc(raw, bcap);
-                if (!nr) { free(raw); close(fd); return -1; }
-                raw = nr;
-            }
-            ssize_t n = recv(fd, raw + raw_len, bcap - raw_len, 0);
-            if (n <= 0) {
-                if (n < 0 && errno == EINTR) continue;
-                break;
-            }
-            raw_len += (size_t)n;
-        }
         close(fd);
-        uint8_t *decoded = malloc(raw_len + 1);
-        if (!decoded) { free(raw); return -1; }
-        size_t pos = 0, outp = 0;
-        while (pos < raw_len) {
-            uint8_t *nl = memmem(raw + pos, raw_len - pos, "\r\n", 2);
-            if (!nl) { free(raw); free(decoded); return -1; }
-            size_t clen = (size_t)strtoull((const char *)(raw + pos), NULL, 16);
-            pos = (size_t)(nl - raw) + 2;
-            if (clen == 0) break;
-            if (pos + clen + 2 > raw_len) { free(raw); free(decoded); return -1; }
-            memcpy(decoded + outp, raw + pos, clen);
-            outp += clen;
-            pos += clen + 2;
+        if (dec_rc != 0) return -1;
+        if (!has_cr && status == 200) {
+            if (out_r_start) *out_r_start = 0;
+            if (out_total_size) *out_total_size = dlen;
         }
-        free(raw);
         *out_buf = decoded;
-        *out_len = outp;
-        if (!has_cr && status == 200 && out_total_size) *out_total_size = outp;
+        *out_len = dlen;
         return 0;
     }
 
-    if (content_len < 0) {
-        free(hbuf);
-        close(fd);
-        return -1;
-    }
-    if ((uint64_t)content_len > 64ULL * 1024ULL * 1024ULL) {
+    if (content_len < 0 || (uint64_t)content_len > LAZYFS_MAX_HTTP_BODY) {
         free(hbuf);
         close(fd);
         return -1;
     }
     size_t need = (size_t)content_len;
+    if (extra_len > need) conn_close = 1;
     uint8_t *body = malloc(need ? need : 1);
     if (!body) {
         free(hbuf);
@@ -816,13 +1174,18 @@ static int fetch_http_range(
     uint8_t **out_buf,
     size_t *out_len,
     uint64_t *out_r_start,
-    uint64_t *out_total_size
+    uint64_t *out_total_size,
+    int *out_status
 ) {
+    if (out_status) *out_status = 0;
     for (int attempt = 0; attempt < 3; attempt++) {
         int status = 0, allow_retry = 0;
-        if (fetch_http_range_once(ep, range_spec, out_buf, out_len, out_r_start, out_total_size, &status, &allow_retry) == 0) {
+        if (fetch_http_range_once(ep, range_spec, NULL, out_buf, out_len, out_r_start, out_total_size, &status, &allow_retry) == 0) {
+            if (out_status) *out_status = status;
             return 0;
         }
+        if (out_status) *out_status = status;
+        if (status >= 400 && status < 500) break;
         if (!allow_retry && attempt >= 1) break;
     }
     return -1;
@@ -851,13 +1214,26 @@ typedef struct inflight_group {
 } inflight_group_t;
 
 typedef struct {
+    uint32_t mode;
+    uint32_t uid;
+    uint32_t gid;
+} prefix_attr_t;
+
+typedef struct {
     uint32_t prefix_depth;
     char **prefix_names;
+    prefix_attr_t *prefix_attrs;
 
     int local_fd;
-    http_endpoint_t primary;
-    int has_fallback;
-    http_endpoint_t fallback;
+    pthread_mutex_t ep_lock;
+    pthread_mutex_t refresh_lock;
+    uint64_t ep_gen;
+    http_endpoint_t *primary_ep;
+    http_endpoint_t *fallback_ep;
+    char *refresh_url;
+    char *refresh_token_file;
+    char *config_file;
+    char *prefix_stat_root;
 
     uint64_t file_size;
     uint32_t chunk_size;
@@ -893,16 +1269,293 @@ typedef struct {
     inflight_group_t *inflight;
 
     int fuse_fd;
-    volatile int stop;
+    int stop;
+    int reload_req;
+    uint32_t exited_workers;
     uint32_t workers;
     pthread_mutex_t stats_lock;
     uint64_t toc_rtts;
     uint64_t toc_bytes;
 } lazyfs_t;
 
+static void acquire_endpoints(lazyfs_t *fs, http_endpoint_t **out_p, http_endpoint_t **out_f, uint64_t *out_gen) {
+    pthread_mutex_lock(&fs->ep_lock);
+    *out_p = endpoint_retain(fs->primary_ep);
+    *out_f = endpoint_retain(fs->fallback_ep);
+    if (out_gen) *out_gen = fs->ep_gen;
+    pthread_mutex_unlock(&fs->ep_lock);
+}
+
+static int json_extract_string(const char *json, size_t len, const char *key, char *out, size_t out_cap) {
+    if (!json || !key || !out || out_cap == 0) return -1;
+    size_t klen = strlen(key);
+    for (size_t i = 0; i + klen + 2 < len; i++) {
+        if (json[i] != '"') continue;
+        size_t prev = i;
+        while (prev > 0 && (json[prev - 1] == ' ' || json[prev - 1] == '\t' || json[prev - 1] == '\r' || json[prev - 1] == '\n')) {
+            prev--;
+        }
+        if (prev == 0 || (json[prev - 1] != '{' && json[prev - 1] != ',')) continue;
+        if (memcmp(json + i + 1, key, klen) != 0 || json[i + 1 + klen] != '"') continue;
+        size_t j = i + 2 + klen;
+        while (j < len && (json[j] == ' ' || json[j] == '\t' || json[j] == '\r' || json[j] == '\n')) j++;
+        if (j >= len || json[j] != ':') continue;
+        j++;
+        while (j < len && (json[j] == ' ' || json[j] == '\t' || json[j] == '\r' || json[j] == '\n')) j++;
+        if (j >= len || json[j] != '"') continue;
+        j++;
+        size_t o = 0;
+        while (j < len && json[j] != '"') {
+            unsigned char ch = (unsigned char)json[j++];
+            if (ch == '\\' && j < len) {
+                char esc = json[j++];
+                switch (esc) {
+                case '"': ch = '"'; break;
+                case '\\': ch = '\\'; break;
+                case '/': ch = '/'; break;
+                case 'n': ch = '\n'; break;
+                case 'r': ch = '\r'; break;
+                case 't': ch = '\t'; break;
+                case 'u':
+                    if (j + 4 <= len) {
+                        unsigned int code = 0;
+                        int valid = 1;
+                        for (int h = 0; h < 4; h++) {
+                            char c = json[j + h];
+                            code <<= 4;
+                            if (c >= '0' && c <= '9') code |= (unsigned int)(c - '0');
+                            else if (c >= 'a' && c <= 'f') code |= (unsigned int)(c - 'a' + 10);
+                            else if (c >= 'A' && c <= 'F') code |= (unsigned int)(c - 'A' + 10);
+                            else { valid = 0; break; }
+                        }
+                        if (valid && code > 0 && code < 0x80) {
+                            j += 4;
+                            ch = (unsigned char)code;
+                            break;
+                        }
+                    }
+                    return -1;
+                default:
+                    ch = (unsigned char)esc;
+                    break;
+                }
+            }
+            if (o + 1 >= out_cap) return -1;
+            out[o++] = (char)ch;
+        }
+        if (j < len && json[j] == '"') {
+            out[o] = '\0';
+            return 0;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+typedef struct {
+    char *url;
+    char *fallback_url;
+    char *refresh_url;
+    char *refresh_token_file;
+    char *config_file;
+    char *prefix;
+    char *prefix_stat_root;
+    uint32_t toc_hint;
+    uint32_t cache_mb;
+    uint32_t readahead;
+    uint32_t workers;
+} lazyfs_cfg_t;
+
+static void free_lazyfs_cfg(lazyfs_cfg_t *cfg) {
+    free(cfg->url);
+    free(cfg->fallback_url);
+    free(cfg->refresh_url);
+    free(cfg->refresh_token_file);
+    free(cfg->config_file);
+    free(cfg->prefix);
+    free(cfg->prefix_stat_root);
+}
+
+static int apply_cfg_line(const char *k, const char *v, lazyfs_cfg_t *cfg) {
+    if (strcmp(k, "url") == 0) { free(cfg->url); cfg->url = strdup(v); }
+    else if (strcmp(k, "fallback_url") == 0) { free(cfg->fallback_url); cfg->fallback_url = strdup(v); }
+    else if (strcmp(k, "refresh_url") == 0) { free(cfg->refresh_url); cfg->refresh_url = strdup(v); }
+    else if (strcmp(k, "refresh_token_file") == 0) { free(cfg->refresh_token_file); cfg->refresh_token_file = strdup(v); }
+    else if (strcmp(k, "config_file") == 0) { free(cfg->config_file); cfg->config_file = strdup(v); }
+    else if (strcmp(k, "prefix") == 0) { free(cfg->prefix); cfg->prefix = strdup(v); }
+    else if (strcmp(k, "prefix_stat_root") == 0) { free(cfg->prefix_stat_root); cfg->prefix_stat_root = strdup(v); }
+    else if (strcmp(k, "toc_hint") == 0) cfg->toc_hint = (uint32_t)strtoul(v, NULL, 10);
+    else if (strcmp(k, "cache_mb") == 0) cfg->cache_mb = (uint32_t)strtoul(v, NULL, 10);
+    else if (strcmp(k, "readahead_chunks") == 0) cfg->readahead = (uint32_t)strtoul(v, NULL, 10);
+    else if (strcmp(k, "workers") == 0) cfg->workers = (uint32_t)strtoul(v, NULL, 10);
+    return 0;
+}
+
+static int load_kv_from_fd(int fd, lazyfs_cfg_t *cfg) {
+    size_t cap = 8192, len = 0;
+    char *buf = malloc(cap + 1);
+    if (!buf) return -1;
+    for (;;) {
+        if (len == cap) {
+            if (cap >= 1024U * 1024U) { free(buf); return -1; }
+            cap *= 2;
+            char *nb = realloc(buf, cap + 1);
+            if (!nb) { free(buf); return -1; }
+            buf = nb;
+        }
+        ssize_t n = read(fd, buf + len, cap - len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            return -1;
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    buf[len] = '\0';
+
+    char *save = NULL;
+    for (char *ln = strtok_r(buf, "\n", &save); ln != NULL; ln = strtok_r(NULL, "\n", &save)) {
+        size_t ll = strlen(ln);
+        if (ll > 0 && ln[ll - 1] == '\r') ln[ll - 1] = '\0';
+        if (!*ln || ln[0] == '#') continue;
+        char *eq = strchr(ln, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        apply_cfg_line(ln, eq + 1, cfg);
+    }
+    free(buf);
+    return 0;
+}
+
+static int load_kv_from_file(const char *path, lazyfs_cfg_t *cfg) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int rc = load_kv_from_fd(fd, cfg);
+    close(fd);
+    return rc;
+}
+
+static int read_trimmed_token(const char *path, char *out, size_t out_cap) {
+    if (!path || !*path || !out || out_cap == 0) return -1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, out, out_cap - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    out[n] = '\0';
+    size_t len = strlen(out);
+    while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r' || out[len - 1] == ' ' || out[len - 1] == '\t')) {
+        out[--len] = '\0';
+    }
+    return len > 0 ? 0 : -1;
+}
+
+static int refresh_endpoints(lazyfs_t *fs, uint64_t expected_gen, int force) {
+    pthread_mutex_lock(&fs->refresh_lock);
+    pthread_mutex_lock(&fs->ep_lock);
+    uint64_t cur_gen = fs->ep_gen;
+    pthread_mutex_unlock(&fs->ep_lock);
+    if (!force && cur_gen != expected_gen) {
+        pthread_mutex_unlock(&fs->refresh_lock);
+        return 0;
+    }
+    __atomic_store_n(&fs->reload_req, 0, __ATOMIC_RELEASE);
+
+    char *new_primary_url = NULL;
+    char *new_fallback_url = NULL;
+
+    if (fs->refresh_url && fs->refresh_url[0]) {
+        char *tok = malloc(4096);
+        char *hdr = malloc(4200);
+        const char *hdr_ptr = NULL;
+        if (tok && hdr && fs->refresh_token_file && fs->refresh_token_file[0]) {
+            if (read_trimmed_token(fs->refresh_token_file, tok, 4096) == 0 && !has_unsafe_ctl(tok)) {
+                snprintf(hdr, 4200, "X-Sbx-Snapshot-Token: %s", tok);
+                hdr_ptr = hdr;
+            }
+        }
+        http_endpoint_t *rep = endpoint_create(fs->refresh_url);
+        if (rep) {
+            uint8_t *jbuf = NULL;
+            size_t jlen = 0;
+            int st = 0, retry = 0;
+            if (fetch_http_range_once(rep, NULL, hdr_ptr, &jbuf, &jlen, NULL, NULL, &st, &retry) == 0 && st == 200 && jbuf) {
+                char *u_pt = malloc(32768);
+                char *u_cache = malloc(32768);
+                char *u_s3 = malloc(32768);
+                int has_pt = u_pt && (json_extract_string((const char *)jbuf, jlen, "pullThroughUrl", u_pt, 32768) == 0 && u_pt[0]);
+                int has_cache = u_cache && (json_extract_string((const char *)jbuf, jlen, "cacheUrl", u_cache, 32768) == 0 && u_cache[0]);
+                int has_s3 = u_s3 && (json_extract_string((const char *)jbuf, jlen, "url", u_s3, 32768) == 0 && u_s3[0]);
+                if (has_pt) {
+                    new_primary_url = strdup(u_pt);
+                    if (has_s3 && strcmp(u_s3, u_pt) != 0) new_fallback_url = strdup(u_s3);
+                } else if (has_cache) {
+                    new_primary_url = strdup(u_cache);
+                    if (has_s3 && strcmp(u_s3, u_cache) != 0) new_fallback_url = strdup(u_s3);
+                } else if (has_s3) {
+                    new_primary_url = strdup(u_s3);
+                }
+                free(u_pt);
+                free(u_cache);
+                free(u_s3);
+            }
+            free(jbuf);
+            endpoint_release(rep);
+        }
+        free(tok);
+        free(hdr);
+    }
+    if (!new_primary_url && fs->config_file && fs->config_file[0]) {
+        lazyfs_cfg_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        if (load_kv_from_file(fs->config_file, &cfg) == 0 && cfg.url && cfg.url[0]) {
+            new_primary_url = cfg.url;
+            cfg.url = NULL;
+            if (cfg.fallback_url && cfg.fallback_url[0]) {
+                new_fallback_url = cfg.fallback_url;
+                cfg.fallback_url = NULL;
+            }
+        }
+        free_lazyfs_cfg(&cfg);
+    }
+
+    if (!new_primary_url) {
+        free(new_fallback_url);
+        pthread_mutex_unlock(&fs->refresh_lock);
+        return -1;
+    }
+
+    http_endpoint_t *np = endpoint_create(new_primary_url);
+    http_endpoint_t *nf = (new_fallback_url && *new_fallback_url) ? endpoint_create(new_fallback_url) : NULL;
+    free(new_primary_url);
+    free(new_fallback_url);
+    if (!np) {
+        if (nf) endpoint_release(nf);
+        pthread_mutex_unlock(&fs->refresh_lock);
+        return -1;
+    }
+
+    pthread_mutex_lock(&fs->ep_lock);
+    http_endpoint_t *old_p = fs->primary_ep;
+    http_endpoint_t *old_f = fs->fallback_ep;
+    fs->primary_ep = np;
+    fs->fallback_ep = nf;
+    fs->ep_gen++;
+    pthread_mutex_unlock(&fs->ep_lock);
+
+    if (old_p) { endpoint_drain_pool(old_p); endpoint_release(old_p); }
+    if (old_f) { endpoint_drain_pool(old_f); endpoint_release(old_f); }
+    pthread_mutex_unlock(&fs->refresh_lock);
+    return 0;
+}
+
 static int fetch_span_bytes(lazyfs_t *fs, uint64_t offset, size_t len, uint8_t **out_buf) {
+    if (len == 0) return -1;
+    if (offset > UINT64_MAX - (uint64_t)(len - 1)) return -1;
+
     if (fs->local_fd >= 0) {
-        uint8_t *buf = malloc(len ? len : 1);
+        uint8_t *buf = malloc(len);
         if (!buf) return -1;
         size_t got = 0;
         while (got < len) {
@@ -925,24 +1578,54 @@ static int fetch_span_bytes(lazyfs_t *fs, uint64_t offset, size_t len, uint8_t *
     char rspec[64];
     snprintf(rspec, sizeof(rspec), "bytes=%llu-%llu",
              (unsigned long long)offset, (unsigned long long)(offset + len - 1));
-    uint8_t *buf = NULL;
-    size_t got = 0;
-    if (fetch_http_range(&fs->primary, rspec, &buf, &got, NULL, NULL) == 0 && got == len) {
-        *out_buf = buf;
-        return 0;
+
+    for (int rtry = 0; rtry < 2; rtry++) {
+        if (rtry == 0 && __atomic_load_n(&fs->reload_req, __ATOMIC_ACQUIRE)) {
+            uint64_t g = 0;
+            pthread_mutex_lock(&fs->ep_lock); g = fs->ep_gen; pthread_mutex_unlock(&fs->ep_lock);
+            (void)refresh_endpoints(fs, g, 1);
+        }
+        http_endpoint_t *p = NULL, *f = NULL;
+        uint64_t seen_gen = 0;
+        acquire_endpoints(fs, &p, &f, &seen_gen);
+
+        uint8_t *buf = NULL;
+        size_t got = 0;
+        uint64_t rs = 0;
+        int st1 = 0, st2 = 0;
+        int ok = 0;
+        if (p && fetch_http_range(p, rspec, &buf, &got, &rs, NULL, &st1) == 0 &&
+            got == len && ((st1 == 206 && rs == offset) || (st1 == 200 && offset == 0))) {
+            ok = 1;
+        } else {
+            free(buf);
+            buf = NULL;
+            got = 0;
+            rs = 0;
+            if (f && fetch_http_range(f, rspec, &buf, &got, &rs, NULL, &st2) == 0 &&
+                got == len && ((st2 == 206 && rs == offset) || (st2 == 200 && offset == 0))) {
+                ok = 1;
+            } else {
+                free(buf);
+                buf = NULL;
+            }
+        }
+        endpoint_release(p);
+        endpoint_release(f);
+        if (ok) {
+            *out_buf = buf;
+            return 0;
+        }
+        if (rtry == 0 && (st1 == 401 || st1 == 403 || st2 == 401 || st2 == 403)) {
+            if (refresh_endpoints(fs, seen_gen, 0) == 0) continue;
+        }
+        break;
     }
-    free(buf);
-    buf = NULL;
-    got = 0;
-    if (fs->has_fallback && fetch_http_range(&fs->fallback, rspec, &buf, &got, NULL, NULL) == 0 && got == len) {
-        *out_buf = buf;
-        return 0;
-    }
-    free(buf);
     return -1;
 }
 
 static int fetch_suffix_bytes(lazyfs_t *fs, size_t hint, uint8_t **out_buf, size_t *out_len, uint64_t *out_file_size) {
+    if (hint == 0) return -1;
     if (fs->local_fd >= 0) {
         struct stat st;
         if (fstat(fs->local_fd, &st) != 0) return -1;
@@ -958,27 +1641,46 @@ static int fetch_suffix_bytes(lazyfs_t *fs, size_t hint, uint8_t **out_buf, size
 
     char rspec[64];
     snprintf(rspec, sizeof(rspec), "bytes=-%zu", hint);
-    uint8_t *buf = NULL;
-    size_t got = 0;
-    uint64_t rs = 0, total = 0;
-    if (fetch_http_range(&fs->primary, rspec, &buf, &got, &rs, &total) == 0 && got >= sizeof(sbximg_footer_t)) {
-        *out_buf = buf;
-        *out_len = got;
-        *out_file_size = total ? total : (rs + got);
-        return 0;
+    for (int rtry = 0; rtry < 2; rtry++) {
+        http_endpoint_t *p = NULL, *f = NULL;
+        uint64_t seen_gen = 0;
+        acquire_endpoints(fs, &p, &f, &seen_gen);
+
+        uint8_t *buf = NULL;
+        size_t got = 0;
+        uint64_t rs = 0, total = 0;
+        int st1 = 0, st2 = 0;
+        int ok = 0;
+        if (p && fetch_http_range(p, rspec, &buf, &got, &rs, &total, &st1) == 0 &&
+            got >= sizeof(sbximg_footer_t) && ((st1 == 206 && total >= got && rs + got == total) || (st1 == 200 && rs == 0))) {
+            ok = 1;
+        } else {
+            free(buf);
+            buf = NULL;
+            got = 0;
+            rs = 0;
+            total = 0;
+            if (f && fetch_http_range(f, rspec, &buf, &got, &rs, &total, &st2) == 0 &&
+                got >= sizeof(sbximg_footer_t) && ((st2 == 206 && total >= got && rs + got == total) || (st2 == 200 && rs == 0))) {
+                ok = 1;
+            } else {
+                free(buf);
+                buf = NULL;
+            }
+        }
+        endpoint_release(p);
+        endpoint_release(f);
+        if (ok) {
+            *out_buf = buf;
+            *out_len = got;
+            *out_file_size = total ? total : (rs + got);
+            return 0;
+        }
+        if (rtry == 0 && (st1 == 401 || st1 == 403 || st2 == 401 || st2 == 403)) {
+            if (refresh_endpoints(fs, seen_gen, 0) == 0) continue;
+        }
+        break;
     }
-    free(buf);
-    buf = NULL;
-    got = 0;
-    rs = 0;
-    total = 0;
-    if (fs->has_fallback && fetch_http_range(&fs->fallback, rspec, &buf, &got, &rs, &total) == 0 && got >= sizeof(sbximg_footer_t)) {
-        *out_buf = buf;
-        *out_len = got;
-        *out_file_size = total ? total : (rs + got);
-        return 0;
-    }
-    free(buf);
     return -1;
 }
 
@@ -1011,6 +1713,12 @@ static int load_toc(lazyfs_t *fs, uint32_t toc_hint) {
         log_err("SBXIMG1 footer CRC32 mismatch");
         return -1;
     }
+    if (ftr->toc_offset > UINT64_MAX - sizeof(sbximg_footer_t) ||
+        ftr->toc_comp_size > UINT64_MAX - ftr->toc_offset - sizeof(sbximg_footer_t)) {
+        free(suffix);
+        log_err("SBXIMG1 footer offset overflow");
+        return -1;
+    }
     uint64_t expected_fsz = ftr->toc_offset + ftr->toc_comp_size + sizeof(sbximg_footer_t);
     if (fsz != 0 && expected_fsz != fsz) {
         free(suffix);
@@ -1022,8 +1730,12 @@ static int load_toc(lazyfs_t *fs, uint32_t toc_hint) {
         log_err("SBXIMG1 suffix exceeds expected file size");
         return -1;
     }
-    if (ftr->toc_offset < sizeof(sbximg_header_t) || ftr->chunk_size == 0 || ftr->inode_count == 0 ||
-        ftr->toc_comp_size > 256ULL * 1024ULL * 1024ULL || ftr->toc_raw_size > 512ULL * 1024ULL * 1024ULL) {
+    if (ftr->toc_offset < sizeof(sbximg_header_t) ||
+        ftr->chunk_size < 512U || ftr->chunk_size > (16U * 1024U * 1024U) ||
+        ftr->inode_count == 0 || ftr->toc_comp_size == 0 ||
+        ftr->toc_comp_size > (256ULL * 1024ULL * 1024ULL) ||
+        ftr->toc_raw_size < sizeof(sbximg_toc_hdr_t) ||
+        ftr->toc_raw_size > (512ULL * 1024ULL * 1024ULL)) {
         free(suffix);
         log_err("SBXIMG1 footer dimensions out of range");
         return -1;
@@ -1039,7 +1751,7 @@ static int load_toc(lazyfs_t *fs, uint32_t toc_hint) {
     uint8_t *toc_comp = NULL;
     if (ftr->toc_offset >= suffix_start) {
         uint64_t rel = ftr->toc_offset - suffix_start;
-        if (rel + ftr->toc_comp_size > slen) {
+        if (rel > slen || ftr->toc_comp_size > slen - rel) {
             free(suffix);
             return -1;
         }
@@ -1048,7 +1760,12 @@ static int load_toc(lazyfs_t *fs, uint32_t toc_hint) {
         memcpy(toc_comp, suffix + rel, (size_t)ftr->toc_comp_size);
         free(suffix);
     } else {
-        size_t missing = (size_t)(suffix_start - ftr->toc_offset);
+        uint64_t missing_u64 = suffix_start - ftr->toc_offset;
+        if (missing_u64 > ftr->toc_comp_size || missing_u64 > (uint64_t)SIZE_MAX) {
+            free(suffix);
+            return -1;
+        }
+        size_t missing = (size_t)missing_u64;
         uint8_t *prefix = NULL;
         if (fetch_span_bytes(fs, ftr->toc_offset, missing, &prefix) != 0) {
             free(suffix);
@@ -1114,14 +1831,23 @@ static int load_toc(lazyfs_t *fs, uint32_t toc_hint) {
     fs->xval_size = th->xattr_value_table_size;
     fs->total_logical_bytes = th->total_logical_bytes;
 
-    uint64_t expected_toc_sz = sizeof(sbximg_toc_hdr_t)
-        + (uint64_t)fs->inode_count * sizeof(sbximg_inode_t)
-        + (uint64_t)fs->dentry_count * sizeof(sbximg_dentry_t)
-        + (uint64_t)fs->xattr_count * sizeof(sbximg_xattr_t)
-        + (uint64_t)fs->extent_count * sizeof(sbximg_extent_t)
-        + (uint64_t)fs->chunk_count * sizeof(sbximg_chunk_t)
-        + (uint64_t)fs->str_size
-        + (uint64_t)fs->xval_size;
+    uint64_t expected_toc_sz = sizeof(sbximg_toc_hdr_t);
+    uint64_t toc_terms[7] = {
+        (uint64_t)fs->inode_count * sizeof(sbximg_inode_t),
+        (uint64_t)fs->dentry_count * sizeof(sbximg_dentry_t),
+        (uint64_t)fs->xattr_count * sizeof(sbximg_xattr_t),
+        (uint64_t)fs->extent_count * sizeof(sbximg_extent_t),
+        (uint64_t)fs->chunk_count * sizeof(sbximg_chunk_t),
+        (uint64_t)fs->str_size,
+        (uint64_t)fs->xval_size,
+    };
+    for (int ti = 0; ti < 7; ti++) {
+        if (toc_terms[ti] > ftr->toc_raw_size - expected_toc_sz) {
+            log_err("TOC table sizes overflow");
+            return -1;
+        }
+        expected_toc_sz += toc_terms[ti];
+    }
     if (expected_toc_sz != ftr->toc_raw_size) {
         log_err("TOC table sizes mismatch");
         return -1;
@@ -1135,6 +1861,11 @@ static int load_toc(lazyfs_t *fs, uint32_t toc_hint) {
     fs->chunks = (const sbximg_chunk_t *)ptr; ptr += (size_t)fs->chunk_count * sizeof(sbximg_chunk_t);
     fs->strings = (const char *)ptr; ptr += fs->str_size;
     fs->xvals = ptr;
+
+    if (!S_ISDIR(fs->inodes[0].mode)) {
+        log_err("SBXIMG1 inode 1 must be a directory");
+        return -1;
+    }
 
     /* Strict bounds validation */
     for (uint32_t i = 0; i < fs->inode_count; i++) {
@@ -1151,24 +1882,72 @@ static int load_toc(lazyfs_t *fs, uint32_t toc_hint) {
     for (uint32_t i = 0; i < fs->dentry_count; i++) {
         const sbximg_dentry_t *d = &fs->dentries[i];
         if (d->child_ino == 0 || d->child_ino > fs->inode_count) return -1;
-        if ((uint64_t)d->name_off + d->name_len > fs->str_size) return -1;
+        if (d->name_len == 0 || (uint64_t)d->name_off + d->name_len > fs->str_size) return -1;
+        const char *dn = fs->strings + d->name_off;
+        if (memchr(dn, '/', d->name_len) != NULL || memchr(dn, '\0', d->name_len) != NULL) return -1;
+        if ((d->name_len == 1 && dn[0] == '.') || (d->name_len == 2 && dn[0] == '.' && dn[1] == '.')) return -1;
     }
+    /* Acyclic directory graph check from root inode 1 */
+    uint8_t *dir_vis = calloc(fs->inode_count, 1);
+    uint32_t *dir_stk = malloc((size_t)fs->inode_count * sizeof(uint32_t));
+    if (!dir_vis || !dir_stk) {
+        free(dir_vis);
+        free(dir_stk);
+        return -1;
+    }
+    size_t sp = 0;
+    dir_vis[0] = 1;
+    dir_stk[sp++] = 0;
+    while (sp > 0) {
+        uint32_t cur_idx = dir_stk[--sp];
+        const sbximg_inode_t *cur = &fs->inodes[cur_idx];
+        const sbximg_dentry_t *prev_d = NULL;
+        for (uint32_t di = 0; di < cur->child_count; di++) {
+            const sbximg_dentry_t *cd = &fs->dentries[cur->first_child + di];
+            if (prev_d != NULL) {
+                size_t mlen = prev_d->name_len < cd->name_len ? prev_d->name_len : cd->name_len;
+                int cmp = memcmp(fs->strings + prev_d->name_off, fs->strings + cd->name_off, mlen);
+                if (cmp > 0 || (cmp == 0 && prev_d->name_len >= cd->name_len)) {
+                    free(dir_vis);
+                    free(dir_stk);
+                    return -1;
+                }
+            }
+            prev_d = cd;
+            uint32_t cidx = cd->child_ino - 1;
+            if (S_ISDIR(fs->inodes[cidx].mode)) {
+                if (dir_vis[cidx]) {
+                    free(dir_vis);
+                    free(dir_stk);
+                    return -1;
+                }
+                dir_vis[cidx] = 1;
+                dir_stk[sp++] = cidx;
+            }
+        }
+    }
+    free(dir_vis);
+    free(dir_stk);
+
     for (uint32_t i = 0; i < fs->xattr_count; i++) {
         const sbximg_xattr_t *x = &fs->xattrs[i];
         if ((uint64_t)x->name_off + x->name_len > fs->str_size) return -1;
         if ((uint64_t)x->val_off + x->val_len > fs->xval_size) return -1;
+    }
+    for (uint32_t i = 0; i < fs->chunk_count; i++) {
+        const sbximg_chunk_t *c = &fs->chunks[i];
+        if (c->file_offset < sizeof(sbximg_header_t) ||
+            c->file_offset > ftr->toc_offset ||
+            c->comp_size > ftr->toc_offset - c->file_offset ||
+            c->raw_size > fs->chunk_size) return -1;
     }
     for (uint32_t i = 0; i < fs->extent_count; i++) {
         const sbximg_extent_t *e = &fs->extents[i];
         if (e->chunk_idx != SBXIMG_CHUNK_IDX_ZERO) {
             if (e->chunk_idx >= fs->chunk_count) return -1;
             const sbximg_chunk_t *c = &fs->chunks[e->chunk_idx];
-            if ((uint64_t)e->in_chunk_off + e->length > c->raw_size) return -1;
+            if ((uint64_t)e->in_chunk_off > c->raw_size || e->length > c->raw_size - e->in_chunk_off) return -1;
         }
-    }
-    for (uint32_t i = 0; i < fs->chunk_count; i++) {
-        const sbximg_chunk_t *c = &fs->chunks[i];
-        if (c->file_offset + c->comp_size > ftr->toc_offset || c->raw_size > fs->chunk_size) return -1;
     }
     return 0;
 }
@@ -1318,13 +2097,14 @@ static int cache_get_chunk(lazyfs_t *fs, uint32_t chunk_idx, int *out_slot) {
         inflight_group_t *inf = find_inflight_locked(fs, chunk_idx);
         if (inf != NULL) {
             inf->refcnt++;
-            while (!inf->done) {
+            while (!inf->done && !__atomic_load_n(&fs->stop, __ATOMIC_ACQUIRE)) {
                 pthread_cond_wait(&fs->cache_cond, &fs->cache_lock);
             }
-            int ok = inf->ok[chunk_idx - inf->base_chunk];
+            int done = inf->done;
+            int ok = done ? inf->ok[chunk_idx - inf->base_chunk] : 0;
             inflight_group_release_locked(inf);
             pthread_mutex_unlock(&fs->cache_lock);
-            if (!ok) return -EIO;
+            if (!done || !ok) return -EIO;
             continue;
         }
 
@@ -1455,17 +2235,28 @@ static void fill_fuse_attr(const lazyfs_t *fs, uint64_t nodeid, struct fuse_attr
     a->ino = nodeid;
     a->blksize = fs->chunk_size;
     if (nodeid <= fs->prefix_depth) {
-        a->mode = S_IFDIR | 0755;
+        if (fs->prefix_attrs && nodeid >= 1) {
+            const prefix_attr_t *pa = &fs->prefix_attrs[nodeid - 1];
+            a->mode = pa->mode ? pa->mode : (S_IFDIR | 0755);
+            a->uid = pa->uid;
+            a->gid = pa->gid;
+        } else {
+            a->mode = S_IFDIR | 0755;
+        }
         a->nlink = 3;
         return;
     }
     const sbximg_inode_t *ino = &fs->inodes[nodeid - fs->prefix_depth - 1];
     a->size = ino->size;
     a->blocks = (ino->size + 511ULL) / 512ULL;
-    uint64_t sec = (uint64_t)(ino->mtime_ns / 1000000000LL);
-    uint32_t nsec = (uint32_t)(ino->mtime_ns % 1000000000LL);
-    a->atime = a->mtime = a->ctime = sec;
-    a->atimensec = a->mtimensec = a->ctimensec = nsec;
+    int64_t sec = ino->mtime_ns / 1000000000LL;
+    int64_t rem = ino->mtime_ns % 1000000000LL;
+    if (rem < 0) {
+        sec -= 1;
+        rem += 1000000000LL;
+    }
+    a->atime = a->mtime = a->ctime = (uint64_t)sec;
+    a->atimensec = a->mtimensec = a->ctimensec = (uint32_t)rem;
     a->mode = ino->mode;
     a->nlink = ino->nlink;
     a->uid = ino->uid;
@@ -1575,7 +2366,7 @@ static void handle_fuse_request(lazyfs_t *fs, const uint8_t *req_buf, ssize_t re
     }
     case FUSE_DESTROY:
         fuse_reply(fs->fuse_fd, ih->unique, 0, NULL, 0);
-        fs->stop = 1;
+        __atomic_store_n(&fs->stop, 1, __ATOMIC_RELEASE);
         return;
     case FUSE_FORGET:
     case FUSE_BATCH_FORGET:
@@ -1630,7 +2421,7 @@ static void handle_fuse_request(lazyfs_t *fs, const uint8_t *req_buf, ssize_t re
             fuse_reply(fs->fuse_fd, ih->unique, -EROFS, NULL, 0);
             return;
         }
-        struct fuse_open_out oo = {.fh = ih->nodeid, .open_flags = FOPEN_KEEP_CACHE, .padding = 0};
+        struct fuse_open_out oo = {.fh = ih->nodeid, .open_flags = FOPEN_KEEP_CACHE};
         fuse_reply(fs->fuse_fd, ih->unique, 0, &oo, sizeof(oo));
         return;
     }
@@ -1645,7 +2436,7 @@ static void handle_fuse_request(lazyfs_t *fs, const uint8_t *req_buf, ssize_t re
             fuse_reply(fs->fuse_fd, ih->unique, -ENOENT, NULL, 0);
             return;
         }
-        struct fuse_open_out oo = {.fh = ih->nodeid, .open_flags = FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR, .padding = 0};
+        struct fuse_open_out oo = {.fh = ih->nodeid, .open_flags = FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR};
         fuse_reply(fs->fuse_fd, ih->unique, 0, &oo, sizeof(oo));
         return;
     }
@@ -1769,8 +2560,9 @@ static void handle_fuse_request(lazyfs_t *fs, const uint8_t *req_buf, ssize_t re
             return;
         }
 
-        uint32_t ext_idx = (ino->size <= fs->chunk_size) ? 0U : (uint32_t)(ri->offset / fs->chunk_size);
-        uint64_t ext_base = (ino->size <= fs->chunk_size) ? 0ULL : ((uint64_t)ext_idx * fs->chunk_size);
+        uint64_t ext_q = (ino->size <= fs->chunk_size) ? 0ULL : (ri->offset / fs->chunk_size);
+        uint32_t ext_idx = (ext_q > (uint64_t)ino->child_count) ? ino->child_count : (uint32_t)ext_q;
+        uint64_t ext_base = (ino->size <= fs->chunk_size) ? 0ULL : (ext_q * fs->chunk_size);
         size_t copied = 0;
 
         while (copied < to_read) {
@@ -1780,8 +2572,14 @@ static void handle_fuse_request(lazyfs_t *fs, const uint8_t *req_buf, ssize_t re
                 break;
             }
             const sbximg_extent_t *ext = &fs->extents[ino->first_child + ext_idx];
+            if (ext->length == 0) {
+                memset(out + copied, 0, to_read - copied);
+                copied = to_read;
+                break;
+            }
             uint64_t cur_off = ri->offset + copied;
-            size_t in_ext_off = (size_t)(cur_off - ext_base);
+            uint64_t in_ext_u64 = (cur_off >= ext_base) ? (cur_off - ext_base) : 0ULL;
+            size_t in_ext_off = (in_ext_u64 <= (uint64_t)SIZE_MAX) ? (size_t)in_ext_u64 : (size_t)ext->length;
             size_t rem_ext = (in_ext_off < ext->length) ? (ext->length - in_ext_off) : 0;
             size_t take = (to_read - copied < rem_ext) ? (to_read - copied) : rem_ext;
             if (take > 0) {
@@ -1796,14 +2594,14 @@ static void handle_fuse_request(lazyfs_t *fs, const uint8_t *req_buf, ssize_t re
                         return;
                     }
                     const uint8_t *cdata = fs->slots[slot].data;
-                    size_t copy_from = (size_t)ext->in_chunk_off + in_ext_off;
-                    if (copy_from + take > fs->slots[slot].len) {
+                    uint64_t copy_from_u64 = (uint64_t)ext->in_chunk_off + (uint64_t)in_ext_off;
+                    if (copy_from_u64 > fs->slots[slot].len || take > fs->slots[slot].len - (size_t)copy_from_u64) {
                         cache_put_chunk(fs, slot);
                         free(out);
                         fuse_reply(fs->fuse_fd, ih->unique, -EIO, NULL, 0);
                         return;
                     }
-                    memcpy(out + copied, cdata + copy_from, take);
+                    memcpy(out + copied, cdata + (size_t)copy_from_u64, take);
                     cache_put_chunk(fs, slot);
                 }
                 copied += take;
@@ -1851,7 +2649,7 @@ static void handle_fuse_request(lazyfs_t *fs, const uint8_t *req_buf, ssize_t re
             return;
         }
         if (gi->size == 0) {
-            struct fuse_getxattr_out go = {.size = vlen, .padding = 0};
+            struct fuse_getxattr_out go = {.size = vlen};
             fuse_reply(fs->fuse_fd, ih->unique, 0, &go, sizeof(go));
             return;
         }
@@ -1871,7 +2669,7 @@ static void handle_fuse_request(lazyfs_t *fs, const uint8_t *req_buf, ssize_t re
         const struct fuse_getxattr_in *gi = (const struct fuse_getxattr_in *)body;
         if (ih->nodeid <= fs->prefix_depth) {
             if (gi->size == 0) {
-                struct fuse_getxattr_out go = {.size = 0, .padding = 0};
+                struct fuse_getxattr_out go = {.size = 0};
                 fuse_reply(fs->fuse_fd, ih->unique, 0, &go, sizeof(go));
             } else {
                 fuse_reply(fs->fuse_fd, ih->unique, 0, NULL, 0);
@@ -1891,7 +2689,7 @@ static void handle_fuse_request(lazyfs_t *fs, const uint8_t *req_buf, ssize_t re
         int synth_opaque = (!has_opaque_entry && (ino->flags & SBXIMG_INODE_FLAG_OPAQUE));
         if (synth_opaque) need += 23;
         if (gi->size == 0) {
-            struct fuse_getxattr_out go = {.size = (uint32_t)need, .padding = 0};
+            struct fuse_getxattr_out go = {.size = (uint32_t)need};
             fuse_reply(fs->fuse_fd, ih->unique, 0, &go, sizeof(go));
             return;
         }
@@ -1959,27 +2757,113 @@ static void handle_fuse_request(lazyfs_t *fs, const uint8_t *req_buf, ssize_t re
     }
 }
 
-static void *worker_loop(void *arg) {
-    lazyfs_t *fs = (lazyfs_t *)arg;
-    uint8_t *buf = malloc(LAZYFS_READ_BUF_SIZE);
-    if (!buf) return NULL;
-    while (!fs->stop) {
-        ssize_t n = read(fs->fuse_fd, buf, LAZYFS_READ_BUF_SIZE);
-        if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == ENOENT) continue;
-            if (errno == ENODEV || errno == EBADF) break;
-            break;
-        }
-        if (n == 0) break;
-        handle_fuse_request(fs, buf, n);
+static int g_sig_pipe[2] = {-1, -1};
+static lazyfs_t *g_sig_fs = NULL;
+
+static void handle_term_sig(int sig) {
+    (void)sig;
+    if (g_sig_fs) __atomic_store_n(&g_sig_fs->stop, 1, __ATOMIC_RELEASE);
+    if (g_sig_pipe[1] >= 0) {
+        char b = 'T';
+        (void)write(g_sig_pipe[1], &b, 1);
     }
-    free(buf);
+}
+
+static void handle_hup_sig(int sig) {
+    (void)sig;
+    if (g_sig_fs) __atomic_store_n(&g_sig_fs->reload_req, 1, __ATOMIC_RELEASE);
+}
+
+static void handle_usr1_sig(int sig) {
+    (void)sig;
+}
+
+typedef struct {
+    lazyfs_t *fs;
+    int done;
+    pthread_t tid;
+} worker_ctx_t;
+
+static void *worker_loop(void *arg) {
+    worker_ctx_t *wctx = (worker_ctx_t *)arg;
+    lazyfs_t *fs = wctx->fs;
+    uint8_t *buf = malloc(LAZYFS_READ_BUF_SIZE);
+    if (buf) {
+        while (!__atomic_load_n(&fs->stop, __ATOMIC_ACQUIRE)) {
+            ssize_t n = read(fs->fuse_fd, buf, LAZYFS_READ_BUF_SIZE);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    if (__atomic_load_n(&fs->stop, __ATOMIC_ACQUIRE)) break;
+                    continue;
+                }
+                if (errno == EAGAIN || errno == ENOENT) continue;
+                break;
+            }
+            if (n == 0) break;
+            handle_fuse_request(fs, buf, n);
+        }
+        free(buf);
+    }
+    __atomic_store_n(&wctx->done, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&fs->exited_workers, 1, __ATOMIC_ACQ_REL);
+    if (g_sig_pipe[1] >= 0) {
+        char b = 'E';
+        (void)write(g_sig_pipe[1], &b, 1);
+    }
     return NULL;
 }
 
 /* ---------------------------------------------------------------- Prefix & CLI */
 
-static int parse_prefix(const char *raw, lazyfs_t *fs) {
+static void resolve_prefix_attrs(const char *stat_root, lazyfs_t *fs) {
+    if (fs->prefix_depth == 0) return;
+    fs->prefix_attrs = calloc(fs->prefix_depth, sizeof(prefix_attr_t));
+    if (!fs->prefix_attrs) return;
+    for (uint32_t i = 0; i < fs->prefix_depth; i++) {
+        fs->prefix_attrs[i].mode = S_IFDIR | 0755;
+        fs->prefix_attrs[i].uid = 0;
+        fs->prefix_attrs[i].gid = 0;
+    }
+
+    const char *roots_raw = (stat_root && *stat_root) ? stat_root : "/";
+    for (uint32_t i = 0; i < fs->prefix_depth; i++) {
+        char rel[PATH_MAX];
+        rel[0] = '\0';
+        size_t rpos = 0;
+        for (uint32_t j = 0; j < i; j++) {
+            int n = snprintf(rel + rpos, sizeof(rel) - rpos, "/%s", fs->prefix_names[j]);
+            if (n < 0 || (size_t)n >= sizeof(rel) - rpos) { rpos = 0; rel[0] = '\0'; break; }
+            rpos += (size_t)n;
+        }
+        char *rcopy = strdup(roots_raw);
+        if (!rcopy) break;
+        char *save = NULL;
+        for (char *root = strtok_r(rcopy, ":", &save); root != NULL; root = strtok_r(NULL, ":", &save)) {
+            if (!*root) continue;
+            char cand[PATH_MAX];
+            size_t rlen = strlen(root);
+            while (rlen > 1 && root[rlen - 1] == '/') rlen--;
+            if (rlen == 1 && root[0] == '/') {
+                snprintf(cand, sizeof(cand), "%s", rel[0] ? rel : "/");
+            } else {
+                size_t rel_len = strlen(rel);
+                if (rlen >= sizeof(cand) || rel_len >= sizeof(cand) - rlen) continue;
+                memcpy(cand, root, rlen);
+                memcpy(cand + rlen, rel, rel_len + 1);
+            }
+            struct stat st;
+            if (lstat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
+                fs->prefix_attrs[i].mode = S_IFDIR | (uint32_t)(st.st_mode & 07777);
+                fs->prefix_attrs[i].uid = st.st_uid;
+                fs->prefix_attrs[i].gid = st.st_gid;
+                break;
+            }
+        }
+        free(rcopy);
+    }
+}
+
+static int parse_prefix(const char *raw, const char *stat_root, lazyfs_t *fs) {
     if (!raw || !*raw || strcmp(raw, "/") == 0) return 0;
     char *copy = strdup(raw);
     if (!copy) return -1;
@@ -1999,7 +2883,12 @@ static int parse_prefix(const char *raw, lazyfs_t *fs) {
         if (cnt == cap) {
             cap *= 2;
             char **ns = realloc(segs, cap * sizeof(char *));
-            if (!ns) { free(copy); return -1; }
+            if (!ns) {
+                for (uint32_t i = 0; i < cnt; i++) free(segs[i]);
+                free(segs);
+                free(copy);
+                return -1;
+            }
             segs = ns;
         }
         segs[cnt++] = strdup(tok);
@@ -2007,6 +2896,7 @@ static int parse_prefix(const char *raw, lazyfs_t *fs) {
     free(copy);
     fs->prefix_depth = cnt;
     fs->prefix_names = segs;
+    resolve_prefix_attrs(stat_root, fs);
     return 0;
 }
 
@@ -2021,7 +2911,33 @@ static void write_pid_file(const char *path) {
     }
 }
 
+static void cleanup_lazyfs(lazyfs_t *fs) {
+    cache_destroy(fs);
+    free(fs->toc_buf);
+    fs->toc_buf = NULL;
+    if (fs->local_fd >= 0) { close(fs->local_fd); fs->local_fd = -1; }
+    endpoint_release(fs->primary_ep); fs->primary_ep = NULL;
+    endpoint_release(fs->fallback_ep); fs->fallback_ep = NULL;
+    free(fs->refresh_url); fs->refresh_url = NULL;
+    free(fs->refresh_token_file); fs->refresh_token_file = NULL;
+    free(fs->config_file); fs->config_file = NULL;
+    free(fs->prefix_stat_root); fs->prefix_stat_root = NULL;
+    if (fs->prefix_names) {
+        for (uint32_t i = 0; i < fs->prefix_depth; i++) free(fs->prefix_names[i]);
+        free(fs->prefix_names);
+        fs->prefix_names = NULL;
+    }
+    free(fs->prefix_attrs); fs->prefix_attrs = NULL;
+    pthread_mutex_destroy(&fs->ep_lock);
+    pthread_mutex_destroy(&fs->refresh_lock);
+}
+
 static int run_mount_daemon(lazyfs_t *fs, const char *mountpoint, const char *pid_file, int ready_wfd, uint64_t t0) {
+    if (ready_wfd >= 0 && ready_wfd <= STDERR_FILENO) {
+        int nfd = fcntl(ready_wfd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        close(ready_wfd);
+        ready_wfd = nfd;
+    }
     if (load_toc(fs, (uint32_t)(fs->toc_bytes ? fs->toc_bytes : LAZYFS_DEFAULT_TOC_HINT)) != 0) {
         if (ready_wfd >= 0) dprintf(ready_wfd, "ERR failed loading SBXIMG1 TOC\n");
         return 1;
@@ -2031,9 +2947,35 @@ static int run_mount_daemon(lazyfs_t *fs, const char *mountpoint, const char *pi
         return 1;
     }
 
+    if (pipe2(g_sig_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        if (ready_wfd >= 0) dprintf(ready_wfd, "ERR pipe2: %s\n", strerror(errno));
+        return 1;
+    }
+    g_sig_fs = fs;
+
+    struct sigaction sa_term, sa_hup, sa_usr1;
+    memset(&sa_term, 0, sizeof(sa_term));
+    sa_term.sa_handler = handle_term_sig;
+    sigemptyset(&sa_term.sa_mask);
+    sigaction(SIGTERM, &sa_term, NULL);
+    sigaction(SIGINT, &sa_term, NULL);
+
+    memset(&sa_hup, 0, sizeof(sa_hup));
+    sa_hup.sa_handler = handle_hup_sig;
+    sa_hup.sa_flags = SA_RESTART;
+    sigemptyset(&sa_hup.sa_mask);
+    sigaction(SIGHUP, &sa_hup, NULL);
+
+    memset(&sa_usr1, 0, sizeof(sa_usr1));
+    sa_usr1.sa_handler = handle_usr1_sig;
+    sigemptyset(&sa_usr1.sa_mask);
+    sigaction(SIGUSR1, &sa_usr1, NULL);
+
     fs->fuse_fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
     if (fs->fuse_fd < 0) {
         if (ready_wfd >= 0) dprintf(ready_wfd, "ERR open(/dev/fuse): %s\n", strerror(errno));
+        close(g_sig_pipe[0]); close(g_sig_pipe[1]);
+        g_sig_pipe[0] = g_sig_pipe[1] = -1;
         return 1;
     }
 
@@ -2044,18 +2986,83 @@ static int run_mount_daemon(lazyfs_t *fs, const char *mountpoint, const char *pi
     if (mount("sbx-lazyfs", mountpoint, "fuse.sbx-lazyfs", MS_RDONLY | MS_NOSUID, mopts) != 0) {
         int e = errno;
         if (ready_wfd >= 0) dprintf(ready_wfd, "ERR mount(%s): %s\n", mountpoint, strerror(e));
-        close(fs->fuse_fd);
+        close(fs->fuse_fd); fs->fuse_fd = -1;
+        close(g_sig_pipe[0]); close(g_sig_pipe[1]);
+        g_sig_pipe[0] = g_sig_pipe[1] = -1;
         return 1;
     }
 
+    if (ready_wfd >= 0) {
+        /* Daemonize cleanly before spawning worker threads so stdio/cwd/session changes never race workers. */
+        write_pid_file(pid_file);
+        setsid();
+        if ((!fs->config_file || fs->config_file[0] == '/') &&
+            (!fs->refresh_token_file || fs->refresh_token_file[0] == '/')) {
+            (void)chdir("/");
+        }
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > STDERR_FILENO) close(dn);
+        }
+    }
+
     uint32_t nw = fs->workers ? fs->workers : LAZYFS_DEFAULT_WORKERS;
-    pthread_t *threads = calloc(nw > 1 ? nw - 1 : 1, sizeof(pthread_t));
-    for (uint32_t i = 0; i + 1 < nw; i++) {
-        pthread_create(&threads[i], NULL, worker_loop, fs);
+    if (nw > LAZYFS_MAX_WORKERS) nw = LAZYFS_MAX_WORKERS;
+    worker_ctx_t *wctxs = calloc(nw, sizeof(worker_ctx_t));
+    if (!wctxs) {
+        if (pid_file) unlink(pid_file);
+        if (ready_wfd >= 0) { dprintf(ready_wfd, "ERR OOM allocating worker contexts\n"); close(ready_wfd); }
+        umount2(mountpoint, MNT_DETACH);
+        close(fs->fuse_fd); fs->fuse_fd = -1;
+        close(g_sig_pipe[0]); close(g_sig_pipe[1]);
+        g_sig_pipe[0] = g_sig_pipe[1] = -1;
+        return 1;
+    }
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    (void)pthread_attr_setstacksize(&attr, 512U * 1024U);
+    uint32_t created_nw = 0;
+    int create_failed = 0;
+    for (uint32_t i = 0; i < nw; i++) {
+        wctxs[i].fs = fs;
+        wctxs[i].done = 0;
+        if (pthread_create(&wctxs[i].tid, &attr, worker_loop, &wctxs[i]) != 0) {
+            create_failed = 1;
+            break;
+        }
+        created_nw++;
+    }
+    pthread_attr_destroy(&attr);
+
+    if (create_failed) {
+        __atomic_store_n(&fs->stop, 1, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&fs->cache_lock);
+        pthread_cond_broadcast(&fs->cache_cond);
+        pthread_mutex_unlock(&fs->cache_lock);
+        while (__atomic_load_n(&fs->exited_workers, __ATOMIC_ACQUIRE) < created_nw) {
+            for (uint32_t i = 0; i < created_nw; i++) {
+                if (!__atomic_load_n(&wctxs[i].done, __ATOMIC_ACQUIRE)) pthread_kill(wctxs[i].tid, SIGUSR1);
+            }
+            struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000L};
+            nanosleep(&ts, NULL);
+        }
+        for (uint32_t i = 0; i < created_nw; i++) pthread_join(wctxs[i].tid, NULL);
+        free(wctxs);
+        if (pid_file) unlink(pid_file);
+        if (ready_wfd >= 0) { dprintf(ready_wfd, "ERR pthread_create failed\n"); close(ready_wfd); }
+        umount2(mountpoint, MNT_DETACH);
+        close(fs->fuse_fd); fs->fuse_fd = -1;
+        close(g_sig_pipe[0]); close(g_sig_pipe[1]);
+        g_sig_pipe[0] = g_sig_pipe[1] = -1;
+        return 1;
     }
 
     uint64_t ms = monotonic_ms() - t0;
-    write_pid_file(pid_file);
+    if (ready_wfd < 0) write_pid_file(pid_file);
     if (ready_wfd >= 0) {
         dprintf(ready_wfd, "OK toc_rtts=%llu toc_bytes=%llu inodes=%u chunks=%u ms=%llu\n",
                 (unsigned long long)fs->toc_rtts,
@@ -2064,15 +3071,6 @@ static int run_mount_daemon(lazyfs_t *fs, const char *mountpoint, const char *pi
                 fs->chunk_count,
                 (unsigned long long)ms);
         close(ready_wfd);
-        setsid();
-        (void)chdir("/");
-        int dn = open("/dev/null", O_RDWR);
-        if (dn >= 0) {
-            dup2(dn, STDIN_FILENO);
-            dup2(dn, STDOUT_FILENO);
-            dup2(dn, STDERR_FILENO);
-            if (dn > STDERR_FILENO) close(dn);
-        }
     } else {
         fprintf(stderr, "sbx-timing: phase=lazyfs_mount toc_rtts=%llu toc_bytes=%llu inodes=%u chunks=%u ms=%llu\n",
                 (unsigned long long)fs->toc_rtts,
@@ -2083,68 +3081,127 @@ static int run_mount_daemon(lazyfs_t *fs, const char *mountpoint, const char *pi
         fflush(stderr);
     }
 
-    worker_loop(fs);
-    for (uint32_t i = 0; i + 1 < nw; i++) {
-        pthread_cancel(threads[i]);
-        pthread_join(threads[i], NULL);
+    /* Coordinator waits on g_sig_pipe for SIGTERM/SIGINT or FUSE_DESTROY/ENODEV exit. */
+    while (__atomic_load_n(&fs->exited_workers, __ATOMIC_ACQUIRE) < created_nw) {
+        struct pollfd pfd = {.fd = g_sig_pipe[0], .events = POLLIN, .revents = 0};
+        int timeout_ms = __atomic_load_n(&fs->stop, __ATOMIC_ACQUIRE) ? 20 : 1000;
+        (void)poll(&pfd, 1, timeout_ms);
+        char drain[64];
+        int saw_event = 0;
+        while (read(g_sig_pipe[0], drain, sizeof(drain)) > 0) saw_event = 1;
+        if (saw_event || __atomic_load_n(&fs->exited_workers, __ATOMIC_ACQUIRE) > 0) {
+            __atomic_store_n(&fs->stop, 1, __ATOMIC_RELEASE);
+            pthread_mutex_lock(&fs->cache_lock);
+            pthread_cond_broadcast(&fs->cache_cond);
+            pthread_mutex_unlock(&fs->cache_lock);
+            for (uint32_t i = 0; i < created_nw; i++) {
+                if (!__atomic_load_n(&wctxs[i].done, __ATOMIC_ACQUIRE)) {
+                    pthread_kill(wctxs[i].tid, SIGUSR1);
+                }
+            }
+        }
     }
-    free(threads);
-    close(fs->fuse_fd);
+
+    for (uint32_t i = 0; i < created_nw; i++) {
+        pthread_join(wctxs[i].tid, NULL);
+    }
+    free(wctxs);
+    close(fs->fuse_fd); fs->fuse_fd = -1;
+    close(g_sig_pipe[0]); close(g_sig_pipe[1]);
+    g_sig_pipe[0] = g_sig_pipe[1] = -1;
+    g_sig_fs = NULL;
     return 0;
 }
 
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
-    const char *url = NULL;
-    const char *fallback_url = NULL;
+    lazyfs_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.toc_hint = LAZYFS_DEFAULT_TOC_HINT;
+    cfg.cache_mb = LAZYFS_DEFAULT_CACHE_MB;
+    cfg.readahead = LAZYFS_DEFAULT_READAHEAD;
+    cfg.workers = LAZYFS_DEFAULT_WORKERS;
+
     const char *local_file = NULL;
     const char *mountpoint = NULL;
-    const char *prefix = NULL;
     const char *pid_file = NULL;
-    uint32_t toc_hint = LAZYFS_DEFAULT_TOC_HINT;
-    uint32_t cache_mb = LAZYFS_DEFAULT_CACHE_MB;
-    uint32_t readahead = LAZYFS_DEFAULT_READAHEAD;
-    uint32_t workers = LAZYFS_DEFAULT_WORKERS;
+    int config_fd = -1;
     int foreground = 0;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--url") == 0 && i + 1 < argc) url = argv[++i];
-        else if (strcmp(argv[i], "--fallback-url") == 0 && i + 1 < argc) fallback_url = argv[++i];
+        if (strcmp(argv[i], "--url") == 0 && i + 1 < argc) { free(cfg.url); cfg.url = strdup(argv[++i]); }
+        else if (strcmp(argv[i], "--fallback-url") == 0 && i + 1 < argc) { free(cfg.fallback_url); cfg.fallback_url = strdup(argv[++i]); }
+        else if (strcmp(argv[i], "--refresh-url") == 0 && i + 1 < argc) { free(cfg.refresh_url); cfg.refresh_url = strdup(argv[++i]); }
+        else if (strcmp(argv[i], "--refresh-token-file") == 0 && i + 1 < argc) { free(cfg.refresh_token_file); cfg.refresh_token_file = strdup(argv[++i]); }
+        else if (strcmp(argv[i], "--config-file") == 0 && i + 1 < argc) { free(cfg.config_file); cfg.config_file = strdup(argv[++i]); }
+        else if (strcmp(argv[i], "--config-fd") == 0 && i + 1 < argc) config_fd = (int)strtol(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--local-file") == 0 && i + 1 < argc) local_file = argv[++i];
         else if (strcmp(argv[i], "--mount") == 0 && i + 1 < argc) mountpoint = argv[++i];
-        else if (strcmp(argv[i], "--prefix") == 0 && i + 1 < argc) prefix = argv[++i];
+        else if (strcmp(argv[i], "--prefix") == 0 && i + 1 < argc) { free(cfg.prefix); cfg.prefix = strdup(argv[++i]); }
+        else if (strcmp(argv[i], "--prefix-stat-root") == 0 && i + 1 < argc) { free(cfg.prefix_stat_root); cfg.prefix_stat_root = strdup(argv[++i]); }
         else if (strcmp(argv[i], "--pid-file") == 0 && i + 1 < argc) pid_file = argv[++i];
-        else if (strcmp(argv[i], "--toc-hint") == 0 && i + 1 < argc) toc_hint = (uint32_t)strtoul(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--cache-mb") == 0 && i + 1 < argc) cache_mb = (uint32_t)strtoul(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--readahead-chunks") == 0 && i + 1 < argc) readahead = (uint32_t)strtoul(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc) workers = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--toc-hint") == 0 && i + 1 < argc) cfg.toc_hint = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--cache-mb") == 0 && i + 1 < argc) cfg.cache_mb = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--readahead-chunks") == 0 && i + 1 < argc) cfg.readahead = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--workers") == 0 && i + 1 < argc) cfg.workers = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--daemon") == 0) foreground = 0;
         else if (strcmp(argv[i], "--foreground") == 0) foreground = 1;
         else {
             log_err("unknown or incomplete option: %s", argv[i]);
+            free_lazyfs_cfg(&cfg);
             return 2;
         }
     }
 
-    if (!mountpoint || (!url && !local_file)) {
-        log_err("usage: sbx-lazyfs (--url URL | --local-file PATH) --mount DIR [options]");
+    if (config_fd >= 0) {
+        if (load_kv_from_fd(config_fd, &cfg) != 0) {
+            close(config_fd);
+            log_err("failed reading --config-fd");
+            free_lazyfs_cfg(&cfg);
+            return 2;
+        }
+        close(config_fd);
+    }
+    if (cfg.config_file && *cfg.config_file && (!cfg.url || !*cfg.url)) {
+        if (load_kv_from_file(cfg.config_file, &cfg) != 0) {
+            log_err("failed reading --config-file %s", cfg.config_file);
+            free_lazyfs_cfg(&cfg);
+            return 2;
+        }
+    }
+
+    if (!mountpoint || ((!cfg.url || !*cfg.url) && !local_file)) {
+        log_err("usage: sbx-lazyfs (--url URL | --config-fd FD | --config-file PATH | --local-file PATH) --mount DIR [options]");
+        free_lazyfs_cfg(&cfg);
         return 2;
     }
 
-    if (zstd_init_backend() != 0) return 1;
+    if (zstd_init_backend() != 0) {
+        free_lazyfs_cfg(&cfg);
+        return 1;
+    }
 
     lazyfs_t fs;
     memset(&fs, 0, sizeof(fs));
+    pthread_mutex_init(&fs.ep_lock, NULL);
+    pthread_mutex_init(&fs.refresh_lock, NULL);
     fs.local_fd = -1;
     fs.fuse_fd = -1;
-    fs.toc_bytes = toc_hint ? toc_hint : LAZYFS_DEFAULT_TOC_HINT;
-    fs.cache_slots = cache_mb ? cache_mb : LAZYFS_DEFAULT_CACHE_MB;
-    fs.readahead_chunks = readahead ? readahead : 1;
-    fs.workers = workers ? workers : LAZYFS_DEFAULT_WORKERS;
+    fs.toc_bytes = cfg.toc_hint ? cfg.toc_hint : LAZYFS_DEFAULT_TOC_HINT;
+    fs.cache_slots = cfg.cache_mb ? cfg.cache_mb : LAZYFS_DEFAULT_CACHE_MB;
+    fs.readahead_chunks = cfg.readahead ? cfg.readahead : 1;
+    fs.workers = cfg.workers ? cfg.workers : LAZYFS_DEFAULT_WORKERS;
+    if (fs.workers > LAZYFS_MAX_WORKERS) fs.workers = LAZYFS_MAX_WORKERS;
+    fs.refresh_url = cfg.refresh_url; cfg.refresh_url = NULL;
+    fs.refresh_token_file = cfg.refresh_token_file; cfg.refresh_token_file = NULL;
+    fs.config_file = cfg.config_file; cfg.config_file = NULL;
+    fs.prefix_stat_root = cfg.prefix_stat_root; cfg.prefix_stat_root = NULL;
 
-    if (parse_prefix(prefix, &fs) != 0) {
-        log_err("invalid --prefix: %s", prefix);
+    if (parse_prefix(cfg.prefix, fs.prefix_stat_root, &fs) != 0) {
+        log_err("invalid --prefix: %s", cfg.prefix);
+        free_lazyfs_cfg(&cfg);
+        cleanup_lazyfs(&fs);
         return 2;
     }
 
@@ -2152,53 +3209,49 @@ int main(int argc, char **argv) {
         fs.local_fd = open(local_file, O_RDONLY | O_CLOEXEC);
         if (fs.local_fd < 0) {
             log_err("cannot open local file %s: %s", local_file, strerror(errno));
+            free_lazyfs_cfg(&cfg);
+            cleanup_lazyfs(&fs);
             return 1;
         }
     } else {
-        if (parse_http_url(url, &fs.primary) != 0) {
-            log_err("invalid or unresolvable --url: %s", url);
+        fs.primary_ep = endpoint_create(cfg.url);
+        if (!fs.primary_ep) {
+            log_err("invalid or unresolvable URL");
+            free_lazyfs_cfg(&cfg);
+            cleanup_lazyfs(&fs);
             return 1;
         }
-        if (fallback_url && *fallback_url) {
-            if (parse_http_url(fallback_url, &fs.fallback) == 0) {
-                fs.has_fallback = 1;
-            }
+        if (cfg.fallback_url && *cfg.fallback_url) {
+            fs.fallback_ep = endpoint_create(cfg.fallback_url);
         }
     }
+    free_lazyfs_cfg(&cfg);
 
     uint64_t t0 = monotonic_ms();
     if (foreground) {
         int rc = run_mount_daemon(&fs, mountpoint, pid_file, -1, t0);
-        cache_destroy(&fs);
-        free(fs.toc_buf);
-        if (fs.local_fd >= 0) close(fs.local_fd);
-        else {
-            free_http_endpoint(&fs.primary);
-            if (fs.has_fallback) free_http_endpoint(&fs.fallback);
-        }
+        cleanup_lazyfs(&fs);
         return rc;
     }
 
     int ready_pipe[2];
     if (pipe2(ready_pipe, O_CLOEXEC) != 0) {
         log_err("pipe2 failed: %s", strerror(errno));
+        cleanup_lazyfs(&fs);
         return 1;
     }
     pid_t pid = fork();
     if (pid < 0) {
         log_err("fork failed: %s", strerror(errno));
+        close(ready_pipe[0]);
+        close(ready_pipe[1]);
+        cleanup_lazyfs(&fs);
         return 1;
     }
     if (pid == 0) {
         close(ready_pipe[0]);
         int rc = run_mount_daemon(&fs, mountpoint, pid_file, ready_pipe[1], t0);
-        cache_destroy(&fs);
-        free(fs.toc_buf);
-        if (fs.local_fd >= 0) close(fs.local_fd);
-        else {
-            free_http_endpoint(&fs.primary);
-            if (fs.has_fallback) free_http_endpoint(&fs.fallback);
-        }
+        cleanup_lazyfs(&fs);
         return rc;
     }
 
@@ -2208,8 +3261,9 @@ int main(int argc, char **argv) {
     close(ready_pipe[0]);
     if (rn <= 0) {
         int st = 0;
-        waitpid(pid, &st, 0);
+        waitpid_eintr(pid, &st);
         log_err("daemon exited prematurely before mount");
+        cleanup_lazyfs(&fs);
         return 1;
     }
     status[rn] = '\0';
@@ -2218,10 +3272,12 @@ int main(int argc, char **argv) {
     if (strncmp(status, "OK ", 3) == 0) {
         fprintf(stderr, "sbx-timing: phase=lazyfs_mount %s\n", status + 3);
         fflush(stderr);
+        cleanup_lazyfs(&fs);
         return 0;
     }
     int st = 0;
-    waitpid(pid, &st, 0);
+    waitpid_eintr(pid, &st);
     log_err("%s", strncmp(status, "ERR ", 4) == 0 ? status + 4 : status);
+    cleanup_lazyfs(&fs);
     return 1;
 }

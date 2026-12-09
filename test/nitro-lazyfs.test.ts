@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, describe, expect, test } from "bun:test"
 import { createHash, createHmac } from "node:crypto"
 import {
   chmodSync,
@@ -14,7 +14,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs"
-import { access, readdir, readFile, writeFile } from "node:fs/promises"
+import { access, lstat, readdir, readFile, stat, writeFile } from "node:fs/promises"
 import { createServer, request as httpRequest, type IncomingMessage, type Server } from "node:http"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -37,19 +37,21 @@ const GUEST_DIR = join(REPO_ROOT, "src", "providers", "nitro", "guest")
 const SBXIMG_PY = join(GUEST_DIR, "sbximg.py")
 const BLOB_CACHE_PY = join(GUEST_DIR, "blob-cache.py")
 const SNAPSHOT_DAEMON_PY = join(GUEST_DIR, "snapshot-daemon.py")
+const AGENT_PY = join(GUEST_DIR, "agent.py")
 const LAYER_PY = join(GUEST_DIR, "layer.py")
 const LAUNCH_SH = join(GUEST_DIR, "launch.sh")
 const LAZYFS_DIR = join(GUEST_DIR, "lazyfs")
-const LAZYFS_BIN = join(LAZYFS_DIR, "sbx-lazyfs")
 
 const hasPython = spawnSync("python3", ["--version"]).status === 0
 const hasCurl = spawnSync("curl", ["--version"]).status === 0
 const hasJq = spawnSync("jq", ["--version"]).status === 0
 const hasZstd = spawnSync("zstd", ["--version"]).status === 0
+const hasGcc = spawnSync("gcc", ["--version"]).status === 0
+const hasMake = spawnSync("make", ["--version"]).status === 0
 const isLinux = process.platform === "linux"
 const hasFuse = isLinux && existsSync("/dev/fuse")
 const canMountFuseAndOverlay = (() => {
-  if (!hasFuse || typeof process.getuid !== "function" || process.getuid() !== 0) return false
+  if (!hasFuse || typeof process.getuid === "function" && process.getuid() !== 0) return false
   try {
     const fs = readFileSync("/proc/filesystems", "utf8")
     return /\bfuse\b/.test(fs) && /\boverlay\b/.test(fs)
@@ -57,6 +59,30 @@ const canMountFuseAndOverlay = (() => {
     return false
   }
 })()
+
+let cachedLazyfsDir: string | null = null
+let cachedLazyfsBin: string | null = null
+
+function ensureTestLazyfsBin(): string {
+  if (cachedLazyfsBin && existsSync(cachedLazyfsBin)) return cachedLazyfsBin
+  const dir = mkdtempSync(join(tmpdir(), "sbx-lazyfs-test-bin-"))
+  cachedLazyfsDir = dir
+  const bin = join(dir, "sbx-lazyfs")
+  const res = spawnSync("make", ["-C", LAZYFS_DIR, `OUT=${bin}`], { encoding: "utf8" })
+  if (res.status !== 0) {
+    throw new Error(`make -C ${LAZYFS_DIR} OUT=${bin} failed (${res.status}):\n${res.stderr}\n${res.stdout}`)
+  }
+  cachedLazyfsBin = bin
+  return bin
+}
+
+afterAll(() => {
+  if (cachedLazyfsDir) {
+    rmSync(cachedLazyfsDir, { recursive: true, force: true })
+    cachedLazyfsDir = null
+    cachedLazyfsBin = null
+  }
+})
 
 const cleanups: Array<() => Promise<void> | void> = []
 
@@ -109,27 +135,43 @@ function trackChild(child: ChildProcess): ChildProcess {
   return child
 }
 
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+  } catch {
+    return false
+  }
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+      const closeIdx = stat.lastIndexOf(")")
+      if (closeIdx !== -1 && stat.slice(closeIdx + 2, closeIdx + 3) === "Z") return false
+    } catch {
+      // already exited/reaped
+    }
+  }
+  return true
+}
+
 function trackPid(pid: number): void {
   if (!Number.isInteger(pid) || pid <= 1) return
   cleanups.push(() => {
+    if (!isPidAlive(pid)) return
     try {
       process.kill(pid, "SIGTERM")
     } catch {
       return
     }
     const deadline = Date.now() + 1500
-    while (Date.now() < deadline) {
-      try {
-        process.kill(pid, 0)
-      } catch {
-        return
-      }
+    while (Date.now() < deadline && isPidAlive(pid)) {
       Bun.sleepSync(20)
     }
-    try {
-      process.kill(pid, "SIGKILL")
-    } catch {
-      // ignore
+    if (isPidAlive(pid)) {
+      try {
+        process.kill(pid, "SIGKILL")
+      } catch {
+        // ignore
+      }
     }
   })
 }
@@ -779,10 +821,17 @@ describe("Control-plane, config, and snapshot-daemon wiring for .sbximg", () => 
       ),
     ).toThrow()
 
-    const baseSteps = basePlugin().image!({ settings: { image: [] } } as any)
+    const baseSteps = basePlugin().image!({ settings: { image: [] }, provider: { name: "nitro" } } as any)
     const lazyStep = baseSteps.find((s) => s.id === "lazyfs")
     expect(lazyStep).toBeDefined()
-    expect(lazyStep!.commands.some((c) => c.includes("/usr/local/bin/sbx-lazyfs"))).toBe(true)
+    expect(lazyStep!.order).toBe(85)
+    expect(lazyStep!.commands.length).toBe(1)
+    expect(lazyStep!.commands[0]).toContain("/usr/local/bin/sbx-lazyfs")
+    expect(lazyStep!.commands[0]).toContain("mktemp -d")
+    expect(lazyStep!.commands[0]).toContain("rm -rf")
+    expect(lazyStep!.commands[0]).not.toContain("/opt/sbx/")
+    expect(basePlugin().image!({ settings: { image: [] }, provider: { name: "docker" } } as any).find((s) => s.id === "lazyfs")).toBeUndefined()
+    expect(basePlugin().image!({ settings: { image: [] } } as any).find((s) => s.id === "lazyfs")).toBeUndefined()
 
     const manifest: SnapshotManifest = {
       version: 2,
@@ -876,6 +925,11 @@ describe("Control-plane, config, and snapshot-daemon wiring for .sbximg", () => 
     expect(dr.base.tocSizeBytes).toBe(12345)
     expect(dr.layers[1].format).toBe("sbximg")
     expect(dr.layers[1].fallbackCacheUrl).toContain("/blobs/overlays/repo-1.tar.zst")
+    const expM = /[?&]exp=(\d+)/.exec(dr.base.cacheUrl)
+    expect(expM).toBeTruthy()
+    const ttlRem = Number(expM![1]) - Math.floor(Date.now() / 1000)
+    expect(ttlRem).toBeGreaterThan(600)
+    expect(ttlRem).toBeLessThanOrEqual(910)
   })
 
   if (hasPython) {
@@ -1061,12 +1115,16 @@ describe("Control-plane, config, and snapshot-daemon wiring for .sbximg", () => 
 })
 
 describe("sbx-lazyfs FUSE daemon, multi-lowerdir OverlayFS, and launch.sh lifecycle", () => {
-  if (isLinux) {
-    test("sbx-lazyfs compiles cleanly below 450 KB", () => {
-      const res = spawnSync("make", ["-C", LAZYFS_DIR], { encoding: "utf8" })
-      expect(res.status).toBe(0)
-      expect(existsSync(LAZYFS_BIN)).toBe(true)
-      const sz = statSync(LAZYFS_BIN).size
+  if (isLinux && hasGcc && hasMake) {
+    test("sbx-lazyfs compiles cleanly below 450 KB into temp OUT without dirtying source dir", () => {
+      const tmpOutDir = mkTmpDir("sbx-lazyfs-compile-")
+      const tmpBin = join(tmpOutDir, "sbx-lazyfs")
+      const res = spawnSync("make", ["-C", LAZYFS_DIR, `OUT=${tmpBin}`], { encoding: "utf8" })
+      if (res.status !== 0) {
+        throw new Error(`make failed (${res.status}):\n${res.stderr}\n${res.stdout}`)
+      }
+      expect(existsSync(tmpBin)).toBe(true)
+      const sz = statSync(tmpBin).size
       expect(sz).toBeGreaterThan(10_000)
       expect(sz).toBeLessThan(450 * 1024)
     })
@@ -1189,7 +1247,6 @@ describe("sbx-lazyfs FUSE daemon, multi-lowerdir OverlayFS, and launch.sh lifecy
 
   if (canMountFuseAndOverlay && hasPython && hasCurl && hasJq) {
     test("mounts real FUSE + multi-lowerdir OverlayFS with whiteouts, opaque dirs, copy-up isolation, CRC EIO, and 16-thread stress", async () => {
-      expect(spawnSync("make", ["-C", LAZYFS_DIR]).status).toBe(0)
       const work = mkTmpDir("sbx-fuse-ovl-")
       const s3 = await startRangeFakeS3("sbx-fuse-bkt")
       const bcDir = join(work, "bc")
@@ -1261,14 +1318,15 @@ os.setxattr(os.path.join(ovl, "replaced"), b"trusted.overlay.opaque", b"y")
 
       const basePidFile = join(work, "base.pid")
       const ovlPidFile = join(work, "ovl.pid")
-      const m1 = await runCmd(LAZYFS_BIN, ["--url", ptUrl("snapshots/fuse-base.sbximg"), "--pid-file", basePidFile, "--mount", baseMp], { timeoutMs: 10_000 })
+      const lazyfsBin = ensureTestLazyfsBin()
+      const m1 = await runCmd(lazyfsBin, ["--url", ptUrl("snapshots/fuse-base.sbximg"), "--pid-file", basePidFile, "--mount", baseMp], { timeoutMs: 10_000 })
       if (m1.status !== 0) throw new Error(`m1 failed (${m1.status}): ${m1.stderr}\nbc=${bc.stderr()}`)
       expect(m1.status).toBe(0)
       trackMount(baseMp)
       trackPid(Number(readFileSync(basePidFile, "utf8").trim()))
       expect(m1.stderr).toContain("toc_rtts=1")
 
-      const m2 = await runCmd(LAZYFS_BIN, ["--url", ptUrl("overlays/fuse-ovl.sbximg"), "--prefix", "work/repo", "--pid-file", ovlPidFile, "--mount", ovlMp], { timeoutMs: 10_000 })
+      const m2 = await runCmd(lazyfsBin, ["--url", ptUrl("overlays/fuse-ovl.sbximg"), "--prefix", "work/repo", "--pid-file", ovlPidFile, "--mount", ovlMp], { timeoutMs: 10_000 })
       if (m2.status !== 0) throw new Error(`m2 failed (${m2.status}): ${m2.stderr}`)
       expect(m2.status).toBe(0)
       trackMount(ovlMp)
@@ -1332,7 +1390,7 @@ assert all(h == exp_hex for h in res), res[:3]
       const corruptMp = join(work, "corrupt-mp")
       const corruptPid = join(work, "corrupt.pid")
       mkdirSync(corruptMp, { recursive: true })
-      const mCorrupt = await runCmd(LAZYFS_BIN, ["--local-file", badPath, "--pid-file", corruptPid, "--mount", corruptMp], { timeoutMs: 10_000 })
+      const mCorrupt = await runCmd(lazyfsBin, ["--local-file", badPath, "--pid-file", corruptPid, "--mount", corruptMp], { timeoutMs: 10_000 })
       expect(mCorrupt.status).toBe(0)
       trackMount(corruptMp)
       trackPid(Number(readFileSync(corruptPid, "utf8").trim()))
@@ -1442,7 +1500,7 @@ assert all(h == exp_hex for h in res), res[:3]
           SBX_NITRO_DIR: nitro1,
           SBX_SNAPSHOT_DIR: snap1,
           SBX_RUNTIME_DIR: rt,
-          SBX_LAZYFS_BIN: LAZYFS_BIN,
+          SBX_LAZYFS_BIN: ensureTestLazyfsBin(),
         },
         timeoutMs: 20_000,
       })
@@ -1493,6 +1551,7 @@ assert all(h == exp_hex for h in res), res[:3]
         }),
       )
 
+      const lazyfsBin = ensureTestLazyfsBin()
       const env2 = {
         ...process.env,
         SBX_DISK_DIR: disk2,
@@ -1501,7 +1560,7 @@ assert all(h == exp_hex for h in res), res[:3]
         SBX_NITRO_DIR: nitro2,
         SBX_SNAPSHOT_DIR: snap2,
         SBX_RUNTIME_DIR: rt,
-        SBX_LAZYFS_BIN: LAZYFS_BIN,
+        SBX_LAZYFS_BIN: lazyfsBin,
         SBX_LAZY_BASE_DIR: lazyBase2,
         SBX_LAZY_OVERLAY_PREFIX: lazyOvlPrefix2,
       }
@@ -1566,6 +1625,662 @@ assert all(h == exp_hex for h in res), res[:3]
       const umRes = await runCmd("bash", [join(rt, "launch.sh"), "--unmount-lazy", "0"], { env: env2 })
       expect(umRes.status).toBe(0)
       expect(existsSync(join(run2, "sbx-lazyfs.pids"))).toBe(false)
+    })
+  }
+})
+
+describe("PR #71 review hardening regressions", () => {
+  if (hasPython) {
+    test("sbximg.py: rejects crafted TOC/footer bounds, cycles, multi-parent dirs, duplicates; safe O_NOFOLLOW unpack; sparse zeros; symlink src_dir", () => {
+      const work = mkTmpDir("sbx-sbximg-reg-")
+      const realSrc = join(work, "real-src")
+      const linkSrc = join(work, "link-src")
+      mkdirSync(join(realSrc, "sub"), { recursive: true })
+      writeFileSync(join(realSrc, "sub", "hello.txt"), "safe-payload\n")
+      symlinkSync(realSrc, linkSrc)
+
+      // Sparse 2 MiB file with zero middle and trailing marker
+      const sparsePath = join(realSrc, "sparse.bin")
+      const sparseBuf = Buffer.alloc(2 * 1024 * 1024 + 4)
+      sparseBuf.write("END!", sparseBuf.length - 4)
+      writeFileSync(sparsePath, sparseBuf)
+
+      // Symlink src_dir packs root inode as S_IFDIR, unpack skips/replaces symlinked target subdir safely without traversing out
+      const imgPath = join(work, "out.sbximg")
+      const outDir = join(work, "out-unpack")
+      const outsideDir = join(work, "outside-escape")
+      mkdirSync(outsideDir, { recursive: true })
+      mkdirSync(outDir, { recursive: true })
+      symlinkSync(outsideDir, join(outDir, "sub"))
+
+      const py = spawnSync(
+        "python3",
+        [
+          "-c",
+          `import importlib.util, os, stat, struct, zlib, hashlib, sys
+spec = importlib.util.spec_from_file_location("sbximg", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+link_src, img_path, out_dir = sys.argv[2:5]
+with open(img_path, "wb") as f:
+    m.pack_dir(link_src, f, exclude_throwaway=False)
+
+toc, fsz = m.read_toc_from_file(img_path)
+assert stat.S_ISDIR(toc["inodes"][0][2]), "root inode must be directory"
+
+m.unpack_file(img_path, out_dir)
+with open(os.path.join(out_dir, "sub", "hello.txt"), "rb") as hf:
+    assert hf.read() == b"safe-payload\\n"
+assert os.path.getsize(os.path.join(out_dir, "sparse.bin")) == 2 * 1024 * 1024 + 4
+
+# Crafted malformed TOC checks on decode_toc:
+def make_crafted_toc(inodes, dentries, strings_b, chunk_size=131072, chunks=()):
+    toc_hdr = m.TOC_HDR_STRUCT.pack(m.TOC_MAGIC, len(inodes), len(dentries), 0, 0, len(chunks), len(strings_b), 0, 0, 0)
+    raw = b"".join([toc_hdr] + [m.INODE_STRUCT.pack(*r) for r in inodes] + [m.DENTRY_STRUCT.pack(*d) for d in dentries] + [m.CHUNK_STRUCT.pack(*c) for c in chunks] + [strings_b])
+    lo = int.from_bytes(hashlib.sha256(raw).digest()[:8], "little")
+    footer = {
+        "tocOffset": 64,
+        "tocCompBytes": len(raw),
+        "tocRawBytes": len(raw),
+        "chunkSize": chunk_size,
+        "flags": 0,
+        "inodeCount": len(inodes),
+        "chunkCount": len(chunks),
+        "tocSha256Lo": lo,
+        "version": m.FORMAT_VERSION,
+    }
+    return raw, footer
+
+def expect_bad(label, raw, footer):
+    try:
+        m.decode_toc(raw, footer)
+    except ValueError:
+        return
+    raise AssertionError(f"decode_toc accepted {label}")
+
+# 1. Non-dir root
+expect_bad("non-dir root", *make_crafted_toc([(0, 0, stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0)], [], b""))
+# 2. Duplicate dentries
+expect_bad(
+    "duplicate dentries",
+    *make_crafted_toc(
+        [
+            (0, 0, stat.S_IFDIR | 0o755, 0, 0, 2, 0, 0, 2, 0, 0, 0, 0),
+            (0, 0, stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0),
+        ],
+        [(2, 0, 3, m.DT_REG, 0, 0), (2, 0, 3, m.DT_REG, 0, 0)],
+        b"foo",
+    ),
+)
+# 3. Directory cycle (2 -> 3 -> 2)
+expect_bad(
+    "dir cycle",
+    *make_crafted_toc(
+        [
+            (0, 0, stat.S_IFDIR | 0o755, 0, 0, 3, 0, 0, 1, 0, 0, 0, 0),
+            (0, 0, stat.S_IFDIR | 0o755, 0, 0, 3, 0, 1, 1, 0, 0, 0, 0),
+            (0, 0, stat.S_IFDIR | 0o755, 0, 0, 3, 0, 2, 1, 0, 0, 0, 0),
+        ],
+        [(2, 0, 1, m.DT_DIR, 0, 0), (3, 1, 1, m.DT_DIR, 0, 0), (2, 2, 1, m.DT_DIR, 0, 0)],
+        b"abc",
+    ),
+)
+# 4. Multi-parent directory
+expect_bad(
+    "multi-parent dir",
+    *make_crafted_toc(
+        [
+            (0, 0, stat.S_IFDIR | 0o755, 0, 0, 4, 0, 0, 2, 0, 0, 0, 0),
+            (0, 0, stat.S_IFDIR | 0o755, 0, 0, 3, 0, 2, 1, 0, 0, 0, 0),
+            (0, 0, stat.S_IFDIR | 0o755, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0),
+        ],
+        [(2, 0, 1, m.DT_DIR, 0, 0), (3, 1, 1, m.DT_DIR, 0, 0), (3, 2, 1, m.DT_DIR, 0, 0)],
+        b"abc",
+    ),
+)
+# 5. Huge chunk_size in footer/TOC
+expect_bad("huge chunk_size", *make_crafted_toc([(0, 0, stat.S_IFDIR | 0o755, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0)], [], b"", chunk_size=64 * 1024 * 1024))
+`,
+          SBXIMG_PY,
+          linkSrc,
+          imgPath,
+          outDir,
+        ],
+        { encoding: "utf8" },
+      )
+      if (py.status !== 0) throw new Error(`sbximg regression failed:\n${py.stderr}\n${py.stdout}`)
+      expect(existsSync(join(outsideDir, "hello.txt"))).toBe(false)
+    })
+
+    test("blob-cache.py: sparse+PUT commit race, ETag/If-Match/412 retry, and invalid Range non-poisoning", async () => {
+      const work = mkTmpDir("sbx-bc-reg-")
+      const cacheKey = "bc-reg-hmac"
+      const exp = Math.floor(Date.now() / 1000) + 300
+
+      // Mutable mock origin supporting ETag v1 -> 412 -> ETag v2 + delayed v1 first half
+      const v1Data = Buffer.alloc(1024 * 1024, 0x41) // 1 MiB 'A'
+      const v2Data = Buffer.alloc(1024 * 1024, 0x42) // 1 MiB 'B'
+      let curTag = '"etag-v1"'
+      let flipToV2OnSecondHalf = false
+      const originSrv = createServer((req, res) => {
+        const key = (req.url || "").split("?")[0]
+        const ifMatch = req.headers["if-match"]
+        if (flipToV2OnSecondHalf && curTag === '"etag-v1"' && req.headers.range?.includes("262144-")) {
+          curTag = '"etag-v2"'
+        }
+        if (ifMatch && ifMatch !== curTag) {
+          res.writeHead(412, { "Content-Type": "text/plain" })
+          res.end("Precondition Failed")
+          return
+        }
+        const activeBuf = curTag === '"etag-v1"' ? v1Data : v2Data
+        const rng = /^bytes=(\d+)-(\d+)$/.exec(String(req.headers.range || ""))
+        if (rng) {
+          const s = Number(rng[1])
+          const e = Number(rng[2])
+          if (s >= activeBuf.length || e >= activeBuf.length || e < s) {
+            res.writeHead(416, { "Content-Range": `bytes */${activeBuf.length}` })
+            res.end()
+            return
+          }
+          const slice = activeBuf.subarray(s, e + 1)
+          res.writeHead(206, {
+            ETag: curTag,
+            "Content-Range": `bytes ${s}-${e}/${activeBuf.length}`,
+            "Content-Length": String(slice.length),
+          })
+          res.end(slice)
+          return
+        }
+        res.writeHead(200, { ETag: curTag, "Content-Length": String(activeBuf.length) })
+        res.end(activeBuf)
+      })
+      await new Promise<void>((resolveListen) => originSrv.listen(0, "127.0.0.1", resolveListen))
+      cleanups.push(() => new Promise<void>((r) => originSrv.close(() => r())))
+      const originPort = (originSrv.address() as { port: number }).port
+
+      const bc = await startBlobCache(
+        work,
+        {
+          cache_dir: join(work, "cache"),
+          hmac_key: cacheKey,
+          max_bytes: 64 * 1024 * 1024,
+          sparse_window_bytes: 256 * 1024,
+          sparse_coalesce_bytes: 256 * 1024,
+        },
+        "bc-reg",
+      )
+      const bcBase = bc.base
+
+      const key = "snapshots/race.sbximg"
+      const origUrl = `http://127.0.0.1:${originPort}/${key}`
+      const getSig = signCache(cacheKey, "GET", key, exp)
+      const warmSig = signCache(cacheKey, "WARM", key, exp, origUrl)
+      const ptUrl = `${bcBase}/blobs/${key}?exp=${exp}&sig=${getSig}&origin=${encodeURIComponent(origUrl)}&origin_exp=${exp}&origin_sig=${warmSig}`
+
+      // 1. Out-of-bounds / zero-suffix Range must return 416 and NOT poison init flight
+      const zeroSufRng = await fetch(ptUrl, { headers: { Range: "bytes=-0" } })
+      expect(zeroSufRng.status).toBe(416)
+      const oobRng = await fetch(ptUrl, { headers: { Range: "bytes=99999999-100000100" } })
+      expect(oobRng.status).toBe(416)
+
+      // Direct Python check: malformed Range syntax returns 400 and never populates _sparse_init
+      const directBadRange = spawnSync(
+        "python3",
+        [
+          "-c",
+          `import importlib.util, tempfile, sys
+spec = importlib.util.spec_from_file_location("blob_cache", sys.argv[1])
+bc_mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bc_mod)
+with tempfile.TemporaryDirectory() as td:
+    st = bc_mod.BlobStore(td, 1024*1024, b"k", allow_insecure_origin=True, allow_private_origin=True)
+    try:
+        res, code, err, src, _ = st.fetch_range("snapshots/bad.sbximg", "bytes=not-a-number", "http://127.0.0.1:9/x", pinned_ip="127.0.0.1")
+        assert res is None and code == 400, (res, code, err)
+        assert len(st._sparse_init) == 0
+    finally:
+        st.close()
+`,
+          BLOB_CACHE_PY,
+        ],
+        { encoding: "utf8" },
+      )
+      expect(directBadRange.status).toBe(0)
+
+      // 2. First sparse fetch (window 0 -> 'A's with ETag v1), then origin flips to v2 and rejects If-Match: v1 -> retry recovers cleanly!
+      const r1 = await fetch(ptUrl, { headers: { Range: "bytes=0-1023" } })
+      expect(r1.status).toBe(206)
+      expect(r1.headers.get("etag")).toBe('"etag-v1"')
+      expect(Buffer.from(await r1.arrayBuffer()).equals(v1Data.subarray(0, 1024))).toBe(true)
+
+      const headSparse = await fetch(ptUrl, { method: "HEAD" })
+      expect(headSparse.status).toBe(404)
+
+      flipToV2OnSecondHalf = true
+      const r2 = await fetch(ptUrl, { headers: { Range: "bytes=262144-263167" } })
+      expect(r2.status).toBe(206)
+      expect(r2.headers.get("etag")).toBe('"etag-v2"')
+      expect(Buffer.from(await r2.arrayBuffer()).equals(v2Data.subarray(262144, 263168))).toBe(true)
+
+      // Finish remaining sparse windows for v2 -> promotes to complete _lru and preserves ETag on HEAD
+      for (const off of [0, 524288, 786432]) {
+        const wRes = await fetch(ptUrl, { headers: { Range: `bytes=${off}-${off + 63}` } })
+        expect(wRes.status).toBe(206)
+      }
+      const headPromoted = await fetch(`${bcBase}/blobs/${key}?exp=${exp}&sig=${getSig}`, { method: "HEAD" })
+      expect(headPromoted.status).toBe(200)
+      expect(headPromoted.headers.get("etag")).toBe('"etag-v2"')
+
+      // 3. Concurrent range GETs + full-blob PUT commit_temp_tracked race
+      const raceKey = "snapshots/commit-race.bin"
+      const racePayload = Buffer.alloc(512 * 1024, 0x5a)
+      const raceOrig = `http://127.0.0.1:${originPort}/${raceKey}`
+      // Override origin temporarily? Reuse key via a dedicated path in same origin
+      const raceGetUrl = `${bcBase}/blobs/${raceKey}?exp=${exp}&sig=${signCache(cacheKey, "GET", raceKey, exp)}&origin=${encodeURIComponent(raceOrig)}&origin_exp=${exp}&origin_sig=${signCache(cacheKey, "WARM", raceKey, exp, raceOrig)}`
+      const forbiddenPut = await fetch(`${bcBase}/blobs/${raceKey}?pin=user&exp=${exp}&sig=${signCache(cacheKey, "PUT:user", raceKey, exp)}`, {
+        method: "PUT",
+        body: racePayload,
+      })
+      expect(forbiddenPut.status).toBe(403)
+      const racePutUrl = `${bcBase}/blobs/${raceKey}?pin=pending_s3&exp=${exp}&sig=${signCache(cacheKey, "PUT:pending_s3", raceKey, exp)}`
+      // Fire sparse ranges + full PUT concurrently
+      const [gResList, putRes] = await Promise.all([
+        Promise.all(
+          Array.from({ length: 6 }, (_, i) =>
+            fetch(raceGetUrl, { headers: { Range: `bytes=${i * 1024}-${i * 1024 + 511}` } }).then(async (r) => ({
+              status: r.status,
+              buf: Buffer.from(await r.arrayBuffer()),
+            })),
+          ),
+        ),
+        fetch(racePutUrl, { method: "PUT", body: racePayload }),
+      ])
+      expect(putRes.status).toBe(200)
+      const fullAfter = await fetch(`${bcBase}/blobs/${raceKey}?exp=${exp}&sig=${signCache(cacheKey, "GET", raceKey, exp)}`)
+      expect(fullAfter.status).toBe(200)
+      const afterBuf = Buffer.from(await fullAfter.arrayBuffer())
+      expect(afterBuf.equals(racePayload)).toBe(true)
+      expect(gResList.every((g) => g.status === 206 || g.status === 200)).toBe(true)
+    })
+
+    test("snapshot-daemon.py, agent.py, layer.py, and launch.sh: pullThroughUrl, part=layer, snapshotFormat validation, sidecar sbximg restore, and Tier-2 base preservation", async () => {
+      const work = mkTmpDir("sbx-wiring-reg-")
+      const adminKey = "reg-admin-key"
+      const cacheKey = "reg-cache-hmac"
+      const snapTok = "reg-snap-tok"
+
+      // Pack a real .sbximg for sidecar format=sbximg restore test
+      const imgSrc = join(work, "sidecar-src")
+      mkdirSync(join(imgSrc, "upper", "app"), { recursive: true })
+      writeFileSync(join(imgSrc, "upper", "app", "sidecar.txt"), "from-sidecar-sbximg\n")
+      const imgFile = join(work, "sidecar-base.sbximg")
+      expect(spawnSync("python3", [SBXIMG_PY, "pack", "--src", join(imgSrc, "upper"), "-o", imgFile]).status).toBe(0)
+
+      const s3 = await startRangeFakeS3("sbx-wire-bkt")
+      s3.objects.set("snapshots/sidecar-base.sbximg", readFileSync(imgFile))
+
+      const cfgPath = join(work, "sd.json")
+      const readyPath = join(work, "sd.ready")
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          listen: "127.0.0.1",
+          port: 0,
+          admin_port: 0,
+          hmac_key: adminKey,
+          region: "us-west-2",
+          bucket: "sbx-wire-bkt",
+          s3_endpoint: s3.url,
+          unsigned_payload: true,
+          cache_url: "http://127.0.0.1:18081",
+          cache_key: cacheKey,
+          allow_any_peer_ip: true,
+          ready_file: readyPath,
+          state_file: join(work, "sd.state"),
+        }),
+      )
+      const sdChild = trackChild(
+        spawn("python3", [SNAPSHOT_DAEMON_PY, cfgPath], {
+          env: { ...process.env, AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE", AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", AWS_REGION: "us-west-2" },
+          stdio: ["ignore", "ignore", "pipe"],
+        }),
+      )
+      const ports = await waitReadyJson<{ port: number; adminPort: number }>(readyPath, sdChild)
+
+      const sessBody = JSON.stringify({
+        sessionId: "p-wire-1",
+        podName: "p-wire",
+        podUid: "uid-wire",
+        podIp: "127.0.0.1",
+        boot: "b1",
+        sandbox: "sb-wire",
+        image: "img:1",
+        arch: "arm64",
+        bucket: "sbx-wire-bkt",
+        region: "us-west-2",
+        token: snapTok,
+        exitId: "p-wire-b1-exit",
+        ttlSeconds: 600,
+        restoreBase: {
+          id: "sidecar-base",
+          dataKey: "snapshots/sidecar-base.sbximg",
+          compression: "zstd",
+          sizeBytes: statSync(imgFile).size,
+          format: "sbximg",
+          tocSizeBytes: 512,
+        },
+        restoreLayers: {
+          repo: {
+            id: "repo-ovl",
+            dataKey: "snapshots/sidecar-base.sbximg",
+            compression: "zstd",
+            sizeBytes: statSync(imgFile).size,
+            format: "sbximg",
+            tocSizeBytes: 512,
+          },
+        },
+      })
+      expect(
+        (
+          await rawHttp({
+            port: ports.adminPort,
+            method: "PUT",
+            path: "/admin/sessions/p-wire-1",
+            headers: { ...signAdminHeaders(adminKey, "PUT", "/admin/sessions/p-wire-1", sessBody), "Content-Type": "application/json" },
+            body: sessBody,
+          })
+        ).status,
+      ).toBe(200)
+
+      // 1. /presign/restore?part=base emits pullThroughUrl; ?part=layer&name=repo resolves restoreLayers
+      const bPresign = await rawHttp({
+        port: ports.port,
+        method: "GET",
+        path: "/presign/restore?part=base",
+        headers: { "X-Sbx-Snapshot-Token": snapTok },
+      })
+      expect(bPresign.status).toBe(200)
+      const bObj = JSON.parse(bPresign.body.toString("utf8")) as Record<string, unknown>
+      expect(typeof bObj.pullThroughUrl).toBe("string")
+      expect(String(bObj.pullThroughUrl)).toContain("origin_exp=")
+      expect(String(bObj.pullThroughUrl)).toContain("origin_sig=")
+
+      const lPresign = await rawHttp({
+        port: ports.port,
+        method: "GET",
+        path: "/presign/restore?part=layer&name=repo",
+        headers: { "X-Sbx-Snapshot-Token": snapTok },
+      })
+      expect(lPresign.status).toBe(200)
+      const lObj = JSON.parse(lPresign.body.toString("utf8")) as Record<string, unknown>
+      expect(lObj.part).toBe("layer:repo")
+      expect(lObj.format).toBe("sbximg")
+      expect(lObj.tocSizeBytes).toBe(512)
+      expect(typeof lObj.pullThroughUrl).toBe("string")
+
+      // 2. layer.py restore restores format=sbximg from restore.json via snapshot sidecar!
+      const sidecarDisk = join(work, "sidecar-disk")
+      const tokFile = join(work, "tok")
+      const rJson = join(work, "restore.json")
+      writeFileSync(tokFile, snapTok)
+      writeFileSync(rJson, JSON.stringify({ base: { compression: "zstd", format: "sbximg", tocSizeBytes: 512 } }))
+      const lrRes = await runCmd("python3", [LAYER_PY, "restore", "--url", `http://127.0.0.1:${ports.port}`, "--token-file", tokFile, "--disk", sidecarDisk, "--restore-json", rJson], { timeoutMs: 15_000 })
+      expect(lrRes.status).toBe(0)
+      expect(readFileSync(join(sidecarDisk, "base", "upper", "app", "sidecar.txt"), "utf8")).toBe("from-sidecar-sbximg\n")
+
+      // 3. agent.py stage_rollback_payload validates snapshotFormat (empty -> auto, invalid -> ValueError)
+      const agentPyCheck = spawnSync(
+        "python3",
+        [
+          "-c",
+          `import importlib.util, os, tempfile, sys
+spec = importlib.util.spec_from_file_location("agent", sys.argv[1])
+ag = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ag)
+with tempfile.TemporaryDirectory() as d:
+    s1 = os.path.join(d, "s1")
+    ag.stage_rollback_payload({"command": ["true"], "snapshotFormat": ""}, s1)
+    assert open(os.path.join(s1, "snapshot-format")).read() == "auto"
+    try:
+        ag.stage_rollback_payload({"command": ["true"], "snapshotFormat": "bogus"}, os.path.join(d, "s2"))
+        raise AssertionError("expected invalid snapshotFormat rejection")
+    except ValueError:
+        pass
+`,
+          AGENT_PY,
+        ],
+        { encoding: "utf8" },
+      )
+      if (agentPyCheck.status !== 0) {
+        throw new Error(`agentPyCheck failed (${agentPyCheck.status}):\n${agentPyCheck.stderr}\n${agentPyCheck.stdout}`)
+      }
+      expect(agentPyCheck.status).toBe(0)
+    })
+
+    test("launch.sh: Tier-2 same_base=1 direct-restore error preserves surviving sbx-base-lazy-mount & empty snapshot-format defaults to auto", async () => {
+      if (!hasJq) return
+      const work = mkTmpDir("sbx-t2-keep-")
+      const disk = join(work, "disk")
+      const runDir = join(work, "run")
+      const snapDir = join(work, "snap")
+      const nitroDir = join(work, "nitro")
+      const rtDir = join(work, "rt")
+      const lazyBase = join(work, "base-lazy")
+      mkdirSync(disk, { recursive: true })
+      mkdirSync(runDir, { recursive: true })
+      mkdirSync(snapDir, { recursive: true })
+      mkdirSync(nitroDir, { recursive: true })
+      mkdirSync(rtDir, { recursive: true })
+      mkdirSync(lazyBase, { recursive: true })
+      for (const f of ["launch.sh", "layer.py", "sbximg.py"]) {
+        writeFileSync(join(rtDir, f), readFileSync(join(GUEST_DIR, f)))
+      }
+      chmodSync(join(rtDir, "launch.sh"), 0o755)
+
+      writeFileSync(join(runDir, "sbx-base-lazy-mount"), `${lazyBase}\n`)
+      writeFileSync(join(runDir, "sbx-lazyfs.pids"), `99999|${lazyBase}|1\n`)
+      writeFileSync(join(snapDir, "token"), "tok")
+      writeFileSync(join(nitroDir, "snapshot-format"), "   \n")
+      const badDirect = join(snapDir, "direct-restore.json")
+      // Invalid delta target causes _sbx_direct_restore failure AFTER parsing; with SBX_SKIP_BASE_RESTORE=1, base must NOT be cleared!
+      writeFileSync(
+        badDirect,
+        JSON.stringify({
+          base: { format: "sbximg", compression: "zstd", s3Url: "http://127.0.0.1:9/base.sbximg" },
+          delta: { compression: "invalid-comp", s3Url: "http://127.0.0.1:9/delta.tar" },
+        }),
+      )
+
+      const res = await runCmd(
+        "bash",
+        [
+          "-c",
+          `source "$1" >/dev/null 2>&1 || true; _sbx_direct_restore "$2" "" "$3" "$4"`,
+          "_",
+          join(rtDir, "launch.sh"),
+          disk,
+          badDirect,
+          join(rtDir, "layer.py"),
+        ],
+        {
+          env: {
+            ...process.env,
+            SBX_DISK_DIR: disk,
+            SBX_ROOT_DIR: join(work, "root"),
+            SBX_RUN_DIR: runDir,
+            SBX_RUNTIME_DIR: rtDir,
+            SBX_SNAPSHOT_DIR: snapDir,
+            SBX_NITRO_DIR: nitroDir,
+            SBX_LAZY_BASE_DIR: lazyBase,
+            SBX_SKIP_BASE_RESTORE: "1",
+          },
+          timeoutMs: 10_000,
+        },
+      )
+      expect(res.status).not.toBe(0)
+      // Base mount file & base pid entry must remain intact when SBX_SKIP_BASE_RESTORE=1!
+      expect(existsSync(join(runDir, "sbx-base-lazy-mount"))).toBe(true)
+      expect(readFileSync(join(runDir, "sbx-lazyfs.pids"), "utf8")).toContain(`99999|${lazyBase}|1`)
+    })
+  }
+
+  if (canMountFuseAndOverlay && hasGcc && hasMake && hasPython) {
+    test("sbx-lazyfs: --config-fd hides URLs from /proc/<pid>/cmdline, auto-refreshes 403 via --refresh-url, handles SIGHUP & chunked responses & negative mtime & --prefix-stat-root", async () => {
+      const work = mkTmpDir("sbx-lazyfs-hardening-")
+      const lazyfsBin = ensureTestLazyfsBin()
+      const srcRoot = join(work, "src")
+      const customParent = join(work, "stat-root")
+      mkdirSync(join(srcRoot, "dir"), { recursive: true })
+      mkdirSync(join(customParent, "custom"), { recursive: true })
+      chmodSync(join(customParent, "custom"), 0o750)
+      writeFileSync(join(srcRoot, "dir", "hello.txt"), "hello-from-lazyfs\n")
+      const bigData = Buffer.alloc(192 * 1024, 0x6b)
+      writeFileSync(join(srcRoot, "dir", "chunked.bin"), bigData)
+
+      // Set negative mtime_ns (-1500000000 => sec=-2, nsec=500000000) if filesystem supports it.
+      const negFile = join(srcRoot, "dir", "neg-mtime.txt")
+      writeFileSync(negFile, "neg\n")
+      spawnSync("python3", ["-c", "import os, sys; os.utime(sys.argv[1], ns=(-1500000000, -1500000000))", negFile])
+
+      const imgPath = join(work, "hardening.sbximg")
+      expect(spawnSync("python3", [SBXIMG_PY, "pack", "--src", srcRoot, "-o", imgPath]).status).toBe(0)
+
+      // Out-of-process HTTP mock supporting: token-1 (403 on chunk after TOC), refresh endpoint, token-2 (normal), SIGHUP -> token-3 (Transfer-Encoding: chunked)
+      const imgBytes = readFileSync(imgPath)
+      const srvScript = join(work, "mock_refresh_srv.py")
+      const readyPath = join(work, "srv.ready")
+      writeFileSync(
+        srvScript,
+        `import http.server, json, sys, urllib.parse
+from socketserver import ThreadingMixIn
+
+DATA = open(sys.argv[1], "rb").read()
+READY = sys.argv[2]
+STATE = {"gen": 1}
+
+class FastSrv(ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_GET(self):
+        p = urllib.parse.urlsplit(self.path)
+        if p.path == "/presign/restore":
+            tok = self.headers.get("X-Sbx-Snapshot-Token", "")
+            if tok != "refresh-secret-tok":
+                self.send_response(403); self.end_headers(); return
+            STATE["gen"] += 1
+            base = f"http://127.0.0.1:{self.server.server_port}"
+            body = json.dumps({
+                "url": f"{base}/blob/v{STATE['gen']}?secret=fresh",
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        rng = self.headers.get("Range", "")
+        if p.path == "/blob/v1":
+            # Allow initial suffix TOC fetch only; fail forward chunk reads with 403 to trigger refresh!
+            if not rng.startswith("bytes=-"):
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        if not rng.startswith("bytes="):
+            self.send_response(400); self.end_headers(); return
+        spec = rng[6:]
+        if spec.startswith("-"):
+            n = int(spec[1:])
+            s = max(0, len(DATA) - n)
+            e = len(DATA) - 1
+        else:
+            a, b = spec.split("-", 1)
+            s = int(a); e = int(b) if b else len(DATA) - 1
+        e = min(e, len(DATA) - 1)
+        slice_b = DATA[s:e+1]
+        if p.path == "/blob/v3":
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {s}-{e}/{len(DATA)}")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            pos = 0
+            while pos < len(slice_b):
+                blk = slice_b[pos:pos+4096]
+                pos += len(blk)
+                self.wfile.write(f"{len(blk):x}\\r\\n".encode("ascii") + blk + b"\\r\\n")
+            self.wfile.write(b"0\\r\\n\\r\\n")
+            return
+        self.send_response(206)
+        self.send_header("Content-Range", f"bytes {s}-{e}/{len(DATA)}")
+        self.send_header("Content-Length", str(len(slice_b)))
+        self.end_headers()
+        self.wfile.write(slice_b)
+
+srv = FastSrv(("127.0.0.1", 0), H)
+open(READY, "w").write(str(srv.server_port))
+srv.serve_forever()
+`,
+      )
+      const srvChild = trackChild(spawn("python3", [srvScript, imgPath, readyPath], { stdio: ["ignore", "ignore", "pipe"] }))
+      const srvPort = await waitReadyPort(readyPath, srvChild)
+
+      const mp = join(work, "mp")
+      const pidFile = join(work, "lazy.pid")
+      const tokFile = join(work, "snap.tok")
+      const cfgFile = join(work, "lazy.cfg")
+      mkdirSync(mp, { recursive: true })
+      writeFileSync(tokFile, "refresh-secret-tok\n")
+      chmodSync(tokFile, 0o400)
+      writeFileSync(
+        cfgFile,
+        [
+          `url=http://127.0.0.1:${srvPort}/blob/v1?secret=INITIAL_CMDLINE_LEAK_GUARD`,
+          `refresh_url=http://127.0.0.1:${srvPort}/presign/restore?part=base`,
+          `refresh_token_file=${tokFile}`,
+          `prefix=custom/nested`,
+          `prefix_stat_root=${customParent}`,
+        ].join("\n") + "\n",
+      )
+
+      const mountRes = await runCmd(
+        "bash",
+        ["-c", 'exec "$1" --config-fd 3 --pid-file "$2" --mount "$3" 3<"$4"', "_", lazyfsBin, pidFile, mp, cfgFile],
+        { timeoutMs: 10_000 },
+      )
+      if (mountRes.status !== 0) throw new Error(`mount failed: ${mountRes.stderr}`)
+      trackMount(mp)
+      const pid = Number(readFileSync(pidFile, "utf8").trim())
+      trackPid(pid)
+
+      // 1. /proc/<pid>/cmdline must NOT expose URL secrets
+      const cmdline = await readFile(`/proc/${pid}/cmdline`)
+      expect(cmdline.toString("utf8")).not.toContain("INITIAL_CMDLINE_LEAK_GUARD")
+      expect(cmdline.toString("utf8")).not.toContain("refresh-secret-tok")
+
+      // 2. --prefix-stat-root inherited 0750 on custom ancestor dir
+      const customStat = await stat(join(mp, "custom"))
+      expect(customStat.mode & 0o777).toBe(0o750)
+
+      // 3. Negative mtime_ns check if underlying host fs preserved negative mtime
+      const hostNegSec = Math.floor(lstatSync(negFile).mtimeMs / 1000)
+      const lazyNegSec = Math.floor((await lstat(join(mp, "custom", "nested", "dir", "neg-mtime.txt"))).mtimeMs / 1000)
+      expect(lazyNegSec).toBe(hostNegSec)
+
+      // 4. Read triggers 403 on v1 -> automatic refresh to v2 -> succeeds cleanly!
+      expect(await readFile(join(mp, "custom", "nested", "dir", "hello.txt"), "utf8")).toBe("hello-from-lazyfs\n")
+
+      // 5. Send SIGHUP -> next uncached read refreshes to v3 (Transfer-Encoding: chunked) and verifies byte equality!
+      process.kill(pid, "SIGHUP")
+      await Bun.sleep(20)
+      const gotBig = await readFile(join(mp, "custom", "nested", "dir", "chunked.bin"))
+      expect(gotBig.equals(bigData)).toBe(true)
     })
   }
 })

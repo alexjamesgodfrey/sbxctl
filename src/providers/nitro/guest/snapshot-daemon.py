@@ -945,6 +945,44 @@ def _normalize_restore_docker(raw: object) -> dict | None:
     return out
 
 
+def _normalize_restore_layers(raw: object) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            name = str(k or "").strip()
+            norm = _normalize_restore_layer(v)
+            if name and norm:
+                out[name] = norm
+    elif isinstance(raw, list):
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            norm = _normalize_restore_layer(entry)
+            if name and norm:
+                out[name] = norm
+    return out
+
+
+def _build_pull_through_url(cache_get: str, cache_warm: str, s3_url: str) -> str | None:
+    if not (cache_get and cache_warm and s3_url):
+        return None
+    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(cache_warm).query, keep_blank_values=False)
+    origin_exp = (qs.get("exp") or [""])[0]
+    origin_sig = (qs.get("sig") or [""])[0]
+    if not origin_exp or not origin_sig:
+        return None
+    sep = "&" if "?" in cache_get else "?"
+    params = urllib.parse.urlencode(
+        {
+            "origin": s3_url,
+            "origin_exp": origin_exp,
+            "origin_sig": origin_sig,
+        }
+    )
+    return f"{cache_get}{sep}{params}"
+
+
 class CacheBlobMissingError(RuntimeError):
     """Raised when local blob-cache returns 404 for a queued pending_s3 write-back blob."""
 
@@ -1008,6 +1046,7 @@ class TenantSession:
         self.restore_base = _normalize_restore_layer(spec.get("restoreBase") or spec.get("restore_base"))
         self.restore_delta = _normalize_restore_layer(spec.get("restoreDelta") or spec.get("restore_delta"))
         self.restore_docker = _normalize_restore_docker(spec.get("restoreDocker") or spec.get("restore_docker"))
+        self.restore_layers = _normalize_restore_layers(spec.get("restoreLayers") or spec.get("restore_layers"))
 
         self.lock = threading.Lock()
         self.evicted = False
@@ -2177,7 +2216,23 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     fmt,
                     int(sess.restore_base.get("toc_size_bytes") or 0),
                 )
-            self._send_json(400, {"error": "part must be base, delta, or docker"})
+            if part == "layer":
+                layer_name = (qs.get("name") or [""])[0].strip()
+                layer = sess.restore_layers.get(layer_name) if layer_name else None
+                if not layer:
+                    self._send_json(404, {"error": f"no restore layer {layer_name!r} configured"})
+                    return None
+                dk = str(layer["data_key"])
+                fmt = str(layer.get("format") or ("sbximg" if dk.endswith(".sbximg") else "tar"))
+                return (
+                    f"layer:{layer_name}",
+                    dk,
+                    str(layer.get("compression") or "zstd"),
+                    int(layer.get("size_bytes") or 0),
+                    fmt,
+                    int(layer.get("toc_size_bytes") or 0),
+                )
+            self._send_json(400, {"error": "part must be base, delta, docker, or layer"})
             return None
 
         def _iter_request_body(self):
@@ -2279,6 +2334,9 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             if cache_get and cache_warm:
                 resp["cacheUrl"] = cache_get
                 resp["cacheWarmUrl"] = cache_warm
+                pt_url = _build_pull_through_url(cache_get, cache_warm, s3_url)
+                if pt_url:
+                    resp["pullThroughUrl"] = pt_url
             self._send_json(200, resp)
 
         def _handle_proxy_restore(self, sess: TenantSession, qs: dict[str, list[str]]) -> None:

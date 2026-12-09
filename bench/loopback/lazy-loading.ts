@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { createHash, createHmac } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises"
@@ -14,10 +14,11 @@ const GUEST_DIR = join(REPO_ROOT, "src", "providers", "nitro", "guest")
 const SBXIMG_PY = join(GUEST_DIR, "sbximg.py")
 const BLOB_CACHE_PY = join(GUEST_DIR, "blob-cache.py")
 const LAZYFS_DIR = join(GUEST_DIR, "lazyfs")
-const LAZYFS_BIN = join(LAZYFS_DIR, "sbx-lazyfs")
 
 const LAZYFS_MAX_BYTES = 450 * 1024 // 460800 bytes (< 450 KB target)
 const MiB = 1024 * 1024
+const hasGcc = spawnSync("gcc", ["--version"]).status === 0
+const hasMake = spawnSync("make", ["--version"]).status === 0
 
 const canMountFuseAndOverlay = (() => {
   if (process.platform !== "linux" || !existsSync("/dev/fuse")) return false
@@ -505,10 +506,67 @@ interface MountedSandbox {
   readonly upper: string
   readonly work: string
   readonly pids: number[]
+  readonly pidFiles: ReadonlyArray<string>
   readonly tocRtts: number
 }
 
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+  } catch {
+    return false
+  }
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+      const closeIdx = stat.lastIndexOf(")")
+      if (closeIdx !== -1 && stat.slice(closeIdx + 2, closeIdx + 3) === "Z") return false
+    } catch {
+      // already exited/reaped
+    }
+  }
+  return true
+}
+
+async function terminatePid(pid: number): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 1 || !isPidAlive(pid)) return
+  try {
+    process.kill(pid, "SIGTERM")
+  } catch {
+    return
+  }
+  const dl = Date.now() + 1500
+  while (Date.now() < dl && isPidAlive(pid)) {
+    await Bun.sleep(20)
+  }
+  if (isPidAlive(pid)) {
+    try {
+      process.kill(pid, "SIGKILL")
+    } catch {
+      // exited
+    }
+  }
+}
+
+async function unmountPathsAndPids(mounts: ReadonlyArray<string>, pidFiles: ReadonlyArray<string>): Promise<void> {
+  for (const mp of mounts) {
+    if (!existsSync("/proc/mounts") || !readFileSync("/proc/mounts", "utf8").includes(` ${mp} `)) continue
+    await runCmd("umount", [mp], { timeoutMs: 5000 }).catch(() => {})
+    if (existsSync("/proc/mounts") && readFileSync("/proc/mounts", "utf8").includes(` ${mp} `)) {
+      await runCmd("umount", ["-l", mp], { timeoutMs: 5000 }).catch(() => {})
+    }
+  }
+  for (const pf of pidFiles) {
+    if (!existsSync(pf)) continue
+    const pid = Number(readFileSync(pf, "utf8").trim())
+    rmSync(pf, { force: true })
+    await terminatePid(pid)
+  }
+}
+
 async function mountLazySandbox(opts: {
+  scope: BenchScope
+  lazyfsBin: string
   sandboxDir: string
   baseUrl: string
   ovlUrl: string
@@ -533,13 +591,16 @@ async function mountLazySandbox(opts: {
     mkdir(merged, { recursive: true }),
   ])
 
+  // Register cleanup BEFORE starting daemons/mounts so partial failures or SIGINT never leak mounts or processes.
+  opts.scope.onCleanup(() => unmountPathsAndPids([merged, ovlMp, baseMp], [ovlPidFile, basePidFile]))
+
   const baseHintArgs = opts.baseTocHintBytes ? ["--toc-hint", String(opts.baseTocHintBytes)] : []
   const ovlHintArgs = opts.ovlTocHintBytes ? ["--toc-hint", String(opts.ovlTocHintBytes)] : []
   const t0 = performance.now()
   const [mBase, mOvlFuse] = await Promise.all([
-    runCmd(LAZYFS_BIN, ["--url", opts.baseUrl, ...baseHintArgs, "--pid-file", basePidFile, "--mount", baseMp], { timeoutMs: 25_000 }),
+    runCmd(opts.lazyfsBin, ["--url", opts.baseUrl, ...baseHintArgs, "--pid-file", basePidFile, "--mount", baseMp], { timeoutMs: 25_000 }),
     runCmd(
-      LAZYFS_BIN,
+      opts.lazyfsBin,
       ["--url", opts.ovlUrl, "--prefix", opts.ovlPrefix ?? "srv", ...ovlHintArgs, "--pid-file", ovlPidFile, "--mount", ovlMp],
       { timeoutMs: 25_000 },
     ),
@@ -571,29 +632,16 @@ async function mountLazySandbox(opts: {
   const tocRtts = Math.max(rttM1 ? Number(rttM1[1]) : 1, rttM2 ? Number(rttM2[1]) : 1)
 
   return {
-    sandbox: { baseMp, ovlMp, merged, upper, work: ovlWork, pids, tocRtts },
+    sandbox: { baseMp, ovlMp, merged, upper, work: ovlWork, pids, pidFiles: [ovlPidFile, basePidFile], tocRtts },
     mountMs,
   }
 }
 
 async function unmountLazySandbox(sbx: MountedSandbox): Promise<void> {
   // Always unmount overlayfs before FUSE lowerdirs, then terminate daemons cleanly.
-  await runCmd("umount", [sbx.merged], { timeoutMs: 5000 }).catch(() => {})
-  if (existsSync("/proc/mounts") && readFileSync("/proc/mounts", "utf8").includes(` ${sbx.merged} `)) {
-    await runCmd("umount", ["-l", sbx.merged], { timeoutMs: 5000 }).catch(() => {})
-  }
-  for (const mp of [sbx.ovlMp, sbx.baseMp]) {
-    await runCmd("umount", [mp], { timeoutMs: 5000 }).catch(() => {})
-    if (existsSync("/proc/mounts") && readFileSync("/proc/mounts", "utf8").includes(` ${mp} `)) {
-      await runCmd("umount", ["-l", mp], { timeoutMs: 5000 }).catch(() => {})
-    }
-  }
+  await unmountPathsAndPids([sbx.merged, sbx.ovlMp, sbx.baseMp], sbx.pidFiles)
   for (const pid of sbx.pids) {
-    try {
-      process.kill(pid, "SIGTERM")
-    } catch {
-      // already exited
-    }
+    await terminatePid(pid)
   }
 }
 
@@ -604,6 +652,7 @@ async function measureDirBytes(dir: string): Promise<number> {
 }
 
 async function mountEagerTarSandbox(opts: {
+  scope: BenchScope
   sandboxDir: string
   baseTarUrl: string
   ovlTarUrl: string
@@ -620,6 +669,7 @@ async function mountEagerTarSandbox(opts: {
     mkdir(work, { recursive: true }),
     mkdir(merged, { recursive: true }),
   ])
+  opts.scope.onCleanup(() => unmountPathsAndPids([merged], []))
   const decomp = hasZstd ? "zstd -d -T0 -c" : "gzip -d -c"
   const t0 = performance.now()
   const cmd = `(curl -fsSL '${opts.baseTarUrl}' | ${decomp} | tar -xf - -C '${baseUpper}') && (curl -fsSL '${opts.ovlTarUrl}' | ${decomp} | tar -xf - -C '${ovlTarget}')`
@@ -630,7 +680,7 @@ async function mountEagerTarSandbox(opts: {
   await writeFile(join(opts.sandboxDir, "READY"), "ok\n")
   const mountMs = performance.now() - t0
   const diskBytes = await measureDirBytes(baseUpper)
-  await runCmd("umount", [merged], { timeoutMs: 5000 }).catch(() => {})
+  await unmountPathsAndPids([merged], [])
   return { mountMs, upperDir: upper, mergedDir: merged, diskBytes }
 }
 
@@ -651,26 +701,17 @@ export async function runLazyLoadingSuiteInternal(
   const largeOvlMiB = 500
   const burstN = isFull ? 50 : ctx.concurrency > 0 ? ctx.concurrency : ctx.quick ? 20 : 50
 
-  // 1. Binary footprint check
-  {
-    const t0 = performance.now()
-    const build = await runCmd("make", ["-C", LAZYFS_DIR], { timeoutMs: 30_000 })
-    const bytes = existsSync(LAZYFS_BIN) ? statSync(LAZYFS_BIN).size : 0
-    const passed = build.status === 0 && bytes > 0 && bytes <= LAZYFS_MAX_BYTES
+  if (process.platform !== "linux" || !hasGcc || !hasMake) {
     results.push({
-      id: "lazy.binary-size",
+      id: "lazy.platform-skipped",
       suite: "lazy-loading",
       mode: "loopback",
-      description: "Stripped sbx-lazyfs C11 FUSE binary footprint (< 450 KB)",
-      wallMs: Math.round((performance.now() - t0) * 100) / 100,
-      metrics: {
-        binaryBytes: bytes,
-        binaryKiB: Math.round((bytes / 1024) * 10) / 10,
-        limitKiB: 450,
-      },
-      passed,
-      ...(!passed ? { error: `sbx-lazyfs build/size check failed (${bytes} bytes)` } : {}),
+      description: `Lazy-loading loopback suite requires Linux with gcc & make (platform=${process.platform})`,
+      wallMs: 0,
+      passed: true,
+      metrics: { skipped: true, platform: process.platform, hasGcc, hasMake },
     })
+    return results
   }
 
   if (!hasPython || !hasCurl) {
@@ -689,10 +730,34 @@ export async function runLazyLoadingSuiteInternal(
   const scope = new BenchScope()
   try {
     const work = scope.mkTmpDir("sbx-bench-lazy-")
+    const lazyfsBin = join(work, "sbx-lazyfs")
     const fixDir = join(work, "fixtures")
     const s3Dir = join(work, "s3srv")
     mkdirSync(fixDir, { recursive: true })
     mkdirSync(s3Dir, { recursive: true })
+
+    // 1. Binary footprint check (compiled into temp dir, leaving working tree clean)
+    {
+      const t0 = performance.now()
+      const build = await runCmd("make", ["-C", LAZYFS_DIR, `OUT=${lazyfsBin}`], { timeoutMs: 30_000 })
+      const bytes = existsSync(lazyfsBin) ? statSync(lazyfsBin).size : 0
+      const passed = build.status === 0 && bytes > 0 && bytes <= LAZYFS_MAX_BYTES
+      results.push({
+        id: "lazy.binary-size",
+        suite: "lazy-loading",
+        mode: "loopback",
+        description: "Stripped sbx-lazyfs C11 FUSE binary footprint (< 450 KB)",
+        wallMs: Math.round((performance.now() - t0) * 100) / 100,
+        metrics: {
+          binaryBytes: bytes,
+          binaryKiB: Math.round((bytes / 1024) * 10) / 10,
+          limitKiB: 450,
+        },
+        passed,
+        ...(!passed ? { error: `sbx-lazyfs build/size check failed (${bytes} bytes): ${build.stderr}` } : {}),
+      })
+      if (!passed) return results
+    }
 
     // Generate primary fixture (64 MiB + 16 MiB in quick; 500 MiB + 100 MiB in full)
     ctx.log(`generating ${baseMiB} MiB base + ${ovlMiB} MiB overlay fixtures...`)
@@ -851,6 +916,7 @@ export async function runLazyLoadingSuiteInternal(
     for (let i = 0; i < eagerIters; i++) {
       const sDir = join(work, `eager-${i}`)
       const eg = await mountEagerTarSandbox({
+        scope,
         sandboxDir: sDir,
         baseTarUrl: `${s3.s3Url}/${bucket}/snapshots/base.tar.zst`,
         ovlTarUrl: `${s3.s3Url}/${bucket}/overlays/ovl.tar.zst`,
@@ -874,6 +940,8 @@ export async function runLazyLoadingSuiteInternal(
     for (let i = 0; i < iters; i++) {
       const wDir = join(work, `m-warm-${i}`)
       const { sandbox, mountMs } = await mountLazySandbox({
+        scope,
+        lazyfsBin,
         sandboxDir: wDir,
         baseUrl: mkUrl(bcWarm.base, "snapshots/base.sbximg", "local"),
         ovlUrl: mkUrl(bcWarm.base, "overlays/ovl.sbximg", "local"),
@@ -897,6 +965,8 @@ export async function runLazyLoadingSuiteInternal(
       await s3.resetStats()
       const pDir = join(work, `m-peer-${i}`)
       const { sandbox, mountMs } = await mountLazySandbox({
+        scope,
+        lazyfsBin,
         sandboxDir: pDir,
         baseUrl: mkUrl(bcP.base, "snapshots/base.sbximg", "peer"),
         ovlUrl: mkUrl(bcP.base, "overlays/ovl.sbximg", "peer"),
@@ -922,6 +992,8 @@ export async function runLazyLoadingSuiteInternal(
       await s3.resetStats()
       const cDir = join(work, `m-cold-${i}`)
       const { sandbox, mountMs } = await mountLazySandbox({
+        scope,
+        lazyfsBin,
         sandboxDir: cDir,
         baseUrl: mkUrl(bcC.base, "snapshots/base.sbximg", "origin"),
         ovlUrl: mkUrl(bcC.base, "overlays/ovl.sbximg", "origin"),
@@ -949,6 +1021,7 @@ export async function runLazyLoadingSuiteInternal(
     if (isFull) {
       const eg2Dir = join(work, "eager-2g")
       const eg2 = await mountEagerTarSandbox({
+        scope,
         sandboxDir: eg2Dir,
         baseTarUrl: `${s3.s3Url}/${bucket}/snapshots/base2g.tar.zst`,
         ovlTarUrl: `${s3.s3Url}/${bucket}/overlays/ovl500m.tar.zst`,
@@ -958,6 +1031,8 @@ export async function runLazyLoadingSuiteInternal(
 
       const w2Dir = join(work, "m2g-warm")
       const w2 = await mountLazySandbox({
+        scope,
+        lazyfsBin,
         sandboxDir: w2Dir,
         baseUrl: mkUrl(bcWarm.base, "snapshots/base2g.sbximg", "local"),
         ovlUrl: mkUrl(bcWarm.base, "overlays/ovl500m.sbximg", "local"),
@@ -976,6 +1051,8 @@ export async function runLazyLoadingSuiteInternal(
       await s3.resetStats()
       const p2Dir = join(work, "m2g-peer")
       const p2 = await mountLazySandbox({
+        scope,
+        lazyfsBin,
         sandboxDir: p2Dir,
         baseUrl: mkUrl(bc2gPeer.base, "snapshots/base2g.sbximg", "peer"),
         ovlUrl: mkUrl(bc2gPeer.base, "overlays/ovl500m.sbximg", "peer"),
@@ -997,6 +1074,8 @@ export async function runLazyLoadingSuiteInternal(
       await s3.resetStats()
       const c2Dir = join(work, "m2g-cold")
       const c2 = await mountLazySandbox({
+        scope,
+        lazyfsBin,
         sandboxDir: c2Dir,
         baseUrl: mkUrl(bc2gCold.base, "snapshots/base2g.sbximg", "origin"),
         ovlUrl: mkUrl(bc2gCold.base, "overlays/ovl500m.sbximg", "origin"),
@@ -1047,6 +1126,8 @@ export async function runLazyLoadingSuiteInternal(
       await s3.resetStats()
       const aDir = join(work, "m-agent-cold")
       const { sandbox, mountMs } = await mountLazySandbox({
+        scope,
+        lazyfsBin,
         sandboxDir: aDir,
         baseUrl: mkUrl(bcAgent.base, "snapshots/base.sbximg", "origin"),
         ovlUrl: mkUrl(bcAgent.base, "overlays/ovl.sbximg", "origin"),
@@ -1082,6 +1163,8 @@ export async function runLazyLoadingSuiteInternal(
         await s3.resetStats()
         const a2Dir = join(work, "m-agent-cold-2g")
         const m2g = await mountLazySandbox({
+          scope,
+          lazyfsBin,
           sandboxDir: a2Dir,
           baseUrl: mkUrl(bcAgent2g.base, "snapshots/base2g.sbximg", "origin"),
           ovlUrl: mkUrl(bcAgent2g.base, "overlays/ovl500m.sbximg", "origin"),
@@ -1143,10 +1226,13 @@ export async function runLazyLoadingSuiteInternal(
       const tBurst = performance.now()
       const mounted: MountedSandbox[] = []
       const latSamples: number[] = []
+      let burstWallMs = 0
       try {
         const resList = await Promise.all(
           Array.from({ length: burstN }, (_, idx) =>
             mountLazySandbox({
+              scope,
+              lazyfsBin,
               sandboxDir: join(work, `burst-${idx}`),
               baseUrl: baseBurstUrl,
               ovlUrl: ovlBurstUrl,
@@ -1155,6 +1241,7 @@ export async function runLazyLoadingSuiteInternal(
             }),
           ),
         )
+        burstWallMs = Math.round((performance.now() - tBurst) * 100) / 100
         for (const r of resList) {
           mounted.push(r.sandbox)
           latSamples.push(r.mountMs)
@@ -1162,7 +1249,6 @@ export async function runLazyLoadingSuiteInternal(
       } finally {
         await Promise.all(mounted.map((s) => unmountLazySandbox(s)))
       }
-      const burstWallMs = Math.round((performance.now() - tBurst) * 100) / 100
       const st = await s3.getStats()
       const lat = summarizeLatencies(latSamples, burstN)
 
