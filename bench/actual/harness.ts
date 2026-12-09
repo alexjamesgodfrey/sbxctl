@@ -1,10 +1,13 @@
 import { spawn, type ChildProcess } from "node:child_process"
-import { stopChild } from "../lib/proc.ts"
+import { pickFreePort, stopChild } from "../lib/proc.ts"
 import type { BenchmarkCaseResult } from "../lib/types.ts"
 
 export interface ActualRunContext {
   readonly profile: string
   readonly sbxCmd: ReadonlyArray<string>
+  readonly serve?: boolean
+  readonly serverUrl?: string
+  readonly warmup?: boolean
   readonly repo?: string
   readonly provider?: string
   readonly concurrency: number
@@ -40,6 +43,8 @@ export class ActualCleanup {
   private readonly sandboxes = new Set<string>()
   private readonly reserveKeys = new Set<string>()
   private readonly activeChildren = new Set<ChildProcess>()
+  private readonly activeAborts = new Set<AbortController>()
+  private serverStop: (() => Promise<void>) | null = null
   private readonly onSigInt: () => void
   private readonly onSigTerm: () => void
   private disposing = false
@@ -69,6 +74,18 @@ export class ActualCleanup {
     this.activeChildren.delete(child)
   }
 
+  trackAbort(ac: AbortController): void {
+    this.activeAborts.add(ac)
+  }
+
+  untrackAbort(ac: AbortController): void {
+    this.activeAborts.delete(ac)
+  }
+
+  trackServer(stop: () => Promise<void>): void {
+    this.serverStop = stop
+  }
+
   trackSandbox(name: string): void {
     this.sandboxes.add(name)
   }
@@ -88,92 +105,185 @@ export class ActualCleanup {
     process.off("SIGTERM", this.onSigTerm)
 
     this.disposePromise = (async () => {
-      // Stop any in-flight benchmark child commands first so none race past teardown.
-      const children = [...this.activeChildren]
-      if (children.length > 0) {
-        await Promise.all(children.map((c) => stopChild(c, 500).catch(() => null)))
-        this.activeChildren.clear()
-      }
-
-      if (this.ctx.dryRun) return
-      if (!opts.fromSignal && hadFailure && this.ctx.keepOnFail) {
-        if (this.sandboxes.size || this.reserveKeys.size) {
-          this.ctx.log(
-            `[actual] --keep-on-fail set; preserving sandboxes=[${[...this.sandboxes].join(", ")}] reserveKeys=[${[...this.reserveKeys].join(", ")}]`,
-          )
+      try {
+        // Stop any in-flight benchmark child commands / HTTP calls first so none race past teardown.
+        const children = [...this.activeChildren]
+        if (children.length > 0) {
+          await Promise.all(children.map((c) => stopChild(c, 500).catch(() => null)))
+          this.activeChildren.clear()
         }
-        return
-      }
-
-      if (this.sandboxes.size > 0) {
-        const names = [...this.sandboxes]
-        this.ctx.log(`[actual] cleaning up ${names.length} sandbox(es)...`)
-        const failedNames: string[] = []
-        let nextIdx = 0
-        const workers = Math.min(4, names.length)
-        await Promise.all(
-          Array.from({ length: workers }, async () => {
-            while (nextIdx < names.length) {
-              const name = names[nextIdx++]!
-              try {
-                const res = await runSbx(this.ctx, ["rm", name, "--force", "--json"], {
-                  timeoutMs: 120_000,
-                  allowDuringDispose: true,
-                })
-                if (res.code === 0 || isNotFoundMessage(`${res.stderr}\n${res.stdout}`)) {
-                  this.sandboxes.delete(name)
-                } else {
-                  failedNames.push(name)
-                  this.ctx.log(
-                    `[actual] warning: failed to remove sandbox ${name} (exit ${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
-                  )
-                }
-              } catch (err) {
-                failedNames.push(name)
-                this.ctx.log(
-                  `[actual] warning: failed to remove sandbox ${name}: ${err instanceof Error ? err.message : String(err)}`,
-                )
-              }
+        if (this.activeAborts.size > 0) {
+          for (const ac of this.activeAborts) {
+            try {
+              ac.abort()
+            } catch {
+              // ignore
             }
-          }),
-        )
-        if (failedNames.length > 0) {
-          this.ctx.log(`[actual] warning: sandboxes still remaining after cleanup: ${failedNames.join(", ")}`)
+          }
+          this.activeAborts.clear()
         }
-      }
 
-      if (this.reserveKeys.size > 0) {
-        const failedKeys: string[] = []
-        for (const key of [...this.reserveKeys]) {
-          this.ctx.log(`[actual] releasing warm reservation key=${key}...`)
-          try {
-            const res = await runSbx(this.ctx, ["reserve", "rm", "--key", key, "--json"], {
-              timeoutMs: 60_000,
-              allowDuringDispose: true,
-            })
-            if (res.code === 0 || isNotFoundMessage(`${res.stderr}\n${res.stdout}`)) {
-              this.reserveKeys.delete(key)
-            } else {
-              failedKeys.push(key)
-              this.ctx.log(
-                `[actual] warning: failed to release reserve key=${key} (exit ${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
-              )
-            }
-          } catch (err) {
-            failedKeys.push(key)
+        if (this.ctx.dryRun) return
+        if (!opts.fromSignal && hadFailure && this.ctx.keepOnFail) {
+          if (this.sandboxes.size || this.reserveKeys.size) {
             this.ctx.log(
-              `[actual] warning: failed to release reserve key=${key}: ${err instanceof Error ? err.message : String(err)}`,
+              `[actual] --keep-on-fail set; preserving sandboxes=[${[...this.sandboxes].join(", ")}] reserveKeys=[${[...this.reserveKeys].join(", ")}]`,
             )
           }
+          return
         }
-        if (failedKeys.length > 0) {
-          this.ctx.log(`[actual] warning: reserve keys still remaining after cleanup: ${failedKeys.join(", ")}`)
+
+        if (this.sandboxes.size > 0) {
+          const names = [...this.sandboxes]
+          this.ctx.log(`[actual] cleaning up ${names.length} sandbox(es)...`)
+          const failedNames: string[] = []
+          let nextIdx = 0
+          const workers = Math.min(4, names.length)
+          await Promise.all(
+            Array.from({ length: workers }, async () => {
+              while (nextIdx < names.length) {
+                const name = names[nextIdx++]!
+                try {
+                  const res = await runSbx(this.ctx, ["rm", name, "--force", "--json"], {
+                    timeoutMs: 120_000,
+                    allowDuringDispose: true,
+                  })
+                  if (res.code === 0 || isNotFoundMessage(`${res.stderr}\n${res.stdout}`)) {
+                    this.sandboxes.delete(name)
+                  } else {
+                    failedNames.push(name)
+                    this.ctx.log(
+                      `[actual] warning: failed to remove sandbox ${name} (exit ${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
+                    )
+                  }
+                } catch (err) {
+                  failedNames.push(name)
+                  this.ctx.log(
+                    `[actual] warning: failed to remove sandbox ${name}: ${err instanceof Error ? err.message : String(err)}`,
+                  )
+                }
+              }
+            }),
+          )
+          if (failedNames.length > 0) {
+            this.ctx.log(`[actual] warning: sandboxes still remaining after cleanup: ${failedNames.join(", ")}`)
+          }
+        }
+
+        if (this.reserveKeys.size > 0) {
+          const failedKeys: string[] = []
+          for (const key of [...this.reserveKeys]) {
+            this.ctx.log(`[actual] releasing warm reservation key=${key}...`)
+            try {
+              const res = await runSbx(this.ctx, ["reserve", "rm", "--key", key, "--json"], {
+                timeoutMs: 60_000,
+                allowDuringDispose: true,
+              })
+              if (res.code === 0 || isNotFoundMessage(`${res.stderr}\n${res.stdout}`)) {
+                this.reserveKeys.delete(key)
+              } else {
+                failedKeys.push(key)
+                this.ctx.log(
+                  `[actual] warning: failed to release reserve key=${key} (exit ${res.code}): ${res.stderr.trim() || res.stdout.trim()}`,
+                )
+              }
+            } catch (err) {
+              failedKeys.push(key)
+              this.ctx.log(
+                `[actual] warning: failed to release reserve key=${key}: ${err instanceof Error ? err.message : String(err)}`,
+              )
+            }
+          }
+          if (failedKeys.length > 0) {
+            this.ctx.log(`[actual] warning: reserve keys still remaining after cleanup: ${failedKeys.join(", ")}`)
+          }
+        }
+      } finally {
+        if (this.serverStop) {
+          const stop = this.serverStop
+          this.serverStop = null
+          try {
+            await stop()
+          } catch {
+            // best-effort server shutdown
+          }
         }
       }
     })()
 
     return this.disposePromise
   }
+}
+
+export interface StartedBenchServer {
+  readonly url: string
+  readonly stop: () => Promise<void>
+}
+
+export async function startBenchServer(
+  ctx: ActualRunContext,
+  opts: { readonly timeoutMs?: number } = {},
+): Promise<StartedBenchServer> {
+  const [bin, ...prefixArgs] = ctx.sbxCmd
+  if (!bin) throw new Error("empty --sbx command")
+  const port = await pickFreePort()
+  const url = `http://127.0.0.1:${port}`
+  if (ctx.dryRun) {
+    ctx.log(`[dry-run] ${bin} ${[...prefixArgs, "serve", "--host", "127.0.0.1", "--port", String(port)].join(" ")}`)
+    return { url, stop: async () => {} }
+  }
+  const child = spawn(bin, [...prefixArgs, "serve", "--host", "127.0.0.1", "--port", String(port)], {
+    env: process.env,
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
+  })
+  let stderr = ""
+  child.stdout?.on("data", () => {})
+  child.stderr?.on("data", (d) => {
+    stderr = `${stderr}${String(d)}`.slice(-8192)
+  })
+  const stop = async () => {
+    await stopChild(child, 3000)
+  }
+  const deadline = Date.now() + (opts.timeoutMs ?? 20_000)
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`sbx serve exited early (code=${child.exitCode}, signal=${child.signalCode}): ${stderr.trim()}`)
+    }
+    try {
+      const res = await fetch(`${url}/healthz`, { signal: AbortSignal.timeout(1000) })
+      if (res.ok) {
+        ctx.log(`[actual] sbx serve listening on ${url}`)
+        return { url, stop }
+      }
+    } catch {
+      // server still starting
+    }
+    await Bun.sleep(50)
+  }
+  await stop()
+  throw new Error(`sbx serve did not become ready at ${url} within ${opts.timeoutMs ?? 20_000}ms; stderr=${stderr.trim()}`)
+}
+
+export async function warmupCluster(ctx: ActualRunContext, cleanup: ActualCleanup): Promise<number> {
+  const t0 = performance.now()
+  const warmName = `bench-w-${ctx.runId}`
+  ctx.log(`[actual] warming control plane & cluster (${warmName})...`)
+  cleanup.trackSandbox(warmName)
+  try {
+    await runSbxJson(ctx, ["up", warmName, ...upExtraFlags(ctx)], { timeoutMs: 600_000 })
+    const execRes = await runSbx(ctx, ["run", warmName, "--", "true"], { timeoutMs: 120_000 })
+    if (execRes.code !== 0) {
+      throw new Error(`warmup \`sbx run ${warmName} -- true\` exited ${execRes.code}: ${execRes.stderr.trim() || execRes.stdout.trim()}`)
+    }
+    await runSbxJson(ctx, ["rm", warmName, "--force", "--json"], { timeoutMs: 120_000 })
+    cleanup.untrackSandbox(warmName)
+  } catch (err) {
+    throw new Error(`warmup failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+  const warmupMs = Math.round((performance.now() - t0) * 100) / 100
+  ctx.log(`[actual] warmup complete in ${warmupMs}ms`)
+  return warmupMs
 }
 
 export async function runSbx(
@@ -184,6 +294,75 @@ export async function runSbx(
   const cleanup = cleanupByCtx.get(ctx)
   if (cleanup?.isDisposing && !opts.allowDuringDispose) {
     throw new Error(`aborted \`sbx ${args.join(" ")}\`: cleanup in progress`)
+  }
+  if (ctx.serverUrl) {
+    const baseUrl = ctx.serverUrl.replace(/\/+$/, "")
+    if (ctx.dryRun) {
+      ctx.log(`[dry-run] POST ${baseUrl}/v1/call profile=${ctx.profile} argv=${JSON.stringify([...args])}`)
+      return { code: 0, stdout: "{}", stderr: "", durationMs: 0 }
+    }
+    const t0 = performance.now()
+    const ac = new AbortController()
+    const activeCleanup = cleanup && !opts.allowDuringDispose ? cleanup : null
+    activeCleanup?.trackAbort(ac)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    if (opts.timeoutMs) {
+      timer = setTimeout(() => ac.abort(new Error(`timed out after ${opts.timeoutMs}ms`)), opts.timeoutMs)
+    }
+    try {
+      const res = await fetch(`${baseUrl}/v1/call`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ profile: ctx.profile, argv: [...args] }),
+        signal: ac.signal,
+      })
+      const text = await res.text()
+      const durationMs = performance.now() - t0
+      let parsed: { exit?: unknown; stdout?: unknown; stderr?: unknown; document?: unknown; error?: unknown } = {}
+      try {
+        parsed = text ? (JSON.parse(text) as typeof parsed) : {}
+      } catch {
+        return {
+          code: res.ok ? 0 : 1,
+          stdout: res.ok ? text : "",
+          stderr: res.ok ? "" : text,
+          durationMs,
+        }
+      }
+      if (!res.ok) {
+        return {
+          code: typeof parsed.exit === "number" ? parsed.exit : 1,
+          stdout: typeof parsed.stdout === "string" ? parsed.stdout : "",
+          stderr:
+            typeof parsed.stderr === "string" && parsed.stderr
+              ? parsed.stderr
+              : typeof parsed.error === "string"
+                ? parsed.error
+                : text,
+          durationMs,
+        }
+      }
+      const stdout =
+        typeof parsed.stdout === "string"
+          ? parsed.stdout
+          : parsed.document !== undefined && parsed.document !== null
+            ? JSON.stringify(parsed.document)
+            : ""
+      return {
+        code: typeof parsed.exit === "number" ? parsed.exit : 0,
+        stdout,
+        stderr: typeof parsed.stderr === "string" ? parsed.stderr : "",
+        durationMs,
+      }
+    } catch (err) {
+      if (ac.signal.aborted && opts.timeoutMs && String(ac.signal.reason ?? "").includes("timed out")) {
+        throw new Error(`sbx ${args.join(" ")} timed out after ${opts.timeoutMs}ms`)
+      }
+      throw err
+    } finally {
+      if (timer) clearTimeout(timer)
+      activeCleanup?.untrackAbort(ac)
+    }
   }
   const [bin, ...prefixArgs] = ctx.sbxCmd
   if (!bin) throw new Error("empty --sbx command")

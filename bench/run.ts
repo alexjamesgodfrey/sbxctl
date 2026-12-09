@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { ACTUAL_SUITES } from "./actual/index.ts"
-import { ActualCleanup, preflightProfile, type ActualRunContext } from "./actual/harness.ts"
+import { ActualCleanup, preflightProfile, startBenchServer, warmupCluster, type ActualRunContext } from "./actual/harness.ts"
 import { getEnvInfo, getGitInfo } from "./lib/proc.ts"
 import { compareReports, formatComparisonTable, formatReportTable } from "./lib/stats.ts"
 import type { BenchmarkCaseResult, BenchmarkReport, LoopbackRunContext } from "./lib/types.ts"
@@ -21,7 +21,8 @@ Subcommands:
   actual     Run live benchmarks via \`sbx\` against a configured profile
              --profile PROFILE [--suite NAMES] [--sbx CMD] [--repo URL]
              [--provider P] [--concurrency N] [--iterations N] [--exec-count N]
-             [--warm] [--keep-on-fail] [--dry-run] [--json] [--out FILE] [--list]
+             [--warm] [--serve] [--server-url URL] [--warmup | --no-warmup]
+             [--keep-on-fail] [--dry-run] [--json] [--out FILE] [--list]
 
   compare    Compare two saved JSON benchmark reports
              <baseline.json> <candidate.json> [--json] [--fail-regression PCT]
@@ -175,6 +176,10 @@ async function main(): Promise<number> {
           iterations: { type: "string" },
           "exec-count": { type: "string" },
           warm: { type: "boolean" },
+          serve: { type: "boolean" },
+          "server-url": { type: "string" },
+          warmup: { type: "boolean" },
+          "no-warmup": { type: "boolean" },
           "keep-on-fail": { type: "boolean" },
           "dry-run": { type: "boolean" },
           json: { type: "boolean" },
@@ -210,11 +215,26 @@ async function main(): Promise<number> {
       return 1
     }
 
+    const serve = v.serve === true
+    const serverUrl = typeof v["server-url"] === "string" && v["server-url"].trim() ? v["server-url"].trim() : undefined
+    if (serve && serverUrl) {
+      say("bench: pass either --serve or --server-url, not both")
+      return 2
+    }
+    if (v.warmup === true && v["no-warmup"] === true) {
+      say("bench: pass either --warmup or --no-warmup, not both")
+      return 2
+    }
+    const warmup = v["no-warmup"] === true ? false : v.warmup === true || serve || Boolean(serverUrl)
+
     const selected = splitSuites(v.suite as string | undefined, ACTUAL_SUITES)
     const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
-    const ctx: ActualRunContext = {
+    const baseCtx: ActualRunContext = {
       profile,
       sbxCmd: splitCmd(v.sbx as string | undefined),
+      serve,
+      ...(serverUrl ? { serverUrl } : {}),
+      warmup,
       ...(v.repo ? { repo: v.repo as string } : {}),
       ...(v.provider ? { provider: v.provider as string } : {}),
       concurrency: parsePositiveInt(v.concurrency as string | undefined, "--concurrency", 10),
@@ -227,12 +247,21 @@ async function main(): Promise<number> {
       log: say,
     }
 
-    const pre = await preflightProfile(ctx)
+    const started = serve ? await startBenchServer(baseCtx) : null
+    const ctx: ActualRunContext = started ? { ...baseCtx, serverUrl: started.url } : baseCtx
     const cleanup = new ActualCleanup(ctx)
-    const t0 = performance.now()
+    if (started) cleanup.trackServer(started.stop)
+    let warmupMs: number | undefined
     const cases: BenchmarkCaseResult[] = []
     let hadFailure = false
+    let pre: { readonly provider?: string } = {}
+    let t0 = performance.now()
     try {
+      pre = await preflightProfile(ctx)
+      if (ctx.warmup) {
+        warmupMs = await warmupCluster(ctx, cleanup)
+      }
+      t0 = performance.now()
       for (const suite of selected) {
         say(`==> suite ${suite.name}: ${suite.description}`)
         const out = await suite.run(ctx, cleanup)
@@ -260,6 +289,10 @@ async function main(): Promise<number> {
         iterations: ctx.iterations,
         execCount: ctx.execCount,
         warm: ctx.warm,
+        serve: Boolean(ctx.serve),
+        ...(ctx.serverUrl ? { serverUrl: ctx.serverUrl } : {}),
+        warmup: Boolean(ctx.warmup),
+        ...(warmupMs !== undefined ? { warmupMs } : {}),
         dryRun: ctx.dryRun,
       },
       wallMs,
