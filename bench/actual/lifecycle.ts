@@ -120,13 +120,21 @@ export const lifecycleSuite: ActualSuite = {
       let wakeMs = 0
       const wall0 = performance.now()
       try {
-        const writeMarker = await runSbx(ctx, ["run", targetName, "--", "sh", "-c", "echo bench-ok > /tmp/sbx-bench-marker"], { timeoutMs: 60_000 })
+        const writeMarker = await runSbx(
+          ctx,
+          ["run", targetName, "--", "sh", "-c", 'echo bench-ok > "${HOME:-/root}/.sbx-bench-marker"'],
+          { timeoutMs: 60_000 },
+        )
         if (writeMarker.code !== 0) throw new Error(`marker write failed: ${writeMarker.stderr.trim()}`)
         const sleepRes = await runSbxJson(ctx, ["sleep", targetName, "--json"], { timeoutMs: 300_000 })
         sleepMs = sleepRes.result.durationMs
         const wakeRes = await runSbxJson(ctx, ["up", targetName, "--no-open", "--json"], { timeoutMs: 300_000 })
         wakeMs = wakeRes.result.durationMs
-        const verify = await runSbx(ctx, ["run", targetName, "--", "cat", "/tmp/sbx-bench-marker"], { timeoutMs: 60_000 })
+        const verify = await runSbx(
+          ctx,
+          ["run", targetName, "--", "sh", "-c", 'cat "${HOME:-/root}/.sbx-bench-marker"'],
+          { timeoutMs: 60_000 },
+        )
         if (verify.code !== 0 || (!ctx.dryRun && verify.stdout.trim() !== "bench-ok")) {
           throw new Error(`wake marker mismatch: ${verify.stdout.trim()}`)
         }
@@ -151,7 +159,21 @@ export const lifecycleSuite: ActualSuite = {
       })
     }
 
-    // 4. rm all lifecycle sandboxes
+    // 4. rm all lifecycle sandboxes (skipped when --keep-on-fail is set and a prior step failed)
+    const priorFailed = results.some((r) => !r.passed)
+    if (priorFailed && ctx.keepOnFail) {
+      results.push({
+        id: "actual.rm",
+        suite: "lifecycle",
+        mode: "actual",
+        description: `Kept ${createdNames.length} sandbox(es) for inspection (--keep-on-fail)`,
+        wallMs: 0,
+        metrics: { skipped: true, keptCount: createdNames.length },
+        passed: true,
+      })
+      return results
+    }
+
     const rmTimes: number[] = []
     let rmErr: string | undefined
     const rmWall0 = performance.now()

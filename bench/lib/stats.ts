@@ -130,7 +130,7 @@ export const compareReports = (
     const b = baseById.get(id)
     const c = candById.get(id)
     if (!b && c) {
-      rows.push({
+      const row: ComparisonRow = {
         id,
         ...(c.latency ? { candidateP50Ms: c.latency.p50Ms } : {}),
         baselineWallMs: 0,
@@ -140,7 +140,9 @@ export const compareReports = (
         baselinePassed: true,
         candidatePassed: c.passed,
         status: "added",
-      })
+      }
+      rows.push(row)
+      if (!c.passed) regressions.push(row)
       continue
     }
     if (b && !c) {
@@ -161,19 +163,28 @@ export const compareReports = (
     const cand = c!
     const baselineP50Ms = base.latency?.p50Ms
     const candidateP50Ms = cand.latency?.p50Ms
+    const bothPassed = base.passed && cand.passed
     const p50DeltaPct =
-      baselineP50Ms !== undefined && candidateP50Ms !== undefined ? pctDelta(baselineP50Ms, candidateP50Ms) : undefined
-    const wallDeltaPct = pctDelta(base.wallMs, cand.wallMs)
+      bothPassed && baselineP50Ms !== undefined && candidateP50Ms !== undefined
+        ? pctDelta(baselineP50Ms, candidateP50Ms)
+        : undefined
+    const wallDeltaPct = bothPassed ? pctDelta(base.wallMs, cand.wallMs) : 0
     const throughputDeltaPct =
-      base.throughput && cand.throughput && base.throughput.unit === cand.throughput.unit
+      bothPassed && base.throughput && cand.throughput && base.throughput.unit === cand.throughput.unit
         ? pctDelta(base.throughput.value, cand.throughput.value)
         : undefined
 
-    // Primary comparison metric: p50 when present and >= 2ms (below 2ms, jitter dominates), else wallMs.
-    const primaryDelta =
-      p50DeltaPct !== undefined && (baselineP50Ms ?? 0) >= 2 && (candidateP50Ms ?? 0) >= 2 ? p50DeltaPct : wallDeltaPct
-    const status: ComparisonRow["status"] =
-      primaryDelta <= -5 ? "faster" : primaryDelta >= regressionThresholdPct ? "slower" : "same"
+    let status: ComparisonRow["status"]
+    if (!base.passed && cand.passed) {
+      status = "fixed"
+    } else if (!bothPassed) {
+      status = "same"
+    } else {
+      // Primary comparison metric: p50 when present and max >= 2ms (below 2ms, jitter dominates), else wallMs.
+      const primaryDelta =
+        p50DeltaPct !== undefined && Math.max(baselineP50Ms ?? 0, candidateP50Ms ?? 0) >= 2 ? p50DeltaPct : wallDeltaPct
+      status = primaryDelta <= -5 ? "faster" : primaryDelta >= regressionThresholdPct ? "slower" : "same"
+    }
 
     const row: ComparisonRow = {
       id,
