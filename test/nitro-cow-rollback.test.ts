@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -1682,7 +1683,7 @@ os.execvp("bash", ["bash", "-c", sys.argv[1]])`,
         mkdirSync(join(fakeProc, "200"), { recursive: true })
         mkdirSync(rootDir, { recursive: true })
         // PID 100 (containerd-shim): root -> $ROOT, ppid=1
-        symlinkSync(rootDir, join(fakeProc, "100", "root"))
+        symlinkSync(realpathSync(rootDir), join(fakeProc, "100", "root"))
         writeFileSync(join(fakeProc, "100", "stat"), "100 (containerd-shim) S 1 100 100 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 1\n")
         // PID 200 (nested container child): root -> "/", cwd -> "/", exe -> "/bin/sleep", ppid=100!
         symlinkSync("/", join(fakeProc, "200", "root"))

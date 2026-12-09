@@ -933,7 +933,7 @@ describe("Peak-50 Fix #3b: snapshot-daemon.py chunked streaming S3 write-back (<
 
   test.skipIf(!hasPython)("tracemalloc confirms peak Python heap stays bounded during 16 MiB PUT and 20 MiB multipart flush", () => {
     const script = `
-import hashlib, importlib.util, io, json, threading, tracemalloc
+import hashlib, importlib.util, io, json, socketserver, threading, tracemalloc
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 spec = importlib.util.spec_from_file_location("snapshot_daemon", ${JSON.stringify(SNAPSHOT_DAEMON_PY)})
@@ -978,7 +978,14 @@ class S3H(BaseHTTPRequestHandler):
             s3_hashes[key] = digest
             self.send_response(200); self.send_header("Content-Length", "0"); self.end_headers()
 
-srv = HTTPServer(("127.0.0.1", 0), S3H)
+class LocalHTTPServer(HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+srv = LocalHTTPServer(("127.0.0.1", 0), S3H)
 t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()
 
 class PatternStream:
