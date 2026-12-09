@@ -31,7 +31,7 @@ import ipaddress
 import json
 import os
 import re
-import select
+import selectors
 import signal
 import socket
 import socketserver
@@ -55,6 +55,7 @@ DEFAULT_RANGE_CHUNK = 8 * 1024 * 1024
 DEFAULT_RANGE_WORKERS = 8
 MAX_WARM_BODY = 16 * 1024
 MAX_LINE_BYTES = 8192
+MAX_TRAILERS = 64
 WARM_TIMEOUT = 30.0
 PULL_THROUGH_TIMEOUT = 180.0
 SOCKET_TIMEOUT_S = 60.0
@@ -101,6 +102,12 @@ def validate_origin_url(
     if not url or len(url) > MAX_WARM_BODY:
         return False, "invalid origin url length"
     parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed_port = parsed.port
+    except ValueError:
+        return False, "invalid origin port"
+    if parsed_port is not None and not (1 <= parsed_port <= 65535):
+        return False, "invalid origin port"
     allowed_schemes = ("https", "http") if allow_insecure else ("https",)
     if parsed.scheme not in allowed_schemes:
         return False, "origin url must use https"
@@ -260,14 +267,30 @@ def _url_target(parsed: urllib.parse.SplitResult) -> str:
     return target
 
 
-def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
+def _pwrite_all(fd: int, data: bytes | bytearray | memoryview, offset: int, store: "BlobStore | None" = None) -> None:
     pos = 0
     view = memoryview(data)
     while pos < len(view):
-        n = os.pwrite(fd, view[pos:], offset + pos)
+        try:
+            n = os.pwrite(fd, view[pos:], offset + pos)
+        except OSError as e:
+            if e.errno == errno.ENOSPC and store is not None and store.evict_for_enospc(len(view) - pos):
+                continue
+            raise
         if n <= 0:
             raise OSError("short pwrite on range chunk")
         pos += n
+
+
+def _ftruncate_retry(fd: int, total: int, store: "BlobStore | None" = None) -> None:
+    while True:
+        try:
+            os.ftruncate(fd, total)
+            return
+        except OSError as e:
+            if e.errno == errno.ENOSPC and store is not None and store.evict_for_enospc(total):
+                continue
+            raise
 
 
 def _fetch_and_pwrite_origin_range(
@@ -280,6 +303,7 @@ def _fetch_and_pwrite_origin_range(
     timeout: float,
     cancel_event: threading.Event,
     expected_etag: str = "",
+    store: "BlobStore | None" = None,
 ) -> None:
     target = _url_target(parsed)
     expected = end - start + 1
@@ -303,10 +327,11 @@ def _fetch_and_pwrite_origin_range(
                 raise _OriginHttpError(404 if resp.status == 404 else 502, f"origin HTTP {resp.status}: {body}")
 
             cr_hdr = resp.getheader("Content-Range")
-            if cr_hdr is not None:
-                m = CONTENT_RANGE_RE.match(cr_hdr.strip())
-                if not m or int(m.group(1)) != start or int(m.group(2)) != end or int(m.group(3)) != total:
-                    raise _OriginHttpError(502, f"unexpected Content-Range {cr_hdr!r} for {start}-{end}/{total}")
+            if cr_hdr is None:
+                raise _OriginHttpError(502, f"missing Content-Range for {start}-{end}/{total}")
+            m = CONTENT_RANGE_RE.match(cr_hdr.strip())
+            if not m or int(m.group(1)) != start or int(m.group(2)) != end or int(m.group(3)) != total:
+                raise _OriginHttpError(502, f"unexpected Content-Range {cr_hdr!r} for {start}-{end}/{total}")
             resp_etag = (resp.getheader("ETag") or "").strip()
             if expected_etag and resp_etag and resp_etag != expected_etag:
                 raise _OriginHttpError(502, "origin ETag changed during download")
@@ -320,7 +345,7 @@ def _fetch_and_pwrite_origin_range(
                     break
                 if written + len(chunk) > expected:
                     raise _OriginHttpError(502, f"oversized range {start}-{end}: > {expected}")
-                _pwrite_all(fd, chunk, start + written)
+                _pwrite_all(fd, chunk, start + written, store=store)
                 written += len(chunk)
             if written != expected:
                 raise TimeoutError(f"short range {start}-{end}: got {written}, expected {expected}")
@@ -372,7 +397,9 @@ class BlobStore:
         self._lru: OrderedDict[str, tuple[str, int]] = OrderedDict()
         self._last_utime: dict[str, float] = {}
         self._total_bytes = 0
+        self._reserved_bytes = 0
         self._inflight: dict[str, _InflightFetch] = {}
+        self._warm_inflight: dict[str, _InflightFetch] = {}
         self._warm_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="blob-warm")
 
         os.makedirs(self.blobs_dir, exist_ok=True)
@@ -411,7 +438,7 @@ class BlobStore:
             self._evict_locked(reserve=0)
 
     def _evict_locked(self, reserve: int) -> None:
-        while self._lru and (self._total_bytes + reserve > self.max_bytes):
+        while self._lru and (self._total_bytes + self._reserved_bytes + reserve > self.max_bytes):
             digest, (path, size) = self._lru.popitem(last=False)
             self._last_utime.pop(digest, None)
             self._total_bytes = max(0, self._total_bytes - size)
@@ -421,6 +448,38 @@ class BlobStore:
                 pass
             except OSError as e:
                 log("cache evict error:", path, e)
+
+    def reserve_space(self, needed_bytes: int) -> int:
+        if needed_bytes <= 0:
+            return 0
+        with self._lock:
+            self._evict_locked(reserve=needed_bytes)
+            self._reserved_bytes += needed_bytes
+            return needed_bytes
+
+    def release_space(self, reserved_bytes: int) -> None:
+        if reserved_bytes <= 0:
+            return
+        with self._lock:
+            self._reserved_bytes = max(0, self._reserved_bytes - reserved_bytes)
+
+    def evict_for_enospc(self, min_bytes: int = STREAM_CHUNK) -> bool:
+        freed = 0
+        evicted_any = False
+        with self._lock:
+            while self._lru and (not evicted_any or freed < min_bytes):
+                digest, (path, size) = self._lru.popitem(last=False)
+                self._last_utime.pop(digest, None)
+                self._total_bytes = max(0, self._total_bytes - size)
+                freed += size
+                evicted_any = True
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    log("cache evict error:", path, e)
+        return evicted_any
 
     def _dst_path(self, digest: str) -> str:
         return os.path.join(self.blobs_dir, digest[:2], digest)
@@ -481,17 +540,23 @@ class BlobStore:
     def new_temp_path(self) -> str:
         return os.path.join(self.tmp_dir, f"{os.urandom(16).hex()}.tmp")
 
-    def commit_temp(self, key: str, tmp_path: str, size: int) -> bool:
+    def commit_temp(self, key: str, tmp_path: str, size: int, reserved: int = 0) -> bool:
         """Atomically publish tmp_path for immutable key. Returns True if already existed."""
         digest = digest_for_key(key)
         dst = self._dst_path(digest)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
         existed = False
         try:
-            os.link(tmp_path, dst)
-        except FileExistsError:
-            existed = True
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            try:
+                os.link(tmp_path, dst)
+            except FileExistsError:
+                existed = True
+        except BaseException:
+            self.release_space(reserved)
+            raise
         with self._lock:
+            if reserved > 0:
+                self._reserved_bytes = max(0, self._reserved_bytes - reserved)
             if not existed and digest not in self._lru:
                 self._evict_locked(reserve=size)
                 self._lru[digest] = (dst, size)
@@ -507,8 +572,9 @@ class BlobStore:
         tmp_path: str,
         timeout: float = WARM_TIMEOUT,
         pinned_ip: str | None = None,
+        reserved_box: list[int] | None = None,
     ) -> int:
-        """Download `url` to `tmp_path`, upgrading to parallel ranged GETs with bounded inflight memory."""
+        """Download `url` to `tmp_path`, streaming chunk 0 directly with retry and parallel ranged GETs."""
         if pinned_ip is None:
             parsed, pinned_ip = resolve_origin_url(
                 url,
@@ -519,95 +585,151 @@ class BlobStore:
             parsed = urllib.parse.urlsplit(url)
         target = _url_target(parsed)
         chunk_bytes = self.range_chunk_bytes
-        conn = _open_origin_conn(parsed, pinned_ip, timeout)
+        if reserved_box is None:
+            reserved_box = [0]
+
         first_status = 0
-        try:
-            conn.request("GET", target, headers={"Range": f"bytes=0-{chunk_bytes - 1}"})
-            resp = conn.getresponse()
-            first_status = resp.status
-            if resp.status == 206:
-                cr = (resp.getheader("Content-Range") or "").strip()
-                m = CONTENT_RANGE_RE.match(cr)
-                if not m:
-                    raise _OriginHttpError(502, "invalid Content-Range from origin")
-                r_start, r_end, total = int(m.group(1)), int(m.group(2)), int(m.group(3))
-                if total <= 0:
-                    raise _OriginHttpError(502, "origin returned empty blob")
-                if total > self.max_bytes:
-                    raise PayloadTooLargeError("blob exceeds max_bytes")
-                if r_start != 0 or r_end < r_start or r_end >= total:
-                    raise _OriginHttpError(502, f"invalid initial Content-Range {r_start}-{r_end}/{total}")
-                etag0 = (resp.getheader("ETag") or "").strip()
-                expected_first = r_end - r_start + 1
-                first_chunks: list[bytes] = []
-                first_size = 0
-                while True:
-                    chunk = resp.read(STREAM_CHUNK)
-                    if not chunk:
-                        break
-                    first_size += len(chunk)
-                    if first_size > self.max_bytes:
+        r_start = 0
+        r_end = -1
+        total = 0
+        etag0 = ""
+        last_err: Exception | None = None
+        for attempt in range(4):
+            conn: http.client.HTTPConnection | None = None
+            fd = -1
+            try:
+                conn = _open_origin_conn(parsed, pinned_ip, timeout)
+                conn.request("GET", target, headers={"Range": f"bytes=0-{chunk_bytes - 1}"})
+                resp = conn.getresponse()
+                first_status = resp.status
+                if resp.status == 206:
+                    cr = (resp.getheader("Content-Range") or "").strip()
+                    m = CONTENT_RANGE_RE.match(cr)
+                    if not m:
+                        raise _OriginHttpError(502, "invalid Content-Range from origin")
+                    r_start, r_end, total = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                    if total <= 0:
+                        raise _OriginHttpError(502, "origin returned empty blob")
+                    if total > self.max_bytes:
                         raise PayloadTooLargeError("blob exceeds max_bytes")
-                    if first_size > expected_first:
-                        raise _OriginHttpError(502, f"oversized first range {r_start}-{r_end}")
-                    first_chunks.append(chunk)
-                first_data = b"".join(first_chunks)
-                if len(first_data) != expected_first:
-                    raise TimeoutError(f"short first range {r_start}-{r_end}: got {len(first_data)}, expected {expected_first}")
-            elif resp.status == 200:
-                cl_raw = resp.getheader("Content-Length")
-                expected_len: int | None = None
-                if cl_raw is not None:
-                    cl_s = cl_raw.strip()
-                    if not DIGITS_RE.match(cl_s):
-                        raise _OriginHttpError(502, "invalid origin Content-Length")
-                    expected_len = int(cl_s)
-                    if expected_len > self.max_bytes:
-                        raise PayloadTooLargeError("blob exceeds max_bytes")
-                size = 0
-                with open(tmp_path, "wb") as out:
+                    if r_start != 0 or r_end < r_start or r_end >= total:
+                        raise _OriginHttpError(502, f"invalid initial Content-Range {r_start}-{r_end}/{total}")
+                    etag0 = (resp.getheader("ETag") or "").strip()
+                    expected_first = r_end - r_start + 1
+                    if reserved_box[0] < total:
+                        reserved_box[0] += self.reserve_space(total - reserved_box[0])
+                    fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+                    _ftruncate_retry(fd, total, store=self)
+                    first_written = 0
                     while True:
                         chunk = resp.read(STREAM_CHUNK)
                         if not chunk:
                             break
-                        size += len(chunk)
-                        if size > self.max_bytes:
+                        if first_written + len(chunk) > self.max_bytes:
                             raise PayloadTooLargeError("blob exceeds max_bytes")
-                        out.write(chunk)
-                    out.flush()
-                if size == 0:
-                    raise _OriginHttpError(502, "origin returned empty blob")
-                if expected_len is not None and size != expected_len:
-                    raise TimeoutError(f"truncated origin stream {size}/{expected_len}")
-                return size
-            else:
+                        if first_written + len(chunk) > expected_first:
+                            raise _OriginHttpError(502, f"oversized first range {r_start}-{r_end}")
+                        _pwrite_all(fd, chunk, first_written, store=self)
+                        first_written += len(chunk)
+                    os.close(fd)
+                    fd = -1
+                    if first_written != expected_first:
+                        raise TimeoutError(f"short first range {r_start}-{r_end}: got {first_written}, expected {expected_first}")
+                    break
+                if resp.status == 200:
+                    cl_raw = resp.getheader("Content-Length")
+                    expected_len: int | None = None
+                    if cl_raw is not None:
+                        cl_s = cl_raw.strip()
+                        if not DIGITS_RE.match(cl_s):
+                            raise _OriginHttpError(502, "invalid origin Content-Length")
+                        expected_len = int(cl_s)
+                        if expected_len > self.max_bytes:
+                            raise PayloadTooLargeError("blob exceeds max_bytes")
+                        if reserved_box[0] < expected_len:
+                            reserved_box[0] += self.reserve_space(expected_len - reserved_box[0])
+                    size = 0
+                    fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+                    while True:
+                        chunk = resp.read(STREAM_CHUNK)
+                        if not chunk:
+                            break
+                        if size + len(chunk) > self.max_bytes:
+                            raise PayloadTooLargeError("blob exceeds max_bytes")
+                        if expected_len is None:
+                            reserved_box[0] += self.reserve_space(len(chunk))
+                        _pwrite_all(fd, chunk, size, store=self)
+                        size += len(chunk)
+                    os.close(fd)
+                    fd = -1
+                    if size == 0:
+                        raise _OriginHttpError(502, "origin returned empty blob")
+                    if expected_len is not None and size != expected_len:
+                        raise TimeoutError(f"truncated origin stream {size}/{expected_len}")
+                    return size
                 body = resp.read(256).decode("utf-8", errors="replace")[:200]
+                if resp.status in (500, 502, 503, 504) and attempt < 3:
+                    time.sleep(0.2 * (2**attempt))
+                    continue
                 raise _OriginHttpError(404 if resp.status == 404 else 502, f"origin HTTP {resp.status}: {body}")
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            except (PayloadTooLargeError, _OriginValidationError):
+                raise
+            except _OriginHttpError:
+                raise
+            except (TimeoutError, OSError, http.client.HTTPException) as e:
+                last_err = e
+                if attempt < 3:
+                    time.sleep(0.2 * (2**attempt))
+                    continue
+                raise
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        else:
+            if last_err is not None:
+                raise last_err
 
         assert first_status == 206
         if r_end + 1 >= total:
-            with open(tmp_path, "wb") as out:
-                out.write(first_data)
-                out.flush()
             return total
 
-        # Large object: pre-allocate and stream remaining ranges directly via pwrite with bounded inflight work.
+        cancel_event = threading.Event()
+        if total <= self.range_threshold_bytes:
+            fd = os.open(tmp_path, os.O_WRONLY)
+            try:
+                _fetch_and_pwrite_origin_range(
+                    parsed,
+                    pinned_ip,
+                    r_end + 1,
+                    total - 1,
+                    total,
+                    fd,
+                    timeout,
+                    cancel_event,
+                    etag0,
+                    store=self,
+                )
+            finally:
+                os.close(fd)
+            return total
+
+        # Large object: stream remaining ranges directly via pwrite with bounded inflight work.
         ranges = [
             (start, min(start + chunk_bytes - 1, total - 1))
             for start in range(r_end + 1, total, chunk_bytes)
         ]
-        cancel_event = threading.Event()
         max_workers = min(self.range_workers, len(ranges))
         max_inflight = max(max_workers * 2, 2)
-        fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        fd = os.open(tmp_path, os.O_WRONLY)
         try:
-            os.ftruncate(fd, total)
-            _pwrite_all(fd, first_data, 0)
             with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="blob-range") as pool:
                 active: set[Future[None]] = set()
                 idx = 0
@@ -627,6 +749,7 @@ class BlobStore:
                                     timeout,
                                     cancel_event,
                                     etag0,
+                                    store=self,
                                 )
                             )
                             idx += 1
@@ -653,18 +776,22 @@ class BlobStore:
         phase: str,
         timeout: float,
         pinned_ip: str | None = None,
+        inflight_map: dict[str, _InflightFetch] | None = None,
     ) -> None:
         t0 = time.monotonic()
         tmp_path = ""
         size = 0
+        reserved_box = [0]
         try:
             if self.has(key):
                 flight.ok = True
                 flight.status = 200
                 return
             tmp_path = self.new_temp_path()
-            size = self._download_origin_to_temp(url, tmp_path, timeout=timeout, pinned_ip=pinned_ip)
-            self.commit_temp(key, tmp_path, size)
+            size = self._download_origin_to_temp(url, tmp_path, timeout=timeout, pinned_ip=pinned_ip, reserved_box=reserved_box)
+            reserved = reserved_box[0]
+            reserved_box[0] = 0
+            self.commit_temp(key, tmp_path, size, reserved=reserved)
             flight.ok = True
             flight.status = 200
             flight.size = size
@@ -685,14 +812,17 @@ class BlobStore:
             flight.error = str(e)
             log(f"{phase} error:", key, e)
         finally:
+            if reserved_box[0]:
+                self.release_space(reserved_box[0])
             if tmp_path:
                 try:
                     os.unlink(tmp_path)
                 except OSError:
                     pass
+            target_map = self._inflight if inflight_map is None else inflight_map
             with self._lock:
-                if self._inflight.get(key) is flight:
-                    del self._inflight[key]
+                if target_map.get(key) is flight:
+                    del target_map[key]
             flight.event.set()
             ms = int((time.monotonic() - t0) * 1000)
             log(f"sbx-timing: phase={phase} key={key} bytes={size} ms={ms} ok={1 if flight.ok else 0}")
@@ -731,6 +861,7 @@ class BlobStore:
                     phase="pull_through",
                     timeout=PULL_THROUGH_TIMEOUT,
                     pinned_ip=pinned_ip,
+                    inflight_map=self._inflight,
                 )
             else:
                 if not flight.event.wait(timeout=PULL_THROUGH_TIMEOUT):
@@ -739,7 +870,7 @@ class BlobStore:
                 opened = self.open_for_read(key)
                 if opened is not None:
                     return opened, 200, "", False
-                return None, 500, "cached blob missing after commit", False
+                continue
             return None, flight.status, flight.error or "pull-through failed", False
         return None, 500, "cached blob evicted concurrently", False
 
@@ -749,10 +880,10 @@ class BlobStore:
         with self._lock:
             if self.has(key):
                 return "present"
-            if key in self._inflight:
+            if key in self._inflight or key in self._warm_inflight:
                 return "warming"
             flight = _InflightFetch(key)
-            self._inflight[key] = flight
+            self._warm_inflight[key] = flight
         try:
             self._warm_pool.submit(
                 self._run_inflight,
@@ -762,11 +893,12 @@ class BlobStore:
                 phase="cache_warm",
                 timeout=WARM_TIMEOUT,
                 pinned_ip=pinned_ip,
+                inflight_map=self._warm_inflight,
             )
         except Exception as e:
             with self._lock:
-                if self._inflight.get(key) is flight:
-                    del self._inflight[key]
+                if self._warm_inflight.get(key) is flight:
+                    del self._warm_inflight[key]
             flight.status = 503
             flight.error = str(e)
             flight.event.set()
@@ -838,6 +970,8 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
+                if self.close_connection:
+                    self.send_header("Connection", "close")
                 self.end_headers()
                 if body:
                     self.wfile.write(body)
@@ -852,26 +986,39 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
             parsed = urllib.parse.urlsplit(self.path)
             return urllib.parse.unquote(parsed.path), urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
 
-        def _iter_request_body(self, max_bytes: int | None = None):
-            te = (self.headers.get("Transfer-Encoding") or "").lower()
+        def _iter_request_body(self, max_bytes: int | None = None, *, content_length_hint: list[int] | None = None):
+            te_headers = self.headers.get_all("Transfer-Encoding") or []
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if te_headers and cl_headers:
+                raise ValueError("conflicting Transfer-Encoding and Content-Length headers")
             total = 0
-            if "chunked" in te:
+            if te_headers:
+                if any(not hdr.strip() for hdr in te_headers):
+                    raise ValueError("empty Transfer-Encoding header")
+                codings = [
+                    tok.strip().lower()
+                    for hdr in te_headers
+                    for tok in hdr.split(",")
+                    if tok.strip()
+                ]
+                if codings != ["chunked"]:
+                    raise ValueError("unsupported Transfer-Encoding")
                 while True:
                     line = self.rfile.readline(MAX_LINE_BYTES + 1)
-                    if not line or len(line) > MAX_LINE_BYTES or not line.endswith(b"\n"):
+                    if not line or len(line) > MAX_LINE_BYTES or not line.endswith(b"\r\n"):
                         raise ValueError("invalid or oversized chunked body line")
-                    size_hex = line.split(b";", 1)[0].strip()
+                    size_hex = line[:-2].split(b";", 1)[0].strip()
                     if not HEX_CHUNK_RE.match(size_hex):
                         raise ValueError("invalid chunk size")
                     size = int(size_hex, 16)
                     if size == 0:
-                        while True:
+                        for _ in range(MAX_TRAILERS + 1):
                             trailer = self.rfile.readline(MAX_LINE_BYTES + 1)
-                            if len(trailer) > MAX_LINE_BYTES:
-                                raise ValueError("oversized chunked trailer")
-                            if trailer in (b"\r\n", b"\n", b""):
-                                break
-                        return
+                            if not trailer or len(trailer) > MAX_LINE_BYTES or not trailer.endswith(b"\r\n"):
+                                raise ValueError("invalid or truncated chunked trailer")
+                            if trailer == b"\r\n":
+                                return
+                        raise ValueError("too many chunked trailers")
                     if max_bytes is not None and total + size > max_bytes:
                         raise PayloadTooLargeError("blob exceeds max_bytes")
                     remaining = size
@@ -888,15 +1035,18 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                     if crlf != b"\r\n":
                         raise ValueError("missing CRLF after chunk")
             else:
-                cl_raw = self.headers.get("Content-Length")
-                if cl_raw is None:
+                if not cl_headers:
                     raise LookupError("Content-Length or chunked Transfer-Encoding required")
-                cl_str = cl_raw.strip()
+                if len(cl_headers) != 1:
+                    raise ValueError("duplicate Content-Length headers")
+                cl_str = cl_headers[0].strip()
                 if not DIGITS_RE.match(cl_str):
                     raise ValueError("invalid Content-Length")
                 remaining = int(cl_str)
                 if max_bytes is not None and remaining > max_bytes:
                     raise PayloadTooLargeError("blob exceeds max_bytes")
+                if content_length_hint is not None:
+                    content_length_hint[0] = remaining
                 while remaining > 0:
                     chunk = self.rfile.read(min(STREAM_CHUNK, remaining))
                     if not chunk:
@@ -946,6 +1096,7 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                 offset = start
                 remaining = length
                 sent_total = 0
+                sel: selectors.BaseSelector | None = None
                 try:
                     deadline = time.monotonic() + SOCKET_TIMEOUT_S
                     while remaining > 0:
@@ -957,8 +1108,10 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                             wait_s = deadline - time.monotonic()
                             if wait_s <= 0:
                                 raise TimeoutError("sendfile write stall timeout")
-                            _, writable, _ = select.select([], [out_fd], [], min(wait_s, 1.0))
-                            if not writable and time.monotonic() >= deadline:
+                            if sel is None:
+                                sel = selectors.DefaultSelector()
+                                sel.register(out_fd, selectors.EVENT_WRITE)
+                            if not sel.select(timeout=min(wait_s, 1.0)) and time.monotonic() >= deadline:
                                 raise TimeoutError("sendfile write stall timeout")
                             continue
                         if n == 0:
@@ -975,6 +1128,9 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                         pass
                     else:
                         raise
+                finally:
+                    if sel is not None:
+                        sel.close()
             f.seek(start)
             remaining = length
             while remaining > 0:
@@ -1129,16 +1285,33 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
 
             tmp_path = store.new_temp_path()
             total = 0
+            reserved = 0
+            fd = -1
+            cl_hint = [-1]
             try:
-                with open(tmp_path, "wb") as out:
-                    for chunk in self._iter_request_body(max_bytes=store.max_bytes):
-                        out.write(chunk)
-                        total += len(chunk)
-                    out.flush()
+                it = self._iter_request_body(max_bytes=store.max_bytes, content_length_hint=cl_hint)
+                first_chunk = next(it, None)
+                if cl_hint[0] > 0:
+                    reserved += store.reserve_space(cl_hint[0])
+                fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+                if first_chunk is not None:
+                    if cl_hint[0] < 0:
+                        reserved += store.reserve_space(len(first_chunk))
+                    _pwrite_all(fd, first_chunk, total, store=store)
+                    total += len(first_chunk)
+                for chunk in it:
+                    if cl_hint[0] < 0:
+                        reserved += store.reserve_space(len(chunk))
+                    _pwrite_all(fd, chunk, total, store=store)
+                    total += len(chunk)
+                os.close(fd)
+                fd = -1
                 if total == 0:
                     self._send_json(400, {"error": "empty blob"})
                     return
-                existed = store.commit_temp(key, tmp_path, total)
+                r = reserved
+                reserved = 0
+                existed = store.commit_temp(key, tmp_path, total, reserved=r)
                 ms = int((time.monotonic() - t0) * 1000)
                 log(f"sbx-timing: phase=cache_put key={key} bytes={total} existed={1 if existed else 0} ms={ms}")
                 self._send_json(200, {"cached": True, "existed": existed, "bytes": total})
@@ -1157,6 +1330,13 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                 self.close_connection = True
                 self._send_json(500, {"error": str(e)})
             finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                if reserved > 0:
+                    store.release_space(reserved)
                 try:
                     os.unlink(tmp_path)
                 except OSError:
@@ -1165,10 +1345,12 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:
             path, qs = self._query()
             if not path.startswith("/warm/"):
+                self.close_connection = True
                 self._send_json(404, {"error": "not found"})
                 return
             key = path[len("/warm/") :]
             if not validate_blob_key(key):
+                self.close_connection = True
                 self._send_json(400, {"error": "invalid blob key"})
                 return
             chunks: list[bytes] = []
@@ -1195,10 +1377,12 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
             try:
                 body = json.loads(raw_body.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
+                self.close_connection = True
                 self._send_json(400, {"error": "invalid JSON body"})
                 return
             url = body.get("url") if isinstance(body, dict) else None
             if not isinstance(url, str) or not url:
+                self.close_connection = True
                 self._send_json(400, {"error": "url is required"})
                 return
             origin_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()
@@ -1212,6 +1396,7 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                     allow_private=store.allow_private_origin,
                 )
             except _OriginValidationError as e:
+                self.close_connection = True
                 self._send_json(400, {"error": str(e)})
                 return
 

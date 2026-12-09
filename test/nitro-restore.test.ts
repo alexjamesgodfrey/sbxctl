@@ -2034,4 +2034,395 @@ describe("PR 3 audit hardening regressions", () => {
       }
     },
   )
+
+  test.skipIf(!hasPython)(
+    "PR #65 review fixes: blob-cache selectors/reservation/framing/ports, layer.py Range/normalize/merge-root, and launch.sh RO status/targetDir/CA/claim cleanup",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sbx-pr65-"))
+      try {
+        // 1. blob-cache.py source & HTTP framing/port validation checks
+        const bcSrc = readFileSync(BLOB_CACHE_PY, "utf8")
+        expect(bcSrc).toContain("selectors.DefaultSelector")
+        expect(bcSrc).not.toContain("select.select(")
+
+        const secret = "pr65-bc-secret"
+        const bcCfg = join(dir, "bc-cfg.json")
+        const bcReady = join(dir, "bc-ready")
+        writeFileSync(
+          bcCfg,
+          JSON.stringify({
+            listen: "127.0.0.1",
+            port: 0,
+            cache_dir: join(dir, "bc-cache"),
+            max_bytes: 1024 * 1024,
+            hmac_key: secret,
+            ready_file: bcReady,
+            allow_insecure_origin: true,
+            allow_private_origin: true,
+          }),
+        )
+        const bcProc = spawn("python3", [BLOB_CACHE_PY, bcCfg], { stdio: ["ignore", "pipe", "pipe"] })
+        try {
+          const bcPort = await waitReadyFile(bcReady)
+          const exp = Math.floor(Date.now() / 1000) + 120
+          const badPortUrl = "http://127.0.0.1:99999/blob.tar.zst"
+          const getSig = signCache(secret, "GET", "overlays/badport", exp, badPortUrl)
+          const rBadGet = await fetch(
+            `http://127.0.0.1:${bcPort}/blobs/overlays/badport?exp=${exp}&sig=${getSig}&origin=${encodeURIComponent(badPortUrl)}`,
+          )
+          expect(rBadGet.status).toBe(400)
+
+          const warmSig = signCache(secret, "WARM", "overlays/badport", exp, badPortUrl)
+          const rBadWarm = await fetch(
+            `http://127.0.0.1:${bcPort}/warm/overlays/badport?exp=${exp}&sig=${warmSig}`,
+            { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: badPortUrl }) },
+          )
+          expect(rBadWarm.status).toBe(400)
+
+          // Raw TCP framing checks: conflicting TE+CL, duplicate CL, bare-LF chunked, early 404 close
+          const rawSend = (req: string): Promise<string> =>
+            new Promise((resolveRaw, rejectRaw) => {
+              const sock = createConnection({ host: "127.0.0.1", port: bcPort }, () => sock.write(req))
+              let buf = ""
+              sock.setTimeout(3000)
+              sock.on("data", (d) => (buf += String(d)))
+              sock.on("end", () => resolveRaw(buf))
+              sock.on("timeout", () => {
+                sock.destroy()
+                rejectRaw(new Error(`socket timeout; partial=${buf}`))
+              })
+              sock.on("error", rejectRaw)
+            })
+
+          const putKey = "overlays/framing1"
+          const putSig = signCache(secret, "PUT", putKey, exp)
+          const putPath = `/blobs/${putKey}?exp=${exp}&sig=${putSig}`
+          const conflictRes = await rawSend(
+            `PUT ${putPath} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n`,
+          )
+          expect(conflictRes).toMatch(/^HTTP\/1\.[01] 400 /)
+
+          const dupClRes = await rawSend(
+            `PUT ${putPath} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello`,
+          )
+          expect(dupClRes).toMatch(/^HTTP\/1\.[01] 400 /)
+
+          const bareLfRes = await rawSend(
+            `PUT ${putPath} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1\na\r\n0\r\n\r\n`,
+          )
+          expect(bareLfRes).toMatch(/^HTTP\/1\.[01] 400 /)
+
+          const earlyPost404 = await rawSend(
+            `POST /notfound HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody`,
+          )
+          expect(earlyPost404).toMatch(/^HTTP\/1\.[01] 404 /)
+          expect(earlyPost404.toLowerCase()).toContain("connection: close")
+        } finally {
+          bcProc.kill("SIGTERM")
+        }
+
+        // 2. blob-cache.py unit test for pre-write LRU reservation, ENOSPC eviction, _warm_inflight isolation, and 206 missing Content-Range
+        const bcUnit = await runCmd("python3", [
+          "-c",
+          `
+import http.server, importlib.util, os, sys, tempfile, threading
+spec = importlib.util.spec_from_file_location("bc", ${JSON.stringify(BLOB_CACHE_PY)})
+bc = importlib.util.module_from_spec(spec)
+sys.modules["bc"] = bc
+spec.loader.exec_module(bc)
+
+with tempfile.TemporaryDirectory() as d:
+    store = bc.BlobStore(d, max_bytes=200, hmac_key=b"k", allow_insecure_origin=True, allow_private_origin=True)
+    t1 = store.new_temp_path()
+    open(t1, "wb").write(b"a" * 120)
+    store.commit_temp("overlays/b1", t1, 120)
+    assert store.has("overlays/b1")
+    r = store.reserve_space(150)
+    assert r == 150
+    assert not store.has("overlays/b1"), "expected b1 evicted BEFORE writing b2"
+    assert store._reserved_bytes == 150
+    store.release_space(r)
+    assert store._reserved_bytes == 0
+
+    t2 = store.new_temp_path()
+    open(t2, "wb").write(b"b" * 100)
+    store.commit_temp("overlays/b2", t2, 100)
+    assert store.evict_for_enospc(10)
+    assert not store.has("overlays/b2")
+
+    # _warm_inflight is distinct from _inflight
+    flight = bc._InflightFetch("overlays/w1")
+    with store._lock:
+        store._warm_inflight["overlays/w1"] = flight
+    assert "overlays/w1" not in store._inflight
+
+    # Missing Content-Range on 206 must fail closed with _OriginHttpError(502)
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(206)
+            self.send_header("Content-Length", "4")
+            self.end_headers()
+            self.wfile.write(b"abcd")
+        def log_message(self, *a): pass
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        import urllib.parse
+        p = urllib.parse.urlsplit(f"http://127.0.0.1:{srv.server_address[1]}/x")
+        ev = threading.Event()
+        fd = os.open(os.path.join(d, "out.bin"), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            try:
+                bc._fetch_and_pwrite_origin_range(p, "127.0.0.1", 0, 3, 10, fd, 5.0, ev)
+                raise AssertionError("expected _OriginHttpError for missing Content-Range")
+            except bc._OriginHttpError as e:
+                assert e.status == 502
+        finally:
+            os.close(fd)
+    finally:
+        srv.shutdown()
+print("BC_OK")
+`,
+        ])
+        expect(bcUnit.status).toBe(0)
+        expect(bcUnit.stdout.trim()).toBe("BC_OK")
+
+        // 3. layer.py: Range Content-Range checks, multi-chunk 200 OK fallback to stream, malformed async fail-closed, merge-root symlink protection
+        const archBytes = makeArchive({ "hello.txt": "layer-pr65-ok\n" })
+        const layerUnit = await runCmd("python3", [
+          "-c",
+          `
+import base64, http.server, importlib.util, os, sys, tempfile, threading
+spec = importlib.util.spec_from_file_location("ly", ${JSON.stringify(LAYER_PY)})
+ly = importlib.util.module_from_spec(spec)
+sys.modules["ly"] = ly
+spec.loader.exec_module(ly)
+arch = base64.b64decode(${JSON.stringify(archBytes.toString("base64"))})
+
+# Check malformed async layer fails closed
+for bad in [
+    {"layers": [{"name": "x", "phase": "async", "compression": "zstd"}]},
+    {"layers": [{"name": "", "phase": "async", "s3Url": "http://x"}]},
+    {"layers": ["not-a-dict"]},
+    {"layers": [{"name": "dup", "phase": "async", "s3Url": "http://x"}, {"name": "dup", "phase": "async", "s3Url": "http://y"}]},
+]:
+    try:
+        ly._normalize_direct_layers(bad, "/tmp", "/tmp")
+        raise AssertionError(f"expected ValueError for {bad}")
+    except ValueError:
+        pass
+
+mode = "missing_cr"
+class RH(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if mode == "missing_cr":
+            self.send_response(206)
+            self.send_header("Content-Length", "4")
+            self.end_headers()
+            self.wfile.write(b"abcd")
+        elif mode == "bad_total":
+            self.send_response(206)
+            self.send_header("Content-Range", "bytes 0-3/999")
+            self.send_header("Content-Length", "4")
+            self.end_headers()
+            self.wfile.write(b"abcd")
+        elif mode == "oversized":
+            self.send_response(206)
+            self.send_header("Content-Range", "bytes 0-3/10")
+            self.send_header("Content-Length", "6")
+            self.end_headers()
+            self.wfile.write(b"abcdef")
+        elif mode == "ignore_range_200":
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(arch)))
+            self.end_headers()
+            self.wfile.write(arch)
+    def log_message(self, *a): pass
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), RH)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+url = f"http://127.0.0.1:{srv.server_address[1]}/blob"
+try:
+    for bad_mode in ("missing_cr", "bad_total", "oversized"):
+        mode = bad_mode
+        try:
+            ly._fetch_url_range(url, 0, 3, connect_timeout=2.0, read_timeout=2.0, total_size=10)
+            raise AssertionError(f"expected failure for {bad_mode}")
+        except RuntimeError:
+            pass
+    mode = "ignore_range_200"
+    with tempfile.TemporaryDirectory() as out_dir:
+        ly.restore_direct_url(
+            url,
+            ${JSON.stringify(COMP)},
+            out_dir,
+            part="base",
+            size_bytes=len(arch),
+            range_threshold=1,
+            range_chunk=max(1, len(arch) // 2),
+        )
+        assert open(os.path.join(out_dir, "hello.txt")).read() == "layer-pr65-ok\\n"
+finally:
+    srv.shutdown()
+print("LY_OK")
+`,
+        ])
+        expect(layerUnit.status).toBe(0)
+        expect(layerUnit.stdout.trim()).toBe("LY_OK")
+
+        // merge-root blocks directory symlink escape & replaces file symlink safely without touching outside files
+        const mrOutside = join(dir, "mr-outside")
+        const mrRoot = join(dir, "mr-root")
+        const mrStage = join(dir, "mr-stage")
+        mkdirSync(mrOutside, { recursive: true })
+        mkdirSync(mrRoot, { recursive: true })
+        mkdirSync(join(mrStage, "bin"), { recursive: true })
+        writeFileSync(join(mrStage, "bin", "tool"), "staged-content\n")
+        const outsideVictim = join(mrOutside, "victim.txt")
+        writeFileSync(outsideVictim, "UNTOUCHED\n")
+        symlinkSync(mrOutside, join(mrRoot, "opt"))
+        const mrFail = await runCmd("python3", [LAYER_PY, "merge-root", "--stage", mrStage, "--root", mrRoot, "--target", "/opt/ov"])
+        expect(mrFail.status).not.toBe(0)
+        expect(existsSync(join(mrOutside, "ov", "bin", "tool"))).toBe(false)
+
+        const mrSafeRoot = join(dir, "mr-safe-root")
+        const mrStageFile = join(dir, "mr-stage-file")
+        mkdirSync(join(mrSafeRoot, "opt"), { recursive: true })
+        mkdirSync(mrStageFile, { recursive: true })
+        writeFileSync(join(mrStageFile, "victim.txt"), "REPLACED\n")
+        symlinkSync(outsideVictim, join(mrSafeRoot, "opt", "victim.txt"))
+        const mrOk = await runCmd("python3", [LAYER_PY, "merge-root", "--stage", mrStageFile, "--root", mrSafeRoot, "--target", "/opt"])
+        expect(mrOk.status).toBe(0)
+        expect(readFileSync(outsideVictim, "utf8")).toBe("UNTOUCHED\n")
+        expect(readFileSync(join(mrSafeRoot, "opt", "victim.txt"), "utf8")).toBe("REPLACED\n")
+
+        // 4. launch.sh source + behavior regressions
+        const launchSrc = readFileSync(LAUNCH_SH, "utf8")
+        expect(launchSrc).toContain('mount -o remount,ro,bind "$ROOT/run/sbx-nitro"')
+        expect(launchSrc).not.toContain('mount --bind "$NITRO_DIR" "$ROOT/run/sbx-nitro"')
+        expect(launchSrc).toContain('speed_time="${SBX_PULL_THROUGH_SPEED_TIME:-180}"')
+        expect(launchSrc).toContain('rm -rf "$DISK/upper" "$DISK/work"')
+        expect(launchSrc).toContain("sbx-claim-command.json")
+
+        // 4a. --restore-async fails closed (and never touches outside dir) when target parent inside root becomes a symlink
+        const asyncRoot = join(dir, "async-sym-root")
+        const asyncStatus = join(dir, "async-sym-status")
+        const asyncOutside = join(dir, "async-sym-outside")
+        mkdirSync(asyncRoot, { recursive: true })
+        mkdirSync(asyncOutside, { recursive: true })
+        symlinkSync(asyncOutside, join(asyncRoot, "opt"))
+        const asyncSrv = makeRangeServer(new Map([["/ov.tar", archBytes]]))
+        const asyncPort = await asyncSrv.start()
+        try {
+          const asyncJson = join(dir, "async-sym.json")
+          writeFileSync(
+            asyncJson,
+            JSON.stringify({
+              layers: [{ name: "ov", phase: "async", targetDir: "/opt/ov", s3Url: `http://127.0.0.1:${asyncPort}/ov.tar`, compression: COMP, sizeBytes: archBytes.length }],
+            }),
+          )
+          const rSym = await runCmd("bash", [LAUNCH_SH, "--restore-async", asyncRoot, asyncJson, LAYER_PY, asyncStatus], {
+            env: { ...(process.env as Record<string, string>), SBX_ASYNC_WAIT: "1", SBX_DISK_DIR: join(dir, "async-disk"), SBX_RUN_DIR: join(dir, "async-run") },
+          })
+          expect(rSym.status).not.toBe(0)
+          expect(existsSync(join(asyncStatus, "overlay-failed"))).toBe(true)
+          expect(existsSync(join(asyncStatus, "overlay-ready"))).toBe(false)
+          expect(existsSync(join(asyncOutside, "ov"))).toBe(false)
+        } finally {
+          await asyncSrv.close()
+        }
+
+        // 4b. sync base layer with targetDir="/" extracts directly to $disk and cache failure preserves sibling files on $disk
+        const baseDisk = join(dir, "base-root-disk")
+        mkdirSync(join(baseDisk, "upper"), { recursive: true })
+        writeFileSync(join(baseDisk, "keep.txt"), "keep-me\n")
+        const rootArch = makeArchive({ "base/upper/inroot.txt": "base-in-root\n" })
+        const rootSrv = makeRangeServer(new Map([["/rootbase.tar", rootArch]]))
+        const rootPort = await rootSrv.start()
+        try {
+          const rRestJson = join(dir, "base-restore-spec.json")
+          writeFileSync(rRestJson, JSON.stringify({ base: { compression: COMP } }))
+          const rJson = join(dir, "base-root.json")
+          writeFileSync(
+            rJson,
+            JSON.stringify({
+              layers: [
+                {
+                  name: "base",
+                  phase: "sync",
+                  targetDir: "/",
+                  cacheUrl: `http://127.0.0.1:${rootPort}/missing-cache.tar`,
+                  s3Url: `http://127.0.0.1:${rootPort}/rootbase.tar`,
+                  compression: COMP,
+                  sizeBytes: rootArch.length,
+                },
+              ],
+            }),
+          )
+          const tok = join(dir, "tok")
+          writeFileSync(tok, "tok")
+          const rSync = await runCmd("bash", [LAUNCH_SH, "--restore", baseDisk, rRestJson, "", tok, LAYER_PY, rJson], {
+            env: { ...(process.env as Record<string, string>), SBX_DISK_DIR: baseDisk },
+          })
+          expect(rSync.status).toBe(0)
+          expect(readFileSync(join(baseDisk, "keep.txt"), "utf8")).toBe("keep-me\n")
+          expect(readFileSync(join(baseDisk, "base", "upper", "inroot.txt"), "utf8")).toBe("base-in-root\n")
+        } finally {
+          await rootSrv.close()
+        }
+
+        // 4c. sync_egress_ca without python3 returns 2 on symlink ancestor & _sbx_safe_target_dir does not glob *
+        const noPyBin = join(dir, "no-py-bin")
+        mkdirSync(noPyBin, { recursive: true })
+        for (const cmdName of ["bash", "mkdir", "rm", "cp", "cmp", "grep", "cat", "ln", "chmod", "mv", "pwd"]) {
+          const found = spawnSync("which", [cmdName], { encoding: "utf8" }).stdout.trim()
+          if (found) symlinkSync(found, join(noPyBin, cmdName))
+        }
+        const caSymRoot = join(dir, "ca-sym-root")
+        const caOutside = join(dir, "ca-outside")
+        mkdirSync(join(caSymRoot, "etc", "ssl", "certs"), { recursive: true })
+        mkdirSync(join(caSymRoot, "usr", "local"), { recursive: true })
+        mkdirSync(caOutside, { recursive: true })
+        writeFileSync(join(caSymRoot, "etc", "ssl", "certs", "ca-certificates.crt"), "")
+        symlinkSync(caOutside, join(caSymRoot, "usr", "local", "share"))
+        const caPem = join(dir, "ca.pem")
+        writeFileSync(caPem, "dummy-ca\n")
+        const rCa = await runCmd("bash", [LAUNCH_SH, "--sync-ca", caSymRoot, caPem, "01234567"], {
+          env: { PATH: noPyBin },
+        })
+        expect(rCa.status).toBe(2)
+
+        const globBase = join(dir, "glob-base")
+        mkdirSync(globBase, { recursive: true })
+        writeFileSync(join(globBase, "match1"), "x")
+        const safeTargetFn = launchSrc.slice(launchSrc.indexOf("_sbx_safe_target_dir()"), launchSrc.indexOf("_sbx_clean_dir_safe()"))
+        const rNoGlob = await runCmd(
+          "bash",
+          ["-c", `cd ${JSON.stringify(globBase)}\n${safeTargetFn}\n_sbx_safe_target_dir ${JSON.stringify(globBase)} '*'`],
+          { env: { PATH: noPyBin } },
+        )
+        expect(rNoGlob.status).toBe(0)
+        expect(rNoGlob.stdout.trim()).toEndWith("/glob-base/*")
+
+        // 4d. --claim with bad bundleB64 leaves zero partial secrets or claim files behind
+        const cRun = join(dir, "c-run")
+        const cNitro = join(dir, "c-nitro")
+        const cSnap = join(dir, "c-snap")
+        mkdirSync(cRun, { recursive: true })
+        mkdirSync(cNitro, { recursive: true })
+        mkdirSync(cSnap, { recursive: true })
+        const rBadClaim = await runCmd("bash", [LAUNCH_SH, "--claim"], {
+          env: { ...(process.env as Record<string, string>), SBX_RUN_DIR: cRun, SBX_NITRO_DIR: cNitro, SBX_SNAPSHOT_DIR: cSnap },
+          stdin: JSON.stringify({ snapshotUrl: "http://secret-snap", token: "secret-tok", bundleB64: "not-valid-base64!!!" }),
+        })
+        expect(rBadClaim.status).not.toBe(0)
+        expect(existsSync(join(cNitro, "snapshot-url"))).toBe(false)
+        expect(existsSync(join(cSnap, "token"))).toBe(false)
+        expect(existsSync(join(cRun, "sbx-claim-env.sh"))).toBe(false)
+        expect(existsSync(join(cRun, "sbx-claimed"))).toBe(false)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
 })
