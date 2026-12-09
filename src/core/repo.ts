@@ -105,7 +105,22 @@ export const SANDBOX_ONLY = ["extends", "shared", "sandbox", "repo", "preview", 
  * say which of your provider's secrets is added to requests to OpenAI or Anthropic, [opencode]
  * providers which keys go to which hosts. */
 export const SANDBOX_ONLY_KEYS: Readonly<Record<string, ReadonlyArray<string>>> = { codex: ["enabled", "model"], claude: ["enabled", "model"], opencode: ["enabled", "version"] }
+const lockedBeyondSandbox = (value: unknown): boolean => {
+  if (!Array.isArray(value)) return true
+  return value.some((one) => {
+    if (typeof one !== "string") return true
+    const rule = one.trim()
+    const dot = rule.indexOf(".")
+    if (dot <= 0) return true
+    const section = rule.slice(0, dot)
+    const key = rule.slice(dot + 1)
+    if (!key) return true
+    if (SANDBOX_ONLY.includes(section) && section !== "extends" && section !== "shared") return false
+    return !(key !== "*" && Boolean(SANDBOX_ONLY_KEYS[section]?.includes(key)))
+  })
+}
 const beyondSandbox = (section: string, value: unknown): boolean => {
+  if (section === "locked") return lockedBeyondSandbox(value)
   if (SANDBOX_ONLY.includes(section)) return false
   const keys = SANDBOX_ONLY_KEYS[section]
   return !(keys && typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).every((key) => keys.includes(key)))
@@ -122,13 +137,14 @@ export const pinnedBecause = (source: RepoSource): string | null => {
   } catch {
     return "it can't be read"
   }
+  const label = (key: string) => (key === "locked" ? "locked" : `[${key}]`)
   for (const [name, profile] of Object.entries((file.profiles ?? {}) as Record<string, Record<string, unknown>>)) {
     if (typeof profile?.extends !== "string") return `its profile ${name} stands by itself, with accounts of its own, where others extend one of yours`
     const beyond = Object.keys(profile).filter((key) => beyondSandbox(key, profile[key]))
-    if (beyond.length) return `its profile ${name} sets ${beyond.map((key) => `[${key}]`).join(", ")}, which reaches beyond the sandbox`
+    if (beyond.length) return `its profile ${name} sets ${beyond.map(label).join(", ")}, which reaches beyond the sandbox`
   }
   const beyond = Object.keys(file.defaults ?? {}).filter((key) => key === "extends" || beyondSandbox(key, file.defaults[key]))
-  if (beyond.length) return `its [defaults] set ${beyond.map((key) => `[${key}]`).join(", ")}, which reaches beyond the sandbox`
+  if (beyond.length) return `its [defaults] set ${beyond.map(label).join(", ")}, which reaches beyond the sandbox`
   return null
 }
 

@@ -148,17 +148,23 @@ export const logProfileChange = async (state: StateProvider, name: string, chang
 }
 
 /** Top-level keys a profile's sections may have that are not tables. */
-const TOP = new Set(["provider"])
+const TOP = new Set(["provider", "locked"])
 /** What is never a profile's own on a control plane: its file's alone. */
 const NEVER_SECTIONS = new Set(["state", "control"])
 const SIGN_IN = new Set(["provider", "issuer", "client_id", "scopes", "audience"])
 
 /** Why `setting` ("section.key", or a top-level key) can't be in a profile made on a control plane by this person; undefined when it can. */
-export const storedRefusal = (setting: string, admin: boolean): string | undefined => {
+export const storedRefusal = (setting: string, admin: boolean, isSettingLocked: (setting: string) => boolean = () => false): string | undefined => {
   const [section, key] = setting.includes(".") ? [setting.slice(0, setting.indexOf(".")), setting.slice(setting.indexOf(".") + 1)] : [setting, undefined]
-  if (key === undefined) return TOP.has(section) ? undefined : `${section} is not something a profile made on a control plane has (its sections are tables, and "provider")`
+  if (section === "locked" && !admin) return "locked says which settings personal settings may not overwrite: only an admin of the control plane sets it"
+  if (key === undefined) {
+    if (!TOP.has(section)) return `${section} is not something a profile made on a control plane has (its sections are tables, "provider" and "locked")`
+    if (!admin && isSettingLocked(section)) return `${section} is locked in the config: only an admin of the control plane sets it`
+    return undefined
+  }
   if (NEVER_SECTIONS.has(section)) return `[${section}] is the control plane's own, from its config file: every profile made there keeps its sandboxes where the control plane does, and is reached through it`
   if (section === "auth" && SIGN_IN.has(key.split(".")[0]!)) return `auth.${key} is how people sign in to the control plane, which is its config file's: one sign-in for every profile it serves`
+  if (!admin && isSettingLocked(setting)) return `${setting} is locked in the config: only an admin of the control plane sets it`
   if (!admin && (section === "auth" || teamFileOnly(`${section}.${key.split(".")[0]}`))) {
     return `${section}.${key.split(".")[0]} ${section === "auth" ? "says who may use the profile" : "names credentials or a secret, or where one is sent"}: only an admin of the control plane sets it`
   }
@@ -170,9 +176,9 @@ export const settingsIn = (sections: ProfileSections): string[] =>
   Object.entries(sections).flatMap(([section, value]) => (isTable(value) ? Object.keys(value).map((key) => `${section}.${key}`) : [section]))
 
 /** Why these sections can't be a profile made by this person, or undefined. */
-export const sectionsRefusal = (sections: ProfileSections, admin: boolean): string | undefined => {
+export const sectionsRefusal = (sections: ProfileSections, admin: boolean, isSettingLocked: (setting: string) => boolean = () => false): string | undefined => {
   for (const setting of settingsIn(sections)) {
-    const why = storedRefusal(setting, admin)
+    const why = storedRefusal(setting, admin, isSettingLocked)
     if (why) return why
   }
   return undefined
