@@ -676,6 +676,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
     method: string,
     path: string,
     opts: {
+      readonly namespace?: string
       readonly headers?: Record<string, string>
       readonly body?: string | Uint8Array
       readonly timeoutMs?: number
@@ -689,7 +690,8 @@ export const createK8sClient = (options: K8sClientOptions) => {
       throw new Error(`invalid proxyPod podName: ${podName}`)
     }
     const safePath = sanitizeProxyPath(path)
-    const proxyPath = `/api/v1/namespaces/${encodeURIComponent(options.namespace)}/pods/${encodeURIComponent(podName)}:${port}/proxy${safePath}`
+    const targetNs = opts.namespace || options.namespace
+    const proxyPath = `/api/v1/namespaces/${encodeURIComponent(targetNs)}/pods/${encodeURIComponent(podName)}:${port}/proxy${safePath}`
     const filteredHeaders: Record<string, string> = {}
     if (opts.headers) {
       for (const [k, v] of Object.entries(opts.headers)) {
@@ -755,9 +757,10 @@ export const createK8sClient = (options: K8sClientOptions) => {
         const runPortForward = async (
           pod: string,
           port: number,
-          opts: { readonly timeoutMs?: number } = {},
+          opts: { readonly namespace?: string; readonly timeoutMs?: number } = {},
           refusedAt?: number,
         ): Promise<NitroPortForwardWsResult> => {
+          const targetNs = opts.namespace || options.namespace
           let lastUsedAt = refusedAt
           let connRefusedAt = refusedAt
           const buildConn = async (retry?: { readonly upgradeStatus?: number }) => {
@@ -767,7 +770,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
             lastUsedAt = currentTokenAt()
             const wsEndpoint = endpoint.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:")
             return {
-              url: `${wsEndpoint}/api/v1/namespaces/${encodeURIComponent(options.namespace)}/pods/${encodeURIComponent(pod)}/portforward?ports=${encodeURIComponent(String(port))}`,
+              url: `${wsEndpoint}/api/v1/namespaces/${encodeURIComponent(targetNs)}/pods/${encodeURIComponent(pod)}/portforward?ports=${encodeURIComponent(String(port))}`,
               headers: { authorization: `Bearer ${token}` },
               ca: caPem,
             }

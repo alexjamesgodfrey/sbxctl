@@ -405,7 +405,8 @@ export const createInProcessRunner = (options: {
         const first = await found.openDirectTunnel(port)
         if (!first) return null
         return { first, openTunnel: () => found.openDirectTunnel!(port) }
-      } catch {
+      } catch (cause) {
+        if ((cause as { status?: unknown } | null | undefined)?.status === 403) throw cause
         // Fall back cleanly to `_connect` subprocess on any lookup/tunnel failure.
       }
     }
