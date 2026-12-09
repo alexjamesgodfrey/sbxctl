@@ -3127,7 +3127,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                         daemon.unpin_cache_blob(str(entry["data_key"]), kind="pending_s3")
 
             try:
-                if any(e.get("upload_id") for e in uncompleted):
+                if any(not e.get("local_flushed") and e.get("upload_id") for e in uncompleted):
                     if sess.s3.object_exists(f"snapshots/{snap_id}.json"):
                         raise S3ConflictError(409, f"S3 key already exists: snapshots/{snap_id}.json")
                 if is_exit and not sess.boot:
