@@ -1640,13 +1640,189 @@ describe("snapshot, restore, fork, exec and readLogs", () => {
     expect(provider.deletedSnapshots).toContain("im-1")
   })
 
-  test("restore and up --snapshot refuse single-disk providers cleanly", async () => {
-    const singleDisk = fakeProvider({ name: "nitro" })
-    const { engine } = await setup([], { provider: singleDisk })
-    await run(engine.up("box"))
-    const snap = await run(engine.snapshot("box"))
-    expect(await refused(engine.restore("box", { snapshotId: snap.snapshotId }))).toContain("nitro keeps one disk per sandbox")
-    expect(await refused(engine.up("other", { snapshot: snap.snapshotId }))).toContain("nitro keeps one disk per sandbox")
+  test("restore and up --snapshot refuse exe, legacy Nitro PVC disks, and missing S3 manifests without killing running sandboxes", async () => {
+    // exe stays unconditionally refused
+    const exeProvider = fakeProvider({ name: "exe" })
+    const { engine: exeEngine } = await setup([], { provider: exeProvider })
+    await run(exeEngine.up("box"))
+    const exeSnap = await run(exeEngine.snapshot("box"))
+    expect(await refused(exeEngine.restore("box", { snapshotId: exeSnap.snapshotId }))).toContain("exe keeps one disk per sandbox")
+    expect(await refused(exeEngine.up("other", { snapshot: exeSnap.snapshotId }))).toContain("exe keeps one disk per sandbox")
+    expect(exeProvider.instance("sb-1")!.running).toBe(true)
+
+    // Nitro validateRestoreSnapshot rejects legacy nitro:disk:<pvc> and missing S3 manifests BEFORE stopping the running pod
+    const validS3Snaps = new Set(["nitro:s3:snap-ok"])
+    const base = fakeProvider({ name: "nitro" })
+    for (const s of validS3Snaps) base.snapshots.add(s)
+    const baseSvc = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(base.layer)))
+    const nitroLayer = Layer.succeed(SandboxProvider, {
+      ...baseSvc,
+      noExitSnapshotOnTerminate: true,
+      validateRestoreSnapshot: (id) => {
+        if (id.startsWith("nitro:disk:")) {
+          return Effect.fail(new SbxError({ message: `${id} is a legacy EBS PVC disk snapshot and cannot be rolled back; only S3-backed snapshots (nitro:s3:...) support restore` }))
+        }
+        if (!validS3Snaps.has(id)) {
+          return Effect.fail(new SbxError({ message: `snapshot ${id} not found in s3://test-bucket` }))
+        }
+        return Effect.void
+      },
+    })
+    const { engine: nitroEngine, store: nitroStore } = await setup([], { provider: { ...base, layer: nitroLayer } })
+    await run(nitroEngine.up("nb"))
+    const runningId = nitroStore.get("nb")!.instanceId!
+    expect(await refused(nitroEngine.restore("nb", { snapshotId: "nitro:disk:sbx-nb-disk" }))).toContain("legacy EBS PVC disk")
+    expect(await refused(nitroEngine.restore("nb", { snapshotId: "nitro:s3:missing" }))).toContain("not found in s3://")
+    expect(await refused(nitroEngine.up("fork-pvc", { snapshot: "nitro:disk:sbx-nb-disk" }))).toContain("legacy EBS PVC disk")
+    expect(await refused(nitroEngine.up("fork-missing", { snapshot: "nitro:s3:missing" }))).toContain("not found in s3://")
+    // Running Nitro pod was NEVER killed or modified by failed validation!
+    expect(base.instance(runningId)!.running).toBe(true)
+    expect(nitroStore.get("nb")!.status).toBe("awake")
+    expect(nitroStore.get("fork-pvc")).toBeNull()
+    expect(nitroStore.get("fork-missing")).toBeNull()
+
+    // Running instance with `destroy` (e.g. legacy single-disk PVC pod) is also refused without terminating it
+    const pvcBase = fakeProvider({ name: "nitro" })
+    const pvcSvc = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(pvcBase.layer)))
+    const attachDestroy = (inst: ProviderInstance): ProviderInstance => ({ ...inst, destroy: inst.terminate })
+    const pvcLayer = Layer.succeed(SandboxProvider, {
+      ...pvcSvc,
+      create: (req, opts) => pvcSvc.create(req, opts).pipe(Effect.map(attachDestroy)),
+      find: (id) => pvcSvc.find(id).pipe(Effect.map((inst) => (inst ? attachDestroy(inst) : null))),
+    })
+    const { engine: pvcEngine } = await setup([], { provider: { ...pvcBase, layer: pvcLayer } })
+    await run(pvcEngine.up("legacy"))
+    expect(await refused(pvcEngine.restore("legacy", { snapshotId: "nitro:s3:snap-ok" }))).toContain("nitro keeps one disk per sandbox")
+    expect(pvcBase.instance("sb-1")!.running).toBe(true)
+  })
+
+  test("Nitro S3 restore: sleeping (--no-wake and wake), up --snapshot, fast in-pod rollback with live events, and fallback on null or error", async () => {
+    const validSnaps = new Set(["nitro:s3:snap-1", "nitro:s3:snap-2", "nitro:s3:snap-3"])
+    let rollbackMode: "ok" | "null" | "error" = "ok"
+    const rollbackCalls: Array<{ snapshotId: string; hasBundle: boolean }> = []
+    const hookLog: string[] = []
+    const seenBootEvents: string[] = []
+
+    const base = fakeProvider({ name: "nitro" })
+    for (const s of validSnaps) base.snapshots.add(s)
+    const baseSvc = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(base.layer)))
+    const wrapInstance = (inst: ProviderInstance): ProviderInstance => ({
+      ...inst,
+      rollbackInPlace: (req) =>
+        Effect.tryPromise({
+          try: async () => {
+            if (rollbackMode === "null") {
+              rollbackCalls.push({ snapshotId: req.snapshotId, hasBundle: false })
+              return null
+            }
+            const bundle = await req.getCompactBundle()
+            rollbackCalls.push({ snapshotId: req.snapshotId, hasBundle: bundle.length > 0 })
+            if (rollbackMode === "error") {
+              throw new SbxError({ message: "simulated post-teardown rollback error" })
+            }
+            req.onEvent?.("S:restoring")
+            req.onEvent?.("E:ts:ip=100.64.0.7")
+            req.onEvent?.("P:https://pair.example/rollback")
+            req.onEvent?.("S:ready")
+            return { restored: true }
+          },
+          catch: (e) => (e instanceof SbxError ? e : new SbxError({ message: String(e) })),
+        }),
+    })
+
+    const nitroLayer = Layer.succeed(SandboxProvider, {
+      ...baseSvc,
+      noExitSnapshotOnTerminate: true,
+      validateRestoreSnapshot: (id) =>
+        validSnaps.has(id)
+          ? Effect.void
+          : Effect.fail(new SbxError({ message: `snapshot ${id} not found` })),
+      create: (req, opts) => baseSvc.create(req, opts).pipe(Effect.map(wrapInstance)),
+      find: (id) => baseSvc.find(id).pipe(Effect.map((inst) => (inst ? wrapInstance(inst) : null))),
+    })
+
+    const observerPlugin: SandboxPlugin = {
+      id: "observer",
+      kind: "tool",
+      beforeSleep: () => { hookLog.push("beforeSleep") },
+      afterBoot: () => { hookLog.push("afterBoot") },
+      bootEvent: (_ctx, _inst, ev) => { seenBootEvents.push(ev) },
+      ready: () => { hookLog.push("ready") },
+    }
+
+    const { engine, store } = await setup([observerPlugin], {
+      provider: { ...base, layer: nitroLayer },
+      settings: { keepSnapshots: 5 },
+    })
+
+    // 1. Sleeping Nitro restore (--no-wake and wake)
+    await run(engine.up("api"))
+    await run(engine.sleep("api"))
+    store.update("api", { snapshotId: "nitro:s3:snap-2", snapshotHistory: ["nitro:s3:snap-1"] })
+    const createsBeforeSleepRestore = base.requests.length
+
+    const sleepNoWake = await run(engine.restore("api", { snapshotId: "nitro:s3:snap-1", wake: false }))
+    expect(sleepNoWake).toEqual({ sandbox: "api", snapshotId: "nitro:s3:snap-1", status: "asleep" })
+    expect(store.get("api")!.snapshotId).toBe("nitro:s3:snap-1")
+    expect(store.get("api")!.snapshotHistory).toEqual(["nitro:s3:snap-2"])
+    expect(base.requests.length).toBe(createsBeforeSleepRestore) // 0 pods created!
+
+    const sleepWake = await run(engine.restore("api", { snapshotId: "nitro:s3:snap-2", wake: true }))
+    expect(sleepWake).toEqual({ sandbox: "api", snapshotId: "nitro:s3:snap-2", status: "awake" })
+    expect(base.requests.length).toBe(createsBeforeSleepRestore + 1)
+    expect(base.requests.at(-1)!.image).toEqual({ snapshot: "nitro:s3:snap-2" })
+
+    // 2. Running Nitro fast in-pod rollback (0 pod recreation, live events, beforeSleep/afterBoot/ready hooks)
+    const activeId = store.get("api")!.instanceId!
+    const createsBeforeInPod = base.requests.length
+    hookLog.length = 0
+    seenBootEvents.length = 0
+    rollbackMode = "ok"
+
+    const fastRestored = await run(engine.restore("api", { snapshotId: "nitro:s3:snap-1" }))
+    expect(fastRestored).toEqual({ sandbox: "api", snapshotId: "nitro:s3:snap-1", status: "awake" })
+    expect(base.requests.length).toBe(createsBeforeInPod) // 0 pods created!
+    expect(store.get("api")!.instanceId).toBe(activeId) // Same pod kept!
+    expect(base.instance(activeId)!.running).toBe(true)
+    expect(store.get("api")!.snapshotId).toBe("nitro:s3:snap-1")
+    expect(store.get("api")!.snapshotHistory).toEqual(["nitro:s3:snap-2"])
+    expect(rollbackCalls.at(-1)).toEqual({ snapshotId: "nitro:s3:snap-1", hasBundle: true })
+    expect(seenBootEvents).toEqual(["ts:ip=100.64.0.7", "t3:pair-url:https://pair.example/rollback"])
+    expect(hookLog).toEqual(["beforeSleep", "afterBoot", "ready"])
+
+    // 3. Running Nitro fallback when rollbackInPlace returns null (e.g. image mismatch / agent unreachable)
+    rollbackMode = "null"
+    const createsBeforeNullFallback = base.requests.length
+    const fallbackNull = await run(engine.restore("api", { snapshotId: "nitro:s3:snap-3" }))
+    expect(fallbackNull).toEqual({ sandbox: "api", snapshotId: "nitro:s3:snap-3", status: "awake" })
+    expect(base.instance(activeId)!.running).toBe(false) // Old pod terminated
+    expect(base.requests.length).toBe(createsBeforeNullFallback + 1) // Fresh pod created
+    expect(base.requests.at(-1)!.image).toEqual({ snapshot: "nitro:s3:snap-3" })
+    // noExitSnapshotOnTerminate: leftovers is NOT populated on terminate
+    expect(store.get("api")!.plugins.core?.leftovers).toBeUndefined()
+
+    // 4. Running Nitro fallback when rollbackInPlace throws after teardown
+    const secondId = store.get("api")!.instanceId!
+    rollbackMode = "error"
+    const createsBeforeErrFallback = base.requests.length
+    const fallbackErr = await run(engine.restore("api", { snapshotId: "nitro:s3:snap-1" }))
+    expect(fallbackErr).toEqual({ sandbox: "api", snapshotId: "nitro:s3:snap-1", status: "awake" })
+    expect(base.instance(secondId)!.running).toBe(false)
+    expect(base.requests.length).toBe(createsBeforeErrFallback + 1)
+    expect(base.requests.at(-1)!.image).toEqual({ snapshot: "nitro:s3:snap-1" })
+
+    // 5. Running Nitro restore with wake: false terminates without rollbackInPlace and leaves asleep
+    const thirdId = store.get("api")!.instanceId!
+    const rollbackCountBeforeNoWake = rollbackCalls.length
+    const stopped = await run(engine.restore("api", { snapshotId: "nitro:s3:snap-2", wake: false }))
+    expect(stopped).toEqual({ sandbox: "api", snapshotId: "nitro:s3:snap-2", status: "asleep" })
+    expect(rollbackCalls.length).toBe(rollbackCountBeforeNoWake)
+    expect(base.instance(thirdId)!.running).toBe(false)
+
+    // 6. Nitro up --snapshot forks cleanly from a validated S3 snapshot
+    await run(engine.up("forked-nitro", { snapshot: "nitro:s3:snap-1" }))
+    expect(store.get("forked-nitro")!.snapshotId).toBe("nitro:s3:snap-1")
+    expect(base.requests.at(-1)!.image).toEqual({ snapshot: "nitro:s3:snap-1" })
   })
 
   test("exec, readLogs, and runSetup return structured results without printing directly", async () => {
