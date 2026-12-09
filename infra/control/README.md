@@ -81,6 +81,21 @@ an auth provider are served to other machines, and they must all sign people in 
 
 ### Telemetry database (PostgreSQL)
 
+Sandboxes reach the control plane themselves, as the sandbox (their own `sbx`, README "The sandbox's
+own sbx"): telemetry reports and sessions. Each gets a token signed at boot with a key in
+`$SBX_STATE_DIR/control/sandbox-signing.key` (made on first use; `SBX_SANDBOX_SECRET` or
+`SBX_SANDBOX_SECRET_FILE` to give it), and finds the control plane at `SBX_SANDBOX_CONTROL_URL` set in
+`/etc/sbx/env` (its address as sandboxes reach it, the CloudFront URL), or a profile's
+`[control] sandbox_url`. Without either, sandboxes made here reach no control plane: their sessions are
+stored only at sleep and wake, and telemetry stays inside them.
+
+### Sessions database (PostgreSQL)
+
+A profile with `[sessions] stores = ["knowledge", "sql"]` keeps an index of every session here. Give it
+`SBX_SESSIONS_DATABASE_URL=postgres://...` (or `SBX_SESSIONS_DATABASE_URL_FILE`) in `/etc/sbx/env`;
+without one it is a SQLite file, `$SBX_STATE_DIR/sessions.db`. The tables are made on first use. Fill a
+new one from the knowledge store with `sbx sessions reindex -p PROFILE`.
+
 When profiles enable `[telemetry]`, sandboxes send hardware and Program Status Protocol (OSC 7501)
 status reports to `POST /v1/telemetry/report` using per-boot HMAC bearer tokens. To store telemetry
 in PostgreSQL instead of the default local SQLite file (`$SBX_STATE_DIR/telemetry.db`), provide the

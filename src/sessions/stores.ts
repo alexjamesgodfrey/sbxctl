@@ -304,7 +304,8 @@ export const sqlSessions = (options: { readonly url?: string; readonly stateDir?
     },
     search: async (query, filter) => {
       const done = await open().search({ ...sqlFilter(filter), q: query })
-      return { total: done.total, results: done.results.map((hit) => ({ ...summary(hit), snippet: hit.snippet, score: hit.score })) }
+      // Plain text: the database marks the words it matched, which reads as noise to people and agents alike.
+      return { total: done.total, results: done.results.map((hit) => ({ ...summary(hit), snippet: hit.snippet.replace(/<<|>>/g, ""), score: hit.score })) }
     },
     get: async (filter, id, maxChars) => {
       const got = await open().get(filter.profile, id, { ...(filter.sandbox ? { sandbox: filter.sandbox } : {}), ...(filter.harness ? { harness: filter.harness } : {}), ...(maxChars !== undefined ? { maxChars } : {}) })

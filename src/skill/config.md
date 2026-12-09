@@ -391,10 +391,10 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   `sbx profile settings NAME --json` shows such a value with `from: "team (control plane)"`, and
   `sbx profile history NAME` lists every such change. `[auth]`, `[state]`, `[secrets]`, `[cron]`,
   `[knowledge]`, `[control]`, the provider's credentials and the names of provider secrets are not
-  changed this way: only in the control plane's config file. Nor is `telemetry.url` changed this
-  way, and the central telemetry database URL (PostgreSQL via `SBX_TELEMETRY_DATABASE_URL`,
-  `SBX_TELEMETRY_DATABASE_URL_FILE`, or `sbx serve --telemetry-db`) stays on the control plane host
-  itself, never in `config.toml` or inside sandboxes.
+  changed this way: only in the control plane's config file. Nor is `control.sandbox_url` changed
+  this way. The databases of telemetry and of a `"sql"` sessions store (`SBX_TELEMETRY_DATABASE_URL`,
+  `SBX_SESSIONS_DATABASE_URL`, or `_FILE` for either) are set on the control plane host itself, never
+  in `config.toml` or inside sandboxes.
 - **Profiles and people made on a control plane.** `sbx profile add NAME --control` makes a
   profile for everyone who signs in there, kept by the control plane in its `[defaults]`' state
   provider: a profile like a `[profiles.NAME]` of its config file, with nothing deployed. Make one

@@ -31,6 +31,7 @@ export const GUEST_COMMANDS: ReadonlyArray<readonly [string, string]> = [
   ["psp STATE [--app A] [--msg M] [--progress N] ... ", "say an agent's status (Program Status Protocol, OSC 7501): `sbx psp --help`"],
   ["daemon [--once]", "what runs in the background: telemetry and the sessions' push (started at boot; --once does one round)"],
   ["mcp", "the sessions commands as an MCP server on stdio, for an agent that looks for tools there"],
+  ["commands [--json]", "these commands, as a list"],
   ["config [--json]", "what this sbx knows about the sandbox: its name, profile, repo, control plane and what plugins asked of it"],
   ["version [--json]", "which sbxctl this is"],
 ]
@@ -84,6 +85,12 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
     else console.log(`sbx ${config.version}${config.commit ? ` (${config.commit.slice(0, 12)})` : ""}, the sandbox's own`)
     return 0
   }
+  if (first === "commands") {
+    const { values } = strict(argv.slice(1), { json: { type: "boolean" } })
+    if (values.json) print({ commands: GUEST_COMMANDS.map(([usage, summary]) => ({ name: usage.split(" ").filter((w) => /^[a-z]+$/.test(w)).slice(0, usage.startsWith("sessions") ? 2 : 1).join(" "), usage: `sbx ${usage}`, summary })) })
+    else console.log(usage())
+    return 0
+  }
   if (first === "config") {
     const { values } = strict(argv.slice(1), { json: { type: "boolean" } })
     const config = readConfig()
@@ -135,7 +142,11 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
       if (!id) throw new Usage("say which session: sbx sessions show ID (sbx sessions ls lists them)")
       const found = await sessionsShow(id, { sandbox: str(values.sandbox), harness: str(values.harness), maxChars: str(values["max-chars"]) })
       if (values.json) print(found)
-      else console.log(found.session.transcript)
+      else {
+        const one = found.session
+        console.error(`${one.title} (${one.harness} in ${one.sandbox}, ${one.person}, ${one.updatedAt.slice(0, 16).replace("T", " ")})`)
+        console.log(one.transcript)
+      }
       return 0
     }
     if (second === "push") {

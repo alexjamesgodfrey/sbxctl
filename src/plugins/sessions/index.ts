@@ -138,7 +138,10 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
       }
       if (!found.length) return { stored: {}, failed: {} }
       const done = await stores.put(target, found)
-      return { stored: byHarness, failed: done.failed }
+      // What a store took that it did not have: by harness, as the store that took the most says.
+      const most = Math.max(0, ...Object.values(done.stored))
+      if (!most) return { stored: {}, failed: done.failed }
+      return { stored: most === found.length ? byHarness : { all: most }, failed: done.failed }
     })
 
   /** Whether a sandbox's own sbx can reach a control plane, so it asks there and is handed nothing. */
@@ -276,6 +279,7 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
       {
         name: "sessions sync",
         summary: "store what is new in a sandbox's sessions now (it must be awake; this also happens at every sleep and wake, and the sandbox sends what is new every few minutes)",
+        remote: true,
         positionals: "NAME",
         options: json,
         run: async (ctx, { values, positionals }) => {
@@ -419,6 +423,7 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
       {
         name: "sessions restore",
         summary: "put a stored session into an awake sandbox: where its harness can take one back, to go on with; otherwise its transcript, as a file to read",
+        remote: true,
         positionals: "ID NAME",
         options: json,
         run: async (ctx, { values, positionals }) =>

@@ -300,3 +300,17 @@ for (const s of JSON.parse(await Bun.file(${JSON.stringify(harnessFile)}).text()
     expect(JSON.parse(sbx("sessions", "search", "advisory", "lock", "--json").stdout).results.map((s: { id: string }) => s.id)).toEqual(["ses-ada-1"])
   })
 })
+
+describe("the sandbox's own sbx", () => {
+  test("every file of src/guest is shipped, and each imports nothing from outside it", async () => {
+    const { readdirSync } = await import("node:fs")
+    const { guestFiles } = await import("../src/plugins/guest/files.ts")
+    const here = join(import.meta.dir, "../src/guest")
+    const files = await guestFiles()
+    expect(Object.keys(files).sort()).toEqual(readdirSync(here).filter((f) => f.endsWith(".ts")).sort())
+    for (const [name, text] of Object.entries(files)) {
+      expect(text).toBe(readFileSync(join(here, name), "utf8"))
+      for (const [, from] of text.matchAll(/^\s*(?:import|export)[^"']*?from\s+["']([^"']+)["']/gm)) expect([name, from]).toEqual([name, expect.stringMatching(/^(\.\/[a-z-]+\.ts|node:[a-z_/]+|bun)$/)])
+    }
+  })
+})

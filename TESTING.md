@@ -339,12 +339,25 @@ With two profiles, also check that a sandbox of one can't reach a sandbox of the
   `sessions: stored N from t1 (…)`; `sbx sessions ls` lists T3's threads and the agents' own sessions,
   `sbx sessions search hello` finds the first-boot ones, `sbx sessions show ID` prints one. They are files
   under `~/.local/state/sbx/knowledge/v1/repos/<owner>/<name>/people/<you>/sessions/`, and still there
-  after `sbx rm t1`. In the sandbox, `ls /var/lib/sbx/knowledge/sessions` has them too, and
+  after `sbx rm t1`. In the sandbox (with no control plane it reaches), `ls /var/lib/sbx/knowledge/sessions`
+  has them too, `sbx run t1 -- sbx sessions search hello` finds them there, and
   `sbx run t1 -- 'cd /work/Hello-World && claude mcp list'` shows `sessions … Connected`. Make a second
   sandbox of the same repo: it has the first one's sessions from its first boot, and
   `sbx sessions restore ID t2` on a Claude session answers `claude --resume ID`.
   With a bucket (`infra/knowledge`, then `[knowledge] backend = "s3"`, `bucket`): the same, and
   `aws s3 ls s3://BUCKET/v1/ --recursive` lists them.
+- **Sessions through a control plane, on local Docker** (no cloud): `[sessions] stores = ["knowledge",
+  "sql"]`, `push_seconds = 30`, and `[control] sandbox_url = "http://host.docker.internal:18721"` (in a
+  code config, `sandboxControlUrl`); run `sbx serve --port 18721` in another terminal, then `sbx up t1`.
+  `sbx run t1 -- sbx config` names that control plane; `sbx run t1 -- 'tail /var/log/sbx-daemon.log'`
+  says `sessions every 30s`. After a session in the sandbox, `sbx run t1 -- sbx sessions push --json`
+  sends it, and `sbx run t1 -- sbx sessions search WORD --json` (`source: "control plane"`) and
+  `sbx sessions search WORD` here both find it, in the knowledge directory and in `sessions.db` in the
+  state directory. A session made just before `sbx sleep t1` is in both after the sleep. A user in the
+  sandbox who is not in the `sbx` group gets `source` saying why it can't reach the control plane.
+  With PostgreSQL: `docker run -d --rm -e POSTGRES_PASSWORD=x -p 127.0.0.1:55432:5432 postgres:17`,
+  `SBX_SESSIONS_DATABASE_URL=postgres://postgres:x@127.0.0.1:55432/postgres` for `sbx serve`, and
+  `SBX_TEST_POSTGRES_URL` set the same for `bun test test/session-stores.test.ts`.
 - **Antigravity** (on unless `[antigravity] enabled = false`): the first `sbx up` of a new sandbox ends with
   `Antigravity is installed but not signed in…`, and T3 has no "Hello from Antigravity" thread.
   `sbx run t1 -- 'agy --version'` prints a version, and
