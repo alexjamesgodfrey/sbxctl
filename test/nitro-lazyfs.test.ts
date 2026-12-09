@@ -3227,4 +3227,33 @@ _sbx_upload_part_nydus "${fakeNydusPy}" "${fakeLayerPy}" "http://127.0.0.1:9" "s
     expect(upRes.stderr).toContain("snapshot-proxy does not support format=nydus")
     expect(cachePutHits).toBe(0)
   })
+
+  test("launch.sh _sbx_http_health_code returns 000 on connect error so _sbx_wait_snapshot_health retries, and _sbx_fuse_available honors SBX_DISABLE_FUSE", async () => {
+    const work = mkTmpDir("sbx-health-fuse-")
+    const closedSrv = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") })
+    const deadPort = closedSrv.port!
+    closedSrv.stop(true)
+
+    const codeRes = spawnSync(
+      "bash",
+      [
+        "-c",
+        `SBX_LAUNCH_LIB_ONLY=1 source "${LAUNCH_SH}"
+c1=$(_sbx_http_health_code "http://127.0.0.1:${deadPort}/health" "tok")
+c2=$(_sbx_http_health_code "http://127.0.0.1:${deadPort}/health")
+printf '%s|%s\n' "$c1" "$c2"
+_sbx_wait_snapshot_health "http://127.0.0.1:${deadPort}" "tok" 2 || echo "WAIT_FAILED:$health_tries"
+SBX_DISABLE_FUSE=1 _sbx_fuse_available && echo "FUSE_ENABLED_UNEXPECTED" || echo "FUSE_DISABLED_OK"
+fake_proc="${work}/filesystems"
+printf 'nodev\toverlay\n' > "$fake_proc"
+SBX_PROC_FILESYSTEMS="$fake_proc" _sbx_fuse_available && echo "NOFUSE_UNEXPECTED" || echo "NOFUSE_OK"`,
+      ],
+      { encoding: "utf8" },
+    )
+    expect(codeRes.status).toBe(0)
+    expect(codeRes.stdout).toContain("000|000")
+    expect(codeRes.stdout).toContain("WAIT_FAILED:3")
+    expect(codeRes.stdout).toContain("FUSE_DISABLED_OK")
+    expect(codeRes.stdout).toContain("NOFUSE_OK")
+  })
 })

@@ -416,13 +416,14 @@ _sbx_timing() {
 }
 
 _sbx_http_health_code() {
-  local url="$1" token="${2:-}"
+  local url="$1" token="${2:-}" code=""
   if command -v curl >/dev/null 2>&1; then
     if [ -n "$token" ]; then
-      curl -s --connect-timeout 1 --max-time 3 -H "X-Sbx-Snapshot-Token: $token" -o /dev/null -w "%{http_code}" "$url" 2>/dev/null || echo "000"
+      code=$(curl -s --connect-timeout 1 --max-time 3 -H "X-Sbx-Snapshot-Token: $token" -o /dev/null -w "%{http_code}" "$url" 2>/dev/null || true)
     else
-      curl -s --connect-timeout 1 --max-time 3 -o /dev/null -w "%{http_code}" "$url" 2>/dev/null || echo "000"
+      code=$(curl -s --connect-timeout 1 --max-time 3 -o /dev/null -w "%{http_code}" "$url" 2>/dev/null || true)
     fi
+    printf '%s\n' "${code:-000}"
   elif command -v python3 >/dev/null 2>&1; then
     python3 -c 'import sys, urllib.request, urllib.error
 hdrs = {"X-Sbx-Snapshot-Token": sys.argv[2]} if len(sys.argv) > 2 and sys.argv[2] else {}
@@ -1391,11 +1392,14 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
 
 _sbx_fuse_available() {
   [ "${SBX_DISABLE_FUSE:-0}" != "1" ] || return 1
-  [ -c /dev/fuse ] && [ -r /dev/fuse ] && [ -w /dev/fuse ] || return 1
   local proc_fs="${SBX_PROC_FILESYSTEMS:-/proc/filesystems}"
   if [ -r "$proc_fs" ]; then
     grep -qw fuse "$proc_fs" 2>/dev/null || return 1
   fi
+  if [ ! -c /dev/fuse ] && [ ! -e /dev/fuse ] && [ -z "${SBX_PROC_FILESYSTEMS:-}" ] && command -v mknod >/dev/null 2>&1; then
+    mknod -m 666 /dev/fuse c 10 229 2>/dev/null || true
+  fi
+  [ -c /dev/fuse ] && [ -r /dev/fuse ] && [ -w /dev/fuse ] || return 1
   return 0
 }
 
@@ -2841,6 +2845,24 @@ SBX_FAST_NYDUS_LAYERS
   return 0
 }
 
+_sbx_restore_json_can_fallback() {
+  local restore_json="$1"
+  [ -s "$restore_json" ] || return 1
+  if command -v jq >/dev/null 2>&1; then
+    local fuse_ok=0
+    _sbx_fuse_available && fuse_ok=1
+    jq -e --argjson fuse "$fuse_ok" '
+      type == "object" and
+      ((.base != null) or (.delta != null) or (.docker != null)) and
+      ($fuse == 1 or (((.base.format // "tar") != "nydus") and ((.delta.format // "tar") != "nydus")))
+    ' "$restore_json" >/dev/null 2>&1
+    return $?
+  fi
+  local trimmed
+  trimmed=$(tr -d '[:space:]' < "$restore_json" 2>/dev/null || true)
+  [ -n "$trimmed" ] && [ "$trimmed" != "{}" ]
+}
+
 _sbx_restore_layers() {
   local disk="$1" restore_json="$2" snap_url="$3" token_file="$4" layer_py="${5:-$(_sbx_runtime_file layer.py)}" direct_json="${6:-${SNAPSHOT_DIR}/direct-restore.json}"
   health_wait_ms=0
@@ -2871,7 +2893,7 @@ _sbx_restore_layers() {
     restore_ms=$(( $(_sbx_now_ms) - t_restore ))
     return 0
   fi
-  [ -s "$restore_json" ] || { [ "${SBX_RESTORE_RETURN_ON_ERR:-0}" = "1" ] && return 1 || die "could not restore snapshot from S3"; }
+  _sbx_restore_json_can_fallback "$restore_json" || { [ "${SBX_RESTORE_RETURN_ON_ERR:-0}" = "1" ] && return 1 || die "could not restore snapshot from S3"; }
   [ -n "$snap_url" ] && [ -e "$token_file" ] || { [ "${SBX_RESTORE_RETURN_ON_ERR:-0}" = "1" ] && return 1 || die "could not restore snapshot from S3"; }
   snap_token=$(cat "$token_file" 2>/dev/null || true)
   if [ "$fast_sidecar_ready" -eq 0 ]; then
