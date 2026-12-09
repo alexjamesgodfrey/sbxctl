@@ -93,7 +93,7 @@ describe("bench harness", () => {
     expect(lbList.status).toBe(0)
     const lbJson = JSON.parse(lbList.stdout) as { mode: string; suites: Array<{ name: string }> }
     expect(lbJson.mode).toBe("loopback")
-    expect(lbJson.suites.map((s) => s.name)).toEqual(["zero-eks", "storage-cache", "peak50", "cow-rollback"])
+    expect(lbJson.suites.map((s) => s.name)).toEqual(["zero-eks", "storage-cache", "peak50", "cow-rollback", "lazy-loading"])
 
     const actList = runBench(["actual", "--list", "--json"])
     expect(actList.status).toBe(0)

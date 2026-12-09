@@ -29,7 +29,7 @@ import {
   type ProxyPodInfo,
   type ProxyRestartEvent,
 } from "./scheduler.ts"
-import { AGENT_NONCE_ANN, type NitroConfig, type NitroTransport, type SnapshotManifest } from "./types.ts"
+import { AGENT_NONCE_ANN, type NitroConfig, type NitroTransport, type SnapshotFormat, type SnapshotManifest } from "./types.ts"
 
 type KubeObject = Record<string, any>
 
@@ -104,16 +104,44 @@ export const readSvcIp = (svc: KubeObject | null): string | null => {
   return ip && ip !== "None" ? ip : null
 }
 
+export const inferSnapshotFormat = (part: { readonly dataKey: string; readonly format?: SnapshotFormat }): SnapshotFormat | undefined =>
+  part.format ?? (part.dataKey.endsWith(".nydus") ? "nydus" : undefined)
+
 export const buildRestoreParts = (restore?: SnapshotManifest) => {
   const isDelta = restore?.kind === "delta" && Boolean(restore.base)
-  const restoreBase = restore
+  const rawBase = restore
     ? isDelta
       ? restore.base!
-      : { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }
+      : {
+          id: restore.id,
+          dataKey: restore.dataKey,
+          compression: restore.compression,
+          sizeBytes: restore.sizeBytes,
+          ...(restore.format ? { format: restore.format } : {}),
+          ...(restore.tocSizeBytes ? { tocSizeBytes: restore.tocSizeBytes } : {}),
+        }
+    : undefined
+  const baseFmt = rawBase ? inferSnapshotFormat(rawBase) : undefined
+  const restoreBase = rawBase
+    ? {
+        id: rawBase.id,
+        dataKey: rawBase.dataKey,
+        compression: rawBase.compression,
+        sizeBytes: rawBase.sizeBytes,
+        ...(baseFmt === "nydus" ? { format: baseFmt } : {}),
+        ...(rawBase.tocSizeBytes ? { tocSizeBytes: rawBase.tocSizeBytes } : {}),
+      }
     : undefined
   const restoreDelta =
     restore && isDelta
-      ? { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }
+      ? {
+          id: restore.id,
+          dataKey: restore.dataKey,
+          compression: restore.compression,
+          sizeBytes: restore.sizeBytes,
+          ...(inferSnapshotFormat({ dataKey: restore.dataKey, format: restore.format }) === "nydus" ? { format: "nydus" as const } : {}),
+          ...(restore.tocSizeBytes ? { tocSizeBytes: restore.tocSizeBytes } : {}),
+        }
       : undefined
   const restoreDocker = restore?.dockerKey
     ? {
@@ -126,8 +154,20 @@ export const buildRestoreParts = (restore?: SnapshotManifest) => {
     : undefined
   const restoreJson = restoreBase
     ? JSON.stringify({
-        base: { compression: restoreBase.compression },
-        ...(restoreDelta ? { delta: { compression: restoreDelta.compression } } : {}),
+        base: {
+          compression: restoreBase.compression,
+          ...(restoreBase.format === "nydus" ? { format: "nydus" } : {}),
+          ...(restoreBase.tocSizeBytes ? { tocSizeBytes: restoreBase.tocSizeBytes } : {}),
+        },
+        ...(restoreDelta
+          ? {
+              delta: {
+                compression: restoreDelta.compression,
+                ...(restoreDelta.format === "nydus" ? { format: "nydus" } : {}),
+                ...(restoreDelta.tocSizeBytes ? { tocSizeBytes: restoreDelta.tocSizeBytes } : {}),
+              },
+            }
+          : {}),
         ...(restoreDocker ? { docker: { compression: restoreDocker.compression } } : {}),
       })
     : ""
@@ -156,8 +196,36 @@ export const buildSnapshotSessionPayload = (opts: {
   readonly exitId: string
   readonly lifetimeSeconds: number
   readonly restore?: SnapshotManifest
+  readonly restoreLayers?: Readonly<
+    Record<
+      string,
+      {
+        readonly id?: string
+        readonly dataKey: string
+        readonly compression?: string
+        readonly sizeBytes?: number
+        readonly format?: SnapshotFormat
+        readonly tocSizeBytes?: number
+      }
+    >
+  >
 }): Record<string, unknown> => {
   const { restoreBase, restoreDelta, restoreDocker } = buildRestoreParts(opts.restore)
+  const restoreLayers = opts.restoreLayers
+    ? Object.fromEntries(
+        Object.entries(opts.restoreLayers).map(([k, v]) => [
+          k,
+          {
+            id: v.id ?? "",
+            dataKey: v.dataKey,
+            compression: v.compression ?? "zstd",
+            sizeBytes: v.sizeBytes ?? 0,
+            ...(inferSnapshotFormat({ dataKey: v.dataKey, format: v.format }) === "nydus" ? { format: "nydus" } : {}),
+            ...(v.tocSizeBytes ? { tocSizeBytes: v.tocSizeBytes } : {}),
+          },
+        ]),
+      )
+    : undefined
   return {
     sessionId: opts.sessionId,
     podName: opts.podName,
@@ -179,6 +247,8 @@ export const buildSnapshotSessionPayload = (opts: {
             dataKey: restoreBase.dataKey,
             compression: restoreBase.compression,
             sizeBytes: restoreBase.sizeBytes,
+            ...(restoreBase.format === "nydus" ? { format: restoreBase.format } : {}),
+            ...(restoreBase.tocSizeBytes ? { tocSizeBytes: restoreBase.tocSizeBytes } : {}),
           },
         }
       : {}),
@@ -189,9 +259,12 @@ export const buildSnapshotSessionPayload = (opts: {
             dataKey: restoreDelta.dataKey,
             compression: restoreDelta.compression,
             sizeBytes: restoreDelta.sizeBytes,
+            ...(restoreDelta.format === "nydus" ? { format: restoreDelta.format } : {}),
+            ...(restoreDelta.tocSizeBytes ? { tocSizeBytes: restoreDelta.tocSizeBytes } : {}),
           },
         }
       : {}),
+    ...(restoreLayers && Object.keys(restoreLayers).length ? { restoreLayers } : {}),
     ...(restoreDocker
       ? {
           restoreDocker: {

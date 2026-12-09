@@ -433,6 +433,7 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
       boot: running.boot,
       snapshotToken,
       exitId,
+      ...(config.snapshotFormat !== "auto" ? { snapshotFormat: config.snapshotFormat } : {}),
     }
 
     const streamState: {
