@@ -184,7 +184,8 @@ export const downstreamHeaders = (upstream: Headers, own: string, ports: Readonl
     if (lower === "connection" || lower === "keep-alive" || lower === "transfer-encoding" || lower === "set-cookie") return
     out.append(name, lower === "location" ? rewriteLocation(value, own, ports) : value)
   })
-  for (const cookie of upstream.getSetCookie?.() ?? []) out.append("set-cookie", cookie)
+  // Host-only: a Domain would reach every sandbox under the domain, and the sites beside it.
+  for (const cookie of upstream.getSetCookie?.() ?? []) out.append("set-cookie", cookie.replace(/;\s*domain=[^;]*/gi, ""))
   return out
 }
 
