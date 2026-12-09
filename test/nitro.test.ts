@@ -9372,7 +9372,229 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
       const conflictExit = await Effect.runPromiseExit(inst.rollbackInPlace!(rbReq("snap-same")))
       expect(Exit.isFailure(conflictExit)).toBe(true)
       if (Exit.isFailure(conflictExit)) expect(Cause.pretty(conflictExit.cause)).toContain("409")
+
+      // 8. PR #68 Thread #5 (fresh process / empty session maps):
+      //    a) HTTP 409 MUST NOT call deleteSession on live proxies when prev*Session is undefined!
+      //    b) HTTP 403 MUST NOT invalidate/re-fetch secrets; HTTP 401 refreshes once!
+      //    c) !nodePayload (edge/egress disabled) MUST await node-proxy deleteSession even when prevNodeSession is undefined, ignoring 404!
+      const freshDef = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport })
+      const freshService = await Effect.runPromise(
+        Effect.gen(function* () {
+          return yield* SandboxProvider
+        }).pipe(Effect.provide(freshDef.layer)),
+      )
+      const freshInst = (await Effect.runPromise(freshService.find(inst.id)))!
+
+      const proxyCountBefore409 = h.proxyCalls.length
+      h.rollbackHandlers.push(async () => ({ status: 409, topology: "direct" }))
+      const freshConflictExit = await Effect.runPromiseExit(freshInst.rollbackInPlace!(rbReq("snap-same")))
+      expect(Exit.isFailure(freshConflictExit)).toBe(true)
+      expect(h.proxyCalls.slice(proxyCountBefore409).filter((c) => c.op === "delete")).toHaveLength(0)
+
+      const secGetsBefore403 = h.k8sLog.filter((l) => l.method === "GET" && l.plural === "secrets").length
+      h.rollbackHandlers.push(async () => {
+        throw new AgentRequestError("forbidden", 403, "forbidden")
+      })
+      expect(await Effect.runPromise(freshInst.rollbackInPlace!(rbReq("snap-same")))).toBeNull()
+      const secGetsAfter403 = h.k8sLog.filter((l) => l.method === "GET" && l.plural === "secrets").length
+      expect(secGetsAfter403).toBe(secGetsBefore403)
+
+      h.rollbackHandlers.push(async () => {
+        throw new AgentRequestError("unauthorized", 401, "unauthorized")
+      })
+      expect(await Effect.runPromise(freshInst.rollbackInPlace!(rbReq("snap-same")))).toBeNull()
+      const secGetsAfter401 = h.k8sLog.filter((l) => l.method === "GET" && l.plural === "secrets").length
+      expect(secGetsAfter401).toBeGreaterThan(secGetsAfter403)
+
+      // Fresh-process rollback with !nodePayload awaits node-proxy deleteSession and ignores 404
+      const origDeleteSession = (h.transport.sharedProxyClient as any).deleteSession
+      let deleteResolved = false
+      ;(h.transport.sharedProxyClient as any).deleteSession = async (target: SharedProxyTarget, sessionId: string) => {
+        await Bun.sleep(15)
+        h.proxyCalls.push({ op: "delete", target, sessionId })
+        deleteResolved = true
+        throw new SharedProxyError("not found", 404, "not found", "direct")
+      }
+      try {
+        const proxyCountBeforeDel = h.proxyCalls.length
+        const okRes = await Effect.runPromise(freshInst.rollbackInPlace!(rbReq("snap-same")))
+        expect(okRes).toEqual({ restored: true })
+        expect(deleteResolved).toBe(true)
+        const delCalls = h.proxyCalls.slice(proxyCountBeforeDel).filter((c) => c.op === "delete" && c.target.port === 8445)
+        expect(delCalls.length).toBe(1)
+      } finally {
+        ;(h.transport.sharedProxyClient as any).deleteSession = origDeleteSession
+      }
     } finally {
+      h.cleanup()
+    }
+  })
+
+  test("PR #68 Thread #6: cluster peer fallback respects explicit null from sched.findPeerBlobHost and filters standalone candidates by AZ/Ready/schedulable", async () => {
+    const h = await makeSharedProxyHarness()
+    const reg = new NitroSchedulerRegistry()
+    try {
+      const targetKey = "snapshots/base-peer.tar.zst"
+      const mkNode = (name: string, ip: string, zone: string, opts: { ready?: boolean; unschedulable?: boolean } = {}) => ({
+        apiVersion: "v1",
+        kind: "Node",
+        metadata: { name, labels: { "kubernetes.io/arch": "arm64", "topology.kubernetes.io/zone": zone } },
+        ...(opts.unschedulable ? { spec: { unschedulable: true } } : {}),
+        status: {
+          addresses: [{ type: "InternalIP", address: ip }],
+          allocatable: { cpu: "8", memory: "16Gi", pods: "110" },
+          conditions: [{ type: "Ready", status: opts.ready === false ? "False" : "True" }],
+        },
+      })
+      const mkCachePod = (nodeName: string, ip: string) => ({
+        apiVersion: "v1",
+        kind: "Pod",
+        metadata: {
+          name: `sbx-blob-cache-${nodeName}`,
+          namespace: "sbx",
+          uid: `uid-bc-${nodeName}`,
+          labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "blob-cache" },
+        },
+        spec: { nodeName, containers: [{ name: "blob-cache", image: "bc:1" }] },
+        status: {
+          phase: "Running",
+          podIP: ip,
+          conditions: [{ type: "Ready", status: "True" }],
+          containerStatuses: [{ ready: true, restartCount: 0, state: { running: {} } }],
+        },
+      })
+      const mkAnnotatedPod = (name: string, nodeName: string) => ({
+        apiVersion: "v1",
+        kind: "Pod",
+        metadata: {
+          name,
+          namespace: "sbx",
+          uid: `uid-${name}`,
+          annotations: { [BASE_SNAPSHOT_ANN]: targetKey },
+        },
+        spec: { nodeName, containers: [{ name: "sandbox", image: h.imgUri }] },
+        status: {
+          phase: "Running",
+          podIP: "10.77.9.9",
+          conditions: [{ type: "Ready", status: "True" }],
+          containerStatuses: [{ ready: true, restartCount: 0, state: { running: {} } }],
+        },
+      })
+
+      const extraNodes = [
+        mkNode("node-w2", "10.0.0.2", "us-west-2a"),
+        mkNode("node-azb", "10.0.1.2", "us-west-2b"),
+        mkNode("node-unsched", "10.0.2.2", "us-west-2a", { unschedulable: true }),
+        mkNode("node-notready", "10.0.3.2", "us-west-2a", { ready: false }),
+        mkNode("node-good", "10.0.4.2", "us-west-2a"),
+      ]
+      for (const n of extraNodes) h.objects.set(`nodes//${n.metadata.name}`, n)
+      h.objects.set("pods/sbx/sbx-blob-cache-node-azb", mkCachePod("node-azb", "10.77.11.2"))
+      h.objects.set("pods/sbx/sbx-blob-cache-node-unsched", mkCachePod("node-unsched", "10.77.12.2"))
+      h.objects.set("pods/sbx/sbx-blob-cache-node-notready", mkCachePod("node-notready", "10.77.13.2"))
+      h.objects.set("pods/sbx/sbx-blob-cache-node-good", mkCachePod("node-good", "10.77.14.2"))
+      h.objects.set("pods/sbx/peer-holder-azb", mkAnnotatedPod("peer-holder-azb", "node-azb"))
+      h.objects.set("pods/sbx/peer-holder-unsched", mkAnnotatedPod("peer-holder-unsched", "node-unsched"))
+      h.objects.set("pods/sbx/peer-holder-notready", mkAnnotatedPod("peer-holder-notready", "node-notready"))
+      h.objects.set("pods/sbx/peer-holder-good", mkAnnotatedPod("peer-holder-good", "node-good"))
+
+      const origFetch = h.transport.fetch!
+      const manifest = {
+        version: 2,
+        id: "base-peer",
+        kind: "base",
+        image: h.imgUri,
+        arch: "arm64",
+        dataKey: targetKey,
+        compression: "zstd",
+        sizeBytes: 1024,
+        createdAt: "2026-12-09T00:00:00Z",
+      }
+      const transport: NitroTransport = {
+        ...h.transport,
+        fetch: async (url, init) => {
+          if (url.includes("snapshots/base-peer.json")) {
+            return { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          }
+          return origFetch(url, init)
+        },
+      }
+      const def = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+
+      // 1. With scheduler whose findPeerBlobHost explicitly returns null -> NO fallback to clusterFetchPods!
+      ;(reg as any).findPeerBlobHost = () => null
+      setInProcessNitroScheduler(reg)
+      const instNull = await Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-peer-null",
+            image: { snapshot: s3SnapshotId("base-peer") },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: { env: {}, sidecars: [], egress: [] },
+            getCompactBundle: async () => "H4sIAAAAAAAA/init",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+      await Effect.runPromise(instNull.streamBoot!("", () => {}))
+      const nullDirect = JSON.parse(
+        String(h.agentCalls.filter((c) => c.op === "claimStream").at(-1)!.payload.directRestoreJson),
+      ) as Record<string, any>
+      expect(nullDirect.base.peerUrl).toBeUndefined()
+
+      // 2. Without scheduler (standalone fallback): filters out azb, unsched, notready and selects node-good!
+      setInProcessNitroScheduler(null)
+      const instOk = await Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-peer-ok",
+            image: { snapshot: s3SnapshotId("base-peer") },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: { env: {}, sidecars: [], egress: [] },
+            getCompactBundle: async () => "H4sIAAAAAAAA/init",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+      await Effect.runPromise(instOk.streamBoot!("", () => {}))
+      const okDirect = JSON.parse(
+        String(h.agentCalls.filter((c) => c.op === "claimStream").at(-1)!.payload.directRestoreJson),
+      ) as Record<string, any>
+      expect(okDirect.base.peerUrl).toContain("http://10.77.14.2:8081/")
+
+      // 3. With ONLY ineligible peers left (remove node-good) -> standalone fallback produces NO peerUrl
+      h.objects.delete("pods/sbx/peer-holder-good")
+      h.objects.delete("pods/sbx/sbx-blob-cache-node-good")
+      const instNone = await Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-peer-none",
+            image: { snapshot: s3SnapshotId("base-peer") },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: { env: {}, sidecars: [], egress: [] },
+            getCompactBundle: async () => "H4sIAAAAAAAA/init",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+      await Effect.runPromise(instNone.streamBoot!("", () => {}))
+      const noneDirect = JSON.parse(
+        String(h.agentCalls.filter((c) => c.op === "claimStream").at(-1)!.payload.directRestoreJson),
+      ) as Record<string, any>
+      expect(noneDirect.base.peerUrl).toBeUndefined()
+    } finally {
+      setInProcessNitroScheduler(null)
+      reg.stop()
       h.cleanup()
     }
   })

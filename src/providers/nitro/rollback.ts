@@ -195,9 +195,12 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
     if (!sharedProxy || !podIp || !agentNonce || !nodeName || !runningImage) return null
 
     const sharedProxyInfo = await sharedProxies.loadSharedProxyInfo().catch(() => null)
-    if (!sharedProxyInfo?.adminKey || !sharedProxyInfo.agentMasterKey || !sharedProxyInfo.snapshotSvcIp) return null
-    if (edgeSidecar && !sharedProxyInfo.edgeSvcIp) return null
-    if (request.spec.egress.length > 0 && !sharedProxyInfo.egressSvcIp) return null
+    const snapshotAdminKey = sharedProxyInfo ? (sharedProxyInfo.snapshotAdminKey ?? sharedProxyInfo.adminKey) : null
+    if (!sharedProxyInfo || !snapshotAdminKey || !sharedProxyInfo.agentMasterKey || !sharedProxyInfo.snapshotSvcIp) {
+      return null
+    }
+    if (edgeSidecar && (!sharedProxyInfo.edgeSvcIp || !sharedProxyInfo.adminKey)) return null
+    if (request.spec.egress.length > 0 && (!sharedProxyInfo.egressSvcIp || !sharedProxyInfo.adminKey)) return null
 
     const agentResolved = await sharedProxies.resolveAgentTarget(running.pod, {
       pod: running.pod,
@@ -314,39 +317,49 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
       }
     }
 
+    const snapNs = snapProxy.namespace ?? sharedProxyInfo.systemNamespace ?? undefined
     const snapTarget: SharedProxyTarget = {
       podName: snapProxy.podName,
+      ...(snapNs ? { namespace: snapNs } : {}),
       ...(snapProxy.podIp ? { podIp: snapProxy.podIp } : {}),
       port: 8081,
     }
+    const nodeNs = nodeProxy ? (nodeProxy.namespace ?? sharedProxyInfo.systemNamespace ?? undefined) : undefined
     const nodeTarget: SharedProxyTarget | null = nodeProxy
-      ? { podName: nodeProxy.podName, ...(nodeProxy.podIp ? { podIp: nodeProxy.podIp } : {}), port: 8445 }
+      ? {
+          podName: nodeProxy.podName,
+          ...(nodeNs ? { namespace: nodeNs } : {}),
+          ...(nodeProxy.podIp ? { podIp: nodeProxy.podIp } : {}),
+          port: 8445,
+        }
       : null
 
     let snapWritten = false
     let nodeWritten = false
 
     const restorePreviousSessions = async () => {
-      await sharedProxies
-        .withProxyAuthRetry(async (_info, client) => {
-          const undoTasks: Array<Promise<unknown>> = []
-          if (snapWritten) {
-            if (prevSnapSession) {
-              undoTasks.push(client.putSession(snapTarget, sid, prevSnapSession.payload).catch(() => undefined))
-            } else {
-              undoTasks.push(client.deleteSession(snapTarget, sid).catch(() => undefined))
-            }
-          }
-          if (nodeWritten && nodeTarget) {
-            if (prevNodeSession) {
-              undoTasks.push(client.putSession(nodeTarget, sid, prevNodeSession.payload).catch(() => undefined))
-            } else {
-              undoTasks.push(client.deleteSession(nodeTarget, sid).catch(() => undefined))
-            }
-          }
-          await Promise.all(undoTasks)
-        })
-        .catch(() => undefined)
+      const undoTasks: Array<Promise<unknown>> = []
+      // Only roll back sessions that were already known in this process; never deleteSession
+      // when prev*Session is undefined (e.g., fresh CLI invoke or concurrent HTTP 409 rollback).
+      if (snapWritten && prevSnapSession) {
+        undoTasks.push(
+          sharedProxies
+            .withProxyAuthRetry("snapshot-proxy", (_info, client) =>
+              client.putSession(snapTarget, sid, prevSnapSession.payload),
+            )
+            .catch(() => undefined),
+        )
+      }
+      if (nodeWritten && nodeTarget && prevNodeSession) {
+        undoTasks.push(
+          sharedProxies
+            .withProxyAuthRetry("node-proxy", (_info, client) =>
+              client.putSession(nodeTarget, sid, prevNodeSession.payload),
+            )
+            .catch(() => undefined),
+        )
+      }
+      if (undoTasks.length) await Promise.all(undoTasks)
       if (prevSnapSession) sharedProxies.activeSnapshotSessions.set(sid, prevSnapSession)
       else sharedProxies.activeSnapshotSessions.delete(sid)
       if (prevNodeSession) sharedProxies.activeNodeSessions.set(sid, prevNodeSession)
@@ -357,24 +370,26 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
     try {
       for (let attempt = 0; ; attempt++) {
         try {
-          await sharedProxies.withProxyAuthRetry(async (_info, client) => {
-            const tasks: Array<Promise<unknown>> = []
-            if (!snapWritten) {
-              tasks.push(
-                client.putSession(snapTarget, sid, snapPayload).then(() => {
+          const tasks: Array<Promise<unknown>> = []
+          if (!snapWritten) {
+            tasks.push(
+              sharedProxies
+                .withProxyAuthRetry("snapshot-proxy", (_info, client) => client.putSession(snapTarget, sid, snapPayload))
+                .then(() => {
                   snapWritten = true
                 }),
-              )
-            }
-            if (nodeTarget && nodePayload && !nodeWritten) {
-              tasks.push(
-                client.putSession(nodeTarget, sid, nodePayload).then(() => {
+            )
+          }
+          if (nodeTarget && nodePayload && !nodeWritten) {
+            tasks.push(
+              sharedProxies
+                .withProxyAuthRetry("node-proxy", (_info, client) => client.putSession(nodeTarget, sid, nodePayload))
+                .then(() => {
                   nodeWritten = true
                 }),
-              )
-            }
-            await Promise.all(tasks)
-          })
+            )
+          }
+          if (tasks.length) await Promise.all(tasks)
           break
         } catch (cause) {
           const transient =
@@ -464,8 +479,12 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
         await restorePreviousSessions()
         return null
       }
-      if (cause instanceof AgentRequestError && (cause.status === 401 || cause.status === 403)) {
-        sharedProxies.invalidateSharedProxyInfo()
+      if (cause instanceof AgentRequestError && cause.status === 401) {
+        await sharedProxies.refreshSharedProxyInfoOn401().catch(() => null)
+        await restorePreviousSessions()
+        return null
+      }
+      if (cause instanceof AgentRequestError && cause.status === 403) {
         await restorePreviousSessions()
         return null
       }
@@ -473,6 +492,7 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
         await restorePreviousSessions()
         return null
       }
+      await restorePreviousSessions()
       throw fail(`in-pod rollback failed: ${shortMessage(cause)}`)
     }
     if (streamRes.status === 409) {
@@ -513,21 +533,29 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
       sharedProxies.activeSnapshotSessions.set(sid, makeEntry(snapPayload))
       if (nodePayload) {
         sharedProxies.activeNodeSessions.set(sid, makeEntry(nodePayload))
-      } else if (prevNodeSession) {
-        // C9.3: delete stale node-proxy session when edge & egress are disabled on rollback.
+      } else {
+        // C9.3: always await stale node-proxy session revocation when [aws]/[egress] are disabled,
+        // even in a fresh CLI process where prevNodeSession is undefined (ignoring 404).
         sharedProxies.activeNodeSessions.delete(sid)
-        void sharedProxies
-          .lookupProxyForNode("node-proxy", nodeName, undefined, 5_000)
-          .then((staleNodeProxy) => {
-            if (!staleNodeProxy) return
+        if (sharedProxyInfo.adminKey) {
+          const staleNodeProxy = await sharedProxies
+            .lookupProxyForNode("node-proxy", nodeName, undefined, 0)
+            .catch(() => null)
+          if (staleNodeProxy) {
+            const staleNs = staleNodeProxy.namespace ?? sharedProxyInfo.systemNamespace ?? undefined
             const target: SharedProxyTarget = {
               podName: staleNodeProxy.podName,
+              ...(staleNs ? { namespace: staleNs } : {}),
               ...(staleNodeProxy.podIp ? { podIp: staleNodeProxy.podIp } : {}),
               port: 8445,
             }
-            return sharedProxies.withProxyAuthRetry((_info, client) => client.deleteSession(target, sid))
-          })
-          .catch(() => undefined)
+            try {
+              await sharedProxies.withProxyAuthRetry("node-proxy", (_info, client) => client.deleteSession(target, sid))
+            } catch (cause) {
+              if (!(cause instanceof SharedProxyError && cause.status === 404)) throw cause
+            }
+          }
+        }
       }
 
       const nextBaseSnapshotKey = manifest.base?.dataKey ?? manifest.dataKey
