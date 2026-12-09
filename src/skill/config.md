@@ -241,6 +241,22 @@ Ports people open from outside a sandbox (also `sbx profile set work sandbox.por
 ports = [{ name = "web", port = 3000 }, { name = "api", port = 8080 }]
 ```
 
+Those ports in the browser, from the control plane, for everyone the profile lets in (only when the
+person asks: it shares every sandbox's ports with all of the profile's people). The domain and its
+wildcard point at the control plane, and the client is registered at the issuer with the redirect
+address `https://<domain>/v1/auth/callback`. `enter` (optional) runs once per browser, as root in the
+main repo, and sends the browser to the last address it printed:
+
+```toml
+[profiles.work.gateway]
+enabled = true
+domain = "sbx.example.com"
+client_id = "sbx-control"
+
+[profiles.work.sandbox]
+ports = [{ name = "web", port = 3000, enter = "./print-login-link.sh" }]
+```
+
 MCP servers for the agents in sandboxes:
 
 ```toml

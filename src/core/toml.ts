@@ -15,7 +15,7 @@ import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from ".
 import { authWithTeam, DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { parse, stringify } from "smol-toml"
-import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, gatewayForwarder, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
@@ -25,13 +25,13 @@ import { person } from "../knowledge/person.ts"
 import { s3Store } from "../knowledge/s3.ts"
 import { onePassword } from "../secrets/onepassword.ts"
 import { modalCron } from "../cron/modal.ts"
-import { oidc } from "../auth/oidc.ts"
+import { oidc, type OidcOptions } from "../auth/oidc.ts"
 import { secretFields } from "./secrets.ts"
 import { awsState } from "../state/aws.ts"
 import { cloudflareState } from "../state/cloudflare.ts"
 import { fileState } from "../state/file.ts"
 import { nitro } from "../providers/nitro/index.ts"
-import { missingBase, PROFILE_RE, resolveProfile, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
+import { missingBase, PROFILE_RE, resolveProfile, type Gateway, type ProfileInput, type ProfileSettings, type Root } from "./config.ts"
 import { SbxError } from "./provider.ts"
 import type { RepoSource } from "./repo.ts"
 import type { SecretProvider } from "./secrets.ts"
@@ -164,6 +164,13 @@ export const DEFAULTS: Record<string, Section> = {
   // a person's S3 account by their name in sandboxes, where it is not the email they signed in with.
   s3: { enabled: false, relay_url: "", secret: "s3-connect", accounts: {}, account: "" },
   repo: {},
+  // The gateway: the control plane serves each sandbox's published ports at
+  // https://<sandbox>.<domain> (other ports: <sandbox>--<port>.<domain>) to whoever signs in there
+  // and may use the profile. domain: the control plane's own name, with *.<domain> pointing at it
+  // too. client_id: the OpenID client at [auth] issuer a browser signs in with (a public client;
+  // its redirect address is https://<domain>/v1/auth/callback). Off: published ports are only
+  // reached the network's way ([ssh], [tailscale]).
+  gateway: { enabled: false, domain: "", client_id: "" },
   // What differs in the sandboxes `sbx preview` makes: idle_minutes (0: the profile's), ports
   // in place of [sandbox] ports, and [preview.repo.<name>] panes in place of the repo's own.
   // wake_url: where `sbx doorman` runs, for links that wake a sleeping preview.
@@ -590,32 +597,38 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   for (const key of ["scopes", "allow", "admins"]) if (!Array.isArray(au[key])) refuse(`[auth] ${key} is a list, not ${JSON.stringify(au[key])}`)
   for (const key of ["people", "require"]) if (!isTable(au[key])) refuse(`[auth.${key}] is a table, not ${JSON.stringify(au[key])}`)
   if (!Array.isArray(au.also) || au.also.some((one: unknown) => !isTable(one))) refuse(`[[auth.also]] is a list of tables (issuer, client_id or audience), not ${JSON.stringify(au.also)}`)
-  const auth =
-    au.provider === "oidc"
-      ? checked("[auth]", () =>
-          oidc({
-            issuer: String(au.issuer),
-            clientId: String(au.client_id),
-            ...(au.audience ? { audience: String(au.audience) } : {}),
-            ...(au.scopes.length ? { scopes: au.scopes.map(String) } : {}),
-            allow: au.allow.map(String),
-            ...(au.allow_domain ? { allowDomain: String(au.allow_domain) } : {}),
-            admins: au.admins.map(String),
-            people: Object.fromEntries(Object.entries(au.people).map(([email, person]) => [email, String(person)])),
-            require: Object.fromEntries(Object.entries(au.require).map(([claim, value]) => [claim, String(value)])),
-            ...(au.also.length
-              ? {
-                  also: au.also.map((one: Section) => ({
-                    issuer: String(one.issuer ?? ""),
-                    ...(one.client_id ? { clientId: String(one.client_id) } : {}),
-                    ...(one.audience ? { audience: String(one.audience) } : {}),
-                    ...(isTable(one.require) ? { require: Object.fromEntries(Object.entries(one.require).map(([claim, value]) => [claim, String(value)])) } : {}),
-                    ...(one.person !== undefined ? { person: String(one.person) } : {}),
-                  })),
-                }
-              : {}),
-          }),
-        )
+  const oidcOptions = (clientId: string): OidcOptions => ({
+    issuer: String(au.issuer),
+    clientId,
+    ...(au.audience ? { audience: String(au.audience) } : {}),
+    ...(au.scopes.length ? { scopes: au.scopes.map(String) } : {}),
+    allow: au.allow.map(String),
+    ...(au.allow_domain ? { allowDomain: String(au.allow_domain) } : {}),
+    admins: au.admins.map(String),
+    people: Object.fromEntries(Object.entries(au.people).map(([email, person]) => [email, String(person)])),
+    require: Object.fromEntries(Object.entries(au.require).map(([claim, value]) => [claim, String(value)])),
+    ...(au.also.length
+      ? {
+          also: au.also.map((one: Section) => ({
+            issuer: String(one.issuer ?? ""),
+            ...(one.client_id ? { clientId: String(one.client_id) } : {}),
+            ...(one.audience ? { audience: String(one.audience) } : {}),
+            ...(isTable(one.require) ? { require: Object.fromEntries(Object.entries(one.require).map(([claim, value]) => [claim, String(value)])) } : {}),
+            ...(one.person !== undefined ? { person: String(one.person) } : {}),
+          })),
+        }
+      : {}),
+  })
+  const auth = au.provider === "oidc" ? checked("[auth]", () => oidc(oidcOptions(String(au.client_id)))) : undefined
+  const gw = c.gateway!
+  const gateway: Gateway | undefined =
+    gw.enabled === true
+      ? checked("[gateway]", () => {
+          const domain = String(gw.domain ?? "").trim().toLowerCase().replace(/\.$/, "")
+          const clientId = String(gw.client_id ?? "").trim()
+          if (!domain || !clientId) throw new Error('needs domain, the control plane\'s own name ("sbx.example.com"), and client_id, the OpenID client a browser signs in with')
+          return { domain, clientId, ...(au.provider === "oidc" ? { auth: oidc(oidcOptions(clientId)) } : {}) }
+        })
       : undefined
 
   const build = {
@@ -735,6 +748,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
         ),
       (tailnet || sshOn) && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch, app: c.rex!.app !== false }),
       c.codex_app!.enabled === true && codexApp(),
+      gw.enabled === true && gatewayForwarder(),
       c.s3!.enabled === true &&
         checked("[s3]", () => {
           if (!isTable(c.s3!.accounts)) throw new Error(`accounts is a table, [s3.accounts] NAME = "EMAIL", not ${JSON.stringify(c.s3!.accounts)}`)
@@ -772,6 +786,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     ...(state ? { state } : {}),
     ...(cron ? { cron } : {}),
     ...(auth ? { auth } : {}),
+    ...(gateway ? { gateway } : {}),
     ...(ctl.url ? { control: { url: ctl.url } } : {}),
   }
 }

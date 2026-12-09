@@ -11,7 +11,8 @@ import { checkConfig, configPaths, meant, meantSetting } from "./core/check.ts"
 import { loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type ProfileConfig, type Root } from "./core/config.ts"
 import { makeEngine, type Engine, type WakeOutcome, type WakeRun } from "./core/engine.ts"
 import { CONFIG_DIR, duration, repoUrl, say } from "./core/host.ts"
-import type { Finding, PluginCommand, SandboxPlugin } from "./core/plugin.ts"
+import { publishedPorts, type Finding, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
+import { gatewayUrls } from "./control/gateway.ts"
 import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pullRequestState, remoteHead, upsertComment } from "./core/preview.ts"
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
@@ -1412,9 +1413,22 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     }
     case "url": {
       const v = values({ json: { type: "boolean" } }).values
-      const urls = await engine((e) => e.urls(name()))
-      if (v.json) printJson({ sandbox: name(), urls: addresses(urls) })
-      else for (const { name: label, url } of urls) console.log(`${label.padEnd(12)} ${url}`)
+      // With the profile's gateway on, each port is also at an address of the control plane's,
+      // which works while the sandbox sleeps (opening it wakes it).
+      const gatewayOf = root.profile(profileName).gateway
+      const record = gatewayOf ? store.all().find((sandbox) => sandbox.profile === profileName && sandbox.name === name()) : undefined
+      const gateway = gatewayOf && record ? gatewayUrls(gatewayOf, record.name, publishedPorts(root.profile(profileName).settings, record.kind)) : []
+      let urls: Array<{ name: string; url: string }> = []
+      try {
+        urls = await engine((e) => e.urls(name()))
+      } catch (cause) {
+        if (!gateway.length) throw cause
+      }
+      if (v.json) printJson({ sandbox: name(), urls: addresses(urls), ...(gatewayOf ? { gateway } : {}) })
+      else {
+        for (const { name: label, url } of urls) console.log(`${label.padEnd(12)} ${url}`)
+        for (const { name: label, url } of gateway) console.log(`${`${label} (gateway)`.padEnd(12)} ${url}`)
+      }
       return 0
     }
     case "inspect": {

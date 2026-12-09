@@ -51,6 +51,9 @@ export interface ProfileConfig {
    * SBX_CONTROL=off.
    */
   readonly control?: Control
+  /** Its gateway ([gateway]): its sandboxes' published ports served by its control plane, to
+   * whoever signs in there and may use the profile. */
+  readonly gateway?: Gateway
   /** Its control plane as the config names it, in use or not, and its providers as they are
    * without one: what a profile that builds on this one starts from. */
   readonly direct?: { readonly control?: Control; readonly providers: ReadonlyArray<ProviderDefinition> }
@@ -101,6 +104,18 @@ export interface Root {
 export const PROFILE_RE = /^[a-z][a-z0-9-]{0,19}$/
 const PANE_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$/
 const PORT_NAME_RE = /^[a-z][a-z0-9-]{0,23}$/
+const GATEWAY_DOMAIN_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/
+
+/** A profile's gateway: its control plane serves the sandboxes' published ports to people who sign in. */
+export interface Gateway {
+  /** The control plane's own name: sandboxes are at https://<sandbox>.<domain>. */
+  readonly domain: string
+  /** The OpenID client a browser signs in with, at the profile's issuer. */
+  readonly clientId: string
+  /** Who may open them: the profile's people, by a token made out to `clientId`. Only where
+   * the profile's [auth] is (its control plane). */
+  readonly auth?: AuthProvider
+}
 
 type Panes = Readonly<Record<string, ReadonlyArray<{ readonly label: string; readonly command: string }>>>
 
@@ -126,6 +141,8 @@ export interface ProfileInput {
   /** Where the profile's control plane is: an `sbx serve` that has its credentials. With it, a
    * person's machine needs none of them, only a sign-in there (`sbx login`). */
   readonly control?: Control
+  /** Serve the sandboxes' published ports at https://<sandbox>.<domain> from the control plane. */
+  readonly gateway?: Gateway
   readonly provider?: ProviderDefinition
   /**
    * More providers a sandbox of this profile can be made on, next to `provider`, which stays the
@@ -284,7 +301,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       }
     }
     if (new Set(ports.map((p) => p.name)).size !== ports.length || new Set(ports.map((p) => p.port)).size !== ports.length) refuse(`two ${what}ports have the same name or number`)
-    return ports.map((p) => ({ name: p.name, port: p.port, ...(p.serve === false ? { serve: false } : {}), ...(Number.isInteger(p.local) ? { local: p.local! } : {}) }))
+    return ports.map((p) => ({ name: p.name, port: p.port, ...(p.serve === false ? { serve: false } : {}), ...(Number.isInteger(p.local) ? { local: p.local! } : {}), ...(typeof p.enter === "string" && p.enter.trim() ? { enter: p.enter } : {}) }))
   }
 
   const git = { ...defaults.git, ...input.git }
@@ -312,6 +329,8 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   if (cron !== undefined && cron?.kind !== "cron") refuse("cron is a cron provider, such as modalCron({ ... })")
   const auth: AuthProvider | undefined = pick("auth") ?? base?.auth
   if (auth !== undefined && auth?.kind !== "auth") refuse("auth is an auth provider, such as oidc({ issuer, clientId, allow })")
+  const gateway: Gateway | undefined = pick("gateway") ?? base?.gateway
+  if (gateway !== undefined && (!GATEWAY_DOMAIN_RE.test(gateway.domain) || !gateway.clientId)) refuse(`gateway needs a domain (the control plane's own name, such as "sbx.example.com") and a client_id, got ${JSON.stringify({ domain: gateway.domain, clientId: gateway.clientId })}`)
   return {
     name,
     base: baseName,
@@ -324,6 +343,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
     ...(cron ? { cron } : {}),
     ...(auth ? { auth } : {}),
     ...(control ? { control } : {}),
+    ...(gateway ? { gateway } : {}),
     direct: { ...(given?.url ? { control: given } : {}), providers: direct },
     source: origin.source ?? "",
     ...(origin.repo ? { repo: origin.repo } : {}),

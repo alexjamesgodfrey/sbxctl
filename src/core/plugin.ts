@@ -240,6 +240,10 @@ export interface PublishedPort {
   /** The loopback port the app listens on, when that isn't `port`. Connections to it count as
    * the sandbox being in use. */
   readonly local?: number
+  /** With the profile's gateway on ([gateway]): a shell command run as root in the sandbox's main
+   * repo directory the first time a browser opens this port through it. The last http(s) address
+   * it prints is where that browser is sent, on the gateway's own address: a pairing link, say. */
+  readonly enter?: string
 }
 
 /**
