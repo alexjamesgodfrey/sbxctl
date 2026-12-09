@@ -620,11 +620,17 @@ class S3Client:
         return None
 
     def object_exists(self, key: str) -> bool:
+        """Return True if an object under a readable prefix (e.g. snapshots/*) exists.
+
+        SnapshotRole intentionally omits s3:ListBucket; without it, AWS S3 returns
+        HTTP 403 rather than 404 on HeadObject for missing keys. Treat both 403
+        and 404 as non-existent here and rely on atomic If-None-Match: * writes.
+        """
         try:
             self.head_object(key)
             return True
         except S3Error as e:
-            if e.status == 404:
+            if e.status in (403, 404):
                 return False
             raise
 
@@ -2150,7 +2156,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 try:
                     actual_size = sess.s3.head_object(entry["data_key"])
                 except S3Error as e:
-                    if e.status == 404:
+                    if e.status in (403, 404):
                         self._send_json(400, {"error": "uploaded object missing in S3"})
                         return
                     self._send_json(502, {"error": str(e)})
@@ -2227,13 +2233,11 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             completed_entries: set[str] = set()
             uncompleted = [e for e in (upper_entry, docker_entry) if e is not None]
             try:
-                if sess.s3.object_exists(f"snapshots/{snap_id}.json"):
-                    raise S3ConflictError(409, f"S3 key already exists: snapshots/{snap_id}.json")
-                if is_exit:
-                    if not sess.boot:
-                        raise ValueError("session missing boot id for exit record")
-                    if sess.s3.object_exists(f"exits/{sess.pod_name}/{sess.boot}.json"):
-                        raise S3ConflictError(409, f"S3 exit record already exists: exits/{sess.pod_name}/{sess.boot}.json")
+                if any(e.get("upload_id") for e in uncompleted):
+                    if sess.s3.object_exists(f"snapshots/{snap_id}.json"):
+                        raise S3ConflictError(409, f"S3 key already exists: snapshots/{snap_id}.json")
+                if is_exit and not sess.boot:
+                    raise ValueError("session missing boot id for exit record")
 
                 for entry in uncompleted:
                     if entry.get("upload_id"):

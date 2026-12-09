@@ -3215,4 +3215,167 @@ print("SIG_OK")
     }
     expect(isPidAlive(discPid)).toBe(false)
   })
+
+  test("snapshot-daemon handles non-ListBucket S3 HEAD 403 on missing snapshots/* and write-only exits/* with If-None-Match: *", async () => {
+    const dir = mkTmpDir("sbx-s3-head-403-")
+    const hmacKey = randomBytes(32).toString("hex")
+    const hmacFile = join(dir, "hmac.key")
+    writeFileSync(hmacFile, hmacKey)
+
+    const s3Objects = new Map<string, Buffer>()
+    let sawExitsHead = false
+    const fakeS3 = createHttpServer((req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1")
+      const chunks: Buffer[] = []
+      req.on("data", (d) => chunks.push(d))
+      req.on("end", () => {
+        const body = Buffer.concat(chunks)
+        if (req.method === "HEAD") {
+          if (u.pathname.startsWith("/test-bucket/exits/")) {
+            sawExitsHead = true
+            res.writeHead(403, { "Content-Length": "0" }).end()
+            return
+          }
+          const obj = s3Objects.get(u.pathname)
+          if (!obj) {
+            // Without s3:ListBucket, AWS S3 returns HTTP 403 (empty body) for missing snapshots/* keys.
+            res.writeHead(403, { "Content-Length": "0" }).end()
+          } else {
+            res.writeHead(200, { "Content-Length": String(obj.length) }).end()
+          }
+          return
+        }
+        if (req.method === "PUT") {
+          if (req.headers["if-none-match"] === "*" && s3Objects.has(u.pathname)) {
+            res.writeHead(412, { "Content-Type": "application/xml" }).end("<Error><Code>PreconditionFailed</Code></Error>")
+            return
+          }
+          s3Objects.set(u.pathname, body)
+          res.writeHead(200, { ETag: '"single-etag"' }).end()
+          return
+        }
+        res.writeHead(404).end()
+      })
+    })
+    await new Promise<void>((r) => fakeS3.listen(0, "127.0.0.1", () => r()))
+    cleanups.push(async () => {
+      await new Promise<void>((r) => fakeS3.close(() => r()))
+    })
+    const s3Port = (fakeS3.address() as { port: number }).port
+
+    const cfgPath = join(dir, "sd.json")
+    const readyPath = join(dir, "sd-ready.json")
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        listen: "127.0.0.1",
+        port: 0,
+        admin_port: 0,
+        bucket: "test-bucket",
+        region: "us-west-2",
+        s3_endpoint: `http://127.0.0.1:${s3Port}`,
+        hmac_key_file: hmacFile,
+        allow_any_peer_ip: true,
+        ready_file: readyPath,
+      }),
+    )
+    const sdChild = trackChild(
+      spawn("python3", [SNAPSHOT_DAEMON_PY, cfgPath], {
+        env: { ...process.env, AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test" },
+        stdio: ["ignore", "pipe", "pipe"],
+      }),
+    )
+    const sdInfo = await waitReadyJson<{ port: number; adminPort: number }>(readyPath, sdChild)
+
+    const tok = randomBytes(16).toString("hex")
+    const sessBody = JSON.stringify({
+      podName: "pod-iam",
+      podUid: "uid-iam",
+      podIp: "127.0.0.1",
+      boot: "b1",
+      bucket: "test-bucket",
+      region: "us-west-2",
+      token: tok,
+      ttlSeconds: 3600,
+    })
+    expect(
+      (
+        await rawHttp({
+          port: sdInfo.adminPort,
+          method: "PUT",
+          path: "/admin/sessions/pod-iam:b1",
+          headers: { "Content-Type": "application/json", ...signAdminHeaders(hmacKey, "PUT", "/admin/sessions/pod-iam:b1", sessBody) },
+          body: sessBody,
+        })
+      ).status,
+    ).toBe(200)
+
+    // 1. Upload + exit=1 commit succeeds under HEAD 403 semantics and never HEADs write-only exits/*
+    const up1 = await rawHttp({
+      port: sdInfo.port,
+      method: "PUT",
+      path: "/upload?id=pod-iam-b1-e1&compression=gzip",
+      headers: { "X-Sbx-Snapshot-Token": tok },
+      body: "archive-e1",
+    })
+    expect(up1.status).toBe(200)
+
+    const commit1 = await rawHttp({
+      port: sdInfo.port,
+      method: "POST",
+      path: "/commit?id=pod-iam-b1-e1&exit=1",
+      headers: { "X-Sbx-Snapshot-Token": tok },
+    })
+    expect(commit1.status).toBe(200)
+    expect(s3Objects.has("/test-bucket/snapshots/pod-iam-b1-e1.json")).toBe(true)
+    expect(s3Objects.has("/test-bucket/exits/pod-iam/b1.json")).toBe(true)
+    expect(sawExitsHead).toBe(false)
+
+    // 2. Re-uploading existing snapshot id returns 409 (HEAD 200 on existing snapshots/*)
+    const dupUp = await rawHttp({
+      port: sdInfo.port,
+      method: "PUT",
+      path: "/upload?id=pod-iam-b1-e1&compression=gzip",
+      headers: { "X-Sbx-Snapshot-Token": tok },
+      body: "overwrite",
+    })
+    expect(dupUp.status).toBe(409)
+
+    // 3. Presign init succeeds despite missing-key HEAD 403, and finish before S3 upload returns 400
+    const presignInit = await rawHttp({
+      port: sdInfo.port,
+      method: "POST",
+      path: "/presign/upload/init?id=pod-iam-b1-s1&compression=gzip&mode=single",
+      headers: { "X-Sbx-Snapshot-Token": tok },
+    })
+    expect(presignInit.status).toBe(200)
+
+    const finishMissing = await rawHttp({
+      port: sdInfo.port,
+      method: "POST",
+      path: "/presign/upload/finish?id=pod-iam-b1-s1&part=upper",
+      headers: { "X-Sbx-Snapshot-Token": tok, "Content-Type": "application/json" },
+      body: JSON.stringify({ sizeBytes: 12 }),
+    })
+    expect(finishMissing.status).toBe(400)
+    expect(JSON.parse(finishMissing.body.toString()).error).toContain("uploaded object missing in S3")
+
+    // 4. Second exit=1 commit on the same (pod-iam, b1) with a new snap_id fails 409 via atomic If-None-Match: *
+    const up2 = await rawHttp({
+      port: sdInfo.port,
+      method: "PUT",
+      path: "/upload?id=pod-iam-b1-e2&compression=gzip",
+      headers: { "X-Sbx-Snapshot-Token": tok },
+      body: "archive-e2",
+    })
+    expect(up2.status).toBe(200)
+
+    const commit2 = await rawHttp({
+      port: sdInfo.port,
+      method: "POST",
+      path: "/commit?id=pod-iam-b1-e2&exit=1",
+      headers: { "X-Sbx-Snapshot-Token": tok },
+    })
+    expect(commit2.status).toBe(409)
+  })
 })
