@@ -430,15 +430,27 @@ with urllib.request.urlopen(req, timeout=600) as r:
 }
 
 _sbx_http_post() {
-  local url="$1" token="$2"
+  local url="$1" token="$2" json_body="${3:-}"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --connect-timeout 5 -H "X-Sbx-Snapshot-Token: $token" -X POST -d "" "$url" >/dev/null
+    if [ -n "$json_body" ]; then
+      curl -fsS --connect-timeout 5 -H "X-Sbx-Snapshot-Token: $token" -H "Content-Type: application/json" -X POST -d "$json_body" "$url"
+    else
+      curl -fsS --connect-timeout 5 -H "X-Sbx-Snapshot-Token: $token" -X POST -d "" "$url"
+    fi
   elif command -v python3 >/dev/null 2>&1; then
     python3 -c 'import sys, urllib.request
-req = urllib.request.Request(sys.argv[1], data=b"", method="POST", headers={"X-Sbx-Snapshot-Token": sys.argv[2], "Content-Length": "0"})
+body = sys.argv[3].encode("utf-8") if len(sys.argv) > 3 and sys.argv[3] else b""
+hdrs = {"X-Sbx-Snapshot-Token": sys.argv[2], "Content-Length": str(len(body))}
+if body:
+    hdrs["Content-Type"] = "application/json"
+req = urllib.request.Request(sys.argv[1], data=body, method="POST", headers=hdrs)
 with urllib.request.urlopen(req, timeout=120) as r:
     if r.status >= 300:
-        sys.exit(1)' "$url" "$token"
+        sys.exit(1)
+    data = r.read()
+    if data:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()' "$url" "$token" "$json_body"
   else
     return 1
   fi
@@ -473,10 +485,12 @@ _sbx_decompress() {
 }
 
 _SBX_TAR_XATTRS=(--xattrs --xattrs-include='*')
+_SBX_TAR_WARN=(--warning=no-file-changed --warning=no-file-removed)
 case "${OSTYPE:-}" in
   darwin*)
     if ! tar --version 2>&1 | grep -q "GNU tar"; then
       _SBX_TAR_XATTRS=()
+      _SBX_TAR_WARN=()
     fi
     ;;
 esac
@@ -516,6 +530,34 @@ _sbx_wait_async_overlays() {
     sleep 0.1
   done
   [ -e "${status_dir}/overlay-failed" ] && { echo "sbx: async overlay restore failed" >&2; return 1; }
+  return 0
+}
+
+_sbx_upload_part_archive() {
+  local layer_py="$1" url="$2" snap_id="$3" comp="$4" part="$5" src_dir="$6" local_keys_file="$7"
+  shift 7
+  local -a extra_tar=("$@")
+  local -a lpy_local_args=()
+  [ -n "$local_keys_file" ] && lpy_local_args=(--local-keys-file "$local_keys_file")
+  local -a tar_flags=("${_SBX_TAR_XATTRS[@]}" --numeric-owner "${_SBX_TAR_WARN[@]}" "${extra_tar[@]}")
+
+  tar "${tar_flags[@]}" -cf - -C "$src_dir" "$part" \
+    | _sbx_compress "$comp" \
+    | python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part "$part" "${lpy_local_args[@]}"
+  local rc=("${PIPESTATUS[@]}")
+  local tar_rc="${rc[0]:-1}" comp_rc="${rc[1]:-1}" put_rc="${rc[2]:-1}"
+  if [ "$put_rc" -eq 75 ]; then
+    echo "sbx: local blob-cache write-through rejected large $part stream (code=75); retrying sync S3" >&2
+    tar "${tar_flags[@]}" -cf - -C "$src_dir" "$part" \
+      | _sbx_compress "$comp" \
+      | python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part "$part" --sync-s3
+    rc=("${PIPESTATUS[@]}")
+    tar_rc="${rc[0]:-1}"; comp_rc="${rc[1]:-1}"; put_rc="${rc[2]:-1}"
+  fi
+  if { [ "$tar_rc" -ne 0 ] && [ "$tar_rc" -ne 1 ]; } || [ "$comp_rc" -ne 0 ] || [ "$put_rc" -ne 0 ]; then
+    echo "sbx: snapshot $part upload failed (tar=$tar_rc compress=$comp_rc upload=$put_rc)" >&2
+    return 1
+  fi
   return 0
 }
 
@@ -580,41 +622,48 @@ _sbx_upload_snapshot() {
     upper_src="$stage"
   fi
 
+  local local_keys_file=""
+  local_keys_file=$(mktemp "${TMPDIR:-/tmp}/sbx-local-keys.XXXXXX" 2>/dev/null || true)
+
   t_step=$(_sbx_now_ms)
-  tar --xattrs --xattrs-include='*' --numeric-owner --warning=no-file-changed --warning=no-file-removed "${excludes[@]}" -cf - -C "$upper_src" upper \
-    | _sbx_compress "$comp" \
-    | python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part upper
-  local rc=("${PIPESTATUS[@]}")
-  upload_upper_ms=$(( $(_sbx_now_ms) - t_step ))
-  [ -n "$stage" ] && rm -rf "$stage"
-  local tar_rc="${rc[0]:-1}" comp_rc="${rc[1]:-1}" put_rc="${rc[2]:-1}"
-  if { [ "$tar_rc" -ne 0 ] && [ "$tar_rc" -ne 1 ]; } || [ "$comp_rc" -ne 0 ] || [ "$put_rc" -ne 0 ]; then
+  if ! _sbx_upload_part_archive "$layer_py" "$url" "$snap_id" "$comp" upper "$upper_src" "$local_keys_file" "${excludes[@]}"; then
+    upload_upper_ms=$(( $(_sbx_now_ms) - t_step ))
+    [ -n "$stage" ] && rm -rf "$stage"
+    [ -n "$local_keys_file" ] && rm -f "$local_keys_file"
     _sbx_http_post "${url}/abort?id=${snap_id}" "$token" >/dev/null 2>&1 || true
-    echo "sbx: snapshot upper upload failed (tar=$tar_rc compress=$comp_rc upload=$put_rc)" >&2
     return 1
   fi
+  upload_upper_ms=$(( $(_sbx_now_ms) - t_step ))
+  [ -n "$stage" ] && rm -rf "$stage"
 
   if [ "$SBX_DOCKER_MODE" = "new" ]; then
     t_step=$(_sbx_now_ms)
-    tar --xattrs --xattrs-include='*' --numeric-owner --warning=no-file-changed --warning=no-file-removed -cf - -C "$DISK" docker \
-      | _sbx_compress "$comp" \
-      | python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part docker
-    rc=("${PIPESTATUS[@]}")
-    upload_docker_ms=$(( $(_sbx_now_ms) - t_step ))
-    tar_rc="${rc[0]:-1}"; comp_rc="${rc[1]:-1}"; put_rc="${rc[2]:-1}"
-    if { [ "$tar_rc" -ne 0 ] && [ "$tar_rc" -ne 1 ]; } || [ "$comp_rc" -ne 0 ] || [ "$put_rc" -ne 0 ]; then
+    if ! _sbx_upload_part_archive "$layer_py" "$url" "$snap_id" "$comp" docker "$DISK" "$local_keys_file"; then
+      upload_docker_ms=$(( $(_sbx_now_ms) - t_step ))
+      [ -n "$local_keys_file" ] && rm -f "$local_keys_file"
       _sbx_http_post "${url}/abort?id=${snap_id}" "$token" >/dev/null 2>&1 || true
-      echo "sbx: snapshot docker upload failed (tar=$tar_rc compress=$comp_rc upload=$put_rc)" >&2
       return 1
     fi
+    upload_docker_ms=$(( $(_sbx_now_ms) - t_step ))
   fi
 
+  local commit_body=""
+  if [ -n "$local_keys_file" ] && [ -s "$local_keys_file" ]; then
+    commit_body=$(python3 -c 'import json, sys
+keys = [line.strip() for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+if keys:
+    print(json.dumps({"localFlushedKeys": keys}, separators=(",", ":")))' "$local_keys_file" 2>/dev/null || true)
+  fi
+  [ -n "$local_keys_file" ] && rm -f "$local_keys_file"
+
+  local commit_resp=""
   t_step=$(_sbx_now_ms)
-  if ! _sbx_http_post "${url}/commit?id=${snap_id}&kind=${SBX_KIND}&docker=${SBX_DOCKER_MODE}&docker_digest=${SBX_DOCKER_DIGEST}${exit_q}" "$token"; then
+  if ! commit_resp=$(_sbx_http_post "${url}/commit?id=${snap_id}&kind=${SBX_KIND}&docker=${SBX_DOCKER_MODE}&docker_digest=${SBX_DOCKER_DIGEST}${exit_q}" "$token" "$commit_body"); then
     _sbx_http_post "${url}/abort?id=${snap_id}" "$token" >/dev/null 2>&1 || true
     echo "sbx: snapshot commit failed" >&2
     return 1
   fi
+  [ -n "$commit_resp" ] && printf '%s\n' "$commit_resp"
   commit_ms=$(( $(_sbx_now_ms) - t_step ))
   total_ms=$(( $(_sbx_now_ms) - t_total_start ))
   _sbx_timing "phase=snapshot id=$snap_id exit=$is_exit kind=$SBX_KIND reason=$SBX_REBASE_REASON comp=$comp sync_ms=$sync_ms plan_ms=$plan_ms merge_ms=$merge_ms upload_upper_ms=$upload_upper_ms upload_docker_ms=$upload_docker_ms commit_ms=$commit_ms total_ms=$total_ms"
@@ -784,11 +833,21 @@ _sbx_parse_direct_layers() {
   jq -r --arg want "$phase_filter" '
     def qs_param($url; $k):
       try ($url | capture("[?&]" + $k + "=(?<v>[^&]+)") | .v) catch "";
-    def build_pt($c; $s; $w):
-      if ($c != "") and ($s != "") then
-        ($c + (if ($c | contains("?")) then "&" else "?" end) + "origin=" + ($s | @uri)
-          + (qs_param($w; "exp") as $e | if $e != "" then "&origin_exp=" + ($e | @uri) else "" end)
-          + (qs_param($w; "sig") as $g | if $g != "" then "&origin_sig=" + ($g | @uri) else "" end))
+    def build_pt($c; $s; $w; $peer; $pexp; $psig):
+      if ($c != "") and (($s != "") or ($peer != "")) then
+        ($c
+          + (if ($c | contains("?")) then "&" else "?" end)
+          + (
+              [
+                (if $s != "" then "origin=" + ($s | @uri) else empty end),
+                (if $s != "" then (qs_param($w; "exp") as $e | if $e != "" then "origin_exp=" + ($e | @uri) else empty end) else empty end),
+                (if $s != "" then (qs_param($w; "sig") as $g | if $g != "" then "origin_sig=" + ($g | @uri) else empty end) else empty end),
+                (if $peer != "" then "peer=" + ($peer | @uri) else empty end),
+                (if $peer != "" and $pexp != "" then "peer_exp=" + ($pexp | @uri) else empty end),
+                (if $peer != "" and $psig != "" then "peer_sig=" + ($psig | @uri) else empty end)
+              ] | join("&")
+            )
+        )
       else "" end;
     . as $root |
     ($root.pullThrough // false) as $global_pt |
@@ -806,13 +865,16 @@ _sbx_parse_direct_layers() {
     (.cacheUrl // "") as $c |
     (.s3Url // "") as $s |
     (.cacheWarmUrl // "") as $w |
-    ((if has("pullThrough") then .pullThrough else $global_pt end) | if . then "1" else "0" end) as $pt |
+    (.peerUrl // "") as $peer |
+    ((.peerExp // "") | tostring) as $pexp |
+    (.peerSig // "") as $psig |
+    ((if has("pullThrough") then .pullThrough else ($global_pt or ($peer != "")) end) | if . then "1" else "0" end) as $pt |
     [
       (.name // ""),
       $c,
       $s,
       $w,
-      (if $pt == "1" then build_pt($c; $s; $w) else "" end),
+      (if $pt == "1" then build_pt($c; $s; $w; $peer; $pexp; $psig) else "" end),
       (.compression // "zstd"),
       ((.sizeBytes // 0) | tostring),
       (.targetDir // ""),

@@ -7885,6 +7885,112 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
     }
   })
 
+  test("Track 2: scheduler tracks blobCacheByNode, findPeerBlobHost excludes targetNode/unready/cross-AZ/unschedulable peers, round-robins, and works over HTTP /v1/peer-blob", async () => {
+    const mkNode = (name: string, ip: string, zone = "us-west-2a", extra?: { unschedulable?: boolean }) => ({
+      kind: "Node",
+      metadata: { name, labels: { "kubernetes.io/arch": "arm64", "topology.kubernetes.io/zone": zone } },
+      ...(extra?.unschedulable ? { spec: { unschedulable: true } } : {}),
+      status: {
+        conditions: [{ type: "Ready", status: "True" }],
+        allocatable: { cpu: "16", memory: "64Gi", pods: "110" },
+        addresses: [{ type: "InternalIP", address: ip }],
+      },
+    })
+    const mkBlobCachePod = (nodeName: string, podIp: string, ready: boolean) => ({
+      kind: "Pod",
+      metadata: {
+        name: `sbx-blob-cache-${nodeName}`,
+        namespace: "sbx",
+        uid: `uid-bc-${nodeName}`,
+        labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "blob-cache" },
+      },
+      spec: { nodeName },
+      status: {
+        phase: "Running",
+        podIP: podIp,
+        conditions: [{ type: "Ready", status: ready ? "True" : "False" }],
+        containerStatuses: [{ ready, restartCount: 0, state: { running: {} } }],
+      },
+    })
+
+    const nodes = [
+      mkNode("node-a", "10.0.1.1", "us-west-2a"),
+      mkNode("node-b", "10.0.1.2", "us-west-2a"),
+      mkNode("node-c", "10.0.1.3", "us-west-2a"),
+      mkNode("node-d", "10.0.1.4", "us-west-2a"),
+      mkNode("node-azb", "10.0.2.1", "us-west-2b"),
+      mkNode("node-unsched", "10.0.1.9", "us-west-2a", { unschedulable: true }),
+    ]
+    const pods = [
+      mkBlobCachePod("node-a", "10.77.1.10", true),
+      mkBlobCachePod("node-b", "10.77.2.10", false), // not ready: must be ignored
+      mkBlobCachePod("node-c", "10.77.3.10", true),
+      mkBlobCachePod("node-d", "10.77.4.10", true),
+      mkBlobCachePod("node-azb", "10.77.5.10", true),
+      mkBlobCachePod("node-unsched", "10.77.6.10", true),
+    ]
+
+    const srv = startNitroSchedulerServer()
+    try {
+      const reg = srv.registry
+      reg.updateSnapshot("c1", nodes, pods)
+      reg.report("c1", { nodeName: "node-a", blobs: ["snapshots/base-1.tar.zst"] })
+      reg.report("c1", { nodeName: "node-b", blobs: ["snapshots/base-1.tar.zst", "snapshots/only-b.tar.zst"] })
+      reg.report("c1", { nodeName: "node-c", blobs: ["snapshots/base-1.tar.zst", "snapshots/delta-2.tar.zst"] })
+      reg.report("c1", { nodeName: "node-azb", blobs: ["snapshots/only-azb.tar.zst", "snapshots/rr-blob.tar.zst"] })
+      reg.report("c1", { nodeName: "node-unsched", blobs: ["snapshots/only-unsched.tar.zst", "snapshots/rr-blob.tar.zst"] })
+      reg.report("c1", { nodeName: "node-c", blobs: ["snapshots/rr-blob.tar.zst"] })
+      reg.report("c1", { nodeName: "node-d", blobs: ["snapshots/rr-blob.tar.zst"] })
+
+      // planCreate & getProxyPods expose blobCacheByNode with 0 extra K8s calls.
+      const plan = reg.planCreate("c1", {
+        podName: "sbx-new",
+        app: "sbx",
+        arch: "arm64",
+        cpu: 2,
+        memoryMiB: 4096,
+        image: "img:1",
+      })
+      expect(Object.keys(plan.blobCacheByNode).sort()).toEqual(["node-a", "node-azb", "node-b", "node-c", "node-d", "node-unsched"])
+      expect(plan.blobCacheByNode["node-a"]!.podIp).toBe("10.77.1.10")
+      expect(plan.blobCacheByNode["node-b"]!.ready).toBe(false)
+      expect(reg.getProxyPods("c1", "sbx").blobCacheByNode["node-c"]!.podIp).toBe("10.77.3.10")
+
+      // In-process findPeerBlobHost: excludes targetNode, skips not-ready node-b, cross-AZ node-azb, unschedulable node-unsched.
+      const peerFromA = reg.findPeerBlobHost("c1", "snapshots/base-1.tar.zst", "node-a", "sbx")
+      expect(peerFromA).toMatchObject({ podName: "sbx-blob-cache-node-c", podIp: "10.77.3.10", ready: true, nodeName: "node-c" })
+      expect(reg.findPeerBlobHost("c1", "snapshots/delta-2.tar.zst", "node-c", "sbx")).toBeNull()
+      expect(reg.findPeerBlobHost("c1", "snapshots/only-b.tar.zst", "node-a", "sbx")).toBeNull()
+      // Audit S5: cross-AZ & unschedulable peers are excluded!
+      expect(reg.findPeerBlobHost("c1", "snapshots/only-azb.tar.zst", "node-a", "sbx")).toBeNull()
+      expect(reg.findPeerBlobHost("c1", "snapshots/only-unsched.tar.zst", "node-a", "sbx")).toBeNull()
+      // Audit S5: round-robin distributes across eligible same-AZ peers (node-c, node-d).
+      const rr1 = reg.findPeerBlobHost("c1", "snapshots/rr-blob.tar.zst", "node-a", "sbx")
+      const rr2 = reg.findPeerBlobHost("c1", "snapshots/rr-blob.tar.zst", "node-a", "sbx")
+      expect([rr1?.nodeName, rr2?.nodeName].sort()).toEqual(["node-c", "node-d"])
+
+      // listBlobCacheNodes returns only ready blob-cache pods with nodeName.
+      expect(reg.listBlobCacheNodes("c1", "sbx").map((n) => n.nodeName)).toEqual(["node-a", "node-azb", "node-c", "node-d", "node-unsched"])
+
+      // Out-of-process HTTP client (/v1/peer-blob & /v1/blob-cache-nodes) matches in-process results.
+      const httpClient = createNitroSchedulerClient(srv.url, srv.token)
+      const peerViaHttp = await httpClient.findPeerBlobHost!("c1", "snapshots/base-1.tar.zst", "node-a", "sbx")
+      expect(peerViaHttp).toMatchObject({ podName: "sbx-blob-cache-node-c", podIp: "10.77.3.10", ready: true, nodeName: "node-c" })
+      expect(await httpClient.findPeerBlobHost!("c1", "snapshots/delta-2.tar.zst", "node-c", "sbx")).toBeNull()
+      expect((await httpClient.listBlobCacheNodes!("c1", "sbx")).map((n) => n.nodeName)).toEqual(["node-a", "node-azb", "node-c", "node-d", "node-unsched"])
+
+      // Missing blobKey returns 400 on /v1/peer-blob.
+      const badResp = await fetch(`${srv.url}/v1/peer-blob`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${srv.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ clusterKey: "c1" }),
+      })
+      expect(badResp.status).toBe(400)
+    } finally {
+      srv.stop()
+    }
+  })
+
   test("PR #67 & #66 regressions: session-before-start, 409 ownership guard & reserveStandby order, fail-closed restart, 403/401 pooling, companion fallback annotation, Layer disposal, directExec boot check, and ns-system dual keys", async () => {
     const h = await makeSharedProxyHarness()
     const reg = new NitroSchedulerRegistry()
@@ -8262,6 +8368,561 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
       }
       cluster.dispose()
     } finally {
+      setInProcessNitroScheduler(null)
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("Track 2: cluster.create emits signed peerUrl in direct-restore.json when a peer holds the blob, and omits peerUrl when targetNode itself holds it", async () => {
+    const h = await makeSharedProxyHarness()
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      // Seed a second peer node `node-peer` with a ready blob-cache pod at 10.77.19.12.
+      h.objects.set("nodes//node-peer", {
+        kind: "Node",
+        metadata: { name: "node-peer", labels: { "kubernetes.io/arch": "arm64" } },
+        status: {
+          conditions: [{ type: "Ready", status: "True" }],
+          allocatable: { cpu: "16", memory: "64Gi", pods: "110" },
+          addresses: [{ type: "InternalIP", address: "10.0.2.20" }],
+        },
+      })
+      h.objects.set("pods/sbx/sbx-blob-cache-node-peer", {
+        kind: "Pod",
+        metadata: {
+          name: "sbx-blob-cache-node-peer",
+          namespace: "sbx",
+          uid: "uid-bc-node-peer",
+          labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "blob-cache" },
+        },
+        spec: { nodeName: "node-peer" },
+        status: {
+          phase: "Running",
+          podIP: "10.77.19.12",
+          conditions: [{ type: "Ready", status: "True" }],
+          containerStatuses: [{ ready: true, restartCount: 0, state: { running: {} } }],
+        },
+      })
+      // Seed a ready warm standby pod on `node-w2` so `targetNode` is deterministically `node-w2`.
+      h.objects.set("pods/sbx/warm-peer-1", {
+        kind: "Pod",
+        metadata: {
+          name: "warm-peer-1",
+          namespace: "sbx",
+          uid: "uid-warm-peer-1",
+          resourceVersion: "90",
+          creationTimestamp: new Date().toISOString(),
+          labels: {
+            "sbxctl.dev/app": "sbx",
+            "sbxctl.dev/role": "standby",
+            "sbxctl.dev/image-hash": h.imgHash,
+            "sbxctl.dev/arch": "arm64",
+            "sbxctl.dev/cpu": "2",
+            "sbxctl.dev/mem": "4096",
+            "sbxctl.dev/disk-gib": "30",
+            "sbxctl.dev/standby-cfg": h.runtimeCfgHash,
+          },
+          annotations: {
+            "sbxctl.dev/expires": new Date(Date.now() + 300_000).toISOString(),
+            [AGENT_NONCE_ANN]: "nonce-peer-1",
+          },
+        },
+        spec: { activeDeadlineSeconds: 90000, nodeName: "node-w2" },
+        status: { phase: "Running", podIP: "10.77.2.220", containerStatuses: [{ ready: true, state: { running: {} } }] },
+      })
+
+      const snapId = "snap-peer-delta-1"
+      const manifest = {
+        version: 2,
+        kind: "delta",
+        id: snapId,
+        image: h.imgUri,
+        arch: "arm64",
+        compression: "zstd",
+        dataKey: "snapshots/delta-2.tar.zst",
+        sizeBytes: 2048,
+        base: {
+          id: "base-1",
+          dataKey: "snapshots/base-1.tar.zst",
+          compression: "zstd",
+          sizeBytes: 8192,
+        },
+        dockerKey: "snapshots/docker-2.tar.zst",
+        dockerCompression: "zstd",
+        dockerSizeBytes: 4096,
+        createdAt: new Date().toISOString(),
+      }
+      const origFetch = h.transport.fetch!
+      const transport: NitroTransport = {
+        ...h.transport,
+        fetch: async (url, init) => {
+          if (url.includes(`snapshots/${snapId}.json`)) {
+            return { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          }
+          return origFetch(url, init)
+        },
+      }
+
+      const clusterKey = `us-west-2:${h.clusterName}:sbx`
+      // `node-w2` (targetNode) holds ONLY `base-1`; `node-peer` holds `delta-2` and `docker-2`.
+      reg.report(clusterKey, { nodeName: "node-w2", blobs: ["snapshots/base-1.tar.zst"] })
+      reg.report(clusterKey, { nodeName: "node-peer", blobs: ["snapshots/delta-2.tar.zst", "snapshots/docker-2.tar.zst"] })
+
+      const def = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+      const inst = await Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-peer-wake",
+            image: { snapshot: s3SnapshotId(snapId) },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: h.fullEdgeEgressSpec,
+            getCompactBundle: async () => "H4sIAAAAAAAA/peer-bundle",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+
+      const claim = h.agentCalls.find((c) => c.op === "claimStream")!
+      expect(claim).toBeDefined()
+      const direct = JSON.parse(String(claim.payload.directRestoreJson)) as {
+        base: Record<string, any>
+        delta: Record<string, any>
+        docker: Record<string, any>
+        layers: Array<Record<string, any>>
+      }
+
+      // `base` is held ONLY by targetNode `node-w2` -> peerUrl MUST be omitted!
+      expect(direct.base.peerUrl).toBeUndefined()
+      expect(direct.layers.find((l) => l.name === "base")!.peerUrl).toBeUndefined()
+
+      // `delta` and `docker` are held by `node-peer` (10.77.19.12) -> signed GET HMAC peerUrl + PEER binding HMAC MUST be attached!
+      const verifyPeerEntry = (entry: Record<string, any>, key: string) => {
+        const peerUrl = String(entry.peerUrl)
+        const u = new URL(peerUrl)
+        expect(u.origin).toBe("http://10.77.19.12:8081")
+        expect(u.pathname).toBe(`/blobs/${key}`)
+        const exp = u.searchParams.get("exp") ?? ""
+        const sig = u.searchParams.get("sig") ?? ""
+        const expected = createHmac("sha256", h.shared.blobCacheKey).update(`GET\n${key}\n\n${exp}`, "utf8").digest("hex")
+        expect(sig).toBe(expected)
+        expect(typeof entry.peerExp).toBe("string")
+        const peerHash = createHash("sha256").update(peerUrl, "utf8").digest("hex")
+        const expectedBind = createHmac("sha256", h.shared.blobCacheKey).update(`PEER\n${key}\n${peerHash}\n${entry.peerExp}`, "utf8").digest("hex")
+        expect(entry.peerSig).toBe(expectedBind)
+      }
+      expect(typeof direct.delta.peerUrl).toBe("string")
+      verifyPeerEntry(direct.delta, "snapshots/delta-2.tar.zst")
+      expect(direct.layers.find((l) => l.name === "delta")!.peerUrl).toBe(direct.delta.peerUrl)
+      expect(direct.layers.find((l) => l.name === "delta")!.peerSig).toBe(direct.delta.peerSig)
+
+      expect(typeof direct.docker.peerUrl).toBe("string")
+      verifyPeerEntry(direct.docker, "snapshots/docker-2.tar.zst")
+      expect(direct.layers.find((l) => l.name === "docker")!.peerUrl).toBe(direct.docker.peerUrl)
+      expect(direct.layers.find((l) => l.name === "docker")!.peerSig).toBe(direct.docker.peerSig)
+
+      await Effect.runPromise(inst.terminate)
+    } finally {
+      setInProcessNitroScheduler(null)
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("Track 2: stopAndSnapshot and snapshot immediately report all committed base/delta/docker blob keys to NitroSchedulerRegistry", async () => {
+    const h = await makeSharedProxyHarness()
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      const manifestsById = new Map<string, Record<string, any>>()
+      const origFetch = h.transport.fetch!
+      const transport: NitroTransport = {
+        ...h.transport,
+        fetch: async (url, init) => {
+          const m = /snapshots\/([^/?]+)\.json/.exec(url)
+          if (m && manifestsById.has(m[1]!)) {
+            return { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifestsById.get(m[1]!)!), body: null }
+          }
+          return origFetch(url, init)
+        },
+      }
+      const def = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+
+      const inst = await Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-sleep-rep",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: h.fullEdgeEgressSpec,
+            getCompactBundle: async () => "H4sIAAAAAAAA/sleep-rep",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+
+      const clusterKey = `us-west-2:${h.clusterName}:sbx`
+
+      // Case 1: stopAndSnapshot reads committed delta+base+docker keys from S3 manifest immediately.
+      h.setOnAgentExec(async (_target, req) => {
+        const snapIdx = req.cmd.indexOf("--snapshot")
+        const snapId = req.cmd[snapIdx + 1]!
+        manifestsById.set(snapId, {
+          version: 2,
+          kind: "delta",
+          id: snapId,
+          image: h.imgUri,
+          arch: "arm64",
+          compression: "zstd",
+          dataKey: `snapshots/${snapId}.tar.zst`,
+          sizeBytes: 1024,
+          base: { id: "base-0", dataKey: "snapshots/base-0.tar.zst", compression: "zstd", sizeBytes: 4096 },
+          dockerKey: `snapshots/${snapId}.docker.tar.zst`,
+          dockerCompression: "zstd",
+          dockerSizeBytes: 2048,
+          createdAt: new Date().toISOString(),
+        })
+        return { exitCode: 0, stdout: "", stderr: "", topology: "direct" as const }
+      })
+      const snapRef1 = await Effect.runPromise(inst.stopAndSnapshot!)
+      const snapId1 = snapRef1.replace(/^nitro:s3:/, "")
+      const reported1 = reg.snapshotState(clusterKey)!.blobs["node-w2"] ?? []
+      expect(reported1).toContain("snapshots/base-0.tar.zst")
+      expect(reported1).toContain(`snapshots/${snapId1}.tar.zst`)
+      expect(reported1).toContain(`snapshots/${snapId1}.docker.tar.zst`)
+      expect(reg.findPeerBlobHost(clusterKey, `snapshots/${snapId1}.tar.zst`, "node-other", "sbx")?.podIp).toBe("10.77.9.12")
+      expect(reg.findPeerBlobHost(clusterKey, `snapshots/${snapId1}.docker.tar.zst`, "node-other", "sbx")?.podIp).toBe("10.77.9.12")
+
+      // Case 2: snapshot parses localFlushedKeys JSON from commit stdout immediately (0 S3 GET).
+      h.setOnAgentExec(async () => ({
+        exitCode: 0,
+        stdout: `${JSON.stringify({ localFlushedKeys: ["snapshots/wt-1.tar.zst", "snapshots/wt-1.docker.tar.zst"] })}\n`,
+        stderr: "",
+        topology: "direct" as const,
+      }))
+      await Effect.runPromise(inst.snapshot!)
+      expect(reg.findPeerBlobHost(clusterKey, "snapshots/wt-1.tar.zst", "node-other", "sbx")?.podIp).toBe("10.77.9.12")
+      expect(reg.findPeerBlobHost(clusterKey, "snapshots/wt-1.docker.tar.zst", "node-other", "sbx")?.podIp).toBe("10.77.9.12")
+
+      h.setOnAgentExec(null)
+      await Effect.runPromise(inst.terminate)
+    } finally {
+      setInProcessNitroScheduler(null)
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("Track 2 + Audit 1.1 & C15/C16: prewarmSnapshotBlobs signs WARM:pin, runs on both warm & regular reserves (plus post-wait nodes), and legacy cold-pod signs 900s TTL", async () => {
+    const h = await makeSharedProxyHarness()
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      // Add a second warm node `node-w3` whose blob-cache pod is unreachable via direct HTTP (forces k8s.proxyPod fallback).
+      h.objects.set("nodes//node-w3", {
+        kind: "Node",
+        metadata: { name: "node-w3", labels: { "kubernetes.io/arch": "arm64" } },
+        status: {
+          conditions: [{ type: "Ready", status: "True" }],
+          allocatable: { cpu: "16", memory: "64Gi", pods: "110" },
+          addresses: [{ type: "InternalIP", address: "10.0.2.30" }],
+        },
+      })
+      h.objects.set("pods/sbx/sbx-blob-cache-node-w3", {
+        kind: "Pod",
+        metadata: {
+          name: "sbx-blob-cache-node-w3",
+          namespace: "sbx",
+          uid: "uid-bc-node-w3",
+          labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "blob-cache" },
+        },
+        spec: { nodeName: "node-w3" },
+        status: {
+          phase: "Running",
+          podIP: "10.77.19.13",
+          conditions: [{ type: "Ready", status: "True" }],
+          containerStatuses: [{ ready: true, restartCount: 0, state: { running: {} } }],
+        },
+      })
+
+      const directWarms: Array<{ url: string; body: Record<string, any> }> = []
+      const bakedSnapId = "baked-snap-42"
+      const bakedManifest = {
+        version: 2,
+        kind: "delta",
+        id: bakedSnapId,
+        image: h.imgUri,
+        arch: "arm64",
+        compression: "zstd",
+        dataKey: "snapshots/baked-delta.tar.zst",
+        sizeBytes: 3000,
+        base: { id: "baked-base", dataKey: "snapshots/baked-base.tar.zst", compression: "zstd", sizeBytes: 9000 },
+        dockerKey: "snapshots/baked-docker.tar.zst",
+        dockerCompression: "zstd",
+        dockerSizeBytes: 5000,
+        createdAt: new Date().toISOString(),
+      }
+      const origFetch = h.transport.fetch!
+      const transport: NitroTransport = {
+        ...h.transport,
+        fetch: async (url, init) => {
+          if (url.startsWith("http://10.77.9.12:8081/warm/")) {
+            directWarms.push({ url, body: JSON.parse(String(init?.body ?? "{}")) })
+            return { status: 202, headers: new Headers(), text: async () => '{"status":"warming"}', body: null }
+          }
+          if (url.startsWith("http://10.77.19.13:8081/warm/")) {
+            throw new Error("ECONNREFUSED")
+          }
+          if (url.includes(`snapshots/${bakedSnapId}.json`)) {
+            return { status: 200, headers: new Headers(), text: async () => JSON.stringify(bakedManifest), body: null }
+          }
+          return origFetch(url, init)
+        },
+      }
+
+      const cfg = resolveNitroOptions({ region: "us-west-2", cluster: h.clusterName, reserve: 4 })
+      const aws = createAwsServices(cfg, transport)
+      const images = createImageBuilder(cfg, aws, transport)
+      const cluster = createCluster(cfg, aws, images, transport)
+
+      // 1. Direct prewarmSnapshotBlobs across both nodes (direct HTTP on node-w2 + k8s.proxyPod fallback on node-w3).
+      const res = await cluster.prewarmSnapshotBlobs(["snapshots/pre-base.tar.zst", "snapshots/pre-docker.tar.zst"], { pin: true })
+      expect(res).toEqual({ warmed: 4, failed: 0 })
+      expect(directWarms).toHaveLength(2)
+      expect(h.fake.proxyPodCalls.filter((c) => c.podName === "sbx-blob-cache-node-w3" && c.port === 8081 && c.method === "POST")).toHaveLength(2)
+
+      // Audit C15: K8s fallback list scopes selector by sbxctl.dev/app=<app>,sbxctl.dev/role=blob-cache.
+      const blobListCall = h.k8sLog.find((e) => e.method === "GET" && e.plural === "pods" && e.query.includes("blob-cache"))
+      expect(blobListCall?.query).toContain("sbxctl.dev%2Fapp%3Dsbx")
+
+      // Audit 1.1: Cryptographically verify WARM:pin HMAC signature and `{ url, pin: true }` payload on both transports!
+      const verifyWarm = (pathAndQuery: string, bodyObj: Record<string, any>, expectedKey: string) => {
+        const u = new URL(pathAndQuery, "http://blob-cache:8081")
+        expect(u.pathname).toBe(`/warm/${expectedKey}`)
+        expect(bodyObj.pin).toBe(true)
+        expect(typeof bodyObj.url).toBe("string")
+        expect(bodyObj.url).toContain(expectedKey)
+        const exp = u.searchParams.get("exp") ?? ""
+        const sig = u.searchParams.get("sig") ?? ""
+        const originHash = createHash("sha256").update(bodyObj.url, "utf8").digest("hex")
+        const expectedSig = createHmac("sha256", h.shared.blobCacheKey)
+          .update(`WARM:pin\n${expectedKey}\n${originHash}\n${exp}`, "utf8")
+          .digest("hex")
+        expect(sig).toBe(expectedSig)
+      }
+      for (const key of ["snapshots/pre-base.tar.zst", "snapshots/pre-docker.tar.zst"]) {
+        const dCall = directWarms.find((c) => c.url.includes(`/warm/${key}`))!
+        expect(dCall).toBeDefined()
+        verifyWarm(new URL(dCall.url).pathname + new URL(dCall.url).search, dCall.body, key)
+        const pCall = h.fake.proxyPodCalls.find((c) => c.podName === "sbx-blob-cache-node-w3" && c.path.startsWith(`/warm/${key}`))!
+        expect(pCall).toBeDefined()
+        verifyWarm(pCall.path, JSON.parse(pCall.body ?? "{}"), key)
+      }
+
+      // Scheduler immediately reflects warmed blobs on both nodes.
+      const clusterKey = `us-west-2:${h.clusterName}:sbx`
+      expect(reg.snapshotState(clusterKey)!.blobs["node-w2"]).toEqual(expect.arrayContaining(["snapshots/pre-base.tar.zst", "snapshots/pre-docker.tar.zst"]))
+      expect(reg.snapshotState(clusterKey)!.blobs["node-w3"]).toEqual(expect.arrayContaining(["snapshots/pre-base.tar.zst", "snapshots/pre-docker.tar.zst"]))
+
+      // Node filter restricts warming to the specified node only.
+      directWarms.length = 0
+      h.fake.proxyPodCalls.length = 0
+      const filtered = await cluster.prewarmSnapshotBlobs(["snapshots/only-w2.tar.zst"], { pin: true, nodes: ["node-w2"] })
+      expect(filtered).toEqual({ warmed: 1, failed: 0 })
+      expect(directWarms).toHaveLength(1)
+      expect(h.fake.proxyPodCalls).toHaveLength(0)
+
+      // 2. Populate scheduler cache and verify `sbx reserve --warm` AND regular hold reserve fire pinned pre-warm, plus `wait()` re-warms scheduled nodes!
+      reg.updateSnapshot(clusterKey, [...h.objects.values()].filter((o) => o.kind === "Node"), [...h.objects.values()].filter((o) => o.kind === "Pod"))
+      h.k8sLog.length = 0
+      directWarms.length = 0
+      h.fake.proxyPodCalls.length = 0
+      const reservations = createReservations(cfg, cluster, images, transport)
+      const reserved = await reservations.reserve(
+        "batch",
+        {
+          count: 1,
+          seconds: 1800,
+          cpu: 2,
+          memoryMiB: 4096,
+          warm: true,
+          image: { prebuilt: s3SnapshotId(bakedSnapId), base: "", steps: [] },
+        },
+        () => {},
+      )
+      expect(reserved.warm).toBe(true)
+      expect(reserved.slots).toBe(1)
+      expect(h.k8sLog.some((e) => e.method === "GET" && e.plural === "pods" && e.query.includes("blob-cache"))).toBe(false)
+      const bakedKeys = ["snapshots/baked-base.tar.zst", "snapshots/baked-delta.tar.zst", "snapshots/baked-docker.tar.zst"]
+      for (const k of bakedKeys) {
+        const hitDirect = directWarms.find((w) => w.url.includes(`/warm/${k}`))
+        expect(hitDirect?.body.pin).toBe(true)
+        const hitProxy = h.fake.proxyPodCalls.find((c) => c.podName === "sbx-blob-cache-node-w3" && c.path.startsWith(`/warm/${k}`))
+        expect(JSON.parse(hitProxy?.body ?? "{}").pin).toBe(true)
+      }
+      expect(reg.snapshotState(clusterKey)!.blobs["node-w2"]).toEqual(expect.arrayContaining(bakedKeys))
+      expect(reg.snapshotState(clusterKey)!.blobs["node-w3"]).toEqual(expect.arrayContaining(bakedKeys))
+
+      // Audit C15: wait() re-warms the scheduled nodes of the reservation (even for non-warm holds!).
+      directWarms.length = 0
+      h.fake.proxyPodCalls.length = 0
+      const holdReserved = await reservations.reserve(
+        "batch",
+        {
+          count: 1,
+          seconds: 1800,
+          cpu: 2,
+          memoryMiB: 4096,
+          image: { prebuilt: s3SnapshotId(bakedSnapId), base: "", steps: [] },
+        },
+        () => {},
+      )
+      expect(directWarms.length).toBeGreaterThanOrEqual(3)
+      directWarms.length = 0
+      h.fake.proxyPodCalls.length = 0
+      await reservations.wait("batch", holdReserved.id, () => {}, 5_000, false)
+      // hold pod scheduled on `node-w2` -> follow-up prewarm targets `node-w2` (`directWarms`), not `node-w3`.
+      expect(directWarms.length).toBe(3)
+      expect(h.fake.proxyPodCalls).toHaveLength(0)
+
+      // Plain OCI image without a baked snapshot manifest should NOT fire any `/warm` requests.
+      directWarms.length = 0
+      h.fake.proxyPodCalls.length = 0
+      await reservations.reserve(
+        "batch",
+        {
+          count: 1,
+          seconds: 1800,
+          cpu: 2,
+          memoryMiB: 4096,
+          warm: true,
+          image: IMAGE,
+        },
+        () => {},
+      )
+      expect(directWarms).toHaveLength(0)
+      expect(h.fake.proxyPodCalls).toHaveLength(0)
+
+      // Audit C16: legacy cold-pod signs direct-restore.json URLs with 900s TTL (instead of 300s).
+      const beforeLegacySec = Math.floor(Date.now() / 1000)
+      const legacyCreated = await cluster.create(
+        {
+          name: "sbx-legacy-c16",
+          image: { snapshot: s3SnapshotId(bakedSnapId) },
+          command: ["sleep", "60"],
+          spec: {
+            env: {},
+            sidecars: [{ name: "custom", image: IMAGE, command: ["sleep", "1"], memoryMiB: 64, ports: [] }],
+            egress: [],
+          },
+          cpu: 8,
+          memoryMiB: 4096,
+          timeoutSeconds: 600,
+        },
+        () => {},
+      )
+      const legacySecret = h.objects.get(`secrets/sbx/${legacyCreated.pod}-snapshot-token`)
+      const legacyDirect = JSON.parse(String(legacySecret?.stringData?.["direct-restore.json"] ?? "{}"))
+      const expC16 = Number(new URL(String(legacyDirect.base.cacheUrl)).searchParams.get("exp"))
+      expect(expC16 - beforeLegacySec).toBeGreaterThanOrEqual(890)
+      await cluster.stop(legacyCreated.pod)
+    } finally {
+      setInProcessNitroScheduler(null)
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("Track 2 + EKS Auto Mode: prewarmSnapshotBlobs falls back direct -> k8s.proxyPod (503 CNI drop) -> k8s.portForward(podName, 8081), reusing one tunnel per pod and closing it via transport.fetch", async () => {
+    const h = await makeSharedProxyHarness()
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    const pfReceived: Array<{ path: string; body: Record<string, any> }> = []
+    const pfServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (req) => {
+        const u = new URL(req.url)
+        pfReceived.push({ path: `${u.pathname}${u.search}`, body: JSON.parse(await req.text()) })
+        return new Response(JSON.stringify({ status: "warming", pinned: "user" }), {
+          status: 202,
+          headers: { "content-type": "application/json" },
+        })
+      },
+    })
+    let pfOpened = 0
+    let pfClosed = 0
+    let directAttempts = 0
+    try {
+      // Simulate EKS Auto Mode CNI NetworkPolicy dropping kube-apiserver ENI proxyPod requests (503)
+      h.fake.onProxyPod = async (req) => {
+        if (req.port === 8081) return { status: 503, body: '{"error":"dial tcp i/o timeout"}' }
+        return { status: 200, body: "{}" }
+      }
+      const origFetch = h.transport.fetch!
+      const transport: NitroTransport = {
+        ...h.transport,
+        fetch: async (url, init) => {
+          if (url.startsWith("http://10.77.9.12:8081/warm/")) {
+            directAttempts++
+            throw new Error("ECONNREFUSED")
+          }
+          if (url.startsWith(`http://127.0.0.1:${pfServer.port}/`)) {
+            const r = await fetch(url, { method: init?.method ?? "POST", headers: init?.headers, body: init?.body })
+            return { status: r.status, headers: r.headers, text: () => r.text(), body: r.body }
+          }
+          return origFetch(url, init)
+        },
+        portForwardWs: async (buildConn) => {
+          const conn = await buildConn()
+          expect(conn.url).toContain("/pods/sbx-blob-cache-node-w2/portforward?ports=8081")
+          pfOpened++
+          return {
+            localPort: pfServer.port!,
+            close: () => {
+              pfClosed++
+            },
+          }
+        },
+      }
+      const cfg = resolveNitroOptions({ region: "us-west-2", cluster: h.clusterName })
+      const aws = createAwsServices(cfg, transport)
+      const images = createImageBuilder(cfg, aws, transport)
+      const cluster = createCluster(cfg, aws, images, transport)
+
+      const res = await cluster.prewarmSnapshotBlobs(["snapshots/eks-pf-base.tar.zst", "snapshots/eks-pf-docker.tar.zst"], { pin: true })
+      expect(res).toEqual({ warmed: 2, failed: 0 })
+      expect(directAttempts).toBeGreaterThanOrEqual(1)
+      expect(h.fake.proxyPodCalls.filter((c) => c.podName === "sbx-blob-cache-node-w2" && c.port === 8081).length).toBeGreaterThanOrEqual(1)
+      expect(pfOpened).toBe(1)
+      expect(pfClosed).toBe(1)
+      expect(pfReceived).toHaveLength(2)
+      for (const key of ["snapshots/eks-pf-base.tar.zst", "snapshots/eks-pf-docker.tar.zst"]) {
+        const hit = pfReceived.find((r) => r.path.startsWith(`/warm/${key}`))!
+        expect(hit).toBeDefined()
+        expect(hit.body.pin).toBe(true)
+        const u = new URL(hit.path, "http://127.0.0.1:8081")
+        const originHash = createHash("sha256").update(hit.body.url, "utf8").digest("hex")
+        const expectedSig = createHmac("sha256", h.shared.blobCacheKey)
+          .update(`WARM:pin\n${key}\n${originHash}\n${u.searchParams.get("exp") ?? ""}`, "utf8")
+          .digest("hex")
+        expect(u.searchParams.get("sig")).toBe(expectedSig)
+      }
+      const clusterKey = `us-west-2:${h.clusterName}:sbx`
+      expect(reg.snapshotState(clusterKey)!.blobs["node-w2"]).toEqual(
+        expect.arrayContaining(["snapshots/eks-pf-base.tar.zst", "snapshots/eks-pf-docker.tar.zst"]),
+      )
+    } finally {
+      pfServer.stop(true)
       setInProcessNitroScheduler(null)
       reg.stop()
       h.cleanup()
