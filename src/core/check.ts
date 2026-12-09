@@ -13,8 +13,8 @@ import { parse } from "smol-toml"
 import { loadRoot } from "./config.ts"
 import { CONFIG_DIR, STATE_DIR } from "./host.ts"
 import { findRepo, trustOf, type RepoSource } from "./repo.ts"
-import { FILE_KEYS, PROFILE_KEYS } from "./settings.ts"
-import { DEFAULTS, renamed } from "./toml.ts"
+import { FILE_KEYS, isSetting, PROFILE_KEYS, SETTABLE } from "./settings.ts"
+import { DEFAULTS, renamed, todaysName } from "./toml.ts"
 
 export interface ConfigFile {
   readonly path: string
@@ -111,11 +111,12 @@ export const meantSetting = (given: string, settings: ReadonlyArray<string>): st
   const keysOf = (of: string) => settings.filter((name) => split(name)[0] === of).map((name) => split(name)[1])
   const say = (to: string, k: string) => ` Did you mean ${to ? `${to}.${k}` : k}?`
   if (sections.includes(section)) {
+    // The right key, in the wrong place: `docker` or `repo` at the top level is `sandbox.docker` or `sandbox.repo`.
+    const elsewhere = keysOf(section).includes(key) ? [] : sections.filter((other) => other !== section && keysOf(other).includes(key))
+    if (elsewhere.length === 1) return say(elsewhere[0]!, key)
     const close = nearest(key, keysOf(section))
     if (close) return say(section, close)
-    // The right key, in the wrong place: `repo` at the top level is `sandbox.repo`.
-    const elsewhere = sections.filter((other) => keysOf(other).includes(key))
-    return elsewhere.length === 1 ? say(elsewhere[0]!, key) : ""
+    return ""
   }
   const to = nearest(section, sections.filter(Boolean))
   if (to === undefined) return ""
@@ -126,10 +127,74 @@ export const meantSetting = (given: string, settings: ReadonlyArray<string>): st
 /** What a repo's panes table may hold: `[repo.<name>] panes`. */
 const REPO_KEYS = ["panes"]
 
+/** Whether one entry in `locked` names a setting or section sbx knows; returns a message when not. */
+export const lockedPatternProblem = (raw: string): string | undefined => {
+  const pattern = raw.trim()
+  if (!pattern) return 'locked cannot contain an empty string (write "section.key", "section.*", or "*")'
+  if (pattern === "*") return undefined
+  const sections = Object.keys(DEFAULTS)
+  if (pattern.endsWith(".*")) {
+    const section = pattern.slice(0, -2)
+    if (!sections.includes(section)) {
+      const close = nearest(section, sections)
+      return `"${raw}" in locked names [${section}], which is not a section sbx knows.${close ? ` Did you mean ${close}.*?` : ""}`
+    }
+    return undefined
+  }
+  if (!pattern.includes(".")) {
+    if (pattern === "provider") return undefined
+    if (pattern === "locked") return '"locked" is always non-overridable and does not need to be listed in locked'
+    if (pattern === "extends") return '"extends" chooses which profile of a person\'s own a repo builds on and cannot be locked'
+    if (pattern === "shared") return '"shared" is no longer a setting (a profile is shared when it has [state])'
+    if (sections.includes(pattern)) {
+      const homes = sections.filter((name) => pattern in DEFAULTS[name]!)
+      return homes.length === 1
+        ? `write "${pattern}.*" to lock all of [${pattern}], or "${homes[0]}.${pattern}" for that setting`
+        : `write "${pattern}.*" to lock every setting in [${pattern}]`
+    }
+    return `"${raw}" in locked is not a setting sbx knows.${meantSetting(pattern, SETTABLE)}`
+  }
+  const canonical = todaysName(pattern)
+  const dot = canonical.indexOf(".")
+  const section = canonical.slice(0, dot)
+  const key = canonical.slice(dot + 1)
+  if (section === "repo") {
+    if (!key) return `write "repo.*" to lock every repo's panes, or "repo.<name>" for one repo`
+    if (key.endsWith(".panes") && key.length > 6) {
+      const repoName = key.slice(0, -6)
+      return `write "repo.${repoName}" to lock [repo.${repoName}], or "repo.*" for every repo`
+    }
+    if (/^[\w.-]+$/.test(key)) return undefined
+    return `"${raw}" in locked is not a valid repo name`
+  }
+  if (isSetting(section, key)) return undefined
+  if (canonical.startsWith("mcp.servers.")) return `write "mcp.servers" to lock [mcp.servers], or "mcp.*" for all of [mcp]`
+  if (canonical.startsWith("opencode.providers.")) return `write "opencode.providers" to lock [opencode.providers], or "opencode.*" for all of [opencode]`
+  if (canonical.startsWith("preview.repo.")) return `write "preview.repo" to lock [preview.repo], or "preview.*" for all of [preview]`
+  return `"${raw}" in locked is not a setting sbx knows.${meantSetting(canonical, SETTABLE)}`
+}
+
+/** Validate a `locked` setting value, returning error/warning items for `sbx config check`. */
+export const lockedProblems = (value: unknown, at: string): Array<{ readonly level: "error" | "warning"; readonly message: string }> => {
+  if (!Array.isArray(value) || value.some((one) => typeof one !== "string")) {
+    return [{ level: "error", message: `${at}: locked must be a list of setting names (such as ["aws.bedrock", "models.*"]), not ${JSON.stringify(value)}` }]
+  }
+  const out: Array<{ readonly level: "error" | "warning"; readonly message: string }> = []
+  for (const raw of value) {
+    const problem = lockedPatternProblem(raw)
+    if (problem) out.push({ level: raw.trim() ? "warning" : "error", message: `${at}: ${problem}` })
+  }
+  return out
+}
+
 /** The settings of one profile's (or the defaults') table that sbx does not know. */
-const unknownIn = (table: Table, at: string, add: (setting: string, message: string) => void) => {
+const unknownIn = (table: Table, at: string, add: (setting: string, message: string, level?: "error" | "warning") => void) => {
   const sections = Object.keys(DEFAULTS)
   for (const [section, value] of Object.entries(table)) {
+    if (section === "locked") {
+      for (const problem of lockedProblems(value, at)) add("locked", problem.message, problem.level)
+      continue
+    }
     if (!isTable(value)) {
       if (!(section in PROFILE_KEYS)) {
         // A key of some section, written one level too high: say where it goes.
@@ -192,7 +257,7 @@ export const unknownSettings = (file: ConfigFile, text: string): ConfigProblem[]
       continue
     }
     // Under today's names: a setting written by a name it had before still works (core/toml.ts).
-    unknownIn(renamed(table), at, (setting, message) => problems.push({ level: "warning", file: file.path, ...(profile ? { profile } : {}), setting, message }))
+    unknownIn(renamed(table), at, (setting, message, level = "warning") => problems.push({ level, file: file.path, ...(profile ? { profile } : {}), setting, message }))
   }
   return problems
 }

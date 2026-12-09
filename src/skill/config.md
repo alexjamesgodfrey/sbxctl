@@ -194,6 +194,13 @@ that profile, in their own `config.toml`, never the repo's file. In a **shared**
 only what touches the person's own machine can be set that way: {{machine_only}}. The rest is
 the repo's: change `.sbxctl/config.toml` in the repo, as a change to the repo like any other.
 
+A profile's config (or `[defaults]`) can also lock settings with `locked = ["aws.bedrock", "models.*"]`
+so personal settings cannot overwrite them, whether in a person's own `config.toml` or through a
+control plane: `sbx profile settings NAME --json` marks those entries `locked: true` (and
+`changeable: false` for a person). `"section.*"` locks every setting in `[section]`, and `"*"`
+locks every setting. `[defaults]` and `[profiles.NAME]` add together: a profile can add locked
+settings, never unlock what `[defaults]` locked.
+
 ## When a change takes effect
 
 - On the next command: everything read on the broker host (which profile is the default, `rex.app`,
@@ -389,10 +396,11 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   `sbx profile set` changes the team's settings for everyone, with no file edited: do that only
   when the person asks for a change for the team, and say that it is everyone's.
   `sbx profile settings NAME --json` shows such a value with `from: "team (control plane)"`, and
-  `sbx profile history NAME` lists every such change. `[auth]`, `[state]`, `[secrets]`, `[cron]`,
+  `sbx profile history NAME` lists every such change. `locked`, `[auth]`, `[state]`, `[secrets]`, `[cron]`,
   `[knowledge]`, `[control]`, the provider's credentials and the names of provider secrets are not
-  changed this way: only in the control plane's config file. Nor is `control.sandbox_url` changed
-  this way. The databases of telemetry and of a `"sql"` sessions store (`SBX_TELEMETRY_DATABASE_URL`,
+  changed this way: only in the control plane's config file (for a profile made on the control
+  plane, an admin may set `locked`). Nor is `control.sandbox_url` changed this way. The databases
+  of telemetry and of a `"sql"` sessions store (`SBX_TELEMETRY_DATABASE_URL`,
   `SBX_SESSIONS_DATABASE_URL`, or `_FILE` for either) are set on the control plane host itself, never
   in `config.toml` or inside sandboxes.
 - **Profiles and people made on a control plane.** `sbx profile add NAME --control` makes a
@@ -410,7 +418,8 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
 ## Every setting
 
 At a profile's top level: `extends` (in a repo's config only: the profile of the person's own
-that it builds on) and `provider` (`"modal"`, `"exe"` or `"nitro"`). `shared` is no longer used:
-a profile is shared when it has a `[state]` provider.
+that it builds on), `provider` (`"modal"`, `"exe"` or `"nitro"`), and `locked` (a list of
+settings or `"section.*"` / `"*"` that personal settings cannot overwrite). `shared` is no
+longer used: a profile is shared when it has a `[state]` provider.
 
 {{settings}}

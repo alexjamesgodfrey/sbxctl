@@ -50,6 +50,7 @@ const FILE_ONLY_KEYS = new Set([
 
 /** Why `setting` stays in the file, or undefined when an admin may change it on the control plane. */
 export const teamFileOnly = (setting: string): string | undefined => {
+  if (setting === "locked") return "it says which settings personal settings may not overwrite"
   const [section] = setting.split(".")
   if (FILE_ONLY_SECTIONS.has(section!)) return `[${section}] is how people sign in, where things are kept, or which credentials are used`
   if (FILE_ONLY_KEYS.has(setting)) return "it names credentials or a secret, or where one is sent"
@@ -61,16 +62,22 @@ export const teamFileOnly = (setting: string): string | undefined => {
  * own, or (an admin's, for a setting that is not each person's own, or with --team) the team's.
  * `refused` says why neither, for the person.
  */
-export const settingLayer = (setting: string, given: { readonly admin: boolean; readonly team: boolean; readonly personOnly: ReadonlyArray<string>; readonly profile: string }): { layer: "person" | "team" } | { refused: string } => {
+export const settingLayer = (setting: string, given: { readonly admin: boolean; readonly team: boolean; readonly personOnly: ReadonlyArray<string>; readonly profile: string; readonly locked?: boolean }): { layer: "person" | "team" } | { refused: string } => {
   const own = given.personOnly.includes(setting)
   if (own && !given.team) return { layer: "person" }
   if (!given.admin) {
-    return given.team
-      ? { refused: `only an admin of ${given.profile} changes the team's settings (whoever runs its control plane names them, [auth] admins)` }
-      : { refused: `${setting} is the team's, in ${given.profile}'s config: only that, or an admin, changes it. Yours to change here: ${given.personOnly.join(", ")}` }
+    if (given.team) return { refused: `only an admin of ${given.profile} changes the team's settings (whoever runs its control plane names them, [auth] admins)` }
+    const yours = given.personOnly.length ? ` Yours to change here: ${given.personOnly.join(", ")}` : ""
+    if (given.locked) {
+      return { refused: `${setting} is locked in ${given.profile}'s config: personal settings may not overwrite it (only ${teamFileOnly(setting) ? `${given.profile}'s config file` : "that, or an admin,"} changes it).${yours}` }
+    }
+    return { refused: `${setting} is the team's, in ${given.profile}'s config: only that, or an admin, changes it.${yours}` }
   }
   const why = teamFileOnly(setting)
-  if (why) return { refused: `${setting} is changed only in ${given.profile}'s config file on the control plane, not from a sign-in: ${why}, so a change here could lock people out or send a secret elsewhere` }
+  if (why) {
+    if (setting === "locked") return { refused: `${setting} is changed only in ${given.profile}'s config file on the control plane, not from a sign-in: ${why}` }
+    return { refused: `${setting} is changed only in ${given.profile}'s config file on the control plane, not from a sign-in: ${why}, so a change here could lock people out or send a secret elsewhere` }
+  }
   if (setting.split(".").length > 2) return { refused: `${setting} is a table inside a table: the team's settings here take SECTION.KEY, so change it in ${given.profile}'s config file` }
   return { layer: "team" }
 }

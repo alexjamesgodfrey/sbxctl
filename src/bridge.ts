@@ -457,6 +457,7 @@ export const runBridge = async (): Promise<number> => {
           ...(providersOf(p).length > 1 ? { providers: providersOf(p).map((one) => ({ name: one.name, description: one.description })) } : {}),
           plugins: p.plugins.map((x) => `${x.id} (${x.kind})`),
           settings: p.settings,
+          ...(p.locked?.length ? { locked: p.locked } : {}),
           ...(p.ignored?.length ? { ignoredOfYours: p.ignored } : {}),
         }
       }

@@ -241,6 +241,7 @@ export const PROFILE_KEYS: Readonly<Record<string, string>> = {
   shared: "no longer used: a profile is shared when it has a state provider, [state] provider. true without one is refused, with what to write instead",
   extends: "in a repo's config only: the profile of your own that it builds on, which holds the accounts",
   provider: "\"modal\", \"exe\" or \"nitro\", for a profile that has settings for more than one: which a new sandbox is made on unless another is asked for (`sbx up NAME --provider nitro`). A sandbox stays on the one it was made on",
+  locked: 'settings that personal settings may not overwrite: ["section.key", "section.*", "*"]. Additive from [defaults] to [profiles.NAME]; on a control plane only the config file changes it (or an admin, for a profile made there)',
 }
 
 /** At the top of the file. */

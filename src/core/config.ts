@@ -61,6 +61,8 @@ export interface ProfileConfig {
   /** Your own settings for it that were left out ("section.key"): in a shared repo profile,
    * everything but what only touches your machine. */
   readonly ignored?: ReadonlyArray<string>
+  /** Settings that personal settings may not overwrite ("section.key", "section.*", "*"). */
+  readonly locked?: ReadonlyArray<string>
 }
 
 /** A profile's settings, each with where its value comes from (`sbx profile settings`). */
@@ -70,10 +72,12 @@ export interface ProfileSettings {
   readonly shared: boolean
   /** Your own settings that are left out ("section.key"). */
   readonly ignored: ReadonlyArray<string>
+  /** Settings that personal settings may not overwrite ("section.key", "section.*", "*"). */
+  readonly locked?: ReadonlyArray<string>
   readonly sections: ReadonlyArray<{
     /** "" for the profile's top level (shared, extends). */
     readonly name: string
-    readonly entries: ReadonlyArray<{ readonly key: string; readonly value: unknown; readonly from: string; readonly changeable: boolean }>
+    readonly entries: ReadonlyArray<{ readonly key: string; readonly value: unknown; readonly from: string; readonly changeable: boolean; readonly locked?: boolean }>
   }>
 }
 
@@ -195,6 +199,8 @@ export interface Origin {
   readonly baseName?: string
   /** Your own settings that were left out. */
   readonly ignored?: ReadonlyArray<string>
+  /** Settings that personal settings may not overwrite. */
+  readonly locked?: ReadonlyArray<string>
 }
 
 const checkedPanes = (refuse: (message: string) => never, panes: Panes, what = "") => {
@@ -331,6 +337,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
     source: origin.source ?? "",
     ...(origin.repo ? { repo: origin.repo } : {}),
     ...(origin.ignored?.length ? { ignored: origin.ignored } : {}),
+    ...(origin.locked?.length ? { locked: origin.locked } : {}),
     settings: {
       cpu: pick("cpu") ?? from("cpu") ?? 4,
       memoryMiB: pick("memoryMiB") ?? from("memoryMiB") ?? 8192,

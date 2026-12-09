@@ -7,7 +7,7 @@ import { parse } from "smol-toml"
 import { parseArgs } from "node:util"
 import { Cause, Effect, Exit } from "effect"
 import { COMMANDS, commandLine, rowsFor } from "./commands.ts"
-import { checkConfig, configPaths, meant, meantSetting } from "./core/check.ts"
+import { checkConfig, configPaths, lockedProblems, meant, meantSetting } from "./core/check.ts"
 import { loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type ProfileConfig, type Root } from "./core/config.ts"
 import { makeEngine, type Engine, type WakeOutcome, type WakeRun } from "./core/engine.ts"
 import { CONFIG_DIR, duration, repoUrl, say } from "./core/host.ts"
@@ -17,10 +17,10 @@ import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
 import { profilesOf, sandboxReport, wakeReport, type ProfileInfo } from "./core/report.ts"
 import { served } from "./core/served.ts"
-import { writePersonSetting } from "./core/person-settings.ts"
+import { readPersonSettings, writePersonSetting } from "./core/person-settings.ts"
 import { readTeamLog, readTeamSettings, settingLayer, withTeamValue, writeTeamSetting } from "./core/team-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
-import { earlierNames, MACHINE_ONLY, ownSecretValue, PERSON_ONLY, profileWithTeam, todaysName, withAwsProfile, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
+import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, PERSON_ONLY, profileWithTeam, todaysName, withAwsProfile, withDefault, withImported, withoutProfile, withSetting } from "./core/toml.ts"
 import { me, releaseHeld } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
 import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
@@ -805,6 +805,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
               profile: p.name, source: p.source, ...(p.base === p.name ? {} : { builtOn: p.base }), shared: p.shared, ...(p.state ? { state: p.state.description } : {}), dir: p.dir,
               provider: p.provider.description, ...(p.provider.credentials ? { credentials: p.provider.credentials } : {}),
               ...(providersOf(p).length > 1 ? { providers: providersOf(p).map((one) => ({ name: one.name, description: one.description })) } : {}), plugins: p.plugins.map((x) => `${x.id} (${x.kind})`), settings: p.settings,
+              ...(p.locked?.length ? { locked: p.locked } : {}),
               ...(p.ignored?.length ? { ignoredOfYours: p.ignored } : {}),
             },
             null,
@@ -826,11 +827,13 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           // asked ("yours", "team"), or null when it is not theirs to change; and `admin`.
           const admin = served() && process.env.SBX_PERSON_ADMIN === "1"
           const madeThere = served() && (await import("./control/manage.ts")).isStoredSet(root, name)
+          const locked = settings.locked ?? []
+          const personAllowed = PERSON_ONLY.filter((k) => !isLocked(k, locked))
           const scope = (setting: string, changeable: boolean) => {
             if (!changeable) return null
             // A profile made on the control plane: a change by its maker or an admin is the profile's own.
-            if (madeThere && !PERSON_ONLY.includes(setting)) return "profile"
-            const layer = settingLayer(setting, { admin, team: false, personOnly: PERSON_ONLY, profile: name })
+            if (madeThere && !personAllowed.includes(setting)) return "profile"
+            const layer = settingLayer(setting, { admin, team: false, personOnly: personAllowed, profile: name, locked: isLocked(setting, locked) })
             return "layer" in layer ? (layer.layer === "person" ? "yours" : "team") : null
           }
           // `setting`: the name `profile set` takes, so that one can be found by it.
@@ -858,11 +861,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           const wide = Math.max(...section.entries.map((e) => e.key.length + shown(e.value).length + 3), 20)
           for (const entry of section.entries) {
             const text = `${entry.key} = ${shown(entry.value)}`
-            console.log(`  ${entry.changeable ? "*" : " "} ${text.padEnd(wide)}  ${entry.from}${isSetting(section.name, entry.key) ? "" : "  (not a setting sbx knows: ignored)"}`)
+            const note = !isSetting(section.name, entry.key) ? "  (not a setting sbx knows: ignored)" : entry.locked ? "  (locked)" : ""
+            console.log(`  ${entry.changeable ? "*" : " "} ${text.padEnd(wide)}  ${entry.from}${note}`)
           }
         }
         if (settings.ignored.length) {
-          console.log(`\nyours, ignored here (a shared profile's sandboxes are everyone's; the repo decides): ${settings.ignored.join(", ")}`)
+          const why = !settings.locked?.length
+            ? "a shared profile's sandboxes are everyone's; the repo decides"
+            : settings.shared
+              ? "a shared profile's sandboxes are everyone's, or locked in the config"
+              : `locked in ${settings.repo ? "the repo's" : "this"} config`
+          console.log(`\nyours, ignored here (${why}): ${settings.ignored.join(", ")}`)
         }
         return 0
       }
@@ -903,8 +912,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           throw fail(`there is no setting ${key}.${nested || meantSetting(key, SETTABLE)} \`${prog} profile settings ${name}\` lists them`)
         }
         // Only for `set`: `unset` only ever takes something out of your own file.
-        if (action === "set" && settings.repo && settings.shared && !MACHINE_ONLY.includes(key)) {
-          throw fail(`${key} shapes ${name}'s sandboxes, which are everyone's: only the repo's config changes it. Yours to change: ${MACHINE_ONLY.join(", ")}`)
+        const locked = settings.locked ?? []
+        if (action === "set" && settings.repo) {
+          if (key === "locked") throw fail(`locked is ${name}'s repo config to say, not yours: change it in ${settings.source}`)
+          if (isLocked(key, locked)) throw fail(`${key} is locked in ${name}'s config (${settings.source}): personal settings may not overwrite it`)
+          if (settings.shared && !MACHINE_ONLY.includes(key)) {
+            const allowed = MACHINE_ONLY.filter((k) => !isLocked(k, locked))
+            throw fail(`${key} shapes ${name}'s sandboxes, which are everyone's: only the repo's config changes it.${allowed.length ? ` Yours to change: ${allowed.join(", ")}` : ""}`)
+          }
         }
         // A TOML value as given (false, 16384, "x"), else the text as a string.
         let literal: string | undefined
@@ -915,16 +930,37 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           } catch {
             literal = JSON.stringify(value)
           }
+          if (key === "locked") {
+            const problems = lockedProblems((parse(`v = ${literal}`) as { v: unknown }).v, `profiles.${name}`)
+            if (problems.length) throw fail(problems[0]!.message)
+          }
         }
         if (given.values.team && !served()) throw fail(`--team is for a profile used through its control plane, which keeps the team's settings: ${name}'s are in ${settings.source}, \`${prog} profile set ${name} ${key} ...\` without --team changes that`)
+        const admin = process.env.SBX_PERSON_ADMIN === "1"
+        const personAllowed = PERSON_ONLY.filter((k) => !isLocked(k, locked))
+        // Allow clearing a stale personal setting on a control plane even after it became locked.
+        if (served() && action === "unset" && !given.values.team && !admin && !personAllowed.includes(key) && PERSON_ONLY.includes(key)) {
+          const state = root.profile(name).state
+          if (state) {
+            const existing = await readPersonSettings(state, name, process.env.SBX_USER!)
+            const dot = key.indexOf(".")
+            const [sec, sub] = dot < 0 ? ["", key] : [key.slice(0, dot), key.slice(dot + 1)]
+            if (sec && existing[sec]?.[sub] !== undefined) {
+              await writePersonSetting(state, name, process.env.SBX_USER!, key, undefined)
+              say(`${name}: ${key} unset (yours, kept by the control plane)`)
+              if (json) printJson({ profile: name, setting: key, value: null, changed: true, kept: "control plane" })
+              return 0
+            }
+          }
+        }
         // On a control plane, an admin changes the team's settings: kept there for everyone, with no
         // file changed. A setting that is a person's own is the team's only with --team.
         // A profile made on the control plane, changed by its maker or an admin: the profile itself.
-        if (served() && !(PERSON_ONLY.includes(key) && !given.values.team)) {
+        if (served() && !(personAllowed.includes(key) && !given.values.team)) {
           const manage = await import("./control/manage.ts")
           if (manage.isStoredSet(root, name)) return manage.setStoredServed(root, name, key, literal === undefined ? undefined : manage.valueOf(literal), json)
         }
-        const layer = served() ? settingLayer(key, { admin: process.env.SBX_PERSON_ADMIN === "1", team: given.values.team ?? false, personOnly: PERSON_ONLY, profile: name }) : undefined
+        const layer = served() ? settingLayer(key, { admin, team: given.values.team ?? false, personOnly: personAllowed, profile: name, locked: isLocked(key, locked) }) : undefined
         if (layer && "refused" in layer) throw fail(layer.refused)
         if (layer?.layer === "team") {
           const state = root.profile(name).state
@@ -1562,7 +1598,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         list(other.findings)
       }
       if (profile.ignored?.length) {
-        console.log(`  --   yours, ignored here (a shared profile's sandboxes are everyone's): ${profile.ignored.join(", ")}`)
+        const why = !profile.locked?.length
+          ? "a shared profile's sandboxes are everyone's"
+          : profile.shared
+            ? "a shared profile's sandboxes are everyone's, or locked in its config"
+            : "locked in its config"
+        console.log(`  --   yours, ignored here (${why}): ${profile.ignored.join(", ")}`)
       }
       const unready = elsewhere.filter((other) => !other.ready).map((other) => `--provider ${other.name}`)
       console.log(!ready ? "\nnot ready: fix the items above" : unready.length ? `\nready, but not with ${unready.join(" or ")}: fix the items under it` : "\nready")

@@ -602,7 +602,7 @@ sbx config check --json                          # after any change: is everythi
 ```
 
 `profile settings --json` prints `{ profile, shared, source, sections: [{ name, entries: [...] }] }`:
-the settings are the `entries` of each section. Each entry's `setting` is the name `profile set` takes
+the settings are the `entries` of each section (any entry locked against personal overrides also has `locked: true`). Each entry's `setting` is the name `profile set` takes
 (`sandbox.memory`), and `about` says what it is for and in which unit. `profile set` writes to
 the person's `config.toml`, keeps the rest of the file as it was, and leaves a dated copy of the
 old file beside it. A profile that is defined in code (`sbxctl.config.ts`) has neither, and `profile settings` and `profile set` are refused for it:
@@ -655,12 +655,12 @@ signs in: after the person's `sbx login https://sbx.example.com`, its profiles a
 
 - `sbx profile settings NAME --json` is answered by the control plane: `from` is `team` for what
   the team's config says and `yours` for the person's own, and `changeable` is true only for what
-  is theirs to change (their model proxy, their apps, `git.name`, `git.email`).
+  is theirs to change (their model proxy, their apps, `git.name`, `git.email`, when not `locked`).
 - `sbx profile set NAME SECTION.KEY VALUE` and `unset` change the person's own setting on the
   control plane (`--json`: `{ profile, setting, value, changed, kept: "control plane" }`), so it
-  follows them to every machine and app. Anything else is the team's config, and is refused,
-  except in a profile made on the control plane by the person, which is theirs to change
-  (`layer: "profile"`, for everyone who uses it).
+  follows them to every machine and app. Anything else (including any setting in `locked`) is
+  refused, except in a profile made on the control plane by the person, which is theirs to change
+  (`layer: "profile"`, for everyone who uses it; only an admin changes `locked` or locked fields).
 
 ### Make a profile on a control plane
 

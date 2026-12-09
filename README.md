@@ -382,7 +382,17 @@ everyone's, and whoever wakes one makes it from their configuration. Those setti
 | `git.name`, `git.email` | your commit author |
 
 Anything else of yours for a shared profile is ignored, and `sbx doctor` and `sbx profile show` say
-which. In a profile that isn't shared, all of yours win.
+which. In a profile that isn't shared, all of yours win — unless the repo or team config locks a
+setting with `locked = [...]`:
+
+```toml
+[profiles.app]
+locked = ["aws.bedrock", "models.*"]   # or ["*"] to lock every setting; additive from [defaults]
+```
+
+Anything listed in `locked` (`"section.key"`, `"section.*"`, or `"*"`) cannot be overwritten by
+personal settings in your own `config.toml` or through a control plane (`sbx profile set` refuses
+it, and existing overrides are ignored and noted by `sbx doctor` and `sbx profile settings`).
 
 To see and change them without opening the file:
 

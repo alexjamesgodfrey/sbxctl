@@ -320,6 +320,44 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
   "knowledge.path", "knowledge.aws_profile", "knowledge.person",
 ]
 
+/** Combine `locked` lists across layers: `[defaults]` and `[profiles.<name>]` are additive. */
+export const mergeLocked = (a: unknown, b: unknown): unknown => {
+  if (a === undefined) return b
+  if (b === undefined) return a
+  if (Array.isArray(a) && Array.isArray(b)) return [...new Set([...a, ...b])]
+  return Array.isArray(a) ? b : a
+}
+
+/** Validate and normalize a `locked` setting list. */
+export const checkedLocked = (refuse: (message: string) => never, value: unknown): string[] => {
+  if (value === undefined) return []
+  if (!Array.isArray(value) || value.some((one) => typeof one !== "string" || !one.trim())) {
+    refuse(`locked must be a list of setting names (such as ["aws.bedrock", "models.*"]), not ${JSON.stringify(value)}`)
+  }
+  const normalized: string[] = []
+  for (const raw of value) {
+    const trimmed = raw.trim()
+    const item = trimmed === "*" || trimmed.endsWith(".*") ? trimmed : todaysName(trimmed)
+    if (!normalized.includes(item)) normalized.push(item)
+  }
+  return normalized
+}
+
+/** Whether `setting` ("section.key", or top-level key) matches any rule in `locked`. */
+export const isLocked = (setting: string, rules: ReadonlyArray<string>): boolean => {
+  if (!rules.length || setting === "locked" || setting === "extends") return false
+  const canonical = todaysName(setting)
+  const dot = canonical.indexOf(".")
+  const section = dot < 0 ? undefined : canonical.slice(0, dot)
+  return rules.some((raw) => {
+    const rule = raw.trim()
+    if (!rule) return false
+    if (rule === "*") return true
+    if (section !== undefined && rule === `${section}.*`) return true
+    return todaysName(rule) === canonical
+  })
+}
+
 /**
  * What a person says once, for every profile, at the top of their own `config.toml`:
  * `aws_profile`, the profile of the aws CLI on this machine that sbx signs in to AWS with. It is
@@ -328,6 +366,8 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
  */
 export interface Yours {
   readonly awsProfile?: string
+  /** True when `awsProfile` comes from a person's own config layered onto a repo's. */
+  readonly personal?: boolean
 }
 
 /** The settings of a profile that name an AWS sign-in on this machine: `aws_profile` is each one's default. */
@@ -342,14 +382,15 @@ const yoursOf = (file: Section | undefined, path: string): Yours => {
 }
 
 /** `aws_profile` as the layer of settings it stands for, under the profiles' own (for `sbx profile settings`). */
-const yoursLayer = (yours: Yours): Layer[] => {
+const yoursLayer = (yours: Yours, locked: ReadonlyArray<string> = []): Layer[] => {
   if (!yours.awsProfile) return []
   const data: Section = {}
   for (const key of YOUR_AWS_SIGN_IN) {
+    if (yours.personal && isLocked(key, locked)) continue
     const [section, name] = key.split(".") as [string, string]
     ;(data[section] ??= {})[name] = yours.awsProfile
   }
-  return [{ from: "your aws_profile", data }]
+  return Object.keys(data).length ? [{ from: "your aws_profile", data }] : []
 }
 
 /**
@@ -405,22 +446,32 @@ const sharedIn = (own: Section | undefined, defaults: Section | undefined): bool
 const keysOf = (data: Section): string[] =>
   Object.entries(data).flatMap(([section, value]) => (isTable(value) ? Object.keys(value).map((key) => `${section}.${key}`) : [section]))
 
-/** Only what your own config may change in a shared repo profile; and what was left out. */
-const machineOnly = (mine: Section, allowed: ReadonlyArray<string> = MACHINE_ONLY): { kept: Section; ignored: string[] } => {
+/** Only what a person's own config may change (respecting `allowed` and `locked`); and what was left out. */
+const filterPersonal = (
+  mine: Section,
+  options: { readonly allowed?: ReadonlyArray<string>; readonly locked: ReadonlyArray<string>; readonly keepExtends?: boolean },
+): { kept: Section; ignored: string[] } => {
   const kept: Section = {}
   const ignored: string[] = []
   for (const [section, value] of Object.entries(mine)) {
     if (section === "extends") {
-      kept.extends = value
+      if (options.keepExtends) kept.extends = value
+      else ignored.push(section)
       continue
     }
-    if (!isTable(value)) {
+    if (section === "locked") {
       ignored.push(section)
       continue
     }
+    if (!isTable(value)) {
+      if ((!options.allowed || options.allowed.includes(section)) && !isLocked(section, options.locked)) kept[section] = value
+      else ignored.push(section)
+      continue
+    }
     for (const [key, setting] of Object.entries(value)) {
-      if (allowed.includes(`${section}.${key}`)) (kept[section] ??= {})[key] = setting
-      else ignored.push(`${section}.${key}`)
+      const full = `${section}.${key}`
+      if ((!options.allowed || options.allowed.includes(full)) && !isLocked(full, options.locked)) (kept[section] ??= {})[key] = setting
+      else ignored.push(full)
     }
   }
   return { kept, ignored }
@@ -429,6 +480,10 @@ const machineOnly = (mine: Section, allowed: ReadonlyArray<string> = MACHINE_ONL
 /** Each setting as the layers leave it, with the layer it comes from. */
 const describe = (layers: ReadonlyArray<Layer>, changeable: (key: string) => boolean, more: Omit<ProfileSettings, "sections">): ProfileSettings => {
   const merged = layers.map((layer) => layer.data).reduce(merge, {}) as Section
+  const lockedCombined = layers.reduce<unknown>((acc, layer) => mergeLocked(acc, layer.data.locked), undefined)
+  const locked = more.locked ?? []
+  if (locked.length) merged.locked = [...locked]
+  else if (lockedCombined !== undefined) merged.locked = lockedCombined
   const fromOf = (section: string, key?: string) => {
     for (let i = layers.length - 1; i >= 0; i--) {
       const data = layers[i]!.data
@@ -439,10 +494,30 @@ const describe = (layers: ReadonlyArray<Layer>, changeable: (key: string) => boo
   }
   const sections: Array<ProfileSettings["sections"][number]> = []
   const top = Object.entries(merged).filter(([, value]) => !isTable(value))
-  if (top.length) sections.push({ name: "", entries: top.map(([key, value]) => ({ key, value, from: fromOf(key), changeable: changeable(key) })) })
+  if (top.length) {
+    sections.push({
+      name: "",
+      entries: top.map(([key, value]) => ({
+        key,
+        value,
+        from: fromOf(key),
+        changeable: changeable(key),
+        ...(isLocked(key, locked) ? { locked: true } : {}),
+      })),
+    })
+  }
   for (const [name, value] of Object.entries(merged)) {
     if (!isTable(value)) continue
-    sections.push({ name, entries: Object.entries(value).map(([key, v]) => ({ key, value: v, from: fromOf(name, key), changeable: changeable(`${name}.${key}`) })) })
+    sections.push({
+      name,
+      entries: Object.entries(value).map(([key, v]) => ({
+        key,
+        value: v,
+        from: fromOf(name, key),
+        changeable: changeable(`${name}.${key}`),
+        ...(isLocked(`${name}.${key}`, locked) ? { locked: true } : {}),
+      })),
+    })
   }
   return { sections, ...more }
 }
@@ -454,16 +529,24 @@ const merge = (base: Section, over: Section): Section => {
 }
 
 /** One profile's sections, layered. */
-export const layered = (file: Section, name: string): Record<string, Section> =>
-  merge(merge(DEFAULTS, renamed(file.defaults ?? {})), renamed(file.profiles?.[name] ?? {})) as Record<string, Section>
+export const layered = (file: Section, name: string): Record<string, Section> => {
+  const defaults = renamed(file.defaults ?? {})
+  const own = renamed(file.profiles?.[name] ?? {})
+  const out = merge(merge(DEFAULTS, defaults), own) as Record<string, Section>
+  const locked = mergeLocked(defaults.locked, own.locked)
+  if (locked !== undefined) out.locked = locked as Section
+  return out
+}
 
 /** The plugins and settings a profile's sections stand for. */
 export const profileInput = (name: string, c: Record<string, Section>, yours: Yours = {}): ProfileInput => {
   const refuse = (message: string): never => {
     throw new SbxError({ message: `profile ${name}: ${message}` })
   }
+  const locked = checkedLocked(refuse, c.locked)
   /** The AWS sign-in on this machine for one part of the profile: the one it names, else the person's for every profile. */
-  const awsProfile = (own: unknown): string => (typeof own === "string" && own ? own : (yours.awsProfile ?? ""))
+  const awsProfile = (own: unknown, setting: string): string =>
+    typeof own === "string" && own ? own : yours.personal && isLocked(setting, locked) ? "" : (yours.awsProfile ?? "")
   /** A plugin that refuses its options says so as an error of the profile's section. */
   const checked = <A>(section: string, make: () => A): A => {
     try {
@@ -497,7 +580,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   const secretProvider = (): SecretProvider =>
     from.provider === "1password"
       ? onePassword({ ...(from.vault ? { vault: from.vault } : {}), ...(from.account ? { account: from.account } : {}), keepHours: from.keep_hours })
-      : awsSecrets({ region: from.region, ...(awsProfile(from.profile) ? { profile: awsProfile(from.profile) } : {}) })
+      : awsSecrets({ region: from.region, ...(awsProfile(from.profile, "secrets.profile") ? { profile: awsProfile(from.profile, "secrets.profile") } : {}) })
   if (x.llm !== "" && typeof x.llm !== "boolean") refuse(`[exe] llm is true, false or "" (leave the account as it is), not ${JSON.stringify(x.llm)}`)
   const tailnet = c.tailscale!.enabled === true
   const sshOn = c.ssh!.enabled === true
@@ -517,7 +600,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     }
     madeStore =
       k.backend === "s3"
-        ? s3Store({ bucket: String(k.bucket ?? ""), region: String(k.region || "us-west-2"), ...(awsProfile(k.aws_profile) ? { profile: awsProfile(k.aws_profile) } : {}) })
+        ? s3Store({ bucket: String(k.bucket ?? ""), region: String(k.region || "us-west-2"), ...(awsProfile(k.aws_profile, "knowledge.aws_profile") ? { profile: awsProfile(k.aws_profile, "knowledge.aws_profile") } : {}) })
         : k.backend === "modal"
           ? (() => {
               if (!hasModal) throw new Error(`backend = "modal" keeps its volume in the Modal workspace of [modal], which this profile has no credentials for: [profiles.${name}.modal] profile = "..." or secret = "..."`)
@@ -560,7 +643,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   if (st.provider === "cloudflare" && !st.secret) refuse(`[state] provider = "cloudflare" needs its API token: secret = "<a secret of the profile's secret provider, [secrets], with the field api_token>"`)
   /** The aws sign-in is the secret provider's, unless the state provider says another. */
   const fromAws = from.provider === "aws"
-  const stateProfile = awsProfile(st.profile || (fromAws ? from.profile : ""))
+  const stateProfile = awsProfile(st.profile || (fromAws ? from.profile : ""), "state.profile")
   const state =
     st.provider === "aws"
       ? awsState({ table: st.table, region: st.region || (fromAws ? from.region : "") || "us-west-2", ...(stateProfile ? { profile: stateProfile } : {}) })
@@ -650,7 +733,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
       checked("[nitro]", () =>
         nitro({
           ...(n.region ? { region: n.region } : {}),
-          ...(awsProfile(n.aws_profile) ? { awsProfile: awsProfile(n.aws_profile) } : {}),
+          ...(awsProfile(n.aws_profile, "nitro.aws_profile") ? { awsProfile: awsProfile(n.aws_profile, "nitro.aws_profile") } : {}),
           app: n.app,
           cluster: n.cluster,
           ...(n.namespace ? { namespace: n.namespace } : {}),
@@ -952,18 +1035,30 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
       // On a control plane: the team's settings it keeps over the file's, then the person's own
       // on top, what is theirs to change.
       const team = withTeam(file, name, servedTeamSettings(name), path)
-      const person = personLayer(name)
+      const locked = checkedLocked((message) => {
+        throw new SbxError({ message: `profile ${name}: ${message}` })
+      }, team.locked)
+      const person = personLayer(name, locked)
       const sections = person ? (merge(team, person.kept) as Record<string, Section>) : team
-      return resolveProfile(name, profileInput(name, sections, yours), {}, { source: sourceOf(name), ...(person?.ignored.length ? { ignored: person.ignored } : {}) })
+      return resolveProfile(
+        name,
+        profileInput(name, sections, yours),
+        {},
+        { source: sourceOf(name), ...(person?.ignored.length ? { ignored: person.ignored } : {}), ...(locked.length ? { locked } : {}) },
+      )
     },
     describe: (name) => {
-      const person = personLayer(name)
+      const locked = checkedLocked((message) => {
+        throw new SbxError({ message: `profile ${name}: ${message}` })
+      }, mergeLocked(file.defaults?.locked, file.profiles?.[name]?.locked))
+      const person = personLayer(name, locked)
       const team = servedTeamSettings(name)
       // An admin may change the team's too, on the control plane (`sbx profile set`), save what stays in the file.
       const admin = process.env.SBX_PERSON_ADMIN === "1"
       const made = stored.includes(name) ? catalog!.profiles[name]! : undefined
       // A profile made on the control plane is its maker's and the admins' to change, as it was made.
       const owner = admin || (made !== undefined && made.by === process.env.SBX_USER)
+      const isKeyLocked = (key: string) => isLocked(key, locked)
       // Seen by a person through a control plane, this file is the team's, and theirs is what it keeps for them.
       return describe(
         [
@@ -974,8 +1069,8 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
           ...(team ? [{ from: TEAM_LAYER, data: teamKept(team) }] : []),
           ...(person ? [{ from: "yours", data: person.kept }] : []),
         ],
-        person ? (key) => PERSON_ONLY.includes(key) || (made ? owner && !storedRefusal(key, admin) : admin && !teamFileOnly(key)) : () => true,
-        { source: sourceOf(name), shared: sharedIn(file.profiles?.[name], file.defaults), ignored: person?.ignored ?? [] },
+        person ? (key) => (PERSON_ONLY.includes(key) && !isKeyLocked(key)) || (made ? owner && !storedRefusal(key, admin, isKeyLocked) : admin && !teamFileOnly(key)) : () => true,
+        { source: sourceOf(name), shared: sharedIn(file.profiles?.[name], file.defaults), ignored: person?.ignored ?? [], ...(locked.length ? { locked } : {}) },
       )
     },
   }
@@ -999,10 +1094,10 @@ export const profileWithTeam = (file: Section, name: string, team: TeamSections,
   resolveProfile(name, profileInput(name, withTeam(file, name, team, path), yoursOf(file, path)), {}, { source: path })
 
 /** A person's own settings for a profile, as the control plane that runs this command read them. */
-const personLayer = (name: string): { kept: Section; ignored: string[] } | undefined => {
+const personLayer = (name: string, locked: ReadonlyArray<string> = []): { kept: Section; ignored: string[] } | undefined => {
   const given = servedSettings(name)
   if (!given) return undefined
-  const found = machineOnly(given, PERSON_ONLY)
+  const found = filterPersonal(renamed(given), { allowed: PERSON_ONLY, locked })
   // Kept before this rule, or written around it: a secret that is not theirs is left out.
   const person = process.env.SBX_USER ?? ""
   for (const [section, values] of Object.entries(found.kept)) {
@@ -1023,20 +1118,34 @@ const personLayer = (name: string): { kept: Section; ignored: string[] } | undef
  * `[profiles.<name>]` on this machine, of which only what is theirs to change counts.
  */
 export const controlledProfile = (name: string, sections: Section, url: string, mine: Section | undefined, source: string) => {
-  const { kept, ignored } = machineOnly(mine ?? {})
-  delete kept.extends
-  const all = merge(merge(merge(DEFAULTS, renamed(sections)), kept), { control: { url } }) as Record<string, Section>
-  return resolveProfile(name, profileInput(name, all), {}, { source, ignored })
+  const normalized = renamed(sections)
+  const locked = checkedLocked((message) => {
+    throw new SbxError({ message: `profile ${name}: ${message}` })
+  }, normalized.locked)
+  const { kept, ignored } = filterPersonal(renamed(mine ?? {}), { allowed: MACHINE_ONLY, locked })
+  const all = merge(merge(merge(DEFAULTS, normalized), kept), { control: { url } }) as Record<string, Section>
+  return resolveProfile(name, profileInput(name, all), {}, { source, ignored, ...(locked.length ? { locked } : {}) })
 }
 
 /** A profile's sections for a person's machine, with the team's and their own settings in: everything but who signs in and where it is kept. */
 export const sectionsForClient = (file: Section, name: string, person: Section | undefined, team?: TeamSections): Section => {
   const all = (team ? merge(layered(file, name), teamKept(team)) : layered(file, name)) as Section
-  const sections = person ? merge(all, ownModels(machineOnly(person, PERSON_ONLY).kept)) : all
+  const locked = checkedLocked((message) => {
+    throw new SbxError({ message: `profile ${name}: ${message}` })
+  }, all.locked)
+  const sections = person ? merge(all, ownModels(filterPersonal(renamed(person), { allowed: PERSON_ONLY, locked }).kept)) : all
+  if (locked.length) sections.locked = locked
+  else delete sections.locked
   delete sections.auth
   delete sections.state
   delete sections.cron
   return sections
+}
+
+const withoutLocked = (table: Section | undefined): Section => {
+  if (!table || !("locked" in table)) return table ?? {}
+  const { locked: _, ...rest } = table
+  return rest
 }
 
 /**
@@ -1050,7 +1159,8 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
     if (!PROFILE_RE.test(name)) throw new SbxError({ message: `${source.file}: profile name "${name}" must be lowercase letters, digits, dashes (max 20)` })
   }
   // The person's, from their own config: what a repo's config has at its top is not read for it.
-  const yours = yoursOf(user?.toml, user?.path ?? "")
+  const baseYours = yoursOf(user?.toml, user?.path ?? "")
+  const yours: Yours = baseYours.awsProfile ? { ...baseYours, personal: true } : {}
   return {
     path: source.file,
     // Only ever one of its own: naming one of yours would move your commands to other accounts.
@@ -1063,12 +1173,13 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
         throw new SbxError({ message: `profile ${name} (${source.file}): ${message}` })
       }
       const own: Section = file.profiles[name]
+      const locked = checkedLocked(refuse, mergeLocked(file.defaults?.locked, own.locked))
       // Your own additions to the repo's profile, e.g. another base or a longer idle time. In a
       // shared profile only what touches your own machine: the sandboxes are everyone's, and
-      // whoever wakes one makes it from their config.
+      // whoever wakes one makes it from their config. Locked settings can never be overridden.
       const shared = sharedIn(own, file.defaults)
       const yoursAll: Section = user?.toml?.profiles?.[name] ?? {}
-      const { kept, ignored } = shared ? machineOnly(yoursAll) : { kept: yoursAll, ignored: [] as string[] }
+      const { kept, ignored } = filterPersonal(yoursAll, { ...(shared ? { allowed: MACHINE_ONLY } : {}), locked, keepExtends: true })
       const mine: Section = kept
       // Which profile of yours it builds on: your choice (`sbx trust --base`, or your own
       // [profiles.<name>] extends) before the repo's suggestion.
@@ -1087,30 +1198,40 @@ export const repoTomlRoot = (source: RepoSource, user: Root | null, bases: Reado
               `Add [profiles.${baseName}] there with your sandbox provider, network and credentials, or name the one to use: [profiles.${name}] extends = "<yours>"`,
           )
         }
-        layers.push(user!.toml!.defaults ?? {}, base!)
+        layers.push(withoutLocked(user!.toml!.defaults), withoutLocked(base))
       }
       layers.push(file.defaults ?? {}, own, mine)
       const sections = layers.reduce(merge) as Record<string, Section>
-      return resolveProfile(name, profileInput(name, sections, yours), {}, { source: source.file, repo: source.root, ignored, ...(baseName ? { baseName } : {}) })
+      if (locked.length) sections.locked = locked as unknown as Section
+      else delete sections.locked
+      return resolveProfile(
+        name,
+        profileInput(name, sections, yours),
+        {},
+        { source: source.file, repo: source.root, ignored, ...(baseName ? { baseName } : {}), ...(locked.length ? { locked } : {}) },
+      )
     },
     describe: (name) => {
       const own: Section = file.profiles?.[name] ?? {}
+      const locked = checkedLocked((message) => {
+        throw new SbxError({ message: `profile ${name} (${source.file}): ${message}` })
+      }, mergeLocked(file.defaults?.locked, own.locked))
       const shared = sharedIn(own, file.defaults)
       const yoursAll: Section = user?.toml?.profiles?.[name] ?? {}
-      const { kept, ignored } = shared ? machineOnly(yoursAll) : { kept: yoursAll, ignored: [] as string[] }
+      const { kept, ignored } = filterPersonal(yoursAll, { ...(shared ? { allowed: MACHINE_ONLY } : {}), locked, keepExtends: true })
       const baseName: string | undefined = bases[name] ?? yoursAll.extends ?? own.extends
       const base: Section | undefined = baseName ? user?.toml?.profiles?.[baseName] : undefined
       return describe(
         [
           { from: "default", data: DEFAULTS },
-          ...yoursLayer(yours),
-          ...(base ? [{ from: "your defaults", data: (user?.toml?.defaults ?? {}) as Section }, { from: `your ${baseName}`, data: base }] : []),
+          ...yoursLayer(yours, locked),
+          ...(base ? [{ from: "your defaults", data: withoutLocked(user?.toml?.defaults) }, { from: `your ${baseName}`, data: withoutLocked(base) }] : []),
           { from: "repo defaults", data: file.defaults ?? {} },
           { from: "repo", data: own },
           { from: "yours", data: kept },
         ],
-        (key) => !shared || MACHINE_ONLY.includes(key),
-        { source: source.file, repo: source.root, shared, ignored },
+        (key) => key !== "locked" && (!shared || MACHINE_ONLY.includes(key)) && !isLocked(key, locked),
+        { source: source.file, repo: source.root, shared, ignored, ...(locked.length ? { locked } : {}) },
       )
     },
   }
@@ -1221,6 +1342,10 @@ export const withImported = (current: string, given: string, replace = false, re
   const added = names.map((name) => {
     const own: Section = file.profiles[name]
     const folded: Section = isTable(file.defaults) ? merge(file.defaults, own) : structuredClone(own)
+    if (isTable(file.defaults)) {
+      const locked = mergeLocked(file.defaults.locked, own.locked)
+      if (locked !== undefined) folded.locked = locked
+    }
     let profile: Section
     const base = folded.extends
     if (base !== undefined) {
