@@ -18,7 +18,7 @@ import { onProvider, providersOf, type ProfileConfig, type Root } from "../core/
 import { makeEngine, type Engine } from "../core/engine.ts"
 import type { Sections } from "../core/person-settings.ts"
 import type { PluginCommand } from "../core/plugin.ts"
-import { fail, SandboxProvider, SbxError, type SandboxProviderShape } from "../core/provider.ts"
+import { fail, SandboxProvider, SbxError, type DirectTunnel, type SandboxProviderShape } from "../core/provider.ts"
 import { currentServedContext, runWithServedContext, type PersonInfo, type ServedRequestContext } from "../core/served.ts"
 import { me } from "../core/shared.ts"
 import { Store, type Sandbox } from "../core/state.ts"
@@ -195,6 +195,13 @@ export interface InProcessRunner {
   readonly providerFactsFor: (profiles: ReadonlyMap<string, ProfileConfig>, teamKeys?: ReadonlyMap<string, string>) => Promise<Record<string, Record<string, ProviderFacts>>>
   /** Resolve an instance id belonging to `who.profile`, syncing shared state once if absent locally. */
   readonly findInstance: (who: InProcessCaller, instanceId: string, providerName?: string) => Promise<Sandbox>
+  /** Open a direct in-process tunnel to `port` using the warm provider runtime (skipping `_connect` subprocess). */
+  readonly openDirectTunnel: (
+    who: InProcessCaller,
+    instanceId: string,
+    port: number,
+    providerName?: string,
+  ) => Promise<{ readonly first: DirectTunnel; readonly openTunnel: () => Promise<DirectTunnel | null> } | null>
   /** Clear cached runtimes/profiles when team settings change for `profileName`. */
   readonly invalidateProfile: (profileName: string) => void
   /** Clear all cached runtimes/profiles when the served catalog reloads. */
@@ -382,6 +389,29 @@ export const createInProcessRunner = (options: {
       ? lookupInstance(who, id, providerName)
       : runWithServedContext(servedContextOf(who), () => lookupInstance(who, id, providerName))
 
+  const openDirectTunnel = async (
+    who: InProcessCaller,
+    instanceId: string,
+    port: number,
+    providerName?: string,
+  ): Promise<{ readonly first: DirectTunnel; readonly openTunnel: () => Promise<DirectTunnel | null> } | null> => {
+    const profile = callerProfile(who)
+    const defs = directProvidersOf(profile).filter((def) => !providerName || def.name === providerName)
+    for (const def of defs) {
+      try {
+        const found = await runWithProviderFor(profile, (prov) => prov.find(instanceId), def.name, who.team)
+        if (!found) continue
+        if (!found.openDirectTunnel) return null
+        const first = await found.openDirectTunnel(port)
+        if (!first) return null
+        return { first, openTunnel: () => found.openDirectTunnel!(port) }
+      } catch {
+        // Fall back cleanly to `_connect` subprocess on any lookup/tunnel failure.
+      }
+    }
+    return null
+  }
+
   const canHandle = (_who: InProcessCaller, argv: ReadonlyArray<string>): boolean => {
     const { command, rest } = splitProviderFlag(argv)
     if (NON_IN_PROCESS.has(command)) return false
@@ -527,5 +557,5 @@ export const createInProcessRunner = (options: {
     }
   }
 
-  return { canHandle, run, complete, providerFactsFor, findInstance, invalidateProfile, invalidateAll, dispose }
+  return { canHandle, run, complete, providerFactsFor, findInstance, openDirectTunnel, invalidateProfile, invalidateAll, dispose }
 }

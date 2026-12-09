@@ -7,6 +7,8 @@
  */
 import { readFileSync } from "node:fs"
 import type { RunResult } from "../src/core/host.ts"
+import type { AgentClient, SharedProxyClient } from "../src/providers/nitro/agent-client.ts"
+import { generateEphemeralCa } from "../src/providers/nitro/aws.ts"
 import type { NitroTransport } from "../src/providers/nitro/index.ts"
 
 type KubeObject = Record<string, any>
@@ -37,6 +39,45 @@ export interface FakeNitro {
   /** Simulate clusters without `nodes` RBAC by failing `get nodes`. */
   denyNodes?: boolean
   onExec?: (command: string, stdin?: string) => RunResult | undefined
+  /** Recorded K8s `pods/proxy` calls when using `handleProxyPodRequest`. */
+  readonly proxyPodCalls: Array<{ podName: string; port: number; method: string; path: string; headers: Record<string, string>; body?: string }>
+  onProxyPod?: (req: {
+    podName: string
+    port: number
+    method: string
+    path: string
+    headers: Record<string, string>
+    body?: string
+  }) => { status: number; headers?: Record<string, string>; body: string } | Promise<{ status: number; headers?: Record<string, string>; body: string }>
+  /** Seed shared `snapshot-proxy` + `node-proxy` DaemonSet pods, Services, Secrets, and Egress CA into the fake cluster. */
+  readonly enableSharedProxies: (opts?: {
+    readonly prefix?: string
+    readonly namespace?: string
+    readonly nodeName?: string
+    readonly nodeInternalIp?: string
+    readonly adminKey?: string
+    readonly agentMasterKey?: string
+  }) => {
+    readonly adminKey: string
+    readonly agentMasterKey: string
+    readonly egressCaCert: string
+    readonly egressCaHash: string
+    readonly snapshotSvcIp: string
+    readonly edgeSvcIp: string
+    readonly egressSvcIp: string
+    readonly nodeProxyPod: KubeObject
+    readonly snapshotProxyPod: KubeObject
+  }
+  /** Build a derived `NitroTransport` injecting deterministic `SharedProxyClient` / `AgentClient` doubles. */
+  readonly transportWith: (overrides: {
+    readonly sharedProxyClient?: SharedProxyClient
+    readonly agentClient?: AgentClient
+    readonly fetch?: NitroTransport["fetch"]
+    readonly execWs?: NitroTransport["execWs"]
+    readonly portForwardWs?: NitroTransport["portForwardWs"]
+  }) => NitroTransport
+  /** Handle a K8s `pods/{podName}:{port}/proxy/...` HTTP request if the URL matches, recording it in `proxyPodCalls`. */
+  readonly handleProxyPodRequest: (req: Request) => Promise<Response | null>
   readonly transport: NitroTransport
   /** An object of the cluster, or undefined: `pod("sbx-api")`, `the("pvc", "sbx-api-disk")`. */
   readonly the: (kind: string, name: string, namespace?: string) => KubeObject | undefined
@@ -96,8 +137,105 @@ export const fakeNitro = (): FakeNitro => {
     execs: [],
     dockerRunning: true,
     newPodPhase: "Running",
+    proxyPodCalls: [],
     the: (kind, name, namespace = "sbx") => objects.get(key(KINDS[kind] ?? kind, name, namespace)),
     names: (kind, namespace = "sbx") => [...objects.keys()].filter((k) => k.startsWith(`${KINDS[kind] ?? kind}/${CLUSTER_WIDE.has(kind) ? "" : namespace}/`)).map((k) => k.split("/")[2]!).sort(),
+    enableSharedProxies: (opts = {}) => {
+      const prefix = opts.prefix ?? "sbx"
+      const namespace = opts.namespace ?? "sbx"
+      const nodeName = opts.nodeName ?? "node-1"
+      const nodeInternalIp = opts.nodeInternalIp ?? "10.0.1.10"
+      const adminKey = opts.adminKey ?? "test-node-proxy-admin-key-32bytes"
+      const agentMasterKey = opts.agentMasterKey ?? "test-agent-master-key-32bytes-ok"
+      const ca = generateEphemeralCa(`${prefix}-egress-ca`)
+      const snapshotSvcIp = "172.20.2.10"
+      const edgeSvcIp = "172.20.2.11"
+      const egressSvcIp = "172.20.2.12"
+      put({
+        kind: "Node",
+        metadata: { name: nodeName, labels: { "kubernetes.io/arch": "arm64" } },
+        status: {
+          conditions: [{ type: "Ready", status: "True" }],
+          allocatable: { cpu: "16", memory: "64Gi", pods: "110" },
+          addresses: [{ type: "InternalIP", address: nodeInternalIp }],
+        },
+      })
+      put({ kind: "Secret", metadata: { name: `${prefix}-node-proxy-auth`, namespace }, data: { token: Buffer.from(adminKey).toString("base64") } }, namespace)
+      put({ kind: "Secret", metadata: { name: `${prefix}-agent-master`, namespace }, data: { token: Buffer.from(agentMasterKey).toString("base64") } }, namespace)
+      put({ kind: "ConfigMap", metadata: { name: `${prefix}-egress-ca-pub`, namespace }, data: { "ca.crt": ca.caCert, "ca.hash": ca.caHash } }, namespace)
+      put({ kind: "Service", metadata: { name: `${prefix}-snapshot`, namespace }, spec: { internalTrafficPolicy: "Local", clusterIP: snapshotSvcIp, ports: [{ name: "http", port: 8080, targetPort: 8080 }] } }, namespace)
+      put({ kind: "Service", metadata: { name: `${prefix}-edge`, namespace }, spec: { internalTrafficPolicy: "Local", clusterIP: edgeSvcIp, ports: [{ name: "https", port: 443, targetPort: 8443 }] } }, namespace)
+      put({ kind: "Service", metadata: { name: `${prefix}-egress`, namespace }, spec: { internalTrafficPolicy: "Local", clusterIP: egressSvcIp, ports: [{ name: "https", port: 443, targetPort: 8444 }] } }, namespace)
+      const nodeProxyPod: KubeObject = {
+        kind: "Pod",
+        metadata: {
+          name: `${prefix}-node-proxy-${nodeName}`,
+          namespace,
+          uid: `uid-np-${nodeName}`,
+          labels: { "sbxctl.dev/app": prefix, "sbxctl.dev/role": "node-proxy" },
+        },
+        spec: { nodeName },
+        status: {
+          phase: "Running",
+          podIP: "10.77.9.11",
+          conditions: [{ type: "Ready", status: "True" }],
+          containerStatuses: [{ ready: true, restartCount: 0, state: { running: {} } }],
+        },
+      }
+      const snapshotProxyPod: KubeObject = {
+        kind: "Pod",
+        metadata: {
+          name: `${prefix}-snapshot-proxy-${nodeName}`,
+          namespace,
+          uid: `uid-sp-${nodeName}`,
+          labels: { "sbxctl.dev/app": prefix, "sbxctl.dev/role": "snapshot-proxy" },
+        },
+        spec: { nodeName },
+        status: {
+          phase: "Running",
+          podIP: "10.77.9.10",
+          conditions: [{ type: "Ready", status: "True" }],
+          containerStatuses: [{ ready: true, restartCount: 0, state: { running: {} } }],
+        },
+      }
+      put(nodeProxyPod, namespace)
+      put(snapshotProxyPod, namespace)
+      return {
+        adminKey,
+        agentMasterKey,
+        egressCaCert: ca.caCert,
+        egressCaHash: ca.caHash,
+        snapshotSvcIp,
+        edgeSvcIp,
+        egressSvcIp,
+        nodeProxyPod,
+        snapshotProxyPod,
+      }
+    },
+    transportWith: (overrides) => ({
+      ...state.transport,
+      ...overrides,
+    }),
+    handleProxyPodRequest: async (req) => {
+      const url = new URL(req.url)
+      const match = /^\/api\/v1\/namespaces\/[^/]+\/pods\/([^/:]+):(\d+)\/proxy(\/.*)?$/.exec(url.pathname)
+      if (!match) return null
+      const podName = decodeURIComponent(match[1]!)
+      const port = Number(match[2]!)
+      const path = `${match[3] || "/"}${url.search}`
+      const headers: Record<string, string> = {}
+      req.headers.forEach((v, k) => {
+        headers[k.toLowerCase()] = v
+      })
+      const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.text()
+      const record = { podName, port, method: req.method, path, headers, ...(body !== undefined ? { body } : {}) }
+      state.proxyPodCalls.push(record)
+      if (state.onProxyPod) {
+        const res = await state.onProxyPod(record)
+        return new Response(res.body, { status: res.status, headers: res.headers })
+      }
+      return Response.json({ ok: true })
+    },
     transport: {
       sleep: async () => {},
       forward: async (_command, args) => {
