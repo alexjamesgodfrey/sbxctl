@@ -56,6 +56,8 @@ MAX_TOC_ENTRY_UNCOMPRESSED = 256 * 1024 * 1024
 DEFAULT_TOC_HINT_BYTES = 262144
 DEFAULT_CHUNK_SIZE = 131072
 DEFAULT_BATCH_SIZE = 131072
+SMALL_FILE_PACK_BYTES = 65536
+_THROWAWAY_PRUNE_DIRS = frozenset(THROWAWAY_DIRS)
 
 TOC_FLAG_NONE = 0x1
 TOC_FLAG_ZSTD = 0x2
@@ -632,6 +634,68 @@ def _drain_pipe(stream: Any, limit: int = 65536) -> tuple[threading.Thread, list
     return t, chunks
 
 
+def _nydusd_subprocess_env() -> dict[str, str]:
+    """Skip loading system TLS CAs in `nydusd` since it only talks to loopback HTTP proxy."""
+    env = os.environ.copy()
+    env["SSL_CERT_FILE"] = "/dev/null"
+    env["SSL_CERT_DIR"] = "/nonexistent"
+    return env
+
+
+def _build_tiered_tar_filelist(src_real: str, exclude_throwaway: bool) -> list[str]:
+    """Order tar entries: dirs/symlinks/specials -> small files (<=64 KiB) -> large files."""
+    meta_entries: list[str] = ["."]
+    small_files: list[str] = []
+    large_files: list[str] = []
+
+    for root, dnames, fnames in os.walk(src_real, topdown=True, followlinks=False):
+        dnames.sort()
+        fnames.sort()
+        rel_root = os.path.relpath(root, src_real)
+        if rel_root != ".":
+            meta_entries.append("./" + rel_root)
+
+        kept_dnames: list[str] = []
+        for dn in dnames:
+            full_d = os.path.join(root, dn)
+            rel_d = dn if rel_root == "." else f"{rel_root}/{dn}"
+            try:
+                st_d = os.lstat(full_d)
+            except FileNotFoundError:
+                continue
+            # Symlinks to directories appear in `dnames` under followlinks=False and must be emitted directly.
+            if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
+                meta_entries.append("./" + rel_d)
+                continue
+            if exclude_throwaway and rel_d in _THROWAWAY_PRUNE_DIRS:
+                meta_entries.append("./" + rel_d)
+                continue
+            kept_dnames.append(dn)
+        dnames[:] = kept_dnames
+
+        for fn in fnames:
+            full = os.path.join(root, fn)
+            rel_no_dot = fn if rel_root == "." else f"{rel_root}/{fn}"
+            if exclude_throwaway and rel_root == "var/cache/apt/archives" and fn.endswith(".deb"):
+                continue
+            rel = "./" + rel_no_dot
+            try:
+                st = os.lstat(full)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                if st.st_size <= SMALL_FILE_PACK_BYTES:
+                    small_files.append(rel)
+                else:
+                    large_files.append(rel)
+            else:
+                meta_entries.append(rel)
+
+    small_files.sort()
+    large_files.sort()
+    return meta_entries + small_files + large_files
+
+
 def cmd_pack(args: argparse.Namespace) -> int:
     src_real = os.path.realpath(args.src)
     if not os.path.isdir(src_real):
@@ -672,7 +736,11 @@ def cmd_pack(args: argparse.Namespace) -> int:
             tmp_out,
         ]
         fifo_path = os.path.join(tmp_dir, "src.tar")
+        flist_path = os.path.join(tmp_dir, "src.files.nul")
         os.mkfifo(fifo_path, 0o600)
+        ordered_paths = _build_tiered_tar_filelist(src_real, args.exclude_throwaway)
+        with open(flist_path, "wb") as ff:
+            ff.write(b"\x00".join(p.encode("utf-8") for p in ordered_paths) + b"\x00")
         # Always stream via tar-rafs with --xattrs-exclude=security.selinux so pod SELinux
         # labels are never baked into RAFS metadata while preserving trusted.overlay.opaque.
         tar_cmd = [
@@ -682,6 +750,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
             "--xattrs-include=*",
             "--xattrs-exclude=security.selinux",
             "--numeric-owner",
+            "--no-recursion",
         ]
         if args.live:
             tar_cmd.extend(["--ignore-failed-read", "--warning=no-file-changed", "--warning=no-file-removed"])
@@ -690,7 +759,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
         if prefix:
             esc_pfx = _escape_sed_repl(prefix, ",")
             tar_cmd.extend(["--transform", f"s,^\\./,{esc_pfx}/,S"])
-        tar_cmd.extend(["-cf", fifo_path, "-C", src_real, "."])
+        tar_cmd.extend(["-C", src_real, "--null", "-T", flist_path, "-cf", fifo_path])
 
         ni_proc = subprocess.Popen(
             [*common_ni, fifo_path],
@@ -1492,6 +1561,7 @@ def _mount_via_fscache(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
+        env=_nydusd_subprocess_env(),
         start_new_session=True,
     )
     try:
@@ -1660,6 +1730,7 @@ def _mount_via_fuse(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=err_f,
+            env=_nydusd_subprocess_env(),
             start_new_session=True,
         )
     finally:
@@ -1687,9 +1758,201 @@ def _mount_via_fuse(
     raise RuntimeError(f"timed out waiting for nydusd mount at {mountpoint}: {msg[-500:]}")
 
 
-def _write_nydusd_config(cache_dir: str, part: str, proxy_url: str, prefetch_files: Optional[str] = None) -> str:
-    cfg_path = os.path.join(cache_dir, f"{part}.nydusd.json")
-    cfg_obj: dict[str, Any] = {
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP/1.1 client over AF_UNIX domain socket."""
+
+    def __init__(self, sock_path: str, timeout: float = 15.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self.sock_path = sock_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.sock_path)
+        self.sock = sock
+
+
+class _SharedNydusd:
+    """Single long-lived `nydusd fuse --apisock` process hosting `/base` and `/overlay*` sub-mounts."""
+
+    def __init__(
+        self,
+        nydusd_bin: str,
+        nydus_root: str,
+        apisock: str,
+        threads: int = 4,
+        pid_file: str = "",
+    ) -> None:
+        self.nydusd_bin = os.path.abspath(nydusd_bin)
+        self.nydus_root = os.path.abspath(nydus_root)
+        self.apisock = os.path.abspath(apisock)
+        self.pid_file = os.path.abspath(pid_file) if pid_file else ""
+        self._lock = threading.Lock()
+        self._mounted: set[str] = set()
+
+        os.makedirs(self.nydus_root, exist_ok=True)
+        os.makedirs(os.path.dirname(self.apisock) or ".", exist_ok=True)
+        if os.path.exists(self.apisock):
+            try:
+                os.unlink(self.apisock)
+            except OSError:
+                pass
+        if _is_mountpoint(self.nydus_root):
+            subprocess.run(["umount", self.nydus_root], stderr=subprocess.DEVNULL)
+
+        err_log = os.path.join(os.path.dirname(self.apisock) or "/tmp", f".shared-nydusd-{os.getpid()}.stderr.log")
+        self._err_log = err_log
+        err_f = open(err_log, "w+b")
+        try:
+            self.proc = subprocess.Popen(
+                [
+                    self.nydusd_bin,
+                    "fuse",
+                    "--mountpoint",
+                    self.nydus_root,
+                    "--apisock",
+                    self.apisock,
+                    "--fuse-threads",
+                    str(max(1, min(16, int(threads)))),
+                    "--failover-policy",
+                    "resend",
+                    "--log-level",
+                    "error",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err_f,
+                env=_nydusd_subprocess_env(),
+                start_new_session=True,
+            )
+        finally:
+            err_f.close()
+        self.pid = int(self.proc.pid)
+
+        dl = time.monotonic() + 15.0
+        ready = False
+        while time.monotonic() < dl:
+            if self.proc.poll() is not None:
+                msg = open(err_log, "r", encoding="utf-8", errors="replace").read().strip()
+                raise RuntimeError(f"shared nydusd exited early ({self.proc.returncode}): {msg[-500:]}")
+            if os.path.exists(self.apisock):
+                try:
+                    st, _ = self._api_call_raw("GET", "/api/v1/daemon", None, timeout=2.0)
+                    if st == 200 and _is_mountpoint(self.nydus_root):
+                        ready = True
+                        break
+                except OSError:
+                    pass
+            time.sleep(0.001)
+        if not ready:
+            self.shutdown()
+            msg = open(err_log, "r", encoding="utf-8", errors="replace").read().strip() if os.path.exists(err_log) else ""
+            raise RuntimeError(f"timed out waiting for shared nydusd apisock at {self.apisock}: {msg[-500:]}")
+
+        if self.pid_file:
+            _write_atomic_private(self.pid_file, f"{self.pid}\n".encode("utf-8"))
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def _api_call_raw(self, method: str, path: str, body: Optional[dict[str, Any]], timeout: float = 15.0) -> tuple[int, str]:
+        conn = _UnixHTTPConnection(self.apisock, timeout=timeout)
+        try:
+            payload = json.dumps(body, separators=(",", ":")).encode("utf-8") if body is not None else None
+            hdrs = {"Content-Type": "application/json"} if payload is not None else {}
+            conn.request(method, path, body=payload, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read().decode("utf-8", "replace")
+            return resp.status, data
+        finally:
+            conn.close()
+
+    def _umount_vmp_locked(self, vmp: str) -> None:
+        norm = "/" + vmp.lstrip("/")
+        qpath = "/api/v1/mount?mountpoint=" + urllib.parse.quote(norm, safe="/")
+        st, resp = self._api_call_raw("DELETE", qpath, None)
+        if st not in (200, 204, 400, 404):
+            raise RuntimeError(f"nydusd DELETE {norm} failed ({st}): {resp}")
+        self._mounted.discard(norm)
+
+    def mount_rafs(self, vmp: str, boot_path: str, config_obj: dict[str, Any]) -> None:
+        norm = "/" + vmp.lstrip("/")
+        qpath = "/api/v1/mount?mountpoint=" + urllib.parse.quote(norm, safe="/")
+        body = {
+            "source": boot_path,
+            "fs_type": "rafs",
+            "config": json.dumps(config_obj, separators=(",", ":")),
+        }
+        with self._lock:
+            if not self.alive():
+                raise RuntimeError("shared nydusd is no longer running")
+            if norm in self._mounted:
+                self._umount_vmp_locked(norm)
+            st, resp = self._api_call_raw("POST", qpath, body)
+            if st not in (200, 204):
+                raise RuntimeError(f"nydusd POST {norm} failed ({st}): {resp}")
+            self._mounted.add(norm)
+
+    def umount_vmp(self, vmp: str) -> None:
+        norm = "/" + vmp.lstrip("/")
+        with self._lock:
+            if not self.alive():
+                self._mounted.discard(norm)
+                return
+            self._umount_vmp_locked(norm)
+
+    def umount_all(self, keep_base: bool = False) -> list[str]:
+        removed: list[str] = []
+        with self._lock:
+            if not self.alive():
+                self._mounted.clear()
+                return removed
+            for norm in list(self._mounted):
+                if keep_base and norm == "/base":
+                    continue
+                self._umount_vmp_locked(norm)
+                removed.append(norm)
+        return removed
+
+    def unmount_except(self, keep_vmps: set[str]) -> None:
+        with self._lock:
+            if not self.alive():
+                self._mounted.clear()
+                return
+            for norm in list(self._mounted):
+                if norm not in keep_vmps:
+                    self._umount_vmp_locked(norm)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            if self.alive():
+                for norm in list(self._mounted):
+                    try:
+                        self._umount_vmp_locked(norm)
+                    except Exception:
+                        pass
+            self._mounted.clear()
+            if _is_mountpoint(self.nydus_root):
+                subprocess.run(["umount", self.nydus_root], stderr=subprocess.DEVNULL)
+                if _is_mountpoint(self.nydus_root):
+                    subprocess.run(["umount", "-l", self.nydus_root], stderr=subprocess.DEVNULL)
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait()
+            for p in (self.apisock, self.pid_file, self._err_log):
+                if p and os.path.exists(p):
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+
+
+def _build_nydusd_config_dict(cache_dir: str, part: str, proxy_url: str, prefetch_files: Optional[str] = None) -> dict[str, Any]:
+    return {
         "version": 2,
         "id": part,
         "backend": {
@@ -1716,11 +1979,21 @@ def _write_nydusd_config(cache_dir: str, part: str, proxy_url: str, prefetch_fil
             "prefetch": {"enable": bool(prefetch_files), "threads": 2, "merging_size": 131072},
         },
     }
+
+
+def _write_nydusd_config(cache_dir: str, part: str, proxy_url: str, prefetch_files: Optional[str] = None) -> str:
+    cfg_path = os.path.join(cache_dir, f"{part}.nydusd.json")
+    cfg_obj = _build_nydusd_config_dict(cache_dir, part, proxy_url, prefetch_files)
     _write_atomic_private(cfg_path, json.dumps(cfg_obj, separators=(",", ":")).encode("utf-8"))
     return cfg_path
 
 
-def _mount_stack_in_process(state: _LayerState, proxy_port: int, req_obj: dict[str, Any]) -> dict[str, Any]:
+def _mount_stack_in_process(
+    state: _LayerState,
+    proxy_port: int,
+    req_obj: dict[str, Any],
+    shared_nydusd: Optional[_SharedNydusd] = None,
+) -> dict[str, Any]:
     raw_layers = req_obj.get("layers")
     if not isinstance(raw_layers, list) or not raw_layers:
         raise ValueError("mount-stack requires non-empty layers array")
@@ -1741,10 +2014,16 @@ def _mount_stack_in_process(state: _LayerState, proxy_port: int, req_obj: dict[s
         pid_file = os.path.abspath(str(raw.get("pid_file") or ""))
         if not mountpoint or not cache_dir or not pid_file:
             raise ValueError(f"layer {part!r} missing mount, cache_dir, or pid_file")
-        nydusd_bin = find_nydus_bin("nydusd", str(raw.get("nydusd") or "").strip() or default_nydusd)
         mode = str(raw.get("mode") or "auto").strip() or "auto"
         if mode not in ("auto", "fscache", "fuse"):
             raise ValueError(f"invalid mount mode {mode!r} for layer {part!r}")
+        use_shared = bool(
+            shared_nydusd is not None
+            and shared_nydusd.alive()
+            and mode != "fscache"
+            and os.path.dirname(mountpoint) == shared_nydusd.nydus_root
+        )
+        nydusd_bin = "" if use_shared else find_nydus_bin("nydusd", str(raw.get("nydusd") or "").strip() or default_nydusd)
         threads = max(1, min(16, int(raw.get("threads") or 4)))
         boot_path = os.path.abspath(str(raw["boot"])) if raw.get("boot") else os.path.join(cache_dir, f"{part}.boot")
         blob_meta_path = os.path.join(cache_dir, f"{part}.blob.meta")
@@ -1780,13 +2059,23 @@ def _mount_stack_in_process(state: _LayerState, proxy_port: int, req_obj: dict[s
             "prefetch_files": str(raw.get("prefetch_files") or "").strip() or None,
             "cfg": cfg,
             "has_extract_src": has_extract_src,
+            "use_shared": use_shared,
         })
 
     if proxy_layers:
         state.merge_layers({"layers": proxy_layers}, keep_existing=bool(req_obj.get("keep_existing")))
 
+    if shared_nydusd is not None and shared_nydusd.alive() and not req_obj.get("keep_existing"):
+        next_vmps = {
+            "/" + os.path.basename(spec["mountpoint"])
+            for spec in layer_specs
+            if spec["use_shared"]
+        }
+        shared_nydusd.unmount_except(next_vmps)
+
     def _prep_layer(spec: dict[str, Any]) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
-        os.makedirs(spec["mountpoint"], exist_ok=True)
+        if not spec["use_shared"]:
+            os.makedirs(spec["mountpoint"], exist_ok=True)
         os.makedirs(spec["cache_dir"], exist_ok=True)
         os.makedirs(os.path.dirname(spec["pid_file"]) or ".", exist_ok=True)
         _clean_stale_cache_dir(
@@ -1824,6 +2113,28 @@ def _mount_stack_in_process(state: _LayerState, proxy_port: int, req_obj: dict[s
         for spec, boot_meta in prepared:
             if boot_meta and isinstance(boot_meta.get("tocRtts"), int):
                 max_rtts = max(max_rtts, int(boot_meta["tocRtts"]))
+            if spec["use_shared"] and shared_nydusd is not None:
+                cache_dir = spec["cache_dir"]
+                part = spec["part"]
+                boot_link = os.path.join(cache_dir, f"{part}.boot")
+                if os.path.realpath(spec["boot_path"]) != os.path.realpath(boot_link):
+                    if os.path.lexists(boot_link):
+                        os.unlink(boot_link)
+                    shutil.copyfile(spec["boot_path"], boot_link)
+                cfg_obj = _build_nydusd_config_dict(cache_dir, part, proxy_url, spec["prefetch_files"])
+                vmp = "/" + os.path.basename(spec["mountpoint"])
+                shared_nydusd.mount_rafs(vmp, boot_link, cfg_obj)
+                _write_atomic_private(spec["pid_file"], f"{shared_nydusd.pid}\n".encode("utf-8"))
+                results.append({
+                    "part": part,
+                    "mode": "fuse",
+                    "sharedNydusd": True,
+                    "mount": spec["mountpoint"],
+                    "pid": shared_nydusd.pid,
+                    "tocRtts": (boot_meta or {}).get("tocRtts", 1),
+                    "sizeBytes": (boot_meta or {}).get("sizeBytes", 0),
+                })
+                continue
             used_fscache = False
             if spec["mode"] in ("auto", "fscache") and fscache_ok:
                 if _mount_via_fscache(
@@ -1882,6 +2193,7 @@ def _mount_stack_in_process(state: _LayerState, proxy_port: int, req_obj: dict[s
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=err_f,
+                        env=_nydusd_subprocess_env(),
                         start_new_session=True,
                     )
                 finally:
@@ -1942,6 +2254,7 @@ def _build_ctrl_unix_server(
     state: _LayerState,
     proxy_port: int,
     reload_flag: list[bool],
+    shared_nydusd: Optional[_SharedNydusd] = None,
     on_shutdown: Optional[Callable[[], None]] = None,
 ) -> Any:
     unix_base = getattr(socketserver, "ThreadingUnixStreamServer", None)
@@ -1986,7 +2299,11 @@ def _build_ctrl_unix_server(
         def do_GET(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
             if path == "/health":
-                self._send_json(200, {"ok": True, "port": proxy_port, "pid": os.getpid()})
+                health_obj: dict[str, Any] = {"ok": True, "port": proxy_port, "pid": os.getpid()}
+                if shared_nydusd is not None and shared_nydusd.alive():
+                    health_obj["nydusRoot"] = shared_nydusd.nydus_root
+                    health_obj["nydusdPid"] = shared_nydusd.pid
+                self._send_json(200, health_obj)
                 return
             self._send_json(404, {"error": "not found"})
 
@@ -2006,8 +2323,17 @@ def _build_ctrl_unix_server(
                     if reload_flag[0]:
                         reload_flag[0] = False
                         state.reload_from_file()
-                    res = _mount_stack_in_process(state, proxy_port, body)
+                    res = _mount_stack_in_process(state, proxy_port, body, shared_nydusd=shared_nydusd)
                     self._send_json(200, res)
+                    return
+                if path == "/unmount-part":
+                    if shared_nydusd is not None and shared_nydusd.alive():
+                        vmp_raw = str(body.get("mountpoint") or body.get("part") or "").strip()
+                        if vmp_raw:
+                            shared_nydusd.umount_vmp(vmp_raw)
+                        else:
+                            shared_nydusd.umount_all(keep_base=bool(body.get("keep_base")))
+                    self._send_json(200, {"ok": True})
                     return
                 if path == "/shutdown":
                     self._send_json(200, {"ok": True})
@@ -2049,21 +2375,27 @@ def cmd_daemon(args: argparse.Namespace) -> int:
         signal.signal(signal.SIGPIPE, signal.SIG_IGN)
         proxy_srv = _build_proxy_server(state, reload_flag)
         proxy_port = int(proxy_srv.server_address[1])
-        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
+        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         proxy_thread.start()
 
         ctrl_srv: Any = None
+        shared_nydusd: Optional[_SharedNydusd] = None
+        ctrl_serving = [False]
+        stop_once = threading.Event()
 
         def _stop_all() -> None:
-            try:
-                proxy_srv.shutdown()
-            except Exception:
-                pass
-            if ctrl_srv is not None:
+            if stop_once.is_set():
+                return
+            stop_once.set()
+            if ctrl_srv is not None and ctrl_serving[0]:
                 try:
                     ctrl_srv.shutdown()
                 except Exception:
                     pass
+            try:
+                proxy_srv.shutdown()
+            except Exception:
+                pass
 
         def _on_hup(_sig: int, _frm: Any) -> None:
             reload_flag[0] = True
@@ -2076,9 +2408,36 @@ def cmd_daemon(args: argparse.Namespace) -> int:
         signal.signal(signal.SIGINT, _on_term)
 
         try:
-            ctrl_srv = _build_ctrl_unix_server(ctrl_sock, state, proxy_port, reload_flag, on_shutdown=_stop_all)
+            nydus_root_arg = str(getattr(args, "nydus_root", "") or "").strip()
+            if nydus_root_arg and os.environ.get("SBX_DISABLE_FUSE") != "1" and os.path.exists("/dev/fuse"):
+                nd_bin_cand = ""
+                try:
+                    nd_bin_cand = find_nydus_bin("nydusd", str(getattr(args, "nydusd", "") or ""))
+                except FileNotFoundError:
+                    nd_bin_cand = ""
+                if nd_bin_cand:
+                    cand_apisock = os.path.join(os.path.dirname(ctrl_sock) or "/tmp", "nd.sock")
+                    if len(cand_apisock.encode("utf-8")) > 95:
+                        h = hashlib.sha256(ctrl_sock.encode("utf-8")).hexdigest()[:12]
+                        cand_apisock = f"/tmp/sbx-nd-{h}.sock"
+                    shared_nydusd = _SharedNydusd(
+                        nd_bin_cand,
+                        nydus_root_arg,
+                        cand_apisock,
+                        threads=int(getattr(args, "fuse_threads", 4) or 4),
+                        pid_file=str(getattr(args, "nydusd_pid_file", "") or ""),
+                    )
+
+            ctrl_srv = _build_ctrl_unix_server(
+                ctrl_sock,
+                state,
+                proxy_port,
+                reload_flag,
+                shared_nydusd=shared_nydusd,
+                on_shutdown=_stop_all,
+            )
             if mount_req is not None:
-                mount_res = _mount_stack_in_process(state, proxy_port, mount_req)
+                mount_res = _mount_stack_in_process(state, proxy_port, mount_req, shared_nydusd=shared_nydusd)
                 if args.mount_response:
                     _write_atomic_private(args.mount_response, json.dumps(mount_res, separators=(",", ":")).encode("utf-8"))
 
@@ -2102,9 +2461,15 @@ def cmd_daemon(args: argparse.Namespace) -> int:
                 sys.stderr.write(f"sbx-nydus-daemon: proxy=127.0.0.1:{proxy_port} sock={ctrl_sock} pid={os.getpid()}\n")
                 sys.stderr.flush()
 
-            ctrl_srv.serve_forever(poll_interval=0.25)
+            ctrl_serving[0] = True
+            try:
+                ctrl_srv.serve_forever(poll_interval=0.02)
+            finally:
+                ctrl_serving[0] = False
         finally:
             _stop_all()
+            if shared_nydusd is not None:
+                shared_nydusd.shutdown()
             proxy_srv.server_close()
             if ctrl_srv is not None:
                 ctrl_srv.server_close()
@@ -2284,6 +2649,10 @@ def build_parser() -> argparse.ArgumentParser:
     dmn.add_argument("--pid-file", required=True)
     dmn.add_argument("--mount-request", default="")
     dmn.add_argument("--mount-response", default="")
+    dmn.add_argument("--nydusd", default="")
+    dmn.add_argument("--nydus-root", default="")
+    dmn.add_argument("--nydusd-pid-file", default="")
+    dmn.add_argument("--fuse-threads", type=int, default=4)
     dmn.add_argument("--daemon", action="store_true")
 
     return p

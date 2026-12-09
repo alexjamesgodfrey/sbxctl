@@ -2704,5 +2704,375 @@ srv.serve_forever()
       }
       expect(stillAlive).toBe(false)
     })
+
+    test("nydus.py daemon --nydus-root shares 1 nydusd --apisock across /base + /overlay, supports OverlayFS whiteouts and /unmount-part keep_base", async () => {
+      if (!canMountFuseAndOverlay || !hasPython) return
+      const { nydusd, nydusImage } = ensureTestNydusBins()
+      const work = mkTmpDir("nydus-shared-root-")
+      const srcBase = join(work, "src-base")
+      const srcOvl = join(work, "src-ovl")
+      const nydusRoot = join(work, "nydus-root")
+      const merged = join(work, "merged")
+      const upper = join(work, "upper")
+      const ovlWork = join(work, "work")
+      const cacheBase = join(work, "cache", "base")
+      const cacheOvl = join(work, "cache", "overlay")
+      const pidBase = join(work, "base.pid")
+      const pidOvl = join(work, "ovl.pid")
+      const ctrlSock = join(work, "ctrl.sock")
+      const cfgFile = join(work, "layers.json")
+      const portFile = join(work, "daemon.port")
+      const pidFile = join(work, "daemon.pid")
+      const nydusdPidFile = join(work, "nydusd.pid")
+      const baseNydus = join(work, "base.nydus")
+      const ovlNydus = join(work, "ovl.nydus")
+
+      for (const d of [join(srcBase, "srv", "replaced"), join(srcOvl, "replaced"), nydusRoot, merged, upper, ovlWork, cacheBase, cacheOvl]) {
+        mkdirSync(d, { recursive: true })
+      }
+      writeFileSync(join(srcBase, "srv", "keep.txt"), "from-base\n")
+      writeFileSync(join(srcBase, "srv", "rm-me.txt"), "stale-base\n")
+      writeFileSync(join(srcBase, "srv", "replaced", "old.txt"), "old-dir-entry\n")
+      writeFileSync(join(srcOvl, "replaced", "fresh.txt"), "fresh-overlay\n")
+      const pyWhiteout = spawnSync("python3", [
+        "-c",
+        `import os, sys; o = sys.argv[1]; os.mknod(os.path.join(o, "rm-me.txt"), 0o20000 | 0o000, os.makedev(0, 0)); os.setxattr(os.path.join(o, "replaced"), b"trusted.overlay.opaque", b"y")`,
+        srcOvl,
+      ])
+      expect(pyWhiteout.status).toBe(0)
+      writeFileSync(cfgFile, "{}\n")
+
+      expect((await runCmd("python3", [NYDUS_PY, "pack", "--src", srcBase, "-o", baseNydus, "--nydus-image", nydusImage])).status).toBe(0)
+      expect((await runCmd("python3", [NYDUS_PY, "pack", "--src", srcOvl, "--prefix", "srv", "-o", ovlNydus, "--nydus-image", nydusImage])).status).toBe(0)
+
+      const blobs: Record<string, Buffer> = {
+        "/base.nydus": readFileSync(baseNydus),
+        "/ovl.nydus": readFileSync(ovlNydus),
+      }
+      const srv = createServer((req, res) => {
+        const u = new URL(req.url || "/", "http://127.0.0.1")
+        const buf = blobs[u.pathname]
+        if (!buf) {
+          res.writeHead(404)
+          res.end()
+          return
+        }
+        const rng = req.headers.range
+        if (rng && rng.startsWith("bytes=")) {
+          const [a, b] = rng.slice(6).trim().split("-", 2)
+          const start = a === "" ? Math.max(0, buf.length - Number(b)) : Number(a)
+          const end = a === "" || !b ? buf.length - 1 : Math.min(buf.length - 1, Number(b))
+          const body = buf.subarray(start, end + 1)
+          res.writeHead(206, {
+            "content-length": String(body.length),
+            "content-range": `bytes ${start}-${end}/${buf.length}`,
+          })
+          res.end(body)
+          return
+        }
+        res.writeHead(200, { "content-length": String(buf.length) })
+        res.end(buf)
+      })
+      cleanups.push(() => {
+        try {
+          srv.close()
+        } catch {
+          // ignore
+        }
+      })
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r))
+      const srvPort = (srv.address() as { port: number }).port
+
+      const unixJson = (method: "GET" | "POST", path: string, body?: unknown) =>
+        new Promise<{ status: number; body: Record<string, unknown> }>((resolvePromise, reject) => {
+          const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body), "utf8")
+          const req = httpRequest(
+            {
+              socketPath: ctrlSock,
+              path,
+              method,
+              headers: payload
+                ? { "content-type": "application/json", "content-length": String(payload.byteLength) }
+                : undefined,
+            },
+            (res) => {
+              const chunks: Buffer[] = []
+              res.on("data", (c: Buffer) => chunks.push(c))
+              res.on("end", () => {
+                resolvePromise({
+                  status: res.statusCode ?? 0,
+                  body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+                })
+              })
+            },
+          )
+          req.on("error", reject)
+          if (payload) req.write(payload)
+          req.end()
+        })
+
+      const start = await runCmd("python3", [
+        NYDUS_PY,
+        "daemon",
+        "--control-sock",
+        ctrlSock,
+        "--config-file",
+        cfgFile,
+        "--port-file",
+        portFile,
+        "--pid-file",
+        pidFile,
+        "--nydusd",
+        nydusd,
+        "--nydus-root",
+        nydusRoot,
+        "--nydusd-pid-file",
+        nydusdPidFile,
+        "--fuse-threads",
+        "2",
+        "--daemon",
+      ])
+      expect(start.status).toBe(0)
+      const daemonPid = Number(readFileSync(pidFile, "utf8").trim())
+      const sharedNydusdPid = Number(readFileSync(nydusdPidFile, "utf8").trim())
+      trackPid(daemonPid)
+      trackPid(sharedNydusdPid)
+      trackMount(nydusRoot)
+
+      const health = await unixJson("GET", "/health")
+      expect(health.status).toBe(200)
+      expect(health.body.nydusRoot).toBe(nydusRoot)
+      expect(health.body.nydusdPid).toBe(sharedNydusdPid)
+
+      const mountRes = await unixJson("POST", "/mount-stack", {
+        keep_existing: false,
+        layers: [
+          {
+            part: "base",
+            url: `http://127.0.0.1:${srvPort}/base.nydus`,
+            mount: join(nydusRoot, "base"),
+            cache_dir: cacheBase,
+            pid_file: pidBase,
+            mode: "auto",
+          },
+          {
+            part: "overlay",
+            url: `http://127.0.0.1:${srvPort}/ovl.nydus`,
+            mount: join(nydusRoot, "overlay"),
+            cache_dir: cacheOvl,
+            pid_file: pidOvl,
+            mode: "auto",
+          },
+        ],
+      })
+      expect(mountRes.status).toBe(200)
+      expect(mountRes.body.ok).toBe(true)
+      expect(Number(readFileSync(pidBase, "utf8").trim())).toBe(sharedNydusdPid)
+      expect(Number(readFileSync(pidOvl, "utf8").trim())).toBe(sharedNydusdPid)
+
+      const ovlMnt = await runCmd("mount", [
+        "-t",
+        "overlay",
+        "overlay",
+        "-o",
+        `lowerdir=${join(nydusRoot, "overlay")}:${join(nydusRoot, "base")},upperdir=${upper},workdir=${ovlWork}`,
+        merged,
+      ])
+      expect(ovlMnt.status).toBe(0)
+      trackMount(merged)
+
+      expect(await readFile(join(merged, "srv", "keep.txt"), "utf8")).toBe("from-base\n")
+      expect(existsSync(join(merged, "srv", "rm-me.txt"))).toBe(false)
+      expect(existsSync(join(merged, "srv", "replaced", "old.txt"))).toBe(false)
+      expect(await readFile(join(merged, "srv", "replaced", "fresh.txt"), "utf8")).toBe("fresh-overlay\n")
+
+      // Unmount overlayfs, drop /overlay via keep_base=true, and confirm /base stays live
+      expect((await runCmd("umount", [merged])).status).toBe(0)
+      const umPart = await unixJson("POST", "/unmount-part", { keep_base: true })
+      expect(umPart.status).toBe(200)
+      expect(existsSync(join(nydusRoot, "overlay", "replaced", "fresh.txt"))).toBe(false)
+      expect(await readFile(join(nydusRoot, "base", "srv", "keep.txt"), "utf8")).toBe("from-base\n")
+
+      const shut = await unixJson("POST", "/shutdown", {})
+      expect(shut.status).toBe(200)
+      const umDeadline = Date.now() + 2000
+      while (Date.now() < umDeadline && readFileSync("/proc/mounts", "utf8").includes(` ${nydusRoot} `)) {
+        await Bun.sleep(20)
+      }
+      expect(readFileSync("/proc/mounts", "utf8")).not.toContain(` ${nydusRoot} `)
+    })
+
+    test("nydus.py pack tiered ordering co-locates <=64 KiB files into <=2 HTTP Range GETs while preserving hardlinks, whiteouts, opaque dirs, and excluding throwaway", async () => {
+      if (!canMountFuseAndOverlay || !hasPython) return
+      const { nydusd, nydusImage } = ensureTestNydusBins()
+      const work = mkTmpDir("nydus-tiered-pack-")
+      const src = join(work, "src")
+      const srcOvl = join(work, "src-ovl")
+      const mp = join(work, "mp")
+      const cacheDir = join(work, "cache")
+      const pidFile = join(work, "nydusd.pid")
+      const ctrlSock = join(work, "ctrl.sock")
+      const cfgFile = join(work, "layers.json")
+      const dPortFile = join(work, "daemon.port")
+      const dPidFile = join(work, "daemon.pid")
+      const baseNydus = join(work, "tiered.nydus")
+      const ovlNydus = join(work, "tiered-ovl.nydus")
+
+      mkdirSync(join(src, "tmp"), { recursive: true })
+      mkdirSync(join(src, "var", "lib", "apt", "lists"), { recursive: true })
+      mkdirSync(join(src, "var", "cache", "apt", "archives", "partial"), { recursive: true })
+      mkdirSync(join(srcOvl, "replaced"), { recursive: true })
+      mkdirSync(mp, { recursive: true })
+      mkdirSync(cacheDir, { recursive: true })
+      writeFileSync(join(src, "tmp", "junk.tmp"), "throwaway\n")
+      writeFileSync(join(src, "var", "lib", "apt", "lists", "Packages"), "throwaway\n")
+      writeFileSync(join(src, "var", "cache", "apt", "archives", "pkg.deb"), "throwaway-deb\n")
+
+      const smallFiles: string[] = []
+      const pyGen = spawnSync(
+        "python3",
+        [
+          "-c",
+          `import os, sys
+src, ovl = sys.argv[1], sys.argv[2]
+for i in range(20):
+    d = os.path.join(src, f"srv/pkg-{i:02d}")
+    os.makedirs(d, exist_ok=True)
+    open(os.path.join(d, f"mod_{i:02d}.ts"), "w").write(f"export const ID = {i};\\n" * 40)
+    open(os.path.join(d, f"big_{i:02d}.bin"), "wb").write(os.urandom(320 * 1024))
+os.makedirs(os.path.join(src, "srv/hl"), exist_ok=True)
+open(os.path.join(src, "srv/hl/a.txt"), "w").write("hardlink-shared\\n")
+os.link(os.path.join(src, "srv/hl/a.txt"), os.path.join(src, "srv/hl/b.txt"))
+open(os.path.join(src, "srv/rm-target.txt"), "w").write("old\\n")
+os.setxattr(os.path.join(src, "srv/pkg-00/mod_00.ts"), b"user.sbx", b"kept")
+try:
+    os.setxattr(os.path.join(src, "srv/pkg-00/mod_00.ts"), b"security.selinux", b"unconfined_u:object_r:user_tmp_t:s0")
+except OSError:
+    pass
+os.mknod(os.path.join(ovl, "rm-target.txt"), 0o20000 | 0o000, os.makedev(0, 0))
+os.setxattr(os.path.join(ovl, "replaced"), b"trusted.overlay.opaque", b"y")
+open(os.path.join(ovl, "replaced/new.txt"), "w").write("opaque-new\\n")
+`,
+          src,
+          srcOvl,
+        ],
+      )
+      expect(pyGen.status).toBe(0)
+      for (let i = 0; i < 20; i++) smallFiles.push(`srv/pkg-${String(i).padStart(2, "0")}/mod_${String(i).padStart(2, "0")}.ts`)
+
+      expect((await runCmd("python3", [NYDUS_PY, "pack", "--src", src, "--exclude-throwaway", "-o", baseNydus, "--nydus-image", nydusImage])).status).toBe(0)
+      expect((await runCmd("python3", [NYDUS_PY, "pack", "--src", srcOvl, "--prefix", "srv", "-o", ovlNydus, "--nydus-image", nydusImage])).status).toBe(0)
+      const imgBytes = readFileSync(baseNydus)
+      const rangeReqs: string[] = []
+      const srv = createServer((req, res) => {
+        const u = new URL(req.url || "/", "http://127.0.0.1")
+        if (u.pathname !== "/tiered.nydus") {
+          res.writeHead(404)
+          res.end()
+          return
+        }
+        const rng = req.headers.range
+        if (rng && rng.startsWith("bytes=")) {
+          rangeReqs.push(rng)
+          const [a, b] = rng.slice(6).trim().split("-", 2)
+          const start = a === "" ? Math.max(0, imgBytes.length - Number(b)) : Number(a)
+          const end = a === "" || !b ? imgBytes.length - 1 : Math.min(imgBytes.length - 1, Number(b))
+          const body = imgBytes.subarray(start, end + 1)
+          res.writeHead(206, {
+            "content-length": String(body.length),
+            "content-range": `bytes ${start}-${end}/${imgBytes.length}`,
+          })
+          res.end(body)
+          return
+        }
+        res.writeHead(200, { "content-length": String(imgBytes.length) })
+        res.end(imgBytes)
+      })
+      cleanups.push(() => {
+        try {
+          srv.close()
+        } catch {
+          // ignore
+        }
+      })
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r))
+      const srvPort = (srv.address() as { port: number }).port
+
+      writeFileSync(cfgFile, "{}\n")
+      const start = await runCmd("python3", [
+        NYDUS_PY,
+        "daemon",
+        "--control-sock",
+        ctrlSock,
+        "--config-file",
+        cfgFile,
+        "--port-file",
+        dPortFile,
+        "--pid-file",
+        dPidFile,
+        "--daemon",
+      ])
+      expect(start.status).toBe(0)
+      trackPid(Number(readFileSync(dPidFile, "utf8").trim()))
+
+      const mountRes = await new Promise<{ status: number }>((resolvePromise, reject) => {
+        const body = Buffer.from(
+          JSON.stringify({
+            keep_existing: false,
+            layers: [
+              {
+                part: "base",
+                url: `http://127.0.0.1:${srvPort}/tiered.nydus`,
+                mount: mp,
+                cache_dir: cacheDir,
+                pid_file: pidFile,
+                nydusd,
+                mode: "auto",
+              },
+            ],
+          }),
+          "utf8",
+        )
+        const req = httpRequest(
+          {
+            socketPath: ctrlSock,
+            path: "/mount-stack",
+            method: "POST",
+            headers: { "content-type": "application/json", "content-length": String(body.byteLength) },
+          },
+          (res) => {
+            res.resume()
+            res.on("end", () => resolvePromise({ status: res.statusCode ?? 0 }))
+          },
+        )
+        req.on("error", reject)
+        req.write(body)
+        req.end()
+      })
+      expect(mountRes.status).toBe(200)
+      trackMount(mp)
+      trackPid(Number(readFileSync(pidFile, "utf8").trim()))
+
+      // Only measure Range GETs triggered by reading all 20 small .ts files scattered across 20 dirs
+      rangeReqs.length = 0
+      for (const rel of smallFiles) {
+        const txt = await readFile(join(mp, rel), "utf8")
+        expect(txt).toContain("export const ID = ")
+      }
+      expect(rangeReqs.length).toBeLessThanOrEqual(2)
+
+      // Throwaway excluded, hardlinks preserved, user xattr kept, security.selinux excluded
+      expect(existsSync(join(mp, "tmp", "junk.tmp"))).toBe(false)
+      expect(existsSync(join(mp, "var", "lib", "apt", "lists", "Packages"))).toBe(false)
+      expect(existsSync(join(mp, "var", "cache", "apt", "archives", "pkg.deb"))).toBe(false)
+      expect(await readFile(join(mp, "srv", "hl", "a.txt"), "utf8")).toBe("hardlink-shared\n")
+      expect(await readFile(join(mp, "srv", "hl", "b.txt"), "utf8")).toBe("hardlink-shared\n")
+      const xaCheck = spawnSync("python3", [
+        "-c",
+        `import os, sys; xa = os.listxattr(sys.argv[1]); assert "user.sbx" in xa, xa; assert "security.selinux" not in xa, xa`,
+        join(mp, "srv", "pkg-00", "mod_00.ts"),
+      ])
+      expect(xaCheck.status).toBe(0)
+    })
   }
 })

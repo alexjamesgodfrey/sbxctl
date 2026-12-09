@@ -22,13 +22,15 @@ RUN_DIR="${SBX_RUN_DIR:-/run}"
 NITRO_DIR="${SBX_NITRO_DIR:-${RUN_DIR}/sbx-nitro}"
 RUNTIME_DIR="${SBX_RUNTIME_DIR:-/run/sbx-runtime}"
 SNAPSHOT_DIR="${SBX_SNAPSHOT_DIR:-${RUN_DIR}/sbx-snapshot}"
-LAZY_BASE_DIR="${SBX_LAZY_BASE_DIR:-/sbx-base-lazy}"
-LAZY_OVERLAY_PREFIX="${SBX_LAZY_OVERLAY_PREFIX:-/sbx-overlay-lazy}"
+LAZY_NYDUS_ROOT="${SBX_LAZY_NYDUS_ROOT:-${RUN_DIR}/nydus-root}"
+LAZY_BASE_DIR="${SBX_LAZY_BASE_DIR:-${LAZY_NYDUS_ROOT}/base}"
+LAZY_OVERLAY_PREFIX="${SBX_LAZY_OVERLAY_PREFIX:-${LAZY_NYDUS_ROOT}/overlay}"
 LAZY_PIDS_FILE="${RUN_DIR}/sbx-lazy.pids"
 NYDUS_PROXY_PID_FILE="${RUN_DIR}/nydus-proxy.pid"
 NYDUS_PROXY_PORT_FILE="${RUN_DIR}/nydus-proxy.port"
 NYDUS_LAYERS_FILE="${RUN_DIR}/nydus-layers.json"
 NYDUS_CTRL_SOCK="${RUN_DIR}/nydus-ctrl.sock"
+NYDUSD_SHARED_PID_FILE="${RUN_DIR}/nydusd-shared.pid"
 # In the pod's own /run, which is not the sandbox's (never bind-mounted into $ROOT).
 READY="${RUN_DIR}/sbx-root-ready"
 FAILED="${RUN_DIR}/sbx-root-failed"
@@ -1547,15 +1549,27 @@ _sbx_ensure_nydus_proxy() {
       return 0
     fi
   fi
-  rm -f "$NYDUS_PROXY_PID_FILE" "$NYDUS_PROXY_PORT_FILE" "$NYDUS_CTRL_SOCK" 2>/dev/null || true
-  python3 "$nydus_py" daemon --control-sock "$NYDUS_CTRL_SOCK" --config-file "$NYDUS_LAYERS_FILE" --port-file "$NYDUS_PROXY_PORT_FILE" --pid-file "$NYDUS_PROXY_PID_FILE" --daemon || return 1
+  rm -f "$NYDUS_PROXY_PID_FILE" "$NYDUS_PROXY_PORT_FILE" "$NYDUS_CTRL_SOCK" "$NYDUSD_SHARED_PID_FILE" 2>/dev/null || true
+  local -a nydus_root_args=()
+  if _sbx_fuse_available; then
+    local nd_bin=""
+    nd_bin=$(_sbx_find_nydusd || true)
+    if [ -n "$nd_bin" ]; then
+      mkdir -p "$LAZY_NYDUS_ROOT" 2>/dev/null || true
+      nydus_root_args=(--nydusd "$nd_bin" --nydus-root "$LAZY_NYDUS_ROOT" --nydusd-pid-file "$NYDUSD_SHARED_PID_FILE")
+    fi
+  fi
+  python3 "$nydus_py" daemon --control-sock "$NYDUS_CTRL_SOCK" --config-file "$NYDUS_LAYERS_FILE" --port-file "$NYDUS_PROXY_PORT_FILE" --pid-file "$NYDUS_PROXY_PID_FILE" ${nydus_root_args[@]+"${nydus_root_args[@]}"} --daemon || return 1
   [ -s "$NYDUS_PROXY_PORT_FILE" ] || return 1
   cat "$NYDUS_PROXY_PORT_FILE" 2>/dev/null || true
 }
 
 _sbx_mount_lazy_layer() {
   local nydus_py="$1" nydusd_bin="$2" part="$3" mountpoint="$4" proxy_url="$5" primary_url="$6" fallback_url="${7:-}" toc_hint="${8:-0}" pid_file="$9" refresh_url="${10:-}" refresh_token_file="${11:-}"
-  mkdir -p "$mountpoint" || return 1
+  case "$mountpoint" in
+    "${LAZY_NYDUS_ROOT}/"*) ;;
+    *) mkdir -p "$mountpoint" || return 1 ;;
+  esac
   local toc_num=0
   case "${toc_hint:-0}" in
     ''|*[!0-9]*) toc_num=0 ;;
@@ -1647,11 +1661,24 @@ _sbx_pid_alive() {
   return 0
 }
 
+_sbx_is_lazy_mp_live() {
+  local mp="${1:-}"
+  [ -n "$mp" ] || return 1
+  case "$mp" in
+    "${LAZY_NYDUS_ROOT}/"*)
+      _sbx_is_path_mounted "$LAZY_NYDUS_ROOT" && [ -d "$mp" ]
+      ;;
+    *)
+      _sbx_is_path_mounted "$mp"
+      ;;
+  esac
+}
+
 _sbx_lazy_base_alive() {
   [ -s "${RUN_DIR}/sbx-base-lazy-mount" ] || return 1
   local mp=""
   mp=$(cat "${RUN_DIR}/sbx-base-lazy-mount" 2>/dev/null || true)
-  [ -n "$mp" ] && _sbx_is_path_mounted "$mp" || return 1
+  _sbx_is_lazy_mp_live "$mp" || return 1
   [ -s "$LAZY_PIDS_FILE" ] || return 1
   local lp lmp lb found=0
   while IFS='|' read -r lp lmp lb; do
@@ -1698,6 +1725,16 @@ _sbx_umount_lazy_mounts() {
       kept=("${pid}|${mp}|${ib}" ${kept[@]+"${kept[@]}"})
       continue
     fi
+    case "$mp" in
+      "${LAZY_NYDUS_ROOT}/"*)
+        if [ -S "$NYDUS_CTRL_SOCK" ] && command -v curl >/dev/null 2>&1; then
+          local vmp_name="${mp##*/}"
+          curl -fsS --unix-socket "$NYDUS_CTRL_SOCK" -X POST -H "Content-Type: application/json" \
+            -d "{\"mountpoint\":\"/${vmp_name}\"}" "http://localhost/unmount-part" >/dev/null 2>&1 || true
+        fi
+        continue
+        ;;
+    esac
     um_ok=0
     for tries in 1 2 3 4 5 6 7 8 9 10; do
       if ! _sbx_is_path_mounted "$mp"; then
@@ -1732,19 +1769,44 @@ _sbx_umount_lazy_mounts() {
     rm -f "$LAZY_PIDS_FILE" 2>/dev/null || true
   fi
   if [ "$skip_base" != "1" ]; then
+    if [ -S "$NYDUS_CTRL_SOCK" ] && command -v curl >/dev/null 2>&1; then
+      curl -fsS --unix-socket "$NYDUS_CTRL_SOCK" -X POST -H "Content-Type: application/json" -d '{}' "http://localhost/shutdown" >/dev/null 2>&1 || true
+    fi
     if [ -s "$NYDUS_PROXY_PID_FILE" ]; then
       local ppid="" ptry=0
       ppid=$(cat "$NYDUS_PROXY_PID_FILE" 2>/dev/null || true)
       if _sbx_pid_alive "$ppid"; then
-        kill -TERM "$ppid" 2>/dev/null || true
-        while _sbx_pid_alive "$ppid" && [ "$ptry" -lt 20 ]; do
+        while _sbx_pid_alive "$ppid" && [ "$ptry" -lt 10 ]; do
           sleep 0.02
           ptry=$((ptry + 1))
         done
-        _sbx_pid_alive "$ppid" && kill -KILL "$ppid" 2>/dev/null || true
+        if _sbx_pid_alive "$ppid"; then
+          kill -TERM "$ppid" 2>/dev/null || true
+          ptry=0
+          while _sbx_pid_alive "$ppid" && [ "$ptry" -lt 20 ]; do
+            sleep 0.02
+            ptry=$((ptry + 1))
+          done
+          _sbx_pid_alive "$ppid" && kill -KILL "$ppid" 2>/dev/null || true
+        fi
       fi
     fi
-    rm -f "${RUN_DIR}/sbx-base-lazy-mount" "$NYDUS_PROXY_PID_FILE" "$NYDUS_PROXY_PORT_FILE" "$NYDUS_LAYERS_FILE" "$NYDUS_CTRL_SOCK" 2>/dev/null || true
+    if _sbx_is_path_mounted "$LAZY_NYDUS_ROOT"; then
+      umount "$LAZY_NYDUS_ROOT" >/dev/null 2>&1 || umount -l "$LAZY_NYDUS_ROOT" >/dev/null 2>&1 || true
+    fi
+    if [ -s "$NYDUSD_SHARED_PID_FILE" ]; then
+      local spid="" stry=0
+      spid=$(cat "$NYDUSD_SHARED_PID_FILE" 2>/dev/null || true)
+      if _sbx_pid_alive "$spid"; then
+        kill -TERM "$spid" 2>/dev/null || true
+        while _sbx_pid_alive "$spid" && [ "$stry" -lt 20 ]; do
+          sleep 0.02
+          stry=$((stry + 1))
+        done
+        _sbx_pid_alive "$spid" && kill -KILL "$spid" 2>/dev/null || true
+      fi
+    fi
+    rm -f "${RUN_DIR}/sbx-base-lazy-mount" "$NYDUS_PROXY_PID_FILE" "$NYDUS_PROXY_PORT_FILE" "$NYDUS_LAYERS_FILE" "$NYDUS_CTRL_SOCK" "$NYDUSD_SHARED_PID_FILE" 2>/dev/null || true
     rm -rf "$DISK/lazy-fallback" "${RUN_DIR}/nydus-cache" "${RUN_DIR}/nydus-boots" 2>/dev/null || true
   else
     rm -rf "$DISK/lazy-fallback" 2>/dev/null || true
@@ -4052,7 +4114,7 @@ for k in list(os.environ.keys()):
         "SBX_DISK_DIR", "SBX_ROOT_DIR", "SBX_RUN_DIR", "SBX_NITRO_DIR",
         "SBX_RUNTIME_DIR", "SBX_SNAPSHOT_DIR", "SBX_DISK_BACKING_DIR",
         "SBX_PROC_FILESYSTEMS", "SBX_STANDBY_BIN_DIR", "SBX_STREAM_FD",
-        "SBX_TEST_DISK_FREE_PCT", "SBX_LAZY_BASE_DIR", "SBX_LAZY_OVERLAY_PREFIX",
+        "SBX_TEST_DISK_FREE_PCT", "SBX_LAZY_NYDUS_ROOT", "SBX_LAZY_BASE_DIR", "SBX_LAZY_OVERLAY_PREFIX",
         "SBX_NYDUSD_BIN", "SBX_NYDUS_IMAGE_BIN", "SBX_NYDUS_MODE", "SBX_DISABLE_FUSE", "SBX_SNAPSHOT_FORMAT", "SBX_NYDUS_MIN_BYTES",
     ):
         os.environ.pop(k, None)
@@ -4253,12 +4315,11 @@ if [ "${1:-}" = "--standby" ] || [ "${1:-}" = "--cold-agent" ]; then
     [ "$claim_sig" = "go" ]
   ) &
   standby_wait_pid=$!
-  trap 'kill -TERM "$standby_wait_pid" 2>/dev/null || true; [ -n "${_sbx_agent_pid:-}" ] && kill -TERM "$_sbx_agent_pid" 2>/dev/null || true; [ -s "$NYDUS_PROXY_PID_FILE" ] && kill -TERM "$(cat "$NYDUS_PROXY_PID_FILE" 2>/dev/null || true)" 2>/dev/null || true; rm -f "$NYDUS_CTRL_SOCK" 2>/dev/null || true; wait "$standby_wait_pid" 2>/dev/null || true; exit 0' TERM INT
+  trap 'kill -TERM "$standby_wait_pid" 2>/dev/null || true; [ -n "${_sbx_agent_pid:-}" ] && kill -TERM "$_sbx_agent_pid" 2>/dev/null || true; _sbx_umount_lazy_mounts 0 >/dev/null 2>&1 || true; wait "$standby_wait_pid" 2>/dev/null || true; exit 0' TERM INT
   : > "${RUN_DIR}/sbx-standby-disk-ready"
   if ! wait "$standby_wait_pid"; then
     [ -n "${_sbx_agent_pid:-}" ] && kill -TERM "$_sbx_agent_pid" 2>/dev/null || true
-    [ -s "$NYDUS_PROXY_PID_FILE" ] && kill -TERM "$(cat "$NYDUS_PROXY_PID_FILE" 2>/dev/null || true)" 2>/dev/null || true
-    rm -f "$NYDUS_CTRL_SOCK" 2>/dev/null || true
+    _sbx_umount_lazy_mounts 0 >/dev/null 2>&1 || true
     exit 0
   fi
   trap - TERM INT
@@ -4450,13 +4511,9 @@ if [ -e "$READY" ] && [ ! -e "${RUN_DIR}/sbx-skip-exit" ] && [ -s "${NITRO_DIR}/
 fi
 
 rm -f "${RUN_DIR}/sbx-launcher.pid" 2>/dev/null || true
-if [ -s "$LAZY_PIDS_FILE" ]; then
+if [ -s "$LAZY_PIDS_FILE" ] || [ -s "$NYDUS_PROXY_PID_FILE" ] || [ -s "$NYDUSD_SHARED_PID_FILE" ]; then
   _sbx_umount_root
   _sbx_umount_lazy_mounts 0
-elif [ -s "$NYDUS_PROXY_PID_FILE" ]; then
-  ppid=$(cat "$NYDUS_PROXY_PID_FILE" 2>/dev/null || true)
-  _sbx_pid_alive "$ppid" && kill -TERM "$ppid" 2>/dev/null || true
-  rm -f "$NYDUS_PROXY_PID_FILE" "$NYDUS_PROXY_PORT_FILE" "$NYDUS_CTRL_SOCK" 2>/dev/null || true
 fi
 [ -n "${_sbx_agent_pid:-}" ] && kill -TERM "$_sbx_agent_pid" 2>/dev/null || true
 exit "$code"

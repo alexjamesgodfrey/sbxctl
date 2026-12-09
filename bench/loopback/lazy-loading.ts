@@ -577,6 +577,9 @@ interface MountedSandbox {
   readonly pids: number[]
   readonly pidFiles: ReadonlyArray<string>
   readonly tocRtts: number
+  readonly ctrlSock?: string
+  readonly sharedNydusRoot?: string
+  readonly ownsDaemon?: boolean
 }
 
 function isPidAlive(pid: number): boolean {
@@ -678,32 +681,53 @@ interface StandbyNydusDaemon {
   readonly portFile: string
   readonly pidFile: string
   readonly cfgFile: string
+  readonly nydusRoot: string
+  readonly nydusdPidFile: string
 }
 
-async function startStandbyNydusDaemon(scope: BenchScope, dir: string): Promise<StandbyNydusDaemon> {
+async function startStandbyNydusDaemon(scope: BenchScope, dir: string, nydusdBin: string): Promise<StandbyNydusDaemon> {
   await mkdir(dir, { recursive: true })
   const ctrlSock = join(dir, "nydus-ctrl.sock")
   const portFile = join(dir, "nydus-proxy.port")
   const pidFile = join(dir, "nydus-proxy.pid")
   const cfgFile = join(dir, "nydus-layers.json")
-  await writeFile(cfgFile, "{}\n")
+  const nydusRoot = join(dir, "nydus-root")
+  const nydusdPidFile = join(dir, "nydusd.pid")
+  await Promise.all([writeFile(cfgFile, "{}\n"), mkdir(nydusRoot, { recursive: true })])
 
   scope.onCleanup(async () => {
-    if (existsSync(pidFile)) {
-      const pid = Number(readFileSync(pidFile, "utf8").trim())
-      rmSync(pidFile, { force: true })
-      await terminatePid(pid)
-    }
+    await unixPostJson(ctrlSock, "/shutdown", {}).catch(() => {})
+    await unmountPathsAndPids([nydusRoot], [nydusdPidFile, pidFile])
     rmSync(ctrlSock, { force: true })
   })
 
   const res = await runCmd(
     "python3",
-    [NYDUS_PY, "daemon", "--control-sock", ctrlSock, "--config-file", cfgFile, "--port-file", portFile, "--pid-file", pidFile, "--daemon"],
+    [
+      NYDUS_PY,
+      "daemon",
+      "--control-sock",
+      ctrlSock,
+      "--config-file",
+      cfgFile,
+      "--port-file",
+      portFile,
+      "--pid-file",
+      pidFile,
+      "--nydusd",
+      nydusdBin,
+      "--nydus-root",
+      nydusRoot,
+      "--nydusd-pid-file",
+      nydusdPidFile,
+      "--fuse-threads",
+      "2",
+      "--daemon",
+    ],
     { timeoutMs: 15_000 },
   )
   if (res.status !== 0) throw new Error(`standby nydus daemon failed: ${res.stderr}`)
-  return { ctrlSock, portFile, pidFile, cfgFile }
+  return { ctrlSock, portFile, pidFile, cfgFile, nydusRoot, nydusdPidFile }
 }
 
 async function mountLazySandbox(opts: {
@@ -717,8 +741,9 @@ async function mountLazySandbox(opts: {
   includeRootLowerdir?: boolean
   standby?: StandbyNydusDaemon
 }): Promise<{ sandbox: MountedSandbox; mountMs: number }> {
-  const baseMp = join(opts.sandboxDir, "sbx-base-lazy")
-  const ovlMp = join(opts.sandboxDir, "sbx-overlay-lazy")
+  const nydusRoot = opts.standby?.nydusRoot ?? join(opts.sandboxDir, "nydus-root")
+  const baseMp = join(nydusRoot, "base")
+  const ovlMp = join(nydusRoot, "overlay")
   const upper = join(opts.sandboxDir, "upper")
   const ovlWork = join(opts.sandboxDir, "work")
   const merged = join(opts.sandboxDir, "merged")
@@ -733,11 +758,11 @@ async function mountLazySandbox(opts: {
   const proxyCfgFile = opts.standby?.cfgFile ?? join(opts.sandboxDir, "nydus-layers.json")
   const proxyPortFile = opts.standby?.portFile ?? join(opts.sandboxDir, "nydus-proxy.port")
   const proxyPidFile = opts.standby?.pidFile ?? join(opts.sandboxDir, "nydus-proxy.pid")
+  const nydusdPidFile = opts.standby?.nydusdPidFile ?? join(opts.sandboxDir, "nydusd.pid")
   const mountReqFile = join(opts.sandboxDir, "nydus-mount-req.json")
   const mountRespFile = join(opts.sandboxDir, "nydus-mount-resp.json")
   await Promise.all([
-    mkdir(baseMp, { recursive: true }),
-    mkdir(ovlMp, { recursive: true }),
+    ...(ownsDaemon ? [mkdir(nydusRoot, { recursive: true })] : []),
     mkdir(upper, { recursive: true }),
     mkdir(ovlWork, { recursive: true }),
     mkdir(merged, { recursive: true }),
@@ -745,11 +770,16 @@ async function mountLazySandbox(opts: {
     mkdir(ovlCache, { recursive: true }),
   ])
 
-  const cleanupPidFiles = ownsDaemon ? [ovlPidFile, basePidFile, proxyPidFile] : [ovlPidFile, basePidFile]
+  const cleanupPidFiles = ownsDaemon ? [nydusdPidFile, proxyPidFile] : []
   // Register cleanup BEFORE starting daemons/mounts so partial failures or SIGINT never leak mounts or processes.
   opts.scope.onCleanup(async () => {
-    await unmountPathsAndPids([merged, ovlMp, baseMp], cleanupPidFiles)
-    if (ownsDaemon) rmSync(ctrlSock, { force: true })
+    await unmountPathsAndPids([merged], [])
+    await unixPostJson(ctrlSock, "/unmount-part", { keep_base: false }).catch(() => {})
+    if (ownsDaemon) {
+      await unixPostJson(ctrlSock, "/shutdown", {}).catch(() => {})
+      await unmountPathsAndPids([nydusRoot], cleanupPidFiles)
+      rmSync(ctrlSock, { force: true })
+    }
   })
 
   const mountPayload = {
@@ -763,6 +793,7 @@ async function mountLazySandbox(opts: {
         cache_dir: baseCache,
         pid_file: basePidFile,
         nydusd: opts.nydusdBin,
+        threads: 2,
         mode: "auto",
       },
       {
@@ -773,6 +804,7 @@ async function mountLazySandbox(opts: {
         cache_dir: ovlCache,
         pid_file: ovlPidFile,
         nydusd: opts.nydusdBin,
+        threads: 2,
         mode: "auto",
       },
     ],
@@ -800,6 +832,14 @@ async function mountLazySandbox(opts: {
         proxyPortFile,
         "--pid-file",
         proxyPidFile,
+        "--nydusd",
+        opts.nydusdBin,
+        "--nydus-root",
+        nydusRoot,
+        "--nydusd-pid-file",
+        nydusdPidFile,
+        "--fuse-threads",
+        "2",
         "--mount-request",
         mountReqFile,
         "--mount-response",
@@ -834,14 +874,40 @@ async function mountLazySandbox(opts: {
   }
 
   return {
-    sandbox: { baseMp, ovlMp, merged, upper, work: ovlWork, cacheRoot, pids, pidFiles: cleanupPidFiles, tocRtts },
+    sandbox: {
+      baseMp,
+      ovlMp,
+      merged,
+      upper,
+      work: ovlWork,
+      cacheRoot,
+      pids,
+      pidFiles: cleanupPidFiles,
+      tocRtts,
+      ctrlSock,
+      sharedNydusRoot: nydusRoot,
+      ownsDaemon,
+    },
     mountMs,
   }
 }
 
 async function unmountLazySandbox(sbx: MountedSandbox): Promise<void> {
-  // Always unmount overlayfs before FUSE lowerdirs, then terminate daemons cleanly.
-  await unmountPathsAndPids([sbx.merged, sbx.ovlMp, sbx.baseMp], sbx.pidFiles)
+  // Always unmount overlayfs before FUSE lowerdirs, then unmount RAFS sub-mounts / daemons.
+  await unmountPathsAndPids([sbx.merged], [])
+  if (sbx.ctrlSock && sbx.sharedNydusRoot) {
+    await unixPostJson(sbx.ctrlSock, "/unmount-part", { keep_base: false }).catch(() => {})
+    if (sbx.ownsDaemon) {
+      await unixPostJson(sbx.ctrlSock, "/shutdown", {}).catch(() => {})
+      await unmountPathsAndPids([sbx.sharedNydusRoot], sbx.pidFiles)
+      for (const pid of sbx.pids) {
+        await terminatePid(pid)
+      }
+      rmSync(sbx.ctrlSock, { force: true })
+    }
+    return
+  }
+  await unmountPathsAndPids([sbx.ovlMp, sbx.baseMp], sbx.pidFiles)
   for (const pid of sbx.pids) {
     await terminatePid(pid)
   }
@@ -1179,7 +1245,7 @@ export async function runLazyLoadingSuiteInternal(
     const iters = isFull ? 3 : 3
     for (let i = 0; i < iters; i++) {
       const wDir = join(work, `m-warm-${i}`)
-      const standbyW = await startStandbyNydusDaemon(scope, wDir)
+      const standbyW = await startStandbyNydusDaemon(scope, wDir, nydusdBin)
       const { sandbox, mountMs } = await mountLazySandbox({
         scope,
         nydusdBin,
@@ -1206,7 +1272,7 @@ export async function runLazyLoadingSuiteInternal(
       })
       await s3.resetStats()
       const pDir = join(work, `m-peer-${i}`)
-      const standbyP = await startStandbyNydusDaemon(scope, pDir)
+      const standbyP = await startStandbyNydusDaemon(scope, pDir, nydusdBin)
       const { sandbox, mountMs } = await mountLazySandbox({
         scope,
         nydusdBin,
@@ -1235,7 +1301,7 @@ export async function runLazyLoadingSuiteInternal(
       })
       await s3.resetStats()
       const cDir = join(work, `m-cold-${i}`)
-      const standbyC = await startStandbyNydusDaemon(scope, cDir)
+      const standbyC = await startStandbyNydusDaemon(scope, cDir, nydusdBin)
       const { sandbox, mountMs } = await mountLazySandbox({
         scope,
         nydusdBin,
@@ -1292,7 +1358,7 @@ export async function runLazyLoadingSuiteInternal(
     if (isFull) {
       // Run lazy 2GB+500M warm/peer/cold BEFORE eager-2g so synchronous 2.5 GiB rmSync does not skew large2gWarmMs.
       const w2Dir = join(work, "m2g-warm")
-      const standbyW2 = await startStandbyNydusDaemon(scope, w2Dir)
+      const standbyW2 = await startStandbyNydusDaemon(scope, w2Dir, nydusdBin)
       const w2 = await mountLazySandbox({
         scope,
         nydusdBin,
@@ -1314,7 +1380,7 @@ export async function runLazyLoadingSuiteInternal(
       })
       await s3.resetStats()
       const p2Dir = join(work, "m2g-peer")
-      const standbyP2 = await startStandbyNydusDaemon(scope, p2Dir)
+      const standbyP2 = await startStandbyNydusDaemon(scope, p2Dir, nydusdBin)
       const p2 = await mountLazySandbox({
         scope,
         nydusdBin,
@@ -1339,7 +1405,7 @@ export async function runLazyLoadingSuiteInternal(
       })
       await s3.resetStats()
       const c2Dir = join(work, "m2g-cold")
-      const standbyC2 = await startStandbyNydusDaemon(scope, c2Dir)
+      const standbyC2 = await startStandbyNydusDaemon(scope, c2Dir, nydusdBin)
       const c2 = await mountLazySandbox({
         scope,
         nydusdBin,
@@ -1404,7 +1470,7 @@ export async function runLazyLoadingSuiteInternal(
       })
       await s3.resetStats()
       const aDir = join(work, "m-agent-cold")
-      const standbyAgent = await startStandbyNydusDaemon(scope, aDir)
+      const standbyAgent = await startStandbyNydusDaemon(scope, aDir, nydusdBin)
       const { sandbox, mountMs } = await mountLazySandbox({
         scope,
         nydusdBin,
@@ -1443,7 +1509,7 @@ export async function runLazyLoadingSuiteInternal(
         })
         await s3.resetStats()
         const a2Dir = join(work, "m-agent-cold-2g")
-        const standbyAgent2g = await startStandbyNydusDaemon(scope, a2Dir)
+        const standbyAgent2g = await startStandbyNydusDaemon(scope, a2Dir, nydusdBin)
         const m2g = await mountLazySandbox({
           scope,
           nydusdBin,
@@ -1533,7 +1599,7 @@ export async function runLazyLoadingSuiteInternal(
       })
       await s3.resetStats()
       const impDir = join(work, "m-import-cold")
-      const standbyImp = await startStandbyNydusDaemon(scope, impDir)
+      const standbyImp = await startStandbyNydusDaemon(scope, impDir, nydusdBin)
       const { sandbox: impSbx, mountMs: impMountMs } = await mountLazySandbox({
         scope,
         nydusdBin,
@@ -1590,7 +1656,7 @@ export async function runLazyLoadingSuiteInternal(
 
       // Pre-start standby daemons before timing the claim burst (matches standby Nitro pod warm pool).
       const standbys = await Promise.all(
-        Array.from({ length: burstN }, (_, idx) => startStandbyNydusDaemon(scope, join(work, `burst-${idx}`))),
+        Array.from({ length: burstN }, (_, idx) => startStandbyNydusDaemon(scope, join(work, `burst-${idx}`), nydusdBin)),
       )
 
       const tBurst = performance.now()
