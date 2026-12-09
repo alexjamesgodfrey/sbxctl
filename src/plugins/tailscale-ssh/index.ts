@@ -58,7 +58,7 @@ export const tailscaleSsh = (options: TailscaleSshOptions): SandboxPlugin => {
           SBX_TS2_HOSTNAME: ctx.registry.network?.hostname(ctx.sandbox.name) ?? ctx.sandbox.name,
           SBX_TS2_SSH: options.ssh.map((t) => `${t.alias}=${t.host}=${t.user}`).join(" "),
         },
-        ...(key ? { secretEnv: { TS2_AUTHKEY: key } } : {}),
+        ...(key ? { files: [{ path: "/run/sbx/ts2-authkey", content: key, mode: "600" }] } : {}),
         steps: [
           { kind: "boot", order: 25, name: "tailscale-ssh", script: boot },
           { kind: "off", name: "tailscale-ssh", script: off },

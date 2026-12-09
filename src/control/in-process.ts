@@ -192,7 +192,7 @@ export interface InProcessRunner {
   /** Execute `argv` in-process to completion and parse any JSON stdout document. */
   readonly complete: (who: InProcessCaller, argv: ReadonlyArray<string>, stdin: string | undefined, wakeFor?: string) => Promise<InProcessResult>
   /** Cached ProviderFacts per profile -> provider, computed once on demand without I/O. */
-  readonly providerFactsFor: (profiles: ReadonlyMap<string, ProfileConfig>) => Promise<Record<string, Record<string, ProviderFacts>>>
+  readonly providerFactsFor: (profiles: ReadonlyMap<string, ProfileConfig>, teamKeys?: ReadonlyMap<string, string>) => Promise<Record<string, Record<string, ProviderFacts>>>
   /** Resolve an instance id belonging to `who.profile`, syncing shared state once if absent locally. */
   readonly findInstance: (who: InProcessCaller, instanceId: string, providerName?: string) => Promise<Sandbox>
   /** Clear cached runtimes/profiles when team settings change for `profileName`. */
@@ -257,15 +257,13 @@ export const createInProcessRunner = (options: {
    */
   const callerProfile = (who: InProcessCaller, profileName = who.profile.name): ProfileConfig => {
     const root = currentRoot()
-    if (!who.identity || !root.toml || !root.names.includes(profileName)) {
-      return profileName === who.profile.name ? who.profile : root.profile(profileName)
-    }
+    if (profileName !== who.profile.name) return root.profile(profileName)
+    if (!who.identity || !root.toml || !root.names.includes(profileName)) return who.profile
     const key = `${profileName}\0${me()}\0${JSON.stringify(who.team ?? null)}\0${JSON.stringify(who.settings ?? null)}`
     let cached = resolvedProfiles.get(key)
     if (!cached) {
       if (resolvedProfiles.size >= 512) resolvedProfiles.clear()
-      const resolved = root.profile(profileName)
-      cached = profileName === who.profile.name ? { ...resolved, auth: who.profile.auth, state: who.profile.state } : resolved
+      cached = { ...root.profile(profileName), auth: who.profile.auth, state: who.profile.state }
       resolvedProfiles.set(key, cached)
     }
     return cached
@@ -473,16 +471,19 @@ export const createInProcessRunner = (options: {
     return { exit, stdout, stderr, document, ...(result ? { result } : {}) }
   }
 
-  const providerFactsFor = async (profiles: ReadonlyMap<string, ProfileConfig>): Promise<Record<string, Record<string, ProviderFacts>>> => {
+  const providerFactsFor = async (profiles: ReadonlyMap<string, ProfileConfig>, teamKeys?: ReadonlyMap<string, string>): Promise<Record<string, Record<string, ProviderFacts>>> => {
     const entries = await Promise.all(
       [...profiles.entries()].map(async ([name, profile]) => {
-        let p = factsCache.get(name)
+        const teamKey = teamKeys?.get(name) ?? ""
+        const cacheKey = teamKey ? `${name}\0${teamKey}` : name
+        let p = factsCache.get(cacheKey)
         if (!p) {
+          if (factsCache.size >= 256) factsCache.clear()
           p = extractProviderFacts(profile).catch((err) => {
-            if (factsCache.get(name) === p) factsCache.delete(name)
+            if (factsCache.get(cacheKey) === p) factsCache.delete(cacheKey)
             throw err
           })
-          factsCache.set(name, p)
+          factsCache.set(cacheKey, p)
         }
         return [name, await p] as const
       }),
@@ -491,7 +492,9 @@ export const createInProcessRunner = (options: {
   }
 
   const invalidateProfile = (profileName: string) => {
-    factsCache.delete(profileName)
+    for (const key of [...factsCache.keys()]) {
+      if (key === profileName || key.startsWith(`${profileName}\0`)) factsCache.delete(key)
+    }
     invalidateSandboxIndex(profileName)
     for (const key of [...resolvedProfiles.keys()]) {
       if (key.startsWith(`${profileName}\0`)) resolvedProfiles.delete(key)

@@ -109,6 +109,8 @@ for step in /run/sbx/boot.d/*.sh; do
   fi
 done
 [ -n "$SBX_PAR_GROUP" ] && wait_parallel
+for _sbx_one_shot in ${SBX_ONE_SHOT:-}; do unset "$_sbx_one_shot" 2>/dev/null || true; done
+unset _sbx_one_shot SBX_ONE_SHOT
 touch /run/sbx/boot-serial-done
 for pidf in /run/sbx/bg/*.pid; do
   [ -f "$pidf" ] || continue

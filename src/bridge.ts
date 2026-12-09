@@ -652,8 +652,9 @@ export const runBridge = async (): Promise<number> => {
             tags[pk] = pv
           }
         }
-        const providerName = store.get(name) ? (askedProvider ?? madeOn(root, name)) : askedProvider
-        return await withEngine(
+        const initialProvider = store.get(name) ? (askedProvider ?? madeOn(root, name)) : askedProvider
+        let needAdoptedUrls = false
+        const upRes = await withEngine(
           root,
           profileName,
           (e) =>
@@ -668,12 +669,30 @@ export const runBridge = async (): Promise<number> => {
                 pair,
                 open,
               })
-              const urls = yield* e.urls(name, { refresh: false }).pipe(Effect.catch(() => Effect.succeed([] as Array<{ name: string; url: string }>)))
+              const urls = yield* e.urls(name, { refresh: false }).pipe(
+                Effect.catch(() => {
+                  needAdoptedUrls = true
+                  return Effect.succeed([] as Array<{ name: string; url: string }>)
+                }),
+              )
               return { sandbox: sandboxReport(store.get(name)!), urls: formatUrls(urls) }
             }),
-          providerName,
+          initialProvider,
           id,
         )
+        const adoptedProvider = madeOn(root, name)
+        const effectiveInitial = initialProvider ?? root.profile(profileName).provider.name
+        if (needAdoptedUrls && adoptedProvider && adoptedProvider !== effectiveInitial) {
+          const urls = await withEngine(
+            root,
+            profileName,
+            (e) => e.urls(name, { refresh: false }).pipe(Effect.catch(() => Effect.succeed([] as Array<{ name: string; url: string }>))),
+            adoptedProvider,
+            id,
+          )
+          return { ...upRes, urls: formatUrls(urls) }
+        }
+        return upRes
       }
       case "sandbox.sleep": {
         const root = await getRoot()

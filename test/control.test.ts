@@ -1781,4 +1781,203 @@ describe("in-process control plane, streaming boot events, providerFacts & setti
       wakeSrv.stop()
     }
   })
+
+  test("PR #64 review fixes: callerProfile isolation, authoritative firstBoot, handedConfigs expiry guard, teamed providerFacts, and multi-provider secondary up --json", async () => {
+    const { Layer } = await import("effect")
+    const { SandboxProvider } = await import("../src/core/provider.ts")
+    const { createInProcessRunner } = await import("../src/control/in-process.ts")
+    const auth = oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com"], admins: ["ada@example.com"] })
+
+    // 1. Cross-profile callerProfile() isolation: alpha calling `profile ls` must not poison beta's cache entry.
+    const cpTomlPath = join(TMP, "pr64-caller.toml")
+    writeFileSync(
+      cpTomlPath,
+      `[profiles.alpha]\nprovider = "modal"\n[profiles.alpha.modal]\nprofile = "m-alpha"\n[profiles.alpha.ssh]\nenabled = true\n` +
+        `[profiles.alpha.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\nadmins = ["ada@example.com"]\n` +
+        `[profiles.beta]\nprovider = "modal"\n[profiles.beta.modal]\nprofile = "m-beta"\n[profiles.beta.ssh]\nenabled = true\n` +
+        `[profiles.beta.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\nadmins = ["ada@example.com"]\n`,
+    )
+    const cpRoot = tomlRoot(cpTomlPath)
+    const cpRunner = createInProcessRunner({ root: cpRoot, store: new state.Store(":memory:") })
+    try {
+      const sameTeam = { sandbox: { cpu: 12 } }
+      const samePerson = { git: { name: "Ada" } }
+      const lsRes = await cpRunner.complete(
+        { profile: cpRoot.profile("alpha"), identity: { subject: "s", person: "ada", admin: true }, person: {}, team: sameTeam, settings: samePerson },
+        ["profile", "ls", "--json"],
+        undefined,
+      )
+      expect(lsRes.exit).toBe(0)
+      const betaPlan = await cpRunner.complete(
+        { profile: cpRoot.profile("beta"), identity: { subject: "s", person: "ada", admin: true }, person: {}, team: sameTeam, settings: samePerson },
+        ["plan", "box", "--json"],
+        undefined,
+      )
+      expect(betaPlan.exit).toBe(0)
+      expect((betaPlan.document as { resources: { cpu: number } }).resources.cpu).toBe(12)
+    } finally {
+      await cpRunner.dispose()
+    }
+
+    // 2. Authoritative firstBoot (`fresh = true`, already-awake, and `--snapshot`) + 5. multi-provider secondary up.
+    const p1 = fakeProvider()
+    const p2Base = fakeProvider()
+    const p2Def = {
+      ...p2Base.definition,
+      name: "fake2",
+      layer: Layer.effect(
+        SandboxProvider,
+        Effect.map(SandboxProvider, (svc) => ({ ...svc, name: "fake2" })),
+      ).pipe(Layer.provide(p2Base.definition.layer)),
+    }
+    const netPlugin: SandboxPlugin = {
+      id: "pr64-net",
+      kind: "network",
+      register: (ctx) => {
+        ctx.registry.network = {
+          kind: "tailscale",
+          hostname: (n) => n,
+          url: async (n) => `https://${n}.${ctx.provider.name}.test`,
+        }
+      },
+    }
+    const mpRoot = rootFromInput(join(TMP, "pr64-mp.ts"), {
+      profiles: {
+        "fresh-prof": { provider: p1.definition, plugins: [netPlugin], ...SETTINGS, fresh: true, auth },
+        multi: { provider: p1.definition, providers: [p1.definition, p2Def], plugins: [netPlugin], ...SETTINGS, auth },
+      },
+    })
+    const mpStore = new state.Store(":memory:")
+    const mpSrv = serve({ root: mpRoot, host: "127.0.0.1", port: 0, say: () => {}, store: mpStore, wakeEveryMs: 0 })
+    const mpBase = `http://127.0.0.1:${mpSrv.server.port}`
+    process.env.SBX_TOKEN = await idToken("ada@example.com")
+    try {
+      const f1 = await client.ask(mpBase, { profile: "fresh-prof", argv: ["up", "fb-box", "--no-open"] }, { stdout: () => {}, stderr: () => {} })
+      expect(f1.exit).toBe(0)
+      expect(f1.result?.firstBoot).toBe(true)
+
+      const fAwake = await client.ask(mpBase, { profile: "fresh-prof", argv: ["up", "fb-box", "--no-open"] }, { stdout: () => {}, stderr: () => {} })
+      expect(fAwake.exit).toBe(0)
+      expect(fAwake.result?.firstBoot).toBe(false)
+
+      const fSleep = await client.ask(mpBase, { profile: "fresh-prof", argv: ["sleep", "fb-box"] }, { stdout: () => {}, stderr: () => {} })
+      expect(fSleep.exit).toBe(0)
+      expect(mpStore.get("fb-box")?.snapshotId).toBeTruthy()
+
+      const fWakeAgain = await client.ask(mpBase, { profile: "fresh-prof", argv: ["up", "fb-box", "--no-open"] }, { stdout: () => {}, stderr: () => {} })
+      expect(fWakeAgain.exit).toBe(0)
+      expect(fWakeAgain.result?.firstBoot).toBe(true)
+
+      const seedUp = await client.ask(mpBase, { profile: "multi", argv: ["up", "seed-box", "--no-open"] }, { stdout: () => {}, stderr: () => {} })
+      expect(seedUp.exit).toBe(0)
+      const seedSnap = await client.ask(mpBase, { profile: "multi", argv: ["sleep", "seed-box"] }, { stdout: () => {}, stderr: () => {} })
+      expect(seedSnap.exit).toBe(0)
+      const snapId = seedSnap.result?.sandbox?.snapshotId ?? mpStore.get("seed-box")?.snapshotId!
+      const forkSnap = await client.ask(mpBase, { profile: "multi", argv: ["up", "from-snap", "--snapshot", snapId, "--no-open"] }, { stdout: () => {}, stderr: () => {} })
+      expect(forkSnap.exit).toBe(0)
+      expect(forkSnap.result?.firstBoot).toBe(false)
+
+      // 5. Secondary provider wakeup on a fresh clientStore via control-plane engine must resolve urls without error.
+      const secUp = await client.ask(mpBase, { profile: "multi", argv: ["up", "--provider", "fake2", "sec-box", "--no-open"] }, { stdout: () => {}, stderr: () => {} })
+      expect(secUp.exit).toBe(0)
+      expect(secUp.result?.sandbox.plugins.core?.provider).toBe("fake2")
+
+      const clientProfile = resolveProfile("multi", {
+        provider: p1.definition,
+        providers: [p1.definition, p2Def],
+        plugins: [netPlugin],
+        control: { url: mpBase },
+        ...SETTINGS,
+      })
+      const clientStore = new state.Store(":memory:")
+      const clientEngine = await Effect.runPromise(
+        makeEngine({ ...clientProfile, dir: DIR, settings: FULL }, clientStore).pipe(Effect.provide(clientProfile.provider.layer)),
+      )
+      await Effect.runPromise(clientEngine.up("sec-box", { open: false }))
+      expect(clientStore.get("sec-box")?.plugins.core?.provider).toBe("fake2")
+      const secUrls = await Effect.runPromise(clientEngine.urls("sec-box", { refresh: false }))
+      expect(secUrls).toEqual([{ name: "sandbox", url: "https://sec-box.fake2.test" }])
+    } finally {
+      delete process.env.SBX_TOKEN
+      mpSrv.stop()
+    }
+
+    // 3. handedConfigs() skips background SWR when kept OIDC token is near expiry.
+    const swrFile = join(TMP, "pr64-swr.toml")
+    writeFileSync(
+      swrFile,
+      `[profiles.swr2]\nprovider = "modal"\n[profiles.swr2.modal]\nprofile = "t"\n[profiles.swr2.ssh]\nenabled = true\n` +
+        `[profiles.swr2.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\n`,
+    )
+    const swrSrv = serve({ root: tomlRoot(swrFile), host: "127.0.0.1", port: 0, say: () => {}, wakeEveryMs: 0 })
+    const swrUrl = `http://127.0.0.1:${swrSrv.server.port}`
+    try {
+      await client.login(swrUrl, { token: await idToken("ada@example.com"), say: () => {} })
+      const fetched = await client.fetchConfig(swrUrl)
+      const controlDir = join(STATE_DIR, "control")
+      const files = await Array.fromAsync(new Bun.Glob("*.json").scan(controlDir))
+      const keptPath = files
+        .filter((f) => /^[0-9a-f]{16}\.json$/.test(f))
+        .map((f) => join(controlDir, f))
+        .find((p) => (JSON.parse(readFileSync(p, "utf8")) as { url?: string }).url === swrUrl)!
+      const cfgPath = files
+        .filter((f) => f.endsWith(".config.json"))
+        .map((f) => join(controlDir, f))
+        .find((p) => (JSON.parse(readFileSync(p, "utf8")) as { url?: string }).url === swrUrl)!
+      const keptDoc = JSON.parse(readFileSync(keptPath, "utf8")) as Record<string, unknown>
+      writeFileSync(keptPath, JSON.stringify({ ...keptDoc, expiresAt: Math.floor(Date.now() / 1000) + 30 }))
+      writeFileSync(cfgPath, JSON.stringify({ ...fetched, at: Math.floor(Date.now() / 1000) - 3600, defaultProfile: "stale-near-exp" }))
+
+      issuing.refreshes = 0
+      const handed = await client.handedConfigs()
+      expect(handed.find((h) => h.url === swrUrl)?.defaultProfile).toBe("stale-near-exp")
+      await Bun.sleep(150)
+      expect(issuing.refreshes).toBe(0)
+      const renewing = (await Array.fromAsync(new Bun.Glob("*.renewing").scan(controlDir)))
+      expect(renewing).toEqual([])
+    } finally {
+      client.logout(swrUrl)
+      swrSrv.stop()
+    }
+
+    // 4. GET /v1 and GET /v1/config compute and key providerFacts with team settings.
+    const teamFile = join(TMP, "pr64-team-facts.toml")
+    writeFileSync(
+      teamFile,
+      `[profiles.t]\nprovider = "modal"\n[profiles.t.modal]\napp = "base-app"\nprofile = "base-p"\n[profiles.t.ssh]\nenabled = true\n` +
+        `[profiles.t.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\nadmins = ["ada@example.com"]\n`,
+    )
+    const teamToml = tomlRoot(teamFile)
+    const teamDb = fileState({ path: join(TMP, "pr64-team-facts.db") })
+    await writeTeamSetting(teamDb, "t", "ada", "modal.app", "team-app-1")
+    const teamSrv = serve({
+      root: { ...teamToml, profile: (n) => ({ ...teamToml.profile(n), state: teamDb }) },
+      host: "127.0.0.1",
+      port: 0,
+      say: () => {},
+      wakeEveryMs: 0,
+    })
+    const teamUrl = `http://127.0.0.1:${teamSrv.server.port}`
+    try {
+      const hdr = await as("ada@example.com")
+      const v1Res = await fetch(`${teamUrl}/v1`)
+      const v1Json = (await v1Res.json()) as { providerFacts?: Record<string, Record<string, { app?: string }>> }
+      expect(v1Json.providerFacts?.t?.modal?.app).toBe("team-app-1")
+
+      const cfgRes1 = await fetch(`${teamUrl}/v1/config`, { headers: hdr })
+      const cfgJson1 = (await cfgRes1.json()) as { providerFacts?: Record<string, Record<string, { app?: string }>> }
+      expect(cfgJson1.providerFacts?.t?.modal?.app).toBe("team-app-1")
+
+      await writeTeamSetting(teamDb, "t", "ada", "modal.app", "team-app-2")
+      const cfgRes2 = await fetch(`${teamUrl}/v1/config`, { headers: hdr })
+      const cfgJson2 = (await cfgRes2.json()) as { providerFacts?: Record<string, Record<string, { app?: string }>> }
+      expect(cfgJson2.providerFacts?.t?.modal?.app).toBe("team-app-2")
+
+      const v1Res2 = await fetch(`${teamUrl}/v1`)
+      const v1Json2 = (await v1Res2.json()) as { providerFacts?: Record<string, Record<string, { app?: string }>> }
+      expect(v1Json2.providerFacts?.t?.modal?.app).toBe("team-app-2")
+    } finally {
+      teamSrv.stop()
+    }
+  })
 })

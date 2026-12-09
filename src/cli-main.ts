@@ -1275,29 +1275,50 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string, host
         throw fail(text(cause))
       }
       const sandboxName = name()
-      const before = store.get(sandboxName)
-      const firstBoot = !before || (before.status === "new" && !before.snapshotId)
-      const urls = await quietly(v.json, () =>
-        engine((e) =>
-          Effect.gen(function* () {
-            yield* e.up(sandboxName, {
-              ...(v.repo ? { repo: v.repo } : {}),
-              ...(v.branch ? { branch: v.branch } : {}),
-              ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
-              ...(v["reserve-key"] !== undefined ? { reserveKey: v["reserve-key"] } : {}),
-              ...(v.tag?.length ? { tags } : {}),
-              ...(v["wait-setup"] ? { waitSetup: true } : {}),
-              ...(v["no-start"] ? { start: false } : {}),
-              pair: v.pair ?? false,
-              open: !v["no-open"],
-            })
-            if (!v.json && !host?.onUpResult) return null
-            return v.json
-              ? yield* e.urls(sandboxName, { refresh: false })
-              : yield* e.urls(sandboxName, { refresh: false }).pipe(Effect.catch(() => Effect.succeed(null)))
-          }),
+      let firstBoot = false
+      const initialProvider = providerFor(sandboxName)
+      const effectiveInitial = initialProvider ?? root.profile(profileName).provider.name
+      const wantUrls = Boolean(v.json || host?.onUpResult)
+      let urls = await quietly(v.json, () =>
+        engine(
+          (e) =>
+            Effect.gen(function* () {
+              yield* e.up(sandboxName, {
+                ...(v.repo ? { repo: v.repo } : {}),
+                ...(v.branch ? { branch: v.branch } : {}),
+                ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
+                ...(v["reserve-key"] !== undefined ? { reserveKey: v["reserve-key"] } : {}),
+                ...(v.tag?.length ? { tags } : {}),
+                ...(v["wait-setup"] ? { waitSetup: true } : {}),
+                ...(v["no-start"] ? { start: false } : {}),
+                pair: v.pair ?? false,
+                open: !v["no-open"],
+                onFirstBoot: (value) => { firstBoot = value },
+              })
+              if (!wantUrls) return null
+              const adoptedProvider = madeOn(root, store, sandboxName)
+              return yield* e.urls(sandboxName, { refresh: false }).pipe(
+                Effect.catch((err) => {
+                  if (adoptedProvider && adoptedProvider !== effectiveInitial) return Effect.succeed(undefined)
+                  return v.json ? Effect.fail(err) : Effect.succeed(null)
+                }),
+              )
+            }),
+          initialProvider,
         ),
       )
+      if (wantUrls && urls === undefined) {
+        const adoptedProvider = madeOn(root, store, sandboxName)
+        urls = await quietly(v.json, () =>
+          engine(
+            (e) =>
+              v.json
+                ? e.urls(sandboxName, { refresh: false })
+                : e.urls(sandboxName, { refresh: false }).pipe(Effect.catch(() => Effect.succeed(null))),
+            adoptedProvider,
+          ),
+        )
+      }
       const updated = store.get(sandboxName)
       if (updated) {
         host?.onSandboxMutated?.(profileName, sandboxName)

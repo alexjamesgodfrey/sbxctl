@@ -811,13 +811,100 @@ describe("runner.sh post.d backgrounding, async overlay barrier, boot-serial-don
     }
   })
 
-  test("M3: docker.sh records /run/sbx/bg/dockerd.pid on fresh boot and aws/guest/boot.sh always writes /run/sbx/bg/aws-edge.pid", () => {
+  test("M3: docker.sh waits synchronously in start_docker() while docker/guest/boot.sh runs in # sbx-parallel: boot; aws/guest/boot.sh always writes /run/sbx/bg/aws-edge.pid", () => {
     const dockerSh = readFileSync(join(import.meta.dir, "../src/plugins/docker/guest/docker.sh"), "utf8")
-    expect(dockerSh.split("\n")[1]).toBe("# sbx-parallel: boot")
-    expect(dockerSh).toContain("echo $! > /run/sbx/bg/dockerd.pid")
+    expect(dockerSh.split("\n")[1]).not.toBe("# sbx-parallel: boot")
+    expect(dockerSh).not.toContain("/run/sbx/bg/dockerd.pid")
+    expect(dockerSh).toContain("for _ in $(seq 1 1200); do docker info >/dev/null 2>&1 && break; sleep 0.05; done")
+
+    const dockerBoot = readFileSync(join(import.meta.dir, "../src/plugins/docker/guest/boot.sh"), "utf8")
+    expect(dockerBoot.split("\n")[0]).toBe("# sbx-parallel: boot")
 
     const awsBoot = readFileSync(join(import.meta.dir, "../src/plugins/aws/guest/boot.sh"), "utf8")
     expect(awsBoot).toContain("\necho $! > /run/sbx/bg/aws-edge.pid\n")
     expect(awsBoot).not.toContain('"$EDGE_CA_BAKED" = "1" ] || echo $!')
+  })
+
+  test("PR #64 guest fixes: tailscale-ssh keeps authkey in /run/sbx/ts2-authkey (not env) and runner.sh unsets SBX_ONE_SHOT after boot.d", async () => {
+    const ts2Plugin = readFileSync(join(import.meta.dir, "../src/plugins/tailscale-ssh/index.ts"), "utf8")
+    expect(ts2Plugin).toContain('/run/sbx/ts2-authkey')
+    expect(ts2Plugin).not.toContain("TS2_AUTHKEY")
+
+    const root = newRoot()
+    const runSbx = join(root, "run-sbx")
+    const libSbx = join(root, "lib-sbx")
+    const nitroDir = join(root, "run-nitro")
+    const varLog = join(root, "var-log")
+    const binDir = join(root, "bin")
+    const homeDir = join(root, "root")
+    const profileEnv = join(root, "profile-env.sh")
+    const tsArgsOut = join(root, "ts-args.txt")
+    const siblingEnvOut = join(root, "sibling-env.txt")
+    const postEnvOut = join(root, "post-env.txt")
+    mkdirSync(join(runSbx, "boot.d"), { recursive: true })
+    mkdirSync(join(runSbx, "post.d"), { recursive: true })
+    mkdirSync(libSbx, { recursive: true })
+    mkdirSync(nitroDir, { recursive: true })
+    mkdirSync(varLog, { recursive: true })
+    mkdirSync(binDir, { recursive: true })
+    mkdirSync(homeDir, { recursive: true })
+
+    writeFileSync(join(binDir, "tailscaled"), "#!/usr/bin/env bash\nwhile [ $# -gt 0 ]; do case \"$1\" in --socket=*) mkdir -p \"$(dirname \"${1#--socket=}\")\"; touch \"${1#--socket=}\";; esac; shift; done\nsleep 2\n", { mode: 0o700 })
+    writeFileSync(
+      join(binDir, "tailscale"),
+      `#!/usr/bin/env bash\nif [ "$2" = "up" ]; then printf '%s\n' "$@" > '${tsArgsOut}'; elif [ "$2" = "status" ]; then echo '{"Self":{"ID":"node-123"}}'; fi\n`,
+      { mode: 0o700 },
+    )
+    // Make `[ -S "$T2SOCK" ]` pass immediately by creating a unix socket before boot, or replace `-S` check with `-e` in mock test.
+    const ts2Boot = readFileSync(join(import.meta.dir, "../src/plugins/tailscale-ssh/guest/boot.sh"), "utf8")
+      .replaceAll("/run/sbx", runSbx)
+      .replaceAll("/var/lib/sbx", libSbx)
+      .replaceAll("/var/lib/tailscale-$SBX_TS2_NAME", join(root, "ts2-state"))
+      .replaceAll("/var/run/tailscale-$SBX_TS2_NAME", join(root, "ts2-run"))
+      .replaceAll("/var/log", varLog)
+      .replaceAll("/root", homeDir)
+      .replaceAll('[ -S "$T2SOCK" ]', '[ -e "$T2SOCK" ]')
+
+    writeFileSync(join(runSbx, "env"), "SBX_FIRST_BOOT=1\nSBX_TS2_NAME='corp'\nSBX_TS2_TAG='tag:corp'\nSBX_TS2_HOSTNAME='sbx-1'\nSBX_TS2_SSH=''\nSBX_ONE_SHOT='SECRET_ONE'\nSECRET_ONE='top-secret-1'\n")
+    writeFileSync(join(runSbx, "ts2-authkey"), "tskey-auth-secret-2", { mode: 0o600 })
+    writeFileSync(join(runSbx, "boot.d", "25-tailscale-ssh.sh"), ts2Boot, { mode: 0o700 })
+    writeFileSync(
+      join(runSbx, "boot.d", "26-sibling-agent.sh"),
+      `# sbx-parallel: agents\nenv > '${siblingEnvOut}'\n`,
+      { mode: 0o700 },
+    )
+    writeFileSync(
+      join(runSbx, "post.d", "10-check.sh"),
+      `printf 'SECRET_ONE=%s SBX_ONE_SHOT=%s TS2=%s\n' "\${SECRET_ONE:-}" "\${SBX_ONE_SHOT:-}" "\${_ts2_key:-}" > '${postEnvOut}'\n`,
+      { mode: 0o700 },
+    )
+
+    const runnerScript = readFileSync(join(import.meta.dir, "../src/core/guest/runner.sh"), "utf8")
+      .replaceAll("/run/sbx-nitro", nitroDir)
+      .replaceAll("/run/sbx", runSbx)
+      .replaceAll("/var/lib/sbx", libSbx)
+      .replaceAll("/var/log", varLog)
+      .replaceAll("/etc/profile.d/sbx-env.sh", profileEnv)
+    const runnerPath = join(runSbx, "boot.sh")
+    writeFileSync(runnerPath, runnerScript, { mode: 0o700 })
+
+    const proc = Bun.spawn(["bash", runnerPath], {
+      stdout: "ignore",
+      stderr: "ignore",
+      env: { PATH: `${binDir}:${process.env.PATH ?? ""}` },
+    })
+    try {
+      const t0 = Date.now()
+      while (Date.now() - t0 < 4000) {
+        if (existsSync(postEnvOut) && existsSync(siblingEnvOut) && existsSync(tsArgsOut)) break
+        await Bun.sleep(20)
+      }
+      expect(readFileSync(tsArgsOut, "utf8")).toContain("--auth-key=tskey-auth-secret-2")
+      expect(existsSync(join(runSbx, "ts2-authkey"))).toBe(false)
+      expect(readFileSync(siblingEnvOut, "utf8")).not.toContain("tskey-auth-secret-2")
+      expect(readFileSync(postEnvOut, "utf8").trim()).toBe("SECRET_ONE= SBX_ONE_SHOT= TS2=")
+    } finally {
+      proc.kill("SIGKILL")
+    }
   })
 })

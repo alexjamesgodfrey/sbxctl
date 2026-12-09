@@ -211,12 +211,13 @@ const renewed = async (kept: Kept): Promise<Kept | null> => {
  * What to send as `Authorization: Bearer`: SBX_TOKEN, else this machine's sign-in, renewed when
  * it is about to end. Undefined without either: a control plane on this machine takes that.
  */
-export const bearer = async (given: string): Promise<string | undefined> => {
+export const bearer = async (given: string, options: { readonly renew?: boolean } = {}): Promise<string | undefined> => {
   if (process.env.SBX_TOKEN) return process.env.SBX_TOKEN.trim()
   const url = controlUrl(given)
   const kept = readKept(url)
   if (!kept) return undefined
   if (kept.expiresAt === undefined || kept.expiresAt - Date.now() / 1000 > 60) return kept.token
+  if (options.renew === false) return kept.token
   return ((await renew(kept)) ?? kept).token
 }
 
@@ -242,12 +243,12 @@ const signIn = (url: string, token: string | undefined): Record<string, string> 
   return { authorization: `Bearer ${token}`, ...(access ? { "x-sbx-access-token": access } : {}) }
 }
 
-const authorized = async (url: string, path: string, init: RequestInit = {}): Promise<Response> => {
-  const token = await bearer(url)
+const authorized = async (url: string, path: string, init: RequestInit = {}, options: { readonly renew?: boolean } = {}): Promise<Response> => {
+  const token = await bearer(url, options)
   const headers = { ...(init.headers as Record<string, string> | undefined), ...signIn(url, token) }
   let response = await reach(url, path, { ...init, headers })
   // A sign-in that ended between two commands: renewed once, and asked again.
-  if (response.status === 401 && token && !process.env.SBX_TOKEN) {
+  if (response.status === 401 && token && !process.env.SBX_TOKEN && options.renew !== false) {
     const kept = readKept(url)
     const fresh = kept ? await renew(kept) : null
     if (fresh && fresh.token !== token) response = await reach(url, path, { ...init, headers: { ...headers, ...signIn(url, fresh.token) } })
@@ -559,9 +560,9 @@ const writeConfigAtomic = (filePath: string, content: string) => {
 }
 
 /** Ask the control plane for its profiles as this person uses them, and keep them on this machine. */
-export const fetchConfig = async (given: string, timeoutMs = 15_000): Promise<HandedConfig> => {
+export const fetchConfig = async (given: string, timeoutMs = 15_000, options: { readonly renew?: boolean } = {}): Promise<HandedConfig> => {
   const url = controlUrl(given)
-  const found = (await (await authorized(url, "/v1/config", { signal: AbortSignal.timeout(timeoutMs) })).json()) as {
+  const found = (await (await authorized(url, "/v1/config", { signal: AbortSignal.timeout(timeoutMs) }, options)).json()) as {
     defaultProfile?: unknown
     profiles?: unknown
     providerFacts?: Readonly<Record<string, Readonly<Record<string, ProviderFacts>>>>
@@ -606,12 +607,16 @@ export const handedConfigs = async (options: { readonly fresh?: boolean } = {}):
       const before = readHanded(url)
       if (before && !options.fresh) {
         if (Date.now() / 1000 - before.at >= HANDED_SECONDS && !revalidating.has(url)) {
-          const refresh = fetchConfig(url, 5_000)
-            .catch(() => undefined)
-            .finally(() => {
-              if (revalidating.get(url) === refresh) revalidating.delete(url)
-            })
-          revalidating.set(url, refresh)
+          const kept = process.env.SBX_TOKEN ? null : readKept(url)
+          const nearExpiry = kept !== null && kept.expiresAt !== undefined && kept.expiresAt - Date.now() / 1000 <= 60
+          if (!nearExpiry) {
+            const refresh = fetchConfig(url, 5_000, { renew: false })
+              .catch(() => undefined)
+              .finally(() => {
+                if (revalidating.get(url) === refresh) revalidating.delete(url)
+              })
+            revalidating.set(url, refresh)
+          }
         }
         return before
       }

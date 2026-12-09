@@ -166,6 +166,8 @@ export interface UpOptions {
    * "overlay:ready", etc.), invoked even on a control plane (`served() === true`) so `/v1/run`
    * can stream events to clients while the sandbox boots. */
   readonly onBootEvent?: (event: string) => void
+  /** Called with the authoritative `firstBoot` decision once known (already awake, control result, or local resolve). */
+  readonly onFirstBoot?: (firstBoot: boolean) => void
 }
 
 /** What `sbx wake --due` did about one sandbox whose schedule asked for a wake. */
@@ -871,6 +873,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           yield* sharing.refresh(name)
           firstBoot = !before || (before.snapshotId === null && before.status !== "awake")
         }
+        options.onFirstBoot?.(firstBoot)
         const sandbox = store.get(name)
         if (!sandbox || sandbox.profile !== profile.name) return yield* fail(`${name} is not among ${profile.name}'s sandboxes after all`)
         const instance = yield* running(sandbox)
@@ -962,6 +965,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
         const already = yield* running(sandbox)
         if (already) {
+          options.onFirstBoot?.(false)
           say(`${name} is already awake`)
           if (unseen) return
           if (options.waitSetup) yield* waitSetup(name, already)
@@ -982,6 +986,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         // NEW --snapshot ID`).
         const fresh = settings.fresh === true && sandbox.snapshotId !== null && !unseen && !options.resume && options.snapshot === undefined
         const firstBoot = sandbox.snapshotId === null || fresh
+        options.onFirstBoot?.(firstBoot)
         const flags = { firstBoot, planning: false, unattended: Boolean(options.unattended), skipStart: options.start === false }
         const from = !firstBoot ? undefined : (options.scratch?.image ?? (yield* memoizedStartSpec()))
         const spec = yield* sandboxSpec(sandbox, flags)
@@ -1246,8 +1251,15 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     /** Where a running sandbox is reached: its own address, then each published port. */
     const urls = (name: string, options: { readonly refresh?: boolean } = {}) =>
       Effect.gen(function* () {
-        const sandbox = options.refresh === false ? yield* needLocal(name) : yield* need(name)
         const network = registry.network
+        if (control && options.refresh === false && network && network.kind !== "ssh") {
+          const cached = recentUp.get(name)
+          const current = store.get(name)
+          if (cached && cached.urls && (!current || cached.instanceId === current.instanceId)) {
+            return [...cached.urls]
+          }
+        }
+        const sandbox = options.refresh === false ? yield* needLocal(name) : yield* need(name)
         if (!network) return [] as Array<{ name: string; url: string }>
         const cached = recentUp.get(name)
         if (options.refresh === false && network.kind !== "ssh" && cached && cached.instanceId === sandbox.instanceId && cached.urls) {

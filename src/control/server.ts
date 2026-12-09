@@ -904,7 +904,24 @@ export const serve = (options: ServeOptions) => {
     if (path === "/healthz") return new Response("ok\n")
     await fresh()
     if (path === "/v1" && request.method === "GET") {
-      const providerFacts = inProcess ? await inProcess.providerFactsFor(now.profiles).catch(() => undefined) : undefined
+      let providerFacts: About["providerFacts"]
+      if (inProcess) {
+        const teamed = new Map<string, ProfileConfig>()
+        const teamKeys = new Map<string, string>()
+        await Promise.all(
+          [...now.profiles.entries()].map(async ([name, profile]) => {
+            if (!profile.state) {
+              teamed.set(name, profile)
+              return
+            }
+            const team = await teamOf(profile).catch(() => null)
+            if (team === null) return
+            teamed.set(name, withTeamOf(profile, team))
+            if (Object.keys(team).length) teamKeys.set(name, JSON.stringify(team))
+          }),
+        )
+        if (teamed.size) providerFacts = await inProcess.providerFactsFor(teamed, teamKeys).catch(() => undefined)
+      }
       return json({ name: "sbxctl", version: pkg.version, profiles: [...now.profiles.keys()], defaultProfile: now.defaultProfile ?? "", signIn: now.signIn, ...(providerFacts ? { providerFacts } : {}) } satisfies About)
     }
     const carried = /^\/v1\/carry\/([A-Za-z0-9_-]+)$/.exec(path)
@@ -931,19 +948,24 @@ export const serve = (options: ServeOptions) => {
       )
       const visible = new Map<string, ProfileConfig>()
       for (const name of admittedNames) if (name) visible.set(name, profiles.get(name)!)
-      const [entries, providerFacts] = await Promise.all([
-        Promise.all(
-          [...visible.entries()].map(async ([name, profile]) => {
-            const [settings, team] = who.identity
-              ? name === who.profile.name
-                ? [who.settings, who.team]
-                : await Promise.all([settingsOf(profile, who.identity.person, true), teamOf(profile, true)])
-              : [undefined, undefined]
-            return [name, sectionsForClient(root.toml!, name, settings, team)] as const
-          }),
-        ),
-        inProcess ? inProcess.providerFactsFor(visible).catch(() => undefined) : Promise.resolve(undefined),
-      ])
+      const resolved = await Promise.all(
+        [...visible.entries()].map(async ([name, profile]) => {
+          const [settings, team] = who.identity
+            ? name === who.profile.name
+              ? [who.settings, who.team]
+              : await Promise.all([settingsOf(profile, who.identity.person, true), teamOf(profile, true)])
+            : [undefined, undefined]
+          return { name, profile, settings, team }
+        }),
+      )
+      const entries = resolved.map(({ name, settings, team }) => [name, sectionsForClient(root.toml!, name, settings, team)] as const)
+      const teamed = new Map<string, ProfileConfig>()
+      const teamKeys = new Map<string, string>()
+      for (const { name, profile, team } of resolved) {
+        teamed.set(name, team ? withTeamOf(profile, team) : profile)
+        if (team && Object.keys(team).length) teamKeys.set(name, JSON.stringify(team))
+      }
+      const providerFacts = inProcess ? await inProcess.providerFactsFor(teamed, teamKeys).catch(() => undefined) : undefined
       const all = Object.fromEntries(entries)
       return json({ defaultProfile: defaultProfile in all ? defaultProfile : (Object.keys(all)[0] ?? defaultProfile), profiles: all, person: who.identity?.person ?? me(), ...(providerFacts ? { providerFacts } : {}) })
     }

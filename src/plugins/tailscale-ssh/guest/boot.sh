@@ -3,10 +3,15 @@
 # to hosts there. No keys: the tailnet identity is the credential. Not fatal if it can't join.
 T2DIR="/var/lib/tailscale-$SBX_TS2_NAME"; T2SOCK="/var/run/tailscale-$SBX_TS2_NAME/tailscaled.sock"
 mkdir -p "$T2DIR" "$(dirname "$T2SOCK")"
+_ts2_key=""
+if [ -f /run/sbx/ts2-authkey ]; then
+  IFS= read -r _ts2_key < /run/sbx/ts2-authkey || true
+  rm -f /run/sbx/ts2-authkey
+fi
 tailscaled --tun=userspace-networking --statedir="$T2DIR" --socket="$T2SOCK" --port=0 \
   >"/var/log/tailscaled-$SBX_TS2_NAME.log" 2>&1 &
 for _ in $(seq 1 500); do [ -S "$T2SOCK" ] && break; sleep 0.02; done
-if tailscale --socket="$T2SOCK" up ${TS2_AUTHKEY:+--auth-key="$TS2_AUTHKEY"} --hostname="$SBX_TS2_HOSTNAME" \
+if tailscale --socket="$T2SOCK" up ${_ts2_key:+--auth-key="$_ts2_key"} --hostname="$SBX_TS2_HOSTNAME" \
     --advertise-tags="$SBX_TS2_TAG" --accept-dns=false --timeout=90s; then
   _ts2_id=$(tailscale --socket="$T2SOCK" status --json | jq -r '.Self.ID // ""')
   printf '%s\n' "$_ts2_id" > /var/lib/sbx/ts2-node-id
@@ -25,4 +30,4 @@ if tailscale --socket="$T2SOCK" up ${TS2_AUTHKEY:+--auth-key="$TS2_AUTHKEY"} --h
 else
   echo "[sbx] warning: could not join the $SBX_TS2_NAME tailnet"
 fi
-unset TS2_AUTHKEY
+unset _ts2_key
