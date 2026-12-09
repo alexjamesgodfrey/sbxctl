@@ -1,5 +1,5 @@
-# Runs the typecheck and test suite on pull requests before merge, on both Linux (which runs the
-# GNU guest-script tests) and macOS (which runs the Rex.app tests and matches the release runner).
+# Runs the typecheck and test suite on pull requests before merge, on Linux (which runs the GNU
+# guest-script tests). macOS runs in test-macos.yml on merge to main or by manual dispatch.
 name: test
 
 on:
@@ -15,13 +15,9 @@ concurrency:
 
 jobs:
   test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: test (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2

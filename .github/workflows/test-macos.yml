@@ -1,0 +1,30 @@
+# Runs the typecheck and test suite on macOS (which runs the Rex.app tests and matches the
+# release runner), on merge to main and when triggered manually (not on every pull request).
+name: test-macos
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - run: bunx tsc --noEmit
+      # The runner is slower than a laptop: a test that runs sbx many times gets more time.
+      - run: bun test --timeout 30000
