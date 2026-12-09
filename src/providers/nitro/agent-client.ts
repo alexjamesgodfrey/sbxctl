@@ -1155,22 +1155,16 @@ export class AgentClient {
     }
   }
 
-  /**
-   * Atomically claim a warm-standby or cold-agent pod (`POST /pods/<podIp>/v1/claim?stream=1`).
-   *
-   * Resolves as soon as HTTP `200` headers arrive (returning `{ status: 200, done }`) and streams
-   * `S:`/`E:`/`P:` boot lines chunk-by-chunk into `onLine`. Returns `{ status: 409 }` on atomic
-   * claim race loss.
-   */
-  async claimStream(
+  private async postLineStream(
     target: AgentTarget,
-    claimPayload: Record<string, unknown>,
-    onLine: (line: string) => void,
+    action: "claim" | "rollback",
+    payload: Record<string, unknown>,
+    onLine?: (line: string) => void,
     signal?: AbortSignal,
     opts: { readonly timeoutMs?: number } = {},
   ): Promise<AgentClaimStreamResult> {
-    const path = `/pods/${target.podIp}/v1/claim?stream=1`
-    const body = JSON.stringify(claimPayload)
+    const path = `/pods/${target.podIp}/v1/${action}?stream=1`
+    const body = JSON.stringify(payload)
     const { res, topology } = await this.fetchGateway(target, "POST", path, {
       body,
       extraHeaders: { "content-type": "application/json" },
@@ -1185,11 +1179,11 @@ export class AgentClient {
     }
     if (res.status === 502 || res.status === 503 || res.status === 504) {
       const errBody = await res.text().catch(() => "")
-      throw new AgentUnavailableError(`agent claim unavailable (HTTP ${res.status}): ${errBody.slice(0, 200)}`)
+      throw new AgentUnavailableError(`agent ${action} unavailable (HTTP ${res.status}): ${errBody.slice(0, 200)}`)
     }
     if (res.status < 200 || res.status >= 300) {
       const errBody = await res.text().catch(() => "")
-      throw new AgentRequestError(`agent claim failed (HTTP ${res.status}): ${errBody.slice(0, 300)}`, res.status, errBody)
+      throw new AgentRequestError(`agent ${action} failed (HTTP ${res.status}): ${errBody.slice(0, 300)}`, res.status, errBody)
     }
 
     const bodyStream = res.body
@@ -1214,14 +1208,14 @@ export class AgentClient {
           if (value && value.length > 0) {
             buf += decoder.decode(value, { stream: true })
             if (buf.length > MAX_LINE_BUF_CHARS) {
-              throw new Error(`agent claimStream line exceeded ${MAX_LINE_BUF_CHARS} chars`)
+              throw new Error(`agent ${action}Stream line exceeded ${MAX_LINE_BUF_CHARS} chars`)
             }
             let nl = buf.indexOf("\n")
             while (nl >= 0) {
               const line = buf.slice(0, nl).replace(/\r$/, "")
               buf = buf.slice(nl + 1)
               nl = buf.indexOf("\n")
-              if (line) onLine(line)
+              if (line) onLine?.(line)
             }
           }
           if (eof) {
@@ -1230,7 +1224,7 @@ export class AgentClient {
           }
         }
         const tail = `${buf}${decoder.decode()}`.replace(/\r$/, "")
-        if (tail) onLine(tail)
+        if (tail) onLine?.(tail)
       } catch (cause) {
         if (!signal?.aborted) throw cause
       } finally {
@@ -1321,6 +1315,40 @@ export class AgentClient {
     } catch {
       // Best-effort rollback only.
     }
+  }
+
+  /**
+   * Atomically claim a warm-standby or cold-agent pod (`POST /pods/<podIp>/v1/claim?stream=1`).
+   *
+   * Resolves as soon as HTTP `200` headers arrive (returning `{ status: 200, done }`) and streams
+   * `S:`/`E:`/`P:` boot lines chunk-by-chunk into `onLine`. Returns `{ status: 409 }` on atomic
+   * claim race loss.
+   */
+  async claimStream(
+    target: AgentTarget,
+    claimPayload: Record<string, unknown>,
+    onLine: (line: string) => void,
+    signal?: AbortSignal,
+    opts: { readonly timeoutMs?: number } = {},
+  ): Promise<AgentClaimStreamResult> {
+    return this.postLineStream(target, "claim", claimPayload, onLine, signal, opts)
+  }
+
+  /**
+   * Roll a claimed running sandbox back in-place to a target snapshot (`POST /pods/<podIp>/v1/rollback?stream=1`).
+   *
+   * Resolves as soon as HTTP `200` headers arrive (returning `{ status: 200, done }`) and streams
+   * `S:`/`E:`/`P:` boot lines chunk-by-chunk into `onLine`. Returns `{ status: 409 }` if a rollback
+   * is already in progress.
+   */
+  async rollbackStream(
+    target: AgentTarget,
+    payload: Record<string, unknown>,
+    onLine?: (line: string) => void,
+    signal?: AbortSignal,
+    opts: { readonly timeoutMs?: number } = {},
+  ): Promise<AgentClaimStreamResult> {
+    return this.postLineStream(target, "rollback", payload, onLine, signal, opts)
   }
 
   /**
