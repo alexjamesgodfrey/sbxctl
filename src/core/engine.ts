@@ -195,6 +195,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const registry: Registry = { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }
     // The profile's own provider, or another one a sandbox of it can be made on (config.ts, onProvider).
     const own = providersOf(profile)[0]!.name === provider.name
+    const controlUrl = profile.direct?.control?.url ?? profile.control?.url ?? (process.env.SBX_CONTROL_PUBLIC_URL?.trim() || undefined)
     const pctx: ProfileContext = {
       profile: {
         name: profile.name,
@@ -203,6 +204,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         providerDir: own ? profile.dir : join(profile.dir, "providers", provider.name),
         flags: own ? `-p ${profile.base}` : `-p ${profile.base} --provider ${provider.name}`,
         ...(profile.source ? { source: profile.source } : {}),
+        ...(controlUrl ? { controlUrl } : {}),
       },
       settings,
       provider: {

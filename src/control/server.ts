@@ -37,6 +37,8 @@ import { catalogStateOf, defaultsProfileOf, profileWithTeam, sectionsForClient, 
 import { STATE_DIR } from "../core/host.ts"
 import type { StateProvider } from "../core/state-provider.ts"
 import { catalogSnapshot, readCatalog, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
+import { createBoardHost, type BoardHost } from "./board-host.ts"
+import { resolveBoardSigningKey, signBoardUserToken, verifyBoardSandboxToken, verifyBoardUserToken } from "./board-token.ts"
 
 export interface ServeOptions {
   readonly root: Root
@@ -53,6 +55,12 @@ export interface ServeOptions {
   readonly catalog?: StateProvider | null
   /** How long what was read of them is used before it is read again, for a request. */
   readonly freshMs?: number
+  /** Directory where per-profile `@vercel/board` SQLite databases live (defaults to `SBX_BOARD_DIR` or `<STATE_DIR>/board`). */
+  readonly boardDir?: string
+  /** Keep `@vercel/board` databases in memory instead of on disk (tests). */
+  readonly boardMemory?: boolean
+  /** HMAC signing key override for sandbox and internal board bearer tokens (defaults to `SBX_BOARD_SECRET` / `<STATE_DIR>/board-secret`). */
+  readonly boardSecret?: string
 }
 
 /** What a command changes that this process decides with: it reads them again when one is done. */
@@ -251,6 +259,22 @@ export const serve = (options: ServeOptions) => {
     carry.child.kill()
   }
 
+  let boardHost: BoardHost | undefined
+  const getBoardHost = () =>
+    (boardHost ??= createBoardHost({
+      ...((options.boardDir ?? process.env.SBX_BOARD_DIR?.trim())
+        ? { dir: options.boardDir ?? process.env.SBX_BOARD_DIR?.trim() }
+        : {}),
+      ...(options.boardMemory ? { memory: true } : {}),
+      ...(process.env.SBX_CONTROL_PUBLIC_URL?.trim()
+        ? { publicBaseUrl: process.env.SBX_CONTROL_PUBLIC_URL.trim() }
+        : {}),
+    }))
+  let boardSigningKey: string | undefined
+  const getBoardSigningKey = () =>
+    (boardSigningKey ??= resolveBoardSigningKey(options.boardSecret ? { secret: options.boardSecret } : {}))
+  let listenPort: number | undefined
+
   /**
    * Who a request is from, for the profile it names. One that names none (who am I, what do you
    * serve) is asked of the default profile first and then of the others: a profile can let in
@@ -374,7 +398,19 @@ export const serve = (options: ServeOptions) => {
    * signs in to, as this machine's person would run it themselves.
    */
   const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
-    const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined, [WAKE_FOR]: undefined, [STORED_ENV]: now.snapshot, ...more }
+    const hasBoard = !bare(who.profile) && who.profile.plugins.some((p) => p.id === "board")
+    const boardEnv: Record<string, string | undefined> = hasBoard
+      ? {
+          ...(listenPort !== undefined ? { SBX_BOARD_INTERNAL_URL: `http://127.0.0.1:${listenPort}/v1/board/${who.profile.name}` } : {}),
+          SBX_BOARD_INTERNAL_TOKEN: signBoardUserToken(
+            { profile: who.profile.name, person: who.identity?.person ?? me(), admin: who.identity?.admin ?? true, ttlSeconds: 300 },
+            getBoardSigningKey(),
+          ),
+          ...(options.boardSecret ? { SBX_BOARD_SECRET: options.boardSecret } : {}),
+          ...(options.boardDir ? { SBX_BOARD_DIR: options.boardDir } : {}),
+        }
+      : {}
+    const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined, [WAKE_FOR]: undefined, [STORED_ENV]: now.snapshot, ...boardEnv, ...more }
     if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_EMAIL: who.identity.email, SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }), SBX_TEAM_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.team ?? {} }) })
     else {
       delete env.SBX_PERSON_SETTINGS
@@ -763,6 +799,60 @@ export const serve = (options: ServeOptions) => {
     // The profiles and the team, as resources: each is the sbx command that does it.
     const managed = await manage(request, path, url)
     if (managed) return managed
+    if (path === "/v1/board" && request.method === "GET") {
+      const who = await caller(request, url.searchParams.get("profile"))
+      const origin = process.env.SBX_CONTROL_PUBLIC_URL?.trim().replace(/\/+$/, "") || url.origin
+      const visible: Array<{ profile: string; url: string }> = []
+      for (const name of now.profiles.keys()) {
+        if (who.identity && name !== who.profile.name && !(await admits(request, name))) continue
+        visible.push({ profile: name, url: `${origin}/v1/board/${name}` })
+      }
+      return json({ profiles: visible })
+    }
+    const boardMatch = /^\/v1\/board\/([^/]+)(\/.*)?$/.exec(path)
+    if (boardMatch) {
+      let profileName: string
+      try {
+        profileName = decodeURIComponent(boardMatch[1]!)
+      } catch {
+        throw new Refused(400, "invalid board profile name")
+      }
+      const profile = now.profiles.get(profileName)
+      if (!profile) {
+        throw new Refused(404, `this control plane has no profile called ${profileName}: it serves ${[...now.profiles.keys()].join(", ")}`)
+      }
+      const subpath = boardMatch[2] ?? ""
+      const isPublic =
+        request.method === "GET" &&
+        (subpath === "" || subpath === "/openapi.json" || /^\/avatars\/[^/]+$/.test(subpath))
+      if (isPublic) {
+        return getBoardHost().handleRequest(profileName, request, { kind: "public" })
+      }
+      const authHeader = request.headers.get("authorization") ?? ""
+      const bearer = /^Bearer\s+(\S+)$/i.exec(authHeader)?.[1] ?? ""
+      if (bearer.startsWith("sbx_brd_v1.")) {
+        const claims = verifyBoardSandboxToken(bearer, getBoardSigningKey())
+        if (!claims) throw new Refused(401, "invalid or expired sandbox board token")
+        if (claims.profile !== profileName) {
+          throw new Refused(403, `sandbox board token is for profile ${claims.profile}, not ${profileName}`)
+        }
+        return getBoardHost().handleRequest(profileName, request, { kind: "sandbox", claims })
+      }
+      if (bearer.startsWith("sbx_brd_u1.")) {
+        const claims = verifyBoardUserToken(bearer, getBoardSigningKey())
+        if (!claims) throw new Refused(401, "invalid or expired internal board token")
+        if (claims.profile !== profileName) {
+          throw new Refused(403, `internal board token is for profile ${claims.profile}, not ${profileName}`)
+        }
+        return getBoardHost().handleRequest(profileName, request, { kind: "user", person: claims.person, admin: claims.admin })
+      }
+      const who = await caller(request, profileName)
+      return getBoardHost().handleRequest(profileName, request, {
+        kind: "user",
+        person: who.identity?.person ?? me(),
+        admin: who.identity?.admin ?? true,
+      })
+    }
     if (request.method !== "POST") return json({ error: `there is nothing at ${request.method} ${path}: see GET /v1` }, 404)
     let body: Record<string, unknown>
     try {
@@ -840,7 +930,8 @@ export const serve = (options: ServeOptions) => {
     },
   })
   say(`serving ${[...now.profiles.keys()].join(", ") || (catalogState ? "the profiles made here" : "no profile")} on http://${options.host}:${server.port} (${hostname().split(".")[0]})${now.signIn ? `, signed in to at ${now.signIn.issuer}` : ": no sign-in, every request runs as you"}`)
+  listenPort = server.port
   if (catalogState) say(`profiles and people made here are kept in ${catalogState.description}`)
   if (wakes) say(`acting on the schedules of ${now.scheduled.map((profile) => profile.name).join(", ") || "the profiles made here"} every ${Math.round(wakeEvery / 1000)}s (\`sbx wake --due\`)`)
-  return { server, stop: () => ((stopped = true), clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), server.stop(true)) }
+  return { server, stop: () => ((stopped = true), clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), void boardHost?.close().catch(() => {}), server.stop(true)) }
 }

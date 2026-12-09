@@ -43,6 +43,7 @@ const FILE_ONLY_KEYS = new Set([
   // Provider secrets, and the addresses a secret is sent to: a new one could send a team secret anywhere.
   "codex.secret", "claude.secret", "github.secret", "aws.secret", "aws.role_arn", "s3.secret", "s3.relay_url", "edge.ca_secret",
   "models.key_secret", "models.anthropic_base_url", "models.openai_base_url", "opencode.providers", "egress.header", "egress.allow", "mcp.servers",
+  "board.url", "board.secret", "board.can",
   // Whether the profile is shared at all, and what it is built on.
   "shared", "extends",
 ])

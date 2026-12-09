@@ -100,6 +100,7 @@ const OPT_IN_COMMANDS: Readonly<Record<string, { readonly setting: string; reado
   image: { setting: "image.enabled", on: "true", of: "the image plugin" },
   sessions: { setting: "sessions.enabled", on: "true", of: "the sessions plugin" },
   browse: { setting: "browse.enabled", on: "true", of: "the browse plugin" },
+  board: { setting: "board.enabled", on: "true", of: "the board plugin" },
   reserve: { setting: "nitro.reserve", on: "N (how many sandboxes' worth of room may be held at once)", of: "holding room ahead of time", provider: "nitro" },
 }
 
