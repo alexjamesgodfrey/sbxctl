@@ -18,7 +18,7 @@ import { orderedSteps } from "./image.ts"
 import type {
   Awaitable, CommandContext, ExecResult, Finding, GuestContribution, ImageSpec, Instance, ProfileContext, Registry, SandboxContext, SandboxInfo, SandboxPlugin, SandboxSpec,
 } from "./plugin.ts"
-import { fail, instanceName, SandboxProvider, SbxError, type ProviderInstance } from "./provider.ts"
+import { fail, instanceName, SandboxProvider, SbxError, validateReserveKey, type ProviderInstance } from "./provider.ts"
 import { LEND_NAME_RE, MCP_NAME_RE, NETWORK_FEATURES, ownSecret, publishedPorts, secretOf, VOLUME_NAME_RE, type VolumeMountSpec } from "./plugin.ts"
 import { originOf } from "./repo.ts"
 import { served, type PersonInfo } from "./served.ts"
@@ -129,6 +129,8 @@ export interface UpOptions {
   readonly branch?: string
   /** Boot a brand-new sandbox directly from an existing provider snapshot (`sbx up --snapshot`). */
   readonly snapshot?: string
+  /** Claim or schedule onto a Nitro reservation pool created with `sbx reserve --key KEY`. */
+  readonly reserveKey?: string
   /** For a new sandbox: "preview" makes it one branch's preview (see `sbx preview`). */
   readonly kind?: Kind
   /** Tags to set on it, new or not (tags.ts); the ones it has stay. */
@@ -681,9 +683,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ? Effect.fail(fail(`a repo is "owner/name" or a git URL, not ${JSON.stringify(options.repo)}`))
             : options.snapshot !== undefined && !options.snapshot.trim()
               ? Effect.fail(fail("snapshot id must not be empty"))
-              : control
-                ? asked(name, options)
-                : sharing.exclusive(name, "waking", waking(name, options)).pipe(Effect.asVoid)
+              : Effect.gen(function* () {
+                  if (options.reserveKey !== undefined) {
+                    yield* Effect.try({ try: () => validateReserveKey(options.reserveKey!, "--reserve-key"), catch: asSbx("reserve key") })
+                  }
+                  yield* control
+                    ? asked(name, options)
+                    : sharing.exclusive(name, "waking", waking(name, options)).pipe(Effect.asVoid)
+                })
 
     /**
      * `up` for a profile used through its control plane: the control plane makes or wakes the
@@ -705,6 +712,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             ...(options.repo ? ["--repo", options.repo] : []),
             ...(options.branch ? ["--branch", options.branch] : []),
             ...(options.snapshot ? ["--snapshot", options.snapshot] : []),
+            ...(options.reserveKey ? ["--reserve-key", options.reserveKey] : []),
             ...Object.entries(options.tags ?? {}).flatMap(([key, value]) => ["--tag", `${key}=${value}`]),
             ...(options.waitSetup ? ["--wait-setup"] : []),
             ...(options.start === false ? ["--no-start"] : []),
@@ -735,6 +743,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           if (provider.name === "nitro" || provider.name === "exe") {
             return yield* fail(`${provider.name} keeps one disk per sandbox and cannot fork a new sandbox from a snapshot`)
           }
+        }
+        if (options.reserveKey !== undefined && !provider.supportsReserveKey) {
+          return yield* fail(`--reserve-key is only supported on providers that hold room ahead of time (nitro), not ${provider.name}`)
         }
         if (!sandbox) {
           const chosen = options.repo ?? settings.repo
@@ -811,6 +822,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           memoryMiB: settings.memoryMiB,
           timeoutSeconds: Math.round(settings.timeoutHours * 3600),
           ...(settings.region ? { region: settings.region } : {}),
+          ...(options.reserveKey ? { reserveKey: options.reserveKey } : {}),
         })
         store.update(name, { instanceId: instance.id, status: "awake", wokeAt: Date.now() / 1000 })
         notes(name).set({ resources: { cpu: settings.cpu, memory_mb: settings.memoryMiB } })
@@ -1671,6 +1683,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           }),
         ),
       imageSpec,
+      startSpec: () => promise(startSpec),
       companionSpecs: () =>
         promise(
           Effect.gen(function* () {

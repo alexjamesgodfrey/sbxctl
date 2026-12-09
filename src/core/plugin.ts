@@ -516,6 +516,8 @@ export interface CommandContext extends ProfileContext {
   /** What the profile's image is built from when no plugin changes it (`startFrom`): sbxctl's
    * base, and every plugin's layers. */
   readonly imageSpec: () => ImageSpec
+  /** What a new sandbox starts from, after plugins' `startFrom` hooks (e.g. `[image] base` and `prebuilt`). */
+  readonly startSpec?: () => Promise<ImageSpec>
   /** Sidecar image specs and whether egress proxy is used, computed in planning mode without minting credentials. */
   readonly companionSpecs?: () => Promise<{ readonly sidecarImages: ReadonlyArray<ImageSpec>; readonly hasEgress: boolean }>
   /** Build an image now, without starting anything from it: what the provider calls it. Refused,

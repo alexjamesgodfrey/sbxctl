@@ -27,6 +27,12 @@ export interface CreateRequest {
   readonly memoryMiB: number
   readonly timeoutSeconds: number
   readonly region?: string
+  /** Optional reservation key (`--reserve-key`) to claim/schedule only onto slots reserved with `--key`. */
+  readonly reserveKey?: string
+  /** Optional lazy supplier of the compact gzip+base64 guest bundle (`encodeCompactPayload`),
+   * allowing providers to deliver the bundle during `create` (e.g. warm-standby `--claim`)
+   * without a separate post-create upload exec round-trip. */
+  readonly getCompactBundle?: () => Promise<string>
 }
 
 /** What an instance left behind when it stopped by itself: a snapshot, or why there is none. */
@@ -34,6 +40,9 @@ export type ExitSnapshot = { readonly snapshot: string } | { readonly none: stri
 
 export interface ProviderInstance {
   readonly id: string
+  /** True when `create` already delivered and unpacked the guest bundle (e.g. via warm-standby
+   * `--claim`), so the engine can watch readiness directly without re-uploading the bundle. */
+  readonly bundleDelivered?: boolean
   readonly exec: (command: string, options?: { timeoutSeconds?: number; stdin?: string; onStdout?: (text: string) => void; stopOnLine?: string }) => Effect.Effect<ExecResult, SbxError>
   readonly alive: Effect.Effect<boolean, SbxError>
   readonly awaitSidecars?: Effect.Effect<void, SbxError>
@@ -95,6 +104,8 @@ export interface SandboxProviderShape {
   readonly ephemeralConnectTokens?: boolean
   /** True when explicit `sleep` / `rm` skips leaving an exit snapshot in the background, so callers can omit `discardExitSnapshot` leftover lookups. */
   readonly noExitSnapshotOnTerminate?: boolean
+  /** True when `create` supports claiming/targeting keyed reservations (`sbx reserve --key` / `sbx up --reserve-key`). */
+  readonly supportsReserveKey?: boolean
   readonly create: (request: CreateRequest, options: { readonly announceBuild: (message: string) => void }) => Effect.Effect<ProviderInstance, SbxError | NameInUse>
   /**
    * Capability `images`: build an image now, without starting anything from it, and say what the
@@ -157,6 +168,17 @@ export interface ProviderDefinition {
 }
 
 export const fail = (message: string, cause?: unknown) => new SbxError({ message, cause })
+
+/** Valid Kubernetes label value for `sbx reserve --key` / `sbx up --reserve-key`. */
+export const RESERVE_KEY_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$/
+
+/** Validate a reservation key, failing with an actionable message if invalid. */
+export const validateReserveKey = (raw: string, flag = "--key"): string => {
+  if (!RESERVE_KEY_RE.test(raw)) {
+    throw fail(`${flag} must be 1–63 characters of letters, digits, dots, dashes or underscores, starting and ending with a letter or digit (got ${JSON.stringify(raw)})`)
+  }
+  return raw
+}
 
 /** What a sandbox's instance is called at the provider. Providers and identity policies rely on
  * the `sbx-` prefix. */

@@ -4,6 +4,7 @@
  */
 import { spawn } from "node:child_process"
 import { closeSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs"
+import { createServer, type Socket } from "node:net"
 import { join } from "node:path"
 import { run, sleep, STATE_DIR, type RunResult } from "../../core/host.ts"
 import { SbxError } from "../../core/provider.ts"
@@ -172,6 +173,25 @@ export interface NitroExecWsResult {
 
 export type NitroExecWs = (url: string, options?: NitroExecWsOptions) => Promise<NitroExecWsResult>
 
+export interface NitroPortForwardWsConnection {
+  readonly url: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly ca?: string
+}
+
+export interface NitroPortForwardWsResult {
+  readonly localPort?: number
+  readonly upgradeStatus?: number
+  readonly fallbackToKubectl?: boolean
+  readonly error?: string
+  readonly close?: () => void
+}
+
+export type NitroPortForwardWs = (
+  openConnection: (retry?: { readonly upgradeStatus?: number }) => Promise<NitroPortForwardWsConnection>,
+  options?: { readonly timeoutMs?: number },
+) => Promise<NitroPortForwardWsResult>
+
 /** Everything the provider does goes through local commands (`aws`, `kubectl`, `docker`) and HTTPS: tests replace this. */
 export interface NitroTransport {
   readonly exec: (
@@ -189,6 +209,8 @@ export interface NitroTransport {
   readonly fetch?: NitroFetch
   /** Optional direct Kubernetes WebSocket exec transport (used by defaultNitroTransport). */
   readonly execWs?: NitroExecWs
+  /** Optional direct Kubernetes WebSocket port-forward transport (used by defaultNitroTransport). */
+  readonly portForwardWs?: NitroPortForwardWs
 }
 
 const nitroFetch: NitroFetch = (url, init = {}) => {
@@ -404,7 +426,333 @@ const forward = async (command: string, args: ReadonlyArray<string>): Promise<nu
   }
 }
 
-export const defaultNitroTransport: NitroTransport = { exec: (command, args, options) => run(command, args, options), sleep, forward, fetch: nitroFetch, execWs: nitroExecWs }
+const WS_PF_CHUNK_BYTES = 65_536
+
+interface OpenedPfWs {
+  readonly ws: WebSocket
+  readonly pendingData: Uint8Array[]
+  headerRemaining: number
+  errHeaderRemaining: number
+  closed: boolean
+  errorMsg: string
+  onData?: (chunk: Uint8Array) => void
+  onClose?: (errorMsg?: string) => void
+}
+
+const openPortForwardSocket = (
+  conn: NitroPortForwardWsConnection,
+  timeoutMs: number,
+): Promise<
+  | { readonly ok: true; readonly stream: OpenedPfWs }
+  | { readonly ok: false; readonly upgradeStatus?: number; readonly fallbackToKubectl?: boolean; readonly error: string }
+> =>
+  new Promise((resolve) => {
+    let ws: WebSocket
+    try {
+      ws = new WebSocket(conn.url, {
+        protocols: ["v4.channel.k8s.io"],
+        ...(conn.headers ? { headers: conn.headers } : {}),
+        ...(conn.ca ? { tls: { ca: conn.ca } } : {}),
+      } as any)
+    } catch (cause) {
+      resolve({ ok: false, fallbackToKubectl: true, error: shortMessage(cause) })
+      return
+    }
+    ws.binaryType = "arraybuffer"
+
+    const errDecoder = new TextDecoder("utf-8")
+    const stream: OpenedPfWs = { ws, pendingData: [], headerRemaining: 2, errHeaderRemaining: 2, closed: false, errorMsg: "" }
+    let settled = false
+    let upgradeStatus: number | undefined
+    let errorMsg = ""
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try {
+        ws.close()
+      } catch {
+        // ignore
+      }
+      resolve({ ok: false, fallbackToKubectl: true, error: `portforward websocket timed out after ${Math.round(timeoutMs / 1000)}s` })
+    }, timeoutMs)
+    timer.unref?.()
+
+    ws.onopen = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (ws.protocol !== "v4.channel.k8s.io") {
+        try {
+          ws.close()
+        } catch {
+          // ignore
+        }
+        resolve({ ok: false, fallbackToKubectl: true, error: `unsupported portforward protocol: ${ws.protocol || "(none)"}` })
+        return
+      }
+      resolve({ ok: true, stream })
+    }
+
+    ws.onmessage = (ev) => {
+      const frame = toBytes(ev.data)
+      if (frame.length < 1) return
+      const channel = frame[0]
+      let body = frame.subarray(1)
+      if (channel === 0) {
+        if (stream.headerRemaining > 0) {
+          const skip = Math.min(stream.headerRemaining, body.length)
+          stream.headerRemaining -= skip
+          body = body.subarray(skip)
+        }
+        if (body.length === 0) return
+        if (stream.onData) stream.onData(body)
+        else stream.pendingData.push(new Uint8Array(body))
+      } else if (channel === 1) {
+        // Error channel also starts with a 2-byte LE port header; any bytes after that indicate a port-forward error.
+        if (stream.errHeaderRemaining > 0) {
+          const skip = Math.min(stream.errHeaderRemaining, body.length)
+          stream.errHeaderRemaining -= skip
+          body = body.subarray(skip)
+        }
+        if (body.length > 0) {
+          const decoded = errDecoder.decode(body, { stream: true })
+          stream.errorMsg += decoded
+          errorMsg += decoded
+          try {
+            ws.close()
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    ws.onerror = (ev: any) => {
+      const msg = String(ev?.message ?? ev?.error?.message ?? ev?.error ?? "")
+      const match = /Expected 101 status code:\s*(\d+)/i.exec(msg)
+      if (match) upgradeStatus = Number(match[1])
+      if (msg) {
+        errorMsg ||= msg
+        stream.errorMsg ||= msg
+      }
+    }
+
+    ws.onclose = (ev) => {
+      const tail = errDecoder.decode()
+      if (tail) {
+        stream.errorMsg += tail
+        errorMsg += tail
+      }
+      stream.closed = true
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        resolve({
+          ok: false,
+          ...(upgradeStatus !== undefined ? { upgradeStatus } : {}),
+          fallbackToKubectl: upgradeStatus !== 401,
+          error: errorMsg || ev.reason || `websocket closed (${ev.code})`,
+        })
+        return
+      }
+      stream.onClose?.(stream.errorMsg || undefined)
+    }
+  })
+
+const PF_HALF_CLOSE_IDLE_MS = 2_000
+
+const bridgeSocketToPfWs = (socket: Socket, stream: OpenedPfWs) => {
+  let halfCloseTimer: ReturnType<typeof setTimeout> | null = null
+  const clearHalfCloseTimer = () => {
+    if (halfCloseTimer) {
+      clearTimeout(halfCloseTimer)
+      halfCloseTimer = null
+    }
+  }
+  const closeWs = () => {
+    clearHalfCloseTimer()
+    if (!stream.closed) {
+      try {
+        stream.ws.close()
+      } catch {
+        // ignore
+      }
+    }
+  }
+  const closeBoth = () => {
+    clearHalfCloseTimer()
+    if (!socket.destroyed) socket.destroy()
+    closeWs()
+  }
+  const armHalfCloseTimer = () => {
+    clearHalfCloseTimer()
+    halfCloseTimer = setTimeout(closeBoth, PF_HALF_CLOSE_IDLE_MS)
+    halfCloseTimer.unref?.()
+  }
+  if (socket.destroyed) {
+    closeWs()
+    return
+  }
+  // Attach error/close handlers before flushing buffered data so EPIPE/reset never throws unhandled.
+  socket.removeAllListeners("error")
+  socket.on("error", closeBoth)
+  socket.on("close", closeWs)
+  socket.on("end", () => {
+    if (!socket.destroyed) armHalfCloseTimer()
+  })
+  stream.onData = (chunk) => {
+    if (halfCloseTimer !== null) armHalfCloseTimer()
+    if (!socket.destroyed) socket.write(chunk)
+  }
+  stream.onClose = (channelErr) => {
+    clearHalfCloseTimer()
+    if (channelErr) {
+      if (!socket.destroyed) socket.destroy(new Error(channelErr))
+      return
+    }
+    if (!socket.destroyed) socket.end()
+  }
+  for (const chunk of stream.pendingData) {
+    if (!socket.destroyed) socket.write(chunk)
+  }
+  stream.pendingData.length = 0
+  if (stream.closed) {
+    clearHalfCloseTimer()
+    if (stream.errorMsg && !socket.destroyed) socket.destroy(new Error(stream.errorMsg))
+    else if (!socket.destroyed) socket.end()
+    return
+  }
+  socket.on("data", (data: Buffer) => {
+    if (stream.closed || stream.ws.readyState !== WebSocket.OPEN) return
+    for (let offset = 0; offset < data.length; offset += WS_PF_CHUNK_BYTES) {
+      const end = Math.min(data.length, offset + WS_PF_CHUNK_BYTES)
+      const frame = new Uint8Array(1 + end - offset)
+      frame[0] = 0
+      frame.set(data.subarray(offset, end), 1)
+      try {
+        stream.ws.send(frame)
+      } catch {
+        closeBoth()
+        return
+      }
+    }
+  })
+}
+
+/** Direct in-process Kubernetes WebSocket port-forward (`v4.channel.k8s.io`), avoiding `kubectl port-forward` spawn. */
+export const nitroPortForwardWs: NitroPortForwardWs = async (openConnection, options = {}) => {
+  const timeoutMs = options.timeoutMs ?? 10_000
+  const openWithAuthRetry = async () => {
+    let conn = await openConnection()
+    let opened = await openPortForwardSocket(conn, timeoutMs)
+    if (!opened.ok && opened.upgradeStatus === 401) {
+      conn = await openConnection({ upgradeStatus: 401 })
+      opened = await openPortForwardSocket(conn, timeoutMs)
+    }
+    return opened
+  }
+
+  const opened = await openWithAuthRetry()
+  if (!opened.ok) {
+    return {
+      ...(opened.upgradeStatus !== undefined ? { upgradeStatus: opened.upgradeStatus } : {}),
+      ...(opened.fallbackToKubectl ? { fallbackToKubectl: true } : {}),
+      error: opened.error,
+    }
+  }
+
+  let prewarmed: OpenedPfWs | null = opened.stream
+  const activeSockets = new Set<Socket>()
+  const server = createServer({ allowHalfOpen: true }, (socket) => {
+    activeSockets.add(socket)
+    socket.on("error", () => {
+      if (!socket.destroyed) socket.destroy()
+    })
+    socket.once("close", () => void activeSockets.delete(socket))
+    if (prewarmed && !prewarmed.closed && prewarmed.ws.readyState === WebSocket.OPEN) {
+      const stream = prewarmed
+      prewarmed = null
+      bridgeSocketToPfWs(socket, stream)
+      return
+    }
+    prewarmed = null
+    socket.pause()
+    void (async () => {
+      try {
+        const next = await openWithAuthRetry()
+        if (socket.destroyed) {
+          if (next.ok && !next.stream.closed) {
+            try {
+              next.stream.ws.close()
+            } catch {
+              // ignore
+            }
+          }
+          return
+        }
+        if (!next.ok) {
+          socket.destroy()
+          return
+        }
+        bridgeSocketToPfWs(socket, next.stream)
+        socket.resume()
+      } catch {
+        socket.destroy()
+      }
+    })()
+  })
+
+  try {
+    const localPort = await new Promise<number>((resolve, reject) => {
+      server.once("error", reject)
+      server.listen(0, "127.0.0.1", () => {
+        const addr = server.address()
+        if (!addr || typeof addr === "string") reject(new Error("failed to bind local port-forward listener"))
+        else resolve(addr.port)
+      })
+    })
+    server.unref()
+    return {
+      localPort,
+      close: () => {
+        if (prewarmed && !prewarmed.closed) {
+          try {
+            prewarmed.ws.close()
+          } catch {
+            // ignore
+          }
+        }
+        prewarmed = null
+        for (const sock of activeSockets) {
+          try {
+            sock.destroy()
+          } catch {
+            // ignore
+          }
+        }
+        activeSockets.clear()
+        server.close()
+      },
+    }
+  } catch (cause) {
+    try {
+      opened.stream.ws.close()
+    } catch {
+      // ignore
+    }
+    server.close()
+    return { fallbackToKubectl: true, error: shortMessage(cause) }
+  }
+}
+
+export const defaultNitroTransport: NitroTransport = {
+  exec: (command, args, options) => run(command, args, options),
+  sleep,
+  forward,
+  fetch: nitroFetch,
+  execWs: nitroExecWs,
+  portForwardWs: nitroPortForwardWs,
+}
 
 // ---------------------------------------------------------------- ids
 
@@ -473,3 +821,6 @@ export interface ExitRecord {
 }
 
 export const shortMessage = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)).split("\n")[0]!.slice(0, 400)
+
+/** Label tying reserved nodes/standby pods and keyed sandboxes to a reservation pool (`--key` / `--reserve-key`). */
+export const RESERVATION_KEY = "sbxctl.dev/reservation-key"
