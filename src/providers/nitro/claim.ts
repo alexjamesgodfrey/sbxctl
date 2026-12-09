@@ -181,6 +181,7 @@ export const buildClaimPayload = (opts: {
   readonly timeoutSeconds: number
   readonly token: string
   readonly directRestoreJson: string
+  readonly snapshotFormat?: string
   readonly bundleB64?: string
   readonly env: Readonly<Record<string, string>>
   readonly command: ReadonlyArray<string>
@@ -198,6 +199,7 @@ export const buildClaimPayload = (opts: {
   timeoutSeconds: opts.timeoutSeconds,
   token: opts.token,
   directRestoreJson: opts.directRestoreJson,
+  ...(opts.snapshotFormat && opts.snapshotFormat !== "auto" ? { snapshotFormat: opts.snapshotFormat } : {}),
   ...(opts.bundleB64 ? { bundleB64: opts.bundleB64 } : {}),
   env: opts.env,
   command: opts.command,

@@ -29,6 +29,9 @@ import agentPy from "./guest/agent.py" with { type: "text" }
 import egressPy from "./guest/egress.py" with { type: "text" }
 import launchSh from "./guest/launch.sh" with { type: "text" }
 import layerPy from "./guest/layer.py" with { type: "text" }
+import lazyfsC from "./guest/lazyfs/sbx-lazyfs.c" with { type: "text" }
+import lazyfsH from "./guest/lazyfs/sbximg_format.h" with { type: "text" }
+import sbximgPy from "./guest/sbximg.py" with { type: "text" }
 import snapshotPy from "./guest/snapshot.py" with { type: "text" }
 import type { ImageBuilder } from "./images.ts"
 import { createK8sClient, KubeStatusError, type WatchEvent } from "./k8s.ts"
@@ -62,6 +65,7 @@ import {
   AgentPortForbiddenError,
   buildRestoreParts,
   createSharedProxyManager,
+  inferSnapshotFormat,
   randomPlaceholderAkid,
   type SharedProxyInfo,
 } from "./shared-proxies.ts"
@@ -81,6 +85,7 @@ import {
   shortMessage,
   type NitroConfig,
   type NitroTransport,
+  type SnapshotFormat,
   type SnapshotManifest,
 } from "./types.ts"
 
@@ -133,19 +138,24 @@ export const restoreBlobKeys = (restore?: SnapshotManifest): string[] => {
   ]
 }
 
-/** Generalized layer entry in `direct-restore.json` (extensible for upcoming sync/async overlay layers). */
+/** Generalized layer entry in `direct-restore.json` (extensible for sync/async & lazy `.sbximg` layers). */
 export interface DirectRestoreLayer {
   readonly name: string
   readonly phase: "sync" | "async"
   readonly targetDir: string
   readonly compression: string
   readonly sizeBytes: number
+  readonly format?: SnapshotFormat
+  readonly tocSizeBytes?: number
   readonly cacheUrl?: string
   readonly peerUrl?: string
   readonly peerExp?: string
   readonly peerSig?: string
   readonly s3Url?: string
   readonly cacheWarmUrl?: string
+  readonly fallbackCacheUrl?: string
+  readonly fallbackS3Url?: string
+  readonly fallbackCompression?: string
 }
 
 const SANDBOX = "sbxctl.dev/sandbox"
@@ -319,7 +329,10 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       ...(snap.podsResourceVersion ? { podsResourceVersion: snap.podsResourceVersion } : {}),
     }
   }
-  const runtimeCfgHash = createHash("sha256").update(`${launchSh}\0${layerPy}\0${agentPy}`).digest("hex").slice(0, 12)
+  const runtimeCfgHash = createHash("sha256")
+    .update(`${launchSh}\0${layerPy}\0${agentPy}\0${sbximgPy}\0${lazyfsC}\0${lazyfsH}`)
+    .digest("hex")
+    .slice(0, 12)
   const legacyStandbyCfgHash = createHash("sha256").update(`${launchSh}\0${layerPy}`).digest("hex").slice(0, 12)
   const runtimeConfigMapName = `${config.prefix}-runtime-${runtimeCfgHash}`
   const BLOB_CACHE_TTL_MS = 300_000
@@ -434,7 +447,14 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           namespace: ns,
           labels: { "sbxctl.dev/app": config.app, [ROLE]: "runtime-cfg" },
         },
-        data: { "launch.sh": launchSh, "layer.py": layerPy, "agent.py": agentPy },
+        data: {
+          "launch.sh": launchSh,
+          "layer.py": layerPy,
+          "agent.py": agentPy,
+          "sbximg.py": sbximgPy,
+          "sbx-lazyfs.c": lazyfsC,
+          "sbximg_format.h": lazyfsH,
+        },
       }
       await apply("creating runtime ConfigMap", [cm])
       runtimeCmEnsured = true
@@ -944,6 +964,11 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       readonly dataKey: string
       readonly compression: string
       readonly sizeBytes: number
+      readonly format?: SnapshotFormat
+      readonly tocSizeBytes?: number
+      readonly fallbackDataKey?: string
+      readonly fallbackCompression?: string
+      readonly fallbackSizeBytes?: number
     }> = [],
     options?: {
       readonly targetNode?: string
@@ -952,12 +977,19 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     },
   ): Promise<string> => {
     if (!restore && !extraLayers.length) return ""
-    const ttl = options?.expiresSeconds ?? 300
+    const ttl = options?.expiresSeconds ?? 900
     const isDelta = restore?.kind === "delta" && Boolean(restore.base)
     const basePart = restore
       ? isDelta
         ? restore.base!
-        : { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }
+        : {
+            id: restore.id,
+            dataKey: restore.dataKey,
+            compression: restore.compression,
+            sizeBytes: restore.sizeBytes,
+            ...(restore.format ? { format: restore.format } : {}),
+            ...(restore.tocSizeBytes ? { tocSizeBytes: restore.tocSizeBytes } : {}),
+          }
       : undefined
     const deltaPart =
       restore && isDelta
@@ -971,7 +1003,13 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         }
       : undefined
 
-    const signPart = async (part: { readonly dataKey: string; readonly compression: string; readonly sizeBytes: number }) => {
+    const signPart = async (part: {
+      readonly dataKey: string
+      readonly compression: string
+      readonly sizeBytes: number
+      readonly format?: SnapshotFormat
+      readonly tocSizeBytes?: number
+    }) => {
       const s3Url = aws.presignS3Get ? await aws.presignS3Get(bucket, part.dataKey, ttl) : null
       const cacheUrl = blobCacheInfo ? signBlobCacheUrl(blobCacheInfo, "GET", part.dataKey, ttl) : ""
       const cacheWarmUrl = blobCacheInfo && s3Url ? signBlobCacheUrl(blobCacheInfo, "WARM", part.dataKey, ttl, s3Url) : ""
@@ -993,9 +1031,12 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           peerSig = binding.peerSig
         }
       }
+      const fmt = inferSnapshotFormat(part)
       return {
         compression: part.compression,
         sizeBytes: part.sizeBytes,
+        ...(fmt === "sbximg" ? { format: fmt } : {}),
+        ...(part.tocSizeBytes ? { tocSizeBytes: part.tocSizeBytes } : {}),
         ...(cacheUrl ? { cacheUrl } : {}),
         ...(peerUrl ? { peerUrl, peerExp, peerSig } : {}),
         ...(s3Url ? { s3Url } : {}),
@@ -1009,13 +1050,26 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       dockerPart ? signPart(dockerPart) : Promise.resolve(undefined),
       Promise.all(
         extraLayers.map(async (layer): Promise<DirectRestoreLayer | null> => {
-          const signed = await signPart(layer)
+          const [signed, fbS3Url] = await Promise.all([
+            signPart(layer),
+            layer.fallbackDataKey && aws.presignS3Get ? aws.presignS3Get(bucket, layer.fallbackDataKey, ttl) : Promise.resolve(null),
+          ])
+          const fbCacheUrl =
+            layer.fallbackDataKey && blobCacheInfo ? signBlobCacheUrl(blobCacheInfo, "GET", layer.fallbackDataKey, ttl) : ""
           if (!signed.cacheUrl && !signed.s3Url) return null
           return {
             name: layer.name,
             phase: layer.phase,
             targetDir: layer.targetDir,
             ...signed,
+            ...(fbCacheUrl ? { fallbackCacheUrl: fbCacheUrl } : {}),
+            ...(fbS3Url ? { fallbackS3Url: fbS3Url } : {}),
+            ...(fbCacheUrl || fbS3Url
+              ? {
+                  fallbackCompression: layer.fallbackCompression ?? "zstd",
+                  ...(layer.fallbackSizeBytes ? { fallbackSizeBytes: layer.fallbackSizeBytes } : {}),
+                }
+              : {}),
           }
         }),
       ),
@@ -1151,7 +1205,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       sandbox: sandboxName,
       token,
       exit_id: exitId,
-      cache_url: opts?.cacheUrlOverride ?? `http://${config.prefix}-blob-cache.${ns}.svc.cluster.local:8081`,
+      cache_url: opts?.cacheUrlOverride ?? `http://${config.prefix}-blob-cache.${getDetectedSystemNamespace() ?? ns}.svc.cluster.local:8081`,
       cache_key_file: "/etc/sbx-cache/token",
       ...(restoreBase
         ? {
@@ -1160,6 +1214,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
               data_key: restoreBase.dataKey,
               compression: restoreBase.compression,
               size_bytes: restoreBase.sizeBytes,
+              ...(restoreBase.format === "sbximg" ? { format: restoreBase.format } : {}),
+              ...(restoreBase.tocSizeBytes ? { toc_size_bytes: restoreBase.tocSizeBytes } : {}),
             },
             ...(restoreDelta
               ? {
@@ -1168,6 +1224,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
                     data_key: restoreDelta.dataKey,
                     compression: restoreDelta.compression,
                     size_bytes: restoreDelta.sizeBytes,
+                    ...(restoreDelta.format === "sbximg" ? { format: restoreDelta.format } : {}),
+                    ...(restoreDelta.tocSizeBytes ? { toc_size_bytes: restoreDelta.tocSizeBytes } : {}),
                   },
                 }
               : {}),
@@ -2215,6 +2273,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             timeoutSeconds: request.timeoutSeconds,
             token: snapToken,
             directRestoreJson: candDirectRestoreJson,
+            ...(config.snapshotFormat !== "auto" ? { snapshotFormat: config.snapshotFormat } : {}),
             ...(bundleB64 ? { bundleB64 } : {}),
             env: effectiveEnv,
             command: request.command,
@@ -2870,6 +2929,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           timeoutSeconds: request.timeoutSeconds,
           token: snapToken,
           directRestoreJson: standbyDirectRestoreJson,
+          ...(config.snapshotFormat !== "auto" ? { snapshotFormat: config.snapshotFormat } : {}),
           ...(bundleB64 ? { bundleB64 } : {}),
           env: standbyHasSharedNode ? effectiveEnv : spec.env,
           command: request.command,
@@ -3155,6 +3215,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           timeoutSeconds: request.timeoutSeconds,
           token: snapToken,
           directRestoreJson: coldDirectRestoreJson,
+          ...(config.snapshotFormat !== "auto" ? { snapshotFormat: config.snapshotFormat } : {}),
           ...(bundleB64 ? { bundleB64 } : {}),
           env: effectiveEnv,
           command: request.command,
@@ -3306,7 +3367,11 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         data: {
           "launch.sh": launchSh,
           "layer.py": layerPy,
+          "sbximg.py": sbximgPy,
+          "sbx-lazyfs.c": lazyfsC,
+          "sbximg_format.h": lazyfsH,
           "disk-mode": diskMode,
+          ...(config.snapshotFormat !== "auto" ? { "snapshot-format": config.snapshotFormat } : {}),
           "disk-gib": String(config.diskGiB),
           hosts: hosts.length ? `${hosts.join("\n")}\n` : "",
           "egress-ca.crt": legacyEgress?.certificate ?? "",
@@ -3619,15 +3684,25 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     if (!blobCacheInfo || !aws.presignS3Get) return { warmed: 0, failed: 0 }
 
     const sched = schedulerClient()
+    const sysNs = k8s ? await detectSystemNamespace().catch(() => undefined) : undefined
     let targets: Array<ProxyPodInfo & { readonly nodeName?: string }> = []
     if (sched?.listBlobCacheNodes) {
       targets = await sched.listBlobCacheNodes(clusterKey, config.app).catch(() => [])
     }
     if (!targets.length && k8s) {
-      const listed = await k8s
-        .list("pod", { labelSelector: `sbxctl.dev/app=${config.app},${ROLE}=blob-cache` })
-        .then((r) => r.items)
-        .catch(() => [])
+      const selector = `sbxctl.dev/app=${config.app},${ROLE}=blob-cache`
+      const sysListed = sysNs
+        ? await k8s
+            .list("pod", { labelSelector: selector, namespace: sysNs })
+            .then((r) => r.items)
+            .catch(() => [])
+        : []
+      const listed = sysListed.length
+        ? sysListed
+        : await k8s
+            .list("pod", { labelSelector: selector })
+            .then((r) => r.items)
+            .catch(() => [])
       const { blobCacheByNode } = collectProxyPodsByNode(listed.map(projectPod), new Map(), config.app)
       sharedProxies.updateCachedProxyMaps({}, {}, blobCacheByNode)
       targets = Object.entries(blobCacheByNode)
@@ -3676,12 +3751,13 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     }
 
     const pfTunnels = new Map<string, Promise<{ readonly localPort: number; readonly close?: () => void } | null>>()
-    const openPortForward = (podName: string) => {
+    const openPortForward = (podName: string, podNs?: string) => {
       if (!k8s?.portForward) return Promise.resolve(null)
-      let p = pfTunnels.get(podName)
+      const pfKey = `${podNs ?? ""}/${podName}`
+      let p = pfTunnels.get(pfKey)
       if (!p) {
         p = k8s
-          .portForward(podName, 8081, { timeoutMs: 10_000 })
+          .portForward(podName, 8081, { ...(podNs ? { namespace: podNs } : {}), timeoutMs: 10_000 })
           .then((res) => {
             if (res.fallbackToKubectl || res.localPort === undefined) {
               res.close?.()
@@ -3690,7 +3766,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             return { localPort: res.localPort, ...(res.close ? { close: res.close } : {}) }
           })
           .catch(() => null)
-        pfTunnels.set(podName, p)
+        pfTunnels.set(pfKey, p)
       }
       return p
     }
@@ -3699,6 +3775,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     let failed = 0
     const sendTargetBlobs = async (target: ProxyPodInfo & { readonly nodeName?: string }) => {
       // Memoize per-node reachability across keys in this batch to avoid repeating timeouts on external clients.
+      const targetNs = target.namespace ?? sysNs
       let directUnreachable = false
       let usePortForwardOnly = false
       const sendWarm = async (pathAndQuery: string, body: string): Promise<boolean> => {
@@ -3717,6 +3794,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           if (!usePortForwardOnly) {
             try {
               const proxied = await k8s.proxyPod(target.podName, 8081, "POST", pathAndQuery, {
+                ...(targetNs ? { namespace: targetNs } : {}),
                 headers: { "Content-Type": "application/json" },
                 body,
                 timeoutMs: k8s.portForward ? 5_000 : 15_000,
@@ -3732,7 +3810,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
               usePortForwardOnly = true
             }
           }
-          const tunnel = await openPortForward(target.podName)
+          const tunnel = await openPortForward(target.podName, targetNs)
           if (!tunnel) return false
           try {
             const status = await httpPostStatus(`http://127.0.0.1:${tunnel.localPort}${pathAndQuery}`, body, 15_000)
@@ -4192,6 +4270,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     sidecarPod: (pod: string, sidecar: string) => `${pod}-${k8sName(sidecar)}`,
     resolveImage,
     ensureRuntimeConfigMap,
+    buildDirectRestoreJson,
     standbyPodSpec,
     loadSharedProxyInfo: sharedProxies.loadSharedProxyInfo,
     invalidateSharedProxyInfo: sharedProxies.invalidateSharedProxyInfo,

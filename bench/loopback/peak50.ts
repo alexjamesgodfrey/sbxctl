@@ -72,7 +72,13 @@ async function createPeakClusterHarness(
   const launchShSrc = readFileSync(join(GUEST_DIR, "launch.sh"), "utf8")
   const layerPySrc = readFileSync(join(GUEST_DIR, "layer.py"), "utf8")
   const agentPySrc = readFileSync(join(GUEST_DIR, "agent.py"), "utf8")
-  const runtimeCfgHash = createHash("sha256").update(`${launchShSrc}\0${layerPySrc}\0${agentPySrc}`).digest("hex").slice(0, 12)
+  const sbximgPySrc = readFileSync(join(GUEST_DIR, "sbximg.py"), "utf8")
+  const lazyfsCSrc = readFileSync(join(GUEST_DIR, "lazyfs", "sbx-lazyfs.c"), "utf8")
+  const lazyfsHSrc = readFileSync(join(GUEST_DIR, "lazyfs", "sbximg_format.h"), "utf8")
+  const runtimeCfgHash = createHash("sha256")
+    .update(`${launchShSrc}\0${layerPySrc}\0${agentPySrc}\0${sbximgPySrc}\0${lazyfsCSrc}\0${lazyfsHSrc}`)
+    .digest("hex")
+    .slice(0, 12)
 
   const objects = new Map<string, KubeObject>()
   const putObj = (plural: string, ns: string, obj: KubeObject) => {

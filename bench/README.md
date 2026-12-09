@@ -30,6 +30,7 @@ bun bench/run.ts actual --profile <PROFILE> --suite lifecycle,burst --warm --con
 - `storage-cache`: Blocking local write-through `sleep` commit + background S3 flush, cross-node intra-AZ peer pull-through (sequential + 4-way concurrent, `0` S3 GETs), and pinned blob warm hit vs evicted miss under LRU churn.
 - `peak50`: N-way warm-standby burst (`0` 409 retries), cold burst @ 25ms scheduling with stale-`resourceVersion` race injection (`0` hangs), and concurrent streaming writeback RSS across DaemonSet pairs.
 - `cow-rollback`: Live snapshot `zstd -T2 -1` vs `gzip -1` compression, and full PID 1 `launch.sh` + TLS `agent.py` in-pod `POST /v1/rollback?stream=1` across Tier-1 local CoW swap, Tier-2 same-base delta skip, and full restore.
+- `lazy-loading`: `sbx-lazyfs` binary footprint (`< 450 KB`), `SBXIMG1` vs `.tar.zst` pack & dedup, real `/dev/fuse` + multi-`lowerdir` `overlayfs` Mount-to-`$READY` (warm NVMe / 1ms intra-AZ peer / 25ms cold S3), agent first-touch workload, and 50-sandbox singleflight burst (run standalone with `--full` for 500 MB + 2 GB fixtures).
 
 ### `actual` suites
 - `lifecycle`: Cold TTI (`sbx up` + first `sbx run -- true`), sequential `sbx run`, `sbx sleep` + wake persistence verification, and `sbx rm`.

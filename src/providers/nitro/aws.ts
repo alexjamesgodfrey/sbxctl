@@ -765,7 +765,11 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
         if (manifest?.dataKey) {
           deletions.push(s3DeleteObject(bucket, manifest.dataKey))
         } else {
-          deletions.push(s3DeleteObject(bucket, `snapshots/${targetId}.tar.zst`), s3DeleteObject(bucket, `snapshots/${targetId}.tar.gz`))
+          deletions.push(
+            s3DeleteObject(bucket, `snapshots/${targetId}.sbximg`),
+            s3DeleteObject(bucket, `snapshots/${targetId}.tar.zst`),
+            s3DeleteObject(bucket, `snapshots/${targetId}.tar.gz`),
+          )
         }
         if (manifest?.dockerKey) {
           if (!manifest.dockerOwner || manifest.dockerOwner === targetId) {
