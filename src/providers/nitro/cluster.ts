@@ -1575,9 +1575,12 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       }
       sharedProxies.updateCachedProxyMaps(nodeProxyByNode, snapshotProxyByNode, blobCacheByNode)
 
+      const knownSystemNs = getDetectedSystemNamespace()
       const hasAnyClusterProxy =
         Boolean(k8s) &&
-        (Object.keys(nodeProxyByNode).length > 0 || Object.keys(snapshotProxyByNode).length > 0)
+        (Object.keys(nodeProxyByNode).length > 0 ||
+          Object.keys(snapshotProxyByNode).length > 0 ||
+          Boolean(knownSystemNs))
       const sharedProxyInfoP = hasAnyClusterProxy ? settled(sharedProxies.loadSharedProxyInfo()) : null
 
       let image: string
@@ -1630,26 +1633,28 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         info: SharedProxyInfo | null,
         npMap: Record<string, ProxyPodInfo>,
         spMap: Record<string, ProxyPodInfo>,
-      ) => ({
-        useSharedSnapshotProxy: Boolean(
-          k8s &&
-            !legacyDisk &&
-            Object.keys(spMap).length > 0 &&
-            (info?.snapshotAdminKey ?? info?.adminKey) &&
-            info?.snapshotSvcIp,
-        ),
-        useSharedNodeProxy: Boolean(
-          k8s &&
-            !legacyDisk &&
-            Object.keys(npMap).length > 0 &&
-            info?.adminKey &&
-            (!edgeSidecar || info.edgeSvcIp) &&
-            (!spec.egress.length || (info.egressSvcIp && info.egressCaCert && info.egressCaHash)),
-        ),
-        hasAgentGateway: Boolean(
-          k8s && !legacyDisk && Object.keys(npMap).length > 0 && info?.agentMasterKey,
-        ),
-      })
+      ) => {
+        const hasSnapInfra = Object.keys(spMap).length > 0 || Boolean(info?.systemNamespace)
+        const hasNodeInfra = Object.keys(npMap).length > 0 || Boolean(info?.systemNamespace)
+        return {
+          useSharedSnapshotProxy: Boolean(
+            k8s &&
+              !legacyDisk &&
+              hasSnapInfra &&
+              (info?.snapshotAdminKey ?? info?.adminKey) &&
+              info?.snapshotSvcIp,
+          ),
+          useSharedNodeProxy: Boolean(
+            k8s &&
+              !legacyDisk &&
+              hasNodeInfra &&
+              info?.adminKey &&
+              (!edgeSidecar || info.edgeSvcIp) &&
+              (!spec.egress.length || (info.egressSvcIp && info.egressCaCert && info.egressCaHash)),
+          ),
+          hasAgentGateway: Boolean(k8s && !legacyDisk && hasNodeInfra && info?.agentMasterKey),
+        }
+      }
 
       let { useSharedSnapshotProxy, useSharedNodeProxy, hasAgentGateway } = computeProxyFlags(
         sharedProxyInfo,
@@ -1739,7 +1744,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         if (
           !sharedProxyInfo &&
           k8s &&
-          (Object.keys(nodeProxyByNode).length > 0 || Object.keys(snapshotProxyByNode).length > 0)
+          (Object.keys(nodeProxyByNode).length > 0 ||
+            Object.keys(snapshotProxyByNode).length > 0 ||
+            Boolean(getDetectedSystemNamespace()))
         ) {
           sharedProxyInfo = await sharedProxies.loadSharedProxyInfo().catch(() => null)
         }
@@ -2139,12 +2146,14 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           proxyRec?.nodeInternalIp ??
           sharedProxies.lastNodeInternalIpByNode[candNode]
         const gatewayPodName = proxyRec?.podName
+        const gatewayPodIp = proxyRec?.podIp
         const gatewayNamespace = proxyRec?.namespace ?? sharedProxyInfo?.systemNamespace ?? undefined
         return {
           clusterKey,
           podIp: candIp,
           podToken,
           ...(nodeInternalIp ? { nodeInternalIp } : {}),
+          ...(gatewayPodIp ? { gatewayPodIp } : {}),
           ...(gatewayPodName ? { gatewayPodName } : {}),
           ...(gatewayNamespace ? { gatewayNamespace } : {}),
         }
@@ -3160,15 +3169,18 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           command: request.command,
         })
 
-        // C14 fix: reuse already-resolved nodeProxy, else quick 2s check or any ready cluster gateway (no 60s stall).
+        // C14 fix: reuse already-resolved nodeProxy, else quick 2s check when another gateway exists or 60s when scaling from 0 nodes.
+        const existingClusterGateway = sharedProxies.pickReadyNodeProxy(scheduledNode)
+        const nodeProxyWaitMs = existingClusterGateway ? 2_000 : 60_000
         const nodeProxyOnNode =
           registeredProxies?.nodeProxy ??
-          (await sharedProxies.lookupProxyForNode("node-proxy", scheduledNode, nodeProxyByNode, 2_000))
-        const fallbackProxy = nodeProxyOnNode ?? sharedProxies.pickReadyNodeProxy(scheduledNode)
+          (await sharedProxies.lookupProxyForNode("node-proxy", scheduledNode, nodeProxyByNode, nodeProxyWaitMs))
+        const fallbackProxy = nodeProxyOnNode ?? existingClusterGateway ?? sharedProxies.pickReadyNodeProxy(scheduledNode)
         const nodeInternalIp = nodeProxyOnNode
           ? (nodeProxyOnNode.nodeInternalIp ?? (await sharedProxies.resolveNodeInternalIp(scheduledNode)))
           : fallbackProxy?.nodeInternalIp
         const gatewayPodName = nodeProxyOnNode?.podName ?? fallbackProxy?.podName
+        const gatewayPodIp = nodeProxyOnNode?.podIp ?? fallbackProxy?.podIp
         const gatewayNamespace =
           nodeProxyOnNode?.namespace ?? fallbackProxy?.namespace ?? sharedProxyInfo?.systemNamespace ?? undefined
         const target: AgentTarget = {
@@ -3176,6 +3188,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           podIp,
           podToken,
           ...(nodeInternalIp ? { nodeInternalIp } : {}),
+          ...(gatewayPodIp ? { gatewayPodIp } : {}),
           ...(gatewayPodName ? { gatewayPodName } : {}),
           ...(gatewayNamespace ? { gatewayNamespace } : {}),
         }

@@ -12,7 +12,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { Cause, Clock, Duration, Effect, Exit, Layer, ManagedRuntime } from "effect"
-import { exportAwsCredentials, invalidateAwsCredentials, presignEksToken, presignS3GetUrl } from "../src/core/aws-sigv4.ts"
+import { canUseDirectAwsHttp, exportAwsCredentials, fetchContainerCredentials, invalidateAwsCredentials, presignEksToken, presignS3GetUrl, readAwsCaBundle } from "../src/core/aws-sigv4.ts"
 import { awsStateDir } from "../src/core/aws-sigv4.ts"
 import { STATE_DIR } from "../src/core/host.ts"
 import type { CoreSettings, SandboxPlugin, SandboxSpec } from "../src/core/plugin.ts"
@@ -5069,7 +5069,7 @@ describe("Track 3: Nitro informer/planCreate, Wave 1 dedup, companion fast path,
       async fetch(httpReq) {
         const url = new URL(httpReq.url)
         const parts = url.pathname.split("/").filter(Boolean)
-        const isNamespaced = parts.includes("namespaces")
+        const isNamespaced = parts.includes("namespaces") && !(parts.length === 4 && parts[2] === "namespaces")
         const nsIdx = parts.indexOf("namespaces")
         const plural = isNamespaced ? (parts[nsIdx + 2] ?? "") : (parts[2] ?? "")
         const name = isNamespaced ? parts[nsIdx + 3] : parts[3]
@@ -6381,13 +6381,14 @@ describe("PR 1 audit fixes: RBAC, scheduler informer/tombstones/leases/RPC, k8s 
         metadata: { name: "node-1", labels: { "kubernetes.io/arch": "arm64" } },
         status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "8", memory: "32Gi", pods: "110" } },
       })
-      const makeStandbyObj = (name: string) => ({
+      const baseCreatedMs = Date.now()
+      const makeStandbyObj = (name: string, createdAtMs: number) => ({
         kind: "Pod",
         metadata: {
           name,
           namespace: "sbx",
           resourceVersion: "5",
-          creationTimestamp: new Date().toISOString(),
+          creationTimestamp: new Date(createdAtMs).toISOString(),
           labels: {
             "sbxctl.dev/app": "sbx",
             "sbxctl.dev/role": "standby",
@@ -6399,13 +6400,13 @@ describe("PR 1 audit fixes: RBAC, scheduler informer/tombstones/leases/RPC, k8s 
             "sbxctl.dev/disk-gib": "30",
             "sbxctl.dev/standby-cfg": standbyCfgHash,
           },
-          annotations: { "sbxctl.dev/expires": new Date(Date.now() + 300_000).toISOString() },
+          annotations: { "sbxctl.dev/expires": new Date(baseCreatedMs + 300_000).toISOString() },
         },
         spec: { nodeName: "node-1" },
         status: { phase: "Running", podIP: "10.99.0.1", containerStatuses: [{ state: { running: {} } }] },
       })
-      objects.set("pods/sbx/standby-gone", makeStandbyObj("standby-gone"))
-      objects.set("pods/sbx/standby-ok", makeStandbyObj("standby-ok"))
+      objects.set("pods/sbx/standby-gone", makeStandbyObj("standby-gone", baseCreatedMs))
+      objects.set("pods/sbx/standby-ok", makeStandbyObj("standby-ok", baseCreatedMs - 10_000))
       const srv = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -6595,7 +6596,7 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
         if (proxied) return proxied
         const url = new URL(httpReq.url)
         const parts = url.pathname.split("/").filter(Boolean)
-        const isNamespaced = parts.includes("namespaces")
+        const isNamespaced = parts.includes("namespaces") && !(parts.length === 4 && parts[2] === "namespaces")
         const nsIdx = parts.indexOf("namespaces")
         const reqNs = isNamespaced ? (parts[nsIdx + 1] ?? "sbx") : ""
         const plural = isNamespaced ? (parts[nsIdx + 2] ?? "") : (parts[2] ?? "")
@@ -9595,6 +9596,310 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
       setInProcessNitroScheduler(null)
       reg.stop()
       h.cleanup()
+    }
+  })
+
+  test("honors readable AWS_CA_BUNDLE PEM in direct SigV4 HTTPS calls and falls back when unreadable or invalid", async () => {
+    const h = fakeNitro()
+    const prevCa = process.env.AWS_CA_BUNDLE
+    const prevEndpoint = process.env.AWS_ENDPOINT_URL
+    const dir = mkdtempSync(join(tmpdir(), "sbx-ca-bundle-"))
+    try {
+      delete process.env.AWS_ENDPOINT_URL
+      const pemPath = join(dir, "ca.pem")
+      const pem = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtest\n-----END CERTIFICATE-----\n"
+      writeFileSync(pemPath, pem)
+
+      process.env.AWS_CA_BUNDLE = pemPath
+      expect(readAwsCaBundle()).toBe(pem)
+      expect(canUseDirectAwsHttp()).toBe(true)
+
+      const seenCas: Array<string | undefined> = []
+      const origFetch = h.transport.fetch!
+      const transport: NitroTransport = {
+        ...h.transport,
+        exec: async (cmd, args, options) => {
+          if (cmd === "aws" && args[0] === "configure" && args[1] === "export-credentials") {
+            return { code: 0, stdout: JSON.stringify({ AccessKeyId: "AKIAEXAMPLE", SecretAccessKey: "secret", SessionToken: "sess" }), stderr: "" }
+          }
+          return h.transport.exec(cmd, args, options)
+        },
+        fetch: async (url, init) => {
+          if (url.startsWith("https://sts.")) {
+            seenCas.push(init?.ca)
+            return {
+              status: 200,
+              headers: new Headers(),
+              text: async () => JSON.stringify({ GetCallerIdentityResponse: { GetCallerIdentityResult: { Account: "123456789012", Arn: "arn:aws:iam::123456789012:root" } } }),
+              body: null,
+            }
+          }
+          return origFetch(url, init)
+        },
+      }
+      const services = createAwsServices(resolveNitroOptions({ region: "us-west-2" }), transport)
+      const who = await services.accountId()
+      expect(who.account).toBe("123456789012")
+      expect(seenCas).toEqual([pem])
+
+      const badPath = join(dir, "bad.pem")
+      writeFileSync(badPath, "not a certificate\n")
+      process.env.AWS_CA_BUNDLE = badPath
+      expect(readAwsCaBundle()).toBeUndefined()
+      expect(canUseDirectAwsHttp()).toBe(false)
+
+      process.env.AWS_CA_BUNDLE = join(dir, "missing.pem")
+      expect(readAwsCaBundle()).toBeUndefined()
+      expect(canUseDirectAwsHttp()).toBe(false)
+    } finally {
+      if (prevCa === undefined) delete process.env.AWS_CA_BUNDLE
+      else process.env.AWS_CA_BUNDLE = prevCa
+      if (prevEndpoint === undefined) delete process.env.AWS_ENDPOINT_URL
+      else process.env.AWS_ENDPOINT_URL = prevEndpoint
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("readSnapshotManifest honors maxAgeMs after bypassCache so restore skips duplicate S3 GETs", async () => {
+    const h = fakeNitro()
+    const prevCa = process.env.AWS_CA_BUNDLE
+    const prevEndpoint = process.env.AWS_ENDPOINT_URL
+    try {
+      delete process.env.AWS_CA_BUNDLE
+      delete process.env.AWS_ENDPOINT_URL
+      let s3Gets = 0
+      let rev = 1
+      const origFetch = h.transport.fetch!
+      const transport: NitroTransport = {
+        ...h.transport,
+        exec: async (cmd, args, options) => {
+          if (cmd === "aws" && args[0] === "configure" && args[1] === "export-credentials") {
+            return { code: 0, stdout: JSON.stringify({ AccessKeyId: "AKIAEXAMPLE", SecretAccessKey: "secret", SessionToken: "sess" }), stderr: "" }
+          }
+          return h.transport.exec(cmd, args, options)
+        },
+        fetch: async (url, init) => {
+          if (url.includes("snapshots/snap-max-age.json")) {
+            s3Gets += 1
+            return {
+              status: 200,
+              headers: new Headers(),
+              text: async () =>
+                JSON.stringify({
+                  version: 2,
+                  id: "snap-max-age",
+                  kind: "base",
+                  image: "img:1",
+                  arch: "arm64",
+                  dataKey: `snapshots/snap-max-age-${rev}.tar.zst`,
+                  compression: "zstd",
+                  sizeBytes: 123,
+                  createdAt: "2026-12-09T00:00:00Z",
+                }),
+              body: null,
+            }
+          }
+          return origFetch(url, init)
+        },
+      }
+      const services = createAwsServices(resolveNitroOptions({ region: "us-west-2" }), transport)
+      const m1 = await services.readSnapshotManifest("my-bucket", "snap-max-age", { bypassCache: true })
+      expect(s3Gets).toBe(1)
+      expect(m1?.dataKey).toBe("snapshots/snap-max-age-1.tar.zst")
+
+      rev = 2
+      const m2 = await services.readSnapshotManifest("my-bucket", "snap-max-age", { maxAgeMs: 5_000 })
+      expect(s3Gets).toBe(1)
+      expect(m2?.dataKey).toBe("snapshots/snap-max-age-1.tar.zst")
+
+      await new Promise((r) => setTimeout(r, 10))
+      const m3 = await services.readSnapshotManifest("my-bucket", "snap-max-age", { maxAgeMs: 1 })
+      expect(s3Gets).toBe(2)
+      expect(m3?.dataKey).toBe("snapshots/snap-max-age-2.tar.zst")
+    } finally {
+      if (prevCa === undefined) delete process.env.AWS_CA_BUNDLE
+      else process.env.AWS_CA_BUNDLE = prevCa
+      if (prevEndpoint === undefined) delete process.env.AWS_ENDPOINT_URL
+      else process.env.AWS_ENDPOINT_URL = prevEndpoint
+    }
+  })
+
+  test("isolated sbx-system shared-proxy cluster scaled to 0 nodes still uses single --cold-agent Pod and waits for DaemonSets", async () => {
+    const h = await makeSharedProxyHarness({ podStartsPending: true })
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      // Simulate cluster scaled to 0 nodes with isolated sbx-system namespace + shared proxy infra.
+      for (const [k] of [...h.objects.entries()]) {
+        if (k.startsWith("nodes/") || k.startsWith("pods/sbx/")) {
+          h.objects.delete(k)
+        }
+      }
+      h.objects.set("namespaces//sbx-system", {
+        apiVersion: "v1",
+        kind: "Namespace",
+        metadata: { name: "sbx-system" },
+      })
+      for (const secName of ["sbx-node-proxy-auth", "sbx-snapshot-proxy-auth", "sbx-agent-master"]) {
+        const key = `secrets/sbx/${secName}`
+        const obj = h.objects.get(key)
+        if (obj) {
+          h.objects.delete(key)
+          obj.metadata.namespace = "sbx-system"
+          h.objects.set(`secrets/sbx-system/${secName}`, obj)
+        }
+      }
+      for (const svcName of ["sbx-snapshot", "sbx-edge", "sbx-egress"]) {
+        const key = `services/sbx/${svcName}`
+        const obj = h.objects.get(key)
+        if (obj) {
+          h.objects.delete(key)
+          obj.metadata.namespace = "sbx-system"
+          h.objects.set(`services/sbx-system/${svcName}`, obj)
+        }
+      }
+
+      const def = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport: h.transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+
+      const createP = Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-scale0",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: { env: {}, sidecars: [], egress: [] },
+            getCompactBundle: async () => "H4sIAAAAAAAA/scale0",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+
+      for (let i = 0; i < 60 && !h.objects.has("pods/sbx/sbx-scale0"); i++) await Bun.sleep(10)
+      // Must NOT fall back to legacy -snapshot companion pod when cluster is scaled to 0 nodes!
+      expect(h.objects.has("pods/sbx/sbx-scale0-snapshot")).toBe(false)
+      const scalePod = h.objects.get("pods/sbx/sbx-scale0")!
+      expect(scalePod.spec.containers[0].command).toContain("--cold-agent")
+
+      // Simulate Karpenter provisioning node-zero-1 + DaemonSets in sbx-system starting up.
+      h.objects.set("nodes//node-zero-1", {
+        kind: "Node",
+        metadata: { name: "node-zero-1", labels: { "kubernetes.io/arch": "arm64" } },
+        status: {
+          conditions: [{ type: "Ready", status: "True" }],
+          allocatable: { cpu: "16", memory: "64Gi", pods: "110" },
+          addresses: [{ type: "InternalIP", address: "10.0.88.42" }],
+        },
+      })
+      scalePod.spec.nodeName = "node-zero-1"
+      scalePod.status = { phase: "Running", podIP: "10.77.88.55", containerStatuses: [{ ready: true, state: { running: {} } }] }
+      h.emitPodWatchEvent("MODIFIED", scalePod)
+
+      await Bun.sleep(25)
+      h.objects.set("pods/sbx-system/sbx-snapshot-proxy-node-zero-1", {
+        kind: "Pod",
+        metadata: { name: "sbx-snapshot-proxy-node-zero-1", namespace: "sbx-system", uid: "uid-sp-z1", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "snapshot-proxy" } },
+        spec: { nodeName: "node-zero-1" },
+        status: { phase: "Running", podIP: "10.77.88.10", conditions: [{ type: "Ready", status: "True" }], containerStatuses: [{ ready: true, state: { running: {} } }] },
+      })
+      h.objects.set("pods/sbx-system/sbx-node-proxy-node-zero-1", {
+        kind: "Pod",
+        metadata: { name: "sbx-node-proxy-node-zero-1", namespace: "sbx-system", uid: "uid-np-z1", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "node-proxy" } },
+        spec: { nodeName: "node-zero-1" },
+        status: { phase: "Running", podIP: "10.77.88.11", conditions: [{ type: "Ready", status: "True" }], containerStatuses: [{ ready: true, state: { running: {} } }] },
+      })
+
+      const inst = await createP
+      const claimCall = h.agentCalls.filter((c) => c.op === "claimStream").at(-1)!
+      expect(claimCall.target.gatewayNamespace).toBe("sbx-system")
+      expect(claimCall.target.gatewayPodName).toBe("sbx-node-proxy-node-zero-1")
+      expect(h.proxyCalls.some((c) => c.op === "put")).toBe(true)
+      await Effect.runPromise(inst.terminate)
+    } finally {
+      setInProcessNitroScheduler(null)
+      reg.stop()
+    }
+  })
+
+  test("fetchContainerCredentials and exportAwsCredentials honor EKS Pod Identity container credentials without spawning aws CLI", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-container-creds-"))
+    const tokenPath = join(dir, "pod-identity-token")
+    writeFileSync(tokenPath, "eks-pod-identity-jwt-token\n", { mode: 0o600 })
+
+    let seenAuth: string | undefined
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        seenAuth = req.headers.get("authorization") ?? undefined
+        if (seenAuth !== "eks-pod-identity-jwt-token") {
+          return new Response("unauthorized", { status: 401 })
+        }
+        return Response.json({
+          AccessKeyId: "ASIA_POD_IDENTITY",
+          SecretAccessKey: "secret-pod-identity",
+          Token: "session-pod-identity",
+          Expiration: new Date(Date.now() + 3_600_000).toISOString(),
+        })
+      },
+    })
+
+    const savedEnv = {
+      AWS_CONTAINER_CREDENTIALS_FULL_URI: process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI,
+      AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI,
+      AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE: process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE,
+      AWS_CONTAINER_AUTHORIZATION_TOKEN: process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN,
+      AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID,
+      AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY,
+      AWS_SESSION_TOKEN: process.env.AWS_SESSION_TOKEN,
+      AWS_PROFILE: process.env.AWS_PROFILE,
+      AWS_DEFAULT_PROFILE: process.env.AWS_DEFAULT_PROFILE,
+      SBX_STATE_DIR: process.env.SBX_STATE_DIR,
+    }
+    try {
+      const direct = await fetchContainerCredentials({
+        fullUri: `http://127.0.0.1:${srv.port}/v1/credentials`,
+        authTokenFile: tokenPath,
+      })
+      expect(seenAuth).toBe("eks-pod-identity-jwt-token")
+      expect(direct).toMatchObject({
+        AccessKeyId: "ASIA_POD_IDENTITY",
+        SecretAccessKey: "secret-pod-identity",
+        SessionToken: "session-pod-identity",
+      })
+
+      // Non-loopback plain HTTP must be refused.
+      expect(await fetchContainerCredentials({ fullUri: "http://169.254.169.254/latest" })).toBeNull()
+
+      delete process.env.AWS_ACCESS_KEY_ID
+      delete process.env.AWS_SECRET_ACCESS_KEY
+      delete process.env.AWS_SESSION_TOKEN
+      delete process.env.AWS_PROFILE
+      delete process.env.AWS_DEFAULT_PROFILE
+      delete process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI
+      delete process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN
+      process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI = `http://127.0.0.1:${srv.port}/v1/credentials`
+      process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE = tokenPath
+      process.env.SBX_STATE_DIR = dir
+      invalidateAwsCredentials(undefined)
+
+      const creds = await exportAwsCredentials(undefined)
+      expect(creds).toMatchObject({
+        AccessKeyId: "ASIA_POD_IDENTITY",
+        SecretAccessKey: "secret-pod-identity",
+        SessionToken: "session-pod-identity",
+      })
+    } finally {
+      invalidateAwsCredentials(undefined)
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+      srv.stop(true)
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

@@ -19,6 +19,7 @@ import {
   invalidateAwsCredentials,
   presignEksToken,
   presignS3GetUrl,
+  readAwsCaBundle,
   readDiskCache,
   rfc3986,
   signAwsRequest,
@@ -55,7 +56,11 @@ export interface AwsServices {
   readonly ecrLoginPassword: () => Promise<string>
   readonly snapshotBucket: () => Promise<string>
   readonly hasBucket: (bucket: string) => Promise<boolean>
-  readonly readSnapshotManifest: (bucket: string, id: string, options?: { readonly bypassCache?: boolean }) => Promise<SnapshotManifest | null>
+  readonly readSnapshotManifest: (
+    bucket: string,
+    id: string,
+    options?: { readonly bypassCache?: boolean; readonly maxAgeMs?: number },
+  ) => Promise<SnapshotManifest | null>
   readonly presignS3Get?: (bucket: string, key: string, expiresSeconds?: number) => Promise<string | null>
   readonly deleteS3Snapshot: (bucket: string, id: string) => Promise<void>
   readonly readExitRecord: (bucket: string, pod: string, boot: string) => Promise<ExitRecord | null>
@@ -336,12 +341,14 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
       ...(opts.headers ? { headers: opts.headers } : {}),
       ...(opts.body !== undefined ? { body: opts.body } : {}),
     })
+    const ca = readAwsCaBundle()
     let res: Awaited<ReturnType<NonNullable<NitroTransport["fetch"]>>>
     try {
       res = await transport.fetch!(signed.url, {
         method: opts.method,
         headers: signed.headers,
         ...(opts.body !== undefined ? { body: opts.body } : {}),
+        ...(ca ? { ca } : {}),
         timeoutMs: opts.timeoutMs ?? 60_000,
       })
     } catch (cause) {
@@ -675,17 +682,17 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
   const MANIFEST_MEM_TTL_MS = 5 * 60_000
   const MANIFEST_DISK_TTL_MS = 60 * 60_000
   const MANIFEST_CACHE_MAX = 512
-  const manifestCache = new Map<string, { readonly manifest: SnapshotManifest; readonly expiresAt: number }>()
+  const manifestCache = new Map<string, { readonly manifest: SnapshotManifest; readonly expiresAt: number; readonly fetchedAt: number }>()
   const manifestCachePath = (bucket: string, id: string) =>
     join(awsStateDir(), `manifest-${createHash("sha256").update(`${config.region}\0${bucket}\0${id}`).digest("hex").slice(0, 20)}.json`)
 
-  const setManifestCache = (memKey: string, manifest: SnapshotManifest, nowMs: number) => {
+  const setManifestCache = (memKey: string, manifest: SnapshotManifest, nowMs: number, fetchedAt = nowMs) => {
     manifestCache.delete(memKey)
     if (manifestCache.size >= MANIFEST_CACHE_MAX) {
       const oldest = manifestCache.keys().next().value
       if (oldest !== undefined) manifestCache.delete(oldest)
     }
-    manifestCache.set(memKey, { manifest, expiresAt: nowMs + MANIFEST_MEM_TTL_MS })
+    manifestCache.set(memKey, { manifest, expiresAt: nowMs + MANIFEST_MEM_TTL_MS, fetchedAt })
   }
 
   const invalidateManifestCache = (bucket: string, id: string) => {
@@ -699,32 +706,45 @@ export const createAwsServices = (config: NitroConfig, transport: NitroTransport
     }
   }
 
-  const readSnapshotManifest = async (bucket: string, id: string, options?: { readonly bypassCache?: boolean }): Promise<SnapshotManifest | null> => {
+  const readSnapshotManifest = async (
+    bucket: string,
+    id: string,
+    options?: { readonly bypassCache?: boolean; readonly maxAgeMs?: number },
+  ): Promise<SnapshotManifest | null> => {
     const memKey = `${bucket}\0${id}`
     const nowMs = Date.now()
+    const maxAgeMs = options?.maxAgeMs
     if (!options?.bypassCache) {
       const fromMem = manifestCache.get(memKey)
       if (fromMem) {
         if (fromMem.expiresAt > nowMs) {
+          if (maxAgeMs === undefined || nowMs - fromMem.fetchedAt <= maxAgeMs) {
+            manifestCache.delete(memKey)
+            manifestCache.set(memKey, fromMem)
+            return fromMem.manifest
+          }
+        } else {
           manifestCache.delete(memKey)
-          manifestCache.set(memKey, fromMem)
-          return fromMem.manifest
         }
-        manifestCache.delete(memKey)
       }
       if (isDefaultExec) {
         const cached = readDiskCache<{ readonly manifest?: SnapshotManifest; readonly cachedAt?: number }>(manifestCachePath(bucket, id))
-        if (cached?.manifest?.id === id && typeof cached.cachedAt === "number" && nowMs - cached.cachedAt < MANIFEST_DISK_TTL_MS) {
-          setManifestCache(memKey, cached.manifest, nowMs)
+        if (
+          cached?.manifest?.id === id &&
+          typeof cached.cachedAt === "number" &&
+          nowMs - cached.cachedAt < MANIFEST_DISK_TTL_MS &&
+          (maxAgeMs === undefined || nowMs - cached.cachedAt <= maxAgeMs)
+        ) {
+          setManifestCache(memKey, cached.manifest, nowMs, cached.cachedAt)
           return cached.manifest
         }
       }
     }
     const manifest = await s3GetJson<SnapshotManifest>(bucket, `snapshots/${id}.json`)
     if (manifest && manifest.id === id) {
-      setManifestCache(memKey, manifest, nowMs)
+      setManifestCache(memKey, manifest, nowMs, nowMs)
       if (isDefaultExec) writeDiskCache(manifestCachePath(bucket, id), { manifest, cachedAt: nowMs })
-    } else if (options?.bypassCache) {
+    } else if (options?.bypassCache || maxAgeMs !== undefined) {
       invalidateManifestCache(bucket, id)
     }
     return manifest

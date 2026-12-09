@@ -690,6 +690,86 @@ describe("AgentClient (Topologies A, B, C + streaming claim/exec/tunnel)", () =>
     ).rejects.toBeInstanceOf(AgentUnavailableError)
     expect(client.cachedTopology("c-laptop")).toBe("unavailable")
   })
+
+  test("Topology A prefers gatewayPodIp over nodeInternalIp for HTTP/WS direct calls and cooldown tracking, falling back to nodeInternalIp when omitted", async () => {
+    const masterKey = randomBytes(32)
+    const { podToken } = derivePodAgentToken(masterKey, "sbx", "gw-pod", "n-gw")
+    const gw = startMockGateway(masterKey, { "10.77.5.10": podToken })
+
+    const probedHosts: string[] = []
+    const client = new AgentClient({
+      gatewayHmacKey: masterKey,
+      gatewayPort: gw.port,
+      tcpProbe: async (host) => {
+        probedHosts.push(host)
+        return host === "127.0.0.1"
+      },
+    })
+    cleanups.push(() => client.close())
+
+    const targetWithPodIp = {
+      clusterKey: "c-gwpod",
+      podIp: "10.77.5.10",
+      podToken,
+      nodeInternalIp: "192.0.2.99",
+      gatewayPodIp: "127.0.0.1",
+    }
+
+    const h = await client.health(targetWithPodIp)
+    expect(h).toEqual({ ok: true, status: 200, state: "standby", pod: "pod-10.77.5.10", topology: "direct" })
+    expect(probedHosts).toEqual(["127.0.0.1"])
+
+    const ex = await client.exec(targetWithPodIp, { cmd: ["echo", "ok"] })
+    expect(ex.topology).toBe("direct")
+    expect(ex.exitCode).toBe(0)
+
+    const tun = await client.openTunnel(targetWithPodIp, 2222)
+    const got: string[] = []
+    tun.onData((chunk) => got.push(Buffer.from(chunk).toString("utf8")))
+    for (let i = 0; i < 40 && got.length === 0; i++) await Bun.sleep(5)
+    expect(got.join("")).toContain("BANNER:10.77.5.10:2222")
+    tun.close()
+
+    // Fallback: omitting gatewayPodIp dials nodeInternalIp.
+    const fallbackClient = new AgentClient({
+      gatewayHmacKey: masterKey,
+      gatewayPort: gw.port,
+      tcpProbe: async (host) => {
+        probedHosts.push(host)
+        return host === "127.0.0.1"
+      },
+    })
+    cleanups.push(() => fallbackClient.close())
+    const hFallback = await fallbackClient.health({
+      clusterKey: "c-gwpod-fallback",
+      podIp: "10.77.5.10",
+      podToken,
+      nodeInternalIp: "127.0.0.1",
+    })
+    expect(hFallback.topology).toBe("direct")
+    expect(probedHosts).toEqual(["127.0.0.1", "127.0.0.1"])
+
+    // Cooldown backoff tracks gatewayPodIp when direct transport drops.
+    gw.stop()
+    let probeAfterStop = 0
+    const failoverClient = new AgentClient({
+      gatewayHmacKey: masterKey,
+      gatewayPort: gw.port,
+      portForwardFn: async () => ({
+        localPort: 1,
+        close: () => {},
+      }),
+      pickGatewayPod: () => "sbx-node-proxy-1",
+      tcpProbe: async () => {
+        probeAfterStop++
+        return true
+      },
+    })
+    cleanups.push(() => failoverClient.close())
+    await failoverClient.exec(targetWithPodIp, { cmd: ["echo", "hi"] }).catch(() => {})
+    await failoverClient.exec(targetWithPodIp, { cmd: ["echo", "hi"] }).catch(() => {})
+    expect(probeAfterStop).toBe(1)
+  })
 })
 
 // ---------------------------------------------------------------- scheduler extensions

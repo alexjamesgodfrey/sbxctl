@@ -211,7 +211,7 @@ export const createRollbackHandlers = (deps: RollbackDeps) => {
     if (!agentResolved) return null
 
     const bucket = await aws.snapshotBucket()
-    const manifest = await aws.readSnapshotManifest(bucket, parsed.id, { bypassCache: true })
+    const manifest = await aws.readSnapshotManifest(bucket, parsed.id, { maxAgeMs: 5_000 })
     if (!manifest) throw fail(`snapshot ${request.snapshotId} not found in s3://${bucket}`)
 
     const defaultArch = config.platform.split("/")[1]!
