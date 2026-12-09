@@ -2164,7 +2164,7 @@ with tempfile.TemporaryDirectory() as d:
             self.end_headers()
             self.wfile.write(b"abcd")
         def log_message(self, *a): pass
-    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    srv = bc.ReusableThreadingHTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         import urllib.parse
@@ -2192,7 +2192,7 @@ print("BC_OK")
         const layerUnit = await runCmd("python3", [
           "-c",
           `
-import base64, http.server, importlib.util, os, sys, tempfile, threading
+import base64, http.server, importlib.util, os, socketserver, sys, tempfile, threading
 spec = importlib.util.spec_from_file_location("ly", ${JSON.stringify(LAYER_PY)})
 ly = importlib.util.module_from_spec(spec)
 sys.modules["ly"] = ly
@@ -2239,7 +2239,14 @@ class RH(http.server.BaseHTTPRequestHandler):
             self.wfile.write(arch)
     def log_message(self, *a): pass
 
-srv = http.server.HTTPServer(("127.0.0.1", 0), RH)
+class LocalHTTPServer(http.server.HTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+srv = LocalHTTPServer(("127.0.0.1", 0), RH)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 url = f"http://127.0.0.1:{srv.server_address[1]}/blob"
 try:

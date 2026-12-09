@@ -1499,7 +1499,6 @@ if [ "${1:-}" = "--standby" ]; then
 
   rm -f "${RUN_DIR}/sbx-claim-fifo"
   mkfifo -m 600 "${RUN_DIR}/sbx-claim-fifo" || die "cannot create standby claim fifo"
-  : > "${RUN_DIR}/sbx-standby-disk-ready"
 
   (
     exec 3<>"${RUN_DIR}/sbx-claim-fifo"
@@ -1513,6 +1512,7 @@ if [ "${1:-}" = "--standby" ]; then
   ) &
   standby_wait_pid=$!
   trap 'kill -TERM "$standby_wait_pid" 2>/dev/null || true; wait "$standby_wait_pid" 2>/dev/null || true; exit 0' TERM INT
+  : > "${RUN_DIR}/sbx-standby-disk-ready"
   wait "$standby_wait_pid" || exit 0
   trap - TERM INT
 
