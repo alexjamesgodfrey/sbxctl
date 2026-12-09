@@ -105,6 +105,7 @@ export type ProxyPodFn = (
   method: string,
   path: string,
   opts?: {
+    readonly namespace?: string
     readonly headers?: Record<string, string>
     readonly body?: string | Uint8Array
     readonly timeoutMs?: number
@@ -115,7 +116,7 @@ export type ProxyPodFn = (
 export type AgentPortForwardFn = (
   podName: string,
   port: number,
-  opts?: { readonly timeoutMs?: number },
+  opts?: { readonly namespace?: string; readonly timeoutMs?: number },
 ) => Promise<{
   readonly localPort?: number
   readonly error?: string
@@ -124,6 +125,7 @@ export type AgentPortForwardFn = (
 
 export interface SharedProxyTarget {
   readonly podName: string
+  readonly namespace?: string
   readonly podIp?: string
   readonly port: number
   readonly scheme?: "http" | "https"
@@ -264,7 +266,11 @@ class PortForwardPool {
 
   async getOrOpen(
     key: string,
-    resolvePod: () => string | undefined | Promise<string | undefined>,
+    resolvePod: () =>
+      | string
+      | { readonly podName: string; readonly namespace?: string }
+      | undefined
+      | Promise<string | { readonly podName: string; readonly namespace?: string } | undefined>,
     port: number,
     timeoutMs = 10_000,
   ): Promise<PooledTunnel | null> {
@@ -277,10 +283,15 @@ class PortForwardPool {
 
     const expectedGen = this.generations.get(key) ?? 0
     const work = (async (): Promise<PooledTunnel | null> => {
-      const podName = await resolvePod()
+      const resolved = await resolvePod()
+      const podName = typeof resolved === "string" ? resolved : resolved?.podName
+      const podNamespace = typeof resolved === "object" && resolved ? resolved.namespace : undefined
       if (!podName || this.closed || (this.generations.get(key) ?? 0) !== expectedGen) return null
       try {
-        const res = await this.portForwardFn!(podName, port, { timeoutMs })
+        const res = await this.portForwardFn!(podName, port, {
+          timeoutMs,
+          ...(podNamespace ? { namespace: podNamespace } : {}),
+        })
         if (!res.localPort || this.closed || (this.generations.get(key) ?? 0) !== expectedGen) {
           try {
             res.close?.()
@@ -329,6 +340,7 @@ class PortForwardPool {
       return
     }
     this.generations.set(key, (this.generations.get(key) ?? 0) + 1)
+    this.inFlight.delete(key)
     if (hit) {
       this.entries.delete(key)
       hit.dead = true
@@ -451,7 +463,11 @@ export class SharedProxyClient {
     const now = Date.now()
     if (!this.pfPool.available || this.canTryDirect(target, now)) return
     if (this.proxyPod && now >= this.proxyPodUnreachableUntil) return
-    await this.pfPool.getOrOpen(`${target.podName}:${target.port}`, () => target.podName, target.port)
+    await this.pfPool.getOrOpen(
+      `${target.podName}:${target.port}`,
+      () => ({ podName: target.podName, ...(target.namespace ? { namespace: target.namespace } : {}) }),
+      target.port,
+    )
   }
 
   private async requestViaPortForward<T>(
@@ -464,7 +480,11 @@ export class SharedProxyClient {
     allowRetry = true,
   ): Promise<SharedProxyResponse<T>> {
     const key = `${target.podName}:${target.port}`
-    const tunnel = await this.pfPool.getOrOpen(key, () => target.podName, target.port)
+    const tunnel = await this.pfPool.getOrOpen(
+      key,
+      () => ({ podName: target.podName, ...(target.namespace ? { namespace: target.namespace } : {}) }),
+      target.port,
+    )
     if (!tunnel) {
       throw new SharedProxyError(
         `shared proxy ${target.podName}:${target.port} portForward unavailable`,
@@ -601,6 +621,7 @@ export class SharedProxyClient {
       }
       try {
         const res = await this.proxyPod(target.podName, target.port, upperMethod, normPath, {
+          ...(target.namespace ? { namespace: target.namespace } : {}),
           headers: proxyHeaders,
           ...(rawBodyStr !== undefined ? { body: rawBodyStr } : {}),
           timeoutMs: remainingMs(),
@@ -740,6 +761,8 @@ export interface AgentTarget {
   readonly nodeInternalIp?: string
   /** Any ready `node-proxy` pod name for Topology B persistent port-forward tunnel. */
   readonly gatewayPodName?: string
+  /** Namespace hosting `gatewayPodName` when shared daemons run in `<ns>-system`. */
+  readonly gatewayNamespace?: string
   /** Override gateway port (default 8082). */
   readonly gatewayPort?: number
   /** Override gateway scheme (default "http"). */
@@ -792,13 +815,15 @@ export interface AgentTunnel {
   close(): void
 }
 
+export type GatewayPodRef = string | { readonly podName: string; readonly namespace?: string }
+
 export interface AgentClientOptions {
   /** Shared HMAC key for authenticating with `node-proxy`'s `:8082` Agent Gateway (`Secret/<prefix>-agent-master`). */
   readonly gatewayHmacKey: Buffer | Uint8Array | string
   /** Topology B persistent local tunnel opener (e.g. `k8s.portForward`). Omit for Topology A / C only. */
   readonly portForwardFn?: AgentPortForwardFn
-  /** Optional resolver returning a ready `node-proxy` pod name for `clusterKey` when `target.gatewayPodName` is absent. */
-  readonly pickGatewayPod?: (clusterKey: string) => string | undefined | Promise<string | undefined>
+  /** Optional resolver returning a ready `node-proxy` pod name/ref for `clusterKey` when `target.gatewayPodName` is absent or on reconnect failover. */
+  readonly pickGatewayPod?: (clusterKey: string) => GatewayPodRef | undefined | Promise<GatewayPodRef | undefined>
   /** Default gateway port (default 8082). */
   readonly gatewayPort?: number
   /** Default gateway scheme (default "http"). */
@@ -869,7 +894,7 @@ const wsDataToBytes = (data: unknown): Uint8Array => {
 export class AgentClient {
   private readonly gatewayHmacKey: Buffer
   private readonly portForwardFn?: AgentPortForwardFn
-  private readonly pickGatewayPod?: (clusterKey: string) => string | undefined | Promise<string | undefined>
+  private readonly pickGatewayPod?: (clusterKey: string) => GatewayPodRef | undefined | Promise<GatewayPodRef | undefined>
   private readonly defaultGatewayPort: number
   private readonly defaultGatewayScheme: "http" | "https"
   private readonly probeTimeoutMs: number
@@ -949,11 +974,19 @@ export class AgentClient {
     return inflight
   }
 
-  private async ensureTunnel(clusterKey: string, target: AgentTarget): Promise<PooledTunnel | null> {
+  private async ensureTunnel(clusterKey: string, target: AgentTarget, preferFreshGateway = false): Promise<PooledTunnel | null> {
     const port = target.gatewayPort ?? this.defaultGatewayPort
+    const targetRef: GatewayPodRef | undefined = target.gatewayPodName
+      ? { podName: target.gatewayPodName, ...(target.gatewayNamespace ? { namespace: target.gatewayNamespace } : {}) }
+      : undefined
     return this.pfPool.getOrOpen(
       `${clusterKey}:${port}`,
-      () => target.gatewayPodName ?? this.pickGatewayPod?.(clusterKey),
+      async () => {
+        if (preferFreshGateway) {
+          return (await this.pickGatewayPod?.(clusterKey)) ?? targetRef
+        }
+        return targetRef ?? (await this.pickGatewayPod?.(clusterKey))
+      },
       port,
     )
   }
@@ -980,6 +1013,7 @@ export class AgentClient {
   private async resolveGateway(
     target: AgentTarget,
     forceTunnel = false,
+    preferFreshGateway = false,
   ): Promise<{ readonly baseUrl: string; readonly topology: "direct" | "tunnel"; readonly clusterKey: string; readonly tunnel?: PooledTunnel }> {
     const clusterKey = target.clusterKey ?? "default"
     const port = target.gatewayPort ?? this.defaultGatewayPort
@@ -1009,7 +1043,7 @@ export class AgentClient {
 
     // Topology B: Single persistent auto-reconnecting local tunnel via PortForwardPool.
     if (this.pfPool.available) {
-      const tunnel = await this.ensureTunnel(clusterKey, target)
+      const tunnel = await this.ensureTunnel(clusterKey, target, preferFreshGateway)
       if (tunnel) {
         // Only cache "tunnel" as cluster topology when `nodeInternalIp` was actually tested/known;
         // callers omitting `nodeInternalIp` (A5) must not downgrade cluster Topology A -> B!
@@ -1052,8 +1086,12 @@ export class AgentClient {
       readonly idempotent: boolean
     },
   ): Promise<{ readonly res: Response; readonly topology: "direct" | "tunnel" }> {
-    const attempt = async (allowReconnect: boolean, forceTunnel: boolean): Promise<{ readonly res: Response; readonly topology: "direct" | "tunnel" }> => {
-      const { baseUrl, topology, clusterKey, tunnel } = await this.resolveGateway(target, forceTunnel)
+    const attempt = async (
+      allowReconnect: boolean,
+      forceTunnel: boolean,
+      preferFreshGateway = false,
+    ): Promise<{ readonly res: Response; readonly topology: "direct" | "tunnel" }> => {
+      const { baseUrl, topology, clusterKey, tunnel } = await this.resolveGateway(target, forceTunnel, preferFreshGateway)
       const headers = this.gatewayHeaders(target, method, pathWithQuery, opts.body, opts.extraHeaders)
       const init: Record<string, unknown> = {
         method,
@@ -1076,13 +1114,13 @@ export class AgentClient {
         const canRetry = allowReconnect && (opts.idempotent || isPreConnectError(cause))
         if (topology === "tunnel") {
           if (tunnel) this.pfPool.invalidate(tunnel.key, tunnel)
-          if (canRetry) return attempt(false, false)
+          if (canRetry) return attempt(false, false, true)
         } else if (topology === "direct") {
           if (target.nodeInternalIp) {
             this.recordDirectNodeFailure(clusterKey, target.nodeInternalIp, Date.now())
           }
           if (canRetry && this.pfPool.available) {
-            return attempt(false, true)
+            return attempt(false, true, false)
           }
         }
         if (!opts.idempotent && !isPreConnectError(cause)) {
@@ -1091,7 +1129,7 @@ export class AgentClient {
         throw new AgentUnavailableError(`agent gateway transport error (${topology}): ${shortErr(cause)}`, cause)
       }
     }
-    return attempt(true, false)
+    return attempt(true, false, false)
   }
 
   /** Fast health probe against the in-pod agent (`GET /pods/<podIp>/v1/health`). */
@@ -1210,6 +1248,82 @@ export class AgentClient {
   }
 
   /**
+   * Reserve atomic standby ownership (`POST /pods/<podIp>/v1/claim` with `reserveOnly: true`)
+   * without unpacking or waking guest processes, keeping lock order consistent before K8s PATCH.
+   */
+  async reserveStandby(
+    target: AgentTarget,
+    reserveToken: string,
+    opts: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {},
+  ): Promise<{ readonly status: 200 | 409; readonly topology: "direct" | "tunnel" }> {
+    const path = `/pods/${target.podIp}/v1/claim`
+    const { res, topology } = await this.fetchGateway(target, "POST", path, {
+      body: JSON.stringify({ reserveOnly: true, reserveToken }),
+      extraHeaders: { "content-type": "application/json" },
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      idempotent: false,
+    })
+    if (res.status === 409) {
+      await res.body?.cancel().catch(() => undefined)
+      return { status: 409, topology }
+    }
+    if (res.status === 502 || res.status === 503 || res.status === 504 || res.status === 400) {
+      const errBody = await res.text().catch(() => "")
+      throw new AgentUnavailableError(`agent reserveStandby unavailable (HTTP ${res.status}): ${errBody.slice(0, 200)}`)
+    }
+    if (res.status < 200 || res.status >= 300) {
+      const errBody = await res.text().catch(() => "")
+      throw new AgentRequestError(`agent reserveStandby failed (HTTP ${res.status}): ${errBody.slice(0, 300)}`, res.status, errBody)
+    }
+    await res.body?.cancel().catch(() => undefined)
+    return { status: 200, topology }
+  }
+
+  /** Release deferred guest boot after proxy sessions have been registered (`POST /pods/<podIp>/v1/start`). */
+  async startStandby(
+    target: AgentTarget,
+    opts: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {},
+  ): Promise<void> {
+    const path = `/pods/${target.podIp}/v1/start`
+    const { res } = await this.fetchGateway(target, "POST", path, {
+      body: "{}",
+      extraHeaders: { "content-type": "application/json" },
+      timeoutMs: opts.timeoutMs ?? 10_000,
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      idempotent: true,
+    })
+    if (res.status === 404 || (res.status >= 200 && res.status < 300)) {
+      await res.body?.cancel().catch(() => undefined)
+      return
+    }
+    const errBody = await res.text().catch(() => "")
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      throw new AgentUnavailableError(`agent start unavailable (HTTP ${res.status}): ${errBody.slice(0, 200)}`)
+    }
+    throw new AgentRequestError(`agent start failed (HTTP ${res.status}): ${errBody.slice(0, 300)}`, res.status, errBody)
+  }
+
+  /** Best-effort cancel of a deferred/reserved claim before guest boot begins (`POST /pods/<podIp>/v1/abort-claim`). */
+  async abortClaim(
+    target: AgentTarget,
+    opts: { readonly timeoutMs?: number } = {},
+  ): Promise<void> {
+    try {
+      const path = `/pods/${target.podIp}/v1/abort-claim`
+      const { res } = await this.fetchGateway(target, "POST", path, {
+        body: "{}",
+        extraHeaders: { "content-type": "application/json" },
+        timeoutMs: opts.timeoutMs ?? 5_000,
+        idempotent: true,
+      })
+      await res.body?.cancel().catch(() => undefined)
+    } catch {
+      // Best-effort rollback only.
+    }
+  }
+
+  /**
    * Execute a command via the in-pod agent (`POST /pods/<podIp>/v1/exec`), parsing the streaming
    * NDJSON response (`{"t":"o"|"e","d":"<b64>"}` and `{"t":"x","code":N}`).
    */
@@ -1282,6 +1396,8 @@ export class AgentClient {
         }
       } else if (frame.t === "x" && typeof frame.code === "number") {
         exitCode = frame.code
+      } else if (frame.t === "k") {
+        return
       }
     }
 
@@ -1372,8 +1488,10 @@ export class AgentClient {
     const path = `/pods/${target.podIp}/v1/tunnel?port=${port}`
     const timeoutMs = opts.timeoutMs ?? 10_000
 
-    const dial = async (allowReconnect: boolean, forceTunnel: boolean): Promise<AgentTunnel> => {
-      const { baseUrl, topology, clusterKey, tunnel } = await this.resolveGateway(target, forceTunnel)
+    const MAX_PENDING_TUNNEL_BYTES = 2 * 1024 * 1024
+
+    const dial = async (allowReconnect: boolean, forceTunnel: boolean, preferFreshGateway = false): Promise<AgentTunnel> => {
+      const { baseUrl, topology, clusterKey, tunnel } = await this.resolveGateway(target, forceTunnel, preferFreshGateway)
       if (signal?.aborted) {
         throw new AgentUnavailableError("tunnel open aborted")
       }
@@ -1396,15 +1514,19 @@ export class AgentClient {
 
           let opened = false
           let closed = false
+          let localClosed = false
+          let remoteClosed = false
           let dataCb: ((chunk: Uint8Array) => void) | undefined
           const closeCbs: Array<() => void> = []
           const pendingData: Uint8Array[] = []
+          let pendingBytes = 0
           let errMsg = ""
 
           const fireClose = () => {
             if (closed) return
             closed = true
             pendingData.length = 0
+            pendingBytes = 0
             dataCb = undefined
             signal?.removeEventListener("abort", onAbort)
             for (const cb of closeCbs.splice(0)) {
@@ -1417,6 +1539,7 @@ export class AgentClient {
           }
 
           const closeSocket = () => {
+            localClosed = true
             if (!closed) {
               try {
                 ws.close()
@@ -1448,7 +1571,7 @@ export class AgentClient {
           signal?.addEventListener("abort", onAbort, { once: true })
 
           ws.onopen = () => {
-            if (closed) {
+            if (closed || localClosed) {
               try {
                 ws.close()
               } catch {
@@ -1460,7 +1583,7 @@ export class AgentClient {
             clearTimeout(timer)
             const tunnelHandle: AgentTunnel = {
               send(data: Uint8Array) {
-                if (closed || ws.readyState !== WebSocket.OPEN) return
+                if (closed || remoteClosed || localClosed || ws.readyState !== WebSocket.OPEN) return
                 try {
                   ws.send(data)
                 } catch {
@@ -1470,9 +1593,13 @@ export class AgentClient {
               onData(cb: (chunk: Uint8Array) => void) {
                 if (closed) return
                 dataCb = cb
-                while (pendingData.length > 0) {
+                while (pendingData.length > 0 && !closed && !localClosed) {
                   const next = pendingData.shift()!
+                  pendingBytes = Math.max(0, pendingBytes - next.byteLength)
                   cb(next)
+                }
+                if (remoteClosed && !closed) {
+                  fireClose()
                 }
               },
               onClose(cb: () => void) {
@@ -1485,11 +1612,19 @@ export class AgentClient {
           }
 
           ws.onmessage = (ev) => {
-            if (closed) return
+            if (closed || localClosed || remoteClosed) return
             const chunk = wsDataToBytes(ev.data)
             if (chunk.length === 0) return
-            if (dataCb) dataCb(chunk)
-            else pendingData.push(chunk)
+            if (dataCb) {
+              dataCb(chunk)
+              return
+            }
+            if (pendingBytes + chunk.byteLength > MAX_PENDING_TUNNEL_BYTES) {
+              closeSocket()
+              return
+            }
+            pendingBytes += chunk.byteLength
+            pendingData.push(chunk)
           }
 
           ws.onerror = (ev: any) => {
@@ -1502,6 +1637,7 @@ export class AgentClient {
             if (!opened) {
               closed = true
               pendingData.length = 0
+              pendingBytes = 0
               signal?.removeEventListener("abort", onAbort)
               const combined = `${errMsg} ${ev.reason ?? ""}`.trim()
               const statusMatch = /\b(400|401|403|404|409|429|500|502|503|504)\b/.exec(combined)
@@ -1517,6 +1653,11 @@ export class AgentClient {
               reject(new AgentUnavailableError(combined || `agent tunnel closed before open (${ev.code})`))
               return
             }
+            if (!dataCb && pendingData.length > 0 && !localClosed) {
+              remoteClosed = true
+              signal?.removeEventListener("abort", onAbort)
+              return
+            }
             fireClose()
           }
         })
@@ -1526,19 +1667,19 @@ export class AgentClient {
         if (cause instanceof Error && cause.name === "TimeoutError") throw cause
         if (topology === "tunnel") {
           if (tunnel) this.pfPool.invalidate(tunnel.key, tunnel)
-          if (allowReconnect) return dial(false, false)
+          if (allowReconnect) return dial(false, false, true)
         } else if (topology === "direct") {
           if (target.nodeInternalIp) {
             this.recordDirectNodeFailure(clusterKey, target.nodeInternalIp, Date.now())
           }
           if (allowReconnect && this.pfPool.available) {
-            return dial(false, true)
+            return dial(false, true, false)
           }
         }
         throw cause
       }
     }
 
-    return dial(true, false)
+    return dial(true, false, false)
   }
 }
