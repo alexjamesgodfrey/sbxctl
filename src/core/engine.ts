@@ -924,8 +924,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if (options.tags && Object.keys(tags).length > MAX_TAGS) return yield* fail(`${name} would have ${Object.keys(tags).length} tags; a sandbox has ${MAX_TAGS} at most`)
         if (options.snapshot !== undefined) {
           if (sandbox) return yield* fail(`${name} already exists; use \`sbx restore ${name} ${options.snapshot}\` or choose a new name`)
-          if (provider.name === "nitro" || provider.name === "exe") {
+          if (provider.name === "exe") {
             return yield* fail(`${provider.name} keeps one disk per sandbox and cannot fork a new sandbox from a snapshot`)
+          }
+          if (provider.validateRestoreSnapshot) {
+            yield* provider.validateRestoreSnapshot(options.snapshot)
           }
         }
         if (options.reserveKey !== undefined && !provider.supportsReserveKey) {
@@ -1505,11 +1508,21 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                   return yield* fail("snapshot id must not be empty")
                 }
                 let sandbox = yield* need(name)
-                if (provider.name === "nitro" || provider.name === "exe") {
+                if (provider.name === "exe") {
                   return yield* fail(`${provider.name} keeps one disk per sandbox and cannot roll back to an earlier filesystem snapshot`)
                 }
                 const target = options.snapshotId ?? sandbox.snapshotId
                 if (!target) return yield* fail(`${name} has no snapshot to restore`)
+                // Validate target snapshot BEFORE stopping or modifying any running instance.
+                if (provider.validateRestoreSnapshot) {
+                  yield* provider.validateRestoreSnapshot(target)
+                }
+                const invalidateS3Link = () => {
+                  // Invalidate s3 link-state fast-path after snapshot rollback so it re-verifies the guest.
+                  if (store.plugin(name, "s3").get().relayUrl !== undefined) {
+                    store.plugin(name, "s3").set({ relayUrl: null })
+                  }
+                }
                 const instance = yield* running(sandbox)
                 if (instance) {
                   if (instance.destroy) {
@@ -1518,11 +1531,109 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                   const part = partOf(sandbox)
                   yield* eachSoft("before sleep", (p) => (part(p) && p.beforeSleep ? lift(p.id, () => p.beforeSleep!(wctx(p, sandbox), handle(instance))) : undefined))
                   yield* sharing.holding(name)
-                  yield* instance.terminate
-                  notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), instance.id] })
+                  let rollbackFailed = false
+                  if (options.wake !== false && instance.rollbackInPlace) {
+                    const flags = { firstBoot: false, planning: false, unattended: false, skipStart: true }
+                    const spec = yield* sandboxSpec(sandbox, flags)
+                    let compactPayload: string | undefined
+                    const getCompactBundle = () =>
+                      promise(
+                        Effect.gen(function* () {
+                          if (compactPayload !== undefined) return compactPayload
+                          const built = yield* guestBundle(sandbox, flags)
+                          compactPayload = encodeCompactPayload(built.files)
+                          return compactPayload
+                        }),
+                      )
+                    const introOpts = { pair: false, open: false }
+                    const networkOnly = sandbox.kind === "preview"
+                    const seenEvents = new Set<string>()
+                    const dispatchEvent = (ev: string) => {
+                      if (seenEvents.has(ev)) return
+                      seenEvents.add(ev)
+                      emitControlBootEvent(ev)
+                      const isMetadataEvent = ev.startsWith("ts:") || ev.startsWith("ts2:")
+                      if (acting && !isMetadataEvent) return
+                      const h = handle(instance)
+                      for (const p of plugins) {
+                        if (!part(p) || !p.bootEvent) continue
+                        if (!isMetadataEvent && networkOnly && p.kind !== "network") continue
+                        try {
+                          const out = p.bootEvent(wctx(p, sandbox, flags), h, ev, introOpts)
+                          if (out && typeof (out as PromiseLike<unknown>).then === "function") {
+                            void Promise.resolve(out).catch(() => {})
+                          }
+                        } catch {
+                          // Boot events are best-effort; ready/afterBoot carry the authoritative fallback.
+                        }
+                      }
+                    }
+                    let lastState = ""
+                    const onEvent = (ev: string) => {
+                      if (ev.startsWith("E:")) {
+                        dispatchEvent(ev.slice(2))
+                      } else if (ev.startsWith("P:")) {
+                        dispatchEvent(`t3:pair-url:${ev.slice(2)}`)
+                      } else if (ev.startsWith("S:")) {
+                        const state = ev.slice(2)
+                        if (state && state !== lastState) {
+                          say(`  ${state}`)
+                          lastState = state
+                        }
+                      } else if (ev) {
+                        dispatchEvent(ev)
+                      }
+                    }
+                    const rolled = yield* instance
+                      .rollbackInPlace({ snapshotId: target, spec, getCompactBundle, onEvent })
+                      .pipe(Effect.result)
+                    if (rolled._tag === "Success" && rolled.success?.restored) {
+                      sandbox = store.get(name)!
+                      const history = [
+                        ...(sandbox.snapshotId && sandbox.snapshotId !== target ? [sandbox.snapshotId] : []),
+                        ...sandbox.snapshotHistory.filter((s) => s !== target && s !== sandbox.snapshotId),
+                      ]
+                      store.update(name, {
+                        snapshotId: target,
+                        snapshotHistory: history,
+                        status: "awake",
+                        instanceId: instance.id,
+                        wokeAt: Date.now() / 1000,
+                      })
+                      invalidateS3Link()
+                      const current = store.get(name)!
+                      yield* eachParallelSoft("recording the boot", (p) =>
+                        part(p) && p.afterBoot ? lift(p.id, () => p.afterBoot!(wctx(p, current, flags), handle(instance))) : undefined,
+                      )
+                      if (options.waitSetup) yield* waitSetup(name, instance)
+                      yield* Effect.all(
+                        [
+                          introduce(store.get(name)!, instance, introOpts, false, networkOnly),
+                          sharing.flush(name),
+                        ],
+                        { concurrency: 2, discard: true },
+                      )
+                      say(`restored ${name} to snapshot ${target}`)
+                      return { sandbox: name, snapshotId: target, status: store.get(name)!.status }
+                    }
+                    if (rolled._tag === "Failure") {
+                      rollbackFailed = true
+                      say(`in-pod rollback failed (${rolled.failure.message}); falling back to recreating ${name}`)
+                    }
+                  }
+                  if (rollbackFailed) {
+                    yield* instance.terminate.pipe(
+                      Effect.catch((e) => Effect.sync(() => say(`warning: could not stop ${name} cleanly (${e.message})`))),
+                    )
+                  } else {
+                    yield* instance.terminate
+                  }
+                  if (!provider.noExitSnapshotOnTerminate) {
+                    notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), instance.id] })
+                  }
                   store.update(name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
                 } else if (sandbox.status === "awake") {
-                  if (sandbox.instanceId) {
+                  if (sandbox.instanceId && !provider.noExitSnapshotOnTerminate) {
                     notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), sandbox.instanceId] })
                   }
                   store.update(name, { status: "asleep", instanceId: null })
@@ -1533,14 +1644,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                   ...sandbox.snapshotHistory.filter((s) => s !== target && s !== sandbox.snapshotId),
                 ]
                 store.update(name, { snapshotId: target, snapshotHistory: history })
-                // Invalidate s3 link-state fast-path after snapshot rollback so it re-verifies the guest.
-                if (store.plugin(name, "s3").get().relayUrl !== undefined) {
-                  store.plugin(name, "s3").set({ relayUrl: null })
-                }
+                invalidateS3Link()
                 say(`restored ${name} to snapshot ${target}`)
                 if (options.wake !== false) {
                   // As the snapshot left it: the profile's start command is not run again over it.
                   yield* waking(name, { open: false, pair: false, resume: true, start: false, ...(options.waitSetup ? { waitSetup: true } : {}) })
+                } else {
+                  yield* sharing.flush(name)
                 }
                 return { sandbox: name, snapshotId: target, status: store.get(name)!.status }
               }),

@@ -119,6 +119,11 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
         }
       : {}),
     openDirectTunnel: (port) => cluster.openDirectTunnel(running, port),
+    ...(!running.legacyDisk
+      ? {
+          rollbackInPlace: (req) => attempt("rollback", () => cluster.rollbackInPlace(running, req)),
+        }
+      : {}),
   })
 
   const service: SandboxProviderShape = {
@@ -144,6 +149,7 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
       ? { directExec: (id: string, command: string, options) => attempt("exec", () => cluster.directExec(id, command, options)) }
       : {}),
     deleteSnapshot: (id) => attempt("remove", () => cluster.deleteSnapshot(id).then(() => undefined)),
+    validateRestoreSnapshot: (id) => attempt("restore", () => cluster.validateRestoreSnapshot(id)),
     exitSnapshot: (id, { waitSeconds }) => attempt("exit", () => cluster.exitSnapshot(id, waitSeconds)),
     discardExitSnapshot: (id) => attempt("discard exit", () => cluster.discardExitSnapshot(id)),
     hasSecret: (name) => attempt(`secret ${name}`, () => aws.hasSecret(name)),
