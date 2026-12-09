@@ -367,8 +367,11 @@ describe("SharedProxyClient", () => {
 describe("AgentClient (Topologies A, B, C + streaming claim/exec/tunnel)", () => {
   const startMockGateway = (gatewayHmacKey: Buffer, expectedPodTokens: Record<string, string>) => {
     const claimedPods = new Set<string>()
+    const rollingBackPods = new Set<string>()
     const seenPaths: string[] = []
+    const rollbackBodies: Array<Record<string, unknown>> = []
     let releaseNextChunk: (() => void) | undefined
+    let releaseRollbackChunk: (() => void) | undefined
 
     const srv = Bun.serve<{ readonly podIp: string; readonly port: number }, never>({
       hostname: "127.0.0.1",
@@ -410,6 +413,37 @@ describe("AgentClient (Topologies A, B, C + streaming claim/exec/tunnel)", () =>
                 releaseNextChunk = resolve
               })
               controller.enqueue(encoder.encode("P:https://pair.example/tok\nS:ready\n"))
+              controller.close()
+            },
+          })
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "text/plain; charset=utf-8" },
+          })
+        }
+
+        if (rest === "rollback") {
+          const parsed = JSON.parse(bodyText) as Record<string, unknown>
+          rollbackBodies.push(parsed)
+          if (parsed.simulateStatus === 503) {
+            return new Response('{"error":"agent unreachable"}', { status: 503 })
+          }
+          if (parsed.simulateStatus === 400) {
+            return new Response('{"error":"invalid bundle"}', { status: 400 })
+          }
+          if (rollingBackPods.has(podIp)) {
+            return new Response('{"error":"rollback already in progress"}', { status: 409 })
+          }
+          rollingBackPods.add(podIp)
+          const encoder = new TextEncoder()
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(encoder.encode("S:restoring\nE:ts:ip=100.64.0.12\n"))
+              await new Promise<void>((resolve) => {
+                releaseRollbackChunk = resolve
+              })
+              controller.enqueue(encoder.encode("P:https://pair.example/rb\nS:ready\n"))
+              rollingBackPods.delete(podIp)
               controller.close()
             },
           })
@@ -465,7 +499,9 @@ describe("AgentClient (Topologies A, B, C + streaming claim/exec/tunnel)", () =>
     return {
       port: srv.port!,
       seenPaths,
+      rollbackBodies,
       releaseNextChunk: () => releaseNextChunk?.(),
+      releaseRollbackChunk: () => releaseRollbackChunk?.(),
       stop: () => srv.stop(true),
     }
   }
@@ -546,6 +582,55 @@ describe("AgentClient (Topologies A, B, C + streaming claim/exec/tunnel)", () =>
 
     // Still only 1 TCP probe for the entire cluster session!
     expect(probeCount).toBe(1)
+  })
+
+  test("AgentClient.rollbackStream: streams live S:/E:/P: lines, handles 409 conflict, 503 AgentUnavailableError, and 400 AgentRequestError", async () => {
+    const masterKey = randomBytes(32)
+    const { podToken } = derivePodAgentToken(masterKey, "sbx", "sbx-rb", "n-rb")
+    const gw = startMockGateway(masterKey, { "10.77.2.20": podToken })
+
+    const client = new AgentClient({
+      gatewayHmacKey: masterKey,
+      gatewayPort: gw.port,
+      tcpProbe: async () => true,
+    })
+    cleanups.push(() => client.close())
+
+    const target = { clusterKey: "c-rb", podIp: "10.77.2.20", podToken, nodeInternalIp: "127.0.0.1" }
+    const payload = {
+      snapshotId: "nitro:s3:snap-rb-1",
+      snapKeyId: "snap-rb-1",
+      directRestoreJson: '{"layers":[]}',
+      bundleB64: "H4sIAAAAAAAA/rb",
+      env: { FOO: "bar" },
+      command: ["bash", "/run/sbx/boot.sh"],
+      boot: "b1234",
+      snapshotToken: "tok-rb",
+      exitId: "sbx-rb-b1234-exit",
+    }
+
+    const lines: string[] = []
+    const rb = await client.rollbackStream(target, payload, (line) => lines.push(line))
+    expect(rb.status).toBe(200)
+    expect(rb.topology).toBe("direct")
+    if (rb.status !== 200) throw new Error("expected 200")
+
+    for (let i = 0; i < 40 && lines.length < 2; i++) await Bun.sleep(5)
+    expect(lines).toEqual(["S:restoring", "E:ts:ip=100.64.0.12"])
+
+    // Concurrent rollback on same pod returns atomic 409!
+    const conflict = await client.rollbackStream(target, payload)
+    expect(conflict).toEqual({ status: 409, topology: "direct" })
+
+    gw.releaseRollbackChunk()
+    await rb.done
+    expect(lines).toEqual(["S:restoring", "E:ts:ip=100.64.0.12", "P:https://pair.example/rb", "S:ready"])
+    expect(gw.seenPaths).toContain("POST /pods/10.77.2.20/v1/rollback?stream=1")
+    expect(gw.rollbackBodies[0]).toEqual(payload)
+
+    // 503 throws AgentUnavailableError (clean fallback), 400 throws AgentRequestError.
+    await expect(client.rollbackStream(target, { ...payload, simulateStatus: 503 })).rejects.toBeInstanceOf(AgentUnavailableError)
+    await expect(client.rollbackStream(target, { ...payload, simulateStatus: 400 })).rejects.toBeInstanceOf(AgentRequestError)
   })
 
   test("Topology B (outside-VPC): multiplexes multiple pods over ONE persistent tunnel and auto-reconnects on failure", async () => {
@@ -850,6 +935,7 @@ describe("NitroSchedulerRegistry projections, proxy discovery, waitForPod, and r
         podName: "sbx-node-proxy-1",
         podIp: "10.77.10.20",
         podUid: "uid-np-1",
+        nodeName: "node-a",
         nodeInternalIp: "10.77.10.1",
         ready: true,
       },
@@ -859,6 +945,7 @@ describe("NitroSchedulerRegistry projections, proxy discovery, waitForPod, and r
         podName: "sbx-snapshot-proxy-1",
         podIp: "10.77.10.21",
         podUid: "uid-sp-1",
+        nodeName: "node-a",
         nodeInternalIp: "10.77.10.1",
         ready: true,
       },

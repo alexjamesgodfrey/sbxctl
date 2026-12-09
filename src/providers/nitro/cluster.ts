@@ -32,6 +32,7 @@ import layerPy from "./guest/layer.py" with { type: "text" }
 import snapshotPy from "./guest/snapshot.py" with { type: "text" }
 import type { ImageBuilder } from "./images.ts"
 import { createK8sClient, KubeStatusError, type WatchEvent } from "./k8s.ts"
+import { createRollbackHandlers, podArchOf, podImageOf } from "./rollback.ts"
 import {
   BASE_SNAPSHOT_ANN,
   OVERLAY_ANN,
@@ -102,6 +103,12 @@ export interface Running {
   readonly podUid?: string
   /** Per-pod agent nonce (`sbxctl.dev/agent-nonce`) used to derive the in-pod bearer token. */
   readonly agentNonce?: string
+  /** Container image URI running in this pod, when known. */
+  readonly image?: string
+  /** Target CPU architecture (`amd64` / `arm64`) of this pod, when known. */
+  readonly arch?: string
+  /** S3 base snapshot object key recorded for this pod (`sbxctl.dev/base-snapshot`), when known. */
+  readonly baseSnapshotKey?: string
   /** True when this sandbox uses shared cluster `node-proxy` / `snapshot-proxy` DaemonSets. */
   readonly sharedProxy?: boolean
   /** The pods next to it, when this process started them: they may still be coming up. */
@@ -321,6 +328,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
   const sharedProxyDiskPath = () =>
     join(awsStateDir(), `shared-proxy-${createHash("sha256").update(`${config.region}\0${config.cluster}\0${ns}`).digest("hex").slice(0, 12)}.json`)
 
+  let blobCacheMem: { readonly info: { readonly url: string; readonly key: string } | null; readonly cachedAt: number } | null = null
+
   const sharedProxies = createSharedProxyManager({
     config,
     ns,
@@ -333,6 +342,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     getInProcessScheduler: getInProcessNitroScheduler,
     sharedProxyDiskPath,
     blobCacheDiskPath,
+    onInvalidateBlobCache: () => {
+      blobCacheMem = null
+    },
   })
 
   const signBlobCacheUrl = (
@@ -369,10 +381,15 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
   const loadBlobCacheInfo = async (): Promise<{ readonly url: string; readonly key: string } | null> => {
     if (!k8s) return null
+    if (blobCacheMem && Date.now() - blobCacheMem.cachedAt < BLOB_CACHE_TTL_MS) {
+      return blobCacheMem.info
+    }
     if (isDefaultExec) {
       const cached = readDiskCache<{ readonly url?: string; readonly key?: string; readonly cachedAt?: number }>(blobCacheDiskPath())
       if (cached?.url && cached?.key && typeof cached.cachedAt === "number" && Date.now() - cached.cachedAt < BLOB_CACHE_TTL_MS) {
-        return { url: cached.url, key: cached.key }
+        const info = { url: cached.url, key: cached.key }
+        blobCacheMem = { info, cachedAt: cached.cachedAt }
+        return info
       }
     }
     const [sysSvc, sysSec] = await Promise.all([
@@ -392,9 +409,14 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const rawTokenB64 = sec?.data?.token ? String(sec.data.token) : ""
     const rawTokenPlain = sec?.stringData?.token ? String(sec.stringData.token) : ""
     const key = (rawTokenB64 ? Buffer.from(rawTokenB64, "base64").toString("utf8") : rawTokenPlain).trim()
-    if (!ip || ip === "None" || !key) return null
+    if (!ip || ip === "None" || !key) {
+      blobCacheMem = { info: null, cachedAt: Date.now() }
+      return null
+    }
     const info = { url: `http://${ip}:8081`, key }
-    if (isDefaultExec) writeDiskCache(blobCacheDiskPath(), { ...info, cachedAt: Date.now() })
+    const now = Date.now()
+    blobCacheMem = { info, cachedAt: now }
+    if (isDefaultExec) writeDiskCache(blobCacheDiskPath(), { ...info, cachedAt: now })
     return info
   }
 
@@ -2246,6 +2268,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             podIp: candIp,
             ...(candUid ? { podUid: candUid } : {}),
             agentNonce: candNonce,
+            image,
+            arch,
+            ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
             sharedProxy: true,
             companions: [],
             ...(bundleB64 ? { bundleDelivered: true, bootStream } : {}),
@@ -2364,6 +2389,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             podIp: candIp,
             ...(candUid ? { podUid: candUid } : {}),
             agentNonce: candNonce,
+            image,
+            arch,
+            ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
             sharedProxy: true,
             hasCustomSidecars: false,
           })
@@ -2915,6 +2943,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           ...(claimedPodIp ? { podIp: claimedPodIp } : {}),
           ...(claimedPodUid ? { podUid: claimedPodUid } : {}),
           ...(claimedNonce ? { agentNonce: claimedNonce } : {}),
+          image,
+          arch,
+          ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
           ...(isShared ? { sharedProxy: true } : {}),
           hasCustomSidecars: customSidecars.length > 0 || otherCompanions.length > 0 || Boolean(snapPodObj),
         })
@@ -2926,6 +2957,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           ...(claimedPodIp ? { podIp: claimedPodIp } : {}),
           ...(claimedPodUid ? { podUid: claimedPodUid } : {}),
           ...(claimedNonce ? { agentNonce: claimedNonce } : {}),
+          image,
+          arch,
+          ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
           ...(isShared ? { sharedProxy: true } : {}),
           companions: otherCompanions,
           ...(bundleB64 ? { bundleDelivered: true } : {}),
@@ -3199,6 +3233,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           podIp,
           ...(podUid ? { podUid } : {}),
           agentNonce,
+          image,
+          arch,
+          ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
           sharedProxy: true,
           hasCustomSidecars: false,
         })
@@ -3209,6 +3246,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           podIp,
           ...(podUid ? { podUid } : {}),
           agentNonce,
+          image,
+          arch,
+          ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
           sharedProxy: true,
           companions: [],
           // C3 fix: attach `bootStream` only when `bundleB64` was delivered so `engine.ts` does not skip bundle upload.
@@ -3381,7 +3421,23 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           })
           .catch(() => undefined)
       }
-      return { pod, boot, companions, ...(scheduledNode ? { nodeName: scheduledNode } : {}), ...(legacyDisk ? { legacyDisk } : {}) }
+      if (first) {
+        if (k8s) {
+          void k8s.patchAnnotations("pod", pod, { [BOOTED]: boot }).catch(() => undefined)
+        } else {
+          await kube(`marking ${pod} as booted`, ["annotate", "pod", pod, `${BOOTED}=${boot}`, "--overwrite"])
+        }
+      }
+      return {
+        pod,
+        boot,
+        image,
+        arch,
+        ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
+        companions,
+        ...(scheduledNode ? { nodeName: scheduledNode } : {}),
+        ...(legacyDisk ? { legacyDisk } : {}),
+      }
     } catch (cause) {
       releaseActiveStandbyLease()
       if (sched) await sched.report(clusterKey, { podName: pod, releaseLease: true }).catch(() => undefined)
@@ -3413,9 +3469,15 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       typeof found.metadata?.annotations?.[AGENT_NONCE_ANN] === "string" && found.metadata.annotations[AGENT_NONCE_ANN]
         ? String(found.metadata.annotations[AGENT_NONCE_ANN])
         : undefined
+    const image = podImageOf(found)
+    const arch = podArchOf(found)
+    const baseSnapshotKey =
+      typeof found.metadata?.annotations?.[BASE_SNAPSHOT_ANN] === "string" && found.metadata.annotations[BASE_SNAPSHOT_ANN]
+        ? String(found.metadata.annotations[BASE_SNAPSHOT_ANN])
+        : undefined
     const sharedProxy = found.metadata?.annotations?.[SHARED_PROXY_ANN] === "1"
     const sandboxKey = String(found.metadata?.labels?.[SANDBOX] ?? parsed.pod)
-    if (podIp || agentNonce || sharedProxy) {
+    if (podIp || agentNonce || sharedProxy || image || arch || baseSnapshotKey) {
       sharedProxies.podRuntimeMeta.set(parsed.pod, {
         podName: parsed.pod,
         boot: parsed.boot,
@@ -3424,6 +3486,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         ...(podIp ? { podIp } : {}),
         ...(podUid ? { podUid } : {}),
         ...(agentNonce ? { agentNonce } : {}),
+        ...(image ? { image } : {}),
+        ...(arch ? { arch } : {}),
+        ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
         ...(sharedProxy ? { sharedProxy: true } : {}),
       })
     }
@@ -3435,6 +3500,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       ...(podIp ? { podIp } : {}),
       ...(podUid ? { podUid } : {}),
       ...(agentNonce ? { agentNonce } : {}),
+      ...(image ? { image } : {}),
+      ...(arch ? { arch } : {}),
+      ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
       ...(sharedProxy ? { sharedProxy: true } : {}),
       companions: [],
     }
@@ -4055,6 +4123,21 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     ? (labelSelector: string, onEvent: (ev: WatchEvent) => boolean | undefined, timeoutMs: number) => k8s.watch("pod", { labelSelector }, onEvent, timeoutMs)
     : undefined
 
+  const { validateRestoreSnapshot, rollbackInPlace } = createRollbackHandlers({
+    config,
+    aws,
+    k8s,
+    transport,
+    clusterKey,
+    schedulerClient,
+    sharedProxies,
+    get,
+    loadBlobCacheInfo,
+    signBlobCacheUrl,
+    buildDirectRestoreJson,
+    restoreBlobKeys,
+  })
+
   return {
     create,
     find,
@@ -4066,6 +4149,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     exitSnapshot,
     discardExitSnapshot,
     deleteSnapshot,
+    validateRestoreSnapshot,
+    rollbackInPlace,
     buildImage,
     identity,
     doctor,

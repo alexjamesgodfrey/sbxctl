@@ -85,6 +85,18 @@ export interface ProviderInstance {
   readonly admitEdgePerson?: (person: string, creds: { readonly token: string; readonly login: string }) => Effect.Effect<void, SbxError>
   /** Open a direct in-process byte tunnel to `port` (used by `sbx serve` `/v1/carry` to skip spawning `sbx _connect`). Returns `null` when unavailable so callers fall back cleanly. */
   readonly openDirectTunnel?: (port: number) => Promise<DirectTunnel | null>
+  /**
+   * Roll a running instance back in-place to `snapshotId` without recreating it.
+   * Returns `{ restored: true }` on success, or `null` when in-place rollback cannot run
+   * (e.g. base image/arch mismatch, legacy sidecar, or unreachable agent) so the engine
+   * falls back cleanly to terminate + wake.
+   */
+  readonly rollbackInPlace?: (request: {
+    readonly snapshotId: string
+    readonly spec: SandboxSpec
+    readonly getCompactBundle: () => Promise<string>
+    readonly onEvent?: (ev: string) => void
+  }) => Effect.Effect<{ readonly restored: boolean } | null, SbxError>
 }
 
 export interface SandboxProviderShape {
@@ -138,6 +150,8 @@ export interface SandboxProviderShape {
     options?: { readonly timeoutSeconds?: number; readonly stdin?: string; readonly onStdout?: (text: string) => void },
   ) => Effect.Effect<ExecResult | null, SbxError>
   readonly deleteSnapshot: (id: string) => Effect.Effect<void, SbxError>
+  /** Verify `snapshotId` is valid and restorable on this provider before stopping or modifying any running instance. */
+  readonly validateRestoreSnapshot?: (snapshotId: string) => Effect.Effect<void, SbxError>
   /**
    * The snapshot an instance left when it stopped, kept without expiry like one from `snapshot`.
    * Every provider takes one, which is what lets a sandbox put itself to sleep. Waits up to `waitSeconds` while it is still being written,

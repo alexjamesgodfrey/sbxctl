@@ -85,6 +85,9 @@ export interface PodRuntimeMeta {
   readonly podIp?: string
   readonly podUid?: string
   readonly agentNonce?: string
+  readonly image?: string
+  readonly arch?: string
+  readonly baseSnapshotKey?: string
   readonly sharedProxy?: boolean
   readonly hasCustomSidecars?: boolean
 }
@@ -130,6 +133,7 @@ export const buildRestoreParts = (restore?: SnapshotManifest) => {
     : ""
   const restoreMetaJson = JSON.stringify({
     has_base: Boolean(restoreBase),
+    ...(restoreBase ? { base_id: restoreBase.id } : {}),
     base_bytes: restoreBase?.sizeBytes ?? 0,
     has_docker: Boolean(restoreDocker),
     docker_digest: restoreDocker?.digest ?? "",

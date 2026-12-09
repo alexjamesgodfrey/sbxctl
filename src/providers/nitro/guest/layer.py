@@ -15,6 +15,10 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 import errno
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import http.client
 import json
@@ -59,6 +63,19 @@ CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)\Z", re.I)
 
 class _RangeNotSupportedError(RuntimeError):
     pass
+
+
+FICLONE_IOCTL = 0x40049409
+
+
+def _resolve_upper_parent(disk: str, upper_parent: str = "") -> str:
+    """Return directory containing `upper/` (`disk/active` on btrfs, else `disk`)."""
+    if upper_parent:
+        return upper_parent
+    active_dir = os.path.join(disk, "active")
+    if os.path.isdir(active_dir) and not os.path.isdir(os.path.join(disk, "upper")):
+        return active_dir
+    return disk
 
 # Directories whose children are disposable (kept as empty dirs in archives/merges).
 THROWAWAY_DIRS = (
@@ -320,6 +337,8 @@ def plan_snapshot(
     disk: str,
     meta_path: str | None,
     *,
+    upper_dir: str | None = None,
+    docker_dir: str | None = None,
     rebase_delta_bytes: int = DEFAULT_REBASE_DELTA_BYTES,
     min_rebase_bytes: int = DEFAULT_MIN_REBASE_BYTES,
     rebase_ratio: float = DEFAULT_REBASE_RATIO,
@@ -341,8 +360,10 @@ def plan_snapshot(
     has_docker = bool(meta.get("has_docker") or False)
     restore_docker_digest = str(meta.get("docker_digest") or "")
 
-    upper_bytes = measure_upper_bytes(os.path.join(disk, "upper"))
-    docker_digest = compute_docker_digest(os.path.join(disk, "docker"))
+    eff_upper = upper_dir if upper_dir else os.path.join(_resolve_upper_parent(disk), "upper")
+    eff_docker = docker_dir if docker_dir else os.path.join(disk, "docker")
+    upper_bytes = measure_upper_bytes(eff_upper)
+    docker_digest = compute_docker_digest(eff_docker)
 
     if not has_base:
         kind, reason = "base", "initial"
@@ -361,6 +382,11 @@ def plan_snapshot(
         docker_mode = "new"
 
     needs_merge = kind == "base" and has_base
+    if kind == "base" and not needs_merge:
+        # Audit C4: never discard an existing base/upper layer when restore-meta.json is stale/missing.
+        base_upper = os.path.join(disk, "base", "upper")
+        if os.path.isdir(base_upper) and measure_upper_bytes(base_upper) > 0:
+            needs_merge = True
 
     return {
         "kind": kind,
@@ -411,7 +437,50 @@ def _apply_owner_and_mode(src_st: os.stat_result, dst: str, *, is_symlink: bool 
             pass
 
 
-def _copy_entry(src: str, dst: str, st: os.stat_result) -> None:
+def _try_ficlone(src: str, dst: str, *, supported_flag: list[bool] | None = None) -> bool:
+    """Attempt Linux FICLONE reflink copy (zero-copy CoW on btrfs/xfs). Returns True on success."""
+    if fcntl is None or (supported_flag is not None and not supported_flag[0]):
+        return False
+    src_fd = -1
+    dst_fd = -1
+    try:
+        src_fd = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        dst_fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        fcntl.ioctl(dst_fd, FICLONE_IOCTL, src_fd)
+        return True
+    except OSError as e:
+        if supported_flag is not None and e.errno in (
+            getattr(errno, "EOPNOTSUPP", -1),
+            getattr(errno, "EXDEV", -1),
+            getattr(errno, "EINVAL", -1),
+            getattr(errno, "ENOSYS", -1),
+        ):
+            supported_flag[0] = False
+        if dst_fd >= 0:
+            try:
+                os.close(dst_fd)
+            except OSError:
+                pass
+            dst_fd = -1
+        try:
+            os.unlink(dst)
+        except OSError:
+            pass
+        return False
+    finally:
+        if dst_fd >= 0:
+            try:
+                os.close(dst_fd)
+            except OSError:
+                pass
+        if src_fd >= 0:
+            try:
+                os.close(src_fd)
+            except OSError:
+                pass
+
+
+def _copy_entry(src: str, dst: str, st: os.stat_result, *, ficlone_supported: list[bool] | None = None) -> None:
     mode = st.st_mode
     if stat.S_ISLNK(mode):
         try:
@@ -427,22 +496,39 @@ def _copy_entry(src: str, dst: str, st: os.stat_result) -> None:
                 pass
             return
 
-    # Fast path: hardlink preserves content, mode, uid/gid, timestamps, device nodes, and xattrs.
-    try:
-        os.link(src, dst)
-        return
-    except OSError:
-        pass
-
     if stat.S_ISREG(mode):
-        shutil.copyfile(src, dst, follow_symlinks=False)
+        # CoW fast path: FICLONE reflink (works across btrfs subvolumes and isolates from writes).
+        if _try_ficlone(src, dst, supported_flag=ficlone_supported):
+            _apply_owner_and_mode(st, dst)
+            _copy_xattrs(src, dst)
+            try:
+                os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+            except OSError:
+                pass
+            return
+        # Same-FS fallback on non-reflink FS (e.g. ext4): hardlink avoids doubling disk usage.
+        try:
+            os.link(src, dst)
+            return
+        except OSError:
+            pass
+        shutil.copy2(src, dst, follow_symlinks=False)
         _apply_owner_and_mode(st, dst)
         _copy_xattrs(src, dst)
         try:
             os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
         except OSError:
             pass
-    elif stat.S_ISFIFO(mode):
+        return
+
+    # Fast path for special files (whiteouts, fifos, device nodes): hardlink preserves mode/rdev/xattrs.
+    try:
+        os.link(src, dst)
+        return
+    except OSError:
+        pass
+
+    if stat.S_ISFIFO(mode):
         os.mkfifo(dst, stat.S_IMODE(mode))
         _apply_owner_and_mode(st, dst)
         _copy_xattrs(src, dst)
@@ -456,16 +542,19 @@ def merge_layers(
     disk: str,
     dest: str,
     *,
+    upper_dir: str | None = None,
     opaque_xattr: str = "trusted.overlay.opaque",
     whiteout_xattr: str = "",
 ) -> str:
-    """Merge disk/base/upper + disk/upper into dest/upper and return dest/upper."""
-    sources = [os.path.join(disk, "base", "upper"), os.path.join(disk, "upper")]
+    """Merge disk/base/upper + upper_dir into dest/upper and return dest/upper."""
+    eff_upper = upper_dir if upper_dir else os.path.join(_resolve_upper_parent(disk), "upper")
+    sources = [os.path.join(disk, "base", "upper"), eff_upper]
 
     out_upper = os.path.join(dest, "upper")
     os.makedirs(out_upper, exist_ok=True)
     dir_stats: dict[str, os.stat_result] = {}
     hardlink_map: dict[tuple[int, int], str] = {}
+    ficlone_supported = [fcntl is not None]
 
     def is_whiteout(src: str, st: os.stat_result) -> bool:
         if stat.S_ISCHR(st.st_mode) and os.major(st.st_rdev) == 0 and os.minor(st.st_rdev) == 0:
@@ -493,10 +582,10 @@ def merge_layers(
                     return
                 except OSError:
                     pass
-            _copy_entry(src, dst, st)
+            _copy_entry(src, dst, st, ficlone_supported=ficlone_supported)
             hardlink_map[key] = dst
             return
-        _copy_entry(src, dst, st)
+        _copy_entry(src, dst, st, ficlone_supported=ficlone_supported)
 
     def apply_layer_dir(src_dir: str, dst_dir: str, rel_prefix: str) -> None:
         try:
@@ -1285,6 +1374,18 @@ def _restore_one(
     )
 
 
+def _move_dir_contents(src_dir: str, dst_dir: str) -> None:
+    """Move entries from src_dir into dst_dir (works even when dst_dir is a btrfs subvolume)."""
+    os.makedirs(dst_dir, exist_ok=True)
+    with os.scandir(src_dir) as it:
+        for entry in it:
+            shutil.move(entry.path, os.path.join(dst_dir, entry.name))
+    try:
+        os.rmdir(src_dir)
+    except OSError:
+        pass
+
+
 def restore_layers(
     url: str,
     token_file: str,
@@ -1292,6 +1393,8 @@ def restore_layers(
     restore_json_path: str,
     workers: int = 3,
     *,
+    upper_parent: str = "",
+    skip_parts: set[str] | None = None,
     range_threshold: int = DEFAULT_RANGE_THRESHOLD,
     range_chunk: int = DEFAULT_RANGE_CHUNK,
     range_workers: int = DEFAULT_RANGE_WORKERS,
@@ -1303,21 +1406,25 @@ def restore_layers(
     with open(restore_json_path, encoding="utf-8") as f:
         spec = json.load(f)
 
+    eff_upper_parent = _resolve_upper_parent(disk, upper_parent)
+    eff_upper_dir = os.path.join(eff_upper_parent, "upper")
+    skip = skip_parts or set()
+
     base_spec = spec.get("base")
     delta_spec = spec.get("delta")
     docker_spec = spec.get("docker")
-    os.makedirs(os.path.join(disk, "upper"), exist_ok=True)
+    os.makedirs(eff_upper_dir, exist_ok=True)
     os.makedirs(os.path.join(disk, "docker"), exist_ok=True)
 
     tasks: list[tuple[str, str, str, str]] = []
-    has_base = isinstance(base_spec, dict) and bool(base_spec.get("compression"))
+    has_base = isinstance(base_spec, dict) and bool(base_spec.get("compression")) and "base" not in skip
     if has_base:
         base_dir = os.path.join(disk, "base")
         os.makedirs(base_dir, exist_ok=True)
         tasks.append(("base", str(base_spec["compression"]), base_dir, base_dir))
-    if isinstance(delta_spec, dict) and delta_spec.get("compression"):
-        tasks.append(("delta", str(delta_spec["compression"]), disk, os.path.join(disk, "upper")))
-    if isinstance(docker_spec, dict) and docker_spec.get("compression"):
+    if isinstance(delta_spec, dict) and delta_spec.get("compression") and "delta" not in skip:
+        tasks.append(("delta", str(delta_spec["compression"]), eff_upper_parent, eff_upper_dir))
+    if isinstance(docker_spec, dict) and docker_spec.get("compression") and "docker" not in skip:
         tasks.append(("docker", str(docker_spec["compression"]), disk, os.path.join(disk, "docker")))
 
     if tasks:
@@ -1346,15 +1453,13 @@ def restore_layers(
     if has_base:
         os.makedirs(os.path.join(disk, "base", "upper"), exist_ok=True)
         # Backwards compatibility for v1 snapshots that archived upper/ and docker/ in one blob.
-        if not docker_spec:
+        if not docker_spec and "docker" not in skip:
             legacy_docker = os.path.join(disk, "base", "docker")
             dest_docker = os.path.join(disk, "docker")
             if os.path.isdir(legacy_docker):
                 dest_empty = not os.path.exists(dest_docker) or (os.path.isdir(dest_docker) and not os.listdir(dest_docker))
                 if dest_empty:
-                    if os.path.isdir(dest_docker):
-                        os.rmdir(dest_docker)
-                    shutil.move(legacy_docker, dest_docker)
+                    _move_dir_contents(legacy_docker, dest_docker)
 
 
 def _build_pull_through_url(
@@ -1631,12 +1736,20 @@ def restore_direct_url(
             warm_thread.join(timeout=1.5)
 
 
-def _normalize_direct_layers(spec: dict, disk: str, root: str | None) -> list[dict[str, object]]:
+def _normalize_direct_layers(
+    spec: dict,
+    disk: str,
+    root: str | None,
+    *,
+    upper_parent: str = "",
+) -> list[dict[str, object]]:
     """Normalize legacy `{base, delta, docker}` and generalized `layers: [...]` into a deduped list."""
     out: list[dict[str, object]] = []
     seen_names: set[str] = set()
     pull_through = bool(spec.get("pullThrough", False))
     disk_real = os.path.realpath(disk)
+    eff_upper_parent = _resolve_upper_parent(disk, upper_parent)
+    eff_upper_dir = os.path.join(eff_upper_parent, "upper")
 
     raw_layers = spec.get("layers")
     if raw_layers is not None:
@@ -1670,7 +1783,9 @@ def _normalize_direct_layers(spec: dict, disk: str, root: str | None) -> list[di
                 # Never wipe a live mounted root or pre-existing overlay target on retry.
                 owned_dir = ""
             else:
-                if raw_target:
+                if name == "delta" and raw_target in ("", ".", "/"):
+                    target_dir = eff_upper_parent
+                elif raw_target:
                     target_dir = _resolve_target_dir(disk, raw_target)
                 elif name == "base":
                     target_dir = os.path.join(disk, "base")
@@ -1679,9 +1794,9 @@ def _normalize_direct_layers(spec: dict, disk: str, root: str | None) -> list[di
                 if os.path.realpath(target_dir) == disk_real and name not in ("delta", "docker"):
                     owned_dir = ""
                 elif name == "base":
-                    owned_dir = target_dir
+                    owned_dir = target_dir if os.path.realpath(target_dir) != disk_real else ""
                 elif name == "delta":
-                    owned_dir = os.path.join(disk, "upper")
+                    owned_dir = eff_upper_dir
                 elif name == "docker":
                     owned_dir = os.path.join(disk, "docker")
                 else:
@@ -1719,14 +1834,15 @@ def _normalize_direct_layers(spec: dict, disk: str, root: str | None) -> list[di
         if not cache_url and not s3_url:
             continue
         comp = str(entry.get("compression") or "zstd").strip()
-        target_dir = os.path.join(disk, "base") if legacy_name == "base" else disk
-        owned_dir = (
-            os.path.join(disk, "base")
-            if legacy_name == "base"
-            else os.path.join(disk, "docker")
-            if legacy_name == "docker"
-            else os.path.join(disk, "upper")
-        )
+        if legacy_name == "base":
+            target_dir = os.path.join(disk, "base")
+            owned_dir = target_dir
+        elif legacy_name == "delta":
+            target_dir = eff_upper_parent
+            owned_dir = eff_upper_dir
+        else:
+            target_dir = disk
+            owned_dir = os.path.join(disk, "docker")
         seen_names.add(legacy_name)
         out.append(
             {
@@ -1863,6 +1979,8 @@ def restore_direct_manifest(
     root: str | None = None,
     phase: str = "sync",
     workers: int = 3,
+    upper_parent: str = "",
+    skip_parts: set[str] | None = None,
     range_threshold: int = DEFAULT_RANGE_THRESHOLD,
     range_chunk: int = DEFAULT_RANGE_CHUNK,
     range_workers: int = DEFAULT_RANGE_WORKERS,
@@ -1874,13 +1992,15 @@ def restore_direct_manifest(
     if not isinstance(spec, dict):
         raise ValueError("direct-restore.json must be a JSON object")
 
-    all_layers = _normalize_direct_layers(spec, disk, root)
-    selected = [l for l in all_layers if phase == "all" or l["phase"] == phase]
+    skip = skip_parts or set()
+    eff_upper_parent = _resolve_upper_parent(disk, upper_parent)
+    all_layers = _normalize_direct_layers(spec, disk, root, upper_parent=eff_upper_parent)
+    selected = [l for l in all_layers if (phase == "all" or l["phase"] == phase) and str(l["name"]) not in skip]
     if not selected:
         return 0
 
     if phase in ("sync", "all"):
-        os.makedirs(os.path.join(disk, "upper"), exist_ok=True)
+        os.makedirs(os.path.join(eff_upper_parent, "upper"), exist_ok=True)
         os.makedirs(os.path.join(disk, "docker"), exist_ok=True)
 
     max_workers = max(1, min(workers, len(selected)))
@@ -1902,15 +2022,13 @@ def restore_direct_manifest(
     names = {str(l["name"]) for l in selected}
     if "base" in names and phase in ("sync", "all"):
         os.makedirs(os.path.join(disk, "base", "upper"), exist_ok=True)
-        if "docker" not in names:
+        if "docker" not in names and "docker" not in skip:
             legacy_docker = os.path.join(disk, "base", "docker")
             dest_docker = os.path.join(disk, "docker")
             if os.path.isdir(legacy_docker):
                 dest_empty = not os.path.exists(dest_docker) or (os.path.isdir(dest_docker) and not os.listdir(dest_docker))
                 if dest_empty:
-                    if os.path.isdir(dest_docker):
-                        os.rmdir(dest_docker)
-                    shutil.move(legacy_docker, dest_docker)
+                    _move_dir_contents(legacy_docker, dest_docker)
     return len(selected)
 
 
@@ -2537,6 +2655,8 @@ def main(argv: list[str] | None = None) -> int:
     p_plan = sub.add_parser("plan")
     p_plan.add_argument("--disk", required=True)
     p_plan.add_argument("--meta", default="")
+    p_plan.add_argument("--upper-dir", default="")
+    p_plan.add_argument("--docker-dir", default="")
     p_plan.add_argument("--rebase-delta-bytes", type=int, default=DEFAULT_REBASE_DELTA_BYTES)
     p_plan.add_argument("--min-rebase-bytes", type=int, default=DEFAULT_MIN_REBASE_BYTES)
     p_plan.add_argument("--rebase-ratio", type=float, default=DEFAULT_REBASE_RATIO)
@@ -2545,6 +2665,7 @@ def main(argv: list[str] | None = None) -> int:
     p_merge = sub.add_parser("merge")
     p_merge.add_argument("--disk", required=True)
     p_merge.add_argument("--dest", required=True)
+    p_merge.add_argument("--upper-dir", default="")
     p_merge.add_argument("--opaque-xattr", default="trusted.overlay.opaque")
     p_merge.add_argument("--whiteout-xattr", default="")
 
@@ -2553,6 +2674,8 @@ def main(argv: list[str] | None = None) -> int:
     p_restore.add_argument("--token-file", required=True)
     p_restore.add_argument("--disk", required=True)
     p_restore.add_argument("--restore-json", required=True)
+    p_restore.add_argument("--upper-parent", default="")
+    p_restore.add_argument("--skip-part", action="append", default=[])
     p_restore.add_argument("--workers", type=int, default=3)
     p_restore.add_argument("--range-threshold-bytes", type=int, default=DEFAULT_RANGE_THRESHOLD)
     p_restore.add_argument("--range-chunk-bytes", type=int, default=DEFAULT_RANGE_CHUNK)
@@ -2564,6 +2687,8 @@ def main(argv: list[str] | None = None) -> int:
     p_rdir.add_argument("--disk", required=True)
     p_rdir.add_argument("--direct-json", required=True)
     p_rdir.add_argument("--root", default="")
+    p_rdir.add_argument("--upper-parent", default="")
+    p_rdir.add_argument("--skip-part", action="append", default=[])
     p_rdir.add_argument("--phase", choices=("sync", "async", "all"), default="sync")
     p_rdir.add_argument("--workers", type=int, default=3)
     p_rdir.add_argument("--range-threshold-bytes", type=int, default=DEFAULT_RANGE_THRESHOLD)
@@ -2611,6 +2736,8 @@ def main(argv: list[str] | None = None) -> int:
         res = plan_snapshot(
             args.disk,
             args.meta or None,
+            upper_dir=args.upper_dir or None,
+            docker_dir=args.docker_dir or None,
             rebase_delta_bytes=args.rebase_delta_bytes,
             min_rebase_bytes=args.min_rebase_bytes,
             rebase_ratio=args.rebase_ratio,
@@ -2629,6 +2756,7 @@ def main(argv: list[str] | None = None) -> int:
         merge_layers(
             args.disk,
             args.dest,
+            upper_dir=args.upper_dir or None,
             opaque_xattr=args.opaque_xattr,
             whiteout_xattr=args.whiteout_xattr,
         )
@@ -2641,6 +2769,8 @@ def main(argv: list[str] | None = None) -> int:
             args.disk,
             args.restore_json,
             workers=args.workers,
+            upper_parent=args.upper_parent,
+            skip_parts=set(args.skip_part or []),
             range_threshold=args.range_threshold_bytes,
             range_chunk=args.range_chunk_bytes,
             range_workers=args.range_workers,
@@ -2656,6 +2786,8 @@ def main(argv: list[str] | None = None) -> int:
             root=args.root or None,
             phase=args.phase,
             workers=args.workers,
+            upper_parent=args.upper_parent,
+            skip_parts=set(args.skip_part or []),
             range_threshold=args.range_threshold_bytes,
             range_chunk=args.range_chunk_bytes,
             range_workers=args.range_workers,
