@@ -21,8 +21,9 @@ read or change its configuration.
   it was made on (`provider` in `sbx ls --json`), and every later command on it finds that by
   itself: never pass `--provider` for a sandbox that exists.
 - **The broker host** is the machine `sbx` runs on, usually the person's own computer. It holds the
-  configuration, the list of sandboxes and the provider's credentials. `sbx` is not installed
-  inside sandboxes.
+  configuration, the list of sandboxes and the provider's credentials. Inside a sandbox there is
+  another, smaller `sbx`, the sandbox's own: it searches stored sessions and says what the sandbox
+  is doing, and can't make, wake or remove anything (see "Inside a sandbox").
 - **A control plane** is an `sbx` that runs where a team's credentials are (`sbx serve`), for a
   profile that names it (`control.url` in `sbx profile settings NAME --json`; its `provider` in
   `sbx profile ls --json` then ends with "through https://..."). The person's machine holds none
@@ -214,7 +215,7 @@ command fails and says which there are.
 | `sbx update [--version V] [--dry-run]` | update sbx itself to the latest release (or `V`), where the install script put it; the configuration and the sandboxes are untouched. `update` is only ever this: never a sandbox, a profile or a plugin. Only when the person asks | `--json`: `{ from, to, path, updated, dryRun }` |
 | `sbx uninstall [--dry-run]` | take sbx off this machine (the file the install script put there, and its PATH lines); the configuration and the sandboxes stay. Only when the person asks | `--json`: `{ removed, kept, dryRun }` |
 | `sbx doorman [--port N]` | a server that wakes sandboxes when their link is opened. Runs until stopped: not for a task | |
-| `sbx serve [--host H] [--port N]` | sbx's commands over HTTP: for a program on this machine, or as a team's control plane. Runs until stopped: not for a task | |
+| `sbx serve [--host H] [--port N] [--telemetry-db URL]` | sbx's commands over HTTP: for a program on this machine, or as a team's control plane. Runs until stopped: not for a task | |
 | `sbx tui` | a screen for a person. Never run it | |
 
 A profile's plugins add commands, listed under `pluginCommands` in `sbx commands --json`. One exists only while its plugin is on in that profile (`sbx secret opencode` once `opencode.enabled` is true):
@@ -225,18 +226,41 @@ A profile's plugins add commands, listed under `pluginCommands` in `sbx commands
 | `sbx secret github`, `sbx secret openai`, `sbx secret anthropic`, `sbx secret models`, `sbx secret aws`, `sbx secret opencode PROVIDER` | github, codex, claude, models, aws, opencode | store a credential with the provider. The secret is read from stdin: the person runs these, as `sbx secret opencode morph -p work < key-file` or `pbpaste \| sbx secret opencode morph -p work`, never with the key typed on the command line. `--help` says what one takes |
 | `sbx init [--rotate-ca]`, `sbx aws-setup --aws-profile P` | aws | once per profile: the edge's certificate authority, and the AWS role. They change cloud accounts: the person runs these |
 | `sbx reserve --count N [--ttl 30m] [--wait] [--warm] [--no-image]`, `sbx reserve ls`, `sbx reserve rm ID...` (or `--all`: every one the person made) | the nitro provider | hold room on an AWS Nitro cluster for N sandboxes ahead of time, so that a batch of new ones starts in seconds instead of each waiting about two minutes for a node and its image; `--warm` pre-boots idle standby microVMs (ephemeral disk, claimed in place on `sbx up` for first boot or wake in ~1–2s). A sandbox that is made takes a slot's place by itself. Held room costs what its nodes cost until `--ttl` (12h at most) or `rm`: only when the person asks for it. `--json`: `reserve` `{ id, slots, ready, expires, cpu, memoryMiB, image, ttlSeconds, max, warm? }`; `ls` `{ profile, max, held, reservations: [{ id, by, slots, ready, expires, ..., warm? }] }`; `rm` `{ removed, slots }` |
-| `sbx sessions ls [--repo OWNER/NAME] [--person P] [--sandbox NAME] [--harness H]`, `sbx sessions search QUERY...` (same options), `sbx sessions show ID` | sessions | what the agents in sandboxes said, kept after a sandbox sleeps or is removed, from every repo, person and sandbox the profile's store holds: list, find the ones that have every word of QUERY, read one. Nothing is woken. `--json`: `sessions` of `{ id, title, harness, sandbox, person, repo, updatedAt }`, with `branch` and `commit` (where the sandbox's repo stood when the session was stored) when known (`search` adds `snippet`; `show` is one of them with `transcript`). A transcript is what was asked and answered, without tool calls or diffs: what a session changed in the code is in git, on that branch, if it was pushed |
+| `sbx sessions ls [--repo OWNER/NAME] [--person P] [--sandbox NAME] [--harness H] [--branch B] [--since T] [--limit N] [--offset N]`, `sbx sessions search QUERY...` (same options), `sbx sessions show ID [--sandbox NAME] [--harness H] [--max-chars N]` | sessions | what the agents in sandboxes said, kept after a sandbox sleeps or is removed, from every repo, person and sandbox the profile's stores hold: list, newest first; find the best matches for QUERY (with a `"sql"` store, words are stemmed and `"a phrase"` and `-word` work; otherwise every word must appear); read one. `--since` takes an ISO time or `30m`, `2h`, `7d`. Nothing is woken. `--json`: `ls` `{ store, total, sessions }`, `search` `{ store, query, total, results }` (each with `snippet` and `score`), `show` `{ store, session }` (with `transcript` and `truncated`); a session is `{ id, title, harness, sandbox, person, repo, profile, branch, commit, cwd, createdAt, updatedAt, chars }` (`branch` and `commit`: where the sandbox's repo stood; each of `branch`, `commit`, `cwd`, `createdAt` and `chars` is `null` where it was not known, and `repo` is `_none/_none` for a sandbox without one). `score` only orders the results. A transcript is what was asked and answered, without tool calls or diffs: what a session changed in the code is in git, on that branch, if it was pushed. `store` names the one that answered |
 | `sbx sessions restore ID NAME` | sessions | put a stored session into the awake sandbox NAME. `--json`: `how` is `resumable` (Claude Code, OpenCode: `next` is the command that goes on with it there) or `transcript` (any other harness: `next` says where its transcript now is, a file under `/var/lib/sbx/knowledge/restored/`, for a new session to read) |
-| `sbx sessions sync NAME` | sessions | store what is new in an awake sandbox now, and hand it the stored sessions of its repo (both also happen at every wake, the first at every sleep). `--json`. Inside a sandbox its own person made, those sessions are files under `/var/lib/sbx/knowledge/sessions/` and the agents there have an MCP server `sessions` (`search_sessions`, `read_session`): a new sandbox of a repo has them without a `restore` |
+| `sbx sessions sync NAME` | sessions | store what is new in an awake sandbox now (this also happens at every sleep and wake, and a sandbox that reaches its control plane sends what is new itself every few minutes). `--json`: `{ sandbox, stores, stored, failed, handedOver }` |
+| `sbx sessions reindex [--repo OWNER/NAME]` | sessions | put every session of the knowledge store into the profile's other stores: a `"sql"` store that was added after sessions were kept, or one to rebuild. Reads the whole store: run it when the person asks for it. `--json`: `{ sessions, stored }` |
 | `sbx runs ls [--sandbox NAME]`, `sbx runs show RUN` | start | how the profile's start command ended each time it ran, the newest first (`--json`: `{ store, runs: [{ run, sandbox, profile, repo, person, exit, timedOut, unattended, startedAt, endedAt, files }] }`); one run, by its id or the start of it: how it ended, the end of its log, and the files it left in `$SBX_OUT` (`--json` adds `status`, `log` and `out`, the files' contents by path). Read from the profile's knowledge store, so a sandbox need not be awake, or exist any more |
 | `sbx image build`, `sbx image bake [--repo R] [--branch B]` | image | `build`: build the profile's sandbox image now (its base and every plugin's layers), so that the first sandbox does not wait for it; it makes no sandbox. `bake`: an image with the repo cloned and the setup scripts already run, for new sandboxes to start from; it makes a sandbox of its own, waits for its setup, snapshots it and removes it again: minutes, and billed meanwhile. Each prints the image's id. `--json`: `{ image, provider, base, layers, seconds }`, and for a bake `repo` and `branch`. On Modal, AWS Nitro and local Docker only |
 | `sbx browse status`, `sbx browse attach NAME`, `sbx browse detach NAME`, `sbx browse context ls` | browse | which sandboxes the person's browser is lent to; lend it to one, or stop |
 | `sbx browse setup`, `sbx browse pair`, `sbx browse context add NAME`, `sbx browse context rm NAME` | browse | pair a browser with this machine. They need the person at the browser |
+| `sbx telemetry ls [--state S] [--active]`, `sbx telemetry show NAME [--history N] [--since T]`, `sbx telemetry agents [--sandbox NAME] [--state S] [--app A]`, `sbx telemetry live NAME`, `sbx telemetry setup` | telemetry | read hardware status (CPU, memory, disk, power/energy, network) and live coding-agent session status (Program Status Protocol / OSC 7501) from the control plane's central database, read a live snapshot directly from an awake sandbox (`live`), or initialize the central PostgreSQL/SQLite schema (`setup`). `--json` on each |
 
 What a plugin keeps with the provider (a secret, the certificate authority, the role's trust) is
 kept with one provider. In a profile with several, these commands act on the profile's own unless
 `--provider P` names another, and `sbx doctor` gives the exact line to run for each one that lacks
 something (`sbx init -p work --provider nitro`).
+
+## Inside a sandbox
+
+When you are an agent inside a sandbox (`/run/sbx/guest.json` is there), the `sbx` on your PATH is
+the sandbox's own. None of the commands above are in it. It reaches the profile's control plane as
+the sandbox, with a token it reads from `/run/sbx/token` (root and the `sbx` group): never print or
+copy that file. The same rules hold: `--json` is one document on stdout, a failure is `sbx: <why>`
+and exit 1, an option it does not know is exit 2.
+
+| Command | What it does |
+| --- | --- |
+| `sbx sessions search QUERY... [--repo R] [--person P] [--sandbox S] [--harness H] [--branch B] [--since T] [--limit N] [--json]` | earlier sessions of every sandbox, harness and person of the profile that match QUERY, best first: look here before solving a problem someone may have solved, or to learn why something was done. `--json`: `{ source, total, results }`, as outside |
+| `sbx sessions ls [same options] [--json]`, `sbx sessions show ID [--sandbox S] [--harness H] [--max-chars N] [--json]` | list them, read one (`--json`: `{ source, session }`) |
+| `sbx sessions push [--json]` | send what is new in this sandbox's sessions now; the daemon does it every few minutes by itself |
+| `sbx status [--json]` | this sandbox's CPU, memory, disk, power and network, and its agents' status, now |
+| `sbx psp STATE [--app A] [--msg M] [--progress N] [--kind K]` | say your status (`working`, `blocked`, `idle`, `done`, `error`, `clear`) by the Program Status Protocol, for the people watching: `sbx psp --help` |
+| `sbx config [--json]`, `sbx version [--json]`, `sbx commands [--json]` | which sandbox, profile, repo and control plane this is; the commands of this `sbx` |
+
+`source` says where an answer came from: `control plane`, or, when the sandbox reaches none (or you
+are not root or in the `sbx` group), what the sandbox was handed when it woke, with why. The same
+sessions are also an MCP server, `sessions` (`search_sessions`, `list_sessions`, `read_session`).
 
 ## What a person does in `sbx tui`, as commands
 

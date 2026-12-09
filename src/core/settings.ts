@@ -34,6 +34,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "cron.secret": "a secret at the cron's own provider (a Modal secret) whose keys it gets in its environment, for whatever else it needs to sign in with",
 
   "control.url": "where the profile's control plane is: an `sbx serve` that runs where the profile's credentials are (https://..., or http://127.0.0.1:PORT on this machine). With it a person's machine needs none of those credentials, only a sign-in there (`sbx login`): the control plane makes, wakes and removes sandboxes, and this machine keeps its own half. \"\": none, and each machine uses the provider itself. Not used on the control plane itself, or with SBX_CONTROL=off",
+  "control.sandbox_url": "where a sandbox's own sbx reaches the control plane, to store and search sessions and report telemetry with its own token: \"\" is control.url. Set it on the control plane itself (which has no control.url), to its address as sandboxes reach it; SBX_SANDBOX_CONTROL_URL on that machine does the same for every profile",
 
   "auth.provider": "who may use the profile through a control plane, and how they sign in: \"oidc\" (any OpenID Connect issuer). \"\": nobody but whoever runs `sbx serve`, on that machine",
   "auth.issuer": "for \"oidc\": the issuer's address, as its tokens name it; its configuration is read from <issuer>/.well-known/openid-configuration",
@@ -197,8 +198,10 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "knowledge.volume": "for \"modal\": the Modal Volume's name (created as a Volume v2 on first use, in the workspace and environment of [modal])",
   "knowledge.person": "who you are in the knowledge store; \"\" is the GitHub name `gh` is signed in with, else this machine's account (yours, per machine)",
 
-  "sessions.enabled": "the agents' sessions (T3's threads, Claude Code's, Codex's, OpenCode's, Antigravity's) are kept in the knowledge store when a sandbox sleeps and wakes, to list, search, read and restore: `sbx sessions ls`",
-  "sessions.in_sandbox": "a sandbox you made is handed what is stored about its repo when it wakes, as files and an MCP server for its agents; false: nothing is put in sandboxes",
+  "sessions.enabled": "the agents' sessions (T3's threads, Claude Code's, Codex's, OpenCode's, Antigravity's) are kept when a sandbox sleeps and wakes, and sent by the sandbox itself every few minutes, to list, search, read and restore: `sbx sessions ls`, and inside a sandbox its own `sbx sessions search`",
+  "sessions.stores": "where they are kept, every one of these: \"knowledge\" (the profile's [knowledge] store, with what a harness needs to take a session back) and \"sql\" (a database with a full-text index: PostgreSQL at SBX_SESSIONS_DATABASE_URL on the machine that stores them, the control plane for a shared profile, else a SQLite file in its state directory). The first with an index answers searches; `sbx sessions reindex` fills a new \"sql\" from \"knowledge\"",
+  "sessions.push_seconds": "how often a sandbox's own sbx sends what is new in its sessions, through the control plane (at least 30); 0: only when it sleeps and wakes. Needs a control plane the sandbox reaches",
+  "sessions.in_sandbox": "a sandbox's agents can search the stored sessions with its own `sbx sessions search|ls|show` (and an MCP server, `sessions`), through the control plane, or without one in what it is handed when it wakes; false: nothing of this is in sandboxes, and they send nothing themselves",
 
   "image.enabled": "turns on images made ahead of time: the commands `sbx image build` and `sbx image bake` (Modal, AWS Nitro and local Docker), and the two settings below. Off: every new sandbox is built from sbxctl's base, cloned and set up",
   "image.base": "the image the sandbox image is built on, in place of python:3.12-slim-bookworm: a registry reference such as \"ubuntu:24.04\" (Debian or Ubuntu underneath). The plugins' layers still go on top. Only new sandboxes get it",
@@ -231,6 +234,10 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sleep.load": "stay awake while the 5-minute load average is at least this; 0 is off",
   "sleep.keep_awake": "conditions of your own: [{ name, command }], awake while the command exits 0",
   "sleep.check_seconds": "how often the watchdog in a sandbox checks",
+
+  "telemetry.enabled": "run a telemetry daemon inside each sandbox that reports hardware usage (CPU, memory, disk, power, network) and live agent session status (Program Status Protocol / OSC 7501) to the control plane",
+  "telemetry.interval_seconds": "how often the in-sandbox telemetry daemon samples and reports (minimum 5)",
+  "telemetry.retention_hours": "hours to retain historical telemetry samples in the control plane database (0 keeps forever)",
 }
 
 /** At a profile's top level, next to its sections. */

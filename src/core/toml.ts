@@ -15,7 +15,7 @@ import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from ".
 import { authWithTeam, DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { parse, stringify } from "smol-toml"
-import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, gatewayForwarder, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, tailscale, tailscaleSsh } from "../plugins/index.ts"
+import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, gatewayForwarder, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, tailscale, tailscaleSsh, telemetry } from "../plugins/index.ts"
 import { exe } from "../providers/exe/index.ts"
 import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
@@ -23,6 +23,7 @@ import { localStore } from "../knowledge/local.ts"
 import { modalVolumeStore } from "../knowledge/modal.ts"
 import { person } from "../knowledge/person.ts"
 import { s3Store } from "../knowledge/s3.ts"
+import { knowledgeSessions, sqlSessions, STORE_NAMES } from "../sessions/stores.ts"
 import { onePassword } from "../secrets/onepassword.ts"
 import { modalCron } from "../cron/modal.ts"
 import { oidc, type OidcOptions } from "../auth/oidc.ts"
@@ -67,7 +68,9 @@ export const DEFAULTS: Record<string, Section> = {
   // With url, a person's machine needs none of them, only a sign-in there (`sbx login`): the
   // control plane makes, wakes and removes the sandboxes, and this machine keeps its own half
   // (its way in, its apps). On the control plane itself, and with SBX_CONTROL=off, it is not used.
-  control: { url: "" },
+  // Where the profile's control plane is (url), and where a sandbox's own sbx reaches it, when
+  // not there (sandbox_url: on the control plane itself, its address as sandboxes reach it).
+  control: { url: "", sandbox_url: "" },
   // The profile's auth provider: who may use it through a control plane, and how they sign in.
   // provider: "oidc" (any OpenID Connect issuer: issuer, and client_id, the public client people
   // sign in to with a device code). Who may: allow (emails) and allow_domain; admins may also
@@ -221,9 +224,12 @@ export const DEFAULTS: Record<string, Section> = {
   // signed in with.
   knowledge: { backend: "local", path: "", bucket: "", region: "us-west-2", aws_profile: "", volume: "sbx-knowledge", person: "" },
   // The agents' sessions (T3's threads, Claude Code's, Codex's, OpenCode's, Antigravity's) are
-  // kept in the knowledge store when a sandbox sleeps and wakes: `sbx sessions ls`, `search`,
-  // `show`, `restore`. in_sandbox: a sandbox you made is handed what is stored about its repo.
-  sessions: { enabled: false, in_sandbox: true },
+  // kept when a sandbox sleeps and wakes, and sent by the sandbox itself every push_seconds
+  // through the control plane: `sbx sessions ls`, `search`, `show`, `restore`. stores: where,
+  // every one of them: "knowledge" ([knowledge]) and "sql" (a database with a full-text index,
+  // SBX_SESSIONS_DATABASE_URL where sessions are stored, else SQLite in the state directory).
+  // in_sandbox: the sandbox's own `sbx sessions` (and an MCP server) for its agents.
+  sessions: { enabled: false, in_sandbox: true, stores: ["knowledge"], push_seconds: 300 },
   // Images made ahead of time, off unless enabled: `sbx image build`, `sbx image bake`.
   // base: the registry image the sandbox image is built on ("" is sbxctl's own,
   // python:3.12-slim-bookworm). prebuilt: the id one of those two commands printed, which new
@@ -243,6 +249,9 @@ export const DEFAULTS: Record<string, Section> = {
   // shows ("pane:dev", "tty:*"). load: awake while the 5-minute load average is at least this
   // (0: off). keep_awake: [{ name, command }], awake while the command exits 0.
   sleep: { enabled: true, idle_minutes: 0, ignore: [], load: 0, keep_awake: [], check_seconds: 60 },
+  // In-sandbox telemetry daemon: tracks hardware usage and Program Status Protocol (OSC 7501)
+  // agent status, reporting to the control plane database.
+  telemetry: { enabled: false, interval_seconds: 15, retention_hours: 168 },
 }
 
 const isTable = (v: unknown): v is Section => typeof v === "object" && v !== null && !Array.isArray(v)
@@ -720,7 +729,19 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
         ),
       c.coauthors!.enabled === true && coauthors(),
       c.sessions!.enabled === true &&
-        checked("[knowledge]", () => sessions({ store: knowledgeStore(), person: knowledgePerson, inSandbox: c.sessions!.in_sandbox !== false })),
+        ((names: unknown) => {
+          if (!Array.isArray(names) || !names.length || names.some((n) => !(STORE_NAMES as ReadonlyArray<unknown>).includes(n)) || new Set(names).size !== names.length) {
+            return refuse(`[sessions] stores is a list of ${STORE_NAMES.map((n) => JSON.stringify(n)).join(" and ")}, each at most once, not ${JSON.stringify(names)}`)
+          }
+          // The knowledge store is made now, so a [knowledge] that does not resolve is said now.
+          const knowledge = names.includes("knowledge") ? checked("[knowledge]", knowledgeStore) : undefined
+          return checked("[sessions]", () => sessions({
+            stores: () => (names as ReadonlyArray<string>).map((name) => (name === "knowledge" ? knowledgeSessions(knowledge!) : sqlSessions())),
+            person: knowledgePerson,
+            inSandbox: c.sessions!.in_sandbox !== false,
+            pushSeconds: Number(c.sessions!.push_seconds),
+          }))
+        })(c.sessions!.stores),
       startCommand !== "" &&
         checked("[start]", () => start({ command: startCommand, timeoutMinutes: Number(c.start!.timeout_minutes), store: checked("[knowledge]", knowledgeStore), person: knowledgePerson })),
       c.image!.enabled === true &&
@@ -760,6 +781,13 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           })
         }),
       rest.enabled && checked("[sleep]", () => sleep({ ignore: rest.ignore, load: rest.load, keepAwake: rest.keep_awake, checkSeconds: rest.check_seconds })),
+      c.telemetry!.enabled === true &&
+        checked("[telemetry]", () =>
+          telemetry({
+            intervalSeconds: c.telemetry!.interval_seconds,
+            retentionHours: c.telemetry!.retention_hours,
+          }),
+        ),
     ],
     cpu: sandbox.cpu,
     memoryMiB: sandbox.memory,
@@ -772,6 +800,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
     welcome: { enabled: c.welcome!.enabled, prompt: c.welcome!.prompt },
     ...(sandbox.repo ? { repo: sandbox.repo } : {}),
     ...(sandbox.repo_setup === true ? { repoSetup: true } : {}),
+    ...(ctl.sandbox_url ? { sandboxControlUrl: String(ctl.sandbox_url) } : {}),
     ...(sandbox.fresh === true ? { fresh: true } : {}),
     repos: sandbox.repos,
     repoPanes,
