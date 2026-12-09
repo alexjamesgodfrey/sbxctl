@@ -5,6 +5,7 @@
  * central database (PostgreSQL or SQLite).
  */
 import { randomBytes } from "node:crypto"
+import { normalizeRepoKey, openSessionSearchStore, type SessionSummary } from "../../control/session-search-db.ts"
 import { openTelemetryStore, type TelemetryLatest, type TelemetrySample } from "../../control/telemetry-db.ts"
 import { signTelemetryToken } from "../../control/telemetry-token.ts"
 import type { Finding, ProfileContext, SandboxPlugin } from "../../core/plugin.ts"
@@ -14,6 +15,7 @@ import daemonPy from "./guest/daemon.py" with { type: "text" }
 import emitPy from "./guest/emit.py" with { type: "text" }
 import offSh from "./guest/off.sh" with { type: "text" }
 import postSh from "./guest/post.sh" with { type: "text" }
+import sessionMcpPy from "./guest/session-mcp.py" with { type: "text" }
 import stopSh from "./guest/stop.sh" with { type: "text" }
 
 export interface TelemetryOptions {
@@ -23,8 +25,16 @@ export interface TelemetryOptions {
   readonly intervalSeconds?: number
   /** Hours to retain historical rows in `sandbox_telemetry_samples` (default 168; 0 disables pruning). */
   readonly retentionHours?: number
+  /** Sync coding-agent session transcripts to the control plane Session Search API (default true). */
+  readonly syncSessions?: boolean
+  /** Seconds between live session transcript sync passes inside each sandbox (default 60, minimum 10). */
+  readonly sessionIntervalSeconds?: number
+  /** Register the `session-search` MCP server inside sandboxes when control plane URL is configured (default true). */
+  readonly sessionMcp?: boolean
   /** Optional database URL override (config-as-code only; TOML uses control plane env / `--telemetry-db`). */
   readonly databaseUrl?: string
+  /** Optional session search database URL override (config-as-code only; defaults to databaseUrl). */
+  readonly sessionsDatabaseUrl?: string
 }
 
 const URL_RE = /^(?:https:\/\/[^\s/]+(\/[^\s]*)?|http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|host\.docker\.internal)(?::\d+)?(\/[^\s]*)?)$/i
@@ -73,6 +83,9 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
   const configuredUrl = normalizeUrl(options.url)
   const interval = options.intervalSeconds ?? 15
   const retention = options.retentionHours ?? 168
+  const syncSessions = options.syncSessions ?? true
+  const sessionInterval = options.sessionIntervalSeconds ?? 60
+  const sessionMcp = options.sessionMcp ?? true
 
   if (typeof interval !== "number" || !Number.isFinite(interval) || interval < 5) {
     throw new Error(`telemetry: intervalSeconds is at least 5, not ${JSON.stringify(options.intervalSeconds)}`)
@@ -80,11 +93,22 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
   if (typeof retention !== "number" || !Number.isFinite(retention) || retention < 0) {
     throw new Error(`telemetry: retentionHours is 0 or more, not ${JSON.stringify(options.retentionHours)}`)
   }
+  if (typeof sessionInterval !== "number" || !Number.isFinite(sessionInterval) || sessionInterval < 10) {
+    throw new Error(`telemetry: sessionIntervalSeconds is at least 10, not ${JSON.stringify(options.sessionIntervalSeconds)}`)
+  }
 
   const baseUrlOf = (ctx: ProfileContext) => configuredUrl || ctx.profile.controlUrl?.replace(/\/+$/, "") || ""
   const reportUrlOf = (ctx: ProfileContext) => {
     const base = baseUrlOf(ctx)
     return base ? `${base}/v1/telemetry/report` : ""
+  }
+  const sessionsIngestUrlOf = (ctx: ProfileContext) => {
+    const base = baseUrlOf(ctx)
+    return syncSessions && base ? `${base}/v1/sessions/ingest` : ""
+  }
+  const sessionSearchUrlOf = (ctx: ProfileContext) => {
+    const base = baseUrlOf(ctx)
+    return syncSessions && sessionMcp && base ? base : ""
   }
 
   const hasLocalDb = (ctx: ProfileContext) =>
@@ -94,10 +118,29 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
     Boolean(process.env.SBX_TELEMETRY_DATABASE_URL?.trim()) ||
     Boolean(process.env.SBX_TELEMETRY_DATABASE_URL_FILE?.trim())
 
+  const hasLocalSessionDb = (ctx: ProfileContext) =>
+    hasLocalDb(ctx) ||
+    Boolean(options.sessionsDatabaseUrl) ||
+    Boolean(process.env.SBX_SESSIONS_DATABASE_URL?.trim()) ||
+    Boolean(process.env.SBX_SESSIONS_DATABASE_URL_FILE?.trim())
+
   const withStore = async <A>(fn: (store: ReturnType<typeof openTelemetryStore>) => Promise<A>): Promise<A> => {
     const store = openTelemetryStore({
       ...(options.databaseUrl ? { url: options.databaseUrl } : {}),
       retentionHours: retention,
+    })
+    try {
+      return await fn(store)
+    } finally {
+      await store.close()
+    }
+  }
+
+  const withSessionStore = async <A>(fn: (store: ReturnType<typeof openSessionSearchStore>) => Promise<A>): Promise<A> => {
+    const hasEnvSessionsDb = Boolean(process.env.SBX_SESSIONS_DATABASE_URL?.trim() || process.env.SBX_SESSIONS_DATABASE_URL_FILE?.trim())
+    const overrideUrl = options.sessionsDatabaseUrl ?? (!hasEnvSessionsDb ? options.databaseUrl : undefined)
+    const store = openSessionSearchStore({
+      ...(overrideUrl ? { url: overrideUrl } : {}),
     })
     try {
       return await fn(store)
@@ -120,10 +163,66 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
   }
 
   const jsonOpt = { json: { type: "boolean" as const, description: "print JSON" } }
+  const sessionFilterOpts = {
+    repo: { type: "string" as const, description: "only this repo (owner/name or git URL)" },
+    person: { type: "string" as const, description: "only this sandbox owner" },
+    sandbox: { type: "string" as const, description: "only this sandbox" },
+    harness: { type: "string" as const, description: "only this harness (claude, codex, opencode, t3, antigravity)" },
+    branch: { type: "string" as const, description: "only this git branch" },
+    since: { type: "string" as const, description: "updated since ISO timestamp or relative duration (30m, 2h, 7d)" },
+    until: { type: "string" as const, description: "updated until ISO timestamp" },
+    limit: { type: "string" as const, description: "max rows to return (1-100)" },
+    offset: { type: "string" as const, description: "pagination offset" },
+    ...jsonOpt,
+  }
+  const parseSessionFilters = (profile: string, values: Record<string, unknown>) => {
+    const since = typeof values.since === "string" && values.since.trim() ? parseSince(values.since) : undefined
+    let until: string | undefined
+    if (typeof values.until === "string" && values.until.trim()) {
+      const ms = Date.parse(values.until)
+      if (!Number.isFinite(ms)) throw new Error(`invalid --until ${JSON.stringify(values.until)}: use an ISO 8601 timestamp`)
+      until = new Date(ms).toISOString()
+    }
+    let limit: number | undefined
+    if (values.limit !== undefined) {
+      limit = Number(values.limit)
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error(`--limit must be an integer between 1 and 100, not ${JSON.stringify(values.limit)}`)
+    }
+    let offset: number | undefined
+    if (values.offset !== undefined) {
+      offset = Number(values.offset)
+      if (!Number.isInteger(offset) || offset < 0 || offset > 10_000) throw new Error(`--offset must be an integer between 0 and 10000, not ${JSON.stringify(values.offset)}`)
+    }
+    return {
+      profile,
+      ...(typeof values.repo === "string" && values.repo.trim() ? { repo: values.repo.trim() } : {}),
+      ...(typeof values.person === "string" && values.person.trim() ? { person: values.person.trim() } : {}),
+      ...(typeof values.sandbox === "string" && values.sandbox.trim() ? { sandbox: values.sandbox.trim() } : {}),
+      ...(typeof values.harness === "string" && values.harness.trim() ? { harness: values.harness.trim() } : {}),
+      ...(typeof values.branch === "string" && values.branch.trim() ? { branch: values.branch.trim() } : {}),
+      ...(since ? { since } : {}),
+      ...(until ? { until } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(offset !== undefined ? { offset } : {}),
+    }
+  }
+  const printSessionRows = (rows: ReadonlyArray<SessionSummary & { snippet?: string }>) => {
+    if (!rows.length) return console.log("no indexed sessions")
+    for (const r of rows) {
+      console.log(`${r.updatedAt.slice(0, 16).replace("T", " ")}  ${r.repo}  ${r.owner}  ${r.sandbox}  ${r.harness}  ${r.id}`)
+      console.log(`    ${r.title}${r.branch ? `  [${r.branch}]` : ""}${r.snippet ? `\n    ... ${r.snippet} ...` : ""}`)
+    }
+  }
 
   return {
     id: "telemetry",
     kind: "tool",
+
+    register: (ctx) => {
+      if (syncSessions && sessionMcp && baseUrlOf(ctx)) {
+        ctx.registry.mcpServers.push({ name: "session-search", command: "python3", args: ["/run/sbx/telemetry/session-mcp.py"] })
+      }
+    },
 
     doctor: async (ctx): Promise<Finding[]> => {
       const reportUrl = reportUrlOf(ctx)
@@ -131,7 +230,7 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
         {
           level: "info",
           label: reportUrl
-            ? `telemetry: every ${interval}s to ${reportUrl} (retention ${retention}h)`
+            ? `telemetry: every ${interval}s to ${reportUrl} (retention ${retention}h${syncSessions ? `, session sync every ${sessionInterval}s` : ""})`
             : `telemetry: every ${interval}s (local-only in /run/sbx/telemetry/latest.json; set telemetry.url or [control] url to report centrally)`,
         },
       ]
@@ -149,11 +248,27 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
           })
         }
       }
+      if (hasLocalSessionDb(ctx)) {
+        try {
+          await withSessionStore(async (store) => {
+            await store.setup()
+            findings.push({ level: "ok", label: `session search store (${store.dialect}): ${store.description}` })
+          })
+        } catch (cause) {
+          findings.push({
+            level: "fix",
+            label: `session search store: ${cause instanceof Error ? cause.message : String(cause)}`,
+            fix: "check SBX_SESSIONS_DATABASE_URL or run `sbx telemetry setup`",
+          })
+        }
+      }
       return findings
     },
 
     guest: (ctx) => {
       const reportUrl = reportUrlOf(ctx)
+      const sessionsUrl = sessionsIngestUrlOf(ctx)
+      const searchUrl = sessionSearchUrlOf(ctx)
       const bootId = ctx.planning ? "<boot-id>" : randomBytes(12).toString("hex")
       let secretEnv: Record<string, string> | undefined
       if (reportUrl) {
@@ -172,6 +287,12 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
           }
         }
       }
+      const sessionSourcesPayload = {
+        repo: normalizeRepoKey(ctx.sandbox.repo),
+        branch: ctx.sandbox.branch ?? "",
+        workdir: ctx.sandbox.workdir,
+        sources: ctx.registry.sessionSources.map((s) => ({ harness: s.harness, command: s.command })),
+      }
       return {
         env: {
           SBX_TELEMETRY_ENABLED: "1",
@@ -179,12 +300,17 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
           SBX_TELEMETRY_INTERVAL: String(interval),
           SBX_TELEMETRY_PROFILE: ctx.profile.name,
           SBX_TELEMETRY_BOOT_ID: bootId,
+          SBX_TELEMETRY_SESSIONS_URL: sessionsUrl,
+          SBX_TELEMETRY_SESSION_INTERVAL: String(sessionInterval),
+          SBX_SESSION_SEARCH_URL: searchUrl,
           SBX_PSP_SOCKET: "/run/sbx/telemetry/psp.sock",
         },
         ...(secretEnv ? { secretEnv } : {}),
         files: [
           { path: "/run/sbx/telemetry/daemon.py", content: daemonPy, mode: "700" },
           { path: "/run/sbx/telemetry/emit.py", content: emitPy, mode: "755" },
+          { path: "/run/sbx/telemetry/session-mcp.py", content: sessionMcpPy, mode: "755" },
+          { path: "/run/sbx/telemetry/session-sources.json", content: `${JSON.stringify(sessionSourcesPayload, null, 2)}\n`, mode: "644" },
         ],
         steps: [
           { kind: "boot", order: 15, name: "telemetry", script: bootSh },
@@ -363,7 +489,7 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
       },
       {
         name: "telemetry setup",
-        summary: "initialize or verify the central telemetry database schema (PostgreSQL or SQLite)",
+        summary: "initialize or verify the central telemetry and session search database schema (PostgreSQL or SQLite)",
         remote: true,
         options: jsonOpt,
         run: async (ctx, { values }) => {
@@ -371,8 +497,106 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
             await store.setup()
             return { dialect: store.dialect, database: store.description }
           })
-          if (values.json) return console.log(JSON.stringify({ profile: ctx.profile.name, ...info, ok: true }, null, 2))
+          const sessionInfo = await withSessionStore(async (store) => {
+            await store.setup()
+            return { dialect: store.dialect, database: store.description }
+          })
+          if (values.json) return console.log(JSON.stringify({ profile: ctx.profile.name, ...info, sessionSearch: sessionInfo, ok: true }, null, 2))
           console.log(`telemetry store ready (${info.dialect}): ${info.database}`)
+          console.log(`session search store ready (${sessionInfo.dialect}): ${sessionInfo.database}`)
+        },
+      },
+      {
+        name: "telemetry sessions search",
+        summary: "full-text search indexed coding-agent session transcripts across sandboxes, harnesses, branches, and people",
+        positionals: "QUERY...",
+        remote: true,
+        options: sessionFilterOpts,
+        run: async (ctx, { values, positionals }) => {
+          const q = positionals.join(" ").trim()
+          if (!q) throw new Error("say what to look for: sbx telemetry sessions search QUERY...")
+          const filter = parseSessionFilters(ctx.profile.name, values)
+          const res = await withSessionStore((store) => store.search({ ...filter, q }))
+          if (values.json) return console.log(JSON.stringify({ profile: ctx.profile.name, query: q, ...res }, null, 2))
+          printSessionRows(res.results)
+        },
+      },
+      {
+        name: "telemetry sessions ls",
+        summary: "list indexed coding-agent sessions in the central session search database, newest first",
+        remote: true,
+        options: sessionFilterOpts,
+        run: async (ctx, { values }) => {
+          const filter = parseSessionFilters(ctx.profile.name, values)
+          const res = await withSessionStore((store) => store.list(filter))
+          if (values.json) return console.log(JSON.stringify({ profile: ctx.profile.name, ...res }, null, 2))
+          printSessionRows(res.sessions)
+        },
+      },
+      {
+        name: "telemetry sessions show",
+        summary: "read an indexed session transcript by id (or unique id prefix) from the central database",
+        positionals: "ID",
+        remote: true,
+        options: {
+          sandbox: { type: "string", description: "narrow by sandbox name" },
+          harness: { type: "string", description: "narrow by harness" },
+          "max-chars": { type: "string", description: "truncate transcript to N characters" },
+          ...jsonOpt,
+        },
+        run: async (ctx, { values, positionals }) => {
+          const id = positionals[0]?.trim()
+          if (!id) throw new Error("say which session: sbx telemetry sessions show ID")
+          let maxChars: number | undefined
+          if (values["max-chars"] !== undefined) {
+            maxChars = Number(values["max-chars"])
+            if (!Number.isInteger(maxChars) || maxChars < 1) {
+              throw new Error(`--max-chars must be a positive integer, not ${JSON.stringify(values["max-chars"])}`)
+            }
+          }
+          const sandbox = typeof values.sandbox === "string" ? values.sandbox : undefined
+          const harness = typeof values.harness === "string" ? values.harness : undefined
+          const got = await withSessionStore((store) => store.get(ctx.profile.name, id, { sandbox, harness, maxChars }))
+          if (got.kind === "not_found") throw new Error(`no indexed session ${id} in profile ${ctx.profile.name}`)
+          if (got.kind === "ambiguous") {
+            throw new Error(
+              `${id} matches ${got.matches.length} indexed sessions (${got.matches.slice(0, 5).map((m) => `${m.sandbox}/${m.harness}/${m.id}`).join(", ")}): narrow with --sandbox or --harness`,
+            )
+          }
+          if (values.json) return console.log(JSON.stringify({ profile: ctx.profile.name, session: got.session }, null, 2))
+          console.log(got.session.transcript)
+        },
+      },
+      {
+        name: "telemetry sessions sync",
+        summary: "trigger immediate transcript export and indexing from an awake sandbox into the central session search database",
+        positionals: "NAME",
+        remote: true,
+        options: jsonOpt,
+        run: async (ctx, { values, positionals }) => {
+          const name = positionals[0]
+          if (!name) throw new Error("say which sandbox: sbx telemetry sessions sync NAME")
+          const opened = await ctx.open(name)
+          if (!opened) throw new Error(`${name} is asleep: wake it first (sbx up ${name})`)
+          const res = await opened.instance.exec(
+            "python3 /run/sbx/telemetry/daemon.py --sync-sessions-once --dump-json",
+            { timeoutSeconds: 120 },
+          )
+          const line = res.stdout.trim().split("\n").findLast((l) => l.startsWith("{")) ?? ""
+          let parsed: Record<string, unknown> = {}
+          if (line) {
+            try {
+              parsed = JSON.parse(line) as Record<string, unknown>
+            } catch {
+              // Fall back to exit code check below.
+            }
+          }
+          if (res.code !== 0 || parsed.ok === false) {
+            const detail = typeof parsed.error === "string" ? parsed.error : (res.stderr || res.stdout).trim().slice(-200) || `exit ${res.code}`
+            throw new Error(`could not sync sessions from ${name}: ${detail}`)
+          }
+          if (values.json) return console.log(JSON.stringify({ profile: ctx.profile.name, sandbox: name, ...parsed }, null, 2))
+          console.log(`${name}: indexed ${parsed.ingested ?? 0} session(s), skipped ${parsed.skipped ?? 0} unchanged`)
         },
       },
     ],

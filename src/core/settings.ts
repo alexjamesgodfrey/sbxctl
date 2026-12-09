@@ -224,6 +224,9 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "telemetry.url": "control plane base URL to report telemetry to; \"\" uses the profile's [control] url (or local-only if there is none)",
   "telemetry.interval_seconds": "how often the in-sandbox telemetry daemon samples and reports (minimum 5)",
   "telemetry.retention_hours": "hours to retain historical telemetry samples in the control plane database (0 keeps forever)",
+  "telemetry.sync_sessions": "have the in-sandbox daemon stream coding-agent transcripts to the control plane's Session Search API",
+  "telemetry.session_interval_seconds": "how often the in-sandbox daemon checks for new or updated session transcripts to index (minimum 10)",
+  "telemetry.session_mcp": "register the `session-search` MCP server inside sandboxes so agents can full-text search indexed sessions via the control plane",
 }
 
 /** At a profile's top level, next to its sections. */

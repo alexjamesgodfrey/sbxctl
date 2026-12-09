@@ -33,7 +33,8 @@ import { readPersonSettings, type Sections } from "../core/person-settings.ts"
 import { readTeamSettings, type TeamSections } from "../core/team-settings.ts"
 import { profileWithTeam, sectionsForClient } from "../core/toml.ts"
 import { openTelemetryStore, validateTelemetryPayload, type TelemetryStore } from "./telemetry-db.ts"
-import { resolveSigningKey, verifyTelemetryToken } from "./telemetry-token.ts"
+import { openSessionSearchStore, validateSessionIngestPayload, type SessionSearchStore } from "./session-search-db.ts"
+import { resolveSigningKey, verifyTelemetryToken, type TelemetryTokenClaims } from "./telemetry-token.ts"
 
 export interface ServeOptions {
   readonly root: Root
@@ -47,6 +48,8 @@ export interface ServeOptions {
   readonly wakeEveryMs?: number
   /** PostgreSQL or SQLite URL for the central telemetry database (overrides SBX_TELEMETRY_DATABASE_URL). */
   readonly telemetryDb?: string
+  /** PostgreSQL or SQLite URL for the central session search database (defaults to telemetryDb / SBX_SESSIONS_DATABASE_URL). */
+  readonly sessionsDb?: string
   /** HMAC signing key override for sandbox telemetry bearer tokens (tests). */
   readonly telemetrySecret?: string
   /** Hours to retain historical telemetry samples (default 168). */
@@ -63,6 +66,8 @@ const HEARTBEAT_MS = 10_000
 /** A way in that this process carries, if nobody connects to it: how long it is kept. */
 const CARRY_IDLE_MS = 60_000
 const MAX_TELEMETRY_BYTES = 65_536
+const MAX_SESSION_INGEST_BYTES = 4 * 1024 * 1024
+const SANDBOX_NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
 
 class Refused extends Error {
   constructor(
@@ -134,9 +139,11 @@ export const serve = (options: ServeOptions) => {
   const signIn = JSON.parse(signIns[0]!) as SignIn | null
   const defaultProfile = profiles.has(root.defaultProfile) ? root.defaultProfile : [...profiles.keys()][0]!
 
-  // Telemetry store & HMAC signing key: initialized eagerly if explicitly configured, else lazily on first telemetry request.
+  // Telemetry & session search stores + HMAC signing key: initialized eagerly if explicitly configured, else lazily on first request.
   const explicitDb = Boolean(options.telemetryDb?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL_FILE?.trim())
+  const explicitSessionsDb = Boolean(options.sessionsDb?.trim() || process.env.SBX_SESSIONS_DATABASE_URL?.trim() || process.env.SBX_SESSIONS_DATABASE_URL_FILE?.trim())
   let telemetryStore: TelemetryStore | undefined
+  let sessionSearchStore: SessionSearchStore | undefined
   let signingKey: string | undefined
   const getSigningKey = () => (signingKey ??= resolveSigningKey(options.telemetrySecret ? { secret: options.telemetrySecret } : {}))
   const getTelemetryStore = () =>
@@ -144,11 +151,27 @@ export const serve = (options: ServeOptions) => {
       ...(options.telemetryDb ? { url: options.telemetryDb } : {}),
       ...(options.telemetryRetentionHours !== undefined ? { retentionHours: options.telemetryRetentionHours } : {}),
     }))
+  const getSessionSearchStore = () => {
+    if (sessionSearchStore) return sessionSearchStore
+    const hasEnvSessionsDb = Boolean(process.env.SBX_SESSIONS_DATABASE_URL?.trim() || process.env.SBX_SESSIONS_DATABASE_URL_FILE?.trim())
+    const overrideUrl = options.sessionsDb?.trim() || (!hasEnvSessionsDb ? options.telemetryDb : undefined)
+    sessionSearchStore = openSessionSearchStore({
+      ...(overrideUrl ? { url: overrideUrl } : {}),
+    })
+    return sessionSearchStore
+  }
   if (explicitDb) {
     const store = getTelemetryStore()
     void store.setup().then(
       () => say(`telemetry store (${store.dialect}): ${store.description}`),
       (cause) => say(`warning: telemetry store (${store.dialect}) setup failed: ${text(cause)}`),
+    )
+  }
+  if (explicitDb || explicitSessionsDb) {
+    const store = getSessionSearchStore()
+    void store.setup().then(
+      () => say(`session search store (${store.dialect}): ${store.description}`),
+      (cause) => say(`warning: session search store (${store.dialect}) setup failed: ${text(cause)}`),
     )
   }
 
@@ -244,6 +267,7 @@ export const serve = (options: ServeOptions) => {
       SBX_TOKEN: undefined,
       [WAKE_FOR]: undefined,
       ...(options.telemetryDb ? { SBX_TELEMETRY_DATABASE_URL: options.telemetryDb } : {}),
+      ...(options.sessionsDb ? { SBX_SESSIONS_DATABASE_URL: options.sessionsDb } : {}),
       ...(options.telemetrySecret ? { SBX_TELEMETRY_SECRET: options.telemetrySecret } : {}),
       ...more,
     }
@@ -626,6 +650,193 @@ export const serve = (options: ServeOptions) => {
       await getTelemetryStore().ingest(claims, validated, receivedAt)
       return json({ ok: true, profile: claims.profile, sandbox: claims.sandbox, receivedAt: receivedAt.toISOString() })
     }
+    const bearerOf = (request: Request) => /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1] ?? ""
+    const parseTimestampParam = (raw: string | null, field: string, allowRelative = false): string | undefined => {
+      if (!raw) return undefined
+      if (allowRelative) {
+        const rel = /^(\d+)([smhd])$/i.exec(raw.trim())
+        if (rel) {
+          const n = Number(rel[1])
+          const mult = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 }[rel[2]!.toLowerCase()]!
+          return new Date(Date.now() - n * mult).toISOString()
+        }
+      }
+      const ms = Date.parse(raw)
+      if (!Number.isFinite(ms)) throw new Refused(400, `${field} must be an ISO 8601 timestamp`)
+      return new Date(ms).toISOString()
+    }
+    const parseIntParam = (raw: string | null, field: string, min: number, max: number): number | undefined => {
+      if (raw === null || raw === "") return undefined
+      const n = Number(raw)
+      if (!Number.isInteger(n) || n < min || n > max) {
+        throw new Refused(400, `${field} must be an integer between ${min} and ${max}`)
+      }
+      return n
+    }
+    const resolveSessionReader = async (
+      request: Request,
+      requestUrl: URL,
+    ): Promise<{ readonly isSandbox: true; readonly profile: ProfileConfig; readonly claims: TelemetryTokenClaims } | { readonly isSandbox: false; readonly profile: ProfileConfig; readonly who: Caller }> => {
+      const token = bearerOf(request)
+      if (token.startsWith("v1.")) {
+        const claims = verifyTelemetryToken(token, getSigningKey())
+        if (!claims) throw new Refused(401, "invalid or expired telemetry bearer token")
+        const profile = profiles.get(claims.profile)
+        if (!profile) throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
+        return { isSandbox: true, profile, claims }
+      }
+      const who = await caller(request, requestUrl.searchParams.get("profile"))
+      return { isSandbox: false, profile: who.profile, who }
+    }
+    const parseSessionFilterParams = (profileName: string, requestUrl: URL) => ({
+      profile: profileName,
+      ...(requestUrl.searchParams.get("repo") ? { repo: requestUrl.searchParams.get("repo")! } : {}),
+      ...((requestUrl.searchParams.get("person") ?? requestUrl.searchParams.get("owner")) ? { person: (requestUrl.searchParams.get("person") ?? requestUrl.searchParams.get("owner"))! } : {}),
+      ...(requestUrl.searchParams.get("sandbox") ? { sandbox: requestUrl.searchParams.get("sandbox")! } : {}),
+      ...(requestUrl.searchParams.get("harness") ? { harness: requestUrl.searchParams.get("harness")! } : {}),
+      ...(requestUrl.searchParams.get("branch") ? { branch: requestUrl.searchParams.get("branch")! } : {}),
+      ...(requestUrl.searchParams.get("since") ? { since: parseTimestampParam(requestUrl.searchParams.get("since"), "since", true) } : {}),
+      ...(requestUrl.searchParams.get("until") ? { until: parseTimestampParam(requestUrl.searchParams.get("until"), "until", false) } : {}),
+      ...(parseIntParam(requestUrl.searchParams.get("limit"), "limit", 1, 100) !== undefined ? { limit: parseIntParam(requestUrl.searchParams.get("limit"), "limit", 1, 100) } : {}),
+      ...(parseIntParam(requestUrl.searchParams.get("offset"), "offset", 0, 10_000) !== undefined ? { offset: parseIntParam(requestUrl.searchParams.get("offset"), "offset", 0, 10_000) } : {}),
+    })
+    if (path === "/v1/sessions/ingest" && request.method === "POST") {
+      const token = bearerOf(request)
+      let tokenClaims: TelemetryTokenClaims | undefined
+      let preCaller: Caller | undefined
+      if (token.startsWith("v1.")) {
+        const claims = verifyTelemetryToken(token, getSigningKey())
+        if (!claims) throw new Refused(401, "invalid or expired telemetry bearer token")
+        if (!profiles.has(claims.profile)) {
+          throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
+        }
+        tokenClaims = claims
+      } else {
+        preCaller = await caller(request, url.searchParams.get("profile"))
+      }
+      const contentLen = Number(request.headers.get("content-length") ?? 0)
+      if (Number.isFinite(contentLen) && contentLen > MAX_SESSION_INGEST_BYTES) {
+        return json({ error: `session ingest payload exceeds ${MAX_SESSION_INGEST_BYTES} bytes` }, 413)
+      }
+      const rawBuf = new Uint8Array(await request.arrayBuffer())
+      if (rawBuf.byteLength > MAX_SESSION_INGEST_BYTES) {
+        return json({ error: `session ingest payload exceeds ${MAX_SESSION_INGEST_BYTES} bytes` }, 413)
+      }
+      let rawBody: unknown
+      try {
+        rawBody = JSON.parse(Buffer.from(rawBuf).toString("utf8"))
+      } catch {
+        return json({ error: "session ingest payload must be valid JSON" }, 400)
+      }
+      if (typeof rawBody !== "object" || rawBody === null || Array.isArray(rawBody)) {
+        return json({ error: "session ingest payload must be a JSON object" }, 400)
+      }
+      const rawObj = rawBody as Record<string, unknown>
+      let target: { profile: string; sandbox: string; owner: string }
+      if (tokenClaims) {
+        target = { profile: tokenClaims.profile, sandbox: tokenClaims.sandbox, owner: tokenClaims.owner }
+      } else {
+        const bodyProfile = typeof rawObj.profile === "string" && rawObj.profile.trim() ? rawObj.profile.trim() : undefined
+        const who = bodyProfile && bodyProfile !== preCaller!.profile.name ? await caller(request, bodyProfile) : preCaller!
+        const sandbox = typeof rawObj.sandbox === "string" ? rawObj.sandbox.trim() : ""
+        if (!SANDBOX_NAME_RE.test(sandbox)) {
+          throw new Refused(400, "sandbox must be a valid sandbox name (lowercase letters, digits, dashes, max 31)")
+        }
+        const owner =
+          who.identity?.admin && typeof rawObj.owner === "string" && rawObj.owner.trim()
+            ? account(rawObj.owner.trim())
+            : account(who.identity?.person ?? me())
+        target = { profile: who.profile.name, sandbox, owner }
+      }
+      let validated: ReturnType<typeof validateSessionIngestPayload>
+      try {
+        validated = validateSessionIngestPayload(rawBody)
+      } catch (cause) {
+        return json({ error: text(cause) }, 400)
+      }
+      const res = await getSessionSearchStore().ingest(target, validated)
+      return json({ ok: true, profile: target.profile, sandbox: target.sandbox, ...res })
+    }
+    if (path === "/v1/sessions/search" && request.method === "GET") {
+      const reader = await resolveSessionReader(request, url)
+      const q = (url.searchParams.get("q") ?? "").trim()
+      if (!q || q.length > 500) {
+        throw new Refused(400, "q is required and must be between 1 and 500 characters")
+      }
+      const filter = parseSessionFilterParams(reader.profile.name, url)
+      const result = await getSessionSearchStore().search({ ...filter, q })
+      return json({ profile: reader.profile.name, query: q, ...result })
+    }
+    if (path === "/v1/sessions" && request.method === "GET") {
+      const reader = await resolveSessionReader(request, url)
+      const filter = parseSessionFilterParams(reader.profile.name, url)
+      const result = await getSessionSearchStore().list(filter)
+      return json({ profile: reader.profile.name, ...result })
+    }
+    if (path === "/v1/sessions" && request.method === "DELETE") {
+      if (bearerOf(request).startsWith("v1.")) {
+        throw new Refused(403, "sandboxes may not delete indexed sessions")
+      }
+      const who = await caller(request, url.searchParams.get("profile"))
+      const sandbox = (url.searchParams.get("sandbox") ?? "").trim()
+      if (!SANDBOX_NAME_RE.test(sandbox)) {
+        throw new Refused(400, "sandbox query parameter is required and must be a valid sandbox name")
+      }
+      const store = getSessionSearchStore()
+      if (who.identity && !who.identity.admin) {
+        const listed = await store.list({ profile: who.profile.name, sandbox, limit: 100 })
+        const foreign = listed.sessions.find((s) => s.owner && account(s.owner) !== account(who.identity!.person))
+        if (foreign) {
+          throw new Refused(403, `only an admin or ${foreign.owner} may delete indexed sessions for ${sandbox}`)
+        }
+      }
+      const deleted = await store.deleteBySandbox(who.profile.name, sandbox)
+      if (!deleted) return json({ error: `no indexed sessions found for sandbox ${sandbox} in profile ${who.profile.name}` }, 404)
+      return json({ deleted, profile: who.profile.name, sandbox })
+    }
+    const sessionIdMatch = /^\/v1\/sessions\/([^/]+)$/.exec(path)
+    if (sessionIdMatch && request.method === "GET") {
+      let id: string
+      try {
+        id = decodeURIComponent(sessionIdMatch[1]!)
+      } catch {
+        throw new Refused(400, "invalid session id encoding")
+      }
+      const reader = await resolveSessionReader(request, url)
+      const maxChars = parseIntParam(url.searchParams.get("maxChars"), "maxChars", 1, 2_000_000)
+      const sandbox = url.searchParams.get("sandbox") ?? undefined
+      const harness = url.searchParams.get("harness") ?? undefined
+      const got = await getSessionSearchStore().get(reader.profile.name, id, { sandbox, harness, maxChars })
+      if (got.kind === "not_found") return json({ error: `no indexed session ${id} in profile ${reader.profile.name}` }, 404)
+      if (got.kind === "ambiguous") return json({ error: `${id} matches ${got.matches.length} indexed sessions: narrow with sandbox or harness`, matches: got.matches }, 409)
+      return json({ profile: reader.profile.name, session: got.session })
+    }
+    if (sessionIdMatch && request.method === "DELETE") {
+      if (bearerOf(request).startsWith("v1.")) {
+        throw new Refused(403, "sandboxes may not delete indexed sessions")
+      }
+      let id: string
+      try {
+        id = decodeURIComponent(sessionIdMatch[1]!)
+      } catch {
+        throw new Refused(400, "invalid session id encoding")
+      }
+      const who = await caller(request, url.searchParams.get("profile"))
+      const sandbox = url.searchParams.get("sandbox") ?? undefined
+      const harness = url.searchParams.get("harness") ?? undefined
+      const store = getSessionSearchStore()
+      const got = await store.get(who.profile.name, id, { sandbox, harness })
+      if (got.kind === "not_found") return json({ error: `no indexed session ${id} in profile ${who.profile.name}` }, 404)
+      if (got.kind === "ambiguous") return json({ error: `${id} matches ${got.matches.length} indexed sessions: narrow with sandbox or harness`, matches: got.matches }, 409)
+      if (who.identity && !who.identity.admin && got.session.owner && account(got.session.owner) !== account(who.identity.person)) {
+        throw new Refused(403, `only an admin or ${got.session.owner} may delete session ${got.session.id}`)
+      }
+      const deleted = await store.deleteSession(who.profile.name, got.session.id, {
+        sandbox: got.session.sandbox,
+        harness: got.session.harness,
+      })
+      return json({ deleted, profile: who.profile.name, id: got.session.id, sandbox: got.session.sandbox, harness: got.session.harness })
+    }
     if (request.method !== "POST") return json({ error: `there is nothing at ${request.method} ${path}: see GET /v1` }, 404)
     let body: Record<string, unknown>
     try {
@@ -704,5 +915,14 @@ export const serve = (options: ServeOptions) => {
   })
   say(`serving ${[...profiles.keys()].join(", ")} on http://${options.host}:${server.port} (${hostname().split(".")[0]})${signIn ? `, signed in to at ${signIn.issuer}` : ": no sign-in, every request runs as you"}`)
   if (wakes) say(`acting on the schedules of ${scheduled.map((profile) => profile.name).join(", ")} every ${Math.round(wakeEvery / 1000)}s (\`sbx wake --due\`)`)
-  return { server, stop: () => (clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), void telemetryStore?.close().catch(() => {}), server.stop(true)) }
+  return {
+    server,
+    stop: () => (
+      clearInterval(wakes),
+      carries.forEach((_carry, id) => dropCarry(id)),
+      void telemetryStore?.close().catch(() => {}),
+      void sessionSearchStore?.close().catch(() => {}),
+      server.stop(true)
+    ),
+  }
 }

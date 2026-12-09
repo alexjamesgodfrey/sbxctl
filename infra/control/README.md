@@ -79,15 +79,18 @@ profile's configuration (`SBX_CONFIG_DIR`); whatever the profile's provider need
 `Authorization` on and does not end a response that is silent for ten seconds. Only profiles with
 an auth provider are served to other machines, and they must all sign people in the same way.
 
-### Telemetry database (PostgreSQL)
+### Telemetry & Session Search database (PostgreSQL)
 
 When profiles enable `[telemetry]`, sandboxes send hardware and Program Status Protocol (OSC 7501)
-status reports to `POST /v1/telemetry/report` using per-boot HMAC bearer tokens. To store telemetry
-in PostgreSQL instead of the default local SQLite file (`$SBX_STATE_DIR/telemetry.db`), provide the
-connection URL on the control plane host only (never in `config.toml`):
+status reports to `POST /v1/telemetry/report` and stream coding-agent session transcripts to
+`POST /v1/sessions/ingest` using per-boot HMAC bearer tokens. To store telemetry and indexed
+sessions in PostgreSQL instead of the default local SQLite file (`$SBX_STATE_DIR/telemetry.db`),
+provide the connection URL on the control plane host only (never in `config.toml`):
 
 - Pass `SBX_TELEMETRY_DATABASE_URL=postgres://...` (or `SBX_TELEMETRY_DATABASE_URL_FILE=/path/to/url`)
   in `/etc/sbx/env` / `SBX_CONTROL_ENV` (use `_FILE` or instance secrets for credentials).
+- Optionally pass `SBX_SESSIONS_DATABASE_URL=postgres://...` (or `--sessions-db postgres://...`) if
+  session search transcripts should live in a separate database from telemetry samples.
 - Or pass `--telemetry-db postgres://...` directly to `sbx serve`.
-- Run `sbx telemetry setup` once to verify connectivity and create tables, or let `sbx serve` create
-  them automatically on startup.
+- Run `sbx telemetry setup` once to verify connectivity and create tables (including PostgreSQL
+  `tsvector`/GIN full-text indexes), or let `sbx serve` create them automatically on startup.

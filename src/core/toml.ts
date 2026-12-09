@@ -215,9 +215,9 @@ export const DEFAULTS: Record<string, Section> = {
   // shows ("pane:dev", "tty:*"). load: awake while the 5-minute load average is at least this
   // (0: off). keep_awake: [{ name, command }], awake while the command exits 0.
   sleep: { enabled: true, idle_minutes: 0, ignore: [], load: 0, keep_awake: [], check_seconds: 60 },
-  // In-sandbox telemetry daemon: tracks hardware usage and Program Status Protocol (OSC 7501)
-  // agent status, reporting to the control plane database.
-  telemetry: { enabled: false, url: "", interval_seconds: 15, retention_hours: 168 },
+  // In-sandbox telemetry daemon: tracks hardware usage, Program Status Protocol (OSC 7501)
+  // agent status, and live coding-agent session search indexing on the control plane database.
+  telemetry: { enabled: false, url: "", interval_seconds: 15, retention_hours: 168, sync_sessions: true, session_interval_seconds: 60, session_mcp: true },
 }
 
 const isTable = (v: unknown): v is Section => typeof v === "object" && v !== null && !Array.isArray(v)
@@ -716,6 +716,9 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
             ...(c.telemetry!.url ? { url: String(c.telemetry!.url) } : {}),
             intervalSeconds: c.telemetry!.interval_seconds,
             retentionHours: c.telemetry!.retention_hours,
+            syncSessions: c.telemetry!.sync_sessions !== false,
+            sessionIntervalSeconds: c.telemetry!.session_interval_seconds,
+            sessionMcp: c.telemetry!.session_mcp !== false,
           }),
         ),
     ],

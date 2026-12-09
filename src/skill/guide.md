@@ -208,7 +208,7 @@ command fails and says which there are.
 | `sbx update [--version V] [--dry-run]` | update sbx itself to the latest release (or `V`), where the install script put it; the configuration and the sandboxes are untouched. `update` is only ever this: never a sandbox, a profile or a plugin. Only when the person asks | `--json`: `{ from, to, path, updated, dryRun }` |
 | `sbx uninstall [--dry-run]` | take sbx off this machine (the file the install script put there, and its PATH lines); the configuration and the sandboxes stay. Only when the person asks | `--json`: `{ removed, kept, dryRun }` |
 | `sbx doorman [--port N]` | a server that wakes sandboxes when their link is opened. Runs until stopped: not for a task | |
-| `sbx serve [--host H] [--port N] [--telemetry-db URL]` | sbx's commands over HTTP: for a program on this machine, or as a team's control plane. Runs until stopped: not for a task | |
+| `sbx serve [--host H] [--port N] [--telemetry-db URL] [--sessions-db URL]` | sbx's commands over HTTP: for a program on this machine, or as a team's control plane. Runs until stopped: not for a task | |
 | `sbx tui` | a screen for a person. Never run it | |
 
 A profile's plugins add commands, listed under `pluginCommands` in `sbx commands --json`. One exists only while its plugin is on in that profile (`sbx secret opencode` once `opencode.enabled` is true):
@@ -226,6 +226,7 @@ A profile's plugins add commands, listed under `pluginCommands` in `sbx commands
 | `sbx browse status`, `sbx browse attach NAME`, `sbx browse detach NAME`, `sbx browse context ls` | browse | which sandboxes the person's browser is lent to; lend it to one, or stop |
 | `sbx browse setup`, `sbx browse pair`, `sbx browse context add NAME`, `sbx browse context rm NAME` | browse | pair a browser with this machine. They need the person at the browser |
 | `sbx telemetry ls [--state S] [--active]`, `sbx telemetry show NAME [--history N] [--since T]`, `sbx telemetry agents [--sandbox NAME] [--state S] [--app A]`, `sbx telemetry live NAME`, `sbx telemetry setup` | telemetry | read hardware status (CPU, memory, disk, power/energy, network) and live coding-agent session status (Program Status Protocol / OSC 7501) from the control plane's central database, read a live snapshot directly from an awake sandbox (`live`), or initialize the central PostgreSQL/SQLite schema (`setup`). `--json` on each |
+| `sbx telemetry sessions search QUERY... [--repo R] [--person P] [--sandbox NAME] [--harness H] [--branch B] [--since T] [--until T] [--limit N] [--offset N]`, `sbx telemetry sessions ls` (same filters), `sbx telemetry sessions show ID [--sandbox NAME] [--harness H] [--max-chars N]`, `sbx telemetry sessions sync NAME` | telemetry | full-text search, list, read, or trigger live sync for coding-agent transcripts indexed in the control plane's central Session Search API (PostgreSQL `tsvector`/GIN or SQLite FTS5). Agents inside sandboxes get the `session-search` MCP server (`search_sessions`, `list_sessions`, `read_session`). `--json` on each |
 
 What a plugin keeps with the provider (a secret, the certificate authority, the role's trust) is
 kept with one provider. In a profile with several, these commands act on the profile's own unless

@@ -1088,7 +1088,7 @@ def read_token(path: str) -> str:
     return raw.strip() if raw else ""
 
 
-def post_report(url: str, token: str, payload: dict[str, Any], timeout: float = 10.0) -> tuple[bool, str]:
+def post_report(url: str, token: str, payload: dict[str, Any], timeout: float = 10.0) -> tuple[bool, str, dict[str, Any] | None]:
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -1101,18 +1101,266 @@ def post_report(url: str, token: str, payload: dict[str, Any], timeout: float = 
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            parsed: dict[str, Any] | None = None
+            if raw:
+                try:
+                    data = json.loads(raw)
+                    if isinstance(data, dict):
+                        parsed = data
+                except ValueError:
+                    pass
             if 200 <= resp.status < 300:
-                return True, ""
-            return False, f"HTTP {resp.status}"
+                return True, "", parsed
+            return False, f"HTTP {resp.status}", parsed
     except urllib.error.HTTPError as err:
         detail = ""
         try:
             detail = err.read().decode("utf-8", errors="replace").strip()[:200]
         except Exception:
             pass
-        return False, f"HTTP {err.code}{f': {detail}' if detail else ''}"
+        return False, f"HTTP {err.code}{f': {detail}' if detail else ''}", None
     except Exception as err:
-        return False, str(err)
+        return False, str(err), None
+
+
+class SessionSyncWorker:
+    """Exports new or updated coding-agent transcripts and indexes them on the control plane."""
+
+    def __init__(
+        self,
+        sessions_url: str,
+        token_file: str,
+        sources_file: str,
+        state_file: str,
+    ) -> None:
+        self.sessions_url = sessions_url.strip()
+        self.token_file = token_file
+        self.sources_file = sources_file
+        self.state_file = state_file
+        self._lock = threading.Lock()
+
+    def _load_sources(self) -> dict[str, Any] | None:
+        raw = read_text(self.sources_file)
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except ValueError:
+            return None
+
+    def _load_state(self) -> dict[str, dict[str, str]]:
+        raw = read_text(self.state_file)
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return {}
+            out: dict[str, dict[str, str]] = {}
+            for k, v in data.items():
+                if isinstance(k, str) and isinstance(v, dict):
+                    out[k] = {str(sk): str(sv) for sk, sv in v.items() if isinstance(sk, str) and isinstance(sv, str)}
+            return out
+        except ValueError:
+            return {}
+
+    def _git_info(self, workdir: str) -> tuple[str | None, str | None]:
+        if not workdir or not os.path.isdir(workdir):
+            return None, None
+        commit: str | None = None
+        branch: str | None = None
+        try:
+            r = subprocess.run(
+                ["git", "-C", workdir, "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if r.returncode == 0:
+                sha = r.stdout.strip()
+                if re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+                    commit = sha.lower()
+            rb = subprocess.run(
+                ["git", "-C", workdir, "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if rb.returncode == 0:
+                br = rb.stdout.strip()
+                if br and br != "HEAD":
+                    branch = br[:200]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return branch, commit
+
+    def sync_once(self, timeout: float = 15.0) -> dict[str, Any]:
+        with self._lock:
+            cfg = self._load_sources()
+            if not cfg:
+                return {"ok": True, "ingested": 0, "skipped": 0, "sent": 0, "sources": 0}
+            sources = cfg.get("sources")
+            if not isinstance(sources, list) or not sources:
+                return {"ok": True, "ingested": 0, "skipped": 0, "sent": 0, "sources": 0}
+            if not self.sessions_url:
+                return {"ok": False, "ingested": 0, "skipped": 0, "sent": 0, "sources": len(sources), "error": "no sessions URL"}
+            token = read_token(self.token_file)
+            if not token:
+                return {"ok": False, "ingested": 0, "skipped": 0, "sent": 0, "sources": len(sources), "error": "no telemetry token"}
+
+            workdir = str(cfg.get("workdir") or os.environ.get("SBX_WORKDIR") or "").strip()
+            repo = str(cfg.get("repo") or "").strip()
+            cfg_branch = str(cfg.get("branch") or "").strip() or None
+            git_branch, git_commit = self._git_info(workdir)
+            branch = git_branch or cfg_branch
+
+            known = self._load_state()
+            collected: list[dict[str, Any]] = []
+            warnings: list[str] = []
+
+            for src in sources:
+                if not isinstance(src, dict):
+                    continue
+                harness = str(src.get("harness") or "").strip().lower()
+                command = str(src.get("command") or "").strip()
+                if not harness or not command:
+                    continue
+                known_for_harness = known.get(harness, {})
+                try:
+                    res = subprocess.run(
+                        ["bash", "-c", command],
+                        input=json.dumps(known_for_harness),
+                        capture_output=True,
+                        text=True,
+                        timeout=45,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as err:
+                    warnings.append(f"{harness}: {err}")
+                    continue
+                if res.returncode != 0:
+                    err_tail = (res.stderr or res.stdout or "").strip().splitlines()
+                    warnings.append(f"{harness}: {err_tail[-1][:160] if err_tail else f'exit {res.returncode}'}")
+                    continue
+                for line in res.stdout.splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        item = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(item, dict):
+                        continue
+                    sid = item.get("id")
+                    transcript = item.get("transcript")
+                    if not isinstance(sid, str) or not sid.strip() or not isinstance(transcript, str) or not transcript.strip():
+                        continue
+                    updated_at = item.get("updatedAt") if isinstance(item.get("updatedAt"), str) and item["updatedAt"].strip() else now_iso()
+                    entry: dict[str, Any] = {
+                        "harness": harness,
+                        "id": sid.strip()[:200],
+                        "title": (str(item.get("title") or "").strip() or sid.strip())[:300],
+                        "updatedAt": updated_at,
+                        "transcript": transcript[:2_000_000],
+                    }
+                    if isinstance(item.get("createdAt"), str) and item["createdAt"].strip():
+                        entry["createdAt"] = item["createdAt"].strip()
+                    if isinstance(item.get("cwd"), str) and item["cwd"].strip():
+                        entry["cwd"] = item["cwd"].strip()[:500]
+                    collected.append(entry)
+
+            if not collected:
+                out: dict[str, Any] = {"ok": True, "ingested": 0, "skipped": 0, "sent": 0, "sources": len(sources)}
+                if warnings:
+                    out["warnings"] = warnings
+                return out
+
+            # Chunk into batches <= 1.5 MiB and <= 25 sessions so requests stay well below the 4 MiB server limit.
+            batches: list[list[dict[str, Any]]] = []
+            cur: list[dict[str, Any]] = []
+            cur_bytes = 0
+            for item in collected:
+                est = len(json.dumps(item, separators=(",", ":")).encode("utf-8"))
+                if cur and (len(cur) >= 25 or cur_bytes + est > 1_500_000):
+                    batches.append(cur)
+                    cur = []
+                    cur_bytes = 0
+                cur.append(item)
+                cur_bytes += est
+            if cur:
+                batches.append(cur)
+
+            total_ingested = 0
+            total_skipped = 0
+            total_sent = 0
+            for batch in batches:
+                payload: dict[str, Any] = {
+                    "repo": repo,
+                    **({"branch": branch} if branch else {}),
+                    **({"commit": git_commit} if git_commit else {}),
+                    "sessions": batch,
+                }
+                ok, err_msg, resp = post_report(self.sessions_url, token, payload, timeout=timeout)
+                if not ok:
+                    return {
+                        "ok": False,
+                        "ingested": total_ingested,
+                        "skipped": total_skipped,
+                        "sent": total_sent,
+                        "sources": len(sources),
+                        "error": err_msg,
+                        **({"warnings": warnings} if warnings else {}),
+                    }
+                if resp:
+                    total_ingested += int(resp.get("ingested") or 0)
+                    total_skipped += int(resp.get("skipped") or 0)
+                total_sent += len(batch)
+                for item in batch:
+                    known.setdefault(item["harness"], {})[item["id"]] = item["updatedAt"]
+                write_atomic_json(self.state_file, known)
+
+            result: dict[str, Any] = {
+                "ok": True,
+                "ingested": total_ingested,
+                "skipped": total_skipped,
+                "sent": total_sent,
+                "sources": len(sources),
+            }
+            if warnings:
+                result["warnings"] = warnings
+            return result
+
+
+class SessionSyncThread(threading.Thread):
+    """Background loop that periodically syncs coding-agent transcripts to the control plane."""
+
+    def __init__(self, worker: SessionSyncWorker, interval: float, stop_event: threading.Event, log_fn: Any) -> None:
+        super().__init__(daemon=True)
+        self.worker = worker
+        self.interval = max(10.0, float(interval))
+        self.stop_event = stop_event
+        self.log = log_fn
+
+    def run(self) -> None:
+        if self.stop_event.wait(2.0):
+            return
+        failing = False
+        while not self.stop_event.is_set():
+            res = self.worker.sync_once(timeout=15.0)
+            if res.get("ok"):
+                if failing:
+                    self.log("session search sync recovered")
+                    failing = False
+            else:
+                if not failing:
+                    self.log(f"warning: session search sync failed: {res.get('error', 'unknown error')}")
+                    failing = True
+            if self.stop_event.wait(self.interval):
+                break
 
 
 class SocketServer(threading.Thread):
@@ -1352,6 +1600,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--disk-path", default=None)
     p.add_argument("--rex-cmd", default="rex")
     p.add_argument("--rex-sock", default="/run/rex/server.sock")
+    p.add_argument("--sessions-url", default=os.environ.get("SBX_TELEMETRY_SESSIONS_URL", ""))
+    p.add_argument("--session-sources", default=os.environ.get("SBX_TELEMETRY_SESSION_SOURCES", "/run/sbx/telemetry/session-sources.json"))
+    p.add_argument("--session-state-file", default=os.environ.get("SBX_TELEMETRY_SESSION_STATE", "/var/lib/sbx/telemetry-sessions-state.json"))
+    p.add_argument("--session-interval", type=float, default=float(os.environ.get("SBX_TELEMETRY_SESSION_INTERVAL", "60")))
+    p.add_argument("--sync-sessions-once", action="store_true", help="Sync new/changed session transcripts once and exit")
     return p.parse_args(argv)
 
 
@@ -1360,6 +1613,20 @@ def main(argv: list[str] | None = None) -> int:
     interval = max(0.2, float(args.interval))
     url = args.url.strip()
     rex_sock = args.rex_sock if args.rex_sock else None
+    sessions_url = args.sessions_url.strip()
+
+    session_worker = SessionSyncWorker(
+        sessions_url=sessions_url,
+        token_file=args.token_file,
+        sources_file=args.session_sources,
+        state_file=args.session_state_file,
+    )
+
+    if args.sync_sessions_once:
+        res = session_worker.sync_once(timeout=15.0)
+        if args.dump_json:
+            print(json.dumps(res))
+        return 0 if res.get("ok") else 1
 
     collector = HardwareCollector(
         proc_root=args.proc_root,
@@ -1433,6 +1700,11 @@ def main(argv: list[str] | None = None) -> int:
     rex_watcher = RexEventWatcher(args.rex_cmd, rex_sock, wake_event)
     rex_watcher.start()
 
+    session_thread: SessionSyncThread | None = None
+    if sessions_url and os.path.exists(args.session_sources):
+        session_thread = SessionSyncThread(session_worker, args.session_interval, stop_event, log)
+        session_thread.start()
+
     log(f"started (interval={interval:.0f}s, reporting={'enabled' if url else 'local-only'})")
     send_failing = False
     first = True
@@ -1450,7 +1722,7 @@ def main(argv: list[str] | None = None) -> int:
             if url and not args.no_send:
                 token = read_token(args.token_file)
                 if token:
-                    ok, err_msg = post_report(url, token, payload)
+                    ok, err_msg, _ = post_report(url, token, payload)
                     if not ok and not send_failing:
                         log(f"warning: failed reporting to {url}: {err_msg}")
                         send_failing = True
@@ -1476,6 +1748,8 @@ def main(argv: list[str] | None = None) -> int:
             token = read_token(args.token_file)
             if token:
                 post_report(url, token, stopping_payload, timeout=3.0)
+        if session_thread is not None:
+            session_worker.sync_once(timeout=5.0)
         log("stopped cleanly")
     finally:
         rex_watcher.stop()
