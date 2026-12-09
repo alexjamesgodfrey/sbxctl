@@ -34,6 +34,7 @@ import type { ImageBuilder } from "./images.ts"
 import { createK8sClient, KubeStatusError, type WatchEvent } from "./k8s.ts"
 import {
   BASE_SNAPSHOT_ANN,
+  OVERLAY_ANN,
   buildLocalityNodeAffinity,
   collectProxyPodsByNode,
   filterExistingPods,
@@ -113,6 +114,18 @@ export interface Running {
   readonly bootStream?: BootStream
 }
 
+/** Extract unique S3 object keys referenced by a `SnapshotManifest` (base, delta, and docker). */
+export const restoreBlobKeys = (restore?: SnapshotManifest): string[] => {
+  if (!restore) return []
+  return [
+    ...new Set(
+      [restore.base?.dataKey, restore.dataKey, restore.dockerKey].filter(
+        (k): k is string => typeof k === "string" && k.length > 0,
+      ),
+    ),
+  ]
+}
+
 /** Generalized layer entry in `direct-restore.json` (extensible for upcoming sync/async overlay layers). */
 export interface DirectRestoreLayer {
   readonly name: string
@@ -121,6 +134,9 @@ export interface DirectRestoreLayer {
   readonly compression: string
   readonly sizeBytes: number
   readonly cacheUrl?: string
+  readonly peerUrl?: string
+  readonly peerExp?: string
+  readonly peerSig?: string
   readonly s3Url?: string
   readonly cacheWarmUrl?: string
 }
@@ -321,7 +337,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
   const signBlobCacheUrl = (
     info: { readonly url: string; readonly key: string },
-    op: "GET" | "WARM",
+    op: "GET" | "WARM" | "WARM:pin",
     key: string,
     expiresSeconds = 300,
     originUrl = "",
@@ -330,12 +346,25 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const normalizedKey = key.replace(/^\/+/, "")
     const originHash = originUrl ? createHash("sha256").update(originUrl, "utf8").digest("hex") : ""
     const sig = createHmac("sha256", info.key).update(`${op}\n${normalizedKey}\n${originHash}\n${exp}`, "utf8").digest("hex")
-    const route = op === "WARM" ? "warm" : "blobs"
+    const route = op === "GET" ? "blobs" : "warm"
     const encodedKey = normalizedKey
       .split("/")
       .map((seg) => rfc3986(seg))
       .join("/")
     return `${info.url}/${route}/${encodedKey}?exp=${exp}&sig=${sig}`
+  }
+
+  const signBlobCachePeerBinding = (
+    secret: string,
+    key: string,
+    peerUrl: string,
+    expiresSeconds = 300,
+  ): { readonly peerExp: string; readonly peerSig: string } => {
+    const exp = Math.floor(Date.now() / 1000) + expiresSeconds
+    const normalizedKey = key.replace(/^\/+/, "")
+    const peerHash = createHash("sha256").update(peerUrl, "utf8").digest("hex")
+    const sig = createHmac("sha256", secret).update(`PEER\n${normalizedKey}\n${peerHash}\n${exp}`, "utf8").digest("hex")
+    return { peerExp: String(exp), peerSig: sig }
   }
 
   const loadBlobCacheInfo = async (): Promise<{ readonly url: string; readonly key: string } | null> => {
@@ -894,8 +923,14 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       readonly compression: string
       readonly sizeBytes: number
     }> = [],
+    options?: {
+      readonly targetNode?: string
+      readonly resolvePeerUrl?: (key: string) => string | undefined | Promise<string | undefined>
+      readonly expiresSeconds?: number
+    },
   ): Promise<string> => {
     if (!restore && !extraLayers.length) return ""
+    const ttl = options?.expiresSeconds ?? 300
     const isDelta = restore?.kind === "delta" && Boolean(restore.base)
     const basePart = restore
       ? isDelta
@@ -915,13 +950,32 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       : undefined
 
     const signPart = async (part: { readonly dataKey: string; readonly compression: string; readonly sizeBytes: number }) => {
-      const s3Url = aws.presignS3Get ? await aws.presignS3Get(bucket, part.dataKey, 300) : null
-      const cacheUrl = blobCacheInfo ? signBlobCacheUrl(blobCacheInfo, "GET", part.dataKey, 300) : ""
-      const cacheWarmUrl = blobCacheInfo && s3Url ? signBlobCacheUrl(blobCacheInfo, "WARM", part.dataKey, 300, s3Url) : ""
+      const s3Url = aws.presignS3Get ? await aws.presignS3Get(bucket, part.dataKey, ttl) : null
+      const cacheUrl = blobCacheInfo ? signBlobCacheUrl(blobCacheInfo, "GET", part.dataKey, ttl) : ""
+      const cacheWarmUrl = blobCacheInfo && s3Url ? signBlobCacheUrl(blobCacheInfo, "WARM", part.dataKey, ttl, s3Url) : ""
+      let peerUrl = ""
+      let peerExp = ""
+      let peerSig = ""
+      if (blobCacheInfo) {
+        if (options?.resolvePeerUrl) {
+          peerUrl = (await options.resolvePeerUrl(part.dataKey)) ?? ""
+        } else {
+          const peer = await schedulerClient()?.findPeerBlobHost?.(clusterKey, part.dataKey, options?.targetNode, config.app)
+          if (peer?.podIp) {
+            peerUrl = signBlobCacheUrl({ url: `http://${peer.podIp}:8081`, key: blobCacheInfo.key }, "GET", part.dataKey, ttl)
+          }
+        }
+        if (peerUrl) {
+          const binding = signBlobCachePeerBinding(blobCacheInfo.key, part.dataKey, peerUrl, ttl)
+          peerExp = binding.peerExp
+          peerSig = binding.peerSig
+        }
+      }
       return {
         compression: part.compression,
         sizeBytes: part.sizeBytes,
         ...(cacheUrl ? { cacheUrl } : {}),
+        ...(peerUrl ? { peerUrl, peerExp, peerSig } : {}),
         ...(s3Url ? { s3Url } : {}),
         ...(cacheWarmUrl ? { cacheWarmUrl } : {}),
       }
@@ -1369,7 +1423,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       if (liveExisting) throw new NameInUse({ name: request.name })
     }
 
-    const [there, bucket, directRestoreJson, sidecars, egress] = await (async () => {
+    const [there, bucket, sidecars, egress] = await (async () => {
       const bucketP = aws.snapshotBucket()
       const uniqueSecrets = [
         ...new Set([
@@ -1462,8 +1516,15 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       // Extract proxy DaemonSet pods from either warm informer or standalone Wave 1 snapshot (0 extra K8s calls).
       let nodeProxyByNode: Record<string, ProxyPodInfo> = {}
       let snapshotProxyByNode: Record<string, ProxyPodInfo> = {}
+      let blobCacheByNode: Record<string, ProxyPodInfo> = {}
       const extractProxyMapsFromSnapshot = (nodes: ReadonlyArray<KubeObject> | null, pods: ReadonlyArray<KubeObject> | null) => {
-        if (!pods) return { nodeProxyByNode: {} as Record<string, ProxyPodInfo>, snapshotProxyByNode: {} as Record<string, ProxyPodInfo> }
+        if (!pods) {
+          return {
+            nodeProxyByNode: {} as Record<string, ProxyPodInfo>,
+            snapshotProxyByNode: {} as Record<string, ProxyPodInfo>,
+            blobCacheByNode: {} as Record<string, ProxyPodInfo>,
+          }
+        }
         const nodesByName = new Map<string, ReturnType<typeof projectNode>>()
         for (const n of nodes ?? []) {
           const proj = projectNode(n)
@@ -1476,18 +1537,21 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         const live = sched.getProxyPods(clusterKey, config.app)
         nodeProxyByNode = live.nodeProxyByNode
         snapshotProxyByNode = live.snapshotProxyByNode
+        blobCacheByNode = live.blobCacheByNode ?? {}
       } else if (clusterFetch.fromCache && sched?.fetchProxyPods) {
         const live = await sched.fetchProxyPods(clusterKey, config.app).catch(() => null)
         if (live) {
           nodeProxyByNode = live.nodeProxyByNode
           snapshotProxyByNode = live.snapshotProxyByNode
+          blobCacheByNode = live.blobCacheByNode ?? {}
         }
       } else if (clusterFetch.pods !== null) {
         const extracted = extractProxyMapsFromSnapshot(clusterFetch.nodes, clusterFetch.pods)
         nodeProxyByNode = extracted.nodeProxyByNode
         snapshotProxyByNode = extracted.snapshotProxyByNode
+        blobCacheByNode = extracted.blobCacheByNode
       }
-      sharedProxies.updateCachedProxyMaps(nodeProxyByNode, snapshotProxyByNode)
+      sharedProxies.updateCachedProxyMaps(nodeProxyByNode, snapshotProxyByNode, blobCacheByNode)
 
       const hasAnyClusterProxy =
         Boolean(k8s) &&
@@ -1610,8 +1674,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const blobCacheInfo = blobCacheRes?.ok ? blobCacheRes.value : null
 
       const lifetime = request.timeoutSeconds > 0 ? request.timeoutSeconds + 600 : 0
-      let [builtDirectJson, builtSidecars, builtEgress, sharedEgressRoutes] = await Promise.all([
-        buildDirectRestoreJson(resolvedBucket, restore, blobCacheInfo),
+      let [builtSidecars, builtEgress, sharedEgressRoutes] = await Promise.all([
         Promise.all(sidecarsToBuild.map((side, i) => sidecarObjects(pod, side, sidecarImages[i]!, arch, lifetime))),
         !useSharedNodeProxy && spec.egress.length ? egressObjects(pod, request, arch, lifetime) : Promise.resolve(null),
         useSharedNodeProxy && spec.egress.length ? aws.resolveEgressRoutes(spec.egress) : Promise.resolve(undefined),
@@ -1719,7 +1782,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           holdPods = [...plan.holdPods]
           if (Object.keys(plan.nodeProxyByNode).length) nodeProxyByNode = plan.nodeProxyByNode
           if (Object.keys(plan.snapshotProxyByNode).length) snapshotProxyByNode = plan.snapshotProxyByNode
-          sharedProxies.updateCachedProxyMaps(nodeProxyByNode, snapshotProxyByNode)
+          if (plan.blobCacheByNode && Object.keys(plan.blobCacheByNode).length) blobCacheByNode = plan.blobCacheByNode
+          sharedProxies.updateCachedProxyMaps(nodeProxyByNode, snapshotProxyByNode, blobCacheByNode)
           await syncDiscoveredProxies()
           decision = plan
           try {
@@ -1746,7 +1810,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             const extracted = extractProxyMapsFromSnapshot(fresh.nodes, fresh.pods)
             if (Object.keys(extracted.nodeProxyByNode).length) nodeProxyByNode = extracted.nodeProxyByNode
             if (Object.keys(extracted.snapshotProxyByNode).length) snapshotProxyByNode = extracted.snapshotProxyByNode
-            sharedProxies.updateCachedProxyMaps(nodeProxyByNode, snapshotProxyByNode)
+            if (Object.keys(extracted.blobCacheByNode).length) blobCacheByNode = extracted.blobCacheByNode
+            sharedProxies.updateCachedProxyMaps(nodeProxyByNode, snapshotProxyByNode, blobCacheByNode)
             await syncDiscoveredProxies()
           }
         }
@@ -1839,6 +1904,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           decision,
           nodeProxyByNode,
           snapshotProxyByNode,
+          blobCacheByNode,
+          clusterFetchPods: clusterFetch.pods,
           sharedProxyInfo,
           useSharedSnapshotProxy,
           useSharedNodeProxy,
@@ -1847,7 +1914,6 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           prefetchedSecrets,
         },
         resolvedBucket,
-        builtDirectJson,
         builtSidecars,
         builtEgress,
       ] as const
@@ -1872,6 +1938,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       reportedBlobs,
       scheduleReq,
       decision,
+      clusterFetchPods,
       sharedProxyInfo,
       useSharedSnapshotProxy,
       useSharedNodeProxy,
@@ -1881,6 +1948,54 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     } = there
     let nodeProxyByNode = there.nodeProxyByNode
     let snapshotProxyByNode = there.snapshotProxyByNode
+    let blobCacheByNode = there.blobCacheByNode
+
+    const directRestoreByNode = new Map<string, Promise<string>>()
+    const buildDirectRestoreForNode = (targetNodeName?: string, expiresSeconds = 300): Promise<string> => {
+      if (!restore) return Promise.resolve("")
+      const cacheKey = `${targetNodeName ?? ""}:${expiresSeconds}`
+      let p = directRestoreByNode.get(cacheKey)
+      if (!p) {
+        const resolvePeerUrl = async (key: string): Promise<string | undefined> => {
+          if (!blobCacheInfo || !key) return undefined
+          let peer: ProxyPodInfo | null = null
+          if (sched?.findPeerBlobHost) {
+            peer = await sched.findPeerBlobHost(clusterKey, key, targetNodeName, config.app)
+          }
+          if (!peer && clusterFetchPods !== null) {
+            const normalizedKey = key.replace(/^\/+/, "")
+            const activeBlobCaches = Object.keys(blobCacheByNode).length ? blobCacheByNode : sharedProxies.getLastBlobCacheByNode()
+            const candidateNodes: string[] = []
+            for (const [nodeName, cachePod] of Object.entries(activeBlobCaches)) {
+              if (targetNodeName && nodeName === targetNodeName) continue
+              if (!cachePod.ready || !cachePod.podIp) continue
+              const hasBlob = clusterFetchPods.some((pObj) => {
+                if (pObj.spec?.nodeName !== nodeName) return false
+                const anns = pObj.metadata?.annotations ?? {}
+                return (
+                  anns[BASE_SNAPSHOT_ANN] === key ||
+                  anns[BASE_SNAPSHOT_ANN] === normalizedKey ||
+                  anns[OVERLAY_ANN] === key ||
+                  anns[OVERLAY_ANN] === normalizedKey
+                )
+              })
+              if (hasBlob) candidateNodes.push(nodeName)
+            }
+            candidateNodes.sort()
+            if (candidateNodes.length) peer = activeBlobCaches[candidateNodes[0]!] ?? null
+          }
+          if (!peer?.podIp) return undefined
+          return signBlobCacheUrl({ url: `http://${peer.podIp}:8081`, key: blobCacheInfo.key }, "GET", key, expiresSeconds)
+        }
+        p = buildDirectRestoreJson(bucket, restore, blobCacheInfo, [], {
+          ...(targetNodeName ? { targetNode: targetNodeName } : {}),
+          expiresSeconds,
+          resolvePeerUrl,
+        })
+        directRestoreByNode.set(cacheKey, p)
+      }
+      return p
+    }
 
     const boot = randomBytes(4).toString("hex")
     let activeStandbyLease: string | undefined = decision?.leasedStandby
@@ -2032,6 +2147,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
           const snapToken = randomBytes(32).toString("hex")
           const exitId = `${candName}-${boot}-exit`
+          const candDirectRestoreJson = await buildDirectRestoreForNode(candNode)
           const claimPayloadObj = buildClaimPayload({
             diskMode: "ephemeral",
             diskGib: config.diskGiB,
@@ -2045,7 +2161,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             restoreMetaJson: restoreParts.restoreMetaJson,
             timeoutSeconds: request.timeoutSeconds,
             token: snapToken,
-            directRestoreJson,
+            directRestoreJson: candDirectRestoreJson,
             ...(bundleB64 ? { bundleB64 } : {}),
             env: effectiveEnv,
             command: request.command,
@@ -2473,7 +2589,10 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
               const refreshedProxies = sched.getProxyPods(clusterKey, config.app)
               if (Object.keys(refreshedProxies.nodeProxyByNode).length) nodeProxyByNode = refreshedProxies.nodeProxyByNode
               if (Object.keys(refreshedProxies.snapshotProxyByNode).length) snapshotProxyByNode = refreshedProxies.snapshotProxyByNode
-              sharedProxies.updateCachedProxyMaps(nodeProxyByNode, snapshotProxyByNode)
+              if (refreshedProxies.blobCacheByNode && Object.keys(refreshedProxies.blobCacheByNode).length) {
+                blobCacheByNode = refreshedProxies.blobCacheByNode
+              }
+              sharedProxies.updateCachedProxyMaps(nodeProxyByNode, snapshotProxyByNode, blobCacheByNode)
             }
             const refreshedAgent = await tryClaimStandbyViaAgent(current)
             if (refreshedAgent) return refreshedAgent
@@ -2605,6 +2724,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             ? sharedProxies.lookupProxyForNode("node-proxy", claimedNode, nodeProxyByNode, 60_000)
             : Promise.resolve(null),
         ])
+        const standbyDirectRestoreJson = await buildDirectRestoreForNode(targetNode)
         const standbyHasSharedSnap = Boolean(resolvedSnapProxy?.podIp)
         const standbyHasSharedNode = Boolean(resolvedNodeProxy?.podIp)
         const confirmedFullyShared =
@@ -2619,7 +2739,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
               exitPod: claimedPod,
               snapshotPodName: `${pod}-sn-${boot}`,
               ...(targetNode ? { preferNode: targetNode } : {}),
-              ...(directRestoreJson ? { directRestoreJson } : {}),
+              ...(standbyDirectRestoreJson ? { directRestoreJson: standbyDirectRestoreJson } : {}),
             })
         const { rebuiltSidecars: standbySidecars, rebuiltEgress: standbyEgress } = await rebuildFallbackSidecarsAndEgress(standbyHasSharedNode)
         const next = [
@@ -2690,7 +2810,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           restoreMetaJson: standbySnap?.restoreMetaJson ?? restoreParts.restoreMetaJson,
           timeoutSeconds: request.timeoutSeconds,
           token: snapToken,
-          directRestoreJson,
+          directRestoreJson: standbyDirectRestoreJson,
           ...(bundleB64 ? { bundleB64 } : {}),
           env: standbyHasSharedNode ? effectiveEnv : spec.env,
           command: request.command,
@@ -2931,7 +3051,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         const snapToken = randomBytes(32).toString("hex")
         const exitId = `${pod}-${boot}-exit`
 
-        const [registeredProxies, bundleRes] = await Promise.all([
+        const [coldDirectRestoreJson, registeredProxies, bundleRes] = await Promise.all([
+          buildDirectRestoreForNode(scheduledNode),
           registerPodSessions({
             podName: pod,
             podUid,
@@ -2968,7 +3089,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           restoreMetaJson: restoreParts.restoreMetaJson,
           timeoutSeconds: request.timeoutSeconds,
           token: snapToken,
-          directRestoreJson,
+          directRestoreJson: coldDirectRestoreJson,
           ...(bundleB64 ? { bundleB64 } : {}),
           env: effectiveEnv,
           command: request.command,
@@ -3088,10 +3209,12 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       }
 
       // Legacy cold-pod path (clusters without DaemonSets/agent-master, legacy PVCs, or custom sidecars).
+      // Audit C16 fix: sign legacy cold-pod URLs with 900s TTL so they outlive Karpenter node scale-up during `waitRunning`.
+      const legacyDirectRestoreJson = await buildDirectRestoreForNode(targetNode, 900)
       const snap = snapshotObjects(pod, boot, request.name, image, arch, bucket, lifetime, restore, {
         ...(blobCacheInfo ? { cacheUrlOverride: blobCacheInfo.url } : {}),
         ...(targetNode ? { preferNode: targetNode } : {}),
-        ...(directRestoreJson ? { directRestoreJson } : {}),
+        ...(legacyDirectRestoreJson ? { directRestoreJson: legacyDirectRestoreJson } : {}),
       })
       const { rebuiltSidecars: legacySidecars, rebuiltEgress: legacyEgress } = await rebuildFallbackSidecarsAndEgress(false)
       const next = [
@@ -3101,7 +3224,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       ]
       // Exclude `<pod>-snapshot` from `companions` when `directRestoreJson` handles restore directly so `awaitSidecars` never blocks on it.
       const companions = next
-        .filter((o) => o.kind === "Pod" && (!directRestoreJson || o.metadata?.name !== snap.podName))
+        .filter((o) => o.kind === "Pod" && (!legacyDirectRestoreJson || o.metadata?.name !== snap.podName))
         .map((o) => String(o.metadata.name))
 
       const makeConfigMap = (hosts: ReadonlyArray<string>, snapshotUrl: string): KubeObject => ({
@@ -3314,6 +3437,41 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     return found?.status?.phase === "Running" && found.metadata?.labels?.[BOOT] === boot
   }
 
+  const parseCommittedBlobsFromOutput = (stdout: string, stderr: string): string[] => {
+    const found: string[] = []
+    const addKey = (v: unknown) => {
+      if (typeof v === "string" && v.trim()) found.push(v.trim().replace(/^\/+/, ""))
+    }
+    const addKeyList = (v: unknown) => {
+      if (Array.isArray(v)) for (const item of v) addKey(item)
+    }
+    for (const text of [stdout, stderr]) {
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim()
+        if (!line.startsWith("{") || !line.endsWith("}")) continue
+        try {
+          const obj = JSON.parse(line) as Record<string, any>
+          addKeyList(obj.localFlushedKeys)
+          addKeyList(obj.blobs)
+          addKey(obj.dataKey)
+          addKey(obj.base?.dataKey)
+          addKey(obj.delta?.dataKey)
+          addKey(obj.dockerKey)
+          addKey(obj.docker?.dataKey)
+          addKey(obj.docker?.key)
+          if (obj.manifest && typeof obj.manifest === "object") {
+            addKey(obj.manifest.dataKey)
+            addKey(obj.manifest.base?.dataKey)
+            addKey(obj.manifest.dockerKey)
+          }
+        } catch {
+          // ignore non-JSON lines
+        }
+      }
+    }
+    return [...new Set(found)]
+  }
+
   /** Archive `/sbx-disk/upper` and `/sbx-disk/docker` into S3 via snapshot proxy, optionally stopping services in the same exec. */
   const runSnapshotCommand = async (running: Running, stopFirst: boolean) => {
     const { pod, boot, nodeName } = running
@@ -3324,13 +3482,206 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       viaAgent ??
       (await runPodExec(pod, "sandbox", cmdVec, { timeoutMs: 600_000, maxRetries: 2 }))
     if (saved.code !== 0) throw fail(`snapshotting ${pod}: ${lastLine(saved.stderr || saved.stdout) || `exit ${saved.code}`}`)
-    if (nodeName) {
-      await schedulerClient()?.report(clusterKey, { nodeName, blobs: [`snapshots/${snapId}.tar.zst`], releaseLease: false })
+    const effectiveNodeName = nodeName ?? sharedProxies.podRuntimeMeta.get(pod)?.nodeName
+    const sched = schedulerClient()
+    if (effectiveNodeName && sched) {
+      let blobs = parseCommittedBlobsFromOutput(saved.stdout, saved.stderr)
+      if (!blobs.length) {
+        const manifest = await aws
+          .snapshotBucket()
+          .then((b) => aws.readSnapshotManifest(b, snapId))
+          .catch(() => null)
+        if (manifest) blobs = restoreBlobKeys(manifest)
+      }
+      if (!blobs.length) {
+        const ext = /\bcomp=gzip\b/.test(`${saved.stdout}\n${saved.stderr}`) ? "gz" : "zst"
+        blobs = [`snapshots/${snapId}.tar.${ext}`]
+      }
+      await sched.report(clusterKey, { nodeName: effectiveNodeName, blobs, releaseLease: false })
     }
     return s3SnapshotId(snapId)
   }
   const snapshot = (running: Running) => runSnapshotCommand(running, false)
   const stopAndSnapshot = (running: Running) => runSnapshotCommand(running, true)
+
+  /**
+   * Proactively pre-warm (and optionally pin) S3 snapshot blobs on cluster `blob-cache` DaemonSet pods.
+   * Uses op-bound signed `POST /warm/<key>` HMAC requests with `{ url, pin }` via direct HTTP (in-VPC),
+   * `k8s.proxyPod(..., 8081, "POST", ...)` fallback, and `k8s.portForward(podName, 8081)` fallback,
+   * reporting warmed keys to the locality scheduler.
+   */
+  const prewarmSnapshotBlobs = async (
+    keys: ReadonlyArray<string>,
+    options?: { readonly pin?: boolean; readonly nodes?: ReadonlyArray<string> },
+  ): Promise<{ readonly warmed: number; readonly failed: number }> => {
+    const uniqueKeys = [...new Set(keys.map((k) => k.trim().replace(/^\/+/, "")).filter(Boolean))]
+    if (!uniqueKeys.length) return { warmed: 0, failed: 0 }
+    const blobCacheInfo = await loadBlobCacheInfo()
+    if (!blobCacheInfo || !aws.presignS3Get) return { warmed: 0, failed: 0 }
+
+    const sched = schedulerClient()
+    let targets: Array<ProxyPodInfo & { readonly nodeName?: string }> = []
+    if (sched?.listBlobCacheNodes) {
+      targets = await sched.listBlobCacheNodes(clusterKey, config.app).catch(() => [])
+    }
+    if (!targets.length && k8s) {
+      const listed = await k8s
+        .list("pod", { labelSelector: `sbxctl.dev/app=${config.app},${ROLE}=blob-cache` })
+        .then((r) => r.items)
+        .catch(() => [])
+      const { blobCacheByNode } = collectProxyPodsByNode(listed.map(projectPod), new Map(), config.app)
+      sharedProxies.updateCachedProxyMaps({}, {}, blobCacheByNode)
+      targets = Object.entries(blobCacheByNode)
+        .filter(([, info]) => info.ready && Boolean(info.podName))
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([nodeName, info]) => ({ ...info, nodeName }))
+    }
+    if (options?.nodes) {
+      const allowed = new Set(options.nodes)
+      targets = targets.filter((t) => Boolean(t.nodeName && allowed.has(t.nodeName)))
+    }
+    if (!targets.length) return { warmed: 0, failed: 0 }
+
+    const bucket = await aws.snapshotBucket()
+    const pin = options?.pin ?? true
+    const warmOp: "WARM" | "WARM:pin" = pin ? "WARM:pin" : "WARM"
+    const signedBlobs = await Promise.all(
+      uniqueKeys.map(async (key) => {
+        const s3Url = await aws.presignS3Get!(bucket, key, 300).catch(() => null)
+        if (!s3Url) return null
+        const signed = signBlobCacheUrl({ url: "http://blob-cache:8081", key: blobCacheInfo.key }, warmOp, key, 300, s3Url)
+        const parsed = new URL(signed)
+        const pathAndQuery = `${parsed.pathname}${parsed.search}`
+        const body = JSON.stringify({ url: s3Url, pin })
+        return { key, pathAndQuery, body }
+      }),
+    )
+
+    const httpPostStatus = async (url: string, body: string, timeoutMs: number): Promise<number> => {
+      if (transport.fetch) {
+        const res = await transport.fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+          timeoutMs,
+        })
+        return res.status
+      }
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      return res.status
+    }
+
+    const pfTunnels = new Map<string, Promise<{ readonly localPort: number; readonly close?: () => void } | null>>()
+    const openPortForward = (podName: string) => {
+      if (!k8s?.portForward) return Promise.resolve(null)
+      let p = pfTunnels.get(podName)
+      if (!p) {
+        p = k8s
+          .portForward(podName, 8081, { timeoutMs: 10_000 })
+          .then((res) => {
+            if (res.fallbackToKubectl || res.localPort === undefined) {
+              res.close?.()
+              return null
+            }
+            return { localPort: res.localPort, ...(res.close ? { close: res.close } : {}) }
+          })
+          .catch(() => null)
+        pfTunnels.set(podName, p)
+      }
+      return p
+    }
+
+    let warmed = 0
+    let failed = 0
+    const sendTargetBlobs = async (target: ProxyPodInfo & { readonly nodeName?: string }) => {
+      // Memoize per-node reachability across keys in this batch to avoid repeating timeouts on external clients.
+      let directUnreachable = false
+      let usePortForwardOnly = false
+      const sendWarm = async (pathAndQuery: string, body: string): Promise<boolean> => {
+        if (!directUnreachable && target.podIp && transport.fetch) {
+          try {
+            const status = await httpPostStatus(`http://${target.podIp}:8081${pathAndQuery}`, body, 500)
+            if (status >= 200 && status < 300) return true
+            if (status === 401 || status === 403) sharedProxies.invalidateSharedProxyInfo()
+            if (!k8s) return false
+            if (status >= 400 && status < 500 && status !== 404) return false
+          } catch {
+            directUnreachable = true
+          }
+        }
+        if (k8s && target.podName) {
+          if (!usePortForwardOnly) {
+            try {
+              const proxied = await k8s.proxyPod(target.podName, 8081, "POST", pathAndQuery, {
+                headers: { "Content-Type": "application/json" },
+                body,
+                timeoutMs: k8s.portForward ? 5_000 : 15_000,
+              })
+              if (proxied.status >= 200 && proxied.status < 300) return true
+              if (proxied.status === 401 || proxied.status === 403) sharedProxies.invalidateSharedProxyInfo()
+              if (!(k8s.portForward && (proxied.status === 500 || proxied.status === 502 || proxied.status === 503 || proxied.status === 504))) {
+                return false
+              }
+              usePortForwardOnly = true
+            } catch {
+              if (!k8s.portForward) return false
+              usePortForwardOnly = true
+            }
+          }
+          const tunnel = await openPortForward(target.podName)
+          if (!tunnel) return false
+          try {
+            const status = await httpPostStatus(`http://127.0.0.1:${tunnel.localPort}${pathAndQuery}`, body, 15_000)
+            if (status === 401 || status === 403) sharedProxies.invalidateSharedProxyInfo()
+            return status >= 200 && status < 300
+          } catch {
+            return false
+          }
+        }
+        return false
+      }
+
+      const succeededKeys: string[] = []
+      await Promise.all(
+        signedBlobs.map(async (entry) => {
+          if (!entry) {
+            failed++
+            return
+          }
+          const ok = await sendWarm(entry.pathAndQuery, entry.body)
+          if (ok) {
+            warmed++
+            succeededKeys.push(entry.key)
+          } else {
+            failed++
+          }
+        }),
+      )
+      if (succeededKeys.length && target.nodeName && sched) {
+        await sched.report(clusterKey, { nodeName: target.nodeName, blobs: succeededKeys, releaseLease: false }).catch(() => undefined)
+      }
+    }
+
+    try {
+      await Promise.all(targets.map(sendTargetBlobs))
+    } finally {
+      const opened = await Promise.all([...pfTunnels.values()])
+      for (const tunnel of opened) {
+        try {
+          tunnel?.close?.()
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    return { warmed, failed }
+  }
 
   const exitSnapshot = async (id: string, waitSeconds: number): Promise<ExitSnapshot> => {
     const parsed = parseInstanceId(id)
@@ -3731,6 +4082,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     admitEdgePerson: sharedProxies.admitEdgePerson,
     openDirectTunnel: sharedProxies.openDirectTunnel,
     handleProxyRestart: sharedProxies.handleProxyRestart,
+    prewarmSnapshotBlobs,
     dispose: () => {
       sharedProxies.dispose()
       closeForwards()
