@@ -2399,7 +2399,7 @@ class CacheHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"{}")
 
-cache_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CacheHandler)
+cache_srv = lib.ReusableThreadingHTTPServer(("127.0.0.1", 0), CacheHandler)
 cache_port = cache_srv.server_address[1]
 threading.Thread(target=cache_srv.serve_forever, daemon=True).start()
 
@@ -2441,7 +2441,7 @@ class K8sHandler(http.server.BaseHTTPRequestHandler):
         }
         self.wfile.write(json.dumps(body).encode("utf-8"))
 
-k8s_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), K8sHandler)
+k8s_srv = lib.ReusableThreadingHTTPServer(("127.0.0.1", 0), K8sHandler)
 k8s_port = k8s_srv.server_address[1]
 threading.Thread(target=k8s_srv.serve_forever, daemon=True).start()
 
