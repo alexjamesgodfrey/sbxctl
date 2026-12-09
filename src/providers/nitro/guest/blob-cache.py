@@ -55,6 +55,7 @@ DIGITS_RE = re.compile(r"^\d+\Z")
 STREAM_CHUNK = 1024 * 1024
 SENDFILE_CHUNK = 64 * 1024 * 1024
 DEFAULT_MAX_BYTES = 80 * 1024 * 1024 * 1024
+DEFAULT_RANGE_THRESHOLD = 16 * 1024 * 1024
 DEFAULT_RANGE_CHUNK = 8 * 1024 * 1024
 DEFAULT_RANGE_WORKERS = 8
 DEFAULT_PEER_PORT = 8081
@@ -431,6 +432,7 @@ class BlobStore:
         allow_loopback_peer: bool = False,
         allow_insecure_origin: bool = False,
         allow_private_origin: bool = False,
+        range_threshold_bytes: int = DEFAULT_RANGE_THRESHOLD,
         range_chunk_bytes: int = DEFAULT_RANGE_CHUNK,
         range_workers: int = DEFAULT_RANGE_WORKERS,
     ) -> None:
@@ -467,6 +469,7 @@ class BlobStore:
         self.hmac_key = hmac_key
         self.allow_insecure_origin = bool(allow_insecure_origin)
         self.allow_private_origin = bool(allow_private_origin)
+        self.range_threshold_bytes = max(1, int(range_threshold_bytes))
         self.range_chunk_bytes = max(1, int(range_chunk_bytes))
         self.range_workers = max(1, int(range_workers))
         self._lock = threading.Lock()
@@ -2370,6 +2373,7 @@ def run_server(cfg_path: str) -> None:
         allow_loopback_peer=bool(cfg.get("allow_loopback_peer", False)),
         allow_insecure_origin=bool(cfg.get("allow_insecure_origin", False)),
         allow_private_origin=bool(cfg.get("allow_private_origin", False)),
+        range_threshold_bytes=int(cfg.get("range_threshold_bytes") or DEFAULT_RANGE_THRESHOLD),
         range_chunk_bytes=int(cfg.get("range_chunk_bytes") or DEFAULT_RANGE_CHUNK),
         range_workers=int(cfg.get("range_workers") or DEFAULT_RANGE_WORKERS),
     )
