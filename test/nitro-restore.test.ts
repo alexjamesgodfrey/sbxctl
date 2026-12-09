@@ -2432,4 +2432,277 @@ print("LY_OK")
       }
     },
   )
+
+  test.skipIf(!hasPython)(
+    "layer.py drains >64 KiB tar stderr without deadlock, preserves tail errors, and excludes security.selinux across layer.py and launch.sh",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sbx-selinux-drain-"))
+      try {
+        const launchSrc = readFileSync(LAUNCH_SH, "utf8")
+        expect(launchSrc).toContain("_SBX_TAR_XATTRS=(--xattrs --xattrs-include='*' --xattrs-exclude='security.selinux')")
+
+        // Fake tar emitting ~150 KiB of stderr (> 64 KiB pipe capacity) to test draining & tail preservation cross-platform.
+        const fakeBin = join(dir, "fake-bin")
+        mkdirSync(fakeBin, { recursive: true })
+        const fakeTar = join(fakeBin, "tar")
+        writeFileSync(
+          fakeTar,
+          `#!/usr/bin/env python3
+import os, sys
+if "--version" in sys.argv[1:]:
+    print("tar (GNU tar) 1.34")
+    sys.exit(0)
+while sys.stdin.buffer.read(65536):
+    pass
+line = b"tar: setxattrat: Cannot set 'security.selinux' extended attribute for file 'x': Operation not permitted\\n"
+for _ in range(1600):
+    sys.stderr.buffer.write(line)
+rc = int(os.environ.get("FAKE_TAR_RC", "0"))
+if rc != 0:
+    sys.stderr.buffer.write(b"tar: FATAL_END_MARKER: Error is not recoverable: exiting now\\n")
+sys.stderr.buffer.flush()
+sys.exit(rc)
+`,
+        )
+        chmodSync(fakeTar, 0o755)
+
+        const smallArchiveB64 = makeArchive({ "a.txt": "ok\n" }).toString("base64")
+        const outFakeOk = join(dir, "out-fake-ok")
+        const outFakeErr = join(dir, "out-fake-err")
+        const pyTest = `
+import base64, importlib.util, io, os, threading
+
+spec = importlib.util.spec_from_file_location("sbx_layer", ${JSON.stringify(LAYER_PY)})
+layer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(layer)
+
+# 1. _tar_xattr_args includes --xattrs-exclude=security.selinux on Linux and GNU tar
+layer._TAR_XATTR_ARGS = None
+assert layer._tar_xattr_args() == ["--xattrs", "--xattrs-include=*", "--xattrs-exclude=security.selinux"], layer._TAR_XATTR_ARGS
+
+# 2. _drain_stream keeps exact bytes <= limit, and preserves head + tail when > limit (including small-limit first-chunk overflow)
+small_buf = bytearray()
+layer._drain_stream(io.BytesIO(b"hello world"), small_buf, limit=64)
+assert bytes(small_buf) == b"hello world"
+
+r_fd, w_fd = os.pipe()
+big_payload = (b"HEAD_PREFIX:" + b"W" * 131072 + b":FINAL_FATAL_TAIL_ERROR\\n")
+def writer():
+    with os.fdopen(w_fd, "wb") as wf:
+        for i in range(0, len(big_payload), 4096):
+            wf.write(big_payload[i:i+4096])
+t = threading.Thread(target=writer)
+t.start()
+big_buf = bytearray()
+with os.fdopen(r_fd, "rb") as rf:
+    layer._drain_stream(rf, big_buf, limit=1024)
+t.join(timeout=5)
+assert not t.is_alive()
+assert len(big_buf) == 1024, len(big_buf)
+assert big_buf.startswith(b"HEAD_PREFIX:")
+assert b"...[stderr truncated]..." in big_buf
+assert big_buf.endswith(b":FINAL_FATAL_TAIL_ERROR\\n"), bytes(big_buf[-64:])
+
+# 3. _copy_xattrs skips security.selinux while copying other xattrs
+copied = {}
+orig_list, orig_get, orig_set = os.listxattr, os.getxattr, os.setxattr
+try:
+    os.listxattr = lambda p, follow_symlinks=False: ["security.selinux", "trusted.overlay.opaque", "user.keep"]
+    os.getxattr = lambda p, k, follow_symlinks=False: b"val-" + k.encode()
+    os.setxattr = lambda p, k, v, follow_symlinks=False: copied.__setitem__(k, v)
+    layer._copy_xattrs("/src", "/dst")
+finally:
+    os.listxattr, os.getxattr, os.setxattr = orig_list, orig_get, orig_set
+assert "security.selinux" not in copied
+assert copied == {"trusted.overlay.opaque": b"val-trusted.overlay.opaque", "user.keep": b"val-user.keep"}
+
+# 4. _start_extract_pipeline + _finish_extract_pipeline with >150 KiB stderr from fake tar (exit 0)
+archive_bytes = base64.b64decode(${JSON.stringify(smallArchiveB64)})
+pipe = layer._start_extract_pipeline(${JSON.stringify(COMP)}, ${JSON.stringify(outFakeOk)})
+pipe.decomp.stdin.write(archive_bytes)
+layer._finish_extract_pipeline("ok-many-warnings", pipe)
+
+# 5. Same >150 KiB stderr with non-zero exit preserves the trailing fatal line in RuntimeError
+os.environ["FAKE_TAR_RC"] = "2"
+pipe_err = layer._start_extract_pipeline(${JSON.stringify(COMP)}, ${JSON.stringify(outFakeErr)})
+pipe_err.decomp.stdin.write(archive_bytes)
+try:
+    layer._finish_extract_pipeline("err-after-warnings", pipe_err)
+    raise AssertionError("expected RuntimeError")
+except RuntimeError as e:
+    msg = str(e)
+    assert "exit 2" in msg, msg
+    assert "FATAL_END_MARKER" in msg, msg
+`
+        const fakeRes = await runCmd("python3", ["-c", pyTest], {
+          env: { ...(process.env as Record<string, string>), PATH: `${fakeBin}:${process.env.PATH ?? ""}` },
+        })
+        expect(fakeRes.stderr).toBe("")
+        expect(fakeRes.status).toBe(0)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test.skipIf(!hasPython || process.platform !== "linux")(
+    "real GNU tar restore-url and launch.sh _sbx_tar_extract / archive creation exclude security.selinux and survive >64 KiB xattr warnings",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sbx-real-selinux-"))
+      const heavyTarPath = join(dir, "heavy.tar.comp")
+      const selinuxOnlyTarPath = join(dir, "selinux.tar")
+      const metaOut = join(dir, "xattr-support.json")
+
+      const genPy = `
+import io, json, os, subprocess, sys, tarfile
+
+# Probe user.* xattr support on tmpdir
+probe = sys.argv[4]
+user_xattr_ok = False
+try:
+    with open(probe, "wb") as f:
+        f.write(b"p")
+    os.setxattr(probe, "user.probe", b"1")
+    user_xattr_ok = os.getxattr(probe, "user.probe") == b"1"
+except OSError:
+    user_xattr_ok = False
+with open(sys.argv[3], "w") as f:
+    json.dump({"user_xattr_ok": user_xattr_ok}, f)
+
+# Build heavy PAX archive (~900 files with com.apple.quarantine -> >64 KiB GNU tar stderr on Linux, plus security.selinux)
+raw_heavy = io.BytesIO()
+with tarfile.open(fileobj=raw_heavy, mode="w", format=tarfile.PAX_FORMAT) as tf:
+    payload = b"ok\\n"
+    for i in range(900):
+        ti = tarfile.TarInfo(f"f{i:04d}")
+        ti.size = len(payload)
+        ti.mode = 0o644
+        hdrs = {
+            "SCHILY.xattr.com.apple.quarantine": "0083;1234;Safari;",
+            "SCHILY.xattr.security.selinux": "system_u:object_r:container_file_t:s0:c1,c2",
+        }
+        if i == 0:
+            hdrs["SCHILY.xattr.user.keep"] = "yes"
+        ti.pax_headers = hdrs
+        tf.addfile(ti, io.BytesIO(payload))
+
+comp_cmd = ["zstd", "-T0", "-1", "-c"] if ${JSON.stringify(COMP)} == "zstd" else ["gzip", "-1", "-c"]
+comp_res = subprocess.run(comp_cmd, input=raw_heavy.getvalue(), capture_output=True, check=True)
+with open(sys.argv[1], "wb") as f:
+    f.write(comp_res.stdout)
+
+# Build selinux-only PAX archive to verify launch.sh _sbx_tar_extract emits zero warnings
+with tarfile.open(sys.argv[2], mode="w", format=tarfile.PAX_FORMAT) as tf:
+    for i in range(10):
+        ti = tarfile.TarInfo(f"s{i:02d}")
+        ti.size = 3
+        ti.mode = 0o644
+        hdrs = {"SCHILY.xattr.security.selinux": "system_u:object_r:container_file_t:s0:c1,c2"}
+        if i == 0:
+            hdrs["SCHILY.xattr.user.keep"] = "yes"
+        ti.pax_headers = hdrs
+        tf.addfile(ti, io.BytesIO(b"hi\\n"))
+`
+      const genRes = await runCmd("python3", ["-c", genPy, heavyTarPath, selinuxOnlyTarPath, metaOut, join(dir, "probe")])
+      expect(genRes.status).toBe(0)
+      const { user_xattr_ok: userXattrOk } = JSON.parse(readFileSync(metaOut, "utf8")) as { user_xattr_ok: boolean }
+
+      const heavyBytes = readFileSync(heavyTarPath)
+      const srv = makeRangeServer(new Map([["/heavy.tar", heavyBytes]]))
+      const port = await srv.start()
+      try {
+        // 1. layer.py restore-url succeeds despite >64 KiB of EOPNOTSUPP warnings, and skips security.selinux
+        const outLayer = join(dir, "out-layer")
+        const rLayer = await runCmd("python3", [
+          LAYER_PY,
+          "restore-url",
+          "--url",
+          `http://127.0.0.1:${port}/heavy.tar`,
+          "--compression",
+          COMP,
+          "--target-dir",
+          outLayer,
+          "--size-bytes",
+          String(heavyBytes.length),
+          "--range-threshold-bytes",
+          "1024",
+          "--range-chunk-bytes",
+          "4096",
+        ])
+        expect(rLayer.status).toBe(0)
+        expect(readFileSync(join(outLayer, "f0000"), "utf8")).toBe("ok\n")
+        expect(readFileSync(join(outLayer, "f0899"), "utf8")).toBe("ok\n")
+
+        const checkXattrs = await runCmd("python3", [
+          "-c",
+          `import os, sys
+x = os.listxattr(sys.argv[1], follow_symlinks=False)
+assert "security.selinux" not in x, x
+if ${userXattrOk ? "True" : "False"}:
+    assert os.getxattr(sys.argv[1], "user.keep", follow_symlinks=False) == b"yes", x
+`,
+          join(outLayer, "f0000"),
+        ])
+        expect(checkXattrs.status).toBe(0)
+
+        // 2. launch.sh _sbx_tar_extract excludes security.selinux cleanly (zero stderr warnings)
+        const launchSrc = readFileSync(LAUNCH_SH, "utf8")
+        const tarSnippet = launchSrc.slice(launchSrc.indexOf("_SBX_TAR_XATTRS="), launchSrc.indexOf("_sbx_find_bin()"))
+        const outLaunch = join(dir, "out-launch")
+        mkdirSync(outLaunch, { recursive: true })
+        const rLaunchExtract = await runCmd(
+          "bash",
+          ["-c", `${tarSnippet}\n_sbx_tar_extract ${JSON.stringify(outLaunch)}`],
+          { stdin: readFileSync(selinuxOnlyTarPath) },
+        )
+        expect(rLaunchExtract.stderr).toBe("")
+        expect(rLaunchExtract.status).toBe(0)
+        expect(readFileSync(join(outLaunch, "s00"), "utf8")).toBe("hi\n")
+
+        const checkLaunchXattrs = await runCmd("python3", [
+          "-c",
+          `import os, sys
+x = os.listxattr(sys.argv[1], follow_symlinks=False)
+assert "security.selinux" not in x, x
+if ${userXattrOk ? "True" : "False"}:
+    assert os.getxattr(sys.argv[1], "user.keep", follow_symlinks=False) == b"yes", x
+`,
+          join(outLaunch, "s00"),
+        ])
+        expect(checkLaunchXattrs.status).toBe(0)
+
+        // 3. launch.sh tar creation flags omit security.selinux when present on source file
+        const srcDir = join(dir, "src-create")
+        mkdirSync(srcDir, { recursive: true })
+        const rCreate = await runCmd("python3", [
+          "-c",
+          `import io, os, subprocess, sys, tarfile
+src = os.path.join(sys.argv[1], "f")
+with open(src, "wb") as fp:
+    fp.write(b"snap\\n")
+if ${userXattrOk ? "True" : "False"}:
+    os.setxattr(src, "user.keep", b"yes")
+try:
+    os.setxattr(src, "security.selinux", b"system_u:object_r:container_file_t:s0\\x00")
+except OSError:
+    sys.exit(0)
+tar_cmd = sys.argv[2] + '\\ntar "\${_SBX_TAR_XATTRS[@]}" --numeric-owner -cf - -C "$1" f'
+out = subprocess.run(["bash", "-c", tar_cmd, "bash", sys.argv[1]], capture_output=True, check=True)
+with tarfile.open(fileobj=io.BytesIO(out.stdout), mode="r:") as tf:
+    pax = tf.getmembers()[0].pax_headers
+    assert "SCHILY.xattr.security.selinux" not in pax, pax
+    if ${userXattrOk ? "True" : "False"}:
+        assert pax.get("SCHILY.xattr.user.keep") == "yes", pax
+`,
+          srcDir,
+          tarSnippet,
+        ])
+        expect(rCreate.stderr).toBe("")
+        expect(rCreate.status).toBe(0)
+      } finally {
+        await srv.close()
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
 })

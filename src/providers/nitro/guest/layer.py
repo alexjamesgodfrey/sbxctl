@@ -412,12 +412,17 @@ def _remove_path(path: str) -> None:
         os.unlink(path)
 
 
+_SKIP_XATTRS = frozenset({"security.selinux"})
+
+
 def _copy_xattrs(src: str, dst: str) -> None:
     try:
         names = os.listxattr(src, follow_symlinks=False)
     except (OSError, AttributeError):
         return
     for name in names:
+        if name in _SKIP_XATTRS:
+            continue
         try:
             val = os.getxattr(src, name, follow_symlinks=False)
             os.setxattr(dst, name, val, follow_symlinks=False)
@@ -697,29 +702,59 @@ _TAR_XATTR_ARGS: list[str] | None = None
 def _tar_xattr_args() -> list[str]:
     global _TAR_XATTR_ARGS
     if _TAR_XATTR_ARGS is None:
+        args = ["--xattrs", "--xattrs-include=*", "--xattrs-exclude=security.selinux"]
         if sys.platform.startswith("linux"):
-            _TAR_XATTR_ARGS = ["--xattrs", "--xattrs-include=*"]
+            _TAR_XATTR_ARGS = args
         else:
             try:
                 out = subprocess.run(["tar", "--version"], capture_output=True, text=True, timeout=5)
-                _TAR_XATTR_ARGS = ["--xattrs", "--xattrs-include=*"] if "GNU tar" in (out.stdout + out.stderr) else []
+                _TAR_XATTR_ARGS = args if "GNU tar" in (out.stdout + out.stderr) else []
             except OSError:
                 _TAR_XATTR_ARGS = []
     return _TAR_XATTR_ARGS
 
 
 def _drain_stream(stream, buf: bytearray, limit: int = 65536) -> None:
+    marker = b"\n...[stderr truncated]...\n"
+    use_marker = limit > len(marker) + 16
+    head_limit = (limit // 4) if use_marker else 0
+    tail_limit = (limit - head_limit - len(marker)) if use_marker else max(0, limit)
+    tail = bytearray()
+    truncated = False
     try:
         while True:
             chunk = stream.read(4096)
             if not chunk:
                 break
-            rem = limit - len(buf)
-            if rem > 0:
-                buf.extend(chunk[:rem])
+            if not truncated:
+                if len(buf) + len(chunk) <= limit:
+                    buf.extend(chunk)
+                    continue
+                truncated = True
+                if head_limit > len(buf):
+                    need_head = head_limit - len(buf)
+                    buf.extend(chunk[:need_head])
+                    overflow = chunk[need_head:]
+                else:
+                    overflow = bytes(buf[head_limit:]) + chunk
+                    del buf[head_limit:]
+                if tail_limit > 0:
+                    tail.extend(overflow[-tail_limit:])
+            elif tail_limit > 0:
+                if len(chunk) >= tail_limit:
+                    tail[:] = chunk[-tail_limit:]
+                else:
+                    tail.extend(chunk)
+                    if len(tail) > tail_limit:
+                        del tail[: len(tail) - tail_limit]
     except Exception:
         pass
     finally:
+        if truncated:
+            if use_marker:
+                buf.extend(marker)
+            if tail_limit > 0:
+                buf.extend(tail)
         try:
             stream.close()
         except OSError:
