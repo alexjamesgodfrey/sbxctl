@@ -29,6 +29,7 @@ import type { Identity } from "../core/auth.ts"
 import type { Gateway, ProfileConfig } from "../core/config.ts"
 import { publishedPorts, type PublishedPort } from "../core/plugin.ts"
 import type { Sandbox } from "../core/state.ts"
+import { gatewayPort } from "../plugins/gateway/index.ts"
 
 /** The gateway's own path prefix on a sandbox host. */
 export const OWN = "/__sbx/"
@@ -457,6 +458,11 @@ export const gateway = (deps: GatewayDeps) => {
   }
 
   const ways = new Map<string, { readonly at: number; readonly way: Promise<WayIn> }>()
+  // A held way in keeps a process and a port-forward: close each when it is too old to be used.
+  const sweep = setInterval(() => {
+    for (const [key, kept] of ways) if (Date.now() - kept.at >= WAY_IN_MS) dropWay(key)
+  }, 60_000)
+  sweep.unref?.()
   const wayKey = (target: Target) => `${target.profile.name}/${target.sandbox.instanceId}/${target.port.port}`
   const wayIn = (target: Target, identity: Identity) => {
     const key = wayKey(target)
@@ -464,7 +470,7 @@ export const gateway = (deps: GatewayDeps) => {
     if (kept && Date.now() - kept.at < WAY_IN_MS) return kept.way
     if (kept) dropWay(key)
     const provider = typeof target.sandbox.plugins.core?.provider === "string" ? target.sandbox.plugins.core.provider : undefined
-    const way = deps.wayIn(target.profile, identity, { ...(provider ? { provider } : {}), instance: target.sandbox.instanceId!, port: target.port.port })
+    const way = deps.wayIn(target.profile, identity, { ...(provider ? { provider } : {}), instance: target.sandbox.instanceId!, port: gatewayPort(target.port.port) })
     way.catch(() => ways.delete(key))
     ways.set(key, { at: Date.now(), way })
     return way
@@ -613,5 +619,5 @@ export const gateway = (deps: GatewayDeps) => {
   /** Whether a host is a sandbox's, as far as the gateway last knew: without waiting for anything. */
   const claims = (host: string) => domains.some((domain) => host.endsWith(`.${domain}`))
 
-  return { handle, socket, claims, stop: () => [...ways.keys()].forEach(dropWay) }
+  return { handle, socket, claims, stop: () => (clearInterval(sweep), [...ways.keys()].forEach(dropWay)) }
 }

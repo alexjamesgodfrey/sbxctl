@@ -35,7 +35,7 @@ import {
   upstreamHeaders,
   type GatewayDeps,
 } from "../src/control/gateway.ts"
-import { forwardedPorts } from "../src/plugins/gateway/index.ts"
+import { forwardedPorts, gatewayPort } from "../src/plugins/gateway/index.ts"
 
 const DOMAIN = "sbx.example.com"
 const KEY = Buffer.alloc(32, 7)
@@ -160,7 +160,9 @@ describe("what the gateway decides by itself", () => {
   })
 
   test("the forwarder in the sandbox is told each port it serves itself", () => {
-    expect(forwardedPorts([{ port: 5733 }, { port: 8080, local: 8000 }, { port: 9000, serve: false }])).toBe("5733:5733 8080:8000")
+    expect(forwardedPorts([{ port: 5733 }, { port: 8080, local: 8000 }, { port: 9000, serve: false }])).toBe("25733:5733 28080:8000")
+    expect(gatewayPort(5733)).toBe(25733)
+    expect(gatewayPort(50000)).toBe(30000)
   })
 })
 

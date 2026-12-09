@@ -735,8 +735,9 @@ The app is shown each request as if it were opened on the sandbox's loopback (Ho
 `http://127.0.0.1:<port>`, and its redirects to there come back to the gateway's address), so a dev
 server that only takes `localhost` works as it is. The gateway's own cookies never reach the app, and a
 request that says it comes from another site, another sandbox's address among them, is refused. Inside
-the sandbox each port is also put on the sandbox's own address, which is where the provider's proxy
-arrives, and passed on to the app on loopback; a connection through it counts as use of the port.
+the sandbox each port gets a port of the gateway's own, 20000 above it (below it for the highest),
+where the provider's proxy arrives, passed on to the app on loopback: the app may listen on loopback
+or on every address at its own port, and a connection through it counts as use of the port.
 `/__sbx/enter` runs `enter` again, `/__sbx/sign-out` signs the browser out. `sbx url NAME` lists the
 gateway's addresses too. It needs a provider with connect tokens (Modal, exe.dev) or one the control
 plane can port-forward to (the nitro provider).
