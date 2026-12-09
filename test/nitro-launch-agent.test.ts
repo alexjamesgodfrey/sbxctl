@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
+import { createHash, randomBytes } from "node:crypto"
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
@@ -10,6 +11,8 @@ const REPO_ROOT = resolve(import.meta.dir, "..")
 const GUEST_DIR = join(REPO_ROOT, "src", "providers", "nitro", "guest")
 const LAUNCH_SH = join(GUEST_DIR, "launch.sh")
 const LAYER_PY = join(GUEST_DIR, "layer.py")
+const AGENT_PY = join(GUEST_DIR, "agent.py")
+const AWS_BOOT_SH = join(REPO_ROOT, "src", "plugins", "aws", "guest", "boot.sh")
 
 const hasPython = spawnSync("python3", ["--version"]).status === 0
 const hasCurl = spawnSync("curl", ["--version"]).status === 0
@@ -701,6 +704,173 @@ exit 0
       expect(envSh).not.toContain("EVIL")
       expect(envSh).not.toContain("SBX_AGENT_TOKEN_HASH")
     } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("PR #67 #3, #4 & #7: agent.py deferStart + /v1/start + /v1/abort-claim + reserveOnly/reserveToken + exec keepalive + aws boot.sh TLS check", async () => {
+    if (!hasPython) return
+    const dir = mkdtempSync(join(tmpdir(), "sbx-la-pr67-"))
+    const runDir = join(dir, "run")
+    const nitroDir = join(runDir, "sbx-nitro")
+    const snapshotDir = join(runDir, "sbx-snapshot")
+    const rootDir = join(dir, "root")
+    mkdirSync(runDir, { recursive: true })
+    mkdirSync(rootDir, { recursive: true })
+
+    const claimFifo = join(runDir, "sbx-claim-fifo")
+    expect(spawnSync("mkfifo", ["-m", "600", claimFifo]).status).toBe(0)
+    writeFileSync(join(runDir, "sbx-standby-disk-ready"), "")
+
+    const podToken = randomBytes(32).toString("hex")
+    const podTokenHash = createHash("sha256").update(podToken).digest("hex")
+    const readyFile = join(dir, "agent-ready.json")
+    const agent = spawn(
+      "python3",
+      [AGENT_PY, "--listen", "127.0.0.1", "--port", "0", "--no-chroot", "--ready-file", readyFile],
+      {
+        env: {
+          ...process.env,
+          SBX_AGENT_TOKEN_HASH: podTokenHash,
+          SBX_RUN_DIR: runDir,
+          SBX_NITRO_DIR: nitroDir,
+          SBX_SNAPSHOT_DIR: snapshotDir,
+          SBX_ROOT_DIR: rootDir,
+          POD_NAME: "warm-pr67-1",
+          SBX_AGENT_EXEC_KEEPALIVE_SECONDS: "0.1",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    )
+
+    let fifoFollower: ReturnType<typeof spawn> | null = null
+    try {
+      const readyRaw = await waitForFileContent(readyFile, 8000)
+      const { port } = JSON.parse(readyRaw) as { port: number }
+      const base = `https://127.0.0.1:${port}`
+      const auth = { authorization: `Bearer ${podToken}`, "content-type": "application/json" }
+      const tlsFetch = (path: string, init: Record<string, unknown>) =>
+        fetch(`${base}${path}`, { ...init, tls: { rejectUnauthorized: false } } as unknown as RequestInit)
+
+      // 1. deferStart: true emits S:claimed\n immediately and holds claim_fifo until /v1/start or /v1/abort-claim.
+      const claim1Res = await tlsFetch("/v1/claim?stream=1", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ deferStart: true, diskMode: "ephemeral", diskGib: 30, command: ["echo", "hi"] }),
+      })
+      expect(claim1Res.status).toBe(200)
+      const r1 = claim1Res.body!.getReader()
+      const dec = new TextDecoder()
+      let claim1Buf = ""
+      while (!claim1Buf.includes("S:claimed")) {
+        const { value, done } = await r1.read()
+        if (done) break
+        claim1Buf += dec.decode(value, { stream: true })
+      }
+      expect(claim1Buf).toContain("S:claimed\n")
+      expect(existsSync(join(runDir, "sbx-claimed"))).toBe(true)
+
+      // Abort the deferred claim -> unblocks stream and resets pod state cleanly.
+      const abortRes = await tlsFetch("/v1/abort-claim", { method: "POST", headers: auth, body: "{}" })
+      expect(abortRes.status).toBe(200)
+      while (!(await r1.read()).done) {
+        // drain
+      }
+      expect(existsSync(join(runDir, "sbx-claimed"))).toBe(false)
+
+      // 2. reserveOnly + reserveToken: rejects competing claims (409) and allows the token holder + /v1/start.
+      const reserveRes = await tlsFetch("/v1/claim", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ reserveOnly: true, reserveToken: "tok-lock-1" }),
+      })
+      expect(reserveRes.status).toBe(200)
+      expect(await reserveRes.json()).toEqual({ reserved: true })
+
+      const stealRes = await tlsFetch("/v1/claim", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ diskMode: "ephemeral", diskGib: 30, command: ["echo", "steal"] }),
+      })
+      expect(stealRes.status).toBe(409)
+
+      // Start guest FIFO consumer that echoes whether "go" arrived before /v1/start.
+      const goObservedFile = join(dir, "go-observed")
+      fifoFollower = spawn(
+        "bash",
+        [
+          "-c",
+          `IFS= read -r line < ${JSON.stringify(claimFifo)} && printf '%s\n' "$line" > ${JSON.stringify(goObservedFile)} && printf 'S:ready\n' > ${JSON.stringify(join(runDir, "sbx-boot-stream.fifo"))}`,
+        ],
+        { stdio: "ignore" },
+      )
+
+      const claim2Res = await tlsFetch("/v1/claim?stream=1", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({
+          reserveToken: "tok-lock-1",
+          deferStart: true,
+          diskMode: "ephemeral",
+          diskGib: 30,
+          command: ["echo", "ok"],
+        }),
+      })
+      expect(claim2Res.status).toBe(200)
+      const r2 = claim2Res.body!.getReader()
+      let claim2Text = ""
+      while (!claim2Text.includes("S:claimed")) {
+        const { value, done } = await r2.read()
+        if (done) break
+        claim2Text += dec.decode(value, { stream: true })
+      }
+      await Bun.sleep(60)
+      expect(existsSync(goObservedFile)).toBe(false) // FIFO MUST remain blocked until POST /v1/start!
+
+      const startRes = await tlsFetch("/v1/start", { method: "POST", headers: auth, body: "{}" })
+      expect(startRes.status).toBe(200)
+      expect(await startRes.json()).toEqual({ started: true })
+      while (true) {
+        const { value, done } = await r2.read()
+        if (value) claim2Text += dec.decode(value, { stream: true })
+        if (done) break
+      }
+      expect(claim2Text).toContain("S:claimed")
+      expect(claim2Text).toContain("S:ready")
+      expect(readFileSync(goObservedFile, "utf8").trim()).toBe("go")
+
+      // 3. Exec keepalives with SBX_AGENT_EXEC_KEEPALIVE_SECONDS=0.1 emit {"t":"k"} frames before {"t":"x"}.
+      const execRes = await tlsFetch("/v1/exec", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ cmd: ["bash", "-c", "sleep 0.35; printf done"] }),
+      })
+      expect(execRes.status).toBe(200)
+      const frames = (await execRes.text())
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as { t: string; d?: string; code?: number })
+      expect(frames.some((f) => f.t === "k")).toBe(true)
+      expect(frames.some((f) => f.t === "o" && Buffer.from(f.d ?? "", "base64").toString("utf8") === "done")).toBe(true)
+      expect(frames.at(-1)).toEqual({ t: "x", code: 0 })
+
+      // 4. aws/guest/boot.sh validates edge readiness via openssl s_client TLS cert chain (not HTTP :443 curl != 7).
+      const awsBootSrc = readFileSync(AWS_BOOT_SH, "utf8")
+      expect(awsBootSrc).toContain("openssl s_client -connect")
+      expect(awsBootSrc).toContain("BEGIN CERTIFICATE")
+      expect(awsBootSrc).toContain("edge-ca.live")
+      expect(awsBootSrc).not.toContain("curl http://$EDGE_IP:443")
+    } finally {
+      try {
+        fifoFollower?.kill("SIGKILL")
+      } catch {
+        // ignore
+      }
+      try {
+        agent.kill("SIGKILL")
+      } catch {
+        // ignore
+      }
       rmSync(dir, { recursive: true, force: true })
     }
   })

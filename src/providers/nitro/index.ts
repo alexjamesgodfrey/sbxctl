@@ -156,7 +156,13 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     kind: "provider",
     name: "nitro",
     description: config.description,
-    layer: Layer.succeed(SandboxProvider, service),
+    layer: Layer.effect(
+      SandboxProvider,
+      Effect.gen(function* () {
+        yield* Effect.addFinalizer(() => Effect.sync(() => cluster.dispose()))
+        return service
+      }),
+    ),
     // Only in a profile that may hold room ahead of time: `sbx reserve` (reserve.ts).
     ...(config.reserve > 0 ? { commands: reserveCommands(config, createReservations(config, cluster, images, transport)) } : {}),
   }

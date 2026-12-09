@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { createHash, createHmac, randomBytes } from "node:crypto"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { connect as tcpConnect } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Effect, Layer } from "effect"
@@ -21,11 +22,15 @@ import {
   signSbxAdminRequest,
 } from "../src/providers/nitro/agent-client.ts"
 import { createK8sClient } from "../src/providers/nitro/k8s.ts"
+import { AGENT_CONTROL_PORT, AgentPortForbiddenError } from "../src/providers/nitro/shared-proxies.ts"
 import {
   NitroSchedulerRegistry,
   createInProcessSchedulerClient,
+  createNitroSchedulerClient,
   projectNode,
   projectPod,
+  startNitroSchedulerServer,
+  type InformerK8sSource,
   type ProxyRestartEvent,
 } from "../src/providers/nitro/scheduler.ts"
 
@@ -937,22 +942,60 @@ describe("core integration: engine.streamBoot priority, github.admitEdgePerson, 
     let openDirectCalls = 0
     let directClosed = 0
     let returnNull = false
+    let capturedUserDataHeader: string | null = null
 
-    const makeDirectTunnel = (port: number): DirectTunnel => {
+    // Simulate in-sandbox relay WS server (relay.py:<port>) reached through DirectTunnel TCP bytes.
+    const relaySrv = Bun.serve<{ readonly port: number }>({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, bun) {
+        capturedUserDataHeader = req.headers.get("x-verified-user-data")
+        if (bun.upgrade(req, { data: { port: Number(new URL(req.url).searchParams.get("p") ?? "2222") } })) return undefined
+        return new Response("upgrade required", { status: 400 })
+      },
+      websocket: {
+        open(ws) {
+          ws.send(Buffer.from(`SSH-BANNER:${ws.data.port}\n`))
+        },
+        message(ws, msg) {
+          const txt = typeof msg === "string" ? msg : Buffer.from(msg).toString("utf8")
+          ws.send(Buffer.from(`DIRECT:${txt}`))
+        },
+      },
+    })
+    cleanups.push(() => relaySrv.stop(true))
+
+    const makeDirectTunnel = (_port: number): DirectTunnel => {
       let onDataCb: ((chunk: Uint8Array) => void) | undefined
       let onCloseCb: (() => void) | undefined
       let closed = false
-      setTimeout(() => {
-        if (!closed) onDataCb?.(Buffer.from(`SSH-BANNER:${port}\n`))
-      }, 2)
+      const pendingFromRelay: Uint8Array[] = []
+      const sock = tcpConnect({ host: "127.0.0.1", port: relaySrv.port! })
+      sock.on("data", (chunk: Buffer) => {
+        if (closed) return
+        if (onDataCb) onDataCb(new Uint8Array(chunk))
+        else pendingFromRelay.push(new Uint8Array(chunk))
+      })
+      sock.on("close", () => {
+        if (closed) return
+        closed = true
+        directClosed++
+        onCloseCb?.()
+      })
+      sock.on("error", () => {
+        if (!closed) {
+          closed = true
+          directClosed++
+          onCloseCb?.()
+        }
+      })
       return {
         send(data: Uint8Array) {
-          if (closed) return
-          const txt = Buffer.from(data).toString("utf8")
-          onDataCb?.(Buffer.from(`DIRECT:${txt}`))
+          if (!closed && !sock.destroyed) sock.write(data)
         },
         onData(cb) {
           onDataCb = cb
+          while (pendingFromRelay.length > 0 && !closed) cb(pendingFromRelay.shift()!)
         },
         onClose(cb) {
           onCloseCb = cb
@@ -961,6 +1004,7 @@ describe("core integration: engine.streamBoot priority, github.admitEdgePerson, 
           if (closed) return
           closed = true
           directClosed++
+          sock.destroy()
           onCloseCb?.()
         },
       }
@@ -977,6 +1021,7 @@ describe("core integration: engine.streamBoot priority, github.admitEdgePerson, 
       sidecarExec: () => Effect.succeed({ code: 0, stdout: "", stderr: "" }),
       openDirectTunnel: async (port) => {
         openDirectCalls++
+        if (port === AGENT_CONTROL_PORT) throw new AgentPortForbiddenError(`port ${port} is reserved for the sandbox agent control plane`)
         if (returnNull) return null
         return makeDirectTunnel(port)
       },
@@ -1060,7 +1105,7 @@ describe("core integration: engine.streamBoot priority, github.admitEdgePerson, 
     const connectRes = await fetch(`${baseUrl}/v1/connect`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ instance: "i-direct-1", port: 2222 }),
+      body: JSON.stringify({ instance: "i-direct-1", port: 2222, metadata: JSON.stringify({ from: "test-cli" }) }),
     })
     expect(connectRes.status).toBe(200)
     const connectBody = (await connectRes.json()) as { carry?: string; token?: string }
@@ -1088,8 +1133,19 @@ describe("core integration: engine.streamBoot priority, github.admitEdgePerson, 
       ws.onerror = () => reject(new Error("carry websocket failed"))
     })
     expect(wsFrames).toEqual(["SSH-BANNER:2222\n", "DIRECT:hello-direct"])
+    expect(capturedUserDataHeader).toBeTruthy()
+    expect(JSON.parse(capturedUserDataHeader!)).toMatchObject({ user: expect.any(String), from: "test-cli" })
     for (let i = 0; i < 40 && directClosed === 0; i++) await Bun.sleep(5)
     expect(directClosed).toBe(1)
+
+    // Port 19222 (AGENT_CONTROL_PORT) returns 403 directly and NEVER falls back to `_connect`!
+    const forbiddenRes = await fetch(`${baseUrl}/v1/connect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ instance: "i-direct-1", port: AGENT_CONTROL_PORT }),
+    })
+    expect(forbiddenRes.status).toBe(403)
+    expect((await forbiddenRes.json()) as { error?: string }).toMatchObject({ error: expect.stringContaining("19222") })
 
     // 2. When openDirectTunnel returns null, server.ts seamlessly falls back to `_connect` subprocess!
     returnNull = true
@@ -1400,15 +1456,284 @@ describe("PR 5 audit hardening regressions", () => {
     reg.upsertPod("c1", olderPod)
     expect(events).toEqual([])
 
-    // Removing the tracked pod allows a fresh replacement to be tracked cleanly.
+    // PR #67 #2: Removing the tracked pod marks it terminated so OnDelete replacement emits ProxyRestartEvent!
     reg.removePod("c1", "app-a-np-new")
     const freshPod = mkProxy("app-a", "app-a-np-3", "uid-3", "10.0.1.3", "2026-01-03T00:00:00Z")
     reg.upsertPod("c1", freshPod)
-    expect(events).toEqual([]) // Previous was pruned on removePod -> clean initial discovery, no spurious restart.
+    expect(events).toEqual([
+      {
+        clusterKey: "c1",
+        nodeName: "node-shared",
+        role: "node-proxy",
+        podName: "app-a-np-3",
+        podUid: "uid-3",
+        podIp: "10.0.1.3",
+      },
+    ])
+
+    // Node removal in snapshot prunes stale terminated entries so a later node-shared discovery emits no spurious restart.
+    events.length = 0
+    reg.removePod("c1", "app-a-np-3")
+    reg.updateSnapshot(
+      "c1",
+      [{ kind: "Node", metadata: { name: "node-other" }, status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "4", memory: "8Gi", pods: "50" } } }],
+      [otherAppPod],
+    )
+    const afterNodeRemoval = mkProxy("app-a", "app-a-np-4", "uid-4", "10.0.1.4", "2026-01-04T00:00:00Z")
+    reg.upsertPod("c1", afterNodeRemoval)
+    expect(events).toEqual([])
 
     reg.stop()
-    const freshPod2 = mkProxy("app-a", "app-a-np-4", "uid-4", "10.0.1.4", "2026-01-04T00:00:00Z")
+    const freshPod2 = mkProxy("app-a", "app-a-np-5", "uid-5", "10.0.1.5", "2026-01-05T00:00:00Z")
     reg.upsertPod("c1", freshPod2)
     expect(events).toEqual([]) // stop() cleared listeners!
+  })
+})
+
+describe("PR #67 review regressions", () => {
+  test("#7: AgentClient.exec ignores keepalive {t:k} frames without polluting stdout/stderr or exit code", async () => {
+    const masterKey = randomBytes(32)
+    const { podToken } = derivePodAgentToken(masterKey, "sbx", "pod-k", "nk")
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () =>
+        new Response(
+          [
+            JSON.stringify({ t: "k" }),
+            JSON.stringify({ t: "o", d: Buffer.from("hello ").toString("base64") }),
+            JSON.stringify({ t: "k" }),
+            JSON.stringify({ t: "e", d: Buffer.from("warn\n").toString("base64") }),
+            JSON.stringify({ t: "o", d: Buffer.from("world\n").toString("base64") }),
+            JSON.stringify({ t: "x", code: 0 }),
+          ].join("\n") + "\n",
+          { status: 200, headers: { "content-type": "application/x-ndjson" } },
+        ),
+    })
+    cleanups.push(() => srv.stop(true))
+
+    const client = new AgentClient({
+      gatewayHmacKey: masterKey,
+      gatewayPort: srv.port!,
+      tcpProbe: async () => true,
+    })
+    const outChunks: string[] = []
+    const errChunks: string[] = []
+    const res = await client.exec(
+      { clusterKey: "c-k", podIp: "10.77.0.9", podToken, nodeInternalIp: "127.0.0.1" },
+      { cmd: ["echo", "hello world"] },
+      { onStdout: (c) => outChunks.push(c), onStderr: (c) => errChunks.push(c) },
+    )
+    expect(res).toEqual({ exitCode: 0, stdout: "hello world\n", stderr: "warn\n", topology: "direct" })
+    expect(outChunks.join("")).toBe("hello world\n")
+    expect(errChunks.join("")).toBe("warn\n")
+  })
+
+  test("#12: invalidateTunnel clears in-flight portForwardFn and Topology B retry fails over via pickGatewayPod", async () => {
+    const masterKey = randomBytes(32)
+    const { podToken } = derivePodAgentToken(masterKey, "sbx", "pod-pf", "npf")
+
+    // Part A: invalidateTunnel while first portForwardFn is pending clears inFlight so next call opens a new tunnel.
+    let resolveFirst!: (v: { localPort: number; close?: () => void }) => void
+    let closedStale = 0
+    const pfCalls: string[] = []
+    const goodSrv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => Response.json({ ok: true, state: "ready", pod: "pod-pf" }),
+    })
+    cleanups.push(() => goodSrv.stop(true))
+
+    const clientA = new AgentClient({
+      gatewayHmacKey: masterKey,
+      tcpProbe: async () => false,
+      portForwardFn: async (pod) => {
+        pfCalls.push(pod)
+        if (pfCalls.length === 1) {
+          return new Promise<{ localPort: number; close?: () => void }>((r) => {
+            resolveFirst = r
+          })
+        }
+        return { localPort: goodSrv.port! }
+      },
+    })
+    const firstP = clientA.health({ clusterKey: "c-pf", podIp: "10.77.0.1", podToken, gatewayPodName: "gw-1" })
+    await Bun.sleep(10)
+    expect(pfCalls).toEqual(["gw-1"])
+    clientA.invalidateTunnel("c-pf")
+
+    const secondP = clientA.health({ clusterKey: "c-pf", podIp: "10.77.0.1", podToken, gatewayPodName: "gw-2" })
+    const secondRes = await secondP
+    expect(pfCalls).toEqual(["gw-1", "gw-2"])
+    expect(secondRes).toMatchObject({ ok: true, topology: "tunnel" })
+
+    // Resolving the invalidated first in-flight portForward must discard/close it and fail firstP cleanly.
+    resolveFirst({ localPort: 19999, close: () => { closedStale++ } })
+    await expect(firstP).rejects.toThrow(AgentUnavailableError)
+    expect(closedStale).toBe(1)
+
+    // Part B: Dead first gateway in Topology B triggers invalidate + pickGatewayPod failover on retry.
+    const gwPods: string[] = []
+    const pickCalls: string[] = []
+    const clientB = new AgentClient({
+      gatewayHmacKey: masterKey,
+      tcpProbe: async () => false,
+      portForwardFn: async (pod) => {
+        gwPods.push(pod)
+        // Return an unreachable port on first attempt ("gw-dead"), healthy port on failover ("gw-healthy").
+        return { localPort: pod === "gw-healthy" ? goodSrv.port! : 1 }
+      },
+      pickGatewayPod: async (ck) => {
+        pickCalls.push(ck)
+        return { podName: "gw-healthy", namespace: "sbx-system" }
+      },
+    })
+    const resB = await clientB.health({ clusterKey: "c-b", podIp: "10.77.0.2", podToken, gatewayPodName: "gw-dead" })
+    expect(resB).toMatchObject({ ok: true, topology: "tunnel" })
+    expect(pickCalls).toEqual(["c-b"])
+    expect(gwPods).toEqual(["gw-dead", "gw-healthy"])
+  })
+
+  test("#13: AgentClient.openTunnel drains pre-onData bytes after remote ws.onclose and enforces 2 MiB buffer cap", async () => {
+    const masterKey = randomBytes(32)
+    const { podToken } = derivePodAgentToken(masterKey, "sbx", "pod-tun13", "nt")
+    let scenario: "earlyClose" | "overflow" = "earlyClose"
+
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, bun) {
+        if (bun.upgrade(req)) return undefined
+        return new Response("upgrade required", { status: 400 })
+      },
+      websocket: {
+        open(ws) {
+          if (scenario === "earlyClose") {
+            ws.send(Buffer.from("buffered-banner-before-close"))
+            setTimeout(() => ws.close(1000, "done"), 5)
+          } else {
+            // Exceed MAX_PENDING_TUNNEL_BYTES (2 MiB) immediately in 512 KiB frames.
+            const chunk = Buffer.alloc(512 * 1024, 0x41)
+            for (let i = 0; i < 5; i++) ws.send(chunk)
+          }
+        },
+        message() {},
+      },
+    })
+    cleanups.push(() => srv.stop(true))
+
+    const client = new AgentClient({
+      gatewayHmacKey: masterKey,
+      gatewayPort: srv.port!,
+      tcpProbe: async () => true,
+    })
+
+    // Case 1: remote WS sends data and closes BEFORE caller registers onData(cb).
+    const tun = await client.openTunnel({ clusterKey: "c-13", podIp: "10.77.0.3", podToken, nodeInternalIp: "127.0.0.1" }, 2222)
+    let closedCount = 0
+    tun.onClose(() => {
+      closedCount++
+    })
+    // Wait until remote open+send+close finishes while onData has not been registered yet.
+    for (let i = 0; i < 40; i++) await Bun.sleep(5)
+    expect(closedCount).toBe(0) // Must NOT fire onClose before pre-close bytes are drained!
+
+    const received: string[] = []
+    tun.onData((chunk) => received.push(Buffer.from(chunk).toString("utf8")))
+    expect(received.join("")).toBe("buffered-banner-before-close")
+    expect(closedCount).toBe(1)
+
+    // Case 2: overflowing >2 MiB before onData is attached closes the tunnel cleanly.
+    scenario = "overflow"
+    const tun2 = await client.openTunnel({ clusterKey: "c-13b", podIp: "10.77.0.4", podToken, nodeInternalIp: "127.0.0.1" }, 2222)
+    let closed2 = false
+    tun2.onClose(() => {
+      closed2 = true
+    })
+    for (let i = 0; i < 50 && !closed2; i++) await Bun.sleep(10)
+    expect(closed2).toBe(true)
+  })
+
+  test("#10 & #66-sys: scheduler GET /v1/proxy-pods and InformerK8sSource systemNamespace isolation", async () => {
+    const srv = startNitroSchedulerServer({ snapshotTtlMs: 30_000 })
+    cleanups.push(() => srv.stop())
+    const client = createNitroSchedulerClient(srv.url, srv.token)
+
+    srv.registry.updateSnapshot(
+      "us-west-2:eks:sbx",
+      [{ kind: "Node", metadata: { name: "n-1" }, status: { addresses: [{ type: "InternalIP", address: "10.0.1.50" }], conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "8", memory: "32Gi", pods: "110" } } }],
+      [
+        {
+          kind: "Pod",
+          metadata: { name: "sbx-np-1", namespace: "sbx-system", uid: "uid-np", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "node-proxy" } },
+          spec: { nodeName: "n-1" },
+          status: { phase: "Running", podIP: "10.77.1.10", conditions: [{ type: "Ready", status: "True" }] },
+        },
+        {
+          kind: "Pod",
+          metadata: { name: "sbx-sp-1", namespace: "sbx-system", uid: "uid-sp", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "snapshot-proxy" } },
+          spec: { nodeName: "n-1" },
+          status: { phase: "Running", podIP: "10.77.1.11", conditions: [{ type: "Ready", status: "True" }] },
+        },
+      ],
+    )
+
+    const fetched = await client.fetchProxyPods!("us-west-2:eks:sbx", "sbx")
+    expect(fetched).not.toBeNull()
+    expect(fetched!.nodeProxyByNode["n-1"]).toMatchObject({ podName: "sbx-np-1", namespace: "sbx-system", podIp: "10.77.1.10", nodeInternalIp: "10.0.1.50" })
+    expect(fetched!.snapshotProxyByNode["n-1"]).toMatchObject({ podName: "sbx-sp-1", namespace: "sbx-system", podIp: "10.77.1.11" })
+
+    // InformerK8sSource with systemNamespace lists/watches proxy pods separately without evicting primary sandbox pods!
+    const reg = new NitroSchedulerRegistry({ snapshotTtlMs: 30_000 })
+    cleanups.push(() => reg.stop())
+    const ac = new AbortController()
+    cleanups.push(() => ac.abort())
+    const src: InformerK8sSource = {
+      systemNamespace: "sbx-system",
+      list: async (kind, opts) => {
+        if (kind === "node") {
+          return {
+            items: [{ kind: "Node", metadata: { name: "n-sys" }, status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "8", memory: "32Gi", pods: "110" } } }],
+            resourceVersion: "1",
+          }
+        }
+        if (opts?.namespace === "sbx-system") {
+          return {
+            items: [
+              {
+                kind: "Pod",
+                metadata: { name: "sys-np", namespace: "sbx-system", uid: "u-sys-np", resourceVersion: "2", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "node-proxy" } },
+                spec: { nodeName: "n-sys" },
+                status: { phase: "Running", podIP: "10.88.0.10", conditions: [{ type: "Ready", status: "True" }] },
+              },
+            ],
+            resourceVersion: "2",
+          }
+        }
+        return {
+          items: [
+            {
+              kind: "Pod",
+              metadata: { name: "primary-sbx", namespace: "sbx", uid: "u-sbx", resourceVersion: "3", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "sandbox" } },
+              spec: { nodeName: "n-sys" },
+              status: { phase: "Running", podIP: "10.88.0.20", conditions: [{ type: "Ready", status: "True" }] },
+            },
+          ],
+          resourceVersion: "3",
+        }
+      },
+      watch: async <T>(_kind: "node" | "pod", opts: { readonly signal?: AbortSignal }): Promise<T | undefined> => {
+        await new Promise<void>((r) => {
+          if (opts.signal?.aborted) return r()
+          opts.signal?.addEventListener("abort", () => r(), { once: true })
+        })
+        return undefined
+      },
+    }
+    expect(await reg.ensureInformer("c-sys", src)).toBe(true)
+    expect(reg.getPod("c-sys", "primary-sbx")?.metadata?.namespace).toBe("sbx")
+    expect(reg.getPod("c-sys", "sys-np")?.metadata?.namespace).toBe("sbx-system")
+    expect(reg.getProxyPods("c-sys", "sbx").nodeProxyByNode["n-sys"]).toMatchObject({ podName: "sys-np", namespace: "sbx-system" })
+    reg.stop()
   })
 })
