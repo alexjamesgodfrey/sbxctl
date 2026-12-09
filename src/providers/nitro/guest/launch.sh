@@ -1040,7 +1040,7 @@ _sbx_upload_part_archive() {
 }
 
 _sbx_upload_part_nydus() {
-  local nydus_py="$1" layer_py="$2" url="$3" snap_id="$4" src_upper="$5" local_keys_file="$6" toc_meta_file="$7" is_live="${8:-0}"
+  local nydus_py="$1" layer_py="$2" url="$3" snap_id="$4" src_upper="$5" local_keys_file="$6" toc_meta_file="$7" is_live="${8:-0}" allow_warn="${9:-1}"
   [ -n "$nydus_py" ] && [ -f "$nydus_py" ] && command -v python3 >/dev/null 2>&1 || {
     echo "sbx: nydus.py missing for nydus snapshot pack" >&2
     return 1
@@ -1056,14 +1056,34 @@ _sbx_upload_part_nydus() {
   local -a toc_args=()
   [ -n "$toc_meta_file" ] && toc_args=(--toc-meta-file "$toc_meta_file")
   local -a pack_args=(--src "$src_upper" --exclude-throwaway --nydus-image "$ni_bin")
-  [ "$is_live" = "1" ] && pack_args+=(--live)
+  { [ "$is_live" = "1" ] || [ "$allow_warn" = "1" ]; } && pack_args+=(--live)
   [ -n "$toc_meta_file" ] && pack_args+=(--meta-out "$toc_meta_file")
 
   local pack_parent="${TMPDIR:-/tmp}"
   [ -d "$DISK" ] && [ -w "$DISK" ] && pack_parent="$DISK"
-  local tmp_nydus=""
+  local tmp_nydus="" pack_err_file=""
   tmp_nydus=$(mktemp "${pack_parent}/.sbx-pack-$$.XXXXXX") || return 1
-  if ! _sbx_run_bg "$is_live" python3 "$nydus_py" pack "${pack_args[@]}" -o "$tmp_nydus" >/dev/null; then
+  pack_err_file=$(mktemp "${TMPDIR:-/tmp}/sbx-nydus-pack-err.XXXXXX" 2>/dev/null || true)
+  if [ -n "$pack_err_file" ]; then
+    if ! _sbx_run_bg "$is_live" python3 "$nydus_py" pack "${pack_args[@]}" -o "$tmp_nydus" >/dev/null 2>"$pack_err_file"; then
+      local pack_err_tail=""
+      if [ -s "$pack_err_file" ]; then
+        cat "$pack_err_file" >&2
+        pack_err_tail=$(awk 'NF { line = $0 } END { print line }' "$pack_err_file" 2>/dev/null || true)
+      fi
+      rm -f "$tmp_nydus" "$pack_err_file" 2>/dev/null || true
+      if [ -n "$pack_err_tail" ]; then
+        echo "sbx: snapshot nydus pack failed (${pack_err_tail})" >&2
+      else
+        echo "sbx: snapshot nydus pack failed" >&2
+      fi
+      return 1
+    fi
+    if [ -s "$pack_err_file" ]; then
+      grep -E '^sbx-timing:' "$pack_err_file" >&2 || true
+    fi
+    rm -f "$pack_err_file" 2>/dev/null || true
+  elif ! _sbx_run_bg "$is_live" python3 "$nydus_py" pack "${pack_args[@]}" -o "$tmp_nydus" >/dev/null; then
     rm -f "$tmp_nydus" 2>/dev/null || true
     echo "sbx: snapshot nydus pack failed" >&2
     return 1
@@ -1270,7 +1290,7 @@ _sbx_upload_snapshot() {
   t_step=$(_sbx_now_ms)
   local upper_upload_ok=0
   if [ "$upper_fmt" = "nydus" ]; then
-    _sbx_upload_part_nydus "$nydus_py" "$layer_py" "$url" "$snap_id" "$upper_src/upper" "$local_keys_file" "$toc_meta_file" "$is_live" && upper_upload_ok=1
+    _sbx_upload_part_nydus "$nydus_py" "$layer_py" "$url" "$snap_id" "$upper_src/upper" "$local_keys_file" "$toc_meta_file" "$is_live" "$allow_upper_warn" && upper_upload_ok=1
   else
     _sbx_upload_part_archive "$layer_py" "$url" "$snap_id" "$comp" upper "$upper_src" "$local_keys_file" "$is_live" "$allow_upper_warn" ${excludes[@]+"${excludes[@]}"} && upper_upload_ok=1
   fi

@@ -688,6 +688,9 @@ def _build_tiered_tar_filelist(src_real: str, exclude_throwaway: bool) -> list[s
                     small_files.append(rel)
                 else:
                     large_files.append(rel)
+            elif stat.S_ISSOCK(st.st_mode):
+                # UNIX domain sockets cannot be packed into RAFS/tar archives cleanly.
+                continue
             else:
                 meta_entries.append(rel)
 

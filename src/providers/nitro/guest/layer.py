@@ -2443,6 +2443,17 @@ def _read_toc_size_from_meta(meta_path: str) -> int | None:
     return None
 
 
+def _assert_nydus_upload_key(snap_format: str, obj: dict[str, object]) -> None:
+    """Fail fast before uploading bytes if an older snapshot-proxy ignored format=nydus."""
+    if snap_format != "nydus":
+        return
+    key = obj.get("key")
+    if isinstance(key, str) and not key.endswith(".nydus"):
+        raise RuntimeError(
+            f"snapshot-proxy does not support format=nydus (returned key={key!r}); update snapshot-proxy or use snapshot_format=tar"
+        )
+
+
 def upload_stream(
     url: str,
     token_file: str,
@@ -2484,6 +2495,7 @@ def upload_stream(
         if loc_status in (403, 409, 410):
             raise RuntimeError(f"POST /presign/upload/local returned HTTP {loc_status}: {loc}")
         if loc_status == 200 and isinstance(loc.get("cachePutUrl"), str) and isinstance(loc.get("key"), str):
+            _assert_nydus_upload_key(snap_format, loc)
             cache_put_url = str(loc["cachePutUrl"])
             data_key = str(loc["key"])
             content_type = str(loc.get("contentType") or ("application/zstd" if compression == "zstd" else "application/gzip"))
@@ -2581,6 +2593,11 @@ def upload_stream(
             return {"mode": "proxy", "sizeBytes": total_bytes, "parts": 1}
         if status != 200 or not isinstance(init.get("url"), str):
             raise RuntimeError(f"POST /presign/upload/init returned HTTP {status}: {init}")
+        try:
+            _assert_nydus_upload_key(snap_format, init)
+        except RuntimeError:
+            _abort_part_best_effort(url, token, snap_id, part)
+            raise
 
         s3_url = str(init["url"])
         content_type = str(
@@ -2663,6 +2680,11 @@ def upload_stream(
         return {"mode": "proxy", "sizeBytes": total_bytes, "parts": 0}
     if status != 200 or not isinstance(init.get("partUrls"), dict):
         raise RuntimeError(f"POST /presign/upload/init (multipart) returned HTTP {status}: {init}")
+    try:
+        _assert_nydus_upload_key(snap_format, init)
+    except RuntimeError:
+        _abort_part_best_effort(url, token, snap_id, part)
+        raise
 
     eff_part_size = int(init.get("partSizeBytes") or part_size_bytes)
     if eff_part_size != part_size_bytes:

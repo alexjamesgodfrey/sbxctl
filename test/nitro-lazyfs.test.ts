@@ -3075,4 +3075,151 @@ open(os.path.join(ovl, "replaced/new.txt"), "w").write("opaque-new\\n")
       expect(xaCheck.status).toBe(0)
     })
   }
+
+  test("nydus.py skips UNIX sockets, launch.sh passes --live for sleep allow_warn=1 and surfaces pack stderr, and layer.py rejects legacy .tar.zst upload keys", async () => {
+    if (!hasPython) return
+    const work = mkTmpDir("sbx-nydus-sleep-guard-")
+    const src = join(work, "src")
+    mkdirSync(src, { recursive: true })
+    writeFileSync(join(src, "keep.txt"), "ok\n")
+
+    // 1. nydus.py _build_tiered_tar_filelist skips UNIX domain sockets (and cmd_pack ignores them cleanly on Linux).
+    const sockCheck = spawnSync(
+      "python3",
+      [
+        "-c",
+        `import importlib.util, os, socket, sys
+spec = importlib.util.spec_from_file_location("nydus", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock_path = os.path.join(sys.argv[2], "live.sock")
+sock.bind(sock_path)
+try:
+    paths = m._build_tiered_tar_filelist(sys.argv[2], True)
+    assert "./live.sock" not in paths, f"unexpected socket in {paths}"
+    assert "./keep.txt" in paths, f"missing keep.txt in {paths}"
+finally:
+    sock.close()
+`,
+        NYDUS_PY,
+        src,
+      ],
+      { encoding: "utf8" },
+    )
+    if (sockCheck.status !== 0) {
+      throw new Error(`sockCheck failed (${sockCheck.status}):\n${sockCheck.stderr}\n${sockCheck.stdout}`)
+    }
+
+    // 2. launch.sh _sbx_upload_part_nydus forwards --live when is_live=0, allow_warn=1 and preserves trailing pack error detail.
+    const fakeNydusImage = join(work, "nydus-image")
+    writeFileSync(fakeNydusImage, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    const fakeNydusPy = join(work, "fake_nydus.py")
+    writeFileSync(
+      fakeNydusPy,
+      `import os, sys
+if os.environ.get("FAKE_NYDUS_FAIL") == "1":
+    sys.stderr.write("first noise\\ntar stream failed (2): ./vanished: No such file\\n")
+    sys.exit(1)
+out_idx = sys.argv.index("-o") + 1
+open(sys.argv[out_idx], "wb").write(b"fake-nydus")
+open(os.environ["ARGS_OUT"], "w").write(" ".join(sys.argv[1:]))
+sys.stderr.write("sbx-timing: phase=nydus_pack size=10 toc=1 boot=1 prefix=/ ms=1\\n")
+`,
+    )
+    const fakeLayerPy = join(work, "fake_layer.py")
+    writeFileSync(fakeLayerPy, "import sys\nopen(sys.argv[1] + '.ran', 'w').write('ok') if False else None\n")
+    const tokFile = join(work, "tok")
+    mkdirSync(join(work, "snap"), { recursive: true })
+    writeFileSync(join(work, "snap", "token"), "t")
+    writeFileSync(tokFile, "t")
+    const argsOut = join(work, "pack-args.txt")
+    const diskDir = join(work, "disk")
+    mkdirSync(diskDir, { recursive: true })
+
+    const okRes = spawnSync(
+      "bash",
+      [
+        "-c",
+        `SBX_LAUNCH_LIB_ONLY=1 source "${LAUNCH_SH}"
+DISK="${diskDir}"
+RUN_DIR="${work}"
+NITRO_DIR="${work}"
+SNAPSHOT_DIR="${join(work, "snap")}"
+_sbx_find_nydus_image() { echo "${fakeNydusImage}"; }
+_sbx_upload_part_nydus "${fakeNydusPy}" "${fakeLayerPy}" "http://127.0.0.1:9" "s1" "${src}" "" "" "0" "1"`,
+      ],
+      { env: { ...process.env, ARGS_OUT: argsOut }, encoding: "utf8" },
+    )
+    expect(okRes.status).toBe(0)
+    expect(readFileSync(argsOut, "utf8")).toContain("--live")
+    expect(okRes.stderr).toContain("sbx-timing: phase=nydus_pack")
+
+    const failRes = spawnSync(
+      "bash",
+      [
+        "-c",
+        `SBX_LAUNCH_LIB_ONLY=1 source "${LAUNCH_SH}"
+DISK="${diskDir}"
+RUN_DIR="${work}"
+NITRO_DIR="${work}"
+SNAPSHOT_DIR="${join(work, "snap")}"
+_sbx_find_nydus_image() { echo "${fakeNydusImage}"; }
+_sbx_upload_part_nydus "${fakeNydusPy}" "${fakeLayerPy}" "http://127.0.0.1:9" "s1" "${src}" "" "" "0" "1"`,
+      ],
+      { env: { ...process.env, ARGS_OUT: argsOut, FAKE_NYDUS_FAIL: "1" }, encoding: "utf8" },
+    )
+    expect(failRes.status).not.toBe(0)
+    expect(failRes.stderr).toContain("sbx: snapshot nydus pack failed (tar stream failed (2): ./vanished: No such file)")
+
+    // 3. layer.py upload --format nydus rejects legacy snapshot-proxy returning a .tar.zst key before PUTting bytes.
+    let cachePutHits = 0
+    let mockPort = 0
+    const mockProxy = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (req) => {
+        const u = new URL(req.url)
+        if (u.pathname === "/presign/upload/local") {
+          return Response.json({
+            cachePutUrl: `http://127.0.0.1:${mockPort}/cache-put`,
+            key: "snapshots/s1.tar.zst",
+            contentType: "application/zstd",
+          })
+        }
+        if (u.pathname === "/cache-put") {
+          cachePutHits++
+          return new Response("ok", { status: 200 })
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+    mockPort = mockProxy.port ?? 0
+    cleanups.push(() => mockProxy.stop(true))
+    const blobFile = join(work, "sample.nydus")
+    writeFileSync(blobFile, Buffer.alloc(1024, 0x41))
+    const upRes = await runCmd(
+      "python3",
+      [
+        LAYER_PY,
+        "upload",
+        "--url",
+        `http://127.0.0.1:${mockPort}`,
+        "--token-file",
+        tokFile,
+        "--id",
+        "s1",
+        "--compression",
+        "zstd",
+        "--part",
+        "upper",
+        "--format",
+        "nydus",
+      ],
+      { stdin: readFileSync(blobFile), timeoutMs: 5_000 },
+    )
+    expect(upRes.status).not.toBe(0)
+    expect(upRes.stderr).toContain("snapshot-proxy does not support format=nydus")
+    expect(cachePutHits).toBe(0)
+  })
 })
