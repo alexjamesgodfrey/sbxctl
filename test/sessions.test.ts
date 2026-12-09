@@ -19,6 +19,7 @@ import { claude } from "../src/plugins/claude/index.ts"
 import { codex } from "../src/plugins/codex/index.ts"
 import { opencode } from "../src/plugins/opencode/index.ts"
 import { sessions } from "../src/plugins/sessions/index.ts"
+import { knowledgeSessions } from "../src/sessions/stores.ts"
 import { t3 } from "../src/plugins/t3/index.ts"
 
 const TMP = mkdtempSync(join(tmpdir(), "sbx-sessions-test-"))
@@ -274,11 +275,11 @@ describe("a knowledge store that is a Modal Volume", () => {
   test("works end-to-end with the sessions plugin", async () => {
     const vol = fakeModalVolume()
     const store = modalVolumeStore({ volume: "sbx-knowledge", profile: "acme" }, { cpClient: vol.cpClient, fetch: vol.fetch, dir: dir() })
-    const plugin = sessions({ store, person: async () => "ana-gh" })
+    const plugin = sessions({ stores: () => [knowledgeSessions(store)], person: async () => "ana-gh" })
     const box = sandbox({ claude: [{ id: "m1", title: "Modal volume test", updatedAt: "2026-12-05T10:00:00Z", transcript: "## User\n\nhello modal\n" }] })
     await plugin.beforeSleep!(box.ctx(), box.instance)
     const listed = JSON.parse(await command(plugin, "sessions ls", [], { json: true }))
-    expect(listed.store).toBe("Modal volume sbx-knowledge (acme/dev)")
+    expect(listed.store).toBe("knowledge")
     expect(listed.sessions.map((s: { id: string }) => s.id)).toEqual(["m1"])
     expect(await command(plugin, "sessions show", ["m1"])).toBe("## User\n\nhello modal\n")
   })
@@ -299,7 +300,7 @@ const sandbox = (out: Record<string, object[] | null>, restore: Record<string, s
         const lines = out[harness]
         return lines === null ? { code: 1, stdout: "", stderr: "python3: not found" } : { code: 0, stdout: lines!.map((l) => JSON.stringify(l)).join("\n") + "\nnot json\n", stderr: "" }
       }
-      asked[command.split(" ")[0] === "restore" ? command : command.includes("receive.py") ? "handed" : "written"] = command.includes("cat >") ? { command, text: options?.stdin } : JSON.parse(options?.stdin ?? "{}")
+      asked[command.split(" ")[0] === "restore" ? command : command.includes("sessions receive") ? "handed" : "written"] = command.includes("cat >") ? { command, text: options?.stdin } : JSON.parse(options?.stdin ?? "{}")
       return { code: 0, stdout: command.startsWith("restore ") ? `${restore[command.replace("restore ", "")]}\n` : "1\n", stderr: "" }
     },
   } as unknown as Instance
@@ -314,13 +315,13 @@ const command = async (plugin: SandboxPlugin, name: string, positionals: string[
   const log = console.log
   console.log = (...args: unknown[]) => void printed.push(args.join(" "))
   try {
-    await plugin.commands!.find((c) => c.name === name)!.run({ say: (m: string) => printed.push(m), open } as unknown as CommandContext, { values, positionals })
+    await plugin.commands!.find((c) => c.name === name)!.run({ profile: { name: "work" }, say: (m: string) => printed.push(m), open } as unknown as CommandContext, { values, positionals })
   } finally {
     console.log = log
   }
   return printed.join("\n")
 }
-const made = (store = localStore({ path: dir() }), inSandbox = true) => ({ store, plugin: sessions({ store, person: async () => "ana-gh", inSandbox }) })
+const made = (store = localStore({ path: dir() }), inSandbox = true) => ({ store, plugin: sessions({ stores: () => [knowledgeSessions(store)], person: async () => "ana-gh", inSandbox }) })
 
 describe("the sessions plugin", () => {
   test("stores what each harness has, under the repo and the person, and asks only for what is new", async () => {
@@ -334,7 +335,7 @@ describe("the sessions plugin", () => {
     expect(box.said).toEqual(["sessions: stored 2 from api (claude 1, t3 1)"])
     const at = "v1/repos/acme/app/people/ana-gh/sessions/items/api"
     const entries = await readIndex(store, "acme/app", "ana-gh", "sessions", "api")
-    expect(entries).toEqual([
+    expect(entries).toMatchObject([
       {
         v: 1, folder: "sessions", id: "s1", repo: "acme/app", person: "ana-gh", source: "api", title: "Fix the login bug", createdAt: "2026-12-01T09:00:00Z", updatedAt: "2026-12-01T10:00:00Z",
         bodyKey: `${at}/claude/s1/transcript.md`,
@@ -386,7 +387,7 @@ describe("the sessions plugin", () => {
     expect(fresh.asked.claude).toBeUndefined()
     const handed = fresh.asked.handed as { files: Record<string, string> }
     expect(Object.keys(handed.files).sort()).toEqual(["ana-gh/api/claude/aaa-1.md", "bo/web/codex/bbb-2.md", "index.jsonl"])
-    expect(handed.files["index.jsonl"]!.trim().split("\n").map((l) => JSON.parse(l))).toEqual([
+    expect(handed.files["index.jsonl"]!.trim().split("\n").map((l) => JSON.parse(l))).toMatchObject([
       { id: "bbb-2", title: "Dark mode", harness: "codex", sandbox: "web", person: "bo", updatedAt: "2026-12-02T10:00:00Z", file: "bo/web/codex/bbb-2.md" },
       { id: "aaa-1", title: "Login bug", harness: "claude", sandbox: "api", person: "ana-gh", updatedAt: "2026-12-01T10:00:00Z", file: "ana-gh/api/claude/aaa-1.md" },
     ])
@@ -402,7 +403,7 @@ describe("the sessions plugin", () => {
     // The agents get an MCP server over those files, unless nothing is put in sandboxes.
     const reg = registry()
     plugin.register!({ registry: reg } as unknown as ProfileContext)
-    expect(reg.mcpServers).toEqual([{ name: "sessions", command: "python3", args: ["/run/sbx/sessions/mcp.py"] }])
+    expect(reg.mcpServers).toEqual([{ name: "sessions", command: "/usr/local/bin/sbx", args: ["mcp"] }])
     const none = registry()
     made(store, false).plugin.register!({ registry: none } as unknown as ProfileContext)
     expect(none.mcpServers).toEqual([])
@@ -418,7 +419,7 @@ describe("the sessions plugin", () => {
     expect((await allEntries(store, "sessions", "acme/app")).map((e) => e.id)).toEqual(["aaa-1"])
 
     const listed = JSON.parse(await command(plugin, "sessions ls", [], { json: true }))
-    expect(listed.sessions).toEqual([
+    expect(listed.sessions).toMatchObject([
       { id: "bbb-2", title: "Dark mode", harness: "codex", sandbox: "web", person: "bo", repo: "acme/site", updatedAt: "2026-12-02T10:00:00Z", branch: "main", commit: HEAD },
       { id: "aaa-1", title: "Login bug", harness: "claude", sandbox: "api", person: "ana-gh", repo: "acme/app", updatedAt: "2026-12-01T10:00:00Z", branch: "main", commit: HEAD },
     ])
@@ -429,12 +430,12 @@ describe("the sessions plugin", () => {
     expect(await command(plugin, "sessions ls", [], { sandbox: "nowhere" })).toBe("no sessions")
 
     const found = JSON.parse(await command(plugin, "sessions search", ["typeerror", "LOGIN"], { json: true }))
-    expect(found.sessions.map((s: { id: string }) => s.id)).toEqual(["aaa-1"])
-    expect(found.sessions[0].snippet).toContain("throws a TypeError on submit")
-    expect(JSON.parse(await command(plugin, "sessions search", ["toggle"], { json: true, repo: "acme/app" })).sessions).toEqual([])
+    expect(found.results.map((s: { id: string }) => s.id)).toEqual(["aaa-1"])
+    expect(found.results[0].snippet).toContain("throws a TypeError on submit")
+    expect(JSON.parse(await command(plugin, "sessions search", ["toggle"], { json: true, repo: "acme/app" })).results).toEqual([])
 
     expect(await command(plugin, "sessions show", ["bbb"])).toBe("## User\n\nadd a dark mode toggle\n")
-    expect(JSON.parse(await command(plugin, "sessions show", ["aaa-1"], { json: true })).transcript).toContain("TypeError")
+    expect(JSON.parse(await command(plugin, "sessions show", ["aaa-1"], { json: true })).session.transcript).toContain("TypeError")
     expect(command(plugin, "sessions show", ["zzz"])).rejects.toThrow("no stored session zzz")
     expect(command(plugin, "sessions search")).rejects.toThrow("say what to look for")
   })
@@ -444,7 +445,7 @@ describe("the sessions plugin", () => {
     expect(command(plugin, "sessions sync", ["api"])).rejects.toThrow("api is asleep")
     const box = sandbox({ t3: [{ id: "t1", updatedAt: "2026-12-01T10:00:00Z", transcript: "hi" }] })
     const out = JSON.parse(await command(plugin, "sessions sync", ["api"], { json: true }, async () => ({ ctx: box.ctx(), instance: box.instance })))
-    expect(out).toEqual({ sandbox: "api", store: store.description, stored: { t3: 1 }, handedOver: 1 })
+    expect(out).toEqual({ sandbox: "api", stores: ["knowledge"], stored: { t3: 1 }, failed: {}, handedOver: 1 })
   })
 
   test("restore: a harness that can take a session back is given its own record; any other gets the transcript as a file", async () => {
@@ -564,18 +565,19 @@ describe("the harnesses say where their sessions are", () => {
   })
 })
 
-describe.skipIf(!hasPython)("inside a sandbox", () => {
-  const files = (sessions({ store: localStore({ path: dir() }) }).guest!({} as never) as GuestContribution).files!
-  const script = (name: string) => files.find((f) => f.path === `/run/sbx/sessions/${name}`)!.content
+describe("inside a sandbox without a control plane: its own sbx reads what it was handed", () => {
   const at = dir()
-  const env = { PATH: process.env.PATH ?? "", SBX_SESSIONS_DIR: join(at, "sessions") }
+  mkdirSync(at, { recursive: true })
+  writeFileSync(join(at, "guest.json"), JSON.stringify({ v: 1, version: "test", commit: "", profile: "work", sandbox: "api", owner: "ana", bootId: "b", repo: REPO, branch: "main", workdir: "/nowhere", api: "" }))
+  const env = { PATH: process.env.PATH ?? "", HOME: at, SBX_SESSIONS_DIR: join(at, "sessions"), SBX_GUEST_CONFIG: join(at, "guest.json"), SBX_GUEST_PARTS: join(at, "guest.d"), SBX_GUEST_TOKEN_FILE: join(at, "token") }
+  const sbx = (args: string[], input?: string) => spawnSync("bun", [join(import.meta.dir, "../src/guest/main.ts"), ...args], { input, env, encoding: "utf8" })
 
   test("what is handed over replaces what was there, and nothing lands outside", () => {
-    const give = (given: Record<string, string>) => spawnSync("python3", ["-c", script("receive.py")], { input: JSON.stringify({ files: given }), env, encoding: "utf8" })
+    const give = (given: Record<string, string>) => sbx(["sessions", "receive"], JSON.stringify({ files: given }))
     expect(give({ "old/x.md": "old", "index.jsonl": "" }).status).toBe(0)
     const index = [
-      { id: "aaa-1", title: "Login bug", harness: "claude", sandbox: "api", person: "ana", updatedAt: "2026-12-01T10:00:00Z", file: "ana/api/claude/aaa-1.md" },
-      { id: "bbb-2", title: "Dark mode", harness: "codex", sandbox: "web", person: "bo", updatedAt: "2026-12-02T10:00:00Z", file: "bo/web/codex/bbb-2.md" },
+      { id: "aaa-1", title: "Login bug", harness: "claude", sandbox: "api", person: "ana", repo: "acme/app", updatedAt: "2026-12-01T10:00:00Z", file: "ana/api/claude/aaa-1.md" },
+      { id: "bbb-2", title: "Dark mode", harness: "codex", sandbox: "web", person: "bo", repo: "acme/app", updatedAt: "2026-12-02T10:00:00Z", file: "bo/web/codex/bbb-2.md" },
     ]
     const done = give({ "ana/api/claude/aaa-1.md": "the login page throws a TypeError on submit", "bo/web/codex/bbb-2.md": "add a dark mode toggle", "../../escape.md": "no", "index.jsonl": index.map((e) => JSON.stringify(e)).join("\n") + "\n" })
     expect(done.status).toBe(0)
@@ -584,7 +586,20 @@ describe.skipIf(!hasPython)("inside a sandbox", () => {
     expect(existsSync(join(at, "escape.md"))).toBe(false)
   })
 
-  test("the MCP server answers an agent: its tools, a search, a session, and an error for what it does not know", () => {
+  test("search, ls and show read it, and say where they read from", () => {
+    const found = JSON.parse(sbx(["sessions", "search", "typeerror", "login", "--json"]).stdout)
+    expect(found.source).toContain("not the control plane")
+    expect(found.results).toEqual([expect.objectContaining({ id: "aaa-1", title: "Login bug", snippet: "the login page throws a TypeError on submit" })])
+    expect(JSON.parse(sbx(["sessions", "ls", "--person", "bo", "--json"]).stdout).sessions.map((s: { id: string }) => s.id)).toEqual(["bbb-2"])
+    expect(JSON.parse(sbx(["sessions", "show", "bbb", "--json"]).stdout).session).toMatchObject({ id: "bbb-2", transcript: "add a dark mode toggle", truncated: false })
+    // Pushing needs a control plane; an option it does not know is refused.
+    const push = sbx(["sessions", "push"])
+    expect(push.status).toBe(1)
+    expect(push.stderr).toContain("sbx: this sandbox's profile does not keep sessions")
+    expect(sbx(["sessions", "ls", "--nope"]).status).toBe(2)
+  })
+
+  test("the MCP server is the same commands: its tools, a search, a session, and an error for what it does not know", () => {
     const ask = [
       { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } },
       { jsonrpc: "2.0", method: "notifications/initialized" },
@@ -593,13 +608,13 @@ describe.skipIf(!hasPython)("inside a sandbox", () => {
       { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "read_session", arguments: { id: "bbb" } } },
       { jsonrpc: "2.0", id: 5, method: "resources/list" },
     ]
-    const done = spawnSync("python3", ["-c", script("mcp.py")], { input: ask.map((a) => JSON.stringify(a)).join("\n") + "\n", env, encoding: "utf8" })
+    const done = sbx(["mcp"], ask.map((a) => JSON.stringify(a)).join("\n") + "\n")
     const replies = done.stdout.trim().split("\n").map((l) => JSON.parse(l))
     expect(replies.map((r) => r.id)).toEqual([1, 2, 3, 4, 5])
     expect(replies[0].result).toMatchObject({ protocolVersion: "2025-06-18", serverInfo: { name: "sbx-sessions" } })
-    expect(replies[1].result.tools.map((t: { name: string }) => t.name)).toEqual(["search_sessions", "read_session"])
-    expect(JSON.parse(replies[2].result.content[0].text)).toEqual([{ id: "aaa-1", title: "Login bug", harness: "claude", sandbox: "api", person: "ana", updatedAt: "2026-12-01T10:00:00Z", snippet: "the login page throws a TypeError on submit" }])
-    expect(JSON.parse(replies[3].result.content[0].text)).toMatchObject({ id: "bbb-2", transcript: "add a dark mode toggle", truncated: false })
+    expect(replies[1].result.tools.map((t: { name: string }) => t.name)).toEqual(["search_sessions", "list_sessions", "read_session"])
+    expect(JSON.parse(replies[2].result.content[0].text).results).toEqual([expect.objectContaining({ id: "aaa-1", snippet: "the login page throws a TypeError on submit" })])
+    expect(JSON.parse(replies[3].result.content[0].text).session).toMatchObject({ id: "bbb-2", transcript: "add a dark mode toggle", truncated: false })
     expect(replies[4].error.code).toBe(-32601)
   })
 })

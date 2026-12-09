@@ -1,0 +1,377 @@
+/**
+ * Where a profile's sessions are kept: a list of stores (`[sessions] stores`), each of which
+ * takes every session, and the first that has an index of its own answers searches.
+ *
+ *   "knowledge"  the profile's knowledge store (core/knowledge.ts): a directory, an S3 bucket, a
+ *                Modal Volume. Transcripts and each harness's own record (for `sbx sessions
+ *                restore`), in a layout any of them holds. Searched by reading every transcript.
+ *   "sql"        a database with a full-text index (sessions/sql.ts): PostgreSQL, or SQLite.
+ *
+ * Both ways sessions come in end in `put` here: the sbx that puts a sandbox to sleep or wakes it
+ * (plugins/sessions, on the control plane for a shared profile), and the sandbox's own daemon,
+ * through the control plane (`sbx sessions ingest`). A session that comes twice is skipped where
+ * a store can tell (the same updatedAt, the same text), and written again where it cannot,
+ * which changes nothing.
+ */
+import { allEntries, indexKey, itemPrefix, part, readIndex, repoKey, NO_REPO, writeIndex, type Entry, type KnowledgeStore } from "../core/knowledge.ts"
+import { normalizeRepoKey, openSessionSearchStore, type SessionSearchStore } from "./sql.ts"
+
+const FOLDER = "sessions"
+/** A transcript longer than this is cut, in every store. */
+export const MAX_TRANSCRIPT_CHARS = 2_000_000
+
+/** One session as a harness's exporter printed it (core/knowledge.ts, SessionSource). */
+export interface IncomingSession {
+  readonly harness: string
+  readonly id: string
+  readonly title: string
+  readonly updatedAt: string
+  readonly createdAt?: string | null
+  readonly cwd?: string | null
+  readonly transcript: string
+  /** The harness's own record, for a harness that can take a session back. */
+  readonly native?: string | null
+}
+
+/** Whose sessions, from where: the sandbox they came from. */
+export interface Target {
+  readonly profile: string
+  readonly sandbox: string
+  /** The person who made the sandbox, by the name the stores know them by. */
+  readonly person: string
+  /** "owner/name", or "_none/_none". */
+  readonly repo: string
+  readonly branch?: string | null
+  readonly commit?: string | null
+}
+
+export interface SessionSummary {
+  readonly id: string
+  readonly title: string
+  readonly harness: string
+  readonly sandbox: string
+  readonly person: string
+  readonly repo: string
+  readonly profile: string
+  readonly branch: string | null
+  readonly commit: string | null
+  readonly cwd: string | null
+  readonly createdAt: string | null
+  readonly updatedAt: string
+  /** How long its transcript is, when the store knows. */
+  readonly chars: number | null
+}
+
+export interface SessionHit extends SessionSummary {
+  readonly snippet: string
+  readonly score: number
+}
+
+export interface SessionFull extends SessionSummary {
+  readonly transcript: string
+  readonly truncated: boolean
+}
+
+export interface Filter {
+  readonly profile: string
+  readonly repo?: string
+  readonly person?: string
+  readonly sandbox?: string
+  readonly harness?: string
+  readonly branch?: string
+  readonly since?: string
+  readonly until?: string
+  readonly limit?: number
+  readonly offset?: number
+}
+
+export type Found = { readonly kind: "found"; readonly session: SessionFull } | { readonly kind: "not_found" } | { readonly kind: "ambiguous"; readonly matches: ReadonlyArray<SessionSummary> }
+
+export interface SessionStore {
+  readonly name: "knowledge" | "sql"
+  readonly description: string
+  /** Whether it has an index of its own (and so answers searches before one that reads every transcript). */
+  readonly indexed: boolean
+  /** What it has of one sandbox: harness -> id -> updatedAt. */
+  readonly known: (target: Target) => Promise<Record<string, Record<string, string>>>
+  readonly put: (target: Target, sessions: ReadonlyArray<IncomingSession>) => Promise<{ readonly stored: number; readonly skipped: number }>
+  readonly list: (filter: Filter) => Promise<{ readonly total: number; readonly sessions: ReadonlyArray<SessionSummary> }>
+  readonly search: (query: string, filter: Filter) => Promise<{ readonly total: number; readonly results: ReadonlyArray<SessionHit> }>
+  readonly get: (filter: Filter, id: string, maxChars?: number) => Promise<Found>
+  /** The harness's own record of a session, where the store keeps one. */
+  readonly native?: (session: SessionSummary) => Promise<string | null>
+  readonly close: () => Promise<void>
+}
+
+const DEFAULT_LIMIT = 20
+/** Comparable, as the exporters print them: second precision has no ".000". */
+export const sameTime = (when: string) => {
+  const ms = Date.parse(when)
+  return Number.isFinite(ms) ? new Date(ms).toISOString().replace(".000Z", "Z") : when
+}
+
+// ---------------------------------------------------------------- the knowledge store
+
+/**
+ * The knowledge store's layout: one index per (repo, person, sandbox), transcripts beside it.
+ * Not scoped by profile: a knowledge store holds what every profile that uses it put there.
+ */
+export const knowledgeSessions = (store: KnowledgeStore): SessionStore => {
+  const summary = (e: Entry): SessionSummary => ({
+    id: e.id,
+    title: e.title,
+    harness: e.extra?.harness ?? "",
+    sandbox: e.source,
+    person: e.person,
+    repo: e.repo,
+    profile: e.extra?.profile ?? "",
+    branch: e.extra?.branch ?? null,
+    commit: e.extra?.commit ?? null,
+    cwd: e.extra?.cwd ?? null,
+    createdAt: e.createdAt ?? null,
+    updatedAt: e.updatedAt,
+    chars: e.extra?.chars ? Number(e.extra.chars) : null,
+  })
+  const chosen = async (filter: Filter) => {
+    const repo = filter.repo ? normalizeRepoKey(filter.repo) : undefined
+    const since = filter.since ? Date.parse(filter.since) : undefined
+    const until = filter.until ? Date.parse(filter.until) : undefined
+    return (await allEntries(store, FOLDER, repo)).filter(
+      (e) =>
+        (!filter.person || e.person === filter.person) &&
+        (!filter.sandbox || e.source === filter.sandbox) &&
+        (!filter.harness || e.extra?.harness === filter.harness.toLowerCase()) &&
+        (!filter.branch || e.extra?.branch === filter.branch) &&
+        (since === undefined || Date.parse(e.updatedAt) >= since) &&
+        (until === undefined || Date.parse(e.updatedAt) <= until),
+    )
+  }
+  const page = <A>(all: ReadonlyArray<A>, filter: Filter) => all.slice(filter.offset ?? 0, (filter.offset ?? 0) + (filter.limit ?? DEFAULT_LIMIT))
+  const entryOf = async (filter: Filter, id: string) => {
+    const all = (await chosen({ ...filter, limit: undefined, offset: undefined })).filter((e) => e.id === id || e.id.startsWith(id))
+    const exact = all.filter((e) => e.id === id)
+    return exact.length ? exact : all
+  }
+  return {
+    name: "knowledge",
+    description: store.description,
+    indexed: false,
+    known: async (target) => {
+      const out: Record<string, Record<string, string>> = {}
+      for (const e of await readIndex(store, target.repo, target.person, FOLDER, target.sandbox)) (out[e.extra?.harness ?? ""] ??= {})[e.id] = e.updatedAt
+      return out
+    },
+    put: async (target, sessions) => {
+      const before = await readIndex(store, target.repo, target.person, FOLDER, target.sandbox)
+      const entries = new Map(before.map((e) => [`${e.extra?.harness}/${e.id}`, e]))
+      const writes: Array<readonly [string, string]> = []
+      let skipped = 0
+      for (const s of sessions) {
+        const had = entries.get(`${s.harness}/${s.id}`)
+        if (had && sameTime(had.updatedAt) === sameTime(s.updatedAt) && had.extra?.chars === String(s.transcript.length)) {
+          skipped++
+          continue
+        }
+        const at = `${itemPrefix(target.repo, target.person, FOLDER, target.sandbox)}${part(s.harness)}/${part(s.id)}`
+        const entry: Entry = {
+          v: 1,
+          folder: FOLDER,
+          id: s.id,
+          repo: target.repo,
+          person: target.person,
+          source: target.sandbox,
+          title: s.title.replace(/\s+/g, " ").trim().slice(0, 200) || s.id,
+          ...(s.createdAt ? { createdAt: s.createdAt } : {}),
+          updatedAt: s.updatedAt,
+          bodyKey: `${at}/transcript.md`,
+          extra: {
+            harness: s.harness,
+            profile: target.profile,
+            chars: String(s.transcript.length),
+            ...(target.branch ? { branch: target.branch } : {}),
+            ...(target.commit ? { commit: target.commit } : {}),
+            ...(s.cwd ? { cwd: s.cwd } : {}),
+            ...(s.native ? { nativeKey: `${at}/native` } : {}),
+          },
+        }
+        writes.push([entry.bodyKey, s.transcript])
+        if (s.native) writes.push([`${at}/native`, s.native])
+        entries.set(`${s.harness}/${s.id}`, entry)
+      }
+      // A few at a time: a store over a network should neither wait for each nor be flooded.
+      for (let i = 0; i < writes.length; i += 6) await Promise.all(writes.slice(i, i + 6).map(([key, body]) => store.put(key, body)))
+      // The index is written last: an entry never points at a transcript that isn't there yet.
+      if (writes.length) await writeIndex(store, target.repo, target.person, FOLDER, target.sandbox, [...entries.values()])
+      return { stored: sessions.length - skipped, skipped }
+    },
+    list: async (filter) => {
+      const all = await chosen(filter)
+      return { total: all.length, sessions: page(all, filter).map(summary) }
+    },
+    search: async (query, filter) => {
+      const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+      const found: SessionHit[] = []
+      for (const e of await chosen(filter)) {
+        const body = (await store.get(e.bodyKey)) ?? ""
+        const all = `${e.title}\n${body}`.toLowerCase()
+        if (!words.every((w) => all.includes(w))) continue
+        const hit = body.toLowerCase().indexOf(words[0]!)
+        found.push({ ...summary(e), snippet: hit >= 0 ? body.slice(Math.max(0, hit - 80), hit + 160).replace(/\s+/g, " ").trim() : "", score: words.reduce((n, w) => n + all.split(w).length - 1, 0) })
+      }
+      return { total: found.length, results: page(found, filter) }
+    },
+    get: async (filter, id, maxChars) => {
+      const found = await entryOf(filter, id)
+      if (!found.length) return { kind: "not_found" }
+      if (found.length > 1) return { kind: "ambiguous", matches: found.slice(0, 20).map(summary) }
+      const e = found[0]!
+      const body = (await store.get(e.bodyKey)) ?? ""
+      const cut = maxChars !== undefined && body.length > maxChars
+      return { kind: "found", session: { ...summary(e), chars: body.length, transcript: cut ? body.slice(0, maxChars) : body, truncated: cut } }
+    },
+    native: async (session) => {
+      const e = (await readIndex(store, session.repo, session.person, FOLDER, session.sandbox)).find((one) => one.id === session.id && (one.extra?.harness ?? "") === session.harness)
+      return e?.extra?.nativeKey ? store.get(e.extra.nativeKey) : null
+    },
+    close: async () => {},
+  }
+}
+
+// ---------------------------------------------------------------- a database with an index
+
+export const sqlSessions = (options: { readonly url?: string; readonly stateDir?: string } = {}): SessionStore => {
+  let db: SessionSearchStore | undefined
+  const open = () => (db ??= openSessionSearchStore(options))
+  const summary = (s: { profile: string; sandbox: string; owner: string; repo: string; branch: string | null; commit: string | null; harness: string; id: string; title: string; cwd: string | null; createdAt: string | null; updatedAt: string; transcriptChars: number }): SessionSummary => ({
+    id: s.id,
+    title: s.title,
+    harness: s.harness,
+    sandbox: s.sandbox,
+    person: s.owner,
+    repo: s.repo,
+    profile: s.profile,
+    branch: s.branch,
+    commit: s.commit,
+    cwd: s.cwd,
+    createdAt: s.createdAt,
+    updatedAt: s.updatedAt,
+    chars: s.transcriptChars,
+  })
+  const sqlFilter = (filter: Filter) => ({ ...filter, ...(filter.person ? { person: filter.person } : {}) })
+  return {
+    name: "sql",
+    get description() {
+      return open().description
+    },
+    indexed: true,
+    known: async (target) => {
+      const raw = await open().known(target.profile, target.sandbox)
+      return Object.fromEntries(Object.entries(raw).map(([harness, ids]) => [harness, Object.fromEntries(Object.entries(ids).map(([id, at]) => [id, sameTime(at)]))]))
+    },
+    put: async (target, sessions) => {
+      let stored = 0
+      let skipped = 0
+      // The database takes a hundred at a time.
+      for (let i = 0; i < sessions.length; i += 100) {
+        const batch = sessions.slice(i, i + 100)
+        const done = await open().ingest(
+          { profile: target.profile, sandbox: target.sandbox, owner: target.person },
+          {
+            repo: target.repo,
+            branch: target.branch ?? null,
+            commit: target.commit ?? null,
+            sessions: batch.map((s) => ({
+              harness: s.harness.toLowerCase(),
+              id: s.id.slice(0, 200),
+              title: (s.title.replace(/\s+/g, " ").trim() || s.id).slice(0, 300),
+              transcript: s.transcript.slice(0, MAX_TRANSCRIPT_CHARS),
+              cwd: s.cwd ? s.cwd.slice(0, 500) : null,
+              createdAt: s.createdAt && Number.isFinite(Date.parse(s.createdAt)) ? new Date(s.createdAt).toISOString() : null,
+              updatedAt: Number.isFinite(Date.parse(s.updatedAt)) ? new Date(s.updatedAt).toISOString() : new Date().toISOString(),
+              branch: target.branch ?? null,
+              commit: target.commit ?? null,
+            })),
+          },
+        )
+        stored += done.ingested
+        skipped += done.skipped
+      }
+      return { stored, skipped }
+    },
+    list: async (filter) => {
+      const done = await open().list(sqlFilter(filter))
+      return { total: done.total, sessions: done.sessions.map(summary) }
+    },
+    search: async (query, filter) => {
+      const done = await open().search({ ...sqlFilter(filter), q: query })
+      // Plain text: the database marks the words it matched, which reads as noise to people and agents alike.
+      return { total: done.total, results: done.results.map((hit) => ({ ...summary(hit), snippet: hit.snippet.replace(/<<|>>/g, ""), score: hit.score })) }
+    },
+    get: async (filter, id, maxChars) => {
+      const got = await open().get(filter.profile, id, { ...(filter.sandbox ? { sandbox: filter.sandbox } : {}), ...(filter.harness ? { harness: filter.harness } : {}), ...(maxChars !== undefined ? { maxChars } : {}) })
+      if (got.kind === "not_found") return got
+      if (got.kind === "ambiguous") return { kind: "ambiguous", matches: got.matches.map(summary) }
+      return { kind: "found", session: { ...summary(got.session), transcript: got.session.transcript, truncated: got.session.truncated } }
+    },
+    close: async () => {
+      await db?.close()
+    },
+  }
+}
+
+// ---------------------------------------------------------------- the list of them
+
+export const STORE_NAMES = ["knowledge", "sql"] as const
+
+/** Every store takes every session; the first with an index of its own answers the rest. */
+export interface SessionStores {
+  readonly stores: ReadonlyArray<SessionStore>
+  /** What the stores have of a sandbox, as one map: a session counts as kept only where every store has it, as new. */
+  readonly known: (target: Target) => Promise<Record<string, Record<string, string>>>
+  /** Into every store. A store that fails is said, and the others still take them. */
+  readonly put: (target: Target, sessions: ReadonlyArray<IncomingSession>) => Promise<{ readonly stored: Record<string, number>; readonly skipped: Record<string, number>; readonly failed: Record<string, string> }>
+  /** The store that answers searches, listings and reads. */
+  readonly reader: SessionStore
+  readonly close: () => Promise<void>
+}
+
+export const sessionStores = (stores: ReadonlyArray<SessionStore>): SessionStores => {
+  if (!stores.length) throw new Error("[sessions] stores is empty: name at least one (\"knowledge\", \"sql\")")
+  return {
+    stores,
+    known: async (target) => {
+      const maps = await Promise.all(stores.map((store) => store.known(target).catch(() => ({}) as Record<string, Record<string, string>>)))
+      const [first, ...rest] = maps
+      const out: Record<string, Record<string, string>> = {}
+      for (const [harness, ids] of Object.entries(first ?? {})) {
+        for (const [id, at] of Object.entries(ids)) {
+          if (rest.every((map) => map[harness]?.[id] !== undefined && sameTime(map[harness]![id]!) === sameTime(at))) (out[harness] ??= {})[id] = at
+        }
+      }
+      return out
+    },
+    put: async (target, sessions) => {
+      const done = await Promise.allSettled(stores.map((store) => store.put(target, sessions)))
+      const stored: Record<string, number> = {}
+      const skipped: Record<string, number> = {}
+      const failed: Record<string, string> = {}
+      done.forEach((result, i) => {
+        const name = stores[i]!.name
+        if (result.status === "fulfilled") {
+          stored[name] = result.value.stored
+          skipped[name] = result.value.skipped
+        } else failed[name] = result.reason instanceof Error ? result.reason.message : String(result.reason)
+      })
+      if (Object.keys(failed).length === stores.length) throw new Error(`no store took the sessions: ${Object.entries(failed).map(([name, why]) => `${name}: ${why}`).join("; ")}`)
+      return { stored, skipped, failed }
+    },
+    reader: stores.find((store) => store.indexed) ?? stores[0]!,
+    close: async () => {
+      await Promise.all(stores.map((store) => store.close().catch(() => {})))
+    },
+  }
+}
+
+/** The repo of a sandbox as the stores name it. */
+export const repoOf = (repo: string | null | undefined) => (repo ? repoKey(repo) : NO_REPO)
+export { indexKey }

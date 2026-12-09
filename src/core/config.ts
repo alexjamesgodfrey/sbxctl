@@ -151,6 +151,9 @@ export interface ProfileInput {
   /** True: that repo's own `.sbxctl/setup.sh` runs in the sandboxes, as it does in a profile of
    * the repo's own config that you trusted. For a repo's config used without a checkout. */
   readonly repoSetup?: boolean
+  /** Where a sandbox's own sbx reaches the control plane (`[control] sandbox_url`), when that is
+   * not `control.url`: on the control plane itself, its address as sandboxes reach it. */
+  readonly sandboxControlUrl?: string
   /** True: every wake starts from the profile's image, as a new sandbox does, and not from the
    * snapshot the last one left: for a sandbox that wakes to run the profile's start command. */
   readonly fresh?: boolean
@@ -343,6 +346,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       welcome: { enabled: welcome.enabled ?? from("welcome")?.enabled ?? true, prompt: welcome.prompt ?? from("welcome")?.prompt ?? "hello world" },
       ...(repo ? { repo } : {}),
       ...(repo && (pick("repoSetup") ?? from("repoSetup")) === true ? { repoSetup: true } : {}),
+      ...((pick("sandboxControlUrl") ?? from("sandboxControlUrl")) ? { sandboxControlUrl: (pick("sandboxControlUrl") ?? from("sandboxControlUrl"))! } : {}),
       ...((pick("fresh") ?? from("fresh")) === true ? { fresh: true } : {}),
       repos,
       repoPanes,
