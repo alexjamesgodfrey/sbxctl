@@ -21,6 +21,7 @@
  */
 import { sq } from "../../core/host.ts"
 import type { CommandContext, Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
+import { served } from "../../core/served.ts"
 import { account } from "../../core/shared.ts"
 import { MAX_TRANSCRIPT_CHARS, repoOf, sessionStores, type Filter, type IncomingSession, type SessionStore, type SessionSummary, type Target } from "../../sessions/stores.ts"
 
@@ -194,6 +195,11 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
       for (const [store, why] of Object.entries(failed)) ctx.say(`sessions: the ${store} store did not take them: ${why}`)
     })
 
+  const wake = async (ctx: SandboxContext, instance: Instance) => {
+    if (!ctx.sandbox.firstBoot) await storeNow(ctx, instance)
+    await quietly(ctx, async () => void (await handOver(ctx, instance)))
+  }
+
   const json = { json: { type: "boolean" as const, description: "print JSON" } }
   const narrow = {
     repo: { type: "string" as const, description: "only this repo's (owner/name)" },
@@ -271,9 +277,13 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
     beforeSleep: storeNow,
     // A sandbox that slept by itself was not asked first: what it had is read when it wakes.
     // Then one that reaches no control plane is handed what is stored about its repo, a new sandbox too.
+    // Where the stores are: on the control plane, which boots it, for a profile that has one
+    // (`afterBoot` runs there; `ready` never does), and on this machine for one that has none.
+    afterBoot: async (ctx, instance) => {
+      if (served()) await wake(ctx, instance)
+    },
     ready: async (ctx, instance) => {
-      if (!ctx.sandbox.firstBoot) await storeNow(ctx, instance)
-      await quietly(ctx, async () => void (await handOver(ctx, instance)))
+      if (!ctx.profile.controlUrl && !served()) await wake(ctx, instance)
     },
     commands: [
       {
