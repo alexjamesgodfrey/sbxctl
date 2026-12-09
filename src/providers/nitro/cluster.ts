@@ -140,6 +140,7 @@ export interface DirectRestoreLayer {
   readonly targetDir: string
   readonly compression: string
   readonly sizeBytes: number
+  readonly unpackedBytes?: number
   readonly cacheUrl?: string
   readonly peerUrl?: string
   readonly peerExp?: string
@@ -446,6 +447,14 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     return work
   }
 
+  // EKS Nitro Sandboxes (`isolated-sandbox`) sizes a pod's local scratch volume from
+  // `ephemeral-storage` (defaulting to 10 GiB when omitted), not `emptyDir.sizeLimit`.
+  // Add 2 GiB headroom for container writable layer and backing filesystem metadata.
+  const ephemeralDiskResources = (base: { readonly cpu: string; readonly memory: string }) => ({
+    ...base,
+    "ephemeral-storage": `${config.diskGiB + 2}Gi`,
+  })
+
   const standbyPodSpec = (opts: {
     readonly reservationId: string
     readonly slotIndex: number
@@ -463,7 +472,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
   }): KubeObject => {
     const podName = `warm-${opts.reservationId}-${opts.slotIndex}`
     const imgHash = createHash("sha256").update(opts.image).digest("hex").slice(0, 16)
-    const resources = { cpu: String(opts.cpu), memory: `${opts.memoryMiB}Mi` }
+    const resources = ephemeralDiskResources({ cpu: String(opts.cpu), memory: `${opts.memoryMiB}Mi` })
     const initContainers = (opts.initImages ?? []).map((img, idx) => ({
       name: `warm-${idx + 1}`,
       image: img,
@@ -944,6 +953,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       readonly dataKey: string
       readonly compression: string
       readonly sizeBytes: number
+      readonly unpackedBytes?: number
     }> = [],
     options?: {
       readonly targetNode?: string
@@ -957,21 +967,39 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     const basePart = restore
       ? isDelta
         ? restore.base!
-        : { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }
+        : {
+            id: restore.id,
+            dataKey: restore.dataKey,
+            compression: restore.compression,
+            sizeBytes: restore.sizeBytes,
+            ...(restore.unpackedBytes ? { unpackedBytes: restore.unpackedBytes } : {}),
+          }
       : undefined
     const deltaPart =
       restore && isDelta
-        ? { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }
+        ? {
+            id: restore.id,
+            dataKey: restore.dataKey,
+            compression: restore.compression,
+            sizeBytes: restore.sizeBytes,
+            ...(restore.unpackedBytes ? { unpackedBytes: restore.unpackedBytes } : {}),
+          }
         : undefined
     const dockerPart = restore?.dockerKey
       ? {
           dataKey: restore.dockerKey,
           compression: restore.dockerCompression ?? restore.compression,
           sizeBytes: restore.dockerSizeBytes ?? 0,
+          ...(restore.dockerUnpackedBytes ? { unpackedBytes: restore.dockerUnpackedBytes } : {}),
         }
       : undefined
 
-    const signPart = async (part: { readonly dataKey: string; readonly compression: string; readonly sizeBytes: number }) => {
+    const signPart = async (part: {
+      readonly dataKey: string
+      readonly compression: string
+      readonly sizeBytes: number
+      readonly unpackedBytes?: number
+    }) => {
       const s3Url = aws.presignS3Get ? await aws.presignS3Get(bucket, part.dataKey, ttl) : null
       const cacheUrl = blobCacheInfo ? signBlobCacheUrl(blobCacheInfo, "GET", part.dataKey, ttl) : ""
       const cacheWarmUrl = blobCacheInfo && s3Url ? signBlobCacheUrl(blobCacheInfo, "WARM", part.dataKey, ttl, s3Url) : ""
@@ -996,6 +1024,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       return {
         compression: part.compression,
         sizeBytes: part.sizeBytes,
+        ...(part.unpackedBytes ? { unpackedBytes: part.unpackedBytes } : {}),
         ...(cacheUrl ? { cacheUrl } : {}),
         ...(peerUrl ? { peerUrl, peerExp, peerSig } : {}),
         ...(s3Url ? { s3Url } : {}),
@@ -1160,6 +1189,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
               data_key: restoreBase.dataKey,
               compression: restoreBase.compression,
               size_bytes: restoreBase.sizeBytes,
+              ...(restoreBase.unpackedBytes ? { unpacked_bytes: restoreBase.unpackedBytes } : {}),
             },
             ...(restoreDelta
               ? {
@@ -1168,6 +1198,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
                     data_key: restoreDelta.dataKey,
                     compression: restoreDelta.compression,
                     size_bytes: restoreDelta.sizeBytes,
+                    ...(restoreDelta.unpackedBytes ? { unpacked_bytes: restoreDelta.unpackedBytes } : {}),
                   },
                 }
               : {}),
@@ -3004,6 +3035,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
       const resources = { cpu: String(request.cpu), memory: `${request.memoryMiB}Mi` }
       const diskMode = legacyDisk ? "ebs" : config.disk
+      const podResources = diskMode === "ephemeral" ? ephemeralDiskResources(resources) : resources
       const diskVolName = legacyDisk ? "disk" : diskMode === "ebs" ? `disk-${boot}` : "disk"
       const diskVolume = legacyDisk
         ? { name: diskVolName, persistentVolumeClaim: { claimName: legacyDisk } }
@@ -3060,7 +3092,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
                   { name: "SBX_AGENT_TOKEN_HASH", value: podTokenHash },
                 ],
                 securityContext: { privileged: true },
-                resources: { requests: resources, limits: resources },
+                resources: { requests: podResources, limits: podResources },
                 volumeMounts: [
                   { name: diskVolName, mountPath: diskMountPath },
                   { name: "runtime", mountPath: "/run/sbx-runtime", readOnly: true },
@@ -3338,7 +3370,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
               env: Object.entries(spec.env).map(([name, value]) => ({ name, value })),
               // Root in its own microVM, not on the node: what layering its filesystem over the disk and Docker need.
               securityContext: { privileged: true },
-              resources: { requests: resources, limits: resources },
+              resources: { requests: podResources, limits: podResources },
               volumeMounts: [
                 { name: diskVolName, mountPath: diskMountPath },
                 { name: "config", mountPath: "/run/sbx-nitro", readOnly: true },
@@ -3810,12 +3842,20 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         await stop(stopTarget, stopOpts)
         return { snapshot: exit.snapshot }
       }
-      // Legacy PVC-backed sandboxes from before S3 snapshotting keep their disk on exit.
+      // Legacy PVC-backed sandboxes from before S3 snapshotting keep their disk on exit,
+      // but never revert an S3-backed ephemeral/EBS pod to an abandoned legacy PVC.
       const legacyDisk = diskOf(stopTarget)
-      const claim = await get("pvc", legacyDisk)
-      if (claim?.metadata?.annotations?.[BOOTED]) {
-        await stop(stopTarget, stopOpts)
-        return { snapshot: diskSnapshotId(legacyDisk) }
+      const podVolumes = (observedPod?.spec?.volumes as ReadonlyArray<Record<string, any>> | undefined) ?? null
+      const mountedLegacyPvc = podVolumes
+        ? podVolumes.some((v) => v?.persistentVolumeClaim?.claimName === legacyDisk)
+        : !sharedProxy
+      if (mountedLegacyPvc) {
+        const claim = await get("pvc", legacyDisk)
+        const claimBoot = claim?.metadata?.annotations?.[BOOTED]
+        if (claimBoot && (podVolumes !== null || claimBoot === parsed.boot)) {
+          await stop(stopTarget, stopOpts)
+          return { snapshot: diskSnapshotId(legacyDisk) }
+        }
       }
       await stop(stopTarget, stopOpts)
       return { none: "its pod stopped without leaving a snapshot in S3" }

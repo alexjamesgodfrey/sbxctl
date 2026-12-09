@@ -34,6 +34,16 @@ import { makeMirror } from "../control/mirror.ts"
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
 /** What git itself allows at least: nothing that reads as an option, no blanks. */
 const BRANCH_RE = /^[^-\s][^\s]*$/
+/** Maximum time a booting sandbox gets to reach "ready" before boot is considered failed / stuck. */
+export const BOOT_DEADLINE_SECONDS = 600
+
+const bootOf = (kept: unknown): { readonly id: string; readonly at: number; readonly unattended?: boolean } | null => {
+  if (typeof kept !== "object" || kept === null) return null
+  const b = kept as Record<string, unknown>
+  return typeof b.id === "string" && typeof b.at === "number"
+    ? { id: b.id, at: b.at, ...(b.unattended === true ? { unattended: true } : {}) }
+    : null
+}
 const CORE_ENV = {
   GIT_TERMINAL_PROMPT: "0",
   // Egress header injection and the AWS edge present certificates from CAs in the system bundle.
@@ -287,6 +297,9 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const ownSetup = trustedRepo ? repoDirname(repoUrl(trustedRepo)) : ""
     /** The engine's own notes on a sandbox, next to the plugins' in the state database. */
     const notes = (name: string) => store.plugin(name, "core")
+    const clearBoot = (name: string) => {
+      if (notes(name).get().boot !== undefined) notes(name).set({ boot: undefined })
+    }
 
     const seen = new Set<string>()
     for (const plugin of plugins) {
@@ -765,12 +778,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         if ("snapshot" in left) {
           const older = keep(now, left.snapshot)
           store.update(sandbox.name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
+          clearBoot(sandbox.name)
           yield* prune(sandbox.name, older)
           say(`${sandbox.name} went to sleep by itself (snapshot ${left.snapshot})`)
         } else {
           const why = left.none ? ` (${left.none})` : ""
           say(`${sandbox.name}: its instance stopped without leaving a snapshot${why}; ${now.snapshotId ? "the last one is what it wakes from" : "there is none to wake from"}`)
           store.update(sandbox.name, { status: now.snapshotId ? "asleep" : "crashed", instanceId: null })
+          clearBoot(sandbox.name)
         }
         return store.get(sandbox.name)!
       })
@@ -1051,8 +1066,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 }),
           ),
         )
-        store.update(name, { instanceId: instance.id, status: "awake", wokeAt: Date.now() / 1000 })
-        notes(name).set({ resources: { cpu: settings.cpu, memory_mb: settings.memoryMiB } })
+        const wokeAt = Date.now() / 1000
+        store.update(name, { instanceId: instance.id, status: "awake", wokeAt })
+        notes(name).set({
+          resources: { cpu: settings.cpu, memory_mb: settings.memoryMiB },
+          boot: { id: instance.id, at: wokeAt, ...(options.unattended ? { unattended: true } : {}) },
+        })
+        if (options.unattended) yield* sharing.flush(name)
         const current = store.get(name)!
 
         const introOpts = { pair: options.pair || firstBoot, open: options.open ?? true }
@@ -1084,6 +1104,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         }
         dispatchEvent("created")
 
+        const bootDeadlineMs = Date.now() + BOOT_DEADLINE_SECONDS * 1000
+        const remainingBootSeconds = () => Math.max(1, Math.ceil((bootDeadlineMs - Date.now()) / 1000))
         const recordBoot = eachParallelSoft("recording the boot", (p) => (part(p) && p.afterBoot ? lift(p.id, () => p.afterBoot!(wctx(p, current, flags), handle(instance))) : undefined))
         yield* Effect.all(
           [
@@ -1105,7 +1127,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                       }
                     }
                   },
-                  { timeoutSeconds: 600 },
+                  { timeoutSeconds: remainingBootSeconds() },
                 )
                 if (last === "ready") return
                 if (last.startsWith("failed")) {
@@ -1116,10 +1138,11 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                   return yield* fail(streamed.error ?? "boot failed")
                 }
                 if (streamed.eof) {
-                  yield* waitReady(instance, 600, { last, onEvent: dispatchEvent })
+                  if (Date.now() >= bootDeadlineMs) return yield* fail("timed out waiting for the sandbox to boot")
+                  yield* waitReady(instance, remainingBootSeconds(), { last, onEvent: dispatchEvent })
                 }
               } else if (instance.bundleDelivered) {
-                yield* waitReady(instance, 600, { onEvent: dispatchEvent })
+                yield* waitReady(instance, remainingBootSeconds(), { onEvent: dispatchEvent })
               } else if (provider.supportsCompactWatch || provider.name === "modal") {
                 let uploaded = false
                 let last = ""
@@ -1138,7 +1161,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 })
                 const put = yield* instance.exec("bash -s", {
                   stdin: uploadCompact(bundle.files, { flag: `/run/sbx/go-${bootId}`, watch: true }),
-                  timeoutSeconds: 600,
+                  timeoutSeconds: remainingBootSeconds(),
                   onStdout: stream.onStdout,
                 })
                 stream.flush(put.stdout)
@@ -1148,11 +1171,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                   const log = yield* instance.exec("tail -40 /var/log/sbx-boot.log; echo ---; tail -40 /var/log/t3.log 2>/dev/null")
                   return yield* fail(`boot ${last}\n${log.stdout}`)
                 }
-                yield* waitReady(instance, 600, { last, onEvent: dispatchEvent })
+                if (Date.now() >= bootDeadlineMs) return yield* fail("timed out waiting for the sandbox to boot")
+                yield* waitReady(instance, remainingBootSeconds(), { last, onEvent: dispatchEvent })
               } else {
-                const put = yield* instance.exec("bash -s", { stdin: uploadScript(bundle.files, { flag: `/run/sbx/go-${bootId}` }) })
+                const put = yield* instance.exec("bash -s", { stdin: uploadScript(bundle.files, { flag: `/run/sbx/go-${bootId}` }), timeoutSeconds: remainingBootSeconds() })
                 if (put.code !== 0) return yield* fail(`uploading the boot files failed: ${put.stderr.slice(-400)}`)
-                yield* waitReady(instance, 600, { onEvent: dispatchEvent })
+                if (Date.now() >= bootDeadlineMs) return yield* fail("timed out waiting for the sandbox to boot")
+                yield* waitReady(instance, remainingBootSeconds(), { onEvent: dispatchEvent })
               }
             }),
             instance.awaitSidecars ?? Effect.void,
@@ -1160,18 +1185,35 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           { concurrency: "unbounded", discard: true },
         ).pipe(
           Effect.tapError(() =>
-            Effect.promise(() => Promise.allSettled(pendingEvents)).pipe(
-              Effect.andThen(recordBoot),
-              Effect.andThen(
-                Effect.sync(() =>
-                  say(
-                    `boot failed; instance ${instance.id} left running for inspection (\`sbx logs ${name}\`, \`sbx rm ${name}\`)` +
-                      // Nothing ends it by itself there, as a lifetime limit would.
-                      (provider.lifetimeLimit === false ? `; on ${provider.name} it stays up, and is paid for, until \`sbx sleep ${name}\` or \`sbx rm ${name}\`` : ""),
+            options.unattended
+              ? Effect.promise(() => Promise.allSettled(pendingEvents)).pipe(
+                  Effect.andThen(
+                    Effect.gen(function* () {
+                      yield* Effect.ignore(firstBoot ? (instance.destroy ?? instance.terminate) : instance.terminate)
+                      const latest = store.get(name)
+                      if (latest && latest.instanceId === instance.id) {
+                        store.update(name, { status: latest.snapshotId ? "asleep" : "crashed", instanceId: null })
+                        clearBoot(name)
+                        if (!provider.noExitSnapshotOnTerminate && !firstBoot) {
+                          notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), instance.id] })
+                        }
+                      }
+                      say(`boot failed; stopped instance ${instance.id}`)
+                    }),
+                  ),
+                )
+              : Effect.promise(() => Promise.allSettled(pendingEvents)).pipe(
+                  Effect.andThen(recordBoot),
+                  Effect.andThen(
+                    Effect.sync(() =>
+                      say(
+                        `boot failed; instance ${instance.id} left running for inspection (\`sbx logs ${name}\`, \`sbx rm ${name}\`)` +
+                          // Nothing ends it by itself there, as a lifetime limit would.
+                          (provider.lifetimeLimit === false ? `; on ${provider.name} it stays up, and is paid for, until \`sbx sleep ${name}\` or \`sbx rm ${name}\`` : ""),
+                      ),
+                    ),
                   ),
                 ),
-              ),
-            ),
           ),
           // Stopped while it boots (Ctrl-C): the new instance goes, and the record is as it was. A
           // sandbox's first instance is all there is of it, so it goes entirely (where stopping
@@ -1180,10 +1222,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             Effect.gen(function* () {
               yield* Effect.ignore(firstBoot ? (instance.destroy ?? instance.terminate) : instance.terminate)
               if (createdLocally && options.snapshot === undefined) store.delete(name)
-              else store.update(name, beforeWake)
+              else {
+                store.update(name, beforeWake)
+                clearBoot(name)
+              }
             }),
           ),
         )
+        clearBoot(name)
         if (pendingEvents.length) yield* Effect.promise(() => Promise.allSettled(pendingEvents))
         yield* recordBoot
         if (notes(name).get().sync === true) notes(name).set({ sync: false })
@@ -1360,6 +1406,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         const older = keep(sandbox, snapshot)
         yield* instance.terminate
         store.update(name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
+        clearBoot(name)
         if (!provider.noExitSnapshotOnTerminate) {
           notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), instance.id] })
         }
@@ -1600,6 +1647,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                         instanceId: instance.id,
                         wokeAt: Date.now() / 1000,
                       })
+                      clearBoot(name)
                       invalidateS3Link()
                       const current = store.get(name)!
                       yield* eachParallelSoft("recording the boot", (p) =>
@@ -1632,11 +1680,13 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                     notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), instance.id] })
                   }
                   store.update(name, { status: "asleep", instanceId: null, sleptAt: Date.now() / 1000 })
+                  clearBoot(name)
                 } else if (sandbox.status === "awake") {
                   if (sandbox.instanceId && !provider.noExitSnapshotOnTerminate) {
                     notes(name).set({ leftovers: [...((notes(name).get().leftovers as string[] | undefined) ?? []), sandbox.instanceId] })
                   }
                   store.update(name, { status: "asleep", instanceId: null })
+                  clearBoot(name)
                 }
                 sandbox = store.get(name)!
                 const history = [
@@ -1954,15 +2004,61 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
       : Effect.succeed(null)
 
     /**
-     * Let the plugins look at the profile's sandboxes that are awake (`watch`): what has to be
-     * read out of one before it sleeps by itself, such as how its start command ended. Part of
-     * every `sbx wake --due`, so it happens each minute wherever something acts on the schedules.
-     * One that someone else is changing is left for the next run; nothing here fails the run.
+     * If a sandbox has been booting longer than `BOOT_DEADLINE_SECONDS` without reaching "ready",
+     * stop the stuck instance and return the sandbox to "asleep" (or "crashed" if it has no
+     * snapshot) so future wakes retry instead of treating "awake" as healthy.
      */
-    const watchAwake = (only: (sandbox: Sandbox) => boolean = () => true): Effect.Effect<void, never> =>
+    const reapStuckBoot = (
+      sandbox: Sandbox,
+      now: number,
+      opts: { readonly recordError: boolean; readonly requireScheduledOrUnattended: boolean },
+    ): Effect.Effect<{ readonly sandbox: Sandbox; readonly reaped: boolean }, never> =>
       Effect.gen(function* () {
-        if (!plugins.some((p) => p.watch)) return
-        const awake = store.all().filter((s) => s.profile === profile.name && !madeElsewhere(s) && s.status === "awake" && s.instanceId && !scratchOf(s) && only(s))
+        if (sandbox.status !== "awake" || !sandbox.instanceId) return { sandbox, reaped: false }
+        const boot = bootOf(notes(sandbox.name).get().boot)
+        if (!boot || boot.id !== sandbox.instanceId || now - boot.at < BOOT_DEADLINE_SECONDS) {
+          return { sandbox, reaped: false }
+        }
+        const sched = scheduleOf(notes(sandbox.name).get().wake)
+        if (opts.requireScheduledOrUnattended && !boot.unattended && !sched) {
+          return { sandbox, reaped: false }
+        }
+        const stuckId = sandbox.instanceId
+        const inst = yield* running(sandbox).pipe(Effect.catch(() => Effect.succeed(null)))
+        if (inst) {
+          yield* Effect.ignore(sandbox.snapshotId === null ? (inst.destroy ?? inst.terminate) : inst.terminate)
+        }
+        if (!provider.noExitSnapshotOnTerminate && sandbox.snapshotId) {
+          notes(sandbox.name).set({ leftovers: [...((notes(sandbox.name).get().leftovers as string[] | undefined) ?? []), stuckId] })
+        }
+        store.update(sandbox.name, { status: sandbox.snapshotId ? "asleep" : "crashed", instanceId: null })
+        clearBoot(sandbox.name)
+        const mins = Math.max(1, Math.round((now - boot.at) / 60))
+        const reason = `boot timed out after ${mins}m without reaching ready`
+        if (opts.recordError && sched) {
+          notes(sandbox.name).set({ wake: { ...sched, last: sched.last ?? Math.floor(boot.at), error: reason } })
+        }
+        say(`${sandbox.name}: ${reason}; stopped ${stuckId}`)
+        yield* Effect.ignore(sharing.flush(sandbox.name))
+        return { sandbox: store.get(sandbox.name)!, reaped: true }
+      })
+
+    /**
+     * Let the plugins look at the profile's sandboxes that are awake (`watch`), and reap any
+     * sandbox stuck in boot past `BOOT_DEADLINE_SECONDS`. Part of every `sbx wake --due`, so it
+     * happens each minute wherever something acts on the schedules. One that someone else is
+     * changing is left for the next run; nothing here fails the run.
+     */
+    const watchAwake = (only: (sandbox: Sandbox) => boolean = () => true, now: number = Date.now() / 1000): Effect.Effect<void, never> =>
+      Effect.gen(function* () {
+        const hasWatch = plugins.some((p) => p.watch)
+        const awake = store.all().filter((s) => {
+          if (s.profile !== profile.name || madeElsewhere(s) || s.status !== "awake" || !s.instanceId || scratchOf(s) || !only(s)) return false
+          if (hasWatch) return true
+          const boot = bootOf(s.plugins.core?.boot)
+          return boot !== null && boot.id === s.instanceId && now - boot.at >= BOOT_DEADLINE_SECONDS && (boot.unattended === true || scheduleOf(s.plugins.core?.wake) !== null)
+        })
+        if (!awake.length) return
         for (const listed of awake) {
           yield* sharing
             .exclusive(
@@ -1971,10 +2067,12 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
               Effect.gen(function* () {
                 const sandbox = store.get(listed.name)
                 if (!sandbox || sandbox.status !== "awake") return
-                const instance = yield* running(sandbox)
+                const checked = yield* reapStuckBoot(sandbox, now, { recordError: true, requireScheduledOrUnattended: true })
+                if (checked.reaped || !hasWatch) return
+                const instance = yield* running(checked.sandbox)
                 if (!instance) return
-                const part = partOf(sandbox)
-                yield* eachSoft("looking at the sandbox", (p) => (part(p) && p.watch ? lift(p.id, () => p.watch!(wctx(p, sandbox), handle(instance))) : undefined))
+                const part = partOf(checked.sandbox)
+                yield* eachSoft("looking at the sandbox", (p) => (part(p) && p.watch ? lift(p.id, () => p.watch!(wctx(p, checked.sandbox), handle(instance))) : undefined))
                 yield* sharing.flush(listed.name)
               }),
               { skipIfBusy: true },
@@ -2014,7 +2112,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 if (skipped) return { sandbox: name, outcome: "skipped" } satisfies WakeOutcome
                 // Said to everyone before the wake, which takes a while and may fail.
                 yield* sharing.flush(name)
-                if (yield* running(sandbox)) return { sandbox: name, outcome: "awake" } satisfies WakeOutcome
+                const checked = yield* reapStuckBoot(sandbox, now, { recordError: false, requireScheduledOrUnattended: false })
+                if (yield* running(checked.sandbox)) return { sandbox: name, outcome: "awake" } satisfies WakeOutcome
                 const woke = yield* waking(name, { open: false, pair: false, unattended: true }).pipe(Effect.result)
                 if (woke._tag === "Success") return { sandbox: name, outcome: "woken" } satisfies WakeOutcome
                 const error = woke.failure.message.split("\n")[0]!.slice(0, 400)
@@ -2032,7 +2131,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
             say(`${name}: ${outcome.outcome === "woken" ? "woken, as scheduled" : outcome.outcome === "awake" ? "due, and awake already" : outcome.outcome === "skipped" ? "a scheduled wake was missed by more than an hour; skipped" : outcome.outcome === "busy" ? "due, but someone is changing it; looking again next time" : `its scheduled wake failed: ${outcome.error}`}`)
           }
         }
-        yield* watchAwake(only)
+        yield* watchAwake(only, now)
         if (profile.state) {
           const before = outcomes.length ? [] : ((yield* lastRun.pipe(Effect.catch(() => Effect.succeed(null))))?.recent ?? [])
           const recent = outcomes.length

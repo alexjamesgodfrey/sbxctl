@@ -654,6 +654,7 @@ def stage_rollback_payload(payload: dict, stage_dir: str) -> tuple[dict[str, str
     has_delta = False
     has_docker = False
     base_bytes = 0
+    base_unpacked_bytes = 0
     if isinstance(direct_obj, dict):
         parts_map: dict[str, dict] = {}
         for pname in ("base", "delta", "docker"):
@@ -670,9 +671,14 @@ def stage_rollback_payload(payload: dict, stage_dir: str) -> tuple[dict[str, str
         has_docker = "docker" in parts_map
         if has_base:
             base_bytes = int(parts_map["base"].get("sizeBytes") or 0)
+            base_unpacked_bytes = int(parts_map["base"].get("unpackedBytes") or 0)
         if not restore_str and parts_map:
             synth_restore = {
-                k: {"compression": str(v.get("compression") or "zstd")} for k, v in parts_map.items()
+                k: {
+                    "compression": str(v.get("compression") or "zstd"),
+                    **({"unpackedBytes": int(v["unpackedBytes"])} if int(v.get("unpackedBytes") or 0) > 0 else {}),
+                }
+                for k, v in parts_map.items()
             }
             restore_obj = synth_restore
             restore_str = json.dumps(synth_restore, separators=(",", ":"))
@@ -688,6 +694,7 @@ def stage_rollback_payload(payload: dict, stage_dir: str) -> tuple[dict[str, str
         synth_meta = {
             "has_base": has_base,
             "base_bytes": base_bytes,
+            "base_unpacked_bytes": base_unpacked_bytes,
             "has_docker": has_docker,
             "docker_digest": docker_digest,
         }

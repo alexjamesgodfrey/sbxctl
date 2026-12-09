@@ -48,6 +48,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 STREAM_CHUNK = 262_144
+EXIT_DISK_FULL = 28
 DEFAULT_PART_SIZE = 16 * 1024 * 1024
 DEFAULT_RANGE_THRESHOLD = _env_int("SBX_RANGE_THRESHOLD_BYTES", 16 * 1024 * 1024)
 DEFAULT_RANGE_CHUNK = _env_int("SBX_RANGE_CHUNK_BYTES", 8 * 1024 * 1024)
@@ -62,6 +63,10 @@ CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)\Z", re.I)
 
 
 class _RangeNotSupportedError(RuntimeError):
+    pass
+
+
+class DiskFullError(RuntimeError):
     pass
 
 
@@ -305,32 +310,81 @@ def compute_docker_digest(docker_dir: str) -> str:
 # ---------------------------------------------------------------- plan
 
 
-def measure_upper_bytes(upper_dir: str) -> int:
-    """Sum regular file bytes under upper_dir excluding throwaway paths."""
-    if not os.path.isdir(upper_dir):
+def _measure_dir_bytes(path: str, *, filter_throwaway: bool = False) -> int:
+    """Sum unique regular file bytes under path (deduplicating hardlinks by dev/ino)."""
+    if not os.path.isdir(path):
         return 0
     total = 0
-    for root, dirs, files in os.walk(upper_dir, topdown=True, followlinks=False):
-        rel_root = os.path.relpath(root, upper_dir)
+    seen_inodes: set[tuple[int, int]] = set()
+    for root, dirs, files in os.walk(path, topdown=True, followlinks=False):
+        rel_root = os.path.relpath(root, path)
         rel_prefix = "" if rel_root == "." else rel_root.replace(os.sep, "/")
-        kept_dirs: list[str] = []
-        for d in dirs:
-            rel = f"{rel_prefix}/{d}" if rel_prefix else d
-            if is_throwaway(rel) or _is_throwaway_tree(rel):
-                continue
-            kept_dirs.append(d)
-        dirs[:] = kept_dirs
+        if filter_throwaway:
+            kept_dirs: list[str] = []
+            for d in dirs:
+                rel = f"{rel_prefix}/{d}" if rel_prefix else d
+                if is_throwaway(rel) or _is_throwaway_tree(rel):
+                    continue
+                kept_dirs.append(d)
+            dirs[:] = kept_dirs
         for f in files:
-            rel = f"{rel_prefix}/{f}" if rel_prefix else f
-            if is_throwaway(rel):
-                continue
+            if filter_throwaway:
+                rel = f"{rel_prefix}/{f}" if rel_prefix else f
+                if is_throwaway(rel):
+                    continue
             try:
                 st = os.lstat(os.path.join(root, f))
             except OSError:
                 continue
             if stat.S_ISREG(st.st_mode):
+                if st.st_nlink > 1:
+                    key = (st.st_dev, st.st_ino)
+                    if key in seen_inodes:
+                        continue
+                    seen_inodes.add(key)
                 total += st.st_size
     return total
+
+
+def measure_upper_bytes(upper_dir: str) -> int:
+    """Sum regular file bytes under upper_dir excluding throwaway paths."""
+    return _measure_dir_bytes(upper_dir, filter_throwaway=True)
+
+
+def measure_dir_bytes(path: str) -> int:
+    """Sum unique regular file bytes under path."""
+    return _measure_dir_bytes(path, filter_throwaway=False)
+
+
+def _disk_available_bytes(disk: str, backing: str = "") -> int:
+    target = disk
+    while target and not os.path.exists(target):
+        parent = os.path.dirname(target)
+        if parent == target:
+            break
+        target = parent
+    st_disk = os.statvfs(target)
+    avail = st_disk.f_bavail * st_disk.f_frsize
+    eff_backing = backing or os.environ.get("SBX_DISK_BACKING_DIR", "/sbx-disk-backing")
+    if eff_backing and os.path.isdir(eff_backing):
+        try:
+            if os.stat(eff_backing).st_dev != os.stat(target).st_dev:
+                st_back = os.statvfs(eff_backing)
+                avail = min(avail, st_back.f_bavail * st_back.f_frsize)
+        except OSError:
+            pass
+    return avail
+
+
+def _check_disk_fit(disk: str, required_bytes: int, backing: str = "") -> None:
+    if required_bytes <= 0:
+        return
+    avail = _disk_available_bytes(disk, backing)
+    if required_bytes > avail:
+        raise DiskFullError(
+            f"snapshot requires {required_bytes / (1024 ** 3):.2f} GiB unpacked, "
+            f"but disk only has {avail / (1024 ** 3):.2f} GiB available (raise [nitro] disk_gib)"
+        )
 
 
 def plan_snapshot(
@@ -388,6 +442,8 @@ def plan_snapshot(
         if os.path.isdir(base_upper) and measure_upper_bytes(base_upper) > 0:
             needs_merge = True
 
+    docker_bytes = measure_dir_bytes(eff_docker) if docker_mode == "new" else 0
+
     return {
         "kind": kind,
         "reason": reason,
@@ -395,6 +451,7 @@ def plan_snapshot(
         "docker_mode": docker_mode,
         "docker_digest": docker_digest,
         "upper_bytes": upper_bytes,
+        "docker_bytes": docker_bytes,
     }
 
 
@@ -812,6 +869,10 @@ def _finish_extract_pipeline(label: str, pipe: _ExtractPipeline) -> None:
     warned_only = decomp_rc == 2 and tar_rc == 0 and all(
         b"trailing garbage ignored" in line for line in decomp_err.strip().splitlines()
     ) and bool(decomp_err.strip())
+    if tar_rc != 0:
+        tar_err_lower = tar_err.lower()
+        if b"no space left on device" in tar_err_lower or b"disk quota exceeded" in tar_err_lower:
+            raise DiskFullError(f"tar ({label}) ran out of disk space (exit {tar_rc}): {tar_err.decode(errors='replace').strip()}")
     if decomp_rc != 0 and not warned_only:
         raise RuntimeError(f"decompress ({label}) exit {decomp_rc}: {decomp_err.decode(errors='replace').strip()}")
     if tar_rc != 0:
@@ -1253,6 +1314,7 @@ def _restore_one(
     t_total = time.monotonic()
     s3_url: str | None = None
     size_bytes = 0
+    unpacked_bytes = 0
     cache_url: str | None = None
     cache_warm_url: str | None = None
     cache_missed = False
@@ -1265,6 +1327,7 @@ def _restore_one(
                 s3_url = str(info["url"])
                 eff_comp = str(info.get("compression") or compression or "zstd")
                 size_bytes = int(info.get("sizeBytes") or 0)
+                unpacked_bytes = int(info.get("unpackedBytes") or 0)
                 if isinstance(info.get("cacheUrl"), str):
                     cache_url = str(info["cacheUrl"])
                 if isinstance(info.get("cacheWarmUrl"), str):
@@ -1280,6 +1343,7 @@ def _restore_one(
             raise
         except Exception:
             s3_url = None
+        _check_disk_fit(target_dir, max(unpacked_bytes, size_bytes))
 
     # Step A: Try node-local blob cache first.
     if cache_url:
@@ -1309,6 +1373,9 @@ def _restore_one(
                 total_ms=total_ms,
             )
             return
+        except DiskFullError:
+            _clean_owned_dir(owned_dir)
+            raise
         except HttpStatusError as e:
             if e.status == 404:
                 cache_missed = True
@@ -1368,6 +1435,9 @@ def _restore_one(
                 total_ms=total_ms,
             )
             return
+        except DiskFullError:
+            _clean_owned_dir(owned_dir)
+            raise
         except HttpStatusError as e:
             _clean_owned_dir(owned_dir)
             if e.status == 404:
@@ -1450,6 +1520,13 @@ def restore_layers(
     docker_spec = spec.get("docker")
     os.makedirs(eff_upper_dir, exist_ok=True)
     os.makedirs(os.path.join(disk, "docker"), exist_ok=True)
+
+    req_bytes = sum(
+        int(p_spec.get("unpackedBytes") or 0)
+        for p_name, p_spec in (("base", base_spec), ("delta", delta_spec), ("docker", docker_spec))
+        if isinstance(p_spec, dict) and p_spec.get("compression") and p_name not in skip
+    )
+    _check_disk_fit(disk, req_bytes)
 
     tasks: list[tuple[str, str, str, str]] = []
     has_base = isinstance(base_spec, dict) and bool(base_spec.get("compression")) and "base" not in skip
@@ -1854,6 +1931,7 @@ def _normalize_direct_layers(
                     "peer_sig": peer_sig,
                     "compression": comp,
                     "size_bytes": int(entry.get("sizeBytes") or 0),
+                    "unpacked_bytes": int(entry.get("unpackedBytes") or 0),
                     "pull_through": bool(entry.get("pullThrough", pull_through or bool(peer_url))),
                 }
             )
@@ -1893,6 +1971,7 @@ def _normalize_direct_layers(
                 "peer_sig": str(entry.get("peerSig") or ""),
                 "compression": comp,
                 "size_bytes": int(entry.get("sizeBytes") or 0),
+                "unpacked_bytes": int(entry.get("unpackedBytes") or 0),
                 "pull_through": bool(entry.get("pullThrough", pull_through or bool(entry.get("peerUrl")))),
             }
         )
@@ -1977,6 +2056,10 @@ def _restore_direct_layer(
                     total_ms=total_ms,
                 )
                 restored_via_cache = True
+            except DiskFullError:
+                if clean_dir:
+                    _clean_owned_dir(clean_dir)
+                raise
             except Exception:
                 if clean_dir:
                     _clean_owned_dir(clean_dir)
@@ -2037,6 +2120,12 @@ def restore_direct_manifest(
     if phase in ("sync", "all"):
         os.makedirs(os.path.join(eff_upper_parent, "upper"), exist_ok=True)
         os.makedirs(os.path.join(disk, "docker"), exist_ok=True)
+
+    req_bytes = sum(
+        max(int(l.get("unpacked_bytes") or 0), int(l.get("size_bytes") or 0))
+        for l in selected
+    )
+    _check_disk_fit(disk, req_bytes)
 
     max_workers = max(1, min(workers, len(selected)))
     with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="direct-layer") as pool:
@@ -2703,6 +2792,15 @@ def main(argv: list[str] | None = None) -> int:
     p_merge.add_argument("--upper-dir", default="")
     p_merge.add_argument("--opaque-xattr", default="trusted.overlay.opaque")
     p_merge.add_argument("--whiteout-xattr", default="")
+    p_merge.add_argument("--bytes-file", default="")
+
+    p_fit = sub.add_parser("check-fit")
+    p_fit.add_argument("--disk", required=True)
+    p_fit.add_argument("--backing", default="")
+    p_fit.add_argument("--direct-json", default="")
+    p_fit.add_argument("--restore-json", default="")
+    p_fit.add_argument("--skip-part", action="append", default=[])
+    p_fit.add_argument("--phase", choices=("sync", "async", "all"), default="sync")
 
     p_restore = sub.add_parser("restore")
     p_restore.add_argument("--url", required=True)
@@ -2783,18 +2881,48 @@ def main(argv: list[str] | None = None) -> int:
             print(f"SBX_NEEDS_MERGE={1 if res['needs_merge'] else 0}")
             print(f"SBX_DOCKER_MODE={shlex.quote(str(res['docker_mode']))}")
             print(f"SBX_DOCKER_DIGEST={shlex.quote(str(res['docker_digest']))}")
+            print(f"SBX_UPPER_BYTES={int(res['upper_bytes'])}")
+            print(f"SBX_DOCKER_BYTES={int(res['docker_bytes'])}")
         else:
             print(json.dumps(res))
         return 0
 
     if args.cmd == "merge":
-        merge_layers(
+        out_upper = merge_layers(
             args.disk,
             args.dest,
             upper_dir=args.upper_dir or None,
             opaque_xattr=args.opaque_xattr,
             whiteout_xattr=args.whiteout_xattr,
         )
+        if args.bytes_file:
+            with open(args.bytes_file, "w", encoding="utf-8") as bf:
+                bf.write(f"{measure_upper_bytes(out_upper)}\n")
+        return 0
+
+    if args.cmd == "check-fit":
+        skip = set(args.skip_part or [])
+        req_bytes = 0
+        if args.direct_json and os.path.isfile(args.direct_json) and os.path.getsize(args.direct_json) > 0:
+            with open(args.direct_json, encoding="utf-8") as f:
+                spec = json.load(f)
+            if isinstance(spec, dict):
+                layers = _normalize_direct_layers(spec, args.disk, None)
+                req_bytes = sum(
+                    max(int(l.get("unpacked_bytes") or 0), int(l.get("size_bytes") or 0))
+                    for l in layers
+                    if (args.phase == "all" or l["phase"] == args.phase) and str(l["name"]) not in skip
+                )
+        elif args.restore_json and os.path.isfile(args.restore_json) and os.path.getsize(args.restore_json) > 0:
+            with open(args.restore_json, encoding="utf-8") as f:
+                spec = json.load(f)
+            if isinstance(spec, dict):
+                req_bytes = sum(
+                    int(p_spec.get("unpackedBytes") or 0)
+                    for p_name in ("base", "delta", "docker")
+                    if p_name not in skip and isinstance((p_spec := spec.get(p_name)), dict)
+                )
+        _check_disk_fit(args.disk, req_bytes, args.backing)
         return 0
 
     if args.cmd == "restore":
@@ -2874,4 +3002,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except DiskFullError as e:
+        print(f"sbx: {e}", file=sys.stderr, flush=True)
+        raise SystemExit(EXIT_DISK_FULL)

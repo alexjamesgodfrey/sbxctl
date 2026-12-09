@@ -1132,7 +1132,7 @@ _sbx_upload_snapshot() {
     fi
   fi
 
-  local SBX_KIND="" SBX_REBASE_REASON="" SBX_NEEDS_MERGE=0 SBX_DOCKER_MODE="" SBX_DOCKER_DIGEST=""
+  local SBX_KIND="" SBX_REBASE_REASON="" SBX_NEEDS_MERGE=0 SBX_DOCKER_MODE="" SBX_DOCKER_DIGEST="" SBX_UPPER_BYTES=0 SBX_DOCKER_BYTES=0
   local plan_out=""
   t_step=$(_sbx_now_ms)
   plan_out=$(_sbx_run_bg "$is_live" python3 "$layer_py" plan --disk "$DISK" --upper-dir "$snap_upper_dir" --docker-dir "$snap_docker_dir" --meta "${NITRO_DIR}/restore-meta.json" --shell) || {
@@ -1171,15 +1171,17 @@ _sbx_upload_snapshot() {
   local stage=""
   if [ "$SBX_NEEDS_MERGE" = "1" ]; then
     stage="$DISK/.merge-stage-$$"
-    rm -rf "$stage"
+    rm -rf "$stage" "${stage}.bytes"
     mkdir -p "$stage"
     t_step=$(_sbx_now_ms)
-    if ! _sbx_run_bg "$is_live" python3 "$layer_py" merge --disk "$DISK" --upper-dir "$snap_upper_dir" --dest "$stage"; then
-      rm -rf "$stage"
+    if ! _sbx_run_bg "$is_live" python3 "$layer_py" merge --disk "$DISK" --upper-dir "$snap_upper_dir" --dest "$stage" --bytes-file "${stage}.bytes"; then
+      rm -rf "$stage" "${stage}.bytes"
       [ -n "$cow_snap_dir" ] && _sbx_delete_local_snapshot "$cow_snap_dir"
       echo "sbx: merging base and delta failed" >&2
       return 1
     fi
+    SBX_UPPER_BYTES=$(cat "${stage}.bytes" 2>/dev/null || echo "${SBX_UPPER_BYTES:-0}")
+    rm -f "${stage}.bytes" 2>/dev/null || true
     merge_ms=$(( $(_sbx_now_ms) - t_step ))
     upper_src="$stage"
   fi
@@ -1222,7 +1224,7 @@ if keys:
 
   local commit_resp=""
   t_step=$(_sbx_now_ms)
-  if ! commit_resp=$(_sbx_http_post "${url}/commit?id=${enc_snap_id}&kind=${SBX_KIND}&docker=${SBX_DOCKER_MODE}&docker_digest=${SBX_DOCKER_DIGEST}${exit_q}" "$token" "$commit_body"); then
+  if ! commit_resp=$(_sbx_http_post "${url}/commit?id=${enc_snap_id}&kind=${SBX_KIND}&docker=${SBX_DOCKER_MODE}&docker_digest=${SBX_DOCKER_DIGEST}&unpacked_bytes=${SBX_UPPER_BYTES:-0}&docker_unpacked_bytes=${SBX_DOCKER_BYTES:-0}${exit_q}" "$token" "$commit_body"); then
     [ -n "$cow_snap_dir" ] && _sbx_delete_local_snapshot "$cow_snap_dir"
     _sbx_http_post "${url}/abort?id=${enc_snap_id}" "$token" >/dev/null 2>&1 || true
     echo "sbx: snapshot commit failed" >&2
@@ -1343,6 +1345,13 @@ _sbx_clean_dir_safe() {
   _sbx_empty_dir "$dir"
 }
 
+_sbx_disk_nearly_full() {
+  local d="$1" avail_kb=""
+  [ -n "$d" ] && [ -e "$d" ] || return 1
+  avail_kb=$(df -Pk "$d" 2>/dev/null | awk 'NR==2{print $4}')
+  [ -n "$avail_kb" ] && [ "$avail_kb" -lt 1024 ] 2>/dev/null
+}
+
 _sbx_direct_part() {
   local p="$1" c_url="$2" s_url="$3" w_url="$4" pt_url="$5" comp="$6" bytes="$7" target="$8" clean_dir="$9" layer_py="${10:-}" pull_through="${11:-0}"
   local tried_cache=0
@@ -1360,7 +1369,15 @@ _sbx_direct_part() {
 
   # Clean ONLY this part's owned directory contents on cache failure; preserve subvolumes and never touch sibling parts or live roots.
   if [ "$tried_cache" -eq 1 ]; then
+    local disk_full=0
+    if _sbx_disk_nearly_full "$target" || _sbx_disk_nearly_full "$DISK" || _sbx_disk_nearly_full "${SBX_DISK_BACKING_DIR:-/sbx-disk-backing}"; then
+      disk_full=1
+    fi
     _sbx_clean_dir_safe "$clean_dir" "$DISK"
+    if [ "$disk_full" -eq 1 ]; then
+      echo "sbx: disk full while restoring $p (raise [nitro] disk_gib)" >&2
+      return 28
+    fi
   fi
 
   if [ -n "$s_url" ]; then
@@ -1373,15 +1390,23 @@ _sbx_direct_part() {
       if [ "$pull_through" != "1" ] && [ -n "$w_url" ]; then
         lpy_args+=(--cache-warm-url "$w_url")
       fi
-      python3 "$layer_py" ${lpy_args[@]+"${lpy_args[@]}"} && return 0
-      return 1
+      local lrc=0
+      python3 "$layer_py" ${lpy_args[@]+"${lpy_args[@]}"} || lrc=$?
+      return "$lrc"
     fi
     if [ "$pull_through" != "1" ] && [ -n "$w_url" ]; then
       local warm_body
       warm_body=$(jq -cn --arg u "$s_url" '{url:$u}' 2>/dev/null || true)
       [ -n "$warm_body" ] && curl -s -X POST --connect-timeout 0.5 --max-time 2 -H "Content-Type: application/json" -d "$warm_body" "$w_url" </dev/null >/dev/null 2>&1 &
     fi
-    _sbx_stream_cache_part "$p" "$s_url" "$comp" "$bytes" "$target" "direct_s3" && return 0
+    if _sbx_stream_cache_part "$p" "$s_url" "$comp" "$bytes" "$target" "direct_s3"; then
+      return 0
+    fi
+    if _sbx_disk_nearly_full "$target" || _sbx_disk_nearly_full "$DISK" || _sbx_disk_nearly_full "${SBX_DISK_BACKING_DIR:-/sbx-disk-backing}"; then
+      _sbx_clean_dir_safe "$clean_dir" "$DISK"
+      echo "sbx: disk full while restoring $p (raise [nitro] disk_gib)" >&2
+      return 28
+    fi
   fi
   return 1
 }
@@ -1575,7 +1600,7 @@ _sbx_direct_restore() {
   mkdir -p "$upper_dir" "$disk/docker"
   [ "$has_base" = "1" ] && mkdir -p "$disk/base"
 
-  local stream_failed=0 i spid
+  local stream_failed=0 disk_full=0 i spid wrc
   local -a stream_pids=()
   for i in "${!parts[@]}"; do
     _sbx_direct_part "${parts[$i]}" "${part_cache_urls[$i]}" "${part_s3_urls[$i]}" "${part_warm_urls[$i]}" \
@@ -1584,7 +1609,12 @@ _sbx_direct_restore() {
     stream_pids+=($!)
   done
   for spid in ${stream_pids[@]+"${stream_pids[@]}"}; do
-    wait "$spid" || stream_failed=1
+    wrc=0
+    wait "$spid" || wrc=$?
+    if [ "$wrc" -ne 0 ]; then
+      stream_failed=1
+      [ "$wrc" -eq 28 ] && disk_full=1
+    fi
   done
   if [ "$stream_failed" -eq 0 ]; then
     [ "$has_base" = "1" ] && mkdir -p "$disk/base/upper"
@@ -1599,6 +1629,7 @@ _sbx_direct_restore() {
   for i in "${!parts[@]}"; do
     _sbx_clean_dir_safe "${part_clean_dirs[$i]}" "$disk"
   done
+  [ "$disk_full" -eq 1 ] && return 28
   return 1
 }
 
@@ -1840,17 +1871,21 @@ _sbx_fast_restore_cache() {
     return 0
   fi
 
-  local p c_url c_comp c_bytes target
+  local p c_url c_comp c_bytes c_unpacked target total_unpacked=0 avail_bytes=""
   local -a part_urls=() part_comps=() part_bytes=() part_targets=()
   for p in "${parts[@]}"; do
-    c_url="" c_comp="" c_bytes="0"
-    IFS='|' read -r c_url c_comp c_bytes < <(
-      jq -r '[(.cacheUrl // ""), (.compression // ""), ((.sizeBytes // 0) | tostring)] | join("|")' "${rf_tmp}/${p}.json" 2>/dev/null || true
+    c_url="" c_comp="" c_bytes="0" c_unpacked="0"
+    IFS='|' read -r c_url c_comp c_bytes c_unpacked < <(
+      jq -r '[(.cacheUrl // ""), (.compression // ""), ((.sizeBytes // 0) | tostring), (((.unpackedBytes // 0) | floor) | tostring)] | join("|")' "${rf_tmp}/${p}.json" 2>/dev/null || true
     )
     if [ -z "$c_url" ] || { [ "$c_comp" != "zstd" ] && [ "$c_comp" != "gzip" ]; }; then
       rm -rf "$rf_tmp"
       return 1
     fi
+    case "$c_unpacked" in
+      ""|*[!0-9]*) c_unpacked=0 ;;
+    esac
+    total_unpacked=$(( total_unpacked + c_unpacked ))
     target="$disk"
     [ "$p" = "base" ] && target="$disk/base"
     [ "$p" = "delta" ] && target="$upper_parent"
@@ -1859,6 +1894,20 @@ _sbx_fast_restore_cache() {
     part_bytes+=("$c_bytes")
     part_targets+=("$target")
   done
+
+  if [ "$total_unpacked" -gt 0 ]; then
+    avail_bytes=$(_sbx_min_avail_bytes "$disk" || true)
+    case "$avail_bytes" in
+      ""|*[!0-9]*|0) ;;
+      *)
+        if [ "$total_unpacked" -gt "$avail_bytes" ]; then
+          rm -rf "$rf_tmp"
+          echo "sbx: snapshot requires ${total_unpacked} bytes unpacked, but disk only has ${avail_bytes} bytes available (raise [nitro] disk_gib)" >&2
+          return 28
+        fi
+        ;;
+    esac
+  fi
 
   local i
   local -a stream_pids=()
@@ -1875,9 +1924,17 @@ _sbx_fast_restore_cache() {
   rm -rf "$rf_tmp"
 
   if [ "$stream_failed" -ne 0 ]; then
+    local disk_full=0
+    if _sbx_disk_nearly_full "$disk" || _sbx_disk_nearly_full "${SBX_DISK_BACKING_DIR:-/sbx-disk-backing}"; then
+      disk_full=1
+    fi
     [ "${SBX_SKIP_BASE_RESTORE:-0}" != "1" ] && rm -rf "$disk/base"
     _sbx_empty_dir "$upper_dir"
     [ "${SBX_SKIP_DOCKER_RESTORE:-0}" != "1" ] && _sbx_empty_dir "$disk/docker"
+    if [ "$disk_full" -eq 1 ]; then
+      echo "sbx: disk full while restoring snapshot (raise [nitro] disk_gib)" >&2
+      return 28
+    fi
     return 1
   fi
 
@@ -1885,6 +1942,96 @@ _sbx_fast_restore_cache() {
   if [ "$has_docker" != "1" ] && [ "${SBX_SKIP_DOCKER_RESTORE:-0}" != "1" ] && [ -d "$disk/base/docker" ]; then
     if [ -z "$(ls -A "$disk/docker" 2>/dev/null)" ]; then
       _sbx_move_dir_contents "$disk/base/docker" "$disk/docker"
+    fi
+  fi
+  return 0
+}
+
+_sbx_path_avail_bytes() {
+  local probe="$1" avail_kb=""
+  while [ -n "$probe" ] && [ ! -e "$probe" ]; do
+    local parent
+    parent=$(dirname "$probe")
+    [ "$parent" = "$probe" ] && break
+    probe="$parent"
+  done
+  [ -e "$probe" ] || return 1
+  avail_kb=$(df -Pk "$probe" 2>/dev/null | awk 'NR==2{print $4}')
+  case "$avail_kb" in
+    ""|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$(( avail_kb * 1024 ))"
+}
+
+_sbx_min_avail_bytes() {
+  local disk="$1" backing="${2:-${SBX_DISK_BACKING_DIR:-/sbx-disk-backing}}"
+  local avail="" back_avail=""
+  avail=$(_sbx_path_avail_bytes "$disk" || true)
+  if [ -n "$backing" ] && [ -d "$backing" ]; then
+    back_avail=$(_sbx_path_avail_bytes "$backing" || true)
+    if [ -n "$back_avail" ] && { [ -z "$avail" ] || [ "$back_avail" -lt "$avail" ]; }; then
+      avail="$back_avail"
+    fi
+  fi
+  [ -n "$avail" ] && printf '%s\n' "$avail"
+}
+
+_sbx_check_disk_fit() {
+  local disk="$1" direct_json="$2" restore_json="$3" layer_py="${4:-}"
+  local req_bytes="0" avail_bytes=""
+  if command -v jq >/dev/null 2>&1; then
+    local skip_base="${SBX_SKIP_BASE_RESTORE:-0}" skip_docker="${SBX_SKIP_DOCKER_RESTORE:-0}"
+    if [ -s "$direct_json" ]; then
+      req_bytes=$(jq -r --arg sb "$skip_base" --arg sd "$skip_docker" '
+        def skip($n): ($sb == "1" and $n == "base") or ($sd == "1" and $n == "docker");
+        def sz: ((.unpackedBytes // 0) as $u | (.sizeBytes // 0) as $s | if $u > $s then $u else $s end) | floor;
+        . as $root |
+        ([ ($root.layers // [])[] | select((.phase // "sync") == "sync") | (.name // "") ]) as $ln |
+        (
+          [
+            (["base", "delta", "docker"][] as $p |
+              select($root[$p] != null and ($ln | index($p) | not) and (skip($p) | not)) |
+              ($root[$p] | sz)),
+            (($root.layers // [])[] |
+              select((.phase // "sync") == "sync" and (skip(.name // "") | not)) | sz)
+          ] | add // 0 | floor
+        )
+      ' "$direct_json" 2>/dev/null || echo "0")
+    elif [ -s "$restore_json" ]; then
+      req_bytes=$(jq -r --arg sb "$skip_base" --arg sd "$skip_docker" '
+        def skip($n): ($sb == "1" and $n == "base") or ($sd == "1" and $n == "docker");
+        . as $root |
+        ([
+          (["base", "delta", "docker"][] as $p |
+            select($root[$p] != null and (skip($p) | not)) |
+            (($root[$p].unpackedBytes // 0) | floor))
+        ] | add // 0 | floor)
+      ' "$restore_json" 2>/dev/null || echo "0")
+    fi
+    case "$req_bytes" in
+      ""|*[!0-9]*|0) return 0 ;;
+    esac
+    avail_bytes=$(_sbx_min_avail_bytes "$disk" || true)
+    case "$avail_bytes" in
+      ""|*[!0-9]*|0) return 0 ;;
+    esac
+    if [ "$req_bytes" -gt "$avail_bytes" ]; then
+      echo "sbx: snapshot requires ${req_bytes} bytes unpacked, but disk only has ${avail_bytes} bytes available (raise [nitro] disk_gib)" >&2
+      return 28
+    fi
+    return 0
+  fi
+
+  if [ -n "$layer_py" ] && [ -f "$layer_py" ] && command -v python3 >/dev/null 2>&1; then
+    if [ -s "$direct_json" ] || [ -s "$restore_json" ]; then
+      local -a fit_args=(check-fit --disk "$disk" --backing "${SBX_DISK_BACKING_DIR:-/sbx-disk-backing}" --phase sync)
+      [ -s "$direct_json" ] && fit_args+=(--direct-json "$direct_json")
+      [ -s "$restore_json" ] && fit_args+=(--restore-json "$restore_json")
+      [ "${SBX_SKIP_BASE_RESTORE:-0}" = "1" ] && fit_args+=(--skip-part base)
+      [ "${SBX_SKIP_DOCKER_RESTORE:-0}" = "1" ] && fit_args+=(--skip-part docker)
+      local fit_rc=0
+      python3 "$layer_py" ${fit_args[@]+"${fit_args[@]}"} || fit_rc=$?
+      return "$fit_rc"
     fi
   fi
   return 0
@@ -1904,21 +2051,44 @@ _sbx_restore_layers() {
   [ "${SBX_SKIP_BASE_RESTORE:-0}" = "1" ] && lpy_common_args+=(--skip-part base)
   [ "${SBX_SKIP_DOCKER_RESTORE:-0}" = "1" ] && lpy_common_args+=(--skip-part docker)
 
+  local fit_rc=0
+  _sbx_check_disk_fit "$disk" "$direct_json" "$restore_json" "$layer_py" || fit_rc=$?
+  if [ "$fit_rc" -eq 28 ]; then
+    [ "${SBX_RESTORE_RETURN_ON_ERR:-0}" = "1" ] && return 28 || die "snapshot does not fit on sandbox disk (raise [nitro] disk_gib)"
+  fi
+
   if [ -s "$direct_json" ]; then
-    if _sbx_direct_restore "$disk" "$snap_url" "$direct_json" "$layer_py"; then
+    local d_rc=0
+    _sbx_direct_restore "$disk" "$snap_url" "$direct_json" "$layer_py" || d_rc=$?
+    if [ "$d_rc" -eq 0 ]; then
       restore_ms=$(( $(_sbx_now_ms) - t_restore ))
       return 0
     fi
+    if [ "$d_rc" -eq 28 ]; then
+      [ "${SBX_RESTORE_RETURN_ON_ERR:-0}" = "1" ] && return 28 || die "snapshot does not fit on sandbox disk (raise [nitro] disk_gib)"
+    fi
     if [ -n "$layer_py" ] && [ -f "$layer_py" ] && command -v python3 >/dev/null 2>&1; then
       t_restore=$(_sbx_now_ms)
-      if python3 "$layer_py" restore-direct --disk "$disk" --direct-json "$direct_json" --phase sync ${lpy_common_args[@]+"${lpy_common_args[@]}"}; then
+      local r_rc=0
+      python3 "$layer_py" restore-direct --disk "$disk" --direct-json "$direct_json" --phase sync ${lpy_common_args[@]+"${lpy_common_args[@]}"} || r_rc=$?
+      if [ "$r_rc" -eq 0 ]; then
         restore_ms=$(( $(_sbx_now_ms) - t_restore ))
         return 0
       fi
+      if [ "$r_rc" -eq 28 ]; then
+        [ "${SBX_RESTORE_RETURN_ON_ERR:-0}" = "1" ] && return 28 || die "snapshot does not fit on sandbox disk (raise [nitro] disk_gib)"
+      fi
     fi
-  elif [ -s "$restore_json" ] && _sbx_fast_restore_cache "$disk" "$restore_json" "$snap_url" "$token_file"; then
-    restore_ms=$(( $(_sbx_now_ms) - t_restore ))
-    return 0
+  elif [ -s "$restore_json" ]; then
+    local f_rc=0
+    _sbx_fast_restore_cache "$disk" "$restore_json" "$snap_url" "$token_file" || f_rc=$?
+    if [ "$f_rc" -eq 0 ]; then
+      restore_ms=$(( $(_sbx_now_ms) - t_restore ))
+      return 0
+    fi
+    if [ "$f_rc" -eq 28 ]; then
+      [ "${SBX_RESTORE_RETURN_ON_ERR:-0}" = "1" ] && return 28 || die "snapshot does not fit on sandbox disk (raise [nitro] disk_gib)"
+    fi
   fi
   [ -s "$restore_json" ] || { [ "${SBX_RESTORE_RETURN_ON_ERR:-0}" = "1" ] && return 1 || die "could not restore snapshot from S3"; }
   [ -n "$snap_url" ] && [ -e "$token_file" ] || { [ "${SBX_RESTORE_RETURN_ON_ERR:-0}" = "1" ] && return 1 || die "could not restore snapshot from S3"; }
@@ -1930,8 +2100,12 @@ _sbx_restore_layers() {
     t_restore=$(_sbx_now_ms)
   fi
   [ "$t_restore" -eq 0 ] && t_restore=$(_sbx_now_ms)
-  python3 "$layer_py" restore --url "$snap_url" --token-file "$token_file" --disk "$disk" --restore-json "$restore_json" ${lpy_common_args[@]+"${lpy_common_args[@]}"} \
-    || { [ "${SBX_RESTORE_RETURN_ON_ERR:-0}" = "1" ] && return 1 || die "could not restore snapshot from S3"; }
+  local s_rc=0
+  python3 "$layer_py" restore --url "$snap_url" --token-file "$token_file" --disk "$disk" --restore-json "$restore_json" ${lpy_common_args[@]+"${lpy_common_args[@]}"} || s_rc=$?
+  if [ "$s_rc" -eq 28 ]; then
+    [ "${SBX_RESTORE_RETURN_ON_ERR:-0}" = "1" ] && return 28 || die "snapshot does not fit on sandbox disk (raise [nitro] disk_gib)"
+  fi
+  [ "$s_rc" -eq 0 ] || { [ "${SBX_RESTORE_RETURN_ON_ERR:-0}" = "1" ] && return 1 || die "could not restore snapshot from S3"; }
   restore_ms=$(( $(_sbx_now_ms) - t_restore ))
 }
 

@@ -246,7 +246,8 @@ describe("a sandbox on the cluster", () => {
     const [container] = pod.spec.containers
     expect(container.command).toEqual(["bash", "/run/sbx-nitro/launch.sh", "bash", "-c", "echo runner"])
     expect(container.securityContext).toEqual({ privileged: true })
-    expect(container.resources.limits).toEqual({ cpu: "2", memory: "4096Mi" })
+    expect(container.resources.limits).toEqual({ cpu: "2", memory: "4096Mi", "ephemeral-storage": "32Gi" })
+    expect(container.resources.requests).toEqual({ cpu: "2", memory: "4096Mi", "ephemeral-storage": "32Gi" })
 
     // Default running disk uses emptyDir + sparse loopback ext4 (zero EBS provisioning wait), plus snapshot sidecar.
     expect(fake.names("pvc")).toEqual([])
@@ -295,7 +296,18 @@ describe("a sandbox on the cluster", () => {
       resources: { requests: { storage: "30Gi" } },
     })
     expect(ebsPod.spec.containers[0].volumeMounts.find((m: Record<string, any>) => m.name.startsWith("disk-"))?.mountPath).toBe("/sbx-disk")
+    expect(ebsPod.spec.containers[0].resources.limits).toEqual({ cpu: "2", memory: "4096Mi" })
+    expect(ebsPod.spec.containers[0].resources.limits["ephemeral-storage"]).toBeUndefined()
     expect(fake.the("configmap", "sbx-ebs-cfg")!.data["disk-mode"]).toBe("ebs")
+
+    // Custom diskGiB configures both emptyDir.sizeLimit and container ephemeral-storage (+2Gi headroom).
+    const { fake: fake50, service: svc50 } = await makeService({ ...REGION, diskGiB: 50 })
+    const made50 = await create(svc50, { name: "sbx-big" })
+    const pod50 = fake50.the("pod", "sbx-big")!
+    expect(pod50.spec.volumes.find((v: Record<string, any>) => v.name === "disk")).toEqual({ name: "disk", emptyDir: { sizeLimit: "50Gi" } })
+    expect(pod50.spec.containers[0].resources.limits).toEqual({ cpu: "2", memory: "4096Mi", "ephemeral-storage": "52Gi" })
+    expect(pod50.spec.containers[0].resources.requests).toEqual({ cpu: "2", memory: "4096Mi", "ephemeral-storage": "52Gi" })
+    await run(made50.terminate)
   })
 
   test("credentials go to pods next to it, which only it can reach", async () => {
@@ -475,6 +487,21 @@ describe("a sandbox on the cluster", () => {
     expect(bucket.has(`snapshots/${s3Snap.slice("nitro:s3:".length)}.json`)).toBe(true)
     await run(woken.terminate)
     expect(fake.names("pvc")).toEqual(["sbx-old-disk"])
+
+    // An S3-backed ephemeral pod exiting without an S3 exit record must NOT revert to an abandoned legacy PVC.
+    const migrated = await create(service, { name: "sbx-old", image: { snapshot: s3Snap } })
+    expect(fake.the("pod", "sbx-old")!.spec.volumes.find((v: Record<string, any>) => v.name === "disk")).toEqual({ name: "disk", emptyDir: { sizeLimit: "30Gi" } })
+    fake.the("pod", "sbx-old")!.status.phase = "Failed"
+    expect(await run(service.exitSnapshot(migrated.id, { waitSeconds: 5 }))).toEqual({
+      none: "its pod stopped without leaving a snapshot in S3",
+    })
+
+    // Same even when Kubernetes already deleted the pod object before exitSnapshot runs.
+    const migratedGone = await create(service, { name: "sbx-old", image: { snapshot: s3Snap } })
+    fake.objects.delete("pod/sbx/sbx-old")
+    expect(await run(service.exitSnapshot(migratedGone.id, { waitSeconds: 5 }))).toEqual({
+      none: "its pod stopped without leaving a snapshot in S3",
+    })
 
     // If a legacy sandbox exited without writing an S3 exit record, exitSnapshot still falls back to its PVC.
     const again = await create(service, { name: "sbx-old", image: { snapshot: "nitro:disk:sbx-old-disk" } })
@@ -9591,6 +9618,70 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
         String(h.agentCalls.filter((c) => c.op === "claimStream").at(-1)!.payload.directRestoreJson),
       ) as Record<string, any>
       expect(noneDirect.base.peerUrl).toBeUndefined()
+    } finally {
+      setInProcessNitroScheduler(null)
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("ephemeral-storage (+2Gi headroom) is set on standby and cold-agent pods for configured diskGiB", async () => {
+    const h = await makeSharedProxyHarness()
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      const opts50 = resolveNitroOptions({ region: "us-west-2", cluster: h.clusterName, diskGiB: 50, reserve: 4 })
+      const aws50 = createAwsServices(opts50, h.transport)
+      const images50 = createImageBuilder(opts50, aws50, h.transport)
+      const cluster50 = createCluster(opts50, aws50, images50, h.transport)
+      const held50 = createReservations(opts50, cluster50, images50, h.transport)
+      const commands50 = reserveCommands(opts50, held50)
+      const ctx = {
+        profile: { name: "work", flags: "-p work" },
+        settings: { cpu: 2, memoryMiB: 4096 },
+        imageSpec: () => IMAGE,
+        companionSpecs: async () => ({ sidecarImages: [], hasEgress: true }),
+        say: () => {},
+      }
+      const printed: string[] = []
+      const log = spyOn(console, "log").mockImplementation((l?: unknown) => void printed.push(String(l)))
+      try {
+        await commands50.find((c) => c.name === "reserve")!.run(ctx as never, { values: { warm: true, count: "1", ttl: "60m", json: true }, positionals: [] })
+      } finally {
+        log.mockRestore()
+      }
+      cluster50.dispose()
+      const resJson = JSON.parse(printed[0]!)
+      const warmPod = h.objects.get(`pods/sbx/warm-${resJson.id}-1`)!
+      expect(warmPod.spec.volumes.find((v: Record<string, any>) => v.name === "disk")).toEqual({ name: "disk", emptyDir: { sizeLimit: "50Gi" } })
+      expect(warmPod.spec.containers[0].resources.limits).toEqual({ cpu: "2", memory: "4096Mi", "ephemeral-storage": "52Gi" })
+      expect(warmPod.spec.containers[0].resources.requests).toEqual({ cpu: "2", memory: "4096Mi", "ephemeral-storage": "52Gi" })
+
+      // Remove standby pods to force cold-agent pod creation, and verify its ephemeral-storage too.
+      h.objects.delete(`pods/sbx/warm-${resJson.id}-1`)
+      const def50 = nitroWith({ region: "us-west-2", cluster: h.clusterName, diskGiB: 50 }, { transport: h.transport })
+      const svc50 = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def50.layer)))
+      const coldInst = await Effect.runPromise(
+        svc50.create(
+          {
+            name: "sbx-cold-disk50",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["bash", "-c", "echo hi"],
+            spec: h.fullEdgeEgressSpec,
+            getCompactBundle: async () => "H4sIAAAAAAAA/cold50",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+      const coldPodName = coldInst.id.split(":")[2]!
+      const coldPod = h.objects.get(`pods/sbx/${coldPodName}`)!
+      expect(coldPod.spec.volumes.find((v: Record<string, any>) => v.name === "disk")).toEqual({ name: "disk", emptyDir: { sizeLimit: "50Gi" } })
+      expect(coldPod.spec.containers[0].resources.limits).toEqual({ cpu: "2", memory: "4096Mi", "ephemeral-storage": "52Gi" })
+      expect(coldPod.spec.containers[0].resources.requests).toEqual({ cpu: "2", memory: "4096Mi", "ephemeral-storage": "52Gi" })
+      await Effect.runPromise(coldInst.terminate)
     } finally {
       setInProcessNitroScheduler(null)
       reg.stop()
