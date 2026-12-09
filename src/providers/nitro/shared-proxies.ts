@@ -85,6 +85,9 @@ export interface PodRuntimeMeta {
   readonly podIp?: string
   readonly podUid?: string
   readonly agentNonce?: string
+  readonly image?: string
+  readonly arch?: string
+  readonly baseSnapshotKey?: string
   readonly sharedProxy?: boolean
   readonly hasCustomSidecars?: boolean
 }
@@ -130,6 +133,7 @@ export const buildRestoreParts = (restore?: SnapshotManifest) => {
     : ""
   const restoreMetaJson = JSON.stringify({
     has_base: Boolean(restoreBase),
+    ...(restoreBase ? { base_id: restoreBase.id } : {}),
     base_bytes: restoreBase?.sizeBytes ?? 0,
     has_docker: Boolean(restoreDocker),
     docker_digest: restoreDocker?.digest ?? "",
@@ -336,6 +340,7 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
   const podRuntimeMeta = new Map<string, PodRuntimeMeta>()
   let lastNodeProxyByNode: Record<string, ProxyPodInfo> = {}
   let lastSnapshotProxyByNode: Record<string, ProxyPodInfo> = {}
+  let lastBlobCacheByNode: Record<string, ProxyPodInfo> = {}
   const lastNodeInternalIpByNode: Record<string, string> = {}
 
   let hookedSchedulerKey: unknown = null
@@ -439,6 +444,7 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
   const updateCachedProxyMaps = (
     nodeProxies: Record<string, ProxyPodInfo>,
     snapProxies: Record<string, ProxyPodInfo>,
+    blobCaches?: Record<string, ProxyPodInfo>,
   ) => {
     if (Object.keys(nodeProxies).length) {
       lastNodeProxyByNode = { ...nodeProxies }
@@ -449,6 +455,12 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     if (Object.keys(snapProxies).length) {
       lastSnapshotProxyByNode = { ...snapProxies }
       for (const [nodeName, info] of Object.entries(snapProxies)) {
+        if (info.nodeInternalIp) lastNodeInternalIpByNode[nodeName] = info.nodeInternalIp
+      }
+    }
+    if (blobCaches && Object.keys(blobCaches).length) {
+      lastBlobCacheByNode = { ...blobCaches }
+      for (const [nodeName, info] of Object.entries(blobCaches)) {
         if (info.nodeInternalIp) lastNodeInternalIpByNode[nodeName] = info.nodeInternalIp
       }
     }
@@ -1356,6 +1368,7 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     activeSnapshotSessions,
     activeNodeSessions,
     lastNodeInternalIpByNode,
+    getLastBlobCacheByNode: () => lastBlobCacheByNode,
     invalidateSharedProxyInfo,
     refreshSharedProxyInfoOn401,
     knownSystemNamespace: () => sharedProxyMem?.info.systemNamespace ?? null,

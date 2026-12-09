@@ -51,7 +51,7 @@ export -f sbx_wait_overlay
 set -a; . /run/sbx/env; set +a
 rm -f /run/sbx/env
 # Sandbox settings (SBX_*, no credentials) for scripts run later via `sbx setup` / `sbx run`.
-for name in ${!SBX_@}; do printf '%s=%q\n' "$name" "${!name}"; done > /var/lib/sbx/sbx.env
+for name in ${!SBX_@}; do [ "$name" = "SBX_STREAM_FD" ] || printf '%s=%q\n' "$name" "${!name}"; done > /var/lib/sbx/sbx.env
 chmod 644 /var/lib/sbx/sbx.env
 echo '[ -f /var/lib/sbx/sbx.env ] && { set -a; . /var/lib/sbx/sbx.env; set +a; }' > /etc/profile.d/sbx-env.sh
 chmod 644 /etc/profile.d/sbx-env.sh
@@ -123,7 +123,10 @@ if [ -n "${SBX_EDGE_HOSTS:-}" ] && ! grep -q '# sbx-edge$' /etc/hosts 2>/dev/nul
   [ -n "$_edge_ip" ] && printf "$_edge_ip %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts
 fi
 state ready
-[ -n "${SBX_STREAM_FD:-}" ] && eval "exec ${SBX_STREAM_FD}>&-" 2>/dev/null || true
+if [ -n "${SBX_STREAM_FD:-}" ]; then
+  eval "exec ${SBX_STREAM_FD}>&-" 2>/dev/null || true
+  unset SBX_STREAM_FD
+fi
 
 # In the background: the sandbox is already usable, and none of these may block or fail the boot.
 (
@@ -134,7 +137,7 @@ state ready
         # Non-setup background maintenance must never delay 10-setup.sh (`--wait-setup`).
         bash "$step" </dev/null >/dev/null 2>&1 &
         ;;
-      *-setup.sh)
+      *-setup.sh|*-start.sh)
         sbx_wait_overlay || true
         bash "$step"
         ;;

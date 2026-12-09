@@ -57,10 +57,14 @@ SNAP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,80}\Z")
 BOOT_ID_RE = re.compile(r"^[a-z0-9_]{1,32}\Z")
 ETAG_RE = re.compile(r'^"?[A-Za-z0-9._-]{1,128}"?\Z')
 STREAM_CHUNK = 262_144
+WRITEBACK_STREAM_CHUNK = 1024 * 1024
 DEFAULT_PART_SIZE = 16 * 1024 * 1024
+DEFAULT_WRITEBACK_MULTIPART_THRESHOLD = 16 * 1024 * 1024
+DEFAULT_WRITEBACK_PART_SIZE = 8 * 1024 * 1024
 DEFAULT_RANGE_THRESHOLD = 32 * 1024 * 1024
 DEFAULT_RANGE_CHUNK = 16 * 1024 * 1024
 DEFAULT_READ_TIMEOUT = 20.0
+MAX_PENDING_LOCAL_PER_SESSION = 64
 PROXY_UPLOAD_WORKERS = 4
 PROXY_UPLOAD_INFLIGHT = 4
 PROXY_RESTORE_WORKERS = 4
@@ -468,18 +472,19 @@ class S3Client:
         method: str,
         key: str,
         query: list[tuple[str, str]] | None = None,
-        body: bytes = b"",
+        body: bytes | bytearray | memoryview = b"",
         extra_headers: dict[str, str] | None = None,
         timeout: float = 120.0,
         use_pool: bool = True,
         unsigned: bool = False,
+        ambiguous_retry: list[bool] | None = None,
     ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
         q = query or []
         hdrs = extra_headers or {}
-        if unsigned and body:
+        if unsigned and len(body) > 0:
             payload_hash = "UNSIGNED-PAYLOAD"
         else:
-            payload_hash = EMPTY_SHA256 if not body else hashlib.sha256(body).hexdigest()
+            payload_hash = EMPTY_SHA256 if len(body) == 0 else hashlib.sha256(body).hexdigest()
         canonical_uri = self._uri_for(key)
         canonical_query = "&".join(f"{k}={v}" for k, v in sorted((aws_encode(k), aws_encode(v)) for k, v in q))
         request_target = f"{canonical_uri}?{canonical_query}" if canonical_query else canonical_uri
@@ -495,14 +500,14 @@ class S3Client:
                 refresh_if_generation=refresh_gen,
             )
             signed = self._signed_headers(method, canonical_uri, q, hdrs, payload_hash, ak, sk, tok)
-            if body:
+            if len(body) > 0:
                 signed["Content-Length"] = str(len(body))
             if use_pool:
                 conn, reused = self._get_conn(timeout)
             else:
                 conn, reused = self._new_conn(timeout), False
             try:
-                conn.request(method, request_target, body=body if body else None, headers=signed)
+                conn.request(method, request_target, body=body if len(body) > 0 else None, headers=signed)
                 resp = conn.getresponse()
                 if resp.status in (500, 502, 503, 504) and attempt < 2:
                     resp.read()
@@ -542,6 +547,10 @@ class S3Client:
                         conn.close()
                     except Exception:
                         pass
+                if ambiguous_retry is not None and not reused:
+                    ambiguous_retry[0] = True
+                elif ambiguous_retry is not None and reused and len(body) > 0:
+                    ambiguous_retry[0] = True
                 if reused and not stale_retried:
                     stale_retried = True
                     continue
@@ -559,6 +568,8 @@ class S3Client:
                         conn.close()
                     except Exception:
                         pass
+                if ambiguous_retry is not None:
+                    ambiguous_retry[0] = True
                 last_err = e
                 if attempt < 2:
                     time.sleep(0.25 * (2**attempt))
@@ -572,10 +583,11 @@ class S3Client:
         method: str,
         key: str,
         query: list[tuple[str, str]] | None = None,
-        body: bytes = b"",
+        body: bytes | bytearray | memoryview = b"",
         extra_headers: dict[str, str] | None = None,
         timeout: float = 120.0,
         unsigned: bool = False,
+        ambiguous_retry: list[bool] | None = None,
     ) -> tuple[int, http.client.HTTPMessage, bytes]:
         last_err: Exception | None = None
         for attempt in range(3):
@@ -588,6 +600,7 @@ class S3Client:
                 timeout=timeout,
                 use_pool=True,
                 unsigned=unsigned,
+                ambiguous_retry=ambiguous_retry,
             )
             try:
                 data = resp.read()
@@ -721,11 +734,88 @@ class S3Client:
         if if_none_match:
             hdrs["If-None-Match"] = "*"
         use_unsigned = self.unsigned_payload and len(data) >= 4096
-        status, _, body = self._request("PUT", key, body=data, extra_headers=hdrs, timeout=120.0, unsigned=use_unsigned)
+        ambiguous = [False]
+        status, _, body = self._request(
+            "PUT",
+            key,
+            body=data,
+            extra_headers=hdrs,
+            timeout=120.0,
+            unsigned=use_unsigned,
+            ambiguous_retry=ambiguous if if_none_match else None,
+        )
         if status in (409, 412):
+            # Audit 2.1: if an If-None-Match retry raced after a TCP drop on an earlier attempt that
+            # actually succeeded, confirm whether S3 already holds our exact bytes before failing 409.
+            if if_none_match and ambiguous[0]:
+                try:
+                    g_status, _, g_body = self._request("GET", key, timeout=15.0)
+                    if g_status == 200 and g_body == data:
+                        return
+                except S3Error:
+                    pass
             raise S3ConflictError(409, f"S3 key already exists: {key}")
         if status not in (200, 201):
             raise S3Error(status, f"S3 PUT {key} returned HTTP {status}: {body.decode(errors='replace')[:250]}")
+
+    def put_object_stream(
+        self,
+        key: str,
+        stream,
+        content_length: int,
+        content_type: str,
+        *,
+        chunk_size: int = WRITEBACK_STREAM_CHUNK,
+        timeout: float = 120.0,
+    ) -> int:
+        """Stream a known-length PutObject to S3 in bounded chunks without buffering the full object."""
+        canonical_uri = self._uri_for(key)
+        ak, sk, tok = self.creds.get()
+        signed = self._signed_headers(
+            "PUT",
+            canonical_uri,
+            [],
+            {"Content-Type": content_type},
+            "UNSIGNED-PAYLOAD",
+            ak,
+            sk,
+            tok,
+        )
+        signed["Content-Length"] = str(content_length)
+        conn = self._new_conn(timeout)
+        try:
+            conn.putrequest("PUT", canonical_uri, skip_host=True, skip_accept_encoding=True)
+            for hk, hv in signed.items():
+                conn.putheader(hk, hv)
+            conn.endheaders()
+            sent = 0
+            while sent < content_length:
+                chunk = stream.read(min(chunk_size, content_length - sent))
+                if not chunk:
+                    raise TimeoutError(f"truncated cache read for {key}: {sent}/{content_length}")
+                conn.send(chunk)
+                sent += len(chunk)
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 403:
+                text = body.decode(errors="replace")
+                if any(tok_err in text for tok_err in ("ExpiredToken", "InvalidToken", "RequestExpired")):
+                    self.creds.get(force_refresh=True)
+                raise S3Error(403, f"S3 PUT {key} HTTP 403: {text[:250]}")
+            if resp.status in (409, 412):
+                raise S3ConflictError(409, f"S3 key already exists: {key}")
+            if resp.status not in (200, 201):
+                raise S3Error(resp.status, f"S3 PUT {key} returned HTTP {resp.status}: {body.decode(errors='replace')[:250]}")
+            return sent
+        except (S3Error, TimeoutError):
+            raise
+        except (OSError, http.client.HTTPException) as e:
+            raise S3Error(502, f"S3 PUT {key} stream failed: {e}") from e
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def create_multipart(self, key: str, content_type: str) -> str:
         status, _, body = self._request("POST", key, query=[("uploads", "")], extra_headers={"Content-Type": content_type})
@@ -738,7 +828,7 @@ class S3Client:
                     return el.text.strip()
         raise S3Error(502, f"S3 CreateMultipartUpload {key} missing UploadId")
 
-    def upload_part(self, key: str, upload_id: str, part_number: int, data: bytes) -> str:
+    def upload_part(self, key: str, upload_id: str, part_number: int, data: bytes | bytearray | memoryview) -> str:
         status, hdrs, body = self._request(
             "PUT",
             key,
@@ -848,6 +938,31 @@ def _normalize_restore_docker(raw: object) -> dict | None:
     return out
 
 
+class CacheBlobMissingError(RuntimeError):
+    """Raised when local blob-cache returns 404 for a queued pending_s3 write-back blob."""
+
+
+def _abort_upload_entries(s3: S3Client, entries: list[dict], unpin_fn=None, log_prefix: str = "abort error:") -> None:
+    """Abort S3 multipart uploads and unpin any local write-through pending_s3 blobs."""
+    unpin_keys: set[str] = set()
+    for entry in entries:
+        if entry.get("upload_id"):
+            try:
+                s3.abort_multipart(entry["data_key"], entry["upload_id"])
+            except Exception as e:
+                log(log_prefix, e)
+        elif entry.get("local_flushed") or entry.get("mode") == "local-write-through":
+            dkey = str(entry.get("data_key") or "")
+            if dkey:
+                unpin_keys.add(dkey)
+    if unpin_fn:
+        for dkey in sorted(unpin_keys):
+            try:
+                unpin_fn(dkey, kind="pending_s3")
+            except Exception as e:
+                log(f"{log_prefix} unpin error:", dkey, e)
+
+
 class TenantSession:
     """Isolated per-sandbox snapshot session."""
 
@@ -859,9 +974,11 @@ class TenantSession:
         expires_at: float,
         *,
         restored: bool = False,
+        unpin_fn=None,
     ) -> None:
         self.session_id = session_id
         self.s3 = s3
+        self._unpin_fn = unpin_fn
         self.pod_name = str(spec.get("podName") or spec.get("pod_name") or spec.get("pod") or "").strip()
         self.pod_uid = str(spec.get("podUid") or spec.get("pod_uid") or "").strip()
         self.pod_ip = lib.normalize_ip(str(spec.get("podIp") or spec.get("pod_ip") or ""))
@@ -915,19 +1032,8 @@ class TenantSession:
             self.pending.clear()
             self.presigned.clear()
             self.uploading.difference_update(set(self.uploading) - set(self.upload_aborts.keys()))
-        for parts_map in snaps:
-            for entry in parts_map.values():
-                if entry.get("upload_id"):
-                    try:
-                        self.s3.abort_multipart(entry["data_key"], entry["upload_id"])
-                    except Exception as e:
-                        log("abort pending error:", self.session_id, e)
-        for entry in presigned:
-            if entry.get("upload_id"):
-                try:
-                    self.s3.abort_multipart(entry["data_key"], entry["upload_id"])
-                except Exception as e:
-                    log("abort presigned error:", self.session_id, e)
+        all_entries = [entry for parts_map in snaps for entry in parts_map.values()] + presigned
+        _abort_upload_entries(self.s3, all_entries, unpin_fn=self._unpin_fn, log_prefix=f"abort pending error: {self.session_id}")
 
 
 class DaemonState:
@@ -944,6 +1050,14 @@ class DaemonState:
         self.require_pod_uid = bool(cfg.get("require_pod_uid", lib.is_k8s_pod_watch_enabled(cfg)))
         self.state_file = str(cfg.get("state_file") or "").strip() or None
         self.part_size = int(cfg.get("part_size_bytes") or DEFAULT_PART_SIZE)
+        self.writeback_multipart_threshold = max(
+            1,
+            int(cfg.get("writeback_multipart_threshold_bytes") or min(self.part_size, DEFAULT_WRITEBACK_MULTIPART_THRESHOLD)),
+        )
+        self.writeback_part_size = max(
+            1,
+            int(cfg.get("writeback_part_size_bytes") or min(self.part_size, DEFAULT_WRITEBACK_PART_SIZE)),
+        )
         self.read_timeout = float(cfg.get("read_timeout_seconds") or DEFAULT_READ_TIMEOUT)
         self.range_threshold = int(cfg.get("range_threshold_bytes") or DEFAULT_RANGE_THRESHOLD)
         self.range_chunk = int(cfg.get("range_chunk_bytes") or DEFAULT_RANGE_CHUNK)
@@ -958,12 +1072,56 @@ class DaemonState:
             if (self.cache_key and isinstance(raw_cache_url, str) and raw_cache_url.strip())
             else None
         )
+        self._local_blob_cache_ip: str | None = None
+        self._local_blob_cache_pod: str | None = None
+        self.node_name = str(cfg.get("node_name") or os.environ.get("NODE_NAME") or "").strip()
+        self.async_s3_writeback = bool(cfg.get("async_s3_writeback", True)) and bool(self.cache_url and self.cache_key)
+        self.writeback_retry_base = float(cfg.get("writeback_retry_base_seconds") or 0.5)
+        self.writeback_requeue_seconds = float(cfg.get("writeback_requeue_seconds") or 30.0)
 
         self.lock = threading.RLock()
+        self._commit_cond = threading.Condition(self.lock)
+        self._shutting_down = False
+        self._active_commits = 0
         self._s3_clients: dict[tuple[str, str], S3Client] = {}
         self.sessions_by_id: dict[str, TenantSession] = {}
         self.sessions_by_ip: dict[str, TenantSession] = {}
         self._evicted_tokens: OrderedDict[str, float] = OrderedDict()
+        self._pending_flushes: OrderedDict[str, dict] = OrderedDict()
+        self._flush_futures: dict[str, Future] = {}
+        self._flush_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="s3-writeback")
+
+    def begin_shutdown(self) -> None:
+        with self._commit_cond:
+            self._shutting_down = True
+            self._commit_cond.notify_all()
+
+    def is_shutting_down(self) -> bool:
+        with self.lock:
+            return self._shutting_down
+
+    def try_begin_commit(self) -> bool:
+        with self._commit_cond:
+            if self._shutting_down:
+                return False
+            self._active_commits += 1
+            return True
+
+    def end_commit(self) -> None:
+        with self._commit_cond:
+            self._active_commits = max(0, self._active_commits - 1)
+            if self._active_commits == 0:
+                self._commit_cond.notify_all()
+
+    def wait_active_commits(self, timeout: float = 30.0) -> int:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._commit_cond:
+            while self._active_commits > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._commit_cond.wait(timeout=min(0.25, rem))
+            return self._active_commits
 
     def get_s3(self, bucket: str, region: str) -> S3Client:
         key = (bucket, region)
@@ -987,16 +1145,500 @@ class DaemonState:
         if resolved:
             self.cache_url = resolved
 
-    def sign_cache_url(self, op: str, key: str, expires: int = PRESIGN_TTL_SECONDS, origin_url: str = "") -> str | None:
-        if not self.cache_url or not self.cache_key:
+    def _internal_cache_base_url(self) -> str | None:
+        with self.lock:
+            base = self.cache_url
+            local_ip = self._local_blob_cache_ip
+        if not base:
+            return None
+        if local_ip:
+            parsed = urllib.parse.urlsplit(base)
+            scheme = parsed.scheme or "http"
+            port = parsed.port or (443 if scheme == "https" else 80)
+            host_fmt = f"[{local_ip}]" if ":" in local_ip else local_ip
+            return f"{scheme}://{host_fmt}:{port}"
+        return base
+
+    def update_local_blob_cache_pod(self, ev_type: str, pod_obj: dict) -> None:
+        meta = pod_obj.get("metadata") or {}
+        spec = pod_obj.get("spec") or {}
+        st = pod_obj.get("status") or {}
+        pod_node = str(spec.get("nodeName") or "").strip()
+        if self.node_name and pod_node and pod_node != self.node_name:
+            return
+        p_name = str(meta.get("name") or "").strip()
+        p_ip = str(st.get("podIP") or "").strip()
+        p_phase = str(st.get("phase") or "").strip()
+        # Keep tracking the terminating local blob-cache pod's Pod IP even when Ready=False
+        # (internalTrafficPolicy: Local ClusterIP drops unready endpoints during node drain).
+        with self.lock:
+            if ev_type == "DELETED" or p_phase in ("Succeeded", "Failed"):
+                if (p_name and self._local_blob_cache_pod == p_name) or (not self._local_blob_cache_pod and p_ip and self._local_blob_cache_ip == p_ip):
+                    self._local_blob_cache_ip = None
+                    self._local_blob_cache_pod = None
+            elif p_ip:
+                self._local_blob_cache_ip = p_ip
+                if p_name:
+                    self._local_blob_cache_pod = p_name
+
+    def reconcile_local_blob_cache_pods(self, pods: list[dict]) -> None:
+        chosen_name: str | None = None
+        chosen_ip: str | None = None
+        fallback_name: str | None = None
+        fallback_ip: str | None = None
+        for pod_obj in pods:
+            if not isinstance(pod_obj, dict):
+                continue
+            meta = pod_obj.get("metadata") or {}
+            spec = pod_obj.get("spec") or {}
+            st = pod_obj.get("status") or {}
+            pod_node = str(spec.get("nodeName") or "").strip()
+            if self.node_name and pod_node and pod_node != self.node_name:
+                continue
+            p_phase = str(st.get("phase") or "").strip()
+            p_ip = str(st.get("podIP") or "").strip()
+            p_name = str(meta.get("name") or "").strip()
+            if p_phase in ("Succeeded", "Failed") or not p_ip:
+                continue
+            if not meta.get("deletionTimestamp"):
+                chosen_name = p_name or None
+                chosen_ip = p_ip
+                break
+            if fallback_ip is None:
+                fallback_name = p_name or None
+                fallback_ip = p_ip
+        with self.lock:
+            if chosen_ip:
+                self._local_blob_cache_ip = chosen_ip
+                self._local_blob_cache_pod = chosen_name
+            elif fallback_ip:
+                self._local_blob_cache_ip = fallback_ip
+                self._local_blob_cache_pod = fallback_name
+            else:
+                self._local_blob_cache_ip = None
+                self._local_blob_cache_pod = None
+
+    def sign_cache_route(
+        self,
+        route: str,
+        op: str,
+        key: str,
+        expires: int = PRESIGN_TTL_SECONDS,
+        origin_url: str = "",
+        extra_query: str = "",
+        base_url: str | None = None,
+    ) -> str | None:
+        base = (base_url or self.cache_url or "").rstrip("/")
+        if not base or not self.cache_key:
             return None
         exp = int(time.time()) + int(expires)
         origin_hash = hashlib.sha256(origin_url.encode("utf-8")).hexdigest() if origin_url else ""
         msg = f"{op}\n{key}\n{origin_hash}\n{exp}".encode("utf-8")
         sig = hmac.new(self.cache_key, msg, hashlib.sha256).hexdigest()
-        route = "warm" if op == "WARM" else "blobs"
         encoded_key = aws_encode(key.lstrip("/"), encode_slash=False)
-        return f"{self.cache_url}/{route}/{encoded_key}?exp={exp}&sig={sig}"
+        url = f"{base}/{route}/{encoded_key}?exp={exp}&sig={sig}"
+        if extra_query:
+            url = f"{url}&{extra_query}"
+        return url
+
+    def sign_cache_url(self, op: str, key: str, expires: int = PRESIGN_TTL_SECONDS, origin_url: str = "") -> str | None:
+        route = "warm" if op == "WARM" else "blobs"
+        return self.sign_cache_route(route, op, key, expires=expires, origin_url=origin_url)
+
+    def _cache_http(
+        self,
+        method: str,
+        route: str,
+        op: str,
+        key: str,
+        *,
+        origin_url: str = "",
+        extra_query: str = "",
+        body: bytes | None = None,
+        timeout: float = 5.0,
+    ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+        direct_base = self._internal_cache_base_url()
+        fallback_base = self.cache_url
+        bases = [direct_base] if direct_base else []
+        if fallback_base and fallback_base != direct_base:
+            bases.append(fallback_base)
+        if not bases:
+            raise RuntimeError("blob-cache not configured")
+
+        last_err: Exception | None = None
+        for idx, base in enumerate(bases):
+            url = self.sign_cache_route(
+                route,
+                op,
+                key,
+                expires=PRESIGN_TTL_SECONDS,
+                origin_url=origin_url,
+                extra_query=extra_query,
+                base_url=base,
+            )
+            if not url:
+                raise RuntimeError("blob-cache not configured")
+            parsed = urllib.parse.urlsplit(url)
+            host = parsed.hostname or ""
+            target = parsed.path or "/"
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+            conn = (
+                http.client.HTTPSConnection(host, parsed.port or 443, timeout=timeout)
+                if parsed.scheme == "https"
+                else http.client.HTTPConnection(host, parsed.port or 80, timeout=timeout)
+            )
+            try:
+                headers = {"Content-Type": "application/json", "Content-Length": str(len(body))} if body is not None else {}
+                conn.request(method, target, body=body, headers=headers)
+                return conn, conn.getresponse()
+            except Exception as e:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                last_err = e
+                if idx + 1 < len(bases):
+                    continue
+                raise
+        assert last_err is not None
+        raise last_err
+
+    def head_cache_blob(self, key: str, timeout: float = 5.0) -> tuple[bool, int | None, str]:
+        if not self.cache_url or not self.cache_key:
+            return False, None, ""
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn, resp = self._cache_http("HEAD", "blobs", "GET", key, timeout=timeout)
+            resp.read()
+            if resp.status != 200:
+                return False, None, ""
+            cl_raw = resp.getheader("Content-Length")
+            cl_val: int | None = None
+            if cl_raw is not None:
+                try:
+                    cl_val = int(cl_raw)
+                except ValueError:
+                    cl_val = None
+            pinned = (resp.getheader("X-Sbx-Pinned") or "0").strip()
+            return True, cl_val, pinned
+        except Exception as e:
+            log("cache head error:", key, e)
+            return False, None, ""
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def pin_cache_blob(self, key: str, kind: str = "pending_s3", timeout: float = 5.0) -> bool:
+        if not self.cache_url or not self.cache_key:
+            return False
+        body = json.dumps({"kind": kind}).encode("utf-8")
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn, resp = self._cache_http("POST", "pin", f"PIN:{kind}", key, body=body, timeout=timeout)
+            resp.read()
+            if resp.status == 200:
+                return True
+            log("cache pin status:", key, resp.status)
+            return False
+        except Exception as e:
+            log("cache pin error:", key, e)
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def unpin_cache_blob(self, key: str, kind: str = "pending_s3", timeout: float = 5.0) -> bool:
+        if not self.cache_url or not self.cache_key:
+            return False
+        extra = f"kind={urllib.parse.quote(kind, safe='')}" if kind else ""
+        op = f"UNPIN:{kind or 'all'}"
+        for attempt in range(3):
+            conn: http.client.HTTPConnection | None = None
+            try:
+                conn, resp = self._cache_http("DELETE", "pin", op, key, extra_query=extra, timeout=timeout)
+                resp.read()
+                if resp.status == 200:
+                    return True
+                log("cache unpin status:", key, resp.status)
+            except Exception as e:
+                log("cache unpin error:", key, e)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            if attempt < 2:
+                time.sleep(0.15 * (2**attempt))
+        return False
+
+    def _open_cache_blob_stream(
+        self,
+        key: str,
+        timeout: float = 30.0,
+    ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse, int | None]:
+        conn, resp = self._cache_http("GET", "blobs", "GET", key, timeout=timeout)
+        try:
+            if resp.status != 200:
+                body = resp.read().decode("utf-8", errors="replace")[:200]
+                conn.close()
+                if resp.status == 404:
+                    raise CacheBlobMissingError(f"blob-cache GET {key} returned HTTP 404: {body}")
+                raise RuntimeError(f"blob-cache GET {key} returned HTTP {resp.status}: {body}")
+            cl_raw = resp.getheader("Content-Length")
+            cl_val: int | None = None
+            if cl_raw is not None:
+                try:
+                    cl_val = int(cl_raw)
+                except ValueError:
+                    cl_val = None
+            return conn, resp, cl_val
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+
+    def stage_s3_writebacks(self, items: list[dict]) -> list[str]:
+        staged: list[str] = []
+        with self.lock:
+            now = time.time()
+            for raw in items:
+                key = str(raw["key"])
+                if key in self._pending_flushes:
+                    continue
+                self._pending_flushes[key] = {
+                    "key": key,
+                    "bucket": str(raw["bucket"]),
+                    "region": str(raw["region"]),
+                    "contentType": str(raw["contentType"]),
+                    "sizeBytes": int(raw["sizeBytes"]),
+                    "enqueuedAt": now,
+                    "attempts": 0,
+                }
+                staged.append(key)
+            if staged:
+                self._checkpoint_locked()
+        return staged
+
+    def rollback_s3_writebacks(self, keys: list[str]) -> None:
+        if not keys:
+            return
+        with self.lock:
+            changed = False
+            for key in keys:
+                if key not in self._flush_futures and key in self._pending_flushes:
+                    self._pending_flushes.pop(key, None)
+                    changed = True
+            if changed:
+                self._checkpoint_locked()
+
+    def start_s3_writebacks(self, keys: list[str]) -> None:
+        if not keys:
+            return
+        with self.lock:
+            for key in keys:
+                if key not in self._pending_flushes:
+                    continue
+                existing_fut = self._flush_futures.get(key)
+                if existing_fut is not None and not existing_fut.done():
+                    continue
+                self._flush_futures[key] = self._flush_pool.submit(self._run_s3_writeback, key)
+
+    def requeue_stalled_writebacks(self) -> int:
+        now = time.time()
+        requeued = 0
+        with self.lock:
+            if self._shutting_down:
+                return 0
+            for key, item in list(self._pending_flushes.items()):
+                fut = self._flush_futures.get(key)
+                if fut is not None and not fut.done():
+                    continue
+                next_at = float(item.get("nextRetryAt") or 0.0)
+                if now < next_at:
+                    continue
+                item.pop("nextRetryAt", None)
+                self._flush_futures[key] = self._flush_pool.submit(self._run_s3_writeback, key)
+                requeued += 1
+        if requeued:
+            log(f"requeued {requeued} stalled s3_writeback job(s)")
+        return requeued
+
+    def _flush_blob_once(self, item: dict) -> int:
+        key = str(item["key"])
+        s3 = self.get_s3(str(item["bucket"]), str(item["region"]))
+        content_type = str(item.get("contentType") or "application/octet-stream")
+        conn, resp, expected_len = self._open_cache_blob_stream(key, timeout=max(30.0, self.read_timeout))
+        upload_id: str | None = None
+        try:
+            if expected_len == 0:
+                raise RuntimeError(f"empty blob from cache: {key}")
+            if expected_len is not None and expected_len <= self.writeback_multipart_threshold:
+                return s3.put_object_stream(
+                    key,
+                    resp,
+                    expected_len,
+                    content_type,
+                    chunk_size=WRITEBACK_STREAM_CHUNK,
+                    timeout=120.0,
+                )
+
+            part_size = self.writeback_part_size
+            part_buf = bytearray()
+            parts: list[tuple[int, str]] = []
+            next_part_num = 0
+            total_bytes = 0
+            while True:
+                to_read = min(WRITEBACK_STREAM_CHUNK, max(1, part_size - len(part_buf)))
+                chunk = resp.read(to_read)
+                if not chunk:
+                    break
+                part_buf.extend(chunk)
+                total_bytes += len(chunk)
+                if len(part_buf) >= part_size:
+                    if upload_id is None:
+                        upload_id = s3.create_multipart(key, content_type)
+                    next_part_num += 1
+                    with memoryview(part_buf) as mv:
+                        etag = s3.upload_part(key, upload_id, next_part_num, mv)
+                    parts.append((next_part_num, etag))
+                    part_buf.clear()
+
+            if total_bytes == 0:
+                raise RuntimeError(f"empty blob from cache: {key}")
+            if expected_len is not None and total_bytes != expected_len:
+                raise TimeoutError(f"truncated cache read for {key}: {total_bytes}/{expected_len}")
+
+            if upload_id is None:
+                s3.put_object(key, bytes(part_buf), content_type, if_none_match=False)
+            else:
+                if len(part_buf) > 0:
+                    next_part_num += 1
+                    with memoryview(part_buf) as mv:
+                        etag = s3.upload_part(key, upload_id, next_part_num, mv)
+                    parts.append((next_part_num, etag))
+                    part_buf.clear()
+                s3.complete_multipart(key, upload_id, parts)
+                upload_id = None
+            return total_bytes
+        except Exception:
+            if upload_id is not None:
+                try:
+                    s3.abort_multipart(key, upload_id)
+                except Exception:
+                    pass
+            raise
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _run_s3_writeback(self, key: str) -> None:
+        t0 = time.monotonic()
+        max_attempts = 6
+        last_err = ""
+        for attempt in range(1, max_attempts + 1):
+            with self.lock:
+                cur = self._pending_flushes.get(key)
+                if cur is None:
+                    self._flush_futures.pop(key, None)
+                    return
+                cur["attempts"] = attempt
+                item = dict(cur)
+            try:
+                written = self._flush_blob_once(item)
+                unpinned = self.unpin_cache_blob(key, kind="pending_s3")
+                with self.lock:
+                    self._pending_flushes.pop(key, None)
+                    self._flush_futures.pop(key, None)
+                    self._checkpoint_locked()
+                ms = int((time.monotonic() - t0) * 1000)
+                log(
+                    f"sbx-timing: phase=s3_writeback key={key} bytes={written}"
+                    f" attempts={attempt} unpinned={1 if unpinned else 0} ms={ms} ok=1"
+                )
+                return
+            except CacheBlobMissingError as e:
+                last_err = str(e)
+                log(f"ERROR: s3_writeback dropping permanently missing blob {key}: {e}")
+                with self.lock:
+                    self._pending_flushes.pop(key, None)
+                    self._flush_futures.pop(key, None)
+                    self._checkpoint_locked()
+                ms = int((time.monotonic() - t0) * 1000)
+                log(f"sbx-timing: phase=s3_writeback key={key} attempts={attempt} ms={ms} ok=0 dropped=404 err={last_err}")
+                return
+            except Exception as e:
+                last_err = str(e)
+                log(f"s3_writeback attempt {attempt}/{max_attempts} failed for {key}: {e}")
+                with self.lock:
+                    if key in self._pending_flushes:
+                        self._pending_flushes[key]["lastError"] = last_err
+                if attempt < max_attempts:
+                    backoff = min(16.0, self.writeback_retry_base * (2 ** (attempt - 1)))
+                    time.sleep(backoff)
+        with self.lock:
+            if key in self._pending_flushes:
+                self._pending_flushes[key]["lastError"] = last_err
+                self._pending_flushes[key]["nextRetryAt"] = time.time() + self.writeback_requeue_seconds
+                self._checkpoint_locked()
+            self._flush_futures.pop(key, None)
+        ms = int((time.monotonic() - t0) * 1000)
+        log(f"sbx-timing: phase=s3_writeback key={key} attempts={max_attempts} ms={ms} ok=0 err={last_err}")
+
+    def pending_uploads_snapshot(self) -> list[dict]:
+        with self.lock:
+            return [dict(v) for v in self._pending_flushes.values()]
+
+    def drain_pending_uploads(self, timeout: float = 110.0) -> int:
+        deadline = time.monotonic() + timeout
+        submitted_during_drain: set[str] = set()
+        while True:
+            with self.lock:
+                # Start any unsubmitted or backoff-waiting item at least once during shutdown drain.
+                now = time.time()
+                for pkey, pitem in list(self._pending_flushes.items()):
+                    fut = self._flush_futures.get(pkey)
+                    if fut is None or fut.done():
+                        ready = float(pitem.get("nextRetryAt") or 0.0) <= now or pkey not in submitted_during_drain
+                        if ready:
+                            submitted_during_drain.add(pkey)
+                            pitem.pop("nextRetryAt", None)
+                            self._flush_futures[pkey] = self._flush_pool.submit(self._run_s3_writeback, pkey)
+                futs = [f for f in self._flush_futures.values() if not f.done()]
+            if not futs:
+                break
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining <= 0:
+                break
+            for fut in futs:
+                rem = max(0.0, deadline - time.monotonic())
+                if rem <= 0:
+                    break
+                try:
+                    fut.result(timeout=rem)
+                except Exception as e:
+                    log("drain_pending_uploads worker error:", e)
+        self._flush_pool.shutdown(wait=False)
+        with self.lock:
+            left = len(self._pending_flushes)
+        if left:
+            log(f"drain_pending_uploads finished with {left} still pending")
+        return left
 
     def warm_cache_blob(self, s3: S3Client, key: str, timeout: float = 1.0) -> str:
         if not self.cache_url or not self.cache_key:
@@ -1004,27 +1646,8 @@ class DaemonState:
         conn: http.client.HTTPConnection | None = None
         try:
             s3_url = s3.presign("GET", key, expires=PRESIGN_TTL_SECONDS)
-            warm_url = self.sign_cache_url("WARM", key, expires=PRESIGN_TTL_SECONDS, origin_url=s3_url)
-            if not warm_url:
-                return "skip"
-            parsed = urllib.parse.urlsplit(warm_url)
-            host = parsed.hostname or ""
-            target = parsed.path or "/"
-            if parsed.query:
-                target = f"{target}?{parsed.query}"
             body = json.dumps({"url": s3_url}).encode("utf-8")
-            conn = (
-                http.client.HTTPSConnection(host, parsed.port or 443, timeout=timeout)
-                if parsed.scheme == "https"
-                else http.client.HTTPConnection(host, parsed.port or 80, timeout=timeout)
-            )
-            conn.request(
-                "POST",
-                target,
-                body=body,
-                headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
-            )
-            resp = conn.getresponse()
+            conn, resp = self._cache_http("POST", "warm", "WARM", key, origin_url=s3_url, body=body, timeout=timeout)
             resp.read()
             return "ok" if resp.status in (200, 202) else "err"
         except Exception as e:
@@ -1090,7 +1713,7 @@ class DaemonState:
             ttl = max(1, min(ttl, MAX_TTL_SECONDS))
             expires_at = time.time() + ttl
         s3 = self.get_s3(bucket, region)
-        return TenantSession(session_id, spec, s3, expires_at, restored=restored)
+        return TenantSession(session_id, spec, s3, expires_at, restored=restored, unpin_fn=self.unpin_cache_blob)
 
     def _checkpoint_locked(self) -> None:
         if not self.state_file:
@@ -1111,6 +1734,8 @@ class DaemonState:
         }
         if committed_data:
             payload["committed"] = committed_data
+        if self._pending_flushes:
+            payload["pendingUploads"] = [dict(v) for v in self._pending_flushes.values()]
         try:
             lib.write_checkpoint_atomic(self.state_file, self.hmac_key, payload)
         except Exception as e:
@@ -1128,34 +1753,60 @@ class DaemonState:
         if not data:
             return 0
         raw_sessions = data.get("sessions")
-        if not isinstance(raw_sessions, list):
-            return 0
+        raw_pending = data.get("pendingUploads")
         raw_committed = data.get("committed") if isinstance(data.get("committed"), dict) else {}
         now = time.time()
         restored = 0
+        resumed_keys: list[str] = []
         with self.lock:
-            for item in raw_sessions:
-                if not isinstance(item, dict):
-                    continue
-                sid = str(item.get("sessionId") or "").strip()
-                exp = item.get("expiresAt")
-                if not sid or not isinstance(exp, (int, float)) or exp <= now:
-                    continue
-                try:
-                    sess = self._build_session(sid, item, explicit_expires_at=float(exp), restored=True)
-                except Exception as e:
-                    log("skipping invalid checkpoint session:", sid, e)
-                    continue
-                saved_comm = raw_committed.get(sid)
-                if isinstance(saved_comm, dict):
-                    for snap_id, res in saved_comm.items():
-                        if isinstance(snap_id, str) and isinstance(res, dict):
-                            sess.committed[snap_id] = res
-                self.sessions_by_id[sid] = sess
-                self.sessions_by_ip[sess.pod_ip] = sess
-                restored += 1
+            if isinstance(raw_sessions, list):
+                for item in raw_sessions:
+                    if not isinstance(item, dict):
+                        continue
+                    sid = str(item.get("sessionId") or "").strip()
+                    exp = item.get("expiresAt")
+                    if not sid or not isinstance(exp, (int, float)) or exp <= now:
+                        continue
+                    try:
+                        sess = self._build_session(sid, item, explicit_expires_at=float(exp), restored=True)
+                    except Exception as e:
+                        log("skipping invalid checkpoint session:", sid, e)
+                        continue
+                    saved_comm = raw_committed.get(sid)
+                    if isinstance(saved_comm, dict):
+                        for snap_id, res in saved_comm.items():
+                            if isinstance(snap_id, str) and isinstance(res, dict):
+                                sess.committed[snap_id] = res
+                    self.sessions_by_id[sid] = sess
+                    self.sessions_by_ip[sess.pod_ip] = sess
+                    restored += 1
+            if isinstance(raw_pending, list) and self.cache_url and self.cache_key:
+                for p in raw_pending:
+                    if not isinstance(p, dict):
+                        continue
+                    pkey = str(p.get("key") or "").strip()
+                    pbucket = str(p.get("bucket") or self.default_bucket).strip()
+                    pregion = str(p.get("region") or self.default_region).strip()
+                    if not pkey or not pbucket or not pregion:
+                        continue
+                    self._pending_flushes[pkey] = {
+                        "key": pkey,
+                        "bucket": pbucket,
+                        "region": pregion,
+                        "contentType": str(p.get("contentType") or "application/octet-stream"),
+                        "sizeBytes": int(p.get("sizeBytes") or 0),
+                        "enqueuedAt": float(p.get("enqueuedAt") or now),
+                        "attempts": int(p.get("attempts") or 0),
+                    }
+                    resumed_keys.append(pkey)
+        for pkey in resumed_keys:
+            with self.lock:
+                if pkey in self._pending_flushes and pkey not in self._flush_futures:
+                    self._flush_futures[pkey] = self._flush_pool.submit(self._run_s3_writeback, pkey)
         if restored:
             log(f"restored {restored} active sessions from encrypted checkpoint")
+        if resumed_keys:
+            log(f"resumed {len(resumed_keys)} pending S3 write-back uploads from encrypted checkpoint")
         return restored
 
     def upsert_session(self, session_id: str, spec: dict) -> tuple[TenantSession, int]:
@@ -1394,7 +2045,22 @@ class DaemonState:
 
 
 def start_k8s_pod_watch(state: DaemonState, stop_event: threading.Event, cfg: dict) -> threading.Thread | None:
-    return lib.start_k8s_pod_watch(state, stop_event, cfg, log_fn=log)
+    app_watch = lib.start_k8s_pod_watch(state, stop_event, cfg, log_fn=log)
+    watch_cfg = cfg.get("k8s_watch") if isinstance(cfg.get("k8s_watch"), dict) else {}
+    cache_ns = str(watch_cfg.get("blob_cache_namespace") or "").strip()
+    if cache_ns and state.cache_url:
+        lib.start_k8s_pod_watch(
+            state,
+            stop_event,
+            cfg,
+            log_fn=log,
+            namespace_override=cache_ns,
+            label_selector="sbxctl.dev/role=blob-cache",
+            on_pod_event=state.update_local_blob_cache_pod,
+            on_pod_list=state.reconcile_local_blob_cache_pods,
+            evict_sessions=False,
+        )
+    return app_watch
 
 
 # ---------------------------------------------------------------- HTTP Servers
@@ -1890,11 +2556,16 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             if path not in (
                 "/abort",
                 "/commit",
+                "/presign/upload/local",
                 "/presign/upload/init",
                 "/presign/upload/parts",
                 "/presign/upload/finish",
             ):
                 self._send_json(404, {"error": "not found"})
+                return
+
+            if path == "/presign/upload/local":
+                self._handle_presign_upload_local(sess, qs)
                 return
 
             snap_id = (qs.get("id") or [""])[0]
@@ -1947,13 +2618,99 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                         had_inflight = True
                     else:
                         sess.uploading.discard(key)
-            for entry in to_abort:
-                if entry.get("upload_id"):
-                    try:
-                        sess.s3.abort_multipart(entry["data_key"], entry["upload_id"])
-                    except Exception as e:
-                        log("abort error:", e)
+            _abort_upload_entries(sess.s3, to_abort, unpin_fn=daemon.unpin_cache_blob, log_prefix="abort error:")
             self._send_json(200, {"aborted": bool(to_abort or had_inflight)})
+
+        def _read_optional_json_body(self) -> dict:
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            cl_raw = self.headers.get("Content-Length")
+            if "chunked" not in te and (cl_raw is None or cl_raw.strip() in ("", "0")):
+                return {}
+            return self._read_json_body()
+
+        def _handle_presign_upload_local(self, sess: TenantSession, qs: dict[str, list[str]]) -> None:
+            try:
+                body = self._read_optional_json_body()
+            except Exception as e:
+                self._send_json(400, {"error": str(e)})
+                return
+            if daemon.is_shutting_down():
+                self._send_json(503, {"error": "snapshot proxy shutting down"})
+                return
+            if not daemon.async_s3_writeback or not daemon.cache_url or not daemon.cache_key:
+                self._send_json(501, {"error": "local write-through cache not configured"})
+                return
+            snap_id = (qs.get("id") or [""])[0] or str(body.get("id") or body.get("snap_id") or body.get("snapId") or "")
+            compression = (qs.get("compression") or [""])[0] or str(body.get("compression") or "zstd")
+            part = (qs.get("part") or [""])[0] or str(body.get("part") or "upper")
+            err = sess.validate_id(snap_id)
+            if err:
+                self._send_json(err[0], {"error": err[1]})
+                return
+            if compression not in ("zstd", "gzip"):
+                self._send_json(400, {"error": "compression must be zstd or gzip"})
+                return
+            if part not in ("upper", "docker"):
+                self._send_json(400, {"error": "part must be upper or docker"})
+                return
+
+            upload_key = (snap_id, part)
+            with sess.lock:
+                local_inflight = sum(
+                    1
+                    for e in sess.presigned.values()
+                    if e.get("mode") == "local-write-through"
+                ) + sum(
+                    1
+                    for pm in sess.pending.values()
+                    for e in pm.values()
+                    if e.get("local_flushed")
+                )
+                if local_inflight >= MAX_PENDING_LOCAL_PER_SESSION:
+                    self._send_json(429, {"error": "too many uncommitted local uploads in session"})
+                    return
+                if (
+                    snap_id in sess.committed
+                    or upload_key in sess.uploading
+                    or part in sess.pending.get(snap_id, {})
+                    or upload_key in sess.presigned
+                ):
+                    self._send_json(409, {"error": "snapshot id already exists"})
+                    return
+                ext = "zst" if compression == "zstd" else "gz"
+                data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
+                content_type = "application/zstd" if compression == "zstd" else "application/gzip"
+                cache_put_url = daemon.sign_cache_route(
+                    "blobs",
+                    "PUT:pending_s3",
+                    data_key,
+                    expires=PRESIGN_TTL_SECONDS,
+                    extra_query="pin=pending_s3",
+                )
+                if not cache_put_url:
+                    self._send_json(501, {"error": "local write-through cache not configured"})
+                    return
+                sess.uploading.add(upload_key)
+                sess.presigned[upload_key] = {
+                    "id": snap_id,
+                    "part": part,
+                    "mode": "local-write-through",
+                    "compression": compression,
+                    "data_key": data_key,
+                    "content_type": content_type,
+                    "upload_id": None,
+                }
+            self._send_json(
+                200,
+                {
+                    "mode": "local-write-through",
+                    "id": snap_id,
+                    "part": part,
+                    "key": data_key,
+                    "contentType": content_type,
+                    "cachePutUrl": cache_put_url,
+                },
+            )
 
         def _handle_presign_upload_init(self, sess: TenantSession, snap_id: str, qs: dict[str, list[str]]) -> None:
             compression = (qs.get("compression") or [""])[0]
@@ -2152,6 +2909,17 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     seen_nums.add(pnum)
                     parts.append((pnum, etag_str))
                 parts.sort(key=lambda pair: pair[0])
+            elif mode == "local-write-through":
+                present, actual_size, _pinned = daemon.head_cache_blob(entry["data_key"])
+                if not present:
+                    self._send_json(400, {"error": "uploaded object missing in local cache"})
+                    return
+                if actual_size is not None and (actual_size <= 0 or actual_size != size_bytes):
+                    self._send_json(
+                        400,
+                        {"error": f"sizeBytes mismatch with local cache object ({size_bytes} != {actual_size})"},
+                    )
+                    return
             else:
                 try:
                     actual_size = sess.s3.head_object(entry["data_key"])
@@ -2176,6 +2944,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 if upload_key not in sess.presigned:
                     self._send_json(409, {"error": "upload already finalized or aborted"})
                     return
+                local_flushed = mode == "local-write-through" or bool(body.get("localFlushed"))
                 sess.presigned.pop(upload_key, None)
                 sess.uploading.discard(upload_key)
                 sess.pending.setdefault(snap_id, {})[part] = {
@@ -2187,10 +2956,17 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     "upload_id": entry.get("upload_id"),
                     "parts": parts,
                     "verified_by_proxy": False,
+                    "local_flushed": local_flushed,
                 }
             self._send_json(200, {"id": snap_id, "part": part, "sizeBytes": size_bytes})
 
         def _handle_commit(self, sess: TenantSession, snap_id: str, qs: dict[str, list[str]]) -> None:
+            try:
+                body = self._read_optional_json_body()
+            except Exception as e:
+                self._send_json(400, {"error": str(e)})
+                return
+
             is_exit = (qs.get("exit") or [""])[0] == "1"
             kind = (qs.get("kind") or ["base"])[0]
             docker_mode_raw = (qs.get("docker") or [""])[0]
@@ -2205,6 +2981,52 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(400, {"error": "docker must be none, inherit, or new"})
                 return
 
+            if not daemon.try_begin_commit():
+                self._send_json(503, {"error": "snapshot proxy shutting down"})
+                return
+            try:
+                self._handle_commit_inner(sess, snap_id, body, kind, docker_mode_raw, docker_digest, is_exit)
+            finally:
+                daemon.end_commit()
+
+        def _handle_commit_inner(
+            self,
+            sess: TenantSession,
+            snap_id: str,
+            body: dict,
+            kind: str,
+            docker_mode_raw: str,
+            docker_digest: str,
+            is_exit: bool,
+        ) -> None:
+            allowed_local_keys = {
+                f"snapshots/{snap_id}.tar.zst": ("upper", "zstd"),
+                f"snapshots/{snap_id}.tar.gz": ("upper", "gzip"),
+                f"snapshots/{snap_id}.docker.tar.zst": ("docker", "zstd"),
+                f"snapshots/{snap_id}.docker.tar.gz": ("docker", "gzip"),
+            }
+            raw_local_keys = body.get("localFlushedKeys")
+            explicit_local: dict[str, tuple[str, str]] = {}
+            if raw_local_keys is not None:
+                if not isinstance(raw_local_keys, list):
+                    self._send_json(400, {"error": "localFlushedKeys must be a list"})
+                    return
+                for raw_k in raw_local_keys:
+                    if not isinstance(raw_k, str) or not raw_k.strip():
+                        self._send_json(400, {"error": "localFlushedKeys entries must be non-empty strings"})
+                        return
+                    k = raw_k.strip()
+                    mapped = allowed_local_keys.get(k)
+                    if mapped is None:
+                        self._send_json(403, {"error": f"localFlushedKeys key does not belong to snapshot {snap_id}: {k}"})
+                        return
+                    part_name, comp_name = mapped
+                    if part_name in explicit_local and explicit_local[part_name][0] != k:
+                        self._send_json(400, {"error": f"duplicate localFlushedKeys for part {part_name}"})
+                        return
+                    explicit_local[part_name] = (k, comp_name)
+
+            keys_to_head: dict[str, tuple[str, str]] = dict(explicit_local)
             with sess.lock:
                 if sess.evicted:
                     self._send_json(410, {"error": "Session Unknown"})
@@ -2215,8 +3037,63 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                         return
                     self._send_json(409, {"error": "snapshot already committed"})
                     return
-                parts_map = sess.pending.get(snap_id)
-                if not parts_map or "upper" not in parts_map:
+                existing_pending = sess.pending.get(snap_id) or {}
+                for p_name, p_entry in existing_pending.items():
+                    if p_entry.get("local_flushed"):
+                        keys_to_head.setdefault(p_name, (str(p_entry["data_key"]), str(p_entry["compression"])))
+
+            if keys_to_head and (not daemon.cache_url or not daemon.cache_key):
+                self._send_json(501, {"error": "local write-through cache not configured"})
+                return
+
+            verified_local: dict[str, tuple[str, str, int]] = {}
+            for p_name, (dkey, comp_name) in keys_to_head.items():
+                ok_head, cl_val, pinned = daemon.head_cache_blob(dkey, timeout=5.0)
+                if not ok_head or cl_val is None or cl_val <= 0:
+                    self._send_json(404, {"error": f"local blob not found in cache: {dkey}"})
+                    return
+                if pinned != "pending_s3":
+                    if not daemon.pin_cache_blob(dkey, kind="pending_s3", timeout=5.0):
+                        self._send_json(507, {"error": f"could not pin local blob pending_s3: {dkey}"})
+                        return
+                verified_local[p_name] = (dkey, comp_name, cl_val)
+
+            with sess.lock:
+                if sess.evicted:
+                    self._send_json(410, {"error": "Session Unknown"})
+                    return
+                if snap_id in sess.committed:
+                    if is_exit:
+                        self._send_json(200, sess.committed[snap_id])
+                        return
+                    self._send_json(409, {"error": "snapshot already committed"})
+                    return
+                parts_map = dict(sess.pending.get(snap_id) or {})
+                for p_name, (dkey, comp_name, cl_val) in verified_local.items():
+                    existing = parts_map.get(p_name)
+                    if existing is not None:
+                        if existing["data_key"] != dkey:
+                            self._send_json(400, {"error": f"localFlushedKeys mismatch for part {p_name}"})
+                            return
+                        existing["local_flushed"] = True
+                        if int(existing.get("size_bytes") or 0) <= 0:
+                            existing["size_bytes"] = cl_val
+                    else:
+                        parts_map[p_name] = {
+                            "id": snap_id,
+                            "part": p_name,
+                            "compression": comp_name,
+                            "data_key": dkey,
+                            "size_bytes": cl_val,
+                            "upload_id": None,
+                            "parts": [],
+                            "verified_by_proxy": False,
+                            "local_flushed": True,
+                        }
+                    sess.presigned.pop((snap_id, p_name), None)
+                    sess.uploading.discard((snap_id, p_name))
+
+                if "upper" not in parts_map:
                     self._send_json(404, {"error": "no pending upload for id"})
                     return
                 docker_mode = docker_mode_raw or ("new" if "docker" in parts_map else "none")
@@ -2226,24 +3103,41 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 if docker_mode == "inherit" and not sess.restore_docker:
                     self._send_json(400, {"error": "docker=inherit requires a restored docker archive"})
                     return
-                sess.pending.pop(snap_id)
+                sess.pending.pop(snap_id, None)
 
             upper_entry = parts_map["upper"]
             docker_entry = parts_map.get("docker") if docker_mode == "new" else None
             completed_entries: set[str] = set()
             uncompleted = [e for e in (upper_entry, docker_entry) if e is not None]
+            staged_wb_keys: list[str] = []
+            manifest_written = False
+
+            def cleanup_failed_commit() -> None:
+                if not manifest_written:
+                    daemon.rollback_s3_writebacks(staged_wb_keys)
+                else:
+                    daemon.start_s3_writebacks(staged_wb_keys)
+                for entry in uncompleted:
+                    if entry.get("upload_id") and entry["part"] not in completed_entries:
+                        try:
+                            sess.s3.abort_multipart(entry["data_key"], entry["upload_id"])
+                        except Exception:
+                            pass
+                    elif not manifest_written and entry.get("local_flushed"):
+                        daemon.unpin_cache_blob(str(entry["data_key"]), kind="pending_s3")
+
             try:
-                if any(e.get("upload_id") for e in uncompleted):
+                if any(not e.get("local_flushed") and e.get("upload_id") for e in uncompleted):
                     if sess.s3.object_exists(f"snapshots/{snap_id}.json"):
                         raise S3ConflictError(409, f"S3 key already exists: snapshots/{snap_id}.json")
                 if is_exit and not sess.boot:
                     raise ValueError("session missing boot id for exit record")
 
                 for entry in uncompleted:
-                    if entry.get("upload_id"):
+                    if not entry.get("local_flushed") and entry.get("upload_id"):
                         sess.s3.complete_multipart(entry["data_key"], entry["upload_id"], entry["parts"])
                     completed_entries.add(entry["part"])
-                    if not entry.get("verified_by_proxy"):
+                    if not entry.get("local_flushed") and not entry.get("verified_by_proxy"):
                         headed = sess.s3.head_object(entry["data_key"])
                         if headed is not None:
                             if headed <= 0 or headed != int(entry["size_bytes"]):
@@ -2269,6 +3163,8 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     "sandbox": sess.sandbox,
                     "createdAt": now,
                 }
+                if daemon.node_name:
+                    manifest["cacheNode"] = daemon.node_name
                 base_id = ""
                 if kind == "delta" and sess.restore_base is not None:
                     base_id = str(sess.restore_base["id"])
@@ -2299,6 +3195,19 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     if rd.get("digest"):
                         manifest["dockerDigest"] = str(rd["digest"])
 
+                wb_items = [
+                    {
+                        "bucket": sess.bucket,
+                        "region": sess.region,
+                        "key": str(entry["data_key"]),
+                        "contentType": "application/zstd" if entry["compression"] == "zstd" else "application/gzip",
+                        "sizeBytes": int(entry["size_bytes"]),
+                    }
+                    for entry in uncompleted
+                    if entry.get("local_flushed")
+                ]
+                staged_wb_keys = daemon.stage_s3_writebacks(wb_items)
+
                 ref_ids: set[str] = set()
                 if base_id and base_id != snap_id:
                     ref_ids.add(base_id)
@@ -2313,6 +3222,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     "application/json",
                     if_none_match=True,
                 )
+                manifest_written = True
 
                 full_id = f"nitro:s3:{snap_id}"
                 if is_exit:
@@ -2324,38 +3234,40 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                         if_none_match=True,
                     )
 
-                daemon.warm_cache_blob(sess.s3, upper_entry["data_key"], timeout=1.0)
-                if docker_entry is not None:
-                    daemon.warm_cache_blob(sess.s3, docker_entry["data_key"], timeout=1.0)
+                flushed_keys = [str(entry["data_key"]) for entry in uncompleted if entry.get("local_flushed")]
+                if flushed_keys:
+                    daemon.start_s3_writebacks(flushed_keys)
+                for entry in uncompleted:
+                    if not entry.get("local_flushed"):
+                        daemon.warm_cache_blob(sess.s3, str(entry["data_key"]), timeout=1.0)
 
-                res = {"snapshot": full_id, "sizeBytes": upper_size, "kind": kind}
+                res: dict[str, object] = {
+                    "snapshot": full_id,
+                    "sizeBytes": upper_size,
+                    "kind": kind,
+                    "dataKey": upper_entry["data_key"],
+                }
+                if "base" in manifest and isinstance(manifest["base"], dict):
+                    res["base"] = {
+                        "id": manifest["base"]["id"],
+                        "dataKey": manifest["base"]["dataKey"],
+                    }
+                if "dockerKey" in manifest:
+                    res["dockerKey"] = manifest["dockerKey"]
+                if flushed_keys:
+                    res["localFlushedKeys"] = flushed_keys
                 with sess.lock:
                     sess.committed[snap_id] = res
                 daemon.checkpoint()
                 self._send_json(200, res)
             except S3ConflictError as e:
-                for entry in uncompleted:
-                    if entry.get("upload_id") and entry["part"] not in completed_entries:
-                        try:
-                            sess.s3.abort_multipart(entry["data_key"], entry["upload_id"])
-                        except Exception:
-                            pass
+                cleanup_failed_commit()
                 self._send_json(409 if e.status == 409 else e.status, {"error": str(e)})
             except ValueError as e:
-                for entry in uncompleted:
-                    if entry.get("upload_id") and entry["part"] not in completed_entries:
-                        try:
-                            sess.s3.abort_multipart(entry["data_key"], entry["upload_id"])
-                        except Exception:
-                            pass
+                cleanup_failed_commit()
                 self._send_json(400, {"error": str(e)})
             except Exception as e:
-                for entry in uncompleted:
-                    if entry.get("upload_id") and entry["part"] not in completed_entries:
-                        try:
-                            sess.s3.abort_multipart(entry["data_key"], entry["upload_id"])
-                        except Exception:
-                            pass
+                cleanup_failed_commit()
                 self._send_json(502, {"error": str(e)})
 
     return SandboxHandler
@@ -2432,6 +3344,11 @@ def make_admin_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                         "sessions": daemon.active_count(),
                     },
                 )
+                return
+
+            if method == "GET" and path == "/admin/pending-uploads":
+                pending = daemon.pending_uploads_snapshot()
+                self._send_json(200, {"pending": pending, "count": len(pending)})
                 return
 
             if method == "POST" and path == "/admin/sessions/bulk":
@@ -2525,6 +3442,7 @@ def run_daemon(cfg_path: str) -> None:
 
     def on_signal(signum: int) -> None:
         log("received signal", signum, "shutting down")
+        daemon.begin_shutdown()
         stop_event.set()
         threading.Thread(target=data_server.shutdown, daemon=True).start()
         threading.Thread(target=admin_server.shutdown, daemon=True).start()
@@ -2546,6 +3464,7 @@ def run_daemon(cfg_path: str) -> None:
         while not stop_event.wait(reaper_interval):
             try:
                 daemon.reap_expired()
+                daemon.requeue_stalled_writebacks()
             except Exception as e:
                 log("reaper error:", e)
 
@@ -2581,9 +3500,21 @@ def run_daemon(cfg_path: str) -> None:
     try:
         data_server.serve_forever()
     finally:
+        daemon.begin_shutdown()
         stop_event.set()
         stop_sig()
         admin_server.shutdown()
+        raw_drain = cfg.get("drain_timeout_seconds")
+        # Share one shutdown budget (capped at 105s) across commit wait + S3 writeback drain
+        # so snapshot-daemon finishes before blob-cache (110s) and K8s SIGKILL (120s).
+        total_budget = min(105.0, float(raw_drain if raw_drain is not None else 105.0))
+        shutdown_deadline = time.monotonic() + max(0.0, total_budget)
+        commit_wait = min(30.0, max(0.0, shutdown_deadline - time.monotonic()))
+        left_commits = daemon.wait_active_commits(timeout=commit_wait)
+        if left_commits > 0:
+            log(f"shutdown proceeding with {left_commits} active commit(s) still running")
+        drain_timeout = max(0.0, shutdown_deadline - time.monotonic())
+        daemon.drain_pending_uploads(timeout=drain_timeout)
         daemon.abort_all()
         data_server.server_close()
         admin_server.server_close()

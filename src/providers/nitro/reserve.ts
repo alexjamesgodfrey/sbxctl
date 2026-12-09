@@ -20,7 +20,7 @@ import type { ImageSpec, PluginCommand } from "../../core/plugin.ts"
 import { SbxError, validateReserveKey } from "../../core/provider.ts"
 import { served, servedAdmin } from "../../core/served.ts"
 import { me } from "../../core/shared.ts"
-import type { Cluster } from "./cluster.ts"
+import { restoreBlobKeys, type Cluster } from "./cluster.ts"
 import { imageHash, type ImageBuilder } from "./images.ts"
 import type { WatchEvent } from "./k8s.ts"
 import { parsePrebuiltId, RESERVATION_KEY, type NitroConfig, type NitroTransport } from "./types.ts"
@@ -106,6 +106,8 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
     if (over.length) await cluster.deletePodsByNames(over.map((pod) => String(pod.metadata.name)))
     return all.filter((pod) => !over.includes(pod))
   }
+
+  const prewarmById = new Map<string, ReadonlyArray<string>>()
 
   const reservations = (pods: ReadonlyArray<KubeObject>): Reservation[] => {
     const byId = new Map<string, KubeObject[]>()
@@ -206,6 +208,12 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
     const expires = new Date(Date.now() + request.seconds * 1000).toISOString()
     const profileLabel = labelOf(profile)
     const ownerLabel = labelOf(me())
+    const prewarmKeys = restoreBlobKeys(resolved?.restore)
+    if (prewarmKeys.length) prewarmById.set(id, prewarmKeys)
+    const prewarmP =
+      prewarmKeys.length && cluster.prewarmSnapshotBlobs
+        ? cluster.prewarmSnapshotBlobs(prewarmKeys, { pin: true }).catch(() => ({ warmed: 0, failed: prewarmKeys.length }))
+        : null
     let pods: KubeObject[]
     if (request.warm) {
       const [, proxyInfo] = await Promise.all([
@@ -274,7 +282,10 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
       }))
     }
     try {
-      await cluster.apply(`holding room on ${config.description}`, pods)
+      await Promise.all([
+        cluster.apply(`holding room on ${config.description}`, pods),
+        ...(prewarmP ? [prewarmP] : []),
+      ])
     } catch (cause) {
       const said = cause instanceof Error ? cause.message : String(cause)
       if (/PriorityClass/i.test(said)) {
@@ -328,14 +339,42 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
         },
         timeoutMs,
       )
-      if (done) return result
+      if (done) {
+        const prewarmKeys = prewarmById.get(id)
+        if (prewarmKeys?.length && cluster.prewarmSnapshotBlobs) {
+          prewarmById.delete(id)
+          const nodeNames = [...new Set([...pods.values()].map((p) => String(p.spec?.nodeName ?? "")).filter(Boolean))]
+          if (nodeNames.length) {
+            await cluster.prewarmSnapshotBlobs(prewarmKeys, { pin: true, nodes: nodeNames }).catch(() => undefined)
+          }
+        }
+        return result
+      }
       const remaining = (result as Reservation | null)?.slots ?? 0
       const ready = (result as Reservation | null)?.ready ?? 0
       throw fail(`${remaining - ready} of reservation ${id}'s slots were not ready after ${Math.round(timeoutMs / 60_000)} minutes: kubectl -n ${config.namespace} describe pod -l ${RESERVATION}=${id}`)
     }
     for (const deadline = Date.now() + timeoutMs; ; await transport.sleep(3000)) {
-      const now = reservations(await slots(profile)).find((r) => r.id === id) ?? null
-      if (!now || now.ready === now.slots) return now
+      const slotPods = await slots(profile)
+      const now = reservations(slotPods).find((r) => r.id === id) ?? null
+      if (!now || now.ready === now.slots) {
+        const prewarmKeys = prewarmById.get(id)
+        if (now && prewarmKeys?.length && cluster.prewarmSnapshotBlobs) {
+          prewarmById.delete(id)
+          const nodeNames = [
+            ...new Set(
+              slotPods
+                .filter((p) => p.metadata?.labels?.[RESERVATION] === id && !p.metadata?.deletionTimestamp)
+                .map((p) => String(p.spec?.nodeName ?? ""))
+                .filter(Boolean),
+            ),
+          ]
+          if (nodeNames.length) {
+            await cluster.prewarmSnapshotBlobs(prewarmKeys, { pin: true, nodes: nodeNames }).catch(() => undefined)
+          }
+        }
+        return now
+      }
       if (now.ready !== said) say(`${now.ready} of ${now.slots} ready: the rest wait for a node, or for the image on it`)
       said = now.ready
       if (Date.now() >= deadline) throw fail(`${now.slots - now.ready} of reservation ${id}'s slots were not ready after ${Math.round(timeoutMs / 60_000)} minutes: kubectl -n ${config.namespace} describe pod -l ${RESERVATION}=${id}`)
@@ -383,15 +422,16 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
       }
     }
     await Promise.all(
-      found.map((r) =>
+      found.map((r) => {
+        prewarmById.delete(r.id)
         // Until they are gone: room that is still being given back looks taken to whatever is made
         // next, and the cluster would bring a node for it that nobody needs.
-        cluster.deletePodsBySelector(
+        return cluster.deletePodsBySelector(
           `letting reservation ${r.id} go`,
           `${mine(profile, r.warm ? "standby" : "reservation")},${RESERVATION}=${r.id}`,
           120,
-        ),
-      ),
+        )
+      }),
     )
     return found
   }
