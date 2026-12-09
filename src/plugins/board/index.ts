@@ -356,21 +356,98 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
       },
       {
         name: "board channels",
-        summary: "list board channels, or create one ad-hoc (--create PATH; posting to any channel creates it too)",
+        summary: "list board channels, or create/update ad-hoc scoped channels (--create PATH [--members a,b], --scopes, --channel PATH --add-member|--remove-member|--unscope)",
         remote: true,
         options: {
           prefix: { type: "string", description: "only channels starting with PREFIX" },
           limit: { type: "string", description: "max channels to return (1-200)" },
           create: { type: "string", description: "create channel PATH" },
+          members: { type: "string", description: "comma-separated sandbox members allowed in the channel" },
+          scopes: { type: "boolean", description: "list scoped channels visible to you" },
+          channel: { type: "string", description: "scoped channel PATH to update or unscope" },
+          "add-member": { type: "string", multiple: true, description: "add sandbox member to --channel (repeatable)" },
+          "remove-member": { type: "string", multiple: true, description: "remove sandbox member from --channel (repeatable)" },
+          unscope: { type: "boolean", description: "remove membership restrictions from --channel" },
           ...jsonOpt,
         },
         run: async (ctx, { values }) => {
+          const splitMembers = (raw: unknown): string[] =>
+            Array.isArray(raw)
+              ? raw.flatMap((v) => String(v).split(",")).map((m) => m.trim()).filter(Boolean)
+              : typeof raw === "string"
+                ? raw.split(",").map((m) => m.trim()).filter(Boolean)
+                : []
+          const scopesMode = values.scopes === true
           const createPath = typeof values.create === "string" ? values.create.trim().replace(/^#+/, "") : ""
-          if (createPath) {
-            const created = await withBoard(ctx, (call) => call("/channels", { method: "POST", body: { path: createPath } }))
-            if (values.json) return console.log(JSON.stringify(created, null, 2))
-            return console.log(`created channel ${createPath}`)
+          const channelPath = typeof values.channel === "string" ? values.channel.trim().replace(/^#+/, "") : ""
+          const hasMembers = typeof values.members === "string"
+          const addMembers = splitMembers(values["add-member"])
+          const removeMembers = splitMembers(values["remove-member"])
+          const unscopeMode = values.unscope === true
+
+          if ((addMembers.length > 0 || removeMembers.length > 0 || unscopeMode) && !channelPath) {
+            throw new Error("--add-member, --remove-member, and --unscope require --channel PATH")
           }
+          if (hasMembers && !createPath && !channelPath) {
+            throw new Error("--members requires --create PATH or --channel PATH")
+          }
+          if (createPath && channelPath) {
+            throw new Error("use either --create or --channel, not both")
+          }
+          if (scopesMode && (createPath || channelPath || hasMembers || addMembers.length > 0 || removeMembers.length > 0 || unscopeMode)) {
+            throw new Error("--scopes cannot be combined with --create, --channel, or member flags")
+          }
+          if (unscopeMode && (hasMembers || addMembers.length > 0 || removeMembers.length > 0)) {
+            throw new Error("--unscope cannot be combined with member flags")
+          }
+          if (channelPath && !unscopeMode && !hasMembers && addMembers.length === 0 && removeMembers.length === 0) {
+            throw new Error("--channel PATH requires --add-member, --remove-member, --members, or --unscope")
+          }
+
+          if (scopesMode) {
+            const res = (await withBoard(ctx, (call) => call("/scopes"))) as {
+              scopes?: Array<{ path: string; members: string[]; createdBy?: string }>
+            }
+            if (values.json) return console.log(JSON.stringify(res, null, 2))
+            const list = res.scopes ?? []
+            if (!list.length) return console.log("no scoped channels")
+            for (const s of list) {
+              console.log(`${s.path.padEnd(24)} members: ${s.members.join(", ") || "(none)"}`)
+            }
+            return
+          }
+
+          if (createPath) {
+            const members = hasMembers ? splitMembers(values.members) : undefined
+            const created = (await withBoard(ctx, (call) =>
+              call("/channels", {
+                method: "POST",
+                body: { path: createPath, ...(members !== undefined ? { members } : {}) },
+              }),
+            )) as { scope?: { members?: string[] } }
+            if (values.json) return console.log(JSON.stringify(created, null, 2))
+            const suffix = created.scope ? ` (scoped to: ${created.scope.members?.join(", ") || "creator"})` : ""
+            return console.log(`created channel ${createPath}${suffix}`)
+          }
+
+          if (channelPath && unscopeMode) {
+            const res = await withBoard(ctx, (call) => call("/scopes", { method: "DELETE", query: { path: channelPath } }))
+            if (values.json) return console.log(JSON.stringify(res, null, 2))
+            return console.log(`unscoped ${channelPath}`)
+          }
+
+          if (channelPath) {
+            const body: Record<string, unknown> = { path: channelPath }
+            if (hasMembers) body.members = splitMembers(values.members)
+            if (addMembers.length > 0) body.add = addMembers
+            if (removeMembers.length > 0) body.remove = removeMembers
+            const updated = (await withBoard(ctx, (call) => call("/scopes", { method: "PATCH", body }))) as {
+              scope?: { path?: string; members?: string[] }
+            }
+            if (values.json) return console.log(JSON.stringify(updated, null, 2))
+            return console.log(`updated ${channelPath}: members ${updated.scope?.members?.join(", ") || "(none)"}`)
+          }
+
           const limit = positiveInt(values.limit, "--limit", 200)
           const prefix = typeof values.prefix === "string" ? values.prefix.trim() : undefined
           const res = (await withBoard(ctx, (call) =>

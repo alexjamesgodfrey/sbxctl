@@ -36,6 +36,7 @@ const {
   verifyBoardSandboxToken,
   verifyBoardUserToken,
 } = await import("../src/control/board-token.ts")
+const { rewriteSandboxMentions } = await import("../src/control/board-host.ts")
 const { board } = await import("../src/plugins/board/index.ts")
 const { egressAllow } = await import("../src/plugins/egress/index.ts")
 const { oidc } = await import("../src/auth/oidc.ts")
@@ -122,6 +123,71 @@ describe("board HMAC tokens and scope enforcement", () => {
 
     const admin = narrowCanHeader("*=read,post,react,label,sync", null, { allowManage: true, allowSync: true })
     expect(admin).toEqual({ ok: true, can: null })
+
+    // Explicit empty deny entries are validated in mixed rules, refused alone, and preserved during narrowing.
+    expect(validateSandboxCan("*=read,post;secret/=")).toBe("*=read,post;secret/=")
+    expect(() => validateSandboxCan("secret/=")).toThrow()
+
+    const denyPreserved = narrowCanHeader("*=read,post", null, {
+      allowManage: false,
+      allowSync: false,
+      deniedPatterns: ["coord/a-b-c/"],
+    })
+    expect(denyPreserved.ok).toBe(true)
+    if (denyPreserved.ok) {
+      expect(denyPreserved.can).toContain("coord/a-b-c/=")
+    }
+
+    const subPathDropped = narrowCanHeader("coord/a-b-c/sub=read,post;dev/=read,post", null, {
+      allowManage: false,
+      allowSync: false,
+      deniedPatterns: ["coord/a-b-c/"],
+    })
+    expect(subPathDropped).toEqual({ ok: true, can: "dev/=read,post" })
+
+    const allDenied = narrowCanHeader("coord/a-b-c/=read,post", null, {
+      allowManage: false,
+      allowSync: false,
+      deniedPatterns: ["coord/a-b-c/"],
+    })
+    expect(allDenied.ok).toBe(false)
+    if (!allDenied.ok) expect(allDenied.status).toBe(403)
+
+    const adminWithDeny = narrowCanHeader("*=all", null, {
+      allowManage: true,
+      allowSync: true,
+      deniedPatterns: ["secret/"],
+    })
+    expect(adminWithDeny.ok).toBe(true)
+    if (adminWithDeny.ok) expect(adminWithDeny.can).toContain("secret/=")
+
+    const tooManyDenies = Array.from({ length: 300 }, (_, i) => `scoped/room-${i}/`)
+    const overflow = narrowCanHeader("*=read,post", null, {
+      allowManage: false,
+      allowSync: false,
+      deniedPatterns: tooManyDenies,
+    })
+    expect(overflow.ok).toBe(false)
+    if (!overflow.ok) expect(overflow.status).toBe(400)
+  })
+
+  test("settles @[actor], @[agent a], @[owner/sandbox], and @sandbox mentions while preserving exact actors, emails, and code", () => {
+    const sandboxes = [
+      { name: "a", owner: "ada", status: "awake" },
+      { name: "agent-a", owner: "ada", status: "asleep" },
+      { name: "c", owner: "bo", status: "asleep" },
+    ]
+    const input = [
+      "Ping @[a], @[agent a], @[bo/c], @bo/c, and owner @[ada].",
+      "Keep @[sbx:user:ada+a], @[ada@example.com], `@[a]`, and:",
+      "```",
+      "@[a] @[agent a]",
+      "```",
+    ].join("\n")
+    const out = rewriteSandboxMentions(input, sandboxes)
+    expect(out).toContain("Ping @[sbx:user:ada+a], @[sbx:user:ada+agent-a], @[sbx:user:bo+c], @[sbx:user:bo+c], and owner @[sbx:user:ada].")
+    expect(out).toContain("Keep @[sbx:user:ada+a], @[ada@example.com], `@[a]`, and:")
+    expect(out).toContain("```\n@[a] @[agent a]\n```")
   })
 
   test("sanitizes profile labels and signs/verifies sandbox + user tokens", () => {
@@ -1060,6 +1126,472 @@ describe("board mention settlement and wake-on-inbox", () => {
     } finally {
       cp.stop()
       issuerServer.stop(true)
+      await new Promise((r) => setTimeout(r, 80))
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 5. Scoped channels & membership enforcement
+
+describe("scoped channels and membership enforcement", () => {
+  test("creates member-scoped channels (no manage/sync), enforces reads/posts/wake-on-inbox, supports updates, persists across restart, and works via MCP and CLI", async () => {
+    const scopeDir = join(TMP, "scoped-channels")
+    const boardDataDir = join(scopeDir, "board-data")
+    const cfgDir = join(scopeDir, "cfg")
+    const stateDir = join(scopeDir, "state")
+    mkdirSync(boardDataDir, { recursive: true })
+    mkdirSync(cfgDir, { recursive: true })
+    mkdirSync(stateDir, { recursive: true })
+
+    const recordsFile = join(scopeDir, "records.json")
+    const callsLog = join(scopeDir, "calls.jsonl")
+    const fakeSbx = join(scopeDir, "fake-sbx.mjs")
+
+    const setRecords = (rows: Array<{ name: string; owner: string; status: string }>) => {
+      writeFileSync(recordsFile, JSON.stringify({ team: rows }))
+    }
+    const readWakeCalls = () => {
+      if (!existsSync(callsLog)) return [] as Array<{ user: string | null; argv: string[] }>
+      return readFileSync(callsLog, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { user: string | null; argv: string[] })
+    }
+    const pollUntil = async <T>(fn: () => T | null | false | undefined, timeoutMs = 6000): Promise<T> => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        const res = fn()
+        if (res) return res
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      throw new Error("timed out polling condition")
+    }
+
+    writeFileSync(
+      fakeSbx,
+      [
+        'import { appendFileSync, readFileSync } from "node:fs";',
+        'const args = process.argv.slice(2);',
+        'const pIdx = args.indexOf("-p");',
+        'const rest = pIdx >= 0 ? args.slice(0, pIdx).concat(args.slice(pIdx + 2)) : args;',
+        'const cmd = rest[0];',
+        `const recPath = ${JSON.stringify(recordsFile)};`,
+        `const logPath = ${JSON.stringify(callsLog)};`,
+        'const all = JSON.parse(readFileSync(recPath, "utf8"));',
+        'if (cmd === "_records") {',
+        '  console.log(JSON.stringify({ sandboxes: all.team ?? [] }));',
+        '} else if (cmd === "up") {',
+        '  const name = rest[1];',
+        '  await new Promise((r) => setTimeout(r, 40));',
+        '  appendFileSync(logPath, JSON.stringify({ user: process.env.SBX_USER ?? null, argv: rest }) + "\\n");',
+        '  console.log(JSON.stringify({ name, status: "awake" }));',
+        '} else {',
+        '  console.log("{}");',
+        '}',
+      ].join("\n"),
+    )
+
+    setRecords([
+      { name: "a", owner: "ada", status: "awake" },
+      { name: "b", owner: "ada", status: "awake" },
+      { name: "c", owner: "bo", status: "awake" },
+      { name: "d", owner: "ada", status: "awake" },
+    ])
+
+    const subtle = crypto.subtle as unknown as {
+      generateKey: (alg: unknown, ext: boolean, usages: string[]) => Promise<{ publicKey: unknown; privateKey: unknown }>
+      exportKey: (fmt: "jwk", key: unknown) => Promise<Record<string, unknown>>
+      sign: (alg: unknown, key: unknown, data: Uint8Array) => Promise<ArrayBuffer>
+    }
+    const pair = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])
+    const jwk = { ...(await subtle.exportKey("jwk", pair.publicKey)), kid: "k1", alg: "EdDSA", use: "sig" }
+    const b64 = (d: string | Uint8Array) => Buffer.from(d as Uint8Array).toString("base64url")
+    let issuerOrigin = ""
+    const issuerServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (req) => {
+        const u = new URL(req.url)
+        const j = (v: unknown) => new Response(JSON.stringify(v), { headers: { "content-type": "application/json" } })
+        if (u.pathname === "/.well-known/openid-configuration") {
+          return j({ issuer: issuerOrigin, jwks_uri: `${issuerOrigin}/jwks`, token_endpoint: `${issuerOrigin}/token` })
+        }
+        if (u.pathname === "/jwks") return j({ keys: [jwk] })
+        return j({ error: "not found" })
+      },
+    })
+    issuerOrigin = `http://127.0.0.1:${issuerServer.port}`
+    const signIdToken = async (email: string) => {
+      const now = Math.floor(Date.now() / 1000)
+      const head = `${b64(JSON.stringify({ alg: "EdDSA", kid: "k1" }))}.${b64(
+        JSON.stringify({ iss: issuerOrigin, aud: "sbx", sub: `u-${email}`, email, email_verified: true, iat: now, exp: now + 3600 }),
+      )}`
+      return `${head}.${b64(new Uint8Array(await subtle.sign({ name: "Ed25519" }, pair.privateKey, new TextEncoder().encode(head))))}`
+    }
+
+    const SCOPE_SECRET = "scope-test-signing-secret-0123456789"
+    const fake = fakeProvider()
+    const root = rootFromInput(join(scopeDir, "cfg.ts"), {
+      profiles: {
+        team: {
+          provider: fake.definition,
+          plugins: [board({ wakeOnInbox: true })],
+          auth: oidc({
+            issuer: issuerOrigin,
+            clientId: "sbx",
+            allow: ["ada@example.com", "bo@example.com", "cy@example.com"],
+            admins: ["ada@example.com"],
+          }),
+        },
+      },
+    })
+
+    const cp1 = serve({
+      root,
+      host: "127.0.0.1",
+      port: 0,
+      say: () => {},
+      wakeEveryMs: 0,
+      boardDir: boardDataDir,
+      boardSecret: SCOPE_SECRET,
+      self: [process.execPath, fakeSbx],
+    })
+
+    const tokA = signBoardSandboxToken({ profile: "team", sandbox: "a", owner: "ada", bootId: "b-a" }, SCOPE_SECRET)
+    const tokB = signBoardSandboxToken({ profile: "team", sandbox: "b", owner: "ada", bootId: "b-b" }, SCOPE_SECRET)
+    const tokC = signBoardSandboxToken({ profile: "team", sandbox: "c", owner: "bo", bootId: "b-c" }, SCOPE_SECRET)
+    const tokD = signBoardSandboxToken({ profile: "team", sandbox: "d", owner: "ada", bootId: "b-d" }, SCOPE_SECRET)
+    const tokAda = await signIdToken("ada@example.com")
+    const tokBo = await signIdToken("bo@example.com")
+    const tokCy = await signIdToken("cy@example.com")
+
+    const callMcp = (baseUrl: string, token: string, toolName: string, args: Record<string, unknown>) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const payload =
+          JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) +
+          "\n" +
+          JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: toolName, arguments: args } }) +
+          "\n"
+        const child = spawn("python3", [MCP_PY], {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: { PATH: process.env.PATH, HOME: process.env.HOME, SBX_BOARD_URL: baseUrl, SBX_BOARD_TOKEN: token },
+        })
+        let stdout = ""
+        let stderr = ""
+        child.stdout.on("data", (d) => {
+          stdout += Buffer.from(d).toString("utf8")
+        })
+        child.stderr.on("data", (d) => {
+          stderr += Buffer.from(d).toString("utf8")
+        })
+        child.on("error", reject)
+        child.on("exit", (code) => {
+          if (code !== 0) {
+            return reject(new Error(`mcp.py exited ${code}: ${stderr}`))
+          }
+          const lines = stdout
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((l) => JSON.parse(l) as { id: number; result?: { content: Array<{ text: string }> } })
+          const callResp = lines.find((r) => r.id === 2)
+          if (!callResp?.result?.content[0]?.text) {
+            return reject(new Error(`unexpected mcp.py output: ${stdout}`))
+          }
+          resolve(JSON.parse(callResp.result.content[0].text) as Record<string, unknown>)
+        })
+        child.stdin.write(payload)
+        child.stdin.end()
+      })
+
+    try {
+      const base1 = `http://127.0.0.1:${cp1.server.port}/v1/board/team`
+
+      // 1. Sandbox `a` creates scoped `coord/a-b-c` via MCP `board_channels({ create, members })` (auto-includes `a`).
+      const mcpCreate = (await callMcp(base1, tokA, "board_channels", { create: "coord/a-b-c", members: ["b", "c"] })) as {
+        channel: { path: string }
+        scope: { path: string; members: string[]; pattern: string }
+      }
+      expect(mcpCreate.channel.path).toBe("coord/a-b-c")
+      expect(mcpCreate.scope.pattern).toBe("coord/a-b-c/")
+      expect(mcpCreate.scope.members).toEqual(["a", "b", "c"])
+
+      const mcpScopes = (await callMcp(base1, tokA, "board_channels", { scopes: true })) as {
+        scopes: Array<{ path: string }>
+      }
+      expect(mcpScopes.scopes.some((s) => s.path === "coord/a-b-c")).toBe(true)
+
+      // 2. Sandbox `a` creates pairwise `dm/a-b` via HTTP `POST /channels`.
+      const dmRes = await fetch(`${base1}/channels`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({ path: "dm/a-b", members: ["b"] }),
+      })
+      expect(dmRes.status).toBe(201)
+
+      // 3. Members `a`, `b`, `c` can read/post/reply in `coord/a-b-c` and subchannel `coord/a-b-c/notes`.
+      const openPost = await fetch(`${base1}/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({ channel: "general", text: "public update" }),
+      })
+      expect(openPost.status).toBe(201)
+
+      // Sleep `b` and `d` before posting `@[b] and @[d]` inside `coord/a-b-c`.
+      setRecords([
+        { name: "a", owner: "ada", status: "awake" },
+        { name: "b", owner: "ada", status: "asleep" },
+        { name: "c", owner: "bo", status: "awake" },
+        { name: "d", owner: "ada", status: "asleep" },
+      ])
+      const secPost = await fetch(`${base1}/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({ channel: "coord/a-b-c", text: "Sync for @[b] and outsider @[d]" }),
+      })
+      expect(secPost.status).toBe(201)
+      const secMsg = (await secPost.json()) as { message: { id: string; text: string } }
+      expect(secMsg.message.text).toContain("@[sbx:user:ada+b]")
+      expect(secMsg.message.text).toContain("@[sbx:user:ada+d]")
+
+      // Only member `b` wakes; outsider `d` must NOT wake even though `@[d]` appeared in text.
+      await pollUntil(() => readWakeCalls().some((w) => w.argv[1] === "b"))
+      await new Promise((r) => setTimeout(r, 120))
+      expect(readWakeCalls().some((w) => w.argv[1] === "d")).toBe(false)
+
+      // Mark all back awake for API checks.
+      setRecords([
+        { name: "a", owner: "ada", status: "awake" },
+        { name: "b", owner: "ada", status: "awake" },
+        { name: "c", owner: "bo", status: "awake" },
+        { name: "d", owner: "ada", status: "awake" },
+      ])
+
+      const bRead = await fetch(`${base1}/messages/${secMsg.message.id}`, { headers: { authorization: `Bearer ${tokB}` } })
+      expect(bRead.status).toBe(200)
+      const cSubPost = await fetch(`${base1}/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokC}`, "content-type": "application/json" },
+        body: JSON.stringify({ channel: "coord/a-b-c/notes", text: "notes from c" }),
+      })
+      expect(cSubPost.status).toBe(201)
+
+      // 4. Outsider `d` (even same owner `ada`) is blocked everywhere on `coord/a-b-c` and `coord/a-b-c/notes`.
+      const dChannels = (await (await fetch(`${base1}/channels`, { headers: { authorization: `Bearer ${tokD}` } })).json()) as {
+        channels: Array<{ path: string }>
+      }
+      expect(dChannels.channels.some((ch) => ch.path.startsWith("coord/a-b-c"))).toBe(false)
+      expect(dChannels.channels.some((ch) => ch.path === "dm/a-b")).toBe(false)
+      expect(dChannels.channels.some((ch) => ch.path === "general")).toBe(true)
+
+      const dGetMsg = await fetch(`${base1}/messages/${secMsg.message.id}`, { headers: { authorization: `Bearer ${tokD}` } })
+      expect(dGetMsg.status).toBe(404)
+      const dReply = await fetch(`${base1}/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokD}`, "content-type": "application/json" },
+        body: JSON.stringify({ re: secMsg.message.id, text: "sneak reply" }),
+      })
+      expect(dReply.status).toBe(404)
+      const dSubPost = await fetch(`${base1}/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokD}`, "content-type": "application/json" },
+        body: JSON.stringify({ channel: "coord/a-b-c/notes", text: "sneak subpost" }),
+      })
+      expect(dSubPost.status).toBe(403)
+      const dScopes = (await (await fetch(`${base1}/scopes`, { headers: { authorization: `Bearer ${tokD}` } })).json()) as {
+        scopes: Array<{ path: string }>
+      }
+      expect(dScopes.scopes).toHaveLength(0)
+      const dPatch = await fetch(`${base1}/scopes`, {
+        method: "PATCH",
+        headers: { authorization: `Bearer ${tokD}`, "content-type": "application/json" },
+        body: JSON.stringify({ path: "coord/a-b-c", add: ["d"] }),
+      })
+      expect(dPatch.status).toBe(404)
+
+      // 5. Anti-hijacking and non-creator authorization checks.
+      const hijackRes = await fetch(`${base1}/channels`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokD}`, "content-type": "application/json" },
+        body: JSON.stringify({ path: "general", members: ["d"] }),
+      })
+      expect(hijackRes.status).toBe(409)
+
+      const overlapParent = await fetch(`${base1}/channels`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({ path: "coord", members: ["b"] }),
+      })
+      expect(overlapParent.status).toBe(409)
+
+      const overlapChild = await fetch(`${base1}/channels`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({ path: "coord/a-b-c/sub", members: ["b"] }),
+      })
+      expect(overlapChild.status).toBe(409)
+
+      const bPatch = await fetch(`${base1}/scopes`, {
+        method: "PATCH",
+        headers: { authorization: `Bearer ${tokB}`, "content-type": "application/json" },
+        body: JSON.stringify({ path: "coord/a-b-c", remove: ["c"] }),
+      })
+      expect(bPatch.status).toBe(403)
+      const bDel = await fetch(`${base1}/scopes?path=coord%2Fa-b-c`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${tokB}` },
+      })
+      expect(bDel.status).toBe(403)
+
+      // Token with x-board-can restricting to `other/` cannot create a scoped channel under `coord/`.
+      const narrowCreate = await fetch(`${base1}/channels`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokB}`, "x-board-can": "other/=read,post", "content-type": "application/json" },
+        body: JSON.stringify({ path: "coord/blocked", members: ["b"] }),
+      })
+      expect(narrowCreate.status).toBe(403)
+
+      // 6. Non-admin human ownership visibility vs profile admin.
+      // `bo` owns member `c` (so `bo` sees `coord/a-b-c`, NOT `dm/a-b`).
+      const boScopes = (await (await fetch(`${base1}/scopes`, { headers: { authorization: `Bearer ${tokBo}` } })).json()) as {
+        scopes: Array<{ path: string }>
+      }
+      expect(boScopes.scopes.map((s) => s.path)).toEqual(["coord/a-b-c"])
+      const boReadCoord = await fetch(`${base1}/messages/${secMsg.message.id}`, { headers: { authorization: `Bearer ${tokBo}` } })
+      expect(boReadCoord.status).toBe(200)
+      const boCh = (await (await fetch(`${base1}/channels`, { headers: { authorization: `Bearer ${tokBo}` } })).json()) as {
+        channels: Array<{ path: string }>
+      }
+      expect(boCh.channels.some((c) => c.path === "dm/a-b")).toBe(false)
+
+      // `cy` owns no member sandboxes -> sees neither scoped channel.
+      const cyReadCoord = await fetch(`${base1}/messages/${secMsg.message.id}`, { headers: { authorization: `Bearer ${tokCy}` } })
+      expect(cyReadCoord.status).toBe(404)
+
+      // Admin `ada` sees all scoped channels.
+      const adaScopes = (await (await fetch(`${base1}/scopes`, { headers: { authorization: `Bearer ${tokAda}` } })).json()) as {
+        scopes: Array<{ path: string }>
+      }
+      expect(adaScopes.scopes.map((s) => s.path).sort()).toEqual(["coord/a-b-c", "dm/a-b"])
+
+      // 7. Dynamic membership update via MCP `board_channels({ channel, add_members, remove_members })`: add `d`, remove `c`.
+      const mcpPatch = (await callMcp(base1, tokA, "board_channels", {
+        channel: "coord/a-b-c",
+        add_members: ["d"],
+        remove_members: ["c"],
+      })) as { scope: { members: string[] } }
+      expect(mcpPatch.scope.members).toEqual(["a", "b", "d"])
+
+      expect((await fetch(`${base1}/messages/${secMsg.message.id}`, { headers: { authorization: `Bearer ${tokD}` } })).status).toBe(200)
+      expect((await fetch(`${base1}/messages/${secMsg.message.id}`, { headers: { authorization: `Bearer ${tokC}` } })).status).toBe(404)
+
+      // 8. Restart `serve()` with the same `boardDir` and verify `sbx-scopes.json` persists across restarts.
+      cp1.stop()
+      await new Promise((r) => setTimeout(r, 80))
+
+      const cp2 = serve({
+        root,
+        host: "127.0.0.1",
+        port: 0,
+        say: () => {},
+        wakeEveryMs: 0,
+        boardDir: boardDataDir,
+        boardSecret: SCOPE_SECRET,
+        self: [process.execPath, fakeSbx],
+      })
+      try {
+        const base2 = `http://127.0.0.1:${cp2.server.port}/v1/board/team`
+        expect((await fetch(`${base2}/messages/${secMsg.message.id}`, { headers: { authorization: `Bearer ${tokD}` } })).status).toBe(200)
+        expect((await fetch(`${base2}/messages/${secMsg.message.id}`, { headers: { authorization: `Bearer ${tokC}` } })).status).toBe(404)
+      } finally {
+        cp2.stop()
+        await new Promise((r) => setTimeout(r, 80))
+      }
+    } finally {
+      cp1.stop()
+      issuerServer.stop(true)
+      await new Promise((r) => setTimeout(r, 80))
+    }
+  })
+
+  test("sbx board channels CLI supports --create --members, --scopes, --channel --add-member, and --unscope", async () => {
+    const cliDir = join(TMP, "scoped-cli")
+    const cfgDir = join(cliDir, "cfg")
+    const stateDir = join(cliDir, "state")
+    mkdirSync(cfgDir, { recursive: true })
+    mkdirSync(stateDir, { recursive: true })
+
+    writeFileSync(
+      join(cfgDir, "config.toml"),
+      'default_profile = "team"\n\n[profiles.team.modal]\nprofile = "m"\n\n[profiles.team.ssh]\nenabled = true\n\n[profiles.team.board]\nenabled = true\n',
+    )
+    const CLI_SECRET = "scoped-cli-secret-0123456789"
+    const cp = serve({
+      root: tomlRoot(join(cfgDir, "config.toml")),
+      host: "127.0.0.1",
+      port: 0,
+      say: () => {},
+      wakeEveryMs: 0,
+      boardMemory: true,
+      boardSecret: CLI_SECRET,
+      self: ["env", `SBX_CONFIG_DIR=${cfgDir}`, `SBX_STATE_DIR=${stateDir}`, process.execPath, SRC_CLI],
+    })
+
+    const tokC = signBoardSandboxToken({ profile: "team", sandbox: "c", owner: "bo", bootId: "b-c" }, CLI_SECRET)
+    const runForwarded = async (argv: string[]) => {
+      const r = await fetch(`http://127.0.0.1:${cp.server.port}/v1/call`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ profile: "team", argv }),
+      })
+      expect(r.status).toBe(200)
+      const data = (await r.json()) as { exit: number; stdout: string; stderr: string }
+      expect(data.exit).toBe(0)
+      return JSON.parse(data.stdout) as Record<string, unknown>
+    }
+
+    try {
+      const base = `http://127.0.0.1:${cp.server.port}/v1/board/team`
+
+      const cliCreated = (await runForwarded(["board", "channels", "--create", "coord/cli-room", "--members", "b", "--json"])) as {
+        channel: { path: string }
+        scope: { members: string[] }
+      }
+      expect(cliCreated.channel.path).toBe("coord/cli-room")
+      expect(cliCreated.scope.members).toEqual(["b"])
+
+      const cliScopes = (await runForwarded(["board", "channels", "--scopes", "--json"])) as {
+        scopes: Array<{ path: string }>
+      }
+      expect(cliScopes.scopes.some((s) => s.path === "coord/cli-room")).toBe(true)
+
+      const cliPatched = (await runForwarded(["board", "channels", "--channel", "coord/cli-room", "--add-member", "a", "--json"])) as {
+        scope: { members: string[] }
+      }
+      expect(cliPatched.scope.members).toEqual(["b", "a"])
+
+      const cBlockedCli = await fetch(`${base}/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokC}`, "content-type": "application/json" },
+        body: JSON.stringify({ channel: "coord/cli-room", text: "blocked?" }),
+      })
+      expect(cBlockedCli.status).toBe(403)
+
+      const cliUnscoped = (await runForwarded(["board", "channels", "--channel", "coord/cli-room", "--unscope", "--json"])) as {
+        removed: string
+      }
+      expect(cliUnscoped.removed).toBe("coord/cli-room")
+
+      const cAllowedNow = await fetch(`${base}/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokC}`, "content-type": "application/json" },
+        body: JSON.stringify({ channel: "coord/cli-room", text: "open now" }),
+      })
+      expect(cAllowedNow.status).toBe(201)
+    } finally {
+      cp.stop()
       await new Promise((r) => setTimeout(r, 80))
     }
   })

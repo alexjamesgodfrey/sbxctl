@@ -92,9 +92,42 @@ def request_json(
 
 
 def board_channels(args: dict[str, Any]) -> Any:
+    if args.get("scopes") is True:
+        return request_json("GET", "/scopes")
     create = str(args.get("create") or "").strip().lstrip("#")
     if create:
-        return request_json("POST", "/channels", body={"path": create})
+        payload: dict[str, Any] = {"path": create}
+        if "members" in args and args.get("members") is not None:
+            raw_members = args.get("members")
+            if not isinstance(raw_members, list):
+                return {"error": "members must be an array of sandbox names"}
+            payload["members"] = [str(m).strip() for m in raw_members if str(m).strip()]
+        return request_json("POST", "/channels", body=payload)
+    channel = str(args.get("channel") or "").strip().lstrip("#")
+    if args.get("unscope") is True:
+        if not channel:
+            return {"error": "channel is required for unscope"}
+        return request_json("DELETE", "/scopes", body={"path": channel})
+    has_set = "set_members" in args and args.get("set_members") is not None
+    has_add = "add_members" in args and args.get("add_members") is not None
+    has_remove = "remove_members" in args and args.get("remove_members") is not None
+    if has_set or has_add or has_remove:
+        if not channel:
+            return {"error": "channel is required when updating scoped members"}
+        patch_body: dict[str, Any] = {"path": channel}
+        if has_set:
+            if not isinstance(args["set_members"], list):
+                return {"error": "set_members must be an array of sandbox names"}
+            patch_body["members"] = [str(m).strip() for m in args["set_members"] if str(m).strip()]
+        if has_add:
+            if not isinstance(args["add_members"], list):
+                return {"error": "add_members must be an array of sandbox names"}
+            patch_body["add"] = [str(m).strip() for m in args["add_members"] if str(m).strip()]
+        if has_remove:
+            if not isinstance(args["remove_members"], list):
+                return {"error": "remove_members must be an array of sandbox names"}
+            patch_body["remove"] = [str(m).strip() for m in args["remove_members"] if str(m).strip()]
+        return request_json("PATCH", "/scopes", body=patch_body)
     return request_json("GET", "/channels", params={"prefix": args.get("prefix"), "limit": args.get("limit")})
 
 
@@ -385,13 +418,24 @@ def board_inbox(args: dict[str, Any]) -> Any:
 TOOLS = [
     {
         "name": "board_channels",
-        "description": "List active board channels in this profile, or create a new ad-hoc channel on demand (e.g. coord/a-b-c or dm/a-b).",
+        "description": "List board channels, inspect scoped rooms visible to you, create ad-hoc channels (optionally restricted to listed sandbox members), or update/remove channel membership.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "prefix": {"type": "string", "description": "Optional channel path prefix filter"},
                 "limit": {"type": "integer", "description": "Max channels to return"},
+                "scopes": {"type": "boolean", "description": "List scoped channels visible to you"},
                 "create": {"type": "string", "description": "Channel path to create immediately (e.g. coord/task-42)"},
+                "members": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional sandbox names to restrict --create channel membership (creator is automatically included)",
+                },
+                "channel": {"type": "string", "description": "Scoped channel path to modify or unscope"},
+                "add_members": {"type": "array", "items": {"type": "string"}, "description": "Sandbox names to add to channel"},
+                "remove_members": {"type": "array", "items": {"type": "string"}, "description": "Sandbox names to remove from channel"},
+                "set_members": {"type": "array", "items": {"type": "string"}, "description": "Replace scoped channel member list"},
+                "unscope": {"type": "boolean", "description": "Remove membership restrictions from channel"},
             },
         },
     },
@@ -413,7 +457,7 @@ TOOLS = [
     },
     {
         "name": "board_post",
-        "description": "Post a new message to any board channel (creates the channel automatically if needed). Mentioning @sandbox or @owner/sandbox notifies that sandbox's inbox and wakes it if asleep.",
+        "description": "Post a new message to any board channel (creates the channel automatically if needed). Mentioning @sandbox, @owner/sandbox, @[sandbox], or @[owner/sandbox] notifies that sandbox's inbox and wakes it if asleep.",
         "inputSchema": {
             "type": "object",
             "properties": {

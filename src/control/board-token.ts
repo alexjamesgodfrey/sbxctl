@@ -2,7 +2,7 @@
  * Scoped per-boot HMAC-SHA256 tokens and `x-board-can` scope validation for `@vercel/board`
  * hosted alongside the sbxctl control plane.
  */
-import { compileAccess, parseCan, PERMISSIONS, type Permission } from "@vercel/board/access"
+import { CAN_MAX, compileAccess, parseCan, PERMISSIONS, type Permission } from "@vercel/board/access"
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -70,10 +70,15 @@ export const validateSandboxCan = (raw: string): string => {
   if (!entries.length) {
     throw new Error(`board: can must name at least one channel rule (default ${JSON.stringify(DEFAULT_SANDBOX_CAN)})`)
   }
+  let grantsAny = false
   for (const [pattern, perms] of entries) {
     if (perms === "all" || perms.includes("manage") || perms.includes("sync")) {
       throw new Error(`board: sandbox scope cannot grant "manage", "sync", or "all" (at ${JSON.stringify(pattern)})`)
     }
+    if (perms.length > 0) grantsAny = true
+  }
+  if (!grantsAny) {
+    throw new Error(`board: can must grant at least one permission (default ${JSON.stringify(DEFAULT_SANDBOX_CAN)})`)
   }
   return trimmed
 }
@@ -86,24 +91,29 @@ const formatSummary = (
     PERMISSIONS.filter((p) => (opts.allowManage || p !== "manage") && (opts.allowSync || p !== "sync")),
   )
   const parts: string[] = []
+  let hasAllowed = false
   for (const [pattern, perms] of Object.entries(summary)) {
     const filtered = perms.filter((p) => allowed.has(p))
-    if (filtered.length > 0) parts.push(`${pattern}=${filtered.join(",")}`)
+    if (filtered.length > 0) hasAllowed = true
+    // Keep explicit empty deny entries (`pattern=`) so narrower prefix overrides stay blocked.
+    parts.push(`${pattern}=${filtered.join(",")}`)
   }
-  return parts.join(";")
+  return hasAllowed ? parts.join(";") : ""
 }
 
 /**
  * Compute an effective `x-board-can` header value by intersecting an optional caller
- * `x-board-can` header against a credential's ceiling. Never widens permissions.
+ * `x-board-can` header and optional channel deny patterns against a credential's ceiling.
+ * Never widens permissions.
  */
 export const narrowCanHeader = (
   baseCan: string,
   requestedHeader: string | null,
-  opts: { readonly allowManage: boolean; readonly allowSync: boolean },
+  opts: { readonly allowManage: boolean; readonly allowSync: boolean; readonly deniedPatterns?: ReadonlyArray<string> },
 ): { readonly ok: true; readonly can: string | null } | { readonly ok: false; readonly status: 400 | 403; readonly reason: string } => {
   const trimmedReq = requestedHeader?.trim() ?? ""
-  if (opts.allowManage && opts.allowSync) {
+  const denied = opts.deniedPatterns ?? []
+  if (opts.allowManage && opts.allowSync && denied.length === 0) {
     if (!trimmedReq) return { ok: true, can: null }
     try {
       parseCan(trimmedReq)
@@ -113,8 +123,7 @@ export const narrowCanHeader = (
     }
   }
 
-  const baseAccess = compileAccess(parseCan(baseCan))
-  let summary: Record<string, readonly Permission[]>
+  let access = compileAccess(opts.allowManage && opts.allowSync ? { "*": "all" } : parseCan(baseCan))
   if (trimmedReq) {
     let reqParsed: ReturnType<typeof parseCan>
     try {
@@ -122,17 +131,28 @@ export const narrowCanHeader = (
     } catch (cause) {
       return { ok: false, status: 400, reason: cause instanceof Error ? cause.message : String(cause) }
     }
-    summary = baseAccess.narrow(reqParsed).summary() as Record<string, readonly Permission[]>
-  } else {
-    summary = baseAccess.summary() as Record<string, readonly Permission[]>
+    access = access.narrow(reqParsed)
+  }
+  if (denied.length > 0) {
+    const denyMap: Record<string, readonly Permission[]> = { "*": [...PERMISSIONS] }
+    for (const pat of denied) denyMap[pat] = []
+    access = access.narrow(denyMap)
   }
 
+  const summary = access.summary() as Record<string, readonly Permission[]>
   const formatted = formatSummary(summary, opts)
   if (!formatted) {
     return {
       ok: false,
       status: 403,
       reason: "requested x-board-can leaves no permitted operations for this credential",
+    }
+  }
+  if (formatted.length > CAN_MAX) {
+    return {
+      ok: false,
+      status: 400,
+      reason: `effective x-board-can exceeds ${CAN_MAX} characters`,
     }
   }
   return { ok: true, can: formatted }

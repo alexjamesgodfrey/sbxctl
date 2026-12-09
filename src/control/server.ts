@@ -410,13 +410,19 @@ export const serve = (options: ServeOptions) => {
    */
   const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
     const hasBoard = !bare(who.profile) && who.profile.plugins.some((p) => p.id === "board")
+    const cmdWord = argv[0] === "--provider" ? argv[2] : argv[0]?.startsWith("--provider=") ? argv[1] : argv[0]
+    const isBoardCmd = cmdWord === "board"
     const boardEnv: Record<string, string | undefined> = hasBoard
       ? {
-          ...(listenPort !== undefined ? { SBX_BOARD_INTERNAL_URL: `http://127.0.0.1:${listenPort}/v1/board/${who.profile.name}` } : {}),
-          SBX_BOARD_INTERNAL_TOKEN: signBoardUserToken(
-            { profile: who.profile.name, person: who.identity?.person ?? me(), admin: who.identity?.admin ?? true, ttlSeconds: 300 },
-            getBoardSigningKey(),
-          ),
+          ...(isBoardCmd && listenPort !== undefined ? { SBX_BOARD_INTERNAL_URL: `http://127.0.0.1:${listenPort}/v1/board/${who.profile.name}` } : {}),
+          ...(isBoardCmd
+            ? {
+                SBX_BOARD_INTERNAL_TOKEN: signBoardUserToken(
+                  { profile: who.profile.name, person: who.identity?.person ?? me(), admin: who.identity?.admin ?? true, ttlSeconds: 300 },
+                  getBoardSigningKey(),
+                ),
+              }
+            : {}),
           ...(options.boardSecret ? { SBX_BOARD_SECRET: options.boardSecret } : {}),
           ...(options.boardDir ? { SBX_BOARD_DIR: options.boardDir } : {}),
         }
