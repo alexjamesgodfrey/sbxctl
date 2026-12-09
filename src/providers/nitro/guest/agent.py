@@ -15,6 +15,9 @@ Endpoints:
   - POST /v1/claim[?stream=1] -> atomic claim (409 if already claimed), unpacks claimPayload &
                                  bundleB64, signals sbx-claim-fifo, optionally streams live
                                  S:/E:/P: lines from sbx-boot-stream.fifo
+  - POST /v1/rollback[?stream=1] -> atomic in-pod rollback (409 if rollback already in flight),
+                                 validates & stages payload non-destructively, signals PID 1,
+                                 streams live S:/E:/P: lines from sbx-boot-stream.fifo
   - POST /v1/exec            -> streams NDJSON {"t":"o"|"e","d":"<b64>"} & {"t":"x","code":N}
   - GET  /v1/tunnel?port=N   -> RFC 6455 WebSocket upgrade bridging binary WS frames <-> 127.0.0.1:N
 
@@ -34,6 +37,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
 import ssl
@@ -51,6 +55,8 @@ HEAD_LIMIT = 131_072
 MAX_BODY = 64 * 1024 * 1024
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+SNAP_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 EXPORT_LINE_RE = re.compile(r"^export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
 
@@ -269,6 +275,319 @@ def _write_file_mode(path: str, data: bytes, mode: int) -> None:
     os.chmod(path, mode)
 
 
+def _unpack_bundle_b64(
+    bundle_b64: str,
+    bundle_dir: str,
+    bundle_root_dir: str,
+    cmd: list,
+    boot_flag: str = "",
+    *,
+    strict: bool = False,
+) -> None:
+    os.makedirs(bundle_dir, exist_ok=True)
+    cleaned_b64 = "".join(bundle_b64.split())
+    raw_bytes = base64.b64decode(cleaned_b64, validate=strict)
+    if strict and not raw_bytes:
+        raise ValueError("empty bundleB64")
+    if raw_bytes[:2] == b"\x1f\x8b":
+        data = gzip.decompress(raw_bytes)
+    else:
+        data = raw_bytes
+
+    def safe_join(base: str, rel: str) -> str:
+        clean = rel.lstrip("/")
+        if not clean:
+            raise ValueError("empty path in bundle")
+        base_abs = os.path.abspath(base)
+        dst = os.path.abspath(os.path.join(base_abs, clean))
+        if dst != base_abs and not dst.startswith(base_abs + os.sep):
+            raise ValueError(f"bundle path escapes base: {rel}")
+        return dst
+
+    def place_bundle_file(guest_path: str, content: bytes, mode: int) -> None:
+        norm = "/" + guest_path.lstrip("/")
+        if norm.startswith("/run/sbx/"):
+            dst = safe_join(bundle_dir, norm[len("/run/sbx/") :])
+        else:
+            os.makedirs(bundle_root_dir, exist_ok=True)
+            dst = safe_join(bundle_root_dir, norm)
+        _write_file_mode(dst, content, mode & 0o7777)
+
+    unpacked = False
+    file_count = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
+            members = tf.getmembers()
+            if members:
+                for m in members:
+                    if m.isdir() or not m.isfile():
+                        continue
+                    fobj = tf.extractfile(m)
+                    if fobj is None:
+                        continue
+                    place_bundle_file(m.name, fobj.read(), m.mode or 0o644)
+                    file_count += 1
+                unpacked = True
+    except (tarfile.TarError, EOFError, OSError):
+        unpacked = False
+
+    if not unpacked:
+        for line in data.decode("utf-8").splitlines():
+            if not line:
+                continue
+            parts = line.split("\0", 2)
+            if len(parts) != 3:
+                raise ValueError("malformed compact bundle entry")
+            fpath, mode_s, content_b64 = parts
+            mode = int(mode_s, 8) if mode_s else 0o644
+            place_bundle_file(fpath, base64.b64decode(content_b64, validate=strict), mode)
+            file_count += 1
+
+    if strict and file_count == 0:
+        raise ValueError("bundleB64 contained no files")
+
+    boot_flags: set[str] = set()
+    explicit_flag = boot_flag.strip()
+    if explicit_flag:
+        boot_flags.add(explicit_flag)
+    cmd_text = " ".join(str(x) for x in cmd)
+    for match in re.findall(r"/run/sbx/(go-[A-Za-z0-9_.-]+)", cmd_text):
+        boot_flags.add(f"/run/sbx/{match}")
+    for flag_path in boot_flags:
+        place_bundle_file(flag_path, b"", 0o644)
+
+
+def _parse_json_or_dict(val: object, field_name: str) -> tuple[dict | None, str]:
+    """Accept a JSON object dict or JSON-encoded string (or empty/None). Returns (dict_or_none, raw_json_str)."""
+    if val is None or val == "":
+        return None, ""
+    if isinstance(val, dict):
+        return val, json.dumps(val, separators=(",", ":"))
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None, ""
+        parsed = json.loads(s)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{field_name} must decode to a JSON object")
+        return parsed, s
+    raise ValueError(f"{field_name} must be a JSON object or JSON string")
+
+
+def _extract_base_id_from_direct(direct_obj: dict | None, snap_key_id: str) -> str:
+    if not isinstance(direct_obj, dict):
+        return ""
+    explicit = str(direct_obj.get("baseId") or "").strip()
+    if explicit:
+        return explicit
+
+    def _id_from_url(u: str) -> str:
+        if not u:
+            return ""
+        parsed = urllib.parse.urlsplit(u)
+        qs = urllib.parse.parse_qs(parsed.query)
+        key = (qs.get("key") or [""])[0]
+        if key:
+            m = re.search(r"(?:^|/)([^/]+?)\.tar(?:\.[A-Za-z0-9]+)?$", key)
+            return m.group(1) if m else key
+        m = re.search(r"/([^/]+?)\.tar(?:\.[A-Za-z0-9]+)?$", parsed.path)
+        return m.group(1) if m else ""
+
+    base = direct_obj.get("base")
+    if not isinstance(base, dict):
+        for layer in direct_obj.get("layers") or []:
+            if isinstance(layer, dict) and layer.get("name") == "base":
+                base = layer
+                break
+    if isinstance(base, dict):
+        bid = str(base.get("id") or "").strip()
+        if bid:
+            return bid
+        bid = _id_from_url(str(base.get("cacheUrl") or "")) or _id_from_url(str(base.get("s3Url") or ""))
+        if bid:
+            return bid
+
+    has_delta = isinstance(direct_obj.get("delta"), dict) or any(
+        isinstance(l, dict) and l.get("name") == "delta" for l in (direct_obj.get("layers") or [])
+    )
+    if not has_delta and snap_key_id:
+        return snap_key_id
+    return ""
+
+
+def stage_rollback_payload(payload: dict, stage_dir: str) -> tuple[dict[str, str], dict[str, object]]:
+    """Strictly validate and stage a rollback payload into `stage_dir` without touching the live sandbox."""
+    if not isinstance(payload, dict):
+        raise ValueError("rollback payload must be a JSON object")
+
+    snapshot_id = payload.get("snapshotId")
+    if snapshot_id is not None and not isinstance(snapshot_id, str):
+        raise ValueError("snapshotId must be a string")
+    snapshot_id_s = (snapshot_id or "").strip()
+
+    snap_key_raw = payload.get("snapKeyId")
+    if snap_key_raw is not None and not isinstance(snap_key_raw, str):
+        raise ValueError("snapKeyId must be a string")
+    snap_key_id = (snap_key_raw or "").strip()
+    if not snap_key_id and snapshot_id_s.startswith("nitro:s3:"):
+        snap_key_id = snapshot_id_s[len("nitro:s3:") :].strip()
+    if snap_key_id and not SNAP_KEY_RE.fullmatch(snap_key_id):
+        raise ValueError(f"invalid snapKeyId: {snap_key_id}")
+
+    direct_obj, direct_str = _parse_json_or_dict(payload.get("directRestoreJson"), "directRestoreJson")
+    restore_obj, restore_str = _parse_json_or_dict(payload.get("restoreJson"), "restoreJson")
+    meta_obj, meta_str = _parse_json_or_dict(payload.get("restoreMetaJson"), "restoreMetaJson")
+
+    # Validate env strictly: every key must match ^[A-Za-z_][A-Za-z0-9_]*$ and not be SBX_AGENT_TOKEN_HASH.
+    raw_env = payload.get("env")
+    if raw_env is None:
+        raw_env = {}
+    if not isinstance(raw_env, dict):
+        raise ValueError("env must be a JSON object")
+    staged_env: dict[str, str] = {}
+    env_lines: list[str] = []
+    for k, v in raw_env.items():
+        if not isinstance(k, str) or not ENV_KEY_RE.fullmatch(k) or k == "SBX_AGENT_TOKEN_HASH":
+            raise ValueError(f"invalid env key: {k!r}")
+        sv = str(v)
+        staged_env[k] = sv
+        env_lines.append(f"export {k}={shlex.quote(sv)}\n")
+
+    raw_cmd = payload.get("command")
+    if raw_cmd is None:
+        cmd = ["bash", "/run/sbx/boot.sh"]
+    else:
+        if not isinstance(raw_cmd, list) or not raw_cmd or not all(isinstance(x, str) and x for x in raw_cmd):
+            raise ValueError("command must be a non-empty string array")
+        cmd = list(raw_cmd)
+
+    bundle_b64 = payload.get("bundleB64")
+    if bundle_b64 is not None and not isinstance(bundle_b64, str):
+        raise ValueError("bundleB64 must be a string")
+    bundle_b64_s = (bundle_b64 or "").strip()
+
+    boot_flag = str(payload.get("bootFlag") or "")
+
+    # Derive restore.json and restore-meta.json from directRestoreJson if caller omitted them.
+    has_base = False
+    has_delta = False
+    has_docker = False
+    base_bytes = 0
+    if isinstance(direct_obj, dict):
+        parts_map: dict[str, dict] = {}
+        for pname in ("base", "delta", "docker"):
+            p = direct_obj.get(pname)
+            if isinstance(p, dict):
+                parts_map[pname] = p
+        for layer in direct_obj.get("layers") or []:
+            if isinstance(layer, dict) and str(layer.get("phase") or "sync") == "sync":
+                lname = str(layer.get("name") or "")
+                if lname in ("base", "delta", "docker") and lname not in parts_map:
+                    parts_map[lname] = layer
+        has_base = "base" in parts_map
+        has_delta = "delta" in parts_map
+        has_docker = "docker" in parts_map
+        if has_base:
+            base_bytes = int(parts_map["base"].get("sizeBytes") or 0)
+        if not restore_str and parts_map:
+            synth_restore = {
+                k: {"compression": str(v.get("compression") or "zstd")} for k, v in parts_map.items()
+            }
+            restore_obj = synth_restore
+            restore_str = json.dumps(synth_restore, separators=(",", ":"))
+    elif isinstance(restore_obj, dict):
+        has_base = isinstance(restore_obj.get("base"), dict)
+        has_delta = isinstance(restore_obj.get("delta"), dict)
+        has_docker = isinstance(restore_obj.get("docker"), dict)
+
+    docker_digest = str(payload.get("dockerDigest") or "").strip()
+    if not docker_digest and isinstance(meta_obj, dict):
+        docker_digest = str(meta_obj.get("docker_digest") or "").strip()
+    if not meta_str:
+        synth_meta = {
+            "has_base": has_base,
+            "base_bytes": base_bytes,
+            "has_docker": has_docker,
+            "docker_digest": docker_digest,
+        }
+        meta_obj = synth_meta
+        meta_str = json.dumps(synth_meta, separators=(",", ":"))
+    else:
+        if isinstance(meta_obj, dict):
+            has_base = bool(meta_obj.get("has_base", has_base))
+            has_docker = bool(meta_obj.get("has_docker", has_docker))
+
+    target_base_id = str(payload.get("targetBaseId") or payload.get("baseId") or "").strip()
+    if not target_base_id:
+        target_base_id = _extract_base_id_from_direct(direct_obj, snap_key_id)
+
+    tmp_stage = f"{stage_dir}.tmp.{os.getpid()}.{int(time.monotonic() * 1e6)}"
+    os.makedirs(tmp_stage, mode=0o700, exist_ok=True)
+    try:
+        if bundle_b64_s:
+            _unpack_bundle_b64(
+                bundle_b64_s,
+                os.path.join(tmp_stage, "sbx-bundle"),
+                os.path.join(tmp_stage, "sbx-bundle-root"),
+                cmd,
+                boot_flag=boot_flag,
+                strict=True,
+            )
+            _write_file_mode(os.path.join(tmp_stage, "sbx-bundle-ready"), b"1\n", 0o600)
+
+        _write_file_mode(os.path.join(tmp_stage, "sbx-claim-env.sh"), "".join(env_lines).encode("utf-8"), 0o600)
+        _write_file_mode(
+            os.path.join(tmp_stage, "sbx-claim-command.json"),
+            (json.dumps(cmd, separators=(",", ":")) + "\n").encode("utf-8"),
+            0o600,
+        )
+        _write_file_mode(os.path.join(tmp_stage, "direct-restore.json"), direct_str.encode("utf-8"), 0o400)
+        _write_file_mode(os.path.join(tmp_stage, "restore.json"), restore_str.encode("utf-8"), 0o644)
+        _write_file_mode(os.path.join(tmp_stage, "restore-meta.json"), meta_str.encode("utf-8"), 0o644)
+
+        snap_tok = payload.get("snapshotToken")
+        if snap_tok is None:
+            snap_tok = payload.get("token")
+        if snap_tok is not None and str(snap_tok):
+            _write_file_mode(os.path.join(tmp_stage, "token"), str(snap_tok).encode("utf-8"), 0o400)
+
+        optional_nitro = [
+            ("exit-id", payload.get("exitId")),
+            ("snapshot-url", payload.get("snapshotUrl")),
+            ("restore-compression", payload.get("restoreCompression")),
+            ("hosts", payload.get("hosts")),
+            ("egress-ca.crt", payload.get("egressCaCrt")),
+            ("egress-ca.hash", payload.get("egressCaHash")),
+        ]
+        for fname, val in optional_nitro:
+            if val is not None:
+                _write_file_mode(os.path.join(tmp_stage, fname), str(val).encode("utf-8"), 0o644)
+
+        rollback_meta: dict[str, object] = {
+            "snapshotId": snapshot_id_s,
+            "snapKeyId": snap_key_id,
+            "targetBaseId": target_base_id,
+            "boot": str(payload.get("boot") or ""),
+            "hasBase": has_base,
+            "hasDelta": has_delta,
+            "hasDocker": has_docker,
+            "dockerDigest": docker_digest,
+        }
+        _write_file_mode(
+            os.path.join(tmp_stage, "rollback-meta.json"),
+            (json.dumps(rollback_meta, separators=(",", ":")) + "\n").encode("utf-8"),
+            0o600,
+        )
+
+        if os.path.exists(stage_dir):
+            shutil.rmtree(stage_dir)
+        os.replace(tmp_stage, stage_dir)
+        return staged_env, rollback_meta
+    except Exception:
+        shutil.rmtree(tmp_stage, ignore_errors=True)
+        raise
+
+
 def unpack_claim_payload(payload: dict, nitro_dir: str, snapshot_dir: str, run_dir: str) -> dict[str, str]:
     """Write claim files and unpack bundleB64 matching `launch.sh --claim` 100%."""
     os.makedirs(nitro_dir, exist_ok=True)
@@ -301,10 +620,9 @@ def unpack_claim_payload(payload: dict, nitro_dir: str, snapshot_dir: str, run_d
     env_map = payload.get("env") or {}
     cached_env: dict[str, str] = {}
     env_lines: list[str] = []
-    env_key_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
     if isinstance(env_map, dict):
         for k, v in env_map.items():
-            if not isinstance(k, str) or not env_key_re.fullmatch(k) or k == "SBX_AGENT_TOKEN_HASH":
+            if not isinstance(k, str) or not ENV_KEY_RE.fullmatch(k) or k == "SBX_AGENT_TOKEN_HASH":
                 continue
             sv = str(v)
             cached_env[k] = sv
@@ -322,68 +640,14 @@ def unpack_claim_payload(payload: dict, nitro_dir: str, snapshot_dir: str, run_d
 
     bundle_b64 = str(payload.get("bundleB64") or "")
     if bundle_b64:
-        bundle_dir = os.path.join(run_dir, "sbx-bundle")
-        bundle_root_dir = os.path.join(run_dir, "sbx-bundle-root")
-        os.makedirs(bundle_dir, exist_ok=True)
-        raw_bytes = base64.b64decode(bundle_b64)
-        data = gzip.decompress(raw_bytes) if raw_bytes[:2] == b"\x1f\x8b" else raw_bytes
-
-        def safe_join(base: str, rel: str) -> str:
-            clean = rel.lstrip("/")
-            if not clean:
-                raise ValueError("empty path in bundle")
-            base_abs = os.path.abspath(base)
-            dst = os.path.abspath(os.path.join(base_abs, clean))
-            if dst != base_abs and not dst.startswith(base_abs + os.sep):
-                raise ValueError(f"bundle path escapes base: {rel}")
-            return dst
-
-        def place_bundle_file(guest_path: str, content: bytes, mode: int) -> None:
-            norm = "/" + guest_path.lstrip("/")
-            if norm.startswith("/run/sbx/"):
-                dst = safe_join(bundle_dir, norm[len("/run/sbx/") :])
-            else:
-                os.makedirs(bundle_root_dir, exist_ok=True)
-                dst = safe_join(bundle_root_dir, norm)
-            _write_file_mode(dst, content, mode & 0o7777)
-
-        unpacked = False
-        try:
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
-                members = tf.getmembers()
-                if members:
-                    for m in members:
-                        if m.isdir() or not m.isfile():
-                            continue
-                        fobj = tf.extractfile(m)
-                        if fobj is None:
-                            continue
-                        place_bundle_file(m.name, fobj.read(), m.mode or 0o644)
-                    unpacked = True
-        except (tarfile.TarError, EOFError, OSError):
-            unpacked = False
-
-        if not unpacked:
-            for line in data.decode("utf-8").splitlines():
-                if not line:
-                    continue
-                parts = line.split("\0", 2)
-                if len(parts) != 3:
-                    raise ValueError("malformed compact bundle entry")
-                fpath, mode_s, content_b64 = parts
-                mode = int(mode_s, 8) if mode_s else 0o644
-                place_bundle_file(fpath, base64.b64decode(content_b64), mode)
-
-        boot_flags: set[str] = set()
-        explicit_flag = str(payload.get("bootFlag") or "").strip()
-        if explicit_flag:
-            boot_flags.add(explicit_flag)
-        cmd_text = " ".join(str(x) for x in cmd)
-        for match in re.findall(r"/run/sbx/(go-[A-Za-z0-9_.-]+)", cmd_text):
-            boot_flags.add(f"/run/sbx/{match}")
-        for flag_path in boot_flags:
-            place_bundle_file(flag_path, b"", 0o644)
-
+        _unpack_bundle_b64(
+            bundle_b64,
+            os.path.join(run_dir, "sbx-bundle"),
+            os.path.join(run_dir, "sbx-bundle-root"),
+            cmd,
+            boot_flag=str(payload.get("bootFlag") or ""),
+            strict=False,
+        )
         _write_file_mode(os.path.join(run_dir, "sbx-bundle-ready"), b"1\n", 0o600)
 
     return cached_env
@@ -442,7 +706,10 @@ class SbxAgent:
         self.no_chroot = no_chroot
         self.claim_lock = asyncio.Lock()
         self.claimed = False
+        self.rollback_lock = asyncio.Lock()
+        self.rolling_back = False
         self.claim_env: dict[str, str] = {}
+        self._claim_env_mtime: float = -1.0
 
     def verify_bearer(self, auth_header: str | None) -> bool:
         if not auth_header:
@@ -464,12 +731,34 @@ class SbxAgent:
         return "standby"
 
     def _effective_claim_env(self) -> dict[str, str]:
-        if self.claim_env:
-            return dict(self.claim_env)
-        loaded = load_claim_env_file(os.path.join(self.run_dir, "sbx-claim-env.sh"))
-        if loaded:
-            self.claim_env = loaded
+        env_path = os.path.join(self.run_dir, "sbx-claim-env.sh")
+        try:
+            st = os.stat(env_path)
+            if st.st_mtime != self._claim_env_mtime:
+                self.claim_env = load_claim_env_file(env_path)
+                self._claim_env_mtime = st.st_mtime
+        except OSError:
+            pass
         return dict(self.claim_env)
+
+    def _signal_launcher_rollback(self) -> None:
+        pid_file = os.path.join(self.run_dir, "sbx-launcher.pid")
+        target_pid: int | None = None
+        if os.path.isfile(pid_file):
+            try:
+                raw = open(pid_file, encoding="utf-8").read().strip()
+                parsed = int(raw)
+                if parsed > 0:
+                    target_pid = parsed
+            except (OSError, ValueError):
+                target_pid = None
+        elif os.getppid() == 1:
+            target_pid = 1
+        if target_pid is not None and target_pid != os.getpid():
+            try:
+                os.kill(target_pid, signal.SIGUSR1)
+            except ProcessLookupError:
+                pass
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -507,6 +796,16 @@ class SbxAgent:
                         break
                     stream = (qs.get("stream") or [""])[0] in ("1", "true", "yes")
                     keep = await self._handle_claim(raw_body, stream, writer)
+                    if not keep:
+                        break
+                elif method == "POST" and path == "/v1/rollback":
+                    try:
+                        raw_body = await read_body_bytes(reader, headers, MAX_BODY)
+                    except ValueError as e:
+                        await send_json(writer, 400, "Bad Request", {"error": str(e)}, close=True)
+                        break
+                    stream = (qs.get("stream") or [""])[0] in ("1", "true", "yes")
+                    keep = await self._handle_rollback(raw_body, stream, writer)
                     if not keep:
                         break
                 elif method == "POST" and path == "/v1/exec":
@@ -734,6 +1033,206 @@ class SbxAgent:
             except OSError:
                 pass
         return False
+
+    async def _handle_rollback(self, raw_body: bytes, stream: bool, writer: asyncio.StreamWriter) -> bool:
+        async with self.rollback_lock:
+            if self.rolling_back:
+                await send_json(writer, 409, "Conflict", {"error": "rollback already in progress"})
+                return True
+            self.rolling_back = True
+
+        stage_dir = os.path.join(self.run_dir, "sbx-rollback-stage")
+        req_file = os.path.join(self.run_dir, "sbx-rollback-req")
+        failed_marker = os.path.join(self.run_dir, "sbx-rollback-failed")
+        stream_fifo = os.path.join(self.run_dir, "sbx-boot-stream.fifo")
+
+        try:
+            # Step 1: Strictly validate JSON, env keys, and bundleB64 into staging dir BEFORE interrupting live sandbox.
+            try:
+                if not raw_body.strip():
+                    raise ValueError("empty rollback body")
+                payload = json.loads(raw_body.decode("utf-8"))
+                staged_env, rollback_meta = await asyncio.to_thread(stage_rollback_payload, payload, stage_dir)
+            except Exception as e:
+                await send_json(writer, 400, "Bad Request", {"error": f"invalid rollback payload: {e}"})
+                return True
+
+            # Clear any stale failure marker before triggering rollback.
+            try:
+                if os.path.lexists(failed_marker):
+                    os.unlink(failed_marker)
+            except OSError:
+                pass
+
+            if not stream:
+                _write_file_mode(
+                    req_file,
+                    (json.dumps(rollback_meta, separators=(",", ":")) + "\n").encode("utf-8"),
+                    0o600,
+                )
+                self.claim_env = staged_env
+                self._claim_env_mtime = -1.0
+                self._signal_launcher_rollback()
+                await send_json(writer, 200, "OK", {"rollingBack": True})
+                return True
+
+            # Streaming mode (?stream=1): create sbx-boot-stream.fifo BEFORE writing sbx-rollback-req & signalling PID 1.
+            try:
+                os.makedirs(self.run_dir, exist_ok=True)
+                if os.path.lexists(stream_fifo):
+                    os.unlink(stream_fifo)
+                os.mkfifo(stream_fifo, 0o600)
+                os.chmod(stream_fifo, 0o600)
+            except OSError as e:
+                await send_json(
+                    writer, 500, "Internal Server Error", {"error": f"cannot create boot stream fifo: {e}"}, close=True
+                )
+                return False
+
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain; charset=utf-8\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Cache-Control: no-cache\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            await writer.drain()
+
+            open_task = asyncio.create_task(asyncio.to_thread(os.open, stream_fifo, os.O_RDONLY))
+
+            async def _cleanup_pending_stream_fifo() -> None:
+                if not open_task.done():
+                    try:
+                        wfd = os.open(stream_fifo, os.O_WRONLY | os.O_NONBLOCK)
+                        os.close(wfd)
+                    except OSError:
+                        pass
+                try:
+                    if os.path.lexists(stream_fifo):
+                        os.unlink(stream_fifo)
+                except OSError:
+                    pass
+                try:
+                    leaked_fd = await asyncio.wait_for(open_task, timeout=1.0)
+                    if isinstance(leaked_fd, int):
+                        os.close(leaked_fd)
+                except Exception:
+                    pass
+
+            # Atomically write sbx-rollback-req and signal launcher PID 1.
+            tmp_req = f"{req_file}.tmp.{os.getpid()}"
+            try:
+                _write_file_mode(
+                    tmp_req,
+                    (json.dumps(rollback_meta, separators=(",", ":")) + "\n").encode("utf-8"),
+                    0o600,
+                )
+                os.replace(tmp_req, req_file)
+                self.claim_env = staged_env
+                self._claim_env_mtime = -1.0
+                self._signal_launcher_rollback()
+            except Exception as e:
+                try:
+                    if os.path.lexists(tmp_req):
+                        os.unlink(tmp_req)
+                except OSError:
+                    pass
+                await send_chunk(writer, f"S:failed: rollback: signal failed: {e}\n".encode("utf-8"))
+                await send_final_chunk(writer)
+                await _cleanup_pending_stream_fifo()
+                return False
+
+            fd: int | None = None
+            wait_deadline = time.monotonic() + 600.0
+            try:
+                while not open_task.done():
+                    if os.path.exists(failed_marker):
+                        try:
+                            with open(failed_marker, encoding="utf-8", errors="replace") as f:
+                                reason = f.read().strip() or "rollback failed"
+                        except OSError:
+                            reason = "rollback failed"
+                        line = reason if reason.startswith("S:failed") else f"S:failed: {reason}"
+                        await send_chunk(writer, f"{line}\n".encode("utf-8"))
+                        await send_final_chunk(writer)
+                        await _cleanup_pending_stream_fifo()
+                        return False
+                    if time.monotonic() > wait_deadline:
+                        await send_chunk(writer, b"S:failed: rollback: boot stream open timeout\n")
+                        await send_final_chunk(writer)
+                        await _cleanup_pending_stream_fifo()
+                        return False
+                    try:
+                        fd = await asyncio.wait_for(asyncio.shield(open_task), timeout=0.05)
+                        break
+                    except TimeoutError:
+                        continue
+            except BaseException:
+                await _cleanup_pending_stream_fifo()
+                raise
+
+            if fd is None:
+                fd = await open_task
+
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+            os.set_blocking(fd, False)
+
+            def on_readable() -> None:
+                try:
+                    chunk = os.read(fd, 8192)
+                    if not chunk:
+                        loop.remove_reader(fd)
+                        queue.put_nowait(None)
+                    else:
+                        queue.put_nowait(chunk)
+                except BlockingIOError:
+                    return
+                except OSError:
+                    loop.remove_reader(fd)
+                    queue.put_nowait(None)
+
+            loop.add_reader(fd, on_readable)
+            buf = bytearray()
+            try:
+                finished = False
+                while not finished:
+                    item = await queue.get()
+                    if item is None:
+                        if buf:
+                            await send_chunk(writer, bytes(buf))
+                            buf.clear()
+                        break
+                    buf.extend(item)
+                    while True:
+                        nl = buf.find(b"\n")
+                        if nl < 0:
+                            break
+                        line_bytes = bytes(buf[: nl + 1])
+                        del buf[: nl + 1]
+                        await send_chunk(writer, line_bytes)
+                        stripped = line_bytes.decode("utf-8", errors="replace").strip()
+                        if stripped in ("S:ready", "S:failed") or stripped.startswith("S:failed:"):
+                            finished = True
+                            break
+                await send_final_chunk(writer)
+            finally:
+                try:
+                    loop.remove_reader(fd)
+                except Exception:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                try:
+                    if os.path.lexists(stream_fifo):
+                        os.unlink(stream_fifo)
+                except OSError:
+                    pass
+            return False
+        finally:
+            self.rolling_back = False
 
     async def _handle_exec(self, raw_body: bytes, writer: asyncio.StreamWriter) -> None:
         try:
