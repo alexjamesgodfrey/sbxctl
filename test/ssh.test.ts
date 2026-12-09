@@ -766,4 +766,54 @@ describe("ephemeralConnectTokens providers (such as Nitro)", () => {
       else process.env.SBX_REPO = prevRepo
     }
   })
+
+  test("C1: shared ssh and github plugin instances stay isolated across concurrent ALS users", async () => {
+    const { runWithServedContext } = await import("../src/core/served.ts")
+    const sshPlugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+    const reg = registry()
+    const base = context({ reg })
+    sshPlugin.register!(base)
+
+    const ran = await Promise.all([
+      runWithServedContext({ served: true, user: "alice", person: { key: "ssh-ed25519 AAAA alice@m", gitName: "Alice" } }, async () => {
+        const userBefore = reg.network!.ssh!.user
+        await Bun.sleep(15)
+        const contrib = sshPlugin.guest!({ ...base, sandbox: { ...base.sandbox, name: "box-c1" } }) as GuestContribution
+        const calls: Call[] = []
+        await sshPlugin.admit!({ ...base, sandbox: { ...base.sandbox, name: "box-c1" } }, instance(calls))
+        return { userBefore, userAfter: reg.network!.ssh!.user, initFile: contrib.files!.find((f) => f.path === "/run/sbx/ssh/init-person")!.content, admitCalls: calls }
+      }),
+      runWithServedContext({ served: true, user: "bob", person: { key: "ssh-ed25519 BBBB bob@m", gitName: "Bob" } }, async () => {
+        const userBefore = reg.network!.ssh!.user
+        await Bun.sleep(5)
+        // Even though Alice ran guest() on box-c1, Bob's admit() must still create Bob's account via person.sh bob!
+        const calls: Call[] = []
+        await sshPlugin.admit!({ ...base, sandbox: { ...base.sandbox, name: "box-c1" } }, instance(calls))
+        return { userBefore, userAfter: reg.network!.ssh!.user, admitCalls: calls }
+      }),
+    ])
+    expect(ran[0].userBefore).toBe("alice")
+    expect(ran[0].userAfter).toBe("alice")
+    expect(ran[0].initFile.startsWith("alice\nssh-ed25519 AAAA alice@m")).toBe(true)
+    expect(ran[0].admitCalls).toEqual([])
+    expect(ran[1].userBefore).toBe("bob")
+    expect(ran[1].userAfter).toBe("bob")
+    expect(ran[1].admitCalls).toHaveLength(1)
+    expect(ran[1].admitCalls[0]!.command).toContain("person.sh 'bob'")
+
+    // C1 for github: concurrent ALS users keep separate secret lookups and edge.secrets/attachedFor tracking.
+    const secrets = new Map<string, Record<string, string>>()
+    secrets.set(personSecret("alice"), { SBX_GH_TOKEN_ALICE: "tok-a", SBX_GH_LOGIN_ALICE: "alice-gh" })
+    secrets.set(personSecret("bob"), { SBX_GH_TOKEN_BOB: "tok-b", SBX_GH_LOGIN_BOB: "bob-gh" })
+    const ghPlugin = github({ perPerson: true }, { token: () => "", login: async () => "" })
+    const ghReg = registry()
+    const ghBase = context({ reg: ghReg, secrets })
+    ghPlugin.register!(ghBase)
+    const [secAlice, secBob] = await Promise.all([
+      runWithServedContext({ served: true, user: "alice" }, () => ghReg.edge.secrets[0]!(ghBase.sandbox, false)),
+      runWithServedContext({ served: true, user: "bob" }, () => ghReg.edge.secrets[0]!(ghBase.sandbox, false)),
+    ])
+    expect(secAlice).toEqual([personSecret("alice")])
+    expect(secBob).toEqual([personSecret("bob")])
+  })
 })

@@ -21,6 +21,19 @@ got=$(getent ahostsv4 sts.amazonaws.com | awk '{print $1; exit}')
 [ "$got" = "$EDGE_IP" ] || fail "AWS names do not resolve to the edge ($got != $EDGE_IP)"
 mkdir -p /run/sbx/bg
 touch /run/sbx/aws-edge-wait
+# Check whether the bundle's edge CA is already baked into the image/snapshot so the background
+# task can skip redundant CA updates when the live handshake matches/falls back to it.
+# Always record aws-edge.pid so runner.sh waits for edge reachability before marking ready.
+EDGE_CA_BAKED=0
+if [ -f /run/sbx/aws/edge-ca.crt ] && [ -f /usr/local/share/ca-certificates/sbx-edge.crt ]; then
+  if cmp -s /run/sbx/aws/edge-ca.crt /usr/local/share/ca-certificates/sbx-edge.crt; then
+    EDGE_CA_BAKED=1
+  else
+    _b_fp=$(openssl x509 -noout -fingerprint -sha256 -in /run/sbx/aws/edge-ca.crt 2>/dev/null || true)
+    _i_fp=$(openssl x509 -noout -fingerprint -sha256 -in /usr/local/share/ca-certificates/sbx-edge.crt 2>/dev/null || true)
+    [ -n "$_b_fp" ] && [ "$_b_fp" = "$_i_fp" ] && EDGE_CA_BAKED=1
+  fi
+fi
 (
   trap 'rm -f /run/sbx/aws-edge-wait' EXIT
   for _ in $(seq 1 400); do curl -s -o /dev/null --max-time 1 "http://$EDGE_IP:443/" 2>/dev/null; [ $? -ne 7 ] && break; sleep 0.05; done
@@ -31,9 +44,11 @@ touch /run/sbx/aws-edge-wait
     | awk '/-----BEGIN CERTIFICATE-----/{n++} n==2{print} n==2&&/-----END CERTIFICATE-----/{exit}' > /run/sbx/aws/edge-ca.live
   openssl x509 -noout -in /run/sbx/aws/edge-ca.live 2>/dev/null && EDGE_CA=/run/sbx/aws/edge-ca.live
   ca_print() { openssl x509 -noout -fingerprint -sha256 -in "$1" 2>/dev/null; }
-  if [ -f "$EDGE_CA" ] && [ "$(ca_print "$EDGE_CA")" != "$(ca_print /usr/local/share/ca-certificates/sbx-edge.crt)" ]; then
-    cp "$EDGE_CA" /usr/local/share/ca-certificates/sbx-edge.crt && update-ca-certificates >/dev/null 2>&1
-    echo "[sbx] trusted the edge CA"
+  if ! { [ "$EDGE_CA_BAKED" = "1" ] && [ "$EDGE_CA" = /run/sbx/aws/edge-ca.crt ]; }; then
+    if [ -f "$EDGE_CA" ] && [ "$(ca_print "$EDGE_CA")" != "$(ca_print /usr/local/share/ca-certificates/sbx-edge.crt)" ]; then
+      cp "$EDGE_CA" /usr/local/share/ca-certificates/sbx-edge.crt && update-ca-certificates >/dev/null 2>&1
+      echo "[sbx] trusted the edge CA"
+    fi
   fi
   if [ -n "${SBX_EDGE_HOSTS:-}" ] && ! grep -q '# sbx-edge$' /etc/hosts 2>/dev/null; then
     printf "$EDGE_IP %s # sbx-edge\n" ${SBX_EDGE_HOSTS} >> /etc/hosts

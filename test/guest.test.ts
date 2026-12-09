@@ -748,3 +748,76 @@ describe("post-setup.sh (plugins/base/guest/post-setup.sh)", () => {
     expect(runPost({ profileScript: "echo boom >&2\nexit 7\n" })).toEqual({ code: 0, done: "7\n", tmpExists: false })
   })
 })
+
+describe("runner.sh post.d backgrounding, async overlay barrier, boot-serial-done & bg waiters", () => {
+  test("backgrounds unshallow/cache-mirror and waits on overlay-ready before setup without blocking state ready; H3: boot-serial-done only on boot group", async () => {
+    const root = newRoot()
+    const runSbx = join(root, "run-sbx")
+    const nitroDir = join(root, "run-nitro")
+    const varLog = join(root, "var-log")
+    const marker = join(root, "post-order.txt")
+    const agentsSawSerial = join(root, "agents-saw-serial.txt")
+    mkdirSync(join(runSbx, "boot.d"), { recursive: true })
+    mkdirSync(join(runSbx, "post.d"), { recursive: true })
+    mkdirSync(nitroDir, { recursive: true })
+    mkdirSync(varLog, { recursive: true })
+
+    // Signal async overlay in progress before boot starts.
+    writeFileSync(join(nitroDir, "overlay-async"), "1\n")
+    writeFileSync(join(runSbx, "env"), "SBX_FIRST_BOOT=1\n")
+    writeFileSync(join(runSbx, "boot.d", "10-fast.sh"), "# sbx-parallel: boot\necho boot-ok\n", { mode: 0o700 })
+    writeFileSync(
+      join(runSbx, "boot.d", "20-agent.sh"),
+      `# sbx-parallel: agents\nif [ -f "${runSbx}/boot-serial-done" ]; then echo yes > "${agentsSawSerial}"; else echo no > "${agentsSawSerial}"; fi\n`,
+      { mode: 0o700 },
+    )
+    // Slow unshallow should be backgrounded so setup does not wait for it.
+    writeFileSync(join(runSbx, "post.d", "05-unshallow.sh"), `sleep 0.5\necho unshallow >> '${marker}'\n`, { mode: 0o700 })
+    // Setup should wait for overlay-ready, then run immediately once overlay-ready appears.
+    writeFileSync(join(runSbx, "post.d", "10-setup.sh"), `echo setup >> '${marker}'\n`, { mode: 0o700 })
+
+    const runnerScript = readFileSync(join(import.meta.dir, "../src/core/guest/runner.sh"), "utf8")
+      .replaceAll("/run/sbx-nitro", nitroDir)
+      .replaceAll("/run/sbx", runSbx)
+      .replaceAll("/var/log", varLog)
+    const runnerPath = join(runSbx, "boot.sh")
+    writeFileSync(runnerPath, runnerScript, { mode: 0o700 })
+
+    const t0 = Date.now()
+    const proc = Bun.spawn(["bash", runnerPath], { stdout: "ignore", stderr: "ignore" })
+    try {
+      // Wait for state ready (must NOT block on overlay-ready!).
+      while (Date.now() - t0 < 3000) {
+        if (existsSync(join(runSbx, "state")) && readFileSync(join(runSbx, "state"), "utf8").trim() === "ready") break
+        await Bun.sleep(10)
+      }
+      expect(readFileSync(join(runSbx, "state"), "utf8").trim()).toBe("ready")
+      // H3: boot-serial-done exists only after boot group finishes, never created prematurely for agents group.
+      expect(readFileSync(agentsSawSerial, "utf8").trim()).toBe("yes")
+      expect(runnerScript).toContain('[ "$SBX_GRP" = "boot" ] && touch ')
+      // Setup must still be blocked on overlay-ready.
+      await Bun.sleep(60)
+      expect(existsSync(marker)).toBe(false)
+      // Release overlay-ready; setup should run well before 05-unshallow finishes (500ms).
+      writeFileSync(join(nitroDir, "overlay-ready"), "1\n")
+      const waitStart = Date.now()
+      while (Date.now() - waitStart < 2000) {
+        if (existsSync(marker) && readFileSync(marker, "utf8").includes("setup")) break
+        await Bun.sleep(10)
+      }
+      expect(readFileSync(marker, "utf8").trim()).toBe("setup")
+    } finally {
+      proc.kill("SIGKILL")
+    }
+  })
+
+  test("M3: docker.sh records /run/sbx/bg/dockerd.pid on fresh boot and aws/guest/boot.sh always writes /run/sbx/bg/aws-edge.pid", () => {
+    const dockerSh = readFileSync(join(import.meta.dir, "../src/plugins/docker/guest/docker.sh"), "utf8")
+    expect(dockerSh.split("\n")[1]).toBe("# sbx-parallel: boot")
+    expect(dockerSh).toContain("echo $! > /run/sbx/bg/dockerd.pid")
+
+    const awsBoot = readFileSync(join(import.meta.dir, "../src/plugins/aws/guest/boot.sh"), "utf8")
+    expect(awsBoot).toContain("\necho $! > /run/sbx/bg/aws-edge.pid\n")
+    expect(awsBoot).not.toContain('"$EDGE_CA_BAKED" = "1" ] || echo $!')
+  })
+})

@@ -32,6 +32,21 @@ else
 fi
 fail() { state "failed: $1"; [ -n "${SBX_STREAM_FD:-}" ] && eval "exec ${SBX_STREAM_FD}>&-" 2>/dev/null || true; sleep infinity 2>/dev/null || while true; do sleep 5; done; }
 has_word() { case " $1 " in *" $2 "*) return 0;; *) return 1;; esac; }   # has_word "$LIST" WORD
+# Async overlay readiness barrier: returns immediately when no async overlay is hydrating;
+# otherwise waits until /run/sbx-nitro/overlay-ready (or overlay-failed) appears.
+sbx_wait_overlay() {
+  local timeout="${1:-300}"
+  [ -f /run/sbx-nitro/overlay-async ] || return 0
+  local i=0 max=$((timeout * 50))
+  while [ "$i" -lt "$max" ]; do
+    [ -f /run/sbx-nitro/overlay-ready ] && return 0
+    [ -f /run/sbx-nitro/overlay-failed ] && return 1
+    sleep 0.02
+    i=$((i + 1))
+  done
+  return 1
+}
+export -f sbx_wait_overlay
 
 set -a; . /run/sbx/env; set +a
 rm -f /run/sbx/env
@@ -77,7 +92,7 @@ for step in /run/sbx/boot.d/*.sh; do
     if [ -n "$SBX_PAR_GROUP" ] && [ "$SBX_PAR_GROUP" != "$SBX_GRP" ]; then
       wait_parallel
     fi
-    touch /run/sbx/boot-serial-done
+    [ "$SBX_GRP" = "boot" ] && touch /run/sbx/boot-serial-done
     SBX_PAR_GROUP="$SBX_GRP"
     (
       fail() { [ -f /run/sbx/failed ] || echo "$1" > /run/sbx/failed; exit 1; }
@@ -111,7 +126,20 @@ state ready
 # In the background: the sandbox is already usable, and none of these may block or fail the boot.
 (
   for step in /run/sbx/post.d/*.sh; do
-    [ -f "$step" ] && bash "$step"
+    [ -f "$step" ] || continue
+    case "$(basename "$step")" in
+      *-unshallow.sh|*-cache-mirror.sh)
+        # Non-setup background maintenance must never delay 10-setup.sh (`--wait-setup`).
+        bash "$step" </dev/null >/dev/null 2>&1 &
+        ;;
+      *-setup.sh)
+        sbx_wait_overlay || true
+        bash "$step"
+        ;;
+      *)
+        bash "$step"
+        ;;
+    esac
   done
 ) </dev/null >/dev/null 2>&1 &
 

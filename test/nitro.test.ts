@@ -5435,20 +5435,28 @@ describe("Track 3: Nitro informer/planCreate, Wave 1 dedup, companion fast path,
       status: { phase: "Running" },
     })
 
+    const { runWithServedContext } = await import("../src/core/served.ts")
     const prevServed = process.env.SBX_SERVED
     const prevUser = process.env.SBX_USER
     const prevAdmin = process.env.SBX_PERSON_ADMIN
+    delete process.env.SBX_SERVED
+    delete process.env.SBX_USER
+    delete process.env.SBX_PERSON_ADMIN
     try {
-      // Non-admin served caller is blocked from releasing bob's reservation even when user is set.
+      // ALS path (used by in-process control plane with SBX_* unset in process.env):
+      // Non-admin served caller is blocked; admin served caller succeeds.
+      await expect(
+        runWithServedContext({ served: true, user: "ada", admin: false }, () => res.release("team", ["bob1"])),
+      ).rejects.toThrow(/was made by bob/)
+
+      // Re-verify env fallback path too, then release via ALS admin.
       process.env.SBX_SERVED = "1"
       process.env.SBX_USER = "ada"
-      delete process.env.SBX_PERSON_ADMIN
       await expect(res.release("team", ["bob1"])).rejects.toThrow(/was made by bob/)
+      delete process.env.SBX_SERVED
+      delete process.env.SBX_USER
 
-      // Admin served caller succeeds.
-      process.env.SBX_USER = "boss"
-      process.env.SBX_PERSON_ADMIN = "1"
-      const released = await res.release("team", ["bob1"])
+      const released = await runWithServedContext({ served: true, user: "boss", admin: true }, () => res.release("team", ["bob1"]))
       expect(released.map((r) => r.id)).toEqual(["bob1"])
     } finally {
       if (prevServed === undefined) delete process.env.SBX_SERVED

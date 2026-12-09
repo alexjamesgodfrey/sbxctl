@@ -24,11 +24,16 @@ import { Effect } from "effect"
 import type { ProfileConfig } from "./config.ts"
 import { duration, say } from "./host.ts"
 import { fail, type SbxError } from "./provider.ts"
+import { currentServedContext } from "./served.ts"
 import { stateStore, type StateProvider } from "./state-provider.ts"
 import type { Sandbox, Store } from "./state.ts"
 
 /** Who is at this machine, as teammates see it. */
-export const me = (): string => process.env.SBX_USER || userInfo().username
+export const me = (): string => {
+  const ctx = currentServedContext()
+  if (ctx) return ctx.user || userInfo().username
+  return process.env.SBX_USER || userInfo().username
+}
 
 /** A person's account name inside sandboxes (a Linux user name): `me()` made fit for one. */
 export const account = (who: string = me()): string => {
@@ -111,9 +116,21 @@ const parse = <A>(text: string | null | undefined): A | null => {
 /** A sandbox's content without its revision, to tell whether two copies say the same. */
 const content = (sandbox: Sandbox) => JSON.stringify({ ...sandbox, rev: 0 })
 
-/** Locks this process holds, to give back if it is interrupted (see `releaseHeld`). */
-const held = new Map<string, { readonly id: string; readonly release: () => Promise<unknown> }>()
-export const releaseHeld = () => Promise.allSettled([...held.values()].map((lock) => lock.release()))
+/** Locks this process holds, keyed by lock id (for releaseHeld and same-PID liveness checks). */
+const activeLocks = new Map<string, { readonly id: string; readonly release: () => Promise<unknown> }>()
+const PROCESS_SCOPE = {}
+const currentScope = (): object => currentServedContext()?.scope ?? PROCESS_SCOPE
+/** Per-request lock table so concurrent in-process control-plane requests never share lock ownership. */
+const heldByScope = new WeakMap<object, Map<string, { readonly id: string; readonly release: () => Promise<unknown> }>>()
+const scopeHeld = (): Map<string, { readonly id: string; readonly release: () => Promise<unknown> }> => {
+  const scope = currentScope()
+  let map = heldByScope.get(scope)
+  if (!map) heldByScope.set(scope, (map = new Map()))
+  return map
+}
+/** Sandboxes currently inside an in-process `exclusive()` section (non-blocking same-PID guard & skipped by `pull()`). */
+const activeExclusiveLocks = new Map<string, { readonly by: string; readonly what: string; readonly at: number; readonly host: string }>()
+export const releaseHeld = () => Promise.allSettled([...activeLocks.values()].map((lock) => lock.release()))
 
 export interface Sharing {
   readonly enabled: boolean
@@ -146,7 +163,7 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
   const now = () => Date.now() / 1000
   const key = (name: string) => `sandbox/${name}`
   const lockKey = (name: string) => `lock/${name}`
-  const heldId = (name: string) => `${state.description}/${name}`
+  const heldId = (name: string) => `${state.description}\0${name}`
   const verifiedAt = new Map<string, number>()
   const published = new Map<string, string>()
 
@@ -158,10 +175,13 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
       if (!sandbox || sandbox.profile !== profile.name) return
       const next = rev ?? sandbox.rev + 1
       const entry: Entry = { v: 1, by: me(), at: now(), sandbox: { ...sandbox, rev: next } }
+      const written = content(entry.sandbox)
       yield* Effect.all([kv.put(key(name), JSON.stringify(entry)), kv.delete(`gone/${name}`)], { concurrency: 2, discard: true })
       store.update(name, { rev: next })
       const id = heldId(name)
-      if (held.has(id)) published.set(id, content(store.get(name)!))
+      const mine = scopeHeld().get(id)
+      // Record the exact payload written to KV (not a fresh `store.get`) so later mutations in `body` are never skipped in `settled()`.
+      if (mine) published.set(mine.id, written)
     })
 
   /** A sandbox of this profile was removed here: remove it for everyone. The note goes in
@@ -219,6 +239,7 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
       }
     }
     for (const [name, entry] of remote) {
+      if (activeExclusiveLocks.has(heldId(name))) continue
       const local = store.get(name)
       if (local && local.profile !== profile.name) {
         say(`warning: ${profile.name} has a shared sandbox called ${name}, and so does your profile ${local.profile}; the shared one is not shown`)
@@ -231,6 +252,7 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
     }
     for (const local of store.all()) {
       if (local.profile !== profile.name || remote.has(local.name)) continue
+      if (activeExclusiveLocks.has(heldId(local.name))) continue
       if (local.rev === 0) {
         // Made before the profile was shared, or while the store couldn't be reached.
         if (yield* kv.put(key(local.name), JSON.stringify({ v: 1, by: me(), at: now(), sandbox: { ...local, rev: 1 } } satisfies Entry), { ifAbsent: true })) {
@@ -252,14 +274,41 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
   const acquire = (name: string, what: string, skipIfBusy: boolean) =>
     Effect.gen(function* () {
       const lock: Lock = { id: randomBytes(6).toString("hex"), by: me(), host: HOST, pid: process.pid, what, at: now() }
+      const releaseEarly = {
+        id: lock.id,
+        release: () =>
+          Effect.runPromise(
+            kv
+              .get(lockKey(name))
+              .pipe(
+                Effect.flatMap((raw) => (parse<Lock>(raw)?.id === lock.id ? kv.delete(lockKey(name)) : Effect.void)),
+                Effect.ignore,
+              ),
+          ),
+      }
       for (let attempt = 0; attempt < 3; attempt++) {
-        if (yield* kv.put(lockKey(name), JSON.stringify(lock), { ifAbsent: true })) return lock
+        // Register in activeLocks before kv.put so concurrent/interrupted cleanup sees it immediately.
+        activeLocks.set(lock.id, releaseEarly)
+        const putAttempt = yield* kv
+          .put(lockKey(name), JSON.stringify(lock), { ifAbsent: true })
+          .pipe(
+            Effect.onInterrupt(() =>
+              Effect.gen(function* () {
+                activeLocks.delete(lock.id)
+                const there = parse<Lock>(yield* kv.get(lockKey(name)).pipe(Effect.catch(() => Effect.succeed(null))))
+                if (there?.id === lock.id) yield* kv.delete(lockKey(name)).pipe(Effect.ignore)
+              }),
+            ),
+            Effect.tapError(() => Effect.sync(() => activeLocks.delete(lock.id))),
+          )
+        if (putAttempt) return lock
+        activeLocks.delete(lock.id)
         const other = parse<Lock>(yield* kv.get(lockKey(name)))
         if (!other) continue // given back in the meantime: ask again
         // Left behind: by a command on this machine that has ended (it was killed, or could not
         // reach the store to give the lock back), or by one anywhere that was held up for
         // long. Take its place; if that command comes back it finds the lock gone (see `holding`).
-        const ended = other.host === HOST && (other.pid === process.pid ? ![...held.values()].some((mine) => mine.id === other.id) : !alive(other.pid))
+        const ended = other.host === HOST && (other.pid === process.pid ? !activeLocks.has(other.id) : !alive(other.pid))
         if (ended || now() - other.at > STALE_LOCK_SECONDS) {
           yield* kv.delete(lockKey(name))
           continue
@@ -271,17 +320,21 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
       return yield* fail(`${name} is busy; try again shortly`)
     })
 
-  const holding = (name: string) =>
+  const verifyHolding = (name: string, force: boolean) =>
     Effect.gen(function* () {
       const id = heldId(name)
-      const mine = held.get(id)
+      const mine = scopeHeld().get(id)
+      if (mine && !force && performance.now() - (verifiedAt.get(mine.id) ?? -Infinity) < 30_000) return
       const there = parse<Lock>(yield* kv.get(lockKey(name)))
       if (mine && there?.id === mine.id) {
-        verifiedAt.set(id, Date.now())
+        verifiedAt.set(mine.id, performance.now())
         return
       }
+      if (mine) verifiedAt.delete(mine.id)
       return yield* fail(`${name}: this command was held up for too long and lost its turn${there ? ` (${there.by} is ${there.what} it now)` : ""}. Nothing more was changed; look at \`sbx ls\` and run it again if it is still needed`)
     })
+
+  const holding = (name: string) => verifyHolding(name, true)
 
   const mineFor = (name: string) => {
     const sandbox = store.get(name)
@@ -291,71 +344,96 @@ export const makeSharing = (state: StateProvider | undefined, store: Store, prof
   const flush = (name: string) =>
     Effect.suspend(() => {
       const id = heldId(name)
-      if (!held.has(id)) return Effect.void
+      const mine = scopeHeld().get(id)
+      if (!mine) return Effect.void
       const after = mineFor(name)
-      if (!after || published.get(id) === content(after)) return Effect.void
-      return holding(name).pipe(
+      if (!after || published.get(mine.id) === content(after)) return Effect.void
+      return verifyHolding(name, false).pipe(
         Effect.andThen(publish(name)),
         Effect.mapError((e) => fail(`${name} is changed on this machine, but the shared list could not be told (${e.message}). The next sbx command here tells it`)),
       )
     })
 
   const exclusive: Sharing["exclusive"] = (name, what, body, options = {}) =>
-    Effect.gen(function* () {
+    Effect.suspend(() => {
       const id = heldId(name)
-      // Already ours: a command that does several things to one sandbox.
-      if (held.has(id)) return yield* body
-      const lock = yield* acquire(name, what, options.skipIfBusy ?? false)
-      if (!lock) return undefined
-      // Given back only if it is still this command's: after a long hold-up it may be another's.
-      const release = Effect.gen(function* () {
-        const recentlyVerified = Date.now() - (verifiedAt.get(id) ?? 0) < 30_000
-        if (recentlyVerified || parse<Lock>(yield* kv.get(lockKey(name)))?.id === lock.id) yield* kv.delete(lockKey(name))
-      }).pipe(Effect.ignore)
-      held.set(id, { id: lock.id, release: () => Effect.runPromise(release) })
+      const owned = scopeHeld()
+      // Already ours in this request scope: a command that does several things to one sandbox.
+      if (owned.has(id)) return body
+      const skipIfBusy = options.skipIfBusy ?? false
+      const busy = activeExclusiveLocks.get(id)
+      if (busy) {
+        if (skipIfBusy) return Effect.succeed(undefined)
+        return Effect.fail(fail(`${name} is busy: ${busy.by} is ${busy.what} it (for ${duration((now() - busy.at) * 1000)} now, on ${busy.host}). Try again shortly`))
+      }
+      // Reserve synchronously before any yield/await so a concurrent same-PID fiber fails busy cleanly.
+      activeExclusiveLocks.set(id, { by: me(), what, at: now(), host: HOST })
+      let releasedToInner = false
+      return Effect.gen(function* () {
+        const lock = yield* acquire(name, what, skipIfBusy)
+        if (!lock) return undefined
+        releasedToInner = true
+        verifiedAt.set(lock.id, performance.now())
+        // Given back only if it is still this command's: after a long hold-up it may be another's.
+        const release = Effect.gen(function* () {
+          const recentlyVerified = performance.now() - (verifiedAt.get(lock.id) ?? -Infinity) < 30_000
+          if (recentlyVerified || parse<Lock>(yield* kv.get(lockKey(name)))?.id === lock.id) yield* kv.delete(lockKey(name))
+        }).pipe(Effect.ignore)
+        const entry = { id: lock.id, release: () => Effect.runPromise(release) }
+        owned.set(id, entry)
+        activeLocks.set(lock.id, entry)
 
-      // The store gets what the command changed: the sandbox as it is afterwards, or its
-      // removal if it was this profile's and is gone. A command that changed nothing writes
-      // nothing, and a name that never was this profile's is none of its business.
-      const settled = (before: Sandbox | null) =>
-        Effect.suspend(() => {
-          const after = mineFor(name)
-          if (after) {
-            if (published.get(id) === content(after)) return Effect.void
-            return holding(name).pipe(
-              Effect.andThen(publish(name)),
-              Effect.mapError((e) => fail(`${name} is changed on this machine, but the shared list could not be told (${e.message}). The next sbx command here tells it`)),
-            )
-          }
-          if (!before) return Effect.void
-          return holding(name).pipe(
-            Effect.andThen(retract(name)),
-            Effect.mapError((e) => fail(`${name} is removed, but the shared list still has it (${e.message}). Run \`sbx rm --force ${name}\` again`)),
-          )
-        })
-      return yield* refresh(name).pipe(
-        Effect.andThen(
+        // The store gets what the command changed: the sandbox as it is afterwards, or its
+        // removal if it was this profile's and is gone. A command that changed nothing writes
+        // nothing, and a name that never was this profile's is none of its business.
+        const settled = (before: Sandbox | null) =>
           Effect.suspend(() => {
-            const before = mineFor(name)
-            published.set(id, before ? content(before) : "")
-            return body.pipe(
-              // A command that failed part-way still says how far it got, if it can.
-              Effect.tapError(() => settled(before).pipe(Effect.catch((e) => Effect.sync(() => say(`warning: ${e.message}`))))),
-              // One that went through is not done until everyone else can see it.
-              Effect.tap(() => settled(before)),
+            const after = mineFor(name)
+            if (after) {
+              if (published.get(lock.id) === content(after)) return Effect.void
+              return verifyHolding(name, false).pipe(
+                Effect.andThen(publish(name)),
+                Effect.mapError((e) => fail(`${name} is changed on this machine, but the shared list could not be told (${e.message}). The next sbx command here tells it`)),
+              )
+            }
+            if (!before) return Effect.void
+            return verifyHolding(name, false).pipe(
+              Effect.andThen(retract(name)),
+              Effect.mapError((e) => fail(`${name} is removed, but the shared list still has it (${e.message}). Run \`sbx rm --force ${name}\` again`)),
             )
-          }),
-        ),
-        Effect.ensuring(
-          release.pipe(
-            Effect.andThen(
-              Effect.sync(() => {
-                held.delete(id)
-                verifiedAt.delete(id)
-                published.delete(id)
-              }),
+          })
+        return yield* refresh(name).pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              const before = mineFor(name)
+              published.set(lock.id, before ? content(before) : "")
+              return body.pipe(
+                // A command that failed part-way still says how far it got, if it can.
+                Effect.tapError(() => settled(before).pipe(Effect.catch((e) => Effect.sync(() => say(`warning: ${e.message}`))))),
+                // One that went through is not done until everyone else can see it.
+                Effect.tap(() => settled(before)),
+              )
+            }),
+          ),
+          Effect.ensuring(
+            release.pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  if (owned.get(id)?.id === lock.id) owned.delete(id)
+                  activeLocks.delete(lock.id)
+                  activeExclusiveLocks.delete(id)
+                  verifiedAt.delete(lock.id)
+                  published.delete(lock.id)
+                }),
+              ),
             ),
           ),
+        )
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            if (!releasedToInner) activeExclusiveLocks.delete(id)
+          }),
         ),
       )
     })

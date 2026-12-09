@@ -58,7 +58,7 @@ describe("the S3 Connect plugin", () => {
     expect(w.relay[1]!.body).toMatchObject({ proof: { signed: "proof" } })
     expect(w.asked[2]!.body).toEqual({ relayUrl: RELAY, relayIssuer: RELAY, cloudUserId: "user_1", environmentCredential: "cred", cloudMintPublicKey: "key", endpointRuntime: null })
     expect(JSON.stringify(w.asked)).not.toContain("relaylink_s")
-    expect(w.state).toEqual({ environmentId: "env-1", email: "me@example.com" })
+    expect(w.state).toEqual({ environmentId: "env-1", email: "me@example.com", relayUrl: RELAY })
   })
 
   test("links to the account its maker keeps as theirs (s3.account), over the team's list", async () => {
@@ -86,7 +86,7 @@ describe("the S3 Connect plugin", () => {
     const unattended = { ...scheduled.ctx(account()), sandbox: { name: "api", owner: account(), unattended: true } } as unknown as SandboxContext
     await scheduled.plugin.afterBoot!(unattended, scheduled.instance)
     expect(scheduled.relay.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /v1/client/environment-link-challenges", "POST /v1/client/environment-links"])
-    expect(scheduled.state).toEqual({ environmentId: "env-1", email: "me@example.com" })
+    expect(scheduled.state).toEqual({ environmentId: "env-1", email: "me@example.com", relayUrl: RELAY })
     const attended = world()
     await attended.plugin.afterBoot!(attended.ctx(account()), attended.instance)
     expect(attended.relay).toEqual([])
@@ -116,13 +116,13 @@ describe("the S3 Connect plugin", () => {
     Object.assign(w.state, { environmentId: "env-0", email: "me@example.com" })
     await w.plugin.admit!(w.ctx(account()), w.instance)
     expect(w.relay.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /v1/client/environment-link-challenges", "POST /v1/client/environment-links", "DELETE /v1/client/environment-links/env-0"])
-    expect(w.state).toEqual({ environmentId: "env-1", email: "me@example.com", stale: [] })
+    expect(w.state).toEqual({ environmentId: "env-1", email: "me@example.com", relayUrl: RELAY, stale: [] })
     // The same server linked again (its link was revoked): nothing of its own is taken away.
     const same = world()
     Object.assign(same.state, { environmentId: "env-1", email: "me@example.com" })
     await same.plugin.admit!(same.ctx(account()), same.instance)
     expect(same.relay.some((r) => r.method === "DELETE")).toBe(false)
-    expect(same.state).toEqual({ environmentId: "env-1", email: "me@example.com" })
+    expect(same.state).toEqual({ environmentId: "env-1", email: "me@example.com", relayUrl: RELAY })
   })
 
   test("unlinks it when it is removed", async () => {
@@ -156,5 +156,67 @@ describe("the S3 Connect plugin", () => {
     expect(plugin.sandbox!({} as never)).toEqual({ env: { T3CODE_RELAY_URL: RELAY } })
     expect(() => plugin.register!({ registry: { ...registry(), clientPorts: [] } } as never)).toThrow("s3: needs the T3 server")
     expect(() => s3Connect({ relayUrl: "http://relay.example.com" })).toThrow("relay_url is the relay's https address")
+  })
+
+  test("skips link-state exec on wake when environmentId, email, and relayUrl are already in state, and caches S3_LINK_SECRET", async () => {
+    const w = world()
+    let secretReads = 0
+    const ctx = (firstBoot: boolean) => ({
+      ...w.ctx(account()),
+      sandbox: { name: "api", owner: account(), firstBoot },
+      provider: { name: "fake", app: "sbx", readSecret: async () => (secretReads++, { S3_LINK_SECRET: "relaylink_s" }) },
+    }) as unknown as SandboxContext
+
+    // First boot links and only reads S3_LINK_SECRET once across challenge + environment-links.
+    await w.plugin.admit!(ctx(true), w.instance)
+    expect(secretReads).toBe(1)
+    expect(w.state).toEqual({ environmentId: "env-1", email: "me@example.com", relayUrl: RELAY })
+
+    // Subsequent wake with recorded environmentId + matching relayUrl skips guest exec and relay calls completely.
+    w.asked.length = 0
+    w.relay.length = 0
+    await w.plugin.admit!(ctx(false), w.instance)
+    expect(w.asked).toEqual([])
+    expect(w.relay).toEqual([])
+  })
+
+  test("M3: re-links when relayUrl changes across wakes and retries once on 401/403 after refreshing cached S3_LINK_SECRET", async () => {
+    // 1. Different relayUrl in state -> does not skip link check on wake and deletes old link.
+    const w = world(false)
+    Object.assign(w.state, { environmentId: "env-0", email: "me@example.com", relayUrl: "https://old-relay.example.com" })
+    await w.plugin.admit!({ ...w.ctx(account()), sandbox: { name: "api", owner: account(), firstBoot: false } } as unknown as SandboxContext, w.instance)
+    expect(w.asked.map((a) => a.action)).toEqual(["state", "proof", "config"])
+    expect(w.state).toEqual({ environmentId: "env-1", email: "me@example.com", relayUrl: RELAY, stale: [] })
+
+    // 2. 401 invalidates cached S3_LINK_SECRET and retries once with refreshed secret.
+    const authHeaders: string[] = []
+    let readCount = 0
+    const state2: Record<string, unknown> = {}
+    const retryPlugin = s3Connect(
+      { relayUrl: RELAY, accounts: { [account()]: "me@example.com" } },
+      {
+        fetch: async (url, init) => {
+          const auth = String((init.headers as Record<string, string>).authorization ?? "")
+          authHeaders.push(auth)
+          if (auth === "Bearer stale-secret") return new Response(JSON.stringify({ code: "unauthorized" }), { status: 401 })
+          const path = url.replace(RELAY, "")
+          if (path === "/v1/client/environment-link-challenges") return new Response(JSON.stringify({ challenge: "c1" }))
+          return new Response(JSON.stringify({ ok: true, environmentId: "env-2", relayIssuer: RELAY, cloudUserId: "u1", environmentCredential: "c", cloudMintPublicKey: "k", endpointRuntime: null }))
+        },
+      },
+    )
+    const ctx2 = {
+      ...w.ctx(account()),
+      state: { get: () => state2, set: (patch: Record<string, unknown>) => Object.assign(state2, patch) },
+      provider: {
+        name: "fake",
+        app: "sbx",
+        readSecret: async () => ({ S3_LINK_SECRET: ++readCount === 1 ? "stale-secret" : "fresh-secret" }),
+      },
+    } as unknown as SandboxContext
+    await retryPlugin.admit!(ctx2, w.instance)
+    expect(readCount).toBe(2)
+    expect(authHeaders).toEqual(["Bearer stale-secret", "Bearer fresh-secret", "Bearer fresh-secret"])
+    expect(state2).toMatchObject({ environmentId: "env-2", relayUrl: RELAY })
   })
 })

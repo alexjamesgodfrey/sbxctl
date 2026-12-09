@@ -1,3 +1,4 @@
+# sbx-parallel: agents
 # Claude Code: on PATH, pointed at the model proxy on the tailnet with the token it accepts from
 # sandboxes, and past its first-run prompts for every repo under /work.
 [ -L /opt/sbx/disabled/claude ] && mv /opt/sbx/disabled/claude /usr/bin/claude
@@ -24,8 +25,10 @@ if [ "${ANTHROPIC_API_KEY:-}" = sbx-placeholder ]; then
 fi
 # This must happen before anything starts claude (T3 does, as it comes up): a claude that finds
 # no config writes a fresh one, which would discard these settings.
-dirs=$({ ls -d /work/*/ 2>/dev/null || true; printf '%s\n' ${SBX_REPO_DIRS:-}; } | sed 's:/$::' | awk 'NF && !seen[$0]++' | jq -R . | jq -s .)
-{ cat /root/.claude.json 2>/dev/null || echo '{}'; } | jq --argjson dirs "${dirs:-[]}" '.hasCompletedOnboarding = true
+dirs_raw=$({ ls -d /work/*/ 2>/dev/null || true; printf '%s\n' ${SBX_REPO_DIRS:-}; } | sed 's:/$::' | awk 'NF && !seen[$0]++')
+{ cat /root/.claude.json 2>/dev/null || echo '{}'; } | jq --arg dirs_raw "$dirs_raw" '
+  ($dirs_raw | split("\n") | map(select(length > 0))) as $dirs
+  | .hasCompletedOnboarding = true
   | .projects = ((.projects // {}) + ([$dirs[] | {(.): {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true}}] | add // {}))' \
   > /root/.claude.json.tmp && mv /root/.claude.json.tmp /root/.claude.json
 # The MCP servers the profile's plugins registered.

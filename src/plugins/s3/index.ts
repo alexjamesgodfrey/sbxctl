@@ -51,7 +51,16 @@ const T3 = "http://127.0.0.1:3773"
  * proof or config; stdin: the request.
  */
 const ASK = `set -euo pipefail
-token=$(t3 auth session issue --scope relay:read --scope relay:write --scope relay:configure --ttl 5m --label sbx-s3 --token-only --base-dir /root/.t3 2>/dev/null)
+tf=/run/sbx/s3-token
+token=""
+if [ -s "$tf" ]; then
+  age=$(( $(date +%s) - $(stat -c %Y "$tf" 2>/dev/null || echo 0) ))
+  [ "$age" -lt 240 ] && token=$(cat "$tf")
+fi
+if [ -z "$token" ]; then
+  token=$(t3 auth session issue --scope relay:read --scope relay:write --scope relay:configure --ttl 5m --label sbx-s3 --token-only --base-dir /root/.t3 2>/dev/null)
+  (umask 077; mkdir -p /run/sbx && printf '%s' "$token" > "$tf") 2>/dev/null || true
+fi
 case "$1" in
   state) path=/api/connect/link-state; method=GET ;;
   proof) path=/api/connect/link-proof; method=POST ;;
@@ -68,6 +77,8 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
   if (!/^https:\/\/[^\s/]+$/.test(relay)) throw new Error(`s3: relay_url is the relay's https address, not ${JSON.stringify(options.relayUrl)}`)
   const secretName = options.secret ?? "s3-connect"
   const get = overrides.fetch ?? fetch
+  const SECRET_CACHE_TTL_MS = 5 * 60_000
+  const secretCache = new Map<string, { readonly secret: string; readonly fetchedAt: number }>()
 
   const ask = async (instance: Instance, action: "state" | "proof" | "config", body?: unknown) => {
     const done = await instance.exec(`bash -c ${shellQuote(ASK)} ask ${action}`, { ...(body === undefined ? {} : { stdin: JSON.stringify(body) }), timeoutSeconds: 120 })
@@ -75,16 +86,35 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     return JSON.parse(done.stdout) as Record<string, unknown>
   }
 
+  const readLinkSecret = async (ctx: SandboxContext, forceRefresh = false): Promise<string> => {
+    if (overrides.linkSecret) return overrides.linkSecret()
+    const key = `${ctx.provider.name}\0${ctx.provider.app}`
+    const cached = !forceRefresh ? secretCache.get(key) : undefined
+    if (cached && Date.now() - cached.fetchedAt < SECRET_CACHE_TTL_MS) return cached.secret
+    const secret = (await ctx.provider.readSecret(secretName)).S3_LINK_SECRET ?? ""
+    if (secret) secretCache.set(key, { secret, fetchedAt: Date.now() })
+    else secretCache.delete(key)
+    return secret
+  }
+
   /** The relay, as the team's service, for `email`'s account. */
   const relayCall = async (ctx: SandboxContext, email: string, method: string, path: string, body?: unknown) => {
-    const secret = overrides.linkSecret ? await overrides.linkSecret() : (await ctx.provider.readSecret(secretName)).S3_LINK_SECRET
+    const send = (secret: string) =>
+      get(`${relay}${path}`, {
+        method,
+        headers: { authorization: `Bearer ${secret}`, "x-relay-link-for": email, ...(body === undefined ? {} : { "content-type": "application/json" }) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal: AbortSignal.timeout(90_000),
+      })
+    const secret = await readLinkSecret(ctx)
     if (!secret) throw new Error(`the provider secret ${secretName} has no S3_LINK_SECRET`)
-    const response = await get(`${relay}${path}`, {
-      method,
-      headers: { authorization: `Bearer ${secret}`, "x-relay-link-for": email, ...(body === undefined ? {} : { "content-type": "application/json" }) },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(90_000),
-    })
+    let response = await send(secret)
+    if (!overrides.linkSecret && (response.status === 401 || response.status === 403)) {
+      secretCache.delete(`${ctx.provider.name}\0${ctx.provider.app}`)
+      const fresh = await readLinkSecret(ctx, true)
+      if (!fresh) throw new Error(`the provider secret ${secretName} has no S3_LINK_SECRET`)
+      response = await send(fresh)
+    }
     const answer = (await response.json().catch(() => ({}))) as Record<string, unknown>
     if (!response.ok) throw new Error(`S3 Connect refused ${path} for ${email}: ${String(answer.reason ?? answer.code ?? response.status)}`)
     return answer
@@ -101,6 +131,7 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
   interface Noted {
     readonly environmentId?: string
     readonly email?: string
+    readonly relayUrl?: string
     /** Links of T3 servers this sandbox no longer has, still to be taken away at the relay. */
     readonly stale?: ReadonlyArray<{ readonly environmentId: string; readonly email: string }>
   }
@@ -125,10 +156,29 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
     // account this sandbox was linked to before is theirs still.
     const email = emailOf(ctx) || (ctx.state.get() as Noted).email
     if (!email) return ctx.say(`s3: no S3 Connect account for ${account()}: [s3] accounts or a sign-in to the control plane names one`)
-    const state = await ask(instance, "state")
-    if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return
+    // Once linked, the link lives in the snapshot across sleeps; avoid a guest exec on every wake
+    // when the maker, environment, and relay URL all still match.
+    const recorded = ctx.state.get() as Noted
+    if (!ctx.sandbox.firstBoot && typeof recorded.environmentId === "string" && recorded.environmentId && recorded.email === email && recorded.relayUrl === relay) return
     const flags = { notificationsEnabled: true, liveActivitiesEnabled: true, managedTunnelsEnabled: true }
-    const { challenge } = await relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", flags)
+    let challenge: unknown
+    if (ctx.sandbox.firstBoot) {
+      // Overlap link-state verification with challenge minting on first boot.
+      const [state, chal] = await Promise.all([
+        ask(instance, "state"),
+        relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", flags).then(
+          (value) => ({ ok: true as const, value }),
+          (err) => ({ ok: false as const, err }),
+        ),
+      ])
+      if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return
+      if (!chal.ok) throw chal.err
+      challenge = chal.value.challenge
+    } else {
+      const state = await ask(instance, "state")
+      if (state.linked === true && state.linkRevoked !== true && state.relayUrl === relay) return
+      challenge = (await relayCall(ctx, email, "POST", "/v1/client/environment-link-challenges", flags)).challenge
+    }
     const proof = await ask(instance, "proof", {
       challenge,
       relayIssuer: relay,
@@ -145,7 +195,7 @@ export const s3Connect = (options: S3ConnectOptions, overrides: S3ConnectOverrid
       ...(before.environmentId && before.email && before.environmentId !== made.environmentId ? [{ environmentId: before.environmentId, email: before.email }] : []),
     ]
     // Noted first: whatever happens next, `sbx rm` takes the link away.
-    ctx.state.set({ environmentId: made.environmentId, email, ...(stale.length ? { stale } : {}) })
+    ctx.state.set({ environmentId: made.environmentId, email, relayUrl: relay, ...(stale.length ? { stale } : {}) })
     await ask(instance, "config", {
       relayUrl: relay,
       relayIssuer: made.relayIssuer,

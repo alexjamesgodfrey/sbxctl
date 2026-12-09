@@ -951,4 +951,37 @@ describe("MCP servers and browse", () => {
     expect(MACHINE_ONLY).not.toContain("browse.enabled")
     expect(MACHINE_ONLY).not.toContain("mcp.servers")
   })
+
+  test("root.profile() memoizes resolution per key while isolating settings mutations", () => {
+    const r = root(ssh)
+    const p1 = r.profile("solo")
+    const p2 = r.profile("solo")
+    expect(p1.provider).toBe(p2.provider)
+    expect(p1.plugins).toBe(p2.plugins)
+    expect(p1.settings).not.toBe(p2.settings)
+    ;(p1.settings as { cpu: number }).cpu = 999
+    expect(r.profile("solo").settings.cpu).not.toBe(999)
+  })
+
+  test("C1: memoizeProfile keys cache by ALS user/served state and returns cloned settings", async () => {
+    const { runWithServedContext } = await import("../src/core/served.ts")
+    const file = join(TMP, "memo-als.toml")
+    writeFileSync(
+      file,
+      `[profiles.team]\nprovider = "modal"\n[profiles.team.modal]\nprofile = "m"\n[profiles.team.ssh]\nenabled = true\n` +
+        `[profiles.team.auth]\nprovider = "oidc"\nissuer = "https://auth.example.com"\nclient_id = "sbx"\nallow = ["ada@example.com", "bo@example.com"]\n`,
+    )
+    const r = tomlRoot(file)
+    const pAda = runWithServedContext(
+      { served: true, user: "ada", personSettings: { profile: "team", sections: { git: { name: "Ada L" } } } },
+      () => r.profile("team"),
+    )
+    const pBo = runWithServedContext(
+      { served: true, user: "bo", personSettings: { profile: "team", sections: { git: { name: "Bo T" } } } },
+      () => r.profile("team"),
+    )
+    expect(pAda.settings.git.name).toBe("Ada L")
+    expect(pBo.settings.git.name).toBe("Bo T")
+    expect(pAda.settings).not.toBe(pBo.settings)
+  })
 })

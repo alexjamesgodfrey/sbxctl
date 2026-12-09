@@ -1,0 +1,528 @@
+/**
+ * In-process command executor for the control plane (`sbx serve`).
+ *
+ * Eliminates per-request `Bun.spawn(["bun", "src/cli.ts", ...])` cold starts by reusing a warm
+ * `Root`, shared WAL-mode SQLite `Store`, and cached `ManagedRuntime`s per `(profile, provider, team)`.
+ *
+ * Delegates all command parsing and execution to `runCli(..., host)` inside an isolated
+ * `AsyncLocalStorage` context (`core/served.ts`) so there is a single CLI implementation and
+ * concurrent requests never share or mutate `process.env`, stdout/stderr, lock scopes, or boot
+ * event sinks. Request aborts interrupt running Effect fibers directly.
+ */
+import { format } from "node:util"
+import { Cause, Effect, Exit, Fiber, ManagedRuntime } from "effect"
+import { runCli, type CliHost, type UpStreamResult } from "../cli-main.ts"
+import { helpText, usageText } from "../commands.ts"
+import type { Identity } from "../core/auth.ts"
+import { onProvider, providersOf, type ProfileConfig, type Root } from "../core/config.ts"
+import { makeEngine, type Engine } from "../core/engine.ts"
+import type { Sections } from "../core/person-settings.ts"
+import type { PluginCommand } from "../core/plugin.ts"
+import { fail, SandboxProvider, SbxError, type SandboxProviderShape } from "../core/provider.ts"
+import { currentServedContext, runWithServedContext, type PersonInfo, type ServedRequestContext } from "../core/served.ts"
+import { me } from "../core/shared.ts"
+import { Store, type Sandbox } from "../core/state.ts"
+import type { TeamSections } from "../core/team-settings.ts"
+import type { ProviderFacts } from "./provider.ts"
+
+export type { UpStreamResult }
+
+/** Caller info passed from `server.ts` into the in-process runner. */
+export interface InProcessCaller {
+  readonly profile: ProfileConfig
+  readonly identity: Identity | null
+  readonly person: PersonInfo
+  readonly settings?: Sections
+  readonly team?: TeamSections
+}
+
+export interface InProcessCallbacks {
+  readonly stdout: (chunk: string) => void
+  readonly stderr: (chunk: string) => void
+  readonly onEvent?: (event: string) => void
+  readonly onResult?: (result: UpStreamResult) => void
+  readonly signal?: AbortSignal
+  readonly wakeFor?: string
+}
+
+export interface InProcessResult {
+  readonly exit: number
+  readonly stdout: string
+  readonly stderr: string
+  readonly document: unknown
+  readonly result?: UpStreamResult
+}
+
+const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
+
+/** Direct (unproxied) providers for a profile, falling back to `profile` when already direct. */
+export const directProvidersOf = (profile: ProfileConfig) =>
+  providersOf(profile.direct ? { provider: profile.direct.providers[0]!, providers: profile.direct.providers } : profile)
+
+/** Plugin and provider commands defined for a profile, preserving their owning plugin/provider id. */
+export const profileCommands = (profile: ProfileConfig): ReadonlyArray<{ readonly command: PluginCommand; readonly plugin: string; readonly provider?: string }> => [
+  ...profile.plugins.flatMap((plugin) => (plugin.commands ?? []).map((command) => ({ command, plugin: plugin.id }))),
+  ...directProvidersOf(profile).flatMap((provider) => (provider.commands ?? []).map((command) => ({ command, plugin: provider.name, provider: provider.name }))),
+]
+
+/** Commands handled outside `runCli` (fast-path in `cli.ts`, interactive, servers, or long-held tunnels). */
+const NON_IN_PROCESS = new Set([
+  "",
+  "help",
+  "-h",
+  "--help",
+  "skill",
+  "version",
+  "--version",
+  "tui",
+  "serve",
+  "doorman",
+  "bridge",
+  "ssh-proxy",
+  "ssh-forward",
+  "_connect",
+  "_export-secret",
+])
+
+let activeMux = 0
+let savedConsoleLog: typeof console.log
+let savedConsoleError: typeof console.error
+let savedStdoutWrite: typeof process.stdout.write
+let savedStderrWrite: typeof process.stderr.write
+
+const acquireStdioMultiplexer = (): (() => void) => {
+  if (activeMux++ === 0) {
+    savedConsoleLog = console.log
+    savedConsoleError = console.error
+    savedStdoutWrite = process.stdout.write
+    savedStderrWrite = process.stderr.write
+
+    console.log = (...args: unknown[]) => {
+      const sink = currentServedContext()?.stdout
+      if (sink) sink(`${format(...args)}\n`)
+      else savedConsoleLog.apply(console, args)
+    }
+    console.error = (...args: unknown[]) => {
+      const sink = currentServedContext()?.stderr
+      if (sink) sink(`${format(...args)}\n`)
+      else savedConsoleError.apply(console, args)
+    }
+    process.stdout.write = ((chunk: string | Uint8Array, encoding?: any, cb?: any) => {
+      const sink = currentServedContext()?.stdout
+      if (sink) {
+        sink(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"))
+        const done = typeof encoding === "function" ? encoding : cb
+        if (typeof done === "function") done()
+        return true
+      }
+      return savedStdoutWrite.call(process.stdout, chunk as any, encoding, cb)
+    }) as typeof process.stdout.write
+    process.stderr.write = ((chunk: string | Uint8Array, encoding?: any, cb?: any) => {
+      const sink = currentServedContext()?.stderr
+      if (sink) {
+        sink(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"))
+        const done = typeof encoding === "function" ? encoding : cb
+        if (typeof done === "function") done()
+        return true
+      }
+      return savedStderrWrite.call(process.stderr, chunk as any, encoding, cb)
+    }) as typeof process.stderr.write
+  }
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    if (--activeMux === 0) {
+      console.log = savedConsoleLog
+      console.error = savedConsoleError
+      process.stdout.write = savedStdoutWrite
+      process.stderr.write = savedStderrWrite
+    }
+  }
+}
+
+const splitProviderFlag = (argv: ReadonlyArray<string>): { readonly provider?: string; readonly command: string; readonly rest: string[] } => {
+  let provider: string | undefined
+  const out: string[] = []
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!
+    if (arg === "--") {
+      out.push(...argv.slice(i))
+      break
+    }
+    if (arg === "--provider") provider = argv[++i] ?? ""
+    else if (arg.startsWith("--provider=")) provider = arg.slice("--provider=".length)
+    else out.push(arg)
+  }
+  const [command = "", ...rest] = out
+  return { ...(provider !== undefined ? { provider } : {}), command, rest }
+}
+
+/** Extract static ProviderFacts from a direct provider definition without I/O. */
+export const extractProviderFacts = async (profile: ProfileConfig): Promise<Record<string, ProviderFacts>> => {
+  const out: Record<string, ProviderFacts> = {}
+  for (const def of directProvidersOf(profile)) {
+    const svc = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          return yield* SandboxProvider
+        }).pipe(Effect.provide(def.layer)),
+      ),
+    )
+    out[def.name] = {
+      name: svc.name,
+      description: svc.description,
+      app: svc.app,
+      capabilities: [...svc.capabilities].sort(),
+      lifetimeLimit: svc.lifetimeLimit !== false,
+    }
+  }
+  return out
+}
+
+const MAX_INSTANCE_INDEX = 500
+const HELP = helpText("sbx")
+const NO_PROVIDER = new Set(["skill", "version", "--version", "tui", "trust", "config", "commands", "ls", "profile", "doorman", "serve", "login", "logout", "whoami", "state", "uninstall", "update", "bridge", "team"])
+
+export interface InProcessRunner {
+  /** Whether `argv` can be executed directly in-process for `who`. */
+  readonly canHandle: (who: InProcessCaller, argv: ReadonlyArray<string>) => boolean
+  /** Execute `argv` in-process, streaming stdout/stderr/events via `cb`. Returns exit code. */
+  readonly run: (who: InProcessCaller, argv: ReadonlyArray<string>, stdin: string | undefined, cb: InProcessCallbacks) => Promise<number>
+  /** Execute `argv` in-process to completion and parse any JSON stdout document. */
+  readonly complete: (who: InProcessCaller, argv: ReadonlyArray<string>, stdin: string | undefined, wakeFor?: string) => Promise<InProcessResult>
+  /** Cached ProviderFacts per profile -> provider, computed once on demand without I/O. */
+  readonly providerFactsFor: (profiles: ReadonlyMap<string, ProfileConfig>) => Promise<Record<string, Record<string, ProviderFacts>>>
+  /** Resolve an instance id belonging to `who.profile`, syncing shared state once if absent locally. */
+  readonly findInstance: (who: InProcessCaller, instanceId: string, providerName?: string) => Promise<Sandbox>
+  /** Clear cached runtimes/profiles when team settings change for `profileName`. */
+  readonly invalidateProfile: (profileName: string) => void
+  /** Clear all cached runtimes/profiles when the served catalog reloads. */
+  readonly invalidateAll: () => void
+  /** Dispose all cached ManagedRuntimes and close the shared Store if owned. */
+  readonly dispose: () => Promise<void>
+}
+
+export const createInProcessRunner = (options: {
+  readonly root?: Root
+  readonly getRoot?: () => Root
+  readonly store?: Store
+}): InProcessRunner => {
+  const currentRoot = () => (options.getRoot ? options.getRoot() : options.root!)
+  const ownsStore = !options.store
+  const store = options.store ?? new Store()
+  const runtimes = new Map<string, ManagedRuntime.ManagedRuntime<SandboxProvider, SbxError>>()
+  const retiredRuntimes = new Set<ManagedRuntime.ManagedRuntime<SandboxProvider, SbxError>>()
+  const factsCache = new Map<string, Promise<Record<string, ProviderFacts>>>()
+  const resolvedProfiles = new Map<string, ProfileConfig>()
+  /** Bounded lookup of `${profileName}\0${instanceId}` -> sandboxName to avoid full-table scans. */
+  const instanceIndex = new Map<string, string>()
+  const activeFibers = new Set<Fiber.Fiber<unknown, unknown>>()
+
+  const retireRuntimes = (keys: Iterable<string>) => {
+    for (const key of keys) {
+      const rt = runtimes.get(key)
+      if (!rt) continue
+      runtimes.delete(key)
+      retiredRuntimes.add(rt)
+    }
+    if (activeFibers.size === 0 && retiredRuntimes.size > 0) {
+      const toDispose = [...retiredRuntimes]
+      retiredRuntimes.clear()
+      void Promise.allSettled(toDispose.map((rt) => rt.dispose()))
+    }
+  }
+
+  const indexSandbox = (sandbox: Sandbox | null | undefined) => {
+    if (!sandbox || !sandbox.instanceId || sandbox.status !== "awake") return
+    const key = `${sandbox.profile}\0${sandbox.instanceId}`
+    instanceIndex.delete(key)
+    if (instanceIndex.size >= MAX_INSTANCE_INDEX) {
+      const oldest = instanceIndex.keys().next().value
+      if (oldest !== undefined) instanceIndex.delete(oldest)
+    }
+    instanceIndex.set(key, sandbox.name)
+  }
+
+  const invalidateSandboxIndex = (profileName: string, sandboxName?: string) => {
+    for (const [k, name] of instanceIndex) {
+      if (k.startsWith(`${profileName}\0`) && (sandboxName === undefined || name === sandboxName)) instanceIndex.delete(k)
+    }
+    if (sandboxName) indexSandbox(store.get(sandboxName))
+  }
+
+  /**
+   * Resolve caller's effective ProfileConfig inside the active ALS context so team + personal
+   * settings from TOML roots are ALWAYS layered even when per-person settings are empty.
+   */
+  const callerProfile = (who: InProcessCaller, profileName = who.profile.name): ProfileConfig => {
+    const root = currentRoot()
+    if (!who.identity || !root.toml || !root.names.includes(profileName)) {
+      return profileName === who.profile.name ? who.profile : root.profile(profileName)
+    }
+    const key = `${profileName}\0${me()}\0${JSON.stringify(who.team ?? null)}\0${JSON.stringify(who.settings ?? null)}`
+    let cached = resolvedProfiles.get(key)
+    if (!cached) {
+      if (resolvedProfiles.size >= 512) resolvedProfiles.clear()
+      const resolved = root.profile(profileName)
+      cached = profileName === who.profile.name ? { ...resolved, auth: who.profile.auth, state: who.profile.state } : resolved
+      resolvedProfiles.set(key, cached)
+    }
+    return cached
+  }
+
+  const runtimeFor = (profile: ProfileConfig, providerName?: string, team?: TeamSections) => {
+    const effective = onProvider(profile, providerName)
+    const direct = effective.direct ? onProvider({ ...effective, provider: effective.direct.providers[0]!, providers: effective.direct.providers }, providerName) : effective
+    const teamKey = team && Object.keys(team).length ? JSON.stringify(team) : ""
+    const key = `${profile.name}\0${direct.provider.name}\0${teamKey}`
+    let rt = runtimes.get(key)
+    if (!rt) {
+      rt = ManagedRuntime.make(direct.provider.layer)
+      runtimes.set(key, rt)
+    }
+    return { effective: direct, rt }
+  }
+
+  const runEffect = async <A>(eff: Effect.Effect<A, SbxError, SandboxProvider>, rt: ManagedRuntime.ManagedRuntime<SandboxProvider, SbxError>, signal?: AbortSignal): Promise<A> => {
+    const fiber = rt.runFork(eff)
+    activeFibers.add(fiber)
+    const onAbort = () => {
+      void Effect.runPromise(Fiber.interrupt(fiber)).catch(() => {})
+    }
+    if (signal) {
+      if (signal.aborted) onAbort()
+      else signal.addEventListener("abort", onAbort, { once: true })
+    }
+    try {
+      const exit = await Effect.runPromise(Fiber.await(fiber))
+      if (Exit.isSuccess(exit)) return exit.value
+      const error = Cause.squash(exit.cause)
+      throw error instanceof SbxError ? error : new Error(Cause.pretty(exit.cause))
+    } finally {
+      activeFibers.delete(fiber)
+      signal?.removeEventListener("abort", onAbort)
+      if (activeFibers.size === 0 && retiredRuntimes.size > 0) {
+        const toDispose = [...retiredRuntimes]
+        retiredRuntimes.clear()
+        void Promise.allSettled(toDispose.map((old) => old.dispose()))
+      }
+    }
+  }
+
+  const runWithEngineFor = <A>(
+    profile: ProfileConfig,
+    use: (e: Engine) => Effect.Effect<A, SbxError>,
+    providerName?: string,
+    team?: TeamSections,
+    signal?: AbortSignal,
+  ): Promise<A> => {
+    const { effective, rt } = runtimeFor(profile, providerName, team)
+    return runEffect(
+      Effect.gen(function* () {
+        const engine = yield* makeEngine(effective, store)
+        return yield* use(engine).pipe(Effect.ensuring(Effect.ignore(engine.finish)))
+      }),
+      rt,
+      signal,
+    )
+  }
+
+  const runWithProviderFor = <A>(
+    profile: ProfileConfig,
+    use: (p: SandboxProviderShape) => Effect.Effect<A, SbxError>,
+    providerName?: string,
+    team?: TeamSections,
+    signal?: AbortSignal,
+  ): Promise<A> => {
+    const { rt } = runtimeFor(profile, providerName, team)
+    return runEffect(
+      Effect.gen(function* () {
+        return yield* use(yield* SandboxProvider)
+      }),
+      rt,
+      signal,
+    )
+  }
+
+  const servedContextOf = (who: InProcessCaller, cb: Partial<InProcessCallbacks> = {}): Omit<ServedRequestContext, "scope"> => ({
+    served: who.identity !== null,
+    ...(who.identity ? { user: who.identity.person, admin: who.identity.admin, ...(who.identity.email ? { email: who.identity.email } : {}) } : {}),
+    person: who.person,
+    ...(cb.wakeFor ? { wakeFor: cb.wakeFor } : {}),
+    ...(who.identity ? { personSettings: { profile: who.profile.name, sections: who.settings ?? {} } } : {}),
+    ...(who.identity || who.team ? { teamSettings: { profile: who.profile.name, sections: who.team ?? {} } } : {}),
+    ...(cb.onEvent ? { onBootEvent: cb.onEvent } : {}),
+    ...(cb.stdout ? { stdout: cb.stdout } : {}),
+    ...(cb.stderr ? { stderr: cb.stderr } : {}),
+  })
+
+  const lookupInstance = async (who: InProcessCaller, id: string, providerName?: string, signal?: AbortSignal): Promise<Sandbox> => {
+    const profileName = who.profile.name
+    const cachedName = instanceIndex.get(`${profileName}\0${id}`)
+    if (cachedName) {
+      const s = store.get(cachedName)
+      if (s && s.profile === profileName && s.instanceId === id && s.status === "awake") return s
+      instanceIndex.delete(`${profileName}\0${id}`)
+    }
+    const local = store.all().find((s) => s.profile === profileName && s.instanceId === id)
+    if (local) {
+      indexSandbox(local)
+      return local
+    }
+    await runWithEngineFor(callerProfile(who), (e) => e.sync, providerName, who.team, signal).catch(() => {})
+    const after = store.all().find((s) => s.profile === profileName && s.instanceId === id)
+    if (after) {
+      indexSandbox(after)
+      return after
+    }
+    throw fail(`no sandbox of profile ${profileName} runs as ${id}: it went to sleep or was removed (\`sbx up\` it again)`)
+  }
+
+  const findInstance = (who: InProcessCaller, id: string, providerName?: string): Promise<Sandbox> =>
+    currentServedContext()
+      ? lookupInstance(who, id, providerName)
+      : runWithServedContext(servedContextOf(who), () => lookupInstance(who, id, providerName))
+
+  const canHandle = (_who: InProcessCaller, argv: ReadonlyArray<string>): boolean => {
+    const { command, rest } = splitProviderFlag(argv)
+    if (NON_IN_PROCESS.has(command)) return false
+    const own = rest.includes("--") ? rest.slice(0, rest.indexOf("--")) : command === "run" ? rest.slice(0, 1) : rest
+    if (own.includes("--help") || own.includes("-h")) return false
+    return true
+  }
+
+  const run = async (
+    who: InProcessCaller,
+    argv: ReadonlyArray<string>,
+    stdin: string | undefined,
+    cb: InProcessCallbacks,
+  ): Promise<number> => {
+    const parsed = splitProviderFlag(argv)
+    if (parsed.provider !== undefined && NO_PROVIDER.has(parsed.command) && !(parsed.command === "profile" && parsed.rest[0] === "add")) {
+      cb.stderr(`sbx: ${parsed.command} takes no --provider: that is for a command that runs on one of a profile's sandbox providers (up, plan, preview, doctor, and a plugin's own such as init)\n`)
+      return 2
+    }
+    const releaseMux = acquireStdioMultiplexer()
+    const root = currentRoot()
+    const hostRoot: Root = {
+      ...root,
+      profile: (name) => callerProfile(who, name),
+    }
+    const host: CliHost = {
+      root: hostRoot,
+      store,
+      stdin: stdin ?? "",
+      runWithEngine: (profileName, use, providerName) =>
+        runWithEngineFor(callerProfile(who, profileName), use, providerName, who.team, cb.signal),
+      runWithProvider: (profileName, use, providerName) =>
+        runWithProviderFor(callerProfile(who, profileName), use, providerName, who.team, cb.signal),
+      ...(cb.onResult ? { onUpResult: cb.onResult } : {}),
+      onSandboxMutated: (profileName, sandboxName) => invalidateSandboxIndex(profileName, sandboxName),
+      findInstance: (profileName, instanceId) =>
+        profileName === who.profile.name
+          ? lookupInstance(who, instanceId, parsed.provider, cb.signal)
+          : lookupInstance({ ...who, profile: hostRoot.profile(profileName) }, instanceId, parsed.provider, cb.signal),
+    }
+
+    try {
+      return await runWithServedContext(servedContextOf(who, cb), async () => {
+        try {
+          return await runCli({ ...parsed, profile: who.profile.name }, "sbx", HELP, host)
+        } catch (cause) {
+          if (String((cause as { code?: unknown })?.code).startsWith("ERR_PARSE_ARGS")) {
+            cb.stderr(`sbx: ${text(cause).split(". To specify")[0]}\n${usageText("sbx", [parsed.command, ...parsed.rest.filter((a) => !a.startsWith("-"))])}`)
+            return 2
+          }
+          cb.stderr(`sbx: ${text(cause)}\n`)
+          return 1
+        }
+      })
+    } finally {
+      releaseMux()
+    }
+  }
+
+  const complete = async (
+    who: InProcessCaller,
+    argv: ReadonlyArray<string>,
+    stdin: string | undefined,
+    wakeFor?: string,
+  ): Promise<InProcessResult> => {
+    let stdout = ""
+    let stderr = ""
+    let result: UpStreamResult | undefined
+    const exit = await run(who, argv, stdin, {
+      stdout: (chunk) => {
+        stdout += chunk
+      },
+      stderr: (chunk) => {
+        stderr += chunk
+      },
+      onResult: (r) => {
+        result = r
+      },
+      ...(wakeFor ? { wakeFor } : {}),
+    })
+    let document: unknown
+    try {
+      document = JSON.parse(stdout)
+    } catch {
+      document = null
+    }
+    return { exit, stdout, stderr, document, ...(result ? { result } : {}) }
+  }
+
+  const providerFactsFor = async (profiles: ReadonlyMap<string, ProfileConfig>): Promise<Record<string, Record<string, ProviderFacts>>> => {
+    const entries = await Promise.all(
+      [...profiles.entries()].map(async ([name, profile]) => {
+        let p = factsCache.get(name)
+        if (!p) {
+          p = extractProviderFacts(profile).catch((err) => {
+            if (factsCache.get(name) === p) factsCache.delete(name)
+            throw err
+          })
+          factsCache.set(name, p)
+        }
+        return [name, await p] as const
+      }),
+    )
+    return Object.fromEntries(entries)
+  }
+
+  const invalidateProfile = (profileName: string) => {
+    factsCache.delete(profileName)
+    invalidateSandboxIndex(profileName)
+    for (const key of [...resolvedProfiles.keys()]) {
+      if (key.startsWith(`${profileName}\0`)) resolvedProfiles.delete(key)
+    }
+    retireRuntimes([...runtimes.keys()].filter((key) => key.startsWith(`${profileName}\0`)))
+  }
+
+  const invalidateAll = () => {
+    factsCache.clear()
+    resolvedProfiles.clear()
+    instanceIndex.clear()
+    retireRuntimes([...runtimes.keys()])
+  }
+
+  const dispose = async () => {
+    for (const fiber of activeFibers) {
+      void Effect.runPromise(Fiber.interrupt(fiber)).catch(() => {})
+    }
+    activeFibers.clear()
+    const all = [...runtimes.values(), ...retiredRuntimes.values()]
+    runtimes.clear()
+    retiredRuntimes.clear()
+    await Promise.allSettled(all.map((rt) => rt.dispose()))
+    if (ownsStore) {
+      try {
+        store.db.close()
+      } catch {
+        // Already closed.
+      }
+    }
+  }
+
+  return { canHandle, run, complete, providerFactsFor, findInstance, invalidateProfile, invalidateAll, dispose }
+}

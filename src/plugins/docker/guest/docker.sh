@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# sbx-parallel: boot
 # Docker inside a sandbox ([sandbox] docker = true; needs the "vm" runtime).
 #   docker.sh install   Docker Engine with the buildx and compose plugins (image build, or at boot
 #                       for a sandbox whose snapshot predates the setting)
@@ -32,12 +33,25 @@ start_docker() {
     rm -f /var/run/docker.pid
     (nohup dockerd >>/var/log/dockerd.log 2>&1 &)
   fi
-  for _ in $(seq 1 600); do docker info >/dev/null 2>&1 && break; sleep 0.1; done
-  docker info >/dev/null 2>&1 || { echo "[sbx] warning: dockerd did not start (see /var/log/dockerd.log); Docker needs [sandbox] runtime = \"vm\""; return 1; }
-  if [ -s "$RUNNING" ]; then
-    xargs -r docker start < "$RUNNING" >/dev/null 2>&1 || true
-    echo "[sbx] docker: restarted $(wc -l < "$RUNNING" | tr -d ' ') container(s) from before sleep"
+  # Only block boot readiness waiting for dockerd when there are stopped containers to restore
+  # from before sleep; on fresh boots, overlap dockerd initialization with other boot steps
+  # via /run/sbx/bg/dockerd.pid so runner.sh waits for it before marking ready.
+  if [ ! -s "$RUNNING" ]; then
+    rm -f "$RUNNING"
+    if docker info >/dev/null 2>&1; then
+      echo "[sbx] docker $(docker version --format '{{.Server.Version}}' 2>/dev/null) ready"
+    else
+      mkdir -p /run/sbx/bg
+      (for _ in $(seq 1 1200); do docker info >/dev/null 2>&1 && break; sleep 0.05; done) &
+      echo $! > /run/sbx/bg/dockerd.pid
+      echo "[sbx] dockerd starting in background"
+    fi
+    return 0
   fi
+  for _ in $(seq 1 1200); do docker info >/dev/null 2>&1 && break; sleep 0.05; done
+  docker info >/dev/null 2>&1 || { echo "[sbx] warning: dockerd did not start (see /var/log/dockerd.log); Docker needs [sandbox] runtime = \"vm\""; return 1; }
+  xargs -r docker start < "$RUNNING" >/dev/null 2>&1 || true
+  echo "[sbx] docker: restarted $(wc -l < "$RUNNING" | tr -d ' ') container(s) from before sleep"
   rm -f "$RUNNING"
   echo "[sbx] docker $(docker version --format '{{.Server.Version}}' 2>/dev/null) ready"
 }

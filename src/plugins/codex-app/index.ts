@@ -12,9 +12,12 @@
  * opening the app would wake every sandbox it knows, and none would stay asleep. A sandbox that
  * sleeps drops out of the app, and `sbx up` brings it back.
  */
+import { existsSync, readFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { join } from "node:path"
 import { run, STATE_DIR } from "../../core/host.ts"
 import type { Finding, ProfileContext, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
+import { configPath as sshConfigPath, hostsPath, readJson } from "../ssh/fast.ts"
 import { APP_ID, APPLY_URL, configPath, dropConnections, readConfig, readRecord, setConnection, writeConfig, writeRecord, type Project } from "./appconfig.ts"
 
 /** None so far: it is on or off, each person's own choice for their machine. */
@@ -46,6 +49,27 @@ const sshResolves = async (alias: string) => {
   return asked.code !== 0 || /^proxycommand /im.test(asked.stdout)
 }
 
+/** Fast check against sbx's own ssh hosts.json when ~/.ssh/config includes sbx's generated config,
+ * avoiding N `ssh -G` subprocesses on every `sbx up`. Falls back to `ssh -G` for anything absent. */
+const makeFastResolver = (): ((alias: string) => Promise<boolean>) => {
+  const home = process.env.HOME || homedir()
+  const yours = join(home, ".ssh", "config")
+  const includeLine = `Include ${sshConfigPath()}`
+  let included = false
+  if (existsSync(yours)) {
+    try {
+      included = readFileSync(yours, "utf8").split("\n").some((l) => l.trim() === includeLine)
+    } catch {
+      included = false
+    }
+  }
+  const hosts = included ? readJson<Record<string, { proxy?: string }>>(hostsPath(), {}) : null
+  return async (alias: string) => {
+    if (hosts && Object.hasOwn(hosts, alias) && Boolean(hosts[alias]?.proxy)) return true
+    return sshResolves(alias)
+  }
+}
+
 const SETTINGS = "Settings → Connections"
 const hasCodex = (ctx: ProfileContext) => ctx.registry.agents.some((agent) => agent.id === "codex")
 
@@ -62,10 +86,16 @@ export const codexApp = (_options: CodexAppOptions = {}, overrides: CodexAppOver
   const mac = (overrides.platform ?? process.platform) === "darwin"
   const running = overrides.running ?? appRunning
   const openUrl = overrides.openUrl ?? openInApp
-  const resolves = overrides.resolves ?? sshResolves
-  let saidNoCodex = false
-  /** Aliases of the sandboxes removed by this command, taken out of the file together in `finish`. */
-  const removed: string[] = []
+  const resolves = overrides.resolves
+  const stateByReg = new WeakMap<object, { saidNoCodex: boolean; removed: string[] }>()
+  const regState = (reg: object) => {
+    let s = stateByReg.get(reg)
+    if (!s) {
+      s = { saidNoCodex: false, removed: [] }
+      stateByReg.set(reg, s)
+    }
+    return s
+  }
 
   return {
     id: "codex-app",
@@ -89,8 +119,9 @@ export const codexApp = (_options: CodexAppOptions = {}, overrides: CodexAppOver
       if (!ssh) return
       const { name } = ctx.sandbox
       if (!hasCodex(ctx)) {
-        if (!saidNoCodex) ctx.say("Codex app: the profile's sandboxes have no Codex for it to run ([codex] enabled = true); nothing is added to it")
-        saidNoCodex = true
+        const state = regState(ctx.registry)
+        if (!state.saidNoCodex) ctx.say("Codex app: the profile's sandboxes have no Codex for it to run ([codex] enabled = true); nothing is added to it")
+        state.saidNoCodex = true
         return
       }
       const path = file()
@@ -105,7 +136,8 @@ export const codexApp = (_options: CodexAppOptions = {}, overrides: CodexAppOver
       // The app shows an error when its file names a host that ssh doesn't know. So what sbx put
       // there and ssh no longer knows goes first: a sandbox removed while this plugin was off, say.
       const asked = [...new Set([alias, ...record])]
-      const answers = await Promise.all(asked.map(resolves))
+      const checkAlias = resolves ?? makeFastResolver()
+      const answers = await Promise.all(asked.map(checkAlias))
       const unknown = asked.filter((_, i) => !answers[i])
       const stale = record.filter((a) => unknown.includes(a))
       const sshKnows = !unknown.includes(alias)
@@ -137,11 +169,13 @@ export const codexApp = (_options: CodexAppOptions = {}, overrides: CodexAppOver
     // Only what this machine added: the network has taken the alias itself away by now.
     removed: (ctx) => {
       const { alias } = ctx.local.get()
+      const { removed } = regState(ctx.registry)
       if (typeof alias === "string" && !removed.includes(alias)) removed.push(alias)
     },
     // One change of the file for all the sandboxes a command removed. The app isn't told: it has
     // no way to forget a connection, so that is said instead.
     finish: (ctx) => {
+      const { removed } = regState(ctx.registry)
       if (!removed.length) return
       const gone = removed.splice(0)
       const path = file()

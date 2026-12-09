@@ -602,4 +602,78 @@ describe.skipIf(!hasPython)("inside a sandbox", () => {
     expect(JSON.parse(replies[3].result.content[0].text)).toMatchObject({ id: "bbb-2", transcript: "add a dark mode toggle", truncated: false })
     expect(replies[4].error.code).toBe(-32601)
   })
+
+  test("handOver fetches transcripts concurrently while preserving newest-first index order", async () => {
+    const base = localStore({ path: dir() })
+    let inFlight = 0
+    let maxInFlight = 0
+    const trackedStore = {
+      ...base,
+      get: async (key: string) => {
+        inFlight++
+        if (inFlight > maxInFlight) maxInFlight = inFlight
+        await new Promise((r) => setTimeout(r, 15))
+        try {
+          return await base.get(key)
+        } finally {
+          inFlight--
+        }
+      },
+    }
+    const plugin = sessions({ store: trackedStore, person: async () => "ana-gh" })
+    const box = sandbox({
+      claude: [
+        { id: "s1", title: "First", updatedAt: "2026-12-01T10:00:00Z", transcript: "one\n" },
+        { id: "s2", title: "Second", updatedAt: "2026-12-02T10:00:00Z", transcript: "two\n" },
+        { id: "s3", title: "Third", updatedAt: "2026-12-03T10:00:00Z", transcript: "three\n" },
+      ],
+    })
+    await plugin.beforeSleep!(box.ctx(), box.instance)
+    maxInFlight = 0
+    const fresh = sandbox({})
+    await plugin.ready!(fresh.ctx({ name: "new", firstBoot: true }), fresh.instance, { pair: false, open: false })
+    expect(maxInFlight).toBeGreaterThan(1)
+    const handed = fresh.asked.handed as { files: Record<string, string> }
+    const ids = handed.files["index.jsonl"]!.trim().split("\n").map((l) => (JSON.parse(l) as { id: string }).id)
+    expect(ids).toEqual(["s3", "s2", "s1"])
+  })
+
+  test("M3: throwing session source does not drop transcripts from sibling harnesses", async () => {
+    const store = localStore({ path: dir() })
+    const plugin = sessions({ store, person: async () => "ana-gh" })
+    const said: string[] = []
+    const reg: Registry = {
+      ...registry(),
+      sessionSources: [
+        { harness: "claude", command: "throw-exporter" },
+        { harness: "codex", command: "codex-exporter" },
+      ],
+    }
+    const inst = {
+      id: "sb-1",
+      exec: async (cmd: string) => {
+        if (cmd === "throw-exporter") throw new Error("transport reset")
+        if (cmd === "codex-exporter") return { code: 0, stdout: `${JSON.stringify({ id: "c1", title: "Codex work", updatedAt: "2026-12-03T10:00:00Z", transcript: "hello\n" })}\n`, stderr: "" }
+        return { code: 0, stdout: `${HEAD}\n`, stderr: "" }
+      },
+      tunnelUrl: async () => "",
+      connectToken: async () => ({ url: "", token: "" }),
+      sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    } as unknown as Instance
+    const sctx: SandboxContext = {
+      profile: { name: "work", base: "work", dir: dir(), providerDir: dir(), flags: "" },
+      settings: { cpu: 2, memoryMiB: 1024, timeoutHours: 1, idleMinutes: 10, keepSnapshots: 1, git: { name: "", email: "" }, welcome: { enabled: true, prompt: "" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {} },
+      provider: { name: "fake", description: "fake", app: "sbx", capabilities: new Set(), hasSecret: async () => false, putSecret: async () => {}, readSecret: async () => ({}), identity: async () => ({ issuer: "", audience: "", subjects: [], account: "" }) },
+      registry: reg,
+      sandbox: { name: "api", repo: REPO, branch: "main", workdir: "/work/app", repos: ["app"], firstBoot: false, kind: "dev", owner: "" },
+      state: { get: () => ({}), set: () => {} },
+      local: { get: () => ({}), set: () => {} },
+      planning: false,
+      say: (line) => void said.push(line),
+    }
+    await plugin.beforeSleep!(sctx, inst)
+    expect(said.some((s) => s.includes("could not read claude's") && s.includes("transport reset"))).toBe(true)
+    const saved = await readIndex(store, repoKey(REPO), "ana-gh", "sessions", "api")
+    expect(saved.map((e) => e.id)).toEqual(["c1"])
+  })
 })

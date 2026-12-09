@@ -192,7 +192,12 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       (options.version ?? "auto") === "auto" ? (overrides.desktopVersion ?? desktopVersion)() : options.version!,
     ))
 
-  const earlyPair = new Map<string, Promise<ExecResult>>()
+  const earlyPairByReg = new WeakMap<object, Map<string, Promise<ExecResult>>>()
+  const earlyPairFor = (ctx: SandboxContext) => {
+    let m = earlyPairByReg.get(ctx.registry)
+    if (!m) earlyPairByReg.set(ctx.registry, (m = new Map()))
+    return m
+  }
   const startupUrlsByReg = new WeakMap<object, Map<string, string>>()
   const startupUrlsFor = (ctx: SandboxContext) => {
     let m = startupUrlsByReg.get(ctx.registry)
@@ -220,6 +225,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
     if (cachedUrl) {
       pairingUrl = cachedUrl
     } else {
+      const earlyPair = earlyPairFor(ctx)
       const pending = retry ? earlyPair.get(name) : undefined
       if (pending) earlyPair.delete(name)
       const r = pending ? await pending : await instance.exec(pairCommand(name, network?.kind === "tailscale"))
@@ -265,10 +271,12 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
   /** A new node's HTTPS certificate may still be on its way; wait so the first client doesn't fail. */
   const warmTls = async (ctx: SandboxContext, url: string, timeoutSeconds = 90) => {
     const deadline = Date.now() + timeoutSeconds * 1000
+    let waitMs = 250
     while (Date.now() < deadline) {
       // Only a real HTTPS response counts: a new node can hang (not just fail) mid-issuance.
       if ((await run("curl", ["-s", "-o", "/dev/null", "--max-time", "10", url])).code === 0) return
-      await sleep(3000)
+      await sleep(waitMs)
+      waitMs = Math.min(waitMs * 2, 3000)
     }
     ctx.say(`warning: ${url} still has no valid certificate; the first connection may fail`)
   }
@@ -289,6 +297,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
         SBX_T3_LABEL: ctx.registry.network?.hostname(ctx.sandbox.name) ?? ctx.sandbox.name,
         SBX_WELCOME_THREADS: (options.welcomeThreads ?? true) ? "1" : "0",
         SBX_T3_STRIP_CLIENT: stripClient ? "1" : "0",
+        SBX_T3_WANT_PAIR: options.app !== false && Boolean(ctx.sandbox.firstBoot) && !ctx.sandbox.unattended ? "1" : "0",
         ...(releaseBaseUrl !== DEFAULT_RELEASE_BASE_URL ? { SBX_T3_RELEASE_BASE_URL: releaseBaseUrl } : {}),
       },
       // For the first-boot threads: [{ name, provider, model? }].
@@ -317,6 +326,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       if (startupUrlsFor(ctx).has(ctx.sandbox.name)) return
       if (!wanted && !(open && ctx.local.get().paired === undefined)) return
       if (ctx.registry.network?.kind === "tailscale") return
+      const earlyPair = earlyPairFor(ctx)
       if (!earlyPair.has(ctx.sandbox.name)) {
         earlyPair.set(
           ctx.sandbox.name,
@@ -329,7 +339,8 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       // Asked to, or this machine's T3 Code was never introduced to it (a teammate's sandbox).
       if (!wanted && !(open && ctx.local.get().paired === undefined)) return
       const network = ctx.registry.network
-      if (network?.kind === "tailscale") await warmTls(ctx, await network.url(ctx.sandbox.name, instance))
+      // On firstBoot, tailscale.ready() already runs before clients and warms the node's TLS cert.
+      if (network?.kind === "tailscale" && !ctx.sandbox.firstBoot) await warmTls(ctx, await network.url(ctx.sandbox.name, instance))
       await pair(ctx, instance, open)
     },
     // Transcripts are copied to the broker host, so they survive `sbx rm`.

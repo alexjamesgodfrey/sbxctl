@@ -566,11 +566,144 @@ describe("the registry", () => {
       ),
     )
 
-    // Expect only ONE put:sandbox/api (no duplicate in settled) and NO second get:lock/api in release.
+    // Expect only ONE put:sandbox/api (no duplicate in settled) and ZERO redundant get:lock/api
+    // in flush/settled/release because acquire verified the lock <30s ago.
     expect(kvCalls.filter((c) => c === "put:sandbox/api")).toHaveLength(1)
-    expect(kvCalls.filter((c) => c === "get:lock/api")).toHaveLength(1)
+    expect(kvCalls.filter((c) => c === "get:lock/api")).toHaveLength(0)
     expect(kvCalls.filter((c) => c === "delete:lock/api")).toHaveLength(1)
     expect(provider.registry.has("lock/api")).toBe(false)
+  })
+
+  test("flush re-verifies lock after 30s and concurrent in-process request scopes do not bypass each other's lock", async () => {
+    const { makeSharing } = await import("../src/core/shared.ts")
+    const { runWithServedContext } = await import("../src/core/served.ts")
+    const provider = account()
+    const kvCalls: string[] = []
+    const store = new state.Store(":memory:")
+    const kept: StateProvider = {
+      ...provider.state,
+      list: (prefix) => (kvCalls.push(`list:${prefix}`), provider.state.list(prefix)),
+      get: (key) => (kvCalls.push(`get:${key}`), provider.state.get(key)),
+      put: (key, value, opts) => (kvCalls.push(`put:${key}`), provider.state.put(key, value, opts)),
+      delete: (key) => (kvCalls.push(`delete:${key}`), provider.state.delete(key)),
+    }
+    const profile = { name: "team", base: "mine", dir: EMPTY_DIR, provider: provider.definition, plugins: [], settings: SETTINGS, state: kept, shared: true, source: "" }
+    const sharing = makeSharing(kept, store, profile)
+
+    // 1. After >30s monotonic elapsed since acquire, flush re-verifies get:lock/slow against the state store.
+    let perfMs = 1_000
+    const nowSpy = spyOn(performance, "now").mockImplementation(() => perfMs)
+    try {
+      await runWithServedContext({ served: true, user: "alice" }, () =>
+        Effect.runPromise(
+          sharing.exclusive(
+            "slow",
+            "waking",
+            Effect.gen(function* () {
+              store.create("slow", "team", null, null, "/work/app", { owner: "alice" })
+              perfMs += 35_000
+              yield* sharing.flush("slow")
+            }),
+          ),
+        ),
+      )
+      expect(kvCalls.filter((c) => c === "get:lock/slow")).toHaveLength(1)
+    } finally {
+      nowSpy.mockRestore()
+    }
+
+    // 2. Two concurrent in-process request scopes fail busy immediately without blocking or bypassing each other's lock.
+    let releaseFirst!: () => void
+    const firstHolding = new Promise<void>((r) => {
+      releaseFirst = r
+    })
+    let firstAcquired!: () => void
+    const acquiredReady = new Promise<void>((r) => {
+      firstAcquired = r
+    })
+    const reqA = runWithServedContext({ served: true, user: "alice" }, () =>
+      Effect.runPromise(
+        sharing.exclusive(
+          "contended",
+          "waking",
+          Effect.tryPromise({
+            try: async () => {
+              firstAcquired()
+              await firstHolding
+              return "ok"
+            },
+            catch: () => new SbxError({ message: "fail" }),
+          }),
+        ),
+      ),
+    )
+    await acquiredReady
+    const reqBExit = await runWithServedContext({ served: true, user: "bob" }, () =>
+      Effect.runPromiseExit(sharing.exclusive("contended", "waking", Effect.succeed("should-not-run"))),
+    )
+    releaseFirst()
+    expect(await reqA).toBe("ok")
+    expect(Exit.isFailure(reqBExit)).toBe(true)
+    if (Exit.isFailure(reqBExit)) {
+      expect((Cause.squash(reqBExit.cause) as Error).message).toContain("contended is busy: alice is waking it")
+    }
+  })
+
+  test("C3: publish records exact written payload so post-flush mutation publishes in settled(), and pull() skips sandboxes inside exclusive()", async () => {
+    const { makeSharing } = await import("../src/core/shared.ts")
+    const { runWithServedContext } = await import("../src/core/served.ts")
+    const provider = account()
+    const store = new state.Store(":memory:")
+    const profile = { name: "team", base: "mine", dir: EMPTY_DIR, provider: provider.definition, plugins: [], settings: SETTINGS, state: provider.state, shared: true, source: "" }
+    const sharing = makeSharing(provider.state, store, profile)
+
+    await runWithServedContext({ served: true, user: "alice" }, () =>
+      Effect.runPromise(
+        sharing.exclusive(
+          "c3box",
+          "waking",
+          Effect.gen(function* () {
+            store.create("c3box", "team", null, null, "/work/app", { owner: "alice" })
+            store.update("c3box", { status: "awake", instanceId: "sb-1" })
+            yield* sharing.flush("c3box")
+            // Mutation after flush (like s3 writing environmentId during admit/afterBoot) must still be published by settled().
+            store.update("c3box", { snapshotId: "im-c3" })
+          }),
+        ),
+      ),
+    )
+    expect(entry(provider, "c3box")).toMatchObject({ sandbox: { rev: 2, snapshotId: "im-c3" } })
+
+    // pull() running concurrently while a sandbox is inside exclusive() must leave that sandbox's local state untouched.
+    let releaseLock!: () => void
+    const held = new Promise<void>((r) => {
+      releaseLock = r
+    })
+    let entered!: () => void
+    const enteredP = new Promise<void>((r) => {
+      entered = r
+    })
+    const active = runWithServedContext({ served: true, user: "alice" }, () =>
+      Effect.runPromise(
+        sharing.exclusive(
+          "c3box",
+          "waking",
+          Effect.tryPromise({
+            try: async () => {
+              entered()
+              await held
+            },
+            catch: () => new SbxError({ message: "fail" }),
+          }),
+        ),
+      ),
+    )
+    await enteredP
+    provider.registry.set("sandbox/c3box", JSON.stringify({ v: 1, by: "bob", at: Date.now() / 1000, sandbox: { ...store.get("c3box")!, rev: 99, snapshotId: "im-stale-overwrite" } }))
+    await runWithServedContext({ served: true, user: "bob" }, () => Effect.runPromise(sharing.pull))
+    expect(store.get("c3box")!.snapshotId).toBe("im-c3")
+    releaseLock()
+    await active
   })
 })
 
