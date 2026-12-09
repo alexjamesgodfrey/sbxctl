@@ -256,7 +256,7 @@ describe("the command table", () => {
   test("says where each command runs for a profile with a control plane", () => {
     const where = (kind: string) => COMMANDS.filter((c) => c.control === kind).map((c) => c.name)
     expect(where("both")).toEqual(["up", "sleep", "rm", "ls", "preview ls", "preview rm"])
-    expect(where("forward")).toEqual(["inspect", "activity", "logs", "plan", "run", "setup", "wake", "tag", "profile ls", "profile settings", "profile set", "profile unset", "profile history", "doctor", "cron status"])
+    expect(where("forward")).toEqual(["snapshot", "restore", "inspect", "activity", "logs", "plan", "run", "setup", "wake", "tag", "profile ls", "profile settings", "profile set", "profile unset", "profile history", "doctor", "cron status"])
     // What is about the machine it is typed on, or sets up a cloud account, stays there.
     for (const name of ["pair", "url", "profile default", "config import", "state setup", "cron setup", "trust", "skill setup", "login", "serve", "tui"]) {
       expect(COMMANDS.find((c) => c.name === name)!.control, name).toBe("local")
@@ -315,6 +315,15 @@ describe("a team's control plane", () => {
     const bo = await post(TEAM, "/v1/call", { argv: ["activity", "api", "--json"] }, await as("bo@example.com"))
     expect(bo.body.document.env).toEqual({ SBX_SERVED: "1", SBX_USER: "bo", SBX_PERSON: "{}", SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: NO_SETTINGS, SBX_TEAM_SETTINGS: NO_SETTINGS })
     expect((await post(TEAM, "/v1/call", { argv: ["ls"] }, { ...(await as("bo@example.com")), "x-sbx-person": "not base64 json" })).body.error).toContain("x-sbx-person is not what a person's machine sends")
+    // snapshot and restore forward through a team control plane too.
+    const snapCall = await post(TEAM, "/v1/call", { argv: ["snapshot", "api", "--json"] }, await as("ada@example.com"))
+    expect(snapCall.status).toBe(200)
+    expect(snapCall.body.exit).toBe(0)
+    expect(snapCall.body.document.argv).toEqual(["snapshot", "api", "--json"])
+    const restoreCall = await post(TEAM, "/v1/call", { argv: ["restore", "api", "nitro:s3:snap-1", "--json"] }, await as("ada@example.com"))
+    expect(restoreCall.status).toBe(200)
+    expect(restoreCall.body.exit).toBe(0)
+    expect(restoreCall.body.document.argv).toEqual(["restore", "api", "nitro:s3:snap-1", "--json"])
   })
 
   test("what a person's machine says of them is taken only as far as it can be used", () => {

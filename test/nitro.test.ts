@@ -25,7 +25,7 @@ import { createAwsServices, generateEphemeralCa, x509SubjectHash } from "../src/
 import { runWithServedContext } from "../src/core/served.ts"
 import { createCluster } from "../src/providers/nitro/cluster.ts"
 import { createImageBuilder } from "../src/providers/nitro/images.ts"
-import { dockerfileOf, getInProcessNitroScheduler, imageHash, nitro, nitroWith, resolveNitroOptions, s3SnapshotId, setInProcessNitroScheduler, type NitroOptions } from "../src/providers/nitro/index.ts"
+import { diskSnapshotId, dockerfileOf, getInProcessNitroScheduler, imageHash, nitro, nitroWith, resolveNitroOptions, s3SnapshotId, setInProcessNitroScheduler, type NitroOptions } from "../src/providers/nitro/index.ts"
 import { createReservations, HOLD_COMMAND, reserveCommands } from "../src/providers/nitro/reserve.ts"
 import {
   BASE_SNAPSHOT_ANN,
@@ -44,6 +44,7 @@ import {
 } from "../src/providers/nitro/scheduler.ts"
 import {
   AgentClient,
+  AgentRequestError,
   AgentUnavailableError,
   derivePodAgentToken,
   SharedProxyClient,
@@ -5686,12 +5687,13 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
     } as unknown as SharedProxyClient
 
     const agentCalls: Array<{
-      op: "claimStream" | "exec" | "openTunnel"
+      op: "claimStream" | "rollbackStream" | "exec" | "openTunnel"
       target: AgentTarget
       payload?: any
       port?: number
     }> = []
     const claimHandlers: Array<(target: AgentTarget, payload: Record<string, unknown>, onLine: (l: string) => void) => Promise<AgentClaimStreamResult>> = []
+    const rollbackHandlers: Array<(target: AgentTarget, payload: Record<string, unknown>, onLine?: (l: string) => void) => Promise<AgentClaimStreamResult>> = []
     let onAgentExec: ((target: AgentTarget, req: any) => Promise<AgentExecResult>) | null = null
     let onAgentTunnel: ((target: AgentTarget, port: number) => Promise<AgentTunnel>) | null = null
     const mockAgentClient = {
@@ -5707,6 +5709,21 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
             onLine("E:ts:ip=100.64.0.9")
             onLine("P:https://pair.example/abc")
             onLine("S:ready")
+          })(),
+        }
+      },
+      rollbackStream: async (target: AgentTarget, payload: Record<string, unknown>, onLine?: (l: string) => void): Promise<AgentClaimStreamResult> => {
+        agentCalls.push({ op: "rollbackStream", target, payload: structuredClone(payload) })
+        const handler = rollbackHandlers.shift()
+        if (handler) return handler(target, payload, onLine)
+        return {
+          status: 200,
+          topology: "direct",
+          done: (async () => {
+            onLine?.("S:restoring")
+            onLine?.("E:ts:ip=100.64.0.9")
+            onLine?.("P:https://pair.example/rb")
+            onLine?.("S:ready")
           })(),
         }
       },
@@ -5822,6 +5839,7 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
       proxyCalls,
       agentCalls,
       claimHandlers,
+      rollbackHandlers,
       wsExecCalls,
       wsPortForwardCalls,
       transport,
@@ -7068,6 +7086,358 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
       pfServer.stop(true)
       setInProcessNitroScheduler(null)
       reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("validateRestoreSnapshot accepts valid S3 manifests and refuses legacy nitro:disk: PVCs, foreign IDs, and missing S3 manifests", async () => {
+    const h = await makeSharedProxyHarness()
+    try {
+      const snapId = "sbx-rb-val-1"
+      const manifest = {
+        version: 2,
+        id: snapId,
+        kind: "base",
+        image: h.imgUri,
+        arch: "arm64",
+        dataKey: `snapshots/${snapId}.tar.zst`,
+        compression: "zstd",
+        sizeBytes: 1024,
+        createdAt: "2026-12-09T00:00:00Z",
+      }
+      const origFetch = h.transport.fetch!
+      const transport: NitroTransport = {
+        ...h.transport,
+        fetch: async (url, init) => {
+          if (url.includes(`snapshots/${snapId}.json`)) {
+            return { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          }
+          if (url.includes("snapshots/missing-snap.json")) {
+            return { status: 404, headers: new Headers(), text: async () => "", body: null }
+          }
+          return origFetch(url, init)
+        },
+      }
+      const def = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+
+      // Valid S3 snapshot passes
+      await Effect.runPromise(service.validateRestoreSnapshot!(s3SnapshotId(snapId)))
+
+      // Foreign snapshot ID refused
+      const foreignErr = await Effect.runPromiseExit(service.validateRestoreSnapshot!("im-modal-123"))
+      expect(Exit.isFailure(foreignErr)).toBe(true)
+      if (Exit.isFailure(foreignErr)) {
+        expect(Cause.pretty(foreignErr.cause)).toContain("not a snapshot of the nitro provider")
+      }
+
+      // Legacy EBS PVC disk refused with clear message
+      const diskErr = await Effect.runPromiseExit(service.validateRestoreSnapshot!(diskSnapshotId("sbx-old-disk")))
+      expect(Exit.isFailure(diskErr)).toBe(true)
+      if (Exit.isFailure(diskErr)) {
+        expect(Cause.pretty(diskErr.cause)).toContain("legacy EBS PVC disk")
+      }
+
+      // Missing S3 manifest refused
+      const missingErr = await Effect.runPromiseExit(service.validateRestoreSnapshot!(s3SnapshotId("missing-snap")))
+      expect(Exit.isFailure(missingErr)).toBe(true)
+      if (Exit.isFailure(missingErr)) {
+        expect(Cause.pretty(missingErr.cause)).toContain("not found in s3://")
+      }
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  test("rollbackInPlace: 0 EKS calls, updates snapshot-proxy & node-proxy sessions, signs peer pull-through, streams events, and reports blobs", async () => {
+    const h = await makeSharedProxyHarness()
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      const snapId = "sbx-rb-delta-2"
+      const manifest = {
+        version: 2,
+        id: snapId,
+        kind: "delta",
+        image: h.imgUri,
+        arch: "arm64",
+        dataKey: "snapshots/rb-delta-2.tar.zst",
+        compression: "zstd",
+        sizeBytes: 2048,
+        base: {
+          id: "sbx-rb-base-1",
+          dataKey: "snapshots/rb-base-1.tar.zst",
+          compression: "zstd",
+          sizeBytes: 8192,
+        },
+        dockerKey: "snapshots/rb-docker-2.tar.zst",
+        dockerCompression: "zstd",
+        dockerSizeBytes: 1024,
+        dockerOwner: snapId,
+        dockerDigest: "sha256:dock-rb-2",
+        createdAt: "2026-12-09T00:00:00Z",
+      }
+      // Register peer node holding delta blob so rollback direct-restore.json gets intra-AZ peer URL!
+      h.objects.set("nodes//node-peer", {
+        kind: "Node",
+        metadata: { name: "node-peer", labels: { "kubernetes.io/arch": "arm64" } },
+        status: {
+          addresses: [{ type: "InternalIP", address: "10.0.2.29" }],
+          allocatable: { cpu: "8", memory: "16Gi", pods: "110" },
+          conditions: [{ type: "Ready", status: "True" }],
+        },
+      })
+      h.objects.set("pods/sbx/sbx-blob-cache-node-peer", {
+        apiVersion: "v1",
+        kind: "Pod",
+        metadata: {
+          name: "sbx-blob-cache-node-peer",
+          namespace: "sbx",
+          uid: "uid-bc-peer-rb",
+          labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "blob-cache" },
+        },
+        spec: { nodeName: "node-peer", containers: [{ name: "blob-cache", image: "bc:1" }] },
+        status: {
+          phase: "Running",
+          podIP: "10.77.29.12",
+          conditions: [{ type: "Ready", status: "True" }],
+          containerStatuses: [{ ready: true, restartCount: 0, state: { running: {} } }],
+        },
+      })
+      const clusterKey = `us-west-2:${h.clusterName}:sbx`
+      reg.report(clusterKey, { nodeName: "node-w2", blobs: ["snapshots/rb-base-1.tar.zst"] })
+      reg.report(clusterKey, { nodeName: "node-peer", blobs: ["snapshots/rb-delta-2.tar.zst"] })
+
+      // Boot running shared-proxy sandbox from an initial snapshot (so blob-cache info is warm and no first-boot PATCH races).
+      const initSnapId = "sbx-rb-init-1"
+      const initManifest = {
+        version: 2,
+        id: initSnapId,
+        kind: "base",
+        image: h.imgUri,
+        arch: "arm64",
+        dataKey: "snapshots/rb-base-1.tar.zst",
+        compression: "zstd",
+        sizeBytes: 8192,
+        createdAt: "2026-12-09T00:00:00Z",
+      }
+      const origFetch = h.transport.fetch!
+      const transport: NitroTransport = {
+        ...h.transport,
+        fetch: async (url, init) => {
+          if (url.includes(`snapshots/${snapId}.json`)) {
+            return { status: 200, headers: new Headers(), text: async () => JSON.stringify(manifest), body: null }
+          }
+          if (url.includes(`snapshots/${initSnapId}.json`)) {
+            return { status: 200, headers: new Headers(), text: async () => JSON.stringify(initManifest), body: null }
+          }
+          return origFetch(url, init)
+        },
+      }
+      const def = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+
+      const inst = await Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-rb-fast",
+            image: { snapshot: s3SnapshotId(initSnapId) },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: h.fullEdgeEgressSpec,
+            getCompactBundle: async () => "H4sIAAAAAAAA/initial-bundle",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+      await Effect.runPromise(inst.streamBoot!("", () => {}))
+
+      // Snapshot counters BEFORE rollbackInPlace to assert 0 EKS calls!
+      const k8sCallsBefore = h.k8sLog.length
+      const proxyCallsBefore = h.proxyCalls.length
+      const events: string[] = []
+
+      const res = await Effect.runPromise(
+        inst.rollbackInPlace!({
+          snapshotId: s3SnapshotId(snapId),
+          spec: h.fullEdgeEgressSpec,
+          getCompactBundle: async () => "H4sIAAAAAAAA/rollback-bundle",
+          onEvent: (ev) => events.push(ev),
+        }),
+      )
+
+      expect(res).toEqual({ restored: true })
+      // 0 EKS API calls during in-pod rollback!
+      expect(h.k8sLog.slice(k8sCallsBefore)).toEqual([])
+      // Events streamed from agent.py rollback FIFO
+      expect(events).toEqual(["S:restoring", "E:ts:ip=100.64.0.9", "P:https://pair.example/rb", "S:ready"])
+
+      // Both snapshot-proxy (:8081) and node-proxy (:8445) sessions updated via PUT /admin/sessions/{sid}
+      const newProxyCalls = h.proxyCalls.slice(proxyCallsBefore)
+      const snapPut = newProxyCalls.find((c) => c.op === "put" && c.target.port === 8081)!
+      const nodePut = newProxyCalls.find((c) => c.op === "put" && c.target.port === 8445)!
+      expect(snapPut).toBeDefined()
+      expect(nodePut).toBeDefined()
+      expect(snapPut.body.restoreBase).toMatchObject({ id: "sbx-rb-base-1", dataKey: "snapshots/rb-base-1.tar.zst" })
+      expect(snapPut.body.restoreDelta).toMatchObject({ id: snapId, dataKey: "snapshots/rb-delta-2.tar.zst" })
+      expect(snapPut.body.restoreDocker).toMatchObject({ key: "snapshots/rb-docker-2.tar.zst", digest: "sha256:dock-rb-2" })
+
+      // Exact wire contract sent to AgentClient.rollbackStream
+      const rbCall = h.agentCalls.find((c) => c.op === "rollbackStream")!
+      expect(rbCall).toBeDefined()
+      expect(rbCall.payload.snapshotId).toBe(s3SnapshotId(snapId))
+      expect(rbCall.payload.snapKeyId).toBe(snapId)
+      expect(rbCall.payload.bundleB64).toBe("H4sIAAAAAAAA/rollback-bundle")
+      expect(rbCall.payload.command).toEqual(["bash", "/run/sbx/boot.sh"])
+      expect(rbCall.payload.snapshotToken).toBe(snapPut.body.token)
+      expect(rbCall.payload.exitId).toBe(snapPut.body.exitId)
+      expect(rbCall.payload.boot).toBe(snapPut.body.boot)
+      expect(rbCall.payload.targetBaseId).toBe("sbx-rb-base-1")
+      expect(rbCall.payload.dockerDigest).toBe("sha256:dock-rb-2")
+      // Direct restore JSON carries Tier-2 NVMe + intra-AZ peer URL for delta!
+      const direct = JSON.parse(String(rbCall.payload.directRestoreJson)) as { base: any; delta: any; docker: any }
+      expect(direct.base.peerUrl).toBeUndefined()
+      expect(String(direct.delta.peerUrl)).toContain("http://10.77.29.12:8081/blobs/snapshots/rb-delta-2.tar.zst")
+      expect(typeof direct.delta.peerSig).toBe("string")
+
+      // Restored blobs reported to locality scheduler on node-w2
+      expect(reg.snapshotState(clusterKey)!.blobs["node-w2"]).toEqual(
+        expect.arrayContaining(["snapshots/rb-base-1.tar.zst", "snapshots/rb-delta-2.tar.zst", "snapshots/rb-docker-2.tar.zst"]),
+      )
+    } finally {
+      setInProcessNitroScheduler(null)
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("rollbackInPlace returns null on image/arch mismatch or unreachable/old agent, and fails cleanly on S:failed, EOF, or 409", async () => {
+    const h = await makeSharedProxyHarness()
+    try {
+      const manifests: Record<string, any> = {
+        "snap-other-img": {
+          version: 2,
+          id: "snap-other-img",
+          kind: "base",
+          image: "123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-different-image",
+          arch: "arm64",
+          dataKey: "snapshots/snap-other-img.tar.zst",
+          compression: "zstd",
+          sizeBytes: 512,
+          createdAt: "2026-12-09T00:00:00Z",
+        },
+        "snap-other-arch": {
+          version: 2,
+          id: "snap-other-arch",
+          kind: "base",
+          image: h.imgUri,
+          arch: "amd64",
+          dataKey: "snapshots/snap-other-arch.tar.zst",
+          compression: "zstd",
+          sizeBytes: 512,
+          createdAt: "2026-12-09T00:00:00Z",
+        },
+        "snap-same": {
+          version: 2,
+          id: "snap-same",
+          kind: "base",
+          image: h.imgUri,
+          arch: "arm64",
+          dataKey: "snapshots/snap-same.tar.zst",
+          compression: "zstd",
+          sizeBytes: 512,
+          createdAt: "2026-12-09T00:00:00Z",
+        },
+      }
+      const origFetch = h.transport.fetch!
+      const transport: NitroTransport = {
+        ...h.transport,
+        fetch: async (url, init) => {
+          for (const [id, m] of Object.entries(manifests)) {
+            if (url.includes(`snapshots/${id}.json`)) {
+              return { status: 200, headers: new Headers(), text: async () => JSON.stringify(m), body: null }
+            }
+          }
+          return origFetch(url, init)
+        },
+      }
+      const def = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+      const inst = await Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-rb-fb",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: { env: {}, sidecars: [], egress: [] },
+            getCompactBundle: async () => "H4sIAAAAAAAA/init",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+      await Effect.runPromise(inst.streamBoot!("", () => {}))
+
+      const rbReq = (snapId: string) => ({
+        snapshotId: s3SnapshotId(snapId),
+        spec: { env: {}, sidecars: [], egress: [] },
+        getCompactBundle: async () => "H4sIAAAAAAAA/rb",
+      })
+
+      // 1. Base image mismatch -> returns null without touching agent or proxy
+      const rbCallsBefore = h.agentCalls.filter((c) => c.op === "rollbackStream").length
+      expect(await Effect.runPromise(inst.rollbackInPlace!(rbReq("snap-other-img")))).toBeNull()
+      // 2. Arch mismatch -> returns null
+      expect(await Effect.runPromise(inst.rollbackInPlace!(rbReq("snap-other-arch")))).toBeNull()
+      expect(h.agentCalls.filter((c) => c.op === "rollbackStream").length).toBe(rbCallsBefore)
+
+      // 3. Agent unreachable -> returns null (clean fallback)
+      h.rollbackHandlers.push(async () => {
+        throw new AgentUnavailableError("gateway unreachable")
+      })
+      expect(await Effect.runPromise(inst.rollbackInPlace!(rbReq("snap-same")))).toBeNull()
+
+      // 4. Old agent without /v1/rollback (HTTP 404) -> returns null (clean fallback)
+      h.rollbackHandlers.push(async () => {
+        throw new AgentRequestError("not found", 404, "not found")
+      })
+      expect(await Effect.runPromise(inst.rollbackInPlace!(rbReq("snap-same")))).toBeNull()
+
+      // 5. S:failed:* -> fails with SbxError so engine terminates damaged pod and wakes cleanly
+      h.rollbackHandlers.push(async (_t, _p, onLine) => ({
+        status: 200,
+        topology: "direct",
+        done: (async () => {
+          onLine?.("S:restoring")
+          onLine?.("S:failed: rollback: disk full")
+        })(),
+      }))
+      const failedExit = await Effect.runPromiseExit(inst.rollbackInPlace!(rbReq("snap-same")))
+      expect(Exit.isFailure(failedExit)).toBe(true)
+      if (Exit.isFailure(failedExit)) expect(Cause.pretty(failedExit.cause)).toContain("rollback: disk full")
+
+      // 6. Unexpected EOF before S:ready -> fails with SbxError
+      h.rollbackHandlers.push(async (_t, _p, onLine) => ({
+        status: 200,
+        topology: "direct",
+        done: (async () => {
+          onLine?.("S:restoring")
+        })(),
+      }))
+      const eofExit = await Effect.runPromiseExit(inst.rollbackInPlace!(rbReq("snap-same")))
+      expect(Exit.isFailure(eofExit)).toBe(true)
+      if (Exit.isFailure(eofExit)) expect(Cause.pretty(eofExit.cause)).toContain("stream ended before ready")
+
+      // 7. HTTP 409 conflict -> fails with SbxError
+      h.rollbackHandlers.push(async () => ({ status: 409, topology: "direct" }))
+      const conflictExit = await Effect.runPromiseExit(inst.rollbackInPlace!(rbReq("snap-same")))
+      expect(Exit.isFailure(conflictExit)).toBe(true)
+      if (Exit.isFailure(conflictExit)) expect(Cause.pretty(conflictExit.cause)).toContain("409")
+    } finally {
       h.cleanup()
     }
   })
