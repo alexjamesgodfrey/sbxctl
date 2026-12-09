@@ -1517,16 +1517,22 @@ _sbx_direct_restore() {
     if [ "$p" = "delta" ] && { [ -z "$raw_target" ] || [ "$raw_target" = "." ] || [ "$raw_target" = "/" ]; }; then
       target="$upper_parent_real"
       clean_dir="$upper_dir_real"
-    elif [ -n "$raw_target" ] && [ "$raw_target" != "." ] && [ "$raw_target" != "/" ]; then
+    elif [ -n "$raw_target" ]; then
       target=$(_sbx_safe_target_dir "$disk_real" "$raw_target") || return 1
-      clean_dir=""
-      [ "$target" != "$disk_real" ] && clean_dir="$target"
+      if [ "$p" = "base" ]; then
+        clean_dir="$disk_real/base"
+        [ "$target" != "$disk_real" ] && clean_dir="$target"
+      elif [ "$p" = "docker" ]; then
+        clean_dir="$disk_real/docker"
+      elif [ "$target" != "$disk_real" ]; then
+        clean_dir="$target"
+      else
+        clean_dir=""
+      fi
     elif [ "$p" = "base" ]; then
-      has_base="1"
       target="$disk_real/base"
       clean_dir="$disk_real/base"
     elif [ "$p" = "docker" ]; then
-      has_docker="1"
       target="$disk_real"
       clean_dir="$disk_real/docker"
     elif [ "$p" = "delta" ]; then
