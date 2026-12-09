@@ -754,7 +754,11 @@ _sbx_upload_snapshot() {
   local cow_snap_dir="" cow_retain=0 cow_mode="live_direct"
   local snap_upper_parent="$UPPER_PARENT" snap_upper_dir="$UPPER_DIR"
   local snap_docker_parent="$DISK" snap_docker_dir="$DOCKER_DIR"
-  if [ "$is_live" = "1" ]; then
+  local _safe_cow_snap_id="$snap_id"
+  case "$_safe_cow_snap_id" in
+    ""|"."|".."|.*|*/*) _safe_cow_snap_id="" ;;
+  esac
+  if [ "$is_live" = "1" ] && [ -n "$_safe_cow_snap_id" ]; then
     local max_keep="${SBX_LOCAL_COW_SNAPSHOTS:-3}"
     local pre_keep=$(( max_keep > 1 ? max_keep - 1 : 0 ))
     if [ "$DISK_FS" = "btrfs" ]; then
@@ -763,7 +767,7 @@ _sbx_upload_snapshot() {
       if [ -n "$btrfs_bin" ] && [ -d "$DISK/active" ]; then
         _sbx_prune_local_snapshots "$pre_keep"
         t_step=$(_sbx_now_ms)
-        cow_snap_dir="$DISK/.snapshots/${snap_id}"
+        cow_snap_dir="$DISK/.snapshots/${_safe_cow_snap_id}"
         _sbx_delete_local_snapshot "$cow_snap_dir"
         mkdir -p "$cow_snap_dir"
         if "$btrfs_bin" subvolume snapshot -r "$DISK/active" "$cow_snap_dir/active" >/dev/null 2>&1; then
@@ -786,7 +790,7 @@ _sbx_upload_snapshot() {
     elif [ "$DISK_FS" = "xfs" ]; then
       _sbx_prune_local_snapshots "$pre_keep"
       t_step=$(_sbx_now_ms)
-      cow_snap_dir="$DISK/.snapshots/${snap_id}"
+      cow_snap_dir="$DISK/.snapshots/${_safe_cow_snap_id}"
       _sbx_delete_local_snapshot "$cow_snap_dir"
       mkdir -p "$cow_snap_dir"
       if cp -a --reflink=always "$UPPER_DIR" "$cow_snap_dir/upper" >/dev/null 2>&1; then
@@ -1726,6 +1730,44 @@ _sbx_umount_root() {
   umount "$ROOT" 2>/dev/null || umount -l "$ROOT" 2>/dev/null || true
 }
 
+_sbx_is_root_mounted() {
+  if command -v mountpoint >/dev/null 2>&1; then
+    mountpoint -q "$ROOT" 2>/dev/null && return 0
+    [ -d "$ROOT/var/lib/docker" ] && mountpoint -q "$ROOT/var/lib/docker" 2>/dev/null && return 0
+  fi
+  if [ -r /proc/mounts ]; then
+    local root_norm="${ROOT%/}"
+    if awk -v r="$root_norm" '$2 == r || index($2, r "/") == 1 { found = 1; exit } END { exit !found }' /proc/mounts 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+_sbx_umount_root_strict() {
+  local root_norm="${ROOT%/}"
+  # Unmount nested mounts under $ROOT/ deepest-first (never lazy umount!).
+  if [ -r /proc/mounts ]; then
+    local mp
+    while IFS= read -r mp; do
+      [ -n "$mp" ] || continue
+      umount "$mp" 2>/dev/null || true
+    done < <(awk -v r="$root_norm" 'index($2, r "/") == 1 { print length($2) "\t" $2 }' /proc/mounts 2>/dev/null | sort -rn | cut -f2-)
+  fi
+  umount "$ROOT/var/lib/docker" 2>/dev/null || true
+  local file dir
+  for file in hosts resolv.conf hostname; do
+    umount "$ROOT/etc/$file" 2>/dev/null || true
+  done
+  umount "$ROOT/run/sbx-nitro" 2>/dev/null || true
+  umount "$ROOT/run" 2>/dev/null || true
+  for dir in dev sys proc; do
+    umount "$ROOT/$dir" 2>/dev/null || true
+  done
+  umount "$ROOT" 2>/dev/null || true
+  ! _sbx_is_root_mounted
+}
+
 _sbx_load_claim_env() {
   local k
   for k in $_sbx_prev_env_keys; do
@@ -1889,18 +1931,20 @@ _sbx_do_rollback() {
   # 1. Stop all processes inside $ROOT (SIGTERM -> 2s -> SIGKILL).
   _sbx_stop_guest_pids "${child:-}"
 
-  # 2. Unmount $ROOT and bind mounts cleanly (bounded retry for transient EBUSY).
-  local um_try=0
+  # 2. Unmount $ROOT and nested bind mounts strictly (NO lazy umount; abort on EBUSY).
+  local um_try=0 um_ok=0
   while [ "$um_try" -lt 10 ]; do
-    _sbx_umount_root
-    if command -v mountpoint >/dev/null 2>&1; then
-      mountpoint -q "$ROOT" 2>/dev/null || break
-    else
+    if _sbx_umount_root_strict; then
+      um_ok=1
       break
     fi
     sleep 0.05
     um_try=$((um_try + 1))
   done
+  if [ "$um_ok" != "1" ]; then
+    _sbx_rollback_fail "umount root busy"
+    return 1
+  fi
 
   # 3. Parse rollback metadata and restore upper/base/docker via Tier-1 CoW or Tier-2 direct restore.
   local snap_key_id="" target_base_id="" target_docker_digest="" has_base="0" has_delta="0" has_docker="0"
@@ -1917,6 +1961,9 @@ print(f"has_docker={1 if d.get('hasDocker') else 0}")
 SBX_RB_META
 )"
   fi
+  case "$snap_key_id" in
+    ""|"."|".."|.*|*/*) snap_key_id="" ;;
+  esac
 
   _sbx_refresh_disk_vars
   local disk_base_id=""
@@ -1925,34 +1972,98 @@ SBX_RB_META
   local tier1_ok=0 rollback_tier="tier2_full"
   local cow_dir="$DISK/.snapshots/${snap_key_id}"
   if [ -n "$snap_key_id" ] && [ -d "$cow_dir" ] && [ -f "$cow_dir/meta.json" ] && command -v python3 >/dev/null 2>&1; then
-    local cow_base_id=""
-    cow_base_id=$(python3 -c 'import json, sys; print(str(json.load(open(sys.argv[1], encoding="utf-8")).get("diskBaseId") or ""))' "$cow_dir/meta.json" 2>/dev/null || true)
-    if [ "$cow_base_id" = "$disk_base_id" ] \
-      && { [ -z "$disk_base_id" ] || [ -d "$DISK/base/upper" ]; } \
-      && { [ "$has_docker" != "1" ] || [ -d "$cow_dir/docker" ]; }; then
+    local cow_base_id="" cow_kind=""
+    eval "$(python3 - "$cow_dir/meta.json" <<'SBX_COW_META' 2>/dev/null || true
+import json, shlex, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print(f"cow_base_id={shlex.quote(str(d.get('diskBaseId') or ''))}")
+print(f"cow_kind={shlex.quote(str(d.get('kind') or ''))}")
+SBX_COW_META
+)"
+    local tier1_mode=""
+    if [ -n "$disk_base_id" ] \
+      && [ "$cow_kind" != "base" ] \
+      && [ "$target_base_id" = "$disk_base_id" ] \
+      && [ "$cow_base_id" = "$disk_base_id" ] \
+      && [ -d "$DISK/base/upper" ]; then
+      tier1_mode="delta"
+    elif [ "$cow_kind" = "base" ] \
+      && [ -z "$disk_base_id" ] \
+      && [ -z "$cow_base_id" ] \
+      && [ "$target_base_id" = "$snap_key_id" ]; then
+      tier1_mode="promote_base"
+    fi
+
+    if [ -n "$tier1_mode" ] && { [ "$has_docker" != "1" ] || [ -d "$cow_dir/docker" ]; }; then
       if [ "$DISK_FS" = "btrfs" ] && [ -d "$cow_dir/active" ]; then
         local btrfs_bin
         btrfs_bin=$(_sbx_find_bin btrfs || true)
         if [ -n "$btrfs_bin" ]; then
-          "$btrfs_bin" subvolume delete "$DISK/active" >/dev/null 2>&1 || rm -rf "$DISK/active"
-          if "$btrfs_bin" subvolume snapshot "$cow_dir/active" "$DISK/active" >/dev/null 2>&1; then
-            rm -rf "$DISK/active/work" && mkdir -p "$DISK/active/upper" "$DISK/active/work"
+          local t1_upper_ok=0 t1_docker_ok=0
+          if [ "$tier1_mode" = "delta" ]; then
+            "$btrfs_bin" subvolume delete "$DISK/active" >/dev/null 2>&1 || rm -rf "$DISK/active"
+            if "$btrfs_bin" subvolume snapshot "$cow_dir/active" "$DISK/active" >/dev/null 2>&1; then
+              rm -rf "$DISK/active/work" && mkdir -p "$DISK/active/upper" "$DISK/active/work"
+              t1_upper_ok=1
+            fi
+          else
+            # Initial base snapshot on fresh disk: promote snapshot into $DISK/base so lowerdir=$DISK/base/upper:/
+            # stays consistent with restore-meta.json (preventing missing whiteouts on subsequent deletes).
+            "$btrfs_bin" subvolume delete "$DISK/base" >/dev/null 2>&1 || rm -rf "$DISK/base"
+            if "$btrfs_bin" subvolume snapshot "$cow_dir/active" "$DISK/base" >/dev/null 2>&1; then
+              rm -rf "$DISK/base/work" && mkdir -p "$DISK/base/upper"
+              "$btrfs_bin" subvolume delete "$DISK/active" >/dev/null 2>&1 || rm -rf "$DISK/active"
+              if "$btrfs_bin" subvolume create "$DISK/active" >/dev/null 2>&1; then
+                mkdir -p "$DISK/active/upper" "$DISK/active/work"
+                printf '%s\n' "$target_base_id" > "$DISK/.base-id" 2>/dev/null || true
+                t1_upper_ok=1
+              fi
+            fi
+          fi
+          if [ "$t1_upper_ok" = "1" ]; then
             if [ -d "$cow_dir/docker" ]; then
               "$btrfs_bin" subvolume delete "$DISK/docker" >/dev/null 2>&1 || rm -rf "$DISK/docker"
-              "$btrfs_bin" subvolume snapshot "$cow_dir/docker" "$DISK/docker" >/dev/null 2>&1 || mkdir -p "$DISK/docker"
+              if "$btrfs_bin" subvolume snapshot "$cow_dir/docker" "$DISK/docker" >/dev/null 2>&1; then
+                t1_docker_ok=1
+              fi
+            else
+              _sbx_empty_dir "$DOCKER_DIR"
+              t1_docker_ok=1
             fi
+          fi
+          if [ "$t1_upper_ok" = "1" ] && [ "$t1_docker_ok" = "1" ]; then
             tier1_ok=1
             rollback_tier="tier1_btrfs"
           fi
         fi
       elif [ "$DISK_FS" = "xfs" ] && [ -d "$cow_dir/upper" ]; then
-        rm -rf "$UPPER_DIR" "$WORK_DIR"
-        if cp -a --reflink=always "$cow_dir/upper" "$UPPER_DIR" >/dev/null 2>&1; then
-          mkdir -p "$WORK_DIR"
+        local t1_upper_ok=0 t1_docker_ok=0
+        if [ "$tier1_mode" = "delta" ]; then
+          rm -rf "$UPPER_DIR" "$WORK_DIR"
+          if cp -a --reflink=always "$cow_dir/upper" "$UPPER_DIR" >/dev/null 2>&1; then
+            mkdir -p "$WORK_DIR"
+            t1_upper_ok=1
+          fi
+        else
+          rm -rf "$DISK/base" && mkdir -p "$DISK/base"
+          if cp -a --reflink=always "$cow_dir/upper" "$DISK/base/upper" >/dev/null 2>&1; then
+            rm -rf "$UPPER_DIR" "$WORK_DIR" && mkdir -p "$UPPER_DIR" "$WORK_DIR"
+            printf '%s\n' "$target_base_id" > "$DISK/.base-id" 2>/dev/null || true
+            t1_upper_ok=1
+          fi
+        fi
+        if [ "$t1_upper_ok" = "1" ]; then
           if [ -d "$cow_dir/docker" ]; then
             rm -rf "$DOCKER_DIR"
-            cp -a --reflink=always "$cow_dir/docker" "$DOCKER_DIR" >/dev/null 2>&1 || mkdir -p "$DOCKER_DIR"
+            if cp -a --reflink=always "$cow_dir/docker" "$DOCKER_DIR" >/dev/null 2>&1; then
+              t1_docker_ok=1
+            fi
+          else
+            _sbx_empty_dir "$DOCKER_DIR"
+            t1_docker_ok=1
           fi
+        fi
+        if [ "$t1_upper_ok" = "1" ] && [ "$t1_docker_ok" = "1" ]; then
           tier1_ok=1
           rollback_tier="tier1_xfs"
         fi
@@ -1990,10 +2101,22 @@ SBX_RB_META
     fi
 
     if [ "$same_base" != "1" ]; then
+      if [ "$DISK_FS" = "btrfs" ]; then
+        local btrfs_bin
+        btrfs_bin=$(_sbx_find_bin btrfs || true)
+        [ -n "$btrfs_bin" ] && "$btrfs_bin" subvolume delete "$DISK/base" >/dev/null 2>&1 || true
+      fi
       rm -rf "$DISK/base" "$DISK/.base-id" 2>/dev/null || true
       _sbx_prune_local_snapshots 0
     fi
     if [ "$same_docker" != "1" ]; then
+      if [ "$DISK_FS" = "btrfs" ]; then
+        local btrfs_bin
+        btrfs_bin=$(_sbx_find_bin btrfs || true)
+        if [ -n "$btrfs_bin" ] && [ ! -d "$DISK/docker" ]; then
+          "$btrfs_bin" subvolume create "$DISK/docker" >/dev/null 2>&1 || mkdir -p "$DISK/docker"
+        fi
+      fi
       _sbx_empty_dir "$DOCKER_DIR"
     fi
 

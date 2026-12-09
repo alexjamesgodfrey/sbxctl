@@ -56,7 +56,7 @@ MAX_BODY = 64 * 1024 * 1024
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-SNAP_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+SNAP_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 EXPORT_LINE_RE = re.compile(r"^export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
 
@@ -709,7 +709,7 @@ class SbxAgent:
         self.rollback_lock = asyncio.Lock()
         self.rolling_back = False
         self.claim_env: dict[str, str] = {}
-        self._claim_env_mtime: float = -1.0
+        self._claim_env_stat: tuple[int, int, int] | None = None
 
     def verify_bearer(self, auth_header: str | None) -> bool:
         if not auth_header:
@@ -734,9 +734,10 @@ class SbxAgent:
         env_path = os.path.join(self.run_dir, "sbx-claim-env.sh")
         try:
             st = os.stat(env_path)
-            if st.st_mtime != self._claim_env_mtime:
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+            if sig != self._claim_env_stat:
                 self.claim_env = load_claim_env_file(env_path)
-                self._claim_env_mtime = st.st_mtime
+                self._claim_env_stat = sig
         except OSError:
             pass
         return dict(self.claim_env)
@@ -1035,16 +1036,16 @@ class SbxAgent:
         return False
 
     async def _handle_rollback(self, raw_body: bytes, stream: bool, writer: asyncio.StreamWriter) -> bool:
-        async with self.rollback_lock:
-            if self.rolling_back:
-                await send_json(writer, 409, "Conflict", {"error": "rollback already in progress"})
-                return True
-            self.rolling_back = True
-
         stage_dir = os.path.join(self.run_dir, "sbx-rollback-stage")
         req_file = os.path.join(self.run_dir, "sbx-rollback-req")
         failed_marker = os.path.join(self.run_dir, "sbx-rollback-failed")
         stream_fifo = os.path.join(self.run_dir, "sbx-boot-stream.fifo")
+
+        async with self.rollback_lock:
+            if self.rolling_back or os.path.exists(req_file):
+                await send_json(writer, 409, "Conflict", {"error": "rollback already in progress"})
+                return True
+            self.rolling_back = True
 
         try:
             # Step 1: Strictly validate JSON, env keys, and bundleB64 into staging dir BEFORE interrupting live sandbox.
@@ -1065,13 +1066,23 @@ class SbxAgent:
                 pass
 
             if not stream:
-                _write_file_mode(
-                    req_file,
-                    (json.dumps(rollback_meta, separators=(",", ":")) + "\n").encode("utf-8"),
-                    0o600,
-                )
+                tmp_req = f"{req_file}.tmp.{os.getpid()}"
+                try:
+                    _write_file_mode(
+                        tmp_req,
+                        (json.dumps(rollback_meta, separators=(",", ":")) + "\n").encode("utf-8"),
+                        0o600,
+                    )
+                    os.replace(tmp_req, req_file)
+                except Exception:
+                    try:
+                        if os.path.lexists(tmp_req):
+                            os.unlink(tmp_req)
+                    except OSError:
+                        pass
+                    raise
                 self.claim_env = staged_env
-                self._claim_env_mtime = -1.0
+                self._claim_env_stat = None
                 self._signal_launcher_rollback()
                 await send_json(writer, 200, "OK", {"rollingBack": True})
                 return True
@@ -1129,7 +1140,7 @@ class SbxAgent:
                 )
                 os.replace(tmp_req, req_file)
                 self.claim_env = staged_env
-                self._claim_env_mtime = -1.0
+                self._claim_env_stat = None
                 self._signal_launcher_rollback()
             except Exception as e:
                 try:
@@ -1143,7 +1154,11 @@ class SbxAgent:
                 return False
 
             fd: int | None = None
-            wait_deadline = time.monotonic() + 600.0
+            try:
+                rollback_timeout = float(os.environ.get("SBX_ROLLBACK_STREAM_TIMEOUT") or "600.0")
+            except ValueError:
+                rollback_timeout = 600.0
+            wait_deadline = time.monotonic() + max(0.05, rollback_timeout)
             try:
                 while not open_task.done():
                     if os.path.exists(failed_marker):
@@ -1197,7 +1212,15 @@ class SbxAgent:
             try:
                 finished = False
                 while not finished:
-                    item = await queue.get()
+                    rem = wait_deadline - time.monotonic()
+                    if rem <= 0:
+                        await send_chunk(writer, b"S:failed: rollback: boot stream read timeout\n")
+                        break
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=rem)
+                    except TimeoutError:
+                        await send_chunk(writer, b"S:failed: rollback: boot stream read timeout\n")
+                        break
                     if item is None:
                         if buf:
                             await send_chunk(writer, bytes(buf))

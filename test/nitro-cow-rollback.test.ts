@@ -1237,4 +1237,292 @@ while true; do sleep 0.1; done
       }
     },
   )
+
+  test.skipIf(!hasPython)(
+    "audit regressions #5 & #6: snapKeyId traversal rejected (400), non-stream 409 lock persists while req_file exists, FIFO read timeout releases lock, and claim env cache keys on (ino, mtime_ns, size)",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sbx-rb-audit56-"))
+      const runDir = join(dir, "run")
+      const nitroDir = join(dir, "nitro")
+      const snapDir = join(dir, "snap")
+      const rootDir = join(dir, "root")
+      mkdirSync(runDir, { recursive: true })
+      mkdirSync(nitroDir, { recursive: true })
+      mkdirSync(snapDir, { recursive: true })
+      mkdirSync(rootDir, { recursive: true })
+      const readyJson = join(dir, "agent-ready.json")
+      const token = "audit-56-token"
+      const tokenHash = createHash("sha256").update(token).digest("hex")
+
+      // Run a tiny no-op sleeper as launcher so SIGUSR1 doesn't kill our test runner!
+      const fakeLauncher = spawn("bash", ["-c", "trap ':' USR1; while true; do sleep 0.2; done"], { stdio: "ignore" })
+      writeFileSync(join(runDir, "sbx-launcher.pid"), `${fakeLauncher.pid}\n`)
+
+      const agentProc = spawn(
+        "python3",
+        [AGENT_PY, "--listen", "127.0.0.1", "--port", "0", "--insecure-test", "--no-chroot", "--ready-file", readyJson],
+        {
+          env: {
+            ...(process.env as Record<string, string>),
+            SBX_AGENT_TOKEN_HASH: tokenHash,
+            SBX_RUN_DIR: runDir,
+            SBX_NITRO_DIR: nitroDir,
+            SBX_SNAPSHOT_DIR: snapDir,
+            SBX_ROOT_DIR: rootDir,
+            SBX_ROLLBACK_STREAM_TIMEOUT: "0.25",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      )
+
+      try {
+        const { port } = await waitForReadyJson(readyJson)
+
+        // Issue #5: "." / ".." / ".hidden" / "a/b" MUST be rejected with 400.
+        for (const badKey of [".", "..", ".hidden", "a/b", "-leading-dash"]) {
+          const r = await agentRequest({
+            port,
+            method: "POST",
+            path: "/v1/rollback?stream=1",
+            token,
+            body: JSON.stringify({ snapKeyId: badKey, directRestoreJson: {} }),
+          })
+          expect(r.status, `snapKeyId=${badKey}`).toBe(400)
+          expect(existsSync(join(runDir, "sbx-rollback-req"))).toBe(false)
+        }
+
+        // Issue #6a: Non-stream rollback returns 200 and leaves sbx-rollback-req; second rollback gets 409 until req_file is removed.
+        const nonStream1 = await agentRequest({
+          port,
+          method: "POST",
+          path: "/v1/rollback",
+          token,
+          body: JSON.stringify({ snapKeyId: "snap-ns-1", directRestoreJson: {} }),
+        })
+        expect(nonStream1.status).toBe(200)
+        expect(existsSync(join(runDir, "sbx-rollback-req"))).toBe(true)
+
+        const nonStream2 = await agentRequest({
+          port,
+          method: "POST",
+          path: "/v1/rollback",
+          token,
+          body: JSON.stringify({ snapKeyId: "snap-ns-2", directRestoreJson: {} }),
+        })
+        expect(nonStream2.status).toBe(409)
+        // Clear req_file as launch.sh does when rollback finishes.
+        rmSync(join(runDir, "sbx-rollback-req"), { force: true })
+
+        // Issue #6b: FIFO opens, writer stays silent past SBX_ROLLBACK_STREAM_TIMEOUT -> emits timeout error & releases lock!
+        const fifoPath = join(runDir, "sbx-boot-stream.fifo")
+        const rbStreamP = agentRequest({
+          port,
+          method: "POST",
+          path: "/v1/rollback?stream=1",
+          token,
+          body: JSON.stringify({ snapKeyId: "snap-hang-1", directRestoreJson: {} }),
+        })
+        for (let i = 0; i < 60 && !existsSync(fifoPath); i++) await Bun.sleep(10)
+        // Open write end and hold it open without emitting S:ready (simulates hung boot.sh).
+        const holder = spawn("python3", ["-c", `import os, time; fd=os.open(${JSON.stringify(fifoPath)}, os.O_WRONLY); os.write(fd, b"S:booting\\n"); time.sleep(1.5); os.close(fd)`], {
+          stdio: "ignore",
+        })
+        try {
+          const rbStreamRes = await rbStreamP
+          expect(rbStreamRes.status).toBe(200)
+          expect(rbStreamRes.body).toContain("S:booting")
+          expect(rbStreamRes.body).toContain("S:failed: rollback: boot stream read timeout")
+        } finally {
+          holder.kill("SIGKILL")
+          rmSync(join(runDir, "sbx-rollback-req"), { force: true })
+        }
+
+        // Lock must be released after timeout -> subsequent rollback succeeds (not stuck at 409).
+        const afterTimeout = await agentRequest({
+          port,
+          method: "POST",
+          path: "/v1/rollback",
+          token,
+          body: JSON.stringify({ snapKeyId: "snap-after-to", directRestoreJson: {} }),
+        })
+        expect(afterTimeout.status).toBe(200)
+        rmSync(join(runDir, "sbx-rollback-req"), { force: true })
+
+        // Issue #6c: _effective_claim_env reloads when inode/size changes even with identical mtime!
+        const envCheck = spawnSync(
+          "python3",
+          [
+            "-c",
+            `
+import importlib.util, os, tempfile
+spec = importlib.util.spec_from_file_location("agent_mod", ${JSON.stringify(AGENT_PY)})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+d = tempfile.mkdtemp()
+srv = mod.SbxAgent.__new__(mod.SbxAgent)
+srv.run_dir = d
+srv.claim_env = {}
+srv._claim_env_stat = None
+p = os.path.join(d, "sbx-claim-env.sh")
+with open(p, "w") as f: f.write("export FOO='one'\\n")
+st1 = os.stat(p)
+assert srv._effective_claim_env()["FOO"] == "one"
+# Atomic replace with a new inode + identical mtime_ns!
+p2 = os.path.join(d, "sbx-claim-env.sh.new")
+with open(p2, "w") as f: f.write("export FOO='two'\\n")
+os.utime(p2, ns=(st1.st_atime_ns, st1.st_mtime_ns))
+os.replace(p2, p)
+assert srv._effective_claim_env()["FOO"] == "two", f"stale env cached: {srv._effective_claim_env()}"
+`,
+          ],
+          { encoding: "utf8" },
+        )
+        expect(envCheck.status, envCheck.stderr).toBe(0)
+      } finally {
+        agentProc.kill("SIGKILL")
+        fakeLauncher.kill("SIGKILL")
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test.skipIf(!hasPython)(
+    "audit regressions #2, #3, #4: initial-base Tier-1 promotion, stale docker wipe & failure fallback, and strict EBUSY umount abort without umount -l",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sbx-rb-audit234-"))
+      try {
+        const makeFixture = (sub: string, opts: { readonly failDockerSnap?: boolean; readonly busyMount?: boolean }) => {
+          const base = join(dir, sub)
+          const shimDir = join(base, "shims")
+          const runDir = join(base, "run")
+          const diskDir = join(base, "disk")
+          const rootDir = join(base, "root")
+          const nitroDir = join(base, "nitro")
+          const snapDir = join(base, "snap")
+          const runtimeDir = join(base, "runtime")
+          for (const d of [shimDir, runDir, diskDir, rootDir, nitroDir, snapDir, runtimeDir, join(diskDir, "active", "upper"), join(diskDir, "active", "work"), join(diskDir, "docker")]) {
+            mkdirSync(d, { recursive: true })
+          }
+          writeFileSync(join(runtimeDir, "launch.sh"), readFileSync(LAUNCH_SH))
+          chmodSync(join(runtimeDir, "launch.sh"), 0o755)
+          writeFileSync(join(runtimeDir, "layer.py"), readFileSync(LAYER_PY))
+          writeFileSync(join(runDir, "sbx-disk-fs"), "btrfs\n")
+          const umountLog = join(base, "umount.log")
+
+          // Fake btrfs subvolume shim
+          writeFileSync(
+            join(shimDir, "btrfs"),
+            `#!/usr/bin/env bash
+if [ "$1" = "subvolume" ] && [ "$2" = "create" ]; then mkdir -p "$3"; exit 0; fi
+if [ "$1" = "subvolume" ] && [ "$2" = "delete" ]; then rm -rf "$3"; exit 0; fi
+if [ "$1" = "subvolume" ] && [ "$2" = "snapshot" ]; then
+  shift 2
+  [ "$1" = "-r" ] && shift
+  ${opts.failDockerSnap ? 'case "$2" in */docker) exit 1 ;; esac' : ""}
+  rm -rf "$2" && cp -a "$1" "$2"
+  exit $?
+fi
+exit 0
+`,
+          )
+          chmodSync(join(shimDir, "btrfs"), 0o755)
+          writeFileSync(join(shimDir, "mount"), "#!/usr/bin/env bash\nexit 0\n")
+          chmodSync(join(shimDir, "mount"), 0o755)
+          writeFileSync(join(shimDir, "umount"), `#!/usr/bin/env bash\necho "$*" >> ${JSON.stringify(umountLog)}\nexit 0\n`)
+          chmodSync(join(shimDir, "umount"), 0o755)
+          writeFileSync(join(shimDir, "mountpoint"), `#!/usr/bin/env bash\nexit ${opts.busyMount ? 0 : 1}\n`)
+          chmodSync(join(shimDir, "mountpoint"), 0o755)
+          return { base, shimDir, runDir, diskDir, rootDir, nitroDir, snapDir, runtimeDir, umountLog }
+        }
+
+        // Helper that sources launch.sh functions and invokes _sbx_do_rollback directly.
+        const runRollbackFn = async (f: ReturnType<typeof makeFixture>) => {
+          const launchBody = readFileSync(LAUNCH_SH, "utf8")
+          const idx = launchBody.indexOf("\nif [ \"${1:-}\" = \"--snapshot\" ]")
+          const fnLib = join(f.base, "lib.sh")
+          writeFileSync(fnLib, launchBody.slice(0, idx) + "\n")
+          return runCmd(
+            "bash",
+            ["-c", `source ${JSON.stringify(fnLib)}; _sbx_do_rollback`],
+            {
+              env: {
+                ...(process.env as Record<string, string>),
+                PATH: `${f.shimDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+                SBX_RUN_DIR: f.runDir,
+                SBX_DISK_DIR: f.diskDir,
+                SBX_ROOT_DIR: f.rootDir,
+                SBX_NITRO_DIR: f.nitroDir,
+                SBX_SNAPSHOT_DIR: f.snapDir,
+                SBX_RUNTIME_DIR: f.runtimeDir,
+              },
+            },
+          )
+        }
+
+        // Case A (Issue #2 + #3a): Initial base snapshot on fresh disk (diskBaseId="", kind="base") + stale docker files!
+        {
+          const f = makeFixture("init-base", {})
+          mkdirSync(join(f.diskDir, ".snapshots", "s1", "active", "upper"), { recursive: true })
+          writeFileSync(join(f.diskDir, ".snapshots", "s1", "active", "upper", "from-s1.txt"), "hello-s1\n")
+          writeFileSync(join(f.diskDir, ".snapshots", "s1", "meta.json"), JSON.stringify({ snapId: "s1", diskBaseId: "", kind: "base", fs: "btrfs" }))
+          // Post-snapshot mutations in active/upper AND stale docker content that was NOT in s1!
+          writeFileSync(join(f.diskDir, "active", "upper", "post-s1.txt"), "should-vanish\n")
+          writeFileSync(join(f.diskDir, "docker", "stale-image.layer"), "stale-docker\n")
+
+          const stage = join(f.runDir, "sbx-rollback-stage")
+          mkdirSync(stage, { recursive: true })
+          writeFileSync(join(stage, "rollback-meta.json"), JSON.stringify({ snapKeyId: "s1", targetBaseId: "s1", hasBase: true, hasDelta: false, hasDocker: false }))
+          writeFileSync(join(stage, "restore-meta.json"), JSON.stringify({ has_base: true, base_id: "s1", has_docker: false }))
+
+          const res = await runRollbackFn(f)
+          expect(res.status, res.stderr).toBe(0)
+          expect(res.stderr).toContain("tier=tier1_btrfs")
+          // Promoted into $DISK/base/upper + $DISK/.base-id=s1 + fresh empty $DISK/active/upper!
+          expect(readFileSync(join(f.diskDir, ".base-id"), "utf8").trim()).toBe("s1")
+          expect(readFileSync(join(f.diskDir, "base", "upper", "from-s1.txt"), "utf8")).toBe("hello-s1\n")
+          expect(existsSync(join(f.diskDir, "active", "upper", "post-s1.txt"))).toBe(false)
+          expect(existsSync(join(f.diskDir, "active", "upper", "from-s1.txt"))).toBe(false)
+          // Stale docker dir MUST be wiped!
+          expect(existsSync(join(f.diskDir, "docker", "stale-image.layer"))).toBe(false)
+        }
+
+        // Case B (Issue #3b): If Tier-1 docker subvolume snapshot fails, MUST NOT claim tier1_ok=1 (falls through to Tier-2).
+        {
+          const f = makeFixture("docker-fail", { failDockerSnap: true })
+          mkdirSync(join(f.diskDir, "base", "upper"), { recursive: true })
+          writeFileSync(join(f.diskDir, ".base-id"), "b1\n")
+          mkdirSync(join(f.diskDir, ".snapshots", "s2", "active", "upper"), { recursive: true })
+          mkdirSync(join(f.diskDir, ".snapshots", "s2", "docker"), { recursive: true })
+          writeFileSync(join(f.diskDir, ".snapshots", "s2", "meta.json"), JSON.stringify({ snapId: "s2", diskBaseId: "b1", kind: "delta", fs: "btrfs" }))
+
+          const stage = join(f.runDir, "sbx-rollback-stage")
+          mkdirSync(stage, { recursive: true })
+          writeFileSync(join(stage, "rollback-meta.json"), JSON.stringify({ snapKeyId: "s2", targetBaseId: "b1", hasBase: true, hasDelta: false, hasDocker: true }))
+          const res = await runRollbackFn(f)
+          expect(res.status, res.stderr).toBe(0)
+          expect(res.stderr).not.toContain("tier=tier1_btrfs")
+          expect(res.stderr).toContain("tier=tier2_same_base")
+          expect(existsSync(join(f.diskDir, "docker"))).toBe(true)
+        }
+
+        // Case C (Issue #4): If $ROOT stays busy (mountpoint=0), MUST NOT call umount -l and MUST abort with "umount root busy" without touching $DISK/active!
+        {
+          const f = makeFixture("busy-root", { busyMount: true })
+          writeFileSync(join(f.diskDir, "active", "upper", "live.txt"), "keep-me\n")
+          const stage = join(f.runDir, "sbx-rollback-stage")
+          mkdirSync(stage, { recursive: true })
+          writeFileSync(join(stage, "rollback-meta.json"), JSON.stringify({ snapKeyId: "s1", targetBaseId: "s1", hasBase: true, hasDelta: false, hasDocker: false }))
+
+          const res = await runRollbackFn(f)
+          expect(res.status, res.stderr).not.toBe(0)
+          expect(readFileSync(join(f.runDir, "sbx-rollback-failed"), "utf8")).toContain("umount root busy")
+          expect(readFileSync(f.umountLog, "utf8")).not.toMatch(/(?:^|\s)-l(?:\s|$)/)
+          // Live active upper was NOT mutated!
+          expect(readFileSync(join(f.diskDir, "active", "upper", "live.txt"), "utf8")).toBe("keep-me\n")
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
 })
