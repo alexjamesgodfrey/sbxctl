@@ -404,7 +404,27 @@ describe("end-to-end board control plane, persistence, MCP, and vb CLI", () => {
         "board_wait",
         "board_tasks",
         "board_actors",
+        "board_inbox",
       ])
+
+      // Pin x-board-profile for sandboxes: spoofing web-2 with api-1's token still posts as api-1.
+      const spoofProfileRes = await fetch(`${cpUrl}/v1/board/team/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${apiTok}`, "x-board-profile": "web-2", "content-type": "application/json" },
+        body: JSON.stringify({ channel: "dev", text: "pinned actor identity check" }),
+      })
+      expect(spoofProfileRes.status).toBe(201)
+      expect(((await spoofProfileRes.json()) as { message: { by: { profile: string } } }).message.by.profile).toBe("api-1")
+
+      // Ad-hoc channel creation + inbox follow/list/wait/mark via MCP.
+      const adhocCh = JSON.parse(((await callMcp(12, "tools/call", { name: "board_channels", arguments: { create: "coord/a-b-c" } })).result as { content: Array<{ text: string }> }).content[0]!.text)
+      expect(adhocCh.channel.path).toBe("coord/a-b-c")
+
+      const folRes = JSON.parse(((await callMcp(13, "tools/call", { name: "board_inbox", arguments: { action: "follow", channel: "coord/a-b-c" } })).result as { content: Array<{ text: string }> }).content[0]!.text)
+      expect(folRes.follow.channel).toBe("coord/a-b-c")
+
+      const followsRes = JSON.parse(((await callMcp(14, "tools/call", { name: "board_inbox", arguments: { action: "follows" } })).result as { content: Array<{ text: string }> }).content[0]!.text)
+      expect(followsRes.follows.some((f: { channel?: string }) => f.channel === "coord/a-b-c")).toBe(true)
 
       const postOut = JSON.parse(((await callMcp(3, "tools/call", { name: "board_post", arguments: { channel: "dev", text: "api schema ready" } })).result as { content: Array<{ text: string }> }).content[0]!.text)
       const rootMsgId = postOut.message.id as string
@@ -438,6 +458,21 @@ describe("end-to-end board control plane, persistence, MCP, and vb CLI", () => {
       }, 150)
       const waitOut = JSON.parse(((await callMcp(11, "tools/call", { name: "board_wait", arguments: { id: rootMsgId, timeout_seconds: 5 } })).result as { content: Array<{ text: string }> }).content[0]!.text)
       expect(waitOut.replies.some((r: { text: string }) => r.text === "live wait wake-up")).toBe(true)
+
+      setTimeout(() => {
+        void fetch(`${cpUrl}/v1/board/team/messages`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${webTok}`, "content-type": "application/json" },
+          body: JSON.stringify({ channel: "coord/a-b-c", text: "coord update for api-1" }),
+        })
+      }, 120)
+      const inboxWait = JSON.parse(((await callMcp(15, "tools/call", { name: "board_inbox", arguments: { action: "wait", timeout_seconds: 5 } })).result as { content: Array<{ text: string }> }).content[0]!.text)
+      expect(Array.isArray(inboxWait.events) && inboxWait.events.length > 0).toBe(true)
+
+      const inboxList = JSON.parse(((await callMcp(16, "tools/call", { name: "board_inbox", arguments: { action: "list", unread: true } })).result as { content: Array<{ text: string }> }).content[0]!.text)
+      const coordItem = inboxList.items.find((it: { first?: { channel?: string } }) => it.first?.channel === "coord/a-b-c")
+      expect(coordItem).toBeDefined()
+      await callMcp(17, "tools/call", { name: "board_inbox", arguments: { action: "mark", id: coordItem.first.id } })
     } finally {
       mcpProc.stdin.end()
       mcpProc.kill("SIGTERM")
@@ -705,6 +740,8 @@ describe("board plugin, security rules, TOML, and CLI commands", () => {
     expect(JSON.parse(runCli("board", "actors", "--json").stdout).actors.length).toBeGreaterThan(0)
     expect(JSON.parse(runCli("board", "grants", "--json").stdout).grants).toBeDefined()
     expect(JSON.parse(runCli("board", "tasks", "--json").stdout).tasks).toBeDefined()
+    expect(JSON.parse(runCli("board", "inbox", "--follow", "design", "--json").stdout).follow.channel).toBe("design")
+    expect(JSON.parse(runCli("board", "inbox", "--json").stdout).items).toBeDefined()
 
     // Forwarded execution via live control plane `POST /v1/call` (`SBX_BOARD_INTERNAL_URL`)
     const fwdDir = join(TMP, "forwarded-board")
@@ -743,6 +780,286 @@ describe("board plugin, security rules, TOML, and CLI commands", () => {
       expect(liveThreads.threads[0]?.message.text).toBe("forwarded post")
     } finally {
       cpFwd.stop()
+      await new Promise((r) => setTimeout(r, 80))
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 4. Mention settlement and wake-on-inbox E2E
+
+describe("board mention settlement and wake-on-inbox", () => {
+  test("settles @sandbox and @owner/sandbox mentions, wakes sleeping recipients, respects scopes/config, and deduplicates bursts", async () => {
+    const wakeDir = join(TMP, "wake-on-inbox")
+    mkdirSync(wakeDir, { recursive: true })
+    const recordsFile = join(wakeDir, "records.json")
+    const callsLog = join(wakeDir, "calls.jsonl")
+    const fakeSbx = join(wakeDir, "fake-sbx.mjs")
+
+    const pollUntil = async <T>(fn: () => T | null | false | undefined, timeoutMs = 6000): Promise<T> => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        const res = fn()
+        if (res) return res
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      throw new Error("timed out polling condition")
+    }
+
+    const setRecords = (profile: string, rows: Array<{ name: string; owner: string; status: string }>) => {
+      let existing: Record<string, Array<{ name: string; owner: string; status: string }>> = {}
+      try {
+        existing = JSON.parse(readFileSync(recordsFile, "utf8"))
+      } catch {
+        existing = {}
+      }
+      existing[profile] = rows
+      writeFileSync(recordsFile, JSON.stringify(existing))
+    }
+
+    const readWakeCalls = () => {
+      if (!existsSync(callsLog)) return [] as Array<{ profile: string; user: string | null; argv: string[] }>
+      return readFileSync(callsLog, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { profile: string; user: string | null; argv: string[] })
+    }
+
+    // Minimal stand-in `sbx` binary answering `-p PROFILE _records` and recording `-p PROFILE up NAME --no-open --json`.
+    writeFileSync(
+      fakeSbx,
+      [
+        'import { appendFileSync, readFileSync } from "node:fs";',
+        'const args = process.argv.slice(2);',
+        'const pIdx = args.indexOf("-p");',
+        'const profile = pIdx >= 0 ? args[pIdx + 1] : "team";',
+        'const rest = pIdx >= 0 ? args.slice(0, pIdx).concat(args.slice(pIdx + 2)) : args;',
+        'const cmd = rest[0];',
+        `const recPath = ${JSON.stringify(recordsFile)};`,
+        `const logPath = ${JSON.stringify(callsLog)};`,
+        'const all = JSON.parse(readFileSync(recPath, "utf8"));',
+        'if (cmd === "_records") {',
+        '  console.log(JSON.stringify({ sandboxes: all[profile] ?? [] }));',
+        '} else if (cmd === "up") {',
+        '  const name = rest[1];',
+        '  await new Promise((r) => setTimeout(r, 120));',
+        '  appendFileSync(logPath, JSON.stringify({ profile, user: process.env.SBX_USER ?? null, argv: rest }) + "\\n");',
+        '  console.log(JSON.stringify({ name, status: "awake" }));',
+        '} else {',
+        '  console.log("{}");',
+        '}',
+      ].join("\n"),
+    )
+
+    setRecords("team", [
+      { name: "a", owner: "ada", status: "awake" },
+      { name: "b", owner: "ada", status: "asleep" },
+      { name: "c", owner: "bo", status: "asleep" },
+      { name: "d", owner: "ada", status: "awake" },
+      { name: "e", owner: "bo", status: "asleep" },
+    ])
+    setRecords("restricted", [{ name: "locked-s", owner: "ada", status: "asleep" }])
+    setRecords("nowake", [{ name: "quiet-s", owner: "ada", status: "asleep" }])
+
+    const subtle = crypto.subtle as unknown as {
+      generateKey: (alg: unknown, ext: boolean, usages: string[]) => Promise<{ publicKey: unknown; privateKey: unknown }>
+      exportKey: (fmt: "jwk", key: unknown) => Promise<Record<string, unknown>>
+      sign: (alg: unknown, key: unknown, data: Uint8Array) => Promise<ArrayBuffer>
+    }
+    const pair = await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])
+    const jwk = { ...(await subtle.exportKey("jwk", pair.publicKey)), kid: "k1", alg: "EdDSA", use: "sig" }
+    const b64 = (d: string | Uint8Array) => Buffer.from(d as Uint8Array).toString("base64url")
+    let issuerOrigin = ""
+    const issuerServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (req) => {
+        const u = new URL(req.url)
+        const j = (v: unknown) => new Response(JSON.stringify(v), { headers: { "content-type": "application/json" } })
+        if (u.pathname === "/.well-known/openid-configuration") {
+          return j({ issuer: issuerOrigin, jwks_uri: `${issuerOrigin}/jwks`, token_endpoint: `${issuerOrigin}/token` })
+        }
+        if (u.pathname === "/jwks") return j({ keys: [jwk] })
+        return j({ error: "not found" })
+      },
+    })
+    issuerOrigin = `http://127.0.0.1:${issuerServer.port}`
+    const signIdToken = async (email: string) => {
+      const now = Math.floor(Date.now() / 1000)
+      const head = `${b64(JSON.stringify({ alg: "EdDSA", kid: "k1" }))}.${b64(
+        JSON.stringify({ iss: issuerOrigin, aud: "sbx", sub: `u-${email}`, email, email_verified: true, iat: now, exp: now + 3600 }),
+      )}`
+      return `${head}.${b64(new Uint8Array(await subtle.sign({ name: "Ed25519" }, pair.privateKey, new TextEncoder().encode(head))))}`
+    }
+    const TEAM_SECRET = "wake-test-signing-secret-0123456789"
+    const authCfg = oidc({
+      issuer: issuerOrigin,
+      clientId: "sbx",
+      allow: ["ada@example.com", "bo@example.com"],
+      admins: ["ada@example.com"],
+    })
+    const fake = fakeProvider()
+    const root = rootFromInput(join(wakeDir, "cfg.ts"), {
+      profiles: {
+        team: {
+          provider: fake.definition,
+          plugins: [board({ wakeOnInbox: true })],
+          auth: authCfg,
+        },
+        restricted: {
+          provider: fake.definition,
+          plugins: [board({ can: "dev/=read,post", wakeOnInbox: true })],
+          auth: authCfg,
+        },
+        nowake: {
+          provider: fake.definition,
+          plugins: [board({ wakeOnInbox: false })],
+          auth: authCfg,
+        },
+      },
+    })
+
+    const cp = serve({
+      root,
+      host: "127.0.0.1",
+      port: 0,
+      say: () => {},
+      wakeEveryMs: 0,
+      boardMemory: true,
+      boardSecret: TEAM_SECRET,
+      self: [process.execPath, fakeSbx],
+    })
+    const baseTeam = `http://127.0.0.1:${cp.server.port}/v1/board/team`
+    const tokA = signBoardSandboxToken({ profile: "team", sandbox: "a", owner: "ada", bootId: "b-a" }, TEAM_SECRET)
+    const tokB = signBoardSandboxToken({ profile: "team", sandbox: "b", owner: "ada", bootId: "b-b" }, TEAM_SECRET)
+    const tokD = signBoardSandboxToken({ profile: "team", sandbox: "d", owner: "ada", bootId: "b-d" }, TEAM_SECRET)
+
+    try {
+      // 1. Ad-hoc channel + @b & @bo/c mentions (neither b nor c has ever posted!):
+      //    settles both mentions (ignoring `@b` inside inline code) and wakes b (as ada) and c (as bo), skipping awake a.
+      const p1 = await fetch(`${baseTeam}/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          channel: "coord/a-b-c-d",
+          text: "Coordinate here: @b and @bo/c please check `ignore @d` (CC @a).",
+        }),
+      })
+      expect(p1.status).toBe(201)
+      const p1Json = (await p1.json()) as { message: { id: string; text: string } }
+      expect(p1Json.message.text).toContain("@[sbx:user:ada+b]")
+      expect(p1Json.message.text).toContain("@[sbx:user:bo+c]")
+      expect(p1Json.message.text).toContain("`ignore @d`")
+
+      await pollUntil(() => {
+        const calls = readWakeCalls()
+        const names = calls.filter((c) => c.profile === "team").map((c) => c.argv[1])
+        return names.includes("b") && names.includes("c") ? calls : null
+      })
+      const firstWakes = readWakeCalls().filter((c) => c.profile === "team")
+      expect(firstWakes.find((c) => c.argv[1] === "b")?.user).toBe("ada")
+      expect(firstWakes.find((c) => c.argv[1] === "c")?.user).toBe("bo")
+      expect(firstWakes.some((c) => c.argv[1] === "a")).toBe(false)
+      // Wait briefly for `complete()`'s exit handler to clear `wakingBoardSandboxes` before Scenario 2 sleeps `b`.
+      await new Promise((r) => setTimeout(r, 50))
+
+      // 2. Thread reply wake: b replies on p1, then sleeps again; a replies without mentioning @b -> wakes b.
+      const p2 = await fetch(`${baseTeam}/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokB}`, "content-type": "application/json" },
+        body: JSON.stringify({ re: p1Json.message.id, text: "b checking in" }),
+      })
+      expect(p2.status).toBe(201)
+      setRecords("team", [
+        { name: "a", owner: "ada", status: "awake" },
+        { name: "b", owner: "ada", status: "asleep" },
+        { name: "c", owner: "bo", status: "awake" },
+        { name: "d", owner: "ada", status: "asleep" },
+        { name: "e", owner: "bo", status: "awake" },
+      ])
+      // d follows `alerts` before/while asleep
+      const fol = await fetch(`${baseTeam}/me/inbox/follow`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokD}`, "content-type": "application/json" },
+        body: JSON.stringify({ channel: "alerts" }),
+      })
+      expect(fol.ok).toBe(true)
+
+      const countBeforeReply = readWakeCalls().length
+      const p3 = await fetch(`${baseTeam}/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({ re: p1Json.message.id, text: "follow-up task for b without explicit mention" }),
+      })
+      expect(p3.status).toBe(201)
+      await pollUntil(() => {
+        const added = readWakeCalls().slice(countBeforeReply)
+        return added.some((c) => c.argv[1] === "b") ? added : null
+      })
+
+      // 3. Channel follow wake: a posts in `alerts` -> wakes sleeping follower `d`.
+      const countBeforeAlert = readWakeCalls().length
+      const p4Alert = await fetch(`${baseTeam}/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+        body: JSON.stringify({ channel: "alerts", text: "deploy alert" }),
+      })
+      expect(p4Alert.status).toBe(201)
+      await pollUntil(() => {
+        const added = readWakeCalls().slice(countBeforeAlert)
+        return added.some((c) => c.argv[1] === "d") ? added : null
+      })
+
+      // 4. Unauthorized channel scope: `restricted` profile limits sandboxes to dev/, so mentioning @locked-s in secret-ops does NOT wake it.
+      const adaTok = await signIdToken("ada@example.com")
+      const r4 = await fetch(`http://127.0.0.1:${cp.server.port}/v1/board/restricted/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${adaTok}`, "content-type": "application/json" },
+        body: JSON.stringify({ channel: "secret-ops", text: "ping @locked-s" }),
+      })
+      expect(r4.status).toBe(201)
+
+      // 5. wakeOnInbox: false does NOT wake @quiet-s.
+      const tokNowake = signBoardSandboxToken({ profile: "nowake", sandbox: "sender", owner: "ada", bootId: "b-nw" }, TEAM_SECRET)
+      const r5 = await fetch(`http://127.0.0.1:${cp.server.port}/v1/board/nowake/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokNowake}`, "content-type": "application/json" },
+        body: JSON.stringify({ channel: "dev", text: "ping @quiet-s" }),
+      })
+      expect(r5.status).toBe(201)
+
+      // 6. Burst deduplication: 3 rapid mentions of sleeping `e` spawn only 1 wake!
+      setRecords("team", [
+        { name: "a", owner: "ada", status: "awake" },
+        { name: "e", owner: "bo", status: "asleep" },
+      ])
+      const countBeforeBurst = readWakeCalls().length
+      await Promise.all([
+        fetch(`${baseTeam}/messages`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+          body: JSON.stringify({ channel: "coord/burst", text: "burst 1 @e" }),
+        }),
+        fetch(`${baseTeam}/messages`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+          body: JSON.stringify({ channel: "coord/burst", text: "burst 2 @e" }),
+        }),
+        fetch(`${baseTeam}/messages`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
+          body: JSON.stringify({ channel: "coord/burst", text: "burst 3 @e" }),
+        }),
+      ])
+      await pollUntil(() => readWakeCalls().slice(countBeforeBurst).some((c) => c.argv[1] === "e"))
+      await new Promise((r) => setTimeout(r, 150))
+      const afterBurst = readWakeCalls().slice(countBeforeBurst)
+      expect(afterBurst.filter((c) => c.argv[1] === "e")).toHaveLength(1)
+      expect(readWakeCalls().some((c) => c.profile === "restricted" || c.profile === "nowake")).toBe(false)
+    } finally {
+      cp.stop()
+      issuerServer.stop(true)
       await new Promise((r) => setTimeout(r, 80))
     }
   })

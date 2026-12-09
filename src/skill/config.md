@@ -277,6 +277,7 @@ models = { morph-kimik3 = { name = "Kimi K3 (Morph)", tool_call = true, reasonin
 enabled = true
 can = "*=read,post,react,label"
 channels = ["dev", "handoff"]
+wake_on_inbox = true
 ```
 
 To hold a profile's sandboxes to a list of destinations, for ones that run with nobody watching.

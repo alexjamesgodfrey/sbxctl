@@ -203,6 +203,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "board.channels": "default channel names advertised to sandboxes via SBX_BOARD_CHANNELS",
   "board.mcp": "register the `board` stdio MCP server inside sandboxes",
   "board.cli": "install `@vercel/board` (`vb`) into sandbox images",
+  "board.wake_on_inbox": "automatically wake a sleeping sandbox in this profile when a new message or mention lands in its board inbox (true by default)",
 
   "image.enabled": "turns on images made ahead of time: the commands `sbx image build` and `sbx image bake` (Modal, AWS Nitro and local Docker), and the two settings below. Off: every new sandbox is built from sbxctl's base, cloned and set up",
   "image.base": "the image the sandbox image is built on, in place of python:3.12-slim-bookworm: a registry reference such as \"ubuntu:24.04\" (Debian or Ubuntu underneath). The plugins' layers still go on top. Only new sandboxes get it",

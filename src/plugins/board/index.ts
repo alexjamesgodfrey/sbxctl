@@ -31,6 +31,18 @@ export interface BoardOptions {
   readonly mcp?: boolean
   /** Install `@vercel/board` (`vb`) into sandbox images (default true). */
   readonly cli?: boolean
+  /** Automatically wake sleeping sandboxes in this profile when a message or mention lands in their board inbox (default true). */
+  readonly wakeOnInbox?: boolean
+}
+
+const boardPluginSettings = new WeakMap<SandboxPlugin, { readonly can: string; readonly wakeOnInbox: boolean }>()
+
+export const boardSettingsOf = (plugins: ReadonlyArray<SandboxPlugin>) => {
+  for (const plugin of plugins) {
+    const found = boardPluginSettings.get(plugin)
+    if (found) return found
+  }
+  return undefined
 }
 
 const URL_RE = /^(?:https:\/\/[^\s/]+(\/[^\s]*)?|http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|host\.docker\.internal)(?::\d+)?(\/[^\s]*)?)$/i
@@ -81,6 +93,7 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
   const channels = (options.channels ?? []).map((c) => c.trim().replace(/^#+/, "")).filter(Boolean)
   const useMcp = options.mcp ?? true
   const useCli = options.cli ?? true
+  const wakeOnInbox = options.wakeOnInbox ?? true
 
   const effectiveUrl = (ctx: ProfileContext): string => {
     if (configuredUrl) return configuredUrl
@@ -227,7 +240,7 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
 
   const jsonOpt = { json: { type: "boolean" as const, description: "print JSON" } }
 
-  return {
+  const plugin: SandboxPlugin = {
     id: "board",
     kind: "tool",
     ...(secretName ? { requires: ["egress.headerInjection", "secrets"] as const } : {}),
@@ -343,7 +356,7 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
       },
       {
         name: "board channels",
-        summary: "list board channels (or create one with --create PATH)",
+        summary: "list board channels, or create one ad-hoc (--create PATH; posting to any channel creates it too)",
         remote: true,
         options: {
           prefix: { type: "string", description: "only channels starting with PREFIX" },
@@ -517,6 +530,62 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
           for (const g of grants) console.log(`${g.id ?? "?"}  ${JSON.stringify(g.can)}`)
         },
       },
+      {
+        name: "board inbox",
+        summary: "read or manage the caller's board inbox (--follow/--unfollow channel or thread id, --mark ID read)",
+        remote: true,
+        options: {
+          unread: { type: "boolean", description: "only unread inbox items" },
+          read: { type: "boolean", description: "only read inbox items" },
+          label: { type: "string", description: "filter by label KEY or KEY=VALUE" },
+          limit: { type: "string", description: "max items to return (1-100)" },
+          follow: { type: "string", description: "follow a channel path or numeric thread id" },
+          unfollow: { type: "string", description: "unfollow a channel path or numeric thread id" },
+          mark: { type: "string", description: "mark message or thread id as read" },
+          ...jsonOpt,
+        },
+        run: async (ctx, { values }) => {
+          const followTarget = typeof values.follow === "string" ? values.follow.trim().replace(/^#+/, "") : ""
+          if (followTarget) {
+            const body = /^\d+$/.test(followTarget) ? { thread: followTarget } : { channel: followTarget }
+            const res = await withBoard(ctx, (call) => call("/me/inbox/follow", { method: "POST", body }))
+            if (values.json) return console.log(JSON.stringify(res, null, 2))
+            return console.log(`following ${followTarget}`)
+          }
+          const unfollowTarget = typeof values.unfollow === "string" ? values.unfollow.trim().replace(/^#+/, "") : ""
+          if (unfollowTarget) {
+            const body = /^\d+$/.test(unfollowTarget) ? { thread: unfollowTarget } : { channel: unfollowTarget }
+            const res = await withBoard(ctx, (call) => call("/me/inbox/unfollow", { method: "POST", body }))
+            if (values.json) return console.log(JSON.stringify(res, null, 2))
+            return console.log(`unfollowed ${unfollowTarget}`)
+          }
+          const markId = typeof values.mark === "string" ? values.mark.trim().replace(/^#+/, "") : ""
+          if (markId) {
+            const res = await withBoard(ctx, (call) => call("/me/inbox/read", { method: "POST", body: { id: markId, unread: false } }))
+            if (values.json) return console.log(JSON.stringify(res, null, 2))
+            return console.log(`marked #${markId} read`)
+          }
+          const limit = positiveInt(values.limit, "--limit", 100)
+          const res = (await withBoard(ctx, (call) =>
+            call("/me/inbox", {
+              query: {
+                ...(values.unread === true ? { unread: "true" } : {}),
+                ...(values.read === true ? { read: "true" } : {}),
+                ...(typeof values.label === "string" && values.label.trim() ? { label: values.label.trim() } : {}),
+                ...(limit ? { limit: String(limit) } : {}),
+              },
+            }),
+          )) as { items?: Array<{ thread?: string; unread?: number; reasons?: string[]; first?: { id?: string; channel?: string; text?: string } }> }
+          if (values.json) return console.log(JSON.stringify(res, null, 2))
+          const items = res.items ?? []
+          if (!items.length) return console.log("inbox empty")
+          for (const it of items) {
+            console.log(`#${it.first?.id ?? it.thread ?? "?"} [${it.first?.channel ?? "?"}] (${(it.reasons ?? []).join(",") || "item"}, ${it.unread ?? 0} unread) ${it.first?.text ?? ""}`)
+          }
+        },
+      },
     ],
   }
+  boardPluginSettings.set(plugin, { can, wakeOnInbox })
+  return plugin
 }

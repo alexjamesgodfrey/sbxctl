@@ -37,8 +37,9 @@ import { catalogStateOf, defaultsProfileOf, profileWithTeam, sectionsForClient, 
 import { STATE_DIR } from "../core/host.ts"
 import type { StateProvider } from "../core/state-provider.ts"
 import { catalogSnapshot, readCatalog, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
-import { createBoardHost, type BoardHost } from "./board-host.ts"
+import { createBoardHost, type BoardHost, type BoardPostedMessage, type BoardSandboxRecord } from "./board-host.ts"
 import { resolveBoardSigningKey, signBoardUserToken, verifyBoardSandboxToken, verifyBoardUserToken } from "./board-token.ts"
+import { boardSettingsOf } from "../plugins/board/index.ts"
 
 export interface ServeOptions {
   readonly root: Root
@@ -65,6 +66,8 @@ export interface ServeOptions {
 
 /** What a command changes that this process decides with: it reads them again when one is done. */
 const CHANGES_CATALOG = /^(profile (add|rm|set|unset)|team (add|rm))$/
+const CHANGES_SANDBOXES = /^(up|sleep|rm|wake)$/
+const BOARD_WAKE_FAIL_COOLDOWN_MS = 30_000
 /** What an auth provider says when a sign-in is not one of a profile's people (auth/oidc.ts), as against when it could not tell. */
 const REFUSED = /may not use|not for this profile|lacks |this profile takes|is not verified|not signed by|a program's name/
 /** What a request may ask of a control plane that has no profile yet: to make one, and its team. */
@@ -259,6 +262,7 @@ export const serve = (options: ServeOptions) => {
     carry.child.kill()
   }
 
+  let stopped = false
   let boardHost: BoardHost | undefined
   const getBoardHost = () =>
     (boardHost ??= createBoardHost({
@@ -269,6 +273,13 @@ export const serve = (options: ServeOptions) => {
       ...(process.env.SBX_CONTROL_PUBLIC_URL?.trim()
         ? { publicBaseUrl: process.env.SBX_CONTROL_PUBLIC_URL.trim() }
         : {}),
+      resolveSandboxes: (profileName, opts) => {
+        const profile = now.profiles.get(profileName)
+        return profile ? sandboxesOf(profile, opts?.maxAgeMs) : Promise.resolve([])
+      },
+      onMessagesPosted: (profileName, event) => {
+        void wakeForInbox(profileName, event)
+      },
     }))
   let boardSigningKey: string | undefined
   const getBoardSigningKey = () =>
@@ -487,6 +498,7 @@ export const serve = (options: ServeOptions) => {
           // What it changed is served before it is said to be done: the next request has it.
           .then(async ([, , exit]) => {
             if (exit === 0 && changes(argv)) await reload()
+            if (exit === 0 && CHANGES_SANDBOXES.test(argv.filter((w) => !w.startsWith("-"))[0] ?? "")) invalidateSandboxCache(who.profile.name)
             send({ exit })
           })
           .catch((cause) => send({ error: text(cause) }))
@@ -516,6 +528,7 @@ export const serve = (options: ServeOptions) => {
     takes(who, argv)
     const done = await complete(who, argv, stdin)
     if (done.exit === 0 && changes(argv)) await reload()
+    if (done.exit === 0 && CHANGES_SANDBOXES.test(argv.filter((w) => !w.startsWith("-"))[0] ?? "")) invalidateSandboxCache(who.profile.name)
     return done
   }
   /** The same without asking whether a client may send it: for what this process starts itself. */
@@ -616,8 +629,138 @@ export const serve = (options: ServeOptions) => {
    * next run waits for its last, and what goes wrong is said here and tried again next minute.
    */
   const wakeEvery = options.wakeEveryMs ?? 60_000
-  let stopped = false
   const wakingNow = new Set<string>()
+  const sandboxCache = new Map<string, { readonly at: number; readonly records: ReadonlyArray<BoardSandboxRecord> }>()
+  const sandboxInflight = new Map<string, Promise<ReadonlyArray<BoardSandboxRecord>>>()
+  const invalidateSandboxCache = (profileName: string) => {
+    sandboxCache.delete(profileName)
+  }
+  const sandboxesOf = async (profile: ProfileConfig, maxAgeMs = 1_000): Promise<ReadonlyArray<BoardSandboxRecord>> => {
+    const cached = sandboxCache.get(profile.name)
+    if (maxAgeMs > 0 && cached && Date.now() - cached.at <= maxAgeMs) return cached.records
+    const inflight = sandboxInflight.get(profile.name)
+    if (inflight) return inflight
+    const p = ask<{ sandboxes: BoardSandboxRecord[] }>({ profile, identity: null, person: {} }, ["_records"])
+      .then((res) => {
+        const records = Array.isArray(res?.sandboxes) ? res.sandboxes : []
+        sandboxCache.set(profile.name, { at: Date.now(), records })
+        return records
+      })
+      .finally(() => sandboxInflight.delete(profile.name))
+    sandboxInflight.set(profile.name, p)
+    return p
+  }
+
+  const wakingBoardSandboxes = new Set<string>()
+  const failedBoardWakes = new Map<string, number>()
+  const inboxMatched = (items: ReadonlyArray<Record<string, unknown>>, messages: ReadonlyArray<BoardPostedMessage>): boolean =>
+    messages.some((m) =>
+      items.some((it) => {
+        const unread = Number(it.unread ?? 0)
+        if (!(unread > 0)) return false
+        const first = typeof it.first === "object" && it.first !== null ? (it.first as Record<string, unknown>) : undefined
+        const last = typeof it.last === "object" && it.last !== null ? (it.last as Record<string, unknown>) : undefined
+        const rootId = m.re ?? m.id
+        const sameThread = first?.thread === m.thread || String(it.thread ?? "") === rootId
+        if (!sameThread) return false
+        if (!last?.id) return true
+        const lastNum = Number(last.id)
+        const msgNum = Number(m.id)
+        return String(last.id) === m.id || (Number.isFinite(lastNum) && Number.isFinite(msgNum) && lastNum >= msgNum)
+      }),
+    )
+
+  const wakeForInbox = async (
+    profileName: string,
+    event: { readonly messages: ReadonlyArray<BoardPostedMessage>; readonly senderSandbox?: string },
+  ) => {
+    if (stopped || !event.messages.length) return
+    const profile = now.profiles.get(profileName)
+    if (!profile) return
+    const cfg = boardSettingsOf(profile.plugins)
+    if (!cfg?.wakeOnInbox) return
+
+    try {
+      const records = await sandboxesOf(profile, 0)
+      if (stopped) return
+      const candidates = records.filter((s) => s.status === "asleep" && s.name !== event.senderSandbox)
+      await Promise.all(
+        candidates.map(async (s) => {
+          const key = `${profile.name}/${s.name}`
+          if (stopped || wakingBoardSandboxes.has(key)) return
+          const blockedUntil = failedBoardWakes.get(key)
+          if (blockedUntil && Date.now() < blockedUntil) return
+
+          const nowSec = Math.floor(Date.now() / 1000)
+          const inboxRes = await getBoardHost()
+            .handleRequest(
+              profile.name,
+              new Request(`http://127.0.0.1/v1/board/${profile.name}/me/inbox?unread=true&limit=25`),
+              {
+                kind: "sandbox",
+                claims: {
+                  profile: profile.name,
+                  sandbox: s.name,
+                  owner: s.owner ?? "",
+                  bootId: "inbox-wake",
+                  can: cfg.can,
+                  iat: nowSec,
+                  exp: nowSec + 60,
+                },
+              },
+            )
+            .catch(() => null)
+          if (!inboxRes?.ok) return
+          let items: ReadonlyArray<Record<string, unknown>> = []
+          try {
+            const parsed = (await inboxRes.json()) as { items?: ReadonlyArray<Record<string, unknown>> }
+            items = Array.isArray(parsed.items) ? parsed.items : []
+          } catch {
+            return
+          }
+          if (!inboxMatched(items, event.messages)) return
+          if (stopped || wakingBoardSandboxes.has(key)) return
+
+          wakingBoardSandboxes.add(key)
+          try {
+            let who: Caller = { profile, identity: null, person: {} }
+            const maker = s.owner ? account(s.owner) : ""
+            if (profile.auth && maker) {
+              let settings: Sections = {}
+              try {
+                settings = await settingsOf(profile, maker)
+              } catch (cause) {
+                say(`board wake of ${s.name} in ${profile.name}: ${maker}'s settings were not read: ${text(cause)}`)
+              }
+              let team: TeamSections = {}
+              try {
+                team = await teamOf(profile)
+              } catch (cause) {
+                say(`board wake of ${s.name} in ${profile.name}: team settings were not read: ${text(cause)}`)
+              }
+              who = { profile, identity: { subject: `sbx-board:${maker}`, person: maker, admin: false }, person: {}, settings, team }
+            }
+            say(`board: waking ${s.name} in ${profile.name} for inbox message in #${event.messages[0]!.channel}`)
+            const done = await complete(who, ["up", s.name, "--no-open", "--json"], undefined)
+            if (done.exit !== 0) {
+              failedBoardWakes.set(key, Date.now() + BOARD_WAKE_FAIL_COOLDOWN_MS)
+              say(`board wake of ${s.name} in ${profile.name}: ${done.stderr.trim().split("\n").pop() || `exit ${done.exit}`}`)
+            } else {
+              failedBoardWakes.delete(key)
+            }
+          } catch (cause) {
+            failedBoardWakes.set(key, Date.now() + BOARD_WAKE_FAIL_COOLDOWN_MS)
+            say(`board wake of ${s.name} in ${profile.name}: ${text(cause)}`)
+          } finally {
+            wakingBoardSandboxes.delete(key)
+            invalidateSandboxCache(profile.name)
+          }
+        }),
+      )
+    } catch {
+      // Registry refresh failures never surface as HTTP errors to the posting sandbox.
+    }
+  }
   const wakeDue = async (profile: ProfileConfig) => {
     if (wakingNow.has(profile.name)) return
     wakingNow.add(profile.name)

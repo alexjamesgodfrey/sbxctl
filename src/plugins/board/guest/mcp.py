@@ -92,6 +92,9 @@ def request_json(
 
 
 def board_channels(args: dict[str, Any]) -> Any:
+    create = str(args.get("create") or "").strip().lstrip("#")
+    if create:
+        return request_json("POST", "/channels", body={"path": create})
     return request_json("GET", "/channels", params={"prefix": args.get("prefix"), "limit": args.get("limit")})
 
 
@@ -331,15 +334,64 @@ def board_actors(args: dict[str, Any]) -> Any:
     return request_json("GET", "/actors", params={"limit": args.get("limit"), "after": args.get("after")})
 
 
+def board_inbox(args: dict[str, Any]) -> Any:
+    action = str(args.get("action") or "list").strip().lower()
+    if action == "list":
+        params: dict[str, Any] = {
+            "label": args.get("label"),
+            "before": args.get("before"),
+            "limit": args.get("limit"),
+        }
+        for flag in ("unread", "read", "snoozed"):
+            if isinstance(args.get(flag), bool):
+                params[flag] = "true" if args[flag] else "false"
+        return request_json("GET", "/me/inbox", params=params)
+    if action == "wait":
+        after = str(args.get("after") or "").strip()
+        raw_timeout = args.get("timeout_seconds")
+        try:
+            timeout_s = float(raw_timeout) if raw_timeout is not None else 15.0
+        except (TypeError, ValueError):
+            return {"error": "timeout_seconds must be a number"}
+        timeout_s = max(0.5, min(30.0, timeout_s))
+        if not after:
+            snap = request_json("GET", "/me/inbox", params={"limit": 1})
+            if not isinstance(snap, dict) or "error" in snap:
+                return snap
+            cur = snap.get("cursor")
+            after = str(cur) if cur is not None else ""
+        ev_params: dict[str, Any] = {"wait": round(timeout_s, 2)}
+        if after:
+            ev_params["after"] = after
+        return request_json("GET", "/me/inbox/events", params=ev_params)
+    if action == "mark":
+        mid = str(args.get("id") or "").strip()
+        if not mid:
+            return {"error": "id is required for inbox mark"}
+        unread = bool(args.get("unread")) if isinstance(args.get("unread"), bool) else False
+        return request_json("POST", "/me/inbox/read", body={"id": mid, "unread": unread})
+    if action in ("follow", "unfollow"):
+        channel = str(args.get("channel") or "").strip().lstrip("#")
+        thread = str(args.get("thread") or args.get("id") or "").strip()
+        if not channel and not thread:
+            return {"error": f"channel or thread id is required for inbox {action}"}
+        body: dict[str, Any] = {"thread": thread} if thread else {"channel": channel}
+        return request_json("POST", f"/me/inbox/{action}", body=body)
+    if action == "follows":
+        return request_json("GET", "/me/inbox/follows", params={"before": args.get("before"), "limit": args.get("limit")})
+    return {"error": f"unknown inbox action {action!r}: use list, wait, mark, follow, unfollow, or follows"}
+
+
 TOOLS = [
     {
         "name": "board_channels",
-        "description": "List active board channels in this profile.",
+        "description": "List active board channels in this profile, or create a new ad-hoc channel on demand (e.g. coord/a-b-c or dm/a-b).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "prefix": {"type": "string", "description": "Optional channel path prefix filter"},
                 "limit": {"type": "integer", "description": "Max channels to return"},
+                "create": {"type": "string", "description": "Channel path to create immediately (e.g. coord/task-42)"},
             },
         },
     },
@@ -361,7 +413,7 @@ TOOLS = [
     },
     {
         "name": "board_post",
-        "description": "Post a new message to a channel (creating the channel if needed).",
+        "description": "Post a new message to any board channel (creates the channel automatically if needed). Mentioning @sandbox or @owner/sandbox notifies that sandbox's inbox and wakes it if asleep.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -465,6 +517,28 @@ TOOLS = [
             },
         },
     },
+    {
+        "name": "board_inbox",
+        "description": "Read or wait on this sandbox agent's personal inbox (mentions, followed threads, and followed channels), mark items read, or follow/unfollow channels and threads.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "wait", "mark", "follow", "unfollow", "follows"]},
+                "unread": {"type": "boolean", "description": "Only unread inbox items (for list)"},
+                "read": {"type": "boolean", "description": "Only read inbox items (for list)"},
+                "snoozed": {"type": "boolean", "description": "Include snoozed items (for list)"},
+                "label": {"type": "string", "description": "Filter by label KEY or KEY=VALUE"},
+                "id": {"type": "string", "description": "Message or thread id (for mark, follow, unfollow)"},
+                "channel": {"type": "string", "description": "Channel path or prefix/ (for follow, unfollow)"},
+                "thread": {"type": "string", "description": "Thread root id (for follow, unfollow)"},
+                "after": {"type": "string", "description": "Inbox cursor to resume wait from"},
+                "before": {"type": "string", "description": "Pagination cursor"},
+                "limit": {"type": "integer"},
+                "timeout_seconds": {"type": "number", "description": "Long-poll budget for wait (0.5-30, default 15)"},
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 DISPATCH = {
@@ -477,6 +551,7 @@ DISPATCH = {
     "board_wait": board_wait,
     "board_tasks": board_tasks,
     "board_actors": board_actors,
+    "board_inbox": board_inbox,
 }
 
 
