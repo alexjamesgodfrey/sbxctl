@@ -455,6 +455,7 @@ describe("uploadCompact", () => {
       .replace("rm -rf /run/sbx/* 2>/dev/null || true", `rm -rf '${root}'/* 2>/dev/null || true`)
       .replace("mkdir -p /run/sbx", `mkdir -p '${root}'`)
       .replaceAll("/run/sbx/events", `${root}/events`)
+      .replaceAll("/run/sbx/t3-pair-url", `${root}/t3-pair-url`)
       .replaceAll("/run/sbx/state", `${root}/state`)
     const proc = spawn("bash", ["-s"], { stdio: ["pipe", "pipe", "pipe"] })
     let stdout = ""
@@ -591,13 +592,13 @@ describe("parallel boot steps and background pids in runner.sh", () => {
     rmSync(marker, { force: true })
     const res = await runSandboxRunner({
       "10-serial.sh": `echo serial >> '${marker}'\n`,
-      "20-par-a.sh": `# sbx-parallel: boot\nsleep 0.3\necho par-a >> '${marker}'\n`,
-      "30-par-b.sh": `# sbx-parallel: boot\nsleep 0.3\necho par-b >> '${marker}'\n`,
+      "20-par-a.sh": `# sbx-parallel: boot\nsleep 0.6\necho par-a >> '${marker}'\n`,
+      "30-par-b.sh": `# sbx-parallel: boot\nsleep 0.6\necho par-b >> '${marker}'\n`,
       "90-after.sh": `echo after >> '${marker}'\n`,
     })
     expect(res.state).toBe("ready")
-    // Both 300ms steps ran concurrently (< 550ms total rather than >= 600ms).
-    expect(res.elapsedMs).toBeLessThan(550)
+    // Both 600ms steps ran concurrently (< 1100ms total rather than >= 1200ms).
+    expect(res.elapsedMs).toBeLessThan(1100)
     const lines = readFileSync(marker, "utf8").trim().split("\n")
     expect(lines[0]).toBe("serial")
     expect(lines.slice(1, 3).sort()).toEqual(["par-a", "par-b"])

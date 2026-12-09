@@ -19,6 +19,9 @@
 /** This `sbx` was started by a control plane to act for one person. */
 export const served = (): boolean => process.env.SBX_SERVED === "1"
 
+/** Whether the active served caller is an admin of the profile. */
+export const servedAdmin = (): boolean => process.env.SBX_SERVED === "1" && process.env.SBX_PERSON_ADMIN === "1"
+
 /**
  * Whose sandboxes `wake --due` acts on, when a control plane runs it (control/server.ts): it runs
  * once for each person who made a sandbox with a schedule, as them, and once as itself for the

@@ -6,10 +6,11 @@
  * Interactive streams (`kubectl exec`, `kubectl port-forward`) and user-supplied kubeconfigs
  * (`config.kubeconfig` / `config.kubeContext`) continue to use `kubectl`.
  */
+import { randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
 import type { AwsServices } from "./aws.ts"
-import type { NitroExecWs, NitroExecWsResult, NitroFetch, NitroFetchResponse } from "./types.ts"
+import type { NitroExecWs, NitroExecWsResult, NitroFetch, NitroFetchResponse, NitroPortForwardWs, NitroPortForwardWsResult } from "./types.ts"
 
 export type KubeObject = Record<string, any>
 
@@ -38,6 +39,7 @@ export interface K8sClientOptions {
   readonly aws: AwsServices
   readonly fetch: NitroFetch
   readonly execWs?: NitroExecWs
+  readonly portForwardWs?: NitroPortForwardWs
 }
 
 interface ResourceSpec {
@@ -60,6 +62,8 @@ const RESOURCES: Readonly<Record<string, ResourceSpec>> = {
   configmaps: { prefix: "/api/v1", plural: "configmaps", namespaced: true },
   serviceaccount: { prefix: "/api/v1", plural: "serviceaccounts", namespaced: true },
   serviceaccounts: { prefix: "/api/v1", plural: "serviceaccounts", namespaced: true },
+  node: { prefix: "/api/v1", plural: "nodes", namespaced: false },
+  nodes: { prefix: "/api/v1", plural: "nodes", namespaced: false },
   namespace: { prefix: "/api/v1", plural: "namespaces", namespaced: false },
   namespaces: { prefix: "/api/v1", plural: "namespaces", namespaced: false },
   networkpolicy: { prefix: "/apis/networking.k8s.io/v1", plural: "networkpolicies", namespaced: true },
@@ -109,7 +113,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
       users: [{ name: "sbx", user: { tokenFile: options.tokenFile } }],
       contexts: [{ context: { cluster: "sbx", user: "sbx" }, name: "sbx" }],
     }
-    const tmp = `${options.ownKubeconfig}.${process.pid}`
+    const tmp = `${options.ownKubeconfig}.${process.pid}.${randomBytes(4).toString("hex")}`
     writeFileSync(tmp, JSON.stringify(kubeconfig), { mode: 0o600 })
     renameSync(tmp, options.ownKubeconfig)
     return {
@@ -147,10 +151,19 @@ export const createK8sClient = (options: K8sClientOptions) => {
   }
 
   const tokenAt = () => (existsSync(options.tokenFile) ? statSync(options.tokenFile).mtimeMs : 0)
+  let cachedToken: { readonly token: string; readonly mtimeMs: number } | undefined
   let signingIn: Promise<string> | undefined
 
+  const isCachedGood = (refusedAt?: number) => {
+    if (!cachedToken) return false
+    return refusedAt === undefined ? Date.now() - cachedToken.mtimeMs < options.tokenKeptMs : cachedToken.mtimeMs > refusedAt
+  }
+
   const signIn = async (refusedAt?: number): Promise<string> => {
-    const good = () => (refusedAt === undefined ? Date.now() - tokenAt() < options.tokenKeptMs : tokenAt() > refusedAt)
+    if (isCachedGood(refusedAt)) return cachedToken!.token
+    if (refusedAt !== undefined && cachedToken && cachedToken.mtimeMs <= refusedAt) {
+      cachedToken = undefined
+    }
     const readKept = () => {
       try {
         return readFileSync(options.tokenFile, "utf8").trim()
@@ -159,22 +172,32 @@ export const createK8sClient = (options: K8sClientOptions) => {
       }
     }
     if (signingIn) await signingIn.catch(() => undefined)
-    if (good()) {
+    if (isCachedGood(refusedAt)) return cachedToken!.token
+    const diskAt = tokenAt()
+    const diskGood = refusedAt === undefined ? Date.now() - diskAt < options.tokenKeptMs : diskAt > refusedAt
+    if (diskGood) {
       const kept = readKept()
-      if (kept) return kept
+      if (kept) {
+        cachedToken = { token: kept, mtimeMs: diskAt }
+        return kept
+      }
     }
     return (signingIn ??= (async () => {
       await ensureEndpoint()
       const token = await options.aws.eksToken(options.cluster, { forceRefresh: refusedAt !== undefined })
       mkdirSync(dirname(options.tokenFile), { recursive: true, mode: 0o700 })
-      const tmp = `${options.tokenFile}.${process.pid}`
+      const tmp = `${options.tokenFile}.${process.pid}.${randomBytes(4).toString("hex")}`
       writeFileSync(tmp, token, { mode: 0o600 })
       renameSync(tmp, options.tokenFile)
+      const writtenAt = Math.max(tokenAt() || Date.now(), (refusedAt ?? 0) + 1)
+      cachedToken = { token, mtimeMs: writtenAt }
       return token
     })().finally(() => {
       signingIn = undefined
     }))
   }
+
+  const currentTokenAt = () => cachedToken?.mtimeMs ?? tokenAt()
 
   const rawRequest = async (
     method: string,
@@ -183,7 +206,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
     refusedAt?: number,
   ): Promise<NitroFetchResponse> => {
     const [{ endpoint, caPem }, token] = await Promise.all([ensureEndpoint(), signIn(refusedAt)])
-    const usedAt = tokenAt()
+    const usedAt = currentTokenAt()
     const res = await options.fetch(`${endpoint}${path}`, {
       method,
       headers: {
@@ -289,12 +312,28 @@ export const createK8sClient = (options: K8sClientOptions) => {
     return JSON.parse(await res.text()) as KubeObject
   }
 
+  const sleepWait = (ms: number, signal?: AbortSignal): Promise<void> =>
+    new Promise((resolve) => {
+      if (signal?.aborted) return resolve()
+      const onAbort = () => {
+        clearTimeout(t)
+        resolve()
+      }
+      const t = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort)
+        resolve()
+      }, ms)
+      t.unref?.()
+      signal?.addEventListener("abort", onAbort, { once: true })
+    })
+
   const watch = async <T>(
     kind: string,
     opts: {
       readonly labelSelector?: string
       readonly fieldSelector?: string
       readonly namespace?: string
+      readonly signal?: AbortSignal
       readonly initial?: { readonly items: ReadonlyArray<KubeObject>; readonly resourceVersion: string }
     },
     onEvent: (event: WatchEvent) => T | undefined,
@@ -302,94 +341,145 @@ export const createK8sClient = (options: K8sClientOptions) => {
   ): Promise<T | undefined> => {
     const deadline = Date.now() + timeoutMs
     let seeded = opts.initial?.resourceVersion ? opts.initial : undefined
-    while (Date.now() < deadline) {
-      const initial = seeded ?? (await list(kind, opts))
-      seeded = undefined
-      const immediate = onEvent({ type: "INITIAL", items: initial.items })
-      if (immediate !== undefined) return immediate
+    let lastRv = seeded?.resourceVersion
+    let initialSent = false
+    let errorBackoffMs = 200
+    const recordRv = (obj: KubeObject | undefined) => {
+      const rv = obj?.metadata?.resourceVersion
+      if (rv !== undefined && rv !== null && String(rv)) lastRv = String(rv)
+    }
+
+    while (Date.now() < deadline && !opts.signal?.aborted) {
+      if (!initialSent || lastRv === undefined) {
+        const initial = seeded ?? (await list(kind, opts))
+        seeded = undefined
+        if (initial.resourceVersion) lastRv = initial.resourceVersion
+        initialSent = true
+        const immediate = onEvent({ type: "INITIAL", items: initial.items })
+        if (immediate !== undefined) return immediate
+      }
 
       const remainingMs = deadline - Date.now()
-      if (remainingMs <= 0) break
+      if (remainingMs <= 0 || opts.signal?.aborted) break
       const watchSeconds = Math.max(1, Math.min(60, Math.ceil(remainingMs / 1000)))
       const params = new URLSearchParams()
       params.set("watch", "true")
-      if (initial.resourceVersion) params.set("resourceVersion", initial.resourceVersion)
+      params.set("allowWatchBookmarks", "true")
+      if (lastRv) params.set("resourceVersion", lastRv)
       params.set("timeoutSeconds", String(watchSeconds))
       if (opts.labelSelector) params.set("labelSelector", opts.labelSelector)
       if (opts.fieldSelector) params.set("fieldSelector", opts.fieldSelector)
 
       const ac = new AbortController()
+      const onOuterAbort = () => ac.abort()
+      opts.signal?.addEventListener("abort", onOuterAbort, { once: true })
       const timer = setTimeout(() => ac.abort(), remainingMs)
       timer.unref?.()
       let reader: ReturnType<NonNullable<NitroFetchResponse["body"]>["getReader"]> | undefined
+      let needRelistBackoff = false
       try {
         const res = await rawRequest("GET", `${resourcePath(kind, undefined, opts.namespace)}?${params.toString()}`, { signal: ac.signal })
         if (res.status === 410) {
           await res.text().catch(() => "")
-          continue
-        }
-        if (res.status < 200 || res.status >= 300) throw await parseStatusError(res, `watching ${kind}`)
-        if (!res.body) continue
-        const streamReader = res.body.getReader()
-        reader = streamReader
-        const decoder = new TextDecoder("utf-8")
-        let buf = ""
-        let reWatch = false
-        while (!reWatch) {
-          const { value, done } = await streamReader.read()
-          if (value) {
-            buf += decoder.decode(value, { stream: true })
-            let nl = buf.indexOf("\n")
-            while (nl >= 0) {
-              const line = buf.slice(0, nl).trim()
-              buf = buf.slice(nl + 1)
-              nl = buf.indexOf("\n")
-              if (!line) continue
-              let ev: { type?: string; object?: KubeObject }
-              try {
-                ev = JSON.parse(line) as { type?: string; object?: KubeObject }
-              } catch {
-                continue
-              }
-              if (ev.type === "ERROR") {
-                reWatch = true
-                break
-              }
-              if ((ev.type === "ADDED" || ev.type === "MODIFIED" || ev.type === "DELETED") && ev.object) {
-                const matched = onEvent({ type: ev.type, object: ev.object })
-                if (matched !== undefined) {
+          lastRv = undefined
+          initialSent = false
+          needRelistBackoff = true
+        } else if (res.status < 200 || res.status >= 300) {
+          throw await parseStatusError(res, `watching ${kind}`)
+        } else if (res.body) {
+          const streamReader = res.body.getReader()
+          reader = streamReader
+          const decoder = new TextDecoder("utf-8")
+          let buf = ""
+          let reWatch = false
+          const handleParsed = (ev: { type?: string; object?: KubeObject }): T | "error_410" | "error" | undefined => {
+            if (ev.type === "ERROR") {
+              const code = Number(ev.object?.code)
+              const reason = String(ev.object?.reason ?? "")
+              return code === 410 || reason === "Expired" ? "error_410" : "error"
+            }
+            if (ev.type === "BOOKMARK" && ev.object) {
+              recordRv(ev.object)
+              errorBackoffMs = 200
+              return undefined
+            }
+            if ((ev.type === "ADDED" || ev.type === "MODIFIED" || ev.type === "DELETED") && ev.object) {
+              recordRv(ev.object)
+              errorBackoffMs = 200
+              return onEvent({ type: ev.type, object: ev.object })
+            }
+            return undefined
+          }
+          while (!reWatch) {
+            const { value, done } = await streamReader.read()
+            if (value) {
+              buf += decoder.decode(value, { stream: true })
+              let nl = buf.indexOf("\n")
+              while (nl >= 0) {
+                const line = buf.slice(0, nl).trim()
+                buf = buf.slice(nl + 1)
+                nl = buf.indexOf("\n")
+                if (!line) continue
+                let ev: { type?: string; object?: KubeObject }
+                try {
+                  ev = JSON.parse(line) as { type?: string; object?: KubeObject }
+                } catch {
+                  continue
+                }
+                const out = handleParsed(ev)
+                if (out === "error_410") {
+                  lastRv = undefined
+                  initialSent = false
+                  needRelistBackoff = true
+                  reWatch = true
+                  break
+                }
+                if (out === "error") {
+                  reWatch = true
+                  break
+                }
+                if (out !== undefined) {
                   ac.abort()
-                  return matched
+                  return out
                 }
               }
             }
-          }
-          if (done) {
-            const tail = `${buf}${decoder.decode()}`.trim()
-            if (tail) {
-              try {
-                const ev = JSON.parse(tail) as { type?: string; object?: KubeObject }
-                if ((ev.type === "ADDED" || ev.type === "MODIFIED" || ev.type === "DELETED") && ev.object) {
-                  const matched = onEvent({ type: ev.type, object: ev.object })
-                  if (matched !== undefined) {
+            if (done) {
+              const tail = `${buf}${decoder.decode()}`.trim()
+              if (tail) {
+                try {
+                  const ev = JSON.parse(tail) as { type?: string; object?: KubeObject }
+                  const out = handleParsed(ev)
+                  if (out === "error_410") {
+                    lastRv = undefined
+                    initialSent = false
+                    needRelistBackoff = true
+                  } else if (out !== undefined && out !== "error") {
                     ac.abort()
-                    return matched
+                    return out
                   }
+                } catch {
+                  // ignore partial trailing JSON on abort/EOF
                 }
-              } catch {
-                // ignore partial trailing JSON on abort/EOF
               }
+              break
             }
-            break
           }
+          if (!reWatch && !needRelistBackoff) errorBackoffMs = 200
         }
       } catch (cause) {
         if (!ac.signal.aborted) throw cause
       } finally {
+        opts.signal?.removeEventListener("abort", onOuterAbort)
         clearTimeout(timer)
         await reader?.cancel().catch(() => undefined)
         reader?.releaseLock()
         ac.abort()
+      }
+      if (needRelistBackoff && !opts.signal?.aborted) {
+        const waitMs = Math.min(errorBackoffMs, Math.max(0, deadline - Date.now()))
+        if (waitMs > 0) await sleepWait(waitMs, opts.signal)
+        errorBackoffMs = Math.min(5_000, errorBackoffMs * 2)
       }
     }
     return undefined
@@ -515,7 +605,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
           refusedAt?: number,
         ): Promise<NitroExecWsResult> => {
           const [{ endpoint, caPem }, token] = await Promise.all([ensureEndpoint(), signIn(refusedAt)])
-          const usedAt = tokenAt()
+          const usedAt = currentTokenAt()
           const wsEndpoint = endpoint.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:")
           const params = new URLSearchParams({ container, stdout: "true", stderr: "true" })
           if (opts.stdin !== undefined) params.set("stdin", "true")
@@ -539,6 +629,39 @@ export const createK8sClient = (options: K8sClientOptions) => {
       })()
     : undefined
 
+  const portForwardWs = options.portForwardWs
+  const portForward = portForwardWs
+    ? (() => {
+        const runPortForward = async (
+          pod: string,
+          port: number,
+          opts: { readonly timeoutMs?: number } = {},
+          refusedAt?: number,
+        ): Promise<NitroPortForwardWsResult> => {
+          let lastUsedAt = refusedAt
+          let connRefusedAt = refusedAt
+          const buildConn = async (retry?: { readonly upgradeStatus?: number }) => {
+            const effectiveRefusedAt = retry?.upgradeStatus === 401 ? lastUsedAt : connRefusedAt
+            connRefusedAt = undefined
+            const [{ endpoint, caPem }, token] = await Promise.all([ensureEndpoint(), signIn(effectiveRefusedAt)])
+            lastUsedAt = currentTokenAt()
+            const wsEndpoint = endpoint.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:")
+            return {
+              url: `${wsEndpoint}/api/v1/namespaces/${encodeURIComponent(options.namespace)}/pods/${encodeURIComponent(pod)}/portforward?ports=${encodeURIComponent(String(port))}`,
+              headers: { authorization: `Bearer ${token}` },
+              ca: caPem,
+            }
+          }
+          const res = await portForwardWs(buildConn, opts)
+          if (res.upgradeStatus === 401 && refusedAt === undefined) {
+            return runPortForward(pod, port, opts, lastUsedAt)
+          }
+          return res
+        }
+        return runPortForward
+      })()
+    : undefined
+
   return {
     writeKubeconfig,
     ensureEndpoint,
@@ -553,6 +676,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
     deleteOne,
     deleteBySelector,
     ...(exec ? { exec } : {}),
+    ...(portForward ? { portForward } : {}),
   }
 }
 

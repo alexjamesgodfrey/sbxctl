@@ -30,8 +30,12 @@ export interface FakeNitro {
   dockerRunning: boolean
   /** What a new pod's phase is: "Pending" keeps it from ever running. */
   newPodPhase: "Running" | "Pending"
+  /** Default spec.nodeName for a Running Pod if spec.nodeName is unset. */
+  newPodNodeName?: string
   /** Make `kubectl delete pod` fail with this. */
   deleteFails?: string
+  /** Simulate clusters without `nodes` RBAC by failing `get nodes`. */
+  denyNodes?: boolean
   onExec?: (command: string, stdin?: string) => RunResult | undefined
   readonly transport: NitroTransport
   /** An object of the cluster, or undefined: `pod("sbx-api")`, `the("pvc", "sbx-api-disk")`. */
@@ -44,11 +48,11 @@ const err = (stderr: string, code = 1): RunResult => ({ code, stdout: "", stderr
 const flag = (args: ReadonlyArray<string>, name: string): string | undefined => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined)
 
 const KINDS: Record<string, string> = {
-  pod: "pod", pods: "pod", pvc: "pvc", persistentvolumeclaim: "pvc", service: "service", secret: "secret", configmap: "configmap",
+  pod: "pod", pods: "pod", node: "node", nodes: "node", pvc: "pvc", persistentvolumeclaim: "pvc", service: "service", secret: "secret", configmap: "configmap",
   networkpolicy: "networkpolicy", namespace: "namespace", "nodepools.karpenter.sh": "nodepool", nodepool: "nodepool", runtimeclass: "runtimeclass", storageclass: "storageclass", serviceaccount: "serviceaccount",
   priorityclass: "priorityclass",
 }
-const CLUSTER_WIDE = new Set(["namespace", "runtimeclass", "storageclass", "nodepool", "priorityclass"])
+const CLUSTER_WIDE = new Set(["node", "namespace", "runtimeclass", "storageclass", "nodepool", "priorityclass"])
 
 export const fakeNitro = (): FakeNitro => {
   const account = "123456789012"
@@ -259,7 +263,13 @@ export const fakeNitro = (): FakeNitro => {
         if (object.kind === "Pod" && object.spec.priorityClassName && !state.the("priorityclass", object.spec.priorityClassName)) {
           return err(`Error from server (Forbidden): pods "${object.metadata.name}" is forbidden: no PriorityClass with name ${object.spec.priorityClassName} was found`)
         }
-        if (object.kind === "Pod") object.status = { phase: state.newPodPhase, podIP: `10.77.0.${++seq}`, containerStatuses: [{ state: state.newPodPhase === "Running" ? { running: {} } : {} }] }
+        if (object.kind === "Pod") {
+          object.status = { phase: state.newPodPhase, podIP: `10.77.0.${++seq}`, containerStatuses: [{ state: state.newPodPhase === "Running" ? { running: {} } : {} }] }
+          object.metadata.resourceVersion ??= String(++seq)
+          if (state.newPodPhase === "Running") {
+            object.spec = { ...object.spec, nodeName: object.spec?.nodeName ?? state.newPodNodeName ?? "node-1" }
+          }
+        }
         if (object.kind === "Pod") object.metadata.creationTimestamp ??= new Date().toISOString()
         if (object.kind === "Service") object.spec.clusterIP = `172.20.0.${++seq}`
         put(object, ns)
@@ -269,6 +279,7 @@ export const fakeNitro = (): FakeNitro => {
 
     if (op === "get") {
       const kind = KINDS[args[1]!.toLowerCase()] ?? args[1]!.toLowerCase()
+      if (kind === "node" && state.denyNodes) return err(`Error from server (Forbidden): nodes is forbidden: User "tester" cannot list resource "nodes" at the cluster scope`)
       const output = flag(args, "-o") ?? ""
       if (selector || !args[2] || args[2].startsWith("-")) return ok(JSON.stringify({ kind: "List", items: matching(kind).map(([, o]) => o) }))
       const name = args[2]!

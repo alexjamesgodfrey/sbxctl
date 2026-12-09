@@ -295,6 +295,7 @@ export default Alchemy.Stack(
       metadata: { name: group, labels },
       rules: [
         { apiGroups: [""], resources: ["namespaces"], verbs: ["get"] },
+        { apiGroups: [""], resources: ["nodes"], verbs: ["get", "list", "watch"] },
         { apiGroups: ["node.k8s.io"], resources: ["runtimeclasses"], verbs: ["get"] },
         { apiGroups: ["storage.k8s.io"], resources: ["storageclasses"], verbs: ["get"] },
         { apiGroups: ["karpenter.sh"], resources: ["nodepools"], verbs: ["get", "list"] },
