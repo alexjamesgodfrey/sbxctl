@@ -1286,11 +1286,14 @@ _sbx_stream_cache_part() {
 _sbx_safe_target_dir() {
   local base_dir="$1" raw_target="$2"
   if [ -z "$raw_target" ] || [ "$raw_target" = "/" ] || [ "$raw_target" = "." ]; then
+    if [ -d "$base_dir" ]; then
+      (CDPATH="" cd -P -- "$base_dir" 2>/dev/null && pwd -P) && return 0
+    fi
     if command -v python3 >/dev/null 2>&1; then
       python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$base_dir"
       return $?
     fi
-    (cd "$base_dir" 2>/dev/null && pwd -P) || printf '%s\n' "${base_dir%/}"
+    printf '%s\n' "${base_dir%/}"
     return 0
   fi
   case "/$raw_target/" in
@@ -2825,15 +2828,16 @@ _sbx_do_rollback() {
 
   # 3. Parse rollback metadata and restore upper/base/docker via Tier-1 CoW or Tier-2 direct restore.
   local snap_key_id="" target_base_id="" target_docker_digest="" has_base="0" has_delta="0" has_docker="0"
-  local cow_base_id="" cow_kind="" has_cow_meta="0"
+  local cow_base_id="" cow_kind="" has_cow_meta="0" stage_base_id="" has_rb_base_id="0"
   if [ -f "${stage_dir}/rollback-meta.json" ] && command -v python3 >/dev/null 2>&1; then
-    eval "$(python3 - "${stage_dir}/rollback-meta.json" "$DISK/.snapshots" <<'SBX_RB_META' 2>/dev/null || true
-import json, os, shlex, sys
-rb_path, snaps_dir = sys.argv[1:3]
+    eval "$(python3 - "${stage_dir}/rollback-meta.json" "$DISK/.snapshots" "${stage_dir}/direct-restore.json" "${stage_dir}/restore-meta.json" <<'SBX_RB_META' 2>/dev/null || true
+import json, os, re, shlex, sys, urllib.parse
+rb_path, snaps_dir, direct_p, meta_p = sys.argv[1:5]
 d = json.load(open(rb_path, encoding="utf-8"))
 snap_key = str(d.get("snapKeyId") or "")
+fallback = str(d.get("targetBaseId") or "")
 print(f"snap_key_id={shlex.quote(snap_key)}")
-print(f"target_base_id={shlex.quote(str(d.get('targetBaseId') or ''))}")
+print(f"target_base_id={shlex.quote(fallback)}")
 print(f"target_docker_digest={shlex.quote(str(d.get('dockerDigest') or ''))}")
 print(f"has_base={1 if d.get('hasBase') else 0}")
 print(f"has_delta={1 if d.get('hasDelta') else 0}")
@@ -2849,6 +2853,51 @@ if valid_key:
             print("has_cow_meta=1")
         except Exception:
             pass
+
+def load_obj(p):
+    if p and os.path.isfile(p):
+        try:
+            with open(p, encoding="utf-8") as f:
+                obj = json.load(f)
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+def id_from_url(u):
+    if not u:
+        return ""
+    parsed = urllib.parse.urlsplit(u)
+    qs = urllib.parse.parse_qs(parsed.query)
+    key = (qs.get("key") or [""])[0]
+    if key:
+        m = re.search(r"(?:^|/)([^/]+?)\.tar(?:\.[A-Za-z0-9]+)?$", key)
+        return m.group(1) if m else key
+    m = re.search(r"/([^/]+?)\.tar(?:\.[A-Za-z0-9]+)?$", parsed.path)
+    return m.group(1) if m else ""
+
+dj = load_obj(direct_p)
+mj = load_obj(meta_p)
+bid = str(mj.get("base_id") or dj.get("baseId") or "").strip()
+if not bid:
+    base = dj.get("base")
+    if not isinstance(base, dict):
+        for l in (dj.get("layers") or []):
+            if isinstance(l, dict) and l.get("name") == "base":
+                base = l
+                break
+    if isinstance(base, dict):
+        bid = str(base.get("id") or "").strip()
+        if not bid:
+            bid = id_from_url(str(base.get("cacheUrl") or "")) or id_from_url(str(base.get("s3Url") or ""))
+if not bid and fallback:
+    has_delta = isinstance(dj.get("delta"), dict) or any(
+        isinstance(l, dict) and l.get("name") == "delta" for l in (dj.get("layers") or [])
+    )
+    if not has_delta:
+        bid = fallback
+print(f"stage_base_id={shlex.quote(bid)}")
+print("has_rb_base_id=1")
 SBX_RB_META
 )"
   fi
@@ -3002,7 +3051,15 @@ SBX_RB_META
       fi
     fi
 
-    _sbx_record_base_id "$stage_direct" "${stage_dir}/restore-meta.json" "$target_base_id"
+    if [ "$has_rb_base_id" = "1" ]; then
+      if [ -n "$stage_base_id" ]; then
+        printf '%s\n' "$stage_base_id" > "$DISK/.base-id" 2>/dev/null || true
+      elif [ ! -d "$DISK/base/upper" ]; then
+        rm -f "$DISK/.base-id" 2>/dev/null || true
+      fi
+    else
+      _sbx_record_base_id "$stage_direct" "${stage_dir}/restore-meta.json" "$target_base_id"
+    fi
     if [ "$same_base" = "1" ]; then
       rollback_tier="tier2_same_base"
     else
