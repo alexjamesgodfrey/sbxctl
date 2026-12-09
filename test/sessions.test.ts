@@ -399,6 +399,20 @@ describe("the sessions plugin", () => {
     const off = sandbox({})
     await made(store, false).plugin.ready!(off.ctx(), off.instance, { pair: false, open: false })
     expect(off.asked.handed).toBeUndefined()
+    // A profile with a control plane: this machine reads nothing out (its stores are there), and the
+    // control plane does it after the boot it runs.
+    const client = sandbox({ claude: [{ id: "c1", updatedAt: "2026-12-05T10:00:00Z", transcript: "x\n" }] })
+    await plugin.ready!({ ...client.ctx(), profile: { name: "work", controlUrl: "https://cp.example" } } as unknown as SandboxContext, client.instance, { pair: false, open: false })
+    expect(client.asked.claude).toBeUndefined()
+    await plugin.afterBoot!(client.ctx(), client.instance)
+    expect(client.asked.claude).toBeUndefined()
+    process.env.SBX_SERVED = "1"
+    try {
+      await plugin.afterBoot!(client.ctx(), client.instance)
+    } finally {
+      delete process.env.SBX_SERVED
+    }
+    expect(client.asked.claude).toBeDefined()
 
     // The agents get an MCP server over those files, unless nothing is put in sandboxes.
     const reg = registry()

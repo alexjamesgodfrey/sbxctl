@@ -43,18 +43,25 @@ mkdir -p /var/lib/sbx/guest /run/sbx/guest.d
 chmod 755 /usr/local/lib/sbx /run/sbx/guest.d
 `
 
+/** Whether a process runs: one that has ended is a zombie until it is reaped, which nothing in a
+ * sandbox may do (the boot runner is its first process), and `kill -0` takes it for alive. */
+const ALIVE = `alive() { local state; state=$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null); [ -n "$state" ] && [ "$state" != Z ] && [ "$state" != X ]; }`
+
 /** Once ready: the daemon, when something asked for it. Detached from the boot runner. */
 const POST = `[ -n "$(ls /run/sbx/guest.d/*.json 2>/dev/null)" ] || exit 0
-if [ -f /run/sbx/daemon.pid ] && kill -0 "$(cat /run/sbx/daemon.pid)" 2>/dev/null; then exit 0; fi
+${ALIVE}
+pid=$(cat /run/sbx/daemon.pid 2>/dev/null || true)
+if [ -n "$pid" ] && alive "$pid"; then exit 0; fi
 setsid nohup /usr/local/bin/sbx daemon >>/var/log/sbx-daemon.log 2>&1 < /dev/null &
 `
 
 /** Before the snapshot: the daemon says its last (telemetry's final sample, a last push of sessions). */
-const STOP = `pid=$(cat /run/sbx/daemon.pid 2>/dev/null || true)
-if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+const STOP = `${ALIVE}
+pid=$(cat /run/sbx/daemon.pid 2>/dev/null || true)
+if [ -n "$pid" ] && alive "$pid"; then
   kill -TERM "$pid" 2>/dev/null || true
-  for _ in $(seq 1 250); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-  kill -KILL "$pid" 2>/dev/null || true
+  for _ in $(seq 1 250); do alive "$pid" || break; sleep 0.1; done
+  alive "$pid" && kill -KILL "$pid" 2>/dev/null || true
 fi
 rm -f /run/sbx/daemon.pid
 `
