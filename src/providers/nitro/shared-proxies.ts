@@ -486,16 +486,21 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
       .catch(() => [])
   }
 
-  const getSharedProxyClient = (role: "node-proxy" | "snapshot-proxy", adminKey: string): SharedProxyClient => {
+  const getSharedProxyClient = (role: "node-proxy" | "snapshot-proxy", adminKey: string, systemNamespace?: string | null): SharedProxyClient => {
     if (transport.sharedProxyClient) return transport.sharedProxyClient
+    const cacheKey = `${adminKey}|${systemNamespace ?? ""}`
     const hit = cachedSharedProxyClients.get(role)
-    if (hit && hit.key === adminKey) {
+    if (hit && hit.key === cacheKey) {
       return hit.client
     }
     hit?.client.close()
+    // On hardened `${ns}-system` clusters, SystemControlRole grants `pods/portforward` rather than
+    // `pods/proxy` and static NetworkPolicies drop apiserver ENI traffic on `:8081`/`:8445`. Skip
+    // `proxyPod` whenever `portForward` is available so outside-VPC CLI calls don't burn probe time.
+    const includeProxyPod = Boolean(k8s) && !(Boolean(systemNamespace) && Boolean(k8s?.portForward))
     const client = new SharedProxyClient({
       adminKey,
-      ...(k8s ? { proxyPod: (podName, port, method, path, opts) => k8s.proxyPod(podName, port, method, path, opts) } : {}),
+      ...(includeProxyPod ? { proxyPod: (podName, port, method, path, opts) => k8s!.proxyPod(podName, port, method, path, opts) } : {}),
       ...(k8s?.portForward
         ? {
             portForwardFn: async (podName, port, opts) => {
@@ -506,7 +511,7 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
           }
         : {}),
     })
-    cachedSharedProxyClients.set(role, { key: adminKey, client })
+    cachedSharedProxyClients.set(role, { key: cacheKey, client })
     return client
   }
 
@@ -553,13 +558,13 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     let key = info ? roleKeyFor(info, role) : null
     if (!info || !key) throw fail(`shared ${role} admin key is not available on this cluster`)
     try {
-      return await runWithClient(info, getSharedProxyClient(role, key))
+      return await runWithClient(info, getSharedProxyClient(role, key, info.systemNamespace))
     } catch (cause) {
       if (cause instanceof SharedProxyError && cause.status === 401) {
         info = await refreshSharedProxyInfoOn401()
         key = info ? roleKeyFor(info, role) : null
         if (!info || !key) throw cause
-        return await runWithClient(info, getSharedProxyClient(role, key))
+        return await runWithClient(info, getSharedProxyClient(role, key, info.systemNamespace))
       }
       throw cause
     }
@@ -908,7 +913,7 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     if (opts.needSnapshot) {
       const snapKey = roleKeyFor(info, "snapshot-proxy")
       const sp = opts.snapshotProxyByNode?.[nodeName] ?? pickReadySnapshotProxy(nodeName)
-      const client = snapKey ? getSharedProxyClient("snapshot-proxy", snapKey) : null
+      const client = snapKey ? getSharedProxyClient("snapshot-proxy", snapKey, info.systemNamespace) : null
       if (client && sp && typeof client.warmTransport === "function") {
         const nsOpt = sp.namespace ?? info.systemNamespace ?? undefined
         tasks.push(
@@ -924,7 +929,7 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     if (opts.needNode) {
       const nodeKey = roleKeyFor(info, "node-proxy")
       const np = opts.nodeProxyByNode?.[nodeName] ?? pickReadyNodeProxy(nodeName)
-      const client = nodeKey ? getSharedProxyClient("node-proxy", nodeKey) : null
+      const client = nodeKey ? getSharedProxyClient("node-proxy", nodeKey, info.systemNamespace) : null
       if (client && np && typeof client.warmTransport === "function") {
         const nsOpt = np.namespace ?? info.systemNamespace ?? undefined
         tasks.push(

@@ -153,6 +153,8 @@ export interface SharedProxyClientOptions {
   readonly portForwardFn?: AgentPortForwardFn
   /** Short connect/request timeout for direct in-VPC HTTP attempts before falling back. Default 250ms. */
   readonly directConnectTimeoutMs?: number
+  /** Short probe timeout for k8s.proxyPod when portForwardFn fallback is available (prevents NetworkPolicy SYN drops from starving portForward). Default 1_500ms. */
+  readonly proxyPodTimeoutMs?: number
   /** Timeout for proxied admin requests (and post-probe direct requests). Default 15_000ms. */
   readonly requestTimeoutMs?: number
   /** Cooldown before re-probing direct VPC HTTP after a direct failure. Default 60_000ms. */
@@ -382,6 +384,7 @@ export class SharedProxyClient {
   private readonly proxyPod?: ProxyPodFn
   private readonly portForwardFn?: AgentPortForwardFn
   private readonly directConnectTimeoutMs: number
+  private readonly proxyPodTimeoutMs: number
   private readonly requestTimeoutMs: number
   private readonly directRetryAfterMs: number
   private readonly proxyPodRetryAfterMs: number
@@ -400,6 +403,7 @@ export class SharedProxyClient {
     this.proxyPod = options.proxyPod
     this.portForwardFn = options.portForwardFn
     this.directConnectTimeoutMs = options.directConnectTimeoutMs ?? 250
+    this.proxyPodTimeoutMs = options.proxyPodTimeoutMs ?? 1_500
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000
     this.directRetryAfterMs = options.directRetryAfterMs ?? 60_000
     this.proxyPodRetryAfterMs = options.proxyPodRetryAfterMs ?? 300_000
@@ -619,12 +623,13 @@ export class SharedProxyClient {
         accept: "application/json",
         ...(rawBodyStr !== undefined ? { "content-type": "application/json" } : {}),
       }
+      const proxyTimeoutMs = this.portForwardFn ? Math.min(remainingMs(), this.proxyPodTimeoutMs) : remainingMs()
       try {
         const res = await this.proxyPod(target.podName, target.port, upperMethod, normPath, {
           ...(target.namespace ? { namespace: target.namespace } : {}),
           headers: proxyHeaders,
           ...(rawBodyStr !== undefined ? { body: rawBodyStr } : {}),
-          timeoutMs: remainingMs(),
+          timeoutMs: proxyTimeoutMs,
           ...(opts.signal ? { signal: opts.signal } : {}),
         })
         const shouldFallback =
@@ -643,6 +648,7 @@ export class SharedProxyClient {
           }
         }
         markProxyUnreachable = true
+        this.proxyPodUnreachableUntil = Date.now() + this.proxyPodRetryAfterMs
       } catch (cause) {
         if (opts.signal?.aborted) throw cause
         if (!this.portForwardFn) {
@@ -655,17 +661,18 @@ export class SharedProxyClient {
           )
         }
         markProxyUnreachable = true
+        this.proxyPodUnreachableUntil = Date.now() + this.proxyPodRetryAfterMs
       }
     }
 
-    const pfRes = await this.requestViaPortForward<T>(target, upperMethod, normPath, rawBodyStr, rawBodyBytes, {
-      deadlineMs,
+    const pfDeadlineMs =
+      markProxyUnreachable || directError
+        ? Math.max(deadlineMs, Date.now() + Math.min(totalBudgetMs, 10_000))
+        : deadlineMs
+    return this.requestViaPortForward<T>(target, upperMethod, normPath, rawBodyStr, rawBodyBytes, {
+      deadlineMs: pfDeadlineMs,
       ...(opts.signal ? { signal: opts.signal } : {}),
     })
-    if (markProxyUnreachable) {
-      this.proxyPodUnreachableUntil = Date.now() + this.proxyPodRetryAfterMs
-    }
-    return pfRes
   }
 
   private assertOk<T>(res: SharedProxyResponse<T>, label: string, allow404 = false): SharedProxyResponse<T> {

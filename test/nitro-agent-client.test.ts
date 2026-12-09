@@ -314,6 +314,52 @@ describe("SharedProxyClient", () => {
     expect(pfOpens).toBe(1) // reused cached port-forward tunnel!
     expect(received.every((r) => r.validHmac)).toBe(true)
   })
+
+  test("bounds hanging proxyPod timeout so portForward is never starved on NetworkPolicy drops", async () => {
+    const adminKey = randomBytes(32)
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (req) => {
+        await new Promise((r) => setTimeout(r, 80))
+        return Response.json({ ok: true, path: new URL(req.url).pathname })
+      },
+    })
+    cleanups.push(() => srv.stop(true))
+
+    let proxyAttempts = 0
+    const seenProxyTimeouts: number[] = []
+    let pfOpens = 0
+    const client = new SharedProxyClient({
+      adminKey,
+      preferDirect: false,
+      requestTimeoutMs: 220,
+      proxyPodTimeoutMs: 60,
+      proxyPod: async (_podName, _port, _method, _path, opts) => {
+        proxyAttempts++
+        seenProxyTimeouts.push(opts?.timeoutMs ?? -1)
+        await new Promise((_, reject) => {
+          const timer = setTimeout(() => reject(new DOMException("The operation timed out.", "TimeoutError")), opts?.timeoutMs ?? 60)
+          timer.unref?.()
+        })
+        return { status: 504, headers: new Headers(), body: "" }
+      },
+      portForwardFn: async () => {
+        pfOpens++
+        return { localPort: srv.port! }
+      },
+    })
+    cleanups.push(() => client.close())
+
+    const target = { podName: "sbx-snapshot-proxy-1", namespace: "sbx-system", podIp: "10.77.9.12", port: 8081 }
+    const r1 = await client.putSession(target, "s-timeout", { podIp: "10.77.1.6" })
+    const r2 = await client.deleteSession(target, "s-timeout")
+    expect(r1.transport).toBe("portForward")
+    expect(r2.transport).toBe("portForward")
+    expect(proxyAttempts).toBe(1)
+    expect(seenProxyTimeouts[0]).toBe(60)
+    expect(pfOpens).toBe(1)
+  })
 })
 
 // ---------------------------------------------------------------- AgentClient (Topologies A, B, C)
