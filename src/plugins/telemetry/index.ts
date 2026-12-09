@@ -75,7 +75,8 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
     !ctx.profile.controlUrl ||
     Boolean(options.databaseUrl) ||
     Boolean(process.env.SBX_TELEMETRY_DATABASE_URL?.trim()) ||
-    Boolean(process.env.SBX_TELEMETRY_DATABASE_URL_FILE?.trim())
+    Boolean(process.env.SBX_TELEMETRY_DATABASE_URL_FILE?.trim()) ||
+    Boolean(process.env.SBX_TELEMETRY_DATABASE_SECRET?.trim())
 
   const withStore = async <A>(fn: (store: ReturnType<typeof openTelemetryStore>) => Promise<A>): Promise<A> => {
     const store = openTelemetryStore({

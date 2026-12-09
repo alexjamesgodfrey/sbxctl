@@ -1266,7 +1266,7 @@ the bucket may read that too.
 | store | |
 | --- | --- |
 | `"knowledge"` (the default) | the profile's knowledge store, below: transcripts, and the harness's own record for `restore`. Search reads every transcript it is asked about: fine for hundreds of sessions |
-| `"sql"` | a database with a full-text index: PostgreSQL (`SBX_SESSIONS_DATABASE_URL`, or `SBX_SESSIONS_DATABASE_URL_FILE`, on the machine that stores sessions: the control plane, for a shared profile; never in a config file or a sandbox), else a SQLite file in sbx's state directory. Words are stemmed and ranked; `"a phrase"` and `-word` work |
+| `"sql"` | a database with a full-text index: PostgreSQL (`SBX_SESSIONS_DATABASE_URL`, or `SBX_SESSIONS_DATABASE_URL_FILE`, with its password in the URL or in Secrets Manager, `SBX_SESSIONS_DATABASE_SECRET`, on the machine that stores sessions: the control plane, for a shared profile; never in a config file or a sandbox), else a SQLite file in sbx's state directory. Words are stemmed and ranked; `"a phrase"` and `-word` work |
 
 The first store with an index answers `ls`, `search` and `show`. A session that comes twice is skipped
 where a store can tell, so the two ways in can overlap. A new `"sql"` store is filled from the knowledge

@@ -12,6 +12,7 @@ import { SQL } from "bun"
 import { createHash } from "node:crypto"
 import { mkdirSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
+import { withDatabaseSecret } from "../control/database-secret.ts"
 import { STATE_DIR } from "../core/host.ts"
 import { NO_REPO, repoKey } from "../core/knowledge.ts"
 import {
@@ -145,7 +146,9 @@ export const resolveSessionSearchDbUrl = (override?: string, stateDir?: string):
   const direct = override?.trim()
   if (direct) return direct
   const envUrl = process.env.SBX_SESSIONS_DATABASE_URL?.trim()
-  if (envUrl) return envUrl
+  // Its sign-in kept in Secrets Manager (SBX_SESSIONS_DATABASE_SECRET), filled in here (control/database-secret.ts).
+  const signedIn = withDatabaseSecret("SBX_SESSIONS_DATABASE", envUrl)
+  if (signedIn) return signedIn
   const envFile = process.env.SBX_SESSIONS_DATABASE_URL_FILE?.trim()
   if (envFile) {
     const fromFile = readFileSync(envFile, "utf8").trim()

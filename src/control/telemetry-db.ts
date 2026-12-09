@@ -7,6 +7,7 @@ import { SQL } from "bun"
 import { mkdirSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { STATE_DIR } from "../core/host.ts"
+import { withDatabaseSecret } from "./database-secret.ts"
 import { sanitizeAgentSession, summarizeAgentSessions, type AgentSessionStatus, type PspKind, type PspState } from "../guest/psp.ts"
 import type { SandboxTokenClaims } from "./sandbox-token.ts"
 
@@ -179,7 +180,9 @@ export const resolveTelemetryDbUrl = (override?: string, stateDir?: string): str
   const direct = override?.trim()
   if (direct) return direct
   const envUrl = process.env.SBX_TELEMETRY_DATABASE_URL?.trim()
-  if (envUrl) return envUrl
+  // Its sign-in kept in Secrets Manager (SBX_TELEMETRY_DATABASE_SECRET), filled in here (control/database-secret.ts).
+  const signedIn = withDatabaseSecret("SBX_TELEMETRY_DATABASE", envUrl)
+  if (signedIn) return signedIn
   const envFile = process.env.SBX_TELEMETRY_DATABASE_URL_FILE?.trim()
   if (envFile) {
     const fromFile = readFileSync(envFile, "utf8").trim()

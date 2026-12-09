@@ -92,7 +92,11 @@ stored only at sleep and wake, and telemetry stays inside them.
 ### Sessions database (PostgreSQL)
 
 A profile with `[sessions] stores = ["knowledge", "sql"]` keeps an index of every session here. Give it
-`SBX_SESSIONS_DATABASE_URL=postgres://...` (or `SBX_SESSIONS_DATABASE_URL_FILE`) in `/etc/sbx/env`;
+`SBX_SESSIONS_DATABASE_URL=postgres://...` (or `SBX_SESSIONS_DATABASE_URL_FILE`) in `/etc/sbx/env`.
+With its password in Secrets Manager instead (an RDS database that keeps its own password there),
+the URL holds none, and `SBX_SESSIONS_DATABASE_SECRET` names the secret: a whole URL, or JSON with
+`username` and `password`, read with the instance's role (which may read it: `SBX_CONTROL_READ_SECRETS`);
+`SBX_TELEMETRY_DATABASE_SECRET` does the same for telemetry;
 without one it is a SQLite file, `$SBX_STATE_DIR/sessions.db`. The tables are made on first use. Fill a
 new one from the knowledge store with `sbx sessions reindex -p PROFILE`.
 

@@ -252,7 +252,7 @@ export const serve = (options: ServeOptions) => {
   void reload()
 
   // Telemetry store & HMAC signing key: initialized eagerly if explicitly configured, else lazily on first telemetry request.
-  const explicitDb = Boolean(options.telemetryDb?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL_FILE?.trim())
+  const explicitDb = Boolean(options.telemetryDb?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL_FILE?.trim() || process.env.SBX_TELEMETRY_DATABASE_SECRET?.trim())
   let telemetryStore: TelemetryStore | undefined
   let signingKey: string | undefined
   const getSigningKey = () => (signingKey ??= resolveSigningKey(options.telemetrySecret ? { secret: options.telemetrySecret } : {}))

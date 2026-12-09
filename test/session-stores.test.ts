@@ -314,3 +314,24 @@ describe("the sandbox's own sbx", () => {
     }
   })
 })
+
+describe("a database's sign-in in Secrets Manager", () => {
+  test("RDS's own secret fills in the user and password; a URL secret is the whole URL; failures say which", async () => {
+    const { withDatabaseSecret } = await import("../src/control/database-secret.ts")
+    const asked: string[][] = []
+    const answer = (value: string, status = 0) => (args: ReadonlyArray<string>) => (asked.push([...args]), { status, stdout: `${value}\n`, stderr: status ? "AccessDeniedException: no" : "" })
+    process.env.T1_SECRET = "arn:aws:secretsmanager:us-west-2:123456789012:secret:rds!db-abc-XyZ"
+    expect(withDatabaseSecret("T1", "postgres://db.example.rds.amazonaws.com:5432/sessions?sslmode=require", answer(JSON.stringify({ username: "sbx", password: "p@ss/w:rd" })))).toBe(
+      "postgres://sbx:p%40ss%2Fw%3Ard@db.example.rds.amazonaws.com:5432/sessions?sslmode=require",
+    )
+    expect(asked[0]).toEqual(["secretsmanager", "get-secret-value", "--secret-id", "arn:aws:secretsmanager:us-west-2:123456789012:secret:rds!db-abc-XyZ", "--query", "SecretString", "--output", "text", "--region", "us-west-2"])
+    process.env.T2_SECRET = "whole"
+    expect(withDatabaseSecret("T2", undefined, answer("postgres://u:p@h:5432/d"))).toBe("postgres://u:p@h:5432/d")
+    process.env.T3_SECRET = "denied"
+    expect(() => withDatabaseSecret("T3", "postgres://h/d", answer("", 255))).toThrow("T3_SECRET: could not read denied from Secrets Manager: AccessDeniedException: no")
+    process.env.T4_SECRET = "nohost"
+    expect(() => withDatabaseSecret("T4", undefined, answer(JSON.stringify({ username: "a", password: "b" })))).toThrow("T4_URL says where the database is")
+    expect(withDatabaseSecret("T5", "sqlite:///x.db")).toBe("sqlite:///x.db")
+    for (const n of ["T1", "T2", "T3", "T4"]) delete process.env[`${n}_SECRET`]
+  })
+})
