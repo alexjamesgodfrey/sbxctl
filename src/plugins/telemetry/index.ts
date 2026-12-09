@@ -1,23 +1,22 @@
 /**
- * Telemetry plugin: runs a background daemon inside each sandbox that collects hardware status
- * (CPU, memory, swap, disk, power/energy, network, load, uptime, processes) and live coding-agent
- * session status via the Program Status Protocol (OSC 7501), reporting to the control plane's
- * central database (PostgreSQL or SQLite).
+ * Telemetry: what each sandbox uses of its machine (CPU, memory, swap, disk, power and energy,
+ * network, load, uptime, processes) and what its coding agents are doing (the Program Status
+ * Protocol, OSC 7501), sampled inside the sandbox by its own sbx (`sbx daemon`, src/guest/telemetry.ts)
+ * and reported to the control plane's database (PostgreSQL or SQLite), where `sbx telemetry ls`,
+ * `show` and `agents` read it.
+ *
+ * Inside the sandbox this plugin only says what it wants (/run/sbx/guest.d/telemetry.json): the
+ * guest plugin runs the one daemon, gives it the control plane's address and the sandbox's token,
+ * and stops it before a sleep. Agents say their status with `sbx psp`.
  */
-import { randomBytes } from "node:crypto"
 import { openTelemetryStore, type TelemetryLatest, type TelemetrySample } from "../../control/telemetry-db.ts"
-import { signTelemetryToken } from "../../control/telemetry-token.ts"
 import type { Finding, ProfileContext, SandboxPlugin } from "../../core/plugin.ts"
 import { served } from "../../core/served.ts"
+import type { TelemetryPart } from "../../guest/telemetry.ts"
 import bootSh from "./guest/boot.sh" with { type: "text" }
-import daemonPy from "./guest/daemon.py" with { type: "text" }
-import emitPy from "./guest/emit.py" with { type: "text" }
-import offSh from "./guest/off.sh" with { type: "text" }
-import postSh from "./guest/post.sh" with { type: "text" }
-import stopSh from "./guest/stop.sh" with { type: "text" }
 
 export interface TelemetryOptions {
-  /** Base URL of the control plane accepting `/v1/telemetry/report` (overrides `[control] url`). */
+  /** Ignored: a sandbox reports to the control plane the guest plugin gives it. */
   readonly url?: string
   /** Seconds between telemetry snapshots inside each sandbox (default 15, minimum 5). */
   readonly intervalSeconds?: number
@@ -27,16 +26,7 @@ export interface TelemetryOptions {
   readonly databaseUrl?: string
 }
 
-const URL_RE = /^(?:https:\/\/[^\s/]+(\/[^\s]*)?|http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|host\.docker\.internal)(?::\d+)?(\/[^\s]*)?)$/i
-
-const normalizeUrl = (raw: string | undefined): string => {
-  if (!raw?.trim()) return ""
-  const url = raw.trim().replace(/\/+$/, "")
-  if (!URL_RE.test(url)) {
-    throw new Error(`telemetry: url must be https://..., or http://127.0.0.1|localhost|host.docker.internal[:PORT], not ${JSON.stringify(raw)}`)
-  }
-  return url
-}
+const SOCKET = "/run/sbx/telemetry/psp.sock"
 
 const parseSince = (raw: string): string => {
   const rel = /^(\d+)([smhd])$/i.exec(raw.trim())
@@ -70,7 +60,6 @@ const ageText = (iso: string): string => {
 }
 
 export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
-  const configuredUrl = normalizeUrl(options.url)
   const interval = options.intervalSeconds ?? 15
   const retention = options.retentionHours ?? 168
 
@@ -79,12 +68,6 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
   }
   if (typeof retention !== "number" || !Number.isFinite(retention) || retention < 0) {
     throw new Error(`telemetry: retentionHours is 0 or more, not ${JSON.stringify(options.retentionHours)}`)
-  }
-
-  const baseUrlOf = (ctx: ProfileContext) => configuredUrl || ctx.profile.controlUrl?.replace(/\/+$/, "") || ""
-  const reportUrlOf = (ctx: ProfileContext) => {
-    const base = baseUrlOf(ctx)
-    return base ? `${base}/v1/telemetry/report` : ""
   }
 
   const hasLocalDb = (ctx: ProfileContext) =>
@@ -126,13 +109,12 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
     kind: "tool",
 
     doctor: async (ctx): Promise<Finding[]> => {
-      const reportUrl = reportUrlOf(ctx)
       const findings: Finding[] = [
         {
           level: "info",
-          label: reportUrl
-            ? `telemetry: every ${interval}s to ${reportUrl} (retention ${retention}h)`
-            : `telemetry: every ${interval}s (local-only in /run/sbx/telemetry/latest.json; set telemetry.url or [control] url to report centrally)`,
+          label: ctx.profile.controlUrl
+            ? `telemetry: every ${interval}s, reported to the control plane (retention ${retention}h)`
+            : `telemetry: every ${interval}s, kept in each sandbox (\`sbx telemetry live NAME\`) unless it can reach a control plane`,
         },
       ]
       if (hasLocalDb(ctx)) {
@@ -152,53 +134,16 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
       return findings
     },
 
-    guest: (ctx) => {
-      const reportUrl = reportUrlOf(ctx)
-      const bootId = ctx.planning ? "<boot-id>" : randomBytes(12).toString("hex")
-      let secretEnv: Record<string, string> | undefined
-      if (reportUrl) {
-        if (ctx.planning) {
-          secretEnv = { TELEMETRY_TOKEN: "<per-boot telemetry token>" }
-        } else {
-          const ttlSeconds = ctx.provider.lifetimeLimit === false ? 7 * 86_400 : Math.max(ctx.settings.timeoutHours, 24) * 3600 + 3600
-          secretEnv = {
-            TELEMETRY_TOKEN: signTelemetryToken({
-              profile: ctx.profile.name,
-              sandbox: ctx.sandbox.name,
-              owner: ctx.sandbox.owner,
-              bootId,
-              ttlSeconds,
-            }),
-          }
-        }
-      }
+    guest: () => {
+      const part: TelemetryPart = { intervalSeconds: interval, socket: SOCKET }
       return {
-        env: {
-          SBX_TELEMETRY_ENABLED: "1",
-          SBX_TELEMETRY_URL: reportUrl,
-          SBX_TELEMETRY_INTERVAL: String(interval),
-          SBX_TELEMETRY_PROFILE: ctx.profile.name,
-          SBX_TELEMETRY_BOOT_ID: bootId,
-          SBX_PSP_SOCKET: "/run/sbx/telemetry/psp.sock",
-        },
-        ...(secretEnv ? { secretEnv } : {}),
-        files: [
-          { path: "/run/sbx/telemetry/daemon.py", content: daemonPy, mode: "700" },
-          { path: "/run/sbx/telemetry/emit.py", content: emitPy, mode: "755" },
-        ],
-        steps: [
-          { kind: "boot", order: 15, name: "telemetry", script: bootSh },
-          { kind: "post", order: 2, name: "telemetry", script: postSh },
-          { kind: "stop", order: 5, name: "telemetry", script: stopSh },
-          { kind: "off", name: "telemetry", script: offSh },
-        ],
+        env: { SBX_PSP_SOCKET: SOCKET },
+        files: [{ path: "/run/sbx/guest.d/telemetry.json", content: `${JSON.stringify(part)}\n`, mode: "644" }],
+        steps: [{ kind: "boot", order: 15, name: "telemetry", script: bootSh }, { kind: "off", name: "telemetry", script: "rm -f /run/sbx/guest.d/telemetry.json /run/sbx/telemetry/latest.json\n" }],
       }
     },
 
-    info: (ctx) => {
-      const reportUrl = reportUrlOf(ctx)
-      return [reportUrl ? `telemetry every ${interval}s → ${reportUrl}` : `telemetry every ${interval}s (local only)`]
-    },
+    info: (ctx) => [ctx.profile.controlUrl ? `telemetry every ${interval}s → control plane` : `telemetry every ${interval}s`],
 
     removed: async (ctx) => {
       if (!hasLocalDb(ctx)) return
@@ -327,15 +272,11 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
           if (!name) throw new Error("say which sandbox: sbx telemetry live NAME")
           const opened = await ctx.open(name)
           if (!opened) throw new Error(`${name} is asleep: wake it first (sbx up ${name})`)
-          const res = await opened.instance.exec(
-            "cat /run/sbx/telemetry/latest.json 2>/dev/null || python3 /run/sbx/telemetry/daemon.py --once --no-send --dump-json",
-            { timeoutSeconds: 30 },
-          )
+          const res = await opened.instance.exec("sbx status --json", { timeoutSeconds: 30 })
           if (res.code !== 0 || !res.stdout.trim()) {
             throw new Error(`could not read live telemetry from ${name}: ${(res.stderr || res.stdout).trim().slice(-200) || `exit ${res.code}`}`)
           }
-          const line = res.stdout.trim().split("\n").findLast((l) => l.startsWith("{")) ?? res.stdout.trim()
-          const parsed = JSON.parse(line) as { event: string; reportedAt: string; hardware: TelemetryLatest["hardware"]; sessions: TelemetryLatest["sessions"] }
+          const parsed = JSON.parse(res.stdout) as { event: string; reportedAt: string; hardware: TelemetryLatest["hardware"]; sessions: TelemetryLatest["sessions"] }
           if (values.json) return console.log(JSON.stringify({ sandbox: name, ...parsed }, null, 2))
           console.log(`${name} (live)  event=${parsed.event}  reported=${parsed.reportedAt}`)
           const fakeLatest: TelemetryLatest = {

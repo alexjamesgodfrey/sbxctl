@@ -38,7 +38,7 @@ import { STATE_DIR } from "../core/host.ts"
 import type { StateProvider } from "../core/state-provider.ts"
 import { catalogSnapshot, readCatalog, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
 import { openTelemetryStore, validateTelemetryPayload, type TelemetryStore } from "./telemetry-db.ts"
-import { resolveSigningKey, verifyTelemetryToken } from "./telemetry-token.ts"
+import { resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
 
 export interface ServeOptions {
   readonly root: Root
@@ -402,8 +402,10 @@ export const serve = (options: ServeOptions) => {
    */
   const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
     const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined, [WAKE_FOR]: undefined, [STORED_ENV]: now.snapshot,
+      // Who a sandbox is, for a command a sandbox runs: only ever this process's to say.
+      SBX_SANDBOX_CALLER: undefined,
       ...(options.telemetryDb ? { SBX_TELEMETRY_DATABASE_URL: options.telemetryDb } : {}),
-      ...(options.telemetrySecret ? { SBX_TELEMETRY_SECRET: options.telemetrySecret } : {}),
+      ...(options.telemetrySecret ? { SBX_SANDBOX_SECRET: options.telemetrySecret } : {}),
       ...more,
     }
     if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_EMAIL: who.identity.email, SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }), SBX_TEAM_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.team ?? {} }) })
@@ -875,7 +877,7 @@ export const serve = (options: ServeOptions) => {
       const header = request.headers.get("authorization") ?? ""
       const token = /^Bearer\s+(\S+)$/i.exec(header)?.[1]
       if (!token) throw new Refused(401, "missing telemetry bearer token")
-      const claims = verifyTelemetryToken(token, getSigningKey())
+      const claims = verifySandboxToken(token, getSigningKey())
       if (!claims) throw new Refused(401, "invalid or expired telemetry bearer token")
       if (!now.profiles.has(claims.profile)) {
         throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
@@ -912,7 +914,6 @@ export const serve = (options: ServeOptions) => {
     } catch {
       return json({ error: "the request is a JSON object" }, 400)
     }
-    const who = await caller(request, body.profile)
     const argv = (): string[] => {
       if (Array.isArray(body.argv)) return body.argv as string[]
       // The same command as its parts: { "command": "up", "args": ["api"], "options": { "repo": "acme/app" } }.
@@ -924,6 +925,25 @@ export const serve = (options: ServeOptions) => {
       return [...body.command.split(" ").filter(Boolean), ...flags, ...(Array.isArray(body.args) ? (body.args as unknown[]).map(String) : [])]
     }
     const stdin = typeof body.stdin === "string" ? body.stdin : undefined
+    // A sandbox, as itself (its own sbx, src/guest): only what a plugin lets a sandbox run, in
+    // the sandbox's profile, with the command told which sandbox it is.
+    const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1] ?? ""
+    if (bearer.startsWith("v1.")) {
+      const claims = verifySandboxToken(bearer, getSigningKey())
+      if (!claims) throw new Refused(401, "this sandbox's token is not good here (it ran out, or another control plane signed it): the sandbox gets a new one when it wakes")
+      if (path !== "/v1/call") throw new Refused(403, "a sandbox runs its commands with POST /v1/call, and nothing else")
+      const profile = now.profiles.get(claims.profile)
+      if (!profile) throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
+      if (body.profile !== undefined && body.profile !== claims.profile) throw new Refused(403, `a sandbox of ${claims.profile} runs commands in its own profile only`)
+      const who: Caller = { profile, identity: null, person: {} }
+      const words = argv()
+      if (words.some((word) => PROFILE_FLAG.test(word) || word === "--provider" || word.startsWith("--provider="))) throw new Refused(400, "a sandbox's command names no profile and no provider")
+      const allowed = profile.plugins.flatMap((plugin) => plugin.commands ?? []).filter((one) => one.sandbox)
+      const theirs = allowed.filter((one) => one.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.name.length - a.name.length)[0]
+      if (!theirs) throw new Refused(403, `a sandbox may run only ${allowed.map((one) => `\`sbx ${one.name}\``).join(", ") || "nothing"} in profile ${profile.name}`)
+      return json(await complete(who, words, stdin, { SBX_SANDBOX_CALLER: JSON.stringify({ profile: claims.profile, sandbox: claims.sandbox, owner: claims.owner }) }))
+    }
+    const who = await caller(request, body.profile)
     if (path === "/v1/run") return run(who, argv(), stdin, request.signal)
     if (path === "/v1/call") return json(await finish(who, argv(), stdin))
     if (path === "/v1/connect") return json(await connect(who, body))

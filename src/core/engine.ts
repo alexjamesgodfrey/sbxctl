@@ -28,6 +28,7 @@ import type { Kind, Sandbox, Store } from "./state.ts"
 import { MAX_TAGS, tagsOf, type Tags } from "./tags.ts"
 import { dueNow, scheduleOf, type WakeSchedule } from "./wake.ts"
 import { base, BASE_IMAGE, setupFiles } from "../plugins/base/index.ts"
+import { guest } from "../plugins/guest/index.ts"
 import { runRemote } from "../control/client.ts"
 import { makeMirror } from "../control/mirror.ts"
 
@@ -191,11 +192,14 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
   Effect.gen(function* () {
     const provider = yield* SandboxProvider
     const settings = profile.settings
-    const plugins: ReadonlyArray<SandboxPlugin> = [base(), ...profile.plugins]
+    const plugins: ReadonlyArray<SandboxPlugin> = [base(), guest(), ...profile.plugins]
     const registry: Registry = { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }
     // The profile's own provider, or another one a sandbox of it can be made on (config.ts, onProvider).
     const own = providersOf(profile)[0]!.name === provider.name
     const controlUrl = profile.direct?.control?.url ?? profile.control?.url
+    // Where a sandbox's own sbx reaches the control plane: the profile's word, else where this
+    // machine is told (on a control plane, its address), else the control plane people use.
+    const sandboxUrl = (profile.settings.sandboxControlUrl || process.env.SBX_SANDBOX_CONTROL_URL || controlUrl || "").trim().replace(/\/+$/, "")
     const pctx: ProfileContext = {
       profile: {
         name: profile.name,
@@ -205,6 +209,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         flags: own ? `-p ${profile.base}` : `-p ${profile.base} --provider ${provider.name}`,
         ...(profile.source ? { source: profile.source } : {}),
         ...(controlUrl ? { controlUrl } : {}),
+        ...(sandboxUrl ? { sandboxUrl } : {}),
       },
       settings,
       provider: {

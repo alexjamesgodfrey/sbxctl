@@ -117,7 +117,7 @@ The built-in ones:
 | codex-app | client | each sandbox as a remote connection in [the Codex desktop app](#the-codex-app) on your machine, its repos as project folders; nothing of it is in the sandbox | `[codex_app] enabled = true` | `codexApp()` | the ssh network, and the codex plugin |
 | start | core | [a command the sandbox runs by itself](#a-start-command) on every wake, how it ended, and what it left: with a wake schedule, a job | `[start] command`, `timeout_minutes` | `start({ command, timeoutMinutes, store })` | |
 | sleep | core | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | |
-| telemetry | tool | in-sandbox daemon tracking hardware usage (CPU, memory, disk, power, network) and live agent status via the Program Status Protocol (OSC 7501), reported to the control plane database (PostgreSQL or SQLite) | `[telemetry] enabled = true`, `url`, `interval_seconds`, `retention_hours` | `telemetry({…})` | |
+| telemetry | tool | hardware usage (CPU, memory, disk, power, network) and agents' status by the Program Status Protocol (OSC 7501, `sbx psp` inside), sampled by the sandbox's own `sbx daemon` and reported to the control plane database (PostgreSQL or SQLite) | `[telemetry] enabled = true`, `interval_seconds`, `retention_hours` | `telemetry({…})` | |
 
 A plugin that needs something the profile's provider can't do is refused by name as soon as the profile
 is used; see [Providers](#providers). `sbx profile ls` shows each profile's plugins.

@@ -7,8 +7,8 @@ import { SQL } from "bun"
 import { mkdirSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { STATE_DIR } from "../core/host.ts"
-import { sanitizeAgentSession, summarizeAgentSessions, type AgentSessionStatus, type PspKind, type PspState } from "./psp.ts"
-import type { TelemetryTokenClaims } from "./telemetry-token.ts"
+import { sanitizeAgentSession, summarizeAgentSessions, type AgentSessionStatus, type PspKind, type PspState } from "../guest/psp.ts"
+import type { SandboxTokenClaims } from "./sandbox-token.ts"
 
 export type PowerSource = "rapl" | "power_supply" | "hwmon" | "gpu" | "estimated" | "none"
 export type RuntimeKind = "gvisor" | "vm" | "container" | "linux"
@@ -139,7 +139,7 @@ export interface TelemetryStore {
   readonly dialect: "postgres" | "sqlite"
   readonly description: string
   readonly setup: () => Promise<void>
-  readonly ingest: (claims: TelemetryTokenClaims, payload: TelemetryReportPayload, receivedAt?: Date) => Promise<void>
+  readonly ingest: (claims: SandboxTokenClaims, payload: TelemetryReportPayload, receivedAt?: Date) => Promise<void>
   readonly listLatest: (query?: TelemetryQuery) => Promise<TelemetryLatest[]>
   readonly getSandbox: (
     profile: string,

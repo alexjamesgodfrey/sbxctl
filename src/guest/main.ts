@@ -1,0 +1,190 @@
+#!/usr/bin/env bun
+/**
+ * The sandbox's own `sbx`: what the agents and people inside a sandbox use, and the daemon that
+ * runs there. It is the same release as the sbx that booted the sandbox (plugins/guest writes it
+ * in on every boot), and it reaches the profile's control plane as this sandbox, never with a
+ * credential of the profile.
+ *
+ *   sbx sessions search|ls|show   earlier sessions, of every sandbox, harness and person
+ *   sbx sessions push             store this sandbox's sessions now
+ *   sbx status                    this sandbox's hardware and agents, now
+ *   sbx psp                       say an agent's status (Program Status Protocol, OSC 7501)
+ *   sbx daemon                    what runs in the background (started at boot)
+ *   sbx mcp                       the same commands as an MCP server, for agents that look there
+ *
+ * Like the sbx on a person's machine: `--json` prints one document on stdout and nothing else
+ * there; a failure is `sbx: <why>` on stderr and exit 1; an option it does not know, exit 2.
+ */
+import { parseArgs } from "node:util"
+import { GuestError, partNames, readConfig, readPart } from "./config.ts"
+import { daemon } from "./daemon.ts"
+import { mcp } from "./mcp.ts"
+import { FILTERS, sessionsList, sessionsPush, sessionsReceive, sessionsSearch, sessionsShow, type Filter } from "./sessions.ts"
+import { pspCommand, statusCommand } from "./telemetry.ts"
+
+export const GUEST_COMMANDS: ReadonlyArray<readonly [string, string]> = [
+  ["sessions search QUERY... [--repo R] [--person P] [--sandbox S] [--harness H] [--branch B] [--since T] [--limit N] [--json]", "sessions whose title or transcript matches QUERY, from every sandbox, harness and person of the profile, best first"],
+  ["sessions ls [--repo R] [--person P] [--sandbox S] [--harness H] [--branch B] [--since T] [--limit N] [--json]", "stored sessions, newest first"],
+  ["sessions show ID [--sandbox S] [--harness H] [--max-chars N] [--json]", "one stored session's transcript, by its id or the start of it"],
+  ["sessions push [--json]", "store what is new in this sandbox's sessions now (the daemon does it every few minutes, and sbx at every sleep and wake)"],
+  ["status [--json]", "this sandbox's hardware use and its agents' status, now"],
+  ["psp STATE [--app A] [--msg M] [--progress N] ... ", "say an agent's status (Program Status Protocol, OSC 7501): `sbx psp --help`"],
+  ["daemon [--once]", "what runs in the background: telemetry and the sessions' push (started at boot; --once does one round)"],
+  ["mcp", "the sessions commands as an MCP server on stdio, for an agent that looks for tools there"],
+  ["config [--json]", "what this sbx knows about the sandbox: its name, profile, repo, control plane and what plugins asked of it"],
+  ["version [--json]", "which sbxctl this is"],
+]
+
+const usage = () =>
+  [
+    "sbx (inside a sandbox): the sandbox's own sbx",
+    "",
+    ...GUEST_COMMANDS.map(([command, summary]) => `  sbx ${command}\n      ${summary}`),
+    "",
+    "The sbx on your own machine (sbx up, sbx ls, ...) is another program: it is not in here.",
+  ].join("\n")
+
+/** An option this command does not take, or a missing argument: exit 2, as parseArgs refuses. */
+class Usage extends Error {}
+
+type Options = Record<string, { type: "string" | "boolean"; short?: string }>
+const strict = (argv: ReadonlyArray<string>, options: Options): { values: Record<string, string | boolean | undefined>; positionals: string[] } => {
+  try {
+    const parsed = parseArgs({ args: [...argv], options: { ...options, help: { type: "boolean", short: "h" } }, allowPositionals: true, strict: true })
+    return { values: parsed.values as Record<string, string | boolean | undefined>, positionals: parsed.positionals }
+  } catch (cause) {
+    throw new Usage(cause instanceof Error ? cause.message : String(cause))
+  }
+}
+const str = (value: unknown) => (typeof value === "string" ? value : undefined)
+
+const filterOptions = Object.fromEntries(FILTERS.map((name) => [name, { type: "string" as const }])) as Record<(typeof FILTERS)[number], { type: "string" }>
+const filterOf = (values: Record<string, unknown>): Filter => {
+  const out: Record<string, string> = {}
+  for (const name of FILTERS) if (typeof values[name] === "string" && values[name]) out[name] = values[name] as string
+  return out
+}
+const print = (value: unknown) => console.log(JSON.stringify(value, null, 2))
+
+export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
+  const [first, second] = argv
+  if (!first || first === "help" || first === "--help" || first === "-h") {
+    console.log(usage())
+    return 0
+  }
+  if (first === "version" || first === "--version") {
+    const { values } = strict(argv.slice(1), { json: { type: "boolean" } })
+    let config: { version: string; commit: string } = { version: "unknown", commit: "" }
+    try {
+      config = readConfig()
+    } catch {
+      // Outside a sandbox: what it is, without where.
+    }
+    if (values.json) print({ version: config.version, commit: config.commit, runtime: `bun ${Bun.version}` })
+    else console.log(`sbx ${config.version}${config.commit ? ` (${config.commit.slice(0, 12)})` : ""}, the sandbox's own`)
+    return 0
+  }
+  if (first === "config") {
+    const { values } = strict(argv.slice(1), { json: { type: "boolean" } })
+    const config = readConfig()
+    const parts = Object.fromEntries(partNames().map((name) => [name, readPart(name)]))
+    if (values.json) print({ ...config, parts })
+    else {
+      console.log(`${config.sandbox} (profile ${config.profile}, made by ${config.owner}), sbx ${config.version}`)
+      console.log(`repo ${config.repo ?? "none"}${config.branch ? ` on ${config.branch}` : ""}, in ${config.workdir}`)
+      console.log(config.api ? `control plane ${config.api}` : "no control plane this sandbox can reach")
+      console.log(`asked of it: ${Object.keys(parts).join(", ") || "nothing"}`)
+    }
+    return 0
+  }
+  if (first === "status") return statusCommand(argv.slice(1))
+  if (first === "psp") return pspCommand(argv.slice(1))
+  if (first === "mcp") {
+    strict(argv.slice(1), {})
+    await mcp()
+    return 0
+  }
+  if (first === "daemon") {
+    const { values } = strict(argv.slice(1), { once: { type: "boolean" } })
+    return daemon({ once: values.once === true })
+  }
+  if (first === "sessions") {
+    const rest = argv.slice(2)
+    if (second === "search") {
+      const { values, positionals } = strict(rest, { ...filterOptions, limit: { type: "string" }, json: { type: "boolean" } })
+      if (values.help) return console.log(usage()), 0
+      const query = positionals.join(" ").trim()
+      if (!query) throw new Usage("say what to look for: sbx sessions search QUERY")
+      const found = await sessionsSearch(query, filterOf(values), str(values.limit))
+      if (values.json) print(found)
+      else table(found.results)
+      return 0
+    }
+    if (second === "ls") {
+      const { values } = strict(rest, { ...filterOptions, limit: { type: "string" }, json: { type: "boolean" } })
+      if (values.help) return console.log(usage()), 0
+      const found = await sessionsList(filterOf(values), str(values.limit))
+      if (values.json) print(found)
+      else table(found.sessions)
+      return 0
+    }
+    if (second === "show") {
+      const { values, positionals } = strict(rest, { sandbox: { type: "string" }, harness: { type: "string" }, "max-chars": { type: "string" }, json: { type: "boolean" } })
+      if (values.help) return console.log(usage()), 0
+      const id = positionals[0]
+      if (!id) throw new Usage("say which session: sbx sessions show ID (sbx sessions ls lists them)")
+      const found = await sessionsShow(id, { sandbox: str(values.sandbox), harness: str(values.harness), maxChars: str(values["max-chars"]) })
+      if (values.json) print(found)
+      else console.log(found.session.transcript)
+      return 0
+    }
+    if (second === "push") {
+      const { values } = strict(rest, { json: { type: "boolean" } })
+      if (values.help) return console.log(usage()), 0
+      const done = await sessionsPush((line) => console.error(line))
+      if (values.json) print(done)
+      else console.error(done.sent ? `stored ${done.sent} session(s) (${done.skipped} unchanged)` : "nothing new to store")
+      return 0
+    }
+    if (second === "receive") {
+      // What the sbx that woke a sandbox without a control plane hands it (plugins/sessions).
+      strict(rest, {})
+      console.log(await sessionsReceive())
+      return 0
+    }
+    throw new Usage(`sbx sessions has no command ${JSON.stringify(second ?? "")}: search, ls, show or push`)
+  }
+  throw new Usage(`no command ${JSON.stringify(first)} in the sandbox's sbx: ${GUEST_COMMANDS.map(([c]) => c.split(" ").slice(0, c.startsWith("sessions") ? 2 : 1).join(" ")).join(", ")}`)
+}
+
+interface Row {
+  readonly id: string
+  readonly title: string
+  readonly harness: string
+  readonly sandbox: string
+  readonly person?: string
+  readonly owner?: string
+  readonly repo?: string
+  readonly updatedAt: string
+  readonly snippet?: string
+}
+const table = (rows: ReadonlyArray<Row>) => {
+  if (!rows.length) return console.log("no sessions")
+  for (const r of rows) {
+    console.log(`${r.updatedAt.slice(0, 16).replace("T", " ")}  ${r.repo ?? ""}  ${r.person ?? r.owner ?? ""}  ${r.sandbox}  ${r.harness}  ${r.id}\n    ${r.title}${r.snippet ? `\n    … ${r.snippet.replace(/\s+/g, " ")} …` : ""}`)
+  }
+}
+
+if (import.meta.main) {
+  main(process.argv.slice(2)).then(
+    (code) => process.exit(code),
+    (cause) => {
+      if (cause instanceof Usage) {
+        console.error(`sbx: ${cause.message}`)
+        process.exit(2)
+      }
+      console.error(`sbx: ${cause instanceof GuestError || cause instanceof Error ? cause.message : String(cause)}`)
+      process.exit(1)
+    },
+  )
+}

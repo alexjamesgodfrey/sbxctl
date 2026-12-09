@@ -73,14 +73,14 @@ export interface AgentStatusSummary {
   readonly apps: ReadonlyArray<string>
 }
 
-const isValidId = (value: string): boolean => {
+export const isValidId = (value: string): boolean => {
   if (!value || Buffer.byteLength(value, "utf8") > PSP_MAX_ID_BYTES) return false
   const segments = value.split("/")
   if (segments.length > PSP_MAX_ID_SEGMENTS) return false
   return segments.every((seg) => seg.length > 0 && NON_SPACE_ASCII_RE.test(seg) && seg !== "." && seg !== "..")
 }
 
-const isValidApp = (value: string): boolean =>
+export const isValidApp = (value: string): boolean =>
   value.length > 0 && Buffer.byteLength(value, "utf8") <= PSP_MAX_APP_BYTES && PRINTABLE_ASCII_RE.test(value)
 
 const decodeBase64Utf8 = (value: string, maxBytes: number): string | null => {

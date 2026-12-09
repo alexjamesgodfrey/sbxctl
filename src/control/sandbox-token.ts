@@ -1,16 +1,19 @@
 /**
- * Per-sandbox, per-boot HMAC-SHA256 bearer tokens for telemetry reporting.
+ * A sandbox's own sign-in to its control plane: a per-boot HMAC-SHA256 bearer token for
+ * `(profile, sandbox, owner, bootId)`, minted where the sandbox is booted and checked where the
+ * control plane runs (the same machine, or ones that share the key).
  *
- * A sandbox never receives the database URL or credentials; it only gets a short-lived token
- * minted for `(profile, sandbox, owner, bootId)` that can only authenticate `POST /v1/telemetry/report`
- * on the control plane.
+ * A sandbox never receives a database URL or any credential of the profile; with this token it
+ * can only do what a sandbox may: report telemetry (`POST /v1/telemetry/report`) and run the
+ * commands a plugin marks `sandbox: true` (`POST /v1/call`), such as storing and searching
+ * sessions. The in-sandbox `sbx` (src/guest) reads it from /run/sbx/token.
  */
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { STATE_DIR } from "../core/host.ts"
 
-export interface TelemetryTokenClaims {
+export interface SandboxTokenClaims {
   readonly profile: string
   readonly sandbox: string
   readonly owner: string
@@ -24,7 +27,7 @@ const MIN_KEY_LENGTH = 16
 const validateKey = (key: string, source: string): string => {
   const trimmed = key.trim()
   if (trimmed.length < MIN_KEY_LENGTH) {
-    throw new Error(`telemetry signing key from ${source} must be at least ${MIN_KEY_LENGTH} characters`)
+    throw new Error(`sandbox signing key from ${source} must be at least ${MIN_KEY_LENGTH} characters`)
   }
   return trimmed
 }
@@ -32,22 +35,22 @@ const validateKey = (key: string, source: string): string => {
 /**
  * Resolve the control-plane HMAC signing key:
  * 1. Explicit `options.secret`
- * 2. `SBX_TELEMETRY_SECRET`
- * 3. `SBX_TELEMETRY_SECRET_FILE`
- * 4. `<stateDir>/control/telemetry-signing.key` (created atomically with mode 0600 on first use)
+ * 2. `SBX_SANDBOX_SECRET`
+ * 3. `SBX_SANDBOX_SECRET_FILE`
+ * 4. `<stateDir>/control/sandbox-signing.key` (created atomically with mode 0600 on first use)
  */
 export const resolveSigningKey = (options: { readonly secret?: string; readonly stateDir?: string } = {}): string => {
   if (options.secret !== undefined) return validateKey(options.secret, "options.secret")
 
-  const envSecret = process.env.SBX_TELEMETRY_SECRET?.trim()
-  if (envSecret) return validateKey(envSecret, "SBX_TELEMETRY_SECRET")
+  const envSecret = process.env.SBX_SANDBOX_SECRET?.trim()
+  if (envSecret) return validateKey(envSecret, "SBX_SANDBOX_SECRET")
 
-  const envFile = process.env.SBX_TELEMETRY_SECRET_FILE?.trim()
+  const envFile = process.env.SBX_SANDBOX_SECRET_FILE?.trim()
   if (envFile) {
-    return validateKey(readFileSync(envFile, "utf8"), `SBX_TELEMETRY_SECRET_FILE (${envFile})`)
+    return validateKey(readFileSync(envFile, "utf8"), `SBX_SANDBOX_SECRET_FILE (${envFile})`)
   }
 
-  const keyPath = join(options.stateDir ?? STATE_DIR, "control", "telemetry-signing.key")
+  const keyPath = join(options.stateDir ?? STATE_DIR, "control", "sandbox-signing.key")
   if (existsSync(keyPath)) {
     return validateKey(readFileSync(keyPath, "utf8"), keyPath)
   }
@@ -66,7 +69,7 @@ export const resolveSigningKey = (options: { readonly secret?: string; readonly 
   }
 }
 
-export const signTelemetryToken = (
+export const signSandboxToken = (
   input: {
     readonly profile: string
     readonly sandbox: string
@@ -78,12 +81,12 @@ export const signTelemetryToken = (
   key?: string,
 ): string => {
   if (!input.profile || !input.sandbox || !input.bootId) {
-    throw new Error("telemetry token requires non-empty profile, sandbox, and bootId")
+    throw new Error("a sandbox token requires non-empty profile, sandbox, and bootId")
   }
   const signingKey = key ?? resolveSigningKey()
   const iat = Math.floor(input.nowSeconds ?? Date.now() / 1000)
   const ttl = Math.max(60, Math.floor(input.ttlSeconds ?? 90_000))
-  const claims: TelemetryTokenClaims = {
+  const claims: SandboxTokenClaims = {
     profile: input.profile,
     sandbox: input.sandbox,
     owner: input.owner,
@@ -97,7 +100,7 @@ export const signTelemetryToken = (
   return `${body}.${sig}`
 }
 
-export const verifyTelemetryToken = (token: string, key?: string, nowSeconds?: number): TelemetryTokenClaims | null => {
+export const verifySandboxToken = (token: string, key?: string, nowSeconds?: number): SandboxTokenClaims | null => {
   if (typeof token !== "string") return null
   const parts = token.split(".")
   if (parts.length !== 3 || parts[0] !== "v1" || !parts[1] || !parts[2]) return null

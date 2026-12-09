@@ -147,7 +147,7 @@ describe("making an engine", () => {
 
     provider.capabilities.add("egress.headerInjection")
     const { engine } = await setup([fine, needy], { provider })
-    expect(engine.plugins.map((p) => p.id)).toEqual(["base", "fine", "needy"])
+    expect(engine.plugins.map((p) => p.id)).toEqual(["base", "guest", "fine", "needy"])
     expect(registered).toEqual(["fine", "needy"])
   })
 
@@ -165,8 +165,8 @@ describe("making an engine", () => {
     const proxy: SandboxPlugin = { id: "proxy", kind: "credential", needs: ["forwards"] }
 
     // Whatever the order: a network announces itself in `register`, which runs for every plugin first.
-    expect((await setup([person, lender, overSsh])).engine.plugins.map((p) => p.id)).toEqual(["base", "person", "lender", "ssh"])
-    expect((await setup([tailnet, proxy])).engine.plugins.map((p) => p.id)).toEqual(["base", "tailscale", "proxy"])
+    expect((await setup([person, lender, overSsh])).engine.plugins.map((p) => p.id)).toEqual(["base", "guest", "person", "lender", "ssh"])
+    expect((await setup([tailnet, proxy])).engine.plugins.map((p) => p.id)).toEqual(["base", "guest", "tailscale", "proxy"])
     expect(await refused(making2([tailnet, person]))).toBe(
       'profile test: the person plugin needs people reaching the sandbox over ssh, each in an account of their own ("ssh"). The tailscale network doesn\'t offer that; the ssh network does',
     )
@@ -1318,7 +1318,7 @@ describe("doctor", () => {
     expect(findings).toContainEqual({ level: "fix", label: "other", fix: "sbx secret other" })
     // A check that fails is itself something to fix, and the others still run.
     expect(findings).toContainEqual({ level: "fix", label: "broken: check failed", fix: "broken: cannot look" })
-    expect(findings.at(-1)).toEqual({ level: "info", label: "sandbox: 6 CPU, 12288 MiB; plugins: base, token, broken, silent" })
+    expect(findings.at(-1)).toEqual({ level: "info", label: "sandbox: 6 CPU, 12288 MiB; plugins: base, guest, token, broken, silent" })
     // Without the sleep plugin nothing sleeps for being idle, which is worth knowing.
     expect(findings.at(-2)).toMatchObject({ level: "info", label: expect.stringContaining("idle sleep: off") })
     const watched = await setup([...plugins, { id: "sleep", kind: "tool" }], { provider })
