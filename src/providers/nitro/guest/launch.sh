@@ -1004,11 +1004,11 @@ _sbx_upload_part_archive() {
   local -a extra_tar=("$@")
   local -a lpy_local_args=()
   [ -n "$local_keys_file" ] && lpy_local_args=(--local-keys-file "$local_keys_file")
-  local -a tar_flags=("${_SBX_TAR_XATTRS[@]}" --numeric-owner "${_SBX_TAR_WARN[@]}" "${extra_tar[@]}")
+  local -a tar_flags=(${_SBX_TAR_XATTRS[@]+"${_SBX_TAR_XATTRS[@]}"} --numeric-owner ${_SBX_TAR_WARN[@]+"${_SBX_TAR_WARN[@]}"} ${extra_tar[@]+"${extra_tar[@]}"})
 
   _sbx_run_bg "$is_live" tar "${tar_flags[@]}" -cf - -C "$src_dir" "$part" \
     | _sbx_compress "$comp" "$is_live" \
-    | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part "$part" "${lpy_local_args[@]}"
+    | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part "$part" ${lpy_local_args[@]+"${lpy_local_args[@]}"}
   local rc=("${PIPESTATUS[@]}")
   local tar_rc="${rc[0]:-1}" comp_rc="${rc[1]:-1}" put_rc="${rc[2]:-1}"
   if [ "$put_rc" -eq 75 ]; then
@@ -1188,7 +1188,7 @@ _sbx_upload_snapshot() {
   local_keys_file=$(mktemp "${TMPDIR:-/tmp}/sbx-local-keys.XXXXXX" 2>/dev/null || true)
 
   t_step=$(_sbx_now_ms)
-  if ! _sbx_upload_part_archive "$layer_py" "$url" "$snap_id" "$comp" upper "$upper_src" "$local_keys_file" "$is_live" "$allow_upper_warn" "${excludes[@]}"; then
+  if ! _sbx_upload_part_archive "$layer_py" "$url" "$snap_id" "$comp" upper "$upper_src" "$local_keys_file" "$is_live" "$allow_upper_warn" ${excludes[@]+"${excludes[@]}"}; then
     upload_upper_ms=$(( $(_sbx_now_ms) - t_step ))
     [ -n "$stage" ] && rm -rf "$stage"
     [ -n "$local_keys_file" ] && rm -f "$local_keys_file"
@@ -1370,7 +1370,7 @@ _sbx_direct_part() {
       if [ "$pull_through" != "1" ] && [ -n "$w_url" ]; then
         lpy_args+=(--cache-warm-url "$w_url")
       fi
-      python3 "$layer_py" "${lpy_args[@]}" && return 0
+      python3 "$layer_py" ${lpy_args[@]+"${lpy_args[@]}"} && return 0
       return 1
     fi
     if [ "$pull_through" != "1" ] && [ -n "$w_url" ]; then
@@ -1574,7 +1574,7 @@ _sbx_direct_restore() {
       "$layer_py" "${part_pts[$i]}" &
     stream_pids+=($!)
   done
-  for spid in "${stream_pids[@]}"; do
+  for spid in ${stream_pids[@]+"${stream_pids[@]}"}; do
     wait "$spid" || stream_failed=1
   done
   if [ "$stream_failed" -eq 0 ]; then
@@ -1708,7 +1708,7 @@ _sbx_start_async_overlays() {
         "${part_pts[$i]}" "$stage_parent" &
       pids+=($!)
     done
-    for spid in "${pids[@]}"; do
+    for spid in ${pids[@]+"${pids[@]}"}; do
       wait "$spid" || failed=1
     done
     total_a_ms=$(( $(_sbx_now_ms) - t_a0 ))
@@ -1860,7 +1860,7 @@ _sbx_fast_restore_cache() {
   done
 
   local stream_failed=0 spid
-  for spid in "${stream_pids[@]}"; do
+  for spid in ${stream_pids[@]+"${stream_pids[@]}"}; do
     wait "$spid" || stream_failed=1
   done
   rm -rf "$rf_tmp"
@@ -1902,7 +1902,7 @@ _sbx_restore_layers() {
     fi
     if [ -n "$layer_py" ] && [ -f "$layer_py" ] && command -v python3 >/dev/null 2>&1; then
       t_restore=$(_sbx_now_ms)
-      if python3 "$layer_py" restore-direct --disk "$disk" --direct-json "$direct_json" --phase sync "${lpy_common_args[@]}"; then
+      if python3 "$layer_py" restore-direct --disk "$disk" --direct-json "$direct_json" --phase sync ${lpy_common_args[@]+"${lpy_common_args[@]}"}; then
         restore_ms=$(( $(_sbx_now_ms) - t_restore ))
         return 0
       fi
@@ -1921,7 +1921,7 @@ _sbx_restore_layers() {
     t_restore=$(_sbx_now_ms)
   fi
   [ "$t_restore" -eq 0 ] && t_restore=$(_sbx_now_ms)
-  python3 "$layer_py" restore --url "$snap_url" --token-file "$token_file" --disk "$disk" --restore-json "$restore_json" "${lpy_common_args[@]}" \
+  python3 "$layer_py" restore --url "$snap_url" --token-file "$token_file" --disk "$disk" --restore-json "$restore_json" ${lpy_common_args[@]+"${lpy_common_args[@]}"} \
     || { [ "${SBX_RESTORE_RETURN_ON_ERR:-0}" = "1" ] && return 1 || die "could not restore snapshot from S3"; }
   restore_ms=$(( $(_sbx_now_ms) - t_restore ))
 }
@@ -2346,6 +2346,10 @@ _sbx_is_root_mounted() {
   fi
   if [ -r /proc/mounts ]; then
     local root_norm="${ROOT%/}"
+    case "$root_norm" in
+      ""|*" "*|*$'\t'*|*$'\n'*|*"\\"*) ;;
+      *) grep -qF "$root_norm" /proc/mounts 2>/dev/null || return 1 ;;
+    esac
     if command -v python3 >/dev/null 2>&1; then
       python3 - "$root_norm" <<'SBX_CHK_MNT' 2>/dev/null
 import re, sys
@@ -2374,13 +2378,24 @@ _sbx_umount_root_strict() {
   local root_norm="${ROOT%/}"
   # Unmount nested mounts under $ROOT/ deepest-first (never lazy umount!).
   if [ -r /proc/mounts ]; then
-    local mp
-    while IFS= read -r -d '' mp; do
-      [ -n "$mp" ] || continue
-      umount "$mp" 2>/dev/null || true
-    done < <(
-      if command -v python3 >/dev/null 2>&1; then
-        python3 - "$root_norm" <<'SBX_LIST_MNT' 2>/dev/null
+    local _need_list=1 _simple_path=0
+    case "$root_norm" in
+      ""|*" "*|*$'\t'*|*$'\n'*|*"\\"*) ;;
+      *)
+        _simple_path=1
+        grep -qF "${root_norm}/" /proc/mounts 2>/dev/null || _need_list=0
+        ;;
+    esac
+    if [ "$_need_list" = "1" ]; then
+      local mp
+      while IFS= read -r -d '' mp; do
+        [ -n "$mp" ] || continue
+        umount "$mp" 2>/dev/null || true
+      done < <(
+        if [ "$_simple_path" = "1" ] && ! grep -F "${root_norm}/" /proc/mounts 2>/dev/null | grep -q '\\'; then
+          awk -v r="$root_norm" 'index($2, r "/") == 1 { t=$2; d=gsub(/\//, "/", t); printf "%06d\t%06d\t%s\n", d, length($2), $2 }' /proc/mounts 2>/dev/null | sort -r | cut -f3- | tr '\n' '\0'
+        elif command -v python3 >/dev/null 2>&1; then
+          python3 - "$root_norm" <<'SBX_LIST_MNT' 2>/dev/null
 import re, sys
 root_norm = sys.argv[1]
 def unesc(s: str) -> str:
@@ -2398,10 +2413,11 @@ mps.sort(key=lambda p: (p.count("/"), len(p)), reverse=True)
 for mp in mps:
     sys.stdout.buffer.write(mp.encode("utf-8", errors="surrogateescape") + b"\0")
 SBX_LIST_MNT
-      else
-        awk -v r="$root_norm" 'index($2, r "/") == 1 { print length($2) "\t" $2 }' /proc/mounts 2>/dev/null | sort -rn | cut -f2- | tr '\n' '\0'
-      fi
-    )
+        else
+          awk -v r="$root_norm" 'index($2, r "/") == 1 { print length($2) "\t" $2 }' /proc/mounts 2>/dev/null | sort -rn | cut -f2- | tr '\n' '\0'
+        fi
+      )
+    fi
   fi
   umount "$ROOT/var/lib/docker" 2>/dev/null || true
   local file dir
@@ -2463,6 +2479,44 @@ _sbx_prewarm_t3() {
 
 _sbx_install_bundle() {
   [ -e "${RUN_DIR}/sbx-bundle-ready" ] || return 0
+  if [ ! -e "${RUN_DIR}/sbx-bundle-root" ] && [ ! -L "${RUN_DIR}/sbx-bundle-root" ] \
+    && [ -d "$ROOT" ] && [ ! -L "$ROOT" ] \
+    && [ ! -L "$ROOT/run" ] && { [ ! -e "$ROOT/run" ] || [ -d "$ROOT/run" ]; } \
+    && [ ! -L "$ROOT/run/sbx" ] && { [ ! -e "$ROOT/run/sbx" ] || [ -d "$ROOT/run/sbx" ]; }; then
+    local _fast_bundle=1 _bf="" _bdst=""
+    if [ -e "${RUN_DIR}/sbx-bundle" ] || [ -L "${RUN_DIR}/sbx-bundle" ]; then
+      if [ -L "${RUN_DIR}/sbx-bundle" ] || [ ! -d "${RUN_DIR}/sbx-bundle" ]; then
+        _fast_bundle=0
+      else
+        for _bf in "${RUN_DIR}/sbx-bundle"/* "${RUN_DIR}/sbx-bundle"/.*; do
+          case "${_bf##*/}" in .|..) continue ;; esac
+          [ -e "$_bf" ] || [ -L "$_bf" ] || continue
+          if [ -L "$_bf" ] || [ ! -f "$_bf" ]; then
+            _fast_bundle=0
+            break
+          fi
+          _bdst="$ROOT/run/sbx/${_bf##*/}"
+          if [ -L "$_bdst" ] || { [ -e "$_bdst" ] && [ ! -f "$_bdst" ]; }; then
+            _fast_bundle=0
+            break
+          fi
+        done
+      fi
+    fi
+    if [ "$_fast_bundle" = "1" ]; then
+      if [ -d "${RUN_DIR}/sbx-bundle" ]; then
+        mkdir -p "$ROOT/run/sbx" && chmod 700 "$ROOT/run/sbx" || return 1
+        for _bf in "${RUN_DIR}/sbx-bundle"/* "${RUN_DIR}/sbx-bundle"/.*; do
+          case "${_bf##*/}" in .|..) continue ;; esac
+          [ -e "$_bf" ] || continue
+          cp -pf "$_bf" "$ROOT/run/sbx/${_bf##*/}" || return 1
+        done
+      fi
+      rm -rf "${RUN_DIR}/sbx-bundle" "${RUN_DIR}/sbx-bundle-ready" 2>/dev/null || true
+      _sbx_bundle_installed=1
+      return 0
+    fi
+  fi
   local bundle_rc=0
   if command -v python3 >/dev/null 2>&1; then
     python3 - "$ROOT" "${RUN_DIR}/sbx-bundle" "${RUN_DIR}/sbx-bundle-root" <<'SBX_INST_BUNDLE' || bundle_rc=$?
@@ -2609,27 +2663,35 @@ def in_root_tree(p: str) -> bool:
 def find_targets() -> set[int]:
     targets: set[int] = set()
     ppid_children: dict[int, list[int]] = {}
+    need_ppid = child_pid > 0
     for name in os.listdir("/proc"):
         if not name.isdigit():
             continue
         pid = int(name)
         if pid in exclude:
             continue
-        try:
-            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as f:
-                raw = f.read()
-            rparen = raw.rfind(")")
-            if rparen > 0:
-                rest = raw[rparen + 2 :].split()
-                if len(rest) >= 2:
-                    ppid = int(rest[1])
-                    ppid_children.setdefault(ppid, []).append(pid)
-        except OSError:
-            pass
+        if need_ppid:
+            try:
+                with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as f:
+                    raw = f.read()
+                rparen = raw.rfind(")")
+                if rparen > 0:
+                    rest = raw[rparen + 2 :].split()
+                    if len(rest) >= 2:
+                        ppid = int(rest[1])
+                        ppid_children.setdefault(ppid, []).append(pid)
+            except OSError:
+                pass
         matched = False
         for attr in ("root", "cwd", "exe"):
             try:
-                if in_root_tree(os.path.realpath(f"/proc/{pid}/{attr}")):
+                link_path = f"/proc/{pid}/{attr}"
+                target = os.readlink(link_path)
+                if attr == "exe" and target.endswith(" (deleted)"):
+                    target = target[:-10]
+                if not target.startswith("/") or "/../" in target or target.endswith("/.."):
+                    target = os.path.realpath(link_path)
+                if in_root_tree(target):
                     matched = True
                     break
             except OSError:
@@ -2662,30 +2724,36 @@ def alive(pids: set[int]) -> set[int]:
     return out
 
 pids = find_targets()
+if not pids:
+    sys.exit(0)
 for p in pids:
     try:
         os.kill(p, signal.SIGTERM)
     except OSError:
         pass
 
+still: set[int] = set(pids)
 deadline = time.monotonic() + 2.0
+tries = 0
 while time.monotonic() < deadline:
     still = alive(pids | find_targets())
     if not still:
         break
-    time.sleep(0.05)
+    time.sleep(0.01 if tries < 10 else 0.05)
+    tries += 1
 
-k_deadline = time.monotonic() + 1.0
-while time.monotonic() < k_deadline:
-    still = alive(find_targets() | pids)
-    if not still:
-        break
-    for p in still:
-        try:
-            os.kill(p, signal.SIGKILL)
-        except OSError:
-            pass
-    time.sleep(0.02)
+if still:
+    k_deadline = time.monotonic() + 1.0
+    while time.monotonic() < k_deadline:
+        still = alive(find_targets() | pids)
+        if not still:
+            break
+        for p in still:
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.02)
 SBX_KILL_GUEST
   elif [ -n "$main_child" ]; then
     kill -TERM "$main_child" 2>/dev/null || true
@@ -2750,16 +2818,30 @@ _sbx_do_rollback() {
 
   # 3. Parse rollback metadata and restore upper/base/docker via Tier-1 CoW or Tier-2 direct restore.
   local snap_key_id="" target_base_id="" target_docker_digest="" has_base="0" has_delta="0" has_docker="0"
+  local cow_base_id="" cow_kind="" has_cow_meta="0"
   if [ -f "${stage_dir}/rollback-meta.json" ] && command -v python3 >/dev/null 2>&1; then
-    eval "$(python3 - "${stage_dir}/rollback-meta.json" <<'SBX_RB_META' 2>/dev/null || true
-import json, shlex, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-print(f"snap_key_id={shlex.quote(str(d.get('snapKeyId') or ''))}")
+    eval "$(python3 - "${stage_dir}/rollback-meta.json" "$DISK/.snapshots" <<'SBX_RB_META' 2>/dev/null || true
+import json, os, shlex, sys
+rb_path, snaps_dir = sys.argv[1:3]
+d = json.load(open(rb_path, encoding="utf-8"))
+snap_key = str(d.get("snapKeyId") or "")
+print(f"snap_key_id={shlex.quote(snap_key)}")
 print(f"target_base_id={shlex.quote(str(d.get('targetBaseId') or ''))}")
 print(f"target_docker_digest={shlex.quote(str(d.get('dockerDigest') or ''))}")
 print(f"has_base={1 if d.get('hasBase') else 0}")
 print(f"has_delta={1 if d.get('hasDelta') else 0}")
 print(f"has_docker={1 if d.get('hasDocker') else 0}")
+valid_key = bool(snap_key) and not snap_key.startswith(".") and "/" not in snap_key and snap_key not in (".", "..")
+if valid_key:
+    meta_path = os.path.join(snaps_dir, snap_key, "meta.json")
+    if os.path.isfile(meta_path):
+        try:
+            cd = json.load(open(meta_path, encoding="utf-8"))
+            print(f"cow_base_id={shlex.quote(str(cd.get('diskBaseId') or ''))}")
+            print(f"cow_kind={shlex.quote(str(cd.get('kind') or ''))}")
+            print("has_cow_meta=1")
+        except Exception:
+            pass
 SBX_RB_META
 )"
   fi
@@ -2776,15 +2858,7 @@ SBX_RB_META
 
   local tier1_ok=0 rollback_tier="tier2_full"
   local cow_dir="$DISK/.snapshots/${snap_key_id}"
-  if [ -n "$snap_key_id" ] && [ -d "$cow_dir" ] && [ -f "$cow_dir/meta.json" ] && command -v python3 >/dev/null 2>&1; then
-    local cow_base_id="" cow_kind=""
-    eval "$(python3 - "$cow_dir/meta.json" <<'SBX_COW_META' 2>/dev/null || true
-import json, shlex, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-print(f"cow_base_id={shlex.quote(str(d.get('diskBaseId') or ''))}")
-print(f"cow_kind={shlex.quote(str(d.get('kind') or ''))}")
-SBX_COW_META
-)"
+  if [ "$has_cow_meta" = "1" ] && [ -n "$snap_key_id" ] && [ -d "$cow_dir" ]; then
     local tier1_mode=""
     if [ -n "$disk_base_id" ] \
       && [ "$cow_kind" != "base" ] \
