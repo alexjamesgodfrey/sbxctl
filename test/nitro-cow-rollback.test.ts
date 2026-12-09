@@ -1667,4 +1667,49 @@ os.execvp("bash", ["bash", "-c", sys.argv[1]])`,
       }
     },
   )
+
+  test.skipIf(!hasPython)(
+    "PR #68 Thread #8: _sbx_stop_guest_pids & _sbx_stop_async_overlays guard /proc checks and walk descendants of non-child_pid matched targets",
+    () => {
+      const launchBody = readFileSync(LAUNCH_SH, "utf8")
+      expect(launchBody).toContain('if [ -d /proc ] && command -v python3 >/dev/null 2>&1;')
+
+      const dir = mkdtempSync(join(tmpdir(), "sbx-proc-tree-"))
+      try {
+        const fakeProc = join(dir, "proc")
+        const rootDir = join(dir, "sbx-root")
+        mkdirSync(join(fakeProc, "100"), { recursive: true })
+        mkdirSync(join(fakeProc, "200"), { recursive: true })
+        mkdirSync(rootDir, { recursive: true })
+        // PID 100 (containerd-shim): root -> $ROOT, ppid=1
+        symlinkSync(rootDir, join(fakeProc, "100", "root"))
+        writeFileSync(join(fakeProc, "100", "stat"), "100 (containerd-shim) S 1 100 100 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 1\n")
+        // PID 200 (nested container child): root -> "/", cwd -> "/", exe -> "/bin/sleep", ppid=100!
+        symlinkSync("/", join(fakeProc, "200", "root"))
+        symlinkSync("/", join(fakeProc, "200", "cwd"))
+        writeFileSync(join(fakeProc, "200", "stat"), "200 (sleep) S 100 100 100 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 1\n")
+
+        // Extract exact find_targets snippet from _sbx_stop_guest_pids and test with child_pid=0 + fake /proc!
+        const m = launchBody.match(/def find_targets\(\) -> set\[int\]:[\s\S]*?return targets/)
+        expect(m).not.toBeNull()
+        const pyScript = `
+import os, sys
+root_real = os.path.realpath(sys.argv[1])
+fake_proc = sys.argv[2]
+exclude = {1}
+child_pid = 0
+def in_root_tree(p): return p == root_real or p.startswith(root_real + os.sep)
+${m![0].replaceAll('"/proc"', "fake_proc").replaceAll('f"/proc/{', 'f"{fake_proc}/{')}
+found = find_targets()
+assert found == {100, 200}, f"expected both shim (100) and nested child (200) when child_pid=0, got {found}"
+print("ok")
+`
+        const res = spawnSync("python3", ["-c", pyScript, rootDir, fakeProc], { encoding: "utf8" })
+        expect(res.status, `${res.stderr}\n${res.stdout}`).toBe(0)
+        expect(res.stdout.trim()).toBe("ok")
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
 })

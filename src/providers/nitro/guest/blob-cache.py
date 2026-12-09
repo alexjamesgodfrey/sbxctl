@@ -476,6 +476,7 @@ class BlobStore:
         self._pins_gen = 0
         self._pins_flushed_gen = 0
         self._pins_flush_count = 0
+        self._last_pins_error_errno: int | None = None
         self._pins_stop = False
         self._pins_thread: threading.Thread | None = None
         self._shutting_down = False
@@ -598,8 +599,10 @@ class BlobStore:
             finally:
                 os.close(fd)
             os.replace(tmp, self.pins_path)
+            self._last_pins_error_errno = None
             return True
         except OSError as e:
+            self._last_pins_error_errno = e.errno
             log("pins.json save error:", e)
             try:
                 os.unlink(tmp)
@@ -614,14 +617,30 @@ class BlobStore:
             if snap is None:
                 return False
             gen, payload = snap
+            self._last_pins_error_errno = None
             ok = self._write_pins_payload(payload)
             with self._lock:
                 if ok:
                     if gen > self._pins_flushed_gen:
                         self._pins_flushed_gen = gen
                     self._pins_flush_count += 1
+                    self._last_pins_error_errno = None
                 self._pins_cond.notify_all()
             return ok
+
+    def ensure_pins_durable(self, target_gen: int) -> tuple[bool, int | None]:
+        """Synchronously flush pins.json until flushed_gen >= target_gen or return (False, errno)."""
+        if target_gen <= 0:
+            return True, None
+        while True:
+            with self._lock:
+                if self._pins_flushed_gen >= target_gen:
+                    return True, None
+            self._flush_pins_once(min_gen=target_gen)
+            with self._lock:
+                if self._pins_flushed_gen >= target_gen:
+                    return True, None
+                return False, self._last_pins_error_errno
 
     def flush_pins_sync(self) -> int:
         """Synchronously persist all pending pin mutations up to the current generation."""
@@ -860,7 +879,31 @@ class BlobStore:
         with self._lock:
             return self._pin_label_locked(digest)
 
-    def pin(self, key: str, kind: str) -> bool:
+    def _pin_with_state_locked(self, digest: str, kind: str, *, strict_cap: bool = True) -> tuple[bool, int, bool]:
+        kinds = self._pins.get(digest)
+        was_present = bool(kinds and kind in kinds)
+        ok = self._set_pin_locked(digest, kind, strict_cap=strict_cap)
+        return ok, self._pins_gen, bool(ok and not was_present)
+
+    def try_pin_existing(self, key: str, kind: str | None) -> tuple[bool, int, bool]:
+        """Atomically verify blob presence under _lock, touch LRU, and apply optional pin."""
+        digest = digest_for_key(key)
+        dst = self._dst_path(digest)
+        with self._lock:
+            if digest in self._lru:
+                self._lru.move_to_end(digest)
+            else:
+                try:
+                    st = os.stat(dst)
+                except OSError:
+                    return False, 0, False
+                self._lru[digest] = (dst, st.st_size)
+                self._total_bytes += st.st_size
+            if not kind:
+                return True, self._pins_gen, False
+            return self._pin_with_state_locked(digest, kind, strict_cap=True)
+
+    def pin_tracked(self, key: str, kind: str) -> tuple[bool, int, bool]:
         digest = digest_for_key(key)
         with self._lock:
             if digest not in self._lru:
@@ -868,10 +911,13 @@ class BlobStore:
                 try:
                     st = os.stat(dst)
                 except OSError:
-                    return False
+                    return False, 0, False
                 self._lru[digest] = (dst, st.st_size)
                 self._total_bytes += st.st_size
-            return self._set_pin_locked(digest, kind, strict_cap=True)
+            return self._pin_with_state_locked(digest, kind, strict_cap=True)
+
+    def pin(self, key: str, kind: str) -> bool:
+        return self.pin_tracked(key, kind)[0]
 
     def unpin(self, key: str, kind: str | None = None) -> bool:
         digest = digest_for_key(key)
@@ -1052,7 +1098,7 @@ class BlobStore:
     def new_temp_path(self) -> str:
         return os.path.join(self.tmp_dir, f"{os.urandom(16).hex()}.tmp")
 
-    def commit_temp(
+    def commit_temp_tracked(
         self,
         key: str,
         tmp_path: str,
@@ -1061,11 +1107,13 @@ class BlobStore:
         *,
         pin_kind: str | None = None,
         strict_pin_cap: bool = True,
-    ) -> bool:
-        """Atomically publish tmp_path for immutable key. Returns True if already existed."""
+    ) -> tuple[bool, int, bool]:
+        """Atomically publish tmp_path for immutable key. Returns (existed, pins_gen, added_pin)."""
         digest = digest_for_key(key)
         dst = self._dst_path(digest)
         existed = False
+        pin_gen = 0
+        added_pin = False
         with self._lock:
             if reserved > 0:
                 self._reserved_bytes = max(0, self._reserved_bytes - reserved)
@@ -1092,9 +1140,30 @@ class BlobStore:
                     self._lru[digest] = (dst, size)
                     self._total_bytes += size
                     self._last_utime[digest] = time.time()
+            pin_gen = self._pins_gen
             if pin_kind:
-                self._set_pin_locked(digest, pin_kind, strict_cap=strict_pin_cap)
-        return existed
+                _, pin_gen, added_pin = self._pin_with_state_locked(digest, pin_kind, strict_cap=strict_pin_cap)
+        return existed, pin_gen, added_pin
+
+    def commit_temp(
+        self,
+        key: str,
+        tmp_path: str,
+        size: int,
+        reserved: int = 0,
+        *,
+        pin_kind: str | None = None,
+        strict_pin_cap: bool = True,
+    ) -> bool:
+        """Atomically publish tmp_path for immutable key. Returns True if already existed."""
+        return self.commit_temp_tracked(
+            key,
+            tmp_path,
+            size,
+            reserved,
+            pin_kind=pin_kind,
+            strict_pin_cap=strict_pin_cap,
+        )[0]
 
     def _download_peer_to_temp(
         self,
@@ -1993,31 +2062,49 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                 self._send_json(503, {"error": "blob-cache shutting down"})
                 return
 
-            if store.has(key):
+            try:
+                fast_hit, fast_gen, fast_added = store.try_pin_existing(key, pin_kind)
+            except InsufficientStorageError as e:
+                self.close_connection = True
+                self._send_json(507, {"error": str(e)})
+                return
+
+            if fast_hit:
                 try:
                     for _chunk in self._iter_request_body(max_bytes=store.max_bytes):
                         pass
-                    if pin_kind:
-                        store.pin(key, pin_kind)
                 except PayloadTooLargeError as e:
+                    if fast_added and pin_kind:
+                        store.unpin(key, pin_kind)
                     self.close_connection = True
                     self._send_json(413, {"error": str(e)})
                     return
-                except InsufficientStorageError as e:
-                    self.close_connection = True
-                    self._send_json(507, {"error": str(e)})
-                    return
                 except LookupError as e:
+                    if fast_added and pin_kind:
+                        store.unpin(key, pin_kind)
                     self.close_connection = True
                     self._send_json(411, {"error": str(e)})
                     return
                 except ValueError as e:
+                    if fast_added and pin_kind:
+                        store.unpin(key, pin_kind)
                     self.close_connection = True
                     self._send_json(400, {"error": str(e)})
                     return
                 except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+                    if fast_added and pin_kind:
+                        store.unpin(key, pin_kind)
                     self.close_connection = True
                     return
+                if pin_kind == "pending_s3":
+                    durable, err_no = store.ensure_pins_durable(fast_gen)
+                    if not durable:
+                        if fast_added:
+                            store.unpin(key, "pending_s3")
+                        self.close_connection = True
+                        status_code = 507 if err_no == errno.ENOSPC else 500
+                        self._send_json(status_code, {"error": f"failed to persist pending_s3 pin (errno={err_no})"})
+                        return
                 ms = int((time.monotonic() - t0) * 1000)
                 log(f"sbx-timing: phase=cache_put key={key} bytes=0 existed=1 ms={ms}")
                 self._send_json(200, {"cached": True, "existed": True, "pinned": store.pin_label(key)})
@@ -2051,7 +2138,18 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                     return
                 r = reserved
                 reserved = 0
-                existed = store.commit_temp(key, tmp_path, total, reserved=r, pin_kind=pin_kind, strict_pin_cap=True)
+                existed, pin_gen, added_pin = store.commit_temp_tracked(
+                    key, tmp_path, total, reserved=r, pin_kind=pin_kind, strict_pin_cap=True
+                )
+                if pin_kind == "pending_s3":
+                    durable, err_no = store.ensure_pins_durable(pin_gen)
+                    if not durable:
+                        if added_pin:
+                            store.unpin(key, "pending_s3")
+                        self.close_connection = True
+                        status_code = 507 if err_no == errno.ENOSPC else 500
+                        self._send_json(status_code, {"error": f"failed to persist pending_s3 pin (errno={err_no})"})
+                        return
                 ms = int((time.monotonic() - t0) * 1000)
                 log(f"sbx-timing: phase=cache_put key={key} bytes={total} existed={1 if existed else 0} ms={ms}")
                 self._send_json(200, {"cached": True, "existed": existed, "bytes": total, "pinned": store.pin_label(key)})
@@ -2138,13 +2236,21 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                 if not self._verify_auth(f"PIN:{kind}", key, qs):
                     return
                 try:
-                    ok = store.pin(key, kind)
+                    ok, pin_gen, added_pin = store.pin_tracked(key, kind)
                 except InsufficientStorageError as e:
                     self._send_json(507, {"error": str(e)})
                     return
                 if not ok:
                     self._send_json(404, {"error": "not found"})
                     return
+                if kind == "pending_s3":
+                    durable, err_no = store.ensure_pins_durable(pin_gen)
+                    if not durable:
+                        if added_pin:
+                            store.unpin(key, "pending_s3")
+                        status_code = 507 if err_no == errno.ENOSPC else 500
+                        self._send_json(status_code, {"error": f"failed to persist pending_s3 pin (errno={err_no})"})
+                        return
                 self._send_json(200, {"key": key, "pinned": store.pin_label(key)})
                 return
 

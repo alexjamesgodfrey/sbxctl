@@ -1927,6 +1927,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           nodeProxyByNode,
           snapshotProxyByNode,
           blobCacheByNode,
+          clusterFetchNodes: clusterFetch.nodes,
           clusterFetchPods: clusterFetch.pods,
           sharedProxyInfo,
           useSharedSnapshotProxy,
@@ -1960,6 +1961,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       reportedBlobs,
       scheduleReq,
       decision,
+      clusterFetchNodes,
       clusterFetchPods,
       sharedProxyInfo,
       useSharedSnapshotProxy,
@@ -1983,13 +1985,42 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           let peer: ProxyPodInfo | null = null
           if (sched?.findPeerBlobHost) {
             peer = await sched.findPeerBlobHost(clusterKey, key, targetNodeName, config.app)
-          }
-          if (!peer && clusterFetchPods !== null) {
+          } else if (clusterFetchPods !== null) {
             const normalizedKey = key.replace(/^\/+/, "")
             const activeBlobCaches = Object.keys(blobCacheByNode).length ? blobCacheByNode : sharedProxies.getLastBlobCacheByNode()
+            const nodesByName = new Map<string, KubeObject>()
+            for (const n of clusterFetchNodes ?? []) {
+              const nm = String(n?.metadata?.name ?? "")
+              if (nm) nodesByName.set(nm, n)
+            }
+            const zoneOf = (node?: KubeObject): string | undefined => {
+              const z =
+                node?.metadata?.labels?.["topology.kubernetes.io/zone"] ??
+                node?.metadata?.labels?.["failure-domain.beta.kubernetes.io/zone"]
+              return typeof z === "string" && z ? z : undefined
+            }
+            const targetZone = targetNodeName ? zoneOf(nodesByName.get(targetNodeName)) : undefined
+            const isPeerNodeEligible = (nodeName: string): boolean => {
+              if (targetNodeName && nodeName === targetNodeName) return false
+              const node = nodesByName.get(nodeName)
+              if (nodesByName.size > 0 && !node) return false
+              if (node) {
+                if (node.metadata?.deletionTimestamp || node.spec?.unschedulable === true) return false
+                const conds = node.status?.conditions as ReadonlyArray<KubeObject> | undefined
+                if (
+                  Array.isArray(conds) &&
+                  conds.length > 0 &&
+                  !conds.some((c) => c?.type === "Ready" && c?.status === "True")
+                ) {
+                  return false
+                }
+              }
+              if (targetZone !== undefined && zoneOf(node) !== targetZone) return false
+              return true
+            }
             const candidateNodes: string[] = []
             for (const [nodeName, cachePod] of Object.entries(activeBlobCaches)) {
-              if (targetNodeName && nodeName === targetNodeName) continue
+              if (!isPeerNodeEligible(nodeName)) continue
               if (!cachePod.ready || !cachePod.podIp) continue
               const hasBlob = clusterFetchPods.some((pObj) => {
                 if (pObj.spec?.nodeName !== nodeName) return false
