@@ -505,3 +505,11 @@ what exe.dev lacks under `with --provider exe`. Take the `[exe]` section out: `s
 | Model requests | your model proxy's log (model host) |
 | AWS edge | Modal dashboard → app `sbx` → the Sandbox `sbx-NAME` → container `edge` |
 | Sandboxes | `sbx ls`, `sbx tui`; Modal dashboard → P's Modal workspace / environment / app `sbx` |
+
+## Benchmarks
+
+Latency, concurrency, and storage benchmarks live in [bench/README.md](bench/README.md) with two separated runners:
+
+- `bun run bench:loopback` — offline loopback harness for the Nitro control plane, scheduler, shared daemons, peak-50 concurrency, and CoW rollback (no cloud credentials needed).
+- `bun run bench:actual -- --profile <P>` — live CLI benchmarks against any configured profile (with `--warm` support and automatic cleanup).
+- `bun run bench:compare -- <baseline.json> <candidate.json>` — compares two saved JSON reports.
