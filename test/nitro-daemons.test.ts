@@ -2601,7 +2601,7 @@ with tempfile.TemporaryDirectory() as d:
     fp2 = np.pem_fingerprint(c2_pem)
     orig_openssl = np.run_openssl
     def slow_openssl(*args, stdin=None):
-        time.sleep(0.12)
+        time.sleep(0.25)
         return orig_openssl(*args, stdin=stdin)
     np.run_openssl = slow_openssl
     try:
@@ -2617,8 +2617,8 @@ with tempfile.TemporaryDirectory() as d:
         th1.start(); th2.start(); th1.join(timeout=5.0); th2.join(timeout=5.0)
         elapsed = time.monotonic() - t0
         assert not errs, f"concurrent mint errors: {errs}"
-        # Serialized 2x2x0.12 = 0.48s+; concurrent <= ~0.35s
-        assert elapsed < 0.43, f"mints appeared serialized: elapsed={elapsed:.3f}s"
+        # Serialized 2x2x0.25 = 1.00s+; concurrent ~0.50s + openssl
+        assert elapsed < 0.85, f"mints appeared serialized: elapsed={elapsed:.3f}s"
     finally:
         np.run_openssl = orig_openssl
 
