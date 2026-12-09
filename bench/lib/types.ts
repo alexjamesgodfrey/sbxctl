@@ -76,7 +76,7 @@ export interface ComparisonRow {
   readonly throughputDeltaPct?: number
   readonly baselinePassed: boolean
   readonly candidatePassed: boolean
-  readonly status: "faster" | "same" | "slower" | "added" | "removed"
+  readonly status: "faster" | "same" | "slower" | "added" | "removed" | "fixed"
 }
 
 export interface LoopbackRunContext {

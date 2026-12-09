@@ -24,7 +24,11 @@ export const snapshotRestoreSuite: ActualSuite = {
     try {
       ctx.log(`[actual:snapshot-restore] creating ${primary}...`)
       await runSbxJson(ctx, ["up", primary, ...extraUp], { timeoutMs: 600_000 })
-      const seedRes = await runSbx(ctx, ["run", primary, "--", "sh", "-c", "echo initial-state > /tmp/sbx-bench-state"], { timeoutMs: 60_000 })
+      const seedRes = await runSbx(
+        ctx,
+        ["run", primary, "--", "sh", "-c", 'echo initial-state > "${HOME:-/root}/.sbx-bench-state"'],
+        { timeoutMs: 60_000 },
+      )
       if (seedRes.code !== 0) throw new Error(`seed state failed: ${seedRes.stderr.trim()}`)
 
       ctx.log(`[actual:snapshot-restore] taking live snapshot of ${primary}...`)
@@ -72,13 +76,35 @@ export const snapshotRestoreSuite: ActualSuite = {
     for (let i = 0; i < ctx.iterations; i++) {
       ctx.log(`[actual:snapshot-restore] restore-in-place ${i + 1}/${ctx.iterations}...`)
       try {
-        const mutate = await runSbx(ctx, ["run", primary, "--", "sh", "-c", "echo mutated > /tmp/sbx-bench-state && touch /tmp/sbx-bench-dirty"], { timeoutMs: 60_000 })
+        const mutate = await runSbx(
+          ctx,
+          [
+            "run",
+            primary,
+            "--",
+            "sh",
+            "-c",
+            'echo mutated > "${HOME:-/root}/.sbx-bench-state" && touch "${HOME:-/root}/.sbx-bench-dirty"',
+          ],
+          { timeoutMs: 60_000 },
+        )
         if (mutate.code !== 0) throw new Error(`mutate failed: ${mutate.stderr.trim()}`)
 
         const rb = await runSbxJson(ctx, ["restore", primary, snapshotId, "--json"], { timeoutMs: 300_000 })
         rbTimes.push(rb.result.durationMs)
 
-        const verify = await runSbx(ctx, ["run", primary, "--", "sh", "-c", "cat /tmp/sbx-bench-state && test ! -e /tmp/sbx-bench-dirty"], { timeoutMs: 60_000 })
+        const verify = await runSbx(
+          ctx,
+          [
+            "run",
+            primary,
+            "--",
+            "sh",
+            "-c",
+            'cat "${HOME:-/root}/.sbx-bench-state" && test ! -e "${HOME:-/root}/.sbx-bench-dirty"',
+          ],
+          { timeoutMs: 60_000 },
+        )
         if (verify.code !== 0 || (!ctx.dryRun && verify.stdout.trim() !== "initial-state")) {
           throw new Error(`state not restored cleanly: stdout=${verify.stdout.trim()}`)
         }
@@ -107,7 +133,11 @@ export const snapshotRestoreSuite: ActualSuite = {
     try {
       const fk = await runSbxJson(ctx, ["up", forked, "--snapshot", snapshotId, ...extraUp], { timeoutMs: 600_000 })
       forkMs = fk.result.durationMs
-      const check = await runSbx(ctx, ["run", forked, "--", "cat", "/tmp/sbx-bench-state"], { timeoutMs: 60_000 })
+      const check = await runSbx(
+        ctx,
+        ["run", forked, "--", "sh", "-c", 'cat "${HOME:-/root}/.sbx-bench-state"'],
+        { timeoutMs: 60_000 },
+      )
       if (check.code !== 0 || (!ctx.dryRun && check.stdout.trim() !== "initial-state")) {
         throw new Error(`forked state mismatch: ${check.stdout.trim()}`)
       }
