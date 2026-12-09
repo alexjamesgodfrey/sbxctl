@@ -8,6 +8,7 @@ import { createServer, type Socket } from "node:net"
 import { join } from "node:path"
 import { run, sleep, STATE_DIR, type RunResult } from "../../core/host.ts"
 import { SbxError } from "../../core/provider.ts"
+import type { AgentClient, SharedProxyClient } from "./agent-client.ts"
 
 /**
  * Where the sandboxes run. Only `region` has no default: everything else is the name the
@@ -211,6 +212,10 @@ export interface NitroTransport {
   readonly execWs?: NitroExecWs
   /** Optional direct Kubernetes WebSocket port-forward transport (used by defaultNitroTransport). */
   readonly portForwardWs?: NitroPortForwardWs
+  /** Optional injected SharedProxyClient (for deterministic tests). */
+  readonly sharedProxyClient?: SharedProxyClient
+  /** Optional injected AgentClient (for deterministic tests). */
+  readonly agentClient?: AgentClient
 }
 
 const nitroFetch: NitroFetch = (url, init = {}) => {
@@ -824,3 +829,7 @@ export const shortMessage = (cause: unknown) => (cause instanceof Error ? cause.
 
 /** Label tying reserved nodes/standby pods and keyed sandboxes to a reservation pool (`--key` / `--reserve-key`). */
 export const RESERVATION_KEY = "sbxctl.dev/reservation-key"
+/** Annotation holding the per-pod random nonce used to derive `SBX_AGENT_TOKEN_HASH` / bearer token. */
+export const AGENT_NONCE_ANN = "sbxctl.dev/agent-nonce"
+/** Annotation marking pods that use shared cluster `snapshot-proxy` / `node-proxy` DaemonSets. */
+export const SHARED_PROXY_ANN = "sbxctl.dev/shared-proxy"

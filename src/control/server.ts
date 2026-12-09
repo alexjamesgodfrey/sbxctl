@@ -27,6 +27,7 @@ import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import type { Identity, SignIn } from "../core/auth.ts"
 import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
+import type { DirectTunnel } from "../core/provider.ts"
 import { selfCommand } from "../core/self.ts"
 import { getInProcessNitroScheduler, setInProcessNitroScheduler, startNitroSchedulerServer } from "../providers/nitro/scheduler.ts"
 import { checkedPerson, WAKE_FOR, WAKE_UNOWNED, type PersonInfo } from "../core/served.ts"
@@ -126,7 +127,70 @@ interface Caller {
   readonly team?: TeamSections
 }
 
-interface Carry {
+const MAX_PREOPEN_BUFFER_BYTES = 2 * 1024 * 1024
+
+interface BufferedDirectTunnel {
+  readonly tunnel: DirectTunnel
+  attach: (onData: (chunk: Uint8Array) => void, onClose: () => void) => void
+  close: () => void
+}
+
+const bufferDirectTunnel = (tunnel: DirectTunnel): BufferedDirectTunnel => {
+  const pending: Uint8Array[] = []
+  let pendingBytes = 0
+  let closed = false
+  let dataCb: ((chunk: Uint8Array) => void) | undefined
+  let closeCb: (() => void) | undefined
+  tunnel.onData((chunk) => {
+    if (closed) return
+    if (dataCb) {
+      dataCb(chunk)
+      return
+    }
+    pendingBytes += chunk.byteLength
+    if (pendingBytes > MAX_PREOPEN_BUFFER_BYTES) {
+      closed = true
+      pending.length = 0
+      pendingBytes = 0
+      try {
+        tunnel.close()
+      } catch {
+        // Already closed.
+      }
+      return
+    }
+    pending.push(chunk)
+  })
+  tunnel.onClose(() => {
+    closed = true
+    closeCb?.()
+  })
+  return {
+    tunnel,
+    attach(onData, onClose) {
+      dataCb = onData
+      closeCb = onClose
+      while (pending.length > 0) onData(pending.shift()!)
+      pendingBytes = 0
+      if (closed) onClose()
+    },
+    close() {
+      closed = true
+      pending.length = 0
+      pendingBytes = 0
+      dataCb = undefined
+      closeCb = undefined
+      try {
+        tunnel.close()
+      } catch {
+        // Already closed.
+      }
+    },
+  }
+}
+
+interface ProxyCarry {
+  readonly kind: "proxy"
   readonly token: string
   /** Where this machine reaches the sandbox's port, for as long as `child` lives. */
   readonly target: string
@@ -136,6 +200,17 @@ interface Carry {
   connections: number
   idle?: ReturnType<typeof setTimeout>
 }
+
+interface DirectCarry {
+  readonly kind: "direct"
+  readonly token: string
+  preopened: BufferedDirectTunnel | null
+  readonly openTunnel: () => Promise<DirectTunnel | null>
+  connections: number
+  idle?: ReturnType<typeof setTimeout>
+}
+
+type Carry = ProxyCarry | DirectCarry
 
 /** The rows of the table, by what a control plane does with each. */
 const row = (argv: ReadonlyArray<string>): CommandInfo | undefined => {
@@ -309,7 +384,12 @@ export const serve = (options: ServeOptions) => {
     if (!carry) return
     carries.delete(id)
     if (carry.idle) clearTimeout(carry.idle)
-    carry.child.kill()
+    if (carry.kind === "proxy") {
+      carry.child.kill()
+    } else {
+      carry.preopened?.close()
+      carry.preopened = null
+    }
   }
 
   interface CallerOpts {
@@ -684,10 +764,25 @@ export const serve = (options: ServeOptions) => {
     const port = Number(body.port)
     if (!instance || !Number.isInteger(port) || port < 1 || port > 65535) throw new Refused(400, 'a way in is asked for with { "instance": ID, "port": N }')
     const provFlag = providerOf(who, body.provider)
+    const requestedProvider = typeof body.provider === "string" && body.provider ? body.provider : undefined
     if (inProcess) {
-      await inProcess.findInstance(who, instance, typeof body.provider === "string" ? body.provider : undefined).catch((cause) => {
+      await inProcess.findInstance(who, instance, requestedProvider).catch((cause) => {
         throw new Refused(404, text(cause))
       })
+      const direct = await inProcess.openDirectTunnel(who, instance, port, requestedProvider)
+      if (direct) {
+        const id = randomBytes(18).toString("base64url")
+        const carry: DirectCarry = {
+          kind: "direct",
+          token: randomBytes(32).toString("base64url"),
+          preopened: bufferDirectTunnel(direct.first),
+          openTunnel: direct.openTunnel,
+          connections: 0,
+        }
+        carry.idle = setTimeout(() => dropCarry(id), CARRY_IDLE_MS)
+        carries.set(id, carry)
+        return { carry: `/v1/carry/${id}`, token: carry.token }
+      }
     }
     // Who connects is this process's to say: what the sandbox hears of it, a client can't make up.
     let from = ""
@@ -718,7 +813,7 @@ export const serve = (options: ServeOptions) => {
     }
     if (!made.held) return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}) }
     const id = randomBytes(18).toString("base64url")
-    const carry: Carry = { token: randomBytes(32).toString("base64url"), target: made.url, targetToken: made.token, header: made.header ?? "Authorization", child, connections: 0 }
+    const carry: ProxyCarry = { kind: "proxy", token: randomBytes(32).toString("base64url"), target: made.url, targetToken: made.token, header: made.header ?? "Authorization", child, connections: 0 }
     carry.idle = setTimeout(() => dropCarry(id), CARRY_IDLE_MS)
     carries.set(id, carry)
     void child.exited.then(() => dropCarry(id))
@@ -1007,7 +1102,23 @@ export const serve = (options: ServeOptions) => {
     return json({ error: `there is nothing at POST ${path}: see GET /v1` }, 404)
   }
 
-  const server = Bun.serve<{ readonly id: string; upstream?: WebSocket; waiting?: Array<string | Uint8Array | ArrayBuffer> }, never>({
+  const toTunnelBytes = (message: string | Uint8Array | ArrayBuffer): Uint8Array => {
+    if (typeof message === "string") return Buffer.from(message, "utf8")
+    if (message instanceof ArrayBuffer) return new Uint8Array(message)
+    return new Uint8Array(message.buffer, message.byteOffset, message.byteLength)
+  }
+
+  const server = Bun.serve<
+    {
+      readonly id: string
+      upstream?: WebSocket
+      directTunnel?: DirectTunnel
+      directClosed?: boolean
+      waiting?: Array<string | Uint8Array | ArrayBuffer>
+      waitingBytes?: number
+    },
+    never
+  >({
     hostname: options.host,
     port: options.port,
     idleTimeout: 255,
@@ -1026,6 +1137,53 @@ export const serve = (options: ServeOptions) => {
         if (!carry) return socket.close(1011, "gone")
         if (carry.idle) clearTimeout(carry.idle)
         carry.connections++
+        if (carry.kind === "direct") {
+          if (carry.preopened) {
+            const pre = carry.preopened
+            carry.preopened = null
+            socket.data.directTunnel = pre.tunnel
+            pre.attach(
+              (chunk) => {
+                if (!socket.data.directClosed) void socket.send(chunk)
+              },
+              () => {
+                if (!socket.data.directClosed) socket.close()
+              },
+            )
+            return
+          }
+          socket.data.waiting = []
+          socket.data.waitingBytes = 0
+          void carry
+            .openTunnel()
+            .then((tunnel) => {
+              const queued = socket.data.waiting ?? []
+              delete socket.data.waiting
+              socket.data.waitingBytes = 0
+              if (socket.data.directClosed) {
+                tunnel?.close()
+                return
+              }
+              if (!tunnel) {
+                socket.close(1011, "the sandbox's port did not answer")
+                return
+              }
+              socket.data.directTunnel = tunnel
+              for (const message of queued) tunnel.send(toTunnelBytes(message))
+              tunnel.onData((chunk) => {
+                if (!socket.data.directClosed) void socket.send(chunk)
+              })
+              tunnel.onClose(() => {
+                if (!socket.data.directClosed) socket.close()
+              })
+            })
+            .catch(() => {
+              delete socket.data.waiting
+              socket.data.waitingBytes = 0
+              if (!socket.data.directClosed) socket.close(1011, "the sandbox's port did not answer")
+            })
+          return
+        }
         socket.data.waiting = []
         const upstream = new WebSocket(carry.target.replace(/^http/, "ws"), { headers: { [carry.header]: `Bearer ${carry.targetToken}` } } as unknown as string[])
         upstream.binaryType = "arraybuffer"
@@ -1039,11 +1197,33 @@ export const serve = (options: ServeOptions) => {
         upstream.onerror = () => socket.close(1011, "the sandbox's port did not answer")
       },
       message(socket, message) {
-        const upstream = socket.data.upstream
-        if (socket.data.waiting) socket.data.waiting.push(typeof message === "string" ? message : new Uint8Array(message))
-        else upstream?.send(message)
+        if (socket.data.waiting) {
+          const item = typeof message === "string" ? message : new Uint8Array(message)
+          const itemBytes = typeof item === "string" ? Buffer.byteLength(item, "utf8") : item.byteLength
+          const nextBytes = (socket.data.waitingBytes ?? 0) + itemBytes
+          if (nextBytes > MAX_PREOPEN_BUFFER_BYTES) {
+            delete socket.data.waiting
+            socket.data.waitingBytes = 0
+            socket.close(1009, "buffered frame limit exceeded")
+            return
+          }
+          socket.data.waitingBytes = nextBytes
+          socket.data.waiting.push(item)
+        } else if (socket.data.directTunnel) {
+          socket.data.directTunnel.send(toTunnelBytes(message))
+        } else {
+          socket.data.upstream?.send(message)
+        }
       },
       close(socket) {
+        socket.data.directClosed = true
+        delete socket.data.waiting
+        socket.data.waitingBytes = 0
+        try {
+          socket.data.directTunnel?.close()
+        } catch {
+          // Already closed.
+        }
         try {
           socket.data.upstream?.close()
         } catch {
