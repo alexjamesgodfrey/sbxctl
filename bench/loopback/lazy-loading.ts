@@ -1215,23 +1215,8 @@ export async function runLazyLoadingSuiteInternal(
     }
     await s3.setDelays({ rttMs: 25, bwMBps: 250, peerRttMs: 1 })
 
-    // 3. Mount-to-$READY comparison (Eager .tar.zst vs Lazy Warm / 1ms Peer / 25ms Cold S3)
-    const eagerSamples: number[] = []
-    let eagerDiskBytes = 0
-    const eagerIters = isFull ? 2 : 2
-    for (let i = 0; i < eagerIters; i++) {
-      const sDir = join(work, `eager-${i}`)
-      const eg = await mountEagerTarSandbox({
-        scope,
-        sandboxDir: sDir,
-        baseTarUrl: `${s3.s3Url}/${bucket}/snapshots/base.tar.zst`,
-        ovlTarUrl: `${s3.s3Url}/${bucket}/overlays/ovl.tar.zst`,
-      })
-      eagerSamples.push(eg.mountMs)
-      eagerDiskBytes = eg.diskBytes
-      rmSync(sDir, { recursive: true, force: true })
-    }
-
+    // 3-6 (Lazy): Run all lazy benchmarks BEFORE eager tar unpack+rmSync so synchronous multi-GiB tree
+    // creation/deletion does not pollute ext4 journal flush timings during lazy mounts.
     const warmSamples: number[] = []
     const peerSamples: number[] = []
     const coldSamples: number[] = []
@@ -1344,7 +1329,6 @@ export async function runLazyLoadingSuiteInternal(
       await unmountLazySandbox(cp.sandbox)
     }
 
-    const eagerMed = summarizeLatencies(eagerSamples).p50Ms
     const warmStats = summarizeLatencies(warmSamples)
     const peerStats = summarizeLatencies(peerSamples)
     const coldStats = summarizeLatencies(coldSamples)
@@ -1356,7 +1340,6 @@ export async function runLazyLoadingSuiteInternal(
     const largeBaseHint = largeBasePack ? Math.max(16384, largeBasePack.tocSizeBytes + 4096) : undefined
     const largeOvlHint = largeOvlPack ? Math.max(16384, largeOvlPack.tocSizeBytes + 4096) : undefined
     if (isFull) {
-      // Run lazy 2GB+500M warm/peer/cold BEFORE eager-2g so synchronous 2.5 GiB rmSync does not skew large2gWarmMs.
       const w2Dir = join(work, "m2g-warm")
       const standbyW2 = await startStandbyNydusDaemon(scope, w2Dir, nydusdBin)
       const w2 = await mountLazySandbox({
@@ -1418,50 +1401,18 @@ export async function runLazyLoadingSuiteInternal(
       })
       largeColdS3Ms = c2.mountMs
       await unmountLazySandbox(c2.sandbox)
-
-      const eg2Dir = join(work, "eager-2g")
-      const eg2 = await mountEagerTarSandbox({
-        scope,
-        sandboxDir: eg2Dir,
-        baseTarUrl: `${s3.s3Url}/${bucket}/snapshots/base2g.tar.zst`,
-        ovlTarUrl: `${s3.s3Url}/${bucket}/overlays/ovl500m.tar.zst`,
-      })
-      largeEagerMs = eg2.mountMs
-      rmSync(eg2Dir, { recursive: true, force: true })
     }
 
-    results.push({
-      id: "lazy.mount-to-ready",
-      suite: "lazy-loading",
-      mode: "loopback",
-      description: "Mount-to-$READY (Eager .tar.zst vs Lazy Warm NVMe / 1ms Peer / 25ms Cold S3)",
-      wallMs: coldStats.p50Ms,
-      latency: warmStats,
-      metrics: {
-        eagerMs: eagerMed,
-        warmP50Ms: warmStats.p50Ms,
-        peerP50Ms: peerStats.p50Ms,
-        coldS3P50Ms: coldStats.p50Ms,
-        coldPodS3Ms,
-        speedupWarmX: Math.round((eagerMed / Math.max(0.1, warmStats.p50Ms)) * 10) / 10,
-        speedupColdX: Math.round((eagerMed / Math.max(0.1, coldStats.p50Ms)) * 10) / 10,
-        tocRtts: maxTocRtts,
-        preReadyS3KiB: Math.round((coldPreReadyBytes / 1024) * 10) / 10,
-        eagerDiskMiB: Math.round((eagerDiskBytes / MiB) * 10) / 10,
-        lazyDiskKiB: Math.round((lazyDiskBytes / 1024) * 10) / 10,
-        ...(isFull
-          ? {
-              large2gEagerMs: Math.round(largeEagerMs * 10) / 10,
-              large2gWarmMs: Math.round(largeWarmMs * 10) / 10,
-              large2gPeerMs: Math.round(largePeerMs * 10) / 10,
-              large2gColdS3Ms: Math.round(largeColdS3Ms * 10) / 10,
-            }
-          : {}),
-      },
-      passed: maxTocRtts === 1 && warmStats.p50Ms < eagerMed && coldStats.p50Ms < eagerMed,
-    })
-
     // 4. First-touch coding-agent workload on cold mount (walk tree + read 20 scattered files + copy-up write)
+    let agentTopEntriesLen = 0
+    let agentMountMs = 0
+    let agentWorkMs = 0
+    let agentTotalReadBytes = 0
+    let agentSt = { bytesServed: 0, rangeGets: 0, fullGets: 0 }
+    let agentFetchedPct = 0
+    let largeWorkMs = 0
+    let largeFetchedPct = 0
+    let largeS3MiB = 0
     {
       const bcAgent = await startBlobCacheDaemon(scope, work, "bc-agent", {
         cache_dir: join(work, "cache-agent"),
@@ -1481,26 +1432,26 @@ export async function runLazyLoadingSuiteInternal(
         ovlTocHintBytes: ovlHint,
         standby: standbyAgent,
       })
+      agentMountMs = mountMs
       const tWalk = performance.now()
       const topEntries = await readdir(join(sandbox.merged, "srv"))
+      agentTopEntriesLen = topEntries.length
       let totalReadBytes = 0
       for (const sf of baseFix.sampleFiles.slice(0, 20)) {
         const data = await readFile(join(sandbox.merged, sf))
         totalReadBytes += data.length
       }
+      agentTotalReadBytes = totalReadBytes
       // Verify whiteout & opaque dir semantics still hold under live merged OverlayFS
       const fresh = await readFile(join(sandbox.merged, "srv", "replaced", "fresh.txt"), "utf8")
       if (fresh !== "fresh-overlay-file\n") throw new Error("unexpected overlay opaque dir content")
       await writeFile(join(sandbox.merged, baseFix.sampleFiles[0]!), "// agent edit copy-up\n")
-      const workMs = performance.now() - tWalk
-      const st = await s3.getStats()
+      agentWorkMs = performance.now() - tWalk
+      agentSt = await s3.getStats()
       const totalImageBytes = baseFix.totalBytes + ovlFix.totalBytes
-      const fetchedPct = Math.round((st.bytesServed / totalImageBytes) * 10000) / 100
+      agentFetchedPct = Math.round((agentSt.bytesServed / totalImageBytes) * 10000) / 100
       await unmountLazySandbox(sandbox)
 
-      let largeWorkMs = 0
-      let largeFetchedPct = 0
-      let largeS3MiB = 0
       if (isFull && largeBaseSampleFiles.length > 0) {
         const bcAgent2g = await startBlobCacheDaemon(scope, work, "bc-agent-2g", {
           cache_dir: join(work, "cache-agent-2g"),
@@ -1533,64 +1484,32 @@ export async function runLazyLoadingSuiteInternal(
         largeS3MiB = Math.round((st2.bytesServed / MiB) * 100) / 100
         await unmountLazySandbox(m2g.sandbox)
       }
-
-      results.push({
-        id: "lazy.agent-first-touch",
-        suite: "lazy-loading",
-        mode: "loopback",
-        description: `Cold mount + tree walk (${topEntries.length} dirs) + 20 reads + copy-up edit`,
-        wallMs: Math.round((mountMs + workMs) * 100) / 100,
-        metrics: {
-          mountMs: Math.round(mountMs * 10) / 10,
-          workloadMs: Math.round(workMs * 10) / 10,
-          filesRead: 20,
-          readKiB: Math.round((totalReadBytes / 1024) * 10) / 10,
-          s3BytesMiB: Math.round((st.bytesServed / MiB) * 100) / 100,
-          s3RangeGets: st.rangeGets,
-          fetchedPct,
-          ...(isFull
-            ? {
-                large2gWorkloadMs: largeWorkMs,
-                large2gS3MiB: largeS3MiB,
-                large2gFetchedPct: largeFetchedPct,
-              }
-            : {}),
-        },
-        passed: st.fullGets === 0 && fetchedPct < 10,
-      })
     }
 
     // 5. Import-heavy 500-file workload (cold mount + stat/read 500 modules vs warm repeat vs eager)
-    {
-      const runImportPass = async (rootDir: string, paths: ReadonlyArray<string>): Promise<number> => {
-        const t0 = performance.now()
-        const BATCH = 32
-        for (let i = 0; i < paths.length; i += BATCH) {
-          const slice = paths.slice(i, i + BATCH)
-          await Promise.all(
-            slice.map(async (rel) => {
-              const p = join(rootDir, rel)
-              await stat(p)
-              await readFile(p)
-            }),
-          )
-        }
-        return performance.now() - t0
+    const runImportPass = async (rootDir: string, paths: ReadonlyArray<string>): Promise<number> => {
+      const t0 = performance.now()
+      const BATCH = 32
+      for (let i = 0; i < paths.length; i += BATCH) {
+        const slice = paths.slice(i, i + BATCH)
+        await Promise.all(
+          slice.map(async (rel) => {
+            const p = join(rootDir, rel)
+            await stat(p)
+            await readFile(p)
+          }),
+        )
       }
+      return performance.now() - t0
+    }
 
-      const eagerImpDir = join(work, "imp-eager")
-      const eagerImp = await mountEagerTarSandbox({
-        scope,
-        sandboxDir: eagerImpDir,
-        baseTarUrl: `${s3.s3Url}/${bucket}/snapshots/base.tar.zst`,
-        ovlTarUrl: `${s3.s3Url}/${bucket}/overlays/ovl.tar.zst`,
-        keepMounted: true,
-      })
-      const eagerImportReadMs = await runImportPass(eagerImp.mergedDir, baseFix.importFiles)
-      const eagerMountPlusImportMs = Math.round((eagerImp.mountMs + eagerImportReadMs) * 100) / 100
-      await unmountPathsAndPids([eagerImp.mergedDir], [])
-      rmSync(eagerImpDir, { recursive: true, force: true })
-
+    let impMountMs = 0
+    let coldImportMs = 0
+    let warmImportMs = 0
+    let stCold = { bytesServed: 0, rangeGets: 0, fullGets: 0 }
+    let stWarm = { bytesServed: 0, rangeGets: 0, fullGets: 0 }
+    let coldAllocDiskKiB = 0
+    {
       const impBcDir = join(work, "cache-import")
       const bcImp = await startBlobCacheDaemon(scope, work, "bc-import", {
         cache_dir: impBcDir,
@@ -1600,7 +1519,7 @@ export async function runLazyLoadingSuiteInternal(
       await s3.resetStats()
       const impDir = join(work, "m-import-cold")
       const standbyImp = await startStandbyNydusDaemon(scope, impDir, nydusdBin)
-      const { sandbox: impSbx, mountMs: impMountMs } = await mountLazySandbox({
+      const { sandbox: impSbx, mountMs: impM } = await mountLazySandbox({
         scope,
         nydusdBin,
         sandboxDir: impDir,
@@ -1610,39 +1529,22 @@ export async function runLazyLoadingSuiteInternal(
         ovlTocHintBytes: ovlHint,
         standby: standbyImp,
       })
-      const coldImportMs = await runImportPass(impSbx.merged, baseFix.importFiles)
-      const stCold = await s3.getStats()
-      const coldAllocDiskKiB = Math.round(((await measureDirBytes(impSbx.cacheRoot)) / 1024) * 10) / 10
+      impMountMs = impM
+      coldImportMs = await runImportPass(impSbx.merged, baseFix.importFiles)
+      stCold = await s3.getStats()
+      coldAllocDiskKiB = Math.round(((await measureDirBytes(impSbx.cacheRoot)) / 1024) * 10) / 10
 
       await s3.resetStats()
-      const warmImportMs = await runImportPass(impSbx.merged, baseFix.importFiles)
-      const stWarm = await s3.getStats()
+      warmImportMs = await runImportPass(impSbx.merged, baseFix.importFiles)
+      stWarm = await s3.getStats()
       await unmountLazySandbox(impSbx)
-
-      results.push({
-        id: "lazy.import-workload",
-        suite: "lazy-loading",
-        mode: "loopback",
-        description: `Import-heavy ${baseFix.importFiles.length}-file stat+read workload (cold Nydus FUSE -> warm repeat vs eager)`,
-        wallMs: Math.round((impMountMs + coldImportMs) * 100) / 100,
-        metrics: {
-          fileCount: baseFix.importFiles.length,
-          coldMountMs: Math.round(impMountMs * 10) / 10,
-          coldImportMs: Math.round(coldImportMs * 10) / 10,
-          coldMountPlusImportMs: Math.round((impMountMs + coldImportMs) * 10) / 10,
-          warmImportMs: Math.round(warmImportMs * 10) / 10,
-          eagerImportMs: Math.round(eagerImportReadMs * 10) / 10,
-          eagerMountPlusImportMs,
-          coldS3MiB: Math.round((stCold.bytesServed / MiB) * 100) / 100,
-          coldRangeGets: stCold.rangeGets,
-          warmS3Gets: stWarm.rangeGets + stWarm.fullGets,
-          coldAllocDiskKiB,
-        },
-        passed: baseFix.importFiles.length === 500 && stCold.fullGets === 0 && stWarm.rangeGets === 0 && stWarm.fullGets === 0,
-      })
     }
 
     // 6. N-way (50 in --full) concurrent cold burst sharing 1 cold blob-cache + 25ms S3
+    let burstWallMs = 0
+    let burstLat = summarizeLatencies([], burstN)
+    let burstSt = { bytesServed: 0, rangeGets: 0, fullGets: 0 }
+    let avgPerSandboxKiB = 0
     {
       const burstBcDir = join(work, "cache-burst")
       const bcBurst = await startBlobCacheDaemon(scope, work, "bc-burst", {
@@ -1662,7 +1564,6 @@ export async function runLazyLoadingSuiteInternal(
       const tBurst = performance.now()
       const mounted: MountedSandbox[] = []
       const latSamples: number[] = []
-      let burstWallMs = 0
       let totalPerSbxDiskBytes = 0
       const sampleCount = Math.min(5, burstN)
       try {
@@ -1692,32 +1593,152 @@ export async function runLazyLoadingSuiteInternal(
       } finally {
         await Promise.all(mounted.map((s) => unmountLazySandbox(s)))
       }
-      const st = await s3.getStats()
-      const lat = summarizeLatencies(latSamples, burstN)
-      const avgPerSandboxKiB = Math.round(((totalPerSbxDiskBytes / Math.max(1, sampleCount)) / 1024) * 10) / 10
+      burstSt = await s3.getStats()
+      burstLat = summarizeLatencies(latSamples, burstN)
+      avgPerSandboxKiB = Math.round(((totalPerSbxDiskBytes / Math.max(1, sampleCount)) / 1024) * 10) / 10
+    }
 
-      results.push({
+    // Eager baselines run last so tar unpack + recursive deletion do not contend with lazy mount/read timings.
+    const eagerSamples: number[] = []
+    let eagerDiskBytes = 0
+    const eagerIters = 2
+    for (let i = 0; i < eagerIters; i++) {
+      const sDir = join(work, `eager-${i}`)
+      const eg = await mountEagerTarSandbox({
+        scope,
+        sandboxDir: sDir,
+        baseTarUrl: `${s3.s3Url}/${bucket}/snapshots/base.tar.zst`,
+        ovlTarUrl: `${s3.s3Url}/${bucket}/overlays/ovl.tar.zst`,
+      })
+      eagerSamples.push(eg.mountMs)
+      eagerDiskBytes = eg.diskBytes
+      rmSync(sDir, { recursive: true, force: true })
+    }
+    const eagerMed = summarizeLatencies(eagerSamples).p50Ms
+
+    const eagerImpDir = join(work, "imp-eager")
+    const eagerImp = await mountEagerTarSandbox({
+      scope,
+      sandboxDir: eagerImpDir,
+      baseTarUrl: `${s3.s3Url}/${bucket}/snapshots/base.tar.zst`,
+      ovlTarUrl: `${s3.s3Url}/${bucket}/overlays/ovl.tar.zst`,
+      keepMounted: true,
+    })
+    const eagerImportReadMs = await runImportPass(eagerImp.mergedDir, baseFix.importFiles)
+    const eagerMountPlusImportMs = Math.round((eagerImp.mountMs + eagerImportReadMs) * 100) / 100
+    await unmountPathsAndPids([eagerImp.mergedDir], [])
+    rmSync(eagerImpDir, { recursive: true, force: true })
+
+    if (isFull) {
+      const eg2Dir = join(work, "eager-2g")
+      const eg2 = await mountEagerTarSandbox({
+        scope,
+        sandboxDir: eg2Dir,
+        baseTarUrl: `${s3.s3Url}/${bucket}/snapshots/base2g.tar.zst`,
+        ovlTarUrl: `${s3.s3Url}/${bucket}/overlays/ovl500m.tar.zst`,
+      })
+      largeEagerMs = eg2.mountMs
+      rmSync(eg2Dir, { recursive: true, force: true })
+    }
+
+    results.push(
+      {
+        id: "lazy.mount-to-ready",
+        suite: "lazy-loading",
+        mode: "loopback",
+        description: "Mount-to-$READY (Eager .tar.zst vs Lazy Warm NVMe / 1ms Peer / 25ms Cold S3)",
+        wallMs: coldStats.p50Ms,
+        latency: warmStats,
+        metrics: {
+          eagerMs: eagerMed,
+          warmP50Ms: warmStats.p50Ms,
+          peerP50Ms: peerStats.p50Ms,
+          coldS3P50Ms: coldStats.p50Ms,
+          coldPodS3Ms,
+          speedupWarmX: Math.round((eagerMed / Math.max(0.1, warmStats.p50Ms)) * 10) / 10,
+          speedupColdX: Math.round((eagerMed / Math.max(0.1, coldStats.p50Ms)) * 10) / 10,
+          tocRtts: maxTocRtts,
+          preReadyS3KiB: Math.round((coldPreReadyBytes / 1024) * 10) / 10,
+          eagerDiskMiB: Math.round((eagerDiskBytes / MiB) * 10) / 10,
+          lazyDiskKiB: Math.round((lazyDiskBytes / 1024) * 10) / 10,
+          ...(isFull
+            ? {
+                large2gEagerMs: Math.round(largeEagerMs * 10) / 10,
+                large2gWarmMs: Math.round(largeWarmMs * 10) / 10,
+                large2gPeerMs: Math.round(largePeerMs * 10) / 10,
+                large2gColdS3Ms: Math.round(largeColdS3Ms * 10) / 10,
+              }
+            : {}),
+        },
+        passed: maxTocRtts === 1 && warmStats.p50Ms < eagerMed && coldStats.p50Ms < eagerMed,
+      },
+      {
+        id: "lazy.agent-first-touch",
+        suite: "lazy-loading",
+        mode: "loopback",
+        description: `Cold mount + tree walk (${agentTopEntriesLen} dirs) + 20 reads + copy-up edit`,
+        wallMs: Math.round((agentMountMs + agentWorkMs) * 100) / 100,
+        metrics: {
+          mountMs: Math.round(agentMountMs * 10) / 10,
+          workloadMs: Math.round(agentWorkMs * 10) / 10,
+          filesRead: 20,
+          readKiB: Math.round((agentTotalReadBytes / 1024) * 10) / 10,
+          s3BytesMiB: Math.round((agentSt.bytesServed / MiB) * 100) / 100,
+          s3RangeGets: agentSt.rangeGets,
+          fetchedPct: agentFetchedPct,
+          ...(isFull
+            ? {
+                large2gWorkloadMs: largeWorkMs,
+                large2gS3MiB: largeS3MiB,
+                large2gFetchedPct: largeFetchedPct,
+              }
+            : {}),
+        },
+        passed: agentSt.fullGets === 0 && agentFetchedPct < 10,
+      },
+      {
+        id: "lazy.import-workload",
+        suite: "lazy-loading",
+        mode: "loopback",
+        description: `Import-heavy ${baseFix.importFiles.length}-file stat+read workload (cold Nydus FUSE -> warm repeat vs eager)`,
+        wallMs: Math.round((impMountMs + coldImportMs) * 100) / 100,
+        metrics: {
+          fileCount: baseFix.importFiles.length,
+          coldMountMs: Math.round(impMountMs * 10) / 10,
+          coldImportMs: Math.round(coldImportMs * 10) / 10,
+          coldMountPlusImportMs: Math.round((impMountMs + coldImportMs) * 10) / 10,
+          warmImportMs: Math.round(warmImportMs * 10) / 10,
+          eagerImportMs: Math.round(eagerImportReadMs * 10) / 10,
+          eagerMountPlusImportMs,
+          coldS3MiB: Math.round((stCold.bytesServed / MiB) * 100) / 100,
+          coldRangeGets: stCold.rangeGets,
+          warmS3Gets: stWarm.rangeGets + stWarm.fullGets,
+          coldAllocDiskKiB,
+        },
+        passed: baseFix.importFiles.length === 500 && stCold.fullGets === 0 && stWarm.rangeGets === 0 && stWarm.fullGets === 0,
+      },
+      {
         id: "lazy.burst-50",
         suite: "lazy-loading",
         mode: "loopback",
         description: `${burstN}-way concurrent cold mounts sharing 1 cold blob-cache + 25ms S3 (singleflight)`,
         wallMs: burstWallMs,
-        latency: lat,
+        latency: burstLat,
         throughput: {
           value: Math.round((burstN / (burstWallMs / 1000)) * 10) / 10,
           unit: "sandboxes/s",
         },
         metrics: {
           sandboxes: burstN,
-          s3RangeGets: st.rangeGets,
-          s3FullGets: st.fullGets,
-          s3BytesMiB: Math.round((st.bytesServed / MiB) * 100) / 100,
+          s3RangeGets: burstSt.rangeGets,
+          s3FullGets: burstSt.fullGets,
+          s3BytesMiB: Math.round((burstSt.bytesServed / MiB) * 100) / 100,
           perSandboxDiskKiB: avgPerSandboxKiB,
           eagerDiskSavedGiB: Math.round(((burstN * eagerDiskBytes) / (1024 * MiB)) * 100) / 100,
         },
-        passed: lat.ok === burstN && st.fullGets === 0 && st.rangeGets <= 4,
-      })
-    }
+        passed: burstLat.ok === burstN && burstSt.fullGets === 0 && burstSt.rangeGets <= 4,
+      },
+    )
     return results
   } finally {
     await scope.dispose()
