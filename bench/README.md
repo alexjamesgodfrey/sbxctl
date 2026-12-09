@@ -20,7 +20,7 @@ bun bench/run.ts compare /tmp/baseline.json /tmp/candidate.json --fail-regressio
 # Live profile benchmarks (requires a configured profile; cleans up all sandboxes on finish/SIGINT)
 bun bench/run.ts actual --profile <PROFILE> --list
 bun bench/run.ts actual --profile <PROFILE> --dry-run
-bun bench/run.ts actual --profile <PROFILE> --suite lifecycle,burst --warm --concurrency 10
+bun bench/run.ts actual --profile <PROFILE> --suite lifecycle,burst --serve --warm --concurrency 10
 ```
 
 ## Suites
@@ -38,4 +38,5 @@ bun bench/run.ts actual --profile <PROFILE> --suite lifecycle,burst --warm --con
 
 ## Notes
 - All progress logs go to `stderr`; `--json` emits a single JSON `BenchmarkReport` document on `stdout`.
+- Use `--serve` to start an isolated warm `sbx serve` process (or `--server-url URL` for an already running control plane) and route commands through `POST /v1/call`. Both enable `--warmup` (an untimed probe sandbox to warm informer, tunnel pools, and image cache) unless `--no-warmup` is passed.
 - Use `--sbx "sbx"` with `actual` if you want to benchmark an installed binary instead of `bun src/cli.ts`.

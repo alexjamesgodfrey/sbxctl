@@ -4,7 +4,7 @@ import { createHash, randomBytes } from "node:crypto"
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { ActualCleanup, runSbx, type ActualRunContext } from "../bench/actual/harness.ts"
+import { ActualCleanup, runSbx, startBenchServer, warmupCluster, type ActualRunContext } from "../bench/actual/harness.ts"
 import { lifecycleSuite } from "../bench/actual/lifecycle.ts"
 import { snapshotRestoreSuite } from "../bench/actual/snapshot-restore.ts"
 import { BenchScope, makeRollbackShimBin, sampleProcessesRssMiB, stopChild } from "../bench/lib/proc.ts"
@@ -370,6 +370,119 @@ echo "{}"
       expect(verifyUploadedS3Object(obj, corrupted, fullSha)).toBe(false)
     } finally {
       await scope.dispose()
+    }
+  })
+
+  test("actual harness --serve / --server-url / --warmup CLI validation, /v1/call routing, warmupCluster, and cleanup ordering", async () => {
+    const conflictSrv = runBench(["actual", "--profile", "p", "--serve", "--server-url", "http://127.0.0.1:9999"])
+    expect(conflictSrv.status).toBe(2)
+
+    const conflictWarm = runBench(["actual", "--profile", "p", "--warmup", "--no-warmup"])
+    expect(conflictWarm.status).toBe(2)
+
+    const dryServe = runBench(["actual", "--profile", "p", "--suite", "lifecycle", "--serve", "--dry-run", "--json"])
+    expect(dryServe.status).toBe(0)
+    const dryReport = JSON.parse(dryServe.stdout) as BenchmarkReport
+    expect(dryReport.options.serve).toBe(true)
+    expect(dryReport.options.warmup).toBe(true)
+
+    const dryNoWarm = runBench(["actual", "--profile", "p", "--suite", "lifecycle", "--serve", "--no-warmup", "--dry-run", "--json"])
+    expect(dryNoWarm.status).toBe(0)
+    expect((JSON.parse(dryNoWarm.stdout) as BenchmarkReport).options.warmup).toBe(false)
+
+    // Mock /v1/call server + verify warmupCluster, -p stripping, and dispose cleaning up sandboxes before stopping server
+    const events: string[] = []
+    const seenBodies: Array<{ profile?: unknown; argv?: unknown }> = []
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/healthz") return new Response("ok\n")
+        if (url.pathname === "/v1/call" && req.method === "POST") {
+          const body = (await req.json()) as { profile?: unknown; argv?: string[] }
+          seenBodies.push(body)
+          const argv = body.argv ?? []
+          events.push(`call:${argv[0] ?? ""}`)
+          if (argv.includes("-p")) {
+            return new Response(JSON.stringify({ error: "unexpected -p flag" }), { status: 400 })
+          }
+          return new Response(JSON.stringify({ exit: 0, stdout: "{}", stderr: "", document: {} }))
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+
+    const dir = mkdtempSync(join(tmpdir(), "sbx-bench-serve-"))
+    try {
+      const fakeServeBin = join(dir, "fake-sbx.ts")
+      writeFileSync(
+        fakeServeBin,
+        `#!/usr/bin/env bun
+const args = process.argv.slice(2)
+const portIdx = args.indexOf("--port")
+const port = portIdx >= 0 ? Number(args[portIdx + 1]) : 0
+const s = Bun.serve({
+  hostname: "127.0.0.1",
+  port,
+  fetch(req) {
+    if (new URL(req.url).pathname === "/healthz") return new Response("ok\\n")
+    return new Response("{}", { headers: { "content-type": "application/json" } })
+  },
+})
+process.on("SIGTERM", () => { s.stop(true); process.exit(0) })
+`,
+      )
+      chmodSync(fakeServeBin, 0o755)
+
+      const baseCtx: ActualRunContext = {
+        profile: "benchp",
+        sbxCmd: ["bun", fakeServeBin],
+        serve: true,
+        warmup: true,
+        concurrency: 2,
+        iterations: 1,
+        execCount: 1,
+        warm: false,
+        keepOnFail: false,
+        dryRun: false,
+        runId: "srvtest",
+        log: () => {},
+      }
+      const started = await startBenchServer(baseCtx, { timeoutMs: 10_000 })
+      expect(started.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+      await started.stop()
+
+      const httpCtx: ActualRunContext = {
+        ...baseCtx,
+        serverUrl: `http://127.0.0.1:${srv.port}/`,
+      }
+      const cleanup = new ActualCleanup(httpCtx)
+      cleanup.trackServer(async () => {
+        events.push("server-stop")
+      })
+
+      const warmMs = await warmupCluster(httpCtx, cleanup)
+      expect(warmMs).toBeGreaterThanOrEqual(0)
+      expect(seenBodies.map((b) => [b.profile, (b.argv as string[])[0]])).toEqual([
+        ["benchp", "up"],
+        ["benchp", "run"],
+        ["benchp", "rm"],
+      ])
+
+      const direct = await runSbx(httpCtx, ["ls", "--json"])
+      expect(direct.code).toBe(0)
+
+      cleanup.trackSandbox("sbx-after")
+      await cleanup.dispose(false)
+      // Verify rm happens BEFORE server-stop!
+      const rmIdx = events.lastIndexOf("call:rm")
+      const stopIdx = events.lastIndexOf("server-stop")
+      expect(rmIdx).toBeGreaterThan(-1)
+      expect(stopIdx).toBeGreaterThan(rmIdx)
+    } finally {
+      srv.stop(true)
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })
