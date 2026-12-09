@@ -162,7 +162,7 @@ async function runCmd(
 ): Promise<{ status: number; stdout: string; stderr: string }> {
   return await new Promise((resolveDone, reject) => {
     const child = spawn(bin, args, {
-      env: opts.env ?? (process.env as Record<string, string>),
+      env: opts.env ? { ...(process.env as Record<string, string>), ...opts.env } : (process.env as Record<string, string>),
       stdio: ["pipe", "pipe", "pipe"],
     })
     let stdout = ""
@@ -2338,6 +2338,311 @@ print("ok")
       )
       if (pyCheck.status !== 0) throw new Error(`snapshot-daemon audit check failed: ${pyCheck.stderr}\n${pyCheck.stdout}`)
       expect(pyCheck.stdout.trim()).toBe("ok")
+    },
+  )
+
+  test("PR #68 Thread #1: runCmd preserves inherited PATH when opts.env is passed", async () => {
+    const r = await runCmd("bash", ["-c", 'printf "%s|%s" "${PATH:-}" "${SBX_RUNCMD_CUSTOM:-}"'], {
+      env: { SBX_RUNCMD_CUSTOM: "custom-ok" },
+    })
+    expect(r.status).toBe(0)
+    expect(r.stdout).toBe(`${process.env.PATH ?? ""}|custom-ok`)
+  })
+
+  test.skipIf(!hasPython)(
+    "PR #68 Threads #2 & #3: snapshot-daemon tracks terminating local blob-cache Pod IP (keeping sandbox cachePutUrl on ClusterIP), grants RBAC in system namespace, and caps shutdown drain at <=105s",
+    async () => {
+      const alchemySrc = readFileSync(join(REPO_ROOT, "infra", "nitro", "alchemy.run.ts"), "utf8")
+      expect(alchemySrc).toContain('manifest("SnapshotSystemWatchRole"')
+      expect(alchemySrc).toContain('manifest("SnapshotSystemWatchRoleBinding"')
+      expect(alchemySrc).toContain("drain_timeout_seconds: 105")
+      expect(alchemySrc).toContain("blob_cache_namespace: systemNamespaceName")
+
+      const tmp = mkTmpDir("sbx-pr68-drain-")
+      const keyFile = join(tmp, "cache.key")
+      const hmacFile = join(tmp, "hmac.key")
+      writeFileSync(keyFile, "test-cache-key")
+      writeFileSync(hmacFile, "test-hmac-key")
+
+      const script = `
+import http.server, importlib.util, json, os, sys, threading, time, urllib.parse
+
+guest_dir = sys.argv[1]
+key_file = sys.argv[2]
+hmac_file = sys.argv[3]
+sys.path.insert(0, guest_dir)
+
+def load_mod(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+lib = load_mod("sbx_daemon_lib", os.path.join(guest_dir, "sbx_daemon_lib.py"))
+mod = load_mod("snapshot_daemon", os.path.join(guest_dir, "snapshot-daemon.py"))
+
+# 1. Mock local blob-cache HTTP server (reachable at direct IP 127.0.0.1:<port>)
+cache_reqs = []
+class CacheHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_HEAD(self):
+        cache_reqs.append(("HEAD", self.path, self.headers.get("Host")))
+        self.send_response(200)
+        self.send_header("Content-Length", "12")
+        self.send_header("X-Sbx-Pinned", "pending_s3")
+        self.end_headers()
+    def do_DELETE(self):
+        cache_reqs.append(("DELETE", self.path, self.headers.get("Host")))
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+cache_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CacheHandler)
+cache_port = cache_srv.server_address[1]
+threading.Thread(target=cache_srv.serve_forever, daemon=True).start()
+
+# 2. Mock K8s API server serving initial list + watch in system namespace
+k8s_paths = []
+watch_gate = threading.Event()
+class K8sHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        k8s_paths.append(self.path)
+        parsed = urllib.parse.urlsplit(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        if qs.get("watch") == ["true"]:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            ev = {
+                "type": "MODIFIED",
+                "object": {
+                    "metadata": {"name": "bc-node1", "namespace": "sbx-system", "resourceVersion": "2", "deletionTimestamp": "2026-12-09T00:00:00Z"},
+                    "spec": {"nodeName": "node-1"},
+                    "status": {"podIP": "127.0.0.1", "phase": "Running", "containerStatuses": [{"ready": False}]},
+                },
+            }
+            self.wfile.write((json.dumps(ev) + "\\n").encode("utf-8"))
+            self.wfile.flush()
+            watch_gate.wait(timeout=2.0)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        body = {
+            "metadata": {"resourceVersion": "1"},
+            "items": [{
+                "metadata": {"name": "bc-node1", "namespace": "sbx-system", "resourceVersion": "1"},
+                "spec": {"nodeName": "node-1"},
+                "status": {"podIP": "127.0.0.1", "phase": "Running", "containerStatuses": [{"ready": True}]},
+            }],
+        }
+        self.wfile.write(json.dumps(body).encode("utf-8"))
+
+k8s_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), K8sHandler)
+k8s_port = k8s_srv.server_address[1]
+threading.Thread(target=k8s_srv.serve_forever, daemon=True).start()
+
+try:
+    cfg = {
+        "region": "us-west-2",
+        "node_name": "node-1",
+        "hmac_key_file": hmac_file,
+        "cache_key_file": key_file,
+        # Intentionally unroutable ClusterIP host: ONLY direct Pod IP (127.0.0.1) succeeds!
+        "cache_url": f"http://198.51.100.10:{cache_port}",
+        "k8s_watch": {
+            "scheme": "http",
+            "host": "127.0.0.1",
+            "port": k8s_port,
+            "node_name": "node-1",
+            "namespace": "sbx",
+            "blob_cache_namespace": "sbx-system",
+        },
+    }
+    hmac_key = lib.load_secret_key(cfg, "hmac_key", "hmac_key_file")
+    daemon = mod.DaemonState(cfg, mod.CredentialProvider("us-west-2"), hmac_key)
+    stop_ev = threading.Event()
+    mod.start_k8s_pod_watch(daemon, stop_ev, cfg)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if any("sbx-system/pods" in p for p in k8s_paths) and daemon._local_blob_cache_ip == "127.0.0.1":
+            break
+        time.sleep(0.02)
+
+    assert any("sbx-system/pods" in p and "labelSelector=sbxctl.dev%2Frole%3Dblob-cache" in p for p in k8s_paths), k8s_paths
+    assert daemon._local_blob_cache_ip == "127.0.0.1", f"expected Pod IP tracked across terminating/unready MODIFIED: {daemon._local_blob_cache_ip}"
+    # Sandbox cachePutUrl MUST remain on ClusterIP so sandboxes fail fast during drain
+    sandbox_url = daemon.sign_cache_url("PUT:pending_s3", "snapshots/s1.tar.zst")
+    assert sandbox_url and sandbox_url.startswith(f"http://198.51.100.10:{cache_port}/blobs/"), sandbox_url
+    # Internal _cache_http MUST route via tracked local Pod IP even while terminating!
+    ok, sz, pinned = daemon.head_cache_blob("snapshots/s1.tar.zst", timeout=2.0)
+    assert ok and sz == 12 and pinned == "pending_s3", (ok, sz, pinned)
+    assert cache_reqs and cache_reqs[0][0] == "HEAD", cache_reqs
+
+    # DELETED clears Pod IP and falls back to ClusterIP
+    daemon.update_local_blob_cache_pod("DELETED", {"metadata": {"name": "bc-node1"}, "status": {"phase": "Succeeded"}})
+    assert daemon._internal_cache_base_url() == f"http://198.51.100.10:{cache_port}"
+
+    # Verify shared shutdown deadline in run_daemon (wait_active_commits + drain_pending_uploads share single budget)
+    observed = {}
+    orig_daemon_cls = mod.DaemonState
+    class TimedDaemon(orig_daemon_cls):
+        def wait_active_commits(self, timeout=30.0):
+            observed["commit_timeout"] = timeout
+            time.sleep(0.18)
+            return 0
+        def drain_pending_uploads(self, timeout=110.0):
+            observed["drain_timeout"] = timeout
+            return 0
+    mod.DaemonState = TimedDaemon
+    tmp = os.path.dirname(key_file)
+    cfg_path = os.path.join(tmp, "cfg.json")
+    ready_file = os.path.join(tmp, "ready.json")
+    with open(cfg_path, "w") as f:
+        json.dump({
+            "listen": "127.0.0.1", "port": 0, "admin_listen": "127.0.0.1", "admin_port": 0,
+            "hmac_key_file": hmac_file, "region": "us-west-2", "drain_timeout_seconds": 0.4, "ready_file": ready_file,
+        }, f)
+    def trigger_stop():
+        while not os.path.exists(ready_file):
+            time.sleep(0.01)
+        os.kill(os.getpid(), 15)
+    threading.Thread(target=trigger_stop, daemon=True).start()
+    mod.run_daemon(cfg_path)
+    assert 0.3 <= observed["commit_timeout"] <= 0.41, observed
+    assert observed["drain_timeout"] <= 0.25, f"drain_timeout did not subtract commit wait: {observed}"
+    print("ok")
+finally:
+    watch_gate.set()
+    stop_ev.set()
+    k8s_srv.shutdown()
+    cache_srv.shutdown()
+`
+      const pyRes = spawnSync("python3", ["-c", script, GUEST_DIR, keyFile, hmacFile], {
+        encoding: "utf8",
+        env: { ...process.env, AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE", AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" },
+      })
+      expect(pyRes.status, `${pyRes.stderr}\n${pyRes.stdout}`).toBe(0)
+      expect(pyRes.stdout.trim().split("\n").at(-1)).toBe("ok")
+    },
+  )
+
+  test.skipIf(!hasPython)(
+    "PR #68 Threads #4 & #7: blob-cache durably persists pending_s3 pins before HTTP 200, rolls back on flush failure (507/500), and pins fast-path puts atomically under lock",
+    async () => {
+      const tmp = mkTmpDir("sbx-pr68-pins-")
+      const cacheDir = join(tmp, "cache")
+      mkdirSync(cacheDir, { recursive: true })
+      const script = `
+import errno, hashlib, hmac, http.client, importlib.util, json, os, sys, threading, time
+
+guest_dir, cache_dir = sys.argv[1:3]
+spec = importlib.util.spec_from_file_location("blob_cache", os.path.join(guest_dir, "blob-cache.py"))
+bc = importlib.util.module_from_spec(spec)
+sys.modules["blob_cache"] = bc
+spec.loader.exec_module(bc)
+
+key = b"secret-blob-key"
+store = bc.BlobStore(cache_dir, 1024 * 1024, key, max_pin_bytes=512 * 1024, max_pending_s3_bytes=512 * 1024)
+srv = bc.ReusableThreadingHTTPServer(("127.0.0.1", 0), bc.make_handler(store))
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+def sig_qs(op, bkey):
+    exp = int(time.time()) + 300
+    msg = f"{op}\\n{bkey}\\n\\n{exp}".encode("utf-8")
+    sig = hmac.new(key, msg, hashlib.sha256).hexdigest()
+    return exp, sig
+
+try:
+    # Stop background pin flusher to prove HTTP 200 comes from synchronous durable flush!
+    with store._pins_cond:
+        store._pins_stop = True
+        store._pins_cond.notify_all()
+    if store._pins_thread is not None:
+        store._pins_thread.join(timeout=2.0)
+
+    # 1. PUT ?pin=pending_s3 writes pins.json durably before 200
+    bkey1 = "snapshots/k1.tar.zst"
+    exp, sig = sig_qs("PUT:pending_s3", bkey1)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    conn.request("PUT", f"/blobs/{bkey1}?pin=pending_s3&exp={exp}&sig={sig}", body=b"payload-one")
+    r1 = conn.getresponse()
+    r1.read()
+    conn.close()
+    assert r1.status == 200, r1.status
+    pins_disk = json.loads(open(store.pins_path, encoding="utf-8").read())
+    d1 = bc.digest_for_key(bkey1)
+    assert "pending_s3" in pins_disk["pins"][d1], pins_disk
+
+    # 2. Simulate ENOSPC on _write_pins_payload -> fresh PUT ?pin=pending_s3 fails 507 AND does not keep pending_s3 pin!
+    orig_write = store._write_pins_payload
+    def fail_enospc(payload):
+        store._last_pins_error_errno = errno.ENOSPC
+        return False
+    store._write_pins_payload = fail_enospc
+
+    bkey2 = "snapshots/k2.tar.zst"
+    exp, sig = sig_qs("PUT:pending_s3", bkey2)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    conn.request("PUT", f"/blobs/{bkey2}?pin=pending_s3&exp={exp}&sig={sig}", body=b"payload-two")
+    r2 = conn.getresponse()
+    r2.read()
+    conn.close()
+    assert r2.status == 507, f"expected 507 on ENOSPC pins.json failure, got {r2.status}"
+    assert store.pin_label(bkey2) == "0", f"pending_s3 pin should be rolled back on flush failure: {store.pin_label(bkey2)}"
+
+    # 3. Unpinned PUT succeeds, then POST /pin/k2 with EIO failure -> returns 500 AND rolls back pin
+    exp_u, sig_u = sig_qs("PUT", bkey2)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    conn.request("PUT", f"/blobs/{bkey2}?exp={exp_u}&sig={sig_u}", body=b"payload-two")
+    ru = conn.getresponse()
+    ru.read()
+    conn.close()
+    assert ru.status == 200
+    def fail_eio(payload):
+        store._last_pins_error_errno = errno.EIO
+        return False
+    store._write_pins_payload = fail_eio
+    exp_p, sig_p = sig_qs("PIN:pending_s3", bkey2)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    conn.request("POST", f"/pin/{bkey2}?exp={exp_p}&sig={sig_p}", body=b'{"kind":"pending_s3"}')
+    rp = conn.getresponse()
+    rp.read()
+    conn.close()
+    assert rp.status == 500, f"expected 500 on EIO pins.json failure, got {rp.status}"
+    assert store.pin_label(bkey2) == "0"
+
+    # 4. Restored write -> fast-path PUT ?pin=pending_s3 on already-existing k2 succeeds and is durable, AND failure on existing k2 rolls back newly added pin
+    exp, sig = sig_qs("PUT:pending_s3", bkey2)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+    conn.request("PUT", f"/blobs/{bkey2}?pin=pending_s3&exp={exp}&sig={sig}", body=b"payload-two")
+    r_fast_fail = conn.getresponse()
+    r_fast_fail.read()
+    conn.close()
+    assert r_fast_fail.status == 500
+    assert store.pin_label(bkey2) == "0"
+
+    store._write_pins_payload = orig_write
+    # Verify try_pin_existing protects existing blob from concurrent eviction before body drain!
+    found, gen, added = store.try_pin_existing(bkey2, "pending_s3")
+    assert found and added and gen > 0
+    ok, _ = store.ensure_pins_durable(gen)
+    assert ok
+    with store._lock:
+        assert not store._evict_locked(reserve=store.max_bytes), "pending_s3 pinned blob must not be evictable"
+    assert store.pin_label(bkey2) == "pending_s3"
+    print("ok")
+finally:
+    srv.shutdown()
+    store.close()
+`
+      const pyRes = spawnSync("python3", ["-c", script, GUEST_DIR, cacheDir], { encoding: "utf8" })
+      expect(pyRes.status, `${pyRes.stderr}\n${pyRes.stdout}`).toBe(0)
+      expect(pyRes.stdout.trim().split("\n").at(-1)).toBe("ok")
     },
   )
 })

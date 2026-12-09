@@ -1379,6 +1379,7 @@ class SbxAgent:
             trigger_err_prefix="S:failed:",
             timeout_prefix="boot stream",
             default_fail_reason="boot failed",
+            defer_start=defer_start,
         )
 
     async def _stream_boot_fifo(
@@ -1392,6 +1393,7 @@ class SbxAgent:
         trigger_err_prefix: str,
         timeout_prefix: str,
         default_fail_reason: str,
+        defer_start: bool = False,
     ) -> bool:
         try:
             os.makedirs(self.run_dir, exist_ok=True)
@@ -1412,7 +1414,6 @@ class SbxAgent:
         )
         await writer.drain()
 
-        failed_marker = os.path.join(self.run_dir, "sbx-root-failed")
         if defer_start:
             await send_chunk(writer, b"S:claimed\n")
             wait_deadline = time.monotonic() + 60.0

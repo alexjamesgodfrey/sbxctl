@@ -319,6 +319,11 @@ def start_k8s_pod_watch(
     cfg: dict,
     *,
     log_fn: Callable[..., None] | None = None,
+    namespace_override: str | None = None,
+    label_selector: str | None = None,
+    on_pod_event: Callable[[str, dict], None] | None = None,
+    on_pod_list: Callable[[list[dict]], None] | None = None,
+    evict_sessions: bool = True,
 ) -> threading.Thread | None:
     watch_cfg = cfg.get("k8s_watch") if isinstance(cfg.get("k8s_watch"), dict) else {}
     host = str(watch_cfg.get("host") or os.environ.get("KUBERNETES_SERVICE_HOST") or "").strip()
@@ -330,7 +335,7 @@ def start_k8s_pod_watch(
     token_file = str(watch_cfg.get("token_file") or "/var/run/secrets/kubernetes.io/serviceaccount/token")
     ca_file = str(watch_cfg.get("ca_file") or "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
     ns_file = str(watch_cfg.get("namespace_file") or "/var/run/secrets/kubernetes.io/serviceaccount/namespace")
-    namespace = str(watch_cfg.get("namespace") or os.environ.get("POD_NAMESPACE") or "").strip()
+    namespace = str(namespace_override or watch_cfg.get("namespace") or os.environ.get("POD_NAMESPACE") or "").strip()
 
     def _log(*parts: object) -> None:
         if log_fn is not None:
@@ -363,6 +368,7 @@ def start_k8s_pod_watch(
     def worker() -> None:
         ns = _read_ns()
         field_sel = urllib.parse.quote(f"spec.nodeName={node_name}", safe="")
+        label_q = f"&labelSelector={urllib.parse.quote(label_selector, safe='')}" if label_selector else ""
         backoff = 0.5
         rv = ""
         need_list = True
@@ -377,7 +383,7 @@ def start_k8s_pod_watch(
                 if need_list or not rv:
                     list_started_mono = time.monotonic()
                     conn = _make_conn(timeout=15.0)
-                    list_path = f"/api/v1/namespaces/{ns}/pods?fieldSelector={field_sel}"
+                    list_path = f"/api/v1/namespaces/{ns}/pods?fieldSelector={field_sel}{label_q}"
                     conn.request("GET", list_path, headers=headers)
                     resp = conn.getresponse()
                     body = resp.read()
@@ -387,24 +393,31 @@ def start_k8s_pod_watch(
                         raise RuntimeError(f"k8s pod list HTTP {resp.status}")
                     listed = json.loads(body.decode("utf-8"))
                     rv = str((listed.get("metadata") or {}).get("resourceVersion") or "")
+                    raw_items = [p for p in (listed.get("items") or []) if isinstance(p, dict)]
                     live_pods: list[tuple[str, str, str]] = []
-                    for pod in listed.get("items") or []:
-                        meta = pod.get("metadata") or {}
-                        st = pod.get("status") or {}
-                        p_name = str(meta.get("name") or "")
-                        p_uid = str(meta.get("uid") or "")
-                        p_ip = str(st.get("podIP") or "")
-                        p_phase = str(st.get("phase") or "")
-                        state.evict_for_pod_event("MODIFIED", p_name, p_uid, p_ip, p_phase)  # type: ignore[attr-defined]
-                        if p_phase not in ("Succeeded", "Failed"):
-                            live_pods.append((p_name, p_uid, p_ip))
-                    reconcile = getattr(state, "reconcile_live_pods", None)
-                    if callable(reconcile):
-                        reconcile(live_pods, list_started_mono)
+                    for pod in raw_items:
+                        if on_pod_event is not None:
+                            on_pod_event("ADDED", pod)
+                        if evict_sessions:
+                            meta = pod.get("metadata") or {}
+                            st = pod.get("status") or {}
+                            p_name = str(meta.get("name") or "")
+                            p_uid = str(meta.get("uid") or "")
+                            p_ip = str(st.get("podIP") or "")
+                            p_phase = str(st.get("phase") or "")
+                            state.evict_for_pod_event("MODIFIED", p_name, p_uid, p_ip, p_phase)  # type: ignore[attr-defined]
+                            if p_phase not in ("Succeeded", "Failed"):
+                                live_pods.append((p_name, p_uid, p_ip))
+                    if on_pod_list is not None:
+                        on_pod_list(raw_items)
+                    if evict_sessions:
+                        reconcile = getattr(state, "reconcile_live_pods", None)
+                        if callable(reconcile):
+                            reconcile(live_pods, list_started_mono)
                     need_list = False
 
                 watch_path = (
-                    f"/api/v1/namespaces/{ns}/pods?watch=true&fieldSelector={field_sel}"
+                    f"/api/v1/namespaces/{ns}/pods?watch=true&fieldSelector={field_sel}{label_q}"
                     f"&allowWatchBookmarks=true&timeoutSeconds=240"
                 )
                 if rv:
@@ -459,14 +472,17 @@ def start_k8s_pod_watch(
                     new_rv = str(meta.get("resourceVersion") or "")
                     if new_rv:
                         rv = new_rv
-                    st = obj.get("status") or {}
-                    state.evict_for_pod_event(  # type: ignore[attr-defined]
-                        ev_type,
-                        str(meta.get("name") or ""),
-                        str(meta.get("uid") or ""),
-                        str(st.get("podIP") or ""),
-                        str(st.get("phase") or ""),
-                    )
+                    if on_pod_event is not None:
+                        on_pod_event(ev_type, obj)
+                    if evict_sessions:
+                        st = obj.get("status") or {}
+                        state.evict_for_pod_event(  # type: ignore[attr-defined]
+                            ev_type,
+                            str(meta.get("name") or ""),
+                            str(meta.get("uid") or ""),
+                            str(st.get("podIP") or ""),
+                            str(st.get("phase") or ""),
+                        )
             except Exception as e:
                 need_list = True
                 if not stop_event.is_set():

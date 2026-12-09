@@ -920,7 +920,7 @@ _sbx_stop_async_overlays() {
     pid=$(cat "${RUN_DIR}/sbx-async-overlay.pid" 2>/dev/null || true)
   fi
   if [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ]; then
-    if command -v python3 >/dev/null 2>&1; then
+    if [ -d /proc ] && command -v python3 >/dev/null 2>&1; then
       python3 - "$pid" <<'SBX_KILL_ASYNC' 2>/dev/null || true
 import os, signal, sys, time
 
@@ -2646,7 +2646,7 @@ _sbx_stop_guest_pids() {
   if [ -x "$ROOT/run/sbx/stop.sh" ] && [ -n "$main_child" ]; then
     env -u SBX_AGENT_TOKEN_HASH timeout 5 chroot "$ROOT" /run/sbx/stop.sh >/dev/null 2>&1 || true
   fi
-  if command -v python3 >/dev/null 2>&1; then
+  if [ -d /proc ] && command -v python3 >/dev/null 2>&1; then
     python3 - "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" <<'SBX_KILL_GUEST' 2>/dev/null || true
 import os, signal, sys, time
 
@@ -2663,25 +2663,23 @@ def in_root_tree(p: str) -> bool:
 def find_targets() -> set[int]:
     targets: set[int] = set()
     ppid_children: dict[int, list[int]] = {}
-    need_ppid = child_pid > 0
     for name in os.listdir("/proc"):
         if not name.isdigit():
             continue
         pid = int(name)
         if pid in exclude:
             continue
-        if need_ppid:
-            try:
-                with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as f:
-                    raw = f.read()
-                rparen = raw.rfind(")")
-                if rparen > 0:
-                    rest = raw[rparen + 2 :].split()
-                    if len(rest) >= 2:
-                        ppid = int(rest[1])
-                        ppid_children.setdefault(ppid, []).append(pid)
-            except OSError:
-                pass
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as f:
+                raw = f.read()
+            rparen = raw.rfind(")")
+            if rparen > 0:
+                rest = raw[rparen + 2 :].split()
+                if len(rest) >= 2:
+                    ppid = int(rest[1])
+                    ppid_children.setdefault(ppid, []).append(pid)
+        except OSError:
+            pass
         matched = False
         for attr in ("root", "cwd", "exe"):
             try:
@@ -2698,14 +2696,17 @@ def find_targets() -> set[int]:
                 pass
         if matched:
             targets.add(pid)
+    visited: set[int] = set()
+    stack: list[int] = list(targets)
     if child_pid > 0 and child_pid not in exclude and os.path.exists(f"/proc/{child_pid}"):
-        stack = [child_pid]
-        while stack:
-            p = stack.pop()
-            if p in exclude or p in targets:
-                continue
-            targets.add(p)
-            stack.extend(ppid_children.get(p, []))
+        stack.append(child_pid)
+    while stack:
+        p = stack.pop()
+        if p in visited or p in exclude:
+            continue
+        visited.add(p)
+        targets.add(p)
+        stack.extend(ppid_children.get(p, []))
     return targets
 
 def alive(pids: set[int]) -> set[int]:

@@ -1066,6 +1066,8 @@ class DaemonState:
             if (self.cache_key and isinstance(raw_cache_url, str) and raw_cache_url.strip())
             else None
         )
+        self._local_blob_cache_ip: str | None = None
+        self._local_blob_cache_pod: str | None = None
         self.node_name = str(cfg.get("node_name") or os.environ.get("NODE_NAME") or "").strip()
         self.async_s3_writeback = bool(cfg.get("async_s3_writeback", True)) and bool(self.cache_url and self.cache_key)
         self.writeback_retry_base = float(cfg.get("writeback_retry_base_seconds") or 0.5)
@@ -1137,6 +1139,79 @@ class DaemonState:
         if resolved:
             self.cache_url = resolved
 
+    def _internal_cache_base_url(self) -> str | None:
+        with self.lock:
+            base = self.cache_url
+            local_ip = self._local_blob_cache_ip
+        if not base:
+            return None
+        if local_ip:
+            parsed = urllib.parse.urlsplit(base)
+            scheme = parsed.scheme or "http"
+            port = parsed.port or (443 if scheme == "https" else 80)
+            host_fmt = f"[{local_ip}]" if ":" in local_ip else local_ip
+            return f"{scheme}://{host_fmt}:{port}"
+        return base
+
+    def update_local_blob_cache_pod(self, ev_type: str, pod_obj: dict) -> None:
+        meta = pod_obj.get("metadata") or {}
+        spec = pod_obj.get("spec") or {}
+        st = pod_obj.get("status") or {}
+        pod_node = str(spec.get("nodeName") or "").strip()
+        if self.node_name and pod_node and pod_node != self.node_name:
+            return
+        p_name = str(meta.get("name") or "").strip()
+        p_ip = str(st.get("podIP") or "").strip()
+        p_phase = str(st.get("phase") or "").strip()
+        # Keep tracking the terminating local blob-cache pod's Pod IP even when Ready=False
+        # (internalTrafficPolicy: Local ClusterIP drops unready endpoints during node drain).
+        with self.lock:
+            if ev_type == "DELETED" or p_phase in ("Succeeded", "Failed"):
+                if (p_name and self._local_blob_cache_pod == p_name) or (not self._local_blob_cache_pod and p_ip and self._local_blob_cache_ip == p_ip):
+                    self._local_blob_cache_ip = None
+                    self._local_blob_cache_pod = None
+            elif p_ip:
+                self._local_blob_cache_ip = p_ip
+                if p_name:
+                    self._local_blob_cache_pod = p_name
+
+    def reconcile_local_blob_cache_pods(self, pods: list[dict]) -> None:
+        chosen_name: str | None = None
+        chosen_ip: str | None = None
+        fallback_name: str | None = None
+        fallback_ip: str | None = None
+        for pod_obj in pods:
+            if not isinstance(pod_obj, dict):
+                continue
+            meta = pod_obj.get("metadata") or {}
+            spec = pod_obj.get("spec") or {}
+            st = pod_obj.get("status") or {}
+            pod_node = str(spec.get("nodeName") or "").strip()
+            if self.node_name and pod_node and pod_node != self.node_name:
+                continue
+            p_phase = str(st.get("phase") or "").strip()
+            p_ip = str(st.get("podIP") or "").strip()
+            p_name = str(meta.get("name") or "").strip()
+            if p_phase in ("Succeeded", "Failed") or not p_ip:
+                continue
+            if not meta.get("deletionTimestamp"):
+                chosen_name = p_name or None
+                chosen_ip = p_ip
+                break
+            if fallback_ip is None:
+                fallback_name = p_name or None
+                fallback_ip = p_ip
+        with self.lock:
+            if chosen_ip:
+                self._local_blob_cache_ip = chosen_ip
+                self._local_blob_cache_pod = chosen_name
+            elif fallback_ip:
+                self._local_blob_cache_ip = fallback_ip
+                self._local_blob_cache_pod = fallback_name
+            else:
+                self._local_blob_cache_ip = None
+                self._local_blob_cache_pod = None
+
     def sign_cache_route(
         self,
         route: str,
@@ -1145,15 +1220,17 @@ class DaemonState:
         expires: int = PRESIGN_TTL_SECONDS,
         origin_url: str = "",
         extra_query: str = "",
+        base_url: str | None = None,
     ) -> str | None:
-        if not self.cache_url or not self.cache_key:
+        base = (base_url or self.cache_url or "").rstrip("/")
+        if not base or not self.cache_key:
             return None
         exp = int(time.time()) + int(expires)
         origin_hash = hashlib.sha256(origin_url.encode("utf-8")).hexdigest() if origin_url else ""
         msg = f"{op}\n{key}\n{origin_hash}\n{exp}".encode("utf-8")
         sig = hmac.new(self.cache_key, msg, hashlib.sha256).hexdigest()
         encoded_key = aws_encode(key.lstrip("/"), encode_slash=False)
-        url = f"{self.cache_url}/{route}/{encoded_key}?exp={exp}&sig={sig}"
+        url = f"{base}/{route}/{encoded_key}?exp={exp}&sig={sig}"
         if extra_query:
             url = f"{url}&{extra_query}"
         return url
@@ -1174,29 +1251,52 @@ class DaemonState:
         body: bytes | None = None,
         timeout: float = 5.0,
     ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
-        url = self.sign_cache_route(route, op, key, expires=PRESIGN_TTL_SECONDS, origin_url=origin_url, extra_query=extra_query)
-        if not url:
+        direct_base = self._internal_cache_base_url()
+        fallback_base = self.cache_url
+        bases = [direct_base] if direct_base else []
+        if fallback_base and fallback_base != direct_base:
+            bases.append(fallback_base)
+        if not bases:
             raise RuntimeError("blob-cache not configured")
-        parsed = urllib.parse.urlsplit(url)
-        host = parsed.hostname or ""
-        target = parsed.path or "/"
-        if parsed.query:
-            target = f"{target}?{parsed.query}"
-        conn = (
-            http.client.HTTPSConnection(host, parsed.port or 443, timeout=timeout)
-            if parsed.scheme == "https"
-            else http.client.HTTPConnection(host, parsed.port or 80, timeout=timeout)
-        )
-        try:
-            headers = {"Content-Type": "application/json", "Content-Length": str(len(body))} if body is not None else {}
-            conn.request(method, target, body=body, headers=headers)
-            return conn, conn.getresponse()
-        except Exception:
+
+        last_err: Exception | None = None
+        for idx, base in enumerate(bases):
+            url = self.sign_cache_route(
+                route,
+                op,
+                key,
+                expires=PRESIGN_TTL_SECONDS,
+                origin_url=origin_url,
+                extra_query=extra_query,
+                base_url=base,
+            )
+            if not url:
+                raise RuntimeError("blob-cache not configured")
+            parsed = urllib.parse.urlsplit(url)
+            host = parsed.hostname or ""
+            target = parsed.path or "/"
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+            conn = (
+                http.client.HTTPSConnection(host, parsed.port or 443, timeout=timeout)
+                if parsed.scheme == "https"
+                else http.client.HTTPConnection(host, parsed.port or 80, timeout=timeout)
+            )
             try:
-                conn.close()
-            except Exception:
-                pass
-            raise
+                headers = {"Content-Type": "application/json", "Content-Length": str(len(body))} if body is not None else {}
+                conn.request(method, target, body=body, headers=headers)
+                return conn, conn.getresponse()
+            except Exception as e:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                last_err = e
+                if idx + 1 < len(bases):
+                    continue
+                raise
+        assert last_err is not None
+        raise last_err
 
     def head_cache_blob(self, key: str, timeout: float = 5.0) -> tuple[bool, int | None, str]:
         if not self.cache_url or not self.cache_key:
@@ -1939,7 +2039,22 @@ class DaemonState:
 
 
 def start_k8s_pod_watch(state: DaemonState, stop_event: threading.Event, cfg: dict) -> threading.Thread | None:
-    return lib.start_k8s_pod_watch(state, stop_event, cfg, log_fn=log)
+    app_watch = lib.start_k8s_pod_watch(state, stop_event, cfg, log_fn=log)
+    watch_cfg = cfg.get("k8s_watch") if isinstance(cfg.get("k8s_watch"), dict) else {}
+    cache_ns = str(watch_cfg.get("blob_cache_namespace") or "").strip()
+    if cache_ns and state.cache_url:
+        lib.start_k8s_pod_watch(
+            state,
+            stop_event,
+            cfg,
+            log_fn=log,
+            namespace_override=cache_ns,
+            label_selector="sbxctl.dev/role=blob-cache",
+            on_pod_event=state.update_local_blob_cache_pod,
+            on_pod_list=state.reconcile_local_blob_cache_pods,
+            evict_sessions=False,
+        )
+    return app_watch
 
 
 # ---------------------------------------------------------------- HTTP Servers
@@ -3385,10 +3500,16 @@ def run_daemon(cfg_path: str) -> None:
         stop_event.set()
         stop_sig()
         admin_server.shutdown()
-        left_commits = daemon.wait_active_commits(timeout=30.0)
+        raw_drain = cfg.get("drain_timeout_seconds")
+        # Share one shutdown budget (capped at 105s) across commit wait + S3 writeback drain
+        # so snapshot-daemon finishes before blob-cache (110s) and K8s SIGKILL (120s).
+        total_budget = min(105.0, float(raw_drain if raw_drain is not None else 105.0))
+        shutdown_deadline = time.monotonic() + max(0.0, total_budget)
+        commit_wait = min(30.0, max(0.0, shutdown_deadline - time.monotonic()))
+        left_commits = daemon.wait_active_commits(timeout=commit_wait)
         if left_commits > 0:
             log(f"shutdown proceeding with {left_commits} active commit(s) still running")
-        drain_timeout = float(cfg.get("drain_timeout_seconds") or 110.0)
+        drain_timeout = max(0.0, shutdown_deadline - time.monotonic())
         daemon.drain_pending_uploads(timeout=drain_timeout)
         daemon.abort_all()
         data_server.server_close()

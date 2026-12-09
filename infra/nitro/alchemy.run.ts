@@ -562,6 +562,19 @@ export default Alchemy.Stack(
       roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "Role", name: `${prefix}-sidecar-watch` },
       subjects: [{ kind: "ServiceAccount", name: `${prefix}-sidecar`, namespace: systemNamespace }],
     })
+    yield* manifest("SnapshotSystemWatchRole", {
+      apiVersion: "rbac.authorization.k8s.io/v1",
+      kind: "Role",
+      metadata: { name: `${prefix}-snapshot-system-watch`, namespace: systemNamespace, labels: systemLabels },
+      rules: podWatchRules,
+    })
+    yield* manifest("SnapshotSystemWatchRoleBinding", {
+      apiVersion: "rbac.authorization.k8s.io/v1",
+      kind: "RoleBinding",
+      metadata: { name: `${prefix}-snapshot-system-watch`, namespace: systemNamespace, labels: systemLabels },
+      roleRef: { apiGroup: "rbac.authorization.k8s.io", kind: "Role", name: `${prefix}-snapshot-system-watch` },
+      subjects: [{ kind: "ServiceAccount", name: `${prefix}-snapshot`, namespace: systemNamespace }],
+    })
 
     const sbxDaemonLibPy = readGuestScript("sbx_daemon_lib.py")
 
@@ -577,12 +590,12 @@ export default Alchemy.Stack(
       ...(cacheMaxGb > 0
         ? {
             blob_cache_key_file: "/etc/sbx-cache/token",
-            blob_cache_key_file: "/etc/sbx-cache/token",
             blob_cache_url: `http://${prefix}-blob-cache.${systemNamespaceName}.svc.cluster.local:8081`,
             async_s3_writeback: true,
           }
         : {}),
-      k8s_watch: { namespace: app },
+      drain_timeout_seconds: 105,
+      k8s_watch: { namespace: app, blob_cache_namespace: systemNamespaceName },
       state_file: "/run/sbx-proxy-state/sessions.enc",
       region,
     })
