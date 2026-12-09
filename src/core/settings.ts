@@ -93,7 +93,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sandbox.repo_setup": "true: the main repo's own .sbxctl/setup.sh runs on every boot, as it does where that repo's config is trusted. For a repo's config imported without a checkout (`sbx config import FILE --repo R`); it runs as root with the profile's credentials, so only for a repo the person trusts",
   "sandbox.fresh": "true: every wake starts from the profile's image (or its prebuilt one), as a new sandbox does, and not from the snapshot the last one left: nothing one run wrote is there for the next. For sandboxes that wake to run [start] command. `sbx restore NAME` still wakes one from its last snapshot, to look at what a run left",
   "sandbox.repos": "repos cloned next to it into /work, each its own T3 project",
-  "sandbox.ports": "what people open from outside a sandbox: [{ name = \"web\", port = 3000 }]. serve = false: the app publishes the port itself; local = N: the app listens on another loopback port",
+  "sandbox.ports": "what people open from outside a sandbox: [{ name = \"web\", port = 3000 }]. serve = false: the app publishes the port itself; local = N: the app listens on another loopback port; enter = \"COMMAND\": with [gateway], run as root in the main repo the first time a browser opens the port through the gateway, and the browser is sent to the last address it prints (a pairing link, say)",
   "sandbox.image": "Dockerfile commands (RUN, ENV, WORKDIR, ARG, SHELL, USER) added to the sandbox image: slow installs, done once. Only new sandboxes get them",
 
   "tailscale.enabled": "the network is Tailscale: each sandbox joins your tailnet. A profile has exactly one of [tailscale] and [ssh]",
@@ -152,6 +152,10 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "preview.idle_minutes": "minutes without use before a preview sleeps; 0 is the profile's",
   "preview.ports": "the ports a preview publishes, in place of [sandbox] ports",
+
+  "gateway.enabled": "the control plane serves each sandbox's published ports in the browser, at https://<sandbox>.<domain> (other ports: <sandbox>--<port>.<domain>), to everyone who signs in there and may use the profile: turning it on shares the profile's sandboxes' ports with all of the profile's people. A sleeping sandbox is woken by opening its address. Needs domain and client_id, and [auth] on the control plane",
+  "gateway.domain": "the control plane's own name, such as \"sbx.example.com\", with *.<domain> pointing at it too (DNS and a certificate for both)",
+  "gateway.client_id": "the OpenID client at [auth] issuer that a browser signs in with: a public client (PKCE, no secret) whose one redirect address is https://<domain>/v1/auth/callback. Its tokens let in the same people as [auth]",
   "preview.wake_url": "where `sbx doorman` runs, for links that wake a sleeping preview",
   "preview.repo.<repo>.panes": "panes of a preview, in place of the repo's own",
 

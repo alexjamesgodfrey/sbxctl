@@ -96,6 +96,7 @@ The built-in ones:
 | tailscale | network | the sandbox joins your tailnet as a tagged device, at `https://<prefix><name>.<tailnet>`; the profile's [published ports](#published-ports) are reached there too | `[tailscale] enabled = true` | `tailscale({ tailnet })` | |
 | ssh | network | [plain ssh](#networks-tailscale-or-ssh) through the provider's proxy, an account per person, T3, Rex and published ports forwarded to each person's localhost; nothing public, nothing to install | `[ssh] enabled = true` | `ssh()` | `connectTokens` |
 | tailscale-ssh | network | a second tailnet, only for Tailscale SSH to hosts there | `[extra_tailnet] name = "…"` | `tailscaleSsh({…})` | |
+| gateway | core | the control plane serves the sandboxes' published ports in the browser to the profile's people, at `https://<sandbox>.<domain>` ([the gateway](#the-gateway)) | `[gateway] enabled = true`, `domain`, `client_id` | `gateway: { domain, clientId, auth }` | `connectTokens` (or a port-forward the control plane holds) |
 | models | credential | tells the agents where your model proxy is: on the tailnet (`tailnet_forwards`), or at a public address with its key added at the egress (`key_secret`, `sbx secret models`) | `[models] anthropic_base_url`, `openai_base_url`, `tailnet_forwards`, `key_secret` | `models({…})` | with a key: `egress.headerInjection`, `secrets` |
 | github | credential | your GitHub token, added to requests at the egress; or, `per_person`, everyone as themselves (their `gh auth token`, added by the edge) | `[github] enabled = true`, `per_person` | `github({ perPerson })` | `egress.headerInjection`, `secrets`; per person: `sidecars`, `secrets` and the aws plugin |
 | aws | credential | the edge sidecar that re-signs AWS requests | `[aws] enabled = true`, `[edge]` | `aws({ roleArn })` | `sidecars`, `secrets`; with a role also `sidecars.identity` |
@@ -719,6 +720,37 @@ policy lets in. sbx maps that address to the app's port on the sandbox's loopbac
 find them as `SBX_URL_<NAME>` (and `SBX_URL` for the sandbox), and a connection to the app behind a
 port counts as use. Over [ssh](#networks-tailscale-or-ssh) each port is forwarded to your own
 `localhost`, at the same number when that is free there; `local` and `serve` work the same way.
+
+### The gateway
+
+With `[gateway]` on, a profile's control plane serves its sandboxes' published ports in the browser, so
+a phone or a teammate opens a dev server with nothing on their machine: `https://<sandbox>.<domain>` is
+the sandbox's first port, `https://<sandbox>--<port>.<domain>` the others. Opening one signs the browser
+in at the profile's issuer, and whoever the profile lets in ([auth]) gets in: **turning it on shares
+every sandbox's published ports with all of the profile's people**, not only with whoever made the
+sandbox. A sleeping sandbox is woken by opening its address. It is off unless a profile turns it on.
+
+```toml
+[profiles.app.gateway]
+enabled = true
+domain = "sbx.example.com"        # the control plane's own name; *.sbx.example.com points at it too
+client_id = "sbx-control"         # a public client at [auth] issuer, redirect https://sbx.example.com/v1/auth/callback
+
+[profiles.app.sandbox]
+# enter: run once per browser, as root in the main repo; the browser goes to the last address it prints
+ports = [{ name = "web", port = 5733, enter = "./scripts/pairing-link.sh" }]
+```
+
+The app is shown each request as if it were opened on the sandbox's loopback (Host and Origin are
+`http://127.0.0.1:<port>`, and its redirects to there come back to the gateway's address), so a dev
+server that only takes `localhost` works as it is. The gateway's own cookies never reach the app, and a
+request that says it comes from another site, another sandbox's address among them, is refused. Inside
+the sandbox each port gets a port of the gateway's own, 20000 above it (below it for the highest),
+where the provider's proxy arrives, passed on to the app on loopback: the app may listen on loopback
+or on every address at its own port, and a connection through it counts as use of the port.
+`/__sbx/enter` runs `enter` again, `/__sbx/sign-out` signs the browser out. `sbx url NAME` lists the
+gateway's addresses too. It needs a provider with connect tokens (Modal, exe.dev) or one the control
+plane can port-forward to (the nitro provider).
 
 ### Previews
 
