@@ -793,6 +793,7 @@ class SnapshotState:
                 "data_key": str(rb["data_key"]),
                 "compression": str(rb.get("compression") or "zstd"),
                 "size_bytes": int(rb.get("size_bytes") or 0),
+                "unpacked_bytes": int(rb.get("unpacked_bytes") if rb.get("unpacked_bytes") is not None else (rb.get("unpackedBytes") or 0)),
             }
         elif cfg.get("restore_key"):
             self.restore_base = {
@@ -800,6 +801,7 @@ class SnapshotState:
                 "data_key": str(cfg["restore_key"]),
                 "compression": str(cfg.get("restore_compression") or "zstd"),
                 "size_bytes": int(cfg.get("restore_size_bytes") or 0),
+                "unpacked_bytes": int(cfg.get("restore_unpacked_bytes") or 0),
             }
         else:
             self.restore_base = None
@@ -811,6 +813,7 @@ class SnapshotState:
                 "data_key": str(rdel["data_key"]),
                 "compression": str(rdel.get("compression") or "zstd"),
                 "size_bytes": int(rdel.get("size_bytes") or 0),
+                "unpacked_bytes": int(rdel.get("unpacked_bytes") if rdel.get("unpacked_bytes") is not None else (rdel.get("unpackedBytes") or 0)),
             }
             if isinstance(rdel, dict) and rdel.get("data_key")
             else None
@@ -962,7 +965,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
             parsed = urllib.parse.urlsplit(self.path)
             return parsed.path, urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
 
-        def _resolve_restore_part(self, qs: dict[str, list[str]]) -> tuple[str, str, str, int] | None:
+        def _resolve_restore_part(self, qs: dict[str, list[str]]) -> tuple[str, str, str, int, int] | None:
             part = "docker" if (qs.get("docker") or [""])[0] == "1" else (qs.get("part") or ["base"])[0]
             if part == "docker":
                 if not state.restore_docker:
@@ -973,6 +976,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     str(state.restore_docker["key"]),
                     str(state.restore_docker.get("compression") or "zstd"),
                     int(state.restore_docker.get("size_bytes") or 0),
+                    int(state.restore_docker.get("unpacked_bytes") if state.restore_docker.get("unpacked_bytes") is not None else (state.restore_docker.get("unpackedBytes") or 0)),
                 )
             if part == "delta":
                 if not state.restore_delta:
@@ -983,6 +987,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     str(state.restore_delta["data_key"]),
                     str(state.restore_delta.get("compression") or "zstd"),
                     int(state.restore_delta.get("size_bytes") or 0),
+                    int(state.restore_delta.get("unpacked_bytes") or 0),
                 )
             if part == "base":
                 if not state.restore_base:
@@ -993,6 +998,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     str(state.restore_base["data_key"]),
                     str(state.restore_base.get("compression") or "zstd"),
                     int(state.restore_base.get("size_bytes") or 0),
+                    int(state.restore_base.get("unpacked_bytes") or 0),
                 )
             self._send_json(400, {"error": "part must be base, delta, or docker"})
             return None
@@ -1035,7 +1041,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
             resolved = self._resolve_restore_part(qs)
             if resolved is None:
                 return
-            part, restore_key, restore_comp, size_bytes = resolved
+            part, restore_key, restore_comp, size_bytes, unpacked_bytes = resolved
             head_ms = 0
             if size_bytes <= 0:
                 t_head = time.monotonic()
@@ -1061,6 +1067,8 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                 "sizeBytes": size_bytes,
                 "url": s3_url,
             }
+            if unpacked_bytes > 0:
+                resp["unpackedBytes"] = unpacked_bytes
             cache_get = state.sign_cache_url("GET", restore_key, expires=PRESIGN_TTL_SECONDS)
             cache_warm = state.sign_cache_url("WARM", restore_key, expires=PRESIGN_TTL_SECONDS, origin_url=s3_url)
             if cache_get and cache_warm:
@@ -1073,7 +1081,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
             resolved = self._resolve_restore_part(qs)
             if resolved is None:
                 return
-            part, restore_key, restore_comp, size_bytes = resolved
+            part, restore_key, restore_comp, size_bytes, _unpacked_bytes = resolved
             t0 = time.monotonic()
 
             if size_bytes > state.range_threshold:
@@ -1641,6 +1649,17 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
             kind = (qs.get("kind") or ["base"])[0]
             docker_mode_raw = (qs.get("docker") or [""])[0]
             docker_digest = (qs.get("docker_digest") or [""])[0]
+            def _opt_nonneg_int(qkey: str) -> int:
+                raw = (qs.get(qkey) or [""])[0].strip()
+                if not raw:
+                    return 0
+                try:
+                    val = int(raw)
+                    return val if val > 0 else 0
+                except ValueError:
+                    return 0
+            upper_unpacked_bytes = _opt_nonneg_int("unpacked_bytes")
+            docker_unpacked_bytes = _opt_nonneg_int("docker_unpacked_bytes")
             if kind not in ("base", "delta"):
                 self._send_json(400, {"error": "kind must be base or delta"})
                 return
@@ -1702,15 +1721,20 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     "sandbox": state.cfg["sandbox"],
                     "createdAt": now,
                 }
+                if upper_unpacked_bytes > 0:
+                    manifest["unpackedBytes"] = upper_unpacked_bytes
                 base_id = ""
                 if kind == "delta" and state.restore_base is not None:
                     base_id = str(state.restore_base["id"])
-                    manifest["base"] = {
+                    base_obj: dict[str, object] = {
                         "id": base_id,
                         "dataKey": state.restore_base["data_key"],
                         "compression": state.restore_base["compression"],
                         "sizeBytes": int(state.restore_base.get("size_bytes") or 0),
                     }
+                    if int(state.restore_base.get("unpacked_bytes") or 0) > 0:
+                        base_obj["unpackedBytes"] = int(state.restore_base["unpacked_bytes"])
+                    manifest["base"] = base_obj
 
                 docker_owner = ""
                 if docker_mode == "new" and docker_entry is not None:
@@ -1718,6 +1742,8 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     manifest["dockerKey"] = docker_entry["data_key"]
                     manifest["dockerCompression"] = docker_entry["compression"]
                     manifest["dockerSizeBytes"] = int(docker_entry["size_bytes"])
+                    if docker_unpacked_bytes > 0:
+                        manifest["dockerUnpackedBytes"] = docker_unpacked_bytes
                     manifest["dockerOwner"] = docker_owner
                     if docker_digest:
                         manifest["dockerDigest"] = docker_digest
@@ -1727,6 +1753,9 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     manifest["dockerKey"] = str(rd["key"])
                     manifest["dockerCompression"] = str(rd.get("compression") or upper_entry["compression"])
                     manifest["dockerSizeBytes"] = int(rd.get("size_bytes") or 0)
+                    rd_unpacked = int(rd.get("unpacked_bytes") if rd.get("unpacked_bytes") is not None else (rd.get("unpackedBytes") or 0))
+                    if rd_unpacked > 0:
+                        manifest["dockerUnpackedBytes"] = rd_unpacked
                     if docker_owner:
                         manifest["dockerOwner"] = docker_owner
                     if rd.get("digest"):

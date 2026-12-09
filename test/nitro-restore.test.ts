@@ -23,6 +23,7 @@ const GUEST_DIR = join(REPO_ROOT, "src", "providers", "nitro", "guest")
 const BLOB_CACHE_PY = join(GUEST_DIR, "blob-cache.py")
 const LAYER_PY = join(GUEST_DIR, "layer.py")
 const LAUNCH_SH = join(GUEST_DIR, "launch.sh")
+const SNAPSHOT_DAEMON_PY = join(GUEST_DIR, "snapshot-daemon.py")
 
 const hasPython = spawnSync("python3", ["--version"]).status === 0
 const hasCurl = spawnSync("curl", ["--version"]).status === 0
@@ -2699,6 +2700,423 @@ with tarfile.open(fileobj=io.BytesIO(out.stdout), mode="r:") as tf:
         ])
         expect(rCreate.stderr).toBe("")
         expect(rCreate.status).toBe(0)
+      } finally {
+        await srv.close()
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
+})
+
+describe("Item 2B: unpackedBytes metadata, disk fit preflight, and ENOSPC fail-fast", () => {
+  test.skipIf(!hasPython)(
+    "layer.py plan --shell and merge --bytes-file measure deduplicated unpacked bytes (excluding throwaway paths)",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sbx-unpacked-plan-"))
+      try {
+        const disk = join(dir, "disk")
+        const upper = join(disk, "upper")
+        const dockerDir = join(disk, "docker")
+        const baseUpper = join(disk, "base", "upper")
+        const dest = join(dir, "merged")
+        mkdirSync(join(upper, "work"), { recursive: true })
+        mkdirSync(join(upper, "tmp"), { recursive: true })
+        mkdirSync(dockerDir, { recursive: true })
+        mkdirSync(baseUpper, { recursive: true })
+
+        const aPath = join(upper, "work", "a.bin")
+        const linkPath = join(upper, "work", "a-hardlink.bin")
+        writeFileSync(aPath, Buffer.alloc(1200, 0x61))
+        linkSync(aPath, linkPath)
+        writeFileSync(join(upper, "tmp", "scratch.bin"), Buffer.alloc(9000, 0x74))
+        writeFileSync(join(dockerDir, "layer.tar"), Buffer.alloc(750, 0x64))
+        writeFileSync(join(baseUpper, "base.txt"), Buffer.alloc(500, 0x62))
+
+        const planRes = await runCmd("python3", [
+          LAYER_PY,
+          "plan",
+          "--disk",
+          disk,
+          "--upper-dir",
+          upper,
+          "--docker-dir",
+          dockerDir,
+          "--shell",
+        ])
+        expect(planRes.status).toBe(0)
+        // Hardlinked file counted once (1200 bytes), tmp/ excluded (0 bytes), docker counted (750 bytes).
+        expect(planRes.stdout).toContain("SBX_UPPER_BYTES=1200\n")
+        expect(planRes.stdout).toContain("SBX_DOCKER_BYTES=750\n")
+
+        const bytesOut = join(dir, "merged.bytes")
+        const mergeRes = await runCmd("python3", [
+          LAYER_PY,
+          "merge",
+          "--disk",
+          disk,
+          "--upper-dir",
+          upper,
+          "--dest",
+          dest,
+          "--bytes-file",
+          bytesOut,
+        ])
+        expect(mergeRes.status).toBe(0)
+        // Merged upper holds base.txt (500) + a.bin (1200).
+        expect(readFileSync(bytesOut, "utf8").trim()).toBe("1700")
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test.skipIf(!hasPython)(
+    "snapshot-daemon.py /commit stores unpackedBytes/base.unpackedBytes/dockerUnpackedBytes in S3 manifest and returns unpackedBytes on /presign/restore",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sbx-daemon-unpacked-"))
+      const bucket = "unpacked-bucket"
+      const hmacKey = randomBytes(32).toString("hex")
+      const hmacFile = join(dir, "hmac.key")
+      writeFileSync(hmacFile, hmacKey, { mode: 0o600 })
+      const s3Objects = new Map<string, Buffer>()
+      const ext = COMP === "zstd" ? "zst" : "gz"
+      const baseBlob = makeArchive({ "base.txt": "hello\n" })
+      const deltaBlob = makeArchive({ "delta.txt": "world\n" })
+      const dockerBlob = makeArchive({ "docker.bin": "dkr\n" })
+      s3Objects.set(`/${bucket}/snapshots/base-1.tar.${ext}`, baseBlob)
+      s3Objects.set(`/${bucket}/snapshots/base-1.docker.tar.${ext}`, dockerBlob)
+
+      const s3Server = createServer((req, res) => {
+        const pathOnly = (req.url ?? "/").split("?")[0]!
+        const chunks: Buffer[] = []
+        req.on("data", (c) => chunks.push(Buffer.from(c)))
+        req.on("end", () => {
+          const body = Buffer.concat(chunks)
+          if (req.method === "HEAD") {
+            const obj = s3Objects.get(pathOnly)
+            if (!obj) {
+              res.writeHead(404)
+              res.end()
+              return
+            }
+            res.writeHead(200, { "Content-Length": String(obj.length) })
+            res.end()
+            return
+          }
+          if (req.method === "GET") {
+            const obj = s3Objects.get(pathOnly)
+            if (!obj) {
+              res.writeHead(404)
+              res.end("NotFound")
+              return
+            }
+            res.writeHead(200, { "Content-Length": String(obj.length) })
+            res.end(obj)
+            return
+          }
+          if (req.method === "PUT") {
+            s3Objects.set(pathOnly, body)
+            res.writeHead(200, { ETag: '"etag-1"' })
+            res.end()
+            return
+          }
+          res.writeHead(405)
+          res.end()
+        })
+      })
+      await new Promise<void>((r) => s3Server.listen(0, "127.0.0.1", r))
+      const s3Port = (s3Server.address() as { port: number }).port
+
+      const cfgPath = join(dir, "daemon.json")
+      const readyPath = join(dir, "ready.json")
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          listen: "127.0.0.1",
+          port: 0,
+          admin_listen: "127.0.0.1",
+          admin_port: 0,
+          region: "us-west-2",
+          s3_endpoint: `http://127.0.0.1:${s3Port}`,
+          hmac_key_file: hmacFile,
+          state_file: join(dir, "state.enc"),
+          ready_file: readyPath,
+        }),
+      )
+
+      const daemon = spawn("python3", [SNAPSHOT_DAEMON_PY, cfgPath], {
+        env: {
+          ...(process.env as Record<string, string>),
+          AWS_ACCESS_KEY_ID: "AKIA_TEST",
+          AWS_SECRET_ACCESS_KEY: "secret_test",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+
+      try {
+        const deadline = Date.now() + 8000
+        let readyJson: { port: number; adminPort: number } | null = null
+        while (Date.now() < deadline) {
+          if (existsSync(readyPath)) {
+            const raw = readFileSync(readyPath, "utf8").trim()
+            if (raw) {
+              readyJson = JSON.parse(raw)
+              break
+            }
+          }
+          await Bun.sleep(20)
+        }
+        if (!readyJson) throw new Error("snapshot-daemon did not become ready")
+
+        const sbxToken = randomBytes(16).toString("hex")
+        const sessBody = JSON.stringify({
+          podName: "sbx-unpacked",
+          podIp: "127.0.0.1",
+          boot: "b1234567",
+          token: sbxToken,
+          bucket,
+          region: "us-west-2",
+          image: "img:1",
+          arch: "arm64",
+          restoreBase: {
+            id: "base-1",
+            dataKey: `snapshots/base-1.tar.${ext}`,
+            compression: COMP,
+            sizeBytes: baseBlob.length,
+            unpackedBytes: 5_000_000,
+          },
+          restoreDelta: {
+            id: "delta-prev",
+            dataKey: `snapshots/base-1.tar.${ext}`,
+            compression: COMP,
+            sizeBytes: deltaBlob.length,
+            unpackedBytes: 250_000,
+          },
+          restoreDocker: {
+            key: `snapshots/base-1.docker.tar.${ext}`,
+            compression: COMP,
+            sizeBytes: dockerBlob.length,
+            unpackedBytes: 900_000,
+            owner: "base-1",
+            digest: "sha256:old",
+          },
+        })
+        const ts = String(Math.floor(Date.now() / 1000))
+        const bodyHash = createHash("sha256").update(sessBody).digest("hex")
+        const sig = createHmac("sha256", hmacKey).update(`PUT\n/admin/sessions/sbx-unpacked\n${ts}\n${bodyHash}`).digest("hex")
+        const putRes = await fetch(`http://127.0.0.1:${readyJson.adminPort}/admin/sessions/sbx-unpacked`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json", "X-Sbx-Timestamp": ts, "X-Sbx-Signature": sig },
+          body: sessBody,
+        })
+        expect(putRes.status).toBe(200)
+
+        const basePresign = (await (
+          await fetch(`http://127.0.0.1:${readyJson.port}/presign/restore?part=base`, {
+            headers: { "X-Sbx-Snapshot-Token": sbxToken },
+          })
+        ).json()) as Record<string, any>
+        expect(basePresign.unpackedBytes).toBe(5_000_000)
+
+        const deltaPresign = (await (
+          await fetch(`http://127.0.0.1:${readyJson.port}/presign/restore?part=delta`, {
+            headers: { "X-Sbx-Snapshot-Token": sbxToken },
+          })
+        ).json()) as Record<string, any>
+        expect(deltaPresign.unpackedBytes).toBe(250_000)
+
+        const dockerPresign = (await (
+          await fetch(`http://127.0.0.1:${readyJson.port}/presign/restore?part=docker`, {
+            headers: { "X-Sbx-Snapshot-Token": sbxToken },
+          })
+        ).json()) as Record<string, any>
+        expect(dockerPresign.unpackedBytes).toBe(900_000)
+
+        const snapId = "sbx-unpacked-b1234567-s1"
+        const upUpper = await fetch(`http://127.0.0.1:${readyJson.port}/upload?id=${snapId}&part=upper&compression=${COMP}`, {
+          method: "PUT",
+          headers: { "X-Sbx-Snapshot-Token": sbxToken },
+          body: deltaBlob,
+        })
+        expect(upUpper.status).toBe(200)
+
+        const upDocker = await fetch(`http://127.0.0.1:${readyJson.port}/upload?id=${snapId}&part=docker&compression=${COMP}`, {
+          method: "PUT",
+          headers: { "X-Sbx-Snapshot-Token": sbxToken },
+          body: dockerBlob,
+        })
+        expect(upDocker.status).toBe(200)
+
+        const commitRes = await fetch(
+          `http://127.0.0.1:${readyJson.port}/commit?id=${snapId}&kind=delta&docker=new&docker_digest=sha256:newdkr&unpacked_bytes=123456&docker_unpacked_bytes=78910`,
+          { method: "POST", headers: { "X-Sbx-Snapshot-Token": sbxToken }, body: "{}" },
+        )
+        expect(commitRes.status).toBe(200)
+        const manifestRaw = s3Objects.get(`/${bucket}/snapshots/${snapId}.json`)
+        expect(manifestRaw).toBeDefined()
+        const manifest = JSON.parse(manifestRaw!.toString("utf8")) as Record<string, any>
+        expect(manifest.unpackedBytes).toBe(123456)
+        expect(manifest.dockerUnpackedBytes).toBe(78910)
+        expect(manifest.base.unpackedBytes).toBe(5_000_000)
+      } finally {
+        daemon.kill("SIGKILL")
+        await new Promise<void>((r) => daemon.once("exit", () => r()))
+        await new Promise<void>((r) => s3Server.close(() => r()))
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test.skipIf(!hasPython)(
+    "layer.py check-fit, restore-direct, and launch.sh --restore fail immediately with exit 28 and 0 downloads when snapshot exceeds disk, and detect ENOSPC despite decompress SIGPIPE",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sbx-disk-fit-"))
+      const blob = makeArchive({ "upper/file.txt": "hello\n" })
+      const srv = makeRangeServer(new Map([["/snap.tar", blob]]))
+      const port = await srv.start()
+      try {
+        const disk = join(dir, "disk")
+        mkdirSync(disk, { recursive: true })
+        const hugeBytes = 100 * 1024 * 1024 * 1024 * 1024 // 100 TiB
+
+        const tooBigDirect = join(dir, "too-big-direct.json")
+        writeFileSync(
+          tooBigDirect,
+          JSON.stringify({
+            base: {
+              s3Url: `http://127.0.0.1:${port}/snap.tar`,
+              compression: COMP,
+              sizeBytes: blob.length,
+              unpackedBytes: hugeBytes,
+            },
+          }),
+        )
+        const restoreJson = join(dir, "restore.json")
+        writeFileSync(restoreJson, JSON.stringify({ base: { compression: COMP, unpackedBytes: hugeBytes } }))
+        const tokenFile = join(dir, "token")
+        writeFileSync(tokenFile, "tok")
+
+        // 1. check-fit refuses oversized direct manifest and restore.json with exit 28
+        const fitDirect = await runCmd("python3", [LAYER_PY, "check-fit", "--disk", disk, "--direct-json", tooBigDirect, "--phase", "sync"])
+        expect(fitDirect.status).toBe(28)
+        expect(fitDirect.stderr).toContain("raise [nitro] disk_gib")
+
+        const fitRestore = await runCmd("python3", [LAYER_PY, "check-fit", "--disk", disk, "--restore-json", restoreJson])
+        expect(fitRestore.status).toBe(28)
+
+        // 2. layer.py restore-direct refuses before making any HTTP GET
+        const rDirectFail = await runCmd("python3", [LAYER_PY, "restore-direct", "--disk", disk, "--direct-json", tooBigDirect, "--phase", "sync"])
+        expect(rDirectFail.status).toBe(28)
+        expect(srv.requests).toBe(0)
+
+        // 3. launch.sh --restore fails fast with exit 28 and 0 downloads when SBX_RESTORE_RETURN_ON_ERR=1
+        const rLaunchFail = await runCmd(
+          "bash",
+          [LAUNCH_SH, "--restore", disk, restoreJson, "", tokenFile, LAYER_PY, tooBigDirect],
+          { env: { ...(process.env as Record<string, string>), SBX_RUN_DIR: join(dir, "run"), SBX_RESTORE_RETURN_ON_ERR: "1" } },
+        )
+        expect(rLaunchFail.status).toBe(28)
+        expect(srv.requests).toBe(0)
+
+        // 4. Succeeds cleanly when unpackedBytes fits
+        const fitsDirect = join(dir, "fits-direct.json")
+        writeFileSync(
+          fitsDirect,
+          JSON.stringify({
+            base: {
+              s3Url: `http://127.0.0.1:${port}/snap.tar`,
+              compression: COMP,
+              sizeBytes: blob.length,
+              unpackedBytes: 1024,
+            },
+          }),
+        )
+        const rFitOk = await runCmd("python3", [LAYER_PY, "check-fit", "--disk", disk, "--direct-json", fitsDirect])
+        expect(rFitOk.status).toBe(0)
+        const rRestoreOk = await runCmd("python3", [LAYER_PY, "restore-direct", "--disk", disk, "--direct-json", fitsDirect, "--phase", "sync"])
+        expect(rRestoreOk.status).toBe(0)
+        expect(srv.requests).toBe(1)
+        expect(readFileSync(join(disk, "base", "upper", "file.txt"), "utf8")).toBe("hello\n")
+
+        // 5. Python unit checks: _disk_available_bytes across distinct st_dev & SIGPIPE not masking ENOSPC DiskFullError, nor falling back cache -> S3
+        const pyUnit = `
+import importlib.util, os, subprocess, sys
+
+spec = importlib.util.spec_from_file_location("sbx_layer_u", ${JSON.stringify(LAYER_PY)})
+layer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(layer)
+
+class FakeStat:
+    def __init__(self, st_dev):
+        self.st_dev = st_dev
+        self.st_mode = 0o040755
+class FakeVfs:
+    def __init__(self, f_bavail, f_frsize=4096):
+        self.f_bavail = f_bavail
+        self.f_frsize = f_frsize
+
+orig_stat, orig_statvfs = os.stat, os.statvfs
+try:
+    os.stat = lambda p, *a, **k: FakeStat(1 if "backing" in str(p) else 2)
+    os.statvfs = lambda p: FakeVfs(100) if "backing" in str(p) else FakeVfs(10_000)
+    avail = layer._disk_available_bytes(${JSON.stringify(disk)}, "/tmp/backing")
+    assert avail == 100 * 4096, avail
+finally:
+    os.stat, os.statvfs = orig_stat, orig_statvfs
+
+class FakeProc:
+    def __init__(self, rc, stdin=None):
+        self._rc = rc
+        self.stdin = stdin
+        self.stderr = None
+    def wait(self):
+        return self._rc
+
+pipe = layer._ExtractPipeline(FakeProc(141, stdin=None), FakeProc(2))
+pipe.tar_err.extend(b"tar: big.bin: Cannot write: No space left on device\\n")
+try:
+    layer._finish_extract_pipeline("test-enospc", pipe)
+    raise AssertionError("expected DiskFullError")
+except layer.DiskFullError as e:
+    assert "ran out of disk space" in str(e), str(e)
+
+# Cache ENOSPC must raise DiskFullError directly without calling S3 fallback
+s3_called = False
+def fail_s3(*a, **k):
+    global s3_called
+    s3_called = True
+def cache_enospc(*a, **k):
+    raise layer.DiskFullError("full during cache restore")
+orig_stream, orig_direct = layer._stream_url_to_tar, layer.restore_direct_url
+try:
+    layer._stream_url_to_tar = cache_enospc
+    layer.restore_direct_url = fail_s3
+    owned = ${JSON.stringify(join(dir, "owned-clean"))}
+    os.makedirs(owned, exist_ok=True)
+    open(os.path.join(owned, "partial"), "wb").write(b"x")
+    try:
+        layer._restore_direct_layer({
+            "name": "base",
+            "phase": "sync",
+            "target_dir": owned,
+            "owned_dir": owned,
+            "cache_url": "http://127.0.0.1:1/cache",
+            "s3_url": "http://127.0.0.1:1/s3",
+            "cache_warm_url": "",
+            "pull_through": False,
+            "compression": "zstd",
+            "size_bytes": 100,
+        }, range_threshold=1024, range_chunk=1024, range_workers=1, read_timeout=5.0)
+        raise AssertionError("expected DiskFullError")
+    except layer.DiskFullError:
+        assert not s3_called, "should not fall back to S3 on DiskFullError"
+        assert os.listdir(owned) == [], os.listdir(owned)
+finally:
+    layer._stream_url_to_tar, layer.restore_direct_url = orig_stream, orig_direct
+`
+        const pyRes = await runCmd("python3", ["-c", pyUnit])
+        expect(pyRes.stderr).toBe("")
+        expect(pyRes.status).toBe(0)
       } finally {
         await srv.close()
         rmSync(dir, { recursive: true, force: true })

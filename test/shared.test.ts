@@ -18,7 +18,8 @@ import { fakeProvider, type FakeProvider } from "./fake-provider.ts"
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), "sbx-shared-test-")))
 process.env.SBX_CONFIG_DIR = join(TMP, "config")
 process.env.SBX_STATE_DIR = join(TMP, "state")
-const { makeEngine } = await import("../src/core/engine.ts")
+const { BOOT_DEADLINE_SECONDS, makeEngine } = await import("../src/core/engine.ts")
+const { wakeReport } = await import("../src/core/report.ts")
 const state = await import("../src/core/state.ts")
 const EMPTY_DIR = join(TMP, "profile")
 mkdirSync(EMPTY_DIR)
@@ -783,6 +784,99 @@ describe("a scheduled wake", () => {
     expect(await cron.does((e) => e.wakeDue(at("2026-12-07T08:01:10Z")))).toEqual([])
     await alice.does((e) => e.sync)
     expect((alice.store.get("api")!.plugins.core!.wake as { error: string }).error).toContain("boot failed: no disk")
+  })
+
+  test("an unattended scheduled wake failure stops the pod, resets status to asleep, clears boot, and retries on the next scheduled slot", async () => {
+    const { provider, alice, cron } = await scheduled({ cron: "0 8 * * 1-5", tz: "UTC" })
+    provider.exec = () => ({ stdout: "failed: disk full\n" })
+    const [failed] = await cron.does((e) => e.wakeDue(at("2026-12-07T08:00:10Z")))
+    expect(failed).toMatchObject({ sandbox: "api", outcome: "failed" })
+    expect(provider.running()).toHaveLength(0)
+
+    await alice.does((e) => e.sync)
+    const afterFail = alice.store.get("api")!
+    expect(afterFail).toMatchObject({ status: "asleep", instanceId: null })
+    expect("boot" in (afterFail.plugins.core ?? {})).toBe(false)
+    expect((afterFail.plugins.core!.wake as { error: string }).error).toContain("boot failed: disk full")
+
+    // Does not retry 1m later within the same slot.
+    expect(await cron.does((e) => e.wakeDue(at("2026-12-07T08:01:10Z")))).toEqual([])
+
+    // Next scheduled slot wakes cleanly once healthy.
+    provider.exec = () => undefined
+    expect(await cron.does((e) => e.wakeDue(at("2026-12-08T08:00:10Z")))).toEqual([{ sandbox: "api", outcome: "woken" }])
+    await alice.does((e) => e.sync)
+    expect(alice.store.get("api")).toMatchObject({ status: "awake" })
+    expect("boot" in (alice.store.get("api")!.plugins.core ?? {})).toBe(false)
+    expect(wakeReport(alice.store.get("api")!, at("2026-12-08T08:00:10Z"))?.error).toBeNull()
+  })
+
+  test("a sandbox stuck booting past the deadline is stopped and marked failed on non-due watchAwake and retried on the next due wake", async () => {
+    const { provider, alice, cron } = await scheduled({ cron: "0 8,16 * * *", tz: "UTC" })
+    // Simulate a sandbox mid-boot at 08:00 that never reached ready (left awake in shared registry with `boot`).
+    await alice.does((e) => e.up("api"))
+    const stuckInst = alice.store.get("api")!.instanceId!
+    const stuckAt = at("2026-12-07T08:00:00Z")
+    alice.store.plugin("api", "core").set({ boot: { id: stuckInst, at: stuckAt, unattended: true } })
+    const raw = JSON.parse(provider.registry.get("sandbox/api")!)
+    raw.sandbox.plugins.core.boot = { id: stuckInst, at: stuckAt, unattended: true }
+    raw.sandbox.plugins.core.wake = { ...raw.sandbox.plugins.core.wake, last: stuckAt }
+    raw.sandbox.rev += 1
+    provider.registry.set("sandbox/api", JSON.stringify(raw))
+
+    // Before the deadline (9m later), watchAwake leaves it alone.
+    expect(await cron.does((e) => e.wakeDue(stuckAt + BOOT_DEADLINE_SECONDS - 60))).toEqual([])
+    expect(provider.running()).toHaveLength(1)
+
+    // Past the 10m deadline on a non-due minute: watchAwake reaps it, stops the pod, sets asleep, and records wake.error.
+    expect(await cron.does((e) => e.wakeDue(stuckAt + BOOT_DEADLINE_SECONDS + 30))).toEqual([])
+    expect(provider.running()).toHaveLength(0)
+    await alice.does((e) => e.sync)
+    const reaped = alice.store.get("api")!
+    expect(reaped).toMatchObject({ status: "asleep", instanceId: null })
+    expect("boot" in (reaped.plugins.core ?? {})).toBe(false)
+    expect(wakeReport(reaped, stuckAt + BOOT_DEADLINE_SECONDS + 30)?.error).toMatch(/boot timed out after 1[01]m without reaching ready/)
+
+    // Next due slot (16:00) retries instead of treating it as awake, and reaches ready cleanly (no `boot` key).
+    expect(await cron.does((e) => e.wakeDue(at("2026-12-07T16:00:10Z")))).toEqual([{ sandbox: "api", outcome: "woken" }])
+    expect(provider.running()).toHaveLength(1)
+    await alice.does((e) => e.sync)
+    const recovered = alice.store.get("api")!
+    expect(recovered.status).toBe("awake")
+    expect("boot" in (recovered.plugins.core ?? {})).toBe(false)
+
+    // A sandbox that reached ready (no `boot` key) stays awake across future due checks > 10m later,
+    // while a sandbox still stuck booting right at a due minute (>10m) is reaped and retried inline.
+    expect(await cron.does((e) => e.wakeDue(at("2026-12-08T08:00:10Z")))).toEqual([{ sandbox: "api", outcome: "awake" }])
+
+    const secondInst = alice.store.get("api")!.instanceId!
+    const stuckAt2 = at("2026-12-08T08:00:00Z")
+    const raw2 = JSON.parse(provider.registry.get("sandbox/api")!)
+    raw2.sandbox.plugins.core.boot = { id: secondInst, at: stuckAt2, unattended: true }
+    raw2.sandbox.rev += 1
+    provider.registry.set("sandbox/api", JSON.stringify(raw2))
+    expect(await cron.does((e) => e.wakeDue(at("2026-12-08T16:00:10Z")))).toEqual([{ sandbox: "api", outcome: "woken" }])
+    expect(provider.instances.find((i) => i.id === secondInst)!.running).toBe(false)
+    expect(provider.running()).toHaveLength(1)
+  })
+
+  test("an unscheduled interactive boot failure stays running for inspection past the deadline", async () => {
+    const provider = account()
+    const alice = await person("alice", provider)
+    const cron = await person("cron", provider)
+    provider.exec = () => ({ stdout: "failed: repo clone\n" })
+    const nowSpy = spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-07T07:00:00Z"))
+    try {
+      expect(await alice.refused((e) => e.up("api"))).toContain("boot failed: repo clone")
+    } finally {
+      nowSpy.mockRestore()
+    }
+    expect(provider.running()).toHaveLength(1)
+    expect(alice.store.get("api")!.plugins.core!.boot).toMatchObject({ id: "sb-1" })
+    await cron.does((e) => e.wakeDue(at("2026-12-07T07:20:00Z")))
+    expect(provider.running()).toHaveLength(1)
+    await alice.does((e) => e.sync)
+    expect(alice.store.get("api")!.status).toBe("awake")
   })
 
   test("someone else is changing it right then: looked at again the next minute", async () => {

@@ -798,6 +798,7 @@ export interface SnapshotBaseRef {
   readonly dataKey: string
   readonly compression: "zstd" | "gzip"
   readonly sizeBytes: number
+  readonly unpackedBytes?: number
 }
 
 export interface SnapshotManifest {
@@ -808,12 +809,14 @@ export interface SnapshotManifest {
   readonly compression: "zstd" | "gzip"
   readonly dataKey: string
   readonly sizeBytes: number
+  readonly unpackedBytes?: number
   readonly kind?: "base" | "delta"
   /** For kind = "delta": the single base snapshot this delta sits on top of (never another delta). */
   readonly base?: SnapshotBaseRef
   readonly dockerKey?: string
   readonly dockerCompression?: "zstd" | "gzip"
   readonly dockerSizeBytes?: number
+  readonly dockerUnpackedBytes?: number
   readonly dockerOwner?: string
   readonly dockerDigest?: string
   readonly sandbox?: string

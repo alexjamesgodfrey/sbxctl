@@ -109,32 +109,63 @@ export const buildRestoreParts = (restore?: SnapshotManifest) => {
   const restoreBase = restore
     ? isDelta
       ? restore.base!
-      : { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }
+      : {
+          id: restore.id,
+          dataKey: restore.dataKey,
+          compression: restore.compression,
+          sizeBytes: restore.sizeBytes,
+          ...(restore.unpackedBytes ? { unpackedBytes: restore.unpackedBytes } : {}),
+        }
     : undefined
   const restoreDelta =
     restore && isDelta
-      ? { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }
+      ? {
+          id: restore.id,
+          dataKey: restore.dataKey,
+          compression: restore.compression,
+          sizeBytes: restore.sizeBytes,
+          ...(restore.unpackedBytes ? { unpackedBytes: restore.unpackedBytes } : {}),
+        }
       : undefined
   const restoreDocker = restore?.dockerKey
     ? {
         key: restore.dockerKey,
         compression: restore.dockerCompression ?? restore.compression,
         size_bytes: restore.dockerSizeBytes ?? 0,
+        ...(restore.dockerUnpackedBytes ? { unpacked_bytes: restore.dockerUnpackedBytes } : {}),
         owner: restore.dockerOwner ?? restore.id,
         digest: restore.dockerDigest ?? "",
       }
     : undefined
   const restoreJson = restoreBase
     ? JSON.stringify({
-        base: { compression: restoreBase.compression },
-        ...(restoreDelta ? { delta: { compression: restoreDelta.compression } } : {}),
-        ...(restoreDocker ? { docker: { compression: restoreDocker.compression } } : {}),
+        base: {
+          compression: restoreBase.compression,
+          ...(restoreBase.unpackedBytes ? { unpackedBytes: restoreBase.unpackedBytes } : {}),
+        },
+        ...(restoreDelta
+          ? {
+              delta: {
+                compression: restoreDelta.compression,
+                ...(restoreDelta.unpackedBytes ? { unpackedBytes: restoreDelta.unpackedBytes } : {}),
+              },
+            }
+          : {}),
+        ...(restoreDocker
+          ? {
+              docker: {
+                compression: restoreDocker.compression,
+                ...(restoreDocker.unpacked_bytes ? { unpackedBytes: restoreDocker.unpacked_bytes } : {}),
+              },
+            }
+          : {}),
       })
     : ""
   const restoreMetaJson = JSON.stringify({
     has_base: Boolean(restoreBase),
     ...(restoreBase ? { base_id: restoreBase.id } : {}),
     base_bytes: restoreBase?.sizeBytes ?? 0,
+    base_unpacked_bytes: restoreBase?.unpackedBytes ?? 0,
     has_docker: Boolean(restoreDocker),
     docker_digest: restoreDocker?.digest ?? "",
   })
@@ -179,6 +210,7 @@ export const buildSnapshotSessionPayload = (opts: {
             dataKey: restoreBase.dataKey,
             compression: restoreBase.compression,
             sizeBytes: restoreBase.sizeBytes,
+            ...(restoreBase.unpackedBytes ? { unpackedBytes: restoreBase.unpackedBytes } : {}),
           },
         }
       : {}),
@@ -189,6 +221,7 @@ export const buildSnapshotSessionPayload = (opts: {
             dataKey: restoreDelta.dataKey,
             compression: restoreDelta.compression,
             sizeBytes: restoreDelta.sizeBytes,
+            ...(restoreDelta.unpackedBytes ? { unpackedBytes: restoreDelta.unpackedBytes } : {}),
           },
         }
       : {}),
@@ -198,6 +231,7 @@ export const buildSnapshotSessionPayload = (opts: {
             key: restoreDocker.key,
             compression: restoreDocker.compression,
             sizeBytes: restoreDocker.size_bytes,
+            ...(restoreDocker.unpacked_bytes ? { unpackedBytes: restoreDocker.unpacked_bytes } : {}),
             owner: restoreDocker.owner,
             digest: restoreDocker.digest,
           },

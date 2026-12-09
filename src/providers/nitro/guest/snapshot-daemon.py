@@ -911,6 +911,7 @@ def _normalize_restore_layer(raw: object) -> dict | None:
         "data_key": data_key.strip(),
         "compression": str(raw.get("compression") or "zstd"),
         "size_bytes": int(raw.get("sizeBytes") if raw.get("sizeBytes") is not None else (raw.get("size_bytes") or 0)),
+        "unpacked_bytes": int(raw.get("unpackedBytes") if raw.get("unpackedBytes") is not None else (raw.get("unpacked_bytes") or 0)),
     }
 
 
@@ -924,6 +925,7 @@ def _normalize_restore_docker(raw: object) -> dict | None:
         "key": key.strip(),
         "compression": str(raw.get("compression") or "zstd"),
         "size_bytes": int(raw.get("sizeBytes") if raw.get("sizeBytes") is not None else (raw.get("size_bytes") or 0)),
+        "unpacked_bytes": int(raw.get("unpackedBytes") if raw.get("unpackedBytes") is not None else (raw.get("unpacked_bytes") or 0)),
     }
     if raw.get("owner"):
         out["owner"] = str(raw["owner"])
@@ -2122,7 +2124,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
 
         def _resolve_restore_part(
             self, sess: TenantSession, qs: dict[str, list[str]]
-        ) -> tuple[str, str, str, int] | None:
+        ) -> tuple[str, str, str, int, int] | None:
             part = "docker" if (qs.get("docker") or [""])[0] == "1" else (qs.get("part") or ["base"])[0]
             if part == "docker":
                 if not sess.restore_docker:
@@ -2133,6 +2135,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     str(sess.restore_docker["key"]),
                     str(sess.restore_docker.get("compression") or "zstd"),
                     int(sess.restore_docker.get("size_bytes") or 0),
+                    int(sess.restore_docker.get("unpacked_bytes") or 0),
                 )
             if part == "delta":
                 if not sess.restore_delta:
@@ -2143,6 +2146,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     str(sess.restore_delta["data_key"]),
                     str(sess.restore_delta.get("compression") or "zstd"),
                     int(sess.restore_delta.get("size_bytes") or 0),
+                    int(sess.restore_delta.get("unpacked_bytes") or 0),
                 )
             if part == "base":
                 if not sess.restore_base:
@@ -2153,6 +2157,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     str(sess.restore_base["data_key"]),
                     str(sess.restore_base.get("compression") or "zstd"),
                     int(sess.restore_base.get("size_bytes") or 0),
+                    int(sess.restore_base.get("unpacked_bytes") or 0),
                 )
             self._send_json(400, {"error": "part must be base, delta, or docker"})
             return None
@@ -2224,7 +2229,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             resolved = self._resolve_restore_part(sess, qs)
             if resolved is None:
                 return
-            part, restore_key, restore_comp, size_bytes = resolved
+            part, restore_key, restore_comp, size_bytes, unpacked_bytes = resolved
             if size_bytes <= 0:
                 try:
                     headed = sess.s3.head_object(restore_key)
@@ -2247,6 +2252,8 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 "sizeBytes": size_bytes,
                 "url": s3_url,
             }
+            if unpacked_bytes > 0:
+                resp["unpackedBytes"] = unpacked_bytes
             cache_get = daemon.sign_cache_url("GET", restore_key, expires=PRESIGN_TTL_SECONDS)
             cache_warm = daemon.sign_cache_url("WARM", restore_key, expires=PRESIGN_TTL_SECONDS, origin_url=s3_url)
             if cache_get and cache_warm:
@@ -2258,7 +2265,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             resolved = self._resolve_restore_part(sess, qs)
             if resolved is None:
                 return
-            _part, restore_key, restore_comp, size_bytes = resolved
+            _part, restore_key, restore_comp, size_bytes, _unpacked_bytes = resolved
 
             if size_bytes > daemon.range_threshold:
                 chunk_size = max(1, daemon.range_chunk)
@@ -2965,6 +2972,17 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             kind = (qs.get("kind") or ["base"])[0]
             docker_mode_raw = (qs.get("docker") or [""])[0]
             docker_digest = (qs.get("docker_digest") or [""])[0]
+            def _opt_nonneg_int(qkey: str) -> int:
+                raw = (qs.get(qkey) or [""])[0].strip()
+                if not raw:
+                    return 0
+                try:
+                    val = int(raw)
+                    return val if val > 0 else 0
+                except ValueError:
+                    return 0
+            upper_unpacked_bytes = _opt_nonneg_int("unpacked_bytes")
+            docker_unpacked_bytes = _opt_nonneg_int("docker_unpacked_bytes")
             if kind not in ("base", "delta"):
                 self._send_json(400, {"error": "kind must be base or delta"})
                 return
@@ -2979,7 +2997,17 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(503, {"error": "snapshot proxy shutting down"})
                 return
             try:
-                self._handle_commit_inner(sess, snap_id, body, kind, docker_mode_raw, docker_digest, is_exit)
+                self._handle_commit_inner(
+                    sess,
+                    snap_id,
+                    body,
+                    kind,
+                    docker_mode_raw,
+                    docker_digest,
+                    is_exit,
+                    upper_unpacked_bytes=upper_unpacked_bytes,
+                    docker_unpacked_bytes=docker_unpacked_bytes,
+                )
             finally:
                 daemon.end_commit()
 
@@ -2992,6 +3020,9 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             docker_mode_raw: str,
             docker_digest: str,
             is_exit: bool,
+            *,
+            upper_unpacked_bytes: int = 0,
+            docker_unpacked_bytes: int = 0,
         ) -> None:
             allowed_local_keys = {
                 f"snapshots/{snap_id}.tar.zst": ("upper", "zstd"),
@@ -3159,17 +3190,22 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     "sandbox": sess.sandbox,
                     "createdAt": now,
                 }
+                if upper_unpacked_bytes > 0:
+                    manifest["unpackedBytes"] = upper_unpacked_bytes
                 if daemon.node_name:
                     manifest["cacheNode"] = daemon.node_name
                 base_id = ""
                 if kind == "delta" and sess.restore_base is not None:
                     base_id = str(sess.restore_base["id"])
-                    manifest["base"] = {
+                    base_obj: dict[str, object] = {
                         "id": base_id,
                         "dataKey": sess.restore_base["data_key"],
                         "compression": sess.restore_base["compression"],
                         "sizeBytes": int(sess.restore_base.get("size_bytes") or 0),
                     }
+                    if int(sess.restore_base.get("unpacked_bytes") or 0) > 0:
+                        base_obj["unpackedBytes"] = int(sess.restore_base["unpacked_bytes"])
+                    manifest["base"] = base_obj
 
                 docker_owner = ""
                 if docker_mode == "new" and docker_entry is not None:
@@ -3177,6 +3213,8 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     manifest["dockerKey"] = docker_entry["data_key"]
                     manifest["dockerCompression"] = docker_entry["compression"]
                     manifest["dockerSizeBytes"] = int(docker_entry["size_bytes"])
+                    if docker_unpacked_bytes > 0:
+                        manifest["dockerUnpackedBytes"] = docker_unpacked_bytes
                     manifest["dockerOwner"] = docker_owner
                     if docker_digest:
                         manifest["dockerDigest"] = docker_digest
@@ -3186,6 +3224,8 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     manifest["dockerKey"] = str(rd["key"])
                     manifest["dockerCompression"] = str(rd.get("compression") or upper_entry["compression"])
                     manifest["dockerSizeBytes"] = int(rd.get("size_bytes") or 0)
+                    if int(rd.get("unpacked_bytes") or 0) > 0:
+                        manifest["dockerUnpackedBytes"] = int(rd["unpacked_bytes"])
                     if docker_owner:
                         manifest["dockerOwner"] = docker_owner
                     if rd.get("digest"):
