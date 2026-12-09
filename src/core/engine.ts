@@ -93,13 +93,19 @@ const handles = new WeakMap<ProviderInstance, Instance>()
 const handle = (instance: ProviderInstance): Instance => {
   let cached = handles.get(instance)
   if (!cached) {
-    cached = {
+    const built: Instance & {
+      admitEdgePerson?: (person: string, creds: { readonly token: string; readonly login: string }) => Promise<void>
+    } = {
       id: instance.id,
       exec: (command, options) => promise(instance.exec(command, options)),
       tunnelUrl: (port) => promise(instance.tunnelUrl(port)),
       connectToken: (port, metadata) => promise(instance.connectToken(port, metadata)),
       sidecarExec: (sidecar, command, options) => promise(instance.sidecarExec(sidecar, command, options)),
+      ...(instance.admitEdgePerson
+        ? { admitEdgePerson: (person: string, creds: { readonly token: string; readonly login: string }) => promise(instance.admitEdgePerson!(person, creds)) }
+        : {}),
     }
+    cached = built
     handles.set(instance, cached)
   }
   return cached
@@ -1076,21 +1082,17 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         dispatchEvent("created")
 
         const recordBoot = eachParallelSoft("recording the boot", (p) => (part(p) && p.afterBoot ? lift(p.id, () => p.afterBoot!(wctx(p, current, flags), handle(instance))) : undefined))
-        let sawStreamPairUrl = false
         yield* Effect.all(
           [
             Effect.gen(function* () {
-              if (instance.bundleDelivered) {
-                yield* waitReady(instance, 600, { onEvent: dispatchEvent })
-              } else if (useStdinBoot && instance.streamBoot) {
+              if (instance.streamBoot) {
                 let last = ""
                 const streamed = yield* instance.streamBoot(
-                  compactPayload ?? encodeCompactPayload(bundle.files),
+                  compactPayload ?? (instance.bundleDelivered ? "" : encodeCompactPayload(bundle.files)),
                   (line) => {
                     if (line.startsWith("E:")) {
                       dispatchEvent(line.slice(2))
                     } else if (line.startsWith("P:")) {
-                      sawStreamPairUrl = true
                       dispatchEvent(`t3:pair-url:${line.slice(2)}`)
                     } else if (line.startsWith("S:")) {
                       const state = line.slice(2)
@@ -1113,6 +1115,8 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
                 if (streamed.eof) {
                   yield* waitReady(instance, 600, { last, onEvent: dispatchEvent })
                 }
+              } else if (instance.bundleDelivered) {
+                yield* waitReady(instance, 600, { onEvent: dispatchEvent })
               } else if (provider.supportsCompactWatch || provider.name === "modal") {
                 let uploaded = false
                 let last = ""
@@ -1178,9 +1182,6 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
           ),
         )
         if (pendingEvents.length) yield* Effect.promise(() => Promise.allSettled(pendingEvents))
-        if (sawStreamPairUrl) {
-          yield* Effect.ignore(instance.exec("rm -f /run/sbx/t3-pair-url", { timeoutSeconds: 10 }))
-        }
         yield* recordBoot
         if (notes(name).get().sync === true) notes(name).set({ sync: false })
         say(`${name} ready in ${Math.round((Date.now() - t0) / 1000)}s`)

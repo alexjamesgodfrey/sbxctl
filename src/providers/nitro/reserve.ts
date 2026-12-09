@@ -208,7 +208,10 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
     const ownerLabel = labelOf(me())
     let pods: KubeObject[]
     if (request.warm) {
-      await cluster.ensureStandbyConfigMap()
+      const [, proxyInfo] = await Promise.all([
+        cluster.ensureRuntimeConfigMap(),
+        cluster.loadSharedProxyInfo().catch(() => null),
+      ])
       pods = Array.from({ length: request.count }, (_, i) =>
         cluster.standbyPodSpec({
           reservationId: id,
@@ -223,6 +226,7 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
           arch,
           ...(key ? { reservationKey: key } : {}),
           ...(initImages.length ? { initImages } : {}),
+          agentMasterKey: proxyInfo?.agentMasterKey ?? null,
         }),
       )
     } else {
