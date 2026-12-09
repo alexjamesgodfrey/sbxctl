@@ -2862,6 +2862,14 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       return { hosts, snapshotUrl, egressCaCrt, egressCaHash }
     }
 
+    let activeStandbyLease: string | undefined = decision?.leasedStandby
+    const releaseActiveStandbyLease = (candName?: string) => {
+      const target = candName ?? activeStandbyLease
+      if (!target || !sched?.releaseStandbyLease) return
+      if (target === activeStandbyLease) activeStandbyLease = undefined
+      void sched.releaseStandbyLease(clusterKey, target).catch(() => undefined)
+    }
+
     try {
       let claimedPod: string | null = null
       let claimedNode: string | undefined
@@ -2961,9 +2969,16 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
               invalidateSharedProxyInfo()
               return null
             }
+            if (candName === activeStandbyLease) releaseActiveStandbyLease(candName)
+            else releaseActiveStandbyLease()
             throw cause
           }
-          if (claimRes.status === 409) continue
+          if (claimRes.status === 409) {
+            if (candName === activeStandbyLease) activeStandbyLease = undefined
+            continue
+          }
+          if (candName === activeStandbyLease) activeStandbyLease = undefined
+          else if (activeStandbyLease) releaseActiveStandbyLease()
 
           // Atomic claim won (HTTP 200)! Guest boot is now streaming into `bootStream`.
           // Wrap post-claim setup in try/catch so a failure in registerSharedSessionsForPod or patchP
@@ -2974,7 +2989,13 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
               cleanupProxySessionsFor(pod, runningRef).catch(() => undefined),
             ])
             podRuntimeMeta.delete(candName)
-            if (sched) await sched.invalidate(clusterKey, pod).catch(() => undefined)
+            if (sched) {
+              await Promise.all([
+                sched.removePod(clusterKey, candName).catch(() => undefined),
+                sched.releaseStandbyLease?.(clusterKey, candName).catch(() => undefined),
+                sched.invalidate(clusterKey, pod).catch(() => undefined),
+              ])
+            }
           }
 
           void claimRes.done.then(
@@ -3116,10 +3137,17 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             claimedPod = candName
             claimedNode = cand.spec?.nodeName ? String(cand.spec.nodeName) : undefined
             claimedStandbyObj = patched
+            if (candName === activeStandbyLease) activeStandbyLease = undefined
+            else if (activeStandbyLease) releaseActiveStandbyLease()
             if (sched) void sched.upsertPod(clusterKey, patched).catch(() => undefined)
             return true
           } catch (cause) {
-            if (cause instanceof KubeStatusError && (cause.status === 409 || cause.status === 422)) continue
+            if (cause instanceof KubeStatusError && (cause.status === 409 || cause.status === 422)) {
+              if (candName === activeStandbyLease) activeStandbyLease = undefined
+              continue
+            }
+            if (candName === activeStandbyLease) releaseActiveStandbyLease(candName)
+            else releaseActiveStandbyLease()
             throw cause
           }
         }
@@ -3170,7 +3198,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       agentClaimedRunning = await tryClaimStandbyViaAgent(standbyPods)
       if (agentClaimedRunning) return agentClaimedRunning
 
-      if (!(await tryClaimStandby(standbyPods)) && reserveKey && !(await tryClaimHold(holdPods))) {
+      const claimedStandby = await tryClaimStandby(standbyPods)
+      if (!claimedStandby) releaseActiveStandbyLease()
+      if (!claimedStandby && reserveKey && !(await tryClaimHold(holdPods))) {
         const hasPendingMatching = (pods: ReadonlyArray<KubeObject>) => {
           const nowMs = Date.now()
           return pods.some((p) => {
@@ -3249,10 +3279,11 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
       let finalDecision = decision
       if (!claimedPod && !claimedHoldPod && !reserveKey && (scheduleReq.standbyCandidates?.length ?? 0) > 0 && sched && finalDecision?.topNode) {
-        const refreshed = await sched.schedule(clusterKey, scheduleReq, { reserveLease: true })
+        const { standbyCandidates: _omitStandby, ...coldScheduleReq } = scheduleReq
+        const refreshed = await sched.schedule(clusterKey, coldScheduleReq, { reserveLease: true })
         if (refreshed?.stale) {
           const freshData = await listClusterNodesAndPods()
-          if (freshData) finalDecision = (await sched.schedule(clusterKey, scheduleReq, { snapshot: freshData, reserveLease: true })) ?? finalDecision
+          if (freshData) finalDecision = (await sched.schedule(clusterKey, coldScheduleReq, { snapshot: freshData, reserveLease: true })) ?? finalDecision
         } else if (refreshed) {
           finalDecision = refreshed
         }
@@ -3924,6 +3955,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       }
       return { pod, boot, companions, ...(scheduledNode ? { nodeName: scheduledNode } : {}), ...(legacyDisk ? { legacyDisk } : {}) }
     } catch (cause) {
+      releaseActiveStandbyLease()
       if (sched) await sched.report(clusterKey, { podName: pod, releaseLease: true }).catch(() => undefined)
       if (cause instanceof NameInUse) throw cause
       await stop(pod).catch(() => undefined)

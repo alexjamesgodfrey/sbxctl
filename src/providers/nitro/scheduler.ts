@@ -29,6 +29,7 @@ const MAX_AFFINITY_TERMS = 8
 const DEFAULT_ALLOCATABLE_PODS = 110
 const DEFAULT_SNAPSHOT_TTL_MS = 5_000
 const DEFAULT_LEASE_TTL_MS = 45_000
+const DEFAULT_STANDBY_LEASE_TTL_MS = 5_000
 
 const MEM_BINARY: Readonly<Record<string, number>> = {
   Ki: 1 / 1024,
@@ -318,12 +319,24 @@ export const rankNodes = (
   return candidates.slice(0, MAX_AFFINITY_TERMS).map((c, idx) => ({ ...c, weight: weightFor(c.tier, idx) }))
 }
 
-/** Rank matching warm standby pods by cached overlay/base blobs on their node, then newest-first. */
+export interface RankStandbyOptions {
+  readonly leasedNames?: ReadonlySet<string>
+  readonly roundRobinOffset?: number
+  readonly randomizeTies?: boolean
+  readonly random?: () => number
+}
+
+/**
+ * Rank matching warm standby pods: unleased before leased, then by cached overlay/base blobs on
+ * their node, breaking equal-tier ties via round-robin rotation (`roundRobinOffset`) or random
+ * jitter (`randomizeTies: true`), falling back to newest-first when neither is set.
+ */
 export const rankStandbyCandidates = (
   candidates: ReadonlyArray<StandbyCandidate>,
   pods: ReadonlyArray<KubeObject>,
   request: Pick<ScheduleRequest, "baseSnapshotKey" | "overlayKey">,
   state?: Pick<NodeHistoryState, "blobs">,
+  options?: RankStandbyOptions,
 ): StandbyCandidate[] => {
   if (candidates.length <= 1) return [...candidates]
   const { byNode } = groupPodsByNode(pods)
@@ -343,13 +356,55 @@ export const rankStandbyCandidates = (
     }
     return found
   }
-  return [...candidates].sort((a, b) => {
+  const leasedNames = options?.leasedNames
+  const randomizeTies = options?.randomizeTies === true
+  const rng = options?.random ?? Math.random
+  const jitter = randomizeTies ? new Map(candidates.map((c) => [c, rng()])) : null
+  const tierKey = (c: StandbyCandidate) => {
+    const l = leasedNames?.has(c.name) ? 1 : 0
+    const s = score(c.nodeName)
+    return `${l}:${s.hasOverlay ? 1 : 0}:${s.hasBaseBlob ? 1 : 0}`
+  }
+
+  const sorted = [...candidates].sort((a, b) => {
+    const la = Boolean(leasedNames?.has(a.name))
+    const lb = Boolean(leasedNames?.has(b.name))
+    if (la !== lb) return Number(la) - Number(lb)
     const sa = score(a.nodeName)
     const sb = score(b.nodeName)
     if (sb.hasOverlay !== sa.hasOverlay) return Number(sb.hasOverlay) - Number(sa.hasOverlay)
     if (sb.hasBaseBlob !== sa.hasBaseBlob) return Number(sb.hasBaseBlob) - Number(sa.hasBaseBlob)
-    return b.createdAtMs - a.createdAtMs
+    if (jitter) {
+      const ja = jitter.get(a) ?? 0
+      const jb = jitter.get(b) ?? 0
+      if (ja !== jb) return ja - jb
+    }
+    if (b.createdAtMs !== a.createdAtMs) return b.createdAtMs - a.createdAtMs
+    return a.name.localeCompare(b.name)
   })
+
+  const rrOffset = !randomizeTies && typeof options?.roundRobinOffset === "number" ? Math.max(0, Math.floor(options.roundRobinOffset)) : 0
+  if (rrOffset > 0) {
+    const out: StandbyCandidate[] = []
+    let i = 0
+    while (i < sorted.length) {
+      const tk = tierKey(sorted[i]!)
+      let j = i + 1
+      while (j < sorted.length && tierKey(sorted[j]!) === tk) j++
+      const len = j - i
+      const shift = len > 1 ? rrOffset % len : 0
+      if (shift > 0) {
+        for (let k = shift; k < len; k++) out.push(sorted[i + k]!)
+        for (let k = 0; k < shift; k++) out.push(sorted[i + k]!)
+      } else {
+        for (let k = i; k < j; k++) out.push(sorted[k]!)
+      }
+      i = j
+    }
+    return out
+  }
+
+  return sorted
 }
 
 /** Rank keyed hold pod candidates by hosting node locality (`image+overlay` -> `image` -> `no image`), base blob, overlay blob, then newest-first. */
@@ -658,6 +713,7 @@ interface ClusterEntry {
   informerSynced: boolean
   informerInit?: Promise<boolean>
   nodesForbidden: boolean
+  standbyCursor: number
 }
 
 export interface ScheduleDecision {
@@ -665,6 +721,7 @@ export interface ScheduleDecision {
   readonly preferredNodes: ReadonlyArray<{ readonly nodeName: string; readonly weight: number; readonly tier: 1 | 2 | 3 }>
   readonly topNode?: string
   readonly standbyOrder: ReadonlyArray<string>
+  readonly leasedStandby?: string
   readonly holdOrder?: ReadonlyArray<string>
 }
 
@@ -811,15 +868,103 @@ export const collectProxyPodsByNode = (
   return { nodeProxyByNode, snapshotProxyByNode, blobCacheByNode }
 }
 
+const parseResourceVersion = (raw: unknown): bigint | null => {
+  if (typeof raw === "bigint") return raw
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) return BigInt(raw)
+  if (typeof raw === "string") {
+    const s = raw.trim()
+    if (/^\d+$/.test(s)) {
+      try {
+        return BigInt(s)
+      } catch {
+        return null
+      }
+    }
+  }
+  return null
+}
+
+const ADVANCED_POD_PHASES = new Set(["Running", "Succeeded", "Failed"])
+
+/**
+ * Guard against stale pod updates (e.g. a delayed `POST /pods` response with `Pending` / older
+ * `resourceVersion` arriving after a watch `MODIFIED Running` event).
+ */
+const isStalePodUpdate = (existing: ProjectedPod, incoming: ProjectedPod): boolean => {
+  const curUid = existing.uid ?? (typeof existing.metadata?.uid === "string" ? existing.metadata.uid : undefined)
+  const newUid = incoming.uid ?? (typeof incoming.metadata?.uid === "string" ? incoming.metadata.uid : undefined)
+  if (curUid && newUid && curUid !== newUid) return false
+
+  const curRv = parseResourceVersion(existing.metadata?.resourceVersion)
+  const newRv = parseResourceVersion(incoming.metadata?.resourceVersion)
+  if (curRv !== null && newRv !== null && newRv < curRv) return true
+
+  const curPhase = typeof existing.status?.phase === "string" ? existing.status.phase : ""
+  const newPhase = typeof incoming.status?.phase === "string" ? incoming.status.phase : ""
+  if (ADVANCED_POD_PHASES.has(curPhase) && newPhase === "Pending") return true
+
+  return false
+}
+
+const isStandbyRole = (pod: KubeObject): boolean =>
+  !pod.metadata?.deletionTimestamp &&
+  !isTerminalPod(pod) &&
+  (pod.metadata?.labels as Record<string, string> | undefined)?.["sbxctl.dev/role"] === "standby"
+
 export class NitroSchedulerRegistry {
   private readonly clusters = new Map<string, ClusterEntry>()
+  private readonly standbyLeases = new Map<string, number>()
   private readonly proxyRestartListeners = new Set<(ev: ProxyRestartEvent) => void>()
   private readonly snapshotTtlMs: number
   private readonly leaseTtlMs: number
+  private readonly standbyLeaseTtlMs: number
 
-  constructor(options: { readonly snapshotTtlMs?: number; readonly leaseTtlMs?: number } = {}) {
+  constructor(
+    options: {
+      readonly snapshotTtlMs?: number
+      readonly leaseTtlMs?: number
+      readonly standbyLeaseTtlMs?: number
+    } = {},
+  ) {
     this.snapshotTtlMs = options.snapshotTtlMs ?? DEFAULT_SNAPSHOT_TTL_MS
     this.leaseTtlMs = options.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS
+    this.standbyLeaseTtlMs = options.standbyLeaseTtlMs ?? DEFAULT_STANDBY_LEASE_TTL_MS
+  }
+
+  private standbyLeaseKey(clusterKey: string, podName: string): string {
+    return `${clusterKey}\0${podName}`
+  }
+
+  private pruneExpiredStandbyLeases(nowMs: number): void {
+    for (const [key, expiresAtMs] of this.standbyLeases) {
+      if (expiresAtMs <= nowMs) this.standbyLeases.delete(key)
+    }
+  }
+
+  private activeLeasedStandbyNames(clusterKey: string, nowMs: number): Set<string> {
+    this.pruneExpiredStandbyLeases(nowMs)
+    const prefix = `${clusterKey}\0`
+    const leased = new Set<string>()
+    for (const key of this.standbyLeases.keys()) {
+      if (key.startsWith(prefix)) leased.add(key.slice(prefix.length))
+    }
+    return leased
+  }
+
+  private pruneStaleStandbyLeasesForEntry(entry: ClusterEntry): void {
+    const prefix = `${entry.clusterKey}\0`
+    for (const key of [...this.standbyLeases.keys()]) {
+      if (!key.startsWith(prefix)) continue
+      const podName = key.slice(prefix.length)
+      const pod = entry.podsByName.get(podName)
+      if (!pod || !isStandbyRole(pod)) this.standbyLeases.delete(key)
+    }
+  }
+
+  /** Explicitly release/expire an in-flight warm-standby claim lease (e.g. after 409 or failed claim). */
+  releaseStandbyLease(clusterKey: string, podName: string): void {
+    if (!clusterKey || !podName) return
+    this.standbyLeases.delete(this.standbyLeaseKey(clusterKey, podName))
   }
 
   private entry(clusterKey: string): ClusterEntry {
@@ -837,6 +982,7 @@ export class NitroSchedulerRegistry {
         proxyPodsByRoleNode: new Map(),
         informerSynced: false,
         nodesForbidden: false,
+        standbyCursor: 0,
       }
       this.clusters.set(clusterKey, found)
     }
@@ -1123,6 +1269,7 @@ export class NitroSchedulerRegistry {
         this.trackProxyPod(entry, pod)
         this.notifyPodWaiters(entry, name, pod)
       }
+      this.pruneStaleStandbyLeasesForEntry(entry)
       return
     }
     const pod = projectPod(ev.object)
@@ -1131,10 +1278,14 @@ export class NitroSchedulerRegistry {
     if (ev.type === "DELETED") {
       entry.podsByName.delete(name)
       entry.leases.delete(name)
+      this.standbyLeases.delete(this.standbyLeaseKey(entry.clusterKey, name))
     } else {
+      const existing = entry.podsByName.get(name)
+      if (existing && isStalePodUpdate(existing, pod)) return
       entry.podsByName.set(name, pod)
       this.rememberNodeFromPod(entry, pod)
       if (pod.spec?.nodeName) entry.leases.delete(name)
+      if (!isStandbyRole(pod)) this.standbyLeases.delete(this.standbyLeaseKey(entry.clusterKey, name))
       this.trackProxyPod(entry, pod)
       this.notifyPodWaiters(entry, name, pod)
     }
@@ -1273,6 +1424,7 @@ export class NitroSchedulerRegistry {
       for (const nodeName of entry.nodeBlobs.keys()) if (!present.has(nodeName)) entry.nodeBlobs.delete(nodeName)
       for (const [podName, lease] of entry.leases) if (!present.has(lease.nodeName)) entry.leases.delete(podName)
     }
+    this.pruneStaleStandbyLeasesForEntry(entry)
   }
 
   /** Incrementally upsert a single pod into cached state (avoids full snapshot invalidation). */
@@ -1282,9 +1434,12 @@ export class NitroSchedulerRegistry {
     const proj = projectPod(pod)
     const name = String(proj.metadata?.name ?? "")
     if (!name) return
+    const existing = entry.podsByName.get(name)
+    if (existing && isStalePodUpdate(existing, proj)) return
     entry.podsByName.set(name, proj)
     this.rememberNodeFromPod(entry, proj)
     if (proj.spec?.nodeName) entry.leases.delete(name)
+    if (!isStandbyRole(proj)) this.standbyLeases.delete(this.standbyLeaseKey(clusterKey, name))
     this.trackProxyPod(entry, proj)
     this.notifyPodWaiters(entry, name, proj)
   }
@@ -1295,9 +1450,13 @@ export class NitroSchedulerRegistry {
     if (!entry) return
     entry.leases.delete(podName)
     entry.podsByName.delete(podName)
+    this.standbyLeases.delete(this.standbyLeaseKey(clusterKey, podName))
     if (bySandbox) {
       for (const [name, p] of entry.podsByName) {
-        if (p.metadata?.labels?.["sbxctl.dev/sandbox"] === podName) entry.podsByName.delete(name)
+        if (p.metadata?.labels?.["sbxctl.dev/sandbox"] === podName) {
+          entry.podsByName.delete(name)
+          this.standbyLeases.delete(this.standbyLeaseKey(clusterKey, name))
+        }
       }
     }
   }
@@ -1308,6 +1467,7 @@ export class NitroSchedulerRegistry {
     options: {
       readonly snapshot?: { readonly nodes: ReadonlyArray<KubeObject>; readonly pods: ReadonlyArray<KubeObject> }
       readonly reserveLease?: boolean
+      readonly reserveStandbyLease?: boolean
       readonly nowMs?: number
     } = {},
   ): ScheduleDecision {
@@ -1320,16 +1480,31 @@ export class NitroSchedulerRegistry {
 
     const entry = this.entry(clusterKey)
     this.pruneExpiredLeases(entry, nowMs)
+    const leasedStandby = this.activeLeasedStandbyNames(clusterKey, nowMs)
     const nodes = [...entry.nodesByName.values()]
     const pods = [...entry.podsByName.values()]
     const state: NodeHistoryState = { images: entry.nodeImages, blobs: entry.nodeBlobs, leases: [...entry.leases.values()] }
     const ranked = rankNodes(nodes, pods, request, state)
+    const shouldReserveStandby = options.reserveStandbyLease ?? options.reserveLease !== false
+    const rrOffset = shouldReserveStandby && request.standbyCandidates?.length ? entry.standbyCursor++ : 0
     const standby = request.standbyCandidates?.length
-      ? rankStandbyCandidates(request.standbyCandidates, pods, request, state)
+      ? rankStandbyCandidates(request.standbyCandidates, pods, request, state, {
+          leasedNames: leasedStandby,
+          roundRobinOffset: rrOffset,
+        })
       : []
     const holds = request.holdCandidates?.length
       ? rankHoldCandidates(request.holdCandidates, nodes, pods, request, state)
       : []
+
+    let leasedStandbyName: string | undefined
+    if (shouldReserveStandby && standby.length > 0) {
+      const topStandby = standby[0]!
+      if (!leasedStandby.has(topStandby.name)) {
+        this.standbyLeases.set(this.standbyLeaseKey(clusterKey, topStandby.name), nowMs + this.standbyLeaseTtlMs)
+        leasedStandbyName = topStandby.name
+      }
+    }
 
     const topNode = ranked[0]?.nodeName
     if (topNode && options.reserveLease !== false) {
@@ -1347,6 +1522,7 @@ export class NitroSchedulerRegistry {
       preferredNodes: ranked.map(({ nodeName, weight, tier }) => ({ nodeName, weight, tier })),
       ...(topNode ? { topNode } : {}),
       standbyOrder: standby.map((s) => s.name),
+      ...(leasedStandbyName ? { leasedStandby: leasedStandbyName } : {}),
       ...(holds.length ? { holdOrder: holds.map((h) => h.name) } : {}),
     }
   }
@@ -1415,14 +1591,28 @@ export class NitroSchedulerRegistry {
       },
       {
         reserveLease: options.reserveLease ?? (!request.reserveKey && readyStandby.length === 0),
+        reserveStandbyLease: options.reserveLease !== false && existingPods.length === 0,
         nowMs,
       },
     )
 
+    const orderIdx = new Map(decision.standbyOrder.map((name, idx) => [name, idx]))
+    const orderedStandbyPods =
+      standbyPods.length > 1 && orderIdx.size > 0
+        ? [...standbyPods].sort((a, b) => {
+            const ai = orderIdx.get(String(a.metadata?.name ?? ""))
+            const bi = orderIdx.get(String(b.metadata?.name ?? ""))
+            if (ai !== undefined && bi !== undefined) return ai - bi
+            if (ai !== undefined) return -1
+            if (bi !== undefined) return 1
+            return 0
+          })
+        : standbyPods
+
     return {
       ...decision,
       existingPods,
-      standbyPods,
+      standbyPods: orderedStandbyPods,
       holdPods,
       nodeProxyByNode,
       snapshotProxyByNode,
@@ -1481,6 +1671,7 @@ export class NitroSchedulerRegistry {
       nodeCount: entry.nodesByName.size,
       podCount: entry.podsByName.size,
       leases: [...entry.leases.values()],
+      standbyLeases: [...this.activeLeasedStandbyNames(clusterKey, Date.now())],
       images: Object.fromEntries([...entry.nodeImages.entries()].map(([k, v]) => [k, [...v]])),
       blobs: Object.fromEntries([...entry.nodeBlobs.entries()].map(([k, v]) => [k, [...v]])),
     }
@@ -1508,7 +1699,13 @@ const authOk = (header: string | null, expected: string): boolean => {
 }
 
 /** Loopback-only HTTP server hosted inside `sbx serve` for child `sbx` invocations. */
-export const startNitroSchedulerServer = (options: { readonly snapshotTtlMs?: number; readonly leaseTtlMs?: number } = {}) => {
+export const startNitroSchedulerServer = (
+  options: {
+    readonly snapshotTtlMs?: number
+    readonly leaseTtlMs?: number
+    readonly standbyLeaseTtlMs?: number
+  } = {},
+) => {
   const token = randomBytes(32).toString("hex")
   const registry = new NitroSchedulerRegistry(options)
   const json = (body: unknown, status = 200) =>
@@ -1562,6 +1759,12 @@ export const startNitroSchedulerServer = (options: { readonly snapshotTtlMs?: nu
       }
       if (url.pathname === "/v1/invalidate") {
         registry.invalidate(clusterKey, typeof body.podName === "string" ? body.podName : undefined)
+        return json({ ok: true })
+      }
+      if (url.pathname === "/v1/standby-lease-release") {
+        const podName = typeof body.podName === "string" ? body.podName : ""
+        if (!podName) return json({ error: "podName required" }, 400)
+        registry.releaseStandbyLease(clusterKey, podName)
         return json({ ok: true })
       }
       if (url.pathname === "/v1/peer-blob") {
@@ -1623,6 +1826,7 @@ export interface NitroSchedulerClient {
   readonly upsertPod: (clusterKey: string, pod: KubeObject) => Promise<void>
   readonly removePod: (clusterKey: string, podName: string, bySandbox?: boolean) => Promise<void>
   readonly invalidate: (clusterKey: string, podName?: string) => Promise<void>
+  readonly releaseStandbyLease: (clusterKey: string, podName: string) => Promise<void>
   readonly waitForPod?: (
     clusterKey: string,
     podName: string,
@@ -1659,6 +1863,7 @@ export const createInProcessSchedulerClient = (registry: NitroSchedulerRegistry)
   upsertPod: async (clusterKey, pod) => void registry.upsertPod(clusterKey, pod),
   removePod: async (clusterKey, podName, bySandbox) => void registry.removePod(clusterKey, podName, bySandbox),
   invalidate: async (clusterKey, podName) => void registry.invalidate(clusterKey, podName),
+  releaseStandbyLease: async (clusterKey, podName) => void registry.releaseStandbyLease(clusterKey, podName),
   waitForPod: (clusterKey, podName, predicate, timeoutMs, signal) => registry.waitForPod(clusterKey, podName, predicate, timeoutMs, signal),
   onProxyRestart: (cb) => registry.onProxyRestart(cb),
   getProxyPods: (clusterKey, app) => registry.getProxyPods(clusterKey, app),
@@ -1733,6 +1938,9 @@ export const createNitroSchedulerClient = (baseUrl: string, token: string): Nitr
     },
     invalidate: async (clusterKey, podName) => {
       await post("/v1/invalidate", { clusterKey, ...(podName ? { podName } : {}) })
+    },
+    releaseStandbyLease: async (clusterKey, podName) => {
+      await post("/v1/standby-lease-release", { clusterKey, podName })
     },
     findPeerBlobHost: async (clusterKey, blobKey, excludeNodeName, app) => {
       const res = await post<{ peer?: ProxyPodInfo | null }>("/v1/peer-blob", {
