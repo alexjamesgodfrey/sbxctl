@@ -6700,8 +6700,9 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
       expect(direct.base.peerUrl).toBeUndefined()
       expect(direct.layers.find((l) => l.name === "base")!.peerUrl).toBeUndefined()
 
-      // `delta` and `docker` are held by `node-peer` (10.77.19.12) -> signed GET HMAC peerUrl MUST be attached!
-      const verifyPeerUrl = (peerUrl: string, key: string) => {
+      // `delta` and `docker` are held by `node-peer` (10.77.19.12) -> signed GET HMAC peerUrl + PEER binding HMAC MUST be attached!
+      const verifyPeerEntry = (entry: Record<string, any>, key: string) => {
+        const peerUrl = String(entry.peerUrl)
         const u = new URL(peerUrl)
         expect(u.origin).toBe("http://10.77.19.12:8081")
         expect(u.pathname).toBe(`/blobs/${key}`)
@@ -6709,14 +6710,20 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
         const sig = u.searchParams.get("sig") ?? ""
         const expected = createHmac("sha256", h.shared.blobCacheKey).update(`GET\n${key}\n\n${exp}`, "utf8").digest("hex")
         expect(sig).toBe(expected)
+        expect(typeof entry.peerExp).toBe("string")
+        const peerHash = createHash("sha256").update(peerUrl, "utf8").digest("hex")
+        const expectedBind = createHmac("sha256", h.shared.blobCacheKey).update(`PEER\n${key}\n${peerHash}\n${entry.peerExp}`, "utf8").digest("hex")
+        expect(entry.peerSig).toBe(expectedBind)
       }
       expect(typeof direct.delta.peerUrl).toBe("string")
-      verifyPeerUrl(direct.delta.peerUrl, "snapshots/delta-2.tar.zst")
+      verifyPeerEntry(direct.delta, "snapshots/delta-2.tar.zst")
       expect(direct.layers.find((l) => l.name === "delta")!.peerUrl).toBe(direct.delta.peerUrl)
+      expect(direct.layers.find((l) => l.name === "delta")!.peerSig).toBe(direct.delta.peerSig)
 
       expect(typeof direct.docker.peerUrl).toBe("string")
-      verifyPeerUrl(direct.docker.peerUrl, "snapshots/docker-2.tar.zst")
+      verifyPeerEntry(direct.docker, "snapshots/docker-2.tar.zst")
       expect(direct.layers.find((l) => l.name === "docker")!.peerUrl).toBe(direct.docker.peerUrl)
+      expect(direct.layers.find((l) => l.name === "docker")!.peerSig).toBe(direct.docker.peerSig)
 
       await Effect.runPromise(inst.terminate)
     } finally {

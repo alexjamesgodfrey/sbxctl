@@ -495,9 +495,17 @@ _sbx_upload_snapshot() {
     | _sbx_compress "$comp" \
     | python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part upper "${lpy_local_args[@]}"
   local rc=("${PIPESTATUS[@]}")
+  local tar_rc="${rc[0]:-1}" comp_rc="${rc[1]:-1}" put_rc="${rc[2]:-1}"
+  if [ "$put_rc" -eq 75 ]; then
+    echo "sbx: local blob-cache write-through rejected large upper stream (code=75); retrying sync S3" >&2
+    tar --xattrs --xattrs-include='*' --numeric-owner --warning=no-file-changed --warning=no-file-removed "${excludes[@]}" -cf - -C "$upper_src" upper \
+      | _sbx_compress "$comp" \
+      | python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part upper --sync-s3
+    rc=("${PIPESTATUS[@]}")
+    tar_rc="${rc[0]:-1}"; comp_rc="${rc[1]:-1}"; put_rc="${rc[2]:-1}"
+  fi
   upload_upper_ms=$(( $(_sbx_now_ms) - t_step ))
   [ -n "$stage" ] && rm -rf "$stage"
-  local tar_rc="${rc[0]:-1}" comp_rc="${rc[1]:-1}" put_rc="${rc[2]:-1}"
   if { [ "$tar_rc" -ne 0 ] && [ "$tar_rc" -ne 1 ]; } || [ "$comp_rc" -ne 0 ] || [ "$put_rc" -ne 0 ]; then
     [ -n "$local_keys_file" ] && rm -f "$local_keys_file"
     _sbx_http_post "${url}/abort?id=${snap_id}" "$token" >/dev/null 2>&1 || true
@@ -511,8 +519,16 @@ _sbx_upload_snapshot() {
       | _sbx_compress "$comp" \
       | python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part docker "${lpy_local_args[@]}"
     rc=("${PIPESTATUS[@]}")
-    upload_docker_ms=$(( $(_sbx_now_ms) - t_step ))
     tar_rc="${rc[0]:-1}"; comp_rc="${rc[1]:-1}"; put_rc="${rc[2]:-1}"
+    if [ "$put_rc" -eq 75 ]; then
+      echo "sbx: local blob-cache write-through rejected large docker stream (code=75); retrying sync S3" >&2
+      tar --xattrs --xattrs-include='*' --numeric-owner --warning=no-file-changed --warning=no-file-removed -cf - -C "$DISK" docker \
+        | _sbx_compress "$comp" \
+        | python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part docker --sync-s3
+      rc=("${PIPESTATUS[@]}")
+      tar_rc="${rc[0]:-1}"; comp_rc="${rc[1]:-1}"; put_rc="${rc[2]:-1}"
+    fi
+    upload_docker_ms=$(( $(_sbx_now_ms) - t_step ))
     if { [ "$tar_rc" -ne 0 ] && [ "$tar_rc" -ne 1 ]; } || [ "$comp_rc" -ne 0 ] || [ "$put_rc" -ne 0 ]; then
       [ -n "$local_keys_file" ] && rm -f "$local_keys_file"
       _sbx_http_post "${url}/abort?id=${snap_id}" "$token" >/dev/null 2>&1 || true
@@ -647,7 +663,7 @@ _sbx_parse_direct_layers() {
   jq -r --arg want "$phase_filter" '
     def qs_param($url; $k):
       try ($url | capture("[?&]" + $k + "=(?<v>[^&]+)") | .v) catch "";
-    def build_pt($c; $s; $w; $peer):
+    def build_pt($c; $s; $w; $peer; $pexp; $psig):
       if ($c != "") and (($s != "") or ($peer != "")) then
         ($c
           + (if ($c | contains("?")) then "&" else "?" end)
@@ -656,7 +672,9 @@ _sbx_parse_direct_layers() {
                 (if $s != "" then "origin=" + ($s | @uri) else empty end),
                 (if $s != "" then (qs_param($w; "exp") as $e | if $e != "" then "origin_exp=" + ($e | @uri) else empty end) else empty end),
                 (if $s != "" then (qs_param($w; "sig") as $g | if $g != "" then "origin_sig=" + ($g | @uri) else empty end) else empty end),
-                (if $peer != "" then "peer=" + ($peer | @uri) else empty end)
+                (if $peer != "" then "peer=" + ($peer | @uri) else empty end),
+                (if $peer != "" and $pexp != "" then "peer_exp=" + ($pexp | @uri) else empty end),
+                (if $peer != "" and $psig != "" then "peer_sig=" + ($psig | @uri) else empty end)
               ] | join("&")
             )
         )
@@ -678,13 +696,15 @@ _sbx_parse_direct_layers() {
     (.s3Url // "") as $s |
     (.cacheWarmUrl // "") as $w |
     (.peerUrl // "") as $peer |
+    ((.peerExp // "") | tostring) as $pexp |
+    (.peerSig // "") as $psig |
     ((if has("pullThrough") then .pullThrough else ($global_pt or ($peer != "")) end) | if . then "1" else "0" end) as $pt |
     [
       (.name // ""),
       $c,
       $s,
       $w,
-      (if $pt == "1" then build_pt($c; $s; $w; $peer) else "" end),
+      (if $pt == "1" then build_pt($c; $s; $w; $peer; $pexp; $psig) else "" end),
       (.compression // "zstd"),
       ((.sizeBytes // 0) | tostring),
       (.targetDir // ""),

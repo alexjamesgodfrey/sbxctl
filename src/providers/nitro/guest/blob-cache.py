@@ -240,6 +240,9 @@ class BlobStore:
         hmac_key: bytes,
         *,
         max_pin_bytes: int | None = None,
+        max_fs_fraction: float | None = None,
+        pending_s3_ttl_seconds: float = 3600.0,
+        drain_timeout_seconds: float = 110.0,
         peer_port: int = DEFAULT_PEER_PORT,
         allow_https_peer: bool = False,
         allow_loopback_peer: bool = False,
@@ -253,9 +256,25 @@ class BlobStore:
         self.blobs_dir = os.path.join(cache_dir, "blobs")
         self.tmp_dir = os.path.join(cache_dir, "tmp")
         self.pins_path = os.path.join(cache_dir, "pins.json")
-        self.max_bytes = max(1, int(max_bytes))
+        os.makedirs(self.blobs_dir, exist_ok=True)
+        os.makedirs(self.tmp_dir, exist_ok=True)
+        effective_max = max(1, int(max_bytes))
+        if max_fs_fraction is not None and 0.0 < float(max_fs_fraction) <= 1.0:
+            try:
+                stv = os.statvfs(self.cache_dir)
+                fs_total = int(stv.f_blocks) * int(stv.f_frsize)
+                if fs_total > 0:
+                    fs_cap = max(1, int(fs_total * float(max_fs_fraction)))
+                    if fs_cap < effective_max:
+                        log(f"clamping max_bytes from {effective_max} to {fs_cap} ({max_fs_fraction:.2f} of fs={fs_total})")
+                        effective_max = fs_cap
+            except OSError as e:
+                log("statvfs clamp skipped:", e)
+        self.max_bytes = effective_max
         default_pin = self.max_bytes // 2
         self.max_pin_bytes = max(0, min(self.max_bytes, int(max_pin_bytes) if max_pin_bytes is not None else default_pin))
+        self.pending_s3_ttl_seconds = max(0.0, float(pending_s3_ttl_seconds))
+        self.drain_timeout_seconds = max(0.0, float(drain_timeout_seconds))
         self.peer_port = int(peer_port)
         self.allow_https_peer = bool(allow_https_peer)
         self.allow_loopback_peer = bool(allow_loopback_peer)
@@ -266,8 +285,11 @@ class BlobStore:
         self.range_chunk_bytes = max(1, int(range_chunk_bytes))
         self.range_workers = max(1, int(range_workers))
         self._lock = threading.Lock()
+        self._pending_s3_cond = threading.Condition(self._lock)
+        self._shutting_down = False
         self._lru: OrderedDict[str, tuple[str, int]] = OrderedDict()
         self._pins: dict[str, set[str]] = {}
+        self._pending_s3_since: dict[str, float] = {}
         self._user_pin_order: OrderedDict[str, None] = OrderedDict()
         self._last_utime: dict[str, float] = {}
         self._total_bytes = 0
@@ -275,8 +297,6 @@ class BlobStore:
         self._inflight: dict[str, _InflightFetch] = {}
         self._warm_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="blob-warm")
 
-        os.makedirs(self.blobs_dir, exist_ok=True)
-        os.makedirs(self.tmp_dir, exist_ok=True)
         self._cleanup_tmp()
         self._load_pins()
         self._scan_existing()
@@ -292,6 +312,17 @@ class BlobStore:
                         pass
         except OSError:
             pass
+        try:
+            with os.scandir(self.cache_dir) as it:
+                for entry in it:
+                    if entry.name.startswith("pins.json.") and entry.name.endswith(".tmp"):
+                        try:
+                            if entry.is_file(follow_symlinks=False):
+                                os.unlink(entry.path)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
 
     def _load_pins(self) -> None:
         if not os.path.isfile(self.pins_path):
@@ -303,8 +334,10 @@ class BlobStore:
             log("pins.json load ignored:", e)
             return
         raw_pins = data.get("pins") if isinstance(data, dict) and isinstance(data.get("pins"), dict) else data
+        raw_since = data.get("pendingS3Since") if isinstance(data, dict) and isinstance(data.get("pendingS3Since"), dict) else {}
         if not isinstance(raw_pins, dict):
             return
+        now = time.time()
         with self._lock:
             for digest, kinds in raw_pins.items():
                 if not isinstance(digest, str) or not digest:
@@ -320,18 +353,32 @@ class BlobStore:
                     self._pins[digest] = valid
                     if "user" in valid:
                         self._user_pin_order[digest] = None
+                    if "pending_s3" in valid:
+                        ts = raw_since.get(digest)
+                        self._pending_s3_since[digest] = float(ts) if isinstance(ts, (int, float)) and ts > 0 else now
 
     def _save_pins_locked(self) -> None:
         payload = {
-            "version": 1,
+            "version": 2,
             "pins": {d: sorted(kinds) for d, kinds in self._pins.items() if kinds},
+            "pendingS3Since": {
+                d: ts
+                for d, ts in self._pending_s3_since.items()
+                if d in self._pins and "pending_s3" in self._pins[d]
+            },
         }
         tmp = f"{self.pins_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         try:
             raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
             fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
             try:
-                os.write(fd, raw)
+                view = memoryview(raw)
+                written = 0
+                while written < len(raw):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write saving pins.json")
+                    written += n
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -342,6 +389,60 @@ class BlobStore:
                 os.unlink(tmp)
             except OSError:
                 pass
+
+    def _expire_stale_pending_s3_locked(self, now: float | None = None) -> int:
+        if self.pending_s3_ttl_seconds <= 0 or not self._pending_s3_since:
+            return 0
+        cur = time.time() if now is None else now
+        expired: list[str] = []
+        for digest, since in list(self._pending_s3_since.items()):
+            if (cur - since) >= self.pending_s3_ttl_seconds:
+                expired.append(digest)
+        if not expired:
+            return 0
+        for digest in expired:
+            self._pending_s3_since.pop(digest, None)
+            kinds = self._pins.get(digest)
+            if kinds and "pending_s3" in kinds:
+                kinds.discard("pending_s3")
+                if not kinds:
+                    self._pins.pop(digest, None)
+                log("expired stale pending_s3 pin:", digest[:16])
+        self._save_pins_locked()
+        self._pending_s3_cond.notify_all()
+        return len(expired)
+
+    def _pending_s3_count_locked(self) -> int:
+        self._expire_stale_pending_s3_locked()
+        cnt = 0
+        for digest in self._lru:
+            kinds = self._pins.get(digest)
+            if kinds and "pending_s3" in kinds:
+                cnt += 1
+        return cnt
+
+    def is_shutting_down(self) -> bool:
+        with self._lock:
+            return self._shutting_down
+
+    def begin_shutdown(self) -> int:
+        with self._lock:
+            self._shutting_down = True
+            self._pending_s3_cond.notify_all()
+            return self._pending_s3_count_locked()
+
+    def wait_for_pending_s3_drain(self, timeout: float | None = None) -> int:
+        wait_limit = self.drain_timeout_seconds if timeout is None else max(0.0, float(timeout))
+        deadline = time.monotonic() + wait_limit
+        with self._pending_s3_cond:
+            while True:
+                left = self._pending_s3_count_locked()
+                if left == 0:
+                    return 0
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return left
+                self._pending_s3_cond.wait(timeout=min(0.5, rem))
 
     def _scan_existing(self) -> None:
         found: list[tuple[int, str, str, int]] = []
@@ -363,13 +464,16 @@ class BlobStore:
             for digest in list(self._pins.keys()):
                 if digest not in self._lru:
                     self._pins.pop(digest, None)
+                    self._pending_s3_since.pop(digest, None)
                     self._user_pin_order.pop(digest, None)
                     pruned = True
+            self._expire_stale_pending_s3_locked()
             self._evict_locked(reserve=0)
             if pruned:
                 self._save_pins_locked()
 
     def _evict_locked(self, reserve: int) -> None:
+        self._expire_stale_pending_s3_locked()
         if self._total_bytes + reserve <= self.max_bytes:
             return
         to_evict: list[tuple[str, str, int]] = []
@@ -410,6 +514,9 @@ class BlobStore:
         if kinds and kind in kinds:
             if kind == "user":
                 self._user_pin_order.move_to_end(digest)
+            elif kind == "pending_s3":
+                self._pending_s3_since[digest] = time.time()
+                self._save_pins_locked()
             return True
         if kind == "user":
             if blob_size > self.max_pin_bytes:
@@ -436,10 +543,13 @@ class BlobStore:
             self._user_pin_order[digest] = None
             self._user_pin_order.move_to_end(digest)
         self._pins.setdefault(digest, set()).add(kind)
+        if kind == "pending_s3":
+            self._pending_s3_since[digest] = time.time()
         self._save_pins_locked()
         return True
 
     def _pin_label_locked(self, digest: str) -> str:
+        self._expire_stale_pending_s3_locked()
         kinds = self._pins.get(digest)
         if not kinds:
             return "0"
@@ -475,17 +585,23 @@ class BlobStore:
                 return False
             if kind is None:
                 self._pins.pop(digest, None)
+                self._pending_s3_since.pop(digest, None)
                 self._user_pin_order.pop(digest, None)
                 self._save_pins_locked()
+                self._pending_s3_cond.notify_all()
                 return True
             if kind not in kinds:
                 return False
             kinds.discard(kind)
             if kind == "user":
                 self._user_pin_order.pop(digest, None)
+            if kind == "pending_s3":
+                self._pending_s3_since.pop(digest, None)
             if not kinds:
                 self._pins.pop(digest, None)
             self._save_pins_locked()
+            if kind == "pending_s3":
+                self._pending_s3_cond.notify_all()
             return True
 
     def stat(self, key: str) -> tuple[int, str] | None:
@@ -503,6 +619,7 @@ class BlobStore:
 
     def stats(self) -> dict[str, int]:
         with self._lock:
+            self._expire_stale_pending_s3_locked()
             pinned_bytes = 0
             pinned_count = 0
             pending_s3_bytes = 0
@@ -526,17 +643,29 @@ class BlobStore:
                 "pendingS3Count": pending_s3_count,
             }
 
-    def validate_peer_url(self, peer_url: str, expected_key: str) -> tuple[bool, int, str]:
-        """Validate intra-AZ peer blob-cache URL against SSRF and verify its GET HMAC."""
+    def validate_peer_url(
+        self,
+        peer_url: str,
+        expected_key: str,
+        peer_auth_exp: str = "",
+        peer_auth_sig: str = "",
+    ) -> tuple[bool, int, str]:
+        """Validate intra-AZ peer blob-cache URL against SSRF and verify PEER binding + GET HMAC."""
         if not peer_url or len(peer_url) > MAX_WARM_BODY:
             return False, 400, "invalid peer url length"
+        peer_hash = hashlib.sha256(peer_url.encode("utf-8")).hexdigest()
+        if not self.verify_sig("PEER", expected_key, peer_hash, peer_auth_exp, peer_auth_sig):
+            return False, 403, "invalid peer binding signature"
         parsed = urllib.parse.urlsplit(peer_url)
         allowed_schemes = ("http", "https") if self.allow_https_peer else ("http",)
         if parsed.scheme not in allowed_schemes:
             return False, 400, "peer url scheme not allowed"
         if parsed.username is not None or parsed.password is not None:
             return False, 400, "peer url must not contain credentials"
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            return False, 400, "invalid peer port"
         if port != self.peer_port:
             return False, 400, f"peer port must be {self.peer_port}"
         unquoted_path = urllib.parse.unquote(parsed.path)
@@ -1254,7 +1383,14 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                     return
 
             if peer:
-                ok_peer, peer_status, peer_reason = store.validate_peer_url(peer, key)
+                peer_auth_exp = (qs.get("peer_exp") or [""])[0]
+                peer_auth_sig = (qs.get("peer_sig") or [""])[0]
+                ok_peer, peer_status, peer_reason = store.validate_peer_url(
+                    peer,
+                    key,
+                    peer_auth_exp=peer_auth_exp,
+                    peer_auth_sig=peer_auth_sig,
+                )
                 if not ok_peer:
                     self.close_connection = True
                     self._send_json(peer_status, {"error": peer_reason})
@@ -1354,6 +1490,11 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
             else:
                 self.close_connection = True
                 self._send_json(400, {"error": "invalid pin kind"})
+                return
+
+            if pin_kind == "pending_s3" and store.is_shutting_down():
+                self.close_connection = True
+                self._send_json(503, {"error": "blob-cache shutting down"})
                 return
 
             if store.has(key):
@@ -1572,6 +1713,9 @@ def run_server(cfg_path: str) -> None:
         max_bytes=max_bytes,
         hmac_key=hmac_key,
         max_pin_bytes=max_pin_bytes,
+        max_fs_fraction=float(cfg["max_fs_fraction"]) if cfg.get("max_fs_fraction") is not None else None,
+        pending_s3_ttl_seconds=float(cfg["pending_s3_ttl_seconds"]) if cfg.get("pending_s3_ttl_seconds") is not None else 3600.0,
+        drain_timeout_seconds=float(cfg["drain_timeout_seconds"]) if cfg.get("drain_timeout_seconds") is not None else 110.0,
         peer_port=peer_port,
         allow_https_peer=bool(cfg.get("allow_https_peer", False)),
         allow_loopback_peer=bool(cfg.get("allow_loopback_peer", False)),
@@ -1582,10 +1726,24 @@ def run_server(cfg_path: str) -> None:
         range_workers=int(cfg.get("range_workers") or DEFAULT_RANGE_WORKERS),
     )
     server = ReusableThreadingHTTPServer((listen, port), make_handler(store))
+    shutdown_started = threading.Event()
+
+    def graceful_shutdown() -> None:
+        pending = store.begin_shutdown()
+        if pending > 0:
+            log(f"draining {pending} pending_s3 blobs before shutdown (timeout={store.drain_timeout_seconds}s)")
+            left = store.wait_for_pending_s3_drain()
+            if left > 0:
+                log(f"pending_s3 drain timed out with {left} blobs still pinned")
+            else:
+                log("all pending_s3 blobs drained cleanly")
+        server.shutdown()
 
     def handle_signal(signum: int, _frame: object) -> None:
         log("received signal", signum, "shutting down")
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        if not shutdown_started.is_set():
+            shutdown_started.set()
+            threading.Thread(target=graceful_shutdown, name="blob-cache-drain", daemon=True).start()
 
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)

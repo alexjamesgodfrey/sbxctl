@@ -136,6 +136,8 @@ export interface DirectRestoreLayer {
   readonly sizeBytes: number
   readonly cacheUrl?: string
   readonly peerUrl?: string
+  readonly peerExp?: string
+  readonly peerSig?: string
   readonly s3Url?: string
   readonly cacheWarmUrl?: string
 }
@@ -367,6 +369,19 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       .map((seg) => rfc3986(seg))
       .join("/")
     return `${info.url}/${route}/${encodedKey}?exp=${exp}&sig=${sig}`
+  }
+
+  const signBlobCachePeerBinding = (
+    secret: string,
+    key: string,
+    peerUrl: string,
+    expiresSeconds = 300,
+  ): { readonly peerExp: string; readonly peerSig: string } => {
+    const exp = Math.floor(Date.now() / 1000) + expiresSeconds
+    const normalizedKey = key.replace(/^\/+/, "")
+    const peerHash = createHash("sha256").update(peerUrl, "utf8").digest("hex")
+    const sig = createHmac("sha256", secret).update(`PEER\n${normalizedKey}\n${peerHash}\n${exp}`, "utf8").digest("hex")
+    return { peerExp: String(exp), peerSig: sig }
   }
 
   const readSecretToken = (sec: KubeObject | null): string | null => {
@@ -1430,6 +1445,8 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const cacheUrl = blobCacheInfo ? signBlobCacheUrl(blobCacheInfo, "GET", part.dataKey, 300) : ""
       const cacheWarmUrl = blobCacheInfo && s3Url ? signBlobCacheUrl(blobCacheInfo, "WARM", part.dataKey, 300, s3Url) : ""
       let peerUrl = ""
+      let peerExp = ""
+      let peerSig = ""
       if (blobCacheInfo) {
         if (options?.resolvePeerUrl) {
           peerUrl = (await options.resolvePeerUrl(part.dataKey)) ?? ""
@@ -1439,12 +1456,17 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             peerUrl = signBlobCacheUrl({ url: `http://${peer.podIp}:8081`, key: blobCacheInfo.key }, "GET", part.dataKey, 300)
           }
         }
+        if (peerUrl) {
+          const binding = signBlobCachePeerBinding(blobCacheInfo.key, part.dataKey, peerUrl, 300)
+          peerExp = binding.peerExp
+          peerSig = binding.peerSig
+        }
       }
       return {
         compression: part.compression,
         sizeBytes: part.sizeBytes,
         ...(cacheUrl ? { cacheUrl } : {}),
-        ...(peerUrl ? { peerUrl } : {}),
+        ...(peerUrl ? { peerUrl, peerExp, peerSig } : {}),
         ...(s3Url ? { s3Url } : {}),
         ...(cacheWarmUrl ? { cacheWarmUrl } : {}),
       }

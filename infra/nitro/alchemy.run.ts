@@ -166,7 +166,7 @@ const NODE_DISK_THROUGHPUT = Config.String("SBX_NODE_DISK_THROUGHPUT").pipe(Conf
 const NODE_DISK_IOPS = Config.String("SBX_NODE_DISK_IOPS").pipe(Config.withDefault("6000"))
 /** "auto" (NVMe instance-store primary + gp3 fallback, default), "instance-store" (NVMe only), or "gp3" (node EBS only). */
 const NODE_STORAGE = Config.String("SBX_NODE_STORAGE").pipe(Config.withDefault("auto"))
-/** Per-node Tier 2 snapshot blob cache size in GiB ("0" disables it; "" picks 200 GiB on NVMe/auto or disk/3 on gp3). */
+/** Per-node Tier 2 snapshot blob cache size in GiB ("0" disables it; "" picks 200 GiB on instance-store or disk/3 capped at 80 GiB on auto/gp3). */
 const CACHE_MAX_GB = Config.String("SBX_CACHE_MAX_GB").pipe(Config.withDefault(""))
 
 /** How many sandbox nodes stay up when no sandbox runs, so that `sbx up` never waits for one. 0: none. */
@@ -208,14 +208,17 @@ export default Alchemy.Stack(
     }
     const rawCacheMaxGb = (yield* CACHE_MAX_GB).trim()
     const defaultCacheMaxGb =
-      nodeStorage !== "gp3" && nodeDiskGb >= 300 ? 200 : Math.min(80, Math.max(20, Math.floor(nodeDiskGb / 3)))
+      nodeStorage === "instance-store" ? 200 : Math.min(80, Math.max(20, Math.floor(nodeDiskGb / 3)))
     const cacheMaxGb = rawCacheMaxGb === "" ? defaultCacheMaxGb : Number(rawCacheMaxGb)
-    const maxAllowedCacheGb = nodeStorage === "instance-store" ? Number.MAX_SAFE_INTEGER : nodeDiskGb - 40
+    const maxAllowedCacheGb =
+      nodeStorage === "instance-store"
+        ? Number.MAX_SAFE_INTEGER
+        : Math.max(1, nodeDiskGb >= 160 ? nodeDiskGb - 120 : nodeDiskGb - 40)
     if (!Number.isInteger(cacheMaxGb) || cacheMaxGb < 0 || (cacheMaxGb > 0 && cacheMaxGb > maxAllowedCacheGb)) {
       throw new Error(
         nodeStorage === "instance-store"
           ? `SBX_CACHE_MAX_GB must be a non-negative integer, not ${JSON.stringify(rawCacheMaxGb)}`
-          : `SBX_CACHE_MAX_GB must be 0 or an integer between 1 and ${nodeDiskGb - 40}, not ${JSON.stringify(rawCacheMaxGb)}`,
+          : `SBX_CACHE_MAX_GB must be 0 or an integer between 1 and ${maxAllowedCacheGb}, not ${JSON.stringify(rawCacheMaxGb)}`,
       )
     }
     const prefix = app.startsWith("sbx") ? app : `sbx-${app}`
@@ -283,6 +286,9 @@ export default Alchemy.Stack(
         peer_port: 8081,
         cache_dir: "/cache",
         max_bytes: cacheMaxGb * 1024 * 1024 * 1024,
+        ...(nodeStorage !== "instance-store" ? { max_fs_fraction: 0.5 } : {}),
+        drain_timeout_seconds: 110,
+        pending_s3_ttl_seconds: 3600,
         hmac_key_file: "/etc/sbx-cache/token",
       })
       const blobCacheHash = createHash("sha256").update(blobCachePy).update("\0").update(blobCacheConfigJson).digest("hex").slice(0, 16)
@@ -351,7 +357,7 @@ export default Alchemy.Stack(
             metadata: { labels: cacheLabels, annotations: { "sbxctl.dev/config-hash": blobCacheHash } },
             spec: {
               automountServiceAccountToken: false,
-              terminationGracePeriodSeconds: 5,
+              terminationGracePeriodSeconds: 120,
               nodeSelector: { "sbxctl.dev/app": app, "eks.amazonaws.com/nitro-sandbox": "true" },
               containers: [
                 {
@@ -952,10 +958,9 @@ export default Alchemy.Stack(
         kind: "NodePool",
         metadata: { name: `${prefix}-warm`, labels },
         spec: {
-          ...(nodeStorage === "auto" ? { weight: 50 } : {}),
           replicas: warm,
           limits: { nodes: warm + 1 },
-          template: nodes({ cpus: yield* WARM_NODE_CPU, nvme: preferNvme }),
+          template: nodes({ cpus: yield* WARM_NODE_CPU, nvme: nodeStorage === "instance-store" }),
         },
       })
     }

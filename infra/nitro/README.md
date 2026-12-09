@@ -44,7 +44,7 @@ added to `AWS.state({ name: "sbx" })` (`bun alchemy state migrate --stack sbx-ni
 | `SBX_NODE_DISK_THROUGHPUT` | `500` | Node `gp3` ephemeral disk throughput (MiB/s) |
 | `SBX_NODE_DISK_IOPS` | `6000` | Node `gp3` ephemeral disk IOPS |
 | `SBX_NODE_STORAGE` | `auto` | `auto` (Graviton NVMe primary `NodePool` + `gp3` fallback `NodePool`), `instance-store` (NVMe only, e.g. `m7gd`/`c7gd`/`r7gd`), or `gp3` (fast node EBS volume only) |
-| `SBX_CACHE_MAX_GB` | auto (`200` on `auto`/`instance-store` with `>=300` GiB disk; `min(80, max(20, floor(disk/3)))` on `gp3`) | Per-node Tier 2 snapshot blob cache size in GiB on the node's fast disk (`0` disables it) |
+| `SBX_CACHE_MAX_GB` | auto (`200` on `instance-store`; `min(80, max(20, floor(disk/3)))` on `auto`/`gp3`, clamped to 50% of node disk) | Per-node Tier 2 snapshot blob cache size in GiB on the node's fast disk (`0` disables it) |
 | `SBX_CONTROL_CIDR` | none | Optional dedicated CIDR (e.g. a `/32` in-VPC `sbx serve` host IP, never a sandbox subnet) allowed to reach `node-proxy` (`:8082`, `:8445`) and `snapshot-proxy` (`:8081`) directly |
 
 Then attach the policy it prints (`usersPolicy`) to each of `SBX_USERS`, give the profile its region,
@@ -68,10 +68,10 @@ sbx doctor -p work
 - Graviton (`arm64`) sandbox node pools in one zone (to avoid cross-AZ NAT traffic; S3 snapshots
   wake on nodes in any zone), backed by a custom EKS Auto Mode `NodeClass` (`sbx`) with `300 GiB`
   gp3 ephemeral storage at `500 MiB/s` / `6000 IOPS` so running `emptyDir` sandboxes start with zero
-  EBS attach delay. Under the default `SBX_NODE_STORAGE=auto`: `sbx-warm` stays on (`m7gd.4xlarge`
-  with local NVMe), `sbx` (`weight: 50`) scales out on NVMe instance-store nodes (`m7gd`/`c7gd`/`r7gd`),
-  and `sbx-gp3` (`weight: 10`) provides an automatic gp3 fallback pool if NVMe capacity is
-  unavailable in the AZ.
+  EBS attach delay. Under the default `SBX_NODE_STORAGE=auto`: `sbx-warm` stays on (without a hard
+  NVMe requirement so static warm replicas never deadlock when NVMe capacity is absent), `sbx`
+  (`weight: 50`) scales out on NVMe instance-store nodes (`m7gd`/`c7gd`/`r7gd`), and `sbx-gp3`
+  (`weight: 10`) provides an automatic gp3 fallback pool if NVMe capacity is unavailable in the AZ.
 - In the cluster: the namespace `sbx`; the `StorageClass` `sbx` (encrypted gp3, removed with its
   claim, for opt-in `[nitro] disk = "ebs"` and legacy PVC wakes); the service accounts `sbx-sidecar`
   (for AWS/GitHub edges, with read-only pod-watch RBAC) and `sbx-snapshot` (for S3 snapshot proxies,

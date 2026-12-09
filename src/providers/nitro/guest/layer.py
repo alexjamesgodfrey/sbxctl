@@ -1159,8 +1159,15 @@ def restore_layers(
                     shutil.move(legacy_docker, dest_docker)
 
 
-def _build_pull_through_url(cache_url: str, s3_url: str, cache_warm_url: str = "", peer_url: str = "") -> str:
-    """Append signed pull-through `origin` (and optional `peer`) params to `cache_url`."""
+def _build_pull_through_url(
+    cache_url: str,
+    s3_url: str,
+    cache_warm_url: str = "",
+    peer_url: str = "",
+    peer_exp: str = "",
+    peer_sig: str = "",
+) -> str:
+    """Append signed pull-through `origin` (and optional `peer` + `peer_exp`/`peer_sig`) params to `cache_url`."""
     if not cache_url or (not s3_url and not peer_url):
         return ""
     sep = "&" if "?" in cache_url else "?"
@@ -1176,6 +1183,10 @@ def _build_pull_through_url(cache_url: str, s3_url: str, cache_warm_url: str = "
                 params.append(("origin_sig", w_sig))
     if peer_url:
         params.append(("peer", peer_url))
+        if peer_exp:
+            params.append(("peer_exp", peer_exp))
+        if peer_sig:
+            params.append(("peer_sig", peer_sig))
     return f"{cache_url}{sep}{urllib.parse.urlencode(params)}"
 
 
@@ -1287,6 +1298,8 @@ def _normalize_direct_layers(spec: dict, disk: str, root: str | None) -> list[di
             s3_url = str(entry.get("s3Url") or "")
             warm_url = str(entry.get("cacheWarmUrl") or "")
             peer_url = str(entry.get("peerUrl") or "")
+            peer_exp = str(entry.get("peerExp") or "")
+            peer_sig = str(entry.get("peerSig") or "")
             if not cache_url and not s3_url:
                 continue
             raw_target = str(entry.get("targetDir") or "")
@@ -1320,6 +1333,8 @@ def _normalize_direct_layers(spec: dict, disk: str, root: str | None) -> list[di
                     "s3_url": s3_url,
                     "cache_warm_url": warm_url,
                     "peer_url": peer_url,
+                    "peer_exp": peer_exp,
+                    "peer_sig": peer_sig,
                     "compression": comp,
                     "size_bytes": int(entry.get("sizeBytes") or 0),
                     "pull_through": bool(entry.get("pullThrough", pull_through or bool(peer_url))),
@@ -1356,6 +1371,8 @@ def _normalize_direct_layers(spec: dict, disk: str, root: str | None) -> list[di
                 "s3_url": s3_url,
                 "cache_warm_url": str(entry.get("cacheWarmUrl") or ""),
                 "peer_url": str(entry.get("peerUrl") or ""),
+                "peer_exp": str(entry.get("peerExp") or ""),
+                "peer_sig": str(entry.get("peerSig") or ""),
                 "compression": comp,
                 "size_bytes": int(entry.get("sizeBytes") or 0),
                 "pull_through": bool(entry.get("pullThrough", pull_through or bool(entry.get("peerUrl")))),
@@ -1380,6 +1397,8 @@ def _restore_direct_layer(
     s3_url = str(layer["s3_url"])
     warm_url = str(layer["cache_warm_url"])
     peer_url = str(layer.get("peer_url") or "")
+    peer_exp = str(layer.get("peer_exp") or "")
+    peer_sig = str(layer.get("peer_sig") or "")
     size_bytes = int(layer["size_bytes"])  # type: ignore[arg-type]
     pull_through = bool(layer["pull_through"])
 
@@ -1392,7 +1411,7 @@ def _restore_direct_layer(
         fetch_url = cache_url
         mode_label = "cache"
         if pull_through and (s3_url or peer_url):
-            fetch_url = _build_pull_through_url(cache_url, s3_url, warm_url, peer_url)
+            fetch_url = _build_pull_through_url(cache_url, s3_url, warm_url, peer_url, peer_exp, peer_sig)
             mode_label = "pull_through"
             tried_pull_through = True
         try:
@@ -1643,7 +1662,14 @@ def _abort_part_best_effort(base_url: str, token: str, snap_id: str, part: str) 
         pass
 
 
+LOCAL_WRITE_THROUGH_RETRY_EXIT = 75
+
+
 class _LocalConnectError(RuntimeError):
+    pass
+
+
+class _LocalRetryableUploadError(RuntimeError):
     pass
 
 
@@ -1785,9 +1811,14 @@ def upload_stream(
                 except _LocalConnectError as e:
                     print(f"sbx: local blob-cache unreachable ({e}), falling back to S3", file=sys.stderr, flush=True)
                     _abort_part_best_effort(url, token, snap_id, part)
-                except Exception:
+                except Exception as e:
+                    print(
+                        f"sbx: local blob-cache write-through failed after streaming ({e}); requesting sync-s3 retry",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     _abort_part_best_effort(url, token, snap_id, part)
-                    raise
+                    raise _LocalRetryableUploadError(str(e)) from e
             if local_ok:
                 fin_status, fin = _sidecar_json(
                     "POST",
@@ -2244,19 +2275,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "upload":
-        upload_stream(
-            args.url,
-            args.token_file,
-            args.id,
-            args.compression,
-            args.part,
-            part_size_bytes=args.part_size_bytes,
-            workers=args.workers,
-            timeout=args.timeout,
-            proxy_only=args.proxy_only,
-            sync_s3=args.sync_s3,
-            local_keys_file=args.local_keys_file,
-        )
+        try:
+            upload_stream(
+                args.url,
+                args.token_file,
+                args.id,
+                args.compression,
+                args.part,
+                part_size_bytes=args.part_size_bytes,
+                workers=args.workers,
+                timeout=args.timeout,
+                proxy_only=args.proxy_only,
+                sync_s3=args.sync_s3,
+                local_keys_file=args.local_keys_file,
+            )
+        except _LocalRetryableUploadError as e:
+            print(f"sbx: local write-through requires --sync-s3 retry: {e}", file=sys.stderr, flush=True)
+            return LOCAL_WRITE_THROUGH_RETRY_EXIT
         return 0
 
     return 2

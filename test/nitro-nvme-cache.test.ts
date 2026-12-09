@@ -69,7 +69,7 @@ function trackChild(child: ChildProcess): ChildProcess {
   return child
 }
 
-function signCache(secret: string, op: "GET" | "PUT" | "WARM", key: string, exp: number, origin = ""): string {
+function signCache(secret: string, op: "GET" | "PUT" | "WARM" | "PEER", key: string, exp: number, origin = ""): string {
   const originHash = origin ? createHash("sha256").update(origin).digest("hex") : ""
   return createHmac("sha256", secret).update(`${op}\n${key}\n${originHash}\n${exp}`).digest("hex")
 }
@@ -406,6 +406,7 @@ describe("PR 7 Track 1: blob-cache.py pinned tier, HEAD, stats, and peer pull-th
           cache_dir: cacheDir,
           max_bytes: 10000,
           hmac_key: secret,
+          drain_timeout_seconds: 0,
           allow_insecure_origin: true,
           allow_private_origin: true,
         },
@@ -517,6 +518,7 @@ describe("PR 7 Track 1: blob-cache.py pinned tier, HEAD, stats, and peer pull-th
           cache_dir: cacheDir,
           max_bytes: 10000,
           hmac_key: secret,
+          drain_timeout_seconds: 0,
           allow_insecure_origin: true,
           allow_private_origin: true,
         },
@@ -618,10 +620,11 @@ describe("PR 7 Track 1: blob-cache.py pinned tier, HEAD, stats, and peer pull-th
       const hitGetSig = signCache(secret, "GET", hitKey, exp)
       const hitWarmSig = signCache(secret, "WARM", hitKey, exp, hitOrigin)
       const peerHitUrl = `${peerA.base}/blobs/${hitKey}?exp=${exp}&sig=${hitGetSig}`
+      const peerHitBindSig = signCache(secret, "PEER", hitKey, exp, peerHitUrl)
       const nodeBPtUrl =
         `${nodeB.base}/blobs/${hitKey}?exp=${exp}&sig=${hitGetSig}` +
         `&origin=${encodeURIComponent(hitOrigin)}&origin_exp=${exp}&origin_sig=${hitWarmSig}` +
-        `&peer=${encodeURIComponent(peerHitUrl)}`
+        `&peer=${encodeURIComponent(peerHitUrl)}&peer_exp=${exp}&peer_sig=${peerHitBindSig}`
 
       const r1 = await fetch(nodeBPtUrl)
       expect(r1.status).toBe(200)
@@ -638,10 +641,11 @@ describe("PR 7 Track 1: blob-cache.py pinned tier, HEAD, stats, and peer pull-th
       const fbGetSig = signCache(secret, "GET", fbKey, exp)
       const fbWarmSig = signCache(secret, "WARM", fbKey, exp, fbOrigin)
       const peerMissUrl = `${peerA.base}/blobs/${fbKey}?exp=${exp}&sig=${fbGetSig}`
+      const peerMissBindSig = signCache(secret, "PEER", fbKey, exp, peerMissUrl)
       const nodeBFbUrl =
         `${nodeB.base}/blobs/${fbKey}?exp=${exp}&sig=${fbGetSig}` +
         `&origin=${encodeURIComponent(fbOrigin)}&origin_exp=${exp}&origin_sig=${fbWarmSig}` +
-        `&peer=${encodeURIComponent(peerMissUrl)}`
+        `&peer=${encodeURIComponent(peerMissUrl)}&peer_exp=${exp}&peer_sig=${peerMissBindSig}`
 
       const r2 = await fetch(nodeBFbUrl)
       expect(r2.status).toBe(200)
@@ -649,7 +653,7 @@ describe("PR 7 Track 1: blob-cache.py pinned tier, HEAD, stats, and peer pull-th
       expect(s3HitsFallbackKey).toBeGreaterThanOrEqual(1)
       expect(nodeB.stdout()).toContain("source=origin")
 
-      // 3. Strict SSRF + HMAC validation on a default-strict instance (allow_loopback_peer=false, peer_port=8081)
+      // 3. Strict SSRF + PEER HMAC binding validation on a default-strict instance (allow_loopback_peer=false, peer_port=8081)
       const strictNode = await startBlobCache(
         dir,
         {
@@ -664,12 +668,31 @@ describe("PR 7 Track 1: blob-cache.py pinned tier, HEAD, stats, and peer pull-th
       const sKey = "snapshots/ssrf-peer.tar.zst"
       const sGetSig = signCache(secret, "GET", sKey, exp)
       const sWarmSig = signCache(secret, "WARM", sKey, exp, hitOrigin)
-      const makeStrictReq = (peerUrl: string) =>
-        fetch(
+      const makeStrictReq = (peerUrl: string, withPeerBinding = true) => {
+        const bindParams = withPeerBinding
+          ? `&peer_exp=${exp}&peer_sig=${signCache(secret, "PEER", sKey, exp, peerUrl)}`
+          : ""
+        return fetch(
           `${strictNode.base}/blobs/${sKey}?exp=${exp}&sig=${sGetSig}` +
             `&origin=${encodeURIComponent(hitOrigin)}&origin_exp=${exp}&origin_sig=${sWarmSig}` +
-            `&peer=${encodeURIComponent(peerUrl)}`,
+            `&peer=${encodeURIComponent(peerUrl)}${bindParams}`,
         )
+      }
+
+      // Compromised sandbox forging an arbitrary RFC1918 :8081 peer URL using its own GET (exp, sig) WITHOUT control-plane PEER binding -> 403!
+      const forgedRfc1918Peer = `http://10.77.99.99:8081/blobs/${sKey}?exp=${exp}&sig=${sGetSig}`
+      expect((await makeStrictReq(forgedRfc1918Peer, false)).status).toBe(403)
+      // Replaying a PEER binding signed for 10.77.1.1 against a mutated IP 10.77.99.99 -> 403!
+      const otherPeerSig = signCache(secret, "PEER", sKey, exp, `http://10.77.1.1:8081/blobs/${sKey}?exp=${exp}&sig=${sGetSig}`)
+      expect(
+        (
+          await fetch(
+            `${strictNode.base}/blobs/${sKey}?exp=${exp}&sig=${sGetSig}` +
+              `&origin=${encodeURIComponent(hitOrigin)}&origin_exp=${exp}&origin_sig=${sWarmSig}` +
+              `&peer=${encodeURIComponent(forgedRfc1918Peer)}&peer_exp=${exp}&peer_sig=${otherPeerSig}`,
+          )
+        ).status,
+      ).toBe(403)
 
       const badSsrfPeers = [
         `http://169.254.169.254:8081/blobs/${sKey}?exp=${exp}&sig=${sGetSig}`, // IMDS
@@ -677,18 +700,20 @@ describe("PR 7 Track 1: blob-cache.py pinned tier, HEAD, stats, and peer pull-th
         `http://8.8.8.8:8081/blobs/${sKey}?exp=${exp}&sig=${sGetSig}`, // public IP
         `http://peer.sbx.svc.cluster.local:8081/blobs/${sKey}?exp=${exp}&sig=${sGetSig}`, // hostname
         `http://10.0.1.5:9090/blobs/${sKey}?exp=${exp}&sig=${sGetSig}`, // wrong port
+        `http://10.0.1.5:abc/blobs/${sKey}?exp=${exp}&sig=${sGetSig}`, // malformed port (must be 400, not 500)
+        `http://10.0.1.5:99999/blobs/${sKey}?exp=${exp}&sig=${sGetSig}`, // out-of-range port (must be 400, not 500)
         `http://10.0.1.5:8081/blobs/snapshots/other-key.tar.zst?exp=${exp}&sig=${signCache(secret, "GET", "snapshots/other-key.tar.zst", exp)}`, // wrong path
         `https://10.0.1.5:8081/blobs/${sKey}?exp=${exp}&sig=${sGetSig}`, // wrong scheme
         `http://10.0.1.5:8081/blobs/${sKey}?exp=${exp}&sig=${sGetSig}&origin=https://example.com/a`, // nested origin
       ]
       for (const bad of badSsrfPeers) {
-        const resp = await makeStrictReq(bad)
+        const resp = await makeStrictReq(bad, true)
         expect(resp.status).toBe(400)
       }
 
-      // Missing or forged peer HMAC -> 403
-      expect((await makeStrictReq(`http://10.0.1.5:8081/blobs/${sKey}`)).status).toBe(403)
-      expect((await makeStrictReq(`http://10.0.1.5:8081/blobs/${sKey}?exp=${exp}&sig=${"0".repeat(64)}`)).status).toBe(403)
+      // Missing or forged inner peer GET HMAC (even with PEER binding) -> 403
+      expect((await makeStrictReq(`http://10.0.1.5:8081/blobs/${sKey}`, true)).status).toBe(403)
+      expect((await makeStrictReq(`http://10.0.1.5:8081/blobs/${sKey}?exp=${exp}&sig=${"0".repeat(64)}`, true)).status).toBe(403)
     },
   )
 })
@@ -940,6 +965,7 @@ describe("PR 7 Track 1: snapshot-daemon.py + layer.py write-through local NVMe, 
           hmac_key: cacheSecret,
           allow_insecure_origin: true,
           allow_private_origin: true,
+          drain_timeout_seconds: 0,
         },
         "bc507",
       )
@@ -1114,6 +1140,8 @@ describe("PR 7 Track 1: launch.sh peerUrl pull-through integration", () => {
       const cacheUrl = `${nodeB.base}/blobs/${blobKey}?exp=${exp}&sig=${getSig}`
       const cacheWarmUrl = `${nodeB.base}/warm/${blobKey}?exp=${exp}&sig=${warmSig}`
       const peerUrl = `${peerA.base}/blobs/${blobKey}?exp=${exp}&sig=${getSig}`
+      const peerExp = String(exp)
+      const peerSig = signCache(secret, "PEER", blobKey, exp, peerUrl)
 
       const disk = join(dir, "disk")
       mkdirSync(disk, { recursive: true })
@@ -1131,6 +1159,8 @@ describe("PR 7 Track 1: launch.sh peerUrl pull-through integration", () => {
             s3Url,
             cacheWarmUrl,
             peerUrl,
+            peerExp,
+            peerSig,
             compression: COMP,
             sizeBytes: archive.length,
           },
@@ -1143,6 +1173,8 @@ describe("PR 7 Track 1: launch.sh peerUrl pull-through integration", () => {
               s3Url,
               cacheWarmUrl,
               peerUrl,
+              peerExp,
+              peerSig,
               compression: COMP,
               sizeBytes: archive.length,
             },
@@ -1158,7 +1190,7 @@ describe("PR 7 Track 1: launch.sh peerUrl pull-through integration", () => {
     },
   )
 
-  test("infra/nitro/alchemy.run.ts defines NVMe auto + gp3 fallback NodePools, OnDelete blob-cache, peer NetworkPolicy, and 120s snapshot-proxy drain", () => {
+  test("infra/nitro/alchemy.run.ts defines NVMe auto + gp3 fallback NodePools, safe WarmNodes (no weight+replicas CEL conflict), DiskPressure-safe cache clamping, OnDelete + 120s drain blob-cache, peer NetworkPolicy, and 120s snapshot-proxy drain", () => {
     const infra = readFileSync(join(REPO_ROOT, "infra", "nitro", "alchemy.run.ts"), "utf8")
     expect(infra).toContain('Config.String("SBX_NODE_STORAGE").pipe(Config.withDefault("auto"))')
     expect(infra).toContain("weight: 50")
@@ -1166,8 +1198,24 @@ describe("PR 7 Track 1: launch.sh peerUrl pull-through integration", () => {
     expect(infra).toContain("`${prefix}-gp3`")
     expect(infra).toContain('eks.amazonaws.com/instance-local-nvme')
     expect(infra).toContain("terminationGracePeriodSeconds: 120")
+    expect(infra).toContain("drain_timeout_seconds: 110")
+    expect(infra).toContain("pending_s3_ttl_seconds: 3600")
+    expect(infra).toContain("max_fs_fraction: 0.5")
     expect(infra).toContain("matchLabels: cacheLabels")
     expect(infra).toContain("async_s3_writeback: true")
+    // Verify WarmNodes does NOT combine `weight` with `replicas` and only requires NVMe under explicit instance-store!
+    const warmStart = infra.indexOf('manifest("WarmNodes"')
+    const warmEnd = infra.indexOf("// ----", warmStart)
+    const warmBlock = infra.slice(warmStart, warmEnd)
+    expect(warmBlock).toContain("replicas: warm")
+    expect(warmBlock).not.toContain("weight:")
+    expect(warmBlock).toContain('nvme: nodeStorage === "instance-store"')
+    // Verify BlobCache DaemonSet has terminationGracePeriodSeconds: 120 (not 5)!
+    const bcStart = infra.indexOf('manifest("BlobCache"')
+    const bcEnd = infra.indexOf("// ----", bcStart)
+    const bcBlock = infra.slice(bcStart, bcEnd)
+    expect(bcBlock).toContain("terminationGracePeriodSeconds: 120")
+    expect(bcBlock).not.toContain("terminationGracePeriodSeconds: 5")
   })
 
   test.if(hasPython && hasCurl && hasJq)(
@@ -1554,14 +1602,27 @@ describe("PR 7 Track 1: launch.sh peerUrl pull-through integration", () => {
       const rawDirectJson = String(snapSecret?.stringData?.["direct-restore.json"] ?? "")
       expect(rawDirectJson.length).toBeGreaterThan(0)
       const parsedDirect = JSON.parse(rawDirectJson) as Record<string, any>
-      // Verify cluster.ts produced the exact peerUrl pointing at Node A's blob-cache IP!
+      // Verify cluster.ts produced the exact peerUrl AND PEER HMAC binding (`peerExp`/`peerSig`) pointing at Node A's blob-cache IP!
       expect(parsedDirect.base.peerUrl).toMatch(new RegExp(`^http://10\\.77\\.10\\.1:8081/blobs/${baseBlobKey.replace(/\./g, "\\.")}\\?exp=\\d+&sig=[0-9a-f]{64}$`))
+      expect(parsedDirect.base.peerExp).toMatch(/^\d+$/)
+      expect(parsedDirect.base.peerSig).toBe(
+        signCache(cacheSecret, "PEER", baseBlobKey, Number(parsedDirect.base.peerExp), parsedDirect.base.peerUrl),
+      )
       expect(parsedDirect.layers[0].peerUrl).toBe(parsedDirect.base.peerUrl)
+      expect(parsedDirect.layers[0].peerExp).toBe(parsedDirect.base.peerExp)
+      expect(parsedDirect.layers[0].peerSig).toBe(parsedDirect.base.peerSig)
 
-      // Re-point only host:port (HMAC covers `GET\n<key>\n\n<exp>` and `WARM\n<key>\n<sha256(origin)>\n<exp>`, untouched!)
-      const rewrittenDirectJson = rawDirectJson
-        .replaceAll("http://10.96.0.81:8081", nodeB.base)
-        .replaceAll("http://10.77.10.1:8081", peerA.base)
+      // Re-point host:port to local loopback test daemons and re-sign the PEER binding for the loopback peerUrl.
+      const localPeerUrl = String(parsedDirect.base.peerUrl).replace("http://10.77.10.1:8081", peerA.base)
+      const localPeerSig = signCache(cacheSecret, "PEER", baseBlobKey, Number(parsedDirect.base.peerExp), localPeerUrl)
+      const rewrittenDirectObj = JSON.parse(
+        rawDirectJson
+          .replaceAll("http://10.96.0.81:8081", nodeB.base)
+          .replaceAll("http://10.77.10.1:8081", peerA.base),
+      ) as Record<string, any>
+      rewrittenDirectObj.base.peerSig = localPeerSig
+      rewrittenDirectObj.layers[0].peerSig = localPeerSig
+      const rewrittenDirectJson = JSON.stringify(rewrittenDirectObj)
       const restoreDisk = join(dir, "restore-disk")
       mkdirSync(restoreDisk, { recursive: true })
       const restoreJsonPath = join(dir, "restore.json")
@@ -1741,6 +1802,366 @@ describe("PR 7 Track 1: launch.sh peerUrl pull-through integration", () => {
       // Peer lookup from another node IMMEDIATELY discovers node-b as peer host for the fresh delta & docker while S3 write-back is still in-flight!
       expect(reg.findPeerBlobHost(clusterKey, expectedDeltaKey, "node-a", "sbx")?.podIp).toBe("10.77.10.2")
       expect(reg.findPeerBlobHost(clusterKey, expectedDockerKey, "node-a", "sbx")?.podIp).toBe("10.77.10.2")
+    },
+  )
+
+  test.if(hasPython)(
+    "durability regressions (Bugs 3 & 5): blob-cache SIGTERM drains pending_s3 while serving GET and rejecting new pending_s3 PUTs with 503; pending_s3_ttl_seconds expires orphan pins; snapshot-daemon unpins on /abort and enforces pending_s3 pin at /commit",
+    async () => {
+      const dir = mkTmpDir("sbx-nvme-durability-")
+      const cacheSecret = "durability-cache-secret"
+      const adminSecret = "durability-admin-secret"
+      const sbxToken = "durability-sbx-token"
+      const bucket = "durability-bucket"
+      const exp = Math.floor(Date.now() / 1000) + 600
+
+      // --- Part 1: blob-cache.py SIGTERM graceful drain for pending_s3 ---
+      const bcDrain = await startBlobCache(
+        dir,
+        {
+          cache_dir: join(dir, "cache-drain"),
+          max_bytes: 4 * 1024 * 1024,
+          hmac_key: cacheSecret,
+          drain_timeout_seconds: 10,
+          pending_s3_ttl_seconds: 3600,
+        },
+        "drain",
+      )
+      const kDrain = "snapshots/drain-me.tar.zst"
+      const payload = randomBytes(8192)
+      const putSig = signCache(cacheSecret, "PUT", kDrain, exp)
+      expect(
+        (await fetch(`${bcDrain.base}/blobs/${kDrain}?exp=${exp}&sig=${putSig}&pin=pending_s3`, { method: "PUT", body: new Uint8Array(payload) })).status,
+      ).toBe(200)
+
+      const exitP = new Promise<number | null>((res) => bcDrain.proc.once("exit", (code) => res(code)))
+      bcDrain.proc.kill("SIGTERM")
+      // Give signal handler a moment to enter drain mode; daemon MUST stay alive while pending_s3 is pinned!
+      await Bun.sleep(150)
+      expect(bcDrain.proc.exitCode).toBeNull()
+
+      // New pending_s3 PUT is rejected with 503 while shutting down
+      const kNew = "snapshots/rejected-during-drain.tar.zst"
+      const putNewSig = signCache(cacheSecret, "PUT", kNew, exp)
+      expect(
+        (await fetch(`${bcDrain.base}/blobs/${kNew}?exp=${exp}&sig=${putNewSig}&pin=pending_s3`, { method: "PUT", body: new Uint8Array(randomBytes(64)) })).status,
+      ).toBe(503)
+
+      // Existing pending_s3 blob is STILL readable (GET 200) so snapshot-daemon can finish flushing it to S3!
+      const getSig = signCache(cacheSecret, "GET", kDrain, exp)
+      const getDrain = await fetch(`${bcDrain.base}/blobs/${kDrain}?exp=${exp}&sig=${getSig}`)
+      expect(getDrain.status).toBe(200)
+      expect(Buffer.from(await getDrain.arrayBuffer()).equals(payload)).toBe(true)
+
+      // Unpin pending_s3 -> blob-cache exits cleanly right away!
+      const unpinSig = signCache(cacheSecret, "WARM", kDrain, exp)
+      expect((await fetch(`${bcDrain.base}/pin/${kDrain}?exp=${exp}&sig=${unpinSig}&kind=pending_s3`, { method: "DELETE" })).status).toBe(200)
+      const exitCode = await Promise.race([exitP, Bun.sleep(3000).then(() => "timeout")])
+      expect(exitCode).toBe(0)
+
+      // --- Part 2: pending_s3_ttl_seconds expires orphan pins so LRU can reclaim space ---
+      const bcTtl = await startBlobCache(
+        dir,
+        {
+          cache_dir: join(dir, "cache-ttl"),
+          max_bytes: 4096,
+          hmac_key: cacheSecret,
+          pending_s3_ttl_seconds: 0.35,
+        },
+        "ttl",
+      )
+      const kOrphan = "snapshots/orphan-pending.tar.zst"
+      const kFiller = "snapshots/filler-evictor.tar.zst"
+      expect(
+        (await fetch(`${bcTtl.base}/blobs/${kOrphan}?exp=${exp}&sig=${signCache(cacheSecret, "PUT", kOrphan, exp)}&pin=pending_s3`, {
+          method: "PUT",
+          body: new Uint8Array(randomBytes(3000)),
+        })).status,
+      ).toBe(200)
+      // Immediately before TTL expires, cache cannot fit 3000-byte filler -> 507!
+      expect(
+        (await fetch(`${bcTtl.base}/blobs/${kFiller}?exp=${exp}&sig=${signCache(cacheSecret, "PUT", kFiller, exp)}`, {
+          method: "PUT",
+          body: new Uint8Array(randomBytes(3000)),
+        })).status,
+      ).toBe(507)
+      // After TTL expires, orphan pending_s3 is unpinned automatically and evicted cleanly -> 200!
+      await Bun.sleep(450)
+      expect(
+        (await fetch(`${bcTtl.base}/blobs/${kFiller}?exp=${exp}&sig=${signCache(cacheSecret, "PUT", kFiller, exp)}`, {
+          method: "PUT",
+          body: new Uint8Array(randomBytes(3000)),
+        })).status,
+      ).toBe(200)
+      expect((await fetch(`${bcTtl.base}/blobs/${kOrphan}?exp=${exp}&sig=${signCache(cacheSecret, "GET", kOrphan, exp)}`, { method: "HEAD" })).status).toBe(404)
+
+      // --- Part 3: snapshot-daemon /abort unpins pending_s3 & /commit enforces pending_s3 even if client stripped &pin=pending_s3 ---
+      const s3 = await startFakeS3(bucket)
+      s3.blobPutDelayMs = 400
+      const bcDaemon = await startBlobCache(
+        dir,
+        {
+          cache_dir: join(dir, "cache-daemon"),
+          max_bytes: 8 * 1024 * 1024,
+          hmac_key: cacheSecret,
+        },
+        "bc-daemon",
+      )
+      const dCfg = join(dir, "snap-durability.json")
+      const dReady = join(dir, "snap-durability-ready.json")
+      writeFileSync(
+        dCfg,
+        JSON.stringify({
+          listen: "127.0.0.1",
+          port: 0,
+          admin_listen: "127.0.0.1",
+          admin_port: 0,
+          hmac_key: adminSecret,
+          bucket,
+          region: "us-west-2",
+          s3_endpoint: s3.url,
+          unsigned_payload: false,
+          cache_url: bcDaemon.base,
+          cache_key: cacheSecret,
+          async_s3_writeback: true,
+          state_file: join(dir, "snap-durability.enc"),
+          ready_file: dReady,
+          writeback_retry_base_seconds: 0.05,
+        }),
+      )
+      const dProc = trackChild(
+        spawn("python3", [SNAPSHOT_DAEMON_PY, dCfg], {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env, AWS_ACCESS_KEY_ID: "AKIADUR", AWS_SECRET_ACCESS_KEY: "secret-dur" },
+        }),
+      )
+      const ready = await waitReadyJson<{ port: number; adminPort: number }>(dReady, dProc)
+      const sessBody = JSON.stringify({
+        podName: "sbx-dur-1",
+        podIp: "127.0.0.1",
+        boot: "b1",
+        token: sbxToken,
+        bucket,
+        region: "us-west-2",
+        image: "img:latest",
+        arch: "arm64",
+      })
+      expect(
+        (
+          await rawHttp({
+            port: ready.adminPort,
+            method: "PUT",
+            path: "/admin/sessions/dur1",
+            headers: { "Content-Type": "application/json", ...signAdminHeaders(adminSecret, "PUT", "/admin/sessions/dur1", sessBody) },
+            body: sessBody,
+          })
+        ).status,
+      ).toBe(200)
+
+      // 3a. /presign/upload/local -> PUT pinned -> /abort MUST unpin pending_s3!
+      const abortSnapId = "sbx-dur-1-b1-abort1"
+      const preAbort = await rawHttp({
+        port: ready.port,
+        method: "POST",
+        path: `/presign/upload/local?id=${abortSnapId}&compression=zstd&part=upper`,
+        headers: { "X-Sbx-Snapshot-Token": sbxToken },
+      })
+      expect(preAbort.status).toBe(200)
+      const preAbortJson = JSON.parse(preAbort.body.toString("utf8")) as { cachePutUrl: string; key: string }
+      expect((await fetch(preAbortJson.cachePutUrl, { method: "PUT", body: new Uint8Array(randomBytes(2048)) })).status).toBe(200)
+      const headPinned = await fetch(`${bcDaemon.base}/blobs/${preAbortJson.key}?exp=${exp}&sig=${signCache(cacheSecret, "GET", preAbortJson.key, exp)}`, { method: "HEAD" })
+      expect(headPinned.headers.get("x-sbx-pinned")).toBe("pending_s3")
+      expect(
+        (
+          await rawHttp({
+            port: ready.port,
+            method: "POST",
+            path: `/abort?id=${abortSnapId}`,
+            headers: { "X-Sbx-Snapshot-Token": sbxToken },
+          })
+        ).status,
+      ).toBe(200)
+      const headAfterAbort = await fetch(`${bcDaemon.base}/blobs/${preAbortJson.key}?exp=${exp}&sig=${signCache(cacheSecret, "GET", preAbortJson.key, exp)}`, { method: "HEAD" })
+      expect(headAfterAbort.headers.get("x-sbx-pinned")).toBe("0")
+
+      // 3b. Client strips `&pin=pending_s3` on PUT -> /commit MUST re-pin pending_s3 before writing manifest!
+      const strippedSnapId = "sbx-dur-1-b1-strip1"
+      const preStrip = await rawHttp({
+        port: ready.port,
+        method: "POST",
+        path: `/presign/upload/local?id=${strippedSnapId}&compression=zstd&part=upper`,
+        headers: { "X-Sbx-Snapshot-Token": sbxToken },
+      })
+      expect(preStrip.status).toBe(200)
+      const preStripJson = JSON.parse(preStrip.body.toString("utf8")) as { cachePutUrl: string; key: string }
+      const unpinnedPutUrl = preStripJson.cachePutUrl.replace("&pin=pending_s3", "")
+      expect((await fetch(unpinnedPutUrl, { method: "PUT", body: new Uint8Array(randomBytes(2048)) })).status).toBe(200)
+      const headUnpinned = await fetch(`${bcDaemon.base}/blobs/${preStripJson.key}?exp=${exp}&sig=${signCache(cacheSecret, "GET", preStripJson.key, exp)}`, { method: "HEAD" })
+      expect(headUnpinned.headers.get("x-sbx-pinned")).toBe("0")
+
+      const commitStrip = await rawHttp({
+        port: ready.port,
+        method: "POST",
+        path: `/commit?id=${strippedSnapId}&kind=base&docker=none`,
+        headers: { "X-Sbx-Snapshot-Token": sbxToken, "Content-Type": "application/json" },
+        body: JSON.stringify({ localFlushedKeys: [preStripJson.key] }),
+      })
+      expect(commitStrip.status).toBe(200)
+      // Immediately after /commit (while 400ms S3 PUT is still in-flight), blob MUST be pinned pending_s3!
+      const headEnforced = await fetch(`${bcDaemon.base}/blobs/${preStripJson.key}?exp=${exp}&sig=${signCache(cacheSecret, "GET", preStripJson.key, exp)}`, { method: "HEAD" })
+      expect(headEnforced.headers.get("x-sbx-pinned")).toBe("pending_s3")
+      // After background flush finishes, it gets unpinned to "0" and exists in S3!
+      for (let i = 0; i < 40; i++) {
+        if (s3.objects.has(preStripJson.key)) {
+          const h = await fetch(`${bcDaemon.base}/blobs/${preStripJson.key}?exp=${exp}&sig=${signCache(cacheSecret, "GET", preStripJson.key, exp)}`, { method: "HEAD" })
+          if (h.headers.get("x-sbx-pinned") === "0") break
+        }
+        await Bun.sleep(50)
+      }
+      expect(s3.objects.has(preStripJson.key)).toBe(true)
+      const headFinal = await fetch(`${bcDaemon.base}/blobs/${preStripJson.key}?exp=${exp}&sig=${signCache(cacheSecret, "GET", preStripJson.key, exp)}`, { method: "HEAD" })
+      expect(headFinal.headers.get("x-sbx-pinned")).toBe("0")
+    },
+  )
+
+  test.if(hasPython && hasCurl)(
+    "Bug 6 regression: large (>part_size) write-through 507 exits layer.py with code 75 and launch.sh retries via --sync-s3 multipart",
+    async () => {
+      const dir = mkTmpDir("sbx-nvme-large-507-")
+      const cacheSecret = "large-507-cache-secret"
+      const adminSecret = "large-507-admin-secret"
+      const sbxToken = "large-507-sbx-token"
+      const bucket = "large-507-bucket"
+      const s3 = await startFakeS3(bucket)
+
+      // Tiny 64 KiB blob-cache so large streamed blobs always trigger 507/413 after streaming!
+      const bcTiny = await startBlobCache(
+        dir,
+        {
+          cache_dir: join(dir, "cache-tiny"),
+          max_bytes: 64 * 1024,
+          hmac_key: cacheSecret,
+        },
+        "tiny",
+      )
+      const dCfg = join(dir, "snap-large507.json")
+      const dReady = join(dir, "snap-large507-ready.json")
+      writeFileSync(
+        dCfg,
+        JSON.stringify({
+          listen: "127.0.0.1",
+          port: 0,
+          admin_listen: "127.0.0.1",
+          admin_port: 0,
+          hmac_key: adminSecret,
+          bucket,
+          region: "us-west-2",
+          s3_endpoint: s3.url,
+          unsigned_payload: false,
+          cache_url: bcTiny.base,
+          cache_key: cacheSecret,
+          async_s3_writeback: true,
+          part_size_bytes: 5 * 1024 * 1024,
+          state_file: join(dir, "snap-large507.enc"),
+          ready_file: dReady,
+        }),
+      )
+      const dProc = trackChild(
+        spawn("python3", [SNAPSHOT_DAEMON_PY, dCfg], {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env, AWS_ACCESS_KEY_ID: "AKIA507", AWS_SECRET_ACCESS_KEY: "secret-507" },
+        }),
+      )
+      const ready = await waitReadyJson<{ port: number; adminPort: number }>(dReady, dProc)
+      const sessBody = JSON.stringify({
+        podName: "sbx-big-1",
+        podIp: "127.0.0.1",
+        boot: "b1",
+        token: sbxToken,
+        bucket,
+        region: "us-west-2",
+        image: "img:latest",
+        arch: "arm64",
+      })
+      expect(
+        (
+          await rawHttp({
+            port: ready.adminPort,
+            method: "PUT",
+            path: "/admin/sessions/big1",
+            headers: { "Content-Type": "application/json", ...signAdminHeaders(adminSecret, "PUT", "/admin/sessions/big1", sessBody) },
+            body: sessBody,
+          })
+        ).status,
+      ).toBe(200)
+
+      const tokFile = join(dir, "tok")
+      writeFileSync(tokFile, sbxToken)
+
+      // 1. Direct layer.py upload (> part_size_bytes = 32 KiB) against 64 KiB cache -> returns exit code 75, no local_keys_file entry!
+      const localKeysFile = join(dir, "lk.txt")
+      const bigPayload = randomBytes(128 * 1024)
+      const r75 = await runCmd(
+        "python3",
+        [
+          LAYER_PY,
+          "upload",
+          "--url",
+          `http://127.0.0.1:${ready.port}`,
+          "--token-file",
+          tokFile,
+          "--id",
+          "sbx-big-1-b1-direct75",
+          "--compression",
+          COMP,
+          "--part",
+          "upper",
+          "--part-size-bytes",
+          "32768",
+          "--local-keys-file",
+          localKeysFile,
+        ],
+        { stdin: bigPayload },
+      )
+      expect(r75.status).toBe(75)
+      expect(existsSync(localKeysFile) ? readFileSync(localKeysFile, "utf8").trim() : "").toBe("")
+
+      // 2. End-to-end launch.sh --snapshot with >16 MiB incompressible file (exceeds default part_size_bytes) ->
+      //    first attempt exits 75, launch.sh retries with --sync-s3, uploads to S3 multipart, and commits cleanly!
+      const snapDisk = join(dir, "big-disk")
+      const snapRoot = join(dir, "big-root")
+      const snapRun = join(dir, "big-run")
+      const snapNitro = join(snapRun, "sbx-nitro")
+      const snapDir = join(snapRun, "sbx-snapshot")
+      mkdirSync(join(snapDisk, "upper"), { recursive: true })
+      mkdirSync(join(snapDisk, "docker"), { recursive: true })
+      mkdirSync(snapRoot, { recursive: true })
+      mkdirSync(snapNitro, { recursive: true })
+      mkdirSync(snapDir, { recursive: true })
+      // 17 MiB incompressible random bytes forces streaming chunked PUT (>16 MiB part_size_bytes)
+      writeFileSync(join(snapDisk, "upper", "huge.bin"), randomBytes(17 * 1024 * 1024))
+      writeFileSync(join(snapRun, "sbx-root-ready"), "")
+      writeFileSync(join(snapNitro, "disk-mode"), "ephemeral")
+      writeFileSync(join(snapNitro, "snapshot-url"), `http://127.0.0.1:${ready.port}`)
+      writeFileSync(join(snapDir, "token"), sbxToken)
+
+      const bigSnapId = "sbx-big-1-b1-retry507"
+      const rLaunch = await runCmd("bash", [LAUNCH_SH, "--snapshot", bigSnapId], {
+        env: {
+          SBX_DISK_DIR: snapDisk,
+          SBX_ROOT_DIR: snapRoot,
+          SBX_RUN_DIR: snapRun,
+          SBX_NITRO_DIR: snapNitro,
+          SBX_RUNTIME_DIR: GUEST_DIR,
+          SBX_SNAPSHOT_DIR: snapDir,
+        },
+      })
+      expect(rLaunch.status).toBe(0)
+      expect(rLaunch.stderr).toContain("code=75")
+      expect(rLaunch.stderr).toContain("retrying sync S3")
+      const expectedKey = `snapshots/${bigSnapId}.tar.${EXT}`
+      expect(s3.objects.has(expectedKey)).toBe(true)
+      expect(s3.objects.has(`snapshots/${bigSnapId}.json`)).toBe(true)
     },
   )
 })
