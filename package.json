@@ -16,7 +16,11 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "bench": "bun bench/run.ts",
+    "bench:loopback": "bun bench/run.ts loopback",
+    "bench:actual": "bun bench/run.ts actual",
+    "bench:compare": "bun bench/run.ts compare"
   },
   "dependencies": {
     "@opentui/core": "0.6.8",
