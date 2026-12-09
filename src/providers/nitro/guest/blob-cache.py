@@ -286,6 +286,13 @@ class BlobStore:
         self.range_workers = max(1, int(range_workers))
         self._lock = threading.Lock()
         self._pending_s3_cond = threading.Condition(self._lock)
+        self._pins_io_lock = threading.Lock()
+        self._pins_cond = threading.Condition(self._lock)
+        self._pins_gen = 0
+        self._pins_flushed_gen = 0
+        self._pins_flush_count = 0
+        self._pins_stop = False
+        self._pins_thread: threading.Thread | None = None
         self._shutting_down = False
         self._lru: OrderedDict[str, tuple[str, int]] = OrderedDict()
         self._pins: dict[str, set[str]] = {}
@@ -300,6 +307,14 @@ class BlobStore:
         self._cleanup_tmp()
         self._load_pins()
         self._scan_existing()
+        if self._pins_gen > 0:
+            self.flush_pins_sync()
+        self._pins_thread = threading.Thread(
+            target=self._pin_flusher_loop,
+            name="blob-pins-flush",
+            daemon=True,
+        )
+        self._pins_thread.start()
 
     def _cleanup_tmp(self) -> None:
         try:
@@ -357,16 +372,30 @@ class BlobStore:
                         ts = raw_since.get(digest)
                         self._pending_s3_since[digest] = float(ts) if isinstance(ts, (int, float)) and ts > 0 else now
 
-    def _save_pins_locked(self) -> None:
-        payload = {
-            "version": 2,
-            "pins": {d: sorted(kinds) for d, kinds in self._pins.items() if kinds},
-            "pendingS3Since": {
-                d: ts
-                for d, ts in self._pending_s3_since.items()
-                if d in self._pins and "pending_s3" in self._pins[d]
-            },
-        }
+    def _mark_pins_dirty_locked(self) -> int:
+        self._pins_gen += 1
+        self._pins_cond.notify_all()
+        return self._pins_gen
+
+    def _snapshot_pins_if_dirty(self, min_gen: int | None = None) -> tuple[int, dict] | None:
+        with self._lock:
+            if min_gen is not None and self._pins_flushed_gen >= min_gen:
+                return None
+            if self._pins_flushed_gen >= self._pins_gen:
+                return None
+            gen = self._pins_gen
+            payload = {
+                "version": 2,
+                "pins": {d: sorted(kinds) for d, kinds in self._pins.items() if kinds},
+                "pendingS3Since": {
+                    d: ts
+                    for d, ts in self._pending_s3_since.items()
+                    if d in self._pins and "pending_s3" in self._pins[d]
+                },
+            }
+            return gen, payload
+
+    def _write_pins_payload(self, payload: dict) -> bool:
         tmp = f"{self.pins_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         try:
             raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -383,12 +412,61 @@ class BlobStore:
             finally:
                 os.close(fd)
             os.replace(tmp, self.pins_path)
+            return True
         except OSError as e:
             log("pins.json save error:", e)
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
+            return False
+
+    def _flush_pins_once(self, min_gen: int | None = None) -> bool:
+        """Snapshot dirty pins under _lock, then write + fsync + replace outside _lock."""
+        with self._pins_io_lock:
+            snap = self._snapshot_pins_if_dirty(min_gen=min_gen)
+            if snap is None:
+                return False
+            gen, payload = snap
+            ok = self._write_pins_payload(payload)
+            with self._lock:
+                if ok:
+                    if gen > self._pins_flushed_gen:
+                        self._pins_flushed_gen = gen
+                    self._pins_flush_count += 1
+                self._pins_cond.notify_all()
+            return ok
+
+    def flush_pins_sync(self) -> int:
+        """Synchronously persist all pending pin mutations up to the current generation."""
+        with self._lock:
+            target_gen = self._pins_gen
+        while True:
+            with self._lock:
+                if self._pins_flushed_gen >= target_gen:
+                    return self._pins_flushed_gen
+            if not self._flush_pins_once(min_gen=target_gen):
+                with self._lock:
+                    return self._pins_flushed_gen
+
+    def _pin_flusher_loop(self) -> None:
+        while True:
+            with self._pins_cond:
+                while not self._pins_stop and self._pins_flushed_gen >= self._pins_gen:
+                    self._pins_cond.wait(timeout=1.0)
+                stopping = self._pins_stop
+                dirty = self._pins_flushed_gen < self._pins_gen
+            if dirty:
+                ok = self._flush_pins_once()
+                if not ok:
+                    with self._pins_cond:
+                        if self._pins_stop:
+                            return
+                        if self._pins_flushed_gen < self._pins_gen:
+                            self._pins_cond.wait(timeout=0.5)
+                continue
+            if stopping:
+                return
 
     def _expire_stale_pending_s3_locked(self, now: float | None = None) -> int:
         if self.pending_s3_ttl_seconds <= 0 or not self._pending_s3_since:
@@ -408,7 +486,7 @@ class BlobStore:
                 if not kinds:
                     self._pins.pop(digest, None)
                 log("expired stale pending_s3 pin:", digest[:16])
-        self._save_pins_locked()
+        self._mark_pins_dirty_locked()
         self._pending_s3_cond.notify_all()
         return len(expired)
 
@@ -470,7 +548,7 @@ class BlobStore:
             self._expire_stale_pending_s3_locked()
             self._evict_locked(reserve=0)
             if pruned:
-                self._save_pins_locked()
+                self._mark_pins_dirty_locked()
 
     def _evict_locked(self, reserve: int) -> None:
         self._expire_stale_pending_s3_locked()
@@ -516,7 +594,7 @@ class BlobStore:
                 self._user_pin_order.move_to_end(digest)
             elif kind == "pending_s3":
                 self._pending_s3_since[digest] = time.time()
-                self._save_pins_locked()
+                self._mark_pins_dirty_locked()
             return True
         if kind == "user":
             if blob_size > self.max_pin_bytes:
@@ -545,7 +623,7 @@ class BlobStore:
         self._pins.setdefault(digest, set()).add(kind)
         if kind == "pending_s3":
             self._pending_s3_since[digest] = time.time()
-        self._save_pins_locked()
+        self._mark_pins_dirty_locked()
         return True
 
     def _pin_label_locked(self, digest: str) -> str:
@@ -587,7 +665,7 @@ class BlobStore:
                 self._pins.pop(digest, None)
                 self._pending_s3_since.pop(digest, None)
                 self._user_pin_order.pop(digest, None)
-                self._save_pins_locked()
+                self._mark_pins_dirty_locked()
                 self._pending_s3_cond.notify_all()
                 return True
             if kind not in kinds:
@@ -599,7 +677,7 @@ class BlobStore:
                 self._pending_s3_since.pop(digest, None)
             if not kinds:
                 self._pins.pop(digest, None)
-            self._save_pins_locked()
+            self._mark_pins_dirty_locked()
             if kind == "pending_s3":
                 self._pending_s3_cond.notify_all()
             return True
@@ -1109,6 +1187,13 @@ class BlobStore:
 
     def close(self) -> None:
         self._warm_pool.shutdown(wait=False)
+        with self._pins_cond:
+            self._pins_stop = True
+            self._pins_cond.notify_all()
+        t = self._pins_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=5.0)
+        self.flush_pins_sync()
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
@@ -1354,6 +1439,8 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
             if path == "/stats":
                 if not self._verify_auth("WARM", "_stats", qs):
                     return
+                if (qs.get("flush") or [""])[0].strip().lower() in ("1", "true"):
+                    store.flush_pins_sync()
                 self._send_json(200, store.stats())
                 return
             if not path.startswith("/blobs/"):
@@ -1737,6 +1824,7 @@ def run_server(cfg_path: str) -> None:
                 log(f"pending_s3 drain timed out with {left} blobs still pinned")
             else:
                 log("all pending_s3 blobs drained cleanly")
+        store.flush_pins_sync()
         server.shutdown()
 
     def handle_signal(signum: int, _frame: object) -> None:

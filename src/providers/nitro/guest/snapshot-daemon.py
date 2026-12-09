@@ -44,7 +44,10 @@ import xml.etree.ElementTree as ET
 
 SNAP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,80}$")
 STREAM_CHUNK = 262_144
+WRITEBACK_STREAM_CHUNK = 1024 * 1024
 DEFAULT_PART_SIZE = 16 * 1024 * 1024
+DEFAULT_WRITEBACK_MULTIPART_THRESHOLD = 16 * 1024 * 1024
+DEFAULT_WRITEBACK_PART_SIZE = 8 * 1024 * 1024
 DEFAULT_RANGE_THRESHOLD = 32 * 1024 * 1024
 DEFAULT_RANGE_CHUNK = 16 * 1024 * 1024
 DEFAULT_READ_TIMEOUT = 20.0
@@ -554,7 +557,7 @@ class S3Client:
         method: str,
         key: str,
         query: list[tuple[str, str]] | None = None,
-        body: bytes = b"",
+        body: bytes | bytearray | memoryview = b"",
         extra_headers: dict[str, str] | None = None,
         timeout: float = 120.0,
         use_pool: bool = True,
@@ -653,7 +656,7 @@ class S3Client:
         method: str,
         key: str,
         query: list[tuple[str, str]] | None = None,
-        body: bytes = b"",
+        body: bytes | bytearray | memoryview = b"",
         extra_headers: dict[str, str] | None = None,
         timeout: float = 120.0,
         unsigned: bool = False,
@@ -793,6 +796,65 @@ class S3Client:
         if status not in (200, 201):
             raise S3Error(status, f"S3 PUT {key} returned HTTP {status}: {body.decode(errors='replace')[:250]}")
 
+    def put_object_stream(
+        self,
+        key: str,
+        stream,
+        content_length: int,
+        content_type: str,
+        *,
+        chunk_size: int = WRITEBACK_STREAM_CHUNK,
+        timeout: float = 120.0,
+    ) -> int:
+        """Stream a known-length PutObject to S3 in bounded chunks without buffering the full object."""
+        canonical_uri = self._uri_for(key)
+        ak, sk, tok = self.creds.get()
+        signed = self._signed_headers(
+            "PUT",
+            canonical_uri,
+            [],
+            {"Content-Type": content_type},
+            "UNSIGNED-PAYLOAD",
+            ak,
+            sk,
+            tok,
+        )
+        signed["Content-Length"] = str(content_length)
+        conn = self._new_conn(timeout)
+        try:
+            conn.putrequest("PUT", canonical_uri, skip_host=True, skip_accept_encoding=True)
+            for hk, hv in signed.items():
+                conn.putheader(hk, hv)
+            conn.endheaders()
+            sent = 0
+            while sent < content_length:
+                chunk = stream.read(min(chunk_size, content_length - sent))
+                if not chunk:
+                    raise TimeoutError(f"truncated cache read for {key}: {sent}/{content_length}")
+                conn.send(chunk)
+                sent += len(chunk)
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 403:
+                text = body.decode(errors="replace")
+                if any(tok_err in text for tok_err in ("ExpiredToken", "InvalidToken", "RequestExpired")):
+                    self.creds.get(force_refresh=True)
+                raise S3Error(403, f"S3 PUT {key} HTTP 403: {text[:250]}")
+            if resp.status in (409, 412):
+                raise S3ConflictError(409, f"S3 key already exists: {key}")
+            if resp.status not in (200, 201):
+                raise S3Error(resp.status, f"S3 PUT {key} returned HTTP {resp.status}: {body.decode(errors='replace')[:250]}")
+            return sent
+        except (S3Error, TimeoutError):
+            raise
+        except (OSError, http.client.HTTPException) as e:
+            raise S3Error(502, f"S3 PUT {key} stream failed: {e}") from e
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def create_multipart(self, key: str, content_type: str) -> str:
         status, _, body = self._request("POST", key, query=[("uploads", "")], extra_headers={"Content-Type": content_type})
         if status != 200:
@@ -804,7 +866,7 @@ class S3Client:
                     return el.text.strip()
         raise S3Error(502, f"S3 CreateMultipartUpload {key} missing UploadId")
 
-    def upload_part(self, key: str, upload_id: str, part_number: int, data: bytes) -> str:
+    def upload_part(self, key: str, upload_id: str, part_number: int, data: bytes | bytearray | memoryview) -> str:
         status, hdrs, body = self._request(
             "PUT",
             key,
@@ -1016,6 +1078,14 @@ class DaemonState:
         self.allow_any_peer_ip = bool(cfg.get("allow_any_peer_ip", False))
         self.state_file = str(cfg.get("state_file") or "").strip() or None
         self.part_size = int(cfg.get("part_size_bytes") or DEFAULT_PART_SIZE)
+        self.writeback_multipart_threshold = max(
+            1,
+            int(cfg.get("writeback_multipart_threshold_bytes") or min(self.part_size, DEFAULT_WRITEBACK_MULTIPART_THRESHOLD)),
+        )
+        self.writeback_part_size = max(
+            1,
+            int(cfg.get("writeback_part_size_bytes") or min(self.part_size, DEFAULT_WRITEBACK_PART_SIZE)),
+        )
         self.read_timeout = float(cfg.get("read_timeout_seconds") or DEFAULT_READ_TIMEOUT)
         self.range_threshold = int(cfg.get("range_threshold_bytes") or DEFAULT_RANGE_THRESHOLD)
         self.range_chunk = int(cfg.get("range_chunk_bytes") or DEFAULT_RANGE_CHUNK)
@@ -1377,75 +1447,62 @@ class DaemonState:
         conn, resp, expected_len = self._open_cache_blob_stream(key, timeout=max(30.0, self.read_timeout))
         upload_id: str | None = None
         try:
-            buf = bytearray()
-            total_bytes = 0
-            if expected_len is not None and expected_len <= self.part_size:
-                while True:
-                    chunk = resp.read(STREAM_CHUNK)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                    total_bytes += len(chunk)
-                if total_bytes == 0:
-                    raise RuntimeError(f"empty blob from cache: {key}")
-                if total_bytes != expected_len:
-                    raise TimeoutError(f"truncated cache read for {key}: {total_bytes}/{expected_len}")
-                s3.put_object(key, bytes(buf), content_type, if_none_match=False)
-                return total_bytes
+            if expected_len == 0:
+                raise RuntimeError(f"empty blob from cache: {key}")
 
-            # Stream from blob-cache using single PutObject if <= part_size, or parallel multipart if > part_size.
-            futures: list[tuple[int, Future[str]]] = []
+            # Known-size blobs <= writeback_multipart_threshold (default 16 MiB):
+            # stream directly to S3 PutObject via Content-Length + 1 MiB send() (~1 MiB peak RAM).
+            if expected_len is not None and expected_len <= self.writeback_multipart_threshold:
+                return s3.put_object_stream(
+                    key,
+                    resp,
+                    expected_len,
+                    content_type,
+                    chunk_size=WRITEBACK_STREAM_CHUNK,
+                    timeout=120.0,
+                )
+
+            # Blobs > writeback_multipart_threshold (or unknown length):
+            # read 1 MiB at a time into a single reusable part buffer (default 8 MiB) and upload
+            # multipart parts sequentially so peak RAM stays <= 8 MiB per worker.
+            part_size = self.writeback_part_size
+            part_buf = bytearray()
+            parts: list[tuple[int, str]] = []
             next_part_num = 0
-            sem = threading.BoundedSemaphore(PROXY_UPLOAD_INFLIGHT)
+            total_bytes = 0
 
-            def submit_part(pool: ThreadPoolExecutor, uid: str, pnum: int, data: bytes) -> None:
-                sem.acquire()
+            while True:
+                to_read = min(WRITEBACK_STREAM_CHUNK, max(1, part_size - len(part_buf)))
+                chunk = resp.read(to_read)
+                if not chunk:
+                    break
+                part_buf.extend(chunk)
+                total_bytes += len(chunk)
+                if len(part_buf) >= part_size:
+                    if upload_id is None:
+                        upload_id = s3.create_multipart(key, content_type)
+                    next_part_num += 1
+                    with memoryview(part_buf) as mv:
+                        etag = s3.upload_part(key, upload_id, next_part_num, mv)
+                    parts.append((next_part_num, etag))
+                    part_buf.clear()
 
-                def task() -> str:
-                    try:
-                        return s3.upload_part(key, uid, pnum, data)
-                    finally:
-                        sem.release()
+            if total_bytes == 0:
+                raise RuntimeError(f"empty blob from cache: {key}")
+            if expected_len is not None and total_bytes != expected_len:
+                raise TimeoutError(f"truncated cache read for {key}: {total_bytes}/{expected_len}")
 
-                futures.append((pnum, pool.submit(task)))
-
-            def check_failed() -> None:
-                for _pnum, fut in futures:
-                    if fut.done():
-                        fut.result()
-
-            with ThreadPoolExecutor(max_workers=PROXY_UPLOAD_WORKERS, thread_name_prefix="wb-mp") as pool:
-                while True:
-                    chunk = resp.read(STREAM_CHUNK)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-                    total_bytes += len(chunk)
-                    while len(buf) >= self.part_size:
-                        check_failed()
-                        if upload_id is None:
-                            upload_id = s3.create_multipart(key, content_type)
-                        part_data = bytes(buf[: self.part_size])
-                        del buf[: self.part_size]
-                        next_part_num += 1
-                        submit_part(pool, upload_id, next_part_num, part_data)
-
-                if total_bytes == 0:
-                    raise RuntimeError(f"empty blob from cache: {key}")
-                if expected_len is not None and total_bytes != expected_len:
-                    raise TimeoutError(f"truncated cache read for {key}: {total_bytes}/{expected_len}")
-
-                if upload_id is None:
-                    s3.put_object(key, bytes(buf), content_type, if_none_match=False)
-                else:
-                    if len(buf) > 0:
-                        check_failed()
-                        next_part_num += 1
-                        submit_part(pool, upload_id, next_part_num, bytes(buf))
-                    parts = [(pnum, fut.result()) for pnum, fut in futures]
-                    parts.sort(key=lambda pair: pair[0])
-                    s3.complete_multipart(key, upload_id, parts)
-                    upload_id = None
+            if upload_id is None:
+                s3.put_object(key, bytes(part_buf), content_type, if_none_match=False)
+            else:
+                if len(part_buf) > 0:
+                    next_part_num += 1
+                    with memoryview(part_buf) as mv:
+                        etag = s3.upload_part(key, upload_id, next_part_num, mv)
+                    parts.append((next_part_num, etag))
+                    part_buf.clear()
+                s3.complete_multipart(key, upload_id, parts)
+                upload_id = None
             return total_bytes
         except Exception:
             if upload_id is not None:
