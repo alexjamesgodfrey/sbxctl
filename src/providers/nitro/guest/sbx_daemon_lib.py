@@ -274,6 +274,45 @@ def read_checkpoint(
 # ---------------------------------------------------------------- Node-Scoped K8s Pod Watch
 
 
+def is_k8s_pod_watch_enabled(cfg: dict) -> bool:
+    watch_cfg = cfg.get("k8s_watch") if isinstance(cfg.get("k8s_watch"), dict) else {}
+    host = str(watch_cfg.get("host") or os.environ.get("KUBERNETES_SERVICE_HOST") or "").strip()
+    node_name = str(watch_cfg.get("node_name") or os.environ.get("NODE_NAME") or "").strip()
+    return bool(host and node_name)
+
+
+def should_evict_session_for_pod_event(
+    sess_name: str,
+    sess_uid: str,
+    sess_ip: str,
+    event_type: str,
+    pod_name: str,
+    pod_uid: str,
+    norm_ip: str,
+    phase: str,
+) -> bool:
+    """Shared pod-watch eviction predicate handling missing podUid, IP reuse, and delayed DELETED."""
+    matches_name = bool(pod_name and sess_name == pod_name)
+    matches_ip = bool(norm_ip and sess_ip == norm_ip)
+    if not (matches_name or matches_ip):
+        return False
+    if event_type == "DELETED" or phase in ("Succeeded", "Failed"):
+        if pod_uid and sess_uid:
+            return pod_uid == sess_uid
+        if pod_name and sess_name:
+            return matches_name
+        return True
+    if pod_uid and sess_uid and pod_uid != sess_uid:
+        return True
+    if matches_ip and pod_name and sess_name and pod_name != sess_name:
+        return True
+    if matches_ip and pod_uid and not sess_uid and not matches_name:
+        return True
+    if matches_name and norm_ip and sess_ip and norm_ip != sess_ip:
+        return True
+    return False
+
+
 def start_k8s_pod_watch(
     state: object,
     stop_event: threading.Event,
@@ -380,7 +419,6 @@ def start_k8s_pod_watch(
                         need_list = True
                         continue
                     raise RuntimeError(f"k8s pod watch HTTP {wresp.status}")
-                backoff = 0.5
                 while not stop_event.is_set():
                     line = wresp.readline()
                     if not line:
@@ -395,6 +433,7 @@ def start_k8s_pod_watch(
                     ev_type = str(ev.get("type") or "")
                     obj = ev.get("object")
                     if ev_type == "BOOKMARK":
+                        backoff = 0.5
                         if isinstance(obj, dict):
                             new_rv = str((obj.get("metadata") or {}).get("resourceVersion") or "")
                             if new_rv:
@@ -404,12 +443,16 @@ def start_k8s_pod_watch(
                         code = obj.get("code") if isinstance(obj, dict) else None
                         if code == 410:
                             _log("k8s pod-watch resourceVersion expired (410), re-listing")
+                            backoff = 0.5
                             rv = ""
                             need_list = True
                             break
                         _log("k8s pod-watch error event:", obj)
                         need_list = True
+                        stop_event.wait(backoff)
+                        backoff = min(backoff * 2.0, 10.0)
                         break
+                    backoff = 0.5
                     if not isinstance(obj, dict):
                         continue
                     meta = obj.get("metadata") or {}
@@ -468,6 +511,19 @@ def _read_bounded_sync_line(rfile: object, limit: int = MAX_SYNC_LINE_BYTES) -> 
     return line
 
 
+def _parse_transfer_encoding(raw_vals: list[str]) -> bool:
+    if not raw_vals:
+        return False
+    if len(raw_vals) > 1:
+        raise ValueError("multiple Transfer-Encoding headers")
+    val = raw_vals[0].strip().lower()
+    if not val:
+        raise ValueError("empty Transfer-Encoding header")
+    if val != "chunked":
+        raise ValueError("unsupported Transfer-Encoding")
+    return True
+
+
 def iter_sync_http_body(
     rfile: object,
     headers: object,
@@ -480,20 +536,19 @@ def iter_sync_http_body(
     te_vals = _header_values(headers, "Transfer-Encoding")
     cl_vals = _header_values(headers, "Content-Length")
 
-    has_te = any(v.strip() for v in te_vals)
+    has_te = _parse_transfer_encoding(te_vals)
     has_cl = len(cl_vals) > 0
     if has_te and has_cl:
         raise ValueError("conflicting Transfer-Encoding and Content-Length")
 
     if has_te:
-        joined_te = ",".join(v.strip().lower() for v in te_vals if v.strip())
-        if joined_te != "chunked":
-            raise ValueError("unsupported Transfer-Encoding")
         total = 0
         while True:
             line = _read_bounded_sync_line(rfile)
             if not line:
                 raise ValueError("unexpected EOF in chunked body")
+            if not line.endswith(b"\r\n"):
+                raise ValueError("missing CRLF on chunk size line")
             size_tok = line.split(b";", 1)[0].strip()
             if not HEX_CHUNK_RE.match(size_tok):
                 raise ValueError("invalid chunk size")
@@ -502,12 +557,15 @@ def iter_sync_http_body(
                 trailers = 0
                 while True:
                     trailer = _read_bounded_sync_line(rfile)
-                    if trailer in (b"\r\n", b"\n", b""):
-                        break
+                    if not trailer:
+                        raise ValueError("unexpected EOF in chunk trailers")
+                    if not trailer.endswith(b"\r\n"):
+                        raise ValueError("missing CRLF in chunk trailers")
+                    if trailer == b"\r\n":
+                        return
                     trailers += 1
                     if trailers > MAX_SYNC_TRAILERS:
                         raise ValueError("too many chunk trailers")
-                return
             total += chunk_size
             if max_bytes is not None and total > max_bytes:
                 raise PayloadTooLargeError("payload too large")
@@ -629,7 +687,7 @@ async def read_async_http_head(
     reader: asyncio.StreamReader,
     *,
     limit: int = ASYNC_HEAD_LIMIT,
-    timeout: float = 30.0,
+    timeout: float | None = 30.0,
 ) -> bytes:
     try:
         head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout)
@@ -699,12 +757,10 @@ def validate_http_request(
     if len(hosts) > 1:
         raise ValueError("duplicate Host header")
 
-    tes = [v.strip().lower() for v in get_headers(headers, "Transfer-Encoding") if v.strip()]
+    has_te = _parse_transfer_encoding(get_headers(headers, "Transfer-Encoding"))
     cls = [v.strip() for v in get_headers(headers, "Content-Length")]
-    if tes and cls:
+    if has_te and cls:
         raise ValueError("conflicting Transfer-Encoding and Content-Length")
-    if tes and tes != ["chunked"]:
-        raise ValueError("unsupported Transfer-Encoding")
     if len(cls) > 1:
         raise ValueError("multiple Content-Length headers")
     if cls and not DIGITS_RE.match(cls[0]):
@@ -712,7 +768,12 @@ def validate_http_request(
     return method, target, version
 
 
-async def _read_async_line(reader: asyncio.StreamReader, *, limit: int = MAX_SYNC_LINE_BYTES, timeout: float = 30.0) -> bytes:
+async def _read_async_line(
+    reader: asyncio.StreamReader,
+    *,
+    limit: int = MAX_SYNC_LINE_BYTES,
+    timeout: float | None = 30.0,
+) -> bytes:
     line = await asyncio.wait_for(reader.readline(), timeout=timeout)
     if len(line) > limit:
         raise ValueError("chunk header line too long")
@@ -724,21 +785,21 @@ async def read_async_body_bytes(
     headers: list[tuple[str, str]],
     max_bytes: int,
     *,
-    timeout: float = 60.0,
+    timeout: float | None = 60.0,
 ) -> bytes:
-    te_vals = [v.strip().lower() for v in get_headers(headers, "Transfer-Encoding") if v.strip()]
+    has_te = _parse_transfer_encoding(get_headers(headers, "Transfer-Encoding"))
     cls = [v.strip() for v in get_headers(headers, "Content-Length")]
-    if te_vals and cls:
+    if has_te and cls:
         raise ValueError("conflicting Transfer-Encoding and Content-Length")
-    if te_vals:
-        if te_vals != ["chunked"]:
-            raise ValueError("unsupported Transfer-Encoding")
+    if has_te:
         chunks: list[bytes] = []
         total = 0
         while True:
             line = await _read_async_line(reader, timeout=timeout)
             if not line:
                 raise ValueError("unexpected EOF in chunked body")
+            if not line.endswith(b"\r\n"):
+                raise ValueError("missing CRLF on chunk size line")
             size_tok = line.split(b";", 1)[0].strip()
             if not HEX_CHUNK_RE.match(size_tok):
                 raise ValueError("invalid chunk size")
@@ -747,12 +808,15 @@ async def read_async_body_bytes(
                 trailers = 0
                 while True:
                     trailer = await _read_async_line(reader, timeout=timeout)
-                    if trailer in (b"\r\n", b"\n", b""):
-                        break
+                    if not trailer:
+                        raise ValueError("unexpected EOF in chunk trailers")
+                    if not trailer.endswith(b"\r\n"):
+                        raise ValueError("missing CRLF in chunk trailers")
+                    if trailer == b"\r\n":
+                        return b"".join(chunks)
                     trailers += 1
                     if trailers > MAX_SYNC_TRAILERS:
                         raise ValueError("too many chunk trailers")
-                return b"".join(chunks)
             total += size
             if total > max_bytes:
                 raise PayloadTooLargeError("request body too large")
@@ -778,7 +842,7 @@ async def copy_async_exactly(
     writer: asyncio.StreamWriter,
     count: int,
     *,
-    timeout: float = 120.0,
+    timeout: float | None = 120.0,
 ) -> None:
     while count > 0:
         data = await asyncio.wait_for(reader.read(min(ASYNC_CHUNK, count)), timeout=timeout)
@@ -793,13 +857,15 @@ async def copy_async_chunked(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     *,
-    timeout: float = 120.0,
+    timeout: float | None = 120.0,
 ) -> None:
     """Stream chunked HTTP body with strict chunk parsing and immediate flush."""
     while True:
         line = await _read_async_line(reader, timeout=timeout)
         if not line:
             raise ValueError("unexpected EOF inside chunked body")
+        if not line.endswith(b"\r\n"):
+            raise ValueError("missing CRLF on chunk size line")
         size_tok = line.split(b";", 1)[0].strip()
         if not HEX_CHUNK_RE.match(size_tok):
             raise ValueError("invalid chunk size")
@@ -809,8 +875,12 @@ async def copy_async_chunked(
             trailers = 0
             while True:
                 trailer = await _read_async_line(reader, timeout=timeout)
+                if not trailer:
+                    raise ValueError("unexpected EOF in chunk trailers")
+                if not trailer.endswith(b"\r\n"):
+                    raise ValueError("missing CRLF in chunk trailers")
                 writer.write(trailer)
-                if trailer in (b"\r\n", b"\n", b""):
+                if trailer == b"\r\n":
                     break
                 trailers += 1
                 if trailers > MAX_SYNC_TRAILERS:
@@ -904,10 +974,12 @@ async def forward_http_response(
     client_writer: asyncio.StreamWriter,
     *,
     strip_headers: set[str] | frozenset[str] = frozenset(),
+    head_timeout: float | None = 30.0,
+    body_timeout: float | None = 120.0,
 ) -> tuple[bool, bool]:
     """Stream upstream HTTP response to client. Returns (keep_alive, headers_sent)."""
     while True:
-        resp_head = await read_async_http_head(up_reader)
+        resp_head = await read_async_http_head(up_reader, timeout=head_timeout)
         if not resp_head:
             return False, False
         status_line, resp_headers = parse_http_head(resp_head)
@@ -917,12 +989,10 @@ async def forward_http_response(
             continue
         break
 
-    te_vals = [v.strip().lower() for v in get_headers(resp_headers, "Transfer-Encoding") if v.strip()]
+    has_te = _parse_transfer_encoding(get_headers(resp_headers, "Transfer-Encoding"))
     cl_vals = [v.strip() for v in get_headers(resp_headers, "Content-Length")]
-    if te_vals and cl_vals:
+    if has_te and cl_vals:
         raise ValueError("upstream sent both Transfer-Encoding and Content-Length")
-    if te_vals and te_vals != ["chunked"]:
-        raise ValueError("upstream sent unsupported Transfer-Encoding")
     if len(cl_vals) > 1 or (cl_vals and not DIGITS_RE.match(cl_vals[0])):
         raise ValueError("upstream sent invalid Content-Length")
 
@@ -933,14 +1003,14 @@ async def forward_http_response(
     out_headers: list[tuple[str, str]] = []
     for k, v in resp_headers:
         kl = k.lower()
-        if kl == "transfer-encoding" and not no_body and te_vals == ["chunked"]:
+        if kl == "transfer-encoding" and not no_body and has_te:
             out_headers.append((k, "chunked"))
             continue
         if kl in drop_headers:
             continue
         out_headers.append((k, v))
 
-    is_chunked = (not no_body) and te_vals == ["chunked"]
+    is_chunked = (not no_body) and has_te
     cl_len = int(cl_vals[0]) if cl_vals else None
     keep_alive = "close" not in conn_hdr
     if not no_body and not is_chunked and cl_len is None:
@@ -956,13 +1026,13 @@ async def forward_http_response(
     if no_body:
         return keep_alive, True
     if is_chunked:
-        await copy_async_chunked(up_reader, client_writer)
+        await copy_async_chunked(up_reader, client_writer, timeout=body_timeout)
         return keep_alive, True
     if cl_len is not None:
-        await copy_async_exactly(up_reader, client_writer, cl_len)
+        await copy_async_exactly(up_reader, client_writer, cl_len, timeout=body_timeout)
         return keep_alive, True
     while True:
-        data = await asyncio.wait_for(up_reader.read(ASYNC_CHUNK), timeout=120.0)
+        data = await asyncio.wait_for(up_reader.read(ASYNC_CHUNK), timeout=body_timeout)
         if not data:
             break
         client_writer.write(data)

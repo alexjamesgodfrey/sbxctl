@@ -1230,7 +1230,7 @@ _sbx_claim() {
     SBX_RUN_DIR="$RUN_DIR" \
     SBX_NITRO_DIR="$NITRO_DIR" \
     SBX_SNAPSHOT_DIR="$SNAPSHOT_DIR" \
-    python3 "$agent_py" --unpack-claim - || { rmdir "${RUN_DIR}/sbx-claimed" 2>/dev/null || true; exit 1; }
+    python3 "$agent_py" --unpack-claim - || { _sbx_claim_cleanup; exit 1; }
   elif command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import base64

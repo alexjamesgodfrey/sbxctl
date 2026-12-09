@@ -39,6 +39,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import OrderedDict
+from contextlib import nullcontext
 import datetime as dt
 import hashlib
 import hmac
@@ -314,6 +315,19 @@ async def peek_tls_sni_async(
                 await asyncio.sleep(0.005)
 
 
+def _parse_https_host_header(raw: str | None) -> tuple[str | None, bool]:
+    s = (raw or "").strip()
+    if not s:
+        return None, False
+    if ":" in s:
+        host_part, port_part = s.rsplit(":", 1)
+        if ":" in host_part or port_part != "443":
+            return None, True
+        s = host_part
+    norm = s.rstrip(".").lower()
+    return (norm or None), False
+
+
 class CertManager:
     """Bounded LRU in-RAM cache of minted leaf SSLContexts keyed by (ca_sha256, host)."""
 
@@ -326,32 +340,76 @@ class CertManager:
         self._lock = threading.Lock()
         self._ca_files: dict[str, tuple[str, str]] = {}
         self._contexts: OrderedDict[tuple[str, str], tuple[ssl.SSLContext, float]] = OrderedDict()
+        self._inflight: dict[tuple[str, str], list[object]] = {}
+        self._active_mints: dict[str, int] = {}
+        self._pending_prune: set[str] = set()
 
-    def _ensure_ca_files(self, ca_fp: str, ca_cert_pem: str, ca_key_pem: str) -> tuple[str, str]:
+    @staticmethod
+    def _atomic_write_file(path: str, content: bytes, mode: int) -> None:
+        tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp, flags, mode)
+        try:
+            view = memoryview(content)
+            written = 0
+            while written < len(content):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short file write")
+                written += n
+            os.close(fd)
+            fd = -1
+            os.chmod(tmp, mode)
+            os.replace(tmp, path)
+        except Exception:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _ensure_ca_files_locked(self, ca_fp: str, ca_cert_pem: str, ca_key_pem: str) -> tuple[str, str]:
         existing = self._ca_files.get(ca_fp)
-        if existing is not None:
+        if existing is not None and os.path.exists(existing[0]) and os.path.exists(existing[1]):
             return existing
         cert_path = os.path.join(self.work_dir, "cas", f"{ca_fp[:24]}.crt")
         key_path = os.path.join(self.work_dir, "cas", f"{ca_fp[:24]}.key")
         if not os.path.exists(cert_path):
-            with open(cert_path, "w", encoding="utf-8") as f:
-                f.write(ca_cert_pem)
+            self._atomic_write_file(cert_path, ca_cert_pem.encode("utf-8"), 0o644)
         if not os.path.exists(key_path):
-            fd = os.open(key_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-            try:
-                data = ca_key_pem.encode("utf-8")
-                view = memoryview(data)
-                written = 0
-                while written < len(data):
-                    n = os.write(fd, view[written:])
-                    if n <= 0:
-                        raise OSError("short CA key write")
-                    written += n
-            finally:
-                os.close(fd)
-            os.chmod(key_path, 0o600)
+            self._atomic_write_file(key_path, ca_key_pem.encode("utf-8"), 0o600)
         self._ca_files[ca_fp] = (cert_path, key_path)
         return cert_path, key_path
+
+    def prune_unused_cas(self, active_ca_fps: set[str]) -> int:
+        to_unlink: list[str] = []
+        removed = 0
+        with self._lock:
+            for active_fp in active_ca_fps:
+                self._pending_prune.discard(active_fp)
+            for key in list(self._contexts.keys()):
+                if key[0] not in active_ca_fps:
+                    self._contexts.pop(key, None)
+            for fp in list(self._ca_files.keys()):
+                if fp in active_ca_fps:
+                    continue
+                if self._active_mints.get(fp, 0) > 0:
+                    self._pending_prune.add(fp)
+                    continue
+                cert_path, key_path = self._ca_files.pop(fp)
+                to_unlink.extend((cert_path, key_path))
+                removed += 1
+        for path in to_unlink:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        return removed
 
     def get_context(self, ca_fp: str, ca_cert_pem: str, ca_key_pem: str, host: str) -> ssl.SSLContext:
         host_lc = host.rstrip(".").lower()
@@ -372,75 +430,120 @@ class CertManager:
                     self._contexts.move_to_end(cache_key)
                     return ctx
                 self._contexts.pop(cache_key, None)
+            holder = self._inflight.get(cache_key)
+            if holder is None:
+                holder = [threading.Lock(), 0]
+                self._inflight[cache_key] = holder
+            holder[1] += 1  # type: ignore[operator]
 
-            ca_cert_path, ca_key_path = self._ensure_ca_files(ca_fp, ca_cert_pem, ca_key_pem)
-            tag = hashlib.sha256(f"{ca_fp}:{host_lc}".encode("utf-8")).hexdigest()[:24]
-            uniq = f"{tag}.{uuid.uuid4().hex[:8]}"
-            leaf_key = os.path.join(self.work_dir, "leaves", f"{uniq}.key")
-            leaf_crt = os.path.join(self.work_dir, "leaves", f"{uniq}.crt")
-            leaf_ext = os.path.join(self.work_dir, "leaves", f"{uniq}.ext")
+        key_lock = holder[0]  # type: ignore[assignment]
+        try:
+            with key_lock:
+                now = time.monotonic()
+                with self._lock:
+                    entry = self._contexts.get(cache_key)
+                    if entry is not None:
+                        ctx, expires_mono = entry
+                        if now < expires_mono:
+                            self._contexts.move_to_end(cache_key)
+                            return ctx
+                        self._contexts.pop(cache_key, None)
+                    ca_cert_path, ca_key_path = self._ensure_ca_files_locked(ca_fp, ca_cert_pem, ca_key_pem)
+                    self._pending_prune.discard(ca_fp)
+                    self._active_mints[ca_fp] = self._active_mints.get(ca_fp, 0) + 1
 
-            try:
-                subj = f"/CN={host_lc}" if len(host_lc) <= 64 else "/CN=sbx-leaf"
-                req = run_openssl(
-                    "req",
-                    "-new",
-                    "-newkey",
-                    "ec",
-                    "-pkeyopt",
-                    "ec_paramgen_curve:prime256v1",
-                    "-nodes",
-                    "-keyout",
-                    leaf_key,
-                    "-subj",
-                    subj,
-                )
-                os.chmod(leaf_key, 0o600)
-                san = f"IP:{host_lc}" if is_ip else f"DNS:{host_lc}"
-                with open(leaf_ext, "w", encoding="utf-8") as f:
-                    f.write(
-                        f"subjectAltName={san}\n"
-                        "basicConstraints=critical,CA:FALSE\n"
-                        "keyUsage=digitalSignature,keyEncipherment\n"
-                        "extendedKeyUsage=serverAuth\n"
-                        "subjectKeyIdentifier=hash\n"
-                        "authorityKeyIdentifier=keyid,issuer\n"
+                tag = hashlib.sha256(f"{ca_fp}:{host_lc}".encode("utf-8")).hexdigest()[:24]
+                uniq = f"{tag}.{uuid.uuid4().hex[:8]}"
+                leaf_key = os.path.join(self.work_dir, "leaves", f"{uniq}.key")
+                leaf_crt = os.path.join(self.work_dir, "leaves", f"{uniq}.crt")
+                leaf_ext = os.path.join(self.work_dir, "leaves", f"{uniq}.ext")
+
+                ctx: ssl.SSLContext | None = None
+                try:
+                    subj = f"/CN={host_lc}" if len(host_lc) <= 64 else "/CN=sbx-leaf"
+                    req = run_openssl(
+                        "req",
+                        "-new",
+                        "-newkey",
+                        "ec",
+                        "-pkeyopt",
+                        "ec_paramgen_curve:prime256v1",
+                        "-nodes",
+                        "-keyout",
+                        leaf_key,
+                        "-subj",
+                        subj,
                     )
-                serial_hex = "0x" + format(int.from_bytes(os.urandom(15), "big") | 1, "x")
-                signed = run_openssl(
-                    "x509",
-                    "-req",
-                    "-CA",
-                    ca_cert_path,
-                    "-CAkey",
-                    ca_key_path,
-                    "-set_serial",
-                    serial_hex,
-                    "-days",
-                    "30",
-                    "-extfile",
-                    leaf_ext,
-                    stdin=req,
-                )
-                with open(leaf_crt, "wb") as f:
-                    f.write(signed)
-                    f.write(b"\n")
-                    f.write(ca_cert_pem.encode("utf-8"))
-                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-                ctx.set_alpn_protocols(["http/1.1"])
-                ctx.load_cert_chain(leaf_crt, leaf_key)
-                self._contexts[cache_key] = (ctx, time.monotonic() + self.ttl_seconds)
-                self._contexts.move_to_end(cache_key)
-                while len(self._contexts) > self.max_entries:
-                    self._contexts.popitem(last=False)
+                    os.chmod(leaf_key, 0o600)
+                    san = f"IP:{host_lc}" if is_ip else f"DNS:{host_lc}"
+                    with open(leaf_ext, "w", encoding="utf-8") as f:
+                        f.write(
+                            f"subjectAltName={san}\n"
+                            "basicConstraints=critical,CA:FALSE\n"
+                            "keyUsage=digitalSignature,keyEncipherment\n"
+                            "extendedKeyUsage=serverAuth\n"
+                            "subjectKeyIdentifier=hash\n"
+                            "authorityKeyIdentifier=keyid,issuer\n"
+                        )
+                    serial_hex = "0x" + format(int.from_bytes(os.urandom(15), "big") | 1, "x")
+                    signed = run_openssl(
+                        "x509",
+                        "-req",
+                        "-CA",
+                        ca_cert_path,
+                        "-CAkey",
+                        ca_key_path,
+                        "-set_serial",
+                        serial_hex,
+                        "-days",
+                        "30",
+                        "-extfile",
+                        leaf_ext,
+                        stdin=req,
+                    )
+                    with open(leaf_crt, "wb") as f:
+                        f.write(signed)
+                        f.write(b"\n")
+                        f.write(ca_cert_pem.encode("utf-8"))
+                    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                    ctx.set_alpn_protocols(["http/1.1"])
+                    ctx.load_cert_chain(leaf_crt, leaf_key)
+                finally:
+                    for tmp_file in (leaf_crt, leaf_key, leaf_ext):
+                        try:
+                            os.unlink(tmp_file)
+                        except OSError:
+                            pass
+                    stale_ca_files: tuple[str, str] | None = None
+                    with self._lock:
+                        rem = self._active_mints.get(ca_fp, 1) - 1
+                        if rem <= 0:
+                            self._active_mints.pop(ca_fp, None)
+                        else:
+                            self._active_mints[ca_fp] = rem
+                        if ca_fp in self._pending_prune:
+                            if rem <= 0:
+                                self._pending_prune.discard(ca_fp)
+                                stale_ca_files = self._ca_files.pop(ca_fp, None)
+                        elif ctx is not None:
+                            self._contexts[cache_key] = (ctx, time.monotonic() + self.ttl_seconds)
+                            self._contexts.move_to_end(cache_key)
+                            while len(self._contexts) > self.max_entries:
+                                self._contexts.popitem(last=False)
+                    if stale_ca_files is not None:
+                        for path in stale_ca_files:
+                            try:
+                                os.unlink(path)
+                            except OSError:
+                                pass
+                assert ctx is not None
                 return ctx
-            finally:
-                for tmp_file in (leaf_crt, leaf_key, leaf_ext):
-                    try:
-                        os.unlink(tmp_file)
-                    except OSError:
-                        pass
+        finally:
+            with self._lock:
+                holder[1] -= 1  # type: ignore[operator]
+                if holder[1] == 0 and self._inflight.get(cache_key) is holder:
+                    self._inflight.pop(cache_key, None)
 
 
 # ---------------------------------------------------------------- SigV4 & AWS STS Credentials
@@ -827,6 +930,7 @@ class NodeProxy:
         )
         self.sts_endpoint = str(cfg.get("sts_endpoint") or "").strip() or None
         self.allow_loopback_target = bool(cfg.get("allow_loopback_target", False))
+        self.require_pod_uid = bool(cfg.get("require_pod_uid", lib.is_k8s_pod_watch_enabled(cfg)))
         self.gateway_target_port = int(cfg.get("gateway_target_port") or 19222)
         self.gateway_target_tls = bool(cfg.get("gateway_target_tls", True))
         self.upstream_overrides: dict[str, dict] = {
@@ -867,6 +971,9 @@ class NodeProxy:
         pod_ip = lib.normalize_ip(str(spec.get("podIp") or spec.get("pod_ip") or ""))
         if not pod_ip:
             raise ValueError("podIp is required")
+        pod_uid = str(spec.get("podUid") or spec.get("pod_uid") or "").strip()
+        if self.require_pod_uid and not pod_uid:
+            raise ValueError("podUid is required")
         if explicit_expires_at is not None:
             expires_at = float(explicit_expires_at)
         else:
@@ -875,6 +982,13 @@ class NodeProxy:
             ttl = max(1, min(ttl, MAX_TTL_SECONDS))
             expires_at = time.time() + ttl
         return ProxySession(session_id, spec, expires_at, self.identity_token_file, self.sts_endpoint, restored=restored)
+
+    def _active_ca_fps_locked(self) -> set[str]:
+        active = {self.egress_ca_fp}
+        for s in self.sessions_by_id.values():
+            if s.edge is not None and s.edge.ca_fp:
+                active.add(s.edge.ca_fp)
+        return active
 
     def _snapshot_checkpoint_locked(self) -> dict | None:
         if not self.state_file:
@@ -885,19 +999,20 @@ class NodeProxy:
             "sessions": [json.loads(json.dumps(s.raw_spec)) for s in self.sessions_by_id.values() if not s.is_expired()],
         }
 
-    def _write_checkpoint_payload(self, payload: dict | None) -> None:
+    def _write_checkpoint_locked(self, payload: dict | None) -> None:
+        # Caller must hold _checkpoint_lock and must NOT hold _state_lock.
         if not self.state_file or payload is None:
             return
-        with self._checkpoint_lock:
-            try:
-                lib.write_checkpoint_atomic(self.state_file, self.hmac_key, payload)
-            except Exception as e:
-                log("checkpoint save failed:", e)
+        try:
+            lib.write_checkpoint_atomic(self.state_file, self.hmac_key, payload)
+        except Exception as e:
+            log("checkpoint save failed:", e)
 
     def save_checkpoint(self) -> None:
-        with self._state_lock:
-            payload = self._snapshot_checkpoint_locked()
-        self._write_checkpoint_payload(payload)
+        with self._checkpoint_lock:
+            with self._state_lock:
+                payload = self._snapshot_checkpoint_locked()
+            self._write_checkpoint_locked(payload)
 
     def load_checkpoint(self) -> int:
         if not self.state_file:
@@ -933,19 +1048,29 @@ class NodeProxy:
 
     def upsert_session(self, session_id: str, spec: dict, *, checkpoint: bool = True) -> int:
         sess = self._build_session(session_id, spec)
-        with self._state_lock:
-            old_same_id = self.sessions_by_id.get(session_id)
-            if old_same_id is not None and self.sessions_by_ip.get(old_same_id.pod_ip) is old_same_id:
-                self.sessions_by_ip.pop(old_same_id.pod_ip, None)
-            old_same_ip = self.sessions_by_ip.get(sess.pod_ip)
-            if old_same_ip is not None and old_same_ip.session_id != session_id:
-                self.sessions_by_id.pop(old_same_ip.session_id, None)
-            self.sessions_by_id[session_id] = sess
-            self.sessions_by_ip[sess.pod_ip] = sess
-            count = len(self.sessions_by_id)
-            payload = self._snapshot_checkpoint_locked() if checkpoint else None
-        if checkpoint:
-            self._write_checkpoint_payload(payload)
+        lock_ctx = self._checkpoint_lock if checkpoint else nullcontext()
+        replaced = False
+        active_fps: set[str] | None = None
+        with lock_ctx:
+            with self._state_lock:
+                old_same_id = self.sessions_by_id.get(session_id)
+                if old_same_id is not None:
+                    replaced = True
+                    if self.sessions_by_ip.get(old_same_id.pod_ip) is old_same_id:
+                        self.sessions_by_ip.pop(old_same_id.pod_ip, None)
+                old_same_ip = self.sessions_by_ip.get(sess.pod_ip)
+                if old_same_ip is not None and old_same_ip.session_id != session_id:
+                    replaced = True
+                    self.sessions_by_id.pop(old_same_ip.session_id, None)
+                self.sessions_by_id[session_id] = sess
+                self.sessions_by_ip[sess.pod_ip] = sess
+                count = len(self.sessions_by_id)
+                active_fps = self._active_ca_fps_locked() if replaced else None
+                payload = self._snapshot_checkpoint_locked() if checkpoint else None
+            if checkpoint:
+                self._write_checkpoint_locked(payload)
+        if active_fps is not None:
+            self.certs.prune_unused_cas(active_fps)
         return count
 
     def patch_person(self, session_id: str, person: str, token: str | None, login: str | None, *, checkpoint: bool = True) -> bool:
@@ -955,28 +1080,30 @@ class NodeProxy:
             raise ValueError("invalid token")
         if login is not None and _has_ctl_or_crlf(login):
             raise ValueError("invalid login")
-        with self._state_lock:
-            sess = self.sessions_by_id.get(session_id)
-            if sess is None or sess.is_expired():
-                return False
-            if sess.edge is None:
-                return False
-            if token:
-                entry = {"token": token, "login": login or "x-access-token"}
-                sess.edge.github_people[person] = entry
-                edge_raw = sess.raw_spec.setdefault("edge", {})
-                gh_raw = edge_raw.setdefault("github", {})
-                gh_raw.setdefault("people", {})[person] = entry
-            else:
-                sess.edge.github_people.pop(person, None)
-                edge_raw = sess.raw_spec.get("edge")
-                if isinstance(edge_raw, dict) and isinstance(edge_raw.get("github"), dict):
-                    people = edge_raw["github"].get("people")
-                    if isinstance(people, dict):
-                        people.pop(person, None)
-            payload = self._snapshot_checkpoint_locked() if checkpoint else None
-        if checkpoint:
-            self._write_checkpoint_payload(payload)
+        lock_ctx = self._checkpoint_lock if checkpoint else nullcontext()
+        with lock_ctx:
+            with self._state_lock:
+                sess = self.sessions_by_id.get(session_id)
+                if sess is None or sess.is_expired():
+                    return False
+                if sess.edge is None:
+                    return False
+                if token:
+                    entry = {"token": token, "login": login or "x-access-token"}
+                    sess.edge.github_people[person] = entry
+                    edge_raw = sess.raw_spec.setdefault("edge", {})
+                    gh_raw = edge_raw.setdefault("github", {})
+                    gh_raw.setdefault("people", {})[person] = entry
+                else:
+                    sess.edge.github_people.pop(person, None)
+                    edge_raw = sess.raw_spec.get("edge")
+                    if isinstance(edge_raw, dict) and isinstance(edge_raw.get("github"), dict):
+                        people = edge_raw["github"].get("people")
+                        if isinstance(people, dict):
+                            people.pop(person, None)
+                payload = self._snapshot_checkpoint_locked() if checkpoint else None
+            if checkpoint:
+                self._write_checkpoint_locked(payload)
         return True
 
     def bulk_sessions(self, specs: list[dict], replace: bool = False, *, checkpoint: bool = True) -> tuple[int, int]:
@@ -988,37 +1115,56 @@ class NodeProxy:
             if not sid:
                 raise ValueError("sessionId is required in bulk payload")
             built.append(self._build_session(sid, item))
-        with self._state_lock:
-            if replace:
-                new_ids = {s.session_id for s in built}
-                for sid, old in list(self.sessions_by_id.items()):
-                    if sid not in new_ids:
-                        self.sessions_by_id.pop(sid, None)
-                        if self.sessions_by_ip.get(old.pod_ip) is old:
-                            self.sessions_by_ip.pop(old.pod_ip, None)
-            for sess in built:
-                old_same_id = self.sessions_by_id.get(sess.session_id)
-                if old_same_id is not None and self.sessions_by_ip.get(old_same_id.pod_ip) is old_same_id:
-                    self.sessions_by_ip.pop(old_same_id.pod_ip, None)
-                old_same_ip = self.sessions_by_ip.get(sess.pod_ip)
-                if old_same_ip is not None and old_same_ip.session_id != sess.session_id:
-                    self.sessions_by_id.pop(old_same_ip.session_id, None)
-                self.sessions_by_id[sess.session_id] = sess
-                self.sessions_by_ip[sess.pod_ip] = sess
-            total = len(self.sessions_by_id)
-            payload = self._snapshot_checkpoint_locked() if checkpoint else None
-        if checkpoint:
-            self._write_checkpoint_payload(payload)
+        lock_ctx = self._checkpoint_lock if checkpoint else nullcontext()
+        pruned = False
+        active_fps: set[str] | None = None
+        with lock_ctx:
+            with self._state_lock:
+                if replace:
+                    new_ids = {s.session_id for s in built}
+                    for sid, old in list(self.sessions_by_id.items()):
+                        if sid not in new_ids:
+                            pruned = True
+                            self.sessions_by_id.pop(sid, None)
+                            if self.sessions_by_ip.get(old.pod_ip) is old:
+                                self.sessions_by_ip.pop(old.pod_ip, None)
+                for sess in built:
+                    old_same_id = self.sessions_by_id.get(sess.session_id)
+                    if old_same_id is not None:
+                        pruned = True
+                        if self.sessions_by_ip.get(old_same_id.pod_ip) is old_same_id:
+                            self.sessions_by_ip.pop(old_same_id.pod_ip, None)
+                    old_same_ip = self.sessions_by_ip.get(sess.pod_ip)
+                    if old_same_ip is not None and old_same_ip.session_id != sess.session_id:
+                        pruned = True
+                        self.sessions_by_id.pop(old_same_ip.session_id, None)
+                    self.sessions_by_id[sess.session_id] = sess
+                    self.sessions_by_ip[sess.pod_ip] = sess
+                total = len(self.sessions_by_id)
+                active_fps = self._active_ca_fps_locked() if pruned else None
+                payload = self._snapshot_checkpoint_locked() if checkpoint else None
+            if checkpoint:
+                self._write_checkpoint_locked(payload)
+        if active_fps is not None:
+            self.certs.prune_unused_cas(active_fps)
         return len(built), total
 
     def delete_session(self, session_id: str, *, checkpoint: bool = True) -> bool:
-        with self._state_lock:
-            removed = self.sessions_by_id.pop(session_id, None)
-            if removed is not None and self.sessions_by_ip.get(removed.pod_ip) is removed:
-                self.sessions_by_ip.pop(removed.pod_ip, None)
-            payload = (self._snapshot_checkpoint_locked() if removed is not None and checkpoint else None)
-        if removed is not None and checkpoint:
-            self._write_checkpoint_payload(payload)
+        lock_ctx = self._checkpoint_lock if checkpoint else nullcontext()
+        active_fps: set[str] | None = None
+        removed: ProxySession | None = None
+        with lock_ctx:
+            with self._state_lock:
+                removed = self.sessions_by_id.pop(session_id, None)
+                if removed is not None:
+                    if self.sessions_by_ip.get(removed.pod_ip) is removed:
+                        self.sessions_by_ip.pop(removed.pod_ip, None)
+                    active_fps = self._active_ca_fps_locked()
+                payload = (self._snapshot_checkpoint_locked() if removed is not None and checkpoint else None)
+            if removed is not None and checkpoint:
+                self._write_checkpoint_locked(payload)
+        if active_fps is not None:
+            self.certs.prune_unused_cas(active_fps)
         return removed is not None
 
     def lookup_by_ip(self, peer_ip: str) -> ProxySession | None:
@@ -1040,47 +1186,48 @@ class NodeProxy:
         now = time.time()
         reaped = 0
         payload: dict | None = None
-        with self._state_lock:
-            for sid, sess in list(self.sessions_by_id.items()):
-                if sess.is_expired(now):
-                    self.sessions_by_id.pop(sid, None)
-                    if self.sessions_by_ip.get(sess.pod_ip) is sess:
-                        self.sessions_by_ip.pop(sess.pod_ip, None)
-                    reaped += 1
+        active_fps: set[str] | None = None
+        with self._checkpoint_lock:
+            with self._state_lock:
+                for sid, sess in list(self.sessions_by_id.items()):
+                    if sess.is_expired(now):
+                        self.sessions_by_id.pop(sid, None)
+                        if self.sessions_by_ip.get(sess.pod_ip) is sess:
+                            self.sessions_by_ip.pop(sess.pod_ip, None)
+                        reaped += 1
+                if reaped:
+                    active_fps = self._active_ca_fps_locked()
+                    payload = self._snapshot_checkpoint_locked()
             if reaped:
-                payload = self._snapshot_checkpoint_locked()
-        if reaped:
-            self._write_checkpoint_payload(payload)
-            log(f"reaped {reaped} expired sessions")
+                self._write_checkpoint_locked(payload)
+                log(f"reaped {reaped} expired sessions")
+        if active_fps is not None:
+            self.certs.prune_unused_cas(active_fps)
         return reaped
 
     def evict_for_pod_event(self, event_type: str, pod_name: str, pod_uid: str, pod_ip: str, phase: str) -> int:
         norm_ip = lib.normalize_ip(pod_ip)
         evicted = 0
         payload: dict | None = None
-        with self._state_lock:
-            for sid, sess in list(self.sessions_by_id.items()):
-                matches_name = bool(pod_name and sess.pod_name == pod_name)
-                matches_ip = bool(norm_ip and sess.pod_ip == norm_ip)
-                if not (matches_name or matches_ip):
-                    continue
-                should_evict = False
-                if event_type == "DELETED" or phase in ("Succeeded", "Failed"):
-                    should_evict = not pod_uid or not sess.pod_uid or pod_uid == sess.pod_uid
-                elif pod_uid and sess.pod_uid and pod_uid != sess.pod_uid:
-                    should_evict = True
-                elif matches_name and norm_ip and sess.pod_ip and norm_ip != sess.pod_ip:
-                    should_evict = True
-                if should_evict:
-                    self.sessions_by_id.pop(sid, None)
-                    if self.sessions_by_ip.get(sess.pod_ip) is sess:
-                        self.sessions_by_ip.pop(sess.pod_ip, None)
-                    evicted += 1
-                    log("pod-watch evicted session:", sid, f"event={event_type}", f"phase={phase}")
+        active_fps: set[str] | None = None
+        with self._checkpoint_lock:
+            with self._state_lock:
+                for sid, sess in list(self.sessions_by_id.items()):
+                    if lib.should_evict_session_for_pod_event(
+                        sess.pod_name, sess.pod_uid, sess.pod_ip, event_type, pod_name, pod_uid, norm_ip, phase
+                    ):
+                        self.sessions_by_id.pop(sid, None)
+                        if self.sessions_by_ip.get(sess.pod_ip) is sess:
+                            self.sessions_by_ip.pop(sess.pod_ip, None)
+                        evicted += 1
+                        log("pod-watch evicted session:", sid, f"event={event_type}", f"phase={phase}")
+                if evicted:
+                    active_fps = self._active_ca_fps_locked()
+                    payload = self._snapshot_checkpoint_locked()
             if evicted:
-                payload = self._snapshot_checkpoint_locked()
-        if evicted:
-            self._write_checkpoint_payload(payload)
+                self._write_checkpoint_locked(payload)
+        if active_fps is not None:
+            self.certs.prune_unused_cas(active_fps)
         return evicted
 
     def reconcile_live_pods(
@@ -1093,27 +1240,32 @@ class NodeProxy:
         live_ips = {lib.normalize_ip(ip) for _, _, ip in live_pods if ip}
         evicted = 0
         payload: dict | None = None
-        with self._state_lock:
-            for sid, sess in list(self.sessions_by_id.items()):
-                if listed_before_mono is not None and sess.created_mono > listed_before_mono:
-                    continue
-                still_live = False
-                if sess.pod_uid:
-                    still_live = sess.pod_uid in live_uids
-                elif sess.pod_name:
-                    still_live = sess.pod_name in live_names
-                elif sess.pod_ip:
-                    still_live = sess.pod_ip in live_ips
-                if not still_live:
-                    self.sessions_by_id.pop(sid, None)
-                    if self.sessions_by_ip.get(sess.pod_ip) is sess:
-                        self.sessions_by_ip.pop(sess.pod_ip, None)
-                    evicted += 1
-                    log("pod-watch reconciled missing pod:", sid, sess.pod_name)
+        active_fps: set[str] | None = None
+        with self._checkpoint_lock:
+            with self._state_lock:
+                for sid, sess in list(self.sessions_by_id.items()):
+                    if listed_before_mono is not None and sess.created_mono > listed_before_mono:
+                        continue
+                    still_live = False
+                    if sess.pod_uid:
+                        still_live = sess.pod_uid in live_uids
+                    elif sess.pod_name:
+                        still_live = sess.pod_name in live_names
+                    elif sess.pod_ip:
+                        still_live = sess.pod_ip in live_ips
+                    if not still_live:
+                        self.sessions_by_id.pop(sid, None)
+                        if self.sessions_by_ip.get(sess.pod_ip) is sess:
+                            self.sessions_by_ip.pop(sess.pod_ip, None)
+                        evicted += 1
+                        log("pod-watch reconciled missing pod:", sid, sess.pod_name)
+                if evicted:
+                    active_fps = self._active_ca_fps_locked()
+                    payload = self._snapshot_checkpoint_locked()
             if evicted:
-                payload = self._snapshot_checkpoint_locked()
-        if evicted:
-            self._write_checkpoint_payload(payload)
+                self._write_checkpoint_locked(payload)
+        if active_fps is not None:
+            self.certs.prune_unused_cas(active_fps)
         return evicted
 
     def active_count(self) -> int:
@@ -1233,7 +1385,12 @@ class NodeProxy:
                     await lib.send_simple_response(writer, 400, "Bad Request", b"absolute request-target not permitted\n", close=True)
                     break
 
-                host = (lib.get_header(headers, "Host") or "").split(":", 1)[0].rstrip(".").lower()
+                host, bad_port = _parse_https_host_header(lib.get_header(headers, "Host"))
+                if bad_port:
+                    await lib.send_simple_response(
+                        writer, 400, "Bad Request", b"sbx edge: invalid Host port\n", close=True
+                    )
+                    break
                 if not host or host != sni_host or not edge.is_intercepted(host):
                     await lib.send_simple_response(
                         writer,
@@ -1277,10 +1434,10 @@ class NodeProxy:
                     break
 
                 drop_hdrs = HOP_BY_HOP | lib._connection_nominated_headers(headers)
-                out_headers: list[tuple[str, str]] = [
-                    (k, v) for k, v in headers if k.lower() not in drop_hdrs
+                out_headers: list[tuple[str, str]] = [("Host", host)] + [
+                    (k, v) for k, v in headers if k.lower() not in drop_hdrs and k.lower() != "host"
                 ]
-                te = (lib.get_header(headers, "Transfer-Encoding") or "").lower()
+                is_chunked = any(v.strip().lower() == "chunked" for v in lib.get_headers(headers, "Transfer-Encoding"))
                 cl_raw = lib.get_header(headers, "Content-Length")
                 buffered_body: bytes | None = None
 
@@ -1388,9 +1545,13 @@ class NodeProxy:
                         out_headers.append(("X-Amz-Date", dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")))
                         if tok:
                             out_headers.append(("X-Amz-Security-Token", tok))
-                        lower_map = {k.lower(): v for k, v in out_headers}
+                        lower_map: dict[str, str] = {}
+                        for k, v in out_headers:
+                            kl = k.lower()
+                            norm_v = " ".join(v.strip().split())
+                            lower_map[kl] = f"{lower_map[kl]},{norm_v}" if kl in lower_map else norm_v
                         lower_map["host"] = host
-                        signed = set(signed_hdrs.split(";")) - drop_hdrs
+                        signed = {h.strip().lower() for h in signed_hdrs.split(";") if h.strip()} - drop_hdrs
                         signed |= {"host", "x-amz-date"}
                         if tok:
                             signed.add("x-amz-security-token")
@@ -1419,7 +1580,7 @@ class NodeProxy:
                         )
                         break
 
-                if buffered_body is None and "chunked" in te:
+                if buffered_body is None and is_chunked:
                     out_headers.append(("Transfer-Encoding", "chunked"))
                 out_headers.append(("Connection", "close"))
 
@@ -1438,11 +1599,13 @@ class NodeProxy:
                         await up_writer.drain()
                     else:
                         await up_writer.drain()
-                        if "chunked" in te:
-                            await lib.copy_async_chunked(reader, up_writer)
+                        if is_chunked:
+                            await lib.copy_async_chunked(reader, up_writer, timeout=300.0)
                         elif cl_raw:
-                            await lib.copy_async_exactly(reader, up_writer, int(cl_raw))
-                    keep, headers_sent = await lib.forward_http_response(method, up_reader, writer)
+                            await lib.copy_async_exactly(reader, up_writer, int(cl_raw), timeout=300.0)
+                    keep, headers_sent = await lib.forward_http_response(
+                        method, up_reader, writer, head_timeout=300.0, body_timeout=300.0
+                    )
                     if not keep or (lib.get_header(headers, "Connection") or "").lower() == "close":
                         break
                 except Exception as e:
@@ -1522,8 +1685,13 @@ class NodeProxy:
                     await lib.send_simple_response(writer, 400, "Bad Request", b"absolute request-target not permitted\n", close=True)
                     break
 
-                host = (lib.get_header(headers, "Host") or "").split(":", 1)[0].rstrip(".").lower()
-                injected = session.egress_routes.get(host)
+                host, bad_port = _parse_https_host_header(lib.get_header(headers, "Host"))
+                if bad_port:
+                    await lib.send_simple_response(
+                        writer, 400, "Bad Request", b"sbx egress: invalid Host port\n", close=True
+                    )
+                    break
+                injected = session.egress_routes.get(host) if host else None
                 if injected is None or host != sni_host:
                     await lib.send_simple_response(
                         writer,
@@ -1536,16 +1704,16 @@ class NodeProxy:
 
                 inject_names = {k.lower() for k, _ in injected}
                 drop_hdrs = HOP_BY_HOP | lib._connection_nominated_headers(headers)
-                te = (lib.get_header(headers, "Transfer-Encoding") or "").lower()
+                is_chunked = any(v.strip().lower() == "chunked" for v in lib.get_headers(headers, "Transfer-Encoding"))
                 cl_raw = lib.get_header(headers, "Content-Length")
-                out_headers = [
+                out_headers = [("Host", host)] + [
                     (k, v)
                     for k, v in headers
-                    if k.lower() not in inject_names and k.lower() not in drop_hdrs
+                    if k.lower() not in inject_names and k.lower() not in drop_hdrs and k.lower() != "host"
                 ]
                 for k, v in injected:
                     out_headers.append((k, v))
-                if "chunked" in te:
+                if is_chunked:
                     out_headers.append(("Transfer-Encoding", "chunked"))
                 out_headers.append(("Connection", "close"))
 
@@ -1559,11 +1727,13 @@ class NodeProxy:
                     ).encode("latin-1")
                     up_writer.write(req_head)
                     await up_writer.drain()
-                    if "chunked" in te:
-                        await lib.copy_async_chunked(reader, up_writer)
+                    if is_chunked:
+                        await lib.copy_async_chunked(reader, up_writer, timeout=300.0)
                     elif cl_raw:
-                        await lib.copy_async_exactly(reader, up_writer, int(cl_raw))
-                    keep, headers_sent = await lib.forward_http_response(method, up_reader, writer)
+                        await lib.copy_async_exactly(reader, up_writer, int(cl_raw), timeout=300.0)
+                    keep, headers_sent = await lib.forward_http_response(
+                        method, up_reader, writer, head_timeout=300.0, body_timeout=300.0
+                    )
                     if not keep or (lib.get_header(headers, "Connection") or "").lower() == "close":
                         break
                 except Exception as e:
@@ -1667,11 +1837,10 @@ class NodeProxy:
                         await lib.send_json_response(writer, 400, "Bad Request", {"error": "expected {sessions: [...]} or [...]"})
                         continue
                     try:
-                        added, total = self.bulk_sessions(specs, replace=replace, checkpoint=False)
+                        added, total = await asyncio.to_thread(self.bulk_sessions, specs, replace=replace)
                     except ValueError as e:
                         await lib.send_json_response(writer, 400, "Bad Request", {"error": str(e)})
                         continue
-                    await asyncio.to_thread(self.save_checkpoint)
                     await lib.send_json_response(writer, 200, "OK", {"ok": True, "count": added, "sessions": total})
                 elif path.startswith("/admin/sessions/"):
                     suffix = path[len("/admin/sessions/") :]
@@ -1696,14 +1865,13 @@ class NodeProxy:
                             token_val = str(body.get("token") or "").strip() or None
                             login_val = str(body.get("login") or "").strip() or None
                         try:
-                            updated = self.patch_person(session_id, person, token_val, login_val, checkpoint=False)
+                            updated = await asyncio.to_thread(self.patch_person, session_id, person, token_val, login_val)
                         except ValueError as e:
                             await lib.send_json_response(writer, 400, "Bad Request", {"error": str(e)})
                             continue
                         if not updated:
                             await lib.send_json_response(writer, 404, "Not Found", {"error": "session or edge config not found"})
                             continue
-                        await asyncio.to_thread(self.save_checkpoint)
                         await lib.send_json_response(
                             writer, 200, "OK", {"ok": True, "sessionId": session_id, "person": person}
                         )
@@ -1722,18 +1890,15 @@ class NodeProxy:
                                 await lib.send_json_response(writer, 400, "Bad Request", {"error": "body must be object"})
                                 continue
                             try:
-                                count = self.upsert_session(session_id, body, checkpoint=False)
+                                count = await asyncio.to_thread(self.upsert_session, session_id, body)
                             except ValueError as e:
                                 await lib.send_json_response(writer, 400, "Bad Request", {"error": str(e)})
                                 continue
-                            await asyncio.to_thread(self.save_checkpoint)
                             await lib.send_json_response(
                                 writer, 200, "OK", {"ok": True, "sessionId": session_id, "sessions": count}
                             )
                         elif method == "DELETE":
-                            deleted = self.delete_session(session_id, checkpoint=False)
-                            if deleted:
-                                await asyncio.to_thread(self.save_checkpoint)
+                            deleted = await asyncio.to_thread(self.delete_session, session_id)
                             await lib.send_json_response(
                                 writer, 200, "OK", {"ok": True, "sessionId": session_id, "deleted": deleted}
                             )
@@ -1797,7 +1962,7 @@ class NodeProxy:
                 if is_ws:
                     conn_hdr = ",".join(lib.get_headers(headers, "Connection")).lower()
                     ws_key = (lib.get_header(headers, "Sec-WebSocket-Key") or "").strip()
-                    has_body_hdr = bool(lib.get_header(headers, "Content-Length") or lib.get_header(headers, "Transfer-Encoding"))
+                    has_body_hdr = bool(lib.get_headers(headers, "Content-Length") or lib.get_headers(headers, "Transfer-Encoding"))
                     if method != "GET" or "upgrade" not in conn_hdr or not ws_key or has_body_hdr:
                         await lib.send_json_response(writer, 400, "Bad Request", {"error": "invalid websocket upgrade request"}, close=True)
                         break
@@ -1938,7 +2103,7 @@ class NodeProxy:
                     await up_writer.drain()
 
                     if is_ws:
-                        resp_head = await lib.read_async_http_head(up_reader)
+                        resp_head = await lib.read_async_http_head(up_reader, timeout=60.0)
                         if not resp_head:
                             await lib.send_json_response(
                                 writer, 502, "Bad Gateway", {"error": "empty upgrade response from pod agent"}, close=True
@@ -1954,18 +2119,23 @@ class NodeProxy:
                             t1 = asyncio.create_task(lib.pump_raw(reader, up_writer))
                             t2 = asyncio.create_task(lib.pump_raw(up_reader, writer))
                             done, pending = await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
-                            for p in pending:
-                                p.cancel()
-                            await asyncio.gather(*pending, return_exceptions=True)
+                            if pending:
+                                _done2, still_pending = await asyncio.wait(pending, timeout=0.5)
+                                for p in still_pending:
+                                    p.cancel()
+                                if still_pending:
+                                    await asyncio.gather(*still_pending, return_exceptions=True)
                             for d in done:
                                 _ = d.exception() if not d.cancelled() else None
                         else:
                             cl = lib.get_header(resp_headers, "Content-Length")
                             if cl and lib.DIGITS_RE.match(cl.strip()):
-                                await lib.copy_async_exactly(up_reader, writer, int(cl.strip()))
+                                await lib.copy_async_exactly(up_reader, writer, int(cl.strip()), timeout=60.0)
                         break
 
-                    keep, headers_sent = await lib.forward_http_response(method, up_reader, writer)
+                    keep, headers_sent = await lib.forward_http_response(
+                        method, up_reader, writer, head_timeout=600.0, body_timeout=None
+                    )
                     if not keep or (lib.get_header(headers, "Connection") or "").lower() == "close":
                         break
                 except Exception as e:
@@ -2082,7 +2252,7 @@ async def run_node_proxy(cfg_path: str) -> None:
                 await asyncio.wait_for(stop_async.wait(), timeout=reaper_interval)
                 break
             except TimeoutError:
-                proxy.reap_expired()
+                await asyncio.to_thread(proxy.reap_expired)
 
     edge_accept = asyncio.create_task(_accept_raw_loop(edge_sock, proxy.handle_edge_socket, active_tls_tasks, stop_async))
     egress_accept = asyncio.create_task(_accept_raw_loop(egress_sock, proxy.handle_egress_socket, active_tls_tasks, stop_async))

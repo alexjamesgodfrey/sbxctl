@@ -594,6 +594,7 @@ exit 0
     expect(nitroInfra).not.toContain('"pods/proxy"')
     for (const token of [
       "node-proxy-auth",
+      "snapshot-proxy-auth",
       "agent-master",
       "egress-ca",
       "egress-ca-pub",
@@ -601,13 +602,14 @@ exit 0
       "node-proxy",
       "agent-gateway",
       "sandbox-isolation",
+      "`${app}-system`",
       '"sbx_daemon_lib.py"',
       'verbs: ["get", "list", "watch"]',
       "runAsNonRoot: true",
       'updateStrategy: { type: "OnDelete" }',
       'internalTrafficPolicy: "Local"',
       'values: ["sandbox", "standby"]',
-      'values: ["sandbox", "standby", "snapshot", "snapshot-proxy"]',
+      'values: ["sandbox", "standby", "snapshot"]',
       "vpcId: network.vpcId",
       "privateSubnetIds: network.privateSubnetIds",
       "clusterSecurityGroupId: cluster.resourcesVpcConfig.clusterSecurityGroupId",

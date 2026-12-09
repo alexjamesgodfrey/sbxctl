@@ -39,6 +39,7 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import signal
 import socket
 import ssl
@@ -47,6 +48,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.parse
 import uuid
@@ -179,13 +181,20 @@ async def read_body_bytes(
     *,
     timeout: float = 60.0,
 ) -> bytes:
-    te_vals = [v.strip().lower() for v in get_headers(headers, "Transfer-Encoding") if v.strip()]
+    raw_tes = get_headers(headers, "Transfer-Encoding")
     cl_vals = [v.strip() for v in get_headers(headers, "Content-Length")]
-    if te_vals and cl_vals:
-        raise ValueError("conflicting Transfer-Encoding and Content-Length")
-    if te_vals:
-        if te_vals != ["chunked"]:
+    if len(raw_tes) > 1:
+        raise ValueError("multiple Transfer-Encoding headers")
+    has_te = bool(raw_tes)
+    if has_te:
+        te_val = raw_tes[0].strip().lower()
+        if not te_val:
+            raise ValueError("empty Transfer-Encoding header")
+        if te_val != "chunked":
             raise ValueError("unsupported Transfer-Encoding")
+    if has_te and cl_vals:
+        raise ValueError("conflicting Transfer-Encoding and Content-Length")
+    if has_te:
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -194,6 +203,8 @@ async def read_body_bytes(
                 raise ValueError("unexpected EOF in chunked body")
             if len(line) > 8192:
                 raise ValueError("chunk size line too long")
+            if not line.endswith(b"\r\n"):
+                raise ValueError("missing CRLF on chunk size line")
             size_tok = line.split(b";", 1)[0].strip()
             if not HEX_CHUNK_RE.match(size_tok):
                 raise ValueError("invalid chunk size")
@@ -202,12 +213,17 @@ async def read_body_bytes(
                 trailers = 0
                 while True:
                     tr = await asyncio.wait_for(reader.readline(), timeout=timeout)
-                    if tr in (b"\r\n", b"\n", b""):
-                        break
+                    if not tr:
+                        raise ValueError("unexpected EOF in chunk trailers")
+                    if len(tr) > 8192:
+                        raise ValueError("chunk trailer line too long")
+                    if not tr.endswith(b"\r\n"):
+                        raise ValueError("missing CRLF in chunk trailers")
+                    if tr == b"\r\n":
+                        return b"".join(chunks)
                     trailers += 1
                     if trailers > 64:
                         raise ValueError("too many chunk trailers")
-                return b"".join(chunks)
             total += size
             if total > max_bytes:
                 raise ValueError("request body too large")
@@ -424,10 +440,7 @@ def _normalize_boot_flag_name(raw_flag: str) -> str:
 
 def unpack_claim_payload(payload: dict, nitro_dir: str, snapshot_dir: str, run_dir: str) -> dict[str, str]:
     """Write claim files and unpack bundleB64 safely (used by /v1/claim and launch.sh --claim)."""
-    os.makedirs(nitro_dir, exist_ok=True)
-    os.makedirs(snapshot_dir, mode=0o700, exist_ok=True)
-    os.chmod(snapshot_dir, 0o700)
-
+    os.makedirs(run_dir, exist_ok=True)
     nitro_fields = [
         ("disk-mode", str(payload.get("diskMode") or "ephemeral")),
         ("disk-gib", str(payload.get("diskGib") if payload.get("diskGib") is not None else 30)),
@@ -441,15 +454,10 @@ def unpack_claim_payload(payload: dict, nitro_dir: str, snapshot_dir: str, run_d
         ("restore-meta.json", str(payload.get("restoreMetaJson") or "")),
         ("timeout-seconds", str(payload.get("timeoutSeconds") if payload.get("timeoutSeconds") is not None else 0)),
     ]
-    for fname, val in nitro_fields:
-        _write_file_mode(os.path.join(nitro_dir, fname), val.encode("utf-8"), 0o644)
-
     snap_fields = [
         ("token", str(payload.get("token") or "")),
         ("direct-restore.json", str(payload.get("directRestoreJson") or "")),
     ]
-    for fname, val in snap_fields:
-        _write_file_mode(os.path.join(snapshot_dir, fname), val.encode("utf-8"), 0o400)
 
     env_map = payload.get("env") or {}
     cached_env: dict[str, str] = {}
@@ -461,93 +469,138 @@ def unpack_claim_payload(payload: dict, nitro_dir: str, snapshot_dir: str, run_d
             sv = str(v)
             cached_env[k] = sv
             env_lines.append(f"export {k}={shlex.quote(sv)}\n")
-    _write_file_mode(os.path.join(run_dir, "sbx-claim-env.sh"), "".join(env_lines).encode("utf-8"), 0o600)
-    _write_file_mode(
-        os.path.join(run_dir, "sbx-claim-env.json"),
-        (json.dumps(cached_env, separators=(",", ":")) + "\n").encode("utf-8"),
-        0o600,
-    )
 
     cmd = payload.get("command") or []
     if not isinstance(cmd, list):
         cmd = []
-    _write_file_mode(
-        os.path.join(run_dir, "sbx-claim-command.json"),
-        (json.dumps(cmd, separators=(",", ":")) + "\n").encode("utf-8"),
-        0o600,
-    )
 
     bundle_b64 = str(payload.get("bundleB64") or "")
+    stage_bundle = ""
+    stage_bundle_root = ""
     if bundle_b64:
+        stage_bundle = tempfile.mkdtemp(prefix=".sbx-claim-bundle-", dir=run_dir)
+        stage_bundle_root = tempfile.mkdtemp(prefix=".sbx-claim-broot-", dir=run_dir)
+        try:
+            raw_bytes = base64.b64decode(bundle_b64, validate=True)
+            if raw_bytes[:2] == b"\x1f\x8b":
+                data = _decompress_bounded_gzip(raw_bytes, MAX_CLAIM_DECOMPRESSED)
+            else:
+                if len(raw_bytes) > MAX_CLAIM_DECOMPRESSED:
+                    raise ValueError(f"bundle exceeds {MAX_CLAIM_DECOMPRESSED} byte limit")
+                data = raw_bytes
+
+            file_count = 0
+            total_extracted = 0
+
+            def place_bundle_file(guest_path: str, content: bytes, mode: int) -> None:
+                nonlocal file_count
+                file_count += 1
+                if file_count > MAX_CLAIM_FILES:
+                    raise ValueError(f"bundle exceeds {MAX_CLAIM_FILES} file limit")
+                if not isinstance(guest_path, str) or "\x00" in guest_path or "\\" in guest_path:
+                    raise ValueError(f"invalid bundle path: {guest_path!r}")
+                raw_parts = [p for p in guest_path.split("/") if p]
+                if not raw_parts or any(p in (".", "..") for p in raw_parts):
+                    raise ValueError(f"invalid traversal segment in bundle path: {guest_path!r}")
+                norm = "/" + "/".join(raw_parts)
+                if norm == "/run/sbx" or norm.startswith("/run/sbx/"):
+                    rel = norm[len("/run/sbx/") :] if norm.startswith("/run/sbx/") else ""
+                    dst = safe_join_bundle(stage_bundle, rel)
+                else:
+                    dst = safe_join_bundle(stage_bundle_root, norm)
+                _write_file_mode(dst, content, mode & 0o777, mask_perms=True)
+
+            unpacked = False
+            try:
+                with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
+                    members = tf.getmembers()
+                    if members:
+                        for m in members:
+                            if m.isdir():
+                                continue
+                            if not m.isfile():
+                                raise ValueError(f"non-regular entry forbidden in claim tar: {m.name}")
+                            fobj = tf.extractfile(m)
+                            if fobj is None:
+                                continue
+                            remaining = MAX_CLAIM_DECOMPRESSED - total_extracted
+                            content = fobj.read(remaining + 1)
+                            if len(content) > remaining:
+                                raise ValueError(f"extracted bundle exceeds {MAX_CLAIM_DECOMPRESSED} byte limit")
+                            total_extracted += len(content)
+                            place_bundle_file(m.name, content, m.mode or 0o644)
+                        unpacked = True
+            except (tarfile.TarError, EOFError, OSError):
+                unpacked = False
+
+            if not unpacked:
+                for line in data.decode("utf-8").splitlines():
+                    if not line:
+                        continue
+                    parts = line.split("\0", 2)
+                    if len(parts) != 3:
+                        raise ValueError("malformed compact bundle entry")
+                    fpath, mode_s, content_b64 = parts
+                    mode = int(mode_s, 8) if mode_s else 0o644
+                    decoded = base64.b64decode(content_b64, validate=True)
+                    total_extracted += len(decoded)
+                    if total_extracted > MAX_CLAIM_DECOMPRESSED:
+                        raise ValueError(f"extracted bundle exceeds {MAX_CLAIM_DECOMPRESSED} byte limit")
+                    place_bundle_file(fpath, decoded, mode)
+
+            boot_flags: set[str] = set()
+            explicit_flag = str(payload.get("bootFlag") or "").strip()
+            if explicit_flag:
+                boot_flags.add(_normalize_boot_flag_name(explicit_flag))
+            cmd_text = " ".join(str(x) for x in cmd)
+            for match in re.findall(r"/run/sbx/(go-[A-Za-z0-9._-]+)", cmd_text):
+                boot_flags.add(_normalize_boot_flag_name(match))
+            for flag_name in boot_flags:
+                place_bundle_file(f"/run/sbx/{flag_name}", b"", 0o644)
+        except BaseException:
+            shutil.rmtree(stage_bundle, ignore_errors=True)
+            shutil.rmtree(stage_bundle_root, ignore_errors=True)
+            raise
+
+    try:
+        os.makedirs(nitro_dir, exist_ok=True)
+        os.makedirs(snapshot_dir, mode=0o700, exist_ok=True)
+        os.chmod(snapshot_dir, 0o700)
+        for fname, val in nitro_fields:
+            _write_file_mode(os.path.join(nitro_dir, fname), val.encode("utf-8"), 0o644)
+        for fname, val in snap_fields:
+            _write_file_mode(os.path.join(snapshot_dir, fname), val.encode("utf-8"), 0o400)
+        _write_file_mode(os.path.join(run_dir, "sbx-claim-env.sh"), "".join(env_lines).encode("utf-8"), 0o600)
+        _write_file_mode(
+            os.path.join(run_dir, "sbx-claim-env.json"),
+            (json.dumps(cached_env, separators=(",", ":")) + "\n").encode("utf-8"),
+            0o600,
+        )
+        _write_file_mode(
+            os.path.join(run_dir, "sbx-claim-command.json"),
+            (json.dumps(cmd, separators=(",", ":")) + "\n").encode("utf-8"),
+            0o600,
+        )
         bundle_dir = os.path.join(run_dir, "sbx-bundle")
         bundle_root_dir = os.path.join(run_dir, "sbx-bundle-root")
-        os.makedirs(bundle_dir, exist_ok=True)
-        raw_bytes = base64.b64decode(bundle_b64)
-        if raw_bytes[:2] == b"\x1f\x8b":
-            data = _decompress_bounded_gzip(raw_bytes, MAX_CLAIM_DECOMPRESSED)
+        ready_file = os.path.join(run_dir, "sbx-bundle-ready")
+        if bundle_b64:
+            shutil.rmtree(bundle_dir, ignore_errors=True)
+            shutil.rmtree(bundle_root_dir, ignore_errors=True)
+            os.replace(stage_bundle, bundle_dir)
+            os.replace(stage_bundle_root, bundle_root_dir)
+            _write_file_mode(ready_file, b"1\n", 0o600)
         else:
-            if len(raw_bytes) > MAX_CLAIM_DECOMPRESSED:
-                raise ValueError(f"bundle exceeds {MAX_CLAIM_DECOMPRESSED} byte limit")
-            data = raw_bytes
-
-        # Stage into temp dir and move atomically onto final paths? Each file is already written
-        # atomically with O_EXCL+O_NOFOLLOW+replace; enforce file count limit across entries.
-        file_count = 0
-
-        def place_bundle_file(guest_path: str, content: bytes, mode: int) -> None:
-            nonlocal file_count
-            file_count += 1
-            if file_count > MAX_CLAIM_FILES:
-                raise ValueError(f"bundle exceeds {MAX_CLAIM_FILES} file limit")
-            norm = posixpath.normpath("/" + guest_path.lstrip("/"))
-            if norm == "/run/sbx" or norm.startswith("/run/sbx/"):
-                rel = norm[len("/run/sbx/") :] if norm.startswith("/run/sbx/") else ""
-                dst = safe_join_bundle(bundle_dir, rel)
-            else:
-                os.makedirs(bundle_root_dir, exist_ok=True)
-                dst = safe_join_bundle(bundle_root_dir, norm)
-            _write_file_mode(dst, content, mode & 0o777, mask_perms=True)
-
-        unpacked = False
-        try:
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
-                members = tf.getmembers()
-                if members:
-                    for m in members:
-                        if m.isdir():
-                            continue
-                        if not m.isfile():
-                            raise ValueError(f"non-regular entry forbidden in claim tar: {m.name}")
-                        fobj = tf.extractfile(m)
-                        if fobj is None:
-                            continue
-                        place_bundle_file(m.name, fobj.read(), m.mode or 0o644)
-                    unpacked = True
-        except (tarfile.TarError, EOFError, OSError):
-            unpacked = False
-
-        if not unpacked:
-            for line in data.decode("utf-8").splitlines():
-                if not line:
-                    continue
-                parts = line.split("\0", 2)
-                if len(parts) != 3:
-                    raise ValueError("malformed compact bundle entry")
-                fpath, mode_s, content_b64 = parts
-                mode = int(mode_s, 8) if mode_s else 0o644
-                place_bundle_file(fpath, base64.b64decode(content_b64), mode)
-
-        boot_flags: set[str] = set()
-        explicit_flag = str(payload.get("bootFlag") or "").strip()
-        if explicit_flag:
-            boot_flags.add(_normalize_boot_flag_name(explicit_flag))
-        cmd_text = " ".join(str(x) for x in cmd)
-        for match in re.findall(r"/run/sbx/(go-[A-Za-z0-9._-]+)", cmd_text):
-            boot_flags.add(_normalize_boot_flag_name(match))
-        for flag_name in boot_flags:
-            place_bundle_file(f"/run/sbx/{flag_name}", b"", 0o644)
-
-        _write_file_mode(os.path.join(run_dir, "sbx-bundle-ready"), b"1\n", 0o600)
+            shutil.rmtree(bundle_dir, ignore_errors=True)
+            shutil.rmtree(bundle_root_dir, ignore_errors=True)
+            if os.path.lexists(ready_file):
+                os.unlink(ready_file)
+    except BaseException:
+        if stage_bundle:
+            shutil.rmtree(stage_bundle, ignore_errors=True)
+        if stage_bundle_root:
+            shutil.rmtree(stage_bundle_root, ignore_errors=True)
+        raise
 
     return cached_env
 
@@ -710,7 +763,7 @@ class SbxAgent:
                     except ValueError as e:
                         await send_json(writer, 400, "Bad Request", {"error": str(e)}, close=True)
                         break
-                    await self._handle_exec(raw_body, writer)
+                    await self._handle_exec(raw_body, reader, writer)
                     break
                 elif method == "GET" and path == "/v1/tunnel":
                     await self._handle_tunnel(headers, qs, reader, writer)
@@ -932,7 +985,12 @@ class SbxAgent:
                 pass
         return False
 
-    async def _handle_exec(self, raw_body: bytes, writer: asyncio.StreamWriter) -> None:
+    async def _handle_exec(
+        self,
+        raw_body: bytes,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
         try:
             body = json.loads(raw_body.decode("utf-8")) if raw_body.strip() else {}
             if not isinstance(body, dict):
@@ -1090,36 +1148,82 @@ class SbxAgent:
                 async with write_lock:
                     await send_chunk(writer, line)
 
+        async def watch_disconnect() -> None:
+            while True:
+                if writer.is_closing():
+                    raise ConnectionResetError("client writer closing")
+                try:
+                    extra = await reader.read(1)
+                except (ConnectionError, ssl.SSLError, OSError) as e:
+                    raise ConnectionResetError(f"client disconnected: {e}") from e
+                if not extra:
+                    raise ConnectionResetError("client closed connection")
+
+        t_wait = asyncio.create_task(proc.wait())
         t_in = asyncio.create_task(feed_stdin())
         t_out = asyncio.create_task(stream_pipe(proc.stdout, "o"))
         t_err = asyncio.create_task(stream_pipe(proc.stderr, "e"))
+        t_disc = asyncio.create_task(watch_disconnect())
 
+        work_tasks = {t_wait, t_in, t_out, t_err}
+        pending: set[asyncio.Task[object]] = set(work_tasks) | {t_disc}
+        deadline = (time.monotonic() + timeout_s) if timeout_s is not None else None
         timed_out = False
         disconnected = False
         try:
-            wait_coro = proc.wait()
-            if timeout_s is not None:
-                await asyncio.wait_for(wait_coro, timeout=timeout_s)
-            else:
-                await wait_coro
-            await asyncio.gather(t_in, t_out, t_err)
+            while work_tasks & pending:
+                wait_timeout: float | None = None
+                if deadline is not None:
+                    wait_timeout = deadline - time.monotonic()
+                    if wait_timeout <= 0:
+                        raise TimeoutError
+                done, pending = await asyncio.wait(
+                    pending,
+                    timeout=wait_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    raise TimeoutError
+                for task in done:
+                    if task is t_disc:
+                        exc = task.exception()
+                        if exc is not None:
+                            raise exc
+                        raise ConnectionResetError("client disconnected")
+                    exc = task.exception()
+                    if exc is not None:
+                        raise exc
         except TimeoutError:
             timed_out = True
             _kill_proc_group()
+            for t in (t_disc, t_in, t_out, t_err):
+                t.cancel()
             await proc.wait()
-            await asyncio.gather(t_in, t_out, t_err, return_exceptions=True)
+            await asyncio.gather(t_wait, t_disc, t_in, t_out, t_err, return_exceptions=True)
         except (ConnectionError, BrokenPipeError, ssl.SSLError, OSError, asyncio.CancelledError):
             disconnected = True
             _kill_proc_group()
-            for t in (t_in, t_out, t_err):
+            for t in (t_disc, t_in, t_out, t_err):
                 t.cancel()
             await proc.wait()
-            await asyncio.gather(t_in, t_out, t_err, return_exceptions=True)
+            await asyncio.gather(t_wait, t_disc, t_in, t_out, t_err, return_exceptions=True)
             return
+        finally:
+            if not t_disc.done():
+                t_disc.cancel()
+                await asyncio.gather(t_disc, return_exceptions=True)
 
         if disconnected:
             return
-        exit_code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 1)
+        raw_rc = proc.returncode
+        if timed_out:
+            exit_code = 124
+        elif raw_rc is None:
+            exit_code = 1
+        elif raw_rc < 0:
+            exit_code = 128 + abs(raw_rc)
+        else:
+            exit_code = raw_rc
         final_obj: dict[str, object] = {"t": "x", "code": exit_code}
         if timed_out:
             final_obj["timedOut"] = True

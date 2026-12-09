@@ -54,6 +54,7 @@ from sbx_daemon_lib import (  # noqa: F401 - re-exported for unit tests
 
 
 SNAP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,80}\Z")
+BOOT_ID_RE = re.compile(r"^[a-z0-9_]{1,32}\Z")
 ETAG_RE = re.compile(r'^"?[A-Za-z0-9._-]{1,128}"?\Z')
 STREAM_CHUNK = 262_144
 DEFAULT_PART_SIZE = 16 * 1024 * 1024
@@ -406,6 +407,7 @@ class S3Client:
         key: str,
         query: list[tuple[str, str]] | None = None,
         expires: int = PRESIGN_TTL_SECONDS,
+        signed_headers: dict[str, str] | None = None,
     ) -> str:
         ak, sk, tok = self.creds.get()
         now = datetime.now(timezone.utc)
@@ -414,6 +416,16 @@ class S3Client:
         scope = f"{date_stamp}/{self.region}/s3/aws4_request"
         canonical_uri = self._uri_for(key)
 
+        hdr_map: dict[str, str] = {"host": self.host_header}
+        if signed_headers:
+            for k, v in signed_headers.items():
+                kl = k.strip().lower()
+                if kl:
+                    hdr_map[kl] = " ".join(v.strip().split())
+        sorted_hdrs = sorted(hdr_map.items())
+        signed_headers_str = ";".join(k for k, _ in sorted_hdrs)
+        canonical_headers = "".join(f"{k}:{v}\n" for k, v in sorted_hdrs)
+
         params: list[tuple[str, str]] = list(query or [])
         params.extend(
             [
@@ -421,7 +433,7 @@ class S3Client:
                 ("X-Amz-Credential", f"{ak}/{scope}"),
                 ("X-Amz-Date", amz_date),
                 ("X-Amz-Expires", str(int(expires))),
-                ("X-Amz-SignedHeaders", "host"),
+                ("X-Amz-SignedHeaders", signed_headers_str),
             ]
         )
         if tok:
@@ -429,14 +441,13 @@ class S3Client:
 
         sorted_query = sorted((aws_encode(k), aws_encode(v)) for k, v in params)
         canonical_query = "&".join(f"{k}={v}" for k, v in sorted_query)
-        canonical_headers = f"host:{self.host_header}\n"
         canonical_request = "\n".join(
             [
                 method,
                 canonical_uri,
                 canonical_query,
                 canonical_headers,
-                "host",
+                signed_headers_str,
                 "UNSIGNED-PAYLOAD",
             ]
         )
@@ -748,9 +759,11 @@ class S3Client:
             key,
             query=[("uploadId", upload_id)],
             body=payload,
-            extra_headers={"Content-Type": "application/xml"},
+            extra_headers={"Content-Type": "application/xml", "If-None-Match": "*"},
             timeout=120.0,
         )
+        if status in (409, 412):
+            raise S3ConflictError(409, f"S3 key already exists: {key}")
         if status != 200:
             raise S3Error(status, f"S3 CompleteMultipartUpload {key} HTTP {status}: {body.decode(errors='replace')[:250]}")
         if body.strip():
@@ -758,6 +771,13 @@ class S3Client:
             if root.tag.endswith("}Error") or root.tag == "Error" or any(
                 el.tag.endswith("}Error") or el.tag == "Error" for el in root.iter()
             ):
+                codes = {
+                    el.text.strip()
+                    for el in root.iter()
+                    if (el.tag.endswith("}Code") or el.tag == "Code") and el.text
+                }
+                if codes & {"PreconditionFailed", "ConditionalRequestConflict"}:
+                    raise S3ConflictError(409, f"S3 key already exists: {key}")
                 raise S3Error(502, f"S3 CompleteMultipartUpload {key} failed: {body.decode(errors='replace')[:250]}")
 
     def abort_multipart(self, key: str, upload_id: str) -> None:
@@ -862,6 +882,7 @@ class TenantSession:
         self.lock = threading.Lock()
         self.evicted = False
         self.uploading: set[tuple[str, str]] = set()
+        self.upload_aborts: dict[tuple[str, str], threading.Event] = {}
         self.presigned: dict[tuple[str, str], dict] = {}
         self.pending: dict[str, dict[str, dict]] = {}
         self.committed: dict[str, dict] = {}
@@ -873,14 +894,7 @@ class TenantSession:
         if not snap_id or not SNAP_ID_RE.match(snap_id):
             return 400, "invalid snapshot id"
         allowed_exit = bool(self.exit_id and snap_id == self.exit_id)
-        allowed_prefix = bool(
-            self.pod_name
-            and (
-                snap_id.startswith(f"{self.pod_name}-{self.boot}-")
-                if self.boot
-                else snap_id.startswith(f"{self.pod_name}-")
-            )
-        )
+        allowed_prefix = bool(self.pod_name and self.boot and snap_id.startswith(f"{self.pod_name}-{self.boot}-"))
         if not (allowed_exit or allowed_prefix):
             return 403, "snapshot id does not belong to this sandbox"
         return None
@@ -890,9 +904,11 @@ class TenantSession:
             self.evicted = True
             snaps = list(self.pending.values())
             presigned = list(self.presigned.values())
+            for abort_ev in self.upload_aborts.values():
+                abort_ev.set()
             self.pending.clear()
             self.presigned.clear()
-            self.uploading.clear()
+            self.uploading.difference_update(set(self.uploading) - set(self.upload_aborts.keys()))
         for parts_map in snaps:
             for entry in parts_map.values():
                 if entry.get("upload_id"):
@@ -919,6 +935,7 @@ class DaemonState:
         self.s3_endpoint = cfg.get("s3_endpoint")
         self.unsigned_payload = cfg.get("unsigned_payload")
         self.allow_any_peer_ip = bool(cfg.get("allow_any_peer_ip", False))
+        self.require_pod_uid = bool(cfg.get("require_pod_uid", lib.is_k8s_pod_watch_enabled(cfg)))
         self.state_file = str(cfg.get("state_file") or "").strip() or None
         self.part_size = int(cfg.get("part_size_bytes") or DEFAULT_PART_SIZE)
         self.read_timeout = float(cfg.get("read_timeout_seconds") or DEFAULT_READ_TIMEOUT)
@@ -1043,6 +1060,8 @@ class DaemonState:
         pod_ip = lib.normalize_ip(str(spec.get("podIp") or spec.get("pod_ip") or ""))
         token = str(spec.get("token") or "").strip()
         pod_name = str(spec.get("podName") or spec.get("pod_name") or spec.get("pod") or "").strip()
+        pod_uid = str(spec.get("podUid") or spec.get("pod_uid") or "").strip()
+        boot = str(spec.get("boot") or "").strip()
         bucket = str(spec.get("bucket") or self.default_bucket).strip()
         region = str(spec.get("region") or self.default_region).strip()
         if not pod_ip:
@@ -1051,6 +1070,10 @@ class DaemonState:
             raise ValueError("token is required")
         if not pod_name:
             raise ValueError("podName is required")
+        if self.require_pod_uid and not pod_uid:
+            raise ValueError("podUid is required")
+        if not boot or not BOOT_ID_RE.match(boot):
+            raise ValueError("boot is required and must be 1..32 lowercase alphanumeric/underscore characters")
         if not bucket:
             raise ValueError("bucket is required")
         if explicit_expires_at is not None:
@@ -1223,18 +1246,9 @@ class DaemonState:
         norm_ip = lib.normalize_ip(pod_ip)
         with self.lock:
             for sid, sess in list(self.sessions_by_id.items()):
-                matches_name = bool(pod_name and sess.pod_name == pod_name)
-                matches_ip = bool(norm_ip and sess.pod_ip == norm_ip)
-                if not (matches_name or matches_ip):
-                    continue
-                should_evict = False
-                if event_type == "DELETED" or phase in ("Succeeded", "Failed"):
-                    should_evict = not pod_uid or not sess.pod_uid or pod_uid == sess.pod_uid
-                elif pod_uid and sess.pod_uid and pod_uid != sess.pod_uid:
-                    should_evict = True
-                elif matches_name and norm_ip and sess.pod_ip and norm_ip != sess.pod_ip:
-                    should_evict = True
-                if should_evict:
+                if lib.should_evict_session_for_pod_event(
+                    sess.pod_name, sess.pod_uid, sess.pod_ip, event_type, pod_name, pod_uid, norm_ip, phase
+                ):
                     self.sessions_by_id.pop(sid, None)
                     if self.sessions_by_ip.get(sess.pod_ip) is sess:
                         self.sessions_by_ip.pop(sess.pod_ip, None)
@@ -1478,9 +1492,9 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             return None
 
         def _iter_request_body(self):
-            te = (self.headers.get("Transfer-Encoding") or "").strip()
+            te_vals = lib._header_values(self.headers, "Transfer-Encoding")
             cl = self.headers.get("Content-Length")
-            if not te and cl is None:
+            if not te_vals and cl is None:
                 raise LookupError("Content-Length or chunked Transfer-Encoding required")
             return lib.iter_sync_http_body(
                 self.rfile,
@@ -1490,9 +1504,9 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             )
 
         def _read_json_body(self) -> dict:
-            te = (self.headers.get("Transfer-Encoding") or "").strip()
+            te_vals = lib._header_values(self.headers, "Transfer-Encoding")
             cl = self.headers.get("Content-Length")
-            if not te and cl is None:
+            if not te_vals and cl is None:
                 raise LookupError("Content-Length or chunked Transfer-Encoding required")
             raw = lib.read_sync_http_body(
                 self.rfile,
@@ -1716,6 +1730,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 return
 
             upload_key = (snap_id, part)
+            abort_ev = threading.Event()
             with sess.lock:
                 if sess.evicted:
                     self.close_connection = True
@@ -1731,6 +1746,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(409, {"error": "snapshot id already exists"})
                     return
                 sess.uploading.add(upload_key)
+                sess.upload_aborts[upload_key] = abort_ev
 
             ext = "zst" if compression == "zstd" else "gz"
             data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
@@ -1741,6 +1757,12 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             upload_id: str | None = None
             total_bytes = 0
             sem = threading.BoundedSemaphore(PROXY_UPLOAD_INFLIGHT)
+
+            def check_aborted() -> None:
+                if sess.evicted:
+                    raise S3ConflictError(410, "Session Unknown")
+                if abort_ev.is_set():
+                    raise S3ConflictError(409, "upload aborted")
 
             def submit_part(pool: ThreadPoolExecutor, uid: str, pnum: int, data: bytes) -> None:
                 sem.acquire()
@@ -1754,14 +1776,17 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 futures.append((pnum, pool.submit(task)))
 
             def check_failed() -> None:
+                check_aborted()
                 for _pnum, fut in futures:
                     if fut.done():
                         fut.result()
 
             try:
+                check_aborted()
                 _check_s3_snap_available(sess, data_key, snap_id)
                 with ThreadPoolExecutor(max_workers=PROXY_UPLOAD_WORKERS, thread_name_prefix="s3-put") as pool:
                     for chunk in self._iter_request_body():
+                        check_aborted()
                         buf.extend(chunk)
                         total_bytes += len(chunk)
                         while len(buf) >= daemon.part_size:
@@ -1773,6 +1798,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                             next_part_num += 1
                             submit_part(pool, upload_id, next_part_num, part_data)
 
+                    check_aborted()
                     if total_bytes == 0:
                         if upload_id is not None:
                             try:
@@ -1796,6 +1822,8 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 with sess.lock:
                     if sess.evicted:
                         raise S3ConflictError(410, "Session Unknown")
+                    if abort_ev.is_set():
+                        raise S3ConflictError(409, "upload aborted")
                     sess.pending.setdefault(snap_id, {})[part] = {
                         "id": snap_id,
                         "part": part,
@@ -1811,9 +1839,19 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 self.close_connection = True
                 self._send_json(411, {"error": str(e)})
             except S3ConflictError as e:
+                if upload_id is not None:
+                    try:
+                        sess.s3.abort_multipart(data_key, upload_id)
+                    except Exception:
+                        pass
                 self.close_connection = True
                 self._send_json(409 if e.status == 409 else e.status, {"error": str(e)})
             except lib.PayloadTooLargeError as e:
+                if upload_id is not None:
+                    try:
+                        sess.s3.abort_multipart(data_key, upload_id)
+                    except Exception:
+                        pass
                 self.close_connection = True
                 self._send_json(413, {"error": str(e)})
             except ValueError as e:
@@ -1834,7 +1872,9 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(502, {"error": str(e)})
             finally:
                 with sess.lock:
-                    sess.uploading.discard(upload_key)
+                    if sess.upload_aborts.get(upload_key) is abort_ev:
+                        sess.upload_aborts.pop(upload_key, None)
+                        sess.uploading.discard(upload_key)
 
         def do_POST(self) -> None:
             sess = self._auth(cold_retryable=False)
@@ -1877,33 +1917,37 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(400, {"error": "part must be upper or docker"})
                 return
             to_abort: list[dict] = []
+            had_inflight = False
             with sess.lock:
+                targets = (part_filter,) if part_filter else ("upper", "docker")
                 if part_filter:
                     parts_map = sess.pending.get(snap_id)
                     if parts_map and part_filter in parts_map:
                         to_abort.append(parts_map.pop(part_filter))
                         if not parts_map:
                             sess.pending.pop(snap_id, None)
-                    p_entry = sess.presigned.pop((snap_id, part_filter), None)
-                    if p_entry:
-                        to_abort.append(p_entry)
-                    sess.uploading.discard((snap_id, part_filter))
                 else:
                     parts_map = sess.pending.pop(snap_id, None)
                     if parts_map:
                         to_abort.extend(parts_map.values())
-                    for p in ("upper", "docker"):
-                        p_entry = sess.presigned.pop((snap_id, p), None)
-                        if p_entry:
-                            to_abort.append(p_entry)
-                        sess.uploading.discard((snap_id, p))
+                for p in targets:
+                    key = (snap_id, p)
+                    p_entry = sess.presigned.pop(key, None)
+                    if p_entry:
+                        to_abort.append(p_entry)
+                    abort_ev = sess.upload_aborts.get(key)
+                    if abort_ev is not None:
+                        abort_ev.set()
+                        had_inflight = True
+                    else:
+                        sess.uploading.discard(key)
             for entry in to_abort:
                 if entry.get("upload_id"):
                     try:
                         sess.s3.abort_multipart(entry["data_key"], entry["upload_id"])
                     except Exception as e:
                         log("abort error:", e)
-            self._send_json(200, {"aborted": bool(to_abort)})
+            self._send_json(200, {"aborted": bool(to_abort or had_inflight)})
 
         def _handle_presign_upload_init(self, sess: TenantSession, snap_id: str, qs: dict[str, list[str]]) -> None:
             compression = (qs.get("compression") or [""])[0]
@@ -1954,7 +1998,13 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     "partSizeBytes": daemon.part_size,
                 }
                 if mode == "single":
-                    resp["url"] = sess.s3.presign("PUT", data_key, expires=PRESIGN_TTL_SECONDS)
+                    resp["url"] = sess.s3.presign(
+                        "PUT",
+                        data_key,
+                        expires=PRESIGN_TTL_SECONDS,
+                        signed_headers={"If-None-Match": "*"},
+                    )
+                    resp["headers"] = {"If-None-Match": "*"}
                 else:
                     upload_id = sess.s3.create_multipart(data_key, content_type)
                     resp["uploadId"] = upload_id

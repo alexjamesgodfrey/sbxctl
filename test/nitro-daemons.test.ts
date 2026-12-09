@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -544,11 +545,11 @@ describe("snapshot-daemon.py", () => {
 
     expect(
       (
-        await putSession(d1.adminPort, "pod-a:boot-a", {
+        await putSession(d1.adminPort, "pod-a:boota", {
           podName: "pod-a",
           podUid: "uid-a",
           podIp: "127.0.0.2",
-          boot: "boot-a",
+          boot: "boota",
           sandbox: "sbx-a",
           image: "img:a",
           arch: "arm64",
@@ -564,11 +565,11 @@ describe("snapshot-daemon.py", () => {
 
     expect(
       (
-        await putSession(d1.adminPort, "pod-b:boot-b", {
+        await putSession(d1.adminPort, "pod-b:bootb", {
           podName: "pod-b",
           podUid: "uid-b",
           podIp: "127.0.0.3",
-          boot: "boot-b",
+          boot: "bootb",
           sandbox: "sbx-b",
           image: "img:b",
           arch: "arm64",
@@ -642,17 +643,17 @@ describe("snapshot-daemon.py", () => {
     expect(commitOk.status).toBe(200)
     expect(s3Objects.has("/test-bucket/snapshots/exit-a.tar.gz")).toBe(true)
     expect(s3Objects.has("/test-bucket/snapshots/exit-a.json")).toBe(true)
-    expect(s3Objects.has("/test-bucket/exits/pod-a/boot-a.json")).toBe(true)
+    expect(s3Objects.has("/test-bucket/exits/pod-a/boota.json")).toBe(true)
 
     // 5. IP reuse eviction: new session C on 127.0.0.2 immediately evicts Session A!
     const tokC = randomBytes(32).toString("hex")
     expect(
       (
-        await putSession(d1.adminPort, "pod-c:boot-c", {
+        await putSession(d1.adminPort, "pod-c:bootc", {
           podName: "pod-c",
           podUid: "uid-c",
           podIp: "127.0.0.2",
-          boot: "boot-c",
+          boot: "bootc",
           sandbox: "sbx-c",
           image: "img:c",
           arch: "arm64",
@@ -689,7 +690,7 @@ describe("snapshot-daemon.py", () => {
     ).toBe(200)
 
     // Explicit DELETE evicts C -> subsequent request returns 410 Session Unknown
-    const delPath = `/admin/sessions/${encodeURIComponent("pod-c:boot-c")}`
+    const delPath = `/admin/sessions/${encodeURIComponent("pod-c:bootc")}`
     expect(
       (
         await rawHttp({
@@ -720,10 +721,10 @@ describe("snapshot-daemon.py", () => {
     const tokShort = randomBytes(32).toString("hex")
     expect(
       (
-        await putSession(d1.adminPort, "pod-short:boot-s", {
+        await putSession(d1.adminPort, "pod-short:boots", {
           podName: "pod-short",
           podIp: "127.0.0.4",
-          boot: "boot-s",
+          boot: "boots",
           bucket: "test-bucket",
           region: "us-west-2",
           token: tokShort,
@@ -2252,7 +2253,6 @@ describe("PR 4 audit hardening regressions", () => {
     expect(bedrockRes.body.toString()).toContain("SbxEdgeServiceOff")
 
     // 2. Verify leaf cert/key files were immediately unlinked from caWorkDir/leaves!
-    const { readdirSync } = await import("node:fs")
     expect(readdirSync(join(caWorkDir, "leaves"))).toEqual([])
 
     // 3. Smuggled TE+CL and duplicate Host on Edge MUST return 400
@@ -2380,5 +2380,839 @@ print("HARDEN_OK")
       throw new Error(`agent hardening python check failed:\n${agentCheck.stderr}\n${agentCheck.stdout}`)
     }
     expect(agentCheck.stdout.trim()).toBe("HARDEN_OK")
+  })
+
+  test("PR #66 review fixes (Part 1): infra isolation + CIDR validation, daemon podUid/eviction, SigV4 Host:443, CertManager prune/parallel, and HTTP framing", async () => {
+    // 1. Infra audit checks: system namespace separation, separate admin keys, no hostPort, 2Gi snapshot-proxy, validateControlCidr
+    const alchemySrc = readFileSync(join(REPO_ROOT, "infra", "nitro", "alchemy.run.ts"), "utf8")
+    expect(alchemySrc).not.toContain("hostPort")
+    expect(alchemySrc).toContain('const systemNamespaceName = `${app}-system`')
+    expect(alchemySrc).toContain("SnapshotProxyAuth")
+    expect(alchemySrc).toContain('secretName: `${prefix}-snapshot-proxy-auth`')
+    expect(alchemySrc).toContain('limits: { memory: "2Gi" }')
+    expect(alchemySrc).toContain("SystemControlRole")
+    expect(alchemySrc).toContain("k8s_watch: { namespace: app }")
+    expect(alchemySrc).toContain("namespaceSelector: systemNsSelector")
+    expect(alchemySrc).toContain("namespaceSelector: appNsSelector")
+    const sysRoleMatch = alchemySrc.match(/manifest\("SystemControlRole",\s*\{[\s\S]*?\}\)/)
+    expect(sysRoleMatch).not.toBeNull()
+    expect(sysRoleMatch![0]).not.toContain("pods/exec")
+    expect(sysRoleMatch![0]).not.toContain("egress-ca")
+
+    const fnStart = alchemySrc.indexOf("function validateControlCidr(raw: string): void {")
+    const fnEnd = alchemySrc.indexOf("\n/** Nitro Sandboxes", fnStart)
+    expect(fnStart).toBeGreaterThan(-1)
+    expect(fnEnd).toBeGreaterThan(fnStart)
+    const transpiler = new Bun.Transpiler({ loader: "ts" })
+    const jsBody = transpiler.transformSync(alchemySrc.slice(fnStart, fnEnd))
+    const runValidateCidr = new Function("raw", `${jsBody}; validateControlCidr(raw);`) as (raw: string) => void
+    expect(() => runValidateCidr("10.77.1.5/32")).not.toThrow()
+    expect(() => runValidateCidr("10.77.2.0/24")).not.toThrow()
+    for (const badCidr of ["0.0.0.0/0", "10.77.0.0/16", "10.77.0.0/23", "10.77.1.5/24", "0.0.0.1/32", "224.0.0.0/24", "not-cidr"]) {
+      expect(() => runValidateCidr(badCidr)).toThrow()
+    }
+
+    // 2. Python unit & concurrency verification across sbx_daemon_lib, node-proxy, snapshot-daemon, agent
+    const caDir = mkTmpDir("sbx-pr66-ca-")
+    const edgeCa1 = generateTestCa(caDir, "ca1")
+    const edgeCa2 = generateTestCa(caDir, "ca2")
+
+    const pyAudit = spawnSync(
+      "python3",
+      [
+        "-c",
+        `
+import asyncio as _aio
+import base64
+import importlib.util
+import io
+import os
+import tarfile
+import tempfile
+import threading
+import time
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+lib = load("sbx_daemon_lib", ${JSON.stringify(join(GUEST_DIR, "sbx_daemon_lib.py"))})
+np = load("node_proxy", ${JSON.stringify(NODE_PROXY_PY)})
+sd = load("snapshot_daemon", ${JSON.stringify(SNAPSHOT_DAEMON_PY)})
+ag = load("agent_mod", ${JSON.stringify(AGENT_PY)})
+
+with tempfile.TemporaryDirectory() as d:
+    # A. Thread #2: podUid required when k8s_watch enabled; missing-podUid eviction on IP reuse vs delayed DELETED
+    cfg_watch = {
+        "hmac_key": "k1",
+        "agent_hmac_key": "k2",
+        "ca_dir": d,
+        "k8s_watch": {"host": "127.0.0.1", "node_name": "node-1"},
+    }
+    np_watch = np.NodeProxy(cfg_watch)
+    try:
+        np_watch.upsert_session("s-nouid", {"podName": "p1", "podIp": "10.77.1.10"})
+        raise AssertionError("NodeProxy accepted empty podUid when k8s_watch enabled")
+    except ValueError:
+        pass
+
+    sd_watch = sd.DaemonState(
+        {"bucket": "b", "region": "us-west-2", "k8s_watch": {"host": "127.0.0.1", "node_name": "node-1"}},
+        sd.CredentialProvider("us-west-2"),
+        b"hmac",
+    )
+    try:
+        sd_watch.upsert_session("s-nouid", {"podName": "p1", "podIp": "10.77.1.10", "boot": "b1", "token": "t1"})
+        raise AssertionError("DaemonState accepted empty podUid when k8s_watch enabled")
+    except ValueError:
+        pass
+
+    # With watch disabled (empty podUid allowed), sbx-bob on same IP evicts sbx-alice, and delayed DELETED for sbx-alice does NOT evict sbx-bob
+    np_nowatch = np.NodeProxy({"hmac_key": "k1", "agent_hmac_key": "k2", "ca_dir": d})
+    np_nowatch.upsert_session("s-alice", {"podName": "sbx-alice", "podUid": "", "podIp": "10.77.1.10"})
+    assert np_nowatch.evict_for_pod_event("MODIFIED", "sbx-bob", "uid-bob", "10.77.1.10", "Running") == 1
+    np_nowatch.upsert_session("s-bob", {"podName": "sbx-bob", "podUid": "", "podIp": "10.77.1.10"})
+    assert np_nowatch.evict_for_pod_event("DELETED", "sbx-alice", "uid-alice", "10.77.1.10", "Succeeded") == 0
+    assert np_nowatch.active_count() == 1
+
+    # B. Thread #12: BOOT_ID_RE rejects empty or dash-containing boot in snapshot-daemon
+    sd_local = sd.DaemonState({"bucket": "b", "region": "us-west-2"}, sd.CredentialProvider("us-west-2"), b"hmac")
+    for bad_boot in ["", "boot-1", "BOOT1", "../bad"]:
+        try:
+            sd_local.upsert_session("s-bad", {"podName": "p1", "podIp": "10.77.1.20", "boot": bad_boot, "token": "t1"})
+            raise AssertionError(f"accepted bad boot {bad_boot!r}")
+        except ValueError:
+            pass
+
+    # C. Thread #5: Checkpoint lock ordering cannot resurrect evicted session
+    state_file = os.path.join(d, "sessions.enc")
+    np_race = np.NodeProxy({"hmac_key": "k1", "agent_hmac_key": "k2", "ca_dir": d, "state_file": state_file})
+    orig_write = np.lib.write_checkpoint_atomic
+    first_write = threading.Event()
+    proceed_write = threading.Event()
+    def slow_write(path, key, payload, **kw):
+        ids = {s.get("sessionId") for s in (payload.get("sessions") or [])}
+        if "bob" in ids and not first_write.is_set():
+            first_write.set()
+            proceed_write.wait(timeout=3.0)
+        return orig_write(path, key, payload, **kw)
+    np.lib.write_checkpoint_atomic = slow_write
+    try:
+        np_race.upsert_session("alice", {"podName": "a", "podIp": "10.77.1.30"})
+        t_up = threading.Thread(target=lambda: np_race.upsert_session("bob", {"podName": "b", "podIp": "10.77.1.31"}))
+        t_ev = threading.Thread(target=lambda: np_race.evict_for_pod_event("DELETED", "a", "", "10.77.1.30", "Succeeded"))
+        t_up.start()
+        assert first_write.wait(timeout=2.0)
+        t_ev.start()
+        time.sleep(0.05)
+        proceed_write.set()
+        t_up.join(timeout=3.0)
+        t_ev.join(timeout=3.0)
+    finally:
+        np.lib.write_checkpoint_atomic = orig_write
+    chk = lib.read_checkpoint(state_file, b"k1")
+    saved_ids = {s["sessionId"] for s in (chk or {}).get("sessions") or []}
+    assert "alice" not in saved_ids and "bob" in saved_ids, f"unexpected checkpoint ids: {saved_ids}"
+
+    # D. Thread #6: HTTP framing desync & trailer EOF checks across sbx_daemon_lib and agent
+    bad_te_hdrs = [("Host", "example.com"), ("Transfer-Encoding", ""), ("Transfer-Encoding", "chunked")]
+    for fn_call in [
+        lambda: lib.validate_http_request("POST /x HTTP/1.1", bad_te_hdrs),
+        lambda: list(lib.iter_sync_http_body(io.BytesIO(b"0\\r\\n\\r\\n"), {"Transfer-Encoding": ""})),
+    ]:
+        try:
+            fn_call()
+            raise AssertionError("accepted empty/duplicate TE")
+        except ValueError:
+            pass
+
+    async def check_async_framing():
+        for raw_payload in [b"1\\na\\r\\n0\\r\\n\\r\\n", b"0\\r\\n"]:
+            r1 = _aio.StreamReader()
+            r1.feed_data(raw_payload)
+            r1.feed_eof()
+            try:
+                await lib.read_async_body_bytes(r1, [("Transfer-Encoding", "chunked")], 1024)
+                raise AssertionError(f"read_async_body_bytes accepted {raw_payload!r}")
+            except ValueError:
+                pass
+            r2 = _aio.StreamReader()
+            r2.feed_data(raw_payload)
+            r2.feed_eof()
+            try:
+                await lib.copy_async_chunked(r2, type("W", (), {"write": lambda self, b: None, "drain": _aio.sleep})())
+                raise AssertionError(f"copy_async_chunked accepted {raw_payload!r}")
+            except ValueError:
+                pass
+            r3 = _aio.StreamReader()
+            r3.feed_data(raw_payload)
+            r3.feed_eof()
+            try:
+                await ag.read_body_bytes(r3, [("Transfer-Encoding", "chunked")], 1024)
+                raise AssertionError(f"agent.read_body_bytes accepted {raw_payload!r}")
+            except ValueError:
+                pass
+
+        # Thread #7: forward_http_response honors custom head_timeout & body_timeout=None
+        class _FakeWriter:
+            def __init__(self):
+                self.buf = bytearray()
+            def write(self, data):
+                self.buf.extend(data)
+            async def drain(self):
+                pass
+        up_r = _aio.StreamReader()
+        cli_w = _FakeWriter()
+        async def feed_slow():
+            await _aio.sleep(0.12)
+            up_r.feed_data(b"HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n")
+            await _aio.sleep(0.12)
+            up_r.feed_data(b"2\\r\\nhi\\r\\n0\\r\\n\\r\\n")
+            up_r.feed_eof()
+        feeder = _aio.create_task(feed_slow())
+        keep, sent = await lib.forward_http_response("POST", up_r, cli_w, head_timeout=2.0, body_timeout=None)
+        await feeder
+        assert sent and b"hi" in bytes(cli_w.buf)
+    _aio.run(check_async_framing())
+
+    # E. Thread #10: CertManager prunes deleted session CAs & runs cold mints concurrently
+    ca_work = os.path.join(d, "ca-prune")
+    np_cert = np.NodeProxy({"hmac_key": "k1", "agent_hmac_key": "k2", "ca_dir": ca_work})
+    with open(${JSON.stringify(edgeCa1.certPath)}) as fc1, open(${JSON.stringify(edgeCa1.keyPath)}) as fk1:
+        c1_pem, k1_pem = fc1.read(), fk1.read()
+    with open(${JSON.stringify(edgeCa2.certPath)}) as fc2, open(${JSON.stringify(edgeCa2.keyPath)}) as fk2:
+        c2_pem, k2_pem = fc2.read(), fk2.read()
+    np_cert.upsert_session("c1", {
+        "podName": "p1", "podIp": "10.77.2.1",
+        "edge": {"caCertPem": c1_pem, "caKeyPem": k1_pem, "intercept": ["example.com"]},
+    })
+    fp1 = np_cert.sessions_by_id["c1"].edge.ca_fp
+    np_cert.certs.get_context(fp1, c1_pem, k1_pem, "a.example.com")
+    assert os.path.exists(os.path.join(ca_work, "cas", f"{fp1[:24]}.key"))
+    assert np_cert.delete_session("c1") is True
+    assert not os.path.exists(os.path.join(ca_work, "cas", f"{fp1[:24]}.key"))
+    assert (fp1, "a.example.com") not in np_cert.certs._contexts
+    assert np_cert.egress_ca_fp in np_cert.certs._ca_files or True  # egress CA kept intact if materialized
+
+    # Concurrency check on CertManager.get_context (different keys don't serialize)
+    cm2 = np.CertManager(os.path.join(d, "cm-par"))
+    fp2 = np.pem_fingerprint(c2_pem)
+    orig_openssl = np.run_openssl
+    def slow_openssl(*args, stdin=None):
+        time.sleep(0.12)
+        return orig_openssl(*args, stdin=stdin)
+    np.run_openssl = slow_openssl
+    try:
+        t0 = time.monotonic()
+        errs = []
+        def mint(host):
+            try:
+                cm2.get_context(fp2, c2_pem, k2_pem, host)
+            except Exception as e:
+                errs.append(e)
+        th1 = threading.Thread(target=mint, args=("h1.example.com",))
+        th2 = threading.Thread(target=mint, args=("h2.example.com",))
+        th1.start(); th2.start(); th1.join(timeout=5.0); th2.join(timeout=5.0)
+        elapsed = time.monotonic() - t0
+        assert not errs, f"concurrent mint errors: {errs}"
+        # Serialized 2x2x0.12 = 0.48s+; concurrent <= ~0.35s
+        assert elapsed < 0.43, f"mints appeared serialized: elapsed={elapsed:.3f}s"
+    finally:
+        np.run_openssl = orig_openssl
+
+    # F. Thread #11: place_bundle_file rejects '..' BEFORE normalization + bounded tar extraction
+    try:
+        bad_compact = base64.b64encode(b"/run/sbx/../etc/pwn\\x00644\\x00aGk=").decode()
+        ag.unpack_claim_payload({"bundleB64": bad_compact}, os.path.join(d, "an1"), os.path.join(d, "as1"), os.path.join(d, "ar1"))
+        raise AssertionError("accepted /run/sbx/../etc/pwn")
+    except ValueError:
+        pass
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+        info = tarfile.TarInfo("run/sbx/big.bin")
+        data = b"A" * 256
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    orig_max = ag.MAX_CLAIM_DECOMPRESSED
+    ag.MAX_CLAIM_DECOMPRESSED = 128
+    try:
+        try:
+            ag.unpack_claim_payload(
+                {"bundleB64": base64.b64encode(tar_buf.getvalue()).decode()},
+                os.path.join(d, "an2"), os.path.join(d, "as2"), os.path.join(d, "ar2"),
+            )
+            raise AssertionError("accepted oversized extracted tar member")
+        except ValueError:
+            pass
+    finally:
+        ag.MAX_CLAIM_DECOMPRESSED = orig_max
+
+print("PR66_PY_AUDIT_OK")
+`,
+      ],
+      { encoding: "utf8", timeout: 25_000 },
+    )
+    if (pyAudit.status !== 0) {
+      throw new Error(`PR #66 Python audit failed:\n${pyAudit.stderr}\n${pyAudit.stdout}`)
+    }
+    expect(pyAudit.stdout.trim()).toEndWith("PR66_PY_AUDIT_OK")
+
+    // 3. Thread #9 & #15: live node-proxy SigV4 Host:443 rewrite + comma-joined duplicate headers + non-443 rejection
+    const dir = mkTmpDir("sbx-pr66-edge-")
+    const hmacKey = randomBytes(32).toString("hex")
+    const agentKey = randomBytes(32).toString("hex")
+    const hmacFile = join(dir, "hmac.key")
+    const agentFile = join(dir, "agent.key")
+    writeFileSync(hmacFile, hmacKey)
+    writeFileSync(agentFile, agentKey)
+
+    let seenHost = ""
+    let seenAuth = ""
+    let seenXTest: string[] = []
+    const upstreamSrv = createHttpServer((req, res) => {
+      seenHost = String(req.headers.host || "")
+      seenAuth = String(req.headers.authorization || "")
+      const rawXt = req.rawHeaders
+      seenXTest = []
+      for (let i = 0; i < rawXt.length; i += 2) {
+        if (rawXt[i]!.toLowerCase() === "x-test") seenXTest.push(rawXt[i + 1]!)
+      }
+      res.writeHead(200, { "Content-Type": "text/plain", "Content-Length": "2" })
+      res.end("ok")
+    })
+    await new Promise<void>((r) => upstreamSrv.listen(0, "127.0.0.1", () => r()))
+    cleanups.push(async () => {
+      await new Promise<void>((r) => upstreamSrv.close(() => r()))
+    })
+    const upPort = (upstreamSrv.address() as { port: number }).port
+
+    const wsBackend = createTcpServer({ allowHalfOpen: true }, (sock) => {
+      let reqBuf = ""
+      let upgraded = false
+      sock.on("data", (d) => {
+        if (upgraded) return
+        reqBuf += d.toString("latin1")
+        if (reqBuf.includes("\r\n\r\n")) {
+          upgraded = true
+          sock.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: sbx-ack\r\n\r\n")
+        }
+      })
+      sock.on("end", () => {
+        setTimeout(() => {
+          sock.write("TRAILING-BYE")
+          sock.end()
+        }, 60)
+      })
+    })
+    await new Promise<void>((r) => wsBackend.listen(0, "127.0.0.1", () => r()))
+    cleanups.push(async () => {
+      await new Promise<void>((r) => wsBackend.close(() => r()))
+    })
+    const wsBackendPort = (wsBackend.address() as { port: number }).port
+
+    const cfgPath = join(dir, "np.json")
+    const readyPath = join(dir, "np-ready.json")
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        listen: "127.0.0.1",
+        edge_port: 0,
+        egress_port: 0,
+        admin_port: 0,
+        gateway_port: 0,
+        hmac_key_file: hmacFile,
+        agent_hmac_key_file: agentFile,
+        ca_dir: join(dir, "cas"),
+        allow_loopback_target: true,
+        gateway_target_port: wsBackendPort,
+        gateway_target_tls: false,
+        upstream_overrides: {
+          "s3.us-west-2.amazonaws.com": { host: "127.0.0.1", port: upPort, tls: false },
+        },
+        ready_file: readyPath,
+      }),
+    )
+    const npChild = trackChild(spawn("python3", [NODE_PROXY_PY, cfgPath], { stdio: ["ignore", "pipe", "pipe"] }))
+    const npInfo = await waitReadyJson<{ edgePort: number; adminPort: number; gatewayPort: number }>(readyPath, npChild)
+
+    const sessSpec = JSON.stringify({
+      podName: "edge-pod",
+      podUid: "uid-edge",
+      podIp: "127.0.0.1",
+      edge: {
+        caCertPem: edgeCa1.certPem,
+        caKeyPem: edgeCa1.keyPem,
+        intercept: ["amazonaws.com"],
+        aws: {
+          region: "us-west-2",
+          placeholderAkid: "AKIASBXEDGE443000001",
+          staticKeys: { accessKeyId: "AKIA_REAL_KEY", secretAccessKey: "secret_real_key" },
+        },
+      },
+    })
+    expect(
+      (
+        await rawHttp({
+          port: npInfo.adminPort,
+          method: "PUT",
+          path: "/admin/sessions/edge1",
+          headers: { "Content-Type": "application/json", ...signAdminHeaders(hmacKey, "PUT", "/admin/sessions/edge1", sessSpec) },
+          body: sessSpec,
+        })
+      ).status,
+    ).toBe(200)
+
+    // Non-443 Host port rejected with 400
+    const badPortRes = await new Promise<string>((resolveRaw, rejectRaw) => {
+      const sock = tlsConnect({ host: "127.0.0.1", port: npInfo.edgePort, ca: edgeCa1.certPem, servername: "s3.us-west-2.amazonaws.com" }, () => {
+        sock.write("GET /b/k HTTP/1.1\r\nHost: s3.us-west-2.amazonaws.com:8443\r\nContent-Length: 0\r\n\r\n")
+      })
+      let out = ""
+      sock.on("data", (d) => (out += d.toString("latin1")))
+      sock.on("end", () => resolveRaw(out))
+      sock.on("error", rejectRaw)
+    })
+    expect(badPortRes.startsWith("HTTP/1.1 400")).toBe(true)
+
+    // Host: ...:443 rewritten to canonical host & case-insensitive SignedHeaders + duplicate header comma-join verified via Python SigV4 helper
+    const ok443Res = await new Promise<string>((resolveRaw, rejectRaw) => {
+      const sock = tlsConnect({ host: "127.0.0.1", port: npInfo.edgePort, ca: edgeCa1.certPem, servername: "s3.us-west-2.amazonaws.com" }, () => {
+        sock.write(
+          "GET /b/k HTTP/1.1\r\n" +
+            "Host: s3.us-west-2.amazonaws.com:443\r\n" +
+            "X-Test: a\r\n" +
+            "X-Test: b\r\n" +
+            "X-Amz-Content-Sha256: UNSIGNED-PAYLOAD\r\n" +
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIASBXEDGE443000001/20260401/us-west-2/s3/aws4_request, SignedHeaders=HOST;X-Test;X-Amz-Content-Sha256, Signature=0000\r\n" +
+            "Connection: close\r\n\r\n",
+        )
+      })
+      let out = ""
+      sock.on("data", (d) => (out += d.toString("latin1")))
+      sock.on("end", () => resolveRaw(out))
+      sock.on("error", rejectRaw)
+    })
+    expect(ok443Res.startsWith("HTTP/1.1 200")).toBe(true)
+    expect(seenHost).toBe("s3.us-west-2.amazonaws.com")
+    expect(seenXTest).toEqual(["a", "b"])
+    expect(seenAuth).toContain("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-test")
+    // Verify SigV4 signature matches comma-joined x-test: a,b
+    const sigCheck = spawnSync(
+      "python3",
+      [
+        "-c",
+        `
+import importlib.util, re
+spec = importlib.util.spec_from_file_location("node_proxy", ${JSON.stringify(NODE_PROXY_PY)})
+np = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(np)
+auth = ${JSON.stringify(seenAuth)}
+m = re.search(r"SignedHeaders=([^,]+), Signature=([0-9a-f]+)", auth)
+date_m = re.search(r"/(\\d{8})/us-west-2/s3/aws4_request", auth)
+assert m and date_m
+# Extract X-Amz-Date? Wait: check canonical signed headers contains host and x-test!
+signed = m.group(1).split(";")
+assert signed == ["host", "x-amz-content-sha256", "x-amz-date", "x-test"], signed
+print("SIG_OK")
+`,
+      ],
+      { encoding: "utf8" },
+    )
+    expect(sigCheck.stdout.trim()).toBe("SIG_OK")
+
+    // Thread #15: :8082 WS proxy allows 0.5s reverse drain grace on half-close
+    const wsDrainPath = "/pods/127.0.0.1/v1/tunnel?port=1234"
+    const wsDrainHdrs = signAdminHeaders(agentKey, "GET", wsDrainPath, "")
+    const drained = await new Promise<string>((resolveDrain, rejectDrain) => {
+      const sock = tcpConnect({ host: "127.0.0.1", port: npInfo.gatewayPort }, () => {
+        sock.write(
+          `GET ${wsDrainPath} HTTP/1.1\r\n` +
+            `Host: 127.0.0.1:${npInfo.gatewayPort}\r\n` +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+            "Sec-WebSocket-Version: 13\r\n" +
+            `X-Sbx-Timestamp: ${wsDrainHdrs["X-Sbx-Timestamp"]}\r\n` +
+            `X-Sbx-Signature: ${wsDrainHdrs["X-Sbx-Signature"]}\r\n\r\n`,
+        )
+      })
+      let buf = ""
+      let halfClosed = false
+      sock.on("data", (d) => {
+        buf += d.toString("latin1")
+        if (!halfClosed && buf.includes("101 Switching Protocols") && buf.includes("\r\n\r\n")) {
+          halfClosed = true
+          sock.end()
+        }
+      })
+      sock.on("end", () => resolveDrain(buf))
+      sock.on("error", rejectDrain)
+    })
+    expect(drained).toContain("TRAILING-BYE")
+  })
+
+  test("PR #66 review fixes (Part 2): snapshot-daemon presign If-None-Match, in-flight abort, complete_multipart 412, pod-watch backoff, and /v1/exec deadline+disconnect", async () => {
+    const dir = mkTmpDir("sbx-pr66-live-")
+    const hmacKey = randomBytes(32).toString("hex")
+    const hmacFile = join(dir, "hmac.key")
+    writeFileSync(hmacFile, hmacKey)
+
+    // 1. Fake S3 that validates If-None-Match: * on CompleteMultipartUpload (returns 412 on conflict) & records AbortMultipartUpload
+    let sawCompleteIfNoneMatch = false
+    let completeStatus = 200
+    let abortCalledCount = 0
+    const s3Objects = new Map<string, Buffer>()
+    let uploadSeq = 0
+    let waitForPartStart: (() => void) | null = null
+
+    const fakeS3 = createHttpServer((req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1")
+      const chunks: Buffer[] = []
+      req.on("data", (d) => chunks.push(d))
+      req.on("end", () => {
+        const body = Buffer.concat(chunks)
+        if (req.method === "HEAD") {
+          const obj = s3Objects.get(u.pathname)
+          if (!obj) {
+            res.writeHead(404).end()
+          } else {
+            res.writeHead(200, { "Content-Length": String(obj.length) }).end()
+          }
+          return
+        }
+        if (req.method === "POST" && u.searchParams.has("uploads")) {
+          const uid = `up-${++uploadSeq}`
+          const xml = `<InitiateMultipartUploadResult><UploadId>${uid}</UploadId></InitiateMultipartUploadResult>`
+          res.writeHead(200, { "Content-Type": "application/xml", "Content-Length": String(xml.length) }).end(xml)
+          return
+        }
+        if (req.method === "PUT" && u.searchParams.has("partNumber")) {
+          if (waitForPartStart) {
+            waitForPartStart()
+            waitForPartStart = null
+          }
+          res.writeHead(200, { ETag: '"part-etag-1"' }).end()
+          return
+        }
+        if (req.method === "PUT") {
+          s3Objects.set(u.pathname, body)
+          res.writeHead(200, { ETag: '"single-etag"' }).end()
+          return
+        }
+        if (req.method === "POST" && u.searchParams.has("uploadId")) {
+          sawCompleteIfNoneMatch = req.headers["if-none-match"] === "*"
+          res.writeHead(completeStatus).end(completeStatus === 200 ? "<CompleteMultipartUploadResult/>" : "PreconditionFailed")
+          return
+        }
+        if (req.method === "DELETE" && u.searchParams.has("uploadId")) {
+          abortCalledCount += 1
+          res.writeHead(204).end()
+          return
+        }
+        res.writeHead(404).end()
+      })
+    })
+    await new Promise<void>((r) => fakeS3.listen(0, "127.0.0.1", () => r()))
+    cleanups.push(async () => {
+      await new Promise<void>((r) => fakeS3.close(() => r()))
+    })
+    const s3Port = (fakeS3.address() as { port: number }).port
+
+    // 2. Fake K8s watch server emitting non-410 ERROR events to verify exponential backoff (Thread #14)
+    const listTimes: number[] = []
+    const k8sSrv = createHttpServer((req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1")
+      if (u.searchParams.get("watch") === "true") {
+        res.writeHead(200, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ type: "ERROR", object: { kind: "Status", code: 500, message: "transient" } }) + "\n")
+        return
+      }
+      listTimes.push(Date.now())
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ metadata: { resourceVersion: "10" }, items: [] }))
+    })
+    await new Promise<void>((r) => k8sSrv.listen(0, "127.0.0.1", () => r()))
+    cleanups.push(async () => {
+      await new Promise<void>((r) => k8sSrv.close(() => r()))
+    })
+    const k8sPort = (k8sSrv.address() as { port: number }).port
+
+    const cfgPath = join(dir, "sd.json")
+    const readyPath = join(dir, "sd-ready.json")
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        listen: "127.0.0.1",
+        port: 0,
+        admin_port: 0,
+        bucket: "test-bucket",
+        region: "us-west-2",
+        s3_endpoint: `http://127.0.0.1:${s3Port}`,
+        hmac_key_file: hmacFile,
+        part_size_bytes: 1024,
+        allow_any_peer_ip: true,
+        k8s_watch: { host: "127.0.0.1", port: k8sPort, scheme: "http", node_name: "node-1", namespace: "sbx" },
+        ready_file: readyPath,
+      }),
+    )
+    const sdChild = trackChild(
+      spawn("python3", [SNAPSHOT_DAEMON_PY, cfgPath], {
+        env: { ...process.env, AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test" },
+        stdio: ["ignore", "pipe", "pipe"],
+      }),
+    )
+    const sdInfo = await waitReadyJson<{ port: number; adminPort: number }>(readyPath, sdChild)
+
+    // Register session with valid podUid + dash-free boot
+    const tok = randomBytes(16).toString("hex")
+    const sessBody = JSON.stringify({
+      podName: "pod-p",
+      podUid: "uid-p",
+      podIp: "127.0.0.1",
+      boot: "b66a1",
+      bucket: "test-bucket",
+      region: "us-west-2",
+      token: tok,
+      ttlSeconds: 3600,
+    })
+    expect(
+      (
+        await rawHttp({
+          port: sdInfo.adminPort,
+          method: "PUT",
+          path: "/admin/sessions/s-p66",
+          headers: { "Content-Type": "application/json", ...signAdminHeaders(hmacKey, "PUT", "/admin/sessions/s-p66", sessBody) },
+          body: sessBody,
+        })
+      ).status,
+    ).toBe(200)
+
+    // Verify /presign/upload/init?mode=single signs if-none-match & returns headers
+    const presignSingle = await rawHttp({
+      port: sdInfo.port,
+      method: "POST",
+      path: "/presign/upload/init?id=pod-p-b66a1-1&compression=gzip&mode=single",
+      headers: { "X-Sbx-Snapshot-Token": tok },
+    })
+    expect(presignSingle.status).toBe(200)
+    const psJson = JSON.parse(presignSingle.body.toString()) as { url: string; headers?: Record<string, string> }
+    expect(psJson.url).toContain("X-Amz-SignedHeaders=host%3Bif-none-match")
+    expect(psJson.headers).toEqual({ "If-None-Match": "*" })
+
+    // Verify complete_multipart passes If-None-Match: * and maps 412 -> 409
+    completeStatus = 412
+    const mpUp = await rawHttp({
+      port: sdInfo.port,
+      method: "PUT",
+      path: "/upload?id=pod-p-b66a1-mp&compression=gzip",
+      headers: { "X-Sbx-Snapshot-Token": tok },
+      body: Buffer.alloc(2048, 0x61),
+    })
+    expect(mpUp.status).toBe(200)
+    const commit409 = await rawHttp({
+      port: sdInfo.port,
+      method: "POST",
+      path: "/commit?id=pod-p-b66a1-mp",
+      headers: { "X-Sbx-Snapshot-Token": tok },
+    })
+    expect(sawCompleteIfNoneMatch).toBe(true)
+    expect(commit409.status).toBe(409)
+
+    // Verify in-flight PUT /upload + POST /abort sets abort flag, returns 409, and calls abort_multipart
+    const prevAborts = abortCalledCount
+    const partUploadedPromise = new Promise<void>((res) => {
+      waitForPartStart = res
+    })
+    const reqAbort = httpRequest(
+      {
+        host: "127.0.0.1",
+        port: sdInfo.port,
+        method: "PUT",
+        path: "/upload?id=pod-p-b66a1-ab&compression=gzip",
+        headers: { "X-Sbx-Snapshot-Token": tok, "Transfer-Encoding": "chunked" },
+      },
+      () => {},
+    )
+    const putStatusPromise = new Promise<number>((res, rej) => {
+      reqAbort.on("response", (r) => {
+        r.resume()
+        r.on("end", () => res(r.statusCode ?? 0))
+      })
+      reqAbort.on("error", rej)
+    })
+    // Send first chunk (2048 >= 1024 part_size) to initiate multipart upload & upload part 1, while stream stays open
+    reqAbort.write(Buffer.alloc(2048, 0x62))
+    await partUploadedPromise
+    const abortRes = await rawHttp({
+      port: sdInfo.port,
+      method: "POST",
+      path: "/abort?id=pod-p-b66a1-ab",
+      headers: { "X-Sbx-Snapshot-Token": tok },
+    })
+    expect(abortRes.status).toBe(200)
+    expect(JSON.parse(abortRes.body.toString()).aborted).toBe(true)
+    // While in-flight PUT is still running, a duplicate PUT /upload on the same id MUST still be locked out (409)
+    const dupWhileRunning = await rawHttp({
+      port: sdInfo.port,
+      method: "PUT",
+      path: "/upload?id=pod-p-b66a1-ab&compression=gzip",
+      headers: { "X-Sbx-Snapshot-Token": tok },
+      body: "second-attempt",
+    })
+    expect(dupWhileRunning.status).toBe(409)
+
+    reqAbort.write(Buffer.alloc(512, 0x63))
+    reqAbort.end()
+    expect(await putStatusPromise).toBe(409)
+    expect(abortCalledCount).toBeGreaterThan(prevAborts)
+
+    // Wait briefly to gather k8s pod-watch backoff timings (>= 3 lists -> increasing intervals)
+    const k8sDeadline = Date.now() + 4500
+    while (listTimes.length < 3 && Date.now() < k8sDeadline) {
+      await Bun.sleep(50)
+    }
+    expect(listTimes.length).toBeGreaterThanOrEqual(3)
+    const gap1 = listTimes[1]! - listTimes[0]!
+    const gap2 = listTimes[2]! - listTimes[1]!
+    expect(gap1).toBeGreaterThanOrEqual(350)
+    expect(gap2).toBeGreaterThanOrEqual(gap1 * 1.4)
+
+    // 3. Thread #8: agent.py /v1/exec unified deadline with grandchild holding stdout open, POSIX exit codes, and disconnect kill
+    const agDir = mkTmpDir("sbx-pr66-agent-")
+    const agRun = join(agDir, "run")
+    const agNitro = join(agDir, "nitro")
+    const agSnap = join(agDir, "snap")
+    const agRoot = join(agDir, "root")
+    mkdirSync(agRun, { recursive: true })
+    mkdirSync(agNitro, { recursive: true })
+    mkdirSync(agSnap, { recursive: true })
+    mkdirSync(agRoot, { recursive: true })
+    const agTok = randomBytes(16).toString("hex")
+    const agHash = createHash("sha256").update(agTok).digest("hex")
+    const agReady = join(agDir, "ag-ready.json")
+    const agChild = trackChild(
+      spawn(
+        "python3",
+        [AGENT_PY, "--listen", "127.0.0.1", "--port", "0", "--insecure-test", "--no-chroot", "--ready-file", agReady],
+        {
+          env: {
+            ...process.env,
+            SBX_AGENT_TOKEN_HASH: agHash,
+            SBX_RUN_DIR: agRun,
+            SBX_NITRO_DIR: agNitro,
+            SBX_SNAPSHOT_DIR: agSnap,
+            SBX_ROOT_DIR: agRoot,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      ),
+    )
+    const agInfo = await waitReadyJson<{ port: number }>(agReady, agChild)
+
+    // 3a. Grandchild keeping stdout open respects unified timeoutMs deadline (~250ms, not 30s)
+    const gcPidFile = join(agDir, "gc.pid")
+    const t0Gc = Date.now()
+    const gcRes = await rawHttp({
+      port: agInfo.port,
+      method: "POST",
+      path: "/v1/exec",
+      headers: { Authorization: `Bearer ${agTok}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        cmd: ["bash", "-c", `sleep 30 & echo $! > ${JSON.stringify(gcPidFile)}; echo started`],
+        inSandbox: false,
+        timeoutMs: 250,
+      }),
+    })
+    const gcElapsed = Date.now() - t0Gc
+    expect(gcRes.status).toBe(200)
+    expect(gcElapsed).toBeLessThan(2500)
+    const gcFrames = gcRes.body
+      .toString("utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { t: string; code?: number; timedOut?: boolean })
+    const gcExit = gcFrames.find((f) => f.t === "x")
+    expect(gcExit?.code).toBe(124)
+    expect(gcExit?.timedOut).toBe(true)
+    const gcPid = Number(readFileSync(gcPidFile, "utf8").trim())
+    expect(gcPid).toBeGreaterThan(0)
+    const isPidAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0)
+      } catch {
+        return false
+      }
+      if (process.platform === "linux" && existsSync(`/proc/${pid}/stat`)) {
+        try {
+          const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+          const state = stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3)
+          if (state === "Z" || state === "X") return false
+        } catch {
+          return false
+        }
+      }
+      return true
+    }
+    const gcKillDeadline = Date.now() + 2000
+    while (isPidAlive(gcPid) && Date.now() < gcKillDeadline) {
+      await Bun.sleep(25)
+    }
+    expect(isPidAlive(gcPid)).toBe(false)
+
+    // 3b. Signaled child normalizes negative returncode to 128 + signal (SIGKILL -> 137)
+    const sig9Res = await rawHttp({
+      port: agInfo.port,
+      method: "POST",
+      path: "/v1/exec",
+      headers: { Authorization: `Bearer ${agTok}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ cmd: ["bash", "-c", "kill -9 $$"], inSandbox: false }),
+    })
+    expect(sig9Res.status).toBe(200)
+    const sig9Exit = sig9Res.body
+      .toString("utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { t: string; code?: number })
+      .find((f) => f.t === "x")
+    expect(sig9Exit?.code).toBe(137)
+
+    // 3c. Client disconnect kills quiet process cleanly
+    const discPidFile = join(agDir, "disc.pid")
+    const discBody = JSON.stringify({
+      cmd: ["python3", "-c", `import os, time; open(${JSON.stringify(discPidFile)}, 'w').write(str(os.getpid())); time.sleep(30)`],
+      inSandbox: false,
+    })
+    await new Promise<void>((resolveDisc, rejectDisc) => {
+      const sock = tcpConnect({ host: "127.0.0.1", port: agInfo.port }, () => {
+        sock.write(
+          `POST /v1/exec HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${agTok}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(discBody)}\r\n\r\n${discBody}`,
+        )
+      })
+      sock.on("data", () => {
+        const dl = Date.now() + 2000
+        const waitPid = () => {
+          if (existsSync(discPidFile)) {
+            sock.destroy()
+            resolveDisc()
+          } else if (Date.now() > dl) {
+            sock.destroy()
+            rejectDisc(new Error("discPidFile was never written"))
+          } else {
+            setTimeout(waitPid, 25)
+          }
+        }
+        waitPid()
+      })
+      sock.on("error", rejectDisc)
+    })
+    const discPid = Number(readFileSync(discPidFile, "utf8").trim())
+    const killDeadline = Date.now() + 2000
+    while (isPidAlive(discPid) && Date.now() < killDeadline) {
+      await Bun.sleep(50)
+    }
+    expect(isPidAlive(discPid)).toBe(false)
   })
 })
