@@ -547,7 +547,7 @@ _sbx_decompress() {
   fi
 }
 
-_SBX_TAR_XATTRS=(--xattrs --xattrs-include='*')
+_SBX_TAR_XATTRS=(--xattrs --xattrs-include='*' --xattrs-exclude='security.selinux')
 _SBX_TAR_WARN=(--warning=no-file-changed --warning=no-file-removed)
 case "${OSTYPE:-}" in
   darwin*)
