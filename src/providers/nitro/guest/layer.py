@@ -1,42 +1,64 @@
 """Overlayfs snapshot layer helper for AWS Nitro Sandboxes.
 
 Python 3.12 standard library only. Handles:
-  docker-digest <dir>
-  plan          --disk DIR --meta FILE [--rebase-delta-bytes ...]
-  merge         --disk DIR --dest STAGE [--opaque-xattr trusted.overlay.opaque]
-  restore       --url URL --token-file FILE --disk DIR --restore-json FILE [...]
-  upload        --url URL --token-file FILE --id ID --compression zstd|gzip --part upper|docker [...]
+  docker-digest  <dir>
+  plan           --disk DIR --meta FILE [--rebase-delta-bytes ...]
+  merge          --disk DIR --dest STAGE [--opaque-xattr trusted.overlay.opaque]
+  restore        --url URL --token-file FILE --disk DIR --restore-json FILE [...]
+  restore-direct --disk DIR --direct-json FILE [--root DIR] [--phase sync|async|all] [...]
+  restore-url    --url S3_URL --compression zstd|gzip --target-dir DIR --size-bytes N [...]
+  upload         --url URL --token-file FILE --id ID --compression zstd|gzip --part upper|docker [...]
 """
 
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+import errno
 import hashlib
 import http.client
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
 
 
 STREAM_CHUNK = 262_144
 DEFAULT_PART_SIZE = 16 * 1024 * 1024
-DEFAULT_RANGE_THRESHOLD = 16 * 1024 * 1024
-DEFAULT_RANGE_CHUNK = 16 * 1024 * 1024
-DEFAULT_RANGE_WORKERS = 4
+DEFAULT_RANGE_THRESHOLD = _env_int("SBX_RANGE_THRESHOLD_BYTES", 16 * 1024 * 1024)
+DEFAULT_RANGE_CHUNK = _env_int("SBX_RANGE_CHUNK_BYTES", 8 * 1024 * 1024)
+DEFAULT_RANGE_WORKERS = _env_int("SBX_RANGE_WORKERS", 8)
 DEFAULT_UPLOAD_WORKERS = 6
 DEFAULT_READ_TIMEOUT = 20.0
 DEFAULT_CONNECT_TIMEOUT = 5.0
 DEFAULT_REBASE_DELTA_BYTES = 512 * 1024 * 1024
 DEFAULT_MIN_REBASE_BYTES = 64 * 1024 * 1024
 DEFAULT_REBASE_RATIO = 0.5
+CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)\Z", re.I)
+
+
+class _RangeNotSupportedError(RuntimeError):
+    pass
 
 # Directories whose children are disposable (kept as empty dirs in archives/merges).
 THROWAWAY_DIRS = (
@@ -168,9 +190,12 @@ def _sidecar_json(
     headers["Content-Length"] = str(len(body))
 
     stale_retried = False
-    for attempt in range(3):
-        conn, reused = _HTTP_POOL.acquire(scheme, host, port, timeout)
+    retries = 0
+    last_err: Exception | None = None
+    while True:
+        reused = False
         try:
+            conn, reused = _HTTP_POOL.acquire(scheme, host, port, timeout)
             conn.request(method, target, body=body if body else None, headers=headers)
             resp = conn.getresponse()
             raw = resp.read()
@@ -184,25 +209,32 @@ def _sidecar_json(
                         data = loaded
                 except ValueError:
                     data = {"raw": raw.decode("utf-8", errors="replace")[:250]}
-            if resp.status in (500, 502, 503, 504) and attempt < 2:
-                time.sleep(0.15 * (2**attempt))
+            if resp.status in (500, 502, 503, 504) and retries < 2:
+                retries += 1
+                time.sleep(0.15 * (2 ** (retries - 1)))
                 continue
             return resp.status, data
-        except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError):
+        except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError) as e:
             _HTTP_POOL.drop(scheme, host, port)
             if reused and not stale_retried:
                 stale_retried = True
                 continue
-            if attempt < 2:
-                time.sleep(0.15 * (2**attempt))
+            last_err = e
+            if retries < 2:
+                retries += 1
+                time.sleep(0.15 * (2 ** (retries - 1)))
                 continue
-            raise
-        except (TimeoutError, OSError, http.client.HTTPException):
+            break
+        except (TimeoutError, OSError, http.client.HTTPException) as e:
             _HTTP_POOL.drop(scheme, host, port)
-            if attempt < 2:
-                time.sleep(0.15 * (2**attempt))
+            last_err = e
+            if retries < 2:
+                retries += 1
+                time.sleep(0.15 * (2 ** (retries - 1)))
                 continue
-            raise
+            break
+    if last_err is not None:
+        raise last_err
     raise RuntimeError(f"{method} {target} exhausted retries")
 
 
@@ -432,7 +464,8 @@ def merge_layers(
 
     out_upper = os.path.join(dest, "upper")
     os.makedirs(out_upper, exist_ok=True)
-    dir_times: dict[str, tuple[int, int]] = {}
+    dir_stats: dict[str, os.stat_result] = {}
+    hardlink_map: dict[tuple[int, int], str] = {}
 
     def is_whiteout(src: str, st: os.stat_result) -> bool:
         if stat.S_ISCHR(st.st_mode) and os.major(st.st_rdev) == 0 and os.minor(st.st_rdev) == 0:
@@ -449,6 +482,21 @@ def merge_layers(
             return os.getxattr(src, opaque_xattr, follow_symlinks=False) == b"y"
         except (OSError, AttributeError):
             return False
+
+    def copy_file_or_hardlink(src: str, dst: str, st: os.stat_result) -> None:
+        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+            key = (st.st_dev, st.st_ino)
+            prev_dst = hardlink_map.get(key)
+            if prev_dst is not None:
+                try:
+                    os.link(prev_dst, dst)
+                    return
+                except OSError:
+                    pass
+            _copy_entry(src, dst, st)
+            hardlink_map[key] = dst
+            return
+        _copy_entry(src, dst, st)
 
     def apply_layer_dir(src_dir: str, dst_dir: str, rel_prefix: str) -> None:
         try:
@@ -468,12 +516,18 @@ def merge_layers(
 
             if is_whiteout(src, st):
                 _remove_path(dst)
-                _copy_entry(src, dst, st)
+                try:
+                    _copy_entry(src, dst, st)
+                except FileNotFoundError:
+                    continue
                 continue
 
             if stat.S_ISLNK(st.st_mode):
                 _remove_path(dst)
-                _copy_entry(src, dst, st)
+                try:
+                    _copy_entry(src, dst, st)
+                except FileNotFoundError:
+                    continue
                 continue
 
             if stat.S_ISDIR(st.st_mode):
@@ -487,9 +541,12 @@ def merge_layers(
                     except FileNotFoundError:
                         pass
                 os.makedirs(dst, exist_ok=True)
-                _apply_owner_and_mode(st, dst)
+                try:
+                    os.chmod(dst, 0o755)
+                except OSError:
+                    pass
                 _copy_xattrs(src, dst)
-                dir_times[dst] = (st.st_atime_ns, st.st_mtime_ns)
+                dir_stats[dst] = st
                 if _is_throwaway_tree(rel):
                     # Keep the directory itself with clean empty contents.
                     try:
@@ -502,16 +559,22 @@ def merge_layers(
                 apply_layer_dir(src, dst, rel)
             else:
                 _remove_path(dst)
-                _copy_entry(src, dst, st)
+                try:
+                    copy_file_or_hardlink(src, dst, st)
+                except FileNotFoundError:
+                    continue
 
     for src_upper in sources:
         if os.path.isdir(src_upper):
+            hardlink_map.clear()
             apply_layer_dir(src_upper, out_upper, "")
 
-    for path in sorted(dir_times.keys(), key=len, reverse=True):
+    for path in sorted(dir_stats.keys(), key=len, reverse=True):
         if os.path.isdir(path) and not os.path.islink(path):
+            st = dir_stats[path]
+            _apply_owner_and_mode(st, path)
             try:
-                os.utime(path, ns=dir_times[path])
+                os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
             except OSError:
                 pass
 
@@ -530,6 +593,8 @@ def _decompress_argv(compression: str) -> list[str]:
 
 
 def _clean_owned_dir(owned_dir: str) -> None:
+    if not owned_dir or os.path.abspath(owned_dir) == os.sep:
+        return
     if os.path.isdir(owned_dir):
         with os.scandir(owned_dir) as it:
             for entry in it:
@@ -554,7 +619,39 @@ def _tar_xattr_args() -> list[str]:
     return _TAR_XATTR_ARGS
 
 
-def _start_extract_pipeline(compression: str, target_dir: str) -> tuple[subprocess.Popen[bytes], subprocess.Popen[bytes]]:
+def _drain_stream(stream, buf: bytearray, limit: int = 65536) -> None:
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            rem = limit - len(buf)
+            if rem > 0:
+                buf.extend(chunk[:rem])
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+class _ExtractPipeline:
+    def __init__(self, decomp: subprocess.Popen[bytes], tar_proc: subprocess.Popen[bytes]) -> None:
+        self.decomp = decomp
+        self.tar_proc = tar_proc
+        self.decomp_err = bytearray()
+        self.tar_err = bytearray()
+        self.threads: list[threading.Thread] = []
+        for stream, buf in ((decomp.stderr, self.decomp_err), (tar_proc.stderr, self.tar_err)):
+            if stream is not None:
+                t = threading.Thread(target=_drain_stream, args=(stream, buf), daemon=True, name="sbx-drain")
+                t.start()
+                self.threads.append(t)
+
+
+def _start_extract_pipeline(compression: str, target_dir: str) -> _ExtractPipeline:
     os.makedirs(target_dir, exist_ok=True)
     decomp = subprocess.Popen(
         _decompress_argv(compression),
@@ -571,38 +668,57 @@ def _start_extract_pipeline(compression: str, target_dir: str) -> tuple[subproce
     assert decomp.stdout is not None
     decomp.stdout.close()
     assert decomp.stdin is not None
-    return decomp, tar_proc
+    return _ExtractPipeline(decomp, tar_proc)
 
 
-def _finish_extract_pipeline(
-    label: str,
-    decomp: subprocess.Popen[bytes],
-    tar_proc: subprocess.Popen[bytes],
-) -> None:
-    if decomp.stdin is not None:
+def _finish_extract_pipeline(label: str, pipe: _ExtractPipeline) -> None:
+    if pipe.decomp.stdin is not None:
         try:
-            decomp.stdin.close()
+            pipe.decomp.stdin.close()
         except OSError:
             pass
-    _, tar_err = tar_proc.communicate()
-    decomp_rc = decomp.wait()
-    decomp_err = decomp.stderr.read() if decomp.stderr else b""
+    tar_rc = pipe.tar_proc.wait()
+    decomp_rc = pipe.decomp.wait()
+    for t in pipe.threads:
+        t.join(timeout=2.0)
+    tar_err = bytes(pipe.tar_err)
+    decomp_err = bytes(pipe.decomp_err)
     # gzip exits 2 for a warning: bytes after the stream ("trailing garbage ignored", which macOS's
     # gzip says of what GNU gzip passes over), once tar has read every member. Not a failure.
-    warned_only = decomp_rc == 2 and tar_proc.returncode == 0 and all(
+    warned_only = decomp_rc == 2 and tar_rc == 0 and all(
         b"trailing garbage ignored" in line for line in decomp_err.strip().splitlines()
     ) and bool(decomp_err.strip())
     if decomp_rc != 0 and not warned_only:
         raise RuntimeError(f"decompress ({label}) exit {decomp_rc}: {decomp_err.decode(errors='replace').strip()}")
-    if tar_proc.returncode != 0:
-        raise RuntimeError(f"tar ({label}) exit {tar_proc.returncode}: {tar_err.decode(errors='replace').strip()}")
+    if tar_rc != 0:
+        raise RuntimeError(f"tar ({label}) exit {tar_rc}: {tar_err.decode(errors='replace').strip()}")
 
 
-def _kill_pipeline(decomp: subprocess.Popen[bytes] | None, tar_proc: subprocess.Popen[bytes] | None) -> None:
-    for proc in (tar_proc, decomp):
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait()
+def _kill_pipeline(pipe: _ExtractPipeline | None) -> None:
+    if pipe is None:
+        return
+    if pipe.decomp.stdin is not None:
+        try:
+            pipe.decomp.stdin.close()
+        except OSError:
+            pass
+    for proc in (pipe.tar_proc, pipe.decomp):
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait()
+            except OSError:
+                pass
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+    for t in pipe.threads:
+        t.join(timeout=1.0)
 
 
 def _stream_url_to_tar(
@@ -624,10 +740,10 @@ def _stream_url_to_tar(
     t0 = time.monotonic()
     sent = 0
     expected_len: int | None = None
+    initial_etag = ""
     retries = 0
     ttfb_ms = -1
-    decomp: subprocess.Popen[bytes] | None = None
-    tar_proc: subprocess.Popen[bytes] | None = None
+    pipe: _ExtractPipeline | None = None
 
     try:
         while True:
@@ -652,10 +768,21 @@ def _stream_url_to_tar(
                     err_body = resp.read().decode("utf-8", errors="replace")[:300]
                     raise HttpStatusError(resp.status, f"GET {label} (resume {sent}) returned HTTP {resp.status}: {err_body}")
 
+                resp_etag = (resp.getheader("ETag") or "").strip()
+                if sent == 0:
+                    initial_etag = resp_etag
+                elif initial_etag and resp_etag and resp_etag != initial_etag:
+                    raise RuntimeError(f"GET {label} ETag changed during resume")
+
+                if sent > 0 and resp.status == 206:
+                    cr = (resp.getheader("Content-Range") or "").strip()
+                    if cr and not cr.lower().startswith(f"bytes {sent}-"):
+                        raise RuntimeError(f"GET {label} (resume {sent}) unexpected Content-Range: {cr}")
+
                 if ttfb_ms < 0:
                     ttfb_ms = int((time.monotonic() - t0) * 1000)
 
-                if decomp is None:
+                if pipe is None:
                     effective_comp = (resp.getheader("X-Sbx-Compression") or compression or "zstd").strip()
                     if expected_len is None:
                         cl = resp.getheader("Content-Length")
@@ -664,10 +791,11 @@ def _stream_url_to_tar(
                                 expected_len = int(cl)
                             except ValueError:
                                 expected_len = None
-                    decomp, tar_proc = _start_extract_pipeline(effective_comp, target_dir)
+                    pipe = _start_extract_pipeline(effective_comp, target_dir)
 
                 skip = sent if (sent > 0 and resp.status == 200) else 0
-                assert decomp is not None and decomp.stdin is not None
+                assert pipe.decomp.stdin is not None
+                pipe_broken = False
                 while True:
                     chunk = resp.read(STREAM_CHUNK)
                     if not chunk:
@@ -679,18 +807,18 @@ def _stream_url_to_tar(
                         chunk = chunk[skip:]
                         skip = 0
                     try:
-                        decomp.stdin.write(chunk)
+                        pipe.decomp.stdin.write(chunk)
                     except BrokenPipeError:
+                        pipe_broken = True
                         break
                     sent += len(chunk)
 
-                if expected_len is not None and sent < expected_len:
+                if not pipe_broken and expected_len is not None and sent < expected_len:
                     raise TimeoutError(f"truncated stream {sent}/{expected_len}")
 
                 dl_ms = int((time.monotonic() - t0) * 1000)
-                _finish_extract_pipeline(label, decomp, tar_proc)
-                decomp = None
-                tar_proc = None
+                _finish_extract_pipeline(label, pipe)
+                pipe = None
                 return sent, retries, max(0, ttfb_ms), dl_ms
             except HttpStatusError as e:
                 if e.status in (500, 502, 503, 504) and retries < max_retries and (sent == 0 or e.status != 500):
@@ -716,7 +844,7 @@ def _stream_url_to_tar(
                     except Exception:
                         pass
     finally:
-        _kill_pipeline(decomp, tar_proc)
+        _kill_pipeline(pipe)
 
 
 def _fetch_url_range(
@@ -727,15 +855,19 @@ def _fetch_url_range(
     connect_timeout: float,
     read_timeout: float,
     total_size: int,
-) -> tuple[bytes, int, bool]:
-    """Fetch byte range [start, end] from presigned URL. Returns `(data, retries, is_full_body)`."""
+    cancel_event: threading.Event | None = None,
+    expected_etag: str = "",
+) -> tuple[bytes, int, bool, str]:
+    """Fetch byte range [start, end] from presigned URL. Returns `(data, retries, is_full_body, etag)`."""
     scheme, host, port, _netloc, target = _url_parts(url)
     expected = end - start + 1
     last_err: Exception | None = None
     stale_retried = False
     retries = 0
 
-    for _attempt in range(4):
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError(f"range {start}-{end} cancelled")
         reused = False
         try:
             conn, reused = _HTTP_POOL.acquire(scheme, host, port, min(connect_timeout, read_timeout))
@@ -746,50 +878,91 @@ def _fetch_url_range(
                 except OSError:
                     pass
             resp = conn.getresponse()
-            if resp.status not in (200, 206):
+            if resp.status == 200:
+                if start > 0 or total_size <= 0 or total_size > expected:
+                    _HTTP_POOL.drop(scheme, host, port)
+                    raise _RangeNotSupportedError(f"range {start}-{end} returned HTTP 200 (Range ignored)")
+            elif resp.status == 206:
+                cr = (resp.getheader("Content-Range") or "").strip()
+                m = CONTENT_RANGE_RE.match(cr)
+                if not m:
+                    _HTTP_POOL.drop(scheme, host, port)
+                    raise RuntimeError(f"range {start}-{end} missing/invalid Content-Range: {cr!r}")
+                cr_start, cr_end, cr_total = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                if cr_start != start or cr_end != end or (total_size > 0 and cr_total != total_size):
+                    _HTTP_POOL.drop(scheme, host, port)
+                    raise RuntimeError(f"range {start}-{end} unexpected Content-Range: {cr}")
+            else:
                 err_body = resp.read().decode("utf-8", errors="replace")[:250]
                 if resp.will_close:
                     _HTTP_POOL.drop(scheme, host, port)
                 if resp.status in (500, 502, 503, 504) and retries < 3:
                     retries += 1
-                    time.sleep(0.2 * (2 ** (retries - 1)))
+                    backoff = 0.2 * (2 ** (retries - 1))
+                    if cancel_event is not None:
+                        if cancel_event.wait(backoff):
+                            raise RuntimeError(f"range {start}-{end} cancelled")
+                    else:
+                        time.sleep(backoff)
                     continue
                 raise HttpStatusError(resp.status, f"range {start}-{end} returned HTTP {resp.status}: {err_body}")
 
-            chunks: list[bytes] = []
+            resp_etag = (resp.getheader("ETag") or "").strip()
+            if expected_etag and resp_etag and resp_etag != expected_etag:
+                _HTTP_POOL.drop(scheme, host, port)
+                raise RuntimeError(f"range {start}-{end} ETag changed across ranges")
+
+            buf = bytearray()
             while True:
-                chunk = resp.read(STREAM_CHUNK)
+                if cancel_event is not None and cancel_event.is_set():
+                    _HTTP_POOL.drop(scheme, host, port)
+                    raise RuntimeError(f"range {start}-{end} cancelled")
+                chunk = resp.read(min(STREAM_CHUNK, expected - len(buf) + 1))
                 if not chunk:
                     break
-                chunks.append(chunk)
+                if len(buf) + len(chunk) > expected:
+                    _HTTP_POOL.drop(scheme, host, port)
+                    raise RuntimeError(f"oversized range {start}-{end}: > {expected}")
+                buf.extend(chunk)
             if resp.will_close:
                 _HTTP_POOL.drop(scheme, host, port)
-            data = b"".join(chunks)
+            data = bytes(buf)
 
             if resp.status == 200 and start == 0 and total_size > 0 and len(data) == total_size:
-                return data, retries, True
+                return data, retries, True, resp_etag
             if len(data) != expected:
                 raise TimeoutError(f"short range {start}-{end}: got {len(data)} bytes, expected {expected}")
-            return data, retries, False
+            return data, retries, False, resp_etag
         except HttpStatusError:
             raise
         except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError) as e:
             _HTTP_POOL.drop(scheme, host, port)
             if reused and not stale_retried:
                 stale_retried = True
+                last_err = e
                 continue
             last_err = e
-            if retries < 3:
+            if retries < 3 and (cancel_event is None or not cancel_event.is_set()):
                 retries += 1
-                time.sleep(0.2 * (2 ** (retries - 1)))
+                backoff = 0.2 * (2 ** (retries - 1))
+                if cancel_event is not None:
+                    if cancel_event.wait(backoff):
+                        break
+                else:
+                    time.sleep(backoff)
                 continue
             break
         except (TimeoutError, OSError, http.client.HTTPException) as e:
             _HTTP_POOL.drop(scheme, host, port)
             last_err = e
-            if retries < 3:
+            if retries < 3 and (cancel_event is None or not cancel_event.is_set()):
                 retries += 1
-                time.sleep(0.2 * (2 ** (retries - 1)))
+                backoff = 0.2 * (2 ** (retries - 1))
+                if cancel_event is not None:
+                    if cancel_event.wait(backoff):
+                        break
+                else:
+                    time.sleep(backoff)
                 continue
             break
     raise RuntimeError(f"range {start}-{end} failed after retries: {last_err}")
@@ -807,63 +980,26 @@ def _restore_url_ranged(
     read_timeout: float,
     label: str,
 ) -> tuple[int, int, int, int, int]:
-    """Download `url` via parallel Range requests and extract. Returns `(bytes, chunks, retries, ttfb_ms, dl_ms)`."""
+    """Download `url` via parallel Range requests and extract. Returns `(bytes, chunks, retries, ttfb_ms, dl_ms)`.
+
+    Launches chunks 0..window concurrently from startup so chunk 0 overlaps with subsequent chunks.
+    """
     t0 = time.monotonic()
     ranges = [
         (start, min(start + chunk_bytes - 1, size_bytes - 1))
         for start in range(0, size_bytes, chunk_bytes)
     ]
-    decomp: subprocess.Popen[bytes] | None = None
-    tar_proc: subprocess.Popen[bytes] | None = None
+    pipe: _ExtractPipeline | None = None
     total_retries = 0
-    window = max(workers + 2, 2)
+    max_workers = max(1, min(workers, len(ranges)))
+    window = max(max_workers + 2, 2)
+    cancel_event = threading.Event()
 
     try:
-        # Fetch chunk 0 first so TTFB is accurate and early errors don't touch target_dir.
-        c0_start, c0_end = ranges[0]
-        data0, r0, is_full = _fetch_url_range(
-            url,
-            c0_start,
-            c0_end,
-            connect_timeout=connect_timeout,
-            read_timeout=read_timeout,
-            total_size=size_bytes,
-        )
-        total_retries += r0
-        ttfb_ms = int((time.monotonic() - t0) * 1000)
-        decomp, tar_proc = _start_extract_pipeline(compression, target_dir)
-        assert decomp.stdin is not None
-        try:
-            decomp.stdin.write(data0)
-        except BrokenPipeError:
-            pass
-
-        if is_full or len(ranges) == 1:
-            dl_ms = int((time.monotonic() - t0) * 1000)
-            _finish_extract_pipeline(label, decomp, tar_proc)
-            decomp = None
-            tar_proc = None
-            return len(data0), 1, total_retries, ttfb_ms, dl_ms
-
-        with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="s3-range") as pool:
-            futures: dict[int, Future[tuple[bytes, int, bool]]] = {}
-            next_submit = 1
-            while next_submit < len(ranges) and len(futures) < window:
-                s, e = ranges[next_submit]
-                futures[next_submit] = pool.submit(
-                    _fetch_url_range,
-                    url,
-                    s,
-                    e,
-                    connect_timeout=connect_timeout,
-                    read_timeout=read_timeout,
-                    total_size=size_bytes,
-                )
-                next_submit += 1
-
-            for idx in range(1, len(ranges)):
-                chunk_data, r_cnt, _ = futures.pop(idx).result()
-                total_retries += r_cnt
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="s3-range") as pool:
+            futures: dict[int, Future[tuple[bytes, int, bool, str]]] = {}
+            next_submit = 0
+            try:
                 while next_submit < len(ranges) and len(futures) < window:
                     s, e = ranges[next_submit]
                     futures[next_submit] = pool.submit(
@@ -874,20 +1010,85 @@ def _restore_url_ranged(
                         connect_timeout=connect_timeout,
                         read_timeout=read_timeout,
                         total_size=size_bytes,
+                        cancel_event=cancel_event,
                     )
                     next_submit += 1
+
+                # Wait for chunk 0 first so TTFB is accurate and early errors don't touch target_dir.
+                data0, r0, is_full, etag0 = futures.pop(0).result()
+                total_retries += r0
+                ttfb_ms = int((time.monotonic() - t0) * 1000)
+                pipe = _start_extract_pipeline(compression, target_dir)
+                assert pipe.decomp.stdin is not None
+                pipe_broken = False
                 try:
-                    decomp.stdin.write(chunk_data)
+                    pipe.decomp.stdin.write(data0)
                 except BrokenPipeError:
-                    pass
+                    pipe_broken = True
+
+                if is_full or len(ranges) == 1 or pipe_broken:
+                    cancel_event.set()
+                    for fut in futures.values():
+                        fut.cancel()
+                    dl_ms = int((time.monotonic() - t0) * 1000)
+                    _finish_extract_pipeline(label, pipe)
+                    pipe = None
+                    return len(data0), 1, total_retries, ttfb_ms, dl_ms
+
+                while next_submit < len(ranges) and len(futures) < window:
+                    s, e = ranges[next_submit]
+                    futures[next_submit] = pool.submit(
+                        _fetch_url_range,
+                        url,
+                        s,
+                        e,
+                        connect_timeout=connect_timeout,
+                        read_timeout=read_timeout,
+                        total_size=size_bytes,
+                        cancel_event=cancel_event,
+                        expected_etag=etag0,
+                    )
+                    next_submit += 1
+
+                for idx in range(1, len(ranges)):
+                    chunk_data, r_cnt, _, chunk_etag = futures.pop(idx).result()
+                    total_retries += r_cnt
+                    if etag0 and chunk_etag and chunk_etag != etag0:
+                        raise RuntimeError("origin ETag changed across ranges")
+                    while next_submit < len(ranges) and len(futures) < window:
+                        s, e = ranges[next_submit]
+                        futures[next_submit] = pool.submit(
+                            _fetch_url_range,
+                            url,
+                            s,
+                            e,
+                            connect_timeout=connect_timeout,
+                            read_timeout=read_timeout,
+                            total_size=size_bytes,
+                            cancel_event=cancel_event,
+                            expected_etag=etag0,
+                        )
+                        next_submit += 1
+                    try:
+                        pipe.decomp.stdin.write(chunk_data)
+                    except BrokenPipeError:
+                        cancel_event.set()
+                        for fut in futures.values():
+                            fut.cancel()
+                        break
+            except BaseException:
+                cancel_event.set()
+                for fut in futures.values():
+                    fut.cancel()
+                raise
 
         dl_ms = int((time.monotonic() - t0) * 1000)
-        _finish_extract_pipeline(label, decomp, tar_proc)
-        decomp = None
-        tar_proc = None
+        _finish_extract_pipeline(label, pipe)
+        pipe = None
         return size_bytes, len(ranges), total_retries, ttfb_ms, dl_ms
     finally:
-        _kill_pipeline(decomp, tar_proc)
+        cancel_event.set()
+        _kill_pipeline(pipe)
 
 
 def _trigger_cache_warm(warm_url: str, s3_url: str) -> None:
@@ -994,6 +1195,10 @@ def _restore_one(
 
     # Step B: Direct presigned S3 (ranged when large, single GET otherwise).
     if s3_url:
+        warm_thread: threading.Thread | None = None
+        if cache_missed and cache_warm_url:
+            warm_thread = threading.Thread(target=_trigger_cache_warm, args=(cache_warm_url, s3_url), daemon=True)
+            warm_thread.start()
         t_dl_start = time.monotonic()
         try:
             if size_bytes > range_threshold and range_chunk > 0:
@@ -1038,8 +1243,6 @@ def _restore_one(
                 extract_ms=extract_ms,
                 total_ms=total_ms,
             )
-            if cache_missed and cache_warm_url:
-                _trigger_cache_warm(cache_warm_url, s3_url)
             return
         except HttpStatusError as e:
             _clean_owned_dir(owned_dir)
@@ -1047,6 +1250,9 @@ def _restore_one(
                 raise RuntimeError(f"S3 restore ({part}) returned HTTP 404") from e
         except Exception:
             _clean_owned_dir(owned_dir)
+        finally:
+            if warm_thread is not None:
+                warm_thread.join(timeout=1.5)
 
     # Step C: Proxy fallback via snapshot sidecar.
     t_proxy = time.monotonic()
@@ -1151,6 +1357,538 @@ def restore_layers(
                     shutil.move(legacy_docker, dest_docker)
 
 
+def _build_pull_through_url(cache_url: str, s3_url: str, cache_warm_url: str = "") -> str:
+    """Append signed pull-through `origin` params to `cache_url` using `cache_warm_url`'s HMAC if present."""
+    if not cache_url or not s3_url:
+        return ""
+    sep = "&" if "?" in cache_url else "?"
+    params: list[tuple[str, str]] = [("origin", s3_url)]
+    if cache_warm_url:
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(cache_warm_url).query, keep_blank_values=True)
+        w_exp = (qs.get("exp") or [""])[0]
+        w_sig = (qs.get("sig") or [""])[0]
+        if w_exp and w_sig:
+            params.append(("origin_exp", w_exp))
+            params.append(("origin_sig", w_sig))
+    return f"{cache_url}{sep}{urllib.parse.urlencode(params)}"
+
+
+def _open_or_mkdir_nofollow(parent_fd: int, name: str, mode: int = 0o755) -> int:
+    if not name or name in (".", "..") or "/" in name or "\x00" in name:
+        raise ValueError(f"unsafe path component: {name!r}")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(name, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        try:
+            os.mkdir(name, mode & 0o777, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+        return os.open(name, flags, dir_fd=parent_fd)
+
+
+def _copy_file_to_dirfd(src_path: str, src_st: os.stat_result, dst_fd: int, name: str) -> None:
+    tmp_name = f".sbx-tmp-{uuid.uuid4().hex}"
+    mode = stat.S_IMODE(src_st.st_mode)
+    out_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    src_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    out_fd = os.open(tmp_name, out_flags, mode, dir_fd=dst_fd)
+    try:
+        src_fd = os.open(src_path, src_flags)
+        try:
+            total = src_st.st_size
+            copied = 0
+            if hasattr(os, "copy_file_range") and total > 0:
+                while copied < total:
+                    try:
+                        n = os.copy_file_range(src_fd, out_fd, min(4 * 1024 * 1024, total - copied))
+                    except OSError as e:
+                        if copied == 0 and e.errno in (errno.EXDEV, errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+                            break
+                        raise
+                    if n <= 0:
+                        break
+                    copied += n
+            if copied < total:
+                while True:
+                    chunk = os.read(src_fd, STREAM_CHUNK)
+                    if not chunk:
+                        break
+                    view = memoryview(chunk)
+                    pos = 0
+                    while pos < len(view):
+                        w = os.write(out_fd, view[pos:])
+                        if w <= 0:
+                            raise OSError("short write during merge copy")
+                        pos += w
+        finally:
+            os.close(src_fd)
+        os.fchmod(out_fd, mode)
+        try:
+            os.fchown(out_fd, src_st.st_uid, src_st.st_gid)
+        except OSError:
+            pass
+        try:
+            os.utime(out_fd, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
+        except OSError:
+            pass
+        os.close(out_fd)
+        out_fd = -1
+        os.replace(tmp_name, name, src_dir_fd=dst_fd, dst_dir_fd=dst_fd)
+    except BaseException:
+        if out_fd >= 0:
+            try:
+                os.close(out_fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name, dir_fd=dst_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _merge_dirfd_recursive(src_dir: str, dst_fd: int) -> None:
+    with os.scandir(src_dir) as it:
+        entries = sorted(it, key=lambda e: e.name)
+    for entry in entries:
+        if entry.name in (".", ".."):
+            continue
+        st = entry.stat(follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode):
+            target_link = os.readlink(entry.path)
+            tmp_sym = f".sbx-sym-{uuid.uuid4().hex}"
+            os.symlink(target_link, tmp_sym, dir_fd=dst_fd)
+            try:
+                try:
+                    os.chown(tmp_sym, st.st_uid, st.st_gid, dir_fd=dst_fd, follow_symlinks=False)
+                except OSError:
+                    pass
+                os.replace(tmp_sym, entry.name, src_dir_fd=dst_fd, dst_dir_fd=dst_fd)
+            except BaseException:
+                try:
+                    os.unlink(tmp_sym, dir_fd=dst_fd)
+                except OSError:
+                    pass
+                raise
+        elif stat.S_ISDIR(st.st_mode):
+            sub_fd = _open_or_mkdir_nofollow(dst_fd, entry.name, stat.S_IMODE(st.st_mode) or 0o755)
+            try:
+                _merge_dirfd_recursive(entry.path, sub_fd)
+                try:
+                    os.fchmod(sub_fd, stat.S_IMODE(st.st_mode))
+                    os.fchown(sub_fd, st.st_uid, st.st_gid)
+                except OSError:
+                    pass
+            finally:
+                os.close(sub_fd)
+        elif stat.S_ISREG(st.st_mode):
+            _copy_file_to_dirfd(entry.path, st, dst_fd, entry.name)
+
+
+def merge_staged_into_root(stage_dir: str, root_dir: str, raw_target: str = "/") -> None:
+    """Safely merge staged overlay tree into `root_dir/raw_target` via dir_fd with O_NOFOLLOW | O_DIRECTORY."""
+    root_real = os.path.realpath(root_dir)
+    clean = (raw_target or "").strip()
+    if clean in ("/", "."):
+        clean = ""
+    segs: list[str] = []
+    if clean:
+        for seg in clean.lstrip("/").split("/"):
+            if not seg or seg == ".":
+                continue
+            if seg == ".." or "\x00" in seg:
+                raise ValueError(f"targetDir escapes root: {raw_target}")
+            segs.append(seg)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    cur_fd = os.open(root_real, dir_flags)
+    try:
+        for seg in segs:
+            nxt_fd = _open_or_mkdir_nofollow(cur_fd, seg, 0o755)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        _merge_dirfd_recursive(stage_dir, cur_fd)
+    finally:
+        os.close(cur_fd)
+
+
+def _resolve_target_dir(base_dir: str, raw_target: str) -> str:
+    """Safely resolve a layer targetDir inside `base_dir` (preventing traversal & symlink escape)."""
+    base_real = os.path.realpath(base_dir)
+    clean = (raw_target or "").strip()
+    if not clean or clean in ("/", "."):
+        return base_real
+    rel = clean.lstrip("/")
+    joined_abs = os.path.abspath(os.path.join(base_real, rel))
+    if joined_abs != base_real and not joined_abs.startswith(base_real + os.sep):
+        raise ValueError(f"targetDir escapes root: {raw_target}")
+    joined_real = os.path.realpath(joined_abs)
+    if joined_real != base_real and not joined_real.startswith(base_real + os.sep):
+        raise ValueError(f"targetDir escapes root via symlink: {raw_target}")
+    return joined_real
+
+
+def restore_direct_url(
+    s3_url: str,
+    compression: str,
+    target_dir: str,
+    *,
+    part: str = "base",
+    owned_dir: str = "",
+    size_bytes: int = 0,
+    cache_warm_url: str = "",
+    range_threshold: int = DEFAULT_RANGE_THRESHOLD,
+    range_chunk: int = DEFAULT_RANGE_CHUNK,
+    range_workers: int = DEFAULT_RANGE_WORKERS,
+    read_timeout: float = DEFAULT_READ_TIMEOUT,
+) -> None:
+    """Restore a single archive directly from a presigned S3 URL (zero snapshot sidecar)."""
+    os.makedirs(target_dir, exist_ok=True)
+    warm_thread: threading.Thread | None = None
+    if cache_warm_url:
+        warm_thread = threading.Thread(target=_trigger_cache_warm, args=(cache_warm_url, s3_url), daemon=True)
+        warm_thread.start()
+
+    t_total = time.monotonic()
+    try:
+        if size_bytes > range_threshold and range_chunk > 0:
+            try:
+                b_cnt, c_cnt, r_cnt, ttfb_ms, dl_ms = _restore_url_ranged(
+                    s3_url,
+                    size_bytes,
+                    compression,
+                    target_dir,
+                    chunk_bytes=range_chunk,
+                    workers=range_workers,
+                    connect_timeout=DEFAULT_CONNECT_TIMEOUT,
+                    read_timeout=read_timeout,
+                    label=f"s3:{part}",
+                )
+                mode = "direct_range"
+            except _RangeNotSupportedError:
+                if owned_dir:
+                    _clean_owned_dir(owned_dir)
+                b_cnt, r_cnt, ttfb_ms, dl_ms = _stream_url_to_tar(
+                    s3_url,
+                    compression,
+                    target_dir,
+                    connect_timeout=DEFAULT_CONNECT_TIMEOUT,
+                    read_timeout=read_timeout,
+                    max_retries=3,
+                    label=f"s3:{part}",
+                )
+                c_cnt = 1
+                mode = "direct_single"
+        else:
+            b_cnt, r_cnt, ttfb_ms, dl_ms = _stream_url_to_tar(
+                s3_url,
+                compression,
+                target_dir,
+                connect_timeout=DEFAULT_CONNECT_TIMEOUT,
+                read_timeout=read_timeout,
+                max_retries=3,
+                label=f"s3:{part}",
+            )
+            c_cnt = 1
+            mode = "direct_single"
+
+        total_ms = int((time.monotonic() - t_total) * 1000)
+        extract_ms = max(0, total_ms - dl_ms)
+        _timing(
+            phase="restore_part",
+            part=part,
+            mode=mode,
+            comp=compression,
+            bytes=b_cnt,
+            chunks=c_cnt,
+            retries=r_cnt,
+            s3_ttfb_ms=ttfb_ms,
+            download_ms=dl_ms,
+            extract_ms=extract_ms,
+            total_ms=total_ms,
+        )
+    except Exception:
+        if owned_dir:
+            _clean_owned_dir(owned_dir)
+        raise
+    finally:
+        if warm_thread is not None:
+            warm_thread.join(timeout=1.5)
+
+
+def _normalize_direct_layers(spec: dict, disk: str, root: str | None) -> list[dict[str, object]]:
+    """Normalize legacy `{base, delta, docker}` and generalized `layers: [...]` into a deduped list."""
+    out: list[dict[str, object]] = []
+    seen_names: set[str] = set()
+    pull_through = bool(spec.get("pullThrough", False))
+    disk_real = os.path.realpath(disk)
+
+    raw_layers = spec.get("layers")
+    if raw_layers is not None:
+        if not isinstance(raw_layers, list):
+            raise ValueError("direct-restore layers must be a list")
+        for idx, entry in enumerate(raw_layers):
+            if not isinstance(entry, dict):
+                raise ValueError(f"direct-restore layer[{idx}] must be an object")
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                raise ValueError(f"direct-restore layer[{idx}] missing name")
+            if name in seen_names:
+                raise ValueError(f"duplicate direct-restore layer name: {name}")
+            phase = str(entry.get("phase") or "sync").strip().lower()
+            if phase not in ("sync", "async"):
+                raise ValueError(f"direct-restore layer {name!r} has invalid phase: {phase!r}")
+            comp = str(entry.get("compression") or "zstd").strip()
+            if comp not in ("zstd", "gzip"):
+                raise ValueError(f"direct-restore layer {name!r} has unsupported compression: {comp!r}")
+            cache_url = str(entry.get("cacheUrl") or "")
+            s3_url = str(entry.get("s3Url") or "")
+            warm_url = str(entry.get("cacheWarmUrl") or "")
+            if not cache_url and not s3_url:
+                raise ValueError(f"direct-restore layer {name!r} missing cacheUrl and s3Url")
+            raw_target = str(entry.get("targetDir") or "")
+            if phase == "async":
+                target_dir = _resolve_target_dir(root or disk, raw_target)
+                # Never wipe a live mounted root or pre-existing overlay target on retry.
+                owned_dir = ""
+            else:
+                if raw_target:
+                    target_dir = _resolve_target_dir(disk, raw_target)
+                elif name == "base":
+                    target_dir = os.path.join(disk, "base")
+                else:
+                    target_dir = disk
+                if os.path.realpath(target_dir) == disk_real and name not in ("delta", "docker"):
+                    owned_dir = ""
+                elif name == "base":
+                    owned_dir = target_dir
+                elif name == "delta":
+                    owned_dir = os.path.join(disk, "upper")
+                elif name == "docker":
+                    owned_dir = os.path.join(disk, "docker")
+                else:
+                    owned_dir = target_dir if os.path.realpath(target_dir) != disk_real else ""
+            seen_names.add(name)
+            out.append(
+                {
+                    "name": name,
+                    "phase": phase,
+                    "target_dir": target_dir,
+                    "owned_dir": owned_dir,
+                    "raw_target": raw_target,
+                    "root_dir": root or disk,
+                    "disk_dir": disk,
+                    "cache_url": cache_url,
+                    "s3_url": s3_url,
+                    "cache_warm_url": warm_url,
+                    "compression": comp,
+                    "size_bytes": int(entry.get("sizeBytes") or 0),
+                    "pull_through": bool(entry.get("pullThrough", pull_through)),
+                }
+            )
+
+    for legacy_name in ("base", "delta", "docker"):
+        if legacy_name in seen_names:
+            continue
+        entry = spec.get(legacy_name)
+        if not isinstance(entry, dict):
+            continue
+        cache_url = str(entry.get("cacheUrl") or "")
+        s3_url = str(entry.get("s3Url") or "")
+        if not cache_url and not s3_url:
+            continue
+        comp = str(entry.get("compression") or "zstd").strip()
+        target_dir = os.path.join(disk, "base") if legacy_name == "base" else disk
+        owned_dir = (
+            os.path.join(disk, "base")
+            if legacy_name == "base"
+            else os.path.join(disk, "docker")
+            if legacy_name == "docker"
+            else os.path.join(disk, "upper")
+        )
+        seen_names.add(legacy_name)
+        out.append(
+            {
+                "name": legacy_name,
+                "phase": "sync",
+                "target_dir": target_dir,
+                "owned_dir": owned_dir,
+                "cache_url": cache_url,
+                "s3_url": s3_url,
+                "cache_warm_url": str(entry.get("cacheWarmUrl") or ""),
+                "compression": comp,
+                "size_bytes": int(entry.get("sizeBytes") or 0),
+                "pull_through": pull_through,
+            }
+        )
+    return out
+
+
+def _restore_direct_layer(
+    layer: dict[str, object],
+    *,
+    range_threshold: int,
+    range_chunk: int,
+    range_workers: int,
+    read_timeout: float,
+) -> None:
+    name = str(layer["name"])
+    comp = str(layer["compression"])
+    target_dir = str(layer["target_dir"])
+    owned_dir = str(layer["owned_dir"])
+    cache_url = str(layer["cache_url"])
+    s3_url = str(layer["s3_url"])
+    warm_url = str(layer["cache_warm_url"])
+    size_bytes = int(layer["size_bytes"])  # type: ignore[arg-type]
+    pull_through = bool(layer["pull_through"])
+    is_async = str(layer.get("phase") or "sync") == "async"
+
+    stage_dir = ""
+    extract_dir = target_dir
+    clean_dir = owned_dir
+    if is_async:
+        disk_dir = str(layer.get("disk_dir") or "")
+        stage_parent: str | None = None
+        if disk_dir and os.path.isdir(disk_dir) and os.access(disk_dir, os.W_OK):
+            stage_parent = os.path.join(disk_dir, ".sbx-stage")
+            os.makedirs(stage_parent, mode=0o700, exist_ok=True)
+        stage_dir = tempfile.mkdtemp(prefix="sbx-async-stage-", dir=stage_parent)
+        os.chmod(stage_dir, 0o700)
+        extract_dir = stage_dir
+        clean_dir = stage_dir
+    else:
+        os.makedirs(extract_dir, exist_ok=True)
+
+    t_total = time.monotonic()
+
+    try:
+        # Step A: Pull-through or direct blob-cache attempt (no sidecar required).
+        tried_pull_through = False
+        restored_via_cache = False
+        if cache_url:
+            fetch_url = cache_url
+            mode_label = "cache"
+            if pull_through and s3_url:
+                fetch_url = _build_pull_through_url(cache_url, s3_url, warm_url)
+                mode_label = "pull_through"
+                tried_pull_through = True
+            step_read_timeout = max(read_timeout, 180.0) if mode_label == "pull_through" else read_timeout
+            try:
+                b_cnt, r_cnt, ttfb_ms, dl_ms = _stream_url_to_tar(
+                    fetch_url,
+                    comp,
+                    extract_dir,
+                    connect_timeout=0.5,
+                    read_timeout=step_read_timeout,
+                    max_retries=0,
+                    label=f"{mode_label}:{name}",
+                )
+                total_ms = int((time.monotonic() - t_total) * 1000)
+                extract_ms = max(0, total_ms - dl_ms)
+                _timing(
+                    phase="restore_part",
+                    part=name,
+                    mode=mode_label,
+                    comp=comp,
+                    bytes=b_cnt,
+                    chunks=1,
+                    retries=r_cnt,
+                    s3_ttfb_ms=ttfb_ms,
+                    download_ms=dl_ms,
+                    extract_ms=extract_ms,
+                    total_ms=total_ms,
+                )
+                restored_via_cache = True
+            except Exception:
+                if clean_dir:
+                    _clean_owned_dir(clean_dir)
+                if not s3_url:
+                    raise
+
+        if not restored_via_cache:
+            # Step B: Direct presigned S3 (parallel ranged for large blobs, single stream otherwise).
+            if not s3_url:
+                raise RuntimeError(f"direct restore ({name}) has no cacheUrl or s3Url")
+
+            restore_direct_url(
+                s3_url,
+                comp,
+                extract_dir,
+                part=name,
+                owned_dir=clean_dir,
+                size_bytes=size_bytes,
+                cache_warm_url="" if tried_pull_through else warm_url,
+                range_threshold=range_threshold,
+                range_chunk=range_chunk,
+                range_workers=range_workers,
+                read_timeout=read_timeout,
+            )
+
+        if is_async:
+            merge_staged_into_root(stage_dir, str(layer["root_dir"]), str(layer.get("raw_target") or "/"))
+    finally:
+        if stage_dir:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def restore_direct_manifest(
+    disk: str,
+    direct_json_path: str,
+    *,
+    root: str | None = None,
+    phase: str = "sync",
+    workers: int = 3,
+    range_threshold: int = DEFAULT_RANGE_THRESHOLD,
+    range_chunk: int = DEFAULT_RANGE_CHUNK,
+    range_workers: int = DEFAULT_RANGE_WORKERS,
+    read_timeout: float = DEFAULT_READ_TIMEOUT,
+) -> int:
+    """Restore layers from `direct-restore.json` directly (zero snapshot sidecar). Returns count restored."""
+    with open(direct_json_path, encoding="utf-8") as f:
+        spec = json.load(f)
+    if not isinstance(spec, dict):
+        raise ValueError("direct-restore.json must be a JSON object")
+
+    all_layers = _normalize_direct_layers(spec, disk, root)
+    selected = [l for l in all_layers if phase == "all" or l["phase"] == phase]
+    if not selected:
+        return 0
+
+    if phase in ("sync", "all"):
+        os.makedirs(os.path.join(disk, "upper"), exist_ok=True)
+        os.makedirs(os.path.join(disk, "docker"), exist_ok=True)
+
+    max_workers = max(1, min(workers, len(selected)))
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="direct-layer") as pool:
+        futs = [
+            pool.submit(
+                _restore_direct_layer,
+                layer,
+                range_threshold=range_threshold,
+                range_chunk=range_chunk,
+                range_workers=range_workers,
+                read_timeout=read_timeout,
+            )
+            for layer in selected
+        ]
+        for fut in as_completed(futs):
+            fut.result()
+
+    names = {str(l["name"]) for l in selected}
+    if "base" in names and phase in ("sync", "all"):
+        os.makedirs(os.path.join(disk, "base", "upper"), exist_ok=True)
+        if "docker" not in names:
+            legacy_docker = os.path.join(disk, "base", "docker")
+            dest_docker = os.path.join(disk, "docker")
+            if os.path.isdir(legacy_docker):
+                dest_empty = not os.path.exists(dest_docker) or (os.path.isdir(dest_docker) and not os.listdir(dest_docker))
+                if dest_empty:
+                    if os.path.isdir(dest_docker):
+                        os.rmdir(dest_docker)
+                    shutil.move(legacy_docker, dest_docker)
+    return len(selected)
+
+
 # ---------------------------------------------------------------- parallel upload
 
 
@@ -1175,23 +1913,29 @@ def _put_bytes_with_retry(
     timeout: float,
     expect_etag: bool,
     max_retries: int = 3,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[str, int]:
     scheme, host, port, _netloc, target = _url_parts(url)
     headers = {"Content-Type": content_type, "Content-Length": str(len(data))}
+    if extra_headers:
+        headers.update({str(k): str(v) for k, v in extra_headers.items()})
     last_err: Exception | None = None
     stale_retried = False
     retries = 0
 
-    for _attempt in range(max_retries + 1):
+    while True:
         reused = False
         try:
-            conn, reused = _HTTP_POOL.acquire(scheme, host, port, min(connect_timeout, timeout))
-            conn.request("PUT", target, body=data, headers=headers)
+            conn, reused = _HTTP_POOL.acquire(scheme, host, port, connect_timeout)
+            if conn.sock is None:
+                conn.timeout = connect_timeout
+                conn.connect()
             if conn.sock is not None:
                 try:
                     conn.sock.settimeout(timeout)
                 except OSError:
                     pass
+            conn.request("PUT", target, body=data, headers=headers)
             resp = conn.getresponse()
             body = resp.read()
             if resp.will_close:
@@ -1212,6 +1956,7 @@ def _put_bytes_with_retry(
             _HTTP_POOL.drop(scheme, host, port)
             if reused and not stale_retried:
                 stale_retried = True
+                last_err = e
                 continue
             last_err = e
             if retries < max_retries:
@@ -1250,7 +1995,7 @@ def _proxy_upload_stream(
 
     conn = _open_conn(scheme, host, port, timeout)
     try:
-        conn.putrequest("PUT", target)
+        conn.putrequest("PUT", target, skip_host=True)
         conn.putheader("Host", parsed.netloc or host)
         conn.putheader("X-Sbx-Snapshot-Token", token)
         conn.putheader("Transfer-Encoding", "chunked")
@@ -1340,6 +2085,7 @@ def upload_stream(
 
         s3_url = str(init["url"])
         content_type = str(init.get("contentType") or ("application/zstd" if compression == "zstd" else "application/gzip"))
+        extra_headers = init.get("headers") if isinstance(init.get("headers"), dict) else None
 
         try:
             _, retries = _put_bytes_with_retry(
@@ -1349,6 +2095,7 @@ def upload_stream(
                 connect_timeout=DEFAULT_CONNECT_TIMEOUT,
                 timeout=timeout,
                 expect_etag=False,
+                extra_headers=extra_headers,
             )
         except Exception:
             _abort_part_best_effort(url, token, snap_id, part)
@@ -1628,6 +2375,30 @@ def main(argv: list[str] | None = None) -> int:
     p_restore.add_argument("--read-timeout", type=float, default=DEFAULT_READ_TIMEOUT)
     p_restore.add_argument("--proxy-only", action="store_true")
 
+    p_rdir = sub.add_parser("restore-direct")
+    p_rdir.add_argument("--disk", required=True)
+    p_rdir.add_argument("--direct-json", required=True)
+    p_rdir.add_argument("--root", default="")
+    p_rdir.add_argument("--phase", choices=("sync", "async", "all"), default="sync")
+    p_rdir.add_argument("--workers", type=int, default=3)
+    p_rdir.add_argument("--range-threshold-bytes", type=int, default=DEFAULT_RANGE_THRESHOLD)
+    p_rdir.add_argument("--range-chunk-bytes", type=int, default=DEFAULT_RANGE_CHUNK)
+    p_rdir.add_argument("--range-workers", type=int, default=DEFAULT_RANGE_WORKERS)
+    p_rdir.add_argument("--read-timeout", type=float, default=DEFAULT_READ_TIMEOUT)
+
+    p_rurl = sub.add_parser("restore-url")
+    p_rurl.add_argument("--url", required=True)
+    p_rurl.add_argument("--compression", choices=("zstd", "gzip"), required=True)
+    p_rurl.add_argument("--target-dir", required=True)
+    p_rurl.add_argument("--owned-dir", default="")
+    p_rurl.add_argument("--size-bytes", type=int, default=0)
+    p_rurl.add_argument("--part", default="base")
+    p_rurl.add_argument("--cache-warm-url", default="")
+    p_rurl.add_argument("--range-threshold-bytes", type=int, default=DEFAULT_RANGE_THRESHOLD)
+    p_rurl.add_argument("--range-chunk-bytes", type=int, default=DEFAULT_RANGE_CHUNK)
+    p_rurl.add_argument("--range-workers", type=int, default=DEFAULT_RANGE_WORKERS)
+    p_rurl.add_argument("--read-timeout", type=float, default=DEFAULT_READ_TIMEOUT)
+
     p_upload = sub.add_parser("upload")
     p_upload.add_argument("--url", required=True)
     p_upload.add_argument("--token-file", required=True)
@@ -1638,6 +2409,11 @@ def main(argv: list[str] | None = None) -> int:
     p_upload.add_argument("--workers", type=int, default=DEFAULT_UPLOAD_WORKERS)
     p_upload.add_argument("--timeout", type=float, default=60.0)
     p_upload.add_argument("--proxy-only", action="store_true")
+
+    p_mroot = sub.add_parser("merge-root")
+    p_mroot.add_argument("--stage", required=True)
+    p_mroot.add_argument("--root", required=True)
+    p_mroot.add_argument("--target", default="/")
 
     args = parser.parse_args(argv)
     if args.cmd == "docker-digest":
@@ -1686,6 +2462,36 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.cmd == "restore-direct":
+        restore_direct_manifest(
+            args.disk,
+            args.direct_json,
+            root=args.root or None,
+            phase=args.phase,
+            workers=args.workers,
+            range_threshold=args.range_threshold_bytes,
+            range_chunk=args.range_chunk_bytes,
+            range_workers=args.range_workers,
+            read_timeout=args.read_timeout,
+        )
+        return 0
+
+    if args.cmd == "restore-url":
+        restore_direct_url(
+            args.url,
+            args.compression,
+            args.target_dir,
+            part=args.part,
+            owned_dir=args.owned_dir,
+            size_bytes=args.size_bytes,
+            cache_warm_url=args.cache_warm_url,
+            range_threshold=args.range_threshold_bytes,
+            range_chunk=args.range_chunk_bytes,
+            range_workers=args.range_workers,
+            read_timeout=args.read_timeout,
+        )
+        return 0
+
     if args.cmd == "upload":
         upload_stream(
             args.url,
@@ -1698,6 +2504,10 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
             proxy_only=args.proxy_only,
         )
+        return 0
+
+    if args.cmd == "merge-root":
+        merge_staged_into_root(args.stage, args.root, args.target)
         return 0
 
     return 2
