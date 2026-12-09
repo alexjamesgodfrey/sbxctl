@@ -23,7 +23,7 @@ import { me } from "../../core/shared.ts"
 import type { Cluster } from "./cluster.ts"
 import { imageHash, type ImageBuilder } from "./images.ts"
 import type { WatchEvent } from "./k8s.ts"
-import { parsePrebuiltId, RESERVATION_KEY, type NitroConfig, type NitroTransport } from "./types.ts"
+import { parsePrebuiltId, RESERVATION_KEY, type NitroConfig, type NitroTransport, type SnapshotManifest } from "./types.ts"
 
 type KubeObject = Record<string, any>
 
@@ -42,6 +42,16 @@ export const HOLD_COMMAND = ["sh", "-c", "trap 'exit 0' TERM INT; sleep infinity
 
 const fail = (message: string) => new SbxError({ message })
 const lastLine = (text: string) => text.trim().split("\n").pop() ?? ""
+const restoreBlobKeys = (restore?: SnapshotManifest): string[] => {
+  if (!restore) return []
+  return [
+    ...new Set(
+      [restore.base?.dataKey, restore.dataKey, restore.dockerKey].filter(
+        (k): k is string => typeof k === "string" && k.length > 0,
+      ),
+    ),
+  ]
+}
 /** A label's value: letters, digits, and - _ . between them. */
 const labelOf = (raw: string) => raw.replace(/[^A-Za-z0-9_.-]+/g, "-").replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "").slice(0, 63) || "someone"
 
@@ -198,6 +208,11 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
     const expires = new Date(Date.now() + request.seconds * 1000).toISOString()
     const profileLabel = labelOf(profile)
     const ownerLabel = labelOf(me())
+    const prewarmKeys = request.warm ? restoreBlobKeys(resolved?.restore) : []
+    const prewarmP =
+      prewarmKeys.length && cluster.prewarmSnapshotBlobs
+        ? cluster.prewarmSnapshotBlobs(prewarmKeys, { pin: true }).catch(() => ({ warmed: 0, failed: prewarmKeys.length }))
+        : null
     let pods: KubeObject[]
     if (request.warm) {
       await cluster.ensureRuntimeConfigMap()
@@ -262,7 +277,10 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
       }))
     }
     try {
-      await cluster.apply(`holding room on ${config.description}`, pods)
+      await Promise.all([
+        cluster.apply(`holding room on ${config.description}`, pods),
+        ...(prewarmP ? [prewarmP] : []),
+      ])
     } catch (cause) {
       const said = cause instanceof Error ? cause.message : String(cause)
       if (/PriorityClass/i.test(said)) {
