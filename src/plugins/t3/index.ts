@@ -356,11 +356,18 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
       const dest = join(STATE_DIR, "archive", ctx.sandbox.name)
       mkdirSync(dest, { recursive: true })
       writeFileSync(join(dest, "threads.json"), r.stdout)
-      for (const thread of list) {
-        if (!thread.threadId) continue
-        const shown = await instance.exec(`t3 thread show ${sq(thread.threadId)} ${BASE} 2>&1`, { timeoutSeconds: 60 })
-        if (shown.code === 0) writeFileSync(join(dest, `${thread.threadId}.txt`), shown.stdout)
-      }
+      const threadIds = list.map((thread) => thread.threadId).filter((id): id is string => Boolean(id))
+      const concurrency = Math.min(4, threadIds.length)
+      let cursor = 0
+      await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          while (cursor < threadIds.length) {
+            const threadId = threadIds[cursor++]!
+            const shown = await instance.exec(`t3 thread show ${sq(threadId)} ${BASE} 2>&1`, { timeoutSeconds: 60 })
+            if (shown.code === 0) writeFileSync(join(dest, `${threadId}.txt`), shown.stdout)
+          }
+        }),
+      )
     },
     // Once the sandbox is gone, T3 can never archive its threads (its server is what archives),
     // and they linger in the sidebar as an offline environment.
