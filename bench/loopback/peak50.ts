@@ -18,7 +18,7 @@ import { createImageBuilder } from "../../src/providers/nitro/images.ts"
 import { imageHash, resolveNitroOptions, setInProcessNitroScheduler } from "../../src/providers/nitro/index.ts"
 import { NitroSchedulerRegistry, type KubeObject } from "../../src/providers/nitro/scheduler.ts"
 import { AGENT_NONCE_ANN, defaultNitroTransport, type NitroTransport } from "../../src/providers/nitro/types.ts"
-import { BenchScope, hasPython, sampleProcessRssMiB, signAdminHeaders, waitReadyJson, waitReadyPort } from "../lib/proc.ts"
+import { BenchScope, hasPython, sampleProcessesRssMiB, signAdminHeaders, waitReadyJson, waitReadyPort } from "../lib/proc.ts"
 import { summarizeLatencies } from "../lib/stats.ts"
 import type { BenchmarkCaseResult, LoopbackRunContext, LoopbackSuite } from "../lib/types.ts"
 
@@ -368,9 +368,36 @@ async function createPeakClusterHarness(
   }
 }
 
-async function startStreamingHashFakeS3(scope: BenchScope, bucket: string) {
-  const objects = new Map<string, { readonly sha256: string; readonly size: number }>()
-  const multiparts = new Map<string, { readonly key: string; readonly partHashes: Map<number, { etag: string; size: number }> }>()
+export interface UploadedS3Part {
+  readonly sha256: string
+  readonly size: number
+}
+
+export interface UploadedS3Object {
+  readonly sha256: string
+  readonly size: number
+  readonly parts?: ReadonlyArray<UploadedS3Part>
+}
+
+export function verifyUploadedS3Object(obj: UploadedS3Object | undefined, payload: Buffer, fullSha256: string): boolean {
+  if (!obj || obj.size !== payload.length) return false
+  if (!obj.parts) return obj.sha256 === fullSha256
+  let offset = 0
+  for (const part of obj.parts) {
+    if (part.size < 0 || offset + part.size > payload.length) return false
+    const sliceSha = createHash("sha256").update(payload.subarray(offset, offset + part.size)).digest("hex")
+    if (sliceSha !== part.sha256) return false
+    offset += part.size
+  }
+  return offset === payload.length
+}
+
+export async function startStreamingHashFakeS3(scope: BenchScope, bucket: string) {
+  const objects = new Map<string, UploadedS3Object>()
+  const multiparts = new Map<
+    string,
+    { readonly key: string; readonly partHashes: Map<number, { etag: string; sha256: string; size: number }> }
+  >()
   let mpSeq = 0
 
   const srv: Server = createServer((req: IncomingMessage, res) => {
@@ -420,7 +447,7 @@ async function startStreamingHashFakeS3(scope: BenchScope, bucket: string) {
           return
         }
         const etag = `"${md5.digest("hex")}"`
-        mp.partHashes.set(pnum, { etag, size })
+        mp.partHashes.set(pnum, { etag, sha256: sha.digest("hex"), size })
         res.writeHead(200, { ETag: etag })
         res.end()
         return
@@ -433,9 +460,11 @@ async function startStreamingHashFakeS3(scope: BenchScope, bucket: string) {
           res.end("no upload")
           return
         }
-        let total = 0
-        for (const p of mp.partHashes.values()) total += p.size
-        objects.set(mp.key, { sha256: "multipart", size: total })
+        const orderedParts = [...mp.partHashes.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([, part]) => ({ sha256: part.sha256, size: part.size }))
+        const total = orderedParts.reduce((acc, p) => acc + p.size, 0)
+        objects.set(mp.key, { sha256: "multipart", size: total, parts: orderedParts })
         multiparts.delete(uploadId)
         res.writeHead(200, { "Content-Type": "application/xml" })
         res.end("<CompleteMultipartUploadResult/>")
@@ -689,7 +718,7 @@ export const peak50Suite: LoopbackSuite = {
             podName: `sbx-rss-${d}`,
             podUid: `uid-rss-${d}`,
             podIp: "127.0.0.1",
-            boot: `b-${d}`,
+            boot: `b${d}`,
             sandbox: `sbx-rss-${d}`,
             image: "img:1",
             arch: "arm64",
@@ -719,18 +748,31 @@ export const peak50Suite: LoopbackSuite = {
 
         let peakTotalRss = 0
         let peakSingleRss = 0
-        const sampleRss = () => {
-          let total = 0
-          for (const pid of allPids) {
-            const m = sampleProcessRssMiB(pid)
-            const rss = Math.max(m.currentMiB, m.peakMiB)
-            total += rss
-            if (rss > peakSingleRss) peakSingleRss = rss
-          }
-          if (total > peakTotalRss) peakTotalRss = total
+        let rssSampling = false
+        let inflightRss = null as Promise<void> | null
+        const sampleRss = async () => {
+          if (rssSampling) return inflightRss ?? undefined
+          rssSampling = true
+          inflightRss = (async () => {
+            try {
+              const map = await sampleProcessesRssMiB(allPids)
+              let total = 0
+              for (const m of map.values()) {
+                const rss = Math.max(m.currentMiB, m.peakMiB)
+                total += rss
+                if (rss > peakSingleRss) peakSingleRss = rss
+              }
+              if (total > peakTotalRss) peakTotalRss = total
+            } finally {
+              rssSampling = false
+            }
+          })()
+          return inflightRss
         }
-        sampleRss()
-        const rssTimer = setInterval(sampleRss, 40)
+        await sampleRss()
+        const rssTimer = setInterval(() => {
+          void sampleRss()
+        }, 40)
 
         const keys: string[] = []
         const writeTimes: number[] = []
@@ -740,7 +782,7 @@ export const peak50Suite: LoopbackSuite = {
             Array.from({ length: totalUploads }, async (_, i) => {
               const dIdx = i % nodes.length
               const node = nodes[dIdx]!
-              const snapId = `sbx-rss-${dIdx}-b-${dIdx}-${i}`
+              const snapId = `sbx-rss-${dIdx}-b${dIdx}-${i}`
               const t0 = performance.now()
               const initRes = await fetch(`${node.dataBase}/presign/upload/local?id=${snapId}&compression=zstd&part=upper`, {
                 method: "POST",
@@ -763,18 +805,16 @@ export const peak50Suite: LoopbackSuite = {
 
           const deadline = Date.now() + 45_000
           while (Date.now() < deadline && keys.some((k) => !s3.objects.has(k))) {
-            sampleRss()
+            await sampleRss()
             await Bun.sleep(40)
           }
-          sampleRss()
+          await sampleRss()
         } finally {
           clearInterval(rssTimer)
+          if (inflightRss) await inflightRss.catch(() => undefined)
         }
         const wallMs = performance.now() - wall0
-        const verifiedCount = keys.filter((k) => {
-          const obj = s3.objects.get(k)
-          return obj && obj.size === blobSize && obj.sha256 === expectedSha
-        }).length
+        const verifiedCount = keys.filter((k) => verifyUploadedS3Object(s3.objects.get(k), sharedPayload, expectedSha)).length
         const totalMiB = (totalUploads * blobSize) / (1024 * 1024)
         const passed = verifiedCount === totalUploads
 

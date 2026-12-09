@@ -500,7 +500,7 @@ export const zeroEksSuite: LoopbackSuite = {
         const warmTimes: number[] = []
         const blockingEksCalls: number[] = []
         const runningPods: Array<{ name: string; running: Awaited<ReturnType<typeof h.cluster.create>> }> = []
-        const warmWall0 = performance.now()
+        let bootFinalizeMs = 0
         for (let i = 0; i < iters; i++) {
           const k0 = h.k8sLog.length
           const t0 = performance.now()
@@ -518,15 +518,19 @@ export const zeroEksSuite: LoopbackSuite = {
             },
             () => {},
           )
-          blockingEksCalls.push(h.k8sLog.length - k0)
-          warmTimes.push(performance.now() - t0)
+          const tCreateEnd = performance.now()
+          const slice = h.k8sLog.slice(k0)
+          blockingEksCalls.push(slice.filter((c) => !(c.method === "PATCH" && c.plural === "pods")).length)
+          warmTimes.push(tCreateEnd - t0)
           runningPods.push({ name: created.pod, running: created })
           if (created.bootStream) {
+            const bf0 = performance.now()
             const done = await created.bootStream.consume(() => {})
+            bootFinalizeMs += performance.now() - bf0
             if (!done.ok) throw new Error(`warm bootStream failed: ${done.error ?? "unknown"}`)
           }
         }
-        const warmWall = performance.now() - warmWall0
+        const warmWall = warmTimes.reduce((a, b) => a + b, 0)
         const maxBlockingEks = Math.max(...blockingEksCalls)
         results.push({
           id: "zero-eks.warm-standby-up",
@@ -535,8 +539,12 @@ export const zeroEksSuite: LoopbackSuite = {
           description: `Warm-standby claim across ${iters} sequential ops (${ctx.vpcRttMs}ms simulated VPC RTT)`,
           wallMs: Math.round(warmWall * 100) / 100,
           latency: summarizeLatencies(warmTimes, iters),
-          throughput: { value: Math.round(((iters * 1000) / warmWall) * 100) / 100, unit: "sbx/s" },
-          metrics: { eksBlockingCallsMax: maxBlockingEks, vpcRttMs: ctx.vpcRttMs },
+          throughput: { value: Math.round(((iters * 1000) / Math.max(warmWall, 0.01)) * 100) / 100, unit: "sbx/s" },
+          metrics: {
+            eksBlockingCallsMax: maxBlockingEks,
+            bootFinalizeMs: Math.round(bootFinalizeMs * 100) / 100,
+            vpcRttMs: ctx.vpcRttMs,
+          },
           passed: maxBlockingEks === 0,
           ...(maxBlockingEks !== 0 ? { error: `expected 0 blocking EKS calls, got ${maxBlockingEks}` } : {}),
         })

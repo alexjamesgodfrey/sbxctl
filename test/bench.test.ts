@@ -1,10 +1,16 @@
 import { describe, expect, test } from "bun:test"
-import { spawnSync } from "node:child_process"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { spawn, spawnSync } from "node:child_process"
+import { createHash, randomBytes } from "node:crypto"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { ActualCleanup, runSbx, type ActualRunContext } from "../bench/actual/harness.ts"
+import { lifecycleSuite } from "../bench/actual/lifecycle.ts"
+import { snapshotRestoreSuite } from "../bench/actual/snapshot-restore.ts"
+import { BenchScope, makeRollbackShimBin, sampleProcessesRssMiB, stopChild } from "../bench/lib/proc.ts"
 import { compareReports, formatComparisonTable, formatReportTable, summarizeLatencies } from "../bench/lib/stats.ts"
 import type { BenchmarkReport } from "../bench/lib/types.ts"
+import { startStreamingHashFakeS3, verifyUploadedS3Object } from "../bench/loopback/peak50.ts"
 
 const REPO_ROOT = resolve(import.meta.dir, "..")
 const RUN_TS = join(REPO_ROOT, "bench/run.ts")
@@ -119,6 +125,251 @@ describe("bench harness", () => {
       expect(cmpJson.regressions).toEqual([])
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("PR #70 Thread #7: compareReports handles newly-fixed, added failures, and 2ms max-p50 cutoff", () => {
+    const mk = (cases: BenchmarkReport["cases"]): BenchmarkReport => ({
+      schemaVersion: 1,
+      mode: "loopback",
+      timestamp: "2026-12-09T00:00:00Z",
+      git: { branch: "b", commit: "123", dirty: false },
+      env: { platform: "linux", arch: "x64", cpus: 4, bunVersion: "1.3.0", pythonVersion: "3.12", hasZstd: true },
+      options: {},
+      wallMs: 100,
+      cases,
+    })
+
+    const base = mk([
+      { id: "fixed.case", suite: "s", mode: "loopback", description: "f", wallMs: 0, passed: false, error: "old fail" },
+      { id: "broken.case", suite: "s", mode: "loopback", description: "b", wallMs: 50, passed: true },
+      {
+        id: "fast-to-slow.case",
+        suite: "s",
+        mode: "loopback",
+        description: "p50 jump",
+        wallMs: 100,
+        latency: summarizeLatencies([1.5], 1),
+        passed: true,
+      },
+    ])
+    const cand = mk([
+      {
+        id: "fixed.case",
+        suite: "s",
+        mode: "loopback",
+        description: "f",
+        wallMs: 120,
+        latency: summarizeLatencies([25], 1),
+        passed: true,
+      },
+      { id: "broken.case", suite: "s", mode: "loopback", description: "b", wallMs: 0, passed: false, error: "new fail" },
+      {
+        id: "fast-to-slow.case",
+        suite: "s",
+        mode: "loopback",
+        description: "p50 jump",
+        wallMs: 105, // wallDelta only +5%, but p50 jumped 1.5ms -> 20ms (max >= 2ms)!
+        latency: summarizeLatencies([20], 1),
+        passed: true,
+      },
+      { id: "added-fail.case", suite: "s", mode: "loopback", description: "af", wallMs: 5, passed: false, error: "boom" },
+      { id: "added-pass.case", suite: "s", mode: "loopback", description: "ap", wallMs: 5, passed: true },
+    ])
+
+    const cmp = compareReports(base, cand, 15)
+    expect(cmp.rows.find((r) => r.id === "fixed.case")?.status).toBe("fixed")
+    expect(cmp.regressions.map((r) => r.id).sort()).toEqual(["added-fail.case", "broken.case", "fast-to-slow.case"])
+    const table = formatComparisonTable(base, cand, cmp.rows)
+    expect(table).toContain("FIXED")
+    expect(table).toContain("FAIL")
+  })
+
+  test("PR #70 Threads #5, #6, #11: BenchScope re-entrant dispose, stopChild pgid/signalCode, truncate shim, and batched RSS", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-bench-proc-"))
+    const scope = new BenchScope()
+    try {
+      // 1. Concurrent dispose() awaits shared promise
+      let slowDone = false
+      scope.onCleanup(async () => {
+        await Bun.sleep(40)
+        slowDone = true
+      })
+
+      // 2. stopChild signals detached process group & resolves quickly even when process ignores SIGTERM
+      const killerChild = spawn("bash", ["-c", "trap '' TERM; sleep 60"], {
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      scope.trackChild(killerChild)
+
+      const d1 = scope.dispose()
+      const d2 = scope.dispose()
+      await Promise.all([d1, d2])
+      expect(slowDone).toBe(true)
+      expect(killerChild.exitCode !== null || killerChild.signalCode !== null).toBe(true)
+
+      // 3. stopChild on already-exited child returns immediately
+      await stopChild(killerChild, 100)
+
+      // 4. makeRollbackShimBin provides executable `truncate` shim
+      const shimDir = makeRollbackShimBin(dir, { withBtrfs: true })
+      const imgFile = join(dir, "sub", "disk.img")
+      const trRes = spawnSync(join(shimDir, "truncate"), ["-s", "5G", imgFile], { encoding: "utf8" })
+      expect(trRes.status).toBe(0)
+      expect(existsSync(imgFile)).toBe(true)
+
+      // 5. sampleProcessesRssMiB returns current process RSS
+      const rssMap = await sampleProcessesRssMiB([process.pid])
+      expect(rssMap.get(process.pid)?.currentMiB).toBeGreaterThan(0)
+    } finally {
+      await scope.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("PR #70 Threads #1, #2, #3, #4, #12: ActualCleanup isolates per-sandbox rm, awaits re-entrant dispose, honors signals, and persists markers outside /tmp", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-bench-act-"))
+    try {
+      // Mock `sbx` CLI executable recording all calls and simulating one failing `rm` and one slow child
+      const logFile = join(dir, "calls.log")
+      const fakeSbx = join(dir, "sbx")
+      writeFileSync(
+        fakeSbx,
+        `#!/usr/bin/env bash
+set -u
+echo "$*" >> ${JSON.stringify(logFile)}
+if [ "\${3:-}" = "rm" ] && [ "\${4:-}" = "sbx-missing" ]; then
+  echo "sbx: sandbox not found" >&2
+  exit 1
+fi
+if [ "\${3:-}" = "rm" ] && [ "\${4:-}" = "sbx-err" ]; then
+  echo "sbx: permission denied" >&2
+  exit 1
+fi
+if [ "\${3:-}" = "rm" ]; then
+  sleep 0.03
+  echo "{}"
+  exit 0
+fi
+if [ "\${3:-}" = "up" ]; then
+  sleep 30
+  exit 0
+fi
+echo "{}"
+`,
+      )
+      chmodSync(fakeSbx, 0o755)
+
+      const logs: string[] = []
+      const ctx: ActualRunContext = {
+        profile: "p",
+        sbxCmd: [fakeSbx],
+        concurrency: 2,
+        iterations: 1,
+        execCount: 1,
+        warm: false,
+        keepOnFail: true,
+        dryRun: false,
+        runId: "t1",
+        log: (m) => logs.push(m),
+      }
+      const cleanup = new ActualCleanup(ctx)
+      cleanup.trackSandbox("sbx-missing")
+      cleanup.trackSandbox("sbx-err")
+      cleanup.trackSandbox("sbx-ok")
+      cleanup.trackReserveKey("rk-1")
+
+      // Non-signal failure with keepOnFail=true preserves sandboxes
+      await cleanup.dispose(true)
+      expect(logs.some((l) => l.includes("--keep-on-fail set"))).toBe(true)
+
+      // Fresh cleanup with signal trigger overrides keepOnFail, cancels active `up`, removes individual sandboxes despite sbx-missing/sbx-err
+      const logs2: string[] = []
+      const ctx2: ActualRunContext = { ...ctx, log: (m) => logs2.push(m) }
+      const cleanup2 = new ActualCleanup(ctx2)
+      cleanup2.trackSandbox("sbx-missing")
+      cleanup2.trackSandbox("sbx-err")
+      cleanup2.trackSandbox("sbx-ok")
+      cleanup2.trackReserveKey("rk-1")
+
+      const slowUp = runSbx(ctx2, ["up", "sbx-in-flight"]).catch((e) => e)
+      await Bun.sleep(30)
+      const [sigRes1, sigRes2] = await Promise.all([
+        cleanup2.dispose(true, { fromSignal: true }).then(() => "done"),
+        cleanup2.dispose(true, { fromSignal: true }).then(() => "done"),
+      ])
+      expect(sigRes1).toBe("done")
+      expect(sigRes2).toBe("done")
+      await slowUp
+      // Rejects new non-cleanup spawns once disposing
+      await expect(runSbx(ctx2, ["up", "sbx-late"])).rejects.toThrow("cleanup in progress")
+
+      const calls = readFileSync(logFile, "utf8")
+      expect(calls).toContain("-p p rm sbx-ok --force --json")
+      expect(calls).toContain("-p p rm sbx-missing --force --json")
+      expect(calls).toContain("-p p reserve rm --key rk-1 --json")
+      expect(logs2.some((l) => l.includes("remaining after cleanup: sbx-err"))).toBe(true)
+
+      // Threads #1, #2 & #12: persistent markers use $HOME (not /tmp), and lifecycle skips rm on failure with keepOnFail=true
+      const lcCalls: string[] = []
+      const lcCtx: ActualRunContext = {
+        ...ctx,
+        dryRun: true,
+        sbxCmd: ["sbx"],
+        log: (m) => lcCalls.push(m),
+      }
+      const lcCleanup = new ActualCleanup(lcCtx)
+      const lcOut = await lifecycleSuite.run(lcCtx, lcCleanup)
+      expect(lcOut.every((c) => c.passed)).toBe(true)
+      expect(lcCalls.some((l) => l.includes(".sbx-bench-marker") && !l.includes("/tmp/sbx-bench-marker"))).toBe(true)
+
+      const srCalls: string[] = []
+      const srCtx: ActualRunContext = { ...lcCtx, log: (m) => srCalls.push(m) }
+      const srOut = await snapshotRestoreSuite.run(srCtx, new ActualCleanup(srCtx))
+      expect(srOut.every((c) => c.passed)).toBe(true)
+      expect(srCalls.some((l) => l.includes(".sbx-bench-state") && !l.includes("/tmp/sbx-bench-state"))).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("PR #70 Thread #13: streaming fake S3 records ordered multipart SHA-256 parts and verifies against slices", async () => {
+    const scope = new BenchScope()
+    try {
+      const s3 = await startStreamingHashFakeS3(scope, "test-bucket")
+      const payload = randomBytes(3 * 1024 * 1024 + 77)
+      const fullSha = createHash("sha256").update(payload).digest("hex")
+      const split = 2 * 1024 * 1024
+
+      const init = await fetch(`${s3.endpoint}/test-bucket/blobs/mp-1.zst?uploads=`, { method: "POST" })
+      expect(init.status).toBe(200)
+      const xml = await init.text()
+      const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(xml)![1]!
+
+      const p1 = payload.subarray(0, split)
+      const p2 = payload.subarray(split)
+      // Upload parts out of order (part 2 then part 1) to verify ordering by partNumber!
+      const r2 = await fetch(`${s3.endpoint}/test-bucket/blobs/mp-1.zst?uploadId=${uploadId}&partNumber=2`, {
+        method: "PUT",
+        body: new Uint8Array(p2),
+      })
+      const r1 = await fetch(`${s3.endpoint}/test-bucket/blobs/mp-1.zst?uploadId=${uploadId}&partNumber=1`, {
+        method: "PUT",
+        body: new Uint8Array(p1),
+      })
+      expect(r1.status).toBe(200)
+      expect(r2.status).toBe(200)
+      const fin = await fetch(`${s3.endpoint}/test-bucket/blobs/mp-1.zst?uploadId=${uploadId}`, { method: "POST" })
+      expect(fin.status).toBe(200)
+
+      const obj = s3.objects.get("blobs/mp-1.zst")
+      expect(verifyUploadedS3Object(obj, payload, fullSha)).toBe(true)
+      const corrupted = Buffer.from(payload)
+      corrupted[0]! ^= 0xff
+      expect(verifyUploadedS3Object(obj, corrupted, fullSha)).toBe(false)
+    } finally {
+      await scope.dispose()
     }
   })
 })

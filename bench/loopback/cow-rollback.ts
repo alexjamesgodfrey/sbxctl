@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"
-import { createHash } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { request as httpsRequest } from "node:https"
@@ -62,6 +62,20 @@ async function httpsAgentRequest(opts: {
   })
 }
 
+/** Fill a buffer with ~50% ASCII text and ~50% incompressible random bytes for realistic compression ratios. */
+function makeSemiCompressibleBuffer(sizeBytes: number): Buffer {
+  const out = Buffer.allocUnsafe(sizeBytes)
+  const textPattern = Buffer.from("export const SBX_BENCH_ROW = 'nitro-cow-snapshot-data-payload';\n")
+  const half = Math.floor(sizeBytes / 2)
+  for (let off = 0; off < half; off += textPattern.length) {
+    textPattern.copy(out, off, 0, Math.min(textPattern.length, half - off))
+  }
+  if (sizeBytes > half) {
+    randomBytes(sizeBytes - half).copy(out, half)
+  }
+  return out
+}
+
 export const cowRollbackSuite: LoopbackSuite = {
   name: "cow-rollback",
   description: "Live snapshot zstd-T2 vs gzip-1 compression and in-pod /v1/rollback Tier-1 CoW, Tier-2 delta skip, and full restore",
@@ -84,12 +98,14 @@ export const cowRollbackSuite: LoopbackSuite = {
         const rawTar = join(dir, "rootfs.tar")
         const rawDir = join(dir, "src")
         mkdirSync(rawDir, { recursive: true })
-        // Mix compressible text + entropy chunks (~50% compressible like a real workspace)
+        // Mix compressible text + random entropy chunks (~50% compressible like a real workspace)
         const textBlock = Buffer.from("export const BENCH = 'sbxctl-live-snapshot-data';\n".repeat(400))
+        const entropyPool = randomBytes(16384 * 8)
         let written = 0
         let idx = 0
         while (written < targetBytes) {
-          const chunk = idx % 2 === 0 ? textBlock : Buffer.alloc(16384, (idx * 37) & 0xff)
+          const poolOffset = ((idx >> 1) * 16384) % (entropyPool.length - 16384 + 1)
+          const chunk = idx % 2 === 0 ? textBlock : entropyPool.subarray(poolOffset, poolOffset + 16384)
           writeFileSync(join(rawDir, `f-${idx}.dat`), chunk)
           written += chunk.length
           idx++
@@ -196,9 +212,9 @@ export const cowRollbackSuite: LoopbackSuite = {
       const deltaKiB = ctx.quick ? 256 : 1024
       ctx.log(`[cow-rollback] booting PID 1 launch.sh + TLS agent.py (${baseMiB} MiB base, ${deltaKiB} KiB delta)...`)
 
-      const basePayload1 = Buffer.alloc(baseMiB * 1024 * 1024, 0x41)
-      const basePayload2 = Buffer.alloc(baseMiB * 1024 * 1024, 0x42)
-      const deltaPayload = Buffer.alloc(deltaKiB * 1024, 0x44)
+      const basePayload1 = makeSemiCompressibleBuffer(baseMiB * 1024 * 1024)
+      const basePayload2 = makeSemiCompressibleBuffer(baseMiB * 1024 * 1024)
+      const deltaPayload = makeSemiCompressibleBuffer(deltaKiB * 1024)
       const baseBlob1 = makeArchive({ "upper/base-v1.bin": basePayload1, "upper/base-tag.txt": "base-1\n" })
       const baseBlob2 = makeArchive({ "upper/base-v2.bin": basePayload2, "upper/base-tag.txt": "base-2\n" })
       const deltaBlob = makeArchive({ "upper/delta.bin": deltaPayload, "upper/delta-tag.txt": "delta-2\n" })
@@ -279,7 +295,21 @@ export const cowRollbackSuite: LoopbackSuite = {
         SBX_TEST_DISK_FREE_PCT: "75",
       }
 
-      const pid1 = scope.trackChild(spawn("bash", [join(runtimeDir, "launch.sh"), "--cold-agent", "1"], { env, stdio: ["ignore", "pipe", "pipe"] }))
+      const pid1 = scope.trackChild(
+        spawn("bash", [join(runtimeDir, "launch.sh"), "--cold-agent", "1"], {
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+          detached: true,
+        }),
+      )
+      // Registered AFTER trackChild so LIFO dispose() touches sbx-skip-exit before stopping pid1 (suppresses exit upload).
+      scope.onCleanup(() => {
+        try {
+          writeFileSync(join(runDir, "sbx-skip-exit"), "")
+        } catch {
+          // ignore if runDir already gone
+        }
+      })
       await waitForFile(join(runDir, "sbx-standby-disk-ready"))
 
       const deadline = Date.now() + 8000
@@ -297,8 +327,13 @@ export const cowRollbackSuite: LoopbackSuite = {
 set -u
 printf 'S:booting\\nE:gen:%s\\nS:ready\\n' ${JSON.stringify(gen)} >&"\${SBX_STREAM_FD}"
 eval "exec \${SBX_STREAM_FD}>&-"
-trap 'exit 0' TERM INT
-while true; do sleep 0.1; done
+spid=""
+trap '[ -n "$spid" ] && kill "$spid" 2>/dev/null || true; exit 0' TERM INT
+while true; do
+  sleep 60 &
+  spid=$!
+  wait "$spid"
+done
 `
 
       // Initial claim with base-1
@@ -379,6 +414,7 @@ while true; do sleep 0.1; done
       // Tier-2 Same-Base Delta Skip
       const tier2Times: number[] = []
       const baseFetchesBeforeT2 = base1Fetches + base2Fetches
+      const deltaFetchesBeforeT2 = deltaFetches
       const tier2Wall0 = performance.now()
       for (let i = 0; i < rbIters; i++) {
         const t0 = performance.now()
@@ -406,9 +442,13 @@ while true; do sleep 0.1; done
         if (rb.status !== 200 || !rb.body.includes("S:ready")) {
           throw new Error(`tier-2 rollback failed (${rb.status}): ${rb.body}`)
         }
+        if (readFileSync(join(diskDir, "active", "upper", "delta-tag.txt"), "utf8") !== "delta-2\n") {
+          throw new Error("tier-2 delta rollback content mismatch")
+        }
       }
       const tier2Wall = performance.now() - tier2Wall0
       const tier2BaseFetches = base1Fetches + base2Fetches - baseFetchesBeforeT2
+      const tier2DeltaFetches = deltaFetches - deltaFetchesBeforeT2
 
       // Full restore baseline (alternating base-2 / base-1 so base cache mismatches)
       const fullTimes: number[] = []
@@ -481,11 +521,13 @@ while true; do sleep 0.1; done
           latency: t2Stats,
           metrics: {
             baseFetches: tier2BaseFetches,
-            deltaFetches,
+            deltaFetches: tier2DeltaFetches,
             speedupVsFull: Math.round((fullStats.p50Ms / Math.max(t2Stats.p50Ms, 0.01)) * 100) / 100,
           },
-          passed: pid1Alive && tier2BaseFetches === 0,
-          ...(tier2BaseFetches !== 0 ? { error: `expected 0 base fetches in tier-2, got ${tier2BaseFetches}` } : {}),
+          passed: pid1Alive && tier2BaseFetches === 0 && tier2DeltaFetches === rbIters,
+          ...(tier2BaseFetches !== 0 || tier2DeltaFetches !== rbIters
+            ? { error: `expected 0 base and ${rbIters} delta fetches in tier-2, got base=${tier2BaseFetches} delta=${tier2DeltaFetches}` }
+            : {}),
         },
         {
           id: "cow.rollback-full",

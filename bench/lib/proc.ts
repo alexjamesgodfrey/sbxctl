@@ -8,7 +8,7 @@ import type { BenchmarkReport } from "./types.ts"
 
 export const hasPython = spawnSync("python3", ["--version"]).status === 0
 export const hasZstd = spawnSync("zstd", ["--version"]).status === 0
-export const hasIonice = spawnSync("which", ["ionice"]).status === 0
+export const hasIonice = spawnSync("ionice", ["-c3", "true"]).status === 0
 export const hasCurl = spawnSync("curl", ["--version"]).status === 0
 export const hasJq = spawnSync("jq", ["--version"]).status === 0
 
@@ -17,7 +17,7 @@ export class BenchScope {
   private readonly cleanups: Array<() => Promise<void> | void> = []
   private readonly onSigInt: () => void
   private readonly onSigTerm: () => void
-  private disposed = false
+  private disposePromise: Promise<void> | null = null
 
   constructor() {
     const handleSignal = () => {
@@ -50,41 +50,72 @@ export class BenchScope {
   }
 
   async dispose(): Promise<void> {
-    if (this.disposed) return
-    this.disposed = true
+    if (this.disposePromise) return this.disposePromise
     process.off("SIGINT", this.onSigInt)
     process.off("SIGTERM", this.onSigTerm)
-    while (this.cleanups.length > 0) {
-      const fn = this.cleanups.pop()!
-      try {
-        await fn()
-      } catch {
-        // best-effort cleanup
+    this.disposePromise = (async () => {
+      while (this.cleanups.length > 0) {
+        const fn = this.cleanups.pop()!
+        try {
+          await fn()
+        } catch {
+          // best-effort cleanup
+        }
       }
-    }
+    })()
+    return this.disposePromise
   }
 }
 
+const signalChildOrGroup = (child: ChildProcess, sig: NodeJS.Signals): void => {
+  if (child.pid) {
+    try {
+      process.kill(-child.pid, sig)
+      return
+    } catch {
+      // Child was not spawned detached or group already exited; fall back to direct child signal.
+    }
+  }
+  child.kill(sig)
+}
+
 export async function stopChild(child: ChildProcess, graceMs = 3000): Promise<number | null> {
-  if (child.exitCode !== null) return child.exitCode
+  if (child.exitCode !== null || child.signalCode !== null) return child.exitCode
   return await new Promise<number | null>((resolve) => {
-    const timer = setTimeout(() => {
+    let settled = false
+    let killWaitTimer: ReturnType<typeof setTimeout> | undefined
+    const finish = (code: number | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(graceTimer)
+      if (killWaitTimer) clearTimeout(killWaitTimer)
+      resolve(code)
+    }
+    const onExit = (code: number | null) => finish(code)
+    child.once("exit", onExit)
+
+    const graceTimer = setTimeout(() => {
       try {
-        child.kill("SIGKILL")
+        signalChildOrGroup(child, "SIGKILL")
       } catch {
         // already exited
       }
-      resolve(child.exitCode)
+      if (child.exitCode !== null || child.signalCode !== null) {
+        child.off("exit", onExit)
+        finish(child.exitCode)
+        return
+      }
+      killWaitTimer = setTimeout(() => {
+        child.off("exit", onExit)
+        finish(child.exitCode)
+      }, 1000)
     }, graceMs)
-    child.once("exit", (code) => {
-      clearTimeout(timer)
-      resolve(code)
-    })
+
     try {
-      child.kill("SIGTERM")
+      signalChildOrGroup(child, "SIGTERM")
     } catch {
-      clearTimeout(timer)
-      resolve(child.exitCode)
+      child.off("exit", onExit)
+      finish(child.exitCode)
     }
   })
 }
@@ -259,6 +290,20 @@ exit 0
   }
   writeFileSync(join(shimDir, "mkfs.ext4"), "#!/usr/bin/env bash\nexit 0\n")
   chmodSync(join(shimDir, "mkfs.ext4"), 0o755)
+  writeFileSync(
+    join(shimDir, "truncate"),
+    `#!/usr/bin/env bash
+target=""
+for a in "$@"; do
+  target="$a"
+done
+if [ -n "$target" ]; then
+  mkdir -p "$(dirname "$target")" 2>/dev/null || true
+  : > "$target"
+fi
+`,
+  )
+  chmodSync(join(shimDir, "truncate"), 0o755)
   return shimDir
 }
 
@@ -283,6 +328,35 @@ export function sampleProcessRssMiB(pid: number): { readonly currentMiB: number;
   const ps = spawnSync("ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf8" })
   const kb = Number(ps.stdout?.trim() || "0") || 0
   return { currentMiB: kb / 1024, peakMiB: kb / 1024 }
+}
+
+/** Batched non-blocking RSS sampler across multiple PIDs (reads /proc or runs a single async ps). */
+export async function sampleProcessesRssMiB(
+  pids: ReadonlyArray<number>,
+): Promise<Map<number, { readonly currentMiB: number; readonly peakMiB: number }>> {
+  const uniquePids = [...new Set(pids.filter((p) => Number.isInteger(p) && p > 0))]
+  const out = new Map<number, { readonly currentMiB: number; readonly peakMiB: number }>()
+  if (uniquePids.length === 0) return out
+  if (existsSync("/proc")) {
+    for (const pid of uniquePids) {
+      out.set(pid, sampleProcessRssMiB(pid))
+    }
+    return out
+  }
+  const res = await runCmd("ps", ["-o", "pid=,rss=", "-p", uniquePids.join(",")], { timeoutMs: 2000 }).catch(() => null)
+  if (res && res.status === 0) {
+    for (const line of res.stdout.split(/\r?\n/)) {
+      const parts = line.trim().split(/\s+/)
+      if (parts.length < 2) continue
+      const pid = Number(parts[0])
+      const kb = Number(parts[1])
+      if (Number.isInteger(pid) && Number.isFinite(kb)) {
+        const mib = kb / 1024
+        out.set(pid, { currentMiB: mib, peakMiB: mib })
+      }
+    }
+  }
+  return out
 }
 
 export async function runCmd(
