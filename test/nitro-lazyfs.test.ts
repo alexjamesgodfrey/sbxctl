@@ -990,35 +990,40 @@ describe("Control-plane, config, and snapshot-daemon wiring for .nydus", () => {
     setInProcessNitroScheduler(new NitroSchedulerRegistry())
     const images = createImageBuilder(cfg, awsSvc, fake.transport)
     const cluster = createCluster(cfg, awsSvc, images, fake.transport)
-    const drRaw = await cluster.buildDirectRestoreJson(
-      "sbx-bkt",
-      manifest,
-      { url: "http://10.0.0.9:8081", key: "cache-sec" },
-      [
-        {
-          name: "repo-ovl",
-          phase: "sync",
-          targetDir: "/work/repo",
-          dataKey: "overlays/repo-1.nydus",
-          compression: "zstd",
-          sizeBytes: 55555,
-          format: "nydus",
-          tocSizeBytes: 2048,
-          fallbackDataKey: "overlays/repo-1.tar.zst",
-          fallbackCompression: "zstd",
-        },
-      ],
-    )
-    const dr = JSON.parse(drRaw) as any
-    expect(dr.base.format).toBe("nydus")
-    expect(dr.base.tocSizeBytes).toBe(12345)
-    expect(dr.layers[1].format).toBe("nydus")
-    expect(dr.layers[1].fallbackCacheUrl).toContain("/blobs/overlays/repo-1.tar.zst")
-    const expM = /[?&]exp=(\d+)/.exec(dr.base.cacheUrl)
-    expect(expM).toBeTruthy()
-    const ttlRem = Number(expM![1]) - Math.floor(Date.now() / 1000)
-    expect(ttlRem).toBeGreaterThan(600)
-    expect(ttlRem).toBeLessThanOrEqual(910)
+    try {
+      const drRaw = await cluster.buildDirectRestoreJson(
+        "sbx-bkt",
+        manifest,
+        { url: "http://10.0.0.9:8081", key: "cache-sec" },
+        [
+          {
+            name: "repo-ovl",
+            phase: "sync",
+            targetDir: "/work/repo",
+            dataKey: "overlays/repo-1.nydus",
+            compression: "zstd",
+            sizeBytes: 55555,
+            format: "nydus",
+            tocSizeBytes: 2048,
+            fallbackDataKey: "overlays/repo-1.tar.zst",
+            fallbackCompression: "zstd",
+          },
+        ],
+      )
+      const dr = JSON.parse(drRaw) as any
+      expect(dr.base.format).toBe("nydus")
+      expect(dr.base.tocSizeBytes).toBe(12345)
+      expect(dr.layers[1].format).toBe("nydus")
+      expect(dr.layers[1].fallbackCacheUrl).toContain("/blobs/overlays/repo-1.tar.zst")
+      const expM = /[?&]exp=(\d+)/.exec(dr.base.cacheUrl)
+      expect(expM).toBeTruthy()
+      const ttlRem = Number(expM![1]) - Math.floor(Date.now() / 1000)
+      expect(ttlRem).toBeGreaterThan(600)
+      expect(ttlRem).toBeLessThanOrEqual(910)
+    } finally {
+      cluster.dispose()
+      setInProcessNitroScheduler(null)
+    }
   })
 
   if (hasPython) {

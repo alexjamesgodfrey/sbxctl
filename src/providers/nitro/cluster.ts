@@ -1632,7 +1632,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const hasAnyClusterProxy =
         Boolean(k8s) &&
         (Object.keys(nodeProxyByNode).length > 0 || Object.keys(snapshotProxyByNode).length > 0)
-      const sharedProxyInfoP = hasAnyClusterProxy ? settled(sharedProxies.loadSharedProxyInfo()) : null
+      const mayUseSharedProxy =
+        Boolean(k8s) && (hasAnyClusterProxy || Boolean(getDetectedSystemNamespace()))
+      const sharedProxyInfoP = mayUseSharedProxy ? settled(sharedProxies.loadSharedProxyInfo()) : null
 
       let image: string
       let arch = defaultArch
@@ -1684,26 +1686,29 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         info: SharedProxyInfo | null,
         npMap: Record<string, ProxyPodInfo>,
         spMap: Record<string, ProxyPodInfo>,
-      ) => ({
-        useSharedSnapshotProxy: Boolean(
-          k8s &&
-            !legacyDisk &&
-            Object.keys(spMap).length > 0 &&
-            (info?.snapshotAdminKey ?? info?.adminKey) &&
-            info?.snapshotSvcIp,
-        ),
-        useSharedNodeProxy: Boolean(
-          k8s &&
-            !legacyDisk &&
-            Object.keys(npMap).length > 0 &&
-            info?.adminKey &&
-            (!edgeSidecar || info.edgeSvcIp) &&
-            (!spec.egress.length || (info.egressSvcIp && info.egressCaCert && info.egressCaHash)),
-        ),
-        hasAgentGateway: Boolean(
-          k8s && !legacyDisk && Object.keys(npMap).length > 0 && info?.agentMasterKey,
-        ),
-      })
+      ) => {
+        const allowUnscheduledProxies = Boolean(info?.systemNamespace)
+        return {
+          useSharedSnapshotProxy: Boolean(
+            k8s &&
+              !legacyDisk &&
+              (Object.keys(spMap).length > 0 || allowUnscheduledProxies) &&
+              (info?.snapshotAdminKey ?? info?.adminKey) &&
+              info?.snapshotSvcIp,
+          ),
+          useSharedNodeProxy: Boolean(
+            k8s &&
+              !legacyDisk &&
+              (Object.keys(npMap).length > 0 || allowUnscheduledProxies) &&
+              info?.adminKey &&
+              (!edgeSidecar || info.edgeSvcIp) &&
+              (!spec.egress.length || (info.egressSvcIp && info.egressCaCert && info.egressCaHash)),
+          ),
+          hasAgentGateway: Boolean(
+            k8s && !legacyDisk && (Object.keys(npMap).length > 0 || allowUnscheduledProxies) && info?.agentMasterKey,
+          ),
+        }
+      }
 
       let { useSharedSnapshotProxy, useSharedNodeProxy, hasAgentGateway } = computeProxyFlags(
         sharedProxyInfo,
@@ -1793,7 +1798,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         if (
           !sharedProxyInfo &&
           k8s &&
-          (Object.keys(nodeProxyByNode).length > 0 || Object.keys(snapshotProxyByNode).length > 0)
+          (Object.keys(nodeProxyByNode).length > 0 ||
+            Object.keys(snapshotProxyByNode).length > 0 ||
+            Boolean(getDetectedSystemNamespace()))
         ) {
           sharedProxyInfo = await sharedProxies.loadSharedProxyInfo().catch(() => null)
         }

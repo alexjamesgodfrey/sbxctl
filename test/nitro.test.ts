@@ -9633,4 +9633,104 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
       h.cleanup()
     }
   })
+
+  test("preserves shared-proxy cold-agent mode when cluster scales from 0 nodes (no running DaemonSet pods yet)", async () => {
+    const h = await makeSharedProxyHarness()
+    try {
+      setInProcessNitroScheduler(null)
+      // Simulate scale-from-zero cluster with shared proxies in sbx-system: save DaemonSet/Node templates, then clear them.
+      const savedNode = structuredClone(h.objects.get("nodes//node-w2")!)
+      const savedNp = structuredClone(h.objects.get("pods/sbx/sbx-node-proxy-node-w2")!)
+      const savedSp = structuredClone(h.objects.get("pods/sbx/sbx-snapshot-proxy-node-w2")!)
+      const savedBc = structuredClone(h.objects.get("pods/sbx/sbx-blob-cache-node-w2")!)
+      savedNp.metadata.namespace = "sbx-system"
+      savedSp.metadata.namespace = "sbx-system"
+      savedBc.metadata.namespace = "sbx-system"
+
+      h.objects.delete("nodes//node-w2")
+      h.objects.delete("pods/sbx/sbx-node-proxy-node-w2")
+      h.objects.delete("pods/sbx/sbx-snapshot-proxy-node-w2")
+      h.objects.delete("pods/sbx/sbx-blob-cache-node-w2")
+
+      // Move shared secrets & services into sbx-system and ensure legacy sbx-snapshot ServiceAccount is absent.
+      h.objects.set("namespaces//sbx-system", { apiVersion: "v1", kind: "Namespace", metadata: { name: "sbx-system" } })
+      for (const secName of ["sbx-node-proxy-auth", "sbx-agent-master", "sbx-blob-cache-auth"]) {
+        const obj = h.objects.get(`secrets/sbx/${secName}`)
+        if (obj) {
+          h.objects.delete(`secrets/sbx/${secName}`)
+          obj.metadata.namespace = "sbx-system"
+          h.objects.set(`secrets/sbx-system/${secName}`, obj)
+        }
+      }
+      for (const svcName of ["sbx-snapshot", "sbx-edge", "sbx-egress", "sbx-blob-cache"]) {
+        const obj = h.objects.get(`services/sbx/${svcName}`)
+        if (obj) {
+          h.objects.delete(`services/sbx/${svcName}`)
+          obj.metadata.namespace = "sbx-system"
+          h.objects.set(`services/sbx-system/${svcName}`, obj)
+        }
+      }
+
+      const postedPodNames: string[] = []
+      let postedSharedAnn: string | undefined
+      const origFetch = h.transport.fetch!
+      const transport: NitroTransport = {
+        ...h.transport,
+        fetch: async (url, init) => {
+          const parsedUrl = new URL(url)
+          if (parsedUrl.pathname === "/api/v1/namespaces/sbx-system" && (!init?.method || init.method === "GET")) {
+            return Response.json({ apiVersion: "v1", kind: "Namespace", metadata: { name: "sbx-system" } }) as any
+          }
+          if (init?.method === "POST" && parsedUrl.pathname === "/api/v1/namespaces/sbx/pods") {
+            const parsed = JSON.parse(String(init.body ?? "{}")) as Record<string, any>
+            const pName = String(parsed.metadata?.name ?? "")
+            postedPodNames.push(pName)
+            postedSharedAnn = parsed.metadata?.annotations?.[SHARED_PROXY_ANN]
+            // Simulate Karpenter bringing node-w2 and its sbx-system DaemonSet pods online once sandbox Pod is created.
+            h.objects.set("nodes//node-w2", savedNode)
+            h.objects.set("pods/sbx-system/sbx-node-proxy-node-w2", savedNp)
+            h.objects.set("pods/sbx-system/sbx-snapshot-proxy-node-w2", savedSp)
+            h.objects.set("pods/sbx-system/sbx-blob-cache-node-w2", savedBc)
+          }
+          return origFetch(url, init)
+        },
+      }
+      h.claimHandlers.push(async (_target, _payload, onLine) => ({
+        status: 200,
+        topology: "direct",
+        done: (async () => {
+          onLine("S:booting")
+          onLine("S:ready")
+        })(),
+      }))
+
+      const def = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+
+      const inst = await Effect.runPromise(
+        service.create(
+          {
+            name: "zero-node",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: h.fullEdgeEgressSpec,
+            getCompactBundle: async () => "H4sIAAAAAAAA/init",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+      await Effect.runPromise(inst.streamBoot!("", () => {}))
+
+      expect(postedPodNames).toEqual(["zero-node"])
+      expect(postedSharedAnn).toBe("1")
+      expect(h.proxyCalls.some((c) => c.op === "put" && c.target.port === 8081 && c.target.namespace === "sbx-system")).toBe(true)
+      expect(h.proxyCalls.some((c) => c.op === "put" && c.target.port === 8445 && c.target.namespace === "sbx-system")).toBe(true)
+    } finally {
+      setInProcessNitroScheduler(null)
+      h.cleanup()
+    }
+  })
 })
