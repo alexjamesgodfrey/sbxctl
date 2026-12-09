@@ -27,14 +27,15 @@ import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import type { Identity, SignIn } from "../core/auth.ts"
 import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
-import type { PluginCommand } from "../core/plugin.ts"
 import { selfCommand } from "../core/self.ts"
-import { startNitroSchedulerServer } from "../providers/nitro/scheduler.ts"
+import { getInProcessNitroScheduler, setInProcessNitroScheduler, startNitroSchedulerServer } from "../providers/nitro/scheduler.ts"
 import { checkedPerson, WAKE_FOR, WAKE_UNOWNED, type PersonInfo } from "../core/served.ts"
 import { account, me } from "../core/shared.ts"
+import type { Store } from "../core/state.ts"
 import type { About, Me } from "./client.ts"
-import { readPersonSettings, type Sections } from "../core/person-settings.ts"
-import { readTeamSettings, type TeamSections } from "../core/team-settings.ts"
+import { onPersonSettingsWritten, readPersonSettings, type Sections } from "../core/person-settings.ts"
+import { onTeamSettingsWritten, readTeamSettings, type TeamSections } from "../core/team-settings.ts"
+import { createInProcessRunner, directProvidersOf, profileCommands } from "./in-process.ts"
 import { catalogStateOf, defaultsProfileOf, profileWithTeam, sectionsForClient, tomlRoot } from "../core/toml.ts"
 import { STATE_DIR } from "../core/host.ts"
 import type { StateProvider } from "../core/state-provider.ts"
@@ -47,6 +48,12 @@ export interface ServeOptions {
   readonly say: (line: string) => void
   /** How this sbx is started again for a request (tests). */
   readonly self?: ReadonlyArray<string>
+  /** Run control-plane commands in-process instead of spawning child `bun` processes. Default: true unless `self` is given. */
+  readonly inProcess?: boolean
+  /** Shared SQLite state store for in-process execution (defaults to `new Store()`). */
+  readonly store?: Store
+  /** TTL for cached person/team settings reads in milliseconds (default 30_000; 0 disables caching). */
+  readonly settingsCacheTtlMs?: number
   /** How often it acts on the schedules of the shared profiles it serves to people who sign in
    * (`wake --due`); 0: never. A minute, as a cron would. */
   readonly wakeEveryMs?: number
@@ -73,6 +80,27 @@ const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1"])
 const HEARTBEAT_MS = 10_000
 /** A way in that this process carries, if nobody connects to it: how long it is kept. */
 const CARRY_IDLE_MS = 60_000
+const DEFAULT_SETTINGS_CACHE_TTL_MS = 30_000
+/** Commands whose execution never consults per-person settings (team settings still apply via `teamOf`). */
+const NO_SETTINGS_COMMANDS = new Set(["_instance", "_provider", "_records", "_secret", "ls"])
+
+/** First command word after an optional leading `--provider P`, for skipping per-person settings reads. */
+const leadingCommand = (body: Record<string, unknown>): string => {
+  const words = Array.isArray(body.argv)
+    ? (body.argv as unknown[]).filter((w): w is string => typeof w === "string")
+    : typeof body.command === "string"
+      ? body.command.split(" ").filter(Boolean)
+      : []
+  if (words[0] === "--provider") return words[2] ?? ""
+  if (words[0]?.startsWith("--provider=")) return words[1] ?? ""
+  return words[0] ?? ""
+}
+
+const mutatesSettings = (argv: ReadonlyArray<string>): boolean => {
+  const start = argv[0] === "--provider" ? 2 : argv[0]?.startsWith("--provider=") ? 1 : 0
+  const words = argv.slice(start).filter((w) => !w.startsWith("-"))
+  return words[0] === "profile" && (words[1] === "set" || words[1] === "unset")
+}
 
 class Refused extends Error {
   constructor(
@@ -115,16 +143,6 @@ const row = (argv: ReadonlyArray<string>): CommandInfo | undefined => {
   const found = rowsFor(words)
   return found.length === 1 ? found[0] : undefined
 }
-
-/** Direct (unproxied) providers for a profile, falling back to `profile` when already direct. */
-const directProvidersOf = (profile: ProfileConfig) =>
-  providersOf(profile.direct ? { provider: profile.direct.providers[0]!, providers: profile.direct.providers } : profile)
-
-/** Plugin and provider commands defined for a profile, preserving their owning plugin/provider id. */
-const profileCommands = (profile: ProfileConfig): ReadonlyArray<{ readonly command: PluginCommand; readonly plugin: string }> => [
-  ...profile.plugins.flatMap((plugin) => (plugin.commands ?? []).map((command) => ({ command, plugin: plugin.id }))),
-  ...directProvidersOf(profile).flatMap((provider) => (provider.commands ?? []).map((command) => ({ command, plugin: provider.name }))),
-]
 
 export const serve = (options: ServeOptions) => {
   const { root, say } = options
@@ -234,9 +252,10 @@ export const serve = (options: ServeOptions) => {
         const catalog = await readCatalog(catalogState!)
         // Made again only when it changed: what each sign-in verified stays known until then.
         const seen = JSON.stringify(catalog)
-        if (seen !== lastCatalog) {
+          if (seen !== lastCatalog) {
           const before = [...now.profiles.keys()].join(", ")
           now = build(catalog)
+          inProcess?.invalidateAll()
           const after = [...now.profiles.keys()].join(", ")
           if (after !== before) say(`serving ${after || "no profile"}`)
         }
@@ -256,6 +275,35 @@ export const serve = (options: ServeOptions) => {
 
   const carries = new Map<string, Carry>()
   const nitroScheduler = startNitroSchedulerServer()
+  const useInProcess = options.inProcess ?? !options.self
+  if (useInProcess) setInProcessNitroScheduler(nitroScheduler.registry)
+  const inProcess = useInProcess ? createInProcessRunner({ getRoot: () => now.root, ...(options.store ? { store: options.store } : {}) }) : null
+
+  const settingsTtlMs = options.settingsCacheTtlMs ?? DEFAULT_SETTINGS_CACHE_TTL_MS
+  const personSettingsCache = new Map<string, { readonly at: number; readonly value: Sections }>()
+  const teamSettingsCache = new Map<string, { readonly at: number; readonly value: TeamSections }>()
+  const invalidatePersonSettings = (stateDesc: string | undefined, profileName: string, person: string) => {
+    const suffix = `\0${profileName}\0${person}`
+    for (const k of personSettingsCache.keys()) {
+      if (k.endsWith(suffix) && (!stateDesc || k.startsWith(`${stateDesc}\0`))) personSettingsCache.delete(k)
+    }
+  }
+  const invalidateTeamSettings = (stateDesc: string | undefined, profileName: string) => {
+    const suffix = `\0${profileName}`
+    for (const k of teamSettingsCache.keys()) {
+      if (k.endsWith(suffix) && (!stateDesc || k.startsWith(`${stateDesc}\0`))) teamSettingsCache.delete(k)
+    }
+    withTeams.delete(profileName)
+    inProcess?.invalidateProfile(profileName)
+  }
+  const invalidateAfterSubprocess = (profileName: string, person: string | undefined, argv: ReadonlyArray<string>) => {
+    if (person) invalidatePersonSettings(undefined, profileName, person)
+    if (argv.includes("--team") || now.root.toml?.profiles?.[profileName] === undefined) {
+      invalidateTeamSettings(undefined, profileName)
+    }
+  }
+  const unsubPerson = onPersonSettingsWritten((state, profileName, person) => invalidatePersonSettings(state.description, profileName, person))
+  const unsubTeam = onTeamSettingsWritten((state, profileName) => invalidateTeamSettings(state.description, profileName))
   const dropCarry = (id: string) => {
     const carry = carries.get(id)
     if (!carry) return
@@ -264,22 +312,28 @@ export const serve = (options: ServeOptions) => {
     carry.child.kill()
   }
 
+  interface CallerOpts {
+    readonly needPersonSettings?: boolean
+    readonly needTeamSettings?: boolean
+    readonly freshSettings?: boolean
+  }
+
   /**
    * Who a request is from, for the profile it names. One that names none (who am I, what do you
    * serve) is asked of the default profile first and then of the others: a profile can let in
    * someone the default one does not know, such as a program that only it is for.
    */
-  const caller = async (request: Request, named: unknown): Promise<Caller> => {
-    if (typeof named === "string" && named) return callerOf(request, named)
+  const caller = async (request: Request, named: unknown, opts: CallerOpts = {}): Promise<Caller> => {
+    if (typeof named === "string" && named) return callerOf(request, named, opts)
     const { defaultProfile, home, profiles } = now
     try {
-      return await callerAt(request, home)
+      return await callerAt(request, home, opts)
     } catch (first) {
       if (!(first instanceof Refused) || first.status !== 401 || !request.headers.get("authorization")) throw first
       for (const name of profiles.keys()) {
         if (name === defaultProfile) continue
         try {
-          return await callerOf(request, name)
+          return await callerOf(request, name, opts)
         } catch {
           // Not this one's either: the next.
         }
@@ -306,13 +360,13 @@ export const serve = (options: ServeOptions) => {
     )
   }
 
-  const callerOf = async (request: Request, name: string): Promise<Caller> => {
+  const callerOf = async (request: Request, name: string, opts: CallerOpts = {}): Promise<Caller> => {
     const profile = now.profiles.get(name)
     if (!profile) throw new Refused(404, `this control plane has no profile called ${name}: ${now.profiles.size ? `it serves ${[...now.profiles.keys()].join(", ")}` : "it has none yet (`sbx profile add NAME --control`)"}`)
-    return callerAt(request, profile)
+    return callerAt(request, profile, opts)
   }
 
-  const callerAt = async (request: Request, profile: ProfileConfig): Promise<Caller> => {
+  const callerAt = async (request: Request, profile: ProfileConfig, opts: CallerOpts = {}): Promise<Caller> => {
     let person: PersonInfo = {}
     const sent = request.headers.get("x-sbx-person")
     if (sent) {
@@ -330,9 +384,18 @@ export const serve = (options: ServeOptions) => {
       const accessToken = request.headers.get("x-sbx-access-token")?.trim()
       const identity = await profile.auth.verify(token, accessToken ? { accessToken } : {})
       if (bare(profile)) return { profile, identity, person }
-      // Theirs, and the team's as admins changed them here: read for each request.
-      const [settings, team] = await Promise.all([settingsOf(profile, identity.person), teamOf(profile)])
-      return { profile: withTeamOf(profile, team), identity, person, settings, team }
+      const fresh = opts.freshSettings === true
+      const [settings, team] = await Promise.all([
+        opts.needPersonSettings === false ? Promise.resolve(undefined) : settingsOf(profile, identity.person, fresh),
+        opts.needTeamSettings === false ? Promise.resolve(undefined) : teamOf(profile, fresh),
+      ])
+      return {
+        profile: team ? withTeamOf(profile, team) : profile,
+        identity,
+        person,
+        ...(settings !== undefined ? { settings } : {}),
+        ...(team !== undefined ? { team } : {}),
+      }
     } catch (cause) {
       if (cause instanceof Refused) throw cause
       throw new Refused(401, text(cause))
@@ -340,20 +403,34 @@ export const serve = (options: ServeOptions) => {
   }
 
   /** A person's own settings for a profile, from where it keeps its sandboxes; none without such a place. */
-  const settingsOf = async (profile: ProfileConfig, person: string): Promise<Sections> => {
+  const settingsOf = async (profile: ProfileConfig, person: string, fresh = false): Promise<Sections> => {
     if (!profile.state) return {}
+    const key = `${profile.state.description}\0${profile.name}\0${person}`
+    if (!fresh && settingsTtlMs > 0) {
+      const hit = personSettingsCache.get(key)
+      if (hit && Date.now() - hit.at < settingsTtlMs) return hit.value
+    }
     try {
-      return await readPersonSettings(profile.state, profile.name, person)
+      const value = await readPersonSettings(profile.state, profile.name, person)
+      if (settingsTtlMs > 0) personSettingsCache.set(key, { at: Date.now(), value })
+      return value
     } catch (cause) {
       throw new Refused(503, `could not read ${person}'s settings for ${profile.name} from ${profile.state.description}: ${text(cause)}`)
     }
   }
 
   /** The team's settings for a profile, from where it keeps its sandboxes; none without such a place. */
-  const teamOf = async (profile: ProfileConfig): Promise<TeamSections> => {
+  const teamOf = async (profile: ProfileConfig, fresh = false): Promise<TeamSections> => {
     if (!profile.state) return {}
+    const key = `${profile.state.description}\0${profile.name}`
+    if (!fresh && settingsTtlMs > 0) {
+      const hit = teamSettingsCache.get(key)
+      if (hit && Date.now() - hit.at < settingsTtlMs) return hit.value
+    }
     try {
-      return await readTeamSettings(profile.state, profile.name)
+      const value = await readTeamSettings(profile.state, profile.name)
+      if (settingsTtlMs > 0) teamSettingsCache.set(key, { at: Date.now(), value })
+      return value
     } catch (cause) {
       throw new Refused(503, `could not read the team's settings for ${profile.name} from ${profile.state.description}: ${text(cause)}`)
     }
@@ -400,7 +477,8 @@ export const serve = (options: ServeOptions) => {
     if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_EMAIL: who.identity.email, SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }), SBX_TEAM_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.team ?? {} }) })
     else {
       delete env.SBX_PERSON_SETTINGS
-      delete env.SBX_TEAM_SETTINGS
+      if (who.team) env.SBX_TEAM_SETTINGS = JSON.stringify({ profile: who.profile.name, sections: who.team })
+      else delete env.SBX_TEAM_SETTINGS
     }
     for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key]
     const child = Bun.spawn([...self, ...(bare(who.profile) ? [] : ["-p", who.profile.name]), ...argv], { env: env as Record<string, string>, stdin: stdin === undefined ? "ignore" : "pipe", stdout: "pipe", stderr: "pipe" })
@@ -451,9 +529,59 @@ export const serve = (options: ServeOptions) => {
   /** One command, answered as it runs: a line of JSON for each piece it prints, and one for how it ended. */
   const run = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, signal: AbortSignal): Response => {
     takes(who, argv)
-    const child = start(who, argv, stdin)
     const encoder = new TextEncoder()
     let closed = false
+    if (inProcess?.canHandle(who, argv)) {
+      const ac = new AbortController()
+      const forwardAbort = () => ac.abort()
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const send = (event: Record<string, unknown>) => {
+            if (closed) return
+            try {
+              controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`))
+            } catch {
+              closed = true
+            }
+          }
+          const beat = setInterval(() => send({}), HEARTBEAT_MS)
+          if (signal.aborted) ac.abort()
+          else signal.addEventListener("abort", forwardAbort, { once: true })
+          void inProcess
+            .run(who, argv, stdin, {
+              stdout: (chunk) => send({ out: chunk }),
+              stderr: (chunk) => send({ err: chunk }),
+              onEvent: (event) => send({ event }),
+              onResult: (res) => send({ sandbox: res.sandbox, firstBoot: res.firstBoot, ...(res.urls ? { urls: res.urls } : {}) }),
+              signal: ac.signal,
+            })
+            .then(async (exit) => {
+              if (exit === 0 && changes(argv)) await reload()
+              send({ exit })
+            })
+            .catch((cause) => send({ error: text(cause) }))
+            .finally(() => {
+              clearInterval(beat)
+              signal.removeEventListener("abort", forwardAbort)
+              if (!closed) {
+                closed = true
+                try {
+                  controller.close()
+                } catch {
+                  // Already gone.
+                }
+              }
+            })
+        },
+        cancel() {
+          closed = true
+          ac.abort()
+        },
+      })
+      return new Response(body, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-store", "x-accel-buffering": "no" } })
+    }
+    const child = start(who, argv, stdin)
+    const invalidateAfter = mutatesSettings(argv)
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         const send = (event: Record<string, unknown>) => {
@@ -481,6 +609,7 @@ export const serve = (options: ServeOptions) => {
         void Promise.all([pump(child.stdout as ReadableStream<Uint8Array>, "out"), pump(child.stderr as ReadableStream<Uint8Array>, "err"), child.exited])
           // What it changed is served before it is said to be done: the next request has it.
           .then(async ([, , exit]) => {
+            if (exit === 0 && invalidateAfter) invalidateAfterSubprocess(who.profile.name, who.identity?.person, argv)
             if (exit === 0 && changes(argv)) await reload()
             send({ exit })
           })
@@ -515,8 +644,13 @@ export const serve = (options: ServeOptions) => {
   }
   /** The same without asking whether a client may send it: for what this process starts itself. */
   const complete = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
+    if (inProcess?.canHandle(who, argv)) {
+      const done = await inProcess.complete(who, argv, stdin, more[WAKE_FOR])
+      return { exit: done.exit, stdout: done.stdout, stderr: done.stderr, document: done.document }
+    }
     const child = start(who, argv, stdin, more)
     const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout as ReadableStream<Uint8Array>).text(), new Response(child.stderr as ReadableStream<Uint8Array>).text(), child.exited])
+    if (exit === 0 && mutatesSettings(argv)) invalidateAfterSubprocess(who.profile.name, who.identity?.person, argv)
     let document: unknown
     try {
       document = JSON.parse(stdout)
@@ -549,6 +683,12 @@ export const serve = (options: ServeOptions) => {
     const instance = String(body.instance ?? "")
     const port = Number(body.port)
     if (!instance || !Number.isInteger(port) || port < 1 || port > 65535) throw new Refused(400, 'a way in is asked for with { "instance": ID, "port": N }')
+    const provFlag = providerOf(who, body.provider)
+    if (inProcess) {
+      await inProcess.findInstance(who, instance, typeof body.provider === "string" ? body.provider : undefined).catch((cause) => {
+        throw new Refused(404, text(cause))
+      })
+    }
     // Who connects is this process's to say: what the sandbox hears of it, a client can't make up.
     let from = ""
     try {
@@ -557,7 +697,7 @@ export const serve = (options: ServeOptions) => {
       from = ""
     }
     const metadata = JSON.stringify({ user: account(who.identity?.person ?? me()), ...(from ? { from } : {}) })
-    const child = start(who, [...providerOf(who, body.provider), "_connect", instance, "--port", String(port), "--metadata", metadata], "")
+    const child = start(who, [...provFlag, "_connect", instance, "--port", String(port), "--metadata", metadata], "")
     // Its first line is the way in. It then stays for as long as that way in needs it to.
     const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
     const decoder = new TextDecoder()
@@ -612,41 +752,50 @@ export const serve = (options: ServeOptions) => {
    */
   const wakeEvery = options.wakeEveryMs ?? 60_000
   let stopped = false
-  const wakingNow = new Set<string>()
-  const wakeDue = async (profile: ProfileConfig) => {
-    if (wakingNow.has(profile.name)) return
-    wakingNow.add(profile.name)
-    const own: Caller = { profile, identity: null, person: {} }
-    try {
-      const { sandboxes } = await ask<{ sandboxes: Array<{ owner?: string; plugins?: { core?: { wake?: unknown } } }> }>(own, ["_records"])
-      const makers = [...new Set(sandboxes.filter((sandbox) => sandbox.plugins?.core?.wake).map((sandbox) => (sandbox.owner ? account(sandbox.owner) : WAKE_UNOWNED)))]
-      for (const maker of makers.length ? makers : [WAKE_UNOWNED]) {
-        // Stopped meanwhile: nothing more is started.
-        if (stopped) return
-        let who = own
-        if (maker !== WAKE_UNOWNED) {
-          let settings: Sections = {}
-          try {
-            settings = await settingsOf(profile, maker)
-          } catch (cause) {
-            say(`scheduled wakes in ${profile.name}: ${maker}'s own settings were not read, so their sandboxes wake with the team's: ${text(cause)}`)
-          }
-          let team: TeamSections = {}
-          try {
-            team = await teamOf(profile)
-          } catch (cause) {
-            say(`scheduled wakes in ${profile.name}: the team's settings were not read, so sandboxes wake as the file says: ${text(cause)}`)
-          }
-          who = { profile, identity: { subject: `sbx-wake:${maker}`, person: maker, admin: false }, person: {}, settings, team }
+  const wakingNow = new Map<string, Promise<void>>()
+  const wakeDue = (profile: ProfileConfig): Promise<void> => {
+    if (stopped || wakingNow.has(profile.name)) return Promise.resolve()
+    const task = (async () => {
+      let profileTeam: TeamSections = {}
+      if (profile.state) {
+        try {
+          profileTeam = await teamOf(profile)
+        } catch (cause) {
+          say(`scheduled wakes in ${profile.name}: the team's settings were not read, so sandboxes wake as the file says: ${text(cause)}`)
         }
-        const done = await complete(who, ["wake", "--due", "--json"], undefined, { [WAKE_FOR]: maker })
-        if (done.exit !== 0) say(`scheduled wakes in ${profile.name}${maker === WAKE_UNOWNED ? "" : ` for ${maker}`}: ${done.stderr.trim().split("\n").pop() || `exit ${done.exit}`}`)
       }
-    } catch (cause) {
-      say(`scheduled wakes in ${profile.name}: ${text(cause)}`)
-    } finally {
+      if (stopped) return
+      const effective = withTeamOf(profile, profileTeam)
+      const own: Caller = { profile: effective, identity: null, person: {}, ...(Object.keys(profileTeam).length ? { team: profileTeam } : {}) }
+      try {
+        const { sandboxes } = await ask<{ sandboxes: Array<{ owner?: string; plugins?: { core?: { wake?: unknown } } }> }>(own, ["_records"])
+        if (stopped) return
+        const makers = [...new Set(sandboxes.filter((sandbox) => sandbox.plugins?.core?.wake).map((sandbox) => (sandbox.owner ? account(sandbox.owner) : WAKE_UNOWNED)))]
+        for (const maker of makers.length ? makers : [WAKE_UNOWNED]) {
+          // Stopped meanwhile: nothing more is started.
+          if (stopped) return
+          let who = own
+          if (maker !== WAKE_UNOWNED) {
+            let settings: Sections = {}
+            try {
+              settings = await settingsOf(profile, maker)
+            } catch (cause) {
+              say(`scheduled wakes in ${profile.name}: ${maker}'s own settings were not read, so their sandboxes wake with the team's: ${text(cause)}`)
+            }
+            if (stopped) return
+            who = { profile: effective, identity: { subject: `sbx-wake:${maker}`, person: maker, admin: false }, person: {}, settings, team: profileTeam }
+          }
+          const done = await complete(who, ["wake", "--due", "--json"], undefined, { [WAKE_FOR]: maker })
+          if (done.exit !== 0) say(`scheduled wakes in ${profile.name}${maker === WAKE_UNOWNED ? "" : ` for ${maker}`}: ${done.stderr.trim().split("\n").pop() || `exit ${done.exit}`}`)
+        }
+      } catch (cause) {
+        say(`scheduled wakes in ${profile.name}: ${text(cause)}`)
+      }
+    })().finally(() => {
       wakingNow.delete(profile.name)
-    }
+    })
+    wakingNow.set(profile.name, task)
+    return task
   }
   // Profiles made here later are acted on too, from the next minute on.
   const wakes = wakeEvery > 0 && (now.scheduled.length || catalogState) ? setInterval(() => now.scheduled.forEach((profile) => void wakeDue(profile)), wakeEvery) : undefined
@@ -755,7 +904,25 @@ export const serve = (options: ServeOptions) => {
     if (path === "/healthz") return new Response("ok\n")
     await fresh()
     if (path === "/v1" && request.method === "GET") {
-      return json({ name: "sbxctl", version: pkg.version, profiles: [...now.profiles.keys()], defaultProfile: now.defaultProfile ?? "", signIn: now.signIn } satisfies About)
+      let providerFacts: About["providerFacts"]
+      if (inProcess) {
+        const teamed = new Map<string, ProfileConfig>()
+        const teamKeys = new Map<string, string>()
+        await Promise.all(
+          [...now.profiles.entries()].map(async ([name, profile]) => {
+            if (!profile.state) {
+              teamed.set(name, profile)
+              return
+            }
+            const team = await teamOf(profile).catch(() => null)
+            if (team === null) return
+            teamed.set(name, withTeamOf(profile, team))
+            if (Object.keys(team).length) teamKeys.set(name, JSON.stringify(team))
+          }),
+        )
+        if (teamed.size) providerFacts = await inProcess.providerFactsFor(teamed, teamKeys).catch(() => undefined)
+      }
+      return json({ name: "sbxctl", version: pkg.version, profiles: [...now.profiles.keys()], defaultProfile: now.defaultProfile ?? "", signIn: now.signIn, ...(providerFacts ? { providerFacts } : {}) } satisfies About)
     }
     const carried = /^\/v1\/carry\/([A-Za-z0-9_-]+)$/.exec(path)
     if (carried) {
@@ -766,25 +933,41 @@ export const serve = (options: ServeOptions) => {
       return upgrade({ id: carried[1]! }) ? undefined : json({ error: "this is a WebSocket" }, 426)
     }
     if (path === "/v1/me" && request.method === "GET") {
-      const who = await caller(request, url.searchParams.get("profile"))
+      const who = await caller(request, url.searchParams.get("profile"), { needPersonSettings: false, needTeamSettings: false })
       return json({ person: who.identity?.person ?? me(), email: who.identity?.email ?? null, admin: who.identity?.admin ?? true, signedIn: who.identity !== null } satisfies Me)
     }
     // The profiles as a person's machine uses them, with their own settings in: what lets a
     // machine with nothing but a sign-in use them (`sbx login`). Only for a configuration that is
     // data: code runs where it is read, and is not handed out.
     if (path === "/v1/config" && request.method === "GET") {
-      const who = await caller(request, url.searchParams.get("profile"))
+      const who = await caller(request, url.searchParams.get("profile"), { freshSettings: true })
       const { root, profiles, defaultProfile = "" } = now
       if (!root.toml) return json({ error: "this control plane's configuration is code, which it does not hand out: a machine uses its profiles with a config of its own ([control] url)" }, 404)
-      const all: Record<string, unknown> = {}
-      for (const name of profiles.keys()) {
-        // Only what they may use: a profile that would refuse them is not theirs to be handed.
-        if (who.identity && name !== who.profile.name && !(await admits(request, name))) continue
-        const settings = who.identity ? (name === who.profile.name ? who.settings : await settingsOf(profiles.get(name)!, who.identity.person)) : undefined
-        const team = who.identity ? (name === who.profile.name ? who.team : await teamOf(profiles.get(name)!)) : undefined
-        all[name] = sectionsForClient(root.toml, name, settings, team)
+      const admittedNames = await Promise.all(
+        [...profiles.keys()].map(async (name) => (!who.identity || name === who.profile.name || (await admits(request, name)) ? name : null)),
+      )
+      const visible = new Map<string, ProfileConfig>()
+      for (const name of admittedNames) if (name) visible.set(name, profiles.get(name)!)
+      const resolved = await Promise.all(
+        [...visible.entries()].map(async ([name, profile]) => {
+          const [settings, team] = who.identity
+            ? name === who.profile.name
+              ? [who.settings, who.team]
+              : await Promise.all([settingsOf(profile, who.identity.person, true), teamOf(profile, true)])
+            : [undefined, undefined]
+          return { name, profile, settings, team }
+        }),
+      )
+      const entries = resolved.map(({ name, settings, team }) => [name, sectionsForClient(root.toml!, name, settings, team)] as const)
+      const teamed = new Map<string, ProfileConfig>()
+      const teamKeys = new Map<string, string>()
+      for (const { name, profile, team } of resolved) {
+        teamed.set(name, team ? withTeamOf(profile, team) : profile)
+        if (team && Object.keys(team).length) teamKeys.set(name, JSON.stringify(team))
       }
-      return json({ defaultProfile: defaultProfile in all ? defaultProfile : (Object.keys(all)[0] ?? defaultProfile), profiles: all, person: who.identity?.person ?? me() })
+      const providerFacts = inProcess ? await inProcess.providerFactsFor(teamed, teamKeys).catch(() => undefined) : undefined
+      const all = Object.fromEntries(entries)
+      return json({ defaultProfile: defaultProfile in all ? defaultProfile : (Object.keys(all)[0] ?? defaultProfile), profiles: all, person: who.identity?.person ?? me(), ...(providerFacts ? { providerFacts } : {}) })
     }
     if (path === "/v1/commands" && request.method === "GET") {
       const who = await caller(request, url.searchParams.get("profile"))
@@ -804,7 +987,8 @@ export const serve = (options: ServeOptions) => {
     } catch {
       return json({ error: "the request is a JSON object" }, 400)
     }
-    const who = await caller(request, body.profile)
+    const skipPerson = path === "/v1/connect" || ((path === "/v1/run" || path === "/v1/call") && NO_SETTINGS_COMMANDS.has(leadingCommand(body)))
+    const who = await caller(request, body.profile, { needPersonSettings: !skipPerson, needTeamSettings: true })
     const argv = (): string[] => {
       if (Array.isArray(body.argv)) return body.argv as string[]
       // The same command as its parts: { "command": "up", "args": ["api"], "options": { "repo": "acme/app" } }.
@@ -878,6 +1062,17 @@ export const serve = (options: ServeOptions) => {
   return {
     server,
     nitroScheduler,
-    stop: () => ((stopped = true), clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), nitroScheduler.stop(), server.stop(true)),
+    stop: () => {
+      stopped = true
+      clearInterval(wakes)
+      unsubPerson()
+      unsubTeam()
+      carries.forEach((_carry, id) => dropCarry(id))
+      if (useInProcess && getInProcessNitroScheduler() === nitroScheduler.registry) setInProcessNitroScheduler(null)
+      void inProcess?.dispose()
+      nitroScheduler.stop()
+      server.stop(true)
+      return Promise.allSettled([...wakingNow.values()]).then(() => undefined)
+    },
   }
 }

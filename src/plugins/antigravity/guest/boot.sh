@@ -1,3 +1,4 @@
+# sbx-parallel: agents
 # Antigravity: Google's CLI on PATH as `agy`, where T3 finds it, and the registered MCP servers
 # in root's config. Nobody is signed in by this: a person does that themselves.
 [ -e /opt/sbx/disabled/agy ] && mv /opt/sbx/disabled/agy /usr/local/bin/agy

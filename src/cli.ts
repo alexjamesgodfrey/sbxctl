@@ -13,6 +13,7 @@ import { homedir } from "node:os"
 import { basename } from "node:path"
 import { helpText, usageText } from "./commands.ts"
 import { runPinned } from "./core/pin.ts"
+import { releaseHeld } from "./core/shared.ts"
 import { knownAsleep, tryCachedProxy, tryFastForward } from "./plugins/ssh/fast.ts"
 
 // The name it was run as: shells leave the invoked path in `_`; a compiled binary is its own name.
@@ -111,6 +112,12 @@ const main = async (argv: string[]): Promise<number> => {
   if (command === "tui") {
     await (await import("./tui/main.ts")).runTui()
     return 0
+  }
+  // Interrupted while holding a shared sandbox's lock: give it back, so nobody waits for it.
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.on(signal, () => {
+      void releaseHeld().finally(() => process.exit(130))
+    })
   }
   const { runCli } = await import("./cli-main.ts")
   return runCli({ ...parsed, command }, PROG, HELP)

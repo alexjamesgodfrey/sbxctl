@@ -39,9 +39,9 @@ export interface CommandInfo {
 
 /** Where each command runs for a profile with a control plane; one that is not here is `local`. */
 const CONTROL: Readonly<Record<string, CommandInfo["control"]>> = {
-  up: "both", sleep: "both", rm: "both", ls: "both", "preview ls": "both", "preview rm": "both",
+  up: "both", sleep: "both", rm: "both", restore: "both", ls: "both", "preview ls": "both", "preview rm": "both",
   "profile ls": "forward", "profile add": "forward", "profile rm": "forward", "team ls": "forward", "team add": "forward", "team rm": "forward", "profile settings": "forward", "profile set": "forward", "profile unset": "forward", "profile history": "forward",
-  inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", doctor: "forward", "cron status": "forward",
+  snapshot: "forward", inspect: "forward", activity: "forward", logs: "forward", plan: "forward", run: "forward", setup: "forward", wake: "forward", tag: "forward", doctor: "forward", "cron status": "forward",
 }
 
 /** The options a usage line names: `[--repo URL]` takes a value, `[--pair]` is a switch. */

@@ -33,8 +33,9 @@ const { makeEngine } = await import("../src/core/engine.ts")
 // Where sbx keeps its state in this process: this file's own directory, unless another test
 // file was first to import core/host.ts.
 const { STATE_DIR } = await import("../src/core/host.ts")
-const { checkedPerson } = await import("../src/core/served.ts")
+const { checkedPerson, runWithQuietStdout, runWithServedContext } = await import("../src/core/served.ts")
 const { account, me } = await import("../src/core/shared.ts")
+const { person: knowledgePerson } = await import("../src/knowledge/person.ts")
 const state = await import("../src/core/state.ts")
 const { tomlRoot } = await import("../src/core/toml.ts")
 const { fileState } = await import("../src/state/file.ts")
@@ -253,8 +254,8 @@ beforeEach(() => world.reset())
 describe("the command table", () => {
   test("says where each command runs for a profile with a control plane", () => {
     const where = (kind: string) => COMMANDS.filter((c) => c.control === kind).map((c) => c.name)
-    expect(where("both")).toEqual(["up", "sleep", "rm", "ls", "preview ls", "preview rm"])
-    expect(where("forward")).toEqual(["inspect", "activity", "logs", "plan", "run", "setup", "wake", "tag", "profile ls", "profile add", "profile settings", "profile set", "profile unset", "profile history", "profile rm", "team ls", "team add", "team rm", "doctor", "cron status"])
+    expect(where("both")).toEqual(["up", "sleep", "rm", "restore", "ls", "preview ls", "preview rm"])
+    expect(where("forward")).toEqual(["snapshot", "inspect", "activity", "logs", "plan", "run", "setup", "wake", "tag", "profile ls", "profile add", "profile settings", "profile set", "profile unset", "profile history", "profile rm", "team ls", "team add", "team rm", "doctor", "cron status"])
     // What is about the machine it is typed on, or sets up a cloud account, stays there.
     for (const name of ["pair", "url", "profile default", "config import", "state setup", "cron setup", "trust", "skill setup", "login", "serve", "tui"]) {
       expect(COMMANDS.find((c) => c.name === name)!.control, name).toBe("local")
@@ -994,7 +995,7 @@ describe("a control plane's scheduled wakes", () => {
     try {
       await until(() => wakes().length >= 3)
     } finally {
-      p.stop()
+      await p.stop()
     }
     expect(p.lines).toContain("acting on the schedules of team, broken every 0s (`sbx wake --due`)")
     const [ada, bo, nobody] = wakes()
@@ -1015,7 +1016,7 @@ describe("a control plane's scheduled wakes", () => {
     try {
       await until(() => wakes().length >= 2 && p.lines.some((line) => line.includes("broken")))
     } finally {
-      p.stop()
+      await p.stop()
     }
     expect(wakes()[0]!.env).toMatchObject({ SBX_WAKE_FOR: "-" })
     expect(p.lines).toContain("scheduled wakes in broken: the state provider said no")
@@ -1029,7 +1030,7 @@ describe("a control plane's scheduled wakes", () => {
     try {
       await until(() => world.calls().filter((call) => call.argv[0] === "(done)").length >= 2)
     } finally {
-      p.stop()
+      await p.stop()
       delete process.env.STUB_WAKE_MS
     }
     // Each run of the team's starts with its list, after the one before it is done.
@@ -1133,5 +1134,850 @@ describe("the control plane's Nitro locality scheduler", () => {
       local.stop()
     }
     await expect(fetch(`${schedUrl}/v1/snapshot-fresh?clusterKey=us-west-2:sbx:sbx`)).rejects.toThrow()
+  })
+})
+
+describe("in-process control plane, streaming boot events, providerFacts & settings TTL cache", () => {
+  test("runs concurrent requests in-process with isolated identity/settings/stdout, streams boot events + final sandbox frame, and embeds providerFacts", async () => {
+    const { emitControlBootEvent, served, servedPerson } = await import("../src/core/served.ts")
+    const { controlProvider } = await import("../src/control/provider.ts")
+    const { makeMirror } = await import("../src/control/mirror.ts")
+    const provider = fakeProvider()
+    const baseState = fileState({ path: join(TMP, "inproc-state.db") })
+    const stateGets: string[] = []
+    const countedState: typeof baseState = {
+      ...baseState,
+      get: (key) => (stateGets.push(key), baseState.get(key)),
+    }
+    await writePersonSetting(baseState, "team", "ada", "git.name", "Ada Lovelace")
+    await writePersonSetting(baseState, "team", "bo", "git.name", "Bo Tester")
+
+    // Plugin that emits boot milestones and checks isolated caller identity during concurrent ops.
+    const eventsPlugin: SandboxPlugin = {
+      id: "events-probe",
+      kind: "tool",
+      admit: async (ctx) => {
+        emitControlBootEvent("ssh:ready")
+        emitControlBootEvent(`t3:pair-url:https://secret.example/${ctx.sandbox.name}`)
+        await Bun.sleep(25)
+        ctx.say(`admitted ${ctx.sandbox.name} as ${me()} served=${served()} key=${servedPerson().key ?? "none"}`)
+      },
+      commands: [
+        {
+          name: "whoami-inproc",
+          summary: "print isolated caller info",
+          remote: true,
+          run: async (ctx) => {
+            await Bun.sleep(25)
+            console.log(JSON.stringify({ user: me(), served: served(), person: servedPerson(), profile: ctx.profile.name }))
+          },
+        },
+      ],
+    }
+
+    const auth = oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com"] })
+    const inProcStore = new state.Store(":memory:")
+    const srvRoot = rootFromInput(join(TMP, "inproc.ts"), {
+      profiles: {
+        team: { provider: provider.definition, plugins: [eventsPlugin], ...SETTINGS, state: countedState, auth },
+      },
+    })
+    const srv = serve({ root: srvRoot, host: "127.0.0.1", port: 0, say: () => {}, store: inProcStore, wakeEveryMs: 0 })
+    const base = `http://127.0.0.1:${srv.server.port}`
+    try {
+      // 1. GET /v1 embeds providerFacts and client.about() caches them so controlProvider needs ZERO `_provider` RPCs.
+      const aboutDoc = await client.about(base)
+      expect(aboutDoc.providerFacts?.team?.fake).toMatchObject({
+        name: "fake",
+        lifetimeLimit: true,
+      })
+      const { SandboxProvider } = await import("../src/core/provider.ts")
+      const proxied = controlProvider(provider.definition, { url: base }, "team")
+      // Even without SBX_TOKEN, providerFacts are served straight from disk cache populated by about()!
+      const svc = await Effect.runPromise(Effect.scoped(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(proxied.layer))))
+      expect(svc.name).toBe("fake")
+      expect(svc.capabilities.has("snapshots")).toBe(true)
+
+      // 2. Concurrent in-process requests for ada and bo never cross-talk identity, person, or stdout.
+      const adaPerson = Buffer.from(JSON.stringify({ key: "ssh-ed25519 AAAA ada@mac", gitName: "Ada" })).toString("base64")
+      const boPerson = Buffer.from(JSON.stringify({ key: "ssh-ed25519 BBBB bo@linux", gitName: "Bo" })).toString("base64")
+      const [adaRes, boRes] = await Promise.all([
+        post(base, "/v1/call", { argv: ["whoami-inproc"] }, { ...(await as("ada@example.com")), "x-sbx-person": adaPerson }),
+        post(base, "/v1/call", { argv: ["whoami-inproc"] }, { ...(await as("bo@example.com")), "x-sbx-person": boPerson }),
+      ])
+      expect(adaRes.status).toBe(200)
+      expect(boRes.status).toBe(200)
+      expect(adaRes.body.document).toEqual({ user: "ada", served: true, person: { key: "ssh-ed25519 AAAA ada@mac", gitName: "Ada" }, profile: "team" })
+      expect(boRes.body.document).toEqual({ user: "bo", served: true, person: { key: "ssh-ed25519 BBBB bo@linux", gitName: "Bo" }, profile: "team" })
+
+      // 3. Settings TTL cache: a second call for ada within 30s does NOT re-read settings/team from state;
+      //    and /v1/me + _provider skip settings reads altogether.
+      const beforeGets = stateGets.length
+      await post(base, "/v1/call", { argv: ["whoami-inproc"] }, await as("ada@example.com"))
+      await fetch(`${base}/v1/me`, { headers: await as("bo@example.com") })
+      await post(base, "/v1/call", { argv: ["_provider"] }, await as("bo@example.com"))
+      expect(stateGets.slice(beforeGets)).toEqual([])
+
+      // 4. Streaming `up` via client.ask() emits live boot events + final `{ sandbox, firstBoot, urls }` frame,
+      //    without leaking `t3:pair-url:` to stderr logs, and mirror.adopt() populates local store with 0 `_records`.
+      process.env.SBX_TOKEN = (await as("ada@example.com")).authorization.slice(7)
+      try {
+        const events: string[] = []
+        let stderrText = ""
+        const first = await client.ask(
+          base,
+          { profile: "team", argv: ["up", "streamed", "--no-open"], person: { key: "ssh-ed25519 AAAA ada@mac" } },
+          {
+            stdout: () => {},
+            stderr: (chunk) => {
+              stderrText += chunk
+            },
+            onEvent: (ev) => void events.push(ev),
+          },
+        )
+        expect(first.exit).toBe(0)
+        expect(events).toEqual(["created", "ssh:ready", "t3:pair-url:https://secret.example/streamed"])
+        expect(stderrText).not.toContain("t3:pair-url:")
+        expect(stderrText).toContain("admitted streamed as ada served=true key=ssh-ed25519 AAAA ada@mac")
+        expect(first.result).toBeDefined()
+        expect(first.result!.firstBoot).toBe(true)
+        expect(first.result!.sandbox).toMatchObject({ name: "streamed", profile: "team", status: "awake", owner: "ada" })
+
+        const clientStore = new state.Store(":memory:")
+        const mirror = makeMirror({ url: base }, clientStore, resolveProfile("team", { provider: provider.definition, control: { url: base }, ...SETTINGS }))
+        expect(mirror.adopt(first.result!.sandbox)).toBe(true)
+        expect(clientStore.get("streamed")).toMatchObject({ name: "streamed", status: "awake", owner: "ada" })
+
+        // Second `up` on already-awake sandbox reports firstBoot = false.
+        const second = await client.ask(base, { profile: "team", argv: ["up", "streamed", "--no-open"] }, { stdout: () => {}, stderr: () => {} })
+        expect(second.exit).toBe(0)
+        expect(second.result?.firstBoot).toBe(false)
+      } finally {
+        delete process.env.SBX_TOKEN
+      }
+    } finally {
+      srv.stop()
+    }
+  })
+
+  test("caches OIDC token_endpoint across refreshes and serves stale handedConfigs without blocking", async () => {
+    // 1. Login caches tokenEndpoint in Kept so renewal skips /.well-known/openid-configuration.
+    client.logout(TEAM)
+    issuing.email = "ada@example.com"
+    issuing.ttl = 3600
+    await client.login(TEAM, { say: () => {} })
+    const keptDir = join(STATE_DIR, "control")
+    const keptFile = join(keptDir, (await Array.fromAsync(new Bun.Glob("*.json").scan(keptDir))).find((name) => /^[0-9a-f]{16}\.json$/.test(name))!)
+    const keptBefore = JSON.parse(readFileSync(keptFile, "utf8")) as { tokenEndpoint?: string; url: string }
+    expect(keptBefore.tokenEndpoint).toBe(`${ISSUER}/token`)
+
+    // 2. Stale handedConfig returns immediately (stale-while-revalidate) while refreshing in the background.
+    const file = join(TMP, "swr.toml")
+    writeFileSync(
+      file,
+      `[profiles.swr]\nprovider = "modal"\n[profiles.swr.modal]\nprofile = "t"\n[profiles.swr.ssh]\nenabled = true\n` +
+        `[profiles.swr.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\n`,
+    )
+    const toml = tomlRoot(file)
+    const srv = serve({ root: toml, host: "127.0.0.1", port: 0, say: () => {}, wakeEveryMs: 0 })
+    const at = `http://127.0.0.1:${srv.server.port}`
+    try {
+      await client.login(at, { token: await idToken("ada@example.com"), say: () => {} })
+      const fetched = await client.fetchConfig(at)
+      expect(fetched.providerFacts?.swr?.modal).toMatchObject({ name: "modal" })
+      // Age the cached config file past HANDED_SECONDS (600s) and mutate its defaultProfile sentinel.
+      const configFile = join(keptDir, (await Array.fromAsync(new Bun.Glob("*.config.json").scan(keptDir))).find((name) => {
+        try {
+          return (JSON.parse(readFileSync(join(keptDir, name), "utf8")) as { url?: string }).url === at
+        } catch {
+          return false
+        }
+      })!)
+      writeFileSync(configFile, JSON.stringify({ ...fetched, at: Math.floor(Date.now() / 1000) - 3600, defaultProfile: "stale-sentinel" }))
+      const handed = await client.handedConfigs()
+      // Immediate return gives the stale cached copy (non-blocking SWR).
+      expect(handed.find((h) => h.url === at)?.defaultProfile).toBe("stale-sentinel")
+      // Background revalidation updates the file on disk shortly after.
+      for (let i = 0; i < 40; i++) {
+        const cur = JSON.parse(readFileSync(configFile, "utf8")) as { defaultProfile: string }
+        if (cur.defaultProfile === "swr") break
+        await Bun.sleep(25)
+      }
+      expect((JSON.parse(readFileSync(configFile, "utf8")) as { defaultProfile: string }).defaultProfile).toBe("swr")
+    } finally {
+      client.logout(at)
+      client.logout(TEAM)
+      srv.stop()
+    }
+  })
+
+  test("aborting a streaming in-process request interrupts its Effect fiber and releases state locks", async () => {
+    const provider = fakeProvider()
+    const kept = fileState({ path: join(TMP, "abort-state.db") })
+    let interrupted = false
+    let started!: () => void
+    const startedP = new Promise<void>((r) => {
+      started = r
+    })
+    const hangPlugin: SandboxPlugin = {
+      id: "hang",
+      kind: "tool",
+      preflight: () =>
+        Effect.sync(() => {
+          started()
+        }).pipe(
+          Effect.andThen(Effect.never),
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              interrupted = true
+            }),
+          ),
+        ),
+    }
+    const auth = oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com"] })
+    const srvRoot = rootFromInput(join(TMP, "abort.ts"), {
+      profiles: { team: { provider: provider.definition, plugins: [hangPlugin], ...SETTINGS, state: kept, auth } },
+    })
+    const srv = serve({ root: srvRoot, host: "127.0.0.1", port: 0, say: () => {}, store: new state.Store(":memory:"), wakeEveryMs: 0 })
+    const base = `http://127.0.0.1:${srv.server.port}`
+    process.env.SBX_TOKEN = (await as("ada@example.com")).authorization.slice(7)
+    try {
+      const ac = new AbortController()
+      const req = client.ask(base, { profile: "team", argv: ["up", "cancelme", "--no-open"] }, { stdout: () => {}, stderr: () => {}, signal: ac.signal }).catch(() => "aborted")
+      await startedP
+      ac.abort()
+      await req
+      for (let i = 0; i < 40 && !interrupted; i++) await Bun.sleep(25)
+      expect(interrupted).toBe(true)
+      // Lock was released by Effect.ensuring when the fiber interrupted.
+      for (let i = 0; i < 40 && (await kept.get("lock/cancelme")) !== null; i++) await Bun.sleep(25)
+      expect(await kept.get("lock/cancelme")).toBeNull()
+    } finally {
+      delete process.env.SBX_TOKEN
+      srv.stop()
+    }
+  })
+
+  test("Seam A + C4: streams live bootEvents, client up + urls makes 0 _records RPCs, and client snapshot + restore forward cleanly", async () => {
+    const provider = fakeProvider({
+      exec: (command) =>
+        command.includes("cat /run/sbx/state")
+          ? {
+              stdout: [
+                "E:ssh:ready",
+                "E:t3:ready",
+                "E:t3:pair-url:https://pair.example/secret-tok-123",
+                "E:overlay:ready",
+                "S:ready",
+              ].join("\n") + "\n",
+            }
+          : {},
+    })
+    const auth = oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com"] })
+    const netPlugin: SandboxPlugin = {
+      id: "testnet",
+      kind: "network",
+      register: (ctx) => {
+        ctx.registry.network = {
+          kind: "tailscale",
+          hostname: (sb) => sb,
+          url: async (sb) => `https://${sb}.test.ts.net`,
+          forwards: true,
+        }
+      },
+    }
+    const srvRoot = rootFromInput(join(TMP, "seam-ab.ts"), {
+      profiles: { team: { provider: provider.definition, plugins: [netPlugin], ...SETTINGS, auth } },
+    })
+    const srv = serve({ root: srvRoot, host: "127.0.0.1", port: 0, say: () => {}, store: new state.Store(":memory:"), wakeEveryMs: 0 })
+
+    // Track every HTTP request hitting the control plane via a lightweight passthrough proxy.
+    const recordedCalls: Array<{ readonly path: string; readonly argv?: ReadonlyArray<string> }> = []
+    const proxy = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (req) => {
+        const url = new URL(req.url)
+        let bodyText: string | undefined
+        if (req.method === "POST") {
+          bodyText = await req.text()
+          try {
+            const parsed = JSON.parse(bodyText) as { argv?: ReadonlyArray<string> }
+            recordedCalls.push({ path: url.pathname, ...(parsed.argv ? { argv: parsed.argv } : {}) })
+          } catch {
+            recordedCalls.push({ path: url.pathname })
+          }
+        } else {
+          recordedCalls.push({ path: url.pathname })
+        }
+        return fetch(`http://127.0.0.1:${srv.server.port}${url.pathname}${url.search}`, {
+          method: req.method,
+          headers: req.headers,
+          ...(bodyText !== undefined ? { body: bodyText } : {}),
+        })
+      },
+    })
+    const proxyUrl = `http://127.0.0.1:${proxy.port}`
+    process.env.SBX_TOKEN = await idToken("ada@example.com")
+    try {
+      // Seed providerFacts via GET /v1 so controlProvider skips `_provider` too.
+      await client.about(proxyUrl)
+      recordedCalls.length = 0
+
+      const said: string[] = []
+      const clientNet: SandboxPlugin = {
+        ...netPlugin,
+        bring: () => (said.push("bring"), { key: "ssh-ed25519 AAAA ada@laptop" }),
+        bootEvent: (_ctx, _inst, ev) => void said.push(`event:${ev}`),
+        ready: (_ctx, _inst, opts) => void said.push(`ready:pair=${opts.pair}`),
+      }
+      const clientProfile = resolveProfile("team", { provider: provider.definition, plugins: [clientNet], control: { url: proxyUrl }, ...SETTINGS })
+      const clientStore = new state.Store(":memory:")
+      const clientEngine = await Effect.runPromise(
+        makeEngine({ ...clientProfile, dir: DIR, settings: FULL }, clientStore).pipe(Effect.provide(clientProfile.provider.layer)),
+      )
+
+      const liveEvents: string[] = []
+      const stderrBefore = lines.length
+      await Effect.runPromise(clientEngine.up("stream-api", { open: false, onBootEvent: (ev) => void liveEvents.push(ev) }))
+      const upStderr = lines.slice(stderrBefore).join("\n")
+
+      // Seam A: live boot events streamed end-to-end while keeping pair URL out of logs!
+      expect(liveEvents).toEqual([
+        "created",
+        "ssh:ready",
+        "t3:ready",
+        "t3:pair-url:https://pair.example/secret-tok-123",
+        "overlay:ready",
+      ])
+      expect(upStderr).not.toContain("secret-tok-123")
+      expect(upStderr).not.toContain("t3:pair-url:")
+
+      // Client plugin received bootEvent + ready with firstBoot pair=true.
+      expect(said).toContain("event:t3:pair-url:https://pair.example/secret-tok-123")
+      expect(said).toContain("ready:pair=true")
+
+      // Client adopted the sandbox record and resolved urls({ refresh: false }) with ZERO `_records` RPCs!
+      expect(clientStore.get("stream-api")).toMatchObject({ name: "stream-api", profile: "team", status: "awake", owner: "ada" })
+      const urls = await Effect.runPromise(clientEngine.urls("stream-api", { refresh: false }))
+      expect(urls).toEqual([{ name: "sandbox", url: "https://stream-api.test.ts.net" }])
+
+      const recordsCalls = recordedCalls.filter((c) => c.argv?.includes("_records"))
+      const runUpCalls = recordedCalls.filter((c) => c.path === "/v1/run" && c.argv?.[0] === "up")
+      expect(recordsCalls).toEqual([])
+      expect(runUpCalls.length).toBe(1)
+
+      // Second `up` on already-awake sandbox reports firstBoot=false -> pair=false, still 0 `_records` RPCs.
+      said.length = 0
+      recordedCalls.length = 0
+      await Effect.runPromise(clientEngine.up("stream-api", { open: false }))
+      expect(said).toContain("ready:pair=false")
+      expect(recordedCalls.filter((c) => c.argv?.includes("_records"))).toEqual([])
+
+      // C4: Control-plane client `snapshot` and `restore` forward cleanly.
+      const snap = await Effect.runPromise(clientEngine.snapshot("stream-api"))
+      expect(snap.sandbox).toBe("stream-api")
+      expect(snap.snapshotId).toBeTruthy()
+      const listed = await Effect.runPromise(clientEngine.snapshots("stream-api"))
+      expect(listed.current).toBe(snap.snapshotId)
+      const restored = await Effect.runPromise(clientEngine.restore("stream-api", { snapshotId: snap.snapshotId, wake: false }))
+      expect(restored).toEqual({ sandbox: "stream-api", snapshotId: snap.snapshotId, status: "asleep" })
+      expect(clientStore.get("stream-api")).toMatchObject({ status: "asleep", snapshotId: snap.snapshotId })
+    } finally {
+      delete process.env.SBX_TOKEN
+      proxy.stop(true)
+      srv.stop()
+    }
+  })
+
+  test("Regression Bugs 2, 4, 6 & M1: AsyncLocalStorage personLayer/admin, knowledge/person isolation, runtime invalidation, and factsCache recovery", async () => {
+    const prevUser = process.env.SBX_USER
+    const prevAdmin = process.env.SBX_PERSON_ADMIN
+    delete process.env.SBX_USER
+    delete process.env.SBX_PERSON_ADMIN
+    try {
+      const tomlPath = join(TMP, "als-person-layer.toml")
+      writeFileSync(
+        tomlPath,
+        `[profiles.team]\nprovider = "modal"\n[profiles.team.modal]\nprofile = "t"\n[profiles.team.models]\nenabled = true\nkey_secret = "team-key"\n`,
+      )
+      const root = tomlRoot(tomlPath)
+      runWithServedContext(
+        {
+          served: true,
+          user: "ada",
+          admin: true,
+          personSettings: { profile: "team", sections: { models: { key_secret: "p.ada.my-key" } } },
+        },
+        () => {
+          const descAdmin = root.describe!("team")
+          const keyRow = descAdmin.sections.find((s) => s.name === "models")?.entries.find((e) => e.key === "key_secret")
+          expect(keyRow?.value).toBe("p.ada.my-key")
+          expect(descAdmin.ignored).not.toContain("models.key_secret")
+          const cpuRow = descAdmin.sections.find((s) => s.name === "sandbox")?.entries.find((e) => e.key === "cpu")
+          expect(cpuRow?.changeable).toBe(true)
+        },
+      )
+      runWithServedContext(
+        {
+          served: true,
+          user: "ada",
+          admin: false,
+          personSettings: { profile: "team", sections: { models: { key_secret: "p.bob.stolen-key" } } },
+        },
+        () => {
+          const descNonAdmin = root.describe!("team")
+          expect(descNonAdmin.ignored).toContain("models.key_secret")
+          const cpuRow = descNonAdmin.sections.find((s) => s.name === "sandbox")?.entries.find((e) => e.key === "cpu")
+          expect(cpuRow?.changeable).toBe(false)
+        },
+      )
+
+      const [pAda, pBo] = await Promise.all([
+        runWithServedContext({ served: true, user: "ada" }, () => knowledgePerson()),
+        runWithServedContext({ served: true, user: "bo" }, () => knowledgePerson()),
+      ])
+      expect(pAda).toBe("ada")
+      expect(pBo).toBe("bo")
+    } finally {
+      if (prevUser !== undefined) process.env.SBX_USER = prevUser
+      if (prevAdmin !== undefined) process.env.SBX_PERSON_ADMIN = prevAdmin
+    }
+
+    // Bug 6 + M1: changing team settings invalidates cached ManagedRuntime; failed providerFactsFor recovers on retry.
+    const { createInProcessRunner } = await import("../src/control/in-process.ts")
+    const { Layer } = await import("effect")
+    const { SandboxProvider } = await import("../src/core/provider.ts")
+    let providerBuilds = 0
+    const makeTrackedProvider = (tag: string, failOnce = false) => {
+      const fake = fakeProvider({ description: `fake-${tag}` })
+      let fails = failOnce ? 1 : 0
+      return {
+        ...fake.definition,
+        layer: Layer.effect(
+          SandboxProvider,
+          Effect.gen(function* () {
+            if (fails-- > 0) return yield* Effect.fail(new SbxError({ message: "transient facts error" }))
+            providerBuilds++
+            const svc = yield* SandboxProvider
+            return { ...svc, description: `fake-${tag}` }
+          }).pipe(Effect.provide(fake.definition.layer)),
+        ),
+      }
+    }
+    const p1 = makeTrackedProvider("v1")
+    const p2 = makeTrackedProvider("v2")
+    const rtRoot = rootFromInput(join(TMP, "rt-inval.ts"), {
+      profiles: { team: { provider: p1, plugins: [], ...SETTINGS } },
+    })
+    const runner = createInProcessRunner({ root: rtRoot, store: new state.Store(":memory:") })
+    try {
+      const profV1 = rtRoot.profile("team")
+      const r1 = await runner.complete({ profile: profV1, identity: { subject: "s", person: "ada", admin: true }, person: {}, team: { nitro: { cpu: 2 } } }, ["_provider"], undefined)
+      expect(r1.exit).toBe(0)
+      expect((r1.document as { description: string }).description).toBe("fake-v1")
+      expect(providerBuilds).toBe(1)
+
+      runner.invalidateProfile("team")
+      const profV2 = { ...profV1, provider: p2, providers: [p2], direct: { providers: [p2] } }
+      const r2 = await runner.complete({ profile: profV2, identity: { subject: "s", person: "ada", admin: true }, person: {}, team: { nitro: { cpu: 4 } } }, ["_provider"], undefined)
+      expect(r2.exit).toBe(0)
+      expect((r2.document as { description: string }).description).toBe("fake-v2")
+      expect(providerBuilds).toBe(2)
+
+      // M1: rejected providerFactsFor deletes poisoned entry and succeeds on next attempt.
+      const flakey = makeTrackedProvider("flakey", true)
+      const flakeyProf = { ...profV1, provider: flakey, providers: [flakey], direct: { providers: [flakey] } }
+      await expect(runner.providerFactsFor(new Map([["flakey", flakeyProf]]))).rejects.toThrow("transient facts error")
+      const recovered = await runner.providerFactsFor(new Map([["flakey", flakeyProf]]))
+      expect(recovered.flakey?.fake?.description).toBe("fake-flakey")
+    } finally {
+      await runner.dispose()
+    }
+  })
+
+  test("C2, H1, H4, M1: cross-profile /v1/connect 404, in-process strict checks, concurrent quiet stdout, team settings under NO_SETTINGS_COMMANDS, and scoped invalidation", async () => {
+    const { createInProcessRunner } = await import("../src/control/in-process.ts")
+    const pAlpha = fakeProvider()
+    const pBeta = fakeProvider()
+    const kept = fileState({ path: join(TMP, "audit-c2-h4.db") })
+    const stateReads: string[] = []
+    const counted: typeof kept = { ...kept, get: (k) => (stateReads.push(k), kept.get(k)) }
+    await writePersonSetting(kept, "alpha", "ada", "git.name", "Ada Alpha")
+    await writePersonSetting(kept, "alpha", "bo", "git.name", "Bo Alpha")
+    await writeTeamSetting(kept, "alpha", "ada", "sandbox.cpu", 16)
+
+    const auth = oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com", "bo@example.com"], admins: ["ada@example.com"] })
+    const auditRoot = rootFromInput(join(TMP, "audit-c2.ts"), {
+      profiles: {
+        alpha: { provider: pAlpha.definition, plugins: [], ...SETTINGS, state: counted, auth },
+        beta: { provider: pBeta.definition, plugins: [], ...SETTINGS, state: counted, auth },
+      },
+    })
+    const auditStore = new state.Store(":memory:")
+    const srv = serve({ root: auditRoot, host: "127.0.0.1", port: 0, say: () => {}, store: auditStore, wakeEveryMs: 0 })
+    const base = `http://127.0.0.1:${srv.server.port}`
+    try {
+      const adaHdr = await as("ada@example.com")
+      const boHdr = await as("bo@example.com")
+      process.env.SBX_TOKEN = adaHdr.authorization.slice(7)
+      // Boot box on profile `alpha` so it gets an instanceId owned by `alpha`.
+      const up = await client.ask(base, { profile: "alpha", argv: ["up", "alpha-box", "--no-open"] }, { stdout: () => {}, stderr: () => {} })
+      expect(up.exit).toBe(0)
+      const instanceId = up.result!.sandbox.instanceId!
+
+      // C2: calling /v1/connect for alpha's instanceId against profile `beta` must return 404.
+      const cross = await post(base, "/v1/connect", { profile: "beta", instance: instanceId, port: 2222 }, adaHdr)
+      expect(cross.status).toBe(404)
+    } finally {
+      delete process.env.SBX_TOKEN
+      srv.stop()
+    }
+
+    // M1: writing Ada's person settings via `profile set` invalidates Ada without busting Bo's cache,
+    // and changing team settings invalidates the team cache for everyone on the profile.
+    const m1File = join(TMP, "m1-inval.toml")
+    writeFileSync(
+      m1File,
+      `[profiles.alpha]\nprovider = "modal"\n[profiles.alpha.modal]\nprofile = "m"\n[profiles.alpha.ssh]\nenabled = true\n` +
+        `[profiles.alpha.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com", "bo@example.com"]\nadmins = ["ada@example.com"]\n`,
+    )
+    const m1Toml = tomlRoot(m1File)
+    const m1Kept = fileState({ path: join(TMP, "m1-inval.db") })
+    const m1Reads: string[] = []
+    const m1Counted: typeof m1Kept = { ...m1Kept, get: (k) => (m1Reads.push(k), m1Kept.get(k)) }
+    await writePersonSetting(m1Kept, "alpha", "ada", "git.name", "Ada Alpha")
+    await writePersonSetting(m1Kept, "alpha", "bo", "git.name", "Bo Alpha")
+    const m1Srv = serve({ root: { ...m1Toml, profile: (n) => ({ ...m1Toml.profile(n), state: m1Counted }) }, host: "127.0.0.1", port: 0, say: () => {}, store: new state.Store(":memory:"), wakeEveryMs: 0 })
+    const m1Base = `http://127.0.0.1:${m1Srv.server.port}`
+    try {
+      const adaHdr = await as("ada@example.com")
+      const boHdr = await as("bo@example.com")
+      await post(m1Base, "/v1/call", { profile: "alpha", argv: ["profile", "settings", "alpha", "--json"] }, adaHdr)
+      await post(m1Base, "/v1/call", { profile: "alpha", argv: ["profile", "settings", "alpha", "--json"] }, boHdr)
+      m1Reads.length = 0
+      await post(m1Base, "/v1/call", { profile: "alpha", argv: ["profile", "settings", "alpha", "--json"] }, adaHdr)
+      await post(m1Base, "/v1/call", { profile: "alpha", argv: ["profile", "settings", "alpha", "--json"] }, boHdr)
+      expect(m1Reads.filter((k) => k.startsWith("settings/") || k.startsWith("team/"))).toEqual([])
+
+      const mut = await post(m1Base, "/v1/call", { profile: "alpha", argv: ["profile", "set", "alpha", "git.name", "Ada New"] }, adaHdr)
+      expect(mut.status).toBe(200)
+      expect(mut.body.exit).toBe(0)
+      m1Reads.length = 0
+      await post(m1Base, "/v1/call", { profile: "alpha", argv: ["profile", "settings", "alpha", "--json"] }, adaHdr)
+      await post(m1Base, "/v1/call", { profile: "alpha", argv: ["profile", "settings", "alpha", "--json"] }, boHdr)
+      expect(m1Reads.filter((k) => k.startsWith("settings/") || k.startsWith("team/"))).toEqual(["settings/alpha/ada"])
+
+      const mutTeam = await post(m1Base, "/v1/call", { profile: "alpha", argv: ["profile", "set", "alpha", "sandbox.cpu", "32", "--team"] }, adaHdr)
+      expect(mutTeam.status).toBe(200)
+      expect(mutTeam.body.exit).toBe(0)
+      m1Reads.length = 0
+      await post(m1Base, "/v1/call", { profile: "alpha", argv: ["profile", "settings", "alpha", "--json"] }, boHdr)
+      expect(m1Reads.filter((k) => k.startsWith("settings/") || k.startsWith("team/"))).toEqual(["team/alpha"])
+    } finally {
+      m1Srv.stop()
+    }
+
+    // H1: in-process runner validates _secret action, NO_PROVIDER, profile/team commands, and concurrent quiet stdout.
+    const runner = createInProcessRunner({ root: auditRoot, store: new state.Store(":memory:") })
+    try {
+      const caller = { profile: auditRoot.profile("alpha"), identity: { subject: "s", person: "ada", admin: true }, person: {} }
+      const badSecret = await runner.complete(caller, ["_secret"], JSON.stringify({ action: "delete", name: "k" }))
+      expect(badSecret.exit).toBe(1)
+
+      const badProv = await runner.complete(caller, ["ls", "--provider", "fake"], undefined)
+      expect(badProv.exit).toBe(2)
+
+      const profLs = await runner.complete(caller, ["profile", "ls", "--json"], undefined)
+      expect(profLs.exit).toBe(0)
+      expect((profLs.document as { profiles: unknown[] }).profiles.length).toBeGreaterThanOrEqual(2)
+
+      const teamFile = join(TMP, "h1-team.toml")
+      writeFileSync(
+        teamFile,
+        `[defaults]\nprovider = "modal"\n[defaults.modal]\nprofile = "m"\n[defaults.ssh]\nenabled = true\n` +
+          `[defaults.state]\nprovider = "file"\npath = ${JSON.stringify(join(TMP, "h1-team.db"))}\n` +
+          `[defaults.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\nadmins = ["ada@example.com"]\n` +
+          `[profiles.team]\nprovider = "modal"\n`,
+      )
+      const teamRoot = tomlRoot(teamFile)
+      const teamRunner = createInProcessRunner({ root: teamRoot, store: new state.Store(":memory:") })
+      try {
+        const teamLs = await teamRunner.complete({ profile: teamRoot.profile("team"), identity: { subject: "s", person: "ada", admin: true }, person: {} }, ["team", "ls", "--json"], undefined)
+        expect(teamLs.exit).toBe(0)
+        expect((teamLs.document as { you: string }).you).toBe("ada")
+      } finally {
+        await teamRunner.dispose()
+      }
+
+      const prevLs = await runner.complete(caller, ["preview", "ls", "--json"], undefined)
+      expect(prevLs.exit).toBe(0)
+      expect(prevLs.document).toHaveProperty("previews")
+
+      // H1: runWithQuietStdout inside scope A does not silence stdout in concurrent scope B.
+      let outA = ""
+      let outB = ""
+      await Promise.all([
+        runWithServedContext({ served: true, user: "ada", stdout: (c) => void (outA += c), stderr: () => {} }, () =>
+          runWithQuietStdout(async () => {
+            const { currentServedContext } = await import("../src/core/served.ts")
+            currentServedContext()!.stdout!("suppressed-A\n")
+            await Bun.sleep(20)
+          }),
+        ),
+        runWithServedContext({ served: true, user: "bo", stdout: (c) => void (outB += c), stderr: () => {} }, async () => {
+          await Bun.sleep(5)
+          const { currentServedContext } = await import("../src/core/served.ts")
+          currentServedContext()!.stdout!("visible-B\n")
+        }),
+      ])
+      expect(outA).toBe("")
+      expect(outB).toBe("visible-B\n")
+    } finally {
+      await runner.dispose()
+    }
+
+    // H4: NO_SETTINGS_COMMANDS (`ls`, `_instance`) skip per-person settings yet still pass cached team settings,
+    // and scheduled `wake --due` loads team settings too.
+    const h4Root = rootFromInput(join(TMP, "h4.ts"), {
+      profiles: { alpha: auditRoot.profile("alpha") },
+    })
+    const h4Srv = serve({ root: h4Root, host: "127.0.0.1", port: 0, say: () => {}, self: SELF, wakeEveryMs: 0 })
+    try {
+      world.reset()
+      await post(`http://127.0.0.1:${h4Srv.server.port}`, "/v1/call", { profile: "alpha", argv: ["ls", "--json"] }, await as("ada@example.com"))
+      const lsEnv = world.calls()[0]!.env
+      expect(JSON.parse(lsEnv.SBX_PERSON_SETTINGS!)).toEqual({ profile: "alpha", sections: {} })
+      expect(JSON.parse(lsEnv.SBX_TEAM_SETTINGS!)).toEqual({ profile: "alpha", sections: { sandbox: { cpu: 16 } } })
+    } finally {
+      h4Srv.stop()
+    }
+
+    // Also verify H4 in wakeDue: a short wakeEveryMs run receives cached team settings too.
+    const wakeFile = join(TMP, "h4-wake.toml")
+    writeFileSync(
+      wakeFile,
+      `[profiles.team]\nprovider = "modal"\n[profiles.team.modal]\nprofile = "m"\n[profiles.team.ssh]\nenabled = true\n` +
+        `[profiles.team.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\n`,
+    )
+    const wakeToml = tomlRoot(wakeFile)
+    const wakeKept = fileState({ path: join(TMP, "h4-wake.db") })
+    await writeTeamSetting(wakeKept, "team", "ada", "sandbox.cpu", 12)
+    const wakeSrv = serve({
+      root: { ...wakeToml, profile: (n) => ({ ...wakeToml.profile(n), state: wakeKept }) },
+      host: "127.0.0.1",
+      port: 0,
+      say: () => {},
+      self: SELF,
+      wakeEveryMs: 40,
+    })
+    world.reset()
+    try {
+      for (let i = 0; i < 40 && !world.calls().some((c) => c.argv.includes("--due")); i++) await Bun.sleep(25)
+      const dueCall = world.calls().find((c) => c.argv.includes("--due"))
+      expect(dueCall).toBeDefined()
+      expect(JSON.parse(dueCall!.env.SBX_TEAM_SETTINGS!)).toEqual({ profile: "team", sections: { sandbox: { cpu: 12 } } })
+    } finally {
+      wakeSrv.stop()
+    }
+  })
+
+  test("PR #64 review fixes: callerProfile isolation, authoritative firstBoot, handedConfigs expiry guard, teamed providerFacts, and multi-provider secondary up --json", async () => {
+    const { Layer } = await import("effect")
+    const { SandboxProvider } = await import("../src/core/provider.ts")
+    const { createInProcessRunner } = await import("../src/control/in-process.ts")
+    const auth = oidc({ issuer: ISSUER, clientId: "sbx", allow: ["ada@example.com"], admins: ["ada@example.com"] })
+
+    // 1. Cross-profile callerProfile() isolation: alpha calling `profile ls` must not poison beta's cache entry.
+    const cpTomlPath = join(TMP, "pr64-caller.toml")
+    writeFileSync(
+      cpTomlPath,
+      `[profiles.alpha]\nprovider = "modal"\n[profiles.alpha.modal]\nprofile = "m-alpha"\n[profiles.alpha.ssh]\nenabled = true\n` +
+        `[profiles.alpha.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\nadmins = ["ada@example.com"]\n` +
+        `[profiles.beta]\nprovider = "modal"\n[profiles.beta.modal]\nprofile = "m-beta"\n[profiles.beta.ssh]\nenabled = true\n` +
+        `[profiles.beta.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\nadmins = ["ada@example.com"]\n`,
+    )
+    const cpRoot = tomlRoot(cpTomlPath)
+    const cpRunner = createInProcessRunner({ root: cpRoot, store: new state.Store(":memory:") })
+    try {
+      const sameTeam = { sandbox: { cpu: 12 } }
+      const samePerson = { git: { name: "Ada" } }
+      const lsRes = await cpRunner.complete(
+        { profile: cpRoot.profile("alpha"), identity: { subject: "s", person: "ada", admin: true }, person: {}, team: sameTeam, settings: samePerson },
+        ["profile", "ls", "--json"],
+        undefined,
+      )
+      expect(lsRes.exit).toBe(0)
+      const betaPlan = await cpRunner.complete(
+        { profile: cpRoot.profile("beta"), identity: { subject: "s", person: "ada", admin: true }, person: {}, team: sameTeam, settings: samePerson },
+        ["plan", "box", "--json"],
+        undefined,
+      )
+      expect(betaPlan.exit).toBe(0)
+      expect((betaPlan.document as { resources: { cpu: number } }).resources.cpu).toBe(12)
+    } finally {
+      await cpRunner.dispose()
+    }
+
+    // 2. Authoritative firstBoot (`fresh = true`, already-awake, and `--snapshot`) + 5. multi-provider secondary up.
+    const p1 = fakeProvider()
+    const p2Base = fakeProvider()
+    const p2Def = {
+      ...p2Base.definition,
+      name: "fake2",
+      layer: Layer.effect(
+        SandboxProvider,
+        Effect.map(SandboxProvider, (svc) => ({ ...svc, name: "fake2" })),
+      ).pipe(Layer.provide(p2Base.definition.layer)),
+    }
+    const netPlugin: SandboxPlugin = {
+      id: "pr64-net",
+      kind: "network",
+      register: (ctx) => {
+        ctx.registry.network = {
+          kind: "tailscale",
+          hostname: (n) => n,
+          url: async (n) => `https://${n}.${ctx.provider.name}.test`,
+        }
+      },
+    }
+    const mpRoot = rootFromInput(join(TMP, "pr64-mp.ts"), {
+      profiles: {
+        "fresh-prof": { provider: p1.definition, plugins: [netPlugin], ...SETTINGS, fresh: true, auth },
+        multi: { provider: p1.definition, providers: [p1.definition, p2Def], plugins: [netPlugin], ...SETTINGS, auth },
+      },
+    })
+    const mpStore = new state.Store(":memory:")
+    const mpSrv = serve({ root: mpRoot, host: "127.0.0.1", port: 0, say: () => {}, store: mpStore, wakeEveryMs: 0 })
+    const mpBase = `http://127.0.0.1:${mpSrv.server.port}`
+    process.env.SBX_TOKEN = await idToken("ada@example.com")
+    try {
+      const f1 = await client.ask(mpBase, { profile: "fresh-prof", argv: ["up", "fb-box", "--no-open"] }, { stdout: () => {}, stderr: () => {} })
+      expect(f1.exit).toBe(0)
+      expect(f1.result?.firstBoot).toBe(true)
+
+      const fAwake = await client.ask(mpBase, { profile: "fresh-prof", argv: ["up", "fb-box", "--no-open"] }, { stdout: () => {}, stderr: () => {} })
+      expect(fAwake.exit).toBe(0)
+      expect(fAwake.result?.firstBoot).toBe(false)
+
+      const fSleep = await client.ask(mpBase, { profile: "fresh-prof", argv: ["sleep", "fb-box"] }, { stdout: () => {}, stderr: () => {} })
+      expect(fSleep.exit).toBe(0)
+      expect(mpStore.get("fb-box")?.snapshotId).toBeTruthy()
+
+      const fWakeAgain = await client.ask(mpBase, { profile: "fresh-prof", argv: ["up", "fb-box", "--no-open"] }, { stdout: () => {}, stderr: () => {} })
+      expect(fWakeAgain.exit).toBe(0)
+      expect(fWakeAgain.result?.firstBoot).toBe(true)
+
+      const seedUp = await client.ask(mpBase, { profile: "multi", argv: ["up", "seed-box", "--no-open"] }, { stdout: () => {}, stderr: () => {} })
+      expect(seedUp.exit).toBe(0)
+      const seedSnap = await client.ask(mpBase, { profile: "multi", argv: ["sleep", "seed-box"] }, { stdout: () => {}, stderr: () => {} })
+      expect(seedSnap.exit).toBe(0)
+      const snapId = seedSnap.result?.sandbox?.snapshotId ?? mpStore.get("seed-box")?.snapshotId!
+      const forkSnap = await client.ask(mpBase, { profile: "multi", argv: ["up", "from-snap", "--snapshot", snapId, "--no-open"] }, { stdout: () => {}, stderr: () => {} })
+      expect(forkSnap.exit).toBe(0)
+      expect(forkSnap.result?.firstBoot).toBe(false)
+
+      // 5. Secondary provider wakeup on a fresh clientStore via control-plane engine must resolve urls without error.
+      const secUp = await client.ask(mpBase, { profile: "multi", argv: ["up", "--provider", "fake2", "sec-box", "--no-open"] }, { stdout: () => {}, stderr: () => {} })
+      expect(secUp.exit).toBe(0)
+      expect(secUp.result?.sandbox.plugins.core?.provider).toBe("fake2")
+
+      const clientProfile = resolveProfile("multi", {
+        provider: p1.definition,
+        providers: [p1.definition, p2Def],
+        plugins: [netPlugin],
+        control: { url: mpBase },
+        ...SETTINGS,
+      })
+      const clientStore = new state.Store(":memory:")
+      const clientEngine = await Effect.runPromise(
+        makeEngine({ ...clientProfile, dir: DIR, settings: FULL }, clientStore).pipe(Effect.provide(clientProfile.provider.layer)),
+      )
+      await Effect.runPromise(clientEngine.up("sec-box", { open: false }))
+      expect(clientStore.get("sec-box")?.plugins.core?.provider).toBe("fake2")
+      const secUrls = await Effect.runPromise(clientEngine.urls("sec-box", { refresh: false }))
+      expect(secUrls).toEqual([{ name: "sandbox", url: "https://sec-box.fake2.test" }])
+    } finally {
+      delete process.env.SBX_TOKEN
+      mpSrv.stop()
+    }
+
+    // 3. handedConfigs() skips background SWR when kept OIDC token is near expiry.
+    const swrFile = join(TMP, "pr64-swr.toml")
+    writeFileSync(
+      swrFile,
+      `[profiles.swr2]\nprovider = "modal"\n[profiles.swr2.modal]\nprofile = "t"\n[profiles.swr2.ssh]\nenabled = true\n` +
+        `[profiles.swr2.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\n`,
+    )
+    const swrSrv = serve({ root: tomlRoot(swrFile), host: "127.0.0.1", port: 0, say: () => {}, wakeEveryMs: 0 })
+    const swrUrl = `http://127.0.0.1:${swrSrv.server.port}`
+    try {
+      await client.login(swrUrl, { token: await idToken("ada@example.com"), say: () => {} })
+      const fetched = await client.fetchConfig(swrUrl)
+      const controlDir = join(STATE_DIR, "control")
+      const files = await Array.fromAsync(new Bun.Glob("*.json").scan(controlDir))
+      const keptPath = files
+        .filter((f) => /^[0-9a-f]{16}\.json$/.test(f))
+        .map((f) => join(controlDir, f))
+        .find((p) => (JSON.parse(readFileSync(p, "utf8")) as { url?: string }).url === swrUrl)!
+      const cfgPath = files
+        .filter((f) => f.endsWith(".config.json"))
+        .map((f) => join(controlDir, f))
+        .find((p) => (JSON.parse(readFileSync(p, "utf8")) as { url?: string }).url === swrUrl)!
+      const keptDoc = JSON.parse(readFileSync(keptPath, "utf8")) as Record<string, unknown>
+      writeFileSync(keptPath, JSON.stringify({ ...keptDoc, expiresAt: Math.floor(Date.now() / 1000) + 30 }))
+      writeFileSync(cfgPath, JSON.stringify({ ...fetched, at: Math.floor(Date.now() / 1000) - 3600, defaultProfile: "stale-near-exp" }))
+
+      issuing.refreshes = 0
+      const handed = await client.handedConfigs()
+      expect(handed.find((h) => h.url === swrUrl)?.defaultProfile).toBe("stale-near-exp")
+      await Bun.sleep(150)
+      expect(issuing.refreshes).toBe(0)
+      const renewing = (await Array.fromAsync(new Bun.Glob("*.renewing").scan(controlDir)))
+      expect(renewing).toEqual([])
+    } finally {
+      client.logout(swrUrl)
+      swrSrv.stop()
+    }
+
+    // 4. GET /v1 and GET /v1/config compute and key providerFacts with team settings.
+    const teamFile = join(TMP, "pr64-team-facts.toml")
+    writeFileSync(
+      teamFile,
+      `[profiles.t]\nprovider = "modal"\n[profiles.t.modal]\napp = "base-app"\nprofile = "base-p"\n[profiles.t.ssh]\nenabled = true\n` +
+        `[profiles.t.auth]\nprovider = "oidc"\nissuer = "${ISSUER}"\nclient_id = "sbx"\nallow = ["ada@example.com"]\nadmins = ["ada@example.com"]\n`,
+    )
+    const teamToml = tomlRoot(teamFile)
+    const teamDb = fileState({ path: join(TMP, "pr64-team-facts.db") })
+    await writeTeamSetting(teamDb, "t", "ada", "modal.app", "team-app-1")
+    const teamSrv = serve({
+      root: { ...teamToml, profile: (n) => ({ ...teamToml.profile(n), state: teamDb }) },
+      host: "127.0.0.1",
+      port: 0,
+      say: () => {},
+      wakeEveryMs: 0,
+    })
+    const teamUrl = `http://127.0.0.1:${teamSrv.server.port}`
+    try {
+      const hdr = await as("ada@example.com")
+      const v1Res = await fetch(`${teamUrl}/v1`)
+      const v1Json = (await v1Res.json()) as { providerFacts?: Record<string, Record<string, { app?: string }>> }
+      expect(v1Json.providerFacts?.t?.modal?.app).toBe("team-app-1")
+
+      const cfgRes1 = await fetch(`${teamUrl}/v1/config`, { headers: hdr })
+      const cfgJson1 = (await cfgRes1.json()) as { providerFacts?: Record<string, Record<string, { app?: string }>> }
+      expect(cfgJson1.providerFacts?.t?.modal?.app).toBe("team-app-1")
+
+      await writeTeamSetting(teamDb, "t", "ada", "modal.app", "team-app-2")
+      const cfgRes2 = await fetch(`${teamUrl}/v1/config`, { headers: hdr })
+      const cfgJson2 = (await cfgRes2.json()) as { providerFacts?: Record<string, Record<string, { app?: string }>> }
+      expect(cfgJson2.providerFacts?.t?.modal?.app).toBe("team-app-2")
+
+      const v1Res2 = await fetch(`${teamUrl}/v1`)
+      const v1Json2 = (await v1Res2.json()) as { providerFacts?: Record<string, Record<string, { app?: string }>> }
+      expect(v1Json2.providerFacts?.t?.modal?.app).toBe("team-app-2")
+    } finally {
+      teamSrv.stop()
+    }
   })
 })

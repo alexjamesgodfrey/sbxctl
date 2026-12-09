@@ -12,8 +12,16 @@
  * `sbx profile history` reads it back.
  */
 import { randomBytes } from "node:crypto"
-import { served } from "./served.ts"
+import { currentServedContext, served } from "./served.ts"
 import type { StateProvider } from "./state-provider.ts"
+
+const teamWriteListeners = new Set<(state: StateProvider, profile: string) => void>()
+
+/** Subscribe to in-process team settings writes (used by `sbx serve` to invalidate its TTL cache). */
+export const onTeamSettingsWritten = (listener: (state: StateProvider, profile: string) => void): (() => void) => {
+  teamWriteListeners.add(listener)
+  return () => void teamWriteListeners.delete(listener)
+}
 
 /** As parsed from TOML: { provider: "nitro", sandbox: { cpu: 8 } }. A top-level setting is a value of its own. */
 export type TeamSections = Record<string, unknown>
@@ -137,6 +145,7 @@ export const writeTeamSetting = async (state: StateProvider, profile: string, pe
   const at = new Date().toISOString()
   const change: TeamChange = { person, setting, before: before ?? null, after: value ?? null, at }
   await state.put(`${teamLogPrefix(profile)}${at}-${randomBytes(4).toString("hex")}`, JSON.stringify(change))
+  for (const listener of teamWriteListeners) listener(state, profile)
   return { changed: true, before }
 }
 
@@ -177,6 +186,12 @@ export const readTeamLog = async (state: StateProvider, profile: string): Promis
  * read them for this request. Undefined anywhere else, and for another profile.
  */
 export const servedTeamSettings = (profile: string): TeamSections | undefined => {
+  const ctx = currentServedContext()
+  if (ctx) {
+    if (!ctx.served) return undefined
+    const given = ctx.teamSettings
+    return given?.profile === profile && isTable(given.sections) ? given.sections : undefined
+  }
   if (!served()) return undefined
   try {
     const given = JSON.parse(process.env.SBX_TEAM_SETTINGS ?? "null") as { profile?: unknown; sections?: unknown } | null

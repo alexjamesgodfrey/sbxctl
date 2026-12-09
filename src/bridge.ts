@@ -324,9 +324,9 @@ export const runBridge = async (): Promise<number> => {
     )
   }
 
-  const resultReport = async (root: Root, name: string, profileName: string) => {
+  const resultReport = async (root: Root, name: string, profileName: string, opts?: { readonly refresh?: boolean }) => {
     const sb = store.get(name)!
-    const urls = await withEngine(root, profileName, (e) => e.urls(name), madeOn(root, name)).catch(() => [])
+    const urls = await withEngine(root, profileName, (e) => e.urls(name, opts), madeOn(root, name)).catch(() => [])
     return { sandbox: sandboxReport(sb), urls: formatUrls(urls) }
   }
 
@@ -652,25 +652,47 @@ export const runBridge = async (): Promise<number> => {
             tags[pk] = pv
           }
         }
-        const providerName = store.get(name) ? (askedProvider ?? madeOn(root, name)) : askedProvider
-        await withEngine(
+        const initialProvider = store.get(name) ? (askedProvider ?? madeOn(root, name)) : askedProvider
+        let needAdoptedUrls = false
+        const upRes = await withEngine(
           root,
           profileName,
           (e) =>
-            e.up(name, {
-              ...(repo ? { repo } : {}),
-              ...(branch ? { branch } : {}),
-              ...(snapshot !== undefined ? { snapshot } : {}),
-              ...(reserveKey !== undefined ? { reserveKey } : {}),
-              ...(tags && Object.keys(tags).length ? { tags } : {}),
-              ...(waitSetup ? { waitSetup: true } : {}),
-              pair,
-              open,
+            Effect.gen(function* () {
+              yield* e.up(name, {
+                ...(repo ? { repo } : {}),
+                ...(branch ? { branch } : {}),
+                ...(snapshot !== undefined ? { snapshot } : {}),
+                ...(reserveKey !== undefined ? { reserveKey } : {}),
+                ...(tags && Object.keys(tags).length ? { tags } : {}),
+                ...(waitSetup ? { waitSetup: true } : {}),
+                pair,
+                open,
+              })
+              const urls = yield* e.urls(name, { refresh: false }).pipe(
+                Effect.catch(() => {
+                  needAdoptedUrls = true
+                  return Effect.succeed([] as Array<{ name: string; url: string }>)
+                }),
+              )
+              return { sandbox: sandboxReport(store.get(name)!), urls: formatUrls(urls) }
             }),
-          providerName,
+          initialProvider,
           id,
         )
-        return await resultReport(root, name, profileName)
+        const adoptedProvider = madeOn(root, name)
+        const effectiveInitial = initialProvider ?? root.profile(profileName).provider.name
+        if (needAdoptedUrls && adoptedProvider && adoptedProvider !== effectiveInitial) {
+          const urls = await withEngine(
+            root,
+            profileName,
+            (e) => e.urls(name, { refresh: false }).pipe(Effect.catch(() => Effect.succeed([] as Array<{ name: string; url: string }>))),
+            adoptedProvider,
+            id,
+          )
+          return { ...upRes, urls: formatUrls(urls) }
+        }
+        return upRes
       }
       case "sandbox.sleep": {
         const root = await getRoot()

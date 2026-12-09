@@ -8,10 +8,10 @@ import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, type Mo
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Cause, Clock, Duration, Effect, Exit, Layer } from "effect"
+import { Cause, Clock, Duration, Effect, Exit, Fiber, Layer } from "effect"
 import type { Engine } from "../src/core/engine.ts"
 import type { CoreSettings, EgressRule, Finding, SandboxInfo, SandboxPlugin, SidecarSpec } from "../src/core/plugin.ts"
-import { SandboxProvider, SbxError, type ProviderInstance } from "../src/core/provider.ts"
+import { SandboxProvider, SbxError, type CreateRequest, type ProviderInstance } from "../src/core/provider.ts"
 import type { Store } from "../src/core/state.ts"
 import { fakeProvider, type FakeProvider } from "./fake-provider.ts"
 
@@ -1665,5 +1665,266 @@ describe("snapshot, restore, fork, exec and readLogs", () => {
     expect(printed).toEqual([])
     expect(await run(engine.readLogs("api", 10))).toBe("boot-ok\n")
     expect(await run(engine.runSetup("api"))).toEqual({ code: 0, log: "setup-log" })
+  })
+})
+
+describe("engine pipelining, concurrency, and streaming seams", () => {
+  test("pipelines guestBundle concurrently with provider.create and skips upload when bundleDelivered is true", async () => {
+    let guestStarted = 0
+    let createStarted = 0
+    let guestResolved = 0
+    let deliveredPayload: string | undefined
+    const base = fakeProvider()
+    const baseSvc = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(base.layer)))
+    const wrappedLayer = Layer.succeed(SandboxProvider, {
+      ...baseSvc,
+      create: (req, opts) =>
+        Effect.gen(function* () {
+          createStarted = Date.now()
+          expect(typeof req.getCompactBundle).toBe("function")
+          deliveredPayload = yield* Effect.promise(() => req.getCompactBundle!())
+          const inst = yield* baseSvc.create(req, opts)
+          return { ...inst, bundleDelivered: true }
+        }),
+    })
+    const wrappedProvider: FakeProvider = { ...base, layer: wrappedLayer }
+
+    const slowGuest: SandboxPlugin = {
+      id: "slow-guest",
+      kind: "tool",
+      guest: async () => {
+        guestStarted = Date.now()
+        await new Promise((r) => setTimeout(r, 80))
+        guestResolved = Date.now()
+        return { env: { SLOW_GUEST: "1" } }
+      },
+    }
+    const { engine } = await setup([slowGuest], { provider: wrappedProvider })
+    await run(engine.up("api"))
+
+    expect(guestStarted).toBeGreaterThan(0)
+    expect(createStarted).toBeGreaterThan(0)
+    // provider.create started before slowGuest finished (concurrent pipelining).
+    expect(createStarted).toBeLessThan(guestResolved)
+    expect(deliveredPayload).toBeTruthy()
+    // When bundleDelivered is true, engine skips uploadCompact / uploadScript.
+    expect(base.execs.some((e) => e.command === "bash -s" || e.command.includes("boot_from_stdin") || e.command.includes("gzip"))).toBe(false)
+  })
+
+  test("onBootEvent fires even when SBX_SERVED=1 (acting mode)", async () => {
+    const provider = fakeProvider()
+    const events: string[] = []
+    const prevServed = process.env.SBX_SERVED
+    process.env.SBX_SERVED = "1"
+    try {
+      const { engine } = await setup([], { provider })
+      await run(engine.up("api", { onBootEvent: (ev) => void events.push(ev) }))
+      expect(events).toContain("created")
+    } finally {
+      if (prevServed === undefined) delete process.env.SBX_SERVED
+      else process.env.SBX_SERVED = prevServed
+    }
+  })
+
+  test("runs independent plugin hooks in parallel while preserving plugin order, and runs network ready before client ready", async () => {
+    const order: string[] = []
+    let netDone = false
+    const parallelPlugins: SandboxPlugin[] = [
+      {
+        id: "net",
+        kind: "network",
+        guest: async () => {
+          await new Promise((r) => setTimeout(r, 50))
+          return { env: { A: "1" } }
+        },
+        ready: async () => {
+          await new Promise((r) => setTimeout(r, 40))
+          netDone = true
+          order.push("net.ready")
+        },
+      },
+      {
+        id: "c1",
+        kind: "client",
+        guest: async () => {
+          await new Promise((r) => setTimeout(r, 50))
+          return { env: { B: "2" } }
+        },
+        ready: async () => {
+          expect(netDone).toBe(true)
+          await new Promise((r) => setTimeout(r, 40))
+          order.push("c1.ready")
+        },
+        info: async () => {
+          await new Promise((r) => setTimeout(r, 30))
+          return ["info-1"]
+        },
+      },
+      {
+        id: "c2",
+        kind: "client",
+        ready: async () => {
+          expect(netDone).toBe(true)
+          await new Promise((r) => setTimeout(r, 40))
+          order.push("c2.ready")
+        },
+        info: async () => ["info-2"],
+      },
+    ]
+    const t0 = Date.now()
+    const { engine } = await setup(parallelPlugins)
+    await run(engine.up("api"))
+    const elapsed = Date.now() - t0
+    expect(order[0]).toBe("net.ready")
+    expect(order.slice(1).sort()).toEqual(["c1.ready", "c2.ready"])
+    // Parallel execution keeps total well under serial sum.
+    expect(elapsed).toBeLessThan(2000)
+  })
+
+  test("Regression Bug 5 & M2: interrupting OR failing pipelined guestBundle cleans up created instance + new store row, awaits async bootEvent, and clears s3.relayUrl on local restore (M3)", async () => {
+    // Case A: create() resolves first, then fiber is interrupted while guestBundle() is still pending -> orphan instance is destroyed/terminated.
+    const baseA = fakeProvider()
+    let createdCount = 0
+    let terminatedCount = 0
+    let createResolved!: () => void
+    const createResolvedP = new Promise<void>((r) => {
+      createResolved = r
+    })
+    const wrappedA: FakeProvider = {
+      ...baseA,
+      layer: Layer.effect(
+        SandboxProvider,
+        Effect.gen(function* () {
+          const svc = yield* SandboxProvider
+          return {
+            ...svc,
+            create: (req: CreateRequest, opts: { readonly announceBuild: (message: string) => void }) =>
+              svc.create(req, opts).pipe(
+                Effect.map((inst): ProviderInstance => {
+                  createdCount++
+                  createResolved()
+                  return {
+                    ...inst,
+                    destroy: undefined,
+                    terminate: inst.terminate.pipe(Effect.tap(() => Effect.sync(() => { terminatedCount++ }))),
+                  }
+                }),
+              ),
+          }
+        }).pipe(Effect.provide(baseA.layer)),
+      ),
+    }
+    const hangingGuest: SandboxPlugin = {
+      id: "hang-guest",
+      kind: "tool",
+      guest: () => Effect.never as any,
+    }
+    const { engine: engineA, store: storeA } = await setup([hangingGuest], { provider: wrappedA })
+    const fiberA = Effect.runFork(engineA.up("orphan-check"))
+    await createResolvedP
+    await Effect.runPromise(Fiber.interrupt(fiberA))
+    expect(createdCount).toBe(1)
+    expect(terminatedCount).toBe(1)
+    expect(storeA.get("orphan-check")).toBeNull()
+
+    // Case B: create() is awaiting getCompactBundle() when fiber is interrupted -> bundleDeferred rejects instead of hanging.
+    const baseB = fakeProvider()
+    let bundlePromise: Promise<string> | undefined
+    let awaitingBundle!: () => void
+    const awaitingBundleP = new Promise<void>((r) => {
+      awaitingBundle = r
+    })
+    const wrappedB: FakeProvider = {
+      ...baseB,
+      layer: Layer.effect(
+        SandboxProvider,
+        Effect.gen(function* () {
+          const svc = yield* SandboxProvider
+          return {
+            ...svc,
+            create: (req: CreateRequest) =>
+              Effect.tryPromise({
+                try: async () => {
+                  bundlePromise = req.getCompactBundle?.()
+                  awaitingBundle()
+                  await bundlePromise
+                  throw new Error("should not succeed")
+                },
+                catch: (cause) => new SbxError({ message: String(cause), cause }),
+              }),
+          }
+        }).pipe(Effect.provide(baseB.layer)),
+      ),
+    }
+    const { engine: engineB } = await setup([hangingGuest], { provider: wrappedB })
+    const fiberB = Effect.runFork(engineB.up("deferred-check"))
+    await awaitingBundleP
+    await Effect.runPromise(Fiber.interrupt(fiberB))
+    expect(bundlePromise).toBeDefined()
+    await expect(bundlePromise!).rejects.toThrow(/cancelled/)
+
+    // Case C (M2): Non-interrupt guestBundle() error AFTER create() succeeded terminates createdInstance and deletes brand-new row.
+    const baseC = fakeProvider()
+    let terminatedC = 0
+    const wrappedC: FakeProvider = {
+      ...baseC,
+      layer: Layer.effect(
+        SandboxProvider,
+        Effect.gen(function* () {
+          const svc = yield* SandboxProvider
+          return {
+            ...svc,
+            create: (req: CreateRequest, opts: { readonly announceBuild: (message: string) => void }) =>
+              svc.create(req, opts).pipe(
+                Effect.map((inst): ProviderInstance => ({
+                  ...inst,
+                  destroy: undefined,
+                  terminate: inst.terminate.pipe(Effect.tap(() => Effect.sync(() => { terminatedC++ }))),
+                })),
+              ),
+          }
+        }).pipe(Effect.provide(baseC.layer)),
+      ),
+    }
+    const failingGuest: SandboxPlugin = {
+      id: "fail-guest",
+      kind: "tool",
+      guest: async () => {
+        await new Promise((r) => setTimeout(r, 30))
+        throw new Error("guest assembly boom")
+      },
+    }
+    const { engine: engineC, store: storeC } = await setup([failingGuest], { provider: wrappedC })
+    expect(await refused(engineC.up("fail-row"))).toContain("guest assembly boom")
+    expect(terminatedC).toBe(1)
+    expect(storeC.get("fail-row")).toBeNull()
+
+    // Case D (M2): Async bootEvent handler is awaited before afterBoot / ready.
+    const orderD: string[] = []
+    const asyncEvPlugin: SandboxPlugin = {
+      id: "async-ev",
+      kind: "network",
+      bootEvent: async () => {
+        await new Promise((r) => setTimeout(r, 30))
+        orderD.push("bootEvent:done")
+      },
+      afterBoot: () => {
+        orderD.push("afterBoot")
+      },
+      ready: () => {
+        orderD.push("ready")
+      },
+    }
+    const { engine: engineD } = await setup([asyncEvPlugin])
+    await run(engineD.up("ev-order"))
+    expect(orderD).toEqual(["bootEvent:done", "afterBoot", "ready"])
+
+    // Case E (M3): Local engine.restore() clears s3.relayUrl so next admit() re-verifies the restored server's S3 Connect state.
+    const { engine: engineE, store: storeE } = await setup([])
+    await run(engineE.up("s3box"))
+    const snap = await run(engineE.snapshot("s3box"))
+    storeE.plugin("s3box", "s3").set({ environmentId: "env-1", email: "me@example.com", relayUrl: "https://relay.example.com" })
+    await run(engineE.restore("s3box", { snapshotId: snap.snapshotId, wake: false }))
+    expect(storeE.get("s3box")!.plugins.s3).toMatchObject({ environmentId: "env-1", email: "me@example.com", relayUrl: null })
   })
 })

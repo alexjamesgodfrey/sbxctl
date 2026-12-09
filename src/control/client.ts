@@ -14,14 +14,16 @@
  * itself while the issuer lets it. SBX_TOKEN in the environment is used in its place, as it is:
  * for a script, or a machine nobody signs in on.
  */
-import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { createHash, randomBytes } from "node:crypto"
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { SignIn } from "../core/auth.ts"
 import { STATE_DIR, say, sleep } from "../core/host.ts"
 import { SbxError } from "../core/provider.ts"
-import type { PersonInfo } from "../core/served.ts"
+import { served, type PersonInfo } from "../core/served.ts"
+import type { Sandbox } from "../core/state.ts"
 import { discover } from "../auth/oidc.ts"
+import { cacheProviderFacts, type ProviderFacts } from "./provider.ts"
 
 const fail = (message: string) => new SbxError({ message })
 
@@ -42,12 +44,16 @@ export interface About {
   readonly defaultProfile: string
   /** How to sign in; null when it takes whoever reaches it (one on your own machine). */
   readonly signIn: SignIn | null
+  /** Optional static provider capabilities per profile -> provider, avoiding `_provider` RPCs. */
+  readonly providerFacts?: Readonly<Record<string, Readonly<Record<string, ProviderFacts>>>>
 }
 
 interface Kept {
   readonly url: string
   readonly issuer?: string
   readonly clientId?: string
+  /** Cached OIDC token_endpoint so refreshes avoid a /.well-known/openid-configuration round-trip. */
+  readonly tokenEndpoint?: string
   /** What is sent: the ID token where the issuer gave one, else the access token. */
   readonly token: string
   /** The access token of the same sign-in, sent along with an ID token: an issuer that leaves
@@ -118,19 +124,22 @@ export const about = async (given: string): Promise<About> => {
   const response = await reach(url, "/v1", { signal: AbortSignal.timeout(20_000) })
   const found = (response.ok ? await response.json().catch(() => null) : null) as About | null
   if (found?.name !== "sbxctl" || !Array.isArray(found.profiles)) throw fail(`${url} is not an sbx control plane (it did not answer /v1 as one${response.ok ? "" : `: HTTP ${response.status}`})`)
+  if (found.providerFacts) cacheProviderFacts(url, found.providerFacts)
   return found
 }
 
 type TokenAnswer = { readonly access_token?: string; readonly id_token?: string; readonly refresh_token?: string; readonly expires_in?: number; readonly error?: string; readonly error_description?: string }
 
-const keep = (url: string, signIn: SignIn, answer: TokenAnswer, before?: Kept): Kept => {
+const keep = (url: string, signIn: SignIn, answer: TokenAnswer, before?: Kept, tokenEndpoint?: string): Kept => {
   const token = answer.id_token ?? answer.access_token
   if (!token) throw fail(`${signIn.issuer} answered without a token`)
   const expiresAt = expiryOf(token) ?? (answer.expires_in ? Date.now() / 1000 + answer.expires_in : undefined)
+  const endpoint = tokenEndpoint ?? before?.tokenEndpoint
   const kept: Kept = {
     url,
     issuer: signIn.issuer,
     clientId: signIn.clientId,
+    ...(endpoint ? { tokenEndpoint: endpoint } : {}),
     token,
     ...(answer.id_token && answer.access_token ? { accessToken: answer.access_token } : {}),
     // An issuer that gives no new refresh token means the one there is stays good.
@@ -182,9 +191,9 @@ const renew = async (given: Kept): Promise<Kept | null> => {
 const renewed = async (kept: Kept): Promise<Kept | null> => {
   if (!kept.refreshToken || !kept.issuer || !kept.clientId) return null
   try {
-    const { token_endpoint } = await discover(kept.issuer)
-    if (!token_endpoint) return null
-    const response = await fetch(token_endpoint, {
+    const tokenEndpoint = kept.tokenEndpoint ?? (await discover(kept.issuer)).token_endpoint
+    if (!tokenEndpoint) return null
+    const response = await fetch(tokenEndpoint, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
       body: form({ grant_type: "refresh_token", refresh_token: kept.refreshToken, client_id: kept.clientId }),
@@ -192,7 +201,7 @@ const renewed = async (kept: Kept): Promise<Kept | null> => {
     })
     const answer = (await response.json().catch(() => ({}))) as TokenAnswer
     if (!response.ok || answer.error) return null
-    return keep(kept.url, { kind: "oidc", issuer: kept.issuer, clientId: kept.clientId, scopes: [] }, answer, kept)
+    return keep(kept.url, { kind: "oidc", issuer: kept.issuer, clientId: kept.clientId, scopes: [] }, answer, kept, tokenEndpoint)
   } catch {
     return null
   }
@@ -202,12 +211,13 @@ const renewed = async (kept: Kept): Promise<Kept | null> => {
  * What to send as `Authorization: Bearer`: SBX_TOKEN, else this machine's sign-in, renewed when
  * it is about to end. Undefined without either: a control plane on this machine takes that.
  */
-export const bearer = async (given: string): Promise<string | undefined> => {
+export const bearer = async (given: string, options: { readonly renew?: boolean } = {}): Promise<string | undefined> => {
   if (process.env.SBX_TOKEN) return process.env.SBX_TOKEN.trim()
   const url = controlUrl(given)
   const kept = readKept(url)
   if (!kept) return undefined
   if (kept.expiresAt === undefined || kept.expiresAt - Date.now() / 1000 > 60) return kept.token
+  if (options.renew === false) return kept.token
   return ((await renew(kept)) ?? kept).token
 }
 
@@ -233,12 +243,12 @@ const signIn = (url: string, token: string | undefined): Record<string, string> 
   return { authorization: `Bearer ${token}`, ...(access ? { "x-sbx-access-token": access } : {}) }
 }
 
-const authorized = async (url: string, path: string, init: RequestInit = {}): Promise<Response> => {
-  const token = await bearer(url)
+const authorized = async (url: string, path: string, init: RequestInit = {}, options: { readonly renew?: boolean } = {}): Promise<Response> => {
+  const token = await bearer(url, options)
   const headers = { ...(init.headers as Record<string, string> | undefined), ...signIn(url, token) }
   let response = await reach(url, path, { ...init, headers })
   // A sign-in that ended between two commands: renewed once, and asked again.
-  if (response.status === 401 && token && !process.env.SBX_TOKEN) {
+  if (response.status === 401 && token && !process.env.SBX_TOKEN && options.renew !== false) {
     const kept = readKept(url)
     const fresh = kept ? await renew(kept) : null
     if (fresh && fresh.token !== token) response = await reach(url, path, { ...init, headers: { ...headers, ...signIn(url, fresh.token) } })
@@ -352,7 +362,7 @@ export const login = async (given: string, options: { readonly token?: string; r
       else if (got.error && got.error !== "authorization_pending") throw fail(`the sign-in was not completed: ${got.error_description ?? got.error}`)
     }
     if (!answer) throw fail("nobody signed in before the code ended: run `sbx login` again")
-    keep(url, signIn, answer)
+    keep(url, signIn, answer, undefined, config.token_endpoint)
   }
   // Without a sign-in to do (one on this machine): only say who it takes this machine to be.
   const me = await whoami(url)
@@ -374,6 +384,13 @@ export interface RunRequest {
   readonly person?: PersonInfo
 }
 
+/** Optional structured result frame emitted at the end of a streaming control-plane `up`. */
+export interface UpStreamResult {
+  readonly sandbox: Sandbox
+  readonly firstBoot: boolean
+  readonly urls?: ReadonlyArray<{ readonly name: string; readonly url: string }>
+}
+
 /**
  * Run one sbx command on the control plane, as this person, with what it prints handed over as it
  * comes. Resolves to its exit code.
@@ -381,7 +398,13 @@ export interface RunRequest {
 export const runRemote = async (
   given: string,
   request: RunRequest,
-  on: { readonly stdout: (text: string) => void; readonly stderr: (text: string) => void; readonly signal?: AbortSignal },
+  on: {
+    readonly stdout: (text: string) => void
+    readonly stderr: (text: string) => void
+    readonly onEvent?: (event: string) => void
+    readonly onResult?: (result: UpStreamResult) => void
+    readonly signal?: AbortSignal
+  },
 ): Promise<number> => {
   const url = controlUrl(given)
   const response = await authorized(url, "/v1/run", {
@@ -396,7 +419,7 @@ export const runRemote = async (
   let exit: number | undefined
   const take = (line: string) => {
     if (!line.trim()) return
-    let event: { out?: string; err?: string; exit?: number; error?: string }
+    let event: { out?: string; err?: string; exit?: number; error?: string; event?: string; sandbox?: Sandbox; firstBoot?: boolean; urls?: ReadonlyArray<{ readonly name: string; readonly url: string }> }
     try {
       event = JSON.parse(line) as typeof event
     } catch {
@@ -404,6 +427,10 @@ export const runRemote = async (
     }
     if (typeof event.out === "string") on.stdout(event.out)
     if (typeof event.err === "string") on.stderr(event.err)
+    if (typeof event.event === "string") on.onEvent?.(event.event)
+    if (event.sandbox && typeof event.sandbox === "object") {
+      on.onResult?.({ sandbox: event.sandbox, firstBoot: Boolean(event.firstBoot), ...(Array.isArray(event.urls) ? { urls: event.urls } : {}) })
+    }
     if (typeof event.error === "string") throw fail(event.error)
     if (typeof event.exit === "number") exit = event.exit
   }
@@ -418,6 +445,34 @@ export const runRemote = async (
   take(pending + decoder.decode())
   if (exit === undefined) throw fail(`the connection to the control plane at ${url} ended before the command did; what it did is not known: look at \`sbx ls\``)
   return exit
+}
+
+/**
+ * Run a streaming command on the control plane, forwarding optional boot milestone events
+ * (`onEvent`) and returning any final structured `{ sandbox, firstBoot, urls }` frame alongside
+ * the exit code so callers can skip extra `_records` round-trips.
+ */
+export const ask = async (
+  given: string,
+  request: RunRequest,
+  on: {
+    readonly stdout?: (text: string) => void
+    readonly stderr?: (text: string) => void
+    readonly onEvent?: (event: string) => void
+    readonly signal?: AbortSignal
+  } = {},
+): Promise<{ readonly exit: number; readonly result?: UpStreamResult }> => {
+  let result: UpStreamResult | undefined
+  const exit = await runRemote(given, request, {
+    stdout: on.stdout ?? ((text) => void process.stderr.write(text)),
+    stderr: on.stderr ?? ((text) => void process.stderr.write(text)),
+    ...(on.onEvent ? { onEvent: on.onEvent } : {}),
+    onResult: (r) => {
+      result = r
+    },
+    ...(on.signal ? { signal: on.signal } : {}),
+  })
+  return { exit, ...(result ? { result } : {}) }
 }
 
 /** The same, answered at the end with everything it printed. */
@@ -488,20 +543,40 @@ export interface HandedConfig {
   readonly defaultProfile: string
   /** Each profile's sections, as a config.toml has them. */
   readonly profiles: Readonly<Record<string, Record<string, unknown>>>
+  /** Optional static provider capabilities per profile -> provider. */
+  readonly providerFacts?: Readonly<Record<string, Readonly<Record<string, ProviderFacts>>>>
 }
 
 const handedPath = (url: string) => keptPath(url).replace(/\.json$/, ".config.json")
 /** How long what was handed over is used before it is asked for again. */
 const HANDED_SECONDS = 600
+const revalidating = new Map<string, Promise<unknown>>()
+
+const writeConfigAtomic = (filePath: string, content: string) => {
+  mkdirSync(join(STATE_DIR, "control"), { recursive: true, mode: 0o700 })
+  const tmp = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`
+  writeFileSync(tmp, content, { mode: 0o600 })
+  renameSync(tmp, filePath)
+}
 
 /** Ask the control plane for its profiles as this person uses them, and keep them on this machine. */
-export const fetchConfig = async (given: string): Promise<HandedConfig> => {
+export const fetchConfig = async (given: string, timeoutMs = 15_000, options: { readonly renew?: boolean } = {}): Promise<HandedConfig> => {
   const url = controlUrl(given)
-  const found = (await (await authorized(url, "/v1/config", { signal: AbortSignal.timeout(15_000) })).json()) as { defaultProfile?: unknown; profiles?: unknown }
+  const found = (await (await authorized(url, "/v1/config", { signal: AbortSignal.timeout(timeoutMs) }, options)).json()) as {
+    defaultProfile?: unknown
+    profiles?: unknown
+    providerFacts?: Readonly<Record<string, Readonly<Record<string, ProviderFacts>>>>
+  }
   if (typeof found.profiles !== "object" || found.profiles === null) throw fail(`the control plane at ${url} handed over no profiles`)
-  const handed: HandedConfig = { url, at: Math.floor(Date.now() / 1000), defaultProfile: String(found.defaultProfile ?? ""), profiles: found.profiles as HandedConfig["profiles"] }
-  mkdirSync(join(STATE_DIR, "control"), { recursive: true, mode: 0o700 })
-  writeFileSync(handedPath(url), `${JSON.stringify(handed, null, 2)}\n`, { mode: 0o600 })
+  const handed: HandedConfig = {
+    url,
+    at: Math.floor(Date.now() / 1000),
+    defaultProfile: String(found.defaultProfile ?? ""),
+    profiles: found.profiles as HandedConfig["profiles"],
+    ...(found.providerFacts ? { providerFacts: found.providerFacts } : {}),
+  }
+  writeConfigAtomic(handedPath(url), `${JSON.stringify(handed, null, 2)}\n`)
+  if (found.providerFacts) cacheProviderFacts(url, found.providerFacts)
   return handed
 }
 
@@ -514,22 +589,40 @@ const readHanded = (url: string): HandedConfig | null => {
   }
 }
 
+/** Read cached ProviderFacts embedded in a previously handed config for `(url, profile, provider)`. */
+export const readHandedProviderFacts = (url: string, profile: string, provider: string): ProviderFacts | null =>
+  readHanded(controlUrl(url))?.providerFacts?.[profile]?.[provider] ?? null
+
 /**
  * The profiles of every control plane this machine is signed in to, as each last handed them
- * over: asked for again when that was a while ago, and kept as they were when it can't be reached.
+ * over: stale-while-revalidate when a cached copy already exists (refreshing in the background
+ * without blocking launch), and fetched synchronously when missing or when `fresh: true`.
  * `SBX_CONTROL=off`, or a control plane's own sbx, uses none.
  */
 export const handedConfigs = async (options: { readonly fresh?: boolean } = {}): Promise<ReadonlyArray<HandedConfig>> => {
-  if (process.env.SBX_CONTROL === "off" || process.env.SBX_SERVED === "1") return []
+  if (process.env.SBX_CONTROL === "off" || served()) return []
   const urls = signedInUrls()
   const all = await Promise.all(
     urls.map(async (url) => {
       const before = readHanded(url)
-      if (before && !options.fresh && Date.now() / 1000 - before.at < HANDED_SECONDS) return before
+      if (before && !options.fresh) {
+        if (Date.now() / 1000 - before.at >= HANDED_SECONDS && !revalidating.has(url)) {
+          const kept = process.env.SBX_TOKEN ? null : readKept(url)
+          const nearExpiry = kept !== null && kept.expiresAt !== undefined && kept.expiresAt - Date.now() / 1000 <= 60
+          if (!nearExpiry) {
+            const refresh = fetchConfig(url, 5_000, { renew: false })
+              .catch(() => undefined)
+              .finally(() => {
+                if (revalidating.get(url) === refresh) revalidating.delete(url)
+              })
+            revalidating.set(url, refresh)
+          }
+        }
+        return before
+      }
       try {
         return await fetchConfig(url)
       } catch (cause) {
-        // A control plane whose configuration is code hands none over: nothing to say about it.
         if (before) say(`warning: using the profiles ${url} handed over ${Math.round((Date.now() / 1000 - before.at) / 60)} minutes ago: ${text(cause)}`)
         return before
       }

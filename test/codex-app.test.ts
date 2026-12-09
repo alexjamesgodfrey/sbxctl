@@ -56,6 +56,7 @@ const machine = (o: { running?: boolean; platform?: string; opens?: boolean; unk
     kind: "ssh", hostname: (s) => `sbx-${s}`, url: async () => "",
     ssh: { host: (s) => `sbx-${s}`, user: "alice", ...((o.noWake ?? true) ? { noWakeHost: (s: string) => (made.push(s), `sbx-${s}.nowake`) } : {}) },
   }
+  const reg: SandboxContext["registry"] = { agents: o.agents ?? [CODEX, CLAUDE], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, network }
   const ctx = (name = "api", repos: string[] = ["app"]): SandboxContext => ({
     profile: { name: "team", base: "team", dir: join(dir, "profile"), providerDir: join(dir, "profile"), flags: "-p team" },
     settings: { cpu: 2, memoryMiB: 4096, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 1, git: { name: "", email: "" }, welcome: { enabled: true, prompt: "" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {} },
@@ -63,7 +64,7 @@ const machine = (o: { running?: boolean; platform?: string; opens?: boolean; unk
       name: "fake", description: "Fake team", app: "sbx", capabilities: new Set(),
       hasSecret: async () => false, putSecret: async () => {}, readSecret: async () => ({}), identity: async () => ({ issuer: "", audience: "", subjects: [], account: "" }),
     },
-    registry: { agents: o.agents ?? [CODEX, CLAUDE], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, network },
+    registry: reg,
     say: (message) => void said.push(message),
     sandbox: { name, repo: null, branch: null, workdir: "/work/scratch", repos, firstBoot: false, kind: "dev", owner: "" },
     state: { get: () => ({}), set: () => {} },
@@ -400,5 +401,42 @@ describe("sbx doctor", () => {
     expect(await broken.plugin.doctor!(broken.ctx())).toEqual([
       { level: "fix", label: `Codex app: ${broken.path} has version 3, and sbx knows version 1`, fix: "correct the file or remove it; until then sbx leaves it untouched and adds no sandbox to the app" },
     ])
+  })
+
+  test("C1: shared codexApp plugin instance isolates saidNoCodex and removed state per registry", async () => {
+    const dir = join(TMP, `shared-reg-${++machines}`)
+    const path = join(dir, "codex", "config.json")
+    const recordPath = join(dir, "aliases.json")
+    const shared = codexApp({}, { configPath: path, recordPath, platform: "linux", resolves: async () => true })
+    const saidA: string[] = []
+    const saidB: string[] = []
+    const net: NetworkInfo = { kind: "ssh", hostname: (s) => `sbx-${s}`, url: async () => "", ssh: { host: (s) => `sbx-${s}`, user: "alice" } }
+    const mkCtx = (agents: AgentInfo[], said: string[], alias?: string): SandboxContext => ({
+      profile: { name: "team", base: "team", dir, providerDir: dir, flags: "-p team" },
+      settings: { cpu: 2, memoryMiB: 4096, timeoutHours: 24, idleMinutes: 30, keepSnapshots: 1, git: { name: "", email: "" }, welcome: { enabled: true, prompt: "" }, repos: [], repoPanes: {}, image: [], ports: [], preview: {} },
+      provider: { name: "fake", description: "Fake", app: "sbx", capabilities: new Set(), hasSecret: async () => false, putSecret: async () => {}, readSecret: async () => ({}), identity: async () => ({ issuer: "", audience: "", subjects: [], account: "" }) },
+      registry: { agents, sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] }, network: net },
+      say: (m) => void said.push(m),
+      sandbox: { name: alias ?? "api", repo: null, branch: null, workdir: "/work/app", repos: ["app"], firstBoot: false, kind: "dev", owner: "" },
+      state: { get: () => ({}), set: () => {} },
+      local: { get: () => (alias ? { alias: `sbx-${alias}` } : {}), set: () => {} },
+      planning: false,
+    })
+
+    const ctxA = mkCtx([CLAUDE], saidA, "api")
+    const ctxB = mkCtx([CLAUDE], saidB, "web")
+    await shared.ready!(ctxA, instance, OPEN)
+    await shared.ready!(ctxA, instance, OPEN)
+    await shared.ready!(ctxB, instance, OPEN)
+    expect(saidA).toHaveLength(1)
+    expect(saidB).toHaveLength(1)
+
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, JSON.stringify({ version: 1, remoteConnections: [{ sshAlias: "sbx-api", projects: [] }, { sshAlias: "sbx-web", projects: [] }] }))
+    await shared.removed!(ctxA)
+    await shared.finish!(ctxB) // ctxB has no removals of its own -> leaves ctxA's removal untouched
+    expect(JSON.parse(readFileSync(path, "utf8")).remoteConnections.map((c: { sshAlias: string }) => c.sshAlias)).toEqual(["sbx-api", "sbx-web"])
+    await shared.finish!(ctxA)
+    expect(JSON.parse(readFileSync(path, "utf8")).remoteConnections.map((c: { sshAlias: string }) => c.sshAlias)).toEqual(["sbx-web"])
   })
 })

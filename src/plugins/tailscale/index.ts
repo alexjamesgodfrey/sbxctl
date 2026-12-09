@@ -34,6 +34,8 @@ export const tailscale = (options: TailscaleOptions): SandboxPlugin => {
     oauthFile: options.oauthFile || join(CONFIG_DIR, "tailscale-oauth.json"),
   })
   const hostnameOf = (ctx: ProfileContext) => (sandbox: string) => `${options.hostnamePrefix ?? `${ctx.profile.base}-`}${sandbox}`
+  const nodeIds = new WeakMap<Instance, string>()
+  const dnsNames = new WeakMap<Instance, string>()
   return {
     id: "tailscale",
     kind: "network",
@@ -44,7 +46,11 @@ export const tailscale = (options: TailscaleOptions): SandboxPlugin => {
         // It comes from inside the sandbox, and people follow links made from it, so it is only
         // believed as this sandbox's name on this tailnet.
         const expected = `${hostname(sandbox)}.${options.tailnet}`
-        const name = (await instance.exec("cat /var/lib/sbx/ts-dns-name 2>/dev/null")).stdout.trim()
+        let name = dnsNames.get(instance)
+        if (name === undefined) {
+          name = (await instance.exec("cat /var/lib/sbx/ts-dns-name 2>/dev/null")).stdout.trim()
+          if (name) dnsNames.set(instance, name)
+        }
         const label = name.endsWith(`.${options.tailnet}`) ? name.slice(0, -options.tailnet.length - 1) : ""
         const own = label === hostname(sandbox) || (label.startsWith(`${hostname(sandbox)}-`) && /^[a-z0-9-]+$/.test(label))
         return `https://${own ? name : expected}`
@@ -92,9 +98,27 @@ export const tailscale = (options: TailscaleOptions): SandboxPlugin => {
         ],
       }
     },
+    bootEvent: (ctx, instance, event) => {
+      if (event.startsWith("ts:node-id:")) {
+        const node = event.slice("ts:node-id:".length).trim()
+        if (node) {
+          nodeIds.set(instance, node)
+          ctx.state.set({ registered: true, nodeId: node })
+        }
+        return
+      }
+      if (event.startsWith("ts:dns:")) {
+        const dns = event.slice("ts:dns:".length).trim()
+        if (dns) dnsNames.set(instance, dns)
+      }
+    },
     afterBoot: async (ctx, instance) => {
+      if (nodeIds.has(instance)) return
       const node = (await instance.exec("cat /var/lib/sbx/ts-node-id 2>/dev/null", { timeoutSeconds: 30 })).stdout.trim()
-      if (node) ctx.state.set({ registered: true, nodeId: node })
+      if (node) {
+        nodeIds.set(instance, node)
+        ctx.state.set({ registered: true, nodeId: node })
+      }
     },
     // A new device's HTTPS certificate is issued on its first request and can take minutes;
     // every client fails until it arrives. Wait for it here, once, before clients are introduced.
@@ -103,12 +127,14 @@ export const tailscale = (options: TailscaleOptions): SandboxPlugin => {
       const url = await ctx.registry.network!.url(ctx.sandbox.name, instance)
       const deadline = Date.now() + 6 * 60_000
       let told = false
+      let waitMs = 250
       while (Date.now() < deadline) {
         // Only a real HTTPS response counts: a new device can hang (not just fail) mid-issuance.
         if ((await run("curl", ["-s", "-o", "/dev/null", "--max-time", "10", url])).code === 0) return
         if (!told) ctx.say("waiting for the new device's HTTPS certificate (this can take a few minutes)")
         told = true
-        await sleep(3000)
+        await sleep(waitMs)
+        waitMs = Math.min(waitMs * 2, 3000)
       }
       ctx.say(`warning: ${url} still has no valid certificate; clients may fail to connect at first`)
     },
