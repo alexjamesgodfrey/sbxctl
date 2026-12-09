@@ -199,10 +199,27 @@ export const createK8sClient = (options: K8sClientOptions) => {
 
   const currentTokenAt = () => cachedToken?.mtimeMs ?? tokenAt()
 
+  const isKubeApi401 = (raw: string): boolean => {
+    try {
+      const parsed = JSON.parse(raw) as { kind?: unknown; reason?: unknown; message?: unknown; error?: unknown }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false
+      if (parsed.kind === "Status" || parsed.reason === "Unauthorized") return true
+      return typeof parsed.message === "string" && /unauthorized/i.test(parsed.message) && parsed.error === undefined
+    } catch {
+      return false
+    }
+  }
+
   const rawRequest = async (
     method: string,
     path: string,
-    opts: { readonly headers?: Readonly<Record<string, string>>; readonly body?: string; readonly signal?: AbortSignal; readonly timeoutMs?: number } = {},
+    opts: {
+      readonly headers?: Readonly<Record<string, string>>
+      readonly body?: string
+      readonly signal?: AbortSignal
+      readonly timeoutMs?: number
+      readonly proxied?: boolean
+    } = {},
     refusedAt?: number,
   ): Promise<NitroFetchResponse> => {
     const [{ endpoint, caPem }, token] = await Promise.all([ensureEndpoint(), signIn(refusedAt)])
@@ -220,7 +237,10 @@ export const createK8sClient = (options: K8sClientOptions) => {
       ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
     })
     if (res.status === 401 && refusedAt === undefined) {
-      await res.text().catch(() => "")
+      const body = await res.text().catch(() => "")
+      if (opts.proxied && !isKubeApi401(body)) {
+        return { status: res.status, headers: res.headers, text: async () => body, body: null }
+      }
       return rawRequest(method, path, opts, usedAt)
     }
     return res
@@ -613,6 +633,89 @@ export const createK8sClient = (options: K8sClientOptions) => {
     if (!gone) throw new Error(`timed out waiting for ${kind} matching ${labelSelector} to stop`)
   }
 
+  const toHeaders = (raw: NitroFetchResponse["headers"]): Headers => {
+    if (raw instanceof Headers) return raw
+    const out = new Headers()
+    const maybeIterable = raw as unknown as { forEach?: (cb: (value: string, key: string) => void) => void }
+    if (typeof maybeIterable.forEach === "function") {
+      maybeIterable.forEach((value, key) => out.set(key, value))
+    } else {
+      for (const name of ["content-type", "retry-after", "cache-control", "x-request-id"]) {
+        const value = raw.get(name)
+        if (value !== null) out.set(name, value)
+      }
+    }
+    return out
+  }
+
+  const sanitizeProxyPath = (rawPath: string): string => {
+    if (/[\r\n\0]/.test(rawPath)) {
+      throw new Error("invalid proxyPod path: control characters not allowed")
+    }
+    const normPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`
+    const qIdx = normPath.indexOf("?")
+    const rawPathname = qIdx >= 0 ? normPath.slice(0, qIdx) : normPath
+    const rawQuery = qIdx >= 0 ? normPath.slice(qIdx) : ""
+    if (
+      rawPathname.includes("\\") ||
+      /%2e%2e|%2f|%5c/i.test(rawPathname) ||
+      rawPathname.split("/").some((seg) => seg === "." || seg === "..")
+    ) {
+      throw new Error(`invalid proxyPod path traversal: ${rawPath}`)
+    }
+    const parsed = new URL(normPath, "http://pod.invalid")
+    if (parsed.pathname !== rawPathname) {
+      throw new Error(`invalid proxyPod path: ${rawPath}`)
+    }
+    return `${parsed.pathname}${rawQuery}`
+  }
+
+  const proxyPod = async (
+    podName: string,
+    port: number,
+    method: string,
+    path: string,
+    opts: {
+      readonly namespace?: string
+      readonly headers?: Record<string, string>
+      readonly body?: string | Uint8Array
+      readonly timeoutMs?: number
+      readonly signal?: AbortSignal
+    } = {},
+  ): Promise<{ readonly status: number; readonly headers: Headers; readonly body: string }> => {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`invalid proxyPod port: ${port}`)
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9.-]*$/.test(podName)) {
+      throw new Error(`invalid proxyPod podName: ${podName}`)
+    }
+    const safePath = sanitizeProxyPath(path)
+    const targetNs = opts.namespace || options.namespace
+    const proxyPath = `/api/v1/namespaces/${encodeURIComponent(targetNs)}/pods/${encodeURIComponent(podName)}:${port}/proxy${safePath}`
+    const filteredHeaders: Record<string, string> = {}
+    if (opts.headers) {
+      for (const [k, v] of Object.entries(opts.headers)) {
+        if (k.toLowerCase() === "authorization") continue
+        filteredHeaders[k] = v
+      }
+    }
+    const bodyStr =
+      opts.body === undefined
+        ? undefined
+        : typeof opts.body === "string"
+          ? opts.body
+          : Buffer.from(opts.body.buffer, opts.body.byteOffset, opts.body.byteLength).toString("utf8")
+    const res = await rawRequest(method.toUpperCase(), proxyPath, {
+      headers: filteredHeaders,
+      ...(bodyStr !== undefined ? { body: bodyStr } : {}),
+      timeoutMs: opts.timeoutMs ?? 15_000,
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      proxied: true,
+    })
+    const body = await res.text()
+    return { status: res.status, headers: toHeaders(res.headers), body }
+  }
+
   const execWs = options.execWs
   const exec = execWs
     ? (() => {
@@ -654,9 +757,10 @@ export const createK8sClient = (options: K8sClientOptions) => {
         const runPortForward = async (
           pod: string,
           port: number,
-          opts: { readonly timeoutMs?: number } = {},
+          opts: { readonly namespace?: string; readonly timeoutMs?: number } = {},
           refusedAt?: number,
         ): Promise<NitroPortForwardWsResult> => {
+          const targetNs = opts.namespace || options.namespace
           let lastUsedAt = refusedAt
           let connRefusedAt = refusedAt
           const buildConn = async (retry?: { readonly upgradeStatus?: number }) => {
@@ -666,7 +770,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
             lastUsedAt = currentTokenAt()
             const wsEndpoint = endpoint.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:")
             return {
-              url: `${wsEndpoint}/api/v1/namespaces/${encodeURIComponent(options.namespace)}/pods/${encodeURIComponent(pod)}/portforward?ports=${encodeURIComponent(String(port))}`,
+              url: `${wsEndpoint}/api/v1/namespaces/${encodeURIComponent(targetNs)}/pods/${encodeURIComponent(pod)}/portforward?ports=${encodeURIComponent(String(port))}`,
               headers: { authorization: `Bearer ${token}` },
               ca: caPem,
             }
@@ -694,6 +798,7 @@ export const createK8sClient = (options: K8sClientOptions) => {
     watch,
     deleteOne,
     deleteBySelector,
+    proxyPod,
     ...(exec ? { exec } : {}),
     ...(portForward ? { portForward } : {}),
   }

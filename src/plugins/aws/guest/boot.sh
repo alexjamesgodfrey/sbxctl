@@ -36,12 +36,25 @@ if [ -f /run/sbx/aws/edge-ca.crt ] && [ -f /usr/local/share/ca-certificates/sbx-
 fi
 (
   trap 'rm -f /run/sbx/aws-edge-wait' EXIT
-  for _ in $(seq 1 400); do curl -s -o /dev/null --max-time 1 "http://$EDGE_IP:443/" 2>/dev/null; [ $? -ne 7 ] && break; sleep 0.05; done
+  EDGE_CA=/run/sbx/aws/edge-ca.crt
+  # Wait for a real TLS handshake returning a certificate chain rather than curl != 7 (fail-closed resets exit 52).
+  rm -f /run/sbx/aws/edge-ca.live
+  for _ in $(seq 1 400); do
+    _live_certs=$(
+      if command -v timeout >/dev/null 2>&1; then
+        timeout 2 openssl s_client -connect "$EDGE_IP:443" -servername sts.amazonaws.com -showcerts </dev/null 2>/dev/null || true
+      else
+        openssl s_client -connect "$EDGE_IP:443" -servername sts.amazonaws.com -showcerts </dev/null 2>/dev/null || true
+      fi
+    )
+    if printf '%s\n' "$_live_certs" | grep -q '-----BEGIN CERTIFICATE-----'; then
+      printf '%s\n' "$_live_certs" | awk '/-----BEGIN CERTIFICATE-----/{n++} n==2{print} n==2&&/-----END CERTIFICATE-----/{exit}' > /run/sbx/aws/edge-ca.live
+      break
+    fi
+    sleep 0.05
+  done
   # Trust the CA the edge signs with: it sends it after the host certificate in every handshake. The
   # copy the waking machine sent can be stale (rotated from another machine), so it is the fallback.
-  EDGE_CA=/run/sbx/aws/edge-ca.crt
-  openssl s_client -connect "$EDGE_IP:443" -servername sts.amazonaws.com -showcerts </dev/null 2>/dev/null \
-    | awk '/-----BEGIN CERTIFICATE-----/{n++} n==2{print} n==2&&/-----END CERTIFICATE-----/{exit}' > /run/sbx/aws/edge-ca.live
   openssl x509 -noout -in /run/sbx/aws/edge-ca.live 2>/dev/null && EDGE_CA=/run/sbx/aws/edge-ca.live
   ca_print() { openssl x509 -noout -fingerprint -sha256 -in "$1" 2>/dev/null; }
   if ! { [ "$EDGE_CA_BAKED" = "1" ] && [ "$EDGE_CA" = /run/sbx/aws/edge-ca.crt ]; }; then

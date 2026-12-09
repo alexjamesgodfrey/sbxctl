@@ -243,6 +243,20 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
       if (attachedOf(ctx.registry).delete(`${me}\0${ctx.sandbox.name}`)) return
       const found = served() ? await keptMine(ctx) : await storeMine(ctx)
       if (!found) return
+      const directAdmit = (
+        instance as typeof instance & {
+          readonly admitEdgePerson?: (person: string, creds: { readonly token: string; readonly login: string }) => Promise<void>
+        }
+      ).admitEdgePerson
+      if (directAdmit) {
+        try {
+          await directAdmit(me, { token: found.token, login: found.login })
+          return
+        } catch (cause) {
+          ctx.say(`warning: couldn't give the edge your GitHub token: ${cause instanceof Error ? cause.message : String(cause)}`)
+          return
+        }
+      }
       const r = await instance.sidecarExec("edge", `mkdir -p /run/edge/people && umask 077 && cat > /run/edge/people/${sq(me)}.json`, {
         stdin: JSON.stringify({ token: found.token, login: found.login }),
       })

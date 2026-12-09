@@ -11,8 +11,9 @@ import { createConnection } from "node:net"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { Cause, Clock, Duration, Effect, Exit, Layer } from "effect"
+import { Cause, Clock, Duration, Effect, Exit, Layer, ManagedRuntime } from "effect"
 import { exportAwsCredentials, invalidateAwsCredentials, presignEksToken, presignS3GetUrl } from "../src/core/aws-sigv4.ts"
+import { awsStateDir } from "../src/core/aws-sigv4.ts"
 import { STATE_DIR } from "../src/core/host.ts"
 import type { CoreSettings, SandboxPlugin, SandboxSpec } from "../src/core/plugin.ts"
 import { NameInUse, SandboxProvider, SbxError, type CreateRequest, type SandboxProviderShape } from "../src/core/provider.ts"
@@ -21,6 +22,20 @@ import { base as basePlugin } from "../src/plugins/base/index.ts"
 import { image as imagePlugin } from "../src/plugins/image/index.ts"
 import { secondsLeft } from "../src/plugins/ssh/fast.ts"
 import { ssh } from "../src/plugins/ssh/index.ts"
+import {
+  AgentClient,
+  AgentRequestError,
+  AgentUnavailableError,
+  derivePodAgentToken,
+  SharedProxyClient,
+  SharedProxyError,
+  type AgentClaimStreamResult,
+  type AgentExecResult,
+  type AgentTarget,
+  type AgentTunnel,
+  type SharedProxyResponse,
+  type SharedProxyTarget,
+} from "../src/providers/nitro/agent-client.ts"
 import { createAwsServices, generateEphemeralCa, x509SubjectHash } from "../src/providers/nitro/aws.ts"
 import { createCluster } from "../src/providers/nitro/cluster.ts"
 import { createImageBuilder } from "../src/providers/nitro/images.ts"
@@ -45,7 +60,8 @@ import {
   schedulerClientFromEnv,
   startNitroSchedulerServer,
 } from "../src/providers/nitro/scheduler.ts"
-import { defaultNitroTransport, nitroPortForwardWs, type NitroTransport } from "../src/providers/nitro/types.ts"
+import { AGENT_CONTROL_PORT, AgentPortForbiddenError, buildNodeProxySessionPayload, createSharedProxyManager } from "../src/providers/nitro/shared-proxies.ts"
+import { AGENT_NONCE_ANN, defaultNitroTransport, nitroPortForwardWs, RESERVATION_KEY, SHARED_PROXY_ANN, type NitroTransport } from "../src/providers/nitro/types.ts"
 import { fakeNitro, type FakeNitro } from "./fake-nitro.ts"
 
 const { makeEngine } = await import("../src/core/engine.ts")
@@ -538,6 +554,7 @@ describe("sbx doctor on a setup", () => {
       "ok Docker, to build sandbox images on this machine",
       "ok S3 snapshot bucket sbx-snapshots-123456789012-us-west-2",
       "ok node blob cache sbx-blob-cache",
+      "info shared node proxies: not installed (optional; sandboxes use per-sandbox companions; infra/nitro adds them)",
       "ok locality-aware scheduling: 0 cluster nodes visible",
       "ok service account sbx-snapshot",
       "ok pod identity for sbx-snapshot",
@@ -2523,6 +2540,9 @@ describe("direct Kubernetes HTTPS REST and Watch client", () => {
       expect([...objects.keys()].filter((k) => k.startsWith("pods/"))).toEqual([])
 
       objects.set("services/sbx/sbx-blob-cache", { kind: "Service", metadata: { name: "sbx-blob-cache", namespace: "sbx" } })
+      objects.set("services/sbx/sbx-snapshot", { kind: "Service", metadata: { name: "sbx-snapshot", namespace: "sbx" } })
+      objects.set("services/sbx/sbx-edge", { kind: "Service", metadata: { name: "sbx-edge", namespace: "sbx" } })
+      objects.set("services/sbx/sbx-egress", { kind: "Service", metadata: { name: "sbx-egress", namespace: "sbx" } })
       const findings = await run(service.doctor!)
       expect(findings.every((f) => f.level === "ok")).toBe(true)
       expect(kubectlCalls.filter((a) => !a.includes("exec"))).toEqual([])
@@ -3673,13 +3693,13 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
     const warmJson = JSON.parse(await ephHarness.runCmd("reserve", { count: "2", ttl: "1h", warm: true, wait: true, json: true }))
     expect(warmJson).toMatchObject({ warm: true, slots: 2, ready: 2, cpu: 2, memoryMiB: 4096 })
 
-    const cmNames = fake.names("configmap").filter((n) => n.startsWith("sbx-standby-cfg-"))
+    const cmNames = fake.names("configmap").filter((n) => n.startsWith("sbx-runtime-"))
     expect(cmNames).toHaveLength(1)
     expect(fake.the("pod", `warm-${warmJson.id}-1`)!.metadata.labels["sbxctl.dev/role"]).toBe("standby")
     expect(fake.the("pod", `warm-${warmJson.id}-1`)!.spec.priorityClassName).toBeUndefined()
     expect(fake.the("pod", `warm-${warmJson.id}-1`)!.spec.containers[0].command).toEqual([
       "bash",
-      "/run/sbx-standby-bin/launch.sh",
+      "/run/sbx-runtime/launch.sh",
       "--standby",
       "3600",
       "30",
@@ -3927,8 +3947,6 @@ describe("Tier 2 warm standby pods and direct client-signed restore", () => {
 
 
 // ---------------------------------------------------------------- keyed reservations & control plane integration
-
-const { RESERVATION_KEY } = await import("../src/providers/nitro/types.ts")
 
 describe("keyed reservations and control plane integration (sbx reserve --key)", () => {
 
@@ -6486,6 +6504,1766 @@ describe("PR 1 audit fixes: RBAC, scheduler informer/tombstones/leases/RPC, k8s 
         srv.stop(true)
         rmSync(dir, { recursive: true, force: true })
       }
+    }
+  })
+})
+
+describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart re-sync", () => {
+  const makeSharedProxyHarness = async (opts: {
+    readonly failPatchOnce?: boolean
+    readonly failPatchAlways?: boolean
+    readonly deferPatch?: boolean
+    readonly podStartsPending?: boolean
+  } = {}) => {
+    const dir = mkdtempSync(join(tmpdir(), "sbx-w2-k8s-"))
+    const ca = generateEphemeralCa("w2-ca")
+    const req = spawnSync("openssl", ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", join(dir, "k.key"), "-subj", "/CN=127.0.0.1"], { encoding: "utf8" })
+    writeFileSync(join(dir, "ca.crt"), ca.caCert)
+    writeFileSync(join(dir, "ca.key"), ca.caKey)
+    writeFileSync(join(dir, "k.csr"), req.stdout)
+    writeFileSync(join(dir, "ext.cnf"), "subjectAltName=IP:127.0.0.1\n")
+    const signed = spawnSync("openssl", ["x509", "-req", "-in", join(dir, "k.csr"), "-CA", join(dir, "ca.crt"), "-CAkey", join(dir, "ca.key"), "-CAcreateserial", "-days", "1", "-extfile", join(dir, "ext.cnf")], { encoding: "utf8" })
+
+    const fake = fakeNitro()
+    const imgUri = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`
+    const imgHash = createHash("sha256").update(imgUri).digest("hex").slice(0, 16)
+    fake.ecrImages.add(`sbx-images:sbx-${imageHash(IMAGE, "linux/arm64")}`)
+
+    const launchShSrc = readFileSync(resolve(import.meta.dir, "../src/providers/nitro/guest/launch.sh"), "utf8")
+    const layerPySrc = readFileSync(resolve(import.meta.dir, "../src/providers/nitro/guest/layer.py"), "utf8")
+    const agentPySrc = readFileSync(resolve(import.meta.dir, "../src/providers/nitro/guest/agent.py"), "utf8")
+    const runtimeCfgHash = createHash("sha256").update(`${launchShSrc}\0${layerPySrc}\0${agentPySrc}`).digest("hex").slice(0, 12)
+
+    const shared = fake.enableSharedProxies({ nodeName: "node-w2", nodeInternalIp: "10.0.2.10" })
+    const objects = new Map<string, Record<string, any>>()
+    const pluralMap: Record<string, string> = {
+      node: "nodes",
+      pod: "pods",
+      secret: "secrets",
+      configmap: "configmaps",
+      service: "services",
+      networkpolicy: "networkpolicies",
+    }
+    for (const [k, v] of fake.objects.entries()) {
+      const [kind, ns, name] = k.split("/")
+      const plural = pluralMap[kind!] ?? `${kind}s`
+      objects.set(`${plural}/${ns}/${name}`, structuredClone(v))
+    }
+    const edgeCa = generateEphemeralCa("profile-edge-ca")
+    const secretsByName = new Map<string, Record<string, string>>([
+      ["sbx-edge-ca", { SBX_CA_CERT: edgeCa.caCert, SBX_CA_KEY: edgeCa.caKey }],
+      ["sbx-github-cole", { SBX_GH_TOKEN_COLE: "ghp_cole_initial", SBX_GH_LOGIN_COLE: "cole" }],
+      ["egress-api", { API_KEY: "sk-live-secret" }],
+    ])
+
+    let rv = 100
+    let seqIp = 20
+    const k8sLog: Array<{ method: string; plural: string; name?: string; query: string }> = []
+    const podWatchControllers: Array<ReadableStreamDefaultController<Uint8Array>> = []
+    const enc = new TextEncoder()
+    const emitPodWatchEvent = (type: "ADDED" | "MODIFIED" | "DELETED", object: Record<string, any>) => {
+      const line = enc.encode(`${JSON.stringify({ type, object })}\n`)
+      for (const ctrl of [...podWatchControllers]) {
+        try {
+          ctrl.enqueue(line)
+        } catch {
+          // closed
+        }
+      }
+    }
+
+    let patchGateResolve: (() => void) | null = null
+    let patchGatePromise: Promise<void> | null = opts.deferPatch
+      ? new Promise<void>((res) => {
+          patchGateResolve = res
+        })
+      : null
+    let failedPatchOnce = false
+    let failPatchNext = Boolean(opts.failPatchAlways)
+    let failPatchStatusOnce: number | null = null
+    let failListPodsOnce = false
+    let onBeforePatch: ((name: string) => void) | null = null
+    let returnDeletingOnPatch = false
+    const orderEvents: string[] = []
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: signed.stdout, key: readFileSync(join(dir, "k.key"), "utf8") },
+      async fetch(httpReq) {
+        const proxied = await fake.handleProxyPodRequest(httpReq)
+        if (proxied) return proxied
+        const url = new URL(httpReq.url)
+        const parts = url.pathname.split("/").filter(Boolean)
+        const isNamespaced = parts.includes("namespaces")
+        const nsIdx = parts.indexOf("namespaces")
+        const reqNs = isNamespaced ? (parts[nsIdx + 1] ?? "sbx") : ""
+        const plural = isNamespaced ? (parts[nsIdx + 2] ?? "") : (parts[2] ?? "")
+        const name = isNamespaced ? parts[nsIdx + 3] : parts[3]
+        k8sLog.push({ method: httpReq.method, plural, ...(name ? { name } : {}), query: url.search })
+
+        if (httpReq.method === "GET" && url.searchParams.get("watch") === "true") {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                if (plural === "pods" && !url.searchParams.get("fieldSelector")) {
+                  podWatchControllers.push(controller)
+                }
+              },
+            }),
+            { status: 200 },
+          )
+        }
+        if (httpReq.method === "GET" && !name) {
+          if (plural === "pods" && failListPodsOnce) {
+            failListPodsOnce = false
+            return Response.json({ status: "Failure", reason: "InternalError", message: "simulated list failure" }, 500)
+          }
+          const prefix = isNamespaced ? `${plural}/${reqNs}/` : `${plural}//`
+          const sel = url.searchParams.get("labelSelector")?.split(",").filter(Boolean).map((s) => s.split("=") as [string, string]) ?? []
+          const fieldSel = url.searchParams.get("fieldSelector")?.split(",").filter(Boolean).map((s) => s.split("=") as [string, string]) ?? []
+          const matchField = (o: Record<string, any>, fk: string, fv: string): boolean => {
+            if (fk === "spec.nodeName") return o.spec?.nodeName === fv
+            if (fk === "metadata.name") return o.metadata?.name === fv
+            return true
+          }
+          const items = [...objects.entries()]
+            .filter(
+              ([k, o]) =>
+                k.startsWith(prefix) &&
+                sel.every(([lk, lv]) => o.metadata?.labels?.[lk] === lv) &&
+                fieldSel.every(([fk, fv]) => matchField(o, fk, fv)),
+            )
+            .map(([, o]) => o)
+          return Response.json({ kind: "List", metadata: { resourceVersion: String(rv) }, items })
+        }
+        if (httpReq.method === "GET" && name) {
+          const found = objects.get(`${plural}/${reqNs}/${name}`)
+          return found ? Response.json(found) : Response.json({ status: "Failure", reason: "NotFound" }, 404)
+        }
+        if (httpReq.method === "POST") {
+          const obj = JSON.parse(await httpReq.text()) as Record<string, any>
+          obj.metadata.resourceVersion = String(++rv)
+          obj.metadata.uid ??= `uid-${obj.metadata.name}-${rv}`
+          if (plural === "pods") {
+            if (opts.podStartsPending) {
+              obj.status = { phase: "Pending", containerStatuses: [] }
+            } else {
+              obj.status = { phase: "Running", podIP: `10.77.2.${++seqIp}`, containerStatuses: [{ ready: true, state: { running: {} } }] }
+              obj.spec.nodeName ??= "node-w2"
+            }
+          }
+          if (plural === "services") obj.spec.clusterIP ??= `172.20.55.${++seqIp}`
+          const targetNs = String(obj.metadata?.namespace ?? (isNamespaced ? reqNs : ""))
+          objects.set(`${plural}/${isNamespaced ? targetNs : ""}/${obj.metadata.name}`, obj)
+          if (plural === "pods") emitPodWatchEvent("ADDED", obj)
+          return Response.json(obj, 201)
+        }
+        if (httpReq.method === "PATCH") {
+          if (patchGatePromise) await patchGatePromise
+          if (plural === "pods" && name) onBeforePatch?.(name)
+          if (plural === "pods" && failPatchStatusOnce !== null) {
+            const st = failPatchStatusOnce
+            failPatchStatusOnce = null
+            return Response.json({ status: "Failure", reason: st === 409 ? "Conflict" : "Error", code: st, message: `simulated ${st}` }, st)
+          }
+          if (failPatchNext || (opts.failPatchOnce && !failedPatchOnce)) {
+            failedPatchOnce = true
+            return Response.json({ status: "Failure", reason: "InternalError", message: "simulated patch failure" }, 500)
+          }
+          if (name) orderEvents.push(`k8s:patch:${name}`)
+          const cur = objects.get(`${plural}/${reqNs}/${name}`)
+          if (!cur) return Response.json({ status: "Failure", reason: "NotFound" }, 404)
+          const body = JSON.parse(await httpReq.text()) as any
+          if (Array.isArray(body)) {
+            for (const op of body) {
+              if (op.op === "replace" || op.op === "add") {
+                if (op.path.startsWith("/metadata/labels/")) {
+                  cur.metadata.labels ??= {}
+                  cur.metadata.labels[op.path.slice("/metadata/labels/".length).replaceAll("~1", "/")] = op.value
+                } else if (op.path.startsWith("/metadata/annotations/")) {
+                  cur.metadata.annotations ??= {}
+                  cur.metadata.annotations[op.path.slice("/metadata/annotations/".length).replaceAll("~1", "/")] = op.value
+                }
+              }
+            }
+          } else if (body.metadata?.annotations) {
+            cur.metadata.annotations = { ...(cur.metadata.annotations ?? {}), ...body.metadata.annotations }
+          }
+          cur.metadata.resourceVersion = String(++rv)
+          if (returnDeletingOnPatch) cur.metadata.deletionTimestamp = new Date().toISOString()
+          if (plural === "pods") emitPodWatchEvent("MODIFIED", cur)
+          return Response.json(cur)
+        }
+        if (httpReq.method === "DELETE") {
+          if (name) {
+            if (plural === "pods") orderEvents.push(`k8s:delete:${name}`)
+            const removed = objects.get(`${plural}/${reqNs}/${name}`)
+            objects.delete(`${plural}/${reqNs}/${name}`)
+            if (plural === "pods" && removed) emitPodWatchEvent("DELETED", removed)
+          } else {
+            const sel = url.searchParams.get("labelSelector")?.split(",").filter(Boolean).map((s) => s.split("=") as [string, string]) ?? []
+            for (const [k, o] of [...objects.entries()]) {
+              if (!k.startsWith(`${plural}/${reqNs}/`)) continue
+              if (sel.every(([lk, lv]) => o.metadata?.labels?.[lk] === lv)) {
+                objects.delete(k)
+                if (plural === "pods") emitPodWatchEvent("DELETED", o)
+              }
+            }
+          }
+          return Response.json({ kind: "Status", status: "Success" })
+        }
+        return Response.json({ kind: "List", items: [] })
+      },
+    })
+
+    const proxyCalls: Array<{
+      op: "put" | "patchPerson" | "bulk" | "delete"
+      target: SharedProxyTarget
+      sessionId?: string
+      person?: string
+      body?: any
+    }> = []
+    let failProxyAuthOnce = false
+    const mockSharedProxyClient = {
+      putSession: async (target: SharedProxyTarget, sessionId: string, payload: Record<string, unknown>): Promise<SharedProxyResponse> => {
+        if (failProxyAuthOnce) {
+          failProxyAuthOnce = false
+          throw new SharedProxyError("unauthorized", 401, "unauthorized", "direct")
+        }
+        orderEvents.push(`proxy:put:${target.port}`)
+        proxyCalls.push({ op: "put", target, sessionId, body: structuredClone(payload) })
+        return { status: 200, ok: true, transport: "direct", data: { ok: true }, body: '{"ok":true}' }
+      },
+      patchEdgePerson: async (target: SharedProxyTarget, sessionId: string, person: string, creds: { token: string; login: string }): Promise<SharedProxyResponse> => {
+        proxyCalls.push({ op: "patchPerson", target, sessionId, person, body: creds })
+        return { status: 200, ok: true, transport: "direct", data: { ok: true }, body: '{"ok":true}' }
+      },
+      bulkSessions: async (target: SharedProxyTarget, sessions: ReadonlyArray<Record<string, unknown>>): Promise<SharedProxyResponse> => {
+        proxyCalls.push({ op: "bulk", target, body: structuredClone(sessions) })
+        return { status: 200, ok: true, transport: "direct", data: { ok: true }, body: '{"ok":true}' }
+      },
+      deleteSession: async (target: SharedProxyTarget, sessionId: string): Promise<SharedProxyResponse> => {
+        proxyCalls.push({ op: "delete", target, sessionId })
+        return { status: 200, ok: true, transport: "direct", data: { ok: true }, body: '{"ok":true}' }
+      },
+    } as unknown as SharedProxyClient
+
+    const agentCalls: Array<{
+      op: "claimStream" | "exec" | "openTunnel" | "startStandby" | "reserveStandby" | "abortClaim"
+      target: AgentTarget
+      payload?: any
+      port?: number
+    }> = []
+    const claimHandlers: Array<(target: AgentTarget, payload: Record<string, unknown>, onLine: (l: string) => void, signal?: AbortSignal) => Promise<AgentClaimStreamResult>> = []
+    let onAgentExec: ((target: AgentTarget, req: any) => Promise<AgentExecResult>) | null = null
+    let onAgentTunnel: ((target: AgentTarget, port: number) => Promise<AgentTunnel>) | null = null
+    const mockAgentClient = {
+      claimStream: async (target: AgentTarget, payload: Record<string, unknown>, onLine: (l: string) => void, signal?: AbortSignal): Promise<AgentClaimStreamResult> => {
+        agentCalls.push({ op: "claimStream", target, payload: structuredClone(payload) })
+        const handler = claimHandlers.shift()
+        if (handler) return handler(target, payload, onLine, signal)
+        return {
+          status: 200,
+          topology: "direct",
+          done: (async () => {
+            onLine("S:booting")
+            onLine("E:ts:ip=100.64.0.9")
+            onLine("P:https://pair.example/abc")
+            onLine("S:ready")
+          })(),
+        }
+      },
+      startStandby: async (target: AgentTarget) => {
+        orderEvents.push("agent:startStandby")
+        agentCalls.push({ op: "startStandby", target })
+        return { topology: "direct" as const }
+      },
+      reserveStandby: async (target: AgentTarget, reserveToken: string) => {
+        orderEvents.push("agent:reserveStandby")
+        agentCalls.push({ op: "reserveStandby", target, payload: { reserveToken } })
+        return { status: 200 as const, topology: "direct" as const }
+      },
+      abortClaim: async (target: AgentTarget) => {
+        orderEvents.push("agent:abortClaim")
+        agentCalls.push({ op: "abortClaim", target })
+        return { aborted: true, topology: "direct" as const }
+      },
+      exec: async (target: AgentTarget, req: any, opts?: { onStdout?: (c: string) => void }): Promise<AgentExecResult> => {
+        agentCalls.push({ op: "exec", target, payload: structuredClone(req) })
+        if (onAgentExec) return onAgentExec(target, req)
+        const out = `agent:${req.cmd.join(" ")}`
+        opts?.onStdout?.(out)
+        return { exitCode: 0, stdout: out, stderr: "", topology: "direct" }
+      },
+      openTunnel: async (target: AgentTarget, port: number): Promise<AgentTunnel> => {
+        agentCalls.push({ op: "openTunnel", target, port })
+        if (onAgentTunnel) return onAgentTunnel(target, port)
+        let onDataCb: ((chunk: Uint8Array) => void) | null = null
+        const closeCbs: Array<() => void> = []
+        return {
+          send(data) {
+            onDataCb?.(new Uint8Array([...Buffer.from("echo:"), ...data]))
+          },
+          onData(cb) {
+            onDataCb = cb
+          },
+          onClose(cb) {
+            closeCbs.push(cb)
+          },
+          close() {
+            for (const cb of closeCbs.splice(0)) cb()
+          },
+        }
+      },
+      invalidateTunnel: () => {},
+      close: () => {},
+    } as unknown as AgentClient
+
+    const wsExecCalls: Array<{ pod: string; command: ReadonlyArray<string>; stdin?: string }> = []
+    const wsPortForwardCalls: number[] = []
+    const clusterName = `w2-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+    const ownPrefix = join(STATE_DIR, "nitro", `us-west-2-${clusterName}`)
+    const transport: NitroTransport = {
+      ...fake.transport,
+      sleep: async () => {},
+      sharedProxyClient: mockSharedProxyClient,
+      agentClient: mockAgentClient,
+      exec: async (cmd, args) => {
+        if (cmd === "aws" && args[0] === "configure") {
+          return { code: 0, stdout: JSON.stringify({ AccessKeyId: "AKIAW2", SecretAccessKey: "sec", SessionToken: "tok" }), stderr: "" }
+        }
+        return fake.transport.exec(cmd, args)
+      },
+      execWs: async (url, execOpts) => {
+        const u = new URL(url)
+        const podName = u.pathname.split("/").filter(Boolean)[5]!
+        const command = u.searchParams.getAll("command")
+        wsExecCalls.push({ pod: podName, command, ...(execOpts?.stdin !== undefined ? { stdin: execOpts.stdin } : {}) })
+        if (command.includes("--stream")) {
+          execOpts?.onStdout?.("S:booting\nS:ready\n")
+        }
+        return { code: 0, stdout: command.includes("--stream") ? "S:booting\nS:ready\n" : "", stderr: "" }
+      },
+      portForwardWs: async () => {
+        wsPortForwardCalls.push(1)
+        return { localPort: 45555 }
+      },
+      fetch: async (url, init) => {
+        if (url.startsWith("https://127.0.0.1:")) return defaultNitroTransport.fetch!(url, init)
+        if (url.startsWith("https://sts.")) {
+          return { status: 200, headers: new Headers(), text: async () => `<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:t</Arn></GetCallerIdentityResult></GetCallerIdentityResponse>`, body: null }
+        }
+        if (url.startsWith("https://eks.")) {
+          return { status: 200, headers: new Headers(), text: async () => JSON.stringify({ cluster: { status: "ACTIVE", version: "1.37", endpoint: `https://127.0.0.1:${server.port}`, certificateAuthority: { data: Buffer.from(ca.caCert).toString("base64") } } }), body: null }
+        }
+        if (url.startsWith("https://secretsmanager.")) {
+          const bodyObj = JSON.parse(String(init?.body ?? "{}")) as { SecretId?: string }
+          const secKey = (bodyObj.SecretId ?? "").replace(/^sbx\/secret\//, "")
+          const sec = secretsByName.get(secKey)
+          if (!sec) return { status: 404, headers: new Headers(), text: async () => JSON.stringify({ __type: "ResourceNotFoundException" }), body: null }
+          return { status: 200, headers: new Headers(), text: async () => JSON.stringify({ SecretString: JSON.stringify(sec) }), body: null }
+        }
+        return { status: 200, headers: new Headers(), text: async () => "{}", body: null }
+      },
+    }
+
+    const fullEdgeEgressSpec: SandboxSpec = {
+      env: { AWS_ACCESS_KEY_ID: "AKIASBXPLACEHOLDER00", AWS_SECRET_ACCESS_KEY: "placeholder", GIT_TERMINAL_PROMPT: "0" },
+      sidecars: [
+        {
+          name: "edge",
+          image: { base: "debian:bookworm-slim", steps: [{ id: "edge-step", order: 1, commands: ["RUN echo edge"] }] },
+          command: ["python3", "/opt/sbx/edge.py"],
+          env: {
+            SBX_INTERCEPT: "amazonaws.com,github.com",
+            SBX_GITHUB_DOMAINS: "github.com,githubusercontent.com",
+            AWS_REGION: "us-west-2",
+            AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/sbx-edge-role",
+          },
+          secrets: ["sbx-edge-ca", "sbx-github-cole"],
+          identityToken: true,
+          memoryMiB: 512,
+          ports: [443],
+        },
+      ],
+      egress: [{ domain: "api.anthropic.com", secret: "egress-api", headers: { "x-api-key": "$API_KEY" } }],
+    }
+
+    return {
+      fake,
+      shared,
+      objects,
+      imgUri,
+      imgHash,
+      runtimeCfgHash,
+      k8sLog,
+      orderEvents,
+      proxyCalls,
+      agentCalls,
+      claimHandlers,
+      wsExecCalls,
+      wsPortForwardCalls,
+      transport,
+      clusterName,
+      ownPrefix,
+      fullEdgeEgressSpec,
+      emitPodWatchEvent,
+      releasePatch: () => {
+        patchGateResolve?.()
+        patchGatePromise = null
+      },
+      setFailPatchNext: (v: boolean) => {
+        failPatchNext = v
+      },
+      setFailPatchStatusOnce: (status: number | null) => {
+        failPatchStatusOnce = status
+      },
+      setFailListPodsOnce: (v: boolean) => {
+        failListPodsOnce = v
+      },
+      setOnBeforePatch: (fn: ((name: string) => void) | null) => {
+        onBeforePatch = fn
+      },
+      setReturnDeletingOnPatch: (v: boolean) => {
+        returnDeletingOnPatch = v
+      },
+      setFailProxyAuthOnce: (v: boolean) => {
+        failProxyAuthOnce = v
+      },
+      setOnAgentExec: (fn: ((target: AgentTarget, req: any) => Promise<AgentExecResult>) | null) => {
+        onAgentExec = fn
+      },
+      setOnAgentTunnel: (fn: ((target: AgentTarget, port: number) => Promise<AgentTunnel>) | null) => {
+        onAgentTunnel = fn
+      },
+      cleanup: () => {
+        server.stop(true)
+        setInProcessNitroScheduler(null)
+        rmSync(`${ownPrefix}.kubeconfig`, { force: true })
+        rmSync(`${ownPrefix}.token`, { force: true })
+        rmSync(`${ownPrefix}.shared-proxies.json`, { force: true })
+        rmSync(`${ownPrefix}.blob-cache.json`, { force: true })
+        rmSync(dir, { recursive: true, force: true })
+      },
+    }
+  }
+
+  test("warm-standby with shared proxies + AgentClient: 0 blocking EKS calls, 409 race retry, overlapped async PATCH, live streamBoot, and 1-DELETE stop", async () => {
+    const h = await makeSharedProxyHarness({ deferPatch: true })
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      const mkStandby = (name: string, ip: string, nonce: string, ts: string) => ({
+        kind: "Pod",
+        metadata: {
+          name,
+          namespace: "sbx",
+          uid: `uid-${name}`,
+          resourceVersion: "50",
+          creationTimestamp: ts,
+          labels: {
+            "sbxctl.dev/app": "sbx",
+            "sbxctl.dev/role": "standby",
+            "sbxctl.dev/image-hash": h.imgHash,
+            "sbxctl.dev/arch": "arm64",
+            "sbxctl.dev/cpu": "2",
+            "sbxctl.dev/mem": "4096",
+            "sbxctl.dev/disk-gib": "30",
+            "sbxctl.dev/standby-cfg": h.runtimeCfgHash,
+          },
+          annotations: {
+            "sbxctl.dev/expires": new Date(Date.now() + 300_000).toISOString(),
+            [AGENT_NONCE_ANN]: nonce,
+          },
+        },
+        spec: { activeDeadlineSeconds: 90000, nodeName: "node-w2" },
+        status: { phase: "Running", podIP: ip, startTime: ts, containerStatuses: [{ ready: true, state: { running: {} } }] },
+      })
+      const now = Date.now()
+      h.objects.set("pods/sbx/warm-w2-2", mkStandby("warm-w2-2", "10.77.2.202", "nonce-w2-2", new Date(now - 1000).toISOString()))
+      h.objects.set("pods/sbx/warm-w2-1", mkStandby("warm-w2-1", "10.77.2.201", "nonce-w2-1", new Date(now - 2000).toISOString()))
+
+      const def = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport: h.transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+
+      // Warm informer + sharedProxyInfo cache on a priming call, then measure steady-state EKS calls.
+      const cfg = resolveNitroOptions({ region: "us-west-2", cluster: h.clusterName })
+      const awsSvc = createAwsServices(cfg, h.transport)
+      const imgBuilder = createImageBuilder(cfg, awsSvc, h.transport)
+      const cluster = createCluster(cfg, awsSvc, imgBuilder, h.transport)
+      await cluster.loadSharedProxyInfo()
+
+      // First standby candidate loses 409 race -> retries second candidate and succeeds!
+      h.claimHandlers.push(async () => ({ status: 409, topology: "direct" }))
+      h.claimHandlers.push(async (_target, _payload, onLine) => ({
+        status: 200,
+        topology: "direct",
+        done: (async () => {
+          onLine("S:booting")
+          onLine("E:ts:ip=100.64.0.7")
+          onLine("P:https://pair.example/xyz")
+          onLine("S:ready")
+        })(),
+      }))
+
+      // Seed informer cleanly before measuring warm steady-state call count.
+      const clusterKey = `us-west-2:${h.clusterName}:sbx`
+      reg.updateSnapshot(
+        clusterKey,
+        [...h.objects.entries()].filter(([k]) => k.startsWith("nodes/")).map(([, v]) => v),
+        [...h.objects.entries()].filter(([k]) => k.startsWith("pods/")).map(([, v]) => v),
+      )
+      h.k8sLog.length = 0
+
+      // Even while K8s PATCH pod is blocked on `patchGatePromise`, `create()` returns IMMEDIATELY (0 blocking EKS calls)!
+      const created = await Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-fast",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["bash", "-c", "until [ -e /run/sbx/go-1 ]; do sleep 0.01; done; bash /run/sbx/boot.sh"],
+            spec: h.fullEdgeEgressSpec,
+            getCompactBundle: async () => "H4sIAAAAAAAA/warm-bundle",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+
+      // 0 companion Pods/Services/Secrets/NetworkPolicies created, 0 awaitSidecars, 0 EDGE_IMAGE docker builds!
+      expect(created.id).toStartWith("nitro:pod:warm-w2-1:")
+      expect(created.awaitSidecars).toBeUndefined()
+      expect(created.bundleDelivered).toBe(true)
+      expect(created.streamBoot).toBeDefined()
+      expect(created.admitEdgePerson).toBeDefined()
+      expect(h.fake.dockerBuilds).toHaveLength(0)
+      expect(h.wsExecCalls).toHaveLength(0)
+      expect(h.k8sLog.filter((c) => c.method === "POST")).toEqual([])
+
+      // Verify atomic 409 race retry: 2 claimStream attempts (warm-w2-2 409 -> warm-w2-1 200)
+      const claims = h.agentCalls.filter((c) => c.op === "claimStream")
+      expect(claims).toHaveLength(2)
+      expect(claims[0]!.target.podIp).toBe("10.77.2.202")
+      expect(claims[1]!.target.podIp).toBe("10.77.2.201")
+      expect(claims[1]!.target.nodeInternalIp).toBe("10.0.2.10")
+      expect(claims[1]!.target.podToken).toBe(derivePodAgentToken(h.shared.agentMasterKey, "sbx", "warm-w2-1", "nonce-w2-1").podToken)
+
+      // Verify randomized AKIASBX<13 base32> matches between sandbox env and node-proxy session!
+      const akid = claims[1]!.payload.env.AWS_ACCESS_KEY_ID as string
+      expect(akid).toMatch(/^AKIASBX[A-Z2-7]{13}$/)
+      expect(akid).not.toBe("AKIASBXPLACEHOLDER00")
+      expect(claims[1]!.payload.hosts).toContain(`${h.shared.edgeSvcIp} edge # sbx-nitro`)
+      expect(claims[1]!.payload.hosts).toContain(`${h.shared.egressSvcIp} api.anthropic.com # sbx-nitro`)
+      expect(claims[1]!.payload.snapshotUrl).toBe(`http://${h.shared.snapshotSvcIp}:8080`)
+      expect(claims[1]!.payload.egressCaHash).toBe(h.shared.egressCaHash)
+
+      // Verify both snapshot-proxy (:8081) and node-proxy (:8445) sessions were registered!
+      const snapPut = h.proxyCalls.find((c) => c.op === "put" && c.target.port === 8081)
+      const nodePut = h.proxyCalls.find((c) => c.op === "put" && c.target.port === 8445)
+      expect(snapPut).toBeDefined()
+      expect(snapPut!.body.podIp).toBe("10.77.2.201")
+      expect(snapPut!.body.token).toBe(claims[1]!.payload.token)
+      expect(nodePut).toBeDefined()
+      expect(nodePut!.body.podIp).toBe("10.77.2.201")
+      expect(nodePut!.body.edge.aws.placeholderAkid).toBe(akid)
+      expect(nodePut!.body.edge.aws.roleArn).toBe("arn:aws:iam::123456789012:role/sbx-edge-role")
+      expect(nodePut!.body.edge.github.people.cole).toEqual({ token: "ghp_cole_initial", login: "cole" })
+      expect(nodePut!.body.egress.routes["api.anthropic.com"]).toEqual([["x-api-key", "sk-live-secret"]])
+
+      // Release overlapped K8s PATCH pod and verify streamBoot streams all S:/E:/P: lines and awaits PATCH!
+      const seenLines: string[] = []
+      let streamSettled = false
+      const streamP = Effect.runPromise(created.streamBoot!("", (l) => seenLines.push(l))).then((r) => {
+        streamSettled = true
+        return r
+      })
+      await Bun.sleep(20)
+      // PATCH is still gated, so streamBoot must NOT have resolved yet!
+      expect(streamSettled).toBe(false)
+      expect(seenLines).toEqual(["S:booting", "E:ts:ip=100.64.0.7", "P:https://pair.example/xyz", "S:ready"])
+      h.releasePatch()
+      const streamRes = await streamP
+      expect(streamRes.ok).toBe(true)
+      expect(h.objects.get("pods/sbx/warm-w2-1")!.metadata.labels["sbxctl.dev/role"]).toBe("sandbox")
+      expect(h.objects.get("pods/sbx/warm-w2-1")!.metadata.labels["sbxctl.dev/sandbox"]).toBe("sbx-fast")
+      expect(h.objects.get("pods/sbx/warm-w2-1")!.metadata.annotations[SHARED_PROXY_ANN]).toBe("1")
+
+      // stop() collapses to 1 single DELETE /pods/warm-w2-1 (+ async DELETE /admin/sessions)!
+      h.k8sLog.length = 0
+      h.proxyCalls.length = 0
+      await Effect.runPromise(created.terminate)
+      const deletes = h.k8sLog.filter((c) => c.method === "DELETE")
+      expect(deletes).toEqual([{ method: "DELETE", plural: "pods", name: "warm-w2-1", query: "" }])
+      expect(h.proxyCalls.filter((c) => c.op === "delete").map((c) => c.target.port).sort()).toEqual([8081, 8445])
+
+      // Verify overlapped PATCH failure fails streamBoot cleanly AND cleans up!
+      h.objects.delete("pods/sbx/warm-w2-2")
+      h.emitPodWatchEvent("DELETED", { metadata: { name: "warm-w2-2" } })
+      h.objects.set("pods/sbx/warm-w2-3", mkStandby("warm-w2-3", "10.77.2.203", "nonce-w2-3", new Date().toISOString()))
+      h.emitPodWatchEvent("ADDED", h.objects.get("pods/sbx/warm-w2-3")!)
+      await Bun.sleep(15)
+      h.setFailPatchNext(true)
+      const failing = await Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-patch-fail",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: h.fullEdgeEgressSpec,
+            getCompactBundle: async () => "H4sIAAAAAAAA/warm-bundle",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+      expect(failing.id).toStartWith("nitro:pod:warm-w2-3:")
+      await expect(Effect.runPromise(failing.streamBoot!("", () => {}))).rejects.toThrow(/updating claimed standby pod/)
+      expect(h.objects.has("pods/sbx/warm-w2-3")).toBe(false)
+    } finally {
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("cold --cold-agent single-POST create: 0 per-sandbox ConfigMaps/Secrets, SBX_AGENT_TOKEN_HASH only, informer waitForPod (0 WATCH), 503 retry, and 1-DELETE stop", async () => {
+    const h = await makeSharedProxyHarness({ podStartsPending: true })
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      const def = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport: h.transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+
+      // Simulate agent.py starting up briefly (first claimStream gets HTTP 503, second succeeds!).
+      h.claimHandlers.push(async () => {
+        throw new AgentUnavailableError("agent claim unavailable (HTTP 503): starting")
+      })
+      h.claimHandlers.push(async (_target, _payload, onLine) => ({
+        status: 200,
+        topology: "direct",
+        done: (async () => {
+          onLine("S:booting")
+          onLine("S:ready")
+        })(),
+      }))
+
+      // Transition the Pending cold pod to Running via informer event (0 per-pod WATCH streams!).
+      const createP = Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-cold-1",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["bash", "-c", "echo hi"],
+            spec: h.fullEdgeEgressSpec,
+            getCompactBundle: async () => "H4sIAAAAAAAA/cold-bundle",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+      // Wait for POST /pods/sbx-cold-1 then push Running MODIFIED event on the informer stream.
+      for (let i = 0; i < 40 && !h.objects.has("pods/sbx/sbx-cold-1"); i++) await Bun.sleep(10)
+      const coldPod = h.objects.get("pods/sbx/sbx-cold-1")!
+      coldPod.spec.nodeName = "node-w2"
+      coldPod.status = { phase: "Running", podIP: "10.77.2.55", containerStatuses: [{ ready: true, state: { running: {} } }] }
+      h.emitPodWatchEvent("MODIFIED", coldPod)
+
+      const created = await createP
+      expect(created.id).toStartWith("nitro:pod:sbx-cold-1:")
+      expect(created.awaitSidecars).toBeUndefined()
+      expect(created.bundleDelivered).toBe(true)
+      expect(created.streamBoot).toBeDefined()
+
+      // 0 per-sandbox ConfigMaps, Secrets, Services, NetworkPolicies, or companion Pods!
+      expect(h.objects.has("configmaps/sbx/sbx-cold-1-cfg")).toBe(false)
+      expect(h.objects.has("secrets/sbx/sbx-cold-1-snapshot-token")).toBe(false)
+      expect(h.objects.has("secrets/sbx/sbx-cold-1-edge")).toBe(false)
+      expect(h.objects.has("secrets/sbx/sbx-cold-1-egress")).toBe(false)
+      expect(h.objects.has("networkpolicies/sbx/sbx-cold-1")).toBe(false)
+      expect(h.objects.has(`configmaps/sbx/sbx-runtime-${h.runtimeCfgHash}`)).toBe(true)
+
+      // Zero-secret Pod env: ONLY SBX_RUNTIME_DIR + SBX_AGENT_TOKEN_HASH (never plaintext token or user env!).
+      const container = coldPod.spec.containers[0]
+      expect(container.command).toEqual(["bash", "/run/sbx-runtime/launch.sh", "--cold-agent", "30"])
+      const envNames = (container.env as Array<{ name: string; value: string }>).map((e) => e.name).sort()
+      expect(envNames).toEqual(["SBX_AGENT_TOKEN_HASH", "SBX_RUNTIME_DIR"])
+      const nonce = coldPod.metadata.annotations[AGENT_NONCE_ANN] as string
+      const expected = derivePodAgentToken(h.shared.agentMasterKey, "sbx", "sbx-cold-1", nonce)
+      expect(container.env.find((e: any) => e.name === "SBX_AGENT_TOKEN_HASH").value).toBe(expected.podTokenHash)
+      expect(container.env.find((e: any) => e.name === "SBX_AGENT_TOKEN_HASH").value).not.toBe(expected.podToken)
+
+      // 0 per-pod WATCH streams (informer waitForPod handled waitRunning)!
+      expect(h.k8sLog.filter((c) => c.plural === "pods" && c.query.includes("fieldSelector=metadata.name"))).toEqual([])
+
+      // Second cold create: 0 runtime ConfigMap calls — literally 1 single POST /pods!
+      h.k8sLog.length = 0
+      const create2P = Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-cold-2",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["bash", "-c", "echo hi2"],
+            spec: h.fullEdgeEgressSpec,
+            getCompactBundle: async () => "H4sIAAAAAAAA/cold-bundle-2",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+      for (let i = 0; i < 40 && !h.objects.has("pods/sbx/sbx-cold-2"); i++) await Bun.sleep(10)
+      const coldPod2 = h.objects.get("pods/sbx/sbx-cold-2")!
+      coldPod2.spec.nodeName = "node-w2"
+      coldPod2.status = { phase: "Running", podIP: "10.77.2.56", containerStatuses: [{ ready: true, state: { running: {} } }] }
+      h.emitPodWatchEvent("MODIFIED", coldPod2)
+      const created2 = await create2P
+      expect(h.k8sLog.filter((c) => c.method === "POST")).toEqual([{ method: "POST", plural: "pods", query: "" }])
+
+      // stop() = 1 DELETE /pods/sbx-cold-2
+      h.k8sLog.length = 0
+      await Effect.runPromise(created2.terminate)
+      expect(h.k8sLog.filter((c) => c.method === "DELETE")).toEqual([{ method: "DELETE", plural: "pods", name: "sbx-cold-2", query: "" }])
+      await Effect.runPromise(created.terminate)
+    } finally {
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("direct exec, directExec, stopAndSnapshot, admitEdgePerson, openDirectTunnel, connectToken, auth-refresh retry, and DaemonSet restart bulk re-sync", async () => {
+    const h = await makeSharedProxyHarness()
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      const def = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport: h.transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+
+      // Trigger one 401 on putSession to verify loadSharedProxyInfo cache invalidation + single retry!
+      h.setFailProxyAuthOnce(true)
+      const created = await Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-ops",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: h.fullEdgeEgressSpec,
+            getCompactBundle: async () => "H4sIAAAAAAAA/ops-bundle",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+
+      // 1. exec() & directExec() route through AgentClient (0 K8s WS exec calls, 0 EKS calls!)
+      h.k8sLog.length = 0
+      h.wsExecCalls.length = 0
+      const execRes = await Effect.runPromise(created.exec("echo hello"))
+      expect(execRes.code).toBe(0)
+      expect(execRes.stdout).toBe("agent:bash -c echo hello")
+      const directRes = await Effect.runPromise(service.directExec!(created.id, "uname -a"))
+      expect(directRes?.stdout).toBe("agent:bash -c uname -a")
+      expect(h.wsExecCalls).toHaveLength(0)
+      expect(h.k8sLog).toEqual([])
+      expect(h.agentCalls.filter((c) => c.op === "exec").every((c) => c.payload.inSandbox === true)).toBe(true)
+
+      // 2. stopAndSnapshot() routes `--stop-first --snapshot` via AgentClient (inSandbox: false, 0 K8s WS calls!)
+      const snapId = await Effect.runPromise(created.stopAndSnapshot!)
+      expect(snapId).toStartWith("nitro:s3:sbx-ops-")
+      const snapExecCall = h.agentCalls.filter((c) => c.op === "exec").at(-1)!
+      expect(snapExecCall.payload.inSandbox).toBe(false)
+      expect(snapExecCall.payload.cmd).toContain("--stop-first")
+      expect(snapExecCall.payload.cmd).toContain("--snapshot")
+      expect(h.wsExecCalls).toHaveLength(0)
+
+      // 3. admitEdgePerson() routes through PATCH /admin/sessions/{sid}/people/{person} (0 sidecarExec!)
+      await Effect.runPromise(created.admitEdgePerson!("ada", { token: "ghp_ada_token", login: "ada-gh" }))
+      const patchCall = h.proxyCalls.find((c) => c.op === "patchPerson")
+      expect(patchCall).toBeDefined()
+      expect(patchCall!.person).toBe("ada")
+      expect(patchCall!.body).toEqual({ token: "ghp_ada_token", login: "ada-gh" })
+      expect(patchCall!.target.port).toBe(8445)
+
+      // 4. openDirectTunnel() & connectToken() route through AgentClient.openTunnel (0 K8s WS portforward / kubectl!)
+      const tunnel = await created.openDirectTunnel!(22)
+      expect(tunnel).not.toBeNull()
+      const received = await new Promise<string>((resolve) => {
+        tunnel!.onData((chunk) => resolve(Buffer.from(chunk).toString("utf8")))
+        tunnel!.send(Buffer.from("ping"))
+      })
+      expect(received).toBe("echo:ping")
+      tunnel!.close()
+
+      const conn = await Effect.runPromise(created.connectToken(8080, "meta"))
+      expect(conn.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+      expect(h.wsPortForwardCalls).toHaveLength(0)
+      expect(h.fake.forwards).toHaveLength(0)
+
+      // 5. find() hits warm informer with 0 EKS calls and preserves sharedProxy + agentNonce!
+      h.k8sLog.length = 0
+      const found = await Effect.runPromise(service.find(created.id))
+      expect(found).not.toBeNull()
+      expect(found!.admitEdgePerson).toBeDefined()
+      expect(h.k8sLog).toEqual([])
+
+      // 6. DaemonSet restart on informer triggers automatic POST /admin/sessions/bulk re-sync (including admitted person `ada`!)
+      h.proxyCalls.length = 0
+      const restartedNodeProxy = structuredClone(h.shared.nodeProxyPod)
+      restartedNodeProxy.metadata.uid = "uid-np-node-w2-restarted"
+      restartedNodeProxy.status.podIP = "10.77.9.99"
+      h.emitPodWatchEvent("MODIFIED", restartedNodeProxy)
+      const restartedSnapProxy = structuredClone(h.shared.snapshotProxyPod)
+      restartedSnapProxy.status.containerStatuses[0].restartCount = 1
+      h.emitPodWatchEvent("MODIFIED", restartedSnapProxy)
+      for (let i = 0; i < 40 && h.proxyCalls.filter((c) => c.op === "bulk").length < 2; i++) await Bun.sleep(10)
+
+      const bulks = h.proxyCalls.filter((c) => c.op === "bulk")
+      expect(bulks).toHaveLength(2)
+      const nodeBulk = bulks.find((b) => b.target.port === 8445)!
+      const snapBulk = bulks.find((b) => b.target.port === 8081)!
+      expect(nodeBulk.target.podIp).toBe("10.77.9.99")
+      expect(nodeBulk.body[0].edge.github.people.ada).toEqual({ token: "ghp_ada_token", login: "ada-gh" })
+      expect(snapBulk.body[0].podName).toBe("sbx-ops")
+
+      await Effect.runPromise(created.terminate)
+    } finally {
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("Topology C AgentUnavailableError and custom non-edge sidecars fall back cleanly to legacy K8s WS --claim --stream and companions", async () => {
+    const h = await makeSharedProxyHarness()
+    try {
+      // Simulate Topology C (gateway unreachable -> AgentUnavailableError) on a warm-standby pod.
+      h.objects.set("pods/sbx/warm-topoc-1", {
+        kind: "Pod",
+        metadata: {
+          name: "warm-topoc-1",
+          namespace: "sbx",
+          uid: "uid-topoc-1",
+          resourceVersion: "77",
+          creationTimestamp: new Date().toISOString(),
+          labels: {
+            "sbxctl.dev/app": "sbx",
+            "sbxctl.dev/role": "standby",
+            "sbxctl.dev/image-hash": h.imgHash,
+            "sbxctl.dev/arch": "arm64",
+            "sbxctl.dev/cpu": "2",
+            "sbxctl.dev/mem": "4096",
+            "sbxctl.dev/disk-gib": "30",
+            "sbxctl.dev/standby-cfg": h.runtimeCfgHash,
+          },
+          annotations: {
+            "sbxctl.dev/expires": new Date(Date.now() + 300_000).toISOString(),
+            [AGENT_NONCE_ANN]: "nonce-topoc-1",
+          },
+        },
+        spec: { activeDeadlineSeconds: 90000, nodeName: "node-w2" },
+        status: { phase: "Running", podIP: "10.77.2.77", containerStatuses: [{ ready: true, state: { running: {} } }] },
+      })
+      h.claimHandlers.push(async () => {
+        throw new AgentUnavailableError("gateway unreachable (Topology C)")
+      })
+
+      const def = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport: h.transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+      const claimed = await Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-topoc",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: h.fullEdgeEgressSpec,
+            getCompactBundle: async () => "H4sIAAAAAAAA/topoc-bundle",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+
+      // Fell back cleanly to K8s PATCH pod + WS `--claim --stream` with live streamBoot!
+      expect(claimed.id).toStartWith("nitro:pod:warm-topoc-1:")
+      expect(claimed.streamBoot).toBeDefined()
+      expect(h.wsExecCalls).toHaveLength(1)
+      expect(h.wsExecCalls[0]!.command).toEqual(["bash", "/run/sbx-runtime/launch.sh", "--claim", "--stream"])
+      const lines: string[] = []
+      const res = await Effect.runPromise(claimed.streamBoot!("", (l) => lines.push(l)))
+      expect(res.ok).toBe(true)
+      expect(lines).toEqual(["S:booting", "S:ready"])
+      await Effect.runPromise(claimed.terminate)
+
+      // Custom non-edge sidecar cleanly keeps legacy cold create + fence(pod) + custom sidecar Pod!
+      const customSpec: SandboxSpec = {
+        env: {},
+        sidecars: [{ name: "custom-proxy", image: IMAGE, command: ["echo", "custom"], secrets: [], memoryMiB: 128, ports: [9090] }],
+        egress: [],
+      }
+      const custom = await Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-custom",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: customSpec,
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+      expect(h.objects.has("pods/sbx/sbx-custom-custom-proxy")).toBe(true)
+      expect(h.objects.has("networkpolicies/sbx/sbx-custom")).toBe(true)
+      expect(h.objects.has("configmaps/sbx/sbx-custom-cfg")).toBe(true)
+      await Effect.runPromise(custom.terminate)
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  test("audit regressions: Karpenter wait-for-ready + nodeInternalIp + transient 503 retry, tryAgentExec no double-exec, and standby cleanup on error", async () => {
+    const h = await makeSharedProxyHarness({ podStartsPending: true })
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      const def = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport: h.transport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+
+      // 1. Karpenter new node: DaemonSet pods on `node-new` start NOT READY, then flip to Ready;
+      //    lookupProxyForNode waits for Ready=true AND preserves nodeInternalIp from Node object!
+      h.objects.set("nodes//node-new", {
+        kind: "Node",
+        metadata: { name: "node-new", labels: { "kubernetes.io/arch": "arm64" } },
+        status: {
+          conditions: [{ type: "Ready", status: "True" }],
+          allocatable: { cpu: "16", memory: "64Gi", pods: "110" },
+          addresses: [{ type: "InternalIP", address: "10.0.99.42" }],
+        },
+      })
+      const npNew: Record<string, any> = {
+        kind: "Pod",
+        metadata: { name: "sbx-node-proxy-node-new", namespace: "sbx", uid: "uid-np-new", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "node-proxy" } },
+        spec: { nodeName: "node-new" },
+        status: { phase: "Running", podIP: "10.77.99.11", conditions: [{ type: "Ready", status: "False" }], containerStatuses: [{ ready: false, state: { running: {} } }] },
+      }
+      const spNew: Record<string, any> = {
+        kind: "Pod",
+        metadata: { name: "sbx-snapshot-proxy-node-new", namespace: "sbx", uid: "uid-sp-new", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "snapshot-proxy" } },
+        spec: { nodeName: "node-new" },
+        status: { phase: "Running", podIP: "10.77.99.10", conditions: [{ type: "Ready", status: "False" }], containerStatuses: [{ ready: false, state: { running: {} } }] },
+      }
+      h.objects.set("pods/sbx/sbx-node-proxy-node-new", npNew)
+      h.objects.set("pods/sbx/sbx-snapshot-proxy-node-new", spNew)
+
+      const createP = Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-karpenter",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: h.fullEdgeEgressSpec,
+            getCompactBundle: async () => "H4sIAAAAAAAA/karp-bundle",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+      for (let i = 0; i < 40 && !h.objects.has("pods/sbx/sbx-karpenter"); i++) await Bun.sleep(10)
+      const kPod = h.objects.get("pods/sbx/sbx-karpenter")!
+      kPod.spec.nodeName = "node-new"
+      kPod.status = { phase: "Running", podIP: "10.77.99.55", containerStatuses: [{ ready: true, state: { running: {} } }] }
+      h.emitPodWatchEvent("MODIFIED", kPod)
+      // Wait briefly while DaemonSet pods are NOT ready: putSession must NOT be called yet!
+      await Bun.sleep(30)
+      expect(h.proxyCalls.filter((c) => c.op === "put")).toHaveLength(0)
+      // Now mark DaemonSet pods Ready=True
+      npNew.status.conditions = [{ type: "Ready", status: "True" }]
+      npNew.status.containerStatuses = [{ ready: true, state: { running: {} } }]
+      spNew.status.conditions = [{ type: "Ready", status: "True" }]
+      spNew.status.containerStatuses = [{ ready: true, state: { running: {} } }]
+      h.emitPodWatchEvent("MODIFIED", npNew)
+      h.emitPodWatchEvent("MODIFIED", spNew)
+
+      const karpInst = await createP
+      const karpClaim = h.agentCalls.filter((c) => c.op === "claimStream").at(-1)!
+      expect(karpClaim.target.nodeInternalIp).toBe("10.0.99.42")
+      expect(h.proxyCalls.filter((c) => c.op === "put")).toHaveLength(2)
+
+      // 2. tryAgentExec must NOT fall back to K8s WS exec (no double-execution!) when output was already emitted or command timed out!
+      h.wsExecCalls.length = 0
+      h.setOnAgentExec(async () => {
+        const err = new Error("timeout")
+        err.name = "TimeoutError"
+        throw err
+      })
+      const timedOut = await Effect.runPromise(karpInst.exec("sleep 999", { timeoutSeconds: 1 }))
+      expect(timedOut.code).toBe(124)
+      expect(h.wsExecCalls).toHaveLength(0)
+      h.setOnAgentExec(null)
+      await Effect.runPromise(karpInst.terminate)
+
+      // 3. Warm-standby: if registerSharedSessionsForPod fails after claimStream 200, candName MUST be deleted (no leaked standby pod)!
+      //    AND if patchP fails while claimStream is still open (stalled boot), streamBoot MUST fail immediately without hanging!
+      h.objects.set("pods/sbx/warm-leak-1", {
+        kind: "Pod",
+        metadata: {
+          name: "warm-leak-1",
+          namespace: "sbx",
+          uid: "uid-leak-1",
+          resourceVersion: "80",
+          creationTimestamp: new Date().toISOString(),
+          labels: {
+            "sbxctl.dev/app": "sbx",
+            "sbxctl.dev/role": "standby",
+            "sbxctl.dev/image-hash": h.imgHash,
+            "sbxctl.dev/arch": "arm64",
+            "sbxctl.dev/cpu": "2",
+            "sbxctl.dev/mem": "4096",
+            "sbxctl.dev/disk-gib": "30",
+            "sbxctl.dev/standby-cfg": h.runtimeCfgHash,
+          },
+          annotations: {
+            "sbxctl.dev/expires": new Date(Date.now() + 300_000).toISOString(),
+            [AGENT_NONCE_ANN]: "nonce-leak-1",
+          },
+        },
+        spec: { activeDeadlineSeconds: 90000, nodeName: "node-w2" },
+        status: { phase: "Running", podIP: "10.77.2.210", containerStatuses: [{ ready: true, state: { running: {} } }] },
+      })
+      h.emitPodWatchEvent("ADDED", h.objects.get("pods/sbx/warm-leak-1")!)
+      await Bun.sleep(15)
+
+      // Stall claimStream.done forever AND fail K8s PATCH pod -> streamBoot must reject immediately (< 1s)!
+      h.claimHandlers.push(async () => ({
+        status: 200,
+        topology: "direct",
+        done: new Promise<void>(() => {
+          // intentionally never resolves to test immediate abort on patchP failure
+        }),
+      }))
+      h.setFailPatchNext(true)
+      const stalledInst = await Effect.runPromise(
+        service.create(
+          {
+            name: "sbx-stalled-patch",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: h.fullEdgeEgressSpec,
+            getCompactBundle: async () => "H4sIAAAAAAAA/stall-bundle",
+          },
+          { announceBuild: () => {} },
+        ),
+      )
+      const t0 = Date.now()
+      await expect(Effect.runPromise(stalledInst.streamBoot!("", () => {}))).rejects.toThrow(/updating claimed standby pod/)
+      expect(Date.now() - t0).toBeLessThan(2000)
+      expect(h.objects.has("pods/sbx/warm-leak-1")).toBe(false)
+    } finally {
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("PR 5 audit hardening: S1 restart re-sync cross-tenant & TTL, S4 pre-delete cleanup, C2 deleting race, C3 no-bundle & abort, C4 reserve --warm, C10 cache cleanup, C14 cold 504, and aws.bedrock deny", async () => {
+    const h = await makeSharedProxyHarness()
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      const mkStandby = (name: string, ip: string, nonce: string) => ({
+        kind: "Pod",
+        metadata: {
+          name,
+          namespace: "sbx",
+          uid: `uid-${name}`,
+          resourceVersion: "50",
+          creationTimestamp: new Date().toISOString(),
+          labels: {
+            "sbxctl.dev/app": "sbx",
+            "sbxctl.dev/role": "standby",
+            "sbxctl.dev/image-hash": h.imgHash,
+            "sbxctl.dev/arch": "arm64",
+            "sbxctl.dev/cpu": "2",
+            "sbxctl.dev/mem": "4096",
+            "sbxctl.dev/disk-gib": "30",
+            "sbxctl.dev/standby-cfg": h.runtimeCfgHash,
+          },
+          annotations: { "sbxctl.dev/expires": new Date(Date.now() + 300_000).toISOString(), [AGENT_NONCE_ANN]: nonce },
+        },
+        spec: { activeDeadlineSeconds: 90000, nodeName: "node-w2" },
+        status: { phase: "Running", podIP: ip, containerStatuses: [{ ready: true, state: { running: {} } }] },
+      })
+
+      // 1. S4: stop() deletes shared proxy sessions BEFORE DELETE /pods/<name> and retries once on 401.
+      const orderEvents: string[] = []
+      const origDelete = h.transport.sharedProxyClient!.deleteSession
+      let failDeleteOnce = true
+      const wrappedTransport: NitroTransport = {
+        ...h.transport,
+        sharedProxyClient: {
+          putSession: h.transport.sharedProxyClient!.putSession,
+          patchEdgePerson: h.transport.sharedProxyClient!.patchEdgePerson,
+          bulkSessions: h.transport.sharedProxyClient!.bulkSessions,
+          deleteSession: async (target: SharedProxyTarget, sessionId: string) => {
+            if (failDeleteOnce) {
+              failDeleteOnce = false
+              orderEvents.push("proxy:delete:401")
+              throw new SharedProxyError("unauthorized", 401, "unauthorized", "direct")
+            }
+            orderEvents.push(`proxy:delete:${target.port}`)
+            return origDelete(target, sessionId)
+          },
+        } as unknown as SharedProxyClient,
+        fetch: async (url, init) => {
+          if (init?.method === "DELETE" && url.includes("/pods/")) {
+            orderEvents.push(`k8s:delete:${new URL(url).pathname.split("/").pop()}`)
+          }
+          return h.transport.fetch!(url, init)
+        },
+      }
+      const def = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport: wrappedTransport })
+      const service = await Effect.runPromise(Effect.gen(function* () { return yield* SandboxProvider }).pipe(Effect.provide(def.layer)))
+
+      // Boot live pod 1 (will stay alive across proxy restart) and live pod 2 (will test S4 stop order).
+      h.objects.set("pods/sbx/warm-s1-1", mkStandby("warm-s1-1", "10.77.2.211", "nonce-s1-1"))
+      h.objects.set("pods/sbx/warm-s1-2", mkStandby("warm-s1-2", "10.77.2.212", "nonce-s1-2"))
+      h.objects.set("pods/sbx/warm-s1-stale", mkStandby("warm-s1-stale", "10.77.2.213", "nonce-s1-stale"))
+      const inst1 = await Effect.runPromise(
+        service.create({
+          name: "sbx-s1-live",
+          image: { spec: IMAGE },
+          cpu: 2,
+          memoryMiB: 4096,
+          timeoutSeconds: 3600,
+          command: ["sleep", "infinity"],
+          spec: h.fullEdgeEgressSpec,
+          getCompactBundle: async () => "H4sIAAAAAAAA/live1",
+        }, { announceBuild: () => {} }),
+      )
+      await Effect.runPromise(inst1.streamBoot!("", () => {}))
+
+      // C3: create() without getCompactBundle omits bundleDelivered/streamBoot so engine uploads the bundle instead of deadlocking!
+      const instNoBundle = await Effect.runPromise(
+        service.create({
+          name: "sbx-no-bundle",
+          image: { spec: IMAGE },
+          cpu: 2,
+          memoryMiB: 4096,
+          timeoutSeconds: 3600,
+          command: ["sleep", "infinity"],
+          spec: h.fullEdgeEgressSpec,
+        }, { announceBuild: () => {} }),
+      )
+      expect(instNoBundle.bundleDelivered).toBeUndefined()
+      expect(instNoBundle.streamBoot).toBeUndefined()
+
+      // S4 check on terminating instNoBundle
+      orderEvents.length = 0
+      await Effect.runPromise(instNoBundle.terminate)
+      const k8sDelIdx = orderEvents.findIndex((e) => e.startsWith("k8s:delete:"))
+      expect(orderEvents[0]).toBe("proxy:delete:401")
+      expect(orderEvents.slice(0, k8sDelIdx).some((e) => e.startsWith("proxy:delete:8"))).toBe(true)
+      expect(k8sDelIdx).toBeGreaterThan(0)
+
+      // S1: Boot instStale, then hijack its pod in K8s (new uid, different IP reuse) WITHOUT DELETED event.
+      const instStale = await Effect.runPromise(
+        service.create({
+          name: "sbx-s1-stale",
+          image: { spec: IMAGE },
+          cpu: 2,
+          memoryMiB: 4096,
+          timeoutSeconds: 3600,
+          command: ["sleep", "infinity"],
+          spec: h.fullEdgeEgressSpec,
+          getCompactBundle: async () => "H4sIAAAAAAAA/stale",
+        }, { announceBuild: () => {} }),
+      )
+      await Effect.runPromise(instStale.streamBoot!("", () => {}))
+      const stalePodName = instStale.id.split(":")[2]!
+      const replacementPod = structuredClone(h.objects.get(`pods/sbx/${stalePodName}`)!)
+      replacementPod.metadata.uid = "uid-tenant-b-hijack"
+      replacementPod.metadata.resourceVersion = String(Number(replacementPod.metadata.resourceVersion ?? "100") + 10)
+      h.objects.set(`pods/sbx/${stalePodName}`, replacementPod)
+      h.emitPodWatchEvent("MODIFIED", replacementPod)
+      await Bun.sleep(15)
+
+      const initialNodePut = h.proxyCalls.find((c) => c.op === "put" && c.target.port === 8445 && c.body.podName === inst1.id.split(":")[2])!
+      h.proxyCalls.length = 0
+      const restartedNodeProxy = structuredClone(h.shared.nodeProxyPod)
+      restartedNodeProxy.metadata.uid = "uid-np-s1-restarted"
+      restartedNodeProxy.status.podIP = "10.77.9.88"
+      h.emitPodWatchEvent("MODIFIED", restartedNodeProxy)
+      const restartedSnapProxy = structuredClone(h.shared.snapshotProxyPod)
+      restartedSnapProxy.status.containerStatuses[0].restartCount = 2
+      h.emitPodWatchEvent("MODIFIED", restartedSnapProxy)
+      for (let i = 0; i < 40 && h.proxyCalls.filter((c) => c.op === "bulk").length < 2; i++) await Bun.sleep(10)
+
+      const bulks = h.proxyCalls.filter((c) => c.op === "bulk")
+      expect(bulks).toHaveLength(2)
+      const nodeBulk = bulks.find((b) => b.target.port === 8445)!
+      const snapBulk = bulks.find((b) => b.target.port === 8081)!
+      // Hijacked/UID-changed pod must NEVER be re-synced into proxy!
+      expect(nodeBulk.body.map((s: any) => s.podName)).toEqual([inst1.id.split(":")[2]])
+      expect(snapBulk.body.map((s: any) => s.podName)).toEqual([inst1.id.split(":")[2]])
+      expect(nodeBulk.body[0].ttlSeconds).toBeLessThanOrEqual(initialNodePut.body.ttlSeconds)
+      expect(nodeBulk.body[0].ttlSeconds).toBeGreaterThan(0)
+      await Effect.runPromise(inst1.terminate)
+
+      // 2. C2 + C3: deletionTimestamp returned by PATCH aborts claim; PATCH failure aborts in-flight claimStream signal immediately.
+      h.objects.set("pods/sbx/warm-c2-1", mkStandby("warm-c2-1", "10.77.2.214", "nonce-c2-1"))
+      h.emitPodWatchEvent("ADDED", h.objects.get("pods/sbx/warm-c2-1")!)
+      await Bun.sleep(10)
+      h.setReturnDeletingOnPatch(true)
+      const c2Inst = await Effect.runPromise(
+        service.create({
+          name: "sbx-c2",
+          image: { spec: IMAGE },
+          cpu: 2,
+          memoryMiB: 4096,
+          timeoutSeconds: 3600,
+          command: ["sleep", "infinity"],
+          spec: h.fullEdgeEgressSpec,
+          getCompactBundle: async () => "H4sIAAAAAAAA/c2",
+        }, { announceBuild: () => {} }),
+      )
+      await expect(Effect.runPromise(c2Inst.streamBoot!("", () => {}))).rejects.toThrow(/terminating/)
+      h.setReturnDeletingOnPatch(false)
+
+      h.objects.set("pods/sbx/warm-c3-abort", mkStandby("warm-c3-abort", "10.77.2.215", "nonce-c3-abort"))
+      h.emitPodWatchEvent("ADDED", h.objects.get("pods/sbx/warm-c3-abort")!)
+      await Bun.sleep(10)
+      let observedSignal: AbortSignal | undefined
+      h.claimHandlers.push(async (_target, _payload, _onLine, signal) => {
+        observedSignal = signal
+        return { status: 200, topology: "direct", done: new Promise<void>(() => {}) }
+      })
+      h.setFailPatchNext(true)
+      const c3Inst = await Effect.runPromise(
+        service.create({
+          name: "sbx-c3-abort",
+          image: { spec: IMAGE },
+          cpu: 2,
+          memoryMiB: 4096,
+          timeoutSeconds: 3600,
+          command: ["sleep", "infinity"],
+          spec: h.fullEdgeEgressSpec,
+          getCompactBundle: async () => "H4sIAAAAAAAA/c3abort",
+        }, { announceBuild: () => {} }),
+      )
+      await expect(Effect.runPromise(c3Inst.streamBoot!("", () => {}))).rejects.toThrow(/updating claimed standby pod/)
+      expect(observedSignal?.aborted).toBe(true)
+      h.setFailPatchNext(false)
+
+      // 3. C4 & C10: direct cluster methods — invalidateSharedProxyInfo deletes BOTH cache files, and reserve --warm reloads sharedProxyInfo.
+      const opts = resolveNitroOptions({ region: "us-west-2", cluster: h.clusterName, reserve: 4 })
+      const aws = createAwsServices(opts, h.transport)
+      const images = createImageBuilder(opts, aws, h.transport)
+      const c10Transport: NitroTransport = { ...h.transport, exec: defaultNitroTransport.exec }
+      const c10Cluster = createCluster(opts, createAwsServices(opts, c10Transport), createImageBuilder(opts, aws, c10Transport), c10Transport)
+      const diskHash = createHash("sha256").update(`us-west-2\0${h.clusterName}\0sbx`).digest("hex").slice(0, 12)
+      const spCacheFile = join(awsStateDir(), `shared-proxy-${diskHash}.json`)
+      const bcCacheFile = join(awsStateDir(), `blob-cache-${diskHash}.json`)
+      mkdirSync(awsStateDir(), { recursive: true })
+      writeFileSync(spCacheFile, JSON.stringify({ cached: true }))
+      writeFileSync(bcCacheFile, JSON.stringify({ cached: true }))
+      c10Cluster.invalidateSharedProxyInfo()
+      expect(existsSync(spCacheFile)).toBe(false)
+      expect(existsSync(bcCacheFile)).toBe(false)
+
+      const cluster = createCluster(opts, aws, images, h.transport)
+      const held = createReservations(opts, cluster, images, h.transport)
+      const commands = reserveCommands(opts, held)
+      const ctx = {
+        profile: { name: "work", flags: "-p work" },
+        settings: { cpu: 2, memoryMiB: 4096 },
+        imageSpec: () => IMAGE,
+        companionSpecs: async () => ({ sidecarImages: [], hasEgress: true }),
+        say: () => {},
+      }
+      const printed: string[] = []
+      const log = spyOn(console, "log").mockImplementation((l?: unknown) => void printed.push(String(l)))
+      try {
+        await commands.find((c) => c.name === "reserve")!.run(ctx as never, { values: { warm: true, count: "1", ttl: "60m", json: true }, positionals: [] })
+      } finally {
+        log.mockRestore()
+      }
+      c10Cluster.dispose()
+      cluster.dispose()
+      const resJson = JSON.parse(printed[0]!)
+      const warmPod = h.objects.get(`pods/sbx/warm-${resJson.id}-1`)!
+      expect(warmPod.metadata.annotations[AGENT_NONCE_ANN]).toBeDefined()
+      expect(warmPod.spec.containers[0].env.some((e: any) => e.name === "SBX_AGENT_TOKEN_HASH")).toBe(true)
+
+      // 4. C14: --cold-agent fails fast on HTTP 504 without retrying 12 times.
+      for (const [k, obj] of [...h.objects.entries()]) {
+        if (k.startsWith("pods/sbx/") && obj.metadata?.labels?.["sbxctl.dev/role"] === "standby") {
+          h.objects.delete(k)
+          h.emitPodWatchEvent("DELETED", obj)
+        }
+      }
+      await Bun.sleep(15)
+      h.agentCalls.length = 0
+      h.claimHandlers.push(async () => {
+        throw new AgentUnavailableError("gateway timeout", 504)
+      })
+      await expect(
+        Effect.runPromise(
+          service.create({
+            name: "sbx-c14-504",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["bash", "-c", "echo hi"],
+            spec: h.fullEdgeEgressSpec,
+            getCompactBundle: async () => "H4sIAAAAAAAA/c14",
+          }, { announceBuild: () => {} }),
+        ),
+      ).rejects.toThrow(/504/)
+      expect(h.agentCalls.filter((c) => c.op === "claimStream")).toHaveLength(1)
+
+      // 5. aws.bedrock deny wiring: buildNodeProxySessionPayload forwards SBX_AWS_DENY -> edge.aws.deny.
+      const denyPayload = await buildNodeProxySessionPayload({
+        sessionId: "sid-deny",
+        podName: "sbx-deny",
+        podUid: "uid-deny",
+        podIp: "10.0.0.5",
+        sandboxName: "sbx-deny",
+        region: "us-west-2",
+        lifetimeSeconds: 600,
+        edgeSidecar: {
+          name: "edge",
+          image: IMAGE,
+          command: [],
+          secrets: ["sbx-edge-ca"],
+          memoryMiB: 512,
+          ports: [443],
+          env: { AWS_REGION: "us-west-2", SBX_AWS_DENY: "bedrock, s3 " },
+        },
+        readSecret: async () => ({ SBX_CA_CERT: "c", SBX_CA_KEY: "k" }),
+      })
+      expect((denyPayload.edge as any).aws.deny).toEqual(["bedrock", "s3"])
+      const noDenyPayload = await buildNodeProxySessionPayload({
+        sessionId: "sid-nodeny",
+        podName: "sbx-nodeny",
+        podUid: "uid-nodeny",
+        podIp: "10.0.0.6",
+        sandboxName: "sbx-nodeny",
+        region: "us-west-2",
+        lifetimeSeconds: 600,
+        edgeSidecar: {
+          name: "edge",
+          image: IMAGE,
+          command: [],
+          secrets: ["sbx-edge-ca"],
+          memoryMiB: 512,
+          ports: [443],
+          env: { AWS_REGION: "us-west-2", SBX_AWS_DENY: " , " },
+        },
+        readSecret: async () => ({ SBX_CA_CERT: "c", SBX_CA_KEY: "k" }),
+      })
+      expect((noDenyPayload.edge as any).aws.deny).toBeUndefined()
+    } finally {
+      reg.stop()
+      h.cleanup()
+    }
+  })
+
+  test("PR #67 & #66 regressions: session-before-start, 409 ownership guard & reserveStandby order, fail-closed restart, 403/401 pooling, companion fallback annotation, Layer disposal, directExec boot check, and ns-system dual keys", async () => {
+    const h = await makeSharedProxyHarness()
+    const reg = new NitroSchedulerRegistry()
+    setInProcessNitroScheduler(reg)
+    try {
+      const mkStandby = (name: string, ip: string, nonce: string) => ({
+        kind: "Pod",
+        metadata: {
+          name,
+          namespace: "sbx",
+          uid: `uid-${name}`,
+          resourceVersion: "50",
+          creationTimestamp: new Date().toISOString(),
+          labels: {
+            "sbxctl.dev/app": "sbx",
+            "sbxctl.dev/role": "standby",
+            "sbxctl.dev/image-hash": h.imgHash,
+            "sbxctl.dev/arch": "arm64",
+            "sbxctl.dev/cpu": "2",
+            "sbxctl.dev/mem": "4096",
+            "sbxctl.dev/disk-gib": "30",
+            "sbxctl.dev/standby-cfg": h.runtimeCfgHash,
+          },
+          annotations: { "sbxctl.dev/expires": new Date(Date.now() + 300_000).toISOString(), [AGENT_NONCE_ANN]: nonce },
+        },
+        spec: { activeDeadlineSeconds: 90000, nodeName: "node-w2" },
+        status: { phase: "Running", podIP: ip, containerStatuses: [{ ready: true, state: { running: {} } }] },
+      })
+
+      const opts = resolveNitroOptions({ region: "us-west-2", cluster: h.clusterName })
+      const aws = createAwsServices(opts, h.transport)
+      const images = createImageBuilder(opts, aws, h.transport)
+      const cluster = createCluster(opts, aws, images, h.transport)
+      const clusterKey = `us-west-2:${h.clusterName}:sbx`
+      const seedReg = () =>
+        reg.updateSnapshot(
+          clusterKey,
+          [...h.objects.entries()].filter(([k]) => k.startsWith("nodes/")).map(([, v]) => v),
+          [...h.objects.entries()].filter(([k]) => k.startsWith("pods/")).map(([, v]) => v),
+        )
+      const addStandby = (name: string, ip: string, nonce: string) => {
+        const podObj = mkStandby(name, ip, nonce)
+        h.objects.set(`pods/sbx/${name}`, podObj)
+        h.emitPodWatchEvent("ADDED", podObj)
+        reg.upsertPod(clusterKey, podObj)
+      }
+
+      // 1. Thread #3: warm-standby agent claim registers :8081 & :8445 sessions strictly BEFORE startStandby!
+      h.objects.set("pods/sbx/warm-3-1", mkStandby("warm-3-1", "10.77.2.230", "nonce-3-1"))
+      seedReg()
+      h.orderEvents.length = 0
+      const r3 = await cluster.create(
+        {
+          name: "sbx-t3",
+          image: { spec: IMAGE },
+          cpu: 2,
+          memoryMiB: 4096,
+          timeoutSeconds: 3600,
+          command: ["sleep", "infinity"],
+          spec: h.fullEdgeEgressSpec,
+          getCompactBundle: async () => "H4sIAAAAAAAA/t3",
+        },
+        () => {},
+      )
+      await r3.bootStream!.consume(() => {})
+      const idx8081 = h.orderEvents.indexOf("proxy:put:8081")
+      const idx8445 = h.orderEvents.indexOf("proxy:put:8445")
+      const idxStart = h.orderEvents.indexOf("agent:startStandby")
+      expect(idx8081).toBeGreaterThanOrEqual(0)
+      expect(idx8445).toBeGreaterThanOrEqual(0)
+      expect(idxStart).toBeGreaterThan(Math.max(idx8081, idx8445))
+
+      // 2. Thread #6: AGENT_CONTROL_PORT (19222) and upstream 403 throw AgentPortForbiddenError without invalidating secrets.
+      h.k8sLog.length = 0
+      await expect(cluster.openDirectTunnel(r3, AGENT_CONTROL_PORT)).rejects.toThrow(AgentPortForbiddenError)
+      expect(h.k8sLog.filter((c) => c.plural === "secrets")).toEqual([])
+
+      h.setOnAgentTunnel(async () => {
+        throw new AgentRequestError("forbidden", 403)
+      })
+      await expect(cluster.openDirectTunnel(r3, 2222)).rejects.toThrow(AgentPortForbiddenError)
+      expect(h.k8sLog.filter((c) => c.plural === "secrets")).toEqual([])
+      h.setOnAgentTunnel(null)
+
+      // 3. Thread #11: directExec validates expectedBoot and evicts stale podRuntimeMeta on 401 before retrying!
+      const livePodObj = h.objects.get("pods/sbx/warm-3-1")!
+      const realBoot = String(livePodObj.metadata.labels["sbxctl.dev/boot"])
+      h.agentCalls.length = 0
+      const wrongBootRes = await cluster.directExec(`nitro:pod:warm-3-1:wrong-boot-id`, "echo hi")
+      // tryAgentExec returned null (0 agent exec calls!), falling back or returning null without touching the agent on a recycled boot.
+      expect(h.agentCalls.filter((c) => c.op === "exec")).toEqual([])
+      expect(wrongBootRes?.stdout ?? "").not.toStartWith("agent:")
+
+      let execTries = 0
+      h.setOnAgentExec(async () => {
+        execTries++
+        if (execTries === 1) throw new AgentRequestError("unauthorized", 401)
+        return { exitCode: 0, stdout: "agent-recovered", stderr: "", topology: "direct" }
+      })
+      const exec401Res = await cluster.directExec(`nitro:pod:warm-3-1:${realBoot}`, "echo recovered")
+      expect(exec401Res).toEqual({ code: 0, stdout: "agent-recovered", stderr: "" })
+      expect(execTries).toBe(2)
+      h.setOnAgentExec(null)
+      await cluster.stop("sbx-t3", { running: r3 })
+
+      // 4. Thread #4A: K8s PATCH 409 conflict where another tenant owns the pod must NOT DELETE that pod!
+      addStandby("warm-race-1", "10.77.2.231", "nonce-race-1")
+      h.k8sLog.length = 0
+      h.orderEvents.length = 0
+      h.setOnBeforePatch((name) => {
+        const p = h.objects.get(`pods/sbx/${name}`)
+        if (p) p.metadata.labels["sbxctl.dev/sandbox"] = "other-tenant"
+      })
+      h.setFailPatchStatusOnce(409)
+      await expect(
+        cluster.create(
+          {
+            name: "sbx-race-loser",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: h.fullEdgeEgressSpec,
+          },
+          () => {},
+        ),
+      ).rejects.toThrow(/updating claimed standby pod/)
+      h.setOnBeforePatch(null)
+      // Must abortClaim, verify ownership via GET, and NEVER delete another tenant's pod!
+      expect(h.orderEvents).toContain("agent:abortClaim")
+      expect(h.k8sLog.filter((c) => c.method === "DELETE" && c.name === "warm-race-1")).toEqual([])
+      expect(h.objects.get("pods/sbx/warm-race-1")?.metadata?.labels?.["sbxctl.dev/sandbox"]).toBe("other-tenant")
+      // Remove hijacked pod so later standby selection doesn't see it.
+      h.objects.delete("pods/sbx/warm-race-1")
+      reg.removePod(clusterKey, "warm-race-1")
+
+      // 5. Thread #4B: tryClaimStandby (when custom sidecars bypass agent standby) calls reserveStandby BEFORE K8s PATCH!
+      addStandby("warm-4b-1", "10.77.2.232", "nonce-4b-1")
+      h.orderEvents.length = 0
+      const customSpec: SandboxSpec = {
+        ...h.fullEdgeEgressSpec,
+        sidecars: [
+          ...h.fullEdgeEgressSpec.sidecars,
+          { name: "redis", image: { base: "debian:bookworm-slim", steps: [{ id: "r1", order: 1, commands: ["RUN echo r"] }] }, command: ["sleep", "infinity"], secrets: [], memoryMiB: 256, ports: [6379], env: {} },
+        ],
+      }
+      const r4b = await cluster.create(
+        {
+          name: "sbx-t4b",
+          image: { spec: IMAGE },
+          cpu: 2,
+          memoryMiB: 4096,
+          timeoutSeconds: 3600,
+          command: ["sleep", "infinity"],
+          spec: customSpec,
+          getCompactBundle: async () => "H4sIAAAAAAAA/t4b",
+        },
+        () => {},
+      )
+      await r4b.bootStream!.consume(() => {})
+      expect(h.orderEvents.indexOf("agent:reserveStandby")).toBeGreaterThanOrEqual(0)
+      expect(h.orderEvents.indexOf("agent:reserveStandby")).toBeLessThan(h.orderEvents.indexOf("k8s:patch:warm-4b-1"))
+      await cluster.stop("sbx-t4b", { running: r4b })
+
+      // 6. Thread #8: tryClaimStandby without node-proxy on claimedNode falls back to edge companion AND omits SHARED_PROXY_ANN!
+      const npName = String(h.shared.nodeProxyPod.metadata.name)
+      const savedNodeProxy = h.objects.get(`pods/sbx/${npName}`)!
+      h.objects.delete(`pods/sbx/${npName}`)
+      h.emitPodWatchEvent("DELETED", savedNodeProxy)
+      reg.removePod(clusterKey, npName)
+      addStandby("warm-8-1", "10.77.2.233", "nonce-8-1")
+      await Bun.sleep(15)
+      const cluster8 = createCluster(opts, aws, images, h.transport)
+      try {
+        const r8 = await cluster8.create(
+          {
+            name: "sbx-t8",
+            image: { spec: IMAGE },
+            cpu: 2,
+            memoryMiB: 4096,
+            timeoutSeconds: 3600,
+            command: ["sleep", "infinity"],
+            spec: h.fullEdgeEgressSpec,
+          },
+          () => {},
+        )
+        expect(r8.sharedProxy).toBeUndefined()
+        expect(r8.companions.length).toBeGreaterThan(0)
+        expect(h.objects.get("pods/sbx/warm-8-1")?.metadata?.annotations?.[SHARED_PROXY_ANN]).toBeUndefined()
+        await cluster8.stop("sbx-t8", { running: r8 })
+        // Companion pods created during fallback must also be deleted by stop()!
+        for (const comp of r8.companions) expect(h.objects.has(`pods/sbx/${comp}`)).toBe(false)
+      } finally {
+        cluster8.dispose()
+      }
+      // Restore replacement node-proxy (fresh UID to clear PR #63 delete tombstone) for remaining checks.
+      const restoredNodeProxy = structuredClone(savedNodeProxy)
+      restoredNodeProxy.metadata.uid = "uid-np-restored"
+      restoredNodeProxy.metadata.resourceVersion = "999"
+      h.objects.set(`pods/sbx/${npName}`, restoredNodeProxy)
+      h.emitPodWatchEvent("ADDED", restoredNodeProxy)
+      reg.upsertPod(clusterKey, restoredNodeProxy)
+
+      // 7. Thread #5: handleProxyRestart when !snapshotFresh lists live pods via fieldSelector and fails closed on error!
+      addStandby("warm-5-live", "10.77.2.234", "nonce-5-live")
+      const r5 = await cluster.create(
+        {
+          name: "sbx-t5",
+          image: { spec: IMAGE },
+          cpu: 2,
+          memoryMiB: 4096,
+          timeoutSeconds: 3600,
+          command: ["sleep", "infinity"],
+          spec: h.fullEdgeEgressSpec,
+          getCompactBundle: async () => "H4sIAAAAAAAA/t5",
+        },
+        () => {},
+      )
+      expect(r5.sharedProxy).toBe(true)
+      await r5.bootStream!.consume(() => {})
+      // Disable fresh informer so handleProxyRestart falls back to direct K8s pod listing.
+      setInProcessNitroScheduler(null)
+      h.k8sLog.length = 0
+      h.proxyCalls.length = 0
+      h.setFailListPodsOnce(true)
+      await cluster.handleProxyRestart({
+        clusterKey,
+        nodeName: "node-w2",
+        role: "node-proxy",
+        podName: npName,
+        podUid: "uid-np-restarted-fail",
+        podIp: "10.77.9.91",
+      })
+      // Fail-closed: K8s lookup failed -> 0 bulk calls!
+      expect(h.proxyCalls.filter((c) => c.op === "bulk")).toEqual([])
+
+      await cluster.handleProxyRestart({
+        clusterKey,
+        nodeName: "node-w2",
+        role: "node-proxy",
+        podName: npName,
+        podUid: "uid-np-restarted-ok",
+        podIp: "10.77.9.92",
+      })
+      const nodeListCall = h.k8sLog.find((c) => c.method === "GET" && c.plural === "pods" && decodeURIComponent(c.query).includes("spec.nodeName=node-w2"))
+      expect(nodeListCall).toBeDefined()
+      const bulksAfter = h.proxyCalls.filter((c) => c.op === "bulk")
+      expect(bulksAfter).toHaveLength(1)
+      expect(bulksAfter[0]!.body.map((s: any) => s.podName)).toEqual(["warm-5-live"])
+      setInProcessNitroScheduler(reg)
+      await cluster.stop("sbx-t5", { running: r5 })
+
+      // 8. Thread #9: ManagedRuntime.make(nitroWith(...).layer) disposes cluster listeners on rt.dispose()!
+      const rt = ManagedRuntime.make(nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport: h.transport }).layer)
+      addStandby("warm-9-live", "10.77.2.235", "nonce-9-live")
+      const inst9 = await rt.runPromise(
+        Effect.gen(function* () {
+          const sp = yield* SandboxProvider
+          return yield* sp.create(
+            {
+              name: "sbx-t9",
+              image: { spec: IMAGE },
+              cpu: 2,
+              memoryMiB: 4096,
+              timeoutSeconds: 3600,
+              command: ["sleep", "infinity"],
+              spec: h.fullEdgeEgressSpec,
+              getCompactBundle: async () => "H4sIAAAAAAAA/t9",
+            },
+            { announceBuild: () => {} },
+          )
+        }),
+      )
+      await rt.runPromise(inst9.streamBoot!("", () => {}))
+      await rt.dispose()
+      h.proxyCalls.length = 0
+      const npRestart9 = structuredClone(savedNodeProxy)
+      npRestart9.metadata.uid = "uid-np-after-rt-dispose"
+      h.emitPodWatchEvent("MODIFIED", npRestart9)
+      await Bun.sleep(25)
+      // Old cluster registered inside ManagedRuntime unsubscribed on rt.dispose()!
+      expect(h.proxyCalls.filter((c) => c.op === "bulk" && c.body.some((s: any) => s.podName === "warm-9-live"))).toEqual([])
+      await cluster.stop("sbx-t9", { running: { pod: "warm-9-live", boot: inst9.id.split(":")[3]!, companions: [], sharedProxy: true } })
+
+      // 9. Thread #6 (client preservation on unchanged 401 key) & PR #66 (${ns}-system + snapshot-proxy-auth dual keys):
+      h.objects.set("secrets/sbx-system/sbx-node-proxy-auth", {
+        apiVersion: "v1",
+        kind: "Secret",
+        metadata: { name: "sbx-node-proxy-auth", namespace: "sbx-system" },
+        data: { token: Buffer.from("node-sys-key-1").toString("base64") },
+      })
+      h.objects.set("secrets/sbx-system/sbx-snapshot-proxy-auth", {
+        apiVersion: "v1",
+        kind: "Secret",
+        metadata: { name: "sbx-snapshot-proxy-auth", namespace: "sbx-system" },
+        data: { token: Buffer.from("snap-sys-key-1").toString("base64") },
+      })
+      h.objects.set("secrets/sbx-system/sbx-agent-master", {
+        apiVersion: "v1",
+        kind: "Secret",
+        metadata: { name: "sbx-agent-master", namespace: "sbx-system" },
+        data: { token: Buffer.from("agent-sys-key-1").toString("base64") },
+      })
+      h.objects.set("services/sbx-system/sbx-snapshot", { apiVersion: "v1", kind: "Service", metadata: { name: "sbx-snapshot", namespace: "sbx-system" }, spec: { clusterIP: "172.20.99.10" } })
+      h.objects.set("services/sbx-system/sbx-edge", { apiVersion: "v1", kind: "Service", metadata: { name: "sbx-edge", namespace: "sbx-system" }, spec: { clusterIP: "172.20.99.11" } })
+      h.objects.set("services/sbx-system/sbx-egress", { apiVersion: "v1", kind: "Service", metadata: { name: "sbx-egress", namespace: "sbx-system" }, spec: { clusterIP: "172.20.99.12" } })
+
+      const realClientTransport: NitroTransport = {
+        ...h.transport,
+        sharedProxyClient: undefined,
+      }
+      const sysCluster = createCluster(opts, createAwsServices(opts, realClientTransport), images, realClientTransport)
+      try {
+        sysCluster.invalidateSharedProxyInfo()
+        const sysInfo = await sysCluster.loadSharedProxyInfo()
+        expect(sysInfo).toMatchObject({
+          systemNamespace: "sbx-system",
+          adminKey: "node-sys-key-1",
+          snapshotAdminKey: "snap-sys-key-1",
+          agentMasterKey: "agent-sys-key-1",
+          snapshotSvcIp: "172.20.99.10",
+          edgeSvcIp: "172.20.99.11",
+          egressSvcIp: "172.20.99.12",
+        })
+
+        // Verify withProxyAuthRetry preserves pooled SharedProxyClient across 401 when key is unchanged,
+        // and only swaps it when the secret rotates!
+        const spMgr = createSharedProxyManager({
+          config: opts,
+          ns: "sbx",
+          clusterKey,
+          isDefaultExec: false,
+          aws,
+          k8s: {
+            get: async (kind: string, name: string, namespace?: string) => h.objects.get(`${kind}s/${namespace ?? "sbx"}/${name}`) ?? null,
+            list: async () => ({ items: [] }),
+          } as any,
+          transport: realClientTransport,
+          schedulerClient: () => null,
+          getInProcessScheduler: () => null,
+          sharedProxyDiskPath: () => join(tmpdir(), `sp-unused-${Date.now()}.json`),
+          blobCacheDiskPath: () => join(tmpdir(), `bc-unused-${Date.now()}.json`),
+        })
+        const seenClients: SharedProxyClient[] = []
+        let failOnce = true
+        await spMgr.withProxyAuthRetry("node-proxy", async (_info, client) => {
+          seenClients.push(client)
+          if (failOnce) {
+            failOnce = false
+            throw new SharedProxyError("unauthorized", 401, "unauthorized", "direct")
+          }
+          return "ok"
+        })
+        expect(seenClients).toHaveLength(2)
+        expect(seenClients[1]).toBe(seenClients[0]) // Unchanged key preserved existing pooled client!
+
+        // Now rotate key and throw 401 -> client instance must be replaced with the new key's client.
+        h.objects.get("secrets/sbx-system/sbx-node-proxy-auth")!.data.token = Buffer.from("node-sys-key-2").toString("base64")
+        failOnce = true
+        await spMgr.withProxyAuthRetry("node-proxy", async (_info, client) => {
+          seenClients.push(client)
+          if (failOnce) {
+            failOnce = false
+            throw new SharedProxyError("unauthorized", 401, "unauthorized", "direct")
+          }
+          return "ok"
+        })
+        expect(seenClients).toHaveLength(4)
+        expect(seenClients[2]).toBe(seenClients[0])
+        expect(seenClients[3]).not.toBe(seenClients[0])
+        spMgr.dispose()
+      } finally {
+        sysCluster.dispose()
+      }
+      cluster.dispose()
+    } finally {
+      setInProcessNitroScheduler(null)
+      reg.stop()
+      h.cleanup()
     }
   })
 })

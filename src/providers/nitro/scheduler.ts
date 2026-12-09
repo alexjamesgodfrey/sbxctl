@@ -713,6 +713,7 @@ export const projectPod = (pod: KubeObject): ProjectedPod => {
 }
 
 export interface InformerK8sSource {
+  readonly systemNamespace?: string
   readonly list: (
     kind: "node" | "pod",
     opts?: { readonly labelSelector?: string; readonly fieldSelector?: string; readonly namespace?: string },
@@ -721,6 +722,7 @@ export interface InformerK8sSource {
     kind: "node" | "pod",
     opts: {
       readonly signal?: AbortSignal
+      readonly namespace?: string
       readonly initial?: { readonly items: ReadonlyArray<KubeObject>; readonly resourceVersion: string }
     },
     onEvent: (event: WatchEvent) => T | undefined,
@@ -745,8 +747,35 @@ export interface PlanCreateRequest {
     readonly imageHash: string
     readonly diskGiB: number
     readonly standbyCfgHash: string
+    readonly legacyStandbyCfgHash?: string
     readonly timeoutSeconds: number
   }
+}
+
+export interface ProxyPodInfo {
+  readonly podName: string
+  readonly podIp: string
+  readonly podUid: string
+  readonly namespace?: string
+  readonly nodeInternalIp?: string
+  readonly ready: boolean
+}
+
+export interface ProxyRestartEvent {
+  readonly clusterKey: string
+  readonly role: "node-proxy" | "snapshot-proxy"
+  readonly nodeName: string
+  readonly podName: string
+  readonly podUid: string
+  readonly podIp: string
+  readonly namespace?: string
+}
+
+export interface PodRemovedEvent {
+  readonly clusterKey: string
+  readonly podName: string
+  readonly podUid?: string
+  readonly sandboxKey?: string
 }
 
 export interface ScheduleDecision {
@@ -762,6 +791,8 @@ export interface PlanCreateResult extends ScheduleDecision {
   readonly existingPods: ReadonlyArray<KubeObject>
   readonly standbyPods: ReadonlyArray<KubeObject>
   readonly holdPods: ReadonlyArray<KubeObject>
+  readonly nodeProxyByNode: Record<string, ProxyPodInfo>
+  readonly snapshotProxyByNode: Record<string, ProxyPodInfo>
 }
 
 // ---------------------------------------------------------------- exported pod/standby/hold filters
@@ -825,7 +856,8 @@ export const isStandbyLabelMatch = (item: KubeObject, req: PlanCreateRequest, no
       labels["sbxctl.dev/cpu"] !== String(req.cpu) ||
       labels["sbxctl.dev/mem"] !== String(req.memoryMiB) ||
       labels["sbxctl.dev/disk-gib"] !== String(sf.diskGiB) ||
-      labels["sbxctl.dev/standby-cfg"] !== sf.standbyCfgHash
+      (labels["sbxctl.dev/standby-cfg"] !== sf.standbyCfgHash &&
+        (!sf.legacyStandbyCfgHash || labels["sbxctl.dev/standby-cfg"] !== sf.legacyStandbyCfgHash))
     ) {
       return false
     }
@@ -893,6 +925,19 @@ interface DeletedTombstone {
   readonly expiresAt: number
 }
 
+interface TrackedProxyPod {
+  readonly app: string
+  readonly role: "node-proxy" | "snapshot-proxy"
+  readonly nodeName: string
+  readonly podName: string
+  readonly podUid: string
+  readonly podIp: string
+  readonly namespace?: string
+  readonly restartCount: number
+  readonly createdAtMs: number
+  readonly terminated?: boolean
+}
+
 interface ClusterEntry {
   readonly clusterKey: string
   readonly nodesByName: Map<string, ProjectedNode>
@@ -905,6 +950,8 @@ interface ClusterEntry {
   readonly standbyLeases: Map<string, StandbyLeaseEntry>
   readonly deletedPods: Map<string, DeletedTombstone>
   readonly podWaiters: Map<string, Set<PodWaiter>>
+  readonly proxyPodsByRoleNode: Map<string, TrackedProxyPod>
+  systemNamespace?: string
   informerAc?: AbortController
   informerSynced: boolean
   nodesSynced: boolean
@@ -1010,8 +1057,57 @@ const sortByNameOrder = <T extends KubeObject>(items: ReadonlyArray<T>, order?: 
   })
 }
 
+export const collectProxyPodsByNode = (
+  pods: Iterable<ProjectedPod>,
+  nodesByName: ReadonlyMap<string, ProjectedNode>,
+  app?: string,
+): { readonly nodeProxyByNode: Record<string, ProxyPodInfo>; readonly snapshotProxyByNode: Record<string, ProxyPodInfo> } => {
+  const nodeProxyByNode: Record<string, ProxyPodInfo> = {}
+  const snapshotProxyByNode: Record<string, ProxyPodInfo> = {}
+  const createdAtByKey = new Map<string, number>()
+  for (const pod of pods) {
+    if (pod.metadata?.deletionTimestamp || isTerminalPod(pod)) continue
+    const labels = (pod.metadata?.labels ?? {}) as Record<string, string>
+    const role = labels["sbxctl.dev/role"]
+    if (role !== "node-proxy" && role !== "snapshot-proxy") continue
+    if (app && labels["sbxctl.dev/app"] && labels["sbxctl.dev/app"] !== app) continue
+    const nodeName = typeof pod.spec?.nodeName === "string" ? pod.spec.nodeName : ""
+    const podName = String(pod.metadata?.name ?? "")
+    if (!nodeName || !podName) continue
+    const podIp = String(pod.podIP ?? pod.status?.podIP ?? "")
+    const podUid = String(pod.uid ?? pod.metadata?.uid ?? "")
+    const podNs = typeof pod.metadata?.namespace === "string" && pod.metadata.namespace ? pod.metadata.namespace : undefined
+    const nodeInternalIp = nodesByName.get(nodeName)?.internalIP
+    const createdAtMs = Date.parse(String(pod.metadata?.creationTimestamp ?? "")) || 0
+    const candidate: ProxyPodInfo = {
+      podName,
+      podIp,
+      podUid,
+      ...(podNs ? { namespace: podNs } : {}),
+      ...(nodeInternalIp ? { nodeInternalIp } : {}),
+      ready: Boolean(pod.ready),
+    }
+    const target = role === "node-proxy" ? nodeProxyByNode : snapshotProxyByNode
+    const mapKey = `${role}:${nodeName}`
+    const existing = target[nodeName]
+    const prevCreated = createdAtByKey.get(mapKey) ?? 0
+    if (
+      !existing ||
+      (!existing.ready && candidate.ready) ||
+      (existing.ready === candidate.ready && !existing.podIp && Boolean(candidate.podIp)) ||
+      (existing.ready === candidate.ready && createdAtMs > prevCreated)
+    ) {
+      target[nodeName] = candidate
+      createdAtByKey.set(mapKey, createdAtMs)
+    }
+  }
+  return { nodeProxyByNode, snapshotProxyByNode }
+}
+
 export class NitroSchedulerRegistry {
   private readonly clusters = new Map<string, ClusterEntry>()
+  private readonly proxyRestartListeners = new Set<(ev: ProxyRestartEvent) => void>()
+  private readonly podRemovedListeners = new Set<(ev: PodRemovedEvent) => void>()
   private readonly snapshotTtlMs: number
   private readonly leaseTtlMs: number
   private readonly standbyLeaseTtlMs: number
@@ -1042,6 +1138,7 @@ export class NitroSchedulerRegistry {
         standbyLeases: new Map(),
         deletedPods: new Map(),
         podWaiters: new Map(),
+        proxyPodsByRoleNode: new Map(),
         informerSynced: false,
         nodesSynced: false,
         nodesForbidden: false,
@@ -1246,9 +1343,156 @@ export class NitroSchedulerRegistry {
     })
   }
 
+  private trackProxyPod(entry: ClusterEntry, pod: ProjectedPod) {
+    if (pod.metadata?.deletionTimestamp || isTerminalPod(pod)) {
+      const podName = String(pod.metadata?.name ?? "")
+      if (podName) this.pruneProxyPod(entry, podName)
+      return
+    }
+    const labels = (pod.metadata?.labels ?? {}) as Record<string, string>
+    const role = labels["sbxctl.dev/role"]
+    if (role !== "node-proxy" && role !== "snapshot-proxy") return
+    const app = String(labels["sbxctl.dev/app"] ?? "")
+    const nodeName = typeof pod.spec?.nodeName === "string" ? pod.spec.nodeName : ""
+    const podName = String(pod.metadata?.name ?? "")
+    const podUid = String(pod.uid ?? pod.metadata?.uid ?? "")
+    const podIp = String(pod.podIP ?? pod.status?.podIP ?? "")
+    const podNs = typeof pod.metadata?.namespace === "string" && pod.metadata.namespace ? pod.metadata.namespace : undefined
+    if (!nodeName || !podName || !podUid) return
+    const createdAtMs = Date.parse(String(pod.metadata?.creationTimestamp ?? "")) || 0
+    const key = `${app}:${role}:${nodeName}`
+    const prev = entry.proxyPodsByRoleNode.get(key)
+    if (!prev) {
+      entry.proxyPodsByRoleNode.set(key, {
+        app,
+        role,
+        nodeName,
+        podName,
+        podUid,
+        podIp,
+        ...(podNs ? { namespace: podNs } : {}),
+        restartCount: pod.restartCount,
+        createdAtMs,
+      })
+      return
+    }
+    if (!prev.terminated && prev.podUid !== podUid && prev.createdAtMs > 0 && createdAtMs > 0 && createdAtMs < prev.createdAtMs) {
+      // Ignore updates from an older live pod being superseded during a DaemonSet rolling update.
+      return
+    }
+    const uidChanged = prev.podUid !== podUid
+    const containerRestarted = prev.podUid === podUid && pod.restartCount > prev.restartCount
+    if (!uidChanged && !containerRestarted) {
+      if (prev.terminated || (podIp && podIp !== prev.podIp) || createdAtMs > prev.createdAtMs || (podNs && podNs !== prev.namespace)) {
+        entry.proxyPodsByRoleNode.set(key, {
+          app,
+          role,
+          nodeName,
+          podName,
+          podUid,
+          podIp: podIp || prev.podIp,
+          ...(podNs ?? prev.namespace ? { namespace: podNs ?? prev.namespace } : {}),
+          restartCount: pod.restartCount,
+          createdAtMs: createdAtMs || prev.createdAtMs,
+        })
+      }
+      return
+    }
+    // Wait until the restarted/replacement pod has a PodIP and is ready before emitting re-sync.
+    if (!podIp || !pod.ready) return
+    entry.proxyPodsByRoleNode.set(key, {
+      app,
+      role,
+      nodeName,
+      podName,
+      podUid,
+      podIp,
+      ...(podNs ? { namespace: podNs } : {}),
+      restartCount: pod.restartCount,
+      createdAtMs,
+    })
+    const ev: ProxyRestartEvent = {
+      clusterKey: entry.clusterKey,
+      role,
+      nodeName,
+      podName,
+      podUid,
+      podIp,
+      ...(podNs ? { namespace: podNs } : {}),
+    }
+    for (const cb of [...this.proxyRestartListeners]) {
+      try {
+        cb(ev)
+      } catch {
+        // Listener errors must never disrupt the informer watch loop.
+      }
+    }
+  }
+
+  private pruneProxyPod(entry: ClusterEntry, podName: string) {
+    // Keep the (app, role, nodeName) slot across pod deletion/termination so OnDelete DaemonSet replacements
+    // see prev.podUid !== new.podUid and emit ProxyRestartEvent; entries are deleted on pruneProxyNode().
+    for (const [k, tracked] of entry.proxyPodsByRoleNode) {
+      if (tracked.podName === podName && !tracked.terminated) {
+        entry.proxyPodsByRoleNode.set(k, { ...tracked, terminated: true })
+      }
+    }
+  }
+
+  private pruneProxyNode(entry: ClusterEntry, nodeName: string) {
+    for (const [k, tracked] of entry.proxyPodsByRoleNode) {
+      if (tracked.nodeName === nodeName) entry.proxyPodsByRoleNode.delete(k)
+    }
+  }
+
+  private emitPodRemoved(entry: ClusterEntry, podName: string, pod?: KubeObject) {
+    if (!podName || this.podRemovedListeners.size === 0) return
+    const podUid = pod?.uid ?? pod?.metadata?.uid
+    const sandboxKey = pod?.metadata?.labels?.["sbxctl.dev/sandbox"]
+    const ev: PodRemovedEvent = {
+      clusterKey: entry.clusterKey,
+      podName,
+      ...(typeof podUid === "string" && podUid ? { podUid } : {}),
+      ...(typeof sandboxKey === "string" && sandboxKey ? { sandboxKey } : {}),
+    }
+    for (const cb of [...this.podRemovedListeners]) {
+      try {
+        cb(ev)
+      } catch {
+        // Listener errors must never disrupt informer processing.
+      }
+    }
+  }
+
+  /** Register a listener called whenever a `node-proxy` or `snapshot-proxy` DaemonSet pod restarts or is replaced on a node. */
+  onProxyRestart(cb: (ev: ProxyRestartEvent) => void): () => void {
+    this.proxyRestartListeners.add(cb)
+    return () => {
+      this.proxyRestartListeners.delete(cb)
+    }
+  }
+
+  /** Register a listener called whenever a pod is deleted or transitions to a terminal phase (`Succeeded`/`Failed`). */
+  onPodRemoved(cb: (ev: PodRemovedEvent) => void): () => void {
+    this.podRemovedListeners.add(cb)
+    return () => {
+      this.podRemovedListeners.delete(cb)
+    }
+  }
+
   /** Lookup cached node internal IP (when projected from `node.status.addresses`). */
   getNodeInternalIp(clusterKey: string, nodeName: string): string | undefined {
     return this.clusters.get(clusterKey)?.nodesByName.get(nodeName)?.internalIP
+  }
+
+  /** Current node-proxy and snapshot-proxy pods keyed by nodeName from cached informer state. */
+  getProxyPods(
+    clusterKey: string,
+    app?: string,
+  ): { readonly nodeProxyByNode: Record<string, ProxyPodInfo>; readonly snapshotProxyByNode: Record<string, ProxyPodInfo> } {
+    const entry = this.clusters.get(clusterKey)
+    if (!entry) return { nodeProxyByNode: {}, snapshotProxyByNode: {} }
+    return collectProxyPodsByNode(entry.podsByName.values(), entry.nodesByName, app)
   }
 
   private recordNodeArtifacts(entry: ClusterEntry, nodeName: string, node: KubeObject | undefined, podsOnNode: ReadonlyArray<KubeObject>) {
@@ -1288,10 +1532,22 @@ export class NitroSchedulerRegistry {
     if (nodeName) this.recordNodeArtifacts(entry, nodeName, undefined, [pod])
   }
 
-  private reconcilePodSnapshot(entry: ClusterEntry, projPods: ReadonlyArray<ProjectedPod>, nowMs: number) {
+  private reconcilePodSnapshot(entry: ClusterEntry, projPods: ReadonlyArray<ProjectedPod>, nowMs: number, scopedNs?: string) {
     this.pruneExpiredTombstones(entry, nowMs)
-    const prevNames = new Set(entry.podsByName.keys())
+    const inScope = (pod: ProjectedPod) => {
+      if (!scopedNs || !entry.systemNamespace) return true
+      const podNs = typeof pod.metadata?.namespace === "string" ? pod.metadata.namespace : undefined
+      return scopedNs === entry.systemNamespace ? podNs === entry.systemNamespace : podNs !== entry.systemNamespace
+    }
+    const prevPods = new Map<string, ProjectedPod>()
+    for (const [k, p] of entry.podsByName) {
+      if (inScope(p)) prevPods.set(k, p)
+    }
     const next = new Map<string, ProjectedPod>()
+    for (const [k, p] of entry.podsByName) {
+      if (!inScope(p)) next.set(k, p)
+    }
+    const freshInScope = new Map<string, ProjectedPod>()
     for (const pod of projPods) {
       const name = String(pod.metadata?.name ?? "")
       if (!name) continue
@@ -1306,15 +1562,25 @@ export class NitroSchedulerRegistry {
         }
       }
       next.set(name, chosen)
+      freshInScope.set(name, chosen)
       this.rememberNodeFromPod(entry, chosen)
     }
     entry.podsByName.clear()
     for (const [name, chosen] of next) entry.podsByName.set(name, chosen)
-    for (const oldName of prevNames) {
-      if (!next.has(oldName)) this.wakeRemovedPodWaiters(entry, oldName)
+    for (const [oldName, prevPod] of prevPods) {
+      const cur = freshInScope.get(oldName)
+      if (!cur) {
+        this.pruneProxyPod(entry, oldName)
+        this.wakeRemovedPodWaiters(entry, oldName)
+        this.emitPodRemoved(entry, oldName, prevPod)
+      } else if (isTerminalPod(cur) && !isTerminalPod(prevPod)) {
+        this.pruneProxyPod(entry, oldName)
+        this.emitPodRemoved(entry, oldName, cur)
+      }
     }
     this.pruneStaleStandbyLeasesForEntry(entry, nowMs)
-    for (const [name, chosen] of next) {
+    for (const [name, chosen] of freshInScope) {
+      this.trackProxyPod(entry, chosen)
       this.notifyPodWaiters(entry, name, chosen)
     }
   }
@@ -1335,6 +1601,7 @@ export class NitroSchedulerRegistry {
       for (const nodeName of entry.nodeImages.keys()) if (!present.has(nodeName)) entry.nodeImages.delete(nodeName)
       for (const nodeName of entry.nodeBlobs.keys()) if (!present.has(nodeName)) entry.nodeBlobs.delete(nodeName)
       for (const [podName, lease] of entry.leases) if (!present.has(lease.nodeName)) entry.leases.delete(podName)
+      for (const [k, tracked] of entry.proxyPodsByRoleNode) if (!present.has(tracked.nodeName)) entry.proxyPodsByRoleNode.delete(k)
       return
     }
     const node = projectNode(ev.object)
@@ -1345,17 +1612,18 @@ export class NitroSchedulerRegistry {
       entry.nodeImages.delete(name)
       entry.nodeBlobs.delete(name)
       for (const [podName, lease] of entry.leases) if (lease.nodeName === name) entry.leases.delete(podName)
+      this.pruneProxyNode(entry, name)
     } else {
       entry.nodesByName.set(name, node)
       this.recordNodeArtifacts(entry, name, node, [])
     }
   }
 
-  private applyPodEvent(entry: ClusterEntry, ev: WatchEvent) {
+  private applyPodEvent(entry: ClusterEntry, ev: WatchEvent, scopedNs?: string) {
     const nowMs = Date.now()
     entry.fetchedAtMs = nowMs
     if (ev.type === "INITIAL") {
-      this.reconcilePodSnapshot(entry, ev.items.map(projectPod), nowMs)
+      this.reconcilePodSnapshot(entry, ev.items.map(projectPod), nowMs, scopedNs)
       return
     }
     const pod = projectPod(ev.object)
@@ -1366,11 +1634,14 @@ export class NitroSchedulerRegistry {
       entry.snapshotPodsRv = podRv
     }
     if (ev.type === "DELETED") {
+      const prev = entry.podsByName.get(name)
       this.recordTombstone(entry, name, ev.object, nowMs)
       entry.podsByName.delete(name)
       entry.leases.delete(name)
       entry.standbyLeases.delete(name)
+      this.pruneProxyPod(entry, name)
       this.wakeRemovedPodWaiters(entry, name)
+      this.emitPodRemoved(entry, name, prev ?? pod)
       return
     }
     if (this.isTombstoned(entry, name, pod, nowMs)) return
@@ -1380,6 +1651,10 @@ export class NitroSchedulerRegistry {
     this.rememberNodeFromPod(entry, pod)
     if (pod.spec?.nodeName) entry.leases.delete(name)
     if (!isStandbyRole(pod)) entry.standbyLeases.delete(name)
+    this.trackProxyPod(entry, pod)
+    if (isTerminalPod(pod) && (!existing || !isTerminalPod(existing))) {
+      this.emitPodRemoved(entry, name, pod)
+    }
     this.notifyPodWaiters(entry, name, pod)
   }
 
@@ -1398,13 +1673,17 @@ export class NitroSchedulerRegistry {
       const ac = new AbortController()
       entry.informerAc = ac
 
+      const sysNs = source.systemNamespace && source.systemNamespace.trim() ? source.systemNamespace.trim() : undefined
+      entry.systemNamespace = sysNs
+
       let nodesForbidden = false
-      const [nodesRes, podsRes] = await Promise.all([
+      const [nodesRes, podsRes, sysPodsRes] = await Promise.all([
         source.list("node").catch((err) => {
           if (isForbiddenError(err)) nodesForbidden = true
           return null
         }),
         source.list("pod").catch(() => null),
+        sysNs ? source.list("pod", { namespace: sysNs }).catch(() => null) : Promise.resolve(null),
       ])
       if (ac.signal.aborted || entry.informerAc !== ac) return false
       if (!podsRes) {
@@ -1415,13 +1694,19 @@ export class NitroSchedulerRegistry {
       }
       entry.nodesForbidden = nodesForbidden
       entry.nodesSynced = nodesRes !== null
-      this.updateSnapshot(clusterKey, nodesRes?.items ?? [], podsRes.items, Date.now(), {
+      const combinedPods = sysPodsRes ? [...podsRes.items, ...sysPodsRes.items] : podsRes.items
+      this.updateSnapshot(clusterKey, nodesRes?.items ?? [], combinedPods, Date.now(), {
         force: true,
         podsResourceVersion: podsRes.resourceVersion,
       })
       entry.informerSynced = true
 
-      const runLoop = (kind: "node" | "pod", initialRes?: { readonly items: ReadonlyArray<KubeObject>; readonly resourceVersion: string }) => {
+      const runLoop = (
+        kind: "node" | "pod",
+        initialRes?: { readonly items: ReadonlyArray<KubeObject>; readonly resourceVersion: string },
+        watchNs?: string,
+        scopedPodNs?: string,
+      ) => {
         void (async () => {
           let seeded = initialRes
           let backoffMs = 200
@@ -1433,7 +1718,11 @@ export class NitroSchedulerRegistry {
             try {
               await source.watch(
                 kind,
-                { signal: ac.signal, ...(seeded ? { initial: seeded } : {}) },
+                {
+                  signal: ac.signal,
+                  ...(watchNs ? { namespace: watchNs } : {}),
+                  ...(seeded ? { initial: seeded } : {}),
+                },
                 (ev) => {
                   if (ac.signal.aborted || entry.informerAc !== ac) return undefined
                   if (ev.type !== "INITIAL") {
@@ -1442,10 +1731,10 @@ export class NitroSchedulerRegistry {
                     backoffMs = 200
                   }
                   if (kind === "pod") {
-                    if (!entry.informerSynced && (ev.type !== "INITIAL" || consecutiveErrors < 2)) {
+                    if (!watchNs && !entry.informerSynced && (ev.type !== "INITIAL" || consecutiveErrors < 2)) {
                       entry.informerSynced = true
                     }
-                    this.applyPodEvent(entry, ev)
+                    this.applyPodEvent(entry, ev, scopedPodNs)
                   } else {
                     if (!entry.nodesSynced && (ev.type !== "INITIAL" || consecutiveErrors < 2)) {
                       entry.nodesSynced = true
@@ -1462,8 +1751,9 @@ export class NitroSchedulerRegistry {
               consecutiveErrors = 0
               if (sawRealEvent || Date.now() - watchStartedAt >= 2_000) {
                 backoffMs = 200
-                if (kind === "pod") entry.informerSynced = true
-                else entry.nodesSynced = true
+                if (kind === "pod") {
+                  if (!watchNs) entry.informerSynced = true
+                } else entry.nodesSynced = true
               }
             } catch (err) {
               seeded = undefined
@@ -1474,11 +1764,17 @@ export class NitroSchedulerRegistry {
                 sawForbidden = true
                 break
               }
+              if (watchNs && isForbiddenError(err)) {
+                sawForbidden = true
+                break
+              }
               consecutiveErrors++
               if (consecutiveErrors >= 2) {
                 if (kind === "pod") {
-                  entry.informerSynced = false
-                  this.clearPodWaiters(entry)
+                  if (!watchNs) {
+                    entry.informerSynced = false
+                    this.clearPodWaiters(entry)
+                  }
                 } else {
                   entry.nodesSynced = false
                 }
@@ -1491,7 +1787,8 @@ export class NitroSchedulerRegistry {
           }
         })()
       }
-      runLoop("pod", podsRes)
+      runLoop("pod", podsRes, undefined, sysNs ? "__primary__" : undefined)
+      if (sysNs && sysPodsRes) runLoop("pod", sysPodsRes, sysNs, sysNs)
       if (!nodesForbidden && nodesRes) runLoop("node", nodesRes)
       else if (!nodesForbidden) runLoop("node")
       return true
@@ -1524,6 +1821,8 @@ export class NitroSchedulerRegistry {
 
   stop(): void {
     this.stopInformer()
+    this.proxyRestartListeners.clear()
+    this.podRemovedListeners.clear()
   }
 
   isSnapshotFresh(clusterKey: string, nowMs = Date.now()): boolean {
@@ -1580,6 +1879,11 @@ export class NitroSchedulerRegistry {
       for (const [podName, lease] of entry.leases) {
         if (projNodes.length === 0 || !present.has(lease.nodeName)) entry.leases.delete(podName)
       }
+      if (projNodes.length > 0) {
+        for (const [k, tracked] of entry.proxyPodsByRoleNode) {
+          if (!present.has(tracked.nodeName)) entry.proxyPodsByRoleNode.delete(k)
+        }
+      }
     }
   }
 
@@ -1599,6 +1903,10 @@ export class NitroSchedulerRegistry {
     this.rememberNodeFromPod(entry, proj)
     if (proj.spec?.nodeName) entry.leases.delete(name)
     if (!isStandbyRole(proj)) entry.standbyLeases.delete(name)
+    this.trackProxyPod(entry, proj)
+    if (isTerminalPod(proj) && (!existing || !isTerminalPod(existing))) {
+      this.emitPodRemoved(entry, name, proj)
+    }
     this.notifyPodWaiters(entry, name, proj)
   }
 
@@ -1607,15 +1915,18 @@ export class NitroSchedulerRegistry {
     const entry = this.clusters.get(clusterKey)
     if (!entry) return
     const nowMs = Date.now()
-    if (entry.podsByName.has(podName)) {
-      this.recordTombstone(entry, podName, undefined, nowMs)
+    const prevDirect = entry.podsByName.get(podName)
+    if (prevDirect) {
+      this.recordTombstone(entry, podName, prevDirect, nowMs)
     } else if (!bySandbox) {
       this.recordTombstone(entry, podName, undefined, nowMs)
     }
     entry.leases.delete(podName)
     entry.standbyLeases.delete(podName)
     entry.podsByName.delete(podName)
+    this.pruneProxyPod(entry, podName)
     this.wakeRemovedPodWaiters(entry, podName)
+    if (prevDirect || !bySandbox) this.emitPodRemoved(entry, podName, prevDirect)
     if (bySandbox) {
       for (const [name, p] of [...entry.podsByName.entries()]) {
         if (p.metadata?.labels?.["sbxctl.dev/sandbox"] === podName) {
@@ -1623,7 +1934,9 @@ export class NitroSchedulerRegistry {
           entry.podsByName.delete(name)
           entry.leases.delete(name)
           entry.standbyLeases.delete(name)
+          this.pruneProxyPod(entry, name)
           this.wakeRemovedPodWaiters(entry, name)
+          this.emitPodRemoved(entry, name, p)
         }
       }
     }
@@ -1719,7 +2032,16 @@ export class NitroSchedulerRegistry {
         ...(options.snapshot.podsResourceVersion ? { podsResourceVersion: options.snapshot.podsResourceVersion } : {}),
       })
     } else if (!this.isSnapshotFresh(clusterKey, nowMs)) {
-      return { stale: true, existingPods: [], standbyPods: [], holdPods: [], preferredNodes: [], standbyOrder: [] }
+      return {
+        stale: true,
+        existingPods: [],
+        standbyPods: [],
+        holdPods: [],
+        nodeProxyByNode: {},
+        snapshotProxyByNode: {},
+        preferredNodes: [],
+        standbyOrder: [],
+      }
     }
 
     const entry = this.entry(clusterKey)
@@ -1731,6 +2053,7 @@ export class NitroSchedulerRegistry {
         ? filterStandbyPods(allPods, request.app, request.reserveKey)
         : []
     const holdPods = filterHoldPods(allPods, request.app, request.reserveKey)
+    const { nodeProxyByNode, snapshotProxyByNode } = collectProxyPodsByNode(allPods, entry.nodesByName, request.app)
 
     const toCandidate = (item: KubeObject): StandbyCandidate => ({
       name: String(item.metadata?.name ?? ""),
@@ -1766,6 +2089,8 @@ export class NitroSchedulerRegistry {
       existingPods,
       standbyPods: sortByNameOrder(standbyPods, decision.standbyOrder),
       holdPods: sortByNameOrder(holdPods, decision.holdOrder),
+      nodeProxyByNode,
+      snapshotProxyByNode,
     }
   }
 
@@ -1971,6 +2296,12 @@ export const startNitroSchedulerServer = (
           if (!clusterKey || !nodeName) return json({ error: "clusterKey and nodeName required" }, 400)
           return json({ internalIP: registry.getNodeInternalIp(clusterKey, nodeName) ?? null })
         }
+        if (url.pathname === "/v1/proxy-pods") {
+          const clusterKey = url.searchParams.get("clusterKey") ?? ""
+          if (!clusterKey) return json({ error: "clusterKey required" }, 400)
+          const app = url.searchParams.get("app") ?? undefined
+          return json(registry.getProxyPods(clusterKey, app))
+        }
         return json({ error: "not found" }, 404)
       }
       if (request.method !== "POST") return json({ error: "not found" }, 404)
@@ -2042,8 +2373,19 @@ export interface NitroSchedulerClient {
     timeoutMs: number,
     signal?: AbortSignal,
   ) => Promise<ProjectedPod | null>
+  readonly getPod?: (clusterKey: string, podName: string) => ProjectedPod | undefined
   readonly getNodeInternalIp?: (clusterKey: string, nodeName: string) => string | undefined
   readonly fetchNodeInternalIp?: (clusterKey: string, nodeName: string) => Promise<string | undefined>
+  readonly onProxyRestart?: (cb: (ev: ProxyRestartEvent) => void) => () => void
+  readonly onPodRemoved?: (cb: (ev: PodRemovedEvent) => void) => () => void
+  readonly getProxyPods?: (
+    clusterKey: string,
+    app?: string,
+  ) => { readonly nodeProxyByNode: Record<string, ProxyPodInfo>; readonly snapshotProxyByNode: Record<string, ProxyPodInfo> }
+  readonly fetchProxyPods?: (
+    clusterKey: string,
+    app?: string,
+  ) => Promise<{ readonly nodeProxyByNode: Record<string, ProxyPodInfo>; readonly snapshotProxyByNode: Record<string, ProxyPodInfo> } | null>
 }
 
 /** Direct zero-HTTP client backed by an in-process `NitroSchedulerRegistry`. */
@@ -2058,8 +2400,13 @@ export const createInProcessSchedulerClient = (registry: NitroSchedulerRegistry)
   invalidate: async (clusterKey, podName) => void registry.invalidate(clusterKey, podName),
   releaseStandbyLease: async (clusterKey, podName, owner) => void registry.releaseStandbyLease(clusterKey, podName, owner),
   waitForPod: (clusterKey, podName, predicate, timeoutMs, signal) => registry.waitForPod(clusterKey, podName, predicate, timeoutMs, signal),
+  getPod: (clusterKey, podName) => registry.getPod(clusterKey, podName),
   getNodeInternalIp: (clusterKey, nodeName) => registry.getNodeInternalIp(clusterKey, nodeName),
   fetchNodeInternalIp: async (clusterKey, nodeName) => registry.getNodeInternalIp(clusterKey, nodeName),
+  onProxyRestart: (cb) => registry.onProxyRestart(cb),
+  onPodRemoved: (cb) => registry.onPodRemoved(cb),
+  getProxyPods: (clusterKey, app) => registry.getProxyPods(clusterKey, app),
+  fetchProxyPods: async (clusterKey, app) => registry.getProxyPods(clusterKey, app),
 })
 
 export const createNitroSchedulerClient = (baseUrl: string, token: string): NitroSchedulerClient => {
@@ -2160,6 +2507,25 @@ export const createNitroSchedulerClient = (baseUrl: string, token: string): Nitr
         return typeof body.internalIP === "string" && body.internalIP ? body.internalIP : undefined
       } catch {
         return undefined
+      }
+    },
+    fetchProxyPods: async (clusterKey, app) => {
+      try {
+        const qs = new URLSearchParams({ clusterKey, ...(app ? { app } : {}) })
+        const resp = await fetch(`${cleanUrl}/v1/proxy-pods?${qs.toString()}`, {
+          headers: { authorization: headers.authorization },
+          signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
+        })
+        if (!resp.ok) {
+          await resp.body?.cancel().catch(() => undefined)
+          return null
+        }
+        return (await resp.json()) as {
+          readonly nodeProxyByNode: Record<string, ProxyPodInfo>
+          readonly snapshotProxyByNode: Record<string, ProxyPodInfo>
+        }
+      } catch {
+        return null
       }
     },
   }
