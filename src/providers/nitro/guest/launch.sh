@@ -20,11 +20,15 @@ DISK="${SBX_DISK_DIR:-/sbx-disk}"
 ROOT="${SBX_ROOT_DIR:-/sbx-root}"
 RUN_DIR="${SBX_RUN_DIR:-/run}"
 NITRO_DIR="${SBX_NITRO_DIR:-${RUN_DIR}/sbx-nitro}"
+RUNTIME_DIR="${SBX_RUNTIME_DIR:-/run/sbx-runtime}"
 SNAPSHOT_DIR="${SBX_SNAPSHOT_DIR:-${RUN_DIR}/sbx-snapshot}"
 # In the pod's own /run, which is not the sandbox's (never bind-mounted into $ROOT).
 READY="${RUN_DIR}/sbx-root-ready"
 FAILED="${RUN_DIR}/sbx-root-failed"
 OVERLAY_STATUS_DIR="${SBX_OVERLAY_STATUS_DIR:-${RUN_DIR}/sbx-overlay-status}"
+_sbx_agent_pid=""
+_sbx_stream_fd_open=0
+_sbx_bundle_installed=0
 
 if [ "${1:-}" = "--in" ]; then
   shift
@@ -43,6 +47,7 @@ if [ "${1:-}" = "--in" ]; then
     . "${RUN_DIR}/sbx-claim-env.sh"
     set +a
   fi
+  unset SBX_AGENT_TOKEN_HASH
   exec chroot "$ROOT" "$@"
 fi
 
@@ -247,9 +252,86 @@ if [ "${1:-}" = "--sync-ca" ]; then
   exit $?
 fi
 
+_sbx_runtime_file() {
+  local name="$1" script_dir=""
+  script_dir=$(dirname "$0" 2>/dev/null || true)
+  if [ -f "${RUNTIME_DIR}/${name}" ]; then
+    printf '%s\n' "${RUNTIME_DIR}/${name}"
+  elif [ -f "${NITRO_DIR}/${name}" ]; then
+    printf '%s\n' "${NITRO_DIR}/${name}"
+  elif [ -f "${SBX_STANDBY_BIN_DIR:-/run/sbx-standby-bin}/${name}" ]; then
+    printf '%s\n' "${SBX_STANDBY_BIN_DIR:-/run/sbx-standby-bin}/${name}"
+  elif [ -n "$script_dir" ] && [ -f "${script_dir}/${name}" ]; then
+    printf '%s\n' "${script_dir}/${name}"
+  else
+    printf '%s\n' "${NITRO_DIR}/${name}"
+  fi
+}
+
+_sbx_copy_runtime_bin() {
+  local name="$1" mode="${2:-644}" required="${3:-1}" src="" script_dir=""
+  script_dir=$(dirname "$0" 2>/dev/null || true)
+  if [ -f "${RUNTIME_DIR}/${name}" ]; then
+    src="${RUNTIME_DIR}/${name}"
+  elif [ -f "${SBX_STANDBY_BIN_DIR:-/run/sbx-standby-bin}/${name}" ]; then
+    src="${SBX_STANDBY_BIN_DIR:-/run/sbx-standby-bin}/${name}"
+  elif [ -f "${NITRO_DIR}/${name}" ]; then
+    return 0
+  elif [ -n "$script_dir" ] && [ -f "${script_dir}/${name}" ]; then
+    src="${script_dir}/${name}"
+  fi
+  if [ -n "$src" ]; then
+    if [ "$src" != "${NITRO_DIR}/${name}" ]; then
+      cp "$src" "${NITRO_DIR}/${name}" || return 1
+    fi
+    chmod "$mode" "${NITRO_DIR}/${name}" || return 1
+    return 0
+  fi
+  [ "$required" = "1" ] && return 1
+  return 0
+}
+
+_sbx_start_agent() {
+  [ -n "${SBX_AGENT_TOKEN_HASH:-}" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  local agent_py=""
+  agent_py=$(_sbx_runtime_file agent.py)
+  [ -f "$agent_py" ] || return 0
+  SBX_RUN_DIR="$RUN_DIR" \
+  SBX_NITRO_DIR="$NITRO_DIR" \
+  SBX_SNAPSHOT_DIR="$SNAPSHOT_DIR" \
+  SBX_ROOT_DIR="$ROOT" \
+  SBX_DISK_DIR="$DISK" \
+  SBX_RUNTIME_DIR="$RUNTIME_DIR" \
+  python3 "$agent_py" </dev/null >>"${RUN_DIR}/sbx-agent.log" 2>&1 &
+  _sbx_agent_pid=$!
+}
+
+_sbx_stream_fail() {
+  local msg="$1"
+  if [ "${_sbx_stream_fd_open:-0}" = "1" ]; then
+    printf 'S:failed: %s\n' "$msg" >&9 2>/dev/null || true
+    exec 9>&- 2>/dev/null || true
+    unset SBX_STREAM_FD
+    _sbx_stream_fd_open=0
+  elif [ -p "${RUN_DIR}/sbx-boot-stream.fifo" ]; then
+    (
+      exec 9>"${RUN_DIR}/sbx-boot-stream.fifo" 2>/dev/null || exit 0
+      printf 'S:failed: %s\n' "$msg" >&9 2>/dev/null || true
+    ) &
+    local wp=$!
+    ( sleep 2; kill "$wp" 2>/dev/null || true ) &
+    local kp=$!
+    wait "$wp" 2>/dev/null || true
+    kill "$kp" 2>/dev/null || true
+  fi
+}
+
 die() {
   echo "sbx: $*" >&2
   echo "sbx: $*" > "$FAILED" 2>/dev/null || true
+  _sbx_stream_fail "$*"
+  [ -n "${_sbx_agent_pid:-}" ] && kill -TERM "$_sbx_agent_pid" 2>/dev/null || true
   exit 70
 }
 
@@ -270,17 +352,60 @@ _sbx_timing() {
   fi
 }
 
-_sbx_http_health() {
-  local url="$1"
+_sbx_http_health_code() {
+  local url="$1" token="${2:-}"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --connect-timeout 1 --max-time 3 "$url" >/dev/null 2>&1
+    if [ -n "$token" ]; then
+      curl -s --connect-timeout 1 --max-time 3 -H "X-Sbx-Snapshot-Token: $token" -o /dev/null -w "%{http_code}" "$url" 2>/dev/null || echo "000"
+    else
+      curl -s --connect-timeout 1 --max-time 3 -o /dev/null -w "%{http_code}" "$url" 2>/dev/null || echo "000"
+    fi
   elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import sys, urllib.request
-with urllib.request.urlopen(sys.argv[1], timeout=3) as r:
-    sys.exit(0 if r.status == 200 else 1)' "$url" >/dev/null 2>&1
+    python3 -c 'import sys, urllib.request, urllib.error
+hdrs = {"X-Sbx-Snapshot-Token": sys.argv[2]} if len(sys.argv) > 2 and sys.argv[2] else {}
+req = urllib.request.Request(sys.argv[1], headers=hdrs)
+try:
+    with urllib.request.urlopen(req, timeout=3) as r:
+        print(r.status)
+except urllib.error.HTTPError as e:
+    print(e.code)
+except Exception:
+    print("000")' "$url" "$token" 2>/dev/null || echo "000"
   else
-    return 1
+    echo "000"
   fi
+}
+
+_sbx_http_health() {
+  local code
+  code=$(_sbx_http_health_code "$1" "${2:-}")
+  [ "$code" = "200" ]
+}
+
+_sbx_wait_snapshot_health() {
+  local url="$1" token="${2:-}" max_tries="${3:-3600}"
+  local tries=0 code
+  while true; do
+    code=$(_sbx_http_health_code "${url}/health" "$token")
+    case "$code" in
+      200)
+        health_tries=$(( ${health_tries:-0} + tries ))
+        return 0
+        ;;
+      000|502|503|504)
+        tries=$((tries + 1))
+        if [ "$tries" -gt "$max_tries" ]; then
+          health_tries=$(( ${health_tries:-0} + tries ))
+          return 1
+        fi
+        sleep 0.05
+        ;;
+      *)
+        health_tries=$(( ${health_tries:-0} + tries ))
+        return 1
+        ;;
+    esac
+  done
 }
 
 _sbx_http_get() {
@@ -405,12 +530,9 @@ _sbx_upload_snapshot() {
   url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
   token=$(cat "${SNAPSHOT_DIR}/token" 2>/dev/null || true)
   [ -n "$url" ] && [ -n "$token" ] && [ -s "${SNAPSHOT_DIR}/token" ] || { echo "sbx: snapshot sidecar config missing" >&2; return 1; }
-  local wait_tries=0
-  until _sbx_http_health "${url}/health"; do
-    wait_tries=$((wait_tries + 1))
-    [ "$wait_tries" -gt 1200 ] && { echo "sbx: snapshot sidecar did not become ready" >&2; return 1; }
-    sleep 0.05
-  done
+  local layer_py
+  layer_py=$(_sbx_runtime_file layer.py)
+  _sbx_wait_snapshot_health "$url" "$token" 1200 || { echo "sbx: snapshot sidecar did not become ready" >&2; return 1; }
   [ "$is_exit" = "1" ] && exit_q="&exit=1"
   mkdir -p "$DISK/upper" "$DISK/docker"
 
@@ -425,7 +547,7 @@ _sbx_upload_snapshot() {
   local SBX_KIND="" SBX_REBASE_REASON="" SBX_NEEDS_MERGE=0 SBX_DOCKER_MODE="" SBX_DOCKER_DIGEST=""
   local plan_out=""
   t_step=$(_sbx_now_ms)
-  plan_out=$(python3 "${NITRO_DIR}/layer.py" plan --disk "$DISK" --meta "${NITRO_DIR}/restore-meta.json" --shell) || {
+  plan_out=$(python3 "$layer_py" plan --disk "$DISK" --meta "${NITRO_DIR}/restore-meta.json" --shell) || {
     echo "sbx: could not plan snapshot" >&2
     return 1
   }
@@ -449,7 +571,7 @@ _sbx_upload_snapshot() {
     rm -rf "$stage"
     mkdir -p "$stage"
     t_step=$(_sbx_now_ms)
-    if ! python3 "${NITRO_DIR}/layer.py" merge --disk "$DISK" --dest "$stage"; then
+    if ! python3 "$layer_py" merge --disk "$DISK" --dest "$stage"; then
       rm -rf "$stage"
       echo "sbx: merging base and delta failed" >&2
       return 1
@@ -461,7 +583,7 @@ _sbx_upload_snapshot() {
   t_step=$(_sbx_now_ms)
   tar --xattrs --xattrs-include='*' --numeric-owner --warning=no-file-changed --warning=no-file-removed "${excludes[@]}" -cf - -C "$upper_src" upper \
     | _sbx_compress "$comp" \
-    | python3 "${NITRO_DIR}/layer.py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part upper
+    | python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part upper
   local rc=("${PIPESTATUS[@]}")
   upload_upper_ms=$(( $(_sbx_now_ms) - t_step ))
   [ -n "$stage" ] && rm -rf "$stage"
@@ -476,7 +598,7 @@ _sbx_upload_snapshot() {
     t_step=$(_sbx_now_ms)
     tar --xattrs --xattrs-include='*' --numeric-owner --warning=no-file-changed --warning=no-file-removed -cf - -C "$DISK" docker \
       | _sbx_compress "$comp" \
-      | python3 "${NITRO_DIR}/layer.py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part docker
+      | python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression "$comp" --part docker
     rc=("${PIPESTATUS[@]}")
     upload_docker_ms=$(( $(_sbx_now_ms) - t_step ))
     tar_rc="${rc[0]:-1}"; comp_rc="${rc[1]:-1}"; put_rc="${rc[2]:-1}"
@@ -700,7 +822,7 @@ _sbx_parse_direct_layers() {
 }
 
 _sbx_direct_restore() {
-  local disk="$1" snap_url="$2" direct_json="$3" layer_py="${4:-${NITRO_DIR}/layer.py}"
+  local disk="$1" snap_url="$2" direct_json="$3" layer_py="${4:-$(_sbx_runtime_file layer.py)}"
   [ -s "$direct_json" ] || return 1
   command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 1
 
@@ -789,7 +911,7 @@ _sbx_direct_restore() {
 }
 
 _sbx_start_async_overlays() {
-  local root_dir="$1" direct_json="$2" layer_py="${3:-${NITRO_DIR}/layer.py}" status_dir="${4:-${OVERLAY_STATUS_DIR}}"
+  local root_dir="$1" direct_json="$2" layer_py="${3:-$(_sbx_runtime_file layer.py)}" status_dir="${4:-${OVERLAY_STATUS_DIR}}"
   _sbx_direct_has_async "$direct_json" || return 0
   mkdir -p "$status_dir"
   rm -f "${status_dir}/overlay-ready" "${status_dir}/overlay-failed"
@@ -1041,11 +1163,11 @@ _sbx_fast_restore_cache() {
 }
 
 _sbx_restore_layers() {
-  local disk="$1" restore_json="$2" snap_url="$3" token_file="$4" layer_py="${5:-${NITRO_DIR}/layer.py}" direct_json="${6:-${SNAPSHOT_DIR}/direct-restore.json}"
+  local disk="$1" restore_json="$2" snap_url="$3" token_file="$4" layer_py="${5:-$(_sbx_runtime_file layer.py)}" direct_json="${6:-${SNAPSHOT_DIR}/direct-restore.json}"
   health_wait_ms=0
   health_tries=0
   restore_ms=0
-  local fast_sidecar_ready=0 t_restore=0 t_health=0
+  local fast_sidecar_ready=0 t_restore=0 t_health=0 snap_token=""
   if [ -s "$direct_json" ]; then
     if _sbx_direct_restore "$disk" "$snap_url" "$direct_json" "$layer_py"; then
       restore_ms=$(( $(_sbx_now_ms) - t_restore ))
@@ -1063,13 +1185,10 @@ _sbx_restore_layers() {
     return 0
   fi
   [ -n "$snap_url" ] && [ -e "$token_file" ] || die "could not restore snapshot from S3"
+  snap_token=$(cat "$token_file" 2>/dev/null || true)
   if [ "$fast_sidecar_ready" -eq 0 ]; then
     t_health=$(_sbx_now_ms)
-    until _sbx_http_health "${snap_url}/health"; do
-      health_tries=$((health_tries + 1))
-      [ "$health_tries" -gt 3600 ] && die "snapshot sidecar did not become ready"
-      sleep 0.05
-    done
+    _sbx_wait_snapshot_health "$snap_url" "$snap_token" 3600 || die "snapshot sidecar did not become ready"
     health_wait_ms=$(( $(_sbx_now_ms) - t_health ))
     t_restore=$(_sbx_now_ms)
   fi
@@ -1091,13 +1210,28 @@ _sbx_claim_cleanup() {
 }
 
 _sbx_claim() {
+  local stream_mode=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --stream) stream_mode=1 ;;
+      *) echo "sbx: unknown --claim option: $1" >&2; exit 2 ;;
+    esac
+    shift
+  done
   mkdir "${RUN_DIR}/sbx-claimed" 2>/dev/null || { echo "sbx: standby pod already claimed" >&2; exit 2; }
   mkdir -p "$NITRO_DIR" "$SNAPSHOT_DIR" && chmod 700 "$SNAPSHOT_DIR" || {
     rmdir "${RUN_DIR}/sbx-claimed" 2>/dev/null || true
     exit 1
   }
 
-  if command -v python3 >/dev/null 2>&1; then
+  local agent_py=""
+  agent_py=$(_sbx_runtime_file agent.py)
+  if command -v python3 >/dev/null 2>&1 && [ -f "$agent_py" ] && grep -q -- '--unpack-claim' "$agent_py" 2>/dev/null; then
+    SBX_RUN_DIR="$RUN_DIR" \
+    SBX_NITRO_DIR="$NITRO_DIR" \
+    SBX_SNAPSHOT_DIR="$SNAPSHOT_DIR" \
+    python3 "$agent_py" --unpack-claim - || { _sbx_claim_cleanup; exit 1; }
+  elif command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import base64
 import gzip
@@ -1157,7 +1291,7 @@ env_map = payload.get("env") or {}
 env_lines = []
 if isinstance(env_map, dict):
     for k, v in env_map.items():
-        if isinstance(k, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+        if isinstance(k, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) and not k.startswith("SBX_AGENT_"):
             env_lines.append(f"export {k}={shlex.quote(str(v))}\n")
 
 cmd = payload.get("command") or []
@@ -1285,7 +1419,7 @@ except BaseException:
 
     (
       umask 077
-      jq -r '(.env // {}) | to_entries[] | select(.key | test("^[A-Za-z_][A-Za-z0-9_]*$")) | "export " + .key + "=" + (.value | tostring | @sh)' "$claim_tmp" > "${RUN_DIR}/sbx-claim-env.sh"
+      jq -r '(.env // {}) | to_entries[] | select((.key | test("^[A-Za-z_][A-Za-z0-9_]*$")) and (.key | startswith("SBX_AGENT_") | not)) | "export " + .key + "=" + (.value | tostring | @sh)' "$claim_tmp" > "${RUN_DIR}/sbx-claim-env.sh"
       jq -c '.command // []' "$claim_tmp" > "${RUN_DIR}/sbx-claim-command.json"
     ) || { rm -f "$claim_tmp"; _sbx_claim_cleanup; exit 1; }
 
@@ -1341,8 +1475,22 @@ except BaseException:
     [ "$claim_wait" -gt 6000 ] && { _sbx_claim_cleanup; echo "sbx: standby pod disk did not become ready" >&2; exit 1; }
     sleep 0.01
   done
+  if [ "$stream_mode" -eq 1 ]; then
+    rm -f "${RUN_DIR}/sbx-boot-stream.fifo"
+    mkfifo -m 600 "${RUN_DIR}/sbx-boot-stream.fifo" || { echo "sbx: cannot create boot stream fifo" >&2; exit 1; }
+  fi
   : > "${RUN_DIR}/sbx-standby-claimed"
   printf 'go\n' > "${RUN_DIR}/sbx-claim-fifo"
+  if [ "$stream_mode" -eq 1 ]; then
+    local sline=""
+    while IFS= read -r sline || [ -n "$sline" ]; do
+      printf '%s\n' "$sline"
+      case "$sline" in
+        S:ready|S:failed|S:failed:*) break ;;
+      esac
+    done < "${RUN_DIR}/sbx-boot-stream.fifo"
+    rm -f "${RUN_DIR}/sbx-boot-stream.fifo" 2>/dev/null || true
+  fi
 }
 
 _sbx_mount_root() {
@@ -1397,7 +1545,7 @@ _sbx_umount_root() {
 
 _sbx_prewarm_t3() {
   local bin
-  for bin in /usr/local/bin/t3 /usr/bin/t3 /opt/t3/t3 /usr/sbin/sshd; do
+  for bin in /usr/local/bin/t3 /usr/bin/t3 /opt/t3/t3 /opt/t3/runtime/versions/*/t3 /root/.t3/runtime/versions/*/t3 /usr/sbin/sshd; do
     [ -f "$bin" ] && cat "$bin" >/dev/null 2>&1 || true
   done
 }
@@ -1414,6 +1562,7 @@ _sbx_install_bundle() {
     rm -rf "${RUN_DIR}/sbx-bundle-root" 2>/dev/null || true
   fi
   rm -f "${RUN_DIR}/sbx-bundle-ready" 2>/dev/null || true
+  _sbx_bundle_installed=1
 }
 
 stop_first=0
@@ -1428,6 +1577,7 @@ if [ "${1:-}" = "--snapshot" ]; then
   [ -e "$READY" ] || { echo "sbx: this sandbox's filesystem was never mounted" >&2; exit 1; }
   if [ "$stop_first" = "1" ]; then
     if [ -x "$ROOT/run/sbx/stop.sh" ]; then
+      unset SBX_AGENT_TOKEN_HASH
       timeout 180 chroot "$ROOT" /run/sbx/stop.sh >/dev/null 2>&1 || true
     fi
     rm -rf "$ROOT/run/sbx/"* 2>/dev/null || true
@@ -1438,19 +1588,20 @@ if [ "${1:-}" = "--snapshot" ]; then
 fi
 
 if [ "${1:-}" = "--claim" ]; then
-  _sbx_claim
+  shift
+  _sbx_claim "$@"
   exit $?
 fi
 
 if [ "${1:-}" = "--restore" ]; then
   shift
-  _sbx_restore_layers "${1:?missing disk}" "${2:?missing restore.json}" "${3:-}" "${4:?missing token_file}" "${5:-${NITRO_DIR}/layer.py}" "${6:-${SNAPSHOT_DIR}/direct-restore.json}"
+  _sbx_restore_layers "${1:?missing disk}" "${2:?missing restore.json}" "${3:-}" "${4:?missing token_file}" "${5:-$(_sbx_runtime_file layer.py)}" "${6:-${SNAPSHOT_DIR}/direct-restore.json}"
   exit $?
 fi
 
 if [ "${1:-}" = "--restore-async" ]; then
   shift
-  _sbx_start_async_overlays "${1:?missing root}" "${2:?missing direct-restore.json}" "${3:-${NITRO_DIR}/layer.py}" "${4:-${OVERLAY_STATUS_DIR}}"
+  _sbx_start_async_overlays "${1:?missing root}" "${2:?missing direct-restore.json}" "${3:-$(_sbx_runtime_file layer.py)}" "${4:-${OVERLAY_STATUS_DIR}}"
   exit $?
 fi
 
@@ -1460,14 +1611,26 @@ for pair in fd:/proc/self/fd stdin:/proc/self/fd/0 stdout:/proc/self/fd/1 stderr
 done
 
 standby_timeout_s=0
-if [ "${1:-}" = "--standby" ]; then
-  standby_ttl="${2:?missing standby ttl}"
-  standby_gib="${3:-30}"
+if [ "${1:-}" = "--standby" ] || [ "${1:-}" = "--cold-agent" ]; then
+  wait_mode="$1"
+  if [ "$wait_mode" = "--standby" ]; then
+    standby_ttl="${2:?missing standby ttl}"
+    standby_gib="${3:-30}"
+  else
+    standby_ttl="0"
+    standby_gib="${2:-30}"
+  fi
   mkdir -p "$NITRO_DIR" "$SNAPSHOT_DIR" "$DISK" "$ROOT" "${RUN_DIR}" || die "cannot initialize standby runtime"
   chmod 700 "$SNAPSHOT_DIR"
-  standby_bin="${SBX_STANDBY_BIN_DIR:-/run/sbx-standby-bin}"
-  cp "${standby_bin}/launch.sh" "${NITRO_DIR}/launch.sh" && chmod 755 "${NITRO_DIR}/launch.sh"
-  cp "${standby_bin}/layer.py" "${NITRO_DIR}/layer.py"
+  _sbx_copy_runtime_bin "launch.sh" 755 1 || die "missing launch.sh in runtime directory"
+  _sbx_copy_runtime_bin "layer.py" 644 1 || die "missing layer.py in runtime directory"
+  _sbx_copy_runtime_bin "agent.py" 644 0 || true
+
+  rm -f "${RUN_DIR}/sbx-claim-fifo"
+  mkfifo -m 600 "${RUN_DIR}/sbx-claim-fifo" || die "cannot create standby claim fifo"
+
+  _sbx_start_agent
+  unset SBX_AGENT_TOKEN_HASH
 
   standby_mkfs_ms=0
   t_standby_mkfs=$(_sbx_now_ms)
@@ -1495,10 +1658,11 @@ if [ "${1:-}" = "--standby" ]; then
     _sbx_umount_root || true
   fi
   _sbx_prewarm_t3 </dev/null >/dev/null 2>&1 &
-  _sbx_timing "phase=standby_ready mkfs_ms=$standby_mkfs_ms premount_ms=$standby_premount_ms"
-
-  rm -f "${RUN_DIR}/sbx-claim-fifo"
-  mkfifo -m 600 "${RUN_DIR}/sbx-claim-fifo" || die "cannot create standby claim fifo"
+  if [ "$wait_mode" = "--cold-agent" ]; then
+    _sbx_timing "phase=cold_agent_ready mkfs_ms=$standby_mkfs_ms premount_ms=$standby_premount_ms"
+  else
+    _sbx_timing "phase=standby_ready mkfs_ms=$standby_mkfs_ms premount_ms=$standby_premount_ms"
+  fi
 
   (
     exec 3<>"${RUN_DIR}/sbx-claim-fifo"
@@ -1511,9 +1675,12 @@ if [ "${1:-}" = "--standby" ]; then
     [ "$claim_sig" = "go" ]
   ) &
   standby_wait_pid=$!
-  trap 'kill -TERM "$standby_wait_pid" 2>/dev/null || true; wait "$standby_wait_pid" 2>/dev/null || true; exit 0' TERM INT
+  trap 'kill -TERM "$standby_wait_pid" 2>/dev/null || true; [ -n "${_sbx_agent_pid:-}" ] && kill -TERM "$_sbx_agent_pid" 2>/dev/null || true; wait "$standby_wait_pid" 2>/dev/null || true; exit 0' TERM INT
   : > "${RUN_DIR}/sbx-standby-disk-ready"
-  wait "$standby_wait_pid" || exit 0
+  if ! wait "$standby_wait_pid"; then
+    [ -n "${_sbx_agent_pid:-}" ] && kill -TERM "$_sbx_agent_pid" 2>/dev/null || true
+    exit 0
+  fi
   trap - TERM INT
 
   standby_cmd=()
@@ -1575,12 +1742,13 @@ if [ "$needs_sync_restore" -eq 1 ] && [ -e "${RUN_DIR}/sbx-standby-premounted" ]
 fi
 
 lowerdir="/"
+_sbx_layer_py=$(_sbx_runtime_file layer.py)
 if [ -s "${NITRO_DIR}/restore.json" ]; then
   snap_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
   if [ ! -s "${SNAPSHOT_DIR}/direct-restore.json" ]; then
     [ -e "${SNAPSHOT_DIR}/token" ] && [ -n "$snap_url" ] || die "snapshot sidecar config missing for restore"
   fi
-  _sbx_restore_layers "$DISK" "${NITRO_DIR}/restore.json" "$snap_url" "${SNAPSHOT_DIR}/token" "${NITRO_DIR}/layer.py" "${SNAPSHOT_DIR}/direct-restore.json"
+  _sbx_restore_layers "$DISK" "${NITRO_DIR}/restore.json" "$snap_url" "${SNAPSHOT_DIR}/token" "$_sbx_layer_py" "${SNAPSHOT_DIR}/direct-restore.json"
   [ -d "$DISK/base/upper" ] && lowerdir="$DISK/base/upper:/"
 elif [ -s "${NITRO_DIR}/restore-compression" ]; then
   restore_comp=$(cat "${NITRO_DIR}/restore-compression")
@@ -1588,11 +1756,7 @@ elif [ -s "${NITRO_DIR}/restore-compression" ]; then
   snap_token=$(cat "${SNAPSHOT_DIR}/token" 2>/dev/null || true)
   [ -n "$snap_url" ] && [ -n "$snap_token" ] || die "snapshot sidecar config missing for restore"
   t_health=$(_sbx_now_ms)
-  until _sbx_http_health "${snap_url}/health"; do
-    health_tries=$((health_tries + 1))
-    [ "$health_tries" -gt 3600 ] && die "snapshot sidecar did not become ready"
-    sleep 0.05
-  done
+  _sbx_wait_snapshot_health "$snap_url" "$snap_token" 3600 || die "snapshot sidecar did not become ready"
   health_wait_ms=$(( $(_sbx_now_ms) - t_health ))
   t_restore=$(_sbx_now_ms)
   _sbx_http_get "${snap_url}/restore" "$snap_token" \
@@ -1604,7 +1768,7 @@ elif [ -s "${NITRO_DIR}/restore-compression" ]; then
     || die "could not restore snapshot from S3 (get=${rc[0]:-1} decompress=${rc[1]:-1} tar=${rc[2]:-1})"
 elif [ "$needs_sync_restore" -eq 1 ]; then
   snap_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
-  _sbx_restore_layers "$DISK" "${NITRO_DIR}/restore.json" "$snap_url" "${SNAPSHOT_DIR}/token" "${NITRO_DIR}/layer.py" "${SNAPSHOT_DIR}/direct-restore.json"
+  _sbx_restore_layers "$DISK" "${NITRO_DIR}/restore.json" "$snap_url" "${SNAPSHOT_DIR}/token" "$_sbx_layer_py" "${SNAPSHOT_DIR}/direct-restore.json"
   [ -d "$DISK/base/upper" ] && lowerdir="$DISK/base/upper:/"
 fi
 
@@ -1613,6 +1777,13 @@ if [ ! -e "${RUN_DIR}/sbx-standby-premounted" ]; then
   _sbx_mount_root "$lowerdir" || die "could not layer the filesystem over the disk"
 fi
 _sbx_install_bundle
+if [ "$_sbx_bundle_installed" = "1" ] && [ -f "$ROOT/run/sbx/boot.sh" ]; then
+  case "${1:-}:${2:-}:${3:-}" in
+    bash:-c:*/run/sbx/go-*"/run/sbx/boot.sh"*|sh:-c:*/run/sbx/go-*"/run/sbx/boot.sh"*)
+      set -- bash /run/sbx/boot.sh
+      ;;
+  esac
+fi
 
 # The egress proxy's certificate for this boot, never its key. One from an earlier boot goes.
 trusted="$ROOT/usr/local/share/ca-certificates/sbx-nitro-egress.crt"
@@ -1651,8 +1822,14 @@ fi
 # Launch any phase="async" overlays in the background alongside guest boot.
 rm -f "${OVERLAY_STATUS_DIR}/overlay-async" "${OVERLAY_STATUS_DIR}/overlay-ready" "${OVERLAY_STATUS_DIR}/overlay-failed" 2>/dev/null || true
 if [ -s "${SNAPSHOT_DIR}/direct-restore.json" ]; then
-  _sbx_start_async_overlays "$ROOT" "${SNAPSHOT_DIR}/direct-restore.json" "${NITRO_DIR}/layer.py" "$OVERLAY_STATUS_DIR"
+  _sbx_start_async_overlays "$ROOT" "${SNAPSHOT_DIR}/direct-restore.json" "$_sbx_layer_py" "$OVERLAY_STATUS_DIR"
 fi
+
+# Start in-pod agent on direct cold pods too (if not already started by --standby / --cold-agent).
+if [ -z "${_sbx_agent_pid:-}" ] && [ -n "${SBX_AGENT_TOKEN_HASH:-}" ]; then
+  _sbx_start_agent
+fi
+unset SBX_AGENT_TOKEN_HASH
 
 overlay_ms=$(( $(_sbx_now_ms) - t_overlay ))
 : > "$READY"
@@ -1667,15 +1844,79 @@ fi
 
 child=""
 trap '[ -n "$child" ] && kill -TERM "$child" 2>/dev/null || true' TERM INT
-(
-  if [ -f "${RUN_DIR}/sbx-claim-env.sh" ]; then
-    set -a
-    . "${RUN_DIR}/sbx-claim-env.sh"
-    set +a
-  fi
-  exec chroot "$ROOT" "$@"
-) &
-child=$!
+_sbx_stream_fd_open=0
+if [ -p "${RUN_DIR}/sbx-boot-stream.fifo" ] && command -v python3 >/dev/null 2>&1; then
+  (
+    if [ -f "${RUN_DIR}/sbx-claim-env.sh" ]; then
+      set -a
+      . "${RUN_DIR}/sbx-claim-env.sh"
+      set +a
+    fi
+    unset SBX_AGENT_TOKEN_HASH
+    exec python3 -c '
+import errno, fcntl, os, sys, time
+fifo, root = sys.argv[1], sys.argv[2]
+cmd = sys.argv[3:]
+fd = None
+deadline = time.monotonic() + 0.5
+while True:
+    try:
+        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        break
+    except OSError as e:
+        if e.errno == errno.ENXIO and time.monotonic() < deadline:
+            time.sleep(0.01)
+            continue
+        fd = None
+        break
+if fd is not None:
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    fcntl.fcntl(fd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+    if fd != 9:
+        os.dup2(fd, 9)
+        os.close(fd)
+    os.set_inheritable(9, True)
+    os.environ["SBX_STREAM_FD"] = "9"
+else:
+    os.environ.pop("SBX_STREAM_FD", None)
+    try:
+        os.unlink(fifo)
+    except OSError:
+        pass
+os.environ.pop("SBX_AGENT_TOKEN_HASH", None)
+os.execvp("chroot", ["chroot", root, *cmd])
+' "${RUN_DIR}/sbx-boot-stream.fifo" "$ROOT" "$@"
+  ) &
+  child=$!
+elif [ -p "${RUN_DIR}/sbx-boot-stream.fifo" ]; then
+  exec 9>"${RUN_DIR}/sbx-boot-stream.fifo"
+  export SBX_STREAM_FD=9
+  _sbx_stream_fd_open=1
+  (
+    if [ -f "${RUN_DIR}/sbx-claim-env.sh" ]; then
+      set -a
+      . "${RUN_DIR}/sbx-claim-env.sh"
+      set +a
+    fi
+    unset SBX_AGENT_TOKEN_HASH
+    exec chroot "$ROOT" "$@"
+  ) &
+  child=$!
+  exec 9>&-
+  unset SBX_STREAM_FD
+  _sbx_stream_fd_open=0
+else
+  (
+    if [ -f "${RUN_DIR}/sbx-claim-env.sh" ]; then
+      set -a
+      . "${RUN_DIR}/sbx-claim-env.sh"
+      set +a
+    fi
+    unset SBX_AGENT_TOKEN_HASH
+    exec chroot "$ROOT" "$@"
+  ) &
+  child=$!
+fi
 wait "$child"
 code=$?
 # A signal ends `wait` before the command has ended: what it writes on its way out is kept too.
@@ -1688,8 +1929,10 @@ done
 
 if [ -e "$READY" ] && [ ! -e "${RUN_DIR}/sbx-skip-exit" ] && [ -s "${NITRO_DIR}/snapshot-url" ] && [ -s "${NITRO_DIR}/exit-id" ]; then
   snap_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
-  if [ -n "$snap_url" ] && _sbx_http_health "${snap_url}/health"; then
+  snap_token=$(cat "${SNAPSHOT_DIR}/token" 2>/dev/null || true)
+  if [ -n "$snap_url" ] && _sbx_http_health "${snap_url}/health" "$snap_token"; then
     if [ -x "$ROOT/run/sbx/stop.sh" ] && [ ! -e "$ROOT/run/sbx/stopped" ]; then
+      unset SBX_AGENT_TOKEN_HASH
       timeout 60 chroot "$ROOT" /run/sbx/stop.sh >/dev/null 2>&1 || true
       rm -rf "$ROOT/run/sbx/"* 2>/dev/null || true
       [ "$disk_mode" != "ephemeral" ] && sync
@@ -1699,4 +1942,5 @@ if [ -e "$READY" ] && [ ! -e "${RUN_DIR}/sbx-skip-exit" ] && [ -s "${NITRO_DIR}/
   fi
 fi
 
+[ -n "${_sbx_agent_pid:-}" ] && kill -TERM "$_sbx_agent_pid" 2>/dev/null || true
 exit "$code"
