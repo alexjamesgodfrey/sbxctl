@@ -12,7 +12,10 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { repoUrl } from "../../core/host.ts"
+import { fileStep } from "../../core/image.ts"
 import type { Finding, GuestFile, ProfileContext, SandboxInfo, SandboxPlugin } from "../../core/plugin.ts"
+import lazyfsC from "../../providers/nitro/guest/lazyfs/sbx-lazyfs.c" with { type: "text" }
+import lazyfsH from "../../providers/nitro/guest/lazyfs/sbximg_format.h" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
 import postSetup from "./guest/post-setup.sh" with { type: "text" }
 import postUnshallow from "./guest/post-unshallow.sh" with { type: "text" }
@@ -61,6 +64,15 @@ export const base = (): SandboxPlugin => ({
         "RUN ln -sf /usr/bin/fdfind /usr/local/bin/fd && git config --system init.defaultBranch main && git config --system advice.detachedHead false",
       ],
     },
+    fileStep(
+      "lazyfs",
+      11,
+      [
+        { path: "/opt/sbx/sbximg_format.h", content: lazyfsH },
+        { path: "/opt/sbx/sbx-lazyfs.c", content: lazyfsC },
+      ],
+      ["RUN gcc -O2 -Wall -pthread -s -o /usr/local/bin/sbx-lazyfs /opt/sbx/sbx-lazyfs.c -ldl"],
+    ),
     {
       id: "node", order: 12,
       commands: ["RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && apt-get install -y -qq nodejs && rm -rf /var/lib/apt/lists/*"],

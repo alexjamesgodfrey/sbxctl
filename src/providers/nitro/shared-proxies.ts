@@ -29,7 +29,7 @@ import {
   type ProxyPodInfo,
   type ProxyRestartEvent,
 } from "./scheduler.ts"
-import { AGENT_NONCE_ANN, type NitroConfig, type NitroTransport, type SnapshotManifest } from "./types.ts"
+import { AGENT_NONCE_ANN, type NitroConfig, type NitroTransport, type SnapshotFormat, type SnapshotManifest } from "./types.ts"
 
 type KubeObject = Record<string, any>
 
@@ -104,12 +104,33 @@ export const readSvcIp = (svc: KubeObject | null): string | null => {
   return ip && ip !== "None" ? ip : null
 }
 
+export const inferSnapshotFormat = (part: { readonly dataKey: string; readonly format?: SnapshotFormat }): SnapshotFormat | undefined =>
+  part.format ?? (part.dataKey.endsWith(".sbximg") ? "sbximg" : undefined)
+
 export const buildRestoreParts = (restore?: SnapshotManifest) => {
   const isDelta = restore?.kind === "delta" && Boolean(restore.base)
-  const restoreBase = restore
+  const rawBase = restore
     ? isDelta
       ? restore.base!
-      : { id: restore.id, dataKey: restore.dataKey, compression: restore.compression, sizeBytes: restore.sizeBytes }
+      : {
+          id: restore.id,
+          dataKey: restore.dataKey,
+          compression: restore.compression,
+          sizeBytes: restore.sizeBytes,
+          ...(restore.format ? { format: restore.format } : {}),
+          ...(restore.tocSizeBytes ? { tocSizeBytes: restore.tocSizeBytes } : {}),
+        }
+    : undefined
+  const baseFmt = rawBase ? inferSnapshotFormat(rawBase) : undefined
+  const restoreBase = rawBase
+    ? {
+        id: rawBase.id,
+        dataKey: rawBase.dataKey,
+        compression: rawBase.compression,
+        sizeBytes: rawBase.sizeBytes,
+        ...(baseFmt === "sbximg" ? { format: baseFmt } : {}),
+        ...(rawBase.tocSizeBytes ? { tocSizeBytes: rawBase.tocSizeBytes } : {}),
+      }
     : undefined
   const restoreDelta =
     restore && isDelta
@@ -126,7 +147,11 @@ export const buildRestoreParts = (restore?: SnapshotManifest) => {
     : undefined
   const restoreJson = restoreBase
     ? JSON.stringify({
-        base: { compression: restoreBase.compression },
+        base: {
+          compression: restoreBase.compression,
+          ...(restoreBase.format === "sbximg" ? { format: "sbximg" } : {}),
+          ...(restoreBase.tocSizeBytes ? { tocSizeBytes: restoreBase.tocSizeBytes } : {}),
+        },
         ...(restoreDelta ? { delta: { compression: restoreDelta.compression } } : {}),
         ...(restoreDocker ? { docker: { compression: restoreDocker.compression } } : {}),
       })
@@ -179,6 +204,8 @@ export const buildSnapshotSessionPayload = (opts: {
             dataKey: restoreBase.dataKey,
             compression: restoreBase.compression,
             sizeBytes: restoreBase.sizeBytes,
+            ...(restoreBase.format === "sbximg" ? { format: restoreBase.format } : {}),
+            ...(restoreBase.tocSizeBytes ? { tocSizeBytes: restoreBase.tocSizeBytes } : {}),
           },
         }
       : {}),

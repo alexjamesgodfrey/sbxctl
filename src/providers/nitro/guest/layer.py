@@ -339,6 +339,7 @@ def plan_snapshot(
     *,
     upper_dir: str | None = None,
     docker_dir: str | None = None,
+    base_dir: str | None = None,
     rebase_delta_bytes: int = DEFAULT_REBASE_DELTA_BYTES,
     min_rebase_bytes: int = DEFAULT_MIN_REBASE_BYTES,
     rebase_ratio: float = DEFAULT_REBASE_RATIO,
@@ -384,9 +385,16 @@ def plan_snapshot(
     needs_merge = kind == "base" and has_base
     if kind == "base" and not needs_merge:
         # Audit C4: never discard an existing base/upper layer when restore-meta.json is stale/missing.
-        base_upper = os.path.join(disk, "base", "upper")
-        if os.path.isdir(base_upper) and measure_upper_bytes(base_upper) > 0:
-            needs_merge = True
+        base_upper = base_dir if base_dir else os.path.join(disk, "base", "upper")
+        if os.path.isdir(base_upper):
+            if base_dir and base_dir != os.path.join(disk, "base", "upper"):
+                try:
+                    with os.scandir(base_upper) as it:
+                        needs_merge = next(it, None) is not None
+                except OSError:
+                    needs_merge = False
+            elif measure_upper_bytes(base_upper) > 0:
+                needs_merge = True
 
     return {
         "kind": kind,
@@ -543,12 +551,14 @@ def merge_layers(
     dest: str,
     *,
     upper_dir: str | None = None,
+    base_dir: str | None = None,
     opaque_xattr: str = "trusted.overlay.opaque",
     whiteout_xattr: str = "",
 ) -> str:
-    """Merge disk/base/upper + upper_dir into dest/upper and return dest/upper."""
+    """Merge base_dir (default disk/base/upper) + upper_dir into dest/upper and return dest/upper."""
     eff_upper = upper_dir if upper_dir else os.path.join(_resolve_upper_parent(disk), "upper")
-    sources = [os.path.join(disk, "base", "upper"), eff_upper]
+    eff_base = base_dir if base_dir else os.path.join(disk, "base", "upper")
+    sources = [eff_base, eff_upper]
 
     out_upper = os.path.join(dest, "upper")
     os.makedirs(out_upper, exist_ok=True)
@@ -1767,8 +1777,6 @@ def _normalize_direct_layers(
             if phase not in ("sync", "async"):
                 raise ValueError(f"direct-restore layer {name!r} has invalid phase: {phase!r}")
             comp = str(entry.get("compression") or "zstd").strip()
-            if comp not in ("zstd", "gzip"):
-                raise ValueError(f"direct-restore layer {name!r} has unsupported compression: {comp!r}")
             cache_url = str(entry.get("cacheUrl") or "")
             s3_url = str(entry.get("s3Url") or "")
             warm_url = str(entry.get("cacheWarmUrl") or "")
@@ -1777,6 +1785,14 @@ def _normalize_direct_layers(
             peer_sig = str(entry.get("peerSig") or "")
             if not cache_url and not s3_url:
                 raise ValueError(f"direct-restore layer {name!r} missing cacheUrl and s3Url")
+            fmt = str(entry.get("format") or "").strip().lower()
+            if fmt not in ("tar", "sbximg"):
+                if any(u.split("?", 1)[0].endswith(".sbximg") for u in (cache_url, s3_url) if u):
+                    fmt = "sbximg"
+                else:
+                    fmt = "tar"
+            if fmt != "sbximg" and comp not in ("zstd", "gzip"):
+                raise ValueError(f"direct-restore layer {name!r} has unsupported compression: {comp!r}")
             raw_target = str(entry.get("targetDir") or "")
             if phase == "async":
                 target_dir = _resolve_target_dir(root or disk, raw_target)
@@ -1817,6 +1833,11 @@ def _normalize_direct_layers(
                     "peer_url": peer_url,
                     "peer_exp": peer_exp,
                     "peer_sig": peer_sig,
+                    "fallback_cache_url": str(entry.get("fallbackCacheUrl") or ""),
+                    "fallback_s3_url": str(entry.get("fallbackS3Url") or ""),
+                    "fallback_compression": str(entry.get("fallbackCompression") or "zstd"),
+                    "format": fmt,
+                    "toc_size_bytes": int(entry.get("tocSizeBytes") or 0),
                     "compression": comp,
                     "size_bytes": int(entry.get("sizeBytes") or 0),
                     "pull_through": bool(entry.get("pullThrough", pull_through or bool(peer_url))),
@@ -1834,6 +1855,12 @@ def _normalize_direct_layers(
         if not cache_url and not s3_url:
             continue
         comp = str(entry.get("compression") or "zstd").strip()
+        fmt = str(entry.get("format") or "").strip().lower()
+        if fmt not in ("tar", "sbximg"):
+            if any(u.split("?", 1)[0].endswith(".sbximg") for u in (cache_url, s3_url) if u):
+                fmt = "sbximg"
+            else:
+                fmt = "tar"
         if legacy_name == "base":
             target_dir = os.path.join(disk, "base")
             owned_dir = target_dir
@@ -1856,12 +1883,54 @@ def _normalize_direct_layers(
                 "peer_url": str(entry.get("peerUrl") or ""),
                 "peer_exp": str(entry.get("peerExp") or ""),
                 "peer_sig": str(entry.get("peerSig") or ""),
+                "fallback_cache_url": str(entry.get("fallbackCacheUrl") or ""),
+                "fallback_s3_url": str(entry.get("fallbackS3Url") or ""),
+                "fallback_compression": str(entry.get("fallbackCompression") or "zstd"),
+                "format": fmt,
+                "toc_size_bytes": int(entry.get("tocSizeBytes") or 0),
                 "compression": comp,
                 "size_bytes": int(entry.get("sizeBytes") or 0),
                 "pull_through": bool(entry.get("pullThrough", pull_through or bool(entry.get("peerUrl")))),
             }
         )
     return out
+
+
+def _load_sbximg():
+    import importlib.util
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sbximg.py")
+    spec = importlib.util.spec_from_file_location("sbximg", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"sbximg.py not found next to layer.py ({path})")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def unpack_sbximg_source(
+    source: str,
+    target_dir: str,
+    *,
+    fallback_url: str = "",
+    toc_hint_bytes: int = 0,
+    workers: int = 4,
+    timeout: float = 30.0,
+) -> dict[str, int]:
+    """Unpack an `.sbximg` file or URL (with optional fallback URL) into `target_dir`."""
+    mod = _load_sbximg()
+    hint = toc_hint_bytes if toc_hint_bytes > 0 else mod.DEFAULT_TOC_HINT_BYTES
+    os.makedirs(target_dir, exist_ok=True)
+    if os.path.isfile(source):
+        return mod.unpack_file(source, target_dir)
+    try:
+        return mod.unpack_url(source, target_dir, toc_hint_bytes=hint, workers=workers, timeout=timeout)
+    except Exception:
+        if not fallback_url or fallback_url == source:
+            raise
+        if os.path.isfile(fallback_url):
+            return mod.unpack_file(fallback_url, target_dir)
+        return mod.unpack_url(fallback_url, target_dir, toc_hint_bytes=hint, workers=workers, timeout=timeout)
 
 
 def _restore_direct_layer(
@@ -1874,6 +1943,8 @@ def _restore_direct_layer(
 ) -> None:
     name = str(layer["name"])
     comp = str(layer["compression"])
+    fmt = str(layer.get("format") or "tar")
+    toc_hint = int(layer.get("toc_size_bytes") or 0)
     target_dir = str(layer["target_dir"])
     owned_dir = str(layer["owned_dir"])
     cache_url = str(layer["cache_url"])
@@ -1882,6 +1953,9 @@ def _restore_direct_layer(
     peer_url = str(layer.get("peer_url") or "")
     peer_exp = str(layer.get("peer_exp") or "")
     peer_sig = str(layer.get("peer_sig") or "")
+    fb_cache_url = str(layer.get("fallback_cache_url") or "")
+    fb_s3_url = str(layer.get("fallback_s3_url") or "")
+    fb_comp = str(layer.get("fallback_compression") or "zstd")
     size_bytes = int(layer["size_bytes"])  # type: ignore[arg-type]
     pull_through = bool(layer["pull_through"])
     is_async = str(layer.get("phase") or "sync") == "async"
@@ -1902,6 +1976,65 @@ def _restore_direct_layer(
     else:
         os.makedirs(extract_dir, exist_ok=True)
 
+    if fmt == "sbximg":
+        if fb_cache_url or fb_s3_url:
+            if stage_dir:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            fb_layer = dict(layer)
+            fb_layer["format"] = "tar"
+            fb_layer["cache_url"] = fb_cache_url
+            fb_layer["s3_url"] = fb_s3_url
+            fb_layer["cache_warm_url"] = ""
+            fb_layer["peer_url"] = ""
+            fb_layer["compression"] = fb_comp
+            fb_layer["size_bytes"] = int(layer.get("fallback_size_bytes") or 0)
+            fb_layer["pull_through"] = False
+            _restore_direct_layer(
+                fb_layer,
+                range_threshold=range_threshold,
+                range_chunk=range_chunk,
+                range_workers=range_workers,
+                read_timeout=read_timeout,
+            )
+            return
+        unpack_dest = extract_dir if is_async else (os.path.join(target_dir, "upper") if name == "base" else target_dir)
+        primary = cache_url or s3_url
+        if cache_url and pull_through and (s3_url or peer_url):
+            primary = _build_pull_through_url(cache_url, s3_url, warm_url, peer_url, peer_exp, peer_sig)
+        t0 = time.monotonic()
+        try:
+            unpack_sbximg_source(
+                primary,
+                unpack_dest,
+                fallback_url=s3_url if primary != s3_url else "",
+                toc_hint_bytes=toc_hint,
+                workers=range_workers,
+                timeout=read_timeout,
+            )
+            if is_async:
+                root_dir = str(layer.get("root_dir") or "")
+                raw_target = str(layer.get("raw_target") or "/")
+                if not root_dir:
+                    raise RuntimeError("async sbximg restore missing root_dir")
+                merge_staged_into_root(stage_dir, root_dir, raw_target)
+        except Exception:
+            if clean_dir:
+                _clean_owned_dir(clean_dir)
+            raise
+        finally:
+            if stage_dir:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+        _timing(
+            phase="restore_part",
+            part=name,
+            mode="sbximg_unpack",
+            comp="zstd",
+            bytes=size_bytes,
+            chunks=1,
+            retries=0,
+            total_ms=int((time.monotonic() - t0) * 1000),
+        )
+        return
     t_total = time.monotonic()
 
     try:
@@ -2127,13 +2260,16 @@ def _proxy_upload_stream(
     initial_chunks: list[bytes],
     stdin_stream,
     timeout: float,
+    *,
+    snap_format: str = "tar",
 ) -> int:
     parsed = urllib.parse.urlsplit(base_url.rstrip("/"))
     scheme = parsed.scheme or "http"
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or (443 if scheme == "https" else 80)
     base_path = parsed.path.rstrip("/")
-    target = f"{base_path}/upload?id={urllib.parse.quote(snap_id)}&compression={compression}&part={part}"
+    fmt_q = f"&format={snap_format}" if snap_format == "sbximg" else ""
+    target = f"{base_path}/upload?id={urllib.parse.quote(snap_id)}&compression={compression}&part={part}{fmt_q}"
     total = 0
 
     conn = _open_conn(scheme, host, port, timeout)
@@ -2254,6 +2390,22 @@ def _record_local_key(local_keys_file: str, key: str) -> None:
         f.write(f"{key}\n")
 
 
+def _read_toc_size_from_meta(meta_path: str) -> int | None:
+    if not meta_path or not os.path.isfile(meta_path):
+        return None
+    try:
+        with open(meta_path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return None
+        val = data.get("tocFetchHintBytes") or data.get("tocCompBytes")
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    except Exception:
+        pass
+    return None
+
+
 def upload_stream(
     url: str,
     token_file: str,
@@ -2261,6 +2413,8 @@ def upload_stream(
     compression: str,
     part: str,
     *,
+    snap_format: str = "tar",
+    toc_meta_file: str = "",
     part_size_bytes: int = DEFAULT_PART_SIZE,
     workers: int = DEFAULT_UPLOAD_WORKERS,
     timeout: float = 60.0,
@@ -2279,13 +2433,14 @@ def upload_stream(
         raise RuntimeError("empty snapshot upload")
 
     q_id = urllib.parse.quote(snap_id)
+    fmt_q = f"&format={snap_format}" if snap_format == "sbximg" else ""
 
     # Fast path: write-through directly to node-local NVMe blob-cache (with async S3 flush by daemon).
     if not proxy_only and not sync_s3:
         loc_status, loc = _sidecar_json(
             "POST",
             url,
-            f"/presign/upload/local?id={q_id}&compression={compression}&part={part}",
+            f"/presign/upload/local?id={q_id}&compression={compression}&part={part}{fmt_q}",
             token,
             timeout=15.0,
         )
@@ -2336,12 +2491,16 @@ def upload_stream(
                     _abort_part_best_effort(url, token, snap_id, part)
                     raise _LocalRetryableUploadError(str(e)) from e
             if local_ok:
+                fin_body: dict[str, object] = {"sizeBytes": local_bytes, "localFlushed": True, "key": data_key}
+                toc_sz = _read_toc_size_from_meta(toc_meta_file)
+                if toc_sz:
+                    fin_body["tocSizeBytes"] = toc_sz
                 fin_status, fin = _sidecar_json(
                     "POST",
                     url,
                     f"/presign/upload/finish?id={q_id}&part={part}",
                     token,
-                    body_obj={"sizeBytes": local_bytes, "localFlushed": True, "key": data_key},
+                    body_obj=fin_body,
                     timeout=15.0,
                 )
                 if fin_status != 200:
@@ -2366,7 +2525,7 @@ def upload_stream(
     if len(first_chunk) <= part_size_bytes:
         total_bytes = len(first_chunk)
         if proxy_only:
-            _proxy_upload_stream(url, token, snap_id, compression, part, [first_chunk], None, timeout)
+            _proxy_upload_stream(url, token, snap_id, compression, part, [first_chunk], None, timeout, snap_format=snap_format)
             ms = int((time.monotonic() - t0) * 1000)
             _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=total_bytes, parts=1, retries=0, upload_ms=ms)
             return {"mode": "proxy", "sizeBytes": total_bytes, "parts": 1}
@@ -2374,12 +2533,12 @@ def upload_stream(
         status, init = _sidecar_json(
             "POST",
             url,
-            f"/presign/upload/init?id={q_id}&compression={compression}&part={part}&mode=single",
+            f"/presign/upload/init?id={q_id}&compression={compression}&part={part}&mode=single{fmt_q}",
             token,
             timeout=15.0,
         )
         if status == 404 and init.get("error") == "not found":
-            _proxy_upload_stream(url, token, snap_id, compression, part, [first_chunk], None, timeout)
+            _proxy_upload_stream(url, token, snap_id, compression, part, [first_chunk], None, timeout, snap_format=snap_format)
             ms = int((time.monotonic() - t0) * 1000)
             _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=total_bytes, parts=1, retries=0, upload_ms=ms)
             return {"mode": "proxy", "sizeBytes": total_bytes, "parts": 1}
@@ -2387,7 +2546,14 @@ def upload_stream(
             raise RuntimeError(f"POST /presign/upload/init returned HTTP {status}: {init}")
 
         s3_url = str(init["url"])
-        content_type = str(init.get("contentType") or ("application/zstd" if compression == "zstd" else "application/gzip"))
+        content_type = str(
+            init.get("contentType")
+            or (
+                "application/octet-stream"
+                if snap_format == "sbximg"
+                else ("application/zstd" if compression == "zstd" else "application/gzip")
+            )
+        )
         extra_headers = init.get("headers") if isinstance(init.get("headers"), dict) else None
 
         try:
@@ -2402,17 +2568,21 @@ def upload_stream(
             )
         except Exception:
             _abort_part_best_effort(url, token, snap_id, part)
-            _proxy_upload_stream(url, token, snap_id, compression, part, [first_chunk], None, timeout)
+            _proxy_upload_stream(url, token, snap_id, compression, part, [first_chunk], None, timeout, snap_format=snap_format)
             ms = int((time.monotonic() - t0) * 1000)
             _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=total_bytes, parts=1, retries=0, upload_ms=ms)
             return {"mode": "proxy", "sizeBytes": total_bytes, "parts": 1}
 
+        fin_body = {"sizeBytes": total_bytes}
+        toc_sz = _read_toc_size_from_meta(toc_meta_file)
+        if toc_sz:
+            fin_body["tocSizeBytes"] = toc_sz
         fin_status, fin = _sidecar_json(
             "POST",
             url,
             f"/presign/upload/finish?id={q_id}&part={part}",
             token,
-            body_obj={"sizeBytes": total_bytes},
+            body_obj=fin_body,
             timeout=15.0,
         )
         if fin_status != 200:
@@ -2437,7 +2607,7 @@ def upload_stream(
     part1 = first_chunk[:part_size_bytes]
     carry = bytearray(first_chunk[part_size_bytes:])
     if proxy_only:
-        total_bytes = _proxy_upload_stream(url, token, snap_id, compression, part, [part1, bytes(carry)], stream, timeout)
+        total_bytes = _proxy_upload_stream(url, token, snap_id, compression, part, [part1, bytes(carry)], stream, timeout, snap_format=snap_format)
         ms = int((time.monotonic() - t0) * 1000)
         _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=total_bytes, parts=0, retries=0, upload_ms=ms)
         return {"mode": "proxy", "sizeBytes": total_bytes, "parts": 0}
@@ -2445,12 +2615,12 @@ def upload_stream(
     status, init = _sidecar_json(
         "POST",
         url,
-        f"/presign/upload/init?id={q_id}&compression={compression}&part={part}&mode=multipart&parts=16",
+        f"/presign/upload/init?id={q_id}&compression={compression}&part={part}&mode=multipart&parts=16{fmt_q}",
         token,
         timeout=15.0,
     )
     if status == 404 and init.get("error") == "not found":
-        total_bytes = _proxy_upload_stream(url, token, snap_id, compression, part, [part1, bytes(carry)], stream, timeout)
+        total_bytes = _proxy_upload_stream(url, token, snap_id, compression, part, [part1, bytes(carry)], stream, timeout, snap_format=snap_format)
         ms = int((time.monotonic() - t0) * 1000)
         _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=total_bytes, parts=0, retries=0, upload_ms=ms)
         return {"mode": "proxy", "sizeBytes": total_bytes, "parts": 0}
@@ -2539,7 +2709,7 @@ def upload_stream(
         _abort_part_best_effort(url, token, snap_id, part)
         if carry:
             buffered.append(bytes(carry))
-        proxy_bytes = _proxy_upload_stream(url, token, snap_id, compression, part, buffered, stream, timeout)
+        proxy_bytes = _proxy_upload_stream(url, token, snap_id, compression, part, buffered, stream, timeout, snap_format=snap_format)
         ms = int((time.monotonic() - t0) * 1000)
         _timing(phase="upload_part", id=snap_id, part=part, mode="proxy", comp=compression, bytes=proxy_bytes, parts=0, retries=0, upload_ms=ms)
         return {"mode": "proxy", "sizeBytes": proxy_bytes, "parts": 0}
@@ -2615,12 +2785,16 @@ def upload_stream(
             _abort_part_best_effort(url, token, snap_id, part)
             raise
 
+    fin_mp_body: dict[str, object] = {"sizeBytes": total_bytes, "parts": uploaded_parts}
+    toc_sz_mp = _read_toc_size_from_meta(toc_meta_file)
+    if toc_sz_mp:
+        fin_mp_body["tocSizeBytes"] = toc_sz_mp
     fin_status, fin = _sidecar_json(
         "POST",
         url,
         f"/presign/upload/finish?id={q_id}&part={part}",
         token,
-        body_obj={"sizeBytes": total_bytes, "parts": uploaded_parts},
+        body_obj=fin_mp_body,
         timeout=15.0,
     )
     if fin_status != 200:
@@ -2657,6 +2831,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--meta", default="")
     p_plan.add_argument("--upper-dir", default="")
     p_plan.add_argument("--docker-dir", default="")
+    p_plan.add_argument("--base-dir", default="")
     p_plan.add_argument("--rebase-delta-bytes", type=int, default=DEFAULT_REBASE_DELTA_BYTES)
     p_plan.add_argument("--min-rebase-bytes", type=int, default=DEFAULT_MIN_REBASE_BYTES)
     p_plan.add_argument("--rebase-ratio", type=float, default=DEFAULT_REBASE_RATIO)
@@ -2666,8 +2841,26 @@ def main(argv: list[str] | None = None) -> int:
     p_merge.add_argument("--disk", required=True)
     p_merge.add_argument("--dest", required=True)
     p_merge.add_argument("--upper-dir", default="")
+    p_merge.add_argument("--base-dir", default="")
     p_merge.add_argument("--opaque-xattr", default="trusted.overlay.opaque")
     p_merge.add_argument("--whiteout-xattr", default="")
+
+    p_psbx = sub.add_parser("pack-sbximg")
+    p_psbx.add_argument("src_dir")
+    p_psbx.add_argument("-o", "--out", required=True)
+    p_psbx.add_argument("--meta-file", default="")
+    p_psbx.add_argument("--exclude-throwaway", action="store_true")
+    p_psbx.add_argument("--chunk-size", type=int, default=128 * 1024)
+    p_psbx.add_argument("--level", type=int, default=1)
+    p_psbx.add_argument("--workers", type=int, default=4)
+
+    p_usbx = sub.add_parser("unpack-sbximg")
+    p_usbx.add_argument("source")
+    p_usbx.add_argument("dest_dir")
+    p_usbx.add_argument("--fallback-url", default="")
+    p_usbx.add_argument("--toc-hint-bytes", type=int, default=0)
+    p_usbx.add_argument("--workers", type=int, default=4)
+    p_usbx.add_argument("--timeout", type=float, default=30.0)
 
     p_restore = sub.add_parser("restore")
     p_restore.add_argument("--url", required=True)
@@ -2715,6 +2908,8 @@ def main(argv: list[str] | None = None) -> int:
     p_upload.add_argument("--id", required=True)
     p_upload.add_argument("--compression", choices=("zstd", "gzip"), required=True)
     p_upload.add_argument("--part", choices=("upper", "docker"), default="upper")
+    p_upload.add_argument("--format", choices=("tar", "sbximg"), default="tar")
+    p_upload.add_argument("--toc-meta-file", default="")
     p_upload.add_argument("--part-size-bytes", type=int, default=DEFAULT_PART_SIZE)
     p_upload.add_argument("--workers", type=int, default=DEFAULT_UPLOAD_WORKERS)
     p_upload.add_argument("--timeout", type=float, default=60.0)
@@ -2738,6 +2933,7 @@ def main(argv: list[str] | None = None) -> int:
             args.meta or None,
             upper_dir=args.upper_dir or None,
             docker_dir=args.docker_dir or None,
+            base_dir=args.base_dir or None,
             rebase_delta_bytes=args.rebase_delta_bytes,
             min_rebase_bytes=args.min_rebase_bytes,
             rebase_ratio=args.rebase_ratio,
@@ -2748,6 +2944,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"SBX_NEEDS_MERGE={1 if res['needs_merge'] else 0}")
             print(f"SBX_DOCKER_MODE={shlex.quote(str(res['docker_mode']))}")
             print(f"SBX_DOCKER_DIGEST={shlex.quote(str(res['docker_digest']))}")
+            print(f"SBX_UPPER_BYTES={int(res['upper_bytes'])}")
         else:
             print(json.dumps(res))
         return 0
@@ -2757,9 +2954,49 @@ def main(argv: list[str] | None = None) -> int:
             args.disk,
             args.dest,
             upper_dir=args.upper_dir or None,
+            base_dir=args.base_dir or None,
             opaque_xattr=args.opaque_xattr,
             whiteout_xattr=args.whiteout_xattr,
         )
+        return 0
+
+    if args.cmd == "pack-sbximg":
+        mod = _load_sbximg()
+        if args.out == "-":
+            res = mod.pack_dir(
+                args.src_dir,
+                sys.stdout.buffer,
+                chunk_size=args.chunk_size,
+                level=args.level,
+                workers=args.workers,
+                exclude_throwaway=bool(args.exclude_throwaway),
+                meta_out=args.meta_file or None,
+            )
+            print(json.dumps(res, separators=(",", ":")), file=sys.stderr, flush=True)
+        else:
+            with open(args.out, "wb") as f:
+                res = mod.pack_dir(
+                    args.src_dir,
+                    f,
+                    chunk_size=args.chunk_size,
+                    level=args.level,
+                    workers=args.workers,
+                    exclude_throwaway=bool(args.exclude_throwaway),
+                    meta_out=args.meta_file or None,
+                )
+            print(json.dumps(res, separators=(",", ":")))
+        return 0
+
+    if args.cmd == "unpack-sbximg":
+        res = unpack_sbximg_source(
+            args.source,
+            args.dest_dir,
+            fallback_url=args.fallback_url,
+            toc_hint_bytes=args.toc_hint_bytes,
+            workers=args.workers,
+            timeout=args.timeout,
+        )
+        print(json.dumps(res, separators=(",", ":")))
         return 0
 
     if args.cmd == "restore":
@@ -2819,6 +3056,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.id,
                 args.compression,
                 args.part,
+                snap_format=args.format,
+                toc_meta_file=args.toc_meta_file,
                 part_size_bytes=args.part_size_bytes,
                 workers=args.workers,
                 timeout=args.timeout,

@@ -741,6 +741,7 @@ def stage_rollback_payload(payload: dict, stage_dir: str) -> tuple[dict[str, str
             ("exit-id", payload.get("exitId")),
             ("snapshot-url", payload.get("snapshotUrl")),
             ("restore-compression", payload.get("restoreCompression")),
+            ("snapshot-format", payload.get("snapshotFormat")),
             ("hosts", payload.get("hosts")),
             ("egress-ca.crt", payload.get("egressCaCrt")),
             ("egress-ca.hash", payload.get("egressCaHash")),
@@ -777,6 +778,14 @@ def stage_rollback_payload(payload: dict, stage_dir: str) -> tuple[dict[str, str
 def unpack_claim_payload(payload: dict, nitro_dir: str, snapshot_dir: str, run_dir: str) -> dict[str, str]:
     """Write claim files and unpack bundleB64 safely (used by /v1/claim and launch.sh --claim)."""
     os.makedirs(run_dir, exist_ok=True)
+    snap_fmt_raw = payload.get("snapshotFormat")
+    if snap_fmt_raw is None or snap_fmt_raw == "":
+        snap_fmt = "auto"
+    elif isinstance(snap_fmt_raw, str) and snap_fmt_raw in ("auto", "sbximg", "tar"):
+        snap_fmt = snap_fmt_raw
+    else:
+        raise ValueError(f"invalid snapshotFormat: {snap_fmt_raw!r}")
+
     nitro_fields = [
         ("disk-mode", str(payload.get("diskMode") or "ephemeral")),
         ("disk-gib", str(payload.get("diskGib") if payload.get("diskGib") is not None else 30)),
@@ -786,6 +795,7 @@ def unpack_claim_payload(payload: dict, nitro_dir: str, snapshot_dir: str, run_d
         ("snapshot-url", str(payload.get("snapshotUrl") or "")),
         ("exit-id", str(payload.get("exitId") or "")),
         ("restore-compression", str(payload.get("restoreCompression") or "")),
+        ("snapshot-format", snap_fmt),
         ("restore.json", str(payload.get("restoreJson") or "")),
         ("restore-meta.json", str(payload.get("restoreMetaJson") or "")),
         ("timeout-seconds", str(payload.get("timeoutSeconds") if payload.get("timeoutSeconds") is not None else 0)),

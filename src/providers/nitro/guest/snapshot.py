@@ -788,18 +788,25 @@ class SnapshotState:
 
         rb = cfg.get("restore_base")
         if isinstance(rb, dict) and rb.get("data_key"):
+            rb_key = str(rb["data_key"])
+            rb_fmt = str(rb.get("format") or ("sbximg" if rb_key.endswith(".sbximg") else "tar"))
             self.restore_base: dict | None = {
                 "id": str(rb.get("id") or cfg.get("restore_id") or ""),
-                "data_key": str(rb["data_key"]),
+                "data_key": rb_key,
                 "compression": str(rb.get("compression") or "zstd"),
                 "size_bytes": int(rb.get("size_bytes") or 0),
+                **({"format": "sbximg"} if rb_fmt == "sbximg" else {}),
+                **({"toc_size_bytes": int(rb.get("toc_size_bytes") or rb.get("tocSizeBytes") or 0)} if (rb.get("toc_size_bytes") or rb.get("tocSizeBytes")) else {}),
             }
         elif cfg.get("restore_key"):
+            rk = str(cfg["restore_key"])
+            rk_fmt = str(cfg.get("restore_format") or ("sbximg" if rk.endswith(".sbximg") else "tar"))
             self.restore_base = {
                 "id": str(cfg.get("restore_id") or ""),
-                "data_key": str(cfg["restore_key"]),
+                "data_key": rk,
                 "compression": str(cfg.get("restore_compression") or "zstd"),
                 "size_bytes": int(cfg.get("restore_size_bytes") or 0),
+                **({"format": "sbximg"} if rk_fmt == "sbximg" else {}),
             }
         else:
             self.restore_base = None
@@ -962,7 +969,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
             parsed = urllib.parse.urlsplit(self.path)
             return parsed.path, urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
 
-        def _resolve_restore_part(self, qs: dict[str, list[str]]) -> tuple[str, str, str, int] | None:
+        def _resolve_restore_part(self, qs: dict[str, list[str]]) -> tuple[str, str, str, int, str, int] | None:
             part = "docker" if (qs.get("docker") or [""])[0] == "1" else (qs.get("part") or ["base"])[0]
             if part == "docker":
                 if not state.restore_docker:
@@ -973,26 +980,34 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     str(state.restore_docker["key"]),
                     str(state.restore_docker.get("compression") or "zstd"),
                     int(state.restore_docker.get("size_bytes") or 0),
+                    "tar",
+                    0,
                 )
             if part == "delta":
                 if not state.restore_delta:
                     self._send_json(404, {"error": "no restore delta archive configured"})
                     return None
+                dk = str(state.restore_delta["data_key"])
                 return (
                     part,
-                    str(state.restore_delta["data_key"]),
+                    dk,
                     str(state.restore_delta.get("compression") or "zstd"),
                     int(state.restore_delta.get("size_bytes") or 0),
+                    str(state.restore_delta.get("format") or ("sbximg" if dk.endswith(".sbximg") else "tar")),
+                    int(state.restore_delta.get("toc_size_bytes") or 0),
                 )
             if part == "base":
                 if not state.restore_base:
                     self._send_json(404, {"error": "no restore snapshot configured"})
                     return None
+                dk = str(state.restore_base["data_key"])
                 return (
                     part,
-                    str(state.restore_base["data_key"]),
+                    dk,
                     str(state.restore_base.get("compression") or "zstd"),
                     int(state.restore_base.get("size_bytes") or 0),
+                    str(state.restore_base.get("format") or ("sbximg" if dk.endswith(".sbximg") else "tar")),
+                    int(state.restore_base.get("toc_size_bytes") or 0),
                 )
             self._send_json(400, {"error": "part must be base, delta, or docker"})
             return None
@@ -1035,7 +1050,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
             resolved = self._resolve_restore_part(qs)
             if resolved is None:
                 return
-            part, restore_key, restore_comp, size_bytes = resolved
+            part, restore_key, restore_comp, size_bytes, restore_fmt, toc_size_bytes = resolved
             head_ms = 0
             if size_bytes <= 0:
                 t_head = time.monotonic()
@@ -1061,6 +1076,10 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                 "sizeBytes": size_bytes,
                 "url": s3_url,
             }
+            if restore_fmt == "sbximg":
+                resp["format"] = "sbximg"
+                if toc_size_bytes > 0:
+                    resp["tocSizeBytes"] = toc_size_bytes
             cache_get = state.sign_cache_url("GET", restore_key, expires=PRESIGN_TTL_SECONDS)
             cache_warm = state.sign_cache_url("WARM", restore_key, expires=PRESIGN_TTL_SECONDS, origin_url=s3_url)
             if cache_get and cache_warm:
@@ -1073,7 +1092,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
             resolved = self._resolve_restore_part(qs)
             if resolved is None:
                 return
-            part, restore_key, restore_comp, size_bytes = resolved
+            part, restore_key, restore_comp, size_bytes, _restore_fmt, _toc_sz = resolved
             t0 = time.monotonic()
 
             if size_bytes > state.range_threshold:
@@ -1261,6 +1280,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
             snap_id = (qs.get("id") or [""])[0]
             compression = (qs.get("compression") or [""])[0]
             part = (qs.get("part") or ["upper"])[0]
+            fmt = (qs.get("format") or ["tar"])[0] or "tar"
             err = state.validate_id(snap_id)
             if err:
                 self.close_connection = True
@@ -1273,6 +1293,14 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
             if part not in ("upper", "docker"):
                 self.close_connection = True
                 self._send_json(400, {"error": "part must be upper or docker"})
+                return
+            if fmt not in ("tar", "sbximg"):
+                self.close_connection = True
+                self._send_json(400, {"error": "format must be tar or sbximg"})
+                return
+            if fmt == "sbximg" and part != "upper":
+                self.close_connection = True
+                self._send_json(400, {"error": "sbximg format is only supported for part=upper"})
                 return
 
             upload_key = (snap_id, part)
@@ -1290,8 +1318,12 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
 
             t0 = time.monotonic()
             ext = "zst" if compression == "zstd" else "gz"
-            data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
-            content_type = "application/zstd" if compression == "zstd" else "application/gzip"
+            if part == "upper" and fmt == "sbximg":
+                data_key = f"snapshots/{snap_id}.sbximg"
+                content_type = "application/octet-stream"
+            else:
+                data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
+                content_type = "application/zstd" if compression == "zstd" else "application/gzip"
             buf = bytearray()
             futures: list[tuple[int, Future[str]]] = []
             next_part_num = 0
@@ -1354,6 +1386,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                         "id": snap_id,
                         "part": part,
                         "compression": compression,
+                        "format": fmt,
                         "data_key": data_key,
                         "size_bytes": total_bytes,
                         "upload_id": upload_id,
@@ -1463,6 +1496,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
             compression = (qs.get("compression") or [""])[0]
             part = (qs.get("part") or ["upper"])[0]
             mode = (qs.get("mode") or ["single"])[0]
+            fmt = (qs.get("format") or ["tar"])[0] or "tar"
             if compression not in ("zstd", "gzip"):
                 self._send_json(400, {"error": "compression must be zstd or gzip"})
                 return
@@ -1471,6 +1505,12 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                 return
             if mode not in ("single", "multipart"):
                 self._send_json(400, {"error": "mode must be single or multipart"})
+                return
+            if fmt not in ("tar", "sbximg"):
+                self._send_json(400, {"error": "format must be tar or sbximg"})
+                return
+            if fmt == "sbximg" and part != "upper":
+                self._send_json(400, {"error": "sbximg format is only supported for part=upper"})
                 return
             try:
                 count = min(max(1, int((qs.get("parts") or ["16"])[0])), 64)
@@ -1491,8 +1531,12 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                 state.uploading.add(upload_key)
 
             ext = "zst" if compression == "zstd" else "gz"
-            data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
-            content_type = "application/zstd" if compression == "zstd" else "application/gzip"
+            if part == "upper" and fmt == "sbximg":
+                data_key = f"snapshots/{snap_id}.sbximg"
+                content_type = "application/octet-stream"
+            else:
+                data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
+                content_type = "application/zstd" if compression == "zstd" else "application/gzip"
             upload_id: str | None = None
             try:
                 resp: dict[str, object] = {
@@ -1523,6 +1567,7 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                         "part": part,
                         "mode": mode,
                         "compression": compression,
+                        "format": fmt,
                         "data_key": data_key,
                         "upload_id": upload_id,
                     }
@@ -1587,6 +1632,10 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
             if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes <= 0:
                 self._send_json(400, {"error": "sizeBytes must be a positive integer"})
                 return
+            toc_size_bytes = body.get("tocSizeBytes")
+            if toc_size_bytes is not None and (not isinstance(toc_size_bytes, int) or isinstance(toc_size_bytes, bool) or toc_size_bytes <= 0):
+                self._send_json(400, {"error": "tocSizeBytes must be a positive integer"})
+                return
 
             upload_key = (snap_id, part)
             with state.lock:
@@ -1629,14 +1678,29 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     "id": snap_id,
                     "part": part,
                     "compression": entry["compression"],
+                    "format": entry.get("format") or ("sbximg" if str(entry["data_key"]).endswith(".sbximg") else "tar"),
                     "data_key": entry["data_key"],
                     "size_bytes": size_bytes,
+                    **({"toc_size_bytes": toc_size_bytes} if toc_size_bytes is not None else {}),
                     "upload_id": entry.get("upload_id"),
                     "parts": parts,
                 }
             self._send_json(200, {"id": snap_id, "part": part, "sizeBytes": size_bytes})
 
         def _handle_commit(self, snap_id: str, qs: dict[str, list[str]]) -> None:
+            commit_toc_size = None
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            cl_raw = self.headers.get("Content-Length")
+            if "chunked" in te or (cl_raw is not None and cl_raw.strip() not in ("", "0")):
+                try:
+                    cbody = self._read_json_body()
+                except Exception as e:
+                    self._send_json(400, {"error": str(e)})
+                    return
+                commit_toc_size = cbody.get("tocSizeBytes")
+                if commit_toc_size is not None and (not isinstance(commit_toc_size, int) or isinstance(commit_toc_size, bool) or commit_toc_size <= 0):
+                    self._send_json(400, {"error": "tocSizeBytes must be a positive integer"})
+                    return
             is_exit = (qs.get("exit") or [""])[0] == "1"
             kind = (qs.get("kind") or ["base"])[0]
             docker_mode_raw = (qs.get("docker") or [""])[0]
@@ -1690,6 +1754,8 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
 
                 now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 upper_size = int(upper_entry["size_bytes"])
+                upper_fmt = str(upper_entry.get("format") or ("sbximg" if str(upper_entry["data_key"]).endswith(".sbximg") else "tar"))
+                upper_toc_sz = int(upper_entry.get("toc_size_bytes") or commit_toc_size or 0)
                 manifest: dict[str, object] = {
                     "version": 2,
                     "kind": kind,
@@ -1702,15 +1768,26 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                     "sandbox": state.cfg["sandbox"],
                     "createdAt": now,
                 }
+                if upper_fmt == "sbximg":
+                    manifest["format"] = "sbximg"
+                    if upper_toc_sz > 0:
+                        manifest["tocSizeBytes"] = upper_toc_sz
                 base_id = ""
                 if kind == "delta" and state.restore_base is not None:
                     base_id = str(state.restore_base["id"])
-                    manifest["base"] = {
+                    base_ref: dict[str, object] = {
                         "id": base_id,
                         "dataKey": state.restore_base["data_key"],
                         "compression": state.restore_base["compression"],
                         "sizeBytes": int(state.restore_base.get("size_bytes") or 0),
                     }
+                    rb_fmt = str(state.restore_base.get("format") or ("sbximg" if str(state.restore_base["data_key"]).endswith(".sbximg") else "tar"))
+                    if rb_fmt == "sbximg":
+                        base_ref["format"] = "sbximg"
+                        rb_toc = int(state.restore_base.get("toc_size_bytes") or 0)
+                        if rb_toc > 0:
+                            base_ref["tocSizeBytes"] = rb_toc
+                    manifest["base"] = base_ref
 
                 docker_owner = ""
                 if docker_mode == "new" and docker_entry is not None:
@@ -1770,7 +1847,11 @@ def make_handler(state: SnapshotState) -> type[BaseHTTPRequestHandler]:
                 warm_ms = int((time.monotonic() - t_warm) * 1000)
                 cache_warm_state = "ok" if "ok" in warm_results else ("err" if "err" in warm_results else "skip")
 
-                res = {"snapshot": full_id, "sizeBytes": upper_size, "kind": kind}
+                res: dict[str, object] = {"snapshot": full_id, "sizeBytes": upper_size, "kind": kind, "dataKey": upper_entry["data_key"]}
+                if upper_fmt == "sbximg":
+                    res["format"] = "sbximg"
+                    if upper_toc_sz > 0:
+                        res["tocSizeBytes"] = upper_toc_sz
                 with state.lock:
                     state.committed[snap_id] = res
                 commit_ms = int((time.monotonic() - t_commit) * 1000)

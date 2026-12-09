@@ -906,12 +906,25 @@ def _normalize_restore_layer(raw: object) -> dict | None:
     data_key = raw.get("dataKey") or raw.get("data_key")
     if not isinstance(data_key, str) or not data_key.strip():
         return None
-    return {
+    dk = data_key.strip()
+    fmt = raw.get("format")
+    fmt_str = str(fmt).strip() if isinstance(fmt, str) and fmt.strip() else ("sbximg" if dk.endswith(".sbximg") else "tar")
+    toc_raw = raw.get("tocSizeBytes") if raw.get("tocSizeBytes") is not None else raw.get("toc_size_bytes")
+    try:
+        toc_sz = int(toc_raw) if toc_raw is not None else 0
+    except (TypeError, ValueError):
+        toc_sz = 0
+    out: dict = {
         "id": str(raw.get("id") or ""),
-        "data_key": data_key.strip(),
+        "data_key": dk,
         "compression": str(raw.get("compression") or "zstd"),
         "size_bytes": int(raw.get("sizeBytes") if raw.get("sizeBytes") is not None else (raw.get("size_bytes") or 0)),
     }
+    if fmt_str == "sbximg":
+        out["format"] = "sbximg"
+    if toc_sz > 0:
+        out["toc_size_bytes"] = toc_sz
+    return out
 
 
 def _normalize_restore_docker(raw: object) -> dict | None:
@@ -2122,7 +2135,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
 
         def _resolve_restore_part(
             self, sess: TenantSession, qs: dict[str, list[str]]
-        ) -> tuple[str, str, str, int] | None:
+        ) -> tuple[str, str, str, int, str, int] | None:
             part = "docker" if (qs.get("docker") or [""])[0] == "1" else (qs.get("part") or ["base"])[0]
             if part == "docker":
                 if not sess.restore_docker:
@@ -2133,26 +2146,36 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     str(sess.restore_docker["key"]),
                     str(sess.restore_docker.get("compression") or "zstd"),
                     int(sess.restore_docker.get("size_bytes") or 0),
+                    "tar",
+                    0,
                 )
             if part == "delta":
                 if not sess.restore_delta:
                     self._send_json(404, {"error": "no restore delta archive configured"})
                     return None
+                dk = str(sess.restore_delta["data_key"])
+                fmt = str(sess.restore_delta.get("format") or ("sbximg" if dk.endswith(".sbximg") else "tar"))
                 return (
                     part,
-                    str(sess.restore_delta["data_key"]),
+                    dk,
                     str(sess.restore_delta.get("compression") or "zstd"),
                     int(sess.restore_delta.get("size_bytes") or 0),
+                    fmt,
+                    int(sess.restore_delta.get("toc_size_bytes") or 0),
                 )
             if part == "base":
                 if not sess.restore_base:
                     self._send_json(404, {"error": "no restore snapshot configured"})
                     return None
+                dk = str(sess.restore_base["data_key"])
+                fmt = str(sess.restore_base.get("format") or ("sbximg" if dk.endswith(".sbximg") else "tar"))
                 return (
                     part,
-                    str(sess.restore_base["data_key"]),
+                    dk,
                     str(sess.restore_base.get("compression") or "zstd"),
                     int(sess.restore_base.get("size_bytes") or 0),
+                    fmt,
+                    int(sess.restore_base.get("toc_size_bytes") or 0),
                 )
             self._send_json(400, {"error": "part must be base, delta, or docker"})
             return None
@@ -2224,7 +2247,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             resolved = self._resolve_restore_part(sess, qs)
             if resolved is None:
                 return
-            part, restore_key, restore_comp, size_bytes = resolved
+            part, restore_key, restore_comp, size_bytes, restore_fmt, toc_size_bytes = resolved
             if size_bytes <= 0:
                 try:
                     headed = sess.s3.head_object(restore_key)
@@ -2247,6 +2270,10 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 "sizeBytes": size_bytes,
                 "url": s3_url,
             }
+            if restore_fmt == "sbximg":
+                resp["format"] = "sbximg"
+                if toc_size_bytes > 0:
+                    resp["tocSizeBytes"] = toc_size_bytes
             cache_get = daemon.sign_cache_url("GET", restore_key, expires=PRESIGN_TTL_SECONDS)
             cache_warm = daemon.sign_cache_url("WARM", restore_key, expires=PRESIGN_TTL_SECONDS, origin_url=s3_url)
             if cache_get and cache_warm:
@@ -2258,7 +2285,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             resolved = self._resolve_restore_part(sess, qs)
             if resolved is None:
                 return
-            _part, restore_key, restore_comp, size_bytes = resolved
+            _part, restore_key, restore_comp, size_bytes, _restore_fmt, _toc_sz = resolved
 
             if size_bytes > daemon.range_threshold:
                 chunk_size = max(1, daemon.range_chunk)
@@ -2381,6 +2408,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             snap_id = (qs.get("id") or [""])[0]
             compression = (qs.get("compression") or [""])[0]
             part = (qs.get("part") or ["upper"])[0]
+            fmt = (qs.get("format") or ["tar"])[0] or "tar"
             err = sess.validate_id(snap_id)
             if err:
                 self.close_connection = True
@@ -2393,6 +2421,14 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             if part not in ("upper", "docker"):
                 self.close_connection = True
                 self._send_json(400, {"error": "part must be upper or docker"})
+                return
+            if fmt not in ("tar", "sbximg"):
+                self.close_connection = True
+                self._send_json(400, {"error": "format must be tar or sbximg"})
+                return
+            if fmt == "sbximg" and part != "upper":
+                self.close_connection = True
+                self._send_json(400, {"error": "sbximg format is only supported for part=upper"})
                 return
 
             upload_key = (snap_id, part)
@@ -2415,8 +2451,12 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 sess.upload_aborts[upload_key] = abort_ev
 
             ext = "zst" if compression == "zstd" else "gz"
-            data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
-            content_type = "application/zstd" if compression == "zstd" else "application/gzip"
+            if part == "upper" and fmt == "sbximg":
+                data_key = f"snapshots/{snap_id}.sbximg"
+                content_type = "application/octet-stream"
+            else:
+                data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
+                content_type = "application/zstd" if compression == "zstd" else "application/gzip"
             buf = bytearray()
             futures: list[tuple[int, Future[str]]] = []
             next_part_num = 0
@@ -2494,6 +2534,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                         "id": snap_id,
                         "part": part,
                         "compression": compression,
+                        "format": fmt,
                         "data_key": data_key,
                         "size_bytes": total_bytes,
                         "upload_id": upload_id,
@@ -2637,6 +2678,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             snap_id = (qs.get("id") or [""])[0] or str(body.get("id") or body.get("snap_id") or body.get("snapId") or "")
             compression = (qs.get("compression") or [""])[0] or str(body.get("compression") or "zstd")
             part = (qs.get("part") or [""])[0] or str(body.get("part") or "upper")
+            fmt = (qs.get("format") or [""])[0] or str(body.get("format") or "tar")
             err = sess.validate_id(snap_id)
             if err:
                 self._send_json(err[0], {"error": err[1]})
@@ -2646,6 +2688,12 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 return
             if part not in ("upper", "docker"):
                 self._send_json(400, {"error": "part must be upper or docker"})
+                return
+            if fmt not in ("tar", "sbximg"):
+                self._send_json(400, {"error": "format must be tar or sbximg"})
+                return
+            if fmt == "sbximg" and part != "upper":
+                self._send_json(400, {"error": "sbximg format is only supported for part=upper"})
                 return
 
             upload_key = (snap_id, part)
@@ -2672,8 +2720,12 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(409, {"error": "snapshot id already exists"})
                     return
                 ext = "zst" if compression == "zstd" else "gz"
-                data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
-                content_type = "application/zstd" if compression == "zstd" else "application/gzip"
+                if part == "upper" and fmt == "sbximg":
+                    data_key = f"snapshots/{snap_id}.sbximg"
+                    content_type = "application/octet-stream"
+                else:
+                    data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
+                    content_type = "application/zstd" if compression == "zstd" else "application/gzip"
                 cache_put_url = daemon.sign_cache_route(
                     "blobs",
                     "PUT:pending_s3",
@@ -2690,6 +2742,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     "part": part,
                     "mode": "local-write-through",
                     "compression": compression,
+                    "format": fmt,
                     "data_key": data_key,
                     "content_type": content_type,
                     "upload_id": None,
@@ -2710,6 +2763,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             compression = (qs.get("compression") or [""])[0]
             part = (qs.get("part") or ["upper"])[0]
             mode = (qs.get("mode") or ["single"])[0]
+            fmt = (qs.get("format") or ["tar"])[0] or "tar"
             if compression not in ("zstd", "gzip"):
                 self._send_json(400, {"error": "compression must be zstd or gzip"})
                 return
@@ -2718,6 +2772,12 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 return
             if mode not in ("single", "multipart"):
                 self._send_json(400, {"error": "mode must be single or multipart"})
+                return
+            if fmt not in ("tar", "sbximg"):
+                self._send_json(400, {"error": "format must be tar or sbximg"})
+                return
+            if fmt == "sbximg" and part != "upper":
+                self._send_json(400, {"error": "sbximg format is only supported for part=upper"})
                 return
             try:
                 count = min(max(1, int((qs.get("parts") or ["16"])[0])), 64)
@@ -2741,8 +2801,12 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 sess.uploading.add(upload_key)
 
             ext = "zst" if compression == "zstd" else "gz"
-            data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
-            content_type = "application/zstd" if compression == "zstd" else "application/gzip"
+            if part == "upper" and fmt == "sbximg":
+                data_key = f"snapshots/{snap_id}.sbximg"
+                content_type = "application/octet-stream"
+            else:
+                data_key = f"snapshots/{snap_id}.tar.{ext}" if part == "upper" else f"snapshots/{snap_id}.docker.tar.{ext}"
+                content_type = "application/zstd" if compression == "zstd" else "application/gzip"
             upload_id: str | None = None
             try:
                 _check_s3_snap_available(sess, data_key, snap_id)
@@ -2782,6 +2846,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                         "part": part,
                         "mode": mode,
                         "compression": compression,
+                        "format": fmt,
                         "data_key": data_key,
                         "upload_id": upload_id,
                     }
@@ -2864,6 +2929,10 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes <= 0:
                 self._send_json(400, {"error": "sizeBytes must be a positive integer"})
                 return
+            toc_size_bytes = body.get("tocSizeBytes")
+            if toc_size_bytes is not None and (not isinstance(toc_size_bytes, int) or isinstance(toc_size_bytes, bool) or toc_size_bytes <= 0):
+                self._send_json(400, {"error": "tocSizeBytes must be a positive integer"})
+                return
             upload_key = (snap_id, part)
             with sess.lock:
                 if sess.evicted:
@@ -2945,8 +3014,10 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     "id": snap_id,
                     "part": part,
                     "compression": entry["compression"],
+                    "format": entry.get("format") or ("sbximg" if str(entry["data_key"]).endswith(".sbximg") else "tar"),
                     "data_key": entry["data_key"],
                     "size_bytes": size_bytes,
+                    **({"toc_size_bytes": toc_size_bytes} if toc_size_bytes is not None else {}),
                     "upload_id": entry.get("upload_id"),
                     "parts": parts,
                     "verified_by_proxy": False,
@@ -2994,13 +3065,18 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
             is_exit: bool,
         ) -> None:
             allowed_local_keys = {
-                f"snapshots/{snap_id}.tar.zst": ("upper", "zstd"),
-                f"snapshots/{snap_id}.tar.gz": ("upper", "gzip"),
-                f"snapshots/{snap_id}.docker.tar.zst": ("docker", "zstd"),
-                f"snapshots/{snap_id}.docker.tar.gz": ("docker", "gzip"),
+                f"snapshots/{snap_id}.tar.zst": ("upper", "zstd", "tar"),
+                f"snapshots/{snap_id}.tar.gz": ("upper", "gzip", "tar"),
+                f"snapshots/{snap_id}.sbximg": ("upper", "zstd", "sbximg"),
+                f"snapshots/{snap_id}.docker.tar.zst": ("docker", "zstd", "tar"),
+                f"snapshots/{snap_id}.docker.tar.gz": ("docker", "gzip", "tar"),
             }
+            commit_toc_size = body.get("tocSizeBytes")
+            if commit_toc_size is not None and (not isinstance(commit_toc_size, int) or isinstance(commit_toc_size, bool) or commit_toc_size <= 0):
+                self._send_json(400, {"error": "tocSizeBytes must be a positive integer"})
+                return
             raw_local_keys = body.get("localFlushedKeys")
-            explicit_local: dict[str, tuple[str, str]] = {}
+            explicit_local: dict[str, tuple[str, str, str]] = {}
             if raw_local_keys is not None:
                 if not isinstance(raw_local_keys, list):
                     self._send_json(400, {"error": "localFlushedKeys must be a list"})
@@ -3014,13 +3090,13 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     if mapped is None:
                         self._send_json(403, {"error": f"localFlushedKeys key does not belong to snapshot {snap_id}: {k}"})
                         return
-                    part_name, comp_name = mapped
+                    part_name, comp_name, fmt_name = mapped
                     if part_name in explicit_local and explicit_local[part_name][0] != k:
                         self._send_json(400, {"error": f"duplicate localFlushedKeys for part {part_name}"})
                         return
-                    explicit_local[part_name] = (k, comp_name)
+                    explicit_local[part_name] = (k, comp_name, fmt_name)
 
-            keys_to_head: dict[str, tuple[str, str]] = dict(explicit_local)
+            keys_to_head: dict[str, tuple[str, str, str]] = dict(explicit_local)
             with sess.lock:
                 if sess.evicted:
                     self._send_json(410, {"error": "Session Unknown"})
@@ -3034,14 +3110,16 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 existing_pending = sess.pending.get(snap_id) or {}
                 for p_name, p_entry in existing_pending.items():
                     if p_entry.get("local_flushed"):
-                        keys_to_head.setdefault(p_name, (str(p_entry["data_key"]), str(p_entry["compression"])))
+                        dk_p = str(p_entry["data_key"])
+                        fmt_p = str(p_entry.get("format") or ("sbximg" if dk_p.endswith(".sbximg") else "tar"))
+                        keys_to_head.setdefault(p_name, (dk_p, str(p_entry["compression"]), fmt_p))
 
             if keys_to_head and (not daemon.cache_url or not daemon.cache_key):
                 self._send_json(501, {"error": "local write-through cache not configured"})
                 return
 
-            verified_local: dict[str, tuple[str, str, int]] = {}
-            for p_name, (dkey, comp_name) in keys_to_head.items():
+            verified_local: dict[str, tuple[str, str, str, int]] = {}
+            for p_name, (dkey, comp_name, fmt_name) in keys_to_head.items():
                 ok_head, cl_val, pinned = daemon.head_cache_blob(dkey, timeout=5.0)
                 if not ok_head or cl_val is None or cl_val <= 0:
                     self._send_json(404, {"error": f"local blob not found in cache: {dkey}"})
@@ -3050,7 +3128,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     if not daemon.pin_cache_blob(dkey, kind="pending_s3", timeout=5.0):
                         self._send_json(507, {"error": f"could not pin local blob pending_s3: {dkey}"})
                         return
-                verified_local[p_name] = (dkey, comp_name, cl_val)
+                verified_local[p_name] = (dkey, comp_name, fmt_name, cl_val)
 
             with sess.lock:
                 if sess.evicted:
@@ -3063,13 +3141,15 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(409, {"error": "snapshot already committed"})
                     return
                 parts_map = dict(sess.pending.get(snap_id) or {})
-                for p_name, (dkey, comp_name, cl_val) in verified_local.items():
+                for p_name, (dkey, comp_name, fmt_name, cl_val) in verified_local.items():
                     existing = parts_map.get(p_name)
                     if existing is not None:
                         if existing["data_key"] != dkey:
                             self._send_json(400, {"error": f"localFlushedKeys mismatch for part {p_name}"})
                             return
                         existing["local_flushed"] = True
+                        if "format" not in existing:
+                            existing["format"] = fmt_name
                         if int(existing.get("size_bytes") or 0) <= 0:
                             existing["size_bytes"] = cl_val
                     else:
@@ -3077,6 +3157,7 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                             "id": snap_id,
                             "part": p_name,
                             "compression": comp_name,
+                            "format": fmt_name,
                             "data_key": dkey,
                             "size_bytes": cl_val,
                             "upload_id": None,
@@ -3090,6 +3171,8 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                 if "upper" not in parts_map:
                     self._send_json(404, {"error": "no pending upload for id"})
                     return
+                if commit_toc_size is not None and not parts_map["upper"].get("toc_size_bytes"):
+                    parts_map["upper"]["toc_size_bytes"] = commit_toc_size
                 docker_mode = docker_mode_raw or ("new" if "docker" in parts_map else "none")
                 if docker_mode == "new" and "docker" not in parts_map:
                     self._send_json(400, {"error": "docker=new requires a pending docker upload"})
@@ -3147,6 +3230,8 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
 
                 now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 upper_size = int(upper_entry["size_bytes"])
+                upper_fmt = str(upper_entry.get("format") or ("sbximg" if str(upper_entry["data_key"]).endswith(".sbximg") else "tar"))
+                upper_toc_sz = int(upper_entry.get("toc_size_bytes") or 0)
                 manifest: dict[str, object] = {
                     "version": 2,
                     "kind": kind,
@@ -3159,17 +3244,28 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     "sandbox": sess.sandbox,
                     "createdAt": now,
                 }
+                if upper_fmt == "sbximg":
+                    manifest["format"] = "sbximg"
+                    if upper_toc_sz > 0:
+                        manifest["tocSizeBytes"] = upper_toc_sz
                 if daemon.node_name:
                     manifest["cacheNode"] = daemon.node_name
                 base_id = ""
                 if kind == "delta" and sess.restore_base is not None:
                     base_id = str(sess.restore_base["id"])
-                    manifest["base"] = {
+                    base_ref: dict[str, object] = {
                         "id": base_id,
                         "dataKey": sess.restore_base["data_key"],
                         "compression": sess.restore_base["compression"],
                         "sizeBytes": int(sess.restore_base.get("size_bytes") or 0),
                     }
+                    rb_fmt = str(sess.restore_base.get("format") or ("sbximg" if str(sess.restore_base["data_key"]).endswith(".sbximg") else "tar"))
+                    if rb_fmt == "sbximg":
+                        base_ref["format"] = "sbximg"
+                        rb_toc = int(sess.restore_base.get("toc_size_bytes") or 0)
+                        if rb_toc > 0:
+                            base_ref["tocSizeBytes"] = rb_toc
+                    manifest["base"] = base_ref
 
                 docker_owner = ""
                 if docker_mode == "new" and docker_entry is not None:
@@ -3196,7 +3292,11 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                         "bucket": sess.bucket,
                         "region": sess.region,
                         "key": str(entry["data_key"]),
-                        "contentType": "application/zstd" if entry["compression"] == "zstd" else "application/gzip",
+                        "contentType": (
+                            "application/octet-stream"
+                            if entry.get("format") == "sbximg" or str(entry["data_key"]).endswith(".sbximg")
+                            else ("application/zstd" if entry["compression"] == "zstd" else "application/gzip")
+                        ),
                         "sizeBytes": int(entry["size_bytes"]),
                     }
                     for entry in uncompleted
@@ -3243,6 +3343,10 @@ def make_sandbox_handler(daemon: DaemonState) -> type[BaseHTTPRequestHandler]:
                     "kind": kind,
                     "dataKey": upper_entry["data_key"],
                 }
+                if upper_fmt == "sbximg":
+                    res["format"] = "sbximg"
+                    if upper_toc_sz > 0:
+                        res["tocSizeBytes"] = upper_toc_sz
                 if "base" in manifest and isinstance(manifest["base"], dict):
                     res["base"] = {
                         "id": manifest["base"]["id"],

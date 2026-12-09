@@ -22,6 +22,9 @@ RUN_DIR="${SBX_RUN_DIR:-/run}"
 NITRO_DIR="${SBX_NITRO_DIR:-${RUN_DIR}/sbx-nitro}"
 RUNTIME_DIR="${SBX_RUNTIME_DIR:-/run/sbx-runtime}"
 SNAPSHOT_DIR="${SBX_SNAPSHOT_DIR:-${RUN_DIR}/sbx-snapshot}"
+LAZY_BASE_DIR="${SBX_LAZY_BASE_DIR:-/sbx-base-lazy}"
+LAZY_OVERLAY_PREFIX="${SBX_LAZY_OVERLAY_PREFIX:-/sbx-overlay-lazy}"
+LAZYFS_PIDS_FILE="${RUN_DIR}/sbx-lazyfs.pids"
 # In the pod's own /run, which is not the sandbox's (never bind-mounted into $ROOT).
 READY="${RUN_DIR}/sbx-root-ready"
 FAILED="${RUN_DIR}/sbx-root-failed"
@@ -859,9 +862,9 @@ def id_from_url(u):
     qs = urllib.parse.parse_qs(parsed.query)
     key = (qs.get("key") or [""])[0]
     if key:
-        m = re.search(r"(?:^|/)([^/]+?)\.tar(?:\.[A-Za-z0-9]+)?$", key)
+        m = re.search(r"(?:^|/)([^/]+?)(?:\.tar(?:\.[A-Za-z0-9]+)?|\.sbximg)$", key)
         return m.group(1) if m else key
-    m = re.search(r"/([^/]+?)\.tar(?:\.[A-Za-z0-9]+)?$", parsed.path)
+    m = re.search(r"/([^/]+?)(?:\.tar(?:\.[A-Za-z0-9]+)?|\.sbximg)$", parsed.path)
     return m.group(1) if m else ""
 
 d = load(direct_p)
@@ -895,7 +898,7 @@ _sbx_record_base_id() {
   bid=$(_sbx_extract_base_id "${1:-}" "${2:-}" "${3:-}")
   if [ -n "$bid" ]; then
     printf '%s\n' "$bid" > "$DISK/.base-id" 2>/dev/null || true
-  elif [ ! -d "$DISK/base/upper" ]; then
+  elif [ ! -d "$DISK/base/upper" ] && [ ! -s "${RUN_DIR}/sbx-base-lazy-mount" ]; then
     rm -f "$DISK/.base-id" 2>/dev/null || true
   fi
 }
@@ -1030,6 +1033,31 @@ _sbx_upload_part_archive() {
   return 0
 }
 
+_sbx_upload_part_sbximg() {
+  local layer_py="$1" url="$2" snap_id="$3" src_upper="$4" local_keys_file="$5" toc_meta_file="$6" is_live="${7:-0}"
+  local -a lpy_local_args=()
+  [ -n "$local_keys_file" ] && lpy_local_args=(--local-keys-file "$local_keys_file")
+  local -a toc_args=()
+  [ -n "$toc_meta_file" ] && toc_args=(--toc-meta-file "$toc_meta_file")
+
+  _sbx_run_bg "$is_live" python3 "$layer_py" pack-sbximg "$src_upper" --exclude-throwaway --meta-file "$toc_meta_file" -o - \
+    | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format sbximg "${toc_args[@]}" "${lpy_local_args[@]}"
+  local rc=("${PIPESTATUS[@]}")
+  local pack_rc="${rc[0]:-1}" put_rc="${rc[1]:-1}"
+  if [ "$put_rc" -eq 75 ]; then
+    echo "sbx: local blob-cache write-through rejected large sbximg stream (code=75); retrying sync S3" >&2
+    _sbx_run_bg "$is_live" python3 "$layer_py" pack-sbximg "$src_upper" --exclude-throwaway --meta-file "$toc_meta_file" -o - \
+      | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format sbximg "${toc_args[@]}" --sync-s3
+    rc=("${PIPESTATUS[@]}")
+    pack_rc="${rc[0]:-1}"; put_rc="${rc[1]:-1}"
+  fi
+  if [ "$pack_rc" -ne 0 ] || [ "$put_rc" -ne 0 ]; then
+    echo "sbx: snapshot sbximg upload failed (pack=$pack_rc upload=$put_rc)" >&2
+    return 1
+  fi
+  return 0
+}
+
 _sbx_upload_snapshot() {
   local snap_id="$1" is_exit="${2:-0}" stop_first_flag="${3:-0}"
   local is_live=0
@@ -1132,10 +1160,17 @@ _sbx_upload_snapshot() {
     fi
   fi
 
-  local SBX_KIND="" SBX_REBASE_REASON="" SBX_NEEDS_MERGE=0 SBX_DOCKER_MODE="" SBX_DOCKER_DIGEST=""
+  local eff_base_dir="$DISK/base/upper"
+  if [ -s "${RUN_DIR}/sbx-base-lazy-mount" ]; then
+    local lazy_base_mnt
+    lazy_base_mnt=$(cat "${RUN_DIR}/sbx-base-lazy-mount" 2>/dev/null || true)
+    [ -n "$lazy_base_mnt" ] && eff_base_dir="$lazy_base_mnt"
+  fi
+
+  local SBX_KIND="" SBX_REBASE_REASON="" SBX_NEEDS_MERGE=0 SBX_DOCKER_MODE="" SBX_DOCKER_DIGEST="" SBX_UPPER_BYTES=0
   local plan_out=""
   t_step=$(_sbx_now_ms)
-  plan_out=$(_sbx_run_bg "$is_live" python3 "$layer_py" plan --disk "$DISK" --upper-dir "$snap_upper_dir" --docker-dir "$snap_docker_dir" --meta "${NITRO_DIR}/restore-meta.json" --shell) || {
+  plan_out=$(_sbx_run_bg "$is_live" python3 "$layer_py" plan --disk "$DISK" --upper-dir "$snap_upper_dir" --docker-dir "$snap_docker_dir" --base-dir "$eff_base_dir" --meta "${NITRO_DIR}/restore-meta.json" --shell) || {
     [ -n "$cow_snap_dir" ] && _sbx_delete_local_snapshot "$cow_snap_dir"
     echo "sbx: could not plan snapshot" >&2
     return 1
@@ -1174,7 +1209,7 @@ _sbx_upload_snapshot() {
     rm -rf "$stage"
     mkdir -p "$stage"
     t_step=$(_sbx_now_ms)
-    if ! _sbx_run_bg "$is_live" python3 "$layer_py" merge --disk "$DISK" --upper-dir "$snap_upper_dir" --dest "$stage"; then
+    if ! _sbx_run_bg "$is_live" python3 "$layer_py" merge --disk "$DISK" --upper-dir "$snap_upper_dir" --base-dir "$eff_base_dir" --dest "$stage"; then
       rm -rf "$stage"
       [ -n "$cow_snap_dir" ] && _sbx_delete_local_snapshot "$cow_snap_dir"
       echo "sbx: merging base and delta failed" >&2
@@ -1184,14 +1219,36 @@ _sbx_upload_snapshot() {
     upper_src="$stage"
   fi
 
-  local local_keys_file=""
+  local req_fmt="${SBX_SNAPSHOT_FORMAT:-}"
+  [ -n "$req_fmt" ] || req_fmt=$(cat "${NITRO_DIR}/snapshot-format" 2>/dev/null || echo "auto")
+  local min_sbximg_bytes="${SBX_SBXIMG_MIN_BYTES:-67108864}"
+  local upper_fmt="tar"
+  if [ "$SBX_KIND" = "base" ]; then
+    if [ "$req_fmt" = "sbximg" ]; then
+      upper_fmt="sbximg"
+    elif [ "$req_fmt" = "auto" ]; then
+      if [ "${SBX_UPPER_BYTES:-0}" -ge "$min_sbximg_bytes" ] 2>/dev/null || [ -s "${RUN_DIR}/sbx-base-lazy-mount" ]; then
+        upper_fmt="sbximg"
+      fi
+    fi
+  fi
+
+  local local_keys_file="" toc_meta_file=""
   local_keys_file=$(mktemp "${TMPDIR:-/tmp}/sbx-local-keys.XXXXXX" 2>/dev/null || true)
+  [ "$upper_fmt" = "sbximg" ] && toc_meta_file=$(mktemp "${TMPDIR:-/tmp}/sbx-toc-meta.XXXXXX" 2>/dev/null || true)
 
   t_step=$(_sbx_now_ms)
-  if ! _sbx_upload_part_archive "$layer_py" "$url" "$snap_id" "$comp" upper "$upper_src" "$local_keys_file" "$is_live" "$allow_upper_warn" ${excludes[@]+"${excludes[@]}"}; then
+  local upper_upload_ok=0
+  if [ "$upper_fmt" = "sbximg" ]; then
+    _sbx_upload_part_sbximg "$layer_py" "$url" "$snap_id" "$upper_src/upper" "$local_keys_file" "$toc_meta_file" "$is_live" && upper_upload_ok=1
+  else
+    _sbx_upload_part_archive "$layer_py" "$url" "$snap_id" "$comp" upper "$upper_src" "$local_keys_file" "$is_live" "$allow_upper_warn" ${excludes[@]+"${excludes[@]}"} && upper_upload_ok=1
+  fi
+  if [ "$upper_upload_ok" -ne 1 ]; then
     upload_upper_ms=$(( $(_sbx_now_ms) - t_step ))
     [ -n "$stage" ] && rm -rf "$stage"
     [ -n "$local_keys_file" ] && rm -f "$local_keys_file"
+    [ -n "$toc_meta_file" ] && rm -f "$toc_meta_file"
     [ -n "$cow_snap_dir" ] && _sbx_delete_local_snapshot "$cow_snap_dir"
     _sbx_http_post "${url}/abort?id=${enc_snap_id}" "$token" >/dev/null 2>&1 || true
     return 1
@@ -1204,6 +1261,7 @@ _sbx_upload_snapshot() {
     if ! _sbx_upload_part_archive "$layer_py" "$url" "$snap_id" "$comp" docker "$snap_docker_parent" "$local_keys_file" "$is_live" "$allow_docker_warn"; then
       upload_docker_ms=$(( $(_sbx_now_ms) - t_step ))
       [ -n "$local_keys_file" ] && rm -f "$local_keys_file"
+      [ -n "$toc_meta_file" ] && rm -f "$toc_meta_file"
       [ -n "$cow_snap_dir" ] && _sbx_delete_local_snapshot "$cow_snap_dir"
       _sbx_http_post "${url}/abort?id=${enc_snap_id}" "$token" >/dev/null 2>&1 || true
       return 1
@@ -1212,13 +1270,31 @@ _sbx_upload_snapshot() {
   fi
 
   local commit_body=""
-  if [ -n "$local_keys_file" ] && [ -s "$local_keys_file" ]; then
-    commit_body=$(python3 -c 'import json, sys
-keys = [line.strip() for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
-if keys:
-    print(json.dumps({"localFlushedKeys": keys}, separators=(",", ":")))' "$local_keys_file" 2>/dev/null || true)
+  if command -v python3 >/dev/null 2>&1; then
+    commit_body=$(python3 - "${local_keys_file:-}" "${toc_meta_file:-}" <<'SBX_COMMIT_BODY' 2>/dev/null || true
+import json, os, sys
+lk_path, tm_path = sys.argv[1:3]
+body = {}
+if lk_path and os.path.isfile(lk_path):
+    keys = [line.strip() for line in open(lk_path, encoding="utf-8") if line.strip()]
+    if keys:
+        body["localFlushedKeys"] = keys
+if tm_path and os.path.isfile(tm_path):
+    try:
+        meta = json.load(open(tm_path, encoding="utf-8"))
+        if isinstance(meta, dict):
+            tsz = meta.get("tocFetchHintBytes") or meta.get("tocCompBytes")
+            if isinstance(tsz, int) and not isinstance(tsz, bool) and tsz > 0:
+                body["tocSizeBytes"] = tsz
+    except Exception:
+        pass
+if body:
+    print(json.dumps(body, separators=(",", ":")))
+SBX_COMMIT_BODY
+)
   fi
   [ -n "$local_keys_file" ] && rm -f "$local_keys_file"
+  [ -n "$toc_meta_file" ] && rm -f "$toc_meta_file"
 
   local commit_resp=""
   t_step=$(_sbx_now_ms)
@@ -1261,6 +1337,211 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
   commit_ms=$(( $(_sbx_now_ms) - t_step ))
   total_ms=$(( $(_sbx_now_ms) - t_total_start ))
   _sbx_timing "phase=snapshot id=$snap_id exit=$is_exit live=$is_live fs=$DISK_FS cow=$cow_mode cow_ms=$cow_ms kind=$SBX_KIND reason=$SBX_REBASE_REASON comp=$comp sync_ms=$sync_ms plan_ms=$plan_ms merge_ms=$merge_ms upload_upper_ms=$upload_upper_ms upload_docker_ms=$upload_docker_ms commit_ms=$commit_ms total_ms=$total_ms"
+}
+
+_sbx_fuse_available() {
+  [ "${SBX_DISABLE_FUSE:-0}" != "1" ] || return 1
+  [ -c /dev/fuse ] && [ -r /dev/fuse ] && [ -w /dev/fuse ] || return 1
+  local proc_fs="${SBX_PROC_FILESYSTEMS:-/proc/filesystems}"
+  if [ -r "$proc_fs" ]; then
+    grep -qw fuse "$proc_fs" 2>/dev/null || return 1
+  fi
+  return 0
+}
+
+_sbx_find_lazyfs() {
+  if [ -n "${SBX_LAZYFS_BIN:-}" ] && [ -x "$SBX_LAZYFS_BIN" ]; then
+    printf '%s\n' "$SBX_LAZYFS_BIN"
+    return 0
+  fi
+  local cand
+  for cand in "${RUNTIME_DIR}/sbx-lazyfs" "${RUN_DIR}/sbx-lazyfs" "/usr/local/bin/sbx-lazyfs" "/usr/bin/sbx-lazyfs"; do
+    if [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  local c_src h_src
+  c_src=$(_sbx_runtime_file sbx-lazyfs.c)
+  h_src=$(_sbx_runtime_file sbximg_format.h)
+  if [ -f "$c_src" ] && [ -f "$h_src" ] && command -v gcc >/dev/null 2>&1; then
+    local compile_lock="${RUN_DIR}/.sbx-lazyfs-compile.lock"
+    local tmp_dir="${RUN_DIR}/.sbx-lazyfs-src.$$"
+    local out_bin="${RUN_DIR}/sbx-lazyfs"
+    local tries=0
+    while ! mkdir "$compile_lock" 2>/dev/null; do
+      if [ -x "$out_bin" ]; then
+        printf '%s\n' "$out_bin"
+        return 0
+      fi
+      tries=$((tries + 1))
+      [ "$tries" -ge 300 ] && return 1
+      sleep 0.05
+    done
+    if [ -x "$out_bin" ]; then
+      rmdir "$compile_lock" 2>/dev/null || true
+      printf '%s\n' "$out_bin"
+      return 0
+    fi
+    mkdir -p "$tmp_dir"
+    if cp "$c_src" "${tmp_dir}/sbx-lazyfs.c" && cp "$h_src" "${tmp_dir}/sbximg_format.h" \
+      && gcc -O2 -pthread -s -o "${tmp_dir}/sbx-lazyfs" "${tmp_dir}/sbx-lazyfs.c" -ldl >/dev/null 2>&1 \
+      && mv -f "${tmp_dir}/sbx-lazyfs" "$out_bin"; then
+      chmod 755 "$out_bin" 2>/dev/null || true
+      rm -rf "$tmp_dir" "$compile_lock" 2>/dev/null || true
+      printf '%s\n' "$out_bin"
+      return 0
+    fi
+    rm -rf "$tmp_dir" "$compile_lock" 2>/dev/null || true
+  fi
+  return 1
+}
+
+_sbx_is_path_mounted() {
+  local mp="${1%/}"
+  [ -n "$mp" ] || return 1
+  if command -v mountpoint >/dev/null 2>&1; then
+    mountpoint -q "$mp" 2>/dev/null && return 0
+  fi
+  if [ -r /proc/mounts ]; then
+    awk -v m="$mp" '$2 == m { found=1; exit } END { exit !found }' /proc/mounts 2>/dev/null && return 0
+  fi
+  return 1
+}
+
+_sbx_mount_lazy_layer() {
+  local lazyfs_bin="$1" mountpoint="$2" primary_url="$3" fallback_url="${4:-}" prefix="${5:-}" toc_hint="${6:-0}" pid_file="$7"
+  mkdir -p "$mountpoint" || return 1
+  local -a cmd=("$lazyfs_bin" --url "$primary_url" --pid-file "$pid_file" --mount "$mountpoint")
+  [ -n "$fallback_url" ] && [ "$fallback_url" != "$primary_url" ] && cmd+=(--fallback-url "$fallback_url")
+  [ -n "$prefix" ] && cmd+=(--prefix "$prefix")
+  if [ "${toc_hint:-0}" -gt 0 ] 2>/dev/null; then
+    cmd+=(--toc-hint "$toc_hint")
+  fi
+  "${cmd[@]}"
+}
+
+_sbx_umount_lazy_mounts() {
+  local skip_base="${1:-0}"
+  local -a pids=() mps=() is_bases=()
+  if [ -s "$LAZYFS_PIDS_FILE" ]; then
+    local lp lmp lb
+    while IFS='|' read -r lp lmp lb; do
+      [ -n "$lmp" ] || continue
+      pids+=("$lp")
+      mps+=("$lmp")
+      is_bases+=("${lb:-0}")
+    done < "$LAZYFS_PIDS_FILE"
+  fi
+  local -a kept=()
+  local idx tries um_ok pid mp ib
+  for (( idx=${#mps[@]}-1; idx>=0; idx-- )); do
+    pid="${pids[$idx]}"
+    mp="${mps[$idx]}"
+    ib="${is_bases[$idx]}"
+    if [ "$skip_base" = "1" ] && [ "$ib" = "1" ]; then
+      kept=("${pid}|${mp}|${ib}" ${kept[@]+"${kept[@]}"})
+      continue
+    fi
+    um_ok=0
+    for tries in 1 2 3 4 5 6 7 8 9 10; do
+      if ! _sbx_is_path_mounted "$mp"; then
+        um_ok=1
+        break
+      fi
+      if umount "$mp" >/dev/null 2>&1; then
+        um_ok=1
+        break
+      fi
+      sleep 0.05
+    done
+    if [ "$um_ok" != "1" ] && [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+      umount -l "$mp" >/dev/null 2>&1 || true
+    fi
+    if [ -n "$pid" ] && [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ]; then
+      kill -TERM "$pid" 2>/dev/null || true
+      local ktry=0
+      while kill -0 "$pid" 2>/dev/null && [ "$ktry" -lt 20 ]; do
+        sleep 0.02
+        ktry=$((ktry + 1))
+      done
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+    if [ "$um_ok" != "1" ] && _sbx_is_path_mounted "$mp"; then
+      umount "$mp" >/dev/null 2>&1 || umount -l "$mp" >/dev/null 2>&1 || true
+    fi
+  done
+  if [ "${#kept[@]}" -gt 0 ]; then
+    printf '%s\n' "${kept[@]}" > "$LAZYFS_PIDS_FILE"
+  else
+    rm -f "$LAZYFS_PIDS_FILE" 2>/dev/null || true
+  fi
+  if [ "$skip_base" != "1" ]; then
+    rm -f "${RUN_DIR}/sbx-base-lazy-mount" 2>/dev/null || true
+    rm -rf "$DISK/lazy-fallback" 2>/dev/null || true
+  fi
+  rm -f "${RUN_DIR}/sbx-lazy-overlay-mounts" "${RUN_DIR}/sbx-lazyfs-mounted.names" "${RUN_DIR}"/sbx-lazyfs-*.pid "${RUN_DIR}"/sbx-lazyfs-*.mode 2>/dev/null || true
+}
+
+_sbx_build_lowerdir() {
+  local -a ovls=() parts=()
+  if [ -s "${RUN_DIR}/sbx-lazy-overlay-mounts" ]; then
+    local omp
+    while IFS= read -r omp; do
+      [ -n "$omp" ] && [ -d "$omp" ] && ovls+=("$omp")
+    done < "${RUN_DIR}/sbx-lazy-overlay-mounts"
+  fi
+  local i
+  for (( i=${#ovls[@]}-1; i>=0; i-- )); do
+    parts+=("${ovls[$i]}")
+  done
+  local base_lazy=""
+  if [ -s "${RUN_DIR}/sbx-base-lazy-mount" ]; then
+    base_lazy=$(cat "${RUN_DIR}/sbx-base-lazy-mount" 2>/dev/null || true)
+  fi
+  if [ -n "$base_lazy" ] && [ -d "$base_lazy" ]; then
+    parts+=("$base_lazy")
+  elif [ -d "$DISK/base/upper" ]; then
+    parts+=("$DISK/base/upper")
+  fi
+  parts+=("/")
+  local joined="" part
+  for part in "${parts[@]}"; do
+    joined="${joined:+${joined}:}${part}"
+  done
+  printf '%s\n' "$joined"
+}
+
+_sbx_unpack_sbximg_part() {
+  local layer_py="$1" part="$2" c_url="$3" s_url="$4" pt_url="$5" w_url="$6" pull_through="$7" toc_hint="$8" dest="$9" clean_dir="${10:-}"
+  [ -n "$layer_py" ] && [ -f "$layer_py" ] && command -v python3 >/dev/null 2>&1 || return 1
+  local primary="" fallback=""
+  if [ "$pull_through" = "1" ] && [ -n "$pt_url" ]; then
+    primary="$pt_url"
+    [ -n "$s_url" ] && fallback="$s_url"
+  elif [ -n "$c_url" ]; then
+    primary="$c_url"
+    [ -n "$s_url" ] && fallback="$s_url"
+  else
+    primary="$s_url"
+  fi
+  [ -n "$primary" ] || return 1
+  if [ "$pull_through" != "1" ] && [ -z "$pt_url" ] && [ -n "$c_url" ] && [ -n "$w_url" ] && [ -n "$s_url" ]; then
+    local warm_body
+    warm_body=$(jq -cn --arg u "$s_url" '{url:$u}' 2>/dev/null || true)
+    [ -n "$warm_body" ] && curl -s -X POST --connect-timeout 0.5 --max-time 2 -H "Content-Type: application/json" -d "$warm_body" "$w_url" </dev/null >/dev/null 2>&1 &
+  fi
+  mkdir -p "$dest" || return 1
+  local -a args=(unpack-sbximg "$primary" "$dest")
+  [ -n "$fallback" ] && [ "$fallback" != "$primary" ] && args+=(--fallback-url "$fallback")
+  [ "${toc_hint:-0}" -gt 0 ] 2>/dev/null && args+=(--toc-hint-bytes "$toc_hint")
+  if python3 "$layer_py" "${args[@]}" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ -n "$clean_dir" ] && [ "$clean_dir" != "/" ] && [ "$clean_dir" != "$ROOT" ] && [ "$clean_dir" != "$DISK" ] && [ "$clean_dir" != "$UPPER_PARENT" ]; then
+    _sbx_empty_dir "$clean_dir"
+  fi
+  return 1
 }
 
 _sbx_stream_cache_part() {
@@ -1389,40 +1670,54 @@ _sbx_direct_part() {
 _sbx_direct_has_sync() {
   local direct_json="$1"
   [ -s "$direct_json" ] || return 1
+  local fuse_ok=0
+  _sbx_fuse_available && fuse_ok=1
   if command -v jq >/dev/null 2>&1; then
     local cnt
-    cnt=$(jq -r '
+    cnt=$(jq -r --argjson fuse "$fuse_ok" '
+      def is_sbximg: ((.format // "") == "sbximg") or ((((.cacheUrl // "") + " " + (.s3Url // "")) | test("\\.sbximg(\\?|$|\\s)")));
       (
         [ .base, .delta, .docker ] | map(select(. != null)) | length
       ) + (
-        [ (.layers // [])[] | select((.phase // "sync") == "sync") ] | length
+        [ (.layers // [])[] | select(((.phase // "sync") == "sync") or ($fuse == 1 and is_sbximg)) ] | length
       )
     ' "$direct_json" 2>/dev/null || echo "0")
     [ "${cnt:-0}" -gt 0 ] 2>/dev/null
     return $?
   fi
   command -v python3 >/dev/null 2>&1 || return 1
-  python3 -c 'import json, sys
+  python3 -c 'import json, re, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
+fuse_ok = sys.argv[2] == "1"
+def is_sbximg(l):
+    return (l.get("format") == "sbximg") or bool(re.search(r"\.sbximg(\?|$|\s)", (l.get("cacheUrl") or "") + " " + (l.get("s3Url") or "")))
 sync = sum(1 for k in ("base", "delta", "docker") if d.get(k) is not None)
-sync += sum(1 for l in (d.get("layers") or []) if isinstance(l, dict) and (l.get("phase") or "sync") == "sync")
-sys.exit(0 if sync > 0 else 1)' "$direct_json" 2>/dev/null
+sync += sum(1 for l in (d.get("layers") or []) if isinstance(l, dict) and ((l.get("phase") or "sync") == "sync" or (fuse_ok and is_sbximg(l))))
+sys.exit(0 if sync > 0 else 1)' "$direct_json" "$fuse_ok" 2>/dev/null
 }
 
 _sbx_direct_has_async() {
   local direct_json="$1"
   [ -s "$direct_json" ] || return 1
+  local fuse_ok=0
+  _sbx_fuse_available && fuse_ok=1
   if command -v jq >/dev/null 2>&1; then
     local cnt
-    cnt=$(jq -r '[ (.layers // [])[] | select((.phase // "sync") == "async") ] | length' "$direct_json" 2>/dev/null || echo "0")
+    cnt=$(jq -r --argjson fuse "$fuse_ok" '
+      def is_sbximg: ((.format // "") == "sbximg") or ((((.cacheUrl // "") + " " + (.s3Url // "")) | test("\\.sbximg(\\?|$|\\s)")));
+      [ (.layers // [])[] | select(((.phase // "sync") == "async") and ($fuse == 0 or (is_sbximg | not))) ] | length
+    ' "$direct_json" 2>/dev/null || echo "0")
     [ "${cnt:-0}" -gt 0 ] 2>/dev/null
     return $?
   fi
   command -v python3 >/dev/null 2>&1 || return 1
-  python3 -c 'import json, sys
+  python3 -c 'import json, re, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
-cnt = sum(1 for l in (d.get("layers") or []) if isinstance(l, dict) and (l.get("phase") or "sync") == "async")
-sys.exit(0 if cnt > 0 else 1)' "$direct_json" 2>/dev/null
+fuse_ok = sys.argv[2] == "1"
+def is_sbximg(l):
+    return (l.get("format") == "sbximg") or bool(re.search(r"\.sbximg(\?|$|\s)", (l.get("cacheUrl") or "") + " " + (l.get("s3Url") or "")))
+cnt = sum(1 for l in (d.get("layers") or []) if isinstance(l, dict) and (l.get("phase") or "sync") == "async" and not (fuse_ok and is_sbximg(l)))
+sys.exit(0 if cnt > 0 else 1)' "$direct_json" "$fuse_ok" 2>/dev/null
 }
 
 _sbx_parse_direct_layers() {
@@ -1466,6 +1761,11 @@ _sbx_parse_direct_layers() {
     ((.peerExp // "") | tostring) as $pexp |
     (.peerSig // "") as $psig |
     ((if has("pullThrough") then .pullThrough else ($global_pt or ($peer != "")) end) | if . then "1" else "0" end) as $pt |
+    (.format // (if (($c + " " + $s) | test("\\.sbximg(\\?|$|\\s)")) then "sbximg" else "tar" end)) as $fmt |
+    ((.tocSizeBytes // 0) | tostring) as $toc |
+    (.fallbackCacheUrl // "") as $fb_c |
+    (.fallbackS3Url // "") as $fb_s |
+    (.fallbackCompression // "zstd") as $fb_comp |
     [
       (.name // ""),
       $c,
@@ -1475,7 +1775,12 @@ _sbx_parse_direct_layers() {
       (.compression // "zstd"),
       ((.sizeBytes // 0) | tostring),
       (.targetDir // ""),
-      $pt
+      $pt,
+      $fmt,
+      $toc,
+      $fb_c,
+      $fb_s,
+      $fb_comp
     ] | join("|")
   ' "$direct_json" 2>/dev/null || true
 }
@@ -1495,9 +1800,15 @@ _sbx_direct_restore() {
     upper_dir="$disk/active/upper"
   fi
 
-  local -a parts=() part_cache_urls=() part_s3_urls=() part_warm_urls=() part_pt_urls=() part_comps=() part_bytes=() part_targets=() part_clean_dirs=() part_pts=()
-  local p c_url s_url w_url pt_url c_comp c_bytes raw_target pt_flag target clean_dir disk_real upper_parent_real upper_dir_real
-  local has_docker="0" has_base="0" skipped_any="0"
+  local lazyfs_bin="" fuse_ok=0
+  if _sbx_fuse_available; then
+    fuse_ok=1
+    lazyfs_bin=$(_sbx_find_lazyfs || true)
+  fi
+
+  local -a parts=() part_cache_urls=() part_s3_urls=() part_warm_urls=() part_pt_urls=() part_comps=() part_bytes=() part_targets=() part_raw_targets=() part_clean_dirs=() part_pts=() part_fmts=() part_tocs=() part_fb_cs=() part_fb_ss=() part_fb_comps=() part_lazy_mps=() part_from_async=()
+  local p c_url s_url w_url pt_url c_comp c_bytes raw_target pt_flag c_fmt c_toc fb_c fb_s fb_comp target clean_dir lazy_mp disk_real upper_parent_real upper_dir_real
+  local has_docker="0" has_base="0" skipped_any="0" ovl_idx=0
   disk_real=$(_sbx_safe_target_dir "$disk" "/") || return 1
   if [ "$upper_parent" = "$disk" ]; then
     upper_parent_real="$disk_real"
@@ -1505,23 +1816,27 @@ _sbx_direct_restore() {
     upper_parent_real=$(_sbx_safe_target_dir "$upper_parent" "/" 2>/dev/null || printf '%s' "$upper_parent")
   fi
   upper_dir_real="$upper_parent_real/upper"
-  while IFS='|' read -r p c_url s_url w_url pt_url c_comp c_bytes raw_target pt_flag; do
-    [ -n "$p" ] || continue
-    [ "$c_comp" = "zstd" ] || [ "$c_comp" = "gzip" ] || return 1
-    [ -n "$c_url" ] || [ -n "$s_url" ] || return 1
+
+  _collect_direct_line() {
+    local from_async="$1"
+    [ -n "$p" ] || return 0
+    if [ "$c_fmt" != "sbximg" ]; then
+      [ "$c_comp" = "zstd" ] || [ "$c_comp" = "gzip" ] || return 2
+    fi
+    [ -n "$c_url" ] || [ -n "$s_url" ] || return 2
     if [ "$p" = "base" ] && [ "${SBX_SKIP_BASE_RESTORE:-0}" = "1" ]; then
       skipped_any="1"
-      continue
+      return 0
     fi
     if [ "$p" = "docker" ] && [ "${SBX_SKIP_DOCKER_RESTORE:-0}" = "1" ]; then
       skipped_any="1"
-      continue
+      return 0
     fi
     if [ "$p" = "delta" ] && { [ -z "$raw_target" ] || [ "$raw_target" = "." ] || [ "$raw_target" = "/" ]; }; then
       target="$upper_parent_real"
       clean_dir="$upper_dir_real"
-    elif [ -n "$raw_target" ]; then
-      target=$(_sbx_safe_target_dir "$disk_real" "$raw_target") || return 1
+    elif [ -n "$raw_target" ] && [ "$raw_target" != "." ] && [ "$raw_target" != "/" ]; then
+      target=$(_sbx_safe_target_dir "$disk_real" "$raw_target") || return 2
       if [ "$p" = "base" ]; then
         clean_dir="$disk_real/base"
         [ "$target" != "$disk_real" ] && clean_dir="$target"
@@ -1547,6 +1862,19 @@ _sbx_direct_restore() {
     fi
     [ "$p" = "base" ] && has_base="1"
     [ "$p" = "docker" ] && has_docker="1"
+    lazy_mp=""
+    if [ "$c_fmt" = "sbximg" ]; then
+      if [ "$p" = "base" ]; then
+        lazy_mp="$LAZY_BASE_DIR"
+      else
+        ovl_idx=$((ovl_idx + 1))
+        if [ "$ovl_idx" -eq 1 ]; then
+          lazy_mp="$LAZY_OVERLAY_PREFIX"
+        else
+          lazy_mp="${LAZY_OVERLAY_PREFIX}-${ovl_idx}"
+        fi
+      fi
+    fi
     parts+=("$p")
     part_cache_urls+=("$c_url")
     part_s3_urls+=("$s_url")
@@ -1555,9 +1883,31 @@ _sbx_direct_restore() {
     part_comps+=("$c_comp")
     part_bytes+=("${c_bytes:-0}")
     part_targets+=("$target")
+    part_raw_targets+=("$raw_target")
     part_clean_dirs+=("$clean_dir")
     part_pts+=("${pt_flag:-0}")
+    part_fmts+=("${c_fmt:-tar}")
+    part_tocs+=("${c_toc:-0}")
+    part_fb_cs+=("$fb_c")
+    part_fb_ss+=("$fb_s")
+    part_fb_comps+=("${fb_comp:-zstd}")
+    part_lazy_mps+=("$lazy_mp")
+    part_from_async+=("$from_async")
+  }
+
+  local parse_rc=0
+  while IFS='|' read -r p c_url s_url w_url pt_url c_comp c_bytes raw_target pt_flag c_fmt c_toc fb_c fb_s fb_comp; do
+    _collect_direct_line 0 || { parse_rc=1; break; }
   done < <(_sbx_parse_direct_layers "$direct_json" "sync")
+  [ "$parse_rc" -eq 0 ] || return 1
+
+  if [ "$fuse_ok" -eq 1 ] && [ -n "$lazyfs_bin" ]; then
+    while IFS='|' read -r p c_url s_url w_url pt_url c_comp c_bytes raw_target pt_flag c_fmt c_toc fb_c fb_s fb_comp; do
+      [ "$c_fmt" = "sbximg" ] || continue
+      _collect_direct_line 1 || { parse_rc=1; break; }
+    done < <(_sbx_parse_direct_layers "$direct_json" "async")
+    [ "$parse_rc" -eq 0 ] || return 1
+  fi
 
   if [ "${#parts[@]}" -eq 0 ]; then
     if [ "$skipped_any" = "1" ] || _sbx_direct_has_async "$direct_json"; then
@@ -1573,29 +1923,125 @@ _sbx_direct_restore() {
   health_tries=0
   t_restore=$(_sbx_now_ms)
   mkdir -p "$upper_dir" "$disk/docker"
-  [ "$has_base" = "1" ] && mkdir -p "$disk/base"
 
-  local stream_failed=0 i spid
+  local i stream_failed=0 spid
   local -a stream_pids=()
+  rm -f "${RUN_DIR}"/sbx-lazyfs-*.pid "${RUN_DIR}"/sbx-lazyfs-*.mode "${RUN_DIR}/sbx-lazyfs-mounted.names" "${RUN_DIR}/sbx-lazy-overlay-mounts" 2>/dev/null || true
+
   for i in "${!parts[@]}"; do
-    _sbx_direct_part "${parts[$i]}" "${part_cache_urls[$i]}" "${part_s3_urls[$i]}" "${part_warm_urls[$i]}" \
-      "${part_pt_urls[$i]}" "${part_comps[$i]}" "${part_bytes[$i]}" "${part_targets[$i]}" "${part_clean_dirs[$i]}" \
-      "$layer_py" "${part_pts[$i]}" &
-    stream_pids+=($!)
+    rm -f "${RUN_DIR}/sbx-lazyfs-${i}.pid" "${RUN_DIR}/sbx-lazyfs-${i}.mode" 2>/dev/null || true
+    if [ "${part_fmts[$i]}" = "sbximg" ]; then
+      (
+        idx="$i"
+        lp_name="${parts[$idx]}"
+        lp_c="${part_cache_urls[$idx]}"
+        lp_s="${part_s3_urls[$idx]}"
+        lp_w="${part_warm_urls[$idx]}"
+        lp_pt="${part_pt_urls[$idx]}"
+        lp_pt_flag="${part_pts[$idx]}"
+        lp_toc="${part_tocs[$idx]}"
+        lp_fb_c="${part_fb_cs[$idx]}"
+        lp_fb_s="${part_fb_ss[$idx]}"
+        lp_fb_comp="${part_fb_comps[$idx]}"
+        lp_raw_t="${part_raw_targets[$idx]}"
+        lp_mp="${part_lazy_mps[$idx]}"
+        lp_bytes="${part_bytes[$idx]}"
+        lp_is_base=0
+        [ "$lp_name" = "base" ] && lp_is_base=1
+
+        lp_prefix=""
+        if [ "$lp_is_base" -eq 0 ] && [ -n "$lp_raw_t" ] && [ "$lp_raw_t" != "." ] && [ "$lp_raw_t" != "/" ]; then
+          lp_prefix="${lp_raw_t#/}"
+        fi
+        lp_primary="$lp_s"
+        if [ "$lp_pt_flag" = "1" ] && [ -n "$lp_pt" ]; then
+          lp_primary="$lp_pt"
+        elif [ -n "$lp_c" ]; then
+          lp_primary="$lp_c"
+        fi
+        lp_fallback=""
+        [ -n "$lp_s" ] && [ "$lp_s" != "$lp_primary" ] && lp_fallback="$lp_s"
+
+        if [ -n "$lazyfs_bin" ] && [ -n "$lp_mp" ]; then
+          if _sbx_mount_lazy_layer "$lazyfs_bin" "$lp_mp" "$lp_primary" "$lp_fallback" "$lp_prefix" "$lp_toc" "${RUN_DIR}/sbx-lazyfs-${idx}.pid"; then
+            printf 'lazy|%s|%s\n' "$lp_mp" "$lp_is_base" > "${RUN_DIR}/sbx-lazyfs-${idx}.mode"
+            exit 0
+          fi
+        fi
+
+        # Fallback: /dev/fuse absent or sbx-lazyfs failed -> eager restore (.tar.zst fallback or unpack-sbximg)
+        if [ "$lp_is_base" -eq 1 ]; then
+          mkdir -p "$disk/base"
+          if [ -n "$lp_fb_c" ] || [ -n "$lp_fb_s" ]; then
+            _sbx_direct_part "base" "$lp_fb_c" "$lp_fb_s" "" "" "$lp_fb_comp" "$lp_bytes" "$disk/base" "$disk/base" "$layer_py" 0 || exit 1
+          else
+            _sbx_unpack_sbximg_part "$layer_py" "base" "$lp_c" "$lp_s" "$lp_pt" "$lp_w" "$lp_pt_flag" "$lp_toc" "$disk/base/upper" "$disk/base" || exit 1
+          fi
+          printf 'eager_base\n' > "${RUN_DIR}/sbx-lazyfs-${idx}.mode"
+          exit 0
+        else
+          fb_root="$disk/lazy-fallback/${idx}"
+          fb_dest="$fb_root"
+          [ -n "$lp_prefix" ] && fb_dest="${fb_root}/${lp_prefix}"
+          rm -rf "$fb_root" && mkdir -p "$fb_dest"
+          if [ -n "$lp_fb_c" ] || [ -n "$lp_fb_s" ]; then
+            _sbx_direct_part "$lp_name" "$lp_fb_c" "$lp_fb_s" "" "" "$lp_fb_comp" "$lp_bytes" "$fb_dest" "$fb_root" "$layer_py" 0 || exit 1
+          else
+            _sbx_unpack_sbximg_part "$layer_py" "$lp_name" "$lp_c" "$lp_s" "$lp_pt" "$lp_w" "$lp_pt_flag" "$lp_toc" "$fb_dest" "$fb_root" || exit 1
+          fi
+          printf 'fallback_dir|%s\n' "$fb_root" > "${RUN_DIR}/sbx-lazyfs-${idx}.mode"
+          exit 0
+        fi
+      ) &
+      stream_pids+=($!)
+    else
+      [ "${parts[$i]}" = "base" ] && mkdir -p "$disk/base"
+      _sbx_direct_part "${parts[$i]}" "${part_cache_urls[$i]}" "${part_s3_urls[$i]}" "${part_warm_urls[$i]}" \
+        "${part_pt_urls[$i]}" "${part_comps[$i]}" "${part_bytes[$i]}" "${part_targets[$i]}" "${part_clean_dirs[$i]}" \
+        "$layer_py" "${part_pts[$i]}" &
+      stream_pids+=($!)
+    fi
   done
   for spid in ${stream_pids[@]+"${stream_pids[@]}"}; do
     wait "$spid" || stream_failed=1
   done
+
+  local base_is_lazy=0
+  local m_line m_kind m_val1 m_val2 f_pid
+  for i in "${!parts[@]}"; do
+    if [ "${part_fmts[$i]}" = "sbximg" ] && [ -s "${RUN_DIR}/sbx-lazyfs-${i}.mode" ]; then
+      IFS='|' read -r m_kind m_val1 m_val2 < "${RUN_DIR}/sbx-lazyfs-${i}.mode" || true
+      if [ "$m_kind" = "lazy" ]; then
+        f_pid=$(cat "${RUN_DIR}/sbx-lazyfs-${i}.pid" 2>/dev/null || true)
+        printf '%s|%s|%s\n' "$f_pid" "$m_val1" "${m_val2:-0}" >> "$LAZYFS_PIDS_FILE"
+        if [ "${m_val2:-0}" = "1" ]; then
+          printf '%s\n' "$m_val1" > "${RUN_DIR}/sbx-base-lazy-mount"
+          base_is_lazy=1
+        else
+          printf '%s\n' "$m_val1" >> "${RUN_DIR}/sbx-lazy-overlay-mounts"
+        fi
+        [ "${part_from_async[$i]}" = "1" ] && printf '%s\n' "${parts[$i]}" >> "${RUN_DIR}/sbx-lazyfs-mounted.names"
+      elif [ "$m_kind" = "fallback_dir" ]; then
+        printf '%s\n' "$m_val1" >> "${RUN_DIR}/sbx-lazy-overlay-mounts"
+        [ "${part_from_async[$i]}" = "1" ] && printf '%s\n' "${parts[$i]}" >> "${RUN_DIR}/sbx-lazyfs-mounted.names"
+      fi
+    fi
+    rm -f "${RUN_DIR}/sbx-lazyfs-${i}.pid" "${RUN_DIR}/sbx-lazyfs-${i}.mode" 2>/dev/null || true
+  done
+
   if [ "$stream_failed" -eq 0 ]; then
-    [ "$has_base" = "1" ] && mkdir -p "$disk/base/upper"
-    if [ "$has_docker" != "1" ] && [ "${SBX_SKIP_DOCKER_RESTORE:-0}" != "1" ] && [ -d "$disk/base/docker" ]; then
-      if [ -z "$(ls -A "$disk/docker" 2>/dev/null)" ]; then
-        _sbx_move_dir_contents "$disk/base/docker" "$disk/docker"
+    if [ "$has_base" = "1" ] && [ "$base_is_lazy" -eq 0 ]; then
+      mkdir -p "$disk/base/upper"
+      if [ "$has_docker" != "1" ] && [ "${SBX_SKIP_DOCKER_RESTORE:-0}" != "1" ] && [ -d "$disk/base/docker" ]; then
+        if [ -z "$(ls -A "$disk/docker" 2>/dev/null)" ]; then
+          _sbx_move_dir_contents "$disk/base/docker" "$disk/docker"
+        fi
       fi
     fi
     return 0
   fi
 
+  _sbx_umount_lazy_mounts 0
   for i in "${!parts[@]}"; do
     _sbx_clean_dir_safe "${part_clean_dirs[$i]}" "$disk"
   done
@@ -1607,16 +2053,33 @@ _sbx_start_async_overlays() {
   if [ -n "$status_dir" ] && [ "$status_dir" != "/" ]; then
     rm -f "${status_dir}/overlay-async" "${status_dir}/overlay-ready" "${status_dir}/overlay-failed" 2>/dev/null || true
   fi
-  _sbx_direct_has_async "$direct_json" || return 0
+  if [ -s "${RUN_DIR}/sbx-lazyfs-mounted.names" ]; then
+    if ! _sbx_direct_has_async "$direct_json"; then
+      mkdir -p "$status_dir"
+      : > "${status_dir}/overlay-async"
+      : > "${status_dir}/overlay-ready"
+      return 0
+    fi
+  else
+    _sbx_direct_has_async "$direct_json" || return 0
+  fi
   mkdir -p "$status_dir"
   : > "${status_dir}/overlay-async"
+
+  local -a skip_args=()
+  if [ -s "${RUN_DIR}/sbx-lazyfs-mounted.names" ]; then
+    local sn
+    while IFS= read -r sn; do
+      [ -n "$sn" ] && skip_args+=(--skip-part "$sn")
+    done < "${RUN_DIR}/sbx-lazyfs-mounted.names"
+  fi
 
   if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
     if [ -n "$layer_py" ] && [ -f "$layer_py" ] && command -v python3 >/dev/null 2>&1; then
       _sbx_run_py_async() {
         local t_a0 total_a_ms
         t_a0=$(_sbx_now_ms)
-        if python3 "$layer_py" restore-direct --disk "$DISK" --root "$root_dir" --direct-json "$direct_json" --phase async; then
+        if python3 "$layer_py" restore-direct --disk "$DISK" --root "$root_dir" --direct-json "$direct_json" --phase async "${skip_args[@]}"; then
           total_a_ms=$(( $(_sbx_now_ms) - t_a0 ))
           : > "${status_dir}/overlay-ready"
           _sbx_timing "phase=overlay_async status=ready total_ms=$total_a_ms"
@@ -1656,10 +2119,13 @@ _sbx_start_async_overlays() {
   local expected_cnt
   expected_cnt=$(jq -r '[ (.layers // [])[] | select((.phase // "sync") == "async") ] | length' "$direct_json" 2>/dev/null || echo "0")
 
-  local -a parts=() part_cache_urls=() part_s3_urls=() part_warm_urls=() part_pt_urls=() part_comps=() part_bytes=() part_raw_targets=() part_pts=()
-  local p c_url s_url w_url pt_url c_comp c_bytes raw_target pt_flag parse_failed=0
-  while IFS='|' read -r p c_url s_url w_url pt_url c_comp c_bytes raw_target pt_flag; do
-    if [ -z "$p" ] || { [ "$c_comp" != "zstd" ] && [ "$c_comp" != "gzip" ]; } || { [ -z "$c_url" ] && [ -z "$s_url" ]; }; then
+  local -a parts=() part_cache_urls=() part_s3_urls=() part_warm_urls=() part_pt_urls=() part_comps=() part_bytes=() part_raw_targets=() part_pts=() part_fmts=() part_tocs=() part_fb_cs=() part_fb_ss=() part_fb_comps=()
+  local p c_url s_url w_url pt_url c_comp c_bytes raw_target pt_flag c_fmt c_toc fb_c fb_s fb_comp parse_failed=0
+  while IFS='|' read -r p c_url s_url w_url pt_url c_comp c_bytes raw_target pt_flag c_fmt c_toc fb_c fb_s fb_comp; do
+    if [ -n "$p" ] && [ -s "${RUN_DIR}/sbx-lazyfs-mounted.names" ] && grep -qxF "$p" "${RUN_DIR}/sbx-lazyfs-mounted.names" 2>/dev/null; then
+      continue
+    fi
+    if [ -z "$p" ] || { [ "$c_fmt" != "sbximg" ] && [ "$c_comp" != "zstd" ] && [ "$c_comp" != "gzip" ]; } || { [ -z "$c_url" ] && [ -z "$s_url" ]; }; then
       parse_failed=1
       break
     fi
@@ -1676,20 +2142,38 @@ _sbx_start_async_overlays() {
     part_bytes+=("${c_bytes:-0}")
     part_raw_targets+=("$raw_target")
     part_pts+=("${pt_flag:-0}")
+    part_fmts+=("${c_fmt:-tar}")
+    part_tocs+=("${c_toc:-0}")
+    part_fb_cs+=("$fb_c")
+    part_fb_ss+=("$fb_s")
+    part_fb_comps+=("${fb_comp:-zstd}")
   done < <(_sbx_parse_direct_layers "$direct_json" "async")
 
-  if [ "$parse_failed" -ne 0 ] || [ "${#parts[@]}" -eq 0 ] || [ "${#parts[@]}" -ne "${expected_cnt:-0}" ]; then
+  if [ "$parse_failed" -ne 0 ]; then
     printf 'overlay async manifest validation failed\n' > "${status_dir}/overlay-failed"
     _sbx_timing "phase=overlay_async status=failed layers=${#parts[@]} total_ms=0"
     return 1
   fi
+  if [ "${#parts[@]}" -eq 0 ]; then
+    : > "${status_dir}/overlay-ready"
+    _sbx_timing "phase=overlay_async status=ready layers=0 total_ms=0"
+    return 0
+  fi
 
   _sbx_async_one_layer() {
-    local part="$1" c_url="$2" s_url="$3" w_url="$4" pt_url="$5" comp="$6" bytes="$7" r_target="$8" pt="$9" sparent="${10}"
+    local part="$1" c_url="$2" s_url="$3" w_url="$4" pt_url="$5" comp="$6" bytes="$7" r_target="$8" pt="$9" sparent="${10}" fmt="${11:-tar}" toc="${12:-0}" fb_c="${13:-}" fb_s="${14:-}" fb_comp="${15:-zstd}"
     local stage_dir rc=0
     stage_dir=$(mktemp -d "${sparent}/async-layer.XXXXXX") || return 1
     chmod 700 "$stage_dir" 2>/dev/null || true
-    _sbx_direct_part "$part" "$c_url" "$s_url" "$w_url" "$pt_url" "$comp" "$bytes" "$stage_dir" "$stage_dir" "$layer_py" "$pt" || rc=$?
+    if [ "$fmt" = "sbximg" ]; then
+      if [ -n "$fb_c" ] || [ -n "$fb_s" ]; then
+        _sbx_direct_part "$part" "$fb_c" "$fb_s" "" "" "$fb_comp" "0" "$stage_dir" "$stage_dir" "$layer_py" 0 || rc=$?
+      else
+        _sbx_unpack_sbximg_part "$layer_py" "$part" "$c_url" "$s_url" "$pt_url" "$w_url" "$pt" "$toc" "$stage_dir" "" || rc=$?
+      fi
+    else
+      _sbx_direct_part "$part" "$c_url" "$s_url" "$w_url" "$pt_url" "$comp" "$bytes" "$stage_dir" "$stage_dir" "$layer_py" "$pt" || rc=$?
+    fi
     if [ "$rc" -eq 0 ]; then
       python3 "$layer_py" merge-root --stage "$stage_dir" --root "$root_dir" --target "$r_target" || rc=$?
     fi
@@ -1714,7 +2198,8 @@ _sbx_start_async_overlays() {
     for i in "${!parts[@]}"; do
       _sbx_async_one_layer "${parts[$i]}" "${part_cache_urls[$i]}" "${part_s3_urls[$i]}" "${part_warm_urls[$i]}" \
         "${part_pt_urls[$i]}" "${part_comps[$i]}" "${part_bytes[$i]}" "${part_raw_targets[$i]}" \
-        "${part_pts[$i]}" "$stage_parent" &
+        "${part_pts[$i]}" "$stage_parent" "${part_fmts[$i]}" "${part_tocs[$i]}" \
+        "${part_fb_cs[$i]}" "${part_fb_ss[$i]}" "${part_fb_comps[$i]}" &
       pids+=($!)
     done
     for spid in ${pids[@]+"${pids[@]}"}; do
@@ -2015,6 +2500,7 @@ nitro_fields = [
     ("snapshot-url", str(payload.get("snapshotUrl") or "")),
     ("exit-id", str(payload.get("exitId") or "")),
     ("restore-compression", str(payload.get("restoreCompression") or "")),
+    ("snapshot-format", str(payload.get("snapshotFormat") or "auto") if str(payload.get("snapshotFormat") or "") in ("auto", "sbximg", "tar") else "auto"),
     ("restore.json", str(payload.get("restoreJson") or "")),
     ("restore-meta.json", str(payload.get("restoreMetaJson") or "")),
     ("timeout-seconds", str(payload.get("timeoutSeconds") if payload.get("timeoutSeconds") is not None else 0)),
@@ -2170,7 +2656,7 @@ except BaseException:
     ) || { rm -f "$claim_tmp"; _sbx_claim_cleanup; exit 1; }
 
     local f
-    for f in disk-mode disk-gib hosts egress-ca.crt egress-ca.hash snapshot-url exit-id restore-compression restore.json restore-meta.json timeout-seconds; do
+    for f in disk-mode disk-gib hosts egress-ca.crt egress-ca.hash snapshot-url exit-id restore-compression snapshot-format restore.json restore-meta.json timeout-seconds; do
       : > "${NITRO_DIR}/${f}"
     done
     (
@@ -2203,6 +2689,7 @@ except BaseException:
           ["snapshot-url", (.snapshotUrl // "")],
           ["exit-id", (.exitId // "")],
           ["restore-compression", (.restoreCompression // "")],
+          ["snapshot-format", (.snapshotFormat // "")],
           ["restore.json", (.restoreJson // "")],
           ["restore-meta.json", (.restoreMetaJson // "")],
           ["timeout-seconds", ((.timeoutSeconds // 0) | tostring)],
@@ -2656,15 +3143,25 @@ _sbx_stop_guest_pids() {
     env -u SBX_AGENT_TOKEN_HASH timeout 5 chroot "$ROOT" /run/sbx/stop.sh >/dev/null 2>&1 || true
   fi
   if [ -d /proc ] && command -v python3 >/dev/null 2>&1; then
-    python3 - "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" <<'SBX_KILL_GUEST' 2>/dev/null || true
+    python3 - "$ROOT" "$$" "${_sbx_agent_pid:-0}" "${main_child:-0}" "$LAZYFS_PIDS_FILE" <<'SBX_KILL_GUEST' 2>/dev/null || true
 import os, signal, sys, time
 
 root_real = os.path.realpath(sys.argv[1])
 self_pid = int(sys.argv[2])
 agent_pid = int(sys.argv[3] or "0")
 child_pid = int(sys.argv[4] or "0")
+lazyfs_pids_file = sys.argv[5] if len(sys.argv) > 5 else ""
 helper_pid = os.getpid()
 exclude = {1, self_pid, agent_pid, helper_pid}
+if lazyfs_pids_file and os.path.isfile(lazyfs_pids_file):
+    try:
+        with open(lazyfs_pids_file, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                p_s = line.split("|", 1)[0].strip()
+                if p_s.isdigit():
+                    exclude.add(int(p_s))
+    except OSError:
+        pass
 
 def in_root_tree(p: str) -> bool:
     return p == root_real or p.startswith(root_real + os.sep)
@@ -2920,7 +3417,7 @@ SBX_RB_META
       && [ "$cow_kind" != "base" ] \
       && [ "$target_base_id" = "$disk_base_id" ] \
       && [ "$cow_base_id" = "$disk_base_id" ] \
-      && [ -d "$DISK/base/upper" ]; then
+      && { [ -d "$DISK/base/upper" ] || [ -s "${RUN_DIR}/sbx-base-lazy-mount" ]; }; then
       tier1_mode="delta"
     elif [ "$cow_kind" = "base" ] \
       && [ -z "$cow_base_id" ] \
@@ -2932,12 +3429,14 @@ SBX_RB_META
       if [ "$DISK_FS" = "btrfs" ] && [ -n "$btrfs_bin" ] && [ -d "$cow_dir/active" ]; then
         local t1_upper_ok=0 t1_docker_ok=0
         if [ "$tier1_mode" = "delta" ]; then
+          _sbx_umount_lazy_mounts 1
           _sbx_btrfs_del_subvol "$btrfs_bin" "$DISK/active" || rm -rf "$DISK/active"
           if "$btrfs_bin" subvolume snapshot "$cow_dir/active" "$DISK/active" >/dev/null 2>&1; then
             rm -rf "$DISK/active/work" && mkdir -p "$DISK/active/upper" "$DISK/active/work"
             t1_upper_ok=1
           fi
         else
+          _sbx_umount_lazy_mounts 0
           _sbx_btrfs_del_subvol "$btrfs_bin" "$DISK/base" || rm -rf "$DISK/base"
           if "$btrfs_bin" subvolume snapshot "$cow_dir/active" "$DISK/base" >/dev/null 2>&1; then
             rm -rf "$DISK/base/work" && mkdir -p "$DISK/base/upper"
@@ -2967,12 +3466,14 @@ SBX_RB_META
       elif [ "$DISK_FS" = "xfs" ] && [ -d "$cow_dir/upper" ]; then
         local t1_upper_ok=0 t1_docker_ok=0
         if [ "$tier1_mode" = "delta" ]; then
+          _sbx_umount_lazy_mounts 1
           rm -rf "$UPPER_DIR" "$WORK_DIR"
           if cp -a --reflink=always "$cow_dir/upper" "$UPPER_DIR" >/dev/null 2>&1; then
             mkdir -p "$WORK_DIR"
             t1_upper_ok=1
           fi
         else
+          _sbx_umount_lazy_mounts 0
           rm -rf "$DISK/base" && mkdir -p "$DISK/base"
           if cp -a --reflink=always "$cow_dir/upper" "$DISK/base/upper" >/dev/null 2>&1; then
             rm -rf "$UPPER_DIR" "$WORK_DIR" && mkdir -p "$UPPER_DIR" "$WORK_DIR"
@@ -3001,7 +3502,7 @@ SBX_RB_META
 
   if [ "$tier1_ok" != "1" ]; then
     local same_base=0 same_docker=0
-    if [ -n "$target_base_id" ] && [ "$target_base_id" = "$disk_base_id" ] && [ -d "$DISK/base/upper" ]; then
+    if [ -n "$target_base_id" ] && [ "$target_base_id" = "$disk_base_id" ] && { [ -d "$DISK/base/upper" ] || [ -s "${RUN_DIR}/sbx-base-lazy-mount" ]; }; then
       same_base=1
     fi
     if [ "$has_docker" = "1" ] && [ -n "$target_docker_digest" ] && [ -d "$DOCKER_DIR" ]; then
@@ -3022,11 +3523,14 @@ SBX_RB_META
     fi
 
     if [ "$same_base" != "1" ]; then
+      _sbx_umount_lazy_mounts 0
       if [ "$DISK_FS" = "btrfs" ] && [ -n "$btrfs_bin" ]; then
         _sbx_btrfs_del_subvol "$btrfs_bin" "$DISK/base" || true
       fi
       rm -rf "$DISK/base" "$DISK/.base-id" 2>/dev/null || true
       _sbx_prune_local_snapshots 0
+    else
+      _sbx_umount_lazy_mounts 1
     fi
     if [ "$same_docker" != "1" ]; then
       if [ "$DISK_FS" = "btrfs" ] && [ -n "$btrfs_bin" ] && [ ! -d "$DISK/docker" ]; then
@@ -3081,7 +3585,7 @@ SBX_RB_META
       || { rm -f "${SNAPSHOT_DIR}/.token.tmp.$$" 2>/dev/null; _sbx_rollback_fail "failed updating snapshot token"; return 1; }
   fi
   local nf
-  for nf in restore.json restore-meta.json exit-id snapshot-url restore-compression hosts egress-ca.crt egress-ca.hash timeout-seconds; do
+  for nf in restore.json restore-meta.json exit-id snapshot-url restore-compression snapshot-format hosts egress-ca.crt egress-ca.hash timeout-seconds; do
     if [ -f "${stage_dir}/${nf}" ]; then
       cp -f "${stage_dir}/${nf}" "${NITRO_DIR}/.${nf}.tmp.$$" 2>/dev/null \
         && mv -f "${NITRO_DIR}/.${nf}.tmp.$$" "${NITRO_DIR}/${nf}" \
@@ -3111,7 +3615,7 @@ SBX_RB_META
 
   # 5. Remount $ROOT, install guest bundle, sync CA/hosts, launch async overlays, mark $READY.
   local rb_lowerdir="/"
-  [ -d "$DISK/base/upper" ] && rb_lowerdir="$DISK/base/upper:/"
+  rb_lowerdir=$(_sbx_build_lowerdir)
   if ! _sbx_mount_root "$rb_lowerdir"; then
     _sbx_rollback_fail "mount root failed"
     return 1
@@ -3150,7 +3654,8 @@ for k in list(os.environ.keys()):
         "SBX_DISK_DIR", "SBX_ROOT_DIR", "SBX_RUN_DIR", "SBX_NITRO_DIR",
         "SBX_RUNTIME_DIR", "SBX_SNAPSHOT_DIR", "SBX_DISK_BACKING_DIR",
         "SBX_PROC_FILESYSTEMS", "SBX_STANDBY_BIN_DIR", "SBX_STREAM_FD",
-        "SBX_TEST_DISK_FREE_PCT",
+        "SBX_TEST_DISK_FREE_PCT", "SBX_LAZY_BASE_DIR", "SBX_LAZY_OVERLAY_PREFIX",
+        "SBX_LAZYFS_BIN", "SBX_DISABLE_FUSE", "SBX_SNAPSHOT_FORMAT", "SBX_SBXIMG_MIN_BYTES",
     ):
         os.environ.pop(k, None)
 
@@ -3271,6 +3776,11 @@ if [ "${1:-}" = "--restore" ]; then
   exit $?
 fi
 
+if [ "${1:-}" = "--unmount-lazy" ]; then
+  _sbx_umount_lazy_mounts "${2:-0}"
+  exit $?
+fi
+
 if [ "${1:-}" = "--restore-async" ]; then
   shift
   _sbx_start_async_overlays "${1:?missing root}" "${2:?missing direct-restore.json}" "${3:-$(_sbx_runtime_file layer.py)}" "${4:-${OVERLAY_STATUS_DIR}}"
@@ -3298,6 +3808,9 @@ if [ "${1:-}" = "--standby" ] || [ "${1:-}" = "--cold-agent" ]; then
   _sbx_copy_runtime_bin "launch.sh" 755 1 || die "missing launch.sh in runtime directory"
   _sbx_copy_runtime_bin "layer.py" 644 1 || die "missing layer.py in runtime directory"
   _sbx_copy_runtime_bin "agent.py" 644 0 || true
+  _sbx_copy_runtime_bin "sbximg.py" 644 0 || true
+  _sbx_copy_runtime_bin "sbx-lazyfs.c" 644 0 || true
+  _sbx_copy_runtime_bin "sbximg_format.h" 644 0 || true
 
   rm -f "${RUN_DIR}/sbx-claim-fifo"
   mkfifo -m 600 "${RUN_DIR}/sbx-claim-fifo" || die "cannot create standby claim fifo"
@@ -3320,6 +3833,9 @@ if [ "${1:-}" = "--standby" ] || [ "${1:-}" = "--cold-agent" ]; then
     _sbx_umount_root || true
   fi
   _sbx_prewarm_t3 </dev/null >/dev/null 2>&1 &
+  if _sbx_fuse_available; then
+    _sbx_find_lazyfs </dev/null >/dev/null 2>&1 &
+  fi
   if [ "$wait_mode" = "--cold-agent" ]; then
     _sbx_timing "phase=cold_agent_ready disk_fs=$DISK_FS mkfs_ms=$standby_mkfs_ms premount_ms=$standby_premount_ms"
   else
@@ -3397,7 +3913,7 @@ if [ -s "${NITRO_DIR}/restore.json" ]; then
   fi
   _sbx_restore_layers "$DISK" "${NITRO_DIR}/restore.json" "$snap_url" "${SNAPSHOT_DIR}/token" "$_sbx_layer_py" "${SNAPSHOT_DIR}/direct-restore.json"
   _sbx_record_base_id "${SNAPSHOT_DIR}/direct-restore.json" "${NITRO_DIR}/restore-meta.json"
-  [ -d "$DISK/base/upper" ] && lowerdir="$DISK/base/upper:/"
+  lowerdir=$(_sbx_build_lowerdir)
 elif [ -s "${NITRO_DIR}/restore-compression" ]; then
   restore_comp=$(cat "${NITRO_DIR}/restore-compression")
   snap_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
@@ -3419,7 +3935,7 @@ elif [ "$needs_sync_restore" -eq 1 ]; then
   snap_url=$(cat "${NITRO_DIR}/snapshot-url" 2>/dev/null || true)
   _sbx_restore_layers "$DISK" "${NITRO_DIR}/restore.json" "$snap_url" "${SNAPSHOT_DIR}/token" "$_sbx_layer_py" "${SNAPSHOT_DIR}/direct-restore.json"
   _sbx_record_base_id "${SNAPSHOT_DIR}/direct-restore.json" "${NITRO_DIR}/restore-meta.json"
-  [ -d "$DISK/base/upper" ] && lowerdir="$DISK/base/upper:/"
+  lowerdir=$(_sbx_build_lowerdir)
 fi
 
 t_overlay=$(_sbx_now_ms)
@@ -3532,5 +4048,9 @@ if [ -e "$READY" ] && [ ! -e "${RUN_DIR}/sbx-skip-exit" ] && [ -s "${NITRO_DIR}/
 fi
 
 rm -f "${RUN_DIR}/sbx-launcher.pid" 2>/dev/null || true
+if [ -s "$LAZYFS_PIDS_FILE" ]; then
+  _sbx_umount_root
+  _sbx_umount_lazy_mounts 0
+fi
 [ -n "${_sbx_agent_pid:-}" ] && kill -TERM "$_sbx_agent_pid" 2>/dev/null || true
 exit "$code"
