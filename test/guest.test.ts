@@ -65,6 +65,34 @@ const apply = (script: string, root: string) => {
   return { code: done.status, stderr: done.stderr, stdout: done.stdout }
 }
 
+const relocateRunner = (
+  script: string,
+  dirs: {
+    readonly runSbx: string
+    readonly varLib: string
+    readonly varLog: string
+    readonly nitroDir: string
+    readonly profileEnv: string
+    readonly etcHosts: string
+  },
+) => {
+  for (const dir of Object.values(dirs)) {
+    if (!dir.startsWith(`${TMP}/`)) throw new Error(`refusing to relocate runner outside temp dir: ${dir}`)
+  }
+  const moved = script
+    .replaceAll("/run/sbx-nitro", dirs.nitroDir)
+    .replaceAll("/run/sbx", dirs.runSbx)
+    .replaceAll("/var/lib/sbx", dirs.varLib)
+    .replaceAll("/var/log", dirs.varLog)
+    .replaceAll("/etc/profile.d/sbx-env.sh", dirs.profileEnv)
+    .replaceAll("/etc/hosts", dirs.etcHosts)
+  for (const hostPath of ["/run/sbx-nitro", "/run/sbx", "/var/lib/sbx", "/var/log", "/etc/profile.d/sbx-env.sh", "/etc/hosts"]) {
+    const leaked = moved.split("\n").filter((line) => !line.trimStart().startsWith("#") && line.includes(hostPath))
+    expect(leaked).toEqual([])
+  }
+  return moved
+}
+
 const mode = (path: string) => (statSync(path).mode & 0o777).toString(8)
 const files = (entries: Record<string, string | [content: string, mode: string]>) =>
   new Map(Object.entries(entries).map(([path, value]) => [path, typeof value === "string" ? { content: value, mode: "600" } : { content: value[0], mode: value[1] }]))
@@ -553,24 +581,35 @@ describe("parallel boot steps and background pids in runner.sh", () => {
     const runSbx = join(root, "run")
     const varLog = join(root, "log")
     const varLib = join(root, "lib")
+    const nitroDir = join(root, "run-nitro")
+    const profileEnv = join(root, "profile-env.sh")
+    const etcHosts = join(root, "hosts")
     mkdirSync(join(runSbx, "boot.d"), { recursive: true })
     mkdirSync(varLog, { recursive: true })
     mkdirSync(varLib, { recursive: true })
-    const rawRunner = readFileSync(join(import.meta.dir, "../src/core/guest/runner.sh"), "utf8")
-      .replaceAll("/run/sbx", runSbx)
-      .replaceAll("/var/log", varLog)
-      .replaceAll("/var/lib/sbx", varLib)
+    mkdirSync(nitroDir, { recursive: true })
+    const rawRunner = relocateRunner(readFileSync(join(import.meta.dir, "../src/core/guest/runner.sh"), "utf8"), {
+      runSbx,
+      varLib,
+      varLog,
+      nitroDir,
+      profileEnv,
+      etcHosts,
+    })
     writeFileSync(join(runSbx, "env"), "SBX_NAME='test'\n")
     writeFileSync(join(runSbx, "boot.sh"), rawRunner, { mode: 0o700 })
     for (const [name, script] of Object.entries(steps)) {
       writeFileSync(
         join(runSbx, "boot.d", name),
-        script.replaceAll("/run/sbx", runSbx).replaceAll("/var/log", varLog).replaceAll("/var/lib/sbx", varLib),
+        relocateRunner(script, { runSbx, varLib, varLog, nitroDir, profileEnv, etcHosts }),
         { mode: 0o700 },
       )
     }
     const t0 = performance.now()
-    const proc = spawn("bash", [join(runSbx, "boot.sh")], { stdio: "ignore" })
+    const proc = spawn("bash", [join(runSbx, "boot.sh")], {
+      stdio: "ignore",
+      env: { PATH: process.env.PATH ?? "" },
+    })
     try {
       await until(() => {
         const s = existsSync(join(runSbx, "state")) ? readFileSync(join(runSbx, "state"), "utf8").trim() : ""
@@ -753,14 +792,22 @@ describe("runner.sh post.d backgrounding, async overlay barrier, boot-serial-don
   test("backgrounds unshallow/cache-mirror and waits on overlay-ready before setup without blocking state ready; H3: boot-serial-done only on boot group", async () => {
     const root = newRoot()
     const runSbx = join(root, "run-sbx")
+    const varLib = join(root, "var-lib")
     const nitroDir = join(root, "run-nitro")
     const varLog = join(root, "var-log")
+    const profileEnv = join(root, "profile-env.sh")
+    const etcHosts = join(root, "hosts")
     const marker = join(root, "post-order.txt")
     const agentsSawSerial = join(root, "agents-saw-serial.txt")
+    const offMarker = join(root, "off-ran.txt")
     mkdirSync(join(runSbx, "boot.d"), { recursive: true })
     mkdirSync(join(runSbx, "post.d"), { recursive: true })
+    mkdirSync(join(varLib, "off.d"), { recursive: true })
     mkdirSync(nitroDir, { recursive: true })
     mkdirSync(varLog, { recursive: true })
+
+    // Regression: disabled plugin cleanup in varLib/off.d must stay isolated in TMP, never touching /var/lib/sbx.
+    writeFileSync(join(varLib, "off.d", "dummy.sh"), `echo ran > '${offMarker}'\n`, { mode: 0o700 })
 
     // Signal async overlay in progress before boot starts.
     writeFileSync(join(nitroDir, "overlay-async"), "1\n")
@@ -776,15 +823,23 @@ describe("runner.sh post.d backgrounding, async overlay barrier, boot-serial-don
     // Setup should wait for overlay-ready, then run immediately once overlay-ready appears.
     writeFileSync(join(runSbx, "post.d", "10-setup.sh"), `echo setup >> '${marker}'\n`, { mode: 0o700 })
 
-    const runnerScript = readFileSync(join(import.meta.dir, "../src/core/guest/runner.sh"), "utf8")
-      .replaceAll("/run/sbx-nitro", nitroDir)
-      .replaceAll("/run/sbx", runSbx)
-      .replaceAll("/var/log", varLog)
+    const runnerScript = relocateRunner(readFileSync(join(import.meta.dir, "../src/core/guest/runner.sh"), "utf8"), {
+      runSbx,
+      varLib,
+      varLog,
+      nitroDir,
+      profileEnv,
+      etcHosts,
+    })
     const runnerPath = join(runSbx, "boot.sh")
     writeFileSync(runnerPath, runnerScript, { mode: 0o700 })
 
     const t0 = Date.now()
-    const proc = Bun.spawn(["bash", runnerPath], { stdout: "ignore", stderr: "ignore" })
+    const proc = Bun.spawn(["bash", runnerPath], {
+      stdout: "ignore",
+      stderr: "ignore",
+      env: { PATH: process.env.PATH ?? "" },
+    })
     try {
       // Wait for state ready (must NOT block on overlay-ready!).
       while (Date.now() - t0 < 3000) {
@@ -792,6 +847,8 @@ describe("runner.sh post.d backgrounding, async overlay barrier, boot-serial-don
         await Bun.sleep(10)
       }
       expect(readFileSync(join(runSbx, "state"), "utf8").trim()).toBe("ready")
+      expect(readFileSync(offMarker, "utf8").trim()).toBe("ran")
+      expect(readFileSync(profileEnv, "utf8")).toContain(join(varLib, "sbx.env"))
       // H3: boot-serial-done exists only after boot group finishes, never created prematurely for agents group.
       expect(readFileSync(agentsSawSerial, "utf8").trim()).toBe("yes")
       expect(runnerScript).toContain('[ "$SBX_GRP" = "boot" ] && touch ')
@@ -838,6 +895,7 @@ describe("runner.sh post.d backgrounding, async overlay barrier, boot-serial-don
     const binDir = join(root, "bin")
     const homeDir = join(root, "root")
     const profileEnv = join(root, "profile-env.sh")
+    const etcHosts = join(root, "hosts")
     const tsArgsOut = join(root, "ts-args.txt")
     const siblingEnvOut = join(root, "sibling-env.txt")
     const postEnvOut = join(root, "post-env.txt")
@@ -879,12 +937,14 @@ describe("runner.sh post.d backgrounding, async overlay barrier, boot-serial-don
       { mode: 0o700 },
     )
 
-    const runnerScript = readFileSync(join(import.meta.dir, "../src/core/guest/runner.sh"), "utf8")
-      .replaceAll("/run/sbx-nitro", nitroDir)
-      .replaceAll("/run/sbx", runSbx)
-      .replaceAll("/var/lib/sbx", libSbx)
-      .replaceAll("/var/log", varLog)
-      .replaceAll("/etc/profile.d/sbx-env.sh", profileEnv)
+    const runnerScript = relocateRunner(readFileSync(join(import.meta.dir, "../src/core/guest/runner.sh"), "utf8"), {
+      runSbx,
+      varLib: libSbx,
+      varLog,
+      nitroDir,
+      profileEnv,
+      etcHosts,
+    })
     const runnerPath = join(runSbx, "boot.sh")
     writeFileSync(runnerPath, runnerScript, { mode: 0o700 })
 
