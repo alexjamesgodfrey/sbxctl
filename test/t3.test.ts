@@ -229,3 +229,109 @@ describe("[t3] app = false", () => {
     expect(pairedVal).toBe(false)
   })
 })
+
+// The aws plugin trusts the edge's current CA in the background on every wake, holding
+// /run/sbx/aws-edge-wait while it does. T3's server reads the CA bundle once, so it must start after
+// that (#82). Here the boot step's wait and the restart it falls back on run under this machine's bash.
+describe("T3 and the edge CA", () => {
+  const GUEST = join(import.meta.dir, "../src/plugins/t3/guest")
+  const BOOT = readFileSync(join(GUEST, "boot.sh"), "utf8")
+  const CA_WATCH = readFileSync(join(GUEST, "ca-watch.sh"), "utf8")
+  let run = 0
+  const world = () => {
+    const root = join(TMP, `edge-${++run}`)
+    mkdirSync(join(root, "run"), { recursive: true })
+    writeFileSync(join(root, "bundle.crt"), "old CA\n")
+    return root
+  }
+  const moved = (script: string, root: string) =>
+    script.replaceAll("/run/sbx", join(root, "run")).replaceAll("/etc/ssl/certs/ca-certificates.crt", join(root, "bundle.crt"))
+  const waitFn = BOOT.slice(BOOT.indexOf("t3_wait_edge() {"), BOOT.indexOf("\n}\n", BOOT.indexOf("t3_wait_edge() {")) + 3)
+  /** Runs the boot step's wait with a bound of `seconds`: its exit code and how long it took. */
+  const waited = async (root: string, seconds: number) => {
+    const t0 = performance.now()
+    const proc = Bun.spawn(["bash", "-c", `${moved(waitFn, root)}\nt3_wait_edge ${seconds}`])
+    const code = await proc.exited
+    return { code, ms: performance.now() - t0 }
+  }
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
+  const until = async (ok: () => boolean, ms = 3000) => { for (const t0 = Date.now(); Date.now() - t0 < ms && !ok();) await Bun.sleep(20) }
+
+  test("the T3 server, and its install from GitHub, start only after the wait", () => {
+    expect(waitFn).toStartWith("t3_wait_edge() {")
+    const waitAt = BOOT.indexOf("if ! t3_wait_edge 60; then")
+    expect(waitAt).toBeGreaterThan(0)
+    expect(waitAt).toBeLessThan(BOOT.indexOf("setsid bash -c"))
+    expect(BOOT.indexOf("t3_wait_edge || true")).toBeLessThan(BOOT.indexOf("curl -fsSL"))
+    // Restarted only when it had to start before the CA was settled, by the script shipped with it.
+    expect(BOOT).toContain('[ "$T3_EDGE_LATE" = 1 ] && setsid bash /run/sbx/t3/ca-watch.sh "$T3_CA_SUM"')
+    expect(BOOT.indexOf("ca-watch.sh")).toBeGreaterThan(BOOT.indexOf("touch /run/sbx/t3-healthy"))
+    expect(guest(t3()).files!.find((f) => f.path === "/run/sbx/t3/ca-watch.sh")!.content).toBe(CA_WATCH)
+    expect(spawnSync("bash", ["-n"], { input: CA_WATCH, encoding: "utf8" }).status).toBe(0)
+    // dockerd reads the bundle once too (ECR pulls go through the edge).
+    const docker = readFileSync(join(import.meta.dir, "../src/plugins/docker/guest/boot.sh"), "utf8")
+    expect(docker.indexOf("/run/sbx/aws-edge-wait")).toBeGreaterThan(0)
+    expect(docker.indexOf("/run/sbx/aws-edge-wait")).toBeLessThan(docker.indexOf("/run/sbx/docker.sh start"))
+  })
+
+  test("without the aws plugin, or once the CA is settled, there is no wait", async () => {
+    const { code, ms } = await waited(world(), 60)
+    expect(code).toBe(0)
+    expect(ms).toBeLessThan(1000)
+  })
+
+  test("while the CA is refreshed, T3 waits until it is done", async () => {
+    const root = world()
+    writeFileSync(join(root, "run/aws-edge-wait"), "")
+    setTimeout(() => rmSync(join(root, "run/aws-edge-wait")), 400)
+    const { code, ms } = await waited(root, 60)
+    expect(code).toBe(0)
+    expect(ms).toBeGreaterThanOrEqual(400)
+    expect(ms).toBeLessThan(5000)
+  })
+
+  test("the wait is bounded, and says it gave up", async () => {
+    const root = world()
+    writeFileSync(join(root, "run/aws-edge-wait"), "")
+    const { code, ms } = await waited(root, 1)
+    expect(code).toBe(1)
+    expect(ms).toBeGreaterThanOrEqual(900)
+    expect(ms).toBeLessThan(5000)
+  })
+
+  /** A stand-in T3 server, ca-watch.sh started with the bundle's sum from when it started. */
+  const watched = (root: string) => {
+    const server = Bun.spawn(["sleep", "30"])
+    writeFileSync(join(root, "run/t3-serve.pid"), `${server.pid}\n`)
+    const sum = spawnSync("bash", ["-c", `cksum < ${join(root, "bundle.crt")}`], { encoding: "utf8" }).stdout.trim()
+    const watcher = Bun.spawn(["bash", "-c", moved(CA_WATCH, root), "_", sum], { stdout: "pipe" })
+    return { server, watcher }
+  }
+
+  test("T3 started too early is restarted once the CA it holds turns out stale", async () => {
+    const root = world()
+    writeFileSync(join(root, "run/aws-edge-wait"), "")
+    const { server, watcher } = watched(root)
+    try {
+      await Bun.sleep(300)
+      expect(alive(server.pid)).toBe(true)   // not while the refresh still runs
+      writeFileSync(join(root, "bundle.crt"), "new CA\n")
+      rmSync(join(root, "run/aws-edge-wait"))
+      expect(await watcher.exited).toBe(0)
+      await until(() => !alive(server.pid))
+      expect(alive(server.pid)).toBe(false)
+      expect(await new Response(watcher.stdout).text()).toContain("the edge CA changed after t3 started; restarting t3")
+    } finally { server.kill() }
+  })
+
+  test("T3 started too early is left alone when the CA did not change", async () => {
+    const root = world()
+    writeFileSync(join(root, "run/aws-edge-wait"), "")
+    const { server, watcher } = watched(root)
+    try {
+      setTimeout(() => rmSync(join(root, "run/aws-edge-wait")), 200)
+      expect(await watcher.exited).toBe(0)
+      expect(alive(server.pid)).toBe(true)
+    } finally { server.kill() }
+  })
+})
