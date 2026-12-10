@@ -1265,23 +1265,27 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       await new Promise<void>((done) => setInterval(() => process.ppid !== parent && done(), 5_000))
       return 0
     }
-    // Internal, only ever started by a control plane: keep a provider secret, or look for one
-    // (stdin: the request, as JSON). Nothing of a secret is printed.
+    // Internal, only ever started by a control plane: keep a provider secret, look for one, or
+    // take one away (stdin: the request, as JSON). Nothing of a secret is printed.
     case "_secret": {
       values({})
-      const request = JSON.parse(await readStdinText()) as { action: "has" | "put"; name: string; values?: Record<string, string> }
-      if (request.action === "put" && !(await engine((e) => Effect.succeed(e.mayKeep(request.name))))) {
+      const request = JSON.parse(await readStdinText()) as { action: "has" | "put" | "rm"; name: string; values?: Record<string, string> }
+      if (request.action !== "has" && !(await engine((e) => Effect.succeed(e.mayKeep(request.name))))) {
         throw fail(`${request.name} is not a secret of your own, and you are not among profile ${profileName}'s admins ([auth] admins), who keep the team's`)
       }
-      const has = await execute(
+      const answer = await execute(
         Effect.gen(function* () {
           const provider = yield* SandboxProvider
-          if (request.action === "has") return yield* provider.hasSecret(request.name)
+          if (request.action === "has") return { has: yield* provider.hasSecret(request.name) }
+          if (request.action === "rm") {
+            if (!provider.deleteSecret) return yield* Effect.fail(new SbxError({ message: `${provider.description} can't take a secret away` }))
+            return { removed: yield* provider.deleteSecret(request.name) }
+          }
           yield* provider.putSecret(request.name, request.values ?? {})
-          return true
+          return { has: true }
         }).pipe(Effect.provide(onProvider(root.profile(profileName), asked).provider.layer)),
       )
-      printJson({ has })
+      printJson(answer)
       return 0
     }
     case "up": {
@@ -1779,7 +1783,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     // A secret kept with the profile's provider: a person's own (`p.<account>.NAME`), or with
     // --team one for everyone. Anything else after `secret` is a plugin's (`secret github`).
     case "secret": {
-      if (rest[0] !== "set" && rest[0] !== "has") break
+      if (rest[0] !== "set" && rest[0] !== "has" && rest[0] !== "rm") break
       const given = parseArgs({ args: rest.slice(1), options: { team: { type: "boolean" }, json: { type: "boolean" } }, allowPositionals: true, strict: true })
       const [secretName, ...more] = given.positionals
       if (!secretName || more.length) throw fail(`usage: ${prog} secret ${rest[0]} NAME [--team] [--json]`)
@@ -1793,6 +1797,21 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, has })
         else console.log(has ? `${kept} is kept (${whose})` : `${kept} is not kept`)
         return has ? 0 : 1
+      }
+      if (rest[0] === "rm") {
+        const removed = await engine((e) =>
+          Effect.tryPromise({
+            try: () => {
+              const { deleteSecret } = e.context.provider
+              if (!deleteSecret) throw fail(`${e.context.provider.description} can't take a secret away: remove ${kept} there yourself`)
+              return deleteSecret(kept)
+            },
+            catch: (cause) => (cause instanceof SbxError ? cause : fail(text(cause), cause)),
+          }),
+        )
+        say(removed ? `removed ${kept} (${whose}) from ${root.profile(profileName).provider.description}; a sandbox already running keeps what it was given` : `${kept} is not kept: nothing to remove`)
+        if (given.values.json) printJson({ profile: profileName, name: secretName, team: given.values.team ?? false, secret: kept, removed })
+        return 0
       }
       const values: Record<string, string> = {}
       for (const line of (await readStdinText()).split("\n")) {

@@ -86,6 +86,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("sandboxes", "change", "flag", "tag NAME [KEY=VALUE...] [--rm KEY] [--json]", "note something on NAME as tags: any keys, any values (team=search). Sets the ones given, takes away each --rm KEY, leaves the rest; shared profiles: for everyone. With neither: its tags"),
   command("sandboxes", "interactive", "no", "tui", "sandboxes, profiles and their actions, in the terminal"),
   command("profiles", "change", "flag", "secret set NAME [--team] [--json]", "keep a secret of your own with PROFILE's provider, for the sandboxes you make (stdin: KEY=VALUE lines); a profile names it \"p.{person}.NAME\". --team: one for everyone, under NAME as it is (through a control plane: admins only)"),
+  command("profiles", "change", "flag", "secret rm NAME [--team] [--json]", "take away a secret kept with `secret set` (--team: the team's, admins only); a sandbox already running keeps what it was given. Not kept is not an error: \"removed\": false"),
   command("profiles", "read", "flag", "secret has NAME [--team] [--json]", "whether that secret is kept (exit 1 when not); a secret is never printed"),
 
   command("profiles", "read", "flag", "profile ls [--json]", "the profiles, and which is the default"),

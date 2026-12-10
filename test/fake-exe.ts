@@ -258,6 +258,8 @@ export const fakeExe = () => {
           return null
         case "secret.get":
           return vault.secrets.get(request.name) ?? null
+        case "secret.delete":
+          return vault.secrets.delete(request.name)
       }
       throw new Error(`unknown vault op ${request.op}`)
     })()

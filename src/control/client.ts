@@ -454,14 +454,14 @@ export const connectRemote = async (
   return { url: made.carry ? `${url}${made.carry}` : made.url!, token: made.token, ...(made.header ? { header: made.header } : {}) }
 }
 
-/** A provider secret, through the control plane: keep it (`put`), or ask whether it is there. */
+/** A provider secret, through the control plane: keep it (`put`), ask whether it is there (`has`), or take it away (`rm`: `removed`, whether there was one). */
 export const secretRemote = async (
   given: string,
   request: { readonly profile?: string; readonly provider?: string; readonly action: "put" | "has" | "rm"; readonly name: string; readonly values?: Readonly<Record<string, string>> },
-): Promise<{ readonly has: boolean }> => {
+): Promise<{ readonly has?: boolean; readonly removed?: boolean }> => {
   const url = controlUrl(given)
   const response = await authorized(url, "/v1/secret", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(request), signal: AbortSignal.timeout(120_000) })
-  return (await response.json()) as { has: boolean }
+  return (await response.json()) as { has?: boolean; removed?: boolean }
 }
 
 /** The control planes this machine signed in to (`sbx login`), by address. */

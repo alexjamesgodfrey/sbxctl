@@ -1064,6 +1064,7 @@ export const exeWith = (options: ExeOptions, transport: ExeTransport, sleep: (ms
     discardExitSnapshot: () => Effect.void,
     hasSecret: (name) => attempt(`secret ${name}`, () => vaultCall<boolean>({ op: "secret.has", name })),
     putSecret: (name, values) => attempt(`secret ${name}`, () => vaultCall<null>({ op: "secret.put", name, values }).then(() => undefined)),
+    deleteSecret: (name) => attempt(`removing secret ${name}`, () => vaultCall<boolean>({ op: "secret.delete", name })),
     readSecret: (name) => attempt(`reading secret ${name}`, () => secretValues(name)),
     identity: (sidecar) =>
       attempt("identity", async () => {

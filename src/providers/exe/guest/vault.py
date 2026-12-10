@@ -8,6 +8,7 @@ One request on stdin, one answer on stdout, both JSON:
   {"op": "secret.has", "name": N}                -> bool
   {"op": "secret.put", "name": N, "values": {}}  -> null
   {"op": "secret.get", "name": N}                -> {} or null
+  {"op": "secret.delete", "name": N}             -> bool (whether there was one)
 """
 
 import json
@@ -36,6 +37,8 @@ def main():
     elif op == "secret.get":
         row = db.execute("SELECT v FROM secrets WHERE name = ?", (request["name"],)).fetchone()
         answer = json.loads(row[0]) if row else None
+    elif op == "secret.delete":
+        answer = db.execute("DELETE FROM secrets WHERE name = ?", (request["name"],)).rowcount > 0
     else:
         raise SystemExit(f"vault: unknown op {op!r}")
     json.dump({"ok": answer}, sys.stdout)

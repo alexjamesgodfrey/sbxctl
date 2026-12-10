@@ -153,6 +153,13 @@ describe("what a profile keeps in the AWS account", () => {
     expect(await run(service.hasSecret("github"))).toBe(false)
     await run(service.putSecret("github", { GITHUB_TOKEN: "ghp_456" }))
     expect(await run(service.readSecret("github"))).toEqual({ GITHUB_TOKEN: "ghp_456" })
+    // Taken away: AWS holds it for its recovery window, and keeping it again brings it back.
+    expect(await run(service.deleteSecret!("github"))).toBe(true)
+    expect(await run(service.hasSecret("github"))).toBe(false)
+    expect(await run(service.deleteSecret!("github"))).toBe(false)
+    expect(await run(service.deleteSecret!("never-kept"))).toBe(false)
+    await run(service.putSecret("github", { GITHUB_TOKEN: "ghp_789" }))
+    expect(await run(service.readSecret("github"))).toEqual({ GITHUB_TOKEN: "ghp_789" })
   })
 
   test("an image is built and pushed once, into the repository the setup made", async () => {
