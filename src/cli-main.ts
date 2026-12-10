@@ -88,6 +88,7 @@ const OPT_IN_COMMANDS: Readonly<Record<string, { readonly setting: string; reado
   image: { setting: "image.enabled", on: "true", of: "the image plugin" },
   sessions: { setting: "sessions.enabled", on: "true", of: "the sessions plugin" },
   browse: { setting: "browse.enabled", on: "true", of: "the browse plugin" },
+  board: { setting: "board.enabled", on: "true", of: "the board plugin" },
   telemetry: { setting: "telemetry.enabled", on: "true", of: "the telemetry plugin" },
   reserve: { setting: "nitro.reserve", on: "N (how many sandboxes' worth of room may be held at once)", of: "holding room ahead of time", provider: "nitro" },
 }
@@ -648,12 +649,19 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
 
   switch (command) {
     case "serve": {
-      const v = values({ host: { type: "string" }, port: { type: "string" }, "telemetry-db": { type: "string" } }).values
+      const v = values({ host: { type: "string" }, port: { type: "string" }, "telemetry-db": { type: "string" }, "board-dir": { type: "string" } }).values
       const port = Number(v.port ?? 8321)
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw fail(`--port is a port number, not ${JSON.stringify(v.port)}`)
       const { serve } = await import("./control/server.ts")
       try {
-        serve({ root, host: v.host ?? "127.0.0.1", port, say, ...(v["telemetry-db"] ? { telemetryDb: v["telemetry-db"] } : {}) })
+        serve({
+          root,
+          host: v.host ?? "127.0.0.1",
+          port,
+          say,
+          ...(v["telemetry-db"] ? { telemetryDb: v["telemetry-db"] } : {}),
+          ...(v["board-dir"] ? { boardDir: v["board-dir"] } : {}),
+        })
       } catch (cause) {
         throw fail(text(cause))
       }

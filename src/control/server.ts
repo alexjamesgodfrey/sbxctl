@@ -39,6 +39,9 @@ import { STATE_DIR } from "../core/host.ts"
 import type { StateProvider } from "../core/state-provider.ts"
 import { catalogSnapshot, readCatalog, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
 import type { Sandbox } from "../core/state.ts"
+import { createBoardHost, type BoardHost, type BoardPostedMessage, type BoardSandboxRecord } from "./board-host.ts"
+import { DEFAULT_SANDBOX_CAN, signBoardUserToken, verifyBoardUserToken } from "./board-token.ts"
+import { boardSettingsOf } from "../plugins/board/index.ts"
 import { gateway, hostOf, type GatewaySocket } from "./gateway.ts"
 import { openTelemetryStore, validateTelemetryPayload, type TelemetryStore } from "./telemetry-db.ts"
 import { resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
@@ -64,14 +67,22 @@ export interface ServeOptions {
   readonly freshMs?: number
   /** PostgreSQL or SQLite URL for the central telemetry database (overrides SBX_TELEMETRY_DATABASE_URL). */
   readonly telemetryDb?: string
-  /** HMAC signing key override for sandbox telemetry bearer tokens (tests). */
+  /** HMAC signing key override for sandbox bearer tokens (tests). */
   readonly telemetrySecret?: string
   /** Hours to retain historical telemetry samples (default 168). */
   readonly telemetryRetentionHours?: number
+  /** Directory where per-profile `@vercel/board` SQLite databases live (`SBX_BOARD_DIR` or `<STATE_DIR>/board`). */
+  readonly boardDir?: string
+  /** Keep `@vercel/board` databases in memory instead of on disk (tests). */
+  readonly boardMemory?: boolean
+  /** HMAC signing key override for board bearer tokens (defaults to `telemetrySecret` / `SBX_SANDBOX_SECRET`). */
+  readonly boardSecret?: string
 }
 
 /** What a command changes that this process decides with: it reads them again when one is done. */
 const CHANGES_CATALOG = /^(profile (add|rm|set|unset)|team (add|rm))$/
+const CHANGES_SANDBOXES = /^(up|sleep|rm|wake)$/
+const BOARD_WAKE_FAIL_COOLDOWN_MS = 30_000
 /** What an auth provider says when a sign-in is not one of a profile's people (auth/oidc.ts), as against when it could not tell. */
 const REFUSED = /may not use|not for this profile|lacks |this profile takes|is not verified|not signed by|a program's name/
 /** What a request may ask of a control plane that has no profile yet: to make one, and its team. */
@@ -260,9 +271,10 @@ export const serve = (options: ServeOptions) => {
 
   // Telemetry store & HMAC signing key: initialized eagerly if explicitly configured, else lazily on first telemetry request.
   const explicitDb = Boolean(options.telemetryDb?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL_FILE?.trim() || process.env.SBX_TELEMETRY_DATABASE_SECRET?.trim())
+  const sandboxSecret = options.boardSecret ?? options.telemetrySecret
   let telemetryStore: TelemetryStore | undefined
   let signingKey: string | undefined
-  const getSigningKey = () => (signingKey ??= resolveSigningKey(options.telemetrySecret ? { secret: options.telemetrySecret } : {}))
+  const getSigningKey = () => (signingKey ??= resolveSigningKey(sandboxSecret ? { secret: sandboxSecret } : {}))
   const getTelemetryStore = () =>
     (telemetryStore ??= openTelemetryStore({
       ...(options.telemetryDb ? { url: options.telemetryDb } : {}),
@@ -284,6 +296,27 @@ export const serve = (options: ServeOptions) => {
     if (carry.idle) clearTimeout(carry.idle)
     carry.child.kill()
   }
+
+  let stopped = false
+  let boardHost: BoardHost | undefined
+  let listenPort: number | undefined
+  const getBoardHost = () =>
+    (boardHost ??= createBoardHost({
+      ...((options.boardDir ?? process.env.SBX_BOARD_DIR?.trim())
+        ? { dir: options.boardDir ?? process.env.SBX_BOARD_DIR?.trim() }
+        : {}),
+      ...(options.boardMemory ? { memory: true } : {}),
+      ...(process.env.SBX_CONTROL_PUBLIC_URL?.trim()
+        ? { publicBaseUrl: process.env.SBX_CONTROL_PUBLIC_URL.trim() }
+        : {}),
+      resolveSandboxes: (profileName, opts) => {
+        const profile = now.profiles.get(profileName)
+        return profile ? sandboxesOf(profile, opts?.maxAgeMs) : Promise.resolve([])
+      },
+      onMessagesPosted: (profileName, event) => {
+        void wakeForInbox(profileName, event)
+      },
+    }))
 
   /**
    * Who a request is from, for the profile it names. One that names none (who am I, what do you
@@ -408,11 +441,29 @@ export const serve = (options: ServeOptions) => {
    * signs in to, as this machine's person would run it themselves.
    */
   const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
-    const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined, [WAKE_FOR]: undefined, [STORED_ENV]: now.snapshot,
+    const hasBoard = !bare(who.profile) && who.profile.plugins.some((p) => p.id === "board")
+    const cmdWord = argv[0] === "--provider" ? argv[2] : argv[0]?.startsWith("--provider=") ? argv[1] : argv[0]
+    const isBoardCmd = hasBoard && cmdWord === "board"
+    const env: Record<string, string | undefined> = {
+      ...process.env,
+      SBXCTL_PROG: "sbx",
+      SBX_TOKEN: undefined,
+      [WAKE_FOR]: undefined,
+      [STORED_ENV]: now.snapshot,
       // Who a sandbox is, for a command a sandbox runs: only ever this process's to say.
       SBX_SANDBOX_CALLER: undefined,
       ...(options.telemetryDb ? { SBX_TELEMETRY_DATABASE_URL: options.telemetryDb } : {}),
-      ...(options.telemetrySecret ? { SBX_SANDBOX_SECRET: options.telemetrySecret } : {}),
+      ...(sandboxSecret ? { SBX_SANDBOX_SECRET: sandboxSecret } : {}),
+      ...(hasBoard && options.boardDir ? { SBX_BOARD_DIR: options.boardDir } : {}),
+      ...(isBoardCmd && listenPort !== undefined ? { SBX_BOARD_INTERNAL_URL: `http://127.0.0.1:${listenPort}/v1/board/${who.profile.name}` } : {}),
+      ...(isBoardCmd
+        ? {
+            SBX_BOARD_INTERNAL_TOKEN: signBoardUserToken(
+              { profile: who.profile.name, person: who.identity?.person ?? me(), admin: who.identity?.admin ?? true, ttlSeconds: 300 },
+              getSigningKey(),
+            ),
+          }
+        : {}),
       ...more,
     }
     if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_EMAIL: who.identity.email, SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }), SBX_TEAM_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.team ?? {} }) })
@@ -491,6 +542,7 @@ export const serve = (options: ServeOptions) => {
           // What it changed is served before it is said to be done: the next request has it.
           .then(async ([, , exit]) => {
             if (exit === 0 && changes(argv)) await reload()
+            if (exit === 0 && CHANGES_SANDBOXES.test(argv.filter((w) => !w.startsWith("-"))[0] ?? "")) invalidateSandboxCache(who.profile.name)
             send({ exit })
           })
           .catch((cause) => send({ error: text(cause) }))
@@ -520,6 +572,7 @@ export const serve = (options: ServeOptions) => {
     takes(who, argv)
     const done = await complete(who, argv, stdin)
     if (done.exit === 0 && changes(argv)) await reload()
+    if (done.exit === 0 && CHANGES_SANDBOXES.test(argv.filter((w) => !w.startsWith("-"))[0] ?? "")) invalidateSandboxCache(who.profile.name)
     return done
   }
   /** The same without asking whether a client may send it: for what this process starts itself. */
@@ -626,8 +679,135 @@ export const serve = (options: ServeOptions) => {
    * next run waits for its last, and what goes wrong is said here and tried again next minute.
    */
   const wakeEvery = options.wakeEveryMs ?? 60_000
-  let stopped = false
   const wakingNow = new Set<string>()
+  const sandboxCache = new Map<string, { readonly at: number; readonly records: ReadonlyArray<BoardSandboxRecord> }>()
+  const sandboxInflight = new Map<string, Promise<ReadonlyArray<BoardSandboxRecord>>>()
+  const invalidateSandboxCache = (profileName: string) => {
+    sandboxCache.delete(profileName)
+  }
+  const sandboxesOf = async (profile: ProfileConfig, maxAgeMs = 1_000): Promise<ReadonlyArray<BoardSandboxRecord>> => {
+    const cached = sandboxCache.get(profile.name)
+    if (maxAgeMs > 0 && cached && Date.now() - cached.at <= maxAgeMs) return cached.records
+    const inflight = sandboxInflight.get(profile.name)
+    if (inflight) return inflight
+    const p = ask<{ sandboxes: BoardSandboxRecord[] }>({ profile, identity: null, person: {} }, ["_records"])
+      .then((res) => {
+        const records = Array.isArray(res?.sandboxes) ? res.sandboxes : []
+        sandboxCache.set(profile.name, { at: Date.now(), records })
+        return records
+      })
+      .finally(() => sandboxInflight.delete(profile.name))
+    sandboxInflight.set(profile.name, p)
+    return p
+  }
+
+  /** A person, for a command run as them (gateway and inbox wakes). */
+  const callerFor = async (profile: ProfileConfig, identity: Identity): Promise<Caller> => {
+    const [settings, team] = await Promise.all([settingsOf(profile, identity.person), teamOf(profile)])
+    return { profile, identity, person: {}, settings, team }
+  }
+
+  const wakingBoardSandboxes = new Set<string>()
+  const failedBoardWakes = new Map<string, number>()
+  const inboxMatched = (items: ReadonlyArray<Record<string, unknown>>, messages: ReadonlyArray<BoardPostedMessage>): boolean =>
+    messages.some((m) =>
+      items.some((it) => {
+        const unread = Number(it.unread ?? 0)
+        if (!(unread > 0)) return false
+        const first = typeof it.first === "object" && it.first !== null ? (it.first as Record<string, unknown>) : undefined
+        const last = typeof it.last === "object" && it.last !== null ? (it.last as Record<string, unknown>) : undefined
+        const rootId = m.re ?? m.id
+        const sameThread = first?.thread === m.thread || String(it.thread ?? "") === rootId
+        if (!sameThread) return false
+        if (!last?.id) return true
+        const lastNum = Number(last.id)
+        const msgNum = Number(m.id)
+        return String(last.id) === m.id || (Number.isFinite(lastNum) && Number.isFinite(msgNum) && lastNum >= msgNum)
+      }),
+    )
+
+  const wakeForInbox = async (
+    profileName: string,
+    event: { readonly messages: ReadonlyArray<BoardPostedMessage>; readonly senderSandbox?: string },
+  ) => {
+    if (stopped || !event.messages.length) return
+    const profile = now.profiles.get(profileName)
+    if (!profile) return
+    const cfg = boardSettingsOf(profile.plugins)
+    if (!cfg?.wakeOnInbox) return
+
+    try {
+      const records = await sandboxesOf(profile, 0)
+      if (stopped) return
+      const candidates = records.filter((s) => s.status === "asleep" && s.name !== event.senderSandbox)
+      await Promise.all(
+        candidates.map(async (s) => {
+          const key = `${profile.name}/${s.name}`
+          if (stopped || wakingBoardSandboxes.has(key)) return
+          const blockedUntil = failedBoardWakes.get(key)
+          if (blockedUntil && Date.now() < blockedUntil) return
+
+          const nowSec = Math.floor(Date.now() / 1000)
+          const inboxRes = await getBoardHost()
+            .handleRequest(
+              profile.name,
+              new Request(`http://127.0.0.1/v1/board/${profile.name}/me/inbox?unread=true&limit=25`),
+              {
+                kind: "sandbox",
+                claims: {
+                  profile: profile.name,
+                  sandbox: s.name,
+                  owner: s.owner ?? "",
+                  bootId: "inbox-wake",
+                  can: cfg.can,
+                  iat: nowSec,
+                  exp: nowSec + 60,
+                },
+              },
+            )
+            .catch(() => null)
+          if (!inboxRes?.ok) return
+          let items: ReadonlyArray<Record<string, unknown>> = []
+          try {
+            const parsed = (await inboxRes.json()) as { items?: ReadonlyArray<Record<string, unknown>> }
+            items = Array.isArray(parsed.items) ? parsed.items : []
+          } catch {
+            return
+          }
+          if (!inboxMatched(items, event.messages)) return
+          if (stopped || wakingBoardSandboxes.has(key)) return
+
+          wakingBoardSandboxes.add(key)
+          try {
+            const maker = s.owner ? account(s.owner) : ""
+            const who: Caller =
+              profile.auth && maker
+                ? await callerFor(profile, { subject: `sbx-board:${maker}`, person: maker, admin: false }).catch((cause) => {
+                    say(`board wake of ${s.name} in ${profile.name}: settings for ${maker} were not read: ${text(cause)}`)
+                    return { profile, identity: { subject: `sbx-board:${maker}`, person: maker, admin: false }, person: {} }
+                  })
+                : { profile, identity: null, person: {} }
+            say(`board: waking ${s.name} in ${profile.name} for inbox message in #${event.messages[0]!.channel}`)
+            const done = await complete(who, ["up", s.name, "--no-open", "--json"], undefined)
+            if (done.exit !== 0) {
+              failedBoardWakes.set(key, Date.now() + BOARD_WAKE_FAIL_COOLDOWN_MS)
+              say(`board wake of ${s.name} in ${profile.name}: ${done.stderr.trim().split("\n").pop() || `exit ${done.exit}`}`)
+            } else {
+              failedBoardWakes.delete(key)
+            }
+          } catch (cause) {
+            failedBoardWakes.set(key, Date.now() + BOARD_WAKE_FAIL_COOLDOWN_MS)
+            say(`board wake of ${s.name} in ${profile.name}: ${text(cause)}`)
+          } finally {
+            wakingBoardSandboxes.delete(key)
+            invalidateSandboxCache(profile.name)
+          }
+        }),
+      )
+    } catch {
+      // Registry refresh failures never surface as HTTP errors to the posting sandbox.
+    }
+  }
   const wakeDue = async (profile: ProfileConfig) => {
     if (wakingNow.has(profile.name)) return
     wakingNow.add(profile.name)
@@ -764,11 +944,6 @@ export const serve = (options: ServeOptions) => {
     return undefined
   }
 
-  /** A person, for a command the gateway runs as them. */
-  const callerFor = async (profile: ProfileConfig, identity: Identity): Promise<Caller> => {
-    const [settings, team] = await Promise.all([settingsOf(profile, identity.person), teamOf(profile)])
-    return { profile, identity, person: {}, settings, team }
-  }
   const gate = gateway({
     profiles: async () => {
       const all: ProfileConfig[] = []
@@ -842,6 +1017,58 @@ export const serve = (options: ServeOptions) => {
     // The profiles and the team, as resources: each is the sbx command that does it.
     const managed = await manage(request, path, url)
     if (managed) return managed
+    if (path === "/v1/board" && request.method === "GET") {
+      const who = await caller(request, url.searchParams.get("profile"))
+      const origin = process.env.SBX_CONTROL_PUBLIC_URL?.trim().replace(/\/+$/, "") || url.origin
+      const visible: Array<{ profile: string; url: string }> = []
+      for (const name of now.profiles.keys()) {
+        if (who.identity && name !== who.profile.name && !(await admits(request, name))) continue
+        visible.push({ profile: name, url: `${origin}/v1/board/${name}` })
+      }
+      return json({ profiles: visible })
+    }
+    const boardMatch = /^\/v1\/board\/([^/]+)(\/.*)?$/.exec(path)
+    if (boardMatch) {
+      let profileName: string
+      try {
+        profileName = decodeURIComponent(boardMatch[1]!)
+      } catch {
+        throw new Refused(400, "invalid board profile name")
+      }
+      const profile = now.profiles.get(profileName)
+      if (!profile) {
+        throw new Refused(404, `this control plane has no profile called ${profileName}: it serves ${[...now.profiles.keys()].join(", ")}`)
+      }
+      const subpath = boardMatch[2] ?? ""
+      if (request.method === "GET" && (subpath === "" || subpath === "/openapi.json" || /^\/avatars\/[^/]+$/.test(subpath))) {
+        return getBoardHost().handleRequest(profileName, request, { kind: "public" })
+      }
+      const authHeader = request.headers.get("authorization") ?? ""
+      const bearer = /^Bearer\s+(\S+)$/i.exec(authHeader)?.[1] ?? ""
+      if (bearer.startsWith("v1.")) {
+        const claims = verifySandboxToken(bearer, getSigningKey())
+        if (!claims) throw new Refused(401, "invalid or expired sandbox board token")
+        if (claims.profile !== profileName) {
+          throw new Refused(403, `sandbox board token is for profile ${claims.profile}, not ${profileName}`)
+        }
+        const can = boardSettingsOf(profile.plugins)?.can ?? DEFAULT_SANDBOX_CAN
+        return getBoardHost().handleRequest(profileName, request, { kind: "sandbox", claims: { ...claims, can } })
+      }
+      if (bearer.startsWith("sbx_brd_u1.")) {
+        const claims = verifyBoardUserToken(bearer, getSigningKey())
+        if (!claims) throw new Refused(401, "invalid or expired internal board token")
+        if (claims.profile !== profileName) {
+          throw new Refused(403, `internal board token is for profile ${claims.profile}, not ${profileName}`)
+        }
+        return getBoardHost().handleRequest(profileName, request, { kind: "user", person: claims.person, admin: claims.admin })
+      }
+      const who = await caller(request, profileName)
+      return getBoardHost().handleRequest(profileName, request, {
+        kind: "user",
+        person: who.identity?.person ?? me(),
+        admin: who.identity?.admin ?? true,
+      })
+    }
     if (path === "/v1/telemetry" && request.method === "GET") {
       const who = await caller(request, url.searchParams.get("profile"))
       const staleParam = url.searchParams.get("staleSeconds")
@@ -1054,7 +1281,8 @@ export const serve = (options: ServeOptions) => {
     },
   })
   say(`serving ${[...now.profiles.keys()].join(", ") || (catalogState ? "the profiles made here" : "no profile")} on http://${options.host}:${server.port} (${hostname().split(".")[0]})${now.signIn ? `, signed in to at ${now.signIn.issuer}` : ": no sign-in, every request runs as you"}`)
+  listenPort = server.port
   if (catalogState) say(`profiles and people made here are kept in ${catalogState.description}`)
   if (wakes) say(`acting on the schedules of ${now.scheduled.map((profile) => profile.name).join(", ") || "the profiles made here"} every ${Math.round(wakeEvery / 1000)}s (\`sbx wake --due\`)`)
-  return { server, stop: () => ((stopped = true), clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), gate.stop(), void telemetryStore?.close().catch(() => {}), server.stop(true)) }
+  return { server, stop: () => ((stopped = true), clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), gate.stop(), void telemetryStore?.close().catch(() => {}), void boardHost?.close().catch(() => {}), server.stop(true)) }
 }

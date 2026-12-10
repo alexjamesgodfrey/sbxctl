@@ -1,5 +1,6 @@
 /** The built-in plugins. */
 export { aws, type AwsOptions } from "./aws/index.ts"
+export { board, type BoardOptions } from "./board/index.ts"
 export { browse, type BrowseOptions } from "./browse/index.ts"
 export { antigravity } from "./antigravity/index.ts"
 export { claude, type ClaudeOptions } from "./claude/index.ts"

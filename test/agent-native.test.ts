@@ -132,6 +132,7 @@ describe("the guide", () => {
                 codex: { auth: "api-key" },
                 codex_app: { enabled: network === "ssh" },
                 browse: { enabled: network === "ssh" },
+                board: { enabled: true },
                 sandbox: { docker: true },
                 image: { enabled: true },
                 telemetry: { enabled: true },
