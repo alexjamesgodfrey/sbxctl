@@ -40,7 +40,7 @@ if [ -n "\${GUEST_TOKEN:-}" ]; then
 fi
 unset GUEST_TOKEN
 mkdir -p /var/lib/sbx/guest /run/sbx/guest.d
-chmod 755 /usr/local/lib/sbx /run/sbx/guest.d
+chmod 755 /run/sbx /usr/local/lib/sbx /run/sbx/guest.d
 `
 
 /** Whether a process runs: one that has ended is a zombie until it is reaped, which nothing in a

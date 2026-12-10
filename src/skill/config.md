@@ -425,7 +425,7 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   changed this way: only in the control plane's config file (for a profile made on the control
   plane, an admin may set `locked`). Nor is `control.sandbox_url` changed this way. The databases
   of telemetry and of a `"sql"` sessions store (`SBX_TELEMETRY_DATABASE_URL`,
-  `SBX_SESSIONS_DATABASE_URL`, or `_FILE` for either) are set on the control plane host itself, never
+  `SBX_SESSIONS_DATABASE_URL`, `_FILE`, `_SECRET`, or `sbx serve --telemetry-db` / `--sessions-db`) are set on the control plane host itself, never
   in `config.toml` or inside sandboxes.
 - **Profiles and people made on a control plane.** `sbx profile add NAME --control` makes a
   profile for everyone who signs in there, kept by the control plane in its `[defaults]`' state

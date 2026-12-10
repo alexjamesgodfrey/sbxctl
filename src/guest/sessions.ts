@@ -19,7 +19,7 @@ import { dirname, join, sep } from "node:path"
 import { ask, reachable } from "./api.ts"
 import { GuestError, paths, readConfig, readPart, type GuestConfig } from "./config.ts"
 
-export const FILTERS = ["repo", "person", "sandbox", "harness", "branch", "since"] as const
+export const FILTERS = ["repo", "person", "sandbox", "harness", "branch", "since", "until"] as const
 export type Filter = Partial<Record<(typeof FILTERS)[number], string>>
 
 export interface SessionsPart {
@@ -91,34 +91,91 @@ const handedBody = (entry: HandedEntry) => {
     return ""
   }
 }
-const matches = (e: Summary, filter: Filter) =>
+const part = (value: string) => value.replace(/[^A-Za-z0-9._@:+-]/g, "_").replace(/^\.+/, "_") || "_"
+const normalizeRepo = (raw: string): string => {
+  const trimmed = raw.trim()
+  if (!trimmed) return "_none/_none"
+  if (/^[A-Za-z0-9._@:+-]+\/[A-Za-z0-9._@:+-]+$/.test(trimmed)) return trimmed
+  const found = /^(?:[a-z+]+:\/\/)?(?:[^@/]+@)?([^/:]+)[/:](.+?)(?:\.git)?\/*$/i.exec(trimmed)
+  if (!found) return "_none/_none"
+  const names = found[2]!.split("/").filter(Boolean)
+  if (names.length < 2) return "_none/_none"
+  const name = names.pop()!
+  const owner = (found[1]!.toLowerCase() === "github.com" ? "" : `${found[1]}_`) + names.join("_")
+  return `${part(owner)}/${part(name)}`
+}
+const parseTime = (raw: string, field: string, allowRelative: boolean): number => {
+  if (allowRelative) {
+    const rel = /^(\d+)([smhd])$/i.exec(raw.trim())
+    if (rel) {
+      const mult = { s: 1e3, m: 6e4, h: 36e5, d: 864e5 }[rel[2]!.toLowerCase() as "s"]
+      return Date.now() - Number(rel[1]) * mult
+    }
+  }
+  const ms = Date.parse(raw)
+  if (!Number.isFinite(ms)) {
+    throw new GuestError(`--${field} is ${allowRelative ? "an ISO time or a span (30m, 2h, 7d)" : "an ISO time"}, not ${JSON.stringify(raw)}`)
+  }
+  return ms
+}
+const matches = (
+  e: Summary,
+  filter: { repo?: string; person?: string; sandbox?: string; harness?: string; branch?: string; sinceMs?: number; untilMs?: number },
+) =>
   (!filter.repo || e.repo === filter.repo) &&
   (!filter.person || e.person === filter.person) &&
   (!filter.sandbox || e.sandbox === filter.sandbox) &&
-  (!filter.harness || e.harness === filter.harness) &&
+  (!filter.harness || e.harness.toLowerCase() === filter.harness) &&
   (!filter.branch || e.branch === filter.branch) &&
-  (!filter.since || e.updatedAt >= filter.since)
-const limitOf = (raw?: string) => {
-  if (raw === undefined) return 20
+  (filter.sinceMs === undefined || Date.parse(e.updatedAt) >= filter.sinceMs) &&
+  (filter.untilMs === undefined || Date.parse(e.updatedAt) <= filter.untilMs)
+const intOpt = (raw: string | undefined, flag: string, min: number, max: number, fallbackVal?: number): number => {
+  if (raw === undefined) {
+    if (fallbackVal !== undefined) return fallbackVal
+    throw new GuestError(`--${flag} is missing`)
+  }
   const n = Number(raw)
-  if (!Number.isInteger(n) || n < 1 || n > 100) throw new GuestError(`--limit is a whole number from 1 to 100, not ${JSON.stringify(raw)}`)
+  if (!raw.trim() || !Number.isInteger(n) || n < min || n > max) {
+    throw new GuestError(`--${flag} is a whole number from ${min} to ${max}, not ${JSON.stringify(raw)}`)
+  }
   return n
 }
+const limitOf = (raw?: string) => intOpt(raw, "limit", 1, 100, 20)
+const offsetOf = (raw?: string, max = 10_000) => intOpt(raw, "offset", 0, max, 0)
+const maxCharsOf = (raw?: string) => (raw === undefined ? undefined : intOpt(raw, "max-chars", 1, 2_000_000))
+const handedFilterOf = (filter: Filter) => ({
+  ...(filter.repo ? { repo: normalizeRepo(filter.repo) } : {}),
+  ...(filter.person ? { person: filter.person } : {}),
+  ...(filter.sandbox ? { sandbox: filter.sandbox } : {}),
+  ...(filter.harness ? { harness: filter.harness.toLowerCase() } : {}),
+  ...(filter.branch ? { branch: filter.branch } : {}),
+  ...(filter.since ? { sinceMs: parseTime(filter.since, "since", true) } : {}),
+  ...(filter.until ? { untilMs: parseTime(filter.until, "until", false) } : {}),
+})
 
 // ---------------------------------------------------------------- search, ls, show
 
-const options = (filter: Filter, limit?: string) => ({ ...filter, ...(limit ? { limit } : {}) })
+const options = (filter: Filter, limit?: string, offset?: string) => ({
+  ...filter,
+  ...(limit !== undefined ? { limit } : {}),
+  ...(offset !== undefined ? { offset } : {}),
+})
 
-export const sessionsSearch = async (query: string, filter: Filter, limit?: string): Promise<{ source: string; total: number; results: Hit[] }> => {
+export const sessionsSearch = async (query: string, filter: Filter, limit?: string, offset?: string): Promise<{ source: string; total: number; results: Hit[] }> => {
+  const cleanQuery = query.trim()
+  if (!cleanQuery) throw new GuestError("say what to look for: sbx sessions search QUERY")
+  const lim = limitOf(limit)
+  const off = offsetOf(offset, 10_000)
   const config = readConfig()
   if (remote(config)) {
-    const done = await ask<{ total: number; results: Hit[] }>(config, "sessions search", [query], options(filter, limit))
+    const done = await ask<{ total: number; results: Hit[] }>(config, "sessions search", [cleanQuery], options(filter, limit, offset))
     return { source: "control plane", total: done.total, results: done.results }
   }
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+  const checked = handedFilterOf(filter)
+  const words = cleanQuery.toLowerCase().split(/\s+/).filter(Boolean)
   const found: Hit[] = []
   for (const e of handed()) {
-    if (!matches(e, filter)) continue
+    if (!matches(e, checked)) continue
     const body = handedBody(e)
     const low = `${e.title}\n${body}`.toLowerCase()
     if (!words.every((w) => low.includes(w))) continue
@@ -126,38 +183,59 @@ export const sessionsSearch = async (query: string, filter: Filter, limit?: stri
     const { file: _file, ...row } = e
     found.push({ ...row, snippet: at >= 0 ? body.slice(Math.max(0, at - 80), at + 200).replace(/\s+/g, " ").trim() : "" })
   }
-  return { source: fallback(config), total: found.length, results: found.slice(0, limitOf(limit)) }
+  return { source: fallback(config), total: found.length, results: found.slice(off, off + lim) }
 }
 
-export const sessionsList = async (filter: Filter, limit?: string): Promise<{ source: string; total: number; sessions: Summary[] }> => {
+export const sessionsList = async (filter: Filter, limit?: string, offset?: string): Promise<{ source: string; total: number; sessions: Summary[] }> => {
+  const lim = limitOf(limit)
+  const off = offsetOf(offset, 10_000)
   const config = readConfig()
   if (remote(config)) {
-    const done = await ask<{ total: number; sessions: Summary[] }>(config, "sessions ls", [], options(filter, limit))
+    const done = await ask<{ total: number; sessions: Summary[] }>(config, "sessions ls", [], options(filter, limit, offset))
     return { source: "control plane", total: done.total, sessions: done.sessions }
   }
+  const checked = handedFilterOf(filter)
   const all = handed()
-    .filter((e) => matches(e, filter))
+    .filter((e) => matches(e, checked))
     .map(({ file: _file, ...row }) => row as Summary)
-  return { source: fallback(config), total: all.length, sessions: all.slice(0, limitOf(limit)) }
+  return { source: fallback(config), total: all.length, sessions: all.slice(off, off + lim) }
 }
 
-export const sessionsShow = async (id: string, opts: { sandbox?: string; harness?: string; maxChars?: string }): Promise<{ source: string; session: Summary & { transcript: string; truncated: boolean } }> => {
+const sliceTranscript = (body: string, maxChars?: number, offset?: number) => {
+  const start = offset !== undefined && offset > 0 ? Math.min(offset, body.length) : 0
+  const cap = maxChars !== undefined ? maxChars : body.length - start
+  const transcript = body.slice(start, start + cap)
+  return { transcript, truncated: start + transcript.length < body.length, chars: body.length }
+}
+
+export const sessionsShow = async (
+  id: string,
+  opts: { sandbox?: string; harness?: string; maxChars?: string; offset?: string },
+): Promise<{ source: string; session: Summary & { transcript: string; truncated: boolean } }> => {
+  const cleanId = id.trim()
+  if (!cleanId) throw new GuestError("say which session: sbx sessions show ID (sbx sessions ls lists them)")
+  const maxChars = maxCharsOf(opts.maxChars)
+  const offset = opts.offset !== undefined ? offsetOf(opts.offset, 2_000_000) : undefined
   const config = readConfig()
-  const maxChars = opts.maxChars === undefined ? undefined : Number(opts.maxChars)
-  if (maxChars !== undefined && (!Number.isInteger(maxChars) || maxChars < 1)) throw new GuestError(`--max-chars is a whole number above 0, not ${JSON.stringify(opts.maxChars)}`)
   if (remote(config)) {
-    const done = await ask<{ session: Summary & { transcript: string; truncated: boolean } }>(config, "sessions show", [id], { ...(opts.sandbox ? { sandbox: opts.sandbox } : {}), ...(opts.harness ? { harness: opts.harness } : {}), ...(maxChars ? { "max-chars": String(maxChars) } : {}) })
+    const done = await ask<{ session: Summary & { transcript: string; truncated: boolean } }>(config, "sessions show", [cleanId], {
+      ...(opts.sandbox ? { sandbox: opts.sandbox } : {}),
+      ...(opts.harness ? { harness: opts.harness } : {}),
+      ...(maxChars !== undefined ? { "max-chars": String(maxChars) } : {}),
+      ...(offset !== undefined ? { offset: String(offset) } : {}),
+    })
     return { source: "control plane", session: done.session }
   }
-  const all = handed().filter((e) => (!opts.sandbox || e.sandbox === opts.sandbox) && (!opts.harness || e.harness === opts.harness))
-  const exact = all.filter((e) => e.id === id)
-  const found = exact.length ? exact : all.filter((e) => e.id.startsWith(id))
-  if (!found.length) throw new GuestError(`no session ${id} in ${fallback(config)}`)
-  if (found.length > 1) throw new GuestError(`${id} names ${found.length} sessions: say more of the id, or --sandbox, --harness`)
+  const harness = opts.harness?.toLowerCase()
+  const all = handed().filter((e) => (!opts.sandbox || e.sandbox === opts.sandbox) && (!harness || e.harness.toLowerCase() === harness))
+  const exact = all.filter((e) => e.id === cleanId)
+  const found = exact.length ? exact : all.filter((e) => e.id.startsWith(cleanId))
+  if (!found.length) throw new GuestError(`no session ${cleanId} in ${fallback(config)}`)
+  if (found.length > 1) throw new GuestError(`${cleanId} names ${found.length} sessions: say more of the id, or --sandbox, --harness`)
   const { file: _file, ...row } = found[0]!
   const body = handedBody(found[0]!)
-  const cut = maxChars !== undefined && body.length > maxChars
-  return { source: fallback(config), session: { ...row, transcript: cut ? body.slice(0, maxChars) : body, truncated: cut } }
+  const sliced = sliceTranscript(body, maxChars, offset)
+  return { source: fallback(config), session: { ...row, ...sliced } }
 }
 
 /** Take what the sbx that woke the sandbox hands it (stdin: { files: { path: text } }), in place of what was there. */
@@ -270,12 +348,15 @@ export const sessionsPush = async (say: (line: string) => void): Promise<{ sent:
       {},
       JSON.stringify({ repo: config.repo ?? "", branch: branch && branch !== "HEAD" ? branch : (config.branch ?? ""), commit: /^[0-9a-f]{40}$/.test(commit) ? commit : "", sessions: each }),
     )
-    for (const [store, why] of Object.entries(done.failed ?? {})) warnings.push(`the ${store} store did not take them: ${why}`)
+    const failedStores = Object.entries(done.failed ?? {})
+    for (const [store, why] of failedStores) warnings.push(`the ${store} store did not take them: ${why}`)
     stored += Math.max(0, ...Object.values(done.stored ?? {}))
     skipped += Math.max(0, ...Object.values(done.skipped ?? {}))
-    // Remembered once the control plane has them: a batch that failed is sent again next time.
-    for (const one of each) (sent[one.harness] ??= {})[one.id] = one.updatedAt
-    writeSent(sent)
+    // Remembered only once every configured store took (or already held) the batch, so partial failures are retried.
+    if (!failedStores.length) {
+      for (const one of each) (sent[one.harness] ??= {})[one.id] = one.updatedAt
+      writeSent(sent)
+    }
   }
   say(`sessions: sent ${found.length} in ${batches.length} request(s)`)
   return { sent: stored, skipped, batches: batches.length, warnings }

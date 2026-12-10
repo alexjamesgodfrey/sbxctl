@@ -13,7 +13,8 @@
  * a store can tell (the same updatedAt, the same text), and written again where it cannot,
  * which changes nothing.
  */
-import { allEntries, indexKey, itemPrefix, part, readIndex, repoKey, NO_REPO, writeIndex, type Entry, type KnowledgeStore } from "../core/knowledge.ts"
+import { allEntries, indexKey, itemPrefix, part, readIndex, writeIndex, type Entry, type KnowledgeStore } from "../core/knowledge.ts"
+import { currentRequestContext } from "../core/context.ts"
 import { normalizeRepoKey, openSessionSearchStore, type SessionSearchStore } from "./sql.ts"
 
 const FOLDER = "sessions"
@@ -28,6 +29,8 @@ export interface IncomingSession {
   readonly updatedAt: string
   readonly createdAt?: string | null
   readonly cwd?: string | null
+  readonly branch?: string | null
+  readonly commit?: string | null
   readonly transcript: string
   /** The harness's own record, for a harness that can take a session back. */
   readonly native?: string | null
@@ -97,7 +100,14 @@ export interface SessionStore {
   readonly put: (target: Target, sessions: ReadonlyArray<IncomingSession>) => Promise<{ readonly stored: number; readonly skipped: number }>
   readonly list: (filter: Filter) => Promise<{ readonly total: number; readonly sessions: ReadonlyArray<SessionSummary> }>
   readonly search: (query: string, filter: Filter) => Promise<{ readonly total: number; readonly results: ReadonlyArray<SessionHit> }>
-  readonly get: (filter: Filter, id: string, maxChars?: number) => Promise<Found>
+  readonly get: (filter: Filter, id: string, maxChars?: number, offset?: number) => Promise<Found>
+  /** Initialize or verify the store's backing schema, where the store has one. */
+  readonly setup?: () => Promise<{ readonly dialect?: string; readonly description: string }>
+  readonly deleteSession?: (
+    filter: { readonly profile: string; readonly sandbox?: string; readonly harness?: string; readonly person?: string; readonly repo?: string },
+    id: string,
+  ) => Promise<number>
+  readonly deleteBySandbox?: (profile: string, sandbox: string) => Promise<number>
   /** The harness's own record of a session, where the store keeps one. */
   readonly native?: (session: SessionSummary) => Promise<string | null>
   readonly close: () => Promise<void>
@@ -173,6 +183,8 @@ export const knowledgeSessions = (store: KnowledgeStore): SessionStore => {
           continue
         }
         const at = `${itemPrefix(target.repo, target.person, FOLDER, target.sandbox)}${part(s.harness)}/${part(s.id)}`
+        const branch = s.branch !== undefined ? s.branch : target.branch
+        const commit = s.commit !== undefined ? s.commit : target.commit
         const entry: Entry = {
           v: 1,
           folder: FOLDER,
@@ -188,8 +200,8 @@ export const knowledgeSessions = (store: KnowledgeStore): SessionStore => {
             harness: s.harness,
             profile: target.profile,
             chars: String(s.transcript.length),
-            ...(target.branch ? { branch: target.branch } : {}),
-            ...(target.commit ? { commit: target.commit } : {}),
+            ...(branch ? { branch } : {}),
+            ...(commit ? { commit } : {}),
             ...(s.cwd ? { cwd: s.cwd } : {}),
             ...(s.native ? { nativeKey: `${at}/native` } : {}),
           },
@@ -220,14 +232,70 @@ export const knowledgeSessions = (store: KnowledgeStore): SessionStore => {
       }
       return { total: found.length, results: page(found, filter) }
     },
-    get: async (filter, id, maxChars) => {
+    get: async (filter, id, maxChars, offset) => {
       const found = await entryOf(filter, id)
       if (!found.length) return { kind: "not_found" }
       if (found.length > 1) return { kind: "ambiguous", matches: found.slice(0, 20).map(summary) }
       const e = found[0]!
       const body = (await store.get(e.bodyKey)) ?? ""
-      const cut = maxChars !== undefined && body.length > maxChars
-      return { kind: "found", session: { ...summary(e), chars: body.length, transcript: cut ? body.slice(0, maxChars) : body, truncated: cut } }
+      const start = offset !== undefined && offset > 0 ? Math.min(Math.floor(offset), body.length) : 0
+      const cap = maxChars !== undefined && maxChars > 0 ? Math.floor(maxChars) : body.length - start
+      const slice = body.slice(start, start + cap)
+      const truncated = start + slice.length < body.length
+      return { kind: "found", session: { ...summary(e), chars: body.length, transcript: slice, truncated } }
+    },
+    deleteSession: async (filter, id) => {
+      const repo = filter.repo ? normalizeRepoKey(filter.repo) : undefined
+      const matched = (await allEntries(store, FOLDER, repo)).filter(
+        (e) =>
+          e.id === id &&
+          (!filter.sandbox || e.source === filter.sandbox) &&
+          (!filter.person || e.person === filter.person) &&
+          (!filter.harness || e.extra?.harness === filter.harness.toLowerCase()) &&
+          (!e.extra?.profile || e.extra.profile === filter.profile),
+      )
+      if (!matched.length) return 0
+      const groups = new Map<string, Entry[]>()
+      for (const e of matched) {
+        const key = `${e.repo}\0${e.person}\0${e.source}`
+        groups.set(key, [...(groups.get(key) ?? []), e])
+      }
+      let removed = 0
+      for (const group of groups.values()) {
+        const first = group[0]!
+        const removeKeys = new Set(group.map((e) => `${e.extra?.harness ?? ""}\0${e.id}`))
+        const current = await readIndex(store, first.repo, first.person, FOLDER, first.source)
+        const kept = current.filter((e) => !removeKeys.has(`${e.extra?.harness ?? ""}\0${e.id}`))
+        const delta = current.length - kept.length
+        if (delta > 0) {
+          await writeIndex(store, first.repo, first.person, FOLDER, first.source, kept)
+          removed += delta
+        }
+      }
+      return removed
+    },
+    deleteBySandbox: async (profile, sandbox) => {
+      const matched = (await allEntries(store, FOLDER)).filter(
+        (e) => e.source === sandbox && (!e.extra?.profile || e.extra.profile === profile),
+      )
+      if (!matched.length) return 0
+      const groups = new Map<string, Entry[]>()
+      for (const e of matched) {
+        const key = `${e.repo}\0${e.person}\0${e.source}`
+        groups.set(key, [...(groups.get(key) ?? []), e])
+      }
+      let removed = 0
+      for (const group of groups.values()) {
+        const first = group[0]!
+        const current = await readIndex(store, first.repo, first.person, FOLDER, first.source)
+        const kept = current.filter((e) => e.extra?.profile && e.extra.profile !== profile)
+        const delta = current.length - kept.length
+        if (delta > 0) {
+          await writeIndex(store, first.repo, first.person, FOLDER, first.source, kept)
+          removed += delta
+        }
+      }
+      return removed
     },
     native: async (session) => {
       const e = (await readIndex(store, session.repo, session.person, FOLDER, session.sandbox)).find((one) => one.id === session.id && (one.extra?.harness ?? "") === session.harness)
@@ -240,8 +308,13 @@ export const knowledgeSessions = (store: KnowledgeStore): SessionStore => {
 // ---------------------------------------------------------------- a database with an index
 
 export const sqlSessions = (options: { readonly url?: string; readonly stateDir?: string } = {}): SessionStore => {
-  let db: SessionSearchStore | undefined
-  const open = () => (db ??= openSessionSearchStore(options))
+  let owned: SessionSearchStore | undefined
+  let borrowed: SessionSearchStore | undefined
+  const open = () => {
+    const shared = currentRequestContext()?.sessionSearchStore?.(options.url, options.stateDir)
+    if (shared) return (borrowed = shared)
+    return (owned ??= openSessionSearchStore(options))
+  }
   const summary = (s: { profile: string; sandbox: string; owner: string; repo: string; branch: string | null; commit: string | null; harness: string; id: string; title: string; cwd: string | null; createdAt: string | null; updatedAt: string; transcriptChars: number }): SessionSummary => ({
     id: s.id,
     title: s.title,
@@ -264,6 +337,11 @@ export const sqlSessions = (options: { readonly url?: string; readonly stateDir?
       return open().description
     },
     indexed: true,
+    setup: async () => {
+      const store = open()
+      await store.setup()
+      return { dialect: store.dialect, description: store.description }
+    },
     known: async (target) => {
       const raw = await open().known(target.profile, target.sandbox)
       return Object.fromEntries(Object.entries(raw).map(([harness, ids]) => [harness, Object.fromEntries(Object.entries(ids).map(([id, at]) => [id, sameTime(at)]))]))
@@ -288,8 +366,8 @@ export const sqlSessions = (options: { readonly url?: string; readonly stateDir?
               cwd: s.cwd ? s.cwd.slice(0, 500) : null,
               createdAt: s.createdAt && Number.isFinite(Date.parse(s.createdAt)) ? new Date(s.createdAt).toISOString() : null,
               updatedAt: Number.isFinite(Date.parse(s.updatedAt)) ? new Date(s.updatedAt).toISOString() : new Date().toISOString(),
-              branch: target.branch ?? null,
-              commit: target.commit ?? null,
+              branch: s.branch !== undefined ? s.branch : (target.branch ?? null),
+              commit: s.commit !== undefined ? s.commit : (target.commit ?? null),
             })),
           },
         )
@@ -307,13 +385,27 @@ export const sqlSessions = (options: { readonly url?: string; readonly stateDir?
       // Plain text: the database marks the words it matched, which reads as noise to people and agents alike.
       return { total: done.total, results: done.results.map((hit) => ({ ...summary(hit), snippet: hit.snippet.replace(/<<|>>/g, ""), score: hit.score })) }
     },
-    get: async (filter, id, maxChars) => {
-      const got = await open().get(filter.profile, id, { ...(filter.sandbox ? { sandbox: filter.sandbox } : {}), ...(filter.harness ? { harness: filter.harness } : {}), ...(maxChars !== undefined ? { maxChars } : {}) })
+    get: async (filter, id, maxChars, offset) => {
+      const got = await open().get(filter.profile, id, {
+        ...(filter.sandbox ? { sandbox: filter.sandbox } : {}),
+        ...(filter.harness ? { harness: filter.harness } : {}),
+        ...(maxChars !== undefined ? { maxChars } : {}),
+        ...(offset !== undefined ? { offset } : {}),
+      })
       if (got.kind === "not_found") return got
       if (got.kind === "ambiguous") return { kind: "ambiguous", matches: got.matches.map(summary) }
       return { kind: "found", session: { ...summary(got.session), transcript: got.session.transcript, truncated: got.session.truncated } }
     },
+    deleteSession: (filter, id) =>
+      open().deleteSession(filter.profile, id, {
+        ...(filter.sandbox ? { sandbox: filter.sandbox } : {}),
+        ...(filter.harness ? { harness: filter.harness } : {}),
+      }),
+    deleteBySandbox: (profile, sandbox) => open().deleteBySandbox(profile, sandbox),
     close: async () => {
+      borrowed = undefined
+      const db = owned
+      owned = undefined
       await db?.close()
     },
   }
@@ -373,5 +465,5 @@ export const sessionStores = (stores: ReadonlyArray<SessionStore>): SessionStore
 }
 
 /** The repo of a sandbox as the stores name it. */
-export const repoOf = (repo: string | null | undefined) => (repo ? repoKey(repo) : NO_REPO)
+export const repoOf = (repo: string | null | undefined) => normalizeRepoKey(repo)
 export { indexKey }

@@ -10,6 +10,7 @@
  * where <base> is the profile of yours that the repo's profile `extends`.
  */
 import { readFileSync } from "node:fs"
+import { envOf } from "./context.ts"
 import { servedSettings } from "./person-settings.ts"
 import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from "./team-settings.ts"
 import { authWithTeam, DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
@@ -1085,10 +1086,10 @@ export const tomlRoot = (path: string, catalog: Catalog | undefined = servedCata
       const person = personLayer(name, locked)
       const team = servedTeamSettings(name)
       // An admin may change the team's too, on the control plane (`sbx profile set`), save what stays in the file.
-      const admin = process.env.SBX_PERSON_ADMIN === "1"
+      const admin = envOf("SBX_PERSON_ADMIN") === "1"
       const made = stored.includes(name) ? catalog!.profiles[name]! : undefined
       // A profile made on the control plane is its maker's and the admins' to change, as it was made.
-      const owner = admin || (made !== undefined && made.by === process.env.SBX_USER)
+      const owner = admin || (made !== undefined && made.by === envOf("SBX_USER"))
       const isKeyLocked = (key: string) => isLocked(key, locked)
       // Seen by a person through a control plane, this file is the team's, and theirs is what it keeps for them.
       return describe(
@@ -1130,7 +1131,7 @@ const personLayer = (name: string, locked: ReadonlyArray<string> = []): { kept: 
   if (!given) return undefined
   const found = filterPersonal(renamed(given), { allowed: PERSON_ONLY, locked })
   // Kept before this rule, or written around it: a secret that is not theirs is left out.
-  const person = process.env.SBX_USER ?? ""
+  const person = envOf("SBX_USER") ?? ""
   for (const [section, values] of Object.entries(found.kept)) {
     if (!isTable(values)) continue
     for (const [key, value] of Object.entries(values)) {

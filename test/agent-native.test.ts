@@ -135,6 +135,7 @@ describe("the guide", () => {
                 board: { enabled: true },
                 sandbox: { docker: true },
                 image: { enabled: true },
+                sessions: { enabled: true },
                 telemetry: { enabled: true },
               },
             },

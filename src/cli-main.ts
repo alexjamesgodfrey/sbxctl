@@ -6,9 +6,11 @@ import { dirname, join } from "node:path"
 import { parse } from "smol-toml"
 import { parseArgs } from "node:util"
 import { Cause, Effect, Exit } from "effect"
-import { COMMANDS, commandLine, rowsFor } from "./commands.ts"
+import { COMMANDS, commandLine, helpText, rowsFor, usageText } from "./commands.ts"
+import { NO_PROVIDER, splitCliArgv } from "./cli-parse.ts"
 import { checkConfig, configPaths, lockedProblems, meant, meantSetting } from "./core/check.ts"
 import { loadRepo, loadRoot, loadUser, onProvider, profileDir, providersOf, type ProfileConfig, type Root } from "./core/config.ts"
+import { currentEnv, currentRequestContext, envOf, readStdinText } from "./core/context.ts"
 import { makeEngine, type Engine, type WakeOutcome, type WakeRun } from "./core/engine.ts"
 import { CONFIG_DIR, duration, repoUrl, say } from "./core/host.ts"
 import { publishedPorts, type Finding, type PluginCommand, type SandboxPlugin } from "./core/plugin.ts"
@@ -60,6 +62,8 @@ const addresses = (urls: ReadonlyArray<{ name: string; url: string }>) =>
 const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2))
 
 const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
+
+const resolveRoot = () => currentRequestContext()?.root ?? loadRoot()
 
 /** Run an Effect to the end; an SbxError becomes its message, anything else is shown in full. */
 const execute = async <A>(effect: Effect.Effect<A, SbxError>): Promise<A> => {
@@ -219,14 +223,14 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       // Only what the request carries: a file on the control plane is not the person's to read.
       if (v.settings !== undefined && v.settings !== "-") throw fail("--settings is - here: what the request carries on stdin")
       if (v.default) throw fail("--default is about a person's own machine: set it there, `sbx profile default NAME`")
-      return manage.addServed(await loadRoot(), {
+      return manage.addServed(await resolveRoot(), {
         name, ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}), ...(v.repo !== undefined ? { repo: v.repo } : {}), ...(v.like !== undefined ? { like: v.like } : {}),
-        set: v.set ?? [], ...(v.settings !== undefined ? { settings: await Bun.stdin.text() } : {}), dryRun: v["dry-run"] ?? false, json: v.json ?? false,
+        set: v.set ?? [], ...(v.settings !== undefined ? { settings: await readStdinText() } : {}), dryRun: v["dry-run"] ?? false, json: v.json ?? false,
       })
     }
     const here = await loadRoot().catch(() => null)
     const url = await manage.controlPlaneFor(here, parsed.profile)
-    const settings = v.settings === undefined ? undefined : v.settings === "-" ? await Bun.stdin.text() : readFileSync(v.settings, "utf8")
+    const settings = v.settings === undefined ? undefined : v.settings === "-" ? await readStdinText() : readFileSync(v.settings, "utf8")
     const argv = [
       "profile", "add", name, ...(parsed.provider !== undefined ? ["--provider", parsed.provider] : []), ...(v.repo !== undefined ? ["--repo", v.repo] : []), ...(v.like !== undefined ? ["--like", v.like] : []),
       ...(v.set ?? []).flatMap((one) => ["--set", one]), ...(settings !== undefined ? ["--settings", "-"] : []), ...(v["dry-run"] ? ["--dry-run"] : []), ...(v.json ? ["--json"] : []),
@@ -257,7 +261,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     if (v.admin && v["not-admin"]) throw fail("--admin or --not-admin, not both")
     const manage = await import("./control/manage.ts")
     if (served()) {
-      return manage.teamServed(await loadRoot(), { action, ...(email !== undefined ? { email } : {}), ...(v.admin ? { admin: true } : v["not-admin"] ? { admin: false } : {}), ...(v.name !== undefined ? { name: v.name } : {}), json: v.json ?? false })
+      return manage.teamServed(await resolveRoot(), { action, ...(email !== undefined ? { email } : {}), ...(v.admin ? { admin: true } : v["not-admin"] ? { admin: false } : {}), ...(v.name !== undefined ? { name: v.name } : {}), json: v.json ?? false })
     }
     const url = await manage.controlPlaneFor(await loadRoot().catch(() => null), parsed.profile)
     const { runRemote } = await import("./control/client.ts")
@@ -330,7 +334,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       if (!from || extra !== undefined) throw fail(`usage: ${prog} config import FILE [--repo R] [--replace] [--dry-run] [--json] (FILE - reads it from stdin)`)
       if (existsSync(join(CONFIG_DIR, "sbxctl.config.ts"))) throw fail(`your configuration is code (${join(CONFIG_DIR, "sbxctl.config.ts")}), which import does not change: add the profiles to it there`)
       if (from !== "-" && !existsSync(from)) throw fail(`there is no file ${from}`)
-      const text = from === "-" ? await Bun.stdin.text() : readFileSync(from, "utf8")
+      const text = from === "-" ? await readStdinText() : readFileSync(from, "utf8")
       const path = join(CONFIG_DIR, "config.toml")
       const before = existsSync(path) ? readFileSync(path, "utf8") : ""
       let made: ReturnType<typeof withImported>
@@ -452,7 +456,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     let from: { profile: string; commands: Array<{ name: string; args: string; summary: string; plugin: string; options: string[] }> } | undefined
     let note: string | undefined
     try {
-      const loaded = await loadRoot()
+      const loaded = await resolveRoot()
       const profileName = parsed.profile ?? loaded.defaultProfile
       from = {
         profile: profileName,
@@ -537,7 +541,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     if (command === "login") {
       const { run } = await import("./core/host.ts")
       const me = await client.login(url, {
-        ...(v["token-stdin"] ? { token: await Bun.stdin.text() } : {}),
+        ...(v["token-stdin"] ? { token: await readStdinText() } : {}),
         say,
         // Opened for a person at a terminal; a program reads the address from stderr.
         ...(!v["no-open"] && process.stderr.isTTY && process.platform === "darwin" ? { open: (address: string) => void run("open", [address]) } : {}),
@@ -573,10 +577,10 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
 
   let root: Root
   try {
-    root = await loadRoot()
+    root = await resolveRoot()
     // A profile someone made on a control plane since this machine last asked it for its profiles.
     const asked = parsed.profile ?? (command === "profile" && ["show", "settings", "set", "unset", "history", "default", "rm"].includes(rest[0] ?? "") ? rest.slice(1).find((word) => !word.startsWith("-")) : undefined)
-    if (asked && !root.names.includes(asked) && !served()) {
+    if (!currentRequestContext()?.root && asked && !root.names.includes(asked) && !served()) {
       const { signedInUrls } = await import("./control/client.ts")
       if (signedInUrls().length) root = await loadRoot(process.cwd(), { freshHanded: true })
     }
@@ -598,7 +602,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         `Read it, then \`${prog} trust\`. (SBX_REPO=off runs a command without it.)`,
     )
   }
-  const store = new Store()
+  const store = currentRequestContext()?.store ?? new Store()
 
   const sharedProfiles = () =>
     root.names.filter((profileName) => {
@@ -649,7 +653,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
 
   switch (command) {
     case "serve": {
-      const v = values({ host: { type: "string" }, port: { type: "string" }, "telemetry-db": { type: "string" }, "board-dir": { type: "string" } }).values
+      const v = values({ host: { type: "string" }, port: { type: "string" }, "telemetry-db": { type: "string" }, "sessions-db": { type: "string" }, "board-dir": { type: "string" } }).values
       const port = Number(v.port ?? 8321)
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw fail(`--port is a port number, not ${JSON.stringify(v.port)}`)
       const { serve } = await import("./control/server.ts")
@@ -660,6 +664,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           port,
           say,
           ...(v["telemetry-db"] ? { telemetryDb: v["telemetry-db"] } : {}),
+          ...(v["sessions-db"] ? { sessionsDb: v["sessions-db"] } : {}),
           ...(v["board-dir"] ? { boardDir: v["board-dir"] } : {}),
         })
       } catch (cause) {
@@ -834,7 +839,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           }
           // On a control plane, `scope`: where `profile set` would keep a change by the one who
           // asked ("yours", "team"), or null when it is not theirs to change; and `admin`.
-          const admin = served() && process.env.SBX_PERSON_ADMIN === "1"
+          const admin = served() && envOf("SBX_PERSON_ADMIN") === "1"
           const madeThere = served() && (await import("./control/manage.ts")).isStoredSet(root, name)
           const locked = settings.locked ?? []
           const personAllowed = PERSON_ONLY.filter((k) => !isLocked(k, locked))
@@ -861,7 +866,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         console.log(
           settings.repo && settings.shared
             ? "  * yours to change, for this machine: `sbx profile set NAME SECTION.KEY VALUE`; the rest is the repo's\n"
-            : served() && process.env.SBX_PERSON_ADMIN === "1"
+            : served() && envOf("SBX_PERSON_ADMIN") === "1"
               ? "  * yours to change: `sbx profile set NAME SECTION.KEY VALUE`. As an admin, that changes the team's settings for everyone, save those that are yours alone (--team: the team's for those too)\n"
               : "  * yours to change: `sbx profile set NAME SECTION.KEY VALUE`\n",
         )
@@ -945,17 +950,17 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           }
         }
         if (given.values.team && !served()) throw fail(`--team is for a profile used through its control plane, which keeps the team's settings: ${name}'s are in ${settings.source}, \`${prog} profile set ${name} ${key} ...\` without --team changes that`)
-        const admin = process.env.SBX_PERSON_ADMIN === "1"
+        const admin = envOf("SBX_PERSON_ADMIN") === "1"
         const personAllowed = PERSON_ONLY.filter((k) => !isLocked(k, locked))
         // Allow clearing a stale personal setting on a control plane even after it became locked.
         if (served() && action === "unset" && !given.values.team && !admin && !personAllowed.includes(key) && PERSON_ONLY.includes(key)) {
           const state = root.profile(name).state
           if (state) {
-            const existing = await readPersonSettings(state, name, process.env.SBX_USER!)
+            const existing = await readPersonSettings(state, name, envOf("SBX_USER")!)
             const dot = key.indexOf(".")
             const [sec, sub] = dot < 0 ? ["", key] : [key.slice(0, dot), key.slice(dot + 1)]
             if (sec && existing[sec]?.[sub] !== undefined) {
-              await writePersonSetting(state, name, process.env.SBX_USER!, key, undefined)
+              await writePersonSetting(state, name, envOf("SBX_USER")!, key, undefined)
               say(`${name}: ${key} unset (yours, kept by the control plane)`)
               if (json) printJson({ profile: name, setting: key, value: null, changed: true, kept: "control plane" })
               return 0
@@ -983,7 +988,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
               throw fail(`${key} = ${literal} would leave ${name} unusable for everyone, so it was not changed: ${text(cause)}`)
             }
           }
-          const { changed } = await writeTeamSetting(state, name, process.env.SBX_USER!, key, now)
+          const { changed } = await writeTeamSetting(state, name, envOf("SBX_USER")!, key, now)
           say(changed ? (action === "set" ? `${name}: ${key} = ${literal} (the team's, for everyone, kept by the control plane)` : `${name}: ${key} unset (the team's, kept by the control plane): the file's value counts again`) : `${key} of ${name} was already ${action === "set" ? value : "unset"} for the team`)
           if (json) printJson({ profile: name, setting: key, value: now ?? null, changed, kept: "control plane", layer: "team" })
           return 0
@@ -992,9 +997,9 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         if (served()) {
           const state = root.profile(name).state
           if (!state) throw fail(`${name} keeps nothing for its people (it has no [state]): your settings for it can't be kept here`)
-          const person = process.env.SBX_USER!
+          const person = envOf("SBX_USER")!
           const now = literal === undefined ? undefined : (parse(`v = ${literal}`) as { v: unknown }).v
-          if (now !== undefined && !ownSecretValue(key, now, process.env.SBX_USER!)) {
+          if (now !== undefined && !ownSecretValue(key, now, envOf("SBX_USER")!)) {
             throw fail(
               key === "opencode.providers"
                 ? `each of your OpenCode providers names its secret, one of yours here: secret = "p.{person}.NAME" (keep it with \`${prog} secret set NAME\`, API_KEY=... on stdin)`
@@ -1143,6 +1148,16 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   /** With --json, what a command prints for people while it works goes to stderr, so that stdout is its result alone. */
   const quietly = async <A>(json: boolean | undefined, work: () => Promise<A>): Promise<A> => {
     if (!json) return work()
+    const ctx = currentRequestContext()
+    if (ctx) {
+      const prev = ctx.quiet
+      ctx.quiet = true
+      try {
+        return await work()
+      } finally {
+        ctx.quiet = prev
+      }
+    }
     const log = console.log
     console.log = (...args: unknown[]) => console.error(...args)
     try {
@@ -1163,7 +1178,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
   const forward = async (): Promise<number> => {
     const { runRemote } = await import("./control/client.ts")
     const own = rest.includes("--") ? rest.slice(0, rest.indexOf("--")) : rest
-    const stdin = command === "run" && own.includes("--stdin") ? await Bun.stdin.text() : undefined
+    const stdin = command === "run" && own.includes("--stdin") ? await readStdinText() : undefined
     return runRemote(
       control!.url,
       { profile: profileName, argv: [...(asked !== undefined ? ["--provider", asked] : []), command, ...rest], ...(stdin !== undefined ? { stdin } : {}) },
@@ -1177,12 +1192,12 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     // account there has that name. Where this machine calls them something else, the command
     // runs again as that person, so that everything of it agrees (the ssh host's user, whose
     // sandbox is whose).
-    if (!process.env.SBX_USER) {
+    if (!envOf("SBX_USER")) {
       const { personAt } = await import("./control/client.ts")
       const person = await personAt(control.url)
       if (person && person !== me()) {
         const { selfCommand } = await import("./core/self.ts")
-        const again = Bun.spawn([...selfCommand(), ...process.argv.slice(2)], { env: { ...process.env, SBX_USER: person }, stdin: "inherit", stdout: "inherit", stderr: "inherit" })
+        const again = Bun.spawn([...selfCommand(), ...process.argv.slice(2)], { env: { ...currentEnv(), SBX_USER: person }, stdin: "inherit", stdout: "inherit", stderr: "inherit" })
         for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => again.kill(signal))
         return again.exited
       }
@@ -1221,7 +1236,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       values({})
       let request: { id: string; action: string; command?: string; stdin?: string; timeoutSeconds?: number; port?: number }
       try {
-        request = JSON.parse(await Bun.stdin.text()) as typeof request
+        request = JSON.parse(await readStdinText()) as typeof request
       } catch {
         throw fail("_instance reads a JSON request on stdin")
       }
@@ -1250,7 +1265,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     // (stdin: the request, as JSON). Nothing of a secret is printed.
     case "_secret": {
       values({})
-      const request = JSON.parse(await Bun.stdin.text()) as { action: "has" | "put"; name: string; values?: Record<string, string> }
+      const request = JSON.parse(await readStdinText()) as { action: "has" | "put"; name: string; values?: Record<string, string> }
       if (request.action === "put" && !(await engine((e) => Effect.succeed(e.mayKeep(request.name))))) {
         throw fail(`${request.name} is not a secret of your own, and you are not among profile ${profileName}'s admins ([auth] admins), who keep the team's`)
       }
@@ -1391,7 +1406,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       if (!sandbox || !words.length) throw fail(runUsage)
       // One word is taken as a shell command line; several are quoted as given.
       const line = words.length === 1 ? words[0]! : words.map((w) => `'${w.replaceAll("'", `'\\''`)}'`).join(" ")
-      const stdin = readStdin ? await Bun.stdin.text() : undefined
+      const stdin = readStdin ? await readStdinText() : undefined
       return engine((e) =>
         e.run(sandbox, line, {
           ...(cwd !== undefined ? { cwd } : {}),
@@ -1670,7 +1685,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         // Run by a control plane: one maker's sandboxes, as them (control/server.ts).
         const { WAKE_FOR, WAKE_UNOWNED } = await import("./core/served.ts")
         const { account } = await import("./core/shared.ts")
-        const maker = process.env[WAKE_FOR]
+        const maker = envOf(WAKE_FOR)
         const only = maker === undefined ? undefined : (s: Sandbox) => (s.owner ? account(s.owner) === maker : maker === WAKE_UNOWNED)
         await quietly(true, async () => {
           for (const one of providersOf(profile)) {
@@ -1776,7 +1791,7 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
         return has ? 0 : 1
       }
       const values: Record<string, string> = {}
-      for (const line of (await Bun.stdin.text()).split("\n")) {
+      for (const line of (await readStdinText()).split("\n")) {
         if (!line.trim()) continue
         const found = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line)
         if (!found) throw fail(`a secret is given on stdin as KEY=VALUE lines (KEY: letters, digits and underscores); this line is not one, and nothing was kept`)
@@ -1990,4 +2005,42 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
     found.provider ?? providerFor(args.positionals[0], false),
   )
   return typeof code === "number" ? code : 0
+}
+
+/**
+ * Dispatch full `sbx` CLI argv in-process without calling `process.exit`, used by the
+ * control plane for `POST /v1/call` inside an isolated `RequestContext`.
+ */
+export const runCliArgv = async (argv: ReadonlyArray<string>, prog = "sbx"): Promise<number> => {
+  const help = helpText(prog)
+  const parsed = splitCliArgv(argv)
+  try {
+    const { command, rest } = parsed
+    if (!command || command === "help" || command === "-h" || command === "--help") {
+      process.stdout.write(help)
+      return 0
+    }
+    const own = rest.slice(0, rest.includes("--") ? rest.indexOf("--") : command === "run" ? 1 : rest.length)
+    if (own.includes("--help") || own.includes("-h")) {
+      const usage = usageText(prog, [command, ...rest.filter((a) => !a.startsWith("-"))])
+      if (usage) {
+        process.stdout.write(usage)
+        return 0
+      }
+    }
+    if (parsed.provider !== undefined && NO_PROVIDER.has(command) && !(command === "profile" && rest[0] === "add")) {
+      process.stderr.write(`${prog}: ${command} takes no --provider: that is for a command that runs on one of a profile's sandbox providers (up, plan, preview, doctor, and a plugin's own such as init)\n`)
+      return 2
+    }
+    if (command === "skill") return (await import("./skill/index.ts")).runSkill(rest, prog)
+    if (command === "version" || command === "--version") return (await import("./skill/index.ts")).runVersion(rest)
+    return await runCli({ ...parsed, command }, prog, help)
+  } catch (error) {
+    if (String((error as { code?: unknown })?.code).startsWith("ERR_PARSE_ARGS")) {
+      process.stderr.write(`${prog}: ${text(error).split(". To specify")[0]}\n${usageText(prog, [parsed.command ?? "", ...parsed.rest.filter((a) => !a.startsWith("-"))])}`)
+      return 2
+    }
+    process.stderr.write(`${prog}: ${text(error)}\n`)
+    return 1
+  }
 }

@@ -126,7 +126,7 @@ export const COMMANDS: ReadonlyArray<CommandInfo> = [
   command("elsewhere", "change", "flag", "update [--version V] [--dry-run] [--json]", "update sbx itself to the latest release (or V), where the install script put it"),
   command("elsewhere", "change", "flag", "uninstall [--dry-run] [--json]", "take sbx off this machine, as the install script put it there; your configuration and sandboxes stay"),
   command("elsewhere", "serve", "no", "doorman [--port N]", "serve links that wake a sandbox when opened (on an always-on host)"),
-  command("elsewhere", "serve", "no", "serve [--host H] [--port N] [--telemetry-db URL] [--board-dir DIR]", "sbx's commands and agent board over HTTP: for programs on this machine, or (for profiles with [auth], on a host that has their credentials) as a team's control plane"),
+  command("elsewhere", "serve", "no", "serve [--host H] [--port N] [--telemetry-db URL] [--sessions-db URL] [--board-dir DIR]", "sbx's commands and agent board over HTTP: for programs on this machine, or (for profiles with [auth], on a host that has their credentials) as a team's control plane"),
 ]
 
 const COLUMN = 64

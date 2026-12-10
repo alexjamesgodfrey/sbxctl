@@ -2,6 +2,7 @@
 import { spawn, spawnSync } from "node:child_process"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
+import { currentEnv } from "./context.ts"
 
 const gitGlobalMemo = new Map<string, string>()
 
@@ -41,7 +42,7 @@ export const run = (
   new Promise<RunResult>((done) => {
     let stdout = ""
     let stderr = ""
-    const child = spawn(command, [...args], { env: { ...process.env, ...options.env }, stdio: ["pipe", "pipe", "pipe"], ...(options.cwd ? { cwd: options.cwd } : {}) })
+    const child = spawn(command, [...args], { env: { ...currentEnv(), ...options.env }, stdio: ["pipe", "pipe", "pipe"], ...(options.cwd ? { cwd: options.cwd } : {}) })
     let timedOut = false
     const timer = options.timeoutMs
       ? setTimeout(() => {

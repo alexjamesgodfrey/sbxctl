@@ -10,6 +10,7 @@
  * write them.
  */
 import type { StateProvider } from "./state-provider.ts"
+import { envOf } from "./context.ts"
 import { served } from "./served.ts"
 
 /** A TOML document's tables, as parsed: { git: { name: "Ada" } }. */
@@ -58,7 +59,7 @@ export const writePersonSetting = async (state: StateProvider, profile: string, 
 export const servedSettings = (profile: string): Sections | undefined => {
   if (!served()) return undefined
   try {
-    const given = JSON.parse(process.env.SBX_PERSON_SETTINGS ?? "null") as { profile?: unknown; sections?: unknown } | null
+    const given = JSON.parse(envOf("SBX_PERSON_SETTINGS") ?? "null") as { profile?: unknown; sections?: unknown } | null
     return given?.profile === profile && isTable(given.sections) ? (given.sections as Sections) : undefined
   } catch {
     return undefined

@@ -6,6 +6,7 @@
 import { SQL } from "bun"
 import { mkdirSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
+import { envOf } from "../core/context.ts"
 import { STATE_DIR } from "../core/host.ts"
 import { withDatabaseSecret } from "./database-secret.ts"
 import { sanitizeAgentSession, summarizeAgentSessions, type AgentSessionStatus, type PspKind, type PspState } from "../guest/psp.ts"
@@ -179,11 +180,11 @@ export const detectDialect = (url: string): "postgres" | "sqlite" =>
 export const resolveTelemetryDbUrl = (override?: string, stateDir?: string): string => {
   const direct = override?.trim()
   if (direct) return direct
-  const envUrl = process.env.SBX_TELEMETRY_DATABASE_URL?.trim()
+  const envUrl = envOf("SBX_TELEMETRY_DATABASE_URL")?.trim()
   // Its sign-in kept in Secrets Manager (SBX_TELEMETRY_DATABASE_SECRET), filled in here (control/database-secret.ts).
   const signedIn = withDatabaseSecret("SBX_TELEMETRY_DATABASE", envUrl)
   if (signedIn) return signedIn
-  const envFile = process.env.SBX_TELEMETRY_DATABASE_URL_FILE?.trim()
+  const envFile = envOf("SBX_TELEMETRY_DATABASE_URL_FILE")?.trim()
   if (envFile) {
     const fromFile = readFileSync(envFile, "utf8").trim()
     if (!fromFile) throw new Error(`SBX_TELEMETRY_DATABASE_URL_FILE (${envFile}) is empty`)

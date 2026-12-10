@@ -4,6 +4,7 @@
  */
 import { createBoardHost } from "../../control/board-host.ts"
 import { DEFAULT_SANDBOX_CAN, sanitizeBoardProfile, validateSandboxCan } from "../../control/board-token.ts"
+import { envOf } from "../../core/context.ts"
 import { OUTBOUND_DOMAIN_RE, secretOf, type Finding, type ProfileContext, type SandboxPlugin, type SandboxSpec } from "../../core/plugin.ts"
 import { account, me } from "../../core/shared.ts"
 import bootSh from "./guest/boot.sh" with { type: "text" }
@@ -143,8 +144,8 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
       }
     }
 
-    const internalUrl = process.env.SBX_BOARD_INTERNAL_URL?.trim().replace(/\/+$/, "")
-    const internalToken = process.env.SBX_BOARD_INTERNAL_TOKEN?.trim()
+    const internalUrl = envOf("SBX_BOARD_INTERNAL_URL")?.trim().replace(/\/+$/, "")
+    const internalToken = envOf("SBX_BOARD_INTERNAL_TOKEN")?.trim()
     if (internalUrl && internalToken) {
       return fn(async (path, init) => {
         const r = reqArgs(internalUrl, path, init, internalToken)
@@ -152,7 +153,7 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
       })
     }
     if (configuredUrl) {
-      const token = process.env.SBX_BOARD_TOKEN?.trim() || process.env.BOARD_TOKEN?.trim() || (await readSecretToken(ctx))
+      const token = envOf("SBX_BOARD_TOKEN")?.trim() || envOf("BOARD_TOKEN")?.trim() || (await readSecretToken(ctx))
       if (!token) {
         throw new Error(secretName ? `board: no token in BOARD_TOKEN/SBX_BOARD_TOKEN or provider secret ${secretOf(secretName, account())}` : `board: set BOARD_TOKEN to reach external board ${configuredUrl}`)
       }
@@ -162,7 +163,7 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
       })
     }
 
-    const boardDir = process.env.SBX_BOARD_DIR?.trim()
+    const boardDir = envOf("SBX_BOARD_DIR")?.trim()
     const host = createBoardHost(boardDir ? { dir: boardDir } : {})
     try {
       return await fn(async (path, init) => {

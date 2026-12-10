@@ -34,4 +34,13 @@ export { modalCron, type ModalCronOptions } from "./cron/modal.ts"
 export { nitro, type NitroOptions } from "./providers/nitro/index.ts"
 export { extractOsc7501, formatOsc7501, parseOsc7501, summarizeAgentSessions, type AgentSessionStatus, type AgentStatusSummary, type PspKind, type PspRecord, type PspState } from "./guest/psp.ts"
 export { openTelemetryStore, type AgentSessionRow, type HardwareMetrics, type TelemetryLatest, type TelemetrySample, type TelemetryStore } from "./control/telemetry-db.ts"
+export {
+  openSessionSearchStore,
+  type SessionGetResult,
+  type SessionListResult,
+  type SessionRecord,
+  type SessionSearchHit,
+  type SessionSearchResult,
+  type SessionSearchStore,
+} from "./sessions/sql.ts"
 export * from "./plugins/index.ts"

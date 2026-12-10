@@ -22,13 +22,14 @@ import { randomBytes } from "node:crypto"
 import { hostname, userInfo } from "node:os"
 import { Effect } from "effect"
 import type { ProfileConfig } from "./config.ts"
+import { envOf } from "./context.ts"
 import { duration, say } from "./host.ts"
 import { fail, type SbxError } from "./provider.ts"
 import { stateStore, type StateProvider } from "./state-provider.ts"
 import type { Sandbox, Store } from "./state.ts"
 
 /** Who is at this machine, as teammates see it. */
-export const me = (): string => process.env.SBX_USER || userInfo().username
+export const me = (): string => envOf("SBX_USER") || userInfo().username
 
 /** A person's account name inside sandboxes (a Linux user name): `me()` made fit for one. */
 export const account = (who: string = me()): string => {

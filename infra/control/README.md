@@ -93,13 +93,15 @@ stored only at sleep and wake, and telemetry stays inside them.
 ### Sessions database (PostgreSQL)
 
 A profile with `[sessions] stores = ["knowledge", "sql"]` keeps an index of every session here. Give it
-`SBX_SESSIONS_DATABASE_URL=postgres://...` (or `SBX_SESSIONS_DATABASE_URL_FILE`) in `/etc/sbx/env`.
+`SBX_SESSIONS_DATABASE_URL=postgres://...` (or `SBX_SESSIONS_DATABASE_URL_FILE`, or `sbx serve --sessions-db postgres://...`) in `/etc/sbx/env`.
 With its password in Secrets Manager instead (an RDS database that keeps its own password there),
 the URL holds none, and `SBX_SESSIONS_DATABASE_SECRET` names the secret: a whole URL, or JSON with
 `username` and `password`, read with the instance's role (which may read it: `SBX_CONTROL_READ_SECRETS`);
 `SBX_TELEMETRY_DATABASE_SECRET` does the same for telemetry;
-without one it is a SQLite file, `$SBX_STATE_DIR/sessions.db`. The tables are made on first use. Fill a
-new one from the knowledge store with `sbx sessions reindex -p PROFILE`.
+without one it is a SQLite file, `$SBX_STATE_DIR/sessions.db`. Run `sbx sessions setup` once to
+verify connectivity and create the tables and `tsvector`/GIN full-text indexes, or let `sbx serve`
+create them automatically on startup. Fill a new one from the knowledge store with
+`sbx sessions reindex -p PROFILE`.
 
 When profiles enable `[telemetry]`, sandboxes send hardware and Program Status Protocol (OSC 7501)
 status reports to `POST /v1/telemetry/report` using per-boot HMAC bearer tokens. To store telemetry
