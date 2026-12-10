@@ -1080,6 +1080,7 @@ fn test_rust_pack_end_to_end() {
             exclude_throwaway: true,
             live: true,
             meta_out: meta_out.to_string_lossy().into_owned(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -1113,6 +1114,7 @@ fn test_rust_pack_end_to_end() {
         exclude_throwaway: true,
         live: false,
         meta_out: String::new(),
+        ..Default::default()
     })
     .unwrap();
 
@@ -1296,6 +1298,487 @@ fn test_rust_pack_end_to_end() {
         rread.extend_from_slice(&r2);
         assert_eq!(rread, rand_buf);
     });
+
+    let _ = std::fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn test_pack_boot_hot_tier0_and_prefetch() {
+    let tmp_base = std::env::temp_dir().join(format!("sbx-tier0-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_base);
+    let src = tmp_base.join("src");
+    std::fs::create_dir_all(src.join("etc/ssl/certs")).unwrap();
+    std::fs::create_dir_all(src.join("root/.t3/userdata")).unwrap();
+    std::fs::create_dir_all(src.join("var/log")).unwrap();
+    std::fs::create_dir_all(src.join("work/repo")).unwrap();
+
+    let mut x = 0x1234_5678_9abc_def0u64;
+    let mut make_data = |len: usize| -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        for b in &mut buf {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x & 0xff) as u8;
+        }
+        buf
+    };
+    let passwd_data = b"root:x:0:0:root:/root:/bin/bash\n".repeat(32);
+    let ca_data = make_data(200 * 1024);
+    let db_data = make_data(300 * 1024);
+    let log_data = b"boot line ok\n".repeat(500);
+    let big_data = make_data(400 * 1024);
+
+    std::fs::write(src.join("etc/passwd"), &passwd_data).unwrap();
+    std::fs::write(src.join("etc/ssl/certs/ca-certificates.crt"), &ca_data).unwrap();
+    std::fs::write(src.join("root/.t3/userdata/statev2.sqlite"), &db_data).unwrap();
+    std::fs::write(src.join("var/log/t3.log"), &log_data).unwrap();
+    std::fs::write(src.join("work/repo/big.bin"), &big_data).unwrap();
+
+    let out_nydus = tmp_base.join("tier0.nydus");
+    let meta_out = tmp_base.join("tier0.meta.json");
+    run_pack(PackArgs {
+        src: src.to_string_lossy().into_owned(),
+        output: out_nydus.to_string_lossy().into_owned(),
+        meta_out: meta_out.to_string_lossy().into_owned(),
+        compressor: CompAlgo::Lz4Block,
+        threads: 4,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let meta_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta_out).unwrap()).unwrap();
+    assert!(
+        meta_json["bootHotBytes"].as_u64().unwrap() > 500_000,
+        "expected bootHotBytes > 500_000, got {}",
+        meta_json["bootHotBytes"]
+    );
+
+    // Also pack with Option-A prefix to verify collect_boot_hot_spans unwraps prefix dirs.
+    let prefixed_nydus = tmp_base.join("tier0_prefixed.nydus");
+    run_pack(PackArgs {
+        src: src.to_string_lossy().into_owned(),
+        output: prefixed_nydus.to_string_lossy().into_owned(),
+        prefix: "snaproot/upper".into(),
+        compressor: CompAlgo::Lz4Block,
+        threads: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let prefixed_bytes = std::fs::read(&prefixed_nydus).unwrap();
+    let rt_pref = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt_pref.block_on(async {
+        let local_pref = tmp_base.join("pref_local.nydus");
+        std::fs::write(&local_pref, &prefixed_bytes).unwrap();
+        let mut cfg = HashMap::new();
+        cfg.insert(
+            "pref".into(),
+            LayerConfig {
+                url: String::new(),
+                fallback_url: String::new(),
+                refresh_url: String::new(),
+                refresh_token_file: String::new(),
+                local_file: local_pref.to_string_lossy().into_owned(),
+                size_bytes: prefixed_bytes.len() as u64,
+                prefer_pull_through: false,
+            },
+        );
+        let reg = LayerRegistry::new(cfg, None).unwrap();
+        let (boot_b, bm_opt, _, _) = reg.extract_boot("pref", 0).await.unwrap();
+        let img = RafsImage::from_boot(boot_b, bm_opt).unwrap();
+        let spans = img.collect_boot_hot_spans(4 * 1024 * 1024, 2 * 1024 * 1024, 64 * 1024, 4);
+        assert_eq!(spans.len(), 1, "expected 1 prefixed boot-hot span");
+        assert_eq!(spans[0].start, 0);
+    });
+
+    let blob_bytes = std::fs::read(&out_nydus).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async move {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let blob_arc = Arc::new(blob_bytes);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let b = blob_arc.clone();
+                let h = hits_c.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    loop {
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if req_line.trim().is_empty() {
+                            break;
+                        }
+                        let mut range_hdr: Option<String> = None;
+                        loop {
+                            let mut hl = String::new();
+                            reader.read_line(&mut hl).await.unwrap();
+                            if hl.trim().is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = hl.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("range") {
+                                    range_hdr = Some(v.trim().to_string());
+                                }
+                            }
+                        }
+                        if let Some(rh) = range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_string)) {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            let (a, z) = rh.split_once('-').unwrap();
+                            let (start, end) = if a.is_empty() {
+                                let suf: usize = z.parse().unwrap();
+                                (b.len().saturating_sub(suf), b.len() - 1)
+                            } else {
+                                let s: usize = a.parse().unwrap();
+                                let e: usize = if z.is_empty() { b.len() - 1 } else { z.parse().unwrap() };
+                                (s, e.min(b.len() - 1))
+                            };
+                            let slice = &b[start..=end];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\n\r\n",
+                                b.len(),
+                                slice.len()
+                            );
+                            let w = reader.get_mut();
+                            let _ = w.write_all(hdr.as_bytes()).await;
+                            let _ = w.write_all(slice).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut cfg = HashMap::new();
+        cfg.insert(
+            "upper".into(),
+            LayerConfig {
+                url: format!("http://127.0.0.1:{port}/tier0.nydus"),
+                fallback_url: String::new(),
+                refresh_url: String::new(),
+                refresh_token_file: String::new(),
+                local_file: String::new(),
+                size_bytes: 0,
+                prefer_pull_through: false,
+            },
+        );
+        let reg = LayerRegistry::new(cfg, None).unwrap();
+        let (boot_bytes, blob_meta_opt, _, _) = reg.extract_boot("upper", 0).await.unwrap();
+        let img = RafsImage::from_boot(boot_bytes, blob_meta_opt).unwrap();
+        let spans = img.collect_boot_hot_spans(4 * 1024 * 1024, 2 * 1024 * 1024, 64 * 1024, 4);
+        assert_eq!(spans.len(), 1, "expected 1 coalesced boot-hot span");
+        assert_eq!(spans[0].start, 0, "Tier-0 must start at blob offset 0");
+        assert!(
+            spans[0].end >= 500 * 1024 && spans[0].end < 560 * 1024,
+            "expected Tier-0 span to end before non-boot big.bin, got end={}",
+            spans[0].end
+        );
+
+        let fetcher = ChunkFetcher::new(reg, 16);
+        let vfs = NfsVfs::new(fetcher, false);
+        let layer_id = vfs.mount_part("upper".into(), "/tmp/fake-tier0".into(), img, Some(0)) as u32;
+
+        let root_fid = vfs.path_to_fid(b"/upper").unwrap();
+        let etc_fid = vfs.lookup(root_fid, b"etc").unwrap();
+        let passwd_fid = vfs.lookup(etc_fid, b"passwd").unwrap();
+        let ssl_fid = vfs.lookup(etc_fid, b"ssl").unwrap();
+        let certs_fid = vfs.lookup(ssl_fid, b"certs").unwrap();
+        let ca_fid = vfs.lookup(certs_fid, b"ca-certificates.crt").unwrap();
+        let rt_fid = vfs.lookup(root_fid, b"root").unwrap();
+        let t3_fid = vfs.lookup(rt_fid, b".t3").unwrap();
+        let ud_fid = vfs.lookup(t3_fid, b"userdata").unwrap();
+        let db_fid = vfs.lookup(ud_fid, b"statev2.sqlite").unwrap();
+        let var_fid = vfs.lookup(root_fid, b"var").unwrap();
+        let log_fid = vfs.lookup(var_fid, b"log").unwrap();
+        let t3log_fid = vfs.lookup(log_fid, b"t3.log").unwrap();
+        let work_fid = vfs.lookup(root_fid, b"work").unwrap();
+        let repo_fid = vfs.lookup(work_fid, b"repo").unwrap();
+        let big_fid = vfs.lookup(repo_fid, b"big.bin").unwrap();
+
+        hits.store(0, Ordering::Relaxed);
+        vfs.fetcher().spawn_prefetch_spans(layer_id, "upper".into(), spans);
+        for _ in 0..100 {
+            if hits.load(Ordering::Relaxed) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 1, "prefetch should fire 1 coalesced Range GET");
+
+        let read_all = |fid: u64| {
+            let v = &vfs;
+            async move {
+                let mut out = Vec::new();
+                let mut off = 0u64;
+                loop {
+                    let (chunk, eof) = v.read(fid, off, 256 * 1024).await.unwrap();
+                    off += chunk.len() as u64;
+                    out.extend_from_slice(&chunk);
+                    if eof || chunk.is_empty() {
+                        break;
+                    }
+                }
+                out
+            }
+        };
+
+        assert_eq!(read_all(passwd_fid).await, passwd_data);
+        assert_eq!(read_all(ca_fid).await, ca_data);
+        assert_eq!(read_all(db_fid).await, db_data);
+        assert_eq!(read_all(t3log_fid).await, log_data);
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "reading all Tier-0 files after prefetch should require 0 extra GETs beyond the 1 prefetch GET"
+        );
+
+        assert_eq!(read_all(big_fid).await, big_data);
+        assert!(hits.load(Ordering::Relaxed) > 1);
+    });
+
+    let _ = std::fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn test_pack_direct_upload_protocol() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::AtomicBool;
+
+    let tmp_base = std::env::temp_dir().join(format!("sbx-direct-up-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_base);
+    let src = tmp_base.join("src");
+    std::fs::create_dir_all(src.join("etc")).unwrap();
+    std::fs::create_dir_all(src.join("data")).unwrap();
+    std::fs::write(src.join("etc/hostname"), b"sbx-test\n").unwrap();
+    std::fs::write(src.join("data/hello.txt"), b"direct-put-ok\n".repeat(100)).unwrap();
+
+    let tok_file = tmp_base.join("token");
+    std::fs::write(&tok_file, "tok-secret\n").unwrap();
+
+    #[derive(Clone, Copy)]
+    enum MockMode {
+        Ok,
+        Put413,
+        Presign501,
+        Presign404,
+        Presign409,
+    }
+
+    let run_case = |mode: MockMode, name: &str| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let abort_called = Arc::new(AtomicBool::new(false));
+        let abort_srv = abort_called.clone();
+        let put_bytes = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let put_bytes_srv = put_bytes.clone();
+        let finish_json = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+        let finish_srv = finish_json.clone();
+
+        let srv_handle = std::thread::spawn(move || {
+            let read_http_req = |stream: &mut std::net::TcpStream| -> Option<(String, String, HashMap<String, String>, Vec<u8>)> {
+                stream.set_nonblocking(false).unwrap();
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let hdr_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                    let n = stream.read(&mut tmp).ok()?;
+                    if n == 0 {
+                        return None;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                let mut lines = hdr_str.split("\r\n");
+                let req_line = lines.next()?.to_string();
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next()?.to_string();
+                let target = parts.next()?.to_string();
+                let mut headers = HashMap::new();
+                for l in lines {
+                    if let Some((k, v)) = l.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
+                let mut rest = buf[hdr_end + 4..].to_vec();
+                let is_chunked = headers
+                    .get("transfer-encoding")
+                    .map(|v| v.to_ascii_lowercase().contains("chunked"))
+                    .unwrap_or(false);
+                let body = if is_chunked {
+                    let mut out = Vec::new();
+                    let mut pos = 0usize;
+                    loop {
+                        while !rest[pos..].windows(2).any(|w| w == b"\r\n") {
+                            let n = stream.read(&mut tmp).ok()?;
+                            if n == 0 {
+                                return None;
+                            }
+                            rest.extend_from_slice(&tmp[..n]);
+                        }
+                        let rel = rest[pos..].windows(2).position(|w| w == b"\r\n")?;
+                        let sz_line = std::str::from_utf8(&rest[pos..pos + rel]).ok()?;
+                        let sz = usize::from_str_radix(sz_line.trim(), 16).ok()?;
+                        pos += rel + 2;
+                        if sz == 0 {
+                            while rest.len() - pos < 2 {
+                                let n = stream.read(&mut tmp).ok()?;
+                                if n == 0 {
+                                    break;
+                                }
+                                rest.extend_from_slice(&tmp[..n]);
+                            }
+                            break out;
+                        }
+                        while rest.len() - pos < sz + 2 {
+                            let n = stream.read(&mut tmp).ok()?;
+                            if n == 0 {
+                                return None;
+                            }
+                            rest.extend_from_slice(&tmp[..n]);
+                        }
+                        out.extend_from_slice(&rest[pos..pos + sz]);
+                        pos += sz + 2;
+                    }
+                } else {
+                    let clen: usize = headers.get("content-length").and_then(|s| s.parse().ok()).unwrap_or(0);
+                    while rest.len() < clen {
+                        let n = stream.read(&mut tmp).ok()?;
+                        if n == 0 {
+                            break;
+                        }
+                        rest.extend_from_slice(&tmp[..n]);
+                    }
+                    rest.truncate(clen);
+                    rest
+                };
+                Some((method, target, headers, body))
+            };
+
+            let send_resp = |stream: &mut std::net::TcpStream, code: u16, body: &str| {
+                let msg = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(msg.as_bytes());
+                let _ = stream.flush();
+            };
+
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let Some((method, target, headers, body)) = read_http_req(&mut sock) else {
+                            continue;
+                        };
+                        if method == "POST" && target.starts_with("/presign/upload/local") {
+                            assert_eq!(headers.get("x-sbx-snapshot-token").map(String::as_str), Some("tok-secret"));
+                            match mode {
+                                MockMode::Presign501 => send_resp(&mut sock, 501, r#"{"error":"disabled"}"#),
+                                MockMode::Presign404 => send_resp(&mut sock, 404, r#"{"error":"not found"}"#),
+                                MockMode::Presign409 => send_resp(&mut sock, 409, r#"{"error":"exists"}"#),
+                                MockMode::Ok | MockMode::Put413 => {
+                                    assert!(target.contains("id=snap%201"));
+                                    assert!(target.contains("format=nydus"));
+                                    let resp = serde_json::json!({
+                                        "cachePutUrl": format!("http://127.0.0.1:{port}/blobs/snapshots%2Fsnap%201.nydus"),
+                                        "key": "snapshots/snap 1.nydus",
+                                        "contentType": "application/octet-stream",
+                                    })
+                                    .to_string();
+                                    send_resp(&mut sock, 200, &resp);
+                                }
+                            }
+                        } else if method == "PUT" && target.starts_with("/blobs/") {
+                            match mode {
+                                MockMode::Put413 => send_resp(&mut sock, 413, r#"{"error":"too big"}"#),
+                                _ => {
+                                    *put_bytes_srv.lock().unwrap() = body;
+                                    send_resp(&mut sock, 200, r#"{"cached":true}"#);
+                                }
+                            }
+                        } else if method == "POST" && target.starts_with("/presign/upload/finish") {
+                            let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            *finish_srv.lock().unwrap() = Some(val);
+                            send_resp(&mut sock, 200, r#"{"ok":true}"#);
+                        } else if method == "POST" && target.starts_with("/abort") {
+                            abort_srv.store(true, Ordering::Relaxed);
+                            send_resp(&mut sock, 200, r#"{"ok":true}"#);
+                        } else {
+                            send_resp(&mut sock, 404, r#"{"error":"unknown"}"#);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let case_dir = tmp_base.join(name);
+        std::fs::create_dir_all(&case_dir).unwrap();
+        let meta_out = case_dir.join("meta.json");
+        let keys_file = case_dir.join("local-keys");
+
+        let res = run_pack(PackArgs {
+            src: src.to_string_lossy().into_owned(),
+            meta_out: meta_out.to_string_lossy().into_owned(),
+            upload_url: format!("http://127.0.0.1:{port}"),
+            token_file: tok_file.to_string_lossy().into_owned(),
+            snap_id: "snap 1".into(),
+            local_keys_file: keys_file.to_string_lossy().into_owned(),
+            compression_label: "zstd".into(),
+            compressor: CompAlgo::Lz4Block,
+            threads: 2,
+            ..Default::default()
+        });
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv_handle.join();
+
+        let uploaded_vec = put_bytes.lock().unwrap().clone();
+        let fin_val = finish_json.lock().unwrap().clone();
+        let aborted = abort_called.load(Ordering::Relaxed);
+        (
+            res,
+            meta_out,
+            keys_file,
+            uploaded_vec,
+            fin_val,
+            aborted,
+        )
+    };
+
+    let (res_ok, meta_out, keys_file, uploaded, fin_opt, aborted_ok) = run_case(MockMode::Ok, "ok");
+    res_ok.unwrap();
+    assert!(!aborted_ok);
+    let toc = parse_nydus_toc_tail(&uploaded[uploaded.len().saturating_sub(65536)..], uploaded.len() as u64).unwrap();
+    assert!(toc.entries.contains_key("image.boot"));
+    let fin = fin_opt.expect("finish payload");
+    assert_eq!(fin["sizeBytes"].as_u64().unwrap(), uploaded.len() as u64);
+    assert_eq!(fin["localFlushed"], true);
+    assert_eq!(fin["key"], "snapshots/snap 1.nydus");
+    assert!(fin["tocSizeBytes"].as_u64().unwrap() > 0);
+    assert_eq!(std::fs::read_to_string(&keys_file).unwrap().trim(), "snapshots/snap 1.nydus");
+    assert!(meta_out.exists());
+
+    let (res_413, _, _, _, _, aborted_413) = run_case(MockMode::Put413, "p413");
+    assert_eq!(res_413.unwrap_err().exit_code, 75);
+    assert!(aborted_413);
+
+    assert_eq!(run_case(MockMode::Presign501, "p501").0.unwrap_err().exit_code, 76);
+    assert_eq!(run_case(MockMode::Presign404, "p404").0.unwrap_err().exit_code, 76);
+    assert_eq!(run_case(MockMode::Presign409, "p409").0.unwrap_err().exit_code, 1);
 
     let _ = std::fs::remove_dir_all(&tmp_base);
 }

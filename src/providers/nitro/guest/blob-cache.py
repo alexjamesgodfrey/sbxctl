@@ -57,6 +57,7 @@ HEX_CHUNK_RE = re.compile(rb"^[0-9a-fA-F]{1,16}\Z")
 DIGITS_RE = re.compile(r"^\d+\Z")
 
 STREAM_CHUNK = 1024 * 1024
+PUT_STREAM_CHUNK = 4 * 1024 * 1024
 SENDFILE_CHUNK = 64 * 1024 * 1024
 DEFAULT_MAX_BYTES = 80 * 1024 * 1024 * 1024
 DEFAULT_RANGE_THRESHOLD = 16 * 1024 * 1024
@@ -271,6 +272,237 @@ class _PinnedHTTPSConnection(_PinnedHTTPMixin, http.client.HTTPSConnection):
                     pass
             self.sock = None
             raise
+
+
+def _close_conn_quietly(conn: http.client.HTTPConnection | None) -> None:
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _conn_is_healthy(conn: http.client.HTTPConnection) -> bool:
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        return False
+    try:
+        if sock.fileno() < 0:
+            return False
+    except OSError:
+        return False
+    pending_fn = getattr(sock, "pending", None)
+    if pending_fn is not None:
+        try:
+            if pending_fn() > 0:
+                return False
+        except OSError:
+            return False
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(sock, selectors.EVENT_READ)
+            if sel.select(0):
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+_STALE_REUSE_EXCS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    BrokenPipeError,
+    ConnectionResetError,
+    EOFError,
+    OSError,
+)
+
+
+class _OriginConnPool:
+    """Thread-safe keep-alive HTTP/HTTPS connection pool keyed by (scheme, host, port, pinned_ip)."""
+
+    def __init__(
+        self,
+        *,
+        max_per_key: int = 16,
+        max_total: int = 64,
+        idle_ttl: float = 45.0,
+    ) -> None:
+        self._max_per_key = max(1, int(max_per_key))
+        self._max_total = max(1, int(max_total))
+        self._idle_ttl = max(0.5, float(idle_ttl))
+        self._lock = threading.Lock()
+        self._pool: dict[tuple[str, str, int, str], list[tuple[float, http.client.HTTPConnection]]] = {}
+        self._total = 0
+        self._reuses = 0
+        self._misses = 0
+        self._closed = False
+
+    @staticmethod
+    def _key(parsed: urllib.parse.SplitResult, pinned_ip: str) -> tuple[str, str, int, str]:
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        default_port = 443 if scheme == "https" else 80
+        port = parsed.port or default_port
+        return (scheme, host, port, pinned_ip)
+
+    def acquire(
+        self,
+        parsed: urllib.parse.SplitResult,
+        pinned_ip: str,
+        connect_timeout: float,
+        read_timeout: float,
+        *,
+        allow_reuse: bool = True,
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        key = self._key(parsed, pinned_ip)
+        while allow_reuse:
+            cand: http.client.HTTPConnection | None = None
+            cand_ts = 0.0
+            with self._lock:
+                if self._closed:
+                    break
+                bucket = self._pool.get(key)
+                if not bucket:
+                    break
+                cand_ts, cand = bucket.pop()
+                self._total = max(0, self._total - 1)
+                if not bucket:
+                    self._pool.pop(key, None)
+            now = time.monotonic()
+            if (now - cand_ts) > self._idle_ttl or not _conn_is_healthy(cand):
+                _close_conn_quietly(cand)
+                continue
+            try:
+                cand.timeout = read_timeout
+                if cand.sock is not None:
+                    cand.sock.settimeout(read_timeout)
+            except OSError:
+                _close_conn_quietly(cand)
+                continue
+            with self._lock:
+                self._reuses += 1
+            return cand, True
+
+        with self._lock:
+            self._misses += 1
+        conn = _open_origin_conn(parsed, pinned_ip, connect_timeout)
+        try:
+            conn.connect()
+            conn.timeout = read_timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(read_timeout)
+        except BaseException:
+            _close_conn_quietly(conn)
+            raise
+        return conn, False
+
+    def release(self, parsed: urllib.parse.SplitResult, pinned_ip: str, conn: http.client.HTTPConnection) -> None:
+        if getattr(conn, "sock", None) is None:
+            _close_conn_quietly(conn)
+            return
+        key = self._key(parsed, pinned_ip)
+        now = time.monotonic()
+        to_close: list[http.client.HTTPConnection] = []
+        with self._lock:
+            if self._closed:
+                to_close.append(conn)
+            else:
+                for k in list(self._pool.keys()):
+                    b = self._pool[k]
+                    fresh: list[tuple[float, http.client.HTTPConnection]] = []
+                    for ts, c in b:
+                        if (now - ts) > self._idle_ttl:
+                            to_close.append(c)
+                            self._total = max(0, self._total - 1)
+                        else:
+                            fresh.append((ts, c))
+                    if fresh:
+                        self._pool[k] = fresh
+                    else:
+                        self._pool.pop(k, None)
+                bucket = self._pool.setdefault(key, [])
+                while len(bucket) >= self._max_per_key:
+                    _ts, evicted = bucket.pop(0)
+                    self._total = max(0, self._total - 1)
+                    to_close.append(evicted)
+                while self._total >= self._max_total:
+                    oldest_key: tuple[str, str, int, str] | None = None
+                    oldest_ts = float("inf")
+                    for k, b in self._pool.items():
+                        if b and b[0][0] < oldest_ts:
+                            oldest_ts = b[0][0]
+                            oldest_key = k
+                    if oldest_key is None:
+                        break
+                    b = self._pool[oldest_key]
+                    _ts, evicted = b.pop(0)
+                    if not b:
+                        self._pool.pop(oldest_key, None)
+                    self._total = max(0, self._total - 1)
+                    to_close.append(evicted)
+                bucket = self._pool.setdefault(key, [])
+                bucket.append((now, conn))
+                self._total += 1
+        for c in to_close:
+            _close_conn_quietly(c)
+
+    def stats(self) -> tuple[int, int, int]:
+        with self._lock:
+            idle = sum(len(b) for b in self._pool.values())
+            return self._reuses, self._misses, idle
+
+    def close_all(self) -> None:
+        to_close: list[http.client.HTTPConnection] = []
+        with self._lock:
+            self._closed = True
+            for b in self._pool.values():
+                for _ts, c in b:
+                    to_close.append(c)
+            self._pool.clear()
+            self._total = 0
+        for c in to_close:
+            _close_conn_quietly(c)
+
+
+def _send_range_get_with_pool(
+    pool: _OriginConnPool | None,
+    parsed: urllib.parse.SplitResult,
+    pinned_ip: str,
+    target: str,
+    req_headers: dict[str, str],
+    connect_timeout: float,
+    read_timeout: float,
+) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+    """Issue a Range GET using a pooled keep-alive socket, retrying once fresh on stale closure."""
+    max_tries = 2 if pool is not None else 1
+    for reuse_try in range(max_tries):
+        if pool is not None:
+            conn, reused = pool.acquire(
+                parsed,
+                pinned_ip,
+                connect_timeout,
+                read_timeout,
+                allow_reuse=(reuse_try == 0),
+            )
+        else:
+            conn = _open_origin_conn(parsed, pinned_ip, read_timeout)
+            reused = False
+        try:
+            conn.request("GET", target, headers=req_headers)
+            resp = conn.getresponse()
+            return conn, resp
+        except _STALE_REUSE_EXCS:
+            _close_conn_quietly(conn)
+            if reused and reuse_try == 0:
+                continue
+            raise
+        except BaseException:
+            _close_conn_quietly(conn)
+            raise
+    raise RuntimeError("unreachable")
 
 
 class _InflightFetch:
@@ -495,10 +727,18 @@ def _fetch_and_pwrite_origin_range(
         if cancel_event.is_set():
             raise RuntimeError("ranged origin fetch cancelled")
         conn: http.client.HTTPConnection | None = None
+        released = False
         try:
-            conn = _open_origin_conn(parsed, pinned_ip, timeout)
-            conn.request("GET", target, headers={"Range": f"bytes={start}-{end}"})
-            resp = conn.getresponse()
+            pool = store._origin_pool if store is not None else None
+            conn, resp = _send_range_get_with_pool(
+                pool,
+                parsed,
+                pinned_ip,
+                target,
+                {"Range": f"bytes={start}-{end}", "Connection": "keep-alive"},
+                min(5.0, timeout),
+                timeout,
+            )
             if resp.status == 200 and start > 0:
                 raise _OriginHttpError(502, "origin ignored Range header")
             if resp.status != 206:
@@ -532,6 +772,14 @@ def _fetch_and_pwrite_origin_range(
                 written += len(chunk)
             if written != expected:
                 raise TimeoutError(f"short range {start}-{end}: got {written}, expected {expected}")
+            if (
+                store is not None
+                and not resp.will_close
+                and resp.isclosed()
+                and getattr(conn, "sock", None) is not None
+            ):
+                store._origin_pool.release(parsed, pinned_ip, conn)
+                released = True
             return
         except _OriginHttpError:
             raise
@@ -543,11 +791,8 @@ def _fetch_and_pwrite_origin_range(
                 continue
             break
         finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+            if not released:
+                _close_conn_quietly(conn)
     raise RuntimeError(f"range {start}-{end} failed: {last_err}")
 
 
@@ -672,6 +917,7 @@ class BlobStore:
         self._inflight: dict[str, _InflightFetch] = {}
         self._warm_inflight: dict[str, _InflightFetch] = {}
         self._warm_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="blob-warm")
+        self._origin_pool = _OriginConnPool()
 
         self._cleanup_tmp()
         self._load_pins()
@@ -1334,6 +1580,7 @@ class BlobStore:
                     pending_s3_count += 1
             sparse_bytes = sum(sp.cached_bytes for sp in self._sparse.values())
             sparse_count = len(self._sparse)
+            origin_reuses, origin_misses, origin_idle = self._origin_pool.stats()
             return {
                 "bytes": self._total_bytes,
                 "pinnedBytes": pinned_bytes,
@@ -1347,6 +1594,9 @@ class BlobStore:
                 "sparseWindowMisses": self._sparse_window_misses,
                 "sparsePeerHits": self._sparse_peer_hits,
                 "sparseOriginHits": self._sparse_origin_hits,
+                "originConnReuses": origin_reuses,
+                "originConnMisses": origin_misses,
+                "originConnIdle": origin_idle,
             }
 
     def validate_peer_url(
@@ -2150,19 +2400,21 @@ class BlobStore:
     ) -> tuple[bytes, int, int, int, str]:
         cap_bytes = self.max_bytes if max_resp_bytes is None else min(self.max_bytes, max_resp_bytes)
         target = _url_target(parsed)
-        conn = _open_origin_conn(parsed, pinned_ip, connect_timeout)
+        req_headers = {"Range": range_hdr, "Connection": "keep-alive"}
+        if expected_etag:
+            req_headers["If-Match"] = expected_etag
+        conn: http.client.HTTPConnection | None = None
+        released = False
         try:
-            conn.connect()
-            if conn.sock is not None:
-                try:
-                    conn.sock.settimeout(read_timeout)
-                except OSError:
-                    pass
-            req_headers = {"Range": range_hdr}
-            if expected_etag:
-                req_headers["If-Match"] = expected_etag
-            conn.request("GET", target, headers=req_headers)
-            resp = conn.getresponse()
+            conn, resp = _send_range_get_with_pool(
+                self._origin_pool,
+                parsed,
+                pinned_ip,
+                target,
+                req_headers,
+                connect_timeout,
+                read_timeout,
+            )
             if resp.status == 416:
                 cr = (resp.getheader("Content-Range") or "").strip()
                 resp.read(256)
@@ -2206,6 +2458,9 @@ class BlobStore:
                     chunks.append(chunk)
                 if got != expected_len:
                     raise TimeoutError(f"short range {rs}-{re_end}: got {got}, expected {expected_len}")
+                if not resp.will_close and resp.isclosed() and getattr(conn, "sock", None) is not None:
+                    self._origin_pool.release(parsed, pinned_ip, conn)
+                    released = True
                 return b"".join(chunks), rs, re_end, total, resp_etag
             # HTTP 200 (full small object returned)
             cl_raw = resp.getheader("Content-Length")
@@ -2226,12 +2481,13 @@ class BlobStore:
             if got <= 0:
                 raise _OriginHttpError(502, "origin returned empty blob")
             data = b"".join(chunks)
+            if not resp.will_close and resp.isclosed() and getattr(conn, "sock", None) is not None:
+                self._origin_pool.release(parsed, pinned_ip, conn)
+                released = True
             return data, 0, got - 1, got, resp_etag
         finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            if not released:
+                _close_conn_quietly(conn)
 
     def _fetch_upstream_range(
         self,
@@ -2771,6 +3027,7 @@ class BlobStore:
 
     def close(self) -> None:
         self._warm_pool.shutdown(wait=False)
+        self._origin_pool.close_all()
         with self._lock:
             dirty_sparse = [sp for sp in self._sparse.values() if sp.dirty_writes > 0 and not sp.superseded]
             all_sparse = list(self._sparse.values())
@@ -2902,7 +3159,7 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                         raise PayloadTooLargeError("blob exceeds max_bytes")
                     remaining = size
                     while remaining > 0:
-                        chunk = self.rfile.read(min(STREAM_CHUNK, remaining))
+                        chunk = self.rfile.read(min(PUT_STREAM_CHUNK, remaining))
                         if not chunk:
                             raise ValueError("unexpected EOF inside chunk data")
                         remaining -= len(chunk)
@@ -2927,7 +3184,7 @@ def make_handler(store: BlobStore) -> type[BaseHTTPRequestHandler]:
                 if content_length_hint is not None:
                     content_length_hint[0] = remaining
                 while remaining > 0:
-                    chunk = self.rfile.read(min(STREAM_CHUNK, remaining))
+                    chunk = self.rfile.read(min(PUT_STREAM_CHUNK, remaining))
                     if not chunk:
                         raise ValueError("unexpected EOF in request body")
                     remaining -= len(chunk)

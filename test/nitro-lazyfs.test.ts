@@ -3809,4 +3809,299 @@ _sbx_upload_part_nydus "${NYDUS_PY}" "${fakeLayerPy}" "http://127.0.0.1:9" "s-ru
       } catch {}
     }
   })
+
+  test("blob-cache.py _OriginConnPool reuses one origin connection across cold sparse GETs and recovers after origin closes idle socket", async () => {
+    if (!hasPython) return
+    const work = mkTmpDir("sbx-origin-pool-")
+    const blob = Buffer.alloc(1536 * 1024)
+    for (let i = 0; i < blob.length; i += 4) {
+      blob.writeUInt32LE((i * 2654435761) >>> 0, i)
+    }
+    const key = "snapshots/pool-test.nydus"
+    let acceptedConnections = 0
+    let rangeGets = 0
+    const sockets = new Set<{ destroy: () => void }>()
+
+    const srv = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)))
+      req.on("end", () => {
+        const rangeHdr = typeof req.headers.range === "string" ? req.headers.range : ""
+        const span = parseHttpRange(rangeHdr, blob.length)
+        if (!span) {
+          res.writeHead(416, { "Content-Range": `bytes */${blob.length}`, "Content-Length": "0" })
+          res.end()
+          return
+        }
+        const [start, end] = span
+        const slice = blob.subarray(start, end + 1)
+        rangeGets += 1
+        res.writeHead(206, {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(slice.length),
+          "Content-Range": `bytes ${start}-${end}/${blob.length}`,
+          "Accept-Ranges": "bytes",
+        })
+        res.end(slice)
+      })
+    })
+    srv.keepAliveTimeout = 60_000
+    srv.on("connection", (sock) => {
+      acceptedConnections += 1
+      sockets.add(sock)
+      sock.once("close", () => sockets.delete(sock))
+    })
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r))
+    cleanups.push(() => new Promise<void>((r) => srv.close(() => r())))
+    const originPort = (srv.address() as { port: number }).port
+
+    const bcDir = join(work, "bc")
+    mkdirSync(bcDir, { recursive: true })
+    const secret = "origin-pool-secret"
+    const bc = await startBlobCache(bcDir, { cache_dir: bcDir, hmac_key: secret, max_bytes: 32 * 1024 * 1024 }, "pool")
+    const exp = Math.floor(Date.now() / 1000) + 300
+    const originUrl = `http://127.0.0.1:${originPort}/${key}`
+    const getSig = signCache(secret, "GET", key, exp)
+    const warmSig = signCache(secret, "WARM", key, exp, originUrl)
+    const reqPath = `/blobs/${key}?exp=${exp}&sig=${getSig}&origin=${encodeURIComponent(originUrl)}&origin_exp=${exp}&origin_sig=${warmSig}`
+
+    // Three sequential cold sparse Range GETs across separate 256 KiB windows reuse 1 TCP socket.
+    for (const [start, end] of [
+      [0, 4095],
+      [524288, 528383],
+      [1048576, 1052671],
+    ] as const) {
+      const resp = await rawHttp({
+        port: bc.port,
+        path: reqPath,
+        headers: { Range: `bytes=${start}-${end}` },
+      })
+      expect(resp.status).toBe(206)
+      expect(resp.headers["x-sbx-cache-source"]).toBe("origin")
+      expect(Buffer.compare(resp.body, blob.subarray(start, end + 1))).toBe(0)
+    }
+    expect(rangeGets).toBe(3)
+    expect(acceptedConnections).toBe(1)
+
+    const statsRes = await rawHttp({
+      port: bc.port,
+      path: `/stats?exp=${exp}&sig=${signCache(secret, "STATS", "_stats", exp)}`,
+    })
+    expect(statsRes.status).toBe(200)
+    const stats = JSON.parse(statsRes.body.toString("utf8")) as Record<string, number>
+    expect(stats.originConnReuses).toBeGreaterThanOrEqual(2)
+    expect(stats.originConnIdle).toBeGreaterThanOrEqual(1)
+
+    // Destroy idle origin sockets and verify next cold GET transparently reconnects.
+    for (const sock of [...sockets]) sock.destroy()
+    await Bun.sleep(40)
+    const recResp = await rawHttp({
+      port: bc.port,
+      path: reqPath,
+      headers: { Range: "bytes=262144-266239" },
+    })
+    expect(recResp.status).toBe(206)
+    expect(Buffer.compare(recResp.body, blob.subarray(262144, 266240))).toBe(0)
+    expect(acceptedConnections).toBe(2)
+  })
+
+  test("launch.sh _sbx_upload_part_nydus uses direct Rust upload without layer.py on happy path and falls back to --sync-s3 on exit 75", async () => {
+    const nfsBin = [process.env.SBX_NFS_BIN, "/tmp/sbx-nfs-build/sbx-nfs", "/usr/local/bin/sbx-nfs"].find(
+      (p) => typeof p === "string" && p.length > 0 && existsSync(p),
+    )
+    if (!nfsBin || !hasPython) return
+
+    const work = mkTmpDir("sbx-direct-launch-")
+    const s3 = await startRangeFakeS3("sbx-direct-bkt")
+    const cacheKey = "direct-cache-sec"
+    const adminKey = "direct-admin-sec"
+    const bcDir = join(work, "bc")
+    mkdirSync(bcDir, { recursive: true })
+    const bc = await startBlobCache(bcDir, { cache_dir: bcDir, hmac_key: cacheKey, max_bytes: 16 * 1024 * 1024 }, "bc1")
+
+    const sdReady = join(work, "sd-ready.json")
+    const sdCfg = join(work, "sd-cfg.json")
+    writeFileSync(
+      sdCfg,
+      JSON.stringify({
+        listen: "127.0.0.1",
+        port: 0,
+        admin_port: 0,
+        hmac_key: adminKey,
+        s3_endpoint: s3.url,
+        unsigned_payload: true,
+        allow_any_peer_ip: true,
+        cache_url: bc.base,
+        cache_key: cacheKey,
+        async_s3_writeback: true,
+        ready_file: sdReady,
+        region: "us-west-2",
+      }),
+    )
+    const sdProc = trackChild(
+      spawn("python3", [SNAPSHOT_DAEMON_PY, sdCfg], {
+        env: {
+          ...process.env,
+          AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE",
+          AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+          AWS_REGION: "us-west-2",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      }),
+    )
+    const ports = await waitReadyJson<{ port: number; adminPort: number }>(sdReady, sdProc)
+    const tok = "b".repeat(64)
+    const regBody = JSON.stringify({
+      sessionId: "pod1-b1",
+      podName: "pod1",
+      podUid: "uid-direct-1",
+      podIp: "127.0.0.1",
+      boot: "b1",
+      sandbox: "sb-direct",
+      image: "img:1",
+      arch: "amd64",
+      bucket: "sbx-direct-bkt",
+      region: "us-west-2",
+      token: tok,
+      exitId: "pod1-b1-exit",
+      ttlSeconds: 300,
+    })
+    const regRes = await rawHttp({
+      port: ports.adminPort,
+      method: "PUT",
+      path: "/admin/sessions/pod1-b1",
+      headers: { ...signAdminHeaders(adminKey, "PUT", "/admin/sessions/pod1-b1", regBody), "Content-Type": "application/json" },
+      body: regBody,
+    })
+    expect(regRes.status).toBe(200)
+
+    const srcDir = join(work, "src")
+    mkdirSync(join(srcDir, "etc/ssl/certs"), { recursive: true })
+    mkdirSync(join(srcDir, "work"), { recursive: true })
+    writeFileSync(join(srcDir, "etc/passwd"), "root:x:0:0:root:/root:/bin/bash\n")
+    const certBuf = Buffer.alloc(200 * 1024)
+    for (let i = 0; i < certBuf.length; i += 4) certBuf.writeUInt32LE((i * 1103515245) >>> 0, i)
+    writeFileSync(join(srcDir, "etc/ssl/certs/ca-certificates.crt"), certBuf)
+    const workBuf = Buffer.alloc(100 * 1024)
+    for (let i = 0; i < workBuf.length; i += 4) workBuf.writeUInt32LE((i * 1664525 + 1013904223) >>> 0, i)
+    writeFileSync(join(srcDir, "work/data.bin"), workBuf)
+
+    const diskDir = join(work, "disk")
+    const snapDir = join(work, "snap")
+    mkdirSync(diskDir, { recursive: true })
+    mkdirSync(snapDir, { recursive: true })
+    writeFileSync(join(snapDir, "token"), `${tok}\n`)
+
+    // 1. Happy path: sentinel layer.py proves launch.sh does not invoke Python/layer.py on direct PUT success
+    const sentinelLayerPy = join(work, "sentinel_layer.py")
+    writeFileSync(sentinelLayerPy, 'import sys\nsys.stderr.write("SENTINEL_LAYER_CALLED\\n")\nsys.exit(99)\n')
+    const localKeysFile = join(work, "local-keys.txt")
+    const tocMetaFile = join(work, "toc-meta.json")
+    const directRes = await runCmd(
+      "bash",
+      [
+        "-c",
+        `SBX_LAUNCH_LIB_ONLY=1 source "${LAUNCH_SH}"
+DISK="${diskDir}"
+RUN_DIR="${work}"
+NITRO_DIR="${work}"
+SNAPSHOT_DIR="${snapDir}"
+SBX_NFS_BIN="${nfsBin}"
+_sbx_upload_part_nydus "${NYDUS_PY}" "${sentinelLayerPy}" "http://127.0.0.1:${ports.port}" "pod1-b1-direct-1" "${srcDir}" "${localKeysFile}" "${tocMetaFile}" "1" "1"`,
+      ],
+    )
+    if (directRes.status !== 0) {
+      throw new Error(`direct _sbx_upload_part_nydus failed (${directRes.status}):\n${directRes.stderr}`)
+    }
+    expect(directRes.stderr).toContain("sbx-timing: phase=nydus_pack mode=rust_direct")
+    expect(directRes.stderr).not.toContain("SENTINEL_LAYER_CALLED")
+    const meta1 = JSON.parse(readFileSync(tocMetaFile, "utf8")) as {
+      format?: string
+      sizeBytes?: number
+      bootHotBytes?: number
+    }
+    expect(meta1.format).toBe("nydus")
+    expect((meta1.bootHotBytes ?? 0) > 200_000).toBe(true)
+    expect(readFileSync(localKeysFile, "utf8").trim()).toBe("snapshots/pod1-b1-direct-1.nydus")
+
+    const exp = Math.floor(Date.now() / 1000) + 300
+    const key1 = "snapshots/pod1-b1-direct-1.nydus"
+    const head1 = await rawHttp({
+      port: bc.port,
+      method: "HEAD",
+      path: `/blobs/${key1}?exp=${exp}&sig=${signCache(cacheKey, "GET", key1, exp)}`,
+    })
+    expect(head1.status).toBe(200)
+    expect((meta1.sizeBytes ?? 0) > 0).toBe(true)
+    expect(Number(head1.headers["content-length"])).toBe(meta1.sizeBytes!)
+
+    // 2. Exit 75 path: tiny blob-cache max_bytes rejects direct PUT with 413 -> launch.sh retries --sync-s3 via layer.py
+    const bcSmallDir = join(work, "bc_small")
+    mkdirSync(bcSmallDir, { recursive: true })
+    const bcSmall = await startBlobCache(bcSmallDir, { cache_dir: bcSmallDir, hmac_key: cacheKey, max_bytes: 16 * 1024 }, "bc_small")
+    const sd2Ready = join(work, "sd2-ready.json")
+    const sd2Cfg = join(work, "sd2-cfg.json")
+    writeFileSync(
+      sd2Cfg,
+      JSON.stringify({
+        listen: "127.0.0.1",
+        port: 0,
+        admin_port: 0,
+        hmac_key: adminKey,
+        s3_endpoint: s3.url,
+        unsigned_payload: true,
+        allow_any_peer_ip: true,
+        cache_url: bcSmall.base,
+        cache_key: cacheKey,
+        async_s3_writeback: true,
+        ready_file: sd2Ready,
+        region: "us-west-2",
+      }),
+    )
+    const sd2Proc = trackChild(
+      spawn("python3", [SNAPSHOT_DAEMON_PY, sd2Cfg], {
+        env: {
+          ...process.env,
+          AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE",
+          AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+          AWS_REGION: "us-west-2",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      }),
+    )
+    const ports2 = await waitReadyJson<{ port: number; adminPort: number }>(sd2Ready, sd2Proc)
+    const reg2Res = await rawHttp({
+      port: ports2.adminPort,
+      method: "PUT",
+      path: "/admin/sessions/pod1-b1",
+      headers: { ...signAdminHeaders(adminKey, "PUT", "/admin/sessions/pod1-b1", regBody), "Content-Type": "application/json" },
+      body: regBody,
+    })
+    expect(reg2Res.status).toBe(200)
+
+    const localKeys75 = join(work, "local-keys-75.txt")
+    const tocMeta75 = join(work, "toc-meta-75.json")
+    const retryRes = await runCmd(
+      "bash",
+      [
+        "-c",
+        `SBX_LAUNCH_LIB_ONLY=1 source "${LAUNCH_SH}"
+DISK="${diskDir}"
+RUN_DIR="${work}"
+NITRO_DIR="${work}"
+SNAPSHOT_DIR="${snapDir}"
+SBX_NFS_BIN="${nfsBin}"
+_sbx_upload_part_nydus "${NYDUS_PY}" "${LAYER_PY}" "http://127.0.0.1:${ports2.port}" "pod1-b1-direct-75" "${srcDir}" "${localKeys75}" "${tocMeta75}" "1" "1"`,
+      ],
+    )
+    if (retryRes.status !== 0) {
+      throw new Error(`413 sync-s3 fallback _sbx_upload_part_nydus failed (${retryRes.status}):\n${retryRes.stderr}`)
+    }
+    expect(retryRes.stderr).toContain("rejected large nydus object (code=75); retrying sync S3")
+    const meta75 = JSON.parse(readFileSync(tocMeta75, "utf8")) as { sizeBytes?: number }
+    const key75 = "snapshots/pod1-b1-direct-75.nydus"
+    expect(s3.objects.has(key75)).toBe(true)
+    expect((meta75.sizeBytes ?? 0) > 0).toBe(true)
+    expect(s3.objects.get(key75)!.length).toBe(meta75.sizeBytes!)
+  })
 })

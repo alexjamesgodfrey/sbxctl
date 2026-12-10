@@ -135,18 +135,7 @@ fn parse_u32_radixed(v: &str, flag: &str) -> Result<u32, (i32, String)> {
 }
 
 fn parse_pack_args(args: &[String]) -> Result<PackArgs, (i32, String)> {
-    let mut out = PackArgs {
-        src: String::new(),
-        output: String::new(),
-        prefix: String::new(),
-        compressor: CompAlgo::Lz4Block,
-        chunk_size: 131_072,
-        batch_size: 131_072,
-        threads: 0,
-        exclude_throwaway: false,
-        live: false,
-        meta_out: String::new(),
-    };
+    let mut out = PackArgs::default();
     let mut i = 1usize;
     let take_val = |idx: &mut usize, flag: &str| -> Result<String, (i32, String)> {
         if *idx + 1 >= args.len() {
@@ -162,6 +151,11 @@ fn parse_pack_args(args: &[String]) -> Result<PackArgs, (i32, String)> {
             "-o" | "--output" => out.output = take_val(&mut i, a)?,
             "--prefix" => out.prefix = take_val(&mut i, a)?,
             "--meta-out" => out.meta_out = take_val(&mut i, a)?,
+            "--upload-url" => out.upload_url = take_val(&mut i, a)?,
+            "--token-file" => out.token_file = take_val(&mut i, a)?,
+            "--snap-id" => out.snap_id = take_val(&mut i, a)?,
+            "--local-keys-file" => out.local_keys_file = take_val(&mut i, a)?,
+            "--compression-label" => out.compression_label = take_val(&mut i, a)?,
             "--compressor" => {
                 let v = take_val(&mut i, a)?;
                 out.compressor = match v.as_str() {
@@ -200,8 +194,14 @@ fn parse_pack_args(args: &[String]) -> Result<PackArgs, (i32, String)> {
         }
         i += 1;
     }
-    if out.src.is_empty() || out.output.is_empty() {
-        return Err((2, "sbx: pack requires --src and -o/--output".into()));
+    if out.src.is_empty() || (out.output.is_empty() && out.upload_url.is_empty()) {
+        return Err((2, "sbx: pack requires --src and -o/--output or --upload-url".into()));
+    }
+    if !out.output.is_empty() && !out.upload_url.is_empty() {
+        return Err((2, "sbx: pack cannot combine -o/--output with --upload-url".into()));
+    }
+    if !out.upload_url.is_empty() && (out.token_file.is_empty() || out.snap_id.is_empty()) {
+        return Err((2, "sbx: --upload-url requires --token-file and --snap-id".into()));
     }
     Ok(out)
 }
@@ -441,7 +441,12 @@ async fn handle_mount_stack(ctx: &Arc<AppCtx>, req: MountStackReq) -> Result<ser
         max_rtts = max_rtts.max(rtts);
         let rank = if l.part == "base" { Some(0) } else { None };
         let mp = l.mount.clone();
-        ctx.vfs.mount_part(l.part.clone(), mp.clone(), img, rank);
+        let prefetch_spans = if std::env::var("SBX_NFS_PREFETCH").as_deref() != Ok("0") {
+            img.collect_boot_hot_spans(4 * 1024 * 1024, 2 * 1024 * 1024, 64 * 1024, 4)
+        } else {
+            Vec::new()
+        };
+        let layer_id = ctx.vfs.mount_part(l.part.clone(), mp.clone(), img, rank) as u32;
         if !ctx.no_mount {
             let part_c = l.part.clone();
             let mp_c = mp.clone();
@@ -456,6 +461,11 @@ async fn handle_mount_stack(ctx: &Arc<AppCtx>, req: MountStackReq) -> Result<ser
                 return Err(err);
             }
             newly_mounted.push(mp.clone());
+        }
+        if !prefetch_spans.is_empty() {
+            ctx.vfs
+                .fetcher()
+                .spawn_prefetch_spans(layer_id, l.part.clone(), prefetch_spans);
         }
         if !l.pid_file.trim().is_empty() {
             let _ = write_atomic_private(&l.pid_file, format!("{pid}\n").as_bytes());
@@ -786,7 +796,7 @@ fn run_runtime(
     }
 }
 
-fn emit_timing(line: &str) {
+pub(crate) fn emit_timing(line: &str) {
     eprintln!("{line}");
     if std::process::id() != 1 {
         if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/proc/1/fd/2") {
@@ -812,7 +822,7 @@ fn main() {
         };
         if let Err(e) = run_pack(pack_args) {
             eprintln!("sbx: {e}");
-            std::process::exit(1);
+            std::process::exit(e.exit_code);
         }
         std::process::exit(0);
     }

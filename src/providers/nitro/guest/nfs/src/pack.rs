@@ -5,7 +5,7 @@
 //! appends `blob.meta`, `image.boot`, and `rafs.blob.toc` at EOF with zero temp files.
 
 use crate::rafs::{
-    CompAlgo, BATCH_CTX_SIZE, BLOB_CCT_HEADER_SIZE, BLOB_CCT_MAGIC,
+    is_boot_hot_rel, CompAlgo, BATCH_CTX_SIZE, BLOB_CCT_HEADER_SIZE, BLOB_CCT_MAGIC,
     BLOB_FEATURE_BATCH, BLOB_FEATURE_CHUNK_INFO_V2, CHUNK_V2_FLAG_BATCH,
     CHUNK_V2_FLAG_COMPRESSED, EROFS_EXT_SUPER_BLOCK_SIZE, EROFS_INODE_CHUNK_BASED,
     EROFS_INODE_FLAT_INLINE, EROFS_INODE_FLAT_PLAIN, EROFS_INODE_LAYOUT_EXTENDED,
@@ -17,18 +17,21 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CString, OsString};
-use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, IoSlice, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const BLOCK_SIZE: usize = 4096;
 const SMALL_FILE_PACK_BYTES: u64 = 65_536;
+const BOOT_HOT_MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 const STREAM_BUF_BYTES: usize = 256 * 1024;
+const HTTP_CHUNK_BUF_BYTES: usize = 2 * 1024 * 1024;
 
 const BLOB_FEATURE_ALIGNED: u32 = 0x0001;
 const BLOB_FEATURE_CAP_TOC: u32 = 0x0002;
@@ -57,6 +60,47 @@ const EXCLUDED_XATTR_NAMES: &[&[u8]] = &[
     b"system.posix_acl_default",
 ];
 
+#[derive(Debug)]
+pub struct PackError {
+    pub exit_code: i32,
+    pub message: String,
+}
+
+impl PackError {
+    fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            exit_code: 1,
+            message: message.into(),
+        }
+    }
+
+    fn retry_sync(message: impl Into<String>) -> Self {
+        Self {
+            exit_code: 75,
+            message: message.into(),
+        }
+    }
+
+    fn fallback_pipe(message: impl Into<String>) -> Self {
+        Self {
+            exit_code: 76,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for PackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl From<String> for PackError {
+    fn from(message: String) -> Self {
+        Self::fatal(message)
+    }
+}
+
 pub struct PackArgs {
     pub src: String,
     pub output: String,
@@ -68,6 +112,33 @@ pub struct PackArgs {
     pub exclude_throwaway: bool,
     pub live: bool,
     pub meta_out: String,
+    pub upload_url: String,
+    pub token_file: String,
+    pub snap_id: String,
+    pub local_keys_file: String,
+    pub compression_label: String,
+}
+
+impl Default for PackArgs {
+    fn default() -> Self {
+        Self {
+            src: String::new(),
+            output: String::new(),
+            prefix: String::new(),
+            compressor: CompAlgo::Lz4Block,
+            chunk_size: 131_072,
+            batch_size: 131_072,
+            threads: 0,
+            exclude_throwaway: false,
+            live: false,
+            meta_out: String::new(),
+            upload_url: String::new(),
+            token_file: String::new(),
+            snap_id: String::new(),
+            local_keys_file: String::new(),
+            compression_label: String::from("zstd"),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -81,6 +152,7 @@ struct PackMeta {
     boot_compressed_bytes: u64,
     boot_uncompressed_bytes: u64,
     blob_data_bytes: u64,
+    boot_hot_bytes: u64,
     pack_ms: u64,
 }
 
@@ -140,9 +212,401 @@ struct CompletedWork {
     kind: WorkKind,
 }
 
+struct ParsedHttpUrl {
+    host: String,
+    host_header: String,
+    port: u16,
+    path_and_query: String,
+}
+
+fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("http://") {
+        return Err(format!("expected http:// URL, got {trimmed:?}"));
+    }
+    let after_scheme = &trimmed[7..];
+    let after_scheme = after_scheme.split('#').next().unwrap_or(after_scheme);
+    let auth_end = after_scheme
+        .find(['/', '?'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("invalid authority in URL {trimmed:?}"));
+    }
+    let rest = &after_scheme[auth_end..];
+    let path_and_query = if rest.is_empty() {
+        String::from("/")
+    } else if rest.starts_with('?') {
+        format!("/{rest}")
+    } else {
+        rest.to_string()
+    };
+
+    let (host, fmt_host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((h, tail)) = after_open.split_once(']') else {
+            return Err(format!("unclosed IPv6 host in {trimmed:?}"));
+        };
+        let port = if tail.is_empty() {
+            80
+        } else if let Some(ps) = tail.strip_prefix(':') {
+            ps.parse::<u16>()
+                .map_err(|_| format!("invalid port in {trimmed:?}"))?
+        } else {
+            return Err(format!("invalid IPv6 authority in {trimmed:?}"));
+        };
+        (h.to_string(), format!("[{h}]"), port)
+    } else if let Some((h, ps)) = authority.split_once(':') {
+        let port = ps
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port in {trimmed:?}"))?;
+        (h.to_string(), h.to_string(), port)
+    } else {
+        (authority.to_string(), authority.to_string(), 80)
+    };
+    if host.is_empty() {
+        return Err(format!("missing host in {trimmed:?}"));
+    }
+    let host_header = if port == 80 {
+        fmt_host
+    } else {
+        format!("{fmt_host}:{port}")
+    };
+    Ok(ParsedHttpUrl {
+        host,
+        host_header,
+        port,
+        path_and_query,
+    })
+}
+
+fn join_url_path(base_path: &str, rel_and_query: &str) -> String {
+    let base_only = base_path.split('?').next().unwrap_or("/").trim_end_matches('/');
+    if base_only.is_empty() {
+        rel_and_query.to_string()
+    } else {
+        format!("{base_only}{rel_and_query}")
+    }
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn connect_tcp_url(
+    url: &ParsedHttpUrl,
+    connect_timeout: Duration,
+    rw_timeout: Duration,
+) -> io::Result<TcpStream> {
+    let addrs: Vec<std::net::SocketAddr> = (url.host.as_str(), url.port).to_socket_addrs()?.collect();
+    let mut last_err: Option<io::Error> = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, connect_timeout) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(rw_timeout));
+                let _ = stream.set_write_timeout(Some(rw_timeout));
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no resolved addresses")))
+}
+
+fn write_vectored_all(stream: &mut TcpStream, bufs: &mut [&[u8]]) -> io::Result<()> {
+    let mut idx = 0;
+    while idx < bufs.len() {
+        while idx < bufs.len() && bufs[idx].is_empty() {
+            idx += 1;
+        }
+        if idx >= bufs.len() {
+            break;
+        }
+        let n_res = match bufs.len() - idx {
+            1 => stream.write_vectored(&[IoSlice::new(bufs[idx])]),
+            2 => stream.write_vectored(&[IoSlice::new(bufs[idx]), IoSlice::new(bufs[idx + 1])]),
+            _ => stream.write_vectored(&[
+                IoSlice::new(bufs[idx]),
+                IoSlice::new(bufs[idx + 1]),
+                IoSlice::new(bufs[idx + 2]),
+            ]),
+        };
+        match n_res {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "socket write_vectored returned 0",
+                ))
+            }
+            Ok(mut n) => {
+                while idx < bufs.len() && n > 0 {
+                    if n >= bufs[idx].len() {
+                        n -= bufs[idx].len();
+                        idx += 1;
+                    } else {
+                        bufs[idx] = &bufs[idx][n..];
+                        n = 0;
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn decode_chunked_body_tail(
+    stream: &mut TcpStream,
+    initial: &[u8],
+    cap: usize,
+) -> io::Result<Vec<u8>> {
+    let mut raw = initial.to_vec();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut tmp = [0u8; 4096];
+
+    let ensure_line = |raw: &mut Vec<u8>, pos: usize, stream: &mut TcpStream, scratch: &mut [u8]| -> io::Result<usize> {
+        loop {
+            if let Some(rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
+                return Ok(pos + rel);
+            }
+            if raw.len() - pos > 8192 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized HTTP chunk header"));
+            }
+            let n = stream.read(scratch)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF reading HTTP chunk header"));
+            }
+            raw.extend_from_slice(&scratch[..n]);
+        }
+    };
+
+    loop {
+        let crlf = ensure_line(&mut raw, pos, stream, &mut tmp)?;
+        let line = std::str::from_utf8(&raw[pos..crlf])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 HTTP chunk size"))?;
+        let hex = line.split(';').next().unwrap_or("").trim();
+        let sz = usize::from_str_radix(hex, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP chunk size"))?;
+        pos = crlf + 2;
+        if sz == 0 {
+            return Ok(out);
+        }
+        if out.len() + sz > cap {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP response exceeded cap"));
+        }
+        while raw.len() - pos < sz + 2 {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF reading HTTP chunk payload"));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+        out.extend_from_slice(&raw[pos..pos + sz]);
+        pos += sz + 2;
+    }
+}
+
+fn read_http_response(stream: &mut TcpStream) -> io::Result<(u16, String)> {
+    const MAX_RESP: usize = 1024 * 1024;
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let hdr_end = loop {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p;
+        }
+        if buf.len() > 64 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP response headers too large"));
+        }
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF reading HTTP headers"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let head = std::str::from_utf8(&buf[..hdr_end])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 HTTP headers"))?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("invalid HTTP status {status_line:?}")))?;
+
+    let mut content_len: Option<usize> = None;
+    let mut chunked = false;
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vl = v.trim();
+            if kl == "content-length" {
+                content_len = vl.parse::<usize>().ok();
+            } else if kl == "transfer-encoding" && vl.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+        }
+    }
+
+    let tail = &buf[hdr_end + 4..];
+    let body = if status == 204 || content_len == Some(0) {
+        Vec::new()
+    } else if chunked {
+        decode_chunked_body_tail(stream, tail, MAX_RESP)?
+    } else if let Some(cl) = content_len {
+        if cl > MAX_RESP {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP body exceeds cap"));
+        }
+        let mut body = Vec::with_capacity(cl);
+        let take = tail.len().min(cl);
+        body.extend_from_slice(&tail[..take]);
+        while body.len() < cl {
+            let need = (cl - body.len()).min(tmp.len());
+            let n = stream.read(&mut tmp[..need])?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated HTTP body"));
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body
+    } else {
+        let mut body = tail.to_vec();
+        while body.len() < MAX_RESP {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body
+    };
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+fn http_post_json(
+    base: &ParsedHttpUrl,
+    rel_and_query: &str,
+    token: &str,
+    json_body: Option<&[u8]>,
+    connect_timeout: Duration,
+    rw_timeout: Duration,
+) -> io::Result<(u16, String)> {
+    let mut stream = connect_tcp_url(base, connect_timeout, rw_timeout)?;
+    let target = join_url_path(&base.path_and_query, rel_and_query);
+    let body_bytes = json_body.unwrap_or(&[]);
+    let mut hdr = format!(
+        "POST {target} HTTP/1.1\r\nHost: {}\r\nX-Sbx-Snapshot-Token: {token}\r\nConnection: close\r\n",
+        base.host_header
+    );
+    if !body_bytes.is_empty() {
+        hdr.push_str("Content-Type: application/json\r\n");
+    }
+    hdr.push_str(&format!("Content-Length: {}\r\n\r\n", body_bytes.len()));
+    let mut bufs: Vec<&[u8]> = if body_bytes.is_empty() {
+        vec![hdr.as_bytes()]
+    } else {
+        vec![hdr.as_bytes(), body_bytes]
+    };
+    write_vectored_all(&mut stream, &mut bufs)?;
+    read_http_response(&mut stream)
+}
+
+struct HttpChunkedWriter {
+    stream: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl HttpChunkedWriter {
+    fn emit_chunk(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let hex_hdr = format!("{:x}\r\n", data.len());
+        let mut slices = [hex_hdr.as_bytes(), data, b"\r\n"];
+        write_vectored_all(&mut self.stream, &mut slices)
+    }
+
+    fn finish(mut self) -> io::Result<(u16, String)> {
+        if !self.buf.is_empty() {
+            let chunk = std::mem::take(&mut self.buf);
+            self.emit_chunk(&chunk)?;
+        }
+        self.stream.write_all(b"0\r\n\r\n")?;
+        let _ = self.stream.flush();
+        read_http_response(&mut self.stream)
+    }
+}
+
+impl Write for HttpChunkedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if self.buf.is_empty() && data.len() >= HTTP_CHUNK_BUF_BYTES {
+            self.emit_chunk(data)?;
+            return Ok(data.len());
+        }
+        if self.buf.len() + data.len() >= HTTP_CHUNK_BUF_BYTES {
+            if !self.buf.is_empty() {
+                let pending = std::mem::take(&mut self.buf);
+                self.emit_chunk(&pending)?;
+            }
+            if data.len() >= HTTP_CHUNK_BUF_BYTES {
+                self.emit_chunk(data)?;
+                return Ok(data.len());
+            }
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            let pending = std::mem::take(&mut self.buf);
+            self.emit_chunk(&pending)?;
+        }
+        self.stream.flush()
+    }
+}
+
+enum PackSink<'a> {
+    Stdout(BufWriter<io::StdoutLock<'a>>),
+    File(BufWriter<File>),
+    Http(HttpChunkedWriter),
+}
+
+impl Write for PackSink<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            PackSink::Stdout(w) => w.write(buf),
+            PackSink::File(w) => w.write(buf),
+            PackSink::Http(w) => w.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            PackSink::Stdout(w) => w.flush(),
+            PackSink::File(w) => w.flush(),
+            PackSink::Http(w) => w.flush(),
+        }
+    }
+}
+
 struct CountingWriter<W: Write> {
     inner: W,
     bytes_written: u64,
+    sink_io_failed: bool,
 }
 
 impl<W: Write> CountingWriter<W> {
@@ -150,19 +614,25 @@ impl<W: Write> CountingWriter<W> {
         Self {
             inner,
             bytes_written: 0,
+            sink_io_failed: false,
         }
     }
 
     fn write_raw(&mut self, data: &[u8]) -> Result<(), String> {
-        self.inner
-            .write_all(data)
-            .map_err(|e| format!("write output: {e}"))?;
+        if let Err(e) = self.inner.write_all(data) {
+            self.sink_io_failed = true;
+            return Err(format!("write output: {e}"));
+        }
         self.bytes_written += data.len() as u64;
         Ok(())
     }
 
     fn flush(&mut self) -> Result<(), String> {
-        self.inner.flush().map_err(|e| format!("flush output: {e}"))
+        if let Err(e) = self.inner.flush() {
+            self.sink_io_failed = true;
+            return Err(format!("flush output: {e}"));
+        }
+        Ok(())
     }
 }
 
@@ -326,8 +796,7 @@ fn encode_linux_dev(major: u32, minor: u32) -> u32 {
 struct TreeBuilder {
     inodes: Vec<InodeRec>,
     hardlinks: HashMap<(u64, u64), usize>,
-    small_files: Vec<(Vec<u8>, usize)>,
-    large_files: Vec<(Vec<u8>, usize)>,
+    reg_files: Vec<(Vec<u8>, usize, u64)>,
     exclude_throwaway: bool,
     live: bool,
 }
@@ -433,11 +902,7 @@ impl TreeBuilder {
                     },
                 });
                 if stat_size > 0 {
-                    if stat_size <= SMALL_FILE_PACK_BYTES {
-                        self.small_files.push((child_rel, idx));
-                    } else {
-                        self.large_files.push((child_rel, idx));
-                    }
+                    self.reg_files.push((child_rel, idx, stat_size));
                 }
                 idx
             } else if fmt == (libc::S_IFLNK as u16) {
@@ -1159,28 +1624,230 @@ fn write_atomic_file(path: &str, data: &[u8]) -> Result<(), String> {
     })
 }
 
-pub fn run_pack(args: PackArgs) -> Result<(), String> {
+pub fn run_pack(args: PackArgs) -> Result<(), PackError> {
     let t0 = Instant::now();
     if !args.chunk_size.is_power_of_two() || args.chunk_size < 4096 || args.chunk_size > 16 * 1024 * 1024 {
-        return Err(format!("invalid --chunk-size {}", args.chunk_size));
+        return Err(PackError::fatal(format!("invalid --chunk-size {}", args.chunk_size)));
     }
     if args.batch_size != 0
         && (!args.batch_size.is_power_of_two()
             || args.batch_size < 4096
             || args.batch_size > args.chunk_size)
     {
-        return Err(format!("invalid --batch-size {}", args.batch_size));
+        return Err(PackError::fatal(format!("invalid --batch-size {}", args.batch_size)));
     }
 
-    let src_real = fs::canonicalize(&args.src)
-        .map_err(|e| format!("canonicalize --src {:?}: {e}", args.src))?;
-    let src_st = lstat_path(&src_real)
-        .map_err(|e| format!("stat --src {:?}: {e}", src_real))?;
+    let upload_url_trimmed = args.upload_url.trim().to_string();
+    let direct_upload = !upload_url_trimmed.is_empty();
+    let output_trimmed = args.output.trim().to_string();
+    if direct_upload && !output_trimmed.is_empty() {
+        return Err(PackError::fatal("cannot combine -o/--output with --upload-url"));
+    }
+    if !direct_upload && output_trimmed.is_empty() {
+        return Err(PackError::fatal("pack requires -o/--output or --upload-url"));
+    }
+    if direct_upload {
+        if args.token_file.trim().is_empty() || args.snap_id.trim().is_empty() {
+            return Err(PackError::fatal("--upload-url requires --token-file and --snap-id"));
+        }
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        }
+    }
+
+    struct DirectUploadCtx {
+        upload_base: ParsedHttpUrl,
+        token: String,
+        enc_id: String,
+        data_key: String,
+    }
+    let mut direct_ctx: Option<DirectUploadCtx> = None;
+    let mut direct_put_writer: Option<HttpChunkedWriter> = None;
+
+    if direct_upload {
+        let upload_base = parse_http_url(&upload_url_trimmed)
+            .map_err(|e| PackError::fallback_pipe(format!("direct upload URL unsupported: {e}")))?;
+        let token = fs::read_to_string(&args.token_file)
+            .map_err(|e| PackError::fatal(format!("read --token-file {:?}: {e}", args.token_file)))?
+            .trim()
+            .to_string();
+        if token.is_empty() {
+            return Err(PackError::fatal("empty snapshot token file"));
+        }
+        let enc_id = url_encode(&args.snap_id);
+        let comp_label = if args.compression_label.trim().is_empty() {
+            "zstd"
+        } else {
+            args.compression_label.trim()
+        };
+        let loc_path = format!(
+            "/presign/upload/local?id={enc_id}&compression={}&part=upper&format=nydus",
+            url_encode(comp_label)
+        );
+        let (loc_status, loc_body) = http_post_json(
+            &upload_base,
+            &loc_path,
+            &token,
+            None,
+            Duration::from_millis(1500),
+            Duration::from_secs(15),
+        )
+        .map_err(|e| PackError::fallback_pipe(format!("POST /presign/upload/local failed: {e}")))?;
+
+        if matches!(loc_status, 403 | 409 | 410) {
+            return Err(PackError::fatal(format!(
+                "POST /presign/upload/local returned HTTP {loc_status}: {loc_body}"
+            )));
+        }
+        if loc_status != 200 {
+            return Err(PackError::fallback_pipe(format!(
+                "POST /presign/upload/local returned HTTP {loc_status}: {loc_body}"
+            )));
+        }
+        let loc_json: serde_json::Value = serde_json::from_str(&loc_body).map_err(|e| {
+            PackError::fallback_pipe(format!("invalid /presign/upload/local JSON: {e}"))
+        })?;
+        let Some(cache_put_url) = loc_json.get("cachePutUrl").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            let _ = http_post_json(
+                &upload_base,
+                &format!("/abort?id={enc_id}&part=upper"),
+                &token,
+                None,
+                Duration::from_millis(1500),
+                Duration::from_secs(10),
+            );
+            return Err(PackError::fallback_pipe("POST /presign/upload/local missing cachePutUrl"));
+        };
+        let Some(data_key) = loc_json.get("key").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            let _ = http_post_json(
+                &upload_base,
+                &format!("/abort?id={enc_id}&part=upper"),
+                &token,
+                None,
+                Duration::from_millis(1500),
+                Duration::from_secs(10),
+            );
+            return Err(PackError::fallback_pipe("POST /presign/upload/local missing key"));
+        };
+        if !data_key.ends_with(".nydus") {
+            let _ = http_post_json(
+                &upload_base,
+                &format!("/abort?id={enc_id}&part=upper"),
+                &token,
+                None,
+                Duration::from_millis(1500),
+                Duration::from_secs(10),
+            );
+            return Err(PackError::fatal(format!(
+                "refusing non-.nydus local key {data_key:?}"
+            )));
+        }
+        let put_parsed = match parse_http_url(cache_put_url) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = http_post_json(
+                    &upload_base,
+                    &format!("/abort?id={enc_id}&part=upper"),
+                    &token,
+                    None,
+                    Duration::from_millis(1500),
+                    Duration::from_secs(10),
+                );
+                return Err(PackError::fallback_pipe(format!("cachePutUrl unsupported: {e}")));
+            }
+        };
+        let content_type = loc_json
+            .get("contentType")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream");
+        let stream = match connect_tcp_url(&put_parsed, Duration::from_millis(1500), Duration::from_secs(180)) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = http_post_json(
+                    &upload_base,
+                    &format!("/abort?id={enc_id}&part=upper"),
+                    &token,
+                    None,
+                    Duration::from_millis(1500),
+                    Duration::from_secs(10),
+                );
+                return Err(PackError::fallback_pipe(format!(
+                    "local cache connect failed: {e}"
+                )));
+            }
+        };
+        let hdr = format!(
+            "PUT {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            put_parsed.path_and_query, put_parsed.host_header
+        );
+        let mut s_mut = stream;
+        if let Err(e) = s_mut.write_all(hdr.as_bytes()) {
+            let _ = http_post_json(
+                &upload_base,
+                &format!("/abort?id={enc_id}&part=upper"),
+                &token,
+                None,
+                Duration::from_millis(1500),
+                Duration::from_secs(10),
+            );
+            return Err(PackError::retry_sync(format!("write PUT headers: {e}")));
+        }
+        direct_put_writer = Some(HttpChunkedWriter {
+            stream: s_mut,
+            buf: Vec::with_capacity(HTTP_CHUNK_BUF_BYTES),
+        });
+        direct_ctx = Some(DirectUploadCtx {
+            upload_base,
+            token,
+            enc_id,
+            data_key: data_key.to_string(),
+        });
+    }
+
+    let abort_direct_best_effort = |ctx_opt: &Option<DirectUploadCtx>| {
+        if let Some(ref c) = ctx_opt {
+            let _ = http_post_json(
+                &c.upload_base,
+                &format!("/abort?id={}&part=upper", c.enc_id),
+                &c.token,
+                None,
+                Duration::from_millis(1500),
+                Duration::from_secs(10),
+            );
+        }
+    };
+
+    let src_real = match fs::canonicalize(&args.src) {
+        Ok(p) => p,
+        Err(e) => {
+            drop(direct_put_writer);
+            abort_direct_best_effort(&direct_ctx);
+            return Err(PackError::fatal(format!("canonicalize --src {:?}: {e}", args.src)));
+        }
+    };
+    let src_st = match lstat_path(&src_real) {
+        Ok(s) => s,
+        Err(e) => {
+            drop(direct_put_writer);
+            abort_direct_best_effort(&direct_ctx);
+            return Err(PackError::fatal(format!("stat --src {:?}: {e}", src_real)));
+        }
+    };
     if (src_st.st_mode as u16 & (libc::S_IFMT as u16)) != (libc::S_IFDIR as u16) {
-        return Err(format!("--src is not a directory: {:?}", args.src));
+        drop(direct_put_writer);
+        abort_direct_best_effort(&direct_ctx);
+        return Err(PackError::fatal(format!("--src is not a directory: {:?}", args.src)));
     }
 
-    let prefix_segs = normalize_prefix(&args.prefix)?;
+    let prefix_segs = match normalize_prefix(&args.prefix) {
+        Ok(s) => s,
+        Err(e) => {
+            drop(direct_put_writer);
+            abort_direct_best_effort(&direct_ctx);
+            return Err(PackError::fatal(e));
+        }
+    };
     let prefix_display = if prefix_segs.is_empty() {
         String::from("/")
     } else {
@@ -1204,8 +1871,7 @@ pub fn run_pack(args: PackArgs) -> Result<(), String> {
     let mut tb = TreeBuilder {
         inodes: Vec::new(),
         hardlinks: HashMap::new(),
-        small_files: Vec::new(),
-        large_files: Vec::new(),
+        reg_files: Vec::new(),
         exclude_throwaway: args.exclude_throwaway,
         live: args.live,
     };
@@ -1222,7 +1888,11 @@ pub fn run_pack(args: PackArgs) -> Result<(), String> {
             children: Vec::new(),
         },
     });
-    tb.walk_dir(&src_real, b"", src_rec_idx)?;
+    if let Err(e) = tb.walk_dir(&src_real, b"", src_rec_idx) {
+        drop(direct_put_writer);
+        abort_direct_best_effort(&direct_ctx);
+        return Err(PackError::fatal(e));
+    }
 
     let root_idx = if prefix_segs.is_empty() {
         src_rec_idx
@@ -1248,66 +1918,101 @@ pub fn run_pack(args: PackArgs) -> Result<(), String> {
         child_idx
     };
 
-    let mut small_files = tb.small_files;
-    let mut large_files = tb.large_files;
-    small_files.sort_by(|a, b| a.0.cmp(&b.0));
-    large_files.sort_by(|a, b| a.0.cmp(&b.0));
+    // Partition into Tier-0 (boot-hot <= 8 MiB cumulative budget, with non-/var/log prioritized)
+    // and Tier-1, preserving <=64 KiB small-file batching within each tier.
+    let mut hot_candidates: Vec<(Vec<u8>, usize, u64)> = Vec::new();
+    let mut tier1_small: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut tier1_large: Vec<(Vec<u8>, usize)> = Vec::new();
+    for (rel, idx, sz) in tb.reg_files {
+        if is_boot_hot_rel(&rel, sz) {
+            hot_candidates.push((rel, idx, sz));
+        } else if sz <= SMALL_FILE_PACK_BYTES {
+            tier1_small.push((rel, idx));
+        } else {
+            tier1_large.push((rel, idx));
+        }
+    }
+    hot_candidates.sort_by(|a, b| (a.0.starts_with(b"var/log/"), &a.0).cmp(&(b.0.starts_with(b"var/log/"), &b.0)));
+
+    let mut tier0_small: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut tier0_medium: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut boot_hot_bytes: u64 = 0;
+    for (rel, idx, sz) in hot_candidates {
+        if boot_hot_bytes + sz <= BOOT_HOT_MAX_TOTAL_BYTES {
+            boot_hot_bytes += sz;
+            if sz <= SMALL_FILE_PACK_BYTES {
+                tier0_small.push((rel, idx));
+            } else {
+                tier0_medium.push((rel, idx));
+            }
+        } else if sz <= SMALL_FILE_PACK_BYTES {
+            tier1_small.push((rel, idx));
+        } else {
+            tier1_large.push((rel, idx));
+        }
+    }
+    tier0_small.sort_by(|a, b| a.0.cmp(&b.0));
+    tier0_medium.sort_by(|a, b| a.0.cmp(&b.0));
+    tier1_small.sort_by(|a, b| a.0.cmp(&b.0));
+    tier1_large.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut inodes = tb.inodes;
 
-    // 2. Open streaming output target (-o - or temp file in out dir).
-    let to_stdout = args.output == "-";
-    let (out_path_final, tmp_file_path): (Option<PathBuf>, Option<PathBuf>) = if to_stdout {
-        (None, None)
+    // 2. Open streaming output target (-o -, temp file in out dir, or direct HTTP PUT).
+    let to_stdout = !direct_upload && output_trimmed == "-";
+    let (out_path_final, tmp_file_path): (Option<PathBuf>, Option<PathBuf>) =
+        if direct_upload || to_stdout {
+            (None, None)
+        } else {
+            let p = PathBuf::from(&output_trimmed);
+            if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(|e| {
+                    PackError::fatal(format!("create output dir {}: {e}", parent.display()))
+                })?;
+            }
+            let tmp_p = p.with_extension(format!(
+                "tmp.{}.{}",
+                std::process::id(),
+                std::time::UNIX_EPOCH
+                    .elapsed()
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            (Some(p), Some(tmp_p))
+        };
+
+    let stdout_handle;
+    let sink: PackSink<'_> = if let Some(w) = direct_put_writer.take() {
+        PackSink::Http(w)
+    } else if to_stdout {
+        stdout_handle = io::stdout();
+        PackSink::Stdout(BufWriter::with_capacity(STREAM_BUF_BYTES, stdout_handle.lock()))
     } else {
-        let p = PathBuf::from(&args.output);
-        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create output dir {}: {e}", parent.display()))?;
-        }
-        let tmp_p = p.with_extension(format!(
-            "tmp.{}.{}",
-            std::process::id(),
-            std::time::UNIX_EPOCH
-                .elapsed()
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        (Some(p), Some(tmp_p))
+        let f = File::create(tmp_file_path.as_ref().unwrap())
+            .map_err(|e| PackError::fatal(format!("create output file: {e}")))?;
+        PackSink::File(BufWriter::with_capacity(STREAM_BUF_BYTES, f))
     };
+    let mut cw = CountingWriter::new(sink);
 
     let pack_res: Result<(u64, u64, u64, u64, u64), String> = (|| {
-        let stdout_handle;
-        let writer_box: Box<dyn Write> = if to_stdout {
-            stdout_handle = io::stdout();
-            Box::new(BufWriter::with_capacity(STREAM_BUF_BYTES, stdout_handle.lock()))
-        } else {
-            let f = File::create(tmp_file_path.as_ref().unwrap())
-                .map_err(|e| format!("create output file: {e}"))?;
-            Box::new(BufWriter::with_capacity(STREAM_BUF_BYTES, f))
-        };
-        let mut cw = CountingWriter::new(writer_box);
-
         let chunk_size = args.chunk_size as usize;
         let batch_size = args.batch_size as usize;
         let comp = args.compressor;
         let is_live = args.live;
 
-        // Collect regular file paths for the reader before handing &mut inodes cleanly after scope.
-        let small_jobs_input: Vec<(usize, PathBuf)> = small_files
-            .iter()
-            .filter_map(|(_, idx)| match &inodes[*idx].kind {
-                InodeKind::Regular { path, .. } => Some((*idx, path.clone())),
-                _ => None,
-            })
-            .collect();
-        let mut large_jobs_input: Vec<(usize, PathBuf)> = large_files
-            .iter()
-            .filter_map(|(_, idx)| match &inodes[*idx].kind {
-                InodeKind::Regular { path, .. } => Some((*idx, path.clone())),
-                _ => None,
-            })
-            .collect();
+        let jobs_for = |entries: &[(Vec<u8>, usize)]| -> Vec<(usize, PathBuf)> {
+            entries
+                .iter()
+                .filter_map(|(_, idx)| match &inodes[*idx].kind {
+                    InodeKind::Regular { path, .. } => Some((*idx, path.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let t0_small_jobs = jobs_for(&tier0_small);
+        let mut t0_med_jobs = jobs_for(&tier0_medium);
+        let t1_small_jobs = jobs_for(&tier1_small);
+        let mut t1_large_jobs = jobs_for(&tier1_large);
 
         let (work_tx, work_rx) = mpsc::sync_channel::<WorkItem>(threads * 2);
         let work_rx = Mutex::new(work_rx);
@@ -1332,120 +2037,136 @@ pub fn run_pack(args: PackArgs) -> Result<(), String> {
                 let mut seq: u64 = 0;
                 let mut drops = Vec::new();
                 let mut updates = Vec::new();
-                let send_item = |item: WorkItem| -> Result<(), String> {
+
+                let send_item = |seq_ref: &mut u64, item_raw: Vec<u8>, kind: WorkKind| -> Result<(), String> {
                     if abort_feeder.load(Ordering::Relaxed) {
                         return Err("pack aborted".into());
                     }
-                    tx.send(item).map_err(|_| "worker channel closed".to_string())
+                    let s_id = *seq_ref;
+                    *seq_ref += 1;
+                    tx.send(WorkItem {
+                        seq: s_id,
+                        raw: item_raw,
+                        kind,
+                    })
+                    .map_err(|_| "worker channel closed".to_string())
                 };
 
-                // Stage A: Small files batched.
-                let mut cur_batch_raw: Vec<u8> = Vec::with_capacity(batch_size.max(chunk_size));
-                let mut cur_batch_items: Vec<BatchSubFile> = Vec::new();
-                let mut tmp_buf: Vec<u8> = Vec::new();
-
-                for (ino_idx, path) in small_jobs_input {
-                    if abort_feeder.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let mut f = match File::open(&path) {
-                        Ok(f) => f,
-                        Err(e) if is_live && is_transient_live_err(&e) => {
-                            drops.push(ino_idx);
-                            continue;
-                        }
-                        Err(e) => return Err(format!("open {}: {e}", path.display())),
-                    };
+                let feed_small_stage = |jobs: Vec<(usize, PathBuf)>,
+                                        overflow: &mut Vec<(usize, PathBuf)>,
+                                        seq_ref: &mut u64,
+                                        drops_ref: &mut Vec<usize>,
+                                        updates_ref: &mut Vec<(usize, u64)>|
+                 -> Result<(), String> {
+                    let mut cur_batch_raw: Vec<u8> = Vec::with_capacity(batch_size.max(chunk_size));
+                    let mut cur_batch_items: Vec<BatchSubFile> = Vec::new();
+                    let mut tmp_buf: Vec<u8> = Vec::new();
                     let small_limit = if batch_size > 0 { batch_size } else { chunk_size };
-                    read_up_to(&mut f, &mut tmp_buf, small_limit + 1)
-                        .map_err(|e| format!("read {}: {e}", path.display()))?;
 
-                    if tmp_buf.is_empty() {
-                        updates.push((ino_idx, 0));
-                        continue;
-                    }
-                    if tmp_buf.len() > small_limit {
-                        // Grew live past batch limit: handle via chunked streamer.
-                        large_jobs_input.push((ino_idx, path));
-                        continue;
-                    }
-                    updates.push((ino_idx, tmp_buf.len() as u64));
-                    if batch_size == 0 {
-                        let s_id = seq;
-                        seq += 1;
-                        send_item(WorkItem {
-                            seq: s_id,
-                            raw: std::mem::take(&mut tmp_buf),
-                            kind: WorkKind::SingleChunk { ino_idx },
-                        })?;
-                    } else {
-                        if !cur_batch_raw.is_empty()
-                            && cur_batch_raw.len() + tmp_buf.len() > batch_size
-                        {
-                            let s_id = seq;
-                            seq += 1;
-                            send_item(WorkItem {
-                                seq: s_id,
-                                raw: std::mem::take(&mut cur_batch_raw),
-                                kind: WorkKind::Batch {
-                                    items: std::mem::take(&mut cur_batch_items),
-                                },
-                            })?;
-                        }
-                        let off_in_batch = cur_batch_raw.len();
-                        let flen = tmp_buf.len();
-                        cur_batch_raw.extend_from_slice(&tmp_buf);
-                        cur_batch_items.push(BatchSubFile {
-                            ino_idx,
-                            off_in_batch,
-                            len: flen,
-                        });
-                    }
-                }
-                if !cur_batch_raw.is_empty() {
-                    let s_id = seq;
-                    seq += 1;
-                    send_item(WorkItem {
-                        seq: s_id,
-                        raw: cur_batch_raw,
-                        kind: WorkKind::Batch {
-                            items: cur_batch_items,
-                        },
-                    })?;
-                }
-
-                // Stage B: Large files in exact chunk_size slices until EOF.
-                for (ino_idx, path) in large_jobs_input {
-                    if abort_feeder.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let mut total_read = 0u64;
-                    let mut f = match File::open(&path) {
-                        Ok(f) => f,
-                        Err(e) if is_live && is_transient_live_err(&e) => {
-                            drops.push(ino_idx);
-                            continue;
-                        }
-                        Err(e) => return Err(format!("open {}: {e}", path.display())),
-                    };
-                    loop {
-                        let mut chunk_buf = Vec::new();
-                        read_up_to(&mut f, &mut chunk_buf, chunk_size)
-                            .map_err(|e| format!("read {}: {e}", path.display()))?;
-                        if chunk_buf.is_empty() {
+                    for (ino_idx, path) in jobs {
+                        if abort_feeder.load(Ordering::Relaxed) {
                             break;
                         }
-                        total_read += chunk_buf.len() as u64;
-                        let s_id = seq;
-                        seq += 1;
-                        send_item(WorkItem {
-                            seq: s_id,
-                            raw: chunk_buf,
-                            kind: WorkKind::SingleChunk { ino_idx },
-                        })?;
+                        let mut f = match File::open(&path) {
+                            Ok(f) => f,
+                            Err(e) if is_live && is_transient_live_err(&e) => {
+                                drops_ref.push(ino_idx);
+                                continue;
+                            }
+                            Err(e) => return Err(format!("open {}: {e}", path.display())),
+                        };
+                        read_up_to(&mut f, &mut tmp_buf, small_limit + 1)
+                            .map_err(|e| format!("read {}: {e}", path.display()))?;
+
+                        if tmp_buf.is_empty() {
+                            updates_ref.push((ino_idx, 0));
+                            continue;
+                        }
+                        if tmp_buf.len() > small_limit {
+                            overflow.push((ino_idx, path));
+                            continue;
+                        }
+                        updates_ref.push((ino_idx, tmp_buf.len() as u64));
+                        if batch_size == 0 {
+                            send_item(
+                                seq_ref,
+                                std::mem::take(&mut tmp_buf),
+                                WorkKind::SingleChunk { ino_idx },
+                            )?;
+                        } else {
+                            if !cur_batch_raw.is_empty()
+                                && cur_batch_raw.len() + tmp_buf.len() > batch_size
+                            {
+                                send_item(
+                                    seq_ref,
+                                    std::mem::take(&mut cur_batch_raw),
+                                    WorkKind::Batch {
+                                        items: std::mem::take(&mut cur_batch_items),
+                                    },
+                                )?;
+                            }
+                            let off_in_batch = cur_batch_raw.len();
+                            let flen = tmp_buf.len();
+                            cur_batch_raw.extend_from_slice(&tmp_buf);
+                            cur_batch_items.push(BatchSubFile {
+                                ino_idx,
+                                off_in_batch,
+                                len: flen,
+                            });
+                        }
                     }
-                    updates.push((ino_idx, total_read));
-                }
+                    if !cur_batch_raw.is_empty() {
+                        send_item(
+                            seq_ref,
+                            cur_batch_raw,
+                            WorkKind::Batch {
+                                items: cur_batch_items,
+                            },
+                        )?;
+                    }
+                    Ok(())
+                };
+
+                let feed_chunked_stage = |jobs: Vec<(usize, PathBuf)>,
+                                          seq_ref: &mut u64,
+                                          drops_ref: &mut Vec<usize>,
+                                          updates_ref: &mut Vec<(usize, u64)>|
+                 -> Result<(), String> {
+                    for (ino_idx, path) in jobs {
+                        if abort_feeder.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let mut total_read = 0u64;
+                        let mut f = match File::open(&path) {
+                            Ok(f) => f,
+                            Err(e) if is_live && is_transient_live_err(&e) => {
+                                drops_ref.push(ino_idx);
+                                continue;
+                            }
+                            Err(e) => return Err(format!("open {}: {e}", path.display())),
+                        };
+                        loop {
+                            let mut chunk_buf = Vec::new();
+                            read_up_to(&mut f, &mut chunk_buf, chunk_size)
+                                .map_err(|e| format!("read {}: {e}", path.display()))?;
+                            if chunk_buf.is_empty() {
+                                break;
+                            }
+                            total_read += chunk_buf.len() as u64;
+                            send_item(seq_ref, chunk_buf, WorkKind::SingleChunk { ino_idx })?;
+                        }
+                        updates_ref.push((ino_idx, total_read));
+                    }
+                    Ok(())
+                };
+
+                // Stage A0+A1: Tier-0 boot-hot small batches then Tier-0 medium chunks at offset 0.
+                feed_small_stage(t0_small_jobs, &mut t0_med_jobs, &mut seq, &mut drops, &mut updates)?;
+                feed_chunked_stage(t0_med_jobs, &mut seq, &mut drops, &mut updates)?;
+                // Stage B+C: Non-boot-hot small batches then remaining large chunks.
+                feed_small_stage(t1_small_jobs, &mut t1_large_jobs, &mut seq, &mut drops, &mut updates)?;
+                feed_chunked_stage(t1_large_jobs, &mut seq, &mut drops, &mut updates)?;
+
                 drop(tx);
                 drop(done_tx_feeder);
                 Ok((drops, updates))
@@ -1752,7 +2473,9 @@ pub fn run_pack(args: PackArgs) -> Result<(), String> {
 
         cw.write_raw(&toc_buf)?;
         cw.write_raw(&make_ustar_header("rafs.blob.toc", toc_buf.len() as u64))?;
-        cw.flush()?;
+        if let PackSink::Stdout(_) | PackSink::File(_) = cw.inner {
+            cw.flush()?;
+        }
 
         let total_size = cw.bytes_written;
         let toc_span = total_size - meta_start_off.unwrap_or(total_size);
@@ -1769,18 +2492,48 @@ pub fn run_pack(args: PackArgs) -> Result<(), String> {
         match pack_res {
             Ok(v) => v,
             Err(e) => {
+                let sink_failed = cw.sink_io_failed;
+                drop(cw);
                 if let Some(ref tmp_p) = tmp_file_path {
                     let _ = fs::remove_file(tmp_p);
                 }
-                return Err(e);
+                abort_direct_best_effort(&direct_ctx);
+                if direct_upload && sink_failed {
+                    return Err(PackError::retry_sync(e));
+                }
+                return Err(PackError::fatal(e));
             }
         };
 
-    if let (Some(tmp_p), Some(final_p)) = (tmp_file_path.as_ref(), out_path_final.as_ref()) {
-        fs::rename(tmp_p, final_p).map_err(|e| {
-            let _ = fs::remove_file(tmp_p);
-            format!("rename output to {}: {e}", final_p.display())
-        })?;
+    match cw.inner {
+        PackSink::Http(w) => match w.finish() {
+            Ok((st, _)) if st == 200 || st == 201 => {}
+            Ok((st, body)) if matches!(st, 408 | 413 | 500 | 502 | 503 | 507) => {
+                abort_direct_best_effort(&direct_ctx);
+                return Err(PackError::retry_sync(format!(
+                    "local PUT returned HTTP {st}: {body}"
+                )));
+            }
+            Ok((st, body)) => {
+                abort_direct_best_effort(&direct_ctx);
+                return Err(PackError::fatal(format!(
+                    "local PUT returned HTTP {st}: {body}"
+                )));
+            }
+            Err(e) => {
+                abort_direct_best_effort(&direct_ctx);
+                return Err(PackError::retry_sync(format!("local PUT finish failed: {e}")));
+            }
+        },
+        PackSink::File(_) => {
+            if let (Some(tmp_p), Some(final_p)) = (tmp_file_path.as_ref(), out_path_final.as_ref()) {
+                fs::rename(tmp_p, final_p).map_err(|e| {
+                    let _ = fs::remove_file(tmp_p);
+                    PackError::fatal(format!("rename output to {}: {e}", final_p.display()))
+                })?;
+            }
+        }
+        PackSink::Stdout(_) => {}
     }
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -1793,18 +2546,80 @@ pub fn run_pack(args: PackArgs) -> Result<(), String> {
         boot_compressed_bytes: boot_comp_bytes,
         boot_uncompressed_bytes: boot_uncomp_bytes,
         blob_data_bytes,
+        boot_hot_bytes,
         pack_ms: elapsed_ms,
     };
-    let meta_json =
-        serde_json::to_string(&meta).map_err(|e| format!("serialize meta JSON: {e}"))?;
+    let meta_json = serde_json::to_string(&meta)
+        .map_err(|e| {
+            abort_direct_best_effort(&direct_ctx);
+            PackError::fatal(format!("serialize meta JSON: {e}"))
+        })?;
     if !args.meta_out.trim().is_empty() {
-        write_atomic_file(&args.meta_out, meta_json.as_bytes())?;
+        if let Err(e) = write_atomic_file(&args.meta_out, meta_json.as_bytes()) {
+            abort_direct_best_effort(&direct_ctx);
+            return Err(PackError::fatal(e));
+        }
     }
+
+    if let Some(ref c) = direct_ctx {
+        let fin_body = serde_json::json!({
+            "sizeBytes": total_size,
+            "localFlushed": true,
+            "key": c.data_key,
+            "tocSizeBytes": toc_size_bytes,
+        });
+        let fin_bytes = serde_json::to_vec(&fin_body)
+            .map_err(|e| {
+                abort_direct_best_effort(&direct_ctx);
+                PackError::fatal(format!("serialize finish JSON: {e}"))
+            })?;
+        let fin_path = format!("/presign/upload/finish?id={}&part=upper", c.enc_id);
+        match http_post_json(
+            &c.upload_base,
+            &fin_path,
+            &c.token,
+            Some(&fin_bytes),
+            Duration::from_millis(1500),
+            Duration::from_secs(15),
+        ) {
+            Ok((200, _)) => {}
+            Ok((st, body)) => {
+                abort_direct_best_effort(&direct_ctx);
+                return Err(PackError::fatal(format!(
+                    "POST /presign/upload/finish returned HTTP {st}: {body}"
+                )));
+            }
+            Err(e) => {
+                abort_direct_best_effort(&direct_ctx);
+                return Err(PackError::fatal(format!(
+                    "POST /presign/upload/finish failed: {e}"
+                )));
+            }
+        }
+        if !args.local_keys_file.trim().is_empty() {
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&args.local_keys_file)
+            {
+                let _ = writeln!(f, "{}", c.data_key);
+            }
+        }
+    }
+
     eprintln!(
-        "sbx-timing: phase=nydus_pack mode=rust comp={} threads={} size={} toc={} boot={} prefix={} ms={}",
-        meta.compressor, threads, total_size, toc_size_bytes, boot_uncomp_bytes, prefix_display, elapsed_ms
+        "sbx-timing: phase=nydus_pack mode={} comp={} threads={} size={} toc={} boot={} boot_hot={} prefix={} ms={}",
+        if direct_upload { "rust_direct" } else { "rust" },
+        meta.compressor,
+        threads,
+        total_size,
+        toc_size_bytes,
+        boot_uncomp_bytes,
+        boot_hot_bytes,
+        prefix_display,
+        elapsed_ms
     );
-    if !to_stdout {
+    if !to_stdout && !direct_upload {
         println!("{meta_json}");
     }
     Ok(())

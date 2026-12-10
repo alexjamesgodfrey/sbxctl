@@ -1,7 +1,7 @@
 //! Async HTTP Range + local-file chunk fetcher, URL refresh/failover registry,
 //! per-chunk singleflight deduplication, byte-bounded LRU cache, and loopback Range proxy.
 
-use crate::rafs::CompAlgo;
+use crate::rafs::{CompAlgo, PrefetchBlock, PrefetchSpan};
 use crate::toc::{extract_boot_and_meta, TailError, TocInfo, DEFAULT_TOC_HINT_BYTES};
 use lru::LruCache;
 use reqwest::header::RANGE;
@@ -672,6 +672,10 @@ impl ByteLru {
         }
     }
 
+    fn contains(&self, key: &CacheKey) -> bool {
+        self.map.contains(key)
+    }
+
     fn get(&mut self, key: &CacheKey) -> Option<Arc<Vec<u8>>> {
         self.map.get(key).cloned()
     }
@@ -695,7 +699,42 @@ impl ByteLru {
     }
 }
 
-type InflightWaiter = watch::Receiver<Option<Result<Arc<Vec<u8>>, String>>>;
+#[derive(Clone)]
+enum InflightOutcome {
+    Ready(Arc<Vec<u8>>),
+    Err(String),
+    PrefetchRetry,
+}
+
+type InflightWaiter = watch::Receiver<Option<InflightOutcome>>;
+
+struct PendingInflightGuard {
+    inflight: Arc<StdMutex<HashMap<CacheKey, InflightWaiter>>>,
+    pending: Vec<(CacheKey, watch::Sender<Option<InflightOutcome>>)>,
+}
+
+impl PendingInflightGuard {
+    fn resolve(&mut self, key: &CacheKey, outcome: InflightOutcome) {
+        if let Some(pos) = self.pending.iter().position(|(k, _)| k == key) {
+            let (k, tx) = self.pending.swap_remove(pos);
+            self.inflight.lock().unwrap().remove(&k);
+            let _ = tx.send(Some(outcome));
+        }
+    }
+}
+
+impl Drop for PendingInflightGuard {
+    fn drop(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut inf = self.inflight.lock().unwrap();
+        for (k, tx) in self.pending.drain(..) {
+            inf.remove(&k);
+            let _ = tx.send(Some(InflightOutcome::PrefetchRetry));
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ChunkFetcher {
@@ -729,41 +768,55 @@ impl ChunkFetcher {
             blob_idx,
             fetch_offset,
         };
-        if let Some(hit) = self.cache.lock().unwrap().get(&key) {
-            return Ok(hit);
-        }
-
         enum Role {
             Wait(InflightWaiter),
-            Leader(watch::Sender<Option<Result<Arc<Vec<u8>>, String>>>),
+            Leader(watch::Sender<Option<InflightOutcome>>),
         }
 
-        let role = {
-            let mut inf = self.inflight.lock().unwrap();
-            if let Some(rx) = inf.get(&key) {
-                Role::Wait(rx.clone())
-            } else {
-                let (tx, rx) = watch::channel(None);
-                inf.insert(key, rx);
-                Role::Leader(tx)
+        let tx = loop {
+            if let Some(hit) = self.cache.lock().unwrap().get(&key) {
+                return Ok(hit);
             }
-        };
 
-        let tx = match role {
-            Role::Wait(mut rx) => {
-                loop {
-                    if let Some(res) = rx.borrow().clone() {
-                        return res;
-                    }
-                    if rx.changed().await.is_err() {
-                        return Err("chunk singleflight sender dropped".into());
+            let role = {
+                let mut inf = self.inflight.lock().unwrap();
+                if let Some(rx) = inf.get(&key) {
+                    Role::Wait(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    inf.insert(key, rx);
+                    Role::Leader(tx)
+                }
+            };
+
+            match role {
+                Role::Wait(mut rx) => {
+                    let retry = loop {
+                        if let Some(outcome) = rx.borrow().clone() {
+                            match outcome {
+                                InflightOutcome::Ready(arc) => return Ok(arc),
+                                InflightOutcome::Err(e) => return Err(e),
+                                InflightOutcome::PrefetchRetry => break true,
+                            }
+                        }
+                        if rx.changed().await.is_err() {
+                            return Err("chunk singleflight sender dropped".into());
+                        }
+                    };
+                    if retry {
+                        continue;
                     }
                 }
+                Role::Leader(tx) => break tx,
             }
-            Role::Leader(tx) => tx,
         };
 
-        let res = async {
+        let mut guard = PendingInflightGuard {
+            inflight: self.inflight.clone(),
+            pending: vec![(key, tx)],
+        };
+
+        let res: Result<Arc<Vec<u8>>, String> = async {
             let raw = self
                 .registry
                 .fetch_exact_range(part_name, fetch_offset, fetch_size as usize)
@@ -775,9 +828,141 @@ impl ChunkFetcher {
         }
         .await;
 
-        self.inflight.lock().unwrap().remove(&key);
-        let _ = tx.send(Some(res.clone()));
+        match &res {
+            Ok(arc) => guard.resolve(&key, InflightOutcome::Ready(arc.clone())),
+            Err(e) => guard.resolve(&key, InflightOutcome::Err(e.clone())),
+        }
         res
+    }
+
+    /// Fetch boot-hot coalesced spans asynchronously right after `/mount-stack`, registering
+    /// uncached blocks in `inflight` so concurrent NFS READs share the transfer (and retry if needed).
+    pub fn spawn_prefetch_spans(
+        &self,
+        layer_id: u32,
+        part_name: String,
+        spans: Vec<PrefetchSpan>,
+    ) {
+        if spans.is_empty() {
+            return;
+        }
+        if let Some(cfg) = self.registry.get(&part_name) {
+            if !cfg.local_file.is_empty() {
+                return;
+            }
+        }
+        let fetcher = self.clone();
+        tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let total_spans = spans.len();
+            let mut join_set = tokio::task::JoinSet::new();
+            let mut iter = spans.into_iter();
+            let max_conc = 4usize;
+
+            let launch_span = |fetcher: ChunkFetcher, part_name: String, span: PrefetchSpan| async move {
+                let mut active: Vec<(CacheKey, PrefetchBlock)> = Vec::new();
+                let mut guard = PendingInflightGuard {
+                    inflight: fetcher.inflight.clone(),
+                    pending: Vec::new(),
+                };
+                {
+                    let cache_guard = fetcher.cache.lock().unwrap();
+                    let mut inf = fetcher.inflight.lock().unwrap();
+                    for blk in span.blocks {
+                        let key = CacheKey {
+                            layer_id,
+                            blob_idx: blk.blob_index,
+                            fetch_offset: blk.fetch_offset,
+                        };
+                        if cache_guard.contains(&key) || inf.contains_key(&key) {
+                            continue;
+                        }
+                        let (tx, rx) = watch::channel(None);
+                        inf.insert(key, rx);
+                        guard.pending.push((key, tx));
+                        active.push((key, blk));
+                    }
+                }
+                if active.is_empty() {
+                    return (0usize, 0u64);
+                }
+
+                let range_hdr = format!("bytes={}-{}", span.start, span.end);
+                let Ok((status, cr, _etag, body)) = fetcher
+                    .registry
+                    .fetch_range_raw(&part_name, false, Some(&range_hdr))
+                    .await
+                else {
+                    return (0usize, 0u64);
+                };
+
+                let base_off = if status == 200 {
+                    0u64
+                } else if let Some(ref cr_val) = cr {
+                    match parse_content_range(cr_val) {
+                        Ok((s, _e, _tot)) => s,
+                        Err(_) => return (0usize, 0u64),
+                    }
+                } else {
+                    span.start
+                };
+
+                let mut blocks_ok = 0usize;
+                let mut bytes_ok = 0u64;
+                for (key, blk) in active {
+                    let Some(rel) = blk.fetch_offset.checked_sub(base_off) else {
+                        guard.resolve(&key, InflightOutcome::PrefetchRetry);
+                        continue;
+                    };
+                    let rel_u = rel as usize;
+                    let len_u = blk.fetch_size as usize;
+                    if rel_u.saturating_add(len_u) > body.len() {
+                        guard.resolve(&key, InflightOutcome::PrefetchRetry);
+                        continue;
+                    }
+                    let raw = body[rel_u..rel_u + len_u].to_vec();
+                    match decompress_block(raw, blk.comp_algo, blk.compressed, blk.uncomp_chunk_len)
+                    {
+                        Ok(decoded) => {
+                            let arc = Arc::new(decoded);
+                            fetcher.cache.lock().unwrap().insert(key, arc.clone());
+                            guard.resolve(&key, InflightOutcome::Ready(arc));
+                            blocks_ok += 1;
+                            bytes_ok += len_u as u64;
+                        }
+                        Err(_) => {
+                            guard.resolve(&key, InflightOutcome::PrefetchRetry);
+                        }
+                    }
+                }
+                (blocks_ok, bytes_ok)
+            };
+
+            for _ in 0..max_conc {
+                if let Some(sp) = iter.next() {
+                    join_set.spawn(launch_span(fetcher.clone(), part_name.clone(), sp));
+                } else {
+                    break;
+                }
+            }
+
+            let mut total_blocks = 0usize;
+            let mut total_bytes = 0u64;
+            while let Some(res) = join_set.join_next().await {
+                if let Ok((b, by)) = res {
+                    total_blocks += b;
+                    total_bytes += by;
+                }
+                if let Some(sp) = iter.next() {
+                    join_set.spawn(launch_span(fetcher.clone(), part_name.clone(), sp));
+                }
+            }
+
+            crate::emit_timing(&format!(
+                "sbx-timing: phase=nydus_prefetch part={part_name} spans={total_spans} blocks={total_blocks} bytes={total_bytes} ms={}",
+                t0.elapsed().as_millis()
+            ));
+        });
     }
 }
 

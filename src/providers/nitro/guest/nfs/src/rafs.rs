@@ -1,5 +1,6 @@
 //! Pure-Rust read-only RAFS v6 + `blob.meta` reader (zero upfront full-tree walk).
 
+use std::collections::HashSet;
 use std::io::{Cursor, Read};
 
 pub const EROFS_SUPER_OFFSET: usize = 1024;
@@ -90,6 +91,83 @@ pub struct InodeMeta {
     pub mtime_nsec: u32,
     pub rdev_major: u32,
     pub rdev_minor: u32,
+}
+
+pub const BOOT_HOT_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Classify relative paths (without leading `/`) needed on cold sandbox boot so they can be
+/// co-located in Tier-0 at blob offset 0 and prefetched in the background on `/mount-stack`.
+pub fn is_boot_hot_rel(rel: &[u8], file_size: u64) -> bool {
+    if file_size > BOOT_HOT_MAX_FILE_BYTES {
+        return false;
+    }
+    let rel = rel.strip_prefix(b"/").unwrap_or(rel);
+    rel.starts_with(b"etc/")
+        || rel.starts_with(b"usr/local/share/ca-certificates/")
+        || rel.starts_with(b"root/.t3/")
+        || rel.starts_with(b"root/.claude/")
+        || rel.starts_with(b"root/.codex/")
+        || rel.starts_with(b"root/.ssh/")
+        || rel.starts_with(b"var/lib/sbx/")
+        || rel.starts_with(b"var/lib/rex/")
+        || rel.starts_with(b"var/lib/tailscale/")
+        || rel.starts_with(b"var/log/")
+        || matches!(
+            rel,
+            b"root/.claude.json" | b"root/.gitconfig" | b"root/.bashrc" | b"root/.profile"
+        )
+        || (rel.starts_with(b"home/") && file_size <= 64 * 1024)
+}
+
+fn may_contain_boot_hot_dir(rel: &[u8]) -> bool {
+    let rel = rel.strip_prefix(b"/").unwrap_or(rel);
+    matches!(
+        rel,
+        b"etc"
+            | b"usr"
+            | b"usr/local"
+            | b"usr/local/share"
+            | b"usr/local/share/ca-certificates"
+            | b"root"
+            | b"root/.t3"
+            | b"root/.claude"
+            | b"root/.codex"
+            | b"root/.ssh"
+            | b"var"
+            | b"var/lib"
+            | b"var/lib/sbx"
+            | b"var/lib/rex"
+            | b"var/lib/tailscale"
+            | b"var/log"
+            | b"home"
+    ) || rel.starts_with(b"etc/")
+        || rel.starts_with(b"usr/local/share/ca-certificates/")
+        || rel.starts_with(b"root/.t3/")
+        || rel.starts_with(b"root/.claude/")
+        || rel.starts_with(b"root/.codex/")
+        || rel.starts_with(b"root/.ssh/")
+        || rel.starts_with(b"var/lib/sbx/")
+        || rel.starts_with(b"var/lib/rex/")
+        || rel.starts_with(b"var/lib/tailscale/")
+        || rel.starts_with(b"var/log/")
+        || rel.starts_with(b"home/")
+}
+
+#[derive(Debug, Clone)]
+pub struct PrefetchBlock {
+    pub blob_index: u32,
+    pub fetch_offset: u64,
+    pub fetch_size: u32,
+    pub uncomp_chunk_len: usize,
+    pub comp_algo: CompAlgo,
+    pub compressed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrefetchSpan {
+    pub start: u64,
+    pub end: u64,
+    pub blocks: Vec<PrefetchBlock>,
 }
 
 #[derive(Debug, Clone)]
@@ -844,5 +922,156 @@ impl RafsImage {
         }
 
         Ok((plans, eof))
+    }
+
+    /// Walk only boot-hot subtrees in `image.boot` (unwrapping Option A single-child prefix dirs)
+    /// and coalesce unique compressed blob-0 blocks into bounded byte spans for background prefetch.
+    pub fn collect_boot_hot_spans(
+        &self,
+        max_total_bytes: u64,
+        max_span_bytes: u64,
+        max_gap_bytes: u64,
+        max_spans: usize,
+    ) -> Vec<PrefetchSpan> {
+        if max_total_bytes == 0 || max_span_bytes == 0 || max_spans == 0 || self.blobs.is_empty() {
+            return Vec::new();
+        }
+        let mut start_nid = self.root_nid;
+        for _ in 0..4 {
+            let Ok(entries) = self.readdir(start_nid) else {
+                break;
+            };
+            let real: Vec<RafsDirent> = entries
+                .into_iter()
+                .filter(|d| d.name != b"." && d.name != b"..")
+                .collect();
+            if real.len() != 1 {
+                break;
+            }
+            let only = &real[0];
+            if matches!(
+                only.name.as_slice(),
+                b"etc" | b"usr" | b"root" | b"var" | b"home"
+            ) {
+                break;
+            }
+            let Ok(meta) = self.inode_meta(only.nid) else {
+                break;
+            };
+            if (meta.mode & (libc::S_IFMT as u16)) != (libc::S_IFDIR as u16) {
+                break;
+            }
+            start_nid = only.nid;
+        }
+
+        let mut stack: Vec<(u64, Vec<u8>)> = vec![(start_nid, Vec::new())];
+        let mut visited_dirs: HashSet<u64> = HashSet::new();
+        visited_dirs.insert(start_nid);
+        let mut seen_offsets: HashSet<u64> = HashSet::new();
+        let mut blocks: Vec<PrefetchBlock> = Vec::new();
+
+        while let Some((dir_nid, dir_rel)) = stack.pop() {
+            let Ok(entries) = self.readdir(dir_nid) else {
+                continue;
+            };
+            for ent in entries {
+                if ent.name == b"." || ent.name == b".." {
+                    continue;
+                }
+                let mut child_rel =
+                    Vec::with_capacity(dir_rel.len() + usize::from(!dir_rel.is_empty()) + ent.name.len());
+                if !dir_rel.is_empty() {
+                    child_rel.extend_from_slice(&dir_rel);
+                    child_rel.push(b'/');
+                }
+                child_rel.extend_from_slice(&ent.name);
+
+                let Ok(meta) = self.inode_meta(ent.nid) else {
+                    continue;
+                };
+                let fmt = meta.mode & (libc::S_IFMT as u16);
+                if fmt == (libc::S_IFDIR as u16) {
+                    if may_contain_boot_hot_dir(&child_rel) && visited_dirs.insert(ent.nid) {
+                        stack.push((ent.nid, child_rel));
+                    }
+                } else if fmt == (libc::S_IFREG as u16)
+                    && meta.size > 0
+                    && meta.size <= BOOT_HOT_MAX_FILE_BYTES
+                    && is_boot_hot_rel(&child_rel, meta.size)
+                {
+                    let Ok((plans, _)) = self.file_chunk_plans(ent.nid, 0, meta.size as u32) else {
+                        continue;
+                    };
+                    for p in plans {
+                        if p.blob_index == 0
+                            && p.fetch_size > 0
+                            && seen_offsets.insert(p.fetch_offset)
+                        {
+                            blocks.push(PrefetchBlock {
+                                blob_index: p.blob_index,
+                                fetch_offset: p.fetch_offset,
+                                fetch_size: p.fetch_size,
+                                uncomp_chunk_len: p.uncomp_chunk_len,
+                                comp_algo: p.comp_algo,
+                                compressed: p.compressed,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if blocks.is_empty() {
+            return Vec::new();
+        }
+        blocks.sort_by_key(|b| (b.fetch_offset, b.fetch_size));
+
+        let mut spans: Vec<PrefetchSpan> = Vec::with_capacity(max_spans);
+        let mut cur_span: Option<PrefetchSpan> = None;
+        let mut total_bytes: u64 = 0;
+
+        for blk in blocks {
+            let b_start = blk.fetch_offset;
+            let b_len = blk.fetch_size as u64;
+            let b_end = b_start + b_len - 1;
+            if b_len > max_span_bytes {
+                continue;
+            }
+            if let Some(ref mut cur) = cur_span {
+                let cur_len = cur.end - cur.start + 1;
+                let gap = b_start.saturating_sub(cur.end + 1);
+                let new_end = cur.end.max(b_end);
+                let new_len = new_end - cur.start + 1;
+                let delta = new_len.saturating_sub(cur_len);
+                if gap <= max_gap_bytes
+                    && new_len <= max_span_bytes
+                    && total_bytes + delta <= max_total_bytes
+                {
+                    cur.end = new_end;
+                    cur.blocks.push(blk);
+                    total_bytes += delta;
+                    continue;
+                }
+                spans.push(cur_span.take().unwrap());
+                if spans.len() >= max_spans {
+                    break;
+                }
+            }
+            if spans.len() >= max_spans || total_bytes + b_len > max_total_bytes {
+                break;
+            }
+            total_bytes += b_len;
+            cur_span = Some(PrefetchSpan {
+                start: b_start,
+                end: b_end,
+                blocks: vec![blk],
+            });
+        }
+        if let Some(last) = cur_span {
+            if spans.len() < max_spans {
+                spans.push(last);
+            }
+        }
+        spans
     }
 }

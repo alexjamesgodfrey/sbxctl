@@ -96,6 +96,10 @@ impl NfsVfs {
         }
     }
 
+    pub fn fetcher(&self) -> &ChunkFetcher {
+        &self.fetcher
+    }
+
     pub fn mount_part(
         &self,
         part_name: String,
