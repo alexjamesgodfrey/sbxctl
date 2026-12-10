@@ -184,6 +184,10 @@ const CACHE_MAX_GB = Config.String("SBX_CACHE_MAX_GB").pipe(Config.withDefault("
 const WARM_NODES = Config.String("SBX_WARM_NODES").pipe(Config.withDefault("1"))
 /** The size of such a node, in vCPUs. A default sandbox takes 4 of them. */
 const WARM_NODE_CPU = Config.String("SBX_WARM_NODE_CPU").pipe(Config.withDefault("16"))
+/** Optional comma-separated Graviton EC2 instance type(s) to pin sandbox nodes to (e.g. "m8gd.16xlarge"). Applies to scale-out and warm pools (unless SBX_WARM_NODE_INSTANCE_TYPE overrides warm). */
+const NODE_INSTANCE_TYPE = Config.String("SBX_NODE_INSTANCE_TYPE").pipe(Config.withDefault(""))
+/** Optional comma-separated Graviton EC2 instance type(s) specifically for the warm NodePool (defaults to SBX_NODE_INSTANCE_TYPE when unset; overrides SBX_WARM_NODE_CPU). */
+const WARM_NODE_INSTANCE_TYPE = Config.String("SBX_WARM_NODE_INSTANCE_TYPE").pipe(Config.withDefault(""))
 
 /** Optional dedicated CIDR (e.g. a /32 control-plane EC2 IP, never a sandbox subnet) allowed to
  * reach node-proxy (:8082, :8445) and snapshot-proxy (:8081) directly inside the VPC. */
@@ -219,6 +223,60 @@ function validateControlCidr(raw: string): void {
   }
 }
 
+const INSTANCE_TYPE_RE = /^[a-z][a-z0-9-]*\.[a-z0-9-]+$/
+
+function parseNodeInstanceTypes(raw: string, envName: string): string[] {
+  const trimmed = raw.trim()
+  if (!trimmed) return []
+  const parts = trimmed.split(",").map((s) => s.trim()).filter(Boolean)
+  if (parts.length === 0) {
+    throw new Error(`${envName} must list one or more EC2 instance types (e.g. "m8gd.16xlarge"), not ${JSON.stringify(raw)}`)
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of parts) {
+    if (!INSTANCE_TYPE_RE.test(part)) {
+      throw new Error(`${envName} has invalid EC2 instance type ${JSON.stringify(part)} (expected e.g. "m8gd.16xlarge")`)
+    }
+    if (!seen.has(part)) {
+      seen.add(part)
+      out.push(part)
+    }
+  }
+  return out
+}
+
+type NodePoolRequirement = { readonly key: string; readonly operator: "In" | "Gt"; readonly values: string[] }
+
+function buildNodePoolRequirements(opts: {
+  readonly zone: string
+  readonly cpus?: string
+  readonly nvme?: boolean
+  readonly instanceTypes?: readonly string[]
+}): NodePoolRequirement[] {
+  const pinned = opts.instanceTypes && opts.instanceTypes.length > 0 ? [...opts.instanceTypes] : undefined
+  return [
+    // Launched able to run Nitro Sandboxes. A node that comes for a waiting sandbox is anyway;
+    // one that is made ahead of time is only when the pool says so.
+    { key: "eks.amazonaws.com/nitro-sandbox", operator: "In", values: ["true"] },
+    { key: "kubernetes.io/arch", operator: "In", values: ["arm64"] },
+    { key: "kubernetes.io/os", operator: "In", values: ["linux"] },
+    { key: "karpenter.sh/capacity-type", operator: "In", values: ["on-demand"] },
+    ...(pinned
+      ? [{ key: "node.kubernetes.io/instance-type", operator: "In" as const, values: pinned }]
+      : [
+          // A node that is always there is a general purpose one, with 4 GiB to a vCPU: what a sandbox
+          // is given of memory is its own, so memory is what runs out. One that comes for the
+          // sandboxes waiting is whichever fits them.
+          { key: "eks.amazonaws.com/instance-category", operator: "In" as const, values: opts.cpus ? ["m"] : ["c", "m", "r"] },
+          { key: "eks.amazonaws.com/instance-generation", operator: "Gt" as const, values: ["6"] },
+        ]),
+    { key: "topology.kubernetes.io/zone", operator: "In", values: [opts.zone] },
+    ...(opts.nvme ? [{ key: "eks.amazonaws.com/instance-local-nvme", operator: "Gt" as const, values: ["0"] }] : []),
+    ...(!pinned && opts.cpus ? [{ key: "eks.amazonaws.com/instance-cpu", operator: "In" as const, values: [opts.cpus] }] : []),
+  ]
+}
+
 /** Nitro Sandboxes need Kubernetes 1.36 or later. */
 const KUBERNETES_VERSION = "1.37"
 
@@ -249,6 +307,9 @@ export default Alchemy.Stack(
     if (nodeStorage !== "auto" && nodeStorage !== "gp3" && nodeStorage !== "instance-store") {
       throw new Error(`SBX_NODE_STORAGE must be "auto", "instance-store", or "gp3", not ${JSON.stringify(nodeStorage)}`)
     }
+    const nodeInstanceTypes = parseNodeInstanceTypes(yield* NODE_INSTANCE_TYPE, "SBX_NODE_INSTANCE_TYPE")
+    const warmNodeInstanceTypes = parseNodeInstanceTypes(yield* WARM_NODE_INSTANCE_TYPE, "SBX_WARM_NODE_INSTANCE_TYPE")
+    const effectiveWarmInstanceTypes = warmNodeInstanceTypes.length > 0 ? warmNodeInstanceTypes : nodeInstanceTypes
     const rawCacheMaxGb = (yield* CACHE_MAX_GB).trim()
     const defaultCacheMaxGb =
       nodeStorage === "instance-store" ? 200 : Math.min(80, Math.max(20, Math.floor(nodeDiskGb / 3)))
@@ -1061,43 +1122,29 @@ export default Alchemy.Stack(
     // traffic uses the gateway endpoint and snapshots wake in any zone). A profile that builds for
     // linux/amd64 lands on Auto Mode's own `general-purpose` pool instead.
     const zone = network.availabilityZones[0]!
-    const nodes = (opts?: { readonly cpus?: string; readonly nvme?: boolean }) => ({
+    const nodes = (opts?: { readonly cpus?: string; readonly nvme?: boolean; readonly instanceTypes?: readonly string[] }) => ({
       metadata: { labels },
       spec: {
         nodeClassRef: { group: "eks.amazonaws.com", kind: "NodeClass", name: nodeClass.name },
-        requirements: [
-          // Launched able to run Nitro Sandboxes. A node that comes for a waiting sandbox is anyway;
-          // one that is made ahead of time is only when the pool says so.
-          { key: "eks.amazonaws.com/nitro-sandbox", operator: "In", values: ["true"] },
-          { key: "kubernetes.io/arch", operator: "In", values: ["arm64"] },
-          { key: "kubernetes.io/os", operator: "In", values: ["linux"] },
-          { key: "karpenter.sh/capacity-type", operator: "In", values: ["on-demand"] },
-          // A node that is always there is a general purpose one, with 4 GiB to a vCPU: what a sandbox
-          // is given of memory is its own, so memory is what runs out. One that comes for the
-          // sandboxes waiting is whichever fits them.
-          { key: "eks.amazonaws.com/instance-category", operator: "In", values: opts?.cpus ? ["m"] : ["c", "m", "r"] },
-          { key: "eks.amazonaws.com/instance-generation", operator: "Gt", values: ["6"] },
-          { key: "topology.kubernetes.io/zone", operator: "In", values: [zone] },
-          ...(opts?.nvme ? [{ key: "eks.amazonaws.com/instance-local-nvme", operator: "Gt", values: ["0"] }] : []),
-          ...(opts?.cpus ? [{ key: "eks.amazonaws.com/instance-cpu", operator: "In", values: [opts.cpus] }] : []),
-        ],
+        requirements: buildNodePoolRequirements({ zone, ...opts }),
       },
     })
-    const preferNvme = nodeStorage !== "gp3"
+    const useGp3Fallback = nodeStorage === "auto" && nodeInstanceTypes.length === 0
+    const preferNvme = nodeInstanceTypes.length > 0 ? nodeStorage === "instance-store" : nodeStorage !== "gp3"
     // Nodes that come when sandboxes need them and go ten minutes after the last one left.
-    // Under SBX_NODE_STORAGE=auto (default), prefer NVMe instance-store (weight 50) with a
+    // Under SBX_NODE_STORAGE=auto (default, when unpinned), prefer NVMe instance-store (weight 50) with a
     // gp3 fallback NodePool (weight 10) if NVMe capacity is unavailable in the AZ.
     yield* manifest("Nodes", {
       apiVersion: "karpenter.sh/v1",
       kind: "NodePool",
       metadata: { name: prefix, labels },
       spec: {
-        ...(nodeStorage === "auto" ? { weight: 50 } : {}),
-        template: nodes({ nvme: preferNvme }),
+        ...(useGp3Fallback ? { weight: 50 } : {}),
+        template: nodes({ nvme: preferNvme, ...(nodeInstanceTypes.length > 0 ? { instanceTypes: nodeInstanceTypes } : {}) }),
         disruption: { consolidationPolicy: "WhenEmpty", consolidateAfter: "10m" },
       },
     })
-    if (nodeStorage === "auto") {
+    if (useGp3Fallback) {
       yield* manifest("NodesGp3", {
         apiVersion: "karpenter.sh/v1",
         kind: "NodePool",
@@ -1119,7 +1166,11 @@ export default Alchemy.Stack(
         spec: {
           replicas: warm,
           limits: { nodes: warm + 1 },
-          template: nodes({ cpus: yield* WARM_NODE_CPU, nvme: nodeStorage === "instance-store" }),
+          template: nodes({
+            cpus: yield* WARM_NODE_CPU,
+            nvme: nodeStorage === "instance-store",
+            ...(effectiveWarmInstanceTypes.length > 0 ? { instanceTypes: effectiveWarmInstanceTypes } : {}),
+          }),
         },
       })
     }
