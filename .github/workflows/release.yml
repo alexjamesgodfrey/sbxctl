@@ -10,7 +10,10 @@
 # The bump is pushed with the workflow's own token, which starts no workflow, so it makes no
 # second release. Runs wait for each other, and each releases main as it is when it runs.
 #
-# On macOS, so that the Mac files are signed as they are built.
+# On macOS, so that the Mac files are signed as they are built: on Alex's Mac, a self-hosted
+# runner with the one label sbxctl-release (~/actions-runner-sbxctl, a LaunchAgent), since
+# GitHub's hosted macOS arm64 runners often never pick the job up. It runs only on pushes to
+# main and tags, never on a pull request.
 name: release
 
 on:
@@ -36,7 +39,7 @@ concurrency:
 
 jobs:
   release:
-    runs-on: macos-latest
+    runs-on: sbxctl-release
     env:
       GH_TOKEN: ${{ github.token }}
     steps:

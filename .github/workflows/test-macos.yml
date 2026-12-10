@@ -16,8 +16,9 @@ concurrency:
 
 jobs:
   test:
-    name: test (macos-latest)
-    runs-on: macos-latest
+    name: test (macOS, sbxctl-release)
+    # The release runner (release.yml): Alex's Mac. Never on a pull request.
+    runs-on: sbxctl-release
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
