@@ -54,7 +54,7 @@ describe("sbx reserve", () => {
     expect(of("work")).toEqual([])
     expect(of("aws")).toEqual([])
     expect(of("batch").map((c) => `${c.name} (${c.plugin})`)).toEqual(["reserve (nitro)", "reserve ls (nitro)", "reserve rm (nitro)"])
-    expect(of("batch")[0]!.options).toEqual(["--count", "--ttl", "--wait", "--warm", "--key", "--no-image", "--json"])
+    expect(of("batch")[0]!.options).toEqual(["--count", "--ttl", "--wait", "--warm", "--no-scale", "--key", "--no-image", "--json"])
     // Also when nitro is not the profile's first provider.
     expect(of("both").map((c) => c.name)).toEqual(["reserve", "reserve ls", "reserve rm"])
   })
@@ -96,7 +96,7 @@ describe("sbx reserve", () => {
   test("says how it is used, refuses an option it does not have, and runs on no other provider", () => {
     const help = sbx("reserve", "--help", "-p", "batch")
     expect(help.code).toBe(0)
-    expect(help.stdout).toContain("usage: sbx reserve [--count COUNT] [--ttl TTL] [--wait] [--warm] [--key KEY] [--no-image] [--json]")
+    expect(help.stdout).toContain("usage: sbx reserve [--count COUNT] [--ttl TTL] [--wait] [--warm] [--no-scale] [--key KEY] [--no-image] [--json]")
     expect(help.stdout).toContain("Costs what the nodes cost until --ttl")
     expect(sbx("reserve", "ls", "--frob", "-p", "batch").code).toBe(2)
     const elsewhere = sbx("reserve", "ls", "-p", "both", "--provider", "modal")
