@@ -714,6 +714,11 @@ describe("the vault", () => {
     expect(await run(other.service.hasSecret("sbx-github"))).toBe(true)
     expect([...fake.vms.values()].filter((v) => v.tags.has("sbx-team-vault"))).toHaveLength(1)
     expect(vault.status as string).toBe("running")
+
+    // Taken away: whether there was one.
+    expect(await run(other.service.deleteSecret!("sbx-github"))).toBe(true)
+    expect(await run(other.service.hasSecret("sbx-github"))).toBe(false)
+    expect(await run(other.service.deleteSecret!("sbx-github"))).toBe(false)
   })
 })
 

@@ -222,6 +222,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         ...(provider.ephemeralConnectTokens ? { ephemeralConnectTokens: true } : {}),
         hasSecret: (name) => promise(provider.hasSecret(name)),
         putSecret: (name, values) => promise(provider.putSecret(name, values)),
+        ...(provider.deleteSecret ? { deleteSecret: (name: string) => promise(provider.deleteSecret!(name)) } : {}),
         readSecret: (name) => promise(provider.readSecret(name)),
         identity: (sidecar) => promise(provider.identity(sidecar)),
       },

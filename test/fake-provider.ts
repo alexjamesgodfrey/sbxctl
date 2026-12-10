@@ -322,6 +322,7 @@ export const fakeProvider = (options: FakeProviderOptions = {}): FakeProvider =>
       }),
     hasSecret: (secret) => Effect.sync(() => fake.secrets.has(secret)),
     putSecret: (secret, values) => Effect.sync(() => void fake.secrets.set(secret, { ...values })),
+    deleteSecret: (secret) => Effect.sync(() => fake.secrets.delete(secret)),
     readSecret: (secret) =>
       Effect.suspend(() => {
         const values = fake.secrets.get(secret)

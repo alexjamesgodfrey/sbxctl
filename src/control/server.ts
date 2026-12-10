@@ -739,12 +739,14 @@ export const serve = (options: ServeOptions) => {
     return { made, child }
   }
 
-  /** A provider secret: kept, or looked for. A person keeps their own; what is the team's, an admin. */
+  /** A provider secret: kept, looked for or taken away. A person keeps (and takes away) their own; what is the team's, an admin. */
   const secret = async (who: Caller, body: { provider?: unknown; action?: unknown; name?: unknown; values?: unknown }) => {
     const name = String(body.name ?? "")
     if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/.test(name)) throw new Refused(400, "a secret's name is letters, digits, dashes, dots and underscores")
     if (body.action === "has") return ask<{ has: boolean }>(who, [...providerOf(who, body.provider), "_secret"], JSON.stringify({ action: "has", name }))
-    if (body.action !== "put") throw new Refused(400, 'a secret is asked about with "action": "has" or "put"')
+    // Like keeping one: whether it is theirs to take away is the command's own to say (`mayKeep`).
+    if (body.action === "rm") return ask<{ removed: boolean }>(who, [...providerOf(who, body.provider), "_secret"], JSON.stringify({ action: "rm", name }))
+    if (body.action !== "put") throw new Refused(400, 'a secret is asked about with "action": "has", "put" or "rm"')
     const values = body.values
     if (typeof values !== "object" || values === null || Array.isArray(values) || !Object.keys(values).length || Object.entries(values).some(([key, value]) => !/^[A-Za-z_][A-Za-z0-9_]{0,100}$/.test(key) || typeof value !== "string") || JSON.stringify(values).length > 65_536) {
       throw new Refused(400, 'a secret is kept as "values": { NAME: "text", ... }, 64 KB at most')

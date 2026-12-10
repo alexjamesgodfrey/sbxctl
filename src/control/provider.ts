@@ -98,8 +98,9 @@ export const controlProvider = (inner: ProviderDefinition, control: Control, pro
         deleteSnapshot: () => theirs("deleting a snapshot"),
         exitSnapshot: () => theirs("reading what a sandbox left behind"),
         discardExitSnapshot: () => theirs("deleting a snapshot"),
-        hasSecret: (name) => attempt(async () => (await secretRemote(url, { profile, provider: inner.name, action: "has", name })).has),
+        hasSecret: (name) => attempt(async () => (await secretRemote(url, { profile, provider: inner.name, action: "has", name })).has === true),
         putSecret: (name, values) => attempt(() => secretRemote(url, { profile, provider: inner.name, action: "put", name, values })).pipe(Effect.asVoid),
+        deleteSecret: (name) => attempt(async () => (await secretRemote(url, { profile, provider: inner.name, action: "rm", name })).removed === true),
         readSecret: () => theirs("reading a secret back"),
         identity: () => theirs("asking who a sidecar is"),
       }

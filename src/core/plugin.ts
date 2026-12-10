@@ -427,6 +427,8 @@ export interface ProviderAccess {
   /** Named secrets stored with the provider (capability `secrets`). */
   readonly hasSecret: (name: string) => Promise<boolean>
   readonly putSecret: (name: string, values: Readonly<Record<string, string>>) => Promise<void>
+  /** Take a named secret away: false when there was none. Left out by a provider that can't. */
+  readonly deleteSecret?: (name: string) => Promise<boolean>
   /** Read a named secret back, by running a throwaway instance that has it. */
   readonly readSecret: (name: string) => Promise<Readonly<Record<string, string>>>
   /** The identity a sidecar presents to third parties (capability `sidecars.identity`). */

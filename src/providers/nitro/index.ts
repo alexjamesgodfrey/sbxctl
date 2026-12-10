@@ -130,6 +130,7 @@ export const nitroWith = (options: NitroOptions, deps: { readonly transport?: Ni
     discardExitSnapshot: (id) => attempt("discard exit", () => cluster.discardExitSnapshot(id)),
     hasSecret: (name) => attempt(`secret ${name}`, () => aws.hasSecret(name)),
     putSecret: (name, values) => attempt(`secret ${name}`, () => aws.putSecret(name, values)),
+    deleteSecret: (name) => attempt(`removing secret ${name}`, () => aws.deleteSecret(name)),
     readSecret: (name) => attempt(`reading secret ${name}`, () => aws.readSecret(name)),
     identity: (sidecar) => attempt("identity", () => cluster.identity(sidecar)),
   }

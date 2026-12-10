@@ -400,7 +400,7 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   `sbx secret opencode PROVIDER`, `sbx secret aws` and `sbx secret set NAME` read a secret from stdin and store it with the provider. Tell the person the
   command; do not ask for the token and do not put one in a file. `sbx secret set NAME` keeps
   one that is the person's own: a setting names it `p.{person}.NAME`, which is, in each
-  sandbox, the secret of whoever made it (`sbx secret has NAME --json` says whether theirs is kept). A secret that a setting only
+  sandbox, the secret of whoever made it (`sbx secret has NAME --json` says whether theirs is kept; `sbx secret rm NAME` takes it away, only when the person asks). A secret that a setting only
   names (`secret = "..."` of an MCP server or an egress header) is one the person creates with
   the provider's own tool, under that name, with the keys the headers use: on Modal,
   `modal secret create NAME KEY=value --env ENVIRONMENT`. When you were handed a token, do not
