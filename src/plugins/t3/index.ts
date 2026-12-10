@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { expandHome, run, sleep, sq, STATE_DIR } from "../../core/host.ts"
+import { expandHome, run, say, sleep, sq, STATE_DIR } from "../../core/host.ts"
 import type { ExecResult, ImageStep, Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
 import boot from "./guest/boot.sh" with { type: "text" }
@@ -62,6 +62,20 @@ export const normalizeVersion = (raw: string): string => {
     throw new Error(`t3: invalid version "${raw}"`)
   }
   return cleaned
+}
+
+/** A version upstream releases: x.y.z, or with its nightly, preview, alpha, beta or rc tag. */
+const UPSTREAM_VERSION = /^\d+\.\d+\.\d+(-(nightly|preview|alpha|beta|rc)([.-][0-9A-Za-z.-]+)?)?$/
+
+/**
+ * "auto": the desktop app's version, where the releases are upstream's and have it. A fork's
+ * (0.1.15-s3.4) is not among them, and would fail the image's download: the latest release then.
+ */
+export const autoVersion = (desktop: string, releaseBaseUrl: string): string => {
+  const found = normalizeVersion(desktop)
+  if (!found || releaseBaseUrl !== DEFAULT_RELEASE_BASE_URL || UPSTREAM_VERSION.test(found)) return found
+  say(`t3: the T3 app here is ${found}, which T3 Code's releases don't have (a fork's?), so sandboxes get the latest release; set sandbox.t3_version to pin one`)
+  return ""
 }
 
 export const normalizeReleaseBaseUrl = (raw: string): string => {
@@ -187,10 +201,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
    * to gets none: nobody has yet, so the thread would only fail. */
   const welcomed = (ctx: SandboxContext) =>
     known(ctx).flatMap((a) => (a.signIn ? [] : [{ name: a.name, provider: providers[a.id]!, ...(a.model ? { model: a.model } : {}) }]))
-  const pinned = () =>
-    (version ??= normalizeVersion(
-      (options.version ?? "auto") === "auto" ? (overrides.desktopVersion ?? desktopVersion)() : options.version!,
-    ))
+  const pinned = () => (version ??= (options.version ?? "auto") === "auto" ? autoVersion((overrides.desktopVersion ?? desktopVersion)(), releaseBaseUrl) : normalizeVersion(options.version!))
 
   const earlyPair = new Map<string, Promise<ExecResult>>()
   const startupUrlsByReg = new WeakMap<object, Map<string, string>>()
