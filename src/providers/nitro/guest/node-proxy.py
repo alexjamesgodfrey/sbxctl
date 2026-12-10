@@ -797,6 +797,8 @@ class EdgeConfig:
 
     def is_intercepted(self, host: str) -> bool:
         h = host.rstrip(".").lower()
+        if h.endswith((".eks.amazonaws.com", ".eks.amazonaws.com.cn")):
+            return False
         return any(h == d or h.endswith("." + d) for d in self.intercept)
 
     def on_github(self, host: str) -> bool:

@@ -1182,6 +1182,53 @@ describe("node-proxy.py", () => {
     expect(egCAfterRestart.status).toBe(200)
     expect(JSON.parse(egCAfterRestart.body.toString()).headers["x-api-key"]).toBe("ant-secret-c")
   })
+
+  test("EdgeConfig.is_intercepted excludes EKS cluster Kubernetes API endpoints while keeping AWS EKS control-plane APIs intercepted", () => {
+    const res = spawnSync(
+      "python3",
+      [
+        "-c",
+        `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("node_proxy", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+edge = mod.EdgeConfig({"intercept": ["amazonaws.com", "github.com"]}, sandbox="sbx-1", identity_token_file="/nonexistent", sts_endpoint=None)
+print(json.dumps({
+    "sts": edge.is_intercepted("sts.amazonaws.com."),
+    "s3": edge.is_intercepted("bucket.s3.us-west-2.amazonaws.com"),
+    "eks_api": edge.is_intercepted("eks.us-west-2.amazonaws.com"),
+    "eks_fips": edge.is_intercepted("eks-fips.us-west-2.amazonaws.com"),
+    "eks_oidc": edge.is_intercepted("oidc.eks.us-west-2.amazonaws.com"),
+    "eks_bare": edge.is_intercepted("eks.amazonaws.com"),
+    "eks_not": edge.is_intercepted("noteks.amazonaws.com"),
+    "eks_cluster": edge.is_intercepted("131ef0b40f71f0a30f6d9c39080652de.gr7.us-west-2.eks.amazonaws.com"),
+    "eks_cluster_upper_dot": edge.is_intercepted("131EF0B40F71F0A30F6D9C39080652DE.GR7.US-WEST-2.EKS.AMAZONAWS.COM."),
+    "eks_cluster_cn": edge.is_intercepted("abcd1234.gr7.cn-north-1.eks.amazonaws.com.cn"),
+    "gh": edge.is_intercepted("api.github.com"),
+    "other": edge.is_intercepted("notamazonaws.com"),
+}))
+`,
+        NODE_PROXY_PY,
+      ],
+      { encoding: "utf8" },
+    )
+    expect({ status: res.status, stderr: res.stderr }).toEqual({ status: 0, stderr: "" })
+    expect(JSON.parse(res.stdout)).toEqual({
+      sts: true,
+      s3: true,
+      eks_api: true,
+      eks_fips: true,
+      eks_oidc: true,
+      eks_bare: true,
+      eks_not: true,
+      eks_cluster: false,
+      eks_cluster_upper_dot: false,
+      eks_cluster_cn: false,
+      gh: true,
+      other: false,
+    })
+  })
 })
 
 // =============================================================================
