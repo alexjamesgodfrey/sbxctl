@@ -558,6 +558,9 @@ describe.skipIf(!hasPython)("the forwarder in the sandbox (python3 forward.py)",
     expect(switched).toMatch(/^HTTP\/1\.1 200[^]*"path":"\/a"[^]*HTTP\/1\.1 502[^]*X-Sbx-Gateway-Error: app-down/)
     const refused = await raw(`GET /a HTTP/1.1\r\n${head}\r\nGET /b HTTP/1.1\r\nx-sbx-gateway: wrong\r\nx-sbx-port: 5733\r\n\r\n`)
     expect(refused).toMatch(/^HTTP\/1\.1 200[^]*"path":"\/a"[^]*HTTP\/1\.1 403/)
+    // The gateway's probe may come on a connection that already reached the app.
+    const probed = await raw(`GET /a HTTP/1.1\r\n${head}\r\nGET /__sbx/forwarder HTTP/1.1\r\nx-sbx-gateway: ${KEY}\r\n\r\n`)
+    expect(probed).toMatch(/^HTTP\/1\.1 200[^]*"path":"\/a"[^]*HTTP\/1\.1 204[^]*X-Sbx-Forwarder: ok/)
   })
 
   test("a WebSocket is passed on both ways", async () => {

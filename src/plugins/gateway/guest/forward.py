@@ -184,7 +184,9 @@ async def handle(reader, writer):
                 line, target, headers = head
                 if not SECRET or not hmac.compare_digest(one(headers, b"x-sbx-gateway") or b"", SECRET):
                     raise Refused(403, "not the gateway: a request here carries the sandbox's own X-Sbx-Gateway", "secret")
-                if app is None and target.split(b"?")[0] == PROBE:
+                if target.split(b"?")[0] == PROBE:
+                    if app is not None:  # a connection the provider reuses: the app's answers first
+                        await done_with_app()
                     return await answer(writer, 204, extra=["X-Sbx-Forwarder: ok"])
                 port = one(headers, b"x-sbx-port") or b""
                 if port not in PORTS:
