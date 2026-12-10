@@ -27,7 +27,7 @@ export interface T3Options {
   /** Answer the app's "Add the backend?" prompt for that exact sandbox through macOS
    * accessibility (needs Accessibility permission for the app running sbx). */
   readonly autoConfirm?: boolean
-  /** On a sandbox's first boot, start one thread per agent with the welcome prompt. */
+  /** On a sandbox's first boot, start one thread per agent with the welcome prompt. Off unless asked for. */
   readonly welcomeThreads?: boolean
   /** false: leave T3 Code on this machine alone, no pairing and no links (the sandbox still runs
    * its T3 server, for whoever else uses it). */
@@ -299,7 +299,7 @@ export const t3 = (options: T3Options = {}, overrides: T3Overrides = {}): Sandbo
         SBX_T3_VERSION: pinned(),
         SBX_T3_PROVIDERS: [...new Set(known(ctx).map((a) => providers[a.id]!))].join(" "),
         SBX_T3_LABEL: ctx.registry.network?.hostname(ctx.sandbox.name) ?? ctx.sandbox.name,
-        SBX_WELCOME_THREADS: (options.welcomeThreads ?? true) ? "1" : "0",
+        SBX_WELCOME_THREADS: (options.welcomeThreads ?? false) ? "1" : "0",
         SBX_T3_STRIP_CLIENT: stripClient ? "1" : "0",
         ...(releaseBaseUrl !== DEFAULT_RELEASE_BASE_URL ? { SBX_T3_RELEASE_BASE_URL: releaseBaseUrl } : {}),
       },

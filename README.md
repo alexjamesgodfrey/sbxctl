@@ -238,7 +238,7 @@ Settings that belong to the profile itself rather than to a plugin:
 | Region | `[sandbox] region` | `region` | the provider's choice |
 | Runtime (`"vm"` for a full virtual machine) | `[sandbox] runtime` | `runtime` | the provider's (gVisor on Modal) |
 | Commit author in sandboxes | `[git] name`, `email` | `git` | the broker host's `git config --global` |
-| First-boot welcome | `[welcome] enabled`, `prompt` | `welcome` | on, `"hello world"` |
+| First-boot welcome (each person's own) | `[welcome] enabled`, `prompt`, `threads` | `welcome` | on, `"hello world"`, threads off |
 | Main repo, and repos cloned next to it | `[sandbox] repo`, `repos` | `repo`, `repos` | none |
 | Repo panes | `[repo.<repo>] panes` | `repoPanes` | none |
 | Image layers of the profile's own (Dockerfile commands) | `[sandbox] image` | `image` | none |
@@ -1160,8 +1160,8 @@ functions (`@sbx.function` with `.remote()`, `.local()`, `.map()`, `.aio`), and 
 A new sandbox opens ready to use (`[welcome]`, on by default):
 - **Rex session named after the sandbox:** the enabled agents stacked on the left (Codex, Claude, Antigravity),
   each sent `prompt`; nvim in the repo fills the right half, with any [repo panes](#repo-panes) under it.
-- **T3:** a "Hello from Claude" and/or "Hello from Codex" thread, each sent `prompt`
-  with that agent's `model` (`[claude] model`, `[codex] model`; `[welcome] threads = false` skips them).
+- **T3, only with `[welcome] threads = true`:** a "Hello from Claude" and/or "Hello from Codex" thread,
+  each sent `prompt` with that agent's `model` (`[claude] model`, `[codex] model`). Off by default.
   Antigravity gets no thread: nobody has signed in to it yet, and in its Rex pane `agy` asks for that first.
 - **Repos:** `[sandbox] repo` is the main repo when `sbx up NAME` has no `--repo`; `repos` are cloned
   next to it into `/work/<name>`, through the profile's GitHub token, and each becomes a T3 project.
@@ -1171,6 +1171,10 @@ A new sandbox opens ready to use (`[welcome]`, on by default):
 
 In `sbxctl.config.ts`: `welcome: { enabled, prompt }`, `claude({ model })`, `codex({ model })` and
 `t3({ welcomeThreads })`.
+
+`[welcome]` is each person's own: `sbx profile set NAME welcome.enabled false` (or `threads`, or
+`prompt`) changes it for the sandboxes they make, in a shared profile and on a control plane too,
+unless the profile locks it.
 
 ## Agents
 
