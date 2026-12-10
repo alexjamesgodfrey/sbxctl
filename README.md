@@ -744,10 +744,20 @@ ports = [{ name = "web", port = 5733, enter = "./scripts/pairing-link.sh" }]
 The app is shown each request as if it were opened on the sandbox's loopback (Host and Origin are
 `http://127.0.0.1:<port>`, and its redirects to there come back to the gateway's address), so a dev
 server that only takes `localhost` works as it is. The gateway's own cookies never reach the app, and a
-request that says it comes from another site, another sandbox's address among them, is refused. Inside
-the sandbox each port gets a port of the gateway's own, 20000 above it (below it for the highest),
-where the provider's proxy arrives, passed on to the app on loopback: the app may listen on loopback
-or on every address at its own port, and a connection through it counts as use of the port.
+request that says it comes from another site, another sandbox's address among them, is refused, as is
+one another site's page makes without being opened there (an image, a script). The app learns who
+opened it from the header `X-Sbx-User`, JSON such as `{"person": "ada", "email": "ada@example.com"}`,
+the same on every provider; the provider's own identity headers (Modal's `x-verified-user-data`,
+exe.dev's `X-Exedev-*`), which name the account that owns the sandbox, are taken out.
+
+Inside the sandbox the gateway has a port of its own, 9933, on the sandbox's address, where the
+provider's proxy arrives; from there each request goes on to its app on loopback. That port takes
+only the gateway's requests, which carry a secret of the sandbox's own, and reaches only published
+ports, so nothing else on the provider's network gets in through it. No app may publish 9933. The app
+may listen on loopback or on every address at its own port, and a connection through the gateway
+counts as use of the port. A sandbox started by an older sbx gets this when it next wakes.
+A profile without a control plane may have `[gateway] enabled` (one shared with a control plane, say):
+there it does nothing.
 `/__sbx/enter` runs `enter` again, `/__sbx/sign-out` signs the browser out. `sbx url NAME` lists the
 gateway's addresses too. It needs a provider with connect tokens (Modal, exe.dev) or one the control
 plane can port-forward to (the nitro provider).

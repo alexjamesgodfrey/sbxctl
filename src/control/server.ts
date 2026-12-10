@@ -788,7 +788,7 @@ export const serve = (options: ServeOptions) => {
     runAs: async (profile, identity, argv) => complete(await callerFor(profile, identity), argv, undefined),
     wayIn: async (profile, identity, request) => {
       const { made, child } = await wayIn(await callerFor(profile, identity), { provider: request.provider, instance: request.instance, port: request.port, from: "gateway" })
-      return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}), ...(made.held ? { close: () => child.kill() } : {}) }
+      return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}), ...(made.held ? { held: true, close: () => child.kill() } : {}) }
     },
     keyPath: join(STATE_DIR, "gateway.key"),
     say,
