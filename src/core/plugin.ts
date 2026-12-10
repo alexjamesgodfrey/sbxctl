@@ -240,6 +240,10 @@ export interface PublishedPort {
   /** The loopback port the app listens on, when that isn't `port`. Connections to it count as
    * the sandbox being in use. */
   readonly local?: number
+  /** With the profile's gateway on ([gateway]): a shell command run as root in the sandbox's main
+   * repo directory the first time a browser opens this port through it. The last http(s) address
+   * it prints is where that browser is sent, on the gateway's own address: a pairing link, say. */
+  readonly enter?: string
 }
 
 /**
@@ -374,6 +378,9 @@ export interface CoreSettings {
   readonly repo?: string
   /** True: the main repo's own .sbxctl/setup.sh runs in its sandboxes, as for its trusted config. */
   readonly repoSetup?: boolean
+  /** Where a sandbox's own sbx reaches the control plane, when not at `[control] url` (on the
+   * control plane itself, its address as sandboxes reach it). */
+  readonly sandboxControlUrl?: string
   /** True: every wake starts from the profile's image, as a new sandbox does, and not from the
    * snapshot the last one left ([start] fresh). `sbx restore` still wakes from a snapshot. */
   readonly fresh?: boolean
@@ -447,8 +454,11 @@ export interface ProfileContext {
     /** The file the profile is defined in, when it is known: a `.toml` that `sbx profile set`
      * changes, or code (`sbxctl.config.ts`), which only its author changes. */
     readonly source?: string
-    /** Public URL of the profile's control plane (`[control] url` or `SBX_CONTROL_PUBLIC_URL`), when set. */
+    /** The profile's control plane URL (`[control] url`), if configured. */
     readonly controlUrl?: string
+    /** Where a sandbox's own sbx reaches the control plane (`[control] sandbox_url`, else
+     * `[control] url`, else SBX_SANDBOX_CONTROL_URL where it is booted); none: it reaches none. */
+    readonly sandboxUrl?: string
   }
   readonly settings: CoreSettings
   readonly provider: ProviderAccess
@@ -553,6 +563,12 @@ export interface PluginCommand {
    * with a control plane, the control plane runs it, and what it prints is shown here.
    */
   readonly remote?: boolean
+  /**
+   * A sandbox may run it through its control plane, as itself (the sandbox's own `sbx`, with
+   * its token): in the sandbox's profile only, with SBX_SANDBOX_CALLER saying which sandbox.
+   * Only for what a sandbox may do to the whole profile: read what is stored, add its own.
+   */
+  readonly sandbox?: boolean
   readonly run: (ctx: CommandContext, args: { values: Record<string, unknown>; positionals: string[] }) => Awaitable<void | number>
 }
 

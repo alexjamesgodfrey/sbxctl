@@ -79,3 +79,35 @@ profile's configuration (`SBX_CONFIG_DIR`); whatever the profile's provider need
 0.0.0.0 --port N` kept running; and HTTPS in front of it, with WebSockets, that passes
 `Authorization` on and does not end a response that is silent for ten seconds. Only profiles with
 an auth provider are served to other machines, and they must all sign people in the same way.
+
+### Telemetry database (PostgreSQL)
+
+Sandboxes reach the control plane themselves, as the sandbox (their own `sbx`, README "The sandbox's
+own sbx"): telemetry reports and sessions. Each gets a token signed at boot with a key in
+`$SBX_STATE_DIR/control/sandbox-signing.key` (made on first use; `SBX_SANDBOX_SECRET` or
+`SBX_SANDBOX_SECRET_FILE` to give it), and finds the control plane at `SBX_SANDBOX_CONTROL_URL` set in
+`/etc/sbx/env` (its address as sandboxes reach it, the CloudFront URL), or a profile's
+`[control] sandbox_url`. Without either, sandboxes made here reach no control plane: their sessions are
+stored only at sleep and wake, and telemetry stays inside them.
+
+### Sessions database (PostgreSQL)
+
+A profile with `[sessions] stores = ["knowledge", "sql"]` keeps an index of every session here. Give it
+`SBX_SESSIONS_DATABASE_URL=postgres://...` (or `SBX_SESSIONS_DATABASE_URL_FILE`) in `/etc/sbx/env`.
+With its password in Secrets Manager instead (an RDS database that keeps its own password there),
+the URL holds none, and `SBX_SESSIONS_DATABASE_SECRET` names the secret: a whole URL, or JSON with
+`username` and `password`, read with the instance's role (which may read it: `SBX_CONTROL_READ_SECRETS`);
+`SBX_TELEMETRY_DATABASE_SECRET` does the same for telemetry;
+without one it is a SQLite file, `$SBX_STATE_DIR/sessions.db`. The tables are made on first use. Fill a
+new one from the knowledge store with `sbx sessions reindex -p PROFILE`.
+
+When profiles enable `[telemetry]`, sandboxes send hardware and Program Status Protocol (OSC 7501)
+status reports to `POST /v1/telemetry/report` using per-boot HMAC bearer tokens. To store telemetry
+in PostgreSQL instead of the default local SQLite file (`$SBX_STATE_DIR/telemetry.db`), provide the
+connection URL on the control plane host only (never in `config.toml`):
+
+- Pass `SBX_TELEMETRY_DATABASE_URL=postgres://...` (or `SBX_TELEMETRY_DATABASE_URL_FILE=/path/to/url`)
+  in `/etc/sbx/env` / `SBX_CONTROL_ENV` (use `_FILE` or instance secrets for credentials).
+- Or pass `--telemetry-db postgres://...` directly to `sbx serve`.
+- Run `sbx telemetry setup` once to verify connectivity and create tables, or let `sbx serve` create
+  them automatically on startup.

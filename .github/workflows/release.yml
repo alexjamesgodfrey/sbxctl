@@ -26,6 +26,7 @@ on:
       - "AGENTS.md"
       - "CLAUDE.md"
       - ".github/workflows/test.yml"
+      - ".github/workflows/test-macos.yml"
 
 permissions:
   contents: write

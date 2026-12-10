@@ -96,6 +96,7 @@ The built-in ones:
 | tailscale | network | the sandbox joins your tailnet as a tagged device, at `https://<prefix><name>.<tailnet>`; the profile's [published ports](#published-ports) are reached there too | `[tailscale] enabled = true` | `tailscale({ tailnet })` | |
 | ssh | network | [plain ssh](#networks-tailscale-or-ssh) through the provider's proxy, an account per person, T3, Rex and published ports forwarded to each person's localhost; nothing public, nothing to install | `[ssh] enabled = true` | `ssh()` | `connectTokens` |
 | tailscale-ssh | network | a second tailnet, only for Tailscale SSH to hosts there | `[extra_tailnet] name = "…"` | `tailscaleSsh({…})` | |
+| gateway | core | the control plane serves the sandboxes' published ports in the browser to the profile's people, at `https://<sandbox>.<domain>` ([the gateway](#the-gateway)) | `[gateway] enabled = true`, `domain`, `client_id` | `gateway: { domain, clientId, auth }` | `connectTokens` (or a port-forward the control plane holds) |
 | models | credential | tells the agents where your model proxy is: on the tailnet (`tailnet_forwards`), or at a public address with its key added at the egress (`key_secret`, `sbx secret models`) | `[models] anthropic_base_url`, `openai_base_url`, `tailnet_forwards`, `key_secret` | `models({…})` | with a key: `egress.headerInjection`, `secrets` |
 | github | credential | your GitHub token, added to requests at the egress; or, `per_person`, everyone as themselves (their `gh auth token`, added by the edge) | `[github] enabled = true`, `per_person` | `github({ perPerson })` | `egress.headerInjection`, `secrets`; per person: `sidecars`, `secrets` and the aws plugin |
 | aws | credential | the edge sidecar that re-signs AWS requests | `[aws] enabled = true`, `[edge]` | `aws({ roleArn })` | `sidecars`, `secrets`; with a role also `sidecars.identity` |
@@ -106,7 +107,7 @@ The built-in ones:
 | opencode | harness | [OpenCode](#opencode), with model providers of yours whose keys are added at the egress | `[opencode] enabled = true`, `model`, `providers` | `opencode({ model, providers })` | with a provider secret: `egress.headerInjection`, `secrets` |
 | mcp | tool | [MCP servers](#mcp-servers) of your own for every agent: a command, or an HTTP server whose secret headers are added at the egress | `[mcp.servers.NAME]` | `mcp({…})` | with a secret: `egress.headerInjection`, `secrets` |
 | browse | tool | the agents use [a person's real browser](#the-browser), lent from that person's own machine while they are connected | `[browse] enabled = true` | `browse()` | the ssh network |
-| sessions | tool | the agents' [sessions](#sessions) are kept in the profile's knowledge store, to list, search and read after the sandbox is gone | `[sessions] enabled = true`, `in_sandbox`, `[knowledge] backend`, `bucket`, `volume` | `sessions({ store })` | |
+| sessions | tool | the agents' [sessions](#sessions) are kept in every store of a list (the knowledge store, a database with a full-text index), at sleep and wake and from the sandbox itself, to list, search and read after the sandbox is gone, from outside and from inside | `[sessions] enabled = true`, `stores`, `push_seconds`, `in_sandbox`, `[knowledge] backend`, `bucket`, `volume` | `sessions({ stores })` | |
 | board | tool | cross-agent message board (`@vercel/board`) alongside the control plane: ad-hoc & member-scoped channels, threads, tasks, mention wake-ups, `vb` CLI, and `board` MCP server | `[board] enabled = true`, `url`, `secret`, `can`, `channels`, `wake_on_inbox` | `board({ can, channels, wakeOnInbox })` | with external `secret`: `egress.headerInjection`, `secrets` |
 | image | tool | [images built once](#images-built-ahead-of-time): a base image of your own, and an image with the repo cloned and its setup run, for new sandboxes to start from | `[image] enabled = true`, `base`, `prebuilt` | `image({ base, prebuilt })` | for `sbx image build` and `bake`: `images` |
 | coauthors | tool | a commit made by the sandbox's shared account [names the people connected](#co-authors) at that moment, in `Co-authored-by:` trailers | `[coauthors] enabled = true` | `coauthors()` | the ssh network |
@@ -118,6 +119,7 @@ The built-in ones:
 | codex-app | client | each sandbox as a remote connection in [the Codex desktop app](#the-codex-app) on your machine, its repos as project folders; nothing of it is in the sandbox | `[codex_app] enabled = true` | `codexApp()` | the ssh network, and the codex plugin |
 | start | core | [a command the sandbox runs by itself](#a-start-command) on every wake, how it ended, and what it left: with a wake schedule, a job | `[start] command`, `timeout_minutes` | `start({ command, timeoutMinutes, store })` | |
 | sleep | core | [when a sandbox sleeps](#sleeping): the rule, and the watchdog that lets it put itself to sleep | `[sleep]` (on) | `sleep()` | |
+| telemetry | tool | hardware usage (CPU, memory, disk, power, network) and agents' status by the Program Status Protocol (OSC 7501, `sbx psp` inside), sampled by the sandbox's own `sbx daemon` and reported to the control plane database (PostgreSQL or SQLite) | `[telemetry] enabled = true`, `interval_seconds`, `retention_hours` | `telemetry({…})` | |
 
 A plugin that needs something the profile's provider can't do is refused by name as soon as the profile
 is used; see [Providers](#providers). `sbx profile ls` shows each profile's plugins.
@@ -382,7 +384,17 @@ everyone's, and whoever wakes one makes it from their configuration. Those setti
 | `git.name`, `git.email` | your commit author |
 
 Anything else of yours for a shared profile is ignored, and `sbx doctor` and `sbx profile show` say
-which. In a profile that isn't shared, all of yours win.
+which. In a profile that isn't shared, all of yours win — unless the repo or team config locks a
+setting with `locked = [...]`:
+
+```toml
+[profiles.app]
+locked = ["aws.bedrock", "models.*"]   # or ["*"] to lock every setting; additive from [defaults]
+```
+
+Anything listed in `locked` (`"section.key"`, `"section.*"`, or `"*"`) cannot be overwritten by
+personal settings in your own `config.toml` or through a control plane (`sbx profile set` refuses
+it, and existing overrides are ignored and noted by `sbx doctor` and `sbx profile settings`).
 
 To see and change them without opening the file:
 
@@ -710,6 +722,37 @@ find them as `SBX_URL_<NAME>` (and `SBX_URL` for the sandbox), and a connection 
 port counts as use. Over [ssh](#networks-tailscale-or-ssh) each port is forwarded to your own
 `localhost`, at the same number when that is free there; `local` and `serve` work the same way.
 
+### The gateway
+
+With `[gateway]` on, a profile's control plane serves its sandboxes' published ports in the browser, so
+a phone or a teammate opens a dev server with nothing on their machine: `https://<sandbox>.<domain>` is
+the sandbox's first port, `https://<sandbox>--<port>.<domain>` the others. Opening one signs the browser
+in at the profile's issuer, and whoever the profile lets in ([auth]) gets in: **turning it on shares
+every sandbox's published ports with all of the profile's people**, not only with whoever made the
+sandbox. A sleeping sandbox is woken by opening its address. It is off unless a profile turns it on.
+
+```toml
+[profiles.app.gateway]
+enabled = true
+domain = "sbx.example.com"        # the control plane's own name; *.sbx.example.com points at it too
+client_id = "sbx-control"         # a public client at [auth] issuer, redirect https://sbx.example.com/v1/auth/callback
+
+[profiles.app.sandbox]
+# enter: run once per browser, as root in the main repo; the browser goes to the last address it prints
+ports = [{ name = "web", port = 5733, enter = "./scripts/pairing-link.sh" }]
+```
+
+The app is shown each request as if it were opened on the sandbox's loopback (Host and Origin are
+`http://127.0.0.1:<port>`, and its redirects to there come back to the gateway's address), so a dev
+server that only takes `localhost` works as it is. The gateway's own cookies never reach the app, and a
+request that says it comes from another site, another sandbox's address among them, is refused. Inside
+the sandbox each port gets a port of the gateway's own, 20000 above it (below it for the highest),
+where the provider's proxy arrives, passed on to the app on loopback: the app may listen on loopback
+or on every address at its own port, and a connection through it counts as use of the port.
+`/__sbx/enter` runs `enter` again, `/__sbx/sign-out` signs the browser out. `sbx url NAME` lists the
+gateway's addresses too. It needs a provider with connect tokens (Modal, exe.dev) or one the control
+plane can port-forward to (the nitro provider).
+
 ### Previews
 
 A preview is a sandbox for one branch, to look at the running app: the same as any other,
@@ -773,7 +816,7 @@ starts a new one from the latest snapshot.
 | `sbx doorman [--port N]` | serve links that wake a sandbox when opened and send the browser on to it (see [Previews](#previews)) |
 | `sbx secret set NAME [--team]`, `sbx secret has NAME [--team]` | keep a secret of your own with the profile's provider (`KEY=VALUE` lines on stdin), or with `--team` one for everyone; say whether it is kept. A setting names yours `p.{person}.NAME`: in each sandbox, the secret of whoever made it |
 | `sbx login [URL] [--token-stdin] [--no-open]`, `sbx logout [URL]`, `sbx whoami [URL]` | sign in to a profile's [control plane](#a-control-plane), forget the sign-in, say who it takes you to be |
-| `sbx serve [--host H] [--port N] [--board-dir DIR]` | sbx's commands and agent board over HTTP: for programs on this machine, or as a team's [control plane](#a-control-plane) |
+| `sbx serve [--host H] [--port N] [--telemetry-db URL] [--board-dir DIR]` | sbx's commands and agent board over HTTP: for programs on this machine, as a team's [control plane](#a-control-plane), and for [sandboxes' own sbx](#the-sandboxs-own-sbx) |
 | `sbx board status\|channels\|read\|post\|reply\|tasks\|actors\|grants\|inbox [--json]` | read, post, scope channels to member sandboxes, and follow channels/inboxes on the profile's cross-agent message board (`[board] enabled = true`) |
 | `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the sandbox is asleep (`--force` to override); copies transcripts, deletes its running instance, its snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
 | `sbx ls [--local] [--json]` | every sandbox of every profile: profile, status, since when, who made it, repo, and which provider it is on once a profile has several. Reads the state provider of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
@@ -1221,12 +1264,15 @@ agent's own section counts. `sbx profile settings` shows them under today's name
 ## Sessions
 
 With `[sessions] enabled = true`, what the agents in a sandbox said is copied out of it whenever it is put
-to sleep and whenever it wakes (which catches one that slept by itself), and kept where it outlasts the
-sandbox, by repo and by person:
+to sleep and whenever it wakes (which catches one that slept by itself), and, where the sandbox reaches a
+control plane, by the sandbox itself every few minutes. It is kept where it outlasts the sandbox, by repo
+and by person:
 
 ```toml
 [profiles.work.sessions]
 enabled = true
+stores = ["knowledge", "sql"]  # every one takes every session; "sql" (an index) answers searches
+push_seconds = 300             # how often a sandbox sends what is new (0: only at sleep and wake)
 
 [profiles.work.knowledge]      # where; a directory on this machine unless you say otherwise
 backend = "s3"                 # a bucket a team shares (infra/knowledge makes it)
@@ -1237,13 +1283,15 @@ region = "us-west-2"
 ```sh
 sbx sessions ls                      # every stored session, newest first
 sbx sessions ls --repo acme/app --person sam --harness claude --sandbox api
-sbx sessions search login TypeError  # the ones whose title or transcript has every word
+sbx sessions ls --branch main --since 7d --limit 50
+sbx sessions search login TypeError  # best matches first, with a snippet
 sbx sessions show ID                 # one transcript (the start of an id is enough)
 sbx sessions restore ID NAME         # put one into the awake sandbox NAME, to go on with
 sbx sessions sync NAME               # store what is new in an awake sandbox now
+sbx sessions reindex                 # fill a new "sql" store from the knowledge store
 ```
 
-Each takes `--json`. T3's threads and the sessions of Claude Code, Codex, OpenCode and Antigravity are
+Each takes `--json`. For a profile with a control plane they run there, where the stores are. T3's threads and the sessions of Claude Code, Codex, OpenCode and Antigravity are
 stored, each as the text a person would read: what was asked and answered, without tool calls. A thread T3
 ran with an agent is there twice, once as T3 shows it and once as the agent kept it.
 
@@ -1257,12 +1305,25 @@ For the two that can be restored, the harness's own record is stored next to the
 transcript it holds everything the agent saw, tool output included: in a shared bucket, whoever may read
 the bucket may read that too.
 
-**A sandbox is handed what is known about its repo.** When a sandbox you made wakes, the newest stored
-sessions of its repo (yours and, in a shared store, your teammates') are put in it as files under
-`/var/lib/sbx/knowledge/sessions/`, and every agent gets an MCP server, `sessions`, with two tools over
-them: `search_sessions` and `read_session`. The sandbox gets files and nothing else: no credential, no
-way to the store. `[sessions] in_sandbox = false` turns it off. A sandbox someone else made is handed
-nothing by you: what you may read is not for everyone who can enter their sandbox.
+**Where they are kept** is a list (`[sessions] stores`), and every store in it takes every session:
+
+| store | |
+| --- | --- |
+| `"knowledge"` (the default) | the profile's knowledge store, below: transcripts, and the harness's own record for `restore`. Search reads every transcript it is asked about: fine for hundreds of sessions |
+| `"sql"` | a database with a full-text index: PostgreSQL (`SBX_SESSIONS_DATABASE_URL`, or `SBX_SESSIONS_DATABASE_URL_FILE`, with its password in the URL or in Secrets Manager, `SBX_SESSIONS_DATABASE_SECRET`, on the machine that stores sessions: the control plane, for a shared profile; never in a config file or a sandbox), else a SQLite file in sbx's state directory. Words are stemmed and ranked; `"a phrase"` and `-word` work |
+
+The first store with an index answers `ls`, `search` and `show`. A session that comes twice is skipped
+where a store can tell, so the two ways in can overlap. A new `"sql"` store is filled from the knowledge
+store with `sbx sessions reindex`, which is also how to rebuild one after its schema or ranking changes.
+
+**From inside a sandbox** its agents search the same sessions with the sandbox's own `sbx` (below):
+`sbx sessions search|ls|show`, or the MCP server `sessions` (`search_sessions`, `list_sessions`,
+`read_session`), which is the same commands. With a control plane the sandbox can reach, they ask it as the
+sandbox, with a token it gets at each boot; the sandbox holds no credential of the store. Its daemon also
+sends what is new every `push_seconds`, and once more before a sleep, so a session is found while the
+sandbox is still awake. Without one, when a sandbox you made wakes it is handed the newest stored sessions
+of its repo as files under `/var/lib/sbx/knowledge/sessions/`, and its `sbx sessions` reads those. A
+sandbox someone else made is handed nothing by you. `[sessions] in_sandbox = false` turns both off.
 
 **The knowledge store** is the place, and sessions are its first folder. A profile has one, the way it has
 one secret provider, and its layout is the same whatever holds it:
@@ -1284,11 +1345,32 @@ writing next to `sessions/`, with the same kind of index.
 | `"s3"` | a bucket: `bucket`, `region`, and `aws_profile` when it isn't the sign-in you named for every profile (`sbx config aws-profile`). [infra/knowledge](infra/knowledge) makes the bucket and the policy with which everyone reads all of it and writes only under their own name. sbx keeps a copy on your machine and brings it up to date once per command, so listing and searching are fast |
 | `"modal"` | a Modal Volume v2 in `[modal]`'s workspace and environment: `volume` (default `"sbx-knowledge"`, created on first use). Reached through Modal's API with the profile's Modal credentials — nothing is mounted into sandboxes. sbx keeps a local copy keyed by each file's remote mtime and size, so listing and searching only download what changed |
 
-In `sbxctl.config.ts` anything that can `list`, `get` and `put` text by key can be a store
-(`KnowledgeStore`): `sessions({ store: s3Store({ bucket }) })` or `sessions({ store: modalVolumeStore({ volume: "sbx-knowledge", profile: "acme" }) })`.
+In `sbxctl.config.ts` anything that can `list`, `get` and `put` text by key can be a knowledge store
+(`KnowledgeStore`), and the sessions' stores are a list:
+`sessions({ stores: () => [knowledgeSessions(s3Store({ bucket })), sqlSessions()] })`.
 
-Search reads every transcript it is asked about: fine for hundreds of sessions, and due an index beyond
-that.
+## The sandbox's own sbx
+
+Every sandbox has an `sbx` of its own, the same release as the sbx that booted it: its source is put in on
+every boot (`/usr/local/lib/sbx`, run by the image's Bun), so what runs inside never lags what runs
+outside. It is not the sbx on your machine: it can't make or wake sandboxes, and it holds no credential.
+
+| Inside a sandbox | |
+| --- | --- |
+| `sbx sessions search QUERY`, `ls`, `show ID` | the profile's stored [sessions](#sessions), every sandbox's and person's (`--json`, and the same filters as outside) |
+| `sbx sessions push` | send what is new in this sandbox's sessions now |
+| `sbx status` | this sandbox's hardware use and its agents' status, now ([telemetry](#plugins)) |
+| `sbx psp STATE --app A --msg M` | say an agent's status by the Program Status Protocol (OSC 7501) |
+| `sbx mcp` | the sessions commands as an MCP server (every agent has it as `sessions`) |
+| `sbx daemon` | what runs in the background: telemetry samples and the sessions' push. Started at boot when a plugin asks for it, stopped before a sleep, with a last word from each |
+| `sbx config`, `sbx version` | what it knows: the sandbox, its profile and repo, its control plane, what plugins asked of it |
+
+It reaches the profile's control plane (`[control] url`; on the control plane itself, `[control]
+sandbox_url` or `SBX_SANDBOX_CONTROL_URL`) as the sandbox, with a token signed for this sandbox and boot
+(`/run/sbx/token`, readable by root and the `sbx` group, which every person's account is in). With it the
+control plane runs only the commands a plugin lets a sandbox run, in that sandbox's profile: reading the
+stored sessions and adding its own. A plugin asks the daemon for something with a file of its own in
+`/run/sbx/guest.d`.
 
 ## MCP servers
 

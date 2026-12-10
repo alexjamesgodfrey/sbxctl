@@ -144,7 +144,7 @@ Everything else has a default. These are on unless turned off: Claude Code (`[cl
 Codex (`[codex]`), Google Antigravity (`[antigravity]`), Neovim with lazygit (`[editor] lazyvim`), T3 (`[t3]`), Rex (`[rex]`), idle
 sleep (`[sleep]`). These are off unless turned on: a start command (`[start] command`), `[github]`, `[aws]`, `[browse]`, the Codex
 desktop app (`[codex_app]`), co-author trailers (`[coauthors]`), Docker (`[sandbox] docker`), stored sessions (`[sessions]`),
-a cross-agent message board (`[board]`), OpenCode (`[opencode]`), images built ahead of time (`[image]`), the cache (`[cache]`).
+a cross-agent message board (`[board]`), OpenCode (`[opencode]`), images built ahead of time (`[image]`), the cache (`[cache]`), telemetry (`[telemetry]`).
 
 The cache (`[cache] enabled = true`) mounts a volume of the provider's into every sandbox of the
 profile, which keeps what package managers downloaded and bare mirrors of the repos from one sandbox
@@ -194,6 +194,13 @@ that profile, in their own `config.toml`, never the repo's file. In a **shared**
 only what touches the person's own machine can be set that way: {{machine_only}}. The rest is
 the repo's: change `.sbxctl/config.toml` in the repo, as a change to the repo like any other.
 
+A profile's config (or `[defaults]`) can also lock settings with `locked = ["aws.bedrock", "models.*"]`
+so personal settings cannot overwrite them, whether in a person's own `config.toml` or through a
+control plane: `sbx profile settings NAME --json` marks those entries `locked: true` (and
+`changeable: false` for a person). `"section.*"` locks every setting in `[section]`, and `"*"`
+locks every setting. `[defaults]` and `[profiles.NAME]` add together: a profile can add locked
+settings, never unlock what `[defaults]` locked.
+
 ## When a change takes effect
 
 - On the next command: everything read on the broker host (which profile is the default, `rex.app`,
@@ -239,6 +246,22 @@ Ports people open from outside a sandbox (also `sbx profile set work sandbox.por
 ```toml
 [profiles.work.sandbox]
 ports = [{ name = "web", port = 3000 }, { name = "api", port = 8080 }]
+```
+
+Those ports in the browser, from the control plane, for everyone the profile lets in (only when the
+person asks: it shares every sandbox's ports with all of the profile's people). The domain and its
+wildcard point at the control plane, and the client is registered at the issuer with the redirect
+address `https://<domain>/v1/auth/callback`. `enter` (optional) runs once per browser, as root in the
+main repo, and sends the browser to the last address it printed:
+
+```toml
+[profiles.work.gateway]
+enabled = true
+domain = "sbx.example.com"
+client_id = "sbx-control"
+
+[profiles.work.sandbox]
+ports = [{ name = "web", port = 3000, enter = "./print-login-link.sh" }]
 ```
 
 MCP servers for the agents in sandboxes:
@@ -397,9 +420,13 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
   `sbx profile set` changes the team's settings for everyone, with no file edited: do that only
   when the person asks for a change for the team, and say that it is everyone's.
   `sbx profile settings NAME --json` shows such a value with `from: "team (control plane)"`, and
-  `sbx profile history NAME` lists every such change. `[auth]`, `[state]`, `[secrets]`, `[cron]`,
+  `sbx profile history NAME` lists every such change. `locked`, `[auth]`, `[state]`, `[secrets]`, `[cron]`,
   `[knowledge]`, `[control]`, the provider's credentials and the names of provider secrets are not
-  changed this way: only in the control plane's config file.
+  changed this way: only in the control plane's config file (for a profile made on the control
+  plane, an admin may set `locked`). Nor is `control.sandbox_url` changed this way. The databases
+  of telemetry and of a `"sql"` sessions store (`SBX_TELEMETRY_DATABASE_URL`,
+  `SBX_SESSIONS_DATABASE_URL`, or `_FILE` for either) are set on the control plane host itself, never
+  in `config.toml` or inside sandboxes.
 - **Profiles and people made on a control plane.** `sbx profile add NAME --control` makes a
   profile for everyone who signs in there, kept by the control plane in its `[defaults]`' state
   provider: a profile like a `[profiles.NAME]` of its config file, with nothing deployed. Make one
@@ -415,7 +442,8 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
 ## Every setting
 
 At a profile's top level: `extends` (in a repo's config only: the profile of the person's own
-that it builds on) and `provider` (`"modal"`, `"exe"` or `"nitro"`). `shared` is no longer used:
-a profile is shared when it has a `[state]` provider.
+that it builds on), `provider` (`"modal"`, `"exe"` or `"nitro"`), and `locked` (a list of
+settings or `"section.*"` / `"*"` that personal settings cannot overwrite). `shared` is no
+longer used: a profile is shared when it has a `[state]` provider.
 
 {{settings}}

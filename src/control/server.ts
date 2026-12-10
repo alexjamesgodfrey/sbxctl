@@ -26,6 +26,7 @@ import { stringify } from "smol-toml"
 import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import type { Identity, SignIn } from "../core/auth.ts"
+import type { ServerWebSocket } from "bun"
 import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
 import { selfCommand } from "../core/self.ts"
 import { checkedPerson, WAKE_FOR, WAKE_UNOWNED, type PersonInfo } from "../core/served.ts"
@@ -37,9 +38,17 @@ import { catalogStateOf, defaultsProfileOf, profileWithTeam, sectionsForClient, 
 import { STATE_DIR } from "../core/host.ts"
 import type { StateProvider } from "../core/state-provider.ts"
 import { catalogSnapshot, readCatalog, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
+import type { Sandbox } from "../core/state.ts"
 import { createBoardHost, type BoardHost, type BoardPostedMessage, type BoardSandboxRecord } from "./board-host.ts"
-import { resolveBoardSigningKey, signBoardUserToken, verifyBoardSandboxToken, verifyBoardUserToken } from "./board-token.ts"
+import { DEFAULT_SANDBOX_CAN, signBoardUserToken, verifyBoardUserToken } from "./board-token.ts"
 import { boardSettingsOf } from "../plugins/board/index.ts"
+import { gateway, hostOf, type GatewaySocket } from "./gateway.ts"
+import { openTelemetryStore, validateTelemetryPayload, type TelemetryStore } from "./telemetry-db.ts"
+import { resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
+
+/** What a WebSocket this process carries keeps: a way in of a client's, or the gateway's. */
+type Carried = { readonly id: string; upstream?: WebSocket; waiting?: Array<string | Uint8Array | ArrayBuffer> }
+type SocketData = Carried | GatewaySocket
 
 export interface ServeOptions {
   readonly root: Root
@@ -56,11 +65,17 @@ export interface ServeOptions {
   readonly catalog?: StateProvider | null
   /** How long what was read of them is used before it is read again, for a request. */
   readonly freshMs?: number
-  /** Directory where per-profile `@vercel/board` SQLite databases live (defaults to `SBX_BOARD_DIR` or `<STATE_DIR>/board`). */
+  /** PostgreSQL or SQLite URL for the central telemetry database (overrides SBX_TELEMETRY_DATABASE_URL). */
+  readonly telemetryDb?: string
+  /** HMAC signing key override for sandbox bearer tokens (tests). */
+  readonly telemetrySecret?: string
+  /** Hours to retain historical telemetry samples (default 168). */
+  readonly telemetryRetentionHours?: number
+  /** Directory where per-profile `@vercel/board` SQLite databases live (`SBX_BOARD_DIR` or `<STATE_DIR>/board`). */
   readonly boardDir?: string
   /** Keep `@vercel/board` databases in memory instead of on disk (tests). */
   readonly boardMemory?: boolean
-  /** HMAC signing key override for sandbox and internal board bearer tokens (defaults to `SBX_BOARD_SECRET` / `<STATE_DIR>/board-secret`). */
+  /** HMAC signing key override for board bearer tokens (defaults to `telemetrySecret` / `SBX_SANDBOX_SECRET`). */
   readonly boardSecret?: string
 }
 
@@ -82,6 +97,7 @@ const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1"])
 const HEARTBEAT_MS = 10_000
 /** A way in that this process carries, if nobody connects to it: how long it is kept. */
 const CARRY_IDLE_MS = 60_000
+const MAX_TELEMETRY_BYTES = 65_536
 
 class Refused extends Error {
   constructor(
@@ -253,6 +269,25 @@ export const serve = (options: ServeOptions) => {
   const changes = (argv: ReadonlyArray<string>) => CHANGES_CATALOG.test(argv.filter((word) => !word.startsWith("-")).slice(0, 2).join(" "))
   void reload()
 
+  // Telemetry store & HMAC signing key: initialized eagerly if explicitly configured, else lazily on first telemetry request.
+  const explicitDb = Boolean(options.telemetryDb?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL_FILE?.trim() || process.env.SBX_TELEMETRY_DATABASE_SECRET?.trim())
+  const sandboxSecret = options.boardSecret ?? options.telemetrySecret
+  let telemetryStore: TelemetryStore | undefined
+  let signingKey: string | undefined
+  const getSigningKey = () => (signingKey ??= resolveSigningKey(sandboxSecret ? { secret: sandboxSecret } : {}))
+  const getTelemetryStore = () =>
+    (telemetryStore ??= openTelemetryStore({
+      ...(options.telemetryDb ? { url: options.telemetryDb } : {}),
+      ...(options.telemetryRetentionHours !== undefined ? { retentionHours: options.telemetryRetentionHours } : {}),
+    }))
+  if (explicitDb) {
+    const store = getTelemetryStore()
+    void store.setup().then(
+      () => say(`telemetry store (${store.dialect}): ${store.description}`),
+      (cause) => say(`warning: telemetry store (${store.dialect}) setup failed: ${text(cause)}`),
+    )
+  }
+
   const carries = new Map<string, Carry>()
   const dropCarry = (id: string) => {
     const carry = carries.get(id)
@@ -264,6 +299,7 @@ export const serve = (options: ServeOptions) => {
 
   let stopped = false
   let boardHost: BoardHost | undefined
+  let listenPort: number | undefined
   const getBoardHost = () =>
     (boardHost ??= createBoardHost({
       ...((options.boardDir ?? process.env.SBX_BOARD_DIR?.trim())
@@ -281,10 +317,6 @@ export const serve = (options: ServeOptions) => {
         void wakeForInbox(profileName, event)
       },
     }))
-  let boardSigningKey: string | undefined
-  const getBoardSigningKey = () =>
-    (boardSigningKey ??= resolveBoardSigningKey(options.boardSecret ? { secret: options.boardSecret } : {}))
-  let listenPort: number | undefined
 
   /**
    * Who a request is from, for the profile it names. One that names none (who am I, what do you
@@ -411,23 +443,29 @@ export const serve = (options: ServeOptions) => {
   const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
     const hasBoard = !bare(who.profile) && who.profile.plugins.some((p) => p.id === "board")
     const cmdWord = argv[0] === "--provider" ? argv[2] : argv[0]?.startsWith("--provider=") ? argv[1] : argv[0]
-    const isBoardCmd = cmdWord === "board"
-    const boardEnv: Record<string, string | undefined> = hasBoard
-      ? {
-          ...(isBoardCmd && listenPort !== undefined ? { SBX_BOARD_INTERNAL_URL: `http://127.0.0.1:${listenPort}/v1/board/${who.profile.name}` } : {}),
-          ...(isBoardCmd
-            ? {
-                SBX_BOARD_INTERNAL_TOKEN: signBoardUserToken(
-                  { profile: who.profile.name, person: who.identity?.person ?? me(), admin: who.identity?.admin ?? true, ttlSeconds: 300 },
-                  getBoardSigningKey(),
-                ),
-              }
-            : {}),
-          ...(options.boardSecret ? { SBX_BOARD_SECRET: options.boardSecret } : {}),
-          ...(options.boardDir ? { SBX_BOARD_DIR: options.boardDir } : {}),
-        }
-      : {}
-    const env: Record<string, string | undefined> = { ...process.env, SBXCTL_PROG: "sbx", SBX_TOKEN: undefined, [WAKE_FOR]: undefined, [STORED_ENV]: now.snapshot, ...boardEnv, ...more }
+    const isBoardCmd = hasBoard && cmdWord === "board"
+    const env: Record<string, string | undefined> = {
+      ...process.env,
+      SBXCTL_PROG: "sbx",
+      SBX_TOKEN: undefined,
+      [WAKE_FOR]: undefined,
+      [STORED_ENV]: now.snapshot,
+      // Who a sandbox is, for a command a sandbox runs: only ever this process's to say.
+      SBX_SANDBOX_CALLER: undefined,
+      ...(options.telemetryDb ? { SBX_TELEMETRY_DATABASE_URL: options.telemetryDb } : {}),
+      ...(sandboxSecret ? { SBX_SANDBOX_SECRET: sandboxSecret } : {}),
+      ...(hasBoard && options.boardDir ? { SBX_BOARD_DIR: options.boardDir } : {}),
+      ...(isBoardCmd && listenPort !== undefined ? { SBX_BOARD_INTERNAL_URL: `http://127.0.0.1:${listenPort}/v1/board/${who.profile.name}` } : {}),
+      ...(isBoardCmd
+        ? {
+            SBX_BOARD_INTERNAL_TOKEN: signBoardUserToken(
+              { profile: who.profile.name, person: who.identity?.person ?? me(), admin: who.identity?.admin ?? true, ttlSeconds: 300 },
+              getSigningKey(),
+            ),
+          }
+        : {}),
+      ...more,
+    }
     if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_EMAIL: who.identity.email, SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }), SBX_TEAM_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.team ?? {} }) })
     else {
       delete env.SBX_PERSON_SETTINGS
@@ -580,8 +618,20 @@ export const serve = (options: ServeOptions) => {
     } catch {
       from = ""
     }
-    const metadata = JSON.stringify({ user: account(who.identity?.person ?? me()), ...(from ? { from } : {}) })
-    const child = start(who, [...providerOf(who, body.provider), "_connect", instance, "--port", String(port), "--metadata", metadata], "")
+    const { made, child } = await wayIn(who, { provider: body.provider, instance, port, from })
+    if (!made.held) return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}) }
+    const id = randomBytes(18).toString("base64url")
+    const carry: Carry = { token: randomBytes(32).toString("base64url"), target: made.url, targetToken: made.token, header: made.header ?? "Authorization", child, connections: 0 }
+    carry.idle = setTimeout(() => dropCarry(id), CARRY_IDLE_MS)
+    carries.set(id, carry)
+    void child.exited.then(() => dropCarry(id))
+    return { carry: `/v1/carry/${id}`, token: carry.token }
+  }
+
+  /** The way in itself, and the process that holds it (for one that lives with it). */
+  const wayIn = async (who: Caller, body: { provider?: unknown; instance: string; port: number; from: string }) => {
+    const metadata = JSON.stringify({ user: account(who.identity?.person ?? me()), ...(body.from ? { from: body.from } : {}) })
+    const child = start(who, [...providerOf(who, body.provider), "_connect", body.instance, "--port", String(body.port), "--metadata", metadata], "")
     // Its first line is the way in. It then stays for as long as that way in needs it to.
     const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
     const decoder = new TextDecoder()
@@ -600,13 +650,7 @@ export const serve = (options: ServeOptions) => {
       child.kill()
       throw new Refused(502, said.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || "no way in to that sandbox")
     }
-    if (!made.held) return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}) }
-    const id = randomBytes(18).toString("base64url")
-    const carry: Carry = { token: randomBytes(32).toString("base64url"), target: made.url, targetToken: made.token, header: made.header ?? "Authorization", child, connections: 0 }
-    carry.idle = setTimeout(() => dropCarry(id), CARRY_IDLE_MS)
-    carries.set(id, carry)
-    void child.exited.then(() => dropCarry(id))
-    return { carry: `/v1/carry/${id}`, token: carry.token }
+    return { made, child }
   }
 
   /** A provider secret: kept, or looked for. A person keeps their own; what is the team's, an admin. */
@@ -655,6 +699,12 @@ export const serve = (options: ServeOptions) => {
       .finally(() => sandboxInflight.delete(profile.name))
     sandboxInflight.set(profile.name, p)
     return p
+  }
+
+  /** A person, for a command run as them (gateway and inbox wakes). */
+  const callerFor = async (profile: ProfileConfig, identity: Identity): Promise<Caller> => {
+    const [settings, team] = await Promise.all([settingsOf(profile, identity.person), teamOf(profile)])
+    return { profile, identity, person: {}, settings, team }
   }
 
   const wakingBoardSandboxes = new Set<string>()
@@ -729,23 +779,14 @@ export const serve = (options: ServeOptions) => {
 
           wakingBoardSandboxes.add(key)
           try {
-            let who: Caller = { profile, identity: null, person: {} }
             const maker = s.owner ? account(s.owner) : ""
-            if (profile.auth && maker) {
-              let settings: Sections = {}
-              try {
-                settings = await settingsOf(profile, maker)
-              } catch (cause) {
-                say(`board wake of ${s.name} in ${profile.name}: ${maker}'s settings were not read: ${text(cause)}`)
-              }
-              let team: TeamSections = {}
-              try {
-                team = await teamOf(profile)
-              } catch (cause) {
-                say(`board wake of ${s.name} in ${profile.name}: team settings were not read: ${text(cause)}`)
-              }
-              who = { profile, identity: { subject: `sbx-board:${maker}`, person: maker, admin: false }, person: {}, settings, team }
-            }
+            const who: Caller =
+              profile.auth && maker
+                ? await callerFor(profile, { subject: `sbx-board:${maker}`, person: maker, admin: false }).catch((cause) => {
+                    say(`board wake of ${s.name} in ${profile.name}: settings for ${maker} were not read: ${text(cause)}`)
+                    return { profile, identity: { subject: `sbx-board:${maker}`, person: maker, admin: false }, person: {} }
+                  })
+                : { profile, identity: null, person: {} }
             say(`board: waking ${s.name} in ${profile.name} for inbox message in #${event.messages[0]!.channel}`)
             const done = await complete(who, ["up", s.name, "--no-open", "--json"], undefined)
             if (done.exit !== 0) {
@@ -903,11 +944,39 @@ export const serve = (options: ServeOptions) => {
     return undefined
   }
 
-  const handle = async (request: Request, upgrade: (data: { readonly id: string }) => boolean): Promise<Response | undefined> => {
+  const gate = gateway({
+    profiles: async () => {
+      const all: ProfileConfig[] = []
+      for (const profile of now.profiles.values()) {
+        let team: TeamSections = {}
+        try {
+          team = await teamOf(profile)
+        } catch {
+          // The file's settings, then.
+        }
+        const resolved = withTeamOf(profile, team)
+        if (resolved.gateway) all.push(resolved)
+      }
+      return all
+    },
+    sandboxes: async (profile) => (await ask<{ sandboxes: Sandbox[] }>({ profile, identity: null, person: {} }, ["_records"])).sandboxes,
+    runAs: async (profile, identity, argv) => complete(await callerFor(profile, identity), argv, undefined),
+    wayIn: async (profile, identity, request) => {
+      const { made, child } = await wayIn(await callerFor(profile, identity), { provider: request.provider, instance: request.instance, port: request.port, from: "gateway" })
+      return { url: made.url, token: made.token, ...(made.header ? { header: made.header } : {}), ...(made.held ? { close: () => child.kill() } : {}) }
+    },
+    keyPath: join(STATE_DIR, "gateway.key"),
+    say,
+  })
+
+  const handle = async (request: Request, upgrade: (data: SocketData, headers?: Record<string, string>) => boolean): Promise<Response | undefined> => {
     const url = new URL(request.url)
     const path = url.pathname.replace(/\/+$/, "") || "/"
-    if (path === "/healthz") return new Response("ok\n")
+    if (path === "/healthz" && !gate.claims(hostOf(request))) return new Response("ok\n")
     await fresh()
+    // A sandbox's address, or the sign-in for one: the gateway's.
+    const gated = await gate.handle(request, upgrade)
+    if (gated !== "not-mine") return gated
     if (path === "/v1" && request.method === "GET") {
       return json({ name: "sbxctl", version: pkg.version, profiles: [...now.profiles.keys()], defaultProfile: now.defaultProfile ?? "", signIn: now.signIn } satisfies About)
     }
@@ -971,24 +1040,22 @@ export const serve = (options: ServeOptions) => {
         throw new Refused(404, `this control plane has no profile called ${profileName}: it serves ${[...now.profiles.keys()].join(", ")}`)
       }
       const subpath = boardMatch[2] ?? ""
-      const isPublic =
-        request.method === "GET" &&
-        (subpath === "" || subpath === "/openapi.json" || /^\/avatars\/[^/]+$/.test(subpath))
-      if (isPublic) {
+      if (request.method === "GET" && (subpath === "" || subpath === "/openapi.json" || /^\/avatars\/[^/]+$/.test(subpath))) {
         return getBoardHost().handleRequest(profileName, request, { kind: "public" })
       }
       const authHeader = request.headers.get("authorization") ?? ""
       const bearer = /^Bearer\s+(\S+)$/i.exec(authHeader)?.[1] ?? ""
-      if (bearer.startsWith("sbx_brd_v1.")) {
-        const claims = verifyBoardSandboxToken(bearer, getBoardSigningKey())
+      if (bearer.startsWith("v1.")) {
+        const claims = verifySandboxToken(bearer, getSigningKey())
         if (!claims) throw new Refused(401, "invalid or expired sandbox board token")
         if (claims.profile !== profileName) {
           throw new Refused(403, `sandbox board token is for profile ${claims.profile}, not ${profileName}`)
         }
-        return getBoardHost().handleRequest(profileName, request, { kind: "sandbox", claims })
+        const can = boardSettingsOf(profile.plugins)?.can ?? DEFAULT_SANDBOX_CAN
+        return getBoardHost().handleRequest(profileName, request, { kind: "sandbox", claims: { ...claims, can } })
       }
       if (bearer.startsWith("sbx_brd_u1.")) {
-        const claims = verifyBoardUserToken(bearer, getBoardSigningKey())
+        const claims = verifyBoardUserToken(bearer, getSigningKey())
         if (!claims) throw new Refused(401, "invalid or expired internal board token")
         if (claims.profile !== profileName) {
           throw new Refused(403, `internal board token is for profile ${claims.profile}, not ${profileName}`)
@@ -1002,6 +1069,116 @@ export const serve = (options: ServeOptions) => {
         admin: who.identity?.admin ?? true,
       })
     }
+    if (path === "/v1/telemetry" && request.method === "GET") {
+      const who = await caller(request, url.searchParams.get("profile"))
+      const staleParam = url.searchParams.get("staleSeconds")
+      let staleSeconds: number | undefined
+      if (staleParam !== null && staleParam !== "") {
+        staleSeconds = Number(staleParam)
+        if (!Number.isFinite(staleSeconds) || staleSeconds < 1) throw new Refused(400, "staleSeconds must be a positive number")
+      }
+      const activeParam = url.searchParams.get("active")
+      const active = activeParam === "true" || activeParam === "1" ? true : activeParam === "false" || activeParam === "0" ? false : undefined
+      const store = getTelemetryStore()
+      const sandboxes = await store.listLatest({
+        profile: who.profile.name,
+        ...(url.searchParams.get("sandbox") ? { sandbox: url.searchParams.get("sandbox")! } : {}),
+        ...(url.searchParams.get("state") ? { state: url.searchParams.get("state")! } : {}),
+        ...(active !== undefined ? { active } : {}),
+        ...(staleSeconds !== undefined ? { staleSeconds } : {}),
+      })
+      return json({ profile: who.profile.name, dialect: store.dialect, database: store.description, sandboxes })
+    }
+    if (path === "/v1/telemetry/agents" && request.method === "GET") {
+      const who = await caller(request, url.searchParams.get("profile"))
+      const sessions = await getTelemetryStore().listAgentSessions({
+        profile: who.profile.name,
+        ...(url.searchParams.get("sandbox") ? { sandbox: url.searchParams.get("sandbox")! } : {}),
+        ...(url.searchParams.get("state") ? { state: url.searchParams.get("state")! } : {}),
+        ...(url.searchParams.get("app") ? { app: url.searchParams.get("app")! } : {}),
+      })
+      return json({ profile: who.profile.name, sessions })
+    }
+    const telemetrySandboxMatch = /^\/v1\/telemetry\/([a-z0-9][a-z0-9-]{0,30})$/.exec(path)
+    if (telemetrySandboxMatch && request.method === "GET") {
+      const sandbox = telemetrySandboxMatch[1]!
+      const who = await caller(request, url.searchParams.get("profile"))
+      const historyParam = url.searchParams.get("history")
+      let historyLimit = 0
+      if (historyParam !== null && historyParam !== "") {
+        historyLimit = Number(historyParam)
+        if (!Number.isInteger(historyLimit) || historyLimit < 0 || historyLimit > 1000) {
+          throw new Refused(400, "history must be an integer between 0 and 1000")
+        }
+      }
+      const sinceParam = url.searchParams.get("since")
+      let since: string | undefined
+      if (sinceParam) {
+        const parsed = Date.parse(sinceParam)
+        if (!Number.isFinite(parsed)) throw new Refused(400, "since must be an ISO 8601 timestamp")
+        since = new Date(parsed).toISOString()
+      }
+      const staleParam = url.searchParams.get("staleSeconds")
+      let staleSeconds: number | undefined
+      if (staleParam !== null && staleParam !== "") {
+        staleSeconds = Number(staleParam)
+        if (!Number.isFinite(staleSeconds) || staleSeconds < 1) throw new Refused(400, "staleSeconds must be a positive number")
+      }
+      const data = await getTelemetryStore().getSandbox(who.profile.name, sandbox, { historyLimit, since, staleSeconds })
+      if (!data.latest) return json({ error: `no telemetry recorded yet for ${sandbox} in profile ${who.profile.name}` }, 404)
+      return json({ profile: who.profile.name, sandbox, ...data })
+    }
+    if (telemetrySandboxMatch && request.method === "DELETE") {
+      const sandbox = telemetrySandboxMatch[1]!
+      const who = await caller(request, url.searchParams.get("profile"))
+      const store = getTelemetryStore()
+      const existing = await store.getSandbox(who.profile.name, sandbox)
+      if (
+        who.identity &&
+        !who.identity.admin &&
+        existing.latest &&
+        existing.latest.owner &&
+        account(existing.latest.owner) !== account(who.identity.person)
+      ) {
+        throw new Refused(403, `only an admin or ${existing.latest.owner} may delete telemetry for ${sandbox}`)
+      }
+      if (!existing.latest) return json({ error: `no telemetry recorded yet for ${sandbox} in profile ${who.profile.name}` }, 404)
+      await store.deleteSandbox(who.profile.name, sandbox)
+      return json({ deleted: true, profile: who.profile.name, sandbox })
+    }
+    if (path === "/v1/telemetry/report" && request.method === "POST") {
+      const header = request.headers.get("authorization") ?? ""
+      const token = /^Bearer\s+(\S+)$/i.exec(header)?.[1]
+      if (!token) throw new Refused(401, "missing telemetry bearer token")
+      const claims = verifySandboxToken(token, getSigningKey())
+      if (!claims) throw new Refused(401, "invalid or expired telemetry bearer token")
+      if (!now.profiles.has(claims.profile)) {
+        throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
+      }
+      const contentLen = Number(request.headers.get("content-length") ?? 0)
+      if (Number.isFinite(contentLen) && contentLen > MAX_TELEMETRY_BYTES) {
+        return json({ error: `telemetry report exceeds ${MAX_TELEMETRY_BYTES} bytes` }, 413)
+      }
+      const rawBuf = new Uint8Array(await request.arrayBuffer())
+      if (rawBuf.byteLength > MAX_TELEMETRY_BYTES) {
+        return json({ error: `telemetry report exceeds ${MAX_TELEMETRY_BYTES} bytes` }, 413)
+      }
+      let rawBody: unknown
+      try {
+        rawBody = JSON.parse(Buffer.from(rawBuf).toString("utf8"))
+      } catch {
+        return json({ error: "telemetry report must be valid JSON" }, 400)
+      }
+      let validated: ReturnType<typeof validateTelemetryPayload>
+      try {
+        validated = validateTelemetryPayload(rawBody)
+      } catch (cause) {
+        return json({ error: text(cause) }, 400)
+      }
+      const receivedAt = new Date()
+      await getTelemetryStore().ingest(claims, validated, receivedAt)
+      return json({ ok: true, profile: claims.profile, sandbox: claims.sandbox, receivedAt: receivedAt.toISOString() })
+    }
     if (request.method !== "POST") return json({ error: `there is nothing at ${request.method} ${path}: see GET /v1` }, 404)
     let body: Record<string, unknown>
     try {
@@ -1010,7 +1187,6 @@ export const serve = (options: ServeOptions) => {
     } catch {
       return json({ error: "the request is a JSON object" }, 400)
     }
-    const who = await caller(request, body.profile)
     const argv = (): string[] => {
       if (Array.isArray(body.argv)) return body.argv as string[]
       // The same command as its parts: { "command": "up", "args": ["api"], "options": { "repo": "acme/app" } }.
@@ -1022,6 +1198,25 @@ export const serve = (options: ServeOptions) => {
       return [...body.command.split(" ").filter(Boolean), ...flags, ...(Array.isArray(body.args) ? (body.args as unknown[]).map(String) : [])]
     }
     const stdin = typeof body.stdin === "string" ? body.stdin : undefined
+    // A sandbox, as itself (its own sbx, src/guest): only what a plugin lets a sandbox run, in
+    // the sandbox's profile, with the command told which sandbox it is.
+    const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "")?.[1] ?? ""
+    if (bearer.startsWith("v1.")) {
+      const claims = verifySandboxToken(bearer, getSigningKey())
+      if (!claims) throw new Refused(401, "this sandbox's token is not good here (it ran out, or another control plane signed it): the sandbox gets a new one when it wakes")
+      if (path !== "/v1/call") throw new Refused(403, "a sandbox runs its commands with POST /v1/call, and nothing else")
+      const profile = now.profiles.get(claims.profile)
+      if (!profile) throw new Refused(404, `this control plane has no profile called ${claims.profile}`)
+      if (body.profile !== undefined && body.profile !== claims.profile) throw new Refused(403, `a sandbox of ${claims.profile} runs commands in its own profile only`)
+      const who: Caller = { profile, identity: null, person: {} }
+      const words = argv()
+      if (words.some((word) => PROFILE_FLAG.test(word) || word === "--provider" || word.startsWith("--provider="))) throw new Refused(400, "a sandbox's command names no profile and no provider")
+      const allowed = profile.plugins.flatMap((plugin) => plugin.commands ?? []).filter((one) => one.sandbox)
+      const theirs = allowed.filter((one) => one.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.name.length - a.name.length)[0]
+      if (!theirs) throw new Refused(403, `a sandbox may run only ${allowed.map((one) => `\`sbx ${one.name}\``).join(", ") || "nothing"} in profile ${profile.name}`)
+      return json(await complete(who, words, stdin, { SBX_SANDBOX_CALLER: JSON.stringify({ profile: claims.profile, sandbox: claims.sandbox, owner: claims.owner }) }))
+    }
+    const who = await caller(request, body.profile)
     if (path === "/v1/run") return run(who, argv(), stdin, request.signal)
     if (path === "/v1/call") return json(await finish(who, argv(), stdin))
     if (path === "/v1/connect") return json(await connect(who, body))
@@ -1029,13 +1224,13 @@ export const serve = (options: ServeOptions) => {
     return json({ error: `there is nothing at POST ${path}: see GET /v1` }, 404)
   }
 
-  const server = Bun.serve<{ readonly id: string; upstream?: WebSocket; waiting?: Array<string | Uint8Array | ArrayBuffer> }, never>({
+  const server = Bun.serve<SocketData, never>({
     hostname: options.host,
     port: options.port,
     idleTimeout: 255,
     fetch: async (request, bun) => {
       try {
-        return (await handle(request, (data) => bun.upgrade(request, { data }))) as Response
+        return (await handle(request, (data, headers) => bun.upgrade(request, { data, ...(headers ? { headers } : {}) }))) as Response
       } catch (cause) {
         if (cause instanceof Refused) return json({ error: cause.message }, cause.status)
         return json({ error: text(cause) }, 500)
@@ -1043,38 +1238,45 @@ export const serve = (options: ServeOptions) => {
     },
     websocket: {
       // A way in this process carries: what comes from the client goes to the sandbox's port, and back.
+      // The gateway's own sockets (an app's, in a browser) are the gateway's to carry.
       open(socket) {
-        const carry = carries.get(socket.data.id)
-        if (!carry) return socket.close(1011, "gone")
+        if ("gateway" in socket.data) return gate.socket.open(socket as ServerWebSocket<GatewaySocket>)
+        const carried = socket as ServerWebSocket<Carried>
+        const carry = carries.get(carried.data.id)
+        if (!carry) return carried.close(1011, "gone")
         if (carry.idle) clearTimeout(carry.idle)
         carry.connections++
-        socket.data.waiting = []
+        carried.data.waiting = []
         const upstream = new WebSocket(carry.target.replace(/^http/, "ws"), { headers: { [carry.header]: `Bearer ${carry.targetToken}` } } as unknown as string[])
         upstream.binaryType = "arraybuffer"
-        socket.data.upstream = upstream
+        carried.data.upstream = upstream
         upstream.onopen = () => {
-          for (const message of socket.data.waiting ?? []) upstream.send(message)
-          delete socket.data.waiting
+          for (const message of carried.data.waiting ?? []) upstream.send(message)
+          delete carried.data.waiting
         }
-        upstream.onmessage = (event) => void socket.send(event.data as ArrayBuffer)
-        upstream.onclose = () => socket.close()
-        upstream.onerror = () => socket.close(1011, "the sandbox's port did not answer")
+        upstream.onmessage = (event) => void carried.send(event.data as ArrayBuffer)
+        upstream.onclose = () => carried.close()
+        upstream.onerror = () => carried.close(1011, "the sandbox's port did not answer")
       },
       message(socket, message) {
-        const upstream = socket.data.upstream
-        if (socket.data.waiting) socket.data.waiting.push(typeof message === "string" ? message : new Uint8Array(message))
+        if ("gateway" in socket.data) return gate.socket.message(socket as ServerWebSocket<GatewaySocket>, message)
+        const carried = socket as ServerWebSocket<Carried>
+        const upstream = carried.data.upstream
+        if (carried.data.waiting) carried.data.waiting.push(typeof message === "string" ? message : new Uint8Array(message))
         else upstream?.send(message)
       },
       close(socket) {
+        if ("gateway" in socket.data) return gate.socket.close(socket as ServerWebSocket<GatewaySocket>)
+        const carried = socket as ServerWebSocket<Carried>
         try {
-          socket.data.upstream?.close()
+          carried.data.upstream?.close()
         } catch {
           // Already closed.
         }
-        const carry = carries.get(socket.data.id)
+        const carry = carries.get(carried.data.id)
         if (!carry) return
         // A connection that never opened is tried again with the same way in: it stays a little.
-        if (--carry.connections <= 0) carry.idle = setTimeout(() => dropCarry(socket.data.id), CARRY_IDLE_MS / 4)
+        if (--carry.connections <= 0) carry.idle = setTimeout(() => dropCarry(carried.data.id), CARRY_IDLE_MS / 4)
       },
     },
   })
@@ -1082,5 +1284,5 @@ export const serve = (options: ServeOptions) => {
   listenPort = server.port
   if (catalogState) say(`profiles and people made here are kept in ${catalogState.description}`)
   if (wakes) say(`acting on the schedules of ${now.scheduled.map((profile) => profile.name).join(", ") || "the profiles made here"} every ${Math.round(wakeEvery / 1000)}s (\`sbx wake --due\`)`)
-  return { server, stop: () => ((stopped = true), clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), void boardHost?.close().catch(() => {}), server.stop(true)) }
+  return { server, stop: () => ((stopped = true), clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), gate.stop(), void telemetryStore?.close().catch(() => {}), void boardHost?.close().catch(() => {}), server.stop(true)) }
 }

@@ -34,6 +34,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "cron.secret": "a secret at the cron's own provider (a Modal secret) whose keys it gets in its environment, for whatever else it needs to sign in with",
 
   "control.url": "where the profile's control plane is: an `sbx serve` that runs where the profile's credentials are (https://..., or http://127.0.0.1:PORT on this machine). With it a person's machine needs none of those credentials, only a sign-in there (`sbx login`): the control plane makes, wakes and removes sandboxes, and this machine keeps its own half. \"\": none, and each machine uses the provider itself. Not used on the control plane itself, or with SBX_CONTROL=off",
+  "control.sandbox_url": "where a sandbox's own sbx reaches the control plane, to store and search sessions and report telemetry with its own token: \"\" is control.url. Set it on the control plane itself (which has no control.url), to its address as sandboxes reach it; SBX_SANDBOX_CONTROL_URL on that machine does the same for every profile",
 
   "auth.provider": "who may use the profile through a control plane, and how they sign in: \"oidc\" (any OpenID Connect issuer). \"\": nobody but whoever runs `sbx serve`, on that machine",
   "auth.issuer": "for \"oidc\": the issuer's address, as its tokens name it; its configuration is read from <issuer>/.well-known/openid-configuration",
@@ -92,7 +93,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sandbox.repo_setup": "true: the main repo's own .sbxctl/setup.sh runs on every boot, as it does where that repo's config is trusted. For a repo's config imported without a checkout (`sbx config import FILE --repo R`); it runs as root with the profile's credentials, so only for a repo the person trusts",
   "sandbox.fresh": "true: every wake starts from the profile's image (or its prebuilt one), as a new sandbox does, and not from the snapshot the last one left: nothing one run wrote is there for the next. For sandboxes that wake to run [start] command. `sbx restore NAME` still wakes one from its last snapshot, to look at what a run left",
   "sandbox.repos": "repos cloned next to it into /work, each its own T3 project",
-  "sandbox.ports": "what people open from outside a sandbox: [{ name = \"web\", port = 3000 }]. serve = false: the app publishes the port itself; local = N: the app listens on another loopback port",
+  "sandbox.ports": "what people open from outside a sandbox: [{ name = \"web\", port = 3000 }]. serve = false: the app publishes the port itself; local = N: the app listens on another loopback port; enter = \"COMMAND\": with [gateway], run as root in the main repo the first time a browser opens the port through the gateway, and the browser is sent to the last address it prints (a pairing link, say)",
   "sandbox.image": "Dockerfile commands (RUN, ENV, WORKDIR, ARG, SHELL, USER) added to the sandbox image: slow installs, done once. Only new sandboxes get them",
 
   "tailscale.enabled": "the network is Tailscale: each sandbox joins your tailnet. A profile has exactly one of [tailscale] and [ssh]",
@@ -151,6 +152,10 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "preview.idle_minutes": "minutes without use before a preview sleeps; 0 is the profile's",
   "preview.ports": "the ports a preview publishes, in place of [sandbox] ports",
+
+  "gateway.enabled": "the control plane serves each sandbox's published ports in the browser, at https://<sandbox>.<domain> (other ports: <sandbox>--<port>.<domain>), to everyone who signs in there and may use the profile: turning it on shares the profile's sandboxes' ports with all of the profile's people. A sleeping sandbox is woken by opening its address. Needs domain and client_id, and [auth] on the control plane",
+  "gateway.domain": "the control plane's own name, such as \"sbx.example.com\", with *.<domain> pointing at it too (DNS and a certificate for both)",
+  "gateway.client_id": "the OpenID client at [auth] issuer that a browser signs in with: a public client (PKCE, no secret) whose one redirect address is https://<domain>/v1/auth/callback. Its tokens let in the same people as [auth]",
   "preview.wake_url": "where `sbx doorman` runs, for links that wake a sleeping preview",
   "preview.repo.<repo>.panes": "panes of a preview, in place of the repo's own",
 
@@ -193,8 +198,10 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "knowledge.volume": "for \"modal\": the Modal Volume's name (created as a Volume v2 on first use, in the workspace and environment of [modal])",
   "knowledge.person": "who you are in the knowledge store; \"\" is the GitHub name `gh` is signed in with, else this machine's account (yours, per machine)",
 
-  "sessions.enabled": "the agents' sessions (T3's threads, Claude Code's, Codex's, OpenCode's, Antigravity's) are kept in the knowledge store when a sandbox sleeps and wakes, to list, search, read and restore: `sbx sessions ls`",
-  "sessions.in_sandbox": "a sandbox you made is handed what is stored about its repo when it wakes, as files and an MCP server for its agents; false: nothing is put in sandboxes",
+  "sessions.enabled": "the agents' sessions (T3's threads, Claude Code's, Codex's, OpenCode's, Antigravity's) are kept when a sandbox sleeps and wakes, and sent by the sandbox itself every few minutes, to list, search, read and restore: `sbx sessions ls`, and inside a sandbox its own `sbx sessions search`",
+  "sessions.stores": "where they are kept, every one of these: \"knowledge\" (the profile's [knowledge] store, with what a harness needs to take a session back) and \"sql\" (a database with a full-text index: PostgreSQL at SBX_SESSIONS_DATABASE_URL on the machine that stores them, the control plane for a shared profile, else a SQLite file in its state directory). The first with an index answers searches; `sbx sessions reindex` fills a new \"sql\" from \"knowledge\"",
+  "sessions.push_seconds": "how often a sandbox's own sbx sends what is new in its sessions, through the control plane (at least 30); 0: only when it sleeps and wakes. Needs a control plane the sandbox reaches",
+  "sessions.in_sandbox": "a sandbox's agents can search the stored sessions with its own `sbx sessions search|ls|show` (and an MCP server, `sessions`), through the control plane, or without one in what it is handed when it wakes; false: nothing of this is in sandboxes, and they send nothing themselves",
 
   "board.enabled": "cross-agent message board (`@vercel/board`) alongside the control plane: threaded channels, reactions, labels, and durable task queues across sandboxes via `vb`, an MCP server `board`, and `sbx board ...`",
   "board.url": "external https:// board URL instead of the profile's own control-plane board (`/v1/board/<profile>`)",
@@ -236,6 +243,10 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "sleep.load": "stay awake while the 5-minute load average is at least this; 0 is off",
   "sleep.keep_awake": "conditions of your own: [{ name, command }], awake while the command exits 0",
   "sleep.check_seconds": "how often the watchdog in a sandbox checks",
+
+  "telemetry.enabled": "run a telemetry daemon inside each sandbox that reports hardware usage (CPU, memory, disk, power, network) and live agent session status (Program Status Protocol / OSC 7501) to the control plane",
+  "telemetry.interval_seconds": "how often the in-sandbox telemetry daemon samples and reports (minimum 5)",
+  "telemetry.retention_hours": "hours to retain historical telemetry samples in the control plane database (0 keeps forever)",
 }
 
 /** At a profile's top level, next to its sections. */
@@ -243,6 +254,7 @@ export const PROFILE_KEYS: Readonly<Record<string, string>> = {
   shared: "no longer used: a profile is shared when it has a state provider, [state] provider. true without one is refused, with what to write instead",
   extends: "in a repo's config only: the profile of your own that it builds on, which holds the accounts",
   provider: "\"modal\", \"exe\" or \"nitro\", for a profile that has settings for more than one: which a new sandbox is made on unless another is asked for (`sbx up NAME --provider nitro`). A sandbox stays on the one it was made on",
+  locked: 'settings that personal settings may not overwrite: ["section.key", "section.*", "*"]. Additive from [defaults] to [profiles.NAME]; on a control plane only the config file changes it (or an admin, for a profile made there)',
 }
 
 /** At the top of the file. */

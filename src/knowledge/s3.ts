@@ -45,7 +45,7 @@ export const s3Store = (options: S3StoreOptions, overrides: S3StoreOverrides = {
   }
   let pulled: Promise<void> | undefined
   /** Once per command: what others wrote since. What this machine wrote is there already. */
-  const pull = () => (pulled ??= aws("read", ["s3", "sync", `s3://${bucket}/v1/`, join(dir, "v1"), "--only-show-errors", "--no-progress"]))
+  const pull = () => (pulled ??= aws("read", ["s3", "sync", `s3://${bucket}/v1/`, join(dir, "v1"), "--delete", "--only-show-errors", "--no-progress"]))
   return {
     kind: "knowledge",
     name: "s3",

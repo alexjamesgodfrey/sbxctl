@@ -101,6 +101,7 @@ const OPT_IN_COMMANDS: Readonly<Record<string, { readonly setting: string; reado
   sessions: { setting: "sessions.enabled", on: "true", of: "the sessions plugin" },
   browse: { setting: "browse.enabled", on: "true", of: "the browse plugin" },
   board: { setting: "board.enabled", on: "true", of: "the board plugin" },
+  telemetry: { setting: "telemetry.enabled", on: "true", of: "the telemetry plugin" },
   reserve: { setting: "nitro.reserve", on: "N (how many sandboxes' worth of room may be held at once)", of: "holding room ahead of time", provider: "nitro" },
 }
 
@@ -457,6 +458,7 @@ export const runBridge = async (): Promise<number> => {
           ...(providersOf(p).length > 1 ? { providers: providersOf(p).map((one) => ({ name: one.name, description: one.description })) } : {}),
           plugins: p.plugins.map((x) => `${x.id} (${x.kind})`),
           settings: p.settings,
+          ...(p.locked?.length ? { locked: p.locked } : {}),
           ...(p.ignored?.length ? { ignoredOfYours: p.ignored } : {}),
         }
       }

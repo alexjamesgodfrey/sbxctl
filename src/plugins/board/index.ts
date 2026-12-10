@@ -2,14 +2,8 @@
  * Cross-agent messaging plugin (`[board]`), powered by `@vercel/board` mounted alongside the
  * sbxctl control plane (`sbx serve`) or pointed at an external HTTPS board with egress secret injection.
  */
-import { randomBytes } from "node:crypto"
 import { createBoardHost } from "../../control/board-host.ts"
-import {
-  DEFAULT_SANDBOX_CAN,
-  sanitizeBoardProfile,
-  signBoardSandboxToken,
-  validateSandboxCan,
-} from "../../control/board-token.ts"
+import { DEFAULT_SANDBOX_CAN, sanitizeBoardProfile, validateSandboxCan } from "../../control/board-token.ts"
 import { OUTBOUND_DOMAIN_RE, secretOf, type Finding, type ProfileContext, type SandboxPlugin, type SandboxSpec } from "../../core/plugin.ts"
 import { account, me } from "../../core/shared.ts"
 import bootSh from "./guest/boot.sh" with { type: "text" }
@@ -19,19 +13,12 @@ import personSh from "./guest/person.sh" with { type: "text" }
 import vbWrapSh from "./guest/vb-wrap.sh" with { type: "text" }
 
 export interface BoardOptions {
-  /** External board URL (defaults to this profile's mounted board on `[control] url`, `/v1/board/<profile>`). */
   readonly url?: string
-  /** Provider secret holding an external board token (`BOARD_TOKEN` or `$TOKEN`, added via egress headerInjection). */
   readonly secret?: string
-  /** Sandbox permission ceiling (`x-board-can`, e.g. `*=read,post,react,label`). Refuses `manage`, `sync`, and `all`. */
   readonly can?: string
-  /** Default channel names advertised via `SBX_BOARD_CHANNELS`. */
   readonly channels?: ReadonlyArray<string>
-  /** Register the `board` stdio MCP server inside sandboxes (default true). */
   readonly mcp?: boolean
-  /** Install `@vercel/board` (`vb`) into sandbox images (default true). */
   readonly cli?: boolean
-  /** Automatically wake sleeping sandboxes in this profile when a message or mention lands in their board inbox (default true). */
   readonly wakeOnInbox?: boolean
 }
 
@@ -46,26 +33,21 @@ export const boardSettingsOf = (plugins: ReadonlyArray<SandboxPlugin>) => {
 }
 
 const URL_RE = /^(?:https:\/\/[^\s/]+(\/[^\s]*)?|http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|host\.docker\.internal)(?::\d+)?(\/[^\s]*)?)$/i
+const jsonOpt = { json: { type: "boolean", description: "print result as JSON" } } as const
+const trimStr = (v: unknown) => (typeof v === "string" ? v.trim() : "")
+const cleanPath = (v: unknown) => trimStr(v).replace(/^#+/, "")
 
-const normalizeUrl = (raw: string | undefined): string => {
-  if (!raw?.trim()) return ""
-  const clean = raw.trim().replace(/\/+$/, "")
-  if (!URL_RE.test(clean)) {
-    throw new Error(`board: url must be https://..., or http://127.0.0.1|localhost|host.docker.internal[:PORT], not ${JSON.stringify(raw)}`)
-  }
-  return clean
-}
+const splitMembers = (raw: unknown): string[] =>
+  (Array.isArray(raw) ? raw : typeof raw === "string" ? [raw] : []).flatMap((v) => String(v).split(",")).map((m) => m.trim()).filter(Boolean)
 
 const parseLabels = (raw: unknown): Record<string, string> | undefined => {
-  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  if (!Array.isArray(raw) || !raw.length) return undefined
   const out: Record<string, string> = {}
   for (const item of raw) {
     const s = String(item)
     const eq = s.indexOf("=")
-    if (eq <= 0) throw new Error(`board: --label must be KEY=VALUE, not ${JSON.stringify(s)}`)
-    const k = s.slice(0, eq).trim()
-    const v = s.slice(eq + 1).trim()
-    if (!k || !v) throw new Error(`board: --label must be non-empty KEY=VALUE, not ${JSON.stringify(s)}`)
+    const [k, v] = [s.slice(0, eq).trim(), s.slice(eq + 1).trim()]
+    if (eq <= 0 || !k || !v) throw new Error(`board: --label must be non-empty KEY=VALUE, not ${JSON.stringify(s)}`)
     out[k] = v
   }
   return out
@@ -74,14 +56,18 @@ const parseLabels = (raw: unknown): Record<string, string> | undefined => {
 const positiveInt = (raw: unknown, flag: string, max: number): number | undefined => {
   if (raw === undefined) return undefined
   const n = Number(raw)
-  if (!Number.isInteger(n) || n < 1 || n > max) {
-    throw new Error(`${flag} must be an integer between 1 and ${max}, not ${JSON.stringify(raw)}`)
-  }
+  if (!Number.isInteger(n) || n < 1 || n > max) throw new Error(`${flag} must be an integer between 1 and ${max}, not ${JSON.stringify(raw)}`)
   return n
 }
 
+const render = (values: Record<string, unknown>, data: unknown, fallback: () => void) =>
+  values.json ? console.log(JSON.stringify(data, null, 2)) : fallback()
+
 export const board = (options: BoardOptions = {}): SandboxPlugin => {
-  const configuredUrl = normalizeUrl(options.url)
+  const configuredUrl = options.url?.trim().replace(/\/+$/, "") ?? ""
+  if (configuredUrl && !URL_RE.test(configuredUrl)) {
+    throw new Error(`board: url must be https://..., or http://127.0.0.1|localhost|host.docker.internal[:PORT], not ${JSON.stringify(options.url)}`)
+  }
   const secretName = options.secret?.trim() || ""
   if (secretName && !configuredUrl.startsWith("https://")) {
     throw new Error("board: secret requires an external https:// board url (egress header injection covers TLS hosts)")
@@ -90,18 +76,18 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
   if (options.channels !== undefined && (!Array.isArray(options.channels) || options.channels.some((c) => typeof c !== "string" || !c.trim()))) {
     throw new Error("board: channels must be a list of non-empty channel names")
   }
-  const channels = (options.channels ?? []).map((c) => c.trim().replace(/^#+/, "")).filter(Boolean)
+  const channels = (options.channels ?? []).map(cleanPath).filter(Boolean)
   const useMcp = options.mcp ?? true
   const useCli = options.cli ?? true
   const wakeOnInbox = options.wakeOnInbox ?? true
 
   const effectiveUrl = (ctx: ProfileContext): string => {
     if (configuredUrl) return configuredUrl
-    const ctrl = ctx.profile.controlUrl?.trim().replace(/\/+$/, "")
-    return ctrl ? `${ctrl}/v1/board/${encodeURIComponent(ctx.profile.name)}` : ""
+    const base = (ctx.profile.sandboxUrl ?? ctx.profile.controlUrl)?.trim().replace(/\/+$/, "")
+    return base ? `${base}/v1/board/${encodeURIComponent(ctx.profile.name)}` : ""
   }
 
-  const externalHostname = (url: string): string | null => {
+  const hostOfUrl = (url: string): string | null => {
     try {
       return new URL(url).hostname.toLowerCase()
     } catch {
@@ -113,132 +99,80 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
     if (!secretName) return null
     try {
       const vals = await ctx.provider.readSecret(secretOf(secretName, account()))
-      if (!vals) return null
-      return vals.BOARD_TOKEN || vals.TOKEN || Object.values(vals)[0] || null
+      return vals ? vals.BOARD_TOKEN || vals.TOKEN || Object.values(vals)[0] || null : null
     } catch {
       return null
     }
   }
 
+  type CallInit = { method?: string; query?: Record<string, string | undefined>; body?: unknown }
+
   const withBoard = async <A>(
     ctx: { readonly profile: ProfileContext["profile"]; readonly provider: ProfileContext["provider"] },
-    fn: (call: (path: string, init?: { method?: string; query?: Record<string, string | undefined>; body?: unknown }) => Promise<unknown>) => Promise<A>,
+    fn: (call: (path: string, init?: CallInit) => Promise<unknown>) => Promise<A>,
   ): Promise<A> => {
+    const parseRes = async (res: Response): Promise<unknown> => {
+      const text = await res.text()
+      let parsed: unknown = {}
+      try {
+        parsed = text ? JSON.parse(text) : {}
+      } catch {
+        parsed = { raw: text }
+      }
+      if (!res.ok) {
+        const err = (parsed as { error?: { message?: string } | string })?.error
+        throw new Error(`board: ${typeof err === "string" ? err : err?.message ?? `HTTP ${res.status}`}`)
+      }
+      return parsed
+    }
+    const reqArgs = (base: string, path: string, init: CallInit = {}, token?: string) => {
+      const params = new URLSearchParams()
+      for (const [k, v] of Object.entries(init.query ?? {})) if (v) params.set(k, v)
+      const qs = params.toString() ? `?${params.toString()}` : ""
+      return {
+        url: `${base}${path}${qs}`,
+        init: {
+          method: init.method ?? "GET",
+          headers: {
+            accept: "application/json",
+            ...(token ? { authorization: `Bearer ${token}` } : {}),
+            ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
+          },
+          ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+        },
+      }
+    }
+
     const internalUrl = process.env.SBX_BOARD_INTERNAL_URL?.trim().replace(/\/+$/, "")
     const internalToken = process.env.SBX_BOARD_INTERNAL_TOKEN?.trim()
     if (internalUrl && internalToken) {
-      return fn(async (path, init = {}) => {
-        const params = new URLSearchParams()
-        for (const [k, v] of Object.entries(init.query ?? {})) {
-          if (v !== undefined && v !== "") params.set(k, v)
-        }
-        const qs = params.toString() ? `?${params.toString()}` : ""
-        const res = await fetch(`${internalUrl}${path}${qs}`, {
-          method: init.method ?? "GET",
-          headers: {
-            accept: "application/json",
-            authorization: `Bearer ${internalToken}`,
-            ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
-          },
-          ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
-        })
-        const textBody = await res.text()
-        let parsed: unknown = null
-        try {
-          parsed = textBody ? JSON.parse(textBody) : {}
-        } catch {
-          parsed = { raw: textBody }
-        }
-        if (!res.ok) {
-          const errObj = (parsed as { error?: { message?: string } | string })?.error
-          const msg = typeof errObj === "string" ? errObj : errObj?.message ?? `HTTP ${res.status}`
-          throw new Error(`board: ${msg}`)
-        }
-        return parsed
+      return fn(async (path, init) => {
+        const r = reqArgs(internalUrl, path, init, internalToken)
+        return parseRes(await fetch(r.url, r.init))
       })
     }
-
     if (configuredUrl) {
-      const token =
-        process.env.SBX_BOARD_TOKEN?.trim() ||
-        process.env.BOARD_TOKEN?.trim() ||
-        (await readSecretToken(ctx))
+      const token = process.env.SBX_BOARD_TOKEN?.trim() || process.env.BOARD_TOKEN?.trim() || (await readSecretToken(ctx))
       if (!token) {
-        throw new Error(
-          secretName
-            ? `board: no token in BOARD_TOKEN/SBX_BOARD_TOKEN or provider secret ${secretOf(secretName, account())}`
-            : `board: set BOARD_TOKEN to reach external board ${configuredUrl}`,
-        )
+        throw new Error(secretName ? `board: no token in BOARD_TOKEN/SBX_BOARD_TOKEN or provider secret ${secretOf(secretName, account())}` : `board: set BOARD_TOKEN to reach external board ${configuredUrl}`)
       }
-      return fn(async (path, init = {}) => {
-        const params = new URLSearchParams()
-        for (const [k, v] of Object.entries(init.query ?? {})) {
-          if (v !== undefined && v !== "") params.set(k, v)
-        }
-        const qs = params.toString() ? `?${params.toString()}` : ""
-        const res = await fetch(`${configuredUrl}${path}${qs}`, {
-          method: init.method ?? "GET",
-          headers: {
-            accept: "application/json",
-            authorization: `Bearer ${token}`,
-            ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
-          },
-          ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
-        })
-        const textBody = await res.text()
-        let parsed: unknown = null
-        try {
-          parsed = textBody ? JSON.parse(textBody) : {}
-        } catch {
-          parsed = { raw: textBody }
-        }
-        if (!res.ok) {
-          const errObj = (parsed as { error?: { message?: string } | string })?.error
-          const msg = typeof errObj === "string" ? errObj : errObj?.message ?? `HTTP ${res.status}`
-          throw new Error(`board: ${msg}`)
-        }
-        return parsed
+      return fn(async (path, init) => {
+        const r = reqArgs(configuredUrl, path, init, token)
+        return parseRes(await fetch(r.url, r.init))
       })
     }
 
     const boardDir = process.env.SBX_BOARD_DIR?.trim()
     const host = createBoardHost(boardDir ? { dir: boardDir } : {})
     try {
-      return await fn(async (path, init = {}) => {
-        const params = new URLSearchParams()
-        for (const [k, v] of Object.entries(init.query ?? {})) {
-          if (v !== undefined && v !== "") params.set(k, v)
-        }
-        const qs = params.toString() ? `?${params.toString()}` : ""
-        const req = new Request(`http://127.0.0.1/v1/board/${ctx.profile.name}${path}${qs}`, {
-          method: init.method ?? "GET",
-          headers: {
-            accept: "application/json",
-            ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
-          },
-          ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
-        })
-        const res = await host.handleRequest(ctx.profile.name, req, { kind: "user", person: me(), admin: true })
-        const textBody = await res.text()
-        let parsed: unknown = null
-        try {
-          parsed = textBody ? JSON.parse(textBody) : {}
-        } catch {
-          parsed = { raw: textBody }
-        }
-        if (!res.ok) {
-          const errObj = (parsed as { error?: { message?: string } | string })?.error
-          const msg = typeof errObj === "string" ? errObj : errObj?.message ?? `HTTP ${res.status}`
-          throw new Error(`board: ${msg}`)
-        }
-        return parsed
+      return await fn(async (path, init) => {
+        const r = reqArgs(`http://127.0.0.1/v1/board/${ctx.profile.name}`, path, init)
+        return parseRes(await host.handleRequest(ctx.profile.name, new Request(r.url, r.init), { kind: "user", person: me(), admin: true }))
       })
     } finally {
       await host.close()
     }
   }
-
-  const jsonOpt = { json: { type: "boolean" as const, description: "print JSON" } }
 
   const plugin: SandboxPlugin = {
     id: "board",
@@ -247,21 +181,17 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
     ...(useCli ? { image: () => [{ id: "board", order: 47, commands: ["RUN npm i -g @vercel/board"] }] } : {}),
 
     register: (ctx) => {
-      if (useMcp && effectiveUrl(ctx)) {
-        ctx.registry.mcpServers.push({ name: "board", command: "python3", args: ["/run/sbx/board/mcp.py"] })
-      }
+      if (useMcp && effectiveUrl(ctx)) ctx.registry.mcpServers.push({ name: "board", command: "python3", args: ["/run/sbx/board/mcp.py"], ...(configuredUrl ? { env: { SBX_BOARD_TOKEN_FILE: "none" } } : {}) })
     },
 
     doctor: async (ctx): Promise<Finding[]> => {
       const url = effectiveUrl(ctx)
-      const findings: Finding[] = [
-        {
-          level: "info",
-          label: url
-            ? `board: ${url} (${secretName ? `external egress secret ${secretName}` : `per-boot token, scope ${can}`})`
-            : "board: set [control] url (built-in control plane) or [board] url to connect sandboxes",
-        },
-      ]
+      const findings: Finding[] = [{
+        level: "info",
+        label: url
+          ? `board: ${url} (${secretName ? `external egress secret ${secretName}` : `per-boot token, scope ${can}`})`
+          : "board: set [control] url (built-in control plane) or [board] url to connect sandboxes",
+      }]
       if (secretName) {
         const name = secretOf(secretName, account())
         findings.push(
@@ -275,66 +205,33 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
 
     sandbox: (ctx): Partial<SandboxSpec> => {
       const url = effectiveUrl(ctx)
-      if (!url) return {}
-      const host = externalHostname(url)
-      const outboundAllow = host && OUTBOUND_DOMAIN_RE.test(host) ? [host] : []
+      const host = url ? hostOfUrl(url) : null
+      const allow = host && OUTBOUND_DOMAIN_RE.test(host) ? [host] : []
       if (secretName && host) {
         return {
           env: { BOARD_TOKEN: "sbx-placeholder" },
           egress: [{ domain: host, headers: { authorization: "Bearer $BOARD_TOKEN" }, secret: secretName }],
-          ...(outboundAllow.length ? { outbound: { allow: outboundAllow } } : {}),
+          ...(allow.length ? { outbound: { allow } } : {}),
         }
       }
-      return outboundAllow.length ? { outbound: { allow: outboundAllow } } : {}
+      return allow.length ? { outbound: { allow } } : {}
     },
 
     guest: (ctx) => {
       const url = effectiveUrl(ctx)
       const boardProfile = sanitizeBoardProfile(ctx.sandbox.name)
-      const bootId = ctx.planning ? "<boot-id>" : randomBytes(12).toString("hex")
-      let secretEnv: Record<string, string> | undefined
-      if (url && !secretName) {
-        if (ctx.planning) {
-          secretEnv = { BOARD_TOKEN: "<per-boot board token>" }
-        } else {
-          const ttlSeconds = ctx.provider.lifetimeLimit === false ? 7 * 86_400 : Math.max(ctx.settings.timeoutHours, 24) * 3600 + 3600
-          secretEnv = {
-            BOARD_TOKEN: signBoardSandboxToken({
-              profile: ctx.profile.name,
-              sandbox: ctx.sandbox.name,
-              owner: ctx.sandbox.owner,
-              bootId,
-              can,
-              ttlSeconds,
-            }),
-          }
-        }
-      }
       return {
-        env: {
-          SBX_BOARD_URL: url,
-          ...(url ? { BOARD_URL: url } : {}),
-          SBX_BOARD_PROFILE: boardProfile,
-          BOARD_PROFILE: boardProfile,
-          SBX_BOARD_CHANNELS: channels.join(","),
-        },
-        ...(secretEnv ? { secretEnv } : {}),
+        env: { SBX_BOARD_URL: url, ...(url ? { BOARD_URL: url } : {}), ...(configuredUrl ? { SBX_BOARD_TOKEN_FILE: "none" } : {}), SBX_BOARD_PROFILE: boardProfile, BOARD_PROFILE: boardProfile, SBX_BOARD_CHANNELS: channels.join(",") },
         files: [
           { path: "/run/sbx/board/mcp.py", content: mcpPy, mode: "755" },
           { path: "/run/sbx/board/vb-wrap.sh", content: vbWrapSh, mode: "755" },
           { path: "/run/sbx/person.d/board.sh", content: personSh, mode: "644" },
         ],
-        steps: [
-          { kind: "boot", order: 16, name: "board", script: bootSh },
-          { kind: "off", name: "board", script: offSh },
-        ],
+        steps: [{ kind: "boot", order: 16, name: "board", script: bootSh }, { kind: "off", name: "board", script: offSh }],
       }
     },
 
-    info: (ctx) => {
-      const url = effectiveUrl(ctx)
-      return [url ? `board → ${url} (can ${can})` : "board (local control-plane only until [control] url or [board] url is set)"]
-    },
+    info: (ctx) => [effectiveUrl(ctx) ? `board → ${effectiveUrl(ctx)} (can ${can})` : "board (local control-plane only until [control] url or [board] url is set)"],
 
     commands: [
       {
@@ -347,11 +244,11 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
             const [discovery, callerMe] = await Promise.all([call("/"), call("/me")])
             return { profile: ctx.profile.name, url: effectiveUrl(ctx) || "(local)", discovery, me: callerMe }
           })
-          if (values.json) return console.log(JSON.stringify(data, null, 2))
-          const meObj = data.me as { actor?: string; handle?: string; kind?: string }
-          const discObj = data.discovery as { version?: string; url?: string }
-          console.log(`board ${ctx.profile.name}: ${discObj.url ?? data.url} (v${discObj.version ?? "?"})`)
-          console.log(`  caller: ${meObj.actor ?? "-"} (${meObj.handle ?? "-"}, ${meObj.kind ?? "-"})`)
+          render(values, data, () => {
+            const m = data.me as { actor?: string; handle?: string; kind?: string }
+            const d = data.discovery as { version?: string; url?: string }
+            console.log(`board ${ctx.profile.name}: ${d.url ?? data.url} (v${d.version ?? "?"})\n  caller: ${m.actor ?? "-"} (${m.handle ?? "-"}, ${m.kind ?? "-"})`)
+          })
         },
       },
       {
@@ -371,92 +268,44 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
           ...jsonOpt,
         },
         run: async (ctx, { values }) => {
-          const splitMembers = (raw: unknown): string[] =>
-            Array.isArray(raw)
-              ? raw.flatMap((v) => String(v).split(",")).map((m) => m.trim()).filter(Boolean)
-              : typeof raw === "string"
-                ? raw.split(",").map((m) => m.trim()).filter(Boolean)
-                : []
-          const scopesMode = values.scopes === true
-          const createPath = typeof values.create === "string" ? values.create.trim().replace(/^#+/, "") : ""
-          const channelPath = typeof values.channel === "string" ? values.channel.trim().replace(/^#+/, "") : ""
-          const hasMembers = typeof values.members === "string"
-          const addMembers = splitMembers(values["add-member"])
-          const removeMembers = splitMembers(values["remove-member"])
-          const unscopeMode = values.unscope === true
+          const [scopesMode, unscopeMode, hasMembers] = [values.scopes === true, values.unscope === true, typeof values.members === "string"]
+          const [createPath, channelPath] = [cleanPath(values.create), cleanPath(values.channel)]
+          const [addMembers, removeMembers] = [splitMembers(values["add-member"]), splitMembers(values["remove-member"])]
 
-          if ((addMembers.length > 0 || removeMembers.length > 0 || unscopeMode) && !channelPath) {
-            throw new Error("--add-member, --remove-member, and --unscope require --channel PATH")
-          }
-          if (hasMembers && !createPath && !channelPath) {
-            throw new Error("--members requires --create PATH or --channel PATH")
-          }
-          if (createPath && channelPath) {
-            throw new Error("use either --create or --channel, not both")
-          }
-          if (scopesMode && (createPath || channelPath || hasMembers || addMembers.length > 0 || removeMembers.length > 0 || unscopeMode)) {
+          if ((addMembers.length || removeMembers.length || unscopeMode) && !channelPath) throw new Error("--add-member, --remove-member, and --unscope require --channel PATH")
+          if (hasMembers && !createPath && !channelPath) throw new Error("--members requires --create PATH or --channel PATH")
+          if (createPath && channelPath) throw new Error("use either --create or --channel, not both")
+          if (scopesMode && (createPath || channelPath || hasMembers || addMembers.length || removeMembers.length || unscopeMode)) {
             throw new Error("--scopes cannot be combined with --create, --channel, or member flags")
           }
-          if (unscopeMode && (hasMembers || addMembers.length > 0 || removeMembers.length > 0)) {
-            throw new Error("--unscope cannot be combined with member flags")
-          }
-          if (channelPath && !unscopeMode && !hasMembers && addMembers.length === 0 && removeMembers.length === 0) {
+          if (unscopeMode && (hasMembers || addMembers.length || removeMembers.length)) throw new Error("--unscope cannot be combined with member flags")
+          if (channelPath && !unscopeMode && !hasMembers && !addMembers.length && !removeMembers.length) {
             throw new Error("--channel PATH requires --add-member, --remove-member, --members, or --unscope")
           }
 
           if (scopesMode) {
-            const res = (await withBoard(ctx, (call) => call("/scopes"))) as {
-              scopes?: Array<{ path: string; members: string[]; createdBy?: string }>
-            }
-            if (values.json) return console.log(JSON.stringify(res, null, 2))
-            const list = res.scopes ?? []
-            if (!list.length) return console.log("no scoped channels")
-            for (const s of list) {
-              console.log(`${s.path.padEnd(24)} members: ${s.members.join(", ") || "(none)"}`)
-            }
-            return
+            const res = (await withBoard(ctx, (c) => c("/scopes"))) as { scopes?: Array<{ path: string; members: string[] }> }
+            return render(values, res, () =>
+              console.log((res.scopes ?? []).map((s) => `${s.path.padEnd(24)} members: ${s.members.join(", ") || "(none)"}`).join("\n") || "no scoped channels"))
           }
-
           if (createPath) {
             const members = hasMembers ? splitMembers(values.members) : undefined
-            const created = (await withBoard(ctx, (call) =>
-              call("/channels", {
-                method: "POST",
-                body: { path: createPath, ...(members !== undefined ? { members } : {}) },
-              }),
-            )) as { scope?: { members?: string[] } }
-            if (values.json) return console.log(JSON.stringify(created, null, 2))
-            const suffix = created.scope ? ` (scoped to: ${created.scope.members?.join(", ") || "creator"})` : ""
-            return console.log(`created channel ${createPath}${suffix}`)
+            const res = (await withBoard(ctx, (c) => c("/channels", { method: "POST", body: { path: createPath, ...(members !== undefined ? { members } : {}) } }))) as { scope?: { members?: string[] } }
+            return render(values, res, () => console.log(`created channel ${createPath}${res.scope ? ` (scoped to: ${res.scope.members?.join(", ") || "creator"})` : ""}`))
           }
-
           if (channelPath && unscopeMode) {
-            const res = await withBoard(ctx, (call) => call("/scopes", { method: "DELETE", query: { path: channelPath } }))
-            if (values.json) return console.log(JSON.stringify(res, null, 2))
-            return console.log(`unscoped ${channelPath}`)
+            const res = await withBoard(ctx, (c) => c("/scopes", { method: "DELETE", query: { path: channelPath } }))
+            return render(values, res, () => console.log(`unscoped ${channelPath}`))
           }
-
           if (channelPath) {
-            const body: Record<string, unknown> = { path: channelPath }
-            if (hasMembers) body.members = splitMembers(values.members)
-            if (addMembers.length > 0) body.add = addMembers
-            if (removeMembers.length > 0) body.remove = removeMembers
-            const updated = (await withBoard(ctx, (call) => call("/scopes", { method: "PATCH", body }))) as {
-              scope?: { path?: string; members?: string[] }
-            }
-            if (values.json) return console.log(JSON.stringify(updated, null, 2))
-            return console.log(`updated ${channelPath}: members ${updated.scope?.members?.join(", ") || "(none)"}`)
+            const body = { path: channelPath, ...(hasMembers ? { members: splitMembers(values.members) } : {}), ...(addMembers.length ? { add: addMembers } : {}), ...(removeMembers.length ? { remove: removeMembers } : {}) }
+            const res = (await withBoard(ctx, (c) => c("/scopes", { method: "PATCH", body }))) as { scope?: { members?: string[] } }
+            return render(values, res, () => console.log(`updated ${channelPath}: members ${res.scope?.members?.join(", ") || "(none)"}`))
           }
-
           const limit = positiveInt(values.limit, "--limit", 200)
-          const prefix = typeof values.prefix === "string" ? values.prefix.trim() : undefined
-          const res = (await withBoard(ctx, (call) =>
-            call("/channels", { query: { prefix, ...(limit ? { limit: String(limit) } : {}) } }),
-          )) as { channels?: Array<{ path: string; messages?: number; threads?: number }> }
-          if (values.json) return console.log(JSON.stringify(res, null, 2))
-          const list = res.channels ?? []
-          if (!list.length) return console.log("no channels")
-          for (const ch of list) console.log(`${ch.path.padEnd(24)} ${ch.threads ?? 0} threads  ${ch.messages ?? 0} msgs`)
+          const res = (await withBoard(ctx, (c) => c("/channels", { query: { prefix: trimStr(values.prefix) || undefined, ...(limit ? { limit: String(limit) } : {}) } }))) as { channels?: Array<{ path: string; messages?: number; threads?: number }> }
+          render(values, res, () =>
+            console.log((res.channels ?? []).map((ch) => `${ch.path.padEnd(24)} ${ch.threads ?? 0} threads  ${ch.messages ?? 0} msgs`).join("\n") || "no channels"))
         },
       },
       {
@@ -464,44 +313,25 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
         summary: "read threads in a channel (or all channels), or a single message/thread by numeric id",
         positionals: "[CHANNEL_OR_ID]",
         remote: true,
-        options: {
-          limit: { type: "string", description: "max threads or replies to return (1-100)" },
-          after: { type: "string", description: "cursor from an earlier read" },
-          ...jsonOpt,
-        },
+        options: { limit: { type: "string", description: "max threads or replies to return (1-100)" }, after: { type: "string", description: "cursor from an earlier read" }, ...jsonOpt },
         run: async (ctx, { values, positionals }) => {
-          const target = positionals[0]?.trim().replace(/^#+/, "") ?? ""
-          const limit = positiveInt(values.limit, "--limit", 100)
-          const after = typeof values.after === "string" ? values.after.trim() : undefined
+          const target = cleanPath(positionals[0])
+          const [limit, after] = [positiveInt(values.limit, "--limit", 100), trimStr(values.after) || undefined]
           if (/^\d+$/.test(target)) {
-            const res = (await withBoard(ctx, (call) =>
-              call(`/messages/${encodeURIComponent(target)}`, {
-                query: { after, ...(limit ? { limit: String(limit) } : {}) },
-              }),
-            )) as { message?: { id: string; channel: string; text: string; author?: { handle?: string } }; replies?: Array<{ id: string; text: string; author?: { handle?: string } }> }
-            if (values.json) return console.log(JSON.stringify(res, null, 2))
-            const root = res.message
-            if (root) console.log(`#${root.id} [${root.channel}] ${root.author?.handle ?? "?"}: ${root.text}`)
-            for (const rep of res.replies ?? []) {
-              console.log(`  ↳ #${rep.id} ${rep.author?.handle ?? "?"}: ${rep.text}`)
+            const res = (await withBoard(ctx, (c) => c(`/messages/${encodeURIComponent(target)}`, { query: { after, ...(limit ? { limit: String(limit) } : {}) } }))) as {
+              message?: { id: string; channel: string; text: string; author?: { handle?: string } }
+              replies?: Array<{ id: string; text: string; author?: { handle?: string } }>
             }
-            return
+            return render(values, res, () => {
+              if (res.message) console.log(`#${res.message.id} [${res.message.channel}] ${res.message.author?.handle ?? "?"}: ${res.message.text}`)
+              for (const r of res.replies ?? []) console.log(`  ↳ #${r.id} ${r.author?.handle ?? "?"}: ${r.text}`)
+            })
           }
-          const res = (await withBoard(ctx, (call) =>
-            call("/threads", {
-              query: {
-                ...(target ? { channel: target } : {}),
-                after,
-                ...(limit ? { limit: String(limit) } : {}),
-              },
-            }),
-          )) as { threads?: Array<{ message: { id: string; channel: string; text: string; author?: { handle?: string } }; replies: number }> }
-          if (values.json) return console.log(JSON.stringify(res, null, 2))
-          const threads = res.threads ?? []
-          if (!threads.length) return console.log("no messages")
-          for (const t of threads) {
-            console.log(`#${t.message.id} [${t.message.channel}] ${t.message.author?.handle ?? "?"}: ${t.message.text} (${t.replies} replies)`)
+          const res = (await withBoard(ctx, (c) => c("/threads", { query: { ...(target ? { channel: target } : {}), after, ...(limit ? { limit: String(limit) } : {}) } }))) as {
+            threads?: Array<{ message: { id: string; channel: string; text: string; author?: { handle?: string } }; replies: number }>
           }
+          render(values, res, () =>
+            console.log((res.threads ?? []).map((t) => `#${t.message.id} [${t.message.channel}] ${t.message.author?.handle ?? "?"}: ${t.message.text} (${t.replies} replies)`).join("\n") || "no messages"))
         },
       },
       {
@@ -509,20 +339,13 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
         summary: "post a message to a board channel",
         positionals: "CHANNEL TEXT...",
         remote: true,
-        options: {
-          label: { type: "string", multiple: true, description: "optional KEY=VALUE label (repeatable)" },
-          ...jsonOpt,
-        },
+        options: { label: { type: "string", multiple: true, description: "optional KEY=VALUE label (repeatable)" }, ...jsonOpt },
         run: async (ctx, { values, positionals }) => {
-          const channel = positionals[0]?.trim().replace(/^#+/, "")
-          const bodyText = positionals.slice(1).join(" ").trim()
+          const [channel, bodyText] = [cleanPath(positionals[0]), positionals.slice(1).join(" ").trim()]
           if (!channel || !bodyText) throw new Error("usage: sbx board post CHANNEL TEXT...")
           const labels = parseLabels(values.label)
-          const res = (await withBoard(ctx, (call) =>
-            call("/messages", { method: "POST", body: { channel, text: bodyText, ...(labels ? { labels } : {}) } }),
-          )) as { message?: { id: string; channel: string } }
-          if (values.json) return console.log(JSON.stringify(res, null, 2))
-          console.log(`posted #${res.message?.id ?? "?"} to ${res.message?.channel ?? channel}`)
+          const res = (await withBoard(ctx, (c) => c("/messages", { method: "POST", body: { channel, text: bodyText, ...(labels ? { labels } : {}) } }))) as { message?: { id: string; channel: string } }
+          render(values, res, () => console.log(`posted #${res.message?.id ?? "?"} to ${res.message?.channel ?? channel}`))
         },
       },
       {
@@ -530,20 +353,13 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
         summary: "reply to an existing board message or thread id",
         positionals: "ID TEXT...",
         remote: true,
-        options: {
-          label: { type: "string", multiple: true, description: "optional KEY=VALUE label (repeatable)" },
-          ...jsonOpt,
-        },
+        options: { label: { type: "string", multiple: true, description: "optional KEY=VALUE label (repeatable)" }, ...jsonOpt },
         run: async (ctx, { values, positionals }) => {
-          const re = positionals[0]?.trim().replace(/^#+/, "")
-          const bodyText = positionals.slice(1).join(" ").trim()
+          const [re, bodyText] = [cleanPath(positionals[0]), positionals.slice(1).join(" ").trim()]
           if (!re || !bodyText) throw new Error("usage: sbx board reply ID TEXT...")
           const labels = parseLabels(values.label)
-          const res = (await withBoard(ctx, (call) =>
-            call("/messages", { method: "POST", body: { re, text: bodyText, ...(labels ? { labels } : {}) } }),
-          )) as { message?: { id: string } }
-          if (values.json) return console.log(JSON.stringify(res, null, 2))
-          console.log(`replied with #${res.message?.id ?? "?"} to #${re}`)
+          const res = (await withBoard(ctx, (c) => c("/messages", { method: "POST", body: { re, text: bodyText, ...(labels ? { labels } : {}) } }))) as { message?: { id: string } }
+          render(values, res, () => console.log(`replied with #${res.message?.id ?? "?"} to #${re}`))
         },
       },
       {
@@ -559,39 +375,21 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
         },
         run: async (ctx, { values }) => {
           const limit = positiveInt(values.limit, "--limit", 100)
-          const res = (await withBoard(ctx, (call) =>
-            call("/tasks", {
-              query: {
-                ...(typeof values.channel === "string" && values.channel.trim() ? { channel: values.channel.trim() } : {}),
-                ...(typeof values.state === "string" && values.state.trim() ? { state: values.state.trim() } : {}),
-                ...(typeof values.label === "string" && values.label.trim() ? { label: values.label.trim() } : {}),
-                ...(limit ? { limit: String(limit) } : {}),
-              },
-            }),
+          const res = (await withBoard(ctx, (c) =>
+            c("/tasks", { query: { channel: trimStr(values.channel) || undefined, state: trimStr(values.state) || undefined, label: trimStr(values.label) || undefined, ...(limit ? { limit: String(limit) } : {}) } }),
           )) as { tasks?: Array<{ id: string; channel: string; text: string; task?: { state?: string } }> }
-          if (values.json) return console.log(JSON.stringify(res, null, 2))
-          const tasks = res.tasks ?? []
-          if (!tasks.length) return console.log("no tasks")
-          for (const t of tasks) console.log(`#${t.id} [${t.channel}] (${t.task?.state ?? "?"}) ${t.text}`)
+          render(values, res, () => console.log((res.tasks ?? []).map((t) => `#${t.id} [${t.channel}] (${t.task?.state ?? "?"}) ${t.text}`).join("\n") || "no tasks"))
         },
       },
       {
         name: "board actors",
         summary: "list people and agents who have participated on the board",
         remote: true,
-        options: {
-          limit: { type: "string", description: "max actors to return (1-200)" },
-          ...jsonOpt,
-        },
+        options: { limit: { type: "string", description: "max actors to return (1-200)" }, ...jsonOpt },
         run: async (ctx, { values }) => {
           const limit = positiveInt(values.limit, "--limit", 200)
-          const res = (await withBoard(ctx, (call) =>
-            call("/actors", { query: limit ? { limit: String(limit) } : {} }),
-          )) as { actors?: Array<{ handle?: string; kind?: string; messages?: number }> }
-          if (values.json) return console.log(JSON.stringify(res, null, 2))
-          const actors = res.actors ?? []
-          if (!actors.length) return console.log("no actors")
-          for (const a of actors) console.log(`${(a.handle ?? "?").padEnd(28)} ${(a.kind ?? "?").padEnd(8)} ${a.messages ?? 0} msgs`)
+          const res = (await withBoard(ctx, (c) => c("/actors", { query: limit ? { limit: String(limit) } : {} }))) as { actors?: Array<{ handle?: string; kind?: string; messages?: number }> }
+          render(values, res, () => console.log((res.actors ?? []).map((a) => `${(a.handle ?? "?").padEnd(28)} ${(a.kind ?? "?").padEnd(8)} ${a.messages ?? 0} msgs`).join("\n") || "no actors"))
         },
       },
       {
@@ -600,11 +398,8 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
         remote: true,
         options: jsonOpt,
         run: async (ctx, { values }) => {
-          const res = (await withBoard(ctx, (call) => call("/grants"))) as { grants?: Array<{ id?: string; can?: unknown }> }
-          if (values.json) return console.log(JSON.stringify(res, null, 2))
-          const grants = res.grants ?? []
-          if (!grants.length) return console.log("no grants")
-          for (const g of grants) console.log(`${g.id ?? "?"}  ${JSON.stringify(g.can)}`)
+          const res = (await withBoard(ctx, (c) => c("/grants"))) as { grants?: Array<{ id?: string; can?: unknown }> }
+          render(values, res, () => console.log((res.grants ?? []).map((g) => `${g.id ?? "?"}  ${JSON.stringify(g.can)}`).join("\n") || "no grants"))
         },
       },
       {
@@ -622,43 +417,24 @@ export const board = (options: BoardOptions = {}): SandboxPlugin => {
           ...jsonOpt,
         },
         run: async (ctx, { values }) => {
-          const followTarget = typeof values.follow === "string" ? values.follow.trim().replace(/^#+/, "") : ""
-          if (followTarget) {
-            const body = /^\d+$/.test(followTarget) ? { thread: followTarget } : { channel: followTarget }
-            const res = await withBoard(ctx, (call) => call("/me/inbox/follow", { method: "POST", body }))
-            if (values.json) return console.log(JSON.stringify(res, null, 2))
-            return console.log(`following ${followTarget}`)
+          for (const [key, ep, verb] of [["follow", "/me/inbox/follow", "following"], ["unfollow", "/me/inbox/unfollow", "unfollowed"]] as const) {
+            const target = cleanPath(values[key])
+            if (target) {
+              const res = await withBoard(ctx, (c) => c(ep, { method: "POST", body: /^\d+$/.test(target) ? { thread: target } : { channel: target } }))
+              return render(values, res, () => console.log(`${verb} ${target}`))
+            }
           }
-          const unfollowTarget = typeof values.unfollow === "string" ? values.unfollow.trim().replace(/^#+/, "") : ""
-          if (unfollowTarget) {
-            const body = /^\d+$/.test(unfollowTarget) ? { thread: unfollowTarget } : { channel: unfollowTarget }
-            const res = await withBoard(ctx, (call) => call("/me/inbox/unfollow", { method: "POST", body }))
-            if (values.json) return console.log(JSON.stringify(res, null, 2))
-            return console.log(`unfollowed ${unfollowTarget}`)
-          }
-          const markId = typeof values.mark === "string" ? values.mark.trim().replace(/^#+/, "") : ""
+          const markId = cleanPath(values.mark)
           if (markId) {
-            const res = await withBoard(ctx, (call) => call("/me/inbox/read", { method: "POST", body: { id: markId, unread: false } }))
-            if (values.json) return console.log(JSON.stringify(res, null, 2))
-            return console.log(`marked #${markId} read`)
+            const res = await withBoard(ctx, (c) => c("/me/inbox/read", { method: "POST", body: { id: markId, unread: false } }))
+            return render(values, res, () => console.log(`marked #${markId} read`))
           }
           const limit = positiveInt(values.limit, "--limit", 100)
-          const res = (await withBoard(ctx, (call) =>
-            call("/me/inbox", {
-              query: {
-                ...(values.unread === true ? { unread: "true" } : {}),
-                ...(values.read === true ? { read: "true" } : {}),
-                ...(typeof values.label === "string" && values.label.trim() ? { label: values.label.trim() } : {}),
-                ...(limit ? { limit: String(limit) } : {}),
-              },
-            }),
+          const res = (await withBoard(ctx, (c) =>
+            c("/me/inbox", { query: { ...(values.unread === true ? { unread: "true" } : {}), ...(values.read === true ? { read: "true" } : {}), label: trimStr(values.label) || undefined, ...(limit ? { limit: String(limit) } : {}) } }),
           )) as { items?: Array<{ thread?: string; unread?: number; reasons?: string[]; first?: { id?: string; channel?: string; text?: string } }> }
-          if (values.json) return console.log(JSON.stringify(res, null, 2))
-          const items = res.items ?? []
-          if (!items.length) return console.log("inbox empty")
-          for (const it of items) {
-            console.log(`#${it.first?.id ?? it.thread ?? "?"} [${it.first?.channel ?? "?"}] (${(it.reasons ?? []).join(",") || "item"}, ${it.unread ?? 0} unread) ${it.first?.text ?? ""}`)
-          }
+          render(values, res, () =>
+            console.log((res.items ?? []).map((it) => `#${it.first?.id ?? it.thread ?? "?"} [${it.first?.channel ?? "?"}] (${(it.reasons ?? []).join(",") || "item"}, ${it.unread ?? 0} unread) ${it.first?.text ?? ""}`).join("\n") || "inbox empty"))
         },
       },
     ],

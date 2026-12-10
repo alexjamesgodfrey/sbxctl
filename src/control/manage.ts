@@ -11,6 +11,7 @@
 import { readFileSync } from "node:fs"
 import { parse, stringify } from "smol-toml"
 import { personOf } from "../core/auth.ts"
+import { lockedProblems } from "../core/check.ts"
 import type { Root } from "../core/config.ts"
 import { PROFILE_RE } from "../core/config.ts"
 import { say } from "../core/host.ts"
@@ -34,7 +35,7 @@ import {
   type TeamMember,
 } from "../core/stored-profiles.ts"
 import { teamKey, withTeamValue } from "../core/team-settings.ts"
-import { catalogStateOf, profileWithTeam, todaysName } from "../core/toml.ts"
+import { catalogStateOf, checkedLocked, isLocked, mergeLocked, profileWithTeam, todaysName } from "../core/toml.ts"
 
 const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2))
 const isTable = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
@@ -107,11 +108,20 @@ const catalogOf = (root: Root): StateProvider => {
 /** The file's own profile, as it is in the file itself (not one made here). */
 const ownFile = (root: Root): Record<string, any> => parse(readFileSync(root.path, "utf8")) as Record<string, any>
 
+const defaultsLockedOf = (root: Root): string[] =>
+  checkedLocked((message) => {
+    throw fail(message)
+  }, root.toml?.defaults?.locked)
+
 /** Why these sections are no profile: an unknown setting, or one that does not resolve. Says nothing when they are one. */
 const checkSections = (root: Root, name: string, sections: ProfileSections) => {
   for (const setting of settingsIn(sections)) {
     const [section, key] = setting.includes(".") ? [setting.slice(0, setting.indexOf(".")), setting.slice(setting.indexOf(".") + 1)] : ["", setting]
     if (!isSetting(section, key)) throw fail(`there is no setting ${setting}: \`sbx profile settings NAME\` lists them (\`sbx skill show config\` says what each does)`)
+  }
+  if (sections.locked !== undefined) {
+    const problems = lockedProblems(sections.locked, `profiles.${name}`)
+    if (problems.length) throw fail(problems[0]!.message)
   }
   try {
     profileWithTeam({ ...root.toml, profiles: { ...(root.toml?.profiles ?? {}), [name]: sections } }, name, {}, root.path)
@@ -150,7 +160,8 @@ export const addServed = async (root: Root, given: AddGiven): Promise<number> =>
     sections.provider = given.provider
   }
   if (given.repo !== undefined) sections = withTeamValue(sections, "sandbox.repo", given.repo)
-  const refused = sectionsRefusal(sections, who.admin)
+  const defaultsLocked = defaultsLockedOf(root)
+  const refused = sectionsRefusal(sections, who.admin, (setting) => isLocked(setting, defaultsLocked))
   if (refused) throw fail(`${name} was not made: ${refused}`)
   checkSections(root, name, sections)
   const at = new Date().toISOString()
@@ -196,11 +207,24 @@ export const isStoredSet = (root: Root, name: string): boolean => (root.toml?.pr
 /** `profile set` and `unset` of a profile made here, by its maker or an admin: the profile itself changes. */
 export const setStoredServed = async (root: Root, name: string, key: string, value: unknown, json: boolean): Promise<number> => {
   const state = catalogOf(root)
-  const stored = await madeHere(root, state, name, "changes")
   const who = asker()
-  const why = storedRefusal(key, who.admin)
+  const existing = await readStoredProfile(state, name)
+  const effectiveLocked = existing
+    ? checkedLocked((message) => {
+        throw fail(message)
+      }, mergeLocked(root.toml?.defaults?.locked, existing.sections.locked))
+    : defaultsLockedOf(root)
+  if (existing && !who.admin && existing.by !== who.person && isLocked(key, effectiveLocked)) {
+    throw fail(`${key} is locked in ${name}'s config: personal settings may not overwrite it`)
+  }
+  const stored = await madeHere(root, state, name, "changes")
+  const why = storedRefusal(key, who.admin, (setting) => isLocked(setting, effectiveLocked))
   if (why) throw fail(`${key} was not changed: ${why}`)
   if (value !== undefined && !SETTABLE.includes(key) && !/^repo\.[\w.-]+$/.test(key) && !(key in PROFILE_KEYS)) throw fail(`there is no setting ${key}: \`sbx profile settings ${name}\` lists them`)
+  if (key === "locked" && value !== undefined) {
+    const problems = lockedProblems(value, `profiles.${name}`)
+    if (problems.length) throw fail(problems[0]!.message)
+  }
   const before = key.includes(".") ? (stored.sections[key.split(".")[0]!] as Record<string, unknown> | undefined)?.[key.slice(key.indexOf(".") + 1)] : stored.sections[key]
   if (JSON.stringify(before) === JSON.stringify(value)) {
     say(`${key} of ${name} was already ${value === undefined ? "unset" : stringify({ v: value }).replace(/^v = /, "").trim()}`)

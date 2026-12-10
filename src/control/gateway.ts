@@ -1,0 +1,623 @@
+/**
+ * The gateway ([gateway]): a control plane serves its sandboxes' published ports in the browser,
+ * at https://<sandbox>.<domain> (a sandbox's first port) and https://<sandbox>--<port>.<domain>
+ * (the others), to whoever signs in there and may use the sandbox's profile. Nothing has to run
+ * on the person's machine, so a phone or a teammate's browser opens a dev server as it is.
+ *
+ *   https://<domain>/v1/auth/start      the sign-in, at the profile's issuer (authorization code
+ *                                       with PKCE, for the gateway's own public client)
+ *   https://<domain>/v1/auth/callback   back from the issuer: who signed in, and whether the profile
+ *                                       lets them in; then on to the sandbox with a one-time code
+ *   https://<sandbox>.<domain>/__sbx/…  the gateway's own: signed-in, enter, sign-out
+ *   https://<sandbox>.<domain>/…        everything else is the app's, through the provider's way
+ *                                       in to the port (a connect token)
+ *
+ * The app is shown the request as if it were opened on the sandbox's own loopback, as a port
+ * forward does: Host and Origin are http://127.0.0.1:<port>, and a redirect to there is sent back
+ * as one to the gateway. The gateway's own cookies never reach it. Every sandbox host is the same
+ * site as the others, so a request that says it comes from any origin but its own is refused: a
+ * page in one sandbox can't drive another.
+ *
+ * A sandbox that is asleep is woken by the first person who opens it, as the doorman does.
+ */
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto"
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { dirname } from "node:path"
+import type { ServerWebSocket } from "bun"
+import { discover } from "../auth/oidc.ts"
+import type { Identity } from "../core/auth.ts"
+import type { Gateway, ProfileConfig } from "../core/config.ts"
+import { publishedPorts, type PublishedPort } from "../core/plugin.ts"
+import type { Sandbox } from "../core/state.ts"
+import { gatewayPort } from "../plugins/gateway/index.ts"
+
+/** The gateway's own path prefix on a sandbox host. */
+export const OWN = "/__sbx/"
+export const SESSION_COOKIE = "__Host-sbx-session"
+export const ENTERED_COOKIE = "__Host-sbx-entered"
+export const SIGN_IN_COOKIE = "__Host-sbx-signin"
+export const CALLBACK_PATH = "/v1/auth/callback"
+export const START_PATH = "/v1/auth/start"
+const SESSION_SECONDS = 12 * 3600
+const SIGN_IN_SECONDS = 600
+const HANDOFF_MS = 60_000
+const LOOK_MS = 15_000
+const WAY_IN_MS = 20 * 60_000
+const ENTER_SECONDS = 120
+
+// ---------------------------------------------------------------- what can be said without a network
+
+/** A request's host, without a port, in lower case. */
+export const hostOf = (request: Request): string => (request.headers.get("host") ?? new URL(request.url).host).toLowerCase().replace(/:\d+$/, "").replace(/\.$/, "")
+
+/** What a host under a domain names: the control plane itself, or a sandbox and (maybe) a port. */
+export const hostTarget = (host: string, domain: string): { readonly control: true } | { readonly label: string } | null => {
+  if (host === domain) return { control: true }
+  if (!host.endsWith(`.${domain}`)) return null
+  const label = host.slice(0, -domain.length - 1)
+  return /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(label) ? { label } : null
+}
+
+/** The sandbox and port a host label may mean: the whole label as a sandbox (its first port), or
+ * `<sandbox>--<port>`. A sandbox whose name has `--` in it is found by its whole name first. */
+export const labelCandidates = (label: string): ReadonlyArray<{ readonly sandbox: string; readonly port?: string }> => {
+  const found: Array<{ sandbox: string; port?: string }> = [{ sandbox: label }]
+  const at = label.lastIndexOf("--")
+  if (at > 0 && at < label.length - 2) found.push({ sandbox: label.slice(0, at), port: label.slice(at + 2) })
+  return found
+}
+
+/** The host a sandbox's port is served at. */
+export const portHost = (sandbox: string, port: PublishedPort, ports: ReadonlyArray<PublishedPort>, domain: string): string =>
+  ports[0]?.name === port.name ? `${sandbox}.${domain}` : `${sandbox}--${port.name}.${domain}`
+
+/** The gateway's address of each of a sandbox's published ports. */
+export const gatewayUrls = (gateway: Pick<Gateway, "domain">, sandbox: string, ports: ReadonlyArray<PublishedPort>): Array<{ name: string; url: string }> =>
+  ports.map((port) => ({ name: port.name, url: `https://${portHost(sandbox, port, ports, gateway.domain)}` }))
+
+/** Where a sign-in may send a browser on to: a sandbox host under the domain, nowhere else. */
+export const safeTo = (to: string | null, domain: string): URL | null => {
+  if (!to) return null
+  let url: URL
+  try {
+    url = new URL(to)
+  } catch {
+    return null
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return null
+  const target = hostTarget(url.hostname.toLowerCase(), domain)
+  return target && "label" in target ? url : null
+}
+
+const b64 = (data: Buffer | string) => Buffer.from(data).toString("base64url")
+
+/** A value signed with the gateway's key: what a cookie carries. */
+export const sign = (key: Buffer, value: unknown): string => {
+  const body = b64(JSON.stringify(value))
+  return `${body}.${b64(createHmac("sha256", key).update(body).digest())}`
+}
+
+/** What `sign` made, when it was made with this key; else null. */
+export const unsign = <A>(key: Buffer, signed: string | undefined | null): A | null => {
+  if (!signed) return null
+  const [body, mac] = signed.split(".")
+  if (!body || !mac) return null
+  const wanted = createHmac("sha256", key).update(body).digest()
+  const given = Buffer.from(mac, "base64url")
+  if (given.length !== wanted.length || !timingSafeEqual(given, wanted)) return null
+  try {
+    return JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as A
+  } catch {
+    return null
+  }
+}
+
+/** A person signed in to one sandbox host, until `x` (epoch seconds). */
+export interface Session {
+  readonly p: string
+  readonly e?: string
+  readonly a: boolean
+  readonly h: string
+  readonly x: number
+}
+
+export const sessionOf = (key: Buffer, cookie: string | undefined, host: string, now: number): Session | null => {
+  const session = unsign<Session>(key, cookie)
+  return session && session.h === host && typeof session.x === "number" && session.x > now && typeof session.p === "string" ? session : null
+}
+
+/** A request's cookies, by name. */
+export const cookies = (header: string | null): Map<string, string> => {
+  const found = new Map<string, string>()
+  for (const part of (header ?? "").split(";")) {
+    const at = part.indexOf("=")
+    if (at < 1) continue
+    found.set(part.slice(0, at).trim(), part.slice(at + 1).trim())
+  }
+  return found
+}
+
+/** A cookie of the gateway's: on the host that sets it only, never read by the page. */
+export const setCookie = (name: string, value: string, maxAge: number) => `${name}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`
+
+/** Headers no proxy passes on, and ones only the gateway may set. */
+const DROPPED = new Set(["host", "authorization", "connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "proxy-connection", "forwarded", "via", "x-verified-user-data", "content-length"])
+const dropped = (name: string) => DROPPED.has(name) || name.startsWith("x-forwarded-") || name.startsWith("cloudfront-") || name.startsWith("x-amz-cf-") || name.startsWith("sec-websocket-")
+
+/**
+ * What the app is sent, from what the browser sent: as if opened on the sandbox's loopback.
+ * `refused` when the request says it comes from another origin than its own.
+ */
+export const upstreamHeaders = (incoming: Headers, own: string, appPort: number): Headers | { readonly refused: string } => {
+  const loopback = `http://127.0.0.1:${appPort}`
+  const origin = incoming.get("origin")
+  if (origin !== null && origin !== own) return { refused: `a request from ${origin} may not reach ${own}` }
+  const out = new Headers()
+  incoming.forEach((value, name) => {
+    const lower = name.toLowerCase()
+    if (dropped(lower) || lower === "cookie" || lower === "origin" || lower === "referer") return
+    out.append(name, value)
+  })
+  out.set("host", `127.0.0.1:${appPort}`)
+  if (origin !== null) out.set("origin", loopback)
+  const referer = incoming.get("referer")
+  if (referer) out.set("referer", referer === own || referer.startsWith(`${own}/`) ? loopback + referer.slice(own.length) : referer)
+  const kept = [...cookies(incoming.get("cookie"))].filter(([name]) => !name.startsWith("__Host-sbx-"))
+  if (kept.length) out.set("cookie", kept.map(([name, value]) => `${name}=${value}`).join("; "))
+  return out
+}
+
+/** Where a redirect of the app's points, on the gateway: one to its own loopback address is to the gateway. */
+export const rewriteLocation = (location: string, own: string, ports: ReadonlyArray<number>): string => {
+  for (const port of ports) {
+    for (const base of [`http://127.0.0.1:${port}`, `http://localhost:${port}`]) {
+      if (location === base || location.startsWith(`${base}/`) || location.startsWith(`${base}?`) || location.startsWith(`${base}#`)) return own + location.slice(base.length)
+    }
+  }
+  return location
+}
+
+/** What the browser is sent of the app's answer. */
+export const downstreamHeaders = (upstream: Headers, own: string, ports: ReadonlyArray<number>): Headers => {
+  const out = new Headers()
+  upstream.forEach((value, name) => {
+    const lower = name.toLowerCase()
+    if (lower === "connection" || lower === "keep-alive" || lower === "transfer-encoding" || lower === "set-cookie") return
+    out.append(name, lower === "location" ? rewriteLocation(value, own, ports) : value)
+  })
+  // Host-only: a Domain would reach every sandbox under the domain, and the sites beside it.
+  for (const cookie of upstream.getSetCookie?.() ?? []) out.append("set-cookie", cookie.replace(/;\s*domain=[^;]*/gi, ""))
+  return out
+}
+
+/** The address an `enter` command printed last, as a path on the gateway: path, query and fragment. */
+export const enteredPath = (output: string): string | null => {
+  const found = output.match(/https?:\/\/[^\s"'<>`]+/g)
+  if (!found?.length) return null
+  try {
+    const url = new URL(found[found.length - 1]!)
+    return `${url.pathname}${url.search}${url.hash}`
+  } catch {
+    return null
+  }
+}
+
+const escape = (text: string) => text.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!)
+export const page = (title: string, body: string, status = 200, refreshSeconds?: number, headers: Record<string, string> = {}) =>
+  new Response(
+    `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${refreshSeconds ? `<meta http-equiv="refresh" content="${refreshSeconds}">` : ""}<title>${escape(title)}</title>` +
+      `<body style="font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 15vh auto; padding: 0 1rem"><h1 style="font-size: 1.25rem">${escape(title)}</h1>${body}</body>`,
+    { status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...headers } },
+  )
+const wantsPage = (request: Request) => request.method === "GET" && (request.headers.get("accept") ?? "").includes("text/html") && request.headers.get("upgrade")?.toLowerCase() !== "websocket"
+const plain = (text: string, status: number) => new Response(`${text}\n`, { status, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } })
+
+/** The gateway's key: made once, kept where only this machine's account reads it. */
+export const gatewayKey = (path: string): Buffer => {
+  if (existsSync(path)) {
+    const kept = Buffer.from(readFileSync(path, "utf8").trim(), "base64url")
+    if (kept.length >= 32) return kept
+  }
+  mkdirSync(dirname(path), { recursive: true })
+  const made = randomBytes(32)
+  writeFileSync(path, `${made.toString("base64url")}\n`, { mode: 0o600 })
+  chmodSync(path, 0o600)
+  return made
+}
+
+const pkceChallenge = (verifier: string) => createHash("sha256").update(verifier).digest("base64url")
+
+// ---------------------------------------------------------------- the gateway
+
+/** A way in to one port of a running instance: where, and the token it takes. */
+export interface WayIn {
+  readonly url: string
+  readonly token: string
+  readonly header?: string
+  /** Ends what keeps it open, for one that this process holds (a port-forward). */
+  readonly close?: () => void
+}
+
+export interface GatewayDeps {
+  /** The profiles this control plane serves that have a gateway, as the team's settings make them. */
+  readonly profiles: () => Promise<ReadonlyArray<ProfileConfig>>
+  /** A profile's sandboxes, as the control plane's own sbx knows them. */
+  readonly sandboxes: (profile: ProfileConfig) => Promise<ReadonlyArray<Sandbox>>
+  /** An sbx command in the profile, run as the person: what it printed. */
+  readonly runAs: (profile: ProfileConfig, identity: Identity, argv: ReadonlyArray<string>) => Promise<{ readonly exit: number; readonly stdout: string; readonly stderr: string }>
+  /** A way in to a port of a running instance, for the person. */
+  readonly wayIn: (profile: ProfileConfig, identity: Identity, request: { readonly provider?: string; readonly instance: string; readonly port: number }) => Promise<WayIn>
+  /** Where the key that signs the gateway's cookies is kept. */
+  readonly keyPath: string
+  readonly say: (line: string) => void
+  /** Stand-ins (tests). */
+  readonly fetch?: (url: string, init?: RequestInit) => Promise<Response>
+  readonly now?: () => number
+}
+
+/** What a WebSocket the gateway carries keeps. */
+export interface GatewaySocket {
+  readonly gateway: true
+  readonly upstream: WebSocket
+  pending?: Array<string | ArrayBuffer>
+}
+
+interface Target {
+  readonly profile: ProfileConfig
+  readonly gateway: Gateway
+  readonly sandbox: Sandbox
+  readonly port: PublishedPort
+}
+
+export const gateway = (deps: GatewayDeps) => {
+  const get = deps.fetch ?? fetch
+  const nowSeconds = () => (deps.now ? deps.now() : Date.now()) / 1000
+  let key: Buffer | undefined
+  const keyOf = () => (key ??= gatewayKey(deps.keyPath))
+
+  // What was read of the profiles and their sandboxes: for a moment, not for each request.
+  let domains: ReadonlyArray<string> = []
+  let profilesSeen: { at: number; list: Promise<ReadonlyArray<ProfileConfig>> } | undefined
+  const profiles = () => {
+    if (!profilesSeen || Date.now() - profilesSeen.at > LOOK_MS) {
+      const list = deps.profiles().then((all) => all.filter((profile) => profile.gateway?.auth))
+      list.then((all) => void (domains = [...new Set(all.map((profile) => profile.gateway!.domain))])).catch(() => (profilesSeen = undefined))
+      profilesSeen = { at: Date.now(), list }
+    }
+    return profilesSeen.list
+  }
+  const looked = new Map<string, { at: number; list: Promise<ReadonlyArray<Sandbox>> }>()
+  const sandboxesOf = (profile: ProfileConfig, fresh = false) => {
+    const seen = looked.get(profile.name)
+    if (!seen || fresh || Date.now() - seen.at > LOOK_MS) {
+      const list = deps.sandboxes(profile)
+      list.catch(() => looked.delete(profile.name))
+      looked.set(profile.name, { at: Date.now(), list })
+      return list
+    }
+    return seen.list
+  }
+
+  /** The domains served, so that a request can be told to be the gateway's. */
+  const domainOf = async (host: string): Promise<string | undefined> => {
+    let all: ReadonlyArray<ProfileConfig>
+    try {
+      all = await profiles()
+    } catch (cause) {
+      // The rest of the control plane goes on: only the gateway's own requests wait for this.
+      deps.say(`gateway: the profiles were not read: ${cause instanceof Error ? cause.message : String(cause)}`)
+      return claims(host) ? domains.find((domain) => host.endsWith(`.${domain}`)) : undefined
+    }
+    for (const profile of all) {
+      const domain = profile.gateway!.domain
+      if (host === domain || host.endsWith(`.${domain}`)) return domain
+    }
+    return undefined
+  }
+
+  /** The sandbox and port a host names, among the profiles with this domain. */
+  const resolve = async (label: string, domain: string, fresh = false): Promise<Target | { readonly missing: string } | { readonly ambiguous: string }> => {
+    const found: Target[] = []
+    for (const profile of (await profiles()).filter((one) => one.gateway!.domain === domain)) {
+      const sandboxes = await sandboxesOf(profile, fresh)
+      for (const candidate of labelCandidates(label)) {
+        const sandbox = sandboxes.find((one) => one.name === candidate.sandbox)
+        if (!sandbox) continue
+        const ports = publishedPorts(profile.settings, sandbox.kind)
+        const port = candidate.port === undefined ? ports[0] : ports.find((one) => one.name === candidate.port)
+        if (port) found.push({ profile, gateway: profile.gateway!, sandbox, port })
+      }
+      if (found.length) break
+    }
+    if (found.length === 1) return found[0]!
+    if (found.length > 1) return { ambiguous: `${label} names more than one sandbox's port` }
+    if (!fresh) return resolve(label, domain, true)
+    return { missing: `there is no sandbox port at ${label}.${domain}` }
+  }
+
+  // ------------------------------------------------------------ signing in
+
+  /** One-time codes that carry a sign-in from the control plane's host to a sandbox's. */
+  const handoffs = new Map<string, { readonly session: Session; readonly until: number }>()
+
+  const start = async (request: Request, domain: string): Promise<Response> => {
+    const url = new URL(request.url)
+    const to = safeTo(url.searchParams.get("to"), domain)
+    if (!to) return page("Not a sandbox address", "<p>A sign-in here is for an address of a sandbox under this control plane.</p>", 400)
+    const where = hostTarget(to.hostname, domain)
+    if (!where || !("label" in where)) return page("Not a sandbox address", "<p>A sign-in here is for an address of a sandbox under this control plane.</p>", 400)
+    const target = await resolve(where.label, domain)
+    if (!("profile" in target)) return page("No such sandbox", `<p>${escape("missing" in target ? target.missing : target.ambiguous)}</p>`, 404)
+    const issuer = target.profile.gateway!.auth!.signIn().issuer
+    const found = await discover(issuer, get)
+    if (!found.authorization_endpoint) return page("Can't sign in", `<p>${escape(issuer)} names no authorization endpoint.</p>`, 502)
+    const verifier = randomBytes(32).toString("base64url")
+    const state = randomBytes(16).toString("base64url")
+    const nonce = randomBytes(16).toString("base64url")
+    const signIn = sign(keyOf(), { s: state, n: nonce, v: verifier, t: to.toString(), pr: target.profile.name, x: Math.floor(nowSeconds()) + SIGN_IN_SECONDS })
+    const at = new URL(found.authorization_endpoint)
+    at.searchParams.set("response_type", "code")
+    at.searchParams.set("client_id", target.gateway.clientId)
+    at.searchParams.set("redirect_uri", `https://${domain}${CALLBACK_PATH}`)
+    at.searchParams.set("scope", "openid email profile")
+    at.searchParams.set("state", state)
+    at.searchParams.set("nonce", nonce)
+    at.searchParams.set("code_challenge", pkceChallenge(verifier))
+    at.searchParams.set("code_challenge_method", "S256")
+    return new Response(null, { status: 302, headers: { location: at.toString(), "set-cookie": setCookie(SIGN_IN_COOKIE, signIn, SIGN_IN_SECONDS), "cache-control": "no-store" } })
+  }
+
+  const callback = async (request: Request, domain: string): Promise<Response> => {
+    const url = new URL(request.url)
+    const kept = unsign<{ s: string; n: string; v: string; t: string; pr: string; x: number }>(keyOf(), cookies(request.headers.get("cookie")).get(SIGN_IN_COOKIE))
+    const clear = setCookie(SIGN_IN_COOKIE, "", 0)
+    const again = (why: string, status = 400) => page("Sign-in did not finish", `<p>${escape(why)}</p>`, status, undefined, { "set-cookie": clear })
+    if (!kept || kept.x <= nowSeconds()) return again("This sign-in is too old or was not started here. Open the sandbox's address again.")
+    if (url.searchParams.get("state") !== kept.s) return again("This answer is not for the sign-in started here. Open the sandbox's address again.")
+    const error = url.searchParams.get("error")
+    if (error) return again(`The issuer said: ${url.searchParams.get("error_description") ?? error}`, 403)
+    const to = safeTo(kept.t, domain)
+    const profile = (await profiles()).find((one) => one.name === kept.pr && one.gateway!.domain === domain)
+    if (!to || !profile) return again("The sandbox this sign-in was for is no longer served here.", 404)
+    const auth = profile.gateway!.auth!
+    const found = await discover(auth.signIn().issuer, get)
+    if (!found.token_endpoint) return again("The issuer names no token endpoint.", 502)
+    const answer = await get(found.token_endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+      body: new URLSearchParams({ grant_type: "authorization_code", code: url.searchParams.get("code") ?? "", redirect_uri: `https://${domain}${CALLBACK_PATH}`, client_id: profile.gateway!.clientId, code_verifier: kept.v }),
+      signal: AbortSignal.timeout(20_000),
+    })
+    const tokens = (await answer.json().catch(() => ({}))) as { id_token?: string; access_token?: string; error?: string; error_description?: string }
+    if (!answer.ok || !tokens.id_token) return again(`The issuer did not give a sign-in: ${tokens.error_description ?? tokens.error ?? `HTTP ${answer.status}`}`, 502)
+    let identity: Identity
+    try {
+      identity = await auth.verify(tokens.id_token, tokens.access_token ? { accessToken: tokens.access_token } : {})
+    } catch (cause) {
+      return again(cause instanceof Error ? cause.message : String(cause), 403)
+    }
+    let nonce: unknown
+    try {
+      nonce = (JSON.parse(Buffer.from(tokens.id_token.split(".")[1] ?? "", "base64url").toString("utf8")) as { nonce?: unknown }).nonce
+    } catch {
+      nonce = undefined
+    }
+    if (nonce !== kept.n) return again("The sign-in is not the one started here. Open the sandbox's address again.", 403)
+    const code = randomBytes(24).toString("base64url")
+    const session: Session = { p: identity.person, ...(identity.email ? { e: identity.email } : {}), a: identity.admin, h: to.hostname, x: Math.floor(nowSeconds()) + SESSION_SECONDS }
+    for (const [one, handoff] of handoffs) if (handoff.until < Date.now()) handoffs.delete(one)
+    handoffs.set(code, { session, until: Date.now() + HANDOFF_MS })
+    deps.say(`gateway: ${identity.email ?? identity.person} signed in for ${to.hostname}`)
+    const on = new URL(`https://${to.hostname}${OWN}signed-in`)
+    on.searchParams.set("code", code)
+    on.searchParams.set("to", `${to.pathname}${to.search}`)
+    return new Response(null, { status: 302, headers: { location: on.toString(), "set-cookie": clear, "cache-control": "no-store" } })
+  }
+
+  /** The gateway's own pages on a sandbox host. */
+  const own = (request: Request, host: string, path: string, origin: string): Response => {
+    const url = new URL(request.url)
+    if (path === `${OWN}signed-in`) {
+      const code = url.searchParams.get("code") ?? ""
+      const handoff = handoffs.get(code)
+      handoffs.delete(code)
+      if (!handoff || handoff.until < Date.now() || handoff.session.h !== host) return page("Sign-in did not finish", `<p>This link was used already or is too old. <a href="${origin}/">Open the sandbox again</a>.</p>`, 400)
+      const to = url.searchParams.get("to") ?? "/"
+      const path = to.startsWith("/") && !to.startsWith("//") ? to : "/"
+      return new Response(null, { status: 302, headers: { location: `${origin}${path}`, "set-cookie": setCookie(SESSION_COOKIE, sign(keyOf(), handoff.session), SESSION_SECONDS), "cache-control": "no-store" } })
+    }
+    if (path === `${OWN}enter`) return new Response(null, { status: 302, headers: { location: `${origin}/`, "set-cookie": setCookie(ENTERED_COOKIE, "", 0), "cache-control": "no-store" } })
+    if (path === `${OWN}sign-out`) {
+      const headers = new Headers({ "content-type": "text/html; charset=utf-8", "cache-control": "no-store" })
+      headers.append("set-cookie", setCookie(SESSION_COOKIE, "", 0))
+      headers.append("set-cookie", setCookie(ENTERED_COOKIE, "", 0))
+      return new Response(page("Signed out", `<p>This browser is signed out of ${escape(host)}. <a href="${origin}/">Sign in again</a>.</p>`).body, { headers })
+    }
+    return plain("the gateway has nothing there", 404)
+  }
+
+  // ------------------------------------------------------------ waking, entering, ways in
+
+  const waking = new Map<string, { readonly since: number; error?: string }>()
+  const wake = (target: Target, identity: Identity) => {
+    const key = `${target.profile.name}/${target.sandbox.name}`
+    const under = waking.get(key)
+    if (under) return under
+    const entry: { since: number; error?: string } = { since: Date.now() }
+    waking.set(key, entry)
+    deps.say(`gateway: waking ${target.sandbox.name} for ${identity.person}`)
+    void deps
+      .runAs(target.profile, identity, ["up", target.sandbox.name, "--no-open", "--json"])
+      .then((done) => {
+        if (done.exit === 0) waking.delete(key)
+        else entry.error = done.stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || `exit ${done.exit}`
+      })
+      .catch((cause: unknown) => void (entry.error = cause instanceof Error ? cause.message : String(cause)))
+      .finally(() => looked.delete(target.profile.name))
+    return entry
+  }
+
+  const ways = new Map<string, { readonly at: number; readonly way: Promise<WayIn> }>()
+  // A held way in keeps a process and a port-forward: close each when it is too old to be used.
+  const sweep = setInterval(() => {
+    for (const [key, kept] of ways) if (Date.now() - kept.at >= WAY_IN_MS) dropWay(key)
+  }, 60_000)
+  sweep.unref?.()
+  const wayKey = (target: Target) => `${target.profile.name}/${target.sandbox.instanceId}/${target.port.port}`
+  const wayIn = (target: Target, identity: Identity) => {
+    const key = wayKey(target)
+    const kept = ways.get(key)
+    if (kept && Date.now() - kept.at < WAY_IN_MS) return kept.way
+    if (kept) dropWay(key)
+    const provider = typeof target.sandbox.plugins.core?.provider === "string" ? target.sandbox.plugins.core.provider : undefined
+    const way = deps.wayIn(target.profile, identity, { ...(provider ? { provider } : {}), instance: target.sandbox.instanceId!, port: gatewayPort(target.port.port) })
+    way.catch(() => ways.delete(key))
+    ways.set(key, { at: Date.now(), way })
+    return way
+  }
+  const dropWay = (key: string) => {
+    const kept = ways.get(key)
+    ways.delete(key)
+    kept?.way.then((way) => way.close?.()).catch(() => undefined)
+  }
+
+  const entered = (target: Target) => b64(createHash("sha256").update(`${target.sandbox.name}\n${target.sandbox.createdAt}\n${target.port.name}`).digest()).slice(0, 22)
+
+  const enter = async (target: Target, identity: Identity, origin: string): Promise<Response> => {
+    const done = await deps.runAs(target.profile, identity, ["run", target.sandbox.name, "--cwd", target.sandbox.workdir, "--timeout", String(ENTER_SECONDS), "--", "bash", "-lc", target.port.enter!])
+    const path = done.exit === 0 ? enteredPath(done.stdout) : null
+    if (!path) {
+      const said = (done.stderr || done.stdout).trim().split("\n").slice(-3).join("\n")
+      return page(`Could not open ${target.port.name}`, `<p>What lets a browser in to this port did not finish (exit ${done.exit}).</p><pre style="white-space: pre-wrap">${escape(said)}</pre><p><a href="${origin}${OWN}enter">Try again</a></p>`, 502)
+    }
+    return new Response(null, { status: 302, headers: { location: `${origin}${path}`, "set-cookie": setCookie(ENTERED_COOKIE, entered(target), 30 * 86400), "cache-control": "no-store" } })
+  }
+
+  // ------------------------------------------------------------ the app's requests
+
+  const appPorts = (port: PublishedPort) => [...new Set([port.local ?? port.port, port.port])]
+
+  const proxy = async (request: Request, target: Target, identity: Identity, origin: string, upgrade: (data: GatewaySocket, headers: Record<string, string>) => boolean): Promise<Response | undefined> => {
+    const appPort = target.port.local ?? target.port.port
+    const headers = upstreamHeaders(request.headers, origin, appPort)
+    if ("refused" in headers) return plain(headers.refused, 403)
+    const url = new URL(request.url)
+    const isSocket = request.headers.get("upgrade")?.toLowerCase() === "websocket"
+    const once = async (): Promise<Response | undefined | "again"> => {
+      const way = await wayIn(target, identity)
+      const send = new Headers(headers)
+      send.set(way.header ?? "authorization", `Bearer ${way.token}`)
+      const at = `${way.url.replace(/\/+$/, "")}${url.pathname}${url.search}`
+      if (isSocket) {
+        const protocols = (request.headers.get("sec-websocket-protocol") ?? "").split(",").map((one) => one.trim()).filter(Boolean)
+        const upstream = new WebSocket(at.replace(/^http/, "ws"), { headers: Object.fromEntries(send), ...(protocols.length ? { protocols } : {}) } as unknown as string[])
+        upstream.binaryType = "arraybuffer"
+        const opened = await new Promise<boolean>((done) => {
+          const timer = setTimeout(() => done(false), 20_000)
+          upstream.onopen = () => (clearTimeout(timer), done(true))
+          upstream.onerror = () => (clearTimeout(timer), done(false))
+          upstream.onclose = () => (clearTimeout(timer), done(false))
+        })
+        if (!opened) {
+          try {
+            upstream.close()
+          } catch {
+            // Never opened.
+          }
+          return "again"
+        }
+        const data: GatewaySocket = { gateway: true, upstream, pending: [] }
+        upstream.onmessage = (event) => void data.pending?.push(event.data as string | ArrayBuffer)
+        return upgrade(data, upstream.protocol ? { "sec-websocket-protocol": upstream.protocol } : {}) ? undefined : plain("this is a WebSocket", 426)
+      }
+      const bodied = request.method !== "GET" && request.method !== "HEAD"
+      let answer: Response
+      try {
+        answer = await get(at, { method: request.method, headers: send, redirect: "manual", decompress: false, ...(bodied ? { body: request.body, duplex: "half" } : {}) } as RequestInit)
+      } catch {
+        return bodied ? plain(`${target.sandbox.name}'s ${target.port.name} did not answer`, 502) : "again"
+      }
+      if (answer.status === 401 && !bodied && !answer.headers.get("www-authenticate")) return "again"
+      return new Response(answer.body, { status: answer.status, statusText: answer.statusText, headers: downstreamHeaders(answer.headers, origin, appPorts(target.port)) })
+    }
+    const first = await once()
+    if (first !== "again") return first
+    dropWay(wayKey(target))
+    const second = await once()
+    return second === "again" ? plain(`${target.sandbox.name}'s ${target.port.name} did not answer: is the app running on port ${appPort}?`, 502) : second
+  }
+
+  // ------------------------------------------------------------ requests
+
+  /** A request of the gateway's (its domain, or a host under it); undefined for any other. */
+  const handle = async (request: Request, upgrade: (data: GatewaySocket, headers: Record<string, string>) => boolean): Promise<Response | undefined | "not-mine"> => {
+    const host = hostOf(request)
+    const domain = await domainOf(host)
+    if (!domain) return "not-mine"
+    const where = hostTarget(host, domain)
+    const path = new URL(request.url).pathname
+    if (!where) return plain(`${host} is not an address the gateway serves`, 404)
+    if ("control" in where) {
+      if (path === START_PATH && request.method === "GET") return start(request, domain)
+      if (path === CALLBACK_PATH && request.method === "GET") return callback(request, domain)
+      return "not-mine"
+    }
+    const origin = `https://${host}`
+    if (path.startsWith(OWN)) return own(request, host, path, origin)
+    const session = sessionOf(keyOf(), cookies(request.headers.get("cookie")).get(SESSION_COOKIE), host, nowSeconds())
+    if (!session) {
+      if (!wantsPage(request)) return plain("not signed in: open this address in a browser to sign in", 401)
+      const url = new URL(request.url)
+      return new Response(null, { status: 302, headers: { location: `https://${domain}${START_PATH}?to=${encodeURIComponent(`${origin}${url.pathname}${url.search}`)}`, "cache-control": "no-store" } })
+    }
+    const identity: Identity = { subject: `gateway:${session.e ?? session.p}`, person: session.p, ...(session.e ? { email: session.e } : {}), admin: session.a }
+    const target = await resolve(where.label, domain)
+    if ("missing" in target) return wantsPage(request) ? page("No such sandbox", `<p>${escape(target.missing)}.</p>`, 404) : plain(target.missing, 404)
+    if ("ambiguous" in target) return page("More than one sandbox", `<p>${escape(target.ambiguous)}.</p>`, 409)
+    const key = `${target.profile.name}/${target.sandbox.name}`
+    const state = waking.get(key)
+    if (state?.error) {
+      waking.delete(key)
+      return page(`${target.sandbox.name} did not wake`, `<p>${escape(state.error)}</p><p><a href="${origin}/">Try again</a></p>`, 502)
+    }
+    if (state || target.sandbox.status !== "awake" || !target.sandbox.instanceId) {
+      const entry = state ?? wake(target, identity)
+      if (!wantsPage(request)) return plain(`${target.sandbox.name} is waking`, 503)
+      const seconds = Math.round((Date.now() - entry.since) / 1000)
+      return page(`Waking ${target.sandbox.name}`, `<p>It was asleep. This page goes on to it by itself once it is up, usually within a minute${seconds >= 5 ? ` (${seconds}s so far)` : ""}.</p>`, 202, 4)
+    }
+    if (target.port.enter && wantsPage(request) && cookies(request.headers.get("cookie")).get(ENTERED_COOKIE) !== entered(target)) return enter(target, identity, origin)
+    return proxy(request, target, identity, origin, upgrade)
+  }
+
+  /** What a carried WebSocket does, for the server's own handlers. */
+  const socket = {
+    open(client: ServerWebSocket<GatewaySocket>) {
+      const { upstream } = client.data
+      for (const message of client.data.pending ?? []) client.send(message)
+      delete client.data.pending
+      upstream.onmessage = (event) => void client.send(event.data as string | ArrayBuffer)
+      upstream.onclose = (event) => client.close(event.code === 1005 || event.code === 1006 ? 1000 : event.code, event.reason)
+      upstream.onerror = () => client.close(1011, "the sandbox's port went away")
+    },
+    message(client: ServerWebSocket<GatewaySocket>, message: string | Buffer) {
+      try {
+        client.data.upstream.send(message)
+      } catch {
+        client.close(1011, "the sandbox's port went away")
+      }
+    },
+    close(client: ServerWebSocket<GatewaySocket>) {
+      try {
+        client.data.upstream.close()
+      } catch {
+        // Already closed.
+      }
+    },
+  }
+
+  /** Whether a host is a sandbox's, as far as the gateway last knew: without waiting for anything. */
+  const claims = (host: string) => domains.some((domain) => host.endsWith(`.${domain}`))
+
+  return { handle, socket, claims, stop: () => (clearInterval(sweep), [...ways.keys()].forEach(dropWay)) }
+}

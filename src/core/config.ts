@@ -51,6 +51,9 @@ export interface ProfileConfig {
    * SBX_CONTROL=off.
    */
   readonly control?: Control
+  /** Its gateway ([gateway]): its sandboxes' published ports served by its control plane, to
+   * whoever signs in there and may use the profile. */
+  readonly gateway?: Gateway
   /** Its control plane as the config names it, in use or not, and its providers as they are
    * without one: what a profile that builds on this one starts from. */
   readonly direct?: { readonly control?: Control; readonly providers: ReadonlyArray<ProviderDefinition> }
@@ -61,6 +64,8 @@ export interface ProfileConfig {
   /** Your own settings for it that were left out ("section.key"): in a shared repo profile,
    * everything but what only touches your machine. */
   readonly ignored?: ReadonlyArray<string>
+  /** Settings that personal settings may not overwrite ("section.key", "section.*", "*"). */
+  readonly locked?: ReadonlyArray<string>
 }
 
 /** A profile's settings, each with where its value comes from (`sbx profile settings`). */
@@ -70,10 +75,12 @@ export interface ProfileSettings {
   readonly shared: boolean
   /** Your own settings that are left out ("section.key"). */
   readonly ignored: ReadonlyArray<string>
+  /** Settings that personal settings may not overwrite ("section.key", "section.*", "*"). */
+  readonly locked?: ReadonlyArray<string>
   readonly sections: ReadonlyArray<{
     /** "" for the profile's top level (shared, extends). */
     readonly name: string
-    readonly entries: ReadonlyArray<{ readonly key: string; readonly value: unknown; readonly from: string; readonly changeable: boolean }>
+    readonly entries: ReadonlyArray<{ readonly key: string; readonly value: unknown; readonly from: string; readonly changeable: boolean; readonly locked?: boolean }>
   }>
 }
 
@@ -101,6 +108,18 @@ export interface Root {
 export const PROFILE_RE = /^[a-z][a-z0-9-]{0,19}$/
 const PANE_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$/
 const PORT_NAME_RE = /^[a-z][a-z0-9-]{0,23}$/
+const GATEWAY_DOMAIN_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/
+
+/** A profile's gateway: its control plane serves the sandboxes' published ports to people who sign in. */
+export interface Gateway {
+  /** The control plane's own name: sandboxes are at https://<sandbox>.<domain>. */
+  readonly domain: string
+  /** The OpenID client a browser signs in with, at the profile's issuer. */
+  readonly clientId: string
+  /** Who may open them: the profile's people, by a token made out to `clientId`. Only where
+   * the profile's [auth] is (its control plane). */
+  readonly auth?: AuthProvider
+}
 
 type Panes = Readonly<Record<string, ReadonlyArray<{ readonly label: string; readonly command: string }>>>
 
@@ -126,6 +145,8 @@ export interface ProfileInput {
   /** Where the profile's control plane is: an `sbx serve` that has its credentials. With it, a
    * person's machine needs none of them, only a sign-in there (`sbx login`). */
   readonly control?: Control
+  /** Serve the sandboxes' published ports at https://<sandbox>.<domain> from the control plane. */
+  readonly gateway?: Gateway
   readonly provider?: ProviderDefinition
   /**
    * More providers a sandbox of this profile can be made on, next to `provider`, which stays the
@@ -151,6 +172,9 @@ export interface ProfileInput {
   /** True: that repo's own `.sbxctl/setup.sh` runs in the sandboxes, as it does in a profile of
    * the repo's own config that you trusted. For a repo's config used without a checkout. */
   readonly repoSetup?: boolean
+  /** Where a sandbox's own sbx reaches the control plane (`[control] sandbox_url`), when that is
+   * not `control.url`: on the control plane itself, its address as sandboxes reach it. */
+  readonly sandboxControlUrl?: string
   /** True: every wake starts from the profile's image, as a new sandbox does, and not from the
    * snapshot the last one left: for a sandbox that wakes to run the profile's start command. */
   readonly fresh?: boolean
@@ -192,6 +216,8 @@ export interface Origin {
   readonly baseName?: string
   /** Your own settings that were left out. */
   readonly ignored?: ReadonlyArray<string>
+  /** Settings that personal settings may not overwrite. */
+  readonly locked?: ReadonlyArray<string>
 }
 
 const checkedPanes = (refuse: (message: string) => never, panes: Panes, what = "") => {
@@ -284,7 +310,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       }
     }
     if (new Set(ports.map((p) => p.name)).size !== ports.length || new Set(ports.map((p) => p.port)).size !== ports.length) refuse(`two ${what}ports have the same name or number`)
-    return ports.map((p) => ({ name: p.name, port: p.port, ...(p.serve === false ? { serve: false } : {}), ...(Number.isInteger(p.local) ? { local: p.local! } : {}) }))
+    return ports.map((p) => ({ name: p.name, port: p.port, ...(p.serve === false ? { serve: false } : {}), ...(Number.isInteger(p.local) ? { local: p.local! } : {}), ...(typeof p.enter === "string" && p.enter.trim() ? { enter: p.enter } : {}) }))
   }
 
   const git = { ...defaults.git, ...input.git }
@@ -312,6 +338,8 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
   if (cron !== undefined && cron?.kind !== "cron") refuse("cron is a cron provider, such as modalCron({ ... })")
   const auth: AuthProvider | undefined = pick("auth") ?? base?.auth
   if (auth !== undefined && auth?.kind !== "auth") refuse("auth is an auth provider, such as oidc({ issuer, clientId, allow })")
+  const gateway: Gateway | undefined = pick("gateway") ?? base?.gateway
+  if (gateway !== undefined && (!GATEWAY_DOMAIN_RE.test(gateway.domain) || !gateway.clientId)) refuse(`gateway needs a domain (the control plane's own name, such as "sbx.example.com") and a client_id, got ${JSON.stringify({ domain: gateway.domain, clientId: gateway.clientId })}`)
   return {
     name,
     base: baseName,
@@ -324,10 +352,12 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
     ...(cron ? { cron } : {}),
     ...(auth ? { auth } : {}),
     ...(control ? { control } : {}),
+    ...(gateway ? { gateway } : {}),
     direct: { ...(given?.url ? { control: given } : {}), providers: direct },
     source: origin.source ?? "",
     ...(origin.repo ? { repo: origin.repo } : {}),
     ...(origin.ignored?.length ? { ignored: origin.ignored } : {}),
+    ...(origin.locked?.length ? { locked: origin.locked } : {}),
     settings: {
       cpu: pick("cpu") ?? from("cpu") ?? 4,
       memoryMiB: pick("memoryMiB") ?? from("memoryMiB") ?? 8192,
@@ -343,6 +373,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       welcome: { enabled: welcome.enabled ?? from("welcome")?.enabled ?? true, prompt: welcome.prompt ?? from("welcome")?.prompt ?? "hello world" },
       ...(repo ? { repo } : {}),
       ...(repo && (pick("repoSetup") ?? from("repoSetup")) === true ? { repoSetup: true } : {}),
+      ...((pick("sandboxControlUrl") ?? from("sandboxControlUrl")) ? { sandboxControlUrl: (pick("sandboxControlUrl") ?? from("sandboxControlUrl"))! } : {}),
       ...((pick("fresh") ?? from("fresh")) === true ? { fresh: true } : {}),
       repos,
       repoPanes,

@@ -68,9 +68,10 @@ export interface OidcIssuer {
 
 export const DEFAULT_SCOPES = ["openid", "email", "profile", "offline_access"]
 
-interface Discovery {
+export interface Discovery {
   readonly issuer: string
   readonly jwks_uri: string
+  readonly authorization_endpoint?: string
   readonly userinfo_endpoint?: string
   readonly token_endpoint?: string
   readonly device_authorization_endpoint?: string
