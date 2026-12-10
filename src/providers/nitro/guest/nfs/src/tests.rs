@@ -601,6 +601,29 @@ fn test_nydus_nfs_full_end_to_end() {
         skip_fattr3(&r, &mut off);
         assert_eq!(read_xdr_u32(&r, &mut off), 0x21);
 
+        // NFSACL v3 (program 100227) NULL, GETACL (empty access + default ACLs), and SETACL (ROFS=30)
+        let r_acl_null = rpc_call(&mut sock, 90, 100_227, 3, 0, &[]).await;
+        assert_eq!(r_acl_null.len(), 24);
+        assert_eq!(&r_acl_null[16..24], &[0u8; 8]);
+
+        let mut getacl_args = Vec::new();
+        push_xdr_opaque(&mut getacl_args, &first_fh);
+        getacl_args.extend_from_slice(&0x000fu32.to_be_bytes());
+        let r_acl = rpc_call(&mut sock, 91, 100_227, 3, 1, &getacl_args).await;
+        off = 24;
+        assert_eq!(read_xdr_u32(&r_acl, &mut off), 0, "GETACL status should be NFS3_OK");
+        assert_eq!(read_xdr_u32(&r_acl, &mut off), 1, "GETACL post_op_attr follows");
+        skip_fattr3(&r_acl, &mut off);
+        assert_eq!(read_xdr_u32(&r_acl, &mut off), 0x000f, "GETACL mask echoed");
+        assert_eq!(read_xdr_u32(&r_acl, &mut off), 0, "acl_access entries");
+        assert_eq!(read_xdr_u32(&r_acl, &mut off), 0, "acl_access array len");
+        assert_eq!(read_xdr_u32(&r_acl, &mut off), 0, "acl_default entries");
+        assert_eq!(read_xdr_u32(&r_acl, &mut off), 0, "acl_default array len");
+
+        let r_setacl = rpc_call(&mut sock, 92, 100_227, 3, 2, &getacl_args).await;
+        off = 24;
+        assert_eq!(read_xdr_u32(&r_setacl, &mut off), 30, "SETACL should return NFS3ERR_ROFS");
+
         // Hardlink identity + paginated READDIR & READDIRPLUS with small count/dircount
         let mut la_many = Vec::new();
         push_xdr_opaque(&mut la_many, &root_fh);
@@ -879,4 +902,70 @@ fn test_nydus_nfs_multi_batch_reads() {
     });
 
     let _ = std::fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn test_is_cluster_local_http_and_connect_retry() {
+    use crate::fetcher::is_cluster_local_http;
+
+    for local_url in [
+        "http://127.0.0.1:8081/blobs/a",
+        "http://localhost:8080/x",
+        "http://[::1]:8081/x",
+        "http://10.77.2.128:8081/blobs/a",
+        "http://172.16.0.1:8081/blobs/a",
+        "http://172.20.38.232:8081/blobs/a",
+        "http://172.31.255.254/blobs/a",
+        "http://192.168.1.50:8081/blobs/a",
+        "http://169.254.169.254/latest",
+    ] {
+        assert!(is_cluster_local_http(local_url), "expected local: {local_url}");
+    }
+
+    for remote_url in [
+        "https://127.0.0.1:8081/blobs/a",
+        "https://s3.us-west-2.amazonaws.com/bucket/key",
+        "http://172.15.255.1:8081/x",
+        "http://172.32.0.1:8081/x",
+        "http://8.8.8.8/x",
+        "http://example.com/blobs/a",
+    ] {
+        assert!(!is_cluster_local_http(remote_url), "expected non-local: {remote_url}");
+    }
+
+    // Verify LayerRegistry fast connect-retry succeeds on cluster-local HTTP and fails cleanly after retries when closed.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut cfg = HashMap::new();
+        cfg.insert(
+            "closed".into(),
+            LayerConfig {
+                url: format!("http://127.0.0.1:{closed_port}/blobs/missing"),
+                fallback_url: String::new(),
+                refresh_url: String::new(),
+                refresh_token_file: String::new(),
+                local_file: String::new(),
+                size_bytes: 0,
+                prefer_pull_through: false,
+            },
+        );
+        let reg = LayerRegistry::new(cfg, None).unwrap();
+        let t0 = std::time::Instant::now();
+        let err = reg
+            .fetch_range_raw("closed", false, Some("bytes=0-15"))
+            .await
+            .expect_err("expected connect error on closed local port");
+        assert!(err.contains("HTTP error"), "unexpected err: {err}");
+        // ECONNREFUSED fails immediately across 4 attempts (~60ms sleep total), nowhere near 10s.
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+    });
 }

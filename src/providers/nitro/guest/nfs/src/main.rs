@@ -377,10 +377,10 @@ async fn handle_mount_stack(ctx: &Arc<AppCtx>, req: MountStackReq) -> Result<ser
         if !l.pid_file.trim().is_empty() {
             let _ = write_atomic_private(&l.pid_file, format!("{pid}\n").as_bytes());
         }
-        eprintln!(
+        emit_timing(&format!(
             "sbx-timing: phase=nydus_mount mode=nfs part={} rtts={rtts} size={tot_sz} prep_ms={prep_ms}",
             l.part
-        );
+        ));
         mounts_out.push(MountPartRes {
             part: l.part,
             mode: "nfs",
@@ -699,6 +699,16 @@ fn run_runtime(
                 eprintln!("sbx: sbx-nfs daemon failed: {e}");
             }
             1
+        }
+    }
+}
+
+fn emit_timing(line: &str) {
+    eprintln!("{line}");
+    if std::process::id() != 1 {
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("/proc/1/fd/2") {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
         }
     }
 }

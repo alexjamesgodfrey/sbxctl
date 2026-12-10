@@ -58,6 +58,28 @@ pub fn valid_part_name(part: &str) -> bool {
         && part != ".."
 }
 
+pub(crate) fn is_cluster_local_http(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(after_open) = hostport.strip_prefix('[') {
+        after_open.split(']').next().unwrap_or("")
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    if host == "localhost" || host == "::1" {
+        return true;
+    }
+    match host.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Err(_) => false,
+    }
+}
+
 pub fn validate_http_url(url: &str, label: &str) -> Result<String, String> {
     let trimmed = url.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -134,6 +156,7 @@ struct PresignResp {
 #[derive(Clone)]
 pub struct LayerRegistry {
     client: reqwest::Client,
+    local_client: reqwest::Client,
     config_file: Option<String>,
     layers: Arc<RwLock<HashMap<String, LayerConfig>>>,
     refresh_locks: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
@@ -149,8 +172,18 @@ impl LayerRegistry {
             .timeout(Duration::from_secs(25))
             .build()
             .map_err(|e| format!("reqwest client build failed: {e}"))?;
+        // Short connect timeout for cluster-local blob-cache HTTP so cold-pod NetworkPolicy
+        // SYN drops retry in 250 ms instead of sitting through Linux TCP_TIMEOUT_INIT (1 s).
+        let local_client = reqwest::Client::builder()
+            .pool_max_idle_per_host(32)
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_millis(250))
+            .timeout(Duration::from_secs(25))
+            .build()
+            .map_err(|e| format!("reqwest local client build failed: {e}"))?;
         let reg = Self {
             client,
+            local_client,
             config_file,
             layers: Arc::new(RwLock::new(HashMap::new())),
             refresh_locks: Arc::new(StdMutex::new(HashMap::new())),
@@ -371,22 +404,47 @@ impl LayerRegistry {
         for (target_url, can_refresh) in targets {
             let mut cur_url = target_url;
             for refresh_try in 0..2 {
-                let req = if method_head {
-                    self.client.head(&cur_url)
-                } else {
-                    self.client.get(&cur_url)
-                };
-                let req = if let Some(rh) = range_header {
-                    req.header(RANGE, rh)
-                } else {
-                    req
-                };
-                let resp = match req.send().await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        last_err = format!("HTTP error: {e}");
-                        break;
+                let cluster_local = is_cluster_local_http(&cur_url);
+                let max_conn_tries = if cluster_local { 4 } else { 1 };
+                let mut sent_resp = None;
+                for conn_try in 0..max_conn_tries {
+                    let cli = if cluster_local && conn_try < 3 {
+                        &self.local_client
+                    } else {
+                        &self.client
+                    };
+                    let req = if method_head {
+                        cli.head(&cur_url)
+                    } else {
+                        cli.get(&cur_url)
+                    };
+                    let req = if let Some(rh) = range_header {
+                        req.header(RANGE, rh)
+                    } else {
+                        req
+                    };
+                    let t_send = std::time::Instant::now();
+                    match req.send().await {
+                        Ok(r) => {
+                            sent_resp = Some(r);
+                            break;
+                        }
+                        Err(e) => {
+                            let fast_retry = cluster_local
+                                && conn_try < 3
+                                && (e.is_connect()
+                                    || (e.is_timeout() && t_send.elapsed() < Duration::from_secs(1)));
+                            if fast_retry {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                continue;
+                            }
+                            last_err = format!("HTTP error: {e}");
+                            break;
+                        }
                     }
+                }
+                let Some(resp) = sent_resp else {
+                    break;
                 };
                 let status = resp.status().as_u16();
                 let cr = resp

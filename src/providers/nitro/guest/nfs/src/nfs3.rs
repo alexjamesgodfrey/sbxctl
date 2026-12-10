@@ -18,6 +18,8 @@ const GARBAGE_ARGS: u32 = 4;
 
 const PROG_NFS: u32 = 100_003;
 const PROG_MOUNT: u32 = 100_005;
+const PROG_NFSACL: u32 = 100_227;
+const NFS_ACL_MASK: u32 = 0x000f;
 
 const ACCESS3_READ: u32 = 0x0001;
 const ACCESS3_LOOKUP: u32 = 0x0002;
@@ -286,6 +288,15 @@ async fn dispatch_rpc(rec: &[u8], vfs: &Arc<NfsVfs>) -> Vec<u8> {
             }
             handle_nfs3(xid, proc_num, &mut rd, vfs, &mut out).await;
         }
+        PROG_NFSACL => {
+            if vers != 3 {
+                put_accept_hdr(&mut out, xid, PROG_MISMATCH);
+                put_u32(&mut out, 3);
+                put_u32(&mut out, 3);
+                return out;
+            }
+            handle_nfsacl3(xid, proc_num, &mut rd, vfs, &mut out);
+        }
         _ => {
             put_accept_hdr(&mut out, xid, PROG_UNAVAIL);
         }
@@ -339,6 +350,47 @@ fn handle_mount3(
             put_opaque(out, b"/");
             put_u32(out, 0); // groups
             put_u32(out, 0); // no more exports
+        }
+        _ => put_accept_hdr(out, xid, PROC_UNAVAIL),
+    }
+}
+
+fn handle_nfsacl3(
+    xid: u32,
+    proc_num: u32,
+    rd: &mut XdrReader<'_>,
+    vfs: &Arc<NfsVfs>,
+    out: &mut Vec<u8>,
+) {
+    match proc_num {
+        0 => put_accept_hdr(out, xid, SUCCESS), // ACLPROC3_NULL
+        1 => {
+            // ACLPROC3_GETACL: Linux NFSv3 always sets SB_POSIXACL and calls GETACL even on `noacl`
+            // mounts when checking non-owner mode/group permissions; return empty ACLs so Linux caches "no ACL".
+            let (Ok(fh), Ok(req_mask)) = (rd.opaque(), rd.u32()) else {
+                put_accept_hdr(out, xid, GARBAGE_ARGS);
+                return;
+            };
+            put_accept_hdr(out, xid, SUCCESS);
+            match vfs.fh_to_fid(fh).and_then(|fid| vfs.getattr(fid)) {
+                Ok(a) => {
+                    put_u32(out, 0); // NFS3_OK
+                    put_post_op_attr(out, Some(&a));
+                    put_u32(out, req_mask & NFS_ACL_MASK);
+                    put_u32(out, 0); // acl_access count
+                    put_u32(out, 0); // acl_access array len
+                    put_u32(out, 0); // acl_default count
+                    put_u32(out, 0); // acl_default array len
+                }
+                Err(e) => {
+                    put_u32(out, e as u32);
+                }
+            }
+        }
+        2 => {
+            // ACLPROC3_SETACL
+            put_accept_hdr(out, xid, SUCCESS);
+            put_u32(out, NfsErr::Rofs as u32);
         }
         _ => put_accept_hdr(out, xid, PROC_UNAVAIL),
     }
