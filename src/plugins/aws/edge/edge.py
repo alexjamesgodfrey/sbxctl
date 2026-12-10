@@ -115,6 +115,10 @@ def denied(host: str, service: str = "") -> bool:
 
 def intercepted(host: str) -> bool:
     host = host.rstrip(".").lower()
+    # EKS cluster Kubernetes API servers (<id>.<cell>.<region>.eks.amazonaws.com) present a
+    # cluster-private CA and bearer-token auth (not SigV4), so never edge-intercept them.
+    if host.endswith((".eks.amazonaws.com", ".eks.amazonaws.com.cn")):
+        return False
     return any(host == d or host.endswith("." + d) for d in INTERCEPT)
 
 
