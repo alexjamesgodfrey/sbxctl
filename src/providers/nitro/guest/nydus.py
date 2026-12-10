@@ -336,6 +336,56 @@ def _decompress_zstd(data: bytes, expected_len: int) -> bytes:
     return out
 
 
+def _decompress_lz4_block(data: bytes, expected_len: int) -> bytes:
+    """Decode raw LZ4 block bytes (used by RAFS TOC entries with TOC_FLAG_LZ4_BLOCK)."""
+    out = bytearray()
+    n = len(data)
+    pos = 0
+    while pos < n:
+        token = data[pos]
+        pos += 1
+        lit_len = token >> 4
+        if lit_len == 15:
+            while pos < n:
+                ext = data[pos]
+                pos += 1
+                lit_len += ext
+                if ext != 255:
+                    break
+        if pos + lit_len > n:
+            raise ValueError("lz4_block truncated literal")
+        if lit_len:
+            out.extend(data[pos : pos + lit_len])
+            pos += lit_len
+        if pos >= n:
+            break
+        if pos + 2 > n:
+            raise ValueError("lz4_block missing match offset")
+        offset = data[pos] | (data[pos + 1] << 8)
+        pos += 2
+        if offset == 0 or offset > len(out):
+            raise ValueError(f"lz4_block invalid match offset {offset} (out={len(out)})")
+        match_len = token & 0x0F
+        if match_len == 15:
+            while pos < n:
+                ext = data[pos]
+                pos += 1
+                match_len += ext
+                if ext != 255:
+                    break
+        match_len += 4
+        if offset >= match_len:
+            start = len(out) - offset
+            out.extend(out[start : start + match_len])
+        else:
+            for _ in range(match_len):
+                out.append(out[-offset])
+    res = bytes(out)
+    if expected_len > 0 and len(res) != expected_len:
+        raise ValueError(f"lz4_block output size mismatch: expected {expected_len}, got {len(res)}")
+    return res
+
+
 def extract_blob_meta_from_tail(
     tail_bytes: bytes,
     tail_start: int,
@@ -361,6 +411,8 @@ def extract_blob_meta_from_tail(
         flags = int(ent["flags"]) & 0xF
         if flags == TOC_FLAG_ZSTD:
             dec = _decompress_zstd(raw_slice, usz)
+        elif flags == TOC_FLAG_LZ4_BLOCK:
+            dec = _decompress_lz4_block(raw_slice, usz)
         elif flags == TOC_FLAG_NONE:
             dec = raw_slice
             if usz > 0 and len(dec) != usz:
@@ -399,6 +451,8 @@ def extract_boot_from_tail(
     flags = int(boot_ent["flags"]) & 0xF
     if flags == TOC_FLAG_ZSTD:
         boot_data = _decompress_zstd(comp_slice, usz)
+    elif flags == TOC_FLAG_LZ4_BLOCK:
+        boot_data = _decompress_lz4_block(comp_slice, usz)
     elif flags == TOC_FLAG_NONE:
         boot_data = comp_slice
         if usz > 0 and len(boot_data) != usz:
@@ -752,6 +806,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
 
     chunk_hex = hex(int(args.chunk_size))
     batch_hex = hex(int(args.batch_size))
+    compressor = str(getattr(args, "compressor", None) or "lz4_block")
 
     tmp_dir = tempfile.mkdtemp(prefix="sbx-nydus-pack-", dir=os.path.dirname(out_path) or None)
     tmp_out = os.path.join(tmp_dir, "out.nydus")
@@ -765,7 +820,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
             "--fs-version",
             "6",
             "--compressor",
-            "zstd",
+            compressor,
             "--chunk-size",
             chunk_hex,
             "--batch-size",
@@ -898,6 +953,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     meta = {
         "format": "nydus",
+        "compressor": compressor,
         "sizeBytes": toc["sizeBytes"],
         "tocSizeBytes": toc["tocSizeBytes"],
         "tocFetchHintBytes": toc["tocSizeBytes"] + 4096,
@@ -2665,6 +2721,7 @@ def build_parser() -> argparse.ArgumentParser:
     pk.add_argument("--live", action="store_true")
     pk.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
     pk.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    pk.add_argument("--compressor", choices=("lz4_block", "zstd", "none"), default="lz4_block")
     pk.add_argument("--meta-out", default="")
     pk.add_argument("--nydus-image", default="")
 

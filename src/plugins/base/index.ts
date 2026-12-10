@@ -23,6 +23,7 @@ import nfsCargoToml from "../../providers/nitro/guest/nfs/Cargo.toml" with { typ
 import nfsFetcherRs from "../../providers/nitro/guest/nfs/src/fetcher.rs" with { type: "text" }
 import nfsMainRs from "../../providers/nitro/guest/nfs/src/main.rs" with { type: "text" }
 import nfs3Rs from "../../providers/nitro/guest/nfs/src/nfs3.rs" with { type: "text" }
+import nfsPackRs from "../../providers/nitro/guest/nfs/src/pack.rs" with { type: "text" }
 import nfsRafsRs from "../../providers/nitro/guest/nfs/src/rafs.rs" with { type: "text" }
 import nfsTestsRs from "../../providers/nitro/guest/nfs/src/tests.rs" with { type: "text" }
 import nfsTocRs from "../../providers/nitro/guest/nfs/src/toc.rs" with { type: "text" }
@@ -65,6 +66,7 @@ const SBX_NFS_TAR_GZ_B64 = buildDeterministicTarGzBase64([
   ["src/fetcher.rs", nfsFetcherRs],
   ["src/main.rs", nfsMainRs],
   ["src/nfs3.rs", nfs3Rs],
+  ["src/pack.rs", nfsPackRs],
   ["src/rafs.rs", nfsRafsRs],
   ["src/tests.rs", nfsTestsRs],
   ["src/toc.rs", nfsTocRs],

@@ -744,7 +744,7 @@ _sbx_bg_prefix_init() {
 _sbx_run_bg() {
   local is_live="$1"
   shift
-  if [ "$is_live" = "1" ] && [ "${#_sbx_bg_cmd[@]}" -gt 0 ]; then
+  if [ "$is_live" = "1" ] && [ -n "${_sbx_bg_cmd[*]+set}" ] && [ "${#_sbx_bg_cmd[@]}" -gt 0 ]; then
     "${_sbx_bg_cmd[@]}" "$@"
   else
     "$@"
@@ -1042,6 +1042,77 @@ _sbx_upload_part_archive() {
 
 _sbx_upload_part_nydus() {
   local nydus_py="$1" layer_py="$2" url="$3" snap_id="$4" src_upper="$5" local_keys_file="$6" toc_meta_file="$7" is_live="${8:-0}" allow_warn="${9:-1}"
+  local -a lpy_local_args=()
+  [ -n "$local_keys_file" ] && lpy_local_args=(--local-keys-file "$local_keys_file")
+  local -a toc_args=()
+  [ -n "$toc_meta_file" ] && toc_args=(--toc-meta-file "$toc_meta_file")
+
+  local sbx_nfs_bin=""
+  if [ "${SBX_DISABLE_NFS:-0}" != "1" ] && [ "${SBX_NYDUS_PACKER:-auto}" != "python" ] && declare -F _sbx_find_sbx_nfs >/dev/null 2>&1; then
+    sbx_nfs_bin=$(_sbx_find_sbx_nfs || true)
+  fi
+
+  if [ -n "$sbx_nfs_bin" ] && command -v python3 >/dev/null 2>&1; then
+    local pack_threads=0
+    [ "$is_live" = "1" ] && pack_threads=4
+    local -a rust_pack_args=(--src "$src_upper" --exclude-throwaway --compressor lz4_block --threads "$pack_threads")
+    { [ "$is_live" = "1" ] || [ "$allow_warn" = "1" ]; } && rust_pack_args+=(--live)
+    [ -n "$toc_meta_file" ] && rust_pack_args+=(--meta-out "$toc_meta_file")
+
+    local pack_err_file=""
+    pack_err_file=$(mktemp "${TMPDIR:-/tmp}/sbx-nydus-pack-err.XXXXXX" 2>/dev/null || true)
+    local rc=() pack_rc=1 put_rc=1
+    if [ -n "$pack_err_file" ]; then
+      _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" -o - 2>"$pack_err_file" \
+        | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format nydus ${toc_args[@]+"${toc_args[@]}"} ${lpy_local_args[@]+"${lpy_local_args[@]}"}
+    else
+      _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" -o - \
+        | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format nydus ${toc_args[@]+"${toc_args[@]}"} ${lpy_local_args[@]+"${lpy_local_args[@]}"}
+    fi
+    rc=("${PIPESTATUS[@]}")
+    pack_rc="${rc[0]:-1}"
+    put_rc="${rc[1]:-1}"
+
+    if [ "$put_rc" -eq 75 ]; then
+      echo "sbx: local blob-cache write-through rejected large nydus object (code=75); retrying sync S3" >&2
+      if [ -n "$pack_err_file" ]; then
+        : > "$pack_err_file" 2>/dev/null || true
+        _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" -o - 2>"$pack_err_file" \
+          | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format nydus ${toc_args[@]+"${toc_args[@]}"} --sync-s3
+      else
+        _sbx_run_bg "$is_live" "$sbx_nfs_bin" pack "${rust_pack_args[@]}" -o - \
+          | _sbx_run_bg "$is_live" python3 "$layer_py" upload --url "$url" --token-file "${SNAPSHOT_DIR}/token" --id "$snap_id" --compression zstd --part upper --format nydus ${toc_args[@]+"${toc_args[@]}"} --sync-s3
+      fi
+      rc=("${PIPESTATUS[@]}")
+      pack_rc="${rc[0]:-1}"
+      put_rc="${rc[1]:-1}"
+    fi
+
+    if [ "$pack_rc" -ne 0 ]; then
+      local pack_err_tail=""
+      if [ -n "$pack_err_file" ] && [ -s "$pack_err_file" ]; then
+        cat "$pack_err_file" >&2
+        pack_err_tail=$(awk 'NF { line = $0 } END { print line }' "$pack_err_file" 2>/dev/null || true)
+      fi
+      [ -n "$pack_err_file" ] && rm -f "$pack_err_file" 2>/dev/null || true
+      if [ -n "$pack_err_tail" ]; then
+        echo "sbx: snapshot nydus pack failed (${pack_err_tail})" >&2
+      else
+        echo "sbx: snapshot nydus pack failed" >&2
+      fi
+      return 1
+    fi
+    if [ -n "$pack_err_file" ] && [ -s "$pack_err_file" ]; then
+      grep -E '^sbx-timing:' "$pack_err_file" >&2 || true
+    fi
+    [ -n "$pack_err_file" ] && rm -f "$pack_err_file" 2>/dev/null || true
+    if [ "$put_rc" -ne 0 ]; then
+      echo "sbx: snapshot nydus upload failed (upload=$put_rc)" >&2
+      return 1
+    fi
+    return 0
+  fi
+
   [ -n "$nydus_py" ] && [ -f "$nydus_py" ] && command -v python3 >/dev/null 2>&1 || {
     echo "sbx: nydus.py missing for nydus snapshot pack" >&2
     return 1
@@ -1052,10 +1123,6 @@ _sbx_upload_part_nydus() {
     echo "sbx: nydus-image binary not found for nydus snapshot pack" >&2
     return 1
   }
-  local -a lpy_local_args=()
-  [ -n "$local_keys_file" ] && lpy_local_args=(--local-keys-file "$local_keys_file")
-  local -a toc_args=()
-  [ -n "$toc_meta_file" ] && toc_args=(--toc-meta-file "$toc_meta_file")
   local -a pack_args=(--src "$src_upper" --exclude-throwaway --nydus-image "$ni_bin")
   { [ "$is_live" = "1" ] || [ "$allow_warn" = "1" ]; } && pack_args+=(--live)
   [ -n "$toc_meta_file" ] && pack_args+=(--meta-out "$toc_meta_file")
@@ -1276,7 +1343,7 @@ _sbx_upload_snapshot() {
     if [ "$req_fmt" = "nydus" ]; then
       upper_fmt="nydus"
     elif [ "$req_fmt" = "auto" ]; then
-      if [ -n "$nydus_py" ] && [ -f "$nydus_py" ] && _sbx_find_nydus_image >/dev/null 2>&1; then
+      if _sbx_find_sbx_nfs >/dev/null 2>&1 || { [ -n "$nydus_py" ] && [ -f "$nydus_py" ] && _sbx_find_nydus_image >/dev/null 2>&1; }; then
         if [ "${SBX_UPPER_BYTES:-0}" -ge "$min_nydus_bytes" ] 2>/dev/null || [ -s "${RUN_DIR}/sbx-base-lazy-mount" ]; then
           upper_fmt="nydus"
         fi

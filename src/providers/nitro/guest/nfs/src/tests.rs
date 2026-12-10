@@ -969,3 +969,333 @@ fn test_is_cluster_local_http_and_connect_retry() {
         assert!(t0.elapsed() < std::time::Duration::from_secs(2));
     });
 }
+
+#[test]
+fn test_rust_pack_end_to_end() {
+    use crate::pack::{run_pack, PackArgs};
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixListener as StdUnixListener;
+
+    let tmp_base = std::env::temp_dir().join(format!("sbx-rust-pack-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_base);
+    let src = tmp_base.join("src");
+    std::fs::create_dir_all(src.join("srv/hl")).unwrap();
+    std::fs::create_dir_all(src.join("srv/many")).unwrap();
+    std::fs::create_dir_all(src.join("srv/opaq")).unwrap();
+    std::fs::create_dir_all(src.join("tmp")).unwrap();
+    std::fs::create_dir_all(src.join("var/cache/apt/archives")).unwrap();
+    std::fs::write(src.join("tmp/skip.txt"), b"throwaway").unwrap();
+    std::fs::write(src.join("var/cache/apt/archives/p.deb"), b"deb").unwrap();
+
+    // UNIX socket must be skipped without failing pack
+    let _sock = StdUnixListener::bind(src.join("srv/live.sock")).unwrap();
+
+    // 20 scattered small files + 220 multi-block directory entries
+    for i in 0..20 {
+        let d = src.join(format!("srv/pkg-{i:02}"));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join(format!("mod_{i:02}.ts")),
+            format!("export const ID = {i};\n").repeat(30),
+        )
+        .unwrap();
+    }
+    for i in 0..220 {
+        std::fs::write(
+            src.join(format!("srv/many/entry_{i:03}_long_filename_padding.txt")),
+            format!("val-{i}\n"),
+        )
+        .unwrap();
+    }
+
+    // Large multi-chunk compressible file (300 KiB) + incompressible pseudo-random file (180 KiB) + empty file
+    let big_comp: Vec<u8> = (0..300 * 1024).map(|i| ((i / 64) & 0xff) as u8).collect();
+    std::fs::write(src.join("srv/big_comp.bin"), &big_comp).unwrap();
+
+    let mut rand_buf = vec![0u8; 180 * 1024];
+    let mut x = 0x1234_5678_9abc_def0u64;
+    for b in &mut rand_buf {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = (x & 0xff) as u8;
+    }
+    std::fs::write(src.join("srv/rand.bin"), &rand_buf).unwrap();
+    std::fs::write(src.join("srv/empty.txt"), b"").unwrap();
+
+    // Hardlink & symlink
+    std::fs::write(src.join("srv/hl/a.txt"), b"hardlink-data\n").unwrap();
+    std::fs::hard_link(src.join("srv/hl/a.txt"), src.join("srv/hl/b.txt")).unwrap();
+    std::os::unix::fs::symlink("a.txt", src.join("srv/hl/link.lnk")).unwrap();
+
+    // Whiteout (0,0 char dev) when root + xattrs
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let set_xa = |p: &Path, k: &str, v: &[u8]| {
+        let cp = CString::new(p.as_os_str().as_bytes()).unwrap();
+        let ck = CString::new(k).unwrap();
+        unsafe { libc::lsetxattr(cp.as_ptr(), ck.as_ptr(), v.as_ptr().cast(), v.len(), 0) };
+    };
+    set_xa(&src.join("srv/hl/a.txt"), "user.kept", b"ok");
+    let mut has_whiteout = false;
+    if is_root {
+        let wo = CString::new(src.join("srv/whiteout.txt").as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mknod(wo.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(0, 0)) };
+        has_whiteout = rc == 0;
+        set_xa(&src.join("srv/opaq"), "trusted.overlay.opaque", b"y");
+        set_xa(
+            &src.join("srv/hl/a.txt"),
+            "trusted.overlay.origin",
+            b"\x00\xfb\x01\x01\n\x12\x34",
+        );
+        set_xa(
+            &src.join("srv/hl/a.txt"),
+            "security.selinux",
+            b"system_u:object_r:data_t:s0",
+        );
+    }
+
+    // Test LZ4, Zstd, None compressors + empty dir pack + prefix
+    for comp in [CompAlgo::Lz4Block, CompAlgo::Zstd, CompAlgo::None] {
+        let tag = match comp {
+            CompAlgo::Lz4Block => "lz4",
+            CompAlgo::Zstd => "zstd",
+            CompAlgo::None => "none",
+            CompAlgo::GZip => "gzip",
+        };
+        let out_nydus = tmp_base.join(format!("pack_{tag}.nydus"));
+        let meta_out = tmp_base.join(format!("meta_{tag}.json"));
+        run_pack(PackArgs {
+            src: src.to_string_lossy().into_owned(),
+            output: out_nydus.to_string_lossy().into_owned(),
+            prefix: if comp == CompAlgo::Lz4Block {
+                "work/repo".into()
+            } else {
+                String::new()
+            },
+            compressor: comp,
+            chunk_size: 131_072,
+            batch_size: 131_072,
+            threads: 4,
+            exclude_throwaway: true,
+            live: true,
+            meta_out: meta_out.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+
+        let meta_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&meta_out).unwrap()).unwrap();
+        assert_eq!(meta_json["format"], "nydus");
+        assert!(meta_json["tocFetchHintBytes"].as_u64().unwrap() > meta_json["tocSizeBytes"].as_u64().unwrap());
+
+        let blob_bytes = std::fs::read(&out_nydus).unwrap();
+        let toc = parse_nydus_toc_tail(
+            &blob_bytes[blob_bytes.len().saturating_sub(65536)..],
+            blob_bytes.len() as u64,
+        )
+        .unwrap();
+        assert!(toc.entries.contains_key("image.boot"));
+        assert!(toc.entries.contains_key("blob.meta"));
+    }
+
+    // Also test empty directory (0 chunks)
+    let empty_dir = tmp_base.join("empty_dir");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    let empty_nydus = tmp_base.join("empty.nydus");
+    run_pack(PackArgs {
+        src: empty_dir.to_string_lossy().into_owned(),
+        output: empty_nydus.to_string_lossy().into_owned(),
+        prefix: String::new(),
+        compressor: CompAlgo::Lz4Block,
+        chunk_size: 131_072,
+        batch_size: 131_072,
+        threads: 2,
+        exclude_throwaway: true,
+        live: false,
+        meta_out: String::new(),
+    })
+    .unwrap();
+
+    // Serve the LZ4 prefixed pack over HTTP Range and verify reads + <=2 Range GETs on 20 small files
+    let lz4_bytes = std::fs::read(tmp_base.join("pack_lz4.nydus")).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async move {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let blob_arc = Arc::new(lz4_bytes);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let b = blob_arc.clone();
+                let h = hits_c.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut sock);
+                    loop {
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if req_line.trim().is_empty() {
+                            break;
+                        }
+                        let is_head = req_line.starts_with("HEAD ");
+                        let mut range_hdr: Option<String> = None;
+                        loop {
+                            let mut hl = String::new();
+                            reader.read_line(&mut hl).await.unwrap();
+                            if hl.trim().is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = hl.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("range") {
+                                    range_hdr = Some(v.trim().to_string());
+                                }
+                            }
+                        }
+                        if is_head {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                b.len()
+                            );
+                            let _ = reader.get_mut().write_all(hdr.as_bytes()).await;
+                        } else if let Some(rh) = range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_string)) {
+                            h.fetch_add(1, Ordering::Relaxed);
+                            let (a, z) = rh.split_once('-').unwrap();
+                            let (start, end) = if a.is_empty() {
+                                let suf: usize = z.parse().unwrap();
+                                (b.len().saturating_sub(suf), b.len() - 1)
+                            } else {
+                                let s: usize = a.parse().unwrap();
+                                let e: usize = if z.is_empty() { b.len() - 1 } else { z.parse().unwrap() };
+                                (s, e.min(b.len() - 1))
+                            };
+                            let slice = &b[start..=end];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\n\r\n",
+                                b.len(),
+                                slice.len()
+                            );
+                            let w = reader.get_mut();
+                            let _ = w.write_all(hdr.as_bytes()).await;
+                            let _ = w.write_all(slice).await;
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                b.len()
+                            );
+                            let w = reader.get_mut();
+                            let _ = w.write_all(hdr.as_bytes()).await;
+                            let _ = w.write_all(&b).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut cfg = HashMap::new();
+        cfg.insert(
+            "rp".into(),
+            LayerConfig {
+                url: format!("http://127.0.0.1:{port}/pack.nydus"),
+                fallback_url: String::new(),
+                refresh_url: String::new(),
+                refresh_token_file: String::new(),
+                local_file: String::new(),
+                size_bytes: 0,
+                prefer_pull_through: false,
+            },
+        );
+        let reg = LayerRegistry::new(cfg, None).unwrap();
+        let (boot_bytes, blob_meta_opt, _toc, rtts) = reg.extract_boot("rp", 0).await.unwrap();
+        assert_eq!(rtts, 1);
+        assert!(blob_meta_opt.is_some());
+        let boot_str = String::from_utf8_lossy(&boot_bytes);
+        assert!(!boot_str.contains("origin"));
+        assert!(!boot_str.contains("selinux"));
+
+        let img = RafsImage::from_boot(boot_bytes, blob_meta_opt).unwrap();
+        let fetcher = ChunkFetcher::new(reg, 16);
+        let vfs = NfsVfs::new(fetcher, false);
+        vfs.mount_part("rp".into(), "/tmp/fake-rp".into(), img, Some(0));
+
+        let root_fid = vfs.path_to_fid(b"/rp").unwrap();
+        let work_fid = vfs.lookup(root_fid, b"work").unwrap();
+        let repo_fid = vfs.lookup(work_fid, b"repo").unwrap();
+        let srv_fid = vfs.lookup(repo_fid, b"srv").unwrap();
+
+        // Excluded throwaways & sockets absent
+        let tmp_fid = vfs.lookup(repo_fid, b"tmp").unwrap();
+        assert!(vfs.lookup(tmp_fid, b"skip.txt").is_err());
+        assert!(vfs.lookup(srv_fid, b"live.sock").is_err());
+
+        // Multi-block directory binary lookup works on all 220 entries
+        let many_fid = vfs.lookup(srv_fid, b"many").unwrap();
+        for idx in [0, 77, 219] {
+            let fnm = format!("entry_{idx:03}_long_filename_padding.txt");
+            let efid = vfs.lookup(many_fid, fnm.as_bytes()).unwrap();
+            let (d, _) = vfs.read(efid, 0, 64).await.unwrap();
+            assert_eq!(d, format!("val-{idx}\n").as_bytes());
+        }
+
+        // Empty file, hardlink, symlink
+        let empty_fid = vfs.lookup(srv_fid, b"empty.txt").unwrap();
+        assert_eq!(vfs.getattr(empty_fid).unwrap().size, 0);
+
+        let hl_fid = vfs.lookup(srv_fid, b"hl").unwrap();
+        let a_fid = vfs.lookup(hl_fid, b"a.txt").unwrap();
+        let b_fid = vfs.lookup(hl_fid, b"b.txt").unwrap();
+        assert_eq!(vfs.getattr(a_fid).unwrap().fileid, vfs.getattr(b_fid).unwrap().fileid);
+        let (ha, _) = vfs.read(a_fid, 0, 64).await.unwrap();
+        assert_eq!(ha, b"hardlink-data\n");
+        let lnk_fid = vfs.lookup(hl_fid, b"link.lnk").unwrap();
+        assert_eq!(vfs.readlink(lnk_fid).unwrap(), b"a.txt");
+
+        if has_whiteout {
+            let wo_fid = vfs.lookup(srv_fid, b"whiteout.txt").unwrap();
+            let wa = vfs.getattr(wo_fid).unwrap();
+            assert_eq!(wa.rdev_major, 0);
+            assert_eq!(wa.rdev_minor, 0);
+        }
+        if is_root {
+            let op_fid = vfs.lookup(srv_fid, b"opaq").unwrap();
+            let (entries, eof_op) = vfs.readdir(op_fid, 0, 64, false).unwrap();
+            assert!(eof_op);
+            assert_eq!(entries.len(), 2); // "." and ".."
+        }
+
+        // Measure HTTP Range GETs across 20 scattered small files (tiered batch -> <= 2 GETs!)
+        hits.store(0, Ordering::Relaxed);
+        for i in 0..20 {
+            let pd = vfs.lookup(srv_fid, format!("pkg-{i:02}").as_bytes()).unwrap();
+            let mf = vfs.lookup(pd, format!("mod_{i:02}.ts").as_bytes()).unwrap();
+            let (d, _) = vfs.read(mf, 0, 4096).await.unwrap();
+            assert_eq!(d, format!("export const ID = {i};\n").repeat(30).as_bytes());
+        }
+        assert!(hits.load(Ordering::Relaxed) <= 2, "expected <=2 range GETs, got {}", hits.load(Ordering::Relaxed));
+
+        // Multi-chunk compressible + incompressible random reads
+        let bf = vfs.lookup(srv_fid, b"big_comp.bin").unwrap();
+        let (b1, _) = vfs.read(bf, 0, 150 * 1024).await.unwrap();
+        let (b2, eof) = vfs.read(bf, 150 * 1024, 150 * 1024).await.unwrap();
+        assert!(eof);
+        let mut big_read = Vec::with_capacity(big_comp.len());
+        big_read.extend_from_slice(&b1);
+        big_read.extend_from_slice(&b2);
+        assert_eq!(big_read, big_comp);
+
+        let rf = vfs.lookup(srv_fid, b"rand.bin").unwrap();
+        let (r1, _) = vfs.read(rf, 0, 131_072).await.unwrap();
+        let (r2, _) = vfs.read(rf, 131_072, 131_072).await.unwrap();
+        let mut rread = Vec::with_capacity(rand_buf.len());
+        rread.extend_from_slice(&r1);
+        rread.extend_from_slice(&r2);
+        assert_eq!(rread, rand_buf);
+    });
+
+    let _ = std::fs::remove_dir_all(&tmp_base);
+}

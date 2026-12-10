@@ -2,6 +2,7 @@
 
 mod fetcher;
 mod nfs3;
+mod pack;
 mod rafs;
 mod toc;
 mod vfs_impl;
@@ -14,7 +15,8 @@ use fetcher::{
     LayerRegistry, LayersFileConfig, DEFAULT_CACHE_MB,
 };
 use nfs3::NfsServer;
-use rafs::{decompress_blob_meta, RafsImage};
+use pack::{run_pack, PackArgs};
+use rafs::{decompress_blob_meta, CompAlgo, RafsImage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -119,8 +121,89 @@ struct AppCtx {
 
 fn usage() {
     eprintln!(
-        "usage: sbx-nfs daemon --control-sock PATH --port-file PATH --pid-file PATH [options]"
+        "usage: sbx-nfs <daemon|pack> ...\n  sbx-nfs daemon --control-sock PATH --port-file PATH --pid-file PATH [options]\n  sbx-nfs pack --src DIR -o FILE|--output FILE [options]"
     );
+}
+
+fn parse_u32_radixed(v: &str, flag: &str) -> Result<u32, (i32, String)> {
+    if let Some(hex_s) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        u32::from_str_radix(hex_s, 16)
+    } else {
+        v.parse::<u32>()
+    }
+    .map_err(|_| (2, format!("sbx: invalid {flag} {v:?}")))
+}
+
+fn parse_pack_args(args: &[String]) -> Result<PackArgs, (i32, String)> {
+    let mut out = PackArgs {
+        src: String::new(),
+        output: String::new(),
+        prefix: String::new(),
+        compressor: CompAlgo::Lz4Block,
+        chunk_size: 131_072,
+        batch_size: 131_072,
+        threads: 0,
+        exclude_throwaway: false,
+        live: false,
+        meta_out: String::new(),
+    };
+    let mut i = 1usize;
+    let take_val = |idx: &mut usize, flag: &str| -> Result<String, (i32, String)> {
+        if *idx + 1 >= args.len() {
+            return Err((2, format!("sbx: missing value for {flag}")));
+        }
+        *idx += 1;
+        Ok(args[*idx].clone())
+    };
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--src" => out.src = take_val(&mut i, a)?,
+            "-o" | "--output" => out.output = take_val(&mut i, a)?,
+            "--prefix" => out.prefix = take_val(&mut i, a)?,
+            "--meta-out" => out.meta_out = take_val(&mut i, a)?,
+            "--compressor" => {
+                let v = take_val(&mut i, a)?;
+                out.compressor = match v.as_str() {
+                    "lz4_block" => CompAlgo::Lz4Block,
+                    "zstd" => CompAlgo::Zstd,
+                    "none" => CompAlgo::None,
+                    _ => {
+                        return Err((
+                            2,
+                            format!("sbx: unsupported --compressor {v:?} (expected lz4_block, zstd, none)"),
+                        ))
+                    }
+                };
+            }
+            "--chunk-size" => {
+                let v = take_val(&mut i, a)?;
+                out.chunk_size = parse_u32_radixed(&v, a)?;
+            }
+            "--batch-size" => {
+                let v = take_val(&mut i, a)?;
+                out.batch_size = parse_u32_radixed(&v, a)?;
+            }
+            "--threads" => {
+                let v = take_val(&mut i, a)?;
+                out.threads = v
+                    .parse::<usize>()
+                    .map_err(|_| (2, format!("sbx: invalid --threads {v:?}")))?;
+            }
+            "--exclude-throwaway" => out.exclude_throwaway = true,
+            "--live" => out.live = true,
+            "--help" | "-h" => {
+                usage();
+                std::process::exit(0);
+            }
+            other => return Err((2, format!("sbx: unknown option {other:?}"))),
+        }
+        i += 1;
+    }
+    if out.src.is_empty() || out.output.is_empty() {
+        return Err((2, "sbx: pack requires --src and -o/--output".into()));
+    }
+    Ok(out)
 }
 
 fn parse_args(args: &[String]) -> Result<DaemonArgs, (i32, String)> {
@@ -715,6 +798,24 @@ fn emit_timing(line: &str) {
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.len() == 1 && (argv[0] == "--version" || argv[0] == "-V" || argv[0] == "version") {
+        println!("sbx-nfs 0.1.0");
+        std::process::exit(0);
+    }
+    if argv.first().map(|s| s.as_str()) == Some("pack") {
+        let pack_args = match parse_pack_args(&argv) {
+            Ok(a) => a,
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                std::process::exit(code);
+            }
+        };
+        if let Err(e) = run_pack(pack_args) {
+            eprintln!("sbx: {e}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
     let args = match parse_args(&argv) {
         Ok(a) => a,
         Err((code, msg)) => {

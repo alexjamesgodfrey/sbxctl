@@ -3252,7 +3252,7 @@ SNAPSHOT_DIR="${join(work, "snap")}"
 _sbx_find_nydus_image() { echo "${fakeNydusImage}"; }
 _sbx_upload_part_nydus "${fakeNydusPy}" "${fakeLayerPy}" "http://127.0.0.1:9" "s1" "${src}" "" "" "0" "1"`,
       ],
-      { env: { ...process.env, ARGS_OUT: argsOut }, encoding: "utf8" },
+      { env: { ...process.env, ARGS_OUT: argsOut, SBX_NYDUS_PACKER: "python" }, encoding: "utf8" },
     )
     expect(okRes.status).toBe(0)
     expect(readFileSync(argsOut, "utf8")).toContain("--live")
@@ -3270,7 +3270,7 @@ SNAPSHOT_DIR="${join(work, "snap")}"
 _sbx_find_nydus_image() { echo "${fakeNydusImage}"; }
 _sbx_upload_part_nydus "${fakeNydusPy}" "${fakeLayerPy}" "http://127.0.0.1:9" "s1" "${src}" "" "" "0" "1"`,
       ],
-      { env: { ...process.env, ARGS_OUT: argsOut, FAKE_NYDUS_FAIL: "1" }, encoding: "utf8" },
+      { env: { ...process.env, ARGS_OUT: argsOut, FAKE_NYDUS_FAIL: "1", SBX_NYDUS_PACKER: "python" }, encoding: "utf8" },
     )
     expect(failRes.status).not.toBe(0)
     expect(failRes.stderr).toContain("sbx: snapshot nydus pack failed (tar stream failed (2): ./vanished: No such file)")
@@ -3578,6 +3578,229 @@ _sbx_is_lazy_mp_live "${work}/nr/base" && echo "LIVE_OK" || echo "LIVE_FAIL"`,
 
       await unixReq("POST", "/unmount-part", { part: "base" })
       await unixReq("POST", "/shutdown", {})
+    } finally {
+      srv.close()
+      try {
+        const dp = Number(readFileSync(pidFile, "utf8").trim())
+        if (dp > 1) process.kill(dp, "SIGKILL")
+      } catch {}
+    }
+  })
+
+  test("launch.sh _sbx_upload_part_nydus streams Rust sbx-nfs pack -o - with zero temp .nydus files, passing nydus.py inspect, nydus-image check, and sbx-nfs daemon READ", async () => {
+    const nfsBin = [process.env.SBX_NFS_BIN, "/tmp/sbx-nfs-build/sbx-nfs", "/usr/local/bin/sbx-nfs"].find(
+      (p) => typeof p === "string" && p.length > 0 && existsSync(p),
+    )
+    const niBin = existsSync("/tmp/sbx-nfs-build/nydus-image")
+      ? "/tmp/sbx-nfs-build/nydus-image"
+      : ensureTestNydusBins().nydusImage
+    if (!nfsBin || !hasPython) return
+
+    const work = mkTmpDir("sbx-rust-stream-pipe-")
+    const diskDir = join(work, "disk")
+    const snapDir = join(work, "snap")
+    const srcDir = join(work, "src")
+    mkdirSync(diskDir, { recursive: true })
+    mkdirSync(snapDir, { recursive: true })
+    mkdirSync(join(srcDir, "dir"), { recursive: true })
+    writeFileSync(join(snapDir, "token"), "tok-stream")
+    writeFileSync(join(srcDir, "dir", "streamed.txt"), "rust-stream-verified\n".repeat(10))
+
+    const streamedOut = join(work, "streamed.nydus")
+    const tocMetaFile = join(work, "toc-meta.json")
+    const metaAtEofFile = join(work, "meta-at-eof.txt")
+    const diskTmpCountFile = join(work, "disk-tmp-count.txt")
+    const fakeLayerPy = join(work, "fake_layer_stream.py")
+    writeFileSync(
+      fakeLayerPy,
+      `import glob, os, sys
+raw = sys.stdin.buffer.read()
+open(os.environ["STREAMED_OUT"], "wb").write(raw)
+tmps = glob.glob(os.path.join(os.environ["DISK_DIR"], ".sbx-pack-*"))
+open(os.environ["DISK_TMP_COUNT"], "w").write(str(len(tmps)))
+toc_arg = sys.argv[sys.argv.index("--toc-meta-file") + 1]
+open(os.environ["META_AT_EOF"], "w").write(open(toc_arg).read() if os.path.isfile(toc_arg) else "MISSING")
+`,
+    )
+
+    const res = spawnSync(
+      "bash",
+      [
+        "-c",
+        `SBX_LAUNCH_LIB_ONLY=1 source "${LAUNCH_SH}"
+DISK="${diskDir}"
+RUN_DIR="${work}"
+NITRO_DIR="${work}"
+SNAPSHOT_DIR="${snapDir}"
+SBX_NFS_BIN="${nfsBin}"
+_sbx_upload_part_nydus "${NYDUS_PY}" "${fakeLayerPy}" "http://127.0.0.1:9" "s-rust" "${srcDir}" "" "${tocMetaFile}" "1" "1"`,
+      ],
+      {
+        env: {
+          ...process.env,
+          STREAMED_OUT: streamedOut,
+          DISK_DIR: diskDir,
+          DISK_TMP_COUNT: diskTmpCountFile,
+          META_AT_EOF: metaAtEofFile,
+        },
+        encoding: "utf8",
+      },
+    )
+    if (res.status !== 0) {
+      throw new Error(`streamed _sbx_upload_part_nydus failed (${res.status}):\n${res.stderr}`)
+    }
+    expect(res.stderr).toContain("sbx-timing: phase=nydus_pack mode=rust")
+    expect(readFileSync(diskTmpCountFile, "utf8").trim()).toBe("0")
+    expect(readdirSync(diskDir)).toEqual([])
+    const metaParsed = JSON.parse(readFileSync(metaAtEofFile, "utf8")) as { format?: string; compressor?: string; tocSizeBytes?: number }
+    expect(metaParsed.format).toBe("nydus")
+    expect(metaParsed.compressor).toBe("lz4_block")
+    expect((metaParsed.tocSizeBytes ?? 0) > 0).toBe(true)
+
+    const insp = spawnSync("python3", [NYDUS_PY, "inspect", "--file", streamedOut], { encoding: "utf8" })
+    expect(insp.status).toBe(0)
+    expect((JSON.parse(insp.stdout) as { format?: string }).format).toBe("nydus")
+
+    const bootOut = join(work, "extracted.boot")
+    const eb = spawnSync("python3", [NYDUS_PY, "extract-boot", "--local-file", streamedOut, "--out", bootOut], { encoding: "utf8" })
+    expect(eb.status).toBe(0)
+    if (niBin) {
+      const chk = spawnSync(niBin, ["check", "-B", bootOut], { encoding: "utf8" })
+      expect(chk.status).toBe(0)
+    }
+
+    // Also serve streamedOut and verify sbx-nfs daemon reads dir/streamed.txt over live TCP NFSv3
+    const blobBytes = readFileSync(streamedOut)
+    const srv = createServer((req, resHttp) => {
+      const rng = req.headers.range
+      if (typeof rng === "string" && rng.startsWith("bytes=")) {
+        const spec = rng.slice(6)
+        const [a, b] = spec.split("-")
+        const start = a === "" ? Math.max(0, blobBytes.length - Number(b)) : Number(a)
+        const end = a === "" || !b ? blobBytes.length - 1 : Math.min(blobBytes.length - 1, Number(b))
+        const slice = blobBytes.subarray(start, end + 1)
+        resHttp.writeHead(206, {
+          "Content-Range": `bytes ${start}-${end}/${blobBytes.length}`,
+          "Content-Length": String(slice.length),
+          "Accept-Ranges": "bytes",
+        })
+        resHttp.end(slice)
+        return
+      }
+      resHttp.writeHead(200, { "Content-Length": String(blobBytes.length) })
+      resHttp.end(blobBytes)
+    })
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r))
+    const addr = srv.address() as { port: number }
+    const ctrlSock = join(work, "ctrl.sock")
+    const cfgFile = join(work, "layers.json")
+    const portFile = join(work, "daemon.port")
+    const pidFile = join(work, "daemon.pid")
+    writeFileSync(cfgFile, "{}\n")
+
+    const startDaemon = await runCmd(nfsBin, [
+      "daemon",
+      "--control-sock",
+      ctrlSock,
+      "--config-file",
+      cfgFile,
+      "--port-file",
+      portFile,
+      "--pid-file",
+      pidFile,
+      "--no-mount",
+      "--daemon",
+    ])
+    expect(startDaemon.status).toBe(0)
+    try {
+      const mRes = await new Promise<{ status: number; body: Record<string, unknown> }>((resolvePromise, reject) => {
+        const payload = Buffer.from(
+          JSON.stringify({
+            keep_existing: false,
+            layers: [{ part: "base", url: `http://127.0.0.1:${addr.port}/s.nydus`, mount: join(work, "mp") }],
+          }),
+          "utf8",
+        )
+        const req = httpRequest(
+          {
+            socketPath: ctrlSock,
+            path: "/mount-stack",
+            method: "POST",
+            headers: { "content-type": "application/json", "content-length": String(payload.byteLength) },
+          },
+          (r) => {
+            const chunks: Buffer[] = []
+            r.on("data", (c: Buffer) => chunks.push(c))
+            r.on("end", () =>
+              resolvePromise({
+                status: r.statusCode ?? 0,
+                body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+              }),
+            )
+          },
+        )
+        req.on("error", reject)
+        req.write(payload)
+        req.end()
+      })
+      expect(mRes.status).toBe(200)
+      const nfsPort = Number(mRes.body.nfsPort)
+      const sock = createConnection({ host: "127.0.0.1", port: nfsPort })
+      await new Promise<void>((r) => sock.once("connect", r))
+      const recvBufs: Buffer[] = []
+      let recvLen = 0
+      const readExactly = async (n: number): Promise<Buffer> => {
+        while (recvLen < n) {
+          await new Promise<void>((r) => sock.once("data", (d: Buffer) => {
+            recvBufs.push(d)
+            recvLen += d.length
+            r()
+          }))
+        }
+        const merged = Buffer.concat(recvBufs)
+        recvBufs.length = 0
+        if (merged.length > n) {
+          recvBufs.push(merged.subarray(n))
+          recvLen = merged.length - n
+        } else {
+          recvLen = 0
+        }
+        return merged.subarray(0, n)
+      }
+      const xdrOpaque = (b: Buffer): Buffer => {
+        const pad = (4 - (b.length % 4)) % 4
+        const out = Buffer.alloc(4 + b.length + pad)
+        out.writeUInt32BE(b.length, 0)
+        b.copy(out, 4)
+        return out
+      }
+      const callRpc = async (xid: number, prog: number, vers: number, proc: number, args: Buffer): Promise<Buffer> => {
+        const hdr = Buffer.alloc(40)
+        ;[xid, 0, 2, prog, vers, proc, 0, 0, 0, 0].forEach((v, idx) => hdr.writeUInt32BE(v, idx * 4))
+        const payload = Buffer.concat([hdr, args])
+        const rm = Buffer.alloc(4)
+        rm.writeUInt32BE((0x80000000 | payload.length) >>> 0, 0)
+        sock.write(Buffer.concat([rm, payload]))
+        const rh = await readExactly(4)
+        const rlen = rh.readUInt32BE(0) & 0x7fffffff
+        return readExactly(rlen)
+      }
+      const mntRes = await callRpc(1, 100005, 3, 1, xdrOpaque(Buffer.from("/base")))
+      const rootFh = mntRes.subarray(32, 32 + mntRes.readUInt32BE(28))
+      const dirRes = await callRpc(2, 100003, 3, 3, Buffer.concat([xdrOpaque(rootFh), xdrOpaque(Buffer.from("dir"))]))
+      const dirFh = dirRes.subarray(32, 32 + dirRes.readUInt32BE(28))
+      const fRes = await callRpc(3, 100003, 3, 3, Buffer.concat([xdrOpaque(dirFh), xdrOpaque(Buffer.from("streamed.txt"))]))
+      const fFh = fRes.subarray(32, 32 + fRes.readUInt32BE(28))
+      const tailArgs = Buffer.alloc(12)
+      tailArgs.writeBigUInt64BE(0n, 0)
+      tailArgs.writeUInt32BE(512, 8)
+      const rdRes = await callRpc(4, 100003, 3, 6, Buffer.concat([xdrOpaque(fFh), tailArgs]))
+      expect(rdRes.readUInt32BE(24)).toBe(0)
+      const hasAttr = rdRes.readUInt32BE(28)
+      const off = 32 + (hasAttr ? 84 : 0)
+      const rlen = rdRes.readUInt32BE(off + 8)
+      expect(rdRes.subarray(off + 12, off + 12 + rlen).toString("utf8")).toBe("rust-stream-verified\n".repeat(10))
+      sock.destroy()
     } finally {
       srv.close()
       try {
