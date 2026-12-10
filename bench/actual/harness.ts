@@ -35,7 +35,8 @@ export interface SbxExecResult {
 }
 
 const cleanupByCtx = new WeakMap<ActualRunContext, ActualCleanup>()
-const isNotFoundMessage = (out: string): boolean => /not found|no such|does not exist|unknown sandbox|not\s+a\s+sandbox/i.test(out)
+const isNotFoundMessage = (out: string): boolean =>
+  /not found|no such|does not exist|unknown sandbox|not\s+a\s+sandbox|holds no reservation|no room is held/i.test(out)
 
 /** Tracks created sandboxes, active child processes, and warm reservations for guaranteed teardown. */
 export class ActualCleanup {

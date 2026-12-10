@@ -485,4 +485,120 @@ process.on("SIGTERM", () => { s.stop(true); process.exit(0) })
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test("lifecycle and snapshot-restore support --warm pre-reservation and cleanup ignores consumed reservations", async () => {
+    const seen: Array<{ argv: string[] }> = []
+    const logs: string[] = []
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/healthz") return new Response("ok\n")
+        if (url.pathname === "/v1/call") {
+          const body = (await req.json()) as { argv: string[] }
+          seen.push({ argv: body.argv })
+          const [cmd, sub] = body.argv
+          if (cmd === "reserve" && sub === "rm") {
+            return Response.json({
+              code: 1,
+              stdout: "",
+              stderr: 'sbx: profile benchp holds no reservation with key "bench-w1-lc" (it holds none)\n',
+            })
+          }
+          if (cmd === "run") {
+            const cmdStr = body.argv.slice(body.argv.indexOf("--") + 1).join(" ")
+            if (cmdStr.includes("echo ok")) return Response.json({ code: 0, stdout: "ok\n", stderr: "" })
+            if (cmdStr.includes("sbx-bench-marker")) return Response.json({ code: 0, stdout: "bench-ok\n", stderr: "" })
+            if (cmdStr.includes("sbx-bench-state")) return Response.json({ code: 0, stdout: "initial-state\n", stderr: "" })
+            return Response.json({ code: 0, stdout: "", stderr: "" })
+          }
+          if (cmd === "snapshot") {
+            return Response.json({ code: 0, stdout: JSON.stringify({ snapshotId: "nitro:s3:snap-w1" }), stderr: "" })
+          }
+          return Response.json({ code: 0, stdout: "{}", stderr: "" })
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+
+    try {
+      const lcCtx: ActualRunContext = {
+        profile: "benchp",
+        sbxCmd: ["sbx"],
+        serverUrl: `http://127.0.0.1:${srv.port}`,
+        concurrency: 1,
+        iterations: 2,
+        execCount: 1,
+        warm: true,
+        keepOnFail: false,
+        dryRun: false,
+        runId: "w1",
+        log: (msg) => {
+          logs.push(msg)
+        },
+      }
+      const lcCleanup = new ActualCleanup(lcCtx)
+      const lcResults = await lifecycleSuite.run(lcCtx, lcCleanup)
+      await lcCleanup.dispose(false)
+
+      expect(lcResults.every((r) => r.passed)).toBe(true)
+      expect(lcResults.find((r) => r.id === "actual.cold-tti")?.metrics).toMatchObject({ warm: true })
+      expect(lcResults.find((r) => r.id === "actual.sleep-and-wake")?.metrics).toMatchObject({ warm: true })
+      expect(seen[0]!.argv).toEqual([
+        "reserve",
+        "--count",
+        "3",
+        "--warm",
+        "--key",
+        "bench-w1-lc",
+        "--ttl",
+        "30m",
+        "--wait",
+        "--json",
+      ])
+      const upCalls = seen.filter((c) => c.argv[0] === "up")
+      expect(upCalls).toHaveLength(3)
+      for (const c of upCalls) {
+        expect(c.argv).toContain("--reserve-key")
+        expect(c.argv).toContain("bench-w1-lc")
+      }
+      expect(logs.some((l) => l.includes("warning:"))).toBe(false)
+
+      seen.length = 0
+      logs.length = 0
+      const srCtx: ActualRunContext = { ...lcCtx, iterations: 1, runId: "w2" }
+      const srCleanup = new ActualCleanup(srCtx)
+      const srResults = await snapshotRestoreSuite.run(srCtx, srCleanup)
+      await srCleanup.dispose(false)
+
+      expect(srResults.every((r) => r.passed)).toBe(true)
+      expect(srResults.find((r) => r.id === "actual.live-snapshot")?.metrics).toMatchObject({
+        warm: true,
+        snapshotId: "nitro:s3:snap-w1",
+      })
+      expect(srResults.find((r) => r.id === "actual.fork-from-snapshot")?.metrics).toMatchObject({ warm: true })
+      expect(seen[0]!.argv).toEqual([
+        "reserve",
+        "--count",
+        "2",
+        "--warm",
+        "--key",
+        "bench-w2-sr",
+        "--ttl",
+        "30m",
+        "--wait",
+        "--json",
+      ])
+      const srUpCalls = seen.filter((c) => c.argv[0] === "up")
+      expect(srUpCalls).toHaveLength(2)
+      for (const c of srUpCalls) {
+        expect(c.argv).toContain("--reserve-key")
+        expect(c.argv).toContain("bench-w2-sr")
+      }
+      expect(logs.some((l) => l.includes("warning:"))).toBe(false)
+    } finally {
+      srv.stop(true)
+    }
+  })
 })
