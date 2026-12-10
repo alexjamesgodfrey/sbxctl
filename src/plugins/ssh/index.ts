@@ -227,13 +227,15 @@ const forwardArgs = (ctx: SandboxContext, allocation: Allocation) => [
 
 const waitForHttp = async (url: string, seconds: number) => {
   const deadline = Date.now() + seconds * 1000
+  const fetchMs = Math.min(2000, Math.max(50, Math.round(seconds * 1000)))
   while (Date.now() < deadline) {
     try {
-      const r = await fetch(url, { signal: AbortSignal.timeout(2000) })
+      const r = await fetch(url, { signal: AbortSignal.timeout(fetchMs) })
       if (r.status < 500) return true
     } catch {
       // not yet
     }
+    if (Date.now() >= deadline) break
     await sleep(25)
   }
   return false
@@ -354,6 +356,14 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     for (const line of made.stdout.split("\n")) if (line.startsWith("[sbx]")) ctx.say(line.slice(6))
   }
 
+  const stopForwarders = (name: string) => {
+    end(forwarderPid(name))
+    rmSync(pidPath(name), { force: true })
+    end(lenderPid(name))
+    rmSync(lendPidPath(name), { force: true })
+    rmSync(tokenPath(name), { force: true })
+  }
+
   /** This machine's host entry and forwarder for a sandbox its person was let in to. */
   const connect = async (ctx: SandboxContext, instance: Instance) => {
     const { name } = ctx.sandbox
@@ -373,7 +383,21 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     const alreadyStarted = s.startedEarly.delete(name)
     const pendingToken = s.preTokens.get(name)
     s.preTokens.delete(name)
-    if (!alreadyStarted && !forwarderPid(name)) {
+    const first = Object.entries(allocation.clients)[0]
+    let runningPid = !alreadyStarted ? forwarderPid(name) : 0
+    if (!alreadyStarted && runningPid && first) {
+      if (!(await reachable(`http://127.0.0.1:${first[1]}/`, 0.25))) {
+        end(runningPid)
+        rmSync(pidPath(name), { force: true })
+        rmSync(tokenPath(name), { force: true })
+        const deadline = Date.now() + 500
+        while (Date.now() < deadline && !(await free(first[1]))) {
+          await sleep(15)
+        }
+        runningPid = 0
+      }
+    }
+    if (!alreadyStarted && !runningPid) {
       const made = ctx.provider.ephemeralConnectTokens ? null : (pendingToken ? await pendingToken : await mintToken(instance))
       if (made) writeJson(tokenPath(name), cachedToken(instance.id, made))
       start(ctx.profile.name, name, args, proxyCommand(ctx.profile.name, name, false))
@@ -386,7 +410,6 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
         break
       }
     }
-    const first = Object.entries(allocation.clients)[0]
     if (first && !(await reachable(`http://127.0.0.1:${first[1]}/`, 90))) {
       ctx.say(`warning: ${name}'s ${first[0]} isn't reachable at http://127.0.0.1:${first[1]} yet (see ${logPath(name)})`)
     }
@@ -748,6 +771,15 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
     ready: async (ctx, instance) => {
       await connect(ctx, instance)
     },
+    beforeSleep: (ctx) => {
+      if (served()) return
+      const { name } = ctx.sandbox
+      const s = regState(ctx.registry)
+      s.earlyForward.delete(name)
+      s.startedEarly.delete(name)
+      s.preTokens.delete(name)
+      stopForwarders(name)
+    },
     info: async (ctx) => {
       const allocation = allocated(ctx.sandbox.name)
       return [
@@ -769,13 +801,10 @@ export const ssh = (options: SshOptions = {}, overrides: SshOverrides = {}): San
       s.createdPrep.delete(name)
       s.earlyForward.delete(name)
       s.startedEarly.delete(name)
-      end(forwarderPid(name))
-      end(lenderPid(name))
-      rmSync(lendPidPath(name), { force: true })
+      stopForwarders(name)
       rmSync(lendLogPath(name), { force: true })
       setHost(name, null)
       noteAwake(name)
-      rmSync(tokenPath(name), { force: true })
       const all = readJson<Record<string, Allocation>>(portsPath(), {})
       delete all[name]
       writeJson(portsPath(), all)
