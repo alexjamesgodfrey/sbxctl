@@ -9,8 +9,11 @@ import {
   BASE_SNAPSHOT_ANN,
   createInProcessSchedulerClient,
   createNitroSchedulerClient,
+  existingNodesHeadroom,
+  isReclaimableStandby,
   NitroSchedulerRegistry,
   OVERLAY_ANN,
+  rankNodes,
   rankStandbyCandidates,
   startNitroSchedulerServer,
   type KubeObject,
@@ -19,7 +22,7 @@ import { createCluster } from "../src/providers/nitro/cluster.ts"
 import { imageHash, resolveNitroOptions, setInProcessNitroScheduler } from "../src/providers/nitro/index.ts"
 import { createAwsServices, generateEphemeralCa } from "../src/providers/nitro/aws.ts"
 import { createImageBuilder } from "../src/providers/nitro/images.ts"
-import { AGENT_NONCE_ANN, defaultNitroTransport, type NitroTransport } from "../src/providers/nitro/types.ts"
+import { AGENT_NONCE_ANN, defaultNitroTransport, RESERVATION_KEY, type NitroTransport } from "../src/providers/nitro/types.ts"
 import {
   AgentRequestError,
   type AgentClaimStreamResult,
@@ -1391,5 +1394,508 @@ describe("Peak-50 Seam: cluster.ts 50-way warm-standby concurrency and standby l
       () => {},
     )
     expect(ok.pod).toBe("warm-p50-01")
+  })
+})
+
+describe("control-plane warm standby preemption & existing node headroom", () => {
+  const mkNodeObj = (
+    name: string,
+    opts: { readonly cpu?: string; readonly memory?: string; readonly arch?: string; readonly ready?: boolean; readonly unschedulable?: boolean; readonly images?: string[]; readonly taints?: Array<{ effect: string }> } = {},
+  ): KubeObject => ({
+    kind: "Node",
+    metadata: { name, labels: { "kubernetes.io/arch": opts.arch ?? "arm64" } },
+    spec: {
+      ...(opts.unschedulable ? { unschedulable: true } : {}),
+      ...(opts.taints ? { taints: opts.taints } : {}),
+    },
+    status: {
+      conditions: [{ type: "Ready", status: opts.ready === false ? "False" : "True" }],
+      allocatable: { cpu: opts.cpu ?? "16", memory: opts.memory ?? "64Gi", pods: "110" },
+      ...(opts.images?.length ? { images: [{ names: opts.images }] } : {}),
+    },
+  })
+
+  const mkPodObj = (
+    name: string,
+    nodeName: string,
+    opts: {
+      readonly cpu?: string
+      readonly memory?: string
+      readonly role?: string
+      readonly app?: string
+      readonly reserveKey?: string
+      readonly expiresAt?: string
+      readonly createdAt?: string
+    } = {},
+  ): KubeObject => ({
+    kind: "Pod",
+    metadata: {
+      name,
+      namespace: "sbx",
+      creationTimestamp: opts.createdAt ?? "2026-12-09T00:00:00Z",
+      labels: {
+        "sbxctl.dev/app": opts.app ?? "sbx",
+        "sbxctl.dev/role": opts.role ?? "standby",
+        ...(opts.reserveKey ? { [RESERVATION_KEY]: opts.reserveKey } : {}),
+      },
+      ...(opts.expiresAt ? { annotations: { "sbxctl.dev/expires": opts.expiresAt } } : {}),
+    },
+    spec: {
+      nodeName,
+      containers: [{ name: "sandbox", resources: { requests: { cpu: opts.cpu ?? "4", memory: opts.memory ?? "8Gi" } } }],
+    },
+    status: { phase: "Running", podIP: "10.0.1.10", containerStatuses: [{ ready: true, state: { running: {} } }] },
+  })
+
+  test("rankNodes prefers direct-fit over eviction and only reclaims unkeyed, same-app, unleased standby pods soonest-expiring first", () => {
+    const imgNew = "123.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-new"
+    const nodes = [
+      mkNodeObj("n-evict", { cpu: "8", memory: "16Gi", images: [imgNew] }),
+      mkNodeObj("n-direct", { cpu: "8", memory: "16Gi", images: [imgNew] }),
+      mkNodeObj("n-keyed", { cpu: "8", memory: "16Gi", images: [imgNew] }),
+      mkNodeObj("n-other-app", { cpu: "8", memory: "16Gi", images: [imgNew] }),
+    ]
+    const pods = [
+      mkPodObj("live-ev", "n-evict", { cpu: "4", memory: "8Gi", role: "sandbox" }),
+      mkPodObj("w-later", "n-evict", {
+        cpu: "4",
+        memory: "8Gi",
+        expiresAt: "2026-12-09T02:00:00Z",
+        createdAt: "2026-12-09T00:00:00Z",
+      }),
+      mkPodObj("live-dir", "n-direct", { cpu: "4", memory: "8Gi", role: "sandbox" }),
+      mkPodObj("w-keyed", "n-keyed", { cpu: "8", memory: "16Gi", reserveKey: "bench-k1" }),
+      mkPodObj("w-other", "n-other-app", { cpu: "8", memory: "16Gi", app: "other" }),
+    ]
+
+    expect(isReclaimableStandby(pods[1]!, "sbx")).toBe(true)
+    expect(isReclaimableStandby(pods[3]!, "sbx")).toBe(false)
+    expect(isReclaimableStandby(pods[4]!, "sbx")).toBe(false)
+
+    // Same tier: n-direct (0 evictions) beats n-evict (1 eviction), while n-keyed and n-other-app are excluded.
+    const ranked = rankNodes(nodes, pods, {
+      podName: "cold-1",
+      app: "sbx",
+      arch: "arm64",
+      cpuMilli: 4000,
+      memoryMiB: 8192,
+      image: imgNew,
+    })
+    expect(ranked.map((r) => [r.nodeName, r.evictStandbyPods ?? []])).toEqual([
+      ["n-direct", []],
+      ["n-evict", ["w-later"]],
+    ])
+
+    // Keyed cold request NEVER evicts unkeyed standbys.
+    const keyedRanked = rankNodes([mkNodeObj("n-only-evict", { cpu: "8", memory: "16Gi" })], [mkPodObj("w-unkeyed", "n-only-evict", { cpu: "8", memory: "16Gi" })], {
+      podName: "cold-keyed",
+      app: "sbx",
+      arch: "arm64",
+      cpuMilli: 4000,
+      memoryMiB: 8192,
+      image: imgNew,
+      reserveKey: "isolated",
+    })
+    expect(keyedRanked).toEqual([])
+
+    // Multi-victim accumulation sorts soonest-expiring first, then oldest-created, excluding leased standbys.
+    const multiNode = [mkNodeObj("n-multi", { cpu: "8", memory: "16Gi" })]
+    const multiPods = [
+      mkPodObj("w-keep-exp-late", "n-multi", { cpu: "2", memory: "4Gi", expiresAt: "2026-12-09T04:00:00Z", createdAt: "2026-12-09T00:01:00Z" }),
+      mkPodObj("w-leased-soon", "n-multi", { cpu: "2", memory: "4Gi", expiresAt: "2026-12-09T00:10:00Z" }),
+      mkPodObj("w-v2-old", "n-multi", { cpu: "2", memory: "4Gi", expiresAt: "2026-12-09T02:00:00Z", createdAt: "2026-12-09T00:02:00Z" }),
+      mkPodObj("w-v1-soon", "n-multi", { cpu: "2", memory: "4Gi", expiresAt: "2026-12-09T01:00:00Z", createdAt: "2026-12-09T00:05:00Z" }),
+    ]
+    const multiRanked = rankNodes(
+      multiNode,
+      multiPods,
+      { podName: "cold-big", app: "sbx", arch: "arm64", cpuMilli: 4000, memoryMiB: 8192, image: imgNew },
+      { leasedStandbyNames: new Set(["w-leased-soon"]) },
+    )
+    expect(multiRanked).toHaveLength(1)
+    expect(multiRanked[0]!.evictStandbyPods).toEqual(["w-v1-soon", "w-v2-old"])
+  })
+
+  test("NitroSchedulerRegistry leases disjoint eviction victims across concurrent cold bursts and releases owned leases", () => {
+    const reg = new NitroSchedulerRegistry({ standbyLeaseTtlMs: 5_000 })
+    const clusterKey = "k-evict-burst"
+    const now = Date.now()
+    const nodes = [mkNodeObj("node-16", { cpu: "16", memory: "32Gi" })]
+    const pods = Array.from({ length: 4 }, (_, i) => {
+      const p = mkPodObj(`warm-${i + 1}`, "node-16", {
+        cpu: "4",
+        memory: "8Gi",
+        expiresAt: new Date(now + (i + 1) * 60_000).toISOString(),
+        createdAt: new Date(now - (10 - i) * 1000).toISOString(),
+      })
+      p.metadata.labels["sbxctl.dev/image-hash"] = "imgold0000000000"
+      return p
+    })
+    reg.updateSnapshot(clusterKey, nodes, pods, now)
+    const standbyFilter = { imageHash: "imgnew0000000000", diskGiB: 30, standbyCfgHash: "cfg-new", timeoutSeconds: 3600 }
+
+    const picked: string[] = []
+    for (let i = 1; i <= 4; i++) {
+      const plan = reg.planCreate(
+        clusterKey,
+        { podName: `cold-${i}`, app: "sbx", arch: "arm64", cpu: 4, memoryMiB: 8192, image: "img-new", standbyFilter },
+        { nowMs: now },
+      )
+      expect(plan.topNode).toBe("node-16")
+      expect(plan.evictStandbyPods).toHaveLength(1)
+      picked.push(plan.evictStandbyPods![0]!)
+    }
+    expect(picked).toEqual(["warm-1", "warm-2", "warm-3", "warm-4"])
+
+    // A 5th concurrent caller sees all capacity consumed/spoken for -> no room on node-16.
+    const fifth = reg.planCreate(
+      clusterKey,
+      { podName: "cold-5", app: "sbx", arch: "arm64", cpu: 4, memoryMiB: 8192, image: "img-new", standbyFilter },
+      { nowMs: now },
+    )
+    expect(fifth.topNode).toBeUndefined()
+
+    // report() and invalidate() release owned eviction leases for their cold caller only.
+    reg.report(clusterKey, { podName: "cold-1", nodeName: "node-16", image: "img-new" })
+    reg.invalidate(clusterKey, "cold-2")
+    const remainingLeases = reg.snapshotState(clusterKey)!.standbyLeases.sort()
+    expect(remainingLeases).toEqual(["warm-3", "warm-4"])
+  })
+
+  test("existingNodesHeadroom sums spare slots across Ready matching-arch nodes while counting standbys as occupied", () => {
+    const nodes = [
+      mkNodeObj("n-ready-1", { cpu: "16", memory: "64Gi", arch: "arm64" }),
+      mkNodeObj("n-ready-not", { cpu: "16", memory: "64Gi", arch: "arm64", ready: false }),
+      mkNodeObj("n-tainted", { cpu: "16", memory: "64Gi", arch: "arm64", taints: [{ effect: "NoSchedule" }] }),
+      mkNodeObj("n-amd64", { cpu: "16", memory: "64Gi", arch: "amd64" }),
+    ]
+    const pods = [
+      mkPodObj("sbx-1", "n-ready-1", { cpu: "4", memory: "8Gi", role: "sandbox" }),
+      mkPodObj("warm-1", "n-ready-1", { cpu: "2", memory: "4Gi", role: "standby" }),
+    ]
+    const hr = existingNodesHeadroom(nodes, pods, { arch: "arm64", cpuMilli: 4000, memoryMiB: 8192 })
+    expect(hr.totalSlots).toBe(2)
+    expect(hr.nodes).toEqual([
+      {
+        nodeName: "n-ready-1",
+        freeCpuMilli: 10000,
+        freeMemoryMiB: 53248,
+        freePods: 108,
+        slots: 2,
+      },
+    ])
+  })
+
+  test("cluster.create() atomically evicts standby via PATCH+DELETE on cold mismatch, and backs off on 422 claim conflict", async () => {
+    const runEvictionScenario = async (opts: { readonly conflictPatch422: boolean }) => {
+      const ca = generateEphemeralCa("k8s-evict-test")
+      const dir = mkdtempSync(join(tmpdir(), "sbx-evict-k8s-"))
+      cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+      writeFileSync(join(dir, "ca.crt"), ca.caCert)
+      writeFileSync(join(dir, "ca.key"), ca.caKey)
+      writeFileSync(join(dir, "ext.cnf"), "subjectAltName=IP:127.0.0.1,DNS:localhost\n")
+      const keyRes = spawnSync("openssl", ["genrsa", "-out", join(dir, "k.key"), "2048"])
+      if (keyRes.status !== 0) throw new Error("openssl genrsa failed")
+      const csr = spawnSync("openssl", ["req", "-new", "-key", join(dir, "k.key"), "-subj", "/CN=localhost", "-out", join(dir, "k.csr")])
+      if (csr.status !== 0) throw new Error("openssl req failed")
+      const signed = spawnSync(
+        "openssl",
+        ["x509", "-req", "-in", join(dir, "k.csr"), "-CA", join(dir, "ca.crt"), "-CAkey", join(dir, "ca.key"), "-CAcreateserial", "-days", "2", "-extfile", join(dir, "ext.cnf")],
+        { encoding: "utf8" },
+      )
+      if (signed.status !== 0) throw new Error("openssl x509 failed")
+
+      const imgOldSpec: ImageSpec = { base: "python:3.12-slim", steps: [] }
+      const imgNewSpec: ImageSpec = { base: "ubuntu:24.04", steps: [] }
+      const imgNewUri = `123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-${imageHash(imgNewSpec, "linux/arm64")}`
+      const { createHash } = await import("node:crypto")
+      const oldImgHash = createHash("sha256").update("123456789012.dkr.ecr.us-west-2.amazonaws.com/sbx-images:sbx-old").digest("hex").slice(0, 16)
+
+      const objects = new Map<string, KubeObject>()
+      objects.set("nodes//node-e1", {
+        kind: "Node",
+        metadata: { name: "node-e1", labels: { "kubernetes.io/arch": "arm64" } },
+        status: {
+          conditions: [{ type: "Ready", status: "True" }],
+          allocatable: { cpu: "8", memory: "16Gi", pods: "110" },
+          addresses: [{ type: "InternalIP", address: "10.30.0.1" }],
+          images: [{ names: [imgNewUri] }],
+        },
+      })
+      const sysNs = "sbx-system"
+      const masterKey = randomBytes(32).toString("hex")
+      objects.set(`secrets/${sysNs}/sbx-agent-master`, {
+        kind: "Secret",
+        metadata: { name: "sbx-agent-master", namespace: sysNs },
+        data: { token: Buffer.from(masterKey, "utf8").toString("base64") },
+      })
+      objects.set(`secrets/${sysNs}/sbx-snapshot-proxy-auth`, {
+        kind: "Secret",
+        metadata: { name: "sbx-snapshot-proxy-auth", namespace: sysNs },
+        data: { token: Buffer.from("snap-admin", "utf8").toString("base64") },
+      })
+      objects.set(`secrets/${sysNs}/sbx-node-proxy-auth`, {
+        kind: "Secret",
+        metadata: { name: "sbx-node-proxy-auth", namespace: sysNs },
+        data: { token: Buffer.from("node-admin", "utf8").toString("base64") },
+      })
+      objects.set(`services/${sysNs}/sbx-snapshot`, {
+        kind: "Service",
+        metadata: { name: "sbx-snapshot", namespace: sysNs },
+        spec: { clusterIP: "10.96.30.10" },
+      })
+      objects.set(`services/${sysNs}/sbx-edge`, {
+        kind: "Service",
+        metadata: { name: "sbx-edge", namespace: sysNs },
+        spec: { clusterIP: "10.96.30.11" },
+      })
+      objects.set(`pods/sbx/sbx-snapshot-proxy-e1`, {
+        kind: "Pod",
+        metadata: { name: "sbx-snapshot-proxy-e1", namespace: "sbx", uid: "uid-sp-e1", resourceVersion: "1", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "snapshot-proxy" } },
+        spec: { nodeName: "node-e1" },
+        status: { phase: "Running", podIP: "10.30.1.10", containerStatuses: [{ ready: true, state: { running: {} } }] },
+      })
+      objects.set(`pods/sbx/sbx-node-proxy-e1`, {
+        kind: "Pod",
+        metadata: { name: "sbx-node-proxy-e1", namespace: "sbx", uid: "uid-np-e1", resourceVersion: "1", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "node-proxy" } },
+        spec: { nodeName: "node-e1" },
+        status: { phase: "Running", podIP: "10.30.1.11", containerStatuses: [{ ready: true, state: { running: {} } }] },
+      })
+
+      for (let i = 1; i <= 2; i++) {
+        const wName = `warm-old-${i}`
+        objects.set(`pods/sbx/${wName}`, {
+          kind: "Pod",
+          metadata: {
+            name: wName,
+            namespace: "sbx",
+            uid: `uid-${wName}`,
+            resourceVersion: String(10 + i),
+            creationTimestamp: new Date(Date.now() - (5 - i) * 60_000).toISOString(),
+            labels: {
+              "sbxctl.dev/app": "sbx",
+              "sbxctl.dev/role": "standby",
+              "sbxctl.dev/image-hash": oldImgHash,
+              "sbxctl.dev/arch": "arm64",
+              "sbxctl.dev/cpu": "4",
+              "sbxctl.dev/mem": "8192",
+            },
+            annotations: { "sbxctl.dev/expires": new Date(Date.now() + i * 60_000).toISOString() },
+          },
+          spec: {
+            nodeName: "node-e1",
+            containers: [{ name: "sandbox", resources: { requests: { cpu: "4", memory: "8Gi" } } }],
+          },
+          status: { phase: "Running", podIP: `10.30.2.${i}`, containerStatuses: [{ ready: true, state: { running: {} } }] },
+        })
+      }
+
+      const opsLog: string[] = []
+      let rv = 100
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { cert: signed.stdout, key: readFileSync(join(dir, "k.key"), "utf8") },
+        async fetch(httpReq) {
+          const url = new URL(httpReq.url)
+          const parts = url.pathname.split("/").filter(Boolean)
+          const isNamespaced = parts.includes("namespaces")
+          const nsIdx = parts.indexOf("namespaces")
+          const reqNs = isNamespaced ? parts[nsIdx + 1] : undefined
+          const plural = isNamespaced ? (parts[nsIdx + 2] ?? "") : (parts[2] ?? "")
+          const name = isNamespaced ? parts[nsIdx + 3] : parts[3]
+
+          if (httpReq.method === "GET" && url.searchParams.get("watch") === "true") {
+            return new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 200 })
+          }
+          if (httpReq.method === "GET" && !name) {
+            const prefix = isNamespaced ? `${plural}/${reqNs}/` : `${plural}//`
+            const items = [...objects.entries()].filter(([k]) => k.startsWith(prefix)).map(([, o]) => o)
+            return Response.json({ kind: "List", metadata: { resourceVersion: String(rv) }, items })
+          }
+          if (httpReq.method === "GET" && name) {
+            const found = objects.get(`${plural}/${isNamespaced ? reqNs : ""}/${name}`)
+            return found ? Response.json(found) : Response.json({ status: "Failure", reason: "NotFound" }, 404)
+          }
+          if (httpReq.method === "POST" && plural === "pods") {
+            const pod = JSON.parse(await httpReq.text()) as KubeObject
+            const pName = String(pod.metadata?.name ?? "")
+            opsLog.push(`POST:${pName}`)
+            pod.metadata.uid = `uid-${pName}`
+            pod.metadata.resourceVersion = String(++rv)
+            pod.spec.nodeName = "node-e1"
+            pod.status = { phase: "Running", podIP: "10.30.9.9", containerStatuses: [{ ready: true, state: { running: {} } }] }
+            objects.set(`pods/sbx/${pName}`, pod)
+            return Response.json(pod, { status: 201 })
+          }
+          if (httpReq.method === "POST" && plural === "configmaps") {
+            const cm = JSON.parse(await httpReq.text()) as KubeObject
+            const cName = String(cm.metadata?.name ?? "")
+            cm.metadata.resourceVersion = String(++rv)
+            objects.set(`configmaps/sbx/${cName}`, cm)
+            return Response.json(cm, { status: 201 })
+          }
+          if (httpReq.method === "PATCH" && name) {
+            const cur = objects.get(`${plural}/sbx/${name}`)
+            if (!cur) return Response.json({ status: "Failure", reason: "NotFound" }, 404)
+            opsLog.push(`PATCH:${name}`)
+            if (opts.conflictPatch422 && name.startsWith("warm-old-")) {
+              // Simulate a concurrent sandbox claiming the standby right before eviction patched it.
+              cur.metadata.labels["sbxctl.dev/role"] = "sandbox"
+              return Response.json({ kind: "Status", status: "Failure", reason: "Invalid", message: "test operation failed" }, 422)
+            }
+            const parsedPatch = JSON.parse(await httpReq.text()) as unknown
+            if (Array.isArray(parsedPatch)) {
+              for (const op of parsedPatch as Array<{ op: string; path: string; value?: unknown }>) {
+                if (op.op === "test" && op.path.startsWith("/metadata/labels/")) {
+                  const keyName = op.path.slice("/metadata/labels/".length).replaceAll("~1", "/")
+                  if (cur.metadata?.labels?.[keyName] !== op.value) {
+                    return Response.json({ kind: "Status", status: "Failure", reason: "Invalid", message: "test operation failed" }, 422)
+                  }
+                }
+                if (op.op === "replace" || op.op === "add") {
+                  if (op.path.startsWith("/metadata/labels/")) {
+                    cur.metadata.labels ??= {}
+                    cur.metadata.labels[op.path.slice("/metadata/labels/".length).replaceAll("~1", "/")] = op.value
+                  } else if (op.path.startsWith("/metadata/annotations/")) {
+                    cur.metadata.annotations ??= {}
+                    cur.metadata.annotations[op.path.slice("/metadata/annotations/".length).replaceAll("~1", "/")] = op.value
+                  }
+                }
+              }
+            } else if (parsedPatch && typeof parsedPatch === "object") {
+              const merge = parsedPatch as { metadata?: { labels?: Record<string, string>; annotations?: Record<string, string> } }
+              if (merge.metadata?.labels) cur.metadata.labels = { ...cur.metadata.labels, ...merge.metadata.labels }
+              if (merge.metadata?.annotations) cur.metadata.annotations = { ...cur.metadata.annotations, ...merge.metadata.annotations }
+            }
+            cur.metadata.resourceVersion = String(++rv)
+            return Response.json(cur)
+          }
+          if (httpReq.method === "DELETE" && name) {
+            opsLog.push(`DELETE:${name}`)
+            objects.delete(`${plural}/sbx/${name}`)
+            return Response.json({ kind: "Status", status: "Success" })
+          }
+          return Response.json({}, { status: 200 })
+        },
+      })
+      cleanups.push(() => server.stop(true))
+
+      const mockAgentClient = {
+        claimStream: async (_t: AgentTarget, _p: Record<string, unknown>, onLine: (l: string) => void): Promise<AgentClaimStreamResult> => ({
+          status: 200,
+          topology: "direct",
+          done: (async () => {
+            onLine("S:ready")
+          })(),
+        }),
+        invalidateTunnel: () => {},
+        close: () => {},
+      } as unknown as AgentClient
+      const mockSharedProxyClient = {
+        putSession: async () => ({ status: 200, ok: true, transport: "direct", data: { ok: true }, body: '{"ok":true}' }),
+        deleteSession: async () => ({ status: 200, ok: true, transport: "direct", data: { ok: true }, body: '{"ok":true}' }),
+      } as unknown as SharedProxyClient
+
+      const clusterName = `ev-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+      const ownPrefix = join(STATE_DIR, "nitro", `us-west-2-${clusterName}`)
+      cleanups.push(() => {
+        setInProcessNitroScheduler(null)
+        rmSync(`${ownPrefix}.kubeconfig`, { force: true })
+        rmSync(`${ownPrefix}.token`, { force: true })
+      })
+
+      const transport: NitroTransport = {
+        ...defaultNitroTransport,
+        sleep: async () => {},
+        sharedProxyClient: mockSharedProxyClient,
+        agentClient: mockAgentClient,
+        exec: async (cmd, args) => {
+          if (cmd === "aws" && args[0] === "configure") {
+            return { code: 0, stdout: JSON.stringify({ AccessKeyId: "AKIAEV", SecretAccessKey: "sec", SessionToken: "tok" }), stderr: "" }
+          }
+          if (cmd === "aws" && args[0] === "ecr" && args[1] === "describe-images") {
+            return { code: 0, stdout: JSON.stringify({ imageDetails: [{ imageTags: [`sbx-${imageHash(imgNewSpec, "linux/arm64")}`] }] }), stderr: "" }
+          }
+          return { code: 0, stdout: "{}", stderr: "" }
+        },
+        fetch: async (url, init) => {
+          if (url.startsWith("https://127.0.0.1:")) return defaultNitroTransport.fetch!(url, init)
+          if (url.startsWith("https://sts.")) {
+            return {
+              status: 200,
+              headers: new Headers(),
+              text: async () => `<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account><Arn>arn:t</Arn></GetCallerIdentityResult></GetCallerIdentityResponse>`,
+              body: null,
+            }
+          }
+          if (url.startsWith("https://eks.")) {
+            return {
+              status: 200,
+              headers: new Headers(),
+              text: async () =>
+                JSON.stringify({
+                  cluster: {
+                    status: "ACTIVE",
+                    version: "1.37",
+                    endpoint: `https://127.0.0.1:${server.port}`,
+                    certificateAuthority: { data: Buffer.from(ca.caCert).toString("base64") },
+                  },
+                }),
+              body: null,
+            }
+          }
+          return { status: 200, headers: new Headers(), text: async () => "{}", body: null }
+        },
+      }
+
+      const reg = new NitroSchedulerRegistry({ standbyLeaseTtlMs: 5_000 })
+      setInProcessNitroScheduler(reg)
+      const cfg = resolveNitroOptions({ region: "us-west-2", cluster: clusterName })
+      const awsSvc = createAwsServices(cfg, transport)
+      const imgBuilder = createImageBuilder(cfg, awsSvc, transport)
+      const cluster = createCluster(cfg, awsSvc, imgBuilder, transport)
+      const clusterKey = `us-west-2:${clusterName}:sbx`
+      await cluster.loadSharedProxyInfo()
+      reg.updateSnapshot(
+        clusterKey,
+        [...objects.entries()].filter(([k]) => k.startsWith("nodes/")).map(([, v]) => v),
+        [...objects.entries()].filter(([k]) => k.startsWith("pods/")).map(([, v]) => v),
+      )
+
+      const created = await cluster.create(
+        {
+          name: "cold-new",
+          image: { spec: imgNewSpec },
+          cpu: 4,
+          memoryMiB: 8192,
+          timeoutSeconds: 3600,
+          command: ["bash", "-c", "true"],
+          spec: { env: {}, sidecars: [], egress: [] },
+        },
+        () => {},
+      )
+      return { created, opsLog, objects, reg, clusterKey }
+    }
+
+    // 1. Atomic PATCH (role: standby -> evicted) followed by DELETE wait=true BEFORE cold pod POST.
+    const okRun = await runEvictionScenario({ conflictPatch422: false })
+    expect(okRun.created.pod).toBe("cold-new")
+    const patchIdx = okRun.opsLog.indexOf("PATCH:warm-old-1")
+    const delIdx = okRun.opsLog.indexOf("DELETE:warm-old-1")
+    const postIdx = okRun.opsLog.indexOf("POST:cold-new")
+    expect(patchIdx).toBeGreaterThan(-1)
+    expect(delIdx).toBeGreaterThan(patchIdx)
+    expect(postIdx).toBeGreaterThan(delIdx)
+    expect(okRun.objects.has("pods/sbx/warm-old-1")).toBe(false)
+    expect(okRun.objects.has("pods/sbx/warm-old-2")).toBe(true)
+
+    // 2. Concurrent claim race (422 on test role==standby): MUST NOT delete claimed live standby pod.
+    const conflictRun = await runEvictionScenario({ conflictPatch422: true })
+    expect(conflictRun.created.pod).toBe("cold-new")
+    expect(conflictRun.opsLog).toContain("PATCH:warm-old-1")
+    expect(conflictRun.opsLog).not.toContain("DELETE:warm-old-1")
+    expect(conflictRun.objects.get("pods/sbx/warm-old-1")?.metadata?.labels?.["sbxctl.dev/role"]).toBe("sandbox")
+    expect(conflictRun.reg.snapshotState(conflictRun.clusterKey)?.standbyLeases).toEqual([])
   })
 })

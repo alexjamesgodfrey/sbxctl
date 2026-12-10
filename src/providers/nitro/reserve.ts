@@ -23,6 +23,7 @@ import { me } from "../../core/shared.ts"
 import { restoreBlobKeys, type Cluster } from "./cluster.ts"
 import { imageHash, type ImageBuilder } from "./images.ts"
 import type { WatchEvent } from "./k8s.ts"
+import { buildRequiredNodeAffinity, existingNodesHeadroom } from "./scheduler.ts"
 import { parsePrebuiltId, RESERVATION_KEY, type NitroConfig, type NitroTransport } from "./types.ts"
 
 type KubeObject = Record<string, any>
@@ -152,6 +153,7 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
       readonly hasEgress?: boolean
       readonly warm?: boolean
       readonly key?: string
+      readonly noScale?: boolean
     },
     announce: (message: string) => void,
   ): Promise<Reservation> => {
@@ -163,7 +165,7 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
       throw fail(`warm standby pods need [nitro] disk = "ephemeral", not ${JSON.stringify(config.disk)}`)
     }
     const held = (await slots(profile)).length
-    if (held + request.count > config.reserve) {
+    if (request.noScale ? held >= config.reserve : held + request.count > config.reserve) {
       throw fail(
         `profile ${profile} may hold room for ${config.reserve} sandbox${config.reserve === 1 ? "" : "es"} in all ([nitro] reserve)${held ? `, and ${held} ${held === 1 ? "is" : "are"} held already (\`sbx reserve ls\`)` : ""}: ${request.count} more is too many`,
       )
@@ -204,23 +206,59 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
     const initImages = request.image
       ? [...new Set([...warmUris, ...(request.hasEgress ? [SMALL_IMAGE] : [])])].filter((uri) => uri !== image)
       : []
-    const id = randomBytes(3).toString("hex")
     const expires = new Date(Date.now() + request.seconds * 1000).toISOString()
     const profileLabel = labelOf(profile)
     const ownerLabel = labelOf(me())
+
+    let effectiveCount = request.count
+    let eligibleNodes: string[] | undefined
+    if (request.noScale) {
+      const snap = await cluster.listClusterNodesAndPods()
+      if (!snap) {
+        throw fail(
+          `--no-scale needs permission to read cluster nodes to measure spare headroom on ${config.description}: omit --no-scale or grant nodes read permission`,
+        )
+      }
+      const slotCpuMilli = Math.round(request.cpu * 1000) + (request.warm ? 0 : BESIDE.cpuMilli)
+      const slotMemoryMiB = request.memoryMiB + (request.warm ? 0 : BESIDE.memoryMiB)
+      const headroom = existingNodesHeadroom(snap.nodes, snap.pods, {
+        arch,
+        cpuMilli: slotCpuMilli,
+        memoryMiB: slotMemoryMiB,
+      })
+      effectiveCount = Math.min(request.count, headroom.totalSlots, Math.max(0, config.reserve - held))
+      if (effectiveCount === 0) {
+        return {
+          id: "",
+          by: ownerLabel,
+          slots: 0,
+          ready: 0,
+          expires,
+          cpu: slotCpuMilli / 1000,
+          memoryMiB: slotMemoryMiB,
+          image,
+          ...(request.warm ? { warm: true } : {}),
+          ...(key ? { key } : {}),
+        }
+      }
+      eligibleNodes = headroom.nodes.filter((n) => n.slots > 0).map((n) => n.nodeName)
+    }
+
+    const id = randomBytes(3).toString("hex")
     const prewarmKeys = restoreBlobKeys(resolved?.restore)
     if (prewarmKeys.length) prewarmById.set(id, prewarmKeys)
     const prewarmP =
       prewarmKeys.length && cluster.prewarmSnapshotBlobs
         ? cluster.prewarmSnapshotBlobs(prewarmKeys, { pin: true }).catch(() => ({ warmed: 0, failed: prewarmKeys.length }))
         : null
+    const requiredNodeAffinity = eligibleNodes?.length ? buildRequiredNodeAffinity(eligibleNodes) : undefined
     let pods: KubeObject[]
     if (request.warm) {
       const [, proxyInfo] = await Promise.all([
         cluster.ensureRuntimeConfigMap(),
         cluster.loadSharedProxyInfo().catch(() => null),
       ])
-      pods = Array.from({ length: request.count }, (_, i) =>
+      pods = Array.from({ length: effectiveCount }, (_, i) =>
         cluster.standbyPodSpec({
           reservationId: id,
           slotIndex: i + 1,
@@ -234,6 +272,7 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
           arch,
           ...(key ? { reservationKey: key } : {}),
           ...(initImages.length ? { initImages } : {}),
+          ...(eligibleNodes?.length ? { requiredNodes: eligibleNodes } : {}),
           agentMasterKey: proxyInfo?.agentMasterKey ?? null,
         }),
       )
@@ -245,7 +284,7 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
         command: ["true"],
         resources: { requests: { cpu: "50m", memory: "64Mi" }, limits: { cpu: "50m", memory: "64Mi" } },
       }))
-      pods = Array.from({ length: request.count }, (_, i): KubeObject => ({
+      pods = Array.from({ length: effectiveCount }, (_, i): KubeObject => ({
         apiVersion: "v1",
         kind: "Pod",
         metadata: {
@@ -269,6 +308,7 @@ export const createReservations = (config: NitroConfig, cluster: Cluster, images
           // As a sandbox's pod, so that it is given the kind of node a sandbox is given.
           runtimeClassName: config.runtimeClass,
           nodeSelector: { "kubernetes.io/arch": arch },
+          ...(requiredNodeAffinity ? { affinity: requiredNodeAffinity } : {}),
           // Unkeyed slots yield to any sandbox (`sbx-reserve`); keyed slots run at normal priority so unkeyed sandboxes cannot preempt them.
           ...(key ? {} : { priorityClassName: config.reservePriorityClass }),
           restartPolicy: "Never",
@@ -458,12 +498,13 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
       ttl: { type: "string", description: "how long it is held at the most: 30m, 2h (default 30m, at most 12h)" },
       wait: { type: "boolean", description: "wait until the nodes are up and have the image" },
       warm: { type: "boolean", description: "pre-boot warm standby sandboxes (ephemeral disk, ready to claim)" },
+      "no-scale": { type: "boolean", description: "only fill spare headroom on existing Ready nodes without scaling out new nodes" },
       key: { type: "string", description: "hold these slots exclusively for sandboxes created with --reserve-key KEY" },
       "no-image": { type: "boolean", description: "hold the nodes only, without the profile's image on them" },
       json: { type: "boolean", description: "print the reservation as JSON" },
     },
     run: async (ctx, { values, positionals }) => {
-      const usage = "usage: sbx reserve --count N [--ttl 30m] [--wait] [--warm] [--key KEY] [--no-image] [--json]"
+      const usage = "usage: sbx reserve --count N [--ttl 30m] [--wait] [--warm] [--no-scale] [--key KEY] [--no-image] [--json]"
       if (positionals.length) throw new Error(`${usage} (\`sbx reserve ls\` lists what is held, \`sbx reserve rm ID\` lets it go)`)
       const count = Number(values.count)
       if (typeof values.count !== "string" || !Number.isInteger(count) || count < 1) throw new Error(`${usage}: --count is how many sandboxes to hold room for, 1 or more`)
@@ -472,6 +513,7 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
       const { cpu, memoryMiB } = ctx.settings
       const noImage = values["no-image"] === true
       const warm = values.warm === true
+      const noScale = values["no-scale"] === true
       if (warm && noImage) throw new Error(`${usage}: --warm cannot be combined with --no-image`)
       const startImage = noImage ? undefined : await (ctx.startSpec ? ctx.startSpec() : ctx.imageSpec())
       const companions = noImage ? undefined : await ctx.companionSpecs?.().catch(() => undefined)
@@ -484,12 +526,27 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
           memoryMiB,
           ...(warm ? { warm: true } : {}),
           ...(key ? { key } : {}),
+          ...(noScale ? { noScale: true } : {}),
           ...(startImage ? { image: startImage, ...(companions ? { warmImages: companions.sidecarImages, hasEgress: companions.hasEgress } : {}) } : {}),
         },
         ctx.say,
       )
+      if (made.slots === 0) {
+        ctx.say(`no spare headroom on existing nodes of ${config.description} (--no-scale): 0 slots held`)
+        if (values.json === true) {
+          console.log(
+            JSON.stringify(
+              { profile: ctx.profile.name, ...made, ttlSeconds: seconds, max: config.reserve, requested: count, capped: true },
+              null,
+              2,
+            ),
+          )
+        }
+        return
+      }
+      const cappedNote = noScale && made.slots < count ? `, capped from ${count} by --no-scale` : ""
       ctx.say(
-        `holding ${warm ? "warm standby " : "room for "}${count} sandbox${count === 1 ? "" : "es"} of profile ${ctx.profile.name} on ${config.description} until ${until(made.expires)} at the latest (reservation ${made.id}${made.key ? `, key ${made.key}` : ""}): ${made.cpu} vCPU and ${made.memoryMiB} MiB each`,
+        `holding ${warm ? "warm standby " : "room for "}${made.slots} sandbox${made.slots === 1 ? "" : "es"} of profile ${ctx.profile.name} on ${config.description}${cappedNote} until ${until(made.expires)} at the latest (reservation ${made.id}${made.key ? `, key ${made.key}` : ""}): ${made.cpu} vCPU and ${made.memoryMiB} MiB each`,
       )
       if (made.key) ctx.say(`only sandboxes created with \`--reserve-key ${made.key}\` will use these slots`)
       if (values.wait === true) {
@@ -498,7 +555,21 @@ export const reserveCommands = (config: NitroConfig, held: Reservations): Plugin
         ctx.say(made.slots ? `all ${made.slots} ready after ${Math.round((Date.now() - t0) / 1000)}s: a new sandbox starts there in seconds` : `sandboxes took every slot while it waited`)
       } else ctx.say(`the nodes and the image are coming: \`sbx reserve ls ${ctx.profile.flags}\` says when they are there`)
       ctx.say(`it costs what its nodes cost until then: \`sbx reserve rm ${made.id} ${ctx.profile.flags}\` lets it go sooner`)
-      console.log(values.json === true ? JSON.stringify({ profile: ctx.profile.name, ...made, ttlSeconds: seconds, max: config.reserve }, null, 2) : made.id)
+      console.log(
+        values.json === true
+          ? JSON.stringify(
+              {
+                profile: ctx.profile.name,
+                ...made,
+                ttlSeconds: seconds,
+                max: config.reserve,
+                ...(noScale ? { requested: count, capped: made.slots < count } : {}),
+              },
+              null,
+              2,
+            )
+          : made.id,
+      )
     },
   },
   {

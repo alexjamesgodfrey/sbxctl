@@ -819,6 +819,75 @@ describe("room held ahead of time (sbx reserve)", () => {
     const off = await makeService()
     expect((await run(off.service.doctor!)).some((f) => f.label.includes("reserve"))).toBe(false)
   })
+
+  test("--no-scale caps reservations to existing Ready node headroom and pins pods there without triggering scale-out", async () => {
+    const fake = fakeNitro()
+    fake.newPodNodeName = "node-1"
+    fake.objects.set("node//node-1", {
+      kind: "Node",
+      metadata: { name: "node-1", labels: { "kubernetes.io/arch": "arm64" } },
+      status: {
+        conditions: [{ type: "Ready", status: "True" }],
+        allocatable: { cpu: "16", memory: "64Gi", pods: "110" },
+      },
+    })
+    // Existing running 4 vCPU / 8Gi pod leaves 12 vCPU / 56Gi -> 3 warm slots (4 vCPU, 8Gi each).
+    fake.objects.set("pod/sbx/existing-1", {
+      kind: "Pod",
+      metadata: { name: "existing-1", namespace: "sbx", labels: { "sbxctl.dev/app": "sbx", "sbxctl.dev/role": "sandbox" } },
+      spec: { nodeName: "node-1", containers: [{ name: "sandbox", resources: { requests: { cpu: "4", memory: "8Gi" } } }] },
+      status: { phase: "Running" },
+    })
+
+    const { sbx, failing } = holding(10, fake)
+    const first = JSON.parse(await sbx("reserve", { count: "5", warm: true, "no-scale": true, json: true }))
+    expect(first).toMatchObject({ profile: "work", slots: 3, requested: 5, capped: true, warm: true })
+    expect(first.id).toMatch(/^[0-9a-f]{6}$/)
+    const warmPods = fake.names("pod").filter((n) => n.startsWith(`warm-${first.id}-`))
+    expect(warmPods).toHaveLength(3)
+    expect(fake.the("pod", warmPods[0]!)!.spec.affinity).toEqual({
+      nodeAffinity: {
+        requiredDuringSchedulingIgnoredDuringExecution: {
+          nodeSelectorTerms: [{ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: ["node-1"] }] }],
+        },
+      },
+    })
+
+    // Repeated --no-scale counts those warm standbys as occupied -> 0 spare slots held cleanly.
+    const second = JSON.parse(await sbx("reserve", { count: "2", warm: true, "no-scale": true, json: true }))
+    expect(second).toMatchObject({ profile: "work", id: "", slots: 0, requested: 2, capped: true, warm: true })
+    const plainZero = await sbx("reserve", { count: "2", warm: true, "no-scale": true })
+    expect(plainZero).toBe("")
+    expect(said.at(-1)).toContain("0 slots held")
+
+    // With 0 Ready nodes, --no-scale returns 0 slots without creating any pod; if node listing is denied, fails clearly.
+    fake.objects.delete("node//node-1")
+    const zeroNode = JSON.parse(await sbx("reserve", { count: "2", "no-image": true, "no-scale": true, json: true }))
+    expect(zeroNode).toMatchObject({ id: "", slots: 0, requested: 2, capped: true })
+    fake.denyNodes = true
+    expect(await failing("reserve", { count: "1", "no-image": true, "no-scale": true })).toContain("--no-scale needs permission to read cluster nodes")
+
+    // Hold pods with --no-scale count +BESIDE (4.5 vCPU, 9216Mi each) and carry required affinity.
+    fake.denyNodes = false
+    fake.objects.delete(`pod/sbx/${warmPods[0]}`)
+    fake.objects.delete(`pod/sbx/${warmPods[1]}`)
+    fake.objects.delete(`pod/sbx/${warmPods[2]}`)
+    fake.objects.delete("pod/sbx/existing-1")
+    fake.objects.set("node//node-a", {
+      kind: "Node",
+      metadata: { name: "node-a", labels: { "kubernetes.io/arch": "arm64" } },
+      status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "10", memory: "20Gi", pods: "110" } },
+    })
+    const holdRes = JSON.parse(await sbx("reserve", { count: "5", "no-image": true, "no-scale": true, json: true }))
+    expect(holdRes).toMatchObject({ slots: 2, requested: 5, capped: true })
+    expect(fake.the("pod", `hold-${holdRes.id}-1`)!.spec.affinity).toEqual({
+      nodeAffinity: {
+        requiredDuringSchedulingIgnoredDuringExecution: {
+          nodeSelectorTerms: [{ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: ["node-a"] }] }],
+        },
+      },
+    })
+  })
 })
 
 // ---------------------------------------------------------------- the engine on top
