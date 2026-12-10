@@ -181,7 +181,7 @@ export const DEFAULTS: Record<string, Section> = {
   // in place of [sandbox] ports, and [preview.repo.<name>] panes in place of the repo's own.
   // wake_url: where `sbx doorman` runs, for links that wake a sleeping preview.
   preview: { idle_minutes: 0, repo: {}, wake_url: "" },
-  welcome: { enabled: true, prompt: "hello world", threads: true },
+  welcome: { enabled: true, prompt: "hello world", threads: false },
   // per_person: each person acts on GitHub as themselves (their `gh auth token`), swapped in at
   // the edge (needs [aws]); otherwise everyone acts with the token in secret.
   github: { enabled: false, secret: "sbx-github", per_person: false },
@@ -315,7 +315,8 @@ const read = (path: string): Section => {
 /**
  * Settings that only change what happens on your own machine, never what a sandbox is: which
  * desktop apps hear of it, which AWS sign-in reads the profile's provider token, your model proxy
- * and your own MCP servers (only ever added to sandboxes you made), which browser of yours you lend and your commit author. In a shared repo profile these
+ * and your own MCP servers (only ever added to sandboxes you made), which browser of yours you lend, your commit author
+ * and the welcome on the first boot of a sandbox you make (it runs only there, and sends nothing anywhere). In a shared repo profile these
  * are the only ones your own config can change; the rest is the repo's.
  */
 export const MACHINE_ONLY: ReadonlyArray<string> = [
@@ -331,6 +332,7 @@ export const MACHINE_ONLY: ReadonlyArray<string> = [
   "git.name", "git.email",
   "s3.account",
   "aws.bedrock",
+  "welcome.enabled", "welcome.prompt", "welcome.threads",
   "knowledge.path", "knowledge.aws_profile", "knowledge.person",
 ]
 

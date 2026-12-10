@@ -193,7 +193,8 @@ sbx profile unset NAME SECTION.KEY
 
 `sbx profile set` also works for a repo's profile: what it writes is the person's own layer for
 that profile, in their own `config.toml`, never the repo's file. In a **shared** repo profile
-only what touches the person's own machine can be set that way: {{machine_only}}. The rest is
+only what touches the person's own machine, or only the sandboxes they make, can be set that way:
+{{machine_only}}. The rest is
 the repo's: change `.sbxctl/config.toml` in the repo, as a change to the repo like any other.
 
 `mcp.servers` is one of those, and on a control plane it is the person's too: their own MCP
@@ -449,6 +450,9 @@ profile in the person's own config (`sbx profile set NAME image.prebuilt ID`) ne
 - **Trust.** `sbx trust`, for a repo's config.
 - **Their apps.** `t3.app`, `rex.app`, `browse.lend` decide what sbx does to the person's own
   machine: change them when asked.
+- **Their welcome.** `welcome.enabled`, `welcome.prompt` and `welcome.threads` are each person's
+  own, for the sandboxes they make: `sbx profile set NAME welcome.threads true` (without `--team`)
+  changes only theirs. Change them when asked.
 
 ## Every setting
 

@@ -106,6 +106,9 @@ describe("layering: the file, then the team's, then a person's own", () => {
     expect(handed.sandbox.cpu).toBe(8)
     expect(handed.git.name).toBe("Ada L")
     expect(handed.auth).toBeUndefined()
+    // A person's own welcome wins over the team's.
+    const welcomed = sectionsForClient(file, "team", { welcome: { threads: true, enabled: false } }, { welcome: { threads: false, enabled: true } })
+    expect(welcomed.welcome).toMatchObject({ threads: true, enabled: false })
     // What the control plane decides itself (which commands, which providers) it decides from the same.
     expect(profileWithTeam(file, "team", { sandbox: { cpu: 8 } }, TEAM).settings.cpu).toBe(8)
   })
@@ -132,6 +135,15 @@ describe("who changes which", () => {
     expect(ask("codex.enabled", true)).toEqual({ layer: "team" })
     expect(ask("git.name", true)).toEqual({ layer: "person" })
     expect(ask("git.name", false)).toEqual({ layer: "person" })
+  })
+
+  test("the first-boot welcome is each person's own, unless the profile locks it", () => {
+    for (const setting of ["welcome.enabled", "welcome.prompt", "welcome.threads"]) {
+      expect(PERSON_ONLY, setting).toContain(setting)
+      expect(ask(setting, false), setting).toEqual({ layer: "person" })
+      expect(ask(setting, true), setting).toEqual({ layer: "person" })
+    }
+    expect(settingLayer("welcome.threads", { admin: false, team: false, personOnly: PERSON_ONLY.filter((k) => k !== "welcome.threads"), profile: "team", locked: true })).toMatchObject({ refused: expect.stringContaining("locked") })
   })
 
   test("--team makes an admin's change to one of their own the team's", () => {

@@ -161,7 +161,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "welcome.enabled": "the first-boot welcome: a Rex session laid out for the sandbox, and a prompt sent to each agent",
   "welcome.prompt": "what each agent is sent on first boot",
-  "welcome.threads": "a first T3 thread per agent",
+  "welcome.threads": "a first T3 thread per agent, titled \"Hello from <agent>\" (off by default)",
 
   "github.enabled": "GitHub access: a token added to requests outside the sandbox (`sbx secret github`)",
   "github.secret": "the provider secret holding the token",

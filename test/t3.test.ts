@@ -94,6 +94,11 @@ describe("the agents T3 runs", () => {
     ])
   })
 
+  test("the first-boot threads are off unless asked for", () => {
+    expect(made(t3(), agents).env!.SBX_WELCOME_THREADS).toBe("0")
+    expect(made(t3({ welcomeThreads: true }), agents).env!.SBX_WELCOME_THREADS).toBe("1")
+  })
+
   test("an agent T3 has no provider for gets none, and no first-boot thread", () => {
     const contribution = made(t3(), [agents[2]])
     expect(contribution.env!.SBX_T3_PROVIDERS).toBe("")
