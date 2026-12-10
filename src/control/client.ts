@@ -18,6 +18,7 @@ import { createHash } from "node:crypto"
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { SignIn } from "../core/auth.ts"
+import { envOf } from "../core/context.ts"
 import { STATE_DIR, say, sleep } from "../core/host.ts"
 import { SbxError } from "../core/provider.ts"
 import type { PersonInfo } from "../core/served.ts"
@@ -108,7 +109,7 @@ const refusal = async (url: string, response: Response): Promise<SbxError> => {
     // Not one of ours (a proxy in front of it): the status has to do.
   }
   // Nothing was sent to say who this is: this machine was never signed in, or signed out.
-  if (response.status === 401 && !process.env.SBX_TOKEN && !readKept(url)) return fail(`not signed in to the control plane at ${url}: \`sbx login ${url}\` signs you in`)
+  if (response.status === 401 && !envOf("SBX_TOKEN") && !readKept(url)) return fail(`not signed in to the control plane at ${url}: \`sbx login ${url}\` signs you in`)
   if (response.status === 401) return fail(said || `the control plane at ${url} did not take your sign-in: \`sbx login ${url}\``)
   return fail(said || `the control plane at ${url} answered HTTP ${response.status}`)
 }
@@ -203,7 +204,8 @@ const renewed = async (kept: Kept): Promise<Kept | null> => {
  * it is about to end. Undefined without either: a control plane on this machine takes that.
  */
 export const bearer = async (given: string): Promise<string | undefined> => {
-  if (process.env.SBX_TOKEN) return process.env.SBX_TOKEN.trim()
+  const envToken = envOf("SBX_TOKEN")
+  if (envToken) return envToken.trim()
   const url = controlUrl(given)
   const kept = readKept(url)
   if (!kept) return undefined
@@ -213,7 +215,7 @@ export const bearer = async (given: string): Promise<string | undefined> => {
 
 /** Whether this machine has a sign-in for it, and whose; nothing is asked of anyone. */
 export const signedIn = (given: string): { readonly person?: string; readonly email?: string; readonly expiresAt?: number; readonly renews: boolean } | null => {
-  if (process.env.SBX_TOKEN) return { renews: false }
+  if (envOf("SBX_TOKEN")) return { renews: false }
   const kept = readKept(controlUrl(given))
   return kept ? { ...(kept.person ? { person: kept.person } : {}), ...(kept.email ? { email: kept.email } : {}), ...(kept.expiresAt ? { expiresAt: kept.expiresAt } : {}), renews: Boolean(kept.refreshToken) } : null
 }
@@ -229,7 +231,7 @@ export interface Me {
 /** What says who this is: the token, and with a kept sign-in its access token beside it. */
 const signIn = (url: string, token: string | undefined): Record<string, string> => {
   if (!token) return {}
-  const access = process.env.SBX_TOKEN ? process.env.SBX_ACCESS_TOKEN?.trim() : readKept(url)?.accessToken
+  const access = envOf("SBX_TOKEN") ? envOf("SBX_ACCESS_TOKEN")?.trim() : readKept(url)?.accessToken
   return { authorization: `Bearer ${token}`, ...(access ? { "x-sbx-access-token": access } : {}) }
 }
 
@@ -238,7 +240,7 @@ const authorized = async (url: string, path: string, init: RequestInit = {}): Pr
   const headers = { ...(init.headers as Record<string, string> | undefined), ...signIn(url, token) }
   let response = await reach(url, path, { ...init, headers })
   // A sign-in that ended between two commands: renewed once, and asked again.
-  if (response.status === 401 && token && !process.env.SBX_TOKEN) {
+  if (response.status === 401 && token && !envOf("SBX_TOKEN")) {
     const kept = readKept(url)
     const fresh = kept ? await renew(kept) : null
     if (fresh && fresh.token !== token) response = await reach(url, path, { ...init, headers: { ...headers, ...signIn(url, fresh.token) } })
@@ -259,7 +261,7 @@ export const whoami = async (given: string): Promise<Me> => {
  */
 export const personAt = async (given: string): Promise<string | undefined> => {
   const url = controlUrl(given)
-  const token = process.env.SBX_TOKEN?.trim()
+  const token = envOf("SBX_TOKEN")?.trim()
   const kept = token ? null : readKept(url)
   if (kept?.person) return kept.person
   if (!token && !kept) return undefined
@@ -520,7 +522,7 @@ const readHanded = (url: string): HandedConfig | null => {
  * `SBX_CONTROL=off`, or a control plane's own sbx, uses none.
  */
 export const handedConfigs = async (options: { readonly fresh?: boolean } = {}): Promise<ReadonlyArray<HandedConfig>> => {
-  if (process.env.SBX_CONTROL === "off" || process.env.SBX_SERVED === "1") return []
+  if (envOf("SBX_CONTROL") === "off" || envOf("SBX_SERVED") === "1") return []
   const urls = signedInUrls()
   const all = await Promise.all(
     urls.map(async (url) => {

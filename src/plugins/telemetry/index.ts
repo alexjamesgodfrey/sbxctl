@@ -10,6 +10,7 @@
  * and stops it before a sleep. Agents say their status with `sbx psp`.
  */
 import { openTelemetryStore, type TelemetryLatest, type TelemetrySample } from "../../control/telemetry-db.ts"
+import { currentRequestContext, envOf } from "../../core/context.ts"
 import type { Finding, ProfileContext, SandboxPlugin } from "../../core/plugin.ts"
 import { served } from "../../core/served.ts"
 import type { TelemetryPart } from "../../guest/telemetry.ts"
@@ -74,11 +75,13 @@ export const telemetry = (options: TelemetryOptions = {}): SandboxPlugin => {
     served() ||
     !ctx.profile.controlUrl ||
     Boolean(options.databaseUrl) ||
-    Boolean(process.env.SBX_TELEMETRY_DATABASE_URL?.trim()) ||
-    Boolean(process.env.SBX_TELEMETRY_DATABASE_URL_FILE?.trim()) ||
-    Boolean(process.env.SBX_TELEMETRY_DATABASE_SECRET?.trim())
+    Boolean(envOf("SBX_TELEMETRY_DATABASE_URL")?.trim()) ||
+    Boolean(envOf("SBX_TELEMETRY_DATABASE_URL_FILE")?.trim()) ||
+    Boolean(envOf("SBX_TELEMETRY_DATABASE_SECRET")?.trim())
 
   const withStore = async <A>(fn: (store: ReturnType<typeof openTelemetryStore>) => Promise<A>): Promise<A> => {
+    const borrowed = currentRequestContext()?.telemetryStore?.(options.databaseUrl, retention)
+    if (borrowed) return await fn(borrowed)
     const store = openTelemetryStore({
       ...(options.databaseUrl ? { url: options.databaseUrl } : {}),
       retentionHours: retention,

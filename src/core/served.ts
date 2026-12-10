@@ -15,9 +15,10 @@
  *
  * Anything else is plain: a profile without a control plane, where one `sbx` does both.
  */
+import { envOf } from "./context.ts"
 
 /** This `sbx` was started by a control plane to act for one person. */
-export const served = (): boolean => process.env.SBX_SERVED === "1"
+export const served = (): boolean => envOf("SBX_SERVED") === "1"
 
 /**
  * Whose sandboxes `wake --due` acts on, when a control plane runs it (control/server.ts): it runs
@@ -28,11 +29,11 @@ export const WAKE_FOR = "SBX_WAKE_FOR"
 export const WAKE_UNOWNED = "-"
 
 /** For a served `sbx`: the email the person signed in to the control plane with, as the issuer verified it. */
-export const servedEmail = (): string | undefined => (served() ? process.env.SBX_EMAIL || undefined : undefined)
+export const servedEmail = (): string | undefined => (served() ? envOf("SBX_EMAIL") || undefined : undefined)
 
 /** SBX_CONTROL=off: use a profile's own provider even though it names a control plane (for
  * whoever holds the credentials: the people who run it). */
-export const controlOff = (): boolean => process.env.SBX_CONTROL === "off"
+export const controlOff = (): boolean => envOf("SBX_CONTROL") === "off"
 
 /** What a person's own machine tells the control plane about them, for the sandboxes they enter. */
 export interface PersonInfo {
@@ -62,7 +63,7 @@ export const checkedPerson = (given: unknown): PersonInfo => {
 export const servedPerson = (): PersonInfo => {
   if (!served()) return {}
   try {
-    return checkedPerson(JSON.parse(process.env.SBX_PERSON ?? "{}"))
+    return checkedPerson(JSON.parse(envOf("SBX_PERSON") ?? "{}"))
   } catch {
     return {}
   }

@@ -3,6 +3,7 @@
  * - "proxy": through the profile's model proxy on the tailnet, which holds the key or login
  * - "api-key": straight to api.openai.com; the key is a provider secret added at the egress
  */
+import { readStdinText } from "../../core/context.ts"
 import { modelsFor } from "../../core/shared.ts"
 import type { Finding, SandboxPlugin } from "../../core/plugin.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
@@ -55,7 +56,7 @@ export const codex = (options: CodexOptions = {}): SandboxPlugin => {
         name: "secret openai",
         summary: "store the OpenAI API key for Codex (key on stdin); it is added at the egress, never inside a sandbox",
         run: async (ctx) => {
-          const key = (await Bun.stdin.text()).trim()
+          const key = (await readStdinText()).trim()
           if (!key) throw new Error("no key on stdin")
           const check = await fetch("https://api.openai.com/v1/models", { headers: { Authorization: `Bearer ${key}` } })
           if (!check.ok) throw new Error(`OpenAI rejected the key (HTTP ${check.status}); nothing stored`)

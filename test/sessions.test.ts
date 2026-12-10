@@ -633,4 +633,37 @@ describe("inside a sandbox without a control plane: its own sbx reads what it wa
     expect(JSON.parse(replies[3].result.content[0].text).session).toMatchObject({ id: "bbb-2", transcript: "add a dark mode toggle", truncated: false })
     expect(replies[4].error.code).toBe(-32601)
   })
+
+  test("handed fallback supports relative --since, --until, --offset, URL --repo, uppercase --harness, and chunked show --offset", () => {
+    const recent = new Date(Date.now() - 10 * 60_000).toISOString()
+    const index = [
+      { id: "rec-1", title: "Recent work", harness: "claude", sandbox: "api", person: "ana", repo: "acme/app", updatedAt: recent, file: "ana/api/claude/rec-1.md" },
+      { id: "old-1", title: "Old work", harness: "codex", sandbox: "web", person: "bo", repo: "acme/app", updatedAt: "2026-11-01T10:00:00Z", file: "bo/web/codex/old-1.md" },
+    ]
+    const give = sbx(["sessions", "receive"], JSON.stringify({
+      files: {
+        "ana/api/claude/rec-1.md": "0123456789abcdefghijklmnopqrstuvwxyz",
+        "bo/web/codex/old-1.md": "old transcript line with target keyword",
+        "index.jsonl": index.map((e) => JSON.stringify(e)).join("\n") + "\n",
+      },
+    }))
+    expect(give.status).toBe(0)
+
+    const sinceRel = JSON.parse(sbx(["sessions", "ls", "--since", "1h", "--repo", "https://github.com/acme/app.git", "--harness", "CLAUDE", "--json"]).stdout)
+    expect(sinceRel.sessions.map((s: { id: string }) => s.id)).toEqual(["rec-1"])
+
+    const untilOld = JSON.parse(sbx(["sessions", "ls", "--until", "2026-11-15T00:00:00Z", "--json"]).stdout)
+    expect(untilOld.sessions.map((s: { id: string }) => s.id)).toEqual(["old-1"])
+
+    const paged = JSON.parse(sbx(["sessions", "ls", "--offset", "1", "--limit", "1", "--json"]).stdout)
+    expect(paged.total).toBe(2)
+    expect(paged.sessions.map((s: { id: string }) => s.id)).toEqual(["old-1"])
+
+    const chunk1 = JSON.parse(sbx(["sessions", "show", "rec-1", "--max-chars", "10", "--offset", "0", "--json"]).stdout)
+    expect(chunk1.session).toMatchObject({ transcript: "0123456789", truncated: true, chars: 36 })
+    const chunk2 = JSON.parse(sbx(["sessions", "show", "rec-1", "--max-chars", "10", "--offset", "10", "--json"]).stdout)
+    expect(chunk2.session).toMatchObject({ transcript: "abcdefghij", truncated: true, chars: 36 })
+    const chunkEnd = JSON.parse(sbx(["sessions", "show", "rec-1", "--max-chars", "10", "--offset", "30", "--json"]).stdout)
+    expect(chunkEnd.session).toMatchObject({ transcript: "uvwxyz", truncated: false, chars: 36 })
+  })
 })

@@ -2,10 +2,11 @@
  * The control plane (`sbx serve`): sbx's commands over HTTP, for programs, and for people who
  * have a sign-in in place of the profile's credentials.
  *
- * It adds nothing of its own. A request is one sbx command, run as a process of its own exactly
- * as a person would type it, and answered with what that command printed: the same JSON documents
- * (`--json`), the same messages. So whatever sbx can do, a program can do through this, and a
- * command that is added to sbx is here without anything being written twice.
+ * It adds nothing of its own. A request is one sbx command, answered with what that command
+ * printed: the same JSON documents (`--json`), the same messages. One-shot calls run in-process
+ * with per-request isolation (core/context.ts) and warm SQL/state stores; streaming runs and held
+ * port-forwards run as child processes. So whatever sbx can do, a program can do through this, and
+ * a command that is added to sbx is here without anything being written twice.
  *
  * Two ways to run it:
  *
@@ -21,16 +22,18 @@
  */
 import { randomBytes, timingSafeEqual } from "node:crypto"
 import { hostname } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { stringify } from "smol-toml"
 import pkg from "../../package.json" with { type: "json" }
 import { COMMANDS, rowsFor, type CommandInfo } from "../commands.ts"
 import type { Identity, SignIn } from "../core/auth.ts"
 import type { ServerWebSocket } from "bun"
 import { providersOf, type ProfileConfig, type Root } from "../core/config.ts"
+import { withRequestContext } from "../core/context.ts"
 import { selfCommand } from "../core/self.ts"
 import { checkedPerson, WAKE_FOR, WAKE_UNOWNED, type PersonInfo } from "../core/served.ts"
 import { account, me } from "../core/shared.ts"
+import { Store, type Sandbox } from "../core/state.ts"
 import type { About, Me } from "./client.ts"
 import { readPersonSettings, type Sections } from "../core/person-settings.ts"
 import { readTeamSettings, type TeamSections } from "../core/team-settings.ts"
@@ -38,12 +41,12 @@ import { catalogStateOf, defaultsProfileOf, profileWithTeam, sectionsForClient, 
 import { STATE_DIR } from "../core/host.ts"
 import type { StateProvider } from "../core/state-provider.ts"
 import { catalogSnapshot, readCatalog, STORED_ENV, type Catalog } from "../core/stored-profiles.ts"
-import type { Sandbox } from "../core/state.ts"
 import { createBoardHost, type BoardHost, type BoardPostedMessage, type BoardSandboxRecord } from "./board-host.ts"
 import { DEFAULT_SANDBOX_CAN, signBoardUserToken, verifyBoardUserToken } from "./board-token.ts"
 import { boardSettingsOf } from "../plugins/board/index.ts"
 import { gateway, hostOf, type GatewaySocket } from "./gateway.ts"
-import { openTelemetryStore, validateTelemetryPayload, type TelemetryStore } from "./telemetry-db.ts"
+import { openSessionSearchStore, resolveSessionSearchDbUrl, type SessionSearchStore } from "../sessions/sql.ts"
+import { openTelemetryStore, resolveTelemetryDbUrl, validateTelemetryPayload, type TelemetryStore } from "./telemetry-db.ts"
 import { resolveSigningKey, verifySandboxToken } from "./sandbox-token.ts"
 
 /** What a WebSocket this process carries keeps: a way in of a client's, or the gateway's. */
@@ -67,6 +70,8 @@ export interface ServeOptions {
   readonly freshMs?: number
   /** PostgreSQL or SQLite URL for the central telemetry database (overrides SBX_TELEMETRY_DATABASE_URL). */
   readonly telemetryDb?: string
+  /** PostgreSQL or SQLite URL for the central session search database (overrides SBX_SESSIONS_DATABASE_URL). */
+  readonly sessionsDb?: string
   /** HMAC signing key override for sandbox bearer tokens (tests). */
   readonly telemetrySecret?: string
   /** Hours to retain historical telemetry samples (default 168). */
@@ -98,6 +103,7 @@ const HEARTBEAT_MS = 10_000
 /** A way in that this process carries, if nobody connects to it: how long it is kept. */
 const CARRY_IDLE_MS = 60_000
 const MAX_TELEMETRY_BYTES = 65_536
+const OWN_CLI = resolve(import.meta.dir, "..", "cli.ts")
 
 class Refused extends Error {
   constructor(
@@ -144,6 +150,7 @@ const row = (argv: ReadonlyArray<string>): CommandInfo | undefined => {
 export const serve = (options: ServeOptions) => {
   const { root, say } = options
   const self = options.self ?? selfCommand()
+  const inProcess = options.self === undefined || (options.self.length >= 2 && resolve(options.self.at(-1)!) === OWN_CLI)
   const local = LOOPBACK.has(options.host)
 
   // Where the profiles and the team made here are kept: for a configuration that is a config.toml
@@ -269,22 +276,53 @@ export const serve = (options: ServeOptions) => {
   const changes = (argv: ReadonlyArray<string>) => CHANGES_CATALOG.test(argv.filter((word) => !word.startsWith("-")).slice(0, 2).join(" "))
   void reload()
 
-  // Telemetry store & HMAC signing key: initialized eagerly if explicitly configured, else lazily on first telemetry request.
+  // Telemetry & session search stores + HMAC signing key + shared state DB: pooled warmly in-process.
   const explicitDb = Boolean(options.telemetryDb?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL?.trim() || process.env.SBX_TELEMETRY_DATABASE_URL_FILE?.trim() || process.env.SBX_TELEMETRY_DATABASE_SECRET?.trim())
+  const explicitSessionsDb = Boolean(options.sessionsDb?.trim() || process.env.SBX_SESSIONS_DATABASE_URL?.trim() || process.env.SBX_SESSIONS_DATABASE_URL_FILE?.trim() || process.env.SBX_SESSIONS_DATABASE_SECRET?.trim())
   const sandboxSecret = options.boardSecret ?? options.telemetrySecret
-  let telemetryStore: TelemetryStore | undefined
+  const telemetryStores = new Map<string, TelemetryStore>()
+  const sessionSearchStores = new Map<string, SessionSearchStore>()
+  let stateStore: Store | undefined
+  const getStateStore = () => (stateStore ??= new Store())
+  let runnerPromise: Promise<(argv: ReadonlyArray<string>, prog?: string) => Promise<number>> | undefined
+  const loadRunner = () => (runnerPromise ??= import("../cli-main.ts").then((m) => m.runCliArgv))
   let signingKey: string | undefined
   const getSigningKey = () => (signingKey ??= resolveSigningKey(sandboxSecret ? { secret: sandboxSecret } : {}))
-  const getTelemetryStore = () =>
-    (telemetryStore ??= openTelemetryStore({
-      ...(options.telemetryDb ? { url: options.telemetryDb } : {}),
-      ...(options.telemetryRetentionHours !== undefined ? { retentionHours: options.telemetryRetentionHours } : {}),
-    }))
+  const getTelemetryStore = (url?: string, retentionHours?: number) => {
+    const resolvedUrl = resolveTelemetryDbUrl(url ?? options.telemetryDb)
+    const effectiveRetention = retentionHours ?? options.telemetryRetentionHours
+    const key = `${resolvedUrl}\0${effectiveRetention ?? ""}`
+    let store = telemetryStores.get(key)
+    if (!store) {
+      store = openTelemetryStore({
+        url: resolvedUrl,
+        ...(effectiveRetention !== undefined ? { retentionHours: effectiveRetention } : {}),
+      })
+      telemetryStores.set(key, store)
+    }
+    return store
+  }
+  const getSessionSearchStore = (url?: string, stateDir?: string) => {
+    const resolvedUrl = resolveSessionSearchDbUrl(url ?? options.sessionsDb, stateDir)
+    let store = sessionSearchStores.get(resolvedUrl)
+    if (!store) {
+      store = openSessionSearchStore({ url: resolvedUrl })
+      sessionSearchStores.set(resolvedUrl, store)
+    }
+    return store
+  }
   if (explicitDb) {
     const store = getTelemetryStore()
     void store.setup().then(
       () => say(`telemetry store (${store.dialect}): ${store.description}`),
       (cause) => say(`warning: telemetry store (${store.dialect}) setup failed: ${text(cause)}`),
+    )
+  }
+  if (explicitSessionsDb) {
+    const store = getSessionSearchStore()
+    void store.setup().then(
+      () => say(`session search store (${store.dialect}): ${store.description}`),
+      (cause) => say(`warning: session search store (${store.dialect}) setup failed: ${text(cause)}`),
     )
   }
 
@@ -435,17 +473,12 @@ export const serve = (options: ServeOptions) => {
     return resolved
   }
 
-  /**
-   * How a request's command is started: the same sbx, in the profile it is about. Signed in, it
-   * runs as that person and as the control plane's own (core/served.ts); on a machine nobody
-   * signs in to, as this machine's person would run it themselves.
-   */
-  const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
+  /** Per-request env overrides for both in-process execution and spawned child commands. */
+  const requestEnv = (who: Caller, argv: ReadonlyArray<string>, more: Record<string, string> = {}): Record<string, string | undefined> => {
     const hasBoard = !bare(who.profile) && who.profile.plugins.some((p) => p.id === "board")
     const cmdWord = argv[0] === "--provider" ? argv[2] : argv[0]?.startsWith("--provider=") ? argv[1] : argv[0]
     const isBoardCmd = hasBoard && cmdWord === "board"
-    const env: Record<string, string | undefined> = {
-      ...process.env,
+    return {
       SBXCTL_PROG: "sbx",
       SBX_TOKEN: undefined,
       [WAKE_FOR]: undefined,
@@ -453,6 +486,7 @@ export const serve = (options: ServeOptions) => {
       // Who a sandbox is, for a command a sandbox runs: only ever this process's to say.
       SBX_SANDBOX_CALLER: undefined,
       ...(options.telemetryDb ? { SBX_TELEMETRY_DATABASE_URL: options.telemetryDb } : {}),
+      ...(options.sessionsDb ? { SBX_SESSIONS_DATABASE_URL: options.sessionsDb } : {}),
       ...(sandboxSecret ? { SBX_SANDBOX_SECRET: sandboxSecret } : {}),
       ...(hasBoard && options.boardDir ? { SBX_BOARD_DIR: options.boardDir } : {}),
       ...(isBoardCmd && listenPort !== undefined ? { SBX_BOARD_INTERNAL_URL: `http://127.0.0.1:${listenPort}/v1/board/${who.profile.name}` } : {}),
@@ -464,13 +498,35 @@ export const serve = (options: ServeOptions) => {
             ),
           }
         : {}),
+      ...(who.identity
+        ? {
+            SBX_SERVED: "1",
+            SBX_USER: who.identity.person,
+            SBX_PERSON: JSON.stringify(who.person),
+            SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined,
+            SBX_EMAIL: who.identity.email,
+            SBX_NO_PIN: "1",
+            SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }),
+            SBX_TEAM_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.team ?? {} }),
+          }
+        : {
+            SBX_SERVED: undefined,
+            SBX_PERSON: undefined,
+            SBX_PERSON_ADMIN: undefined,
+            SBX_EMAIL: undefined,
+            SBX_PERSON_SETTINGS: undefined,
+            SBX_TEAM_SETTINGS: undefined,
+          }),
       ...more,
     }
-    if (who.identity) Object.assign(env, { SBX_SERVED: "1", SBX_USER: who.identity.person, SBX_PERSON: JSON.stringify(who.person), SBX_PERSON_ADMIN: who.identity.admin ? "1" : undefined, SBX_EMAIL: who.identity.email, SBX_NO_PIN: "1", SBX_PERSON_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.settings ?? {} }), SBX_TEAM_SETTINGS: JSON.stringify({ profile: who.profile.name, sections: who.team ?? {} }) })
-    else {
-      delete env.SBX_PERSON_SETTINGS
-      delete env.SBX_TEAM_SETTINGS
-    }
+  }
+
+  /**
+   * How a command is started in a subprocess (streaming `/v1/run`, held `_connect`, or custom
+   * `options.self` test doubles).
+   */
+  const start = (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
+    const env: Record<string, string | undefined> = { ...process.env, ...requestEnv(who, argv, more) }
     for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key]
     const child = Bun.spawn([...self, ...(bare(who.profile) ? [] : ["-p", who.profile.name]), ...argv], { env: env as Record<string, string>, stdin: stdin === undefined ? "ignore" : "pipe", stdout: "pipe", stderr: "pipe" })
     if (stdin !== undefined && child.stdin && typeof child.stdin !== "number") {
@@ -575,8 +631,38 @@ export const serve = (options: ServeOptions) => {
     if (done.exit === 0 && CHANGES_SANDBOXES.test(argv.filter((w) => !w.startsWith("-"))[0] ?? "")) invalidateSandboxCache(who.profile.name)
     return done
   }
+  /** Run one command in-process with isolated env, stdin, stdout/stderr, root, and warm stores. */
+  const completeInProcess = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
+    const fullArgv = [...(bare(who.profile) ? [] : ["-p", who.profile.name]), ...argv]
+    const stdoutChunks: string[] = []
+    const stderrChunks: string[] = []
+    const exit = await withRequestContext(
+      {
+        env: requestEnv(who, argv, more),
+        ...(stdin !== undefined ? { stdin } : {}),
+        stdout: stdoutChunks,
+        stderr: stderrChunks,
+        root: now.root,
+        store: getStateStore(),
+        sessionSearchStore: getSessionSearchStore,
+        telemetryStore: getTelemetryStore,
+      },
+      async () => (await loadRunner())(fullArgv, "sbx"),
+    )
+    const stdout = stdoutChunks.join("")
+    const stderr = stderrChunks.join("")
+    let document: unknown
+    try {
+      document = JSON.parse(stdout)
+    } catch {
+      document = null
+    }
+    return { exit, stdout, stderr, document }
+  }
+
   /** The same without asking whether a client may send it: for what this process starts itself. */
   const complete = async (who: Caller, argv: ReadonlyArray<string>, stdin: string | undefined, more: Record<string, string> = {}) => {
+    if (inProcess) return completeInProcess(who, argv, stdin, more)
     const child = start(who, argv, stdin, more)
     const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout as ReadableStream<Uint8Array>).text(), new Response(child.stderr as ReadableStream<Uint8Array>).text(), child.exited])
     let document: unknown
@@ -1284,5 +1370,25 @@ export const serve = (options: ServeOptions) => {
   listenPort = server.port
   if (catalogState) say(`profiles and people made here are kept in ${catalogState.description}`)
   if (wakes) say(`acting on the schedules of ${now.scheduled.map((profile) => profile.name).join(", ") || "the profiles made here"} every ${Math.round(wakeEvery / 1000)}s (\`sbx wake --due\`)`)
-  return { server, stop: () => ((stopped = true), clearInterval(wakes), carries.forEach((_carry, id) => dropCarry(id)), gate.stop(), void telemetryStore?.close().catch(() => {}), void boardHost?.close().catch(() => {}), server.stop(true)) }
+  return {
+    server,
+    stop: () => {
+      stopped = true
+      clearInterval(wakes)
+      carries.forEach((_carry, id) => dropCarry(id))
+      gate.stop()
+      for (const store of telemetryStores.values()) void store.close().catch(() => {})
+      telemetryStores.clear()
+      for (const store of sessionSearchStores.values()) void store.close().catch(() => {})
+      sessionSearchStores.clear()
+      void boardHost?.close().catch(() => {})
+      try {
+        stateStore?.db.close()
+      } catch {
+        // Already closed.
+      }
+      stateStore = undefined
+      server.stop(true)
+    },
+  }
 }

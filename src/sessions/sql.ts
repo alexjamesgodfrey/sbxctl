@@ -13,6 +13,7 @@ import { createHash } from "node:crypto"
 import { mkdirSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { withDatabaseSecret } from "../control/database-secret.ts"
+import { envOf } from "../core/context.ts"
 import { STATE_DIR } from "../core/host.ts"
 import { NO_REPO, repoKey } from "../core/knowledge.ts"
 import {
@@ -131,7 +132,7 @@ export interface SessionSearchStore {
   readonly get: (
     profile: string,
     id: string,
-    options?: { readonly sandbox?: string; readonly harness?: string; readonly maxChars?: number },
+    options?: { readonly sandbox?: string; readonly harness?: string; readonly maxChars?: number; readonly offset?: number },
   ) => Promise<SessionGetResult>
   readonly deleteSession: (
     profile: string,
@@ -145,11 +146,11 @@ export interface SessionSearchStore {
 export const resolveSessionSearchDbUrl = (override?: string, stateDir?: string): string => {
   const direct = override?.trim()
   if (direct) return direct
-  const envUrl = process.env.SBX_SESSIONS_DATABASE_URL?.trim()
+  const envUrl = envOf("SBX_SESSIONS_DATABASE_URL")?.trim()
   // Its sign-in kept in Secrets Manager (SBX_SESSIONS_DATABASE_SECRET), filled in here (control/database-secret.ts).
   const signedIn = withDatabaseSecret("SBX_SESSIONS_DATABASE", envUrl)
   if (signedIn) return signedIn
-  const envFile = process.env.SBX_SESSIONS_DATABASE_URL_FILE?.trim()
+  const envFile = envOf("SBX_SESSIONS_DATABASE_URL_FILE")?.trim()
   if (envFile) {
     const fromFile = readFileSync(envFile, "utf8").trim()
     if (!fromFile) throw new Error(`SBX_SESSIONS_DATABASE_URL_FILE (${envFile}) is empty`)
@@ -432,13 +433,15 @@ const rowToSummary = (row: Record<string, unknown>): SessionSummary => ({
   transcriptChars: num(row.transcript_chars),
 })
 
-const rowToRecord = (row: Record<string, unknown>, maxChars?: number): SessionRecord => {
+const rowToRecord = (row: Record<string, unknown>, maxChars?: number, offset?: number): SessionRecord => {
   const full = String(row.transcript ?? "")
-  const cap = maxChars !== undefined && maxChars > 0 ? maxChars : full.length
-  const truncated = full.length > cap
+  const start = offset !== undefined && offset > 0 ? Math.min(Math.floor(offset), full.length) : 0
+  const cap = maxChars !== undefined && maxChars > 0 ? Math.floor(maxChars) : full.length - start
+  const slice = full.slice(start, start + cap)
+  const truncated = start + slice.length < full.length
   return {
     ...rowToSummary(row),
-    transcript: truncated ? full.slice(0, cap) : full,
+    transcript: slice,
     truncated,
   }
 }
@@ -844,7 +847,7 @@ export const openSessionSearchStore = (options: {
          ORDER BY updated_at DESC, indexed_at DESC LIMIT 11`,
         exactParams,
       )) as Record<string, unknown>[]
-      if (exactRows.length === 1) return { kind: "found", session: rowToRecord(exactRows[0]!, opts.maxChars) }
+      if (exactRows.length === 1) return { kind: "found", session: rowToRecord(exactRows[0]!, opts.maxChars, opts.offset) }
       if (exactRows.length > 1) return { kind: "ambiguous", matches: exactRows.slice(0, 10).map(rowToSummary) }
 
       const prefixParams = [...baseParams, `${escapeLike(cleanId)}%`]
@@ -855,7 +858,7 @@ export const openSessionSearchStore = (options: {
         prefixParams,
       )) as Record<string, unknown>[]
       if (prefixRows.length === 0) return { kind: "not_found" }
-      if (prefixRows.length === 1) return { kind: "found", session: rowToRecord(prefixRows[0]!, opts.maxChars) }
+      if (prefixRows.length === 1) return { kind: "found", session: rowToRecord(prefixRows[0]!, opts.maxChars, opts.offset) }
       return { kind: "ambiguous", matches: prefixRows.slice(0, 10).map(rowToSummary) }
     },
 

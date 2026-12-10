@@ -826,7 +826,7 @@ starts a new one from the latest snapshot.
 | `sbx doorman [--port N]` | serve links that wake a sandbox when opened and send the browser on to it (see [Previews](#previews)) |
 | `sbx secret set NAME [--team]`, `sbx secret has NAME [--team]` | keep a secret of your own with the profile's provider (`KEY=VALUE` lines on stdin), or with `--team` one for everyone; say whether it is kept. A setting names yours `p.{person}.NAME`: in each sandbox, the secret of whoever made it |
 | `sbx login [URL] [--token-stdin] [--no-open]`, `sbx logout [URL]`, `sbx whoami [URL]` | sign in to a profile's [control plane](#a-control-plane), forget the sign-in, say who it takes you to be |
-| `sbx serve [--host H] [--port N] [--telemetry-db URL] [--board-dir DIR]` | sbx's commands and agent board over HTTP: for programs on this machine, as a team's [control plane](#a-control-plane), and for [sandboxes' own sbx](#the-sandboxs-own-sbx) |
+| `sbx serve [--host H] [--port N] [--telemetry-db URL] [--sessions-db URL] [--board-dir DIR]` | sbx's commands and agent board over HTTP: for programs on this machine, as a team's [control plane](#a-control-plane), and for [sandboxes' own sbx](#the-sandboxs-own-sbx) |
 | `sbx board status\|channels\|read\|post\|reply\|tasks\|actors\|grants\|inbox [--json]` | read, post, scope channels to member sandboxes, and follow channels/inboxes on the profile's cross-agent message board (`[board] enabled = true`) |
 | `sbx rm NAME [MORE…]` | refuses while T3 still lists unarchived threads, or when it can't check because the sandbox is asleep (`--force` to override); copies transcripts, deletes its running instance, its snapshots (`--keep-snapshot` keeps them), tailnet devices and the Rex host. Several names must be of one profile |
 | `sbx ls [--local] [--json]` | every sandbox of every profile: profile, status, since when, who made it, repo, and which provider it is on once a profile has several. Reads the state provider of shared profiles first, and records the sandboxes that [went to sleep by themselves](#sleeping); `--local` shows what this machine last saw |
@@ -1293,12 +1293,14 @@ region = "us-west-2"
 ```sh
 sbx sessions ls                      # every stored session, newest first
 sbx sessions ls --repo acme/app --person sam --harness claude --sandbox api
-sbx sessions ls --branch main --since 7d --limit 50
+sbx sessions ls --branch main --since 7d --until 2026-12-10 --limit 50 --offset 0
 sbx sessions search login TypeError  # best matches first, with a snippet
-sbx sessions show ID                 # one transcript (the start of an id is enough)
+sbx sessions show ID                 # one transcript (the start of an id is enough; --max-chars, --offset)
 sbx sessions restore ID NAME         # put one into the awake sandbox NAME, to go on with
 sbx sessions sync NAME               # store what is new in an awake sandbox now
 sbx sessions reindex                 # fill a new "sql" store from the knowledge store
+sbx sessions setup                   # verify or initialize the "sql" store schema
+sbx sessions rm [ID] [--sandbox S]   # delete one session or all sessions of a sandbox
 ```
 
 Each takes `--json`. For a profile with a control plane they run there, where the stores are. T3's threads and the sessions of Claude Code, Codex, OpenCode and Antigravity are
@@ -1328,7 +1330,7 @@ store with `sbx sessions reindex`, which is also how to rebuild one after its sc
 
 **From inside a sandbox** its agents search the same sessions with the sandbox's own `sbx` (below):
 `sbx sessions search|ls|show`, or the MCP server `sessions` (`search_sessions`, `list_sessions`,
-`read_session`), which is the same commands. With a control plane the sandbox can reach, they ask it as the
+`read_session`, with `offset` + `max_chars` chunking), which is the same commands. With a control plane the sandbox can reach, they ask it as the
 sandbox, with a token it gets at each boot; the sandbox holds no credential of the store. Its daemon also
 sends what is new every `push_seconds`, and once more before a sleep, so a session is found while the
 sandbox is still awake. Without one, when a sandbox you made wakes it is handed the newest stored sessions
@@ -1371,7 +1373,7 @@ outside. It is not the sbx on your machine: it can't make or wake sandboxes, and
 | `sbx sessions push` | send what is new in this sandbox's sessions now |
 | `sbx status` | this sandbox's hardware use and its agents' status, now ([telemetry](#plugins)) |
 | `sbx psp STATE --app A --msg M` | say an agent's status by the Program Status Protocol (OSC 7501) |
-| `sbx mcp` | the sessions commands as an MCP server (every agent has it as `sessions`) |
+| `sbx mcp` | the sessions commands as an MCP server (every agent has it as `sessions`: `search_sessions`, `list_sessions`, `read_session`) |
 | `sbx daemon` | what runs in the background: telemetry samples and the sessions' push. Started at boot when a plugin asks for it, stopped before a sleep, with a last word from each |
 | `sbx config`, `sbx version` | what it knows: the sandbox, its profile and repo, its control plane, what plugins asked of it |
 

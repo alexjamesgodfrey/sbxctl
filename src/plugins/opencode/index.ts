@@ -8,6 +8,7 @@
  * from your own config and are only given to sandboxes you made, so that waking a teammate's
  * sandbox never hands it your key.
  */
+import { readStdinText } from "../../core/context.ts"
 import { secretOf, type EgressRule, type Finding, type SandboxContext, type SandboxPlugin } from "../../core/plugin.ts"
 import { account, makersOwn } from "../../core/shared.ts"
 import activity from "./guest/activity.sh" with { type: "text" }
@@ -111,7 +112,7 @@ export const opencode = (options: OpenCodeOptions = {}): SandboxPlugin => {
                 : `no provider in [opencode.providers] has a secret; add one with secret = "..." first (sbx skill show config)`,
             )
           }
-          const key = (await Bun.stdin.text()).trim()
+          const key = (await readStdinText()).trim()
           if (!key) throw new Error("no key on stdin")
           const check = await fetch(`${target.baseUrl}/models`, { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(15_000) }).catch(() => null)
           if (check && (check.status === 401 || check.status === 403)) throw new Error(`${target.host} rejected the key (HTTP ${check.status}); nothing stored`)

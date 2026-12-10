@@ -19,6 +19,7 @@ import { createHash } from "node:crypto"
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { readStdinText } from "../../core/context.ts"
 import { STATE_DIR, sq } from "../../core/host.ts"
 import { self } from "../../core/self.ts"
 import { served } from "../../core/served.ts"
@@ -88,7 +89,7 @@ export const github = (options: GithubOptions = {}, overrides: GithubOverrides =
               if (out.code !== 0) throw new Error(`could not read the token from profile ${from}: ${out.stderr.trim().slice(-300)}`)
               token = (JSON.parse(out.stdout) as Record<string, string>).GITHUB_TOKEN ?? ""
             } else {
-              token = (await Bun.stdin.text()).trim()
+              token = (await readStdinText()).trim()
             }
             if (!token) throw new Error("no token given")
             const login = await loginOf(token)

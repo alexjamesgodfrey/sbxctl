@@ -11,6 +11,7 @@
  */
 import { homedir } from "node:os"
 import { basename } from "node:path"
+import { NO_PROVIDER, splitCliArgv } from "./cli-parse.ts"
 import { helpText, usageText } from "./commands.ts"
 import { runPinned } from "./core/pin.ts"
 import { knownAsleep, tryCachedProxy, tryFastForward } from "./plugins/ssh/fast.ts"
@@ -19,37 +20,6 @@ import { knownAsleep, tryCachedProxy, tryFastForward } from "./plugins/ssh/fast.
 const PROG = [process.env.SBXCTL_PROG, basename(process.env._ ?? ""), basename(process.argv[1] ?? ""), basename(process.execPath)].find((n) => n === "sbx" || n === "sbxctl") ?? "sbxctl"
 
 const HELP = helpText(PROG)
-
-interface Parsed {
-  profile?: string
-  provider?: string
-  command?: string
-  rest: string[]
-}
-
-/** `-p/--profile` and `--provider` are accepted before or after the command, up to a `--`. */
-const split = (argv: string[]): Parsed => {
-  const rest: string[] = []
-  let profile: string | undefined
-  let provider: string | undefined
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!
-    if (arg === "--") {
-      rest.push(...argv.slice(i))
-      break
-    }
-    if (arg === "-p" || arg === "--profile") profile = argv[++i]
-    else if (arg.startsWith("--profile=")) profile = arg.slice("--profile=".length)
-    else if (arg === "--provider") provider = argv[++i] ?? ""
-    else if (arg.startsWith("--provider=")) provider = arg.slice("--provider=".length)
-    else rest.push(arg)
-  }
-  const [command, ...more] = rest
-  return { ...(profile ? { profile } : {}), ...(provider !== undefined ? { provider } : {}), ...(command ? { command } : {}), rest: more }
-}
-
-// Not about one provider of a profile: `--provider` given to one of these is refused, never passed over.
-const NO_PROVIDER = new Set(["skill", "version", "--version", "tui", "trust", "config", "commands", "ls", "profile", "doorman", "serve", "login", "logout", "whoami", "state", "uninstall", "update", "bridge", "team"])
 
 const text = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
 
@@ -60,7 +30,7 @@ const main = async (argv: string[]): Promise<number> => {
   } catch {
     process.chdir(homedir())
   }
-  const parsed = split(argv)
+  const parsed = splitCliArgv(argv)
   // A repo that pins another sbxctl is run with that one (core/pin.ts); not `update`, which is
   // about the sbx installed on this machine.
   const pinned = parsed.command === "update" ? undefined : runPinned(argv)
@@ -122,7 +92,7 @@ main(process.argv.slice(2)).then(
     // An option or an argument that this command does not have (node:util parseArgs): exit 2,
     // with how the command is used in place of parseArgs's own advice.
     if (String((error as { code?: unknown })?.code).startsWith("ERR_PARSE_ARGS")) {
-      const words = split(process.argv.slice(2))
+      const words = splitCliArgv(process.argv.slice(2))
       process.stderr.write(`${PROG}: ${text(error).split(". To specify")[0]}\n${usageText(PROG, [words.command ?? "", ...words.rest.filter((a) => !a.startsWith("-"))])}`)
       process.exit(2)
     }

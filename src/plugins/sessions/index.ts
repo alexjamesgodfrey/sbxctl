@@ -19,8 +19,9 @@
  * control plane it can reach is handed what is stored about its repo as files when it wakes, and
  * its sbx searches those.
  */
+import { envOf, readStdinText } from "../../core/context.ts"
 import { sq } from "../../core/host.ts"
-import type { CommandContext, Instance, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
+import type { CommandContext, Finding, Instance, ProfileContext, SandboxContext, SandboxPlugin } from "../../core/plugin.ts"
 import { served } from "../../core/served.ts"
 import { account } from "../../core/shared.ts"
 import { MAX_TRANSCRIPT_CHARS, repoOf, sessionStores, type Filter, type IncomingSession, type SessionStore, type SessionSummary, type Target } from "../../sessions/stores.ts"
@@ -52,6 +53,8 @@ interface Exported {
   updatedAt?: unknown
   createdAt?: unknown
   cwd?: unknown
+  branch?: unknown
+  commit?: unknown
   transcript?: unknown
   native?: unknown
 }
@@ -60,6 +63,9 @@ const incoming = (harness: string, got: Exported): IncomingSession | null => {
   const id = text(got?.id).trim()
   const transcript = text(got?.transcript)
   if (!id || !transcript.trim()) return null
+  const branch = text(got.branch).trim().slice(0, 200)
+  const rawCommit = text(got.commit).trim()
+  const commit = /^[0-9a-f]{40}$/i.test(rawCommit) ? rawCommit.toLowerCase() : ""
   return {
     harness,
     id: id.slice(0, 200),
@@ -67,6 +73,8 @@ const incoming = (harness: string, got: Exported): IncomingSession | null => {
     updatedAt: text(got.updatedAt) || new Date().toISOString(),
     ...(text(got.createdAt) ? { createdAt: text(got.createdAt) } : {}),
     ...(text(got.cwd) ? { cwd: text(got.cwd).slice(0, 500) } : {}),
+    ...(branch ? { branch } : {}),
+    ...(commit ? { commit } : {}),
     transcript: transcript.slice(0, MAX_TRANSCRIPT_CHARS),
     ...(text(got.native) ? { native: text(got.native) } : {}),
   }
@@ -74,7 +82,7 @@ const incoming = (harness: string, got: Exported): IncomingSession | null => {
 
 /** Who a command is run for when the control plane runs it for a sandbox (control/server.ts). */
 const sandboxCaller = (): { profile: string; sandbox: string; owner: string } | null => {
-  const raw = process.env.SBX_SANDBOX_CALLER
+  const raw = envOf("SBX_SANDBOX_CALLER")
   if (!raw) return null
   try {
     const parsed = JSON.parse(raw) as { profile?: unknown; sandbox?: unknown; owner?: unknown }
@@ -208,16 +216,17 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
     harness: { type: "string" as const, description: "only this harness's (claude, codex, t3, ...)" },
     branch: { type: "string" as const, description: "only those made on this branch" },
     since: { type: "string" as const, description: "only those changed since: an ISO time, or 30m, 2h, 7d" },
+    until: { type: "string" as const, description: "only those changed up to: an ISO time" },
     limit: { type: "string" as const, description: "at most this many (default 20, at most 100)" },
     offset: { type: "string" as const, description: "skip this many first" },
   }
   const filterOf = (ctx: CommandContext, values: Record<string, unknown>): Filter => {
     const str = (name: string) => (typeof values[name] === "string" && values[name] ? (values[name] as string) : undefined)
-    const int = (name: string, max: number) => {
-      const raw = str(name)
+    const int = (name: string, min: number, max: number) => {
+      const raw = typeof values[name] === "string" ? (values[name] as string) : undefined
       if (raw === undefined) return undefined
       const n = Number(raw)
-      if (!Number.isInteger(n) || n < 0 || n > max) throw new Error(`--${name} is a whole number from 0 to ${max}, not ${JSON.stringify(raw)}`)
+      if (!raw.trim() || !Number.isInteger(n) || n < min || n > max) throw new Error(`--${name} is a whole number from ${min} to ${max}, not ${JSON.stringify(raw)}`)
       return n
     }
     let since = str("since")
@@ -227,7 +236,14 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
       if (!Number.isFinite(ms)) throw new Error(`--since is an ISO time or a span (30m, 2h, 7d), not ${JSON.stringify(since)}`)
       since = new Date(ms).toISOString()
     }
-    const limit = int("limit", 100)
+    let until = str("until")
+    if (until) {
+      const ms = Date.parse(until)
+      if (!Number.isFinite(ms)) throw new Error(`--until is an ISO time, not ${JSON.stringify(until)}`)
+      until = new Date(ms).toISOString()
+    }
+    const limit = int("limit", 1, 100)
+    const offset = int("offset", 0, 10_000)
     return {
       profile: ctx.profile.name,
       ...(str("repo") ? { repo: str("repo") } : {}),
@@ -236,8 +252,9 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
       ...(str("harness") ? { harness: str("harness") } : {}),
       ...(str("branch") ? { branch: str("branch") } : {}),
       ...(since ? { since } : {}),
-      ...(limit ? { limit } : {}),
-      ...(int("offset", 10_000) ? { offset: int("offset", 10_000) } : {}),
+      ...(until ? { until } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(offset !== undefined ? { offset } : {}),
     }
   }
   const table = (rows: ReadonlyArray<SessionSummary & { snippet?: string }>) => {
@@ -247,14 +264,20 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
     }
   }
   /** The one stored session an id (or the start of one) names. */
-  const one = async (ctx: CommandContext, stores: ReturnType<typeof sessionStores>, id: string | undefined, what: string, values: Record<string, unknown>, maxChars?: number) => {
+  const one = async (ctx: CommandContext, stores: ReturnType<typeof sessionStores>, id: string | undefined, what: string, values: Record<string, unknown>, maxChars?: number, offset?: number) => {
     if (!id) throw new Error(`say which session: sbx sessions ${what} ID (sbx sessions ls lists them)`)
-    const got = await stores.reader.get({ profile: ctx.profile.name, ...(typeof values.sandbox === "string" ? { sandbox: values.sandbox } : {}), ...(typeof values.harness === "string" ? { harness: values.harness } : {}) }, id, maxChars)
+    const got = await stores.reader.get({ profile: ctx.profile.name, ...(typeof values.sandbox === "string" ? { sandbox: values.sandbox } : {}), ...(typeof values.harness === "string" ? { harness: values.harness } : {}) }, id, maxChars, offset)
     if (got.kind === "not_found") throw new Error(`no stored session ${id} (sbx sessions ls lists them)`)
     if (got.kind === "ambiguous") throw new Error(`${id} names ${got.matches.length} sessions (${got.matches.slice(0, 5).map((m) => `${m.sandbox}/${m.harness}/${m.id}`).join(", ")}): say more of the id, or --sandbox, --harness`)
     return got.session
   }
   const describe = () => options.stores().map((store) => `${store.name} (${store.description})`).join(", ")
+  const hasLocalSessionDb = (ctx: ProfileContext) =>
+    served() ||
+    !ctx.profile.controlUrl ||
+    Boolean(envOf("SBX_SESSIONS_DATABASE_URL")?.trim()) ||
+    Boolean(envOf("SBX_SESSIONS_DATABASE_URL_FILE")?.trim()) ||
+    Boolean(envOf("SBX_SESSIONS_DATABASE_SECRET")?.trim())
 
   return {
     id: "sessions",
@@ -273,7 +296,29 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
       ],
       steps: [{ kind: "off", name: "sessions", script: "rm -f /run/sbx/guest.d/sessions.json\n" }],
     }),
-    doctor: async () => [{ level: "ok", label: `sessions are kept in ${describe()}${pushSeconds ? `; a sandbox sends what is new every ${pushSeconds}s` : ""}` }],
+    doctor: async (ctx): Promise<Finding[]> => {
+      const findings: Finding[] = [
+        { level: "ok", label: `sessions are kept in ${describe()}${pushSeconds ? `; a sandbox sends what is new every ${pushSeconds}s` : ""}` },
+      ]
+      if (hasLocalSessionDb(ctx)) {
+        await withStores(async (stores) => {
+          for (const store of stores.stores) {
+            if (!store.setup) continue
+            try {
+              const info = await store.setup()
+              findings.push({ level: "ok", label: `session search store (${info.dialect ?? store.name}): ${info.description}` })
+            } catch (cause) {
+              findings.push({
+                level: "fix",
+                label: `session search store: ${cause instanceof Error ? cause.message : String(cause)}`,
+                fix: "check SBX_SESSIONS_DATABASE_URL or run `sbx sessions setup`",
+              })
+            }
+          }
+        })
+      }
+      return findings
+    },
     beforeSleep: storeNow,
     // A sandbox that slept by itself was not asked first: what it had is read when it wakes.
     // Then one that reaches no control plane is handed what is stored about its repo, a new sandbox too.
@@ -342,15 +387,95 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
         positionals: "ID",
         remote: true,
         sandbox: true,
-        options: { ...json, sandbox: narrow.sandbox, harness: narrow.harness, "max-chars": { type: "string", description: "at most this much of the transcript" } },
+        options: {
+          ...json,
+          sandbox: narrow.sandbox,
+          harness: narrow.harness,
+          "max-chars": { type: "string", description: "at most this much of the transcript" },
+          offset: { type: "string", description: "start reading the transcript at this character offset (default 0)" },
+        },
         run: async (ctx, { values, positionals }) =>
           withStores(async (stores) => {
             const raw = values["max-chars"]
             const maxChars = typeof raw === "string" ? Number(raw) : undefined
-            if (maxChars !== undefined && (!Number.isInteger(maxChars) || maxChars < 1)) throw new Error(`--max-chars is a whole number above 0, not ${JSON.stringify(raw)}`)
-            const session = await one(ctx, stores, positionals[0], "show", values, maxChars)
+            if (maxChars !== undefined && (raw === "" || !Number.isInteger(maxChars) || maxChars < 1)) throw new Error(`--max-chars is a whole number above 0, not ${JSON.stringify(raw)}`)
+            const rawOffset = values.offset
+            const offset = typeof rawOffset === "string" ? Number(rawOffset) : undefined
+            if (offset !== undefined && (rawOffset === "" || !Number.isInteger(offset) || offset < 0 || offset > MAX_TRANSCRIPT_CHARS)) {
+              throw new Error(`--offset is a whole number from 0 to ${MAX_TRANSCRIPT_CHARS}, not ${JSON.stringify(rawOffset)}`)
+            }
+            const session = await one(ctx, stores, positionals[0], "show", values, maxChars, offset)
             if (values.json) return console.log(JSON.stringify({ store: stores.reader.name, session }, null, 2))
             console.log(session.transcript)
+          }),
+      },
+      {
+        name: "sessions setup",
+        summary: "initialize or verify the session search database schema (PostgreSQL or SQLite)",
+        remote: true,
+        options: json,
+        run: async (ctx, { values }) =>
+          withStores(async (stores) => {
+            const initialized: Array<{ name: string; dialect?: string; database: string }> = []
+            for (const store of stores.stores) {
+              if (!store.setup) continue
+              const info = await store.setup()
+              initialized.push({ name: store.name, ...(info.dialect ? { dialect: info.dialect } : {}), database: info.description })
+            }
+            if (values.json) return console.log(JSON.stringify({ profile: ctx.profile.name, stores: initialized, ok: true }, null, 2))
+            if (!initialized.length) return ctx.say(`no database store in ${describe()}`)
+            for (const info of initialized) ctx.say(`session search store ready (${info.dialect ?? info.name}): ${info.database}`)
+          }),
+      },
+      {
+        name: "sessions rm",
+        summary: "delete one stored session by id, or all stored sessions of a sandbox (only an admin or the sandbox's maker)",
+        positionals: "[ID]",
+        remote: true,
+        options: { ...json, sandbox: narrow.sandbox, harness: narrow.harness },
+        run: async (ctx, { values, positionals }) =>
+          withStores(async (stores) => {
+            const id = positionals[0]?.trim()
+            const sandbox = typeof values.sandbox === "string" ? values.sandbox.trim() : undefined
+            if (!id && !sandbox) throw new Error("say which session or sandbox: sbx sessions rm ID, or sbx sessions rm --sandbox NAME")
+            const callerAdmin = !served() || envOf("SBX_PERSON_ADMIN") === "1"
+            const callerPerson = envOf("SBX_USER") ?? ""
+            const deletable = stores.stores.filter((s) => (id ? s.deleteSession : s.deleteBySandbox))
+            if (id) {
+              const session = await one(ctx, stores, id, "rm", values)
+              if (served() && !callerAdmin && session.person && account(session.person) !== account(callerPerson)) {
+                throw new Error(`only an admin or ${session.person} may delete session ${session.id}`)
+              }
+              const perStore: Record<string, number> = {}
+              for (const store of deletable) {
+                perStore[store.name] = await store.deleteSession!(
+                  { profile: ctx.profile.name, sandbox: session.sandbox, harness: session.harness, person: session.person, repo: session.repo },
+                  session.id,
+                )
+              }
+              const deleted = Math.max(0, ...Object.values(perStore))
+              if (values.json) return console.log(JSON.stringify({ profile: ctx.profile.name, deleted, stores: perStore, id: session.id, sandbox: session.sandbox, harness: session.harness }, null, 2))
+              return ctx.say(`deleted session ${session.id} (${session.sandbox}/${session.harness})`)
+            }
+            if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(sandbox!)) {
+              throw new Error("sandbox must be a valid sandbox name (lowercase letters, digits, dashes, max 31)")
+            }
+            if (served() && !callerAdmin) {
+              for (let offset = 0; ; offset += 100) {
+                const listed = await stores.reader.list({ profile: ctx.profile.name, sandbox, limit: 100, offset })
+                const foreign = listed.sessions.find((s) => s.person && account(s.person) !== account(callerPerson))
+                if (foreign) throw new Error(`only an admin or ${foreign.person} may delete stored sessions for ${sandbox}`)
+                if (listed.sessions.length < 100) break
+              }
+            }
+            const perStore: Record<string, number> = {}
+            for (const store of deletable) {
+              perStore[store.name] = await store.deleteBySandbox!(ctx.profile.name, sandbox!)
+            }
+            const deleted = Math.max(0, ...Object.values(perStore))
+            if (!deleted) throw new Error(`no stored sessions found for sandbox ${sandbox} in profile ${ctx.profile.name}`)
+            if (values.json) return console.log(JSON.stringify({ profile: ctx.profile.name, deleted, stores: perStore, sandbox }, null, 2))
+            ctx.say(`deleted ${deleted} stored session(s) for ${sandbox}`)
           }),
       },
       {
@@ -363,7 +488,7 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
         run: async (ctx, { values }) => {
           const caller = sandboxCaller()
           if (!caller || caller.profile !== ctx.profile.name) throw new Error("only a sandbox stores its sessions this way, through its control plane (the sandbox's own `sbx sessions push`); from here, `sbx sessions sync NAME`")
-          const raw = await Bun.stdin.text()
+          const raw = await readStdinText()
           if (raw.length > MAX_INGEST_CHARS) throw new Error(`at most ${MAX_INGEST_CHARS} characters in one request`)
           let body: { repo?: unknown; branch?: unknown; commit?: unknown; sessions?: unknown }
           try {
@@ -410,7 +535,10 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
               if (page.sessions.length < 500) break
             }
             const groups = new Map<string, SessionSummary[]>()
-            for (const s of all) groups.set(`${s.repo}\0${s.person}\0${s.sandbox}`, [...(groups.get(`${s.repo}\0${s.person}\0${s.sandbox}`) ?? []), s])
+            for (const s of all) {
+              const key = `${s.repo}\0${s.person}\0${s.sandbox}\0${s.branch ?? ""}\0${s.commit ?? ""}`
+              groups.set(key, [...(groups.get(key) ?? []), s])
+            }
             const stored: Record<string, number> = {}
             for (const group of groups.values()) {
               const first = group[0]!
@@ -419,7 +547,7 @@ export const sessions = (options: SessionsOptions): SandboxPlugin => {
               for (const s of group) {
                 const got = await from.get({ profile: ctx.profile.name, sandbox: s.sandbox, harness: s.harness, person: s.person, repo: s.repo }, s.id)
                 if (got.kind !== "found") continue
-                bodies.push({ harness: s.harness, id: s.id, title: s.title, updatedAt: s.updatedAt, createdAt: s.createdAt, cwd: s.cwd, transcript: got.session.transcript })
+                bodies.push({ harness: s.harness, id: s.id, title: s.title, updatedAt: s.updatedAt, createdAt: s.createdAt, cwd: s.cwd, branch: s.branch, commit: s.commit, transcript: got.session.transcript })
               }
               for (const store of into) {
                 const done = await store.put(target, bodies)

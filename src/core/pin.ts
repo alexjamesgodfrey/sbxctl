@@ -14,6 +14,7 @@ import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { parse } from "smol-toml"
 import { BUILD_COMMIT, COMPILED } from "./build.ts"
+import { envOf } from "./context.ts"
 import { findRepo } from "./repo.ts"
 
 export const SBXCTL_GIT = "https://github.com/alexjamesgodfrey/sbxctl.git"
@@ -75,7 +76,7 @@ const fetched = (commit: string) => {
  * code. Undefined when this one is the one to run.
  */
 export const runPinned = (argv: ReadonlyArray<string>): number | undefined => {
-  if (process.env.SBX_NO_PIN === "1" || process.env.SBXCTL_DIR || process.env.SBXCTL_PINNED) return undefined
+  if (envOf("SBX_NO_PIN") === "1" || envOf("SBXCTL_DIR") || envOf("SBXCTL_PINNED")) return undefined
   const repo = findRepo()
   if (!repo || repo.kind !== "toml") return undefined
   const pin = pinOf(readFileSync(repo.file, "utf8"))

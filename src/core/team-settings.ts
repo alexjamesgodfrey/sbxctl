@@ -12,6 +12,7 @@
  * `sbx profile history` reads it back.
  */
 import { randomBytes } from "node:crypto"
+import { envOf } from "./context.ts"
 import { served } from "./served.ts"
 import type { StateProvider } from "./state-provider.ts"
 
@@ -188,7 +189,7 @@ export const readTeamLog = async (state: StateProvider, profile: string): Promis
 export const servedTeamSettings = (profile: string): TeamSections | undefined => {
   if (!served()) return undefined
   try {
-    const given = JSON.parse(process.env.SBX_TEAM_SETTINGS ?? "null") as { profile?: unknown; sections?: unknown } | null
+    const given = JSON.parse(envOf("SBX_TEAM_SETTINGS") ?? "null") as { profile?: unknown; sections?: unknown } | null
     return given?.profile === profile && isTable(given.sections) ? given.sections : undefined
   } catch {
     return undefined

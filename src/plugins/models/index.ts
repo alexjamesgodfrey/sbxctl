@@ -10,6 +10,7 @@
  *   requests to the proxy's host as they leave the sandbox (`keySecret`, `sbx secret models`).
  *   The key never enters the sandbox.
  */
+import { readStdinText } from "../../core/context.ts"
 import { secretOf, type EgressRule, type Finding, type SandboxPlugin } from "../../core/plugin.ts"
 import { account, makersOwn } from "../../core/shared.ts"
 
@@ -52,7 +53,7 @@ export const models = (options: ModelsOptions): SandboxPlugin => {
             name: "secret models",
             summary: "store the key your model proxy accepts from sandboxes (on stdin)",
             run: async (ctx) => {
-              const key = (await Bun.stdin.text()).trim()
+              const key = (await readStdinText()).trim()
               if (!key) throw new Error("no key given on stdin")
               await ctx.provider.putSecret(secretOf(keySecret, account()), { [MODELS_KEY]: key })
               ctx.say(`stored the model proxy's key as ${ctx.provider.description} secret ${keySecret}`)

@@ -290,14 +290,127 @@ for (const s of JSON.parse(await Bun.file(${JSON.stringify(harnessFile)}).text()
     expect(parsed(await guest(["sessions", "search", "scheduler", "--json"])).results.map((s: { id: string }) => s.id)).toEqual(["ses-ada-3"])
   })
 
-  test("sbx sessions reindex fills a new index from the knowledge store", () => {
-    const env = { ...process.env, SBX_SESSIONS_DATABASE_URL: `sqlite://${join(TMP, "fresh.db")}` }
+  test("sbx sessions reindex fills a new index from the knowledge store and preserves per-session branch and commit", () => {
+    const dbPath = join(TMP, "fresh.db")
+    const env = { ...process.env, SBX_SESSIONS_DATABASE_URL: `sqlite://${dbPath}` }
     const sbx = (...args: string[]) => spawnSync(process.execPath, [CLI, "-p", "work", ...args], { env, encoding: "utf8", timeout: 30_000 })
     expect(JSON.parse(sbx("sessions", "ls", "--json").stdout).sessions).toEqual([])
     const done = sbx("sessions", "reindex", "--json")
     expect(done.status).toBe(0)
     expect(JSON.parse(done.stdout)).toEqual({ sessions: 3, stored: { sql: 3 } })
     expect(JSON.parse(sbx("sessions", "search", "advisory", "lock", "--json").stdout).results.map((s: { id: string }) => s.id)).toEqual(["ses-ada-1"])
+
+    // Sessions from the same sandbox on different branches/commits retain their own metadata through reindex.
+    const commitA = "a".repeat(40)
+    const commitB = "b".repeat(40)
+    const k = knowledgeSessions(localStore({ path: knowledgeDir }))
+    const storePut = async () => {
+      await k.put(
+        { profile: "work", sandbox: "multi", person: "ada", repo: "acme/app", branch: "feat-a", commit: commitA },
+        [{ harness: "claude", id: "multi-a", title: "Branch A", updatedAt: "2026-12-08T10:00:00Z", transcript: "branch a work" }],
+      )
+      await k.put(
+        { profile: "work", sandbox: "multi", person: "ada", repo: "acme/app", branch: "feat-b", commit: commitB },
+        [{ harness: "claude", id: "multi-b", title: "Branch B", updatedAt: "2026-12-08T11:00:00Z", transcript: "branch b work" }],
+      )
+    }
+    return storePut().then(() => {
+      rmSync(dbPath, { force: true })
+      expect(sbx("sessions", "reindex", "--json").status).toBe(0)
+      const listed = JSON.parse(sbx("sessions", "ls", "--sandbox", "multi", "--json").stdout).sessions as Array<{ id: string; branch: string; commit: string }>
+      expect(listed).toMatchObject([
+        { id: "multi-b", branch: "feat-b", commit: commitB },
+        { id: "multi-a", branch: "feat-a", commit: commitA },
+      ])
+    })
+  })
+
+  test("sessionsPush retries batches when a store fails in `failed`, and --limit 0 is rejected", async () => {
+    let failSql = true
+    let calls = 0
+    const mockCp = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (req) => {
+        const u = new URL(req.url)
+        if (u.pathname === "/v1/call") {
+          calls++
+          return new Response(
+            JSON.stringify({
+              exit: 0,
+              stdout: "",
+              stderr: "",
+              document: failSql
+                ? { sandbox: "retry-box", received: 1, stored: { knowledge: 1 }, skipped: { knowledge: 0 }, failed: { sql: "temporary outage" } }
+                : { sandbox: "retry-box", received: 1, stored: { knowledge: 0, sql: 1 }, skipped: { knowledge: 1, sql: 0 }, failed: {} },
+            }),
+            { headers: { "content-type": "application/json" } },
+          )
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+    try {
+      const retryDir = join(guestDir, "retry-box")
+      mkdirSync(retryDir, { recursive: true })
+      const retryHarness = join(TMP, "retry-harness.json")
+      const retryExporter = join(TMP, "retry-exporter.ts")
+      writeFileSync(retryHarness, JSON.stringify([{ id: "retry-1", title: "Retry", updatedAt: "2026-12-09T10:00:00Z", transcript: "retry me" }]))
+      writeFileSync(
+        retryExporter,
+        `const known = JSON.parse(await Bun.stdin.text() || "{}")
+for (const s of JSON.parse(await Bun.file(${JSON.stringify(retryHarness)}).text())) if (known[s.id] !== s.updatedAt) console.log(JSON.stringify(s))
+`,
+      )
+      const partsDir = join(TMP, "retry-parts")
+      mkdirSync(partsDir, { recursive: true })
+      writeFileSync(join(partsDir, "sessions.json"), JSON.stringify({ sources: [{ harness: "claude", command: `${process.execPath} ${retryExporter}` }], pushSeconds: 30 }))
+      writeFileSync(join(retryDir, "guest.json"), JSON.stringify({ v: 1, version: "test", commit: "", profile: "work", sandbox: "retry-box", owner: "ada", bootId: "b1", repo: "https://github.com/acme/app", branch: "main", workdir: TMP, api: `http://127.0.0.1:${mockCp.port}` }))
+      writeFileSync(join(retryDir, "token"), `${signSandboxToken({ profile: "work", sandbox: "retry-box", owner: "ada", bootId: "b1" }, SECRET)}\n`)
+      const env = { PATH: process.env.PATH ?? "", HOME: TMP, SBX_GUEST_CONFIG: join(retryDir, "guest.json"), SBX_GUEST_PARTS: partsDir, SBX_GUEST_TOKEN_FILE: join(retryDir, "token"), SBX_GUEST_STATE: join(retryDir, "state"), SBX_GUEST_PID: join(retryDir, "daemon.pid"), SBX_GUEST_LOG: join(retryDir, "daemon.log") }
+
+      const runPush = async () => {
+        const child = Bun.spawn([process.execPath, GUEST, "sessions", "push", "--json"], { env, stdout: "pipe", stderr: "pipe" })
+        const [stdout, stderr, status] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+        return { stdout, stderr, status }
+      }
+
+      const first = JSON.parse((await runPush()).stdout)
+      expect(first.warnings).toEqual(["the sql store did not take them: temporary outage"])
+      expect(calls).toBe(1)
+
+      failSql = false
+      const second = JSON.parse((await runPush()).stdout)
+      expect(second.warnings).toEqual([])
+      expect(second.sent).toBe(1)
+      expect(calls).toBe(2)
+
+      // Once all stores succeeded, the checkpoint advances so a third push sends nothing.
+      const third = JSON.parse((await runPush()).stdout)
+      expect(third).toMatchObject({ sent: 0, batches: 0 })
+      expect(calls).toBe(2)
+    } finally {
+      mockCp.stop(true)
+    }
+
+    const sbxLimitZero = spawnSync(process.execPath, [CLI, "-p", "work", "sessions", "ls", "--limit", "0", "--json"], { env: process.env, encoding: "utf8", timeout: 15_000 })
+    expect(sbxLimitZero.status).not.toBe(0)
+    expect(sbxLimitZero.stderr).toContain("--limit is a whole number from 1 to 100")
+  })
+})
+
+describe("guest boot permissions", () => {
+  test("chmod 755 includes /run/sbx so non-root accounts in Modal stdin-boot can read guest config and token", async () => {
+    const { guest } = await import("../src/plugins/guest/index.ts")
+    const contrib = await guest().guest!({
+      planning: true,
+      profile: { name: "work", sandboxUrl: "" },
+      provider: { lifetimeLimit: false },
+      settings: { timeoutHours: 24 },
+      sandbox: { name: "api", owner: "ada", repo: null, branch: null, workdir: "/work" },
+    } as never)
+    const bootStep = (contrib as { steps?: Array<{ kind: string; script: string }> }).steps?.find((s) => s.kind === "boot")
+    expect(bootStep?.script).toContain("chmod 755 /run/sbx ")
   })
 })
 

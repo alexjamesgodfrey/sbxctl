@@ -11,6 +11,7 @@ import { Cause, Effect, Exit, Schedule } from "effect"
 import { hostname } from "node:os"
 import { join } from "node:path"
 import { providersOf, type ProfileConfig } from "./config.ts"
+import { envOf } from "./context.ts"
 import { assemble, bootFromStdin, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
 import { duration, isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
 import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
@@ -199,7 +200,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     const controlUrl = profile.direct?.control?.url ?? profile.control?.url
     // Where a sandbox's own sbx reaches the control plane: the profile's word, else where this
     // machine is told (on a control plane, its address), else the control plane people use.
-    const sandboxUrl = (profile.settings.sandboxControlUrl || process.env.SBX_SANDBOX_CONTROL_URL || controlUrl || "").trim().replace(/\/+$/, "")
+    const sandboxUrl = (profile.settings.sandboxControlUrl || envOf("SBX_SANDBOX_CONTROL_URL") || controlUrl || "").trim().replace(/\/+$/, "")
     const pctx: ProfileContext = {
       profile: {
         name: profile.name,
@@ -1734,7 +1735,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
        * Anywhere else it is their own machine, with the profile's credentials: anything.
        */
       mayKeep: (name: string): boolean =>
-        !acting || process.env.SBX_PERSON_ADMIN === "1" || name.startsWith(ownSecret(account(), "")) || (registry.personSecrets ?? []).some((of) => of(account()) === name),
+        !acting || envOf("SBX_PERSON_ADMIN") === "1" || name.startsWith(ownSecret(account(), "")) || (registry.personSecrets ?? []).some((of) => of(account()) === name),
       /** Bring this machine's copy of one sandbox up to date. */
       refresh: (name: string) => sharing.refresh(name),
       /** What the provider is, for a machine that reaches it through a control plane. */

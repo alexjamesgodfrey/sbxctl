@@ -27,6 +27,7 @@
 import { createHash, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { envOf } from "./context.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { teamFileOnly, teamLogPrefix, type TeamChange } from "./team-settings.ts"
 
@@ -189,7 +190,7 @@ export const sectionsRefusal = (sections: ProfileSections, admin: boolean, isSet
  * request. Undefined anywhere else.
  */
 export const servedCatalog = (): Catalog | undefined => {
-  const path = process.env[STORED_ENV]
+  const path = envOf(STORED_ENV)
   if (!path) return undefined
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<Catalog>

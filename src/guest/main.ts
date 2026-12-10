@@ -23,9 +23,9 @@ import { FILTERS, sessionsList, sessionsPush, sessionsReceive, sessionsSearch, s
 import { pspCommand, statusCommand } from "./telemetry.ts"
 
 export const GUEST_COMMANDS: ReadonlyArray<readonly [string, string]> = [
-  ["sessions search QUERY... [--repo R] [--person P] [--sandbox S] [--harness H] [--branch B] [--since T] [--limit N] [--json]", "sessions whose title or transcript matches QUERY, from every sandbox, harness and person of the profile, best first"],
-  ["sessions ls [--repo R] [--person P] [--sandbox S] [--harness H] [--branch B] [--since T] [--limit N] [--json]", "stored sessions, newest first"],
-  ["sessions show ID [--sandbox S] [--harness H] [--max-chars N] [--json]", "one stored session's transcript, by its id or the start of it"],
+  ["sessions search QUERY... [--repo R] [--person P] [--sandbox S] [--harness H] [--branch B] [--since T] [--until T] [--limit N] [--offset N] [--json]", "sessions whose title or transcript matches QUERY, from every sandbox, harness and person of the profile, best first"],
+  ["sessions ls [--repo R] [--person P] [--sandbox S] [--harness H] [--branch B] [--since T] [--until T] [--limit N] [--offset N] [--json]", "stored sessions, newest first"],
+  ["sessions show ID [--sandbox S] [--harness H] [--max-chars N] [--offset N] [--json]", "one stored session's transcript, by its id or the start of it"],
   ["sessions push [--json]", "store what is new in this sandbox's sessions now (the daemon does it every few minutes, and sbx at every sleep and wake)"],
   ["status [--json]", "this sandbox's hardware use and its agents' status, now"],
   ["psp STATE [--app A] [--msg M] [--progress N] ... ", "say an agent's status (Program Status Protocol, OSC 7501): `sbx psp --help`"],
@@ -118,29 +118,29 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
   if (first === "sessions") {
     const rest = argv.slice(2)
     if (second === "search") {
-      const { values, positionals } = strict(rest, { ...filterOptions, limit: { type: "string" }, json: { type: "boolean" } })
+      const { values, positionals } = strict(rest, { ...filterOptions, limit: { type: "string" }, offset: { type: "string" }, json: { type: "boolean" } })
       if (values.help) return console.log(usage()), 0
       const query = positionals.join(" ").trim()
       if (!query) throw new Usage("say what to look for: sbx sessions search QUERY")
-      const found = await sessionsSearch(query, filterOf(values), str(values.limit))
+      const found = await sessionsSearch(query, filterOf(values), str(values.limit), str(values.offset))
       if (values.json) print(found)
       else table(found.results)
       return 0
     }
     if (second === "ls") {
-      const { values } = strict(rest, { ...filterOptions, limit: { type: "string" }, json: { type: "boolean" } })
+      const { values } = strict(rest, { ...filterOptions, limit: { type: "string" }, offset: { type: "string" }, json: { type: "boolean" } })
       if (values.help) return console.log(usage()), 0
-      const found = await sessionsList(filterOf(values), str(values.limit))
+      const found = await sessionsList(filterOf(values), str(values.limit), str(values.offset))
       if (values.json) print(found)
       else table(found.sessions)
       return 0
     }
     if (second === "show") {
-      const { values, positionals } = strict(rest, { sandbox: { type: "string" }, harness: { type: "string" }, "max-chars": { type: "string" }, json: { type: "boolean" } })
+      const { values, positionals } = strict(rest, { sandbox: { type: "string" }, harness: { type: "string" }, "max-chars": { type: "string" }, offset: { type: "string" }, json: { type: "boolean" } })
       if (values.help) return console.log(usage()), 0
       const id = positionals[0]
       if (!id) throw new Usage("say which session: sbx sessions show ID (sbx sessions ls lists them)")
-      const found = await sessionsShow(id, { sandbox: str(values.sandbox), harness: str(values.harness), maxChars: str(values["max-chars"]) })
+      const found = await sessionsShow(id, { sandbox: str(values.sandbox), harness: str(values.harness), maxChars: str(values["max-chars"]), offset: str(values.offset) })
       if (values.json) print(found)
       else {
         const one = found.session

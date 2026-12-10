@@ -11,6 +11,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
+import { envOf } from "../core/context.ts"
 import { STATE_DIR } from "../core/host.ts"
 
 export interface SandboxTokenClaims {
@@ -42,10 +43,10 @@ const validateKey = (key: string, source: string): string => {
 export const resolveSigningKey = (options: { readonly secret?: string; readonly stateDir?: string } = {}): string => {
   if (options.secret !== undefined) return validateKey(options.secret, "options.secret")
 
-  const envSecret = process.env.SBX_SANDBOX_SECRET?.trim()
+  const envSecret = envOf("SBX_SANDBOX_SECRET")?.trim()
   if (envSecret) return validateKey(envSecret, "SBX_SANDBOX_SECRET")
 
-  const envFile = process.env.SBX_SANDBOX_SECRET_FILE?.trim()
+  const envFile = envOf("SBX_SANDBOX_SECRET_FILE")?.trim()
   if (envFile) {
     return validateKey(readFileSync(envFile, "utf8"), `SBX_SANDBOX_SECRET_FILE (${envFile})`)
   }

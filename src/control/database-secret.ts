@@ -9,6 +9,7 @@
  * password RDS rotates is picked up by the next command.
  */
 import { spawnSync } from "node:child_process"
+import { envOf } from "../core/context.ts"
 
 const read = new Map<string, string>()
 
@@ -20,9 +21,9 @@ const aws: Run = (args) => {
 
 /** The URL, with what the secret named by `<prefix>_SECRET` adds; the URL as it was when there is none. */
 export const withDatabaseSecret = (prefix: string, url: string | undefined, run: Run = aws): string | undefined => {
-  const name = process.env[`${prefix}_SECRET`]?.trim()
+  const name = envOf(`${prefix}_SECRET`)?.trim()
   if (!name) return url
-  const region = /^arn:aws[a-z-]*:secretsmanager:([a-z0-9-]+):/.exec(name)?.[1] ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION
+  const region = /^arn:aws[a-z-]*:secretsmanager:([a-z0-9-]+):/.exec(name)?.[1] ?? envOf("AWS_REGION") ?? envOf("AWS_DEFAULT_REGION")
   let value = read.get(name)
   if (value === undefined) {
     const ran = run(["secretsmanager", "get-secret-value", "--secret-id", name, "--query", "SecretString", "--output", "text", ...(region ? ["--region", region] : [])])
