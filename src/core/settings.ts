@@ -55,7 +55,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "modal.app": "the Modal app instances are created in. The AWS role's trust policy names it: change with care",
 
   "exe.ssh_key": "exe.dev credentials: a private key file whose public half is registered with the account. This or secret makes exe.dev a provider of the profile (see modal.profile)",
-  "exe.secret": "exe.dev credentials for a team: a secret of the profile's secret provider ([secrets]) with the field ssh_key",
+  "exe.secret": "exe.dev credentials for a team: the name of a secret of the profile's secret provider ([secrets]), read by exactly that name, holding JSON {\"ssh_key\": \"<a private key registered with the account>\"}. A control plane reads it with its own credentials, so it must be allowed to",
   "exe.app": "what the profile's VMs are grouped under (their tag)",
   "exe.placement": "\"standalone\" (a sandbox's VM is billed while it is awake) or \"pool\"",
   "exe.pool": "the pool for placement \"pool\" and for sbx's own small VMs",
@@ -80,7 +80,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "nitro.kube_context": "the context of that kubeconfig to use; \"\" is its current one",
   "nitro.reserve": "`sbx reserve`: how many sandboxes' worth of room on the cluster the profile's people may hold ahead of time, in all, so that a batch of new sandboxes starts in seconds instead of each waiting two minutes for a node and its image. Held room costs what its nodes cost until it ends. 0, the default: none, and the profile has no `sbx reserve`",
 
-  "sandbox.t3_version": "the T3 server in sandboxes: \"auto\" matches the T3 desktop app on this machine, or an exact release version of t3",
+  "sandbox.t3_version": "the T3 server in sandboxes: \"auto\" matches the T3 desktop app on this machine (the latest release when that app's version is not one of T3 Code's releases, such as a fork's), or an exact release version of t3",
   "sandbox.cpu": "CPUs of a sandbox",
   "sandbox.memory": "memory of a sandbox, in MiB",
   "sandbox.timeout_hours": "the provider's lifetime limit: how long a sandbox stays awake at a stretch (Modal; exe.dev has none)",
@@ -153,7 +153,7 @@ export const ABOUT: Readonly<Record<string, string>> = {
   "preview.idle_minutes": "minutes without use before a preview sleeps; 0 is the profile's",
   "preview.ports": "the ports a preview publishes, in place of [sandbox] ports",
 
-  "gateway.enabled": "the control plane serves each sandbox's published ports in the browser, at https://<sandbox>.<domain> (other ports: <sandbox>--<port>.<domain>), to everyone who signs in there and may use the profile: turning it on shares the profile's sandboxes' ports with all of the profile's people. A sleeping sandbox is woken by opening its address. Needs domain and client_id, and [auth] on the control plane",
+  "gateway.enabled": "the control plane serves each sandbox's published ports in the browser, at https://<sandbox>.<domain> (other ports: <sandbox>--<port>.<domain>), to everyone who signs in there and may use the profile: turning it on shares the profile's sandboxes' ports with all of the profile's people. A sleeping sandbox is woken by opening its address. An app learns who opened it from the header X-Sbx-User, JSON {\"person\", \"email\"}, on every provider. Published ports may not use 9933, the gateway's own port in the sandbox. Needs domain and client_id, and [auth], on the control plane; a profile without a control plane takes it and does nothing with it",
   "gateway.domain": "the control plane's own name, such as \"sbx.example.com\", with *.<domain> pointing at it too (DNS and a certificate for both)",
   "gateway.client_id": "the OpenID client at [auth] issuer that a browser signs in with: a public client (PKCE, no secret) whose one redirect address is https://<domain>/v1/auth/callback. Its tokens let in the same people as [auth]",
   "preview.wake_url": "where `sbx doorman` runs, for links that wake a sleeping preview",

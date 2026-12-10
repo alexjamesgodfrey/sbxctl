@@ -95,7 +95,9 @@ things, and `config check` says which is missing:
    alone unless the person says theirs differ). A team keeps the provider's credentials in one place
    instead: `secret = "..."` in `[modal]` or `[exe]` names a secret of the profile's secret
    provider, `[profiles.NAME.secrets]` (`provider = "aws"`, the default, or `"1password"`), which
-   each person reads with their own sign-in there. `sbx profile show NAME` says where a
+   each person reads with their own sign-in there. It is read by exactly that name, as JSON fields
+   (Modal: `token_id` and `token_secret`; exe.dev: `ssh_key`), and a control plane reads it with its
+   own credentials, so it must be allowed to read that name. `sbx profile show NAME` says where a
    profile's credentials come from. 1Password asks the person to approve a read, so what it gave
    is kept on their machine for `secrets.keep_hours` (12); do not set that to 0 for them, and a
    command that waits on 1Password is waiting for the person, not stuck. When a command says that
@@ -251,8 +253,9 @@ ports = [{ name = "web", port = 3000 }, { name = "api", port = 8080 }]
 Those ports in the browser, from the control plane, for everyone the profile lets in (only when the
 person asks: it shares every sandbox's ports with all of the profile's people). The domain and its
 wildcard point at the control plane, and the client is registered at the issuer with the redirect
-address `https://<domain>/v1/auth/callback`. `enter` (optional) runs once per browser, as root in the
-main repo, and sends the browser to the last address it printed:
+address `https://<domain>/v1/auth/callback`. Apps read who opened them from `X-Sbx-User` (JSON person
+and email); no app may publish port 9933, the gateway's in the sandbox. `enter` (optional) runs once
+per browser, as root in the main repo, and sends the browser to the last address it printed:
 
 ```toml
 [profiles.work.gateway]

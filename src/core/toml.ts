@@ -15,6 +15,7 @@ import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from ".
 import { authWithTeam, DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { parse, stringify } from "smol-toml"
+import { GATEWAY_FORWARD_PORT } from "../plugins/gateway/index.ts"
 import { antigravity, aws, board, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, gatewayForwarder, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, tailscale, tailscaleSsh, telemetry } from "../plugins/index.ts"
 import { DEFAULT_SANDBOX_CAN } from "../control/board-token.ts"
 import { exe } from "../providers/exe/index.ts"
@@ -717,12 +718,19 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
   })
   const auth = au.provider === "oidc" ? checked("[auth]", () => oidc(oidcOptions(String(au.client_id)))) : undefined
   const gw = c.gateway!
+  // A control plane's profile (its [auth], or [control] url where people use it): elsewhere nothing serves the ports.
+  const gatewayServed = au.provider === "oidc" || Boolean(ctl.url)
   const gateway: Gateway | undefined =
     gw.enabled === true
       ? checked("[gateway]", () => {
           const domain = String(gw.domain ?? "").trim().toLowerCase().replace(/\.$/, "")
           const clientId = String(gw.client_id ?? "").trim()
-          if (!domain || !clientId) throw new Error('needs domain, the control plane\'s own name ("sbx.example.com"), and client_id, the OpenID client a browser signs in with')
+          const taken = [...(Array.isArray(c.sandbox!.ports) ? c.sandbox!.ports : []), ...(Array.isArray(c.preview!.ports) ? c.preview!.ports : [])].find((p: { port?: unknown }) => p?.port === GATEWAY_FORWARD_PORT)
+          if (taken) throw new Error(`port ${GATEWAY_FORWARD_PORT} is the gateway's own in the sandbox, so no app may publish it: ${JSON.stringify(taken)}`)
+          if (!domain || !clientId) {
+            if (!gatewayServed) return undefined
+            throw new Error('needs domain, the control plane\'s own name ("sbx.example.com"), and client_id, the OpenID client a browser signs in with')
+          }
           return { domain, clientId, ...(au.provider === "oidc" ? { auth: oidc(oidcOptions(clientId)) } : {}) }
         })
       : undefined
@@ -868,7 +876,7 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
         ),
       (tailnet || sshOn) && c.rex!.enabled && rex({ cli: c.rex!.cli, port: c.rex!.port, icon: c.rex!.icon, channel: c.rex!.channel, appRelaunch: c.rex!.app_relaunch, app: c.rex!.app !== false }),
       c.codex_app!.enabled === true && codexApp(),
-      gw.enabled === true && gatewayForwarder(),
+      gw.enabled === true && gatewayForwarder({ served: gatewayServed }),
       c.s3!.enabled === true &&
         checked("[s3]", () => {
           if (!isTable(c.s3!.accounts)) throw new Error(`accounts is a table, [s3.accounts] NAME = "EMAIL", not ${JSON.stringify(c.s3!.accounts)}`)

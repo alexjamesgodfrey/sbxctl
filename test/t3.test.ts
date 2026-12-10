@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { GuestContribution, Instance, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
-import { buildT3ImageStep, DEFAULT_RELEASE_BASE_URL, t3 } from "../src/plugins/t3/index.ts"
+import { autoVersion, buildT3ImageStep, DEFAULT_RELEASE_BASE_URL, t3 } from "../src/plugins/t3/index.ts"
 
 const guest = (plugin: SandboxPlugin) => plugin.guest!({ registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as never) as GuestContribution
 
@@ -162,6 +162,13 @@ describe("[t3] app = false", () => {
 
     const unpinned = t3({}, { desktopVersion: () => "" })
     expect(unpinned.image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3 && t3 --version"])
+    // "auto" follows the app here only to a version upstream releases; a fork's gets the latest.
+    expect(autoVersion("0.1.20", DEFAULT_RELEASE_BASE_URL)).toBe("0.1.20")
+    expect(autoVersion("0.1.9-nightly.20261111.4515", DEFAULT_RELEASE_BASE_URL)).toBe("0.1.9-nightly.20261111.4515")
+    expect(autoVersion("0.1.9-preview.20261111.4511", DEFAULT_RELEASE_BASE_URL)).toBe("0.1.9-preview.20261111.4511")
+    expect(autoVersion("0.1.15-s3.4", DEFAULT_RELEASE_BASE_URL)).toBe("")
+    expect(autoVersion("0.1.15-s3.4", "https://releases.example.com/fork")).toBe("0.1.15-s3.4")
+    expect(t3({}, { desktopVersion: () => "0.1.15-s3.4" }).image!({} as never)[0]!.commands).toEqual(["RUN npm i -g t3 && t3 --version"])
 
     expect(() => t3({ version: "bad version" })).toThrow(/invalid version/)
     expect(() => t3({ releaseBaseUrl: "https://bad url" })).toThrow(/invalid releaseBaseUrl/)

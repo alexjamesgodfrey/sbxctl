@@ -584,7 +584,11 @@ A profile with the gateway on (`gateway.enabled`) also has each port at an addre
 plane's, `https://<sandbox>.<domain>` (others: `<sandbox>--<port>.<domain>`), listed under `gateway` in
 `sbx url NAME --json`. That one works on any device and while the sandbox sleeps (opening it wakes it),
 after the person signs in in their browser. Turning the gateway on shares every sandbox's ports with all
-of the profile's people: never turn it on, or add `enter` to a port, unless the person asks.
+of the profile's people: never turn it on, or add `enter` to a port, unless the person asks. An app that
+wants to know who opened it reads the header `X-Sbx-User`, JSON `{"person", "email"}`, on every
+provider; the provider's identity headers do not reach it. Port 9933 in the sandbox is the gateway's:
+no app may publish it. A gateway error page that says the app is not running means nothing listens on
+that port in the sandbox: start the app, don't change the gateway.
 
 ### A preview of a branch
 
