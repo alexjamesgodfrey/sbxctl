@@ -727,7 +727,7 @@ describe("AgentClient (Topologies A, B, C + streaming claim/exec/tunnel)", () =>
     expect(client.cachedTopology("c-vpc")).toBe("direct")
     expect(probedHosts).toEqual(["127.0.0.1", "10.0.1.50"])
 
-    // Subsequent claimStream, exec, and openTunnel reuse directPrefer:"pod" with zero extra probes or tunnels.
+    // Subsequent claimStream, rollbackStream, exec, and openTunnel reuse directPrefer:"pod" with zero extra probes or tunnels.
     const claimLines: string[] = []
     const claim = await client.claimStream(
       { ...targetPodPreferred, podIp: "10.77.1.11", podToken: claimToken },
@@ -740,6 +740,19 @@ describe("AgentClient (Topologies A, B, C + streaming claim/exec/tunnel)", () =>
     gw.releaseNextChunk()
     if (claim.status === 200) await claim.done
     expect(claimLines).toEqual(["S:booting", "E:git:ready", "P:https://pair.example/tok", "S:ready"])
+
+    const rbLines: string[] = []
+    const rb = await client.rollbackStream(
+      { ...targetPodPreferred, podIp: "10.77.1.11", podToken: claimToken },
+      { snapshotId: "nitro:s3:snap-1" },
+      (l) => rbLines.push(l),
+    )
+    expect(rb.status).toBe(200)
+    expect(rb.topology).toBe("direct")
+    for (let i = 0; i < 40 && rbLines.length < 2; i++) await Bun.sleep(5)
+    gw.releaseRollbackChunk()
+    if (rb.status === 200) await rb.done
+    expect(rbLines).toEqual(["S:restoring", "E:ts:ip=100.64.0.12", "P:https://pair.example/rb", "S:ready"])
 
     const execRes = await client.exec(targetPodPreferred, { cmd: ["echo", "ok"] })
     expect(execRes.topology).toBe("direct")

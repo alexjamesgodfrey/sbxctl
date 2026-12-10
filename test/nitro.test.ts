@@ -9160,6 +9160,8 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
       // Exact wire contract sent to AgentClient.rollbackStream
       const rbCall = h.agentCalls.find((c) => c.op === "rollbackStream")!
       expect(rbCall).toBeDefined()
+      expect(rbCall.target.gatewayPodIp).toBe("10.77.9.11")
+      expect(rbCall.target.nodeInternalIp).toBe("10.0.2.10")
       expect(rbCall.payload.snapshotId).toBe(s3SnapshotId(snapId))
       expect(rbCall.payload.snapKeyId).toBe(snapId)
       expect(rbCall.payload.bundleB64).toBe("H4sIAAAAAAAA/rollback-bundle")
@@ -9419,11 +9421,40 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
         const proxyCountBeforeDel = h.proxyCalls.length
         const okRes = await Effect.runPromise(freshInst.rollbackInPlace!(rbReq("snap-same")))
         expect(okRes).toEqual({ restored: true })
+        const freshRbCall = h.agentCalls.filter((c) => c.op === "rollbackStream").at(-1)!
+        expect(freshRbCall.target.gatewayPodIp).toBe("10.77.9.11")
         expect(deleteResolved).toBe(true)
         const delCalls = h.proxyCalls.slice(proxyCountBeforeDel).filter((c) => c.op === "delete" && c.target.port === 8445)
         expect(delCalls.length).toBe(1)
       } finally {
         ;(h.transport.sharedProxyClient as any).deleteSession = origDeleteSession
+      }
+
+      // Fresh process with scheduler knowing nodeInternalIp (empty proxy cache) still discovers node-proxy gatewayPodIp!
+      const schedOnlyNodeIpReg = new NitroSchedulerRegistry()
+      const rbClusterKey = `us-west-2:${h.clusterName}:sbx`
+      schedOnlyNodeIpReg.updateSnapshot(
+        rbClusterKey,
+        [h.objects.get("nodes//node-w2")!],
+        [h.objects.get(`pods/sbx/${inst.id.split(":")[2]}`)!],
+      )
+      setInProcessNitroScheduler(schedOnlyNodeIpReg)
+      try {
+        const nodeIpDef = nitroWith({ region: "us-west-2", cluster: h.clusterName }, { transport })
+        const nodeIpSvc = await Effect.runPromise(
+          Effect.gen(function* () {
+            return yield* SandboxProvider
+          }).pipe(Effect.provide(nodeIpDef.layer)),
+        )
+        const nodeIpInst = (await Effect.runPromise(nodeIpSvc.find(inst.id)))!
+        const okRes2 = await Effect.runPromise(nodeIpInst.rollbackInPlace!(rbReq("snap-same")))
+        expect(okRes2).toEqual({ restored: true })
+        const refreshedRb = h.agentCalls.filter((c) => c.op === "rollbackStream").at(-1)!
+        expect(refreshedRb.target.gatewayPodIp).toBe("10.77.9.11")
+        expect(refreshedRb.target.nodeInternalIp).toBe("10.0.2.10")
+      } finally {
+        setInProcessNitroScheduler(null)
+        schedOnlyNodeIpReg.stop()
       }
     } finally {
       h.cleanup()
