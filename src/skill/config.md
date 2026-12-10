@@ -144,7 +144,7 @@ Everything else has a default. These are on unless turned off: Claude Code (`[cl
 Codex (`[codex]`), Google Antigravity (`[antigravity]`), Neovim with lazygit (`[editor] lazyvim`), T3 (`[t3]`), Rex (`[rex]`), idle
 sleep (`[sleep]`). These are off unless turned on: a start command (`[start] command`), `[github]`, `[aws]`, `[browse]`, the Codex
 desktop app (`[codex_app]`), co-author trailers (`[coauthors]`), Docker (`[sandbox] docker`), stored sessions (`[sessions]`),
-OpenCode (`[opencode]`), images built ahead of time (`[image]`), the cache (`[cache]`), telemetry (`[telemetry]`).
+a cross-agent message board (`[board]`), OpenCode (`[opencode]`), images built ahead of time (`[image]`), the cache (`[cache]`), telemetry (`[telemetry]`).
 
 The cache (`[cache] enabled = true`) mounts a volume of the provider's into every sandbox of the
 profile, which keeps what package managers downloaded and bare mirrors of the repos from one sandbox
@@ -293,6 +293,14 @@ name = "Morph"
 options = { baseURL = "https://api.morphllm.com/v1" }
 secret = "sbx-morph"                   # then the person runs: sbx secret opencode morph < key-file
 models = { morph-kimik3 = { name = "Kimi K3 (Morph)", tool_call = true, reasoning = true } }
+```
+
+```toml
+[profiles.work.board]
+enabled = true
+can = "*=read,post,react,label"
+channels = ["dev", "handoff"]
+wake_on_inbox = true
 ```
 
 To hold a profile's sandboxes to a list of destinations, for ones that run with nobody watching.

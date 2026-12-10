@@ -15,7 +15,8 @@ import { servedTeamSettings, teamFileOnly, teamKept, type TeamSections } from ".
 import { authWithTeam, DEFAULTS_PROFILE, servedCatalog, storedRefusal, type Catalog } from "./stored-profiles.ts"
 import type { StateProvider } from "./state-provider.ts"
 import { parse, stringify } from "smol-toml"
-import { antigravity, aws, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, gatewayForwarder, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, tailscale, tailscaleSsh, telemetry } from "../plugins/index.ts"
+import { antigravity, aws, board, s3Connect, browse, cache, claude, coauthors, codex, codexApp, docker, egressAllow, egressHeader, gatewayForwarder, github, image, lazyvim, mcp, models as modelProxy, opencode, rex, sessions, sleep, ssh, start, t3, tailscale, tailscaleSsh, telemetry } from "../plugins/index.ts"
+import { DEFAULT_SANDBOX_CAN } from "../control/board-token.ts"
 import { exe } from "../providers/exe/index.ts"
 import { credentials as modalProfileToken, modal } from "../providers/modal/index.ts"
 import { awsSecrets } from "../secrets/aws.ts"
@@ -223,6 +224,9 @@ export const DEFAULTS: Record<string, Section> = {
   // (volume, created on first use). person: who you are in it; "" is the GitHub name `gh` is
   // signed in with.
   knowledge: { backend: "local", path: "", bucket: "", region: "us-west-2", aws_profile: "", volume: "sbx-knowledge", person: "" },
+  // Cross-agent message board (`@vercel/board`) hosted alongside the control plane (`sbx serve`),
+  // or external via url + egress secret. url: "" uses `[control] url` (`/v1/board/<profile>`).
+  board: { enabled: false, url: "", secret: "", can: DEFAULT_SANDBOX_CAN, channels: [], mcp: true, cli: true, wake_on_inbox: true },
   // The agents' sessions (T3's threads, Claude Code's, Codex's, OpenCode's, Antigravity's) are
   // kept when a sandbox sleeps and wakes, and sent by the sandbox itself every push_seconds
   // through the control plane: `sbx sessions ls`, `search`, `show`, `restore`. stores: where,
@@ -811,6 +815,18 @@ export const profileInput = (name: string, c: Record<string, Section>, yours: Yo
           browse({ ...(c.browse!.version ? { version: String(c.browse!.version) } : {}), lend: c.browse!.lend, ...(c.browse!.context ? { context: c.browse!.context } : {}) }),
         ),
       c.coauthors!.enabled === true && coauthors(),
+      c.board!.enabled === true &&
+        checked("[board]", () =>
+          board({
+            ...(c.board!.url ? { url: String(c.board!.url) } : {}),
+            ...(c.board!.secret ? { secret: String(c.board!.secret) } : {}),
+            ...(c.board!.can ? { can: String(c.board!.can) } : {}),
+            channels: Array.isArray(c.board!.channels) ? c.board!.channels.map(String) : undefined,
+            mcp: c.board!.mcp !== false,
+            cli: c.board!.cli !== false,
+            wakeOnInbox: c.board!.wake_on_inbox !== false,
+          }),
+        ),
       c.sessions!.enabled === true &&
         ((names: unknown) => {
           if (!Array.isArray(names) || !names.length || names.some((n) => !(STORE_NAMES as ReadonlyArray<unknown>).includes(n)) || new Set(names).size !== names.length) {
