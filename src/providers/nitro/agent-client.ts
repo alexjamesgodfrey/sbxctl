@@ -764,7 +764,9 @@ export interface AgentTarget {
   readonly podIp: string
   /** Per-pod bearer token derived via `derivePodAgentToken`. */
   readonly podToken: string
-  /** Hosting node's internal IP for Topology A direct VPC gateway access. */
+  /** `node-proxy` pod IP for Topology A direct VPC gateway access (`<gatewayPodIp>:8082`). */
+  readonly gatewayPodIp?: string
+  /** Hosting node's internal IP for hostNetwork/hostPort Topology A fallback (`<nodeInternalIp>:8082`). */
   readonly nodeInternalIp?: string
   /** Any ready `node-proxy` pod name for Topology B persistent port-forward tunnel. */
   readonly gatewayPodName?: string
@@ -851,6 +853,7 @@ export interface AgentClientOptions {
 
 interface TopologyCacheEntry {
   readonly mode: "direct" | "tunnel" | "unavailable"
+  readonly directPrefer?: "pod" | "node"
   readonly expiresAtMs: number
 }
 
@@ -894,7 +897,7 @@ const wsDataToBytes = (data: unknown): Uint8Array => {
  * Client for in-pod `agent.py` via `node-proxy`'s `:8082` Agent Gateway.
  *
  * Supports all 3 deployment topologies automatically:
- * - Topology A (In-VPC `sbx serve`): direct HTTP/1.1 keep-alive + WS to `<nodeInternalIp>:8082`
+ * - Topology A (In-VPC `sbx serve`): direct HTTP/1.1 keep-alive + WS to `<gatewayPodIp>:8082` (with `<nodeInternalIp>:8082` fallback)
  * - Topology B (Outside-VPC `sbx serve`): single persistent auto-reconnecting local tunnel via `PortForwardPool`
  * - Topology C (Laptop / unavailable): throws `AgentUnavailableError` so callers fall back to K8s WS
  */
@@ -1017,33 +1020,76 @@ export class AgentClient {
     }
   }
 
+  private directCandidatesOf(
+    target: AgentTarget,
+    directPrefer?: "pod" | "node",
+  ): ReadonlyArray<{ readonly host: string; readonly kind: "pod" | "node" }> {
+    if (directPrefer === "pod" && target.gatewayPodIp) {
+      return [{ host: target.gatewayPodIp, kind: "pod" }]
+    }
+    if (directPrefer === "node" && target.nodeInternalIp) {
+      return [{ host: target.nodeInternalIp, kind: "node" }]
+    }
+    const out: Array<{ readonly host: string; readonly kind: "pod" | "node" }> = []
+    if (target.gatewayPodIp) out.push({ host: target.gatewayPodIp, kind: "pod" })
+    if (target.nodeInternalIp && target.nodeInternalIp !== target.gatewayPodIp) {
+      out.push({ host: target.nodeInternalIp, kind: "node" })
+    }
+    return out
+  }
+
   private async resolveGateway(
     target: AgentTarget,
     forceTunnel = false,
     preferFreshGateway = false,
-  ): Promise<{ readonly baseUrl: string; readonly topology: "direct" | "tunnel"; readonly clusterKey: string; readonly tunnel?: PooledTunnel }> {
+  ): Promise<{
+    readonly baseUrl: string
+    readonly topology: "direct" | "tunnel"
+    readonly clusterKey: string
+    readonly directHost?: string
+    readonly tunnel?: PooledTunnel
+  }> {
     const clusterKey = target.clusterKey ?? "default"
     const port = target.gatewayPort ?? this.defaultGatewayPort
     const scheme = target.gatewayScheme ?? this.defaultGatewayScheme
     const now = Date.now()
     const cached = this.topologyByCluster.get(clusterKey)
-    const validCache = cached && now < cached.expiresAtMs ? cached.mode : undefined
+    const validCache = cached && now < cached.expiresAtMs ? cached : undefined
+    const validMode = validCache?.mode
 
-    if (validCache === "unavailable") {
+    if (validMode === "unavailable") {
       throw new AgentUnavailableError(`agent gateway unavailable for pod ${target.podIp} (cluster ${clusterKey})`)
     }
 
-    // Topology A: Direct in-VPC node gateway.
-    if (!forceTunnel && target.nodeInternalIp && (validCache === undefined || validCache === "direct")) {
-      const backoffUntil = this.directNodeBackoff.get(`${clusterKey}:${target.nodeInternalIp}`) ?? 0
-      if (now >= backoffUntil) {
-        if (validCache === "direct") {
-          return { baseUrl: `${scheme}://${target.nodeInternalIp}:${port}`, topology: "direct", clusterKey }
+    const allDirectCandidates = this.directCandidatesOf(target, validCache?.directPrefer)
+    const hasDirectCandidate = allDirectCandidates.length > 0
+
+    // Topology A: Direct in-VPC node gateway (`gatewayPodIp` preferred, `nodeInternalIp` fallback).
+    if (!forceTunnel && hasDirectCandidate && (validMode === undefined || validMode === "direct")) {
+      const eligible = allDirectCandidates.filter(
+        (c) => now >= (this.directNodeBackoff.get(`${clusterKey}:${c.host}`) ?? 0),
+      )
+      if (eligible.length > 0) {
+        if (validMode === "direct") {
+          const chosen = eligible[0]!
+          return { baseUrl: `${scheme}://${chosen.host}:${port}`, topology: "direct", clusterKey, directHost: chosen.host }
         }
-        const reachable = await this.probeDirect(clusterKey, target.nodeInternalIp, port)
-        if (reachable) {
-          this.topologyByCluster.set(clusterKey, { mode: "direct", expiresAtMs: now + this.topologyTtlMs })
-          return { baseUrl: `${scheme}://${target.nodeInternalIp}:${port}`, topology: "direct", clusterKey }
+        const results = await Promise.all(eligible.map((c) => this.probeDirect(clusterKey, c.host, port)))
+        const winnerIdx = results.findIndex(Boolean)
+        if (winnerIdx >= 0) {
+          for (let i = 0; i < results.length; i++) {
+            if (!results[i]) {
+              this.directNodeBackoff.set(`${clusterKey}:${eligible[i]!.host}`, now + DIRECT_NODE_BACKOFF_MS)
+            }
+          }
+          const winner = eligible[winnerIdx]!
+          const directPrefer = eligible.length > 1 ? winner.kind : undefined
+          this.topologyByCluster.set(clusterKey, {
+            mode: "direct",
+            ...(directPrefer ? { directPrefer } : {}),
+            expiresAtMs: now + this.topologyTtlMs,
+          })
+          return { baseUrl: `${scheme}://${winner.host}:${port}`, topology: "direct", clusterKey, directHost: winner.host }
         }
       }
     }
@@ -1052,9 +1098,9 @@ export class AgentClient {
     if (this.pfPool.available) {
       const tunnel = await this.ensureTunnel(clusterKey, target, preferFreshGateway)
       if (tunnel) {
-        // Only cache "tunnel" as cluster topology when `nodeInternalIp` was actually tested/known;
-        // callers omitting `nodeInternalIp` (A5) must not downgrade cluster Topology A -> B!
-        if (target.nodeInternalIp && validCache !== "direct") {
+        // Only cache "tunnel" as cluster topology when direct hosts were actually tested/known;
+        // callers omitting direct hosts (A5) must not downgrade cluster Topology A -> B!
+        if (hasDirectCandidate && validMode !== "direct") {
           this.topologyByCluster.set(clusterKey, { mode: "tunnel", expiresAtMs: now + this.topologyTtlMs })
         }
         return { baseUrl: `${scheme}://127.0.0.1:${tunnel.localPort}`, topology: "tunnel", clusterKey, tunnel }
@@ -1062,8 +1108,8 @@ export class AgentClient {
     }
 
     // Topology C: Unavailable (caller falls back to K8s WS exec/portforward).
-    // Do not poison an active "direct" cluster cache just because an optional caller omitted `nodeInternalIp`.
-    if (target.nodeInternalIp || validCache !== "direct") {
+    // Do not poison an active "direct" cluster cache just because an optional caller omitted direct hosts.
+    if (hasDirectCandidate || validMode !== "direct") {
       this.topologyByCluster.set(clusterKey, { mode: "unavailable", expiresAtMs: now + Math.min(this.topologyTtlMs, 30_000) })
     }
     throw new AgentUnavailableError(`agent gateway unavailable for pod ${target.podIp} (cluster ${clusterKey})`)
@@ -1098,7 +1144,7 @@ export class AgentClient {
       forceTunnel: boolean,
       preferFreshGateway = false,
     ): Promise<{ readonly res: Response; readonly topology: "direct" | "tunnel" }> => {
-      const { baseUrl, topology, clusterKey, tunnel } = await this.resolveGateway(target, forceTunnel, preferFreshGateway)
+      const { baseUrl, topology, clusterKey, directHost, tunnel } = await this.resolveGateway(target, forceTunnel, preferFreshGateway)
       const headers = this.gatewayHeaders(target, method, pathWithQuery, opts.body, opts.extraHeaders)
       const init: Record<string, unknown> = {
         method,
@@ -1123,8 +1169,8 @@ export class AgentClient {
           if (tunnel) this.pfPool.invalidate(tunnel.key, tunnel)
           if (canRetry) return attempt(false, false, true)
         } else if (topology === "direct") {
-          if (target.nodeInternalIp) {
-            this.recordDirectNodeFailure(clusterKey, target.nodeInternalIp, Date.now())
+          if (directHost) {
+            this.recordDirectNodeFailure(clusterKey, directHost, Date.now())
           }
           if (canRetry && this.pfPool.available) {
             return attempt(false, true, false)
@@ -1498,7 +1544,7 @@ export class AgentClient {
     const MAX_PENDING_TUNNEL_BYTES = 2 * 1024 * 1024
 
     const dial = async (allowReconnect: boolean, forceTunnel: boolean, preferFreshGateway = false): Promise<AgentTunnel> => {
-      const { baseUrl, topology, clusterKey, tunnel } = await this.resolveGateway(target, forceTunnel, preferFreshGateway)
+      const { baseUrl, topology, clusterKey, directHost, tunnel } = await this.resolveGateway(target, forceTunnel, preferFreshGateway)
       if (signal?.aborted) {
         throw new AgentUnavailableError("tunnel open aborted")
       }
@@ -1676,8 +1722,8 @@ export class AgentClient {
           if (tunnel) this.pfPool.invalidate(tunnel.key, tunnel)
           if (allowReconnect) return dial(false, false, true)
         } else if (topology === "direct") {
-          if (target.nodeInternalIp) {
-            this.recordDirectNodeFailure(clusterKey, target.nodeInternalIp, Date.now())
+          if (directHost) {
+            this.recordDirectNodeFailure(clusterKey, directHost, Date.now())
           }
           if (allowReconnect && this.pfPool.available) {
             return dial(false, true, false)

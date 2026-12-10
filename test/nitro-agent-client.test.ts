@@ -605,6 +605,149 @@ describe("AgentClient (Topologies A, B, C + streaming claim/exec/tunnel)", () =>
     ).rejects.toBeInstanceOf(AgentUnavailableError)
     expect(client.cachedTopology("c-laptop")).toBe("unavailable")
   })
+
+  test("Topology A (VPC-CNI): prefers gatewayPodIp when nodeInternalIp refuses, isolates single-pod failure, supports hostPort fallback and parallel probing", async () => {
+    const masterKey = randomBytes(32)
+    const { podToken } = derivePodAgentToken(masterKey, "sbx", "pod-vpc", "nvpc")
+    const { podToken: claimToken } = derivePodAgentToken(masterKey, "sbx", "pod-claim-vpc", "ncv")
+    const gw = startMockGateway(masterKey, { "10.77.1.10": podToken, "10.77.1.11": claimToken })
+
+    const probedHosts: string[] = []
+    let pfCalls = 0
+    const client = new AgentClient({
+      gatewayHmacKey: masterKey,
+      gatewayPort: gw.port,
+      tcpProbe: async (host) => {
+        probedHosts.push(host)
+        return host === "127.0.0.1"
+      },
+      portForwardFn: async () => {
+        pfCalls++
+        return { localPort: gw.port }
+      },
+      pickGatewayPod: () => "sbx-node-proxy-1",
+    })
+    cleanups.push(() => client.close())
+
+    // nodeInternalIp refuses (ECONNREFUSED), gatewayPodIp (127.0.0.1) is reachable -> selects directPodIp!
+    const targetPodPreferred = {
+      clusterKey: "c-vpc",
+      podIp: "10.77.1.10",
+      podToken,
+      gatewayPodIp: "127.0.0.1",
+      nodeInternalIp: "10.0.1.50",
+    }
+    const h = await client.health(targetPodPreferred)
+    expect(h.topology).toBe("direct")
+    expect(client.cachedTopology("c-vpc")).toBe("direct")
+    expect(probedHosts).toEqual(["127.0.0.1", "10.0.1.50"])
+
+    // Subsequent claimStream, exec, and openTunnel reuse directPrefer:"pod" with zero extra probes or tunnels.
+    const claimLines: string[] = []
+    const claim = await client.claimStream(
+      { ...targetPodPreferred, podIp: "10.77.1.11", podToken: claimToken },
+      { sandbox: "vpc-claim" },
+      (l) => claimLines.push(l),
+    )
+    expect(claim.status).toBe(200)
+    expect(claim.topology).toBe("direct")
+    for (let i = 0; i < 40 && claimLines.length < 2; i++) await Bun.sleep(5)
+    gw.releaseNextChunk()
+    if (claim.status === 200) await claim.done
+    expect(claimLines).toEqual(["S:booting", "E:git:ready", "P:https://pair.example/tok", "S:ready"])
+
+    const execRes = await client.exec(targetPodPreferred, { cmd: ["echo", "ok"] })
+    expect(execRes.topology).toBe("direct")
+    const tun = await client.openTunnel(targetPodPreferred, 2222)
+    tun.close()
+    expect(probedHosts).toHaveLength(2)
+    expect(pfCalls).toBe(0)
+
+    // Failing ONE node-proxy podIp retries via Topology B tunnel without poisoning a healthy peer gatewayPodIp.
+    const deadPodTarget = {
+      clusterKey: "c-vpc",
+      podIp: "10.77.1.10",
+      podToken,
+      gatewayPodIp: "127.0.0.254",
+      nodeInternalIp: "10.0.1.50",
+    }
+    let failDeadHost = true
+    const clientWithFail = new AgentClient({
+      gatewayHmacKey: masterKey,
+      gatewayPort: gw.port,
+      tcpProbe: async (host) => host === "127.0.0.1",
+      fetch: async (url, init) => {
+        if (failDeadHost && String(url).includes("://127.0.0.254:")) {
+          const err = new Error("connect ECONNREFUSED 127.0.0.254")
+          ;(err as any).code = "ECONNREFUSED"
+          throw err
+        }
+        return globalThis.fetch(url, init)
+      },
+      portForwardFn: async () => {
+        pfCalls++
+        return { localPort: gw.port }
+      },
+      pickGatewayPod: () => "sbx-node-proxy-1",
+    })
+    cleanups.push(() => clientWithFail.close())
+
+    await clientWithFail.health(targetPodPreferred)
+    const afterSinglePodFail = await clientWithFail.health(deadPodTarget)
+    expect(afterSinglePodFail.topology).toBe("tunnel")
+    expect(clientWithFail.cachedTopology("c-vpc")).toBe("direct")
+    const healthyPeerAgain = await clientWithFail.health(targetPodPreferred)
+    expect(healthyPeerAgain.topology).toBe("direct")
+    failDeadHost = false
+
+    // Legacy hostPort fallback: gatewayPodIp unreachable, nodeInternalIp reachable -> caches directPrefer:"node".
+    const hostPortProbes: string[] = []
+    const hostPortClient = new AgentClient({
+      gatewayHmacKey: masterKey,
+      gatewayPort: gw.port,
+      tcpProbe: async (host) => {
+        hostPortProbes.push(host)
+        return host === "127.0.0.1"
+      },
+    })
+    cleanups.push(() => hostPortClient.close())
+    const hpTarget = {
+      clusterKey: "c-hostport",
+      podIp: "10.77.1.10",
+      podToken,
+      gatewayPodIp: "10.77.9.99",
+      nodeInternalIp: "127.0.0.1",
+    }
+    expect((await hostPortClient.health(hpTarget)).topology).toBe("direct")
+    expect((await hostPortClient.health(hpTarget)).topology).toBe("direct")
+    expect(hostPortProbes).toEqual(["10.77.9.99", "127.0.0.1"])
+
+    // Outside-VPC parallel probe: probes both candidates concurrently before opening Topology B tunnel.
+    let inFlight = 0
+    let maxConcurrent = 0
+    const parallelClient = new AgentClient({
+      gatewayHmacKey: masterKey,
+      tcpProbe: async () => {
+        inFlight++
+        maxConcurrent = Math.max(maxConcurrent, inFlight)
+        await Bun.sleep(20)
+        inFlight--
+        return false
+      },
+      portForwardFn: async () => ({ localPort: gw.port }),
+      pickGatewayPod: () => "sbx-node-proxy-1",
+    })
+    cleanups.push(() => parallelClient.close())
+    const outRes = await parallelClient.health({
+      clusterKey: "c-outside",
+      podIp: "10.77.1.10",
+      podToken,
+      gatewayPodIp: "10.77.9.99",
+      nodeInternalIp: "10.0.1.99",
+    })
+    expect(outRes.topology).toBe("tunnel")
+    expect(maxConcurrent).toBe(2)
+  })
 })
 
 // ---------------------------------------------------------------- scheduler extensions

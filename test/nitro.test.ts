@@ -7048,6 +7048,7 @@ describe("Wave 2: zero-EKS shared proxies, direct agent, cold-agent, and restart
       expect(claims).toHaveLength(2)
       expect(claims[0]!.target.podIp).toBe("10.77.2.202")
       expect(claims[1]!.target.podIp).toBe("10.77.2.201")
+      expect(claims[1]!.target.gatewayPodIp).toBe("10.77.9.11")
       expect(claims[1]!.target.nodeInternalIp).toBe("10.0.2.10")
       expect(claims[1]!.target.podToken).toBe(derivePodAgentToken(h.shared.agentMasterKey, "sbx", "warm-w2-1", "nonce-w2-1").podToken)
 

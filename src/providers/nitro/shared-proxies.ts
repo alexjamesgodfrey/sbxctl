@@ -457,7 +457,7 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
   const pickReadyNodeProxy = (preferredNode?: string): ProxyPodInfo | undefined => {
     const live = deps.schedulerClient()?.getProxyPods?.(clusterKey, config.app)?.nodeProxyByNode
     const map = live && Object.keys(live).length ? live : lastNodeProxyByNode
-    if (preferredNode && map[preferredNode]?.podIp) return map[preferredNode]
+    if (preferredNode && map[preferredNode]?.ready && map[preferredNode]?.podIp) return map[preferredNode]
     const entries = Object.values(map)
     return entries.find((p) => p.ready && p.podIp) ?? entries.find((p) => p.podIp) ?? entries[0]
   }
@@ -1046,19 +1046,22 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
     const masterKey = info?.agentMasterKey
     if (!masterKey) return null
     const sched = deps.schedulerClient()
-    const nodeInternalIp =
-      (nodeName ? sched?.getNodeInternalIp?.(clusterKey, nodeName) ?? lastNodeInternalIpByNode[nodeName] : undefined) ??
-      (nodeName ? pickReadyNodeProxy(nodeName)?.nodeInternalIp : undefined)
     let pickedProxy = pickReadyNodeProxy(nodeName)
+    let gatewayPodIp = pickedProxy?.podIp
     let gatewayPodName = pickedProxy?.podName
-    if (!gatewayPodName && !nodeInternalIp && k8s) {
+    let nodeInternalIp =
+      (nodeName ? sched?.getNodeInternalIp?.(clusterKey, nodeName) ?? lastNodeInternalIpByNode[nodeName] : undefined) ??
+      (nodeName ? pickedProxy?.nodeInternalIp : undefined)
+    if (!gatewayPodIp && k8s) {
       const listed = await listProxyPodsBySelector(`sbxctl.dev/app=${config.app},${ROLE}=node-proxy`)
       const { nodeProxyByNode } = collectProxyPodsByNode(listed.map(projectPod), new Map(), config.app)
       updateCachedProxyMaps(nodeProxyByNode, {})
       pickedProxy = pickReadyNodeProxy(nodeName)
+      gatewayPodIp = pickedProxy?.podIp
       gatewayPodName = pickedProxy?.podName
+      nodeInternalIp ??= nodeName ? pickedProxy?.nodeInternalIp : undefined
     }
-    if (!nodeInternalIp && !gatewayPodName && !transport.agentClient) return null
+    if (!gatewayPodIp && !nodeInternalIp && !gatewayPodName && !transport.agentClient) return null
     const gatewayNamespace = pickedProxy?.namespace ?? info.systemNamespace ?? undefined
     const { podToken } = derivePodAgentToken(masterKey, ns, podName, agentNonce)
     return {
@@ -1066,6 +1069,7 @@ export const createSharedProxyManager = (deps: SharedProxyManagerDeps) => {
         clusterKey,
         podIp,
         podToken,
+        ...(gatewayPodIp ? { gatewayPodIp } : {}),
         ...(nodeInternalIp ? { nodeInternalIp } : {}),
         ...(gatewayPodName ? { gatewayPodName } : {}),
         ...(gatewayNamespace ? { gatewayNamespace } : {}),

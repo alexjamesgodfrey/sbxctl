@@ -1965,17 +1965,23 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         masterKey: string,
       ): AgentTarget => {
         const { podToken } = derivePodAgentToken(masterKey, ns, candName, candNonce)
-        const proxyRec = nodeProxyByNode[candNode] ?? sharedProxies.pickReadyNodeProxy(candNode)
+        const sameNodeProxy = nodeProxyByNode[candNode]
+        const proxyRec =
+          (sameNodeProxy?.ready && sameNodeProxy.podIp ? sameNodeProxy : undefined) ??
+          sharedProxies.pickReadyNodeProxy(candNode) ??
+          sameNodeProxy
         const nodeInternalIp =
           sched?.getNodeInternalIp?.(clusterKey, candNode) ??
           proxyRec?.nodeInternalIp ??
           sharedProxies.lastNodeInternalIpByNode[candNode]
+        const gatewayPodIp = proxyRec?.podIp
         const gatewayPodName = proxyRec?.podName
         const gatewayNamespace = proxyRec?.namespace ?? sharedProxyInfo?.systemNamespace ?? undefined
         return {
           clusterKey,
           podIp: candIp,
           podToken,
+          ...(gatewayPodIp ? { gatewayPodIp } : {}),
           ...(nodeInternalIp ? { nodeInternalIp } : {}),
           ...(gatewayPodName ? { gatewayPodName } : {}),
           ...(gatewayNamespace ? { gatewayNamespace } : {}),
@@ -2982,6 +2988,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         const nodeInternalIp = nodeProxyOnNode
           ? (nodeProxyOnNode.nodeInternalIp ?? (await sharedProxies.resolveNodeInternalIp(scheduledNode)))
           : fallbackProxy?.nodeInternalIp
+        const gatewayPodIp = nodeProxyOnNode?.podIp ?? fallbackProxy?.podIp
         const gatewayPodName = nodeProxyOnNode?.podName ?? fallbackProxy?.podName
         const gatewayNamespace =
           nodeProxyOnNode?.namespace ?? fallbackProxy?.namespace ?? sharedProxyInfo?.systemNamespace ?? undefined
@@ -2989,6 +2996,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           clusterKey,
           podIp,
           podToken,
+          ...(gatewayPodIp ? { gatewayPodIp } : {}),
           ...(nodeInternalIp ? { nodeInternalIp } : {}),
           ...(gatewayPodName ? { gatewayPodName } : {}),
           ...(gatewayNamespace ? { gatewayNamespace } : {}),
