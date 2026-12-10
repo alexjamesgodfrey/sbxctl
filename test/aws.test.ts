@@ -361,6 +361,14 @@ print(json.dumps({
     })
   })
 
+  test("edge.py preserves raw percent-encoded paths and queries via URL.build(..., encoded=True)", () => {
+    const edgeSrc = readFileSync(join(import.meta.dir, "../src/plugins/aws/edge/edge.py"), "utf8")
+    expect(edgeSrc).toContain("from yarl import URL")
+    expect(edgeSrc).toMatch(/def upstream_url\([\s\S]*URL\.build\([\s\S]*encoded=True/)
+    expect(edgeSrc).toContain("upstream_url(host, raw_path, raw_query)")
+    expect(edgeSrc).not.toContain('f"https://{host}{raw}"')
+  })
+
   test("boot.sh checks syntax, writes EKS cluster exclusions to /run/sbx/nss, and rebuilds libnss_sbx atomically when stale", () => {
     const bootPath = join(import.meta.dir, "../src/plugins/aws/guest/boot.sh")
     const syntax = spawnSync("bash", ["-n", bootPath], { encoding: "utf8" })
