@@ -8,12 +8,13 @@
  */
 import { randomBytes } from "node:crypto"
 import { Cause, Effect, Exit, Schedule } from "effect"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { hostname } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { providersOf, type ProfileConfig } from "./config.ts"
 import { envOf } from "./context.ts"
 import { assemble, bootFromStdin, encodeCompactPayload, uploadCompact, uploadScript, waitThenBoot, type GuestBundle } from "./guest.ts"
-import { duration, isRepo, repoDirname, repoUrl, say, sq } from "./host.ts"
+import { duration, isRepo, repoDirname, repoUrl, say, sq, STATE_DIR } from "./host.ts"
 import { INSPECT_SCRIPT, INSPECT_SECONDS, parseInspect } from "./inspect.ts"
 import { orderedSteps } from "./image.ts"
 import type {
@@ -34,6 +35,8 @@ import { runRemote } from "../control/client.ts"
 import { makeMirror } from "../control/mirror.ts"
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
+/** The tag on a sandbox made for a run of its profile's schedule ([schedule]); its value is the profile. */
+const RUN_TAG = "schedule"
 /** What git itself allows at least: nothing that reads as an option, no blanks. */
 const BRANCH_RE = /^[^-\s][^\s]*$/
 const CORE_ENV = {
@@ -158,8 +161,9 @@ export interface UpOptions {
 export interface WakeOutcome {
   readonly sandbox: string
   /** woken: it was asleep and is up. awake: it was up already. skipped: the wake was missed by too
-   * long to make up for. busy: someone else is changing it; the next run looks again. */
-  readonly outcome: "woken" | "awake" | "skipped" | "busy" | "failed"
+   * long to make up for. busy: someone else is changing it; the next run looks again. made: a new
+   * sandbox for a run of the profile's schedule ([schedule]). removed: a run that was over. */
+  readonly outcome: "woken" | "awake" | "skipped" | "busy" | "failed" | "made" | "removed"
   readonly error?: string
 }
 
@@ -1038,13 +1042,21 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         yield* introduce(sandbox, instance, { pair: true, open: options.open ?? true })
       })
 
-    const sleep = (name: string, reason = ""): Effect.Effect<void, SbxError> =>
+    /** `until`: wake again by itself then (epoch seconds), once; a cron line it has stays. */
+    const sleep = (name: string, reason = "", until?: number): Effect.Effect<void, SbxError> =>
       control
         ? Effect.gen(function* () {
-            if ((yield* ask(["sleep", name])) !== 0) return yield* fail(`${profile.name}'s control plane did not put ${name} to sleep: what it said is above`)
+            const at = until === undefined ? [] : ["--until", `${new Date(Math.ceil(until / 60) * 60_000).toISOString().slice(0, 16)}Z`]
+            if ((yield* ask(["sleep", name, ...at])) !== 0) return yield* fail(`${profile.name}'s control plane did not put ${name} to sleep: what it said is above`)
             yield* sharing.refresh(name)
           })
-        : sharing.exclusive(name, "putting to sleep", sleeping(name, reason)).pipe(Effect.asVoid)
+        : Effect.gen(function* () {
+            if (until !== undefined) {
+              const had = scheduleOf(notes(name).get().wake)
+              yield* schedule(name, { ...(had?.cron ? { cron: had.cron, tz: had.tz ?? "UTC" } : {}), at: until })
+            }
+            yield* sharing.exclusive(name, "putting to sleep", sleeping(name, reason))
+          })
 
     const sleeping = (name: string, reason: string) =>
       Effect.gen(function* () {
@@ -1478,15 +1490,16 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
 
     // ------------------------------------------------------------ scheduled wakes (wake.ts)
 
-    /** Set when a sandbox wakes by itself, or with null take that away. What is given is the whole schedule. */
-    const schedule = (name: string, change: Pick<WakeSchedule, "cron" | "tz" | "at"> | null): Effect.Effect<WakeSchedule | null, SbxError> =>
+    /** Set when a sandbox wakes by itself, or with null take that away. What is given is the whole
+     * schedule; `by` is who set it (a sandbox setting its own: "sandbox NAME"). */
+    const schedule = (name: string, change: Pick<WakeSchedule, "cron" | "tz" | "at"> | null, by?: string): Effect.Effect<WakeSchedule | null, SbxError> =>
       sharing
         .exclusive(
           name,
           "scheduling",
           Effect.gen(function* () {
             yield* need(name)
-            notes(name).set({ wake: change === null ? null : { ...change, by: me(), since: Date.now() / 1000 } })
+            notes(name).set({ wake: change === null ? null : { ...change, by: by ?? me(), since: Date.now() / 1000 } })
             return scheduleOf(notes(name).get().wake)
           }),
         )
@@ -1618,6 +1631,101 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
         return outcomes
       })
 
+    // ------------------------------------------------------------ a new sandbox for each run ([schedule])
+
+    /** Where the profile's schedule keeps when it was set and when it last made a run: with its sandboxes. */
+    const scheduleKey = `schedule/${profile.name}`
+    const scheduleFile = join(STATE_DIR, "schedules", `${profile.name}.json`)
+    const readSchedule: Effect.Effect<{ since: number; last?: number } | null, SbxError> = (
+      profile.state ? stateStore(profile.state).get(scheduleKey) : Effect.sync(() => (existsSync(scheduleFile) ? readFileSync(scheduleFile, "utf8") : null))
+    ).pipe(
+      Effect.map((text) => {
+        try {
+          const kept = text ? (JSON.parse(text) as { since?: unknown; last?: unknown }) : null
+          return kept && typeof kept.since === "number" ? { since: kept.since, ...(typeof kept.last === "number" ? { last: kept.last } : {}) } : null
+        } catch {
+          return null
+        }
+      }),
+    )
+    const writeSchedule = (kept: { since: number; last?: number }): Effect.Effect<void, SbxError> =>
+      profile.state
+        ? stateStore(profile.state).put(scheduleKey, JSON.stringify(kept))
+        : Effect.sync(() => {
+            mkdirSync(dirname(scheduleFile), { recursive: true })
+            writeFileSync(scheduleFile, JSON.stringify(kept))
+          })
+
+    /** A run's sandbox: made by the profile's schedule, which removes it again. */
+    const runsOf = () => store.all().filter((s) => s.profile === profile.name && !madeElsewhere(s) && tagsOf(s.plugins.core?.tags)[RUN_TAG] === profile.name)
+    /** How a run's start command ended; null when it never did (it did not boot, or was stopped). */
+    const exitOf = (sandbox: Sandbox): number | null => {
+      const last = (sandbox.plugins.start as { last?: { exit?: unknown } } | undefined)?.last
+      return typeof last?.exit === "number" ? last.exit : null
+    }
+    const runName = (now: number) => {
+      const d = new Date(now * 1000)
+      const two = (n: number) => String(n).padStart(2, "0")
+      const prefix = profile.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-").slice(0, 22).replace(/-+$/, "") || "run"
+      return `${prefix}-${two(d.getUTCMonth() + 1)}${two(d.getUTCDate())}${two(d.getUTCHours())}${two(d.getUTCMinutes())}`
+    }
+
+    /**
+     * Remove the runs that are over: asleep (or never up), with how they ended noted or not. One
+     * that succeeded goes; of the failed ones the newest stays when the profile keeps failures.
+     */
+    const sweepRuns = (keepFailed: boolean): Effect.Effect<ReadonlyArray<WakeOutcome>, never> =>
+      Effect.gen(function* () {
+        const over = runsOf().filter((s) => s.status !== "awake")
+        const failed = over.filter((s) => exitOf(s) !== 0).sort((a, b) => b.createdAt - a.createdAt || (b.name > a.name ? 1 : -1))
+        const kept = keepFailed ? failed[0]?.name : undefined
+        const outcomes: WakeOutcome[] = []
+        for (const sandbox of over) {
+          if (sandbox.name === kept) continue
+          const gone = yield* sharing.exclusive(sandbox.name, "removing", removing(sandbox.name, { force: true }).pipe(Effect.as(true)), { skipIfBusy: true }).pipe(Effect.result)
+          if (gone._tag === "Success" && gone.success !== undefined) outcomes.push({ sandbox: sandbox.name, outcome: "removed" })
+          else if (gone._tag === "Failure") outcomes.push({ sandbox: sandbox.name, outcome: "failed", error: `not removed: ${gone.failure.message.split("\n")[0]!.slice(0, 300)}` })
+        }
+        return outcomes
+      })
+
+    /**
+     * The profile's schedule ([schedule]): when its cron line is due, a new sandbox for the run,
+     * made from the profile's image and left to run the start command and sleep, as a scheduled
+     * wake does. Every time, the runs that are over are removed first. Nothing is made up for:
+     * the first look only notes when the schedule was set, and a run missed by more than an hour
+     * is skipped. While the last run is still awake, the next one is skipped.
+     */
+    const scheduledRuns = (now: number = Date.now() / 1000): Effect.Effect<ReadonlyArray<WakeOutcome>, SbxError> =>
+      Effect.gen(function* () {
+        const plan = settings.schedule
+        yield* sharing.pull
+        const outcomes: WakeOutcome[] = [...(yield* sweepRuns(plan?.keepFailed ?? true))]
+        if (!plan) return outcomes
+        const kept = yield* readSchedule
+        if (!kept) {
+          yield* writeSchedule({ since: now })
+          return outcomes
+        }
+        const { due, skipped } = dueNow({ cron: plan.cron, tz: plan.tz, by: plan.owner, since: kept.since, ...(kept.last !== undefined ? { last: kept.last } : {}) }, now)
+        if (!due && !skipped) return outcomes
+        yield* writeSchedule({ since: kept.since, last: now })
+        const name = runName(now)
+        const say_ = (o: WakeOutcome) => (outcomes.push(o), say(`${o.sandbox}: ${o.outcome === "made" ? "made for the schedule's run" : o.outcome === "skipped" ? "the schedule's run was missed by more than an hour; skipped" : o.outcome === "busy" ? "the schedule's run is skipped: the last one is still awake" : `the schedule's run failed: ${o.error}`}`))
+        if (skipped) {
+          say_({ sandbox: name, outcome: "skipped" })
+          return outcomes
+        }
+        const going = runsOf().find((s) => s.status === "awake")
+        if (going || store.get(name)) {
+          say_({ sandbox: going?.name ?? name, outcome: "busy" })
+          return outcomes
+        }
+        const made = yield* up(name, { open: false, pair: false, unattended: true, tags: { [RUN_TAG]: profile.name } }).pipe(Effect.result)
+        say_(made._tag === "Success" ? { sandbox: name, outcome: "made" } : { sandbox: name, outcome: "failed", error: made.failure.message.split("\n")[0]!.slice(0, 400) })
+        return outcomes
+      })
+
     /**
      * What a person's machine asks of a running sandbox through a control plane, by the id of its
      * instance (control/provider.ts): a command in it, whether it runs, where a port of it is
@@ -1727,7 +1835,7 @@ export const makeEngine = (profile: ProfileConfig, store: Store) =>
     })
 
     return {
-      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, snapshot, snapshots, restore, setup, runSetup, logs, readLogs, exec, run, inspect, check, activity, plan, doctor, finish, sync, schedule, tag, wakeDue, lastRun,
+      profile, plugins, context: pctx, commandContext, up, preview, urls, pair, sleep, rm, snapshot, snapshots, restore, setup, runSetup, logs, readLogs, exec, run, inspect, check, activity, plan, doctor, finish, sync, schedule, tag, wakeDue, scheduledRuns, lastRun,
       instance,
       /**
        * Whether whoever this engine acts for may keep the provider secret `name`. On a control

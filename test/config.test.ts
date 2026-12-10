@@ -854,6 +854,16 @@ describe("co-authors", () => {
     expect(refusal(() => root(BASE + "[profiles.a.start]\ncommand = 5\n").profile("a"))).toContain("[start] command is a shell command line")
   })
 
+  test("[schedule]: a new sandbox for each run of the start command, on a cron line; none unless one is set", () => {
+    expect(root(BASE).profile("a").settings.schedule).toBeUndefined()
+    const job = '[profiles.a.start]\ncommand = "true"\n'
+    expect(root(BASE + job + '[profiles.a.schedule]\ncron = " 0  6,14,22 * * * "\nowner = "alex"\n').profile("a").settings.schedule).toEqual({ cron: "0 6,14,22 * * *", tz: "UTC", owner: "alex", keepFailed: true })
+    expect(root(BASE + job + '[profiles.a.schedule]\ncron = "0 8 * * 1-5"\ntz = "America/Los_Angeles"\nkeep_failed = false\n').profile("a").settings.schedule).toMatchObject({ tz: "America/Los_Angeles", owner: "", keepFailed: false })
+    expect(refusal(() => root(BASE + '[profiles.a.schedule]\ncron = "0 6 * * *"\n').profile("a"))).toContain("[schedule] cron makes a new sandbox for each run of [start] command")
+    expect(refusal(() => root(BASE + job + '[profiles.a.schedule]\ncron = "0 6 * *"\n').profile("a"))).toContain("[schedule] a cron line has five fields")
+    expect(refusal(() => root(BASE + job + '[profiles.a.schedule]\ncron = "0 6 * * *"\ntz = "Mars/Olympus"\n').profile("a"))).toContain('[schedule] "Mars/Olympus" is not a time zone')
+  })
+
   test("[sessions]: off unless turned on, kept in the profile's knowledge store, a directory unless said otherwise", () => {
     expect(ids(root(BASE).profile("a"))).not.toContain("sessions")
     expect(ids(root(BASE + "[profiles.a.sessions]\nenabled = true\n").profile("a"))).toContain("sessions")

@@ -248,12 +248,30 @@ for (const s of JSON.parse(await Bun.file(${JSON.stringify(harnessFile)}).text()
     expect(JSON.parse(JSON.parse(mcp.stdout).result.content[0].text).results.map((s: { id: string }) => s.id)).toEqual(["ses-ada-2"])
   })
 
+  test("a sandbox sets when it wakes from inside: its own schedule, each option changing only what it names", async () => {
+    const { Store } = await import("../src/core/state.ts")
+    new Store().create("api", "work", "https://github.com/acme/app", null, "/work/app", { owner: "ada" })
+    const once = parsed(await guest(["wake", "--at", "2030-01-02T08:00", "--json"]))
+    expect(once).toMatchObject({ sandbox: "api", wake: { at: "2030-01-02T08:00:00.000Z", cron: null } })
+    // A cron line keeps the single time still to come; the record says the sandbox set it.
+    const both = parsed(await guest(["wake", "--cron", "0 6 * * *", "--json"]))
+    expect(both.wake).toMatchObject({ cron: "0 6 * * *", tz: "UTC", at: "2030-01-02T08:00:00.000Z", by: "sandbox api" })
+    expect(parsed(await guest(["wake", "--json"])).wake).toMatchObject({ cron: "0 6 * * *" })
+    expect(parsed(await guest(["wake", "--off", "--json"]))).toEqual({ sandbox: "api", wake: null })
+    expect((await guest(["wake", "web"])).status).toBe(2)
+  })
+
   test("a sandbox runs only what a sandbox may, in its own profile, with a token that is good", async () => {
     const call = (body: object, token: string) => fetch(`${api}/v1/call`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) })
     const token = signSandboxToken({ profile: "work", sandbox: "api", owner: "ada", bootId: "b1" }, SECRET)
     const refused = await call({ command: "ls", args: [] }, token)
     expect(refused.status).toBe(403)
-    expect(((await refused.json()) as { error: string }).error).toContain("a sandbox may run only `sbx sessions ls`")
+    expect(((await refused.json()) as { error: string }).error).toContain("a sandbox may run only `sbx wake` for itself, `sbx sessions ls`")
+    // Its own wake schedule, and no one else's; never --due.
+    expect((await call({ command: "wake", args: ["api"], options: { at: "+2h", json: true } }, token)).status).toBe(200)
+    expect((await call({ command: "wake", args: ["web"], options: { at: "+2h" } }, token)).status).toBe(403)
+    expect((await call({ command: "wake", options: { due: true } }, token)).status).toBe(403)
+    expect((await call({ command: "wake", args: ["api"], options: { due: true } }, token)).status).toBe(403)
     expect((await call({ profile: "other", command: "sessions ls" }, token)).status).toBe(403)
     expect((await call({ argv: ["sessions", "ls", "-p", "other"] }, token)).status).toBe(400)
     expect((await call({ command: "sessions ls" }, signSandboxToken({ profile: "work", sandbox: "api", owner: "ada", bootId: "b1" }, "x".repeat(40)))).status).toBe(401)

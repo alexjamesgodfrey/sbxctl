@@ -350,6 +350,23 @@ fresh = true                           # every wake from the profile's image, no
 While the command runs the sandbox counts as in use (`start` in `sbx activity`), so it needs no
 `keep_awake` of its own.
 
+Or a new sandbox for each run, made by the profile itself on a cron line, with no sandbox to make
+or schedule by hand. Each is named `PROFILE-MMDDHHMM` and tagged `schedule=PROFILE`; once its run
+has ended and it slept, it is removed if the command succeeded. A run is skipped while the last
+one is still awake. It needs something that acts on schedules: a control plane, or `sbx cron
+setup`.
+
+```toml
+[profiles.nightly.start]
+command = ".sbxctl/jobs/nightly.sh"
+
+[profiles.nightly.schedule]
+cron = "0 6,14,22 * * *"               # five fields, as `sbx wake --cron`
+tz = "UTC"
+owner = "ana"                          # whose sandboxes they are: their settings and credentials
+keep_failed = true                     # the newest failed run's sandbox stays, asleep, to look into
+```
+
 To keep a sandbox awake through a long job that nothing else notices:
 
 ```toml

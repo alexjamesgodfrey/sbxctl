@@ -369,6 +369,22 @@ export interface Instance {
   readonly sidecarExec: (sidecar: string, command: string, options?: { timeoutSeconds?: number; stdin?: string }) => Promise<ExecResult>
 }
 
+/**
+ * A profile that makes a new sandbox for each run ([schedule]): on its cron line, a sandbox
+ * named after the profile and the time is made from the profile's image and runs the start
+ * command; once it has ended and slept, one that succeeded is removed.
+ */
+export interface ProfileSchedule {
+  /** Five fields, as for `sbx wake --cron`. */
+  readonly cron: string
+  /** The zone the cron line is read in. Default UTC. */
+  readonly tz: string
+  /** Whose sandboxes the runs are (an account, as a sandbox's `owner` shows it): their settings and credentials. "": whoever acts on the schedules. */
+  readonly owner: string
+  /** Keep the newest failed run's sandbox, asleep, to look into; older failed ones are removed. */
+  readonly keepFailed: boolean
+}
+
 export interface CoreSettings {
   readonly cpu: number
   readonly memoryMiB: number
@@ -389,6 +405,8 @@ export interface CoreSettings {
   /** True: every wake starts from the profile's image, as a new sandbox does, and not from the
    * snapshot the last one left ([start] fresh). `sbx restore` still wakes from a snapshot. */
   readonly fresh?: boolean
+  /** A new sandbox for each run of the start command, made on a cron line ([schedule]). */
+  readonly schedule?: ProfileSchedule
   readonly repos: ReadonlyArray<string>
   /** Per repo (by its directory name under /work): terminals to start on every boot. */
   readonly repoPanes: Readonly<Record<string, ReadonlyArray<{ readonly label: string; readonly command: string }>>>

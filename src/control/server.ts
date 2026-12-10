@@ -98,6 +98,25 @@ const INTERNAL = new Set(["_records", "_instance", "_provider"])
 /** What a command of a client may not carry: where it runs is the request's to say. */
 const PROFILE_FLAG = /^(-p|--profile)(=|$)/
 
+/**
+ * `sbx wake` as a sandbox may run it: for itself, named, to read or set when it wakes, and
+ * nothing more (no --due, no other sandbox).
+ */
+export const ownWake = (words: ReadonlyArray<string>, sandbox: string): boolean => {
+  if (words[0] !== "wake") return false
+  const named: string[] = []
+  for (let i = 1; i < words.length; i++) {
+    const word = words[i]!
+    if (word === "--cron" || word === "--at" || word === "--tz") {
+      if (words[i + 1] === undefined) return false
+      i++
+    } else if (word === "--off" || word === "--json") continue
+    else if (word.startsWith("-")) return false
+    else named.push(word)
+  }
+  return named.length === 1 && named[0] === sandbox
+}
+
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1"])
 const HEARTBEAT_MS = 10_000
 /** A way in that this process carries, if nobody connects to it: how long it is kept. */
@@ -900,7 +919,15 @@ export const serve = (options: ServeOptions) => {
     const own: Caller = { profile, identity: null, person: {} }
     try {
       const { sandboxes } = await ask<{ sandboxes: Array<{ owner?: string; plugins?: { core?: { wake?: unknown } } }> }>(own, ["_records"])
-      const makers = [...new Set(sandboxes.filter((sandbox) => sandbox.plugins?.core?.wake).map((sandbox) => (sandbox.owner ? account(sandbox.owner) : WAKE_UNOWNED)))]
+      // And whose the profile's own runs are ([schedule]), each minute whether due or not: that
+      // run also removes the runs that are over.
+      const plan = profile.settings.schedule
+      const makers = [
+        ...new Set([
+          ...sandboxes.filter((sandbox) => sandbox.plugins?.core?.wake).map((sandbox) => (sandbox.owner ? account(sandbox.owner) : WAKE_UNOWNED)),
+          ...(plan ? [plan.owner ? account(plan.owner) : WAKE_UNOWNED] : []),
+        ]),
+      ]
       for (const maker of makers.length ? makers : [WAKE_UNOWNED]) {
         // Stopped meanwhile: nothing more is started.
         if (stopped) return
@@ -1299,7 +1326,9 @@ export const serve = (options: ServeOptions) => {
       if (words.some((word) => PROFILE_FLAG.test(word) || word === "--provider" || word.startsWith("--provider="))) throw new Refused(400, "a sandbox's command names no profile and no provider")
       const allowed = profile.plugins.flatMap((plugin) => plugin.commands ?? []).filter((one) => one.sandbox)
       const theirs = allowed.filter((one) => one.name.split(" ").every((word, i) => words[i] === word)).sort((a, b) => b.name.length - a.name.length)[0]
-      if (!theirs) throw new Refused(403, `a sandbox may run only ${allowed.map((one) => `\`sbx ${one.name}\``).join(", ") || "nothing"} in profile ${profile.name}`)
+      if (!theirs && !ownWake(words, claims.sandbox)) {
+        throw new Refused(403, `a sandbox may run only \`sbx wake\` for itself${allowed.map((one) => `, \`sbx ${one.name}\``).join("")} in profile ${profile.name}`)
+      }
       return json(await complete(who, words, stdin, { SBX_SANDBOX_CALLER: JSON.stringify({ profile: claims.profile, sandbox: claims.sandbox, owner: claims.owner }) }))
     }
     const who = await caller(request, body.profile)

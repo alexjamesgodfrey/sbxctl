@@ -813,7 +813,7 @@ starts a new one from the latest snapshot.
 | --- | --- |
 | `sbx up NAME [-p P] [--repo URL] [--branch B] [--provider X] [--tag KEY=VALUE] [--wait-setup] [--no-start]` | first time: build/boot, join the tailnet, clone, start T3 and Rex, pair with T3 Code and add the host to Rex.app. `--provider`: which of the profile's [providers](#providers) it is made on, for a profile with several. `--tag` (as often as needed): a tag to set on it, as `sbx tag` does. `--wait-setup`: wait for setup scripts to finish (and fail if one exits non-zero). `--no-start`: do not run the profile's [start command](#a-start-command) on this boot |
 | `sbx up NAME` | wake from the latest snapshot (≈15–30 s): same address, same pairing, all threads. Right after a sleep it first waits for its previous instance to finish stopping (≈30 s on the VM runtime). `--pair` pairs it with T3 Code again; `--no-open` prints links instead of opening apps |
-| `sbx sleep NAME` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s) |
+| `sbx sleep NAME [--until TIME]` | archive thread transcripts to the broker, stop T3, the repo panes, Rex, Docker and Tailscale cleanly, snapshot the filesystem, stop (≈10–15 s). `--until`: wake again by itself then, once |
 | `sbx wake NAME [--cron "…"] [--at TIME] [--tz ZONE] [--off] [--json]` | when it [wakes by itself](#scheduled-wakes): on a cron line, once at a time, or (`--off`) never. Without those: its schedule; without NAME: every schedule. `sbx wake --due` wakes what is due now, and is what a cron runs every minute |
 | `sbx tag NAME [KEY=VALUE...] [--rm KEY] [--json]` | note something on it as tags: any keys, any values (`sbx tag api team=search ticket=ENG-812`). Sets the ones given, takes away each `--rm KEY` and leaves the rest; without either, prints its tags. `sbx ls` shows them, `sbx ls --json` has them as `tags`, and `sbx ls --tag team=search` (or `--tag team`, for any value) lists only the sandboxes that have it. In a [shared profile](#shared-sandboxes) they are kept with the sandbox, for everyone |
 | `sbx cron setup\|status\|rm [--json]` | the profile's [cron provider](#scheduled-wakes): what runs `sbx wake --due` every minute with nobody's machine on |
@@ -952,12 +952,19 @@ sbx wake api --at +3h                                        # once, three hours
 sbx wake api                                                 # its schedule, and when it is next
 sbx wake                                                     # every sandbox that has one
 sbx wake api --off                                           # only when someone wakes it, again
+sbx sleep api --until +2h                                    # to sleep now, and up again in two hours
 ```
 
 `--cron` is a cron line of five fields (minute, hour, day of month, month, day of week), read in
 `--tz` (UTC without it). `--at` is a single time: `2026-12-08T08:00` in `--tz` or your machine's
-zone, one with a zone of its own (`2026-12-08T16:00Z`), or `+90m`, `+2h`, `+3d` from now. What you
-give is the whole schedule, and replaces the one before.
+zone, one with a zone of its own (`2026-12-08T16:00Z`), or `+90m`, `+2h`, `+3d` from now. Each
+changes only what it names: `--at` keeps the cron line, and `--cron` keeps a single time still to
+come.
+
+**From inside.** A sandbox sets its own schedule with its own `sbx`, through the control plane,
+which lets a sandbox do that for itself and no other: `sbx wake --at +2h`, `sbx wake --cron "0 6
+* * *"`, `sbx wake --off`, and `sbx sleep --until +2h` to sleep now and carry on later (an agent
+waiting on a slow review, say). Times without a zone are UTC there.
 
 A wake only wakes. The sandbox boots as it does on `sbx up`, with its repo panes and whatever its
 boot starts, and goes back to sleep by [the usual rule](#sleeping); a job for it to run then is the
@@ -1072,6 +1079,31 @@ Things to know:
   does, and the last run's status and log are in the sandbox until its next boot.
 - After a scheduled wake the sandbox waits up to three minutes for its result to be taken before
   it sleeps, and sleeps then in any case.
+
+### A new sandbox for each run
+
+A profile can make its own sandboxes on a cron line, one for each run of its start command, with
+no sandbox to make or schedule by hand:
+
+```toml
+[profiles.nightly.start]
+command = ".sbxctl/jobs/nightly.sh"
+
+[profiles.nightly.schedule]
+cron = "0 6,14,22 * * *"   # five fields, as for `sbx wake --cron`
+tz = "UTC"
+owner = "ana"              # whose sandboxes they are: their settings and credentials
+keep_failed = true         # the newest failed run's sandbox stays, asleep, to look into
+```
+
+When the line is due, a sandbox named after the profile and the time (`nightly-12100600`, tagged
+`schedule=nightly`) is made from the profile's [image](#images-built-ahead-of-time), runs the
+command, and sleeps when it has ended, as after a scheduled wake. The next minute it is removed if
+the command succeeded; of the failed ones the newest stays (`sbx restore NAME` to look around in
+it) and the older ones go. Nothing is made up for: a run missed by more than an hour is not made,
+and while the last run is still awake the next one is skipped. Whatever acts on the profile's
+schedules does this ([`sbx wake --due`](#scheduled-wakes)), so it needs a control plane or `sbx cron
+setup`, and it runs as `owner`.
 
 ### Terminal UI
 

@@ -7,6 +7,8 @@
  *
  *   sbx sessions search|ls|show   earlier sessions, of every sandbox, harness and person
  *   sbx sessions push             store this sandbox's sessions now
+ *   sbx wake                      when this sandbox wakes by itself, read or set from inside
+ *   sbx sleep [--until TIME]      put it to sleep now, and wake it again then
  *   sbx status                    this sandbox's hardware and agents, now
  *   sbx psp                       say an agent's status (Program Status Protocol, OSC 7501)
  *   sbx daemon                    what runs in the background (started at boot)
@@ -16,6 +18,7 @@
  * there; a failure is `sbx: <why>` on stderr and exit 1; an option it does not know, exit 2.
  */
 import { parseArgs } from "node:util"
+import { call } from "./api.ts"
 import { GuestError, partNames, readConfig, readPart } from "./config.ts"
 import { daemon } from "./daemon.ts"
 import { mcp } from "./mcp.ts"
@@ -27,6 +30,8 @@ export const GUEST_COMMANDS: ReadonlyArray<readonly [string, string]> = [
   ["sessions ls [--repo R] [--person P] [--sandbox S] [--harness H] [--branch B] [--since T] [--until T] [--limit N] [--offset N] [--json]", "stored sessions, newest first"],
   ["sessions show ID [--sandbox S] [--harness H] [--max-chars N] [--offset N] [--json]", "one stored session's transcript, by its id or the start of it"],
   ["sessions push [--json]", "store what is new in this sandbox's sessions now (the daemon does it every few minutes, and sbx at every sleep and wake)"],
+  ["wake [--cron \"M H DOM MON DOW\"] [--at TIME] [--tz ZONE] [--off] [--json]", "when this sandbox wakes by itself: on a cron line, once at a time (2026-12-08T08:00 in --tz, else UTC; or +90m, +2h, +3d), or (--off) never; each option changes only what it names. With none: its schedule"],
+  ["sleep [--until TIME] [--tz ZONE] [--json]", "put this sandbox to sleep now; --until: wake again by itself then, once (a cron line it has stays)"],
   ["status [--json]", "this sandbox's hardware use and its agents' status, now"],
   ["psp STATE [--app A] [--msg M] [--progress N] ... ", "say an agent's status (Program Status Protocol, OSC 7501): `sbx psp --help`"],
   ["daemon [--once]", "what runs in the background: telemetry and the sessions' push (started at boot; --once does one round)"],
@@ -67,6 +72,49 @@ const filterOf = (values: Record<string, unknown>): Filter => {
 }
 const print = (value: unknown) => console.log(JSON.stringify(value, null, 2))
 
+/**
+ * When this sandbox wakes, set from inside it: `sbx wake` on the control plane, for this sandbox
+ * only (the control plane lets a sandbox do that much). `sbx sleep` then puts it to sleep here,
+ * as the idle watchdog does. A time without a zone is UTC: the sandbox's clock says nothing of
+ * where its people are.
+ */
+const schedule = async (command: "wake" | "sleep", argv: ReadonlyArray<string>): Promise<number> => {
+  const sleeping = command === "sleep"
+  const { values, positionals } = strict(argv, sleeping ? { until: { type: "string" }, tz: { type: "string" }, json: { type: "boolean" } } : { cron: { type: "string" }, at: { type: "string" }, tz: { type: "string" }, off: { type: "boolean" }, json: { type: "boolean" } })
+  if (values.help) return console.log(usage()), 0
+  if (positionals.length) throw new Usage(`sbx ${command} is for this sandbox: it takes no name`)
+  const config = readConfig()
+  const at = str(sleeping ? values.until : values.at)
+  const options: Record<string, unknown> = {
+    ...(sleeping ? {} : { cron: str(values.cron), off: values.off === true || undefined }),
+    ...(at !== undefined ? { at, tz: str(values.tz) ?? "UTC" } : str(values.tz) !== undefined ? { tz: str(values.tz) } : {}),
+  }
+  const setting = Object.values(options).some((value) => value !== undefined)
+  let wake: unknown = null
+  if (!sleeping || setting) {
+    const done = await call(config, "wake", [config.sandbox], { ...options, json: true })
+    if (done.exit !== 0 || done.document === null) throw new GuestError(done.stderr.trim().split("\n").pop()?.replace(/^sbx(ctl)?: /, "") || `sbx wake failed on the control plane (exit ${done.exit})`)
+    wake = (done.document as { wake?: unknown }).wake ?? null
+  }
+  if (!sleeping) {
+    if (values.json) print({ sandbox: config.sandbox, wake })
+    else console.log(describeWake(config.sandbox, wake))
+    return 0
+  }
+  if (values.json) print({ sandbox: config.sandbox, sleeping: true, wake })
+  else console.error(`${config.sandbox} is going to sleep${wake ? `; ${describeWake(config.sandbox, wake)}` : ""}`)
+  const done = Bun.spawnSync(["/run/sbx/sleep.sh", "asked from inside (sbx sleep)"], { stdout: "ignore", stderr: "pipe" })
+  if (done.exitCode !== 0) throw new GuestError(`/run/sbx/sleep.sh did not start: ${done.stderr.toString().trim() || `exit ${done.exitCode}`}`)
+  return 0
+}
+
+const describeWake = (sandbox: string, wake: unknown): string => {
+  const w = wake as { cron?: string; tz?: string; at?: string; next?: string } | null
+  if (!w) return `${sandbox} has no scheduled wake: it wakes when someone wakes it`
+  const what = [w.cron ? `on "${w.cron}" (${w.tz ?? "UTC"})` : "", w.at ? `once at ${w.at}` : ""].filter(Boolean).join(", and ")
+  return `${sandbox} wakes ${what}; next: ${w.next ?? "never"}`
+}
+
 export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
   const [first, second] = argv
   if (!first || first === "help" || first === "--help" || first === "-h") {
@@ -104,6 +152,7 @@ export const main = async (argv: ReadonlyArray<string>): Promise<number> => {
     }
     return 0
   }
+  if (first === "wake" || first === "sleep") return schedule(first, argv.slice(1))
   if (first === "status") return statusCommand(argv.slice(1))
   if (first === "psp") return pspCommand(argv.slice(1))
   if (first === "mcp") {

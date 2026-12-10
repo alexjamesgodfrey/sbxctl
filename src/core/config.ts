@@ -14,7 +14,7 @@ import { existsSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { join } from "node:path"
 import { CONFIG_DIR, isRepo } from "./host.ts"
-import type { CoreSettings, PublishedPort, SandboxPlugin } from "./plugin.ts"
+import type { CoreSettings, ProfileSchedule, PublishedPort, SandboxPlugin } from "./plugin.ts"
 import { SbxError, type ProviderDefinition } from "./provider.ts"
 import type { AuthProvider } from "./auth.ts"
 import type { CronProvider } from "./cron-provider.ts"
@@ -178,6 +178,8 @@ export interface ProfileInput {
   /** True: every wake starts from the profile's image, as a new sandbox does, and not from the
    * snapshot the last one left: for a sandbox that wakes to run the profile's start command. */
   readonly fresh?: boolean
+  /** A new sandbox for each run of the start command, on a cron line ([schedule]). */
+  readonly schedule?: ProfileSchedule
   /** Repos cloned next to it into /work. */
   readonly repos?: ReadonlyArray<string>
   /** Per repo (its directory name under /work): terminals started on every boot. */
@@ -375,6 +377,7 @@ export const resolveProfile = (name: string, input: ProfileInput, defaults: Prof
       ...(repo && (pick("repoSetup") ?? from("repoSetup")) === true ? { repoSetup: true } : {}),
       ...((pick("sandboxControlUrl") ?? from("sandboxControlUrl")) ? { sandboxControlUrl: (pick("sandboxControlUrl") ?? from("sandboxControlUrl"))! } : {}),
       ...((pick("fresh") ?? from("fresh")) === true ? { fresh: true } : {}),
+      ...((pick("schedule") ?? from("schedule")) ? { schedule: (pick("schedule") ?? from("schedule"))! } : {}),
       repos,
       repoPanes,
       image: checkedImage(refuse, pick("image") ?? from("image") ?? []),

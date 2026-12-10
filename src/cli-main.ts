@@ -19,7 +19,7 @@ import { commentBody, currentBranch, localHead, previewName, pullRequestFor, pul
 import { fail, SandboxProvider, SbxError } from "./core/provider.ts"
 import { findRepo, forget, linkIn, pinnedBecause, trust, trustOf } from "./core/repo.ts"
 import { profilesOf, sandboxReport, wakeReport, type ProfileInfo } from "./core/report.ts"
-import { served } from "./core/served.ts"
+import { sandboxCaller, served } from "./core/served.ts"
 import { readPersonSettings, writePersonSetting } from "./core/person-settings.ts"
 import { readTeamLog, readTeamSettings, settingLayer, withTeamValue, writeTeamSetting } from "./core/team-settings.ts"
 import { ABOUT, isSetting, PROFILE_KEYS, SETTABLE } from "./core/settings.ts"
@@ -27,7 +27,7 @@ import { earlierNames, isLocked, MACHINE_ONLY, ownSecretValue, PERSON_ONLY, prof
 import { me, releaseHeld } from "./core/shared.ts"
 import { Store, type Sandbox } from "./core/state.ts"
 import { parseTag, tagKey, tagsLine } from "./core/tags.ts"
-import { checkZone, parseCron, parseWhen } from "./core/wake.ts"
+import { checkZone, parseCron, parseWhen, scheduleOf } from "./core/wake.ts"
 
 export interface CliParsed {
   profile?: string
@@ -1310,8 +1310,21 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
       return 0
     }
     case "sleep": {
-      const v = values({ json: { type: "boolean" } }).values
-      await quietly(v.json, () => engine((e) => e.sleep(name())))
+      const v = values({ until: { type: "string" }, tz: { type: "string" }, json: { type: "boolean" } }).values
+      // --until: wake again by itself then, once; a cron line it has stays.
+      if (v.tz !== undefined && v.until === undefined) throw fail(`--tz says which zone --until is in: give --until with it`)
+      let until: number | undefined
+      if (v.until !== undefined) {
+        const now = Date.now() / 1000
+        try {
+          if (v.tz !== undefined) checkZone(v.tz)
+          until = parseWhen(v.until, now, v.tz)
+        } catch (cause) {
+          throw fail(text(cause))
+        }
+        if (until <= now) throw fail(`--until ${v.until} is in the past`)
+      }
+      await quietly(v.json, () => engine((e) => e.sleep(name(), "", until)))
       if (v.json) printJson({ sandbox: sandboxReport(store.get(name())!) })
       return 0
     }
@@ -1702,6 +1715,16 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
               say(`${one.name}: ${text(e).split("\n")[0]}`)
             }
           }
+          // The profile's own runs ([schedule]), on its own provider, as the person they are for.
+          const plan = profile.settings.schedule
+          if (maker === undefined || maker === (plan?.owner ? account(plan.owner) : WAKE_UNOWNED)) {
+            try {
+              outcomes.push(...(await execute(withEngine(root, store, profileName, (e) => e.scheduledRuns(now)))))
+            } catch (e) {
+              outcomes.push({ sandbox: `(${profileName} schedule)`, outcome: "failed", error: text(e).split("\n")[0]! })
+              say(`${profileName}'s schedule: ${text(e).split("\n")[0]}`)
+            }
+          }
         })
         if (v.json) printJson({ profile: profileName, outcomes })
         else if (!outcomes.length) console.log(`nothing is due in profile ${profileName}`)
@@ -1750,12 +1773,20 @@ export const runCli = async (parsed: CliParsed, prog: string, help: string): Pro
           if (v.cron !== undefined) parseCron(v.cron)
           const at = v.at !== undefined ? parseWhen(v.at, now, v.tz) : undefined
           if (at !== undefined && at <= now) throw new Error(`--at ${v.at} is in the past`)
-          change = { ...(v.cron !== undefined ? { cron: v.cron.trim().split(/\s+/).join(" "), tz: v.tz ?? "UTC" } : {}), ...(at !== undefined ? { at } : {}) }
+          // Each option changes what it names; the rest of the schedule stays (a cron line keeps a
+          // single time that is still to come, and the other way round).
+          const had = scheduleOf(store.get(sandbox)?.plugins.core?.wake)
+          const cron = v.cron !== undefined ? { cron: v.cron.trim().split(/\s+/).join(" "), tz: v.tz ?? "UTC" } : had?.cron ? { cron: had.cron, tz: had.tz ?? "UTC" } : {}
+          const once = at ?? (had?.at !== undefined && had.at > now ? had.at : undefined)
+          change = { ...cron, ...(once !== undefined ? { at: once } : {}) }
         } catch (cause) {
           throw fail(text(cause))
         }
       }
-      if (change !== undefined) await engine((e) => e.schedule(sandbox, change!), providerFor(sandbox))
+      // A sandbox setting its own schedule (its own sbx, through the control plane): noted as its.
+      const caller = sandboxCaller()?.sandbox
+      if (caller && caller !== sandbox) throw fail(`a sandbox sets its own schedule only, not ${sandbox}'s`)
+      if (change !== undefined) await engine((e) => e.schedule(sandbox, change!, caller ? `sandbox ${caller}` : undefined), providerFor(sandbox))
       else await engine((e) => e.sync.pipe(Effect.andThen(Effect.sync(() => {}))), providerFor(sandbox))
       const now_ = store.get(sandbox)
       if (!now_) throw fail(`no sandbox named ${sandbox}`)

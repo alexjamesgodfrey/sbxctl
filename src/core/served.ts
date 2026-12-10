@@ -28,6 +28,18 @@ export const served = (): boolean => envOf("SBX_SERVED") === "1"
 export const WAKE_FOR = "SBX_WAKE_FOR"
 export const WAKE_UNOWNED = "-"
 
+/** Who a command is run for when the control plane runs it for a sandbox (control/server.ts). */
+export const sandboxCaller = (): { profile: string; sandbox: string; owner: string } | null => {
+  const raw = envOf("SBX_SANDBOX_CALLER")
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as { profile?: unknown; sandbox?: unknown; owner?: unknown }
+    return typeof parsed.profile === "string" && typeof parsed.sandbox === "string" ? { profile: parsed.profile, sandbox: parsed.sandbox, owner: typeof parsed.owner === "string" ? parsed.owner : "" } : null
+  } catch {
+    return null
+  }
+}
+
 /** For a served `sbx`: the email the person signed in to the control plane with, as the issuer verified it. */
 export const servedEmail = (): string | undefined => (served() ? envOf("SBX_EMAIL") || undefined : undefined)
 

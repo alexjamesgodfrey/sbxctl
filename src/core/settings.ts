@@ -236,6 +236,10 @@ export const ABOUT: Readonly<Record<string, string>> = {
 
   "start.command": "what a sandbox does by itself on every wake: a shell command line, run in the main repo's directory after the setup scripts, as root, with $SBX_OUT naming a directory for what it wants kept. \"\": nothing. With a wake schedule (`sbx wake NAME --cron ...`) it is a job: after a scheduled wake the sandbox sleeps again when the command has ended. How it ended is noted on the sandbox (`sbx ls --json`, lastRun), and its log and the text files in $SBX_OUT are kept in the knowledge store (`sbx runs ls`, `sbx runs show RUN`). `sbx up NAME --no-start` wakes a sandbox without running it",
   "start.timeout_minutes": "the start command is ended after this many minutes, and its run counts as failed (exit 124); 0: no limit",
+  "schedule.cron": "a new sandbox for each run of [start] command, on this cron line (five fields, as `sbx wake --cron`): it is named after the profile and the time (PROFILE-MMDDHHMM), made from the profile's image, and removed once its run succeeded and it slept. \"\": none. A run is skipped while the last one is still awake. Needs [start] command, and something that acts on schedules (a control plane, or `sbx cron setup`)",
+  "schedule.tz": "the time zone the cron line is read in (IANA, \"America/Los_Angeles\"); default UTC",
+  "schedule.owner": "whose sandboxes the runs are: an account name, as `owner` in `sbx ls --json` shows it, whose own settings and credentials they get (the model proxy key, say). \"\": whoever acts on the schedules",
+  "schedule.keep_failed": "keep the newest failed run's sandbox, asleep, to look into (`sbx restore NAME`); older failed ones are removed. false: every run's sandbox is removed",
 
   "sleep.enabled": "sandboxes put themselves to sleep when idle; false: only `sbx sleep` and the provider's lifetime limit",
   "sleep.idle_minutes": "minutes without use before a sandbox sleeps; 0 takes [sandbox] idle_minutes (30)",
