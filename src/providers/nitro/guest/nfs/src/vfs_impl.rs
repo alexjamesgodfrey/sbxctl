@@ -629,7 +629,10 @@ impl NfsVfs {
         let (plans, eof) = part
             .image
             .file_chunk_plans(nid, offset, count)
-            .map_err(|_| NfsErr::Inval)?;
+            .map_err(|e| {
+                eprintln!("sbx-nfs: chunk plan err part={} nid={} offset={offset}: {e}", part.part_name, nid);
+                NfsErr::Inval
+            })?;
         if plans.is_empty() {
             return Ok((Vec::new(), eof));
         }

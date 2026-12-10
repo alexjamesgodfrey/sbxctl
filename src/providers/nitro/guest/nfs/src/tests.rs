@@ -793,3 +793,90 @@ fn test_nydus_nfs_full_end_to_end() {
 
     let _ = std::fs::remove_dir_all(&tmp_base);
 }
+
+#[test]
+fn test_nydus_nfs_multi_batch_reads() {
+    let Some(ni) = find_nydus_image() else {
+        eprintln!("skipping multi-batch nydus-image test: binary not found");
+        return;
+    };
+
+    let tmp_base = std::env::temp_dir().join(format!("sbx-nfs-multibatch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_base);
+    std::fs::create_dir_all(&tmp_base).unwrap();
+
+    // 300 unique 8 KiB incompressible files span ~20 Zstd batches at 128 KiB batch size (regression for 40-byte BatchInflateContext stride).
+    let expected_payload = |i: usize| -> Vec<u8> {
+        let mut buf = vec![0u8; 8192];
+        let mut s = ((i as u64) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for chunk in buf.chunks_exact_mut(8) {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            let v = s.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        buf
+    };
+
+    let mut tar = Vec::new();
+    append_tar_entry(&mut tar, "./", 0o755, b'5', &[], "");
+    for i in 0..300 {
+        let nm = format!("./f_{i:04}.bin");
+        append_tar_entry(&mut tar, &nm, 0o644, b'0', &expected_payload(i), "");
+    }
+    tar.resize(tar.len() + 1024, 0);
+
+    let mb_nydus = tmp_base.join("multibatch.nydus");
+    pack_tar_to_nydus(&ni, &tar, &mb_nydus);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async move {
+        let mut cfg = HashMap::new();
+        cfg.insert(
+            "mb".into(),
+            LayerConfig {
+                url: String::new(),
+                fallback_url: String::new(),
+                refresh_url: String::new(),
+                refresh_token_file: String::new(),
+                local_file: mb_nydus.to_string_lossy().to_string(),
+                size_bytes: 0,
+                prefer_pull_through: false,
+            },
+        );
+        let reg = LayerRegistry::new(cfg, None).unwrap();
+        let (boot_bytes, blob_meta_opt, _toc, _rtts) = reg.extract_boot("mb", 0).await.unwrap();
+        let mut img = RafsImage::from_boot(boot_bytes, blob_meta_opt).unwrap();
+        for (bidx, bdesc) in img.missing_blob_metas() {
+            let raw_total = bdesc.ci_compressed_size as usize + rafs::BLOB_CCT_HEADER_SIZE;
+            let fetched = reg.fetch_exact_range("mb", bdesc.ci_offset, raw_total).await.unwrap();
+            let combined = crate::rafs::decompress_blob_meta(
+                &fetched[..bdesc.ci_compressed_size as usize],
+                &fetched[bdesc.ci_compressed_size as usize..],
+                &bdesc,
+            )
+            .unwrap();
+            img.set_blob_meta(bidx, combined).unwrap();
+        }
+
+        let fetcher = ChunkFetcher::new(reg, 16);
+        let vfs = NfsVfs::new(fetcher, false);
+        vfs.mount_part("mb".into(), "/tmp/fake-mb".into(), img, Some(0));
+        let root_fid = vfs.path_to_fid(b"/mb").unwrap();
+
+        for idx in [0usize, 20, 150, 299] {
+            let fname = format!("f_{idx:04}.bin");
+            let fid = vfs.lookup(root_fid, fname.as_bytes()).unwrap();
+            let (data, eof) = vfs.read(fid, 0, 8192).await.unwrap();
+            assert!(eof, "expected eof for {fname}");
+            assert_eq!(data, expected_payload(idx), "payload mismatch for {fname}");
+        }
+    });
+
+    let _ = std::fs::remove_dir_all(&tmp_base);
+}

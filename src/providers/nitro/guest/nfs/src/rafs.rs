@@ -14,7 +14,7 @@ pub const RAFS_V6_CHUNK_ADDR_SIZE: usize = 8;
 pub const BLOB_CCT_MAGIC: u32 = 0xb10b_b10b;
 pub const BLOB_CCT_HEADER_SIZE: usize = 4096;
 pub const BLOB_CHUNK_V2_SIZE: usize = 24;
-pub const BATCH_CTX_SIZE: usize = 32;
+pub const BATCH_CTX_SIZE: usize = 40;
 
 pub const BLOB_FEATURE_CHUNK_INFO_V2: u32 = 0x0004;
 pub const BLOB_FEATURE_ZRAN: u32 = 0x0008;
@@ -279,7 +279,7 @@ impl RafsImage {
             root_nid,
             chunk_size,
             default_mtime_sec: build_time,
-            default_mtime_nsec: build_time_nsec,
+            default_mtime_nsec: build_time_nsec.min(999_999_999),
             blobs,
             blob_metas,
         })
@@ -402,7 +402,7 @@ impl RafsImage {
                 le_u32(b, 28),
                 le_u32(b, 44),
                 le_u64(b, 32) as u32,
-                le_u32(b, 40),
+                le_u32(b, 40).min(999_999_999),
             )
         } else {
             (
@@ -416,15 +416,12 @@ impl RafsImage {
             )
         };
         let fmt = mode & (libc::S_IFMT as u16);
-        let (rdev_major, rdev_minor) = if fmt == (libc::S_IFCHR as u16) || fmt == (libc::S_IFBLK as u16) {
-            if extended {
+        let (rdev_major, rdev_minor) =
+            if fmt == (libc::S_IFCHR as u16) || fmt == (libc::S_IFBLK as u16) {
                 decode_linux_dev(i_u)
             } else {
                 (0, 0)
-            }
-        } else {
-            (0, 0)
-        };
+            };
         Ok(InodeMeta {
             nid,
             mode,
