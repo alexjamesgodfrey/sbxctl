@@ -774,6 +774,103 @@ except OSError:
       const badRes = spawnSync("python3", [NYDUS_PY, "inspect", "--file", badPath], { encoding: "utf8" })
       expect(badRes.status).not.toBe(0)
     })
+
+    test("excludes overlayfs origin xattrs on first attempt and retries malformed pax extension caused by newline xattrs", async () => {
+      const { nydusImage } = ensureTestNydusBins()
+      const work = mkTmpDir("sbx-nydus-xattr-nl-")
+
+      // 1. Directory with user.kept + (when root) trusted.overlay.opaque="y" and trusted.overlay.origin containing 0x0a.
+      const srcClean = join(work, "src-clean")
+      const outClean = join(work, "clean.nydus")
+      const bootClean = join(work, "clean.boot")
+      mkdirSync(join(srcClean, "opaq"), { recursive: true })
+      writeFileSync(join(srcClean, "opaq", "file.txt"), "hello\n")
+
+      const prep1 = spawnSync(
+        "python3",
+        [
+          "-c",
+          `import os, sys
+src = sys.argv[1]
+os.setxattr(os.path.join(src, "opaq", "file.txt"), "user.kept", b"ok")
+if hasattr(os, "geteuid") and os.geteuid() == 0:
+    os.setxattr(os.path.join(src, "opaq"), "trusted.overlay.opaque", b"y")
+    os.setxattr(os.path.join(src, "opaq", "file.txt"), "trusted.overlay.origin", b"\\x00\\xfb\\x01\\x01\\n\\x12\\x34")
+`,
+          srcClean,
+        ],
+        { encoding: "utf8" },
+      )
+      expect(prep1.status).toBe(0)
+
+      const packClean = await runCmd("python3", [
+        NYDUS_PY,
+        "pack",
+        "--src",
+        srcClean,
+        "-o",
+        outClean,
+        "--nydus-image",
+        nydusImage,
+      ])
+      if (packClean.status !== 0) throw new Error(`clean pack failed: ${packClean.stderr}`)
+      expect(packClean.stderr).not.toContain("retrying after malformed pax extension")
+
+      const ebClean = await runCmd("python3", [NYDUS_PY, "extract-boot", "--local-file", outClean, "--out", bootClean])
+      expect(ebClean.status).toBe(0)
+      const bootCleanBytes = readFileSync(bootClean)
+      expect(bootCleanBytes.includes("kept")).toBe(true)
+      expect(bootCleanBytes.includes("origin")).toBe(false)
+      if (typeof process.geteuid === "function" && process.geteuid() === 0) {
+        expect(bootCleanBytes.includes("opaque")).toBe(true)
+      }
+
+      // 2. Custom xattr containing 0x0a triggers malformed pax extension retry fallback and excludes only the offending xattr.
+      const srcFallback = join(work, "src-fallback")
+      const outFallback = join(work, "fallback.nydus")
+      const bootFallback = join(work, "fallback.boot")
+      mkdirSync(srcFallback, { recursive: true })
+      writeFileSync(join(srcFallback, "f.txt"), "data\n")
+
+      const prep2 = spawnSync(
+        "python3",
+        [
+          "-c",
+          `import os, sys
+p = os.path.join(sys.argv[1], "f.txt")
+os.setxattr(p, "user.kept", b"ok")
+os.setxattr(p, "user.bad_nl", b"line1\\nline2")
+`,
+          srcFallback,
+        ],
+        { encoding: "utf8" },
+      )
+      expect(prep2.status).toBe(0)
+
+      const packFallback = await runCmd("python3", [
+        NYDUS_PY,
+        "pack",
+        "--src",
+        srcFallback,
+        "-o",
+        outFallback,
+        "--nydus-image",
+        nydusImage,
+      ])
+      if (packFallback.status !== 0) throw new Error(`fallback pack failed: ${packFallback.stderr}`)
+      expect(packFallback.stderr).toContain("retrying after malformed pax extension")
+      expect(packFallback.stderr).toContain("user.bad_nl")
+
+      const inspFallback = spawnSync("python3", [NYDUS_PY, "inspect", "--file", outFallback], { encoding: "utf8" })
+      expect(inspFallback.status).toBe(0)
+      expect((JSON.parse(inspFallback.stdout) as { format?: string }).format).toBe("nydus")
+
+      const ebFallback = await runCmd("python3", [NYDUS_PY, "extract-boot", "--local-file", outFallback, "--out", bootFallback])
+      expect(ebFallback.status).toBe(0)
+      const bootFallbackBytes = readFileSync(bootFallback)
+      expect(bootFallbackBytes.includes("kept")).toBe(true)
+      expect(bootFallbackBytes.includes("bad_nl")).toBe(false)
+    })
   }
 })
 

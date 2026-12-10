@@ -50,6 +50,20 @@ THROWAWAY_TAR_EXCLUDES = (
     "--exclude=./var/log/journal/*",
 )
 
+# Exclude per-pod / per-mount xattrs that are invalid across pods or carry binary values
+# containing byte 0x0a (\n), which breaks nydus-image's tar-rs PAX extension parser
+# (`malformed pax extension`). Notably, overlayfs `uuid=on` sets binary `trusted.overlay.origin`
+# on every copied-up inode. `trusted.overlay.opaque` ("y") is preserved.
+NYDUS_TAR_XATTR_EXCLUDES = (
+    "--xattrs-exclude=security.selinux",
+    "--xattrs-exclude=trusted.overlay.origin",
+    "--xattrs-exclude=trusted.overlay.impure",
+    "--xattrs-exclude=trusted.overlay.nlink",
+    "--xattrs-exclude=trusted.overlay.upper",
+    "--xattrs-exclude=system.posix_acl_access",
+    "--xattrs-exclude=system.posix_acl_default",
+)
+
 MAX_TOC_BYTES = 65536
 MAX_TOC_ENTRY_COMPRESSED = 64 * 1024 * 1024
 MAX_TOC_ENTRY_UNCOMPRESSED = 256 * 1024 * 1024
@@ -699,6 +713,34 @@ def _build_tiered_tar_filelist(src_real: str, exclude_throwaway: bool) -> list[s
     return meta_entries + small_files + large_files
 
 
+def _one_line(text: str, limit: int = 360) -> str:
+    joined = " | ".join(line.strip() for line in text.replace("\r", "\n").split("\n") if line.strip())
+    if len(joined) > limit:
+        return joined[: max(0, limit - 3)] + "..."
+    return joined
+
+
+def _find_newline_xattr_names(src_real: str, rel_paths: list[str]) -> list[str]:
+    bad_names: set[str] = set()
+    for rel in rel_paths:
+        full = src_real if rel == "." else os.path.join(src_real, rel.removeprefix("./"))
+        try:
+            names = os.listxattr(full, follow_symlinks=False)
+        except (OSError, AttributeError):
+            continue
+        for raw_name in names:
+            name = raw_name.decode("utf-8", "replace") if isinstance(raw_name, bytes) else raw_name
+            if name == "trusted.overlay.opaque":
+                continue
+            try:
+                val = os.getxattr(full, raw_name, follow_symlinks=False)
+            except OSError:
+                continue
+            if b"\n" in val:
+                bad_names.add(name)
+    return sorted(bad_names)
+
+
 def cmd_pack(args: argparse.Namespace) -> int:
     src_real = os.path.realpath(args.src)
     if not os.path.isdir(src_real):
@@ -740,82 +782,108 @@ def cmd_pack(args: argparse.Namespace) -> int:
         ]
         fifo_path = os.path.join(tmp_dir, "src.tar")
         flist_path = os.path.join(tmp_dir, "src.files.nul")
-        os.mkfifo(fifo_path, 0o600)
-        ordered_paths = _build_tiered_tar_filelist(src_real, args.exclude_throwaway)
-        with open(flist_path, "wb") as ff:
-            ff.write(b"\x00".join(p.encode("utf-8") for p in ordered_paths) + b"\x00")
-        # Always stream via tar-rafs with --xattrs-exclude=security.selinux so pod SELinux
-        # labels are never baked into RAFS metadata while preserving trusted.overlay.opaque.
-        tar_cmd = [
-            "tar",
-            "--format=pax",
-            "--xattrs",
-            "--xattrs-include=*",
-            "--xattrs-exclude=security.selinux",
-            "--numeric-owner",
-            "--no-recursion",
-        ]
-        if args.live:
-            tar_cmd.extend(["--ignore-failed-read", "--warning=no-file-changed", "--warning=no-file-removed"])
-        if args.exclude_throwaway:
-            tar_cmd.extend(THROWAWAY_TAR_EXCLUDES)
-        if prefix:
-            esc_pfx = _escape_sed_repl(prefix, ",")
-            tar_cmd.extend(["--transform", f"s,^\\./,{esc_pfx}/,S"])
-        tar_cmd.extend(["-C", src_real, "--null", "-T", flist_path, "-cf", fifo_path])
+        extra_xattr_excludes: list[str] = []
 
-        ni_proc = subprocess.Popen(
-            [*common_ni, fifo_path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        tar_proc = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        t_ni_o, b_ni_o = _drain_pipe(ni_proc.stdout)
-        t_ni_e, b_ni_e = _drain_pipe(ni_proc.stderr)
-        t_tar_o, b_tar_o = _drain_pipe(tar_proc.stdout)
-        t_tar_e, b_tar_e = _drain_pipe(tar_proc.stderr)
-
-        # Monitor both processes so early failure in either never deadlocks the FIFO.
-        allowed_tar_rc = (0, 1) if args.live else (0,)
-        while ni_proc.poll() is None or tar_proc.poll() is None:
-            ni_rc = ni_proc.poll()
-            tar_rc = tar_proc.poll()
-            if tar_rc is not None and ni_rc is None and tar_rc not in allowed_tar_rc:
+        for attempt in range(2):
+            for stale_path in (tmp_out, fifo_path, flist_path):
                 try:
-                    ni_proc.terminate()
-                except OSError:
+                    os.unlink(stale_path)
+                except FileNotFoundError:
                     pass
-                break
-            if ni_rc is not None and tar_rc is None:
-                try:
-                    tar_proc.wait(timeout=0.5)
-                except subprocess.TimeoutExpired:
+            os.mkfifo(fifo_path, 0o600)
+            ordered_paths = _build_tiered_tar_filelist(src_real, args.exclude_throwaway)
+            with open(flist_path, "wb") as ff:
+                ff.write(b"\x00".join(p.encode("utf-8") for p in ordered_paths) + b"\x00")
+            # Always stream via tar-rafs with NYDUS_TAR_XATTR_EXCLUDES so pod SELinux
+            # and per-mount binary xattrs (containing 0x0a) never break RAFS metadata,
+            # while preserving trusted.overlay.opaque.
+            tar_cmd = [
+                "tar",
+                "--format=pax",
+                "--xattrs",
+                "--xattrs-include=*",
+                *NYDUS_TAR_XATTR_EXCLUDES,
+                *extra_xattr_excludes,
+                "--numeric-owner",
+                "--no-recursion",
+            ]
+            if args.live:
+                tar_cmd.extend(["--ignore-failed-read", "--warning=no-file-changed", "--warning=no-file-removed"])
+            if args.exclude_throwaway:
+                tar_cmd.extend(THROWAWAY_TAR_EXCLUDES)
+            if prefix:
+                esc_pfx = _escape_sed_repl(prefix, ",")
+                tar_cmd.extend(["--transform", f"s,^\\./,{esc_pfx}/,S"])
+            tar_cmd.extend(["-C", src_real, "--null", "-T", flist_path, "-cf", fifo_path])
+
+            ni_proc = subprocess.Popen(
+                [*common_ni, fifo_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            tar_proc = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            t_ni_o, b_ni_o = _drain_pipe(ni_proc.stdout)
+            t_ni_e, b_ni_e = _drain_pipe(ni_proc.stderr)
+            t_tar_o, b_tar_o = _drain_pipe(tar_proc.stdout)
+            t_tar_e, b_tar_e = _drain_pipe(tar_proc.stderr)
+
+            # Monitor both processes so early failure in either never deadlocks the FIFO.
+            allowed_tar_rc = (0, 1) if args.live else (0,)
+            while ni_proc.poll() is None or tar_proc.poll() is None:
+                ni_rc = ni_proc.poll()
+                tar_rc = tar_proc.poll()
+                if tar_rc is not None and ni_rc is None and tar_rc not in allowed_tar_rc:
                     try:
-                        tar_proc.terminate()
+                        ni_proc.terminate()
                     except OSError:
                         pass
-                break
-            time.sleep(0.01)
+                    break
+                if ni_rc is not None and tar_rc is None:
+                    try:
+                        tar_proc.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            tar_proc.terminate()
+                        except OSError:
+                            pass
+                    break
+                time.sleep(0.01)
 
-        for p in (ni_proc, tar_proc):
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
-        for t in (t_ni_o, t_ni_e, t_tar_o, t_tar_e):
-            t.join(timeout=2)
+            for p in (ni_proc, tar_proc):
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+            for t in (t_ni_o, t_ni_e, t_tar_o, t_tar_e):
+                t.join(timeout=2)
 
-        ni_out = b"".join(b_ni_o).decode("utf-8", "replace")
-        ni_err = b"".join(b_ni_e).decode("utf-8", "replace")
-        tar_out = b"".join(b_tar_o).decode("utf-8", "replace")
-        tar_err = b"".join(b_tar_e).decode("utf-8", "replace")
-        if ni_proc.returncode != 0:
-            raise RuntimeError(
-                f"nydus-image tar-rafs failed ({ni_proc.returncode}): {ni_err.strip() or ni_out.strip()} | tar: {tar_err.strip()}"
-            )
-        if tar_proc.returncode not in allowed_tar_rc:
-            raise RuntimeError(f"tar stream failed ({tar_proc.returncode}): {tar_err.strip()} {tar_out.strip()}")
+            ni_out = b"".join(b_ni_o).decode("utf-8", "replace")
+            ni_err = b"".join(b_ni_e).decode("utf-8", "replace")
+            tar_out = b"".join(b_tar_o).decode("utf-8", "replace")
+            tar_err = b"".join(b_tar_e).decode("utf-8", "replace")
+            if ni_proc.returncode != 0:
+                if attempt == 0 and "malformed pax extension" in (ni_err + ni_out).lower():
+                    bad = [
+                        n
+                        for n in _find_newline_xattr_names(src_real, ordered_paths)
+                        if f"--xattrs-exclude={n}" not in extra_xattr_excludes
+                    ]
+                    extra_xattr_excludes.extend(f"--xattrs-exclude={n}" for n in bad)
+                    sys.stderr.write(
+                        f"sbx: nydus pack retrying after malformed pax extension (excluding {bad or ['transient']})\n"
+                    )
+                    continue
+                ni_msg = _one_line(ni_err or ni_out, 320)
+                tar_msg = _one_line(tar_err, 200)
+                raise RuntimeError(
+                    f"nydus-image tar-rafs failed ({ni_proc.returncode}): {ni_msg} | tar: {tar_msg}"
+                )
+            if tar_proc.returncode not in allowed_tar_rc:
+                raise RuntimeError(
+                    f"tar stream failed ({tar_proc.returncode}): {_one_line(f'{tar_err} {tar_out}', 360)}"
+                )
+            break
 
         file_size = os.path.getsize(tmp_out)
         tail_read = min(file_size, 512 + MAX_TOC_BYTES)
