@@ -37,6 +37,7 @@ import {
   BASE_SNAPSHOT_ANN,
   OVERLAY_ANN,
   buildLocalityNodeAffinity,
+  buildRequiredNodeAffinity,
   collectProxyPodsByNode,
   filterExistingPods,
   filterHoldPods,
@@ -460,6 +461,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     readonly reservationKey?: string
     readonly initImages?: ReadonlyArray<string>
     readonly agentMasterKey?: string | null
+    readonly requiredNodes?: ReadonlyArray<string>
   }): KubeObject => {
     const podName = `warm-${opts.reservationId}-${opts.slotIndex}`
     const imgHash = createHash("sha256").update(opts.image).digest("hex").slice(0, 16)
@@ -501,6 +503,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       },
       spec: podSpec(opts.arch, Math.max(opts.ttlSeconds, 24 * 3600 + opts.ttlSeconds + 600), {
         terminationGracePeriodSeconds: 300,
+        ...(opts.requiredNodes?.length ? { affinity: buildRequiredNodeAffinity(opts.requiredNodes) } : {}),
         ...(initContainers.length ? { initContainers } : {}),
         containers: [
           {
@@ -1575,9 +1578,12 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       }
       sharedProxies.updateCachedProxyMaps(nodeProxyByNode, snapshotProxyByNode, blobCacheByNode)
 
+      const knownSystemNs = getDetectedSystemNamespace()
       const hasAnyClusterProxy =
         Boolean(k8s) &&
-        (Object.keys(nodeProxyByNode).length > 0 || Object.keys(snapshotProxyByNode).length > 0)
+        (Object.keys(nodeProxyByNode).length > 0 ||
+          Object.keys(snapshotProxyByNode).length > 0 ||
+          Boolean(knownSystemNs))
       const sharedProxyInfoP = hasAnyClusterProxy ? settled(sharedProxies.loadSharedProxyInfo()) : null
 
       let image: string
@@ -1630,26 +1636,28 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         info: SharedProxyInfo | null,
         npMap: Record<string, ProxyPodInfo>,
         spMap: Record<string, ProxyPodInfo>,
-      ) => ({
-        useSharedSnapshotProxy: Boolean(
-          k8s &&
-            !legacyDisk &&
-            Object.keys(spMap).length > 0 &&
-            (info?.snapshotAdminKey ?? info?.adminKey) &&
-            info?.snapshotSvcIp,
-        ),
-        useSharedNodeProxy: Boolean(
-          k8s &&
-            !legacyDisk &&
-            Object.keys(npMap).length > 0 &&
-            info?.adminKey &&
-            (!edgeSidecar || info.edgeSvcIp) &&
-            (!spec.egress.length || (info.egressSvcIp && info.egressCaCert && info.egressCaHash)),
-        ),
-        hasAgentGateway: Boolean(
-          k8s && !legacyDisk && Object.keys(npMap).length > 0 && info?.agentMasterKey,
-        ),
-      })
+      ) => {
+        const hasSnapInfra = Object.keys(spMap).length > 0 || Boolean(info?.systemNamespace)
+        const hasNodeInfra = Object.keys(npMap).length > 0 || Boolean(info?.systemNamespace)
+        return {
+          useSharedSnapshotProxy: Boolean(
+            k8s &&
+              !legacyDisk &&
+              hasSnapInfra &&
+              (info?.snapshotAdminKey ?? info?.adminKey) &&
+              info?.snapshotSvcIp,
+          ),
+          useSharedNodeProxy: Boolean(
+            k8s &&
+              !legacyDisk &&
+              hasNodeInfra &&
+              info?.adminKey &&
+              (!edgeSidecar || info.edgeSvcIp) &&
+              (!spec.egress.length || (info.egressSvcIp && info.egressCaCert && info.egressCaHash)),
+          ),
+          hasAgentGateway: Boolean(k8s && !legacyDisk && hasNodeInfra && info?.agentMasterKey),
+        }
+      }
 
       let { useSharedSnapshotProxy, useSharedNodeProxy, hasAgentGateway } = computeProxyFlags(
         sharedProxyInfo,
@@ -1739,7 +1747,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         if (
           !sharedProxyInfo &&
           k8s &&
-          (Object.keys(nodeProxyByNode).length > 0 || Object.keys(snapshotProxyByNode).length > 0)
+          (Object.keys(nodeProxyByNode).length > 0 ||
+            Object.keys(snapshotProxyByNode).length > 0 ||
+            Boolean(getDetectedSystemNamespace()))
         ) {
           sharedProxyInfo = await sharedProxies.loadSharedProxyInfo().catch(() => null)
         }
@@ -1814,6 +1824,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
             if (plan.leasedStandby) {
               void sched.releaseStandbyLease?.(clusterKey, plan.leasedStandby, pod).catch(() => undefined)
             }
+            for (const victim of plan.evictStandbyPods ?? []) {
+              void sched.releaseStandbyLease?.(clusterKey, victim, pod).catch(() => undefined)
+            }
             void sched.report(clusterKey, { podName: pod, releaseLease: true }).catch(() => undefined)
             throw err
           }
@@ -1873,11 +1886,13 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
       const scheduleReq: ScheduleRequest = {
         podName: pod,
+        app: config.app,
         arch,
         cpuMilli: Math.round(request.cpu * 1000),
         memoryMiB: request.memoryMiB,
         image,
         ...(baseSnapshotKey ? { baseSnapshotKey } : {}),
+        ...(reserveKey ? { reserveKey } : {}),
         ...(config.reservePriorityClass ? { reservePriorityClass: config.reservePriorityClass } : {}),
         standbyCandidates: readyStandby.map(toCandidate),
         ...(readyHolds.length ? { holdCandidates: readyHolds.map(toCandidate) } : {}),
@@ -1899,6 +1914,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           ...(ranked[0]?.nodeName ? { topNode: ranked[0].nodeName } : {}),
           standbyOrder: orderedStandby.map((s) => s.name),
           ...(orderedHolds.length ? { holdOrder: orderedHolds.map((h) => h.name) } : {}),
+          ...(ranked[0]?.evictStandbyPods?.length ? { evictStandbyPods: ranked[0].evictStandbyPods } : {}),
         }
       }
       const standbyOrderIndex = new Map((decision?.standbyOrder ?? []).map((name, i) => [name, i]))
@@ -2058,6 +2074,20 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       if (target === activeStandbyLease) activeStandbyLease = undefined
       void sched.releaseStandbyLease(clusterKey, target, pod).catch(() => undefined)
     }
+    const activeEvictLeases = new Set<string>(decision?.evictStandbyPods ?? [])
+    const releaseEvictLease = (candName: string) => {
+      if (!activeEvictLeases.delete(candName) || !sched?.releaseStandbyLease) return
+      void sched.releaseStandbyLease(clusterKey, candName, pod).catch(() => undefined)
+    }
+    const releaseAllEvictLeases = () => {
+      if (!activeEvictLeases.size) return
+      const victims = [...activeEvictLeases]
+      activeEvictLeases.clear()
+      if (!sched?.releaseStandbyLease) return
+      for (const candName of victims) {
+        void sched.releaseStandbyLease(clusterKey, candName, pod).catch(() => undefined)
+      }
+    }
     const placeholderAkid = useSharedNodeProxy && edgeSidecar ? randomPlaceholderAkid() : undefined
     const effectiveEnv: Record<string, string> = placeholderAkid
       ? {
@@ -2139,12 +2169,14 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           proxyRec?.nodeInternalIp ??
           sharedProxies.lastNodeInternalIpByNode[candNode]
         const gatewayPodName = proxyRec?.podName
+        const gatewayPodIp = proxyRec?.podIp
         const gatewayNamespace = proxyRec?.namespace ?? sharedProxyInfo?.systemNamespace ?? undefined
         return {
           clusterKey,
           podIp: candIp,
           podToken,
           ...(nodeInternalIp ? { nodeInternalIp } : {}),
+          ...(gatewayPodIp ? { gatewayPodIp } : {}),
           ...(gatewayPodName ? { gatewayPodName } : {}),
           ...(gatewayNamespace ? { gatewayNamespace } : {}),
         }
@@ -2253,6 +2285,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
 
           if (candName === activeStandbyLease) activeStandbyLease = undefined
           else releaseActiveStandbyLease()
+          releaseAllEvictLeases()
 
           void claimRes.done.then(
             () => bootStream.finish({ ok: true }),
@@ -2693,7 +2726,9 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       }
 
       let finalDecision = decision
+      if (claimedPod || claimedHoldPod) releaseAllEvictLeases()
       if (!claimedPod && !claimedHoldPod && !reserveKey && (scheduleReq.standbyCandidates?.length ?? 0) > 0 && sched) {
+        releaseAllEvictLeases()
         const { standbyCandidates: _omitStandby, ...coldScheduleReq } = scheduleReq
         const refreshed = await sched.schedule(clusterKey, coldScheduleReq, { reserveLease: true })
         if (refreshed?.stale) {
@@ -2702,6 +2737,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
         } else if (refreshed) {
           finalDecision = refreshed
         }
+        for (const candName of finalDecision?.evictStandbyPods ?? []) activeEvictLeases.add(candName)
       }
 
       const preferredNodes = finalDecision?.preferredNodes ?? []
@@ -3021,6 +3057,46 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       const diskMountPath = diskMode === "ebs" ? "/sbx-disk" : "/sbx-disk-backing"
       const localityAffinity = buildLocalityNodeAffinity(preferredNodes)
 
+      // Control-plane preemption of unclaimed, unkeyed warm standby pods when no node fits without evicting.
+      const evictVictims =
+        !claimedPod &&
+        !claimedHoldPod &&
+        !reserveKey &&
+        k8s &&
+        targetNode &&
+        finalDecision?.topNode === targetNode &&
+        (finalDecision.evictStandbyPods?.length ?? 0) > 0
+          ? finalDecision.evictStandbyPods!
+          : []
+      if (evictVictims.length > 0 && k8s) {
+        const patchRolePath = `/metadata/labels/${ROLE.replaceAll("/", "~1")}`
+        await Promise.all(
+          evictVictims.map(async (candName) => {
+            try {
+              await k8s.patchJson("pod", candName, [
+                { op: "test", path: patchRolePath, value: "standby" },
+                { op: "replace", path: patchRolePath, value: "evicted" },
+              ])
+            } catch (cause) {
+              // 404/409/422 means the standby pod was concurrently claimed or deleted: never delete it.
+              if (cause instanceof KubeStatusError && cause.status === 404 && sched) {
+                void sched.removePod(clusterKey, candName).catch(() => undefined)
+              }
+              releaseEvictLease(candName)
+              return
+            }
+            try {
+              await k8s.deleteOne("pod", candName, { ignoreNotFound: true, wait: true, timeoutMs: 15_000 })
+              activeEvictLeases.delete(candName)
+              if (sched) void sched.removePod(clusterKey, candName).catch(() => undefined)
+            } catch {
+              void k8s.deleteOne("pod", candName, { ignoreNotFound: true, wait: false }).catch(() => undefined)
+              releaseEvictLease(candName)
+            }
+          }),
+        )
+      }
+
       // Cold-Agent single-POST path: 1 single POST /pods (0 per-sandbox ConfigMaps/Secrets/Services/NetPols/companions!).
       const canUseColdAgent =
         Boolean(k8s && !legacyDisk && useSharedSnapshotProxy && hasAgentGateway && sharedProxyInfo?.agentMasterKey) &&
@@ -3160,15 +3236,18 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           command: request.command,
         })
 
-        // C14 fix: reuse already-resolved nodeProxy, else quick 2s check or any ready cluster gateway (no 60s stall).
+        // C14 fix: reuse already-resolved nodeProxy, else quick 2s check when another gateway exists or 60s when scaling from 0 nodes.
+        const existingClusterGateway = sharedProxies.pickReadyNodeProxy(scheduledNode)
+        const nodeProxyWaitMs = existingClusterGateway ? 2_000 : 60_000
         const nodeProxyOnNode =
           registeredProxies?.nodeProxy ??
-          (await sharedProxies.lookupProxyForNode("node-proxy", scheduledNode, nodeProxyByNode, 2_000))
-        const fallbackProxy = nodeProxyOnNode ?? sharedProxies.pickReadyNodeProxy(scheduledNode)
+          (await sharedProxies.lookupProxyForNode("node-proxy", scheduledNode, nodeProxyByNode, nodeProxyWaitMs))
+        const fallbackProxy = nodeProxyOnNode ?? existingClusterGateway ?? sharedProxies.pickReadyNodeProxy(scheduledNode)
         const nodeInternalIp = nodeProxyOnNode
           ? (nodeProxyOnNode.nodeInternalIp ?? (await sharedProxies.resolveNodeInternalIp(scheduledNode)))
           : fallbackProxy?.nodeInternalIp
         const gatewayPodName = nodeProxyOnNode?.podName ?? fallbackProxy?.podName
+        const gatewayPodIp = nodeProxyOnNode?.podIp ?? fallbackProxy?.podIp
         const gatewayNamespace =
           nodeProxyOnNode?.namespace ?? fallbackProxy?.namespace ?? sharedProxyInfo?.systemNamespace ?? undefined
         const target: AgentTarget = {
@@ -3176,6 +3255,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
           podIp,
           podToken,
           ...(nodeInternalIp ? { nodeInternalIp } : {}),
+          ...(gatewayPodIp ? { gatewayPodIp } : {}),
           ...(gatewayPodName ? { gatewayPodName } : {}),
           ...(gatewayNamespace ? { gatewayNamespace } : {}),
         }
@@ -3463,6 +3543,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
       }
     } catch (cause) {
       releaseActiveStandbyLease()
+      releaseAllEvictLeases()
       if (sched) await sched.report(clusterKey, { podName: pod, releaseLease: true }).catch(() => undefined)
       if (claimedHoldPod && !claimedHoldDeleted) {
         await k8s?.deleteOne("pod", claimedHoldPod, { ignoreNotFound: true, wait: false }).catch(() => undefined)
@@ -4185,6 +4266,7 @@ export const createCluster = (config: NitroConfig, aws: AwsServices, images: Ima
     kubectl,
     apply,
     listPods,
+    listClusterNodesAndPods,
     listRunning,
     deletePodsByNames,
     deletePodsBySelector,

@@ -816,4 +816,92 @@ describe("ephemeralConnectTokens providers (such as Nitro)", () => {
     expect(secAlice).toEqual([personSecret("alice")])
     expect(secBob).toEqual([personSecret("bob")])
   })
+
+  test("beforeSleep stops forwarder/lender/token files when local, skips under served(), and connect() restarts unreachable forwarders", async () => {
+    const prevRepo = process.env.SBX_REPO
+    process.env.SBX_REPO = "off"
+    try {
+      const { spawn } = await import("node:child_process")
+    const { runWithServedContext } = await import("../src/core/served.ts")
+
+    // 1. Local beforeSleep kills stale forwarder/lender PIDs and removes pid/token files.
+    const fwdChild = spawn("sleep", ["30"])
+    const lendChild = spawn("sleep", ["30"])
+    try {
+      mkdirSync(join(sshDir(), "forward"), { recursive: true, mode: 0o700 })
+      mkdirSync(join(sshDir(), "lend"), { recursive: true, mode: 0o700 })
+      mkdirSync(join(sshDir(), "tokens"), { recursive: true, mode: 0o700 })
+      writeJson(paths.pidPath("sleepy"), { pid: fwdChild.pid })
+      writeJson(paths.lendPidPath("sleepy"), { pid: lendChild.pid })
+      writeJson(paths.tokenPath("sleepy"), { url: "https://x", token: "t", header: "h" })
+
+      const plugin = ssh({}, { startForwarder: () => {}, reachable: async () => true })
+      const reg = registry()
+      const ctx = context({ name: "sleepy", reg })
+
+      // Under served(), beforeSleep leaves client-local forwarders untouched.
+      await runWithServedContext({ served: true, user: "alice" }, () => plugin.beforeSleep!(ctx, instance()))
+      expect(existsSync(paths.pidPath("sleepy"))).toBe(true)
+      expect(existsSync(paths.tokenPath("sleepy"))).toBe(true)
+
+      // Outside served(), beforeSleep cleans everything up.
+      await plugin.beforeSleep!(ctx, instance())
+      expect(existsSync(paths.pidPath("sleepy"))).toBe(false)
+      expect(existsSync(paths.lendPidPath("sleepy"))).toBe(false)
+      expect(existsSync(paths.tokenPath("sleepy"))).toBe(false)
+      await Promise.all([
+        new Promise((res) => fwdChild.once("exit", res)),
+        new Promise((res) => lendChild.once("exit", res)),
+      ])
+    } finally {
+      try { fwdChild.kill("SIGKILL") } catch {}
+      try { lendChild.kill("SIGKILL") } catch {}
+    }
+
+    // 2. connect() keeps a reachable forwarder untouched, and immediately restarts an unreachable one.
+    const sleeperAlive = spawn("sleep", ["30"])
+    const sleeperDead = spawn("sleep", ["30"])
+    try {
+      const started: string[] = []
+      let probeAlive = true
+      const plugin2 = ssh(
+        {},
+        {
+          startForwarder: (_p, s) => void started.push(s),
+          reachable: async () => probeAlive,
+        },
+      )
+      const ctx2 = context({ name: "conn-test" })
+      mkdirSync(join(sshDir(), "forward"), { recursive: true, mode: 0o700 })
+      writeJson(paths.pidPath("conn-test"), { pid: sleeperAlive.pid })
+
+      // Reachable existing forwarder: kept as-is without spawning another.
+      await plugin2.ready!(ctx2, instance(), { pair: false, open: false })
+      expect(started).toEqual([])
+      expect(existsSync(paths.pidPath("conn-test"))).toBe(true)
+
+      // Unreachable existing forwarder (e.g. 10s backoff after quick restart): killed & restarted right away.
+      probeAlive = false
+      writeJson(paths.pidPath("conn-test"), { pid: sleeperDead.pid })
+      const exitP = new Promise<void>((res) => sleeperDead.once("exit", () => res()))
+      let calls = 0
+      const plugin3 = ssh(
+        {},
+        {
+          startForwarder: (_p, s) => void started.push(s),
+          reachable: async () => ++calls > 1,
+        },
+      )
+      await plugin3.ready!(ctx2, instance(), { pair: false, open: false })
+      await exitP
+      expect(started).toEqual(["conn-test"])
+    } finally {
+      try { sleeperAlive.kill("SIGKILL") } catch {}
+      try { sleeperDead.kill("SIGKILL") } catch {}
+    }
+    } finally {
+      if (prevRepo === undefined) delete process.env.SBX_REPO
+      else process.env.SBX_REPO = prevRepo
+    }
+  })
 })

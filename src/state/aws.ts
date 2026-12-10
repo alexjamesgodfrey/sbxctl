@@ -7,7 +7,7 @@
  *
  * On demand billing: a team's few dozen sandboxes cost nothing to speak of.
  */
-import { AwsExportError, exportAwsCredentials, invalidateAwsCredentials, signAwsRequest } from "../core/aws-sigv4.ts"
+import { AwsExportError, exportAwsCredentials, invalidateAwsCredentials, readAwsCaBundle, signAwsRequest } from "../core/aws-sigv4.ts"
 import type { RunResult } from "../core/host.ts"
 import type { StateProvider } from "../core/state-provider.ts"
 import { signIn as signInHelp } from "../secrets/aws.ts"
@@ -31,7 +31,7 @@ interface Credentials {
 /** Stand-ins for what it does on this machine and at AWS (tests). */
 export interface AwsStateOverrides {
   readonly run?: (command: string, args: ReadonlyArray<string>, options?: { timeoutMs?: number }) => Promise<RunResult>
-  readonly fetch?: (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{ status: number; text: () => Promise<string> }>
+  readonly fetch?: (url: string, init: { method: string; headers: Record<string, string>; body: string; tls?: { readonly ca?: string } }) => Promise<{ status: number; text: () => Promise<string> }>
   readonly now?: () => Date
 }
 
@@ -101,9 +101,15 @@ export const awsState = (options: AwsStateOptions = {}, overrides: AwsStateOverr
       body: payload,
       now: now(),
     })
+    const ca = readAwsCaBundle()
     let response: { status: number; text: () => Promise<string> }
     try {
-      response = await send(`https://${host}/`, { method: "POST", headers, body: payload })
+      response = await send(`https://${host}/`, {
+        method: "POST",
+        headers,
+        body: payload,
+        ...(ca ? { tls: { ca } } : {}),
+      })
     } catch (cause) {
       throw new Error(`could not reach DynamoDB in ${region} (${cause instanceof Error ? cause.message : String(cause)})`)
     }

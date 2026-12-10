@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { GuestContribution, Instance, SandboxContext, SandboxPlugin } from "../src/core/plugin.ts"
+import { STATE_DIR } from "../src/core/host.ts"
 import { buildT3ImageStep, DEFAULT_RELEASE_BASE_URL, t3 } from "../src/plugins/t3/index.ts"
 
 const guest = (plugin: SandboxPlugin) => plugin.guest!({ registry: { agents: [], sessionSources: [], mcpServers: [], lends: [], forwards: [], clientPorts: [], edge: { domains: [], hosts: [], secrets: [] } }, sandbox: { name: "api" } } as never) as GuestContribution
@@ -261,5 +262,41 @@ describe("[t3] app = false", () => {
     const rFile = spawnSync("bash", ["-c", `unset T3CODE_RELAY_URL SBX_STREAM_FD\nexport SBX_T3_WANT_PAIR=1\nlog_off=1\n${relocated}`], { encoding: "utf8" })
     expect(rFile.status).toBe(0)
     expect(readFileSync(pairPath, "utf8").trim()).toBe("https://t3.example/pair#tok=abc")
+  })
+
+  test("beforeSleep archives t3 thread transcripts with bounded concurrency (max 4 in-flight)", async () => {
+    const plugin = t3({ version: "0.1.20" }, { desktopVersion: () => "0.1.20" })
+    const threads = Array.from({ length: 8 }, (_, i) => ({ threadId: `th-${i}` }))
+    const sandboxName = `before-sleep-conc-${process.pid}`
+    const archiveDir = join(STATE_DIR, "archive", sandboxName)
+    let inFlight = 0
+    let maxInFlight = 0
+    const inst: Instance = {
+      id: "sb-sleep",
+      exec: async (command: string) => {
+        if (command.startsWith("t3 thread list ")) {
+          return { code: 0, stdout: JSON.stringify(threads), stderr: "" }
+        }
+        inFlight += 1
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        await new Promise((r) => setTimeout(r, 15))
+        inFlight -= 1
+        const match = /t3 thread show '([^']+)'/.exec(command)
+        return { code: 0, stdout: `transcript:${match?.[1] ?? "unknown"}`, stderr: "" }
+      },
+      tunnelUrl: async () => "",
+      connectToken: async () => ({ url: "", token: "" }),
+      sidecarExec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    }
+    try {
+      await plugin.beforeSleep!({ ...ctx, sandbox: { ...ctx.sandbox, name: sandboxName } } as unknown as SandboxContext, inst)
+      expect(maxInFlight).toBe(4)
+      expect(JSON.parse(readFileSync(join(archiveDir, "threads.json"), "utf8"))).toHaveLength(8)
+      for (const th of threads) {
+        expect(readFileSync(join(archiveDir, `${th.threadId}.txt`), "utf8")).toBe(`transcript:${th.threadId}`)
+      }
+    } finally {
+      rmSync(archiveDir, { recursive: true, force: true })
+    }
   })
 })

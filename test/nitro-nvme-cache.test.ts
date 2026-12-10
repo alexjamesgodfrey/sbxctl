@@ -1229,6 +1229,77 @@ describe("PR 7 Track 1: launch.sh peerUrl pull-through integration", () => {
     expect(bcBlock).not.toContain("terminationGracePeriodSeconds: 5")
   })
 
+  test("infra/nitro/alchemy.run.ts validates SBX_NODE_INSTANCE_TYPE / SBX_WARM_NODE_INSTANCE_TYPE and pins NodePool requirements without unpinned gp3 fallback", () => {
+    const infra = readFileSync(join(REPO_ROOT, "infra", "nitro", "alchemy.run.ts"), "utf8")
+    expect(infra).toContain('Config.String("SBX_NODE_INSTANCE_TYPE").pipe(Config.withDefault(""))')
+    expect(infra).toContain('Config.String("SBX_WARM_NODE_INSTANCE_TYPE").pipe(Config.withDefault(""))')
+    expect(infra).toContain('const useGp3Fallback = nodeStorage === "auto" && nodeInstanceTypes.length === 0')
+
+    const start = infra.indexOf("const INSTANCE_TYPE_RE =")
+    const end = infra.indexOf("/** Nitro Sandboxes need Kubernetes 1.36 or later. */", start)
+    expect(start).toBeGreaterThan(-1)
+    expect(end).toBeGreaterThan(start)
+
+    const tsBlock = infra.slice(start, end)
+    const jsBlock = new Bun.Transpiler({ loader: "ts" }).transformSync(tsBlock)
+    const { parseNodeInstanceTypes, buildNodePoolRequirements } = new Function(
+      `${jsBlock}\nreturn { parseNodeInstanceTypes, buildNodePoolRequirements };`,
+    )() as {
+      parseNodeInstanceTypes: (raw: string, envName: string) => string[]
+      buildNodePoolRequirements: (opts: {
+        readonly zone: string
+        readonly cpus?: string
+        readonly nvme?: boolean
+        readonly instanceTypes?: readonly string[]
+      }) => Array<{ key: string; operator: string; values: string[] }>
+    }
+
+    expect(parseNodeInstanceTypes("", "SBX_NODE_INSTANCE_TYPE")).toEqual([])
+    expect(parseNodeInstanceTypes("   ", "SBX_NODE_INSTANCE_TYPE")).toEqual([])
+    expect(parseNodeInstanceTypes(" m8gd.16xlarge, m8gd.12xlarge , m8gd.16xlarge ", "SBX_NODE_INSTANCE_TYPE")).toEqual([
+      "m8gd.16xlarge",
+      "m8gd.12xlarge",
+    ])
+    for (const bad of [",", "m8gd", "M8GD.16xlarge", "m8gd 16xlarge"]) {
+      expect(() => parseNodeInstanceTypes(bad, "SBX_WARM_NODE_INSTANCE_TYPE")).toThrow("SBX_WARM_NODE_INSTANCE_TYPE")
+    }
+
+    const unpinnedWarm = buildNodePoolRequirements({ zone: "us-west-2a", cpus: "16", nvme: false })
+    expect(unpinnedWarm.find((r) => r.key === "node.kubernetes.io/instance-type")).toBeUndefined()
+    expect(unpinnedWarm.find((r) => r.key === "eks.amazonaws.com/instance-local-nvme")).toBeUndefined()
+    expect(unpinnedWarm.find((r) => r.key === "eks.amazonaws.com/instance-category")?.values).toEqual(["m"])
+    expect(unpinnedWarm.find((r) => r.key === "eks.amazonaws.com/instance-generation")?.values).toEqual(["6"])
+    expect(unpinnedWarm.find((r) => r.key === "eks.amazonaws.com/instance-cpu")?.values).toEqual(["16"])
+
+    const pinnedWarm = buildNodePoolRequirements({
+      zone: "us-west-2a",
+      cpus: "16",
+      nvme: false,
+      instanceTypes: ["m8gd.16xlarge"],
+    })
+    expect(pinnedWarm.find((r) => r.key === "node.kubernetes.io/instance-type")).toEqual({
+      key: "node.kubernetes.io/instance-type",
+      operator: "In",
+      values: ["m8gd.16xlarge"],
+    })
+    expect(pinnedWarm.find((r) => r.key === "eks.amazonaws.com/instance-category")).toBeUndefined()
+    expect(pinnedWarm.find((r) => r.key === "eks.amazonaws.com/instance-generation")).toBeUndefined()
+    expect(pinnedWarm.find((r) => r.key === "eks.amazonaws.com/instance-cpu")).toBeUndefined()
+    expect(pinnedWarm.find((r) => r.key === "eks.amazonaws.com/instance-local-nvme")).toBeUndefined()
+
+    const pinnedNvme = buildNodePoolRequirements({
+      zone: "us-west-2a",
+      nvme: true,
+      instanceTypes: ["m8gd.16xlarge"],
+    })
+    expect(pinnedNvme.find((r) => r.key === "node.kubernetes.io/instance-type")?.values).toEqual(["m8gd.16xlarge"])
+    expect(pinnedNvme.find((r) => r.key === "eks.amazonaws.com/instance-local-nvme")).toEqual({
+      key: "eks.amazonaws.com/instance-local-nvme",
+      operator: "Gt",
+      values: ["0"],
+    })
+  })
+
   test.if(hasPython && hasCurl && hasJq)(
     "end-to-end cross-track integration: cluster.ts signed direct-restore peerUrl -> launch.sh -> Node B blob-cache pulls from Node A (0 S3 hits) + prewarmSnapshotBlobs(pin:true) via portForward -> real /stats pinned + launch.sh --snapshot -> snapshot-daemon -> cluster.stopAndSnapshot immediate scheduler report",
     async () => {

@@ -135,6 +135,19 @@ export const isPreemptibleReservation = (pod: KubeObject, reservePriorityClass?:
   )
 }
 
+/**
+ * Unclaimed, unkeyed `role=standby` pods (`sbx reserve --warm`) that may be reclaimed by the
+ * control plane to free node capacity for a cold sandbox while keeping live sandboxes non-preemptible.
+ */
+export const isReclaimableStandby = (pod: KubeObject, app?: string): boolean => {
+  if (pod.metadata?.deletionTimestamp || isTerminalPod(pod)) return false
+  const labels = (pod.metadata?.labels ?? {}) as Record<string, unknown>
+  if (labels["sbxctl.dev/role"] !== "standby") return false
+  if (labels[RESERVATION_KEY]) return false
+  if (app && labels["sbxctl.dev/app"] !== app) return false
+  return true
+}
+
 const isTerminalPod = (pod: KubeObject): boolean => {
   const phase = pod.status?.phase
   return phase === "Succeeded" || phase === "Failed"
@@ -268,6 +281,8 @@ export interface NodeHistoryState {
   readonly images?: ReadonlyMap<string, ReadonlySet<string>>
   readonly blobs?: ReadonlyMap<string, ReadonlySet<string>>
   readonly leases?: ReadonlyArray<InFlightLease>
+  readonly leasedStandbyNames?: ReadonlySet<string>
+  readonly evictingStandbyNames?: ReadonlySet<string>
 }
 
 export interface StandbyCandidate {
@@ -278,12 +293,14 @@ export interface StandbyCandidate {
 
 export interface ScheduleRequest {
   readonly podName: string
+  readonly app?: string
   readonly arch: string
   readonly cpuMilli: number
   readonly memoryMiB: number
   readonly image: string
   readonly baseSnapshotKey?: string
   readonly overlayKey?: string
+  readonly reserveKey?: string
   readonly reservePriorityClass?: string
   readonly standbyCandidates?: ReadonlyArray<StandbyCandidate>
   readonly holdCandidates?: ReadonlyArray<StandbyCandidate>
@@ -299,6 +316,20 @@ export interface RankedNode {
   readonly freeCpuMilli: number
   readonly freeMemoryMiB: number
   readonly freePods: number
+  readonly evictStandbyPods?: ReadonlyArray<string>
+}
+
+export interface NodeHeadroom {
+  readonly nodeName: string
+  readonly freeCpuMilli: number
+  readonly freeMemoryMiB: number
+  readonly freePods: number
+  readonly slots: number
+}
+
+export interface ExistingNodeHeadroom {
+  readonly totalSlots: number
+  readonly nodes: ReadonlyArray<NodeHeadroom>
 }
 
 const weightFor = (tier: 1 | 2 | 3, index: number): number =>
@@ -366,7 +397,14 @@ export const rankNodes = (
 
     const podsOnNode = byNode.get(nodeName) ?? []
     for (const pod of podsOnNode) {
-      if (isTerminalPod(pod) || isPreemptibleReservation(pod, request.reservePriorityClass)) continue
+      const podName = typeof pod.metadata?.name === "string" ? pod.metadata.name : ""
+      if (
+        isTerminalPod(pod) ||
+        isPreemptibleReservation(pod, request.reservePriorityClass) ||
+        (podName && state?.evictingStandbyNames?.has(podName))
+      ) {
+        continue
+      }
       const req = podRequests(pod)
       freeCpuMilli -= req.cpuMilli
       freeMemoryMiB -= req.memoryMiB
@@ -377,16 +415,64 @@ export const rankNodes = (
       freeMemoryMiB -= lease.memoryMiB
       freePods -= 1
     }
-    if (freeCpuMilli < request.cpuMilli || freeMemoryMiB < request.memoryMiB || freePods < 1) continue
+    let evictStandbyPods: string[] | undefined
+    if (freeCpuMilli < request.cpuMilli || freeMemoryMiB < request.memoryMiB || freePods < 1) {
+      if (request.reserveKey) continue
+      const parseTs = (raw: unknown): number => {
+        if (typeof raw !== "string" || !raw.trim()) return Number.POSITIVE_INFINITY
+        const ms = Date.parse(raw)
+        return Number.isNaN(ms) ? Number.POSITIVE_INFINITY : ms
+      }
+      const reclaimable = podsOnNode
+        .filter((p) => {
+          if (!isReclaimableStandby(p, request.app)) return false
+          const pName = typeof p.metadata?.name === "string" ? p.metadata.name : ""
+          return Boolean(pName) && !state?.leasedStandbyNames?.has(pName)
+        })
+        .sort((a, b) => {
+          const ea = parseTs(a.metadata?.annotations?.["sbxctl.dev/expires"])
+          const eb = parseTs(b.metadata?.annotations?.["sbxctl.dev/expires"])
+          if (ea !== eb) return ea - eb
+          const ca = parseTs(a.metadata?.creationTimestamp)
+          const cb = parseTs(b.metadata?.creationTimestamp)
+          if (ca !== cb) return ca - cb
+          return String(a.metadata?.name ?? "").localeCompare(String(b.metadata?.name ?? ""))
+        })
+      const victims: string[] = []
+      for (const victim of reclaimable) {
+        const req = podRequests(victim)
+        freeCpuMilli += req.cpuMilli
+        freeMemoryMiB += req.memoryMiB
+        freePods += 1
+        victims.push(String(victim.metadata?.name ?? ""))
+        if (freeCpuMilli >= request.cpuMilli && freeMemoryMiB >= request.memoryMiB && freePods >= 1) break
+      }
+      if (freeCpuMilli < request.cpuMilli || freeMemoryMiB < request.memoryMiB || freePods < 1) continue
+      evictStandbyPods = victims
+    }
 
     const { tier, hasImage, hasOverlay, hasBaseBlob } = nodeLocalityScore(node, podsOnNode, request, state, nodeName)
-    candidates.push({ nodeName, tier, hasImage, hasOverlay, hasBaseBlob, freeCpuMilli, freeMemoryMiB, freePods })
+    candidates.push({
+      nodeName,
+      tier,
+      hasImage,
+      hasOverlay,
+      hasBaseBlob,
+      freeCpuMilli,
+      freeMemoryMiB,
+      freePods,
+      ...(evictStandbyPods?.length ? { evictStandbyPods } : {}),
+    })
   }
 
   candidates.sort((a, b) => {
     if (b.tier !== a.tier) return b.tier - a.tier
     if (b.hasBaseBlob !== a.hasBaseBlob) return Number(b.hasBaseBlob) - Number(a.hasBaseBlob)
     if (b.hasOverlay !== a.hasOverlay) return Number(b.hasOverlay) - Number(a.hasOverlay)
+    // Prefer direct-fit nodes over nodes requiring control-plane standby eviction.
+    const ea = a.evictStandbyPods?.length ?? 0
+    const eb = b.evictStandbyPods?.length ?? 0
+    if (ea !== eb) return ea - eb
     // Bin-pack warmer fitting nodes so emptier nodes remain consolidatable by Karpenter.
     if (a.freeCpuMilli !== b.freeCpuMilli) return a.freeCpuMilli - b.freeCpuMilli
     if (a.freeMemoryMiB !== b.freeMemoryMiB) return a.freeMemoryMiB - b.freeMemoryMiB
@@ -394,6 +480,54 @@ export const rankNodes = (
   })
 
   return candidates.slice(0, MAX_AFFINITY_TERMS).map((c, idx) => ({ ...c, weight: weightFor(c.tier, idx) }))
+}
+
+/** Measure how many additional slots of size `(cpuMilli, memoryMiB)` fit on existing Ready nodes without scaling out. */
+export const existingNodesHeadroom = (
+  nodes: ReadonlyArray<KubeObject>,
+  pods: ReadonlyArray<KubeObject>,
+  request: { readonly arch: string; readonly cpuMilli: number; readonly memoryMiB: number },
+  state?: Pick<NodeHistoryState, "leases">,
+): ExistingNodeHeadroom => {
+  const { byNode, scheduledNames } = groupPodsByNode(pods)
+  const leasesByNode = new Map<string, InFlightLease[]>()
+  for (const lease of state?.leases ?? []) {
+    if (scheduledNames.has(lease.podName)) continue
+    const list = leasesByNode.get(lease.nodeName)
+    if (list) list.push(lease)
+    else leasesByNode.set(lease.nodeName, [lease])
+  }
+
+  const perNode: NodeHeadroom[] = []
+  let totalSlots = 0
+  for (const node of nodes) {
+    const nodeName = typeof node.metadata?.name === "string" ? node.metadata.name : ""
+    if (!nodeName || !isNodeSchedulable(node, request.arch)) continue
+    const alloc = node.status?.allocatable ?? node.status?.capacity ?? {}
+    let freeCpuMilli = parseCpuMilli(alloc.cpu)
+    let freeMemoryMiB = parseMemoryMiB(alloc.memory)
+    let freePods = parsePodsCount(alloc.pods)
+    for (const pod of byNode.get(nodeName) ?? []) {
+      if (isTerminalPod(pod)) continue
+      const req = podRequests(pod)
+      freeCpuMilli -= req.cpuMilli
+      freeMemoryMiB -= req.memoryMiB
+      freePods -= 1
+    }
+    for (const lease of leasesByNode.get(nodeName) ?? []) {
+      freeCpuMilli -= lease.cpuMilli
+      freeMemoryMiB -= lease.memoryMiB
+      freePods -= 1
+    }
+    const slots =
+      request.cpuMilli > 0 && request.memoryMiB > 0
+        ? Math.max(0, Math.min(Math.floor(freeCpuMilli / request.cpuMilli), Math.floor(freeMemoryMiB / request.memoryMiB), freePods))
+        : 0
+    totalSlots += slots
+    perNode.push({ nodeName, freeCpuMilli, freeMemoryMiB, freePods, slots })
+  }
+  perNode.sort((a, b) => (b.slots !== a.slots ? b.slots - a.slots : a.nodeName.localeCompare(b.nodeName)))
+  return { totalSlots, nodes: perNode }
 }
 
 export interface RankStandbyOptions {
@@ -535,6 +669,22 @@ export const buildLocalityNodeAffinity = (
               matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: [p.nodeName] }],
             },
           })),
+        },
+      }
+    : undefined
+
+/** Build hard Kubernetes `nodeAffinity` pinning pods strictly to existing `nodeNames` (prevents Karpenter scale-out). */
+export const buildRequiredNodeAffinity = (nodeNames: ReadonlyArray<string>): KubeObject | undefined =>
+  nodeNames.length
+    ? {
+        nodeAffinity: {
+          requiredDuringSchedulingIgnoredDuringExecution: {
+            nodeSelectorTerms: [
+              {
+                matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: [...nodeNames] }],
+              },
+            ],
+          },
         },
       }
     : undefined
@@ -786,6 +936,7 @@ export interface ScheduleDecision {
   readonly standbyOrder: ReadonlyArray<string>
   readonly leasedStandby?: string
   readonly holdOrder?: ReadonlyArray<string>
+  readonly evictStandbyPods?: ReadonlyArray<string>
 }
 
 export interface PlanCreateResult extends ScheduleDecision {
@@ -919,6 +1070,7 @@ interface PodWaiter {
 interface StandbyLeaseEntry {
   readonly expiresAtMs: number
   readonly owner?: string
+  readonly purpose?: "claim" | "evict"
 }
 
 interface DeletedTombstone {
@@ -1176,11 +1328,32 @@ export class NitroSchedulerRegistry {
     return new Set(entry.standbyLeases.keys())
   }
 
+  private activeEvictingStandbyNames(entry: ClusterEntry, nowMs: number): Set<string> {
+    this.pruneExpiredStandbyLeases(entry, nowMs)
+    const out = new Set<string>()
+    for (const [podName, lease] of entry.standbyLeases) {
+      if (lease.purpose === "evict") out.add(podName)
+    }
+    return out
+  }
+
+  private releaseOwnedEvictLeases(entry: ClusterEntry, owner: string): void {
+    for (const [podName, lease] of entry.standbyLeases) {
+      if (lease.purpose === "evict" && lease.owner === owner) entry.standbyLeases.delete(podName)
+    }
+  }
+
   private pruneStaleStandbyLeasesForEntry(entry: ClusterEntry, nowMs: number) {
     this.pruneExpiredStandbyLeases(entry, nowMs)
-    for (const podName of [...entry.standbyLeases.keys()]) {
+    for (const [podName, lease] of [...entry.standbyLeases.entries()]) {
       const pod = entry.podsByName.get(podName)
-      if (!pod || !isStandbyRole(pod)) entry.standbyLeases.delete(podName)
+      const keepEvicting =
+        lease.purpose === "evict" &&
+        pod &&
+        !pod.metadata?.deletionTimestamp &&
+        !isTerminalPod(pod) &&
+        pod.metadata?.labels?.["sbxctl.dev/role"] === "evicted"
+      if (!pod || (!isStandbyRole(pod) && !keepEvicting)) entry.standbyLeases.delete(podName)
     }
   }
 
@@ -1269,8 +1442,15 @@ export class NitroSchedulerRegistry {
     return this.clusters.get(clusterKey)?.podsByName.get(podName)
   }
 
-  /** Reserve an in-flight warm-standby claim lease scoped to `(clusterKey, podName)`. */
-  reserveStandbyLease(clusterKey: string, podName: string, owner?: string, ttlMs = this.standbyLeaseTtlMs, nowMs = Date.now()): boolean {
+  /** Reserve an in-flight warm-standby claim or eviction lease scoped to `(clusterKey, podName)`. */
+  reserveStandbyLease(
+    clusterKey: string,
+    podName: string,
+    owner?: string,
+    ttlMs = this.standbyLeaseTtlMs,
+    nowMs = Date.now(),
+    purpose: "claim" | "evict" = "claim",
+  ): boolean {
     if (!clusterKey || !podName) return false
     const entry = this.entry(clusterKey)
     this.pruneExpiredStandbyLeases(entry, nowMs)
@@ -1278,7 +1458,7 @@ export class NitroSchedulerRegistry {
     if (existing && (owner === undefined || existing.owner === undefined || existing.owner !== owner)) {
       return false
     }
-    entry.standbyLeases.set(podName, { expiresAtMs: nowMs + ttlMs, ...(owner !== undefined ? { owner } : {}) })
+    entry.standbyLeases.set(podName, { expiresAtMs: nowMs + ttlMs, ...(owner !== undefined ? { owner } : {}), purpose })
     return true
   }
 
@@ -1990,7 +2170,13 @@ export class NitroSchedulerRegistry {
     entry.podsByName.set(name, proj)
     this.rememberNodeFromPod(entry, proj)
     if (proj.spec?.nodeName) entry.leases.delete(name)
-    if (!isStandbyRole(proj)) entry.standbyLeases.delete(name)
+    const standbyLease = entry.standbyLeases.get(name)
+    const keepEvicting =
+      standbyLease?.purpose === "evict" &&
+      !proj.metadata?.deletionTimestamp &&
+      !isTerminalPod(proj) &&
+      proj.metadata?.labels?.["sbxctl.dev/role"] === "evicted"
+    if (!isStandbyRole(proj) && !keepEvicting) entry.standbyLeases.delete(name)
     this.trackProxyPod(entry, proj)
     if (isTerminalPod(proj) && (!existing || !isTerminalPod(existing))) {
       this.emitPodRemoved(entry, name, proj)
@@ -2053,10 +2239,17 @@ export class NitroSchedulerRegistry {
     const entry = this.entry(clusterKey)
     this.pruneExpiredLeases(entry, nowMs)
     const leasedStandby = this.activeLeasedStandbyNames(entry, nowMs)
+    const evictingStandby = this.activeEvictingStandbyNames(entry, nowMs)
     const nodes = [...entry.nodesByName.values()]
     const pods = [...entry.podsByName.values()]
     const grouped = groupPodsByNode(pods)
-    const state: NodeHistoryState = { images: entry.nodeImages, blobs: entry.nodeBlobs, leases: [...entry.leases.values()] }
+    const state: NodeHistoryState = {
+      images: entry.nodeImages,
+      blobs: entry.nodeBlobs,
+      leases: [...entry.leases.values()],
+      leasedStandbyNames: leasedStandby,
+      evictingStandbyNames: evictingStandby,
+    }
     const ranked = rankNodes(nodes, pods, request, state, grouped)
     const shouldReserveStandby = options.reserveStandbyLease ?? options.reserveLease !== false
     const rrOffset = shouldReserveStandby && request.standbyCandidates?.length ? entry.standbyCursor++ : 0
@@ -2080,6 +2273,7 @@ export class NitroSchedulerRegistry {
     }
 
     const topNode = ranked[0]?.nodeName
+    const evictStandbyPods = ranked[0]?.evictStandbyPods
     if (topNode && options.reserveLease !== false) {
       entry.leases.set(request.podName, {
         podName: request.podName,
@@ -2088,6 +2282,9 @@ export class NitroSchedulerRegistry {
         memoryMiB: request.memoryMiB,
         expiresAtMs: nowMs + this.leaseTtlMs,
       })
+      for (const victimName of evictStandbyPods ?? []) {
+        this.reserveStandbyLease(clusterKey, victimName, request.podName, this.standbyLeaseTtlMs, nowMs, "evict")
+      }
     }
 
     return {
@@ -2097,6 +2294,7 @@ export class NitroSchedulerRegistry {
       standbyOrder: standby.map((s) => s.name),
       ...(leasedStandbyName ? { leasedStandby: leasedStandbyName } : {}),
       ...(holds.length ? { holdOrder: holds.map((h) => h.name) } : {}),
+      ...(evictStandbyPods?.length ? { evictStandbyPods } : {}),
     }
   }
 
@@ -2156,18 +2354,20 @@ export class NitroSchedulerRegistry {
       clusterKey,
       {
         podName: request.podName,
+        app: request.app,
         arch: request.arch,
         cpuMilli: Math.round(request.cpu * 1000),
         memoryMiB: request.memoryMiB,
         image: request.image,
         ...(request.baseSnapshotKey ? { baseSnapshotKey: request.baseSnapshotKey } : {}),
         ...(request.overlayKey ? { overlayKey: request.overlayKey } : {}),
+        ...(request.reserveKey ? { reserveKey: request.reserveKey } : {}),
         ...(request.reservePriorityClass ? { reservePriorityClass: request.reservePriorityClass } : {}),
         ...(readyStandby.length ? { standbyCandidates: readyStandby } : {}),
         ...(readyHolds.length ? { holdCandidates: readyHolds } : {}),
       },
       {
-        reserveLease: options.reserveLease ?? (!request.reserveKey && readyStandby.length === 0),
+        reserveLease: options.reserveLease ?? (!request.reserveKey && readyStandby.length === 0 && activeExistingPods.length === 0),
         reserveStandbyLease: options.reserveLease !== false && activeExistingPods.length === 0,
         nowMs,
       },
@@ -2196,7 +2396,10 @@ export class NitroSchedulerRegistry {
     },
   ): void {
     const entry = this.entry(clusterKey)
-    if (data.podName && data.releaseLease !== false) entry.leases.delete(data.podName)
+    if (data.podName && data.releaseLease !== false) {
+      entry.leases.delete(data.podName)
+      this.releaseOwnedEvictLeases(entry, data.podName)
+    }
     if (data.pod) this.upsertPod(clusterKey, data.pod)
     if (data.nodeName) {
       if (data.image) {
@@ -2220,6 +2423,7 @@ export class NitroSchedulerRegistry {
     const entry = this.clusters.get(clusterKey)
     if (!entry) return
     if (podName) {
+      this.releaseOwnedEvictLeases(entry, podName)
       this.removePod(clusterKey, podName, true)
       return
     }

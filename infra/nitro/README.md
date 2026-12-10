@@ -39,6 +39,8 @@ added to `AWS.state({ name: "sbx" })` (`bun alchemy state migrate --stack sbx-ni
 | `SBX_CLUSTER` | `sbx` | `[nitro] cluster` |
 | `SBX_WARM_NODES` | `1` | Sandbox nodes that stay up when no sandbox runs, so that `sbx up` never waits for one. `0`: none |
 | `SBX_WARM_NODE_CPU` | `16` | The vCPUs of such a node. A default sandbox reserves 4, so three fit on 16 |
+| `SBX_NODE_INSTANCE_TYPE` | none | Optional comma-separated Graviton (`arm64`) EC2 instance type(s) to pin sandbox `NodePool`s to (e.g. `m8gd.16xlarge`). Applies to both scale-out and warm pools (unless `SBX_WARM_NODE_INSTANCE_TYPE` overrides warm), overrides `SBX_WARM_NODE_CPU`, and omits the unpinned `gp3` fallback pool under `SBX_NODE_STORAGE=auto` |
+| `SBX_WARM_NODE_INSTANCE_TYPE` | `SBX_NODE_INSTANCE_TYPE` | Optional comma-separated Graviton (`arm64`) EC2 instance type(s) specifically for the warm `NodePool` (`<prefix>-warm`), overriding `SBX_WARM_NODE_CPU` without pinning scale-out pools |
 | `SBX_SNAPSHOT_BUCKET` | `<prefix>-snapshots-<account>-<region>` | `[nitro] snapshot_bucket`: private S3 bucket for sleeping sandboxes' snapshots |
 | `SBX_NODE_DISK_GB` | `300` | Node ephemeral disk size (GiB) on the custom EKS Auto Mode `NodeClass` (minimum 80) |
 | `SBX_NODE_DISK_THROUGHPUT` | `500` | Node `gp3` ephemeral disk throughput (MiB/s) |

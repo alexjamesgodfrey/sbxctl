@@ -46,11 +46,49 @@ export const rfc3986 = (value: string): string =>
 /** Standard AWS endpoint DNS suffix for a region. */
 export const awsEndpointDomain = (region: string): string => (region.startsWith("cn-") ? "amazonaws.com.cn" : "amazonaws.com")
 
+const fileStamp = (filePath: string): string => {
+  try {
+    const st = statSync(filePath)
+    return `${st.mtimeMs}:${st.size}`
+  } catch {
+    return "none"
+  }
+}
+
+let caBundleCache: { readonly path: string; readonly stamp: string; readonly pem?: string } | undefined
+
 /**
- * Whether direct AWS HTTPS calls are safe to use in this process. Custom endpoint overrides or
- * custom CA bundles stay on the `aws` CLI so we never bypass an operator's proxy or endpoint.
+ * Read and validate the PEM bundle referenced by `AWS_CA_BUNDLE`, cached by resolved path and file
+ * stamp so repeated SigV4 HTTPS calls reuse the parsed string while honoring env/file changes.
  */
-export const canUseDirectAwsHttp = (): boolean => !process.env.AWS_ENDPOINT_URL && !process.env.AWS_CA_BUNDLE
+export const readAwsCaBundle = (): string | undefined => {
+  const raw = process.env.AWS_CA_BUNDLE?.trim()
+  if (!raw) return undefined
+  const path = expandHome(raw)
+  const stamp = fileStamp(path)
+  if (stamp === "none") return undefined
+  if (caBundleCache && caBundleCache.path === path && caBundleCache.stamp === stamp) return caBundleCache.pem
+  let pem: string | undefined
+  try {
+    const content = readFileSync(path, "utf8")
+    if (content.includes("BEGIN CERTIFICATE")) pem = content
+  } catch {
+    pem = undefined
+  }
+  caBundleCache = { path, stamp, pem }
+  return pem
+}
+
+/**
+ * Whether direct AWS HTTPS calls are safe to use in this process. Custom endpoint overrides stay
+ * on the `aws` CLI; `AWS_CA_BUNDLE` is forwarded via `tls.ca` when readable PEM, or falls back
+ * to the `aws` CLI if missing/unreadable/invalid.
+ */
+export const canUseDirectAwsHttp = (): boolean => {
+  if (process.env.AWS_ENDPOINT_URL) return false
+  if (process.env.AWS_CA_BUNDLE?.trim() && !readAwsCaBundle()) return false
+  return true
+}
 
 const signingKey = (secretAccessKey: string, day: string, region: string, service: string): Buffer =>
   hmac(hmac(hmac(hmac(`AWS4${secretAccessKey}`, day), region), service), "aws4_request")
@@ -273,6 +311,99 @@ export const fetchImdsCredentials = async (
   }
 }
 
+const ALLOWED_CONTAINER_CRED_HOSTS = new Set([
+  "127.0.0.1",
+  "localhost",
+  "::1",
+  "[::1]",
+  "169.254.170.2",
+  "169.254.170.23",
+  "fd00:ec2::23",
+  "[fd00:ec2::23]",
+])
+
+/**
+ * Fetch temporary IAM role credentials directly from ECS/EKS Pod Identity container credential
+ * endpoints (`AWS_CONTAINER_CREDENTIALS_FULL_URI` or `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`),
+ * avoiding spawning the Python `aws` CLI inside EKS pods.
+ */
+export const fetchContainerCredentials = async (
+  options: {
+    readonly fullUri?: string
+    readonly relativeUri?: string
+    readonly authTokenFile?: string
+    readonly authToken?: string
+    readonly fetchFn?: typeof fetch
+    readonly timeoutMs?: number
+  } = {},
+): Promise<AwsCredentials | null> => {
+  const relUri = options.relativeUri?.trim() || (!options.fullUri ? process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI?.trim() : undefined)
+  const fullUri = options.fullUri?.trim() || (!relUri ? process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI?.trim() : undefined)
+  let targetUrl: string | undefined
+  if (relUri) {
+    if (!relUri.startsWith("/")) return null
+    targetUrl = `http://169.254.170.2${relUri}`
+  } else if (fullUri) {
+    let parsed: URL
+    try {
+      parsed = new URL(fullUri)
+    } catch {
+      return null
+    }
+    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && ALLOWED_CONTAINER_CRED_HOSTS.has(parsed.hostname))) {
+      return null
+    }
+    targetUrl = fullUri
+  } else {
+    return null
+  }
+
+  let authHeader: string | undefined
+  const tokenFile = options.authTokenFile?.trim() ?? process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE?.trim()
+  if (tokenFile) {
+    try {
+      const content = readFileSync(tokenFile, "utf8").trim()
+      if (!content) return null
+      authHeader = content
+    } catch {
+      return null
+    }
+  } else {
+    const inlineToken = (options.authToken ?? process.env.AWS_CONTAINER_AUTHORIZATION_TOKEN)?.trim()
+    if (inlineToken) authHeader = inlineToken
+  }
+
+  const get = options.fetchFn ?? fetch
+  try {
+    const res = await get(targetUrl, {
+      method: "GET",
+      headers: {
+        accept: "application/json",
+        ...(authHeader ? { Authorization: authHeader } : {}),
+      },
+      signal: AbortSignal.timeout(options.timeoutMs ?? 2_000),
+    })
+    if (!res.ok) return null
+    const raw = (await res.json()) as {
+      AccessKeyId?: string
+      SecretAccessKey?: string
+      Token?: string
+      SessionToken?: string
+      Expiration?: string
+    }
+    if (!raw?.AccessKeyId || !raw?.SecretAccessKey) return null
+    const sessionToken = raw.Token ?? raw.SessionToken
+    return {
+      AccessKeyId: raw.AccessKeyId,
+      SecretAccessKey: raw.SecretAccessKey,
+      ...(sessionToken ? { SessionToken: sessionToken } : {}),
+      ...(raw.Expiration ? { Expiration: raw.Expiration } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
 const hasSharedCredentialsFile = (): boolean => fileStamp(expandHome(process.env.AWS_SHARED_CREDENTIALS_FILE ?? "~/.aws/credentials")) !== "none"
 
 /** Whether `~/.aws/config` configures a credential source (SSO, AssumeRole, process, web identity, etc.). */
@@ -313,15 +444,6 @@ export const writeDiskCache = (filePath: string, value: unknown): void => {
   }
 }
 
-const fileStamp = (filePath: string): string => {
-  try {
-    const st = statSync(filePath)
-    return `${st.mtimeMs}:${st.size}`
-  } catch {
-    return "none"
-  }
-}
-
 const diskCredsPath = (profile: string | undefined): string => {
   const configFile = expandHome(process.env.AWS_CONFIG_FILE ?? "~/.aws/config")
   const credsFile = expandHome(process.env.AWS_SHARED_CREDENTIALS_FILE ?? "~/.aws/credentials")
@@ -332,6 +454,7 @@ const diskCredsPath = (profile: string | undefined): string => {
       configStamp: fileStamp(configFile),
       credsFile,
       credsStamp: fileStamp(credsFile),
+      containerUri: process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI ?? process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI ?? "",
     }),
   ).slice(0, 16)
   return join(awsStateDir(), `aws-creds-${keyHash}.json`)
@@ -407,6 +530,13 @@ export const exportAwsCredentials = async (
       ...(process.env.AWS_SESSION_TOKEN ? { SessionToken: process.env.AWS_SESSION_TOKEN } : {}),
     }
   }
+  const canTryContainer =
+    useEnv &&
+    !profile &&
+    !process.env.AWS_PROFILE &&
+    !process.env.AWS_DEFAULT_PROFILE &&
+    options.imdsEndpoint === undefined &&
+    Boolean(process.env.AWS_CONTAINER_CREDENTIALS_FULL_URI?.trim() || process.env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI?.trim())
   const hasExplicitCredSource =
     Boolean(profile) ||
     Boolean(process.env.AWS_PROFILE) ||
@@ -419,6 +549,10 @@ export const exportAwsCredentials = async (
     !hasExplicitCredSource &&
     (options.imdsEndpoint !== undefined || (!execFn && now.getTime() >= imdsFailedUntil && isEc2Host() && !hasSharedCredentialsFile() && !hasAwsCredentialConfig()))
   if (execFn) {
+    if (canTryContainer) {
+      const containerCreds = await fetchContainerCredentials()
+      if (containerCreds && isFresh(containerCreds, now)) return containerCreds
+    }
     if (canTryImds) {
       const imds = await fetchImdsCredentials({ endpoint: options.imdsEndpoint, fetchFn: options.imdsFetch })
       if (imds && isFresh(imds, now)) return imds
@@ -438,6 +572,13 @@ export const exportAwsCredentials = async (
   const loading = (async () => {
     const onDisk = readDiskCache<{ readonly creds?: AwsCredentials; readonly cachedAt?: number }>(diskPath)
     if (isFreshDiskCreds(onDisk, nowFn())) return onDisk.creds
+    if (canTryContainer) {
+      const containerCreds = await fetchContainerCredentials()
+      if (containerCreds && isFresh(containerCreds, nowFn())) {
+        writeDiskCache(diskPath, { creds: containerCreds, cachedAt: nowFn().getTime() })
+        return containerCreds
+      }
+    }
     if (canTryImds) {
       const imds = await fetchImdsCredentials({ endpoint: options.imdsEndpoint, fetchFn: options.imdsFetch })
       if (imds && isFresh(imds, nowFn())) {
